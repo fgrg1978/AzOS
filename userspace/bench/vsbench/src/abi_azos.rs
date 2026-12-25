@@ -77,7 +77,7 @@ impl super::bench_core::Scale for AzosAbi {
             // SAFETY: the first word of the page just mapped read-write.
             unsafe { core::ptr::write_volatile(va as *mut u32, 1) };
         }
-        let rel = sys::call_error::word_of(sys::mem::release(cap as azos_libsys::HandleWord));
+        let rel = sys::Cap::from_raw(cap as azos_libsys::HandleWord).map_or(-1, |c| sys::call_error::word_of(sys::mem::release(c)));
         if va <= 0 { return if va == 0 { -1 } else { va as i64 }; }
         if rel < 0 { rel as i64 } else { 0 }
     }
@@ -310,8 +310,8 @@ const LANE_NO_HANDLE: i64 = -2006;
 
 /// Image the `spawn+wait` lane starts, NUL-terminated for `SYS_SPAWN_EX`. The autorun row grants `Cap<Launch>` on it in QEMU builds only (feature `ipc-endpoint-canary`).
 const SPAWN_IMAGE: &[u8] = b"/fat/TOOLBOX.ELF\0";
-/// argv: the applet that exits 0 at once.
-const SPAWN_ARGV: &[u8] = b"true\0one\0two\0";
+/// argv: the word for which it exits 0 at once.
+const SPAWN_ARGV: &[u8] = b"--exit\0one\0two\0";
 
 /// Launch grant on [`SPAWN_IMAGE`], looked up once. The lookup is not what the lane measures.
 static SPAWN_LAUNCH: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -365,7 +365,8 @@ fn fork_gate() -> bool {
         return false;
     }
     if !DONE.swap(true, core::sync::atomic::Ordering::Relaxed) {
-        let _ = azos_lx_sys::foreign_entry(fork_gate_entry as *const () as usize as u64);
+        // SAFETY: an entry nothing reaches: this program makes no foreign call.
+        let _ = unsafe { azos_lx_sys::foreign_entry(fork_gate_entry as *const () as usize as u64) };
     }
     true
 }
@@ -423,7 +424,8 @@ impl Shell for AzosAbi {
         const PREFIX: usize = core::mem::size_of::<sys::SpawnReq>();
         static ARGV: [u8; LARGE_BYTES] = {
             let mut a = [b'x'; LARGE_BYTES];
-            a[0] = b't'; a[1] = b'r'; a[2] = b'u'; a[3] = b'e'; a[4] = 0;
+            const NAME: &[u8; 7] = b"--exit\0";
+            a.split_at_mut(NAME.len()).0.copy_from_slice(NAME);
             a[LARGE_BYTES - 1] = 0;
             a
         };
@@ -582,15 +584,15 @@ impl super::bench_core::Uaccess for AzosAbi {
         sys::call_error::word_of(sys::futex::wait(w, wrong, sys::WAIT_FOREVER)) as i64
     }
 
-    /// `NODE_STATAT` under the root. `sys::fs::stat_at` scans for the NUL in ring 3, which Linux `newfstatat` does not. The kernel copies the whole name before it resolves it.
+    /// `NODE_STATAT` under the root. The bench's paths end with their NUL, so ring 3 reads one byte of them and the kernel copies the whole name before it resolves it, as Linux `newfstatat` does.
     fn ua_cstr(&self, path: &[u8]) -> i64 {
         let mut st = [0u8; 64];
         let root = match sys::fs::root() {
             Ok(d) => d.raw(),
             Err(e) => return e.word() as i64,
         };
-        let name = sys::below_root(path);
-        sys::invoke(root, sys::invoke_abi::NODE_STATAT, [name.as_ptr() as u64, st.as_mut_ptr() as u64, 0, 0]).0 as i64
+        let Some(name) = sys::Name::new(sys::below_root(path)) else { return sys::Status::Invalid.to_syscall_ret() };
+        sys::invoke_args::<{ sys::invoke_abi::NODE_STATAT }, _>(root, (name, &mut st)).0 as i64
     }
 
     fn ua_file_setup(&self) -> Result<(), i64> {
@@ -648,9 +650,7 @@ impl super::bench_core::Uaccess for AzosAbi {
     fn ua_big_read(&self, h: u64, buf: &mut [u8]) -> Result<(), i64> {
         let mut done = 0;
         while done < buf.len() {
-            let left = &mut buf[done..];
-            let args = [left.as_mut_ptr() as u64, left.len() as u64, done as u64, 0];
-            let n = sys::invoke(h as _, sys::invoke_abi::NODE_READ, args).0;
+            let n = sys::invoke_writes::<{ sys::invoke_abi::NODE_READ }>(h as _, &mut buf[done..], done as u64, 0).0;
             if n <= 0 {
                 return Err(if n < 0 { n as i64 } else { -(sys::Status::Io as i64) });
             }
@@ -721,7 +721,6 @@ unsafe impl Sync for NetSlot {}
 /// The `nicq` lanes' queue (`nicq_open`).
 struct Queue {
     rings: sys::device::NicRings,
-    tx: sys::BytesProducer,
     /// A push since the last flush found nobody draining the ring.
     wake: bool,
 }
@@ -803,17 +802,11 @@ impl Net for AzosAbi {
     /// `eth1`, which the bench topology grants (`nicq.eth1.0`): the primary interface is never handed over.
     fn nicq_open(&self) -> Result<[u8; 6], i64> {
         use azos_abi::nic_queue as nq;
-        use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
         let cap = sys::device::nicq(nq::resource(2, 0)).map_err(|_| -1i64)?;
-        let bytes = nq::ring_bytes(super::bench_core::NICQ_SLOTS as u32).next_multiple_of(sys::page_size());
-        let region = || {
-            let kind = sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT;
-            sys::mem::create((bytes / sys::page_size()) as u64, kind).map_err(|_| -2000i64)
-        };
-        let rings = sys::device::nicq_attach(cap, region()?, region()?, bytes).map_err(|_| -3000i64)?;
+        let rings = sys::device::nicq_attach(cap, super::bench_core::NICQ_SLOTS as u32).map_err(|_| -3000i64)?;
         let mac = rings.mac();
         // SAFETY: one thread runs the lanes, and no other reference to the slot is alive.
-        unsafe { *QUEUE.0.get() = Some(Queue { tx: sys::BytesProducer::attach(rings.tx()), rings, wake: false }) };
+        unsafe { *QUEUE.0.get() = Some(Queue { rings, wake: false }) };
         Ok(mac)
     }
 
@@ -822,8 +815,8 @@ impl Net for AzosAbi {
         use azos_abi::nic_queue::{Desc, DESC_TX};
         let Some(q) = queue() else { return false };
         // Asked first: the ring counts a push it drops.
-        if q.tx.is_full() { return false; }
-        q.wake |= q.tx.push_parts(0, &Desc { kind: DESC_TX, ..Desc::default() }.encode(), frame) == sys::Publish::Wake;
+        if q.rings.tx().is_full() { return false; }
+        q.wake |= q.rings.push_parts(0, &Desc { kind: DESC_TX, ..Desc::default() }.encode(), frame) == sys::Publish::Wake;
         true
     }
 
@@ -836,7 +829,7 @@ impl Net for AzosAbi {
 
     #[inline(always)]
     fn nicq_all_sent(&self) -> bool {
-        queue().is_some_and(|q| q.tx.ring().is_empty())
+        queue().is_some_and(|q| q.rings.tx().ring().is_empty())
     }
 
     #[inline(always)]

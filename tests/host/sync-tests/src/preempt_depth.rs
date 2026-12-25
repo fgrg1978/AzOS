@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `preempt::depth` is the caller's own while the caller moves between harts.
+//! `preempt::depth` and the debt a guard pays are the caller's own while the caller moves between harts.
 
 use crate::preempt;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -52,4 +52,60 @@ fn depth_is_the_callers_own() {
         azos_arch::set_hart(hart);
         preempt::force_zero_depth();
     }
+}
+
+/// The tick switches the task out, which pays what its hart owed, and then a task woken there records a debt of its own.
+fn tick_moves_the_task() {
+    preempt::clear_need_resched();
+    preempt::set_need_resched();
+    azos_arch::set_hart(1 - azos_arch::Cpu::hart_id(&azos_arch::ARCH));
+}
+
+/// The same tick, wherever it can land once the section is over.
+fn tick_in_any_window() {
+    if azos_arch::Interrupts::interrupts_enabled(&azos_arch::ARCH) && !preempt::disabled() {
+        tick_moves_the_task();
+    } else {
+        preempt::window_hook::arm(tick_in_any_window);
+    }
+}
+
+fn flag_of(hart: usize) -> bool {
+    azos_arch::set_hart(hart);
+    preempt::need_resched()
+}
+
+/// A section that ends and loses its hart before it looks at the flag leaves the flag of that hart to the task there.
+/// Mutant `resched-flag-other-cpu`.
+#[test]
+fn drop_spares_other_harts_debt() {
+    let _g = crate::tests::guard();
+    crate::tests::arm_callback();
+    let own = preempt::critical_section();
+    azos_arch::arm_on_sstatus_read(tick_moves_the_task);
+    drop(own);
+    let calls = crate::tests::CALLS.load(Ordering::Relaxed);
+    assert_eq!(azos_arch::Cpu::hart_id(&azos_arch::ARCH), 1, "the task was moved inside the drop");
+    assert_eq!((flag_of(0), flag_of(1)), (true, false), "the woken task keeps the debt recorded for it");
+    assert_eq!(calls, 0, "the hart the task runs on owed nothing");
+    for hart in [1, 0] {
+        azos_arch::set_hart(hart);
+        preempt::force_zero_depth();
+    }
+}
+
+/// The flag is read and cleared on one hart: no tick lands between the two steps. Mutant `resched-debt-unmasked`.
+#[test]
+fn debt_taken_on_one_hart() {
+    let _g = crate::tests::guard();
+    crate::tests::arm_callback();
+    let own = preempt::critical_section();
+    preempt::set_need_resched();
+    preempt::window_hook::arm(tick_in_any_window);
+    drop(own);
+    preempt::window_hook::clear();
+    assert_eq!(azos_arch::Cpu::hart_id(&azos_arch::ARCH), 0, "a tick moved the task between the slot and its flag");
+    assert_eq!(crate::tests::CALLS.load(Ordering::Relaxed), 1, "its own debt is paid once");
+    assert!(!preempt::need_resched());
+    assert!(azos_arch::Interrupts::interrupts_enabled(&azos_arch::ARCH), "interrupts are left as they were");
 }

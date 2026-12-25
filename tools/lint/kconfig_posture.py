@@ -166,6 +166,11 @@ def weaker_condition(sym, row):
     strict = {row[p] for p in dev} | {release[p] for p in rel}
     if not strict:
         return None
+    if len(strict) != 1 and release is row and all(v.isdigit() and int(v) > int(weak, 0) for v in strict):
+        # A number that grows with the level: each level holds its own.
+        by_value = {v: [p for p in dev if row[p] == v] for v in sorted(strict, key=int)}
+        steps = " || ".join(f"(({guard(ps)}) && {sym} < {v})" for v, ps in by_value.items())
+        return " && ".join([f"({row['applies']})"] * bool(row["applies"]) + [f"({steps})"])
     if len(strict) != 1:
         raise SystemExit(f"{POSTURE_FILE}: {sym} has two values stronger than {weak}: {sorted(strict)}")
     strict = strict.pop()

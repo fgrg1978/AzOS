@@ -73,13 +73,32 @@ pub fn freeze() {
     WOKE.store(false, Ordering::Relaxed);
     FREEZING.store(true, Ordering::SeqCst);
     crate::syscall_work::freeze(true);
+    azos_time::machine_sleeps();
 }
 
 pub fn thaw_all() {
+    azos_time::machine_wakes();
     FREEZING.store(false, Ordering::SeqCst);
     crate::syscall_work::freeze(false);
     FULL.disarm();
     wake_parked(|_| true);
+}
+
+/// The row of `tid` runs on under the freeze, and whoever it calls, until [`freeze_rest`].
+pub fn let_run(tid: u32) {
+    let Some(idx) = super::idx_for_tid(tid) else { return };
+    let mut m = EMPTY;
+    freeze_rule::add(&mut m, row_of(idx));
+    thaw(&m);
+}
+
+/// The rows [`let_run`] kept stop too. The rows they called are no wake; a wake source that fired meanwhile stands.
+pub fn freeze_rest() {
+    redark();
+    let mut events = EVENTS.lock_irqsave();
+    events.forget_widens();
+    // Under the lock: `push_event` raises the word after its push, so a wake that comes now is not lost.
+    WOKE.store(events.any(), Ordering::Release);
 }
 
 /// The woken set went idle. Every row is frozen again.
@@ -87,6 +106,7 @@ pub fn redark() {
     for w in &THAWED {
         w.store(0, Ordering::SeqCst);
     }
+    azos_time::machine_sleeps();
 }
 
 pub fn wake_seen() -> bool {
@@ -159,6 +179,7 @@ fn thawed() -> RowMask {
 }
 
 fn thaw(set: &RowMask) {
+    azos_time::machine_wakes();
     for (w, add) in THAWED.iter().zip(set) {
         w.fetch_or(*add, Ordering::AcqRel);
     }

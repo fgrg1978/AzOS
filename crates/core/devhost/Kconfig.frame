@@ -45,12 +45,11 @@ config FRAME_POOL_SLOTS
       link) takes a reference on the same buffer. The JPEG is
       encoded once per frame, however many readers there are.
 
-      Each buffer is a kernel-owned contiguous memory object of FRAME_BYTES
-      (as many buffers in one object as MEMOBJ_RUN_PAGES holds), made when the
-      first reader attaches; a boot where nobody reads takes none. The pool
-      takes at most a quarter of MAX_MEMOBJS in objects, and fewer buffers
-      than the readers need refuse the pool: a cam-capture decision record
-      says so, the objects it had made are given back, and the camera has no
+      Each buffer is a run of kernel page frames of FRAME_BYTES, taken when the
+      first reader attaches and kept until the machine stops; a boot where
+      nobody reads takes none. The kernel log says how many pages they are.
+      Fewer buffers than the readers need refuse the pool: a cam-capture
+      decision record says so, the frames go back, and the camera has no
       readers. The pool needs FRAME_READERS + 3 buffers (a reference per
       reader, the in-order reader's, the newest frame, the one being written
       and one spare), which the range enforces. More buffers only matter
@@ -69,9 +68,8 @@ config FRAME_BYTES
       The biggest frame a buffer holds: a JPEG up to azos_cam_ring::JPEG_MAX_SIZE
       (19,200 B, the floor of the range) and, with USB_UVC, a raw YUY2 frame
       of the JPEG path's capture size (38,400 B, its floor). A bigger number only costs memory
-      (FRAME_POOL_SLOTS x this, rounded up to pages). The most one memory
-      object holds is 64 pages, and an embedded class, whose memory-object
-      table is small, stops at 64 KiB. A ring-3 reader's buffer is this size at
+      (FRAME_POOL_SLOTS x this, rounded up to pages). An embedded
+      class stops at 64 KiB. A ring-3 reader's buffer is this size at
       least (Frame::buffer_bytes says it).
 
 config FRAME_READERS

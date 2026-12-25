@@ -130,7 +130,7 @@ fn block_entry_carries_deadline() {
 
 /// The ring page whose next send publishes one more entry, as an owner on another hart would.
 static LATE: AtomicUsize = AtomicUsize::new(0);
-fn hook_send_publishes(_o: u32, _c: u64, d: SharedWindow<'_>) -> OpResult {
+fn hook_send_publishes(_o: u32, _c: u64, d: SharedWindow<'_>, _label: u32) -> OpResult {
     let phys = LATE.swap(0, AOrd::SeqCst);
     if phys != 0 {
         // SAFETY: the pass that calls this hook only reads the tail and the entries before it.
@@ -159,9 +159,9 @@ fn retired_poller_leaves_nothing() {
         queue(phys, tagged(sqe(OP_NET_SEND, 0x11, 0, 4, 0, 0), 0x2));
         LATE.store(phys, AOrd::SeqCst);
 
-        claim_ring(id).expect("claim");
+        let claim = claim_ring(id).expect("claim");
         assert!(!io_ring_sqpoll_retire(r), "retired under another pass");
-        release_ring(id);
+        claim.release(None, false);
         assert!(io_ring_sqpoll_retire(r));
 
         let tags: Vec<u64> = (0..(*ring).cq_tail.load(Ordering::Acquire)).map(|i| (*ring).cq_entries[i as usize].user_data).collect();

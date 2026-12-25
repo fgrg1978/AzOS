@@ -190,9 +190,8 @@ pub const SSTATUS_VS_MASK: usize = 3 << 9;
 /// VS Clean: the vector registers equal the saved state.
 pub const SSTATUS_VS_CLEAN: usize = 2 << 9;
 pub const SSTATUS_VS_INITIAL: usize = 1 << 9;
-/// `user_fp`'s FS field values, as this file's `usize` CSR words.
-const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
-const SSTATUS_FS_INITIAL: usize = crate::user_fp::SSTATUS_FS_INITIAL as usize;
+/// Off while the kernel runs, but inside `fp::VectorFpAccess` and the two `user_fp` routines.
+pub const SSTATUS_FS_MASK: usize = crate::user_fp::SSTATUS_FS_MASK as usize;
 
 /// Cleared in `sstatus` at the hart's first instruction, whatever firmware left. `user_fp` turns FS on around its own instructions.
 pub const SSTATUS_ENTRY_CLEAR: usize = SSTATUS_SIE
@@ -200,8 +199,6 @@ pub const SSTATUS_ENTRY_CLEAR: usize = SSTATUS_SIE
     | SSTATUS_MXR
     | SSTATUS_FS_MASK
     | SSTATUS_VS_MASK;
-/// With `rvv`, vector code runs without turning VS on around it, and vector FP needs FS on too.
-pub const SSTATUS_ENTRY_SET: usize = if cfg!(feature = "rvv") { SSTATUS_VS_INITIAL | SSTATUS_FS_INITIAL } else { 0 };
 
 /// Sets `sstatus.SUM` for its lifetime (`csrs`/`csrc`, cleared on drop).
 pub struct UserAccess;

@@ -26,12 +26,11 @@ pub fn io_ring_submit(ring_id: u32) -> i32 {
 
     // Take an exclusive in-flight claim, then drop the table lock before
     // dispatching: `dispatch_sqe` calls into drivers and must not run with
-    // interrupts disabled. `release_ring` below closes the claim.
-    let (phys, owner_tid, owner_privileged) = match claim_ring(ring_id) {
-        Some(v) => v,
-        None => return IO_ERR_INVALID_PARAM,
-    };
-    submit_claimed(ring_id, None, phys, owner_tid, owner_privileged, ops)
+    // interrupts disabled. `submit_claimed` releases the claim.
+    match claim_ring(ring_id) {
+        Some(claim) => submit_claimed(claim, None, ops),
+        None => IO_ERR_INVALID_PARAM,
+    }
 }
 
 /// [`io_ring_submit`] through a packed reference; the generation is compared
@@ -91,15 +90,15 @@ pub fn io_ring_submit_ref(caller_tid: u32, r: u32) -> Result<u32, IoRingCapError
     // claim whenever it is mid-pass, and taking it inline would race that
     // pass. The submit is the wake-up ring 3 sends when the poller has
     // parked (`SQ_F_NEED_WAKEUP`), and answers 0 completions.
-    let (ring_id, (phys, owner_tid, owner_privileged)) = match claim_ring_ref(caller_tid, r, ops.handoff_kick.is_some())? {
-        RefClaim::Claimed(i, c) => (i, c),
+    let claim = match claim_ring_ref(caller_tid, r, ops.handoff_kick.is_some())? {
+        RefClaim::Claimed(c) => c,
         RefClaim::Polled { poller } => {
             sqpoll_wake(poller);
             return Ok(0);
         }
         RefClaim::Owed => return Ok(0),
     };
-    let n = submit_claimed(ring_id, Some(r), phys, owner_tid, owner_privileged, ops);
+    let n = submit_claimed(claim, Some(r), ops);
     if n >= 0 {
         Ok(n as u32)
     } else if n == IO_ERR_CQ_FULL {
@@ -112,24 +111,17 @@ pub fn io_ring_submit_ref(caller_tid: u32, r: u32) -> Result<u32, IoRingCapError
 }
 
 /// One submit pass over a ring claimed by [`claim_ring`] or `claim_ring_ref`,
-/// ending with [`release_ring_with`]. Returns the number of completions, or
+/// ending with the claim's release. Returns the number of completions, or
 /// [`IO_ERR_CQ_FULL`] when an entry was pending and none could run.
 ///
 /// `r` is the ring's packed reference, which an [`OP_SQPOLL_START`] hands to
 /// the poller it spawns; `None` on the untyped kernel path, which cannot start
 /// one.
-fn submit_claimed(
-    ring_id: u32,
-    r: Option<u32>,
-    phys: usize,
-    owner_tid: u32,
-    owner_privileged: bool,
-    ops: &IoRingOps,
-) -> i32 {
-    // SAFETY: the claim was taken by the caller and is released just below.
+fn submit_claimed(mut claim: Claim, r: Option<u32>, ops: &IoRingOps) -> i32 {
+    let (ring_id, owner_tid) = (claim.slot(), claim.owner_tid());
     let may_block = (ops.may_block)();
-    let out = unsafe { run_pass(ring_id, r, phys, owner_tid, owner_privileged, ops, false, may_block, None) };
-    release_ring_with(ring_id, out.started, out.n > 0);
+    let out = run_pass(&mut claim, r, ops, false, may_block, None);
+    claim.release(out.started, out.n > 0);
     if out.handoff || out.blocks {
         kick_for(ops, ring_id, owner_tid);
     }
@@ -153,10 +145,6 @@ pub(super) struct PassOut {
     pub(super) blocks: bool,
 }
 
-/// The body of a pass over a claimed ring. Does not release the claim.
-///
-/// # Safety
-/// The caller holds slot `ring_id`'s in-flight claim and `phys` is its page.
 /// The one read of SQ entry `idx` a pass makes (OVSwrap review F4): a relaxed-atomic
 /// copy of the 32-byte entry out of the ring page, which ring 3 maps RW and may
 /// rewrite during the pass. Everything after works on this copy — the opcode,
@@ -187,38 +175,31 @@ unsafe fn sqe_snapshot(at: *const SqEntry) -> SqEntry {
     core::mem::transmute::<[u64; 4], SqEntry>(words)
 }
 
-/// One pass over ring `ring_id`'s SQ: run its pending entries (up to `upto`
-/// for the worker's pass) and answer what it did.
-///
-/// # Safety
-///
-/// The caller holds `ring_id`'s in-flight claim and releases it after the
-/// pass; `phys` is that slot's page, which the claim keeps allocated.
+/// One pass over the SQ of `claim`'s ring: run its pending entries (up to `upto`
+/// for the worker's pass) and answer what it did. The caller releases the claim.
 //
 // Not `inline(always)`: tried, and it cut ~33 instructions from each submit
 // but added ~20 to every entry of the loop (vsbench, both ISAs), so a batch of
 // two or more paid more.
-#[allow(clippy::too_many_arguments, reason = "one parameter per input of a ring pass")]
-pub(super) unsafe fn run_pass(
-    ring_id: u32,
+pub(super) fn run_pass(
+    claim: &mut Claim,
     r: Option<u32>,
-    phys: usize,
-    owner_tid: u32,
-    owner_privileged: bool,
     ops: &IoRingOps,
     via_poller: bool,
     may_block: bool,
     upto: Option<u32>,
 ) -> PassOut {
+    let (ring_id, phys, owner_tid, owner_privileged) = (claim.slot(), claim.phys(), claim.owner_tid(), claim.owner_privileged());
     let mut started: Option<(u32, u32)> = None;
     let mut handoff = false;
     let mut blocks = false;
     // Only the io_ring worker's pass is bounded by `upto`: it is the pass the
     // others hand off to, so it runs every entry itself.
     let worker = upto.is_some();
-    // SAFETY: the in-flight claim keeps `io_ring_destroy` from freeing the
-    // page for the duration of this block.
-    let completions = {
+    // SAFETY: the claim keeps `io_ring_destroy` from freeing the page for the
+    // duration of this block; ring 3 writes it meanwhile, so every word of it
+    // is read through an atomic or a bounded window.
+    let completions = unsafe {
         // `phys` is PHYSICAL; the kernel writes the ring through its own
         // view of that page — identity on riscv64, upper half on aarch64.
         let view = View::of(ring_id as usize, phys);
@@ -243,8 +224,12 @@ pub(super) unsafe fn run_pass(
             (*ring).sq_flags.fetch_and(!SQ_F_NEED_WAKEUP, Ordering::SeqCst);
         }
 
+        left::take(ring_id as usize);
         let mut head = SQ_HEAD[ring_id as usize].load(Ordering::Acquire);
         let tail = (*ring).sq_tail.load(Ordering::Acquire);
+        if head != tail {
+            left::take_threads(ring_id as usize, owner_tid);
+        }
         let mut completions: i32 = 0;
 
         // W2-C4: `sq_tail` lives on the page mapped into userspace, is read once
@@ -264,10 +249,7 @@ pub(super) unsafe fn run_pass(
         }
         let mut cq_full = false;
 
-        // SAFETY: this pass holds slot `ring_id`'s in-flight claim.
-        let parked = parked_of(ring_id as usize);
-        // SAFETY: the same claim.
-        let bufs = regbufs_of(ring_id as usize);
+        let (parked, bufs) = claim.sets();
         // Parked entries first: they were submitted before anything now in
         // the SQ, and each already holds its completion slot.
         if parked.n != 0 {
@@ -453,13 +435,15 @@ pub(super) unsafe fn run_pass(
         // Advance SQ head
         SQ_HEAD[ring_id as usize].store(head, Ordering::Release);
         (*ring).sq_head.store(head, Ordering::Release);
+        if head == tail {
+            left::settle_labels(ring_id as usize);
+        }
         if completions == 0 && cq_full { IO_ERR_CQ_FULL } else { completions }
     };
 
     // What is left parked, for a poller deciding how long it may sleep. A
     // submit has no use for it, and does not pay for the scan.
-    // SAFETY: still under the claim.
-    let parked = parked_of(ring_id as usize);
+    let parked = claim.parked();
     let mut next_deadline_ns = u64::MAX;
     let mut words = false;
     if via_poller && parked.n != 0 {

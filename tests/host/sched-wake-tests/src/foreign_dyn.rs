@@ -2,13 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A foreign static PIE (`ET_DYN`, no interpreter, linked from address 0) is
 //! loaded at the fixed base of the Linux personality
-//! (`elf_bounds::load_bias`, `DynPlacement`). Canaries: `lx-dyn-bias-canary`
+//! (`elf_bounds::load_slide`, `DynPlacement`). Canaries: `lx-dyn-bias-canary`
 //! (no bias), `elf-span-mmap-canary` (the mmap area leaves the ceiling).
 
 use super::elf_walk::{image, params, Ph};
 use azos_image::{at, image_aux, image_aux_at, layout_initial_stack};
 use super::elf_bounds::{
-    load_bias, parse_header, span_ceiling, DynPlacement, ImageParams, SegReject, SegWalk, Segment, WalkEnd, WalkReject,
+    load_slide, parse_header, span_ceiling, DynPlacement, ImageParams, SegReject, SegWalk, Segment, Slide, WalkEnd, WalkReject,
     EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, PT_LOAD, PT_NOTE,
 };
 
@@ -60,8 +60,8 @@ fn pie_loads_above_the_guard() {
         let vaddrs: Vec<usize> = ok(&segs).iter().map(|s| s.vaddr).collect();
         assert_eq!(vaddrs, [BASE, BASE + 0x1000, BASE + 0x2000]);
         assert_eq!(ok(&segs)[1].range.va_start, BASE + 0x1000);
-        assert_eq!((end.bias, end.entry, end.entry_ok), (BASE, BASE as u64 + 0x1010, true));
-        assert_eq!(load_bias(&img, parse_header(&img, m).unwrap(), &placed(m, MMAP_FLOOR)), Ok(BASE));
+        assert_eq!((end.slide.own, end.entry, end.entry_ok), (BASE, BASE as u64 + 0x1010, true));
+        assert_eq!(load_slide(&img, parse_header(&img, m).unwrap(), &placed(m, MMAP_FLOOR)), Ok(Slide::whole(BASE)));
     }
 }
 
@@ -82,7 +82,7 @@ fn pie_entry_gets_the_bias() {
     let m = EM_RISCV;
     let img = pie(m, ET_DYN, &PIE_PHS);
     let end = walk(&img, m, placed(m, MMAP_FLOOR)).1;
-    let aux = image_aux_at(&img, 4096, end.bias as u64).unwrap();
+    let aux = image_aux_at(&img, 4096, end.slide.own as u64).unwrap();
     assert_eq!((aux.phdr, aux.entry), (BASE as u64 + 64, BASE as u64 + 0x1010));
     assert_eq!(aux.entry, end.entry, "the loader starts the task where the vector says");
     let unbiased = image_aux(&img, 4096).unwrap();
@@ -165,10 +165,10 @@ fn native_dyn_keeps_its_base() {
         let img = native_pie(m);
         let (segs, end) = walk(&img, m, placed(m, MMAP_FLOOR));
         assert_eq!(segs.first(), Some(&Err(WalkReject::Segment(SegReject::NullGuard))));
-        assert_eq!(load_bias(&img, parse_header(&img, m).unwrap(), &placed(m, MMAP_FLOOR)), Ok(0));
-        assert_eq!(end.bias, 0);
+        assert_eq!(load_slide(&img, parse_header(&img, m).unwrap(), &placed(m, MMAP_FLOOR)), Ok(Slide::default()));
+        assert_eq!(end.slide.own, 0);
         let above = pie(m, ET_DYN, &[(PT_LOAD, RX, 0x1000, 0x20_1000, 0x100, 0x100)]);
-        assert_eq!(walk(&above, m, placed(m, MMAP_FLOOR)).1.bias, 0, "a foreign image linked above the guard keeps its address");
+        assert_eq!(walk(&above, m, placed(m, MMAP_FLOOR)).1.slide.own, 0, "a foreign image linked above the guard keeps its address");
     }
 }
 

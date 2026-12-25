@@ -32,12 +32,17 @@ const ABORT_TIMEOUT_US: u64 = 500_000;
 const RESET_TIMEOUT_US: u64 = 1_000_000;
 const HALT_TIMEOUT_US: u64 = 200_000;
 const HANDOFF_TIMEOUT_US: u64 = 1_000_000;
+/// Longest a stop takes to be confirmed or given up on. A command already on the ring, then up to three (Stop or Reset Endpoint, tried in turn,
+/// then Set TR Dequeue); the last may time out, and the reset it asks for confirms the halt or gives up. The rest of the reset touches no buffer.
+pub const STOP_WORST_US: u64 = ADDRESS_GRACE_US + ABORT_TIMEOUT_US + 3 * CMD_TIMEOUT_US + HALT_TIMEOUT_US;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Timeout,
     NoMemory,
     BadCaps,
+    /// A capability offset puts a register past the mapped window.
+    RegistersOutsideWindow,
     Dead,
     Command(u8),
     Invalid,
@@ -1749,7 +1754,7 @@ fn split_data(
 /// The capability registers, refused when they name anything outside `window`.
 pub(super) fn read_caps<R: Regs>(regs: &R, window: usize) -> Result<Caps, Error> {
     if window < regs::CAP_MIN_LEN {
-        return Err(Error::BadCaps);
+        return Err(Error::RegistersOutsideWindow);
     }
     let caps = Caps::decode(
         regs.read32(regs::CAPLENGTH),
@@ -1759,13 +1764,17 @@ pub(super) fn read_caps<R: Regs>(regs: &R, window: usize) -> Result<Caps, Error>
         regs.read32(regs::DBOFF),
         regs.read32(regs::RTSOFF),
     );
+    // Operational registers are read 32 bits at a time: an unaligned base would trap on the CPU.
     if caps.caplength < regs::CAP_MIN_LEN
+        || caps.caplength % 4 != 0
         || caps.max_slots == 0
         || caps.max_ports == 0
         || caps.max_intrs == 0
-        || !caps.fits(window)
     {
         return Err(Error::BadCaps);
+    }
+    if !caps.fits(window) {
+        return Err(Error::RegistersOutsideWindow);
     }
     Ok(caps)
 }
@@ -1787,31 +1796,42 @@ fn halt<R: Regs, C: Clock>(regs: &R, clock: &C, op: usize) -> Result<(), Error> 
     wait_reg(regs, clock, op + regs::USBSTS, regs::STS_HCH, regs::STS_HCH, HALT_TIMEOUT_US)
 }
 
+/// Offset of USB Legacy Support, if the controller has it. Every extended capability is inside the window, or the
+/// controller is refused before one of them is written.
+fn find_legacy<R: Regs>(regs: &R, caps: &Caps, window: usize) -> Result<Option<usize>, Error> {
+    let mut legacy = None;
+    each_ext_cap(regs, caps.xecp, window, |off, v| {
+        if v & 0xff == regs::XCAP_LEGACY {
+            // USBLEGCTLSTS is the next dword.
+            if !regs::within(window, off, 8) {
+                return Err(Error::RegistersOutsideWindow);
+            }
+            legacy = legacy.or(Some(off));
+        }
+        Ok(())
+    })?;
+    Ok(legacy)
+}
+
 /// USB Legacy Support. Set the OS-owned semaphore, wait for BIOS-owned to clear, then disable SMIs.
 /// Otherwise a PC BIOS keeps its keyboard SMI path and undoes what the OS just programmed.
 /// Whether the firmware owned it; `Timeout` when it did not let go in a second, its semaphore and SMIs cleared all the same.
 fn bios_handoff<R: Regs, C: Clock>(regs: &R, clock: &C, caps: &Caps, window: usize) -> Result<bool, Error> {
+    let Some(off) = find_legacy(regs, caps, window)? else { return Ok(false) };
+    let v = regs.read32(off);
     let mut owned = Ok(false);
-    each_ext_cap(regs, caps.xecp, window, |off, v| {
-        if v & 0xff == regs::XCAP_LEGACY {
-            if !regs::within(window, off, 8) {
-                return Err(Error::BadCaps);
+    if v & regs::LEGSUP_BIOS_OWNED != 0 {
+        regs.write32(off, v | regs::LEGSUP_OS_OWNED);
+        owned = wait_reg(regs, clock, off, regs::LEGSUP_BIOS_OWNED, 0, HANDOFF_TIMEOUT_US).map(|()| true);
+        if owned.is_err() {
+            regs.write32(off, (v | regs::LEGSUP_OS_OWNED) & !regs::LEGSUP_BIOS_OWNED);
+            if cfg!(feature = "canary-xhci-handoff-unheard") {
+                owned = Ok(true);
             }
-            if v & regs::LEGSUP_BIOS_OWNED != 0 {
-                regs.write32(off, v | regs::LEGSUP_OS_OWNED);
-                owned = wait_reg(regs, clock, off, regs::LEGSUP_BIOS_OWNED, 0, HANDOFF_TIMEOUT_US).map(|()| true);
-                if owned.is_err() {
-                    regs.write32(off, (v | regs::LEGSUP_OS_OWNED) & !regs::LEGSUP_BIOS_OWNED);
-                    if cfg!(feature = "canary-xhci-handoff-unheard") {
-                        owned = Ok(true);
-                    }
-                }
-            }
-            let c = regs.read32(off + 4);
-            regs.write32(off + 4, (c & !regs::LEGCTL_SMI_ENABLES) | regs::LEGCTL_SMI_STATUS);
         }
-        Ok(())
-    })?;
+    }
+    let c = regs.read32(off + 4);
+    regs.write32(off + 4, (c & !regs::LEGCTL_SMI_ENABLES) | regs::LEGCTL_SMI_STATUS);
     owned
 }
 
@@ -1824,7 +1844,7 @@ pub(super) fn each_ext_cap<R: Regs>(regs: &R, xecp: usize, window: usize, mut f:
             break;
         }
         if !regs::within(window, off, 4) {
-            return Err(Error::BadCaps);
+            return Err(Error::RegistersOutsideWindow);
         }
         let v = regs.read32(off);
         f(off, v)?;

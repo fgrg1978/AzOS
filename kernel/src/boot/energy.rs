@@ -314,6 +314,20 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         azos_sched::scheduler::freezer::wake_seen()
     }
 
+    /// Suspend to idle syncs the volumes and holds no writer: a woken row's I/O is served.
+    fn hold_storage(&self) {
+        super::hwbus::sync_volumes();
+        if !Self::TO_IDLE {
+            super::hwbus::hold_storage_writers();
+        }
+    }
+
+    fn release_storage(&self) {
+        if !Self::TO_IDLE {
+            super::hwbus::release_storage_writers();
+        }
+    }
+
     fn notify(&self) -> Result<(), u32> {
         if canary!("suspend-notice-skip") {
             return Ok(());
@@ -330,17 +344,23 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
             return Err(());
         }
         azos_sched::scheduler::freezer::freeze();
+        // Before the devices go down. A row still inside a write is caught by the watchdog's pass.
+        azos_devhost::bus_stale::apply();
+        azos_syscall::suspend_notice::each_server(azos_sched::scheduler::freezer::let_run);
         Ok(())
+    }
+
+    fn freeze_drivers(&self) {
+        azos_sched::scheduler::freezer::freeze_rest();
     }
 
     fn thaw(&self) {
         azos_sched::scheduler::freezer::thaw_all();
     }
 
-    /// Suspend to idle leaves power on (volumes synced, devices up) so a woken row's I/O is served. The firmware sleep takes them down.
+    /// Suspend to idle leaves the devices up so a woken row's I/O is served. The firmware sleep takes them down.
     fn quiesce(&self) -> Result<(), u32> {
         if Self::TO_IDLE {
-            super::hwbus::sync_volumes();
             return Ok(());
         }
         super::hwbus::quiesce()
@@ -395,6 +415,8 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
     fn stay_dark(&self) -> azos_drv_power::pm::suspend::Dark {
         use azos_drv_power::pm::suspend::Dark;
         use azos_sched::scheduler::freezer;
+        // A thaw that lands inside the redark before this one leaves the clock standing.
+        azos_time::machine_wakes();
         let started = azos_time::now();
         let grace = azos_limits::WAKE_REDARK_IDLE_MS as u64 * azos_time::TIMER_FREQ / 1000;
         let mut idle_since: Option<u64> = None;
@@ -410,6 +432,7 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
                 (true, None) => idle_since = Some(now),
                 (true, Some(t)) if now.wrapping_sub(t) >= grace => {
                     freezer::redark();
+                    azos_devhost::bus_stale::apply();
                     let up = azos_abi::time::ticks_to_ns(now.wrapping_sub(started), azos_time::TIMER_FREQ);
                     return Dark::Idle { up_ms: up / 1_000_000 };
                 }

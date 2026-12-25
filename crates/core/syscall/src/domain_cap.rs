@@ -339,7 +339,7 @@ pub(crate) fn memory(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i6
     }
     match azos_sched::UserPtr::<[u64; DOMAIN_MEMORY_BYTES / 8]>::new(at).write_prefix(&block, len) {
         Ok(()) => len as i64,
-        Err(_) => Status::Fault.to_syscall_ret(),
+        Err(e) => e.to_syscall_ret(),
     }
 }
 

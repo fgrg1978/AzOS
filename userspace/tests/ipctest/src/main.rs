@@ -976,10 +976,15 @@ fn phase_c_cycle() {
     // Release unmaps this task, drops every reference it holds (the create
     // and the map), which frees the region, and deletes the capability
     // slot. A copy shared from it would stay with its holder.
-    expect_eq(b"C/shm_release_typed", sys::call_error::word_of(sys::mem::release(cap)), 0);
+    expect_eq(b"C/shm_release_typed", release_word(cap), 0);
 
     // The slot is gone, so the same handle now names an empty slot.
     expect_eq(b"C/shm_map_typed after release [stale]", sys::call_error::word_of(sys::mem::map(cap)), E_ECAPSTALE);
+}
+
+/// Give back the region the word `cap` names, and what the call answered.
+fn release_word(cap: azos_abi::cap::HandleWord) -> isize {
+    sys::Cap::from_raw(cap).map_or(-(sys::Status::Invalid as isize), |c| sys::call_error::word_of(sys::mem::release(c)))
 }
 
 /// Map/release cycles of a 256 KiB region, more than the shm/MMIO window
@@ -997,7 +1002,7 @@ fn phase_c_window_reuse() {
     for cycle in 0..WINDOW_CYCLES {
         let cap = sys::call_error::word_of(sys::mem::create(pages, sys::SHM_RW));
         let (va, released) = if cap > 0 {
-            (sys::call_error::word_of(sys::mem::map(cap as azos_abi::cap::HandleWord)), sys::call_error::word_of(sys::mem::release(cap as azos_abi::cap::HandleWord)))
+            (sys::call_error::word_of(sys::mem::map(cap as azos_abi::cap::HandleWord)), release_word(cap as azos_abi::cap::HandleWord))
         } else {
             (cap, 0)
         };
@@ -1026,7 +1031,7 @@ fn phase_c_guesser(shm: azos_abi::cap::HandleWord, port: azos_abi::cap::HandleWo
     if sys::call_error::word_of(sys::mem::map(shm)) != E_ECAPSTALE {
         shm_hits = shm_hits.saturating_add(1);
     }
-    if sys::call_error::word_of(sys::mem::release(shm)) != E_ECAPSTALE {
+    if release_word(shm) != E_ECAPSTALE {
         shm_hits = shm_hits.saturating_add(1);
     }
 
@@ -1186,7 +1191,7 @@ fn phase_c_gates() {
     // pools are 16 deep and phase D creates a lot of tasks.
     expect_eq(b"C/owner port_poll_typed still resolves", poll_word(&port), E_EAGAIN);
     expect_eq(b"C/owner port_destroy_typed", answer(&sys::port::destroy(port.as_ref()), |_| 0), 0);
-    expect_eq(b"C/owner shm_release_typed", sys::call_error::word_of(sys::mem::release(shm)), 0);
+    expect_eq(b"C/owner shm_release_typed", release_word(shm), 0);
     expect_eq(
         b"C/owner ioring_destroy_typed",
         match sys::ring::destroy(ring) {
@@ -1249,7 +1254,7 @@ fn phase_d_probe() -> ! {
             mask |= D_BIT_SHM_ACQUIRE;
         }
         // One release drops the acquire's reference and the create's.
-        sys::call_error::word_of(sys::mem::release(shm as azos_abi::cap::HandleWord));
+        release_word(shm as azos_abi::cap::HandleWord);
     }
 
     post(TAG_T_MASK, mask);
@@ -1808,7 +1813,7 @@ fn phase_r() {
             0,
         );
     }
-    let _ = sys::mem::release(cap as azos_abi::cap::HandleWord);
+    release_word(cap as azos_abi::cap::HandleWord);
 
     let Some((srv, call)) = server(b"R/start the server", ROLE_R_SERVER, TAG_R_SRV) else { return };
     let Some(cli) = client(b"R/start the client", ROLE_R_CLIENT, &[], call) else { return };
@@ -2148,7 +2153,7 @@ fn phase_p_events() {
 }
 
 #[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
+pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     sys::startup_init(a1);
     if let Some(role) = peers::role() {
         run_role(role);

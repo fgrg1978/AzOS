@@ -5,7 +5,7 @@
 # `@break`: a major a frozen surface took for a security fix, and why.
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
 syscall	@status	provisional
-syscall	const ABI	version::Version=version::Version::new(1,3)
+syscall	const ABI	version::Version=version::Version::new(1,5)
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=2
 syscall	const ABI_NOTE_TYPE_PRE_V1	u32=1
@@ -342,6 +342,7 @@ invoke	const LOG_TRACE_SET_MASK	u16=op(CapKind::Log,CLASS_ADMIN,7)
 invoke	const MEMOBJ_ACQUIRE	u16=op(CapKind::MemObj,CLASS_CTL,1)
 invoke	const MEMOBJ_DESCRIBE	u16=op(CapKind::MemObj,CLASS_READ,6)
 invoke	const MEMOBJ_END_DROP	u16=op(CapKind::MemObj,CLASS_CTL,4)
+invoke	const MEMOBJ_INFO_BYTES	usize=8
 invoke	const MEMOBJ_RESTORE	u16=op(CapKind::MemObj,CLASS_CTL,5)
 invoke	const MEMORY_BORROWED	usize=4
 invoke	const MEMORY_COMMITTED	usize=0
@@ -368,7 +369,7 @@ invoke	const NODE_LINKAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,28)
 invoke	const NODE_LISTEN	u16=op(CapKind::Node,CLASS_NET,14)
 invoke	const NODE_MCAST_JOIN	u16=op(CapKind::Node,CLASS_NET,10)
 invoke	const NODE_MCAST_LEAVE	u16=op(CapKind::Node,CLASS_NET,11)
-invoke	const NODE_MKDIRAT	u16=op(CapKind::Node,CLASS_FS_MUTATE,20)
+invoke	const NODE_MKDIRAT	u16=op(CapKind::Node,CLASS_FS_OPEN,20)
 invoke	const NODE_MMAP	u16=op(CapKind::Node,CLASS_CTL,13)
 invoke	const NODE_OPENAT	u16=op(CapKind::Node,CLASS_FS_OPEN,12)
 invoke	const NODE_READ	u16=op(CapKind::Node,CLASS_READ,1)
@@ -406,7 +407,7 @@ invoke	const QUEUE_NICQ_DETACH	u16=op(CapKind::Queue,CLASS_DRIVER,5)
 invoke	const QUEUE_NICQ_FILTER	u16=op(CapKind::Queue,CLASS_FILTER_STEER,7)
 invoke	const QUEUE_NICQ_KICK	u16=op(CapKind::Queue,CLASS_NET,4)
 invoke	const QUEUE_RING_RESTRICT	u16=op(CapKind::Queue,CLASS_CTL,6)
-invoke	const RETIRED_OPS	[u16;22]=[op(CapKind::Domain,CLASS_READ,1),op(CapKind::Domain,CLASS_READ,16),op(CapKind::Domain,CLASS_DRIVER,39),op(CapKind::Domain,CLASS_DRIVER,40),op(CapKind::Domain,CLASS_DRIVER,44),op(CapKind::Domain,CLASS_DRIVER,45),op(CapKind::Domain,CLASS_DRIVER,46),op(CapKind::Domain,CLASS_DRIVER,47),op(CapKind::Domain,CLASS_READ,13),op(CapKind::Domain,CLASS_READ,14),op(CapKind::Domain,CLASS_READ,15),op(CapKind::Domain,CLASS_FS_MUTATE,20),op(CapKind::Domain,CLASS_FS_MUTATE,21),op(CapKind::Domain,CLASS_FS_MUTATE,22),op(CapKind::Domain,CLASS_FS_MUTATE,23),op(CapKind::Domain,CLASS_FS_MUTATE,24),op(CapKind::Device,CLASS_DRIVER,1),op(CapKind::Domain,CLASS_CTL,51),op(CapKind::Domain,CLASS_CTL,54),op(CapKind::Domain,CLASS_DRIVER,48),op(CapKind::Device,CLASS_DRIVER,5),op(CapKind::Device,CLASS_NET,4),]
+invoke	const RETIRED_OPS	[u16;23]=[op(CapKind::Domain,CLASS_READ,1),op(CapKind::Domain,CLASS_READ,16),op(CapKind::Domain,CLASS_DRIVER,39),op(CapKind::Domain,CLASS_DRIVER,40),op(CapKind::Domain,CLASS_DRIVER,44),op(CapKind::Domain,CLASS_DRIVER,45),op(CapKind::Domain,CLASS_DRIVER,46),op(CapKind::Domain,CLASS_DRIVER,47),op(CapKind::Domain,CLASS_READ,13),op(CapKind::Domain,CLASS_READ,14),op(CapKind::Domain,CLASS_READ,15),op(CapKind::Domain,CLASS_FS_MUTATE,20),op(CapKind::Domain,CLASS_FS_MUTATE,21),op(CapKind::Domain,CLASS_FS_MUTATE,22),op(CapKind::Domain,CLASS_FS_MUTATE,23),op(CapKind::Domain,CLASS_FS_MUTATE,24),op(CapKind::Device,CLASS_DRIVER,1),op(CapKind::Domain,CLASS_CTL,51),op(CapKind::Domain,CLASS_CTL,54),op(CapKind::Domain,CLASS_DRIVER,48),op(CapKind::Device,CLASS_DRIVER,5),op(CapKind::Device,CLASS_NET,4),op(CapKind::Node,CLASS_FS_MUTATE,20),]
 invoke	const RING_RESTRICT_F_SLOTS	u64=1
 invoke	const ROOT_DIR_RESOURCE	u32=0x4000_0000
 invoke	const SHM_END_READ	u64=1
@@ -425,6 +426,7 @@ invoke	const reserved_op::DEBUG_RESUME	u16=op(CapKind::Domain,CLASS_DEBUG,3)
 invoke	const reserved_op::DEBUG_STOP	u16=op(CapKind::Domain,CLASS_DEBUG,2)
 invoke	const reserved_op::ENDPOINT_SERVE_INFO	u16=op(CapKind::Endpoint,super::CLASS_SERVE,3)
 invoke	enum HandoverReq	repr(Rust)
+invoke	enum Word	repr(Rust)
 invoke	field DomainMemory.told	#0 u64
 invoke	field DomainMemory.uses	#1 [MemoryUse;MEMORY_WORDS]
 invoke	field EndpointDerive.args	#6 [u64;ENDPOINT_DERIVE_CAVEATS_MAX]
@@ -454,6 +456,7 @@ invoke	fn op	pub const fn op(kind:CapKind,class:u8,n:u8)->u16
 invoke	fn op_class	pub const fn op_class(op:u16)->u8
 invoke	fn op_kind	pub const fn op_kind(op:u16)->u8
 invoke	fn op_of	pub const fn op_of(word:u64)->u16
+invoke	fn op_shape	pub const fn op_shape(op:u16)->Option<&'static[Word]>
 invoke	fn op_words	pub const fn op_words(op:u16)->usize
 invoke	fn pledge_bit	pub const fn pledge_bit(num:u64,opw:u64,foreign:bool)->u8
 invoke	fn pledge_case	pub const fn pledge_case(c:u8)->u32
@@ -462,6 +465,98 @@ invoke	fn reserved_op::is_debug	pub const fn is_debug(o:u16)->bool
 invoke	fn reserved_op::is_reserved	pub const fn is_reserved(o:u16)->bool
 invoke	fn split_words	pub const fn split_words(v:u64,bits:u32)->(u64,u64)
 invoke	fn unused_words_zero	pub const fn unused_words_zero(op:u16,w:&[u64;crate::ipc_msg::MSG_WORDS_MAX])->bool
+invoke	shape DEVICE_DMA_MAP	&[Place,Value]
+invoke	shape DEVICE_DMA_UNMAP	&[Value]
+invoke	shape DEVICE_IOPORT_ENABLE	&[Value,Value,Value,Value]
+invoke	shape DEVICE_IRQ_ACK	&[]
+invoke	shape DEVICE_MMIO_MAP	&[Value,Value,Value,Value]
+invoke	shape DOMAIN_CHILD_CAP	&[Value]
+invoke	shape DOMAIN_CREATE_ENDPOINT	&[Value,Value,Value,Value]
+invoke	shape DOMAIN_CREATE_PORT	&[Value,Value,Value,Value]
+invoke	shape DOMAIN_HANDOVER	&[Value;MSG_WORDS_MAX]
+invoke	shape DOMAIN_INFO	&[]
+invoke	shape DOMAIN_LABEL	&[]
+invoke	shape DOMAIN_MEMORY	&[Writes,Len]
+invoke	shape DOMAIN_MODULE_MAP_X	&[Value,Place,Len]
+invoke	shape DOMAIN_MODULE_STARTED	&[Value]
+invoke	shape DOMAIN_MODULE_VERIFY	&[Reads,Len,Reads,Len]
+invoke	shape DOMAIN_MPROTECT	&[Place,Len,Value]
+invoke	shape DOMAIN_NARROW	&[Value,Value,Value]
+invoke	shape DOMAIN_NET_GETIP	&[]
+invoke	shape DOMAIN_PLEDGE	&[Value]
+invoke	shape DOMAIN_SET_CLEAR_TID	&[Place]
+invoke	shape DOMAIN_SET_FILTER	&[Value]
+invoke	shape DOMAIN_SET_THREAD_POINTER	&[Place]
+invoke	shape DOMAIN_SOCKET	&[Value,Reads,Len]
+invoke	shape DOMAIN_SUBREAPER	&[Value]
+invoke	shape DOMAIN_SUP_GIVE_UP	&[Value]
+invoke	shape DOMAIN_TASKINFO	&[Writes,Len,Value]
+invoke	shape DOMAIN_TRIM	&[Value,Value]
+invoke	shape DOMAIN_UPTIME	&[]
+invoke	shape DOMAIN_VDSO_MAP	&[]
+invoke	shape DOMAIN_WAIT	&[Value,Value,Value,Value]
+invoke	shape ENDPOINT_DERIVE	&[Value;MSG_WORDS_MAX]
+invoke	shape ENDPOINT_JOIN	&[]
+invoke	shape ENDPOINT_LEAVE	&[]
+invoke	shape LOG_CONSOLE_WAIT	&[Writes,Len,Value,Value]
+invoke	shape LOG_CONSOLE_WRITE	&[Reads,Len]
+invoke	shape LOG_TRACE_GET_MASK	&[]
+invoke	shape LOG_TRACE_INFO	&[]
+invoke	shape LOG_TRACE_MAP	&[]
+invoke	shape LOG_TRACE_REGION_BYTES	&[]
+invoke	shape LOG_TRACE_SET_MASK	&[Value]
+invoke	shape MEMOBJ_ACQUIRE	&[Answer(MEMOBJ_INFO_BYTES)]
+invoke	shape MEMOBJ_DESCRIBE	&[]
+invoke	shape MEMOBJ_END_DROP	&[Value]
+invoke	shape MEMOBJ_RESTORE	&[]
+invoke	shape NET_ACCEPT	&[]
+invoke	shape NET_CONNECT	&[Reads,Len,Value]
+invoke	shape NET_DGRAM	&[Reads,Len]
+invoke	shape NET_GETIP	&[]
+invoke	shape NET_LISTEN	&[Reads,Len,Value]
+invoke	shape NET_MCAST_JOIN	&[Value]
+invoke	shape NET_MCAST_LEAVE	&[Value]
+invoke	shape NET_RECV	&[Writes,Len]
+invoke	shape NET_RECVFROM	&[Writes,Len,Answer(SOCKADDR_LEN)]
+invoke	shape NET_SEND	&[Reads,Len]
+invoke	shape NET_SENDTO	&[Reads,Len,Given(SOCKADDR_LEN)]
+invoke	shape NODE_ACCEPT	&[]
+invoke	shape NODE_BIND	&[Reads,Len]
+invoke	shape NODE_CONNECT	&[Reads,Len,Value]
+invoke	shape NODE_FSYNC	&[]
+invoke	shape NODE_LISTEN	&[Value]
+invoke	shape NODE_MCAST_JOIN	&[Value]
+invoke	shape NODE_MCAST_LEAVE	&[Value]
+invoke	shape NODE_MKDIRAT	&[Name]
+invoke	shape NODE_MMAP	&[Value,Value,Value,Value]
+invoke	shape NODE_OPENAT	&[Name,Value]
+invoke	shape NODE_READ	&[Writes,Len,Value]
+invoke	shape NODE_READDIR	&[Name,Value,Writes,Len]
+invoke	shape NODE_RECV	&[Writes,Len]
+invoke	shape NODE_RECVFROM	&[Writes,Len,Answer(SOCKADDR_LEN)]
+invoke	shape NODE_RENAMEAT	&[Name,Name,Value]
+invoke	shape NODE_SEEK	&[Value,Value]
+invoke	shape NODE_SEND	&[Reads,Len]
+invoke	shape NODE_SENDTO	&[Reads,Len,Given(SOCKADDR_LEN)]
+invoke	shape NODE_SETTIMESAT	&[Name,Value,Value]
+invoke	shape NODE_STAT	&[Answer(STAT_BYTES)]
+invoke	shape NODE_STATAT	&[Name,Answer(STAT_BYTES)]
+invoke	shape NODE_STATFS	&[Name,Writes,Len]
+invoke	shape NODE_SUBDIR	&[Name,Value]
+invoke	shape NODE_SWAP_OFF	&[]
+invoke	shape NODE_SWAP_ON	&[]
+invoke	shape NODE_TRUNCATE	&[Value]
+invoke	shape NODE_TRUNCATEAT	&[Name,Value]
+invoke	shape NODE_UNLINKAT	&[Name,Value]
+invoke	shape NODE_WRITE	&[Reads,Len,Value]
+invoke	shape PORT_BIND	&[Value,Value,Value,Value]
+invoke	shape PORT_DESTROY	&[]
+invoke	shape PORT_POLL	&[Answer(PORT_WAIT_EVENT_BYTES)]
+invoke	shape QUEUE_NICQ_ATTACH	&[Place,Place,Value]
+invoke	shape QUEUE_NICQ_DETACH	&[]
+invoke	shape QUEUE_NICQ_FILTER	&[Value,Value]
+invoke	shape QUEUE_NICQ_KICK	&[]
+invoke	shape QUEUE_RING_RESTRICT	&[Value,Value,Reads,Handles,Value,Value,Value,Value]
 invoke	struct DomainMemory	repr(C) fields=2
 invoke	struct EndpointDerive	repr(Rust) fields=7
 invoke	struct MemoryUse	repr(C) fields=2
@@ -469,6 +564,15 @@ invoke	struct RingRestrict	repr(Rust) fields=4
 invoke	variant HandoverReq::Commit	#1 {schema_id:u64,}
 invoke	variant HandoverReq::Quiesce	#0 {deadline_ns:u64,}
 invoke	variant HandoverReq::Rollback	#2
+invoke	variant Word::Answer	#7 (usize)
+invoke	variant Word::Given	#6 (usize)
+invoke	variant Word::Handles	#4
+invoke	variant Word::Len	#3
+invoke	variant Word::Name	#5
+invoke	variant Word::Place	#8
+invoke	variant Word::Reads	#1
+invoke	variant Word::Value	#0
+invoke	variant Word::Writes	#2
 invoke	words DEVICE_DMA_MAP	2
 invoke	words DEVICE_DMA_UNMAP	1
 invoke	words DEVICE_IOPORT_ENABLE	4
@@ -477,7 +581,7 @@ invoke	words DEVICE_MMIO_MAP	4
 invoke	words DOMAIN_CHILD_CAP	1
 invoke	words DOMAIN_CREATE_ENDPOINT	4
 invoke	words DOMAIN_CREATE_PORT	4
-invoke	words DOMAIN_HANDOVER	crate::ipc_msg::MSG_WORDS_MAX
+invoke	words DOMAIN_HANDOVER	MSG_WORDS_MAX
 invoke	words DOMAIN_INFO	0
 invoke	words DOMAIN_LABEL	0
 invoke	words DOMAIN_MEMORY	2
@@ -499,7 +603,7 @@ invoke	words DOMAIN_TRIM	2
 invoke	words DOMAIN_UPTIME	0
 invoke	words DOMAIN_VDSO_MAP	0
 invoke	words DOMAIN_WAIT	4
-invoke	words ENDPOINT_DERIVE	crate::ipc_msg::MSG_WORDS_MAX
+invoke	words ENDPOINT_DERIVE	MSG_WORDS_MAX
 invoke	words ENDPOINT_JOIN	0
 invoke	words ENDPOINT_LEAVE	0
 invoke	words LOG_CONSOLE_WAIT	4
@@ -560,7 +664,7 @@ invoke	words QUEUE_NICQ_ATTACH	3
 invoke	words QUEUE_NICQ_DETACH	0
 invoke	words QUEUE_NICQ_FILTER	2
 invoke	words QUEUE_NICQ_KICK	0
-invoke	words QUEUE_RING_RESTRICT	crate::ipc_msg::MSG_WORDS_MAX
+invoke	words QUEUE_RING_RESTRICT	8
 invoke	words _	OP_UNLISTED
 cap	@status	provisional
 cap	const CAP_NULL	CapHandle=CapHandle(0)
@@ -1770,13 +1874,14 @@ abi_types	const KILL_FORCE	u64=2
 abi_types	const KILL_MAX_ANCESTRY	usize=8
 abi_types	const KILL_REQUEST	u64=1
 abi_types	const KILL_SUBTREE	u64=1
-abi_types	const LOGIN_OPS	u64=1<<op::LOGIN|1<<op::LOGIN_DROP|1<<op::FIRST_USER
+abi_types	const LOGIN_OPS	u64=1<<op::LOGIN|1<<op::LOGIN_DROP|1<<op::FIRST_USER|1<<op::SSH_KEY|1<<op::DEVICE_ANSWER
 abi_types	const MO_CREATE_MASK	u64=0xF<<MO_CREATE_SHIFT
 abi_types	const MO_CREATE_SHIFT	u32=28
-abi_types	const MapFlags::ALL	Self=Self(1|2|4|8|16)
-abi_types	const MapFlags::ANON	Self=Self(4|8|16)
+abi_types	const MapFlags::ALL	Self=Self(1|2|4|8|16|32)
+abi_types	const MapFlags::ANON	Self=Self(4|8|16|32)
 abi_types	const MapFlags::EXACT	Self=Self(16)
 abi_types	const MapFlags::FILE	Self=Self(1|2)
+abi_types	const MapFlags::GUARDS	Self=Self(32)
 abi_types	const MapFlags::LOCKED	Self=Self(8)
 abi_types	const MapFlags::NONE	Self=Self(0)
 abi_types	const MapFlags::POPULATE	Self=Self(4)
@@ -1846,6 +1951,7 @@ abi_types	const TRACE_IPC_FLOW_NONE	u32=0
 abi_types	const TRACE_MASK_ALL	u32=(1<<TRACE_CLASSES)-1
 abi_types	const op::DERIVE	u64=3
 abi_types	const op::DESTROY	u64=10
+abi_types	const op::DEVICE_ANSWER	u64=20
 abi_types	const op::FIRST_USER	u64=18
 abi_types	const op::GENERATE	u64=1
 abi_types	const op::IMPORT	u64=2
@@ -1859,6 +1965,7 @@ abi_types	const op::PUBLIC	u64=4
 abi_types	const op::SEAL	u64=6
 abi_types	const op::SIGN	u64=5
 abi_types	const op::SIGN_KEX	u64=17
+abi_types	const op::SSH_KEY	u64=19
 abi_types	const op::UNSEAL	u64=7
 abi_types	const op::UNWRAP	u64=9
 abi_types	const op::WRAP	u64=8
@@ -2272,21 +2379,29 @@ abi_net	variant Transport::Udp	#1
 abi_guid	@status	report
 abi_guid	fn from_text	pub const fn from_text(text:&[u8])->Option<[u8;16]>
 abi_reserved	@status	report
+abi_reserved	const ACTION_ID_BYTES	usize=16
+abi_reserved	const ACTION_RECORD_KIND	u8=0x0A
 abi_reserved	const BUDGET_EGRESS_BYTES	u8=9
+abi_reserved	const BUDGET_KIND_BITS	u32=7
+abi_reserved	const BUDGET_RATE	u8=1<<BUDGET_KIND_BITS
 abi_reserved	const BUDGET_STORAGE_BYTES	u8=8
-abi_reserved	const CAP_INFO_PLACE_BITS	u32=2
+abi_reserved	const CAP_INFO_PLACE_BITS	u32=3
 abi_reserved	const CAP_INFO_PLACE_SHIFT	u32=25
 abi_reserved	const CAP_REVOKE_REMOTE	u64=2
 abi_reserved	const CLOSED_EXPIRED	u32=4
 abi_reserved	const CLOSED_LINK_CUT	u32=2
 abi_reserved	const CLOSED_WITHDRAWN	u32=3
 abi_reserved	const LABEL_WIDE_STAYS	u64=1<<32
-abi_reserved	const MSG_OUTCOME_MASK	u32=3<<MSG_OUTCOME_SHIFT
+abi_reserved	const MSG_OUTCOME_MASK	u32=7<<MSG_OUTCOME_SHIFT
 abi_reserved	const MSG_OUTCOME_SHIFT	u32=3
 abi_reserved	const OUTCOME_AUTHORISED	u32=1
 abi_reserved	const OUTCOME_CONFIRMED	u32=3
+abi_reserved	const OUTCOME_DROPPED	u32=6
+abi_reserved	const OUTCOME_HELD	u32=4
+abi_reserved	const OUTCOME_RELEASED	u32=5
 abi_reserved	const OUTCOME_SENT	u32=2
 abi_reserved	const OUTCOME_UNCERTAIN	u32=0
+abi_reserved	const PLACE_GUEST	u8=4
 abi_reserved	const PLACE_KERNEL	u8=1
 abi_reserved	const PLACE_REMOTE	u8=3
 abi_reserved	const PLACE_RING3	u8=2
@@ -2295,6 +2410,32 @@ abi_reserved	const REVOKE_DEADLINE_ARG	usize=1
 abi_reserved	const REVOKE_RECEIPT_REG	usize=2
 abi_reserved	const SPAWN_F_CLOSED	u32=64
 abi_reserved	const SPAWN_F_REHEARSE	u32=128
+abi_reserved	const STEP_ACTION_KIND	usize=10
+abi_reserved	const STEP_APPROVER	usize=8
+abi_reserved	const STEP_COUNTER	usize=9
+abi_reserved	const STEP_DEPENDS_ON	usize=4
+abi_reserved	const STEP_ENERGY	usize=12
+abi_reserved	const STEP_OUTCOME	usize=11
+abi_reserved	const STEP_RECORD_KIND	u8=0x0B
+abi_reserved	const action_kind::AGENT	u8=4
+abi_reserved	const action_kind::DRIVER	u8=2
+abi_reserved	const action_kind::HELPER	u8=3
+abi_reserved	const action_kind::UNTOLD	u8=0
+abi_reserved	const action_kind::UPDATE	u8=1
+abi_reserved	const approver::PERSON	u8=1
+abi_reserved	const approver::RULE	u8=3
+abi_reserved	const approver::SECOND_OWNER	u8=4
+abi_reserved	const approver::UNTOLD	u8=0
+abi_reserved	const approver::WITNESS	u8=2
+abi_reserved	const counter_kind::FETCH	u8=2
+abi_reserved	const counter_kind::LOG_IN	u8=5
+abi_reserved	const counter_kind::MESSAGE	u8=1
+abi_reserved	const counter_kind::PAY	u8=3
+abi_reserved	const counter_kind::PUT	u8=4
+abi_reserved	const counter_kind::UNTOLD	u8=0
+abi_reserved	const secret_op::FORGET	u64=23
+abi_reserved	const secret_op::SAVE	u64=21
+abi_reserved	const secret_op::USE	u64=22
 nicq	@status	report
 nicq	const ATTACH_FLAGS	u64=ATTACH_NEED_WAKEUP
 nicq	const ATTACH_NEED_WAKEUP	u64=1
@@ -2423,11 +2564,10 @@ libsys	field DmaMapping.coherent	#4 bool
 libsys	field DmaMapping.device	#0 CapRef<'a,Mmio>
 libsys	field DmaMapping.len	#3 u64
 libsys	field DmaMapping.region	#1 CapRef<'a,Shm>
+libsys	field EventRing.page	#1 SharedWords<'static,REGION_BYTES>
+libsys	field EventRing.ring	#0 SpscRing<'static>
 libsys	field FastRequest.handle	#0 usize
 libsys	field FastRequest.words	#1 [usize;FAST_IPC_MAX_WORDS]
-libsys	field FrameBuffer.base	#1 *const u8
-libsys	field FrameBuffer.bytes	#2 usize
-libsys	field FrameBuffer.cap	#0 azos_abi::cap::HandleWord
 libsys	field Here.at	#1 &'static[u8]
 libsys	field Here.dir	#0 CapRef<'static,Dir>
 libsys	field IoPorts.cap	#0 Cap<targets::IoPorts>
@@ -2450,9 +2590,8 @@ libsys	field Lock.data	#1 UnsafeCell<T>
 libsys	field Lock.held	#0 AtomicBool
 libsys	field LockGuard._t	#1 PhantomData<&'a mut T>
 libsys	field LockGuard.lock	#0 &'a Lock<T>
-libsys	field Mapped.base	#1 usize
-libsys	field Mapped.bytes	#2 usize
 libsys	field Mapped.cap	#0 CapRef<'static,Shm>
+libsys	field Mapped.map	#1 SharedMap<'static>
 libsys	field NicRings._rx	#1 Cap<Shm>
 libsys	field NicRings._tx	#2 Cap<Shm>
 libsys	field NicRings.frame_max	#6 usize
@@ -2460,9 +2599,9 @@ libsys	field NicRings.mac	#5 [u8;6]
 libsys	field NicRings.owed	#9 AtomicBool
 libsys	field NicRings.polled	#8 bool
 libsys	field NicRings.queue	#0 CapRef<'static,NicQueue>
-libsys	field NicRings.rx	#3 SpscBytes
+libsys	field NicRings.rx	#3 SpscBytes<'static>
 libsys	field NicRings.stamp	#7 u8
-libsys	field NicRings.tx	#4 SpscBytes
+libsys	field NicRings.tx	#4 BytesProducer<'static>
 libsys	field Offer.borrows	#1 usize
 libsys	field Offer.region	#0 Region
 libsys	field Own.members	#0 u32
@@ -2539,7 +2678,7 @@ libsys	fn DmaMapping::coherent	pub fn coherent(&self)->bool
 libsys	fn DmaMapping::len	pub fn len(&self)->u64
 libsys	fn EventRing::announce	pub fn announce(&mut self)->bool
 libsys	fn EventRing::drops	pub fn drops(&self)->u32
-libsys	fn EventRing::from_mapping	pub unsafe fn from_mapping(base:usize,len:usize)->Option<Self>
+libsys	fn EventRing::new	pub fn new(map:SharedMap<'static>)->Option<Self>
 libsys	fn EventRing::pop	pub fn pop(&mut self)->Option<u64>
 libsys	fn EventRing::woke	pub fn woke(&mut self)
 libsys	fn FrameBuffer::bytes	pub fn bytes(&self,len:usize)->&[u8]
@@ -2553,23 +2692,27 @@ libsys	fn IoPorts::write	pub fn write(&self,port:u16,bytes:u8,v:u32)->bool
 libsys	fn Listing::next	pub fn next(&mut self)->Result<Option<DirItem<'_>>,FsError>
 libsys	fn Loan::base	pub fn base(&self)->usize
 libsys	fn Loan::bytes	pub fn bytes(&self)->usize
-libsys	fn Loan::from_parts	pub unsafe fn from_parts(base:usize,bytes:usize)->Option<Loan>
-libsys	fn Loan::into_parts	pub fn into_parts(self)->(usize,usize)
+libsys	fn Loan::leak	pub fn leak(self)->Option<SharedMap<'static>>
 libsys	fn Loan::read	pub fn read(&self,off:usize,dst:&mut[u8])->usize
+libsys	fn Loan::reclaim	pub unsafe fn reclaim(map:SharedMap<'static>)->Option<Loan>
+libsys	fn Loan::shared	pub fn shared(&self)->Option<SharedMap<'_>>
 libsys	fn Loan::writable	pub fn writable(&self)->bool
 libsys	fn Lock::lock	pub fn lock(&self)->LockGuard<'_,T>
 libsys	fn Lock::new	pub const fn new(v:T)->Self
 libsys	fn LockGuard::leak	pub fn leak(self)->&'a mut T
 libsys	fn Mapped::cap	pub fn cap(&self)->CapRef<'_,Shm>
+libsys	fn Mapped::leak	pub fn leak(self)->(CapRef<'static,Shm>,SharedMap<'static>)
 libsys	fn Mapped::read	pub fn read(&self,off:usize,out:&mut[u8])->bool
 libsys	fn Mapped::read_words	pub fn read_words(&self,out:&mut[u32])->bool
+libsys	fn Mapped::shared	pub fn shared(&self)->SharedMap<'_>
 libsys	fn Mapped::write_words	pub fn write_words(&mut self,words:&[u32])->bool
 libsys	fn NicRings::frame_max	pub fn frame_max(&self)->usize
 libsys	fn NicRings::mac	pub fn mac(&self)->[u8;6]
+libsys	fn NicRings::push_parts	pub fn push_parts(&mut self,acq_ns:u64,head:&[u8],body:&[u8])->Publish
 libsys	fn NicRings::queue	pub fn queue(&self)->CapRef<'static,NicQueue>
-libsys	fn NicRings::rx	pub fn rx(&self)->SpscBytes
+libsys	fn NicRings::rx	pub fn rx(&self)->SpscBytes<'_>
 libsys	fn NicRings::stamp	pub fn stamp(&self)->u8
-libsys	fn NicRings::tx	pub fn tx(&self)->SpscBytes
+libsys	fn NicRings::tx	pub fn tx(&self)->&BytesProducer<'_>
 libsys	fn PiCondvar::broadcast	pub fn broadcast(&self,lock:&PiLock)->Result<(),Status>
 libsys	fn PiCondvar::new	pub const fn new()->Self
 libsys	fn PiCondvar::signal	pub fn signal(&self,lock:&PiLock)->Result<(),Status>
@@ -2636,7 +2779,7 @@ libsys	fn acquire	pub fn acquire(shm:impl Names<Shm>)->Result<Region,MemError>
 libsys	fn address	pub fn address()->Result<u32,NetError>
 libsys	fn adopt	pub fn adopt(handle:azos_abi::cap::HandleWord,end:End)->Option<PipeEnd>
 libsys	fn adopt_role	pub fn adopt_role(handle:azos_abi::cap::HandleWord,role:azos_abi::ushell::Role)->Option<PipeEnd>
-libsys	fn adopt_vdso	pub fn adopt_vdso(a1:usize)
+libsys	fn adopt_vdso	pub unsafe fn adopt_vdso(a1:usize)
 libsys	fn append	pub fn append(file:CapRef<'_,File,impl Has<Write>>,buf:&[u8])->Result<usize,IoError>
 libsys	fn authority	pub fn authority()->Option<CapRef<'static,Net>>
 libsys	fn azos_cap_close	pub extern "Rust" fn azos_cap_close(raw:azos_abi::cap::HandleWord)
@@ -2650,6 +2793,8 @@ libsys	fn call_msg	pub fn call_msg(ep:CapRef<'_,Endpoint>,msg:&mut MsgDesc)->Res
 libsys	fn call_sharing	pub fn call_sharing<T:CapTarget>(ep:CapRef<'_,Endpoint>,words:Words,sharing:CapRef<'_,T>,)->Result<Words,IpcError>
 libsys	fn call_word	pub fn call_word(ep:azos_abi::cap::HandleWord,msg:&mut MsgDesc)->Result<(),IpcError>
 libsys	fn cap	pub fn cap<K:azos_abi::cap::CapTarget>(as_role:Role)->Result<CapRef<'static,K>,TableError>
+libsys	fn capacity	pub fn capacity(p:PipeEnd)->usize
+libsys	fn claimed	pub fn claimed(p:PipeEnd)->usize
 libsys	fn clock_now	pub fn clock_now(id:ClockId)->Result<u64,ClockError>
 libsys	fn clock_now_checked	pub fn clock_now_checked(id:ClockId,layout_word:u32,page_mono:impl FnOnce()->u64,call_mono:impl FnOnce()->u64,offsets:impl FnOnce()->ClockOffsets,)->Result<u64,ClockError>
 libsys	fn close	pub fn close(cap:impl Handle)->Result<(),TableError> | pub fn close(p:PipeEnd)->Result<(),IoError>
@@ -2697,12 +2842,12 @@ libsys	fn frame_buffer_bytes	pub fn frame_buffer_bytes(ep:azos_abi::cap::HandleW
 libsys	fn frame_close	pub fn frame_close(ep:azos_abi::cap::HandleWord)->Result<(),u32>
 libsys	fn frame_next	pub fn frame_next(ep:azos_abi::cap::HandleWord,buf:&mut FrameBuffer)->Result<frame::Meta,u32>
 libsys	fn fsync	pub fn fsync(file:CapRef<'_,File,impl Rights>)->Result<(),IoError>
-libsys	fn futex_cmp_requeue_pi_addr	pub fn futex_cmp_requeue_pi_addr(cond:usize,nr_requeue:u32,pi:usize,expected:u32)->Result<u32,azos_abi::error::Status>
-libsys	fn futex_lock_pi_addr	pub fn futex_lock_pi_addr(addr:usize,timeout_ns:u64)->Result<(),Status>
-libsys	fn futex_requeue_addr	pub fn futex_requeue_addr(from:usize,nr_wake:u32,to:usize,nr_requeue:u32,expected:u32)->Result<(u32,u32),azos_abi::error::Status>
-libsys	fn futex_trylock_pi_addr	pub fn futex_trylock_pi_addr(addr:usize)->Result<(),Status>
-libsys	fn futex_unlock_pi_addr	pub fn futex_unlock_pi_addr(addr:usize)->Result<(),Status>
-libsys	fn futex_wait_requeue_pi_addr	pub fn futex_wait_requeue_pi_addr(cond:usize,expected:u32,timeout_ns:u64,pi:usize)->Result<bool,azos_abi::error::Status>
+libsys	fn futex_cmp_requeue_pi	pub fn futex_cmp_requeue_pi(cond:&AtomicU32,nr_requeue:u32,pi:&AtomicU32,expected:u32)->Result<u32,azos_abi::error::Status>
+libsys	fn futex_lock_pi	pub fn futex_lock_pi(word:&AtomicU32,timeout_ns:u64)->Result<(),Status>
+libsys	fn futex_requeue	pub fn futex_requeue(from:&AtomicU32,nr_wake:u32,to:&AtomicU32,nr_requeue:u32,expected:u32)->Result<(u32,u32),azos_abi::error::Status>
+libsys	fn futex_trylock_pi	pub fn futex_trylock_pi(word:&AtomicU32)->Result<(),Status>
+libsys	fn futex_unlock_pi	pub fn futex_unlock_pi(word:&AtomicU32)->Result<(),Status>
+libsys	fn futex_wait_requeue_pi	pub fn futex_wait_requeue_pi(cond:&AtomicU32,expected:u32,timeout_ns:u64,pi:&AtomicU32)->Result<bool,azos_abi::error::Status>
 libsys	fn has_nul	pub fn has_nul(s:&[u8])->bool
 libsys	fn header	pub fn header(id:u32,level:u16,op:u16)->u64
 libsys	fn here	pub fn here()->Result<Here,FsError>
@@ -2710,7 +2855,7 @@ libsys	fn i2c_transfer	pub fn i2c_transfer(ep:azos_abi::cap::HandleWord,out:&[u8
 libsys	fn info	pub fn info<T:CapTarget>(cap:CapRef<'_,T,impl Rights>)->Result<CapInfo,TableError>
 libsys	fn init	pub unsafe extern "C" fn init(word:usize)
 libsys	fn inspect_map	pub fn inspect_map(key:u32)->Result<&'static[core::sync::atomic::AtomicU64],call_error::MemError>
-libsys	fn invoke	pub fn invoke(handle:azos_abi::cap::HandleWord,op:u16,w:[u64;4])->(isize,[u64;4])
+libsys	fn invoke	pub unsafe fn invoke(handle:azos_abi::cap::HandleWord,op:u16,w:[u64;4])->(isize,[u64;4])
 libsys	fn ioport_close	pub fn ioport_close(ports:IoPorts)->Result<(),DeviceError>
 libsys	fn ioport_enable	pub fn ioport_enable(ports:CapRef<'_,targets::IoPorts>)->Result<(),DeviceError>
 libsys	fn ioport_open	pub fn ioport_open(first:u16,count:u16)->Result<IoPorts,DeviceError>
@@ -2744,8 +2889,10 @@ libsys	fn map	pub fn map(shm:impl Names<Shm>)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon	pub fn map_anon(len:usize,prot:Prot)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon_at	pub fn map_anon_at(at:NonNull<u8>,len:usize,prot:Prot,flags:MapFlags)->Result<NonNull<u8>,MemError>
 libsys	fn map_anon_with	pub fn map_anon_with(len:usize,prot:Prot,flags:MapFlags)->Result<NonNull<u8>,MemError>
+libsys	fn map_guarded	pub fn map_guarded(len:usize,prot:Prot)->Result<NonNull<u8>,MemError>
 libsys	fn map_region	pub fn map_region(key:u32)->Result<(*const u8,usize),call_error::MemError>
-libsys	fn map_x	pub fn map_x(token:u64,addr:u64,len:u64)->Result<(),Status>
+libsys	fn map_whole	pub fn map_whole(shm:CapRef<'static,Shm>)->Result<(Region,SharedMap<'static>),MemError>
+libsys	fn map_x	pub unsafe fn map_x(token:u64,addr:u64,len:u64)->Result<(),Status>
 libsys	fn mapped	pub fn mapped(bytes:usize)->Result<Mapped,MemError>
 libsys	fn memory	pub fn memory()->Result<DomainMemory,DomainError>
 libsys	fn mkdir_at	pub fn mkdir_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<(),FsError>
@@ -2756,7 +2903,7 @@ libsys	fn msi_unbind	pub fn msi_unbind(dev:&Device,vector:u16,port:CapRef<'_,Por
 libsys	fn name_beneath	pub fn name_beneath<'p>(at:&[u8],path:&'p[u8])->Option<&'p[u8]>
 libsys	fn narrow	pub fn narrow<T:CapTarget>(cap:CapRef<'_,T>,rights:CapPerms,classes:u16,expiry_ns:u64)->Result<Cap<T>,TableError>
 libsys	fn nicq	pub fn nicq(resource:u32)->Result<CapRef<'static,NicQueue>,DeviceError>
-libsys	fn nicq_attach	pub fn nicq_attach(queue:CapRef<'static,NicQueue>,rx:Cap<Shm>,tx:Cap<Shm>,bytes:usize)->Result<NicRings,DeviceError>
+libsys	fn nicq_attach	pub fn nicq_attach(queue:CapRef<'static,NicQueue>,slots:u32)->Result<NicRings,DeviceError>
 libsys	fn nicq_join	pub fn nicq_join(rings:&NicRings,mac:[u8;6])->Result<(),DeviceError>
 libsys	fn nicq_kick	pub fn nicq_kick(queue:CapRef<'_,NicQueue>)->Result<u32,DeviceError>
 libsys	fn nicq_leave	pub fn nicq_leave(rings:&NicRings,mac:[u8;6])->Result<(),DeviceError>
@@ -2795,7 +2942,7 @@ libsys	fn reap_any	pub fn reap_any(timeout_ns:u64)->Result<(TaskId,ExitNote),Wai
 libsys	fn recv	pub fn recv(stream:impl Names<NetStream>,buf:&mut[u8])->Result<usize,NetError>
 libsys	fn recv_from	pub fn recv_from(port:impl Names<NetDatagram>,buf:&mut[u8],from:Option<&mut SockAddr>)->Result<usize,NetError>
 libsys	fn region_of	pub fn region_of(p:PipeEnd)->Result<(azos_abi::cap::HandleWord,End),IoError>
-libsys	fn release	pub fn release(shm:impl HandleOf<Shm>)->Result<(),MemError>
+libsys	fn release	pub fn release<R:Rights>(shm:Cap<Shm,R>)->Result<(),MemError>
 libsys	fn rename_as	pub fn rename_as(dir:CapRef<'_,Dir>,from:&[u8],to:&[u8],mode:RenameMode)->Result<(),FsError>
 libsys	fn rename_at	pub fn rename_at(dir:CapRef<'_,Dir>,from:&[u8],to:&[u8])->Result<(),FsError>
 libsys	fn reply	pub fn reply(handle:u64,words:Words)->Result<(),IpcError>
@@ -2822,10 +2969,11 @@ libsys	fn sensor_describe	pub fn sensor_describe(ep:azos_abi::cap::HandleWord,in
 libsys	fn sensor_read	pub fn sensor_read(ep:azos_abi::cap::HandleWord,buf:&mut[u8])->Result<Sample,u32>
 libsys	fn served_endpoint	pub fn served_endpoint(name:&[u8])->Option<u64>
 libsys	fn set_size	pub fn set_size(file:CapRef<'_,File,impl Has<Write>>,len:u64)->Result<(),IoError>
-libsys	fn set_thread_pointer	pub fn set_thread_pointer(base:u64)->Result<(),Status>
+libsys	fn set_thread_pointer	pub unsafe fn set_thread_pointer(base:u64)->Result<(),Status>
 libsys	fn set_times_at	pub fn set_times_at(dir:CapRef<'_,Dir>,name:&[u8],atime:Option<u64>,mtime:Option<u64>)->Result<(),FsError>
 libsys	fn setup	pub fn setup()->Result<Ring<'static>,RingError>
 libsys	fn setup_sized	pub fn setup_sized(entries:u32)->Result<Ring<'static>,RingError>
+libsys	fn shared_region	pub fn shared_region(key:u32)->Result<SharedMap<'static>,call_error::MemError>
 libsys	fn sleep	pub fn sleep(ms:u64)
 libsys	fn sleep_for	pub fn sleep_for(ns:u64)->Result<Sleep,SleepError>
 libsys	fn sleep_until	pub fn sleep_until(deadline_ns:u64)->Result<Sleep,SleepError>
@@ -2836,7 +2984,7 @@ libsys	fn spawn	pub fn spawn(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut
 libsys	fn spawn_unheld	pub fn spawn_unheld(launch:CapRef<'_,Launch>,path:&[u8],req:Option<&mut[u8]>)->Result<TaskId,SpawnError>
 libsys	fn started	pub fn started(text:u64)->Result<bool,Status>
 libsys	fn startup_dir	pub fn startup_dir()->Option<CapRef<'static,Dir>>
-libsys	fn startup_init	pub fn startup_init(a1:usize)->bool
+libsys	fn startup_init	pub fn startup_init(a1:StartupWord)->bool
 libsys	fn stat	pub fn stat(file:CapRef<'_,File,impl Rights>)->Result<Stat,IoError>
 libsys	fn stat_at	pub fn stat_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<Stat,FsError>
 libsys	fn statfs_at	pub fn statfs_at(dir:CapRef<'_,Dir>,name:&[u8],out:&mut[u8])->Result<(),FsError>
@@ -2847,12 +2995,12 @@ libsys	fn subdir	pub fn subdir(dir:CapRef<'_,Dir>,name:&[u8],rights:DirRights)->
 libsys	fn succeeded	pub fn succeeded<T>(r:azos_idl::Result<Out<T>>)->bool
 libsys	fn sup_give_up	pub fn sup_give_up(dead:CapRef<'_,targets::Domain>)->Result<(),Status>
 libsys	fn swap	pub fn swap(row:&[u8])->Result<Cap<Swap>,TableError>
-libsys	fn syscall	pub fn syscall(nr:u64,a:[usize;6])->isize
+libsys	fn syscall	pub unsafe fn syscall(nr:u64,a:[usize;6])->isize
 libsys	fn task_id	pub fn task_id()->Result<TaskId,DomainError>
 libsys	fn task_id_with_pmm_snapshot	pub fn task_id_with_pmm_snapshot()->Result<TaskId,DomainError>
 libsys	fn taskinfo	pub fn taskinfo(out:&mut[u8])->Result<usize,call_error::DomainError>
 libsys	fn thread_exit	pub fn thread_exit(code:i32)->!
-libsys	fn trace_ctl	pub fn trace_ctl(cap:impl caps::Names<targets::Trace>,op:u16,arg:u64)->Result<usize,Status>
+libsys	fn trace_ctl	pub fn trace_ctl<const OP:u16>(cap:impl caps::Names<targets::Trace>,arg:u64)->Result<usize,Status>
 libsys	fn trim	pub fn trim(task:CapRef<'_,Domain>,pages:u32,wait_ms:u32)->Result<(),DomainError>
 libsys	fn trim_request	pub fn trim_request(ev:&Event)->Option<Trim>
 libsys	fn truncate_at	pub fn truncate_at(dir:CapRef<'_,Dir>,name:&[u8],len:u64)->Result<(),FsError>
@@ -2861,6 +3009,7 @@ libsys	fn try_write	pub fn try_write(p:PipeEnd,buf:&[u8])->Result<usize,IoError>
 libsys	fn unbind	pub fn unbind(port:CapRef<'_,Port>,kind:Kind,key:u64)->Result<(),PortError>
 libsys	fn unlink_at	pub fn unlink_at(dir:CapRef<'_,Dir>,name:&[u8])->Result<(),FsError>
 libsys	fn unmap_anon	pub unsafe fn unmap_anon(at:NonNull<u8>,len:usize)->Result<(),MemError>
+libsys	fn unmap_guarded	pub unsafe fn unmap_guarded(at:NonNull<u8>,len:usize)->Result<(),MemError>
 libsys	fn unobserve	pub fn unobserve(port:CapRef<'_,Port>,domain:CapRef<'_,Domain>,key:u64)->Result<(),PortError>
 libsys	fn uptime	pub fn uptime()->u64
 libsys	fn uptime_ecall	pub fn uptime_ecall()->u64
@@ -2896,9 +3045,9 @@ libsys	struct Device	repr(Rust) fields=1
 libsys	struct DirRead	repr(Rust) fields=2
 libsys	struct DmaMapping	repr(Rust) fields=5
 libsys	struct Ep	repr(Rust) tuple(azos_abi::cap::HandleWord)
-libsys	struct EventRing	repr(Rust) tuple(SpscRing)
+libsys	struct EventRing	repr(Rust) fields=2
 libsys	struct FastRequest	repr(Rust) fields=2
-libsys	struct FrameBuffer	repr(Rust) fields=3
+libsys	struct FrameBuffer	repr(Rust) tuple(crate::mem::Mapped)
 libsys	struct Here	repr(Rust) fields=2
 libsys	struct IoPorts	repr(Rust) fields=3
 libsys	struct KitDma	repr(Rust) fields=1
@@ -2907,7 +3056,7 @@ libsys	struct Listing	repr(Rust) fields=6
 libsys	struct Loan	repr(Rust) fields=3
 libsys	struct Lock	repr(C) fields=2
 libsys	struct LockGuard	repr(Rust) fields=2
-libsys	struct Mapped	repr(Rust) fields=3
+libsys	struct Mapped	repr(Rust) fields=2
 libsys	struct NicRings	repr(Rust) fields=10
 libsys	struct Offer	repr(Rust) fields=2
 libsys	struct Own	repr(Rust) fields=3
@@ -2923,6 +3072,7 @@ libsys	struct RingStats	repr(Rust) fields=3
 libsys	struct Scratch	repr(Rust) tuple(Mapped)
 libsys	struct Spawned	repr(Rust) fields=2
 libsys	struct Stack	repr(C,align(16)) tuple([u8;N])
+libsys	struct StartupWord	repr(transparent) tuple(usize)
 libsys	struct Stop	repr(Rust) fields=3
 libsys	struct TaskId	repr(Rust) tuple(u32)
 libsys	struct TaskPage	repr(Rust) fields=1
@@ -3137,9 +3287,15 @@ libsys	use azos_ktest::all	re-export
 libsys	use azos_libsys_macros::main	re-export
 libsys	use azos_libsys_macros::test	re-export
 libsys	use azos_rings::region::*	re-export
+libsys	use azos_rt_core::Name	re-export
 libsys	use azos_rt_core::futex	re-export
 libsys	use azos_rt_core::invoke	re-export
+libsys	use azos_rt_core::invoke_args	re-export
 libsys	use azos_rt_core::invoke_desc	re-export
+libsys	use azos_rt_core::invoke_name	re-export
+libsys	use azos_rt_core::invoke_reads	re-export
+libsys	use azos_rt_core::invoke_values	re-export
+libsys	use azos_rt_core::invoke_writes	re-export
 libsys	use azos_rt_core::pipe_end::MAX_PIPES	re-export
 libsys	use azos_rt_core::pipe_end::PipeEnd	re-export
 libsys	use azos_rt_core::startup::Lend	re-export
@@ -3152,6 +3308,12 @@ libsys	use azos_rt_core::startup::personality_blob	re-export
 libsys	use azos_rt_core::startup::role	re-export
 libsys	use azos_rt_core::startup::startup_at	re-export
 libsys	use caps::CapInfo	re-export
+libsys	use checked::Name	re-export
+libsys	use checked::invoke_args	re-export
+libsys	use checked::invoke_name	re-export
+libsys	use checked::invoke_reads	re-export
+libsys	use checked::invoke_values	re-export
+libsys	use checked::invoke_writes	re-export
 libsys	use lock::Claim	re-export
 libsys	use lock::Lock	re-export
 libsys	use lock::LockGuard	re-export
@@ -3388,7 +3550,7 @@ idl	iface InferLog	id=0x4946_4C47,level=1
 idl	iface Input	id=0x494E_5054,level=1
 idl	iface Keys	id=0x4B45_5953,level=1
 idl	iface LinkKey	id=0x4C4B_4559,level=2
-idl	iface Login	id=0x4C4F_474E,level=2,words=8
+idl	iface Login	id=0x4C4F_474E,level=3,words=8
 idl	iface MemCtl	id=0x4D43_544C,level=1
 idl	iface Motor	id=0x4D4F_5452,level=2,words=4
 idl	iface Names	id=0x4E41_4D45,level=1
@@ -3522,6 +3684,7 @@ idl	method Input.take_focus	#[op=1]fn take_focus(&mut self)->Out<FocusLease>
 idl	method Input.trusted	#[op=3]#[idempotent]fn trusted(&mut self)->Out<TrustedLease>
 idl	method Keys.derive	#[op=3]fn derive(&mut self,parent:u32,label:[u64;NAME_WORDS],policy:Policy)->Out<u32>
 idl	method Keys.destroy	#[op=10]fn destroy(&mut self,key:u32)->Out<()>
+idl	method Keys.device_answer	#[op=20]fn device_answer(&mut self,device:u64,yes:u32)->Out<()>
 idl	method Keys.first_user	#[op=18]fn first_user(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS],code:u64)->Out<u64>
 idl	method Keys.generate	#[op=1]fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
 idl	method Keys.import	#[op=2]fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
@@ -3535,6 +3698,7 @@ idl	method Keys.public	#[op=4]fn public(&mut self,key:u32)->Out<[u64;BLOCK_WORDS
 idl	method Keys.seal	#[op=6]fn seal(&mut self,key:u32,data:[u64;BLOCK_WORDS])->Out<[u64;SEALED_WORDS]>
 idl	method Keys.sign	#[op=5]fn sign(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
 idl	method Keys.sign_kex	#[op=17]fn sign_kex(&mut self,key:u32,buf:Cap<KeyBuf>,len:u32)->Out<u32>
+idl	method Keys.ssh_key	#[op=19]fn ssh_key(&mut self,key:[u64;BLOCK_WORDS])->Out<()>
 idl	method Keys.unseal	#[op=7]fn unseal(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<[u64;BLOCK_WORDS]>
 idl	method Keys.unwrap	#[op=9]fn unwrap(&mut self,key:u32,sealed:[u64;SEALED_WORDS])->Out<u32>
 idl	method Keys.wrap	#[op=8]fn wrap(&mut self,key:u32,target:u32)->Out<[u64;SEALED_WORDS]>
@@ -3542,9 +3706,13 @@ idl	method LinkKey.companion_pk	#[op=3]fn companion_pk(&mut self)->Out<[u64;KEY_
 idl	method LinkKey.link_dh	#[op=6]fn link_dh(&mut self,peer:[u64;KEY_WORDS])->Out<[u64;KEY_WORDS]>
 idl	method LinkKey.node_dh	#[op=5]fn node_dh(&mut self,peer:[u64;KEY_WORDS])->Out<[u64;KEY_WORDS]>
 idl	method LinkKey.peer_pk	#[op=7]fn peer_pk(&mut self,node:u32)->Out<[u64;KEY_WORDS]>
+idl	method Login.allow_usb	#[op=5]fn allow_usb(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS],claim:u64)->u32
 idl	method Login.end	#[op=3]fn end(&mut self)->u32
 idl	method Login.first	#[op=4]fn first(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS],code:u64)->u32
 idl	method Login.login	#[op=2]fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS])->u32
+idl	method Login.offer_key	#[op=7]fn offer_key(&mut self,key:[u64;KEY_WORDS])
+idl	method Login.refuse_usb	#[op=6]fn refuse_usb(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS],claim:u64)->u32
+idl	method Login.ssh_key	#[op=8]fn ssh_key(&mut self,user:[u64;NAME_WORDS],credential:[u64;CREDENTIAL_WORDS],act:u32)->[u64;KEY_REPLY_WORDS]
 idl	method Login.state	#[op=1]#[idempotent]fn state(&self)->u32
 idl	method MemCtl.set_nonvolatile	#[op=2]#[idempotent]fn set_nonvolatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
 idl	method MemCtl.set_volatile	#[op=1]#[idempotent]fn set_volatile(&mut self,mem:Cap<VolatileMem>)->Out<bool>
@@ -4272,7 +4440,7 @@ image	tag azos.slot=	domain
 topology	@status	report
 topology	const ACTUATOR_ROW_MINOR	u16=Minor::ActuatorKeys.number()
 topology	const CAPS_FORMAT_MAX	u8=1
-topology	const CAPS_FORMAT_MINOR	u16=35
+topology	const CAPS_FORMAT_MINOR	u16=37
 topology	const CONFIG_SIG_DOMAIN	[u8;16]=*b"AZOS-CFG-SIG-v02"
 topology	const CONFIG_SIG_LEN	usize=4+1+1+2+crate::device_record::DEVICE_ID_LEN+8+SIG_LEN
 topology	const CONFIG_SIG_MAGIC	[u8;4]=*b"KCFG"
@@ -4289,6 +4457,7 @@ topology	const IMAGE_ROW_MINOR	u16=Minor::ImageKey.number()
 topology	const INSTALL_ROW_MINOR	u16=Minor::InstallKeys.number()
 topology	const IRQ_THREAD_MINOR	u16=Minor::IrqThreads.number()
 topology	const LEGACY_PEER_MEASUREMENT_BELOW	u16=Minor::PeerMeasurement.number()
+topology	const LOGIN_ADMIN_MINOR	u16=Minor::LoginAdmin.number()
 topology	const LaunchSet::ALL	LaunchSet=LaunchSet{safe_mode:false,minimal:false,signed:false}
 topology	const NET_GRANT_MINOR	u16=Minor::NetGrant.number()
 topology	const OPERATOR_ROTATION_MINOR	u16=Minor::OperatorRotation.number()
@@ -4316,6 +4485,7 @@ topology	enum SourcePolicy	repr(Rust)
 topology	kw abi	key
 topology	kw action	key
 topology	kw addr	key
+topology	kw admin	key
 topology	kw admission_control	key
 topology	kw admit	key
 topology	kw aead	key
@@ -4371,6 +4541,8 @@ topology	kw filled_by	key
 topology	kw firmware	key
 topology	kw floor_now	key
 topology	kw format	key
+topology	kw guest	key
+topology	kw has_exit	key
 topology	kw hc	key
 topology	kw height	key
 topology	kw id	key
@@ -4381,6 +4553,7 @@ topology	kw install	key
 topology	kw instances	key
 topology	kw irq_return	key
 topology	kw irreversible	key
+topology	kw is_counter	key
 topology	kw isa	key
 topology	kw isolated	key
 topology	kw isolcpus	key
@@ -4396,7 +4569,6 @@ topology	kw level	key
 topology	kw link_budget	key
 topology	kw locked	key
 topology	kw log	key
-topology	kw lx_class	key
 topology	kw mac	key
 topology	kw mailbox	key
 topology	kw masters	key
@@ -4514,10 +4686,13 @@ topology	kw width	key
 topology	kw window_us	key
 topology	reservation [image.NAME]	name
 topology	reservation abi	name
+topology	reservation domain	name
 topology	reservation dtb	name
 topology	reservation floor_now	name
 topology	reservation format	name
-topology	reservation lx_class	name
+topology	reservation has_exit	name
+topology	reservation is_counter	name
+topology	reservation label	name
 topology	reservation nicq.<nic>.<q>	name
 topology	reservation ops	name
 topology	reservation personality	name
@@ -4540,6 +4715,7 @@ topology	variant Minor::InstallKeys	=8
 topology	variant Minor::IrqThreads	=29
 topology	variant Minor::IrqVectors	=17
 topology	variant Minor::LazyStart	=1
+topology	variant Minor::LoginAdmin	=37
 topology	variant Minor::LoginKeys	=6
 topology	variant Minor::NetGrant	=23
 topology	variant Minor::OperatorRotation	=11
@@ -4620,23 +4796,6 @@ ext_api	variant BootHook::Enforcer	#5 (&'static Enforcer)
 ext_api	variant BootHook::RecoveryCommand	#8 (&'static RecoveryCommand)
 ext_api	variant BootHook::SecurityReport	#7 (fn())
 ext_api	variant BootHook::Tasks	#3 (fn(EnableLine))
-lx_host	@status	report
-lx_host	const HOST_ABI_MINOR	u32=0
-lx_host	const HOST_ABI_VERSION	u32=1
-lx_host	sig lxh_alloc	extern "C" fn(usize,usize)->*mut u8
-lx_host	sig lxh_free	extern "C" fn(*const u8)
-lx_host	sig lxh_hwcap	extern "C" fn()->u64
-lx_host	sig memcmp	unsafe extern "C" fn(*const u8,*const u8,usize)->i32
-lx_host	sig memcpy	unsafe extern "C" fn(*mut u8,*const u8,usize)->*mut u8
-lx_host	sig memmove	unsafe extern "C" fn(*mut u8,*const u8,usize)->*mut u8
-lx_host	sig memset	unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8
-lx_host	sym lxh_alloc	export
-lx_host	sym lxh_free	export
-lx_host	sym lxh_hwcap	export
-lx_host	sym memcmp	export
-lx_host	sym memcpy	export
-lx_host	sym memmove	export
-lx_host	sym memset	export
 hyp	@status	report
 hyp	const hyp::ABI_MINOR	u64=0
 hyp	const hyp::ABI_VERSION	u64=1
@@ -5203,6 +5362,7 @@ kconfig	ENTROPY_CPU_RETRIES	int
 kconfig	ENTROPY_CPU_SOURCE_CREDIT	bool
 kconfig	ENTROPY_CPU_SOURCE_MIX	bool
 kconfig	ENTROPY_CPU_SOURCE_OFF	bool
+kconfig	ENTROPY_CREDITED	bool
 kconfig	ENTROPY_DT_SEED_CREDIT	bool
 kconfig	ENTROPY_DT_SEED_MIX	bool
 kconfig	ENTROPY_DT_SEED_OFF	bool
@@ -5213,6 +5373,7 @@ kconfig	ENTROPY_JITTER_ASSESSED	bool
 kconfig	ENTROPY_JITTER_SOURCE_CREDIT	bool
 kconfig	ENTROPY_JITTER_SOURCE_MIX	bool
 kconfig	ENTROPY_JITTER_SOURCE_OFF	bool
+kconfig	ENTROPY_OUTSIDE_CREDIT	bool
 kconfig	ENTROPY_RING3_FEED_CREDIT	bool
 kconfig	ENTROPY_RING3_FEED_MIX	bool
 kconfig	ENTROPY_SEED_SOURCE_CREDIT	bool
@@ -5277,7 +5438,6 @@ kconfig	FIREWALL_TCP_TIMEOUT_S	int
 kconfig	FIREWALL_UDP_TIMEOUT_S	int
 kconfig	FLIGHT_CONTROL_UNPROVEN	bool
 kconfig	FLIGHT_TOOL_DRIVETRAIN	bool
-kconfig	FOREIGN_DRIVERS_LX	bool
 kconfig	FP_HARDFLOAT_D	bool
 kconfig	FP_NEON	bool
 kconfig	FP_RVV	bool
@@ -5335,7 +5495,6 @@ kconfig	GROUP_THREADS_MAX	int
 kconfig	HAS_RVV	bool
 kconfig	HDMI_HEIGHT	int
 kconfig	HDMI_WIDTH	int
-kconfig	HELLOC_WORK_PAGES	int
 kconfig	HMI_TRUSTED_PLANE	bool
 kconfig	HMI_TRUSTED_SERIAL	bool
 kconfig	HUNG_ACTION_NONE	bool
@@ -5539,6 +5698,8 @@ kconfig	KTRACE_TS_CYCLES	bool
 kconfig	KTRACE_TS_TIMEBASE	bool
 kconfig	LAT_FAT_SMOKE	bool
 kconfig	LAT_TRACE	bool
+kconfig	LAUNCH_NAMES_MAX	int
+kconfig	LAUNCH_PACKAGES_MAX	int
 kconfig	LAZY_START	bool
 kconfig	LAZY_START_WAITERS	int
 kconfig	LINK_PROVISIONING_ENFORCED	bool
@@ -5599,15 +5760,8 @@ kconfig	LOG_LEVEL_WARN	bool
 kconfig	LOG_QUEUES	int
 kconfig	LOG_QUEUE_ENTRIES	int
 kconfig	LOG_QUEUE_SAFETY_RESERVE	int
-kconfig	LXSRV_WORK_PAGES	int
 kconfig	LXTHR_WORK_PAGES	int
 kconfig	LX_ET_DYN_BASE	hex
-kconfig	LX_MODULES_PER_SERVER	int
-kconfig	LX_MODULE_MAP_PER_ID	bool
-kconfig	LX_MODULE_POSTRELOC_DIGEST	bool
-kconfig	LX_MODULE_TOKENS	int
-kconfig	LX_SERVER_PER_DEVICE	bool
-kconfig	LX_SERVER_SKELETON	bool
 kconfig	MANAGER_LOST_RESET	bool
 kconfig	MANAGER_LOST_SAFE_MODE	bool
 kconfig	MAX_CAPS_PER_TASK	int
@@ -5666,6 +5820,7 @@ kconfig	MM_COMPACT_BUDGET_PAGES	int
 kconfig	MM_COMPACT_INTERVAL_MS	int
 kconfig	MM_COMPRESS_ALGO_WKDM	bool
 kconfig	MM_DEMAND_PAGING	bool
+kconfig	MM_DEVICE_WINDOW_MAX_MIB	int
 kconfig	MM_FILE_CACHE_DOMAIN_PCT	int
 kconfig	MM_FILE_CACHE_PCT	int
 kconfig	MM_HW_DIRTY	bool
@@ -5708,6 +5863,8 @@ kconfig	MM_SWAP_FULL_PCT	int
 kconfig	MM_SWAP_PARTITION	string
 kconfig	MM_SWAP_SEGMENTS	int
 kconfig	MM_THP_RESV	bool
+kconfig	MM_VA_QUARANTINE_MIB	int
+kconfig	MM_VA_QUARANTINE_RANGES	int
 kconfig	MM_ZPOOL_DOMAIN_KIB	int
 kconfig	MM_ZPOOL_ENTRIES	int
 kconfig	MM_ZPOOL_MAX_RATIO_PCT	int
@@ -5780,6 +5937,8 @@ kconfig	OTA_BOOT_GOOD_DELAY_S	int
 kconfig	OTA_BOOT_GOOD_STEADY_S	int
 kconfig	OTA_FLOOR_BOOTMETA	bool
 kconfig	OTA_FLOOR_TPM_NV	bool
+kconfig	OTA_FLOOR_UNREADABLE_REFUSE	bool
+kconfig	OTA_FLOOR_UNREADABLE_VOLUME	bool
 kconfig	OTA_LOADER_ATTESTS_SLOT	bool
 kconfig	OTA_MAX_IMAGE_SIZE_MB	int
 kconfig	OTA_PLATFORM	int
@@ -5834,6 +5993,8 @@ kconfig	PMM_PCP_BATCH	int
 kconfig	PMM_PCP_HIGH	int
 kconfig	PMM_TYPE_ZONES	bool
 kconfig	PMM_ZONE_MAX_PAGES	int
+kconfig	PMM_ZONE_PAGE_TABLE_PCT	int
+kconfig	PMM_ZONE_RING_PCT	int
 kconfig	PMP_REGIONS_RESERVED	int
 kconfig	PMU_USER	bool
 kconfig	PORT_DOMAIN_CHUNKS	int
@@ -5878,6 +6039,7 @@ kconfig	PS2_WAIT_SPINS	int
 kconfig	PSTORE_SIZE_KB	int
 kconfig	PTPD	bool
 kconfig	PTPD_DOMAIN	int
+kconfig	PTPD_MASTER_HOLD_WINDOWS	int
 kconfig	PTPD_NIC_PATH	string
 kconfig	PTPD_NIC_QUEUE	int
 kconfig	PTPD_RING_SLOTS	int
@@ -5920,7 +6082,6 @@ kconfig	RC_STICK_FULL_SCALE_PCT	int
 kconfig	RC_SWITCH_HIGH_US	int
 kconfig	RECEIPT_PROVENANCE	bool
 kconfig	RECOVERY_CONSOLE	bool
-kconfig	RELIBC	bool
 kconfig	RG_WORK_PAGES	int
 kconfig	RING3_MEM_PAGES_DEFAULT	int
 kconfig	RISCV64_LEVEL_RV64GC	bool
@@ -6145,11 +6306,13 @@ kconfig	SECURITY_WEAKER_CLOCK_FIRST_STEP_MAX_S	bool
 kconfig	SECURITY_WEAKER_CONSOLE_FIRST_USER	bool
 kconfig	SECURITY_WEAKER_CONSOLE_LOCKDOWN	bool
 kconfig	SECURITY_WEAKER_CONSOLE_LOGIN	bool
+kconfig	SECURITY_WEAKER_CRASHDUMP	bool
 kconfig	SECURITY_WEAKER_DECISION_REFUSALS_DURABLE	bool
 kconfig	SECURITY_WEAKER_DEVICE_FAIL_CLOSED	bool
 kconfig	SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT	bool
 kconfig	SECURITY_WEAKER_DTB_FROM_IMAGE	bool
 kconfig	SECURITY_WEAKER_ELF_REFUSE_BAD_PROPERTIES	bool
+kconfig	SECURITY_WEAKER_ENTROPY_OUTSIDE_CREDIT	bool
 kconfig	SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED	bool
 kconfig	SECURITY_WEAKER_ESTOP_DEV_RELEASE	bool
 kconfig	SECURITY_WEAKER_EXEC_REMOVABLE_REHASH	bool
@@ -6170,13 +6333,15 @@ kconfig	SECURITY_WEAKER_KEY_ROTATION	bool
 kconfig	SECURITY_WEAKER_KHEAP_MTE_SYNC	bool
 kconfig	SECURITY_WEAKER_KLOG	bool
 kconfig	SECURITY_WEAKER_LINK_PROVISIONING_ENFORCED	bool
-kconfig	SECURITY_WEAKER_LX_SERVER_PER_DEVICE	bool
 kconfig	SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX	bool
 kconfig	SECURITY_WEAKER_MM_BORROW_MIN_KIB	bool
+kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_MIB	bool
+kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_RANGES	bool
 kconfig	SECURITY_WEAKER_NET_NICQ_ETH_NAMES	bool
 kconfig	SECURITY_WEAKER_NTPD_MIN_SOURCES	bool
 kconfig	SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD	bool
 kconfig	SECURITY_WEAKER_OTA_FLOOR_TPM_NV	bool
+kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_REFUSE	bool
 kconfig	SECURITY_WEAKER_OTA_SIG_MANDATORY	bool
 kconfig	SECURITY_WEAKER_PKG_FETCH_TFTP	bool
 kconfig	SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE	bool
@@ -6198,8 +6363,10 @@ kconfig	SECURITY_WEAKER_SEC_LOG	bool
 kconfig	SECURITY_WEAKER_SEC_LOG_IMAGE	bool
 kconfig	SECURITY_WEAKER_SSHD_REQUIRE_STRICT_KEX	bool
 kconfig	SECURITY_WEAKER_SSHD_SEALED_REFUSALS	bool
+kconfig	SECURITY_WEAKER_STOP_STATE_TPM	bool
 kconfig	SECURITY_WEAKER_SYSCALL_VDSO_ONLY	bool
 kconfig	SECURITY_WEAKER_SYSIMAGE_CRYPTO	bool
+kconfig	SECURITY_WEAKER_SYSIMAGE_PLACE_REQUIRE	bool
 kconfig	SECURITY_WEAKER_TOPOLOGY_DEFERRED_ROWS	bool
 kconfig	SECURITY_WEAKER_TOPOLOGY_DEVICE_ALLOW	bool
 kconfig	SECURITY_WEAKER_TOPOLOGY_EARLY_FLOOR	bool
@@ -6208,7 +6375,10 @@ kconfig	SECURITY_WEAKER_TOPOLOGY_FLOOR_REFUSE_UNREADABLE	bool
 kconfig	SECURITY_WEAKER_TOPOLOGY_MISSING_IMAGE_SAFE_MODE	bool
 kconfig	SECURITY_WEAKER_TOPOLOGY_SOURCE_SIGNED_REQUIRED	bool
 kconfig	SECURITY_WEAKER_TPM	bool
+kconfig	SECURITY_WEAKER_TPM_ABSENT_GO_ON	bool
+kconfig	SECURITY_WEAKER_TPM_ABSENT_REFUSE	bool
 kconfig	SECURITY_WEAKER_USB_ADMIT_WITHOUT_ROWS	bool
+kconfig	SECURITY_WEAKER_USB_APPROVE	bool
 kconfig	SECURITY_WEAKER_USB_FAULT_BAN	bool
 kconfig	SECURITY_WEAKER_USB_HID_ADMIT	bool
 kconfig	SECURITY_WEAKER_USB_HID_REFUSE_COMPOSITE	bool
@@ -6224,11 +6394,13 @@ kconfig	SECURITY_WEAKER_X86_CET_IBT_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_CET_SHSTK_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_INTR_REMAP_REQUIRE	bool
 kconfig	SECURITY_WEAKER_X86_IOMMU_REQUIRED	bool
+kconfig	SECURITY_WEAKER_X86_ISOLATE_KERNEL_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_BHI_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_GDS_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_L1TF_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_MDS_TAA_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_MELTDOWN_NEVER	bool
+kconfig	SECURITY_WEAKER_X86_MIT_MELTDOWN_REQUIRE	bool
 kconfig	SECURITY_WEAKER_X86_MIT_RETBLEED_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_RFDS_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_MIT_SPECTRE_V2_NEVER	bool
@@ -6306,6 +6478,7 @@ kconfig	SSHD_REQUIRE_STRICT_KEX	bool
 kconfig	SSHD_SEALED_REFUSALS	bool
 kconfig	SSHD_USER_SESSION	bool
 kconfig	SSHD_WORK_PAGES	int
+kconfig	STOP_STATE_TPM	bool
 kconfig	STRESS_PHASES	int
 kconfig	STRESS_RUN	bool
 kconfig	STRESS_SECONDS	int
@@ -6325,7 +6498,7 @@ kconfig	SYSCALL_FILTER_MAX	int
 kconfig	SYSCALL_LEAN_ENTRY	bool
 kconfig	SYSCALL_VDSO_ONLY	bool
 kconfig	SYSIMAGE_CRYPTO	bool
-kconfig	SYSIMAGE_LX_CORE	bool
+kconfig	SYSIMAGE_PLACE_REQUIRE	bool
 kconfig	SYSIMAGE_STATIC	string
 kconfig	SYSIMAGE_WINDOW_KIB	int
 kconfig	SYSTEM_SUSPEND	bool
@@ -6442,6 +6615,9 @@ kconfig	TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN	bool
 kconfig	TOPOLOGY_SOURCE_SIGNED_REQUIRED	bool
 kconfig	TOPOLOGY_TARGET_MAX	int
 kconfig	TPM	bool
+kconfig	TPM_ABSENT_GO_ON	bool
+kconfig	TPM_ABSENT_RECORD	bool
+kconfig	TPM_ABSENT_REFUSE	bool
 kconfig	TPM_BUS_TRUSTED	bool
 kconfig	TPM_PCR_BASE	int
 kconfig	TPM_SPI_BUS	int
@@ -6453,6 +6629,7 @@ kconfig	UART_CONSOLE_DIVISOR	int
 kconfig	UDP_MAX_SOCKETS	int
 kconfig	UDP_RX_SLOTS	int
 kconfig	USB_ADMIT_WITHOUT_ROWS	bool
+kconfig	USB_APPROVE	bool
 kconfig	USB_AUTOSUSPEND_MS	int
 kconfig	USB_BIND_MAX_TIER	int
 kconfig	USB_CDC	bool
@@ -6507,9 +6684,16 @@ kconfig	USB_XHCI_DBC_INPUT	bool
 kconfig	USB_XHCI_IMOD_NS	int
 kconfig	USERLAND_BOTH	bool
 kconfig	USERLAND_NATIVE	bool
+kconfig	USERSPACE_BASENAME	bool
+kconfig	USERSPACE_CAT	bool
+kconfig	USERSPACE_DIRNAME	bool
+kconfig	USERSPACE_FALSE	bool
 kconfig	USERSPACE_FD	bool
 kconfig	USERSPACE_KIBI	bool
+kconfig	USERSPACE_PWD	bool
 kconfig	USERSPACE_RG	bool
+kconfig	USERSPACE_TRUE	bool
+kconfig	USERSPACE_UUTILS	bool
 kconfig	USER_ALLOC_BLOCK_KB	int
 kconfig	USER_ALLOC_MAX_MAPS	int
 kconfig	USER_ALLOC_POISON_FREED	bool
@@ -6540,6 +6724,11 @@ kconfig	USE_IOT_HMI	?
 kconfig	USE_ROBOT	?
 kconfig	USE_SERVER	?
 kconfig	USE_WEARABLE	?
+kconfig	UUTILS_EACH	bool
+kconfig	UUTILS_INSTANCES	int
+kconfig	UUTILS_ONE	bool
+kconfig	UUTILS_TEXT_INSTANCES	int
+kconfig	UUTILS_WORK_PAGES	int
 kconfig	VDSO_FORCE_SYSCALL	bool
 kconfig	VFS_MAX_FILES	int
 kconfig	VFS_MAX_MOUNTS	int
@@ -6621,6 +6810,8 @@ kconfig	X86_CET_IBT_REQUIRE	bool
 kconfig	X86_CET_SHSTK_NEVER	bool
 kconfig	X86_CET_SHSTK_PROBE	bool
 kconfig	X86_CET_SHSTK_REQUIRE	bool
+kconfig	X86_CET_USER_IBT	bool
+kconfig	X86_CET_USER_SHSTK	bool
 kconfig	X86_CMDLINE_MAX	int
 kconfig	X86_CPPC_CAPACITY	bool
 kconfig	X86_EFI_CORRUPT_MAP_CANARY	bool
@@ -6655,6 +6846,9 @@ kconfig	X86_IOMMU_REQUIRED	bool
 kconfig	X86_IOPORT_BITMAP_PORTS	int
 kconfig	X86_IOPORT_RANGES	int
 kconfig	X86_IRQ_VECTOR_BASE	int
+kconfig	X86_ISOLATE_KERNEL_ALWAYS	bool
+kconfig	X86_ISOLATE_KERNEL_AUTO	bool
+kconfig	X86_ISOLATE_KERNEL_NEVER	bool
 kconfig	X86_IST_STACK_SIZE_KB	int
 kconfig	X86_KERNEL_GLOBAL_PAGES	bool
 kconfig	X86_L1D_FLUSH_NEVER	bool
@@ -6727,6 +6921,8 @@ kconfig	X86_POPCNT_NEVER	bool
 kconfig	X86_POPCNT_PROBE	bool
 kconfig	X86_POPCNT_REQUIRE	bool
 kconfig	X86_POWER_KEY	bool
+kconfig	X86_PV_CLOCK	bool
+kconfig	X86_PV_TLB_FLUSH	bool
 kconfig	X86_QEMU_DEBUG_EXIT	bool
 kconfig	X86_RDRAND_NEVER	bool
 kconfig	X86_RDRAND_PROBE	bool
@@ -6737,6 +6933,7 @@ kconfig	X86_RDSEED_REQUIRE	bool
 kconfig	X86_RDT_NEVER	bool
 kconfig	X86_RDT_PROBE	bool
 kconfig	X86_RDT_REQUIRE	bool
+kconfig	X86_SHADOW_STACK_KB	int
 kconfig	X86_SHA_NI_NEVER	bool
 kconfig	X86_SHA_NI_PROBE	bool
 kconfig	X86_SHA_NI_REQUIRE	bool

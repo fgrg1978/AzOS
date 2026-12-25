@@ -11,7 +11,7 @@ share an id are one mutant, applied together.
 
 A run never edits the checkout. Each suite has a scratch copy of the tree
 under $AZOS_OUT/mutate/<suite>/tree (every tracked, untracked and ignored
-single file but third_party/, which is a symlink, and *.img), synced before
+single file but *.img and third_party/, which is symlinks but for MIRRORED), synced before
 each mutant and locked while one runs, with its own target dir
 $AZOS_OUT/target/mutate/<suite>. The mutant is applied there, the suite runs
 `cargo test --release <args> -- <test>`, and the copy is restored on every
@@ -73,6 +73,7 @@ HEADER = ("# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
           "# Snippets escape newline, tab and backslash as \\n, \\t, \\\\.\n"
           "# " + "\t".join(COLS) + "\n")
 MIRROR_SKIP = ("third_party/",)
+MIRRORED = ("third_party/patches/sunset/",)  # ours to break: copied like any other crate
 ROW_FILES = ("tools/gate/rows/**/*.sh", "tools/gate/ci/**/*.sh", "tools/gate/ci/*.in")
 NIGHTLY_ROWS = "tools/gate/rows/nightly/*.tsv"
 NIGHTLY_JOB = "tools/gate/nightly_mutants.py"
@@ -186,6 +187,26 @@ def git_list(root, *args):
     return [p for p in out.split("\0") if p]
 
 
+def is_shared(path):
+    return path.startswith(MIRROR_SKIP) and not path.startswith(MIRRORED)
+
+
+def link_shared(root, tree, rel="third_party"):
+    """Symlinks for what is shared. A directory on the way to a mirrored one is a real one."""
+    src, dst = os.path.join(os.path.realpath(root), rel), os.path.join(tree, rel)
+    if rel + "/" in MIRRORED or not os.path.isdir(src) and not os.path.isfile(src):
+        return
+    if not any(m.startswith(rel + "/") for m in MIRRORED):
+        if not os.path.lexists(dst):
+            os.symlink(src, dst)
+        return
+    if os.path.islink(dst):
+        os.remove(dst)
+    os.makedirs(dst, exist_ok=True)
+    for name in os.listdir(src):
+        link_shared(root, tree, rel + "/" + name)
+
+
 def source_files(root):
     files = set(git_list(root, "--cached", "--others", "--exclude-standard"))
     for p in git_list(root, "--others", "--ignored", "--exclude-standard", "--directory"):
@@ -194,7 +215,7 @@ def source_files(root):
             files.update(os.path.relpath(k, root) for k in glob.glob(os.path.join(root, p, "test_*pub.bin")))
         elif not p.endswith("/") and not p.endswith(".img"):
             files.add(p)
-    return sorted(p for p in files if not p.startswith(MIRROR_SKIP) and "/target/" not in "/" + p)
+    return sorted(p for p in files if not is_shared(p) and "/target/" not in "/" + p)
 
 
 def write_now(path, data):
@@ -206,9 +227,7 @@ def write_now(path, data):
 def sync(root, tree):
     """Make `tree` a copy of the checkout's files; returns the number written."""
     os.makedirs(tree, exist_ok=True)
-    tp = os.path.join(tree, "third_party")
-    if os.path.isdir(os.path.join(root, "third_party")) and not os.path.islink(tp):
-        os.symlink(os.path.join(os.path.realpath(root), "third_party"), tp)
+    link_shared(root, tree)
     man_path = tree + ".manifest.json"
     try:
         with open(man_path) as f:
@@ -453,7 +472,7 @@ def check(root):
         except ValueError as e:
             errs.append("%s: %s" % (mid, e))
         for r in rs:
-            if r["file"].startswith(MIRROR_SKIP):
+            if is_shared(r["file"]):
                 errs.append("%s: %s is not mirrored (third_party is shared)" % (mid, r["file"]))
             if not os.path.isfile(os.path.join(root, suite_dir(r["suite"]), "Cargo.toml")):
                 errs.append("%s: no suite %s" % (mid, r["suite"]))
@@ -1047,6 +1066,8 @@ def self_test():
             'host_job host_canary_row "pipe: wrap canary" pipe-tests wrap-canary guard\n'
             'host_job host_canary_row "pipe: odd canary" pipe-tests odd-canary guard\n')
         put("third_party/big/x.rs", "shared\n")
+        put("third_party/patches/sunset/src/lib.rs", "ours\n")
+        put("third_party/patches/other/src/lib.rs", "shared\n")
         put(".gitignore", "ignored.rs\ntools/keys/\n")
         for k in ("test_pub.bin", "test_priv.bin", "prod_pub.bin"):
             put("tools/keys/" + k, "k")
@@ -1125,7 +1146,10 @@ def self_test():
             tree = os.path.join(out, "mutate", "tests-host-pipe-tests", "tree")
             with open(os.path.join(tree, "tests/host/pipe-tests/src/lib.rs")) as fh:
                 expect("scratch restored", "MUTATED" not in fh.read())
-            expect("third_party is a symlink", os.path.islink(os.path.join(tree, "third_party")))
+            linked = {p: os.path.islink(os.path.join(tree, "third_party", p)) for p in ("big", "patches", "patches/other", "patches/sunset")}
+            expect("third_party is symlinks but for the mirrored crate: %r" % linked,
+                   linked == {"big": True, "patches": False, "patches/other": True, "patches/sunset": False}
+                   and os.path.isfile(os.path.join(tree, "third_party/patches/sunset/src/lib.rs")))
             expect("an ignored file is mirrored", os.path.isfile(os.path.join(tree, "ignored.rs")))
             expect("of the keys only the test ones' public halves are mirrored",
                    os.listdir(os.path.join(tree, "tools/keys")) == ["test_pub.bin"])

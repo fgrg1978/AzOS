@@ -5,7 +5,7 @@
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
-use azos_sched::{Efault, UserCStr, UserPtr, UserSlice};
+use azos_sched::{UserCStr, UserError, UserPtr, UserSlice};
 
 const VA: usize = 0x60_0000;
 
@@ -35,8 +35,8 @@ fn a_value_goes_out_and_comes_back() {
     assert_eq!(q.write(&d), Ok(()));
     assert_eq!(q.read(), Ok(d));
     // The end of the page: the read would cross into nothing.
-    assert_eq!(UserPtr::<u64>::new((VA + PAGE_SIZE - 4) as u64).read(), Err(Efault));
-    assert_eq!(UserPtr::<u32>::new(0).read(), Err(Efault), "null is no user address");
+    assert_eq!(UserPtr::<u64>::new((VA + PAGE_SIZE - 4) as u64).read(), Err(UserError::Fault));
+    assert_eq!(UserPtr::<u32>::new(0).read(), Err(UserError::Fault), "null is no user address");
     azos_sched::set_current_user_pt(0);
 }
 
@@ -53,9 +53,9 @@ fn a_slice_never_reaches_past_its_length() {
     assert_eq!(eight, [0, 1, 2, 3, 4, 5, 6, 7]);
     // A buffer longer than the slice is a fault, not a read of 16 bytes.
     let mut sixteen = [0xFFu8; 16];
-    assert_eq!(s.read_into(&mut sixteen), Err(Efault));
+    assert_eq!(s.read_into(&mut sixteen), Err(UserError::Fault));
     assert_eq!(sixteen, [0xFF; 16], "nothing was read");
-    assert_eq!(s.write_from(&[9u8; 9]), Err(Efault));
+    assert_eq!(s.write_from(&[9u8; 9]), Err(UserError::Fault));
     assert_eq!(unsafe { *((fr + 8) as *const u8) }, 8, "nothing was written");
     let mut raw = [core::mem::MaybeUninit::<u8>::uninit(); 4];
     assert_eq!(UserSlice::<u8>::new(VA as u64 + 4, 4).read_uninit(&mut raw).map(|b| b.to_vec()), Ok(vec![4, 5, 6, 7]));
@@ -74,9 +74,10 @@ fn a_string_is_copied_with_its_length() {
     let fr = space();
     unsafe { core::ptr::copy_nonoverlapping(b"/tmp/x\0".as_ptr(), (fr + 100) as *mut u8, 7) };
     let mut buf = [0u8; 16];
-    assert_eq!(UserCStr::new(VA as u64 + 100).read_into(&mut buf), Ok(6));
+    assert_eq!(UserCStr::new(VA as u64 + 100).read_into(&mut buf), Ok(Some(6)));
     assert_eq!(&buf[..7], b"/tmp/x\0");
     let mut small = [0u8; 6];
-    assert_eq!(UserCStr::new(VA as u64 + 100).read_into(&mut small), Err(Efault), "no room for the NUL");
+    assert_eq!(UserCStr::new(VA as u64 + 100).read_into(&mut small), Ok(None), "no room for the NUL");
+    assert_eq!(UserCStr::new((VA + PAGE_SIZE) as u64).read_into(&mut small), Err(UserError::Fault), "no page");
     azos_sched::set_current_user_pt(0);
 }

@@ -461,11 +461,9 @@ impl hw::Sink for Quiet {
 }
 
 const NATIVE: &[NativeEntry] = &[NativeEntry { pattern: Pattern::Dt("snps,dw-apb-uart"), driver: "uart-test", boot: false }];
-// A peripheral the masters table lists: a Linux driver is never given a bus master.
-const LINUX: &[hw::ForeignEntry] = &[hw::ForeignEntry { pattern: Pattern::Dt("sony,imx219"), class: "media", module: "imx219" }];
 
 fn rules<'a>(policy: Policy) -> hw::Rules<'a> {
-    hw::Rules::new(NATIVE, &[], policy).with_foreign(LINUX, false)
+    hw::Rules::new(NATIVE, &[], policy)
 }
 
 fn dt_device(fdt: &Fdt<'_>, path: &str, compat: &[u8]) -> Device {
@@ -524,20 +522,16 @@ fn resources_that_cannot_be_given_fail_the_bind_without_asking_the_driver() {
 }
 
 #[test]
-fn a_node_whose_driver_is_not_a_native_one_is_never_touched() {
+fn unbound_node_is_untouched() {
     let blob = tree();
     let fdt = Fdt::parse(&blob).unwrap();
     let mut st = Storage::new();
     let mut rig = Rig::new(&mut st, &fdt, JH);
     rig.log.clear();
     let mut bus = hw::Bus::new();
-    // The Linux-managed device keeps its DT node and uses the class interface for resource requests.
-    let linux = bus.add(dt_device(&fdt, FULL, b"sony,imx219\0"), &mut Quiet).unwrap();
     let free = bus.add(dt_device(&fdt, FULL, b"vendor,unknown\0"), &mut Quiet).unwrap();
     let mut reg = Registry { rig: &mut rig, fdt: &fdt, probe_fails: false, calls: vec![] };
-    bus.bind(linux, &rules(Policy::Auto), &mut reg, &mut Quiet);
     bus.bind(free, &rules(Policy::Auto), &mut reg, &mut Quiet);
-    assert!(matches!(bus.get(linux).unwrap().binding, hw::Binding::Foreign { .. }));
     assert_eq!(bus.get(free).unwrap().state, hw::State::Unmatched);
     // A native driver disallowed by topology-only policy leaves the device available to ring 3.
     let held = bus.add(dt_device(&fdt, FULL, b"snps,dw-apb-uart\0"), &mut Quiet).unwrap();

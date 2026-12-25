@@ -238,15 +238,6 @@ fn run_validations(cfg: &ConfigMap) {
                 login. Fix: choose the native shell in `make config` (Userspace programs), or \
                 turn CONSOLE_LOGIN off.");
     }
-    if get_bool(cfg, "FOREIGN_DRIVERS_LX") && !get_bool(cfg, "LX_SERVER_SKELETON") {
-        panic!(
-            "validation FAIL: CONFIG_FOREIGN_DRIVERS_LX=y without CONFIG_LX_SERVER_SKELETON=y: only \
-             the empty server skeleton exists; the first Linux module is stage L1.\n\
-             Fix: turn it off or enable the skeleton (`make menuconfig`, \"Linux compatibility\"). \
-             An image with a Linux module will also ship as GPL-2.0-only."
-        );
-    }
-
     // Absent in an old .config: skipped; the Rust side fails on the const.
     if let Some(ports) = get_u64(cfg, "X86_IOPORT_BITMAP_PORTS") {
         if ports % 8 != 0 || ports > 65536 {

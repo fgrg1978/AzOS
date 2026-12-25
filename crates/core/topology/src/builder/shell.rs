@@ -52,21 +52,7 @@ pub(super) const LXHELLO_SCRATCH: CapSpec = scratch_lent(b"/tmp/LXHELLO");
 #[cfg(feature = "linux-threads-test")]
 pub(super) const LXTHR_SCRATCH: CapSpec = scratch_lent(b"/tmp/LXTHR");
 
-/// `SH.ELF`'s authority outside `CONSOLE_LOCKDOWN`: [`SH_CAPS_ROWS`], plus
-/// (gate only, `relibc-hello-test`) the right to start `HELLOC.ELF`.
-#[cfg(not(feature = "relibc-hello-test"))]
-pub(super) const SH_CAPS_UNLOCKED: &[CapSpec] = SH_CAPS_ROWS;
-
-#[cfg(feature = "relibc-hello-test")]
-pub(super) const SH_CAPS_UNLOCKED: &[CapSpec] = &SH_CAPS_WITH_HELLOC;
-
-#[cfg(feature = "relibc-hello-test")]
-pub(super) const SH_CAPS_WITH_HELLOC: [CapSpec<'static>; SH_CAPS_ROWS.len() + 1] = caps_concat(SH_CAPS_ROWS, &[CapSpec {
-    kind: CapKind::Node,
-    perms: CapPerms::EXEC,
-    target: MaybeStr::from_bytes(TASK_HELLOC_IMAGE), transfer: false, actuator: false, ops: 0,
-}]);
-
+/// `SH.ELF`'s authority outside `CONSOLE_LOCKDOWN`:
 /// [`SH_CAPS`], plus the right to start `AZPKG.ELF` when the topology carries
 /// its row, plus (gate only, `linux-abi-test`) the right to start
 /// `LXHELLO.ELF`.

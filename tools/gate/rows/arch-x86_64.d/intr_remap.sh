@@ -10,6 +10,7 @@ gate_rows_x86_intr_remap_require() {
     # The canary selects probe: the same machine boots on with a warning.
     x86_ir_row() { # x86_ir_row <label> <qemu IOMMU device, empty for none> <want> <stop ERE> [select]
         local X86_MACHINE=q35 X86_QEMU_EXTRA=(-nic none)
+        local -x X86_TCG="an IOMMU offers no interrupt remapping beside the interrupt chip of KVM"
         amd_vi_missing "$1" "$2" && return
         [ -z "$2" ] || X86_QEMU_EXTRA+=(-device "$2")
         x86_hardened_row "$1" max "$3" "$4" "${5:-}"

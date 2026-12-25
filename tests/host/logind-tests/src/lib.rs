@@ -101,6 +101,28 @@ mod enrolment {
 }
 
 #[cfg(test)]
+mod key_line {
+    use azos_login::{fingerprint, parse_key_line};
+
+    const LINE: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f alice@laptop";
+
+    /// The answers are `ssh-keygen -lf`'s for the same line.
+    ///
+    /// Mutant `ssh-key-line-other-kind`.
+    #[test]
+    fn key_line_is_openssh_format() {
+        let key = parse_key_line(LINE.as_bytes()).unwrap();
+        assert_eq!(key, core::array::from_fn(|i| i as u8));
+        assert_eq!(&fingerprint(&key), b"SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA");
+        assert_eq!(parse_key_line(LINE.strip_suffix(" alice@laptop").unwrap().as_bytes()), Some(key), "the comment may be missing");
+        let ecdsa_inside = LINE.replace("AAAAC3Nz", "AAAAC3Nx");
+        for bad in [&LINE[..60], &LINE[12..], &LINE.replace("ssh-ed25519", "ssh-rsa"), &LINE.replace("AAAA", "AAA*"), &ecdsa_inside, "ssh-ed25519", ""] {
+            assert_eq!(parse_key_line(bad.as_bytes()), None, "{bad}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod service {
     use crate::daemon::{outcome, Daemon, Kernel};
     use azos_idl::{MsgDesc, Transport};
@@ -118,6 +140,10 @@ mod service {
         started: Vec<Vec<u8>>,
         stopped: Vec<u32>,
         dropped: u32,
+        /// What the kernel answers to an answer or a key.
+        act: Result<(), u32>,
+        answers: Vec<(u64, bool)>,
+        keys: Vec<[u64; KEY_WORDS]>,
         gone: bool,
         stuck: bool,
         /// Locked account: verify fails for any credential.
@@ -137,6 +163,9 @@ mod service {
                 started: vec![],
                 stopped: vec![],
                 dropped: 0,
+                act: Ok(()),
+                answers: vec![],
+                keys: vec![],
                 gone: false,
                 stuck: false,
                 locked: None,
@@ -170,6 +199,17 @@ mod service {
         fn drop_grant(&mut self) {
             self.dropped += 1;
         }
+        fn answer_usb(&mut self, claim: u64, yes: bool) -> Result<(), u32> {
+            self.answers.push((claim, yes));
+            self.act
+        }
+        fn set_key(&mut self, key: [u64; KEY_WORDS]) -> Result<(), u32> {
+            self.keys.push(key);
+            self.act
+        }
+        fn key_of(&mut self, name: &[u8]) -> Option<[u64; KEY_WORDS]> {
+            (name == b"alice").then(|| self.keys.last().copied().unwrap_or(HELD))
+        }
         fn stop_session(&mut self, tid: u32) -> bool {
             self.stopped.push(tid);
             !self.stuck
@@ -190,6 +230,12 @@ mod service {
             let _ = LoginIdl::dispatch(&mut *self.0.borrow_mut(), &req, msg);
             Ok(())
         }
+    }
+
+    const HELD: [u64; KEY_WORDS] = [9; KEY_WORDS];
+
+    fn reply(said: u32, key: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS] {
+        [said.into(), key[0], key[1], key[2], key[3]]
     }
 
     fn cred() -> [u64; CREDENTIAL_WORDS] {
@@ -272,6 +318,72 @@ mod service {
         let mut c = cred();
         assert_eq!(Daemon::new(Stand::new(true)).first_from(alice(), &mut c, 7), status::NOT_NOW);
         assert_eq!(c, [0; CREDENTIAL_WORDS]);
+    }
+
+    /// The answer reaches the kernel only after the passphrase, starts no session and leaves no grant.
+    ///
+    /// Mutants `logind-usb-answer-unverified`, `logind-act-keeps-grant`, `logind-act-in-session`.
+    #[test]
+    fn usb_answer_needs_the_passphrase() {
+        let d = RefCell::new(Daemon::new(Stand::new(true)));
+        let mut c = LoginClient::new(Loop(&d));
+        assert_eq!(c.allow_usb(alice(), cred(), 7).unwrap(), status::DONE);
+        assert_eq!(c.refuse_usb(alice(), cred(), 8).unwrap(), status::DONE);
+        assert_eq!(d.borrow().k.answers, [(7, true), (8, false)]);
+        assert_eq!(d.borrow().k.verified, [(alice(), cred()), (alice(), cred())]);
+        assert_eq!(c.state().unwrap(), state::LOCKED);
+        assert_eq!(d.borrow().k.dropped, 2);
+        assert!(d.borrow().k.started.is_empty());
+        for (code, want) in [(1, status::NOT_ALLOWED), (11, status::GONE), (7, status::GONE), (5, status::NOT_NOW), (9, status::NOT_NOW)] {
+            d.borrow_mut().k.act = Err(code);
+            assert_eq!(c.allow_usb(alice(), cred(), 7).unwrap(), want, "outcome {code}");
+        }
+        d.borrow_mut().k.answers.clear();
+        for (code, want) in [(1, status::REFUSED), (3, status::NOT_READY), (6, status::NOT_NOW)] {
+            d.borrow_mut().k.verdict = Err(code);
+            assert_eq!(c.allow_usb(alice(), cred(), 7).unwrap(), want, "outcome {code}");
+        }
+        assert!(d.borrow().k.answers.is_empty(), "a wrong passphrase answers nothing");
+        d.borrow_mut().k.verdict = Ok(1);
+        assert_eq!(c.allow_usb([0; NAME_WORDS], cred(), 7).unwrap(), status::NOT_NOW, "nobody");
+        assert_eq!(c.login(alice(), cred()).unwrap(), status::STARTED);
+        assert_eq!(c.allow_usb(alice(), cred(), 7).unwrap(), status::NOT_NOW, "a session is open");
+        assert!(d.borrow().k.answers.is_empty());
+        let d = first(Ok(1));
+        assert_eq!(LoginClient::new(Loop(&d)).allow_usb(alice(), cred(), 7).unwrap(), status::NOT_NOW, "no user yet");
+        assert!(d.borrow().k.answers.is_empty());
+    }
+
+    /// Mutants `logind-offered-key-kept`, `logind-key-removal-assumed`, `logind-containment-not-said`.
+    #[test]
+    fn ssh_key_needs_the_passphrase() {
+        let d = RefCell::new(Daemon::new(Stand::new(true)));
+        let mut c = LoginClient::new(Loop(&d));
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SHOW).unwrap(), reply(status::DONE, HELD));
+        let bob = pack_name(b"bob").unwrap();
+        assert_eq!(c.ssh_key(bob, cred(), key_act::SHOW).unwrap(), reply(status::DONE, [0; 4]), "the key of another user is not bob's");
+        assert!(d.borrow().k.keys.is_empty());
+        c.offer_key([5; 4]).unwrap();
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SET).unwrap(), reply(status::DONE, [5; 4]));
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SET).unwrap()[0], u64::from(status::BAD_KEY), "one offer, one change");
+        c.offer_key([0; 4]).unwrap();
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SET).unwrap()[0], u64::from(status::BAD_KEY), "zeros would remove it");
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::REMOVE).unwrap(), reply(status::DONE, [0; 4]));
+        assert_eq!(d.borrow().k.keys, [[5; 4], [0; 4]]);
+        let refusals = [(1, status::NOT_ALLOWED), (2, status::BAD_KEY), (3, status::UNCONFIRMED), (4, status::NOT_KEPT), (5, status::NOT_ALLOWED),
+                        (6, status::NOT_NOW), (7, status::NOT_ALLOWED), (8, status::CONTAINED), (9, status::NOT_KEPT)];
+        for (code, want) in refusals {
+            d.borrow_mut().k.act = Err(code);
+            assert_eq!(c.ssh_key(alice(), cred(), key_act::REMOVE).unwrap()[0], u64::from(want), "outcome {code}");
+        }
+        let tried = d.borrow().k.keys.len();
+        d.borrow_mut().k.verdict = Err(1);
+        c.offer_key([6; 4]).unwrap();
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SET).unwrap(), reply(status::REFUSED, [0; 4]), "not even the key is shown");
+        d.borrow_mut().k.verdict = Ok(1);
+        assert_eq!(c.ssh_key(alice(), cred(), key_act::SET).unwrap()[0], u64::from(status::BAD_KEY), "a refused offer is not kept for later");
+        assert_eq!(d.borrow().k.keys.len(), tried);
+        assert!(d.borrow().k.started.is_empty());
     }
 
     /// **Canary.** Start the shell before asking the kernel: the refused case below starts one.
@@ -367,6 +479,13 @@ mod service {
             let mut c = cred();
             d.login_from(alice(), &mut c);
             assert_eq!(c, [0; CREDENTIAL_WORDS], "{verdict:?}");
+        }
+        for verdict in [Ok(1), Err(1)] {
+            let mut s = Stand::new(true);
+            s.verdict = verdict;
+            let mut c = cred();
+            Daemon::new(s).act_from(alice(), &mut c, |_| status::DONE);
+            assert_eq!(c, [0; CREDENTIAL_WORDS], "an administrator's, {verdict:?}");
         }
         // Nobody enrolled: turned away without asking the kernel.
         let mut d = Daemon::new(Stand::new(false));

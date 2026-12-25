@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `0` is untracked. A count at `u32::MAX` leaks: the page is never handed back live.
-//! [`page_forget_if_sole`] is the CAS that says whether a fork landed between the read and the PTE write.
+//! "Sole" holds only while nobody can count the frame: a break asks under the lock a fork counts under (`pager::cow_reuse`).
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use crate::pmm;
@@ -38,6 +38,8 @@ pub fn page_addref_shared(phys: usize) -> bool {
     false
 }
 
+/// One reference less. `true`: it was the last, and the frame is the caller's to free.
+#[must_use = "the last reference frees the frame; one that cannot be the last goes back through `page_decref_kept`"]
 pub fn page_decref(phys: usize) -> bool {
     let Some(d) = pmm::desc_of(phys) else { return true };
     let mut cur = d.refcount.load(Ordering::Relaxed);

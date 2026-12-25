@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # sched_core: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 4
-crate::const API_LEVEL	const API_LEVEL: u16 = 4
+# api_level 5
+crate::const API_LEVEL	const API_LEVEL: u16 = 5
 crate::mod irq_time	
 crate::mod pi_attr	
 crate::mod rt_core	
@@ -50,6 +50,7 @@ rt_core::const Cbs::NONE	const NONE: Self = Self { q: 0, t: 0, d: 0, hard: false
 rt_core::const DL_CAP_PPM	const DL_CAP_PPM: u64 = if cfg!(feature = "rt-dl-cap-canary") { PPM } else { azos_limits::RT_DL_CAP_PCT as u64 * (PPM / 100) }
 rt_core::const DL_ROOM	const DL_ROOM: usize = 20
 rt_core::const DueSet::EMPTY	const EMPTY: Self = Self { ids: [usize::MAX; N], n: 0 }
+rt_core::const Lead::NONE	const NONE: Self = Self { until: 0, ran: 0 }
 rt_core::const RELATCH_PERIODS	const RELATCH_PERIODS: u64 = 16
 rt_core::enum Refusal	enum Refusal
 rt_core::enum Refusal/BandCap	
@@ -60,6 +61,7 @@ rt_core::enum Refusal/Envelope
 rt_core::enum Refusal/Levels	
 rt_core::enum Refusal/Malformed	
 rt_core::enum Refusal/NoRoom	
+rt_core::enum Refusal/RunAhead	
 rt_core::enum Refusal/Unschedulable	
 rt_core::enum StopPick	enum StopPick
 rt_core::enum StopPick/Keep	
@@ -92,8 +94,11 @@ rt_core::field HartLoad.band_ppm	u32
 rt_core::field HartLoad.total_ppm	u32
 rt_core::field Interf.q	u64
 rt_core::field Interf.t	u64
+rt_core::field Lead.ran	u64
+rt_core::field Lead.until	u64
 rt_core::fn Budget::charge	fn charge(&mut self, now: u64) -> bool
 rt_core::fn Budget::interrupted	fn interrupted(&mut self, left: &crate::irq_time::Left)
+rt_core::fn Budget::lead	fn lead(&self, now: u64) -> Lead
 rt_core::fn Budget::new	const fn new(c: u64, t: u64, now: u64) -> Self
 rt_core::fn Budget::run_left	fn run_left(&self, now: u64) -> u64
 rt_core::fn Budget::start	fn start(&mut self, now: u64)
@@ -106,6 +111,7 @@ rt_core::fn Cbs::charge	fn charge(&mut self, ran: u64) -> bool
 rt_core::fn Cbs::charge_running	fn charge_running(&mut self, ran: u64, now: u64) -> (bool, bool)
 rt_core::fn Cbs::eligible	const fn eligible(&self) -> bool
 rt_core::fn Cbs::exhaust	fn exhaust(&mut self, now: u64)
+rt_core::fn Cbs::lead	fn lead(&self) -> Lead
 rt_core::fn Cbs::new	const fn new(q: u64, t: u64, d: u64, hard: bool, cpu: u8, density_ppm: u32) -> Self
 rt_core::fn Cbs::release	fn release(&mut self, now: u64) -> bool
 rt_core::fn Cbs::release_at_rate	fn release_at_rate(&mut self, now: u64, span: u64) -> bool
@@ -154,6 +160,7 @@ rt_core::struct DueSet	struct DueSet<const N: usize> @opaque
 rt_core::struct FpDecl	struct FpDecl
 rt_core::struct HartLoad	struct HartLoad
 rt_core::struct Interf	struct Interf
+rt_core::struct Lead	struct Lead
 rt_core::use azos_abi::rt_levels::PPM	
 rt_core::use azos_abi::rt_levels::{levels_check, Booked, LevelOrder}	
 sc::const Class::COUNT	const COUNT: usize = 5

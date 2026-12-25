@@ -17,6 +17,9 @@ pub mod kaslr_boot;
 #[path = "mmu/ptwin.rs"]
 pub mod ptwin;
 
+#[path = "mmu/isolate.rs"]
+pub mod isolate;
+
 
 pub const PAGE_SIZE: usize = azos_arch_api::PAGE_SIZE;
 
@@ -54,6 +57,14 @@ pub const PAT_4K: u64 = 1 << 7;
 pub const G: u64 = 1 << 8;
 /// Software (ignored by the walker): copy-on-write shared leaf.
 pub const SW_COW: u64 = 1 << 9;
+/// Software: text of an image that has landing pads throughout. The CPU checks them per thread (IA32_U_CET), not per page: the
+/// first entry into the image reads this.
+pub const SW_PADS: u64 = 1 << 10;
+/// Software: the page was written, on a leaf that no longer lets it be. The CPU takes a read-only leaf with D set for a shadow
+/// stack, and with [`SAVE_DIRTY`] no other leaf has that form.
+pub const SW_DIRTY: u64 = 1 << 58;
+/// Kconfig `X86_CET_USER_SHSTK`. Without a shadow stack the CPU gives the form no meaning, and D stays where it is.
+const SAVE_DIRTY: bool = azos_limits::X86_CET_USER_SHSTK;
 /// PAT index bit 2 of a PS leaf. Never set.
 pub const PAT_HUGE: u64 = 1 << 12;
 /// Execute-disable (EFER.NXE; reserved, and a #PF, without it).
@@ -63,7 +74,7 @@ pub const NX: u64 = 1 << 63;
 pub const PHYS_MASK: u64 = 0x000F_FFFF_FFFF_F000;
 
 /// What `protect` rewrites.
-const ATTR_MASK: u64 = RW | US | PWT | PCD | A | D | G | NX;
+const ATTR_MASK: u64 = RW | US | PWT | PCD | A | D | G | NX | SW_PADS | SW_DIRTY;
 
 #[inline]
 pub const fn level_shift(level: usize) -> usize {
@@ -298,6 +309,12 @@ const LA57_NEVER: bool = !azos_arch_api::isa::x86_64::LA57.allowed();
 /// Kconfig `X86_KERNEL_GLOBAL_PAGES`.
 const KERNEL_GLOBAL: bool = azos_limits::X86_KERNEL_GLOBAL_PAGES;
 
+/// Does the TLB treat a kernel leaf as global? With the kernel isolated CR4.PGE is off, whatever the leaves say: a global entry would outlive the change of root.
+#[inline]
+pub fn kernel_global() -> bool {
+    KERNEL_GLOBAL && !isolate::on()
+}
+
 /// Kconfig `X86_LA57` for boot.S, which picks the depth before long mode:
 /// 0 = n, 1 = probe, 2 = require.
 #[no_mangle]
@@ -333,6 +350,12 @@ pub fn pcid_on() -> bool {
 #[inline]
 pub fn invpcid_on() -> bool {
     INVPCID_ON.load(Ordering::Relaxed)
+}
+
+/// The PCID ring 3 runs in, for the space the kernel holds in `pcid`. `None`: they are one, or there are none.
+#[inline]
+pub fn user_pcid(pcid: u16) -> Option<u16> {
+    (isolate::on() && pcid_on()).then_some(pcid | isolate::USER_PCID)
 }
 
 #[inline]
@@ -378,8 +401,49 @@ pub const fn make_table(pa: usize) -> u64 {
 
 /// `read: false` has no encoding. A present page is readable. W+X is representable. W^X is mm's rule.
 pub const fn attr_bits(perms: PagePerms) -> Result<u64, MmuError> {
-    attr_bits_with(perms, KERNEL_GLOBAL)
+    match attr_bits_with(perms, KERNEL_GLOBAL) {
+        Ok(a) => Ok(finished(perms, a, SAVE_DIRTY)),
+        e => e,
+    }
 }
+
+/// The dirty state in its place, and the one leaf that is read only and dirty: a shadow-stack page, which the model writes as
+/// ring 3's data that is guarded, read only and dirty.
+pub const fn finished(perms: PagePerms, attrs: u64, save: bool) -> u64 {
+    if save && perms.guarded && perms.dirty && perms.user && !perms.write && !perms.exec {
+        attrs | SW_PADS
+    } else {
+        settled(attrs, save)
+    }
+}
+
+/// A page only calls and returns write.
+#[inline]
+pub const fn is_shadow(word: u64) -> bool { word & (RW | US | D | NX | SW_PADS) == US | D | NX | SW_PADS }
+
+/// `word` with its dirty state where its write permission wants it: in D while the CPU may set it, in [`SW_DIRTY`] on a leaf that is
+/// read only. With `save` off, `word` as it is.
+pub const fn settled(word: u64, save: bool) -> u64 {
+    if !save {
+        word
+    } else if word & RW == 0 {
+        if word & D != 0 { word & !D | SW_DIRTY } else { word }
+    } else if word & SW_DIRTY != 0 {
+        word & !SW_DIRTY | D
+    } else {
+        word
+    }
+}
+
+/// Written since it was last cleaned?
+#[inline]
+pub const fn is_dirty(word: u64) -> bool { word & (D | SW_DIRTY) != 0 }
+
+#[inline]
+pub const fn set_dirty(word: u64) -> u64 { settled(word | D, SAVE_DIRTY) }
+
+#[inline]
+pub const fn clear_dirty(word: u64) -> u64 { word & !(D | SW_DIRTY) }
 
 /// [`attr_bits`] with the G policy passed in. The host tests call this.
 pub const fn attr_bits_with(perms: PagePerms, kernel_global: bool) -> Result<u64, MmuError> {
@@ -402,6 +466,7 @@ pub const fn attr_bits_with(perms: PagePerms, kernel_global: bool) -> Result<u64
     };
     if perms.accessed { a |= A; }
     if perms.dirty { a |= D; }
+    if perms.guarded && perms.exec { a |= SW_PADS; }
     Ok(a)
 }
 
@@ -419,8 +484,8 @@ pub const fn perms_from_bits(word: u64) -> PagePerms {
             _ => MemType::Device,
         },
         accessed: word & A != 0,
-        dirty: word & D != 0,
-        guarded: false,
+        dirty: is_dirty(word),
+        guarded: word & SW_PADS != 0,
     }
 }
 
@@ -457,10 +522,10 @@ pub const fn perms_of(word: u64) -> PagePerms { perms_from_bits(word) }
 pub const fn is_cow(word: u64) -> bool { word & P != 0 && word & SW_COW != 0 }
 
 #[inline]
-pub const fn share_cow(word: u64) -> u64 { (word & !RW) | SW_COW }
+pub const fn share_cow(word: u64) -> u64 { settled((word & !RW) | SW_COW, SAVE_DIRTY) }
 
 #[inline]
-pub const fn break_cow(word: u64) -> u64 { (word & !SW_COW) | RW | D }
+pub const fn break_cow(word: u64) -> u64 { (word & !(SW_COW | SW_DIRTY)) | RW | D }
 
 /// The PCID when CR4.PCIDE is set. PWT/PCD otherwise, and those stay 0.
 pub const CR3_PCID_MASK: u64 = 0xFFF;
@@ -681,6 +746,8 @@ impl<F: FnMut() -> Option<usize>> TableMem for DirectMap<F> {
 pub struct PagingCaps {
     /// CR4.PCIDE (Kconfig `X86_PCID`, CPUID.1:ECX[17]).
     pub pcid: bool,
+    /// CR4.PGE. Off with the kernel isolated ([`isolate`]).
+    pub global: bool,
     /// `invpcid` (Kconfig `X86_PCID`, CPUID.(7,0):EBX[10]).
     pub invpcid: bool,
     /// 1 GiB leaves (Kconfig `X86_GBPAGES`, CPUID.80000001H:EDX[26]).
@@ -793,11 +860,16 @@ pub mod cpu {
         unsafe { asm!("wrmsr", in("ecx") msr, in("eax") v as u32, in("edx") (v >> 32) as u32, options(nostack, preserves_flags)) };
     }
 
-    /// This CPU's entries for `va` in the current PCID, and the global entry if any.
+    /// This CPU's entries for `va` in the current space, and the global entry if any.
     #[inline(always)]
     pub fn invlpg(va: usize) {
         // SAFETY: invalidation only.
         unsafe { asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
+        if isolate::on() && is_user_va(va, levels()) {
+            if let Some(user) = user_pcid(cr3_pcid(read_cr3())) {
+                invpcid(INVPCID_ADDR, user, va);
+            }
+        }
     }
 
     /// Only when [`invpcid_on`].
@@ -808,10 +880,18 @@ pub mod cpu {
         unsafe { asm!("invpcid {}, [{}]", in(reg) kind, in(reg) &desc, options(nostack, preserves_flags)) };
     }
 
-    /// A CR3 reload with bit 63 clear. Drops the current PCID's non-global entries.
+    /// A CR3 write with bit 63 clear. Drops the non-global entries of the space it names, ring 3's PCID of it included.
+    #[inline]
+    pub fn load_flushed(cr3: u64) {
+        write_cr3(cr3 & !CR3_NOFLUSH);
+        if let Some(user) = user_pcid(cr3_pcid(cr3)) {
+            invpcid(INVPCID_SINGLE, user, 0);
+        }
+    }
+
     #[inline]
     pub fn flush_current() {
-        write_cr3(read_cr3() & !CR3_NOFLUSH);
+        load_flushed(read_cr3());
     }
 
     pub fn flush_all() {
@@ -862,7 +942,7 @@ pub mod cpu {
         if cr0 & CR0_WP == 0 {
             write_cr0(cr0 | CR0_WP);
         }
-        let mut cr4 = read_cr4() | CR4_PGE;
+        let mut cr4 = if caps.global { read_cr4() | CR4_PGE } else { read_cr4() & !CR4_PGE };
         // PCIDE with CR3[11:0] nonzero is a #GP. boot.S's root and every kernel root carry PCID 0.
         if caps.pcid && read_cr3() & CR3_PCID_MASK == 0 {
             cr4 |= CR4_PCIDE;

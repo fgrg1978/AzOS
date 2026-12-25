@@ -7,7 +7,8 @@ gate_rows_boot_disks() {
     #
     # `disks: NVMe and SATA carry the volume (<isa>)`: one kernel with both drivers, one boot from an NVMe
     # disk and one from a SATA disk behind `ich9-ahci`. Each must be the block device by interrupt, mount
-    # the volume and flush. The control is the other boot's log: it must fail the checks of this one.
+    # the volume and flush. The machine has a second AHCI controller with no disk, which the driver refuses: the first keeps its
+    # interrupts, idle and busy. The control is the other boot's log: it must fail the checks of this one.
     boot_disks_why() { # boot_disks_why <nvme|sata> <log>: why the log does not show that disk at work
         local disk="$1" log="$2" w
         local -a want
@@ -18,6 +19,8 @@ gate_rows_boot_disks() {
         else
             want=('AHCI\] port [0-9]+ .*: [0-9]+ sectors mode=irq'
                 'AHCI\] by interrupt: [1-9][0-9]* taken, [1-9][0-9]* waits slept \(read ok, flush Ok\(\(\)\), sig 55aa\)'
+                'AHCI\] controller [0-9a-f:.]+ not used: Taken'
+                'AHCI\] by interrupt, busy: [1-9][0-9]* taken'
                 'AHCI\] queue: .*scratch file write ok remove ok')
         fi
         want+=('FS\] FAT32 mounted at /fat')
@@ -34,10 +37,12 @@ gate_rows_boot_disks() {
             stop='NVME\] prp selftest (PASS|FAIL)|NVME\] controller .* not used'
         else
             dev+=(-device ich9-ahci,id=ahci -device ide-hd,drive=bd0,bus=ahci.0)
+            # q35 has a second one of its own.
+            [ "$isa" = x86_64 ] || dev+=(-device ich9-ahci,id=spare)
         fi
         stop="$stop|KERNEL PANIC|\[FATAL\]"
         if [ "$isa" = x86_64 ]; then x86_qemu "$kimg" "$log" 90 "$stop" -smp 1 "${dev[@]}"; return; fi
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ "$isa" = riscv64 ]; then
             "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -smp 1 -m 256M -kernel "$kimg" \
                 "${dev[@]}" </dev/null >"$log" 2>&1 &

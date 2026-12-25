@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::native::{caps, pipe};
 use crate::start::{cap, role, start_of, Lent, Role};
-use crate::sys::{answer, invoke};
+use crate::sys::{answer, invoke_reads, invoke_writes};
 use crate::terminal::{Read, Reader};
 use azos_abi::call_error::TableError;
 use azos_abi::cap::{targets::Endpoint, ty, HandleWord};
@@ -33,30 +33,30 @@ fn console() -> Result<HandleWord, TableError> {
 /// Bytes written, at most [`IO_MAX`] outside a pipe. A lent file only grows. A pipe waits for room. With no handle for the role,
 /// a lent console takes the bytes; otherwise `BadHandle`.
 pub fn write(out: Role, buf: &[u8]) -> Result<usize, Status> {
-    let len = buf.len().min(IO_MAX) as u64;
+    let sent = &buf[..buf.len().min(IO_MAX)];
     match role(out).or_else(|| role(Role::Console)) {
         None => Err(Status::BadHandle),
         Some(Lent::Pipe(end)) => pipe::write(end, buf).map_err(Status::from),
-        Some(Lent::Console) => answer(invoke(console()?, inv::LOG_CONSOLE_WRITE, [buf.as_ptr() as u64, len, 0, 0]).0),
-        Some(Lent::Handle(h)) => answer(invoke(h, inv::NODE_WRITE, [buf.as_ptr() as u64, len, azos_abi::fs::FILE_END, 0]).0),
+        Some(Lent::Console) => answer(invoke_reads::<{ inv::LOG_CONSOLE_WRITE }>(console()?, sent, 0, 0).0),
+        Some(Lent::Handle(h)) => answer(invoke_reads::<{ inv::NODE_WRITE }>(h, sent, azos_abi::fs::FILE_END, 0).0),
     }
 }
 
 /// Bytes read. `0` is end of input. The console cannot be read (`BadHandle`, as for a role that was not lent):
 /// only the terminal server's profile lists `LOG_CONSOLE_WAIT`.
 pub fn read(buf: &mut [u8]) -> Result<usize, Status> {
-    let len = buf.len().min(IO_MAX) as u64;
+    let len = buf.len().min(IO_MAX);
     match role(Role::In) {
         None | Some(Lent::Console) => Err(Status::BadHandle),
         Some(Lent::Pipe(end)) => pipe::read(end, buf).map_err(Status::from),
         Some(Lent::Handle(h)) => {
             if let Some(terminal) = terminal() {
-                return read_terminal(terminal, &mut buf[..len as usize]);
+                return read_terminal(terminal, &mut buf[..len]);
             }
             let place = azos_rt_core::startup::file_cursor(Role::In).ok_or(Status::BadHandle)?;
             let done = place.load(Ordering::Relaxed);
             let at = start_of(Role::In).saturating_add(done);
-            let n = answer(invoke(h, inv::NODE_READ, [buf.as_mut_ptr() as u64, len, at, 0]).0)?;
+            let n = answer(invoke_writes::<{ inv::NODE_READ }>(h, &mut buf[..len], at, 0).0)?;
             place.store(done + n as u64, Ordering::Relaxed);
             Ok(n)
         }

@@ -10,10 +10,11 @@ use azos_abi::invoke::{SHM_END_READ, SHM_END_WRITE};
 use azos_rt_core::futex;
 pub use azos_bytepipe::End;
 pub use azos_rt_core::pipe_end::{PipeEnd, MAX_PIPES};
-use azos_bytepipe::{BytePipe, PipeError, Slept, Sys, HEADER_BYTES};
+use azos_bytepipe::{BytePipe, PipeError, SharedMap, Slept, Sys, HEADER_BYTES};
+use core::sync::atomic::AtomicU32;
 
 use azos_abi::call_error::{IoError, MemError};
-use azos_abi::cap::{targets::Shm, CapError, CapRef};
+use azos_abi::cap::{targets::Shm, Cap, CapError, CapRef};
 use azos_abi::error::Status;
 
 /// Data bytes a new pipe aims at. The region is the pages for this plus the header. The ring takes the largest power of two that fits.
@@ -35,8 +36,8 @@ const fn slot(end: End) -> usize {
 struct Bell;
 
 impl Sys for Bell {
-    fn wait(&self, addr: usize, expected: u32) -> Slept {
-        match futex::wait(addr, expected, futex::BACKSTOP_NS) {
+    fn wait(&self, word: &AtomicU32, expected: u32) -> Slept {
+        match futex::wait(word, expected, futex::BACKSTOP_NS) {
             Err(Status::Interrupted) => Slept::Interrupted,
             _ => Slept::Again,
         }
@@ -101,7 +102,8 @@ pub fn create() -> Result<[PipeEnd; 2], MemError> {
         Err(e) => return fail(e),
     };
     // SAFETY: a fresh region this process just mapped, `pages` pages long, at a page-aligned address. Nobody else holds it yet.
-    let Some(pipe) = BytePipe::cap_for(pages * page_size()).and_then(|ring| unsafe { BytePipe::init(va.as_ptr() as usize, ring) }) else {
+    let map = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages * page_size()) };
+    let Some(pipe) = map.and_then(|map| BytePipe::init(map, BytePipe::cap_for(map.len())?)) else {
         let _ = mem::release(cap);
         return fail(MemError::Invalid);
     };
@@ -128,8 +130,10 @@ pub fn adopt(handle: azos_abi::cap::HandleWord, end: End) -> Option<PipeEnd> {
         return None;
     };
     // SAFETY: `va` is the start of this process's mapping of `pages` pages.
-    let Some(pipe) = (unsafe { BytePipe::open(va.as_ptr() as usize, pages * page_size()) }) else {
-        let _ = mem::release(cap.raw());
+    let Some(pipe) = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages * page_size()) }.and_then(BytePipe::open) else {
+        if let Some(shm) = Cap::from_raw(handle) {
+            let _ = mem::release(shm);
+        }
         with(|t| t[i] = FREE);
         return None;
     };
@@ -184,7 +188,7 @@ pub fn read(p: PipeEnd, buf: &mut [u8]) -> Result<usize, IoError> {
     read_end(p, buf, false)
 }
 
-/// [`read`] that does not wait. `Again` while the pipe is empty and a writer remains.
+/// [`read`] that does not wait. `Again` while the pipe is empty and a writer remains, or when another holder is in the pipe for longer than one wait.
 #[inline]
 pub fn try_read(p: PipeEnd, buf: &mut [u8]) -> Result<usize, IoError> {
     read_end(p, buf, true)
@@ -196,10 +200,20 @@ pub fn write(p: PipeEnd, buf: &[u8]) -> Result<usize, IoError> {
     write_end(p, buf, false)
 }
 
-/// [`write`] that does not wait: `Again` while the pipe is full.
+/// [`write`] that does not wait: `Again` while the pipe is full, or when another holder is in it for longer than one wait.
 #[inline]
 pub fn try_write(p: PipeEnd, buf: &[u8]) -> Result<usize, IoError> {
     write_end(p, buf, true)
+}
+
+/// The bytes the pipe of `p` can hold, 0 when it names no open end.
+pub fn capacity(p: PipeEnd) -> usize {
+    lookup(p).and_then(|(ring, _)| ring.flat_parts()).map_or(0, |(_, cap)| cap as usize)
+}
+
+/// The bytes in the pipe of `p`, as its index says. Every holder can write the index: this may be more than [`capacity`].
+pub fn claimed(p: PipeEnd) -> usize {
+    lookup(p).map_or(0, |(ring, _)| ring.len() as usize)
 }
 
 /// What a call on `p` would find now. `poll`'s view of it.
@@ -242,7 +256,9 @@ pub fn close(p: PipeEnd) -> Result<(), IoError> {
     // The kernel counts the ends: it drops this process's hold on `end` and wakes the peers when it was the last.
     let _ = mem::end_drop(cap, if end == End::Write { SHM_END_WRITE } else { SHM_END_READ });
     if gone {
-        let _ = mem::release(cap.raw());
+        if let Some(shm) = Cap::from_raw(cap.raw()) {
+            let _ = mem::release(shm);
+        }
     }
     Ok(())
 }

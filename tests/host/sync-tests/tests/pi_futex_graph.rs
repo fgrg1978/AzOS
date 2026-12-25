@@ -288,7 +288,7 @@ fn exec_hands_over_pi_futexes() {
     attr_changed(LOCKER);
     assert_eq!(effective(OWNER), Some(PiAttr::Rt { prio: 3 }));
 
-    release_owned(OWNER, EdgeKind::FutexPi);
+    release_owned(OWNER, EdgeKind::FutexPi, false);
     assert_eq!(ps.waiters().owner(), None, "the futex still names the image that is gone");
     assert_eq!(exit_handover(&mut b, ps.waiters()), Some(WAITER));
     assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), 0);
@@ -300,11 +300,37 @@ fn exec_hands_over_pi_futexes() {
     parked_on(&mut b, WAITER);
     let ps = state_of_slot(b.slot);
     assert_eq!(effective(OWNER), Some(PiAttr::Rt { prio: 9 }));
-    release_owned(OWNER, EdgeKind::FutexPi);
+    release_owned(OWNER, EdgeKind::FutexPi, false);
     assert_eq!(effective(OWNER), Some(PiAttr::Fair { prio: 20 }), "the new image runs at the old one's boost");
     assert_eq!(exit_handover(&mut b, ps.waiters()), Some(WAITER));
     assert_eq!(PI_FUTEX.lock_pi_finish(&mut b, WAITER, false), 0);
     CALLS.set_owner(None);
+}
+
+/// The code of a process's first thread ends and the task waits for the others. A locker that had looked at it before does not queue
+/// behind it, on either side of the release's scan; it prepares again. After a new image, or in a slot taken again, it owns as
+/// any task does. Mutants `pi-gone-owner-accepted`, `pi-gone-stays`, `pi-gone-survives-reset`.
+#[test]
+fn ended_owner_not_waited_for() {
+    let _g = setup();
+    let blocks = |why: &str| {
+        let mut b = bucket(tid(OWNER));
+        let step = PI_FUTEX.lock_pi_prepare(&mut b, LOCKER, false);
+        let blocked = matches!(step, LockPiStep::Block(_));
+        assert!(blocked || matches!(step, LockPiStep::Retry), "{why}");
+        PI_FUTEX.lock_pi_leave(&mut b, LOCKER);
+        assert_eq!((b.slot, S.blocked_on(LOCKER)), (0, None), "{why}: a state or an edge stayed");
+        blocked
+    };
+    release_owned(OWNER, EdgeKind::FutexPi, false);
+    assert!(blocks("an exec"), "an exec's task owns what it locks next");
+    release_owned(OWNER, EdgeKind::FutexPi, true);
+    assert!(!blocks("ended"), "the locker sleeps behind a task that waits for it");
+    back(OWNER);
+    assert!(blocks("a new image"));
+    release_owned(OWNER, EdgeKind::FutexPi, true);
+    task_reset(OWNER);
+    assert!(blocks("a slot taken again"));
 }
 
 /// The heir that does write its TID, with nobody behind it: no state remains,

@@ -509,14 +509,6 @@ pub struct TaskSpec<'a> {
     /// extends to a real-time or deadline task: the scheduler gives those
     /// none whatever the row says. `false` unless declared.
     pub timer_slack: bool,
-    /// `lx_class = "<class>"` in the row: the row is the
-    /// server of a Linux driver class (`lxsrv-<class>`), and the kernel starts
-    /// it only once the hardware bus has bound a device one of that class's
-    /// ids matched (`azos_hwbus::Bus::foreign_class_bound`). Empty unless
-    /// declared: every other row starts as `start` says. Only with the lx
-    /// environment (feature `foreign-drivers-lx`); without it the key is refused.
-    #[cfg(feature = "foreign-drivers-lx")]
-    pub lx_class: MaybeStr<'a>,
     /// Start of this row's names in the imports pool.
     pub imports_start: u32,
     /// `imports = [...]`: how many endpoint names the
@@ -708,8 +700,7 @@ pub enum LazyRefusal {
     /// The row serves an interface with a `#[once_only]` op: an actuation
     /// cannot wait for a service to boot.
     OnceOnly,
-    /// The component manager, a row of Linux class or a row the kernel hosts:
-    /// the system or a device needs them at boot.
+    /// The component manager or a row the kernel hosts: the system or a device needs them at boot.
     NotStartable,
 }
 
@@ -748,52 +739,6 @@ pub use azos_abi::personality::PersonalityId;
 /// Everything else is refused at admission.
 pub const fn foreign_row_may_hold(kind: CapKind) -> bool {
     matches!(kind, CapKind::Node)
-}
-
-/// The registry's interfaces an `lx_class` row may be granted without `WRITE`:
-/// those read the world and move nothing.
-#[cfg(feature = "foreign-drivers-lx")]
-pub const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"];
-
-/// Is `target` one of [`LX_SERVER_READS`], spelled as the registry spells it
-/// (`azos_devif::parse_target`: `sensor.<n>` below `azos_devif::sensor::INSTANCES_MAX`)?
-#[cfg(feature = "foreign-drivers-lx")]
-pub fn lx_server_reads(target: &str) -> bool {
-    azos_devif::parse_target(target).is_some_and(|(i, _)| LX_SERVER_READS.contains(&i.name))
-}
-
-/// May a Linux driver server's row hold `c`? An allowlist: a directory tree
-/// (a node whose target starts with `/`, which is how the parser tells a file
-/// grant from a launch grant), a read-only grant of an interface
-/// [`lx_server_reads`] names, and the shared region of one USB class
-/// (`memobj`, `usb.<class>`), the data path of a USB class driver. Everything
-/// else is an effect or an authority the server, which hosts third-party
-/// module code, must not hold: any other interface or task endpoint, a launch
-/// grant, a device register or line, a queue, a port or any other memory object.
-#[cfg(feature = "foreign-drivers-lx")]
-fn lx_server_may_hold(c: &CapSpec<'_>) -> bool {
-    match c.kind {
-        CapKind::Node => c.is_folder(),
-        CapKind::Endpoint => {
-            !c.perms.contains(CapPerms::WRITE)
-                && lx_server_reads(c.target.as_str())
-        }
-        #[cfg(not(feature = "lx-usb-region-canary"))]
-        CapKind::MemObj => lx_server_usb_region(c.target.as_str()),
-        _ => false,
-    }
-}
-
-/// Is `target` the shared region of one USB class, `usb.<class>` (`usb.serial`,
-/// `usb.hid`), spelled as `azos_ipc::kregion::TARGET_USB_HID` spells the
-/// first? The class is a driver-class word, as `lx_class` takes.
-#[cfg(feature = "foreign-drivers-lx")]
-fn lx_server_usb_region(target: &str) -> bool {
-    target.strip_prefix("usb.").is_some_and(|class| {
-        !class.is_empty()
-            && class.len() <= DEVICE_DRIVER_MAX
-            && class.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    })
 }
 
 /// What the supervisor does when a supervised task of a row ends (systemd's
@@ -858,8 +803,6 @@ impl<'a> TaskSpec<'a> {
             restart: RestartPolicy::OnFailure,
             abi: PersonalityId::NATIVE,
             timer_slack: false,
-            #[cfg(feature = "foreign-drivers-lx")]
-            lx_class: MaybeStr::from_bytes(&[]),
             imports_start: 0,
             imports_count: 0,
             receives_start: 0,
@@ -1859,12 +1802,14 @@ pub struct LoginSpec<'a> {
     pub keys: [[u8; 32]; LOGIN_KEYS],
     /// Entries of `keys` in use.
     pub keys_len: u8,
+    /// `admin = true`: an administrator of the machine, who answers for a USB device no row lists.
+    pub admin: bool,
 }
 
 impl<'a> LoginSpec<'a> {
     /// An empty placeholder.
     pub const fn empty() -> Self {
-        Self { name: MaybeStr::from_bytes(&[]), id: 0, keys: [[0; 32]; LOGIN_KEYS], keys_len: 0 }
+        Self { name: MaybeStr::from_bytes(&[]), id: 0, keys: [[0; 32]; LOGIN_KEYS], keys_len: 0, admin: false }
     }
 
     /// The login name as the keystore keeps it, padded with zeros.
@@ -4592,6 +4537,13 @@ impl<'a> Topology<'a> {
         Ok(())
     }
 
+    /// The login `id` is an administrator (`admin = true`).
+    pub fn make_admin(&mut self, id: u32) {
+        for l in self.logins[..self.logins_len as usize].iter_mut().filter(|l| l.id == id) {
+            l.admin = true;
+        }
+    }
+
     /// The accounts whose keys the device destroys, in file order. None of them is a login.
     pub fn erased_logins(&self) -> &[ErasedLogin<'a>] {
         &self.erased_logins[..self.erased_logins_len as usize]
@@ -5286,10 +5238,6 @@ impl<'a> Topology<'a> {
             // (`set_last_task_principal`).
             principal: None,
             requests_apart: false,
-            // No Linux class unless the row declares one
-            // (`set_last_task_lx_class`).
-            #[cfg(feature = "foreign-drivers-lx")]
-            lx_class: MaybeStr::from_bytes(&[]),
             // No imports unless the row declares them
             // (`set_last_task_imports`).
             imports_start: 0,
@@ -5553,38 +5501,6 @@ impl<'a> Topology<'a> {
             .or_else(|| self.row_class(name).map(|c| c.principal).filter(|&k| k != PrincipalKind::System))
     }
 
-    /// Mark the most recently pushed task as the server of Linux driver class
-    /// `class` ([`TaskSpec::lx_class`]). `Err(BadDevice)` for an empty or
-    /// over-long class name, or one outside `[a-z0-9-]`;
-    /// `Err(LinuxServerRowHoldsEffect)` when the row holds anything but
-    /// directory trees, read-only entropy, sensor and clock endpoints and
-    /// `usb.<class>` regions ([`lx_server_may_hold`]): the server hosts third-party module code and
-    /// holds no effect. The row is complete when this runs (the parser calls it
-    /// at the row's close, the builder after `push_task`), whatever order the
-    /// row's keys were written in. `Ok(false)` when no task has been pushed.
-    #[cfg(feature = "foreign-drivers-lx")]
-    pub fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError> {
-        let ok = !class.is_empty()
-            && class.len() <= DEVICE_DRIVER_MAX
-            && class.as_bytes().iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
-        if !ok {
-            return Err(AdmissionError::BadDevice);
-        }
-        if self.tasks_len == 0 {
-            return Ok(false);
-        }
-        #[cfg(not(feature = "lx-row-caps-canary"))]
-        {
-            let t = self.tasks[self.tasks_len as usize - 1];
-            let caps = &self.caps_pool[t.caps_start as usize..(t.caps_start + t.caps_count) as usize];
-            if caps.iter().any(|c| !lx_server_may_hold(c)) {
-                return Err(AdmissionError::LinuxServerRowHoldsEffect);
-            }
-        }
-        self.tasks[self.tasks_len as usize - 1].lx_class = class;
-        Ok(true)
-    }
-
     /// Does the row named `name` say `timer_slack = true`
     /// ([`TaskSpec::timer_slack`])? `false` for a name no row has.
     pub fn row_timer_slack(&self, name: &[u8]) -> bool {
@@ -5670,11 +5586,7 @@ impl<'a> Topology<'a> {
         if !t.start {
             return Some(LazyRefusal::NotStarted);
         }
-        #[cfg(feature = "foreign-drivers-lx")]
-        let lx_row = !t.lx_class.is_empty();
-        #[cfg(not(feature = "foreign-drivers-lx"))]
-        let lx_row = false;
-        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE || lx_row || t.place.host != crate::placement::Host::Ring3 {
+        if t.name.as_bytes() == crate::builder::TASK_COMPMGR_IMAGE || t.place.host != crate::placement::Host::Ring3 {
             return Some(LazyRefusal::NotStartable);
         }
         let fair = self.find_class(&t.class_name).is_none_or(|c| c.policy == PolicyKind::Fair);

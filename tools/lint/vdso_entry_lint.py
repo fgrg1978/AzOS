@@ -20,7 +20,7 @@ too:
     refuses a raw trap and answers a number with no entry;
   * captest: `raw_syscall3`, the test that a retired number with no vDSO
     entry is refused;
-  * lxhello, lxbench: freestanding Linux ELFs, run as Linux tasks.
+  * lxhello: a freestanding Linux ELF, run as a Linux task.
 
 The same sources name no fixed vDSO address (`VDSO_USER_BASE`, `VDSO_CODE_VA`): the
 base is the process's own, from its startup block (`azos_abi::vdso::user_base`).
@@ -52,7 +52,6 @@ ALLOWED = {
     "userspace/tests/captest/src/main.rs": 3,
     "userspace/tests/lxhello/lxhello.c": 13,
     "userspace/tests/lxhello/lxhello_x86_64.c": 1,
-    "userspace/tests/lxbench/init.c": 2,
 }
 TRAP = r"(?:ecall|svc\s+#?0|syscall|sysenter|int\s+\$?0x80)"
 RS_TRAP = re.compile(r'(?<![bA-Za-z0-9_])"\s*' + TRAP + r'\s*(?:;[^"]*|\\n)?"')

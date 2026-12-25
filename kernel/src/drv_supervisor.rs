@@ -683,12 +683,21 @@ fn swap(slot: usize) {
         give_up("the old server's domain cannot take the successor's memory", new);
         return;
     };
-    if !azos_ipc::memobj::memobj_rekey(own, joined, held, || azos_sched::task_adopt_domain(new, old)) {
+    let mut adopted = None;
+    let joined_now = azos_ipc::memobj::memobj_rekey(own, joined, held, || {
+        adopted = azos_sched::task_adopt_domain(new, old);
+        adopted.is_some()
+    });
+    if !joined_now {
         give_up("the successor's memory does not fit the old server's domain or the join was refused", new);
         return;
     }
-    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
-    azos_syscall::module_ops::module_host_moved(new, own, joined);
+    #[cfg(feature = "az-modules")]
+    azos_syscall::module_ops::module_host_moved(new);
+    // The successor's own Domain ended with the join: told with the MemObj lock released.
+    if let Some(a) = adopted {
+        a.tell();
+    }
     azos_ipc::endpoint::resolve_cache::clear(oi);
     azos_ipc::endpoint::resolve_cache::clear(ni);
     match endpoint_rebind_all(old, new) {
@@ -815,7 +824,7 @@ pub(crate) fn manager_gives_up(caller: u32, dead: u32) -> i64 {
 
 /// Free the named endpoints row `row` serves that no task serves now.
 fn release_row_endpoints(row: u16) -> usize {
-    use azos_ipc::endpoint::{destroy_ref, endpoint_owner_ref, endpoint_ref_by_name, UNCLAIMED};
+    use azos_ipc::endpoint::{destroy_ref_as, endpoint_ref_by_name, UNCLAIMED};
     let Some(t) = azos_topology::get() else { return 0 };
     let Some(spec) = t.tasks().get(row as usize) else { return 0 };
     let mut n = 0;
@@ -825,7 +834,7 @@ fn release_row_endpoints(row: u16) -> usize {
         }
         let Some(name) = azos_topology::types::endpoint_target(c) else { continue };
         let Some(r) = endpoint_ref_by_name(name) else { continue };
-        if endpoint_owner_ref(r) == Ok(UNCLAIMED) && destroy_ref(r).is_ok() {
+        if destroy_ref_as(r, UNCLAIMED).is_ok() {
             n += 1;
         }
     }

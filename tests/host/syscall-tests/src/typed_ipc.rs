@@ -125,7 +125,7 @@ fn held<T: CapTarget>(tid: u32, perms: CapPerms, resource: u32) -> u64 {
 }
 
 fn put(at: usize, bytes: &[u8]) {
-    assert!(azos_sched::copy_to_user(at, bytes.as_ptr(), bytes.len()), "put at {at:#x}");
+    assert!(azos_sched::UserSlice::<u8>::new(at as u64, bytes.len()).write_from(bytes).is_ok(), "put at {at:#x}");
 }
 
 /// What a poll or a wait that took an event answers.
@@ -133,7 +133,7 @@ const EVENT: i64 = azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES as i64;
 
 fn take_event(at: usize) -> [u8; azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES] {
     let mut b = [0u8; azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES];
-    assert!(azos_sched::copy_from_user(b.as_mut_ptr(), at, b.len()), "take at {at:#x}");
+    assert!(azos_sched::UserSlice::<u8>::new(at as u64, b.len()).read_into(&mut b).is_ok(), "take at {at:#x}");
     b
 }
 
@@ -248,7 +248,8 @@ fn a_release_unmaps_a_region_with_one_shootdown_per_batch() {
     assert_eq!(sys_shm_release_typed(h), 0, "the release after the unmap");
 }
 
-/// **An object longer than a run of pages is mapped whole**, page by page at its own frames, and a cycle keeps no frame.
+/// **An object longer than a run of pages is mapped whole**, page by page at its own frames, and a cycle keeps no frame but the page
+/// tables of its addresses, which wait in the quarantine.
 ///
 /// **Canary** `page-map-inline-only-canary`: the kernel makes no object past the first run.
 #[test]
@@ -271,7 +272,7 @@ fn multi_run_object_maps_whole() {
         }
         assert_eq!(sys_shm_release_typed(h), 0);
         assert!(azos_mm::vmm::translate_user(pt, va as usize + (pages - 1) * PAGE_SIZE, false).is_none());
-        let free = azos_mm::pmm::free_pages();
+        let free = azos_mm::pmm::free_pages() + azos_mm::vmm::table_frames(pt);
         assert_eq!(*left.get_or_insert(free), free, "cycle {cycle} kept frames");
     }
 }
@@ -421,7 +422,7 @@ fn a_typed_release_gives_back_every_reference_the_task_holds() {
         assert!(h > 0, "create, acquire, release: round {i}'s create answered {h}");
         let h = h as u64;
         let idx = SHM.idx(resource_of::<Shm>(a, h));
-        // 8: `SHM_ACQUIRE_OUT_BYTES`, written to `BUF`.
+        // 8: `MEMOBJ_INFO_BYTES`, written to `BUF`.
         assert_eq!(sys_shm_acquire_typed(h, BUF as u64), 8, "round {i}: the acquire");
         assert_eq!(sys_shm_release_typed(h), 0, "round {i}: the release");
         assert_eq!(shm_refs(idx), None, "round {i}: the acquire's reference went too");
@@ -479,7 +480,7 @@ fn another_tasks_references_keep_the_region_live_through_a_release() {
     become_task(b, pt_b);
     assert!(translate_user(pt_b, va_b, true).is_some(), "B's mapping survived A's release");
     let mut got = [0u8; 9];
-    assert!(azos_sched::copy_from_user(got.as_mut_ptr(), va_b, got.len()));
+    assert!(azos_sched::UserSlice::<u8>::new(va_b as u64, got.len()).read_into(&mut got).is_ok());
     assert_eq!(&got, b"held by B");
     assert_eq!(sys_shm_map_typed(h_b, 0), errno(Status::Busy), "B's capability still resolves");
     assert_eq!(sys_shm_release_typed(h_b), 0, "the last holder's release");
@@ -527,7 +528,7 @@ fn a_space_that_ends_leaves_a_shared_object_to_its_other_mapper() {
     azos_sched::set_current_user_pt(pt_b);
     assert!(translate_user(pt_b, va_b, true).is_some(), "B's mapping survived A's end");
     let mut got = [0u8; 12];
-    assert!(azos_sched::copy_from_user(got.as_mut_ptr(), va_b, got.len()));
+    assert!(azos_sched::UserSlice::<u8>::new(va_b as u64, got.len()).read_into(&mut got).is_ok());
     assert_eq!(&got, b"written by A", "B reads the frame A wrote");
 }
 
@@ -2230,12 +2231,12 @@ impl Drop for MoveHooks {
 }
 
 /// **The address of a moved mapping comes back to the sender.** A producer maps
-/// a buffer, MOVEs it, and maps the next one: every cycle lands at the same
-/// address, so a loop of them never walks the mmap area's cursor down until
-/// the area is gone.
+/// a buffer, MOVEs it, and maps the next one: the address of the last one is
+/// the sender's to be handed again (it waits its turn), so a loop of them never
+/// walks the mmap area's cursor down until the area is gone.
 ///
 /// **Canary.** `stale-va-kept-canary`: the reap drops the record and keeps the
-/// cursor, and each cycle lands one buffer lower.
+/// address, and each cycle lands one buffer lower for good.
 #[test]
 fn a_moved_mappings_address_comes_back_to_its_sender() {
     let _g = serial();
@@ -2246,15 +2247,17 @@ fn a_moved_mappings_address_comes_back_to_its_sender() {
     let _hooks = MoveHooks::install();
     become_task(a, pt_a);
     let pages = azos_ipc::memobj::MEMOBJ_RUN_PAGES;
-    let mut first = 0;
+    let mut last = None;
     for cycle in 0..12 {
         let cap = handle(sys_shm_create_typed(pages as u64, 1, 0));
         let va = sys_shm_map_typed(cap, 0);
         assert!(va > 0, "cycle {cycle}: map returned {va}");
-        if cycle == 0 {
-            first = va;
-        }
-        assert_eq!(va, first, "cycle {cycle}: the moved mapping's address did not come back");
+        let back = |old: i64| {
+            let old = old as usize;
+            old == va as usize || azos_sched::shim_space(pt_a).returned(|r| r.holds(old, old + pages * azos_arch::PAGE_SIZE)) == Some(true)
+        };
+        assert!(last.is_none_or(back), "cycle {cycle}: the moved mapping's address did not come back");
+        last = Some(va);
         let x = azos_caps::cap_store::CapXfer::new(table_handle(a, cap as u64), false);
         let mut out = [azos_abi::cap::CAP_NULL; 1];
         azos_caps::cap_store::move_caps(a, b, &[x], false, &mut out).expect("MOVE");
@@ -3667,7 +3670,7 @@ mod swap_rows {
             None,
             "the look under the futex table finds the page out"
         );
-        assert!(crate::vdso_notify::keyed_shm_word_settle(a, va as u64, at, false), "the settle faults it in");
+        assert_eq!(crate::vdso_notify::keyed_shm_word_settle(a, va as u64, at, false), Ok(()), "the settle faults it in");
         assert_eq!(crate::vdso_notify::with_keyed_shm_word(a, va as u64, at, false, |_| ()), Some(()), "and the step goes through");
     }
 

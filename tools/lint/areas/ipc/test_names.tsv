@@ -8,7 +8,8 @@ crates/core/ipc/src/cap_seed.rs	13
 crates/core/ipc/src/endpoint/tests.rs	49
 crates/core/ipc/src/ep_queue.rs	72
 crates/core/ipc/src/inspect_region.rs	5
-crates/core/ipc/src/io_ring/tests.rs	53
+crates/core/ipc/src/io_ring/tests.rs	45
+crates/core/ipc/src/io_ring/tests/generation.rs	8
 crates/core/ipc/src/io_ring/tests/queued.rs	30
 crates/core/ipc/src/irq_bind.rs	29
 crates/core/ipc/src/kregion.rs	6

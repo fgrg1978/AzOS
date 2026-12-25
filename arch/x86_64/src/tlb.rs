@@ -300,6 +300,30 @@ pub fn local_flush_for(va: usize, len: usize, kernel: bool, ceiling_pages: usize
     }
 }
 
+/// [`local_flush_for`] a kernel range. Without G every PCID caches its own copy of a kernel translation, and `invlpg`
+/// reaches the live PCID only. An empty range stays one: it is the request of `icache_sync_all`.
+pub fn kernel_flush_for(va: usize, len: usize, global: bool, pcid: bool, ceiling_pages: usize) -> LocalFlush {
+    match local_flush_for(va, len, true, ceiling_pages) {
+        LocalFlush::Pages { pages, .. } if pages != 0 && pcid && !global => LocalFlush::Everything,
+        f => f,
+    }
+}
+
+fn kernel_flush(va: usize, len: usize) -> LocalFlush {
+    kernel_flush_for(va, len, mmu::kernel_global(), mmu::pcid_on(), FLUSH_CEILING_PAGES)
+}
+
+/// This CPU only. A retained PCID of a user space drops the page at its hart's next user switch.
+#[cfg(target_arch = "x86_64")]
+pub fn flush_page(va: usize) {
+    if mmu::kernel_global() || mmu::is_user_va(va, mmu::levels()) {
+        mmu::cpu::invlpg(va);
+    } else {
+        do_local(kernel_flush(va, mmu::PAGE_SIZE));
+    }
+    azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
+}
+
 #[cfg(target_arch = "x86_64")]
 fn do_local(f: LocalFlush) {
     match f {
@@ -323,10 +347,18 @@ fn do_local_pcid(f: LocalFlush, pcid: u16) {
             let mut a = start;
             for _ in 0..pages {
                 mmu::cpu::invpcid(mmu::cpu::INVPCID_ADDR, pcid, a);
+                if let Some(user) = mmu::user_pcid(pcid) {
+                    mmu::cpu::invpcid(mmu::cpu::INVPCID_ADDR, user, a);
+                }
                 a = a.wrapping_add(mmu::PAGE_SIZE);
             }
         }
-        LocalFlush::Context => mmu::cpu::invpcid(mmu::cpu::INVPCID_SINGLE, pcid, 0),
+        LocalFlush::Context => {
+            mmu::cpu::invpcid(mmu::cpu::INVPCID_SINGLE, pcid, 0);
+            if let Some(user) = mmu::user_pcid(pcid) {
+                mmu::cpu::invpcid(mmu::cpu::INVPCID_SINGLE, user, 0);
+            }
+        }
         LocalFlush::Everything => mmu::cpu::flush_all(),
     }
 }
@@ -373,7 +405,7 @@ pub fn serve_in<const W: usize, const N: usize>(
     let root = REQUEST.root.load(Ordering::Relaxed);
     let va = REQUEST.va.load(Ordering::Relaxed);
     let len = REQUEST.len.load(Ordering::Relaxed);
-    let f = local_flush_for(va, len, root == ANY_ROOT, FLUSH_CEILING_PAGES);
+    let f = if root == ANY_ROOT { kernel_flush(va, len) } else { local_flush_for(va, len, false, FLUSH_CEILING_PAGES) };
     flush(f);
     pending.clear(cpu);
     Some(f)
@@ -443,6 +475,18 @@ fn remote(mask: &CpuMask, root: usize, va: usize, len: usize) {
     }
 }
 
+/// The CPUs of `mask` that have to be asked. The rest are off their processor, and the host has taken the flush over: it does it
+/// before they run. An empty range asks for a serializing answer, not a flush, and goes to every one.
+pub fn to_ask<const W: usize, const N: usize>(mask: &CpuSet<W, N>, len: usize, host_flushes: impl Fn(usize) -> bool) -> CpuSet<W, N> {
+    let mut ask = *mask;
+    if len != 0 {
+        for c in mask.iter().filter(|&c| host_flushes(c)) {
+            ask.clear(c);
+        }
+    }
+    ask
+}
+
 /// Without its answer the frame cannot be freed, and every later shootdown waits behind this one. Going on would be memory in two hands.
 #[cfg(target_arch = "x86_64")]
 #[cold]
@@ -456,6 +500,10 @@ fn unanswered() {
 
 #[cfg(target_arch = "x86_64")]
 fn run_request(mask: &CpuMask, root: usize, va: usize, len: usize, send: fn(&CpuMask)) {
+    let mask = &to_ask(mask, len, crate::ext::pv::flushed_on_entry);
+    if mask.is_empty() {
+        return;
+    }
     // An xAPIC ICR write is two registers. A handler on this CPU may send an IPI of its own.
     let irq = crate::X86_64.disable_all();
     post(mask, root, va, len);
@@ -572,7 +620,7 @@ pub fn shootdown_kernel(va: usize, len: usize) -> CpuMask {
     }
     let irq = crate::X86_64.disable_all();
     let me = crate::cpu::percpu_id();
-    do_local(local_flush_for(va, len, true, FLUSH_CEILING_PAGES));
+    do_local(kernel_flush(va, len));
     crate::X86_64.restore(irq);
     azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
     fence(Ordering::SeqCst);
@@ -594,7 +642,7 @@ pub fn switch_root(me: usize, root_phys: usize, asid: u16) {
 #[inline]
 pub fn install_word(me: usize, cr3: u64) {
     publish(me, cr3 as usize);
-    mmu::cpu::write_cr3(cr3 & !mmu::CR3_NOFLUSH);
+    mmu::cpu::load_flushed(cr3);
 }
 
 /// [`install_word`] for a root whose tables end (`tlb_gen::leave_root`). Its PCID's entries stay until the flush of the
@@ -647,6 +695,16 @@ mod tests {
     #[test]
     fn all_published_none_missing() {
         assert_eq!(unreachable_online(&set(&[1, 64, 130]), 0, 192, |_| true), Wide::EMPTY);
+    }
+
+    /// **Mutation.** Drop the `len` test, or keep the CPU the host flushes: red.
+    #[test]
+    fn preempted_cpus_are_not_asked() {
+        let off = |c: usize| c == 64 || c == 130;
+        let mask = set(&[3, 64, 130]);
+        assert_eq!(to_ask(&mask, 4096, off), set(&[3]));
+        assert_eq!(to_ask(&mask, ALL, off), set(&[3]));
+        assert_eq!(to_ask(&mask, 0, off), mask, "the caller wants each CPU to serialize");
     }
 
     /// The holder waits for the leaving CPU, whose interrupts are off: it has to answer from the wait for the lock.

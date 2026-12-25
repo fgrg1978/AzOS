@@ -76,10 +76,11 @@ pub mod msix_selftest {
             if (0..n as u32).all(|i| azos_irq::irqchip::enable_irq(self.hart, first + i)) {
                 return true;
             }
-            self.release_quiesced();
+            self.release_quiesced(&|_| ());
             false
         }
-        fn release_quiesced(&mut self) {
+        fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+            (self.first..self.first + self.count).for_each(disarm);
             // No message can come any more before its handler is retired, and only then may the identity be another's.
             let unrouted = (self.first..self.first + self.count).fold(true, |all, id| (self.unrouted)(id) && all);
             for id in self.first..self.first + self.count {
@@ -194,7 +195,7 @@ pub mod msix_selftest {
         let (caps, n) = find_virtio_caps(cfg, info.bdf);
         let mut dev = common_cfg_bar(&caps, n).and_then(|bar| {
             let base = bars.get(bar as usize).copied().filter(|&b| b != 0)?;
-            VirtioPciDevice::new(kernel_bar(base), &caps, n, bar, bar_size(info, bar))
+            VirtioPciDevice::new(kernel_bar(base), &caps, n, bar, info.bar_len(bar))
         }).ok_or(SelftestError::NoVirtioCaps)?;
         if !dev.reset(&azos_time::Timebase) {
             return Err(SelftestError::Negotiate(NegotiateError::ResetTimeout));
@@ -356,7 +357,7 @@ pub mod msix_selftest {
         if dev_base == 0 {
             return Err(SelftestError::NoVirtioCaps);
         }
-        let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, bar_size(info, common_bar))
+        let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, info.bar_len(common_bar))
             .ok_or(SelftestError::NoVirtioCaps)?;
         dev.begin(&azos_time::Timebase, 0, dma.translated()).map_err(SelftestError::Negotiate)?;
         dev.set_msix_config_vector(0);
@@ -367,7 +368,7 @@ pub mod msix_selftest {
         let stopped = if run.is_ok() { dev.reset(&azos_time::Timebase) } else { dev.give_up(cfg, info, &azos_time::Timebase) };
         azos_pci::msix_set_enable(cfg, info.bdf, &msix, false);
         if stopped {
-            route.release_quiesced();
+            route.release_quiesced(&|_| ());
             pages.release(dma);
         } else {
             azos_records::kerr!("[PCI] msix {}: the device did not confirm its reset: its ring pages are kept", info.bdf);

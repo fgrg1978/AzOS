@@ -29,7 +29,7 @@ const ORPHAN_ADOPTED: i32 = 0x5A;
 /// Exit code when that did not happen before the deadline.
 const ORPHAN_NOT_ADOPTED: i32 = 0x5B;
 #[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
+pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     sys::startup_init(a1);
     let mode = sys::arg(1).unwrap_or(b"");
     let arg = |i: usize| sys::arg(i).unwrap_or(b"");
@@ -42,6 +42,7 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
             unsafe { core::ptr::write_volatile(0x10 as *mut u32, 1) };
             sys::exit(0)
         }
+        b"stack" => use_stack(arg(2)),
         b"touch" => touch(num(2) as usize, num(3) as i32),
         b"nap" => {
             sys::sleep(num(2));
@@ -88,12 +89,15 @@ pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
         }
         b"aslr-mmap" => {
             use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_VDSO_MAP};
-            let (page, _) = sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_VDSO_MAP, [0; 4]);
+            let (page, _) = sys::invoke_values::<DOMAIN_VDSO_MAP>(DOMAIN_SELF.to_word(), [0; 4]);
             if page > 0 { exit_with_bits(page as usize >> 12) } else { sys::exit(0x80) }
         }
         b"aslr-vdso" => vdso_where(),
+        b"smash" => smash_return(),
         b"mmap-ro" => mmap_store(sys::Prot::READ),
         b"mmap-none" => mmap_store(sys::Prot::NONE),
+        b"mmap-loop" => mmap_loop(),
+        b"mmap-stale" => mmap_stale(),
         b"udp-server" => udp_server(num(2) as u32, num(3) as u16),
         b"foreign" => foreign(),
         b"foreign-fork" => fork::run(),
@@ -227,6 +231,26 @@ fn ioport(which: &[u8]) -> ! {
         }),
         _ => sys::exit(99),
     }
+}
+
+/// Uses `left` bytes of stack or a little more, a frame at a time: no page is stepped over.
+#[inline(never)]
+fn descend(left: usize) -> u8 {
+    let mut frame = [0u8; 1024];
+    core::hint::black_box(&mut frame);
+    let below = if left > frame.len() { descend(left - frame.len()) } else { 0 };
+    core::hint::black_box(&frame)[0].wrapping_add(below)
+}
+
+/// `inside`: more than the default stack and less than this image asked for. `past`: over its end, a fault.
+fn use_stack(how: &[u8]) -> ! {
+    let asked = parse_dec(env!("ABICHILD_STACK_BYTES").as_bytes()).unwrap_or(0) as usize;
+    let page = sys::page_size();
+    core::hint::black_box(descend(match how {
+        b"inside" => asked / 16 * 9,
+        _ => asked.next_multiple_of(page) + page,
+    }));
+    sys::exit(STACK_HELD)
 }
 
 /// `fault_regs` loads 0x5ee1c0de0001 and 0x5ee1c0de0002. `tools/gate/core_check.py` looks for those two words.
@@ -454,11 +478,27 @@ fn call_rodata() -> ! {
 /// Branch to an instruction of this program that is no landing pad. Where the kernel maps marked text guarded the process dies;
 /// elsewhere it goes on and exits.
 fn jump_off_pad() -> ! {
-    // arch-only: per-page landing pads are aarch64's (FEAT_BTI).
+    // arch-only: riscv64's landing pads (Zicfilp) are not switched on for programs.
     #[cfg(target_arch = "aarch64")]
     // SAFETY: the target is the next instruction.
     unsafe {
         core::arch::asm!("adr {t}, 2f", "br {t}", "2:", "nop", t = out(reg) _, options(nostack))
+    };
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: as above.
+    unsafe {
+        core::arch::asm!("lea {t}, [rip + 2f]", "jmp {t}", "2:", "nop", t = out(reg) _, options(nostack))
+    };
+    sys::exit(0x66)
+}
+
+/// Return to an address the call did not leave. With a shadow stack the process dies; elsewhere it goes on and exits.
+fn smash_return() -> ! {
+    // arch-only: a shadow stack is x86_64's (CET); the others sign the address or have none.
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `call 3f` pushes one word, which the block replaces with the address of `4:` and returns through.
+    unsafe {
+        core::arch::asm!("call 3f", "ud2", "3:", "lea {t}, [rip + 4f]", "mov [rsp], {t}", "ret", "4:", t = out(reg) _)
     };
     sys::exit(0x66)
 }
@@ -469,8 +509,36 @@ fn mmap_store(prot: sys::Prot) -> ! {
     if m <= 0 {
         sys::exit(2);
     }
-    unsafe { core::ptr::write_volatile(m as *mut u8, 1) };
+    store_and_exit(m as *mut u8)
+}
+
+fn store_and_exit(at: *mut u8) -> ! {
+    // SAFETY: the kernel ends this process at the store, or the check that ran it fails.
+    unsafe { core::ptr::write_volatile(at, 1) };
     sys::exit(0x77)
+}
+
+/// Two GiB of addresses reserved and given back, in an address space of half a GiB: every round has to get some of them again.
+fn mmap_loop() -> ! {
+    const LEN: usize = 32 << 20;
+    for _ in 0..64 {
+        let Ok(at) = sys::mem::map_anon(LEN, sys::Prot::NONE) else { sys::exit(2) };
+        // SAFETY: mapped just above with no access; nothing points into it.
+        if unsafe { sys::mem::unmap_anon(at, LEN) }.is_err() {
+            sys::exit(3);
+        }
+    }
+    sys::exit(0)
+}
+
+/// Store through a pointer to an unmapped page, with a new page mapped since. It should fault, not reach the new page.
+fn mmap_stale() -> ! {
+    let Ok(stale) = sys::mem::map_anon(4096, sys::Prot::READ_WRITE) else { sys::exit(2) };
+    // SAFETY: the page is this function's own; the store below is the fault the test is about.
+    if unsafe { sys::mem::unmap_anon(stale, 4096) }.is_err() || sys::mem::map_anon(4096, sys::Prot::READ_WRITE).is_err() {
+        sys::exit(3);
+    }
+    store_and_exit(stale.as_ptr())
 }
 
 /// Reply "pong" to the first datagram on `ip`:`port`. The sender is whoever wrote it.
@@ -696,7 +764,8 @@ fn foreign() -> ! {
     }
     static mut PROBE_STACK: ProbeStack = ProbeStack { _bytes: [0; 4096] };
 
-    let rc = azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64);
+    // SAFETY: the entry above, written for the state the kernel leaves at a foreign call.
+    let rc = unsafe { azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64) };
     if rc != 0 {
         sys::exit(if rc as isize == -(sys::Status::Unsupported as isize) { 10 } else { 17 });
     }
@@ -731,7 +800,7 @@ fn receipt() -> ! {
     }
     let mut got = [0u64; 2];
     for g in got.iter_mut() {
-        let _ = sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_UPTIME, [0; 4]);
+        let _ = sys::invoke_values::<DOMAIN_UPTIME>(DOMAIN_SELF.to_word(), [0; 4]);
         *g = match page.last_decision() {
             (tid, id) if tid == me => id,
             _ => u64::MAX,

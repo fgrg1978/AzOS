@@ -108,7 +108,6 @@ def main(argv):
         return 0
     if pick == "error":
         sys.exit(f"qemu_a64: {why}")
-    qemu_accel.note("aarch64", pick, argv)
     args = ([] if pick is None else ["-accel", pick]) + argv
     os.execvp(QEMU, [QEMU] + args)
 

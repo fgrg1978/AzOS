@@ -6,21 +6,22 @@
 //! and counts the skip as a drop. That bounds one batch and keeps garbage slots
 //! from being read as events.
 
-use azos_input_wire::event::{STREAM_CAP, STREAM_DROPS_OFFSET, STREAM_OFFSET};
-use azos_rings::region::{atomic_at, RingStep, SpscRing, RING_HEAD, RING_TAIL};
+use azos_input_wire::event::{FOCUS_BYTES, STREAM_CAP, STREAM_DROPS_OFFSET, STREAM_OFFSET};
+use azos_rings::region::{RingStep, SharedMap, SharedWords, SpscRing, RING_HEAD, RING_TAIL};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Stream {
     /// The focus page the ring sits on.
-    page: usize,
-    pub ring: SpscRing,
+    page: SharedWords<'static, FOCUS_BYTES>,
+    pub ring: SpscRing<'static>,
     resyncs: u32,
 }
 
 impl Stream {
-    /// `page` is the mapped focus page, at least `FOCUS_BYTES` long.
-    pub fn new(page: usize) -> Self {
-        Stream { page, ring: SpscRing { base: page + STREAM_OFFSET, cap: STREAM_CAP }, resyncs: 0 }
+    /// `page` is the focus page. `None` when it is shorter than `FOCUS_BYTES`.
+    pub fn new(page: SharedMap<'static>) -> Option<Self> {
+        let ring = page.part(STREAM_OFFSET, SpscRing::bytes(STREAM_CAP))?;
+        Some(Stream { page: page.words()?, ring: SpscRing::new(ring, STREAM_CAP)?, resyncs: 0 })
     }
 
     pub fn pop(&mut self) -> Option<u64> {
@@ -36,12 +37,12 @@ impl Stream {
 
     /// Events lost since the start, from the drivers' count and from skips; wraps.
     pub fn drops(&self) -> u32 {
-        atomic_at::<AtomicU32>(self.page, STREAM_DROPS_OFFSET).load(Ordering::Acquire).wrapping_add(self.resyncs)
+        self.page.word::<AtomicU32, STREAM_DROPS_OFFSET>().load(Ordering::Acquire).wrapping_add(self.resyncs)
     }
 
     fn resync(&mut self) {
-        let head = atomic_at::<AtomicU32>(self.ring.base, RING_HEAD).load(Ordering::Acquire);
-        atomic_at::<AtomicU32>(self.ring.base, RING_TAIL).store(head, Ordering::Release);
+        let head = self.ring.head().word::<AtomicU32, RING_HEAD>().load(Ordering::Acquire);
+        self.ring.head().word::<AtomicU32, RING_TAIL>().store(head, Ordering::Release);
         self.resyncs = self.resyncs.wrapping_add(1);
     }
 }

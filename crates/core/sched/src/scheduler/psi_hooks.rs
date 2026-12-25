@@ -22,8 +22,16 @@ impl crate::psi::Irq for CellIrq {
     }
 }
 
-/// CPU pressure cells, one per Domain slot.
-pub(crate) static PSI: crate::psi::Table<MAX_CPUS, PSI_DOMAINS, MAX_TASKS, CellIrq> = crate::psi::Table::new();
+/// A CPU's pressure cells, one per Domain slot, in its own area ([`PerCpuQueues`]).
+pub(super) type PsiCells = crate::psi::Cells<PSI_DOMAINS, CellIrq>;
+
+/// What the readers were answered: nothing a queue or a switch touches.
+static REPORTED: crate::psi::Reported<PSI_DOMAINS> = crate::psi::Reported::new();
+
+/// The cells of every CPU this machine has.
+fn all_cells() -> impl Iterator<Item = &'static PsiCells> {
+    (0..ncpu()).filter(|&cpu| PER_CPU_QUEUES.attached(cpu)).map(|cpu| &cpu_queue_state(cpu).psi)
+}
 
 /// The cell slot of the task's Domain. An idle task never waits for work, so it is not counted.
 #[inline(always)]
@@ -33,12 +41,12 @@ fn psi_slot(idx: usize) -> Option<usize> {
     (key != crate::domain::NONE && t.priority.load(Ordering::Relaxed) != crate::task::IDLE_PRIORITY).then(|| crate::domain::index(key))
 }
 
-/// `idx` joined a ready queue. Caller holds that CPU's lock.
+/// `idx` joined a ready queue of `cpu`. Caller holds that CPU's lock.
 #[inline(always)]
-pub(super) fn psi_ready(idx: usize) {
+pub(super) fn psi_ready(cpu: usize, idx: usize) {
     if azos_limits::SCHED_PSI && idx < MAX_TASKS {
         if let Some(d) = psi_slot(idx) {
-            PSI.task_ready(idx, d, azos_time::now());
+            cpu_queue_state(cpu).psi.task_ready(&task_ref(idx).psi_joined, d, azos_time::now());
         }
     }
 }
@@ -50,11 +58,11 @@ pub fn canary_psi_lost_unready() {
     CANARY_PSI_LOST_UNREADY.store(true, Ordering::Relaxed);
 }
 
-/// `idx` left a ready queue, to run or to go away. Caller holds that CPU's lock. The cell it leaves is the one it joined (`Table::task_unready`), whatever Domain it is in now.
+/// `idx` left a ready queue of `cpu`, to run or to go away. Caller holds that CPU's lock.
 #[inline(always)]
-pub(super) fn psi_unready(idx: usize) {
+pub(super) fn psi_unready(cpu: usize, idx: usize) {
     if azos_limits::SCHED_PSI && idx < MAX_TASKS && !(azos_limits::CANARY_RUNTIME && CANARY_PSI_LOST_UNREADY.load(Ordering::Relaxed)) {
-        PSI.task_unready(idx, azos_time::now());
+        cpu_queue_state(cpu).psi.task_unready(&task_ref(idx).psi_joined, azos_time::now());
     }
 }
 
@@ -62,7 +70,7 @@ pub(super) fn psi_unready(idx: usize) {
 #[inline(always)]
 pub(super) fn psi_switched(cpu: usize, next_idx: usize) {
     if azos_limits::SCHED_PSI {
-        PSI.switched(cpu, if next_idx < MAX_TASKS { psi_slot(next_idx) } else { None }, azos_time::now());
+        cpu_queue_state(cpu).psi.switched(if next_idx < MAX_TASKS { psi_slot(next_idx) } else { None }, azos_time::now());
     }
 }
 
@@ -71,13 +79,12 @@ pub fn cpu_pressure_at(slot: usize, now: u64) -> Option<(crate::domain::Key, cra
     if !azos_limits::SCHED_PSI {
         return None;
     }
-    let (key, _) = crate::domain::slot_wakes(slot)?;
-    Some((key, PSI.sample(slot, now)))
+    REPORTED.answer(slot, || crate::domain::slot_wakes(slot).map(|(key, _)| key), all_cells().map(|c| c.read(slot, now)))
 }
 
-/// The Domain slot `slot` is about to hold a new Domain (`domain::create_child_with`): nothing of a former occupant stays in its cell.
+/// The Domain slot `slot` is about to hold a new Domain (`domain::create_child_with`): nothing of a former occupant stays in its cells.
 pub(super) fn psi_reset(slot: usize) {
     if azos_limits::SCHED_PSI {
-        PSI.reset(slot);
+        REPORTED.reset(slot, || all_cells().for_each(|c| c.reset(slot)));
     }
 }

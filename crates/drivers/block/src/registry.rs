@@ -15,8 +15,24 @@ const NAMES: usize = (DATA_DISKS + 1) * MAX_PARTS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Disk {
     Boot,
-    /// Data disk `n`: where it is driven from, not a name.
-    Data(u8),
+    /// One data disk, and not the next one in its place: a request for it reaches no other.
+    Data(Life),
+}
+
+/// One disk in one place of [`crate::data_disks`]. Another disk in the same place is not it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Life {
+    /// The place.
+    pub n: u8,
+    /// Which of the disks the place has had, from 1.
+    pub life: u32,
+}
+
+impl Life {
+    /// Of this disk alone, and never the boot disk's.
+    pub fn number(self) -> u32 {
+        self.life.wrapping_mul(DATA_DISKS as u32).wrapping_add(self.n as u32)
+    }
 }
 
 #[derive(Clone, Copy)]

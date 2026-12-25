@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[path = "../../../../../../crates/core/sched/src/scheduler/adopt.rs"]
 mod adopt;
-pub use adopt::task_adopt_domain;
+pub use adopt::{task_adopt_domain, Adopted};
 
 struct Task {
     domain: AtomicU32,

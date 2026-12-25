@@ -27,6 +27,7 @@ pub mod measure;
 pub mod board_seed;
 pub mod nic_mac;
 pub mod placement;
+pub mod breakglass;
 pub mod chachapoly;
 pub mod noise;
 pub mod wkdm;

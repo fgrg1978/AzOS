@@ -21,7 +21,7 @@ ENGINE = (ROOT / "tools/gate/ci/ci_check.sh.in").read_text()
 LINTS = (ROOT / "mk/lints.mk").read_text()
 SECTION = re.search(r"^gate_rows_foreign_off_row\(\) \{\n.*?^\}", ROWS, re.S | re.M)[0]
 ISAS = {"rv": ("riscv64", "RV"), "arm": ("aarch64", "A64"), "x86": ("x86_64", "X86")}
-NAMES = ("CONFIG_PERSONALITY_LINUX", "CONFIG_PERSONALITY_FOREIGN", "CONFIG_FOREIGN_DRIVERS_LX")
+NAMES = ("CONFIG_PERSONALITY_LINUX", "CONFIG_PERSONALITY_FOREIGN")
 
 
 def first(pattern, text):
@@ -48,8 +48,8 @@ class Presets(unittest.TestCase):
         for isa, _ in ISAS.values():
             with self.subTest(isa=isa), tempfile.TemporaryDirectory() as d:
                 text = selected(f"microvm-sbc-{isa}-dev+qemu", off, d)
-                self.assertEqual((on(text), linux_off_proof.kconfig_hits(text)), ([False] * 3, []))
-                self.assertEqual(on(selected(f"microvm-sbc-{isa}-dev+qemu", on_, d)), [True] * 3)
+                self.assertEqual((on(text), linux_off_proof.kconfig_hits(text)), ([False] * len(NAMES), []))
+                self.assertEqual(on(selected(f"microvm-sbc-{isa}-dev+qemu", on_, d)), [True] * len(NAMES))
 
     def test_the_gate_presets_hold_each_mode_of_the_foreign_rows(self):
         modes = {m: first(rf"^        {re.escape(p)}\)\s+sel=(\S+)", SECTION) for m, p in (("on", "on"), ("foff", "foff"), ("fonly", "*"))}

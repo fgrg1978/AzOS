@@ -40,7 +40,7 @@ fn read_slot(pt: usize, sp: u64, word: u64, was_ready: bool) -> Result<Seed, &'s
         return Err("incorrect seed strength");
     }
     let mut bytes = [0; START_SEED_BYTES];
-    if !azos_mm::uaccess::copy_in(pt, bytes.as_mut_ptr(), addr, bytes.len()) || bytes == [0; START_SEED_BYTES] {
+    if azos_mm::uaccess::copy_in(pt, &mut bytes, addr).is_err() || bytes == [0; START_SEED_BYTES] {
         return Err("seed missing from the image");
     }
     Ok(bytes)

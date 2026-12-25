@@ -126,6 +126,7 @@ fn reserve_fdt(start: usize, end: usize) {
     let dtb_start = start & !(PAGE_SIZE - 1);
     let dtb_end = (end + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
     azos_mm::pmm::reserve_range(dtb_start, dtb_end - dtb_start);
+    azos_mm::vmm::note_kernel_span(dtb_start, dtb_end);
     kprintln!("[MM] DTB reserved: {:#x} - {:#x} ({} bytes)", dtb_start, dtb_end, end - start);
 }
 
@@ -438,6 +439,10 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // descriptors (x86_64, wherever the loader put it) nothing else keeps them
     // out of the allocator; where it is, they are reserved already.
     azos_mm::pmm::reserve_range(kernel_start_pa, kernel_end_pa - kernel_start_pa);
+    // Reserved frames that are in use: their state is the one of a hole, so the device-window check is told.
+    azos_mm::vmm::note_kernel_span(kernel_start_pa, kernel_end_pa);
+    let (descriptors, descriptors_end) = azos_mm::pmm::descriptor_span();
+    azos_mm::vmm::note_kernel_span(descriptors, descriptors_end);
     if let Some(n) = &numa {
         if n.span.is_some() {
             let (ram_start, ram_size) = azos_mm::pmm::managed_range();

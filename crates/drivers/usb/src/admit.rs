@@ -59,6 +59,16 @@ pub enum Reason {
     Vouched = UsbWhy::Vouched as u8,
     /// Trusted before a reset of the controller, and never unplugged.
     KeptOverReset = UsbWhy::KeptOverReset as u8,
+    /// No row admits it, and an administrator is asked ([`crate::usbcore::Standing`]).
+    AwaitingApproval = UsbWhy::AwaitingApproval as u8,
+    Approved = UsbWhy::Approved as u8,
+    ApprovalRefused = UsbWhy::ApprovalRefused as u8,
+    /// Approved, and then it could not be read again, or did not read or start as the device that was asked about.
+    Changed = UsbWhy::Changed as u8,
+    /// No row admits it, and the machine has no other keyboard: it is asked for a code instead.
+    OnlyKeyboard = UsbWhy::OnlyKeyboard as u8,
+    /// An approved device left or was reset, perhaps before it was let in.
+    ApprovalEnded = UsbWhy::ApprovalEnded as u8,
 }
 
 impl Reason {
@@ -78,6 +88,12 @@ impl Reason {
             Reason::NamedByRow => UsbWhy::NamedByRow,
             Reason::Vouched => UsbWhy::Vouched,
             Reason::KeptOverReset => UsbWhy::KeptOverReset,
+            Reason::AwaitingApproval => UsbWhy::AwaitingApproval,
+            Reason::Approved => UsbWhy::Approved,
+            Reason::ApprovalRefused => UsbWhy::ApprovalRefused,
+            Reason::Changed => UsbWhy::Changed,
+            Reason::OnlyKeyboard => UsbWhy::OnlyKeyboard,
+            Reason::ApprovalEnded => UsbWhy::ApprovalEnded,
         }
     }
 
@@ -91,6 +107,8 @@ impl Reason {
                 | Reason::NamedByRow
                 | Reason::Vouched
                 | Reason::KeptOverReset
+                | Reason::Approved
+                | Reason::OnlyKeyboard
         )
     }
 }
@@ -158,6 +176,11 @@ impl Admission {
         !self.overflow && self.matching(port, vid, pid, class).is_some_and(|r| r.bulk_only)
     }
 
+    /// No row says anything about this interface, so a person may. Never when rows were lost: one of them may refuse it.
+    pub fn asks(&self, port: u8, vid: u16, pid: u16, class: u8) -> bool {
+        !self.overflow && matches!(self.decide(port, vid, pid, class), Reason::NoRow | Reason::NoRows)
+    }
+
     pub fn decide(&self, port: u8, vid: u16, pid: u16, class: u8) -> Reason {
         #[cfg(feature = "canary-admit-all")]
         let _ = (port, vid, pid, class, self.open_without_rows);
@@ -182,6 +205,11 @@ impl Admission {
 
 /// `triple` packs the interface class, subclass, and protocol. Receipt id, or 0 when nothing was stored.
 pub fn record(controller: u8, root_port: u8, vid_pid: u32, triple: u32, reason: Reason) -> u64 {
+    record_by(controller, root_port, vid_pid, triple, reason, 0)
+}
+
+/// [`record`] with who decided: the account's `[login.NAME]` row from 1. 0: nobody, or the user the device made.
+pub fn record_by(controller: u8, root_port: u8, vid_pid: u32, triple: u32, reason: Reason, by: u32) -> u64 {
     let verdict = if reason.admitted() { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::numbers::record_usb(verdict, (controller as u32) << 8 | root_port as u32, vid_pid, triple, reason.why())
+    azos_decision::numbers::record_usb(verdict, (controller as u32) << 8 | root_port as u32, vid_pid, triple, reason.why(), by)
 }

@@ -2,5 +2,3 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 build	zig_cc.sh	placed	-
-build	relibc_build.sh	placed	-
-build	relibc_cc.sh	placed	-

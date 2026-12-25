@@ -33,7 +33,7 @@
 
 use azos_compose::{Compositor as Scene, Format, Frame, Image, Layer, Output, Sink, Source, Sources};
 use azos_compositor::{
-    window_badge, window_of, Attached, Compositor, Shape, Status, WindowBuffer, WindowRing, CONTROL_BYTES, DAMAGE_SLOTS,
+    window_badge, window_of, Attached, Compositor, Shape, SharedMap, Status, WindowBuffer, WindowRing, CONTROL_BYTES, DAMAGE_SLOTS,
     PIXEL_BYTES, SAFETY_BADGE, WINDOWS, WINDOWS_SAFETY_RESERVED,
 };
 use azos_devif::outcome::{self, Out};
@@ -59,10 +59,8 @@ pub const WINDOW_RIGHTS: azos_abi::cap::CapPerms = azos_abi::cap::CapPerms::WRIT
 pub struct Mapped {
     /// The capability the object arrived as.
     pub cap: azos_abi::cap::HandleWord,
-    /// Where it is mapped.
-    pub base: usize,
-    /// Its size in pages.
-    pub pages: u64,
+    /// All of it, until [`Host::unmap_window`].
+    pub map: SharedMap<'static>,
     /// Whether the mapping can be written: the object is read-write and the
     /// client lent it with `WRITE`. The server moves the damage ring's tail, so
     /// a read-only window would fault the painter.
@@ -226,7 +224,7 @@ impl<H: Host> Service<H> {
         }
         let Some(scene) = &mut self.scene else { return };
         for w in self.slots.iter_mut().flatten() {
-            let ring = WindowRing { base: w.m.base };
+            let Some(ring) = WindowRing::new(w.m.map) else { continue };
             for _ in 0..DRAIN_MAX {
                 let Some(r) = ring.take() else { break };
                 // A rectangle past the window is the client's bug: the scene
@@ -352,7 +350,7 @@ impl<H: Host> Compositor for Service<H> {
             self.host.unmap_window(&m);
             return Out::err(outcome::BAD_ARGUMENT);
         }
-        if let Err(code) = shape.check(m.pages, self.host.page_bytes()) {
+        if let Err(code) = shape.check((m.map.len() / self.host.page_bytes()) as u64, self.host.page_bytes()) {
             self.host.unmap_window(&m);
             return Out::err(code);
         }
@@ -372,8 +370,8 @@ impl<H: Host> Compositor for Service<H> {
         };
         // Safety windows stay above plain ones, and the overlays above both.
         self.stack((class == Class::Safety).then_some(id));
-        let ring = WindowRing { base: m.base };
-        self.slots[slot] = Some(Window { id, class, shape, m, right, overflow_seen: ring.overflowed() });
+        let overflow_seen = WindowRing::new(m.map).map_or(0, |ring| ring.overflowed());
+        self.slots[slot] = Some(Window { id, class, shape, m, right, overflow_seen });
         self.line(b"attached", id, Some((shape.width, shape.height)));
         Out::ok(Attached { window: id, right: Lent::dup(right, WINDOW_RIGHTS.bits() as u16) })
     }

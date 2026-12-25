@@ -115,10 +115,6 @@ case "$ISA" in
         ;;
 esac
 
-qemu_count() { # QEMU processes on the host, any ISA
-    echo $(qemu_count)
-}
-
 # A QEMU slot is taken under a lock: the count and the start are one step, so
 # runs of this script (the gate starts several at once) cannot all pass the
 # check on the same free slot. The lock is held until the new QEMU shows in the
@@ -133,7 +129,7 @@ take_lock() {
     echo $$ >"$LOCK/pid"
 }
 take_lock
-while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+qemu_wait
 
 mkdir -p "$(dirname "$LOG")"
 : >"$LOG"

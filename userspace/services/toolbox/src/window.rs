@@ -29,6 +29,7 @@ use azos_libsys as sys;
 use azos_abi::cap::CapPerms;
 use azos_devif::Lent;
 use azos_libsys::dev::Ep;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Gap between frames, in milliseconds. Long enough that the compositor's
 /// frame timer (`COMPOSITOR_FRAME_MS`, 16 by default) has looked at the ring.
@@ -73,17 +74,12 @@ fn pair(a: &[u8], sep: u8) -> Option<(u64, u64)> {
 }
 
 /// Frame `f`: four vertical colours, shifted one stripe each frame, so consecutive frames differ.
-fn draw(base: usize, shape: &Shape, f: u32) {
+/// The compositor reads the same memory, and a torn frame is tolerated.
+fn draw(pixels: &[AtomicU32], shape: &Shape, f: u32) {
     const COLOURS: [u32; 4] = [0x00E0_3030, 0x0030_C050, 0x0030_60E0, 0x00E0_C030];
-    let px = (base + CONTROL_BYTES) as *mut u32;
-    for y in 0..shape.height as usize {
-        for x in 0..shape.width as usize {
-            let c = COLOURS[((x / 12) + f as usize) % COLOURS.len()];
-            // SAFETY: the object holds `shape.pages` pages from `base`: the
-            // control page and then `width * height` pixels, which this loop
-            // stays inside; the compositor reads the same memory (a torn frame is
-            // tolerated).
-            unsafe { px.add(y * shape.width as usize + x).write_volatile(c) };
+    for row in pixels.chunks_exact(shape.width as usize) {
+        for (x, px) in row.iter().enumerate() {
+            px.store(COLOURS[((x / 12) + f as usize) % COLOURS.len()], Ordering::Relaxed);
         }
     }
 }
@@ -130,17 +126,21 @@ fn show(c: &mut Client) -> i32 {
         fail(b"window", b"that window does not fit one memory object (about 250x250 pixels at most)");
         return 2;
     }
-    let Ok((cap, va)) = sys::mem::create_mapped(pages, sys::SHM_RW) else {
+    let Ok(object) = sys::mem::mapped(pages as usize * sys::page_size()) else {
         fail(b"window", b"no memory object for the window, or it cannot be mapped");
         return 1;
     };
-    let (cap, base) = (cap.into_raw(), va.as_ptr() as usize);
-    let ring = WindowRing { base };
+    let (cap, map) = object.leak();
+    let count = shape.width as usize * shape.height as usize;
+    let Some((ring, pixels)) = WindowRing::new(map).zip(map.cells::<AtomicU32>(CONTROL_BYTES, count)) else {
+        fail(b"window", b"the window's memory cannot hold its ring");
+        return 1;
+    };
     ring.init();
-    draw(base, &shape, 0);
+    draw(pixels, &shape, 0);
     // Lent, so this task keeps the capability and the mapping stays.
     let rights = CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP).bits() as u16;
-    let attached = match c.attach(Lent::<WindowBuffer>::dup(cap, rights), shape) {
+    let attached = match c.attach(Lent::<WindowBuffer>::dup(cap.raw(), rights), shape) {
         Err(_) => {
             fail(b"window", b"the compositor did not answer");
             return 1;
@@ -163,7 +163,7 @@ fn show(c: &mut Client) -> i32 {
     let mut posted = 0u64;
     for f in 0..frames {
         if f > 0 {
-            draw(base, &shape, f as u32);
+            draw(pixels, &shape, f as u32);
         }
         // The bars move across the whole window, so the posted rect covers all of it.
         if ring.post(whole) {

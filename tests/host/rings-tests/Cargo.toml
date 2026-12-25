@@ -11,6 +11,8 @@ description = "Host-side tests for azos_rings (Queue and Log). Excluded from the
 
 [dependencies]
 azos_rings = { path = "../../../crates/core/rings", features = ["test-hook", "stamp"] }
+# `channel.rs` takes crates/core/channel by #[path]; its publish masks preemption through this.
+azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
 
 [features]
 canary-hook-any-region = ["azos_rings/canary-hook-any-region"]

@@ -12,8 +12,7 @@ aarch64 and x86_64 relocation subset small-code-model `-fno-pic` objects need.
 An object format adds its section policy and a text pass through hooks. Pure
 logic, no_std, no allocation and no syscalls: the host owns the memory and asks
 the kernel to make the text executable. Used by the native module host
-(azos_azmod) and by the Linux driver layer (crates/drivers/lx/loader).
-Host-tested by tests/host/azmod-tests and tests/host/lx-loader-tests.
+(azos_azmod). Host-tested by tests/host/azmod-tests.
 """
 
 [dependencies]

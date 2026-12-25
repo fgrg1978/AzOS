@@ -44,7 +44,7 @@ const ALL: Rect = Rect { x: 0, y: 0, w: W, h: H };
 
 #[test]
 fn nothing_covers_the_plane() {
-    assert!(!trusted::show(CODE), "no screen");
+    assert!(!trusted::fits() && !trusted::show(CODE), "no screen");
     let mem: &'static mut [u32] = Box::leak(vec![0u32; (W * H) as usize].into_boxed_slice());
     let fb = Fb(mem.as_mut_ptr() as usize);
     assert!(azos_fb::register(FbInfo { phys: 0x8000_0000, width: W, height: H, stride: W * 4, format: PixelFormat::XRGB8888 }, fb.0));
@@ -52,6 +52,7 @@ fn nothing_covers_the_plane() {
     console::mirror(b"before\n", true);
 
     // Over the text console, which scrolls under it.
+    assert!(trusted::fits());
     assert!(!trusted::show(&[&[b'x'; trusted::COLS + 1]]), "a line that does not fit is not cut");
     assert!(trusted::show(CODE));
     let rect = trusted::cut().hole.expect("a plane");

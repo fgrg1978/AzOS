@@ -37,27 +37,16 @@ pub mod install;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 pub mod data_disks {
     use crate::install::{Blank, Erase, Why};
-    use crate::registry::Disk;
-    use azos_drv_api::block::HwCaps;
+    pub use crate::registry::Life;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Life;
-    impl Life {
-        pub(crate) fn disk(self) -> Disk {
-            Disk::Data(0)
-        }
-    }
-    pub(crate) struct NoDisk;
-    impl NoDisk {
-        pub(crate) fn caps(&self) -> HwCaps {
-            HwCaps { sectors: 0, block_shift: 9, max_sectors: 1, max_discard_sectors: 0, fua: false }
-        }
-    }
     pub(crate) fn offered() -> impl Iterator<Item = (Life, Blank)> {
         core::iter::empty()
     }
-    pub(crate) fn of(_: Life) -> Option<(NoDisk, ())> {
+    pub(crate) fn of(_: Life) -> Option<()> {
         None
+    }
+    pub(crate) fn is(_: Life, _: &azos_drv_api::block::DiskName, _: u64) -> bool {
+        false
     }
     pub(crate) fn name_again(_: Life) -> Result<usize, Why> {
         Err(Why::Closed)
@@ -73,7 +62,7 @@ pub mod data_disks {
         Running(u16),
         Over(Erase),
     }
-    pub(crate) fn erase(_: Life, _first: bool) -> Step {
+    pub(crate) fn erase(_: Life, _: &azos_drv_api::block::DiskName, _: u64, _first: bool) -> Step {
         Step::Over(Erase::Failed)
     }
     pub(crate) fn leave(_: Life) {}

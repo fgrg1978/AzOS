@@ -72,5 +72,5 @@ pub fn decide(p: &Policy, f: &Facts) -> Reason {
 
 pub fn record(controller: u8, f: &Facts, reason: Reason) {
     let verdict = if reason == Reason::Authorized { Verdict::Admit } else { Verdict::Refuse };
-    azos_decision::numbers::record_usb(verdict, (controller as u32) << 8 | f.root_port as u32, f.vid_pid, f.triple, reason.why());
+    azos_decision::numbers::record_usb(verdict, (controller as u32) << 8 | f.root_port as u32, f.vid_pid, f.triple, reason.why(), 0);
 }

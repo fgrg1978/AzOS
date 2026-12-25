@@ -10,9 +10,9 @@ tests/host/quic-tests/src/relay.rs	3
 tests/host/quic-tests/src/rpc.rs	4
 tests/host/quic-tests/src/rsa.rs	2
 tests/host/sshd-tests/src/interop.rs	7
-tests/host/sshd-tests/src/t_auth.rs	23
-tests/host/sshd-tests/src/t_conn.rs	39
-tests/host/sshd-tests/src/t_kex.rs	7
+tests/host/sshd-tests/src/t_auth.rs	21
+tests/host/sshd-tests/src/t_conn.rs	34
+tests/host/sshd-tests/src/t_kex.rs	1
 tests/host/sshd-tests/src/t_packet.rs	8
 tests/host/sshd-tests/src/t_policy.rs	9
 tests/host/sshd-tests/src/t_session.rs	24

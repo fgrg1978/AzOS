@@ -32,7 +32,7 @@ static TASK_HOOKS: azos_sched::TaskHooks = azos_sched::TaskHooks {
 fn task_execed(tid: u32, old_root: usize) {
     azos_caps::cap_store::forget_handle_mask(tid);
     azos_ipc::task_exec(tid, old_root);
-    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
+    #[cfg(feature = "az-modules")]
     azos_syscall::module_ops::module_host_execed(tid);
     azos_syscall::file_lease::image_replaced(tid);
 }

@@ -25,6 +25,7 @@ pub mod wake_list;
 pub mod doorbell;
 pub mod idle_word;
 pub mod wake_place;
+pub mod whole;
 pub mod scheduler;
 pub mod tid_scan;
 pub mod place;
@@ -78,8 +79,11 @@ pub mod pac;
 pub mod foreign;
 pub mod linux_vdso;
 pub mod vdso_window;
-pub mod uptr;
-pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};
+pub use azos_mm::uaccess::UserError;
+/// `azos_mm::uaccess` on the memory of the running task.
+pub type UserPtr<T> = azos_mm::uaccess::UserPtr<T, Current>;
+pub type UserSlice<T> = azos_mm::uaccess::UserSlice<T, Current>;
+pub type UserCStr = azos_mm::uaccess::UserCStr<Current>;
 
 pub use scheduler::{
     init, start, schedule, task_create, task_create_affinity, task_create_if_room, try_task_create_affinity, free_task_slots,
@@ -120,7 +124,7 @@ pub use scheduler::take_exit_note_for;
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
 pub use scheduler::exit_note_domain;
 #[cfg(feature = "driver-swap")]
-pub use scheduler::task_adopt_domain;
+pub use scheduler::{task_adopt_domain, Adopted};
 
 pub use scheduler::rt;
 pub use scheduler::stamp_pending;
@@ -208,8 +212,6 @@ pub fn current_vdso_base() -> usize {
 
 pub use process::{
     exec_user, exec_user_mem, MemSpec, take_current_task_exec_ctx, sret_to_user, ExecHandoff,
-    copy_from_user, copy_from_user_resident, copy_to_user, copy_cstr_from_user, user_range_writable,
-    user_range_prepare_write, user_copy_resident,
 };
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub use process::note_clone_invariant;

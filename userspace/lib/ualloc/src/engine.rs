@@ -671,8 +671,7 @@ impl<S: Sys, const MAPS: usize, const QN: usize> Heap<S, MAPS, QN> {
         }
         self.table.remove(&mut self.sys, mi);
         self.stats.large_unmaps += 1;
-        // The range is never mapped again (the kernel's mmap only moves the
-        // break up): a stale pointer into it faults.
+        // The kernel keeps the range out of use for a while (`MM_VA_QUARANTINE_MIB`): a stale pointer into it faults.
         self.sys.unmap(m.base, m.len);
     }
 

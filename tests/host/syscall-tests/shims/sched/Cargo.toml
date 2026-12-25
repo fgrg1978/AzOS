@@ -9,7 +9,7 @@ description = "Host stand-in for azos_sched, used only by tests/host/syscall-tes
 [dependencies]
 # Same crates the outer package's own `azos_mm` / `azos_arch`
 # dependencies point at — Cargo unifies identical paths into one compiled
-# crate, so `copy_from_user` here walks the very page tables `handlers.rs`
+# crate, so a user copy here walks the very page tables `handlers.rs`
 # built through `azos_mm::vmm::map`.
 azos_mm = { path = "../mm", package = "syscall_test_mm" }
 azos_arch = { path = "../arch", package = "syscall_test_arch" }
@@ -38,7 +38,6 @@ default = ["personality-foreign"]
 personality-foreign = []
 # Mirror azos_caps's (seccomp.rs): no syscall test runs a Linux image.
 personality-linux = []
-lx-server = []
 # Canary: the forking test images list the foreign calls in a native build too.
 native-profile-foreign-canary = []
 # Keep old grants for the entire boot. The spaced-crash test must fail.

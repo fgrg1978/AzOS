@@ -22,7 +22,7 @@ wdt-sp5100 = []
 # Kconfig WDT_I6300ESB: the Intel 6300ESB PCI watchdog, which QEMU models.
 wdt-i6300esb = []
 # Kconfig WDT_ITCO: the ICH9 LPC bridge's iTCO block (x86_64 I/O ports).
-wdt-itco = []
+wdt-itco = ["dep:azos_common"]
 # Gate canary only: `wdt_kick` writes nothing, so an armed hardware watchdog
 # runs out (rows "wdt: i6300esb ...").
 wdt-kick-skip-canary = []
@@ -33,6 +33,7 @@ wdt-bcm2835-pm = ["dep:azos_drv_power"]
 wdt-bcm2835-pm-arm = ["wdt-bcm2835-pm"]
 
 [dependencies]
+azos_common    = { workspace = true, optional = true }
 azos_drvkit    = { workspace = true, features = ["window"] }
 azos_limits    = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }
 azos_sync      = { workspace = true }

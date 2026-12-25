@@ -1345,13 +1345,13 @@ fn handover_send_flag_is_refused() {
 
 /// **A send that states an outcome is refused** until a kernel serves it.
 ///
-/// Mutant: `msg-outcome-sent`.
+/// Mutants: `msg-outcome-sent`, `msg-outcome-held-sent`.
 #[test]
 fn kept_send_flags_are_refused() {
-    use azos_abi::reserved::{MSG_OUTCOME_SHIFT, OUTCOME_AUTHORISED, OUTCOME_CONFIRMED, OUTCOME_SENT};
+    use azos_abi::reserved::{MSG_OUTCOME_MASK, MSG_OUTCOME_SHIFT};
     let sent = |flags| crate::ipc_handlers::sent_desc_kernel_words_clear(&MsgDesc { flags, ..desc(1, 0) });
     assert!(sent(0), "the control");
-    for o in [OUTCOME_AUTHORISED, OUTCOME_SENT, OUTCOME_CONFIRMED] {
+    for o in 1..=MSG_OUTCOME_MASK >> MSG_OUTCOME_SHIFT {
         assert!(!sent(o << MSG_OUTCOME_SHIFT), "outcome {o}");
     }
 }

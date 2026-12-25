@@ -13,4 +13,4 @@
 userspace/lib/quic	0	0	0	0	1	-
 userspace/lib/tls	0	0	0	0	1	-
 userspace/lib/tls-probe	0	0	0	0	1	-
-userspace/services/sshd	3	0	1	0	0	-
+userspace/services/sshd	0	0	0	0	1	-

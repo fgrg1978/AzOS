@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 43
+# api_level 46
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -144,7 +144,6 @@ builder::const KIBI_RECEIVES	const KIBI_RECEIVES: &[MaybeStr<'static>] = &[Maybe
 builder::const LINK_KEY_NODE_DH_OPS	const LINK_KEY_NODE_DH_OPS: u64 = 1 <<5
 builder::const LOGIND_ROW	const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND
 builder::const LXHELLO_ROW	const LXHELLO_ROW: bool = cfg!(feature = "linux-abi-test") && azos_limits::PERSONALITY_LINUX
-builder::const LXSRV_CLASS	#[cfg(feature = "lx-server")] const LXSRV_CLASS: &[u8] = b"lxskel"
 builder::const LXTHR_ROW	const LXTHR_ROW: bool = cfg!(feature = "linux-threads-test") && azos_limits::PERSONALITY_LINUX
 builder::const MANAGER_CAPS_MAX	const MANAGER_CAPS_MAX: usize = 1 + azos_limits::COMPMGR_MAX_COMPONENTS
 builder::const MCP_BRIDGE_ROW	const MCP_BRIDGE_ROW: bool = azos_limits::MCP_BRIDGE
@@ -161,7 +160,7 @@ builder::const RPCQUIC_ROW	const RPCQUIC_ROW: bool = azos_limits::RPC_QUIC
 builder::const RTCDRV_ROW	const RTCDRV_ROW: bool = cfg!(feature = "rtc-ring3") && azos_limits::USERSPACE_RTCDRV
 builder::const SCRATCH_ROOT	const SCRATCH_ROOT: &[u8] = b"/tmp"
 builder::const SERVICE_PRIORITY	const SERVICE_PRIORITY: u8 = 24
-builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#7f313c347a
+builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX), (TASK_...#016b49371b
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
 builder::const SH_PRIORITY	const SH_PRIORITY: u8 = 26
 builder::const SSHD_ROW	const SSHD_ROW: bool = azos_limits::SSHD
@@ -170,17 +169,20 @@ builder::const TASK_ACCEL_IMAGE	const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF"
 builder::const TASK_ACPID_IMAGE	const TASK_ACPID_IMAGE: &[u8] = b"ACPID.ELF"
 builder::const TASK_AUDIOD_IMAGE	const TASK_AUDIOD_IMAGE: &[u8] = b"AUDIOD.ELF"
 builder::const TASK_AUDREF_IMAGE	const TASK_AUDREF_IMAGE: &[u8] = b"AUDREF.ELF"
+builder::const TASK_BASENAME_IMAGE	const TASK_BASENAME_IMAGE: &[u8] = b"BASENAME.ELF"
 builder::const TASK_BEHAVIOR_IMAGE	const TASK_BEHAVIOR_IMAGE: &[u8] = b"BEHAVIOR.ELF"
 builder::const TASK_BUZZDRV_IMAGE	const TASK_BUZZDRV_IMAGE: &[u8] = azos_safety_list::BUZZER.row
+builder::const TASK_CAT_IMAGE	const TASK_CAT_IMAGE: &[u8] = b"CAT.ELF"
 builder::const TASK_COMPMGR_IMAGE	const TASK_COMPMGR_IMAGE: &[u8] = b"COMPMGR.ELF"
 builder::const TASK_COMPOSITOR_IMAGE	const TASK_COMPOSITOR_IMAGE: &[u8] = b"COMPSRV.ELF"
 builder::const TASK_CONFIG_IMAGE	const TASK_CONFIG_IMAGE: &[u8] = b"CONFIG.ELF"
 builder::const TASK_COREUTIL_IMAGE	const TASK_COREUTIL_IMAGE: &[u8] = b"COREUTIL.ELF"
 builder::const TASK_DECISD_IMAGE	const TASK_DECISD_IMAGE: &[u8] = b"DECISD.ELF"
+builder::const TASK_DIRNAME_IMAGE	const TASK_DIRNAME_IMAGE: &[u8] = b"DIRNAME.ELF"
 builder::const TASK_EXT4D_IMAGE	const TASK_EXT4D_IMAGE: &[u8] = b"EXT4D.ELF"
+builder::const TASK_FALSE_IMAGE	const TASK_FALSE_IMAGE: &[u8] = b"FALSE.ELF"
 builder::const TASK_FD_IMAGE	const TASK_FD_IMAGE: &[u8] = b"FD.ELF"
 builder::const TASK_FLIGHT_IMAGE	const TASK_FLIGHT_IMAGE: &[u8] = b"FLIGHT.ELF"
-builder::const TASK_HELLOC_IMAGE	const TASK_HELLOC_IMAGE: &[u8] = b"HELLOC.ELF"
 builder::const TASK_HIDDRV_IMAGE	const TASK_HIDDRV_IMAGE: &[u8] = b"HIDDRV.ELF"
 builder::const TASK_INADRV_IMAGE	const TASK_INADRV_IMAGE: &[u8] = b"INADRV.ELF"
 builder::const TASK_INPUTD_IMAGE	const TASK_INPUTD_IMAGE: &[u8] = b"INPUTD.ELF"
@@ -189,7 +191,6 @@ builder::const TASK_KIBI_IMAGE	const TASK_KIBI_IMAGE: &[u8] = b"KIBI.ELF"
 builder::const TASK_LOGD_IMAGE	const TASK_LOGD_IMAGE: &[u8] = b"LOGD.ELF"
 builder::const TASK_LOGIND_IMAGE	const TASK_LOGIND_IMAGE: &[u8] = b"LOGIND.ELF"
 builder::const TASK_LXHELLO_IMAGE	const TASK_LXHELLO_IMAGE: &[u8] = b"LXHELLO.ELF"
-builder::const TASK_LXSRV_IMAGE	#[cfg(feature = "lx-server")] const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF"
 builder::const TASK_LXTHR_IMAGE	const TASK_LXTHR_IMAGE: &[u8] = b"LXTHR.ELF"
 builder::const TASK_MCPD_IMAGE	const TASK_MCPD_IMAGE: &[u8] = b"MCPD.ELF"
 builder::const TASK_MEMPRESS_IMAGE	const TASK_MEMPRESS_IMAGE: &[u8] = b"MEMPRESS.ELF"
@@ -200,6 +201,7 @@ builder::const TASK_PKGD_IMAGE	const TASK_PKGD_IMAGE: &[u8] = b"PKGD.ELF"
 builder::const TASK_PKG_IMAGE	const TASK_PKG_IMAGE: &[u8] = b"AZPKG.ELF"
 builder::const TASK_POWER_IMAGE	const TASK_POWER_IMAGE: &[u8] = b"POWER.ELF"
 builder::const TASK_PTPD_IMAGE	const TASK_PTPD_IMAGE: &[u8] = b"PTPD.ELF"
+builder::const TASK_PWD_IMAGE	const TASK_PWD_IMAGE: &[u8] = b"PWD.ELF"
 builder::const TASK_RG_IMAGE	const TASK_RG_IMAGE: &[u8] = b"RG.ELF"
 builder::const TASK_RNGDRV_IMAGE	const TASK_RNGDRV_IMAGE: &[u8] = b"RNGDRV.ELF"
 builder::const TASK_RPCQUIC_IMAGE	const TASK_RPCQUIC_IMAGE: &[u8] = b"RPCQUIC.ELF"
@@ -211,10 +213,13 @@ builder::const TASK_STRESS_IMAGE	const TASK_STRESS_IMAGE: &[u8] = b"STRESS.ELF"
 builder::const TASK_TERMD_IMAGE	const TASK_TERMD_IMAGE: &[u8] = b"TERMD.ELF"
 builder::const TASK_TOOLBOX_IMAGE	const TASK_TOOLBOX_IMAGE: &[u8] = b"TOOLBOX.ELF"
 builder::const TASK_TRACECTL_IMAGE	const TASK_TRACECTL_IMAGE: &[u8] = b"TRACECTL.ELF"
+builder::const TASK_TRUE_IMAGE	const TASK_TRUE_IMAGE: &[u8] = b"TRUE.ELF"
+builder::const TASK_UUTILS_IMAGE	const TASK_UUTILS_IMAGE: &[u8] = b"UUTILS.ELF"
 builder::const TASK_VIEW_CAP	const TASK_VIEW_CAP: CapSpec = CapSpec { kind: CapKind::Domain, perms: CapPerms::READ, target: Maybe...#ccc9244337
 builder::const TASK_VMMD_IMAGE	const TASK_VMMD_IMAGE: &[u8] = b"VMMD.ELF"
 builder::const TASK_WHY_IMAGE	const TASK_WHY_IMAGE: &[u8] = b"WHY.ELF"
 builder::const TASK_ZENOHD_IMAGE	const TASK_ZENOHD_IMAGE: &[u8] = b"ZENOHD.ELF"
+builder::const TERM_ASKS_USB	const TERM_ASKS_USB: bool = LOGIND_ROW && azos_limits::USB_APPROVE && azos_limits::INSPECT
 builder::const TERM_INPUT_RING	const TERM_INPUT_RING: bool = term_input_ring(azos_limits::DRV_VIRTIO_INPUT, azos_limits::DRV_PS2, azos_limits::USB_HID)
 builder::const TERM_SCREEN_REGION	const TERM_SCREEN_REGION: bool = azos_limits::FB_CONSOLE
 builder::const TOOL_PRIORITY	const TOOL_PRIORITY: u8 = 27
@@ -251,6 +256,7 @@ builder::fn missing_boot_start	fn missing_boot_start<'a>(topo: &Topology<'a>, sh
 builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_>) -> bool
 builder::fn proxy_server_deadline_us	const fn proxy_server_deadline_us(period_us: u32, reply_ms: u64) -> u32
 builder::fn scratch_of	fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]>
+builder::fn scratches_for	fn scratches_for<'t, 'a>(topo: &'t crate::types::Topology<'a>, row: &'t crate::types::TaskSpec<'a>) -> impl Iterator<Item = &'a [u8]> + 't
 builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u8], bool)]) -> bool
 builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
@@ -259,7 +265,7 @@ builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: 
 builder::mod test_rows	#[cfg(feature = "builtin-images")]
 builder::struct BootGap	struct BootGap<'a>
 builder::struct RowFacts	struct RowFacts
-builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#d21bdd98ad
+builder::test_rows::const TEST_ROWS	const TEST_ROWS: &[TestRow] = &[#[cfg(feature = "ipc-endpoint-canary")] TestRow { slot: Slot::Server...#0578d9281f
 builder::test_rows::enum Sched	enum Sched
 builder::test_rows::enum Sched/Fixed(&'static [u8], u8)	
 builder::test_rows::enum Sched/OfAutorun	
@@ -286,6 +292,7 @@ builder::test_rows::field TestRow.slot	Slot
 builder::test_rows::fn frames_first_kmem_kib	const fn frames_first_kmem_kib(pages: u32) -> u32
 builder::test_rows::struct GatedCap	struct GatedCap
 builder::test_rows::struct TestRow	struct TestRow
+builder::use commands::{CommandRow, COMMANDS}	
 builder::use image_budgets::PKGD_REQUEST_PAGES	#[cfg(feature = "builtin-images")]
 builder::use image_budgets::{ built_layout, image_or_stand_in, BuiltImage, PKGD_MEM_PAGES, PKG_MEM_PAGES, STAND_IN_IMAGES, TYPE_CHECK, VMMD_MEM_PAGES}	#[cfg(feature = "builtin-images")]
 builder::use net_services::AUTORUN_NET	
@@ -294,6 +301,13 @@ builder::use records::LOGD_TREE
 builder::use sensors::INA219_DECLARED	
 builder::use tools::SWAP_MAIN	
 builder::use view_caps::{LOCKED_POWER_LAUNCH, NET_RESOLVE_OPS}	
+builder::~commands::const COMMANDS	const COMMANDS: [CommandRow; 7] = [CommandRow { image: TASK_CAT_IMAGE, carried: azos_limits::USERSPA...#d3d28ad45c
+builder::~commands::field CommandRow.carried	bool
+builder::~commands::field CommandRow.for_logins	bool
+builder::~commands::field CommandRow.image	&'static [u8]
+builder::~commands::field CommandRow.reads_files	bool
+builder::~commands::fn CommandRow::caps	const fn caps(&self) -> &'static [CapSpec<'static>]
+builder::~commands::struct CommandRow	struct CommandRow
 builder::~image_budgets::const PKGD_MEM_PAGES	const PKGD_MEM_PAGES: u32 = row!(PKGD_ROW, "PKGD", PKGD_REQUEST_PAGES + units(1) + azos_limits::PKGD...#fc726f81f3
 builder::~image_budgets::const PKGD_REQUEST_PAGES	const PKGD_REQUEST_PAGES: u32 = { let signed = (azos_crypto::sig::KEY_LEN_MAX + azos_crypto::sig::SI...#ade073a625
 builder::~image_budgets::const PKG_MEM_PAGES	const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "AZPKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES)
@@ -314,7 +328,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 43
+crate::const API_LEVEL	const API_LEVEL: u16 = 46
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -336,7 +350,6 @@ crate::enum AdmissionError/ForeignRowHoldsHardware
 crate::enum AdmissionError/InvalidPriorityRange	
 crate::enum AdmissionError/Lease(LeaseRefusal)	
 crate::enum AdmissionError/LentLoginCall	
-crate::enum AdmissionError/LinuxServerRowHoldsEffect	
 crate::enum AdmissionError/Memory(MemoryRefusal)	
 crate::enum AdmissionError/MotorWriteConflict	
 crate::enum AdmissionError/Neverallow(neverallow::NeverallowRefusal)	
@@ -418,6 +431,7 @@ crate::mod parser
 crate::mod paths	
 crate::mod placement	
 crate::mod signed	
+crate::mod ssh_key	
 crate::mod state	
 crate::mod test_signer	
 crate::mod types	
@@ -672,11 +686,12 @@ memory::fn frames_for	const fn frames_for(units: u64, page_size: u64) -> u64
 memory::fn image_budget	const fn image_budget(layout: Option<((u64, u64, u64), u64)>, stack_top: u64, shift: u32, levels: u3...#0270d9fd2c
 memory::fn image_fits	const fn image_fits(layout: (u64, u64, u64), stack_top: u64, page_shift: u32, levels: u32, budget: u64) -> bool
 memory::fn image_frames	const fn image_frames(layout: (u64, u64, u64), stack_top: u64, page_shift: u32, levels: u32) -> Option<u64>
+memory::fn placed_window_tables	const fn placed_window_tables(lo: u64, hi: u64, page_shift: u32, levels: u32) -> u64
 memory::fn program_ceiling	const fn program_ceiling(ram_pages: u64, limit: u64) -> u64
 memory::fn units_for	const fn units_for(frames: u64, page_size: u64) -> u64
 memory::struct MemReport	struct MemReport
 memory::struct RowMem	struct RowMem<'a>
-minors::const Minor::ALL	const ALL: [Minor; 26] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#0f059db2bf
+minors::const Minor::ALL	const ALL: [Minor; 27] = [Minor::LazyStart, Minor::PeerMeasurement, Minor::SafeKey, Minor::StringHea...#8531c738cf
 minors::const Minor::LATEST	const LATEST: Minor = Minor::ALL[Minor::ALL.len() - 1]
 minors::const RESERVED	const RESERVED: [(u16, &str); 10] = [(15, "[signer.NAME] index_keys, index_threshold, stamp_key"), (...#d2a9718195
 minors::enum Minor	#[repr(u16)] enum Minor
@@ -691,6 +706,7 @@ minors::enum Minor/InstallKeys = 8
 minors::enum Minor/IrqThreads = 29	
 minors::enum Minor/IrqVectors = 17	
 minors::enum Minor/LazyStart = 1	
+minors::enum Minor/LoginAdmin = 37	
 minors::enum Minor/LoginKeys = 6	
 minors::enum Minor/NetGrant = 23	
 minors::enum Minor/OperatorRotation = 11	
@@ -710,7 +726,7 @@ minors::fn Minor::needs	const fn needs(self) -> &'static str
 minors::fn Minor::number	const fn number(self) -> u16
 minors::fn Minor::read_by	const fn read_by(self, file_minor: u16) -> bool
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP, certifiable: !azos_limits::TOPOLOGY_DEVICE_ALLOW}
-neverallow::const RULES	const RULES: [Rule; 26] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#7e5fc0c657
+neverallow::const RULES	const RULES: [Rule; 27] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#8346f95ad3
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -782,7 +798,7 @@ paired::trait Medium/fn read	fn read(&self, copy: usize, out: &mut [u8; SECTOR])
 paired::trait Medium/fn write	fn write(&self, copy: usize, data: &[u8; SECTOR]) -> bool @req
 parser::const ACTUATOR_ROW_MINOR	const ACTUATOR_ROW_MINOR: u16 = Minor::ActuatorKeys.number()
 parser::const CAPS_FORMAT_MAX	const CAPS_FORMAT_MAX: u8 = 1
-parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 35
+parser::const CAPS_FORMAT_MINOR	const CAPS_FORMAT_MINOR: u16 = 37
 parser::const CPU_SHARE_ROW_MINOR	const CPU_SHARE_ROW_MINOR: u16 = Minor::CpuShareKeys.number()
 parser::const DEVICE_ALLOW_MINOR	const DEVICE_ALLOW_MINOR: u16 = Minor::DeviceAllow.number()
 parser::const DEVICE_VECTORS_MINOR	const DEVICE_VECTORS_MINOR: u16 = Minor::IrqVectors.number()
@@ -793,6 +809,7 @@ parser::const IMAGE_ROW_MINOR	const IMAGE_ROW_MINOR: u16 = Minor::ImageKey.numbe
 parser::const INSTALL_ROW_MINOR	const INSTALL_ROW_MINOR: u16 = Minor::InstallKeys.number()
 parser::const IRQ_THREAD_MINOR	const IRQ_THREAD_MINOR: u16 = Minor::IrqThreads.number()
 parser::const LEGACY_PEER_MEASUREMENT_BELOW	const LEGACY_PEER_MEASUREMENT_BELOW: u16 = Minor::PeerMeasurement.number()
+parser::const LOGIN_ADMIN_MINOR	const LOGIN_ADMIN_MINOR: u16 = Minor::LoginAdmin.number()
 parser::const NET_GRANT_MINOR	const NET_GRANT_MINOR: u16 = Minor::NetGrant.number()
 parser::const OPERATOR_ROTATION_MINOR	const OPERATOR_ROTATION_MINOR: u16 = Minor::OperatorRotation.number()
 parser::const OPS_CLASS_MINOR	const OPS_CLASS_MINOR: u16 = Minor::DeviceOps.number()
@@ -813,7 +830,6 @@ parser::enum ParseError/BadValue
 parser::enum ParseError/DtbPosture	
 parser::enum ParseError/EffectLowered	
 parser::enum ParseError/FillRefused(crate::install::FillWhy)	
-parser::enum ParseError/ForeignDriversOff	
 parser::enum ParseError/FormatTooNew(FormatError)	
 parser::enum ParseError/FormatWriteAsString	
 parser::enum ParseError/LeaseKeysOff	
@@ -877,8 +893,6 @@ paths::const CAPS_SIG_PATH	const CAPS_SIG_PATH: &[u8] = b"/fat/CAPS.SIG"
 paths::const CAPS_TOML_PATH	const CAPS_TOML_PATH: &[u8] = b"/fat/CAPS.TOM"
 paths::const SCHED_SIG_PATH	const SCHED_SIG_PATH: &[u8] = b"/fat/SCHED.SIG"
 paths::const SCHED_TOML_PATH	const SCHED_TOML_PATH: &[u8] = b"/fat/SCHED.TOM"
-placement::const BOUND	const BOUND: u8 = azos_decision::PLACEMENT_BOUND
-placement::const FOREIGN_HOST	const FOREIGN_HOST: u8 = 4
 placement::const WINDOW	const WINDOW: usize = 16
 placement::enum Cause	#[repr(u8)] enum Cause
 placement::enum Cause/Failed = 4	
@@ -915,9 +929,6 @@ placement::fn Elastic::spec	const fn spec(&self) -> PlaceSpec
 placement::fn Move::pack	const fn pack(self, cause: Option<Cause>) -> u64
 placement::fn Move::unpack	const fn unpack(w: u64) -> Option<(Move, Option<Cause>)>
 placement::fn Policy::from_limits	const fn from_limits() -> Policy
-placement::fn bound_host	const fn bound_host(w: u64) -> Option<u8>
-placement::fn bound_word	const fn bound_word(host: u8) -> u64
-placement::fn record_bound	fn record_bound(row: u32, device: u32, id: u64) -> u64
 placement::fn safety_read_device	fn safety_read_device(selector: &str) -> Option<&'static str>
 placement::struct Elastic	struct Elastic @opaque
 placement::struct Move	struct Move
@@ -996,6 +1007,18 @@ signed::struct DeviceContext	struct DeviceContext
 signed::struct Generation	struct Generation
 signed::struct LaunchSet	struct LaunchSet @opaque
 signed::struct SignedFiles	struct SignedFiles<'a>
+ssh_key::const AT	const AT: usize = adopted::AT + adopted::LEN
+ssh_key::const LEN	const LEN: usize = BODY + 32
+ssh_key::const NONE	const NONE: [u8; LEN] = [0; LEN]
+ssh_key::field SshKey.id	u32
+ssh_key::fn SshKey::key	fn key(&self) -> &[u8; 32]
+ssh_key::fn SshKey::of	fn of(id: u32, key: &[u8; 32]) -> Option<Self>
+ssh_key::fn SshKey::open	fn open(rec: &[u8; LEN], change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> Option<Self>
+ssh_key::fn SshKey::seal	fn seal(&self, change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> [u8; LEN]
+ssh_key::fn into_sector	fn into_sector(sector: &mut [u8; 512], rec: &[u8; LEN])
+ssh_key::fn of_sector	fn of_sector(sector: &[u8; 512]) -> [u8; LEN]
+ssh_key::fn write	fn write(device: &impl Medium, claim: &Claim, make: &mut dyn FnMut() -> Option<[u8; LEN]>) -> Option<Flush>
+ssh_key::struct SshKey	struct SshKey @opaque
 state::enum InitError	enum InitError
 state::enum InitError/Admission(crate::AdmissionError)	
 state::enum InitError/AlreadyInit	
@@ -1056,7 +1079,6 @@ types::const LEAP_ENTRIES	const LEAP_ENTRIES: usize = azos_limits::TOPOLOGY_LEAP
 types::const LOGIN_ID_MAX	const LOGIN_ID_MAX: u32 = 0x7FFF_FFFF
 types::const LOGIN_KEYS	const LOGIN_KEYS: usize = azos_limits::TOPOLOGY_LOGIN_KEYS
 types::const LOGIN_NAME_MAX	const LOGIN_NAME_MAX: usize = 16
-types::const LX_SERVER_READS	#[cfg(feature = "foreign-drivers-lx")] const LX_SERVER_READS: &[&str] = &["entropy", "sensor", "clock", "time"]
 types::const MAX_CLASSES	const MAX_CLASSES: usize = azos_limits::TOPOLOGY_MAX_CLASSES
 types::const MAX_DEGRADE_ROWS	const MAX_DEGRADE_ROWS: usize = 3
 types::const MAX_DEVICE_ROWS	const MAX_DEVICE_ROWS: usize = azos_limits::TOPOLOGY_MAX_DEVICE_ROWS
@@ -1275,6 +1297,7 @@ types::field LivepatchSpec.isa	PatchIsa
 types::field LivepatchSpec.name	MaybeStr<'a>
 types::field LivepatchSpec.sec_epoch	u32
 types::field LivepatchSpec.sha256	[u8; 32]
+types::field LoginSpec.admin	bool
 types::field LoginSpec.id	u32
 types::field LoginSpec.keys	[[u8; 32]; LOGIN_KEYS]
 types::field LoginSpec.keys_len	u8
@@ -1347,7 +1370,6 @@ types::field TaskSpec.isolated	bool
 types::field TaskSpec.kernel_proxy	bool
 types::field TaskSpec.kmem_kib	u32
 types::field TaskSpec.lazy	bool
-types::field TaskSpec.lx_class	MaybeStr<'a>
 types::field TaskSpec.mem_huge_mib	u16
 types::field TaskSpec.mem_locked	bool
 types::field TaskSpec.mem_pages	u32
@@ -1544,6 +1566,7 @@ types::fn Topology::lazy_refusal	fn lazy_refusal(&self, t: &TaskSpec<'a>) -> Opt
 types::fn Topology::lazy_row_serving	fn lazy_row_serving(&self, name: &[u8]) -> Option<usize>
 types::fn Topology::livepatches	fn livepatches(&self) -> &[LivepatchSpec<'a>]
 types::fn Topology::logins	fn logins(&self) -> &[LoginSpec<'a>]
+types::fn Topology::make_admin	fn make_admin(&mut self, id: u32)
 types::fn Topology::mission	fn mission(&self) -> Option<&MissionSpec<'a>>
 types::fn Topology::models	fn models(&self) -> &[ModelSpec<'a>]
 types::fn Topology::msi_slots_admission	fn msi_slots_admission(&self, limit: usize) -> Result<(), AdmissionError>
@@ -1629,7 +1652,6 @@ types::fn Topology::set_last_task_instances	fn set_last_task_instances(&mut self
 types::fn Topology::set_last_task_isolated	fn set_last_task_isolated(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_kmem_kib	fn set_last_task_kmem_kib(&mut self, kib: u32) -> bool
 types::fn Topology::set_last_task_lazy	fn set_last_task_lazy(&mut self) -> Result<bool, AdmissionError>
-types::fn Topology::set_last_task_lx_class	#[cfg(feature = "foreign-drivers-lx")] fn set_last_task_lx_class(&mut self, class: MaybeStr<'a>) -> Result<bool, AdmissionError>
 types::fn Topology::set_last_task_mem_huge_mib	fn set_last_task_mem_huge_mib(&mut self, mib: u16) -> bool
 types::fn Topology::set_last_task_mem_locked	fn set_last_task_mem_locked(&mut self, locked: bool) -> bool
 types::fn Topology::set_last_task_mem_pages	fn set_last_task_mem_pages(&mut self, pages: u32) -> bool
@@ -1696,7 +1718,6 @@ types::fn ifname_ok	fn ifname_ok(n: &[u8]) -> bool
 types::fn image_path_ok	fn image_path_ok(p: &[u8]) -> bool
 types::fn import_name_ok	fn import_name_ok(n: &[u8]) -> bool
 types::fn lease_fallback_ok	const fn lease_fallback_ok(axis: Axis, fallback: LeaseFallback) -> bool
-types::fn lx_server_reads	#[cfg(feature = "foreign-drivers-lx")] fn lx_server_reads(target: &str) -> bool
 types::fn mount_path_ok	fn mount_path_ok(p: &[u8]) -> bool
 types::fn path_shape_ok	fn path_shape_ok(p: &[u8], max: usize) -> bool
 types::fn same_index_slot	fn same_index_slot(a: &[u8; 32], b: &[u8; 32]) -> bool

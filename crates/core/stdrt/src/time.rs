@@ -11,7 +11,7 @@
 compile_error!("stdrt time: no counter read for this ISA: a new ISA names its `counter` here");
 
 use crate::pure::rdtime_is_native;
-use crate::sys::{invoke, syscall6};
+use crate::sys::{invoke_values, syscall6};
 use azos_abi::invoke as inv;
 use azos_abi::syscall_nr::{SYS_SLEEP_UNTIL, SYS_YIELD};
 use azos_abi::time::{counter_ticks, ClockError, ClockId, ClockOffsets, ClockRateWords, ClockWords, CounterWords};
@@ -91,7 +91,7 @@ fn native_ticks() -> Option<u64> {
 /// `DOMAIN_UPTIME`, nanoseconds, through a trap, where ring 3 may not read the counter.
 #[cold]
 fn ns_trap() -> u64 {
-    match invoke(inv::DOMAIN_SELF.to_word(), inv::DOMAIN_UPTIME, [0; 4]) {
+    match invoke_values::<{ inv::DOMAIN_UPTIME }>(inv::DOMAIN_SELF.to_word(), [0; 4]) {
         (0, [ns, ..]) => ns,
         _ => 0,
     }

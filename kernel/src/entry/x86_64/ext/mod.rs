@@ -8,6 +8,8 @@ pub(crate) mod hybrid;
 pub(crate) mod hv;
 pub(crate) mod mca;
 pub(crate) mod power_key;
+pub(crate) mod pv;
+pub(crate) mod shstk;
 pub(crate) mod ucode;
 #[cfg(all(feature = "energy", not(feature = "thermal-smoke")))]
 pub(crate) mod thermal_hw;

@@ -119,11 +119,11 @@ fn child_ending_mid_pass_completes() {
     // SAFETY: as above.
     unsafe { queue(phys, wait_for(1)) };
     assert_eq!(io_ring_submit(id), 0);
-    assert!(claim_ring(id).is_some());
+    let claim = claim_ring(id).expect("a free ring");
     ends(1, 4);
     io_ring_worker_pass();
     assert_eq!(posted(phys), 0, "a second pass wrote the completion queue");
-    release_ring(id);
+    claim.release(None, false);
     assert_eq!(cqe(phys, 0), (0x1001, (4, 0)));
 }
 
@@ -219,9 +219,9 @@ fn submit_without_worker_is_busy() {
     io_ring_register_ops(&NO_WORKER_OPS);
     // SAFETY: as above.
     unsafe { queue(phys, sqe(OP_NOP, 0, 0, 0, 0, 0)) };
-    assert!(claim_ring(id).is_some());
+    let claim = claim_ring(id).expect("a free ring");
     let met = io_ring_submit_ref(OWNER, r);
-    release_ring(id);
+    claim.release(None, false);
     let alone = io_ring_submit_ref(OWNER, r);
     io_ring_register_ops(&TEST_OPS);
     assert_eq!((met, alone), (Err(IoRingCapError::Busy), Ok(1)));

@@ -127,6 +127,11 @@ fn write_text(text: &[[u8; COLS]; LINES]) {
     }
 }
 
+/// Whether this build has a plane and the screen takes it now.
+pub fn fits() -> bool {
+    ENABLED && !crate::panic_active() && crate::surface().is_some_and(|s| Plane::new(s.width as u32, s.height as u32, &[]).is_some())
+}
+
 /// Show `lines` (at most [`LINES`] of [`COLS`]), centred, in place of what the plane showed. `false`: this build has no
 /// plane, the screen is missing, too small or a panic's, or another call is at it. The caller then shows nothing.
 pub fn show(lines: &[&[u8]]) -> bool {

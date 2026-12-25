@@ -198,8 +198,8 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert!(STD_NET.contains("let (sock, port) = rt::Socket::listener(&to_addr(a)).map_err(io_err)?;"));
     assert!(STD_NET.contains("let sock = self.sock.accept().map_err(io_err)?;"));
     assert!(!STD_NET.contains("TcpListener(!)"));
-    assert!(STDRT_NET.contains("make_at(inv::NET_LISTEN, addr, Op::Listen)"));
-    assert!(STDRT_NET.contains("invoke(held.h(), inv::NET_ACCEPT, [0; 4])"));
+    assert!(STDRT_NET.contains("make_at::<{ inv::NET_LISTEN }>(addr, Op::Listen)"));
+    assert!(STDRT_NET.contains("invoke_values::<{ inv::NET_ACCEPT }>(held.h(), [0; 4])"));
     assert!(!STDRT_NET.contains("DOMAIN_SOCKET"), "the std port makes no socket without a grant");
     assert_eq!(kind_of(Status::Again.to_syscall_ret() as isize, Op::Accept), Kind::WouldBlock);
     assert_eq!(kind_of(-1, Op::Listen), Kind::AddrInUse);
@@ -207,8 +207,8 @@ fn the_std_listener_listens_and_accepts_through_the_native_ops() {
     assert!(KERNEL_HANDLERS.contains("    if conn < 0 {\n        return Err(accept_failure(conn));"));
     assert!(KERNEL_HANDLERS.contains("azos_abi::error::Status::Again.to_syscall_ret()\n    }\n}"));
     assert!(KERNEL_HANDLERS.contains("azos_net::socket_listen_bound_backlog(fd as i32, backlog as usize) as i64"));
-    assert!(LIBSYS_NET.contains("minted(make(NET_LISTEN, [p, n, backlog as u64, 0]))"));
-    assert!(LIBSYS_NET.contains("invoke(listener.name(), NET_ACCEPT, [0; 4]).0"));
+    assert!(LIBSYS_NET.contains("minted(make::<NET_LISTEN>(at, backlog as u64))"));
+    assert!(LIBSYS_NET.contains("invoke_values::<NET_ACCEPT>(listener.name(), [0; 4]).0"));
 }
 
 #[test]

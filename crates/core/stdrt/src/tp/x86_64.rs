@@ -38,6 +38,7 @@ impl super::Tp {
 
     pub(crate) fn write(v: usize) -> bool {
         use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_SET_THREAD_POINTER};
-        fsgsbase() && crate::sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_SET_THREAD_POINTER, [v as u64, 0, 0, 0]).0 == 0
+        // SAFETY: a register nothing else in this image uses (no `PT_TLS`).
+        fsgsbase() && unsafe { crate::sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_SET_THREAD_POINTER, [v as u64, 0, 0, 0]) }.0 == 0
     }
 }

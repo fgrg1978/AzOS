@@ -452,26 +452,34 @@ gate_rows_sysimage_row() {
 # `std` wants two programs on std over one STDIMG.ELF and says how many pages each
 # keeps of its own against its static build; `std-tampered` flips a byte of that file:
 # its clients are refused and the programs of the other image run.
+# `places` boots twice: the images have one place for every program of a boot and another in
+# the next one; `fixed` is its canary, where the draw is the same word each time.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered>
-    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out append="" want=0
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out logs append="" want=0
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
+    [ "$mode" = places ] && label="sysimage: image moves each boot ($1)"
+    [ "$mode" = fixed ] && { mode=places; append="canary=sysimage-place-fixed"; want=2; label="sysimage: fixed place canary ($1)"; }
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
-    out="$CI_LOG_DIR/sysimage-$isa-$mode.out"
+    out="$CI_LOG_DIR/sysimage-$isa-$2.out"; logs="$CI_LOG_DIR/sysimage-$isa-$2"
     if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" 2>"$out.build")"; then
         bad; echo "      the $isa system did not build: log kept: $out.build"; return
     fi
     par_ready
     SYSIMG_CLIENTS="$AZOS_OUT/sysimg-system-$isa/build/sysimg/$isa/clients.tsv" \
-        SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$CI_LOG_DIR" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
+        SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$logs" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
     local rc=$?
     if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
     if [ "$want" = 1 ] && ! grep -q 'left no decision record' "$out"; then
         bad; echo "      canary did not bite: a refusal with no record passed"; return
     fi
+    if [ "$want" = 2 ] && [ "$(grep -c 'is at the same place in every boot' "$out")" != 2 ]; then
+        bad; echo "      canary did not bite:"; sed 's/^/      /' "$out"; return
+    fi
     ok; grep 'pages of its own' "$out" | sed 's/^/      /'
+    rm -rf "${logs:?}"
     rm -f "$out" "$out.build"
 }
 par "sysimage: shared boot (riscv64)" sysimage_row riscv64 shared
@@ -485,6 +493,10 @@ par "sysimage: std boot (riscv64)" sysimage_row riscv64 std
 par "sysimage: shared boot (x86_64)" sysimage_row x86_64 shared
 par "sysimage: std boot (x86_64)" sysimage_row x86_64 std
 par "sysimage: tampered boot (x86_64)" sysimage_row x86_64 tampered
+par "sysimage: image moves each boot (riscv64)" sysimage_row riscv64 places
+par "sysimage: image moves each boot (aarch64)" sysimage_row aarch64 places
+par "sysimage: image moves each boot (x86_64)" sysimage_row x86_64 places
+par "sysimage: fixed place canary (aarch64)" sysimage_row aarch64 fixed
 } # gate rows
 
 # gate-slot: host_cfg_row 31
@@ -492,6 +504,9 @@ gate_rows_sysimage_pick_canaries() {
 # After the slot that defines mutant_row.
 host_job mutant_row "sysimage: first image served canary" sysimage-first-served
 host_job mutant_row "sysimage: other image lent canary" sysimage-other-lent
+host_job mutant_row "sysimage: straddling segment canary" sysimage-straddler-loads
+host_job mutant_row "sysimage: word in the window canary" sysimage-linked-range-unasked
+host_job mutant_row "sysimage: place not required canary" sysimage-require-ignored
 } # gate rows
 
 # gate-slot: hyp_f11_lanes_split_fgt_arm 20
@@ -545,6 +560,7 @@ host_job tools_test_row "platform: raspi3b RAM line follows the ceiling" test_fw
 host_job tools_test_row "mm: host group row refuses a red run" test_host_group_row.py
 host_job tools_test_row "gate: server and desktop cells assemble and have their rows" test_skeleton_cells.py
 host_job tools_test_row "gate: qemu launchers, accelerator tag" test_qemu_x86.py
+host_job tools_test_row "gate: rows built in lanes, one verdict" test_gate_lanes.py
 host_job tools_test_row "gate: a ktest row is no pass on skipped CPUs or an absent feature" test_ktest_prereq.py
 host_job tools_test_row "gate: x86 watchdog and asym canary verdicts" test_x86_rows.py
 host_job tools_test_row "gate: a rows run has the image table of every kernel its rows build" test_row_kernels.py
@@ -724,7 +740,7 @@ build_board "vf2 (+linker)"       vf2
 # gate-slot: aarch64_config_applied_2 20
 gate_rows_gate_cells() {
 # The cells the rows build from, expanded: the native cell hosts no Linux personality (its
-# foreign family and C library are on), the +linux cell has it, and the Hardened cell
+# foreign family is on), the +linux cell has it, and the Hardened cell
 # carries the fail-closed defaults the plain cell leaves off.
 if ci_row_begin "config: gate cells"; then
 printf "  %-26s" "config: gate cells..."
@@ -732,9 +748,8 @@ mkdir -p "$AZOS_OUT/build"
 cells_ok=1
 for cells_set in "$GATE_LX_DEFC_RV 1" "$GATE_LX_DEFC_A64 2" "$GATE_LX_DEFC_X86 3"; do
     set -- $cells_set; cells_lx="$1"; cells_nat="${1%+linux+gui}+native+gui"; cells_f="$AZOS_OUT/build/cells-$2"
-    if ! gate_config "$cells_nat" "$cells_f-native.config" CONFIG_PERSONALITY_FOREIGN=y || grep -q '^CONFIG_PERSONALITY_LINUX=y$' "$cells_f-native.config" \
-       || ! grep -q '^CONFIG_RELIBC=y$' "$cells_f-native.config"; then
-        cells_ok=0; echo "      $cells_nat: Linux personality on, or foreign family or C library off"
+    if ! gate_config "$cells_nat" "$cells_f-native.config" CONFIG_PERSONALITY_FOREIGN=y || grep -q '^CONFIG_PERSONALITY_LINUX=y$' "$cells_f-native.config"; then
+        cells_ok=0; echo "      $cells_nat: Linux personality on, or foreign family off"
     fi
     gate_config "$cells_lx" "$cells_f-linux.config" CONFIG_PERSONALITY_LINUX=y || { cells_ok=0; echo "      $cells_lx: no Linux personality"; }
     gate_hardened_defconfig "$cells_nat" "$cells_f-hardened.config"
@@ -896,17 +911,10 @@ if [ "$fm_ok" = 1 ]; then ok; fi
 fi; ci_row_end
 } # gate rows
 
-# gate-slot: lx_loader_tests 20
-gate_rows_host_canary_row() {
-    # Fixed slots (Kconfig LX_MODULE_MAP_PER_ID): the canary places each module at
-    # the next free place, so a subset of the set no longer hashes as the whole
-    # and the test must fail alone. It needs the built module, hence here.
-    host_canary_row "lx: fixed slots canary (host)" lx-loader-tests lx-slots-canary \
-        a_module_in_its_slot_has_the_same_text_digest_for_any_subset
-} # gate rows
-
 # gate-slot: azmod_tests 20
 gate_rows_host_canary_row_2() {
+    # `encode::aarch64::adrp` of the module loader keeps an ADRP where Cortex-A53 erratum 843419 can bite.
+    host_canary_row "modules: a53 843419 canary" azmod-tests adrp-843419-canary no_adrp_at_page_end
     host_canary_row "az: signature unchecked canary (host)" azmod-tests signature-unchecked-canary \
         a_tampered_module_is_refused
     host_canary_row "az: key role canary (host)" azmod-tests key-role-canary \
@@ -961,49 +969,6 @@ gate_rows_host_canary_row_2() {
         riscv64_ring3_needs_the_option
     host_canary_row "az: starting keeps canary (host)" azmod-tests starting-keeps-canary \
         a_start_confirms_once
-} # gate rows
-
-# gate-slot: seccomp_tests_az_modules 90
-gate_rows_relibc_build_row() {
-# The platform layer (userspace/lib/relibc-azos/overlay) is part of no crate of
-# this tree: it compiles only inside the relibc work tree, so this row is its
-# only compile check. Every ISA whose configuration sets CONFIG_RELIBC is built
-# (the QEMU defconfigs do); it needs zig, cbindgen and the checkout.
-relibc_build_row() {
-    local label="relibc: builds" out
-    relibc_missing "$label" && return 0
-    printf "  %-26s" "${label}..."
-    if out="$(make relibc </dev/null 2>&1)"; then ok
-    else bad; printf '%s\n' "$out" | grep -m6 -E "^(error|relibc)" | sed 's/^/      /'; fi
-}
-ci_row "relibc: builds" relibc_build_row
-lx_kconfig_row() {
-    local label="lx: Kconfig gates"
-    printf "  %-26s" "${label}..."
-    local tdir="$AZOS_OUT/target/lx-kconfig" cfg="$AZOS_OUT/target/lx-kconfig/lx.config" out
-    mkdir -p "$tdir"
-    local case lines want got
-    for case in "FOREIGN_DRIVERS_LX alone|CONFIG_FOREIGN_DRIVERS_LX=y|refuse" \
-                "skeleton|CONFIG_FOREIGN_DRIVERS_LX=y CONFIG_LX_SERVER_SKELETON=y|build"; do
-        lines="$(printf '%s' "$case" | cut -d'|' -f2)"; want="$(printf '%s' "$case" | cut -d'|' -f3)"
-        cp "$PRIMARY_CONFIG" "$cfg"
-        printf '%s\n' $lines >> "$cfg"
-        if out="$(KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$tdir" "$CARGO" build --release -p azos_limits 2>&1)"; then
-            got=build
-        elif printf '%s\n' "$out" | qgrep -q "validation FAIL"; then
-            got=refuse
-        else
-            got=error
-        fi
-        if [ "$got" != "$want" ]; then
-            bad; echo "      $(printf '%s' "$case" | cut -d'|' -f1): wanted $want, got $got"
-            printf '%s\n' "$out" | grep -m3 -E "^error|validation FAIL|not implemented" | sed 's/^/        /'
-            return
-        fi
-    done
-    ok
-}
-ci_row "lx: Kconfig gates" lx_kconfig_row
 } # gate rows
 
 # gate-slot: seccomp_tests_az_modules 120
@@ -1205,6 +1170,15 @@ gate_rows_ktest_hardened_x86() {
     par "ktest weaker than its level (x86)" x86_ktest_row_weaker "ktest weaker than its level (x86)" "" "" "" "" "$KTEST_WEAKER_RE"
     par "ktest weaker than its level canary (x86)" x86_ktest_row_weaker "ktest weaker than its level canary (x86)" "" \
         "security_weaker_is_recorded_once" "canary=weaker-record-skip"
+    par "ktest cpu gap record canary (x86)" x86_ktest_row_hardened "ktest cpu gap record canary (x86)" "" \
+        "security_cpu_gaps_recorded_once" "canary=cpu-gap-record-skip"
+    # The whole suite with ring 3 on roots without the kernel, on a CPU that does not need it. A page left in is the canary.
+    x86_ktest_row_isolated() { KCFG_TAG=isolated KCFG_LINE='CONFIG_X86_ISOLATE_KERNEL_ALWAYS=y' x86_ktest_row_cfgline "$@"; }
+    par "ktest isolated kernel (x86)" x86_ktest_row_isolated "ktest isolated kernel (x86)" "" ""
+    par "ktest isolated kernel leak canary (x86)" x86_ktest_row_isolated "ktest isolated kernel leak canary (x86)" "" \
+        "x86_ring3_root_lacks_kernel" "canary=x86-isolate-leak"
+    par "ktest NMI flood register canary (x86)" x86_ktest_row_isolated "ktest NMI flood register canary (x86)" "" \
+        "x86_nmi_flood_spares_ring3" "canary=x86-nmi-spoils-rbx"
 } # gate rows
 
 # gate-slot: ktest_bench_row 10

@@ -119,9 +119,6 @@ crates/drivers/input/wire	486	60	22	13	195
 crates/drivers/iommu	2731	174	22	66	96
 crates/drivers/kill-switch	154	4	2	9	97
 crates/drivers/kit	1202	107	14	31	126
-crates/drivers/lx/emul	8455	656	116	117	105
-crates/drivers/lx/ids	98	0	7	4	112
-crates/drivers/lx/loader	442	47	24	15	195
 crates/drivers/net	3905	247	10	63	82
 crates/drivers/nvme	487	45	2	9	115
 crates/drivers/pci	2847	302	49	58	144
@@ -177,7 +174,6 @@ userspace/lib/packages	2021	272	109	39	208
 userspace/lib/posix-compat	97	11	1	2	144
 userspace/lib/power	89	10	1	2	146
 userspace/lib/quic	1359	45	15	53	83
-userspace/lib/relibc-azos/overlay	2692	146	79	115	126
 userspace/lib/rpc	3563	263	56	72	110
 userspace/lib/srv	440	67	26	25	268
 userspace/lib/term	196	25	2	2	148
@@ -199,7 +195,6 @@ userspace/services/inputd	838	85	93	37	257
 userspace/services/logd	679	31	7	24	91
 userspace/services/logind	301	14	4	15	110
 userspace/services/lxrt	714	33	27	53	158
-userspace/services/lxsrv	1174	56	47	63	141
 userspace/services/mcpd	1792	72	9	31	62
 userspace/services/namesd	361	36	30	14	222
 userspace/services/azpkg	166	4	13	4	127

@@ -19,9 +19,5 @@ azos_abi = { path = "../../../crates/core/abi" }
 fake = []
 # Gate canary: every id takes the list's first arm.
 personality-first-arm-canary = ["azos_personality/personality-first-arm-canary"]
-# The lx row of the foreign driver environments (needs a Kconfig: azos_limits).
-foreign-drivers-lx = ["azos_personality/foreign-drivers-lx"]
-# Gate canary: the table functions read only the first row.
-driver-env-first-row-canary = ["azos_personality/driver-env-first-row-canary"]
 
 [workspace]

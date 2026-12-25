@@ -8,6 +8,10 @@ macro_rules! word64 {
     ($($item:item)*) => { $( $item )* };
 }
 
+// `path.rs` asks which shape of the uutils commands the volume carries; the feature is the other one.
+extern crate self as azos_limits;
+pub const UUTILS_ONE: bool = cfg!(feature = "one-command-image");
+
 /// The close `spawn` gives a returned capability to; nothing is lent here.
 mod caps {
     pub fn close(_word: azos_abi::cap::HandleWord) -> Result<(), ()> {
@@ -43,6 +47,115 @@ pub mod ps_view;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported shell and toolbox modules")]
 #[path = "../../../../userspace/services/sh/src/jobs.rs"]
 pub mod jobs;
+
+#[path = "../../../../third_party/patches/uucore/src/lib/mods/messages.rs"]
+pub mod messages;
+
+/// The commands from uutils: which image runs each, what folder it is lent, and the texts they show.
+#[cfg(test)]
+mod commands {
+    use crate::messages::lookup;
+    use crate::path::{applet_image, asks_where, command_image, folder_rights, COMMANDS, COREUTIL, TOOLBOX, UUTILS};
+    use azos_abi::cap::DirRights;
+
+    const SIX: [&[u8]; 6] = [b"basename", b"cat", b"dirname", b"false", b"pwd", b"true"];
+
+    /// **Canary.** `command_image` answers `c.1` whatever `one` says: red.
+    #[test]
+    fn shape_picks_the_image() {
+        assert_eq!(COMMANDS.iter().map(|c| c.0).collect::<Vec<_>>(), SIX);
+        for name in SIX {
+            let own = [&b"/fat/"[..], &name.to_ascii_uppercase(), b".ELF"].concat();
+            assert_eq!(command_image(name, false), Some(&own[..]), "CONFIG_UUTILS_EACH gives each its image");
+            assert_eq!(command_image(name, true), Some(UUTILS));
+            assert_eq!(applet_image(name), command_image(name, crate::UUTILS_ONE));
+        }
+        assert_eq!(command_image(b"ls", true), None);
+    }
+
+    /// The image that knows all six runs the names the shell gives it.
+    #[test]
+    fn one_image_knows_every_name() {
+        let table = include_str!("../../../../third_party/ports/uutils/src/lib.rs");
+        for name in SIX {
+            let name = core::str::from_utf8(name).unwrap();
+            assert!(table.contains(&format!(": \"{name}\", uu_{name}, ")), "{name}");
+        }
+    }
+
+    /// **Canary.** `folder_rights` without its first arm: `true` is lent the folder, red.
+    #[test]
+    fn only_readers_get_a_folder() {
+        for name in SIX {
+            let want = (name == b"cat").then_some(DirRights::VIEW);
+            for one in [false, true] {
+                assert_eq!(folder_rights(command_image(name, one).unwrap(), name), want, "{}", String::from_utf8_lossy(name));
+            }
+        }
+        assert_eq!(folder_rights(b"/fat/TRUE.ELF", b"/fat/TRUE.ELF"), None, "named by its file");
+        assert_eq!(folder_rights(COREUTIL, b"cp"), Some(DirRights::WORK));
+        assert_eq!(folder_rights(TOOLBOX, b"ls"), Some(DirRights::VIEW));
+        assert_eq!(folder_rights(b"/fat/TREE.ELF", b"true"), Some(DirRights::VIEW), "a name counts only in the image of all six");
+    }
+
+    /// **Canary.** Compare with `pwd` alone again: `pwd -P | cat` runs the program, which says `/`.
+    #[test]
+    fn pwd_options_ask_the_shell() {
+        for words in [&[&b"pwd"[..]][..], &[b"pwd", b"-P"], &[b"pwd", b"-L", b"--physical"]] {
+            assert!(asks_where(words), "{words:?}");
+        }
+        for words in [&[] as &[&[u8]], &[b"cat"], &[b"pwd", b"--help"], &[b"pwd", b"x"]] {
+            assert!(!asks_where(words), "{words:?}");
+        }
+    }
+
+    /// **Canary.** Fill what was filled (`rest = value` in `fill`): an argument with braces is read as a place, red.
+    #[test]
+    fn a_text_fills_its_places() {
+        let ftl = "# a file\nabout = one\n  two\n    three\n\nab = short\nbad = { $what }: '{ $name }' {x}\n";
+        let none: &[(&str, String)] = &[];
+        assert_eq!(lookup(ftl, "about", none).as_deref(), Some("one\ntwo\n  three"));
+        assert_eq!(lookup(ftl, "ab", none).as_deref(), Some("short"));
+        assert_eq!(lookup(ftl, "bou", none), None);
+        let args = [("what", "error".to_string()), ("name", "{ $what }".to_string())];
+        assert_eq!(lookup(ftl, "bad", &args).as_deref(), Some("error: '{ $what }' {x}"));
+    }
+
+    /// Every text a command asks for is in its file or in the shared one, so no one is shown the name of a text.
+    ///
+    /// **Canary.** Drop a line of `third_party/patches/uucore/locales/en-US.ftl`: red.
+    #[test]
+    fn every_asked_text_exists() {
+        macro_rules! at {
+            ($p:literal) => {
+                include_str!(concat!("../../../../third_party/", $p))
+            };
+        }
+        let shared = at!("patches/uucore/locales/en-US.ftl");
+        let sources = [
+            (at!("patches/uucore/src/lib/lib.rs"), ""),
+            (at!("patches/uucore/src/lib/mods/error.rs"), ""),
+            (at!("patches/uucore/src/lib/mods/clap_localization.rs"), ""),
+            (at!("vendor/uu_basename/src/basename.rs"), at!("vendor/uu_basename/locales/en-US.ftl")),
+            (at!("patches/uu_cat/src/cat.rs"), at!("patches/uu_cat/locales/en-US.ftl")),
+            (at!("patches/uu_dirname/src/dirname.rs"), at!("patches/uu_dirname/locales/en-US.ftl")),
+            (at!("vendor/uu_false/src/false.rs"), at!("vendor/uu_false/locales/en-US.ftl")),
+            (at!("vendor/uu_pwd/src/pwd.rs"), at!("vendor/uu_pwd/locales/en-US.ftl")),
+            (at!("vendor/uu_true/src/true.rs"), at!("vendor/uu_true/locales/en-US.ftl")),
+        ];
+        let mut asked = 0;
+        for (source, own) in sources {
+            for call in ["translate!(", "translate_text!("] {
+                for after in source.split(call).skip(1) {
+                    let Some(id) = after.trim_start().strip_prefix('"').and_then(|t| t.split('"').next()) else { continue };
+                    asked += 1;
+                    assert!([own, shared].iter().any(|f| lookup(f, id, &[]).is_some()), "no file has the text `{id}`");
+                }
+            }
+        }
+        assert!(asked > 50, "found only {asked} texts");
+    }
+}
 
 /// A job is waited on by the handles its spawns gave, each until it ends and never again.
 #[cfg(test)]
@@ -311,7 +424,11 @@ mod parser {
 
 #[cfg(test)]
 mod paths {
-    use crate::path::{elf_name, is_applet, join, resolve, PathError, PATH_MAX};
+    use crate::path::{applet_image, elf_name, join, resolve, PathError, PATH_MAX};
+
+    fn is_applet(name: &[u8]) -> bool {
+        applet_image(name).is_some()
+    }
 
     fn j(cwd: &str, p: &str) -> String {
         let mut o = [0u8; PATH_MAX];

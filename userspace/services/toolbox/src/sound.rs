@@ -11,7 +11,7 @@ use azos_devif::sound::{
     self as snd, Params, Period, DIR_PLAYBACK, FMT_S16, NO_PERIOD, PERIOD_CANCELLED, PERIOD_END, PERIOD_XRUN, SLOT_WORDS,
 };
 use azos_libsys as sys;
-use azos_libsys::{RingSleep, RingStep, SpscSlots};
+use azos_libsys::{RingSleep, RingStep, SharedMap, SpscSlots};
 use sys::dev::{Ep, Lent, SoundCall, SoundClient};
 
 /// A period is about 21 ms. Past this, treat the device as stalled.
@@ -46,8 +46,8 @@ fn make(what: &str, pages: usize, kind: u64) -> Option<Region> {
 
 struct Stream {
     snd: SoundClient<Ep>,
-    ready: SpscSlots<SLOT_WORDS>,
-    done: SpscSlots<SLOT_WORDS>,
+    ready: SpscSlots<'static, SLOT_WORDS>,
+    done: SpscSlots<'static, SLOT_WORDS>,
     arena: usize,
     period_bytes: usize,
     channels: u32,
@@ -171,10 +171,16 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
         fail(b"beep", b"a page is too small for a queue");
         return 1;
     };
+    // SAFETY: `make` mapped a page of the queue's own read-write, and nothing unmaps it.
+    let queue = |r: &Region| unsafe { SharedMap::from_mapping(r.va, sys::page_size()) }.and_then(|m| SpscSlots::new(m, slots));
+    let (Some(ready_ring), Some(done_ring)) = (queue(&ready), queue(&done)) else {
+        fail(b"beep", b"a page is too small for a queue");
+        return 1;
+    };
     let mut s = Stream {
         snd: client,
-        ready: SpscSlots { base: ready.va, cap: slots },
-        done: SpscSlots { base: done.va, cap: slots },
+        ready: ready_ring,
+        done: done_ring,
         arena: arena.va,
         period_bytes: geo.period_bytes as usize,
         channels: geo.frame_bytes / 2,

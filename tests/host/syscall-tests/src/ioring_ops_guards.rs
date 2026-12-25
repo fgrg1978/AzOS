@@ -123,7 +123,7 @@ fn create(pt: usize) -> (u64, usize, *mut IoRing) {
     let cap = sys_ioring_create_typed(SCRATCH as u64, 0, 0);
     assert!(cap > 0, "create returned {cap}");
     let mut out = [0u8; 8];
-    assert!(azos_sched::copy_from_user(out.as_mut_ptr(), SCRATCH, out.len()));
+    assert!(azos_sched::UserSlice::<u8>::new(SCRATCH as u64, out.len()).read_into(&mut out).is_ok());
     let va = u64::from_le_bytes(out) as usize;
     let phys = azos_mm::vmm::translate_user(pt, va, true)
         .expect("the ring page is not mapped user-writable at the address the create returned");
@@ -176,7 +176,7 @@ fn restrict_op_narrows_ring() {
     let (s, pt) = ring3();
     let (cap, _va, ring) = create(pt);
     let ro = grant::<Socket>(s.tid, CapPerms::READ, 1);
-    let list = |words: &[u64]| assert!(azos_sched::copy_to_user(SCRATCH, words.as_ptr().cast(), words.len() * 8));
+    let list = |words: &[u64]| assert!(azos_sched::UserSlice::<u64>::new(SCRATCH as u64, words.len()).write_from(words).is_ok());
     let slots = azos_abi::invoke::RING_RESTRICT_F_SLOTS;
     let (all, at) = (u64::MAX, SCRATCH as u64);
 
@@ -236,7 +236,7 @@ fn the_ring_page_is_mapped_at_the_returned_address_and_unmapped_on_destroy() {
     let (n, _) = unsafe { submit(cap, ring, sqe(OP_NOP, 0, 0, 0)) };
     assert_eq!(n, 1);
     let mut cq_tail = [0u8; 4];
-    assert!(azos_sched::copy_from_user(cq_tail.as_mut_ptr(), va + azos_abi::io_ring::CQ_TAIL, 4));
+    assert!(azos_sched::UserSlice::<u8>::new((va + azos_abi::io_ring::CQ_TAIL) as u64, cq_tail.len()).read_into(&mut cq_tail).is_ok());
     assert_eq!(u32::from_le_bytes(cq_tail), 1, "the user mapping is not the kernel's page");
 
     assert_eq!(sys_ioring_destroy_typed(cap), 0);
@@ -244,6 +244,7 @@ fn the_ring_page_is_mapped_at_the_returned_address_and_unmapped_on_destroy() {
     assert!(!azos_mm::pager::has_phys(space, va, va + 4096), "the record outlived the ring");
     assert_eq!(sys_ioring_destroy_typed(cap), Status::CapStale.to_syscall_ret(), "the capability was revoked");
 
+    space.returned(|r| while r.release_one() {});
     let (cap2, va2, _) = create(pt);
     assert_eq!(va2, va, "the destroy did not give the window address back");
     assert_eq!(sys_ioring_destroy_typed(cap2), 0);
@@ -275,7 +276,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     let (_s, pt) = ring3();
     let (cap, va, ring) = create(pt);
     let mut word = [0u8; 8];
-    assert!(azos_sched::copy_from_user(word.as_mut_ptr(), va + azos_abi::io_ring::HEADER, 8));
+    assert!(azos_sched::UserSlice::<u8>::new((va + azos_abi::io_ring::HEADER) as u64, word.len()).read_into(&mut word).is_ok());
     let h = azos_abi::version::Header::from_word(u64::from_le_bytes(word));
     assert_eq!(h, azos_abi::io_ring::IO_RING_VERSION);
     assert_eq!(
@@ -287,7 +288,7 @@ fn the_kernel_writes_the_layout_version_at_setup() {
     assert_eq!(unsafe { (*ring).header.load(Ordering::Acquire) }, h.to_word());
     assert_eq!(unsafe { (*ring).deadline.load(Ordering::Acquire) }, 0, "no pass deadline until ring 3 writes one");
     let mut geo = [0u8; 48];
-    assert!(azos_sched::copy_from_user(geo.as_mut_ptr(), va + azos_abi::io_ring::GEOMETRY, geo.len()));
+    assert!(azos_sched::UserSlice::<u8>::new((va + azos_abi::io_ring::GEOMETRY) as u64, geo.len()).read_into(&mut geo).is_ok());
     let want = azos_abi::io_ring::Geometry::of_constants(azos_arch::PAGE_SIZE as u32);
     let words: Vec<u32> = geo.chunks(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
     assert_eq!(words[..4], [want.sq_head_off, want.sq_tail_off, want.sq_off, want.sq_entries], "the SQ's geometry");
@@ -375,7 +376,7 @@ fn sized_ring_maps_every_page() {
     let cap = sys_ioring_create_typed(SCRATCH as u64, 0, N);
     assert!(cap > 0, "create returned {cap}");
     let mut out = [0u8; 8];
-    assert!(azos_sched::copy_from_user(out.as_mut_ptr(), SCRATCH, out.len()));
+    assert!(azos_sched::UserSlice::<u8>::new(SCRATCH as u64, out.len()).read_into(&mut out).is_ok());
     let va = u64::from_le_bytes(out) as usize;
     let at = |k: usize| azos_mm::vmm::translate_user(pt, va + k * azos_arch::PAGE_SIZE, true);
     let first = at(0).expect("the first page");

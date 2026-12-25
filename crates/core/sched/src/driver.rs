@@ -201,7 +201,7 @@ pub fn driver_start(id: usize, task_tid: u32) -> bool {
     true
 }
 
-/// The task exited. Stamp the crash in monotonic milliseconds for the budget and cooldown.
+/// The task exited. Stamp the crash in milliseconds awake, the clock of [`driver_check_health`], for the budget and cooldown.
 pub fn driver_on_crash_with_time(task_tid: u32, now_ms: u64) {
     let mut table = DRIVERS.lock();
     if task_tid == 0 {

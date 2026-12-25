@@ -1570,3 +1570,134 @@ fn server_rollback_spares_wrapped_endpoint() {
     assert!(granted.is_none());
     assert_eq!(endpoint_owner_ref(theirs), Ok(SERVER), "the owner of the new endpoint is untouched");
 }
+
+fn fill_table(tid: u32) {
+    while crate::cap_store::grant::<crate::cap::targets::Port>(tid, CapPerms::READ, 1).is_some() {}
+}
+
+/// **A successor whose grant is refused leaves the swap open for another.** Its table fills while the endpoint is being given to it.
+/// The supervisor then finds the endpoint not granted, and a later successor takes it.
+#[test]
+fn refused_successor_reopens_swap() {
+    let _g = setup();
+    let served = endpoint_named_cap(SERVER, CapPerms::READ, b"svc").expect("server grant");
+    let r = endpoint_ref_by_name(b"svc").unwrap();
+    assert_eq!(endpoint_swap_open(SERVER), 1);
+    assert!(named_cap_in(HEIR, CapPerms::READ, b"svc", 0, false, || fill_table(HEIR)).is_none(), "precondition: refused");
+    assert_eq!(endpoint_handover_begin_all(SERVER, HEIR), Err(HandoverError::NotGranted), "no capability landed");
+    assert_eq!(endpoint_owner_ref(r), Ok(SERVER));
+    assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"svc").is_some(), "another task takes the endpoint");
+    assert!(crate::cap_store::get(SERVER, served, CapPerms::READ).is_ok(), "the old server's capability stays");
+    // A successor that holds the endpoint and is refused a second capability to it is still the successor.
+    assert!(named_cap_in(THIRD, CapPerms::READ, b"svc", 0, false, || fill_table(THIRD)).is_none());
+    assert_eq!(endpoint_handover_begin_all(SERVER, THIRD), Ok(1));
+    crate::cap_store::reset(HEIR);
+    crate::cap_store::reset(THIRD);
+}
+
+/// **A refusal takes back only what the call gave.** A server refused a second capability to its endpoint still serves it; one refused
+/// the first gives the claim back, and the calls made meanwhile end as at its death.
+#[test]
+fn refused_server_undoes_own_claim() {
+    let _g = setup();
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let r = endpoint_ref_by_name(b"svc").unwrap();
+    let _ = glue::drained();
+    assert!(named_cap_in(SERVER, CapPerms::READ, b"svc", 0, false, || fill_table(SERVER)).is_none(), "precondition: refused");
+    assert_eq!(endpoint_owner_ref(r), Ok(SERVER), "it serves on");
+    assert!(glue::drained().is_empty());
+
+    assert!(endpoint_named_cap(CLIENT, CapPerms::WRITE, b"late").is_some());
+    let late = endpoint_ref_by_name(b"late").unwrap();
+    assert!(named_cap_in(HEIR, CapPerms::READ, b"late", 0, false, || fill_table(HEIR)).is_none(), "precondition: refused");
+    assert_eq!(glue::drained(), vec![(LAYOUT.idx(late) as usize, PEER_DIED, HEIR)], "a call made since the claim is answered");
+    assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"late").is_some(), "the name is free");
+    for tid in [SERVER, HEIR, THIRD] {
+        crate::cap_store::reset(tid);
+    }
+}
+
+/// **A handover that cannot begin on every endpoint changes none.** One endpoint was granted to the successor and one was not: once
+/// the missing grant is made, the same successor begins.
+#[test]
+fn refused_handover_keeps_the_grants() {
+    let _g = setup();
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"one").is_some());
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"two").is_some());
+    assert_eq!(endpoint_swap_open(SERVER), 2);
+    assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"one").is_some());
+    assert_eq!(endpoint_handover_begin_all(SERVER, HEIR), Err(HandoverError::NotGranted));
+    assert!(endpoint_named_cap(THIRD, CapPerms::READ, b"one").is_none(), "one successor only");
+    assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"two").is_some());
+    assert_eq!(endpoint_handover_begin_all(SERVER, HEIR), Ok(2));
+    crate::cap_store::reset(HEIR);
+}
+
+/// `orphan_finish` has not run yet: the exiting server was taken off its CPU with the table's lock just released.
+fn orphaned_undrained(r: u32) -> Orphaned {
+    let mut eps = ENDPOINTS.lock_irqsave();
+    let o = orphan_locked(&mut eps, LAYOUT.idx(r) as usize);
+    drop(eps);
+    assert_eq!(glue::drained(), vec![], "precondition: nothing drained yet");
+    o
+}
+
+/// **A server that takes a name over ends its predecessor's calls before it serves**, so the predecessor's own late drain has only the
+/// new server's left to find, and leaves those alone (`late_drain_spares_new_queue`).
+#[test]
+fn claim_ends_left_calls_first() {
+    let _g = setup();
+    let _ = glue::drained();
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let r = endpoint_ref_by_name(b"svc").unwrap();
+    let i = LAYOUT.idx(r) as usize;
+    let late = orphaned_undrained(r);
+    assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"svc").is_some(), "the name is free at once");
+    assert_eq!(glue::drained(), vec![(i, PEER_DIED, SERVER)], "the old server's calls, from its table");
+    assert_eq!(glue::DRAINED_OWNER.load(Ordering::SeqCst), UNCLAIMED, "ended while nobody served it");
+    orphan_finish(late, SERVER);
+    assert_eq!(endpoint_owner_ref(r), Ok(HEIR));
+    let _ = glue::drained();
+    assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"svc").is_some());
+    assert_eq!(glue::drained(), vec![], "once for each server that left");
+    crate::cap_store::reset(HEIR);
+}
+
+/// **A name destroyed while its last server's calls wait for their end** ends them from that server's table, where the capabilities
+/// they moved are. One somebody serves is not destroyed as nobody's.
+#[test]
+fn destroy_ends_left_calls() {
+    let _g = setup();
+    let _ = glue::drained();
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let r = endpoint_ref_by_name(b"svc").unwrap();
+    assert_eq!(destroy_ref_as(r, UNCLAIMED), Err(EndpointCapError::NotOwner), "it is served");
+    let _late = orphaned_undrained(r);
+    assert_eq!(destroy_ref_as(r, UNCLAIMED), Ok(()));
+    assert_eq!(glue::drained(), vec![(LAYOUT.idx(r) as usize, REVOKED, SERVER)]);
+}
+
+/// **A server that leaves, is granted the name again and leaves again** has calls of its second turn to end: the end of its first late
+/// drain does not count for them, nor does its first turn's for a slot another endpoint has taken.
+#[test]
+fn left_is_settled_by_turn() {
+    let _g = setup();
+    let _ = glue::drained();
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let r = endpoint_ref_by_name(b"svc").unwrap();
+    let i = LAYOUT.idx(r) as usize;
+    let first = orphaned_undrained(r);
+    assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+    let _ = glue::drained();
+    let second = orphaned_undrained(r);
+    orphan_finish(first, SERVER);
+    let _ = glue::drained();
+    assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"svc").is_some());
+    assert_eq!(glue::drained(), vec![(i, PEER_DIED, SERVER)], "the second turn's calls are ended before the claim");
+    let turn = ENDPOINTS.lock_irqsave()[i].turn;
+    assert_ne!(turn, second.turn);
+    destroy_ref(r).unwrap();
+    assert_eq!(LAYOUT.idx(endpoint_create(THIRD).unwrap()) as usize, i, "precondition: the slot is reused");
+    assert_eq!(ENDPOINTS.lock_irqsave()[i].turn, turn.wrapping_add(1), "and counts on");
+    crate::cap_store::reset(HEIR);
+}

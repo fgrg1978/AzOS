@@ -341,6 +341,13 @@ pub mod timebase {
 
 pub use timebase::{now, vdso_ns, TIMER_FREQ};
 
+#[path = "../../../../../../crates/core/time/src/awake.rs"]
+pub mod awake;
+static AWAKE: awake::Awake = awake::Awake::new();
+pub fn awake_now() -> u64 { AWAKE.read(now) }
+pub fn machine_sleeps() { AWAKE.sleep(now()); }
+pub fn machine_wakes() { AWAKE.wake(now()); }
+
 #[path = "../../../../../../crates/core/time/src/timer_arm.rs"]
 pub mod timer_arm;
 pub fn sched_hz_get() -> u64 { 100 }

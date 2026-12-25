@@ -815,11 +815,9 @@ fn war_worker(_: usize) {
         WAR_WORKER_RC.store(-1, Ordering::Release);
         return;
     }
-    // What the reply arm does on delivery: wake the caller.
-    match azos_ipc::fastcall::reply_warrant(h, me, [0x0A11, 0, 0, 0]) {
-        azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
-            azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, h);
-        }
+    // As the reply arm: the answer, then the wake of the caller.
+    match azos_ipc::fastcall::reply_warrant_waking(h, me, [0x0A11, 0, 0, 0], |_| {}) {
+        azos_ipc::FastIpcReply::Woke { .. } => {}
         _ => {
             WAR_WORKER_RC.store(-2, Ordering::Release);
             return;

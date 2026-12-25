@@ -102,7 +102,7 @@ impl Caller {
     #[inline]
     pub fn with_buffer(&self, raw: azos_abi::cap::HandleWord, least: usize, bytes: usize, f: impl FnOnce(usize)) -> Result<(), u32> {
         let region = self.shm_region(raw, least)?;
-        match memobj::memobj_with_span_ref(region, bytes, f) {
+        match memobj::memobj_with_span_ref(region, bytes, |map| f(map.base())) {
             Ok(Some(())) => Ok(()),
             Ok(None) => Err(azos_devif::outcome::UNSUPPORTED),
             Err(_) => Err(azos_devif::outcome::BAD_ARGUMENT),

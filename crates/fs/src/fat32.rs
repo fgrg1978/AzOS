@@ -189,7 +189,7 @@ const ATTR_LFN:       u8 = 0x0F;  // Long filename entry marker
 const FAT32_EOC: u32 = 0x0FFF_FFF8;  // End-of-chain marker
 /// Value written to the FAT to terminate a cluster chain (canonical EOC).
 const FAT32_END_OF_CHAIN: u32 = 0x0FFF_FFFF;
-/// A cluster no file may use: neither free nor in a chain.
+/// A cluster no file may use: neither free nor in a chain. No cluster has this number or a higher one.
 const FAT32_BAD: u32 = 0x0FFF_FFF7;
 /// First valid data cluster number (0 and 1 are reserved per the FAT spec).
 const FAT32_FIRST_DATA_CLUSTER: u32 = 2;
@@ -690,7 +690,7 @@ impl Drop for FatSectorClaim {
         use core::sync::atomic::Ordering::SeqCst;
         let v = self.v;
         let bit = self.bit;
-        v.fat_sector_pi[self.slot].release(&v.fat_sector_owner[self.slot], || {
+        let _whole = v.fat_sector_pi[self.slot].release(&v.fat_sector_owner[self.slot], || {
             v.fat_sector_busy.fetch_and(!bit, SeqCst);
         });
         v.fat_sector_gen.fetch_add(1, SeqCst);
@@ -917,9 +917,9 @@ mod vol_cache {
         pub fn lock(&self) -> CacheGuard<'static> {
             match *self {
                 VolCache::Boot(l) => {
-                    let p = super::boot_cache_obj();
+                    super::make_boot_cache();
                     let mut g = l.lock();
-                    g.provision(p);
+                    g.provision();
                     CacheGuard::Boot(g)
                 }
                 VolCache::Removable(l) => CacheGuard::Removable(l.lock()),
@@ -929,9 +929,9 @@ mod vol_cache {
         pub fn try_lock(&self) -> Option<CacheGuard<'static>> {
             match *self {
                 VolCache::Boot(l) => {
-                    let p = super::boot_cache_obj();
+                    super::make_boot_cache();
                     l.try_lock().map(|mut g| {
-                        g.provision(p);
+                        g.provision();
                         CacheGuard::Boot(g)
                     })
                 }
@@ -1041,46 +1041,38 @@ mod vol_cache {
     }
 }
 
-/// All-zero until the first mount configures it, so the storage is `.bss`.
-static BOOT_CACHE: SpinLock<BootCacheRef> = SpinLock::new(BootCacheRef(core::ptr::null_mut()));
+static BOOT_CACHE: SpinLock<BootCacheRef> = SpinLock::new(BootCacheRef(None));
 
 static BOOT_CACHE_POOL: azos_mm::cache::Cache<SectorCache> = azos_mm::cache::Cache::new();
 
-/// Null until the first lock takes it from [`BOOT_CACHE_POOL`].
-pub struct BootCacheRef(*mut SectorCache);
+/// `None` until the first lock takes it from [`BOOT_CACHE_OBJ`].
+pub struct BootCacheRef(Option<&'static mut SectorCache>);
 
-// SAFETY: reached only under `BOOT_CACHE`'s lock.
-unsafe impl Send for BootCacheRef {}
-
-static BOOT_CACHE_OBJ: azos_sync::once_obj::OnceObj<SectorCache> = azos_sync::once_obj::OnceObj::new();
+static BOOT_CACHE_OBJ: azos_sync::once_obj::OnceObj<&'static mut SectorCache> = azos_sync::once_obj::OnceObj::new();
 
 /// Made on first use with no lock held. `FS_BLOCK_CACHE_KB` is too much to zero under `BOOT_CACHE`.
-fn boot_cache_obj() -> *mut SectorCache {
-    let p = BOOT_CACHE_OBJ.get(|| BOOT_CACHE_POOL.alloc());
-    assert!(!p.is_null(), "fat32: no memory for the boot sector cache");
-    p
+fn make_boot_cache() {
+    // SAFETY: a whole object nobody else has, never given back. All-zero bytes are a `SectorCache` with no lines.
+    let made = BOOT_CACHE_OBJ.make(|| unsafe { BOOT_CACHE_POOL.alloc_zeroed().as_mut() });
+    assert!(made, "fat32: no memory for the boot sector cache");
 }
 
 impl BootCacheRef {
-    fn provision(&mut self, p: *mut SectorCache) {
-        if self.0.is_null() { self.0 = p; }
+    fn provision(&mut self) {
+        if self.0.is_none() { self.0 = BOOT_CACHE_OBJ.take(); }
     }
 }
 
 impl core::ops::Deref for BootCacheRef {
     type Target = SectorCache;
     fn deref(&self) -> &SectorCache {
-        assert!(!self.0.is_null());
-        // SAFETY: non-null, a whole zero-initialised cache owned for the life of the kernel.
-        unsafe { &*self.0 }
+        self.0.as_deref().expect("fat32: boot cache used before a lock made it")
     }
 }
 
 impl core::ops::DerefMut for BootCacheRef {
     fn deref_mut(&mut self) -> &mut SectorCache {
-        assert!(!self.0.is_null());
-        // SAFETY: as above, exclusive under the lock.
-        unsafe { &mut *self.0 }
+        self.0.as_deref_mut().expect("fat32: boot cache used before a lock made it")
     }
 }
 
@@ -1202,7 +1194,7 @@ impl Drop for MutationClaim {
         use core::sync::atomic::Ordering::SeqCst;
         if !self.held { return; }
         let v = self.v;
-        v.mut_pi.release(&v.mut_owner, || v.mut_busy.store(false, SeqCst));
+        let _whole = v.mut_pi.release(&v.mut_owner, || v.mut_busy.store(false, SeqCst));
         v.mut_gen.fetch_add(1, SeqCst);
         v.mut_wq.wake_all();
     }
@@ -1248,7 +1240,7 @@ impl Drop for WbClaim {
     fn drop(&mut self) {
         use core::sync::atomic::Ordering::SeqCst;
         let v = self.v;
-        v.wb_pi.release(&v.wb_owner, || v.wb_busy.store(false, SeqCst));
+        let _whole = v.wb_pi.release(&v.wb_owner, || v.wb_busy.store(false, SeqCst));
         v.wb_gen.fetch_add(1, SeqCst);
         v.wb_wq.wake_all();
     }
@@ -1767,19 +1759,20 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
 
     let spc = layout.secs_per_clus;
     let fat_start  = layout.fat_start;
-    let data_start = match (bpb.num_fats as u32)
-        .checked_mul(layout.fat_size)
-        .and_then(|f| fat_start.checked_add(f))
-    {
-        Some(v) => v,
-        None => return Err(()),
-    };
+    let fats = (bpb.num_fats as u32).checked_mul(layout.fat_size).ok_or(())?;
+    let data_start = fat_start.checked_add(fats).ok_or(())?;
     let root_clus  = bpb.root_clus;
-    // The root must be a cluster of this data region.
+    // The root must be a cluster of this data region. `saturating_sub`: reserved+FAT may exceed `total`.
     let data_clusters = layout.total.saturating_sub(data_start) / spc;
     if root_clus < FAT32_FIRST_DATA_CLUSTER
         || root_clus - FAT32_FIRST_DATA_CLUSTER >= data_clusters
     {
+        return Err(());
+    }
+    // Every data cluster has an entry in the table and a number of its own, or the space past the table is offered and cannot be linked.
+    let end = data_clusters.saturating_add(FAT32_FIRST_DATA_CLUSTER);
+    if layout.fat_size.saturating_mul(FAT32_ENTRIES_PER_SECTOR) < end || end > FAT32_BAD {
+        azos_records::kprintln!("[FAT32] not mounted: the table cannot name all {} clusters", data_clusters);
         return Err(());
     }
 
@@ -1792,7 +1785,7 @@ fn mount_attempt(v: &'static Vol) -> Result<(), ()> {
     fv.fat_sz32       = layout.fat_size;
     fv.num_fats       = bpb.num_fats;
     fv.mounted        = true;
-    // Published before any walk. `saturating_sub`: reserved+FAT may exceed `total`.
+    // Published before any walk.
     fv.data_clusters  = data_clusters;
     // One word per pair, so a reader never mixes `spc` from one mount with `data_start` from another.
     {
@@ -4787,7 +4780,6 @@ fn chain_nth_or_extend(
     // Same bound as `chain_nth`. A crafted cycle must not turn one write into a walk of the whole FAT.
     let (fat_sz32, data_clusters) = { let fv = v.fat32.lock(); (fv.fat_sz32, fv.data_clusters) };
     if n >= data_clusters { return Err(FsError::NoSpace); }
-    if n >= chain_walk_limit(fat_sz32, data_clusters) { return Err(FsError::Io); }
     // A repeat is not extended. The link below would graft onto the ring.
     let mut walk = ChainWalk::for_volume(fat_sz32, data_clusters);
     walk.visit(first_cluster);

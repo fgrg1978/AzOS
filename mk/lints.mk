@@ -50,10 +50,8 @@ CHECK_ELFS_aarch64  := $(IMAGE_ELFS_AARCH64)
 CHECK_ELFS_x86_64   := $(IMAGE_ELFS_X86_64)
 CHECK_THIRD_riscv64 = $(THIRDPARTY_HASHES)
 CHECK_THIRD_aarch64 = $(THIRDPARTY_HASHES_AARCH64)
-CHECK_THIRD_x86_64  = $(THIRDPARTY_HASHES_X86_64)
 CHECK_THIRDELFS_riscv64 = $(THIRDPARTY_ELFS_RISCV64)
 CHECK_THIRDELFS_aarch64 = $(THIRDPARTY_ELFS_AARCH64)
-CHECK_THIRDELFS_x86_64  = $(THIRDPARTY_ELFS_X86_64)
 # The Linux vDSO object the kernel embeds under PERSONALITY_LINUX (every cell the overlays name has it): made when missing.
 CHECK_VDSO_riscv64 := $(LXVDSO_SO)
 CHECK_VDSO_aarch64 := $(LXVDSO_SO_AARCH64)
@@ -91,7 +89,7 @@ check: | $(filter-out $(wildcard $(CHECK_VDSO_$(ARCH))),$(CHECK_VDSO_$(ARCH)))
 	@test -n "$(filter riscv64 aarch64 x86_64,$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
 	@test -f "$(CHECK_TABLE_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --skip-missing "$(CHECK_TABLE_$(ARCH))" $(CHECK_ELFS_$(ARCH))
-	@test -f "$(CHECK_THIRD_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing "$(CHECK_THIRD_$(ARCH))" $(CHECK_THIRDELFS_$(ARCH))
+	$(if $(CHECK_THIRD_$(ARCH)),@test -f "$(CHECK_THIRD_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing "$(CHECK_THIRD_$(ARCH))" $(CHECK_THIRDELFS_$(ARCH)))
 	$(check_seed)
 	@if [ -n "$(CHECK_APPEND)" ]; then printf '%s\n' "$(CHECK_APPEND)" >> "$(CHECK_KCONFIG)"; fi
 	KCONFIG_CONFIG="$(CHECK_KCONFIG)" $(PYTHON) -m olddefconfig
@@ -378,14 +376,14 @@ native-not-unix: size-kernel-microvm native-kernel-riscv64 control-kernel-riscv6
 	@$(PYTHON) tools/lint/native_not_unix.py --require-elf riscv64=$(NATIVE_RV_ELF) x86_64=$(SIZE_MV_ELF_x86_64) aarch64=$(SIZE_MV_ELF_aarch64) control=$(CONTROL_ELF)
 
 # The Linux-off proof (tools/lint/linux_off_proof.py): per ISA, `make build` of the native microvm
-# preset with PERSONALITY_LINUX, PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off (OFF) and of the same
-# preset with the three on (ON), each in an output of its own; the proof reads OFF's kernel, .config
+# preset with PERSONALITY_LINUX and PERSONALITY_FOREIGN off (OFF) and of the same
+# preset with the two on (ON), each in an output of its own; the proof reads OFF's kernel, .config
 # and system volume against ON's kernel and .config. `linux-off-proof` also holds every exception row
 # to a finding on one of the three ISAs. Build only; nothing boots. A step that fails names itself and
 # its log (lxoff-<isa>-<side>/<step>.log).
 LXOFF_ISAS := riscv64 aarch64 x86_64
-LXOFF_OFF  := CONFIG_PERSONALITY_LINUX=n,CONFIG_PERSONALITY_FOREIGN=n,CONFIG_FOREIGN_DRIVERS_LX=n
-LXOFF_ON   := CONFIG_USERLAND_BOTH=y,CONFIG_PERSONALITY_LINUX=y,CONFIG_PERSONALITY_FOREIGN=y,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_SKELETON=y,CONFIG_USERSPACE_LXSRV=y
+LXOFF_OFF  := CONFIG_PERSONALITY_LINUX=n,CONFIG_PERSONALITY_FOREIGN=n
+LXOFF_ON   := CONFIG_USERLAND_BOTH=y,CONFIG_PERSONALITY_LINUX=y,CONFIG_PERSONALITY_FOREIGN=y
 LXOFF_ARG   = v() { KCONFIG_CONFIG="$(AZOS_OUT)/lxoff-$$1-$$2/lxoff.config" $(MAKE) -s --no-print-directory \
                 AZOS_OUT="$(AZOS_OUT)/lxoff-$$1-$$2" print-$$3; }; \
               arg() { o="$(AZOS_OUT)/lxoff-$$1"; printf '%s=%s,%s,%s,%s,%s ' "$$1" "$$(v $$1 off KERNEL_ELF)" \
@@ -401,8 +399,6 @@ $(addprefix linux-off-proof-build-,$(LXOFF_ISAS)): linux-off-proof-build-%:
 	    step preset cp "config/defconfigs/microvm-sbc-$*-dev+qemu.config" "$$o/preset.config"; \
 	    step expand env KCONFIG_CONFIG="$$o/preset.config" $(PYTHON) -m olddefconfig; \
 	    step options $(PYTHON) tools/build/kconfig_to_cargo.py --select "$$sel" --out "$$k" "$$o/preset.config"; \
-	    [ $$side = off ] || step modules env KCONFIG_CONFIG="$$k" $(MAKE) --no-print-directory AZOS_OUT="$$o" \
-	        "$$o/build/module_hashes$(if $(filter riscv64,$*),,_$*).rs"; \
 	    step build env KCONFIG_CONFIG="$$k" $(MAKE) --no-print-directory AZOS_OUT="$$o" build; \
 	done
 

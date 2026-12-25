@@ -19,7 +19,13 @@ pub mod scheduler {
         pub fn pending() -> bool {
             false
         }
-        pub fn irq_delivered(_owner: u32) {}
+        static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        pub fn irq_delivered(owner: u32) {
+            LAST.store(owner, core::sync::atomic::Ordering::SeqCst);
+        }
+        pub fn last_delivered() -> u32 {
+            LAST.load(core::sync::atomic::Ordering::SeqCst)
+        }
     }
 }
 

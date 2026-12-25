@@ -10,10 +10,10 @@
 //!
 //! A referenced buffer is never written: the reader increments `refs` then re-reads `seq`, the
 //! producer stores `FILLING` into `seq` then reads `refs`, both `SeqCst`, so one sees the other
-//! (Dekker) and backs off. `N >= C + 2` leaves a free buffer. A claim is a CAS on `writing`,
+//! (Dekker) and backs off. `N >= C + 2` leaves a free buffer. One [`Claimed`] exists at a time,
 //! so two sources feeding one pool never overlap between claim and commit.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 
 use azos_rings::{Log, Next};
 
@@ -23,20 +23,21 @@ use crate::sink::{FrameInfo, FrameSink};
 #[cfg(feature = "race-hook")]
 pub mod race {
     use core::sync::atomic::{AtomicUsize, Ordering};
-    pub static BEFORE_REF: AtomicUsize = AtomicUsize::new(0);
-    pub static AFTER_REF: AtomicUsize = AtomicUsize::new(0);
-    pub static BEFORE_FILL: AtomicUsize = AtomicUsize::new(0);
+    pub struct Point(AtomicUsize);
+    pub static BEFORE_REF: Point = Point(AtomicUsize::new(0));
+    pub static AFTER_REF: Point = Point(AtomicUsize::new(0));
+    pub static BEFORE_FILL: Point = Point(AtomicUsize::new(0));
 
-    pub(crate) fn at(point: &AtomicUsize, pool: usize) {
-        let f = point.load(Ordering::Acquire);
+    pub(crate) fn at(point: &Point, pool: usize) {
+        let f = point.0.load(Ordering::Acquire);
         if f != 0 {
-            // SAFETY: only a `fn(usize)` is ever stored here (`set`).
+            // SAFETY: the field is private to this module, and only `set` writes it: a `fn(usize)` or 0.
             unsafe { core::mem::transmute::<usize, fn(usize)>(f)(pool) }
         }
     }
 
-    pub fn set(point: &AtomicUsize, f: Option<fn(usize)>) {
-        point.store(f.map_or(0, |f| f as usize), Ordering::Release);
+    pub fn set(point: &Point, f: Option<fn(usize)>) {
+        point.0.store(f.map_or(0, |f| f as usize), Ordering::Release);
     }
 }
 
@@ -60,9 +61,6 @@ pub struct FrameId {
 /// `seq` of a buffer that has never held a frame (or whose write was aborted).
 const EMPTY: u64 = 0;
 const FILLING: u64 = u64::MAX;
-const NO_SLOT: usize = usize::MAX;
-/// `writing` while a claim is choosing its buffer.
-const PICKING: usize = usize::MAX - 1;
 
 struct FSlot {
     seq: AtomicU64,
@@ -71,15 +69,29 @@ struct FSlot {
     stamp: AtomicU64,
     /// What the bytes are ([`FrameInfo::pack`]); zero is a JPEG of unknown size.
     info: AtomicU64,
-    base: AtomicUsize,
+    /// `SZ` bytes the pool owns, once `active` counts this slot.
+    base: AtomicPtr<u8>,
+}
+
+impl FSlot {
+    const fn new() -> Self {
+        FSlot {
+            seq: AtomicU64::new(EMPTY),
+            refs: AtomicUsize::new(0),
+            len: AtomicUsize::new(0),
+            stamp: AtomicU64::new(0),
+            info: AtomicU64::new(0),
+            base: AtomicPtr::new(core::ptr::null_mut()),
+        }
+    }
 }
 
 pub struct FramePool<const N: usize, const SZ: usize, const C: usize> {
     slots: [FSlot; N],
     ids: Log<FrameId, N>,
     active: AtomicUsize,
-    /// The claimed buffer; `PICKING` while a claim chooses, `NO_SLOT` while none holds the pool.
-    writing: AtomicUsize,
+    /// A [`Claimed`] is out, or `claim` or `install` is running.
+    claimed: AtomicBool,
     cursors: [AtomicU64; C],
     attached: AtomicUsize,
     owed: AtomicUsize,
@@ -88,10 +100,6 @@ pub struct FramePool<const N: usize, const SZ: usize, const C: usize> {
     refused: AtomicU64,
     overwritten: AtomicU64,
 }
-
-// SAFETY: only the single producer writes a buffer, between claim and commit or abort and
-// while it is unreferenced (module doc); readers read only what they referenced after commit.
-unsafe impl<const N: usize, const SZ: usize, const C: usize> Sync for FramePool<N, SZ, C> {}
 
 /// A reference on a committed frame, ended on drop; read-only by construction.
 pub struct FrameRef<'a, const N: usize, const SZ: usize, const C: usize> {
@@ -105,10 +113,10 @@ impl<const N: usize, const SZ: usize, const C: usize> FrameRef<'_, N, SZ, C> {
     pub fn bytes(&self) -> &[u8] {
         let s = &self.pool.slots[self.idx];
         let len = s.len.load(Ordering::Acquire).min(SZ);
-        let base = s.base.load(Ordering::Relaxed) as *mut u8;
+        let base = s.base.load(Ordering::Relaxed);
         // SAFETY: the buffer is referenced and holds committed frame
         // `self.seq`, which the producer never writes; `base` is `SZ` lent bytes.
-        unsafe { core::slice::from_raw_parts(base as *const u8, len) }
+        unsafe { core::slice::from_raw_parts(base, len) }
     }
     pub fn stamp(&self) -> u64 {
         self.pool.slots[self.idx].stamp.load(Ordering::Acquire)
@@ -131,24 +139,77 @@ impl<const N: usize, const SZ: usize, const C: usize> Drop for FrameRef<'_, N, S
     }
 }
 
+/// The buffer a producer is writing. A commit consumes it; dropped, it goes back unpublished
+/// and the frame it held before is gone.
+#[must_use = "dropping it gives the buffer back unpublished"]
+pub struct Claimed<'a, const N: usize, const SZ: usize, const C: usize> {
+    pool: &'a FramePool<N, SZ, C>,
+    idx: usize,
+}
+
+impl<const N: usize, const SZ: usize, const C: usize> Claimed<'_, N, SZ, C> {
+    pub fn bytes(&mut self) -> &mut [u8] {
+        let base = self.pool.slots[self.idx].base.load(Ordering::Relaxed);
+        // SAFETY: `base` is `SZ` lent bytes. `claim` saw no reference after marking the buffer
+        // FILLING, so no `FrameRef` points here, and no second `Claimed` exists until this one
+        // is gone. The slice borrows `self`, so it ends before the commit.
+        unsafe { core::slice::from_raw_parts_mut(base, SZ) }
+    }
+
+    /// Publish the buffer as a JPEG of `len` bytes (clamped to `SZ`) taken at `stamp`.
+    pub fn commit(self, len: usize, stamp: u64) -> u64 {
+        self.commit_info(len, stamp, FrameInfo::JPEG)
+    }
+
+    /// [`commit`](Self::commit) with `info` saying what the bytes are.
+    pub fn commit_info(self, len: usize, stamp: u64, info: FrameInfo) -> u64 {
+        let pool = self.pool;
+        let s = &pool.slots[self.idx];
+        s.len.store(len.min(SZ), Ordering::Relaxed);
+        s.stamp.store(stamp, Ordering::Relaxed);
+        s.info.store(info.pack(), Ordering::Relaxed);
+        // `claimed` makes this the only writer.
+        let mut w = pool.ids.writer().expect("one producer at a time");
+        let q = w.head() + 1;
+        s.seq.store(q, Ordering::SeqCst);
+        w.publish(FrameId { slot: self.idx as u32, seq: q });
+        drop(w);
+        pool.produced.fetch_add(1, Ordering::Relaxed);
+        // Published: the drop would mark it empty.
+        core::mem::forget(self);
+        // Last, with Release: the next producer's claim sees the log as this commit left it.
+        pool.claimed.store(false, Ordering::Release);
+        q
+    }
+}
+
+impl<const N: usize, const SZ: usize, const C: usize> AsMut<[u8]> for Claimed<'_, N, SZ, C> {
+    fn as_mut(&mut self) -> &mut [u8] {
+        self.bytes()
+    }
+}
+
+impl<const N: usize, const SZ: usize, const C: usize> Drop for Claimed<'_, N, SZ, C> {
+    fn drop(&mut self) {
+        self.pool.slots[self.idx].seq.store(EMPTY, Ordering::SeqCst);
+        self.pool.claimed.store(false, Ordering::Release);
+    }
+}
+
 impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
-    const _SLOTS: () = assert!(N >= C + 2, "FramePool: N must be >= C + 2 (one reference per reader, the newest, the one being written)");
-    const _READERS: () = assert!(C >= 1 && C <= usize::BITS as usize, "FramePool: 1..=usize::BITS readers");
-    const _SZ: () = assert!(SZ > 0, "FramePool: SZ must be > 0");
+    /// Fewest buffers it works with: one reference per reader, the newest, the one being written.
+    pub const LEAST: usize = C + 2;
 
     pub const fn new(policy: Policy) -> Self {
-        let _: () = Self::_SLOTS;
-        let _: () = Self::_READERS;
-        let _: () = Self::_SZ;
-        // SAFETY: every field of `FSlot` and `AtomicU64` is valid all-zero (EMPTY, no buffer).
-        let slots: [FSlot; N] = unsafe { core::mem::zeroed() };
-        let cursors: [AtomicU64; C] = unsafe { core::mem::zeroed() };
+        const { assert!(N >= Self::LEAST, "FramePool: N must be >= C + 2 (one reference per reader, the newest, the one being written)") };
+        const { assert!(C >= 1 && C <= usize::BITS as usize, "FramePool: 1..=usize::BITS readers") };
+        const { assert!(SZ > 0, "FramePool: SZ must be > 0") };
         FramePool {
-            slots,
+            slots: [const { FSlot::new() }; N],
             ids: Log::new(FrameId { slot: 0, seq: 0 }),
             active: AtomicUsize::new(0),
-            writing: AtomicUsize::new(NO_SLOT),
-            cursors,
+            claimed: AtomicBool::new(false),
+            cursors: [const { AtomicU64::new(0) }; C],
             attached: AtomicUsize::new(0),
             owed: AtomicUsize::new(0),
             policy,
@@ -158,17 +219,26 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
         }
     }
 
-    /// Lend `SZ` bytes at each address, for good; once, with at least `C + 2` ([`NoRoom`]).
-    pub fn install(&self, buffers: &[usize]) -> Result<usize, NoRoom> {
-        if buffers.len() < C + 2 || self.active.load(Ordering::Acquire) != 0 {
+    /// Lend buffers for good; once, with at least [`LEAST`](Self::LEAST). A pool that has its
+    /// buffers takes none from the iterator.
+    pub fn install(&self, buffers: impl Iterator<Item = &'static mut [u8; SZ]>) -> Result<usize, NoRoom> {
+        // Two owners lending at once would mix their buffers.
+        if self.claimed.swap(true, Ordering::Acquire) {
             return Err(NoRoom);
         }
-        let n = buffers.len().min(N);
-        for (s, b) in self.slots.iter().zip(&buffers[..n]) {
-            s.base.store(*b, Ordering::Relaxed);
+        let mut n = 0;
+        if !self.ready() {
+            for (s, b) in self.slots.iter().zip(buffers) {
+                s.base.store(b.as_mut_ptr(), Ordering::Relaxed);
+                n += 1;
+            }
         }
-        self.active.store(n, Ordering::Release);
-        Ok(n)
+        let enough = n >= Self::LEAST;
+        if enough {
+            self.active.store(n, Ordering::Release);
+        }
+        self.claimed.store(false, Ordering::Release);
+        if enough { Ok(n) } else { Err(NoRoom) }
     }
 
     pub fn ready(&self) -> bool {
@@ -282,26 +352,21 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
     }
 
     /// `None`: no buffers, Backpressure, every bounded attempt lost a race, or another producer
-    /// holds a claim. The buffer is the caller's until commit or abort.
-    #[allow(clippy::mut_from_ref, reason = "the claim is exclusive until commit or abort")]
-    pub fn claim(&self) -> Option<&mut [u8]> {
+    /// holds a claim.
+    pub fn claim(&self) -> Option<Claimed<'_, N, SZ, C>> {
         let active = self.active.load(Ordering::Acquire);
-        if active == 0 {
-            return None;
-        }
-        // The claim window, taken for good only once a buffer is chosen.
-        if self.writing.compare_exchange(NO_SLOT, PICKING, Ordering::Acquire, Ordering::Relaxed).is_err() {
+        if active == 0 || self.claimed.swap(true, Ordering::Acquire) {
             return None;
         }
         let (head, newest) = self.ids.latest();
-        let latest = if head == 0 { NO_SLOT } else { newest.slot as usize };
+        let latest = (head != 0).then_some(newest.slot as usize);
         // A retry means a reader referenced the chosen buffer or moved its reference mid-scan;
         // readers reference only frames past their cursor and nothing commits now, so it ends.
         for _ in 0..4 * active {
             // The oldest free buffer: EMPTY sorts first.
             let mut pick: Option<(usize, u64)> = None;
             for (i, s) in self.slots[..active].iter().enumerate() {
-                if i == latest || s.refs.load(Ordering::SeqCst) != 0 {
+                if Some(i) == latest || s.refs.load(Ordering::SeqCst) != 0 {
                     continue;
                 }
                 let q = s.seq.load(Ordering::Relaxed);
@@ -316,9 +381,7 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
             let owed = attached & self.owed.load(Ordering::Acquire);
             let owed_pending = old != EMPTY && self.min_cursor(owed).is_some_and(|m| old > m);
             if owed_pending && self.policy == Policy::Backpressure {
-                self.refused.fetch_add(1, Ordering::Relaxed);
-                self.writing.store(NO_SLOT, Ordering::Release);
-                return None;
+                break;
             }
             let s = &self.slots[idx];
             #[cfg(feature = "race-hook")]
@@ -333,50 +396,11 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
             if pending {
                 self.overwritten.fetch_add(1, Ordering::Relaxed);
             }
-            self.writing.store(idx, Ordering::Relaxed);
-            // SAFETY: `seq` is FILLING and no reader holds a reference (the handshake above), so no
-            // `FrameRef` points here until `commit`; `writing` keeps other producers out;
-            // `base` is `SZ` lent bytes.
-            return Some(unsafe { core::slice::from_raw_parts_mut(s.base.load(Ordering::Relaxed) as *mut u8, SZ) });
+            return Some(Claimed { pool: self, idx });
         }
         self.refused.fetch_add(1, Ordering::Relaxed);
-        self.writing.store(NO_SLOT, Ordering::Release);
+        self.claimed.store(false, Ordering::Release);
         None
-    }
-
-    /// Publish the claimed buffer as a JPEG of `len` bytes (clamped to `SZ`) taken at `stamp`.
-    pub fn commit(&self, len: usize, stamp: u64) -> u64 {
-        self.commit_info(len, stamp, FrameInfo::JPEG)
-    }
-
-    /// [`commit`](Self::commit) with `info` saying what the bytes are.
-    pub fn commit_info(&self, len: usize, stamp: u64, info: FrameInfo) -> u64 {
-        let idx = self.writing.load(Ordering::Relaxed);
-        assert!(idx < N, "commit without claim");
-        let s = &self.slots[idx];
-        s.len.store(len.min(SZ), Ordering::Relaxed);
-        s.stamp.store(stamp, Ordering::Relaxed);
-        s.info.store(info.pack(), Ordering::Relaxed);
-        // The claim window makes this the only writer.
-        let mut w = self.ids.writer().expect("one producer at a time");
-        let q = w.head() + 1;
-        s.seq.store(q, Ordering::SeqCst);
-        w.publish(FrameId { slot: idx as u32, seq: q });
-        drop(w);
-        self.produced.fetch_add(1, Ordering::Relaxed);
-        // The window closes last, with Release: the next producer's claim
-        // sees the log as this commit left it.
-        self.writing.store(NO_SLOT, Ordering::Release);
-        q
-    }
-
-    /// Give the claimed buffer back unpublished; its previous frame is gone.
-    pub fn abort(&self) {
-        let idx = self.writing.load(Ordering::Relaxed);
-        if idx < N {
-            self.slots[idx].seq.store(EMPTY, Ordering::SeqCst);
-            self.writing.store(NO_SLOT, Ordering::Release);
-        }
     }
 
     pub fn produced(&self) -> u64 {
@@ -395,25 +419,21 @@ impl<const N: usize, const SZ: usize, const C: usize> FramePool<N, SZ, C> {
     pub fn references(&self) -> usize {
         self.slots.iter().map(|s| s.refs.load(Ordering::Acquire)).sum()
     }
-    pub const fn capacity() -> usize {
-        N
-    }
     pub const fn slot_size() -> usize {
         SZ
     }
 }
 
 impl<const N: usize, const SZ: usize, const C: usize> FrameSink for FramePool<N, SZ, C> {
+    type Claimed<'a> = Claimed<'a, N, SZ, C>;
+
     fn wanted(&self) -> bool {
         self.any_attached()
     }
-    fn claim(&self) -> Option<&mut [u8]> {
+    fn claim(&self) -> Option<Claimed<'_, N, SZ, C>> {
         FramePool::claim(self)
     }
-    fn commit(&self, len: usize, stamp: u64, info: FrameInfo) {
-        self.commit_info(len, stamp, info);
-    }
-    fn abort(&self) {
-        FramePool::abort(self);
+    fn commit(slot: Claimed<'_, N, SZ, C>, len: usize, stamp: u64, info: FrameInfo) {
+        slot.commit_info(len, stamp, info);
     }
 }

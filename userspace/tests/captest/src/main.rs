@@ -760,7 +760,7 @@ pub extern "C" fn _start() -> ! {
         // Handle 0 names no kind. `SYS_INVOKE` refuses it as a malformed call
         // (`Invalid`, same as `send_typed(0)` in abitest), not as a stale slot.
         expect_errno(b"file_read_typed(0) [forged cap]",
-                     sys::invoke(0, sys::invoke_abi::NODE_READ, [scratch.as_mut_ptr() as u64, scratch.len() as u64, 0, 0]).0, E_INVAL);
+                     sys::invoke_writes::<{ sys::invoke_abi::NODE_READ }>(0, &mut scratch, 0, 0).0, E_INVAL);
     }
 
     // `/fat` is shared with other gate rows, so the checks here do not
@@ -798,7 +798,7 @@ pub extern "C" fn _start() -> ! {
         } else {
             report(b"file_open_typed(HELLO.TXT) for fsync", false, f);
         }
-        expect_errno(b"fsync_typed(0) [forged cap]", sys::invoke(0, sys::invoke_abi::NODE_FSYNC, [0; 4]).0, -(sys::Status::Invalid as isize));
+        expect_errno(b"fsync_typed(0) [forged cap]", sys::invoke_values::<{ sys::invoke_abi::NODE_FSYNC }>(0, [0; 4]).0, -(sys::Status::Invalid as isize));
 
         // The calls below need a WRITE tree over the path. QEMU grants
         // autorun `/fat` and its scratch on tmpfs. Anything else is

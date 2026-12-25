@@ -363,6 +363,6 @@ fn localhost_carries_thread_label() {
     assert_eq!(super::sys_connect_typed(client, ADDR, ADDR_LEN, u64::MAX), 0);
     azos_sched::set_current_task_tid(READER);
     let mut data = *b"ring";
-    assert_eq!((KERNEL_IORING_OPS.net_send)(WRITER, client, data.as_mut_slice().into()), Ok(4));
+    assert_eq!((KERNEL_IORING_OPS.net_send)(WRITER, client, data.as_mut_slice().into(), label::effective(WRITER)), Ok(4));
     assert_eq!(read(), LABEL_AGENT, "a ring entry sent its owner's data without the label");
 }

@@ -330,7 +330,7 @@ barrier_record_row() { # barrier_record_row <label> <all|never|canary>
     cp "$A64_IMG" "$kimg"
     row_disk $AZOS_OUT/build/disk-aarch64-drv.img "$img" || { bad; echo "      the drivers volume did not build"; rm -f "$kimg"; return; }
     par_ready
-    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
         -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -423,7 +423,7 @@ rng3_row() { # rng3_row rv|a64 <label> <extra kernel features or ""> fed|silent|
     logged make "$table" || why="${why:-$table was not made again for the gate configuration}"
     if [ -n "$why" ]; then bad; echo "      $why"; rm -f "${kimg:?}" "${disk:?}" "${cfg:?}"; return; fi
     par_ready
-    while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     case "$isa" in
         rv)  "$QEMU_RV" -machine "$rv_machine" -nographic -bios default -cpu "$QEMU_RV_ZKR_CPU" -smp "$smp" -kernel "$kimg" \
                  ${append:+-append "$append"} -global virtio-mmio.force-legacy=false \
@@ -505,7 +505,7 @@ rtc3_row() { # rtc3_row rv|a64 <label> fed|absent
         bad; echo "      RTCDRV.ELF could not be taken off the row's disk"; rm -f "${kimg:?}" "${disk:?}" "${cfg:?}"; return
     fi
     par_ready
-    while [ "$(par_qemu_count)" -ge "$CI_QEMU_MAX" ]; do sleep 2; done
+    qemu_wait
     case "$isa" in
         rv)  "$QEMU_RV" -machine virt -nographic -bios default -smp 2 -kernel "$kimg" \
                  -global virtio-mmio.force-legacy=false \
@@ -692,7 +692,7 @@ drvplace_row() { # drvplace_row <label> <isa: rv|arm> <features> <kind>
 
 # gate-slot: drvaz_row 10
 gate_rows_drvaz_row() {
-drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
+drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|wx|rollback>
     local label="$1" kind="$2"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -701,13 +701,14 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
     local cfg="$sub/build/drvaz.config"
     cp "${KCONFIG_CONFIG:-$PRIMARY_CONFIG}" "$cfg"
     printf 'CONFIG_AZ_MODULES=y\nCONFIG_RV_ZICFILP_NEVER=y\nCONFIG_BOARD_IO=y\nCONFIG_DRV_INA219_PLACEMENT_MODULE=y\n' >>"$cfg"
-    local append=""
-    [ "$kind" = retext ] && { printf 'CONFIG_CANARY_RUNTIME=y\n' >>"$cfg"; append="canary=lx-postreloc-tamper"; }
+    local append="" feats="qemu,ring3-drv-smoke,az-modules"
+    [ "$kind" = wx ] && feats="$feats,module-wx-canary"
+    [ "$kind" = retext ] && { printf 'CONFIG_CANARY_RUNTIME=y\n' >>"$cfg"; append="canary=module-text-tamper"; }
     [ "$kind" = rollback ] && printf 'CONFIG_BOOT_SLOTS=y\n' >>"$cfg"
     if ! (KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1 \
           && grep -qs '^CONFIG_DRV_INA219_PLACEMENT_MODULE=y' "$cfg" \
           && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" logged make "$sub/build/disk-drv.img" "$sub/build/image_hashes.rs" \
-          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" logged "$CARGO" build --release --select "qemu,ring3-drv-smoke,az-modules"); then
+          && AZOS_OUT="$sub" KCONFIG_CONFIG="$cfg" logged "$CARGO" build --release --select "$feats"); then
         bad; echo "      the module placement did not build (config, disk, image table or kernel)"; return
     fi
     cp "$sub/build/disk-drv.img" "$img"
@@ -742,9 +743,18 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
         done
         rm -f "${log:?}.first"
     fi
+    local why=""
+    if [ "$kind" = retext ]; then
+        drvaz_boot "$kernel" "$img" "$log.skip" "$append,module-text-skip" '\[AZ\] module text mapped RX|TERMINATED the server'
+        grep -aqF "[AZ] module text mapped RX" "$log.skip" || why="with the compare skipped the changed text was not mapped (log $log.skip)"
+        drvaz_boot "$kernel" "$img" "$log.first" "$append,module-text-commit-first"
+        grep -aqF "module map_x TERMINATED the server" "$log.first" \
+            && ! grep -aqF "module text frozen read-only, not executable" "$log.first" \
+            || why="with the text executable first the frozen line was still said, or the host went on (log $log.first)"
+        [ -n "$why" ] || rm -f "${log:?}.skip" "${log:?}.first"
+    fi
     drvaz_boot "$kernel" "$img" "$log" "$append"
     rm -f "$img"
-    local why=""
     grep -aqiE "panic|\[FATAL\]" "$log" && why="kernel panic or fatal exception"
     case "$kind" in
         load)
@@ -758,8 +768,13 @@ drvaz_row() { # drvaz_row <label> <kind: load|tamper|topokey|retext|rollback>
             grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with a tampered module"
             ;;
         retext)
+            grep -aqF "module text frozen read-only, not executable" "$log" || why="the text was not frozen before its digest was taken"
             grep -aqF "module map_x TERMINATED the server" "$log" || why="MAP_X did not end the host over text that is not the bound one"
             grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with text that is not the bound one"
+            ;;
+        wx)
+            grep -aqF "module map_x W^X VIOLATED" "$log" || why="the read-back did not refuse writable text"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with writable text"
             ;;
         rollback)
             grep -aqE "\[AZ\] module verify REFUSED.*Rollback\(1, 2\)" "$log" || why="the kernel did not refuse the module below its floor"
@@ -1068,7 +1083,7 @@ kstack_overflow_row() { # kstack_overflow_row <label> <rv|arm> <ERE of the repor
              cp "$A64_IMG" "$img" ;;
     esac
     par_ready
-    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     case "$isa" in
         rv)  "$QEMU_RV" -machine virt -nographic -bios default -kernel "$img" -smp 2 -global virtio-mmio.force-legacy=false -device virtio-rng-device >"$log" 2>&1 & ;;
         arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max -smp 2 -nographic -kernel "$img" >"$log" 2>&1 & ;;
@@ -1144,11 +1159,14 @@ host_job mutant_row "io_ring: debt behind the head runs all canary" ring-debt-be
 host_job mutant_row "io_ring: debt compared unwrapped canary" ring-debt-compared-unwrapped
 host_job mutant_row "io_ring: far tail unbounded canary" ring-far-tail-unbounded
 host_job mutant_row "io_ring: full queue owed canary" ring-full-queue-owed
-host_job mutant_row "io_ring: paid debt lent canary" ring-paid-debt-lent
+host_job mutant_row "io_ring: paid debt lent canary" ring-worker-keeps-lends
+host_job mutant_row "io_ring: lend made at the end ended canary" ring-late-lend-ended
+host_job mutant_row "io_ring: lend made in the pass ended canary" ring-pass-ends-late-lend
+host_job mutant_row "io_ring: lent worker left asleep canary" ring-lent-worker-asleep
+host_job mutant_row "io_ring: paid debt ended by its release canary" ring-lend-ended-by-release
 host_job mutant_row "io_ring: list over a registered buffer canary" ring-list-over-buffer
 host_job mutant_row "io_ring: poller sleeps over a child wait canary" ring-child-poller-sleeps
 host_job mutant_row "io_ring: child end unlent canary" ring-child-unlent
-host_job mutant_row "io_ring: child lend kept canary" ring-child-lend-kept
 host_job mutant_row "io_ring: child waiter uncounted canary" ring-child-uncounted
 host_job mutant_row "io_ring: child waiter count leaks canary" ring-child-count-leaks
 host_job mutant_row "io_ring: list takes a null handle canary" ring-list-takes-null
@@ -1157,6 +1175,9 @@ host_job mutant_row "io_ring: library queues the word canary" ring-lib-word-for-
 host_job opt_host_row "io_ring: poller and buffers on" ipc-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y io_ring::
 host_job opt_canary_row "io_ring: retired poller leaves entry canary" ipc-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y \
     ioring-retire-leaves-entry-canary retired_poller_leaves_nothing
+# The same tests with the ring's own assertions compiled in: a release build has none.
+host_job opt_host_row "io_ring: debug assertions on" ipc-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y io_ring:: \
+    --config=profile.release.debug-assertions=true
 host_job host_canary_row "io_ring: options ignored canary" ipc-tests ioring-options-ignored-canary opcodes_off_are_unknown
 # A ring of the size it was asked for: twice the completions, room kept for what is parked, every page charged and mapped.
 host_job mutant_row "io_ring: CQ no larger than SQ canary" ring-cq-as-sq
@@ -1376,6 +1397,9 @@ host_job host_feature_row "driver swap: rekey meta charge (on)" ipc-tests driver
 host_job host_feature_row "driver swap: resident page bill" ipc-tests driver-swap swap_pages_billed_once
 host_job host_feature_row "driver swap: reserve refusal" ipc-tests driver-swap rekey_reserve_refuses_cleanly
 host_job host_feature_row "driver swap: metadata settlement" ipc-tests driver-swap rekey_settles_meta
+# The Domain a successor leaves by its join ends as an exit ends it, told once, after the rows moved.
+host_job host_feature_row "driver swap: left Domain told" ipc-tests driver-swap adoption_tells_left_domain
+host_job mutant_row "driver swap: left Domain untold canary" adoption-ends-untold
 host_job host_feature_row "driver swap: unused metadata" ipc-tests driver-swap rekey_returns_unused_meta
 host_job host_feature_row "driver swap: late metadata refusal" ipc-tests driver-swap late_rekey_refusal_preserves_objects
 host_job host_feature_row "driver swap: bounded top-ups" ipc-tests driver-swap rekey_topups_are_bounded
@@ -1643,6 +1667,26 @@ gate_rows_ktest_heap_leaks_off_canary_rv() {
     par "ktest heap leaks off canary (arm)" ktest_row_leaksoff "ktest heap leaks off canary (arm)" arm "" "kheap_leaks_reports_a_block_nobody_freed"
 } # gate rows
 
+# gate-slot: ktest_row_coreoff 170
+gate_rows_ktest_ring_poller() {
+    # IORING_SQPOLL is off by default. A drive ordered on a polled ring for an agent's request is refused by the kernel's own
+    # effect gate, with a record that names the agent, and the stop behind it lands (kernel/src/smokes/ring_call_label.rs).
+    # The canary's poller judges the drive as the owner's own. The pattern wants an `ok` that is not a skip.
+    KTEST_RING_POLLER_RE='^ok [0-9]+ - ioring_drive_keeps_agent_label$'
+    ktest_row_ring_poller() { KCFG_TAG=ring-poller KCFG_LINE="CONFIG_IORING_SQPOLL=y" KCFG_GREP="CONFIG_IORING_SQPOLL=y" ktest_row_cfgline "$@"; }
+    par "ktest ring poller (rv)" ktest_row_ring_poller "ktest ring poller (rv)" rv "" "" "" "$KTEST_RING_POLLER_RE"
+    par "ktest ring poller (arm)" ktest_row_ring_poller "ktest ring poller (arm)" arm "" "" "" "$KTEST_RING_POLLER_RE"
+    par "ktest ring call unlabelled canary (rv)" ktest_row_ring_poller "ktest ring call unlabelled canary (rv)" rv ",ring-call-unlabelled-canary" "ioring_drive_keeps_agent_label"
+    par "ktest ring call unlabelled canary (arm)" ktest_row_ring_poller "ktest ring call unlabelled canary (arm)" arm ",ring-call-unlabelled-canary" "ioring_drive_keeps_agent_label"
+} # gate rows
+
+# gate-slot: x86_ktest_row_guardoff 180
+gate_rows_x86_ktest_ring_poller() {
+    x86_ktest_row_ring_poller() { KCFG_TAG=ring-poller KCFG_LINE="CONFIG_IORING_SQPOLL=y" x86_ktest_row_cfgline "$@"; }
+    par "ktest ring poller (x86)" x86_ktest_row_ring_poller "ktest ring poller (x86)" "" "" "" "" '^ok [0-9]+ - ioring_drive_keeps_agent_label$'
+    par "ktest ring call unlabelled canary (x86)" x86_ktest_row_ring_poller "ktest ring call unlabelled canary (x86)" ",ring-call-unlabelled-canary" "ioring_drive_keeps_agent_label"
+} # gate rows
+
 # gate-slot: ktest_ipc_timing_icount_rv 20
 gate_rows_ktest_resume_row() {
     ktest_resume_row() { # <label> <isa>: the generic cell, whose fast path leaves resume points
@@ -1725,7 +1769,7 @@ gate_rows_x86_rng3_row() {
         logged make $(x86_cell "$feats") "$table" || why="${why:-$table was not made again for the gate configuration}"
         if [ -n "$why" ]; then bad; echo "      $why"; rm -f "${kimg:?}" "${disk:?}" "${src:?}" "${cfg:?}"; return; fi
         par_ready
-        while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         qemu-system-x86_64 "${machine[@]}" -cpu max -m 256M -nographic -no-reboot -smp "$smp" \
             -drive "file=$disk,if=none,format=raw,id=d0" -kernel "$kimg" ${append:+-append "$append"} >"$log" 2>&1 &
         local pid=$! i=0
@@ -2518,6 +2562,7 @@ gate_rows_drivers_buzzer_placed_in_kernel() {
     par_row drvaz_row "drivers: tampered INA219.AZ refused" tamper
     par_row drvaz_row "drivers: topology-signed .az refused" topokey
     par_row drvaz_row "drivers: .az text changed refused" retext
+    par_row drvaz_row "drivers: .az writable text refused" wx
     par_row drvaz_row "drivers: .az below its floor refused" rollback
     # The same INA219.AZ loaded into ring 0 (`drvkaz_row`).
     par_row drvkaz_row "drivers: INA219.AZ in ring 0" load
@@ -2646,7 +2691,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 130 ok, 0 failed" 300 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 161 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2686,7 +2731,7 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
         -drive file="$disk_copy",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
     local pid=$! i=0
-    while [ "$i" -lt 300 ]; do
+    while [ "$i" -lt 420 ]; do
         grep -aq "NTEST\] done: " "$log" 2>/dev/null && break
         grep -aqE "AARCH64-TRAP\] unhandled|KERNEL PANIC" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
@@ -2716,14 +2761,14 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     fi
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 130 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 130 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 161 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 161 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 130 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 161 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 130 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 161 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 130 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 161 + \
     "" "sched: rt threads fill every cpu at the first call"
 } # gate rows
 
@@ -2731,13 +2776,13 @@ par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 130 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 161 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"
     x86_disk_prep "$AZOS_OUT/build/disk-x86_64-ntest.img" "$kimg" "$disk" "" || return
     par_ready
-    x86_qemu "$kimg" "$log" 300 'NTEST\] done: |KERNEL PANIC' -smp 4 \
+    x86_qemu "$kimg" "$log" 420 'NTEST\] done: |KERNEL PANIC' -smp 4 \
         -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
         || { rm -f "${kimg:?}" "$kimg.features" "${disk:?}"; return; }
     rm -f "${kimg:?}" "$kimg.features" "${disk:?}"

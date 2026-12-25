@@ -4,6 +4,7 @@
 // The CPU ceiling of a Domain. Four hogs of one Domain under a ceiling of a quarter get a quarter beside a hog of another.
 // And a task held back while it owns a lock runs when a task of another Domain comes to wait for it, at the same priority.
 // Canary `domain-cap-off`: the ceiling is not applied. Canary `domain-cap-holds-owner`: the owner waits for the budget.
+// Canary `kmutex-late-wake`: the owner is held back again as its unlock ends the boost, before it has woken the waiter.
 
 use azos_ktest::skip;
 use azos_sched::domain;
@@ -212,6 +213,90 @@ azos_ktest::ktest_late! {
         // The budget returns some 900 ms after the owner used it up.
         if us > 400_000 {
             return Err("a lock owner waited for its Domain's budget with a waiter of another Domain behind it");
+        }
+        Ok(())
+    }
+}
+
+const REPLY_EP: &[u8] = b"dc.reply";
+static SERVING: AtomicBool = AtomicBool::new(false);
+static SERVER_OUT: AtomicBool = AtomicBool::new(false);
+static ANSWERED_AFTER: AtomicU64 = AtomicU64::new(0);
+
+fn ipc(num: u64, a: [u64; 3]) -> i64 {
+    let regs = azos_sched::UserRegs::default();
+    let mut out = azos_syscall::SyscallOut::new();
+    azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], 0, 0, 0, 0, 0, &regs, &mut out)
+}
+
+/// Polls for a call until its Domain's budget is gone, so only the caller's boost runs it then, and answers at once.
+fn reply_server(_: usize) {
+    use azos_caps::cap::CapPerms;
+    let served = azos_sched::current_task_slot()
+        .filter(|&(_, me)| azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, REPLY_EP).is_some());
+    if let Some((idx, me)) = served {
+        SERVING.store(true, Ordering::Release);
+        let until = azos_time::now() + azos_time::freq() * 5;
+        while azos_time::now() < until {
+            if let Some(req) = azos_ipc::fastcall::accept(idx, me) {
+                let _ = ipc(azos_abi::syscall_nr::SYS_IPC_REPLY, [req.0, 0, 1]);
+                break;
+            }
+        }
+    }
+    SERVER_OUT.store(true, Ordering::Release);
+}
+
+fn reply_client(_: usize) {
+    let me = azos_sched::current_task_tid();
+    let Some(cap) = azos_ipc::endpoint::endpoint_named_cap(me, azos_caps::cap::CapPerms::WRITE, REPLY_EP) else {
+        ANSWERED_AFTER.store(u64::MAX, Ordering::Release);
+        return;
+    };
+    let from = azos_time::now();
+    let _ = ipc(azos_abi::syscall_nr::SYS_IPC_CALL, [azos_syscall::caps::seal_handle(me, cap.raw()), 0, 0x11]);
+    ANSWERED_AFTER.store(azos_time::now().wrapping_sub(from).max(1), Ordering::Release);
+}
+
+fn answer_over(held: domain::Key, free: domain::Key) -> Result<u64, &'static str> {
+    let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+    if !start("dc-rsrv", reply_server, 0, held, cpu) {
+        return Err("no task slot");
+    }
+    let r = crate::ktest::wait("the server never claimed its endpoint", || SERVING.load(Ordering::Acquire)).and_then(|()| {
+        let _ = crate::ktest::until_for(100, || false);
+        if !start("dc-rcli", reply_client, 0, free, 0) {
+            return Err("no task slot");
+        }
+        crate::ktest::wait("the caller was never answered", || ANSWERED_AFTER.load(Ordering::Acquire) != 0)
+    });
+    let out = crate::ktest::wait("the server never ended", || SERVER_OUT.load(Ordering::Acquire));
+    r.and(out)?;
+    match ANSWERED_AFTER.load(Ordering::Acquire) {
+        u64::MAX => Err("the caller found no endpoint"),
+        t => Ok(t),
+    }
+}
+
+azos_ktest::ktest_late! {
+    // The answer ends the caller's boost; the wake comes before the server can lose the CPU. Canary
+    // `ipc-reply-late-wake-canary` (a kernel of its own): the server yields between the two and the caller waits for the budget.
+    fn held_back_server_wakes_its_caller() {
+        if !azos_limits::SCHED_DOMAIN_SHARE {
+            return skip!("no CPU shares by Domain");
+        }
+        if azos_percpu::nr_cpu_ids() < 2 {
+            return skip!("needs two CPUs");
+        }
+        for f in [&SERVING, &SERVER_OUT] {
+            f.store(false, Ordering::Release);
+        }
+        ANSWERED_AFTER.store(0, Ordering::Release);
+        let took = with_domains(MAX_US, PERIOD_US, answer_over)?;
+        let us = took * 1_000_000 / azos_time::freq().max(1);
+        azos_records::kprintln!("# held_back_server_wakes_its_caller: the answer came after {} us", us);
+        if us > 400_000 {
+            return Err("an answered caller waited for its server's Domain budget");
         }
         Ok(())
     }

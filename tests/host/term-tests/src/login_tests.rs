@@ -4,11 +4,14 @@
 //! After the key, typed bytes reach the prompt alone. The passphrase is never shown, and leaves only as a credential.
 
 use crate::input::Input;
+use crate::input_tests::event_ring;
 use crate::secure::{Echo, Prompt, Stage, Step};
 use crate::service::{Console, Gate, Mode, Service};
 use azos_input_wire::event::*;
-use azos_login::{credential, pack_credential, pack_name, state, status, CREDENTIAL_WORDS, NAME_WORDS};
-use azos_rings::region::{RingStep, SpscRing};
+use azos_inspect::{Class, NodeId, Region, Writer};
+use azos_inspect_lib::{Inspector, WaitingUsb};
+use azos_login::{credential, key_act, pack_credential, pack_key, pack_name, state, status, CREDENTIAL_WORDS, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
+use azos_rings::region::{RingStep, SharedMap, SpscRing};
 use azos_term::{unpack_event, Kind, Terminal, WAIT_FOREVER};
 use std::collections::VecDeque;
 
@@ -113,7 +116,7 @@ enum Beat {
 struct Con {
     script: VecDeque<Beat>,
     shown: Vec<u8>,
-    ring: Option<SpscRing>,
+    ring: Option<SpscRing<'static>>,
     revoked: Vec<azos_abi::cap::HandleWord>,
 }
 
@@ -155,6 +158,13 @@ struct Stand {
     ended: usize,
     /// The next this many `end` calls report a shell that did not stop.
     stuck: usize,
+    /// The devices the inspect tree lists as waiting. An answer does not take one off at once.
+    usb: Vec<WaitingUsb>,
+    /// The first of them leaves and comes back, with a new claim, each time it was asked about.
+    restless: bool,
+    answers: Vec<(([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS]), u64, bool)>,
+    acts: Vec<(([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS]), u32, [u64; KEY_WORDS])>,
+    held: [u64; KEY_WORDS],
 }
 
 impl Gate for Stand {
@@ -177,6 +187,229 @@ impl Gate for Stand {
         }
         true
     }
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+        if self.restless && past.contains(&self.usb[0].claim) {
+            self.usb[0].claim += 100;
+        }
+        let mut left = self.usb.iter().filter(|d| !past.contains(&d.claim));
+        left.clone().find(|d| !ports.contains(&d.port())).or_else(|| left.next()).copied()
+    }
+    fn answer_usb(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32 {
+        self.answers.push(((user, credential), claim, yes));
+        self.replies.pop_front().unwrap_or(status::REFUSED)
+    }
+    fn ssh_key(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], act: u32, key: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS] {
+        self.acts.push(((user, credential), act, key));
+        let mut reply = [0; KEY_REPLY_WORDS];
+        reply[0] = self.replies.pop_front().unwrap_or(status::REFUSED).into();
+        reply[1..].copy_from_slice(&self.held);
+        reply
+    }
+}
+
+/// A waiting device as the kernel's tree lists it.
+fn waiting(claim: u64, functions: &str, name: &str) -> WaitingUsb {
+    let words: Vec<_> = (0..1024).map(|_| std::sync::atomic::AtomicU64::new(0)).collect();
+    let w = Writer::init(Region::from_atomics(&words), Class::Public).unwrap();
+    w.rebuild(|b| {
+        let usb = b.dir(NodeId::ROOT, "usb")?;
+        let hc = b.dir(usb, "hc0")?;
+        let d = b.dir(hc, "dev0")?;
+        for (path, v) in [("claim", claim), ("standing", WaitingUsb::STANDING), ("vendor", 0x0781), ("product", 0x5567), ("root_port", 2)] {
+            b.u64(d, path, v)?;
+        }
+        for (path, room, text) in [("functions", 88, functions), ("maker", 24, "SanDisk"), ("name", 24, name)] {
+            b.string(d, path, room, text)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    Inspector::new(Region::from_atomics(&words), None).unwrap().waiting_usb(&[], &[]).unwrap()
+}
+
+/// `n` devices, each on its own port from 1, with its port for a claim.
+fn on_ports(n: u64) -> Vec<WaitingUsb> {
+    (1..=n).map(|port| WaitingUsb { root_port: port, ..waiting(port, "storage", "a") }).collect()
+}
+
+fn with_usb(chunks: &[&[u8]], usb: Vec<WaitingUsb>, replies: &[u32]) -> Service<Con, Stand> {
+    let mut s = gated(typed(chunks), state::LOCKED, replies);
+    s.gate.usb = usb;
+    s.locked_loop();
+    s
+}
+
+/// What the person reads is the kernel's words, then the device's own in quotes.
+///
+/// Mutants `termd-usb-name-unquoted`, `termd-usb-asked-again`.
+#[test]
+fn waiting_device_is_asked_about_before_the_login() {
+    let usb = vec![waiting(7, "keyboard, storage", "A\"\nlogin: x")];
+    let s = with_usb(&[&[SAK], b"yes\r", b"root\rthe words\r", b"bob\rpw\r"], usb, &[status::DONE, status::STARTED]);
+    assert_eq!(s.gate.answers, [(asked(b"root", b"the words"), 7, true)]);
+    assert_eq!(s.gate.logins, [asked(b"bob", b"pw")], "then the login, though the tree still lists the device");
+    assert_eq!(s.mode, Mode::Session);
+    let out = shown(&s);
+    assert!(out.contains("what it can do: keyboard, storage\n"), "{out}");
+    assert!(out.contains("USB 0, port 2\n"), "{out}");
+    assert!(out.contains("what it says it is: \"SanDisk A??login: x\" (0781:5567)\n"), "it cannot leave its quotes or its line: {out}");
+    assert!(out.contains("administrator: root\r\npassphrase: \r\n"), "{out}");
+    assert!(out.contains("Your yes is taken. The device is read once more"), "{out}");
+    assert!(!out.contains("the words"));
+}
+
+/// Mutants `termd-usb-anything-is-yes`, `termd-usb-later-is-all`.
+#[test]
+fn only_yes_allows_and_enter_is_later() {
+    let two = || vec![waiting(7, "storage", "a"), waiting(8, "storage", "b")];
+    let s = with_usb(&[&[SAK], b"no\rroot\rpw\r", b"yes\rroot\rpw\r"], two(), &[status::DONE, status::DONE]);
+    let answers: Vec<_> = s.gate.answers.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(answers, [(7, false), (8, true)]);
+    assert!(shown(&s).contains("Refused until it is unplugged"));
+
+    let s = with_usb(&[&[SAK], b"y\r", b"si\r", b"\r", b"\r", b"bob\rpw\r"], two(), &[status::STARTED]);
+    assert!(s.gate.answers.is_empty(), "nothing but yes is a yes");
+    assert_eq!(s.gate.logins, [asked(b"bob", b"pw")], "after every device was left for later");
+    assert_eq!(shown(&s).matches("yes, no, or Enter to decide later").count(), 4);
+
+    let s = with_usb(&[&[SAK], b"\r", b"yes\rroot\rpw\r"], two(), &[status::DONE]);
+    assert_eq!((s.gate.answers[0].1, s.gate.answers.len()), (8, 1), "Enter goes to the next one");
+    assert_eq!(shown(&s).matches("A USB device waits").count(), 2, "and none is asked about twice");
+
+    let s = with_usb(&[&[SAK], b"\r", b"\r", &[SAK]], two(), &[]);
+    assert_eq!(shown(&s).matches("A USB device waits").count(), 3, "the key again asks again");
+
+    let s = with_usb(&[&[SAK], b"yes\r\x03"], two(), &[]);
+    assert!(s.gate.answers.is_empty(), "^C answers nothing");
+    assert_eq!(s.mode, Mode::Locked);
+}
+
+/// **A device that leaves and comes back all the time does not keep the person from the others.**
+///
+/// Mutant `termd-usb-port-not-kept`.
+#[test]
+fn restless_device_takes_one_turn() {
+    let mut s = gated(typed(&[&[SAK], b"\r", b"yes\rroot\rpw\r"]), state::LOCKED, &[status::DONE]);
+    (s.gate.usb, s.gate.restless) = (on_ports(2), true);
+    s.locked_loop();
+    let answers: Vec<_> = s.gate.answers.iter().map(|a| (a.1, a.2)).collect();
+    assert_eq!(answers, [(2, true)], "after Enter comes the one on the other port: {}", shown(&s));
+}
+
+/// **A prompt that goes on to the login while devices still wait says so.**
+///
+/// Mutant `termd-usb-rest-not-told`.
+#[test]
+fn devices_past_the_limit_are_told() {
+    let mut typed: Vec<&[u8]> = vec![&[SAK]];
+    typed.extend([&b"\r"[..]; 15]);
+    typed.push(b"bob\rpw\r");
+    for (n, more) in [(15, 0), (16, 1)] {
+        let s = with_usb(&typed, on_ports(n), &[status::STARTED]);
+        assert_eq!(shown(&s).matches("A USB device waits").count(), 15, "{n}");
+        assert_eq!(shown(&s).matches("More USB devices wait").count(), more, "{n}");
+        assert_eq!(s.gate.logins, [asked(b"bob", b"pw")], "{n}: the login comes all the same");
+    }
+}
+
+/// **Who types a name and a passphrase from habit, not reading the question, does not see them.**
+///
+/// Mutants `termd-usb-echoes-anything`, `termd-usb-stray-is-later`, `termd-usb-echoes-after-stray`, `termd-usb-erases-after-stray`.
+#[test]
+fn login_typed_at_the_usb_question_is_not_shown() {
+    for chunks in [&[&[SAK][..], b"bob\rpw\r"][..], &[&[SAK][..], b"bob\r", b"pw\r"][..], &[&[SAK][..], b"b", b"ob\r", b"p", b"w\r"][..]] {
+        let s = with_usb(chunks, vec![waiting(7, "storage", "a")], &[]);
+        let out = shown(&s);
+        assert!(!out.contains("pw") && !out.contains("bob"), "{out}");
+        assert_eq!(out.matches("yes, no, or Enter to decide later").count(), 3, "asked again, not left for later: {out}");
+        assert!(s.gate.answers.is_empty() && s.gate.logins.is_empty());
+    }
+    let s = with_usb(&[&[SAK], b"yesterday\r"], vec![waiting(7, "storage", "a")], &[]);
+    assert!(!shown(&s).contains("yest") && !shown(&s).contains("administrator: "), "yes and more is no yes");
+    // What follows the first stray byte is not shown, not even the letters of an answer.
+    for (typed, seen) in [("xyes\r", ""), ("nxo\r", "n"), ("yoes\r", "y"), ("yx\x7f\x7fno\r", "y")] {
+        let s = with_usb(&[&[SAK], typed.as_bytes()], vec![waiting(7, "storage", "a")], &[]);
+        assert!(shown(&s).contains(&format!("decide later: {seen}\r\nyes, no, or Enter to decide later: ")), "{typed:?}: {:?}", shown(&s));
+    }
+}
+
+/// The size a session's program left says nothing about the screen.
+///
+/// Mutants `termd-prompt-keeps-the-screen`, `termd-prompt-trusts-the-size`.
+#[test]
+fn prompt_starts_on_a_clean_screen() {
+    let mut s = gated(typed(&[&[SAK], &[SAK]]), state::LOCKED, &[]);
+    s.gate.usb = vec![waiting(7, "storage", "a")];
+    s.set_size(80, 1);
+    s.locked_loop();
+    let (out, clean) = (shown(&s), format!("\x1bc{}", "\n".repeat(200)));
+    assert_eq!(out.matches(&format!("{clean}\nA USB device waits")).count(), 2, "{out:?}");
+}
+
+/// Mutant `termd-usb-refusal-forgets`.
+#[test]
+fn unanswered_device_is_asked_about_again() {
+    for (rc, text) in [(status::REFUSED, "Wrong name or passphrase"), (status::NOT_ALLOWED, "not an administrator"), (status::NOT_NOW, "Not possible now")] {
+        let s = with_usb(&[&[SAK], b"yes\rroot\rbad\r"], vec![waiting(7, "storage", "a")], &[rc]);
+        let out = shown(&s);
+        assert!(out.contains(text), "{rc}: {out}");
+        assert!(!out.contains("Your yes is taken"), "{rc}: {out}");
+        assert_eq!(out.matches("A USB device waits").count(), 2, "{rc}: {out}");
+    }
+    let s = with_usb(&[&[SAK], b"yes\rroot\rpw\r"], vec![waiting(7, "storage", "a")], &[status::GONE]);
+    assert!(shown(&s).contains("That device left"));
+    assert_eq!(shown(&s).matches("A USB device waits").count(), 1);
+}
+
+const KEY_LINE: &[u8] = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f alice@laptop";
+const KEY_PRINT: &str = "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA";
+
+fn with_keys(line: &[u8], held: [u8; 32], replies: &[u32]) -> Service<Con, Stand> {
+    let (a, b) = line.split_at(line.len().min(50));
+    let mut s = gated(typed(&[&[SAK], b"?\r", a, b, b"\ralice\rpw\r"]), state::LOCKED, replies);
+    s.ssh_keys = true;
+    s.gate.held = pack_key(&held);
+    s.locked_loop();
+    s
+}
+
+#[test]
+fn key_is_set_shown_and_removed_with_passphrase() {
+    let key: [u8; 32] = core::array::from_fn(|i| i as u8);
+    let s = with_keys(KEY_LINE, key, &[status::DONE]);
+    assert_eq!(s.gate.acts, [(asked(b"alice", b"pw"), key_act::SET, pack_key(&key))]);
+    assert_eq!(shown(&s).matches(KEY_PRINT).count(), 2, "before the passphrase and when it is kept: {}", shown(&s));
+    let s = with_keys(b"show", key, &[status::DONE]);
+    assert_eq!(s.gate.acts, [(asked(b"alice", b"pw"), key_act::SHOW, [0; KEY_WORDS])]);
+    assert!(shown(&s).contains(KEY_PRINT));
+    assert!(!shown(&with_keys(b"show", key, &[status::REFUSED])).contains(KEY_PRINT), "not without the passphrase");
+    assert!(shown(&with_keys(b"show", [0; 32], &[status::DONE])).contains("no key set"));
+    let s = with_keys(b"remove", [0; 32], &[status::DONE]);
+    assert_eq!(s.gate.acts, [(asked(b"alice", b"pw"), key_act::REMOVE, [0; KEY_WORDS])]);
+    assert!(shown(&s).contains("Removed."));
+    assert!(s.gate.logins.is_empty());
+}
+
+/// Mutant `termd-key-removal-assumed`.
+#[test]
+fn removal_is_told_only_when_done() {
+    for (rc, text) in [(status::NOT_KEPT, "NOT DONE: the disk or the TPM failed"), (status::CONTAINED, "takes no new key"), (status::UNCONFIRMED, "NOT DONE: the disk did not confirm"), (status::NOT_NOW, "Not possible now"),
+                       (status::NOT_ALLOWED, "Only the user this device made"), (status::REFUSED, "Wrong name or passphrase")] {
+        let out = shown(&with_keys(b"remove", [0; 32], &[rc]));
+        assert!(out.contains(text), "{rc}: {out}");
+        assert!(!out.contains("Removed."), "{rc}: {out}");
+    }
+}
+
+#[test]
+fn what_is_no_key_is_not_sent() {
+    let s = with_keys(b"ssh-rsa AAAAB3NzaC1yc2E alice@laptop", [0; 32], &[]);
+    assert!(s.gate.acts.is_empty());
+    assert!(shown(&s).contains("not an ssh-ed25519 public key"));
+    let mut s = gated(typed(&[&[SAK], b"?bob\rpw\r"]), state::LOCKED, &[status::STARTED]);
+    s.locked_loop();
+    assert_eq!(s.gate.logins, [asked(b"bob", b"pw")], "a build with no such key does not offer it");
+    assert!(!shown(&s).contains('?'));
 }
 
 fn typed(chunks: &[&[u8]]) -> Con {
@@ -390,15 +623,22 @@ fn without_a_gate_the_serial_byte_is_ordinary_input() {
 #[repr(align(64))]
 struct RingMem([u8; REGION_BYTES]);
 
+/// The caller keeps the box for as long as the ring.
+fn ring_in(mem: &mut RingMem) -> SpscRing<'static> {
+    // SAFETY: the caller's box, which only the ring touches.
+    let map = unsafe { SharedMap::from_mapping(mem.0.as_mut_ptr() as usize, REGION_BYTES) }.unwrap();
+    SpscRing::new(map, RING_CAP).unwrap()
+}
+
 struct Keys {
-    ring: SpscRing,
+    ring: SpscRing<'static>,
     _mem: Box<RingMem>,
 }
 
 impl Keys {
     fn new() -> Keys {
         let mut mem = Box::new(RingMem([0; REGION_BYTES]));
-        let ring = SpscRing { base: mem.0.as_mut_ptr() as usize, cap: RING_CAP };
+        let ring = ring_in(&mut mem);
         ring.init();
         Keys { ring, _mem: mem }
     }
@@ -424,7 +664,7 @@ impl Keys {
 fn the_keyboard_chord_ends_the_session_and_takes_the_input() {
     let k = Keys::new();
     let mut s = gated(typed(&[b"carol\rpw\r"]), state::SESSION, &[status::STARTED]);
-    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
+    s.inp = Some(Input::new(event_ring(k.ring.base()), None));
     k.chord();
     let e = unpack_event(&s.read_event(WAIT_FOREVER)).unwrap();
     assert_eq!(e.kind, Kind::Timeout);
@@ -439,7 +679,7 @@ fn only_the_whole_chord_is_the_key() {
     let k = Keys::new();
     let mut s = gated(typed(&[b"x\r"]), state::SESSION, &[]);
     s.set_mode(true);
-    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
+    s.inp = Some(Input::new(event_ring(k.ring.base()), None));
     k.send(KEY_DELETE, 1);
     k.send(KEY_DELETE, 0);
     k.send(KEY_LEFTCTRL, 1);
@@ -468,7 +708,7 @@ fn the_chord_restarts_the_prompt_and_other_keys_are_ignored() {
     }
     con.script.push_back(Beat::Typed(b"bob\rpw\r".to_vec()));
     let mut s = gated(con, state::LOCKED, &[status::STARTED]);
-    s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(k.ring.base, REGION_BYTES).unwrap() }, None));
+    s.inp = Some(Input::new(event_ring(k.ring.base()), None));
     s.secure_prompt();
     assert_eq!(s.gate.logins, vec![asked(b"bob", b"pw")], "the \"al\" typed before the chord is forgotten, the arrow key typed nothing");
     assert_eq!(shown(&s).matches("login: ").count(), 2, "the prompt was drawn again");

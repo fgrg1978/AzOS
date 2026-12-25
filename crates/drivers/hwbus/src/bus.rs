@@ -4,12 +4,8 @@
 
 use crate::device::{BusKind, Device, Name, PciId, WINDOWS};
 use crate::pattern::Pattern;
-#[cfg(feature = "foreign")]
-use crate::policy::natural;
 use crate::policy::{decide, Choice, Policy, Refusal, Row, Verdict};
 use crate::record::Held;
-#[cfg(feature = "foreign")]
-use crate::tables::ForeignEntry;
 use crate::tables::NativeEntry;
 
 pub const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES;
@@ -43,7 +39,7 @@ pub enum State {
     Detected,
     /// During a native probe, the bus excludes other binds and ring-3 mappings.
     Probing,
-    /// A driver (native) or class server (foreign) owns it.
+    /// A driver owns it.
     Bound,
     ProbeFailed,
     Unbound,
@@ -60,28 +56,6 @@ pub enum State {
 pub enum Binding {
     None,
     Native(Name),
-    /// `module` is the leaf the matched id came from: the set a class
-    /// server may load is the leaves of its bound devices ([`Bus::foreign_modules_wanted`]).
-    #[cfg(feature = "foreign")]
-    Foreign { class: Name, module: Name },
-}
-
-impl Binding {
-    pub const fn foreign(&self) -> bool {
-        match self {
-            #[cfg(feature = "foreign")]
-            Binding::Foreign { .. } => true,
-            _ => false,
-        }
-    }
-
-    #[cfg(feature = "foreign")]
-    fn foreign_class(&self) -> Option<&Name> {
-        match self {
-            Binding::Foreign { class, .. } => Some(class),
-            _ => None,
-        }
-    }
 }
 
 /// Processes that can hold the registers of one device at once (Kconfig `HWBUS_HOLDERS`).
@@ -131,9 +105,8 @@ impl Slot {
     /// Whether ownership permits ring-3 access. [`Bus::user_window`] also checks the window.
     pub fn user_settled(&self) -> bool {
         match self.state {
-            State::Bound => self.binding.foreign(),
             State::Unbound | State::NotAdmitted | State::Unmatched => true,
-            State::Free | State::Detected | State::Probing | State::ProbeFailed | State::Leaving => false,
+            State::Bound | State::Free | State::Detected | State::Probing | State::ProbeFailed | State::Leaving => false,
         }
     }
 
@@ -250,11 +223,6 @@ pub struct Rules<'a> {
     pub native: &'a [NativeEntry],
     pub rows: &'a [Row<'a>],
     pub policy: Policy,
-    #[cfg(feature = "foreign")]
-    pub foreign: &'a [ForeignEntry],
-    /// Set when a class server can drive only one device. Additional matches get [`Refusal::ClassServed`].
-    #[cfg(feature = "foreign")]
-    pub foreign_per_device: bool,
 }
 
 impl<'a> Rules<'a> {
@@ -263,16 +231,7 @@ impl<'a> Rules<'a> {
             native,
             rows,
             policy,
-            #[cfg(feature = "foreign")]
-            foreign: &[],
-            #[cfg(feature = "foreign")]
-            foreign_per_device: false,
         }
-    }
-
-    #[cfg(feature = "foreign")]
-    pub const fn with_foreign(self, foreign: &'a [ForeignEntry], per_device: bool) -> Self {
-        Rules { foreign, foreign_per_device: per_device, ..self }
     }
 }
 
@@ -305,7 +264,7 @@ pub enum WindowRefusal {
     Iommu = 4,
     /// A page ring 3 would map holds another device's registers.
     SharedPage = 5,
-    /// Not every range it must not show could be recorded (the protected ranges, the frames of a core block, or the device's own
+    /// Not every range it must not show could be recorded (the machine's memory, the frames of a core block, or the device's own
     /// windows), so it is not checked against them.
     Unchecked = 6,
     /// A PCI host bridge: its window is, or moves, the configuration space of every function behind it.
@@ -343,9 +302,6 @@ pub enum PartRefusal {
     Crowded,
 }
 
-/// Ranges the kernel marks with [`Bus::protect`], after merging.
-pub const PROTECTED_RANGES: usize = azos_limits::HWBUS_PROTECTED_RANGES;
-
 /// Links between devices ([`Bus::link`], Kconfig `HWBUS_LINKS`).
 pub const LINKS: usize = azos_limits::HWBUS_LINKS;
 
@@ -381,9 +337,13 @@ fn overlaps(a: u64, asz: u64, b: u64, bsz: u64) -> bool {
     asz != 0 && bsz != 0 && a < b.saturating_add(bsz) && b < a.saturating_add(asz)
 }
 
+/// `(base, bytes, its own)`: the third is the one reason that does not count, for a window the kernel took from there to offer it.
+pub type MemoryCheck = fn(u64, u64, Option<WindowRefusal>) -> Option<WindowRefusal>;
+
 pub struct Bus {
     slots: [Slot; MAX_DEVICES],
-    protected: [Option<(u64, u64, WindowRefusal)>; PROTECTED_RANGES],
+    /// The kernel's check of a window against memory: [`Bus::set_memory_check`].
+    memory: MemoryCheck,
     /// Every frame of every core block of the machine, one that is disabled or in no slot too.
     frames: [Option<(u64, u64, WindowRefusal)>; BLOCK_FRAMES],
     /// `(consumer, supplier)`: what a device needs of another, by the firmware's description of the machine.
@@ -420,7 +380,7 @@ impl Bus {
     pub const fn new() -> Self {
         Bus {
             slots: [FREE; MAX_DEVICES],
-            protected: [None; PROTECTED_RANGES],
+            memory: |_, _, _| None,
             frames: [None; BLOCK_FRAMES],
             links: [None; LINKS],
             refused: 0,
@@ -624,33 +584,10 @@ impl Bus {
         self.iter().map(|(_, s)| s.dev.clear_of_messages(base, size, self.page)).min().unwrap_or(size)
     }
 
-    /// Mark `base..base+size` as memory no register window of any device may overlap (RAM, the kernel image). Ranges of one kind
-    /// that touch share an entry. `false` when the table is full: every window is then refused, since none can be checked
-    /// against this range.
-    pub fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool {
-        let (mut lo, mut hi) = (base, base.saturating_add(size));
-        if lo == hi {
-            return true;
-        }
-        // The union can touch an entry the range alone did not.
-        while let Some(r) = self.protected.iter_mut().find(|r| {
-            r.is_some_and(|(b, z, w)| w == why && b <= hi && lo <= b.saturating_add(z))
-        }) {
-            let (b, z, _) = r.take().unwrap_or((lo, 0, why));
-            (lo, hi) = (lo.min(b), hi.max(b.saturating_add(z)));
-        }
-        let free = self.protected.iter_mut().find(|r| r.is_none());
-        let kept = free.is_some();
-        if let Some(r) = free {
-            *r = Some((lo, hi - lo, why));
-        }
-        self.unchecked |= !kept;
-        kept
-    }
-
-    /// The ranges of memory a window is kept clear of, `(base, bytes)`: all the machine has.
-    pub fn memory(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        self.protected.iter().flatten().filter(|r| r.2 == WindowRefusal::Ram).map(|r| (r.0, r.1))
+    /// The kernel's answer to why the whole pages `base..base+len` are not ring 3's whatever device names them: RAM, the kernel
+    /// image, registers the firmware keeps, or a range it could not record. It must not take the bus lock.
+    pub fn set_memory_check(&mut self, check: MemoryCheck) {
+        self.memory = check;
     }
 
     /// Keep every window clear of `regs`, the registers of a node that is a core block by its properties (`marked`) or by its
@@ -702,9 +639,13 @@ impl Bus {
         }
         let memory = s.dev.kind == BusKind::Dt || !cfg!(feature = "window-bus-canary");
         if memory && !cfg!(feature = "window-overlap-canary") {
-            // The firmware's memory is what the kernel itself offers of it, cut clear of all that anyone uses: no device names it.
-            let its_own = |why: WindowRefusal| config(why) || (s.dev.kind == BusKind::Acpi && !s.dev.read_only && why == WindowRefusal::Ram);
-            if let Some(&(_, _, why)) = self.protected.iter().flatten().find(|&&(b, z, why)| overlaps(lo, len, b, z) && !its_own(why)) {
+            // The memory and the configuration page the kernel itself offers: the firmware map lists them, and no device names them.
+            let its_own = match (s.dev.kind, s.dev.read_only) {
+                (BusKind::Acpi, true) => Some(WindowRefusal::OtherDevice),
+                (BusKind::Acpi, false) => Some(WindowRefusal::Ram),
+                _ => None,
+            };
+            if let Some(why) = (self.memory)(lo, len, its_own) {
                 return Some(why);
             }
         }
@@ -947,60 +888,6 @@ impl Bus {
         self.slots.get_mut(h.index())
     }
 
-    /// The launcher starts a class server only if a device is bound to the class.
-    #[cfg(feature = "foreign")]
-    pub fn foreign_class_bound(&self, class: &str) -> Option<Handle> {
-        self.iter()
-            .find(|(_, s)| s.state == State::Bound && s.binding.foreign_class().is_some_and(|c| c.as_str() == class))
-            .map(|(h, _)| h)
-    }
-
-    /// Write distinct modules for devices bound to this class in slot order and return the count.
-    /// Modules beyond the capacity of `out` are excluded from admission.
-    #[cfg(feature = "foreign")]
-    pub fn foreign_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize {
-        let mut n = 0;
-        for (_, s) in self.iter() {
-            let Binding::Foreign { class: c, module } = s.binding else { continue };
-            // Gate canary: the set is every bound foreign module of the bus, not
-            // the class's own.
-            let class_ok = cfg!(feature = "module-set-canary") || c.as_str() == class;
-            if s.state != State::Bound || !class_ok || out[..n].contains(&module) {
-                continue;
-            }
-            if n == out.len() {
-                break;
-            }
-            out[n] = module;
-            n += 1;
-        }
-        n
-    }
-
-    /// The decision for the device in slot `h` under `rules`: [`decide`], then
-    /// the one-device-per-foreign-class rule (`Rules::foreign_per_device`),
-    /// which needs the rest of the bus. The device that holds its class keeps it.
-    fn decide_slot<'t>(&self, h: Handle, dev: &Device, rules: &Rules<'t>) -> Verdict<'t> {
-        let _ = h;
-        match decide(dev, rules) {
-            // Gate canary, never in a real build: every device of the class is bound.
-            #[cfg(feature = "foreign")]
-            Verdict::Bind(c @ Choice::Foreign { class, .. })
-                if rules.foreign_per_device && !cfg!(feature = "linux-class-served-canary") && self.foreign_class_held_by_other(h, class) =>
-            {
-                Verdict::NotAdmitted { natural: Some(c), why: Refusal::ClassServed }
-            }
-            v => v,
-        }
-    }
-
-    #[cfg(feature = "foreign")]
-    fn foreign_class_held_by_other(&self, h: Handle, class: &str) -> bool {
-        self.iter().any(|(o, s)| {
-            o != h && s.state == State::Bound && s.binding.foreign_class().is_some_and(|c| c.as_str() == class)
-        })
-    }
-
     fn take_seq(&mut self) -> u32 {
         let seq = self.next_seq;
         self.next_seq = seq.wrapping_add(1);
@@ -1082,16 +969,6 @@ impl Bus {
             Choice::Native(name) => {
                 self.settle(h, State::Probing);
                 Plan::Probe { dev, name }
-            }
-            #[cfg(feature = "foreign")]
-            Choice::Foreign { class, module } => {
-                let seq = self.take_seq();
-                if let Some(s) = self.slot_mut(h) {
-                    s.state = State::Bound;
-                    s.binding = Binding::Foreign { class: Name::new(class), module: Name::new(module) };
-                    s.seq = seq;
-                }
-                Plan::Done(Outcome::Bound { dev, choice })
             }
         }
     }
@@ -1192,7 +1069,7 @@ pub trait Access {
         let plan = self.with(|b| {
             let Some(slot) = b.get(h) else { return Plan::Skip };
             let dev = slot.dev;
-            let verdict = b.decide_slot(h, &dev, rules);
+            let verdict = decide(&dev, rules);
             b.plan_verdict(h, verdict)
         });
         run_plan(self, h, plan, drivers, sink);
@@ -1220,12 +1097,12 @@ pub trait Access {
             for i in 0..MAX_DEVICES {
                 let Some(h) = self.with(|b| b.at(i)) else { continue };
                 let plan = self.with(|b| {
-                    let ours = |h: Handle, s: &Slot| {
-                        let verdict = (s.state == State::Detected).then(|| b.decide_slot(h, &s.dev, rules))?;
+                    let ours = |s: &Slot| {
+                        let verdict = (s.state == State::Detected).then(|| decide(&s.dev, rules))?;
                         accept(&s.dev, &verdict).then_some(verdict)
                     };
-                    let Some(verdict) = b.get(h).and_then(|s| ours(h, s)) else { return Plan::Skip };
-                    let coming = |h: Handle, s: &Slot| matches!(ours(h, s), Some(Verdict::Bind(_)));
+                    let Some(verdict) = b.get(h).and_then(&ours) else { return Plan::Skip };
+                    let coming = |_: Handle, s: &Slot| matches!(ours(s), Some(Verdict::Bind(_)));
                     if !cfg!(feature = "links-ignored-canary") && b.waits(h, coming) {
                         waiting = true;
                         return Plan::Skip;
@@ -1251,13 +1128,9 @@ pub trait Access {
                 if matches!(s.state, State::Free | State::Detected | State::Probing | State::Leaving) {
                     return Act::Keep;
                 }
-                let verdict = b.decide_slot(h, &s.dev, rules);
+                let verdict = decide(&s.dev, rules);
                 let same = match (verdict, s.state, s.binding) {
                     (Verdict::Bind(Choice::Native(n)), State::Bound, Binding::Native(b)) => b.as_str() == n,
-                    #[cfg(feature = "foreign")]
-                    (Verdict::Bind(Choice::Foreign { class, module }), State::Bound, Binding::Foreign { class: b, module: m }) => {
-                        b.as_str() == class && m.as_str() == module
-                    }
                     (Verdict::NotAdmitted { .. }, State::NotAdmitted, _) => true,
                     (Verdict::Unmatched, State::Unmatched, _) => true,
                     // A topology update does not retry failed probes with a bind verdict.
@@ -1284,32 +1157,6 @@ pub trait Access {
                 }
             }
         }
-    }
-
-    /// A rejected module list revokes every binding of the class. Report each refusal
-    /// and return the number revoked. A later reconciliation can admit them again.
-    #[cfg(feature = "foreign")]
-    fn refuse_foreign_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize {
-        let mut n = 0;
-        for i in 0..MAX_DEVICES {
-            let Some(h) = self.with(|b| b.at(i)) else { continue };
-            let out = self.with(|b| {
-                let s = b.get(h)?;
-                // Gate canary, never in a real build: the devices stay shown bound.
-                let ours = s.binding.foreign_class().is_some_and(|c| c.as_str() == class);
-                if cfg!(feature = "module-list-refusal-canary") || s.state != State::Bound || !ours {
-                    return None;
-                }
-                let dev = s.dev;
-                b.settle(h, State::NotAdmitted);
-                Some(Outcome::NotAdmitted { dev, natural: natural(&dev, rules), why: Refusal::ModuleList })
-            });
-            if let Some(o) = out {
-                o.emit(h, sink);
-                n += 1;
-            }
-        }
-        n
     }
 
     /// Release a bound device. A native driver's `remove` runs first and may
@@ -1341,10 +1188,6 @@ pub trait Access {
                 }
                 drivers.release(n.as_str(), h, &dev);
             }
-            // The class server is the launcher's: dropping the binding is
-            // what tells it the device is gone.
-            #[cfg(feature = "foreign")]
-            Binding::Foreign { .. } => {}
         }
         self.with(|b| b.settle(h, State::Unbound));
         sink.event(&Event::Unbound { h, dev: &dev, was: binding });
@@ -1382,7 +1225,7 @@ pub trait Access {
 
     /// Suspend native drivers in reverse bind order. On the first refusal, attempt to
     /// resume suspended devices in bind order and return `Err(1)`. The ring-3 power
-    /// service handles foreign drivers through `DevicePower`.
+    /// service handles ring-3 drivers through `DevicePower`.
     fn quiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), u32> {
         let (order, n) = self.with(|b| b.native_newest_first());
         for &(h, _) in order[..n].iter().flatten() {

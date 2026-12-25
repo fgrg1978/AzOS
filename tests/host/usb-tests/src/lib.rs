@@ -63,6 +63,8 @@ mod abort;
 #[cfg(test)]
 mod admission;
 #[cfg(test)]
+mod approval;
+#[cfg(test)]
 mod controllers;
 #[cfg(test)]
 mod dbc;

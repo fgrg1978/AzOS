@@ -21,7 +21,7 @@ use azos_devif::{outcome, Block};
 use azos_drv_api::block::BlockError;
 use azos_drv_block::blkdev::set_blk_probe;
 use azos_drv_block::partition::{self, Partition, Scheme, Table, MAX_PARTS};
-use azos_drv_block::registry::{self, Disk};
+use azos_drv_block::registry::{self, Disk, Life};
 use azos_ipc::io_ring::IO_ERR_PERM;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -308,16 +308,17 @@ fn an_entry_reaches_the_disk_of_its_partition() {
     let guid = [9u8; 16];
     let mut t = Table { scheme: Scheme::Gpt, parts: [Partition { start: 0, sectors: 0, mbr_type: 0 }; MAX_PARTS], guids: [[0; 16]; MAX_PARTS], disk: [7; 16], count: 1 };
     (t.parts[0], t.guids[0]) = (Partition { start: 64, sectors: 8, mbr_type: 0 }, guid);
-    assert_eq!(registry::publish(Disk::Data(0), &t), 1);
+    let there = Disk::Data(Life { n: 0, life: 1 });
+    assert_eq!(registry::publish(there, &t), 1);
     let badge = azos_devif::block::badge_of_guid(&guid);
     take_disks();
     assert_eq!(run(badge, true, 7, 1), Ok(512));
     assert_eq!(run(badge, false, 0, 2), Ok(1024));
     assert_eq!(run(part(0), false, 0, 1), Ok(512));
-    assert_eq!(take_disks(), [Disk::Data(0), Disk::Data(0), Disk::Boot]);
+    assert_eq!(take_disks(), [there, there, Disk::Boot]);
     assert_eq!(device(), vec![(true, 71, 1), (false, 64, 2), (false, 2048, 1)]);
     assert_eq!(run(badge, false, 8, 1), Err(IO_ERR_PERM), "past its end");
-    registry::withdraw(Disk::Data(0));
+    registry::withdraw(there);
     assert_eq!(run(badge, false, 0, 1), Err(Status::NoDevice.to_syscall_ret() as i32));
     assert!(take_disks().is_empty(), "a request went to a disk that is gone");
     done();
@@ -337,7 +338,7 @@ fn each_used_rule_counts() {
         *SHOWN.lock().unwrap_or_else(|e| e.into_inner()) = Some(*b);
         Ok(())
     }
-    crate::block_host::set_install_hooks(show, || (), |_, _| ());
+    crate::block_host::set_install_hooks(show, || (), |_, _| (), |_, _| ());
     let mut rw = BlockServer(Caller { tid: azos_sched::current_task_tid(), badge: INSTALL_TARGET, rights: CapPerms::RW, ep: 0 });
     let name = DiskName { path: DiskPath::Pci { function: 0x118, port: Some(2) }, id: DiskId::serial(b"WD-1234             ").unwrap() };
     let used = Blank { name, sectors: 5000, block_shift: 9, used: true, opens: false, question: 0 };
@@ -355,7 +356,7 @@ fn each_used_rule_counts() {
             let code = if erase { rw.erase(name.digest()) } else { rw.ask(name.digest()) }.code;
             assert_eq!(run(INSTALL_TARGET, true, 0, 1), Err(IO_ERR_PERM), "{rule:?}: written before the answer");
             let shown = *SHOWN.lock().unwrap();
-            install::answer(shown.map_or(0, |b| b.question), true);
+            install::answer(shown.map_or(0, |b| b.question), true, u64::MAX);
             let came_to = rw.asked().value;
             assert_eq!(run(INSTALL_TARGET, true, 0, 1).is_ok(), came_to == ASKED_OPEN, "{rule:?}");
             // Open means blank: the data went before the installer's first write.
@@ -395,7 +396,7 @@ fn erase_progress_reaches_asker() {
         SHOWN.store(b.question, Ordering::SeqCst);
         Ok(())
     }
-    crate::block_host::set_install_hooks(show, || (), |_, how| ENDED.lock().unwrap().push(how));
+    crate::block_host::set_install_hooks(show, || (), |_, how| ENDED.lock().unwrap().push(how), |_, _| ());
     let me = azos_sched::current_task_tid();
     let mut rw = BlockServer(Caller { tid: me, badge: INSTALL_TARGET, rights: CapPerms::RW, ep: 0 });
     let name = DiskName { path: DiskPath::Pci { function: 0x118, port: Some(2) }, id: DiskId::serial(b"WD-1234             ").unwrap() };
@@ -403,7 +404,7 @@ fn erase_progress_reaches_asker() {
 
     let yes = |rw: &mut BlockServer| {
         assert_eq!(rw.erase(name.digest()).code, outcome::OK);
-        install::answer(SHOWN.load(Ordering::SeqCst), true);
+        install::answer(SHOWN.load(Ordering::SeqCst), true, u64::MAX);
     };
     arm_turns(&[0x8000, 0]);
     yes(&mut rw);
@@ -432,10 +433,10 @@ fn erase_progress_reaches_asker() {
 /// writes all of it, and it closes when its partitions are named.
 /// Canary `install-open-outlives-holder-canary` (the disk is open to the next holder).
 /// Mutations: answer `Ok` from `window` without looking at the phase (the write before the answer lands); drop the badge test in
-/// `installer` (a partition's holder lists the blank disks); drop `install::answer(false)` after a `show` that failed (`asked` waits for ever).
+/// `installer` (a partition's holder lists the blank disks); drop the call of `opened` in `asked` (a swapped disk is not said); drop `install::answer(false)` after a `show` that failed (`asked` waits for ever).
 #[test]
 fn installer_waits_for_yes() {
-    use azos_devif::block::{ASKED_ERASED, ASKED_NOTHING, ASKED_OPEN, ASKED_REFUSED, ASKED_WAITING, BLANK_ID_SERIAL, INSTALL_TARGET};
+    use azos_devif::block::{ASKED_ERASED, ASKED_NOTHING, ASKED_NOT_DONE, ASKED_OPEN, ASKED_REFUSED, ASKED_WAITING, BLANK_ID_SERIAL, INSTALL_TARGET};
     use azos_drv_api::block::{DiskId, DiskName, DiskPath};
     use azos_drv_block::blkdev::take_disks;
     use azos_drv_block::data_disks::arm_blank;
@@ -452,7 +453,9 @@ fn installer_waits_for_yes() {
     }
     static ERASED: Mutex<Vec<(u64, Erase)>> = Mutex::new(Vec::new());
     ERASED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    crate::block_host::set_install_hooks(show, || (), |name, how| ERASED.lock().unwrap().push((name.digest(), how)));
+    static OPENED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
+    OPENED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::block_host::set_install_hooks(show, || (), |name, how| ERASED.lock().unwrap().push((name.digest(), how)), |name, open| OPENED.lock().unwrap().push((name.digest(), open)));
     let who = |badge, rights| BlockServer(Caller { tid: azos_sched::current_task_tid(), badge, rights, ep: 0 });
     let mut rw = who(INSTALL_TARGET, CapPerms::RW);
     let disk = Blank {
@@ -467,7 +470,7 @@ fn installer_waits_for_yes() {
     assert_eq!(rw.blank(0).code, outcome::NO_RESOURCE);
     arm_blank(Some((disk, 2)));
     let seen_as = rw.blank(0).value;
-    assert_eq!((seen_as.at, seen_as.id_kind, &seen_as.id[..seen_as.id_len as usize], seen_as.sectors, seen_as.block_shift), (0x118 | 3 << 32, BLANK_ID_SERIAL, &b"WD-1234"[..], 5000, 12));
+    assert_eq!((seen_as.name, seen_as.id_kind, &seen_as.id[..seen_as.id_len as usize], seen_as.sectors, seen_as.block_shift), (disk.name.digest(), BLANK_ID_SERIAL, &b"WD-1234"[..], 5000, 12));
     assert_eq!((rw.blank(1).code, rw.ask(seen_as.name ^ 1).code), (outcome::NO_RESOURCE, outcome::NO_RESOURCE));
 
     // The right is this badge's, and each half of it is asked for.
@@ -484,19 +487,33 @@ fn installer_waits_for_yes() {
     assert_eq!((run(INSTALL_TARGET, true, 0, 1), rw.sectors().code, rw.installed().code), (Err(IO_ERR_PERM), outcome::NOT_READY, outcome::NOT_READY));
     assert!(take_disks().is_empty(), "written before the answer");
 
-    install::answer(number() - 1, true);
+    install::answer(number() - 1, true, u64::MAX);
     assert_eq!(rw.asked().value, ASKED_WAITING, "a yes to an earlier question");
-    install::answer(number(), true);
+    install::answer(number(), true, u64::MAX);
+    assert_eq!(run(INSTALL_TARGET, true, 0, 1), Err(IO_ERR_PERM), "written before the disk was looked at again");
     assert_eq!((rw.asked().value, rw.sectors().value), (ASKED_OPEN, 5000));
+    assert_eq!(*OPENED.lock().unwrap(), [(seen_as.name, true)]);
     assert_eq!((run(INSTALL_TARGET, true, 4999, 1), run(INSTALL_TARGET, true, 4999, 2)), (Ok(512), Err(IO_ERR_PERM)));
-    assert_eq!(take_disks(), [Disk::Data(3)]);
+    assert_eq!(take_disks(), [Disk::Data(azos_drv_block::data_disks::BLANK_DISK)]);
     assert_eq!((rw.installed().value, rw.asked().value, run(INSTALL_TARGET, true, 0, 1)), (2, ASKED_NOTHING, Err(IO_ERR_PERM)));
+
+    // By the time they said yes it is another disk, or something is written on it: it stays closed, and whoever asked and the person are told.
+    for now in [Blank { sectors: 6000, ..disk }, Blank { used: true, ..disk }] {
+        arm_blank(Some((disk, 2)));
+        OPENED.lock().unwrap().clear();
+        assert_eq!(rw.ask(seen_as.name).code, outcome::OK);
+        install::answer(number(), true, u64::MAX);
+        arm_blank(Some((now, 2)));
+        assert_eq!((rw.asked().value, run(INSTALL_TARGET, true, 0, 1)), (ASKED_NOT_DONE, Err(IO_ERR_PERM)));
+        assert_eq!(*OPENED.lock().unwrap(), [(seen_as.name, false)]);
+    }
+    arm_blank(Some((disk, 2)));
 
     // What was opened, or only asked, ends with the task that asked: whoever has the right after it asks again.
     let me = azos_sched::current_task_tid();
     for open in [true, false] {
         assert_eq!(rw.ask(seen_as.name).code, outcome::OK);
-        install::answer(if open { number() } else { 0 }, true);
+        install::answer(if open { number() } else { 0 }, true, u64::MAX);
         crate::handlers::task_exit(me + 1);
         assert_eq!(rw.asked().value, if open { ASKED_OPEN } else { ASKED_WAITING }, "another task ended");
         crate::handlers::task_exit(me);
@@ -508,13 +525,13 @@ fn installer_waits_for_yes() {
     assert_eq!((rw.blank(0).code, rw.used(0).value.name), (outcome::NO_RESOURCE, seen_as.name));
     assert_eq!((rw.ask(seen_as.name).code, rw.erase(seen_as.name).code), (outcome::REFUSED, outcome::OK));
     assert!(SHOWN.lock().unwrap().is_some_and(|b| b.used), "the person was not told");
-    install::answer(number(), true);
+    install::answer(number(), true, u64::MAX);
     let mut other = BlockServer(Caller { tid: me + 1, badge: INSTALL_TARGET, rights: CapPerms::RW, ep: 0 });
     assert_eq!((other.asked().value, ERASED.lock().unwrap().len()), (ASKED_WAITING, 0), "erased by a task that did not ask");
     assert_eq!((rw.asked().value, run(INSTALL_TARGET, true, 0, 1)), (ASKED_ERASED, Err(IO_ERR_PERM)), "one yes was enough to write");
     assert_eq!(*ERASED.lock().unwrap(), [(seen_as.name, Erase::Edges)]);
     assert_eq!((rw.erase(seen_as.name).code, rw.ask(seen_as.name).code), (outcome::NO_RESOURCE, outcome::OK));
-    install::answer(number(), false);
+    install::answer(number(), false, u64::MAX);
     arm_blank(None);
     install::reset_for_tests();
     done();

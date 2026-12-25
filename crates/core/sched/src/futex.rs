@@ -9,8 +9,10 @@ pub use crate::futex_table::{Key, Look};
 use crate::futex_table::{self as ft, FutexEnv, Tid, WaitResult};
 use crate::scheduler::attrib::Src;
 use crate::task::WaitReason;
+use crate::UserError;
 
 use azos_abi::error::Status;
+use azos_sync::preempt::critical_section;
 
 /// Positive. The calls return them negated.
 pub const AGAIN: i64 = Status::Again as i64;
@@ -90,16 +92,19 @@ fn status(r: WaitResult) -> i64 {
 }
 
 /// A look under the table lock faults nothing in, so `None` means not now.
-/// `true`: look again. `false`: `Fault`.
-pub type Settle<'a> = &'a dyn Fn() -> bool;
+/// `Ok`: look again. `Err`: the call ends with it.
+pub type Settle<'a> = &'a dyn Fn() -> Result<(), UserError>;
 
 /// Deadline is absolute timer ticks, `None` for none.
-/// 0 if woken, `Again` if the word differs, else `TimedOut`, `Interrupted` or `Fault`.
+/// 0 if woken, `Again` if the word differs, else `TimedOut`, `Interrupted` or the word's [`UserError`].
 pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) -> i64 {
     let tid = crate::scheduler::current_task_tid();
     loop {
         match ft::wait_key(&KernelEnv, Tid::new(tid), look, expected, deadline.unwrap_or(u64::MAX)) {
-            WaitResult::Fault if settle() => {}
+            WaitResult::Fault => match settle() {
+                Ok(()) => {}
+                Err(e) => return e.to_syscall_ret(),
+            },
             r => return status(r),
         }
     }
@@ -157,7 +162,7 @@ pub fn requeue(
     let wake_all = CANARY_REQUEUE_WAKE_ALL.load(Ordering::Relaxed);
     loop {
         match ft::requeue_key(&KernelEnv, look, to, nr_wake, nr_requeue, cmp, wake_all) {
-            Err(WaitResult::Fault) if settle() => {}
+            Err(WaitResult::Fault) => settle().map_err(UserError::to_syscall_ret)?,
             r => return r.map_err(status),
         }
     }
@@ -183,14 +188,14 @@ pub fn requeue_user(
 
 use azos_sync::pi_futex::{Names, PiBucket, PiName, UserFault};
 use azos_sync::pi_names::NAMES;
-use azos_sync::waitgraph::TaskId;
+use azos_sync::waitgraph::{self, TaskId};
 
 pub trait PiWord {
     fn read(&self) -> Result<u32, UserFault>;
     fn cmpxchg(&self, expected: u32, new: u32) -> Result<u32, UserFault>;
-    /// No lock held. `true` means a `UserFault` under the table lock may be tried again.
-    fn fault_in(&self) -> bool {
-        false
+    /// No lock held. `Ok` means a `UserFault` under the table lock may be tried again.
+    fn fault_in(&self) -> Result<(), UserError> {
+        Err(UserError::Fault)
     }
 }
 
@@ -277,8 +282,9 @@ impl PiBucket for PiKeyGuard<'_> {
     }
     // A slot mid-exit (`TASK_EXITING`) never becomes
     // a PI word's owner; the locker retries (`LockPiStep::Retry`).
+    // Nor does a first thread that has ended and waits for the others: it has ended for them.
     fn owner_task(&self, name: PiName) -> Option<TaskId> {
-        self.owner(name).filter(|&t| !crate::scheduler::slot_is_exiting(t as usize))
+        self.owner(name).filter(|&t| !crate::scheduler::slot_is_exiting(t as usize) && !waitgraph::gone(t))
     }
     fn owner_exiting(&self, name: PiName) -> bool {
         self.owner(name).is_some_and(|t| crate::scheduler::slot_is_exiting(t as usize))
@@ -294,7 +300,7 @@ impl PiBucket for PiKeyGuard<'_> {
         self.c.names == Names::Native
     }
     fn owner_ended(&self, name: PiName) -> bool {
-        self.robust() && NAMES.ended(self.c.me, name)
+        self.robust() && (NAMES.ended(self.c.me, name) || self.owner(name).is_some_and(waitgraph::gone))
     }
     fn no_owner(&self) -> i32 {
         self.c.names.no_owner()
@@ -324,18 +330,15 @@ fn on_pi_key<R>(
 pub struct UserWord(pub u64);
 
 impl PiWord for UserWord {
-    fn fault_in(&self) -> bool {
-        crate::process::fault_in_user_writable(self.0 as usize)
+    fn fault_in(&self) -> Result<(), UserError> {
+        crate::UserPtr::<u32>::new(self.0).fault_in()
     }
     fn read(&self) -> Result<u32, UserFault> {
-        crate::UserPtr::<u32>::new(self.0).read_resident().map_err(|_| UserFault)
+        crate::UserPtr::<u32>::new(self.0).read_resident().ok_or(UserFault)
     }
     fn cmpxchg(&self, expected: u32, new: u32) -> Result<u32, UserFault> {
-        match crate::UserPtr::<u32>::new(self.0).cas_resident(expected, new) {
-            Ok(()) => Ok(expected),
-            Err(Some(seen)) => Ok(seen),
-            Err(None) => Err(UserFault),
-        }
+        let swapped = crate::UserPtr::<u32>::new(self.0).cas_resident(expected, new).ok_or(UserFault)?;
+        Ok(swapped.map_or_else(|seen| seen, |()| expected))
     }
 }
 
@@ -362,8 +365,12 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
             return Some(r);
         }
         with_pi_key(key, word, c, |b| ops.lock_pi_leave(b, me));
-        if !word.fault_in() {
-            return Some(r);
+        if let Err(e) = word.fault_in() {
+            let _whole = critical_section();
+            if let Some(Some(t)) = with_pi_key(key, word, c, |b| pf::heir_declines(b, me)) {
+                pi_wake(t);
+            }
+            return Some(e.to_syscall_ret() as i32);
         }
     }
 }
@@ -378,16 +385,21 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, names: Names, cmd: azos_sync::pi
     let c = PiCaller::of(names, me);
     let (deadline, try_only) = match cmd {
         PiCmd::Unlock => loop {
-            return match with_pi_key(key, word, c, |b| ops.unlock_pi(b, me)) {
+            // The unlock ends the caller's boost. Without the CPU it would leave the heir asleep on a lock that is its own.
+            let whole = critical_section();
+            let step = with_pi_key(key, word, c, |b| ops.unlock_pi(b, me));
+            if let Some(Ok(Some(t))) = step {
+                pi_wake(t);
+            }
+            drop(whole);
+            return match step {
                 None => -(pf::NO_MEMORY as i64),
-                Some(Err(e)) if e == -pf::FAULT && word.fault_in() => continue,
+                Some(Err(e)) if e == -pf::FAULT => match word.fault_in() {
+                    Ok(()) => continue,
+                    Err(e) => e.to_syscall_ret(),
+                },
                 Some(Err(e)) => e as i64,
-                Some(Ok(woken)) => {
-                    if let Some(t) = woken {
-                        pi_wake(t);
-                    }
-                    0
-                }
+                Some(Ok(_)) => 0,
             };
         },
         PiCmd::TryLock => (u64::MAX, true),
@@ -397,7 +409,10 @@ pub fn pi_call_key(key: Key, word: &dyn PiWord, names: Names, cmd: azos_sync::pi
         let p = match with_pi_key(key, word, c, |b| ops.lock_pi_prepare(b, me, try_only)) {
             None => return -(pf::NO_MEMORY as i64),
             Some(LockPiStep::Acquired) => return 0,
-            Some(LockPiStep::Err(e)) if e == -pf::FAULT && word.fault_in() => continue,
+            Some(LockPiStep::Err(e)) if e == -pf::FAULT => match word.fault_in() {
+                Ok(()) => continue,
+                Err(e) => return e.to_syscall_ret(),
+            },
             Some(LockPiStep::Err(e)) => return e as i64,
             Some(LockPiStep::Block(p)) => p,
             // The owner is mid-exit: sleep `FUTEX_PI_EXIT_RETRY_US` with the lock dropped, then prepare again.
@@ -469,7 +484,10 @@ pub fn wait_requeue_pi(
     let until = deadline.unwrap_or(u64::MAX);
     let r = loop {
         match ft::wait_requeue_pi_key(&KernelEnv, Tid::new(tid), look, to, expected, until) {
-            WaitResult::Fault if settle() => {}
+            WaitResult::Fault => match settle() {
+                Ok(()) => {}
+                Err(e) => return e.to_syscall_ret(),
+            },
             r => break r,
         }
     };
@@ -523,11 +541,16 @@ pub fn cmp_requeue_pi(
         return match ft::requeue_pi_key(&KernelEnv, look, to, n, cmpval, plain, &mut proxy, &mut enqueue) {
             Ok(k) => k as i64,
             // Nothing was taken: settle with the lock dropped and run again.
-            Err(E::Fault) if settle() => continue,
-            Err(E::Fault) => -FAULT,
+            Err(E::Fault) => match settle() {
+                Ok(()) => continue,
+                Err(e) => e.to_syscall_ret(),
+            },
             Err(E::ValueChanged) => -AGAIN,
             Err(E::Invalid) => -INVALID,
-            Err(E::Pi(e)) if e == -pf::FAULT && to_word.fault_in() => continue,
+            Err(E::Pi(e)) if e == -pf::FAULT => match to_word.fault_in() {
+                Ok(()) => continue,
+                Err(e) => e.to_syscall_ret(),
+            },
             Err(E::Pi(e)) => e as i64,
         };
     }
@@ -556,8 +579,8 @@ impl azos_sync::pi_futex::PiTable for FutexPiTable {
         }
         let word = UserWord(uaddr);
         // Fault outside the lock: an unreadable word never reaches the table.
-        if crate::UserPtr::<u32>::new(uaddr).read().is_err() {
-            return -FAULT;
+        if let Err(e) = crate::UserPtr::<u32>::new(uaddr).read() {
+            return e.to_syscall_ret();
         }
         let Some(key) = private_key(uaddr) else { return -FAULT };
         pi_call_key(key, &word, names, cmd)
@@ -572,9 +595,13 @@ impl azos_sync::pi_futex::PiTable for FutexPiTable {
         // Faulted in with no lock held, in the dying task's space. The page can go out again before the table lock: then it is
         // faulted in again. A word left to the walk wakes no PI waiter, and a leader that exits before its threads waits for the
         // one asleep on it.
-        let r = loop {
-            if !word.fault_in() {
-                return None;
+        loop {
+            let reached = word.fault_in().is_ok();
+            let _whole = critical_section(); // as in an unlock
+            if !reached {
+                // No page to write in, and this task may outlive its walk by all its threads: the heir writes the word.
+                pi_wake(with_pi_key(key, &NoWord, c, |b| azos_sync::pi_futex::owner_died_unreached(b, dead))??);
+                return Some(true);
             }
             let step = with_pi_key(key, &word, c, |b| -> Result<Option<Option<TaskId>>, UserFault> {
                 let before = b.read_word()?;
@@ -589,17 +616,19 @@ impl azos_sync::pi_futex::PiTable for FutexPiTable {
             match step {
                 Err(UserFault) if !cfg!(feature = "robust-pi-one-try-canary") => continue,
                 Err(UserFault) => return None,
-                Ok(r) => break r?,
+                Ok(r) => {
+                    let heir = r?;
+                    if let Some(t) = heir {
+                        pi_wake(t);
+                    }
+                    return Some(heir.is_some());
+                }
             }
-        };
-        if let Some(t) = r {
-            pi_wake(t);
         }
-        Some(r.is_some())
     }
 }
 
-/// `exit_handover` decides on the state alone. The heir writes the word in its own address space.
+/// A hand-over that decides on the state alone. The heir writes the word in its own address space.
 struct NoWord;
 
 impl PiWord for NoWord {

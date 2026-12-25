@@ -25,6 +25,12 @@
 //   page the clone shared waits while the fork holds the space, so a store
 //   through a writable translation the shootdown has not reached yet stays in
 //   the parent's frame. Canary `cow-break-during-fork-canary`: it breaks at once.
+// * `image_break_waits_for_fork`, `anon_reuse_skips_fork_hold`: the last holder of
+//   a page takes it back in place. The fork's walk counts an image page without the
+//   space's lock, so that break waits for the fork's end, also in a space with no
+//   records; the clone counts an anonymous page under the lock, so that one does not
+//   wait. Mutants `cow-reuse-ignores-fork`, `fork-hold-needs-records`,
+//   `cow-reuse-waits-always`.
 // * `missing_parent_leaf_refuses_fork`: the clone does
 //   not share a frame the parent's leaf does not map (the parent's next fault
 //   would install it writable). Canary `fork-leafless-frame-canary`; the
@@ -35,6 +41,10 @@
 //   reservation's request, which may grow it. Canary
 //   `fork-chunks-within-base-canary`: they must fit the base, and the fork is
 //   refused.
+// * `fork_keeps_held_frame`: a ring holds the frame of a memory object by
+//   address; after a fork the parent's store still lands in that frame. Canary
+//   `fork-passes-nothing-canary`: the walk makes it copy-on-write, and the
+//   store goes to a frame the ring does not see.
 //
 // The host has no TLB: no row here sees the parent's shootdown after the
 // clone; the QEMU fork rows run it.
@@ -427,6 +437,70 @@ fn a_copy_on_write_break_waits_for_the_fork_to_end() {
     done(pt);
 }
 
+/// Break the page at `va` from another thread while the space is held as a fork holds it. Did the break wait, and was the page
+/// writable before the hold ended?
+fn break_under_hold(pt: usize, va: usize) -> (bool, bool) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let space = azos_sched::shim_space(pt);
+    BREAK_HELD.store(false, SeqCst);
+    azos_mm::pager::shim_set_held_hook(Some(break_held));
+    azos_sched::shim_serial_share(true);
+    assert!(azos_mm::pager::fork_begin(space));
+    let (seen, broke) = std::thread::scope(|sc| {
+        let sibling = sc.spawn(|| {
+            azos_mm::uaccess::shim_set_cpu(1);
+            azos_mm::cow::handle_cow_fault(pt, va).is_ok()
+        });
+        while !BREAK_HELD.load(SeqCst) && !sibling.is_finished() {
+            std::thread::yield_now();
+        }
+        let seen = (BREAK_HELD.load(SeqCst), azos_mm::vmm::user_page_writable(pt, va));
+        azos_mm::pager::fork_end(space);
+        (seen, sibling.join().unwrap())
+    });
+    azos_sched::shim_serial_share(false);
+    azos_mm::pager::shim_set_held_hook(None);
+    assert!(broke && azos_mm::vmm::user_page_writable(pt, va), "the break after the hold");
+    seen
+}
+
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn image_break_waits_for_fork() {
+    const DATA: usize = 0x2_0000;
+    let _g = serial();
+    for records in [true, false] {
+        let pt = space();
+        if records {
+            map(1);
+        }
+        let f = azos_mm::pmm::alloc_page().expect("arena").as_usize();
+        let rw = azos_arch_api::PagePerms { accessed: true, dirty: true, ..azos_arch_api::PagePerms::USER_RW };
+        azos_mm::vmm::map(pt, DATA, f, rw).expect("an image page");
+        let (child, hold) =
+            azos_mm::vmm::fork_cow_shared_held(azos_sched::shim_space(pt), false).expect("fork");
+        drop(hold);
+        azos_mm::vmm::destroy_user_pagetable(child);
+        assert_eq!(break_under_hold(pt, DATA), (true, false), "records: {records}");
+        assert_eq!(azos_mm::vmm::translate(pt, DATA), Some(f), "in place");
+        assert!(azos_mm::vmm::unmap_user_and_free(pt, DATA));
+        done(pt);
+    }
+}
+
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn anon_reuse_skips_fork_hold() {
+    let _g = serial();
+    let pt = space();
+    let base = map(1);
+    let f = write(pt, base, 0x31);
+    exit(fork(pt));
+    assert_eq!(break_under_hold(pt, base), (false, true));
+    assert_eq!(azos_mm::vmm::translate(pt, base), Some(f), "in place");
+    done(pt);
+}
+
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn missing_parent_leaf_refuses_fork() {
@@ -480,5 +554,35 @@ fn grown_parent_still_forks() {
     assert!(grown > 0 && limit > 1, "the child's limit did not grow: {limit} {grown}");
     assert!(azos_sched::shim_other_pages() as usize > pages - 3, "the child was not charged its reservation");
     exit(child);
+    done(pt);
+}
+
+/// Only a memory object's frame can be held by address (tools/lint/leaf_reads_lint.py, `FRAME`), and a fork never moves one.
+#[test]
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+fn fork_keeps_held_frame() {
+    use azos_ipc::memobj;
+    const VA: usize = 0x4000_0000;
+    let _g = serial();
+    let pt = space();
+    let space = azos_sched::shim_space(pt);
+    let r = memobj::memobj_create_ref(1, 1, memobj::MemPerms::ReadWrite).expect("an object");
+    let frame = memobj::memobj_page_phys_ref(r, 0).expect("live").expect("a frame");
+    azos_mm::pager::reserve_obj(space, VA, VA + PAGE_SIZE, r).expect("the record");
+    azos_mm::vmm::map(pt, VA, frame, azos_arch_api::PagePerms::USER_RW).expect("the leaf");
+    assert_eq!(memobj::memobj_note_mapping_ref(1, r, space, VA, 1, memobj::MapAccess::RW), Ok(true));
+    let mut held = [0usize; 1];
+    let key = memobj::memobj_buffer_pin(1, r, 0, &mut held).expect("the ring's hold");
+
+    let child = fork(pt);
+    assert_eq!(write(pt, VA, 0x5A), frame, "the parent's store left the frame the ring holds");
+    // SAFETY: the held page of the object, which the test alone writes.
+    assert_eq!(unsafe { (held[0] as *const u8).read_volatile() }, 0x5A, "the ring reads other bytes than the program wrote");
+
+    exit(child);
+    memobj::memobj_buffer_unpin(r, key);
+    azos_mm::pager::release_range(space, VA, VA + PAGE_SIZE).expect("the record goes");
+    let _ = memobj::memobj_take_mapping_ref(1, r);
+    memobj::memobj_release_all(1);
     done(pt);
 }

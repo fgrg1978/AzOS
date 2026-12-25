@@ -182,7 +182,7 @@ pub fn capture_image(
     if crate::aslr_draw::STEP_BYTES != 0 {
         return None;
     }
-    let (lo, hi) = crate::process::image_page_range(hdr, 0)?;
+    let (lo, hi) = crate::process::image_page_range(hdr)?;
     let pages = azos_mm::image_frames::capture(child.user_pt, lo, hi, child.zero, max_frames)?;
     let a = child.aux;
     Some((pages, KeptImage {
@@ -388,6 +388,7 @@ pub fn spawn_prepare(
         } else {
             crate::task::ABI_LINUX
         },
+        parent: crate::current_task_tid(),
         ..TaskInit::default()
     };
     // `task_create` panics on a full pool, and `SYS_SPAWN_EX` is reachable from ring 3 in a loop.

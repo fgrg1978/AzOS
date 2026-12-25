@@ -74,6 +74,7 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
     );
     if let Some(t) = azos_topology::get() {
         say_package_signers(t, action == SourceAction::Signed);
+        azos_devhost::output_gate::say_bad_marks();
     }
     // A signed topology was admitted, with its memory reserved, before it
     // was published (`signed_candidate`). The built-in one is admitted here,

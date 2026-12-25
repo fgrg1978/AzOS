@@ -550,6 +550,29 @@ fn behind_by_100ms(tid: u32) -> (i64, u64) {
     (o.rate_ppb, o.mono_base + (100 * MS as u64 * SEC).div_ceil(slew.unsigned_abs()))
 }
 
+#[test]
+fn idle_timer_ends_ramp() {
+    let _g = serial();
+    let tid = setup();
+    let hz = azos_time::TIMER_FREQ;
+    let (rate, end_ns) = behind_by_100ms(tid);
+    let end = azos_abi::time::ns_to_ticks_ceil(end_ns, hz);
+    let sleeper = end + 60 * hz;
+    let idle = || azos_time::ramp_bounded_timer(azos_time::timer_arm::next_event(
+        azos_time::now(), Some(sleeper), azos_time::timer_arm::Cap::IdleCeiling, 0, 0, 60 * hz,
+    ));
+    assert_eq!(azos_time::clock_ramp_end(), end);
+    assert_eq!(idle(), end);
+    azos_drv_irqchip::clint::set_time(end - 1);
+    crate::clock::tick();
+    assert_eq!(azos_mm::vdso::clock_offsets().rate_ppb, rate);
+    azos_drv_irqchip::clint::set_time(idle());
+    crate::clock::tick();
+    assert_ne!(azos_mm::vdso::clock_offsets().rate_ppb, rate);
+    assert_eq!(azos_time::clock_ramp_end(), 0);
+    assert_eq!(idle(), sleeper);
+}
+
 /// **REAL never runs back across a ramp**: 10^4 reads 1 ms apart across the
 /// ramp's end, each 1 ms on less at most the ramp's rate; the end leaves the
 /// frequency as the rate, from the end.

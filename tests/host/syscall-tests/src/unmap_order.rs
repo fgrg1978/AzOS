@@ -5,15 +5,25 @@
 
 use std::sync::atomic::{AtomicI64, Ordering::SeqCst};
 
-/// The capability the sibling maps through, and the address it takes away first (0: none).
-static SIBLING: Mutex<(u64, usize)> = Mutex::new((0, 0));
+/// The capability the sibling maps through, the address it is after, and whether it unmaps what is there first.
+static SIBLING: Mutex<(u64, usize, bool)> = Mutex::new((0, 0, false));
 static SIBLING_VA: AtomicI64 = AtomicI64::new(0);
 
+/// The quarantine is over, and `va` is the lowest address ready: the next page goes there. `false`: `va` was not given back.
+fn ready_from(va: usize) -> bool {
+    super::returned(|r| {
+        while r.release_one() {}
+        r.take(0, va);
+        r.holds(va, va + PAGE_SIZE)
+    }) == Some(true)
+}
+
 fn sibling_maps(off: usize) {
-    let (cap, gone) = *SIBLING.lock().unwrap();
-    if gone != 0 {
-        assert_eq!(super::sys_munmap(gone as u64, PAGE_SIZE as u64), 0);
+    let (cap, at, unmap) = *SIBLING.lock().unwrap();
+    if unmap {
+        assert_eq!(super::sys_munmap(at as u64, PAGE_SIZE as u64), 0);
     }
+    assert!(ready_from(at), "the address was not given back");
     SIBLING_VA.store(crate::file_map::sys_file_mmap(cap, PAGE_SIZE as u64, off as u64, RW, SHARED), SeqCst);
 }
 
@@ -44,7 +54,7 @@ fn address_returns_after_booking() {
     assert_eq!(munmap_as(&a, spare, PAGE_SIZE), 0);
     touch(&a, lower);
     let obj = touch(&a, upper);
-    *SIBLING.lock().unwrap() = (fa, 0);
+    *SIBLING.lock().unwrap() = (fa, upper, false);
     *AT_WRITE.lock().unwrap() = Some(|| {
         assert_eq!(azos_sched::group::shim_mm_depth(), 0, "the layout lock is held while the device is waited for");
         sibling_maps(PAGE_SIZE);
@@ -75,7 +85,7 @@ fn swept_lease_spares_new_mapping() {
     let (f1, f2) = (open_as(&a, b'A', READ_WRITE), open_as(&a, b'A', READ_WRITE));
     let va = mmap_ok(&a, f1, PAGE_SIZE, 0, RW, SHARED);
     let obj = touch(&a, va);
-    *SIBLING.lock().unwrap() = (f2, va);
+    *SIBLING.lock().unwrap() = (f2, va, true);
     crate::file_lease::__set_after_sweep(Some(|| {
         crate::file_lease::__set_after_sweep(None);
         sibling_maps(PAGE_SIZE);

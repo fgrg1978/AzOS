@@ -346,30 +346,6 @@ if lint "mmio accessors lint"; then
     fi
 fi
 
-# The Linux leaf-driver limits lint (tools/lint/lx_limits.py), as the gate's rows do.
-if lint "lx limits lint"; then
-    printf "  %-26s" "lx limits lint..."
-    if out="$(python3 tools/lint/lx_limits.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/lx_limits.py 2>&1)"; then
-        echo ok
-    else
-        echo FAIL; fail=1
-        printf '%s\n' "$out" | red_head
-    fi
-fi
-
-# The foreign driver environment lint (tools/lint/driver_env_lint.py), as the gate's rows do.
-if lint "driver env lint"; then
-    printf "  %-26s" "driver env lint..."
-    if out="$(python3 tools/lint/driver_env_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/driver_env_lint.py 2>&1)"; then
-        echo ok
-    else
-        echo FAIL; fail=1
-        printf '%s\n' "$out" | red_head
-    fi
-fi
-
 # The Linux-off proof's own canaries (tools/lint/linux_off_proof.py --self-test): one injected
 # leftover of each kind, the positive control and the exception rows; the kernels are read by the
 # `linux off proof` gate rows, whose presets and failure lines the second test holds.
@@ -576,7 +552,7 @@ if lint "service hot lint"; then
 fi
 
 # No native crate (relobj, azmod, the kit, the kernel with every feature, the .az host) reaches a crate
-# of the Linux layer under crates/drivers/lx/ (tools/lint/native_lx_free_lint.py).
+# of the Linux layer (tools/lint/native_lx_free_lint.py).
 if lint "native lx-free lint"; then
     printf "  %-26s" "native lx-free lint..."
     if out="$(python3 tools/lint/native_lx_free_lint.py --self-test 2>&1)" \
@@ -747,8 +723,7 @@ lint "console judge lint" && { printf "  %-26s" "console judge lint..."; if out=
 lint "skip allowlist lint" && { printf "  %-26s" "skip allowlist lint..."; if out="$(python3 tools/gate/skip_allow.py --self-test 2>&1 && python3 tools/gate/skip_allow.py lint 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "executed-rows ledger lint" && { printf "  %-26s" "executed-rows ledger lint..."; if out="$(python3 tools/gate/ledger_check.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The Kconfig option index (tools/build/gen_config_index.py --check: Documentation/config.md's table
-# is what the Kconfig tree declares; regenerate with it when a symbol changes), the Zbc CRC fold constants crates/drivers/lx/glue/lxbase.c carries
-# (tools/build/lx_kbuild/zbc_crc_constants.py), and the absolute-claim scanner (tools/lint/claims_check.sh,
+# is what the Kconfig tree declares; regenerate with it when a symbol changes) and the absolute-claim scanner (tools/lint/claims_check.sh,
 # a review aid: its self-test only, the scan of the tree is by hand).
 lint "config index" && { printf "  %-26s" "config index..."; if out="$(python3 tools/build/gen_config_index.py --self-test 2>&1 && python3 tools/dev/config_doc_hint.py --self-test 2>&1 && python3 tools/build/gen_config_index.py --check 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # A gate pattern for a passing ktest ends in `$`, so `ok N - name # SKIP why` does not satisfy it.
@@ -764,7 +739,6 @@ lint "fast repeat" && { printf "  %-26s" "fast repeat..."; if out="$(python3 -B 
 # A row reaches a volume or a kernel another row also builds only through the helper that owns it, and the three ISAs' cells
 # enable the same programs.
 lint "gate shared outputs" && { printf "  %-26s" "gate shared outputs..."; if out="$(python3 -B tools/lint/gate_shared_lint.py --self-test 2>&1 && python3 -B tools/lint/gate_shared_lint.py 2>&1 && python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
-lint "zbc crc constants" && { printf "  %-26s" "zbc crc constants..."; if out="$(python3 tools/build/lx_kbuild/zbc_crc_constants.py --self-test 2>&1 && python3 tools/build/lx_kbuild/zbc_crc_constants.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | grep -v '^ZBC_' | red_head; fi; }
 lint "claims scanner" && { printf "  %-26s" "claims scanner..."; if out="$(bash tools/lint/claims_check.sh --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The board image's ELF list (tools/image/test_board_manifest.py): an orphan service (declared, not built
 # or not shipped) and an orphan ELF (on the disk, not declared); "board: volume = topology" boots only the good case.
@@ -867,6 +841,17 @@ if lint "unsafe rule"; then
     printf "  %-26s" "unsafe rule..."
     if out="$(python3 tools/lint/unsafe_rule.py --self-test 2>&1)" \
        && out="$(python3 tools/lint/unsafe_rule.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+# The unsafe address lint (tools/lint/unsafe_address.py): no new safe function that follows an address it is given.
+if lint "unsafe address"; then
+    printf "  %-26s" "unsafe address..."
+    if out="$(python3 tools/lint/unsafe_address.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/unsafe_address.py 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1
@@ -1127,8 +1112,6 @@ case " $suites " in *seccomp-tests*|*syscall-tests*)
 esac
 # micro/build.rs reads $AZOS_OUT/build/micro.config, which ci_check.sh makes; do it here too.
 case " $suites " in *micro-tests*) make -s micro-config </dev/null >/dev/null 2>&1 ;; esac
-# lx-loader-tests reads the lxtest modules from $AZOS_OUT/build/lx (`make lx-modules`), as its gate row builds them.
-case " $suites " in *lx-loader-tests*) make -s lx-modules </dev/null >/dev/null 2>&1 ;; esac
 # azmod-tests reads the signed INA219.AZ of each ISA from $AZOS_OUT/az (`make az MOD=ina219`), as its gate row builds it.
 case " $suites " in *azmod-tests*) make -s az MOD=ina219 </dev/null >/dev/null 2>&1 ;; esac
 # One target dir for every host suite, so the crates they share (abi, limits, decision, ...) compile once per

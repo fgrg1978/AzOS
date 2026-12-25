@@ -32,9 +32,9 @@ def main():
         def go(mode, isa, path):
             return subprocess.run([sys.executable, "-I", child, mode, isa, path], capture_output=True).returncode
 
-        def skips(isa, path, lanes):
+        def unrecorded(isa, path):
             r = subprocess.run([sys.executable, "-I", child, "check", isa, path], capture_output=True, text=True)
-            return r.returncode == 0 and r.stdout.count("SKIP") == lanes
+            return r.returncode if r.stderr.count("no baseline recorded") == 7 else 0
         base, same, over, gone, tcp_wide, tcp_far, pps_far, nicq_far = (os.path.join(d, n) for n in ("base", "same", "over", "gone", "tcp_wide", "tcp_far", "pps_far", "nicq_far"))
         log(base, 1000, 2000, 3000)
         log(same, 1020, 2000, 3000)
@@ -45,7 +45,7 @@ def main():
         log(pps_far, 1000, 2000, 3000, (1700, 2500))
         log(nicq_far, 1000, 2000, 3000, nicq=(800, 1080))
         cases = [
-            ("no baseline yet skips, and says so", 0 if skips("rv", base, 7) else 1, 0),
+            ("no baseline fails, and says so", unrecorded("rv", base), 1),
             ("record writes it", go("record", "rv", base), 0),
             ("the baseline itself passes", go("check", "rv", base), 0),
             ("2 per cent over is inside the tolerance", go("check", "rv", same), 0),
@@ -55,7 +55,7 @@ def main():
             ("13 per cent over on net-pps-64 fails", go("check", "rv", pps_far), 1),
             ("20 per cent over on nicq-rx-pps fails", go("check", "rv", nicq_far), 1),
             ("a lane missing from the log fails", go("check", "rv", gone), 1),
-            ("another ISA has no baseline yet and skips", 0 if skips("arm", base, 7) else 1, 0),
+            ("another ISA has no baseline and fails", unrecorded("arm", base), 1),
             ("an ISA with no network lane is refused", go("check", "x86", base), 2),
         ]
         bad = 0

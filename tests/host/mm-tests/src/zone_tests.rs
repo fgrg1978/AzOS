@@ -9,8 +9,8 @@ use azos_arch::mmu::PAGE_SIZE;
 use azos_common::error::KernelError;
 
 const MEGA: usize = 2 * 1024 * 1024;
-/// Room for the largest ring's run, a buddy block of 1024 frames, past the frame table.
-const PAGES: usize = 2048;
+/// The ring zone's share of it holds the largest ring's run.
+const PAGES: usize = 8192;
 const SIZE: usize = PAGES * PAGE_SIZE;
 
 fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -115,14 +115,61 @@ fn zone_exhaustion_is_a_refusal_and_frees_make_room() {
     let free0 = pmm::free_pages();
     let mut held = Vec::new();
     while let Ok(p) = pmm::alloc_page_zone(Zone::PageTable) { held.push(p); }
-    assert_eq!(held.len(), free0);
-    assert_eq!(pmm::zone_pages(Zone::PageTable), (0, free0), "a failed allocation grew nothing");
-    assert_eq!(pmm::alloc_page_zone(Zone::PageTable), Err(KernelError::OutOfMemory));
+    let own = held.len();
+    assert_eq!(own + drain_general().len(), free0);
+    assert_eq!(pmm::zone_pages(Zone::PageTable), (0, own), "a refused allocation grew nothing");
+    assert_eq!(pmm::alloc_page_zone(Zone::Ring), Err(KernelError::OutOfMemory), "no frame is left to grow by");
+    assert_eq!(pmm::zone_pages(Zone::Ring), (0, 0), "a failed allocation grew nothing");
     for p in held.drain(..) { pmm::try_free_page(p).unwrap(); }
-    assert_eq!(pmm::zone_pages(Zone::PageTable), (free0, free0));
-    assert_eq!(pmm::free_pages(), free0, "the zone's free frames are free, not leaked");
+    assert_eq!(pmm::zone_pages(Zone::PageTable), (own, own));
+    assert_eq!(pmm::free_pages(), own, "the zone's free frames are free, not leaked");
     assert_eq!(pmm::alloc_page(), Err(KernelError::OutOfMemory), "yet general allocation cannot take them");
     assert!(pmm::alloc_page_zone(Zone::PageTable).is_ok(), "the zone can");
+}
+
+/// With `PMM_ZONE_MAX_PAGES` at its default 0 a zone stops at its share of the RAM, and the rest of the RAM is still the others'.
+#[test]
+fn idle_zone_stops_at_share() {
+    let _g = serial();
+    for (z, percent) in [(Zone::PageTable, azos_limits::PMM_ZONE_PAGE_TABLE_PCT), (Zone::Ring, azos_limits::PMM_ZONE_RING_PCT)] {
+        init();
+        let share = match azos_limits::PMM_ZONE_MAX_PAGES as usize {
+            0 => PAGES * percent as usize / 100,
+            n => n,
+        };
+        assert_eq!(pmm::zone_bound(z), share);
+        let mut held = Vec::new();
+        while let Ok(p) = pmm::alloc_page_zone(z) { held.push(p); }
+        assert_eq!(held.len(), share, "{z:?}");
+        for p in held { pmm::try_free_page(p).unwrap(); }
+        assert_eq!(pmm::zone_pages(z), (share, share), "{z:?}: idle, and counted");
+        let (start, end) = pmm::descriptor_span();
+        assert_eq!(drain_general().len(), PAGES - (end - start) / PAGE_SIZE - share, "{z:?}: the rest is the general pool's");
+        assert!(pmm::alloc_run_zone(z, 2).is_ok(), "{z:?}: at the bound a pooled run still serves");
+    }
+}
+
+/// A run that would pass the bound is refused whole, and leaves the zone room for the ring that fits.
+#[test]
+fn run_past_share_refused() {
+    let _g = serial();
+    init();
+    let share = pmm::zone_bound(Zone::Ring);
+    let half = pmm::alloc_run_zone(Zone::Ring, share / 2).expect("a run under the share");
+    let left = share - share / 2;
+    assert_eq!(pmm::alloc_run_zone(Zone::Ring, left + 1), Err(KernelError::OutOfMemory));
+    assert_eq!(pmm::zone_pages(Zone::Ring), (0, share / 2), "the refused run is not counted");
+    assert!(pmm::alloc_run_zone(Zone::Ring, left).is_ok(), "up to the bound");
+    give_back(half, share / 2);
+}
+
+#[test]
+fn bound_never_overflows_or_vanishes() {
+    let percent = azos_limits::PMM_ZONE_PAGE_TABLE_PCT as usize;
+    assert_eq!(bound(Zone::PageTable, 1000, 0), 10 * percent);
+    assert_eq!(bound(Zone::PageTable, 0, 0), 1, "0 would be no bound");
+    assert!(bound(Zone::PageTable, usize::MAX, 0) >= usize::MAX / 100 * percent);
+    assert_eq!(bound(Zone::Ring, 1000, 7), 7, "a number the build gives is taken as it is");
 }
 
 #[test]

@@ -1,188 +1,59 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`: the kernel half of
-//! loading a relocatable module into a ring-3 server (stage
-//! L0b). Compiled with the `module-loader` feature, which the `lx-loader`
-//! feature (Kconfig `FOREIGN_DRIVERS_LX` + `LX_SERVER_SKELETON`: the digest
-//! table below) and the `az-modules` feature (Kconfig `AZ_MODULES`,
-//! [`verify_az`]: a native module admitted by its signature) turn on; without
-//! it both numbers are unassigned.
+//! `DOMAIN_MODULE_VERIFY`, `DOMAIN_MODULE_MAP_X` and `DOMAIN_MODULE_STARTED`:
+//! the kernel half of loading a native driver module (`.az`) into a ring-3
+//! host. Kconfig `AZ_MODULES`; without it the three numbers are unassigned.
 //!
-//! Two rules in this tree forbid the obvious loader: `sys_mmap` refuses
-//! `PROT_EXEC` and there is no `mprotect` (W^X by construction), and every
-//! executable is bound at exec to a SHA-256 the build computed. A module read
-//! from the boot volume is new code inside an already-running process, so
-//! neither rule covers it unless the kernel is asked. The reconciliation:
+//! `sys_mmap` refuses `PROT_EXEC` and there is no `mprotect`, so ring 3 can
+//! make no memory executable. A module is new code in a running process, and
+//! this is the only way in:
 //!
-//! 1. The server hands the module FILE bytes to `DOMAIN_MODULE_VERIFY`. The
-//!    kernel hashes them and looks the name up in [`MODULE_SHA256`], the
-//!    table `tools/build/module_hashes.py` generates into the kernel image (the
-//!    secure-boot-signed artefact). On a match it grants a one-shot token
-//!    bound to the caller's Domain and address space and to the
-//!    module's length; otherwise the
-//!    refusal is RECORDED (a count, `REFUSALS`, that numbers its console line).
-//!    The table is the only root of trust for module code: a name with no
-//!    row is refused like a wrong digest, and no manifest, key or runtime
-//!    list can add a row ([`crate::module_tokens::verdict`]).
-//! 2. The server relocates the module into its own anonymous memory
-//!    (`crates/drivers/lx/loader`), then calls `DOMAIN_MODULE_MAP_X` with the
-//!    token and the text range. The kernel consumes the token, checks the
-//!    range (at most the verified length rounded up to a page; every page
-//!    the caller's own private read-write page) and flips it read-write ->
-//!    read-execute in one PTE update per page (`vmm::set_user_range_exec`).
-//!    Nothing is ever writable and executable at once.
-//! 3. With Kconfig `LX_MODULE_POSTRELOC_DIGEST` the kernel also binds what
-//!    becomes executable. Modules are placed at exact addresses of the module
-//!    window and the relocation and ring-3 rewrite are deterministic, so the
-//!    build computes the digest of each module's text as relocated for its
-//!    address (`MODULE_POSTRELOC`, `module_postreloc.rs`). MAP_X refuses a
-//!    range that is not that address and length, then works in two phases:
-//!    the range is frozen read-only and NOT executable (shootdown, reclaimer
-//!    held off), hashed through the kernel's alias, and only on a match made
-//!    read-execute; on a mismatch it is unmapped and freed and the call is
-//!    refused with a recorded refusal and the calling server task ENDED
-//!    (`module_postreloc::outcome`; the supervisor decides about a restart). No thread can run a byte of it before
-//!    the digest has matched.
+//! 1. The host hands the module FILE bytes to VERIFY. The kernel hashes them
+//!    and judges the signature: a module key, no other role's, a binding
+//!    record that names the file, an epoch at or above the rollback floor. It
+//!    grants a one-shot token bound to the caller's Domain and address space,
+//!    to the module's length and to its binding record. A refusal is recorded.
+//! 2. The host relocates the module in its own memory at a slot of its binding
+//!    record, then calls MAP_X with the token and the text range. The range is
+//!    frozen read-only and NOT executable (shootdown, reclaimer held off),
+//!    hashed through the kernel's alias, and made read-execute only when it
+//!    hashes to the signed digest of that slot. On a mismatch it is unmapped,
+//!    the refusal is recorded and the host task ENDS
+//!    (`module_postreloc::outcome`). No thread runs a byte of it before the
+//!    digest has matched, and nothing is writable and executable at once.
+//! 3. The host says that the entry returned success, and the module's
+//!    rollback floor rises.
 //!
-//! 4. With Kconfig `LX_MODULE_MAP_PER_ID` VERIFY also asks what the hardware
-//!    present justifies. A class server may verify a leaf of its class that
-//!    an admitted device of that class matched (`Bus::foreign_modules_wanted`),
-//!    and what those leaves depend on (`MODULE_MAP`, `module_map.rs`); any
-//!    other module, listed or not, is refused with a recorded refusal. The
-//!    caller's class is its topology row's `lx_class`: a task with none
-//!    justifies nothing. With `LX_SERVER_PER_DEVICE` a server also serves one
-//!    leaf: the first it verifies pins it, and a second is refused.
-//!
-//! **Residual risk with the option off.** The digest covers the input bytes,
-//! not the relocated text: a server that is already compromised can write any
-//! code into the range between steps 1 and 2, bounded to one module's worth
-//! of pages per verification. **With the option on that risk is closed**: the
-//! only bytes that ever become executable are the ones the signed table lists
-//! for that module at that address (digest first, execute after). Relocating
-//! in the kernel instead would put a relocation engine that parses untrusted input in S-mode, which the driver
-//! placement rules rule out.
+//! The kernel does not relocate: that engine parses untrusted input, which
+//! stays out of supervisor mode.
 
-use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, Ordering};
-#[cfg(feature = "az-modules")]
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_abi::error::Status;
 use azos_abi::syscall_nr::{MODULE_MAX_BYTES, MODULE_NAME_MAX};
-#[cfg(feature = "az-modules")]
 use azos_azmod::binding;
 use azos_crypto::sha256;
 use azos_records::kprintln;
 use azos_arch::{ArchPlatform, ARCH};
 
-use azos_personality::driver_env::{self, FOREIGN_DRIVER_ENVS};
-
-use crate::module_map;
 use crate::module_postreloc::{self, Outcome, Verdict as Reloc};
-use crate::module_tokens::{self, Holder, Tokens, Verdict};
-
-// `MODULE_SHA256: &[(&str, [u8; 32])]`, generated by `tools/build/module_hashes.py`
-// (`make lx-modules`). One table per ISA: the module is compiled for one.
-#[cfg(all(feature = "lx-loader", target_os = "none", target_arch = "riscv64"))]
-include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs")); // missing? run `make $AZOS_OUT/build/module_hashes.rs` in the repo root
-#[cfg(all(feature = "lx-loader", target_os = "none", target_arch = "aarch64"))]
-include!(concat!(env!("AZOS_OUT"), "/build/module_hashes_aarch64.rs")); // missing? run `make $AZOS_OUT/build/module_hashes_aarch64.rs`
-#[cfg(all(feature = "lx-loader", target_os = "none", target_arch = "x86_64"))]
-include!(concat!(env!("AZOS_OUT"), "/build/module_hashes_x86_64.rs")); // missing? run `make $AZOS_OUT/build/module_hashes_x86_64.rs`
-#[cfg(all(feature = "lx-loader", target_os = "none", not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))))]
-compile_error!("lx-loader: no module digest table for this ISA (tools/build/module_hashes.py)");
-// Host builds: the riscv64 table.
-#[cfg(all(feature = "lx-loader", not(target_os = "none")))]
-include!(concat!(env!("AZOS_OUT"), "/build/module_hashes.rs"));
-// Native modules only (Kconfig AZ_MODULES without the Linux layer): no
-// generated table, no Linux module is listed, and a `.az` needs none.
-#[cfg(not(feature = "lx-loader"))]
-mod no_linux_tables {
-    pub const MODULE_SHA256: &[(&str, [u8; 32])] = &[];
-    pub const MODULE_POSTRELOC: &[(&str, u64, u64, [u8; 32])] = &[];
-    pub const MODULE_MAP: &[(&str, &str, &[&str])] = &[];
-    pub const MODULE_SLOTS: &[(&str, u64, u64, u64, u64)] = &[];
-}
-#[cfg(not(feature = "lx-loader"))]
-use no_linux_tables::*;
-
-/// The token row of a native module: no digest-table row, admitted by its
-/// signature ([`verify_az`]).
-const AZ_ROW: usize = usize::MAX;
-
-/// What makes a range executable for MAP_X, beyond the token.
-#[derive(Clone, Copy)]
-enum Bind {
-    /// Nothing more (a Linux module without LX_MODULE_POSTRELOC_DIGEST).
-    None,
-    /// The build's post-relocation digest table (LX_MODULE_POSTRELOC_DIGEST).
-    Table,
-    /// A native module's signed binding record: the text of this slot.
-    #[cfg(feature = "az-modules")]
-    Az(binding::Slot),
-}
-
-// `MODULE_POSTRELOC: &[module_postreloc::Row]`, in the same generated file.
-
-/// The environment whose digest, map and slot tables are generated into this
-/// kernel (`tools/build/module_hashes.py`, `tools/build/lx_module_map.py`).
-#[cfg(feature = "lx-loader")]
-const ENV: &driver_env::ForeignDriverEnv = &driver_env::LX;
-/// The base the slot table's addresses are counted from (none without it).
-#[cfg(feature = "lx-loader")]
-const SLOTS_BASE: usize = ENV.window.base;
-#[cfg(not(feature = "lx-loader"))]
-const SLOTS_BASE: usize = 0;
-
-/// Most modules one class server is handed (its row's, Kconfig
-/// `LX_MODULES_PER_SERVER`), and so most leaves its admitted devices may want
-/// at once: the build refuses a class whose whole list is longer
-/// (`tools/build/lx_module_map.py`). None without a foreign environment.
-#[cfg(feature = "lx-loader")]
-pub const PER_SERVER: usize = ENV.modules_per_server;
-#[cfg(not(feature = "lx-loader"))]
-pub const PER_SERVER: usize = 0;
-/// Longest entry of that list, in bytes (the row's).
-#[cfg(feature = "lx-loader")]
-const ARG_MAX: usize = ENV.module_arg_max;
-#[cfg(not(feature = "lx-loader"))]
-const ARG_MAX: usize = 0;
-#[cfg(feature = "lx-loader")]
-const _: () = assert!(PER_SERVER >= 1);
-#[cfg(feature = "lx-map-per-id")]
-const MAX_LEAVES: usize = PER_SERVER;
-
-/// Kconfig `LX_MODULE_POSTRELOC_DIGEST` (cargo feature `lx-postreloc`).
-const POSTRELOC: bool = cfg!(feature = "lx-postreloc");
+use crate::module_tokens::{self, Holder, Tokens};
 
 /// Live tokens at once, every module host's in one pool (Kconfig
 /// `MODULE_TOKENS`). A host verifies and maps one module at a time; the
 /// default four lets a few hosts start in parallel. One more is told `Busy`.
 const SLOTS: usize = azos_limits::MODULE_TOKENS;
-/// The foreign environments' shares (lx: Kconfig `LX_MODULE_TOKENS`): their
-/// servers pinned at once.
-const FOREIGN_TOKENS: usize = driver_env::token_slots(FOREIGN_DRIVER_ENVS);
-const _: () = assert!(FOREIGN_TOKENS <= SLOTS, "a foreign environment's token share is above MODULE_TOKENS");
 
-/// What a native module's token carries: its binding record and epoch, copied
+/// What a token carries: the module's binding record and epoch, copied
 /// from the bytes VERIFY hashed, never read again from the caller's memory.
-#[cfg(feature = "az-modules")]
 type Bound = (binding::Binding, u32);
-#[cfg(not(feature = "az-modules"))]
-type Bound = ();
 static TOKENS: azos_sync::SpinLock<Tokens<Bound, SLOTS>> =
     azos_sync::SpinLock::new(Tokens::new());
-/// The leaf each server has verified first (Kconfig `LX_SERVER_PER_DEVICE`).
-#[cfg(feature = "lx-server-per-device")]
-static PINS: azos_sync::SpinLock<module_map::Pins<FOREIGN_TOKENS>> = azos_sync::SpinLock::new(module_map::Pins::new());
 /// Native modules made executable whose host has not said its entry returned success: two texts per host (the running module's and its replacement's).
-#[cfg(feature = "az-modules")]
 static AZ_STARTING: azos_sync::SpinLock<azos_azmod::starting::Starting<{ 2 * SLOTS }>> = azos_sync::SpinLock::new(azos_azmod::starting::Starting::new());
 /// Set once a module ran whose rollback floor could not be kept. Never cleared.
-#[cfg(feature = "az-modules")]
 static FLOOR_UNKEPT: AtomicBool = AtomicBool::new(false);
 /// Kconfig `AZ_MODULE_FLOOR_STRICT`: a module whose floor could not be kept is stopped, not run on.
-#[cfg(feature = "az-modules")]
 pub const FLOOR_STRICT: bool = azos_limits::AZ_MODULE_FLOOR_STRICT;
 static NONCE: AtomicU32 = AtomicU32::new(0x4c58_0001);
 static REFUSALS: AtomicU32 = AtomicU32::new(0);
@@ -198,7 +69,6 @@ mod canaries {
     pub const TAMPER: u32 = 1;
     pub const SKIP: u32 = 2;
     pub const COMMIT_FIRST: u32 = 4;
-    pub const UNJUSTIFIED: u32 = 8;
     static ARMED: AtomicU32 = AtomicU32::new(0);
 
     pub fn arm(bits: u32) {
@@ -214,7 +84,6 @@ mod canaries {
     pub const TAMPER: u32 = 1;
     pub const SKIP: u32 = 2;
     pub const COMMIT_FIRST: u32 = 4;
-    pub const UNJUSTIFIED: u32 = 8;
     pub fn on(_: u32) -> bool {
         false
     }
@@ -224,30 +93,24 @@ fn canary(bit: u32) -> bool {
     canaries::on(bit)
 }
 
-/// Arm the module-loader gate canaries for this boot (kernel runtime names
-/// `lx-postreloc-tamper`, `lx-postreloc-skip`, `lx-postreloc-commit-first` and
-/// `lx-unjustified`, `kernel/src/canary_rt.rs`).
+/// Arm the module loader's gate canaries for this boot (kernel runtime names
+/// `module-text-tamper`, `module-text-skip` and `module-text-commit-first`,
+/// `kernel/src/canary_rt.rs`).
 #[cfg(feature = "canary-runtime")]
-pub fn arm_postreloc_canaries(tamper: bool, skip: bool, commit_first: bool, unjustified: bool) {
+pub fn arm_text_canaries(tamper: bool, skip: bool, commit_first: bool) {
     canaries::arm(
         u32::from(tamper) * canaries::TAMPER
             | u32::from(skip) * canaries::SKIP
-            | u32::from(commit_first) * canaries::COMMIT_FIRST
-            | u32::from(unjustified) * canaries::UNJUSTIFIED,
+            | u32::from(commit_first) * canaries::COMMIT_FIRST,
     );
 }
 
 /// Task `tid`, the caller, is exiting (the exit hook,
 /// `kernel/src/boot/sched/exit.rs`): the starts it never confirmed are
-/// recorded, its address space's unused token goes with the last thread in it,
-/// and the Domain's leaf pin with the Domain's last task. Returns how many
-/// tokens were dropped.
+/// recorded, and its address space's unused token goes with the last thread in
+/// it. Returns how many tokens were dropped.
 pub fn module_tokens_release(tid: u32) -> usize {
     starts_ended(tid);
-    #[cfg(feature = "lx-server-per-device")]
-    if !azos_sched::domain_shared(tid) {
-        let _ = module_tokens::as_caller(&PINS, caller, |pins, who| pins.release(who.domain));
-    }
     // The first thread of a process outlives the others.
     if azos_sched::current_proc_tid() != tid {
         return 0;
@@ -257,19 +120,16 @@ pub fn module_tokens_release(tid: u32) -> usize {
 
 /// The starts task `tid` never confirmed are recorded and dropped: its image is gone.
 fn starts_ended(tid: u32) {
-    #[cfg(feature = "az-modules")]
     crate::exec_grant::record_unconfirmed(tid, || {
         let (name, n, epoch) = AZ_STARTING.lock().release(tid)?;
         azos_records::kwarn!("[AZ] module {} epoch {}: its host ended before it confirmed the start", core::str::from_utf8(&name[..n]).unwrap_or("?"), epoch);
         Some(epoch)
     });
-    #[cfg(not(feature = "az-modules"))]
-    let _ = tid;
 }
 
 /// The process `tid`, the caller and by now its only thread, runs a new image
 /// (the exec hook, `kernel/src/boot/sched/task.rs`): the old one's unused token
-/// and unconfirmed starts go with it. The leaf pin is the Domain's and stays.
+/// and unconfirmed starts go with it.
 pub fn module_host_execed(tid: u32) {
     starts_ended(tid);
     TOKENS.lock().execed(tid);
@@ -281,23 +141,19 @@ fn caller() -> Option<Holder> {
     module_tokens::holder(azos_sched::current_task_tid(), azos_sched::current_proc_tid(), domain, azos_sched::current_aspace().map(|s| s.key()))
 }
 
-/// A driver swap has moved the module host `tid` from its own Domain, which ends
-/// without an exit, to the Domain `to`: its pin goes along, and an unused token
-/// is dropped (the host verifies again). Called after the move, so a verify in
-/// flight either stored its token before this or stores it for `to`.
-pub fn module_host_moved(tid: u32, from: u32, to: u32) {
-    #[cfg(feature = "lx-server-per-device")]
-    PINS.lock().moved(from, to);
-    #[cfg(not(feature = "lx-server-per-device"))]
-    let _ = (from, to);
+/// A driver swap has moved the module host `tid` to another Domain: an unused
+/// token is dropped (the host verifies again). Called after the move, so a
+/// verify in flight either stored its token before this or stores it for the
+/// new Domain.
+pub fn module_host_moved(tid: u32) {
     TOKENS.lock().release(tid);
 }
 
 /// The token word of a new grant to the caller. Positive, and never 0: slot
 /// index + 1 in the high half, nonce (odd) below.
-fn grant(max_pages: usize, row: usize, bound: Option<Bound>) -> Result<i64, Status> {
+fn grant(max_pages: usize, bound: Bound) -> Result<i64, Status> {
     let nonce = NONCE.fetch_add(0x9e37_79b9, Ordering::Relaxed) | 1;
-    let slot = module_tokens::as_caller(&TOKENS, caller, |t, who| t.grant(who, nonce, max_pages, row, bound))
+    let slot = module_tokens::as_caller(&TOKENS, caller, |t, who| t.grant(who, nonce, max_pages, bound))
         .ok_or(Status::Refused)?
         .ok_or(Status::Busy)?;
     Ok(((((slot as u64) + 1) << 32) | u64::from(nonce)) as i64)
@@ -314,211 +170,8 @@ pub fn caller_holds_token() -> bool {
     module_tokens::as_caller(&TOKENS, caller, |t, who| t.holds(who)).unwrap_or(false)
 }
 
-/// Does an admitted device justify `name` for the class server `tid` is
-/// (Kconfig `LX_MODULE_MAP_PER_ID`)? The reason when not. A task whose row
-/// names no class is justified for nothing.
-#[cfg(feature = "lx-map-per-id")]
-fn device_justifies(tid: u32, name: &[u8]) -> Result<(), module_map::PinRefusal> {
-    let row = crate::seed_row::row_of(tid);
-    let class = row.zip(azos_topology::get()).and_then(|(r, t)| t.tasks().get(r)).map_or("", |t| t.lx_class.as_str());
-    let name = core::str::from_utf8(name).map_err(|_| module_map::PinRefusal::Unjustified)?;
-    if class.is_empty() {
-        return Err(module_map::PinRefusal::Unjustified);
-    }
-    with_wanted(class, |leaves| {
-        #[cfg(feature = "lx-server-per-device")]
-        return module_tokens::as_caller(&PINS, caller, |pins, who| pins.permit(who.domain, MODULE_MAP, class, leaves, name))
-            .unwrap_or(Err(module_map::PinRefusal::Unjustified));
-        #[cfg(not(feature = "lx-server-per-device"))]
-        if module_map::justified(MODULE_MAP, class, leaves, name) { Ok(()) } else { Err(module_map::PinRefusal::Unjustified) }
-    })
-}
-
-/// Run `f` on the leaf modules the bus's admitted devices of `class` want.
-#[cfg(feature = "lx-map-per-id")]
-fn with_wanted<R>(class: &str, f: impl FnOnce(&[&str]) -> R) -> R {
-    let mut wanted = [azos_drv_bus::hwbus::Name::EMPTY; MAX_LEAVES];
-    let n = azos_drv_bus::hwbus::with(|b| b.foreign_modules_wanted(class, &mut wanted));
-    let mut leaves = [""; MAX_LEAVES];
-    for (l, w) in leaves.iter_mut().zip(&wanted[..n]) {
-        *l = w.as_str();
-    }
-    f(&leaves[..n])
-}
-
-/// The modules the server of a class loads, in load order: each entry
-/// `NAME`, or with Kconfig `LX_MODULE_MAP_PER_ID` `NAME:<text>:<data>`, the
-/// module's slots in pages from the window base, hex ([`class_list`]).
-pub struct ModuleList {
-    toks: [[u8; ARG_MAX]; PER_SERVER],
-    lens: [u8; PER_SERVER],
-    n: usize,
-}
-
-impl ModuleList {
-    pub const fn new() -> Self {
-        Self { toks: [[0; ARG_MAX]; PER_SERVER], lens: [0; PER_SERVER], n: 0 }
-    }
-
-    /// The entries, in load order.
-    pub fn iter(&self) -> impl Iterator<Item = &str> {
-        self.toks[..self.n].iter().zip(&self.lens).map(|(t, &l)| core::str::from_utf8(&t[..l as usize]).unwrap_or(""))
-    }
-}
-
-/// The list the server of `class` is handed, written to `out`. With Kconfig
-/// `LX_MODULE_MAP_PER_ID` the leaves of the admitted devices and what those
-/// need (with `LX_SERVER_PER_DEVICE`, the first device's leaf alone); without
-/// it every module of the class, placed one after the other.
-///
-/// A list longer than [`PER_SERVER`], or an entry over [`ARG_MAX`], is
-/// refused whole (`false`, `out` empty), said on the console and counted with
-/// the verify refusals: the server is handed nothing and loads nothing. The
-/// build refuses a map in which that can happen, so it is the last line, not
-/// the rule.
-pub fn class_list(class: &str, out: &mut ModuleList) -> bool {
-    out.n = 0;
-    let mut mods = [""; PER_SERVER];
-    #[cfg(feature = "lx-map-per-id")]
-    let n = with_wanted(class, |leaves| {
-        let leaves = if cfg!(feature = "lx-server-per-device") { &leaves[..leaves.len().min(1)] } else { leaves };
-        module_map::load_order(MODULE_MAP, class, Some(leaves), &mut mods)
-    });
-    #[cfg(not(feature = "lx-map-per-id"))]
-    let n = module_map::load_order(MODULE_MAP, class, None, &mut mods);
-    let (base, shift) = (SLOTS_BASE as u64, azos_limits::PAGE_SHIFT);
-    let fits = n.is_some_and(|n| {
-        mods[..n].iter().zip(out.toks.iter_mut().zip(out.lens.iter_mut())).all(|(name, (tok, len))| {
-            let mut w = Tok { b: tok, n: 0 };
-            let ok = match MODULE_SLOTS.iter().find(|s| s.0 == *name) {
-                Some(s) => write!(w, "{}:{:x}:{:x}", name, (s.1 - base) >> shift, (s.3 - base) >> shift),
-                None => write!(w, "{}", name),
-            };
-            *len = w.n as u8;
-            ok.is_ok()
-        })
-    });
-    if !fits {
-        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-        azos_records::kwarn!(
-            "[LX] module list REFUSED: class {} needs more than {} modules or an entry over {} bytes: its server is handed none (refusal {} RECORDED)",
-            class, PER_SERVER, ARG_MAX, prior + 1
-        );
-        return false;
-    }
-    out.n = n.unwrap_or(0);
-    true
-}
-
-/// A list entry's bytes, written in place; one that does not fit is an error.
-struct Tok<'a> {
-    b: &'a mut [u8],
-    n: usize,
-}
-
-impl core::fmt::Write for Tok<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.n + s.len();
-        self.b.get_mut(self.n..end).ok_or(core::fmt::Error)?.copy_from_slice(s.as_bytes());
-        self.n = end;
-        Ok(())
-    }
-}
-
-/// `DOMAIN_MODULE_VERIFY`: see `azos_abi::syscall_nr::DOMAIN_MODULE_VERIFY`.
-pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i64 {
-    if len == 0 || len > MODULE_MAX_BYTES || name_len == 0 || name_len as usize > MODULE_NAME_MAX {
-        return err(Status::Invalid);
-    }
-    let mut name = [0u8; MODULE_NAME_MAX];
-    let name_len = name_len as usize;
-    if azos_sched::UserSlice::<u8>::new(name_ptr, name_len).read_into(&mut name[..name_len]).is_err() {
-        return err(Status::Fault);
-    }
-    let name = &name[..name_len];
-    #[cfg(feature = "az-modules")]
-    if azos_azmod::is_module_name(name) {
-        return verify_az(buf, len, name);
-    }
-
-    // Hash straight from user memory in bounded chunks: no kernel buffer the
-    // size of the module, and an unreadable page anywhere fails the call.
-    let mut h = sha256::Sha256::new();
-    let mut chunk = [0u8; 256];
-    let mut done = 0u64;
-    while done < len {
-        let n = (len - done).min(chunk.len() as u64) as usize;
-        if azos_sched::UserSlice::<u8>::new(buf + done, n).read_into(&mut chunk[..n]).is_err() {
-            return err(Status::Fault);
-        }
-        h.update(&chunk[..n]);
-        done += n as u64;
-    }
-    let digest = h.finalize();
-    let tid = azos_sched::current_task_tid();
-
-    let verdict = module_tokens::verdict(MODULE_SHA256, name, &digest);
-    match verdict {
-        Verdict::Listed => {}
-        // Gate canary: a listed name is enough. `lx: module tamper refused`
-        // must go red with this on. A name with no row stays refused.
-        #[cfg(feature = "lx-verify-canary")]
-        Verdict::DigestNotInTable => {}
-        _ => {
-            let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-            crate::exec_grant::record_module_refusal(
-                tid,
-                crate::exec_grant::Basis::ModuleUnlisted,
-                u64::from_be_bytes([digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]]),
-            );
-            // The console line for the first few only: a ring-3 loop must not
-            // flood the UART. The counter keeps every one.
-            if prior < 8 {
-                let why = if verdict == Verdict::NoEntry { "no table entry" } else { "digest not in the table" };
-                azos_records::kwarn!(
-                    "[LX] module verify REFUSED: tid {} {} sha256 {:02x}{:02x}{:02x}{:02x}... {} (refusal {} RECORDED)",
-                    tid, core::str::from_utf8(name).unwrap_or("?"),
-                    digest[0], digest[1], digest[2], digest[3], why, prior + 1
-                );
-            }
-            return err(Status::Refused);
-        }
-    }
-
-    // Gate canary (`lx-unjustified`): a listed module is admitted whatever the
-    // admitted devices want.
-    #[cfg(feature = "lx-map-per-id")]
-    if let Err(why) = device_justifies(tid, name) {
-        if !(CANARY_RT && canary(canaries::UNJUSTIFIED)) {
-            let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-            if prior < 8 {
-                azos_records::kwarn!(
-                    "[LX] module verify REFUSED: tid {} {} {} (refusal {} RECORDED)",
-                    tid, core::str::from_utf8(name).unwrap_or("?"), why.text(), prior + 1
-                );
-            }
-            return err(Status::Refused);
-        }
-    }
-
-    let page = azos_arch::PAGE_SIZE as u64;
-    let max_pages = len.div_ceil(page) as usize;
-    let Some(row) = module_tokens::row_of(MODULE_SHA256, name) else { return err(Status::Refused) };
-    let token = match grant(max_pages, row, None) {
-        Ok(t) => t,
-        Err(e) => return err(e),
-    };
-    kprintln!(
-        "[LX] module verified: tid {} {} sha256 {:02x}{:02x}{:02x}{:02x}... ({} bytes, up to {} pages executable)",
-        tid, core::str::from_utf8(name).unwrap_or("?"),
-        digest[0], digest[1], digest[2], digest[3], len, max_pages
-    );
-    token
-}
-
 /// What the kernel trusts a native module by (Kconfig AZ_MODULES), installed
 /// by the boot ([`set_az_trust`]): nothing verifies until it is.
-#[cfg(feature = "az-modules")]
 pub struct AzTrust {
     /// `azos_azmod::kernel_verdict` with this device's module keys and the
     /// keys of the other roles (topology, update) a module may never be
@@ -531,46 +184,38 @@ pub struct AzTrust {
     pub raise_floor: fn(&[u8], u32) -> bool,
 }
 
-#[cfg(feature = "az-modules")]
 azos_common::ro_hook! {
     static AZ_TRUST: &'static AzTrust;
 }
 
 /// Install what native modules are trusted by. Called once at boot.
-#[cfg(feature = "az-modules")]
 pub fn set_az_trust(t: &'static AzTrust) {
     AZ_TRUST.set(t);
 }
 
-/// `DOMAIN_MODULE_VERIFY` of a native module (Kconfig AZ_MODULES): the file
-/// is an `RSIG` of kind module and its payload, and the signature by a module
-/// key over the payload is what grants the token ([`AzTrust`]). Nothing of
-/// the payload is parsed here; the host parses it after this call.
-#[cfg(feature = "az-modules")]
-fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
-    // A Linux class server's executable text is bound by the digest table
-    // (and, with LX_MODULE_POSTRELOC_DIGEST, by its relocated digest): it
-    // hosts no native module, whose text is bound by its file alone.
+/// `DOMAIN_MODULE_VERIFY`: see `azos_abi::syscall_nr::DOMAIN_MODULE_VERIFY`.
+/// The file is an `RSIG` of kind module and its payload; the signature by a
+/// module key over the payload is what grants the token ([`AzTrust`]). Nothing
+/// of the payload is parsed here; the host parses it after this call.
+pub fn sys_module_verify(buf: u64, len: u64, name_ptr: u64, name_len: u64) -> i64 {
+    if len == 0 || len > MODULE_MAX_BYTES || name_len == 0 || name_len as usize > MODULE_NAME_MAX {
+        return err(Status::Invalid);
+    }
+    let mut name = [0u8; MODULE_NAME_MAX];
+    let name_len = name_len as usize;
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(name_ptr, name_len).read_into(&mut name[..name_len]) {
+        return e.to_syscall_ret();
+    }
+    let name = &name[..name_len];
     let tid = azos_sched::current_task_tid();
-    #[cfg(feature = "lx-loader")]
-    let lx_server = crate::seed_row::row_of(tid)
-        .zip(azos_topology::get())
-        .and_then(|(r, t)| t.tasks().get(r))
-        .is_some_and(|t| !t.lx_class.is_empty());
-    #[cfg(not(feature = "lx-loader"))]
-    let lx_server = false;
-    if lx_server {
-        let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
-        crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleUnlisted, 0);
-        if prior < 8 {
-            azos_records::kwarn!("[AZ] module verify REFUSED: tid {} is a Linux class server (refusal {} RECORDED)", tid, prior + 1);
-        }
+    if !azos_azmod::is_module_name(name) {
+        az_refused(tid, name, azos_azmod::Refusal::Name, &[0; 32]);
         return err(Status::Refused);
     }
     let mut head = [0u8; azos_crypto::sig::RSIG_FILE_MAX];
     let head_len = (len as usize).min(head.len());
-    if azos_sched::UserSlice::<u8>::new(buf, head_len).read_into(&mut head[..head_len]).is_err() {
-        return err(Status::Fault);
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(buf, head_len).read_into(&mut head[..head_len]) {
+        return e.to_syscall_ret();
     }
     let wire = azos_crypto::sig::Rsig::parse(&head[..head_len]).map_or(len, |r| r.wire_len() as u64);
     let mut h = sha256::Sha256::new();
@@ -580,8 +225,8 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
     let mut done = wire.min(len);
     while done < len {
         let n = (len - done).min(chunk.len() as u64) as usize;
-        if azos_sched::UserSlice::<u8>::new(buf + done, n).read_into(&mut chunk[..n]).is_err() {
-            return err(Status::Fault);
+        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf + done, n).read_into(&mut chunk[..n]) {
+            return e.to_syscall_ret();
         }
         h.update(&chunk[..n]);
         let off = (done - wire) as usize;
@@ -600,7 +245,7 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
         }
     };
     let max_pages = (len - wire).div_ceil(azos_arch::PAGE_SIZE as u64) as usize;
-    let token = match grant(max_pages, AZ_ROW, Some(bound)) {
+    let token = match grant(max_pages, bound) {
         Ok(t) => t,
         Err(e) => return err(e),
     };
@@ -616,7 +261,6 @@ fn verify_az(buf: u64, len: u64, name: &[u8]) -> i64 {
 /// the first bytes of that payload (`bind`): signed by a module key and by no
 /// other role's ([`AzTrust`]), a binding record that names the file, an epoch
 /// at or above the rollback floor of the signed name.
-#[cfg(feature = "az-modules")]
 fn az_judge(
     head: &[u8],
     len: u64,
@@ -639,7 +283,6 @@ fn az_judge(
 
 /// A refused `.az`: recorded against `tid` (0: the kernel's own load) with
 /// the first bytes of its payload's SHA-256, and said on the console.
-#[cfg(feature = "az-modules")]
 fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &sha256::Digest) {
     let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
     crate::exec_grant::record_module_refusal(
@@ -663,7 +306,6 @@ fn az_refused(tid: u32, name: &[u8], why: azos_azmod::Refusal, digest: &sha256::
 /// ring 0 itself (Kconfig `AZ_MODULES_KERNEL`): the same checks
 /// ([`az_judge`]) on the file in kernel memory, recorded the same way, before
 /// any byte of the payload is parsed. Its epoch.
-#[cfg(feature = "az-modules")]
 pub fn verify_az_kernel(file: &[u8], name: &[u8]) -> Result<u32, azos_azmod::Refusal> {
     let len = file.len() as u64;
     let head = &file[..file.len().min(azos_crypto::sig::RSIG_FILE_MAX)];
@@ -692,13 +334,11 @@ pub fn verify_az_kernel(file: &[u8], name: &[u8]) -> Result<u32, azos_azmod::Ref
 /// Raise the rollback floor of the module `name` to `epoch`, now that its
 /// entry returned success (ring 0's host calls it; ring 3's goes through
 /// [`sys_module_started`]).
-#[cfg(feature = "az-modules")]
 pub fn raise_az_floor(name: &[u8], epoch: u32) -> bool {
     AZ_TRUST.get().map_or(true, |t| (t.raise_floor)(name, epoch))
 }
 
 /// A module's rollback floor could not be kept: a refusal record on `tid` (0: the kernel's own load) with the epoch, a console line, and the sticky mark [`az_floor_unkept`].
-#[cfg(feature = "az-modules")]
 pub fn note_floor_unkept(tid: u32, name: &[u8], epoch: u32) {
     FLOOR_UNKEPT.store(true, Ordering::Release);
     crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleFloor, u64::from(epoch));
@@ -706,7 +346,6 @@ pub fn note_floor_unkept(tid: u32, name: &[u8], epoch: u32) {
 }
 
 /// Whether a module has run since boot without its floor kept.
-#[cfg(feature = "az-modules")]
 pub fn az_floor_unkept() -> bool {
     FLOOR_UNKEPT.load(Ordering::Acquire)
 }
@@ -717,21 +356,17 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let slot = (token >> 32) as usize;
     let nonce = token as u32;
     // One attempt per verification, whatever happens below.
-    let Some((max_pages, row, az_granted)) = module_tokens::as_caller(&TOKENS, caller, |t, who| t.take(slot, who, nonce)).flatten() else {
+    let Some((max_pages, (bound, epoch))) = module_tokens::as_caller(&TOKENS, caller, |t, who| t.take(slot, who, nonce)).flatten() else {
         return err(Status::Refused);
     };
-    #[cfg(feature = "az-modules")]
-    let az_bound = az_granted.map(|g| g.0);
-    #[cfg(not(feature = "az-modules"))]
-    let az_bound: Option<()> = az_granted;
-    let module = if row == AZ_ROW { "az-module" } else { MODULE_SHA256.get(row).map_or("?", |r| r.0) };
+    let module = core::str::from_utf8(bound.name()).unwrap_or("?");
     let page = azos_arch::PAGE_SIZE as u64;
     if len == 0 || addr % page != 0 {
         return err(Status::Invalid);
     }
     let pages = len.div_ceil(page);
     if pages > max_pages as u64 {
-        azos_records::kwarn!("[LX] module map_x REFUSED: tid {} asked for {} pages, the token allows {}", tid, pages, max_pages);
+        azos_records::kwarn!("[AZ] module map_x REFUSED: tid {} asked for {} pages, the token allows {}", tid, pages, max_pages);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModulePages, addr);
         return err(Status::Invalid);
     }
@@ -741,27 +376,18 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         return err(Status::Invalid);
     }
     // Module text lives in a module window, where every relocation of it
-    // was checked to reach (the environment's row).
+    // was checked to reach.
     if !crate::module_window::contains(addr as usize, end as usize) {
-        azos_records::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is outside the module window", tid, addr, len);
+        azos_records::kwarn!("[AZ] module map_x REFUSED: tid {} range {:#x}+{:#x} is outside the module window", tid, addr, len);
         crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWindow, addr);
         return err(Status::Invalid);
     }
-    // A native module's text is bound by its signed binding record: the
-    // range must be the text of one of its slots, and hash to that slot's digest.
-    let bind = if row != AZ_ROW {
-        if POSTRELOC { Bind::Table } else { Bind::None }
-    } else if let Some(b) = az_slot(&az_bound, addr, pages * page) {
-        b
-    } else {
-        refuse_postreloc(tid, module, addr, "the range is not a text placement the module's binding record names");
+    // The signed binding record binds the text: the range must be one of its
+    // slots' and hash to that slot's digest.
+    let Some(slot) = bound.slot_at(addr, pages * page).copied() else {
+        refuse_text(tid, module, addr, "the range is not a text placement the module's binding record names");
         return err(Status::Refused);
     };
-    if matches!(bind, Bind::Table) && module_postreloc::placement(MODULE_POSTRELOC, module.as_bytes(), addr, pages * page) != Reloc::Placed {
-        refuse_postreloc(tid, module, addr, "the range is not the text placement the build computed");
-        return err(Status::Refused);
-    }
-    let postreloc = !matches!(bind, Bind::None);
     let pt = azos_sched::current_user_pt();
     if pt == 0 {
         return err(Status::Refused);
@@ -777,7 +403,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let frozen = match azos_mm::vmm::freeze_user_range(pt, addr as usize, end as usize) {
         Ok(f) => f,
         Err(_) => {
-            azos_records::kwarn!("[LX] module map_x REFUSED: tid {} range {:#x}+{:#x} is not the caller's own private RW memory", tid, addr, len);
+            azos_records::kwarn!("[AZ] module map_x REFUSED: tid {} range {:#x}+{:#x} is not the caller's own private RW memory", tid, addr, len);
             crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleMemory, addr);
             return err(Status::Invalid);
         }
@@ -787,13 +413,13 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let mut v = addr as usize;
     while v < end as usize {
         if azos_mm::vmm::user_write_would_be_permitted(pt, v) || azos_mm::vmm::user_exec_is_set(pt, v) {
-            azos_records::kerr!("[LX] module map_x REFUSED: tid {} page {:#x} is not frozen read-only; range unmapped", tid, v);
+            azos_records::kerr!("[AZ] module map_x REFUSED: tid {} page {:#x} is not frozen read-only; range unmapped", tid, v);
             frozen.abort(crate::handlers::own_books());
             return err(Status::Invalid);
         }
         v += page as usize;
     }
-    // Gate canary (`lx-postreloc-commit-first`): execute first, hash after,
+    // Gate canary (`module-text-commit-first`): execute first, hash after,
     // as a kernel without the two phases would.
     let (frozen, committed) = if CANARY_RT && canary(canaries::COMMIT_FIRST) {
         frozen.commit();
@@ -801,22 +427,18 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     } else {
         (Some(frozen), false)
     };
-    if postreloc && frozen.is_some() {
-        kprintln!("[LX] module text frozen read-only, not executable: tid {} {} hashed before it can run", tid, module);
+    if frozen.is_some() {
+        kprintln!("[AZ] module text frozen read-only, not executable: tid {} {} hashed before it can run", tid, module);
     }
-    let outcome = if postreloc {
-        module_postreloc::outcome(text_verdict(pt, module, bind, addr as usize, end as usize))
-    } else {
-        Outcome::Admit
-    };
+    let outcome = module_postreloc::outcome(text_verdict(pt, &slot, addr as usize, end as usize));
     if outcome != Outcome::Admit {
-        refuse_postreloc(tid, module, addr, "the text about to run is not the relocated text the build computed");
+        refuse_text(tid, module, addr, "the text about to run is not the relocated text the module's signature binds");
         match frozen {
             Some(f) => f.abort(crate::handlers::own_books()),
             None => { azos_mm::vmm::unmap_user_range_and_free_tracking(pt, addr as usize, end as usize, &mut [], crate::handlers::own_books()); }
         }
         if outcome == Outcome::Terminate {
-            azos_records::kerr!("[LX] module map_x TERMINATED the server: tid {} {} (exit {})", tid, module, module_postreloc::TAMPER_EXIT_STATUS);
+            azos_records::kerr!("[AZ] module map_x TERMINATED the server: tid {} {} (exit {})", tid, module, module_postreloc::TAMPER_EXIT_STATUS);
             drop(_mm);
             drop(_reclaim_off);
             azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
@@ -835,7 +457,7 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
     let mut va = addr as usize;
     while va < end as usize {
         if azos_mm::vmm::user_write_would_be_permitted(pt, va) {
-            azos_records::kerr!("[LX] module map_x W^X VIOLATED: tid {} page {:#x} is writable after the flip; range unmapped", tid, va);
+            azos_records::kerr!("[AZ] module map_x W^X VIOLATED: tid {} page {:#x} is writable after the flip; range unmapped", tid, va);
             crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModuleWx, addr);
             azos_mm::vmm::unmap_user_range_and_free_tracking(pt, addr as usize, end as usize, &mut [], crate::handlers::own_books());
             return err(Status::Invalid);
@@ -843,19 +465,16 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
         va += page as usize;
     }
     sync_icache(pt, addr as usize, end as usize);
-    kprintln!("[LX] module text mapped RX: tid {} {:#x}..{:#x} ({} pages, W^X read back)", tid, addr, end, pages);
+    kprintln!("[AZ] module text mapped RX: tid {} {:#x}..{:#x} ({} pages, W^X read back)", tid, addr, end, pages);
     // A native module that is now executable waits for its host to say the
     // entry returned success ([`sys_module_started`]): its floor rises then.
     drop(_mm);
     drop(_reclaim_off);
-    #[cfg(feature = "az-modules")]
-    if let Some((b, epoch)) = az_granted {
-        if !AZ_STARTING.lock().arm(tid, addr, b.name(), epoch) {
-            note_floor_unkept(tid, b.name(), epoch);
-            if FLOOR_STRICT {
-                azos_records::kerr!("[AZ] module map_x ENDED the host: tid {} has no slot to wait for its entry", tid);
-                azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
-            }
+    if !AZ_STARTING.lock().arm(tid, addr, bound.name(), epoch) {
+        note_floor_unkept(tid, bound.name(), epoch);
+        if FLOOR_STRICT {
+            azos_records::kerr!("[AZ] module map_x ENDED the host: tid {} has no slot to wait for its entry", tid);
+            azos_sched::task_exit_with_code(module_postreloc::TAMPER_EXIT_STATUS);
         }
     }
     0
@@ -865,51 +484,32 @@ pub fn sys_module_map_x(token: u64, addr: u64, len: u64) -> i64 {
 /// `1` when the store could not keep it and the posture lets the module run (recorded, and [`az_floor_unkept`] set); `Refused` when it could not and the posture
 /// stops the module (Kconfig `AZ_MODULE_FLOOR_STRICT`: the host unloads it); `Invalid` when no module of the caller waits at `addr`, or after the first call for it.
 pub fn sys_module_started(addr: u64) -> i64 {
-    #[cfg(feature = "az-modules")]
-    {
-        let tid = azos_sched::current_task_tid();
-        let Some((name, n, epoch)) = AZ_STARTING.lock().take(tid, addr) else { return err(Status::Invalid) };
-        if raise_az_floor(&name[..n], epoch) {
-            return 0;
-        }
-        note_floor_unkept(tid, &name[..n], epoch);
-        if FLOOR_STRICT { err(Status::Refused) } else { 1 }
+    let tid = azos_sched::current_task_tid();
+    let Some((name, n, epoch)) = AZ_STARTING.lock().take(tid, addr) else { return err(Status::Invalid) };
+    if raise_az_floor(&name[..n], epoch) {
+        return 0;
     }
-    #[cfg(not(feature = "az-modules"))]
-    {
-        let _ = addr;
-        err(Status::Unsupported)
-    }
+    note_floor_unkept(tid, &name[..n], epoch);
+    if FLOOR_STRICT { err(Status::Refused) } else { 1 }
 }
 
-/// The slot of a native module's binding record whose text is `[addr, addr + len)`.
-#[cfg(feature = "az-modules")]
-fn az_slot(b: &Option<binding::Binding>, addr: u64, len: u64) -> Option<Bind> {
-    b.as_ref().and_then(|b| b.slot_at(addr, len)).map(|s| Bind::Az(*s))
-}
-#[cfg(not(feature = "az-modules"))]
-fn az_slot(_: &Option<()>, _: u64, _: u64) -> Option<Bind> {
-    None
-}
-
-/// A MAP_X refused by the post-relocation digest: recorded, counted with the
+/// A MAP_X refused by the binding record: recorded, counted with the
 /// verify refusals, and its console line limited the same way.
-fn refuse_postreloc(tid: u32, module: &str, addr: u64, why: &str) {
+fn refuse_text(tid: u32, module: &str, addr: u64, why: &str) {
     let prior = REFUSALS.fetch_add(1, Ordering::Relaxed);
     crate::exec_grant::record_module_refusal(tid, crate::exec_grant::Basis::ModulePostReloc, addr);
     if prior < 8 {
-        azos_records::kwarn!("[LX] module map_x REFUSED: tid {} {}: {} (refusal {} RECORDED)", tid, module, why, prior + 1);
+        azos_records::kwarn!("[AZ] module map_x REFUSED: tid {} {}: {} (refusal {} RECORDED)", tid, module, why, prior + 1);
     }
 }
 
 /// Do the pages of `[start, end)`, read through the kernel's alias of each
-/// frame, hash to the digest the build computed for `module` (or, for a
-/// native module, the one its binding record names for the slot)? The pages
+/// frame, hash to the digest the binding record names for `slot`? The pages
 /// are frozen read-only and not executable, so no store can change them under
 /// the hash and none has run.
-fn text_verdict(pt: usize, module: &str, bind: Bind, start: usize, end: usize) -> Reloc {
+fn text_verdict(pt: usize, slot: &binding::Slot, start: usize, end: usize) -> Reloc {
     let page = azos_arch::PAGE_SIZE;
-    // Gate canary (runtime name `lx-postreloc-tamper`): flip one bit of the
+    // Gate canary (runtime name `module-text-tamper`): flip one bit of the
     // first frame, as a server writing after relocation would have left it.
     if CANARY_RT && canary(canaries::TAMPER) {
         if let Some(pa) = azos_mm::vmm::translate_user(pt, start, false) {
@@ -927,16 +527,11 @@ fn text_verdict(pt: usize, module: &str, bind: Bind, start: usize, end: usize) -
         h.update(unsafe { core::slice::from_raw_parts(k as *const u8, page) });
         va += page;
     }
-    // Gate canary (`lx-postreloc-skip`): the compare is not made.
+    // Gate canary (`module-text-skip`): the compare is not made.
     if CANARY_RT && canary(canaries::SKIP) {
         return Reloc::Match;
     }
-    let got = h.finalize();
-    match bind {
-        #[cfg(feature = "az-modules")]
-        Bind::Az(slot) => if binding::text_matches(&slot, &got) { Reloc::Match } else { Reloc::Tampered },
-        _ => module_postreloc::judge(MODULE_POSTRELOC, module.as_bytes(), &got),
-    }
+    if binding::text_matches(slot, &h.finalize()) { Reloc::Match } else { Reloc::Tampered }
 }
 
 /// Make the instruction fetch of EVERY hart see the bytes the server wrote

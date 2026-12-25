@@ -213,9 +213,6 @@ pub struct PerCpuRemote<T> {
     init: Option<unsafe fn(*mut T)>,
 }
 
-// SAFETY: the table is atomics. What a `T` allows across CPUs is the owner's contract, as for the static array this replaces.
-unsafe impl<T> Sync for PerCpuRemote<T> {}
-
 impl<T> PerCpuRemote<T> {
     const UNSET: AtomicPtr<T> = AtomicPtr::new(core::ptr::without_provenance_mut(POISON));
 

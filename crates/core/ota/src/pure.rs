@@ -857,6 +857,8 @@ pub enum RecvRefusal {
     Storage,
     /// There is no boot record to go by ([`MetaLoss`]).
     NoRecord,
+    /// The hardware floor is lost and this build then takes no update (`floor::OnLoss`).
+    FloorUnknown,
 }
 
 /// May the kernel-only receive replace the inactive slot? Same guards as the system switch, except floors. Safe mode

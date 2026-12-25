@@ -56,7 +56,7 @@ volume="$out/build/disk-aarch64-system$signed.img"
 [ -f "$kernel" ] && [ -f "$volume" ] || { echo "vmmd withhold: make build left no kernel or volume under $out/build"; exit 1; }
 cp "$volume" "$out/boot.img"
 
-while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+qemu_wait
 # EL1: no `virtualization=on`, as `make qemu` boots.
 "$(dirname "$0")/qemu_a64.py" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -m 1G -nographic \
     -global virtio-mmio.force-legacy=false \

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""What the per-ISA QEMU launchers (qemu_a64.py, qemu_x86.py) share."""
+"""What the per-ISA QEMU launchers (qemu_a64.py, qemu_x86.py) and the PATH tap (qemu_tap.py) share."""
 
 import os
 import sys
+
+X86_TCG = "X86_TCG"  # how an x86_64 row says that it needs TCG: the reason, in the environment
 
 
 def option(args, names):
@@ -49,17 +51,21 @@ def named_accels(args):
     return choices
 
 
-def note(isa, accel, args):
-    """Tag the row's verdict with the accelerator it ran under.
+def note(isa, args):
+    """Tag the row's verdict with the accelerator of one boot.
 
-    The launcher appends `<isa>:<accel>` to `$CI_QTAP_REG.accel`; the gate reads it
-    when it records the row's verdict and prints the totals at the end.
+    qemu_tap.py appends `<isa>:<accel>` to `$CI_QTAP_REG.accel`; the gate reads it when it records the
+    row's verdict and prints the totals at the end. A question to QEMU (`-L help`, `-M none`) boots nothing.
     """
     reg = os.environ.get("CI_QTAP_REG")
-    if reg:
-        if accel is None:
-            choices = named_accels(args)
-            # With a fallback list, only QEMU knows which accelerator initialized.
-            accel = choices[0] if len(choices) == 1 else "named"
-        with open(reg + ".accel", "a", encoding="utf-8") as f:
-            f.write(f"{isa}:{accel}\n")
+    if not reg or option(args, ("-M", "-machine")) == "none" or any(a.split(",")[-1] == "help" for a in args):
+        return
+    with open(reg + ".accel", "a", encoding="utf-8") as f:
+        f.write(f"{isa}:{running_accel(args)}\n")
+
+
+def running_accel(args):
+    """The accelerator of a final argument list: QEMU takes TCG when none is named."""
+    choices = named_accels(args) or ["tcg"]
+    # With a fallback list, only QEMU knows which accelerator initialized.
+    return choices[0] if len(choices) == 1 else "named"

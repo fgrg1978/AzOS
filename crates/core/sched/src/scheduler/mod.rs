@@ -562,11 +562,12 @@ pub(crate) fn set_current_trap_reflection(reflected: bool) {
 static PER_CPU: [PerCpuSched; MAX_CPUS] = [const { EMPTY_CPU }; MAX_CPUS];
 
 /// Boot-allocated scheduler state for each possible CPU. Remote enqueues write
-/// the queues; the wake counters occupy their own cache line and have one writer.
+/// the queues and the pressure cells; the wake counters occupy their own cache line and have one writer.
 #[repr(C)]
 pub(crate) struct PerCpuQueues {
     queues: [PrioQueue; NUM_PRIORITIES],
     wakes: WakeCounters,
+    psi: psi_hooks::PsiCells,
 }
 
 pub(crate) static PER_CPU_QUEUES: azos_percpu::PerCpuRemote<PerCpuQueues> =
@@ -670,7 +671,7 @@ unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
             q.push_back(&RQ_LINKS, idx, count);
             let bm = &PER_CPU[cpu].ready_bitmap;
             bm.store(bm.load(Ordering::Relaxed) | (1 << prio), Ordering::Relaxed);
-            psi_ready(idx);
+            psi_ready(cpu, idx);
             true
         }
     }
@@ -739,7 +740,7 @@ unsafe fn cpu_dequeue_as<const WITH_RUNNING: bool>(cpu: usize) -> Option<usize> 
     }
     // The only pop, so the only place `queued` is released. Left set, the task can never be enqueued again.
     if idx < MAX_TASKS {
-        psi_unready(idx);
+        psi_unready(cpu, idx);
         task_ref(idx).queued.store(false, Ordering::Release);
     }
     Some(idx)
@@ -805,7 +806,7 @@ unsafe fn cpu_take_idle(cpu: usize) -> Option<usize> {
     }
     let idx = idx?;
     if idx < MAX_TASKS {
-        psi_unready(idx);
+        psi_unready(cpu, idx);
         task_ref(idx).queued.store(false, Ordering::Release);
     }
     Some(idx)
@@ -1993,30 +1994,16 @@ pub fn set_task_user_info(idx: usize, task_satp: u64, aspace: Option<azos_mm::as
     }
 }
 
-/// Payload first, then the `Release` flag. `expected_tid` under `POOL_LOCK`: a delayed parent must not publish another task's entry, or that child `sret`s into the wrong address space. `false`: the child is gone, nothing written.
-pub fn set_task_fork_ctx(
-    idx: usize,
-    expected_tid: u32,
-    entry: u64,
-    user_sp: u64,
-    satp: u64,
-    regs: &crate::task::UserRegs,
-) -> bool {
-    publish_fork_ctx(idx, expected_tid, ChildStart::Unheld, entry, user_sp, satp, regs)
-}
-
 enum ChildStart {
-    Unheld,
-    Spawn,
+    Run,
     Cancel(StopReason),
 }
 
-fn publish_fork_ctx(
-    idx: usize, tid: u32, start: ChildStart, entry: u64, user_sp: u64, satp: u64, regs: &crate::task::UserRegs,
-) -> bool {
+/// Payload first, then the `Release` flag, then the queue: the child finds its context the first time it runs.
+fn publish_child(idx: usize, tid: u32, entry: u64, user_sp: u64, satp: u64, regs: &crate::task::UserRegs) -> bool {
     // A native caller neither stores nor restores the clobbered registers, so an earlier trap's values would leak into the child. The child starts with them zero. A Linux frame is copied whole.
     let clear = azos_limits::SYSCALL_LEAN_ENTRY && !current_is_foreign();
-    finish_child(idx, tid, start, |task| {
+    finish_child(idx, tid, ChildStart::Run, |task| {
         task.fork_entry   = entry;
         task.fork_user_sp = user_sp;
         task.fork_satp    = satp;
@@ -2030,24 +2017,20 @@ fn publish_fork_ctx(
 }
 
 fn finish_child(idx: usize, tid: u32, start: ChildStart, prepare: impl FnOnce(&mut Task)) -> bool {
-    let held = !matches!(start, ChildStart::Unheld);
     // SAFETY: the pool lock pins the checked identity during context publication.
     // Only the creator can enqueue a Held child, and the queue lock covers first dispatch.
     unsafe {
         {
             let _pool = PoolGuard::acquire();
-            if !slot_holds(idx, tid) || (TASKS[idx].state() == TaskState::Held) != held {
-                return false;
-            }
-            if held && PARENT_TID[idx].load(Ordering::Relaxed) != current_task_tid() {
+            if !held::held_by(idx, tid, current_task_tid()) {
                 return false;
             }
             prepare(task_mut(idx));
         }
-        match start {
-            ChildStart::Unheld => return true,
-            ChildStart::Cancel(reason) if !task_stop(tid, true, reason) => return false,
-            _ => {}
+        if let ChildStart::Cancel(reason) = start {
+            if !task_stop(tid, true, reason) {
+                return false;
+            }
         }
         let t = &TASKS[idx];
         let cpu = pick_target_cpu(t.affinity(), t.priority.load(Ordering::Relaxed), idx);
@@ -2077,7 +2060,7 @@ fn clear_syscall_clobbers(r: &mut crate::task::UserRegs) {
     azos_arch::ArchPlatform::fork_regs_clear_clobbers(&azos_arch::ARCH, r);
 }
 
-/// `Acquire` pairs with [`set_task_fork_ctx`]'s `Release`. `None`: the parent has not published yet.
+/// `Acquire` pairs with [`publish_child`]'s `Release`. `None`: taken already.
 /// By value, onto the kernel stack. The restore runs after `csrw satp`, and the kernel `.bss` is not something this path may assume is mapped. The stack is: `csrw sscratch, sp` already relies on that. 256 bytes, once per fork.
 pub fn take_current_task_fork_ctx() -> Option<(u64, u64, u64, crate::task::UserRegs)> {
     let idx = my_idx();
@@ -2177,7 +2160,7 @@ unsafe fn cpu_remove_at(cpu: usize, idx: usize, prio: usize) -> bool {
         if !cfg!(feature = "eevdf-late-unlink-canary") {
             ktest_late_waker_window(cpu, idx);
         }
-        psi_unready(idx);
+        psi_unready(cpu, idx);
         // the task no longer occupies a queue slot, so release the
         // invariant — otherwise the re-enqueue at its new priority (the whole
         // point of this call) is refused as a duplicate and the task is lost.
@@ -2356,7 +2339,7 @@ pub fn ktest_take_stale(tid: u32) -> Result<(), &'static str> {
             let bm = &PER_CPU[cpu].ready_bitmap;
             bm.store(bm.load(Ordering::Relaxed) & !(1 << prio), Ordering::Relaxed);
         }
-        psi_unready(idx);
+        psi_unready(cpu, idx);
         task.queued.store(false, Ordering::Release);
         let before = fairq::tree_stats().recovered;
         let mut taken = 0;
@@ -2509,7 +2492,7 @@ use crate::domain;
 #[cfg(feature = "driver-swap")]
 mod adopt;
 #[cfg(feature = "driver-swap")]
-pub use adopt::task_adopt_domain;
+pub use adopt::{task_adopt_domain, Adopted};
 mod donation;
 mod cpu_lock;
 use cpu_lock::{cpu_lock_free, cpu_lock_try, CpuLockGuard, CpuLockIrqsOff};

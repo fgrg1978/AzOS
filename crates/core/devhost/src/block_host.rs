@@ -6,7 +6,7 @@ use azos_abi::cap::ty;
 use azos_abi::cap::{CapPerms};
 use azos_abi::error::Status;
 use azos_devif::block::{self as wire, BlankDisk, INSTALL_TARGET, SECTOR_BYTES};
-use azos_drv_api::block::{BlockError, DiskName, DiskPath, IdKind};
+use azos_drv_api::block::{BlockError, DiskName, IdKind};
 use azos_drv_block::install::{self, Answer, Blank, Erase, Why};
 use azos_drv_block::registry::{self, Disk, Miss};
 use azos_devif::{outcome, Out};
@@ -34,21 +34,22 @@ azos_common::ro_hook! {
     static ERASED: fn(&DiskName, Erase);
 }
 
+azos_common::ro_hook! {
+    /// A blank disk a person said yes to was looked at again: which, and whether it is open.
+    static OPENED: fn(&DiskName, bool);
+}
+
 /// Installed once at boot, in a build that has [`install::ON`]. `show` answers an outcome code when it cannot.
-pub fn set_install_hooks(show: fn(&Blank) -> Result<(), u32>, look: fn(), erased: fn(&DiskName, Erase)) {
+pub fn set_install_hooks(show: fn(&Blank) -> Result<(), u32>, look: fn(), erased: fn(&DiskName, Erase), opened: fn(&DiskName, bool)) {
     SHOW.set(show);
     LOOK.set(look);
     ERASED.set(erased);
+    OPENED.set(opened);
 }
 
 fn blank_disk(b: Blank) -> BlankDisk {
     BlankDisk {
         name: b.name.digest(),
-        at: match b.name.path {
-            DiskPath::Pci { function, port } => function as u64 | port.map_or(0, |p| p as u64 + 1) << 32,
-            DiskPath::Mmio(base) => base | wire::BLANK_AT_MMIO,
-            DiskPath::Usb { controller, port, route, unit } => wire::BLANK_AT_USB | (unit as u64) << 48 | (controller as u64) << 40 | (port as u64) << 32 | route as u64,
-        },
         id: *b.name.id.padded(),
         id_kind: match b.name.id.kind() {
             IdKind::Serial => wire::BLANK_ID_SERIAL,
@@ -85,7 +86,7 @@ impl BlockServer {
         match show(&disk) {
             Ok(()) => Out::ok(()),
             Err(code) => {
-                install::answer(disk.question, false);
+                install::answer(disk.question, false, 0);
                 Out::err(code)
             }
         }
@@ -148,14 +149,18 @@ impl azos_devif::Block for BlockServer {
             look();
         }
         // Here, and not where the answer was heard: this task can wait for any disk.
-        if let (Some((name, how)), Some(erased)) = (install::erase_due(self.0.tid), ERASED.get()) {
+        if let (Some((name, how)), Some(erased)) = (install::erase_due(self.0.tid, azos_time::now_ms()), ERASED.get()) {
             erased(&name, how);
+        }
+        if let (Some((name, open)), Some(opened)) = (install::open_due(self.0.tid), OPENED.get()) {
+            opened(&name, open);
         }
         Out::ok(match install::answered() {
             Answer::None => wire::ASKED_NOTHING,
             Answer::Waiting => wire::ASKED_WAITING,
             Answer::Open => wire::ASKED_OPEN,
             Answer::Refused => wire::ASKED_REFUSED,
+            Answer::NotDone => wire::ASKED_NOT_DONE,
             Answer::Erased(Erase::Whole) => wire::ASKED_ERASED | wire::ASKED_WHOLE,
             Answer::Erased(_) => wire::ASKED_ERASED,
             Answer::Erasing(part) => wire::ASKED_ERASING | (part as u32) << 16,

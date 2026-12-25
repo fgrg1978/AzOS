@@ -1795,6 +1795,33 @@ fn erased_login_is_no_login() {
     assert_eq!(first_difference(&t, &u), Some("erased login"));
 }
 
+fn login_file(minor: u16, extra: &str) -> &'static str {
+    leak(format!("format = \"1.{minor}\"\n[login.alice]\nid = 1\nssh_key = [\"{}\"]\n{extra}[login.bob]\nid = 2\nssh_key = [\"{}\"]\n", hex_key(1), hex_key(2)))
+}
+
+#[test]
+fn login_admin_round_trip() {
+    use azos_topology::parser::LOGIN_ADMIN_MINOR as NOW;
+    let (t, r) = parse(login_file(NOW, "admin = true\n"));
+    assert_eq!(r, Ok(()));
+    assert_eq!([t.logins()[0].admin, t.logins()[1].admin], [true, false]);
+    assert_eq!(round_trip(&t), None);
+    assert_eq!(first_difference(&t, &parse(login_file(NOW, "")).0), Some("login"));
+    for bad in ["admin = false\n", "admin = 1\n", "admin = true\nadmin = true\n"] {
+        assert_eq!(parse(login_file(NOW, bad)).1, Err(ParseError::BadValue), "{bad}");
+    }
+    let erased = leak(format!("format = \"1.{NOW}\"\n[login.alice]\nid = 1\nerased = true\nadmin = true\n"));
+    assert_eq!(parse(erased).1, Err(ParseError::BadValue));
+}
+
+/// A reader of an older minor would take the row for a plain user's.
+#[test]
+fn login_admin_needs_its_minor() {
+    use azos_topology::parser::LOGIN_ADMIN_MINOR as NOW;
+    assert_eq!(parse(login_file(NOW - 1, "admin = true\n")).1, Err(ParseError::UnknownField));
+    assert_eq!(parse(login_file(NOW - 1, "")).1, Ok(()));
+}
+
 /// An erased row that outlived the topology would erase that account again and refuse its name in the next one.
 #[test]
 fn clear_forgets_erased_logins() {

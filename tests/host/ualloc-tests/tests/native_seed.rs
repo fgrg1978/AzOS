@@ -78,39 +78,35 @@ mod mem {
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Prot(u8);
     impl Prot {
-        pub const NONE: Self = Self(0);
         pub const READ_WRITE: Self = Self(3);
     }
 
-    /// A bump arena: calls come back adjacent unless `gap` opens a page before the next body.
     pub struct Arena {
         base: usize,
         next: usize,
-        pub gap: bool,
-        pub maps: Vec<(usize, usize, Prot)>,
+        pub maps: Vec<(usize, usize)>,
         pub unmaps: Vec<(usize, usize)>,
     }
-    pub static ARENA: Mutex<Arena> = Mutex::new(Arena { base: 0, next: 0, gap: false, maps: Vec::new(), unmaps: Vec::new() });
+    pub static ARENA: Mutex<Arena> = Mutex::new(Arena { base: 0, next: 0, maps: Vec::new(), unmaps: Vec::new() });
     const BYTES: usize = 4 << 20;
 
-    pub fn map_anon(len: usize, prot: Prot) -> Result<NonNull<u8>, ()> {
+    /// The library's contract: the body, inside a page on each side that is never handed to anything else.
+    pub fn map_guarded(len: usize, prot: Prot) -> Result<NonNull<u8>, ()> {
+        assert_eq!((prot, len % super::PAGE_SIZE), (Prot::READ_WRITE, 0));
         let mut a = ARENA.lock().unwrap();
         if a.base == 0 {
             // SAFETY: non-zero size, power-of-two alignment.
             a.base = unsafe { std::alloc::alloc_zeroed(std::alloc::Layout::from_size_align(BYTES, super::PAGE_SIZE).unwrap()) } as usize;
             a.next = a.base;
         }
-        if prot == Prot::READ_WRITE && std::mem::take(&mut a.gap) {
-            a.next += super::PAGE_SIZE;
-        }
-        let at = a.next;
-        a.next += len;
+        let at = a.next + super::PAGE_SIZE;
+        a.next = at + len + super::PAGE_SIZE;
         assert!(a.next <= a.base + BYTES, "arena exhausted");
-        a.maps.push((at, len, prot));
+        a.maps.push((at, len));
         Ok(NonNull::new(at as *mut u8).unwrap())
     }
 
-    pub unsafe fn unmap_anon(at: NonNull<u8>, len: usize) -> Result<(), ()> {
+    pub unsafe fn unmap_guarded(at: NonNull<u8>, len: usize) -> Result<(), ()> {
         ARENA.lock().unwrap().unmaps.push((at.as_ptr() as usize, len));
         Ok(())
     }
@@ -159,15 +155,6 @@ fn arena() -> MutexGuard<'static, mem::Arena> {
     mem::ARENA.lock().unwrap()
 }
 
-/// The last three maps are a guard, a body and a guard, back to back; returns the body.
-fn guarded(maps: &[(usize, usize, mem::Prot)]) -> (usize, usize) {
-    let [(g0, l0, p0), (b, len, pb), (g1, l1, p1)] = maps[maps.len() - 3..] else { unreachable!() };
-    assert_eq!((p0, pb, p1), (mem::Prot::NONE, mem::Prot::READ_WRITE, mem::Prot::NONE), "{maps:x?}");
-    assert_eq!((l0, l1), (PAGE_SIZE, PAGE_SIZE));
-    assert_eq!((g0 + PAGE_SIZE, b + len), (b, g1), "the guards are not adjacent to the body");
-    (b, len)
-}
-
 #[test]
 fn spawn_seed_without_grant() {
     let (_serial, heap) = heap();
@@ -207,24 +194,16 @@ fn lock_waiter_sleeps() {
     assert!(waits.iter().all(|&t| t == futex::WAIT_FOREVER), "{waits:?}");
 }
 
+/// A large allocation is a mapping of its own between two guards, and its free gives back that mapping, guards and all.
 #[test]
-fn large_maps_have_adjacent_guards() {
+fn large_allocation_is_guarded() {
     let (_serial, heap) = heap();
+    let maps = arena().maps.len();
     let p = heap.malloc(LARGE, 8) as usize;
-    let (b, len) = guarded(&arena().maps);
-    assert!(p >= b && p + LARGE <= b + len);
-
-    // A set that comes back apart is dropped (its body unmapped) and mapped again.
-    let (n, u) = {
-        let mut a = arena();
-        a.gap = true;
-        (a.maps.len(), a.unmaps.len())
-    };
-    let q = heap.malloc(LARGE, 8) as usize;
-    let a = arena();
-    assert_eq!(a.maps.len() - n, 6, "{:x?}", &a.maps[n..]);
-    let (apart, apart_len, _) = a.maps[n + 1];
-    assert_eq!(a.unmaps[u..], [(apart, apart_len)]);
-    let (b, len) = guarded(&a.maps);
-    assert!(q >= b && q + LARGE <= b + len);
+    let (at, len) = arena().maps[maps];
+    assert_eq!(arena().maps.len(), maps + 1, "one call");
+    assert!(p >= at && p + LARGE <= at + len);
+    let unmaps = arena().unmaps.len();
+    heap.free(p as *mut u8);
+    assert_eq!(arena().unmaps[unmaps..], [(at, len)]);
 }

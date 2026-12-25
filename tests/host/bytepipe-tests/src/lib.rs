@@ -15,7 +15,7 @@
 
 #[cfg(test)]
 mod tests {
-    use azos_bytepipe::{BytePipe, End, PipeError, Slept, Sys, PIPE_BUF};
+    use azos_bytepipe::{BytePipe, End, Header, PipeError, Scatter, SharedMap, Slept, Sys, PIPE_BUF};
 
     /// The ring of most tests: the smallest one allowed (`PIPE_BUF` bytes).
     const DEFAULT_CAP: u32 = 4096;
@@ -40,15 +40,13 @@ mod tests {
     }
 
     impl Sys for Futex {
-        fn wait(&self, addr: usize, expected: u32) -> Slept {
+        fn wait(&self, word: &AtomicU32, expected: u32) -> Slept {
             self.waits.fetch_add(1, Ordering::Relaxed);
             if self.churn.load(Ordering::SeqCst) {
                 return Slept::Again;
             }
             let g = self.m.lock().unwrap();
-            // SAFETY: `addr` is a word of a live test region.
-            let cur = unsafe { &*(addr as *const AtomicU32) }.load(Ordering::SeqCst);
-            if cur != expected {
+            if word.load(Ordering::SeqCst) != expected {
                 return Slept::Again;
             }
             // As the kernel futex: the value is compared first, then a pending signal or stop ends the wait.
@@ -121,9 +119,13 @@ mod tests {
         fn base(&self) -> usize {
             (self.mem.as_ptr() as usize + 63) & !63
         }
+        /// The first `len` bytes. Every test keeps the region longer than what it makes of this.
+        fn map(&self, len: usize) -> SharedMap<'static> {
+            // SAFETY: as said, and `new` leaves room for the ring after `base` is aligned.
+            unsafe { SharedMap::from_mapping(self.base(), len) }.unwrap()
+        }
         fn pipe(&self, cap: u32) -> BytePipe {
-            // SAFETY: the region outlives the pipe in every test below.
-            unsafe { BytePipe::init(self.base(), cap).unwrap() }
+            BytePipe::init(self.map(BytePipe::region_bytes(cap)), cap).unwrap()
         }
     }
 
@@ -218,15 +220,11 @@ mod tests {
         let r = Region::new(DEFAULT_CAP);
         let _p = r.pipe(DEFAULT_CAP);
         let bytes = BytePipe::region_bytes(DEFAULT_CAP);
-        // SAFETY: the region is live and big enough.
-        unsafe {
-            assert!(BytePipe::open(r.base(), bytes).is_some());
-            assert!(BytePipe::open(r.base(), bytes - 1).is_none(), "a mapping shorter than the geometry");
-            assert!(BytePipe::open(r.base() + 8, bytes).is_none(), "misaligned");
-        }
-        let z = Region::new(DEFAULT_CAP);
-        // SAFETY: as above; a zeroed region is not a pipe.
-        assert!(unsafe { BytePipe::open(z.base(), bytes) }.is_none());
+        assert!(BytePipe::open(r.map(bytes)).is_some());
+        assert!(BytePipe::open(r.map(bytes - 1)).is_none(), "a mapping shorter than the geometry");
+        assert!(BytePipe::init(r.map(bytes - 1), DEFAULT_CAP).is_none(), "a pipe longer than its mapping");
+        assert!(BytePipe::init(r.map(bytes), DEFAULT_CAP / 2).is_none(), "a ring below PIPE_BUF");
+        assert!(BytePipe::open(Region::new(DEFAULT_CAP).map(bytes)).is_none(), "a zeroed region is not a pipe");
         assert_eq!(BytePipe::cap_for(8192), Some(4096));
         assert_eq!(BytePipe::cap_for(256 + 65536), Some(65536));
         assert_eq!(BytePipe::cap_for(256 + 4095), None);
@@ -778,6 +776,28 @@ mod tests {
         assert_eq!(lock_word(&r, WLOCK).load(Ordering::SeqCst), held_by(9) | 2, "the peer's word is not taken");
     }
 
+    /// A lock word nobody will open does not keep a caller that asked not to wait.
+    ///
+    /// **Canary** `bytepipe-lock-ignores-nonblock`: the lock wait never asks `nonblock`.
+    #[test]
+    fn held_lock_yields_to_nonblock() {
+        let _w = wd();
+        let (r, p, f) = mk(DEFAULT_CAP);
+        assert_eq!(p.write(&*f, b"kept", true), Ok(4));
+        for off in [WLOCK, RLOCK] {
+            lock_word(&r, off).store(held_by(9), Ordering::SeqCst);
+        }
+        // Every wait ends at once, so what is counted is the waits.
+        f.churn.store(true, Ordering::SeqCst);
+        let before = f.waits.load(Ordering::SeqCst);
+        let f2 = f.clone();
+        let rx = blocked(move || (p.write(&*f2, b"x", true), p.read(&*f2, &mut [0u8; 8], true)));
+        let got = rx.recv_timeout(Duration::from_secs(4)).expect("neither call waits for the lock to open");
+        assert_eq!(got, (Err(PipeError::WouldBlock), Err(PipeError::WouldBlock)));
+        assert_eq!(f.waits.load(Ordering::SeqCst) - before, 2, "one wait each");
+        assert_eq!(p.len(), 4);
+    }
+
     /// A signal does not end a lock wait: the caller gets the lock when its
     /// holder's death opens it, and writes.
     #[test]
@@ -885,16 +905,12 @@ mod tests {
     }
 
     #[test]
-    fn kernel_view_needs_magic_alignment() {
+    fn kernel_view_needs_magic() {
         let _w = wd();
         let (r, p, _f) = mk(DEFAULT_CAP);
-        // SAFETY: the region is live; a zeroed one is not a pipe.
-        unsafe {
-            assert!(azos_bytepipe::Header::at(r.base()).is_some());
-            assert!(azos_bytepipe::Header::at(r.base() + 8).is_none(), "misaligned");
-            let z = Region::new(DEFAULT_CAP);
-            assert!(azos_bytepipe::Header::at(z.base()).is_none(), "no magic: no pipe");
-        }
+        assert!(Header::at(r.map(256)).is_some());
+        assert!(Header::at(r.map(255)).is_none(), "shorter than a header");
+        assert!(Header::at(Region::new(DEFAULT_CAP).map(256)).is_none(), "no magic: no pipe");
         assert_eq!(p.header().readers(), 1);
         assert_eq!(p.header().writers(), 1);
     }
@@ -927,6 +943,11 @@ mod tests {
         (pages, addrs)
     }
 
+    fn scatter(page: usize, frames: &[usize]) -> Option<Scatter> {
+        // SAFETY: live pages of `frames()`, which each test keeps to its end.
+        unsafe { Scatter::new(page, frames) }
+    }
+
     /// The kernel's view of a pipe whose pages are not one run
     /// (`open_scattered`) moves the bytes where the ring-3 view of the same
     /// region would, across the page edges and the wrap of the ring.
@@ -936,16 +957,12 @@ mod tests {
     /// and the frame checks fail.
     #[test]
     fn scattered_region_carries_like_flat() {
-        use azos_bytepipe::Scatter;
         let (_keep, addrs) = frames();
         let cap = BytePipe::cap_for(5 * 4096).unwrap();
         assert_eq!(cap, 16384);
-        // SAFETY: the first page, 4096 bytes, nobody else holds it; `init`
-        // writes the header only.
-        unsafe { BytePipe::init(addrs[0], cap) }.unwrap();
-        let sc = Scatter::new(4096, &addrs).unwrap();
-        // SAFETY: five live pages of one region.
-        let p = unsafe { BytePipe::open_scattered(sc) }.expect("the header names a pipe");
+        let sc = scatter(4096, &addrs).unwrap();
+        BytePipe::init_scattered(sc, cap).unwrap();
+        let p = BytePipe::open_scattered(sc).expect("the header names a pipe");
         let f = Futex::default();
         let pattern = |seed: usize, n: usize| (0..n).map(|i| (seed + i * 7) as u8).collect::<Vec<u8>>();
         let mut at = 0usize; // bytes written so far = the stream position
@@ -968,20 +985,17 @@ mod tests {
     /// header states, is refused by the scattered view as the flat one does.
     #[test]
     fn scattered_view_refuses_like_flat() {
-        use azos_bytepipe::Scatter;
         let (_keep, addrs) = frames();
-        let sc = Scatter::new(4096, &addrs).unwrap();
-        // SAFETY: five live pages of one region (all zero: no magic).
-        assert!(unsafe { BytePipe::open_scattered(sc) }.is_none(), "no magic, no pipe");
+        let sc = scatter(4096, &addrs).unwrap();
+        assert!(BytePipe::open_scattered(sc).is_none(), "no magic, no pipe");
         let cap = BytePipe::cap_for(5 * 4096).unwrap();
-        // SAFETY: the header page only.
-        unsafe { BytePipe::init(addrs[0], cap) }.unwrap();
-        let short = Scatter::new(4096, &addrs[..2]).unwrap();
-        // SAFETY: two live pages.
-        assert!(unsafe { BytePipe::open_scattered(short) }.is_none(), "the geometry needs more pages");
-        assert!(Scatter::new(4096, &[]).is_none() && Scatter::new(4000, &addrs).is_none());
-        assert!(Scatter::new(128, &addrs).is_none(), "the first frame alone must hold the ring header");
-        assert!(Scatter::new(256, &addrs).is_some());
+        BytePipe::init_scattered(sc, cap).unwrap();
+        let short = scatter(4096, &addrs[..2]).unwrap();
+        assert!(BytePipe::open_scattered(short).is_none(), "the geometry needs more pages");
+        assert!(BytePipe::init_scattered(short, cap).is_none(), "nor is it laid out there");
+        assert!(scatter(4096, &[]).is_none() && scatter(4000, &addrs).is_none());
+        assert!(scatter(128, &addrs).is_none(), "the first frame alone must hold the ring header");
+        assert!(scatter(256, &addrs).is_some());
     }
 }
 

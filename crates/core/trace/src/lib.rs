@@ -8,7 +8,8 @@
 //! CSR, DAIF, and RFLAGS are touched directly, so the tracer does not trip `LAT_TRACE`.
 
 use azos_abi::trace::*;
-use azos_rings::region::trace::{entries_fit, region_init, TraceProducer, TraceRecord, POLICY_DROP, POLICY_OVERWRITE, TS_CYCLES, TS_TIMEBASE};
+use azos_rings::region::trace::{entries_fit, region_bytes, region_init, TraceGeometry, TraceProducer, TraceRecord, POLICY_DROP, POLICY_OVERWRITE, TS_CYCLES, TS_TIMEBASE};
+use azos_rings::region::SharedMap;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
@@ -53,7 +54,7 @@ const _: () = assert!(!ENABLED || RING_ENTRIES.is_power_of_two(), "KTRACE_RING_E
 const _: () = assert!(TRACE_CLASSES <= 32);
 
 #[repr(C, align(64))]
-struct Producer(UnsafeCell<TraceProducer>);
+struct Producer(UnsafeCell<TraceProducer<'static>>);
 // SAFETY: slot `i` is only touched by CPU `i` with its interrupts masked
 // (`record`), or by `install` before any other CPU can record.
 unsafe impl Sync for Producer {}
@@ -244,8 +245,8 @@ mod isa {
 
 
 /// Call once at boot, while only the boot CPU runs.
-/// `base` is a kernel address covering `region_bytes(ncpu, entries)` bytes. It need not be zeroed.
-pub fn install(base: usize, ncpu: u32, entries: u32, ts_hz: u64) {
+/// `map` holds `region_bytes(ncpu, entries)` bytes. It need not be zeroed.
+pub fn install(map: SharedMap<'static>, ncpu: u32, entries: u32, ts_hz: u64) {
     let policy = if OVERWRITE { POLICY_OVERWRITE } else { POLICY_DROP };
     if !ENABLED || ncpu == 0 || ncpu as usize > MAX_CPUS || !entries_fit(entries, policy) {
         return;
@@ -254,24 +255,28 @@ pub fn install(base: usize, ncpu: u32, entries: u32, ts_hz: u64) {
         if TS_IS_CYCLES { TS_CYCLES } else { TS_TIMEBASE },
         if TS_IS_CYCLES { 0 } else { ts_hz },
     );
-    region_init(base, ncpu, entries, policy, hz, src, CLASSES);
+    region_init(map, ncpu, entries, policy, hz, src, CLASSES);
     for cpu in 0..ncpu {
         // SAFETY: no CPU records before the mask below is set, and only
         // the boot CPU runs.
-        if let Some(slot) = producer(cpu as usize) {
-            unsafe { *slot.0.get() = TraceProducer::attach(base, cpu, entries) };
+        if let (Some(slot), Some(p)) = (producer(cpu as usize), TraceProducer::attach(map, cpu, entries)) {
+            unsafe { *slot.0.get() = p };
         }
     }
     NCPU.store(ncpu, Ordering::Relaxed);
     ENTRIES.store(entries, Ordering::Relaxed);
-    REGION.store(base, Ordering::Release);
+    REGION.store(map.base(), Ordering::Release);
     set_mask(BOOT_MASK);
 }
 
-/// Kernel address, ring count, and entries per ring, after `install`.
-pub fn region() -> Option<(usize, u32, u32)> {
-    let b = REGION.load(Ordering::Acquire);
-    (b != 0).then(|| (b, NCPU.load(Ordering::Relaxed), ENTRIES.load(Ordering::Relaxed)))
+/// The region, ring count, and entries per ring, after `install`.
+pub fn region() -> Option<(SharedMap<'static>, u32, u32)> {
+    // 0 until `install`, and no map has a null base.
+    let base = REGION.load(Ordering::Acquire);
+    let (ncpu, entries) = (NCPU.load(Ordering::Relaxed), ENTRIES.load(Ordering::Relaxed));
+    // SAFETY: `install` was given these bytes for good, and stored the base last.
+    let map = unsafe { SharedMap::from_mapping(base, region_bytes(ncpu, entries)) }?;
+    Some((map, ncpu, entries))
 }
 
 /// Classes enabled right now.
@@ -281,11 +286,11 @@ pub fn mask() -> u32 {
 
 /// Previous mask. Uncompiled classes are dropped. Nothing is recorded until [`install`].
 pub fn set_mask(m: u32) -> u32 {
-    let base = REGION.load(Ordering::Acquire);
-    let m = if base == 0 { 0 } else { m & CLASSES };
+    let head = region().and_then(|(map, ..)| map.words());
+    let m = if head.is_none() { 0 } else { m & CLASSES };
     let prev = MASK.0.swap(m, Ordering::AcqRel);
-    if base != 0 {
-        azos_rings::region::trace::TraceGeometry::set_mask(base, m, isa::ts());
+    if let Some(head) = head {
+        TraceGeometry::set_mask(head, m, isa::ts());
     }
     prev
 }
@@ -314,15 +319,16 @@ pub fn record(event: u16, a0: u32, a1: u32, a2: u32, a3: u32) {
     isa::irq_restore(s);
 }
 
+/// `cpu`'s producer, to read. This races that CPU: a word read is old or new, and a record mid-rewrite is skipped.
+fn look(cpu: usize) -> Option<&'static TraceProducer<'static>> {
+    // SAFETY: read-only, and any value of its words is a valid one.
+    producer(cpu).map(|slot| unsafe { &*slot.0.get() })
+}
+
 /// The last `n` records, oldest first, ignoring the reader's tail.
-/// This races a live CPU. A record mid-rewrite is skipped.
+/// This races a live CPU ([`look`]).
 pub fn for_each_recent(cpu: usize, n: u32, mut f: impl FnMut(&TraceRecord)) {
-    let Some(slot) = producer(cpu) else { return };
-    // SAFETY: read-only; see the doc.
-    let p = unsafe { &*slot.0.get() };
-    if !p.is_live() {
-        return;
-    }
+    let Some(p) = look(cpu).filter(|p| p.is_live()) else { return };
     let head = p.head();
     let n = n.min(ENTRIES.load(Ordering::Relaxed)).min(head);
     for i in head.wrapping_sub(n)..head {
@@ -334,14 +340,7 @@ pub fn for_each_recent(cpu: usize, n: u32, mut f: impl FnMut(&TraceRecord)) {
 
 /// `(records written, drops)` for `cpu`. Racy against that CPU's producer.
 pub fn cpu_stats(cpu: usize) -> (u32, u32) {
-    match producer(cpu) {
-        // SAFETY: read-only snapshot of two words.
-        Some(slot) => unsafe {
-            let p = &*slot.0.get();
-            (p.head(), p.drops())
-        },
-        None => (0, 0),
-    }
+    look(cpu).map_or((0, 0), |p| (p.head(), p.drops()))
 }
 
 

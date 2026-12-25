@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use azos_usb::dwc2::regs::*;
-use azos_usb::hw::{Clock, DmaBuf, Memory};
+use azos_usb::hw::{Clock, DmaBuf, Memory, Quarantine};
 
 use crate::devices::DevRef;
 
@@ -85,10 +85,8 @@ pub struct St2 {
     pub xacterr_next: Vec<(u8, u8)>,
     pub fault: Option<String>,
     halts_stuck: bool,
-    /// `free_region` keeps the memory from now on ([`Memory::quarantine`]).
-    quarantined: bool,
-    /// Regions the driver gave back after the quarantine.
-    leaked: u32,
+    /// What `free_region` keeps ([`Memory::quarantine`]).
+    kept: Quarantine,
     /// Channel runs started: (address, endpoint address, transfer size).
     pub runs: Vec<(u8, u8, u32)>,
 }
@@ -530,8 +528,7 @@ impl Hw2 {
                 xacterr_next: Vec::new(),
                 fault: None,
                 halts_stuck: false,
-                quarantined: false,
-                leaked: 0,
+                kept: Quarantine::new(),
                 runs: Vec::new(),
             }),
             now: Cell::new(0),
@@ -596,7 +593,7 @@ impl Hw2 {
     }
     /// Regions the driver gave back after its controller died.
     pub fn leaked(&self) -> u32 {
-        self.st.borrow().leaked
+        self.st.borrow().kept.kept().0
     }
     /// Is the bus address memory the driver still holds?
     pub fn mapped(&self, bus: u64) -> bool {
@@ -654,6 +651,9 @@ impl Memory for Mem2 {
 
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
         let mut st = self.0.st.borrow_mut();
+        if st.kept.is_on() {
+            return None;
+        }
         let align = align.max(4096);
         let layout = Layout::from_size_align(len, align).ok()?;
         // SAFETY: a non-zero size; the memory is leaked, as a test wants.
@@ -672,14 +672,13 @@ impl Memory for Mem2 {
     }
     fn free_region(&self, b: DmaBuf) {
         let mut st = self.0.st.borrow_mut();
-        if st.quarantined {
-            st.leaked += 1;
+        if st.kept.keep(&b) {
             return;
         }
         st.regions.retain(|r| r.bus != b.bus());
     }
     fn quarantine(&self) {
-        self.0.st.borrow_mut().quarantined = true;
+        self.0.st.borrow().kept.enter();
     }
     fn enable(&self) -> bool {
         true

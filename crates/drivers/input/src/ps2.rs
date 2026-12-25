@@ -107,6 +107,11 @@ pub fn set_irq_lines(kbd: u32, aux: u32) {
     LINE_AUX.store(aux, Ordering::Release);
 }
 
+/// A keyboard answered its reset and its line is wired.
+pub fn has_keyboard() -> bool {
+    LINE_KBD.load(Ordering::Acquire) != u32::MAX
+}
+
 /// Let the controller raise its lines. Route them first.
 pub fn enable_irqs() -> Result<(), Fail> {
     let found = (*FOUND.lock()).ok_or(Fail::NoDevice)?;

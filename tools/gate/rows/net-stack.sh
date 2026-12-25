@@ -845,7 +845,7 @@ rt7_row() { # rt7_row <isa: rv|arm> <mode: contain|spin|reset>
     # that CRASH.LOG holds exactly one entry.
     row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready   # the wait below happens in the job, not in the gate
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
@@ -1024,6 +1024,7 @@ host_job host_canary_row "net: foreign unicast canary" net-tests l2-foreign-unic
 host_job host_canary_row "net: all-hosts filter canary" net-tests rx-filter-no-all-hosts-canary filter_always_has_host_groups
 # A port bound to localhost is closed to the wire (ip.rs `hidden`), and the wire does not speak as us.
 host_job host_canary_row "net: localhost bind canary" net-tests loopback-bind-open-canary loopback_listener_is_private
+host_job host_canary_row "net: localhost canary" net-tests loopback-net-canary localhost_reaches_a_listener
 host_job host_canary_row "net: localhost datagram canary" net-tests loopback-bind-open-canary loopback_datagrams_are_private
 host_job host_canary_row "net: IPv6 localhost bind canary" net-tests loopback-bind-open-canary ipv6_loopback_bind_is_private
 host_job host_canary_row "net: foreign bind canary" net-tests foreign-bind-canary foreign_address_is_not_bound
@@ -1042,6 +1043,7 @@ host_job host_canary_row "envelope: connect canary" net-tests envelope-egress-ca
 # A NIC queue a ring-3 program took (crates/net/stack/src/nic_queue.rs): the
 # canary makes the receive pass ignore the take, and the named test, alone,
 # must go red (the stack would get the queue's frames).
+host_job host_canary_row "nicq: foreign unicast canary" net-tests l2-foreign-unicast-canary queue_holder_sees_no_others
 host_job host_canary_row "nicq: blind stack canary" net-tests nic-queue-blind-canary a_taken_queue_goes_to_the_sink_and_the_stack_sees_none_of_it
 } # gate rows
 
@@ -2479,16 +2481,13 @@ gate_rows_net_lane_row() {
     # (`udp-roundtrip` is loopback), measured in the pass that has a NIC and booted
     # under -icount (where ns/op is an instruction count), may not cost more than the
     # baseline in tools/bench/net_lane_baseline.tsv (`tools/bench/net_lane_gate.py`);
-    # the Linux column prints beside them. The baseline is recorded from the tree
-    # before the queue pair, at the start of the test phase:
-    # recording needs QEMU, which waits for that phase, so until then a lane the
-    # baseline does not hold is skipped and printed as SKIP. riscv64 runs the net and
+    # the Linux column prints beside them. A lane with no baseline is red: record it
+    # (`net_lane_gate.py record`) from a run of the tree that is the reference. riscv64 runs the net and
     # tcp sections, and the nicq pass, through vsbench_compare.sh, aarch64 through vsbench_aarch64.sh;
     # x86_64's microvm line has no NIC, so it has no row (the x86 PC phase). The
     # canary row boots the NIC pass with `canary=net-no-end-ring` (a batch's end
     # rings no doorbell, so the TCP bulk lanes' ACKs and segments wait for the
-    # bound or the next pass) and a lane check must then fail; it skips with the
-    # rest while there is no baseline. `net-kick-per-frame` is not used here: the
+    # bound or the next pass) and a lane check must then fail. `net-kick-per-frame` is not used here: the
     # doorbell is host time under -icount, and `nic-egress` rings once per frame
     # either way.
     net_lane_row() { # net_lane_row <rv|arm> <pass|canary>
@@ -2508,14 +2507,9 @@ gate_rows_net_lane_row() {
                 || rc=1
             python3 -I "${REPO_ROOT}/tools/bench/net_lane_gate.py" check arm "$work/aarch64.log" "$work/azos-aarch64-product-tcp.log" "$work/azos-aarch64-product-nicq.log" >>"$work.out" 2>&1 || rc=$((rc | 2))
         fi
-        local skipped=0
-        grep -aq 'net_lane_gate: SKIP ' "$work.out" && skipped=1
-        if [ "$skipped" -eq 1 ] && [ "$rc" -eq 0 ]; then
-            skip_row; echo "SKIP (no baseline: nothing was compared)"
-        elif [ "$want" = pass ] && [ "$rc" -eq 0 ]; then
+        if [ "$want" = pass ] && [ "$rc" -eq 0 ]; then
             ok; grep -a 'net_lane_gate:' "$work.out" | sed 's/^/      /'
-
-        elif [ "$want" = canary ] && [ "$rc" -eq 2 ] && grep -aqE 'net_lane_gate: .* (tcp-bulk-tx|tcp-bulk-rx|nic-egress|net-pps-64|net-pps-1500|nicq-tx-pps|nicq-rx-pps): .*over by' "$work.out"; then
+        elif [ "$want" = canary ] && [ "$rc" -eq 2 ] && grep -aqE 'net_lane_gate: .* (tcp-bulk-tx|tcp-bulk-rx): .*over by' "$work.out"; then
             ok
         else
             bad; grep -a 'net_lane_gate:\|^vsbench' "$work.out" | sed -n '1,8p' | sed 's/^/      /'; echo "      logs in $work"
@@ -2585,7 +2579,7 @@ gate_rows_net_lane_row() {
             && mcopy -o -i "$disk" "$disk.lanes" ::VSBLANES.TXT \
             || { bad; echo "      could not prepare $disk"; return; }
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ "$isa" = rv ]; then
             "$QEMU_RV" -machine virt -nographic -bios default -smp 1 -icount shift=0,sleep=off \
                 -kernel "$kimg" -global virtio-mmio.force-legacy=false \

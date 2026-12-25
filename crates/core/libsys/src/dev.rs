@@ -194,31 +194,21 @@ pub fn sensor_bind_vdso(ep: azos_abi::cap::HandleWord) -> Result<bool, u32> {
 }
 
 /// Anonymous read-write memory the kernel copies a camera frame into. Released on drop.
-pub struct FrameBuffer {
-    cap: azos_abi::cap::HandleWord,
-    base: *const u8,
-    bytes: usize,
-}
+pub struct FrameBuffer(crate::mem::Mapped);
 
 impl FrameBuffer {
     /// First `len` bytes, at most the buffer: the last [`frame_next`] copy. `len` is [`frame::Meta::len`].
     pub fn bytes(&self, len: usize) -> &[u8] {
-        // SAFETY: `base` is the start of a mapping of `self.bytes` bytes this task owns until drop; the kernel writes it only in `frame_next` (`&mut FrameBuffer`), so no slice from here is live then.
-        unsafe { core::slice::from_raw_parts(self.base, len.min(self.bytes)) }
+        let map = self.0.shared();
+        // SAFETY: a mapping of this task until the drop; the kernel writes it only in `frame_next` (`&mut FrameBuffer`), so no slice from here is live then.
+        unsafe { core::slice::from_raw_parts(map.base() as *const u8, len.min(map.len())) }
     }
 }
 
 /// A [`FrameBuffer`] of at least `bytes` (ask with [`frame_buffer_bytes`]). `FAULT` if the object could not be made or mapped.
 pub fn frame_buffer(bytes: usize) -> Result<FrameBuffer, u32> {
-    let pages = bytes.div_ceil(crate::page_size()).max(1);
-    let (cap, base) = crate::mem::create_mapped(pages as u64, crate::SHM_RW).map_err(|_| outcome::FAULT)?;
-    Ok(FrameBuffer { cap: cap.into_raw(), base: base.as_ptr(), bytes: pages * crate::page_size() })
-}
-
-impl Drop for FrameBuffer {
-    fn drop(&mut self) {
-        let _ = crate::mem::release(self.cap);
-    }
+    let whole = bytes.div_ceil(crate::page_size()).max(1) * crate::page_size();
+    crate::mem::mapped(whole).map(FrameBuffer).map_err(|_| outcome::FAULT)
 }
 
 /// Least buffer [`frame_next`] accepts, from `ep` (`READ`). `NO_SERVER` if the call missed the kernel.
@@ -229,7 +219,7 @@ pub fn frame_buffer_bytes(ep: azos_abi::cap::HandleWord) -> Result<u32, u32> {
 /// Copy the newest frame this task has not taken into `buf`. The first call joins as a reader.
 /// `NOT_READY` if none yet, `BUSY` if every reader slot is taken, `DENIED` without `READ`, `BAD_ARGUMENT` if too small, `UNSUPPORTED` if the kernel cannot write it, `REFUSED` with no `cam` effect.
 pub fn frame_next(ep: azos_abi::cap::HandleWord, buf: &mut FrameBuffer) -> Result<frame::Meta, u32> {
-    value(FrameClient::new(Ep(ep)).next(Cap::<frame::FrameBuf>::from_raw(buf.cap)))
+    value(FrameClient::new(Ep(ep)).next(Cap::<frame::FrameBuf>::from_raw(buf.0.cap().raw())))
 }
 
 pub fn frame_close(ep: azos_abi::cap::HandleWord) -> Result<(), u32> {

@@ -173,10 +173,133 @@ fn late_break_keeps_write() {
     let clone = cap_store::get(A, clone_cap, CapPerms::READ).unwrap();
     *LATE.lock().unwrap() = Some((src_cap, clone_cap));
     *super::super::share::COPIED.lock() = Some(source_goes_clone_written_and_cloned);
-    let _ = memobj_cow_break(clone, 0);
+    let late = memobj_cow_break(clone, 0);
     let p = memobj_page_phys_ref(clone, 0).unwrap().unwrap();
     // SAFETY: as above.
     assert_eq!(unsafe { *(crate::addr::phys_to_virt(p) as *const u8) }, 0x77, "the write was undone");
+    assert_eq!(late, Err(MemObjError::Busy), "the page is shared again");
+}
+
+/// A break that another thread's overtook answers success: the page is the object's alone, in the frame the other gave it.
+/// Mutant `memobj-lost-break-busy`: a writer is told to try again for a page it may write.
+#[test]
+fn lost_break_finds_page_private() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let before = azos_mm::shim_pages_in_use();
+    let src = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+    // SAFETY: a frame of the object, which nobody maps.
+    unsafe { core::ptr::write_bytes(first_byte(src), 0x11, azos_arch::PAGE_SIZE) };
+    let clone = memobj_clone(A, src, A, MemPerms::ReadOnly).expect("clone");
+    let held = azos_mm::shim_pages_in_use();
+    SOURCE.store(src, Ordering::Relaxed);
+    *super::super::share::COPIED.lock() = Some(|| assert_eq!(memobj_cow_break(SOURCE.load(Ordering::Relaxed), 0), Ok(())));
+    assert_eq!(memobj_cow_break(src, 0), Ok(()), "the page is private already");
+    assert_eq!(azos_mm::shim_pages_in_use(), held + 1, "one new frame, and the late copy went back");
+    assert_eq!(memobj_describe_ref(src).unwrap().cow_shared, 0);
+    assert_ne!(first_byte(src), first_byte(clone));
+    // SAFETY: a byte of a frame of each object.
+    assert_eq!(unsafe { (*first_byte(src), *first_byte(clone)) }, (0x11, 0x11));
+    for r in [src, clone] {
+        assert_eq!(memobj_release_ref(A, r), Ok(()));
+    }
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+}
+
+/// Mutant `decref-kept-unchecked`: the frame leaks without a word.
+#[test]
+#[should_panic(expected = "its last reference went")]
+fn kept_reference_was_not_last() {
+    let _g = setup();
+    let r = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+    azos_mm::cow::page_decref_kept(memobj_page_phys_ref(r, 0).unwrap().unwrap());
+}
+
+/// The object the stepped tests below break, and the thread that clones it meanwhile.
+static SOURCE: AtomicU32 = AtomicU32::new(0);
+static CLONER: std::sync::Mutex<Option<std::thread::JoinHandle<u32>>> = std::sync::Mutex::new(None);
+
+fn first_byte(r: u32) -> *mut u8 {
+    crate::addr::phys_to_virt(memobj_page_phys_ref(r, 0).unwrap().unwrap()) as *mut u8
+}
+
+/// Another thread clones the source. With the table free it is done before the break goes on; with the table locked it waits for the break.
+fn clone_from_another_thread() {
+    let free = MEMOBJS.try_lock().is_some();
+    let cloner = std::thread::spawn(|| memobj_clone(A, SOURCE.load(Ordering::Relaxed), A, MemPerms::ReadOnly).expect("cloned"));
+    while free && !cloner.is_finished() {
+        std::thread::yield_now();
+    }
+    *CLONER.lock().unwrap() = Some(cloner);
+}
+
+/// The last sharer takes its frame back, a second thread clones the object between the count and the mark if it can, and a third
+/// stores through a writable map of the source. The clone keeps its bytes.
+/// Mutant `memobj-sole-mark-unlocked`: the clone gets in, the mark goes, and the store lands in the frame both have.
+#[test]
+fn sole_break_against_a_clone() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let before = azos_mm::shim_pages_in_use();
+    let src = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+    // SAFETY: a frame of the object, which nobody maps.
+    unsafe { core::ptr::write_bytes(first_byte(src), 0x11, azos_arch::PAGE_SIZE) };
+    let gone = memobj_clone(A, src, A, MemPerms::ReadOnly).expect("clone");
+    assert_eq!(memobj_release_ref(A, gone), Ok(()));
+    assert_eq!(memobj_describe_ref(src).unwrap().cow_shared, 1, "the mark outlives the other sharer");
+
+    SOURCE.store(src, Ordering::Relaxed);
+    *super::super::share::COUNTED.lock() = Some(clone_from_another_thread);
+    assert_eq!(memobj_cow_break(src, 0), Ok(()));
+    let clone = CLONER.lock().unwrap().take().expect("the step ran").join().unwrap();
+
+    let writer = std::thread::spawn(move || {
+        let mut pages = [0usize; 1];
+        if memobj_map_begin_ref(A, src, true, &mut pages) == Err(MemObjError::Busy) {
+            assert_eq!(memobj_cow_break_all(src), Ok(()));
+            assert_eq!(memobj_map_begin_ref(A, src, true, &mut pages), Ok(()));
+        }
+        // SAFETY: the frame the map would name, whole.
+        unsafe { core::ptr::write_bytes(crate::addr::phys_to_virt(pages[0]) as *mut u8, 0x77, azos_arch::PAGE_SIZE) };
+        assert_eq!(memobj_map_commit_ref(A, src, sp(ROOT_A), VA, 1, MapAccess::RW), Ok(true));
+        assert_eq!(memobj_take_mapping_ref(A, src), Ok(Some((VA, 1))));
+    });
+    writer.join().unwrap();
+    // SAFETY: a byte of a frame of each object.
+    assert_eq!(unsafe { (*first_byte(src), *first_byte(clone)) }, (0x77, 0x11), "the source's store reached the clone");
+    for r in [src, clone] {
+        assert_eq!(memobj_release_ref(A, r), Ok(()));
+    }
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+}
+
+/// The source breaks its page and the Domain's share of objects is spent, both after a clone counted the frames.
+fn source_breaks_and_share_is_spent() {
+    assert_eq!(memobj_cow_break(SOURCE.load(Ordering::Relaxed), 0), Ok(()));
+    while memobj_window_charge(memobj_share_of(holder_key(A).unwrap())) {}
+}
+
+/// A clone refused after the source has a frame of its own is the old frame's last holder.
+/// Mutant `memobj-refused-clone-leaks`.
+#[test]
+fn refused_clone_frees_last_frame() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let before = azos_mm::shim_pages_in_use();
+    let src = memobj_create_ref(A, 1, MemPerms::ReadWrite).expect("create");
+    let old = memobj_page_phys_ref(src, 0).unwrap().unwrap();
+    let held = azos_mm::shim_pages_in_use();
+    SOURCE.store(src, Ordering::Relaxed);
+    *super::super::share::SHARED.lock() = Some(source_breaks_and_share_is_spent);
+    assert_eq!(memobj_clone(A, src, A, MemPerms::ReadOnly), Err(MemObjError::Quota));
+    assert_ne!(memobj_page_phys_ref(src, 0), Ok(Some(old)), "the source broke its page");
+    assert_eq!((azos_mm::shim_free_count(old), azos_mm::shim_pages_in_use()), (1, held), "the frame is nobody's");
+    let share = memobj_share_of(holder_key(A).unwrap());
+    while windows_in(&MEMOBJS.lock(), share) != 0 {
+        memobj_window_uncharge(share);
+    }
+    assert_eq!(memobj_release_ref(A, src), Ok(()));
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
 }
 
 #[test]
@@ -538,4 +661,27 @@ fn undone_reply_leaves_no_loan() {
         }
     }
     assert_eq!([A, B].map(azos_sched::shim_borrowed), [0, 0]);
+}
+
+/// A bad frame is found in any hold of the walk, with every object that shares it, and a frame of nobody finds none.
+#[test]
+fn bad_frame_finds_every_holder() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let page = azos_arch::PAGE_SIZE;
+    let (whole, base) = memobj_create_kernel(130, &MemSpec::contig(MemPerms::ReadOnly, false)).expect("kernel object");
+    let view = memobj_create_kernel_view(whole, 64, 1, MemPerms::ReadOnly).expect("a view of page 64");
+    let holders = |phys: usize| {
+        let (found, n) = memobj_holding_frame(phys);
+        found[..n].to_vec()
+    };
+    for i in [0, 63, 65, 128, 129] {
+        assert_eq!(holders(base + i * page + 8), [whole], "page {i}");
+    }
+    let mut both = holders(base + 64 * page);
+    both.sort_unstable();
+    let mut expected = [whole, view];
+    expected.sort_unstable();
+    assert_eq!(both, expected, "the object and its view");
+    assert!(holders(base + 130 * page).is_empty(), "the frame after the object");
 }

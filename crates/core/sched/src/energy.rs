@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A task's utilisation is written only by the hart switching or ticking it. A wake does not write: that would be a second writer while the old hart is still switching out.
+//! A task's utilisation is written only by the hart switching or ticking it, and any hart copies it whole ([`Whole`]). A wake does not write: that would be a second writer while the old hart is still switching out.
 //! Migration waits for `context_saving` to clear before the new hart's dispatch tail. A reused slot starts over when its TID changes. Idle is not tracked.
 
 use core::cell::UnsafeCell;
@@ -13,6 +13,7 @@ use azos_energy::policy::{BatteryLimits, DegradeRow};
 use azos_energy::{EnergyMode, EnergyModel, Policy, Refusal, Seams};
 
 use crate::task::IDLE_PRIORITY;
+use crate::whole::Whole;
 
 use super::{task_ref, MAX_CPUS, MAX_TASKS, TASK_VALID};
 
@@ -37,89 +38,87 @@ const UTIL_CANARY: bool = cfg!(feature = "energy-util-canary");
 /// smoke's `util` check (it must read idle after sleeping) must fail.
 const SWITCHOUT_CANARY: bool = cfg!(feature = "energy-switchout-canary");
 
-#[derive(Clone, Copy)]
-struct TaskSignal {
-    /// TID the signal belongs to; 0 = none yet (TIDs start at 1).
-    tid: u32,
-    st: UtilState,
-}
-
-/// Per-slot storage written under the ownership rule in the module doc.
-struct Owned<T, const N: usize>(UnsafeCell<[T; N]>);
-// SAFETY: every element has one writer at a time (module doc, "Who writes
-// what"), ordered by the scheduler's own context_saving release/acquire.
-unsafe impl<T, const N: usize> Sync for Owned<T, N> {}
-
-static TASK_SIGNALS: Owned<TaskSignal, MAX_TASKS> =
-    Owned(UnsafeCell::new([TaskSignal { tid: 0, st: UtilState::ZERO }; MAX_TASKS]));
-static CPU_SIGNALS: Owned<UtilState, MAX_CPUS> = Owned(UnsafeCell::new([UtilState::ZERO; MAX_CPUS]));
+/// The signal of each task, and in the high half of its last word the TID it is of: 0 = none yet (TIDs start at 1).
+static TASK_SIGNALS: [Whole<{ UtilState::WORDS }>; MAX_TASKS] = [const { Whole::new() }; MAX_TASKS];
+static CPU_SIGNALS: [Whole<{ UtilState::WORDS }>; MAX_CPUS] = [const { Whole::new() }; MAX_CPUS];
 static CPU_SNAPSHOT: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 
+type SignalWords = [u64; UtilState::WORDS];
+
+/// The TID a task signal is of.
 #[inline]
-unsafe fn is_idle(idx: usize) -> bool {
+fn signal_tid(w: &SignalWords) -> u32 {
+    (w[UtilState::WORDS - 1] >> 32) as u32
+}
+
+#[inline]
+fn signal_words(tid: u32, st: &UtilState) -> SignalWords {
+    let mut w = st.words();
+    w[UtilState::WORDS - 1] |= (tid as u64) << 32;
+    w
+}
+
+#[inline]
+fn is_idle(idx: usize) -> bool {
     task_ref(idx).priority.load(Ordering::Relaxed) == IDLE_PRIORITY
 }
 
 /// Account `idx` up to `now` and record whether it runs from now on.
 #[inline]
-unsafe fn task_set(idx: usize, at: u64, running: bool) {
+fn task_set(idx: usize, at: u64, running: bool) {
     let tid = task_ref(idx).tid();
-    // SAFETY: `idx < MAX_TASKS` (callers check); single writer per module doc.
-    let s = unsafe { &mut (*TASK_SIGNALS.0.get())[idx] };
-    if s.tid != tid {
-        *s = TaskSignal { tid, st: TRACKER.new_state(at) };
-    }
-    TRACKER.set_running(&mut s.st, at, running);
+    let w = TASK_SIGNALS[idx].own();
+    let mut st = if signal_tid(&w) == tid { UtilState::from_words(w) } else { TRACKER.new_state(at) };
+    TRACKER.set_running(&mut st, at, running);
+    TASK_SIGNALS[idx].write(signal_words(tid, &st));
 }
 
 #[inline]
-unsafe fn cpu_set(cpu: usize, at: u64, busy: Option<bool>) {
-    // SAFETY: `cpu < MAX_CPUS` (callers check); only `cpu` itself writes it.
-    let st = unsafe { &mut (*CPU_SIGNALS.0.get())[cpu] };
+fn cpu_set(cpu: usize, at: u64, busy: Option<bool>) {
+    let mut st = UtilState::from_words(CPU_SIGNALS[cpu].own());
     match busy {
-        Some(b) => TRACKER.set_running(st, at, b),
-        None => TRACKER.update(st, at),
+        Some(b) => TRACKER.set_running(&mut st, at, b),
+        None => TRACKER.update(&mut st, at),
     }
-    CPU_SNAPSHOT[cpu].store(TRACKER.util(st), Ordering::Relaxed);
+    CPU_SIGNALS[cpu].write(st.words());
+    CPU_SNAPSHOT[cpu].store(TRACKER.util(&st), Ordering::Relaxed);
 }
 
 /// A switch on `cpu` from `old` (`usize::MAX`: none, or a slot already
-/// freed) to `next`. Called with the CPU's scheduling state settled and
-/// before `context_switch`.
+/// freed) to `next`. Called with the CPU's scheduling state settled,
+/// interrupts off, and before `context_switch`.
 #[inline]
-pub(super) unsafe fn on_switch(cpu: usize, old: usize, next: usize) {
+pub(super) fn on_switch(cpu: usize, old: usize, next: usize) {
     if cpu >= MAX_CPUS {
         return;
     }
     let at = now();
-    unsafe {
-        if old < MAX_TASKS && old != next && !is_idle(old) {
-            task_set(old, at, SWITCHOUT_CANARY);
-        }
-        let busy = next < MAX_TASKS && !is_idle(next);
-        if busy {
-            task_set(next, at, !UTIL_CANARY);
-        }
-        cpu_set(cpu, at, Some(busy));
+    if old < MAX_TASKS && old != next && !is_idle(old) {
+        task_set(old, at, SWITCHOUT_CANARY);
     }
+    let busy = next < MAX_TASKS && !is_idle(next);
+    if busy {
+        task_set(next, at, !UTIL_CANARY);
+    }
+    cpu_set(cpu, at, Some(busy));
 }
 
-/// The timer tick on `cpu`, `cur` running (`usize::MAX`: nothing).
+/// The timer tick on `cpu`, interrupts off, `cur` running (`usize::MAX`: nothing).
 #[inline]
-pub(super) unsafe fn on_tick(cpu: usize, cur: usize) {
+pub(super) fn on_tick(cpu: usize, cur: usize) {
     if cpu >= MAX_CPUS {
         return;
     }
     let at = now();
-    unsafe {
-        if cur < MAX_TASKS && !is_idle(cur) {
-            let s = &mut (*TASK_SIGNALS.0.get())[cur];
-            if s.tid == task_ref(cur).tid() {
-                TRACKER.update(&mut s.st, at);
-            }
+    if cur < MAX_TASKS && !is_idle(cur) {
+        let (tid, w) = (task_ref(cur).tid(), TASK_SIGNALS[cur].own());
+        if signal_tid(&w) == tid {
+            let mut st = UtilState::from_words(w);
+            TRACKER.update(&mut st, at);
+            TASK_SIGNALS[cur].write(signal_words(tid, &st));
         }
-        cpu_set(cpu, at, None);
     }
+    cpu_set(cpu, at, None);
     // The power service's report ages here, whatever governor is chosen: a
     // stale report holds the reserve, which turns the governor on.
     if POLICY.check_report_age(at) {
@@ -138,13 +137,11 @@ pub fn task_util(idx: usize) -> u32 {
     if idx >= MAX_TASKS || !TASK_VALID[idx].load(Ordering::Acquire) {
         return 0;
     }
-    // SAFETY: a read of a `Copy` value; see the doc for what a concurrent
-    // update on the task's own hart means for the result.
-    let s = unsafe { core::ptr::read_volatile(&(*TASK_SIGNALS.0.get())[idx]) };
-    if s.tid != task_ref(idx).tid() {
+    let w = TASK_SIGNALS[idx].read();
+    if signal_tid(&w) != task_ref(idx).tid() {
         return 0;
     }
-    TRACKER.util_at(&s.st, now())
+    TRACKER.util_at(&UtilState::from_words(w), now())
 }
 
 /// Utilisation of `cpu` at its last tick or switch, on
@@ -158,22 +155,25 @@ pub fn cpu_util(cpu: usize) -> u32 {
 /// switch hook `n` times on `cpu`, `idx` switching to itself (the state it
 /// touches is the caller's own), and return the timebase ticks it took.
 pub fn probe_switch_cost(cpu: usize, idx: usize, n: u32) -> u64 {
-    let t0 = now();
-    for _ in 0..n {
-        unsafe { on_switch(cpu, usize::MAX, idx) };
-    }
-    now().saturating_sub(t0)
+    probe(n, || on_switch(cpu, usize::MAX, idx))
 }
 
 /// Same for the tick hook.
 pub fn probe_tick_cost(cpu: usize, idx: usize, n: u32) -> u64 {
+    probe(n, || on_tick(cpu, idx))
+}
+
+/// The ticks `n` calls of `hook` take, each with interrupts off, as the scheduler makes it.
+fn probe(n: u32, hook: impl Fn()) -> u64 {
+    use azos_arch::Interrupts as _;
     let t0 = now();
     for _ in 0..n {
-        unsafe { on_tick(cpu, idx) };
+        let s = azos_arch::ARCH.disable_all();
+        hook();
+        azos_arch::ARCH.restore(s);
     }
     now().saturating_sub(t0)
 }
-
 
 struct Installed {
     model: EnergyModel,
@@ -181,9 +181,8 @@ struct Installed {
     seams: Seams,
 }
 struct Once(UnsafeCell<Installed>);
-// SAFETY: written once by `install`, by the boot CPU before any other CPU
-// enters the scheduler, and before `INSTALLED` is published (Release); read
-// only after it is seen (Acquire).
+// SAFETY: written once, by the one `install` that finds `INSTALLING` clear, before `INSTALLED` is published (Release); read only after
+// it is seen (Acquire).
 unsafe impl Sync for Once {}
 static MODEL: Once = Once(UnsafeCell::new(Installed {
     model: EnergyModel::NONE,
@@ -191,6 +190,7 @@ static MODEL: Once = Once(UnsafeCell::new(Installed {
     seams: Seams::TODAY,
 }));
 static INSTALLED: AtomicBool = AtomicBool::new(false);
+static INSTALLING: AtomicBool = AtomicBool::new(false);
 
 /// Install the resolved model, the topology's mode and the seams they select.
 /// Once, by the boot CPU, before any other CPU enters the scheduler (a second
@@ -202,11 +202,10 @@ static INSTALLED: AtomicBool = AtomicBool::new(false);
 /// are raised after it, so an interrupt on the installing CPU never finds a
 /// flag up over no model.
 pub fn install(model: EnergyModel, mode: EnergyMode, seams: Seams) -> bool {
-    if INSTALLED.load(Ordering::Acquire) {
+    if INSTALLING.swap(true, Ordering::Relaxed) {
         return false;
     }
-    // SAFETY: boot CPU, no other CPU in the scheduler, nothing reads before
-    // `INSTALLED`.
+    // SAFETY: the first call alone gets here, and nothing reads before `INSTALLED`.
     unsafe { *MODEL.0.get() = Installed { model, mode, seams } };
     POLICY.init(seams.governor);
     INSTALLED.store(true, Ordering::Release);
@@ -372,7 +371,7 @@ use azos_energy::idle::{self, Limit, TeoCpu};
 use azos_energy::model::{MAX_DOMAINS, MAX_IDLE_STATES};
 use azos_energy::{Governor, IdleGovernor};
 
-use core::sync::atomic::{AtomicU64, AtomicU8};
+use core::sync::atomic::{AtomicU16, AtomicU64, AtomicU8};
 
 /// "No decision yet": the domain runs at whatever clock firmware left.
 pub const OPP_BOOT: u8 = u8::MAX;
@@ -561,9 +560,7 @@ pub fn cpu_util_at(cpu: usize, at: u64) -> u32 {
     if cpu >= MAX_CPUS {
         return 0;
     }
-    // SAFETY: a read of a `Copy` value written only by `cpu` (as `task_util`).
-    let st = unsafe { core::ptr::read_volatile(&(*CPU_SIGNALS.0.get())[cpu]) };
-    TRACKER.util_at(&st, at)
+    TRACKER.util_at(&UtilState::from_words(CPU_SIGNALS[cpu].read()), at)
 }
 
 /// Evaluate every domain that is due, if the governor is not `Fixed`. Called
@@ -755,10 +752,20 @@ pub fn policy_stats(sel: u64) -> Option<u64> {
 // (`Cpu::cpu_idle(depth)`, which reports the time slept), and nothing here touches a timer,
 // so the hart-0 watchdog keepalive is never moved (I6).
 
-struct TeoAll(UnsafeCell<[TeoCpu; MAX_CPUS]>);
-// SAFETY: slot `cpu` is touched only by `cpu`'s own idle task.
-unsafe impl Sync for TeoAll {}
-static TEO: TeoAll = TeoAll(UnsafeCell::new([TeoCpu::NEW; MAX_CPUS]));
+/// Each CPU's wake-up history, `hits` and `intercepts` per state. Used by its own idle task alone.
+static TEO: [[[AtomicU16; MAX_IDLE_STATES]; 2]; MAX_CPUS] =
+    [const { [const { [const { AtomicU16::new(0) }; MAX_IDLE_STATES] }; 2] }; MAX_CPUS];
+
+fn teo_load(cpu: usize) -> TeoCpu {
+    let of = |k: usize| core::array::from_fn(|i| TEO[cpu][k][i].load(Ordering::Relaxed));
+    TeoCpu { hits: of(0), intercepts: of(1) }
+}
+
+fn teo_store(cpu: usize, h: &TeoCpu) {
+    for (to, from) in TEO[cpu].iter().flatten().zip(h.hits.iter().chain(&h.intercepts)) {
+        to.store(*from, Ordering::Relaxed);
+    }
+}
 
 static IDLE_PICKS: [[AtomicU32; MAX_IDLE_STATES]; MAX_CPUS] =
     [const { [const { AtomicU32::new(0) }; MAX_IDLE_STATES] }; MAX_CPUS];
@@ -859,9 +866,8 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
     let bound = super::nearest_timer_deadline().unwrap_or(u64::MAX).min(armed);
     let sleep_us = us_of(bound.saturating_sub(at));
     let slack_us = us_of(super::rt::rt_slack(cpu, at));
-    // SAFETY: only this hart's idle task touches its slot.
-    let h = unsafe { &mut (*TEO.0.get())[cpu] };
-    let (c, lim) = idle::select(states, sleep_us, slack_us, h);
+    let mut h = teo_load(cpu);
+    let (c, lim) = idle::select(states, sleep_us, slack_us, &h);
     IDLE_PICKS[cpu][c.min(MAX_IDLE_STATES - 1)].fetch_add(1, Ordering::Relaxed);
     match lim {
         Limit::Timer => {}
@@ -876,9 +882,10 @@ pub fn idle_wait(cpu: usize, enter: impl Fn(u8) -> u64) {
         IDLE_I3_VIOLATIONS.fetch_add(1, Ordering::Relaxed);
     }
     let slept_us = enter(c as u8);
-    if idle::reflect(states, h, slept_us, sleep_us) {
+    if idle::reflect(states, &mut h, slept_us, sleep_us) {
         IDLE_INTERCEPTS.fetch_add(1, Ordering::Relaxed);
     }
+    teo_store(cpu, &h);
 }
 
 //

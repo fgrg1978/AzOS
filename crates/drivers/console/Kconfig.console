@@ -85,7 +85,8 @@ config CONSOLE_FIRST_USER
       it for the device's label, and the device never shows it. A machine
       installed from a medium has no label: it makes its own secret at its first
       boot, and its code is on the trusted screen until the first user is made. The user is
-      kept on the device, sealed with the board's secret. LOGIN_MAX_FAILURES
+      kept on the device, sealed with the board's secret. `?` at the login
+      prompt sets, shows and removes that user's SSH key. LOGIN_MAX_FAILURES
       wrong codes in a row lock it for LOGIN_LOCKOUT_S. A board with no
       secret (none provisioned) makes no user and stays shut. n: the shell
       opens with no credential, and the boot records it. On in every posture

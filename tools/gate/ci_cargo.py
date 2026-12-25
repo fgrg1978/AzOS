@@ -443,8 +443,11 @@ def evict(keep, cache=CACHE, limit_var="CI_KCACHE_MAX_MB"):
         m = os.path.join(d, "meta.json")
         if e == keep or not os.path.exists(m):
             continue
-        size = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
-        ents.append((os.path.getmtime(m), size, d))
+        try:
+            size = sum(os.path.getsize(os.path.join(d, f)) for f in os.listdir(d))
+            ents.append((os.path.getmtime(m), size, d))
+        except FileNotFoundError:  # dropped by another gate that shares the cache
+            continue
     total = sum(x[1] for x in ents)
     for _, size, d in sorted(ents):
         if total <= limit:
@@ -550,6 +553,38 @@ def user_extra_deps(argv, bins, pkgs):
     return sorted(out)
 
 
+def store(tmp, ent):
+    """Puts the entry built in tmp in its place; several gates may store the same one at once, and one of them wins."""
+    shutil.rmtree(ent, ignore_errors=True)
+    try:
+        os.rename(tmp, ent)
+    except OSError:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def store_race(t):
+    """Several writers of one entry: what fails, or None."""
+    import threading
+    ent, bad = os.path.join(t, "entry"), []
+
+    def write(who):
+        for n in range(60):
+            tmp = "%s.tmp.%d.%d" % (ent, who, n)
+            os.makedirs(tmp)
+            open(os.path.join(tmp, "meta.json"), "w").close()
+            try:
+                store(tmp, ent)
+            except OSError as e:
+                bad.append(str(e))
+    writers = [threading.Thread(target=write, args=(w,)) for w in range(6)]
+    for w in writers:
+        w.start()
+    for w in writers:
+        w.join()
+    left = [n for n in os.listdir(t) if n.startswith("entry.tmp.")]
+    return bad[0] if bad else "left behind: %s" % left[0] if left else None
+
+
 def user_cached(argv, bins, t0):
     top, out = os.path.realpath(out_dir.repo_root()), os.path.realpath(out_dir.out_root())
     pairs = sorted([(top, "<top>"), (out, "<out>")], key=lambda x: -len(x[0]))
@@ -582,8 +617,7 @@ def user_cached(argv, bins, t0):
         for b in bins:
             clone(b, os.path.join(tmp, "bin." + os.path.basename(b)))
         json.dump({"extra": {norm(p): sha_file(p).hexdigest() for p in extra}}, open(os.path.join(tmp, "meta.json"), "w"))
-        shutil.rmtree(ent, ignore_errors=True)
-        os.rename(tmp, ent)
+        store(tmp, ent)
         evict(key, UCACHE, "CI_UCACHE_MAX_MB")
     log(time.time() - t0, "umiss", argv)
     return rc
@@ -634,6 +668,9 @@ def self_test():
     open(crate + "/src/main.rs", "w").write("fn main() {}\n")
     build("a crate with a second binary is never served", (crate + "/Cargo.toml", '[[bin]]\nname = "two"\n'), True)
     build("not even unchanged", None, True)
+    raced = store_race(t)
+    if raced:
+        bad.append("writers of one entry: " + raced)
     shutil.rmtree(t, ignore_errors=True)
     for b in bad:
         print("ci_cargo self-test: FAIL " + b)

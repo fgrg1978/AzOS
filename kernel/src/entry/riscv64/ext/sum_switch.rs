@@ -3,6 +3,7 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_arch::cpu::{read_sstatus, UserAccess, SSTATUS_SUM};
+use azos_arch::{Interrupts, ARCH};
 
 const NONE: usize = usize::MAX;
 const YIELDS: usize = 100_000;
@@ -27,12 +28,16 @@ fn yield_until(step: usize) -> bool {
 
 fn holder(_: usize) {
     if yield_until(1) {
-        let _window = UserAccess::enable();
+        // A preemption in here would be a switch too, and its interrupt return rightly gives the window back open.
+        let irqs = ARCH.disable_all();
+        let window = UserAccess::enable();
         OPEN.store(read_sstatus() & SSTATUS_SUM, Ordering::Relaxed);
         STEP.store(2, Ordering::Release);
         if yield_until(3) {
             RESUMED.store(read_sstatus() & SSTATUS_SUM, Ordering::Relaxed);
         }
+        drop(window);
+        ARCH.restore(irqs);
     }
     DONE.fetch_add(1, Ordering::Release);
 }

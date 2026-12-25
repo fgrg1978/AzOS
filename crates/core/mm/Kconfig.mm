@@ -1088,6 +1088,44 @@ config FW_MEM_VET
       Cost: one walk of the device nodes at boot (the hwbus walks them
       again later), a fixed array of window slots on the boot stack.
 
+config MM_VA_QUARANTINE_MIB
+    int "Quarantine of the addresses a program gives back (MiB, 0: none)"
+    range 0 256
+    default 64 if SECURITY_CONFIDENTIAL
+    default 32 if SECURITY_SEPARATION_STATIC
+    default 16 if SECURITY_HARDENED
+    default 4
+    help
+      A program that unmaps a range gets its addresses back for a later map,
+      so one that maps and unmaps for ever never runs out of them, nor of
+      page tables. They wait first: a range is handed out again only after
+      this much was given back behind it, oldest first, and until then a
+      stale pointer into it faults. The last range given back always waits
+      for the next one, whatever its size. 0 hands a range out at once.
+
+      An address the program names itself (a Linux program's hint or
+      MAP_FIXED_NOREPLACE) is not held back. When a map finds no other room,
+      everything that waits is handed out early.
+
+      The pages are freed at the unmap. What stays is the page tables of the
+      addresses that wait, charged to the program's Domain: one table for
+      each 2 MiB of them with 4 KiB pages. A map or an unmap walks the lists
+      of MM_VA_QUARANTINE_RANGES and MM_REGIONS_PER_SPACE entries
+      (Documentation/memory.md has a table for each level).
+
+config MM_VA_QUARANTINE_RANGES
+    int "Quarantine of the addresses a program gives back: ranges"
+    range 16 512
+    default 256 if SECURITY_CONFIDENTIAL || SECURITY_SEPARATION_STATIC
+    default 128 if SECURITY_HARDENED
+    default 32
+    help
+      How many separate ranges can wait. Neighbours given back in a row share
+      an entry, up to an eighth of MM_VA_QUARANTINE_MIB. A range given back
+      when every entry is taken sends the oldest on, whatever the MiB say, so
+      for a program that frees small scattered maps this is the bound that
+      counts. Each entry is two 32-bit words in every address space.
+
 config PMM_COUNTERS
     # cargo-feature: pmm-counters
     bool "Count PMM cache refills and buddy lock spins"
@@ -1135,7 +1173,8 @@ config PMM_TYPE_ZONES
       allocation takes its zone's lock on a hit and on a miss: there is no
       per-hart cache for zones, so page-table allocation under a fork storm
       serializes on one lock (a general allocation is untouched). Memory: a
-      zone keeps its high-water mark. Frames freed to a zone are counted by
+      zone keeps its high-water mark, up to a share of the RAM
+      (PMM_ZONE_PAGE_TABLE_PCT, PMM_ZONE_RING_PCT). Frames freed to a zone are counted by
       `pmm::free_pages()` (they are not leaked, as with a frame in another
       hart's cache) but a general allocation cannot take them; read how many
       with `pmm::zone_pages()`.
@@ -1243,8 +1282,8 @@ config RAS_USER_COPY
       The kernel reads a task's memory for it: an argument, a string, a
       buffer to write. y: that read is a copy in assembly that the trap
       policy can end. An uncorrected error in the page is recorded, the frame
-      is taken out of service and the call answers as for a bad address. n:
-      the kernel halts, as for an error in its own memory.
+      is taken out of service and the call answers `Io`. n: the kernel halts,
+      as for an error in its own memory.
 
       Covers an error the CPU reports on the load itself, with its address:
       a synchronous external abort on aarch64, the hardware error exception

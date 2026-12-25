@@ -3,6 +3,8 @@
 
 # gate-slot: lazy_host_row 180
 gate_rows_x86_region_page_rounding_canary() {
+host_job host_canary_row "x86: preempted CPU unflushed canary" x86-platform-tests pv-tlb-skip-without-flag-canary preempted_cpu_flushed_on_entry
+host_job host_canary_row "x86: unstable KVM clock canary" x86-platform-tests pvclock-unstable-trusted-canary kvm_scale_needs_stable_flag
 # x86-region-round-canary: a DMAR/IVRS region whose page rounding overflows is kept.
 host_job host_canary_row "x86: region page rounding canary" x86-platform-tests x86-region-round-canary \
     a_region_the_page_rounding_overflows_is_refused
@@ -117,12 +119,14 @@ gate_rows_x86_64_boots_to_the_shell() {
         "AzOS shell|KERNEL PANIC"
     par "x86_64: AVX n leaves YMM off" x86_boot_row "x86_64: AVX n leaves YMM off" 2 max \
         "XCR0 $xcr0_sse,|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" CONFIG_X86_AVX_NEVER=y
-    par "x86_64: AVX probe canary" x86_boot_row "x86_64: AVX probe canary" 2 max \
+    X86_TCG="the row wants XCR0 without AVX-512, which KVM passes on from the host" par "x86_64: AVX probe canary" x86_boot_row "x86_64: AVX probe canary" 2 max \
         "XCR0 $xcr0_avx,|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" CONFIG_X86_AVX_PROBE=y
     # The boot CPU passes for a Gracemont on old microcode, and every CPU follows it.
     par "x86_64: PCID off for the INVLPG erratum" x86_boot_row "x86_64: PCID off for the INVLPG erratum" 2 max \
         "[MM] PCID stays off: microcode |PCIDE=false|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" "" "" x86-pcid-erratum
-    par "x86_64: PCID erratum canary" x86_boot_row "x86_64: PCID erratum canary" 2 max \
+    # The same boot without the canary= word has PCID on, where the CPU has it: KVM only.
+    x86_pcid_on_row() { kvm_missing "$1" || x86_boot_row "$@"; }
+    par "x86_64: PCID erratum canary" x86_pcid_on_row "x86_64: PCID erratum canary" 2 max \
         "PCIDE=true|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC"
     par "x86_64: baseline canary (qemu64)" x86_boot_row "x86_64: baseline canary (qemu64)" 1 qemu64 \
         "[X86] CPU below the configured baseline" "below the configured baseline"
@@ -408,7 +412,11 @@ gate_rows_x86_pci_row() {
     # (AHCI placed as a driver that hands physical addresses: Block, no domain),
     # LATE builds `azos_drv_block/ahci-late-enable-canary` (the domain is enabled
     # after IDENTIFY, so the HBA's first DMA meets the Block it started in).
-    x86_ahci_row() { # x86_ahci_row <label> <PASS|FAIL|NONCQ|NOTRIM|IOMMU|IOMMUCANARY|LATE>
+    #
+    # q35 has an AHCI controller of its own, with no disk here: the driver takes the added one and refuses the second, whose vector goes
+    # back. LOST builds `azos_drv_base/one-vector-any-canary`, where that takes the first one's vector with it: the volume still mounts, no
+    # interrupt is taken, and the driver must say so.
+    x86_ahci_row() { # x86_ahci_row <label> <PASS|FAIL|NONCQ|NOTRIM|LOST|IOMMU|IOMMUCANARY|LATE>
         local label="$1" expect="$2" why="" qwhy="" w sel="" tdir amdvi=amd-iommu,dma-remap=on
         case "$expect" in IOMMU*|LATE) amd_vi_missing "$label" "$amdvi" && return ;; esac
         printf "  %-26s" "${label}..."
@@ -429,11 +437,13 @@ gate_rows_x86_pci_row() {
             IOMMU|IOMMUCANARY|LATE)
                 { cat "$base"; echo "$GATE_KCONFIG_EXTRA"; echo CONFIG_DEVICE_FAIL_CLOSED=y; } >"$def"
                 unit=(-device "$amdvi") tdir="$AZOS_OUT/target/x86_64-ahci-iommu"
+                local -x X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM"
                 [ "$expect" = IOMMUCANARY ] && sel=azos_iommu/declared-dma-ignored-canary
                 [ "$expect" = LATE ] && sel=azos_drv_block/ahci-late-enable-canary
                 [ -n "$sel" ] && stop='IOMMU\] fault: |KERNEL PANIC' ;;
             *)
                 { cat "$base"; echo "$GATE_KCONFIG_EXTRA"; } >"$def"
+                [ "$expect" = LOST ] && sel=azos_drv_base/one-vector-any-canary
                 [ "$expect" = NOTRIM ] && hd="$hd,discard_granularity=0" ;;
         esac
         logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
@@ -453,6 +463,18 @@ gate_rows_x86_pci_row() {
         rm -f "$kimg" "$kimg.features" "$dimg"
         grep -aqF '[PCI] host bridge: ECAM' "$log" || why="no PCI host bridge line: the PCI code did not run"
         [ -z "$why" ] && ! grep -aqF ' 8086:2922 ' "$log" && why="the ich9-ahci function was not enumerated"
+        if [ "$expect" = PASS ] || [ "$expect" = LOST ]; then
+            [ -z "$why" ] && ! grep -aqE '\[AHCI\] controller [0-9a-f:.]+ not used: Taken' "$log" \
+                && why="no second AHCI controller was refused: the row does not try a vector that goes back"
+        fi
+        if [ "$expect" = LOST ]; then
+            for w in '\[AHCI\] by interrupt: 0 taken, [1-9][0-9]* waits slept \(read ok, flush Ok\(\(\)\), sig 55aa\)' \
+                '\[AHCI\] by interrupt, busy: 0 taken' '\[AHCI\] WARNING: the disk ends its commands and no interrupt comes'; do
+                [ -z "$why" ] && ! grep -aqE -- "$w" "$log" && why="canary did not bite: no line '$w'"
+            done
+            if [ -z "$why" ]; then ok; rm -f "${log:?}"; return; fi
+            bad; echo "      $why"; echo "      log kept: $log"; return
+        fi
         if [ "$expect" = IOMMUCANARY ] || [ "$expect" = LATE ]; then
             [ -z "$why" ] && why="$(ahci_blocked_why "$log")"
             if [ -z "$why" ] && [ "$expect" = IOMMUCANARY ]; then
@@ -492,6 +514,7 @@ gate_rows_x86_pci_row() {
         [ -z "$why" ] && ! grep -aqE '\[AHCI\] port [0-9]+ .*: [0-9]+ sectors mode=irq' "$log" && why="no AHCI disk identified in interrupt mode"
         [ -z "$why" ] && ! grep -aqE '\[AHCI\] by interrupt: [1-9][0-9]* taken, [1-9][0-9]* waits slept \(read ok, flush Ok\(\(\)\), sig 55aa\)' "$log" \
             && why="no AHCI completion arrived by interrupt"
+        [ -z "$why" ] && ! grep -aqE '\[AHCI\] by interrupt, busy: [1-9][0-9]* taken' "$log" && why="no interrupt was taken with the disk busy"
         [ -z "$why" ] && ! grep -aqE '\[AHCI\] queue: .*scratch file write ok remove ok$' "$log" && why="the FAT32 scratch file was not written and removed"
         # What IDENTIFY said (fua, trim: y/n), and what the driver counted.
         local id fua trim q
@@ -528,6 +551,7 @@ gate_rows_x86_pci_row() {
     }
     par "x86_64: PCI AHCI mounts FAT (q35)" x86_ahci_row "x86_64: PCI AHCI mounts FAT (q35)" PASS
     par "x86_64: PCI AHCI canary (no driver)" x86_ahci_row "x86_64: PCI AHCI canary (no driver)" FAIL
+    par "x86_64: AHCI vector lost canary" x86_ahci_row "x86_64: AHCI vector lost canary" LOST
 } # gate rows
 
 # gate-slot: x86_blk_idle_row 40
@@ -630,6 +654,7 @@ gate_rows_x86_tsc_watchdog_row() {
     # whose clock must then run one more interval. CPUs 0 and 1 belong to the
     # robot RT cluster; CPU 2 is left for the watchdog.
     x86_tsc_watchdog_row() { # x86_tsc_watchdog_row <label> <PASS|FAIL>
+        local -x X86_TCG="unverified: the host's TSC against the HPET that QEMU emulates"
         local label="$1" expect="$2" why=""
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
@@ -844,7 +869,7 @@ gate_rows_x86_tsc_watchdog_row() {
         local args; args="$(make -s x86-pc-qemu-args QEMU_X86_64_CPU="$cpu" X86_PC_ESP="$esp" X86_PC_VARS="$vars")" \
             || { bad; echo "      make x86-pc-qemu-args failed"; return; }
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         : >"$log"
         # shellcheck disable=SC2086
         qemu-system-x86_64 $args </dev/null >"$log" 2>&1 &
@@ -973,7 +998,7 @@ gate_rows_x86_pc_haswell() {
             fi
             echo "      command: ${argv[*]} -accel tcg" >>"$log.make"
             mkfifo "$fifo" || { bad; echo "      could not create $fifo"; return; }
-            while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+            qemu_wait
             started=$SECONDS
             "${argv[@]}" -accel tcg <"$fifo" >"$log" 2>&1 &
             pid=$!
@@ -1235,7 +1260,7 @@ gate_rows_x86_user_shell_row() {
         x86_disk_prep $AZOS_OUT/build/disk-x86_64.img "$kimg" "$disk" || return
         x86_kernel_check "$kimg" || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
         par_ready
-        while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         : >"$log"; rm -f "$log.end"
         # The input waits for the shell to own the console (typed earlier it
         # would reach the kernel's console instead), and the feeder ends with
@@ -1244,7 +1269,7 @@ gate_rows_x86_user_shell_row() {
           while [ "$i" -lt 120 ] && [ ! -e "$log.end" ] && ! grep -aqF 'has the console' "$log"; do sleep 0.5; i=$((i + 1)); done
           sleep 1; printf 'echo x86-ring3-echo\r'
           while [ "$i" -lt 160 ] && [ ! -e "$log.end" ]; do sleep 0.5; i=$((i + 1)); done ) |
-        qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot \
+        "$QEMU_X86" -M microvm -cpu max -m 256M -nographic -no-reboot \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
             -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
             -kernel "$kimg" >"$log" 2>&1 &
@@ -1310,7 +1335,7 @@ gate_rows_x86_lxrt_row() {
         x86_disk_prep $AZOS_OUT/build/disk-x86_64.img "$kimg" "$disk" "linux-abi-test,spawn-log" || return
         x86_kernel_check "$kimg" || { rm -f "$kimg" "$kimg.features" "$disk"; return; }
         par_ready
-        while [ "$(par_qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         : >"$log"; rm -f "$log.end"
         ( i=0
           wf() { while [ "$i" -lt 300 ] && [ ! -e "$log.end" ] && ! grep -aqF -- "$1" "$log"; do sleep 0.5; i=$((i + 1)); done; }
@@ -1634,6 +1659,7 @@ gate_rows_x86_iommu_nvme2_row() {
     # gate's pci kernel (General: DEVICE_FAIL_CLOSED=n): an unbound function is
     # blocked whether or not the kernel fails closed.
     x86_iommu_nvme2_row() { # x86_iommu_nvme2_row <label> <PASS|CANARY>
+        local -x X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM"
         local label="$1" expect="$2" armed="" stop='FAT32 mounted at /fat|KERNEL PANIC|\[X86-TRAP\]' amdvi=amd-iommu,dma-remap=on
         amd_vi_missing "$label" "$amdvi" && return
         [ "$expect" = CANARY ] && armed=iommu-fail-open stop='function\(s\) translating|KERNEL PANIC|\[X86-TRAP\]'
@@ -1697,8 +1723,16 @@ gate_rows_x86_user_guard_require() {
         "[SMP] CPU $last_cpu refused: a protection register differs|[SMP] $require_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_AP_PROTECTION_REQUIRED=y "" ap-protection-mismatch-last
     par "x86_64: optional protection keeps an AP" x86_boot_row "x86_64: optional protection keeps an AP" "$cpus" max \
         "[SMP] CPU $last_cpu online: APIC ID|[SMP] CPU $last_cpu runs on: a protection register differs|[SMP] $probe_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" "" "" ap-protection-mismatch-last
-    par "x86_64: an AP without the pool lock is offline" x86_boot_row "x86_64: an AP without the pool lock is offline" "$cpus" max \
+    X86_TCG="KVM offers a guest no supervisor protection keys" par "x86_64: an AP without the pool lock is offline" x86_boot_row "x86_64: an AP without the pool lock is offline" "$cpus" max \
         "[SMP] CPU $last_cpu refused: the page-table pool lock differs|[SMP] $require_refused CPU(s) refused for differing" "CPU\\(s\\) refused for differing|KERNEL PANIC" CONFIG_X86_PKS_PROBE=y "" ap-ptlock-fail-last
+    # L1TF's PTE inversion needs frame 0 reserved: `require` stops a boot whose frame 0 is allocatable (an L1TF-affected
+    # Intel model; the canary makes frame 0 read free). With `probe` the same boot only reports it.
+    par "x86_64: L1TF require refuses a free frame 0" x86_boot_row "x86_64: L1TF require refuses a free frame 0" 1 Skylake-Client \
+        "[MITIGATE] REFUSED: l1tf is vulnerable (frame 0 is allocatable); Kconfig X86_MIT_L1TF=require" "REFUSED: l1tf|KERNEL PANIC" \
+        CONFIG_X86_MIT_L1TF_REQUIRE=y refuse l1tf-frame0-free
+    par "x86_64: L1TF probe reports a free frame 0" x86_boot_row "x86_64: L1TF probe reports a free frame 0" 1 Skylake-Client \
+        "[MITIGATE] FAILED: frame 0 is allocatable" "FAILED: frame 0|REFUSED: l1tf|KERNEL PANIC" \
+        CONFIG_X86_MIT_L1TF_PROBE=y refuse l1tf-frame0-free
 } # gate rows
 
 # gate-slot: preset_boot_generic_aarch64_hvf_canary 40

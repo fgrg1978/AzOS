@@ -8,7 +8,7 @@
 
 use azos_abi::version::Version;
 use super::elf_bounds::{
-    AbiRefusal, check_native_layout, check_relocs, entry_align, landing_pads, pads_verdict, PadsVerdict, fill_runs, page_copy, parse_header, read_loaded, relative_type,
+    AbiRefusal, check_native_layout, check_relocs, entry_align, landing_pads, pads_verdict, PadsVerdict, fill_runs, page_copy, parse_header, shadow_stack, read_loaded, relative_type,
     ImageParams, IsaRefusal, PageCopy, RelocReject, SegLimits, SegReject, SegWalk, WalkReject, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN,
     ET_EXEC,    PT_DYNAMIC, PT_GNU_PROPERTY, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_NOTE,
 };
@@ -577,6 +577,18 @@ fn landing_pads_from_property() {
         assert_eq!(pads(&with_properties(m, &[other]), m), Some(false));
         assert_eq!(pads(&with_properties(m, &[(1, &[9; 5]), other, (ty, &[1, 0, 0, 0])]), m), Some(true));
     }
+}
+
+/// Bit 1 is the shadow stack's on x86_64 and something else elsewhere.
+#[test]
+fn shadow_stack_mark_is_x86s() {
+    let has = |m: u16, ty: u32, bits: u32| {
+        let img = with_properties(m, &[(ty, &bits.to_le_bytes())]);
+        shadow_stack(&img, parse_header(&img, m).unwrap())
+    };
+    assert!(has(EM_X86_64, 0xc000_0002, 2) && has(EM_X86_64, 0xc000_0002, 3));
+    assert!(!has(EM_X86_64, 0xc000_0002, 1) && !has(EM_X86_64, 0xc000_0002, 0));
+    assert!(!has(EM_AARCH64, 0xc000_0000, 2) && !has(EM_RISCV, 0xc000_0000, 3));
 }
 
 /// A note that is there and does not read says nothing the loader may act on.

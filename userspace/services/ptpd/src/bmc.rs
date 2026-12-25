@@ -3,6 +3,7 @@
 //! Best master clock for a slave-only ordinary clock (IEEE 1588-2019 §9.3). Class is 255 and this node sends no Announce, so it never offers itself. Follow the best foreign master that qualifies, or follow none.
 //! A foreign master qualifies (§9.3.2.5) after [`FOREIGN_MASTER_THRESHOLD`] of its Announces arrive inside [`FOREIGN_MASTER_WINDOW`] announce intervals. One stray Announce selects nothing.
 //! Silence of [`RECEIPT_TIMEOUT`] announce intervals drops a master (§9.2.6.12). The next best takes its place.
+//! The master followed is kept while it is heard: another must be better than it for [`HOLD_WINDOWS`] qualification windows without a break, so a stray or forged better Announce does not move the clock at once. A master that is lost is replaced at once.
 //! Different grandmasters compare (§9.3.4) on priority1, class, accuracy, offset scaled log variance, priority2, then identity. Smaller wins. The same grandmaster on two paths compares on steps removed, then the sender's port identity. The standard also breaks a one-step-longer tie by comparing this node's own ports, to cut a loop. That case cannot happen here: one port, and nothing is forwarded.
 
 use crate::wire::{flag, Announce, PortId};
@@ -14,6 +15,8 @@ pub const MAX_FOREIGN: usize = 4;
 pub const FOREIGN_MASTER_THRESHOLD: u8 = 2;
 /// Qualification window, in announce intervals.
 pub const FOREIGN_MASTER_WINDOW: u64 = 4;
+/// Qualification windows a better master waits before it replaces the one followed.
+pub const HOLD_WINDOWS: u64 = azos_limits::PTPD_MASTER_HOLD_WINDOWS as u64;
 /// Announce intervals of silence before a master is dropped.
 pub const RECEIPT_TIMEOUT: u64 = 3;
 /// Fallback when a message states no interval. The default 1588 profile announces every 2 s, and that message carries the interval, so the fallback is rarely used.
@@ -68,6 +71,8 @@ pub struct Foreign {
     count: u8,
     qualified: bool,
     last: u64,
+    /// Since when it is better than the master followed.
+    better_since: Option<u64>,
 }
 
 impl Foreign {
@@ -84,11 +89,13 @@ impl Foreign {
 #[derive(Clone, Copy, Debug)]
 pub struct Table {
     slots: [Option<Foreign>; MAX_FOREIGN],
+    /// The master [`Table::best`] answered last.
+    followed: Option<PortId>,
 }
 
 impl Table {
     pub const fn new() -> Table {
-        Table { slots: [None; MAX_FOREIGN] }
+        Table { slots: [None; MAX_FOREIGN], followed: None }
     }
 
     /// Store an Announce from `sender`. `now` is monotonic nanoseconds; `interval_ns` is the interval the header stated.
@@ -101,7 +108,9 @@ impl Table {
                 let i = if let Some(i) = self.slots.iter().position(Option::is_none) {
                     i
                 } else {
-                    let (i, worst) = self.slots.iter().flatten().enumerate().max_by(|(_, a), (_, b)| {
+                    // The one followed keeps its place, or a crowd of better ones would end it with no wait.
+                    let others = self.slots.iter().flatten().enumerate().filter(|(_, f)| Some(f.sender) != self.followed);
+                    let (i, worst) = others.max_by(|(_, a), (_, b)| {
                         b.qualified.cmp(&a.qualified)
                             .then_with(|| compare(&a.data, a.sender, &b.data, b.sender))
                     }).unwrap();
@@ -120,6 +129,7 @@ impl Table {
                     count: 0,
                     qualified: false,
                     last: now,
+                    better_since: None,
                 });
                 i
             }
@@ -148,15 +158,29 @@ impl Table {
         }
     }
 
-    /// Best qualified master at `now`, if there is one.
+    /// The master to follow at `now`, if one qualifies: the one followed so far, until it is lost or a better one has waited its turn.
     pub fn best(&mut self, now: u64) -> Option<Foreign> {
         self.purge(now);
-        let mut best: Option<Foreign> = None;
-        for f in self.slots.iter().flatten().filter(|f| f.qualified) {
-            if best.is_none_or(|b| compare(&f.data, f.sender, &b.data, b.sender) == Ordering::Less) {
+        let current = self.slots.iter().flatten().find(|f| f.qualified && Some(f.sender) == self.followed).copied();
+        let mut best = current;
+        for f in self.slots.iter_mut().flatten().filter(|f| f.qualified) {
+            let waited = match &current {
+                Some(c) if compare(&f.data, f.sender, &c.data, c.sender) == Ordering::Less => {
+                    // The longer interval of the two: a challenger does not shorten its own wait.
+                    let hold = HOLD_WINDOWS * FOREIGN_MASTER_WINDOW * f.interval_ns.max(c.interval_ns);
+                    now.saturating_sub(*f.better_since.get_or_insert(now)) >= hold
+                }
+                Some(_) => {
+                    f.better_since = None;
+                    false
+                }
+                None => true,
+            };
+            if waited && best.is_none_or(|b| compare(&f.data, f.sender, &b.data, b.sender) == Ordering::Less) {
                 best = Some(*f);
             }
         }
+        self.followed = best.map(|f| f.sender);
         best
     }
 }

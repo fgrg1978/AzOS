@@ -26,13 +26,6 @@ use crate::khost::Caller;
 /// `[clock]` row carries its own.
 static DISC: SpinLock<Discipline> = SpinLock::new(Discipline::new(Params::DEFAULT));
 
-/// A phase ramp is pending. A relaxed flag read on every hart's timer
-/// interrupt is all a clock without one costs.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// Monotonic ns the pending ramp ends: before it [`tick`] has nothing to do.
-static NEXT_NS: AtomicU64 = AtomicU64::new(0);
-
 /// Monotonic ns of the last write of the chip; [`NEVER`] before the first.
 static RTC_WRITTEN_NS: AtomicU64 = AtomicU64::new(NEVER);
 const NEVER: u64 = u64::MAX;
@@ -140,8 +133,7 @@ pub fn tai_owed() -> bool {
 /// What [`tick`] reads without the lock, after every change of the
 /// discipline. The caller holds it.
 fn publish_state(d: &Discipline) {
-    NEXT_NS.store(d.ramp_end_ns(), Ordering::Relaxed);
-    ACTIVE.store(d.active(), Ordering::Relaxed);
+    azos_time::set_clock_ramp_end(azos_abi::time::ns_to_ticks_ceil(d.ramp_end_ns(), azos_time::TIMER_FREQ));
 }
 
 /// Bring the phase up to the monotonic time `now`; a ramp that ended by then
@@ -154,15 +146,12 @@ fn advance(d: &mut Discipline, now: u64) {
 
 /// End a ramp whose time has come. From the timer interrupt, on every hart.
 pub fn tick() {
-    if !ACTIVE.load(Ordering::Relaxed) {
-        return;
-    }
-    let now = mono_ns();
-    if now < NEXT_NS.load(Ordering::Relaxed) {
+    let end = azos_time::clock_ramp_end();
+    if end == 0 || azos_time::now() < end {
         return;
     }
     let Some(mut d) = DISC.try_lock_irqsave() else { return };
-    advance(&mut d, now);
+    advance(&mut d, mono_ns());
     publish_state(&d);
 }
 

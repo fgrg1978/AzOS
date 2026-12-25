@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A zoned frame never leaves its type. `pmm::free` of a tagged frame goes to that zone's list, and only the same zone takes it back. The high-water mark stays (Kconfig `PMM_ZONE_MAX_PAGES`). `free_pages` counts those frames free, and a general allocation still cannot have them.
+//! A zoned frame never leaves its type. `pmm::free` of a tagged frame goes to that zone's list, and only the same zone takes it back. The high-water mark stays, up to [`bound`]. `free_pages` counts those frames free, and a general allocation still cannot have them.
 //! A zoned run of contiguous frames goes back to the pool of its zone and joins the free runs it touches, so a zone grows only when no pooled run holds the request.
 //! An idle zone keeps its frames too. Erasing one before a general allocation got it would hide its old bytes, not stop a write through a stale kernel pointer or table entry from landing in the new owner's data.
 //! A user page later given to a zone is not protected against a stale pointer to that data page. The zones stop a zoned frame becoming data. Task, capability, endpoint and MemObj slots are static tables, so they are already one type.
@@ -37,6 +37,16 @@ impl Zone {
             _ => None,
         }
     }
+}
+
+/// The most frames zone `z` may own on a machine of `frames`: `fixed` for every zone unless it is 0, else the zone's share of them.
+pub fn bound(z: Zone, frames: usize, fixed: usize) -> usize {
+    if fixed != 0 { return fixed; }
+    let percent = match z {
+        Zone::PageTable => azos_limits::PMM_ZONE_PAGE_TABLE_PCT,
+        Zone::Ring => azos_limits::PMM_ZONE_RING_PCT,
+    } as usize;
+    (frames / 100 * percent + frames % 100 * percent / 100).max(1)
 }
 
 /// Class `k` lists the pooled runs of `2^k` to `2^(k+1) - 1` frames.

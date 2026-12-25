@@ -13,7 +13,7 @@ struct World {
 }
 
 impl Host for World {
-    fn spawn(&mut self, _dir: &[u8], image: &[u8], _args: &[u8]) -> Result<u32, i32> {
+    fn spawn(&mut self, _dir: &[u8], image: &[u8]) -> Result<u32, i32> {
         self.next += 1;
         self.spawned.push((String::from_utf8(image.to_vec()).unwrap(), self.next));
         Ok(self.next)
@@ -64,7 +64,6 @@ fn plan_rows(view: &str) -> Vec<Row<'_>> {
                 needs: f[3].as_bytes(),
                 dir: f.get(4).copied().unwrap_or("").as_bytes(),
                 path: b"",
-                args: b"",
                 lazy: false,
                 deferred: false,
             }
@@ -121,11 +120,11 @@ fn the_shell_depends_on_the_name_server_and_the_terminal_server() {
 struct Refusing<'a>(World, &'a str);
 
 impl Host for Refusing<'_> {
-    fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
         if image == self.1.as_bytes() {
             return Err(-13);
         }
-        self.0.spawn(dir, image, args)
+        self.0.spawn(dir, image)
     }
     fn stop(&mut self, tid: u32) {
         self.0.stop(tid)

@@ -353,7 +353,10 @@ identically (`kernel_global_bit` and `copy_kernel_entries_to_user` in
 low device windows, never get the bit: a global entry matches under any ASID,
 so it is sound only at an address every root maps the same way. User leaves
 never carry it. aarch64 keeps its kernel half in `TTBR1_EL1`, which is global
-by construction.
+by construction. On x86_64 every kernel leaf carries G with Kconfig
+`X86_KERNEL_GLOBAL_PAGES`. Without it each PCID caches its own copy of a kernel
+translation and `invlpg` reaches the live PCID only, so a kernel unmap flushes
+the whole TLB of every CPU (`kernel_flush_for` in `arch/x86_64/src/tlb.rs`).
 
 **Why not keep flushing.** A flush on every switch is simple and always correct,
 and an ASID-tagged TLB forgoes nothing but that simplicity. The cost is an

@@ -73,13 +73,14 @@ pub const CLASS_WAIT: u8 = 2;
 pub const CLASS_CTL: u8 = 3;
 /// Class: acts on others or on the system (`subreaper`, a filter, a mask).
 pub const CLASS_ADMIN: u8 = 4;
-/// Class (`Node`): opens a file beneath a directory the caller holds
-/// (`openat`); there is no open by absolute path. A write mode needs the
-/// directory's `WRITE`.
+/// Class (`Node`): opens a file beneath a directory the caller holds, making
+/// it when asked (`openat`), or makes a directory there (`mkdirat`); there is no
+/// open by absolute path. A new entry needs the directory's `CREATE`. No op of
+/// the class removes or renames an entry.
 pub const CLASS_FS_OPEN: u8 = 5;
-/// Class (`Node`): changes the namespace beneath a directory the caller holds
-/// (`mkdirat`, `unlinkat`, `renameat`, `truncateat`); needs a held tree with
-/// `WRITE` that covers the entry.
+/// Class (`Node`): removes, renames or changes an entry that is there, beneath
+/// a directory the caller holds (`unlinkat`, `renameat`, `truncateat`); needs the
+/// directory's right for the change (`cap::DirRights`).
 pub const CLASS_FS_MUTATE: u8 = 6;
 /// Class (`Domain`): loads code (verify a signed module, map it executable).
 pub const CLASS_MODULE: u8 = 7;
@@ -329,10 +330,12 @@ pub const PORT_DESTROY: u16 = op(CapKind::Port, CLASS_CTL, 3);
 // ── MemObj: a memory object (`ty::SHM`) ─────────────────────────────────────
 
 /// Take a reference on the region and read its geometry: `w0` a user buffer
-/// of 8 bytes (`page_count u32`, `perms u8`, 3 bytes of padding). Needs
+/// of [`MEMOBJ_INFO_BYTES`] (`page_count u32`, `perms u8`, 3 bytes of padding). Needs
 /// `READ`. Returns 8. `Quota` as `SYS_MO_MAP` answers it. The reference is given back, with the caller's others,
 /// by the release of the handle.
 pub const MEMOBJ_ACQUIRE: u16 = op(CapKind::MemObj, CLASS_CTL, 1);
+/// Bytes of what [`MEMOBJ_ACQUIRE`] writes.
+pub const MEMOBJ_INFO_BYTES: usize = 8;
 /// The POSIX pipe's end counts (`azos_bytepipe`, a byte ring in a region): the
 /// caller gives up the ends `w0` names ([`SHM_END_READ`] and/or
 /// [`SHM_END_WRITE`]) it holds on this region. The kernel, not the program,
@@ -451,7 +454,8 @@ pub const DOMAIN_MODULE_STARTED: u16 = op(CapKind::Domain, CLASS_MODULE, 36);
 /// `_REPLY`, `_REPLY_FETCH` and `_REPLY_WAIT`; the absolute-path ops of the
 /// domain `DOMAIN_STAT`, `_READDIR`, `_STATFS` (`READ` 13-15) and
 /// `DOMAIN_MKDIR`, `_UNLINK`, `_RMDIR`, `_RENAME`, `_TRUNCATE` (`FS_MUTATE`
-/// 20-24), whose names are now beneath a directory: the `NODE_*AT` ops; the
+/// 20-24), whose names are now beneath a directory: the `NODE_*AT` ops;
+/// `NODE_MKDIRAT` in the class of the ops that remove and rename; the
 /// line's `DEVICE_IRQ_BIND` (`DRIVER` 1), now the port's `PORT_SRC_IRQ`; the
 /// `CTL` numbers of `DOMAIN_SUP_GIVE_UP` and `DOMAIN_CHILD_CAP` (51, 54), which
 /// act on another task and are `ADMIN` ops; the domain's register map (`DRIVER`
@@ -460,7 +464,7 @@ pub const DOMAIN_MODULE_STARTED: u16 = op(CapKind::Domain, CLASS_MODULE, 36);
 /// queue had; the domain's free-page count and exit-path counters (`READ` 16
 /// and 1), which told every Domain about the whole machine and are now in the
 /// introspection regions a topology row grants).
-pub const RETIRED_OPS: [u16; 22] = [
+pub const RETIRED_OPS: [u16; 23] = [
     op(CapKind::Domain, CLASS_READ, 1),
     op(CapKind::Domain, CLASS_READ, 16),
     op(CapKind::Domain, CLASS_DRIVER, 39),
@@ -483,6 +487,7 @@ pub const RETIRED_OPS: [u16; 22] = [
     op(CapKind::Domain, CLASS_DRIVER, 48),
     op(CapKind::Device, CLASS_DRIVER, 5),
     op(CapKind::Device, CLASS_NET, 4),
+    op(CapKind::Node, CLASS_FS_MUTATE, 20),
 ];
 /// The debug class, set aside and refused by every kernel for now: a holder
 /// stops a Domain's tasks, reads their registers and reads their memory. Like
@@ -805,7 +810,7 @@ pub const NODE_CONNECT: u16 = op(CapKind::Node, CLASS_NET, 5);
 pub const NODE_SEND: u16 = op(CapKind::Node, CLASS_NET, 6);
 /// Receive into the buffer `w0` of `w1` bytes. Needs `READ`. Does not block
 /// (0: nothing yet). A TCP socket whose connection has ended with nothing left to
-/// read answers `Eof`; any other refusal is a bare `-1` or a capability errno.
+/// read answers `Eof`; a buffer the caller does not own answers `Fault`; any other refusal is a bare `-1` or a capability errno.
 pub const NODE_RECV: u16 = op(CapKind::Node, CLASS_NET, 7);
 /// Send the buffer `w0` of `w1` bytes to the `net::SockAddr` at `w2` (0: the
 /// connected peer). Needs `WRITE`. Answers as [`NODE_SEND`].
@@ -920,7 +925,7 @@ pub const NODE_READDIR: u16 = op(CapKind::Node, CLASS_READ, 18);
 /// [`STATFS_BYTES`](crate::syscall_nr::STATFS_BYTES)). The bytes written.
 pub const NODE_STATFS: u16 = op(CapKind::Node, CLASS_READ, 19);
 /// Make the directory `w0`. 0, `Exists`.
-pub const NODE_MKDIRAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 20);
+pub const NODE_MKDIRAT: u16 = op(CapKind::Node, CLASS_FS_OPEN, 20);
 /// Remove the entry `w0`; with [`UNLINK_DIR`] in `w1`, the empty directory
 /// (`NotEmpty` otherwise). Any other flag is `Invalid`.
 pub const NODE_UNLINKAT: u16 = op(CapKind::Node, CLASS_FS_MUTATE, 21);
@@ -1363,31 +1368,87 @@ impl EndpointDerive {
     }
 }
 
-/// How many words op `op` names, from `w0` (a word it reserves counts and is
-/// judged by the op); [`OP_UNLISTED`] for an op with no arm here, which is refused by
-/// its number, `Unsupported`, and so is a served one somebody forgot when a word is set.
-pub const fn op_words(op: u16) -> usize {
-    match op {
+/// What one word of an op is to the kernel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Word {
+    /// A handle, a number or flags. A mapping the op makes is at an address the kernel chooses.
+    Value,
+    /// The address of bytes the op reads, as many as the [`Len`](Word::Len) or [`Handles`](Word::Handles) after it says.
+    Reads,
+    /// The address of bytes the op writes, at most as many as the [`Len`](Word::Len) after it says.
+    Writes,
+    /// How many bytes the address before it names.
+    Len,
+    /// How many 8-byte handle words the address before it names.
+    Handles,
+    /// The address of a name, read up to its NUL.
+    Name,
+    /// The address of one record of that many bytes, which the op reads.
+    Given(usize),
+    /// The address of one record of that many bytes, which the op writes.
+    Answer(usize),
+    /// Memory the op acts on beyond the call, or whose meaning it changes: an address it keeps or remaps, a region it opens to a
+    /// device.
+    Place,
+}
+
+/// What each word op `op` names is, from `w0` (a word it reserves counts and is judged by the op). `None` for an op with no arm
+/// here, which is refused by its number, `Unsupported`, and so is a served one somebody forgot when a word is set. The one list
+/// of its kind: the kernel counts the words by it and a program's safe calls build only with the memory it says.
+pub const fn op_shape(op: u16) -> Option<&'static [Word]> {
+    use Word::*;
+    use crate::ipc_msg::MSG_WORDS_MAX;
+    use crate::net::SOCKADDR_LEN;
+    use crate::syscall_nr::{PORT_WAIT_EVENT_BYTES, STAT_BYTES};
+    Some(match op {
         LOG_TRACE_INFO | LOG_TRACE_GET_MASK | LOG_TRACE_REGION_BYTES | LOG_TRACE_MAP
         | DOMAIN_NET_GETIP | DOMAIN_UPTIME | DOMAIN_VDSO_MAP | DOMAIN_INFO | DOMAIN_LABEL | PORT_DESTROY | MEMOBJ_RESTORE
         | MEMOBJ_DESCRIBE
         | NODE_FSYNC | NODE_ACCEPT | NODE_SWAP_ON | NODE_SWAP_OFF | DEVICE_IRQ_ACK | QUEUE_NICQ_KICK | QUEUE_NICQ_DETACH
-        | ENDPOINT_JOIN | ENDPOINT_LEAVE | NET_GETIP | NET_ACCEPT => 0,
-        LOG_TRACE_SET_MASK | DOMAIN_SUBREAPER | DOMAIN_SET_FILTER | DOMAIN_PLEDGE
-        | DOMAIN_SET_CLEAR_TID | DOMAIN_MODULE_STARTED | DOMAIN_SUP_GIVE_UP | DOMAIN_CHILD_CAP | PORT_POLL | MEMOBJ_ACQUIRE
-        | MEMOBJ_END_DROP | NODE_MCAST_JOIN | NODE_MCAST_LEAVE | NODE_LISTEN | NODE_MKDIRAT | NODE_STAT | NODE_TRUNCATE
-        | DEVICE_DMA_UNMAP | DOMAIN_SET_THREAD_POINTER | NET_MCAST_JOIN | NET_MCAST_LEAVE => 1,
-        LOG_CONSOLE_WRITE | NODE_SEEK | NODE_BIND
-        | NODE_SEND | NODE_RECV | NODE_OPENAT | NODE_SUBDIR | NODE_STATAT | NODE_UNLINKAT
-        | NODE_TRUNCATEAT | DEVICE_DMA_MAP | QUEUE_NICQ_FILTER | DOMAIN_TRIM | DOMAIN_MEMORY | NET_DGRAM | NET_SEND | NET_RECV => 2,
-        DOMAIN_TASKINFO | DOMAIN_SOCKET | DOMAIN_MPROTECT | DOMAIN_MODULE_MAP_X | DOMAIN_NARROW | NODE_CONNECT | NODE_SENDTO
-        | NODE_RECVFROM | NODE_STATFS | NODE_READ | NODE_WRITE | NODE_RENAMEAT | NODE_SETTIMESAT
-        | QUEUE_NICQ_ATTACH | NET_CONNECT | NET_LISTEN | NET_SENDTO | NET_RECVFROM => 3,
-        LOG_CONSOLE_WAIT | DOMAIN_CREATE_PORT | DOMAIN_CREATE_ENDPOINT | DOMAIN_WAIT | DOMAIN_MODULE_VERIFY
-        | PORT_BIND | NODE_MMAP | NODE_READDIR | DEVICE_IOPORT_ENABLE | DEVICE_MMIO_MAP => 4,
+        | ENDPOINT_JOIN | ENDPOINT_LEAVE | NET_GETIP | NET_ACCEPT => &[],
+        LOG_TRACE_SET_MASK | DOMAIN_SUBREAPER | DOMAIN_SET_FILTER | DOMAIN_PLEDGE | DOMAIN_MODULE_STARTED | DOMAIN_SUP_GIVE_UP
+        | DOMAIN_CHILD_CAP | MEMOBJ_END_DROP | NODE_MCAST_JOIN | NODE_MCAST_LEAVE | NODE_LISTEN | NODE_TRUNCATE
+        | DEVICE_DMA_UNMAP | NET_MCAST_JOIN | NET_MCAST_LEAVE => &[Value],
+        NODE_SEEK | QUEUE_NICQ_FILTER | DOMAIN_TRIM => &[Value, Value],
+        DOMAIN_NARROW => &[Value, Value, Value],
+        DOMAIN_CREATE_PORT | DOMAIN_CREATE_ENDPOINT | DOMAIN_WAIT | PORT_BIND | NODE_MMAP | DEVICE_IOPORT_ENABLE
+        | DEVICE_MMIO_MAP => &[Value, Value, Value, Value],
+        LOG_CONSOLE_WRITE | NODE_BIND | NODE_SEND | NET_DGRAM | NET_SEND => &[Reads, Len],
+        NODE_WRITE | NODE_CONNECT | NET_CONNECT | NET_LISTEN => &[Reads, Len, Value],
+        NODE_RECV | NET_RECV | DOMAIN_MEMORY => &[Writes, Len],
+        DOMAIN_TASKINFO | NODE_READ => &[Writes, Len, Value],
+        LOG_CONSOLE_WAIT => &[Writes, Len, Value, Value],
+        NODE_SENDTO | NET_SENDTO => &[Reads, Len, Given(SOCKADDR_LEN)],
+        NODE_RECVFROM | NET_RECVFROM => &[Writes, Len, Answer(SOCKADDR_LEN)],
+        DOMAIN_SOCKET => &[Value, Reads, Len],
+        DOMAIN_MODULE_VERIFY => &[Reads, Len, Reads, Len],
+        PORT_POLL => &[Answer(PORT_WAIT_EVENT_BYTES)],
+        MEMOBJ_ACQUIRE => &[Answer(MEMOBJ_INFO_BYTES)],
+        NODE_STAT => &[Answer(STAT_BYTES)],
+        NODE_STATAT => &[Name, Answer(STAT_BYTES)],
+        NODE_STATFS => &[Name, Writes, Len],
+        NODE_READDIR => &[Name, Value, Writes, Len],
+        NODE_MKDIRAT => &[Name],
+        NODE_OPENAT | NODE_SUBDIR | NODE_UNLINKAT | NODE_TRUNCATEAT => &[Name, Value],
+        NODE_SETTIMESAT => &[Name, Value, Value],
+        NODE_RENAMEAT => &[Name, Name, Value],
+        DOMAIN_SET_CLEAR_TID | DOMAIN_SET_THREAD_POINTER => &[Place],
+        DOMAIN_MPROTECT => &[Place, Len, Value],
+        DOMAIN_MODULE_MAP_X => &[Value, Place, Len],
+        DEVICE_DMA_MAP => &[Place, Value],
+        QUEUE_NICQ_ATTACH => &[Place, Place, Value],
         // Judged by their own decoders, or by their number alone.
-        ENDPOINT_DERIVE | DOMAIN_HANDOVER | QUEUE_RING_RESTRICT => crate::ipc_msg::MSG_WORDS_MAX,
-        _ => OP_UNLISTED,
+        QUEUE_RING_RESTRICT => &[Value, Value, Reads, Handles, Value, Value, Value, Value],
+        ENDPOINT_DERIVE | DOMAIN_HANDOVER => &[Value; MSG_WORDS_MAX],
+        _ => return None,
+    })
+}
+
+/// How many words op `op` names ([`op_shape`]); [`OP_UNLISTED`] for an op it does not list.
+pub const fn op_words(op: u16) -> usize {
+    match op_shape(op) {
+        Some(shape) => shape.len(),
+        None => OP_UNLISTED,
     }
 }
 

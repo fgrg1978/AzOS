@@ -271,7 +271,7 @@ Errors of `SYS_IPC_CALL`:
 | `Deadline` | the descriptor's deadline is at or before now, or, for a call a server makes while it works on a call with a deadline, the deadline of that call is; refused before queueing, nothing moved. Also a timed wait that reached its deadline before an answer: the call is withdrawn, and the capabilities it carried are back in the caller's table if it was still queued |
 | `Admission` | the server's scheduling context cannot meet the deadline, or a server asked a deadline later than the call it works on; the descriptor read back holds a receipt and a counter-offer ([Deadline chains](#deadline-chains)). Refused before queueing, nothing moved |
 | `RtProxy` | the caller is a real-time task and the endpoint is a proxy |
-| `Fault` | the descriptor cannot be read, or cannot be written when the call ends |
+| `Fault` | the descriptor is unreadable, or the answer could not be written back into it: the call has run, whatever kept the page out, and is not to be repeated |
 | `-1` | the capability or a transfer is refused (one code on purpose, so the refusal does not reveal which); also when a call with no deadline was given up after `IPC_CALL_WAKE_RETRIES` wakes with no answer |
 
 A capability that comes back after a failed call comes back under a new handle: the
@@ -480,8 +480,10 @@ of its own (the entry has no free 8 bytes), so the page does: `DEADLINE` is
 written before `sq_tail` and read once per pass, and every `OP_CALL` entry of the
 pass carries it in the descriptor its interface reads, held to the ceiling its
 owner works under as a `SYS_IPC_CALL` is (`DEADLINE` 0 takes the ceiling), also
-when the poller runs the pass; a pass the owner submits also carries its label and
-spends a declassify warrant on the endpoint, one the poller runs neither. The
+when the poller runs the pass. The interface and the effect gate judge the entry on
+the label its owner had when it published it ([effects.md](effects.md)), whoever
+runs the pass; only a pass the owner submits spends a declassify warrant on the
+endpoint. The
 kernel never refuses an entry for it: an interface that is an effect holds it to what is left of the
 deadline (below), so the effect gate refuses what no longer fits and a stop lands.
 A refusal that has a receipt leaves it in the entry's window (word 0 the record
@@ -654,6 +656,7 @@ protocol and the shapes built on it. The crate has no kernel dependency.
 |---|---|
 | `Queue<T, N, D>` | In-process SPSC ring, typed slot, compile-time capacity (a power of two). Every item is consumed exactly once. Full policy `Full::Backpressure` (the item comes back) or `Full::DropNewest` (dropped and counted, `Queue::dropped`). |
 | `Log<T, N, D>` | One writer, sequence-numbered slots, overwrite-oldest, any number of readers each with a private cursor. A reader that falls behind gets `Next::Overrun(lost)` and jumps to the oldest retained item. `Log<T, 1>` is a latest-value cell: the writer never blocks and a reader retries while a store is in progress. Reading the next item never waits. The latest item of a one-slot log is waited for while it is stored, so publishing there takes a guard that masks preemption (`NoPreempt`); a ring-3 writer uses two slots. |
+| `region::SharedMap` | shared memory mapped for a lifetime. `from_mapping`, unsafe, is the one way in from an address; `mem::Mapped::shared` and `mem::Loan::shared` give one safely. Every ring below is cut from it and checks its alignment, its capacity and its length once, when it is made. |
 | `region::SpscRing` | SPSC ring over a shared mapping, one `u64` per slot. |
 | `region::SpscSlots<W>` | the same with `W` words per slot. |
 | `region::SpscBytes` | fixed-size byte slots with a 16-byte `SlotInfo` header (`len` u32, `seq` u32, `acq_ns` u64) and a variable-length payload; produced by a `BytesProducer` that never blocks; the newest item is dropped when full. |
@@ -723,7 +726,7 @@ two of at least `PIPE_BUF`); `BytePipe::open` attaches to one; `read` and
 |---|---|
 | EOF on the last writer's close | the region counts writer ends (`BytePipe::writers`); a read of an empty pipe with none left returns `Ok(0)` after one more look at the ring |
 | `BrokenPipe` with no reader | a write with no reader end returns `PipeError::Broken`; a writer asleep on a full ring is woken by the last reader's close |
-| `O_NONBLOCK` | an argument of each call (a property of the open file description, not of the region): `PipeError::WouldBlock` where a blocking call would sleep |
+| `O_NONBLOCK` | an argument of each call (a property of the open file description, not of the region): `PipeError::WouldBlock` where a blocking call would sleep, and after one wait for a lock another holder keeps |
 | atomic small writes | a write of at most `PIPE_BUF` (4096) bytes goes in whole or not at all, under the writer lock |
 | interrupted sleep | `PipeError::Interrupted` on a stop request |
 
@@ -874,7 +877,7 @@ The port handle needs `WRITE`.
 | message of a PCI function | 13 | the function's `ty::MMIO` handle with `WRITE`, by the process that mapped its registers; `w3` the MSI-X vector in the high half and the CPU in the low one (all ones: the kernel chooses). The kernel writes the message in the function's table and answers the binding's handle, as for a line: no source tells ring 3 the address or data. `Quota` past the vectors the function's `[device.NAME]` row grants (`irq.vectors`, one without it); `Unsupported` where the platform does not hold a function to the messages routed for it; the image's profile must list `DRIVER` of a `Device`; remove takes the handle and the vector | `PORT_EVENT_IRQ` (3), acknowledged with `DEVICE_IRQ_ACK`; `PORT_EVENT_SOURCE_GONE` when the kernel resets the function (`Revoked`: bind again) or it left the bus (`NoDevice`), as a line's |
 | queued calls | 5 | a `Cap<Endpoint>` with `READ`, held by the serving task (`Refused` otherwise); one port per endpoint | `PORT_EVENT_CALLS` (9) |
 | doorbell | 6 | a `Cap<Shm>` with `READ`, `w3` the byte offset of a 4-aligned word in the region; only with Kconfig `FUTEX_SHARED` | `PORT_EVENT_DOORBELL` (10) |
-| child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` and op class `WAIT` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `Unsupported` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `PeerDied`, the exit code as `source_id`, once, when the last member ends |
+| child Domain's end | 8 | a `ty::DOMAIN` handle with `READ` and op class `WAIT` to a live Domain; only with Kconfig `DOMAIN_DEATH_NOTICE` (a bind is `Unsupported` otherwise); a revoked handle takes the binding | `PORT_EVENT_SOURCE_GONE` (6), code `PeerDied`, the exit code as `source_id`, once, when the last member ends; a Domain whose last member joins another one (a live update's successor, `task_adopt_domain`) ends then, with exit code 0, and a bind after that end is refused like any bind to an ended Domain. A bind that meets the end is told it the same way, or is `CapStale` when the Domain had ended and its exit code is no longer kept |
 | revocation notices | 9 | taken for a later front (`CAP_REVOKE_NOTICES`); a bind is `Unsupported` | none yet |
 | stop request | 10 | taken for a later front: a stop request to the calling Domain itself; a bind is `Unsupported` | none yet |
 | memory object | 12 | a `Cap<Shm>` with `READ`; a revoked handle takes the binding | `PORT_EVENT_OBJECT` (12): a hardware error took contents of the object, `source_id` its handle, the code how many pages. An access to one ends its task with `Faulted(HardwareError)`, so let the object go and make another |
@@ -1300,7 +1303,11 @@ before those of other Domains.
 
 **Whose urgency the kernel's tasks run at.** The worker takes the ring of the
 most urgent owner first (its own class and base priority; the lowest slot among
-equals), and each ring at most once per sweep. From the hand-off to the end of
+equals). After as many entries of a ring as the smallest ring holds (32) it
+chooses again, so a long queue keeps it from a more urgent owner for one such
+turn; rings of equal urgency take turns. A sweep runs of each ring what it owed
+when the sweep came to it, and what is submitted later waits for the next one.
+From the hand-off to the end of
 the ring's pass it is lent the owner's urgency, as any asynchronous lend: for
 one fair slice at most, and never into the real-time band. A real-time owner's
 file entry therefore still waits behind real-time tasks on the worker's hart.

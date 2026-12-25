@@ -21,4 +21,3 @@ userspace/services/vmmd/src/ctl.rs	5
 userspace/services/vmmd/src/guest.rs	6
 userspace/services/vmmd/src/main.rs	9
 userspace/services/vmmd/src/ringlink.rs	6
-userspace/services/vmmd/src/trap.rs	4

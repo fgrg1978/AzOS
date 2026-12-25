@@ -14,8 +14,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 pub trait MsiRoute {
     /// Make vectors `0..n` deliverable. `false` = no route on this machine.
     fn prepare(&mut self, n: u16) -> bool;
-    /// The source has confirmed reset and MSI-X is disabled.
-    fn release_quiesced(&mut self) {}
+    /// The source has confirmed reset and MSI-X is disabled: the vectors go back. `disarm` is told the [`isr_token`](Self::isr_token) of
+    /// each one before its handler goes. Nothing for a route that was never prepared.
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32));
     /// The (address, data) pair to program into MSI-X table entry `vec`.
     fn target(&self, vec: u16) -> (u64, u32);
     /// Deliveries counted so far for vector `vec`.
@@ -24,6 +25,45 @@ pub trait MsiRoute {
     /// aarch64 ITS: `intid - LPI_INTID_BASE`, which differs from the EventID when the route maps EventID N to an LPI other than `LPI_INTID_BASE + N`.
     fn isr_token(&self, vec: u16) -> u32 {
         self.target(vec).1
+    }
+}
+
+/// The vector a driver of one device answers for.
+pub struct OneVector(AtomicU32);
+
+impl OneVector {
+    const NONE: u32 = u32::MAX;
+
+    pub const fn new() -> Self {
+        OneVector(AtomicU32::new(Self::NONE))
+    }
+
+    /// `None`: the device is polled.
+    pub fn arm(&self, token: Option<u32>) {
+        self.0.store(token.unwrap_or(Self::NONE), Ordering::Release);
+    }
+
+    pub fn token(&self) -> Option<u32> {
+        Some(self.0.load(Ordering::Acquire)).filter(|&t| t != Self::NONE)
+    }
+
+    #[inline]
+    pub fn is(&self, token: u32) -> bool {
+        self.token() == Some(token)
+    }
+
+    /// `token` goes back to its pool. It may be the one of a second device this driver refused: then the first keeps its own.
+    pub fn give_back(&self, token: u32) {
+        if cfg!(feature = "one-vector-any-canary") {
+            return self.arm(None);
+        }
+        let _ = self.0.compare_exchange(token, Self::NONE, Ordering::AcqRel, Ordering::Relaxed);
+    }
+}
+
+impl Default for OneVector {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

@@ -8,9 +8,9 @@ use azos_syscall::frame_host::POOL;
 #[cfg(feature = "ktest")]
 use azos_syscall::frame_host::{self as frames, LINK};
 use azos_drv_sensor::csi;
-use azos_time::vdso_ns;
 #[cfg(feature = "ktest")]
-use core::sync::atomic::AtomicBool;
+use azos_sync::claim::Claim;
+use azos_time::vdso_ns;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// 0 until the capture task runs. An attach wakes it out of an idle block.
@@ -45,16 +45,15 @@ pub(crate) fn camera_capture_once() -> bool {
     if !csi::csi_is_ready() || !csi::csi_is_powered() {
         return false;
     }
-    let Some(slot) = POOL.claim() else { return false };
-    let (n, acq) = csi::csi_capture_jpeg_stamped(&mut slot[..]);
+    let Some(mut slot) = POOL.claim() else { return false };
+    let (n, acq) = csi::csi_capture_jpeg_stamped(slot.bytes());
     if n == 0 {
-        POOL.abort();
         return false;
     }
     if canary!("frame-blank") {
-        slot[..n].fill(0);
+        slot.bytes()[..n].fill(0);
     }
-    POOL.commit(n, vdso_ns(acq));
+    slot.commit(n, vdso_ns(acq));
     true
 }
 
@@ -73,17 +72,10 @@ fn camera_with_frame<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
 #[cfg(feature = "ktest")]
 #[cold]
 fn own_encode<R>(f: impl FnOnce(&[u8], u64) -> R) -> Option<R> {
-    static BUSY: AtomicBool = AtomicBool::new(false);
-    static mut SCRATCH: [u8; csi::JPEG_MAX_SIZE] = [0; csi::JPEG_MAX_SIZE];
-    if BUSY.swap(true, Ordering::Acquire) {
-        return None;
-    }
-    // SAFETY: BUSY gives one consumer at a time the buffer.
-    let buf = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
-    let (n, acq) = csi::csi_capture_jpeg_stamped(buf);
-    let r = (n != 0).then(|| f(&buf[..n], acq));
-    BUSY.store(false, Ordering::Release);
-    r
+    static SCRATCH: Claim<[u8; csi::JPEG_MAX_SIZE]> = Claim::new([0; csi::JPEG_MAX_SIZE]);
+    let mut buf = SCRATCH.try_acquire()?;
+    let (n, acq) = csi::csi_capture_jpeg_stamped(&mut buf[..]);
+    (n != 0).then(|| f(&buf[..n], acq))
 }
 
 /// After `camera_pool_init`, which installs the wake that unparks this task.

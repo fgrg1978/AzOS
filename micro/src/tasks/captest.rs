@@ -20,19 +20,23 @@ impl abi_cases::Env for Run {
     const NO_EXCHANGE: isize = -(azos_abi::error::Status::Over as isize);
 
     fn close_typed(&mut self, handle: usize) -> isize {
-        sys::syscall(SYS_CAP_CLOSE, [handle, 0, 0, 0, 0, 0])
+        // SAFETY: a handle word, which the kernel checks.
+        unsafe { sys::syscall(SYS_CAP_CLOSE, [handle, 0, 0, 0, 0, 0]) }
     }
 
     fn cap_lookup(&mut self, kind: usize, resource: usize) -> isize {
-        sys::syscall(SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, kind, resource, 0, 0])
+        // SAFETY: a lookup's words are numbers.
+        unsafe { sys::syscall(SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, kind, resource, 0, 0]) }
     }
 
     fn fast_call(&mut self, endpoint: usize, w: [usize; 4]) -> isize {
-        sys::syscall(SYS_IPC_CALL, [endpoint, 0, w[0], w[1], w[2], w[3]])
+        // SAFETY: the register form carries words only.
+        unsafe { sys::syscall(SYS_IPC_CALL, [endpoint, 0, w[0], w[1], w[2], w[3]]) }
     }
 
     fn fast_reply(&mut self, handle: usize, w: [usize; 4]) -> isize {
-        sys::syscall(SYS_IPC_REPLY, [handle, 0, w[0], w[1], w[2], w[3]])
+        // SAFETY: as `fast_call`.
+        unsafe { sys::syscall(SYS_IPC_REPLY, [handle, 0, w[0], w[1], w[2], w[3]]) }
     }
 
     fn uptime(&mut self) -> usize {
@@ -68,7 +72,8 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // A number the ABI has not assigned answers `Unsupported`, as in the main kernel;
     // zero, the table's length and a number far past it are unassigned.
     for nr in [0x7fff, 0, 34] {
-        let rc = sys::syscall(nr, [0; 6]);
+        // SAFETY: no kernel serves these numbers.
+        let rc = unsafe { sys::syscall(nr, [0; 6]) };
         check(b"micro: unassigned or absent syscall -> Unsupported", rc == -(azos_abi::error::Status::Unsupported as isize), rc);
     }
 
@@ -125,14 +130,17 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // Spawn under the launch capabilities of the row, named by handle: one
     // task that works, one that is refused by the PMP. A row no capability
     // covers has no handle to name, and a spawn naming none is refused.
-    let launch = |name: &[u8]| sys::syscall(SYS_CAP_INFO, [name.as_ptr() as usize, CAP_INFO_LAUNCH as usize, name.len(), 0, 0, 0]);
-    let rc = sys::syscall(SYS_SPAWN_EX, [launch(b"SPAWNEE.ELF").max(0) as usize, 0, 0, 0, 0, 0]);
+    // SAFETY: the call reads `name`, borrowed for it.
+    let launch = |name: &[u8]| unsafe { sys::syscall(SYS_CAP_INFO, [name.as_ptr() as usize, CAP_INFO_LAUNCH as usize, name.len(), 0, 0, 0]) };
+    // SAFETY: a spawn with no request block takes a handle word.
+    let spawn = |launch: usize| unsafe { sys::syscall(SYS_SPAWN_EX, [launch, 0, 0, 0, 0, 0]) };
+    let rc = spawn(launch(b"SPAWNEE.ELF").max(0) as usize);
     check(b"micro: spawn_ex(SPAWNEE.ELF) [launch granted]", rc > 0, rc);
-    let rc = sys::syscall(SYS_SPAWN_EX, [launch(b"FAULTER.ELF").max(0) as usize, 0, 0, 0, 0, 0]);
+    let rc = spawn(launch(b"FAULTER.ELF").max(0) as usize);
     check(b"micro: spawn_ex(FAULTER.ELF) [launch granted]", rc > 0, rc);
     let rc = launch(b"ECHO.ELF");
     check(b"micro: launch(ECHO.ELF) [no launch grant] -> NotFound", rc == -(azos_abi::error::Status::NotFound as isize), rc);
-    let rc = sys::syscall(SYS_SPAWN_EX, [0, 0, 0, 0, 0, 0]);
+    let rc = spawn(0);
     check(b"micro: spawn_ex(no handle) -> CapStale", rc == -(azos_abi::error::Status::CapStale as isize), rc);
     sys::sleep(50);
 

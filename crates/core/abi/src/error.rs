@@ -4,8 +4,8 @@
 //!
 //! A failing call returns `-(status as i64)`; `libsys` decodes the word into
 //! its call family's typed error (`call_error`). No native program spells an
-//! errno: the Linux personality (`azos_linux_abi`) and relibc translate these
-//! codes into Linux's numbers for the programs built against them.
+//! errno: the Linux personality (`azos_linux_abi`) translates these codes into
+//! Linux's numbers for the programs it runs.
 //!
 //! The numbering is the native ABI's own. `Refused` is 1, the generic refusal
 //! (`-1`); every other status follows it densely up to [`Status::LAST`], in
@@ -161,8 +161,8 @@ statuses! {
     BrokenPipe = 33, "no reader left";
     /// The connection of a stream socket has ended and nothing is left to read:
     /// `NODE_RECV` and `NODE_RECVFROM` answer it for a TCP socket where they
-    /// answer a bare `-1` for every other refusal (a buffer the caller does
-    /// not own, a socket that is not connected, an unbound datagram socket).
+    /// answer a bare `-1` for a socket that is not connected or not bound, and
+    /// `Fault` for a buffer the caller does not own.
     /// It is the end of the stream, not a failure: a reader that gets it reports
     /// a clean end of file. The stack does not record whether the peer closed
     /// or reset, so both read as this.

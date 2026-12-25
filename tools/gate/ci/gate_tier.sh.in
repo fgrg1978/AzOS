@@ -281,8 +281,6 @@ case " $suites " in *seccomp-tests*|*syscall-tests*)
 esac
 # micro/build.rs reads $AZOS_OUT/build/micro.config, which ci_check.sh makes; do it here too.
 case " $suites " in *micro-tests*) make -s micro-config </dev/null >/dev/null 2>&1 ;; esac
-# lx-loader-tests reads the lxtest modules from $AZOS_OUT/build/lx (`make lx-modules`), as its gate row builds them.
-case " $suites " in *lx-loader-tests*) make -s lx-modules </dev/null >/dev/null 2>&1 ;; esac
 # azmod-tests reads the signed INA219.AZ of each ISA from $AZOS_OUT/az (`make az MOD=ina219`), as its gate row builds it.
 case " $suites " in *azmod-tests*) make -s az MOD=ina219 </dev/null >/dev/null 2>&1 ;; esac
 # One target dir for every host suite, so the crates they share (abi, limits, decision, ...) compile once per

@@ -22,7 +22,7 @@ def ring3_elfs():
     with tempfile.TemporaryDirectory() as work:
         plan = subprocess.check_output(
             ["make", "-np", "help", f"AZOS_OUT={work}",
-             "KCONFIG_CONFIG=/dev/null", "LX_LINUX_RELEASE="],
+             "KCONFIG_CONFIG=/dev/null"],
             cwd=ROOT, text=True,
         )
     targets = re.findall(rf"^{re.escape(work)}/([^ :%]+\.(?:elf|ELF)):", plan, re.M)

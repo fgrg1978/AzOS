@@ -462,3 +462,15 @@ fn the_adapter_makes_the_function_a_nic() {
     assert_eq!(crate::nic::recv_one(&nic, &mut buf), 100);
     assert_eq!(&buf[..100], &f[..]);
 }
+
+/// The controller never confirms the Disable Slot of the unplug.
+#[test]
+fn unstopped_smsc_buffer_kept() {
+    let mut b = Bench::new();
+    let held = b.rig.hw.live_regions();
+    b.rig.hw.stop_answering();
+    b.rig.hw.detach_root(1);
+    b.until(|b| b.state() == State::Idle, 500);
+    assert_eq!(b.state(), State::Idle);
+    assert_eq!((b.rig.hw.leaked(), b.rig.hw.live_regions()), (1, held));
+}

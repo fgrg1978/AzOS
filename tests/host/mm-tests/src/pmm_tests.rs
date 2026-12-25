@@ -545,6 +545,28 @@ fn frame_copies_stay_managed() {
     assert_eq!(copy.bytes(), from.bytes());
 }
 
+/// Bytes are read and written only in a frame in use: allocated, or reserved since boot. A free one may be the next owner's already.
+///
+/// Mutants `free-frame-in-use`, `cached-frame-in-use`.
+#[test]
+fn free_frames_are_not_touched() {
+    let _g = serial();
+    init(4);
+    let [held, gone, cached] = [(); 3].map(|()| pmm::alloc_page().expect("a page"));
+    assert_eq!(pmm::with_frame_read(arena_base(), |_| ()), Some(()), "a reserved frame is in use");
+    pmm::free_page(gone);
+    assert_eq!(pmm::frame_state(gone.as_usize()), Some(F_FREE));
+    pmm::shim_spoil(cached.as_usize());
+    for phys in [gone.as_usize(), cached.as_usize()] {
+        assert!(pmm::NewFrames::copy_of(phys).is_err(), "{phys:#x}");
+        assert_eq!(pmm::with_frame_bytes(phys, |_| ()), None, "{phys:#x}");
+        assert_eq!(pmm::with_frame_read(phys, |_| ()), None, "{phys:#x}");
+        assert_eq!(pmm::with_frame_words(phys, |_| ()), None, "{phys:#x}");
+        let free = PhysAddr::new(phys);
+        assert!(panic_of(|| pmm::copy_frame(held, free)).is_some() && panic_of(|| pmm::copy_frame(free, held)).is_some(), "{phys:#x}");
+    }
+}
+
 /// The bytes a holder keeps are the frames' own, and they go back whole.
 ///
 /// Mutant `leaked-bytes-kept`.
@@ -570,6 +592,73 @@ fn frame_words_stay_in_frames() {
     let last = |phys| pmm::with_frame_words(phys, |w| w[w.len() - 1].load(core::sync::atomic::Ordering::Relaxed));
     assert_eq!(last(page.phys()), Some(0x2222_2222_2222_2222));
     assert_eq!((last(page.phys() + 8), last(HOSTILE)), (None, None));
+}
+
+/// Mutants `frame-bytes-any-address`, `frame-read-any-address`.
+#[test]
+fn frame_bytes_stay_in_frames() {
+    let _g = serial();
+    init(4);
+    let page = pmm::NewFrames::zeroed(1).expect("a page");
+    assert_eq!(pmm::with_frame_bytes(page.phys(), |b| b.fill(0x33)), Some(()));
+    assert_eq!(pmm::with_frame_read(page.phys(), |b| b[PAGE_SIZE - 1]), Some(0x33));
+    let outside = Box::leak(Box::new([0u8; 2 * PAGE_SIZE]));
+    let outside = (outside.as_ptr() as usize + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    for phys in [page.phys() + 8, outside] {
+        assert_eq!(pmm::with_frame_bytes(phys, |b| b[0]), None, "{phys:#x}");
+        assert_eq!(pmm::with_frame_read(phys, |b| b[0]), None, "{phys:#x}");
+    }
+}
+
+/// Zeroing is for the holder of a frame: a free one, one that is not a frame and an address inside one all halt.
+///
+/// Mutant `zero-any-frame`.
+#[test]
+fn only_held_frames_are_zeroed() {
+    let _g = serial();
+    init(4);
+    let page = pmm::alloc_page().expect("a page");
+    assert!(pmm::with_frame_bytes(page.as_usize(), |b| b.fill(0x44)).is_some());
+    pmm::zero_frame(page);
+    assert_eq!(pmm::with_frame_read(page.as_usize(), |b| b.iter().all(|&v| v == 0)), Some(true));
+    for wrong in [HOSTILE, page.as_usize() + 8] {
+        assert!(panic_of(|| pmm::zero_frame(PhysAddr::new(wrong))).is_some(), "{wrong:#x}");
+    }
+    pmm::free_page(page);
+    assert!(panic_of(|| pmm::zero_frame(page)).is_some(), "a free frame was zeroed");
+}
+
+/// A cell lends the zeroed page put in it, for words or for cells of its own, and nothing once it is unhooked.
+///
+/// Mutants `word-page-not-zeroed`, `page-cell-keeps-unhooked`.
+#[test]
+fn page_cell_lends_its_page() {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    let _g = serial();
+    init(4);
+    let dirty: Vec<_> = std::iter::from_fn(|| pmm::NewFrames::one().ok()).map(|mut p| { p.bytes().fill(0xFF); p }).collect();
+    drop(dirty);
+    let page = || pmm::WordPage::zeroed().expect("a page");
+    let words = |c: &pmm::PageCell<AtomicU64>| c.get().map(|w| w.iter().map(|w| w.load(Ordering::Relaxed)).sum::<u64>());
+    // SAFETY: a cell of 0 is an empty one.
+    let dir: pmm::PageCell<pmm::PageCell<AtomicU64>> = unsafe { std::mem::zeroed() };
+    assert!(dir.get().is_none() && dir.unhook().is_none());
+    dir.install(page());
+    let cells = dir.get().expect("installed");
+    assert!(cells.iter().all(|c| c.get().is_none()), "a page of cells starts empty");
+    cells[3].install(page());
+    assert_eq!(words(&cells[3]), Some(0));
+    cells[3].get().expect("installed")[511].store(7, Ordering::Relaxed);
+    assert_eq!((words(&cells[3]), words(&cells[2])), (Some(7), None));
+    let before = pmm::free_pages();
+    let at = cells[3].get().map(|w| w.as_ptr() as usize);
+    let held = cells[3].unhook().map(pmm::WordPage::hand_over);
+    assert_eq!(held, at, "the page it lent");
+    assert!(cells[3].get().is_none() && cells[3].unhook().is_none(), "an unhooked page is still lent");
+    for va in [held, dir.unhook().map(pmm::WordPage::hand_over)] {
+        pmm::free_page(PhysAddr::new(super::addr::virt_to_phys(va.expect("was installed"))));
+    }
+    assert_eq!(pmm::free_pages(), before + 2);
 }
 
 /// Mutant `peek-past-frame`.

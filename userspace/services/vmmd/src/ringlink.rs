@@ -21,6 +21,9 @@ pub struct RingLink {
     base: *mut u8,
 }
 
+// SAFETY: the region is mapped in the process, not in a thread. Only the holder of the link uses this end of it.
+unsafe impl Send for RingLink {}
+
 impl RingLink {
     /// # Safety
     /// `base` is [`REGION_BYTES`] bytes, 4-aligned, live for the link, and the other end follows the layout above.
@@ -35,8 +38,7 @@ impl RingLink {
 
     fn slot(&self, ring_in: bool, i: u32) -> *mut u8 {
         let ring = if ring_in { SLOTS as usize } else { 0 };
-        // SAFETY: inside the region.
-        unsafe { self.base.add(DATA_AT + (ring + (i % SLOTS) as usize) * SLOT_BYTES) }
+        self.base.wrapping_add(DATA_AT + (ring + (i % SLOTS) as usize) * SLOT_BYTES)
     }
 }
 

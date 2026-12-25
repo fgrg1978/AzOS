@@ -14,27 +14,33 @@ use crate::anon_obj::{self, AnonObj, Owned};
 use crate::mapping::{MapError, MapSet, Mapping, SealSet};
 use crate::pager::MAPPINGS_PER_SPACE;
 
-pub(crate) struct Space {
+/// A space has as many ready ranges as it can have mapping records. `PROT_NONE` maps have no record, so holes between those can need more.
+pub type Returned = crate::va_reuse::Returned<{ azos_limits::MM_VA_QUARANTINE_RANGES as usize }, MAPPINGS_PER_SPACE>;
+
+/// The records of a space. Only the space's lock lends one, inside this crate.
+pub struct Space {
     pub(crate) recorded: bool,
     pub(crate) committed: usize,
     /// While non-zero, no block may be promoted: the walk would pass the leaf and the child would get a hole.
+    /// Counts with or without records, so opening them does not clear it.
     pub(crate) forking: u32,
     /// A fork waits for these. The reclaimer starts none while a fork walks.
     pub(crate) reclaiming: u32,
     pub(crate) set: MapSet<MAPPINGS_PER_SPACE>,
     pub(crate) seals: SealSet,
+    /// Outlives the records: a space with none may still have addresses to hand out again.
+    returned: Returned,
 }
 
 impl Space {
     const fn new() -> Self {
-        Space { recorded: false, committed: 0, forking: 0, reclaiming: 0, set: MapSet::new(), seals: SealSet::new() }
+        Space { recorded: false, committed: 0, forking: 0, reclaiming: 0, set: MapSet::new(), seals: SealSet::new(), returned: Returned::new() }
     }
 
     pub(crate) fn open(&mut self) {
         if !self.recorded {
             self.recorded = true;
             self.committed = 0;
-            self.forking = 0;
             self.reclaiming = 0;
             self.set.clear();
             self.seals.clear();
@@ -99,7 +105,7 @@ impl Space {
     }
 
     #[inline]
-    pub(crate) fn anon_at(&self, va: usize) -> Option<(&Mapping, &AnonObj)> {
+    pub fn anon_at(&self, va: usize) -> Option<(&Mapping, &AnonObj)> {
         let m = self.set.find(va)?;
         let obj = m.anon_obj()?;
         // SAFETY: the name in a record of this space.
@@ -308,6 +314,20 @@ impl SpaceRef {
         tag_obj(self.tag).vdso.store(base, Ordering::Relaxed);
     }
 
+    /// Run `f` on the addresses the space gave back. `None`: the space is gone. The caller holds the layout lock.
+    pub fn returned<T>(self, f: impl FnOnce(&mut Returned) -> T) -> Option<T> {
+        self.lock().map(|mut sp| f(&mut sp.returned))
+    }
+
+    /// A fork's child has its parent's break and mmap cursor, so what the parent gave back is the child's to use too. One entry at a
+    /// time: no path holds two spaces' locks.
+    pub fn inherit_returned(self, parent: SpaceRef) {
+        for i in 0.. {
+            let Some(e) = parent.returned(|r| r.entry(i)).flatten() else { return };
+            self.returned(|r| r.copy_entry(e));
+        }
+    }
+
     #[inline]
     pub(crate) fn lock(self) -> Option<IrqSaveGuard<'static, Space>> {
         let a = tag_obj(self.tag);
@@ -413,7 +433,9 @@ pub fn create(root: usize) -> Option<SpaceRef> {
         }
         // Under the lock: a stale reader that holds it reads the old answer
         // (0) or this one.
-        let _g = (*p).st.lock_irqsave();
+        let mut g = (*p).st.lock_irqsave();
+        g.returned.clear();
+        g.forking = 0;
         (*p).vdso.store(azos_abi::vdso::VDSO_USER_BASE, Ordering::Relaxed);
         (*p).root.store(root.get(), Ordering::Relaxed);
         (*p).high_end.store(0, Ordering::Relaxed);

@@ -7,13 +7,43 @@ use super::*;
 #[cfg(test)]
 pub(super) static SOLE_FRAME_SCANS: AtomicU32 = AtomicU32::new(0);
 
-/// Run once between a break's copy and its swap.
+/// What a test runs once at a [`step`].
 #[cfg(test)]
-pub(super) static COPIED: SpinLock<Option<fn()>> = SpinLock::new(None);
+pub(super) type Step = SpinLock<Option<fn()>>;
 
-/// Pages marked shared whose other sharer has gone: the frame is this object's
-/// alone again (count back to "one holder"), so the mark goes. The
-/// compare-and-swap tells a sole owner from one a fresh clone just joined.
+/// Between a break's copy and its swap.
+#[cfg(test)]
+pub(super) static COPIED: Step = SpinLock::new(None);
+/// Between the count and the mark of [`take_back`].
+#[cfg(test)]
+pub(super) static COUNTED: Step = SpinLock::new(None);
+/// Between a clone's share and its slot.
+#[cfg(test)]
+pub(super) static SHARED: Step = SpinLock::new(None);
+
+#[cfg(test)]
+fn step(at: &Step) {
+    let hook = at.lock().take();
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+/// Page `page`, marked shared, is the object's alone again: the count of its frame goes back to "one holder", and the mark goes.
+/// `false`, nothing changed: somebody else counts the frame.
+/// `o` is borrowed from the locked table across both, and a clone counts under that lock. One that came between them would mark a frame
+/// two objects have, and this would take the source's mark away: its next writable map would write into the clone.
+fn take_back(o: &mut MemObj, page: usize) -> bool {
+    if !o.frame(page).is_some_and(crate::cow::page_forget_if_sole) {
+        return false;
+    }
+    #[cfg(test)]
+    step(&COUNTED);
+    o.pages.put(Mark::Cow, page, false);
+    true
+}
+
+/// [`take_back`] for every page marked shared.
 pub(super) fn reclaim_sole_frames(region: &mut MemObj) {
     #[cfg(test)]
     SOLE_FRAME_SCANS.fetch_add(1, Ordering::Relaxed);
@@ -22,24 +52,22 @@ pub(super) fn reclaim_sole_frames(region: &mut MemObj) {
     }
     for page in 0..region.page_count {
         if region.pages.has(Mark::Cow, page) {
-            let p = region.frame(page).unwrap_or(0);
-            if crate::cow::page_is_sole(p) && crate::cow::page_forget_if_sole(p) {
-                region.pages.put(Mark::Cow, page, false);
-            }
+            take_back(region, page);
         }
     }
 }
 
 /// Break page `page` of the object `r` names out of a COW share: it gets a
 /// frame of its own holding the same bytes, and the frame it shared loses one
-/// holder. `Ok(())` for a page that is not shared. `Busy` while any holder has
+/// holder. `Ok(())` for a page that is not shared, which another break of it may
+/// have seen to while this one copied. `Busy` while any holder has
 /// the object mapped: the PTEs of a mapping name the old frame and a break
 /// would leave them reading it. Alloc and copy happen outside the table lock.
 pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
-    let (old, key, held) = {
-        let regions = MEMOBJS.lock();
+    let (old, key, _held) = {
+        let mut regions = MEMOBJS.lock();
         let i = live_index(&regions, r)?;
-        let o = &regions[i];
+        let o = &mut regions[i];
         if page >= o.page_count {
             return Err(MemObjError::BadArg);
         }
@@ -50,23 +78,12 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
             return Err(MemObjError::Busy);
         }
         let old = o.frame(page).unwrap_or(0);
-        (old, o.generation, crate::cow::HeldFrame::shared(old))
-    };
-    // The last sharer keeps the frame: the other object let go of it (freed, or
-    // broke its own copy first), so nothing is left to protect from. The share
-    // count is dropped back to "one holder" with the compare-and-swap that tells
-    // a clone taken in the meantime (it would be above one) from a sole owner.
-    let Some(_held) = held else {
-        if !crate::cow::page_forget_if_sole(old) {
-            return Err(MemObjError::Busy);
-        }
-        let mut regions = MEMOBJS.lock();
-        if let Ok(i) = live_index(&regions, r) {
-            if regions[i].generation == key && regions[i].frame(page) == Some(old) {
-                regions[i].pages.put(Mark::Cow, page, false);
-            }
-        }
-        return Ok(());
+        let Some(held) = crate::cow::HeldFrame::shared(old) else {
+            // The other object let go of the frame (freed, or broke its own copy first): no copy.
+            // Mutant `memobj-sole-mark-unlocked`: the lock is dropped between the count and the mark.
+            return if take_back(o, page) { Ok(()) } else { Err(MemObjError::Busy) };
+        };
+        (old, o.generation, held)
     };
     // The copy, with no lock held. A second thread breaking the same page
     // races here: whoever finds the bit still set after the allocation swaps,
@@ -75,24 +92,20 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     // `_held` keeps `old` allocated.
     crate::pmm::copy_frame(crate::addr::PhysAddr::new(old), fresh);
     #[cfg(test)]
-    {
-        let h = COPIED.lock().take();
-        if let Some(h) = h {
-            h();
-        }
-    }
+    step(&COPIED);
     let mut regions = MEMOBJS.lock();
-    let still = live_index(&regions, r).ok().filter(|&i| {
+    let live = live_index(&regions, r).ok().filter(|&i| regions[i].generation == key);
+    let still = live.filter(|&i| {
         let o = &regions[i];
-        o.generation == key
-            && o.frame(page) == Some(old)
-            && o.pages.has(Mark::Cow, page)
-            && !o.holders.iter().any(MemHolder::fixes_frames)
+        o.frame(page) == Some(old) && o.pages.has(Mark::Cow, page) && !o.holders.iter().any(MemHolder::fixes_frames)
     });
     let Some(i) = still else {
+        // Mutant `memobj-lost-break-busy`: a page another break made private is refused.
+        // Mutant `memobj-lost-break-blind`: one that is shared again is not.
+        let private = live.is_some_and(|i| !regions[i].pages.has(Mark::Cow, page));
         drop(regions);
         crate::pmm::free_page(fresh);
-        return Err(MemObjError::Busy);
+        return if private { Ok(()) } else { Err(MemObjError::Busy) };
     };
     let o = &mut regions[i];
     // Canary `memobj-cow-no-break-canary`: the bit goes and the frame stays, so
@@ -103,7 +116,7 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     o.pages.put(Mark::Cow, page, false);
     drop(regions);
     // The object's share of `old` is given up; `_held` frees it if every other sharer has gone.
-    let _ = crate::cow::page_decref(old);
+    crate::cow::page_decref_kept(old);
     Ok(())
 }
 
@@ -154,10 +167,16 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
     };
 
     let result = if lazy {
+        #[cfg(test)]
+        step(&SHARED);
         let claimed = claim_slot(owner_key, n, &mut pages, &spec, key, None);
         if claimed.is_err() {
+            // The source may have broken its page meanwhile: then this was the frame's last holder.
+            // Mutant `memobj-refused-clone-leaks`: the frame is nobody's.
             pages.each_frame(&mut |g| {
-                let _ = crate::cow::page_decref(g.pa);
+                if crate::cow::page_decref(g.pa) {
+                    crate::pmm::free_page(crate::addr::PhysAddr::new(g.pa));
+                }
             });
         }
         claimed
@@ -222,9 +241,8 @@ fn share_frames(o: &mut MemObj, pages: &mut PageMap, n: usize) -> bool {
         }
         return true;
     }
-    for p in (0..shared).filter_map(|k| pages.frame(k)) {
-        let _ = crate::cow::page_decref(p);
-    }
+    // The object holds each of them, and the table is locked.
+    (0..shared).filter_map(|k| pages.frame(k)).for_each(crate::cow::page_decref_kept);
     false
 }
 

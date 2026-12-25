@@ -330,7 +330,10 @@ fn console(c: &mut Client) -> i32 {
         fail(b"vm", b"the console ring cannot be mapped");
         return 1;
     };
-    let ring = SpscStream { base: loan.base(), cap: vmctl::CONSOLE_RING_CAP };
+    let Some(ring) = loan.shared().and_then(|m| SpscStream::new(m, vmctl::CONSOLE_RING_CAP)) else {
+        fail(b"vm", b"the monitor lent no console ring");
+        return 1;
+    };
     let mut buf = [0u8; 256];
     let mut empty = 0;
     loop {
@@ -348,7 +351,7 @@ fn console(c: &mut Client) -> i32 {
         }
         // The monitor closes the ring after its last byte. Drain once more:
         // what is still queued was published before the close.
-        if vmctl::ConsoleRing::closed(ring.base) || sys::caps::describe(cap.raw()).is_err() {
+        if vmctl::ConsoleRing::closed(ring.head()) || sys::caps::describe(cap.raw()).is_err() {
             loop {
                 let (n, _) = ring.read(&mut buf);
                 if n == 0 || put(Role::Out, &buf[..n]) < 0 {

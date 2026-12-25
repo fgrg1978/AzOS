@@ -911,6 +911,36 @@ choice
         bool "always: the TSC is the clock, invariant or not (Linux)"
 endchoice
 
+config X86_PV_CLOCK
+    bool "Take the TSC's rate from the hypervisor's clock page (KVM, Hyper-V)"
+    default n
+    help
+      Has not run on a machine yet: neither KVM nor Hyper-V. It starts at n.
+      y: a guest gives the hypervisor one page, in which it states the scale
+      of the TSC (KVM only where it vouches that every CPU has the same).
+      The kernel takes the rate from it instead of measuring, keeps the TSC
+      as its clock though the hypervisor hides the invariant bit, and asks
+      again every X86_TSC_WATCHDOG_MS: a guest moved to a machine with
+      another TSC takes the new rate and publishes it to programs, which go
+      on reading the time without a system call. No program maps the page.
+      n: the rate is measured once, and a TSC that changes is given up for
+      the HPET or the PM timer. A confidential guest should keep n: its host
+      could move its clock.
+
+config X86_PV_TLB_FLUSH
+    bool "Leave a shootdown to KVM for a virtual CPU that is not running"
+    depends on !SECURITY_CONFIDENTIAL
+    default n
+    help
+      A TLB shootdown interrupts the other CPUs and waits for them. On a host
+      with more virtual CPUs than processors, one that is off its processor
+      answers only when it is on again, milliseconds later. y: the kernel
+      marks such a CPU in a record it shares with KVM, which flushes its TLB
+      before it runs, and waits only for those that run. n: every CPU is
+      asked. It has not run on a machine yet, and its gain is not measured, so it
+      starts at n; it does nothing where KVM does not offer it or gives each virtual
+      CPU a processor. One 64-byte record per CPU.
+
 config X86_TSC_WATCHDOG
     bool "Watch the TSC against the HPET or the ACPI PM timer"
     default y

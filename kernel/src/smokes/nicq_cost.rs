@@ -5,7 +5,8 @@
 
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_records::kprintln;
-use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
+use azos_ipc::kregion::{self, Kept};
+use azos_ipc::memobj::{MemPerms, MemSpec};
 use azos_net::nic_queue::Stamp;
 use azos_rings::region::{BytesProducer, RingStep, SpscBytes};
 use azos_syscall::nicq::{tx_frame, RxRing, TxRing, SLOT_BYTES};
@@ -16,10 +17,8 @@ const PORT: u16 = 47_123;
 /// UDP payload bytes. With the headers this is an Ethernet frame of 60 bytes.
 const PAYLOAD: usize = 18;
 
-fn region() -> Option<(u32, usize, usize)> {
-    let pages = nq::ring_bytes(SLOTS).div_ceil(azos_arch::PAGE_SIZE);
-    let (r, phys) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, false))?;
-    Some((r, azos_mm::addr::phys_to_virt(phys), pages * azos_arch::PAGE_SIZE))
+fn region() -> Option<Kept> {
+    kregion::create(nq::ring_bytes(SLOTS), &MemSpec::contig(MemPerms::ReadWrite, false))
 }
 
 fn udp_frame(mac: [u8; 6], ip: [u8; 4]) -> [u8; 60] {
@@ -77,14 +76,14 @@ pub(crate) fn nicq_cost_probe() {
         kprintln!("[NICQ-COST] no region for the rings, no number");
         return;
     };
-    let (Some(mut rx), Some(tx)) = (RxRing::lay_out(rxr.0, rxr.2), TxRing::lay_out(txr.0, txr.2)) else {
+    let (Some(mut rx), Some(tx)) = (RxRing::lay_out(rxr.obj, rxr.map.len()), TxRing::lay_out(txr.obj, txr.map.len())) else {
         kprintln!("[NICQ-COST] the rings did not lay out, no number");
         return;
     };
-    let (Some(rxv), Some(txv)) = (SpscBytes::from_header(rxr.1, rxr.2), SpscBytes::from_header(txr.1, txr.2)) else {
+    let (Some(rxv), Some(txv)) = (SpscBytes::from_header(rxr.map), SpscBytes::from_header(txr.map)) else {
         return;
     };
-    debug_assert_eq!(rxv.slot_bytes, SLOT_BYTES);
+    debug_assert_eq!(rxv.slot_bytes(), SLOT_BYTES);
     let frame = udp_frame(mac, ip);
     let mut slot = [0u8; nq::SLOT_PAYLOAD];
 

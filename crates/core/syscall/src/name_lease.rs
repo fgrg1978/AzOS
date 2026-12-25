@@ -13,7 +13,7 @@ use azos_abi::error::Status;
 use azos_abi::syscall_nr::{PATH_MAX_BYTES, READDIR_NAME_BYTES};
 use azos_common::path::JoinError;
 use azos_mm::path_reserve::{lease, LeaseError, PathCopy, SpillLease, RESERVE_UNITS, SPILL_BYTES};
-use azos_sched::{current_task_tid, current_user_pt, UserCStr, UserSlice};
+use azos_sched::{current_task_tid, UserCStr, UserError};
 
 /// A one-component name fits whatever the path.
 pub const NAME_SMALL: usize = READDIR_NAME_BYTES;
@@ -112,47 +112,27 @@ impl<const N: usize> Paths<N> {
     }
 
     /// Copy the NUL-terminated name at `path_ptr` into buffer 0, in place of the one before. `NameTooLong` for readable bytes with no
-    /// NUL within `PATH_MAX_BYTES`, `Fault` for a name the caller cannot read, the reserve's refusal when no units can be had.
+    /// NUL within `PATH_MAX_BYTES`, the copy's [`UserError`] for a name that cannot be read, the reserve's refusal when no units can be had.
     pub fn copy(&mut self, path_ptr: u64) -> Result<(), i64> {
+        self.copy_as(path_ptr, UserError::to_syscall_ret)
+    }
+
+    /// [`copy`](Self::copy), a failed read of the user's bytes answered `user`. A personality that has one answer for it says so.
+    pub fn copy_as(&mut self, path_ptr: u64, user: fn(UserError) -> i64) -> Result<(), i64> {
         self.wipe(0);
-        if current_user_pt() == 0 {
-            let s = unsafe { crate::file_ops::cstr_to_bytes(path_ptr as *const u8) };
-            if s.len() < SMALL_USED {
-                self.small[0][..s.len()].copy_from_slice(s);
-                self.dirty[0] = s.len();
-            } else if s.len() < PATH_MAX_BYTES {
-                self.lease_all()?.prefix_mut(0, s.len()).copy_from_slice(s);
-                self.spilled[0] = true;
-            } else {
-                return Err(Status::NameTooLong.to_syscall_ret());
-            }
-            self.len[0] = s.len();
-            return Ok(());
-        }
-        let user = UserCStr::new(path_ptr);
         self.dirty[0] = NAME_SMALL;
-        if let Ok(len) = user.read_into(&mut self.small[0][..SMALL_USED]) {
+        let src = UserCStr::new(path_ptr);
+        if let Some(len) = src.read_into(&mut self.small[0][..SMALL_USED]).map_err(user)? {
             self.dirty[0] = len;
             self.len[0] = len;
             return Ok(());
         }
-        // No NUL in the stack buffer: only a readable window is worth a unit (a bad pointer faults here, taking none).
-        if UserSlice::<u8>::new(path_ptr, SMALL_USED).read_into(&mut self.small[0][..SMALL_USED]).is_err() {
-            return Err(Status::Fault.to_syscall_ret());
-        }
+        // The stack buffer is full of readable bytes and no NUL: only then is a unit taken.
         self.wipe(0);
         let unit = self.lease_all()?.prefix_mut(0, PATH_MAX_BYTES);
-        match user.read_into(unit) {
-            Ok(len) => {
-                self.len[0] = len;
-                self.spilled[0] = true;
-                Ok(())
-            }
-            Err(_) if UserSlice::<u8>::new(path_ptr, PATH_MAX_BYTES).read_into(unit).is_ok() => {
-                Err(Status::NameTooLong.to_syscall_ret())
-            }
-            Err(_) => Err(Status::Fault.to_syscall_ret()),
-        }
+        self.len[0] = src.read_into(unit).map_err(user)?.ok_or(Status::NameTooLong.to_syscall_ret())?;
+        self.spilled[0] = true;
+        Ok(())
     }
 
     /// Write buffer `i` (not 0) from the name: `write` is given the name and at most `room` bytes for its result, whose length it answers.

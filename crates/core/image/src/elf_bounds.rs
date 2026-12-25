@@ -21,6 +21,10 @@
 
 use azos_abi::version::{Version, VersionError};
 
+#[path = "image_place.rs"]
+mod image_place;
+pub use image_place::*;
+
 /// Address limits the loader enforces. Passed in so this module owns none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SegLimits {
@@ -325,13 +329,14 @@ pub fn abi_served(note: AbiNote, abi: Version) -> Result<(), AbiRefusal> {
 }
 
 /// A sealed system image (`azos_abi::SYSIMAGE_NOTE_TYPE`): its SHA-256 and
-/// the window `[base, base + len)` its read-only frames occupy. Both what a
-/// client note names and what the kernel maps.
+/// the window `[base, base + len)` its read-only frames occupy, as linked. Both what a
+/// client note names and what the kernel maps. Each client's copy of the image's `data` bytes follows the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysImage {
     pub digest: [u8; 32],
     pub base: u64,
     pub len: u32,
+    pub data: u32,
 }
 
 impl SysImage {
@@ -339,6 +344,12 @@ impl SysImage {
     pub fn window(&self) -> Option<(usize, usize)> {
         let base = usize::try_from(self.base).ok()?;
         Some((base, base.checked_add(self.len as usize)?))
+    }
+
+    /// The window and the data after it: what moves as one block.
+    pub fn group(&self) -> Option<(usize, usize)> {
+        let (base, end) = self.window()?;
+        Some((base, end.checked_add(self.data as usize)?))
     }
 }
 
@@ -350,13 +361,16 @@ pub enum SysImageRefusal {
     NoImage,
     /// Digest, base, or length differ.
     Mismatch,
-    /// The descriptor has the wrong shape, the flags are not zero, or a
-    /// second note follows.
+    /// The descriptor has the wrong shape, or a second note follows.
     Malformed,
+    /// The client is a fixed-address image: it cannot follow the image to where this boot put it.
+    Fixed,
+    /// The client has no ABI note: it is not a native program, and only those are relocated.
+    Foreign,
     /// The note follows a `PT_LOAD`. Every segment is checked against the
     /// window, so the window has to come first.
     AfterLoad,
-    /// Some segment overlaps the window.
+    /// Some segment overlaps the window, or the program's own group the image's.
     Overlap,
 }
 
@@ -366,6 +380,8 @@ impl core::fmt::Display for SysImageRefusal {
             SysImageRefusal::NoImage => "it names a system image and this kernel maps none",
             SysImageRefusal::Mismatch => "it names another system image",
             SysImageRefusal::Malformed => "its system-image note is malformed",
+            SysImageRefusal::Fixed => "it names a system image and its address is fixed",
+            SysImageRefusal::Foreign => "it names a system image and carries no ABI note",
             SysImageRefusal::AfterLoad => "its system-image note follows a loaded segment",
             SysImageRefusal::Overlap => "a segment overlaps the system-image window",
         })
@@ -373,49 +389,49 @@ impl core::fmt::Display for SysImageRefusal {
 }
 
 /// System image a note descriptor names. `None` unless the descriptor is
-/// [`azos_abi::SYSIMAGE_NOTE_DESC_LEN`] bytes and the flags are zero.
+/// [`azos_abi::SYSIMAGE_NOTE_DESC_LEN`] bytes.
 pub fn sysimage_note(desc: &[u8]) -> Option<SysImage> {
     if desc.len() != azos_abi::SYSIMAGE_NOTE_DESC_LEN {
         return None;
     }
     let mut digest = [0u8; 32];
     digest.copy_from_slice(&desc[..32]);
-    let base = rd64(desc, 32);
-    let len = rd32(desc, 40);
-    (rd32(desc, 44) == 0).then_some(SysImage { digest, base, len })
+    Some(SysImage { digest, base: rd64(desc, 32), len: rd32(desc, 40), data: rd32(desc, 44) })
 }
 
 /// The system images one build may seal: one for the programs on the leaf
 /// crates, one for the programs on `std`.
 pub const SYSIMAGES: usize = 2;
 
-/// The images a kernel maps. `None` is one it does not.
-pub type SysImages = [Option<SysImage>; SYSIMAGES];
-
 /// May an image whose note names `named` run on a kernel that maps `loaded`?
 /// It gets the one it names, never another.
 /// Canaries: `sysimage-note-ignored-canary` lets a client run on a kernel
 /// that maps no image; `sysimage-digest-unchecked-canary` takes the note's
 /// window without comparing the digest.
-pub fn sysimage_served(named: SysImage, loaded: SysImages) -> Result<SysImage, SysImageRefusal> {
+pub fn sysimage_served(named: SysImage, loaded: SysImages) -> Result<PlacedImage, SysImageRefusal> {
     if loaded.iter().all(|i| i.is_none()) {
-        return if cfg!(feature = "sysimage-note-ignored-canary") { Ok(named) } else { Err(SysImageRefusal::NoImage) };
+        let taken = PlacedImage::linked(named).filter(|_| cfg!(feature = "sysimage-note-ignored-canary"));
+        return taken.ok_or(SysImageRefusal::NoImage);
     }
-    let served = |have: &SysImage| {
+    let served = |placed: &PlacedImage| {
+        let have = &placed.image;
         let digest_ok = named.digest == have.digest || cfg!(feature = "sysimage-digest-unchecked-canary");
-        digest_ok && named.base == have.base && named.len == have.len && have.window().is_some()
+        digest_ok && (named.base, named.len, named.data) == (have.base, have.len, have.data) && have.group().is_some()
     };
     loaded.into_iter().flatten().find(served).ok_or(SysImageRefusal::Mismatch)
 }
 
 /// A system image's file as the kernel maps it. Read-only data from `base`, text from
-/// `text` through `base + len`, both whole pages. The window's file bytes
-/// start at offset `page`, one page of file per page of VA.
+/// `text` through `base + len`, both whole pages, as linked. The window's file bytes
+/// start at offset `window`, one page of file per page of VA; the relocation table follows them to the end of the file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SysImageFile {
     pub base: usize,
     pub text: usize,
     pub len: usize,
+    /// Bytes of the group: the window and each client's data after it.
+    pub span: usize,
+    pub window: usize,
 }
 
 /// Why boot refused a system image's file. The kernel then does not map that
@@ -429,8 +445,12 @@ pub enum SysImageFileRefusal {
     /// SHA-256 is not the digest the build compiled in.
     Digest,
     /// Not exactly one read-only segment and one read-execute segment,
-    /// page for page from offset `page`, inside the user range.
+    /// page for page from offset `page`, and one relocation table, inside the user range.
     Layout,
+    /// A relocation names a word outside the read-only part, or an address outside the image.
+    Reloc,
+    /// No random place was drawn for it and Kconfig `SYSIMAGE_PLACE_REQUIRE` wants one.
+    Place,
 }
 
 impl core::fmt::Display for SysImageFileRefusal {
@@ -440,6 +460,8 @@ impl core::fmt::Display for SysImageFileRefusal {
             SysImageFileRefusal::Missing => "the file is missing or unreadable",
             SysImageFileRefusal::Digest => "the file is not the image this build sealed",
             SysImageFileRefusal::Layout => "the file is not laid out as a system image",
+            SysImageFileRefusal::Reloc => "one of its relocations points outside the image",
+            SysImageFileRefusal::Place => "no random place for it (no seed, or no room), and this build requires one",
         })
     }
 }
@@ -463,21 +485,20 @@ pub fn sysimage_file(
     let page = limits.page_size;
     let mut loads = [(0u32, 0usize, 0usize, 0usize, 0usize); 2];
     let mut n = 0usize;
+    let mut table = None;
     for i in 0..hdr.phnum {
-        let ph = i.checked_mul(hdr.phentsize).and_then(|x| x.checked_add(hdr.phoff)).ok_or(bad)?;
-        if ph.checked_add(56).map_or(true, |e| e > file.len()) {
-            return Err(bad);
-        }
-        if rd32(file, ph) != PT_LOAD {
-            continue;
-        }
-        if n == 2 {
-            return Err(bad);
-        }
+        let ph = ph_at(file, hdr, i).ok_or(bad)?;
         let (flags, off, va) = (rd32(file, ph + 4), rd64(file, ph + 8) as usize, rd64(file, ph + 16) as usize);
         let (filesz, memsz) = (rd64(file, ph + 32) as usize, rd64(file, ph + 40) as usize);
-        loads[n] = (flags, off, va, filesz, memsz);
-        n += 1;
+        match rd32(file, ph) {
+            PT_LOAD if n < loads.len() => {
+                loads[n] = (flags, off, va, filesz, memsz);
+                n += 1;
+            }
+            PT_SYSIMAGE_RELR if table.is_none() => table = Some((off, va, filesz, memsz)),
+            PT_LOAD | PT_SYSIMAGE_RELR => return Err(bad),
+            _ => {}
+        }
     }
     let [(rf, roff, base, rsz, rmem), (xf, xoff, text, xsz, xmem)] = loads;
     let in_file = |off: usize, va: usize, sz: usize| {
@@ -485,7 +506,12 @@ pub fn sysimage_file(
             && off.checked_add(sz).is_some_and(|e| e <= file.len())
     };
     let end = text.checked_add(xsz).map(|e| page_up(e, page)).ok_or(bad)?;
+    let (toff, tva, tsz, span) = table.ok_or(bad)?;
     let ok = n == 2
+        && tva == base
+        && end.checked_sub(base).is_some_and(|len| len <= span && page.checked_add(len) == Some(toff))
+        && base.checked_add(span).is_some_and(|e| e <= limits.low_max)
+        && toff.checked_add(tsz) == Some(file.len())
         && rf == PF_R_FLAG
         && xf == PF_R_FLAG | PF_X
         && rsz == rmem
@@ -496,12 +522,13 @@ pub fn sysimage_file(
         && base.checked_add(rsz).is_some_and(|e| e <= text)
         && end <= limits.low_max
         && in_file(roff, base, rsz)
-        && in_file(xoff, text, xsz)
-        && file.len() == page + (end - base);
+        && in_file(xoff, text, xsz);
     if !ok {
         return Err(bad);
     }
-    Ok(SysImageFile { base, text, len: end - base })
+    let at = SysImageFile { base, text, len: end - base, span, window: page };
+    sysimage_words(file, &at, &mut |_, _| {})?;
+    Ok(at)
 }
 
 /// `PF_R` in a program header's `p_flags`.
@@ -661,7 +688,8 @@ pub struct ImageParams {
     /// off, and such an image stays refused at the null guard.
     pub foreign_dyn: Option<DynPlacement>,
     /// How far a native `ET_DYN` image is moved from its link address: a multiple of the page size and of
-    /// every segment alignment, from [`aslr_steps`]. 0 keeps it where it was linked.
+    /// every segment alignment, from [`aslr_steps`]. 0 keeps it where it was linked. The part of a program that
+    /// belongs to a system image moves with that image instead ([`Slide`]).
     pub aslr_delta: usize,
 }
 
@@ -742,99 +770,6 @@ pub fn parse_header(elf: &[u8], machine: u16) -> Option<ElfHeader> {
     Some(hdr)
 }
 
-/// What [`image_span`] reads from the program headers of an `ET_DYN` image.
-struct Span {
-    lo: usize,
-    hi: usize,
-    /// Largest `p_align` of a `PT_LOAD`.
-    align: usize,
-    native: bool,
-    /// Names a system image, whose window is fixed.
-    sysimage: bool,
-}
-
-/// The lowest and highest address of the `PT_LOAD` segments of `elf`, as linked. `Ok(None)` when a program header is
-/// outside the blob; `Err` when a segment's end wraps.
-fn image_span(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<Option<Span>, SegReject> {
-    let mut s = Span { lo: usize::MAX, hi: 0, align: 0, native: false, sysimage: false };
-    for i in 0..hdr.phnum {
-        let Some(ph) = ph_at(elf, hdr, i) else { return Ok(None) };
-        match rd32(elf, ph) {
-            PT_NOTE => {
-                s.native |= abi_note(elf, ph, p.abi_note_type, p.abi_note_type_pre_v1).is_some();
-                azos_notes(elf, ph, &mut |ty, _| {
-                    s.sysimage |= ty == p.sysimage_note_type;
-                    Ok(())
-                });
-            }
-            PT_LOAD if rd64(elf, ph + 40) != 0 => {
-                let vaddr = rd64(elf, ph + 16) as usize;
-                let Some(end) = vaddr.checked_add(rd64(elf, ph + 40) as usize) else { return Err(SegReject::Span) };
-                s.lo = s.lo.min(vaddr);
-                s.hi = s.hi.max(end);
-                s.align = s.align.max(rd64(elf, ph + 48) as usize);
-            }
-            _ => {}
-        }
-    }
-    Ok(Some(s))
-}
-
-/// Load bias of the image `elf`. A native `ET_DYN` image takes `p.aslr_delta` (checked against the null guard and
-/// the end of the low area, and 0 when the image names a system image). A foreign `ET_DYN` image whose lowest
-/// segment lies under the null guard takes `p.foreign_dyn`'s base. Every other image: 0.
-/// The whole span `[base + lowest p_vaddr, base + highest p_vaddr + p_memsz)` is
-/// checked here, before the first segment is mapped, against the null guard
-/// and [`DynPlacement::ceiling`]: a segment accepted one at a time could still
-/// leave a later one over the stack or the mmap area.
-/// Canary `lx-dyn-bias-canary`: no foreign bias, the image is refused at the guard.
-pub fn load_bias(elf: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<usize, SegReject> {
-    if hdr.e_type != ET_DYN || (p.foreign_dyn.is_none() && p.aslr_delta == 0) {
-        return Ok(0);
-    }
-    let Some(span) = image_span(elf, hdr, p)? else { return Ok(0) };
-    if span.native {
-        return native_bias(&span, p);
-    }
-    let Some(place) = p.foreign_dyn else { return Ok(0) };
-    if cfg!(feature = "lx-dyn-bias-canary") || span.hi == 0 || span.lo >= p.limits.guard_limit {
-        return Ok(0);
-    }
-    let fits = place.base % p.limits.page_size == 0
-        && place.base.checked_add(span.lo).is_some_and(|start| start >= p.limits.guard_limit)
-        && place.base.checked_add(page_up(span.hi, p.limits.page_size)).is_some_and(|end| end <= place.ceiling);
-    if fits { Ok(place.base) } else { Err(SegReject::Span) }
-}
-
-fn native_bias(span: &Span, p: &ImageParams) -> Result<usize, SegReject> {
-    let d = p.aslr_delta;
-    if d == 0 || span.hi == 0 || span.sysimage {
-        return Ok(0);
-    }
-    let aligned = d % p.limits.page_size == 0 && (span.align <= 1 || d % span.align == 0);
-    let fits = span.lo.checked_add(d).is_some_and(|start| start >= p.limits.guard_limit)
-        && page_up(span.hi, p.limits.page_size).checked_add(d).is_some_and(|end| end <= p.limits.low_max);
-    if aligned && fits { Ok(d) } else { Err(SegReject::Span) }
-}
-
-/// The displacements a native `ET_DYN` image can take: `Some((step, count))` where `delta = k * step` for `k` in
-/// `0..count`. `step` is `want` raised to the page size and to the segments' alignment; `count` is how many steps
-/// leave the image's end under the end of the low area (`SegLimits::low_max`). `None` for a foreign or
-/// fixed-address image, one that names a system image, or one with no room for a second place.
-pub fn aslr_steps(elf: &[u8], hdr: ElfHeader, p: &ImageParams, want: usize) -> Option<(usize, usize)> {
-    if hdr.e_type != ET_DYN {
-        return None;
-    }
-    let span = image_span(elf, hdr, p).ok()??;
-    if !span.native || span.sysimage || span.hi == 0 || span.lo < p.limits.guard_limit {
-        return None;
-    }
-    let step = want.max(p.limits.page_size).max(span.align).checked_next_power_of_two()?;
-    let room = p.limits.low_max.checked_sub(page_up(span.hi, p.limits.page_size))?;
-    let count = room / step + 1;
-    (count > 1).then_some((step, count))
-}
-
 /// The displacement for `word`, 64 uniform bits: `step * k`, `k` in `0..count`. 0 when `count` is 1 or less.
 pub fn pick_delta(word: u64, step: usize, count: usize) -> usize {
     if count <= 1 {
@@ -888,15 +823,16 @@ pub struct WalkEnd {
     /// The image carries the ABI note, so it was built for this ABI. Its stack
     /// request is held to the ceiling instead of clamped.
     pub native: bool,
-    /// The system image the note names, as this kernel maps it. The loader
+    /// The system image the note names, where this kernel maps it. The loader
     /// maps that window.
-    pub sysimage: Option<SysImage>,
+    pub sysimage: Option<PlacedImage>,
     /// The image carries [`azos_abi::WIDE_VA_NOTE_TYPE`]: it takes addresses past [`azos_abi::USER_VA_BITS`].
     pub wide_va: bool,
-    /// Load bias of the segments and the entry ([`load_bias`]); 0 for every
-    /// image the walk does not place.
-    pub bias: usize,
-    /// `e_entry` plus the bias: the user PC.
+    /// Where the segments were loaded ([`load_slide`]).
+    pub slide: Slide,
+    /// End of the last page of the program's own group: the first break.
+    pub own_end: usize,
+    /// `e_entry` where it was loaded: the user PC.
     pub entry: u64,
 }
 
@@ -920,17 +856,18 @@ pub struct SegWalk<'a> {
     entry_ok: bool,
     stack_req: usize,
     native: bool,
-    sysimage: Option<SysImage>,
+    sysimage: Option<PlacedImage>,
     wide_va: bool,
-    bias: usize,
+    slide: Slide,
+    own_end: usize,
     unplaced: Option<SegReject>,
 }
 
 impl<'a> SegWalk<'a> {
     pub fn new(elf: &'a [u8], file_len: usize, hdr: ElfHeader, p: ImageParams) -> Self {
-        let (bias, unplaced) = match load_bias(elf, hdr, &p) {
-            Ok(b) => (b, None),
-            Err(r) => (0, Some(r)),
+        let (slide, unplaced) = match load_slide(elf, hdr, &p) {
+            Ok(s) => (s, None),
+            Err(r) => (Slide::default(), Some(r)),
         };
         SegWalk {
             elf,
@@ -955,7 +892,8 @@ impl<'a> SegWalk<'a> {
             native: false,
             sysimage: None,
             wide_va: false,
-            bias,
+            slide,
+            own_end: 0,
             unplaced,
         }
     }
@@ -968,8 +906,9 @@ impl<'a> SegWalk<'a> {
             native: self.native,
             sysimage: self.sysimage,
             wide_va: self.wide_va,
-            bias: self.bias,
-            entry: self.hdr.entry.saturating_add(self.bias as u64),
+            slide: self.slide,
+            own_end: self.own_end,
+            entry: self.slide.of(self.hdr.entry as usize) as u64,
         }
     }
 
@@ -989,6 +928,9 @@ impl<'a> SegWalk<'a> {
                 return Err(WalkReject::SysImage(SysImageRefusal::AfterLoad));
             }
             let named = sysimage_note(desc).ok_or(WalkReject::SysImage(SysImageRefusal::Malformed))?;
+            if self.hdr.e_type != ET_DYN {
+                return Err(WalkReject::SysImage(SysImageRefusal::Fixed));
+            }
             self.sysimage = Some(sysimage_served(named, p.sysimages).map_err(WalkReject::SysImage)?);
             return Ok(());
         }
@@ -1000,6 +942,26 @@ impl<'a> SegWalk<'a> {
             return Err(WalkReject::UnknownNote(ty));
         }
         Ok(())
+    }
+
+    /// A segment is part of the program's data for the image, right after the window, or it is clear of the whole group, both
+    /// as linked and as loaded: the two move apart, and the kernel relocates by linked address. The break starts after the
+    /// last of the others.
+    fn clear_of_image(&mut self, linked: usize, memsz: usize, range: SegRange) -> bool {
+        let page = self.p.limits.page_size;
+        let Some(image) = self.sysimage else {
+            self.own_end = self.own_end.max(range.va_end);
+            return true;
+        };
+        let (Some((_, window)), Some((lo, hi)), Some(placed)) = (image.image.window(), image.image.group(), image.group(page)) else {
+            return false;
+        };
+        let Some(end) = linked.checked_add(memsz) else { return false };
+        if linked < hi && end > lo {
+            return linked >= window && end <= hi;
+        }
+        self.own_end = self.own_end.max(range.va_end);
+        range.va_end <= placed.0 || range.va_start >= placed.1
     }
 
     fn advance(&mut self) -> Result<Option<Segment>, WalkReject> {
@@ -1050,27 +1012,28 @@ impl<'a> SegWalk<'a> {
             }
             let flags = rd32(elf, ph + 4);
             let offset = rd64(elf, ph + 8) as usize;
-            let vaddr = (rd64(elf, ph + 16) as usize).saturating_add(self.bias);
+            let linked = rd64(elf, ph + 16) as usize;
+            let vaddr = self.slide.of(linked);
             let filesz = rd64(elf, ph + 32) as usize;
             let memsz = rd64(elf, ph + 40) as usize;
-            let range = match check_pt_load(offset, vaddr, filesz, memsz, self.file_len, self.prev_seg_end, self.p.limits) {
+            // Ascending as linked: the two groups of a client are loaded in either order.
+            let floor = if linked < self.prev_seg_end { usize::MAX } else { 0 };
+            let range = match check_pt_load(offset, vaddr, filesz, memsz, self.file_len, floor, self.p.limits) {
                 SegCheck::Empty => continue,
                 SegCheck::Reject(r) => return Err(WalkReject::Segment(r)),
                 SegCheck::Load(r) => r,
             };
-            if let Some((lo, hi)) = self.sysimage.and_then(|s| s.window()) {
-                if range.va_start < hi && range.va_end > lo && !cfg!(feature = "sysimage-overlap-canary") {
-                    return Err(WalkReject::SysImage(SysImageRefusal::Overlap));
-                }
+            if !self.clear_of_image(linked, memsz, range) && !cfg!(feature = "sysimage-overlap-canary") {
+                return Err(WalkReject::SysImage(SysImageRefusal::Overlap));
             }
             check_align(rd64(elf, ph + 48), self.p.limits.page_size).map_err(WalkReject::Segment)?;
             let perms = seg_perms(flags);
-            check_page_sharing(self.prev_seg_end, self.prev_perms, vaddr, perms, self.p.limits.page_size)
+            check_page_sharing(self.prev_seg_end, self.prev_perms, linked, perms, self.p.limits.page_size)
                 .map_err(WalkReject::Segment)?;
             if self.p.refuse_exec_headers {
                 check_exec_headers(flags, offset, filesz, self.headers_end).map_err(WalkReject::Segment)?;
             }
-            self.prev_seg_end = range.seg_end;
+            self.prev_seg_end = linked.saturating_add(memsz);
             self.prev_perms = Some(perms);
             // The entry has to sit in the file-backed part of a segment the
             // loader maps executable. `p_memsz` is too loose: the tail is
@@ -1079,12 +1042,15 @@ impl<'a> SegWalk<'a> {
             // execute, so an `RWX` header advertises X and faults on fetch.
             // Match the mapper, not the header bits.
             if flags & PF_X != 0 && flags & PF_W == 0 {
-                let e = (self.hdr.entry as usize).saturating_add(self.bias);
-                if e >= vaddr && e < vaddr.saturating_add(filesz) {
+                let e = self.hdr.entry as usize;
+                if e >= linked && e < linked.saturating_add(filesz) {
                     self.entry_ok = true;
                 }
             }
             return Ok(Some(Segment { flags, offset, vaddr, filesz, range }));
+        }
+        if self.sysimage.is_some() && !self.native {
+            return Err(WalkReject::SysImage(SysImageRefusal::Foreign));
         }
         Ok(None)
     }
@@ -1319,6 +1285,17 @@ const fn feature_1_and(machine: u16) -> u32 {
 /// Did the linker mark the whole image as built with landing pads? `None` for properties that do not read: present, and outside
 /// `elf`, cut short or repeated.
 pub fn landing_pads(elf: &[u8], hdr: ElfHeader) -> Option<bool> {
+    feature_1(elf, hdr).map(|bits| bits & 1 != 0)
+}
+
+/// Does an x86_64 image say that every object of it lives with a shadow stack? Bit 1 of the same property; the other ISAs' bit 1 is
+/// theirs.
+pub fn shadow_stack(elf: &[u8], hdr: ElfHeader) -> bool {
+    rd16(elf, 18) == EM_X86_64 && feature_1(elf, hdr).is_some_and(|bits| bits & 2 != 0)
+}
+
+/// The property's bits, 0 with no property; `None` as [`landing_pads`].
+fn feature_1(elf: &[u8], hdr: ElfHeader) -> Option<u32> {
     let mut found = None;
     for i in 0..hdr.phnum {
         let ph = ph_at(elf, hdr, i)?;
@@ -1331,7 +1308,7 @@ pub fn landing_pads(elf: &[u8], hdr: ElfHeader) -> Option<bool> {
             return None;
         }
         let mut props = note.get(16..16usize.checked_add(rd32(note, 4) as usize)?)?;
-        let mut pads = false;
+        let mut bits = 0;
         while !props.is_empty() {
             if props.len() < 8 {
                 return None;
@@ -1342,14 +1319,14 @@ pub fn landing_pads(elf: &[u8], hdr: ElfHeader) -> Option<bool> {
                 if size != 4 {
                     return None;
                 }
-                pads = rd32(data, 0) & 1 != 0;
+                bits = rd32(data, 0);
             }
             // Each property is padded to 8 bytes; the last one's padding may be left out.
             props = props.get(8 + size.checked_next_multiple_of(8)?..).unwrap_or(&[]);
         }
-        found = Some(pads);
+        found = Some(bits);
     }
-    Some(found.unwrap_or(false))
+    Some(found.unwrap_or(0))
 }
 
 /// What the loader does with the text of an image, by its landing pads.
@@ -1456,11 +1433,12 @@ pub fn relro_range(elf: &[u8], hdr: ElfHeader, granule: usize, native: bool) -> 
 
 impl RelroRange {
     /// A native image may run only if its entire RELRO can be sealed at the actual load address.
-    pub fn placed(self, delta: usize) -> Result<(usize, usize), RelocReject> {
+    pub fn placed(self, slide: Slide) -> Result<(usize, usize), RelocReject> {
         if self.left_writable != 0 {
             return Err(RelocReject::Relro);
         }
-        Ok((self.start.checked_add(delta).ok_or(RelocReject::Relro)?, self.end.checked_add(delta).ok_or(RelocReject::Relro)?))
+        let start = slide.of(self.start);
+        Ok((start, start.checked_add(self.end - self.start).ok_or(RelocReject::Relro)?))
     }
 }
 
@@ -1468,7 +1446,7 @@ impl RelroRange {
 /// another segment or the sealed RELRO has a part in. `(0, 0)`: none.
 pub fn zero_run(elf: &[u8], file_len: usize, hdr: ElfHeader, p: ImageParams) -> (usize, usize) {
     let relro = relro_range(elf, hdr, p.limits.page_size, true).ok().flatten();
-    let relro = relro.and_then(|r| r.placed(load_bias(elf, hdr, &p).ok()?).ok()).unwrap_or((0, 0));
+    let relro = relro.and_then(|r| r.placed(load_slide(elf, hdr, &p).ok()?).ok()).unwrap_or((0, 0));
     let segments = || SegWalk::new(elf, file_len, hdr, p).map_while(Result::ok).enumerate();
     let mut best = (0, 0);
     for (i, s) in segments().filter(|(_, s)| seg_perms(s.flags) == SegPerms::ReadWrite) {
@@ -1610,7 +1588,7 @@ fn each_reloc(
         done += n;
     }
     let mut words = [0u8; 16 * RELR_ENT];
-    let (mut done, mut next) = (0usize, 0usize);
+    let (mut done, mut relr) = (0usize, Relr::default());
     while done < t.relrsz {
         let n = words.len().min(t.relrsz - done);
         let at = t.relr.checked_add(done).ok_or(RelocReject::Table)?;
@@ -1618,25 +1596,10 @@ fn each_reloc(
             return Err(RelocReject::Table);
         }
         for w in words[..n].chunks_exact(RELR_ENT) {
-            let entry = rd64(w, 0);
-            if entry & 1 == 0 {
-                let va = usize::try_from(entry).map_err(|_| RelocReject::Target(entry))?;
-                f(va, None, read)?;
+            relr.entry(rd64(w, 0), &mut |va| {
                 count += 1;
-                next = va.checked_add(RELR_ENT).ok_or(RelocReject::Target(entry))?;
-            } else {
-                for bit in 1..64usize {
-                    if entry >> bit & 1 != 0 {
-                        let va = (bit - 1)
-                            .checked_mul(RELR_ENT)
-                            .and_then(|o| next.checked_add(o))
-                            .ok_or(RelocReject::Target(entry))?;
-                        f(va, None, read)?;
-                        count += 1;
-                    }
-                }
-                next = next.checked_add(63 * RELR_ENT).ok_or(RelocReject::Target(entry))?;
-            }
+                f(va, None, read)
+            })?;
         }
         done += n;
     }
@@ -1662,20 +1625,20 @@ pub fn check_relocs(
     })
 }
 
-/// Move a checked native `ET_DYN` image by `delta`: each relocated word becomes its target's address plus `delta`
-/// (`addend + delta` for an `Elf64_Rela`, the word's contents plus `delta` for a `DT_RELR` entry, read through
-/// `read` at the link address). `write(va + delta, word)` stores it, and returns false when it cannot. The image
-/// is relocated before it is sealed read-only, and only words of writable segments are written: text is the same
-/// bytes at every displacement. Returns how many words were written; 0 for a `delta` of 0.
+/// Fit a checked native `ET_DYN` image to where it was loaded: each relocated word becomes the address its target was
+/// loaded at (`addend` for an `Elf64_Rela`, the word's contents for a `DT_RELR` entry, read through
+/// `read` at the link address). `write(at, word)` stores it where the word was loaded, and returns false when it cannot. The
+/// image is relocated before it is sealed read-only, and only words of writable segments are written: text is the same
+/// bytes at every displacement. Returns how many words were written; 0 for an image that did not move.
 pub fn apply_relocs(
     elf: &[u8],
     hdr: ElfHeader,
     machine: u16,
-    delta: usize,
+    slide: Slide,
     read: &mut RelocRead<'_>,
     write: &mut dyn FnMut(usize, u64) -> bool,
 ) -> Result<usize, RelocReject> {
-    if delta == 0 {
+    if slide.is_none() {
         return Ok(0);
     }
     each_reloc(elf, hdr, machine, true, read, &mut |va, addend, read| {
@@ -1692,8 +1655,7 @@ pub fn apply_relocs(
                 u64::from_le_bytes(old)
             }
         };
-        let at = va.checked_add(delta).ok_or(RelocReject::Target(va as u64))?;
-        if write(at, word.wrapping_add(delta as u64)) { Ok(()) } else { Err(RelocReject::Target(va as u64)) }
+        if write(slide.of(va), slide.word(word)) { Ok(()) } else { Err(RelocReject::Target(va as u64)) }
     })
 }
 

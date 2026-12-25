@@ -22,7 +22,6 @@ const A_VAL: u64 = 0xA11C_EA11_CEA1_1CE0;
 const B_VAL: u64 = 0xB0B0_B0B0_B0B0_B0B0;
 
 static STAGE: AtomicU32 = AtomicU32::new(0);
-static Y_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
 static WA: AtomicUsize = AtomicUsize::new(0);
 static ROOT_B: AtomicUsize = AtomicUsize::new(0);
 static WB: AtomicUsize = AtomicUsize::new(0);
@@ -87,13 +86,12 @@ fn leave() {
     azos_sched::task_yield();
 }
 
-fn task_x(_: usize) {
-    while Y_IDX.load(Ordering::SeqCst) == usize::MAX {
-        azos_sched::task_yield();
-    }
+/// X creates Y. Created by the test's task, a Y that ran before X existed would keep a shared CPU: it only yields, and it outranks that task.
+fn task_x(hart: usize) {
+    let y = azos_sched::task_create_affinity("asid-y", task_y, 0, PRIO, hart as i8);
     let wa = WA.load(Ordering::SeqCst);
     azos_sched::set_current_user_info(wa as u64, None, 0);
-    azos_sched::task_yield(); // the switch back in installs A
+    azos_sched::task_yield(); // to Y; the switch back in installs A
     if live_word() != wa {
         fail(1);
     }
@@ -107,7 +105,7 @@ fn task_x(_: usize) {
         fail(3);
     }
     WB.store(wb, Ordering::SeqCst);
-    azos_sched::set_task_user_info(Y_IDX.load(Ordering::SeqCst), wb as u64, None, 0, 0);
+    azos_sched::set_task_user_info(y, wb as u64, None, 0, 0);
     STAGE.store(1, Ordering::SeqCst);
     azos_sched::task_yield(); // straight to Y: A -> B, same ASID
     while STAGE.load(Ordering::SeqCst) < 2 {
@@ -118,9 +116,6 @@ fn task_x(_: usize) {
 }
 
 fn task_y(_: usize) {
-    if let Some((idx, _)) = azos_sched::current_task_slot() {
-        Y_IDX.store(idx, Ordering::SeqCst);
-    }
     while STAGE.load(Ordering::SeqCst) < 1 {
         azos_sched::task_yield();
     }
@@ -152,9 +147,8 @@ azos_ktest::ktest_late! {
         // A takes ASID 1 of a fresh generation; B will take it in the next.
         azos_sched::asid::force_rollover_next();
         WA.store(azos_sched::asid::new_root_word(a), Ordering::SeqCst);
-        let hart = (azos_percpu::nr_cpu_ids() - 1) as i8;
-        azos_sched::task_create_affinity("asid-y", task_y, 0, PRIO, hart);
-        azos_sched::task_create_affinity("asid-x", task_x, 0, PRIO, hart);
+        let hart = azos_percpu::nr_cpu_ids() - 1;
+        azos_sched::task_create_affinity("asid-x", task_x, hart, PRIO, hart as i8);
         crate::ktest::wait("the two tasks never finished", || STAGE.load(Ordering::SeqCst) >= 3)?;
         // The roots and frames stay allocated: two pages each, once per boot.
         match WHY.load(Ordering::SeqCst) {

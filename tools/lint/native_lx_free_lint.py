@@ -3,8 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Lint: the native side never depends on the Linux layer, so Linux compiles out completely.
 
-The Linux layer is the lx driver environment (crates/drivers/lx/, lxsrv) and the
-Linux personality (linux-abi, linux_rt, lxrt): LINUX below. Its features are the
+The Linux layer is the Linux personality (linux-abi, linux_rt, lxrt): LINUX below. Its features are the
 `# cargo-feature:` tags of config/axes/Kconfig.personality, closed over the crate
 graph: a feature that turns a Linux feature on, in its crate or in a dependency,
 is one, and so is every dependency feature a Linux feature turns on. From each
@@ -48,14 +47,14 @@ from host_cfg_features import manifest_entries  # noqa: E402
 ROOTS = ("kernel", "crates/core/relobj", "crates/core/azmod", "crates/drivers/kit", "userspace/drivers/ina_drv")
 # The crates whose items are read: what AzOS-micro links, and the native hardware bus.
 ITEM_ROOTS = ("micro", "crates/drivers/hwbus", "crates/drivers/bus")
-LINUX = ("crates/drivers/lx/", "crates/core/linux-abi/", "userspace/lib/linux_rt/", "userspace/lib/lx-sys/",
-         "userspace/services/lxrt/", "userspace/services/lxsrv/")
+LINUX = ("crates/core/linux-abi/", "userspace/lib/linux_rt/", "userspace/lib/lx-sys/",
+         "userspace/services/lxrt/")
 FOREIGN = "userspace/lib/lx-sys"
 FOREIGN_USERS = (
     "userspace/services/lxrt", "userspace/tests/abichild", "userspace/tests/abitest", "userspace/tests/ipctest",
     "userspace/bench/vsbench", "userspace/bench/latbench",
 )
-# The POSIX compatibility crate: relibc (built from its own work tree, outside this workspace) and the Linux runtime.
+# The POSIX compatibility crate, for the Linux runtime alone.
 POSIX_COMPAT = "userspace/lib/posix-compat"
 POSIX_USERS = ("userspace/services/lxrt",)
 KCONFIG = "config/axes/Kconfig.personality"
@@ -73,7 +72,7 @@ FORK_ITEMS = {
 # shared segments.
 SHARED = {("crates/core/mm", "sealed")}
 # A build script that names one of these reads Linux-layer data.
-LX_DATA = ("crates/drivers/lx", "third_party/linux", "tools/build/lx_", "userspace/lib/linux_rt",
+LX_DATA = ("third_party/linux", "tools/build/lx_", "userspace/lib/linux_rt",
            "userspace/services/lx", "crates/core/linux-abi")
 # Items whose name says Linux and that stay: the personality id the native ABI names every
 # personality by; the in-kernel translator's PI-futex owner names, which go with that
@@ -97,7 +96,7 @@ TAG = re.compile(r"^\s*#\s*cargo-feature:\s*(\S+)")
 
 
 def says_linux(name):
-    return bool(re.search(r"(^|_)(lx|linux|lxsrv|lxrt|lxbase)(_|$)", name.lower())
+    return bool(re.search(r"(^|_)(lx|linux|lxrt)(_|$)", name.lower())
                 or re.search(r"(^|[a-z0-9])(Linux|Lx)([A-Z0-9_]|$)", name))
 
 
@@ -597,30 +596,28 @@ def self_test():
 
         w("Cargo.toml", '[workspace]\nmembers = ["kernel"]\n[workspace.dependencies]\n'
                         'azos_mid = { path = "crates/core/mid" }\n')
-        w(KCONFIG, "config LX_SERVER\n    # cargo-feature: lx-server\n    bool \"x\"\n")
+        w(KCONFIG, "config LINUX_LAYER\n    # cargo-feature: linux-layer\n    bool \"x\"\n")
         w("config/subsys/Kconfig.net", "config NET\n    # cargo-feature: net\n    bool \"x\"\n")
         w("kernel/Cargo.toml", '[package]\nname = "k"\n[dependencies]\nazos_mid = { workspace = true }\n'
-                               '[features]\nlx-server = ["azos_mid/lx"]\n')
+                               '[features]\nlinux-layer = ["azos_mid/lx"]\n')
         w("crates/core/mid/Cargo.toml", '[package]\nname = "azos_mid"\n[dependencies]\n'
                                        'azos_leaf = { path = "../leaf" }\n[features]\nlx = []\n')
         w("crates/core/leaf/Cargo.toml", '[package]\nname = "azos_leaf"\n')
-        w("crates/drivers/lx/loader/Cargo.toml", '[package]\nname = "azos_lx_loader"\n')
         w("crates/core/linux-abi/Cargo.toml", '[package]\nname = "azos_linux_abi"\n')
         roots = ("kernel",)
         items_of = ("crates/core/mid",)
         expect("a clean tree passes", check(d, roots, ()) == [])
         w("crates/core/leaf/Cargo.toml", '[package]\nname = "azos_leaf"\n'
                                         "[target.'cfg(target_os = \"none\")'.dependencies]\n"
-                                        'azos_lx_loader = { path = "../../drivers/lx/loader", optional = true }\n')
+                                        'azos_linux_abi = { path = "../linux-abi", optional = true }\n')
         errs = check(d, roots, ())
         expect("canary: an optional target dependency two hops down is caught",
-               len(errs) == 1 and errs[0].startswith("kernel -> crates/core/mid -> crates/core/leaf -> crates/drivers/lx/loader"))
+               len(errs) == 1 and errs[0].startswith("kernel -> crates/core/mid -> crates/core/leaf -> crates/core/linux-abi"))
         w("crates/core/leaf/Cargo.toml", '[package]\nname = "azos_leaf"\n[dependencies.lx]\n'
-                                        'package = "lx_emul"\npath = "../../drivers/lx/emul"\n')
-        w("crates/drivers/lx/emul/Cargo.toml", '[package]\nname = "lx_emul"\n')
+                                        'package = "azos_linux_abi"\npath = "../linux-abi"\n')
         expect("canary: a dotted dependency table is caught", len(check(d, roots, ())) == 1)
         w("crates/core/leaf/Cargo.toml", '[package]\nname = "azos_leaf"\n')
-        w("Cargo.toml", '[workspace]\n[workspace.dependencies]\nazos_mid = { path = "crates/drivers/lx/emul" }\n')
+        w("Cargo.toml", '[workspace]\n[workspace.dependencies]\nazos_mid = { path = "crates/core/linux-abi" }\n')
         expect("canary: a workspace dependency is followed", len(check(d, roots, ())) == 1)
         expect("canary: a missing root fails", check(d, ("nowhere",), ()) != [])
         w("Cargo.toml", '[workspace]\n[workspace.dependencies]\nazos_mid = { path = "crates/core/mid" }\n')
@@ -644,11 +641,11 @@ def self_test():
                any("`net`, a Kconfig option" in e for e in check(d, roots, ())))
         w("crates/core/mid/Cargo.toml", gated)
         kernel = ('[package]\nname = "k"\n[dependencies]\nazos_mid = { workspace = true }\n'
-                  '[features]\nlx-server = ["azos_mid/lx"]\n')
-        w("kernel/Cargo.toml", kernel + 'board = ["lx-server"]\n')
+                  '[features]\nlinux-layer = ["azos_mid/lx"]\n')
+        w("kernel/Cargo.toml", kernel + 'board = ["linux-layer"]\n')
         expect("canary: an untagged root feature that turns Linux on is caught",
                any("`board` turns Linux on" in e for e in check(d, roots, ())))
-        w("kernel/Cargo.toml", kernel + 'lx-wx-canary = ["lx-server"]\n')
+        w("kernel/Cargo.toml", kernel + 'abi-canary = ["linux-layer"]\n')
         expect("a root's test hook may turn Linux on", check(d, roots, ()) == [])
         w("kernel/Cargo.toml", kernel)
 
@@ -663,8 +660,8 @@ def self_test():
 
         # Build scripts read no Linux-layer data.
         w("crates/core/leaf/build.rs", "mod ids;\nfn main() {}\n")
-        w("crates/core/leaf/ids.rs", 'pub fn f() { let _ = "tools/build/lx_device_table.py"; }\n')
-        expect("canary: a build script's module that runs lx_device_table is caught",
+        w("crates/core/leaf/ids.rs", 'pub fn f() { let _ = "tools/build/lx_table.py"; }\n')
+        expect("canary: a build script's module that reads Linux-layer data is caught",
                any("ids.rs:1" in e and "Linux-layer data" in e for e in check(d, roots, ())))
         w("crates/core/leaf/ids.rs", "pub fn f() {}\n")
         expect("a build script without Linux data passes", check(d, roots, ()) == [])
@@ -672,19 +669,19 @@ def self_test():
         # Items: a name that says Linux sits under a Linux cfg.
         w("crates/core/mid/src/lib.rs",
           '#[cfg(feature = "lx")]\npub mod lxpart;\nmod plain;\n'
-          'pub struct Task {\n    pub name: u8,\n    #[cfg(feature = "lx")]\n    pub lx_class: u8,\n}\n'
+          'pub struct Task {\n    pub name: u8,\n    #[cfg(feature = "lx")]\n    pub lx_row: u8,\n}\n'
           'pub enum Binding {\n    None,\n    #[cfg(feature = "lx")]\n    Linux { class: u8 },\n}\n'
           '#[cfg(test)]\nmod tests {\n    fn linux_case() {}\n}\n'
-          'fn f() { let lx_class = 1; let _ = lx_class; }\n'
-          'pub const ROW: Task = Task { name: 0, lx_class: 0 };\n')
+          'fn f() { let lx_row = 1; let _ = lx_row; }\n'
+          'pub const ROW: Task = Task { name: 0, lx_row: 0 };\n')
         w("crates/core/mid/src/lxpart.rs", "pub fn linux_table() {}\npub const LX_MAX: u8 = 1;\n")
         w("crates/core/mid/src/plain.rs", "pub fn native() {}\n")
         expect("gated items pass", check(d, roots, items_of) == [])
         w("crates/core/mid/src/plain.rs", "pub fn native() {}\npub static LINUX_TABLE: u8 = 0;\n")
         expect("canary: a cfg-less Linux static in a plain module is caught",
                any("`LINUX_TABLE`" in e for e in check(d, roots, items_of)))
-        w("crates/core/mid/src/plain.rs", "pub struct Row {\n    pub lx_class: u8,\n}\n")
-        expect("canary: a cfg-less Linux field is caught", any("`lx_class`" in e for e in check(d, roots, items_of)))
+        w("crates/core/mid/src/plain.rs", "pub struct Row {\n    pub lx_row: u8,\n}\n")
+        expect("canary: a cfg-less Linux field is caught", any("`lx_row`" in e for e in check(d, roots, items_of)))
         w("crates/core/mid/src/plain.rs", "pub enum Choice {\n    Native(u8),\n    Linux { m: u8 },\n}\n")
         expect("canary: a cfg-less Linux variant is caught", any("`Linux`" in e for e in check(d, roots, items_of)))
         w("crates/core/mid/Cargo.toml", gated + "other = []\n")
@@ -702,7 +699,7 @@ def self_test():
         expect("canary: a module gated by a native feature does not gate its items",
                any("`linux_x`" in e for e in check(d, roots, items_of)))
         w("kernel/Cargo.toml", '[package]\nname = "k"\n[dependencies]\nazos_mid = { workspace = true }\n'
-                               '[features]\nlx-server = ["azos_mid/lx", "azos_mid/other"]\n')
+                               '[features]\nlinux-layer = ["azos_mid/lx", "azos_mid/other"]\n')
         errs = check(d, roots, items_of)
         expect("a dependency feature a Linux feature turns on is a Linux feature there: " + "; ".join(errs), errs == [])
     with tempfile.TemporaryDirectory() as d:

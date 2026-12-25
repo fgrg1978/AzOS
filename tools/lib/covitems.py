@@ -39,7 +39,7 @@ HOT = re.compile(r"_(READ|WRITE|SEND|RECV|SENDTO|RECVFROM|POLL|IRQ_ACK|DMA_MAP|D
 # Interfaces a stop, a control loop or a sound buffer waits for.
 DEADLINE_IFACES = {"Motor", "Flight", "Pwm", "Sound", "Sensor", "Frame", "Can"}
 ENERGY = re.compile(r"(TICKLESS|IDLE|CPUFREQ|SUSPEND|ENERGY|COALESC|MODERATION|SLACK|TIMER_TOLERANCE|THERMAL)")
-PROVIDERS = ("sh", "toolbox", "coreutil")
+PROVIDERS = ("sh", "toolbox", "coreutil", "uutils")
 
 
 class Item:
@@ -187,7 +187,9 @@ def commands(root, progs):
     sh = read(root, "userspace/services/sh/src/main.rs")
     core = read(root, "userspace/lib/coreutils/src/lib.rs")
     box = read(root, "userspace/services/toolbox/src/main.rs")
+    path = read(root, "userspace/services/sh/src/path.rs")
     for who, names in (
+        ("uutils", re.findall(r'\(b"([a-z]+)", b"/fat/[A-Z]+\.ELF", (?:true|false)\)', path)),
         ("sh", re.findall(r'^\s*b"([a-z][\w-]*)" => ', sh[sh.find('b"help" =>') - 40:], re.M)),
         ("coreutil", re.findall(r'^\s*b"([a-z][\w-]*)" => \w+::\w+\(h, args', core, re.M)),
         ("toolbox", re.findall(r'^\s*b"([a-z][\w-]*)" => (?:[\w:]+\((?:true|false)?\)|[01]),', box, re.M)),

@@ -78,6 +78,10 @@ pub(super) fn install_waitgraph_hooks() {
     if canary!("kmutex-steal-any") {
         azos_sync::kmutex::canary_steal_any();
     }
+    // Runtime canary: an unlocking task loses the CPU before the wake. Ktest `held_back_owner_runs_for_its_waiter`.
+    if canary!("kmutex-late-wake") {
+        azos_sync::kmutex::canary_late_wake();
+    }
     // Runtime canary: a held-back newcomer parks on its word alone and the wake is lost. Ktest `kmutex_held_back_newcomer_is_in_the_graph`.
     if canary!("kmutex-park-aba") {
         azos_sync::kmutex::canary_park_aba();

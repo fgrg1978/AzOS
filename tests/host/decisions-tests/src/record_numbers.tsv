@@ -4,7 +4,7 @@
 # `= Enum Variant number`: an enum of azos_decision::numbers, written from more than one file.
 # `@ family file first-line marker`: a family one file owns, then `name number` for each of its lines there: those of the
 # block that opens with first-line (`*`: the whole file) that hold marker. The numbers are compared, not the text. `-` is a
-# line that gives none. Two `@` of one family share its numbers.
+# line that gives none. Two `@` of one family share its numbers. `retired`: no line gives it any more, and none may take it.
 =	DenialWhy	RealtimeOnProxy	32
 =	DenialWhy	RealtimeSocketWait	33
 =	DenialWhy	QuotaCopied	34
@@ -36,6 +36,7 @@
 =	InstallWhy	WeakerRule	24
 =	InstallWhy	ErasedWhole	26
 =	InstallWhy	ErasedEdgesOnly	27
+=	InstallWhy	Changed	28
 =	BootStage	Loader	1
 =	BootStage	Kernel	2
 =	BootStage	Config	3
@@ -132,6 +133,13 @@
 =	UsbWhy	NamedByRow	15
 =	UsbWhy	Vouched	16
 =	UsbWhy	KeptOverReset	17
+=	UsbWhy	AwaitingApproval	18
+=	UsbWhy	Approved	19
+=	UsbWhy	ApprovalRefused	20
+=	UsbWhy	Changed	21
+=	UsbWhy	OnlyKeyboard	22
+=	UsbWhy	ApprovalEnded	23
+=	UsbWhy	NotAdministrator	24
 =	LoginMethod	Password	1
 =	LoginMethod	Key	2
 =	LoginMethod	Token	3
@@ -139,12 +147,15 @@
 =	LoginMethod	CompanionLink	5
 =	LoginMethod	SshKex	6
 =	LoginMethod	SshRequest	7
+=	LoginMethod	SshKeySet	8
+=	LoginMethod	SshKeyRemoved	9
 =	LoginWhy	Admitted	0
 =	LoginWhy	WrongSecret	1
 =	LoginWhy	LockedOut	2
 =	LoginWhy	NotAllowed	3
 =	LoginWhy	NoSecretToVerify	4
 =	LoginWhy	NoTopology	5
+=	LoginWhy	NotKept	6
 =	AccelWhy	Admitted	0
 =	AccelWhy	NoBackend	1
 =	AccelWhy	DeviceMemory	2
@@ -184,9 +195,9 @@
 @	device-admission why, bus 0 to 3	crates/drivers/hwbus/src/policy.rs	pub const fn code(self) -> u64 {	=>
 	NoRow	1
 	Row	2
-	ForeignBusMaster	3
-	ClassServed	4
-	ModuleList	5
+	ForeignBusMaster	3	retired
+	ClassServed	4	retired
+	ModuleList	5	retired
 @	cap-denial reason, below 32	crates/core/abi/src/cap.rs	pub const fn code(self) -> u32 {	=>
 	Stale	1
 	WrongKind	2
@@ -375,6 +386,7 @@
 	RAN_FAST	2
 	RAN_SLOW	3
 	KEPT_ALONE	4
+	RATE_FOLLOWED	5
 @	thermal event	crates/core/energy/src/thermal.rs	pub enum Event {	 =
 	TripUp	1
 	TripDown	2
@@ -512,6 +524,7 @@
 	Envelope	7
 	CoreClass	8
 	Unschedulable	9
+	RunAhead	10
 @	block-timeout and other device recoveries, action	crates/drivers/api/src/recovery.rs	pub enum Action {	 =
 	Reset	2
 	Latched	5
@@ -661,7 +674,7 @@
 	OptNotScalar	23
 	Reserved	24
 	EffectLowered	25
-	ForeignDriversOff	26
+	ForeignDriversOff	26	retired
 	DtbPosture	27
 	FormatWriteAsString	28
 	FillRefused	29

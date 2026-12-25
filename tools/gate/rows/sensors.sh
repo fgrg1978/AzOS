@@ -20,6 +20,11 @@ gate_rows_frame_unowed_reader_holds_back_canary() {
 host_job mutant_row "frame: unowed reader holds back canary" cam-ring-unowed-holds-back
 host_job mutant_row "frame: reader recheck canary" cam-ring-reader-skips-recheck
 host_job mutant_row "frame: producer recheck canary" cam-ring-producer-skips-recheck
+host_job mutant_row "frame: dropped claim kept canary" cam-ring-drop-keeps-claim
+host_job mutant_row "frame: commit drops frame canary" cam-ring-commit-drops-frame
+host_job mutant_row "frame: overlapping lend canary" cam-ring-lend-overlaps
+host_job mutant_row "frame: second lend canary" cam-ring-lends-twice
+host_job mutant_row "frame: two producers canary" cam-ring-two-producers
 } # gate rows
 
 # gate-slot: host_cfg_row 822

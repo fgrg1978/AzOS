@@ -17,7 +17,7 @@ pub struct Thread(azos_stdrt::thread::Thread);
 impl Thread {
     // unsafe: see thread::Builder::spawn_unchecked for safety requirements
     pub unsafe fn new(stack: usize, init: Box<ThreadInit>) -> io::Result<Thread> {
-        extern "C" fn run(arg: usize) {
+        unsafe extern "C" fn run(arg: usize) {
             // SAFETY: `arg` is the box leaked below, taken once.
             let init = unsafe { Box::from_raw(core::ptr::with_exposed_provenance_mut::<ThreadInit>(arg)) };
             let rust_start = init.init();
@@ -25,7 +25,8 @@ impl Thread {
         }
 
         let arg = Box::into_raw(init).expose_provenance();
-        match azos_stdrt::thread::spawn(stack, run, arg) {
+        // SAFETY: `run` takes the box back once, on a thread the caller's contract lets it run on.
+        match unsafe { azos_stdrt::thread::spawn(stack, run, arg) } {
             Ok(t) => Ok(Thread(t)),
             Err(status) => {
                 // SAFETY: the thread did not start; the box is still ours.

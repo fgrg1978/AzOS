@@ -416,6 +416,46 @@ fn one_charge_until_return() {
     assert!(domain::leave(owner));
 }
 
+/// A copy that fails is answered as the caller of the transfer says: with its reason, or with the one answer a
+/// personality has. A bounce buffer the Domain's limit refuses is no copy: `NoMemory` for both.
+///
+/// Mutants: `file-read-says-why`, `file-write-says-why`.
+#[test]
+fn copy_answer_is_the_callers() {
+    use super::uaccess_errors::{done, reserve, space};
+    use azos_abi::error::Status;
+    use azos_sched::{domain, UserError};
+    const OWN: i64 = -99;
+    let _g = serial();
+    let s = scene(6467, 0, pattern(8));
+    let (pt, at) = (space(), reserve(1) as u64);
+    azos_sched::set_current_task_tid(s.tid);
+    let both = |user: fn(UserError) -> i64| {
+        [super::sys_file_read_as(s.cap, at, 8, 0, user), super::sys_file_write_as(s.cap, at, 8, 0, user)]
+    };
+    let mut held = Vec::new();
+    while let Ok(p) = azos_mm::pmm::alloc_page() {
+        held.push(p);
+    }
+    let native = [super::sys_file_read_at(s.cap, at, 8, 0), super::sys_file_write_at(s.cap, at, 8, 0)];
+    let own = both(|_| OWN);
+    for p in held {
+        azos_mm::pmm::free_page(p);
+    }
+    let owner = domain::create().unwrap();
+    azos_sched::shim_bind_domain(s.tid, owner);
+    domain::set_kmem_limit_kib(owner, 3);
+    let no_bounce = both(|_| OWN);
+    assert!(domain::leave(owner));
+    azos_sched::shim_unbind_domain(s.tid);
+    let served = both(|_| OWN);
+    done(pt);
+    assert_eq!(native, [Status::NoMemory.to_syscall_ret(); 2]);
+    assert_eq!(own, [OWN; 2], "the reason reached a caller that has one answer");
+    assert_eq!(no_bounce, [Status::NoMemory.to_syscall_ret(); 2], "a refused buffer was called a bad address");
+    assert_eq!(served, [8; 2]);
+}
+
 #[test]
 fn unaligned_fault_counts_prefix() {
     let _g = serial();
@@ -444,19 +484,44 @@ fn user_span_stops_and_resolves() {
     let s = scene(6460, 2, Vec::new());
     s.put(0, &pattern(2 * PAGE));
     let base = BASE as u64 + 100;
-    let (at, fault) = (Cell::new(base), Cell::new(false));
+    let (at, refused) = (Cell::new(base), Cell::new(None));
     for write in [true, false] {
-        let mut span = super::UserSpan { base, write, at: &at, fault: &fault };
+        let mut span = super::UserSpan { base, write, at: &at, refused: &refused };
         let mut part = vec![0x5A; 2 * PAGE];
         let there = 2 * PAGE - 100;
         assert_eq!(span.copy(0, &mut part), there, "the third page is not mapped");
         if write { assert_eq!(part[..there], pattern(2 * PAGE)[100..]); }
         assert!(!span.resolve(there));
-        assert!(fault.replace(false), "write {write}: a fault to answer with");
+        assert_eq!(refused.take(), Some(azos_sched::UserError::Fault), "write {write}: a fault to answer with");
         assert!(span.resolve(there - 1));
-        assert!(!fault.get());
+        assert_eq!(refused.get(), None);
         span.settle(300);
         assert_eq!(at.get(), base + 300);
     }
     assert_eq!(s.user(100, 2 * PAGE - 100), vec![0x5A; 2 * PAGE - 100], "the read delivered its bytes");
+}
+
+/// A kernel task reads and writes files with its own memory, and an address below the floor is refused before the file is asked.
+///
+/// Mutants: `kernel-file-raw` (the write), `kernel-read-unasked` (the read).
+#[test]
+fn kernel_file_copy_asks_floor() {
+    let _g = serial();
+    let _s = scene(6498, 0, pattern(8));
+    azos_sched::set_current_user_pt(0);
+    let read = |to: &mut [u8; 8]| super::sys_read(FD as u64, to.as_mut_ptr() as u64, 8);
+    let write = |from: &[u8; 8]| super::sys_write(FD as u64, from.as_ptr() as u64, 8);
+    let mut own = [0u8; 8];
+    assert_eq!((read(&mut own), &own[..]), (8, &pattern(8)[..]));
+    assert_eq!(write(&[0xC3; 8]), 8);
+    assert_eq!(st().data, [0xC3; 8]);
+    azos_sched::shim_set_kernel_floor(usize::MAX);
+    st().steps.clear();
+    let fault = azos_abi::error::Status::Fault.to_syscall_ret();
+    let mut kept = [0x11; 8];
+    assert_eq!(read(&mut kept), fault, "a read to a refused address");
+    assert_eq!(kept, [0x11; 8]);
+    assert_eq!(write(&[0x22; 8]), fault, "a write from a refused address");
+    assert_eq!(st().data, [0xC3; 8]);
+    assert!(st().steps.is_empty(), "the file moved bytes of a refused address");
 }

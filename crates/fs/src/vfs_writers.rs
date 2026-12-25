@@ -188,8 +188,9 @@ pub struct Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         let (t, i) = (self.of, self.place);
-        t.lend[i].release(&t.owner[i], || { t.serving[i].fetch_add(1, SeqCst); });
+        let whole = t.lend[i].release(&t.owner[i], || { t.serving[i].fetch_add(1, SeqCst); });
         t.turn[i].wake_all();
+        drop(whole);
         let waited_for = {
             let mut places = t.table.lock();
             let p = &mut places.at[i];

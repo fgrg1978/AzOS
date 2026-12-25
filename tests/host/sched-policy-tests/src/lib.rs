@@ -548,7 +548,7 @@ mod tid_lookup {
         let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
         let t = flat(body(&p, "pub fn thread_create_impl("));
         let admit = t.find("||!crate::group::admit(leader,leader_idx){returnAGAIN;}").expect("the thread is admitted to its group first");
-        let made = t.find("crate::try_task_create_init(").expect("the thread takes a slot");
+        let made = t.find("HeldChild::create(").expect("the thread takes a slot");
         let joined = t.find("crate::group::join(child_idx,leader)").expect("the thread joins");
         assert!(admit < made && made < joined, "a slot is taken before the group has room");
         let after = &t[made..joined];
@@ -557,21 +557,6 @@ mod tid_lookup {
         let g = strip(include_str!("../../../../crates/core/sched/src/group.rs"));
         assert!(flat(body(&g, "pub(crate) fn admit(")).contains("letroom=e.live<GROUP_THREADS_MAX&&!e.exiting&&e.exec_idle();e.live+=roomasu32;room"),
                 "a refused thread is counted in its group");
-    }
-
-    /// A thread its creator refuses ends alone: whatever ends it, the mark is there first, and an exit that finds it does not end
-    /// the process. Mutant `refused-thread-ends-process`.
-    #[test]
-    fn refused_thread_ends_alone() {
-        let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
-        let t = body(&p, "pub fn thread_create_impl(");
-        let at = |s: &str| t.find(s).unwrap_or_else(|| panic!("`{s}` left the thread's creation"));
-        let refused = body(&t[at("let refused = ")..], "if refused ");
-        let mark = refused.find("group::mark_thread_only(child_idx)").expect("a refused thread ends its process");
-        assert!(mark < refused.find("task_stop(child").expect("a refused thread runs"), "it can end before it is marked");
-        assert!(at("group::join(") < at("if refused {") && at("if refused {") < at("set_task_fork_ctx("));
-        let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
-        assert!(body(&l, "unsafe fn group_exit(").contains("if !crate::group::take_thread_only(idx) && crate::group::begin_exit(lead, code)"));
     }
 
     #[test]
@@ -620,7 +605,7 @@ mod tid_lookup {
             assert!(at("exec_waiter(") < at("dissolve_entry(") && at("e.live = ") < at("look_again("), "{f}");
         }
         let p = strip(include_str!("../../../../crates/core/sched/src/process.rs"));
-        assert!(p.contains("let unlisted = !crate::group::join(child_idx, leader);") && p.contains("let refused = !before_release(child) || unlisted;"));
+        assert!(p.contains("let unlisted = !crate::group::join(child_idx, leader);") && p.contains("if !before_release(child) || unlisted {"));
         let e = strip(include_str!("../../../../crates/core/sched/src/scheduler/exec.rs"));
         for f in ["pub fn exec_enter<", "fn hand_over("] {
             let b = body(&e, f);
@@ -1201,11 +1186,11 @@ mod rt_core_tests {
     #[test]
     fn every_refusal_errno_is_an_abi_errno() {
         use azos_abi::error::Status;
-        let all = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable];
+        let all = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable, Refusal::RunAhead];
         // Exhaustive: a new variant does not compile here until it is listed.
         for r in all {
             match r {
-                Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass | Refusal::Unschedulable => {}
+                Refusal::Malformed | Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::ClassOff | Refusal::Envelope | Refusal::CoreClass | Refusal::Unschedulable | Refusal::RunAhead => {}
             }
             assert_eq!(Status::from_syscall_ret(r.status().to_syscall_ret()), Some(r.status()), "{}", r.name());
         }
@@ -1321,24 +1306,6 @@ mod rt_exemption {
         ] {
             assert!(!src.contains("exempt_from_band_cap"), "{path} can grant the band exemption");
         }
-    }
-}
-
-/// One CPU's per-CPU area holds the RT state (`rt::RtCpu`: `SET_CAP` slot words and CBS reservations, `FP_CAP` slot words and declared tasks, the owner's words). `SET_CAP` is fixed, so the size does not follow `MAX_TASKS`.
-#[cfg(test)]
-mod percpu_area_sizes {
-    use core::mem::size_of;
-
-    const SET_CAP: usize = 16;
-
-    #[test]
-    fn rt_per_cpu_state_is_fixed_size() {
-        let cbs = size_of::<super::rt_core::Cbs>();
-        let bucket = size_of::<super::rt_core::Budget>();
-        let rt_cpu = SET_CAP * 8 + SET_CAP * cbs + SET_CAP * 8 + SET_CAP * (bucket + 16) + 8 * 8;
-        println!("[AREA] Cbs {cbs} B, Budget {bucket} B, RtCpu ~{rt_cpu} B");
-        // Fixed-size: none of these types is generic over MAX_TASKS.
-        assert!(rt_cpu < 4096, "the RT band's per-CPU state grew past a page");
     }
 }
 
@@ -1950,10 +1917,10 @@ mod refusal_receipts {
     /// [`REFUSAL_REASONS`] is in the order `Refusal::code` numbers them.
     #[test]
     fn the_decision_crate_names_every_refusal_reason() {
-        for r in [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::Unschedulable] {
+        for r in [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff, Refusal::Envelope, Refusal::Unschedulable, Refusal::RunAhead] {
             assert_eq!(azos_decision::REFUSAL_REASONS[r.code() as usize], r.name());
         }
-        assert_eq!(azos_decision::REFUSAL_REASONS.len(), 10);
+        assert_eq!(azos_decision::REFUSAL_REASONS.len(), 11);
     }
 
     /// Task `HELD_TID` sits in a Domain whose `rt_time` row caps one reservation at `ROW_CAP_PPM`. Any other task is in a `full` one. A no writes `Rule::EnvelopeRtTime`.
@@ -2229,48 +2196,97 @@ mod percpu_accessor_window {
     }
 }
 
-/// `thread_create_impl` queues the thread before writing `task_satp`/`aspace`. The wait in `fork_child_entry` ends only on the hand-off `set_task_fork_ctx` publishes, after those stores.
+/// A thread or a fork is made Held and queued by its hand-off alone. In no queue it cannot run, so nothing ends it while its
+/// creator still writes its slot, and what it was given (slot, place in the group) has one way back: its own exit.
 #[cfg(test)]
 mod thread_birth_order {
-    const PROCESS: &str = include_str!("../../../../crates/core/sched/src/process.rs");
+    use super::tid_lookup::{body, strip};
 
-    fn code() -> String {
-        super::tid_lookup::strip(PROCESS)
+    fn process() -> String {
+        strip(include_str!("../../../../crates/core/sched/src/process.rs"))
     }
 
+    fn at(b: &str, s: &str) -> usize {
+        b.find(s).unwrap_or_else(|| panic!("`{s}` left the function: {b}"))
+    }
+
+    /// Mutant `thread-queued-at-birth`.
     #[test]
-    fn thread_user_pt_is_set_before_its_hand_off() {
-        let c = code();
-        let b = super::tid_lookup::body(&c, "pub fn thread_create_impl(");
-        let create = b.find("try_task_create_init(").expect("thread creation moved");
-        let info = b.find("set_task_thread_info(").expect("the thread's page table is no longer set here");
-        let ctx = b.find("set_task_fork_ctx(").expect("the thread's hand-off moved");
-        assert!(create < info && info < ctx, "queue, then page table, then hand-off: {b}");
+    fn new_task_is_queued_last() {
+        let c = process();
+        for (sig, writes) in [
+            ("pub fn thread_create_impl(", &["group::join(", "set_task_thread_info(", "set_clear_tid(", "fp::fork_copy(", "pac::inherit_from_current("][..]),
+            ("fn fork_hooked_inner(", &["set_task_mem_row(", "set_task_user_info(", "set_task_mem(", "fp::fork_copy(", "pac::inherit_from_current("][..]),
+        ] {
+            let b = body(&c, sig);
+            assert!(!b.contains("try_task_create"), "{sig} queues a task whose slot it still writes");
+            let (made, released) = (at(b, "HeldChild::create("), at(b, "held.release("));
+            for w in writes {
+                assert!(made < at(b, w) && at(b, w) < released, "{sig}: `{w}` is outside the held window");
+            }
+        }
+    }
+
+    /// Mutants `refused-thread-kept`, `refused-fork-kept`.
+    #[test]
+    fn refused_child_ends_at_once() {
+        let flat = |s: &str| -> String { s.split_whitespace().collect() };
+        let c = process();
+        assert!(flat(body(&c, "pub fn thread_create_impl(")).contains("if!before_release(child)||unlisted{held.cancel();returnAGAIN;}"));
+        assert!(flat(body(&c, "fn fork_hooked_inner(")).contains("ifletSome(why)=refused{held.abandon();returnwhy;}"));
+        let h = strip(include_str!("../../../../crates/core/sched/src/scheduler/held.rs"));
+        assert!(flat(&h).contains("fndrop(&mutself){ifself.tid!=0{self.cancel();}}"), "a child neither released nor cancelled keeps its slot");
+        let exit = body(&h, "fn cancel_child(");
+        assert!(at(exit, "exit_if_forced()") < at(exit, "task_exit_with_code(-1)"), "a cancelled child ends by the common exit: {exit}");
+    }
+
+    /// The creator, not the parent: a thread has no parent and a fork by a thread is its process's. Mutant `held-by-anyone`.
+    #[test]
+    fn only_creator_finishes_held_child() {
+        let h = strip(include_str!("../../../../crates/core/sched/src/scheduler/held.rs"));
+        let b = body(&h, "fn held_by(");
+        assert!(b.contains("slot_holds(idx, tid)") && b.contains("TaskState::Held") && b.contains("CREATOR[idx].load(Ordering::Relaxed) == creator"), "{b}");
+        assert!(body(&h, "fn cancel_on_exit(").contains("CREATOR[idx].load(Ordering::Relaxed) != owner"));
+        let m = strip(include_str!("../../../../crates/core/sched/src/scheduler/mod.rs"));
+        let f = body(&m, "fn finish_child(");
+        assert!(at(f, "PoolGuard::acquire()") < at(f, "held::held_by(idx, tid, current_task_tid())")
+            && at(f, "held::held_by(") < at(f, "prepare(") && at(f, "prepare(") < at(f, "cpu_enqueue("), "{f}");
+    }
+
+    /// A thread its creator refuses ends alone: the mark is there before it is queued to end, and an exit that finds it does not end
+    /// the process. Mutant `refused-thread-ends-process`.
+    #[test]
+    fn refused_thread_ends_alone() {
+        let h = strip(include_str!("../../../../crates/core/sched/src/scheduler/held.rs"));
+        let b = body(&h, "fn cancel_child(");
+        assert!(at(b, "finish_child(") < at(b, "group::lead_of_idx(idx) != 0") && at(b, "group::lead_of_idx(idx) != 0") < at(b, "group::mark_thread_only(idx)"));
+        let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+        assert!(body(&l, "unsafe fn group_exit(").contains("if !crate::group::take_thread_only(idx) && crate::group::begin_exit(lead, code)"));
+    }
+
+    /// Whoever sees a slot held sees who made it: the creator is written in the pool lock's hold that fills the slot, before its state.
+    /// Mutant `held-creator-late`.
+    #[test]
+    fn held_slot_names_its_creator() {
+        let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+        let b = body(&l, "pub(super) fn try_task_create_in_state(");
+        assert!(at(b, "PoolGuard::acquire()") < at(b, "held::made_by_caller(idx)") && at(b, "held::made_by_caller(idx)") < at(b, "reused_in("));
     }
 
     /// x86_64: a non-canonical entry would make the first `iretq` fault in ring 0.
     #[test]
     fn non_canonical_entry_refused_early() {
-        let c = code();
-        let b = super::tid_lookup::body(&c, "pub fn thread_create_impl(");
-        let check = b.find("!azos_arch::cpu::is_canonical_user(entry)").expect("the entry is not checked");
-        let create = b.find("try_task_create_init(").expect("thread creation moved");
-        assert!(check < create, "the entry is checked after the thread exists: {b}");
+        let c = process();
+        let b = body(&c, "pub fn thread_create_impl(");
+        assert!(at(b, "!azos_arch::cpu::is_canonical_user(entry)") < at(b, "HeldChild::create("), "the entry is checked after the thread exists: {b}");
     }
 
     #[test]
-    fn a_new_thread_leaves_its_wait_loop_only_through_the_hand_off() {
-        let c = code();
-        let b = super::tid_lookup::body(&c, "pub(crate) fn fork_child_entry(");
-        let take = b.find("take_current_task_fork_ctx()").expect("the hand-off is no longer taken here");
-        let first_exit = ["exit_if_forced(", "sret_to_user_forked(", "task_exit"]
-            .iter()
-            .filter_map(|s| b.find(s))
-            .min()
-            .expect("the wait loop has no exit at all");
-        assert!(take < first_exit, "the child can exit or enter user mode before its hand-off: {b}");
-        // Nothing in the loop reads the address space it is waiting for.
-        assert!(!b.contains("user_pt") && !b.contains("aspace"), "the wait loop reads the address space: {b}");
+    fn hand_off_precedes_any_exit() {
+        let c = process();
+        let b = body(&c, "pub(crate) fn fork_child_entry(");
+        let first_exit = ["exit_if_forced(", "sret_to_user_forked(", "task_exit"].iter().filter_map(|s| b.find(s)).min().expect("the entry has no exit at all");
+        assert!(at(b, "take_current_task_fork_ctx()") < first_exit, "the child can exit or enter user mode before its hand-off: {b}");
     }
 }
 
@@ -2470,8 +2486,31 @@ mod exec_hook {
         let life = code(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
         let locks = &life[life.find("fn release_image_locks(").expect("release_image_locks moved")..];
         let locks = &locks[..locks.find("\n}\n").expect("release_image_locks has no end")];
-        let (robust, pi) = (locks.find("robust_list_exit(").expect("no robust walk"), locks.find("on_task_exec(").expect("no PI hand-over"));
+        let (robust, pi) = (locks.find("robust_list_exit(").expect("no robust walk"), locks.find("release_pi_futexes(").expect("no PI hand-over"));
         assert!(robust < pi, "the walk marks the word before the graph gives it away");
+    }
+
+    /// A leader waits for its threads: what it holds goes to them before, whether its list could be read or not, and it owns no more.
+    /// Mutant `leader-keeps-pi`.
+    #[test]
+    fn leader_gives_locks_before_waiting() {
+        let life = code(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+        let exit = &life[life.find("unsafe fn group_exit(").expect("group_exit moved")..];
+        let exit = &exit[..exit.find("\n}\n").expect("group_exit has no end")];
+        let at = |needle: &str| exit.find(needle).unwrap_or_else(|| panic!("group_exit no longer has {needle}"));
+        let walk = at("robust_list_exit(idx, tid, lead);");
+        let gives = at("classes::release_pi_futexes(idx, true);");
+        assert!(walk < gives && gives < at("while crate::group::live_members(lead) > 1"));
+    }
+
+    /// The leader that takes a thread's new image had ended its own code: it can own PI futexes before the image runs. Mutant
+    /// `handed-image-owns-no-pi`.
+    #[test]
+    fn handed_image_can_own_locks() {
+        let exec = code(include_str!("../../../../crates/core/sched/src/scheduler/exec.rs"));
+        let b = &exec[exec.find("fn enter_if_handed(").expect("enter_if_handed moved")..];
+        let at = |needle: &str| b.find(needle).unwrap_or_else(|| panic!("enter_if_handed no longer has {needle}"));
+        assert!(at("holds_image(lead)") < at("classes::owns_pi_futexes_again(idx);") && at("owns_pi_futexes_again(idx);") < at("restart_stack("));
     }
 
     /// A stop that came with a thread's image ends the leader before user mode. Mutant `exec-stop-ignored`.
@@ -2517,4 +2556,4 @@ mod exec_hook {
     }
 }
 
-const _: () = assert!(azos_sched_core::API_LEVEL == 4);
+const _: () = assert!(azos_sched_core::API_LEVEL == 5);

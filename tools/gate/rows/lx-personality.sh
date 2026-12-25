@@ -60,14 +60,6 @@ host_job host_group_row "personality: native arm, a disabled one compiled out" p
 host_job host_feature_row "personality: an enabled personality's arm" personality-tests fake each_id_takes_its_own_arm
 host_job host_canary_row "personality: every id takes the first arm canary" personality-tests fake,personality-first-arm-canary \
     each_id_takes_its_own_arm
-# The foreign-driver contract (crates/core/personality/src/driver_env.rs): a second
-# environment's row is served with no other change; with no environment built the
-# table is empty, with lx built it is the lx row and names real files. The canary
-# reads only the first row.
-host_job host_group_row "foreign drivers: a second row, no lx" personality-tests driver_env_tests::
-host_job host_feature_row "foreign drivers: the lx row" personality-tests foreign-drivers-lx lx_row_names_real_files
-host_job host_canary_row "foreign drivers: first row only canary" personality-tests driver-env-first-row-canary \
-    a_second_row_is_served
 } # gate rows
 
 # gate-slot: host_cfg_row 750
@@ -152,9 +144,9 @@ gate_rows_vsbench_row() {
 
 # gate-slot: linux_off_row 10
 gate_rows_linux_off_proof_row() {
-# With PERSONALITY_LINUX, PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off nothing of Linux is
+# With PERSONALITY_LINUX and PERSONALITY_FOREIGN off nothing of Linux is
 # left (`make linux-off-proof-<isa>`, tools/lint/linux_off_proof.py): the native microvm kernel,
-# its .config and its system volume against the same configuration with the three on, by name and
+# its .config and its system volume against the same configuration with both on, by name and
 # by ON's call graph; an exception is a row of tools/lint/linux_off_proof.tsv, never a count.
     linux_off_proof_row() { # linux_off_proof_row <riscv64|aarch64|x86_64>
         local log="$ROW_DIR/linux-off-proof.log"

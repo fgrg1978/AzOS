@@ -50,6 +50,9 @@ fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
     assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", 1 << op::FIRST_USER), Some(rule_id), "the first user is made at the console");
     assert_eq!(refused(b"OTHER.ELF", 1 << op::FIRST_USER), Some(rule_id));
+    assert_eq!(refused(b"SSHD.ELF", 1 << op::SSH_KEY), Some(rule_id), "the SSH server gives nobody a key");
+    assert_eq!(refused(b"OTHER.ELF", 1 << op::SSH_KEY), Some(rule_id));
+    assert_eq!(refused(b"SSHD.ELF", 1 << op::DEVICE_ANSWER), Some(rule_id), "a network server lets no device in");
     assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
     assert_ne!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule), Some(rule_id));
 }
@@ -57,7 +60,9 @@ fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
 /// A signed topology starts the SSH server's row only with a login row:
 /// without one the refusal is at admission (an always-on rule), with one
 /// the row is admitted, and a row that does not start is
-/// not a door. The built-in topology enrols nobody and is not refused.
+/// not a door. Where the device's own first user sets a key at the console,
+/// the server waits for it with its port closed and its row is admitted.
+/// The built-in topology enrols nobody and is not refused.
 ///
 /// **Canary.** `sshd-open-canary`: the rule finds nothing.
 #[test]
@@ -75,7 +80,7 @@ fn ssh_starts_only_with_login() {
         assert!(t.parsed());
         neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
     };
-    assert_eq!(row(true, false), Some(rule_id), "started, nobody enrolled");
+    assert_eq!(row(true, false), (!azos_limits::CONSOLE_FIRST_USER).then_some(rule_id), "started, nobody enrolled");
     assert_eq!(row(true, true), None, "started, one user enrolled");
     assert_eq!(row(false, false), None, "present, not started");
     assert!(!default_minimal().parsed());
@@ -104,24 +109,6 @@ fn a_linux_class_row_is_native_only() {
     assert_eq!(found("linux", "", node), None);
     assert_eq!(found("native", "principal = \"agent\"\n", node), None);
     assert_eq!(found("native", "principal = \"agent\"\n", ""), None);
-}
-
-/// The same for a Linux driver server (`lx_class`).
-///
-/// **Canary.** `linux-innovation-neverallow-canary`.
-#[cfg(feature = "foreign-drivers-lx")]
-#[test]
-fn a_linux_driver_server_row_is_native_only() {
-    use azos_topology::parse_caps;
-    let id = rule("linux-row-native-only");
-    let found = |principal: &str| {
-        let text = format!("format = 1\n[task.LXUSB.ELF]\nlx_class = \"usb\"\nclass = \"best_effort\"\n{principal}{EGRESS_LIMIT}");
-        let mut t = Box::new(Topology::empty());
-        parse_caps(text.as_bytes(), &mut t).unwrap();
-        neverallow::check_always(&t, &SERVER).err().map(|r| r.rule)
-    };
-    assert_eq!(found("principal = \"agent\"\n"), Some(id));
-    assert_eq!(found(""), None);
 }
 
 /// No row holds a projection endpoint: the name is reserved.
@@ -522,6 +509,35 @@ fn only_readers_call_the_decisions() {
     let row = t.tasks_len() as u16;
     t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[call]).unwrap();
     let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::Endpoint.denial_code(), grant: 0 }));
+    assert_eq!(t.admission_check(), err);
+    assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
+}
+
+/// **Only the tracing tool reads a trace past its own Domain's:** the machine's, or another row's, by any right, is refused to
+/// every other row, by admission and by the always-on rules alone. A row's own name is refused too: another user's Domain can run
+/// the same row. The built-in topology passes.
+///
+/// Mutant `trace-any-row`.
+#[test]
+fn trace_grants_are_named() {
+    let r = rule("trace-readers");
+    let log = |perms, target: &'static [u8]| cap(CapKind::Log, perms, target);
+    let want = Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::Log.denial_code(), grant: 0 });
+    let refused = |name: &'static [u8], c| refusal(&one_row(name, &[c]), &SERVER);
+    for perms in [CapPerms::READ, CapPerms::WRITE, CapPerms::RW] {
+        for target in [&b"trace"[..], b"trace.LOGD.ELF", b"trace.APP.PKG"] {
+            assert_eq!(refused(b"APP.PKG", log(perms, target)), want, "{perms:?} {:?}", core::str::from_utf8(target));
+        }
+        assert_eq!(refused(b"APP.PKG", log(perms, b"trace.self")), None);
+        assert_eq!(refused(b"TRACECTL.ELF", log(perms, b"trace")), None);
+    }
+    assert_eq!(refused(b"TRACECTL.ELF", log(CapPerms::READ, b"trace.LOGD.ELF")), want, "the exception is one grant");
+
+    let mut t = default_minimal();
+    assert_eq!(t.admission_check(), Ok(()));
+    let row = t.tasks_len() as u16;
+    t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[log(CapPerms::READ, b"trace")]).unwrap();
+    let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::Log.denial_code(), grant: 0 }));
     assert_eq!(t.admission_check(), err);
     assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
 }

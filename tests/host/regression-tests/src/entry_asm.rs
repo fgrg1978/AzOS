@@ -33,6 +33,40 @@ fn riscv64_lazy_fp_serves_native_tasks() {
     assert!(fp.contains("pub const SWITCH_STATE: bool = cfg!(all(target_arch = \"riscv64\", target_os = \"none\"));"));
 }
 
+/// Both ways in from ring 3 turn FS off after the frame has it. VS stays on: `rvv_ctx_switch` reads the live VS to save
+/// ring 3's vector registers. A trap from the kernel keeps both.
+#[test]
+fn rv_trap_turns_fs_off() {
+    let f = "kernel/src/entry/riscv64/asm/trap_entry.S";
+    let user = between(f, "#", "bnez t0, save_smode_sp", "save_smode_sp:");
+    assert_eq!(user[user.len() - 2..], ["li   t4, SSTATUS_OFF_USER", "j save_csrs"]);
+    let kernel = between(f, "#", "save_smode_sp:", "save_csrs:");
+    assert_eq!(kernel.last().unwrap(), "li t4, SSTATUS_OFF_KERNEL");
+    let full = between(f, "#", "save_csrs:", "trap_call_here:");
+    assert!(at(&full, "sd t5, TF_SSTATUS(sp)") < at(&full, "csrc sstatus, t4"), "the frame must hold the user's FS: {full:?}");
+    let lean = between(f, "#", "trap_from_user:", "call riscv64_native_syscall");
+    let read = at(&lean, "csrr a1, sstatus");
+    let clear = [
+        "csrr a1, sstatus",
+        "sd   a1, TF_SSTATUS(sp)",
+        "li   t1, SSTATUS_FS",
+        "and  t2, a1, t1",
+        "beqz t2, .Llean_fs_off",
+        "csrc sstatus, t1",
+        ".Llean_fs_off:",
+    ];
+    assert_eq!(lean[read..read + clear.len()], clear, "the lean entry must clear FS when it is on, and write sstatus only then");
+
+    let ops = code("kernel/src/entry/riscv64/asm.rs", "//").join("\n");
+    assert!(ops.contains("sstatus_off_user = const TRAP_SUM_OFF | TRAP_FS_OFF,"));
+    assert!(ops.contains("sstatus_fs = const TRAP_FS_OFF,"));
+    assert!(ops.contains("const TRAP_FS_OFF: usize = if cfg!(feature = \"rv-fs-entry-canary\") { 0 } else { azos_arch::cpu::SSTATUS_FS_MASK };"));
+    assert!(!ops.contains("SSTATUS_VS"), "ring 3's live vector registers would be lost at the next switch");
+    assert!(ops.contains("sstatus_off_kernel = const TRAP_SUM_OFF,"));
+    let boot = between("kernel/src/entry/riscv64/asm/boot.S", "#", ".macro ENTRY_STATE", ".endm");
+    assert!(boot.iter().all(|l| !l.starts_with("csrs")), "a hart starts with a unit on: {boot:?}");
+}
+
 /// `tp` is the hart id, and a switch never changes hart. `context.tp` is saved, never restored.
 #[test]
 fn riscv64_context_switch_keeps_the_harts_tp() {
@@ -286,6 +320,61 @@ fn aarch64_root_publish_uses_dsb() {
 }
 
 /// The arms join before the first `%gs:` use (Kconfig MITIGATION_SPECTRE_V1_INDEX).
+/// The switch hands every live state to `x86_64_fp_release`, a freed slot's included, and the port's scrub is a real load.
+#[test]
+fn x86_switch_scrubs_fp() {
+    let f = "kernel/src/entry/x86_64/asm/context_switch.S";
+    let live = between(f, "//", "cmpq $0, %gs:PC_FP_LIVE", "jz restore_new_task");
+    assert_eq!(live[1], "je 1f", "only a switch with nothing live skips the release");
+    let call = at(&live, "call x86_64_fp_release");
+    assert!(live[2..call].iter().all(|l| !l.starts_with('j')), "a live state can skip the release: {live:?}");
+    let release = between("kernel/src/entry/x86_64/fp.rs", "//", "fn x86_64_fp_release(", "no_mangle").join(" ");
+    assert!(release.contains("USER_FP.release(&ARCH, cpu(), !old.is_null())"), "{release}");
+    let scrub = between("arch/x86_64/src/user_fp.rs", "//", "fn fp_scrub(", "fn fp_dirty(").join(" ");
+    assert!(scrub.contains("restore_eager((*INITIAL"), "the leaver's registers stay: {scrub}");
+    let guest = between("arch/x86_64/src/ext/hv/hw.rs", "//", "pub unsafe fn with_guest_fp(", "impl Hw");
+    assert!(at(&guest, "save_eager(fp)") < at(&guest, "fp_scrub()"), "the guest's registers stay: {guest:?}");
+}
+
+/// The registers of `all` that still hold what the guest left once `asm` has run.
+fn never_written<'a>(asm: &[String], all: &[&'a str]) -> Vec<&'a str> {
+    let mut left = all.to_vec();
+    for l in asm {
+        let l = l.trim_matches(|c| c == '"' || c == ',').trim();
+        let (op, args) = l.split_once(char::is_whitespace).unwrap_or((l, ""));
+        if op.starts_with("sd") || op.starts_with("st") || op == "csrw" || op == "msr" {
+            continue;
+        }
+        let args: Vec<_> = args.split(',').map(str::trim).collect();
+        let written = if op == ".irp" { &args[..] } else { &args[..1] };
+        left.retain(|r| !written.contains(r));
+    }
+    left
+}
+
+const RV_REGS: [&str; 31] = [
+    "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4",
+    "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+];
+
+/// Interrupts can come back on at the `sstatus` write, and `ret` is the host's first branch.
+#[test]
+fn rv_guest_exit_clears_registers() {
+    let exit = between("arch/riscv/src/ext/hv/enter.rs", "//", "azos_hv_exit:\"", "csrw   sstatus");
+    assert_eq!(never_written(&exit, &RV_REGS), [""; 0]);
+}
+
+#[test]
+fn a64_guest_exit_clears_registers() {
+    let all: Vec<_> = (1..=30).map(|n| format!("x{n}")).collect();
+    let all: Vec<_> = all.iter().map(String::as_str).collect();
+    let exit = between("arch/aarch64/src/ext/hv/stub.rs", "//", "azos_hv_gexit:", "mov     sp, x1");
+    assert_eq!(never_written(&exit, &all), [""; 0]);
+    let clear = at(&exit, ".irp reg,");
+    assert_eq!(exit[clear + 1..clear + 3], ["mov     \\reg, xzr", ".endr"]);
+    assert_eq!(exit[clear - 1], "str     x30, [sp, #240]", "cleared before the guest's were saved");
+}
+
 #[test]
 fn x86_64_trap_common_fences_the_swapgs_test() {
     let t = between("kernel/src/entry/x86_64/asm/trap_entry.S", "//", "trap_common:", "SAVE_REGS");
@@ -299,7 +388,11 @@ fn x86_64_nmi_returns_before_any_guard() {
     let e = between("kernel/src/entry/x86_64/trap.rs", "//", "pub extern \"C\" fn x86_64_trap_entry", "match frame.class()");
     let nmi = at(&e, "if frame.vector as usize == idt::NMI");
     assert!(nmi < at(&e, "TrapBoundary"), "the NMI runs the QSBR guard: {e:?}");
-    assert!(e[nmi + 1..nmi + 3].iter().any(|l| l == "return 0;"), "the NMI arm does not return at once: {e:?}");
+    let end = nmi + at(&e[nmi..], "return 0;");
+    assert!(end < at(&e, "idt::MC"), "the NMI arm does not return: {e:?}");
+    let allowed = ["#[cfg(", "if ", "} else", "}", "canary!", "fetch_add(1, Ordering::Relaxed);", "frame.regs[gpr::RBX] ^= 1;", "count_nmi();"];
+    let odd: Vec<_> = e[nmi + 1..end].iter().filter(|l| !allowed.iter().any(|a| l.contains(a))).collect();
+    assert!(odd.is_empty(), "the NMI arm does more than count: {odd:?}");
 }
 
 #[test]

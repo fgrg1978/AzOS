@@ -864,6 +864,7 @@ mod tests {
             (Rule::HwIntegrity, 120, "hw-integrity"),
             (Rule::SensorFault, 121, "sensor-fault"),
             (Rule::PcieError, 122, "pcie-error"),
+            (Rule::SysimagePlace, 123, "sysimage-place"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -1226,6 +1227,7 @@ mod login_lines {
             (Rule::AslrSpawn, C::ImageLoad),
             (Rule::VdsoPlace, C::ImageLoad),
             (Rule::AslrAreas, C::ImageLoad),
+            (Rule::SysimagePlace, C::ImageLoad),
             (Rule::BootChain, C::ImageLoad),
             (Rule::MeasuredBoot, C::ImageLoad),
             (Rule::EnvelopeOta, C::Update),

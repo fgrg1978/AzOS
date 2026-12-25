@@ -81,7 +81,6 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import abi_thaws  # noqa: E402
-import driver_envs  # noqa: E402
 
 REPO = azos_tools.ROOT
 TSV = "tools/lint/abi_snapshot.tsv"
@@ -143,7 +142,7 @@ SURFACES = [
     ("syscall", ["const ABI"], [Src(A + "lib.rs", kinds="const"), Src(A + "syscall_nr.rs"),
                                 Src(A + "syscall_nr.rs", reader=lambda t, p: arm_facts(t, p, "args_named", "names"))]),
     ("invoke", [ABI], [Src(A + "invoke.rs", bodies=("op", "op_kind", "op_class", "op_of")),
-                       Src(A + "invoke.rs", reader=lambda t, p: arm_facts(t, p, "op_words", "words"))]),
+                       Src(A + "invoke.rs", reader=lambda t, p: shape_facts(t, p, "op_shape"))]),
     ("cap", [ABI], [Src(A + "cap.rs", reader=lambda t, p: cap_facts(t, p, False)), Src(A + "registry.rs"),
                     Src("crates/core/caps/src/cap.rs", kinds="const", ns="caps::",
                         reader=lambda t, p: [f for f in rust_facts(t, p, Src(p, kinds="const", ns="caps::"))
@@ -206,12 +205,9 @@ SURFACES = [
       Src("crates/core/topology/src/parser.rs", kinds="kw,const"),
       Src("crates/core/topology/src/minors.rs", kinds="enum"),
       Src("Documentation/topology.md", reader=lambda t, p: reservation_facts(t, p))]),
-    # The contracts third parties build against: extensions, Linux driver
-    # modules, the resident monitor, auditors of the security log.
+    # The contracts third parties build against: extensions,
+    # the resident monitor, auditors of the security log.
     ("ext_api", [("const API_LEVEL", "const API_MINOR")], [Src("crates/core/ext-api/src/lib.rs", kinds="const,struct,enum,fn,type")]),
-    ("lx_host", [("const HOST_ABI_VERSION", "const HOST_ABI_MINOR")],
-     [Src(driver_envs.row(azos_tools.ROOT, "lx")["host_abi"], reader=lambda t, p: symbol_facts(t, p)),
-      Src(driver_envs.row(azos_tools.ROOT, "lx")["server_crate"] + "/src/main.rs", reader=lambda t, p: lx_host_facts(t, p))]),
     ("hyp", [("const hyp::ABI_VERSION", "const hyp::ABI_MINOR")], [Src("crates/core/hyp-api/src/lib.rs", ns="hyp::")]),
     ("audit", [("const CONTRACT_VERSION", "const CONTRACT_MINOR")],
      [Src("userspace/lib/audit/src/lib.rs", kinds="const,struct,enum,fn,use,type")]),
@@ -675,6 +671,20 @@ def arm_facts(src, path, name, word):
     return out
 
 
+def shape_facts(src, path, name):
+    """`shape OP` = what each word of the op is, and `words OP` = how many there are."""
+    out = []
+    for f in arm_facts(src, path, name, "shape"):
+        shape = re.fullmatch(r"&\[(.*)\]", f.value)
+        if not shape:
+            out.append(Fact("words" + f.key[len("shape"):], "OP_UNLISTED", f.where))
+            continue
+        inner = shape.group(1)
+        many = inner.split(";")[1] if ";" in inner else str(len([w for w in inner.split(",") if w]))
+        out += [f, Fact("words" + f.key[len("shape"):], many, f.where)]
+    return out
+
+
 KCONFIG_SYM = re.compile(r"^[ \t]*(?:menu)?config[ \t]+(\w+)[ \t]*$", re.M)
 KCONFIG_TYPE = re.compile(r"^[ \t]*(bool|tristate|int|hex|string)\b", re.M)
 
@@ -702,36 +712,6 @@ def kconfig_facts(src, path):
         t = KCONFIG_TYPE.search(src, m.end())
         out.append(Fact(f"{m.group(1)}", t.group(1) if t else "?", f"{path}:{line_of(src, m.start())}"))
     return out
-
-
-def symbol_facts(src, path):
-    """`sym NAME` for each line of a symbol list; `#` starts a comment."""
-    out = []
-    for n, line in enumerate(src.splitlines(), 1):
-        name = line.split("#", 1)[0].strip()
-        if name:
-            out.append(Fact(f"sym {name}", "export", f"{path}:{n}"))
-    return out
-
-
-LX_HOST_FN = re.compile(r"\bfn\s+host_abi\s*\(")
-LX_HOST_VERSION = re.compile(r"\bpub\s+const\s+(HOST_ABI_VERSION|HOST_ABI_MINOR)\s*:([^=;]+)=([^;]+);")
-LX_HOST_ARM = re.compile(r'b"(\w+)"\s*=>\s*\w+\s+as\s+((?:unsafe\s+)?extern\s+"C"\s+fn\s*\([^)]*\)(?:\s*->\s*[\w*\s]+?)?)\s+as\s+usize')
-
-
-def lx_host_facts(src, path):
-    """The server's `HOST_ABI_VERSION`, and `sig NAME` with its C type for each
-    arm of its `host_abi` resolver."""
-    code, mask = scan(src)
-    out = [Fact(f"const {v.group(1)}", norm(f"{v.group(2)}={v.group(3)}"), f"{path}:{line_of(src, v.start())}")
-           for v in LX_HOST_VERSION.finditer(code)]
-    m = LX_HOST_FN.search(code)
-    if not m:
-        return out
-    body = mask.index("{", m.end())
-    end = match_close(mask, body)
-    return out + [Fact(f"sig {a.group(1)}", norm(a.group(2)), f"{path}:{line_of(src, body + a.start())}")
-                  for a in LX_HOST_ARM.finditer(code[body:end])]
 
 
 class MissingSource(Exception):
@@ -992,7 +972,7 @@ FROZEN_FACTS = {
 def outside_promise(key, surf=None):
     """A fact a frozen surface never refuses: an unstable IDL method, a tuning value, a provisional or a foreign fact."""
     pf = PROVISIONAL_FACTS.get(surf)
-    arm = re.match(r"(?:words|names) (\w+)", key)
+    arm = re.match(r"(?:words|names|shape) (\w+)", key)
     if arm:
         key = f"const {arm.group(1)}"
     if surf in FOREIGN_FACTS and FOREIGN_FACTS[surf].match(key):
@@ -1405,7 +1385,16 @@ SPACES = [
           ("type", "spawn_req", "field SpawnReq.flags")),
     Space("budget kind", "enum", [("abi_types", r"variant ResourceKind::\w+"),
                                   ("abi_types", r"const (?:CPU|ENERGY|ACCEL_TIME|RECOMPUTABLE_MEMORY|COUNTED_EFFECTS)"),
-                                  ("abi_reserved", r"const BUDGET_\w+")], 8),
+                                  ("abi_reserved", r"const BUDGET_(?!RATE$|KIND_BITS$)\w+")], ("expr", "abi_reserved", "BUDGET_KIND_BITS")),
+    Space("budget kind byte", "fields", [("abi_reserved", "kind", "0", "BUDGET_KIND_BITS"),
+                                         ("abi_reserved", "rate", "lg2(BUDGET_RATE)", "1")], 8, tiles=True),
+    Space("reply outcome", "enum", [("abi_reserved", r"const OUTCOME_\w+")], 3),
+    Space("server place", "enum", [("abi_reserved", r"const PLACE_\w+")], ("expr", "abi_reserved", "CAP_INFO_PLACE_BITS")),
+    Space("effect record kind", "enum", [("abi_types", r"const INTENT_RECORD_KIND"),
+                                         ("abi_reserved", r"const (?:ACTION|STEP)_RECORD_KIND")], 8),
+    *[Space(name, "enum", [("abi_reserved", rf"const {mod}::\w+")], 8)
+      for name, mod in (("action kind", "action_kind"), ("effect approver", "approver"), ("counter kind", "counter_kind"))],
+    Space("keys op", "enum", [("abi_types", r"const op::\w+"), ("abi_reserved", r"const secret_op::\w+")], 6),
     Space("decision present bits", "bits", [("decision", r"const PRESENT_\w+")], ("type", "decision", "field ProvenanceRecord.present")),
     Space("capability rights", "bits", [("cap", r"const CapPerms::(?:READ|WRITE|EXEC|DUP|TRANSFER|MAP)")], None,
           ("cap", "const CapPerms::ALL")),
@@ -1804,11 +1793,28 @@ pub const fn named(op: u16, a: &[u64; 6]) -> u8 {
 '''
 
 
+SHAPES = '''
+pub const fn shaped(op: u16) -> Option<&'static [Word]> {
+    use Word::*;
+    Some(match op {
+        A => &[],
+        B | C => &[Name, Answer(crate::N)],
+        D => &[Value; MAX],
+        _ => return None,
+    })
+}
+'''
+
+
 def every_named_word_is_a_fact():
     got = {f.key: f.value for f in arm_facts(ARMS, "x.rs", "named", "words")}
     want = {"words A": "0", "words B": "0", "words C/0": "first(3)|1<<5", "words C/SUB": "first(3)|1<<5", "words C/_": "ALL",
             "words D if a[1]!=0": "first(2)", "words E if a[1]!=0": "first(2)", "words _": "crate::MAX"}
     fails = [] if got == want else [f"the arms of a word table: {got}"]
+    got = {f.key: f.value for f in shape_facts(SHAPES, "x.rs", "shaped")}
+    want = {"shape A": "&[]", "words A": "0", "shape B": "&[Name,Answer(crate::N)]", "words B": "2",
+            "shape C": "&[Name,Answer(crate::N)]", "words C": "2", "shape D": "&[Value;MAX]", "words D": "MAX", "words _": "OP_UNLISTED"}
+    fails += [] if got == want else [f"the arms of a shape table: {got}"]
     if arm_facts(ARMS, "x.rs", "other", "words"):
         fails.append("arms of a fn that is not there")
     if not grows("words A", "1", "2") or grows("words A", "2", "1") or not grows("names A", "first(1)", "first(2)") \
@@ -1820,7 +1826,7 @@ def every_named_word_is_a_fact():
             or outside_promise("const STATFS_BYTES", "syscall") or outside_promise("struct StatFs", "abi_types"):
         fails.append("the file record is provisional, and the volume record is not")
     # The real tables: an op or a call with no arm in them names every word.
-    for path, name, word, key in ((A + "invoke.rs", "op_words", "words", "words DOMAIN_WAIT"),
+    for path, name, word, key in ((A + "invoke.rs", "op_shape", "shape", "shape DOMAIN_WAIT"),
                                   (A + "syscall_nr.rs", "args_named", "names", "names SYS_CAP_INFO/CAP_INFO_LOOKUP")):
         if key not in {f.key for f in arm_facts(Tree(REPO).read(path) or "", path, name, word)}:
             fails.append(f"canary: {name} gives no fact {key}")
@@ -1919,7 +1925,7 @@ def a_frozen_surface_only_grows():
             ("startup", "startup", "const STARTUP_MINOR", {
                 "const ROLE_NEWEST": "u16=8", "const STARTUP_ROLES": ex["startup"]["const STARTUP_ROLES"].replace("=5+", "=6+")}),
             ("abi_types", "syscall", "const ABI", {
-                "const op::NEWEST": "u64=19", "const LOGIN_OPS": types["const LOGIN_OPS"] + "|1<<op::NEWEST",
+                "const op::NEWEST": "u64=21", "const LOGIN_OPS": types["const LOGIN_OPS"] + "|1<<op::NEWEST",
                 "const NEXT_FREE": "u8=9", "const MapFlags::NEWEST": "Self=Self(32)",
                 "const MapFlags::ALL": types["const MapFlags::ALL"].replace(")", "|32)")})):
         new = {s: dict(d) for s, d in ex.items()}
@@ -2115,18 +2121,6 @@ def self_test():
     reservations = reservation_facts("| `root` | Root. |\n| `[object.NAME]` | Object. |", "formats.md")
     ok([f.key for f in reservations] == ["reservation root", "reservation [object.NAME]"], "format reservation names")
     ok(got.get("type T") == "fn(u8)->u8", f"type alias: {got.get('type T')}")
-    syms = {f.key for f in symbol_facts("# head\nlxh_a\n\nmemset  # libc\n", "HOST_ABI")}
-    ok(syms == {"sym lxh_a", "sym memset"}, f"symbol list: {syms}")
-    host = 'pub const HOST_ABI_VERSION: u32 = 7;\n' \
-           'fn other(n: &[u8]) { match n { b"lx_t" => t as extern "C" fn() as usize as u64 } }\n' \
-           'fn host_abi(n: &[u8]) -> Option<u64> { Some(match n {\n' \
-           '  b"lxh_a" => lxh_a as extern "C" fn(usize) -> *mut u8 as usize as u64,\n' \
-           '  b"memset" => memset as unsafe extern "C" fn(*mut u8, i32, usize) -> *mut u8 as usize as u64,\n' \
-           '  _ => return None, }) }\n'
-    sigs = {f.key: f.value for f in lx_host_facts(host, "main.rs")}
-    ok(sigs == {"const HOST_ABI_VERSION": "u32=7", "sig lxh_a": 'extern "C" fn(usize)->*mut u8',
-                "sig memset": 'unsafe extern "C" fn(*mut u8,i32,usize)->*mut u8'},
-       f"the host_abi resolver's arms only: {sigs}")
 
     ex = flat(extract(Tree(REPO)))
     rpc = ex.get("rpc", {})
@@ -2136,10 +2130,6 @@ def self_test():
     ok(any(k.startswith("iface ") for k in ex.get("idl", {})), "the IDL interfaces")
     ok(re.fullmatch(r"u16=\d+", ex.get("ext_api", {}).get("const API_LEVEL", "")), "the real ext_api has its API_LEVEL")
     ok(re.fullmatch(r"u64=\d+", ex.get("hyp", {}).get("const hyp::ABI_VERSION", "")), "the real hyp API has its ABI_VERSION")
-    lx = ex.get("lx_host", {})
-    ok({k[4:] for k in lx if k.startswith("sym ")} == {k[4:] for k in lx if k.startswith("sig ")} != set(),
-       "every HOST_ABI symbol has its signature in lxsrv's resolver")
-    ok(re.fullmatch(r"u32=\d+", lx.get("const HOST_ABI_VERSION", "")), "the real lx host ABI has its HOST_ABI_VERSION")
 
     status = {n: "report" for n in SURFACE_NAMES}
     status["rpc"] = "frozen"
@@ -2427,6 +2417,8 @@ def self_test():
         (abi + "ipc_msg.rs", "MSG_FOR: u32 = 1 << 2;", "MSG_FOR: u32 = 1 << 1;", ["ipc_msg"], "ipc message flags: MSG_"),
         (abi + "reserved.rs", "SPAWN_F_CLOSED: u32 = 64;", "SPAWN_F_CLOSED: u32 = 32;", ["spawn_req", "abi_reserved"], "spawn flags: SPAWN_F_"),
         (abi + "reserved.rs", "BUDGET_STORAGE_BYTES: u8 = 8;", "BUDGET_STORAGE_BYTES: u8 = 7;", ["abi_types", "abi_reserved"], "budget kind: 7 is named by"),
+        (abi + "reserved.rs", "OUTCOME_DROPPED: u32 = 6;", "OUTCOME_DROPPED: u32 = 5;", ["abi_reserved"], "reply outcome: 5 is named by"),
+        (abi + "reserved.rs", "SAVE: u64 = 21;", "SAVE: u64 = 20;", ["abi_types", "abi_reserved"], "keys op: 20 is named by"),
         (abi + "ipc_msg.rs", "MSG_MINOR_REQUEST: u16 = 4;", "MSG_MINOR_REQUEST: u16 = 3;", ["ipc_msg"],
          "ipc message minors: minor 3 is named by"),
         (abi + "vdso.rs", "HWCAP_A64_AES: u64 = 1 << 1;", "HWCAP_A64_AES: u64 = 1 << 0;", ["vdso"], "hwcap aarch64: HWCAP_A64_"),

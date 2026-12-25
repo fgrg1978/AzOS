@@ -7,7 +7,7 @@
 
 use azos_drv_api::block::{BlockError, DiskId, DiskName, DiskPath, EraseStep, OwnErase};
 use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
-use azos_drv_api::block::{DeviceWait, StallClock, SECTOR_SHIFT, STALL_GAP_US, STALL_SAY_EVERY_US};
+use azos_drv_api::block::{DeviceWait, IrqWatch, StallClock, SECTOR_SHIFT, SILENT_DISK, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Recovery, Verdict};
 use azos_drvkit::Mmio;
 use azos_records::kprintln;
@@ -27,8 +27,8 @@ impl<R: MsiRoute> CpuVectors for R {
     fn isr_token(&self, vec: u16) -> u32 {
         MsiRoute::isr_token(self, vec)
     }
-    fn release_quiesced(&mut self) {
-        MsiRoute::release_quiesced(self)
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+        MsiRoute::release_quiesced(self, disarm)
     }
 }
 use azos_dma::{Direction, DmaDomain, DmaError};
@@ -98,6 +98,8 @@ pub enum NvmeError {
     NoRegisters,
     /// `CAP` says no NVM command set or no 4 KiB page support.
     Capabilities,
+    /// A doorbell the driver would ring lies past BAR 0's size.
+    RegistersOutsideBar,
     /// `CSTS.RDY` did not follow `CC.EN` in time, or `CSTS.CFS` came up.
     Timeout,
     NoMemory,
@@ -358,6 +360,7 @@ pub struct Nvme {
     /// The task asleep in [`HwQueue::wait`] (0: none). One sleeper is admitted here;
     /// the others sleep on the request layer's own wait queue.
     waiter: DeviceWait,
+    irq_watch: IrqWatch,
 }
 
 // SAFETY: the cells are written in bring-up, which is single-threaded and ends with a release store to `ready`. After it
@@ -609,7 +612,8 @@ pub fn attach<C: ConfigSpace, R: QueueRoute>(
         crate::boot_part::note_unasked();
         return Err(NvmeError::NoPlace);
     };
-    let disarm = || c.disarm();
+    // `c` was free: every vector it answers for is this route's.
+    let disarm = |_: u32| c.disarm();
     let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(&disarm);
     let r = c.bring_up(cfg, info, window, &mut lease, dma_mask, cpus).and_then(|()| {
         // Polled reads: nothing sleeps this early.
@@ -776,6 +780,7 @@ impl Nvme {
             irq_taken: AtomicU32::new(0),
             irq_slept: AtomicU32::new(0),
             waiter: DeviceWait::new(),
+            irq_watch: IrqWatch::new(),
         }
     }
 
@@ -890,6 +895,10 @@ impl Nvme {
         }
         // Of the I/O queues alone: the admin queue's depth has no such limit.
         let depth = route_math::depth_of(IO_DEPTH, cap.max_queue_entries).ok_or(NvmeError::Capabilities)?;
+        let bar_len = info.bar_len(0);
+        if !proto::regs_fit(bar_len, queues as u16, cap.dstrd) {
+            return Err(NvmeError::RegistersOutsideBar);
+        }
 
         // SAFETY: bring-up is single-threaded and runs before any user of `dev`
         // and `queues`.
@@ -1753,21 +1762,24 @@ impl HwQueue for Nvme {
         // Re-check after listing the waiter: a completion may have raised its interrupt before a wake.
         // SAFETY: bring-up wrote `dev`.
         let (queues, dma) = unsafe { ((*self.dev.get()).queues, (*self.dev.get()).dma) };
+        let answered = || {
+            (0..queues).any(|qi| {
+                let _g = self.qlock[qi].lock();
+                // SAFETY: queue `qi` is under its lock.
+                let q = unsafe { &(*self.queues.get())[qi] };
+                cqe_peek(dma, q.cq, &q.cur).is_some()
+            })
+        };
         self.waiter.park(
             tid,
-            || {
-                !self.recovery.live()
-                    || (0..queues).any(|qi| {
-                        let _g = self.qlock[qi].lock();
-                        // SAFETY: queue `qi` is under its lock.
-                        let q = unsafe { &(*self.queues.get())[qi] };
-                        cqe_peek(dma, q.cq, &q.cur).is_some()
-                    })
-            },
+            || !self.recovery.live() || answered(),
             || {
                 let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     self.irq_slept.fetch_add(1, Ordering::Relaxed);
+                    if self.irq_watch.silent(self.irq_taken.load(Ordering::Relaxed), || self.recovery.live() && answered()) {
+                        azos_records::kwarn!("[NVME] {}", SILENT_DISK);
+                    }
                 }
                 s
             },

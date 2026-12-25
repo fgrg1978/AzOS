@@ -21,6 +21,22 @@ pub fn up() -> u32 {
     NOTIFIED.up(&Served)
 }
 
+/// Every task the round of [`down`] asks: a freeze before it leaves them running.
+pub fn each_server(mut f: impl FnMut(u32)) {
+    for slot in 0..MAX_ENDPOINTS {
+        if let Some((_, _, server)) = device_at(slot) {
+            f(server);
+        }
+    }
+}
+
+/// `(name, its length, the server's TID)` of the device served at `slot`.
+fn device_at(slot: usize) -> Option<([u8; azos_ipc::endpoint::ENDPOINT_NAME_MAX], usize, u32)> {
+    endpoint_name_owner(slot)
+        .filter(|e| e.2 != UNCLAIMED)
+        .filter(|e| e.0.get(..e.1).and_then(|n| core::str::from_utf8(n).ok()).is_some_and(|n| device_named(n).is_some()))
+}
+
 struct Served;
 
 /// The badge the kernel stamps is its own: the caller of the suspend lends no right to it.
@@ -49,7 +65,7 @@ pub fn client(name: &str) -> Option<DevicePowerClient<Named<'_>>> {
 
 /// Run `f` on the client of the device served at `slot`, `None` when that endpoint is no device's or has no server.
 fn with_device<R>(slot: usize, f: impl FnOnce(&str, DevicePowerClient<Named<'_>>) -> R) -> Option<R> {
-    let (name, len, _) = endpoint_name_owner(slot).filter(|e| e.2 != UNCLAIMED)?;
+    let (name, len, _) = device_at(slot)?;
     let name = core::str::from_utf8(name.get(..len)?).ok()?;
     Some(f(name, client(name)?))
 }

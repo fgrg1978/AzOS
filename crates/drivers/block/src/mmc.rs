@@ -3,7 +3,7 @@
 // SDHCI uses 32-bit ADMA2, so descriptor tables and bounce pages must be below 4 GiB.
 // Poll until IRQ mode is installed. Deadline and slice bounds let waits recover from lost interrupts.
 
-use azos_drv_api::block::{DeviceWait, FlushError};
+use azos_drv_api::block::{DeviceWait, FlushError, IrqWatch, SILENT_DISK};
 use azos_drvkit::{Mmio, Window};
 use azos_dma::Direction;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -240,6 +240,7 @@ static EVENTS: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static IRQ_LINE: [AtomicU32; 2] = [AtomicU32::new(u32::MAX), AtomicU32::new(u32::MAX)];
 /// [`DeviceWait`] fences the waiter listing against the handler to avoid a lost wake on weakly ordered CPUs.
 static WAITER: [DeviceWait; 2] = [DeviceWait::new(), DeviceWait::new()];
+static IRQ_WATCH: [IrqWatch; 2] = [IrqWatch::new(), IrqWatch::new()];
 /// Interrupts taken / waits that slept (diagnostics, `mmc_irq_counts`).
 static IRQ_TAKEN: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
 static IRQ_SLEPT: [AtomicU32; 2] = [AtomicU32::new(0), AtomicU32::new(0)];
@@ -300,12 +301,13 @@ fn sleep_for_event<R: Mmio>(r: &R, idx: usize, deadline: u64) -> bool {
     }
     // List and fence before rechecking events to avoid a lost wake.
     let mut slept = false;
+    let answered = || {
+        harvest(r, idx);
+        EVENTS[idx].load(Ordering::Acquire) != 0
+    };
     WAITER[idx].park(
         tid,
-        || {
-            harvest(r, idx);
-            EVENTS[idx].load(Ordering::Acquire) != 0
-        },
+        answered,
         || {
             let slice = azos_limits::VIRTIO_BLK_IRQ_SLICE_US as u64
                 * azos_time::TIMER_FREQ / 1_000_000;
@@ -313,6 +315,9 @@ fn sleep_for_event<R: Mmio>(r: &R, idx: usize, deadline: u64) -> bool {
             slept = (h.block_until)(until);
             if slept {
                 IRQ_SLEPT[idx].fetch_add(1, Ordering::Relaxed);
+                if IRQ_WATCH[idx].silent(IRQ_TAKEN[idx].load(Ordering::Relaxed), answered) {
+                    azos_records::kwarn!("[MMC] slot {}: {}", idx, SILENT_DISK);
+                }
             }
             slept
         },

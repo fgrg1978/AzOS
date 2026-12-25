@@ -601,12 +601,16 @@ case "$VSBENCH_LOG_LEVEL" in
     *) die "VSBENCH_LOG_LEVEL=$VSBENCH_LOG_LEVEL: want err, warn, info or debug" ;;
 esac
 AZ_LEVEL="CONFIG_LOG_LEVEL_$(printf '%s' "$VSBENCH_LOG_LEVEL" | tr '[:lower:]' '[:upper:]')=y"
+# A `canary=` on the command line of the TCP boot does nothing in a kernel without the runtime canaries, and at this log level they are off.
+AZ_CANARY=""
+case "${VSBENCH_TCP_AZOS_APPEND:-}" in *canary=*) AZ_CANARY="CONFIG_CANARY_RUNTIME=y" ;; esac
 AZ_CONFIG="$BENCH_TARGET/azos.config"
 mkdir -p "$BENCH_TARGET"
 { grep -v 'LOG_LEVEL' "${KCONFIG_CONFIG:-$REPO_ROOT/config/defconfigs/robot-sbc-riscv64-dev+qemu+native+gui.config}" \
-    && echo "$AZ_LEVEL"; } >"$AZ_CONFIG.new" \
+    && echo "$AZ_LEVEL" && echo "$AZ_CANARY"; } >"$AZ_CONFIG.new" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$AZ_CONFIG.new" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q "^$AZ_LEVEL\$" "$AZ_CONFIG.new" \
+    && { [ -z "$AZ_CANARY" ] || grep -q "^$AZ_CANARY\$" "$AZ_CONFIG.new"; } \
     || die "could not derive the AzOS kernel configuration ($AZ_CONFIG.new)"
 # Replaced only when it changed: `azos_limits` rebuilds on the file's mtime.
 if cmp -s "$AZ_CONFIG.new" "$AZ_CONFIG"; then rm -f "$AZ_CONFIG.new"; else mv "$AZ_CONFIG.new" "$AZ_CONFIG"; fi

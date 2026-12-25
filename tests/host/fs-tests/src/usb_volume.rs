@@ -85,19 +85,75 @@ impl usbvol::Disk for Stick {
 
 /// One FAT32 partition (type 0x0C) at LBA 2048.
 fn stick_image() -> Vec<u8> {
-    const BASE: usize = 2048;
     let g = Geom::default();
     let mut vol = build(&g);
     set_fat(&mut vol, &g, 2, 0x0FFF_FFFF);
+    partitioned(&vol, (vol.len() / SECTOR) as u32)
+}
+
+/// `vol` in a partition of `sectors` sectors.
+fn partitioned(vol: &[u8], sectors: u32) -> Vec<u8> {
+    const BASE: usize = 2048;
     let mut m = vec![0u8; BASE * SECTOR];
     let o = 446;
     m[o + 4] = 0x0C;
     m[o + 8..o + 12].copy_from_slice(&(BASE as u32).to_le_bytes());
-    m[o + 12..o + 16].copy_from_slice(&((vol.len() / SECTOR) as u32).to_le_bytes());
+    m[o + 12..o + 16].copy_from_slice(&sectors.to_le_bytes());
     m[510] = 0x55;
     m[511] = 0xAA;
-    m.extend_from_slice(&vol);
+    m.extend_from_slice(vol);
     m
+}
+
+/// A disk larger than the bytes the test wrote: the rest reads as zeros, and writes there are dropped.
+struct Vast {
+    head: Vec<u8>,
+    sectors: u64,
+}
+
+impl usbvol::Disk for Vast {
+    fn sectors(&self) -> u64 {
+        self.sectors
+    }
+    fn block_shift(&self) -> u8 {
+        SECTOR.trailing_zeros() as u8
+    }
+    fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        let (o, n) = (sector as usize * SECTOR, count as usize * SECTOR);
+        let held = self.head.get(o..).unwrap_or(&[]);
+        let k = held.len().min(n);
+        buf[..k].copy_from_slice(&held[..k]);
+        buf[k..n].fill(0);
+        Ok(())
+    }
+    fn write(&self, _sector: u64, _count: u32, _buf: &[u8], _preflush: bool) -> Result<(), ()> {
+        Ok(())
+    }
+    fn flush(&self) -> Result<(), FlushError> {
+        Ok(())
+    }
+}
+
+/// A FAT32 entry holds 28 bits, and 0FFFFFF7h up are marks: a table with room for more clusters still cannot name them.
+/// **Mutant** `fat-cluster-numbers-run-out`.
+#[test]
+fn unnumbered_clusters_are_refused() {
+    const FAT_SECTORS: u32 = 0x20_0001;
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let g = Geom { num_fats: 1, ..Geom::default() };
+    for (clusters, mounts) in [(0x0FFF_FFF5u32, true), (0x0FFF_FFF6, false)] {
+        let total = g.rsvd as u32 + FAT_SECTORS + clusters;
+        let mut vol = build(&g);
+        set_fat(&mut vol, &g, 2, 0x0FFF_FFFF);
+        vol[OFF_TOT_SEC32..OFF_TOT_SEC32 + 4].copy_from_slice(&total.to_le_bytes());
+        vol[OFF_FAT_SZ32..OFF_FAT_SZ32 + 4].copy_from_slice(&FAT_SECTORS.to_le_bytes());
+        let disk = Box::leak(Box::new(Vast { head: partitioned(&vol, total), sectors: 2048 + total as u64 }));
+        let r = usbvol::mount(disk, AT);
+        assert_eq!(r.is_ok(), mounts, "{clusters:#x} clusters: {:?}", r.err());
+        no_stick();
+    }
 }
 
 /// The FAT[1] "shut down cleanly" bit of the stick's volume (first FAT copy).

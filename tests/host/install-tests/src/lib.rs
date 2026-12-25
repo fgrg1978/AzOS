@@ -3,10 +3,10 @@
 //! The installer over a machine in memory: `userspace/lib/install`. What it writes is read by the kernel's own partition parser.
 #![cfg(test)]
 
-use azos_devif::block::{BlankDisk, ASKED_ERASED, ASKED_OPEN, ASKED_REFUSED, BLANK_AT_MMIO, BLANK_ID_SERIAL, BLANK_ID_WWN};
+use azos_devif::block::{BlankDisk, ASKED_ERASED, ASKED_NOT_DONE, ASKED_OPEN, ASKED_REFUSED, BLANK_ID_SERIAL, BLANK_ID_WWN};
 use azos_devif::outcome;
 use azos_drv_api::partition::{parse, verify_backup, Guid, Scheme, Table, SECTOR};
-use azos_install::{install, name_of, Layout, Machine, Source, Step, Stop, CHUNK, RECORDS_SECTORS};
+use azos_install::{install, Layout, Machine, Said, Source, Step, Stop, CHUNK, RECORDS_SECTORS};
 
 const IMAGE: u64 = 300;
 const SWAP: u64 = 2048;
@@ -33,6 +33,8 @@ struct Fake {
     /// Questions put to the person: was it about an erase?
     asked: Vec<bool>,
     says_yes: bool,
+    /// Another disk is there by the time of the answer to this question, the first being 1.
+    swapped_at: usize,
     answer: u32,
     /// Writes that land before the disk takes no more.
     writes: usize,
@@ -62,6 +64,7 @@ impl Fake {
             rule: Rule::Separate,
             asked: Vec::new(),
             says_yes: true,
+            swapped_at: 0,
             answer: 0,
             writes: usize::MAX,
             done: 0,
@@ -135,6 +138,7 @@ impl Machine for Fake {
         self.asked.push(erase);
         self.answer = match (self.says_yes, erase) {
             (false, _) => ASKED_REFUSED,
+            _ if self.asked.len() == self.swapped_at => ASKED_NOT_DONE,
             (true, true) => ASKED_ERASED,
             (true, false) => ASKED_OPEN,
         };
@@ -267,6 +271,15 @@ fn a_no_writes_nothing() {
     }
 }
 
+/// The person said yes, and the kernel found another disk there: they are not told that they said no.
+#[test]
+fn swapped_disk_is_said() {
+    for (used, swapped_at) in [(false, 1), (true, 1), (true, 2)] {
+        let mut m = Fake { used, swapped_at, ..Fake::new(9) };
+        assert_eq!((m.run(), m.asked.len(), m.done), (Err(Stop::Changed), swapped_at, 0));
+    }
+}
+
 /// The program follows whatever the kernel does with a used disk: it has no rule of its own.
 #[test]
 fn each_used_rule_is_followed() {
@@ -292,14 +305,22 @@ fn a_twin_gets_new_names() {
     assert_eq!((m.run(), m.table().scheme, table(&m.durable, 9).scheme), (Err(Stop::Twin), Scheme::None, Scheme::None));
 }
 
-/// The list names a disk as the trusted screen does.
+/// The list has the kernel's own words for a disk: the digits of its name and what it says it is. Two with one serial number differ.
+/// Mutant `install-list-without-tag`.
 #[test]
 fn list_says_the_kernels_name() {
-    let padded = |text: &[u8]| -> [u8; 20] { core::array::from_fn(|i| text.get(i).copied().unwrap_or(0)) };
-    let sata = BlankDisk { at: 0x118 | 3 << 32, id: padded(b"WD-1234"), id_kind: BLANK_ID_SERIAL, id_len: 7, ..BlankDisk::default() };
-    let virtio = BlankDisk { at: BLANK_AT_MMIO | 0x1000_8000, id: padded(&[0xAB; 8]), id_kind: BLANK_ID_WWN, id_len: 8, ..BlankDisk::default() };
-    let said = |d: &BlankDisk| name_of(d).map(|n| format!("{}, {}", n.path, n.id));
-    assert_eq!(said(&sata).as_deref(), Some("pci 01:03.0 port 2, serial WD-1234"));
-    assert_eq!(said(&virtio).as_deref(), Some("mmio 0x10008000, wwn abababababababab"));
-    assert_eq!(said(&BlankDisk { at: 1 << 62, ..sata }), None, "a kind of place it does not know");
+    use azos_drv_api::block::{DiskId, DiskName, DiskPath, IdKind};
+    let sent = |name: DiskName| {
+        let id_kind = if name.id.kind() == IdKind::Serial { BLANK_ID_SERIAL } else { BLANK_ID_WWN };
+        BlankDisk { name: name.digest(), id: *name.id.padded(), id_kind, id_len: name.id.as_bytes().len() as u8, ..BlankDisk::default() }
+    };
+    let serial = DiskId::serial(b"WD-1234             ").unwrap();
+    let port = |port| DiskName { path: DiskPath::Pci { function: 0x118, port: Some(port) }, id: serial };
+    let virtio = DiskName { path: DiskPath::Mmio(0x1000_8000), id: DiskId::wwn(&[0xAB; 8]).unwrap() };
+    let said = |name: DiskName| Said(&sent(name)).to_string();
+    for (name, id) in [(port(2), "serial WD-1234"), (virtio, "wwn abababababababab")] {
+        assert_eq!(said(name), format!("disk {}, {id}", name.tag()));
+    }
+    assert_ne!(said(port(2)), said(port(3)));
+    assert_eq!(Said(&BlankDisk { name: 0x1_0000_0002, ..BlankDisk::default() }).to_string(), "disk 00000003", "one that says nothing of itself");
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
+use crate::cow::page_decref_kept;
 
 /// One pass. A wider range is cut in passes, so the stack stays this size.
 const MAX_PIECES: usize = 8;
@@ -57,7 +58,7 @@ fn pass_end(r: SpaceRef, s: usize, e: usize) -> usize {
 /// After the leaves that may name it are gone on every hart.
 fn free_scratch(root: usize, backing: Backing) {
     if let Backing::Obj { scratch: page @ 1.., .. } = backing {
-        anon_obj::free_chunk(root, page);
+        anon_obj::free_page(root, page);
     }
 }
 
@@ -86,6 +87,8 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
     }
     // The cut breaks every reservation it touches: the fault path needs the block whole.
     break_range(root, s, e);
+    // SAFETY: every cut of a space that runs is made under its group's `mm_lock`; the others are of a space no task runs.
+    let held = unsafe { MmHeld::assume() };
     // Outside the lock, and a piece is up to 64 MiB, so interrupts stay on. `paid` is reserved pages the task paid for; committed ones are the sweep's.
     let mut paid = 0usize;
     let mut committed = 0usize;
@@ -96,12 +99,8 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
             Backing::Anon { obj } => {
                 // The pages of the pool in the piece are gone with it.
                 zpool_discard(r.key(), a, b);
-                // SAFETY: destroyed below, or still named by a mapping only this caller's `mm_lock` lets anybody cut, or of a space no task runs. No mapping names these pages, so nothing else reaches their slots.
-                let held;
-                let o = unsafe {
-                    held = MmHeld::assume();
-                    anon_obj::get(&held, obj)
-                };
+                // SAFETY: destroyed below, or still named by a mapping that `held` keeps from being cut. No mapping names these pages, so nothing else reaches their slots.
+                let o = unsafe { anon_obj::get(&held, obj) };
                 let (mut here, mut out) = (0usize, 0usize);
                 let lifted = committed;
                 o.for_each(off, off + n, |_, slot| match slot::decode(slot.swap(slot::EMPTY, Ordering::AcqRel)) {
@@ -153,7 +152,7 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
         }
     }
     // Slot chunks no remaining mapping covers, unhooked under the lock and freed after it.
-    let mut chunks = [0usize; CHUNKS_FREED];
+    let mut chunks: [Option<crate::pmm::WordPage>; CHUNKS_FREED] = [const { None }; CHUNKS_FREED];
     let mut nc = 0;
     if let Some(mut sp) = r.lock().filter(|sp| sp.recorded) {
         sp.committed = sp.committed.saturating_sub(committed);
@@ -168,8 +167,8 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
                     let (lo, hi) = (c * span, (c + 1) * span);
                     let covered = sp.set.as_slice().iter().any(|m| m.anon_obj() == Some(obj) && m.start < hi && lo < m.end);
                     if !covered {
-                        if let Some(p) = sp.anon_at(at).and_then(|(_, o)| o.take_chunk(c)) {
-                            chunks[nc] = p;
+                        if let Some(chunk) = anon_obj::take_chunk(&held, &mut sp, at, c) {
+                            chunks[nc] = Some(chunk);
                             nc += 1;
                         }
                     }
@@ -181,8 +180,8 @@ fn release_pass(r: SpaceRef, s: usize, e: usize, tid: u32, spans: &mut [vmm::Wri
             sp.close_unused();
         }
     }
-    for &p in &chunks[..nc] {
-        anon_obj::free_chunk(root, p);
+    for chunk in chunks[..nc].iter_mut().filter_map(Option::take) {
+        anon_obj::free_chunk(root, chunk);
     }
     for o in dead.into_iter().flatten() {
         o.destroy(root);
@@ -229,7 +228,7 @@ pub(crate) fn cow_swap(root: usize, va: usize, leaf: *const u64, old: u64, new: 
     let seq = MARKER_SEQ.load(Ordering::Acquire);
     before_install();
     let guard = crate::aspace::with_root(root).and_then(|r| r.lock());
-    if guard.as_ref().is_some_and(|sp| sp.recorded && sp.forking != 0) && !cfg!(feature = "cow-break-during-fork-canary") {
+    if guard.as_ref().is_some_and(|sp| sp.forking != 0) && !cfg!(feature = "cow-break-during-fork-canary") {
         drop(guard);
         held_hook();
         return Swap::Held(seq);
@@ -249,6 +248,67 @@ pub(crate) fn cow_swap(root: usize, va: usize, leaf: *const u64, old: u64, new: 
     }
     Swap::Swapped
 }
+
+/// Write the `len` bytes at `va` in place again: `leaf` goes from `old`, copy-on-write, to `new`, if this space alone holds the
+/// frames (`sole`). `false`: a fork held the space and is over, so look again. `true`: done, or the entry or the count is not
+/// what the break saw, and the store faults again.
+///
+/// Only a fork of this space can count a frame it holds alone. The clone counts the pages of anonymous mappings under this lock:
+/// either `sole` sees the count, or the clone finds the leaf writable, takes write away and shoots it down. The walk counts all
+/// other pages without the lock, so for those the fork's hold is waited out.
+///
+/// Canary `cow-reuse-unlocked-canary`: the lock is not taken, and a store can land in a frame a child has.
+pub(crate) fn cow_reuse<'a>(
+    root: usize,
+    va: usize,
+    len: usize,
+    (old, new): (u64, u64),
+    leaf: impl FnOnce() -> Option<&'a AtomicU64>,
+    sole: impl FnOnce() -> bool,
+) -> bool {
+    let seq = MARKER_SEQ.load(Ordering::Acquire);
+    let space = crate::aspace::with_root(root).filter(|_| !cfg!(feature = "cow-reuse-unlocked-canary"));
+    let guard = space.and_then(|r| r.lock());
+    if guard.as_ref().is_some_and(|sp| sp.forking != 0 && sp.anon_at(va).is_none()) {
+        drop(guard);
+        held_hook();
+        wait_fork_end(seq);
+        return false;
+    }
+    if !sole() {
+        return true;
+    }
+    reuse_hook(false);
+    let written = leaf().is_some_and(|l| crate::pt::pt_cas(l, old, new).is_ok());
+    reuse_hook(true);
+    drop(guard);
+    if written {
+        // Drop the stale read-only translation, or the next store faults again.
+        vmm::user_shootdown(root, va, len);
+    }
+    true
+}
+
+/// Host suites only: run in a break in place, with `false` once it has decided and `true` once it has written the entry.
+#[cfg(not(target_os = "none"))]
+static REUSE_HOOK: SpinLock<Option<fn(bool)>> = SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_reuse_hook(hook: Option<fn(bool)>) {
+    *REUSE_HOOK.lock() = hook;
+}
+
+#[cfg(not(target_os = "none"))]
+fn reuse_hook(written: bool) {
+    let h = *REUSE_HOOK.lock();
+    if let Some(h) = h {
+        h(written);
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn reuse_hook(_: bool) {}
 
 /// Sleep until the fork that held the space at marker counter `seq` has ended.
 pub(crate) fn wait_fork_end(seq: u32) {
@@ -554,12 +614,8 @@ fn clone_slots(
                 drop_stale_shares(child.key(), at, &words[..n]);
             }
             if let Err((k, e)) = r {
-                // The references of the batch's pages not given to the child.
-                for &w in &words[k..n] {
-                    if let Some(f) = slot::frame_of(w) {
-                        let _ = crate::cow::page_decref(f);
-                    }
-                }
+                // The pages of the batch not given to the child.
+                give_back(&words[k..n]);
                 return Err(e);
             }
             at += n * PAGE_SIZE;
@@ -583,21 +639,16 @@ fn clone_block(
     let (proot, croot) = (parent.root(), child.root());
     let Some(pa) = vmm::user_block(proot, va) else { return Ok(false) };
     let first = m.page_index(va);
-    let give_back = |n: usize| {
-        for i in 0..n {
-            let _ = crate::cow::page_decref(pa + i * PAGE_SIZE);
-        }
-    };
+    // As [`give_back`]: the first `n` frames of the block.
+    let give_block_back = |n: usize| (0..n).for_each(|i| page_decref_kept(pa + i * PAGE_SIZE));
     let mut words = [slot::EMPTY; CLONE_BATCH];
     let mut taken = 0;
     while taken < crate::resv::BLOCK_PAGES {
         let n = CLONE_BATCH.min(crate::resv::BLOCK_PAGES - taken);
-        let any = read_batch(parent, po, first + taken, &mut words[..n]).inspect_err(|_| give_back(taken))?;
+        let any = read_batch(parent, po, first + taken, &mut words[..n]).inspect_err(|_| give_block_back(taken))?;
         if !any || words[..n].iter().enumerate().any(|(k, &w)| slot::frame_of(w) != Some(pa + (taken + k) * PAGE_SIZE)) {
-            for f in words[..n].iter().filter_map(|&w| slot::frame_of(w)).filter(|_| any) {
-                let _ = crate::cow::page_decref(f);
-            }
-            give_back(taken);
+            give_back(&words[..n]);
+            give_block_back(taken);
             return Ok(false);
         }
         taken += n;
@@ -607,7 +658,7 @@ fn clone_block(
     c.downgraded = true;
     let shared = slots.and_then(|()| vmm::share_user_block(proot, croot, va, pa, m.write).map_err(|_| MapError::Full));
     if shared != Ok(true) {
-        give_back(taken);
+        give_block_back(taken);
         return shared;
     }
     for i in 0..taken {
@@ -647,11 +698,7 @@ fn read_batch(parent: SpaceRef, po: &anon_obj::AnonObj, first: usize, out: &mut 
         };
         if let Some(f) = slot::frame_of(w) {
             if crate::cow::page_addref(f).is_err() {
-                for &t in &out[..k] {
-                    if let Some(g) = slot::frame_of(t) {
-                        let _ = crate::cow::page_decref(g);
-                    }
-                }
+                give_back(&out[..k]);
                 return Err(MapError::Invalid);
             }
         }
@@ -659,6 +706,12 @@ fn read_batch(parent: SpaceRef, po: &anon_obj::AnonObj, first: usize, out: &mut 
         any |= w;
     }
     Ok(any != slot::EMPTY)
+}
+
+/// The references [`read_batch`] took on the frames of `words`. The parent's slot holds each frame until the clone ends: an unmap waits
+/// for `mm_lock`, and a break, reclaim and compaction for the fork's hold.
+fn give_back(words: &[u64]) {
+    words.iter().filter_map(|&w| slot::frame_of(w)).for_each(page_decref_kept);
 }
 
 /// Parent slot words into the child. `Err((k, _))`: pages `k..` were not given, and their references are the caller's.
@@ -818,12 +871,24 @@ pub(super) fn before_install() {}
 
 /// Host suites only: run once a fault's leaf is published, before its flush.
 #[cfg(not(target_os = "none"))]
-pub(super) static PUBLISHED_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
+static PUBLISHED_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
 
 #[cfg(not(target_os = "none"))]
 pub fn shim_set_published_hook(hook: Option<fn()>) {
     *PUBLISHED_HOOK.lock() = hook;
 }
+
+#[cfg(not(target_os = "none"))]
+pub(super) fn leaf_published() {
+    let hook = *PUBLISHED_HOOK.lock();
+    if let Some(h) = hook {
+        h();
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+pub(super) fn leaf_published() {}
 
 /// Ranges the fork walk leaves alone, in address order. Anonymous and inherited physical ranges are [`fork_clone`]'s (`true` builds the child's leaf table). Shared frames stay with their owner.
 #[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]

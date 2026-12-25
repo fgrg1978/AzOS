@@ -6,6 +6,7 @@ use crate::cap_seed::{seed_one_cap_outcome, SeedOutcome};
 use crate::cap_store;
 use azos_abi::cap::CapKind;
 use azos_drv_block::partition::{self, Partition, Scheme, Table, MAX_PARTS};
+use azos_drv_block::registry::{Disk, Life};
 use azos_topology::{parse_caps, Topology};
 
 use super::cap_seed_bridge_tests::fresh_tid;
@@ -42,7 +43,7 @@ fn install_right_has_own_word() {
 #[test]
 fn boot_partition_found_by_guid() {
     use azos_drv_block::partition::MBR_SWAP;
-    use azos_drv_block::registry::{self, claim_swap, Disk, Unclaimed};
+    use azos_drv_block::registry::{self, claim_swap, Unclaimed};
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     partition::reset_for_tests();
@@ -64,20 +65,24 @@ fn boot_partition_found_by_guid() {
     assert_eq!(registry::find(&bytes(swap)), None);
     assert_eq!(grant(swap), SeedOutcome::Refused, "swap");
 
-    registry::publish(Disk::Data(0), &disk_of(&[GUID]));
+    registry::publish(data(0), &disk_of(&[GUID]));
     assert_eq!(registry::find(&bytes(GUID)), Some((Disk::Boot, 2048, 100)), "a copy beside the boot disk takes no name from it");
 
     // On a data disk, and with a copy of the disk beside it.
     let other = "00000003-0000-0000-0000-000000000004";
-    let mut data = disk_of(&[other]);
-    data.parts[0].mbr_type = MBR_SWAP;
-    registry::publish(Disk::Data(1), &data);
-    registry::publish(Disk::Data(2), &data);
+    let mut swaps = disk_of(&[other]);
+    swaps.parts[0].mbr_type = MBR_SWAP;
+    registry::publish(data(1), &swaps);
+    registry::publish(data(2), &swaps);
     assert_eq!(claim_swap(&bytes(other)), Err(Unclaimed::Absent), "on two disks");
-    registry::withdraw(Disk::Data(2));
-    assert_eq!(claim_swap(&bytes(other)), Ok((Disk::Data(1), 2048, 100)));
+    registry::withdraw(data(2));
+    assert_eq!(claim_swap(&bytes(other)), Ok((data(1), 2048, 100)));
     registry::reset_for_tests();
     partition::reset_for_tests();
+}
+
+fn data(n: u8) -> Disk {
+    Disk::Data(Life { n, life: 1 })
 }
 
 /// A data disk with the partitions `guids`, 100 sectors each.
@@ -98,7 +103,7 @@ fn disk_of(guids: &[&str]) -> Table {
 /// permission test (the `exec` line reads `Minted`).
 #[test]
 fn a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out() {
-    use azos_drv_block::registry::{self, Disk, Miss};
+    use azos_drv_block::registry::{self, Miss};
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     partition::reset_for_tests();
@@ -114,10 +119,10 @@ fn a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out() {
     let tid = fresh_tid();
     assert_eq!(mint(tid), SeedOutcome::Refused, "the disk is not there");
     let other = "00000001-0000-0000-0000-000000000002";
-    assert_eq!(registry::publish(Disk::Data(1), &disk_of(&[other, GUID])), 2);
+    assert_eq!(registry::publish(data(1), &disk_of(&[other, GUID])), 2);
     assert!(matches!(mint(tid), SeedOutcome::Minted(_)));
     assert!(holds(tid, badge, CapPerms::RW));
-    assert_eq!(registry::resolve(badge, 5, 2), Ok((Disk::Data(1), 2148 + 5)));
+    assert_eq!(registry::resolve(badge, 5, 2), Ok((data(1), 2148 + 5)));
     assert_eq!(registry::resolve(badge, 99, 2), Err(Miss::Range));
     assert_eq!(seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::EXEC, &target), SeedOutcome::Refused, "exec");
     assert_eq!(seed_one_cap_outcome(tid, CapKind::Endpoint, CapPerms::NONE, &target), SeedOutcome::Refused, "no rights");
@@ -127,17 +132,17 @@ fn a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out() {
     }
 
     // A second disk with the same GUID: nobody else gets either, and who had the first keeps it.
-    registry::publish(Disk::Data(0), &disk_of(&[GUID]));
+    registry::publish(data(0), &disk_of(&[GUID]));
     let late = fresh_tid();
     assert_eq!(mint(late), SeedOutcome::Refused, "two partitions have the GUID");
-    assert_eq!(registry::resolve(badge, 5, 2), Ok((Disk::Data(1), 2148 + 5)));
-    registry::withdraw(Disk::Data(0));
+    assert_eq!(registry::resolve(badge, 5, 2), Ok((data(1), 2148 + 5)));
+    registry::withdraw(data(0));
     assert!(holds(tid, badge, CapPerms::RW), "taking a copy out does not close the partition it copied");
 
     // The disk itself goes and comes back.
-    registry::withdraw(Disk::Data(1));
+    registry::withdraw(data(1));
     assert_eq!(registry::resolve(badge, 0, 1), Err(Miss::Gone));
-    registry::publish(Disk::Data(1), &disk_of(&[other, GUID]));
+    registry::publish(data(1), &disk_of(&[other, GUID]));
     assert!(!holds(tid, badge, CapPerms::READ), "an old capability came back with the disk");
     assert!(matches!(mint(late), SeedOutcome::Minted(_)), "a new grant");
     assert!(holds(late, badge, CapPerms::RW));
@@ -148,7 +153,7 @@ fn a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out() {
 /// first, for a volume row and for a capability alike. Two copies beside a boot disk without the name are nobody's.
 #[test]
 fn boot_disk_wins_over_its_copy() {
-    use azos_drv_block::registry::{self, Disk};
+    use azos_drv_block::registry;
     let _g = crate::harness::serial();
     let guid = |g: &str| azos_devif::block::guid_from_text(g.as_bytes()).unwrap();
     let other = "00000005-0000-0000-0000-000000000006";
@@ -162,16 +167,16 @@ fn boot_disk_wins_over_its_copy() {
         if boot_first {
             registry::publish(Disk::Boot, &boot);
         }
-        registry::publish(Disk::Data(0), &copy);
+        registry::publish(data(0), &copy);
         if !boot_first {
-            assert_eq!(registry::find(&guid(GUID)), Some((Disk::Data(0), 2148, 100)), "alone, it is the one");
+            assert_eq!(registry::find(&guid(GUID)), Some((data(0), 2148, 100)), "alone, it is the one");
             registry::publish(Disk::Boot, &boot);
         }
         assert_eq!(registry::find(&guid(GUID)), Some((Disk::Boot, 2048, 100)), "boot first: {boot_first}");
         assert!(registry::grantable(&guid(GUID)));
         assert_eq!(registry::resolve(badge, 5, 2), Ok((Disk::Boot, 2048 + 5)), "a capability reaches the same one");
-        assert_eq!(registry::find(&guid(other)), Some((Disk::Data(0), 2048, 100)), "what only the copy has is still its own");
-        registry::publish(Disk::Data(1), &disk_of(&[other]));
+        assert_eq!(registry::find(&guid(other)), Some((data(0), 2048, 100)), "what only the copy has is still its own");
+        registry::publish(data(1), &disk_of(&[other]));
         assert_eq!(registry::find(&guid(other)), None, "two, and none on the boot disk");
     }
     // One table that says it twice names neither.

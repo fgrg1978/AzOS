@@ -316,7 +316,9 @@ fn serve(function: u32, place: u32, pci: &impl Pci2) {
         azos_sched::scheduler::irq_time::note(owner);
     }
     let queued = held.is_some_and(|(port, epoch, irq, cpu, owner)| {
-        queue(port, epoch, irq, cpu, owner) == crate::port::PortPost::Queued
+        let posted = queue(port, epoch, irq, cpu, owner);
+        azos_sched::scheduler::freezer::irq_delivered(owner);
+        posted == crate::port::PortPost::Queued
     });
     if !queued {
         STATE.lock_irqsave().med.undeliver(function, place, pci);
@@ -566,6 +568,25 @@ mod tests {
         assert!(!pending(ra), "the other sharer was woken");
         assert!(pending(rb));
         assert!(silent(F_B) && !silent(F_A), "the raiser is silent until it answers");
+    }
+
+    /// A delivery on a shared line is told to the freezer with its owner, as one on a line of its own is: a suspend that waits for
+    /// that task ends.
+    ///
+    /// Mutant `shared-line-lets-freeze`.
+    #[test]
+    fn delivery_reaches_the_freezer() {
+        use azos_sched::scheduler::freezer;
+        let Some(_g) = setup() else { return };
+        let (ra, rb) = (port::port_create_ref(A as usize).unwrap(), port::port_create_ref(B as usize).unwrap());
+        bind(0, A, ra).unwrap();
+        bind(1, B, rb).unwrap();
+        freezer::irq_delivered(0);
+        dispatch(LINE);
+        assert_eq!(freezer::last_delivered(), 0, "nobody raised it");
+        raise(F_B);
+        dispatch(LINE);
+        assert_eq!(freezer::last_delivered(), B);
     }
 
     /// An answer opens the function again; an answer with nothing delivered costs the sharer its place and its binding.

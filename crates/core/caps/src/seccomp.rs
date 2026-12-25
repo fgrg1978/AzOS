@@ -499,7 +499,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_REPLY,
         ],
         audit: true,
-        ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_CREATE_ENDPOINT, PORT_POLL, DOMAIN_UPTIME, NODE_OPENAT, NODE_MKDIRAT, NODE_READ, NODE_WRITE, NODE_MMAP, DEVICE_MMIO_MAP, PORT_BIND, DEVICE_IRQ_ACK],
+        ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_CREATE_ENDPOINT, PORT_POLL, DOMAIN_UPTIME, NODE_OPENAT, NODE_MKDIRAT, NODE_UNLINKAT, NODE_RENAMEAT, NODE_READ, NODE_WRITE, NODE_MMAP, DEVICE_MMIO_MAP, PORT_BIND, DEVICE_IRQ_ACK],
         ifaces: &[
             azos_devif::key::GPIO, azos_devif::key::I2C, azos_devif::key::PWM,
             azos_devif::key::MOTOR, azos_devif::key::SENSOR,
@@ -580,6 +580,23 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         // The `time` warrant of the scheduling checks.
         ifaces: &[azos_devif::key::TIME],
     },
+    // The children of `NTEST.ELF`'s file and stream checks, and the autorun program of the power-cut rows. Two images, so that
+    // the calls and the grants of the volume and the network reach no other check.
+    ImageProfile {
+        image: "NTFILES.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD, SYS_CAP_INFO, SYS_CAP_CLOSE,
+            SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_MO_MAP, SYS_MO_UNMAP,
+        ],
+        audit: false,
+        ops: inv_ops![
+            LOG_CONSOLE_WRITE, DOMAIN_UPTIME, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_STAT, NODE_STATAT, NODE_STATFS, NODE_FSYNC,
+            NODE_UNLINKAT, NODE_RENAMEAT, NET_GETIP, NET_CONNECT, NET_LISTEN, NET_ACCEPT, NET_SEND, NET_RECV,
+        ],
+        ifaces: NO_IFACES,
+    },
+    // `SYS_FOREIGN_FORK` is issued as raw asm (`spawn`, the register canary),
+    // not through libsys, after the foreign entry that allows it is registered.
     // The mailbox and phase C are typed now: the untyped
     // IPC/shm/port/io_ring/channel calls were retired with the move to generation-stamped handles.
     ImageProfile {
@@ -682,7 +699,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // complete refused.
             SYS_RING_SETUP, SYS_RING_ENTER, SYS_CAP_CLOSE,
             SYS_SLEEP_UNTIL, SYS_PORT_WAIT,
-            // The shell lanes: `spawn+wait` (TOOLBOX.ELF as `true`,
+            // The shell lanes: `spawn+wait` (TOOLBOX.ELF as `--exit`,
             // reaped with `DOMAIN_WAIT`), `pipe-rw` and `pipe+close`.
             SYS_SPAWN_EX,
             // The thread lanes (`thread create+join`, `futex wake+wait rt`).
@@ -1274,7 +1291,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     },
     // The ported editor (Kconfig USERSPACE_KIBI: kibi, `third_party/ports`). A
     // std program that reads and writes the file it edits beneath the trees its
-    // row grants (the whole file layer, mutators included: it saves), and reads
+    // row grants (it saves in place: no entry is removed or renamed), and reads
     // its keys and sets raw mode through the terminal its shell lent the job
     // (`SYS_IPC_CALL` on the badged capability it was handed as fd 0,
     // `azos_stdrt::terminal`). No spawn, no network, no device.
@@ -1286,7 +1303,86 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_MKDIRAT, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    // The commands built from uutils (`third_party/ports/uutils`): what `std` reaches whatever a program does, and the pipe
+    // ends of a stage. Only the images that hold `cat` may open a file; none may change one.
+    ImageProfile {
+        image: "CAT.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "TRUE.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "FALSE.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "PWD.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "BASENAME.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "DIRNAME.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ifaces: &[azos_devif::key::ENTROPY],
+    },
+    ImageProfile {
+        image: "UUTILS.ELF",
+        syscalls: sys_nrs![
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL,
+            SYS_MO_MAP, SYS_MO_UNMAP, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+        ],
+        audit: false,
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: &[azos_devif::key::ENTROPY],
     },
     // The installer (Kconfig USERSPACE_INSTALL): it asks the kernel for a disk
@@ -1558,12 +1654,12 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         ifaces: LINK_IFACES,
     },
-    // The SSH server (Kconfig SSHD). One thread. It listens and accepts
+    // The SSH server (Kconfig SSHD). A std program (the SDK) of one thread. It listens and accepts
     // (`NET_LISTEN`, `NET_ACCEPT`) and moves the connection's bytes with
     // `NET_SEND` and `NET_RECV`; reads and writes its files beneath its tree (`NODE_OPENAT`,
-    // `NODE_READ`, `NODE_WRITE`: the sealed host key, the log of its
-    // decisions) and the console (`LOG_CONSOLE_WRITE`), and maps the logins of
-    // the signed topology (its view region: `MEMOBJ_ACQUIRE`). A command is
+    // `NODE_READ`, `NODE_WRITE`: the log of its decisions) and the console
+    // (`LOG_CONSOLE_WRITE`), and maps the logins of the signed topology (its
+    // view region: `MEMOBJ_ACQUIRE`). A command is
     // `SYS_SPAWN_EX` with the ends of two pipes in the move list (a pipe is a
     // byte ring in a shared region: `SYS_MO_CREATE`, `SYS_MO_MAP`,
     // `SYS_MO_UNMAP`, its ends given up with `MEMOBJ_END_DROP`, the doorbell
@@ -1578,8 +1674,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // is the loop's pause, `SYS_YIELD` the wait of the lock over the logins view. One port, made at start (`DOMAIN_CREATE_PORT`) and
     // bound to the Domain's memory pressure (`PORT_BIND`), is drained
     // (`PORT_POLL`) where the allocator is about to map a block, to give its
-    // quarantine back first; it is never destroyed. No device,
-    // thread, lend or file-removal call; the images it may start are its row's
+    // quarantine back first; it is never destroyed. `SYS_THREAD_CREATE` and
+    // `SYS_THREAD_EXIT` are the std port layer's (`crates/core/stdrt`), in every std
+    // program's row. No device, lend or file-removal call; the images it may start are its row's
     // launch grants.
     ImageProfile {
         image: "SSHD.ELF",
@@ -1588,7 +1685,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_IPC_CALL,
             SYS_SPAWN_EX, SYS_STOP,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
-            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_THREAD_CREATE, SYS_THREAD_EXIT,
         ],
         audit: false,
         ops: inv_ops![DOMAIN_LABEL, MEMOBJ_ACQUIRE,
@@ -1691,31 +1788,6 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         ifaces: &[azos_devif::key::VM, azos_devif::key::VCPU],
     },
-    // L0/L0b: the Linux driver server skeleton. Reads its test
-    // module off the boot volume (`NODE_OPENAT`, `NODE_READ`, `SYS_CAP_CLOSE`),
-    // prints through libsys `println`, builds the two regions with anonymous
-    // memory (`SYS_MO_MAP`), and is the only profile that lists the module
-    // pair (with Kconfig AZ_MODULES INADRV.ELF too, as a module's host) (`DOMAIN_MODULE_VERIFY`, `DOMAIN_MODULE_MAP_X`;
-    // `tests/host/seccomp-tests` holds it there). Then idles in
-    // `SYS_SLEEP_UNTIL`. The hardened allocator (`azos_ualloc`) keys itself from
-    // the process seed and rekeys through the entropy interface; it frees its
-    // large allocations with `SYS_MO_UNMAP`, which also cuts the guard page
-    // below each cooperative task stack. In particular no actuator.
-    #[cfg(feature = "lx-server")]
-    ImageProfile {
-        image: "LXSRV.ELF",
-        syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_SLEEP_UNTIL, SYS_MO_MAP, SYS_MO_UNMAP,
-            SYS_CAP_CLOSE,
-            // The loaded-module table's lock yields when it is contended.
-            SYS_YIELD,
-            // The allocator's lock sleeps on a futex when it is contended.
-            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
-        ],
-        audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, DOMAIN_UPTIME, DOMAIN_MODULE_VERIFY],
-        ifaces: &[azos_devif::key::ENTROPY],
-    },
     // The Linux personality's test binary, a static
     // Linux ELF (`userspace/tests/lxhello/lxhello.c`). It traps with LINUX
     // numbers; seccomp runs after translation, so this row lists the NATIVE
@@ -1766,7 +1838,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         audit: false,
         ops: inv_ops![
             DOMAIN_WAIT, DOMAIN_LABEL, MEMOBJ_ACQUIRE, MEMOBJ_END_DROP, NODE_SUBDIR,
-            LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, NODE_OPENAT, NODE_MKDIRAT,
+            LOG_CONSOLE_WRITE, NODE_READ, NODE_WRITE, DOMAIN_UPTIME, DOMAIN_VDSO_MAP, NODE_OPENAT, NODE_MKDIRAT, NODE_UNLINKAT, NODE_RENAMEAT,
             NET_CONNECT, NET_LISTEN, NET_DGRAM, NET_GETIP, NET_ACCEPT,
         ],
         ifaces: &[azos_devif::key::ENTROPY],
@@ -1860,15 +1932,15 @@ pub use x86_64_image_table::{COMPMGR_LAYOUT, IMAGE_SHA256};
 #[cfg(all(target_arch = "x86_64", target_os = "none", feature = "sysimage"))]
 use x86_64_image_table::{STDIMAGE_SHA256, SYSIMAGE_SHA256};
 
-// ── Third-party images (`make lxthreads`, `make relibc`) ─────────────────────
+// ── Third-party images (`make lxthreads`) ────────────────────────────────────
 //
 // Built by an external toolchain, never part of the base image and never in
 // `IMAGE_ELFS`: their digests are in a table of their own,
-// `$AZOS_OUT/build/thirdparty_hashes{,_aarch64,_x86_64}.rs`, which is EMPTY
+// `$AZOS_OUT/build/thirdparty_hashes{,_aarch64}.rs`, which is EMPTY
 // unless the program was built (the Makefile writes it with every image-hash
 // table). An image is still bound by its digest to its row in
-// `THIRDPARTY_PROFILES` (Linux images) or `THIRDPARTY_NATIVE_PROFILES` (native
-// ABI); a binary that is not the one the build hashed is refused like any other.
+// `THIRDPARTY_PROFILES`; a binary that is not the one the build hashed is
+// refused like any other. x86_64 has no such image, so no table.
 #[cfg(all(target_arch = "riscv64", target_os = "none"))]
 mod riscv64_thirdparty_table {
     include!(concat!(env!("AZOS_OUT"), "/build/thirdparty_hashes.rs")); // missing? run `make $AZOS_OUT/build/image_hashes.rs`
@@ -1885,13 +1957,7 @@ mod aarch64_thirdparty_table {
 }
 #[cfg(all(target_arch = "aarch64", target_os = "none"))]
 use aarch64_thirdparty_table::THIRDPARTY_SHA256;
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-mod x86_64_thirdparty_table {
-    include!(concat!(env!("AZOS_OUT"), "/build/thirdparty_hashes_x86_64.rs")); // missing? run `make $AZOS_OUT/build/image_hashes_x86_64.rs`
-}
-#[cfg(all(target_arch = "x86_64", target_os = "none"))]
-use x86_64_thirdparty_table::THIRDPARTY_SHA256;
-#[cfg(not(all(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"), target_os = "none")))]
+#[cfg(not(all(any(target_arch = "riscv64", target_arch = "aarch64"), target_os = "none")))]
 const THIRDPARTY_SHA256: &[(&str, [u8; 32])] = &[];
 
 /// The rows of the third-party Linux images. Each lists the NATIVE
@@ -1924,30 +1990,6 @@ pub const THIRDPARTY_PROFILES: &[ImageProfile] = &[
         ifaces: NO_IFACES,
     },
 ];
-
-/// The rows of the third-party images on the native ABI (C linked with relibc,
-/// `make relibc`). `tests/host/seccomp-tests` holds each row to the calls and
-/// ops a package image may list (`package_profile`).
-pub const THIRDPARTY_NATIVE_PROFILES: &[ImageProfile] = &[
-    // `userspace/tests/relibc/hello.c`: relibc's startup, its TLS and heap on
-    // anonymous maps, stdio on the console.
-    ImageProfile {
-        image: "HELLOC.ELF",
-        syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_MO_MAP,
-            // Every stdio lock: the wake at unlock; its owner id (relibc's `gettid`) is `DOMAIN_LABEL`.
-            SYS_FUTEX_WAKE,
-        ],
-        audit: false,
-        // x86_64: the main thread's TLS base (relibc-azos `start.rs`).
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_LABEL, DOMAIN_SET_THREAD_POINTER],
-        ifaces: NO_IFACES,
-    },
-];
-
-fn thirdparty_profiles() -> impl Iterator<Item = &'static ImageProfile> {
-    THIRDPARTY_PROFILES.iter().chain(THIRDPARTY_NATIVE_PROFILES)
-}
 
 // The SHA-256 of `crates/core/crypto`, the one implementation the kernel links.
 use azos_crypto::sha256;
@@ -2012,7 +2054,7 @@ pub fn profile_can_fork(p: &ImageProfile) -> bool {
 /// The image profile named `image` (the name the build copied the bytes
 /// under), if the build ships one.
 pub fn profile_named(image: &[u8]) -> Option<&'static ImageProfile> {
-    IMAGE_PROFILES.iter().chain(thirdparty_profiles()).find(|p| p.image.as_bytes() == image)
+    IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).find(|p| p.image.as_bytes() == image)
 }
 
 /// An incremental SHA-256 over an image read in pieces (images larger than
@@ -2055,7 +2097,7 @@ pub fn image_for_digest(digest: &[u8; 32]) -> Option<&'static ImageProfile> {
         return IMAGE_PROFILES.iter().find(|p| p.image == *name);
     }
     if let Some((name, _)) = THIRDPARTY_SHA256.iter().find(|(_, d)| d == digest) {
-        return thirdparty_profiles().find(|p| p.image == *name);
+        return THIRDPARTY_PROFILES.iter().find(|p| p.image == *name);
     }
     package_image(digest)
 }

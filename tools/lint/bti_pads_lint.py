@@ -38,7 +38,7 @@ import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 LIST = "tools/lint/bti_pads.tsv"
 SCAN = ("kernel/src/entry/aarch64/**/*.S", "kernel/src/entry/aarch64/**/*.rs", "arch/aarch64/src/**/*.rs",
-        "crates/drivers/lx/emul/src/switch/aarch64.rs", "userspace/**/*.rs", "userspace/**/*.S", "crates/core/libsys/src/**/*.rs",
+        "userspace/**/*.rs", "userspace/**/*.S", "crates/core/libsys/src/**/*.rs",
         "crates/core/stdrt/src/**/*.rs", "crates/core/rt-core/src/**/*.rs")
 NO_PAD = re.compile(r"^exception\b")
 PAD_J = re.compile(r"^(hint\s+#(36|38)\b|bti\s+(j|jc)\b)")

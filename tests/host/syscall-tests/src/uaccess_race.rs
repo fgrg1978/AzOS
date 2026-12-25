@@ -5,7 +5,7 @@
 // its frame keeps that frame until the copy ends, whatever another thread of
 // the process unmaps meanwhile.
 //
-// **The race.** `copy_to_user` and its siblings never touch the user's VA:
+// **The race.** A kernel copy never touches the user's VA:
 // they walk the page table in software and copy through the kernel's own map
 // of the frame. A TLB shootdown does not stop that copy. Before the sections,
 // a `munmap` by another thread cleared the leaf, shot the TLBs down and freed
@@ -95,7 +95,7 @@ struct Outcome {
 }
 
 /// Map one fresh frame at [`VA`], start `copy` on its own thread (the real
-/// `azos_mm::uaccess` loop `copy_to_user`/`copy_from_user` run for a user
+/// `azos_mm::uaccess` loop `UserSlice` runs for a user
 /// task, given the page table: the shim's "current task" belongs to the test
 /// thread; it parks in the hook), run `change` on the page table from a third
 /// thread, and see whether it got through while the copy held the frame.
@@ -169,11 +169,11 @@ fn nothing(_: *mut u8) {}
 /// frame is reissued and zeroed by its new owner, and the parked copy then
 /// overwrites the new owner's page with 0xA5.
 #[test]
-fn copy_to_user_keeps_its_frame_until_the_copy_ends() {
+fn a_write_keeps_its_frame() {
     let _g = serial();
     fn copy(pt: usize) -> bool {
         let src = [0xA5u8; HOLD];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
+        azos_mm::uaccess::copy_out(pt, VA, &src).is_ok()
     }
     fn zero(p: *mut u8) {
         unsafe { core::ptr::write_bytes(p, 0, PAGE_SIZE) };
@@ -196,12 +196,12 @@ fn copy_to_user_keeps_its_frame_until_the_copy_ends() {
 /// parked read, its new owner writes 0x5E into it, and the read hands those
 /// bytes (another owner's data) to the caller.
 #[test]
-fn copy_from_user_keeps_its_frame_until_the_copy_ends() {
+fn a_read_keeps_its_frame() {
     let _g = serial();
     static LEAKED: AtomicBool = AtomicBool::new(false);
     fn copy(pt: usize) -> bool {
         let mut dst = [0u8; HOLD];
-        let ok = azos_mm::uaccess::copy_in(pt, dst.as_mut_ptr(), VA, HOLD);
+        let ok = azos_mm::uaccess::copy_in(pt, &mut dst, VA).is_ok();
         LEAKED.store(dst.iter().any(|&b| b == 0x5E), SeqCst);
         ok
     }
@@ -232,7 +232,7 @@ fn a_write_protect_waits_for_a_write_in_flight() {
     let _g = serial();
     fn copy(pt: usize) -> bool {
         let src = [0xA5u8; HOLD];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
+        azos_mm::uaccess::copy_out(pt, VA, &src).is_ok()
     }
     fn protect(pt: usize) -> u32 {
         azos_mm::vmm::protect_user_range(pt, VA, VA + PAGE_SIZE, false) as u32
@@ -255,7 +255,7 @@ fn a_fork_waits_for_a_write_in_flight() {
     static CHILD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     fn copy(pt: usize) -> bool {
         let src = [0xA5u8; HOLD];
-        azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), HOLD)
+        azos_mm::uaccess::copy_out(pt, VA, &src).is_ok()
     }
     fn fork(pt: usize) -> u32 {
         let child = azos_mm::vmm::fork_cow(pt).expect("fork");
@@ -276,15 +276,14 @@ fn a_fork_waits_for_a_write_in_flight() {
 /// The scalar path (`copy_small`: an argument, a futex word) under the same
 /// race as the page copy above.
 ///
-/// **Divergence:** as `copy_to_user_keeps_its_frame_until_the_copy_ends`,
+/// **Divergence:** as `a_write_keeps_its_frame`,
 /// for the eight bytes the parked scalar store then writes into the reissued
 /// frame.
 #[test]
 fn a_scalar_copy_keeps_its_frame_until_it_ends() {
     let _g = serial();
     fn copy(pt: usize) -> bool {
-        let v = 0xA5A5_A5A5_A5A5_A5A5u64;
-        azos_mm::uaccess::copy_out(pt, VA, &v as *const u64 as *const u8, 8)
+        azos_mm::uaccess::copy_out(pt, VA, &[0xA5; 8]).is_ok()
     }
     fn zero(p: *mut u8) {
         unsafe { core::ptr::write_bytes(p, 0, PAGE_SIZE) };
@@ -318,11 +317,10 @@ fn a_copy_lets_interrupts_in() {
         azos_mm::vmm::map(pt, VA + i * PAGE_SIZE, frame, PagePerms::USER_RW).expect("map");
     }
     let mut k = vec![0x3Cu8; PAGE_SIZE];
-    let p = k.as_mut_ptr();
     // From the middle of a step: one section more than the bytes alone need.
     let (whole, shifted) = ((PAGE_SIZE / HOLD) as u32, (PAGE_SIZE / HOLD) as u32 + 1);
     for (at, want) in [(VA, whole), (VA + HOLD / 2, shifted)] {
-        let sections = |copy: &dyn Fn() -> bool| {
+        let sections = |copy: &mut dyn FnMut() -> bool| {
             SECTIONS.store(0, SeqCst);
             shim_set_hook(Some(count));
             let ok = copy();
@@ -330,9 +328,9 @@ fn a_copy_lets_interrupts_in() {
             assert!(ok);
             SECTIONS.load(SeqCst)
         };
-        assert_eq!(sections(&|| copy_out(pt, at, p, PAGE_SIZE)), want);
-        assert_eq!(sections(&|| copy_in(pt, p, at, PAGE_SIZE)), want);
-        assert_eq!(sections(&|| copy_out_resident(pt, at, p, PAGE_SIZE) == PAGE_SIZE), want);
-        assert_eq!(sections(&|| copy_in_resident(pt, p, at, PAGE_SIZE) == PAGE_SIZE), want);
+        assert_eq!(sections(&mut || copy_out(pt, at, &k).is_ok()), want);
+        assert_eq!(sections(&mut || copy_in(pt, &mut k, at).is_ok()), want);
+        assert_eq!(sections(&mut || copy_out_resident(pt, at, &k) == PAGE_SIZE), want);
+        assert_eq!(sections(&mut || copy_in_resident(pt, &mut k, at) == PAGE_SIZE), want);
     }
 }

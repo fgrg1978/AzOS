@@ -68,10 +68,51 @@ fn report_meta_write(path: &[u8], result: Result<(), &'static str>) -> Result<()
     result
 }
 
+/// The task inside an [`OwnWrite`], plus one; 0 for none.
+static OWN_WRITER: AtomicU64 = AtomicU64::new(0);
+
+/// While it lives, the calling task's changes to the boot record's names are this file's own.
+struct OwnWrite;
+
+impl OwnWrite {
+    fn enter() -> Self {
+        OWN_WRITER.store(u64::from(azos_sync::waitqueue::caller_tid()) + 1, Ordering::Release);
+        OwnWrite
+    }
+}
+
+impl Drop for OwnWrite {
+    fn drop(&mut self) {
+        OWN_WRITER.store(0, Ordering::Release);
+    }
+}
+
+/// May the file layer open `path` (below the boot volume's root) for write, cut, rename, remove or make it? The three
+/// files of the boot record and the two of the floors change only by the writes here, whatever right a task holds on the
+/// volume.
+pub fn boot_record_name_admitted(path: &[u8]) -> bool {
+    static REFUSED: AtomicU32 = AtomicU32::new(0);
+    let name = path.split(|&c| c == 0).next().unwrap_or(path);
+    let name = name.strip_prefix(b"/").unwrap_or(name);
+    let record = [OTA_META_PATH_A, OTA_META_PATH_B, OTA_META_PATH]
+        .iter()
+        .chain(&OTA_FLOOR_PATHS)
+        .any(|p| p.strip_prefix(b"/fat/").is_some_and(|p| name.eq_ignore_ascii_case(p)));
+    if !record || OWN_WRITER.load(Ordering::Acquire) == u64::from(azos_sync::waitqueue::caller_tid()) + 1 {
+        return true;
+    }
+    let refused = REFUSED.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if refused.is_power_of_two() {
+        azos_records::kwarn!("[OTA] a program's change to {} is refused ({} so far)", core::str::from_utf8(name).unwrap_or("?"), refused);
+    }
+    false
+}
+
 /// Write one dual-file record and flush the volume. `current` as in [`pure::serialize_boot_meta_record`].
 fn fs_write_meta_record(path: &[u8], record: &BootMetaRecord, current: &[u8]) -> Result<(), &'static str> {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
     let n = serialize_boot_meta_record(record, current, &mut buf);
+    let _own = OwnWrite::enter();
     report_meta_write(path, fs_replace_file(path, &buf[..n]))
 }
 
@@ -80,6 +121,7 @@ fn fs_write_meta_record(path: &[u8], record: &BootMetaRecord, current: &[u8]) ->
 fn fs_write_plain_boot_meta(meta: &BootMeta, current: &[u8]) -> Result<(), &'static str> {
     let mut buf = [0u8; OTA_META_RECORD_MAX_BYTES];
     let n = serialize_boot_meta(meta, current, &mut buf);
+    let _own = OwnWrite::enter();
     report_meta_write(OTA_META_PATH, fs_replace_file(OTA_META_PATH, &buf[..n]))
 }
 
@@ -164,7 +206,7 @@ pub fn ota_read_boot_meta() -> BootMeta {
     if meta.refused || lift_held_floors(&mut meta) { meta } else { refused_boot_meta(MetaLoss::Floors) }
 }
 
-/// Changed only with BOOTMETA owned, or at boot before any task.
+/// Changed only with BOOTMETA owned.
 static HELD_FLOORS: azos_sync::SpinLock<floor_anchor::Held> = azos_sync::SpinLock::new(Ok(None));
 
 struct FloorFiles;
@@ -177,6 +219,7 @@ impl floor_anchor::Home for FloorFiles {
         }
     }
     fn write(&mut self, i: usize, bytes: &[u8]) -> bool {
+        let _own = OwnWrite::enter();
         report_meta_write(OTA_FLOOR_PATHS[i], fs_replace_file(OTA_FLOOR_PATHS[i], bytes)).is_ok()
     }
     fn anchor(&mut self) -> Option<azos_crypto::sha256::Digest> {
@@ -185,11 +228,21 @@ impl floor_anchor::Home for FloorFiles {
     fn extend(&mut self, data: &azos_crypto::sha256::Digest) -> bool {
         floor_anchor::extend(data)
     }
+    fn moved(&mut self) -> bool {
+        floor_anchor::moved()
+    }
+    fn renew(&mut self, data: &azos_crypto::sha256::Digest) -> bool {
+        floor_anchor::renew(data)
+    }
 }
 
 /// Read the floors the TPM's anchor vouches for. Once the volume is mounted and before the first read of BOOTMETA.
 pub fn ota_load_held_floors() {
+    let _own = ota_own_boot_meta();
     let held = floor_anchor::load(&mut FloorFiles);
+    if held.is_ok() && floor_anchor::moved() {
+        azos_records::kwarn!("[OTA] the TPM's anchor stays with an earlier loader or kernel: its floors hold, and the next raise or start binds it");
+    }
     *HELD_FLOORS.lock() = held;
 }
 
@@ -253,7 +306,7 @@ fn module_key<R>(name: &[u8], f: impl FnOnce(&[u8]) -> R) -> R {
     f(&key[..len])
 }
 
-/// While BOOTMETA is refused, write only the plain file U-Boot reads, as [`BootMeta::refused`] (slot R). The dual records stay. True when the file reads back as R.
+/// While BOOTMETA is refused, write only the plain file U-Boot reads, as [`BootMeta::refused`] (slot R). The dual records stay. True when the file reads back as R. With BOOTMETA owned.
 pub fn ota_steer_refused_to_recovery() -> bool {
     fs_write_plain_boot_meta(&BootMeta::refused(), &[]).is_ok()
         && crate::read_plain_boot_meta().is_some_and(|m| m.active_slot == SLOT_R)
@@ -267,12 +320,34 @@ pub fn ota_lost_record_steers(boot: &BootValidation) -> bool {
 }
 
 pub(crate) fn persist_recovery_steer() -> bool {
+    let _own = ota_own_boot_meta();
+    if ota_read_boot_meta().refused { ota_steer_refused_to_recovery() } else { name_next_slot(SLOT_R).is_ok() }
+}
+
+/// With BOOTMETA owned.
+fn name_next_slot(slot: u8) -> Result<(), MetaWriteErr> {
     let mut meta = ota_read_boot_meta();
-    if meta.refused {
-        return ota_steer_refused_to_recovery();
+    meta.active_slot = slot;
+    ota_commit_slot_choice(&meta)
+}
+
+/// Name `slot` for the next boot, in the record as it is now.
+pub fn ota_choose_next_slot(slot: u8) -> Result<(), MetaWriteErr> {
+    let _own = ota_own_boot_meta();
+    name_next_slot(slot)
+}
+
+/// Record that the slots of `failed` did not pass secure boot, so that no rollback selects them. `Some`: the mask, when it changed.
+pub fn ota_mark_slots_bad(failed: impl IntoIterator<Item = u8>) -> Result<Option<u8>, MetaWriteErr> {
+    let _own = ota_own_boot_meta();
+    let mut meta = ota_read_boot_meta();
+    let before = meta.bad_slots;
+    failed.into_iter().for_each(|slot| meta.mark_slot_bad(slot));
+    if meta.bad_slots == before {
+        return Ok(None);
     }
-    meta.active_slot = SLOT_R;
-    ota_commit_slot_choice(&meta).is_ok()
+    ota_commit_slot_choice(&meta)?;
+    Ok(Some(meta.bad_slots))
 }
 
 /// Floors still readable while BOOTMETA is refused, a whole record's among them when only the held floors are lost. `None`
@@ -294,6 +369,7 @@ fn known_floors(stored: &BootMeta) -> Option<KnownFloors> {
 
 /// Rewrite a refused BOOTMETA from the signed recovery image. Both files and the plain one, this build's format, every floor at what the boot can still read ([`pure::ota_repair_allowed_pure`]). The record, read back.
 pub fn ota_repair_boot_meta() -> Result<BootMeta, RepairRefusal> {
+    let _own = ota_own_boot_meta();
     let refused = ota_read_boot_meta().refused;
     let stored = Some(read_boot_meta_stored()).filter(|m| !m.refused).unwrap_or(BootMeta::default());
     let known = known_floors(&stored).ok_or(RepairRefusal::Storage)?;
@@ -318,7 +394,7 @@ pub fn ota_apply_meta(meta: &BootMeta) {
     CFG_OTA_BOOT_COUNT.store(meta.boot_count, Ordering::Release);
 }
 
-/// Publish a slot change in memory once the record and its projection agree.
+/// Publish a slot change in memory once the record and its projection agree. With BOOTMETA owned since `meta` was read.
 pub fn ota_commit_slot_choice(meta: &BootMeta) -> Result<(), MetaWriteErr> {
     ota_write_boot_meta(meta)?;
     ota_apply_meta(meta);
@@ -697,6 +773,9 @@ fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<(), RecvRefusal> {
     if install_never_runs() {
         return Err(RecvRefusal::OwnKernel);
     }
+    if floor::updates_refused() {
+        return Err(RecvRefusal::FloorUnknown);
+    }
     ota_recv_allowed_pure(
         meta, ota_boot_unconfirmed(), CFG_OTA_MAX_BOOT_ATTEMPTS.load(Ordering::Relaxed), running_slot(), fallback)
 }
@@ -796,6 +875,7 @@ pub struct BootValidation {
 /// Count this boot, and roll back if the slot is stuck. After the volume is mounted, before tasks start. This call increments `boot_count`. [`ota_mark_boot_good`] (after `OTA_BOOT_GOOD_DELAY_S`) clears it.
 /// A panic, hang, or power loss in between leaves it raised. The next boot reads that as its crash count ([`BootValidation::prior_unconfirmed`]).
 pub fn ota_boot_validate() -> BootValidation {
+    let _own = ota_own_boot_meta();
     FAILED.store(false, Ordering::Release);
     SETTLED.store(0, Ordering::Release);
     ota_note_packages(pure::PackagesRun::Unasked);
@@ -908,6 +988,8 @@ const _: () = {
 pub enum UpdateError {
     /// No update key is installed (`SECURE_BOOT_PUBKEY` is all zeros): a whole-system update is never installed on trust.
     NoKey,
+    /// The hardware floor is lost and this build then takes no update ([`floor::OnLoss`]).
+    FloorUnknown,
     /// The staged set is not valid or not admissible, or the kernel could not be promoted.
     Switch(update::SwitchError),
     /// There is no record to go by, or it was written and did not read back as written.
@@ -928,6 +1010,9 @@ static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Cl
 pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return Err(UpdateError::NoKey);
+    }
+    if floor::updates_refused() {
+        return Err(UpdateError::FloorUnknown);
     }
     // With the running slot unknown, the inactive one may hold the kernel that runs.
     if install_never_runs() || running_slot().is_none() {

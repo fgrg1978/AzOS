@@ -31,7 +31,6 @@ azos_random_hook = { path = "../../lib/random-hook" }
 # Signed topology parser features selected from the kernel build (mk/images.mk).
 cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
 profile-actuation = ["azos_topology/profile-actuation"]
-foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
 effect-leases = ["azos_topology/effect-leases"]
 effect-freshness = ["azos_topology/effect-freshness"]
 energy = ["azos_topology/energy"]
@@ -71,4 +70,4 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))
 # whole-system update's switch need them.
 default = "!HWCLASS_EMBEDDED"
 depends = "BOOT_SLOTS"
-check_addons = ["dev-key", "profile-actuation", "foreign-drivers-lx", "effect-leases", "effect-freshness", "energy"]
+check_addons = ["dev-key", "profile-actuation", "effect-leases", "effect-freshness", "energy"]

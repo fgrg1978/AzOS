@@ -16,7 +16,6 @@ Contents:
 5. [azvol](#azvol)
 6. [Directory capabilities and `Cap<Dir>` namespaces](#directory-capabilities-and-capdir-namespaces)
 7. [The file protocol](#the-file-protocol)
-8. [ext4 and the Linux module set](#ext4-and-the-linux-module-set)
 
 ## The VFS and the RAM file systems
 
@@ -66,8 +65,8 @@ a rename leaves its cached pages valid.
 
 A directory is never the target of a rename, cannot move into itself, and is
 removed only by `rmdir` when empty. `open` and `unlink` refuse a directory
-(`IsDir`), as on FAT32; the shell's `rm` falls back to `rmdir`, and relibc and
-the Linux personality list a directory through `readdir` and never open it.
+(`IsDir`), as on FAT32; the shell's `rm` falls back to `rmdir`, and
+the Linux personality lists a directory through `readdir` and never opens it.
 
 A listing hands on as many entries as the reader has room for, in one pass over
 the directory, each with a cookie that continues after it. A cookie is a place
@@ -102,7 +101,7 @@ below are its synchronous helpers.
 | `Queued` | `blkdev::Queued`, over `crates/drivers/block/src/queue.rs` | Default backend: the device bound to the block request layer. Every method is a request for the caller's Domain that waits for its outcome. |
 | virtio-blk | `crates/drivers/virtio/src/virtio/blk.rs` | A hardware queue (`HwQueue`, `crates/drivers/api/src/block.rs`) the layer is bound to when no NVMe controller or AHCI disk was attached. The device is a virtio-mmio one or, with `DRV_PCI`, the modern PCI function `1af4:1042`, which is tried first. |
 | NVMe | `crates/drivers/block/src/nvme.rs` | Cargo feature `nvme` (Kconfig `DRV_NVME`), a hardware queue too; bound first when a controller was attached before `blkdev::init`. One disk is bound: a controller that finds another disk bound (AHCI, or an NVMe controller up first) is refused (`AlreadyBound`) and left stopped, and the bound disk stays. |
-| AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. READ/WRITE FPDMA QUEUED when the disk and the HBA have NCQ (READ/WRITE DMA EXT one at a time otherwise), through a PRDT over `AHCI_XFER_KB` of staging per slot; FUA where IDENTIFY word 84 has it, TRIM by DATA SET MANAGEMENT where word 169 has it; FLUSH CACHE EXT, or FLUSH CACHE on a disk with only the 28-bit command (a disk with a write cache and neither fails the flush, one without a cache answers `Unsupported`, an aborted flush is an I/O error). The HBA reaches only pages mapped through its function's DMA domain and is told their bus addresses; the domain is enabled before the port's FIS receiver starts. Completes by MSI, polled without a route. |
+| AHCI | `crates/drivers/block/src/ahci.rs` | Cargo feature `ahci` (Kconfig `DRV_AHCI`), a hardware queue too: a SATA disk behind an AHCI 1.3 host (PCI class 01:06:01). Bound when no NVMe controller was attached first. READ/WRITE FPDMA QUEUED when the disk and the HBA have NCQ (READ/WRITE DMA EXT one at a time otherwise), through a PRDT over `AHCI_XFER_KB` of staging per slot; FUA where IDENTIFY word 84 has it, TRIM by DATA SET MANAGEMENT where word 169 has it; FLUSH CACHE EXT, or FLUSH CACHE on a disk with only the 28-bit command (a disk with a write cache and neither fails the flush, one without a cache answers `Unsupported`, an aborted flush is an I/O error). The HBA reaches only pages mapped through its function's DMA domain and is told their bus addresses; the domain is enabled before the port's FIS receiver starts. A disk put into the port of one that was pulled, or answering after a link reset, is identified before it gets a command: the same one goes on, another one ends the driver's use of the port. Completes by MSI, polled without a route. |
 | `Mmc` | `crates/drivers/block/src/mmc.rs`, `blkdev::Mmc` | SDHCI SD/eMMC controller driver (the SpacemiT K1, feature `k1`; QEMU's `sdhci-pci` under `mmc-pci`). Data moves by ADMA2 (one descriptor per bounce page, up to 128 sectors per command) and completes by the controller's interrupt through the `irq-thread`; until the line is routed it polls. |
 | `DwMshc` | `crates/drivers/block/src/dwmshc.rs`, `blkdev::DwMshc` | Synopsys DesignWare MSHC SD driver (the VisionFive 2's microSD socket, `starfive,jh7110-mmc`, feature `vf2`), bound from the device-tree node by the hardware bus (`dw-mshc`). Data moves by the controller's IDMAC over a chain of descriptors (one per bounce page, up to 128 sectors per command; the bounce pages and the chain sit below 4 GiB and are bracketed with the DMA domain's cache maintenance); multi-block transfers are closed with an explicit CMD12. The card is identified at 400 kHz, takes 4-bit mode and 25 MHz, then high speed (50 MHz) when CMD6 says it has it; its capacity is read from the CSD. Completion is by the controller's interrupt (the waiter lists itself in a `DeviceWait`, looks again, then sleeps for at most one slice); until the line is routed it polls. Not driven: the eMMC (`non-removable`), UHS modes, tuning. |
 
@@ -534,6 +533,12 @@ receive with QEMU paused) that ends with `block_done/lost` at 0 refutes a lost
 wake in the request layer; a nonzero value is the evidence, and the other
 sites' counters say whether the fault is the layer's or the scheduler's.
 
+**A disk whose interrupts do not come says so.** Such a disk answers right, but
+each wait runs to its timer. When 16 waits in a row end with work already done
+and no interrupt taken, the driver prints one `WARNING` line, once per disk
+(`azos_drv_api::block::IrqWatch`). NVMe, AHCI, virtio-blk and both SD drivers
+do it. A slow command does not count.
+
 **What the layer guarantees.** The request
 layer's own register-then-check order is sound (a sleeper registers its TID,
 then reads the epoch; a completer bumps the epoch, then reads the TIDs; all
@@ -637,7 +642,9 @@ capability names a whole medium.
 with nothing on it has no GUID for a signed row to name. It is known by its
 controller's path and by its serial number or WWN (`azos_drv_api::block::DiskName`:
 NVMe `SN`, `NGUID` or `EUI64`, ATA IDENTIFY words 10 to 19 or 108 to 111, virtio-blk
-`T_GET_ID`), which nobody knows when the topology is signed. So the row is granted a
+`T_GET_ID`), which nobody knows when the topology is signed. The program is not told the path: it gets a number
+for the disk (`BlankDisk::name`), the serial number or WWN and the size, whoever serves the
+disk. So the row is granted a
 right to ask, `block.install_target`, only to `INSTALL.ELF` (the neverallow rule `install-target-installer-only`), and a
 person at the machine gives the word
 (`crates/drivers/block/src/install.rs`, `kernel/src/boot/install_target.rs`):
@@ -650,20 +657,28 @@ person at the machine gives the word
    its data may be erased (the default); erased and opened on one yes, which the
    question says (`Block::ask` takes a used disk then); or neither, for a build that
    installs on empty disks only (the default of the levels Separation and
-   Confidential). To erase, the kernel ends
+   Confidential). A yes to an erase that has not begun ends with its question's time
+   (`BLK_INSTALL_ASK_S`), and the disk's name and size are looked at again before each write:
+   another stick put in the same USB device is not erased, it is asked about. To erase, the kernel ends
    every capability to its partitions, has the disk erase itself (below), and writes zeros
    over both ends. The task that
    asked does it, inside its next `Block::asked`, and not the one that hears the answer:
    that one may serve the disk. One with a volume or the swap of the kernel on it is not
    erased, and none comes to be on it meanwhile.
-2. `Block::ask` takes the digest of a disk's name, so the order of the list says
+2. `Block::ask` takes the disk's number, a digest of its name, so the order of the list says
    nothing. The kernel, not the program, draws the disk's path, its serial number, its
    size and a six-digit code on the trusted plane of the screen, or on the board's
-   UART when no plane can show it.
+   UART when no plane can show it. The heading has the eight hexadecimal digits (`DiskTag`) the
+   installer's list calls the disk by: two disks with one serial number differ in them.
 3. The disk opens when that code is typed with Ctrl and Alt held on an accepted
    keyboard, within `BLK_INSTALL_ASK_S`. Those digits reach no program. The code typed
-   without them has reached one, and the answer is no. It opens one disk, not a place:
-   another disk put there meanwhile stays closed. When the task that asked ends, the
+   without them has reached one, and the answer is no. It opens one disk, not a place, inside the
+   next `Block::asked` of the task that asked: its name, its size and that it is still blank are
+   looked at again there, and its name and size at each request afterwards. A card changed in a USB
+   reader and a stick put in for another are other disks, though both say one serial number: no
+   request reaches them. Another disk put
+   there meanwhile, or one written since, stays closed: the answer is `ASKED_NOT_DONE`, the console says so and
+   a `Changed` record keeps it. When the task that asked ends, the
    question comes off the screen and the disk is closed. After a no the kernel puts no
    question for a minute, twice as long after each further one.
 4. The badge then reaches every sector of that disk through the io_ring. Before, it
@@ -777,9 +792,11 @@ every transfer, and nothing after it knows the volume's own size. A cluster abov
 
 A one-sector journal lives at the volume's sector `JOURNAL_SECTOR` (8), inside the reserved region
 every FAT32 volume has; mount refuses a volume whose FSInfo or backup boot
-sectors alias it or whose reserved region cannot hold it. An entry has the
-magic `JRNL`, a state, an operation, and the cluster, directory sector and
-offset it concerns.
+sectors alias it or whose reserved region cannot hold it. Mount also refuses a
+volume whose FAT cannot name every data cluster: a table with fewer entries than
+the volume has clusters, or more clusters than FAT32 has numbers for. A journal
+entry has the magic `JRNL`, a state, an operation, and the cluster, directory
+sector and offset it concerns.
 
 | State | Meaning |
 |-------|---------|
@@ -1229,6 +1246,15 @@ Blocks are 4096 bytes and all fields are little-endian.
   each extent list, each checked tree and the dead list are bounded by the data
   area; inconsistent metadata returns `Error::Corrupt`. `mkazvol.py verify`
   refuses the same images.
+* **Reserved places.** The engine answers `Error::Unsupported` to an image that
+  sets one, and `mkazvol.py verify` refuses it.
+  * Extent `flags`, must be zero. Bit 0: the data came from outside the machine.
+    Bits 8 to 31: an index into a table of who wrote the extent.
+  * Inode bytes 58 to 63, must be zero.
+  * Inode kind 4: a secret sealed for one user and one signed program. Its data
+    is a 64-byte header, the sealed bytes and a 16-byte tag over both. Header:
+    user at 0 (8 bytes), program at 8 (32), save counter at 40 (8, against an
+    old copy put back), length at 48 (4), algorithm at 52 (4), zero from 56.
 
 ### Copy on write and the commit order
 
@@ -1675,33 +1701,7 @@ field). The QEMU rows (`ext4: a ring-3 volume through the VFS`, and its
 canary, a server that answers short reads) boot `tools/image/make_ext4_fixture.py`'s
 volume, on the partition after the FAT32 one.
 
-## ext4 and the Linux module set
-
-The ext4 module set is the unmodified Linux `fs/ext4` code, built as
-relocatable modules that the module loader lays out and relocates, for a
-journaled read-write ext4. No Kconfig symbol selects them, and
-nothing loads the modules: the imports listed below are not there. A read-only
-ext4 volume is served natively ([ext4 served from ring 3](#ext4-served-from-ring-3)).
-
-The tree contains:
-
-| Item | Where |
-|------|-------|
-| The build of the unmodified `fs/ext4`, `fs/jbd2`, `fs/mbcache.c` and `lib/crc/crc16.c` of the pinned Linux tag, for both ISAs, into `<isa>/fs/{crc16,mbcache,jbd2,ext4}.ko`, in load order | `make lx-kbuild`, `tools/build/lx_kbuild/run.sh` (`fs_modules`), pinned by the `third_party/linux` gitlink |
-| The relocatable-module loader: parses an `ET_REL` object, lays out text and data regions, resolves symbols through a caller-supplied table and applies relocations | `crates/core/relobj/src/lib.rs` (the `.ko` rules in `crates/drivers/lx/loader/src/lib.rs`) |
-| The kernel half of loading: a module's file bytes are checked against a digest table built into the kernel image before they run, and text is flipped to read-execute after loading | invoke ops `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X` (`crates/core/abi/src/invoke.rs`) |
-| The base of the compatibility layer a ring-3 server would run modules on (memory, locks, timers, workqueues, RCU, printk, device model, reference counts, exported-symbol table) | `crates/drivers/lx/emul` |
-| The list of imports of the ext4 module set that neither the host ABI (`crates/drivers/lx/HOST_ABI`) nor an earlier module exports | `crates/drivers/lx/FS_EXT4_UNRESOLVED` (the Linux VFS, page cache, buffer heads, bio, wait queues and per-CPU data are among the symbols listed) |
-
-Linux filesystems use the native `BlockDev` rather than a Linux block
-driver (`config/axes/Kconfig.personality`).
-
-Three details of the native side are shaped by ext4: `bcache.rs` accepts block
-sizes from 512 B to 4 KiB, `NAME_MAX` in `vfs.rs` is 255 (ext4's name limit),
-and `FileSystem::readdir` takes a cookie rather than an index because a hashed
-directory cannot be addressed by position. An image that contains a Linux
-module is GPL-2.0-only as a whole (`config/axes/Kconfig.personality`).
-
-Source: `config/axes/Kconfig.personality`, `tools/build/lx_kbuild/run.sh`, `crates/drivers/lx/loader/src/lib.rs`,
-`crates/drivers/lx/FS_EXT4_UNRESOLVED`, `.gitmodules`, `crates/drivers/lx/emul/src/lib.rs`,
-`crates/fs/src/bcache.rs`, `crates/fs/src/vfs.rs`.
+The native side leaves room for ext4: `bcache.rs` accepts block sizes from
+512 B to 4 KiB, `NAME_MAX` in `vfs.rs` is 255 (ext4's name limit), and
+`FileSystem::readdir` takes a cookie rather than an index because a hashed
+directory cannot be addressed by position.

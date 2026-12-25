@@ -27,12 +27,13 @@ class RowDirectoryTests(unittest.TestCase):
         functions = "\n".join(engine[name][2] for name in names if name in engine)
         setup = r'''
 CI_LOG_ABS="$PWD" CI_LOG_DIR="$PWD" PAR_DIR="$PWD/par" CI_QTAP_DIR="$PWD/qtap"
-CI_TIER=full CI_QEMU_MAX=4 PAR_HEAD=1 PAR_N=0 PAR_JOB= PAR_KEY= PAR_SEG= PAR_SEEN=
+CI_TIER=full GATE_QEMU_MAX=4 PAR_HEAD=1 PAR_N=0 PAR_JOB= PAR_KEY= PAR_SEG= PAR_SEEN=
 PASS=0 FAIL=0 SKIP=0 PAR_PID=()
 MAIN_TIMING="$PWD/timing" CI_TIMING="$MAIN_TIMING"
 ci_ledger() { :; }
 par_wait_needs() { :; }
 par_qemu_count() { echo 0; }
+qemu_wait() { :; }
 par_job_done() { [ -f "$PAR_DIR/$1.done" ]; }
 exec 7>&1
 '''

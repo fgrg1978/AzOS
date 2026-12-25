@@ -48,6 +48,7 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// `FKROW.ELF` and `FKWEAK.ELF` hold a grant of each kind a row narrows (`foreign_fork_tests`).
 /// `SECRET.ELF` is `nodump` and of trust class 7, for the exec tests below, and `autorun` is what the autorun loader joins to an
 /// image's own row.
+/// Pins 50 and 52 and PWM channel 3 are marked as actuators (`device_guards`).
 /// And the clock's TAI-UTC table (`clock_guards`).
 const CAPS: &str = "format = 1\n\
 [peer.gateway]\nnodes = [23]\nnoise_pk = [\"1717171717171717171717171717171717171717171717171717171717171717\"]\n\
@@ -67,6 +68,9 @@ const CAPS: &str = "format = 1\n\
 [task.FKROW.ELF]\nimports = [\"ho_term\"]\ncaps = [\n  { kind = \"net\", target = \"connect>10.0.2.0/24:443+listen:8080-8090\", perm = \"rw\" },\n  { kind = \"node\", target = \"/fat\", perm = \"lr\" },\n  { kind = \"endpoint\", target = \"linkkey\", perm = \"r\", ops = 4 },\n  { kind = \"endpoint\", target = \"endpoint.packages\", perm = \"w\" },\n  { kind = \"endpoint\", target = \"endpoint.infer\", perm = \"w\" },\n  { kind = \"endpoint\", target = \"endpoint.login\", perm = \"w\" },\n]\n\
 [task.FKWEAK.ELF]\ncaps = [\n  { kind = \"net\", target = \"listen:8080\", perm = \"rw\" },\n  { kind = \"node\", target = \"/fat\", perm = \"lracwd\" },\n]\n\
 [device.motor.0]\nmatch = \"dt:azos,motor0\"\ndriver = \"MOTORDRV.ELF\"\nsafe_state = \"brake\"\ncommit_ns = 400000\ncompensate = \"stop\"\n\
+[device.gpio.50]\nmatch = \"dt:azos,valve\"\nsafe_state = \"low\"\n\
+[device.gpio.52]\nmatch = \"dt:azos,brake\"\nsafe_state = \"high\"\n\
+[device.pwm.3]\nmatch = \"dt:azos,servo\"\nsafe_state = \"low\"\n\
 [task.autorun]\nnodump = true\nsecurity_boundary = true\ntime_protection = true\ncaps = []\n\
 [policy.autorunself]\ndomain = \"autorun\"\ncreate_ports = false\n\
 [policy.jobsself]\ndomain = \"JOBS.ELF\"\ncreate_ports = false\n\

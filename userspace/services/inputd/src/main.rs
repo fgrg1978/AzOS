@@ -28,11 +28,11 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod focus;
 mod stream;
 
-use azos_devif::input::{EventRing, InputIdl, TrustedPage, RING_PAGES, RING_SLOTS};
+use azos_devif::input::{EventRing, InputIdl, TrustedHead, TrustedPage, RING_PAGES, RING_SLOTS};
 use azos_idl::MsgDesc;
 use azos_input_wire::event::{FOCUS_BYTES, FOCUS_OFFSET, STREAM_OFFSET};
 use azos_libsys as sys;
-use azos_rings::region::{RingSleep, RingStep, SpscRing, RING_HEAD};
+use azos_rings::region::{RingSleep, RingStep, SharedMap, SharedWords, SpscRing, RING_HEAD};
 use azos_srv::sys::Port;
 use azos_srv::{Handler, Idle, Server, State};
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -45,19 +45,12 @@ const SOURCE_RIGHTS: azos_abi::cap::CapPerms = azos_abi::cap::CapPerms::WRITE.un
 struct Sys {
     stream: Stream,
     /// Focus page: the focus word and the stream ring. This row's alone.
-    focus: usize,
-    /// Trusted-path page: its capability, and where that page is mapped.
+    focus: SharedWords<'static, FOCUS_BYTES>,
+    /// Trusted-path page: its capability, and its words.
     page: azos_abi::cap::HandleWord,
-    page_base: usize,
+    page_head: TrustedHead<'static>,
     /// Call right on this endpoint. Warrants are derived from it.
     source: azos_abi::cap::HandleWord,
-}
-
-impl Sys {
-    fn word(base: usize, off: usize) -> &'static AtomicU32 {
-        // SAFETY: `open_region` checked the mapping covers its words (`FOCUS_BYTES`). It stays mapped for the program's life.
-        unsafe { &*((base + off) as *const AtomicU32) }
-    }
 }
 
 impl Host for Sys {
@@ -74,15 +67,16 @@ impl Host for Sys {
     }
 
     fn make_ring(&mut self) -> Option<Ring> {
-        let (handle, base) = make_region(RING_PAGES)?;
-        SpscRing { base, cap: RING_SLOTS }.init();
-        Some(Ring { handle, base })
+        let (handle, map) = make_region(RING_PAGES)?;
+        let at = SpscRing::new(map, RING_SLOTS)?;
+        at.init();
+        Some(Ring { handle, at })
     }
 
     fn push(&mut self, ring: &Ring, word: u64) -> bool {
-        match (SpscRing { base: ring.base, cap: RING_SLOTS }).try_push(word) {
+        match ring.at.try_push(word) {
             RingStep::Blocked => {
-                EventRing::drop_one(ring.base);
+                EventRing::drop_one(ring.at.head());
                 false
             }
             // The holder polls and never announces a sleep.
@@ -91,25 +85,21 @@ impl Host for Sys {
     }
 
     fn note_loss(&mut self, ring: &Ring) {
-        EventRing::drop_one(ring.base);
+        EventRing::drop_one(ring.at.head());
     }
 
     fn close_ring(&mut self, ring: &Ring) {
-        EventRing::close(ring.base);
+        EventRing::close(ring.at.head());
     }
 
     fn revoke_ring(&mut self, ring: &Ring) {
         // Revoke takes the holder's copy with every derived copy, as a warrant's does.
         // While any copy lives the ring stays charged to this Domain, so a kept copy
         // must not outlive the grant. The handle given back is the replacement.
-        let left = match sys::Cap::<sys::targets::Shm>::from_raw(ring.handle) {
-            Some(mut c) => {
-                let _ = sys::caps::revoke(&mut c);
-                c.into_raw()
-            }
-            None => ring.handle,
-        };
-        let _ = sys::mem::release(left);
+        if let Some(mut c) = sys::Cap::<sys::targets::Shm>::from_raw(ring.handle) {
+            let _ = sys::caps::revoke(&mut c);
+            let _ = sys::mem::release(c);
+        }
     }
 
     fn derive_warrant(&mut self, generation: u32) -> Option<azos_abi::cap::HandleWord> {
@@ -128,11 +118,11 @@ impl Host for Sys {
     }
 
     fn note_sak(&mut self, now_ns: u64) {
-        TrustedPage::record(self.page_base, now_ns);
+        TrustedPage::record(self.page_head, now_ns);
     }
 
     fn set_focus(&mut self, generation: u32) {
-        Self::word(self.focus, FOCUS_OFFSET).store(generation, Ordering::Release);
+        self.focus.word::<AtomicU32, FOCUS_OFFSET>().store(generation, Ordering::Release);
     }
 
     fn log(&mut self, line: &[u8]) {
@@ -140,16 +130,17 @@ impl Host for Sys {
     }
 }
 
-fn make_region(pages: u64) -> Option<(azos_abi::cap::HandleWord, usize)> {
+/// Mapped until the handle is released. A ring's is, once its holder is gone and the service has dropped the ring.
+fn make_region(pages: u64) -> Option<(azos_abi::cap::HandleWord, SharedMap<'static>)> {
     let (cap, va) = sys::mem::create_mapped(pages, sys::SHM_RW).ok()?;
-    Some((cap.into_raw(), va.as_ptr() as usize))
+    // SAFETY: a new object of `pages` pages, mapped read-write, and nobody touches a ring or a page after its release.
+    let map = unsafe { SharedMap::from_mapping(va.as_ptr() as usize, pages as usize * sys::page_size()) }?;
+    Some((cap.into_raw(), map))
 }
 
-/// Kernel-owned region granted under `key` (`MemObj input.focus`).
-fn open_region(key: u32, bytes: usize) -> Option<(azos_abi::cap::HandleWord, usize)> {
+fn open_region(key: u32) -> Option<(azos_abi::cap::HandleWord, SharedMap<'static>)> {
     let cap = sys::caps::find::<sys::targets::Shm>(key).ok()?.raw();
-    let (va, mapped) = sys::map_region(key).ok()?;
-    (mapped >= bytes).then_some((cap, va as usize))
+    Some((cap, sys::shared_region(key).ok()?))
 }
 
 /// This row's endpoint. `READ` is the serving half. A warrant needs the call right and the right to lend it.
@@ -169,7 +160,7 @@ const STREAM: u64 = 2;
 
 struct Input {
     svc: Service<Sys>,
-    stream: SpscRing,
+    stream: SpscRing<'static>,
 }
 
 impl Handler<Port> for Input {
@@ -204,7 +195,8 @@ fn log(line: &[u8]) {
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     // No focus page: no focus word, so the drivers cannot be told who holds the keyboard and the console keeps it, and no stream. A grant would lend a ring nothing is routed to.
-    let Some((focus_cap, focus)) = open_region(azos_abi::cap::SHM_INPUT_FOCUS, FOCUS_BYTES) else {
+    let page = open_region(azos_abi::cap::SHM_INPUT_FOCUS).and_then(|(cap, map)| Some((cap, map.words()?, Stream::new(map)?)));
+    let Some((focus_cap, focus, stream)) = page else {
         log(b"[inputd] the row grants no focus page (MemObj input.focus): the console keeps the keyboard\n");
         sys::exit(1);
     };
@@ -212,11 +204,12 @@ fn main() -> ! {
         log(b"[inputd] the row grants no call right to lend on endpoint.input\n");
         sys::exit(1);
     };
-    let Some((page, page_base)) = make_region(1) else {
+    let Some((page, page_head)) = make_region(1).and_then(|(cap, map)| Some((cap, map.words()?))) else {
         log(b"[inputd] no memory object for the trusted-path page\n");
         sys::exit(1);
     };
-    let mut svc = Service::new(Sys { stream: Stream::new(focus), focus, page, page_base, source }, azos_limits::COMPOSITOR, azos_limits::INPUTD_FOCUS_HOLD_MS as u32);
+    let bell = stream.ring;
+    let mut svc = Service::new(Sys { stream, focus, page, page_head, source }, azos_limits::COMPOSITOR, azos_limits::INPUTD_FOCUS_HOLD_MS as u32);
     svc.attach();
     let Ok(port) = Port::create() else {
         log(b"[inputd] no event port\n");
@@ -226,14 +219,12 @@ fn main() -> ! {
         log(b"[inputd] the calls on endpoint.input reach no port\n");
         sys::exit(1);
     }
-    let bell = sys::CapRef::from_raw(focus_cap);
-    if !bell.is_some_and(|r| port.bind_doorbell(r, (STREAM_OFFSET + RING_HEAD) as u32, STREAM).is_ok()) {
+    if !sys::CapRef::from_raw(focus_cap).is_some_and(|r| port.bind_doorbell(r, (STREAM_OFFSET + RING_HEAD) as u32, STREAM).is_ok()) {
         log(b"[inputd] the stream's doorbell reaches no port: nothing is delivered\n");
         sys::exit(1);
     }
-    let stream = Stream::new(focus).ring;
     // SAFETY: once, on the only thread.
-    let input = unsafe { INPUT.install(Input { svc, stream }) };
+    let input = unsafe { INPUT.install(Input { svc, stream: bell }) };
     log(b"[inputd] AzOS input server (Input on endpoint.input)\n");
     Server::new(port).run(input)
 }

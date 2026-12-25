@@ -419,7 +419,7 @@ impl Proc for LinuxAbi {
     }
 
     fn spawn_peer_raw(&self) -> Option<bool> {
-        match unsafe { syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) } {
+        match fork() {
             0 => Some(true),
             pid if pid > 0 => Some(false),
             _ => None,
@@ -1173,7 +1173,7 @@ impl Net for LinuxAbi {
     fn net_ready(&self) -> bool { true }
 
     fn net_setup(&self, local_port: u16, peer_port: u16) -> Result<(), i64> {
-        // `127.0.0.1` is Linux loopback. AzOS uses its own IP: local delivery requires `dst == our_ip`, and 127.0.0.0/8 is not local.
+        // `127.0.0.1` here, the node's own address on AzOS: both are delivered inside the node.
         // `lo` starts down. The child brings it up too, and that is harmless.
         bring_lo_up();
 
@@ -1688,7 +1688,7 @@ fn futex_wait(addr: usize, expected: u32, timeout: *const Timespec) -> isize {
     unsafe { syscall4(SYS_FUTEX, addr, FUTEX_WAIT, expected as usize, timeout as usize) }
 }
 
-use azos_libsys::{RingSleep, RingStats, RingStep, SpscRing};
+use azos_libsys::{RingSleep, RingStats, RingStep, SharedMap, SpscRing};
 
 /// `azos_libsys::ring_sleep`, with `futex` where AzOS has notify.
 fn ring_sleep(s: RingSleep, woke: impl FnOnce(), stats: &mut RingStats) {
@@ -1708,7 +1708,7 @@ fn ring_push(r: &SpscRing, v: u64, stats: &mut RingStats) {
             #[cfg(feature = "ring-stream-canary")]
             RingStep::Done => {
                 stats.wakes += 1;
-                let _ = futex_wake(r.base, 1);
+                let _ = futex_wake(r.base(), 1);
                 return;
             }
             #[cfg(not(feature = "ring-stream-canary"))]
@@ -1739,28 +1739,26 @@ fn ring_pop(r: &SpscRing, stats: &mut RingStats) -> u64 {
 }
 
 /// Server half, `serve.rs`'s `ring_serve`: pop, answer per tag, return on `TAG_STOP`.
-fn ring_serve(abi: &impl Abi, base: usize) {
+fn ring_serve(abi: &impl Abi, req: &SpscRing<'_>, resp: &SpscRing<'_>) {
     use super::ipc_proto::ring;
-    let req = SpscRing { base, cap: ring::RING_CAP };
-    let resp = SpscRing { base: base + ring::RING_RESP_OFFSET, cap: ring::RING_CAP };
     let mut st = RingStats::default();
     let (mut items, mut ops0) = (0u64, 0u64);
     loop {
-        let v = ring_pop(&req, &mut st);
+        let v = ring_pop(req, &mut st);
         match v >> 56 {
-            ring::TAG_PING => ring_push(&resp, v.wrapping_add(1), &mut st),
+            ring::TAG_PING => ring_push(resp, v.wrapping_add(1), &mut st),
             ring::TAG_STREAM => {
                 if items == 0 { ops0 = st.waits + st.wakes; }
                 items += 1;
             }
             ring::TAG_STREAM_END => {
                 let ops = (st.waits + st.wakes).saturating_sub(ops0);
-                ring_push(&resp, (items << 32) | (ops & 0xFFFF_FFFF), &mut st);
-                ring_push(&resp, abi.current_cpu().unwrap_or(u64::MAX), &mut st);
+                ring_push(resp, (items << 32) | (ops & 0xFFFF_FFFF), &mut st);
+                ring_push(resp, abi.current_cpu().unwrap_or(u64::MAX), &mut st);
                 items = 0;
             }
             ring::TAG_STOP => {
-                ring_push(&resp, ring::RING_STOP_ACK, &mut st);
+                ring_push(resp, ring::RING_STOP_ACK, &mut st);
                 return;
             }
             _ => {}
@@ -1768,25 +1766,33 @@ fn ring_serve(abi: &impl Abi, base: usize) {
     }
 }
 
+/// What `make` finds in `len` zeroed bytes that a forked child shares, or the refusal's `errno`.
+fn shared<T>(len: usize, make: fn(SharedMap<'static>) -> Option<T>) -> Result<T, isize> {
+    // SAFETY: a new mapping where the kernel chooses.
+    let va = unsafe { syscall6(SYS_MMAP, 0, len, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0) };
+    if va < 0 { return Err(va); }
+    // SAFETY: the pages just mapped, which nothing unmaps, and only the two sides' rings touch them.
+    unsafe { SharedMap::from_mapping(va as usize, len) }.and_then(make).ok_or(-1)
+}
+
+/// 0 in the child, its pid here, or an `errno`.
+fn fork() -> isize {
+    // SAFETY: no stack and no thread pointer are given: the child runs on its own copy of this single thread's memory.
+    unsafe { syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) }
+}
+
 /// Twin of `main.rs` `ring_lanes` (`notify-wake-empty`, `notify-wait-eagain`, `ring-pingpong`, `ring-stream`): same pure ring, protocol, counts and canary. Notify on the head word before any peer (holds 0, expected 1): wake 0, wait `-EAGAIN`, unmapped wake `-EFAULT` (-14).
 /// AzOS's server is `VSSRV.ELF` and receives `Cap<Shm>` by fast IPC. Linux forks a child after `MAP_SHARED | MAP_ANONYMOUS`. That setup is outside every measured batch.
 pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::{batch, N_VDSO, PAGE};
     use super::ipc_proto::ring::*;
-    use super::ipc::{N_RING, N_RING_STREAM, N_RING_WARM, RING_CANARY_DIVISOR};
-    use super::{fail_line, put_u, report};
+    use super::{fail_line, ipc::{N_RING, N_RING_STREAM, N_RING_WARM, RING_CANARY_DIVISOR}, put_u, report};
 
-    let va = unsafe {
-        syscall6(SYS_MMAP, 0, PAGE as usize, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0)
-    };
-    if va < 0 { fail_line(abi, b"ring mmap shared", va as i64); return; }
-    let va = va as usize;
-    let req = SpscRing { base: va, cap: RING_CAP };
-    let resp = SpscRing { base: va + RING_RESP_OFFSET, cap: RING_CAP };
+    let Ok((req, resp)) = shared(PAGE as usize, ring_pair).map_err(|e| fail_line(abi, b"ring mmap shared", e as i64)) else { return };
     req.init();
     resp.init();
 
-    let w0 = req.base;
+    let w0 = req.base();
     let t_wk = batch(N_VDSO, || { core::hint::black_box(futex_wake(w0, 1)); });
     let t_wt = batch(N_VDSO, || { core::hint::black_box(futex_wait(w0, 1, core::ptr::null())); });
     if futex_wake(w0, 1) != 0 || futex_wait(w0, 1, core::ptr::null()) != EAGAIN {
@@ -1799,8 +1805,8 @@ pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
         fail_line(abi, b"notify on an unmapped address", futex_wake(0x1000, 1) as i64);
     }
 
-    match unsafe { syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) } {
-        0 => { ring_serve(abi, va); exit(0) }
+    match fork() {
+        0 => { ring_serve(abi, &req, &resp); exit(0) }
         pid if pid > 0 => {}
         rc => { fail_line(abi, b"ring server fork", rc as i64); return; }
     }
@@ -1894,22 +1900,16 @@ pub fn ring_lanes(abi: &impl Abi, floor_ns: u64) {
     }
 }
 
-use azos_libsys::SpscBytes;
-
 /// Twin of `main.rs` `frame_lanes`: same `SpscBytes` / `BytesProducer` / `frame_consume`, forked child producing, `futex` for notify, `MAP_SHARED | MAP_ANONYMOUS` of the same size.
 pub fn frame_lanes(abi: &impl Abi, floor_ns: u64) {
     use super::bench_core::batch;
     use super::ipc_proto::frame::*;
-    use super::ipc::{frame_consume, frame_report, FrameRun, N_FRAMES};
-    use super::fail_line;
+    use super::{fail_line, ipc::{frame_consume, frame_report, FrameRun, N_FRAMES}};
     use azos_libsys::{BytesProducer, Publish};
-    // SAFETY: a new mapping where the kernel chooses.
-    let va = unsafe { syscall6(SYS_MMAP, 0, FRAME_RING_BYTES, PROT_READ_WRITE, MAP_SHARED_ANONYMOUS, usize::MAX, 0) };
-    if va < 0 { fail_line(abi, b"frame mmap shared", va as i64); return; }
-    let r = SpscBytes { base: va as usize, cap: FRAME_RING_SLOTS, slot_bytes: FRAME_SLOT_BYTES };
+    let Ok(r) = shared(FRAME_RING_BYTES, frame_ring).map_err(|e| fail_line(abi, b"frame mmap shared", e as i64)) else { return };
     // Producer side is set up before the fork, as VSSRV does before answering the setup call.
     let mut p = BytesProducer::new(r);
-    match unsafe { syscall5(SYS_CLONE, SIGCHLD, 0, 0, 0, 0) } {
+    match fork() {
         0 => {
             let mut st = RingStats::default();
             let mut i = 0u64;
@@ -1932,7 +1932,7 @@ pub fn frame_lanes(abi: &impl Abi, floor_ns: u64) {
                 };
                 if pr == Publish::Wake {
                     st.wakes += 1;
-                    let _ = futex_wake(r.base, 1);
+                    let _ = futex_wake(r.base(), 1);
                 }
                 i += 1;
             }
@@ -2208,6 +2208,29 @@ pub fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
         syscall1(SYS_CLOSE, wr as usize);
     }
     ring.destroy();
+}
+
+/// Twin of `ring_setup_lanes`: `io_uring_setup`, its three `mmap`s, their `munmap`s and the `close`. The kernel frees the ring's pages from a work item, after the `close` returned: that part is not in the number.
+pub fn ring_setup_lanes(abi: &impl Abi, floor_ns: u64) {
+    use super::bench_core::batch;
+    use super::ioring::{label_n, N_RING_SETUPS, RING_SETUP_SIZES};
+    use super::{put_i, report};
+
+    for &n in RING_SETUP_SIZES.iter() {
+        let mut bad = 0i64;
+        let t = batch(N_RING_SETUPS, || match Uring::setup_sized(n) {
+            Ok(ring) => ring.destroy(),
+            Err(rc) => bad = rc as i64,
+        });
+        if bad != 0 {
+            abi.write(b"[VSBENCH] ring-setup: FAIL rc=");
+            put_i(abi, bad);
+            abi.write(b" (create)\n");
+            continue;
+        }
+        let (label, len) = label_n(b"ring-setup x", n);
+        report(abi, &label[..len], t, N_RING_SETUPS, floor_ns);
+    }
 }
 
 /// Twin of `ioring_deep_lanes`: `ioring-deep xN`, NOP batches on one io_uring of 1024 submission entries (and its default 2048 completions).

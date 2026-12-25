@@ -49,8 +49,8 @@ ROBOT_ONLY = {"FLIGHT", "BEHAVIOR", "REFLEX", "COMPCLI"}
 # AUDIOD: the audio server's row is in the topology where Kconfig AUDIOD is y
 # (needs DRV_VIRTIO_SND; n on embedded, robot and industrial), and its image
 # default is that symbol (`default = "AUDIOD"` in its metadata).
-# The component manager supervises every ring-3 row. SSHD is off in every
-# profile (Kconfig SSHD: default n), so its image is off too.
+# The component manager supervises every ring-3 row. SSHD is on only in
+# the server preset, so its image is off here too.
 ALWAYS = {"COMPMGR"}
 ALWAYS_EMBEDDED = ALWAYS
 FAILS = []

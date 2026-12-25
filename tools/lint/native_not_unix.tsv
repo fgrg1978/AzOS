@@ -48,7 +48,6 @@ src	crates/core/mm/src/cow.rs	personality_word	1
 src	crates/core/mm/src/pager_fault.rs	personality_word	2
 src	crates/core/mm/src/pager_ops.rs	personality_word	5
 src	crates/core/mm/src/pager_reclaim.rs	personality_word	1
-src	crates/core/personality/src/driver_env.rs	personality_word	1
 src	crates/core/sched/src/exit_note.rs	personality_word	7
 src	crates/core/sched/src/futex.rs	personality_word	1
 src	crates/core/sched/src/group.rs	personality_word	2

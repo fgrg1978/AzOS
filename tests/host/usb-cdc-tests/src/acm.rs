@@ -150,6 +150,20 @@ fn an_acm_function_comes_up() {
     assert_eq!(after, vec![(0x80, 6)]);
 }
 
+/// RNDIS has the class and subclass of a modem. A network adapter is no serial port.
+#[test]
+fn rndis_is_no_serial_port() {
+    let d = rndis_then_ecm_device();
+    {
+        let mut d = d.borrow_mut();
+        d.more_configs.clear();
+        *d.dev_desc.last_mut().unwrap() = 1;
+    }
+    let b = Bench::new(d);
+    assert_eq!(b.dev.borrow().configuration, 2, "the only configuration is selected");
+    assert_eq!(b.state(), State::Idle, "a serial port on a network adapter");
+}
+
 #[test]
 fn a_function_whose_union_names_another_data_interface_is_failed() {
     let mut f = AcmFn::new();
@@ -422,4 +436,16 @@ fn a_composite_device_gives_each_function_to_its_own_driver() {
     assert_eq!(&buf[..n], &f[..]);
     let got: Vec<u8> = sink.chunks.iter().flat_map(|c| c.bytes().to_vec()).collect();
     assert_eq!(got, b"serial");
+}
+
+/// The controller never confirms the Disable Slot of the unplug.
+#[test]
+fn unstopped_acm_buffer_kept() {
+    let mut b = Bench::new(acm_device());
+    let held = b.rig.hw.live_regions();
+    b.rig.hw.stop_answering();
+    b.rig.hw.detach_root(1);
+    b.until(|b| b.state() == State::Idle, 500);
+    assert_eq!(b.state(), State::Idle);
+    assert_eq!((b.rig.hw.leaked(), b.rig.hw.live_regions()), (1, held));
 }

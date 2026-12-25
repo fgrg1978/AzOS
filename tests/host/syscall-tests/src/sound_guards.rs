@@ -21,7 +21,7 @@ use azos_devif::{key, outcome, Lent, Out, Sound, SoundIdl};
 use azos_drv_virtio::virtio::snd::fake;
 use azos_idl::{header, MsgDesc, Writer, MSG_VERSION};
 use azos_ipc::memobj::{memobj_create_cap, memobj_describe_ref, memobj_page_phys_ref, memobj_release_cap, MemPerms, MemSpec};
-use azos_rings::region::{RingStep, SpscSlots};
+use azos_rings::region::{RingStep, SharedMap, SpscSlots};
 use crate::khost::Caller;
 use crate::sound_host::{self as host, Server};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
@@ -162,9 +162,11 @@ impl Client {
     }
 }
 
-fn ring(r: u32) -> SpscSlots<4> {
+fn ring(r: u32) -> SpscSlots<'static, 4> {
     let phys = memobj_page_phys_ref(r, 0).expect("live").expect("a page");
-    SpscSlots { base: azos_mm::addr::phys_to_virt(phys), cap: SLOTS }
+    // SAFETY: the host's memory backs the page for the process's life, and only the two ends' rings touch it.
+    let map = unsafe { SharedMap::from_mapping(azos_mm::addr::phys_to_virt(phys), azos_arch::PAGE_SIZE) };
+    SpscSlots::new(map.expect("a page"), SLOTS).expect("it fits a page")
 }
 
 fn pump() {

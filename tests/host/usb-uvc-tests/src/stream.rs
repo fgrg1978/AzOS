@@ -76,8 +76,7 @@ impl<const SZ: usize> Bench<SZ> {
         let mut rig = Rig::new();
         rig.usb.set_fault_ban(true);
         let ring: &'static Ring<SZ> = Box::leak(Box::new(Ring::<SZ>::new(Policy::OverwriteOldest)));
-        let buffers: Vec<usize> = (0..4).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
-        ring.install(&buffers).expect("buffers for the pool");
+        ring.install((0..4).map(|_| Box::leak(Box::new([0u8; SZ])))).expect("buffers for the pool");
         let uvc = RefCell::new(Uvc::new(rig.hw.mem(), rig.hw.clock(), &rig.rings[..], ring, want, stamp));
         rig.hw.attach_root(1, dev.clone());
         Bench { rig, ring, uvc, dev, cam, fid: false }
@@ -445,12 +444,13 @@ fn a_camera_that_sets_eof_loses_a_frame_whose_last_payload_never_came() {
 fn a_ring_that_refuses_a_slot_costs_that_frame_only() {
     let mut b = streaming();
     // Another producer holds the ring for a while.
-    let held = b.ring.claim().expect("the capture task's claim");
-    held[0] = 1;
+    let ring = b.ring;
+    let mut held = ring.claim().expect("the capture task's claim");
+    held.bytes()[0] = 1;
     b.send_frame(&jpeg(1, 300), 100);
     assert!(b.take().is_none());
     assert_eq!(b.uvc.borrow().stats().refused, 1);
-    b.ring.abort();
+    drop(held);
     let g = jpeg(2, 300);
     b.send_frame(&g, 100);
     assert_eq!(b.take().map(|t| t.0), Some(g));
@@ -505,6 +505,21 @@ fn unplugging_a_streaming_camera_frees_the_driver_for_the_next() {
     b.send_frame(&jpeg(0, 200), 100);
     b.send_frame(&jpeg(1, 200), 100);
     assert_eq!(b.take().map(|t| t.0), Some(jpeg(1, 200)));
+}
+
+/// Mutant `usb-uvc-cleanup-keeps-frame`.
+#[test]
+fn unplug_mid_frame_frees_slot() {
+    let mut b = streaming();
+    let mut p = b.frame_payloads(&jpeg(1, 300), 100, true);
+    p.pop();
+    b.send(&p);
+    assert!(b.ring.claim().is_none(), "the driver holds the slot of the frame in progress");
+    b.ring.detach(CONSUMER);
+    b.rig.hw.detach_root(1);
+    assert!(b.until(|b| b.state() == State::Idle, 400), "{:?}", b.state());
+    assert!(b.ring.claim().is_some(), "another producer can write");
+    assert_eq!(b.ring.produced(), 0);
 }
 
 #[test]
@@ -844,4 +859,26 @@ fn a_camera_that_fails_while_starting_gives_its_pipe_back() {
     assert!(held.is_none_or(|e| e == 0), "the endpoint is dropped, the bandwidth is free");
     dev.borrow_mut().stall_requests.clear();
     assert!(b.until(|b| b.state() == State::Streaming, 5_000), "{:?}", b.state());
+}
+
+/// The controller never confirms the Disable Slot of the unplug.
+#[test]
+fn unstopped_stream_buffers_kept() {
+    let mut b = streaming();
+    let held = b.rig.hw.live_regions();
+    b.rig.hw.stop_answering();
+    b.rig.hw.detach_root(1);
+    b.until(|b| b.state() == State::Idle, 500);
+    assert_eq!(b.state(), State::Idle);
+    assert_eq!((b.rig.hw.leaked(), b.rig.hw.live_regions()), (2, held));
+}
+
+/// The stop of an idle stream goes unconfirmed: the camera is failed, and its buffers are not queued again.
+#[test]
+fn unstopped_stream_not_restarted() {
+    let mut b = streaming();
+    b.rig.hw.stop_answering();
+    b.ring.detach(CONSUMER);
+    // The next look at a dead controller takes the camera away.
+    assert!(b.until(|b| b.state() == State::Failed(Fail::Pipe), (IDLE_STOP_US / 1000) as u32 + 50));
 }

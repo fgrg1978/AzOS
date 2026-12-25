@@ -41,8 +41,6 @@ ROOT = azos_tools.ROOT
 BASELINE = "tools/lint/comment_ratio.tsv"
 SCOPE = ("crates/", "kernel/", "arch/", "userspace/")
 PRUNE = {"target", "third_party"}
-# Compiled inside relibc's own package, so no Cargo.toml of its own (as in unsafe_budget.py).
-EXTRA_CRATES = ("userspace/lib/relibc-azos/overlay",)
 TARGET_PERMILLE = 150
 KINDS = ("doc", "inner", "plain")
 MIN_LINES = 40
@@ -86,11 +84,11 @@ def tracked_rs(root):
 
 
 def crate_of(root, rel, cache):
-    """The nearest Cargo.toml's directory, an EXTRA_CRATES tree, or (no crate) the file's own directory."""
+    """The nearest Cargo.toml's directory, or (no crate) the file's own directory."""
     start = os.path.dirname(rel)
     if start not in cache:
         d = start
-        while d and not (os.path.isfile(os.path.join(root, d, "Cargo.toml")) or d in EXTRA_CRATES):
+        while d and not os.path.isfile(os.path.join(root, d, "Cargo.toml")):
             d = os.path.dirname(d)
         cache[start] = d or start
     return cache[start]

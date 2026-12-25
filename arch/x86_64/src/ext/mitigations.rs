@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Prefer a published architectural bit. The family/model table is only for a bug that has no such bit.
 //! In the tree: eIBRS or AutoIBRS, otherwise retpoline; `BHI_DIS_S` (SPEC_CTRL bit 10), otherwise the BHB-clearing loop on syscall entry and VM exit; an RSB fill on VM exit (every entry for retpoline, one round for PBRSB on eIBRS) and after an IBPB that keeps return predictions; `verw` for MDS, TAA and RFDS; GDS left on; the Zenbleed `DE_CFG` bit.
-//! L1TF is PTE inversion. A not-present PTE holds no frame address, and frame 0 is never allocated. KPTI, the return thunk and safe-RET are not in the tree.
+//! L1TF is PTE inversion. A not-present PTE holds no frame address, and frame 0 is never allocated. Meltdown is a root of its own for ring 3 (`mmu::isolate`). The return thunk and safe-RET are not in the tree.
 
 use azos_arch_api::isa::ExtPolicy;
 use azos_arch_api::vuln::{open_mask, refusal, Label, Refusal, BEYOND_PLAN};
@@ -244,6 +244,8 @@ const ZENBLEED_FIXED_UCODE: &[(u16, u32)] = &[
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Policies {
     pub meltdown: ExtPolicy,
+    /// Kconfig `X86_ISOLATE_KERNEL`: how Meltdown is closed where `meltdown` is `probe`. `Require` isolates every core.
+    pub isolate: ExtPolicy,
     pub l1tf: ExtPolicy,
     pub mds_taa: ExtPolicy,
     pub rfds: ExtPolicy,
@@ -258,7 +260,7 @@ pub struct Policies {
 impl Policies {
     pub const fn all(p: ExtPolicy) -> Self {
         Policies {
-            meltdown: p, l1tf: p, mds_taa: p, rfds: p, gds: p, spectre_v2: p, bhi: p, retbleed: p,
+            meltdown: p, isolate: p, l1tf: p, mds_taa: p, rfds: p, gds: p, spectre_v2: p, bhi: p, retbleed: p,
             srso: p, zenbleed: p,
         }
     }
@@ -290,6 +292,8 @@ pub enum Method {
     DeCfg,
     /// L1TF: a not-present PTE holds no frame address.
     NoStaleFrame,
+    /// Meltdown: the kernel is not mapped while ring 3 runs.
+    Isolate,
 }
 
 impl Label for Method {
@@ -304,6 +308,7 @@ impl Label for Method {
             Method::Microcode => "microcode",
             Method::DeCfg => "de-cfg",
             Method::NoStaleFrame => "pte-inversion",
+            Method::Isolate => "isolate",
         }
     }
 }
@@ -371,6 +376,8 @@ pub struct Plan {
     pub de_cfg_zenbleed: bool,
     /// Clear IA32_MCU_OPT_CTRL.GDS_MITG_DIS. Enabling the mitigation means clearing the disable bit.
     pub gds_enable: bool,
+    /// Ring 3 runs on a root without the kernel.
+    pub isolate: bool,
 }
 
 impl Plan {
@@ -385,6 +392,7 @@ impl Plan {
         rsb_fill_on_exit: 0,
         de_cfg_zenbleed: false,
         gds_enable: false,
+        isolate: false,
     };
 
     /// The `X86_USER_MIT` word. Bit 0 is `verw` on exit. Bytes 1 and 2 are the loop's inner and outer counts, or 0 when the loop is off. Byte 3 is the VM-exit RSB fill count.
@@ -394,12 +402,13 @@ impl Plan {
     }
 
     const RETPOLINE: u64 = 1 << 51;
+    const ISOLATE: u64 = 1 << 52;
 
-    /// The plan in one word, for [`Plan::beyond`]: [`Plan::user_mit`], the SPEC_CTRL bits from 32, the four switches from 48.
+    /// The plan in one word, for [`Plan::beyond`]: [`Plan::user_mit`], the SPEC_CTRL bits from 32, the switches from 48.
     pub const fn word(&self) -> u64 {
         let retpoline = if matches!(self.thunk, ThunkMode::Retpoline) { Self::RETPOLINE } else { 0 };
         self.user_mit() as u64 | (self.spec_ctrl & 0xFFFF) << 32 | (self.efer_aibrs as u64) << 48 | (self.de_cfg_zenbleed as u64) << 49
-            | (self.gds_enable as u64) << 50 | retpoline
+            | (self.gds_enable as u64) << 50 | retpoline | if self.isolate { Self::ISOLATE } else { 0 }
     }
 
     /// Does the plan `mine` ask for something the plan `applied` does not do?
@@ -429,12 +438,14 @@ impl Report {
     }
 
     /// [`open_mask`] of a CPU that wants `mine` under a kernel that applies `applied`, and whether a `require`d choice is open.
-    /// What the plan lacks is not traced to its choice: with any choice `require`d, a CPU the plan falls short of stays out.
+    /// What the plan lacks is not traced to its choice: with any choice `require`d, a CPU the plan falls short of stays out. One that needs the isolation always does.
     pub fn exposure(&self, p: &Policies, mine: &Plan, applied: u64) -> (u64, bool) {
         // The thunk is retpoline in a plan that asks for nothing too: it counts only for a core that needs it.
         let unneeded = if self.spectre_v2 == Verdict::Mitigated(Method::Retpoline) { 0 } else { Plan::RETPOLINE };
         let beyond = Plan::beyond(mine.word() & !unneeded, applied);
-        (open_mask(self.rows()) | if beyond { BEYOND_PLAN } else { 0 }, self.refusal(p).is_some() || (beyond && p.any_required()))
+        // Nothing on that CPU would stand between a program and the kernel's memory, and the boot CPU's roots are single: it stays out under any policy.
+        let bare = mine.isolate && applied & Plan::ISOLATE == 0;
+        (open_mask(self.rows()) | if beyond { BEYOND_PLAN } else { 0 }, self.refusal(p).is_some() || bare || (beyond && p.any_required()))
     }
 
     /// A `require` choice this CPU still leaves vulnerable.
@@ -453,6 +464,14 @@ impl Report {
             ("zenbleed", "X86_MIT_ZENBLEED", p.zenbleed, self.zenbleed),
         ])
     }
+
+    /// PTE inversion holds only while frame 0 is reserved: a not-present entry names it.
+    pub fn with_frame0(mut self, frame0_free: bool) -> Self {
+        if frame0_free && self.l1tf == Verdict::Mitigated(Method::NoStaleFrame) {
+            self.l1tf = Verdict::Vulnerable("frame 0 is allocatable");
+        }
+        self
+    }
 }
 
 
@@ -460,7 +479,7 @@ impl Report {
 pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     let mut plan = Plan::NONE;
 
-    let meltdown = gate(pol.meltdown, || meltdown(pr));
+    let meltdown = gate(pol.meltdown, || meltdown(pr, pol));
     let l1tf = gate(pol.l1tf, || l1tf(pr));
     let (mds, taa) = if pol.mds_taa == ExtPolicy::Never {
         (Verdict::Off, Verdict::Off)
@@ -501,6 +520,7 @@ pub fn decide(pr: &Probe, pol: &Policies) -> (Report, Plan) {
     };
     plan.verw_on_exit = [mds, taa, rfds].contains(&Verdict::Mitigated(Method::Verw));
     plan.de_cfg_zenbleed = zenbleed == Verdict::Mitigated(Method::DeCfg);
+    plan.isolate = meltdown == Verdict::Mitigated(Method::Isolate) || pol.isolate == ExtPolicy::Require;
     plan.gds_enable = gds == Verdict::Mitigated(Method::Microcode) && pr.mcu_opt_ctrl & MCU_OPT_GDS_MITG_DIS != 0;
 
     (Report { meltdown, l1tf, mds, taa, rfds, gds, spectre_v2, bhi, retbleed, srso, zenbleed }, plan)
@@ -513,20 +533,24 @@ fn gate(p: ExtPolicy, f: impl FnOnce() -> Verdict) -> Verdict {
 /// No table covers this vendor. Do not call the core safe.
 const UNKNOWN_VENDOR: Verdict = Verdict::Unknown("unknown CPU vendor: no documented mitigation state");
 
-fn meltdown(pr: &Probe) -> Verdict {
+fn meltdown(pr: &Probe, pol: &Policies) -> Verdict {
     if pr.amd_like() {
         return Verdict::NotAffected("AMD and Hygon cores do not speculate past the privilege check");
     }
-    if !pr.intel() {
-        return UNKNOWN_VENDOR;
-    }
-    if pr.cap(arch_cap::RDCL_NO) {
+    if pr.intel() && pr.cap(arch_cap::RDCL_NO) {
         return Verdict::NotAffected("ARCH_CAPABILITIES.RDCL_NO");
     }
     if pr.intel_model_in(INTEL_NO_SPECULATION) {
         return Verdict::NotAffected("in-order core");
     }
-    Verdict::Vulnerable("KPTI is not in the tree")
+    // `require` refuses the core: a level that asks for it does not run beside the defect, closed or not.
+    if pol.meltdown == ExtPolicy::Probe && pol.isolate.allowed() {
+        return Verdict::Mitigated(Method::Isolate);
+    }
+    if !pr.intel() {
+        return UNKNOWN_VENDOR;
+    }
+    Verdict::Vulnerable("a user load reads past the privilege check, and the kernel is mapped while ring 3 runs")
 }
 
 fn l1tf(pr: &Probe) -> Verdict {
@@ -786,7 +810,7 @@ pub fn probe() -> Probe {
     Probe::new(&leaves, arch_caps, mcu_opt_ctrl, ucode_rev)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_os = "none"))]
 /// Boot CPU, once, before any other CPU runs.
 /// `verw` shows up immediately. MSR writes wait for [`apply_this_cpu`]. The thunk waits for [`patch_thunk`].
 pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
@@ -798,6 +822,7 @@ pub fn select(pol: &Policies) -> (Probe, Report, Plan) {
     GDS_ENABLE.store(plan.gds_enable, Ordering::Relaxed);
     X86_USER_MIT.store(plan.user_mit(), Ordering::Release);
     super::qos::set_ibpb_rsb_fill(pr.ibpb_leaves_returns());
+    crate::mmu::isolate::decide(plan.isolate);
     APPLIED.store(plan.word(), Ordering::Release);
     (pr, report, plan)
 }
@@ -979,13 +1004,13 @@ mod tests {
 
 
     #[test]
-    fn nehalem_haswell_skylake_take_retpoline_and_are_meltdown_vulnerable() {
+    fn intel_before_eibrs_takes_retpoline() {
         for (name, p) in [("nehalem", nehalem()), ("haswell", intel(0x3C)), ("skylake", skylake())] {
             let (r, plan) = decide(&p, &PROBE);
             assert_eq!(r.spectre_v2, Verdict::Mitigated(Method::Retpoline), "{name}: no eIBRS without IBRS_ALL");
             assert_eq!(plan.thunk, ThunkMode::Retpoline, "{name}");
             assert_eq!(plan.spec_ctrl, 0, "{name}: legacy IBRS is not written");
-            assert_eq!(r.meltdown.label(), "vulnerable", "{name}: no RDCL_NO");
+            assert_eq!((r.meltdown, plan.isolate), (Verdict::Mitigated(Method::Isolate), true), "{name}: no RDCL_NO");
             assert_eq!(r.l1tf, Verdict::Mitigated(Method::NoStaleFrame), "{name}");
             assert_eq!(r.srso.label(), "not-affected", "{name}");
             assert_eq!(r.zenbleed.label(), "not-affected", "{name}");
@@ -1177,6 +1202,18 @@ mod tests {
     }
 
     #[test]
+    fn l1tf_require_refuses_free_frame0() {
+        let req = Policies { l1tf: ExtPolicy::Require, ..PROBE };
+        let (r, _) = decide(&skylake(), &req);
+        assert_eq!(r.l1tf, Verdict::Mitigated(Method::NoStaleFrame));
+        assert_eq!(r.with_frame0(false).refusal(&req), None, "frame 0 reserved");
+        let f = r.with_frame0(true).refusal(&req).expect("an allocatable frame 0 breaks PTE inversion");
+        assert_eq!((f.name, f.symbol), ("l1tf", "X86_MIT_L1TF"));
+        assert_eq!(r.with_frame0(true).refusal(&PROBE), None, "probe reports, never refuses");
+        assert_eq!(decide(&genoa(), &req).0.with_frame0(true).refusal(&req), None, "not an Intel core");
+    }
+
+    #[test]
     fn rsb_fill_per_cpu() {
         let fill = |p: Probe| decide(&p, &PROBE).1.rsb_fill_on_exit;
         assert_eq!(fill(skylake()), RSB_FILL_ALL, "retpoline: every entry");
@@ -1206,12 +1243,39 @@ mod tests {
         assert!(!skylake().ibpb_leaves_returns() && !icelake_server().ibpb_leaves_returns());
     }
 
+    /// Which cores ring 3 is isolated on, under each pair of choices.
+    ///
+    /// **Mutation.** Isolate under `require` too: a Separation build boots on the core it must refuse, red.
+    #[test]
+    fn meltdown_is_isolated_or_refused() {
+        let with = |meltdown, isolate| Policies { meltdown, isolate, ..PROBE };
+        let (never, probe, require) = (ExtPolicy::Never, ExtPolicy::Probe, ExtPolicy::Require);
+        for affected in [nehalem(), intel(0x3C), skylake(), intel(0x5C), cpu(Vendor::Unknown, 6, 1)] {
+            let of = |pol: Policies| { let (r, p) = decide(&affected, &pol); (r.meltdown.open().is_some(), p.isolate, r.refusal(&pol).is_some()) };
+            assert_eq!(of(with(probe, probe)), (false, true, false), "{:?}", affected.ident);
+            assert_eq!(of(with(probe, never)), (true, false, false), "said to be open: {:?}", affected.ident);
+            assert_eq!(of(with(require, probe)), (true, false, true), "refused although it could be isolated: {:?}", affected.ident);
+            assert_eq!(of(with(never, probe)), (false, false, false), "not looked at");
+        }
+        for spared in [icelake_server(), sapphire_rapids(), rome(), genoa(), intel(0x1C)] {
+            let isolated = |isolate| decide(&spared, &with(probe, isolate)).1.isolate;
+            assert_eq!((isolated(probe), isolated(require)), (false, true), "{:?}", spared.ident);
+        }
+        let mine = decide(&skylake(), &PROBE).1;
+        assert!(Plan::beyond(mine.word(), Plan { isolate: false, ..mine }.word()), "a core that needs it under a boot CPU that does not");
+        let joins = |cpu: &Probe, boot: &Probe| {
+            let (r, plan) = decide(cpu, &PROBE);
+            !r.exposure(&PROBE, &plan, decide(boot, &PROBE).1.word()).1
+        };
+        assert!(!joins(&skylake(), &icelake_server()), "it would run programs beside a mapped kernel");
+        assert!(joins(&skylake(), &skylake()) && joins(&icelake_server(), &skylake()));
+    }
+
     #[test]
     fn an_unknown_vendor_is_not_declared_safe() {
         let (r, _) = decide(&cpu(Vendor::Unknown, 6, 1), &PROBE);
-        for v in [r.meltdown, r.mds] {
-            assert!(v.label() == "unknown" && v.open().is_some(), "{v:?}");
-        }
+        assert!(r.mds.label() == "unknown" && r.mds.open().is_some(), "{:?}", r.mds);
+        assert_eq!(r.meltdown, Verdict::Mitigated(Method::Isolate), "a root of its own closes it on any core");
         let all = Policies::all(ExtPolicy::Require);
         assert!(decide(&cpu(Vendor::Unknown, 6, 1), &all).0.refusal(&all).is_some(), "an unknown core passes for a safe one");
         let none = Policies { zenbleed: ExtPolicy::Require, ..PROBE };
@@ -1239,7 +1303,7 @@ mod tests {
         assert!(on(&genoa(), &rome(), &v2).1, "AutoIBRS is wanted and not applied");
         let word = |f: fn(&mut Plan)| { let mut p = Plan::NONE; f(&mut p); p.word() };
         for f in [(|p| p.verw_on_exit = true) as fn(&mut Plan), |p| p.spec_ctrl = 1 << 10, |p| p.efer_aibrs = true, |p| p.gds_enable = true,
-                  |p| p.de_cfg_zenbleed = true, |p| p.rsb_fill_on_exit = 32, |p| (p.bhb_clear, p.bhb_loops) = (true, (5, 5))] {
+                  |p| p.de_cfg_zenbleed = true, |p| p.isolate = true, |p| p.rsb_fill_on_exit = 32, |p| (p.bhb_clear, p.bhb_loops) = (true, (5, 5))] {
             assert!(Plan::beyond(word(f), Plan::NONE.word()) && !Plan::beyond(Plan::NONE.word(), word(f)) && !Plan::beyond(word(f), word(f)));
         }
     }

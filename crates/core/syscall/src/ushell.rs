@@ -25,6 +25,22 @@ pub const SPAWN_REFUSED_ACTION_NO_LAUNCH: u8 = crate::exec_grant::ACTION_NO_LAUN
 /// Console bytes one `LOG_CONSOLE_WAIT` returns at most: the RX ring's size.
 const CONSOLE_CHUNK: usize = 256;
 
+/// Runtime canary `console-answer-lost` (set by the kernel at boot). Read only in a `canary-runtime` build.
+static ANSWER_LOST: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the runtime canary `console-answer-lost`.
+pub fn canary_answer_lost() {
+    ANSWER_LOST.store(true, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the canary keeps what task `tid` writes off the console: every task but the one that reads it,
+/// which draws the prompt and the typed line, so a script still runs to its end.
+pub(crate) fn answer_lost(tid: u32) -> bool {
+    cfg!(feature = "canary-runtime")
+        && ANSWER_LOST.load(core::sync::atomic::Ordering::Relaxed)
+        && azos_console::uart::CONSOLE_RX.owner() != tid
+}
+
 fn err(e: Status) -> i64 {
     e.to_syscall_ret()
 }
@@ -40,24 +56,6 @@ pub(crate) fn park_until(deadline: u64) {
 
 pub(crate) use crate::sleep::stop_requested;
 
-/// Is `[ptr, ptr+len)` writable user memory? Checked by writing zeros, before
-/// anything is consumed that a failed copy-out would lose.
-fn user_writable(ptr: u64, len: usize) -> bool {
-    if len == 0 {
-        return true;
-    }
-    let zero = [0u8; 256];
-    let mut done = 0;
-    while done < len {
-        let n = (len - done).min(zero.len());
-        if azos_sched::UserSlice::<u8>::new(ptr + done as u64, n).write_from(&zero[..n]).is_err() {
-            return false;
-        }
-        done += n;
-    }
-    true
-}
-
 /// `LOG_CONSOLE_WAIT`: see `azos_abi::syscall_nr::LOG_CONSOLE_WAIT`.
 pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     use azos_console::console_rx::Claim;
@@ -68,8 +66,9 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
     let me = azos_sched::current_task_tid();
     let mut want = (len as usize).min(CONSOLE_CHUNK);
     if want > 0 {
-        if !user_writable(buf, want) {
-            return err(Status::Fault);
+        // Before the input is consumed: a failed copy would lose it.
+        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf, want).prepare_write() {
+            return e.to_syscall_ret();
         }
         match uart::CONSOLE_RX.claim(me) {
             Claim::Busy(_) => return err(Status::Busy),
@@ -104,10 +103,9 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
             let mut k = [0u8; CONSOLE_CHUNK];
             let n = uart::rx_read(&mut k[..want]);
             if n > 0 {
-                break if azos_sched::UserSlice::<u8>::new(buf, n).write_from(&k[..n]).is_ok() {
-                    n as i64
-                } else {
-                    err(Status::Fault)
+                break match azos_sched::UserSlice::<u8>::new(buf, n).write_from(&k[..n]) {
+                    Ok(()) => n as i64,
+                    Err(e) => e.to_syscall_ret(),
                 };
             }
         }
@@ -235,7 +233,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
         (SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, ..SpawnReq::default() }, &[][..], &[][..])
     } else {
         bytes = match crate::spawn_handoff::copy_request(|dst| {
-            azos_sched::UserSlice::<u8>::new(req_ptr, dst.len()).read_into(dst).map_err(|_| Status::Fault)
+            azos_sched::UserSlice::<u8>::new(req_ptr, dst.len()).read_into(dst).map_err(azos_sched::UserError::status)
         }) {
             Ok(b) => b,
             Err(e) => return err(e),
@@ -248,7 +246,7 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     let domain_out = if req.flags & azos_abi::ushell::SPAWN_F_DOMAIN_CAP != 0 {
         let Some(at) = req_ptr.checked_add(azos_abi::ushell::SPAWN_REQ_DOMAIN_CAP_OFFSET as u64) else { return err(Status::Fault) };
         let out = azos_sched::UserPtr::<u64>::new(at);
-        if out.write(&0).is_err() { return err(Status::Fault); }
+        if let Err(e) = out.write(&0) { return e.to_syscall_ret(); }
         Some(out)
     } else {
         None
@@ -444,9 +442,9 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
                 }
             }
             if let Some(out) = domain_out {
-                if out.write(&crate::caps::seal_handle(me, domain_cap.get())).is_err() {
+                if let Err(e) = out.write(&crate::caps::seal_handle(me, domain_cap.get())) {
                     plan.undo(me, ctid);
-                    refusal.set(err(Status::Fault));
+                    refusal.set(e.to_syscall_ret());
                     return false;
                 }
             }

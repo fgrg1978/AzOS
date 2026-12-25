@@ -73,6 +73,7 @@ pub trait DeviceHost: Sync {
     const SAFETY_READ: bool = azos_safety_list::safety_read(Self::DRIVER);
     fn bind(&self, dev: Option<&Device>, place: &PlaceSpec) -> Result<(), HostError>;
     fn quiesce(&self) -> Result<(), HostError>;
+    fn resume(&self) -> Result<(), HostError>;   // reserved: answers NotBound
     fn reset(&self) -> Result<(), HostError>;
     fn unbind(&self);
     fn serve<W: Who>(&self, who: &W, req: &MsgDesc, rep: &mut MsgDesc);
@@ -87,7 +88,9 @@ Rules an implementation keeps:
 - **Order.** `bind`, any number of `serve`, then `quiesce`, `reset`, `unbind`.
   After `quiesce` nothing an earlier op started (a timed step) reaches the
   device; after `reset` the device is at its power-on state, with no DMA bound
-  and no interrupt line held; nothing survives `unbind`.
+  and no interrupt line held; nothing survives `unbind`. The place of `resume`
+  is after `quiesce`, to serve again over the device as it was left; no host
+  has it, and its default answers `NotBound`.
 - **`&self`.** A kernel host is reached through one function pointer from any
   CPU at once, so it keeps its own exclusion (the lock it already takes around
   its register writes, a `HostLock`) and is `Sync`.

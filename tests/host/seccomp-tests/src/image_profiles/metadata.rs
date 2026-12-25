@@ -123,7 +123,6 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // 15: the ring-3 buzzer and INA219 drivers.
     // 18 with the user shell and its tool image.
     // 19 with the power tool.
-    // 20 with the Linux driver server skeleton.
     // 24 with the flight, behavior, config and OTA tools.
     // 25 with the kernel tracer's reader.
     // +1 riscv64: the board volume's own ML service
@@ -147,7 +146,7 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // +0: the relay of the QUIC link (RPCQUIC.ELF) is a std program on the vendored
     // tree, built by tools/build/sdk_cargo.py like the TLS probe, not by `$(USPACE_BUILD)`.
     // +1 on each of riscv64, aarch64 and x86_64 with the MCP bridge (MCPD.ELF).
-    // +1 on each of riscv64, aarch64 and x86_64 with the SSH server (SSHD.ELF).
+    // +0: the SSH server (SSHD.ELF) is a std program on the vendored tree, like RPCQUIC.ELF.
     // +1 on each of riscv64, aarch64 and x86_64 with the login service (LOGIND.ELF).
     // +1 on each of riscv64, aarch64 and x86_64 with the virtual-machine monitor (VMMD.ELF).
     // +1 on each of riscv64, aarch64 and x86_64 with the input server (INPUTD.ELF).
@@ -167,7 +166,7 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // disk, so it is in no `SOURCES`/`IMAGE_ELFS`.
     // +3 with the Linux vDSO (`crates/core/linux-vdso/object`), one per ISA: the kernel
     // embeds it, so it is in no `SOURCES`/`IMAGE_ELFS`.
-    // +4 on x86_64 with SYSTEST.ELF, CAPTEST.ELF, LATBENCH.ELF and LXSRV.ELF.
+    // +3 on x86_64 with SYSTEST.ELF, CAPTEST.ELF and LATBENCH.ELF.
     // +1 on each of aarch64 and x86_64 with the ring-3 virtio-rng driver
     // (RNGDRV.ELF; riscv64's is in `rust_images`).
     // +1 on each of riscv64 (in `rust_images`) and aarch64 with the ring-3 RTC
@@ -179,11 +178,12 @@ fn every_userspace_elf_is_built_with_path_independent_metadata() {
     // server (EXT4D.ELF), again with the reference auditor (AUDREF.ELF), and again
     // with the pressure service (PRESSD.ELF).
     // +1 on each of riscv64 (in `rust_images`), aarch64 and x86_64 with the
-    // accelerator example (ACCEL.ELF), again with the ACPI service (ACPID.ELF), with the installer (INSTALL.ELF) with STRESS.ELF and with NTEST.ELF.
+    // accelerator example (ACCEL.ELF), again with the ACPI service (ACPID.ELF), with the installer (INSTALL.ELF), with STRESS.ELF,
+    // with NTEST.ELF and with NTFILES.ELF.
     assert_eq!(
         recipes,
-        rust_images + 56 + 1 + 55 + 3 + 3,
-        "expected {rust_images} riscv64 + 56 aarch64 + 1 board + 55 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
+        rust_images + 55 + 1 + 54 + 3 + 3,
+        "expected {rust_images} riscv64 + 55 aarch64 + 1 board + 54 x86_64 + 3 runtime + 3 vDSO $(USPACE_BUILD) recipes",
     );
     // The SDK's recipes, each on three ISAs: WHY.ELF, the SDK's own test (sdktest) and mallocbench.
     assert_eq!(sdk_recipes, 3 + 3 + 3, "expected 3 WHY.ELF, 3 sdktest and 3 mallocbench $(SDK_BUILD_<isa>) recipes");

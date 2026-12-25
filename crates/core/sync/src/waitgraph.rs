@@ -14,6 +14,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::pi_heap::{self, Node, NIL};
+use crate::preempt::critical_section;
 use crate::spinlock::SpinLock;
 
 /// Longest chain a walk follows. Kconfig `PI_MAX_DEPTH` is 16.
@@ -274,6 +275,9 @@ pub struct Graph<const N: usize> {
     raised: [AtomicBool; N],
     /// Published before exit scans lazy edges. A quiet CallTask checks it without the graph lock.
     exited: [AtomicBool; N],
+    /// Its code has ended and it gave its PI futexes up, but it lives on to wait for its threads: it owns no PI futex any more, or a
+    /// thread that waits for one would wait for the task that waits for it. Set under the graph lock.
+    gone: [AtomicBool; N],
     /// Entries of `lends` in use. The tick reads it without the lock.
     lends_live: AtomicU32,
     walks: AtomicU64,
@@ -331,6 +335,7 @@ impl<const N: usize> Graph<N> {
             lazy: [const { AtomicBool::new(false) }; N],
             raised: [const { AtomicBool::new(false) }; N],
             exited: [const { AtomicBool::new(false) }; N],
+            gone: [const { AtomicBool::new(false) }; N],
             lends_live: AtomicU32::new(0),
             walks: AtomicU64::new(0),
             steps: AtomicU64::new(0),
@@ -410,7 +415,19 @@ impl<const N: usize> Graph<N> {
     fn refuses(&self, obj: &PiWaiters, owner: TaskId) -> bool {
         !cfg!(feature = "pi-exited-owner-canary")
             && obj.kind.refuses_exited_owner()
-            && self.exited[owner as usize].load(Ordering::Acquire)
+            && (self.exited[owner as usize].load(Ordering::Acquire) || (obj.kind == EdgeKind::FutexPi && self.gone(owner)))
+    }
+
+    pub fn gone(&self, t: TaskId) -> bool {
+        self.gone.get(t as usize).is_some_and(|g| g.load(Ordering::Acquire))
+    }
+
+    /// `t` runs a program again.
+    pub fn back(&self, t: TaskId) {
+        if let Some(g) = self.gone.get(t as usize) {
+            let _st = self.st.lock_irqsave();
+            g.store(false, Ordering::Release);
+        }
     }
 
     /// Host builds only. The kernel pays no atomic for a quiet IPC call.
@@ -555,10 +572,7 @@ impl<const N: usize> Graph<N> {
         }
         let Some(b) = st.chain_of(h, waiter, WaitObj::of(obj)) else { return Ok(()) };
         if matches!(b, Blocked::Cycle(_)) || obj.kind.refuses_deep_chain() {
-            st.dequeue(h, waiter, obj);
-            if let Some(o) = obj.owner() {
-                self.walk(&mut st, h, o);
-            }
+            self.leave(&mut st, h, waiter, obj);
         }
         drop(st);
         match b {
@@ -667,15 +681,15 @@ impl<const N: usize> Graph<N> {
             return Ok(());
         }
         let blocked = st.chain_of(h, p.waiter, p.obj);
-        // A refusal is undone before any boost was applied: every task unchanged.
+        // Another waiter's walk may have lent this one's urgency since the prepare: a refusal takes that back too.
         match blocked {
             Some(Blocked::Cycle(c)) => {
-                st.dequeue(h, p.waiter, obj);
+                self.leave(&mut st, h, p.waiter, obj);
                 drop(st);
                 return Err(self.refused(p.waiter, obj, c));
             }
             Some(Blocked::Deep(past)) if obj.kind.refuses_deep_chain() => {
-                st.dequeue(h, p.waiter, obj);
+                self.leave(&mut st, h, p.waiter, obj);
                 drop(st);
                 return self.past_bound(p.waiter, obj, past);
             }
@@ -715,9 +729,14 @@ impl<const N: usize> Graph<N> {
         let h = hooks(&st);
         // Not in a list. The dequeue only clears `blocked_on`.
         let _ = self.lazy[waiter as usize].compare_exchange(true, false, Ordering::AcqRel, Ordering::Relaxed);
+        self.leave(&mut st, h, waiter, obj);
+    }
+
+    /// `waiter` is off `obj`, and what its urgency lent goes with it. Lock held.
+    fn leave(&self, st: &mut State<N>, h: &dyn SchedPi, waiter: TaskId, obj: &PiWaiters) {
         st.dequeue(h, waiter, obj);
         if let Some(owner) = obj.owner() {
-            self.walk(&mut st, h, owner);
+            self.walk(st, h, owner);
         }
     }
 
@@ -824,14 +843,21 @@ impl<const N: usize> Graph<N> {
         }
     }
 
-    /// `t` lives on as another program: the objects of `kind` it owns go to their waiters, as at [`task_exit`](Self::task_exit).
-    /// Its other waiters stay and keep lending to it. A waiter that comes during the call waits on a live owner.
-    pub fn release_owned(&self, t: TaskId, kind: EdgeKind) {
+    /// `t` lives on: the objects of `kind` it owns go to their waiters, as at [`task_exit`](Self::task_exit). Its other waiters stay
+    /// and keep lending to it. A waiter that comes during the call waits on a live owner, unless the code of `t` `ends` here: from
+    /// before the first hand-over it owns no PI futex, so one that comes is refused, and one that came is found below.
+    pub fn release_owned(&self, t: TaskId, kind: EdgeKind, ends: bool) {
         if t as usize >= N {
             return;
         }
+        if ends {
+            let _st = self.st.lock_irqsave();
+            self.gone[t as usize].store(true, Ordering::Release);
+        }
         // By waiter, one lock hold each: the owned set is a heap with other kinds in it.
         for w in 0..N as TaskId {
+            // From the end of `t`'s boost until the hook has woken: `t` could lose the CPU between the two and leave them asleep.
+            let _whole = critical_section();
             let (obj, hook) = {
                 let mut st = self.st.lock_irqsave();
                 if st.owned[t as usize] == NIL {
@@ -861,6 +887,7 @@ impl<const N: usize> Graph<N> {
             let st = self.st.lock_irqsave();
             // Under the lock that reads the owned set. An owner recorded after this is refused. One recorded before is in the set if it has waiters.
             self.exited[t as usize].store(dispatch, Ordering::Release);
+            self.gone[t as usize].store(false, Ordering::Release);
             st.hooks
         };
         if let Some(h) = hooks {
@@ -1243,9 +1270,20 @@ pub fn task_exit(t: TaskId) {
     GRAPH.task_exit(t)
 }
 
-/// `t` execs: its objects of `kind` go to their waiters. Interrupts on, no SpinLock held.
-pub fn release_owned(t: TaskId, kind: EdgeKind) {
-    GRAPH.release_owned(t, kind)
+/// `t` execs, or its code `ends` and it lives on for its threads: its objects of `kind` go to their waiters. Interrupts on, no
+/// SpinLock held.
+pub fn release_owned(t: TaskId, kind: EdgeKind, ends: bool) {
+    GRAPH.release_owned(t, kind, ends)
+}
+
+/// Has the code of `t` ended, with its PI futexes given up ([`release_owned`])? Until it exits or is [`back`].
+pub fn gone(t: TaskId) -> bool {
+    GRAPH.gone(t)
+}
+
+/// `t`, whose code had ended, runs a new image: it can own PI futexes again.
+pub fn back(t: TaskId) {
+    GRAPH.back(t)
 }
 
 /// [`task_exit`] on slot reuse. Detach only, never [`OwnerDiedHook`]: the new task is not running yet.

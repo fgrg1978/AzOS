@@ -7,5 +7,4 @@
 crates/core/sched/src/scheduler/table.rs	sched	retained task slots and per-hart scheduler access
 crates/core/sync/src/{spinlock,qspinlock,kmutex,once_obj,claim,scope,qsbr}.rs	sched	lock, once, claim and RCU primitives
 crates/core/sched/src/{cpuid_probe,ctx_probe,swcensus}.rs	sched	hart id, stack pointer and cycle counter reads behind safe functions
-crates/core/sched/src/uptr.rs	sched	plain-data marker trait and the typed user-memory copy behind safe functions
 crates/core/sched/src/scheduler/slot_pool.rs	sched	the free-slot set of the task pool behind the pool guard

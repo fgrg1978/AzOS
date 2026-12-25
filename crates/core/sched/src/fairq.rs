@@ -43,6 +43,9 @@ struct Slot {
     since: AtomicU64,
     /// Its deadline when it was last switched in: a wake or a tick leaves it the CPU until its `vruntime` passes this.
     prot: AtomicI64,
+    /// Timer counts charged for runs, by every task that had this slot.
+    #[cfg(feature = "ktest")]
+    charged: AtomicU64,
 }
 
 /// No lag stored. Far outside the clamped range.
@@ -55,6 +58,8 @@ static SLOTS: [Slot; MAX_TASKS] = [const {
         lag: AtomicI64::new(0),
         since: AtomicU64::new(0),
         prot: AtomicI64::new(i64::MIN),
+        #[cfg(feature = "ktest")]
+        charged: AtomicU64::new(0),
     }
 }; MAX_TASKS];
 
@@ -388,6 +393,8 @@ fn update_curr(cpu: usize, idx: usize, prio: u32) {
 
 /// `idx` ran on this hart for `dt`: it pays, and its group if it is in one.
 fn charge_ran(cpu: usize, idx: usize, prio: u32, dt: u64) {
+    #[cfg(feature = "ktest")]
+    SLOTS[idx].charged.fetch_add(dt, Relaxed);
     let mut e = ent(idx, prio);
     eevdf::charge(&mut e, dt);
     store(idx, &e);
@@ -943,6 +950,12 @@ pub(super) fn rt_cpu(cpu: usize) -> bool {
 #[cfg(feature = "ktest")]
 pub fn ktest_band_here(cpu: usize) -> bool {
     cpu < MAX_CPUS && band_here(cpu)
+}
+
+/// Timer counts the tasks of slot `idx` were charged for runs. The run in progress is in it up to the last tick.
+#[cfg(feature = "ktest")]
+pub fn ktest_charged(idx: usize) -> u64 {
+    SLOTS.get(idx).map_or(0, |s| s.charged.load(Relaxed))
 }
 
 /// Before the topology is installed the machine is one level: every CPU.

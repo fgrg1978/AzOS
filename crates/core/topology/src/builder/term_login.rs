@@ -32,14 +32,35 @@ pub(super) const TERM_CONSOLE_SCREEN: CapSpec = CapSpec {
 /// the end of the session is asked of it. Last, the source of the terminals it
 /// lends jobs ([`TERM_JOB_SOURCE`]). It finds each by the endpoint it names
 /// (`CAP_INFO_ENDPOINT`), so neither the order nor the rights tell them apart.
-pub(super) const TERMD_CAPS: &[CapSpec] = match (LOGIND_ROW, TERM_INPUT_RING, TERM_SCREEN_REGION) {
-    (false, true, true) => &[TERM_SERVE, TERM_INPUT_EVENTS, TERM_CONSOLE_SCREEN, TERM_JOB_SOURCE],
-    (false, true, false) => &[TERM_SERVE, TERM_INPUT_EVENTS, TERM_JOB_SOURCE],
-    (false, false, _) => &[TERM_SERVE, TERM_JOB_SOURCE],
-    (true, true, true) => &[TERM_SERVE, LOGIN_CALL, TERM_INPUT_EVENTS, TERM_CONSOLE_SCREEN, TERM_JOB_SOURCE],
-    (true, true, false) => &[TERM_SERVE, LOGIN_CALL, TERM_INPUT_EVENTS, TERM_JOB_SOURCE],
-    (true, false, _) => &[TERM_SERVE, LOGIN_CALL, TERM_JOB_SOURCE],
+///
+/// Where a USB device may wait for an administrator ([`TERM_ASKS_USB`]) it also
+/// reads the public introspection region: what the device says it is, which the
+/// secure-attention prompt shows. The answer is the login service's to give.
+const TERMD_CAPS_BUILT: ([CapSpec<'static>; 6], usize) = {
+    let mut caps = [TERM_SERVE; 6];
+    let mut n = 1;
+    if LOGIND_ROW {
+        caps[n] = LOGIN_CALL;
+        n += 1;
+    }
+    if TERM_INPUT_RING {
+        caps[n] = TERM_INPUT_EVENTS;
+        n += 1;
+        if TERM_SCREEN_REGION {
+            caps[n] = TERM_CONSOLE_SCREEN;
+            n += 1;
+        }
+    }
+    if TERM_ASKS_USB {
+        caps[n] = INSPECT_PUBLIC_CAP;
+        n += 1;
+    }
+    caps[n] = TERM_JOB_SOURCE;
+    (caps, n + 1)
 };
+
+pub(super) const TERMD_CAPS: &[CapSpec] = TERMD_CAPS_BUILT.0.split_at(TERMD_CAPS_BUILT.1).0;
+
 
 /// The server half of `endpoint.login`: `READ` claims it for `LOGIND.ELF`.
 pub(super) const LOGIN_SERVE: CapSpec = CapSpec {

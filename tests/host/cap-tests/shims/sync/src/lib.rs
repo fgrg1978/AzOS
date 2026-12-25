@@ -411,11 +411,15 @@ pub mod pi_owner {
         }
         pub fn lend(&self, _owner: &AtomicU32, _me: u32, _w: &mut ClaimWait) {}
         pub fn leave(&self, _w: &mut ClaimWait) {}
-        pub fn release(&self, owner: &AtomicU32, free: impl FnOnce()) {
+        pub fn release(&self, owner: &AtomicU32, free: impl FnOnce()) -> Whole {
             owner.store(0, Ordering::SeqCst);
             free();
+            Whole
         }
     }
+
+    /// The guard a release returns: nothing is preempted here.
+    pub struct Whole;
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum OwnError { Busy, TimedOut }

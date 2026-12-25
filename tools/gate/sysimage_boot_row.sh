@@ -27,6 +27,10 @@
 #           process shares, printed beside those of its static build and fewer.
 # std-tampered: the flipped byte is STDIMG.ELF's. The boot refuses that file and
 #           the installer by name; SYSIMG.ELF stays sealed and the shell runs.
+# places:   `shared`, booted twice. In each boot every client has its window where the
+#           boot placed the image; between the boots each image moved, and the clients' own code did
+#           not always move by one distance. A third boot settles a draw that came twice. A kernel booted with
+#           `SYSIMG_APPEND=canary=sysimage-place-fixed` fails: the images stay.
 #
 # Exit status 0 = the judgement holds. SYSIMG_WAIT_S bounds the boot (default
 # 120 s); the log is kept in $SYSIMG_LOG_DIR (default: a fresh directory under
@@ -36,8 +40,8 @@
 set -u
 
 isa="${1:-}"; kernel="${2:-}"; volume="${3:-}"; mode="${4:-}"
-case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered>" >&2; exit 2 ;; esac
-case "$mode" in shared|tampered|std|std-tampered) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered|std|std-tampered>" >&2; exit 2 ;; esac
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places>" >&2; exit 2 ;; esac
+case "$mode" in shared|tampered|std|std-tampered|places) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered|std|std-tampered|places>" >&2; exit 2 ;; esac
 image=SYSIMG.ELF
 which=0
 [ "${mode#std}" = "$mode" ] || { image=STDIMG.ELF; which=1; }
@@ -45,17 +49,54 @@ which=0
 
 logdir="${SYSIMG_LOG_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/sysimg-$isa.XXXXXX")}"
 mkdir -p "$logdir"
+
+if [ "$mode" = places ]; then
+    say() { echo "sysimage row ($isa, $mode): $*"; }
+    # Where boot $1 placed the image $2, and the same for every client that logged its window.
+    place() { tr -d '\r' <"$logdir/boot$1/$isa-shared.log" | sed -n "s|.*\[SYSIMG\] /fat/$2 placed at \(0x[0-9a-f]*\)\$|\1|p" | sed -n 1p; }
+    moved() { cat "$logdir"/boot*/"$isa-shared.log" | tr -d '\r' | sed -n 's|.*\[SYSIMG\] client program moved \(0x[0-9a-f]*\),.*|\1|p' | sort -u; }
+    stays() { # <image>
+        local all; all="$(for b in $boots; do place "$b" "$1"; done)"
+        [ "$(printf '%s\n' "$all" | sort -u | grep -c .)" -lt 2 ]
+    }
+    boots=""
+    for b in 1 2 3; do
+        SYSIMG_LOG_DIR="$logdir/boot$b" bash "$0" "$isa" "$kernel" "$volume" shared || exit 1
+        boots="$boots $b"
+        for f in SYSIMG.ELF:0 STDIMG.ELF:1; do
+            at="$(place "$b" "${f%:*}")"
+            [ -n "$at" ] || { say "boot $b does not say where ${f%:*} is"; exit 1; }
+            others="$(tr -d '\r' <"$logdir/boot$b/$isa-shared.log" | grep "\[SYSIMG\] client window .*, image ${f#*:}\$" | grep -vF "client window $at ->")"
+            [ -z "$others" ] || { say "a client of boot $b has ${f%:*} at another place than $at: $others"; exit 1; }
+        done
+        [ "$b" = 1 ] && continue
+        stays SYSIMG.ELF || stays STDIMG.ELF || break
+    done
+    fail=0
+    for f in SYSIMG.ELF STDIMG.ELF; do
+        if stays "$f"; then say "$f is at the same place in every boot: $(place 1 "$f")"; fail=1
+        else echo "$f:$(for b in $boots; do printf ' %s' "$(place "$b" "$f")"; done)"; fi
+    done
+    [ "$(moved | grep -c .)" -ge 2 ] || { say "the clients' own code always moved by the same distance: $(moved)"; fail=1; }
+    [ "$fail" = 0 ] || echo "  logs: $logdir"
+    exit "$fail"
+fi
+
 disk="$logdir/disk.img"
 cp "$volume" "$disk"
 if [ "${mode%tampered}" != "$mode" ]; then
     mcopy -o -i "$disk" "::$image" "$logdir/$image" || { echo "sysimage row: the volume has no $image"; exit 1; }
-    # Flip the last byte of the file: inside the window, so the layout holds
-    # and only the digest tells.
+    # Flip the last byte of the text, before the relocation table: the layout
+    # and the table hold and only the digest tells.
     python3 - "$logdir/$image" <<'EOF'
+import struct
 import sys
 p = sys.argv[1]
 d = bytearray(open(p, "rb").read())
-d[-1] ^= 0xff
+phoff, = struct.unpack_from("<Q", d, 32)
+size, count = struct.unpack_from("<HH", d, 54)
+text = next(h for h in (struct.unpack_from("<IIQQQQ", d, phoff + size * i) for i in range(count)) if h[:2] == (1, 5))
+d[text[2] + text[5] - 1] ^= 0xff
 open(p, "wb").write(d)
 EOF
     mcopy -o -i "$disk" "$logdir/$image" "::$image"

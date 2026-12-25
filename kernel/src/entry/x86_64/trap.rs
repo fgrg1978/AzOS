@@ -16,6 +16,21 @@ use crate::trap::{ArchFrame, Kernel};
 
 /// NMIs taken (each one returns; nothing else is done with them yet).
 pub static NMIS: AtomicU64 = AtomicU64::new(0);
+/// Of those, the ones that interrupted ring 3, and the ones that interrupted the code mapped beside it (`isolate_entry.S`).
+#[cfg(feature = "ktest")]
+pub static NMIS_FROM_RING3: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ktest")]
+pub static NMIS_IN_ENTRY: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ktest")]
+pub(crate) fn send_nmi(cpu: usize) -> bool {
+    use azos_arch::irq::{apic, encode};
+    let dest = azos_arch::firmware::platform::platform().apic_id(cpu);
+    dest.is_some_and(|d| apic::send_raw(d, encode::ICR_DM_NMI | encode::ICR_ASSERT))
+}
+#[cfg(feature = "ktest")]
+pub(crate) fn ring3_isolated() -> bool {
+    azos_arch::mmu::isolate::on()
+}
 /// `int3` taken in ring 0 (the boot self-test's); each one returns.
 pub static KERNEL_BREAKPOINTS: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +42,8 @@ pub static KERNEL_DEBUG_SLOTS: AtomicU64 = AtomicU64::new(0);
 const PF_WRITE: u64 = 1 << 1;
 /// #PF error code bit 4: the access was an instruction fetch.
 const PF_FETCH: u64 = 1 << 4;
+/// #PF error code bit 6: a shadow-stack access.
+const PF_SHADOW_STACK: u64 = 1 << 6;
 
 impl Frame for TrapFrame {
     const ISA: &'static str = "x86_64";
@@ -179,7 +196,7 @@ impl ArchFrame for TrapFrame {
     /// returns by `iretq`, not `sysretq`). Gate canary `exec-regs-canary`: the
     /// old image's registers are put back.
     fn exec_enter(&mut self, ctx: &azos_sched::ExecHandoff) -> u64 {
-        fp::discard_current();
+        fp::start_image(ctx.satp, ctx.entry);
         #[cfg(feature = "exec-regs-canary")]
         let old = self.regs;
         *self = TrapFrame::user(ctx.entry, ctx.user_sp);
@@ -197,16 +214,14 @@ impl ArchFrame for TrapFrame {
     #[inline(never)]
     fn deliver_work(&mut self, _from_syscall: bool) {}
 
-    /// The TLB probe's one load (`smokes/tlb_probe.rs`) faulted in the kernel.
+    /// The TLB probe's one load (`smokes/tlb_probe.rs`) faulted in the kernel, or a call of ring 3 needs a page of its shadow stack.
     fn arch_page_fault(&mut self) -> bool {
         #[cfg(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest")))]
-        {
-            !self.came_from_user() && tlb_probe_fixup(self)
+        if !self.came_from_user() && tlb_probe_fixup(self) {
+            return true;
         }
-        #[cfg(not(all(feature = "qemu", any(feature = "tlb-smoke", feature = "ktest"))))]
-        {
-            false
-        }
+        azos_limits::X86_CET_USER_SHSTK && self.came_from_user() && self.error_code & PF_SHADOW_STACK != 0
+            && super::ext::shstk::grow(self.cr2)
     }
 
     /// Vectors 0..31 other than #PF and NMI (counted in `x86_64_trap_entry`
@@ -276,6 +291,15 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
     // exception (one would `iretq`, unmask NMIs, and a second NMI would
     // overwrite this frame on the same IST slice). One atomic add takes none.
     if frame.vector as usize == idt::NMI {
+        #[cfg(feature = "ktest")]
+        if frame.came_from_user() {
+            NMIS_FROM_RING3.fetch_add(1, Ordering::Relaxed);
+            if canary!("x86-nmi-spoils-rbx") {
+                frame.regs[gpr::RBX] ^= 1;
+            }
+        } else if super::ext::cpu_init::in_entry_text(frame.rip as usize) {
+            NMIS_IN_ENTRY.fetch_add(1, Ordering::Relaxed);
+        }
         count_nmi();
         return 0;
     }
@@ -319,6 +343,12 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
         }
         TrapClass::PageFault => {
             frame.cr2 = cpu::read_cr2();
+            if azos_arch::mmu::isolate::on() && frame.came_from_user() {
+                let root = azos_arch::mmu::cr3_root(cpu::read_cr3());
+                if crate::boot_hooks::follow_root(root, frame.cr2 as usize) {
+                    return 0;
+                }
+            }
             azos_syscall::trap::fault::page_fault::<Kernel, TrapFrame>(frame);
             0
         }
@@ -661,7 +691,7 @@ unsafe extern "C" {
 /// Same contract as `process::sret_to_user`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn x86_64_enter_user(entry: u64, user_sp: u64, cr3: u64, seed_word: u64) -> ! {
-    fp::discard_current();
+    fp::start_image(if cr3 == 0 { azos_arch::cpu::read_cr3() } else { cr3 }, entry);
     let mut frame = TrapFrame::user(entry, user_sp);
     frame.regs[gpr::RDX] = seed_word;
     {
@@ -688,6 +718,7 @@ pub unsafe extern "C" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *c
     // SAFETY: per the caller, a published child context.
     let regs = unsafe { &*regs };
     fp::adopt(&regs.fp);
+    fp::start_child(if cr3 == 0 { azos_arch::cpu::read_cr3() } else { cr3 }, entry, &regs.fp);
     let mut frame = TrapFrame::user(entry, regs.rsp);
     frame.regs = regs.gpr;
     frame.regs[gpr::RAX] = 0; // fork() returns 0 in the child

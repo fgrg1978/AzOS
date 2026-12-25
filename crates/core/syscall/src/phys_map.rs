@@ -15,13 +15,16 @@ pub(crate) struct Grant {
 }
 
 /// Map `g` into the calling task. The address, or `None` for a kernel task, a
-/// range of no pages or one that wraps, no room in the mmap area, or no free
-/// record in the space.
+/// range of no pages or one that wraps, an uncached range over memory
+/// (`check_device_window`), no room in the mmap area, or no free record in the space.
 pub(crate) fn map_user(g: &Grant) -> Option<usize> {
     let _mm = azos_sched::group::mm_lock();
     let space = azos_sched::current_aspace()?;
     let span = g.pages.checked_mul(PAGE_SIZE).filter(|&s| s != 0)?;
     g.pa.checked_add(span)?;
+    if g.mem != MemType::WB && azos_mm::vmm::check_device_window(azos_mm::vmm::WindowKind::Registers, g.pa, span, PAGE_SIZE).is_err() {
+        return None;
+    }
     let va = crate::handlers::mmap_place_shared(space.root(), span).ok()?;
     // Canary `phys-leaves-unrecorded-canary`: a range the space cannot record is mapped anyway.
     let recorded = azos_mm::pager::reserve_phys(space, va, va + span, g.write, g.pa, g.mem, false);
@@ -32,7 +35,7 @@ pub(crate) fn map_user(g: &Grant) -> Option<usize> {
         let _ = azos_mm::pager::release_range(space, va, va + span);
         return None;
     }
-    crate::handlers::mmap_area_placed(va);
+    crate::handlers::mmap_area_placed(va, va + span);
     Some(va)
 }
 

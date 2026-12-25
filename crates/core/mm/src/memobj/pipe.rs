@@ -48,7 +48,7 @@ impl PipeWakes {
 
 /// The pipe header on the first page of `region`, if it is one the kernel may
 /// read and its magic word says it is a pipe.
-pub(super) fn pipe_header(region: &MemObj) -> Option<azos_bytepipe::Header> {
+pub(super) fn pipe_header(region: &MemObj) -> Option<azos_bytepipe::Header<'_>> {
     // A Paged object is a file's pages: never a pipe (a file may hold the magic
     // word, and the header's recovery writes), and its first page may not be in
     // the cache at all (no frame to read). A page a clone shares is never
@@ -60,10 +60,7 @@ pub(super) fn pipe_header(region: &MemObj) -> Option<azos_bytepipe::Header> {
     {
         return None;
     }
-    let va = crate::addr::phys_to_virt(region.frame(0)?);
-    // SAFETY: the first frame of a live region the table lock pins, page
-    // aligned, at least HEADER_BYTES long, mapped in the direct map.
-    unsafe { azos_bytepipe::Header::at(va) }
+    azos_bytepipe::Header::at(direct_map(region, azos_bytepipe::HEADER_BYTES)?)
 }
 
 /// Give up the `bits` of `holder` on `region` (`r` its reference), counted and

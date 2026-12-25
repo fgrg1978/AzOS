@@ -28,7 +28,7 @@ fn writes_by_number(src: &str) -> bool {
     })
 }
 
-/// The numbers are part of the record format: one per meaning, and none ever changes. 5 is free, 18 to 22 are reserved.
+/// The numbers are part of the record format: one per meaning, and none ever changes. 5 is free, 18 to 21 and 24 are reserved.
 #[test]
 fn guard_numbers_are_fixed() {
     use azos_decision::Guard as G;
@@ -37,7 +37,7 @@ fn guard_numbers_are_fixed() {
         (G::NvPassword, 8), (G::PageTablePool, 9), (G::InterruptRemapping, 10), (G::FloorUnmeasured, 11), (G::SeclogAdvisory, 12),
         (G::SeclogRefused, 13), (G::HandleMaskUnseeded, 14), (G::BootRecordLost, 15), (G::KeyFloorOnVolume, 16), (G::PcidErratum, 17),
         (G::NicByOrder, 22),
-        (G::BelowLevel, 23),
+        (G::BelowLevel, 23), (G::TpmMissing, 24), (G::FloorUnreadable, 25), (G::CpuGaps, 26),
     ];
     for (i, &(guard, n)) in all.iter().enumerate() {
         assert_eq!(guard as u32, n, "{guard:?}");
@@ -46,7 +46,8 @@ fn guard_numbers_are_fixed() {
         match guard {
             G::Smep | G::Smap | G::Pan | G::FloorAdvisory | G::RootVacuous | G::RootVacuousRefused | G::NvPassword | G::PageTablePool
             | G::InterruptRemapping | G::FloorUnmeasured | G::SeclogAdvisory | G::SeclogRefused | G::HandleMaskUnseeded
-            | G::BootRecordLost | G::KeyFloorOnVolume | G::PcidErratum | G::NicByOrder | G::BelowLevel => {}
+            | G::BootRecordLost | G::KeyFloorOnVolume | G::PcidErratum | G::NicByOrder | G::BelowLevel | G::TpmMissing
+            | G::FloorUnreadable | G::CpuGaps => {}
         }
     }
 }

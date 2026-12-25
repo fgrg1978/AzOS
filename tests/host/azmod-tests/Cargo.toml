@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Host-side tests for native driver modules (crates/core/azmod): the signed INA219.AZ of each ISA ($AZOS_OUT/az/<isa>/, `make az MOD=ina219`) verified, admitted, relocated, unloaded and replaced through a fake ring-3 host and a fake kernel (ring 0); every refusal with its canary; and the module's code run on the host against a fake chip next to the linked-in placement. Excluded from the workspace like the other *-tests crates."
+description = "Host-side tests for native driver modules (crates/core/azmod): the signed INA219.AZ of each ISA ($AZOS_OUT/az/<isa>/, `make az MOD=ina219`) verified, admitted, relocated, unloaded and replaced through a fake ring-3 host and a fake kernel (ring 0); every refusal with its canary; and the module's code run on the host against a fake chip next to the linked-in placement; and the object loader under it (crates/core/relobj) against its own oracles. Excluded from the workspace like the other *-tests crates."
 
 # Run with:  make az MOD=ina219 && cd tests/host/azmod-tests && cargo test --release
 
@@ -46,6 +46,8 @@ kconfig-posture-ignored-canary = []                                         # ha
 hardening-bits-unchecked-canary = ["azos_drvkit/hardening-bits-unchecked-canary"]  # unknown_hardening_bit_is_refused
 far-stub-bare-canary = ["azos_azmod/far-stub-bare-canary"]                  # ring0_kit_calls_are_direct
 import-since-ignored-canary = ["azos_azmod/import-since-ignored-canary"]    # minor_zero_imports_refused
+# crates/core/relobj: an ADRP stays in the last two words of a page.
+adrp-843419-canary = ["azos_relobj/adrp-843419-canary"]                     # no_adrp_at_page_end
 
 [profile.release]
 overflow-checks = true

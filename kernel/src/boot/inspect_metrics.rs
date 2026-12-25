@@ -59,7 +59,7 @@ pub(crate) const EXITS: [&str; 5] = ["teardowns", "reuse_teardowns", "early_noti
 const PACKET: [&str; 2] = ["delivered", "dropped"];
 const RX_DROPS: [&str; 3] = ["oversize", "ring_full", "truncated"];
 const ARP_TXQ: [&str; 4] = ["queued", "sent", "dropped_full", "expired"];
-const ZONES: [&str; 4] = ["pagetable_free", "pagetable_total", "ring_free", "ring_total"];
+const ZONES: [&str; 6] = ["pagetable_free", "pagetable_total", "pagetable_max", "ring_free", "ring_total", "ring_max"];
 /// The counters a Domain keeps, by slot (`azos_sched::domain::ENTRY_SLOTS`).
 const ENTRY_NAMES: [&str; 3] = ["none", "authority", "block_wake"];
 /// The groups of `metrics/syscalls`: Domains shown at once.
@@ -1244,8 +1244,7 @@ mod kernel {
         snap.bad_frees = azos_mm::pmm::bad_frees().0 as u64;
         for (i, z) in [azos_mm::zone::Zone::PageTable, azos_mm::zone::Zone::Ring].into_iter().enumerate() {
             let (free, total) = azos_mm::pmm::zone_pages(z);
-            snap.zones[2 * i] = free as u64;
-            snap.zones[2 * i + 1] = total as u64;
+            snap.zones[3 * i..][..3].copy_from_slice(&[free, total, azos_mm::pmm::zone_bound(z)].map(|n| n as u64));
         }
         if sh.zpool {
             let z = azos_mm::pager::zpool_stats();

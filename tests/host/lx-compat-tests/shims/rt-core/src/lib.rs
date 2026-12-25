@@ -14,6 +14,10 @@ pub mod identity;
 #[path = "../../../../../../crates/core/rt-core/src/pipe_end.rs"]
 pub mod pipe_end;
 
+#[path = "../../../../../../crates/core/rt-core/src/checked.rs"]
+mod checked;
+pub use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+
 /// One trap: the number and the six argument words.
 pub type Call = (u64, [u64; 6]);
 
@@ -71,7 +75,7 @@ pub unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> 
 }
 
 /// The register form of `invoke`: the op word carries `INVOKE_REGS` as it does on the target.
-pub fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
+pub unsafe fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     let r = trap(SYS_INVOKE, [handle as u64, op as u64 | INVOKE_REGS, w[0], w[1], w[2], w[3]]);
     (r, K.with(|k| k.borrow_mut().reply.take()).unwrap_or(w))
 }

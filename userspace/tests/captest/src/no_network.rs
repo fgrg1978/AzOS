@@ -17,7 +17,8 @@ pub(crate) fn run() {
         (&b"net: a socket without a grant is refused [topology]"[..], DOMAIN_SOCKET, udp),
         (&b"net: the node's address is not told without a grant [topology]"[..], DOMAIN_NET_GETIP, 0),
     ] {
-        let rc = sys::invoke(DOMAIN_SELF.to_word(), op, [kind, 0, 0, 0]).0;
+        // SAFETY: neither op is given an address.
+        let rc = unsafe { sys::invoke(DOMAIN_SELF.to_word(), op, [kind, 0, 0, 0]) }.0;
         report(name, rc == -(sys::Status::Topology as isize), rc);
     }
 }

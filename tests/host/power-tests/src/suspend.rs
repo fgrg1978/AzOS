@@ -133,6 +133,12 @@ impl Platform for Script {
         self.step("dark");
         self.darks.lock().unwrap().pop_front().unwrap_or(Dark::Full)
     }
+    fn hold_storage(&self) {
+        self.step("storage");
+    }
+    fn release_storage(&self) {
+        self.step("unstorage");
+    }
     fn notify(&self) -> Result<(), u32> {
         self.step("notify");
         self.notify
@@ -144,6 +150,9 @@ impl Platform for Script {
     fn freeze(&self) -> Result<(), ()> {
         self.step("freeze");
         self.freeze
+    }
+    fn freeze_drivers(&self) {
+        self.step("freeze drivers");
     }
     fn thaw(&self) {
         self.step("thaw");
@@ -208,15 +217,14 @@ mod order {
         assert_eq!(o.code(), 0);
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify",
-            "freeze",
+            "freeze", "storage", "notify", "freeze drivers",
             "quiesce",
             "save",
             "enter",
             "restore",
             "unquiesce",
             "thaw",
-            "unnotify",
+            "unnotify", "unstorage",
             "record admit state=0x2 blockers=0 reason=0x0",
         ]);
         assert!(s.records().iter().all(|(subject, _)| *subject == DOMAIN), "every record is about the caller's domain");
@@ -231,9 +239,7 @@ mod order {
         assert_eq!(o, Outcome::Refused(Refusal { reason: Reason::FreezeFailed, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify",
             "freeze",
-            "unnotify",
             "record refuse state=0x1 blockers=0 reason=0x7",
         ]);
     }
@@ -246,11 +252,10 @@ mod order {
         assert_eq!(o.code(), Reason::DeviceBusy.code());
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify",
-            "freeze",
+            "freeze", "storage", "notify", "freeze drivers",
             "quiesce",
             "thaw",
-            "unnotify",
+            "unnotify", "unstorage",
             "record refuse state=0x1 blockers=2 reason=0x8",
         ]);
     }
@@ -261,13 +266,12 @@ mod order {
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::SaveFailed, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify",
-            "freeze",
+            "freeze", "storage", "notify", "freeze drivers",
             "quiesce",
             "save",
             "unquiesce",
             "thaw",
-            "unnotify",
+            "unnotify", "unstorage",
             "record refuse state=0x1 blockers=0 reason=0x9",
         ]);
     }
@@ -281,8 +285,10 @@ mod order {
         let reason = Reason::EnterFailed.code() as u64 | (-3i32 as u32 as u64) << 8;
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0".to_string(),
-            "notify".into(),
             "freeze".into(),
+            "storage".into(),
+            "notify".into(),
+            "freeze drivers".into(),
             "quiesce".into(),
             "save".into(),
             "enter".into(),
@@ -290,6 +296,7 @@ mod order {
             "unquiesce".into(),
             "thaw".into(),
             "unnotify".into(),
+            "unstorage".into(),
             format!("record refuse state=0x1 blockers=0 reason={reason:#x}"),
         ]);
         assert!(s.boot_added.lock().unwrap().is_empty());
@@ -301,12 +308,12 @@ mod order {
         let s = Script { unquiesce_failed: 1, ..Script::working() };
         assert_eq!(run_script(&s), Outcome::Resumed { slept_ns: 0, unresumed: 1 });
         let log = s.log();
-        assert_eq!(&log[5..], [
-            "enter",
+        let back = log.iter().position(|l| l == "restore").expect("the resume restores");
+        assert_eq!(&log[back..], [
             "restore",
             "unquiesce",
             "thaw",
-            "unnotify",
+            "unnotify", "unstorage",
             "record admit state=0x2 blockers=1 reason=0x0",
         ]);
     }
@@ -324,22 +331,83 @@ mod notice {
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::DriverBusy, blockers: 1, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify",
+            "freeze", "storage", "notify", "thaw", "unstorage",
             "record refuse state=0x1 blockers=1 reason=0x10",
         ]);
         assert_eq!(Reason::of(16), Some(Reason::DriverBusy));
     }
 
-    /// Programs run while the drivers answer: an effect that went live meanwhile refuses, and the drivers come back.
+    /// An effect that went live after the gates (a program's before the freeze, a driver's while it answered) refuses, and the drivers come back.
     #[test]
     fn a_late_effect_refuses_suspend() {
         let s = Script { effects: Mutex::new(VecDeque::from([0, 3])), ..Script::working() };
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::EffectLive, blockers: 3, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify", "unnotify",
+            "freeze", "storage", "notify", "freeze drivers", "thaw", "unnotify", "unstorage",
             "record refuse state=0x1 blockers=3 reason=0xe",
         ]);
+    }
+
+    /// A volume or swap on a ring-3 disk is written while that driver still runs: the storage step comes before the
+    /// drivers are told, and its writers are let go only after they run again, on every way out.
+    /// The programs stop before it: what one writes after the sync lives only in RAM through the sleep.
+    /// **Canary** `suspend-storage-late-canary`: the storage step after the notice, red.
+    /// Mutants `suspend-storage-stays-held`, `suspend-busy-driver-keeps-storage`, `suspend-syncs-before-freeze`.
+    #[test]
+    fn storage_held_before_drivers_stop() {
+        let scripts = [
+            Script::working(),
+            Script { notify: Err(1), ..Script::working() },
+            Script { effects: Mutex::new(VecDeque::from([0, 3])), ..Script::working() },
+            Script { quiesce: Err(1), ..Script::working() },
+            Script { save: Err(()), ..Script::working() },
+            Script { wake_pending: true, ..Script::working() },
+            Script { enter: Err(-1), ..Script::working() },
+        ];
+        for s in scripts {
+            let _ = run_script(&s);
+            let log = s.log();
+            let at = |what: &str| log.iter().position(|l| l == what);
+            let held = at("storage").expect("no storage step");
+            assert!(held < at("notify").expect("no notice"), "{log:?}");
+            assert!(at("freeze").expect("no freeze") < held, "a program writes after the sync: {log:?}");
+            assert!(at("freeze drivers").map_or(true, |d| at("notify").unwrap() < d), "a driver was told after it stopped: {log:?}");
+            let freed = at("unstorage").expect("the writers stay held");
+            assert_eq!(log.iter().filter(|l| *l == "unstorage").count(), 1, "{log:?}");
+            assert!(at("unnotify").map_or(true, |u| u < freed) && at("thaw").map_or(true, |t| t < freed), "{log:?}");
+            assert!(log[freed + 1..].iter().all(|l| l.starts_with("record")), "{log:?}");
+        }
+    }
+
+    fn flat(s: &str) -> String {
+        s.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect()
+    }
+
+    /// The kernel's storage step is the sync and the hold of write-back and swap; its device step holds no writer of its own. Its freeze leaves the drivers running.
+    /// Mutants `suspend-quiesce-syncs-late`, `suspend-swap-runs-on`, `suspend-swap-stays-held`, `suspend-parks-its-drivers`.
+    #[test]
+    fn kernel_storage_step_stands_apart() {
+        let energy = flat(include_str!("../../../../kernel/src/boot/energy.rs"));
+        let hwbus = flat(include_str!("../../../../kernel/src/boot/hwbus.rs"));
+        let body = |src: &str, f: &str| -> String {
+            let at = src.find(&format!("fn{f}(")).unwrap_or_else(|| panic!("fn {f}"));
+            src[at..].split("\n").next().unwrap().chars().take(400).collect()
+        };
+        assert!(body(&energy, "hold_storage").starts_with("fnhold_storage(&self){super::hwbus::sync_volumes();if!Self::TO_IDLE{super::hwbus::hold_storage_writers();}}"));
+        assert!(body(&energy, "release_storage").starts_with("fnrelease_storage(&self){if!Self::TO_IDLE{super::hwbus::release_storage_writers();}}"));
+        let one = |f: &str| -> String { body(&hwbus, f).split("pub(crate)fn").next().unwrap().to_string() };
+        let hold = one("hold_storage_writers");
+        assert!(hold.contains("super::fs_wb_hold(true)") && hold.contains("super::swap::hold_for_suspend()"), "{hold}");
+        assert!(one("release_storage_writers").starts_with("fnrelease_storage_writers(){super::swap::release_after_suspend();super::fs_wb_hold(false);}"));
+        let freeze = body(&energy, "freeze");
+        let place = |what: &str| freeze.find(what).unwrap_or_else(|| panic!("no {what} in {freeze}"));
+        let (frozen, stale) = (place("azos_sched::scheduler::freezer::freeze();"), place("azos_devhost::bus_stale::apply();"));
+        assert!(frozen < stale && stale < place("azos_syscall::suspend_notice::each_server(azos_sched::scheduler::freezer::let_run);"));
+        assert!(energy.contains("fnfreeze_drivers(&self){azos_sched::scheduler::freezer::freeze_rest();}"));
+        let quiesce = body(&hwbus, "quiesce");
+        let quiesce = &quiesce[..quiesce.find("pub(crate)fn").unwrap_or(quiesce.len())];
+        assert!(!quiesce.contains("sync_volumes") && !quiesce.contains("fs_wb_hold") && !quiesce.contains("swap::"), "{quiesce}");
     }
 
     /// The resume counts the devices of both halves that stayed down.
@@ -409,7 +477,7 @@ mod partial {
         assert_eq!(run_script(&s), Outcome::Refused(Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify", "freeze", "quiesce", "save", "restore", "unquiesce", "thaw", "unnotify",
+            "freeze", "storage", "notify", "freeze drivers", "quiesce", "save", "restore", "unquiesce", "thaw", "unnotify", "unstorage",
             "record refuse state=0x1 blockers=0 reason=0xf",
         ]);
     }
@@ -425,10 +493,10 @@ mod partial {
         assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
         assert_eq!(s.log(), [
             "record admit state=0x1 blockers=0 reason=0x0",
-            "notify", "freeze", "quiesce", "save",
+            "freeze", "storage", "notify", "freeze drivers", "quiesce", "save",
             "enter", "record admit state=0x503 blockers=0 reason=0x0", "dark",
             "record admit state=0x2804 blockers=0 reason=0x0",
-            "enter", "restore", "unquiesce", "thaw", "unnotify",
+            "enter", "restore", "unquiesce", "thaw", "unnotify", "unstorage",
             "record admit state=0x2 blockers=0 reason=0x0",
         ]);
     }
@@ -672,6 +740,8 @@ mod records {
         fn stay_dark(&self) -> Dark {
             Dark::Full
         }
+        fn hold_storage(&self) {}
+        fn release_storage(&self) {}
         fn notify(&self) -> Result<(), u32> {
             Ok(())
         }
@@ -681,6 +751,7 @@ mod records {
         fn freeze(&self) -> Result<(), ()> {
             Ok(())
         }
+        fn freeze_drivers(&self) {}
         fn thaw(&self) {}
         fn quiesce(&self) -> Result<(), u32> {
             // A second suspend asked while this one runs.

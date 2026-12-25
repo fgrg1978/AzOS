@@ -1,0 +1,28 @@
+[package]
+edition = "2024"
+rust-version = "1.89"
+name = "uu_dirname"
+version = "0.13.0"
+authors = ["uutils developers"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "dirname ~ (uutils) display parent directory of PATHNAME"
+homepage = "https://github.com/uutils/coreutils"
+license = "MIT"
+repository = "https://github.com/uutils/coreutils/tree/main/src/uu/dirname"
+
+[lib]
+name = "uu_dirname"
+path = "src/dirname.rs"
+doctest = false
+
+[dependencies.clap]
+version = "4.5"
+features = ["wrap_help", "cargo", "color"]
+
+[dependencies.uucore]
+version = "0.13.0"

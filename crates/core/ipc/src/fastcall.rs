@@ -60,6 +60,7 @@ pub struct Abandoned {
 // A call blocks on the server's `IpcCall` node, so the server runs at the most urgent caller. A cycle is refused. The ring-3 floor goes through `ClassPi::write_floor`. `donee` is who retires the edge. Whoever ends the call for its caller retires it before the end is published ([`retire_edge`]); the caller leaves what is left on collect or abandon.
 
 use azos_sched::idx_for_tid;
+use azos_sync::preempt::{critical_section, PreemptGuard};
 use azos_sync::waitgraph::{self, EdgeKind, PiWaiters, UnblockReason, WaitError};
 
 /// One `IpcCall` node per server task slot.
@@ -502,7 +503,48 @@ pub fn reply(handle: u64, replier: u32, privileged: bool, words: [u64; WORDS]) -
     map_reply(ep_queue::reply(handle, replier, privileged, words), replier)
 }
 
+/// The CPU is kept from an answer to the wake of its caller. The answer ends the boost the caller lent (its edge goes before the
+/// answer shows): a replier that lost the CPU in between, held back by its Domain's ceiling or behind more urgent work, would
+/// leave the answered caller asleep. `woke` runs for a delivered answer, before the wake, which is by TID: a caller that has not
+/// blocked yet is stamped and does not sleep. Canary `ipc-reply-late-wake-canary`: preemption comes back before the wake.
+#[inline]
+fn answer_waking(handle: u64, answer: impl FnOnce() -> FastIpcReply, woke: impl FnOnce(u32)) -> FastIpcReply {
+    let mut whole = Some(critical_section());
+    let r = answer();
+    if let FastIpcReply::Woke { caller_tid, .. } = r {
+        woke(caller_tid);
+        wake_answered(&mut whole, caller_tid, handle);
+    }
+    drop(whole);
+    r
+}
+
+#[inline(always)]
+fn wake_answered(whole: &mut Option<PreemptGuard>, caller_tid: u32, handle: u64) {
+    if cfg!(feature = "ipc-reply-late-wake-canary") {
+        // A tick lands here: the replier, no longer boosted, goes before the wake.
+        azos_sync::preempt::set_need_resched();
+        *whole = None;
+    }
+    azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, handle);
+}
+
+/// [`reply`], then the wake of the caller it answered ([`answer_waking`]).
+#[inline]
+pub fn reply_waking(handle: u64, replier: u32, privileged: bool, words: [u64; WORDS], woke: impl FnOnce(u32)) -> FastIpcReply {
+    answer_waking(handle, || reply(handle, replier, privileged, words), woke)
+}
+
+/// [`reply_warrant`], then the wake of the caller it answered ([`answer_waking`]).
+#[inline]
+pub fn reply_warrant_waking(handle: u64, holder: u32, words: [u64; WORDS], woke: impl FnOnce(u32)) -> FastIpcReply {
+    answer_waking(handle, || reply_warrant(handle, holder, words), woke)
+}
+
 /// [`reply`] and, when it delivered, [`accept`] for slot `server_idx`. Donation hand-back is `ep_queue::reply_then_accept`.
+/// A delivered answer that took a next call has given the donation back, so its caller is woken here, as [`answer_waking`]
+/// does. Without a next call the donation stays in the answered record until its caller collects, and the wake is the
+/// caller's of this function (the hand-off of its block).
 #[inline]
 pub fn reply_then_accept(
     handle: u64,
@@ -511,8 +553,14 @@ pub fn reply_then_accept(
     words: [u64; WORDS],
     server_idx: usize,
 ) -> (FastIpcReply, Option<AcceptedReq>) {
+    let mut whole = Some(critical_section());
     let (r, next) = ep_queue::reply_then_accept(handle, replier, privileged, words, server_idx, complete_one);
-    (map_reply(r, replier), next)
+    let r = map_reply(r, replier);
+    if let (FastIpcReply::Woke { caller_tid, .. }, true) = (r, next.is_some()) {
+        wake_answered(&mut whole, caller_tid, handle);
+    }
+    drop(whole);
+    (r, next)
 }
 
 /// `caller_tid` collects its answer to `handle`.
@@ -658,9 +706,9 @@ pub fn in_service_of(slot: usize) -> Option<(usize, u64, u32)> {
     Some((ep, handle, caller))
 }
 
-/// Complete every call queued on endpoint `i` or in service there with `code` (`PeerDied` or `Revoked`) and wake each caller. Called with `ENDPOINTS` released.
-pub fn drain_endpoint(i: usize, code: i32, server: u32) {
-    ep_queue::drain(i, code, server, |c| {
+/// Complete every call queued on endpoint `i` or in service there with `code` (`PeerDied` or `Revoked`) and wake each caller, while no server came after the one of `turn`. Called with `ENDPOINTS` released.
+pub fn drain_endpoint(i: usize, turn: u32, code: i32, server: u32) {
+    ep_queue::drain(i, turn, code, server, |c| {
         // Every capability a queued call moved, including a v2 call's whole list.
         for h in c.stranded() {
             crate::cap_store::delete_moved(c.server, azos_abi::cap::CapHandle::from_word(h).unwrap_or(azos_abi::cap::CAP_NULL));

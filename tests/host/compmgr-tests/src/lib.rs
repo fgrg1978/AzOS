@@ -180,7 +180,6 @@ mod tests {
         /// "" is `/fat`.
         dirs: Vec<String>,
         files: Vec<String>,
-        args: Vec<String>,
         stopped: Vec<u32>,
         log: Vec<(EventKind, String, u32, i32, u8)>,
         contracts: HashMap<&'static str, OnFailure>,
@@ -196,7 +195,6 @@ mod tests {
                 spawned: Vec::new(),
                 dirs: Vec::new(),
                 files: Vec::new(),
-                args: Vec::new(),
                 stopped: Vec::new(),
                 log: Vec::new(),
                 contracts: HashMap::new(),
@@ -227,9 +225,8 @@ mod tests {
     }
 
     impl Host for World {
-        fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+        fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
             self.dirs.push(String::from_utf8(dir.to_vec()).unwrap());
-            self.args.push(String::from_utf8(args.to_vec()).unwrap());
             let name = String::from_utf8(image.to_vec()).unwrap();
             if let Some(rc) = self.refuse.get(name.as_str()) {
                 return Err(*rc);
@@ -238,9 +235,9 @@ mod tests {
             self.spawned.push((name, self.next_tid));
             Ok(self.next_tid)
         }
-        fn spawn_path(&mut self, file: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+        fn spawn_path(&mut self, file: &[u8], image: &[u8]) -> Result<u32, i32> {
             self.files.push(String::from_utf8(file.to_vec()).unwrap());
-            self.spawn(b"", image, args)
+            self.spawn(b"", image)
         }
         fn stop(&mut self, tid: u32) {
             self.stopped.push(tid);
@@ -299,7 +296,7 @@ mod tests {
         let lazy = f.last() == Some(&"lazy");
         let f = if lazy { &f[..f.len() - 1] } else { f };
         if f.len() < 4 || f.len() > 5 {
-            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", path: b"", args: b"", lazy: false, deferred: false };
+            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false };
         }
         Row {
             image: f[0].as_bytes(),
@@ -308,7 +305,6 @@ mod tests {
             needs: f[3].as_bytes(),
             dir: f.get(4).copied().unwrap_or("").as_bytes(),
             path: b"",
-            args: b"",
             lazy,
             deferred: false,
         }
@@ -379,14 +375,14 @@ mod tests {
             let (server, client) = (w.tid_of("SERVER"), w.tid_of("CLIENT"));
             const EP: usize = 0;
             const GEN: u32 = 1;
-            ep_queue::open(EP, GEN, server);
+            ep_queue::open(EP, GEN, server, 1);
             let call = ep_queue::call(1, client, EP, GEN, server, 0, [0; 4], 0, NO_DONEE).unwrap();
             assert_eq!(ep_queue::collect(call, client), Collected::Nothing);
 
             // The kernel orphans the endpoint and drains it before the exit is reaped.
-            ep_queue::set_owner(EP, GEN, ep_queue::UNCLAIMED);
+            ep_queue::set_owner(EP, GEN, ep_queue::UNCLAIMED, 1);
             let mut woken = Vec::new();
-            ep_queue::drain(EP, ep_queue::PEER_DIED, server, |c| woken.push(c.caller));
+            ep_queue::drain(EP, 1, ep_queue::PEER_DIED, server, |c| woken.push(c.caller));
             assert_eq!(woken, [client]);
             assert_eq!(ep_queue::collect(call, client),
                 Collected::Done(azos_abi::error::Status::PeerDied.to_syscall_ret() as i32, NO_DONEE));
@@ -1059,7 +1055,7 @@ mod tests {
         use crate::request;
         use azos_abi::ushell::{Move, Role, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP};
         let mut storage = [0u8; azos_abi::ushell::SPAWN_REQ_SIZE + size_of::<Move>()];
-        let raw = request::child_request(&mut storage, &[]).unwrap();
+        let raw = request::child_request(&mut storage).unwrap();
         let req = azos_abi::ushell::SpawnReq::from_bytes(raw).unwrap();
         let lent = [Move::from_bytes(&raw[64..]).unwrap()];
         assert_eq!(req.check_shape(&lent, &[], &[], 32, 4096), Ok(()));
@@ -1068,69 +1064,6 @@ mod tests {
         assert!(lent.iter().any(|m| *m == Move::console()), "the console is lent");
         assert!(lent.iter().all(|m| m.handle == 0), "no handle is lent");
         assert!(!lent.iter().any(|m| m.role() == Some(Role::In)), "no input");
-    }
-
-    /// **A server is started with the module list its row carries.** The kernel
-    /// works out the modules a Linux driver server loads (`modules` of its
-    /// component: the leaves of the admitted devices, dependencies first,
-    /// each with its slot); the manager hands them on as the child's
-    /// arguments, the child's own name first. A row with none starts with
-    /// no argument at all, as every other component does, and a restart gets
-    /// the same list again.
-    ///
-    /// **Canary** `compmgr-args-canary`: the row's arguments are dropped at
-    /// the spawn, so the server is told nothing.
-    #[test]
-    fn a_server_is_started_with_the_modules_its_row_carries() {
-        use crate::request::argv_block;
-        let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: b"LXBASE.KO:0:2 XZ_DEC.KO:3:5", lazy: false, deferred: false },
-            Row { image: b"OTHER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: b"", lazy: false, deferred: false },
-        ];
-        let mut w = World::new();
-        let mut t = Tree::new(intensity(3));
-        t.load(&rows, true, &mut w);
-        t.tick(&mut w);
-        assert_eq!(w.spawned_names(), ["LXSRV.ELF", "OTHER.ELF"]);
-        assert_eq!(w.args, ["LXBASE.KO:0:2 XZ_DEC.KO:3:5", ""], "the module list is the row's, and only the row's");
-        t.exit(w.tid_of("LXSRV.ELF"), 1, &mut w);
-        assert_eq!(w.args.last().unwrap(), "LXBASE.KO:0:2 XZ_DEC.KO:3:5", "a restart lost the list");
-        // The block the kernel takes: the image's name and each module, NUL-ended.
-        let mut buf = [0u8; ARGS_MAX + 129];
-        let (bytes, argc) = argv_block(b"LXSRV.ELF", rows[0].args, &mut buf).unwrap();
-        assert_eq!((bytes, argc), (10 + 14 + 14, 3));
-        assert_eq!(&buf[..bytes as usize], b"LXSRV.ELF\0LXBASE.KO:0:2\0XZ_DEC.KO:3:5\0");
-        // A list too long for the kernel is refused, never cut.
-        let long = vec![b'A'; 600].into_iter().chain([b' ']).chain(vec![b'B'; 600]).collect::<Vec<u8>>();
-        assert_eq!(argv_block(b"X.ELF", &long, &mut [0; 1024]), None);
-        assert_eq!(argv_block(b"X.ELF", "A ".repeat(16).as_bytes(), &mut buf).unwrap().1, 17);
-    }
-
-    /// **The longest module list the kernel hands a server fits every layer.**
-    /// As many entries as the environment's row says, each as long as it says,
-    /// are a row the manager keeps and a spawn the kernel takes, whole; a row
-    /// that carries more is no component, so it is never started with a cut list.
-    #[test]
-    fn the_longest_module_list_fits_every_layer() {
-        use crate::request::argv_block;
-        use azos_personality::driver_env::LX;
-        let entry = |c: u8| [c; LX.module_arg_max].to_vec();
-        let full: Vec<u8> = (0..LX.modules_per_server as u8).map(|i| entry(b'A' + i)).collect::<Vec<_>>().join(&b' ');
-        assert!(full.len() <= ARGS_MAX);
-        let mut buf = [0u8; ARGS_MAX + 129];
-        let (_, argc) = argv_block(b"LXSRV.ELF", &full, &mut buf).expect("the longest list does not fit a spawn");
-        assert_eq!(argc as usize, LX.modules_per_server + 1);
-        let over = [&full[..], b" X"].concat();
-        let rows = [
-            Row { image: b"LXSRV.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: &full, lazy: false, deferred: false },
-            Row { image: b"LXOVER.ELF", restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path: b"", args: &over, lazy: false, deferred: false },
-        ];
-        let mut w = World::new();
-        let mut t = Tree::new(intensity(3));
-        t.load(&rows, true, &mut w);
-        t.tick(&mut w);
-        assert_eq!(w.spawned_names(), ["LXSRV.ELF"], "a row over the limit was started");
-        assert_eq!(w.args, [String::from_utf8(full).unwrap()]);
     }
 
     // ---- lazy rows ---------------------------------------------------------
@@ -1330,13 +1263,12 @@ mod tests {
         serves: &'static str,
         needs: &'static str,
         start: u64,
-        modules: Vec<String>,
         row: Option<u64>,
         deferred: bool,
     }
 
     fn view_row(image: &'static str, serves: &'static str, needs: &'static str, start: u64) -> ViewRow {
-        ViewRow { image, serves, needs, start, modules: Vec::new(), row: Some(7), deferred: false }
+        ViewRow { image, serves, needs, start, row: Some(7), deferred: false }
     }
 
     fn text(b: &mut Builder<'_, '_>, d: NodeId, name: &str, s: &str) -> Result<NodeId, azos_inspect::Error> {
@@ -1358,12 +1290,6 @@ mod tests {
                 text(b, d, "needs", r.needs)?;
                 text(b, d, "dir", "")?;
                 text(b, d, "install", if r.deferred { "deferred" } else { "required" })?;
-                if !r.modules.is_empty() {
-                    let m = b.dir(d, "modules")?;
-                    for (k, name) in r.modules.iter().enumerate() {
-                        text(b, m, &k.to_string(), name)?;
-                    }
-                }
                 b.u64(d, "start", r.start)?;
                 b.u64(d, "lazy", 0)?;
                 if let Some(n) = r.row {
@@ -1416,7 +1342,6 @@ mod tests {
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
             path: p.path.as_bytes(),
-            args: p.modules.as_bytes(),
             lazy: p.lazy,
             deferred: p.deferred,
         }
@@ -1491,28 +1416,6 @@ mod tests {
         let (rows, unstartable) = rows_of(&r.plan);
         t.load_with(&rows, &unstartable, r.plan.whole, &mut w);
         assert_eq!(w.blocked_code("USER.ELF"), Some(0));
-    }
-
-    /// A module list the server cannot be handed keeps the row, not started,
-    /// and says why; a list that fits is joined with spaces.
-    #[test]
-    fn overlong_module_list_not_started() {
-        let over = crate::tree::MODULES_MAX + 1;
-        let mut long = view_row("LX.ELF", "elx", "-", 1);
-        long.modules = (0..over).map(|i| format!("M{i}.KO")).collect();
-        let mut two = view_row("LX2.ELF", "-", "-", 1);
-        two.modules = vec!["A.KO".into(), "B.KO".into()];
-        let rows = if crate::tree::MODULES_MAX >= 2 { vec![long, two] } else { vec![long] };
-        let v = write_view(&rows, rows.len() as u64, &[]);
-        let r = read_view(&v);
-        assert_eq!(r.got, Ok(()));
-        assert!(r.plan.whole);
-        let lx = r.plan.rows[0].unwrap();
-        assert!(!lx.start);
-        assert_eq!(r.notes, ["LX.ELF: module list longer than a server is handed: not started"]);
-        if r.plan.n == 2 {
-            assert_eq!(r.plan.rows[1].unwrap().modules.as_bytes(), b"A.KO B.KO");
-        }
     }
 
     /// The row index names the row a lazy wake is for: a row without one is no
@@ -1797,7 +1700,7 @@ mod tests {
         assert_eq!(l.fresh(b"R0.ELF"), Ok(()));
     }
     fn path_row<'a>(image: &'a [u8], path: &'a [u8]) -> Row<'a> {
-        Row { image, restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path, args: b"", lazy: false, deferred: false }
+        Row { image, restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path, lazy: false, deferred: false }
     }
 
     #[test]

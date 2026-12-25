@@ -75,10 +75,51 @@ pub(super) fn kick_for(ops: &IoRingOps, i: u32, owner_tid: u32) {
     kick_worker(ops);
 }
 
+/// Slot `i` may hold a lend [`lend_worker`] made: set after the lend, before the kick, so the pass that kick wakes
+/// ends it ([`end_lends`]). Only the worker ends what it was lent: a submitter that did could end a lend made after its
+/// own debt was paid.
+pub(super) static LENT: [AtomicBool; MAX_IO_RINGS] = [const { AtomicBool::new(false) }; MAX_IO_RINGS];
+
 /// Lend the worker, about to be woken, the urgency of slot `i`'s owner.
 pub(super) fn lend_worker(i: usize, owner_tid: u32) {
     if !cfg!(feature = "ioring-worker-unlent-canary") {
         lend::lend_ring(WORKER.load(Ordering::Relaxed), i, owner_urge(owner_tid));
+        LENT[i].store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+pub(super) static UNLEND_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
+#[cfg(test)]
+pub(super) static RELEND_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
+
+/// What the worker, `me`, was lent for slot `i` ends; for a ring it still owes, a new lend begins. An owner marks
+/// what it owes before it lends for it, so a lend this took away left its debt to be seen here.
+fn end_lend(me: u32, i: usize) {
+    LENT[i].store(false, Ordering::SeqCst);
+    #[cfg(test)]
+    UNLEND_GAP.run(true);
+    lend::unlend_ring(me, i);
+    let owner = {
+        let rings = IO_RINGS.lock_irqsave();
+        if worker_done_with(i) {
+            return;
+        }
+        u32::try_from(rings[i].owner_task).unwrap_or(0)
+    };
+    #[cfg(test)]
+    RELEND_GAP.run(true);
+    lend_worker(i, owner);
+}
+
+/// The end of a worker pass: what it was lent for a ring it owes nothing more ends. A ring it still owes keeps its
+/// lend for a later pass: the kick that follows the debt wakes it, or the release that finds the debt paid.
+fn end_lends(me: u32) {
+    for (i, lent) in LENT.iter().enumerate() {
+        // Again: a debt may be paid while it is lent for, by a release that saw no lend to wake the worker for.
+        while lent.load(Ordering::SeqCst) && worker_done_with(i) {
+            end_lend(me, i);
+        }
     }
 }
 
@@ -100,7 +141,8 @@ pub(super) fn kick_worker(ops: &IoRingOps) {
 /// ring's port as any pass's do. A ring a pass holds is marked, and that
 /// claim's release wakes the worker again. The ring of the most urgent owner goes
 /// first, and its pass runs at that owner's urgency, held back by the scheduler as
-/// any asynchronous lend: to one fair slice, and never into the real-time band.
+/// any asynchronous lend: to one fair slice, and never into the real-time band. After [`TURN`] entries of a
+/// ring the most urgent is chosen again.
 ///
 /// **Queued block requests** (`IORING_ASYNC`). Nobody else drives them: a
 /// submit only queues. The worker starts what is queued, sleeps until the
@@ -121,20 +163,29 @@ pub fn io_ring_worker_pass() -> u32 {
         let more = (ops.block_service)();
         ran += sweep(&BLOCK_PARKED) + sweep(&CHILD_ENDED);
         if !more {
+            end_lends(azos_sched::current_task_tid());
             return ran;
         }
     }
 }
 
-/// The handed-off ring to run next: the most urgent owner's, the lowest slot among equals. A ring in
-/// `served` waits for the next sweep, so an owner that hands off without end does not keep the others out.
-fn next_handoff(served: &[bool; MAX_IO_RINGS]) -> Option<usize> {
+/// Entries of one ring the worker runs before it looks for the most urgent ring again: as many as the smallest ring holds, so a larger
+/// one keeps it from the others no longer.
+pub(super) const TURN: u32 = RING_SQ_SIZE as u32;
+
+/// The turns a sweep gave each ring. A ring marked [`DONE`] waits for the next sweep, so an owner that hands off without end does not
+/// keep the others out.
+type Turns = [u8; MAX_IO_RINGS];
+const DONE: u8 = u8::MAX;
+
+/// The handed-off ring to run next: the most urgent owner's; among equals the one with fewer turns, then the lowest slot.
+fn next_handoff(turns: &Turns) -> Option<usize> {
     const UNMARKED: u32 = u32::MAX;
     let mut owners = [UNMARKED; MAX_IO_RINGS];
     {
         let rings = IO_RINGS.lock_irqsave();
         for (i, o) in owners.iter_mut().enumerate() {
-            if !served[i] && HANDOFF[i].load(Ordering::SeqCst) {
+            if turns[i] != DONE && HANDOFF[i].load(Ordering::SeqCst) {
                 // A free slot's owner is `usize::MAX`: TID 0 names nobody either.
                 *o = u32::try_from(rings[i].owner_task).unwrap_or(0);
             }
@@ -145,16 +196,18 @@ fn next_handoff(served: &[bool; MAX_IO_RINGS]) -> Option<usize> {
         lend::NONE => Urge::MAX,
         u => u,
     };
-    owners.iter().enumerate().filter(|e| *e.1 != UNMARKED).min_by_key(|e| rank(*e.1)).map(|e| e.0)
+    owners.iter().enumerate().filter(|e| *e.1 != UNMARKED).min_by_key(|&(i, &tid)| (rank(tid), turns[i])).map(|e| e.0)
 }
 
-/// The hand-off half of [`io_ring_worker_pass`].
+/// The hand-off half of [`io_ring_worker_pass`]. A ring that owes more than [`TURN`] entries is run turn by turn, up to where its debt
+/// stood at its first one.
 pub(super) fn handoff_sweep(ops: &IoRingOps) -> u32 {
     let me = azos_sched::current_task_tid();
     let mut ran = 0;
-    let mut served = [false; MAX_IO_RINGS];
-    while let Some(i) = next_handoff(&served) {
-        served[i] = true;
+    let mut turns: Turns = [0; MAX_IO_RINGS];
+    let mut goal = [0u32; MAX_IO_RINGS];
+    while let Some(i) = next_handoff(&turns) {
+        let turn = core::mem::replace(&mut turns[i], DONE);
         #[cfg(test)]
         HANDOFF_GAP.run(true);
         let claim = {
@@ -170,35 +223,45 @@ pub(super) fn handoff_sweep(ops: &IoRingOps) -> u32 {
             }
             claim_locked(st)
         };
-        let Some((phys, owner_tid, owner_priv)) = claim else { continue };
-        let upto = HANDOFF_TAIL[i].load(Ordering::SeqCst);
+        let Some(mut claim) = claim else { continue };
+        let owner_tid = claim.owner_tid();
+        let (owed, head) = (HANDOFF_TAIL[i].load(Ordering::SeqCst), SQ_HEAD[i].load(Ordering::SeqCst));
+        if turn == 0 {
+            goal[i] = owed;
+        }
+        // The slot may hold another ring since the first turn: never past what this one was handed off for.
+        let left = entries_to(owed, head).min(entries_to(goal[i], head));
+        let upto = head.wrapping_add(left.min(TURN));
         let urge = if cfg!(feature = "ioring-worker-unlent-canary") { lend::NONE } else { owner_urge(owner_tid) };
         if urge != lend::NONE {
             // The hand-off's lend has aged while the worker waited: this pass gets a slice of its own.
             lend::unlend_ring(me, i);
             lend::lend_ring(me, i, urge);
         }
-        // SAFETY: the claim was taken just above and is released below.
-        let out = unsafe { run_pass(i as u32, None, phys, owner_tid, owner_priv, ops, false, true, Some(upto)) };
-        release_ring_with(i as u32, None, out.n > 0);
-        if urge != lend::NONE {
-            lend::unlend_ring(me, i);
+        let out = run_pass(&mut claim, None, ops, false, true, Some(upto));
+        // A pass that stopped short of its turn waits for its owner, as any pass does. The rest is owed still.
+        if entries_to(owed, upto) > 0 && SQ_HEAD[i].load(Ordering::SeqCst) == upto {
+            let _rings = IO_RINGS.lock_irqsave();
+            owe_pass(i, owed);
+            if left > TURN {
+                turns[i] = (turn + 1).min(DONE - 1);
+            }
         }
-        ran += 1;
+        claim.release(None, out.n > 0);
+        if urge != lend::NONE {
+            end_lend(me, i);
+        }
+        ran += u32::from(turn == 0);
     }
     ran
 }
 
 /// The completion half of [`io_ring_worker_pass`]: post what is over of the parked entries of every ring `hints` marks.
-/// A ring the worker owes nothing more ends the lend it was woken with.
 fn sweep(hints: &[AtomicBool; MAX_IO_RINGS]) -> u32 {
     let mut ran = 0;
     for (i, hint) in hints.iter().enumerate() {
         if hint.load(Ordering::SeqCst) && post_parked(i, ParkedWake::Sweep(hint)) {
             ran += 1;
-            if worker_done_with(i) {
-                lend::unlend_ring(azos_sched::current_task_tid(), i);
-            }
         }
     }
     ran

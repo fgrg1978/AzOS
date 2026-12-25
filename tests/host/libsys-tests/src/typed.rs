@@ -70,6 +70,12 @@ pub mod thread;
 #[path = "../../../../crates/core/libsys/src/swap.rs"]
 pub mod swap;
 
+/// The safe forms of the trap, over this file's `invoke`.
+#[allow(dead_code, reason = "the fixture exercises selected forms through a fake syscall")]
+#[path = "../../../../crates/core/rt-core/src/checked.rs"]
+mod checked;
+pub(crate) use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+
 pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 
 type Call = (u64, [u64; 6]);
@@ -188,7 +194,7 @@ pub(crate) fn fast_reply_accept_regs(handle: u64, w: [u64; 4]) -> (isize, u64, [
     (r, caller, words, moved)
 }
 
-pub(crate) fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
+pub(crate) unsafe fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
     let r = trap(SYS_INVOKE, [handle as u64, op as u64, w[0], w[1], w[2], w[3]]);
     if let Some(reply) = K.with(|k| k.borrow_mut().reply.take()) {
         return (r, reply);
@@ -227,7 +233,7 @@ pub(crate) fn syscall_replies(nr: u64, a: [u64; 6]) -> (isize, [u64; 4]) {
     (r, K.with(|k| k.borrow_mut().reply.take()).unwrap_or([0; 4]))
 }
 
-pub(crate) fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut MsgDesc) -> isize {
+pub(crate) unsafe fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut MsgDesc) -> isize {
     trap(SYS_INVOKE, [handle as u64, op as u64, desc.words[0], desc.words[1], desc.words[2], desc.words[3]])
 }
 
@@ -542,13 +548,15 @@ mod tests {
     #[test]
     fn a_refused_module_is_an_error_and_not_a_token() {
         use azos_abi::invoke::{DOMAIN_MODULE_MAP_X, DOMAIN_MODULE_STARTED, DOMAIN_MODULE_VERIFY};
-        let (file, name) = ([0x7fu8; 9], b"LXTEST.KO");
+        let (file, name) = ([0x7fu8; 9], b"INA219.AZ");
         let refused = -(Status::Refused as isize);
         kernel(&[refused, 0x1_4c58_0001, refused, 0, 0, 1, refused, isize::MIN]);
         assert_eq!(module::verify(&file, name), Err(Status::Refused));
         assert_eq!(module::verify(&file, name), Ok(0x1_4c58_0001));
-        assert_eq!(module::map_x(0x1_4c58_0001, 0x40_0000, 8192), Err(Status::Refused));
-        assert_eq!(module::map_x(0x1_4c58_0001, 0x40_0000, 8192), Ok(()));
+        // SAFETY: this is a fake kernel, no page changes.
+        let map_x = || unsafe { module::map_x(0x1_4c58_0001, 0x40_0000, 8192) };
+        assert_eq!(map_x(), Err(Status::Refused));
+        assert_eq!(map_x(), Ok(()));
         assert_eq!(module::started(0x40_0000), Ok(true), "the floor was kept");
         assert_eq!(module::started(0x40_0000), Ok(false), "it was not, and the module may run");
         assert_eq!(module::started(0x40_0000), Err(Status::Refused));
@@ -797,10 +805,11 @@ mod tests {
         kernel(&[8, 0x5000_0000, rights(CapPerms::READ.union(CapPerms::MAP)), 0]);
         let loan = mem::borrow(shm).ok().expect("mapped");
         assert_eq!((loan.base(), loan.bytes(), loan.writable()), (0x5000_0000, 3 * page_size(), false), "the handle has no `WRITE`");
-        let (base, bytes) = loan.into_parts();
+        let map = loan.leak().expect("a mapping");
+        assert_eq!((map.base(), map.len()), (0x5000_0000, 3 * page_size()));
         assert_eq!(calls()[1], (SYS_MO_MAP, [shm.raw() as u64, SHM_MAP_LOAN, 0, 0, 0, 0]));
-        // SAFETY: the pair just taken apart; the mapping is this test's fiction.
-        drop(unsafe { mem::Loan::from_parts(base, bytes) });
+        // SAFETY: just leaked; the mapping is this test's fiction.
+        drop(unsafe { mem::Loan::reclaim(map) });
         assert_eq!(calls(), [(SYS_MO_UNMAP, [0, 0x5000_0000, 3 * page_size() as u64, 0, 0, 0])]);
         assert!(closed().is_empty());
         kernel(&[8, -(Status::Busy as isize)]);
@@ -830,12 +839,19 @@ mod tests {
         assert_eq!(loan.read(0, &mut []), 0);
     }
 
+    /// Zeroed, aligned as a mapping is, kept for good.
+    fn two_pages() -> &'static mut [u8] {
+        let v: &'static mut [u8] = Vec::leak(vec![0u8; 3 * page_size()]);
+        let skip = v.as_ptr().align_offset(page_size());
+        &mut v[skip..][..2 * page_size()]
+    }
+
     /// Mutant `create-filled-short-pages`.
     #[test]
     fn create_filled_holds_the_bytes() {
         let shm = word::<targets::Shm>(1);
         for (len, pages) in [(0, 1u64), (1, 1), (page_size(), 1), (page_size() + 1, 2)] {
-            let region: &'static mut [u8] = Vec::leak(vec![0u8; 2 * page_size()]);
+            let region = two_pages();
             let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8 + 1).collect();
             kernel(&[shm as isize, region.as_ptr() as isize]);
             let made = mem::create_filled(&data).expect("made");
@@ -922,10 +938,128 @@ mod tests {
         assert_eq!(calls(), vec![(SYS_MO_UNMAP, [0, 0x4000_0000, 4096, 0, 0, 0])]);
     }
 
+    /// What frees memory or runs a function takes it on its caller's word, and a region goes back with its owner only.
+    /// Mutants `stdrt-free-safe`, `stdrt-spawn-safe`, `map-whole-takes-any-view`.
+    #[test]
+    fn freeing_needs_owner_or_unsafe() {
+        let heap = include_str!("../../../../crates/core/stdrt/src/alloc.rs");
+        assert!(heap.contains("pub unsafe fn free(") && heap.contains("pub unsafe fn free_shared("));
+        assert!(include_str!("../../../../crates/core/stdrt/src/thread.rs").contains("pub unsafe fn spawn("));
+        let mem = include_str!("../../../../crates/core/libsys/src/mem.rs");
+        assert!(mem.contains("pub fn release<R: Rights>(shm: Cap<Shm, R>)") && mem.contains("pub fn map_whole(shm: CapRef<'static, Shm>)"));
+    }
+
+    /// Mutants `raw-invoke-safe`, `map-x-safe`, `thread-pointer-safe`, `adopt-vdso-safe`, `startup-word-made-by-anyone`.
+    #[test]
+    fn raw_invoke_requires_unsafe() {
+        let trap = include_str!("../../../../crates/core/rt-core/src/trap.rs");
+        assert!(trap.contains("pub unsafe fn invoke(") && trap.contains("pub unsafe fn invoke_desc("));
+        let lib = include_str!("../../../../crates/core/libsys/src/lib.rs");
+        assert!(lib.contains("pub unsafe fn set_thread_pointer(") && lib.contains("pub unsafe fn adopt_vdso("));
+        assert!(lib.contains("pub struct StartupWord(usize);"), "only the entry has one");
+        assert!(include_str!("../../../../crates/core/libsys/src/module.rs").contains("pub unsafe fn map_x("));
+    }
+
+    /// A safe call builds with the memory the ABI says its op reads or writes, of that size, and with nothing else.
+    /// Mutant `record-of-any-size`.
+    #[test]
+    fn op_takes_only_its_words() {
+        use azos_abi::invoke::{Word::*, *};
+        use azos_abi::syscall_nr::STAT_BYTES;
+        use checked::fits;
+        assert!(fits(NODE_STAT, &[&[Answer(STAT_BYTES)]]));
+        assert!(!fits(NODE_STAT, &[&[Answer(STAT_BYTES - 1)]]), "a short record");
+        assert!(!fits(NODE_STAT, &[&[Given(STAT_BYTES)]]), "a shared borrow, written");
+        assert!(!fits(NODE_STAT, &[&[Answer(STAT_BYTES)], &[Value]]), "a word too many");
+        assert!(!fits(NODE_STAT, &[]), "an address left out");
+        assert!(fits(NODE_READDIR, &[&[Name], &[Value], &[Writes, Len]]));
+        assert!(!fits(NODE_READDIR, &[&[Value], &[Value], &[Writes, Len]]), "a number for a name");
+        assert!(fits(NODE_RENAMEAT, &[&[Name], &[Name]]), "values left out are 0");
+        assert!(!fits(DOMAIN_MPROTECT, &[]) && !fits(DOMAIN_MPROTECT, &[&[Value], &[Len], &[Value]]));
+        assert!(!fits(0xFFFF, &[]), "an op the ABI does not list");
+    }
+
+    /// Mutant `absent-address-is-dangling`.
+    #[test]
+    fn absent_record_is_no_address() {
+        use azos_abi::{invoke::NET_RECVFROM, net::SockAddr};
+        let (mut buf, mut from) = ([0u8; 8], SockAddr::v4([0; 4], 0));
+        kernel(&[0, 0]);
+        assert_eq!(invoke_args::<NET_RECVFROM, _>(1, (&mut buf[..], Some(&mut from))).0, 0);
+        assert_eq!(invoke_args::<NET_RECVFROM, _>(1, (&mut buf[..], None::<&mut SockAddr>)).0, 0);
+        let c = calls();
+        let at = [1, NET_RECVFROM as u64, buf.as_ptr() as u64, 8, core::ptr::from_ref(&from) as u64, 0];
+        assert_eq!(c[0], (SYS_INVOKE, at));
+        assert_eq!(c[1].1[4], 0);
+    }
+
+    /// A name without its NUL never reaches the kernel, which would read past it. Mutant `invoke-name-past-its-end`.
+    #[test]
+    fn unended_name_never_traps() {
+        use azos_abi::invoke::NODE_UNLINKAT;
+        kernel(&[0]);
+        for name in [&b""[..], b"file"] {
+            assert_eq!(invoke_name::<NODE_UNLINKAT>(1, name, 0, 0).0, -(Status::Invalid as isize));
+        }
+        assert!(calls().is_empty());
+        let name = b"file\0";
+        assert_eq!(invoke_name::<NODE_UNLINKAT>(1, name, 0, 0).0, 0);
+        assert_eq!(calls(), vec![(SYS_INVOKE, [1, NODE_UNLINKAT as u64, name.as_ptr() as u64, 0, 0, 0])]);
+    }
+
+    /// The safe `pub fn`s of `src` that take a pointer, or an integer named as an address.
+    fn safe_addresses(src: &str) -> Vec<String> {
+        const NAMED: &[&str] = &["a1", "addr", "at", "base", "cond", "entry", "p", "pi", "ptr", "stack", "startup", "text", "va"];
+        let code = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        let mut found = Vec::new();
+        for (at, kw) in code.match_indices("pub fn ") {
+            let rest = &code[at + kw.len()..];
+            let open = rest.find('(').expect("a parameter list");
+            let mut depth = 0;
+            let len = rest[open..]
+                .find(|c: char| {
+                    depth += i32::from(c == '(') - i32::from(c == ')');
+                    depth == 0
+                })
+                .expect("a closed parameter list");
+            let address = rest[open + 1..open + len].split(',').filter_map(|p| p.split_once(':')).any(|(name, ty)| {
+                let ty = ty.trim();
+                ty.starts_with("*const ") || ty.starts_with("*mut ") || (matches!(ty, "usize" | "u64") && NAMED.contains(&name.trim()))
+            });
+            if address {
+                found.push(rest[..open].split('<').next().unwrap().to_string());
+            }
+        }
+        found
+    }
+
+    /// `started` only names a mapping in a kernel record; `startup_at` reads through the reader its caller brings. A futex word
+    /// is an `impl Word`: the kernel compares it and writes nothing.
+    #[test]
+    fn no_safe_call_takes_address() {
+        let mut found = Vec::new();
+        for dir in ["libsys", "rt-core"] {
+            let dir = format!("{}/../../../crates/core/{dir}/src", env!("CARGO_MANIFEST_DIR"));
+            let files: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "rs")).collect();
+            assert!(files.len() > 5, "{files:?}");
+            found.extend(files.iter().flat_map(|f| safe_addresses(&std::fs::read_to_string(f).unwrap())));
+        }
+        found.sort_unstable();
+        assert_eq!(found, ["started", "startup_at"]);
+    }
+
+    /// **Canary.** The scan sees each shape it looks for.
+    #[test]
+    fn a_safe_address_is_noticed() {
+        assert_eq!(safe_addresses("pub fn map_x(token: u64, addr: u64) {}"), ["map_x"]);
+        assert_eq!(safe_addresses("pub fn put<T>(from: *const T) {}"), ["put"]);
+        assert!(safe_addresses("pub unsafe fn map_x(addr: u64) {}\npub fn wait(w: impl Word, len: usize) {}").is_empty());
+    }
+
     #[test]
     fn scratch_ends_on_drop() {
         let shm = word::<targets::Shm>(1);
-        let region: &'static mut [u8] = Vec::leak(vec![0u8; 2 * page_size()]);
+        let region = two_pages();
         kernel(&[shm as isize, region.as_ptr() as isize, 0]);
         let mut mem = mem::scratch(page_size() + 5).expect("made");
         assert_eq!(mem.as_mut().len(), page_size() + 5, "what was asked, not the whole pages");
@@ -944,8 +1078,10 @@ mod tests {
 
     #[test]
     fn mapped_exchange_checks_bounds() {
-        let mut storage = [0u32; 8];
-        kernel(&[word::<targets::Shm>(1) as isize, storage.as_mut_ptr() as isize, 0]);
+        #[repr(align(64))]
+        struct Storage([u32; 8]);
+        let mut storage = Storage([0; 8]);
+        kernel(&[word::<targets::Shm>(1) as isize, storage.0.as_mut_ptr() as isize, 0]);
         let mut mapping = mem::mapped(16).unwrap();
         assert!(mapping.write_words(&[1, 2, 3, 4]));
         assert!(!mapping.write_words(&[9; 5]));
@@ -958,8 +1094,24 @@ mod tests {
         assert!(!mapping.read(13, &mut bytes));
         assert!(!mapping.read(usize::MAX, &mut bytes));
         drop(mapping);
-        assert_eq!(storage[4], 0);
+        assert_eq!(storage.0[4], 0);
         assert_eq!(calls().last().unwrap().0, SYS_MO_UNMAP);
+        // Kept for good: nothing unmaps it.
+        let shm = word::<targets::Shm>(1);
+        kernel(&[shm as isize, storage.0.as_mut_ptr() as isize]);
+        let (cap, map) = mem::mapped(16).unwrap().leak();
+        assert_eq!((cap.raw(), map.base(), map.len()), (shm, storage.0.as_ptr() as usize, 16));
+        assert_eq!(calls().len(), 2);
+    }
+
+    /// All of a region the row grants, as large as the kernel says it is.
+    #[test]
+    fn whole_region_is_mapped() {
+        let shm = CapRef::<targets::Shm>::from_raw(word::<targets::Shm>(1)).unwrap();
+        kernel(&[0, 0x5000_0000, 0, -(Status::Busy as isize)]);
+        let (region, map) = mem::map_whole(shm).expect("mapped");
+        assert_eq!((region.pages, region.writable, map.base(), map.len()), (3, true, 0x5000_0000, 3 * page_size()));
+        assert_eq!(mem::map_whole(shm).err(), Some(MemError::Busy));
     }
 
     /// `map_anon_at` passes the address with `EXACT`, given or not. `map_anon_with` passes `POPULATE` and `LOCKED`, and refuses `EXACT` and a file's bits.
@@ -978,11 +1130,29 @@ mod tests {
         assert_eq!(c[1].1[4], MapFlags::LOCKED.union(MapFlags::EXACT).bits());
         assert_eq!(c[2], (SYS_MO_MAP, [0, 0, 4096, 1, lp.bits(), 0]));
         kernel(&[]);
-        for bad in [MapFlags::EXACT, MapFlags::SHARED, MapFlags::PRIVATE] {
+        for bad in [MapFlags::EXACT, MapFlags::GUARDS, MapFlags::SHARED, MapFlags::PRIVATE] {
             assert_eq!(mem::map_anon_with(4096, mem::Prot::READ, bad).err(), Some(MemError::Invalid));
         }
         assert_eq!(mem::map_anon_at(at, 4096, mem::Prot::READ, MapFlags::SHARED).err(), Some(MemError::Invalid));
         assert!(calls().is_empty(), "refused before the trap");
+    }
+
+    /// The guards are inside the one mapping made and unmapped, so its address is a page before the bytes the caller gets.
+    #[test]
+    fn guarded_map_goes_whole() {
+        use azos_abi::mem::MapFlags;
+        let page = page_size();
+        kernel(&[0x6000_0000, 0, -(Status::Quota as isize)]);
+        let at = mem::map_guarded(4 * page, mem::Prot::READ_WRITE).expect("mapped");
+        assert_eq!(at.as_ptr() as usize, 0x6000_0000 + page);
+        // SAFETY: the test kernel maps nothing.
+        assert_eq!(unsafe { mem::unmap_guarded(at, 4 * page) }, Ok(()));
+        assert_eq!(mem::map_guarded(page, mem::Prot::READ_WRITE).err(), Some(MemError::Quota));
+        assert_eq!(mem::map_guarded(usize::MAX - page, mem::Prot::READ_WRITE).err(), Some(MemError::Invalid));
+        let c = calls();
+        assert_eq!(c.len(), 3);
+        assert_eq!(c[0], (SYS_MO_MAP, [0, 0, 6 * page as u64, 3, MapFlags::GUARDS.bits(), 0]));
+        assert_eq!(c[1].1[..3], [0, 0x6000_0000, 6 * page as u64]);
     }
 
     /// Swapping is two ops of the row's own handle, with no word; a lookup names the row by its bytes.
@@ -2000,7 +2170,7 @@ mod devices {
     use azos_abi::error::Status;
     use azos_abi::invoke::*;
     use azos_abi::syscall_nr::*;
-    use azos_rings::region::{Publish, SpscBytes};
+    use azos_rings::region::{Publish, SharedMap, SpscBytes};
     use device::{Ack, DmaDir};
 
     fn word<T: CapTarget>(slot: u32) -> azos_abi::cap::HandleWord {
@@ -2187,35 +2357,47 @@ mod devices {
         assert_eq!(c.len(), 6, "the empty range trapped");
     }
 
+    /// What a ring of [`SLOTS`] slots takes, in whole pages.
+    const REGION: usize = 16384;
+    const SLOTS: u32 = 4;
     #[repr(align(64))]
-    struct Region([u8; 1024]);
+    struct Region([u8; REGION]);
+
+    /// What the kernel's attach writes at `at`, a [`Region`] the test keeps.
+    fn lay_ring(at: usize, cap: u32, slot_bytes: u32) {
+        // SAFETY: the test's region, which only the rings touch.
+        let map = unsafe { SharedMap::from_mapping(at, REGION) }.unwrap();
+        SpscBytes::new(map, cap, slot_bytes).unwrap().init();
+    }
 
     /// Attaches on two mapped rings whose geometry the kernel wrote, and answers the MAC, the frame size and the stamp.
     /// Detached before its rings close. The queue's grant stays.
     #[test]
     fn a_nic_queue_runs_on_its_rings_and_detaches_on_drop() {
-        let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
+        let (mut rx, mut tx) = (Box::new(Region([0; REGION])), Box::new(Region([0; REGION])));
         let (rx_at, tx_at) = (rx.0.as_mut_ptr() as usize, tx.0.as_mut_ptr() as usize);
         for at in [rx_at, tx_at] {
-            SpscBytes { base: at, cap: 4, slot_bytes: 128 }.init();
+            lay_ring(at, 4, 128);
         }
         let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
         let (rw, tw) = (word::<targets::Shm>(2), word::<targets::Shm>(3));
-        let (r, t) = (Cap::<targets::Shm>::from_raw(rw).unwrap(), Cap::<targets::Shm>::from_raw(tw).unwrap());
-        kernel(&[rx_at as isize, tx_at as isize, 0, 3, -(Status::Busy as isize), 2, 0]);
+        kernel(&[rw as isize, rx_at as isize, tw as isize, tx_at as isize, 0, 3, -(Status::Busy as isize), 2, 0]);
         let mac = [2, 0, 0, 0, 0, 9];
         reply([azos_abi::nic_queue::mac_word(mac), azos_abi::nic_queue::geometry_word(100, 128), azos_abi::nic_queue::STAMP_HW as u64, 0]);
-        let rings = device::nicq_attach(q, r, t, 1024).expect("attached");
+        let rings = device::nicq_attach(q, SLOTS).expect("attached");
         assert_eq!((rings.mac(), rings.frame_max(), rings.stamp()), (mac, 100, azos_abi::nic_queue::STAMP_HW));
-        assert_eq!((rings.rx().base, rings.tx().base, rings.rx().cap), (rx_at, tx_at, 4));
+        assert_eq!((rings.rx().base(), rings.tx().ring().base(), rings.rx().cap()), (rx_at, tx_at, 4));
         assert_eq!(device::nicq_kick(rings.queue()), Ok(3));
         assert_eq!(device::nicq_kick(rings.queue()), Err(DeviceError::Taken));
         assert_eq!(device::nicq_publish(&rings, Publish::Done), Ok(()), "no flag granted: every push kicks");
         drop(rings);
         let c = calls();
-        assert_eq!(c[0], (SYS_MO_MAP, [rw as u64, 0, 0, 0, 0, 0]));
-        assert_eq!(c[2].1, [word::<targets::NicQueue>(1) as u64, QUEUE_NICQ_ATTACH as u64, rw as u64, tw as u64, azos_abi::nic_queue::ATTACH_NEED_WAKEUP, 0]);
-        assert_eq!(c[6].1[1], QUEUE_NICQ_DETACH as u64);
+        let pages = azos_abi::nic_queue::ring_bytes(SLOTS).div_ceil(page_size());
+        assert!(pages * page_size() <= REGION);
+        assert_eq!(c[0], (SYS_MO_CREATE, [pages as u64, 1 | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT, 0, 0, 0, 0]));
+        assert_eq!(c[1], (SYS_MO_MAP, [rw as u64, 0, 0, 0, 0, 0]));
+        assert_eq!(c[4].1, [word::<targets::NicQueue>(1) as u64, QUEUE_NICQ_ATTACH as u64, rw as u64, tw as u64, azos_abi::nic_queue::ATTACH_NEED_WAKEUP, 0]);
+        assert_eq!(c[8].1[1], QUEUE_NICQ_DETACH as u64);
         assert_eq!(closed(), vec![rw, tw], "detached, then its rings closed, and the queue's grant kept");
     }
 
@@ -2224,17 +2406,17 @@ mod devices {
     /// Mutants `nicq-publish-always-kicks` (each push is a call) and `libsys-kick-forgotten` (the refused one is not made again).
     #[test]
     fn publish_calls_only_when_asked() {
-        let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
+        let (mut rx, mut tx) = (Box::new(Region([0; REGION])), Box::new(Region([0; REGION])));
         let (rx_at, tx_at) = (rx.0.as_mut_ptr() as usize, tx.0.as_mut_ptr() as usize);
         for at in [rx_at, tx_at] {
-            SpscBytes { base: at, cap: 4, slot_bytes: 128 }.init();
+            lay_ring(at, 4, 128);
         }
         let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
-        let (r, t) = (Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap(), Cap::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap());
-        kernel(&[rx_at as isize, tx_at as isize, 0, 1, -(Status::Busy as isize), -(Status::Contained as isize), 2, 0]);
+        let (rw, tw) = (word::<targets::Shm>(2) as isize, word::<targets::Shm>(3) as isize);
+        kernel(&[rw, rx_at as isize, tw, tx_at as isize, 0, 1, -(Status::Busy as isize), -(Status::Contained as isize), 2, 0]);
         use azos_abi::nic_queue::{geometry_word, grant_word, ATTACH_NEED_WAKEUP, STAMP_SW};
         reply([0, geometry_word(100, 128), grant_word(STAMP_SW, ATTACH_NEED_WAKEUP), 0]);
-        let rings = device::nicq_attach(q, r, t, 1024).expect("attached");
+        let rings = device::nicq_attach(q, SLOTS).expect("attached");
         assert_eq!(rings.stamp(), STAMP_SW);
         assert_eq!(device::nicq_publish(&rings, Publish::Done), Ok(()));
         assert_eq!(ops(), vec![QUEUE_NICQ_ATTACH as u64], "the poller has the ring: no call");
@@ -2250,15 +2432,15 @@ mod devices {
     /// A header whose slots are not the size the reply states is no ring of the kernel's: detached and refused.
     #[test]
     fn attach_checks_the_stride() {
-        let (mut rx, mut tx) = (Box::new(Region([0; 1024])), Box::new(Region([0; 1024])));
+        let (mut rx, mut tx) = (Box::new(Region([0; REGION])), Box::new(Region([0; REGION])));
         let (rx_at, tx_at) = (rx.0.as_mut_ptr() as usize, tx.0.as_mut_ptr() as usize);
-        SpscBytes { base: rx_at, cap: 4, slot_bytes: 128 }.init();
-        SpscBytes { base: tx_at, cap: 2, slot_bytes: 256 }.init();
+        lay_ring(rx_at, 4, 128);
+        lay_ring(tx_at, 2, 256);
         let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
-        let (r, t) = (Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap(), Cap::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap());
-        kernel(&[rx_at as isize, tx_at as isize, 0, 0]);
+        let (rw, tw) = (word::<targets::Shm>(2) as isize, word::<targets::Shm>(3) as isize);
+        kernel(&[rw, rx_at as isize, tw, tx_at as isize, 0, 0]);
         reply([0, azos_abi::nic_queue::geometry_word(100, 128), 0, 0]);
-        assert_eq!(device::nicq_attach(q, r, t, 1024).err(), Some(DeviceError::Invalid));
+        assert_eq!(device::nicq_attach(q, SLOTS).err(), Some(DeviceError::Invalid));
         assert_eq!(ops(), vec![QUEUE_NICQ_ATTACH as u64, QUEUE_NICQ_DETACH as u64]);
     }
 
@@ -2266,10 +2448,15 @@ mod devices {
     #[test]
     fn a_refused_attach_gives_everything_back() {
         let q = CapRef::<targets::NicQueue>::from_raw(word::<targets::NicQueue>(1)).unwrap();
-        let (r, t) = (Cap::<targets::Shm>::from_raw(word::<targets::Shm>(2)).unwrap(), Cap::<targets::Shm>::from_raw(word::<targets::Shm>(3)).unwrap());
-        kernel(&[0x1000, 0x2000, -(Status::CapPerms as isize)]);
-        assert_eq!(device::nicq_attach(q, r, t, 4096).err(), Some(DeviceError::Cap(CapError::MissingPerms)));
+        let (rw, tw) = (word::<targets::Shm>(2) as isize, word::<targets::Shm>(3) as isize);
+        kernel(&[rw, 0x1000, tw, 0x2000, -(Status::CapPerms as isize)]);
+        assert_eq!(device::nicq_attach(q, SLOTS).err(), Some(DeviceError::Cap(CapError::MissingPerms)));
         assert_eq!(ops(), vec![QUEUE_NICQ_ATTACH as u64]);
         assert_eq!(closed().len(), 2);
+        // The second region is not made: the first goes back, and the queue is not asked.
+        kernel(&[rw, 0x1000, -(Status::NoMemory as isize)]);
+        assert_eq!(device::nicq_attach(q, SLOTS).err(), Some(DeviceError::NoMemory));
+        assert!(ops().is_empty());
+        assert_eq!(closed().len(), 1);
     }
 }

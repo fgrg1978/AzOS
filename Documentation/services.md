@@ -63,10 +63,10 @@ changes nothing, with the trees it changes beneath it), and opens its files bene
 nothing above it is reachable. A row's scratch, `/tmp/<IMAGE>`, is
 its own directory on the tmpfs, granted to it alone (Kconfig `SHARED_TMP`
 off, the default but on `HWCLASS_EMBEDDED` and without `USERSPACE_COMPMGR`); the
-component manager makes it at start and empties it before it starts the row. With
-`SHARED_TMP` the same rows hold `/tmp`, one shared tree (as the gate's
-autorun test row always does: the kernel's loader starts it from volumes without a
-component manager). No row opens
+component manager makes it at start and empties it before it starts the row. A volume
+that names an autorun program may carry no component manager, so the kernel's loader
+makes that program's scratch, and those of the programs it may start, before it runs.
+With `SHARED_TMP` the same rows hold `/tmp`, one shared tree. No row opens
 another row's scratch: the kernel refuses a path beneath `/tmp/<IMAGE>` reached through
 a wider directory (`ROOT_RO` included) unless the caller holds a tree at or beneath
 `/tmp` that covers it (its own scratch, or the manager's `/tmp`;
@@ -80,7 +80,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 |---|---|---|---|---|---|
 | `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts, `/tmp` `lcd` (without `SHARED_TMP`: it makes and empties each row's scratch) |
 | `NAMESD.ELF` | `userspace/services/namesd` | with the native shell session | `endpoint.names` (`Names`) | | R `endpoint.names`, W+transfer `endpoint.term`, W+transfer `endpoint.vmctl` (with Kconfig `HV`), R+M `MemObj inspect.names` |
-| `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`) |
+| `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`), RM `MemObj inspect.public` (with `LOGIND.ELF`'s row and `USB_APPROVE`) |
 | `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, `/fat` and `/tmp/SH` (its scratch) `lracwdt`, `tasks` view, `/` `lrt` (it resolves every path the user types); imports `term` |
 | `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, R `sensor.9` and `sensor.11` to `sensor.15` (`sensors`), RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
 | `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | `/fat` and `/tmp/COREUTIL` `lracwd` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
@@ -102,11 +102,10 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, W `clock.ptp.pinned`, R+M `MemObj inspect.clock`; with `PTPD_NIC_QUEUE`: RW `nicq.eth<N>.0` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default n in every profile); admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
-| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y in the server preset, n elsewhere); without `CONSOLE_FIRST_USER`, admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
+| `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user`, `device_answer` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, `/fat/VM` `rw` (its own directory: the disk, the guest kernels, the command line) |
-| `LXSRV.ELF` | `userspace/services/lxsrv` | `lx-server` builds | nothing | | R `entropy`, `/fat` `r` (its own directory: the modules it loads) |
 | `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, `/fat` `lr` (its own directory: the policy and the bundles) |
 | lxrt | `userspace/services/lxrt` | mapped into each Linux process | the Linux system-call surface | | no row |
 | `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's, which holds `ROOT_RO` for the conformance and benchmark programs it also hosts |
@@ -133,8 +132,7 @@ The component manager is the one row the kernel starts (and restarts, on failure
 build whose volume carries it (Kconfig `USERSPACE_COMPMGR`, default y; without its row the
 kernel starts no ring-3 row). It reads the signed topology's startable rows from its view region
 (`MemObj inspect.components`, granted only to its row; a row whose image is not on the
-volume is listed with `start` 0, a Linux class server's row only once the bus has bound a
-device of its class), starts each with `SYS_SPAWN_EX` in dependency order, supervises them, and
+volume is listed with `start` 0), starts each with `SYS_SPAWN_EX` in dependency order, supervises them, and
 writes one console line for every start, restart, clean end, give-up and refusal. Its row
 holds `EXEC` on each image it starts and names that grant by handle (`domain::launch_for` on the
 row's image), because `SYS_SPAWN_EX` takes a launch grant on the image whoever the caller is (for a row an applied package brought, the boot adds that grant
@@ -225,14 +223,14 @@ descriptors and pipe ends it moves to it (a pipe is a byte ring in a shared regi
 `azos_libsys::pipe`). Ctrl-C reaches it as a typed `Interrupt` event naming the foreground
 job; the shell asks the job to stop (`SYS_STOP`) and forces it after a delay or on a
 second Ctrl-C. It has no heap. Under Kconfig `CONSOLE_LOCKDOWN` its row shrinks to launch
-rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch and `/` to look and read.
+rights on `TOOLBOX.ELF`, `COREUTIL.ELF` and the images from uutils, its scratch and `/` to look and read.
 
 `TOOLBOX.ELF` is the multicall tool image, dispatched on `argv[0]`:
 
 | Applet | What |
 |---|---|
 | `args` | prints argv, the environment and the working directory |
-| `cat`, `echo`, `ls`, `wc`, `yes`, `sleep`, `true`, `false` | the usual |
+| `echo`, `ls`, `wc`, `yes`, `sleep` | the usual |
 | `spin` | computes forever without a system call |
 | `ps` | the task list from the introspection tree |
 | `inspect` | the kernel's introspection tree, a subtree such as `metrics`, or `-j` for a Perfetto counter trace |
@@ -249,10 +247,15 @@ rights on `TOOLBOX.ELF` and `COREUTIL.ELF`, its scratch and `/` to look and read
 
 | Applet | What |
 |---|---|
-| `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `stat`, `du`, `df`, `find`, `head`, `tail`, `grep`, `sort`, `uniq`, `tr`, `cut`, `tee`, `date`, `env`, `pwd`, `basename`, `dirname`, `seq`, `printf` | the common flags only. They change the tree only under the row's write trees (`/fat`, its scratch `/tmp/COREUTIL`) |
+| `cp`, `mv`, `rm`, `mkdir`, `rmdir`, `touch`, `stat`, `du`, `df`, `find`, `head`, `tail`, `grep`, `sort`, `uniq`, `tr`, `cut`, `tee`, `date`, `seq`, `printf` | the common flags only. They change the tree only under the row's write trees (`/fat`, its scratch `/tmp/COREUTIL`) |
 | `chmod`, `chown`, `chgrp`, `umask`, `ln`, `kill`, `mkfifo` | refused with what the system has instead (status 126): no mode bits, owners, links or signals |
 
-It reads and writes the descriptors the shell moved to it and opens files beneath
+`basename`, `cat`, `dirname`, `false`, `pwd` and `true` come from uutils
+([third_party/ports](../third_party/ports/README.md)): `CAT.ELF`, `TRUE.ELF` and so on with
+Kconfig `UUTILS_EACH`, or `UUTILS.ELF` for all with `UUTILS_ONE`. `cat` holds `/` to look and
+read; the others hold the allocator's key and nothing else.
+
+`COREUTIL.ELF` reads and writes the descriptors the shell moved to it and opens files beneath
 `ROOT_RO`. Its row holds the write trees `/fat` and its scratch `/tmp/COREUTIL`
 (the tools that change files are `COREUTIL.ELF`'s) and no endpoint, region or task view;
 under `CONSOLE_LOCKDOWN` it holds its scratch and `ROOT_RO` alone. A stop request ends
@@ -279,13 +282,18 @@ manager does not start `SH.ELF`: the shell is the login service's to start.
   and calls `Login::login` on `endpoint.login`. The kernel mints `termd`'s call right only on
   a gated console (`login_call_withheld`), so a login service that is down cannot lock a
   console nobody can log in to; on a gated one an unreachable service keeps it locked.
-* **The kernel decides.** `logind` holds `EXEC` on `keys` masked to `login`, `first_user` and `login_drop`, and passes
+* **The kernel decides.** `logind` holds `EXEC` on `keys` masked to `login`, `first_user`, `ssh_key`, `device_answer` and `login_drop`, and passes
   the words through. The kernel derives a verifier from the credential with the board's
   boot root and compares it in constant time with every key of the named row (a name no row
   lists is checked against no key). `LOGIN_MAX_FAILURES` (5) wrong credentials in a row lock
   the account for `LOGIN_LOCKOUT_S` (30 s); each verdict is a `login` decision record. An
   admitted credential arms a one-shot grant on the service's Domain for
   `LOGIN_GRANT_TTL_S` (20 s).
+* **What an administrator does at the prompt.** With a USB device waiting (`USB_APPROVE`) the prompt first asks about it, and
+  `?` in place of a name sets, shows or removes the SSH key of the device's own user (`CONSOLE_FIRST_USER`). The answer goes
+  with a name and a passphrase to `Login::allow_usb`, `Login::refuse_usb` or `Login::ssh_key`; the service has the kernel
+  verify them, calls `keys.device_answer` or `keys.ssh_key`, which spends that grant, and starts no session. It takes them
+  only while nobody is logged in (`Documentation/security.md`, "The first user's SSH key", and `USB_APPROVE`).
 * **The session.** The service spends the grant at once, starting `/fat/SH.ELF` with
   `SPAWN_F_USER`: the shell's Domain and every Domain beneath it are the user's. One session at
   a time; the service keeps the shell's TID and nothing of the credential, and `Login::end`
@@ -949,14 +957,15 @@ and the lend right; the bridge keeps those its own table holds so.
 
 ## sshd
 
-Source: `userspace/services/sshd/src/main.rs`, `server.rs`, `auth.rs`, `kex.rs`,
-`session.rs`; host tests `tests/host/sshd-tests`.
+Source: `userspace/services/sshd/src/main.rs`, `server.rs`, `auth.rs`, `policy.rs`,
+`session.rs`; host tests `tests/host/sshd-tests`. The protocol is the crate `sunset` with
+our patch (`third_party/patches/sunset`). The server is a `std` program (the SDK).
 
-The SSH-2 server (Kconfig `SSHD`, off in every profile), listening on TCP `SSHD_PORT` (22) only
-when the signed topology has a `[login.NAME]` row: a topology that starts its row with no login
-is refused at admission (`ssh-row-needs-login`; the built-in topology enrols nobody, so a build
-with `SSHD` boots a signed topology that enrols a user), and the server exits without binding
-when it finds none. Its row is its whole authority (see the table);
+The SSH-2 server (Kconfig `SSHD`, on in the server preset only), listening on TCP `SSHD_PORT` (22) only
+while somebody has a key: a `[login.NAME]` row of the signed topology, or the key the device's own
+user set at the console (`CONSOLE_FIRST_USER`). It looks once a second for a key that came or went.
+Without `CONSOLE_FIRST_USER` a signed topology that starts its row with no login is refused at
+admission (`ssh-row-needs-login`), and the server exits without binding when it finds none. Its row is its whole authority (see the table);
 its network is one listening port (`net`, `listen`). The row's principal is `user`, inherited by the images
 it starts, so a login is held to a human session's envelope.
 
@@ -967,24 +976,37 @@ it starts, so a login is held to a human session's envelope.
   request by a key a `[login.NAME]` row of the signed topology lists for that user name
   (read from `MemObj inspect.logins` at every connection). There is no password or
   keyboard-interactive method and no key file on the volume. With no `[login.NAME]` row
-  the port is not opened. Six failed attempts or 24 requests end the connection.
+  the port is not opened. Six failed attempts or 24 requests end the connection, and so does
+  a request that changes the user name or sends one over 31 bytes.
 * **The host key** is the keystore's `sshd.host`, derived by the kernel from the board seed
   for this image, so it is stable across boots of the same image; the task gets its public
   part and has the kernel sign each exchange hash (`keys` masked to `generate`, `public`,
   `sign`; no `linkkey` grant). On a board with no key sector, or for an image the loader did
   not measure, it is a random key of this boot. The fingerprint is printed at every start.
-* **Sessions.** One connection at a time: a second is accepted and closed, and one that has
-  not logged in within 10 s is closed. The channel is `session` only (no forwarding); `exec`
-  or `shell`, with or without `pty-req`, runs one image per command, an applet of
+* **Sessions.** One connection at a time: a second is accepted and closed. One that has not
+  logged in within 10 s, asks for nothing within 10 s of its login, or stays 10 s after its session
+  is over, is closed. A command that does not read its input stops the client, and no byte is lost;
+  on a pty the client is still read, for its `^C`, and lines past 32 KiB that the command has not
+  read are dropped. The prompt and its commands read one input, as with any shell: in
+  `ssh host < script` a command may read the lines after its own, and those it leaves run next.
+  They come from the server's own copy, not from the pipe, which the command can write. A `^C`
+  drops what was typed ahead, and so does a command on a pty that does not end by itself. The
+  channel is `session` only (no forwarding); `exec` or `shell`, with or without `pty-req`, runs one image per command, an applet of
   `TOOLBOX.ELF` or another image the row may launch (the built-in row: `TOOLBOX.ELF` alone),
   with the channel as its stdio through two pipes. The line editing is `termd`'s discipline;
   pipelines, redirections and jobs are the shell's and are refused here.
-* **Records.** Every refused key exchange, login and session, and every login, is a console
-  line and a line of `/fat/SSHAUTH.LOG` (rotated to `/fat/SSHAUTH.OLD` at 32 KiB); refusals of
-  extra connections are counted and written once per 10 s. Ring 3 cannot write the kernel's
-  journal.
+* **Records.** Every login is a console line and a line of `/fat/SSHLOGIN.LOG`; every refusal
+  goes to the console and `/fat/SSHAUTH.LOG`, so no refusal can push a login out. A login the
+  kernel does not record is refused and written as a refusal. The log of refusals opens with a
+  line that says where the logins are. Each file is
+  rotated to its `.OLD` at 32 KiB. Refused key exchanges, logins, session requests and extra
+  connections have one line of each kind per window: the first at once, the rest as a count
+  (`count=`) on the line of the last one. The window is 10 s, doubles with each line up to an
+  hour, and is 10 s again after an hour without a refusal. Queries for unlisted keys are counted
+  the same way, from `SSHD_PROBE_WINDOW_MS`. The kernel's `login` records of refusals go with
+  those lines. Ring 3 cannot write the kernel's journal.
 * **Write tree.** The row holds `/fat` read-write, the whole volume, because the file layer
-  opens no file inside a directory, so there is no narrower tree to give for one log file. The
+  opens no file inside a directory, so there is no narrower tree to give for its logs. The
   logins and the host key are not on the volume; an image it rewrites still has to match the
   digest table the kernel spawns by.
 
@@ -1007,7 +1029,7 @@ and has no peer-delay messages.
 ## audiod
 
 Source: `userspace/services/audiod/src/main.rs`, `userspace/services/audiod/src/server.rs`,
-`userspace/services/audiod/src/mixer.rs`; host tests `tests/host/audiod-tests`.
+`userspace/services/audiod/src/mixer.rs`, `userspace/services/audiod/src/budget.rs`; host tests `tests/host/audiod-tests`.
 
 The audio server serves the `Sound` interface (`azos_devif::sound`) on `endpoint.audio`, in
 front of the kernel's `sound.0`. A client opens a stream with the memory objects it made
@@ -1062,7 +1084,8 @@ the **one** playback stream it holds on the device and returns each period on `d
   own deadline reservation when it starts (`SYS_SCHEDCTL`, class DL, on the row's `time`
   warrant: Kconfig `AUDIOD_PUMP_RUNTIME_US` every `AUDIOD_PUMP_PERIOD_US` at band level
   `AUDIOD_PUMP_LEVEL`, placed by admission on the hart the pump runs on), and the main
-  thread serves nothing until it has the answer. Admitted, the server prints
+  thread serves nothing until it has the first answer. `Busy` is asked again, with a
+  longer sleep each time, until one second has passed; calls are served meanwhile. Admitted, the server prints
   `[audiod] mixer: deadline reservation of ...`; refused, it prints
   `[audiod] mixer: no deadline reservation (refused: -N): no playback` and answers every
   playback `open` `UNSUPPORTED` rather than mix at a real-time level with no budget (capture
@@ -1089,19 +1112,9 @@ the NIC is a ring pair. It serves `VmCtl` on `endpoint.vmctl`, through which the
 `vcpu.0.k`, `READ` on `endpoint.vmctl` and `RW` on `/fat/VM`, its own directory, where the
 disk image, the guest kernels and the command line are: no motor, pin or network authority.
 
-## lxsrv and lxrt
+## lxrt
 
-Source: `userspace/services/lxsrv/src/main.rs`, `userspace/services/lxrt/src/main.rs`,
-`userspace/lib/linux_rt/src/lib.rs`, `crates/drivers/lx/loader`.
-
-`LXSRV.ELF` is the Linux driver server (Kconfig `FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`).
-It reads a module from the volume, checks its `.modinfo`, asks the kernel to verify the file's
-hash against the digest table built into the kernel image (`DOMAIN_MODULE_VERIFY`, which
-grants a one-shot token), lays the module out in anonymous regions and relocates it
-(`crates/drivers/lx/loader`), asks the kernel to flip the text region from read-write to
-read-execute (`DOMAIN_MODULE_MAP_X`, never both), and calls its init. A forged token, a range
-larger than the verified module and a reused token are each refused. Its row holds `READ` on
-`entropy` and `READ` on `/fat`, its own directory, where the modules are, and no actuator.
+Source: `userspace/services/lxrt/src/main.rs`, `userspace/lib/linux_rt/src/lib.rs`.
 
 The Linux runtime image (`lxrt`, Kconfig `PERSONALITY_LINUX_RUNTIME`) has no row: it is
 `userspace/lib/linux_rt` over the native ABI, linked at the runtime window
@@ -1276,9 +1289,12 @@ the operator's clear, and when the drone is disarmed (a landing begun continues;
 verdict coming back lifts nothing). A person's e-stop still cuts under every profile.
 
 `REFLEX.ELF` reads the rangefinder and the IMU and overrides motor commands when danger is
-detected (extreme tilt, then an obstacle too close, then a warning distance), whether or not
-the companion link is up. The topology holds a row for each (with `GPIODRV.ELF`, the GPIO driver
-of `userspace/drivers/gpio_drv`). The rows carry no capabilities of their own beyond
+detected (a lean past 45 degrees, then a sensor that went silent, then an obstacle too close, then a
+warning distance), whether or not the companion link is up. It drives only on fresh readings: a reply
+that is missing, short or past its age limit ends a manoeuvre at once, and more than five in a row stop
+a robot that was only being watched. The wheels are held at zero until both streams answer again. The
+topology holds a row for each (with `GPIODRV.ELF`, the GPIO driver of `userspace/drivers/gpio_drv`).
+The rows carry no capabilities of their own beyond
 `ROOT_RO` on `COMPCLI.ELF` and, on `GPIODRV.ELF`, `READ` on `endpoint.pm-io-gpio` (it serves
 `DevicePower` for `power`): the `autorun` key of `CONFIG.INI` picks one of the three to
 run, and the grant a running one gets comes from the generic `autorun` row

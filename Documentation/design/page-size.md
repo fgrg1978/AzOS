@@ -64,8 +64,7 @@ gets no padding for it. The loader refuses an image whose `PT_LOAD` alignment
 is below the kernel's page. The exception is a client of the shared system
 image: that image is laid out for the one kernel that maps it, and its clients
 are linked with it. A program carries no page size: both native runtimes read the running
-kernel's from the vDSO page once, at start (`azos_rt_core::page`), relibc gives
-the same one to C programs (`sysconf`, `AT_PAGESZ`), and
+kernel's from the vDSO page once, at start (`azos_rt_core::page`), and
 `tools/lint/user_page_size_lint.py` refuses a page constant in ring 3.
 
 **The topology unit does not move.** `mem_pages` in the signed topology is

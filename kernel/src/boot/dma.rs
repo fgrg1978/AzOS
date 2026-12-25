@@ -802,7 +802,7 @@ mod hw {
         if !azos_limits::IOMMU_IOVA_ALLOC {
             return;
         }
-        let window = azos_drv_bus::hwbus::with(|b| azos_iommu::iova::Window::of(b.memory()));
+        let window = azos_iommu::iova::Window::of(azos_mm::vmm::noted_memory());
         match window {
             Some(w) => kprintln!("[IOMMU] a device is told bus addresses of its domain's own, up to {:#x}", w.top()),
             None => azos_records::kwarn!("[IOMMU] no memory below 4 GiB to take bus addresses from: a device is told physical ones"),

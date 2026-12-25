@@ -70,10 +70,13 @@ pub struct Blank {
 struct Asked {
     disk: Life,
     name: DiskName,
+    sectors: u64,
     by: u32,
     question: u32,
     /// Once erased it is open: the person said yes to both.
     opens: bool,
+    /// When the question's time is over, in ms of the clock its caller reads. A yes to an erase that has not begun ends then too.
+    until: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,14 +86,18 @@ enum Phase {
     Asked(Asked),
     /// May the kernel erase it?
     AskedErase(Asked),
+    /// They said yes. It waits for [`open_due`].
+    OpenDue(Asked),
     /// They said yes. It waits for [`erase_due`].
     EraseDue(Asked),
-    /// A turn of [`erase_due`] is at it.
-    Erasing,
+    /// [`open_due`] or a turn of [`erase_due`] is at it.
+    Working,
     /// The disk erases itself, and is looked at in each turn of [`erase_due`]: parts of 65536.
     OwnErase(Asked, u16),
     Erased(Erase),
     Refused,
+    /// They said yes, and it was not done.
+    NotDone,
     Open(Asked),
 }
 
@@ -115,6 +122,8 @@ pub enum Answer {
     Erasing(u16),
     Open,
     Refused,
+    /// They said yes, and the disk is not the one they were shown or not as it was, or its erase failed.
+    NotDone,
     /// It is a blank one now: to write it is another question.
     Erased(Erase),
 }
@@ -169,11 +178,11 @@ pub fn ask(digest: u64, erase: bool, by: u32) -> Result<Blank, Why> {
         return Err(Why::Used);
     }
     let mut phase = PHASE.lock();
-    if matches!(*phase, Phase::Asked(_) | Phase::AskedErase(_) | Phase::EraseDue(_) | Phase::Erasing | Phase::OwnErase(..)) {
+    if matches!(*phase, Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working | Phase::OwnErase(..)) {
         return Err(Why::Busy);
     }
     let question = QUESTIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
-    let asked = Asked { disk, name: blank.name, by, question, opens: !erase };
+    let asked = Asked { disk, name: blank.name, sectors: blank.sectors, by, question, opens: !erase, until: 0 };
     *phase = match blank.used {
         true => Phase::AskedErase(asked),
         false if cfg!(feature = "install-open-unasked-canary") => Phase::Open(asked),
@@ -188,24 +197,47 @@ pub fn waiting(question: u32) -> bool {
 }
 
 /// The person's word on question number `question`: a later one is not answered by it. A disk that left meanwhile is neither opened nor erased, and neither is another in its place.
-/// It touches no disk, because the task that reads the keyboards may be the one that serves this disk.
-pub fn answer(question: u32, yes: bool) {
+/// It touches no disk, because the task that reads the keyboards may be the one that serves this disk. `until`: when the question ends.
+/// `true`: the task that asked has the rest to do, in [`open_due`] or [`erase_due`].
+pub fn answer(question: u32, yes: bool, until: u64) -> bool {
     let mut phase = PHASE.lock();
     let (asked, erase) = match *phase {
         Phase::Asked(a) if a.question == question => (a, false),
         Phase::AskedErase(a) if a.question == question => (a, true),
-        _ => return,
+        _ => return false,
     };
-    *phase = match yes && data_disks::of(asked.disk).is_some() {
+    let due = yes && data_disks::of(asked.disk).is_some();
+    *phase = match due {
+        false if yes => Phase::NotDone,
         false => Phase::Refused,
-        true if erase => Phase::EraseDue(asked),
-        true => Phase::Open(asked),
+        true if erase => Phase::EraseDue(Asked { until, ..asked }),
+        true => Phase::OpenDue(asked),
     };
+    due
+}
+
+/// Open the blank disk a person said yes to, when task `by` is the one that asked. `true`: it is open. `false`: it is not the disk they were shown, or something is written on it by now.
+/// It reads the disk, so `by` calls it itself, with nothing held.
+pub fn open_due(by: u32) -> Option<(DiskName, bool)> {
+    let asked = {
+        let mut phase = PHASE.lock();
+        let Phase::OpenDue(a) = *phase else { return None };
+        if a.by != by {
+            return None;
+        }
+        *phase = Phase::Working;
+        a
+    };
+    // In this order: what was read as blank is then the disk that was asked about.
+    let open = data_disks::still_blank(asked.disk) && data_disks::is(asked.disk, &asked.name, asked.sectors);
+    *PHASE.lock() = if open { Phase::Open(asked) } else { Phase::NotDone };
+    Some((asked.name, open))
 }
 
 /// A turn of erasing the disk a person said yes to, when task `by` is the one that asked. Once it is over: which it was, and what it came to.
 /// It waits for the disk, so `by` calls it itself, with nothing held; for a disk that erases itself it does not wait, and has to be called again.
-pub fn erase_due(by: u32) -> Option<(DiskName, Erase)> {
+/// A yes whose question is over at `now`, and a disk that is not the one asked about, erase nothing: it is asked again.
+pub fn erase_due(by: u32, now: u64) -> Option<(DiskName, Erase)> {
     let (asked, first) = {
         let mut phase = PHASE.lock();
         let (a, first) = match *phase {
@@ -216,18 +248,22 @@ pub fn erase_due(by: u32) -> Option<(DiskName, Erase)> {
         if a.by != by {
             return None;
         }
-        *phase = Phase::Erasing;
+        *phase = Phase::Working;
         (a, first)
     };
-    let how = match data_disks::erase(asked.disk, first) {
-        Step::Running(part) => {
-            *PHASE.lock() = Phase::OwnErase(asked, part);
-            return None;
+    let how = if first && now >= asked.until {
+        Erase::Failed
+    } else {
+        match data_disks::erase(asked.disk, &asked.name, asked.sectors, first) {
+            Step::Running(part) => {
+                *PHASE.lock() = Phase::OwnErase(asked, part);
+                return None;
+            }
+            Step::Over(how) => how,
         }
-        Step::Over(how) => how,
     };
     *PHASE.lock() = match how {
-        Erase::Failed => Phase::Refused,
+        Erase::Failed => Phase::NotDone,
         _ if asked.opens => Phase::Open(asked),
         how => Phase::Erased(how),
     };
@@ -235,13 +271,16 @@ pub fn erase_due(by: u32) -> Option<(DiskName, Erase)> {
 }
 
 pub fn answered() -> Answer {
-    match *PHASE.lock() {
+    // Not under the lock: a USB disk is asked with a mutex.
+    let phase = *PHASE.lock();
+    match phase {
         Phase::Idle => Answer::None,
-        Phase::Asked(_) | Phase::AskedErase(_) | Phase::EraseDue(_) | Phase::Erasing => Answer::Waiting,
+        Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working => Answer::Waiting,
         Phase::OwnErase(_, part) => Answer::Erasing(part),
         Phase::Refused => Answer::Refused,
         Phase::Erased(how) => Answer::Erased(how),
-        Phase::Open(a) => data_disks::of(a.disk).map_or(Answer::Refused, |_| Answer::Open),
+        Phase::Open(a) if data_disks::is(a.disk, &a.name, a.sectors) => Answer::Open,
+        Phase::NotDone | Phase::Open(_) => Answer::NotDone,
     }
 }
 
@@ -249,7 +288,7 @@ pub fn answered() -> Answer {
 /// Canary `install-open-outlives-holder-canary`: it stays open.
 pub fn holder_gone(by: u32) -> bool {
     let mut phase = PHASE.lock();
-    let theirs = matches!(*phase, Phase::Asked(a) | Phase::AskedErase(a) | Phase::EraseDue(a) | Phase::OwnErase(a, _) | Phase::Open(a) if a.by == by);
+    let theirs = matches!(*phase, Phase::Asked(a) | Phase::AskedErase(a) | Phase::OpenDue(a) | Phase::EraseDue(a) | Phase::OwnErase(a, _) | Phase::Open(a) if a.by == by);
     if theirs && !cfg!(feature = "install-open-outlives-holder-canary") {
         if let Phase::OwnErase(a, _) = *phase {
             data_disks::leave(a.disk);
@@ -259,16 +298,18 @@ pub fn holder_gone(by: u32) -> bool {
     theirs
 }
 
-/// `(disk, start, sectors)` of the open disk: all of it.
+/// `(disk, start, sectors)` of the open disk: all of it. Asked for each request, which carries the disk itself: none reaches one put in after it, at whatever moment.
 pub(crate) fn window() -> Result<(Disk, u64, u64), Miss> {
     let Phase::Open(a) = *PHASE.lock() else { return Err(Miss::Closed) };
-    let (hw, _) = data_disks::of(a.disk).ok_or(Miss::Gone)?;
-    Ok((a.disk.disk(), 0, hw.caps().sectors))
+    if data_disks::is(a.disk, &a.name, a.sectors) { Ok((Disk::Data(a.disk), 0, a.sectors)) } else { Err(Miss::Gone) }
 }
 
 /// The installer is done: make what it wrote durable, read the table again and name the partitions. The disk is closed, and is a data disk like any other from here on. Returns how many partitions have a name.
 pub fn named() -> Result<usize, Why> {
     let Phase::Open(a) = *PHASE.lock() else { return Err(Why::Closed) };
+    if !data_disks::is(a.disk, &a.name, a.sectors) {
+        return Err(Why::Closed);
+    }
     let n = data_disks::name_again(a.disk)?;
     *PHASE.lock() = Phase::Idle;
     Ok(n)

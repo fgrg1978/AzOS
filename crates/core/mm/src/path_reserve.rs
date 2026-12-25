@@ -87,7 +87,7 @@ fn discharge(key: u32, units: usize) {
     discharge_bytes(key, units * SPILL_BYTES);
 }
 
-fn must_stop() -> bool {
+pub(crate) fn must_stop() -> bool {
     STOP_HOOK.get().is_some_and(|f| f())
 }
 

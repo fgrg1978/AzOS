@@ -5,7 +5,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use azos_devif::outcome::{BAD_ARGUMENT, NO_RESOURCE, OK};
+use azos_devif::outcome::{BAD_ARGUMENT, FAULT, NO_RESOURCE, OK};
 use azos_devif::Out;
 use azos_rings::region::RingStep;
 use azos_rings::Push;
@@ -13,7 +13,7 @@ use azos_rings::Push;
 use super::layout::View;
 use super::wire::{decode_comp, decode_open, encode_sub, Event, Op, Reply, Request};
 use crate::class::{Claim, DeviceFacts, Host, UsbDevice};
-use crate::hw::{DmaBuf, Memory, PAGE};
+use crate::hw::{DmaBuf, Memory, Quarantine, PAGE};
 use crate::usbcore::pipe::{Completion, CoreEnd, PipeRings, Status, Transfer};
 use crate::usbcore::Text;
 use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
@@ -23,10 +23,14 @@ pub trait Sys {
     fn wake(&mut self, addr: usize);
     /// Sleep until the driver door moves past `seen`. `false`: it timed out with the door where it was.
     fn park(&mut self, view: &View, seen: u32) -> bool;
+    /// Monotonic microseconds.
+    fn now_us(&mut self) -> u64;
 }
 
 /// Timeouts of a request after which the kernel is given up on.
 const REPLY_PARKS: u32 = 8;
+/// How long a pipe close waits: the kernel may be busy with a stop of each controller when the request arrives, and then does this one.
+const CLOSE_WAIT_US: u64 = (HC_MAX as u64 + 1) * crate::xhci::STOP_WORST_US;
 
 struct Mirror<'q> {
     core: CoreEnd<'q>,
@@ -71,7 +75,7 @@ impl<'q, S: Sys> Port<'q, S> {
         }
         let parks = Cell::new(0);
         while self.view.acked() != n {
-            if !self.sleep(&parks) {
+            if !self.sleep(&parks, None) {
                 return false;
             }
         }
@@ -187,44 +191,51 @@ impl<'q, S: Sys> Port<'q, S> {
         moved
     }
 
-    fn call(&mut self, claim: Claim, op: Op, arg: u32, parks: &Cell<u32>) -> Out<u64> {
+    /// `None`: the kernel did not answer before `until`, or in [`REPLY_PARKS`] when there is none. It may still serve the request.
+    fn call(&mut self, claim: Claim, op: Op, arg: u32, parks: &Cell<u32>, until: Option<u64>) -> Option<Out<u64>> {
         self.seq = self.seq.wrapping_add(1) & 0xff_ffff;
         let seq = self.seq;
         let req = self.view.req();
         let w = Request { seq, op, arg, claim }.encode();
         while matches!(req.try_push(&w), RingStep::Blocked) {
-            if !self.sleep(parks) {
-                return Out::new(NO_RESOURCE, 0);
+            if !self.sleep(parks, until) {
+                return None;
             }
         }
         if let Some(addr) = self.view.ring_kernel() {
             self.sys.wake(addr);
         }
         let rep = self.view.rep();
+        let mut waiting = true;
         loop {
             let mut r = [0u64; 2];
             if !matches!(rep.try_pop(&mut r), RingStep::Blocked) {
                 let r = Reply::decode(r);
                 if r.seq == seq {
-                    return Out::new(r.code, r.value);
+                    return Some(Out::new(r.code, r.value));
                 }
                 continue;
             }
-            if !self.sleep(parks) {
-                return Out::new(NO_RESOURCE, 0);
+            if !waiting {
+                return None;
             }
+            // What the last sleep brought is still looked at.
+            waiting = self.sleep(parks, until);
         }
     }
 
-    /// `false` once this call has timed out [`REPLY_PARKS`] times.
-    fn sleep(&mut self, parks: &Cell<u32>) -> bool {
+    /// `false` once `until` is past, or without it once this call has timed out [`REPLY_PARKS`] times.
+    fn sleep(&mut self, parks: &Cell<u32>, until: Option<u64>) -> bool {
         let seen = self.view.driver_door();
         let view = self.view;
         if matches!(view.sleep_driver(seen), super::layout::DoorSleep::Wait { .. }) && !self.sys.park(&view, seen) {
             parks.set(parks.get() + 1);
         }
         view.woke_driver();
-        parks.get() < REPLY_PARKS
+        match until {
+            Some(t) => self.sys.now_us() < t,
+            None => parks.get() < REPLY_PARKS,
+        }
     }
 
     fn opened(&mut self, claim: Claim, id: usize, generation: u16) {
@@ -268,7 +279,7 @@ impl<'q, S: Sys> Host<'q> for Port<'q, S> {
 
     /// The kernel offers only claims it admitted; the facts an admission rule reads are the kernel's and are not repeated here.
     fn facts(&self, _claim: Claim, _conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
-        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false, before: None, route: 0, serial: Text::EMPTY, named: false })
+        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false, before: None, route: 0, serial: Text::EMPTY, named: false, unlisted: false, approved: false })
     }
 }
 
@@ -281,7 +292,7 @@ pub struct RingSession<'a, 'q, S: Sys> {
 
 impl<S: Sys> RingSession<'_, '_, S> {
     fn ask(&self, op: Op, arg: u32) -> Out<u64> {
-        self.port.borrow_mut().call(self.claim, op, arg, &self.parks)
+        self.port.borrow_mut().call(self.claim, op, arg, &self.parks, None).unwrap_or(Out::new(NO_RESOURCE, 0))
     }
 }
 
@@ -304,11 +315,17 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
     }
 
     fn pipe_close(&mut self, pipe: u32) -> Out<u32> {
-        let o = self.ask(Op::PipeClose, pipe);
-        if o.code == OK {
-            self.port.borrow_mut().closed(pipe as usize);
+        let mut port = self.port.borrow_mut();
+        let until = port.sys.now_us().saturating_add(CLOSE_WAIT_US);
+        // No answer confirms no stop.
+        let code = port.call(self.claim, Op::PipeClose, pipe, &self.parks, Some(until)).map_or(FAULT, |o| o.code);
+        if matches!(code, OK | FAULT) {
+            port.closed(pipe as usize);
         }
-        Out::new(o.code, 0)
+        if code == FAULT {
+            port.mem(self.claim).quarantine();
+        }
+        Out::new(code, 0)
     }
 
     fn misbehaved(&mut self) -> Out<u32> {
@@ -335,6 +352,7 @@ pub struct WindowMemory {
     base: usize,
     pages: usize,
     used: [Cell<u64>; WINDOW_PAGES / 64],
+    kept: Quarantine,
 }
 
 impl WindowMemory {
@@ -344,8 +362,8 @@ impl WindowMemory {
     /// The region is mapped, and nothing else in the program uses its window.
     pub unsafe fn slices(view: &View) -> Option<[WindowMemory; HC_MAX]> {
         // SAFETY: the caller's. Slices do not overlap.
-        let all = core::array::from_fn(|k| unsafe { WindowMemory::new(view.slice(k), view.layout.slice_len()) });
-        all.iter().all(|m| m.is_some()).then(|| all.map(|m| m.unwrap_or(WindowMemory { base: 0, pages: 0, used: [const { Cell::new(0) }; WINDOW_PAGES / 64] })))
+        let all = core::array::from_fn(|k| unsafe { WindowMemory::new(view.slice(k), view.layout().slice_len()) });
+        all.iter().all(|m| m.is_some()).then(|| all.map(|m| m.unwrap_or(WindowMemory { base: 0, pages: 0, used: [const { Cell::new(0) }; WINDOW_PAGES / 64], kept: Quarantine::new() })))
     }
 
     /// # Safety
@@ -353,7 +371,7 @@ impl WindowMemory {
     /// aligned, that nothing else in the program uses.
     pub unsafe fn new(base: usize, len: usize) -> Option<WindowMemory> {
         let pages = len / PAGE;
-        (base % PAGE == 0 && pages <= WINDOW_PAGES).then_some(WindowMemory { base, pages, used: [const { Cell::new(0) }; WINDOW_PAGES / 64] })
+        (base % PAGE == 0 && pages <= WINDOW_PAGES).then_some(WindowMemory { base, pages, used: [const { Cell::new(0) }; WINDOW_PAGES / 64], kept: Quarantine::new() })
     }
 
     fn taken(&self, p: usize) -> bool {
@@ -373,6 +391,9 @@ impl Memory for WindowMemory {
     }
 
     fn alloc_region(&self, len: usize, align: usize, _mask: u64) -> Option<DmaBuf> {
+        if self.kept.is_on() {
+            return None;
+        }
         let n = len.div_ceil(PAGE);
         let step = (align / PAGE).max(1);
         let mut p = 0;
@@ -393,11 +414,16 @@ impl Memory for WindowMemory {
     }
 
     fn free_region(&self, b: DmaBuf) {
+        if self.kept.keep(&b) {
+            return;
+        }
         let first = b.bus() as usize / PAGE;
         (first..first + b.len() / PAGE).for_each(|q| self.mark(q, false));
     }
 
-    fn quarantine(&self) {}
+    fn quarantine(&self) {
+        self.kept.enter();
+    }
 
     fn enable(&self) -> bool {
         true

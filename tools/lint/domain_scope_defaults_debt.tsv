@@ -9,7 +9,6 @@ DRV_VIRTIO_SND	bare-after-n	virtio sound: on for every domain but the ones that 
 MM_DEMAND_PAGING	bare-after-n	demand paging: on for every domain but industrial and automotive
 RPI_FIRMWARE	bare-after-n	Raspberry Pi firmware mailbox: on for every non-embedded aarch64 domain but microvm
 SCHED_BALANCE	bare-after-n	load balancing: on for every domain but the ones that list an exclusion
-SHARED_SYSIMAGE	negated	shared system image: on for every domain but embedded, robot, iot-hmi and wearable
 TPM	bare-after-n	TPM: on for every non-embedded domain but microvm
 USB_HID	bare-after-n	USB keyboards and mice: on for every domain but robot, industrial and automotive
 USB_HOST	bare-after-n	USB host: on for every non-embedded domain but microvm

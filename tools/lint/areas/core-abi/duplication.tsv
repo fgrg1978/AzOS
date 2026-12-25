@@ -7,4 +7,3 @@
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
 232	crates/core/abi/src/mem.rs	crates/core/abi/src/mem.rs
-214	crates/core/rings/src/region/mod.rs	crates/core/rings/src/region/mod.rs

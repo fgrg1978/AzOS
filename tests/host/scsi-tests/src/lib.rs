@@ -74,8 +74,11 @@ mod tests {
         assert_eq!(of(&sense), Some(Answer::Status { tag: 0x1234, status: 2, sense: Some(Sense::INVALID_OPCODE) }));
         // It says more sense data follows than it sent, and then less than the fields take.
         sense[14..16].copy_from_slice(&[0xff, 0xff]);
-        assert_eq!(of(&sense[..20]), Some(Answer::Status { tag: 0x1234, status: 2, sense: None }));
+        let key_only = Some(Answer::Status { tag: 0x1234, status: 2, sense: Some(Sense { key: 5, asc: 0, ascq: 0 }) });
+        assert_eq!(of(&sense[..20]), key_only);
         sense[14..16].copy_from_slice(&[0, 4]);
+        assert_eq!(of(&sense), key_only);
+        sense[14..16].copy_from_slice(&[0, 2]);
         assert_eq!(of(&sense), Some(Answer::Status { tag: 0x1234, status: 2, sense: None }));
         assert_eq!(of(&[4, 0, 0, 7, 0, 0, 0, 9]), Some(Answer::Response { tag: 7, code: 9 }));
         assert_eq!([of(&sense[..15]), of(&[4, 0, 0, 7, 0, 0, 0]), of(&[6, 0, 0, 7]), of(&[])], [None; 4]);
@@ -301,8 +304,29 @@ mod tests {
         f[12] = 0x28;
         assert!(parse_sense(&f).unwrap().is_medium_change());
         assert!(s.is_medium_change());
-        assert_eq!(parse_sense(&f[..13]), None, "too short for the qualifier");
+        assert_eq!(parse_sense(&f[..2]), None, "too short for the key");
         assert_eq!(parse_sense(&[0x00; 18]), None, "not a sense response code");
         assert_eq!(parse_sense(&[]), None);
+    }
+
+    /// **Mutant** `scsi-short-sense-drops-key`: a reply cut before its codes is no sense at all.
+    #[test]
+    fn cut_sense_keeps_its_key() {
+        let fixed = |key: u8, asc: u8| {
+            let mut f = [0u8; 18];
+            (f[0], f[2], f[7], f[12]) = (0x70, key, 10, asc);
+            f
+        };
+        let descriptor = [0x72, 0x06, 0x28, 0x00];
+        for cut in [3, 8, 12] {
+            assert_eq!(parse_sense(&fixed(6, 0x28)[..cut]), Some(Sense { key: 6, asc: 0, ascq: 0 }), "{cut}");
+        }
+        assert!(parse_sense(&fixed(6, 0x28)[..13]).unwrap().is_medium_change());
+        assert_eq!(parse_sense(&descriptor[..2]), Some(Sense { key: 6, asc: 0, ascq: 0 }));
+        assert_eq!(parse_sense(&descriptor[..1]), None);
+        // Only an attention or an absent medium can hide a change, and only while it has no code.
+        let unnamed = |key, asc| parse_sense(&fixed(key, asc)).unwrap().is_unnamed_change();
+        assert!(unnamed(6, 0) && unnamed(2, 0));
+        assert!(!unnamed(6, 0x29) && !unnamed(2, 0x04) && !unnamed(3, 0) && !unnamed(0, 0));
     }
 }

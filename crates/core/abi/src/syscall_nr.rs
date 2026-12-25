@@ -516,9 +516,8 @@ pub const TASKINFO_PARENT: usize = 5;
 /// a kernel without them ignores it. Any other bit of `w2` is `Invalid`.
 pub const TASKINFO_PMM_SNAPSHOT: u64 = 1;
 
-/// Largest module `DOMAIN_MODULE_VERIFY` hashes: 4 MiB. Linux's ext4.ko with
-/// debug info stripped is about 1 MiB on these ISAs [est.]; the bound keeps
-/// one call's kernel time bounded.
+/// Largest module `DOMAIN_MODULE_VERIFY` hashes: 4 MiB, which
+/// bounds one call's kernel time.
 pub const MODULE_MAX_BYTES: u64 = 4 << 20;
 
 /// Longest name `DOMAIN_MODULE_VERIFY` takes: an 8.3 name with its dot. A
@@ -691,14 +690,16 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// With [`SHM_MAP_LOAN`] in `a1`: the map of an object its lender can take back.
 /// With [`SHM_MAP_OP_PROTECT`] in `a1`: the protect form.
 ///
-/// **Anonymous memory** (`a0` 0): `a1` the address hint (ignored for a native
-/// task: the range is placed at the break; a Linux task's mmap honours it in
-/// its mmap area), `a2` the length (capped at
+/// **Anonymous memory** (`a0` 0): `a1` the address hint (for a native task
+/// read only when it is the break, which then goes before an address given
+/// back; a Linux task's mmap honours it in its mmap area), `a2` the length (capped at
 /// `azos_mm::pager::MAX_MAP_BYTES`), `a3` the protection
 /// ([`crate::mem::Prot`]; `NONE` reserves the range and maps nothing; a bit
 /// it does not name is refused with `Invalid`, so W^X holds for ring 3 by
 /// construction), `a4` the flags ([`crate::mem::MapFlags::ANON`]: `POPULATE`
-/// and `LOCKED` commit now; `EXACT` below; any other bit `Invalid`). Returns
+/// and `LOCKED` commit now; `EXACT` below; `GUARDS` leaves the first and the last
+/// page of the range unmapped, `Invalid` with `EXACT` or under three pages; any
+/// other bit `Invalid`). Returns
 /// the address, `Quota` when the Domain's page budget has no room for the whole
 /// range, or `-1`.
 ///

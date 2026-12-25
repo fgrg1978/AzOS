@@ -235,12 +235,20 @@ fn shoot() -> ! {
     sys::exit(if SURVIVED.load(Ordering::Acquire) != 0 { STORED_PAST } else { SLOW })
 }
 
-/// Three regions mapped at once and released, the lowest first: the maps that follow take the same addresses, whose
-/// tables stay charged.
+/// Three regions mapped at once and released, the lowest first. The maps that follow take their addresses, or the ones right below
+/// while those wait in the quarantine: either way in a page table that is there and charged.
 fn warm_regions() {
-    let held = [(); 3].map(|()| sys::mem::create_mapped(2, sys::SHM_RW).ok());
-    for (shm, _) in held.into_iter().rev().flatten() {
-        let _ = sys::mem::release(shm);
+    const PAGES: usize = 2;
+    let table = page() * (page() / 8);
+    for _ in 0..2 {
+        let held = [(); 3].map(|()| sys::mem::create_mapped(PAGES as u64, sys::SHM_RW).ok());
+        let low = held.iter().flatten().map(|(_, at)| at.as_ptr() as usize).min();
+        for (shm, _) in held.into_iter().rev().flatten() {
+            let _ = sys::mem::release(shm);
+        }
+        if low.is_some_and(|at| at % table >= 3 * PAGES * page()) {
+            return;
+        }
     }
 }
 

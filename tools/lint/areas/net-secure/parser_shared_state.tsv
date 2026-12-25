@@ -2,5 +2,5 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Shared statics in parser modules (tools/lint/parser_shared_state_lint.py): path::NAME, TAB, why no principal sees another's bytes.
 # `unreviewed` is debt the owner of the path turns into a reason or removes.
-userspace/lib/quic/src/suite.rs::P	unreviewed
+userspace/lib/quic/src/suite.rs::P	the cipher suites and their QUIC algorithms, built once from the provider's constants and never written again; every connection makes its own keys, and no peer input reaches it
 userspace/lib/tls/src/seed.rs::PROBE	thread-local test hook: a function pointer that answers for the entropy pool; holds no peer input

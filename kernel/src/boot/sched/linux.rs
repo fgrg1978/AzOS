@@ -56,7 +56,8 @@ impl RobustMem for Mem {
         UserPtr::<u32>::new(addr).read().ok()
     }
     fn cas_u32(&mut self, addr: u64, old: u32, new: u32) -> Result<(), Option<u32>> {
-        UserPtr::<u32>::new(addr).cas(old, new)
+        // The walk of a dying task ends at a word it cannot use, whatever the reason.
+        UserPtr::<u32>::new(addr).cas(old, new).map_err(|_| None)?.map_err(Some)
     }
     // A shm word wakes its region's key.
     fn wake_one(&mut self, addr: u64) {

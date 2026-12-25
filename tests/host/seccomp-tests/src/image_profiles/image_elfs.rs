@@ -48,8 +48,7 @@ fn image_elfs_rule() -> Vec<(String, String)> {
 /// tooling this host crate does not duplicate.
 fn image_recipe_copies() -> Vec<(String, String)> {
     // Each (name, ELF) pair once, at its first copy: one ELF may be copied
-    // onto several volumes (L1's `disk-*lxbench.img` copy
-    // LXSRV.ELF again after `disk-*lx.img`).
+    // onto several volumes.
     let mut seen = std::collections::BTreeSet::new();
     MAKEFILE
         .lines()
@@ -102,8 +101,7 @@ fn image_elfs_rule_aarch64() -> Vec<(String, String)> {
 /// names.
 fn image_recipe_copies_aarch64() -> Vec<(String, String)> {
     // Each (name, ELF) pair once, at its first copy: one ELF may be copied
-    // onto several volumes (L1's `disk-*lxbench.img` copy
-    // LXSRV.ELF again after `disk-*lx.img`).
+    // onto several volumes.
     let mut seen = std::collections::BTreeSet::new();
     MAKEFILE
         .lines()
@@ -253,7 +251,7 @@ fn the_x86_64_hash_rule_lists_exactly_what_the_x86_64_image_recipe_copies() {
     assert!(rule.len() >= 13, "found only {rule:?} in the x86_64 Makefile image recipe");
 }
 
-/// The ported programs (`PORTS_BIN_<port> := <binary>` in the Makefile): their
+/// The ported programs (`PORTS_BIN_<port> := <binaries>` in the Makefile): their
 /// images are `<BINARY>.ELF`, built from a vendored tree and named by their own
 /// Kconfig symbol `USERSPACE_<BINARY>`.
 fn port_images() -> Vec<String> {
@@ -261,8 +259,9 @@ fn port_images() -> Vec<String> {
         .lines()
         .filter_map(|l| {
             let (k, bin) = l.split_once(":=")?;
-            k.trim().starts_with("PORTS_BIN_").then(|| format!("{}.ELF", bin.trim().to_uppercase()))
+            k.trim().starts_with("PORTS_BIN_").then_some(bin)
         })
+        .flat_map(|bins| bins.split_whitespace().map(|b| format!("{}.ELF", b.to_uppercase())))
         .collect();
     assert!(v.len() >= 3, "found only {v:?} of the ported programs");
     v
@@ -288,7 +287,7 @@ fn recipe_copies_under(suffix: &str, on: &[&str]) -> Vec<String> {
 
 /// **A volume carries a ported program only when its configuration enables
 /// it, and the copy lines still list exactly what the hash rule does.** The
-/// ported programs (rg, fd, kibi) are built from a vendored tree, so a volume
+/// ported programs (rg, fd, kibi, the uutils commands) are built from a vendored tree, so a volume
 /// that listed them whatever `USERSPACE_<NAME>` says would build them for a
 /// system that did not ask. Each copy of one is `$(call image_if,<SYM>,...)`
 /// with its own symbol, the recipe's prerequisite is guarded by the same
@@ -334,7 +333,7 @@ fn a_volume_copies_a_ported_program_only_when_its_symbol_is_on() {
     assert!(conditional >= 3 * ports.len(), "found only {conditional} guarded copies of {ports:?}");
 
     let all: Vec<&str> = ports.iter().map(|p| p.trim_end_matches(".ELF")).collect();
-    let configs: [&[&str]; 4] = [&all, &[], &["KIBI"], &["RG", "FD"]];
+    let configs: [&[&str]; 5] = [&all, &[], &["KIBI"], &["RG", "FD"], &["UUTILS"]];
     for on in configs {
         for (suffix, catalogue) in [
             ("", image_elfs_rule()),

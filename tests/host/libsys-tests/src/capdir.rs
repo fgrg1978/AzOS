@@ -50,7 +50,7 @@ fn the_native_api_has_no_open_by_path() {
     assert!(fs.iter().any(|l| l.contains("pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError>")));
     let at = FS.find("pub fn open_at(").expect("fs::open_at");
     let body = &FS[at..at + FS[at..].find("\n}\n").unwrap()];
-    assert!(body.contains("invoke(dir.raw(), NODE_OPENAT"), "{body}");
+    assert!(body.contains("invoke_name::<NODE_OPENAT>(dir.raw(), name"), "{body}");
     assert!(!body.contains("DOMAIN_SELF"), "open_at invokes the domain, not a directory");
 }
 

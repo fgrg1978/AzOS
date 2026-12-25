@@ -19,7 +19,7 @@ static SLOTS: [[AtomicU64; RING_MAX_SLOTS]; MAX_IO_RINGS] =
 /// The restriction of a claimed ring, read once per pass: it cannot change while the claim is held.
 #[derive(Clone, Copy)]
 pub(super) struct Limits {
-    ring: usize,
+    pub(super) ring: usize,
     allowed: u64,
     slots_only: bool,
 }
@@ -93,17 +93,13 @@ fn block_badge(owner_tid: u32, word: u64, need: CapPerms) -> Option<u32> {
 /// which entries reach by its own index whatever object it is of.
 pub fn io_ring_restrict_ref(caller_tid: u32, r: u32, allowed: u64, list: Option<&[u64]>) -> Result<(), IoRingCapError> {
     debug_assert!(list.is_none_or(|l| l.len() <= RING_MAX_SLOTS));
-    let rings = IO_RINGS.lock_irqsave();
+    let mut rings = IO_RINGS.lock_irqsave();
     let i = live_index(&rings, r)?;
     if rings[i].owner_task != caller_tid as usize {
         return Err(IoRingCapError::Cap(CapError::MissingPerms));
     }
-    // SAFETY: no pass holds the claim of slot `i`, and none can take it while the table lock is held.
-    if rings[i].in_flight || unsafe { parked_of(i) }.n != 0 {
-        return Err(IoRingCapError::Busy);
-    }
-    // SAFETY: as above.
-    if list.is_some() && unsafe { regbufs_of(i) }.e.iter().any(|b| b.r != 0) {
+    let Some((parked, regs)) = idle_sets(&mut rings[i]) else { return Err(IoRingCapError::Busy) };
+    if parked.n != 0 || (list.is_some() && regs.e.iter().any(|b| b.r != 0)) {
         return Err(IoRingCapError::Busy);
     }
     if let Some(words) = list {

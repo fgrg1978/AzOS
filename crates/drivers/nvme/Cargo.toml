@@ -29,6 +29,8 @@ canary-copy-span = []
 canary-ring-while-resetting = []
 # A status with Do Not Retry set is taken for one that may be retried.
 canary-dnr-ignored = []
+# Doorbells past BAR 0's size are accepted.
+canary-regs-past-bar = []
 
 [lints]
 workspace = true

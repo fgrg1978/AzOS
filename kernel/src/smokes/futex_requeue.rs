@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_sched::futex::Key;
+use azos_sched::UserError;
 
 const PRIO: u32 = 12;
 const HERD: u32 = 6;
@@ -27,7 +28,7 @@ fn sleep_ms(ms: u64) {
 fn waiter(_: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let deadline = azos_time::now() + azos_limits::KTEST_LATE_TIMEOUT_MS as u64 * per_ms;
-    let rc = azos_sched::futex::wait(&|| Some((COND, WORD.load(Ordering::Acquire))), &|| false, 0, Some(deadline));
+    let rc = azos_sched::futex::wait(&|| Some((COND, WORD.load(Ordering::Acquire))), &|| Err(UserError::Fault), 0, Some(deadline));
     if rc == 0 {
         RAN.fetch_add(1, Ordering::AcqRel);
     }
@@ -48,7 +49,7 @@ azos_ktest::ktest_late! {
         crate::ktest::wait("the herd never filed on the condition word",
             || waiting(COND) == HERD as usize)?;
         let look = || Some((COND, WORD.load(Ordering::Acquire)));
-        let (woken, moved) = azos_sched::futex::requeue(&look, &|| false, MUTEX, 1, u32::MAX, Some(0))
+        let (woken, moved) = azos_sched::futex::requeue(&look, &|| Err(UserError::Fault), MUTEX, 1, u32::MAX, Some(0))
             .map_err(|_| "CMP_REQUEUE refused an unchanged word")?;
         crate::ktest::wait("the woken waiter never ran", || RAN.load(Ordering::Acquire) >= 1)?;
         sleep_ms(20);

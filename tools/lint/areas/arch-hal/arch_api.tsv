@@ -17,6 +17,7 @@ clock_scale::fn CounterClock::to_ticks	fn to_ticks(&self) -> Scale
 clock_scale::fn CounterClock::unscale	fn unscale(&self)
 clock_scale::fn Scale::apply	const fn apply(self, x: u64) -> u64
 clock_scale::fn Scale::apply_ceil	const fn apply_ceil(self, x: u64) -> u64
+clock_scale::fn Scale::inverse_up	const fn inverse_up(self) -> Option<Scale>
 clock_scale::fn Scale::new	const fn new(from_hz: u64, to_hz: u64) -> Option<Scale>
 clock_scale::fn Scale::new_up	const fn new_up(from_hz: u64, to_hz: u64) -> Option<Scale>
 clock_scale::static COUNTER	static COUNTER: CounterClock = CounterClock::identity()
@@ -293,6 +294,8 @@ crate::trait Mmu/fn switch_kernel_pt	fn switch_kernel_pt(&self, root_phys: usize
 crate::trait Mmu/fn switch_pt	fn switch_pt(&self, root_phys: usize, asid: u16) @req
 crate::trait Mmu/fn table_word	fn table_word(&self, pa: usize) -> *const core::sync::atomic::AtomicU64 @req
 crate::trait Mmu/fn tlb_shootdown	fn tlb_shootdown(&self, root_phys: usize, va: usize, len: usize) -> usize @req
+crate::trait Mmu/fn user_root_init	fn user_root_init(&self, _root_phys: usize) @dflt
+crate::trait Mmu/fn user_root_is_pair	fn user_root_is_pair(&self) -> bool @dflt
 crate::trait Mmu/fn vpn	fn vpn(&self, va: usize, level: usize) -> usize @req
 crate::trait StageTableMem	trait StageTableMem
 crate::trait StageTableMem/fn alloc	fn alloc(&mut self, pages: usize) -> Option<u64> @req
@@ -426,6 +429,7 @@ isa::aarch64::const TLBIRANGE_MIN_PAGES	const TLBIRANGE_MIN_PAGES: usize = azos_
 isa::aarch64::const WFET_TICKS	const WFET_TICKS: u64 = azos_limits::A64_WFET_TICKS as u64
 isa::aarch64::const WFXT	const WFXT: ExtPolicy = ext_policy!(A64_WFXT_NEVER, A64_WFXT_REQUIRE)
 isa::const PATCH_SITE_BYTES	const PATCH_SITE_BYTES: usize = 8
+isa::const PROTECTIONS	const PROTECTIONS: [&str; 12] = ["smep", "smap", "pan", "umip", "cet-ibt", "cet-shstk", "e0pd", "pauth", "bti", "mte", "zicfiss", "zicfilp"]
 isa::enum ExtPolicy	enum ExtPolicy
 isa::enum ExtPolicy/Never	
 isa::enum ExtPolicy/Probe	
@@ -448,6 +452,7 @@ isa::fn ExtPolicy::resolve	const fn resolve(self, present: bool) -> ExtState
 isa::fn ExtState::in_use	const fn in_use(self) -> bool
 isa::fn ExtState::label	const fn label(self) -> &'static str
 isa::fn first_missing	fn first_missing(exts: &[Ext]) -> Option<&Ext>
+isa::fn lacking	fn lacking(exts: &[Ext]) -> u64
 isa::fn write_level_refusal	fn write_level_refusal<W: fmt::Write>(w: &mut W, level: &str, missing: &str) -> fmt::Result
 isa::fn write_patch_line	fn write_patch_line<W: fmt::Write>(w: &mut W, pool_bytes: usize, site_bytes: usize, entry_nops: usize) -> fmt::Result
 isa::fn write_refusal	fn write_refusal<W: fmt::Write>(w: &mut W, e: &Ext) -> fmt::Result
@@ -513,6 +518,7 @@ isa::x86_64::const IBPB	const IBPB: ExtPolicy = ext_policy!(X86_IBPB_NEVER, X86_
 isa::x86_64::const INVARIANT_TSC	const INVARIANT_TSC: ExtPolicy = ext_policy!(X86_INVARIANT_TSC_NEVER, X86_INVARIANT_TSC_REQUIRE)
 isa::x86_64::const INVLPGB	const INVLPGB: ExtPolicy = ext_policy!(X86_INVLPGB_NEVER, X86_INVLPGB_REQUIRE)
 isa::x86_64::const INVPCID	const INVPCID: ExtPolicy = ext_policy!(X86_INVPCID_NEVER, X86_INVPCID_REQUIRE)
+isa::x86_64::const ISOLATE_KERNEL	const ISOLATE_KERNEL: ExtPolicy = ext_policy!(X86_ISOLATE_KERNEL_NEVER, X86_ISOLATE_KERNEL_ALWAYS)
 isa::x86_64::const L1D_FLUSH	const L1D_FLUSH: ExtPolicy = ext_policy!(X86_L1D_FLUSH_NEVER, X86_L1D_FLUSH_REQUIRE)
 isa::x86_64::const LA57	const LA57: ExtPolicy = ext_policy!(X86_LA57_NEVER, X86_LA57_REQUIRE)
 isa::x86_64::const LEVEL	const LEVEL: &str = ["x86-64", "x86-64-v2", "x86-64-v3", "x86-64-v4"][LEVEL_NUM as usize - 1]

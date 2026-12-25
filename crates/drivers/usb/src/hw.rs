@@ -3,6 +3,7 @@
 
 use azos_drvkit::Mmio;
 use core::ptr;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// Offsets are bytes from the capability registers. A 64-bit register is two 32-bit writes, low half first
 /// ([`Mmio::write64_lo_hi`]). xHCI allows the split, so a bus that cannot store 64 bits needs nothing extra.
@@ -105,7 +106,7 @@ pub trait Memory {
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf>;
     /// Hand the block back. Unmap it first.
     fn free_region(&self, b: DmaBuf);
-    /// The controller died with no proof it stopped. `free_region` leaks the block until reboot.
+    /// The controller has not confirmed that it stopped. From here `free_region` keeps the block until reboot and `alloc_region` gives none ([`Quarantine`]).
     fn quarantine(&self);
     /// Arm the DMA domain once, before the controller runs. `false` means it would not start.
     fn enable(&self) -> bool;
@@ -115,6 +116,49 @@ pub trait Memory {
     fn from_device(&self, cpu: *const u8, len: usize);
     fn cpu_of(&self, _bus: u64, _len: usize) -> Option<*mut u8> {
         None
+    }
+}
+
+/// Blocks of a controller that never confirmed its stop. They stay allocated until reboot, because it may still write them.
+/// Nothing more is handed out meanwhile, so the most it keeps is what it held when it was given up on.
+pub struct Quarantine {
+    on: AtomicBool,
+    regions: AtomicU32,
+    pages: AtomicU32,
+}
+
+impl Quarantine {
+    pub const fn new() -> Quarantine {
+        Quarantine { on: AtomicBool::new(false), regions: AtomicU32::new(0), pages: AtomicU32::new(0) }
+    }
+
+    pub fn enter(&self) {
+        self.on.store(true, Ordering::Release);
+    }
+
+    pub fn is_on(&self) -> bool {
+        self.on.load(Ordering::Acquire)
+    }
+
+    /// Whether `b` is kept, and counts it. The caller frees only what is not.
+    pub fn keep(&self, b: &DmaBuf) -> bool {
+        if !self.is_on() {
+            return false;
+        }
+        self.regions.fetch_add(1, Ordering::Relaxed);
+        self.pages.fetch_add(b.len().div_ceil(PAGE) as u32, Ordering::Relaxed);
+        true
+    }
+
+    /// Regions and 4 KiB pages kept so far.
+    pub fn kept(&self) -> (u32, u32) {
+        (self.regions.load(Ordering::Relaxed), self.pages.load(Ordering::Relaxed))
+    }
+}
+
+impl Default for Quarantine {
+    fn default() -> Self {
+        Quarantine::new()
     }
 }
 

@@ -5,6 +5,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(feature = "rustc-dep-of-std", feature(linkage))]
 
+mod checked;
 pub mod futex;
 pub mod identity;
 pub mod page;
@@ -13,4 +14,5 @@ mod program;
 pub mod startup;
 pub mod trap;
 
+pub use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 pub use trap::{invoke, invoke_desc, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies, trap};

@@ -135,7 +135,7 @@ fn gpio_range_names_neighbouring_lines() {
 #[test]
 fn blank_disk_round_trips() {
     use azos_devif::block::{BlankDisk, BLANK_ID_WWN};
-    let d = BlankDisk { name: u64::MAX - 1, at: 0x18 | 7 << 32, id: core::array::from_fn(|i| i as u8 + 1), id_kind: BLANK_ID_WWN, id_len: 20, block_shift: 12, sectors: 1 << 40 };
+    let d = BlankDisk { name: u64::MAX - 1, id: core::array::from_fn(|i| i as u8 + 1), id_kind: BLANK_ID_WWN, id_len: 20, block_shift: 12, sectors: 1 << 40 };
     let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     let mut w = Writer::new(&mut m);
     Out::ok(d).put(&mut w);

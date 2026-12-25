@@ -4,7 +4,7 @@
 //! **Canaries (by hand).** In `pipe_drop_all`, skip the `drop_bits_locked` call: `a_death_gives_up_every_end_the_task_held` and its siblings fail on the counts.
 //! In `Header::recover_locks` compare the owner with `owner + 1`: `a_death_opens_the_lock_it_owned` fails.
 
-use azos_bytepipe::{BytePipe, Header};
+use azos_bytepipe::{BytePipe, Header, Scatter, SharedMap, HEADER_BYTES};
 use azos_ipc_tests::cap::{objref, CapPerms};
 use azos_ipc_tests::cap_store;
 use azos_ipc_tests::memobj::{
@@ -61,9 +61,12 @@ impl Pipe {
     /// (one reader, one writer: `A`'s).
     fn new() -> Pipe {
         let p = Pipe::bare();
-        // SAFETY: the first page of a live region, page aligned; `init` writes
-        // the header only, which lies in that page.
-        unsafe { BytePipe::init(p.base, 4096) }.expect("a pipe header");
+        let mut frames = [0; 5];
+        assert_eq!(memobj_frames_pin(p.r, &mut frames), Ok(frames.len()));
+        // SAFETY: the pages of a live region.
+        let frames = unsafe { Scatter::new(azos_arch::PAGE_SIZE, &frames) }.expect("five pages");
+        BytePipe::init_scattered(frames, 4096).expect("a pipe header");
+        memobj_frames_unpin(p.r);
         p
     }
 
@@ -300,10 +303,9 @@ fn a_region_is_a_pipe_for_the_header_view_only_with_its_magic() {
     let _g = serial();
     let p = Pipe::bare();
     // SAFETY: the first page of a live region.
-    assert!(unsafe { Header::at(p.base) }.is_none());
-    let q = Pipe::new();
-    // SAFETY: as above.
-    assert!(unsafe { Header::at(q.base) }.is_some());
+    let header = |p: &Pipe| Header::at(unsafe { SharedMap::from_mapping(p.base, HEADER_BYTES) }.expect("a page")).is_some();
+    assert!(!header(&p));
+    assert!(header(&Pipe::new()));
     let _ = objref::SHM;
 }
 

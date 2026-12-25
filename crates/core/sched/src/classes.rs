@@ -153,9 +153,15 @@ pub fn on_task_exit(idx: usize) {
     DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
 }
 
-/// The PI futexes the old image held go to their waiters. Who calls or waits on the task for anything else goes on.
-pub fn on_task_exec(idx: usize) {
-    waitgraph::release_owned(idx as TaskId, waitgraph::EdgeKind::FutexPi);
+/// The PI futexes the task holds go to their waiters while it lives on: its image ends, or it leads threads that outlive its code. Who calls or waits on it for anything else goes on.
+/// `ends`: no code of it runs again, so it owns none from here on, until [`owns_pi_futexes_again`].
+pub fn release_pi_futexes(idx: usize, ends: bool) {
+    waitgraph::release_owned(idx as TaskId, waitgraph::EdgeKind::FutexPi, ends);
+}
+
+/// The task takes a new image after its code had ended.
+pub fn owns_pi_futexes_again(idx: usize) {
+    waitgraph::back(idx as TaskId);
 }
 
 static CANARY_EXIT_KEEPS_GRAPH: AtomicBool = AtomicBool::new(false);
@@ -570,10 +576,10 @@ impl SchedPi for ClassPi {
         match class {
             Some(Class::Stop) => PiAttr::Stop,
             Some(Class::Dl) => {
-                // Read on the reservation's hart only. Elsewhere the latest deadline keeps the class and loses the order inside DL.
+                // The reservation's own hart gives its deadline. Elsewhere the latest one keeps the class and loses the order inside DL.
                 let s = azos_arch::ARCH.disable_all();
                 let cpu = crate::smp::current_cpu_id();
-                let d = if cpu < ncpu() { unsafe { rt::dl_deadline(cpu, idx) } } else { None };
+                let d = if cpu < ncpu() { rt::dl_deadline(cpu, idx) } else { None };
                 azos_arch::ARCH.restore(s);
                 PiAttr::Dl { deadline_ns: d.map_or(u64::MAX, |us| us.saturating_mul(1000)) }
             }

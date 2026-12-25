@@ -15,8 +15,8 @@ use azos_accel::serve::{Attach, Server};
 use azos_accel::SLOT_WORDS;
 use azos_accel_soft::Soft;
 use azos_libsys as sys;
-use azos_rings::region::{RingSleep, RingStep, SpscSlots};
-use core::sync::atomic::{AtomicBool, Ordering};
+use azos_rings::region::{RingSleep, RingStep, SharedMap, SpscSlots};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 const CONTEXTS: usize = azos_limits::ACCEL_CONTEXTS;
 const SLOTS: u32 = 8;
@@ -26,11 +26,18 @@ const TIMEOUT_NS: u64 = 2_000_000_000;
 const CONV_WANT: i32 = -2;
 
 #[repr(C, align(64))]
-struct Region<const N: usize>([u8; N]);
+struct Region<const N: usize>([AtomicU8; N]);
 
-static mut CMDS: Region<RING_BYTES> = Region([0; RING_BYTES]);
-static mut DONE: Region<RING_BYTES> = Region([0; RING_BYTES]);
-static mut ARENA: Region<ARENA_BYTES> = Region([0; ARENA_BYTES]);
+impl<const N: usize> Region<N> {
+    const fn new() -> Self {
+        Region([const { AtomicU8::new(0) }; N])
+    }
+}
+
+static CMDS: Region<RING_BYTES> = Region::new();
+static DONE: Region<RING_BYTES> = Region::new();
+/// The driver thread uses it only while a job is in the ring, and the client only between a completion and its next submit.
+static ARENA: Region<ARENA_BYTES> = Region::new();
 static mut SERVER: Option<Server<Soft, CONTEXTS>> = None;
 static STACK: sys::Claim<sys::thread::Stack<16384>> = sys::Claim::new(sys::thread::Stack::new());
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -84,6 +91,13 @@ fn limits() -> Limits {
     }
 }
 
+/// The ring over one of the two statics below.
+fn ring(at: &'static Region<RING_BYTES>) -> SpscSlots<'static, SLOT_WORDS> {
+    // SAFETY: `CMDS` and `DONE` are the only arguments, and only their rings touch them.
+    let map = unsafe { SharedMap::from_mapping(at.0.as_ptr() as usize, RING_BYTES) };
+    map.and_then(|m| SpscSlots::new(m, SLOTS)).unwrap_or_else(|| fail(b"a ring's memory is too small"))
+}
+
 fn wake(addr: usize) {
     if !cfg!(feature = "no-wake-canary") {
         let _ = sys::futex::wake(addr, 1);
@@ -91,7 +105,7 @@ fn wake(addr: usize) {
 }
 
 extern "C" fn driver(_: u64, _: u64, _: u64) -> ! {
-    let cmds = SpscSlots::<SLOT_WORDS> { base: core::ptr::addr_of_mut!(CMDS) as usize, cap: SLOTS };
+    let cmds = ring(&CMDS);
     // SAFETY: the main thread set `SERVER` before it created this thread and
     // never touches it again.
     let server = unsafe { (*core::ptr::addr_of_mut!(SERVER)).as_mut() };
@@ -111,8 +125,8 @@ extern "C" fn driver(_: u64, _: u64, _: u64) -> ! {
 }
 
 struct Client {
-    cmds: SpscSlots<SLOT_WORDS>,
-    done: SpscSlots<SLOT_WORDS>,
+    cmds: SpscSlots<'static, SLOT_WORDS>,
+    done: SpscSlots<'static, SLOT_WORDS>,
     slept: u64,
 }
 
@@ -148,11 +162,8 @@ impl Client {
     }
 }
 
-fn arena() -> &'static mut [u8] {
-    // SAFETY: the driver thread reads and writes the arena only while a job is
-    // in the ring, and the client touches it only between a completion and the
-    // next submit.
-    unsafe { &mut (*core::ptr::addr_of_mut!(ARENA)).0 }
+fn byte(i: usize) -> u8 {
+    ARENA.0[i].load(Ordering::Relaxed)
 }
 
 fn job(op: u32, m: u32, n: u32, k: u32, tag: u64, in_bytes: u64, wcet_us: u32) -> Job {
@@ -161,7 +172,7 @@ fn job(op: u32, m: u32, n: u32, k: u32, tag: u64, in_bytes: u64, wcet_us: u32) -
 
 fn out_i32(j: &Job, i: usize) -> i32 {
     let o = j.out_off as usize + i * 4;
-    i32::from_le_bytes([arena()[o], arena()[o + 1], arena()[o + 2], arena()[o + 3]])
+    i32::from_le_bytes([byte(o), byte(o + 1), byte(o + 2), byte(o + 3)])
 }
 
 #[no_mangle]
@@ -171,10 +182,9 @@ pub extern "C" fn _start() -> ! {
         domain: 1,
         mem_bytes: ARENA_BYTES as u64,
         slice_us: azos_limits::ACCEL_DOMAIN_SLICE_US as u32,
-        cmds: SpscSlots { base: core::ptr::addr_of_mut!(CMDS) as usize, cap: SLOTS },
-        done: SpscSlots { base: core::ptr::addr_of_mut!(DONE) as usize, cap: SLOTS },
-        arena_base: core::ptr::addr_of_mut!(ARENA) as usize,
-        arena_len: ARENA_BYTES,
+        cmds: ring(&CMDS),
+        done: ring(&DONE),
+        arena: &ARENA.0,
     };
     at.cmds.init();
     at.done.init();
@@ -184,7 +194,7 @@ pub extern "C" fn _start() -> ! {
 
     let mut seen = 0u64;
     if !cfg!(feature = "no-refusal-canary") {
-        let over = Attach { domain: 2, mem_bytes: lim.domain_mem_bytes + 1024, arena_len: (lim.domain_mem_bytes + 1024) as usize, ..at };
+        let over = Attach { domain: 2, mem_bytes: lim.domain_mem_bytes + 1024, ..at };
         match server.attach(over, |p| seen = p.n[2] >> 32) {
             Err(r) if r.reason == reason::DOMAIN_MEMORY => {
                 say(b"refused over the Domain cap", &[(b"reason", r.reason as u64), (b"need", r.need), (b"free", r.free), (b"record_reason", seen)]);
@@ -203,13 +213,13 @@ pub extern "C" fn _start() -> ! {
     let mut c = Client { cmds: at.cmds, done: at.done, slept: 0 };
 
     let mj = job(op::MATMUL_I8, 4, 4, 4, 1, 32, 2000);
-    for (i, b) in arena()[..32].iter_mut().enumerate() {
-        *b = (i as i8 % 7 - 3) as u8;
+    for (i, b) in ARENA.0[..32].iter().enumerate() {
+        b.store((i as i8 % 7 - 3) as u8, Ordering::Relaxed);
     }
     let (mut a, mut b) = ([0i32; 16], [0i32; 16]);
     for i in 0..16 {
-        a[i] = arena()[i] as i8 as i32;
-        b[i] = arena()[16 + i] as i8 as i32;
+        a[i] = byte(i) as i8 as i32;
+        b[i] = byte(16 + i) as i8 as i32;
     }
     let t0 = sys::vdso_now_ns();
     c.submit(&mj);
@@ -228,8 +238,8 @@ pub extern "C" fn _start() -> ! {
     say(b"matmul ok", &[(b"code", d.code as u64), (b"latency_us", latency_ns / 1000)]);
 
     let cj = job(op::CONV1D_I8, 8, 1, 3, 2, 11, 2000);
-    for (i, b) in arena()[..11].iter_mut().enumerate() {
-        *b = if i < 8 { i as u8 + 1 } else { [1u8, 0, 0xFF][i - 8] };
+    for (i, b) in ARENA.0[..11].iter().enumerate() {
+        b.store(if i < 8 { i as u8 + 1 } else { [1u8, 0, 0xFF][i - 8] }, Ordering::Relaxed);
     }
     c.submit(&cj);
     let d = c.wait();

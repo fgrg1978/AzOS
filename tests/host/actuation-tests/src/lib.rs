@@ -72,6 +72,10 @@ mod abi_numbers;
 mod receipt;
 #[cfg(test)]
 mod b4;
+#[path = "../../../../crates/core/actuation/src/output.rs"]
+mod output;
+#[cfg(test)]
+mod marked_output;
 #[cfg(test)]
 mod envelope;
 #[path = "../../../../crates/core/actuation/src/standing.rs"]

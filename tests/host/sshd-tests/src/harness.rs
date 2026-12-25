@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The exchange hash and the key derivation use `Vec` and `sha2`, not the server's `Writer` and `Sha256`, so an error the server's code shares with itself still shows.
+//! The exchange hash and the key derivation use `Vec` and `sha2`, not the client's `Writer` nor anything of the server's, so an error either shares with itself still shows.
 
 use crate::auth::AuthKey;
 use crate::packet::{Key, Rx, Tx};
@@ -91,21 +91,22 @@ pub struct TestEnv {
     pub host_signs: u32,
 }
 
-impl Env for TestEnv {
-    fn random(&mut self, out: &mut [u8]) {
+impl TestEnv {
+    pub fn random(&mut self, out: &mut [u8]) {
         for chunk in out.chunks_mut(32) {
             self.ctr += 1;
             let h = Sha256::digest(self.ctr.to_be_bytes());
             chunk.copy_from_slice(&h[..chunk.len()]);
         }
     }
+}
 
+impl Env for TestEnv {
     fn decision(&mut self, d: Decision) {
         self.decisions.push(d);
     }
 
-    fn admit(&mut self, d: Decision) -> bool {
-        self.decisions.push(d);
+    fn admit(&mut self, _d: &Decision) -> bool {
         !self.refuse_admit
     }
 
@@ -226,6 +227,8 @@ pub struct Client {
     pub session_id: Option<[u8; 32]>,
     pub kex: Option<Kex>,
     pub strict: bool,
+    /// The ECDH_INIT went out right behind the KEXINIT.
+    pub guessed: bool,
     pub host_key_seen: Option<[u8; 32]>,
     /// What came in, after the key exchange's own messages.
     pub got: VecDeque<Vec<u8>>,
@@ -271,10 +274,14 @@ pub fn good_kexinit(strict: bool) -> Vec<u8> {
 impl Client {
     /// A client that has sent its version line and its KEXINIT.
     pub fn new(strict: bool) -> Self {
+        Self::offering(strict, good_kexinit(strict))
+    }
+
+    /// The same, with this KEXINIT.
+    pub fn offering(strict: bool, ours: Vec<u8>) -> Self {
         let mut c = Self::silent(strict);
         c.out.extend_from_slice(CLIENT_VERSION);
         c.out.extend_from_slice(b"\r\n");
-        let ours = good_kexinit(strict);
         c.send(&ours);
         c.kex = Some(Kex { ours, theirs: None, eph: c.next_eph(), q_c: [0; 32], keys: None });
         c.kex.as_mut().unwrap().q_c = azos_crypto::x25519::x25519(&c.kex.as_ref().unwrap().eph, &azos_crypto::x25519::BASEPOINT);
@@ -292,6 +299,7 @@ impl Client {
             session_id: None,
             kex: None,
             strict,
+            guessed: false,
             host_key_seen: None,
             got: VecDeque::new(),
             disconnected: None,
@@ -308,6 +316,14 @@ impl Client {
     pub fn send(&mut self, payload: &[u8]) {
         self.tx.send(payload, &mut self.out).unwrap();
         self.seq_out += 1;
+    }
+
+    /// Send the ECDH_INIT without waiting for the server's KEXINIT.
+    pub fn guess(&mut self) {
+        let mut w = Writer::new(MSG_KEX_ECDH_INIT);
+        w.string(&self.kex.as_ref().unwrap().q_c);
+        self.send(&w.buf);
+        self.guessed = true;
     }
 
     /// Start a new key exchange (RFC 4253 section 9).
@@ -346,6 +362,9 @@ impl Client {
                 // A client that never sent a KEXINIT (a test of the server's refusals) has nothing to answer with.
                 let Some(k) = self.kex.as_mut() else { return };
                 k.theirs = Some(p);
+                if core::mem::take(&mut self.guessed) {
+                    return;
+                }
                 let mut w = Writer::new(MSG_KEX_ECDH_INIT);
                 w.string(&k.q_c);
                 let init = w.buf;
@@ -403,7 +422,7 @@ impl Client {
                 r.u8();
                 self.disconnected = Some(r.u32().unwrap());
             }
-            MSG_IGNORE | MSG_DEBUG => {}
+            MSG_IGNORE | MSG_DEBUG | MSG_EXT_INFO => {}
             _ => self.got.push_back(p),
         }
     }
@@ -499,7 +518,7 @@ impl Client {
 pub fn exchange(cl: &mut Client, srv: &mut Server, env: &mut TestEnv) {
     for _ in 0..64 {
         let mut moved = false;
-        if !cl.out.is_empty() {
+        if !cl.out.is_empty() || srv.has_input() {
             let b = std::mem::take(&mut cl.out);
             srv.feed(env, &b);
             moved = true;

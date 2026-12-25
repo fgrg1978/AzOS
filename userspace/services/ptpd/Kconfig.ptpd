@@ -76,6 +76,23 @@ config PTPD_RING_SLOTS
       rounded up to whole pages, added to the daemon's row, the same on
       riscv64, aarch64 and x86_64.
 
+config PTPD_MASTER_HOLD_WINDOWS
+    int "Windows a better PTP master waits before PTPD.ELF follows it"
+    range 0 64
+    default 4
+    help
+      The daemon keeps the grandmaster it follows while that one is heard.
+      Another replaces it only after it has been the better one for this many
+      qualification windows (four Announce intervals each, of the slower of
+      the two) without a break. Announce messages carry no authentication, so
+      a better one that comes and goes, or a forged one, does not move the
+      clock in two intervals. A master that falls silent is replaced at once,
+      whatever this says.
+
+      0 follows the better master as soon as it qualifies, which is what
+      IEEE 1588 describes. 4 is 32 s at the default interval of 2 s: a new
+      and better master is taken that much later.
+
 config PTPD_DOMAIN
     int "PTP domain of the built-in topology's [clock] row"
     range 0 127

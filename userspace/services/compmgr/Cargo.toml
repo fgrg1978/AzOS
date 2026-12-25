@@ -12,7 +12,6 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_limits = { path = "../../../crates/core/limits" }
-azos_personality = { path = "../../../crates/core/personality" }
 azos_names = { path = "../../lib/names" }
 azos_term = { path = "../../lib/term" }
 azos_login = { path = "../../lib/login" }
@@ -22,13 +21,10 @@ azos_packages = { path = "../../lib/packages" }
 azos_inspect_lib = { path = "../../lib/inspect" }
 
 [features]
-# Kconfig FOREIGN_DRIVERS_LX (mk/userspace.mk): the manager makes room for a driver server's module list.
-foreign-drivers-lx = ["azos_personality/foreign-drivers-lx"]
 compmgr-settled-lie-canary = []
 compmgr-poll-canary = []
 compmgr-mask32-canary = []
 compmgr-pending-hard-canary = []
-compmgr-args-canary = []
 compmgr-lazy-nowake-canary = []
 compmgr-lazy-final-canary = []
 compmgr-lazy-eager-canary = []
@@ -50,4 +46,3 @@ panic = "abort"
 [package.metadata.azos]
 default = "y"
 start = "y"
-check_addons = ["foreign-drivers-lx"]

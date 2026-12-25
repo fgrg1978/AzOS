@@ -4,4 +4,5 @@
 
 #![unstable(feature = "azos_ext", issue = "none")]
 
+pub mod alloc;
 pub mod terminal;

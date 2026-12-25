@@ -37,7 +37,7 @@ remain the signature inputs.
 | `place` | Meaning once the manifest has a consumer |
 |---|---|
 | `kernel`, `ring3` | The host the driver starts in. |
-| `lx` | A Linux driver module in an lx server (`FOREIGN_DRIVERS_LX`). |
+| `lx` | None: the name is kept out of use. |
 | `lxvm` | The driver runs in the driver VM `lxvm-drv`, which holds one assigned device ([virtualization.md](virtualization.md#the-two-linux-guests)). |
 
 The guest distribution `lxvm-user` is a guest row of the topology, not a package placement. The native ABI names none of these.

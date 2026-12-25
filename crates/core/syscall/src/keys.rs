@@ -139,12 +139,12 @@ pub(crate) fn account_kept(id: u32, name: &[u8; ks::NAME_LEN]) -> bool {
 
 /// Whether the device still honours the account of `row`. Without a record store the signed row alone says who logs in,
 /// and [`bind_to_account`] gives such a user no persistent key.
-fn account_held(row: &azos_topology::LoginSpec<'_>) -> bool {
+pub(crate) fn account_held(row: &azos_topology::LoginSpec<'_>) -> bool {
     ACCOUNTS.lock().as_ref().is_none_or(|a| a.holds(row.id, &row.padded_name()))
 }
 
 /// Tie a user's derived key to the account's secret. False, with the key wiped, when the device holds no such account.
-fn bind_to_account(owner: u64, key: &mut [u8; ks::KEY_LEN]) -> bool {
+pub(crate) fn bind_to_account(owner: u64, key: &mut [u8; ks::KEY_LEN]) -> bool {
     // **Canary** `account-key-unbound-canary`: the board's root alone gives a user's key.
     if owner == 0 || cfg!(feature = "account-key-unbound-canary") {
         return true;
@@ -307,16 +307,16 @@ fn bindable(who: &Principal, policy: &ks::Policy) -> bool {
 /// The signed topology's login rows; `None` until a topology is read.
 pub(crate) type LoginRows<'a> = Option<&'a [azos_topology::LoginSpec<'a>]>;
 
-fn login_rows() -> LoginRows<'static> {
+pub(crate) fn login_rows() -> LoginRows<'static> {
     azos_topology::get().map(|t| t.logins())
 }
 
-/// A login the signed topology lists and this device honours.
+/// A user this device honours.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Account {
-    /// The place of its row.
-    pub at: usize,
-    /// The account's number in the signed row. The principal is the same number, 64 bits wide.
+    /// The place of its row in the signed topology; `None` for the user the device made.
+    pub at: Option<usize>,
+    /// The account's number. The principal is the same number, 64 bits wide.
     pub id: u32,
 }
 
@@ -324,17 +324,21 @@ fn account_of(rows: &[azos_topology::LoginSpec<'_>], name: &[u8]) -> Option<Acco
     let at = rows.iter().position(|l| !name.is_empty() && l.name.as_bytes() == name).filter(|&i| account_held(&rows[i]))?;
     // **Canary** `login-owner-by-row-canary`: the account is the row's place, so removing a row moves the ones after it.
     let id = if cfg!(feature = "login-owner-by-row-canary") { at as u32 + 1 } else { rows[at].id };
-    Some(Account { at, id })
+    Some(Account { at: Some(at), id })
 }
 
-/// Login name in the interface's words, and the account it names (inner `None`: empty or unlisted). `None`: not a login name.
+/// Login name in the interface's words, and the account it names (inner `None`: empty, or nobody who may log in with a key). `None`: not a login name.
 pub(crate) fn name_account(rows: LoginRows<'_>, user: &[u64; NAME_WORDS]) -> Option<Option<Account>> {
     let name: [u8; ks::NAME_LEN] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
     if name[len..].iter().any(|&b| b != 0) || !login_name_ok(&name[..len]) {
         return None;
     }
-    Some(rows.and_then(|r| account_of(r, &name[..len])))
+    let listed = rows.and_then(|r| account_of(r, &name[..len]));
+    Some(listed.or_else(|| {
+        let (user, _) = crate::first_user::held_ssh_key(rows).filter(|(u, _)| u.name == name)?;
+        Some(Account { at: None, id: user.id })
+    }))
 }
 
 /// Refusals for one account. The last two counters are every name nobody has, together, and the user the device made.
@@ -764,6 +768,22 @@ impl azos_devif::Keys for Server {
         r
     }
 
+    fn ssh_key(&mut self, key: [u64; BLOCK_WORDS]) -> Out<()> {
+        if !self.0.holds(CapPerms::EXEC) {
+            self.0.deny(CapPerms::EXEC);
+            return Out::err(outcome::DENIED);
+        }
+        crate::first_user::set_ssh_key(azos_limits::CONSOLE_FIRST_USER, login_rows(), self.0.tid, &bytes_of(&key))
+    }
+
+    fn device_answer(&mut self, device: u64, yes: u32) -> Out<()> {
+        if !self.0.holds(CapPerms::EXEC) {
+            self.0.deny(CapPerms::EXEC);
+            return Out::err(outcome::DENIED);
+        }
+        crate::device_answer::answer_in(login_rows(), self.0.tid, device, yes)
+    }
+
     /// Record a key login, or a refused key exchange or request. The record names the user's row. An admitted login opens the key session.
     fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> {
         if !self.0.holds(CapPerms::WRITE) {
@@ -871,39 +891,53 @@ pub(crate) fn report_in(
     let account = name_account(rows, user).flatten();
     let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
     // The server's word is not enough: an admission needs the kernel's own check of the client's signature, for a user the current signed table lists.
-    let unlisted = admitted && !account.is_some_and(|a| crate::login_proof::take(tid, a.id));
+    let mut no_slot = false;
+    let opened = account.filter(|_| admitted).is_some_and(|a| {
+        let Some(key) = crate::login_proof::take(tid, a.id) else { return cfg!(feature = "login-proof-skip-canary") };
+        if !cfg!(feature = "login-session-canary") {
+            let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+            no_slot = !crate::login_proof::open_session(tid, (dom, a.id, key));
+        }
+        let listed = crate::login_proof::is_listed(rows, a, &key);
+        if !listed {
+            crate::login_proof::close_session(tid);
+        }
+        listed
+    });
+    let unlisted = admitted && !opened;
     let (verdict, reason) = if unlisted { (Verdict::Refuse, LoginWhy::WrongSecret.code()) } else { (verdict, reason) };
     // The rate cap's share is the caller's root Domain (`NONE` for a task already gone, which no live Domain is).
     let domain = azos_sched::idx_for_tid(tid)
         .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
-    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method.code(), u64::from(attempt), reason], account.map_or(0, |a| a.at as u32 + 1));
+    azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method.code(), u64::from(attempt), reason], account.and_then(|a| a.at).map_or(0, |at| at as u32 + 1));
     if unlisted {
         return Out::err(outcome::DENIED);
     }
-    if let Some(a) = account.filter(|_| admitted && !cfg!(feature = "login-session-canary")) {
-        let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-        if !crate::login_proof::open_session(tid, dom, a.id) {
-            return Out::err(outcome::BUSY);
-        }
-    }
-    Out::ok(())
+    if no_slot { Out::err(outcome::BUSY) } else { Out::ok(()) }
 }
 
 /// The caller checks the grant right before looking up the session.
 pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) -> Out<u64> {
     let Some(account) = name_account(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
-    let Some(Account { id: owner, .. }) = account else { return Out::err(outcome::DENIED) };
+    let Some(account @ Account { id: owner, .. }) = account else { return Out::err(outcome::DENIED) };
     let open = crate::login_proof::session(tid);
     let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
         return Out::err(outcome::NOT_READY);
     };
-    let session_ok = matches!(open, Some((d, o)) if d == dom && o == owner)
+    let session_ok = matches!(open, Some((d, o, _)) if d == dom && o == owner)
         || cfg!(feature = "login-session-canary");
     if !session_ok {
         return Out::err(outcome::DENIED);
     }
     let until = now_s() + azos_limits::LOGIN_GRANT_TTL_S as u64;
-    if azos_sched::domain::arm_login_grant(dom, owner.into(), until) { Out::ok(owner.into()) } else { Out::err(outcome::NOT_READY) }
+    if !azos_sched::domain::arm_login_grant(dom, owner.into(), until) {
+        return Out::err(outcome::NOT_READY);
+    }
+    if open.is_some_and(|(_, _, key)| !crate::login_proof::is_listed(rows, account, &key)) {
+        drop_in(tid, true);
+        return Out::err(outcome::DENIED);
+    }
+    Out::ok(owner.into())
 }
 
 /// [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
@@ -962,7 +996,7 @@ pub(crate) fn login_under(
     let root = root_for(Backend::Boot);
     // The user the device made, for a name the topology does not list.
     let made = root.as_ref().filter(|_| found.is_none()).and_then(crate::first_user::held).filter(|u| u.name == name);
-    let slot = found.map_or(if made.is_some() { FIRST_USER } else { UNKNOWN }, |a| a.at);
+    let slot = found.and_then(|a| a.at).unwrap_or(if made.is_some() { FIRST_USER } else { UNKNOWN });
     let (root, fails) = {
         let mut t = TRIES.lock();
         let e = &mut t[slot];
@@ -990,7 +1024,7 @@ pub(crate) fn login_under(
     let owner = found.map(|a| a.id).or(made.map(|u| u.id)).unwrap_or(u32::MAX);
     let none: &[[u8; 32]] = &[];
     let keys = match (&found, &made) {
-        (Some(a), _) => rows[a.at].keys(),
+        (Some(a), _) => a.at.map_or(none, |at| rows[at].keys()),
         (None, Some(u)) => core::slice::from_ref(&u.public),
         (None, None) => none,
     };
@@ -1030,6 +1064,7 @@ pub fn __keys_clear_for_tests() {
     WINDOW_N.store(0, Ordering::Relaxed);
     *TRIES.lock() = [NO_TRIES; FIRST_USER + 1];
     crate::first_user::clear_for_tests();
+    crate::device_answer::clear_for_tests();
     *ACCOUNTS.lock() = None;
     crate::login_proof::clear();
 }

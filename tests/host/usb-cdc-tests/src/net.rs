@@ -192,6 +192,15 @@ fn an_ecm_function_comes_up_with_the_devices_mac() {
     assert_eq!(n.vid_pid(), 0x0525_a4a2);
 }
 
+/// QEMU's `usb-net` and most adapters offer RNDIS first: the CDC Ethernet configuration is the one selected, and the driver reads that one.
+#[test]
+fn ecm_behind_rndis_comes_up() {
+    let b = Bench::new(rndis_then_ecm_device());
+    assert_eq!(b.state(), State::Ready);
+    assert_eq!(b.net.borrow().mac(), MAC_BYTES);
+    assert_eq!(b.dev.borrow().configuration, 1, "bConfigurationValue of the second one");
+}
+
 #[test]
 fn setup_is_the_requests_a_cdc_host_makes_in_order() {
     let b = Bench::new(ecm_device());
@@ -716,4 +725,16 @@ fn a_refused_ncm_block_is_kept_and_retried_first_in_order() {
     b.run(8);
     let sent = b.sent(2);
     assert_eq!(sent.iter().map(|s| datagrams(s)).collect::<Vec<_>>(), vec![vec![a], vec![c], vec![d]], "kept, in order, once each");
+}
+
+/// The controller never confirms the Disable Slot of the unplug.
+#[test]
+fn unstopped_net_buffer_kept() {
+    let mut b = Bench::new(ecm_device());
+    let held = b.rig.hw.live_regions();
+    b.rig.hw.stop_answering();
+    b.rig.hw.detach_root(1);
+    b.until(|b| b.state() == State::Idle, 500);
+    assert_eq!(b.state(), State::Idle);
+    assert_eq!((b.rig.hw.leaked(), b.rig.hw.live_regions()), (1, held));
 }

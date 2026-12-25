@@ -165,16 +165,19 @@ fn watch(c: &mut Client) -> i32 {
         fail(b"input", b"the event ring cannot be mapped");
         return 1;
     };
-    let ring = SpscRing { base: loan.base(), cap: RING_SLOTS };
+    let Some(ring) = loan.shared().and_then(|m| SpscRing::new(m, RING_SLOTS)) else {
+        fail(b"input", b"the server lent no event ring");
+        return 1;
+    };
     text(Role::Out, &[b"input: focus granted, generation "]);
     put_num(Role::Out, lease.generation as u64);
     text(Role::Out, &[b"\n"]);
-    let (mut seen, mut drops) = (0u64, EventRing::drops(ring.base));
+    let (mut seen, mut drops) = (0u64, EventRing::drops(ring.head()));
     let mut code = 0;
     'look: loop {
         // Sample `closed`, then drain. Events published before the close are
         // already in the ring, so this pass collects them.
-        let closed = EventRing::closed(ring.base) || sys::caps::describe(ring_cap.raw()).is_err();
+        let closed = EventRing::closed(ring.head()) || sys::caps::describe(ring_cap.raw()).is_err();
         loop {
             let (step, w) = ring.try_pop();
             if step == RingStep::Blocked {
@@ -190,7 +193,7 @@ fn watch(c: &mut Client) -> i32 {
                 break 'look;
             }
         }
-        let d = EventRing::drops(ring.base);
+        let d = EventRing::drops(ring.head());
         if d != drops {
             text(Role::Out, &[b"input: events were dropped, keys and buttons may be out of step\n"]);
             drops = d;
@@ -238,12 +241,16 @@ fn sak(c: &mut Client) -> i32 {
         fail(b"input", b"the trusted-path page cannot be mapped");
         return 1;
     };
-    let count = TrustedPage::count(loan.base());
+    let Some(head) = loan.shared().and_then(|m| m.words()) else {
+        fail(b"input", b"the server lent no trusted-path page");
+        return 1;
+    };
+    let count = TrustedPage::count(head);
     text(Role::Out, &[b"sak "]);
     put_num(Role::Out, count as u64);
     if count != 0 {
         text(Role::Out, &[b" last at "]);
-        put_num(Role::Out, TrustedPage::at_ns(loan.base()));
+        put_num(Role::Out, TrustedPage::at_ns(head));
         text(Role::Out, &[b" ns"]);
     }
     text(Role::Out, &[b"\n"]);

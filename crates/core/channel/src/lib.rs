@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-#![no_std]
+// rings-tests includes this crate root as a module, where `no_std` does not apply.
+#![cfg_attr(any(target_os = "none", target_os = "azos"), no_std)]
 #![forbid(unsafe_code)]
 
 //! Latest-value channel: a [`Log`] of one slot, plus a timestamp.
@@ -105,12 +106,21 @@ impl<T: Copy> Channel<T> {
     /// Ticks from the last publish to `now`.
     ///
     /// `u64::MAX` when nothing has been published (`seq` == 0).
+    ///
+    /// Ticks are counted modulo 2^64, so a clock that wrapped after the
+    /// publish still ages. A stamp up to half the range ahead of `now` is a
+    /// publish that landed after the caller read its clock (another CPU, or
+    /// an interrupt in between): age 0.
     pub fn age(&self, now: u64) -> u64 {
         let snap = self.read();
         if snap.seq == 0 {
-            u64::MAX
+            return u64::MAX;
+        }
+        let ticks = now.wrapping_sub(snap.timestamp);
+        if ticks > i64::MAX as u64 {
+            0
         } else {
-            now.saturating_sub(snap.timestamp)
+            ticks
         }
     }
 

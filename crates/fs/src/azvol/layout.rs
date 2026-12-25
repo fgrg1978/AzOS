@@ -45,6 +45,26 @@ pub const NODE_MAGIC: u32 = 0x4E58_5A41; // "AZXN"
 /// No sealed flag, because sealing is per volume, and no shared bit.
 /// Whether a snapshot names a block follows from the extent generation and the retained generations.
 pub const EXT_KNOWN_FLAGS: u32 = 0;
+/// Reserved extent flag: the data came from outside the machine, or was made from what did.
+pub const EXT_RESERVED_OUTSIDE: u32 = 1 << 0;
+/// Reserved: the top 24 bits of the flags, an index into a table of who wrote the extent and for which action; 0 not told.
+pub const EXT_RESERVED_ORIGIN_SHIFT: u32 = 8;
+const _: () = assert!(EXT_KNOWN_FLAGS & (EXT_RESERVED_OUTSIDE | !0 << EXT_RESERVED_ORIGIN_SHIFT) == 0);
+
+/// Reserved inode kind: a secret sealed for one user and one signed program. Its data is [`SECRET_HDR`] bytes, the sealed
+/// bytes, and a 16-byte tag over both; the fields below are at their byte in that header, the rest of it zero.
+pub const KIND_RESERVED_SECRET: u8 = 4;
+/// `u64`: the account id of the user.
+pub const SECRET_OWNER: usize = 0;
+/// 32 bytes: SHA-256 of the signer's public key and the program's name, which an update of the program keeps.
+pub const SECRET_PROGRAM: usize = 8;
+/// `u64`: rises with every save. One below the keystore's own count is an old copy put back.
+pub const SECRET_COUNTER: usize = 40;
+/// `u32`: sealed bytes after the header.
+pub const SECRET_LEN: usize = 48;
+/// `u32`: how it is sealed.
+pub const SECRET_ALG: usize = 52;
+pub const SECRET_HDR: usize = 64;
 
 /// Set exactly when the snapshot table or the dead list is non-empty.
 /// A volume with neither stays readable by a build that has no snapshots.
@@ -264,7 +284,7 @@ impl NodeHdr {
 ///   0 ino u64   8 size u64   16 gen u64   24 ctime_ns u64   32 mtime_ns u64
 ///  40 link u64 (dir: parent; free slot: next free inode)
 ///  48 igen u32  52 kind u8  53 level u8  54 count u16  56 mode u16
-///  58 flags u16 (0)  60 reserved u32   64 root: 6 x 32-byte entries
+///  58 flags u16 (0)  60 reserved u32 (0)   64 root: 6 x 32-byte entries
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InodeDisk {
@@ -325,13 +345,16 @@ impl InodeDisk {
     }
 
     pub fn decode(b: &[u8]) -> Result<InodeDisk, Error> {
+        if b[52] == KIND_RESERVED_SECRET {
+            return Err(Error::Unsupported("inode kind"));
+        }
         let kind = Kind::from_u8(b[52]).ok_or(Error::Corrupt("inode kind"))?;
         let level = b[53];
         let count = rd16(b, 54);
         if level > MAX_LEVEL || count as usize > INLINE_CAP {
             return Err(Error::Corrupt("inode root"));
         }
-        if rd16(b, 58) != 0 {
+        if rd16(b, 58) != 0 || rd32(b, 60) != 0 {
             return Err(Error::Unsupported("inode flags"));
         }
         let mut root = [0u8; INLINE_CAP * ENTRY_SIZE];

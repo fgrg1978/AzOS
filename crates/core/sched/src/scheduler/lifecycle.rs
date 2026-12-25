@@ -352,6 +352,9 @@ pub(super) fn try_task_create_in_state(
                     // A slot reclaimed at claim time still names its previous stack.
                     azos_mm::kstack::free(KSTACK[idx].swap(stack, Ordering::Relaxed));
                     PARENT_TID[idx].store(init.parent, Ordering::Relaxed);
+                    if initial == TaskState::Held {
+                        held::made_by_caller(idx);
+                    }
                     let task = task_mut(idx);
 
                     // `alloc_tid` skips any candidate a live task still holds once the counter has wrapped.
@@ -724,6 +727,8 @@ unsafe fn group_exit(idx: usize, tid: u32, code: i32) -> i32 {
     // The leader's robust words go before it waits to be alone: the siblings it outlives may be blocked on them.
     if lead == tid {
         robust_list_exit(idx, tid, lead);
+        // What the walk could not read, or the list does not name, by the kernel's own state.
+        classes::release_pi_futexes(idx, true);
     }
     if !crate::group::take_thread_only(idx) && crate::group::begin_exit(lead, code) {
         let mut members = [0u32; crate::group::GROUP_THREADS_MAX as usize];
@@ -793,7 +798,7 @@ pub(crate) fn release_image_locks() {
     let Some(idx) = current_slot() else { return };
     let tid = TASKS[idx].tid();
     robust_list_exit(idx, tid, crate::group::proc_of(idx, tid));
-    classes::on_task_exec(idx);
+    classes::release_pi_futexes(idx, false);
 }
 
 /// The exit of a thread-group member that is not the leader (see
@@ -887,7 +892,7 @@ pub fn task_exit_with_code(code: i32) -> ! {
             // Read the dying task's identity before anything else touches it. The driver manager and the exit hook are keyed on `exit_tid`, not `idx`: a slot number names whoever sits there now, and slots are recycled.
             let exit_tid = task_mut(idx).tid();
             // Tell the driver manager if this was a registered driver, so auto-restart can start. Keyed on the TID: a slot index would blame whichever driver last occupied the slot.
-            crate::driver::driver_on_crash_with_time(exit_tid, azos_time::now_ms());
+            crate::driver::driver_on_crash_with_time(exit_tid, azos_time::awake_now_ms());
 
             // Release resources keyed by this TID before the slot can be reused. Do not move this block: the exit hook (`azos_ipc::task_release_all`, which calls `cap_store::reset`) resolves the TID to a slot and succeeds only while `TASK_VALID[idx]` is true, so it must run before the `Zombie` marking below, or typed capabilities stop being revoked on exit without any error.
             TASK_EXIT_CODE[idx].store(code, Ordering::Relaxed);
@@ -1743,14 +1748,6 @@ pub fn domain_end(key: crate::domain::Key, reason: StopReason) -> usize {
 
 fn stop_domains(hit: impl Fn(crate::domain::Key) -> bool, force: bool, reason: StopReason) -> usize {
     (0..MAX_TASKS).filter(|&idx| tid_for_idx(idx).is_some_and(|tid| hit(task_domain(idx)) && task_stop(tid, force, reason))).count()
-}
-
-/// End a child its creator refused before it ran a user instruction: it is stopped and leaves no exit notice, so no `wait` presents it.
-pub fn task_abandon_unstarted(tid: u32) {
-    if let Some(idx) = idx_for_tid(tid) {
-        PARENT_TID[idx].store(0, Ordering::Relaxed);
-    }
-    let _ = task_stop(tid, true, StopReason::RESOURCE);
 }
 
 /// Ask live task `tid` to stop (`force`: end it), for `reason`, which goes into its stop record. A blocked target sees `Interrupted` or dies at the wake. A forced stop also empties the target's syscall filter: its next syscall is refused and the refusal path (`seccomp_deny_kill`) ends it at a syscall boundary, as a user-mode fault does. `false` for a TID with no live task.

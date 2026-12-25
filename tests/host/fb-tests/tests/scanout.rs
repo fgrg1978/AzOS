@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicU8;
 use std::sync::Mutex;
 
 mod common;
-use common::{hex, FHD_1_3, SXGA_1_3, TV_1_3_CTA};
+use common::{hex, modes, FHD_1_3, SXGA_1_3};
 
 static FLIPS: Mutex<Vec<azos_fb::Rect>> = Mutex::new(Vec::new());
 
@@ -23,11 +23,6 @@ fn hook(r: azos_fb::Rect) {
 
 fn flips() -> Vec<(u32, u32, u32, u32)> {
     std::mem::take(&mut *FLIPS.lock().unwrap()).iter().map(|r| (r.x, r.y, r.w, r.h)).collect()
-}
-
-fn modes(s: &dyn Scanout) -> Vec<(u32, u32, u32, u32)> {
-    let n = s.connector().unwrap().modes;
-    (0..n).map(|i| s.mode(i).unwrap()).map(|m| (m.width, m.height, m.refresh_mhz, m.flags)).collect()
 }
 
 /// **Canary.** List the current mode again among the display's (do not skip the equal entry): 640x480 appears twice.
@@ -86,19 +81,8 @@ fn the_framebuffer_is_a_scanout_with_modes_a_copy_and_a_handover() {
     );
     assert_eq!(s.mode(10), None);
 
-    // 640x480 at 72 Hz is listed before 60 Hz. The current refresh is the entry nearest 60 Hz. The other stays its own mode.
-    assert!(publish_edid(&hex(SXGA_1_3)));
-    let m = modes(s);
-    assert_eq!(m[0], (640, 480, 60_000, MODE_CURRENT));
-    assert_eq!(m[1], (1280, 1024, 60_020, MODE_PREFERRED));
-    assert!(m.contains(&(640, 480, 72_000, 0)));
-    assert_eq!(m.iter().filter(|x| (x.0, x.1, x.2) == (640, 480, 60_000)).count(), 1);
-    assert!(publish_edid(&hex(TV_1_3_CTA)));
-    let m = modes(s);
-    assert_eq!(m[0], (640, 480, 60_000, MODE_CURRENT), "no 640x480 in its list: the default rate");
-    assert_eq!(m[1], (1920, 1080, 60_000, MODE_PREFERRED));
-    assert_eq!(s.connector().unwrap().modes as usize, m.len());
-    assert!(publish_edid(&hex(FHD_1_3)), "back to the first");
+    assert!(!publish_edid(&hex(SXGA_1_3)), "once");
+    assert_eq!(modes(s).len(), 10, "and the first stays");
 
     assert_ne!(FORMAT_XRGB8888, FORMAT_XBGR8888);
 

@@ -8,5 +8,5 @@ crates/net/stack/src/arp.rs	4
 crates/net/stack/src/checksum.rs	1
 crates/net/stack/src/ethernet.rs	1
 crates/net/stack/src/ip.rs	1
-crates/net/stack/src/tcp.rs	7
+crates/net/stack/src/tcp.rs	5
 crates/net/stack/src/udp.rs	5

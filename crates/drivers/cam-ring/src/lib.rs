@@ -8,7 +8,7 @@ pub mod pixels;
 pub mod pool;
 pub mod sink;
 pub use pixels::{jpeg_size, yuyv_luma};
-pub use pool::{FrameId, FramePool, FrameRef, NoRoom, Policy};
+pub use pool::{Claimed, FrameId, FramePool, FrameRef, NoRoom, Policy};
 pub use sink::{FrameFormat, FrameInfo, FrameSink};
 
 /// Capture size of the camera path: a compressed frame of it fits the 115200-baud UART bridge.

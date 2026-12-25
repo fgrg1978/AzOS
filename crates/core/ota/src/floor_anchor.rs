@@ -5,9 +5,12 @@
 //! Each file is `AZF1`, the anchor before the file was made, and `name=value` lines. It counts only while the anchor is
 //! `SHA-256(that value || SHA-256(lines))`, so an older pair of files written back counts no more. The floors in force are
 //! the higher of BOOTMETA's and these.
+//! The index is bound to the loader and the kernel that defined it. The first boot of another one still reads its value,
+//! checks the files against it, and has the index bound again to the same floors ([`Home::moved`]).
 //! No I/O of its own; `tests/host/ota-tests` includes this file.
 
 use crate::pure::{parse_u32_simple, write_kv_u32};
+pub use azos_crypto::sha256::chained as extended;
 use azos_crypto::sha256::{sha256, Digest};
 
 const MAGIC: [u8; 4] = *b"AZF1";
@@ -24,6 +27,10 @@ pub struct Backend {
     pub read: fn() -> Option<Digest>,
     /// Extend it. `false` when the TPM did not say it did.
     pub extend: fn(&Digest) -> bool,
+    /// It is bound to an earlier loader or kernel: it reads, and only `renew` changes it.
+    pub moved: fn() -> bool,
+    /// Bind it to this boot and extend it once from zeros. `false` leaves the value it had or the new one, never neither.
+    pub renew: fn(&Digest) -> bool,
 }
 
 azos_common::ro_hook! {
@@ -44,13 +51,12 @@ pub fn extend(data: &Digest) -> bool {
     ANCHOR.get().is_some_and(|b| (b.extend)(data))
 }
 
-/// What `NV_Extend` with `data` makes of `old`.
-#[must_use]
-pub fn extended(old: &Digest, data: &Digest) -> Digest {
-    let mut both = [0; 64];
-    both[..32].copy_from_slice(old);
-    both[32..].copy_from_slice(data);
-    sha256(&both)
+pub fn moved() -> bool {
+    ANCHOR.get().is_some_and(|b| (b.moved)())
+}
+
+pub fn renew(data: &Digest) -> bool {
+    ANCHOR.get().is_some_and(|b| (b.renew)(data))
 }
 
 /// Raise-only numbers by name, as the files hold them. A name this build does not know is kept.
@@ -137,11 +143,20 @@ pub trait Home {
     fn write(&mut self, i: usize, bytes: &[u8]) -> bool;
     fn anchor(&mut self) -> Option<Digest>;
     fn extend(&mut self, data: &Digest) -> bool;
+    /// As [`Backend::moved`].
+    fn moved(&mut self) -> bool;
+    /// As [`Backend::renew`].
+    fn renew(&mut self, data: &Digest) -> bool;
 
     fn vouched(&mut self, i: usize, anchor: &Digest) -> Option<(Digest, FloorSet)> {
         let mut buf = [0; FILE_MAX];
         let n = self.read(i, &mut buf)?;
         vouched(buf.get(..n)?, anchor)
+    }
+
+    /// The TPM's step of [`commit`].
+    fn take(&mut self, moved: bool, data: &Digest) -> bool {
+        if moved { self.renew(data) } else { self.extend(data) }
     }
 
     /// Write file `i` and read it back.
@@ -163,41 +178,51 @@ pub struct Lost;
 /// What the boot goes by. `Ok(None)`: no anchor, or one that cannot be read, and BOOTMETA's floors hold alone.
 pub type Held = Result<Option<FloorSet>, Lost>;
 
-/// Read the floors at boot, and write again a file that is not the one the anchor vouches for.
+/// Read the floors at boot, and write again a file that is not the one the anchor vouches for. Floors the anchor of an
+/// earlier loader or kernel vouches for are the ones in force, and it is bound to this one; when that fails they still hold,
+/// and the next raise or boot tries again.
 /// **Canary:** `update-canary-anchor-lost-open` takes lost floors for none.
 pub fn load(home: &mut impl Home) -> Held {
     let Some(anchor) = home.anchor() else { return Ok(None) };
-    if anchor == [0; 32] {
-        return Ok(Some(FloorSet::EMPTY));
+    let set = if anchor == [0; 32] { FloorSet::EMPTY } else { in_force(home, &anchor)? };
+    if home.moved() {
+        commit(home, &set);
     }
-    match [0, 1].map(|i| home.vouched(i, &anchor)) {
-        [Some((_, set)), Some(_)] => Ok(Some(set)),
+    Ok(Some(set))
+}
+
+fn in_force(home: &mut impl Home, anchor: &Digest) -> Result<FloorSet, Lost> {
+    match [0, 1].map(|i| home.vouched(i, anchor)) {
+        [Some((_, set)), Some(_)] => Ok(set),
         [Some((prev, set)), None] => {
             home.store(1, &prev, &set);
-            Ok(Some(set))
+            Ok(set)
         }
         [None, Some((prev, set))] => {
             home.store(0, &prev, &set);
-            Ok(Some(set))
+            Ok(set)
         }
-        [None, None] if cfg!(feature = "update-canary-anchor-lost-open") => Ok(Some(FloorSet::EMPTY)),
+        [None, None] if cfg!(feature = "update-canary-anchor-lost-open") => Ok(FloorSet::EMPTY),
         [None, None] => Err(Lost),
     }
 }
 
 /// Make `set` the floors the anchor vouches for. The file that is not in force is written first, then the anchor is
-/// extended, then the other file: a cut before the extend leaves the old floors in force, one after it the new.
+/// extended, or bound to this boot over `set` ([`Home::moved`]), then the other file: a cut before the anchor's step
+/// leaves the old floors in force, one after it the new.
 /// `Some(false)` when one file only holds them; `None` when the anchor did not take them, and the next raise tries again
 /// over whatever the anchor then holds. **Canary:** `update-canary-anchor-first` extends before it writes.
 pub fn commit(home: &mut impl Home, set: &FloorSet) -> Option<bool> {
-    let prev = home.anchor()?;
+    let held = home.anchor()?;
+    let moved = home.moved();
+    let prev = if moved { [0; 32] } else { held };
     let digest = sha256(set.lines());
-    let first = usize::from(home.vouched(0, &prev).is_some());
+    let first = usize::from(home.vouched(0, &held).is_some());
     let early = cfg!(feature = "update-canary-anchor-first");
     let done = if early {
-        home.extend(&digest) && home.store(first, &prev, set)
+        home.take(moved, &digest) && home.store(first, &prev, set)
     } else {
-        home.store(first, &prev, set) && home.extend(&digest)
+        home.store(first, &prev, set) && home.take(moved, &digest)
     };
     if !done || home.anchor() != Some(extended(&prev, &digest)) {
         return None;

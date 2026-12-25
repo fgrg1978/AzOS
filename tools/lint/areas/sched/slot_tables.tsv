@@ -24,8 +24,10 @@ crates/core/devhost/src/bus_stale.rs	LAST	stays	-	not indexed by the task slot: 
 crates/core/devhost/src/hosted_deadline.rs	HOSTED	stays	-	a kernel task that hosts a call never execs
 crates/core/devhost/src/sensor_host.rs	AWAITED	stays	-	what the page of the slot waits to see swept; a wait left by the old image ends at the first tick after its sweep
 crates/core/ipc/src/endpoint.rs	ENTRIES	cleared	crates/core/ipc/src/endpoint.rs::clear_task	what the old image resolved; keyed by the TID as well
-crates/core/ipc/src/endpoint.rs	PRINCIPAL	carried	crates/core/ipc/src/endpoint.rs::carry	added to the process's: a thread sheds neither
-crates/core/ipc/src/endpoint.rs	SCOPE	carried	crates/core/ipc/src/endpoint.rs::carry	what the thread had read, which is all the image got from the old one
+crates/core/ipc/src/endpoint/label.rs	PRINCIPAL	carried	crates/core/ipc/src/endpoint/label.rs::carry	added to the process's: a thread sheds neither
+crates/core/ipc/src/endpoint/label.rs	SCOPE	carried	crates/core/ipc/src/endpoint/label.rs::carry	what the thread had read, which is all the image got from the old one
+crates/core/ipc/src/endpoint/label.rs	ACTING	stays	-	zero but while the task in the slot runs one ring entry, which no exec interrupts
+crates/core/ipc/src/io_ring/left.rs	RINGS	stays	-	a count of the process's rings, lowered as each ends
 crates/core/ipc/src/ep_queue.rs	BADGES	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
 crates/core/ipc/src/ep_queue.rs	CEILINGS	stays	-	of a call the leader made and withdrew on its way out; stamped with its generation
 crates/core/ipc/src/ep_queue.rs	DEPOSIT	stays	-	the call it names is an accepted one: release_image ends it, and a later take drops the word by its record
@@ -99,6 +101,7 @@ crates/core/sched/src/rt.rs	SHARES	stays	-	the leader's own booking; the thread'
 crates/core/sched/src/rt/declare.rs	LATCH	stays	-	the leader's own overrun
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA_BYTES	stays	-	not indexed by the task slot: by topology row
+crates/core/sched/src/scheduler/held.rs	CREATOR	stays	-	read only while the slot's task is Held, and one that execs is not
 crates/core/sched/src/scheduler/held.rs	OUTSTANDING	cleared	crates/core/sched/src/scheduler/held.rs::cancel_on_exit	children the leader was preparing: its exit gives them back
 crates/core/sched/src/scheduler/lifecycle.rs	ASKED_STOP	carried	crates/core/sched/src/scheduler/exec.rs::carry	a stop somebody asked of the thread or of the process holds for the image
 crates/core/sched/src/scheduler/lifecycle.rs	DOMAIN_DEPART	stays	-	set past the point where the leader enters the image instead
@@ -126,7 +129,6 @@ crates/core/sched/src/scheduler/mod.rs	REMOTE_WAKE_NEXT	stays	-	the slot's own m
 crates/core/sched/src/scheduler/mod.rs	RQ_LINKS	stays	-	the slot's own machinery
 crates/core/sched/src/scheduler/mod.rs	TASK_VALID	stays	-	the slot's own machinery
 crates/core/sched/src/scheduler/mod.rs	TID_SLOT	stays	-	not indexed by the task slot: a hint by TID, checked and repaired by the lookup
-crates/core/sched/src/scheduler/psi_hooks.rs	PSI	stays	-	the slot's own machinery: the cell its queued task joined
 crates/core/sched/src/scheduler/runnable.rs	RUNNABLE	stays	-	the slot's own machinery: the Domain it is counted in, which an exec does not change
 crates/core/sched/src/scheduler/slot_pool.rs	ON_WAKE_LIST	stays	-	the slot's own machinery
 crates/core/sched/src/scheduler/table.rs	TaskTable::slots	stays	-	decided field by field: Task
@@ -175,6 +177,7 @@ crates/core/sched/src/task.rs	Task::mem	stays	-	the process's, in its leader's s
 crates/core/sched/src/task.rs	Task::name	stays	-	the process's, in its leader's slot
 crates/core/sched/src/task.rs	Task::personality_state	stays	-	the process's, in its leader's slot
 crates/core/sched/src/task.rs	Task::priority	carried	crates/core/sched/src/scheduler/mod.rs::set_current_sched_params	as Linux, the new image has the thread's scheduling
+crates/core/sched/src/task.rs	Task::psi_joined	stays	-	the slot's own machinery: the pressure cell its queued task joined
 crates/core/sched/src/task.rs	Task::queued	stays	-	the leader's own kernel context and its place in the scheduler
 crates/core/sched/src/task.rs	Task::ready_site	stays	-	the leader's own kernel context and its place in the scheduler
 crates/core/sched/src/task.rs	Task::reap_on_resume	stays	-	the leader's own kernel context and its place in the scheduler

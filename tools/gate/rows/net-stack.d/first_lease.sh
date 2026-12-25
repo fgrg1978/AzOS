@@ -87,3 +87,54 @@ gate_rows_x86_64_first_lease_at_boot() {
     par "net: first lease at boot (x86_64)" dhcp_boot_row x86_64 pass
     par "net: first lease at boot canary (x86_64)" dhcp_boot_row x86_64 canary
 } # gate rows
+
+# gate-slot: sup_row 25
+gate_rows_dhcp_capture_judge() {
+host_job tools_test_row "net: DHCP capture judge" test_dhcp_capture.py
+} # gate rows
+
+# gate-slot: usb_mount_row 45
+gate_rows_usb_lease_row() {
+    # `net: lease over USB, card replaced (<isa>)`: the only network card is QEMU's usb-net, CONFIG.INI says dhcp=1 and an
+    # address the lease does not have. After the lease a `config set` of another key applies the whole table, then the card
+    # is pulled out and another, with a MAC of its own, plugged in. The capture says who asked and that the configured
+    # address never came back (tools/gate/dhcp_capture.py). The canary (`canary=dhcp-replug-unasked`) asks for no lease on
+    # a card that comes: the capture must say exactly that.
+    usb_lease_row() { # usb_lease_row <label> <rv|arm> <features> <pass|canary>
+        local label="$1" isa="$2" feats="$3" want="$4" why=""
+        local dir="$ROW_DIR/lease" vol=disk-sh first=52:54:00:12:34:61 second=52:54:00:12:34:62
+        local again='#count 2 \[DHCP\] Configuration complete' app=""
+        [ "$isa" = arm ] && vol=disk-aarch64-sh
+        [ "$want" = canary ] && { again='#sleep 20'; app="-append canary=dhcp-replug-unasked"; }
+        mkdir -p "$dir"
+        if ! cp "$AZOS_OUT/build/$vol.img.pristine" "$dir/disk.img" || ! dhcp_image "$dir/disk.img"; then
+            printf "  %-26s" "$label..."; bad; echo "      could not prepare the shell volume (dhcp=1)"; return
+        fi
+        USH_MON=1 USH_IMG="$dir/disk.img" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|serial function up" \
+            USH_QEMU_EXTRA="-device qemu-xhci,id=xhci -netdev user,id=net0 -object filter-dump,id=wire,netdev=net0,file=$dir/wire.pcap -device usb-net,bus=xhci.0,netdev=net0,id=card1,mac=$first $app" \
+            ushell_row "$label" "$isa" "$feats" PASS \
+            "#wait \[DHCP\] Configuration complete
+config get net_ip
+config set wheel_base_mm 200
+#mon device_del id=card1
+#wait \[USB-NET\] network function removed
+#mon device_add driver=usb-net id=card2 bus=xhci.0 netdev=net0 mac=$second
+#count 2 \[USB-NET\] network function up
+$again
+echo after-replug-ok" 240 \
+            "net_ip=10.0.2.99" "[CFG] set by tid" "after-replug-ok"
+        printf "  %-26s" "$label, on the wire..."
+        why="$(python3 tools/gate/dhcp_capture.py "$dir/wire.pcap" --configured 10.0.2.99 "$first" "$second" 2>&1)"
+        if [ "$want" = canary ]; then
+            [ "$why" = "no DISCOVER from the second card" ] && why="" || why="canary: the capture says: ${why:-nothing wrong}"
+        fi
+        if [ -z "$why" ]; then ok; rm -rf "${dir:?}"; return; fi
+        bad; echo "      $why"; echo "      capture kept: $dir/wire.pcap"
+    }
+} # gate rows
+
+# gate-slot: sh_prompt_exclusive_reader_ush_isa 55
+gate_rows_net_lease_over_usb_ush_isa() {
+        par_row usb_lease_row "net: lease over USB, card replaced ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-cdc" pass
+        par_row usb_lease_row "net: lease over USB, card replaced canary ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-cdc" canary
+} # gate rows

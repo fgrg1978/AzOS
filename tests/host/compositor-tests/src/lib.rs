@@ -32,6 +32,12 @@ mod protocol {
         vec![Page([0; 4096]); pages]
     }
 
+    /// The damage ring of the buffer at `base`, a [`region`] the test keeps.
+    pub fn ring_at(base: usize) -> WindowRing<'static> {
+        // SAFETY: a zeroed region of whole pages that outlives the ring.
+        unsafe { SharedMap::from_mapping(base, CONTROL_BYTES) }.and_then(WindowRing::new).unwrap()
+    }
+
     /// The top bit marks a right the compositor derived. A row's badge, the plain call right and the input server's trusted badge are no window's.
     /// **Canary.** Drop the `WINDOW_BADGE` bit from `window_badge`: the first assertion goes red.
     #[test]
@@ -101,7 +107,7 @@ mod protocol {
     #[test]
     fn the_damage_ring_carries_rectangles_and_counts_overflow() {
         let mem = region(1);
-        let ring = WindowRing { base: mem.as_ptr() as usize };
+        let ring = ring_at(mem.as_ptr() as usize);
         ring.init();
         assert_eq!(ring.take(), None);
         let r = |i: u16| Rect::new(i, i + 1, 10, 20);
@@ -137,7 +143,7 @@ mod protocol {
 
 #[cfg(test)]
 mod server {
-    use crate::protocol::{region, Page};
+    use crate::protocol::{region, ring_at, Page};
     use crate::windows::*;
     use azos_abi::cap::CapPerms;
     use azos_compose::{Format, ImageMut, Sink, Source, Sources};
@@ -184,7 +190,9 @@ mod server {
                 w.closed.push(cap);
                 return None;
             };
-            let m = Mapped { cap, base: o.as_ptr() as usize, pages: o.len() as u64, rw: !w.read_only.contains(&cap) };
+            // SAFETY: whole aligned pages, which live in the world until the test ends.
+            let map = unsafe { SharedMap::from_mapping(o.as_ptr() as usize, o.len() * PAGE) }?;
+            let m = Mapped { cap, map, rw: !w.read_only.contains(&cap) };
             w.mapped.push(cap);
             Some(m)
         }
@@ -199,7 +207,7 @@ mod server {
         }
         fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
             // SAFETY: the object lives in the world until the test ends and the mapping is its storage. The client writes while it is read, as in the server.
-            unsafe { std::slice::from_raw_parts(m.base as *const u8, bytes.min(m.pages as usize * PAGE)) }
+            unsafe { std::slice::from_raw_parts(m.map.base() as *const u8, bytes.min(m.map.len())) }
         }
         fn derive_right(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
             let mut w = self.0.borrow_mut();
@@ -505,7 +513,7 @@ mod server {
         for (x, y) in [(2, 2), (3, 2), (2, 3), (3, 3)] {
             unsafe { px.add(y * 4 + x).write(GREEN) };
         }
-        let ring = WindowRing { base };
+        let ring = ring_at(base);
         assert!(ring.post(Rect::new(2, 2, 2, 2)));
         l.svc.borrow_mut().drain();
         assert!(l.svc.borrow().has_damage());
@@ -526,7 +534,7 @@ mod server {
         let (_, base) = attach(&l, &w, 40, s);
         let mut screen = Screen::new(16, 12);
         let _ = l.svc.borrow_mut().frame(&NoOverlays, &mut screen.sink()).unwrap();
-        let ring = WindowRing { base };
+        let ring = ring_at(base);
         for _ in 0..DAMAGE_SLOTS {
             assert!(ring.post(Rect::new(0, 0, 1, 1)));
         }
@@ -576,7 +584,7 @@ mod server {
         assert_eq!(screen.at(1, 2), GREEN);
         assert_eq!(screen.at(2, 0), BACKGROUND);
         assert_eq!(screen.at(0, 3), BACKGROUND);
-        let ring = WindowRing { base };
+        let ring = ring_at(base);
         assert!(ring.post(Rect::new(100, 100, 5, 5)));
         l.svc.borrow_mut().drain();
         assert!(!l.svc.borrow().has_damage());
@@ -674,7 +682,7 @@ mod server {
 
         let (r, base) = attach(&l, &w, 41, shape(0, 0, 8, 8));
         assert!(r.is_ok());
-        let ring = WindowRing { base };
+        let ring = ring_at(base);
         for i in 0..DAMAGE_SLOTS as u16 {
             assert!(ring.post(Rect::new(i, 0, 1, 1)));
         }

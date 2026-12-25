@@ -98,6 +98,26 @@ fn mmap_refuses_prot_exec_and_still_maps_read_write() {
     );
 }
 
+/// A program cannot ask for executable memory: any `prot` with Linux's `PROT_EXEC` (4) is `Invalid` on a range that
+/// takes read-only.
+#[test]
+fn mprotect_refuses_an_execute_bit() {
+    let _g = serial();
+    let pt = fresh_user_pt();
+    let base = azos_mm::vmm::USER_GUARD_LIMIT;
+    azos_sched::shim_set_brk(base as u64);
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), base as i64);
+    for prot in [4, 5, 6, 7] {
+        assert_eq!(
+            sys_mprotect(base as u64, PAGE_SIZE as u64, prot),
+            azos_abi::error::Status::Invalid.to_syscall_ret(),
+            "prot {prot:#x}"
+        );
+    }
+    assert_ne!(azos_mm::vmm::user_page(pt, base), azos_mm::vmm::UserPage::Leaf { exec: true });
+    assert_eq!(sys_mprotect(base as u64, PAGE_SIZE as u64, 1), 0, "the control: the same range takes read-only");
+}
+
 /// `mmap-prot-canary`: the read-only page translates for a write.
 #[test]
 fn mmap_honours_prot_read_and_prot_none() {
@@ -187,13 +207,8 @@ fn mmap_va_ceiling_is_exclusive_at_the_top_and_inclusive_below_it() {
     let (_, window_base) = azos_sched::user_mmap_area();
 
     azos_sched::shim_set_brk((window_base - PAGE_SIZE) as u64);
-    let past = sys_mmap(0, PAGE_SIZE as u64 + 1, 3, 0, ANON, 0);
-    assert!(past > 0 && past as usize + 2 * PAGE_SIZE <= window_base, "{past:#x}");
-    assert_ne!(past as usize, window_base - PAGE_SIZE, "placed at the break, across the ceiling");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64 + 1, 3, 0, ANON, 0), -1, "one page is left above the break");
     assert_eq!(azos_mm::vmm::translate_user(pt, window_base, false), None);
-    assert_eq!(sys_munmap(past as u64, 2 * PAGE_SIZE as u64), 0);
-
-    azos_sched::shim_set_brk((window_base - PAGE_SIZE) as u64);
     assert_eq!(
         sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0),
         (window_base - PAGE_SIZE) as i64,
@@ -819,6 +834,29 @@ fn a_root_still_live_on_a_hart_is_refused_whole() {
         before - azos_mm::shim_pages_in_use(), 4,
         "released: root, L1, L0 and the leaf",
     );
+}
+
+/// Ring 3 with a root of its own (`Mmu::user_root_is_pair`): the pair is aligned whatever run the zone gives, the third frame goes back, and
+/// the teardown frees both.
+///
+/// **Mutation.** Take the first two frames of an odd run: the kernel's root has the bit that marks ring 3's, red. Free one frame of the pair: red.
+#[test]
+fn paired_roots_free_whole() {
+    use core::sync::atomic::Ordering::SeqCst;
+    let _g = serial();
+    assert_eq!(azos_mm::vmm::pair_of_three(4 * PAGE_SIZE), (4 * PAGE_SIZE, 6 * PAGE_SIZE));
+    assert_eq!(azos_mm::vmm::pair_of_three(5 * PAGE_SIZE), (6 * PAGE_SIZE, 5 * PAGE_SIZE));
+    let before = azos_mm::shim_pages_in_use();
+    azos_arch::USER_ROOT_PAIR.store(true, SeqCst);
+    azos_arch::PAIRS_MADE.lock().unwrap().clear();
+    let roots: Vec<usize> = (0..4).map(|_| azos_mm::vmm::create_pagetable().expect("arena exhausted")).collect();
+    let used = azos_mm::shim_pages_in_use() - before;
+    let refused = roots.iter().filter(|&&r| !azos_mm::vmm::destroy_user_pagetable(r).is_empty()).count();
+    azos_arch::USER_ROOT_PAIR.store(false, SeqCst);
+    assert!(roots.iter().all(|r| r % (2 * PAGE_SIZE) == 0), "{roots:x?}");
+    assert_eq!(*azos_arch::PAIRS_MADE.lock().unwrap(), roots, "each pair is told to the arch, once");
+    assert_eq!((used, refused), (8, 0));
+    assert_eq!(azos_mm::shim_pages_in_use(), before, "a frame of a pair is lost");
 }
 
 /// Canary `teardown-owns-any-canary`: the teardown offers the reserved and the device frame to pmm.

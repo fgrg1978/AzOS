@@ -71,7 +71,9 @@
 //! (`waitgraph::block_commit`), the sleep last. A `pi_state` is freed only
 //! after a grace period (`call_rcu`) once its last waiter left.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+use azos_common::cell::SetOnce;
 
 use crate::spinlock::SpinLock;
 use crate::waitgraph::{self, EdgeKind, PendingBlock, PiWaiters, TaskId, UnblockReason, WaitError};
@@ -354,16 +356,21 @@ pub struct PiState {
     /// The bucket key ([`PiBucket::key_rec`]), written under the key's lock
     /// when the state is created; read by the owner-exit hook.
     key: [AtomicU64; 2],
-    /// The owner exited and the graph handed the state to its top waiter
+    /// The owner exited and the state was handed to its top waiter
     /// ([`exit_handover`]), which has not yet written its TID into the
     /// word: the state, not the word, names the owner until it does (Linux
-    /// `fixup_pi_state_owner`). Under the key's lock.
-    died: AtomicBool,
+    /// `fixup_pi_state_owner`). [`NO_HEIR`], [`HEIR`] or [`HEIR_MARKS`], under the key's lock.
+    heir: AtomicU8,
 }
 
 // SAFETY: the `RcuHead` is touched only by `call_rcu` once per retirement;
 // the rest is atomics and the graph's own object.
 unsafe impl Sync for PiState {}
+
+const NO_HEIR: u8 = 0;
+const HEIR: u8 = 1;
+/// The owner's robust walk could not reach the word: the heir writes `FUTEX_OWNER_DIED` with its name.
+const HEIR_MARKS: u8 = 2;
 
 impl PiState {
     const fn new() -> Self {
@@ -371,13 +378,17 @@ impl PiState {
             rcu: core::cell::UnsafeCell::new(crate::qsbr::RcuHead::new()),
             waiters: PiWaiters::new(EdgeKind::FutexPi),
             key: [AtomicU64::new(0), AtomicU64::new(0)],
-            died: AtomicBool::new(false),
+            heir: AtomicU8::new(NO_HEIR),
         }
     }
 
     /// The bucket key the state was created under (`[0, 0]`: none).
     pub fn key_rec(&self) -> [u64; 2] {
         [self.key[0].load(Ordering::Relaxed), self.key[1].load(Ordering::Relaxed)]
+    }
+
+    fn has_heir(&self) -> bool {
+        self.heir.load(Ordering::Relaxed) != NO_HEIR
     }
 
     /// The graph object, for diagnostics and ktests.
@@ -440,7 +451,7 @@ fn retire_idle(b: &mut dyn PiBucket) {
     if cfg!(feature = "pi-state-leak-canary") {
         return;
     }
-    if state_of(*b.pi_slot()).is_some_and(|p| !p.waiters.has_waiters() && !p.died.load(Ordering::Relaxed)) {
+    if state_of(*b.pi_slot()).is_some_and(|p| !p.waiters.has_waiters() && !p.has_heir()) {
         retire(b.pi_slot());
     }
 }
@@ -449,7 +460,7 @@ fn retire_idle(b: &mut dyn PiBucket) {
 /// nobody else waits: nobody will hand the state on, and the word decides again.
 fn drop_exited_heir(b: &mut dyn PiBucket) {
     let Some(p) = state_of(*b.pi_slot()) else { return };
-    if p.died.load(Ordering::Relaxed) && !p.waiters.has_waiters() && waitgraph::owner_exited(&p.waiters) {
+    if p.has_heir() && !p.waiters.has_waiters() && waitgraph::owner_exited(&p.waiters) {
         retire(b.pi_slot());
     }
 }
@@ -461,7 +472,7 @@ fn retire(slot: &mut u32) {
     let i = id.raw() as usize - 1;
     // No waiters: drop the owner too, so the graph keeps no stale edge.
     POOL[i].waiters.set_owner(None);
-    POOL[i].died.store(false, Ordering::Relaxed);
+    POOL[i].heir.store(NO_HEIR, Ordering::Relaxed);
     // SAFETY: the entry left its slot just now and is retired once; it
     // returns to the free stack only from `rcu_free`.
     unsafe { crate::qsbr::call_rcu(POOL[i].rcu.get(), rcu_free) };
@@ -478,8 +489,8 @@ pub fn states_in_use() -> u32 {
 
 // ── Hooks installed at boot ──────────────────────────────────────────────
 
-static OPS: crate::once_obj::SetOnce<dyn PiFutexOps> = crate::once_obj::SetOnce::new();
-static TABLE: crate::once_obj::SetOnce<dyn PiTable> = crate::once_obj::SetOnce::new();
+static OPS: SetOnce<&'static dyn PiFutexOps> = SetOnce::new();
+static TABLE: SetOnce<&'static dyn PiTable> = SetOnce::new();
 /// Runtime canary `futex-pi-no-edge`.
 static CANARY_NO_EDGE: AtomicBool = AtomicBool::new(false);
 /// Gate canary `futex-pi-no-edge`: [`block_commit`] drops the walk, so a
@@ -521,7 +532,7 @@ impl PiFutex {
             };
             // An owner that exited: the state names its heir until the heir
             // writes its TID (`exit_handover`); the word is not trusted.
-            let heir = state_of(*b.pi_slot()).filter(|p| p.died.load(Ordering::Relaxed)).and_then(|p| p.waiters.owner());
+            let heir = state_of(*b.pi_slot()).filter(|p| p.has_heir()).and_then(|p| p.waiters.owner());
             let (owner, marked) = match heir {
                 Some(h) if h == me => match fixup_heir(b, w, mine) {
                     Ok(true) => return LockPiStep::Acquired,
@@ -636,8 +647,8 @@ impl PiFutex {
 }
 
 /// The word the heir of an exited owner writes over `w`, the word it saw:
-/// `TID | FUTEX_WAITERS`, plus `FUTEX_OWNER_DIED` when `w` carries it or the
-/// words are [`PiBucket::robust`] (Linux `fixup_pi_state_owner`).
+/// `TID | FUTEX_WAITERS`, plus `FUTEX_OWNER_DIED` when `w` carries it, or the
+/// words are [`PiBucket::robust`] or the walk could not write it (Linux `fixup_pi_state_owner`).
 pub const fn heir_word(w: u32, mine: PiName, robust: bool) -> u32 {
     handover_word(mine, robust || w & FUTEX_OWNER_DIED != 0)
 }
@@ -646,13 +657,14 @@ pub const fn heir_word(w: u32, mine: PiName, robust: bool) -> u32 {
 /// word it saw, `w`: [`heir_word`]. `Ok(false)`: the word moved, re-read.
 /// Under the key's lock.
 fn fixup_heir(b: &mut dyn PiBucket, w: u32, mine: PiName) -> Result<bool, i32> {
-    let new = heir_word(w, mine, b.robust());
+    let unmarked = state_of(*b.pi_slot()).is_some_and(|p| p.heir.load(Ordering::Relaxed) == HEIR_MARKS);
+    let new = heir_word(w, mine, b.robust() || unmarked);
     match b.cmpxchg_word(w, new) {
         Err(UserFault) => Err(-FAULT),
         Ok(v) if v != w => Ok(false),
         Ok(_) => {
             if let Some(p) = state_of(*b.pi_slot()) {
-                p.died.store(false, Ordering::Relaxed);
+                p.heir.store(NO_HEIR, Ordering::Relaxed);
             }
             retire_idle(b);
             Ok(true)
@@ -674,7 +686,7 @@ pub fn proxy_lock(b: &mut dyn PiBucket, top: TaskId, more: bool) -> Result<bool,
     loop {
         let w = b.read_word().map_err(|_| -FAULT)?;
         let ps = state_of(*b.pi_slot());
-        if ps.is_some_and(|p| p.died.load(Ordering::Relaxed) || p.waiters.has_waiters()) {
+        if ps.is_some_and(|p| p.has_heir() || p.waiters.has_waiters()) {
             return Ok(false);
         }
         let LockWord::Take { new } = lock_word(w, name) else { return Ok(false) };
@@ -708,7 +720,7 @@ fn attach(b: &mut dyn PiBucket, me: TaskId, owner: TaskId, w: u32, marked: u32) 
             let k = b.key_rec();
             p.key[0].store(k[0], Ordering::Relaxed);
             p.key[1].store(k[1], Ordering::Relaxed);
-            p.died.store(false, Ordering::Relaxed);
+            p.heir.store(NO_HEIR, Ordering::Relaxed);
             p.waiters.set_owner(Some(owner));
             p
         }
@@ -762,7 +774,7 @@ fn proxy_enqueue_on(b: &mut dyn PiBucket, waiter: TaskId) -> bool {
     drop_exited_heir(b);
     loop {
         let Ok(w) = b.read_word() else { return false };
-        let heir = state_of(*b.pi_slot()).filter(|p| p.died.load(Ordering::Relaxed)).and_then(|p| p.waiters.owner());
+        let heir = state_of(*b.pi_slot()).filter(|p| p.has_heir()).and_then(|p| p.waiters.owner());
         let (owner, marked) = match heir {
             Some(h) if h == waiter => return false,
             Some(h) => (h, w | FUTEX_WAITERS),
@@ -830,14 +842,35 @@ pub fn exit_handover(b: &mut dyn PiBucket, obj: &PiWaiters) -> Option<TaskId> {
     if *b.pi_slot() != id.raw() || ps.waiters.owner().is_some() {
         return None;
     }
+    hand_on(b, ps, HEIR)
+}
+
+/// The top waiter becomes the owner in the state, and is returned for the table to wake. An `OWNER_DIED` still owed stays owed.
+fn hand_on(b: &mut dyn PiBucket, ps: &PiState, heir: u8) -> Option<TaskId> {
     let Some((t, _)) = waitgraph::top_waiter(&ps.waiters) else {
         retire(b.pi_slot());
         return None;
     };
+    if let Some(from) = ps.waiters.owner() {
+        let _ = waitgraph::release(from, &ps.waiters);
+    }
     waitgraph::unblock(t, &ps.waiters, UnblockReason::OwnerDied);
     ps.waiters.set_owner(Some(t));
-    ps.died.store(true, Ordering::Relaxed);
+    ps.heir.fetch_max(heir, Ordering::Relaxed);
     Some(t)
+}
+
+/// [`PiFutexOps::owner_died`] when the word cannot be reached (no frame for its page). A state that names `dead` is proof
+/// enough that it held the lock. `None`: nobody waits, and the word is left to the walk.
+pub fn owner_died_unreached(b: &mut dyn PiBucket, dead: TaskId) -> Option<TaskId> {
+    let ps = state_of(*b.pi_slot()).filter(|p| p.waiters.owner() == Some(dead) && p.waiters.has_waiters())?;
+    hand_on(b, ps, HEIR_MARKS)
+}
+
+/// The heir `me` cannot reach the word to write its name and answers its caller an error: the lock is not its, and goes on.
+pub fn heir_declines(b: &mut dyn PiBucket, me: TaskId) -> Option<TaskId> {
+    let ps = state_of(*b.pi_slot()).filter(|p| p.has_heir() && p.waiters.owner() == Some(me))?;
+    hand_on(b, ps, HEIR)
 }
 
 impl PiFutexOps for PiFutex {
@@ -864,7 +897,7 @@ impl PiFutexOps for PiFutex {
             if !cfg!(feature = "pi-keep-edge-canary") {
                 if let Some(ps) = state_of(*b.pi_slot()).filter(|p| p.waiters.owner() != Some(me)) {
                     waitgraph::unblock(me, &ps.waiters, UnblockReason::Acquired);
-                    ps.died.store(false, Ordering::Relaxed);
+                    ps.heir.store(NO_HEIR, Ordering::Relaxed);
                     if ps.waiters.has_waiters() {
                         ps.waiters.set_owner(Some(me));
                     } else {
@@ -876,7 +909,7 @@ impl PiFutexOps for PiFutex {
         }
         // The owner exited and the graph handed the state to this task:
         // it owns the lock whatever woke it; it writes its TID now.
-        let heir = state_of(*b.pi_slot()).is_some_and(|p| p.died.load(Ordering::Relaxed) && p.waiters.owner() == Some(me));
+        let heir = state_of(*b.pi_slot()).is_some_and(|p| p.has_heir() && p.waiters.owner() == Some(me));
         if heir {
             let mut w = w;
             loop {

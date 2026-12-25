@@ -5,7 +5,7 @@
 //! No backend (no TPM, no loader measurement in the bound PCRs, or provisioning failed) leaves BOOTMETA as the only floor. [`commit`] is given the epoch the running slot was verified with at boot, never the volume's `min_sec_epoch`, so a forged floor cannot be ratcheted into a TPM index that only goes up.
 //! No I/O of its own. `tests/host/ota-tests` includes this file.
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// A second home for the floor.
 pub struct Backend {
@@ -69,6 +69,46 @@ pub(crate) fn raise(known: &AtomicU32, to: u32, hw: impl FnOnce(u32) -> Option<u
             RAISE_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// What a boot does when hardware its floors count on is not there: no TPM (Kconfig `TPM_ABSENT`), or a floor index that
+/// cannot be read (`OTA_FLOOR_UNREADABLE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum OnLoss {
+    GoOn,
+    Record,
+    RefuseUpdates,
+}
+
+static UPDATES_REFUSED: AtomicBool = AtomicBool::new(false);
+
+impl OnLoss {
+    /// What a machine with no TPM does. `floor`: the answer to a floor that cannot be read, where the image keeps one in the
+    /// TPM. A TPM taken out never costs less than one that is broken.
+    #[must_use]
+    pub fn without_tpm(self, floor: Option<OnLoss>) -> OnLoss {
+        floor.map_or(self, |f| f.max(self))
+    }
+
+    /// Put it in force for this boot. `true` when the loss is to be recorded.
+    #[must_use]
+    pub fn apply(self) -> bool {
+        if self == OnLoss::RefuseUpdates {
+            UPDATES_REFUSED.store(true, Ordering::Release);
+        }
+        self != OnLoss::GoOn
+    }
+}
+
+/// No system update, kernel image or key record is taken this boot ([`OnLoss::RefuseUpdates`]).
+#[must_use]
+pub fn updates_refused() -> bool {
+    UPDATES_REFUSED.load(Ordering::Acquire)
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn allow_updates_for_test() {
+    UPDATES_REFUSED.store(false, Ordering::Release);
 }
 
 /// Raises that failed since boot.

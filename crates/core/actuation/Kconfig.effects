@@ -37,6 +37,12 @@ config EFFECT_WRITE_AHEAD
       are not recorded by this gate; an I/O ring OP_CALL of the motor
       interface is the ring-3 op, and is.
 
+      An op on a pin, a PWM channel or a bus device the topology marks as
+      an actuator goes through the gate too: recorded, held to the envelope
+      of the data behind it, and refused while the e-stop is latched. Off,
+      such an output asks its caller's row and nothing else, and the boot
+      says so.
+
       Innovation B2, deadline or safe state, rides on the same gate (it has
       no switch of its own: it needs the gate). A motion op carries its
       IDL deadline (#[deadline_ns]); the gate refuses it, with a receipt
@@ -277,7 +283,7 @@ config EFFECT_FRESHNESS
       samples it cites: the issuer says what it cites, and the kernel vouches
       only for when those samples were published and for which generation of
       the device. The age is counted from the kernel's write, so a sample a
-      ring-3 or Linux driver held before handing it over is older than it
+      ring-3 driver held before handing it over is older than it
       reads: declare `max_age_us` with that delay in it. With the kernel
       clock not running, a non-stop effect that cites a sample is refused.
 

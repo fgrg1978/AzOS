@@ -4,7 +4,7 @@
 
 use azos_arch::Cpu as _;
 use azos_records::kprintln;
-use azos_rings::region::trace::{region_bytes, Pop, TraceConsumer, TraceGeometry};
+use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry};
 
 const N: u32 = 1 << 14;
 
@@ -18,7 +18,7 @@ fn per(total_ns: u64, empty_ns: u64, count: u32) -> u64 {
 }
 
 pub(crate) fn trace_cost_probe(hz: u64) {
-    let Some((base, ncpu, entries)) = azos_trace::region() else {
+    let Some((map, _, entries)) = azos_trace::region() else {
         kprintln!("[TRACE-COST] no tracer (KTRACE off)");
         return;
     };
@@ -28,12 +28,12 @@ pub(crate) fn trace_cost_probe(hz: u64) {
     }
     let now = || azos_arch::ARCH.now_ticks();
     let cpu = azos_arch::ARCH.hart_id() as u32;
-    let Some(g) = TraceGeometry::from_header(base, region_bytes(ncpu, entries)) else { return };
+    let Some(g) = TraceGeometry::from_header(map) else { return };
     if cpu >= g.ncpu {
         kprintln!("[TRACE-COST] cpu {} has no ring", cpu);
         return;
     }
-    let mut c = TraceConsumer::new(base, &g, cpu);
+    let mut c = TraceConsumer::new(map, &g, cpu);
     let drain = |c: &mut TraceConsumer| {
         while let Pop::Rec(_) | Pop::Lost(_) = c.pop() {}
         c.release();

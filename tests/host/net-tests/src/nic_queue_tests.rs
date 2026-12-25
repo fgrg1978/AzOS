@@ -68,6 +68,13 @@ fn refusals(first: u64) -> Vec<azos_decision::Record> {
 }
 
 /// Hands out frames in batches of at most `batch`, the way `NetQueue::reap_rx` does.
+/// A frame to `dst`, with `tag` in every byte behind it.
+fn frame(dst: [u8; 6], tag: u8) -> Vec<u8> {
+    let mut f = vec![tag; 60];
+    f[..6].copy_from_slice(&dst);
+    f
+}
+
 struct Nic {
     frames: Vec<Vec<u8>>,
     batch: usize,
@@ -76,7 +83,7 @@ struct Nic {
 
 impl Nic {
     fn new(n: usize, batch: usize) -> Nic {
-        Nic { frames: (0..n).map(|i| vec![i as u8; 60]).collect(), batch, calls: 0 }
+        Nic { frames: (0..n).map(|i| frame([0xFF; 6], i as u8)).collect(), batch, calls: 0 }
     }
 
     fn recv(&mut self, max: usize, f: &mut dyn FnMut(&[u8])) -> usize {
@@ -153,12 +160,27 @@ fn a_taken_queue_goes_to_the_sink_and_the_stack_sees_none_of_it() {
     let got = SUNK.lock().unwrap().clone();
     assert_eq!(got.len(), 5);
     for (i, (ifx, frame, stamp)) in got.iter().enumerate() {
-        assert_eq!((*ifx, frame[0]), (2, i as u8), "in ring order, all on eth1");
+        assert_eq!((*ifx, frame[6]), (2, i as u8), "in ring order, all on eth1");
         assert!(stamp.ns > 0 && !stamp.hw, "stamped at the driver boundary");
     }
     assert_eq!(*ENDED.lock().unwrap(), vec![2], "one doorbell chance per pass");
     assert!(!nic_queue::stack_may_send(2), "the stack sends nothing by a taken queue");
     assert!(nic_queue::stack_may_send(1));
+}
+
+/// The right to a queue is not the right to other hosts' traffic, whatever the NIC lets through.
+/// **Canary** `l2-foreign-unicast-canary`.
+#[test]
+fn queue_holder_sees_no_others() {
+    let _s = begin();
+    assert_eq!(nic_queue::take(7, 2, 0), Ok(MAC_B));
+    let mut b = Nic::new(0, 4);
+    b.frames = vec![frame(MAC_B, 1), frame([0x02, 0xCC, 0, 0, 0, 3], 2), frame([0xFF; 6], 3), frame([0x01, 0x1B, 0x19, 0, 0, 0], 4), frame(MAC_A, 5)];
+    let before = ip::foreign_l2_drops();
+    assert_eq!(nic_queue::pass(2, 64, &|| None, &mut |m, f| b.recv(m, f)), Some(5), "what is dropped was taken off the NIC too");
+    let got: Vec<u8> = SUNK.lock().unwrap().iter().map(|(_, f, _)| f[6]).collect();
+    assert_eq!(got, [1, 3, 4], "its own address, broadcast and groups");
+    assert_eq!(ip::foreign_l2_drops() - before, 2);
 }
 
 #[test]

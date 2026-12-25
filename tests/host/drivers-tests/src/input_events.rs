@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The input event ring and focus.
 
-use super::events::{attention, console_holds, install, observe, publish, stream_push, Pushed, FOCUS_BYTES, RING_BYTES};
+use super::events::{attention, console_holds, install, observe, publish, stream_push, Focus, Pushed, FOCUS_BYTES, RING_BYTES};
 use super::keymap::{pack, unpack, EV_KEY, EV_REL, RING_CAP};
 use azos_input_wire::event::{
     DROPS_OFFSET, FOCUS_OFFSET, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
 };
-use azos_rings::region::{RingSleep, SpscRing, RING_HEAD};
+use azos_rings::region::{RingSleep, SharedMap, SpscRing, RING_HEAD};
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// The region's reference the test installs, and the wakes the producers
@@ -20,6 +20,17 @@ fn waker(obj: u32, off: u32, n: u32) -> u32 {
     WOKE_AT.store(off, Ordering::SeqCst);
     WAKES.fetch_add(1, Ordering::SeqCst);
     1
+}
+
+/// `len` bytes at `base`, leaked by the test.
+fn map(base: usize, len: usize) -> SharedMap<'static> {
+    // SAFETY: a leaked box, touched by the rings and by the raw words the test writes with nothing running beside it.
+    unsafe { SharedMap::from_mapping(base, len) }.unwrap()
+}
+
+fn stream_ring(fbase: usize) -> SpscRing<'static> {
+    let at = map(fbase, FOCUS_BYTES).part(STREAM_OFFSET, SpscRing::bytes(STREAM_CAP)).unwrap();
+    SpscRing::new(at, STREAM_CAP).unwrap()
 }
 
 /// The rings, the focus and the keys kept for a trusted code are statics: one test at a time.
@@ -42,15 +53,13 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     let fbase = fpage.0.as_mut_ptr() as usize;
     let base = mem.0.as_mut_ptr() as usize;
     let drops = || unsafe { &*((base + DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
-    // SAFETY: the leaked box lives for the rest of the process.
-    unsafe {
-        assert!(!install(base + 8, fbase, OBJ, waker), "an unaligned base is refused");
-        assert!(!install(base, fbase + 8, OBJ, waker), "an unaligned focus page is refused");
-        assert!(install(base, fbase, OBJ, waker));
-        assert!(!install(base, fbase, OBJ, waker), "the ring is installed once");
-    }
+    let (whole, page) = (map(base, RING_BYTES), map(fbase, FOCUS_BYTES));
+    assert!(!install(map(base, RING_BYTES - 1), Some((OBJ, page)), waker), "a region that misses its counter is refused");
+    assert!(!install(whole, Some((OBJ, map(fbase, FOCUS_BYTES - 1))), waker), "a short focus page is refused");
+    assert!(install(whole, Some((OBJ, page)), waker));
+    assert!(!install(whole, Some((OBJ, page)), waker), "the ring is installed once");
     assert_eq!(drops(), 0, "install zeroes the counter");
-    let ring = SpscRing { base, cap: RING_CAP };
+    let ring = SpscRing::new(map(base, RING_BYTES), RING_CAP).unwrap();
     for i in 0..RING_CAP {
         assert_eq!(publish(pack(EV_REL, 0, i), true), Pushed::Kept, "slot {i}");
     }
@@ -76,7 +85,7 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
     // The stream, the second ring, on the focus page: it holds exactly what was
     // put in it, in order, counts a full ring in its own counter, and the
     // first ring neither sees it nor is disturbed by it.
-    let stream = SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP };
+    let stream = stream_ring(fbase);
     let sdrops = || unsafe { &*((fbase + STREAM_DROPS_OFFSET) as *const AtomicU32) }.load(Ordering::Acquire);
     let first_len = ring.len();
     // Whatever Kconfig `INPUTD` let `publish` tee above is in it: drain.
@@ -84,11 +93,12 @@ fn published_events_come_out_in_order_and_a_full_ring_refuses_and_counts() {
         let _ = stream.try_pop();
     }
     let before = sdrops();
+    let page = Focus::new(map(fbase, FOCUS_BYTES)).unwrap();
     for i in 0..STREAM_CAP {
-        stream_push(fbase, pack(EV_KEY, 30, i));
+        stream_push(&page, pack(EV_KEY, 30, i));
     }
     assert_eq!(sdrops(), before, "a stream that has room drops nothing");
-    stream_push(fbase, pack(EV_KEY, 30, 999));
+    stream_push(&page, pack(EV_KEY, 30, 999));
     assert_eq!(sdrops(), before + 1, "a full stream counts the drop where its consumer can see it");
     assert_eq!(drops(), 2, "and not in the first ring's counter");
     assert_eq!(ring.len(), first_len, "the first ring is not touched by the stream");
@@ -190,11 +200,12 @@ fn input_ring_is_driver_written() {
     let fbase = page.0.as_mut_ptr() as usize;
     assert_eq!(RING_BYTES, DROPS_OFFSET + 64, "the region ends at the first ring's counter line");
     assert!(STREAM_OFFSET + SpscRing::bytes(STREAM_CAP) <= STREAM_DROPS_OFFSET && STREAM_DROPS_OFFSET + 4 <= FOCUS_BYTES);
-    SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP }.init();
+    stream_ring(fbase).init();
+    let page = Focus::new(map(fbase, FOCUS_BYTES)).unwrap();
     for i in 0..=STREAM_CAP {
-        stream_push(fbase, pack(EV_KEY, 30, i));
+        stream_push(&page, pack(EV_KEY, 30, i));
     }
     assert!(region.0.iter().all(|&b| b == 0xAA), "no stream write reaches the region the terminal maps");
-    let stream = SpscRing { base: fbase + STREAM_OFFSET, cap: STREAM_CAP };
+    let stream = stream_ring(fbase);
     assert_eq!(stream.len(), STREAM_CAP, "the words are on the focus page");
 }

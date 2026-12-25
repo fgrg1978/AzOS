@@ -9,7 +9,7 @@ pub use azos_seclog::Class as SecClass;
 
 const _: () = assert!(Verdict::Admit as u8 == azos_seclog::VERDICT_ADMIT);
 
-const SECURITY_RULES: [(Rule, SecClass); 29] = [
+const SECURITY_RULES: [(Rule, SecClass); 30] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -24,6 +24,7 @@ const SECURITY_RULES: [(Rule, SecClass); 29] = [
     (Rule::AslrSpawn, SecClass::ImageLoad),
     (Rule::VdsoPlace, SecClass::ImageLoad),
     (Rule::AslrAreas, SecClass::ImageLoad),
+    (Rule::SysimagePlace, SecClass::ImageLoad),
     (Rule::BootChain, SecClass::ImageLoad),
     (Rule::MeasuredBoot, SecClass::ImageLoad),
     (Rule::EnvelopeOta, SecClass::Update),

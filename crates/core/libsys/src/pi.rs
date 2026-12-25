@@ -17,7 +17,7 @@ impl PiSelf {
     /// The kernel writes the caller's name when it takes a free word, so one trylock on a private word learns it. Keep the answer for the thread's life.
     pub fn learn() -> Result<PiSelf, Status> {
         let w = AtomicU32::new(0);
-        crate::futex_trylock_pi_addr(w.as_ptr() as usize)?;
+        crate::futex_trylock_pi(&w)?;
         // Nobody else can see the word, so the kernel keeps no state for it.
         Ok(PiSelf(w.load(Ordering::Relaxed) & OWNER))
     }
@@ -62,7 +62,7 @@ impl PiLock {
         if self.take(me) {
             return Ok(());
         }
-        crate::futex_lock_pi_addr(self.word.as_ptr() as usize, azos_abi::invoke::WAIT_FOREVER)
+        crate::futex_lock_pi(&self.word, azos_abi::invoke::WAIT_FOREVER)
     }
 
     /// Take the lock if nobody holds it (`Again` otherwise).
@@ -70,7 +70,7 @@ impl PiLock {
         if self.take(me) {
             return Ok(());
         }
-        crate::futex_trylock_pi_addr(self.word.as_ptr() as usize)
+        crate::futex_trylock_pi(&self.word)
     }
 
     /// Let the lock go. Its top waiter, if any, gets it. `NotOwner` when the word does not hold `me`.
@@ -80,7 +80,7 @@ impl PiLock {
         {
             return Ok(());
         }
-        crate::futex_unlock_pi_addr(self.word.as_ptr() as usize)
+        crate::futex_unlock_pi(&self.word)
     }
 }
 
@@ -112,7 +112,7 @@ impl PiCondvar {
             self.waiters.fetch_sub(1, Ordering::Relaxed);
             return Err(e);
         }
-        let slept = crate::futex_wait_requeue_pi_addr(self.seq.as_ptr() as usize, seen, timeout_ns, lock.word.as_ptr() as usize);
+        let slept = crate::futex_wait_requeue_pi(&self.seq, seen, timeout_ns, &lock.word);
         let held = match slept {
             Ok(true) => Ok(()),
             _ => lock.lock(me),
@@ -141,6 +141,6 @@ impl PiCondvar {
             return Ok(());
         }
         let next = self.seq.fetch_add(1, Ordering::Release).wrapping_add(1);
-        crate::futex_cmp_requeue_pi_addr(self.seq.as_ptr() as usize, more, lock.word.as_ptr() as usize, next).map(|_| ())
+        crate::futex_cmp_requeue_pi(&self.seq, more, &lock.word, next).map(|_| ())
     }
 }

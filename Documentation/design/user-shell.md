@@ -186,9 +186,8 @@ Nothing is numbered. The Linux personality alone turns roles into
 descriptors (`azos_linux_abi::startup::fd_of`: `In` 0, `Out` 1, `Log` 2, `Grant(n)` 3 + n;
 `azos_linux_abi::startup::fds_from_roles` gives 1 and 2 the console where it
 was lent and no handle took the role, and 0 the console when input was
-lent), in the in-kernel personality, the ring-3 runtime and relibc.
-`libsys` keeps no descriptor table: the fd table, with `dup2`, is relibc's
-(`userspace/lib/relibc-azos/overlay/src/platform/azos/fdtab.rs`). Without a
+lent), in the in-kernel personality and the ring-3 runtime.
+`libsys` keeps no descriptor table. Without a
 startup block (a program the kernel starts with no request) the console alone
 is lent: `roles::write` takes `Out` and `Log` to it in `libsys` and in `stdrt`
 (`start::role`) alike.
@@ -259,8 +258,11 @@ with a distinct action code. Admitted or refused, the exec is one `exec-grant`
 decision record (a refusal is no `cap-denial` record as well): the digest prefix, the basis (an image grant, a package
 grant, the caller's own row; no grant, bytes bound to no image, a native row,
 no topology row) and the site. A shell that starts many programs of one
-package (a multi-call set) holds one grant, not one per program. The package
-table holds `MAX_LAUNCH_PACKAGES` ids, apart from the table of image names.
+package (a multi-call set) holds one grant, not one per program. The packages
+the grants held at once can name are `LAUNCH_PACKAGES_MAX`, apart from the
+image names (`LAUNCH_NAMES_MAX`). When the last grant on a target ends, the
+next target can take its place; a grant that finds no place is not made and
+leaves a `cap-denial` record.
 
 The grant is the lockdown mechanism (section 9). The default row of the shell
 lists the tool images; a production topology can omit the privileged ones, so
@@ -298,8 +300,8 @@ and wake, and to give an end up.
   tail, so several holders of one end are safe. The lock word records the
   owner's Domain so the kernel can open a lock a dying holder owned.
 - A process holds at most eight pipe regions (`MAX_PIPES`). A program names an end
-  by a `PipeEnd`, a type of its own that is no handle and no integer. The layers that
-  keep every descriptor as an integer (relibc, the Linux runtime) keep its word, whose
+  by a `PipeEnd`, a type of its own that is no handle and no integer. The Linux runtime,
+  which keeps every descriptor as an integer, keeps its word, whose
   kind field is zero so it is never a capability; `file_read_typed`, `file_write_typed`
   and `close_typed` of `azos_posix_compat` tell the two apart.
 
@@ -474,7 +476,7 @@ stages per pipeline, sixteen words per command and 1024 bytes of expanded words
 per line.
 
 **Resolution order.** A builtin (a name in the shell); then an *applet* (a name
-compiled into the shell's table that runs inside `TOOLBOX.ELF`); then each
+compiled into the shell's tables: it runs in `TOOLBOX.ELF`, `COREUTIL.ELF` or the images from uutils); then each
 fixed image directory `/fat` as `<DIR>/<NAME>.ELF`. A builtin that is
 not also an applet cannot run in a pipeline or in the background; a name that
 is both (`echo`, `cat`, `ls`) is a builtin as a single foreground command and
@@ -490,9 +492,11 @@ image's row whatever `argv[0]` says.
 **Builtins:** `help echo cd pwd exit jobs wait kill take history
 true false ls cat uptime type`.
 
-**Applets of `TOOLBOX.ELF`:** `args beep cat clock echo false fsck host input inspect log ls
-ntp ps sleep spin swapoff swapon true vm wc window yes`. **Applets of `COREUTIL.ELF`:** the basic
-utilities below. The authority to change files is not the authority to look at the
+**Applets of `TOOLBOX.ELF`:** `args beep clock echo fsck hold host input inspect log ls
+ntp ps sleep spin sensors swapoff swapon vm wc window yes`. **Applets of `COREUTIL.ELF`:** the basic
+utilities below. **From uutils:** `basename cat dirname false pwd true`, an image each or
+`UUTILS.ELF` for all (Kconfig `UUTILS_EACH`, `UUTILS_ONE`). Only `cat` is lent the folder;
+`pwd` in a pipeline is answered by the shell, the one who knows where the folder is. The authority to change files is not the authority to look at the
 system, so they are two images with two rows. `mkdir` and `rm` are applets, not
 builtins, so `-p` and `-r` work in a single command as in a pipeline.
 
@@ -526,7 +530,7 @@ The shell does no globbing and takes 16 words per command: name files with
 | `cut -f LIST [-d DELIM] [-s]`, `cut -c LIST` | positions `N`, `N-M`, `N-`, `-M`, comma-separated; `-c` and `-b` count bytes. |
 | `tee [-a] [FILE...]` | standard input to standard output and up to four files. |
 | `date [-u] [+FORMAT]` | the wall clock in UTC (the only zone): `%Y %m %d %H %M %S %s %F %T %a %b %j %Z %%`. Before a time source has set the clock it says so and fails. It does not set the clock. |
-| `pwd`, `basename NAME [SUFFIX]`, `dirname NAME...`, `seq [-s SEP] [FIRST [STEP]] LAST`, `printf FORMAT [ARG...]` | `printf` takes `%s %d %i %u %x %X %o %c %%` with `-` `0` and a width, and the escapes `\n \t \r \\ \a \0`, and reuses the format while arguments remain. |
+| `seq [-s SEP] [FIRST [STEP]] LAST`, `printf FORMAT [ARG...]` | `printf` takes `%s %d %i %u %x %X %o %c %%` with `-` `0` and a width, and the escapes `\n \t \r \\ \a \0`, and reuses the format while arguments remain. |
 
 Missing on purpose: `xargs` (a tool holds no launch grant and no spawn call; adding
 them would make every applet a spawner), `tail -f`, `find -exec`.
@@ -605,7 +609,7 @@ shell's priority, so the interrupt key is read as promptly as the shell can act
 on it.
 
 **Lockdown.** With `CONSOLE_LOCKDOWN` the built-in rows shrink. The shell may
-start only `TOOLBOX.ELF` and `COREUTIL.ELF`, may write its scratch and holds the read-only root
+start only `TOOLBOX.ELF`, `COREUTIL.ELF` and the images from uutils, may write its scratch and holds the read-only root
 directory (and so does `TOOLBOX.ELF`, which can also look a name up: its `net` grant carries the
 `resolve` operation alone). The shell and the utilities cannot change `/fat` and have no task view.
 Behind a login (`CONSOLE_LOGIN`) the shell may also start `POWER.ELF`, which takes `power shutdown`

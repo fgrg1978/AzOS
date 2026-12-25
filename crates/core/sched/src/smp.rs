@@ -760,6 +760,10 @@ unsafe fn offline_here(cpu: usize) -> Result<(), Why> {
     }
 
     let to = hart_set::takeover_cpu(after, crate::scheduler::ncpu(), cpu).ok_or(Why::LastCpu)?;
+    if azos_time::clock_ramp_leaves(cpu, to) {
+        use azos_arch::Interrupts;
+        azos_arch::ARCH.send_ipi(to);
+    }
     // An idle takeover CPU's comparator may be far past the earliest sleeper.
     if crate::scheduler::migrate_timers_off_cpu(cpu, to) != 0 {
         use azos_arch::Interrupts;

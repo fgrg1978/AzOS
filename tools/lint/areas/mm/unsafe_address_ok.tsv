@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Safe functions tools/lint/unsafe_address.py does not count, because they check the address they follow against
+# something real. REASON says against what. A range check on the number alone is not one.
+# path	name	reason
+crates/core/mm/src/pmm.rs	NewFrames::copy_of	the source is page-aligned and neither free nor cached in the allocator's table, and the copy goes to a frame it has just taken; mm's own callers hold the source
+crates/core/mm/src/pmm.rs	copy_frame	both frames are page-aligned, different and neither free nor cached in the allocator's table; mm's own callers hold them
+crates/core/mm/src/pmm.rs	peek	the frame is looked up in the allocator's table and the words stay inside it; they are only read
+crates/core/mm/src/pmm.rs	zero_frame	the frame is page-aligned and in the allocated state in the allocator's table; mm's own callers hold it
+userspace/lib/ualloc/src/engine.rs	Heap::cache_free	the pointer is looked up in the heap's own mapping table before its header is read
+userspace/lib/ualloc/src/engine.rs	Heap::cache_return	the pointer is looked up in the heap's own mapping table before its header is read
+userspace/lib/ualloc/src/engine.rs	Heap::free	the pointer is looked up in the heap's own mapping table before its header is read

@@ -56,6 +56,14 @@ impl Binding {
         t.nv_read_public(index).is_ok_and(|p| self.of_other_pcrs(&p, kind))
     }
 
+    /// As [`Self::provision`], after deleting an index of ours that is bound to other PCR values: what it held is gone.
+    pub fn renew<T: Transport>(&self, t: &mut Tpm<T>, index: u32, kind: Bound) -> Result<Adopted, Error> {
+        if self.rebound(t, index, kind) {
+            t.nv_undefine(&[], index)?;
+        }
+        self.provision(t, index, kind)
+    }
+
     pub(crate) fn of_other_pcrs(&self, p: &NvPublic, kind: Bound) -> bool {
         let ours = self.nv_policy(kind).is_ok_and(|d| p.policy == d);
         p.size == kind.size() && p.name_alg == wire::ALG_SHA256 && usize::from(p.policy_len) == DIGEST_BYTES && !ours

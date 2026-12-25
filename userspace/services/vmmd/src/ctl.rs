@@ -571,14 +571,14 @@ use azos_rings::region::SpscStream;
 /// Own console, or a ring a tool drains. Bytes have already passed `console::Guarded`.
 pub struct Sink<T: Term> {
     pub inner: T,
-    ring: Option<SpscStream>,
+    ring: Option<SpscStream<'static>>,
     /// Bytes the current ring had no room for (its holder does not drain).
     lost: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct Retired {
-    pub ring: SpscStream,
+    pub ring: SpscStream<'static>,
     /// Bytes that did not fit while the sink wrote it.
     pub lost: u64,
 }
@@ -589,7 +589,7 @@ impl<T: Term> Sink<T> {
     }
 
     /// The previous ring comes back, to be closed and released.
-    pub fn attach(&mut self, ring: SpscStream) -> Option<Retired> {
+    pub fn attach(&mut self, ring: SpscStream<'static>) -> Option<Retired> {
         let old = self.detach();
         self.ring = Some(ring);
         old

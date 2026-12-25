@@ -73,7 +73,7 @@ sys.stdout.write(re.sub(r"\x1b\[[0-9;?=]*[A-Za-z]", "", s).replace("\r", ""))' "
 
 # The most QEMUs the host may run at once (the gate's rule).
 qemu_slot() {
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
 }
 
 # run_qemu <program> <marker ERE: stop when the console matches> <qemu args...>

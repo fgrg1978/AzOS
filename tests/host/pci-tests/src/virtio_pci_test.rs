@@ -506,7 +506,6 @@ fn config_window_size_is_exact() {
     assert!(dev.device_cfg_holds(0x100));
     assert!(!dev.device_cfg_holds(0x101));
     assert_eq!(dev.status_offset(), COMMON_OFF as usize + 0x14);
-    let _: fn(&azos_pci::FunctionInfo, u8) -> u64 = bar_size;
 }
 
 /// The capabilities read through a mapped page are the function's; past the page there is nothing.

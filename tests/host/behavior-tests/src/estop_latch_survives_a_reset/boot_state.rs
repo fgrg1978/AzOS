@@ -10,7 +10,7 @@ fn pin(b: u8) -> OperatorPin {
 
 fn copy(seq: u32, latch: Option<u8>, next_serial: u32) -> Option<Vec<u8>> {
     let mut raw = [0u8; STOP_STATE_BYTES];
-    StopState { latch, nonce: 40, pin: Some(pin(7)), next_serial }.encode(seq, &mut raw);
+    StopState { latch, nonce: 40, pin: Some(pin(7)), next_serial }.encode(seq, &[0; 32], &mut raw);
     Some(raw.to_vec())
 }
 

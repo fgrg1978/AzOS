@@ -42,6 +42,7 @@
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::SeqCst};
 
 use azos_dma::Direction;
+use azos_drv_base::kit_irq::OneVector;
 use azos_records::{kerr, kprintln};
 use azos_sync::SpinLock;
 
@@ -800,8 +801,7 @@ pub fn progress() -> Progress {
 
 static MMIO_BASE: AtomicUsize = AtomicUsize::new(0);
 static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
-/// The vector's token (`MsiRoute::isr_token`), or `u32::MAX`.
-static MSI_TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
+static MSI_VECTOR: OneVector = OneVector::new();
 
 /// The virtio-mmio window the device is on, once up.
 pub fn mmio_window() -> Option<usize> {
@@ -836,20 +836,14 @@ pub fn irq(line: u32) -> Option<bool> {
     Some(DISPLAY.interrupt())
 }
 
-/// The device no longer answers for its vector: its identity goes back to the pool.
-#[cfg(all(feature = "pci", target_os = "none"))]
-fn disarm() {
-    MSI_TOKEN.store(u32::MAX, Ordering::Release);
-}
-
 /// The vector the device's completions come on, when it has one.
 pub fn msi_token() -> Option<u32> {
-    Some(MSI_TOKEN.load(Ordering::Acquire)).filter(|&t| t != u32::MAX)
+    MSI_VECTOR.token()
 }
 
 /// [`irq`] of the virtio-pci vector the interrupt controller reports as `token`.
 pub fn msi_irq(token: u32) -> Option<bool> {
-    (token != u32::MAX && token == MSI_TOKEN.load(Ordering::Acquire)).then(|| DISPLAY.interrupt())
+    MSI_VECTOR.is(token).then(|| DISPLAY.interrupt())
 }
 
 // ---- Bring-up ----
@@ -943,6 +937,7 @@ where
     if info.vendor != 0x1af4 || info.device != p::PCI_DEVICE {
         return Err(GpuError::NotGpu);
     }
+    let disarm = |token| MSI_VECTOR.give_back(token);
     let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(&disarm);
     let r = open(cfg, info, window).map_err(GpuError::Pci).and_then(|o| {
         let (mut dev, dma) = (o.dev, Dma::pci(info.bdf.requester_id()));
@@ -966,7 +961,7 @@ where
     });
     settle(&mut lease, cfg, info, r.is_ok());
     if let Ok(Some(token)) = r {
-        MSI_TOKEN.store(token, Ordering::Release);
+        MSI_VECTOR.arm(Some(token));
         DISPLAY.s.irq.store(true, SeqCst);
     }
     said(format_args!("virtio-pci {}", info.bdf), &g, r.map(|_| ()))

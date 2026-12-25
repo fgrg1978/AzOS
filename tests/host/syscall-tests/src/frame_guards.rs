@@ -16,8 +16,10 @@ use azos_decision::{Rule, Verdict};
 use azos_devif::{outcome, Cap as WireCap, Frame, Out};
 use azos_topology::EffectKind;
 use azos_ipc::memobj::{memobj_create_cap, MemPerms, MemSpec};
-use crate::frame_host::{Lender, Server, BYTES, LEND_TRIES, LINK, POOL, RING3_READERS};
+use crate::frame_host::{install_runs, Lender, Pool, Server, BYTES, LEND_SPACING_MS, LEND_TRIES, LINK, POLICY, POOL, RING3_READERS, SLOTS};
 use crate::khost::Caller;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Once;
 
@@ -25,14 +27,15 @@ use std::sync::Once;
 static NEXT_TID: AtomicU32 = AtomicU32::new(0x7e46_0001);
 static NEXT_SLOT: AtomicU32 = AtomicU32::new(47);
 
+fn buffer() -> &'static mut [u8; BYTES] {
+    Box::leak(Box::new([0u8; BYTES]))
+}
+
 /// The pool gets its buffers once, as the boot lends it memory objects.
 fn lend() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let buffers: Vec<usize> = (0..crate::frame_host::SLOTS)
-            .map(|_| Box::leak(vec![0u8; BYTES].into_boxed_slice()).as_mut_ptr() as usize)
-            .collect();
-        POOL.install(&buffers).expect("buffers for the pool");
+        POOL.install((0..SLOTS).map(|_| buffer())).expect("buffers for the pool");
     });
 }
 
@@ -121,11 +124,11 @@ impl Drop for Task {
 
 /// The producer commits a frame of `len` bytes that derive from `tag`.
 fn commit(tag: u8, len: usize, stamp: u64, info: FrameInfo) -> u64 {
-    let slot = POOL.claim().expect("the pool has a buffer");
-    for (i, b) in slot[..len].iter_mut().enumerate() {
+    let mut slot = POOL.claim().expect("the pool has a buffer");
+    for (i, b) in slot.bytes()[..len].iter_mut().enumerate() {
         *b = tag.wrapping_add(i as u8);
     }
-    POOL.commit_info(len, stamp, info)
+    slot.commit_info(len, stamp, info)
 }
 
 fn pattern(tag: u8, len: usize) -> Vec<u8> {
@@ -444,33 +447,84 @@ fn the_grant_the_first_frame_and_the_refusals_are_recorded() {
     assert_eq!(records(0).last(), Some(&(REFUSE, 2, frame::reason::POOL as u64)));
 }
 
-/// **One failed lend of the pool's buffers does not end the camera:** the next
+/// **One failed lend of the pool's buffers does not end the camera:** a later
 /// attach tries again, a lend that succeeds is not repeated, and the retries
 /// are bounded and counted.
 ///
 /// **Canary.** `frame-lend-once-canary`: one try per boot.
 #[test]
 fn a_failed_buffer_lend_is_tried_again_by_the_next_attach_within_a_bound() {
-    use std::cell::Cell;
     let ready = Cell::new(false);
     let lends = Cell::new(0u32);
     let lender = Lender::new();
-    let try_once = |works: bool| {
-        lender.ensure(|| ready.get(), || {
+    let try_once = |at_ms: u64, works: bool| {
+        lender.ensure(|| at_ms, || ready.get(), || {
             lends.set(lends.get() + 1);
             ready.set(works);
         })
     };
-    assert!(!try_once(false));
-    assert!(try_once(true), "the next attach lends again and the pool has its buffers");
+    assert!(!try_once(0, false));
+    assert!(try_once(LEND_SPACING_MS, true), "a later attach lends again and the pool has its buffers");
     assert_eq!((lends.get(), lender.failures()), (2, 1));
-    assert!(try_once(false), "a pool that has its buffers is not lent again");
+    assert!(try_once(2 * LEND_SPACING_MS, false), "a pool that has its buffers is not lent again");
     assert_eq!(lends.get(), 2);
 
-    let ready = Cell::new(false);
     let lender = Lender::new();
-    for _ in 0..LEND_TRIES + 5 {
-        lender.ensure(|| ready.get(), || lends.set(lends.get() + 1));
+    for i in 0..u64::from(LEND_TRIES) + 5 {
+        lender.ensure(|| i * LEND_SPACING_MS, || false, || {});
     }
     assert_eq!(lender.failures(), LEND_TRIES, "the retries stop at the bound");
+}
+
+/// A reader that polls spends one try an interval, not every try at once.
+///
+/// Mutant `frame-lend-unspaced`.
+#[test]
+fn polling_spends_one_lend_try() {
+    let lends = Cell::new(0u32);
+    let lender = Lender::new();
+    let poll = |at_ms: u64| lender.ensure(|| at_ms, || false, || lends.set(lends.get() + 1));
+    for ms in 0..LEND_SPACING_MS {
+        poll(5000 + ms);
+    }
+    assert_eq!((lends.get(), lender.failures()), (1, 1));
+    poll(5000 + LEND_SPACING_MS);
+    assert_eq!((lends.get(), lender.failures()), (2, 2), "the interval is over");
+}
+
+/// A second caller, let in from the moment the lend ends, finds the failure counted.
+///
+/// Mutant `frame-lend-released-uncounted`.
+#[test]
+fn failed_lend_counted_before_release() {
+    let lends = Cell::new(0u32);
+    let lender = Lender::new();
+    let count = || lends.set(lends.get() + 1);
+    let second_caller = || {
+        if lends.get() > 0 {
+            lender.ensure(|| 0, || false, count);
+        }
+        false
+    };
+    assert!(!lender.ensure(|| 0, second_caller, count));
+    assert_eq!((lends.get(), lender.failures()), (1, 1));
+}
+
+/// Runs the pool does not take are dropped, and no run is asked for after a refusal.
+///
+/// Mutants `frame-lend-keeps-runs`, `frame-lend-asks-on`.
+#[test]
+fn refused_lend_frees_its_runs() {
+    let live = Rc::new(());
+    for have in 0..Pool::LEAST {
+        let pool = Pool::new(POLICY);
+        let mut asked = 0;
+        let got = install_runs(&pool, || { asked += 1; (asked <= have).then(|| live.clone()) }, |_| panic!("a run was kept"));
+        assert_eq!((got, asked, Rc::strong_count(&live)), (Err(have), have + 1, 1));
+        assert!(!pool.ready());
+    }
+    let pool = Pool::new(POLICY);
+    assert_eq!(install_runs(&pool, || Some(live.clone()), |_| Some(buffer())), Ok(SLOTS));
+    assert_eq!(install_runs(&pool, || Some(live.clone()), |_| panic!("a run was kept")), Err(SLOTS), "it has its buffers");
+    assert_eq!(Rc::strong_count(&live), 1);
 }

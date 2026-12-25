@@ -16,7 +16,7 @@ use azos_devif::vmctl::{
     STATE_PAUSED, STATE_PAUSING, STATE_RUNNING,
 };
 use azos_devif::{outcome, IdlError, MsgDesc, Transport, VmCtlCall, VmCtlClient, VmCtlIdl};
-use azos_rings::region::SpscStream;
+use azos_rings::region::{SharedMap, SpscStream};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -506,9 +506,12 @@ impl Term for Console {
 #[repr(align(64))]
 struct Region([u8; 8192]);
 
-fn ring(region: &mut Box<Region>) -> SpscStream {
-    let r = SpscStream { base: region.0.as_mut_ptr() as usize, cap: azos_devif::vmctl::CONSOLE_RING_CAP };
-    assert!(SpscStream::bytes(r.cap) <= azos_devif::vmctl::CONSOLE_RING_PAGES as usize * 4096);
+/// The console ring in `region`, which the caller keeps for as long.
+fn ring(region: &mut Box<Region>) -> SpscStream<'static> {
+    // SAFETY: the caller's box, which outlives the ring.
+    let map = unsafe { SharedMap::from_mapping(region.0.as_mut_ptr() as usize, region.0.len()) }.unwrap();
+    let r = SpscStream::new(map, azos_devif::vmctl::CONSOLE_RING_CAP).unwrap();
+    assert!(SpscStream::bytes(r.cap()) <= azos_devif::vmctl::CONSOLE_RING_PAGES as usize * 4096);
     r.init();
     r
 }
@@ -528,13 +531,13 @@ fn the_guests_output_goes_to_the_ring_once_one_is_attached_and_to_the_console_be
     // A second tool takes the ring. The first one is no longer written.
     let second = ring(&mut b);
     let old = sink.attach(second).expect("the first ring comes back");
-    assert_eq!((old.ring.base, old.lost), (first.base, 0));
+    assert_eq!((old.ring.base(), old.lost), (first.base(), 0));
     sink.write(b"more");
     assert_eq!((first.len(), second.len()), (0, 4));
     assert_eq!(sink.read(&mut got), 0, "the guest has no input");
     // Detached, output is the operator's again and no ring is written.
     let last = sink.detach().expect("the second ring comes back");
-    assert_eq!(last.ring.base, second.base);
+    assert_eq!(last.ring.base(), second.base());
     assert!(sink.detach().is_none());
     sink.write(b"after");
     assert_eq!((second.len(), sink.inner.out.ends_with(b"after")), (4, true));
@@ -548,9 +551,9 @@ fn a_closed_ring_tells_its_holder_after_the_last_byte_it_will_get() {
     let mut sink = Sink::new(Console::default());
     sink.attach(r);
     sink.write(b"last words");
-    assert!(!ConsoleRing::closed(r.base), "a quiet guest is not a closed ring");
-    ConsoleRing::close(sink.detach().unwrap().ring.base);
-    assert!(ConsoleRing::closed(r.base));
+    assert!(!ConsoleRing::closed(r.head()), "a quiet guest is not a closed ring");
+    ConsoleRing::close(sink.detach().unwrap().ring.head());
+    assert!(ConsoleRing::closed(r.head()));
     let mut got = [0u8; 32];
     let (n, _) = r.read(&mut got);
     assert_eq!(&got[..n], b"last words", "what came before the close is still there to drain");

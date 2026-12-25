@@ -5,10 +5,10 @@
 gate_rows_x86_machine_check_ktests() {
     # The ktest `mca_consumed_error_ends_its_task` fills a bank itself (TCG lets it) and hands the #MC entry a
     # ring-3 frame. The canary lets the task go on with the data it was about to use.
-    par "ktest mca consumed canary (x86)" x86_ktest_row "ktest mca consumed canary (x86)" "" \
+    X86_TCG="the test fills a machine check bank, which only QEMU's TCG lets a guest do" par "ktest mca consumed canary (x86)" x86_ktest_row "ktest mca consumed canary (x86)" "" \
         "mca_consumed_error_ends_its_task" "canary=mca-consumed-ignored"
     # The same boot's `mca_nested_check_spares_the_first`: the canary leaves the next check on the stack in use.
-    par "ktest mca nested canary (x86)" x86_ktest_row "ktest mca nested canary (x86)" "" \
+    X86_TCG="the test fills a machine check bank, which only QEMU's TCG lets a guest do" par "ktest mca nested canary (x86)" x86_ktest_row "ktest mca nested canary (x86)" "" \
         "mca_nested_check_spares_the_first" "canary=mca-stack-not-switched"
 } # gate rows
 
@@ -17,6 +17,7 @@ gate_rows_x86_corrected_error_row() {
     # QEMU's monitor puts a corrected memory error in a bank of CPU 0. TCG has no corrected-error interrupt, so
     # the sweep finds it. The canary kernel never sweeps: the same error is never told.
     x86_corrected_error_row() { # x86_corrected_error_row <label> <PASS|CANARY>
+        local -x X86_TCG="KVM raises the interrupt of a corrected error, so the sweep would not be what finds it"
         local def="$CI_LOG_DIR/x86-mca-$2.defconfig" log="$CI_LOG_DIR/x86-mca-$2.log" pid why="" poll=1000
         local kimg="$CI_LOG_DIR/kernel-x86-mca-$2" X86_MACHINE=q35 X86_LINGER=5 QEMU_MON_DIR=""
         local status=0x9c00000000000090 out="$AZOS_OUT/build/kernel-x86_64-mca-$2.elf"

@@ -1383,8 +1383,12 @@ pub fn msi_irq(token: u32) -> Option<bool> {
     Some(on_interrupt())
 }
 
-/// The device no longer answers for its vector: its identity goes back to the pool, so the next holder is not matched by this one.
-pub fn disarm() {
+/// `token` goes back to the pool: when it is the device's, the device no longer answers for it. The vector of a second device this driver
+/// refused is not its own.
+pub fn disarm(token: u32) {
+    if !MSI_ARMED.load(Ordering::Acquire) || MSI_TOKEN.load(Ordering::Relaxed) != token {
+        return;
+    }
     MSI_ARMED.store(false, Ordering::Release);
     IRQ_ARMED.store(false, Ordering::Release);
 }
@@ -1570,7 +1574,7 @@ where
         let (caps, n) = find_virtio_caps(cfg, info.bdf);
         let bar = common_cfg_bar(&caps, n).ok_or(InitError::Pci("no virtio capabilities"))?;
         let dev_base = bar_base.get(bar as usize).copied().filter(|&b| b != 0).ok_or(InitError::Pci("bar unmapped"))?;
-        let mut pdev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, bar, super::pci::bar_size(info, bar))
+        let mut pdev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, bar, info.bar_len(bar))
             .ok_or(InitError::Pci("capabilities in different BARs, or outside theirs"))?;
         if !pdev.device_cfg_holds(12) {
             pdev.give_up(cfg, info, &azos_time::Timebase);
@@ -2497,7 +2501,9 @@ mod tests {
         drop((held, held2));
         assert!(irq_count() >= 2);
         assert_eq!(irq(3), None, "no virtio-mmio line is wired");
-        disarm();
+        disarm(8);
+        assert!(msi_irq(7).is_some(), "another device's vector went back");
+        disarm(7);
         assert_eq!((msi_irq(7), IRQ_ARMED.load(Ordering::Acquire)), (None, false), "a device that gave its vector back answers for none");
     }
 

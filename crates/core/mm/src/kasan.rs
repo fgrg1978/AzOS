@@ -51,6 +51,7 @@ pub fn boot() -> Option<usize> {
     let n = shadow_bytes(len);
     let at = crate::pmm::first_free_run(n)?;
     crate::pmm::reserve_range(at, n);
+    crate::vmm::note_kernel_span(at, at + n);
     unsafe { init(crate::addr::phys_to_virt(pa), len, crate::addr::phys_to_virt(at)) };
     Some(n)
 }

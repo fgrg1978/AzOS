@@ -275,9 +275,11 @@ impl<R: Regs, M: Memory, C: Clock> Hc<R, M, C> {
     pub fn configure_endpoints(&mut self, slot: u8, specs: &[EpSpec]) -> Result<(), Error> {
         each_mut!(self, c => c.configure_endpoints(slot, specs))
     }
+    /// The controller let go of the endpoints' buffers unless it is dead afterwards ([`Hc::is_dead`]), also on `Err`.
     pub fn drop_endpoints(&mut self, slot: u8, dcis: u32) -> Result<(), Error> {
         each_mut!(self, c => c.drop_endpoints(slot, dcis))
     }
+    /// As [`Hc::drop_endpoints`], for every endpoint of the slot.
     pub fn disable_slot(&mut self, slot: u8) -> Result<(), Error> {
         each_mut!(self, c => c.disable_slot(slot))
     }

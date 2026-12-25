@@ -12,5 +12,7 @@ tools/bench/vsbench*	bench
 tools/bench/{base/**,bench_alarm.py}	bench
 Documentation/vsbench.md	bench
 tools/bench/xcore_linux/**	bench
+tools/build/lx_kbuild/**	bench
+third_party/linux	bench
 tools/gate/rows/bench.{sh,tsv,d/**}	bench
 tools/lint/areas/bench/**	bench

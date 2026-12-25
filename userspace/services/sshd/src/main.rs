@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One connection at a time. Logins are keys the signed topology lists. The host secret never reaches this program.
+//! One connection at a time. Logins are keys the signed topology lists, or the one the device's own user has. The host secret never reaches this program.
 
-#![no_std]
-#![no_main]
 #![forbid(unsafe_code)]
-#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
+#![cfg_attr(target_os = "azos", feature(cfg_overflow_checks, azos_ext))]
 
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
+
+#[cfg(target_os = "azos")]
+extern crate azos_random_hook as _;
 
 extern crate alloc;
 
@@ -19,8 +20,6 @@ mod disc;
 #[expect(dead_code, reason = "The SSH session uses the shared editor without the local terminal inspection helpers")]
 #[path = "../../termd/src/edit.rs"]
 mod edit;
-mod kex;
-mod packet;
 mod policy;
 #[expect(dead_code, reason = "The SSH session shares path resolution without the full shell applet interface")]
 #[path = "../../sh/src/path.rs"]
@@ -30,23 +29,16 @@ mod path;
 mod req;
 mod server;
 mod session;
-mod wire;
 
-use alloc::format;
-use alloc::vec::Vec;
 use auth::AuthKey;
 use core::sync::atomic::Ordering;
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
 use azos_libsys::spawn;
 use sys::call_error::FsError;
-use azos_ualloc::UserAlloc;
 use req::{Lend, ReqBuilder};
 use server::{Config, Decision, Env, Event, Rule, Server, Verdict};
-use session::{Read, Runner, Session};
-
-#[global_allocator]
-static ALLOC: UserAlloc = UserAlloc::new();
+use session::{Exit, Read, Runner, Session};
 
 /// Kernel port for this Domain's memory pressure. 0 means there is none.
 static PRESSURE_PORT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -75,7 +67,7 @@ fn watch_memory() {
         return;
     }
     PRESSURE_PORT.store(port.into_raw(), Ordering::Relaxed);
-    ALLOC.watch_pressure(memory_short);
+    std::os::azos::alloc::watch_pressure(memory_short);
 }
 
 /// Keystore name of the host key. Sixteen bytes is the field's limit.
@@ -83,24 +75,23 @@ const HOST_KEY_NAME: &[u8] = b"sshd.host";
 const _: () = assert!(HOST_KEY_NAME.len() <= 16);
 /// The only directory tree this row is allowed to touch.
 const OWN: &[u8] = b"/fat";
-const AUTH_LOG: &[u8] = b"/fat/SSHAUTH.LOG\0";
-/// Log from before the last rotation.
-const AUTH_LOG_OLD: &[u8] = b"/fat/SSHAUTH.OLD\0";
-/// Auth log is rotated once it reaches this many bytes.
+/// A log and what it held before the last rotation.
+const LOGIN_LOG: FatLog = FatLog { log: b"/fat/SSHLOGIN.LOG\0", old: b"/fat/SSHLOGIN.OLD\0" };
+const LOGINS_ARE: &[u8] = b"logins are in /fat/SSHLOGIN.LOG\n";
+const REFUSAL_LOG: FatLog = FatLog { log: b"/fat/SSHAUTH.LOG\0", old: b"/fat/SSHAUTH.OLD\0" };
+/// A log is rotated once it reaches this many bytes.
 const LOG_MAX: usize = 32 * 1024;
-/// Milliseconds to finish login. An idle client holds the only slot, and a real login is much faster than this.
-const LOGIN_GRACE_MS: u64 = 10_000;
-/// Window, in ms. Extra connections during a session are written once per window, so a flood cannot wear the flash or push login lines out of the log.
+/// First window, in ms. Refusals of one kind, and extra connections during a session, are written once per window, so a flood cannot wear the flash.
 const REFUSAL_WINDOW_MS: u64 = 10_000;
 /// Milliseconds a closing connection gets to send what it still has.
 const FLUSH_MS: u64 = 2_000;
-/// Milliseconds for the client to close the channel after its command ends.
-const CLOSE_WAIT_MS: u64 = 10_000;
 /// Loop sleep, in ms, while the connection is busy. `IDLE_MS` is the sleep after it has been quiet.
 const BUSY_MS: u64 = 1;
 const IDLE_MS: u64 = 5;
 /// Pause between accept attempts while nobody is connected.
 const LISTEN_MS: u64 = 20;
+/// How often the keys are looked at for one that came or went, in ms.
+const KEYS_MS: u64 = 1000;
 /// Poll period of the wait for the entropy seed.
 const SEED_POLL_MS: u64 = 100;
 
@@ -151,90 +142,84 @@ fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()>
 }
 
 struct Host {
-    entropy: azos_abi::cap::HandleWord,
     /// Kernel `keys` endpoint. `host_key` is this host key's handle on it.
     keys: azos_abi::cap::HandleWord,
     host_key: u32,
-    trail: policy::Trail,
-    refusals: policy::Refusals,
-    /// Refused key exchanges. Any peer can raise one before doing work, so the sealed log gets one count per window.
-    kex_refusals: policy::Refusals,
+    logs: policy::Logs<FatLog>,
+    records: policy::Records,
+    /// Connections closed because one was being served, counted per window.
+    extra: policy::Refusals,
     /// Unsigned probes for keys we do not list, counted per window.
     probes: policy::Refusals,
 }
 
-struct FatLog;
+struct FatLog {
+    log: &'static [u8],
+    old: &'static [u8],
+}
 
 impl policy::Volume for FatLog {
     fn append(&mut self, rec: &[u8]) -> bool {
-        write_file(AUTH_LOG, APPEND, rec).is_ok()
+        write_file(self.log, APPEND, rec).is_ok()
     }
 
     /// Copy the log to `.OLD` and start empty. `false` leaves the current log where it is.
     fn rotate(&mut self) -> bool {
-        // Heap, not the stack: ring 3 only has 16 KiB.
+        // Heap, not the stack, which has 64 KiB.
         let mut old = alloc::vec![0u8; LOG_MAX + 1024];
-        let n = match read_file(AUTH_LOG, &mut old) {
+        let n = match read_file(self.log, &mut old) {
             Ok(n) => n,
             Err(_) => return false,
         };
-        write_file(AUTH_LOG_OLD, REWRITE, &old[..n]).is_ok()
-            && write_file(AUTH_LOG, REWRITE, b"").is_ok()
+        write_file(self.old, REWRITE, &old[..n]).is_ok()
+            && write_file(self.log, REWRITE, b"").is_ok()
     }
 }
 
 impl Host {
-    fn fill(&self, out: &mut [u8]) {
-        if sys::dev::entropy_read(self.entropy, out).is_err() {
-            // Never go on with a key that is not random.
-            put("[sshd] the entropy pool stopped answering: exiting\n");
-            sys::exit(2);
-        }
-    }
-
-    fn log(&mut self, line: &[u8]) {
+    /// `verdict`: of the login that `line` is about, or of the refusal it is.
+    fn log(&mut self, verdict: Verdict, line: &[u8]) {
         let mut rec = line.to_vec();
         rec.push(b'\n');
         let _ = sys::console_write(sys::STDOUT, b"[sshd] ");
         let _ = sys::console_write(sys::STDOUT, &rec);
         // Ring 3 cannot write the kernel decision journal.
         // This file is the only copy. `Trail` will not cut it unless the old bytes were saved.
-        self.trail.record(&mut FatLog, &rec);
+        self.logs.record(verdict, &rec);
     }
 }
 
 impl Host {
     /// Count a refused connection. The window writes one record.
     fn connection_refused(&mut self, now: u64) {
-        if let Some(n) = self.refusals.refused(now) {
+        if let Some(n) = self.extra.refused(now) {
             self.refusals_record(n);
         }
     }
 
-    /// Write refusal, probe, and kex counts whose windows have elapsed.
+    /// Write the counts whose windows have elapsed.
     fn refusals_flush(&mut self, now: u64) {
-        if let Some(n) = self.refusals.flush_due(now) {
+        if let Some(n) = self.extra.flush_due(now) {
             self.refusals_record(n);
         }
         if let Some(n) = self.probes.flush_due(now) {
             self.probes_record(n);
         }
-        if let Some(n) = self.kex_refusals.flush_due(now) {
-            let d = Decision {
-                rule: server::Rule::Kex,
-                verdict: server::Verdict::Refuse,
-                subject: format!("{n} key exchange(s)").into_bytes(),
-                key: None,
-                why: "key exchange refused (counted)",
-                report: Some(server::Report { reason: 3, attempt: n, user: Vec::new(), proof: None }).filter(|_| azos_limits::SSHD_SEALED_REFUSALS),
-            };
-            let _ = self.report(&d);
-            self.log(&d.line());
+        while let Some(d) = self.records.due(now) {
+            self.write(&d);
         }
     }
 
+    /// A refusal that carries a report is also the kernel's record, in the sealed log. The kernel has that of a login since [`Env::admit`].
+    fn write(&mut self, d: &Decision) {
+        if d.verdict == Verdict::Refuse {
+            let _ = self.report(d);
+        }
+        self.log(d.verdict, &d.line());
+    }
+
     /// Pass `d` to the kernel when it carries a report. `false` only if the kernel refused.
-    fn report(&mut self, d: &Decision) -> bool {
+    fn report(&self, d: &Decision) -> bool {
         let Some(r) = &d.report else { return true };
         let kind = match d.rule {
             Rule::Login => sys::dev::keys::report_kind::KEY,
@@ -249,33 +234,31 @@ impl Host {
     }
 
     fn probes_record(&mut self, n: u32) {
-        self.decision(Decision {
-            rule: server::Rule::Login,
-            verdict: server::Verdict::Refuse,
-            subject: format!("{n} key query(ies)").into_bytes(),
+        self.write(&Decision {
+            rule: Rule::Login,
+            verdict: Verdict::Refuse,
+            subject: b"(key query)".to_vec(),
             key: None,
             why: "key is not authorized (unsigned queries, counted)",
+            count: n,
             report: None,
         });
     }
 
     fn refusals_record(&mut self, n: u32) {
-        self.decision(Decision {
-            rule: server::Rule::Session,
-            verdict: server::Verdict::Refuse,
-            subject: format!("{n} connection(s)").into_bytes(),
+        self.write(&Decision {
+            rule: Rule::Session,
+            verdict: Verdict::Refuse,
+            subject: b"(connection)".to_vec(),
             key: None,
             why: "one connection at a time",
+            count: n,
             report: None,
         });
     }
 }
 
 impl Env for Host {
-    fn random(&mut self, out: &mut [u8]) {
-        self.fill(out);
-    }
-
     fn probe_refused(&mut self, _user: &[u8], _key: [u8; 32]) {
         if let Some(n) = self.probes.refused(sys::vdso_uptime_ms()) {
             self.probes_record(n);
@@ -294,27 +277,14 @@ impl Env for Host {
         sys::dev::keys_sign(self.keys, self.host_key, msg).ok()
     }
 
-    fn decision(&mut self, mut d: Decision) {
-        // Anyone who can connect can refuse a key exchange, before any work. One record per window, here and in the kernel log. The rest are counted.
-        if d.rule == Rule::Kex && d.verdict == Verdict::Refuse {
-            match self.kex_refusals.refused(sys::vdso_uptime_ms()) {
-                None => return,
-                Some(n) => {
-                    if let Some(r) = &mut d.report {
-                        r.attempt = n;
-                    }
-                }
-            }
+    fn decision(&mut self, d: Decision) {
+        if let Some(d) = self.records.record(d, sys::vdso_uptime_ms()) {
+            self.write(&d);
         }
-        // A decision that carries a report is also the kernel's record, in the sealed log.
-        let _ = self.report(&d);
-        self.log(&d.line());
     }
 
-    fn admit(&mut self, d: Decision) -> bool {
-        let recorded = self.report(&d);
-        self.log(&d.line());
-        recorded
+    fn admit(&mut self, d: &Decision) -> bool {
+        self.report(d)
     }
 }
 
@@ -371,7 +341,8 @@ fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
 /// Logins view, mapped on first use. A task maps a region once, so later connections re-read this mapping.
 static LOGINS_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
 
-/// Keys from the signed topology, `inspect.logins` at `logins/<n>/{user, key}`. Read again on every connection.
+/// Keys from the signed topology, `inspect.logins` at `logins/<n>/{user, key}`, and the one the device's own user set at the
+/// console, `first/{user, key}`. Read again on every connection.
 fn load_keys() -> auth::Parsed {
     let mut out = auth::Parsed::default();
     let mut cell = LOGINS_VIEW.lock();
@@ -390,6 +361,14 @@ fn load_keys() -> auth::Parsed {
     let Some(tree) = cell.as_mut() else { return out };
     let _ = tree.with(Source::Public, |r| {
         out = auth::Parsed::default();
+        if let Some(first) = r.lookup("first")? {
+            if let (Some(u), Some(k)) = (str_in(r, first, "user")?, str_in(r, first, "key")?) {
+                // An empty name says that nobody has one.
+                if !u.as_bytes().is_empty() {
+                    out.add(u.as_bytes(), k.as_bytes());
+                }
+            }
+        }
         let Some(dir) = r.lookup("logins")? else { return Ok(()) };
         r.children(dir, &mut |info, _| match (str_in(r, info.id, "user"), str_in(r, info.id, "key")) {
             (Ok(Some(u)), Ok(Some(k))) => out.add(u.as_bytes(), k.as_bytes()),
@@ -412,12 +391,15 @@ struct Spawner {
     /// The command's own pipe ends, held open here until it is over.
     /// Dropped at spawn, the pipe has no peer until the command runs: a write is refused and a read looks like EOF.
     held: [Option<sys::pipe::PipeEnd>; 2],
-    status: Option<i32>,
+    stdin_capacity: usize,
+    /// What the last command says it left in its stdin.
+    unread: usize,
+    status: Option<Exit>,
 }
 
 impl Spawner {
     const fn new(keys: azos_abi::cap::HandleWord) -> Self {
-        Self { keys, tid: 0, domain: 0, stdin: None, stdout: None, held: [None; 2], status: None }
+        Self { keys, tid: 0, domain: 0, stdin: None, stdout: None, held: [None; 2], stdin_capacity: 0, unread: 0, status: None }
     }
 
     /// Drop the ends the command is finished with. Keep its output end: bytes it wrote before exit are still unread.
@@ -532,6 +514,8 @@ impl Runner for Spawner {
         self.stdin = Some(stdin[1]);
         self.stdout = Some(stdout[0]);
         self.held = [Some(stdin[0]), Some(stdout[1])];
+        self.stdin_capacity = sys::pipe::capacity(stdin[1]);
+        self.unread = 0;
         self.status = None;
         Ok(())
     }
@@ -562,14 +546,14 @@ impl Runner for Spawner {
         }
     }
 
-    fn exit_status(&mut self) -> Option<i32> {
+    fn exit_status(&mut self) -> Option<Exit> {
         if self.status.is_none() && self.tid != 0 {
             match sys::CapRef::<sys::targets::Domain>::from_raw(self.domain).map(|d| sys::domain::wait(d, 0)) {
                 // `exit-status` wants an exit code. A stop, a fault, or a breach is not one, so it reads as 255.
-                Some(Ok(azos_abi::exit_note::ExitNote::Exited(c))) => self.status = Some(i32::from(c)),
-                Some(Ok(_)) => self.status = Some(255),
+                Some(Ok(azos_abi::exit_note::ExitNote::Exited(c))) => self.status = Some(Exit::Code(i32::from(c))),
+                Some(Ok(_)) => self.status = Some(Exit::Broken(255)),
                 // Reaped somewhere else, or no handle left to wait on. Gone.
-                Some(Err(sys::call_error::WaitError::NotHeld)) | None => self.status = Some(127),
+                Some(Err(sys::call_error::WaitError::NotHeld)) | None => self.status = Some(Exit::Broken(127)),
                 Some(Err(_)) => {}
             }
             if self.status.is_some() && self.domain != 0 {
@@ -578,9 +562,20 @@ impl Runner for Spawner {
             }
         }
         if self.status.is_some() {
+            if let Some(t) = self.held[0] {
+                self.unread = sys::pipe::claimed(t);
+            }
             self.release_input();
         }
         self.status
+    }
+
+    fn stdin_capacity(&self) -> usize {
+        self.stdin_capacity
+    }
+
+    fn unread(&mut self) -> usize {
+        self.unread
     }
 
     fn stop(&mut self, force: bool) {
@@ -597,8 +592,8 @@ impl Drop for Spawner {
     }
 }
 
-fn listen(port: u16) -> Option<azos_abi::cap::HandleWord> {
-    sys::net::listen(&sys::SockAddr::v4([0, 0, 0, 0], port), 0).ok().map(sys::Cap::into_raw)
+fn listen(port: u16) -> Option<sys::Cap<sys::targets::NetListener>> {
+    sys::net::listen(&sys::SockAddr::v4([0, 0, 0, 0], port), 0).ok()
 }
 
 fn flush(sock: azos_abi::cap::HandleWord, srv: &mut Server) -> bool {
@@ -615,40 +610,53 @@ fn flush(sock: azos_abi::cap::HandleWord, srv: &mut Server) -> bool {
 }
 
 fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::cap::HandleWord, cfg: &Config) {
-    host.trail.begin_connection();
+    host.logs.begin_connection();
     let mut srv = alloc::boxed::Box::new(Server::new(cfg, host));
     let mut sess: Option<alloc::boxed::Box<Session<Spawner>>> = None;
+    let mut mine: Option<AuthKey> = None;
     let started = sys::vdso_uptime_ms();
+    let mut looked = started;
+    let mut clock = policy::Clock::new(started);
     let mut closing_since: Option<u64> = None;
     let mut finishing = false;
-    let mut finished_at: Option<u64> = None;
     let mut buf = alloc::vec![0u8; 2048];
     let mut idle = 0u32;
     loop {
         let now = sys::vdso_uptime_ms();
         let mut moved = false;
 
-        if closing_since.is_none() && srv.wants_input() {
-            match sys::net::recv(sock, &mut buf) {
-                Ok(0) => {}
-                Ok(n) => {
-                    srv.feed(host, &buf[..n]);
-                    moved = true;
-                }
-                Err(_) => {
-                    if let Some(s) = &mut sess {
-                        s.on_close();
+        if closing_since.is_none() {
+            let mut got = 0;
+            if srv.wants_input() {
+                match sys::net::recv(sock, &mut buf) {
+                    Ok(n) => got = n,
+                    Err(_) => {
+                        if let Some(s) = &mut sess {
+                            s.on_close();
+                        }
+                        break;
                     }
-                    break;
                 }
+            }
+            if got != 0 || srv.has_input() {
+                srv.feed(host, &buf[..got]);
+                moved = true;
             }
         }
 
-        while let Some(ev) = srv.pop_event() {
+        loop {
+            if srv.has_data() && sess.as_ref().is_some_and(|s| !s.takes_data()) {
+                break;
+            }
+            let Some(ev) = srv.pop_event() else { break };
             moved = true;
             match ev {
                 // The server already wrote the login decision.
-                Event::Authenticated { user, .. } => sess = Some(alloc::boxed::Box::new(Session::new(Spawner::new(host.keys), user))),
+                Event::Authenticated { user, key } => {
+                    clock.reach(policy::Stage::Idle, now);
+                    mine = Some(AuthKey { user: user.clone(), key });
+                    sess = Some(alloc::boxed::Box::new(Session::new(Spawner::new(host.keys), user)));
+                }
                 Event::Pty { cols, rows, .. } => {
                     if let Some(s) = &mut sess {
                         s.on_pty(cols, rows);
@@ -660,11 +668,13 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
                     }
                 }
                 Event::Shell => {
+                    clock.reach(policy::Stage::Session, now);
                     if let Some(s) = &mut sess {
                         s.on_shell();
                     }
                 }
                 Event::Exec(cmd) => {
+                    clock.reach(policy::Stage::Session, now);
                     if let Some(s) = &mut sess {
                         s.on_exec(&cmd, now);
                     }
@@ -683,6 +693,7 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
                     if let Some(s) = &mut sess {
                         s.on_close();
                     }
+                    clock.reach(policy::Stage::Over, now);
                     finishing = true;
                 }
             }
@@ -704,7 +715,7 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
                 if !finishing {
                     srv.finish(status);
                     finishing = true;
-                    finished_at = Some(now);
+                    clock.reach(policy::Stage::Over, now);
                     moved = true;
                 }
             }
@@ -714,13 +725,31 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
             moved = true;
         }
 
-        if !srv.is_authenticated() && !srv.is_closed() && now.saturating_sub(started) > LOGIN_GRACE_MS {
-            host.log(b"login refuse why=no login within the grace time");
-            srv.disconnect(wire::DISCONNECT_BY_APPLICATION, "login grace time exceeded");
+        if let Some(stage) = clock.overdue(now).filter(|_| !srv.is_closed()) {
+            let why = match stage {
+                policy::Stage::Login => {
+                    host.decision(Decision {
+                        rule: Rule::Login,
+                        verdict: Verdict::Refuse,
+                        subject: Vec::new(),
+                        key: None,
+                        why: "no login within the grace time",
+                        count: 1,
+                        report: None,
+                    });
+                    "login grace time exceeded"
+                }
+                policy::Stage::Idle => "no session asked for",
+                policy::Stage::Session | policy::Stage::Over => "session over",
+            };
+            srv.disconnect(server::DISCONNECT_BY_APPLICATION, why);
         }
-        // The command is over and the client was told. It should close the channel. One that does not is dropped.
-        if finished_at.is_some_and(|t| now.saturating_sub(t) > CLOSE_WAIT_MS) && !srv.is_closed() {
-            srv.disconnect(wire::DISCONNECT_BY_APPLICATION, "session over");
+        if now.saturating_sub(looked) >= KEYS_MS {
+            looked = now;
+            if mine.as_ref().is_some_and(|k| !load_keys().keys.contains(k)) && !srv.is_closed() {
+                host.log(Verdict::Admit, b"session end why=the key was removed");
+                srv.disconnect(server::DISCONNECT_BY_APPLICATION, "the key was removed");
+            }
         }
         if srv.is_closed() {
             if closing_since.is_none() {
@@ -761,29 +790,14 @@ fn lossy(b: &[u8]) -> alloc::string::String {
 }
 
 /// Print where, then exit 70. The supervisor restarts that status. A daemon that dies without a line cannot be diagnosed.
-#[panic_handler]
-fn panic(info: &core::panic::PanicInfo) -> ! {
-    use core::fmt::Write;
-    struct Line {
-        b: [u8; 256],
-        n: usize,
-    }
-    impl Write for Line {
-        fn write_str(&mut self, s: &str) -> core::fmt::Result {
-            let k = s.len().min(self.b.len() - self.n);
-            self.b[self.n..self.n + k].copy_from_slice(&s.as_bytes()[..k]);
-            self.n += k;
-            Ok(())
+fn name_panics() {
+    std::panic::set_hook(Box::new(|info| {
+        match info.location() {
+            Some(at) => put(&format!("[sshd] panic at {}:{}\n", at.file(), at.line())),
+            None => put("[sshd] panic\n"),
         }
-    }
-    let mut l = Line { b: [0; 256], n: 0 };
-    let _ = write!(l, "[sshd] panic");
-    if let Some(loc) = info.location() {
-        let _ = write!(l, " at {}:{}", loc.file(), loc.line());
-    }
-    let _ = write!(l, "\n");
-    let _ = sys::console_write(sys::STDOUT, &l.b[..l.n]);
-    sys::exit(70)
+        sys::exit(70)
+    }));
 }
 
 /// A host key is made from the pool, so nothing is made before the pool has its seed. The port stays closed meanwhile.
@@ -801,14 +815,14 @@ fn wait_for_seed() {
     }
 }
 
-#[sys::main]
 fn main() -> ! {
+    name_panics();
     put("[sshd] AzOS SSH server\n");
     watch_memory();
-    let Some(ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else {
+    if sys::dev::lookup(sys::dev::key::ENTROPY, 0).is_none() {
         put("[sshd] no entropy endpoint in the row: no host key, refusing to run\n");
         sys::exit(2);
-    };
+    }
     let Some(keys_ep) = sys::dev::lookup(sys::dev::key::KEYS, 0) else {
         put("[sshd] no keys endpoint in the row: no host key, refusing to run\n");
         sys::exit(2);
@@ -819,16 +833,15 @@ fn main() -> ! {
         sys::exit(2);
     };
     let mut host = Host {
-        entropy: ep,
         keys: keys_ep,
         host_key,
-        trail: policy::Trail::new(LOG_MAX, azos_limits::SSHD_LOG_RETRY),
-        refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
-        kex_refusals: policy::Refusals::new(REFUSAL_WINDOW_MS),
+        logs: policy::Logs::new(LOG_MAX, azos_limits::SSHD_LOG_RETRY, LOGIN_LOG, REFUSAL_LOG, LOGINS_ARE),
+        records: policy::Records::new(REFUSAL_WINDOW_MS),
+        extra: policy::Refusals::new(REFUSAL_WINDOW_MS),
         probes: policy::Refusals::new(azos_limits::SSHD_PROBE_WINDOW_MS as u64),
     };
-    // Size of the log as it stands. It is cut once it grows past the limit.
-    host.trail.set_len(file_len(AUTH_LOG, LOG_MAX));
+    // Size of each log as it stands. It is cut once it grows past the limit.
+    host.logs.set_len(file_len(LOGIN_LOG.log, LOG_MAX), file_len(REFUSAL_LOG.log, LOG_MAX));
     let keys = load_keys();
     if keys.skipped != 0 {
         put(&format!("[sshd] {} login(s) of the view skipped (not a user and a 32-byte key)\n", keys.skipped));
@@ -839,28 +852,48 @@ fn main() -> ! {
     cfg.seal_refusals = azos_limits::SSHD_SEALED_REFUSALS;
     put(&format!(
         "[sshd] host key {}\n",
-        lossy(&kex::fingerprint(&cfg.host_public))
+        lossy(&auth::fingerprint(&cfg.host_public))
     ));
-    if !policy::may_listen(cfg.authorized.len()) {
-        put("[sshd] no [login.NAME] row in the signed topology: the port stays closed\n");
-        sys::exit(0);
-    }
     let port = azos_limits::SSHD_PORT as u16;
-    let Some(listener) = listen(port) else {
-        // No stack, or the port is taken. Nothing to serve. Exit 0: the supervisor restarts a failure, not this.
-        put(&format!("[sshd] cannot listen on port {port}: exiting\n"));
-        sys::exit(0);
-    };
-    put(&format!("[sshd] listening on port {port}, {} authorized key(s)\n", cfg.authorized.len()));
     loop {
-        let Ok(c) = sys::net::accept(listener) else {
+        if policy::may_listen(cfg.authorized.len()) {
+            let Some(listener) = listen(port) else {
+                // No stack, or the port is taken. Nothing to serve. Exit 0: the supervisor restarts a failure, not this.
+                put(&format!("[sshd] cannot listen on port {port}: exiting\n"));
+                sys::exit(0);
+            };
+            put(&format!("[sshd] listening on port {port}, {} authorized key(s)\n", cfg.authorized.len()));
+            while_listed(&mut host, listener.raw(), &mut cfg);
+        }
+        if !azos_limits::CONSOLE_FIRST_USER {
+            put("[sshd] no [login.NAME] row in the signed topology: the port stays closed\n");
+            sys::exit(0);
+        }
+        put("[sshd] no key is enrolled: the port stays closed until the console sets one\n");
+        while !policy::may_listen(cfg.authorized.len()) {
+            sys::sleep(KEYS_MS);
             host.refusals_flush(sys::vdso_uptime_ms());
-            sys::sleep(LISTEN_MS);
+            cfg.authorized = load_keys().keys;
+        }
+    }
+}
+
+/// Serve one connection after another until nobody has a key.
+fn while_listed(host: &mut Host, listener: azos_abi::cap::HandleWord, cfg: &mut Config) {
+    let mut looked = sys::vdso_uptime_ms();
+    while policy::may_listen(cfg.authorized.len()) {
+        if let Ok(c) = sys::net::accept(listener) {
+            // Read the keys again. A change applies on the next connection.
+            cfg.authorized = load_keys().keys;
+            serve(host, listener, c.raw(), cfg);
             continue;
-        };
-        // Read the keys again. A topology change applies on the next connection.
-        let keys: Vec<AuthKey> = load_keys().keys;
-        cfg.authorized = keys;
-        serve(&mut host, listener, c.raw(), &cfg);
+        }
+        let now = sys::vdso_uptime_ms();
+        host.refusals_flush(now);
+        if now.saturating_sub(looked) >= KEYS_MS {
+            looked = now;
+            cfg.authorized = load_keys().keys;
+        }
+        sys::sleep(LISTEN_MS);
     }
 }

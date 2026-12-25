@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A native static PIE moved from its linked address at spawn (`elf_bounds::{aslr_steps, pick_delta, load_bias,
+//! A native static PIE moved from its linked address at spawn (`elf_bounds::{aslr_steps, pick_delta, load_slide,
 //! apply_relocs}`, `aslr::place`), for the machine types of the three ISAs: the walk lands every segment and the
 //! entry at the displacement, the kernel relocates writable words only (`Elf64_Rela` and `DT_RELR`), text is the same
 //! bytes at every displacement, and a boot without a seed moves nothing and says so.
 
 use super::aslr::{area_places, area_slide, place, place_stack, Placement, StackPlace, BLOCK, STACK_TRIES};
 use super::elf_bounds::{
-    apply_relocs, aslr_steps, check_relocs, load_bias, parse_header, pick_delta, read_loaded, relative_type, ImageParams, RelocReject,
-    SegReject, SegWalk, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, PT_DYNAMIC, PT_LOAD, PT_NOTE,
+    apply_relocs, aslr_steps, check_relocs, load_slide, parse_header, pick_delta, read_loaded, relative_type, ElfHeader, ImageParams, Places, RelocReject,
+    SegReject, SegWalk, Slide, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, PT_DYNAMIC, PT_LOAD, PT_NOTE,
 };
 use super::elf_walk::{image, params};
 use azos_abi::version::Version;
@@ -18,7 +18,6 @@ const R: u32 = 4;
 const RX: u32 = 5;
 const RW: u32 = 6;
 const ABI_TYPE: u32 = 0x4157;
-const SYSIMAGE_TYPE: u32 = 0x4158;
 const DT_RELA: u64 = 7;
 const DT_RELASZ: u64 = 8;
 const DT_RELAENT: u64 = 9;
@@ -36,14 +35,14 @@ const LOW_MAX: usize = 0x0200_0000;
 const PAGE: usize = 4096;
 
 /// What a native image holds: `relas` as `(r_offset, addend)`, the raw `relr` words, the dynamic `tags` after the
-/// table pointers, a system-image note when `sysimage`. The words at `WORD_VA + 8 * k`, k below 128, hold `0x20_1000 + k`.
-fn native(m: u16, relas: &[(u64, u64)], relr: &[u64], tags: &[(u64, u64)], sysimage: bool) -> Vec<u8> {
+/// table pointers. The words at `WORD_VA + 8 * k`, k below 128, hold `0x20_1000 + k`.
+fn native(m: u16, relas: &[(u64, u64)], relr: &[u64], tags: &[(u64, u64)]) -> Vec<u8> {
     let phs = [
         (PT_LOAD, R, 0x1000, TABLE_VA, 0x400, 0x400),
         (PT_LOAD, RX, 0x2000, TEXT_VA, 0x100, 0x100),
         (PT_LOAD, RW, 0x3000, DATA_VA, 0x800, 0x800),
         (PT_DYNAMIC, RW, 0x3000, DATA_VA, 0x100, 0x100),
-        (PT_NOTE, R, 0x3a00, 0, if sysimage { 44 } else { 24 }, if sysimage { 44 } else { 24 }),
+        (PT_NOTE, R, 0x3a00, 0, 24, 24),
     ];
     let mut img = image(m, TEXT_VA, &phs, 0x4000);
     for i in 0..phs.len() {
@@ -83,17 +82,15 @@ fn native(m: u16, relas: &[(u64, u64)], relr: &[u64], tags: &[(u64, u64)], sysim
     img[at + 8..at + 12].copy_from_slice(&ABI_TYPE.to_le_bytes());
     img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
     img[at + 20..at + 24].copy_from_slice(&Version::new(1, 3).to_word().to_le_bytes());
-    if sysimage {
-        let at = 0x3a18;
-        img[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
-        img[at + 8..at + 12].copy_from_slice(&SYSIMAGE_TYPE.to_le_bytes());
-        img[at + 12..at + 17].copy_from_slice(b"AZOS\0");
-    }
     img
 }
 
 fn at(m: u16, delta: usize) -> ImageParams {
     ImageParams { aslr_delta: delta, ..params(m, true) }
+}
+
+fn own_slide(img: &[u8], hdr: ElfHeader, p: &ImageParams) -> Result<usize, SegReject> {
+    load_slide(img, hdr, p).map(|s| s.own)
 }
 
 /// The image as the loader maps it at its linked address: every `PT_LOAD`'s file bytes, from `TABLE_VA`.
@@ -114,7 +111,7 @@ fn moved(img: &[u8], m: u16, delta: usize) -> Result<(Vec<u8>, usize), RelocReje
         img,
         hdr,
         m,
-        delta,
+        Slide::whole(delta),
         &mut |va, out| read_loaded(img, hdr, va, out),
         &mut |to, word| {
             let Some(i) = to.checked_sub(delta + TABLE_VA as usize).filter(|i| i + 8 <= mem.len()) else { return false };
@@ -132,35 +129,35 @@ fn word(mem: &[u8], va: u64) -> u64 {
 
 /// **The walk lands every segment and the entry at the displacement**, as it does a foreign image at its base.
 ///
-/// **Mutation.** `load_bias` ignores `aslr_delta` for a native image: the segments stay at the linked address and the
+/// **Mutation.** `load_slide` ignores `aslr_delta` for a native image: the segments stay at the linked address and the
 /// first assertion fails.
 #[test]
 fn native_image_walks_at_delta() {
     let delta = 0x7000;
     for m in MACHINES {
-        let img = native(m, &[], &[], &[], false);
+        let img = native(m, &[], &[], &[]);
         let hdr = parse_header(&img, m).unwrap();
         let mut w = SegWalk::new(&img, img.len(), hdr, at(m, delta));
         let segs: Vec<_> = (&mut w).map(|s| s.expect("accepted").vaddr).collect();
         assert_eq!(segs, [TABLE_VA as usize + delta, TEXT_VA as usize + delta, DATA_VA as usize + delta]);
         let end = w.finish();
-        assert_eq!((end.bias, end.entry, end.entry_ok, end.native), (delta, TEXT_VA + delta as u64, true, true));
-        assert_eq!(load_bias(&img, hdr, &at(m, 0)), Ok(0));
+        assert_eq!((end.slide.own, end.entry, end.entry_ok, end.native), (delta, TEXT_VA + delta as u64, true, true));
+        assert_eq!(own_slide(&img, hdr, &at(m, 0)), Ok(0));
     }
 }
 
 /// **A displacement the image has no room for, or not on the page, is refused before the first segment is mapped.**
 ///
-/// **Mutation.** `native_bias` skips the end-of-area check: the first case is accepted.
+/// **Mutation.** `native_slide` skips the end-of-area check: the first case is accepted.
 #[test]
 fn bad_delta_refused() {
     for m in MACHINES {
-        let img = native(m, &[], &[], &[], false);
+        let img = native(m, &[], &[], &[]);
         let hdr = parse_header(&img, m).unwrap();
         let room = LOW_MAX - LINK_END;
-        assert_eq!(load_bias(&img, hdr, &at(m, room)), Ok(room));
-        assert_eq!(load_bias(&img, hdr, &at(m, room + PAGE)), Err(SegReject::Span));
-        assert_eq!(load_bias(&img, hdr, &at(m, 0x800)), Err(SegReject::Span));
+        assert_eq!(own_slide(&img, hdr, &at(m, room)), Ok(room));
+        assert_eq!(own_slide(&img, hdr, &at(m, room + PAGE)), Err(SegReject::Span));
+        assert_eq!(own_slide(&img, hdr, &at(m, 0x800)), Err(SegReject::Span));
         let mut walk = SegWalk::new(&img, img.len(), hdr, at(m, room + PAGE));
         assert_eq!(walk.next(), Some(Err(super::elf_bounds::WalkReject::Segment(SegReject::Span))));
     }
@@ -170,26 +167,11 @@ fn bad_delta_refused() {
 #[test]
 fn fixed_image_stays() {
     for m in MACHINES {
-        let mut img = native(m, &[], &[], &[], false);
+        let mut img = native(m, &[], &[], &[]);
         img[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
         let hdr = parse_header(&img, m).unwrap();
-        assert_eq!(load_bias(&img, hdr, &at(m, 0x7000)), Ok(0));
+        assert_eq!(own_slide(&img, hdr, &at(m, 0x7000)), Ok(0));
         assert_eq!(aslr_steps(&img, hdr, &params(m, true), PAGE), None);
-    }
-}
-
-/// **An image that names a system image stays where it was linked**: its window is fixed.
-///
-/// **Mutation.** Drop the `sysimage` test from `native_bias` and `aslr_steps`: both lines fail.
-#[test]
-fn sysimage_client_stays() {
-    for m in MACHINES {
-        let img = native(m, &[], &[], &[], true);
-        let hdr = parse_header(&img, m).unwrap();
-        assert_eq!(aslr_steps(&img, hdr, &params(m, true), PAGE), None);
-        assert_eq!(load_bias(&img, hdr, &at(m, 0x7000)), Ok(0));
-        let plain = native(m, &[], &[], &[], false);
-        assert!(aslr_steps(&plain, parse_header(&plain, m).unwrap(), &params(m, true), PAGE).is_some());
     }
 }
 
@@ -199,14 +181,14 @@ fn sysimage_client_stays() {
 #[test]
 fn places_follow_the_room() {
     let m = EM_RISCV;
-    let img = native(m, &[], &[], &[], false);
+    let img = native(m, &[], &[], &[]);
     let hdr = parse_header(&img, m).unwrap();
     let room = LOW_MAX - LINK_END;
-    assert_eq!(aslr_steps(&img, hdr, &params(m, true), PAGE), Some((PAGE, room / PAGE + 1)));
-    assert_eq!(aslr_steps(&img, hdr, &params(m, true), 1), Some((PAGE, room / PAGE + 1)), "never finer than a page");
-    assert_eq!(aslr_steps(&img, hdr, &params(m, true), 0x20_0000), Some((0x20_0000, room / 0x20_0000 + 1)));
+    assert_eq!(aslr_steps(&img, hdr, &params(m, true), PAGE), Some(Places::every(PAGE, room / PAGE + 1)));
+    assert_eq!(aslr_steps(&img, hdr, &params(m, true), 1), Some(Places::every(PAGE, room / PAGE + 1)), "never finer than a page");
+    assert_eq!(aslr_steps(&img, hdr, &params(m, true), 0x20_0000), Some(Places::every(0x20_0000, room / 0x20_0000 + 1)));
     let big = ImageParams { limits: super::elf_bounds::SegLimits { page_size: 0x1_0000, ..params(m, true).limits }, ..params(m, true) };
-    assert_eq!(aslr_steps(&img, hdr, &big, PAGE), Some((0x1_0000, (LOW_MAX - 0x21_0000) / 0x1_0000 + 1)));
+    assert_eq!(aslr_steps(&img, hdr, &big, PAGE), Some(Places::every(0x1_0000, (LOW_MAX - 0x21_0000) / 0x1_0000 + 1)));
     let tight = ImageParams { limits: super::elf_bounds::SegLimits { low_max: LINK_END, ..params(m, true).limits }, ..params(m, true) };
     assert_eq!(aslr_steps(&img, hdr, &tight, PAGE), None, "no room for a second place");
 }
@@ -234,9 +216,9 @@ fn draw_stays_in_places() {
 #[test]
 fn unseeded_boot_stays_unmoved() {
     assert_eq!(place(None, 4, Some(9)), Placement::Stays);
-    assert_eq!(place(Some((PAGE, 100)), 5, None), Placement::Unseeded { spawn: 5 });
-    assert_eq!(place(Some((PAGE, 100)), 6, Some(u64::MAX)), Placement::Moved { delta: 99 * PAGE, count: 100, spawn: 6 });
-    assert_eq!(place(Some((PAGE, 100)), 7, Some(0)), Placement::Moved { delta: 0, count: 100, spawn: 7 });
+    assert_eq!(place(Some(Places::every(PAGE, 100)), 5, None), Placement::Unseeded { spawn: 5 });
+    assert_eq!(place(Some(Places::every(PAGE, 100)), 6, Some(u64::MAX)), Placement::Moved { delta: 99 * PAGE, count: 100, spawn: 6 });
+    assert_eq!(place(Some(Places::every(PAGE, 100)), 7, Some(0)), Placement::Moved { delta: 0, count: 100, spawn: 7 });
 }
 
 /// **A moved stack or mmap area stays in its span and leaves `room` below its top in one table block**, for each page
@@ -289,7 +271,7 @@ fn stack_draw_avoids_windows() {
 fn rela_words_follow_the_delta() {
     let delta = 0x3000;
     for m in MACHINES {
-        let img = native(m, &[(WORD_VA, 0x20_1010), (WORD_VA + 8, 0x20_1020)], &[], &[], false);
+        let img = native(m, &[(WORD_VA, 0x20_1010), (WORD_VA + 8, 0x20_1020)], &[], &[]);
         let (mem, n) = moved(&img, m, delta).unwrap();
         assert_eq!(n, 2);
         assert_eq!(word(&mem, WORD_VA), 0x20_1010 + delta as u64);
@@ -309,7 +291,7 @@ fn relr_words_follow_the_delta() {
     for m in MACHINES {
         // The word at WORD_VA + 0x40, then bits 1 and 3 of a bitmap: the words after it, +0 and +16.
         let relr = [WORD_VA + 0x40, 1 | 1 << 1 | 1 << 3];
-        let img = native(m, &[], &relr, &[], false);
+        let img = native(m, &[], &relr, &[]);
         let hdr = parse_header(&img, m).unwrap();
         assert_eq!(check_relocs(&img, hdr, m, true, &mut |va, out| read_loaded(&img, hdr, va, out)), Ok(3));
         let (mem, n) = moved(&img, m, delta).unwrap();
@@ -330,7 +312,7 @@ fn relr_bitmaps_chain() {
     // Word 0, then a bitmap holding bit 63 (62 words after the one that follows word 0: word 63), then bit 1 of the
     // next bitmap: 63 words after the first bitmap's start, word 64.
     let relr = [WORD_VA, 1 | 1 << 63, 1 | 1 << 1];
-    let img = native(m, &[], &relr, &[], false);
+    let img = native(m, &[], &relr, &[]);
     let (mem, n) = moved(&img, m, delta as usize).unwrap();
     assert_eq!(n, 3);
     for k in [0u64, 63, 64] {
@@ -351,12 +333,12 @@ fn bad_relr_refused() {
             let hdr = parse_header(img, m).unwrap();
             check_relocs(img, hdr, m, true, &mut |va, out| read_loaded(img, hdr, va, out))
         };
-        assert_eq!(read(&native(m, &[], &[TEXT_VA + 8], &[], false)), Err(RelocReject::Target(TEXT_VA + 8)));
-        assert_eq!(read(&native(m, &[], &[0x30_0000], &[], false)), Err(RelocReject::Target(0x30_0000)));
-        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELRENT, 16)], false)), Err(RelocReject::Table));
-        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELRSZ, 12)], false)), Err(RelocReject::Table));
-        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELR, 0x40_0000)], false)), Err(RelocReject::Table));
-        assert_eq!(read(&native(m, &[], &[WORD_VA], &[], false)), Ok(1));
+        assert_eq!(read(&native(m, &[], &[TEXT_VA + 8], &[])), Err(RelocReject::Target(TEXT_VA + 8)));
+        assert_eq!(read(&native(m, &[], &[0x30_0000], &[])), Err(RelocReject::Target(0x30_0000)));
+        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELRENT, 16)])), Err(RelocReject::Table));
+        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELRSZ, 12)])), Err(RelocReject::Table));
+        assert_eq!(read(&native(m, &[], &[WORD_VA], &[(DT_RELR, 0x40_0000)])), Err(RelocReject::Table));
+        assert_eq!(read(&native(m, &[], &[WORD_VA], &[])), Ok(1));
     }
 }
 
@@ -364,9 +346,9 @@ fn bad_relr_refused() {
 #[test]
 fn failed_write_refuses() {
     let m = EM_X86_64;
-    let img = native(m, &[(WORD_VA, 0x20_1010)], &[], &[], false);
+    let img = native(m, &[(WORD_VA, 0x20_1010)], &[], &[]);
     let hdr = parse_header(&img, m).unwrap();
-    let r = apply_relocs(&img, hdr, m, 0x1000, &mut |va, out| read_loaded(&img, hdr, va, out), &mut |_, _| false);
+    let r = apply_relocs(&img, hdr, m, Slide::whole(0x1000), &mut |va, out| read_loaded(&img, hdr, va, out), &mut |_, _| false);
     assert_eq!(r, Err(RelocReject::Target(WORD_VA)));
 }
 
@@ -378,7 +360,7 @@ fn failed_write_refuses() {
 #[test]
 fn text_is_shared_across_biases() {
     for m in MACHINES {
-        let img = native(m, &[(WORD_VA, 0x20_1010)], &[WORD_VA + 0x40, 1 | 1 << 1], &[], false);
+        let img = native(m, &[(WORD_VA, 0x20_1010)], &[WORD_VA + 0x40, 1 | 1 << 1], &[]);
         let text = |mem: &[u8]| {
             let i = (TEXT_VA - TABLE_VA) as usize;
             mem[i..i + 0x100].to_vec()
@@ -389,9 +371,9 @@ fn text_is_shared_across_biases() {
             assert_eq!(text(&mem), base, "delta {delta:#x}");
             assert_eq!(mem[..0x400], loaded(&img)[..0x400], "the tables are read only");
         }
-        let into_text = native(m, &[(TEXT_VA + 8, 0)], &[], &[], false);
+        let into_text = native(m, &[(TEXT_VA + 8, 0)], &[], &[]);
         let hdr = parse_header(&into_text, m).unwrap();
-        let r = apply_relocs(&into_text, hdr, m, 0x1000, &mut |va, out| read_loaded(&into_text, hdr, va, out), &mut |_, _| true);
+        let r = apply_relocs(&into_text, hdr, m, Slide::whole(0x1000), &mut |va, out| read_loaded(&into_text, hdr, va, out), &mut |_, _| true);
         assert_eq!(r, Err(RelocReject::Target(TEXT_VA + 8)));
     }
 }

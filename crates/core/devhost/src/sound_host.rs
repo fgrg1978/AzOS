@@ -307,7 +307,7 @@ impl Server {
         let ready_end = QueueEnd::resolve::<SLOT_WORDS>(&who, raw[0], CapPerms::READ)?;
         let done_end = QueueEnd::resolve::<SLOT_WORDS>(&who, raw[1], CapPerms::WRITE)?;
         // Each queue holds the periods and the end marker, and they are two regions.
-        if ready_end.region == done_end.region || ready_end.slots < geo.queue_slots || done_end.slots < geo.queue_slots {
+        if ready_end.region == done_end.region || ready_end.slots.get() < geo.queue_slots || done_end.slots.get() < geo.queue_slots {
             return Err(outcome::BAD_ARGUMENT);
         }
         let need = if d == REC { CapPerms::WRITE } else { CapPerms::READ };

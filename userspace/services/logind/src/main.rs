@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `LOGIND.ELF` serves `Login` on `endpoint.login`. `keys` is limited to the `login` op: verify a credential, make or use no key. The terminal server is the only caller.
+//! `LOGIND.ELF` serves `Login` on `endpoint.login`. `keys` is limited to the login ops: verify a credential, and with it create the first user, set that user's SSH key or answer for a USB device; make or use no key. The terminal server is the only caller.
 //! On a verified credential the kernel arms a one-shot grant, spent at once via `SPAWN_F_USER`, so the shell's Domain and every Domain beneath it are the user's (`owner_root`). The service keeps the shell's TID for `Login::end` and holds nothing of the credential: the words are passed through and cleared.
 
 #![no_std]
@@ -14,9 +14,9 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod daemon;
 
 use azos_abi::ushell::{Move, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_F_USER};
-use azos_inspect_lib::{Inspector, Source};
+use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
-use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, NAME_WORDS};
+use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, KEY_BYTES, KEY_WORDS, NAME_WORDS};
 use daemon::{Daemon, Kernel};
 
 const SHELL: &[u8] = b"/fat/SH.ELF\0";
@@ -36,15 +36,21 @@ fn say(line: &str) {
     let _ = sys::console_write(sys::STDOUT, line.as_bytes());
 }
 
-impl Kernel for Sys {
-    fn enrolled(&mut self) -> bool {
-        // `MemObj inspect.logins`: none listed is nobody enrolled. A view that cannot be read is taken as users enrolled, so the gate stays shut.
+impl Sys {
+    fn logins(&mut self) -> Option<&mut Inspector<'static>> {
         if self.logins.is_none() {
             self.logins = sys::inspect_map(azos_abi::cap::SHM_INSPECT_LOGINS)
                 .ok()
                 .and_then(|m| Inspector::from_words(m, None).ok());
         }
-        let Some(tree) = self.logins.as_mut() else {
+        self.logins.as_mut()
+    }
+}
+
+impl Kernel for Sys {
+    fn enrolled(&mut self) -> bool {
+        // `MemObj inspect.logins`: none listed is nobody enrolled. A view that cannot be read is taken as users enrolled, so the gate stays shut.
+        let Some(tree) = self.logins() else {
             say("[logind] the logins view cannot be read: taking it that users are enrolled\n");
             return true;
         };
@@ -99,6 +105,29 @@ impl Kernel for Sys {
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
         let _ = sys::dev::value(c.login_drop(0));
+    }
+
+    fn answer_usb(&mut self, claim: u64, yes: bool) -> Result<(), u32> {
+        use sys::dev::KeysCall;
+        let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
+        sys::dev::value(c.device_answer(claim, yes.into()))
+    }
+
+    fn set_key(&mut self, key: [u64; KEY_WORDS]) -> Result<(), u32> {
+        use sys::dev::KeysCall;
+        let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
+        sys::dev::value(c.ssh_key(key))
+    }
+
+    fn key_of(&mut self, name: &[u8]) -> Option<[u64; KEY_WORDS]> {
+        self.logins()?.with(Source::Public, |r| {
+            let Some(dir) = r.lookup("first")? else { return Ok(None) };
+            let Some(key) = str_in(r, dir, "key")? else { return Ok(None) };
+            let is_theirs = str_in(r, dir, "user")?.is_some_and(|u| u.as_bytes() == name);
+            Ok(<&[u8; KEY_BYTES]>::try_from(key.as_bytes()).ok().filter(|_| is_theirs).map(azos_login::pack_key))
+        })
+        .ok()
+        .flatten()
     }
 
     fn stop_session(&mut self, tid: u32) -> bool {

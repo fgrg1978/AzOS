@@ -3,17 +3,22 @@
 //! One session at a time. The service keeps its TID and nothing else: no name, no credential, no root (the kernel's Domain has those).
 //! The credential is overwritten once the kernel has judged it, the copy that builds the call's message too, and the stack that call used is scrubbed. `main` wipes the request and scrubs the stack after each dispatch. A host test sees the daemon's own copy only.
 
-use azos_login::{ended, state, status, unpack_name, Login, NAME_MAX, NAME_WORDS, CREDENTIAL_WORDS};
+use azos_login::{ended, key_act, state, status, unpack_name, Login, CREDENTIAL_WORDS, KEY_REPLY_WORDS, KEY_WORDS, NAME_MAX, NAME_WORDS};
 
 pub mod outcome {
-    /// The kernel cannot verify: it holds no root.
+    pub const DENIED: u32 = 1;
+    pub const BAD_ARGUMENT: u32 = 2;
+    /// The kernel cannot verify: it holds no root. Of a key: the disk did not confirm it.
     pub const NOT_READY: u32 = 3;
-    /// This build opens a console nobody can log in to.
+    /// This build opens a console nobody can log in to, or does not have what was asked for.
     pub const UNSUPPORTED: u32 = 5;
     /// Another writer holds the records the first user is written to: the person asks again.
     pub const BUSY: u32 = 6;
-    /// The device has a user already.
+    /// The device has a user already. Of a USB device: nobody asks about it. Of a key: the user is not the device's own.
     pub const NO_RESOURCE: u32 = 7;
+    /// Of a new key: the system is contained.
+    pub const REFUSED: u32 = 8;
+    pub const GONE: u32 = 11;
 }
 
 /// Who the console is for.
@@ -38,6 +43,12 @@ pub trait Kernel {
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize>;
     /// Drop the one-shot grant `verify` armed and the shell did not spend (`login_drop`): an admitted credential whose shell did not start must not leave a grant for a later spawn to find.
     fn drop_grant(&mut self);
+    /// The kernel's `device_answer` op of `keys`, which spends the grant: else the outcome code.
+    fn answer_usb(&mut self, claim: u64, yes: bool) -> Result<(), u32>;
+    /// The kernel's `ssh_key` op of `keys`, which spends the grant: zeros remove the key.
+    fn set_key(&mut self, key: [u64; KEY_WORDS]) -> Result<(), u32>;
+    /// The key that logs in `name`, the user the device made (`first/{user,key}` of the logins view).
+    fn key_of(&mut self, name: &[u8]) -> Option<[u64; KEY_WORDS]>;
     /// Stop the shell `tid` and everything beneath it, and reap it. `true` when it is gone; `false` when it survived the forced stop.
     fn stop_session(&mut self, tid: u32) -> bool;
     /// Has the shell `tid` exited? Reaps it when it has.
@@ -49,6 +60,7 @@ pub struct Daemon<K: Kernel> {
     pub k: K,
     who: Who,
     session: Option<u32>,
+    offered: Option<[u64; KEY_WORDS]>,
 }
 
 impl<K: Kernel> Daemon<K> {
@@ -69,7 +81,7 @@ impl<K: Kernel> Daemon<K> {
                 let _ = k.verify([0; NAME_WORDS], &[0; CREDENTIAL_WORDS]);
             }
         }
-        Self { k, who, session: None }
+        Self { k, who, session: None, offered: None }
     }
 
     fn reap(&mut self) {
@@ -85,6 +97,14 @@ impl<K: Kernel> Daemon<K> {
 fn wipe(words: &mut [u64]) {
     if !cfg!(feature = "logind-keep-credential-canary") {
         azos_crypto::ct::secure_zero(words);
+    }
+}
+
+/// [`wipe`] a credential the kernel has judged, and the frames of the call that asked it, which held copies.
+fn forget(credential: &mut [u64; CREDENTIAL_WORDS]) {
+    wipe(credential);
+    if !cfg!(feature = "logind-keep-credential-canary") {
+        azos_crypto::ct::scrub_stack();
     }
 }
 
@@ -116,11 +136,7 @@ impl<K: Kernel> Daemon<K> {
 
     /// Forget the credential and act on the kernel's verdict: the grant it armed is spent on the user's shell, or dropped.
     fn settle(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], verdict: Result<u64, u32>) -> u32 {
-        wipe(credential);
-        // The frames the verdict's call used held copies of the words.
-        if !cfg!(feature = "logind-keep-credential-canary") {
-            azos_crypto::ct::scrub_stack();
-        }
+        forget(credential);
         let mut name = [0u8; NAME_MAX];
         let len = unpack_name(&user, &mut name);
         match verdict {
@@ -137,10 +153,58 @@ impl<K: Kernel> Daemon<K> {
                     status::NO_SESSION
                 }
             },
-            Err(outcome::NOT_READY) => status::NOT_READY,
-            Err(outcome::BUSY) => status::NOT_NOW,
-            Err(_) => status::REFUSED,
+            Err(code) => refused(code),
         }
+    }
+
+    /// One act an administrator gives the passphrase for, with nobody logged in. No session starts and no grant is left.
+    pub fn act_from(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], act: impl FnOnce(&mut K) -> u32) -> u32 {
+        self.reap();
+        if self.who != Who::Users || self.session.is_some() || user == [0; NAME_WORDS] {
+            wipe(credential);
+            return status::NOT_NOW;
+        }
+        let verdict = self.k.verify(user, credential);
+        forget(credential);
+        match verdict {
+            Ok(_) => {
+                let said = act(&mut self.k);
+                self.k.drop_grant();
+                said
+            }
+            Err(code) => refused(code),
+        }
+    }
+
+    fn answer(&mut self, user: [u64; NAME_WORDS], credential: &mut [u64; CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32 {
+        self.act_from(user, credential, |k| match k.answer_usb(claim, yes) {
+            Ok(()) => status::DONE,
+            Err(outcome::DENIED) => status::NOT_ALLOWED,
+            Err(outcome::GONE | outcome::NO_RESOURCE) => status::GONE,
+            Err(_) => status::NOT_NOW,
+        })
+    }
+}
+
+/// Of a credential the kernel did not admit.
+fn refused(code: u32) -> u32 {
+    match code {
+        outcome::NOT_READY => status::NOT_READY,
+        outcome::BUSY => status::NOT_NOW,
+        _ => status::REFUSED,
+    }
+}
+
+fn key_status(changed: Result<(), u32>) -> u32 {
+    match changed {
+        Ok(()) => status::DONE,
+        Err(outcome::BAD_ARGUMENT) => status::BAD_KEY,
+        Err(outcome::NOT_READY) => status::UNCONFIRMED,
+        Err(outcome::REFUSED) => status::CONTAINED,
+        Err(outcome::BUSY) => status::NOT_NOW,
+        Err(outcome::DENIED | outcome::NO_RESOURCE | outcome::UNSUPPORTED) => status::NOT_ALLOWED,
+        // Also an answer that never came: what the disk holds is not known.
+        Err(_) => status::NOT_KEPT,
     }
 }
 
@@ -160,6 +224,40 @@ impl<K: Kernel> Login for Daemon<K> {
 
     fn first(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS], code: u64) -> u32 {
         self.first_from(user, &mut credential, code)
+    }
+
+    fn allow_usb(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS], claim: u64) -> u32 {
+        self.answer(user, &mut credential, claim, true)
+    }
+
+    fn refuse_usb(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS], claim: u64) -> u32 {
+        self.answer(user, &mut credential, claim, false)
+    }
+
+    fn offer_key(&mut self, key: [u64; KEY_WORDS]) {
+        self.offered = Some(key);
+    }
+
+    fn ssh_key(&mut self, user: [u64; NAME_WORDS], mut credential: [u64; CREDENTIAL_WORDS], act: u32) -> [u64; KEY_REPLY_WORDS] {
+        let offered = self.offered.take();
+        let mut name = [0u8; NAME_MAX];
+        let len = unpack_name(&user, &mut name);
+        let mut held = [0; KEY_WORDS];
+        let said = self.act_from(user, &mut credential, |k| {
+            let said = match (act, offered) {
+                (key_act::SHOW, _) => status::DONE,
+                (key_act::REMOVE, _) => key_status(k.set_key([0; KEY_WORDS])),
+                // Zeros are the kernel's word for a removal, which nobody asked for here.
+                (key_act::SET, Some(key)) if key != [0; KEY_WORDS] => key_status(k.set_key(key)),
+                _ => status::BAD_KEY,
+            };
+            held = k.key_of(&name[..len]).unwrap_or([0; KEY_WORDS]);
+            said
+        });
+        let mut reply = [0; KEY_REPLY_WORDS];
+        reply[0] = said.into();
+        reply[1..].copy_from_slice(&held);
+        reply
     }
 
     fn end(&mut self) -> u32 {

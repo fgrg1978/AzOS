@@ -75,7 +75,7 @@ fn run() -> i32 {
 }
 
 #[no_mangle]
-pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
+pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     sys::startup_init(a1);
     let code = run();
     sys::exit(code)

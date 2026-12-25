@@ -159,6 +159,9 @@ impl Host for Kernel<'_> {
     fn now(&self) -> u64 {
         self.1
     }
+    fn awake_now(&self) -> u64 {
+        self.1
+    }
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]) {
         (self.2, [0; CLASSES], [(0, 0); Held::SUBJECTS])
     }

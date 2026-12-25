@@ -300,15 +300,15 @@ def red_head_test():
 def self_test(work, extra, feats):
     if red_head_test():
         return 1
-    found = selections('kbuild "qemu,lx-verify-canary" x\npar_row r "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary$x"\n'
+    found = selections('kbuild "qemu,CONFIG_AZ_MODULES=n,module-wx-canary" x\npar_row r "qemu,CONFIG_AZ_MODULES=y,module-wx-canary$x"\n'
                        'echo "not a, selection"\nbuild "rvv" --select CONFIG_RV_V_PROBE=y\n', feats)
-    want = ["qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary", "qemu,lx-verify-canary"]
+    want = ["qemu,CONFIG_AZ_MODULES=n,module-wx-canary", "qemu,CONFIG_AZ_MODULES=y,module-wx-canary"]
     if found != want:
         print(f"gate_select_lint self-test FAILED: found {found}, want {want}")
         return 1
     bad = [s for s, _ in judge(found, work, extra, feats)]
-    if bad != ["qemu,lx-verify-canary"]:
-        print(f"gate_select_lint self-test FAILED: refused {bad}, want only the selection without FOREIGN_DRIVERS_LX")
+    if bad != ["qemu,CONFIG_AZ_MODULES=n,module-wx-canary"]:
+        print(f"gate_select_lint self-test FAILED: refused {bad}, want only the selection that turns AZ_MODULES off")
         return 1
     smoke = smoke_plan(azos_tools.gate_text(), feats)
     for arch in ("riscv64", "aarch64"):

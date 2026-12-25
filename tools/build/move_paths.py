@@ -40,7 +40,7 @@ import maintainers_lint  # noqa: E402
 
 SKIP_DIRS = ("third_party/",)
 RELOCATED = ("file_size.tsv", "unsafe_debt.tsv", "test_names.tsv", "mmio_accessors.tsv", "duplication.tsv",
-             "unsafe_budget.tsv")
+             "unsafe_budget.tsv", "unsafe_address.tsv", "unsafe_address_ok.tsv")
 WRITERS = (("tools/gate/gen_driver.py", "--write"), ("tools/gate/gate_rows.py", "--write"))
 TABLE_NAMES = re.compile(r"(\.tsv|\.baseline)\Z|(\A|/)(MAINTAINERS|Kconfig[^/]*|Cargo\.toml)\Z")
 BOUND_BEFORE = r"(?:(?<![\w./-])|(?<=\)/)|(?<=\}/))"
@@ -374,7 +374,8 @@ def apply(root, plan, merge_counters=False, regen=True, out=print):
     return len(left)
 
 
-KEYED = {"file_size.tsv": 0, "unsafe_debt.tsv": 0, "test_names.tsv": 0, "mmio_accessors.tsv": 1}
+KEYED = {"file_size.tsv": 0, "unsafe_debt.tsv": 0, "test_names.tsv": 0, "mmio_accessors.tsv": 1,
+         "unsafe_address.tsv": 0, "unsafe_address_ok.tsv": 0}
 
 
 def check(root, plan, against=None, out=print):

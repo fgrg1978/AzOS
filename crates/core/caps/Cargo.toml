@@ -16,8 +16,6 @@ default = []
 personality-foreign = []
 # Kconfig PERSONALITY_LINUX: the rows of the Linux test images and the fork's descriptor copies.
 personality-linux = []
-# Kernel feature `lx-server`: the Linux driver server's row.
-lx-server = []
 # Canary: the forking test images list the foreign calls in a native build too.
 native-profile-foreign-canary = []
 # Host canary (tests/host/cap-tests, topology-tests): a message moves a capability whose badge the kernel stamped.

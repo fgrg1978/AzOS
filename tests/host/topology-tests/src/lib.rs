@@ -53,12 +53,12 @@ const AUTORUN_COMMANDER: &[&str] = match (AUTORUN_DRIVETRAIN, azos_limits::USERS
 };
 
 // Two peer endpoints, the native tests' meeting point, and launch grants for TOOLBOX, ABICHILD, UHELLO, EPSRV, VSSRV,
-// NTEST, SDKTEST and IPCTEST.
+// NTEST, NTFILES, SDKTEST and IPCTEST.
 #[cfg(test)]
 const AUTORUN_IPC_GRANTS: usize = if cfg!(feature = "ipc-endpoint-canary") {
     3 + azos_limits::USERSPACE_TOOLBOX as usize + azos_limits::USERSPACE_ABICHILD as usize
         + azos_limits::USERSPACE_UHELLO as usize + azos_limits::USERSPACE_EPSRV as usize + azos_topology::builder::VSSRV_ROW as usize
-        + azos_limits::USERSPACE_NTEST as usize
+        + azos_limits::USERSPACE_NTEST as usize + azos_limits::USERSPACE_NTFILES as usize
         + (azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS) as usize
         + (azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row")) as usize
 } else { 0 };
@@ -105,19 +105,25 @@ fn default_rows() -> Vec<&'static [u8]> {
         (b::TASK_RG_IMAGE, k::USERSPACE_RG),
         (b::TASK_FD_IMAGE, k::USERSPACE_FD),
         (b::TASK_KIBI_IMAGE, k::USERSPACE_KIBI),
+        (b::TASK_CAT_IMAGE, k::USERSPACE_CAT),
+        (b::TASK_TRUE_IMAGE, k::USERSPACE_TRUE),
+        (b::TASK_FALSE_IMAGE, k::USERSPACE_FALSE),
+        (b::TASK_PWD_IMAGE, k::USERSPACE_PWD),
+        (b::TASK_BASENAME_IMAGE, k::USERSPACE_BASENAME),
+        (b::TASK_DIRNAME_IMAGE, k::USERSPACE_DIRNAME),
+        (b::TASK_UUTILS_IMAGE, k::USERSPACE_UUTILS),
         (b::TASK_INSTALL_IMAGE, k::USERSPACE_INSTALL),
         (b::TASK_PKGD_IMAGE, b::PKGD_ROW),
         (b::TASK_PKG_IMAGE, b::PKGD_ROW),
         (b::TASK_RPCSRV_IMAGE, k::USERSPACE_RPCSRV),
-        (b"LXSRV.ELF", cfg!(feature = "lx-server")),
         (b::TASK_VMMD_IMAGE, b::VMMD_ROW),
         (b"LXHELLO.ELF", b::LXHELLO_ROW),
         (b"LXTHR.ELF", b::LXTHR_ROW),
-        (b"HELLOC.ELF", cfg!(feature = "relibc-hello-test")),
         (b"ABICHILD.ELF", ipc && k::USERSPACE_ABICHILD),
         (b"IPCTEST.ELF", ipc && k::USERSPACE_IPCTEST),
         (b"NTEST.ELF", ipc && k::USERSPACE_NTEST),
         (b"SDKTEST.ELF", ipc && k::USERSPACE_SDKTEST && k::FS_SUBDIR_CAPS),
+        (b"NTFILES.ELF", ipc && k::USERSPACE_NTFILES),
         (b"HELLO.ELF", b::console_image() == Some(b"HELLO.ELF")),
         (b::TASK_ZENOHD_IMAGE, b::ZENOH_GW_ROW),
         (b::TASK_PTPD_IMAGE, b::PTPD_ROW),
@@ -297,6 +303,11 @@ pub mod lend;
 // `"endpoint"` in `CAPS.TOML` grant something rather than silently nothing.
 #[path = "../../../../crates/core/ipc/src/endpoint.rs"]
 pub mod endpoint;
+
+/// `endpoint::label` tells the rings of a task what its scope sheds. No ring here.
+pub mod io_ring {
+    pub(crate) fn shed(_slot: usize, _labels: u32) {}
+}
 
 /// The serial lock `endpoint.rs`'s embedded suite takes.
 ///
@@ -671,6 +682,8 @@ mod config_sig_tests;
 #[cfg(test)]
 mod adopted_tests;
 #[cfg(test)]
+mod ssh_key_tests;
+#[cfg(test)]
 mod floors_tests;
 
 // `kind = "launch"`, target an image name, perm `x` —
@@ -827,7 +840,7 @@ mod pressure_loop;
 #[cfg(test)]
 mod format_version;
 
-// The reserved CAPS.TOML keys, the effect-raise rule and the lx USB region.
+// The reserved CAPS.TOML keys and the effect-raise rule.
 #[cfg(test)]
 mod reserved_keys;
 #[cfg(test)]
@@ -855,9 +868,6 @@ mod launch_grants;
 // A `node` row `swap.NAME`: the spelling, the rights and the row it needs.
 #[cfg(test)]
 mod swap_grants;
-// The gate's `HELLOC.ELF` row (relibc on the native ABI) and the shell's grant.
-#[cfg(test)]
-mod relibc_hello_row;
 // The images the gate starts from the shell (tools/lint/test_images.tsv): row and grant per feature.
 #[cfg(test)]
 mod test_images;
@@ -944,8 +954,8 @@ mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
 const _: () = assert!(azos_arch_api::API_LEVEL == 19);
-const _: () = assert!(azos_drv_api::API_LEVEL == 10);
-const _: () = assert!(azos_devif::API_LEVEL == 30);
-const _: () = assert!(azos_hwbus::API_LEVEL == 16);
+const _: () = assert!(azos_drv_api::API_LEVEL == 11);
+const _: () = assert!(azos_devif::API_LEVEL == 32);
+const _: () = assert!(azos_hwbus::API_LEVEL == 18);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 43);
+const _: () = assert!(azos_topology::API_LEVEL == 46);

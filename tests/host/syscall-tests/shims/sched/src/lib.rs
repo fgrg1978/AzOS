@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host stand-in for `azos_sched`. `current_user_pt` and `current_task_tid` say who is calling. `update_user_brk` is the kernel's: `0` reads, anything else sets. `sys_mmap` and `sys_brk` take it as the base, so a `todo!()` here is zero mmap coverage.
-//! The user copies keep the zero-length guard and the kernel-task branch. Whether a user VA is mapped, with USER and the right R/W bit, is the real `azos_mm::uaccess` walk. Every other signature matches the kernel and is `todo!()`. A plausible return would look like proof.
+//! The user copies are the real `azos_mm::uaccess`, which asks this shim whose memory it is. Every other signature matches the kernel and is `todo!()`. A plausible return would look like proof.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
@@ -817,143 +817,31 @@ pub fn current_task_slot() -> Option<(usize, u32)> {
     idx_for_tid(tid).map(|i| (i, tid))
 }
 
-/// The real typed pointers (front uaccess-pin) over the copies below, as the
-/// kernel's `azos_sched` exports them.
-#[path = "../../../../../../crates/core/sched/src/uptr.rs"]
-pub mod uptr;
-pub use uptr::{Efault, Pod, UserCStr, UserPtr, UserSlice};
+/// The real `azos_mm::uaccess` pointers on the task this shim calls current, as the kernel's `azos_sched` exports them.
+#[derive(Clone, Copy, Debug)]
+pub struct Current;
 
-/// The front transcribed from `crates/core/sched/src/process.rs`; the loop is
-/// the real `azos_mm::uaccess::copy_in`. See the module doc.
-pub fn copy_from_user(kernel_dst: *mut u8, user_src: usize, len: usize) -> bool {
-    if len == 0 { return true; }
-    if user_src.checked_add(len).is_none() { return false; }
-    let user_pt = current_user_pt();
-    if user_pt == 0 {
-        unsafe { core::ptr::copy_nonoverlapping(user_src as *const u8, kernel_dst, len); }
-        return true;
+impl azos_mm::uaccess::RunningSpace for Current {
+    fn root() -> usize {
+        current_user_pt()
     }
-    azos_mm::uaccess::copy_in(user_pt, kernel_dst, user_src, len)
-}
-
-/// As [`copy_from_user`]: the resident read is the real `azos_mm::uaccess::copy_in_resident`.
-pub fn copy_from_user_resident(kernel_dst: *mut u8, user_src: usize, len: usize) -> bool {
-    if user_src.checked_add(len).is_none() { return false; }
-    let user_pt = current_user_pt();
-    if user_pt == 0 {
-        unsafe { core::ptr::copy_nonoverlapping(user_src as *const u8, kernel_dst, len); }
-        return true;
-    }
-    azos_mm::uaccess::copy_in_resident(user_pt, kernel_dst, user_src, len) == len
-}
-
-/// As the kernel's, over the real copies.
-pub fn user_copy_resident(user: usize, kernel: *mut u8, len: usize, to_user: bool) -> usize {
-    match current_user_pt() {
-        0 => 0,
-        pt if to_user => azos_mm::uaccess::copy_out_resident(pt, user, kernel, len),
-        pt => azos_mm::uaccess::copy_in_resident(pt, kernel, user, len),
+    /// A kernel task's pointers are the test's own, so the floor is 0 unless a test sets one.
+    fn kernel_may_use(addr: usize, _len: usize, _op: &'static str) -> bool {
+        addr >= KERNEL_FLOOR.load(Ordering::SeqCst)
     }
 }
 
-/// Transcribed from `crates/core/sched/src/process.rs`. It uses the PROBE, not `translate_user(.., true)`:
-/// asking whether a write would be permitted must not break a COW page, which
-/// is what production does.
-/// Mirrors `process.rs`'s `user_range_writable`: the same walk `copy_to_user`
-/// does, with the same write permission, but without writing anything.
-///
-/// Not a stand-in — it goes through the real `vmm::translate_user` against the
-/// real page table this harness builds, which is the whole point. The two
-/// handlers it guards consume something before copying, and a model walker
-/// would let a test claim they are safe without ever touching a page table.
-pub fn user_range_writable(user_dst: usize, len: usize) -> bool {
-    use azos_arch::mmu::PAGE_SIZE;
-    if len == 0 { return true; }
-    if user_dst.checked_add(len).is_none() { return false; }
-    let user_pt = current_user_pt();
-    if user_pt == 0 { return true; }
-    let mut done = 0usize;
-    while done < len {
-        let va = user_dst + done;
-        if !azos_mm::vmm::user_write_would_be_permitted(user_pt, va) { return false; }
-        done += (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - done);
-    }
-    true
+static KERNEL_FLOOR: AtomicUsize = AtomicUsize::new(0);
+
+/// Test-only: where the memory a kernel task may name starts, until the next [`shim_reset`].
+pub fn shim_set_kernel_floor(addr: usize) {
+    KERNEL_FLOOR.store(addr, Ordering::SeqCst);
 }
 
-/// Mirrors `process.rs`'s `user_range_prepare_write`. The difference from the
-/// probe above is the whole point and must survive transcription: this one
-/// goes through `translate_user(.., true)`, so a COW leaf is BROKEN here — and
-/// the physical address the VA resolves to moves, which is what lets a test
-/// tell the two apart without a PTE-flags accessor.
-pub fn user_range_prepare_write(user_dst: usize, len: usize) -> bool {
-    use azos_arch::mmu::PAGE_SIZE;
-    if len == 0 { return true; }
-    if user_dst.checked_add(len).is_none() { return false; }
-    let user_pt = current_user_pt();
-    if user_pt == 0 { return true; }
-    let mut done = 0usize;
-    while done < len {
-        let va = user_dst + done;
-        if azos_mm::vmm::translate_user(user_pt, va, true).is_none() { return false; }
-        done += (PAGE_SIZE - (va & (PAGE_SIZE - 1))).min(len - done);
-    }
-    true
-}
-
-/// As [`copy_from_user`]: the loop is the real `azos_mm::uaccess::copy_out`.
-pub fn copy_to_user(user_dst: usize, kernel_src: *const u8, len: usize) -> bool {
-    if len == 0 { return true; }
-    if user_dst.checked_add(len).is_none() { return false; }
-    let user_pt = current_user_pt();
-    if user_pt == 0 {
-        unsafe { core::ptr::copy_nonoverlapping(kernel_src, user_dst as *mut u8, len); }
-        return true;
-    }
-    azos_mm::uaccess::copy_out(user_pt, user_dst, kernel_src, len)
-}
-
-/// The front transcribed from `crates/core/sched/src/process.rs`, as
-/// `copy_from_user`'s; the per-page scan is the real `azos_mm::uaccess::cstr_in`.
-///
-/// This was `todo!()` until `file_ops_seam.rs` became the first test in the
-/// crate to drive a ring-3 path through it. The stub was honest: the note said
-/// "not reached by any test in this crate", and it was true, because the file
-/// syscalls had no host coverage at all.
-pub fn copy_cstr_from_user(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
-    let hook = *CSTR_COPIED.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(f) = hook {
-        f();
-    }
-    copy_cstr_inner(dst, user_ptr)
-}
-
-static CSTR_COPIED: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
-
-/// Run `f` before every `copy_cstr_from_user`, so a test can change the user's memory between two copies of one name.
-pub fn shim_before_cstr_copy(f: Option<fn()>) {
-    *CSTR_COPIED.lock().unwrap_or_else(|e| e.into_inner()) = f;
-}
-
-fn copy_cstr_inner(dst: &mut [u8], user_ptr: usize) -> Option<usize> {
-    let user_pt = current_user_pt();
-    let mut len = 0usize;
-
-    if user_pt == 0 {
-        // Kernel task — trusted, identity-mapped. Bounded by `dst`.
-        loop {
-            if len >= dst.len() { return None; }
-            let va = user_ptr.checked_add(len)?;
-            let b = unsafe { *(va as *const u8) };
-            dst[len] = b;
-            if b == 0 { return Some(len); }
-            len += 1;
-        }
-    }
-
-    // User task — the real per-page loop.
-    azos_mm::uaccess::cstr_in(user_pt, dst, user_ptr)
-}
+pub use azos_mm::uaccess::UserError;
+pub type UserPtr<T> = azos_mm::uaccess::UserPtr<T, Current>;
+pub type UserSlice<T> = azos_mm::uaccess::UserSlice<T, Current>;
+pub type UserCStr = azos_mm::uaccess::UserCStr<Current>;
 
 /// Marker every panic from here carries — V1.8's kill path is the first
 /// caller in this crate — so a test can tell "the task was killed here" from
@@ -1690,15 +1578,6 @@ pub mod process {
         if reach < azos_abi::vdso::VDSO_USER_BASE { reach } else { azos_abi::vdso::VDSO_USER_BASE }
     };
 
-    /// No test in this crate reaches a futex compare-and-swap; the typed
-    /// `UserPtr<u32>::cas` (the real `uptr.rs`, pulled below) names it.
-    pub fn user_cas_u32(_addr: usize, _old: u32, _new: u32) -> Result<(), Option<u32>> {
-        todo!("host shim: user_cas_u32")
-    }
-    /// As [`user_cas_u32`].
-    pub fn user_cas_u32_nofault(_addr: usize, _old: u32, _new: u32) -> Result<(), Option<u32>> {
-        todo!("host shim: user_cas_u32_nofault")
-    }
     /// `todo!()` unless a test programmed a return with
     /// [`shim_program_fork`]; programmed, it records `(sepc, user_sp, regs
     /// address)` and returns that value.
@@ -1949,7 +1828,7 @@ pub mod futex {
     pub trait PiWord {
         fn read(&self) -> Result<u32, azos_sync::pi_futex::UserFault>;
         fn cmpxchg(&self, expected: u32, new: u32) -> Result<u32, azos_sync::pi_futex::UserFault>;
-        fn fault_in(&self) -> bool;
+        fn fault_in(&self) -> Result<(), crate::UserError>;
     }
 
     /// No PI futexes on the host: `Unsupported`, as the kernel answers with none registered.
@@ -2001,6 +1880,7 @@ pub mod futex {
     /// What the table's lock section of a wait would see, the word's key and
     /// value in one look (`azos_sched::futex::Look`).
     pub type Look<'a> = &'a dyn Fn() -> Option<(Key, u32)>;
+    pub type Settle<'a> = &'a dyn Fn() -> Result<(), crate::UserError>;
 
     static BEFORE_SECTION: Mutex<Option<fn()>> = Mutex::new(None);
 
@@ -2017,7 +1897,7 @@ pub mod futex {
     /// a word that holds `expected` is "woken" at once (0). The call is
     /// recorded with the key the look gave, the key the row would be filed
     /// under.
-    pub fn wait(look: Look, settle: &dyn Fn() -> bool, expected: u32, deadline: Option<u64>) -> i64 {
+    pub fn wait(look: Look, settle: Settle, expected: u32, deadline: Option<u64>) -> i64 {
         let before = *BEFORE_SECTION.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = before {
             f();
@@ -2025,8 +1905,9 @@ pub mod futex {
         let (key, v) = loop {
             match look() {
                 Some(l) => break l,
-                None if settle() => {}
-                None => return -(azos_abi::error::Status::Fault as i64),
+                None => if let Err(e) = settle() {
+                    return e.to_syscall_ret();
+                },
             }
         };
         CALLS.lock().unwrap_or_else(|e| e.into_inner()).push(Call { is_wait: true, key, arg: expected, deadline });
@@ -2049,8 +1930,8 @@ pub mod futex {
         fn cmpxchg(&self, _: u32, _: u32) -> Result<u32, azos_sync::pi_futex::UserFault> {
             Err(azos_sync::pi_futex::UserFault)
         }
-        fn fault_in(&self) -> bool {
-            false
+        fn fault_in(&self) -> Result<(), crate::UserError> {
+            Err(crate::UserError::Fault)
         }
     }
 
@@ -2081,14 +1962,13 @@ pub mod futex {
     /// be read, then `Invalid` for keys of two kinds (or, for `pi`, one word),
     /// then `Again` when the word differs from `cmp`. `Ok` records `m`.
     fn moved(
-        look: Look, settle: &dyn Fn() -> bool, to: Key, pi: bool, cmp: Option<u32>, m: impl FnOnce(Key) -> Move,
+        look: Look, settle: Settle, to: Key, pi: bool, cmp: Option<u32>, m: impl FnOnce(Key) -> Move,
     ) -> Result<(), i64> {
         use azos_abi::error::Status;
         let (from, v) = loop {
             match look() {
                 Some(l) => break l,
-                None if settle() => {}
-                None => return Err(-(Status::Fault as i64)),
+                None => settle().map_err(crate::UserError::to_syscall_ret)?,
             }
         };
         if !from.same_kind(&to) || (pi && from == to) {
@@ -2103,7 +1983,7 @@ pub mod futex {
 
     /// Mirrors `azos_sched::futex::requeue`'s answers.
     pub fn requeue(
-        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
+        look: Look, settle: Settle, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
     ) -> Result<(u32, u32), i64> {
         if !crate::futex_table::REQUEUE {
             return Err(-(azos_abi::error::Status::Unsupported as i64));
@@ -2114,7 +1994,7 @@ pub mod futex {
 
     /// Mirrors `azos_sched::futex::requeue_user`: `ring` gets the source's key from the look when a wake was asked.
     pub fn requeue_user(
-        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
+        look: Look, settle: Settle, to: Key, nr_wake: u32, nr_requeue: u32, cmp: Option<u32>,
         ring: &dyn Fn(Key),
     ) -> Result<(u32, u32), i64> {
         let source = std::cell::Cell::new(None);
@@ -2132,21 +2012,21 @@ pub mod futex {
 
     /// Mirrors `azos_sched::futex::wait_requeue_pi_native`.
     pub fn wait_requeue_pi_native(
-        look: Look, settle: &dyn Fn() -> bool, pi: u64, expected: u32, deadline: Option<u64>,
+        look: Look, settle: Settle, pi: u64, expected: u32, deadline: Option<u64>,
     ) -> i64 {
         let Some(to) = private_key(pi) else { return -(azos_abi::error::Status::Fault as i64) };
         wait_requeue_pi(look, settle, to, expected, deadline, &UserWord(pi), azos_sync::pi_futex::Names::Native)
     }
 
     /// Mirrors `azos_sched::futex::cmp_requeue_pi_native`.
-    pub fn cmp_requeue_pi_native(look: Look, settle: &dyn Fn() -> bool, pi: u64, nr_requeue: u32, cmpval: u32) -> i64 {
+    pub fn cmp_requeue_pi_native(look: Look, settle: Settle, pi: u64, nr_requeue: u32, cmpval: u32) -> i64 {
         let Some(to) = private_key(pi) else { return -(azos_abi::error::Status::Fault as i64) };
         cmp_requeue_pi(look, settle, to, nr_requeue, cmpval, &UserWord(pi), azos_sync::pi_futex::Names::Native)
     }
 
     /// Mirrors `azos_sched::futex::wait_requeue_pi`'s answers before it would block.
     pub fn wait_requeue_pi(
-        look: Look, settle: &dyn Fn() -> bool, to: Key, expected: u32, deadline: Option<u64>, _word: &dyn PiWord,
+        look: Look, settle: Settle, to: Key, expected: u32, deadline: Option<u64>, _word: &dyn PiWord,
         names: azos_sync::pi_futex::Names,
     ) -> i64 {
         if !azos_sync::pi_futex::ENABLED {
@@ -2160,7 +2040,7 @@ pub mod futex {
 
     /// Mirrors `azos_sched::futex::cmp_requeue_pi`'s answers.
     pub fn cmp_requeue_pi(
-        look: Look, settle: &dyn Fn() -> bool, to: Key, nr_requeue: u32, cmpval: u32, _word: &dyn PiWord,
+        look: Look, settle: Settle, to: Key, nr_requeue: u32, cmpval: u32, _word: &dyn PiWord,
         names: azos_sync::pi_futex::Names,
     ) -> i64 {
         if !azos_sync::pi_futex::ENABLED {
@@ -2203,6 +2083,7 @@ pub fn set_current_proc_tid(tid: u32) {
 /// in whatever order the threads got the lock.
 pub fn shim_reset() {
     shim_assert_serial("shim_reset");
+    KERNEL_FLOOR.store(0, Ordering::SeqCst);
     CURRENT_USER_PT.store(0, Ordering::SeqCst);
     CURRENT_TASK_TID.store(0, Ordering::SeqCst);
     CURRENT_PROC_TID.store(0, Ordering::SeqCst);

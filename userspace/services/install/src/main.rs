@@ -18,7 +18,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 use azos_devif::block::{asked_part, asked_state, badge_of_guid, guid_from_text, BlankDisk, ASKED_ERASED, ASKED_ERASING, ASKED_NOTHING, ASKED_WAITING, ASKED_WHOLE, INSTALL_TARGET, SECTOR_BYTES};
 use azos_devif::BlockCall;
-use azos_install::{install, name_of, Machine, Source, Step, CHUNK};
+use azos_install::{install, Machine, Said, Source, Step, CHUNK};
 use azos_libsys as sys;
 use sys::dev::{BlockClient, Ep};
 use sys::roles::Role;
@@ -182,7 +182,7 @@ impl Machine for Kernel {
     }
 
     fn tell(&mut self, step: Step) {
-        const CODE: &str = "The kernel shows the disk and a code on the screen or the serial line of this machine. To say yes, type that code on its keyboard with Ctrl and Alt held.";
+        const CODE: &str = "The kernel shows the disk, with the same eight letters and digits as here, and a code on the screen or the serial line of this machine. To say yes, type that code on its keyboard with Ctrl and Alt held.";
         match step {
             Step::Erase => say(format_args!("install: there is data on this disk. May ALL of it be erased? {CODE}\n")),
             Step::Install { erases: true } => say(format_args!("install: there is data on this disk. May ALL of it be erased, and the system be installed? {CODE}\n")),
@@ -207,10 +207,7 @@ fn disks(target: sys::HandleWord) -> impl Iterator<Item = (BlankDisk, bool)> {
 
 fn show(n: usize, d: &BlankDisk, used: bool) {
     let (mb, what) = (d.sectors >> 11, if used { "HAS DATA" } else { "empty" });
-    match name_of(d) {
-        Some(name) => say(format_args!("  {n}  {}, {}, {mb} MB, {what}\n", name.path, name.id)),
-        None => say(format_args!("  {n}  a disk at {:#x}, {mb} MB, {what}\n", d.at)),
-    }
+    say(format_args!("  {n}  {}, {mb} MB, {what}\n", Said(d)));
 }
 
 fn number(text: &[u8]) -> Option<usize> {

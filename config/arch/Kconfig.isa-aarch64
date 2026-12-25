@@ -97,7 +97,7 @@ choice
     default A64_CRC32_PROBE
     help
       CRC32B/H/W/X and CRC32C*. probe: advertised in the vDSO hwcap (ring-3
-      and lxbase.ko CRC paths key on it). n: hidden. require: compiled in with
+      CRC paths key on it). n: hidden. require: compiled in with
       +crc. Mandatory from Armv8.1.
 
     config A64_CRC32_NEVER

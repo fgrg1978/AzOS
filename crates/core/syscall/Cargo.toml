@@ -62,7 +62,7 @@ azos_linux_abi = { workspace = true, optional = true }
 # the kernel over the in-kernel native calls for the calls moved to it
 # (`src/linux_native.rs`).
 azos_linux_rt = { path = "../../../userspace/lib/linux_rt", optional = true }
-# SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (`module-loader`) and the
+# SHA-256 of a module for `DOMAIN_MODULE_VERIFY` (`az-modules`) and the
 # node identity `LinkKey::node_dh` derives (DICE-ID, `azos_crypto::dice`).
 azos_crypto = { workspace = true }
 # The signed `.az` verdict (Kconfig AZ_MODULES).
@@ -203,7 +203,7 @@ cap-window-summary-unrecorded-canary = []
 # Gate canary (syscall-tests `cap_denial_record`): a typed denial with no flight-record hook
 # installed writes no decision record either.
 cap-denial-needs-recorder-canary = []
-# Gate canary (syscall-tests `exec_grant_tests`): a Linux module refused a place in the
+# Gate canary (syscall-tests `exec_grant_tests`): a module refused a place in the
 # executable space leaves no decision record.
 module-refusal-silent-canary = []
 # Gate canary (syscall-tests `motor_guards`): `khost::admit` does not compare the
@@ -468,6 +468,9 @@ ipc-late-canary = []
 # Hosted/kernel calls go through the refusing chain rule (a stop under an expired
 # ceiling is refused): `a_hosted_or_kernel_call_is_never_refused_by_the_chain` goes red.
 ipc-hosted-chain-canary = []
+# A ring call that another task runs is judged without the label it was ordered under:
+# the ktest `ioring_drive_keeps_agent_label` must go red.
+ring-call-unlabelled-canary = []
 # Gate canary, never in a real build: `link_dh` hands out the link's static
 # private key instead of the DH result (`link_key.rs`). The host test `read_gets_no_raw_static` must go red.
 link-key-raw-canary = []
@@ -489,54 +492,32 @@ thread-objects-canary = []
 # `fork child holds only its row`).
 foreign-fork-template-tamper-canary = []
 foreign-fork-template-noseal-canary = ["foreign-fork-template-tamper-canary"]
-# `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`, the module tokens and the
-# module window's placement rule, shared by every module host. Never named on
-# its own: `az-modules` and `lx-loader` turn it on. Off: both numbers are
-# unassigned and the kernel cannot make ring-3 memory executable at all.
-module-loader = []
-# The Linux part of the module loader (L0b): the module digest table
-# `$AZOS_OUT/build/module_hashes*.rs` the two calls check a `.ko` against, the
-# hardware bus's foreign classes and the topology's `lx_class` rows. On
-# with Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON (kernel feature
-# `lx-server`).
-lx-loader = ["module-loader", "azos_personality/foreign-drivers-lx", "azos_drv_bus/foreign-drivers", "azos_topology/foreign-drivers-lx"]
-# Kconfig AZ_MODULES: the same two calls admit a native driver module (`.az`)
-# by its signature (`azos_azmod::kernel_verdict`, a module key), not by a
-# row of the digest table, so a module changes without a kernel rebuild. No
-# Linux code and no generated table: on its own the digest table is empty.
-az-modules = ["module-loader", "dep:azos_azmod"]
-# Gate canary only (kernel `lx-verify-canary`): skip the digest compare, so a
-# tampered module under a listed name is granted. Never in a real build.
-lx-verify-canary = ["lx-loader"]
-# Kconfig LX_MODULE_POSTRELOC_DIGEST: `DOMAIN_MODULE_MAP_X` refuses text that is
-# not the relocated text the build computed for the module's window address.
+# Kconfig AZ_MODULES: `DOMAIN_MODULE_VERIFY`, `DOMAIN_MODULE_MAP_X` and
+# `DOMAIN_MODULE_STARTED`, the module tokens and the module window. They admit
+# a native driver module (`.az`) by its signature (`azos_azmod::kernel_verdict`,
+# a module key), so a module changes without a kernel rebuild. Off: the three
+# numbers are unassigned and the kernel cannot make ring-3 memory executable.
+az-modules = ["dep:azos_azmod"]
 # Kconfig CANARY_RUNTIME: the module loader's runtime gate canaries exist.
 canary-runtime = []
-lx-postreloc = ["lx-loader"]
-# Kconfig LX_MODULE_MAP_PER_ID: `DOMAIN_MODULE_VERIFY` refuses a module that no
-# admitted device of the caller's class justifies (`module_map.rs`).
-lx-map-per-id = ["lx-loader"]
-# Kconfig LX_SERVER_PER_DEVICE: a class server serves one device, so a task that
-# verified one leaf may not verify another.
-lx-server-per-device = ["lx-map-per-id"]
+# Host canary, never in a real build: text that is not the bound one is an
+# error code to its host, not the host's end (`module_postreloc::outcome`).
+module-tamper-eperm-canary = ["az-modules"]
 # Canary, never in a real build: a module token is not dropped
 # with its process (`tests/host/syscall-tests`, `module_tokens`).
-module-token-leak-canary = ["lx-loader"]
+module-token-leak-canary = ["az-modules"]
 # Canary, never in a real build: a module token is bound to the task that verified,
 # not to its Domain and address space (`tests/host/syscall-tests`, `module_tokens`).
-module-receipt-by-tid-canary = ["lx-loader"]
+module-receipt-by-tid-canary = ["az-modules"]
 # ... a full table evicts a live token.
-module-receipt-evict-canary = ["lx-loader"]
+module-receipt-evict-canary = ["az-modules"]
 # ... a token's Domain, or its address space, is not compared.
-module-receipt-cross-domain-canary = ["lx-loader"]
-module-receipt-any-space-canary = ["lx-loader"]
+module-receipt-cross-domain-canary = ["az-modules"]
+module-receipt-any-space-canary = ["az-modules"]
 # ... an exec keeps the old image's token.
-module-token-exec-canary = ["lx-loader"]
+module-token-exec-canary = ["az-modules"]
 # ... the holder is read before the table's lock.
-module-holder-early-canary = ["lx-loader"]
-# Host canary, never in a real build: a module name with no row in the digest
-# table is admitted (`tests/host/syscall-tests`, `module_tokens::verdict`).
-module-unlisted-canary = ["lx-loader"]
+module-holder-early-canary = ["az-modules"]
 # Fast-IPC path trace. Off by default: it prints on every CALL/ACCEPT/REPLY,
 # and a UART `write` costs ~160 us per 64 bytes under QEMU, so turning it on
 # completely changes the timing under investigation.

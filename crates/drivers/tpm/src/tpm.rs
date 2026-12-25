@@ -82,7 +82,11 @@ pub const COUNTER_INDEX: u32 = 0x0150_0004;
 pub const KEY_FLOOR_INDEX: [u32; 3] = [0x0150_0005, 0x0150_0006, 0x0150_0007];
 /// The [`Bound::Chain`] index that vouches for the OTA floors kept in files.
 pub const FLOOR_ANCHOR_INDEX: u32 = 0x0150_0008;
-/// Where a floor index is kept while it is defined again ([`crate::salted::Sealed::floor_carry`]).
+/// Counts the changes of the first user's SSH key. Defined by [`Tpm::counter_provision`] with an empty password and bound
+/// to no PCR, so it outlives an update: whoever raises it only ends the key, and the TPM never lets it go back.
+pub const SSH_KEY_COUNTER_INDEX: u32 = 0x0150_0009;
+/// Where a floor or an extend index is kept while it is defined again ([`crate::salted::Sealed::floor_carry`],
+/// [`crate::salted::Sealed::chain_rebind`]).
 pub const fn floor_spare(index: u32) -> u32 {
     index | 0x100
 }
@@ -132,6 +136,8 @@ pub const fn rc_is_auth_refused(rc: u32) -> bool {
 }
 pub const SECRET_BYTES: u16 = 32;
 pub const SECRET_INDEX: u32 = 0x0150_0002;
+/// The [`Bound::Chain`] index that vouches for the recorder's stop state on the medium.
+pub const STOP_ANCHOR_INDEX: u32 = 0x0150_000A;
 pub const NV_WRITE_STCLEAR: u32 = 1 << 14;
 pub const NV_READ_STCLEAR: u32 = 1 << 31;
 pub const NV_POLICYWRITE: u32 = 1 << 3;

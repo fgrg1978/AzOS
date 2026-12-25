@@ -18,10 +18,13 @@ pub const CAUSE_STALE: u64 = 6;
 const STATE_COMMANDED: u64 = 1;
 const STATE_SAFE: u64 = 2;
 
-/// What a `safe_op` name does for one device: drives it to its safe state and says whether it did.
+/// What a `safe_op` name does for one device.
 pub struct SafeOp {
     pub name: &'static str,
+    /// Drive the device to its safe state. Did it take it?
     pub apply: fn(iface: u16, badge: u32) -> bool,
+    /// Do these bytes, sent by a task, do no more than that? Such a write is a stop, which is never refused.
+    pub is_safe: fn(iface: u16, badge: u32, sent: &[u8]) -> bool,
 }
 
 const MAX_SAFE_OPS: usize = 4;
@@ -43,16 +46,26 @@ fn safe_op_named(name: &[u8]) -> Option<&'static SafeOp> {
     OPS.iter().filter_map(Hook::get).find(|o| o.name.as_bytes() == name)
 }
 
+/// Do the bytes `sent` by a task of `row` only drive device `badge` of `iface` to its safe state? `None`: nobody can
+/// tell, for the row has no `safe_op` a driver registered.
+pub fn is_stop(row: usize, iface: u16, badge: u32, sent: &[u8]) -> Option<bool> {
+    let p = azos_topology::get()?.tasks().get(row)?.periodic.as_ref()?;
+    let op = safe_op_named(p.safe_op.as_bytes())?;
+    Some(!sent.is_empty() && (op.is_safe)(iface, badge, sent))
+}
+
 const ROWS: usize = azos_topology::MAX_TASKS;
 
-/// Timer tick of each row's last admitted write to a marked device; 0: none yet, so nothing to go stale.
+/// Tick awake of each row's last admitted write to a marked device; 0: none yet, so nothing to go stale.
 static LAST: [AtomicU64; ROWS] = [const { AtomicU64::new(0) }; ROWS];
 /// The safe state was applied for the stale output since the row's last write.
 static APPLIED: [AtomicBool; ROWS] = [const { AtomicBool::new(false) }; ROWS];
 
-/// The timer the stamps and the spans are in: the kernel hands it over at boot, so this file reads no clock of its own.
+/// The clock the stamps and the spans are in, which stands while the machine sleeps: the kernel hands it over at boot, so this file reads no clock of its own.
 pub struct Clock {
     pub now: fn() -> u64,
+    /// The machine sleeps: no row can renew its output, so every output is stale at once.
+    pub asleep: fn() -> bool,
     pub ticks_per_second: u64,
 }
 
@@ -85,9 +98,10 @@ pub fn note_write_at(row: usize, now: u64) {
     }
 }
 
-fn is_stale(row: usize, p: &PeriodicSpec<'_>, now: u64, per_second: u64) -> bool {
+fn is_stale(row: usize, p: &PeriodicSpec<'_>, now: u64, clock: &Clock) -> bool {
     let last = LAST[row].load(Ordering::Acquire);
-    last != 0 && !APPLIED[row].load(Ordering::Acquire) && now.saturating_sub(last) > ticks(p.stale_after_us, per_second)
+    last != 0 && !APPLIED[row].load(Ordering::Acquire)
+        && ((clock.asleep)() || now.saturating_sub(last) > ticks(p.stale_after_us, clock.ticks_per_second))
 }
 
 fn each_stale(topo: &Topology<'_>, now: u64, mut f: impl FnMut(usize, &azos_topology::TaskSpec<'_>, &PeriodicSpec<'_>)) {
@@ -96,13 +110,13 @@ fn each_stale(topo: &Topology<'_>, now: u64, mut f: impl FnMut(usize, &azos_topo
         return;
     }
     for (row, task) in topo.tasks().iter().enumerate().take(ROWS) {
-        if let Some(p) = task.periodic.as_ref().filter(|p| is_stale(row, p, now, clock.ticks_per_second)) {
+        if let Some(p) = task.periodic.as_ref().filter(|p| is_stale(row, p, now, clock)) {
             f(row, task, p);
         }
     }
 }
 
-/// Has a periodic row's output gone stale at `now` (timer ticks)? Atomic loads over the topology; no I/O.
+/// Has a periodic row's output gone stale at `now` (ticks awake)? Atomic loads over the topology; no I/O.
 pub fn due(now: u64) -> bool {
     let Some(topo) = azos_topology::get() else { return false };
     let mut any = false;

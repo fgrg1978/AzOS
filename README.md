@@ -128,9 +128,6 @@ Kconfig is the single source of configuration. Source: `Kconfig`,
 
 - **Native SDK.** A Rust `std` target for AzOS that maps onto handles, ports
   and rings, not onto POSIX. See [`sdk/README.md`](sdk/README.md).
-- **C programs.** A port of relibc to the native ABI (`posix_spawn`, no
-  `fork`). See
-  [`userspace/lib/relibc-azos/README.md`](userspace/lib/relibc-azos/README.md).
 - **Linux binaries.** An optional personality (Kconfig `PERSONALITY_LINUX`, off by
   default) runs static Linux binaries of a topology row marked `abi = "linux"`,
   with no hardware capability. It is translated in the kernel or, with
@@ -176,10 +173,9 @@ kernel/      composition root: kernel_main, boot steps, trap entry and
 arch/        the ISA crates: api, facade, riscv, aarch64, x86_64 (each
              with its kernel linker scripts in boot/)
 crates/      core (abi, sched, mm, ipc, syscall, topology, idl, ...),
-             drivers (one crate per class; lx/, the loader glue and API emulation for
-             hosting Linux driver modules; no device class is enabled), fs, net, lib (control math),
+             drivers (one crate per class), fs, net, lib (control math),
              domains (use-specific crates: robot)
-userspace/   ring-3 services, drivers, libraries (relibc port, names, rpc, ...),
+userspace/   ring-3 services, drivers, libraries (names, rpc, ...),
              tests and benchmark programs
 sdk/         the std target for AzOS and its own test program
 micro/       AzOS-micro, a separate kernel for parts without an MMU

@@ -8,6 +8,7 @@ use crate::ledger::{reason, Ledger, Lease, Limits, Refusal, Request, Slice};
 use crate::SLOT_WORDS;
 use azos_decision::ProvenanceRecord;
 use azos_rings::region::{RingStep, SpscSlots};
+use core::sync::atomic::AtomicU8;
 
 pub const BATCH: usize = 8;
 
@@ -16,10 +17,10 @@ pub struct Attach {
     pub domain: u32,
     pub mem_bytes: u64,
     pub slice_us: u32,
-    pub cmds: SpscSlots<SLOT_WORDS>,
-    pub done: SpscSlots<SLOT_WORDS>,
-    pub arena_base: usize,
-    pub arena_len: usize,
+    pub cmds: SpscSlots<'static, SLOT_WORDS>,
+    pub done: SpscSlots<'static, SLOT_WORDS>,
+    /// The memory jobs read and write: the client touches it only between a completion and its next submit.
+    pub arena: &'static [AtomicU8],
 }
 
 struct Context {
@@ -48,8 +49,15 @@ impl<B: Backend, const N: usize> Server<B, N> {
     /// little and map much.
     pub fn attach(&mut self, at: Attach, mut sink: impl FnMut(ProvenanceRecord)) -> Result<usize, Refusal> {
         let req = Request { domain: at.domain, mem_bytes: at.mem_bytes, slice_us: at.slice_us };
-        if !cfg!(feature = "arena-canary") && at.arena_len as u64 != at.mem_bytes {
-            let r = Refusal { domain: at.domain, reason: reason::ARENA, need: at.arena_len as u64, free: at.mem_bytes };
+        if !cfg!(feature = "arena-canary") && at.arena.len() as u64 != at.mem_bytes {
+            // A reservation over its cap is refused for that first.
+            let r = match self.ledger.admit(&req) {
+                Ok(lease) => {
+                    self.ledger.release(lease);
+                    Refusal { domain: at.domain, reason: reason::ARENA, need: at.arena.len() as u64, free: at.mem_bytes }
+                }
+                Err(r) => r,
+            };
             sink(r.record(B::ID));
             return Err(r);
         }
@@ -84,13 +92,12 @@ impl<B: Backend, const N: usize> Server<B, N> {
             for _ in 0..BATCH {
                 let Some(c) = self.ctx[i].as_mut() else { break };
                 let mut slot = [0u64; SLOT_WORDS];
-                if c.at.done.len() >= c.at.done.cap || c.at.cmds.try_pop(&mut slot) == RingStep::Blocked {
+                if c.at.done.len() >= c.at.done.cap() || c.at.cmds.try_pop(&mut slot) == RingStep::Blocked {
                     break;
                 }
-                // SAFETY: the driver mapped `arena_base..+arena_len` for this
-                // context and attach checked the length equals what the context
-                // reserved; no other reference to it lives across this call.
-                let arena = unsafe { core::slice::from_raw_parts_mut(c.at.arena_base as *mut u8, c.at.arena_len) };
+                // SAFETY: the bytes of the context's arena, writable through a shared reference. A job is on the ring, so the
+                // client does not touch them until `try_push` below publishes the completion.
+                let arena = unsafe { core::slice::from_raw_parts_mut(c.at.arena.as_ptr() as *mut u8, c.at.arena.len()) };
                 let done = serve_one(&mut self.backend, &mut c.slice, self.max_dim, arena, &slot, &mut now_ns);
                 let ring = if cfg!(feature = "isolate-canary") { first.unwrap_or(c.at.done) } else { c.at.done };
                 if let RingStep::DoneWake { addr } = ring.try_push(&done.to_slot()) {

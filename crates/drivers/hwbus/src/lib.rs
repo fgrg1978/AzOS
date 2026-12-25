@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A foreign table refuses an id the native table holds. A topology row overrides native, then foreign. Kconfig `HWBUS_AUTOBIND` is `Auto` or `TopologyOnly` (otherwise "detected, not admitted").
-//! Ids with no ops do not compile. A driver whose ids matched nothing starts nothing. A foreign class server starts only once an id matched. No arch code, no locks, no I/O.
+//! A topology row overrides the native table. Kconfig `HWBUS_AUTOBIND` is `Auto` or `TopologyOnly` (otherwise "detected, not admitted").
+//! Ids with no ops do not compile. A driver whose ids matched nothing starts nothing. No arch code, no locks, no I/O.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 16;
+pub const API_LEVEL: u16 = 18;
 
 pub mod bus;
 pub mod device;
@@ -16,8 +16,8 @@ pub mod record;
 pub mod tables;
 
 pub use bus::{
-    Access, AddError, Binding, Bus, Drivers, Event, Handle, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal,
-    MAX_DEVICES, PROTECTED_RANGES,
+    Access, AddError, Binding, Bus, Drivers, Event, Handle, MemoryCheck, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal,
+    MAX_DEVICES,
 };
 pub use bus::PeerRefusal;
 pub use bus::{BLOCK_FRAMES, HOLDERS, LINKS};
@@ -28,5 +28,3 @@ pub use azos_hwbus_match::pattern;
 pub use pattern::{Pattern, ANY};
 pub use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict};
 pub use tables::{DriverIds, NativeEntry, DRIVERS, NATIVE};
-#[cfg(feature = "foreign")]
-pub use tables::{first_conflict, ForeignEntry};

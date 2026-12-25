@@ -12,7 +12,7 @@ pub(crate) fn check_console_io() {
 }
 
 pub(crate) fn check_paths_and_nul() {
-    // `copy_cstr_from_user` scans for a NUL and never sees the slice length.
+    // `UserCStr` scans for a NUL and never sees the slice length.
     // The wrapper rejects a path with no terminator before the ecall.
     expect_eq(
         b"open(unterminated) -> Invalid from libsys",

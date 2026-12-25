@@ -193,6 +193,22 @@ core::arch::global_asm!(
     "    sd     t4, 232(a0)",
     "    sd     t5, 240(a0)",
     "    sd     t6, 248(a0)",
+    // No host path runs on a guest value. The registers not cleared here are reloaded before the first branch.
+    ".if {exit_clear}",
+    "    li     a1, 0",
+    "    li     a2, 0",
+    "    li     a3, 0",
+    "    li     a4, 0",
+    "    li     a5, 0",
+    "    li     a6, 0",
+    "    li     a7, 0",
+    "    li     t1, 0",
+    "    li     t2, 0",
+    "    li     t3, 0",
+    "    li     t4, 0",
+    "    li     t5, 0",
+    "    li     t6, 0",
+    ".endif",
     // The swap left the guest's `a0` in `sscratch`.
     "    csrr   t0, sscratch",
     "    sd     t0,  80(a0)",
@@ -210,7 +226,7 @@ core::arch::global_asm!(
     "    sd     t0, {htval}(a0)",
     "    csrr   t0, {htinst_csr}",
     "    sd     t0, {htinst}(a0)",
-    // Host stack, then its CSRs. `sstatus` last: it can turn interrupts back on, and they must see the host `stvec` and `sscratch`.
+    // Host stack, then its CSRs and registers. `sstatus` last: it can turn interrupts back on, and the trap entry takes the hart id from `tp`.
     "    ld     sp, {host_sp}(a0)",
     "    ld     t0, 136(sp)",
     "    csrw   stvec, t0",
@@ -218,8 +234,6 @@ core::arch::global_asm!(
     "    csrw   sscratch, t0",
     "    ld     t0, 128(sp)",
     "    csrw   {hstatus_csr}, t0",
-    "    ld     t0, 120(sp)",
-    "    csrw   sstatus, t0",
     "    ld     ra,   0(sp)",
     "    ld     gp,   8(sp)",
     "    ld     tp,  16(sp)",
@@ -235,6 +249,8 @@ core::arch::global_asm!(
     "    ld     s9,  96(sp)",
     "    ld     s10, 104(sp)",
     "    ld     s11, 112(sp)",
+    "    ld     t0, 120(sp)",
+    "    csrw   sstatus, t0",
     "    addi   sp, sp, 160",
     "    ret",
     ".popsection",
@@ -249,6 +265,7 @@ core::arch::global_asm!(
     hstatus_csr = const csr::HSTATUS,
     htval_csr = const csr::HTVAL,
     htinst_csr = const csr::HTINST,
+    exit_clear = const !cfg!(feature = "rv-guest-exit-canary") as u8,
 );
 
 #[cfg(target_arch = "riscv64")]

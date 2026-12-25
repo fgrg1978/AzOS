@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 boundary (`azos_usb::ring3`) against the xHCI mock, through a vendor bulk interface so the boundary itself is under test.
 
-use azos_devif::outcome::{DENIED, OK};
+use azos_devif::outcome::{DENIED, FAULT, OK};
 use azos_usb::class::{Claim, Host, Match, UsbDevice};
 use azos_usb::hw::Memory;
 use azos_usb::ring3::Event;
@@ -376,4 +376,46 @@ fn restart_resets_and_reoffers() {
     assert_eq!(f.port.next_event(), Some(ev));
     let (_again, id2) = f.open(claim, 0x81);
     assert_eq!(id, id2);
+}
+
+/// The kernel's `FAULT` reaches the ring-3 driver, whose window pages stay taken.
+#[test]
+fn unstopped_pipe_keeps_window() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (mut end, id) = f.open(claim, 0x81);
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
+    end.sq.push(Transfer { tag: 1, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 });
+    f.round();
+    f.kernel.borrow().rig.hw.stop_answering();
+    assert_eq!(f.port.session(claim).pipe_close(id as u32).code, FAULT);
+    f.port.mem(claim).free_region(buf);
+    assert!(f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).is_none(), "the window handed out pages the controller may write");
+}
+
+/// The kernel takes a second to answer: the close waits, and the pages come back.
+#[test]
+fn slow_close_is_waited_for() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (_end, id) = f.open(claim, 0x81);
+    f.kernel.borrow_mut().deaf_parks = 100;
+    assert_eq!(f.port.session(claim).pipe_close(id as u32).code, OK);
+    assert!(f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).is_some());
+}
+
+/// The kernel never answers the close: it may still be stopping the pipe.
+#[test]
+fn silent_close_keeps_window() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (mut end, id) = f.open(claim, 0x81);
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
+    end.sq.push(Transfer { tag: 1, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 });
+    f.round();
+    f.kernel.borrow_mut().deaf_parks = u32::MAX;
+    assert_eq!(f.port.session(claim).pipe_close(id as u32).code, FAULT);
+    assert!(f.kernel.borrow().rig.usb.pipe_in_use(id));
+    f.port.mem(claim).free_region(buf);
+    assert!(f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).is_none(), "the window handed out pages the controller may write");
 }

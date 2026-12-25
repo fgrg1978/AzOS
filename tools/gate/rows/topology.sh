@@ -120,7 +120,7 @@ boot_held_row() {
         mcopy -o -i "$img" "$work/$2.tom" ::CAPS.TOM && mcopy -o -i "$img" "$work/$2.sig" ::CAPS.SIG \
             && mcopy -o -i "$img" "$3" ::INADRV.ELF || return 1
         par_ready
-        while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
             -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
@@ -1120,28 +1120,6 @@ gate_rows_effect_lease_coast_on_gravity_canary() {
 host_job host_canary_row "effect lease: coast on gravity canary" topology-tests lease-coast-gravity-canary coast_on_a_gravity_axis_is_refused
 } # gate rows
 
-# gate-slot: host_cfg_row 170
-gate_rows_lx_off_row() {
-# Kconfig FOREIGN_DRIVERS_LX off: topology-tests builds without `foreign-drivers-lx`
-# (no `lx_class` field, key or allowlist), and a row naming a Linux class is refused.
-lx_off_row() { # <label>
-    local label="$1" out
-    ci_tier_skips "$label" && return 0
-    printf "  %-26s" "${label}..."
-    CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/lx-off-topology" \
-        host_cargo out "${REPO_ROOT}/tests/host/topology-tests" test --release --no-default-features --features dev-key \
-        lx_class_refused_when_off
-    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
-    else
-        bad; echo "      the topology without the lx environment does not refuse lx_class"
-        echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-host_job lx_off_row "topology: lx off refuses lx_class"
-host_job host_canary_row "topology: lx off key ignored canary" topology-tests dev-key,lx-off-ignored-canary \
-    lx_class_refused_when_off --no-default-features
-} # gate rows
-
 # gate-slot: host_cfg_row 230
 gate_rows_coreutils_the_utilities_image_holds_only_files_canary() {
 host_job host_canary_row "coreutils: the utilities' image holds only files canary" topology-tests coreutil-grant-canary coreutil_holds_files_and_nothing_else
@@ -1154,15 +1132,9 @@ host_job host_canary_row "ext4: the server's row holds one more partition canary
 } # gate rows
 
 # gate-slot: host_cfg_row 720
-gate_rows_topology_helloc_elf_row_holds_nothing() {
-# The relibc hello's HELLOC.ELF row and the shell's grant (the QEMU rows `relibc: hello`).
-host_job host_feature_row "topology: HELLOC.ELF row holds nothing" topology-tests relibc-hello-test,emit-target-aarch64 helloc_row_native_holds_nothing
-host_job host_feature_row "topology: only the shell starts HELLOC.ELF" topology-tests relibc-hello-test,emit-target-aarch64 only_shell_may_start_helloc
-host_job host_feature_row "topology: HELLOC.ELF passes neverallow" topology-tests relibc-hello-test,emit-target-aarch64 topology_with_helloc_passes_neverallow
+gate_rows_topology_test_image_rows() {
 # The test images the gate starts from the shell (tools/lint/test_images.tsv), one build per gate feature:
 # the row and the shell's grant are there, and the shell starts nothing the table leaves out.
-host_job host_feature_row "topology: test image rows (relibc-hello-test)" topology-tests relibc-hello-test,emit-target-aarch64 test_images_have_row_grant
-host_job host_feature_row "topology: shell launches listed (relibc-hello-test)" topology-tests relibc-hello-test,emit-target-aarch64 shell_launch_tool_or_listed
 host_job host_feature_row "topology: test image rows (linux-abi-test)" topology-tests linux-abi-test test_images_have_row_grant
 host_job host_feature_row "topology: shell launches listed (linux-abi-test)" topology-tests linux-abi-test shell_launch_tool_or_listed
 host_job host_feature_row "topology: test image rows (linux-threads-test)" topology-tests linux-threads-test test_images_have_row_grant
@@ -1275,14 +1247,6 @@ host_job host_canary_row "inspect: device view holders canary" topology-tests de
     the_device_view_goes_to_the_installer_and_the_rpc_server_only
 } # gate rows
 
-# gate-slot: opt_s_canary_row 370
-gate_rows_lx_server_arguments_canary_host() {
-# The manager hands a row's module list to the server as its arguments; the
-# canary drops them at the spawn.
-host_job host_canary_row "lx: server arguments canary (host)" compmgr-tests compmgr-args-canary \
-    a_server_is_started_with_the_modules_its_row_carries
-} # gate rows
-
 # gate-slot: opt_s_canary_row 640
 gate_rows_topology_lax_unprovisioned_canary() {
 # A signed topology that names a device boots, with an unbound policy, on a device
@@ -1298,16 +1262,12 @@ host_job opt_host_row "topology: service edge deadlines at 10 ms" topology-tests
 host_job host_canary_row "topology: service edge deadline canary" topology-tests topo-edge-deadline-ignored-canary inadrv_full_wait
 host_job host_canary_row "topology: usb port selector canary" topology-tests usb-port-ignored-canary \
     a_usb_row_can_name_the_root_port_of_an_on_board_device
-host_job host_canary_row "topology: lx server row caps canary" topology-tests lx-row-caps-canary \
-    an_lx_class_row_holds_no_effect_capability
 host_job host_canary_row "topology: reserved keys canary" topology-tests topo-reserved-canary \
     reserved_keys_are_refused
 host_job host_canary_row "topology: minor registry canary" topology-tests topo-minor-registry-canary \
     read_by_checks_boundary
 host_job host_canary_row "topology: effect lowering canary" topology-tests topo-effect-lower-canary \
     an_effect_row_only_raises
-host_job host_canary_row "topology: lx usb region canary" topology-tests lx-usb-region-canary \
-    lx_row_holds_usb_region
 host_job host_canary_row "topology: image path canary" topology-tests topo-image-dotdot-canary \
     image_dotdot_refused
 host_job host_canary_row "topology: issuer section canary" topology-tests issuer-accept-canary \
@@ -1334,8 +1294,6 @@ host_job host_canary_row "topology: fill undo canary" topology-tests fill-no-und
     rollback_restores_deferred_row
 host_job host_canary_row "topology: capdl skip row canary" topology-tests capdl-skip-row-canary \
     capdl_view_lists_every_cap
-host_job host_canary_row "placement: foreign binding record canary" topology-tests placement-bound-norecord-canary \
-    foreign_binding_is_placement
 host_job host_canary_row "topology: usb default rows canary" topology-tests usb-default-rows-canary \
     the_default_topology_admits_the_on_board_usb_ethernet_and_a_dev_build_everything
 # The CAPS.TOML version (`format = "major.minor"`): one canary per
@@ -1783,13 +1741,6 @@ else
     fi
 fi
 fi; ci_row_end
-} # gate rows
-
-# gate-slot: topology_lx_server 10
-gate_rows_topology_lx_server() {
-# The `lx-server` topology (LXSRV.ELF started, no capability).
-test_host_features "topology(lx-server)" \
-    "${REPO_ROOT}/tests/host/topology-tests" "lx-server,cap-refusal-canary,profile-actuation,ring3-driver-start,qemu-devices"
 } # gate rows
 
 # gate-slot: seccomp_tests_az_modules 110
@@ -2487,14 +2438,42 @@ gate_rows_topology_wrong_device_refused() {
 
     # A deferred row of the signed set that its package fills runs, and the apply counts the row it
     # filled (a package that only fills adds no row); with a filler no package is, the row waits
-    # and the probe never runs. Fixture: tools/gate/relibc_package_disk.sh, modes fill and bad-filler;
-    # the boot and the verdict: `entropy_process_row`, modes F and N.
-    par "riscv64: filled row runs" entropy_process_row "riscv64: filled row runs" riscv64 F
-    par "riscv64: unfilled row waits" entropy_process_row "riscv64: unfilled row waits" riscv64 N
-    par "aarch64: filled row runs" entropy_process_row "aarch64: filled row runs" aarch64 F
-    par "aarch64: unfilled row waits" entropy_process_row "aarch64: unfilled row waits" aarch64 N
-    par "x86_64: filled row runs" entropy_process_row "x86_64: filled row runs" x86_64 F
-    par "x86_64: unfilled row waits" entropy_process_row "x86_64: unfilled row waits" x86_64 N
+    # and the probe never runs. Fixture: tools/gate/package_row_disk.sh; the probe is the native hello.
+    filled_row() { # <label> <isa: rv|arm|x86> <mode: fill|bad-filler>
+        local label="$1" isa="$2" mode="$3" log="" why="" rec floor installed crashed lastlog
+        local base="$ROW_DIR/package-row" name src elf stop="Hello from user-space!"
+        printf "  %-26s" "${label}..."
+        name="$(floor_isa "$isa")"
+        case "$isa" in
+            rv) src="$AZOS_OUT/build/disk-drv.img"; elf="$AZOS_OUT/build/hello.elf" ;;
+            arm) src="$AZOS_OUT/build/disk-aarch64-drv.img"; elf="$AZOS_OUT/build/$name/hello.elf" ;;
+            x86) src="$AZOS_OUT/build/disk-x86_64.img"; elf="$AZOS_OUT/build/$name/hello.elf" ;;
+        esac
+        [ "$mode" = fill ] || stop="[DRVLAUNCH] ROWPROBE.ELF waits for its image (install = deferred)"
+        floor_kernel "$isa" "" "$base.kernel" || { bad; echo "      the $name kernel did not build"; return; }
+        if ! { row_disk "$src" "$base.fat" && floor_set "$isa" "$base.fat"; }; then
+            bad; echo "      make topo-volume failed"; return
+        fi
+        bash tools/gate/package_row_disk.sh "$elf" "$base.fat" "$base.img" "$mode" >"$base.fixture.log" 2>&1 ||
+            { bad; echo "      no package volume: $base.fixture.log"; return; }
+        rm -f "${base:?}.fat"
+        topo_boot "$isa" "$base.kernel" "$base.img" "$ROW_DIR/boot.log" "$stop" 150
+        rm -f "${base:?}.img" "${base:?}.kernel" "${base:?}.kernel.features"
+        if [ -n "$crashed" ]; then why="the kernel crashed"
+        elif ! grep -aqF "$stop" "$log"; then why="no line '$stop'"
+        elif [ "$mode" = fill ]; then
+            grep -aqF '[PKG] 1 package(s) applied: 1 row(s) merged into the topology (in deferred rows)' "$log" || why="the apply did not count the row it filled"
+            ! grep -aqF 'ROWPROBE.ELF waits for its image' "$log" || why="${why:+$why; }the filled row waited"
+        elif grep -aqE '\[compmgr\] start ROWPROBE\.ELF|Hello from user-space!' "$log"; then why="the row no package fills started"
+        fi
+        if [ -z "$why" ]; then ok; rm -f "${log:?}"; else bad; echo "      $why; log kept: $log"; fi
+    }
+    par_row filled_row "riscv64: filled row runs" rv fill
+    par_row filled_row "riscv64: unfilled row waits" rv bad-filler
+    par_row filled_row "aarch64: filled row runs" arm fill
+    par_row filled_row "aarch64: unfilled row waits" arm bad-filler
+    par_row filled_row "x86_64: filled row runs" x86 fill
+    par_row filled_row "x86_64: unfilled row waits" x86 bad-filler
 } # gate rows
 
 # gate-slot: toposign_row 50
@@ -2690,7 +2669,7 @@ PY
             || { bad; echo "      could not write a board seed into the volume"; return; }
         rm -f "$seed"
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ "$isa" = rv ]; then
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
@@ -2713,28 +2692,6 @@ PY
         par_row spawned_node_key "rpcsrv: node_dh answers a spawned service ($isa)" "$isa" ok
         par_row spawned_node_key "rpcsrv: unmeasured spawn canary ($isa)" "$isa" canary
     done
-} # gate rows
-
-# gate-slot: lx_module_row 30
-gate_rows_lx_module_tamper_refused() {
-par_row lx_module_row "lx: module tamper refused"        rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
-par_row lx_module_row "lx: tamper canary (no digest)"    rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
-} # gate rows
-
-# gate-slot: lx_module_row 80
-gate_rows_aarch64_lx_module_tamper_refused() {
-par_row lx_module_row "aarch64 lx: module tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tamper PASS
-par_row lx_module_row "aarch64 lx: tamper canary"             arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-verify-canary" tamper FAIL
-} # gate rows
-
-# gate-slot: lx_module_row 120
-gate_rows_lx_kbuild_module_tamper_refused_rv() {
-par_row lx_module_row "lx: Kbuild module tamper refused (rv)"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
-} # gate rows
-
-# gate-slot: lx_module_row 140
-gate_rows_lx_kbuild_module_tamper_refused_arm() {
-par_row lx_module_row "lx: Kbuild module tamper refused (arm)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        linux-tamper PASS
 } # gate rows
 
 # gate-slot: sup_row 20

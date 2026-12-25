@@ -115,7 +115,7 @@ pub(crate) fn expand_main(attr: TokenStream, item: TokenStream) -> syn::Result<T
         #f
 
         #[no_mangle]
-        pub extern "C" fn _start(_a0: usize, a1: usize) -> ! {
+        pub extern "C" fn _start(_a0: usize, a1: ::azos_libsys::StartupWord) -> ! {
             ::azos_libsys::startup_init(a1);
             #call
         }

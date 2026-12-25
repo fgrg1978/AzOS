@@ -15,6 +15,7 @@ const SERVER: u32 = 7;
 const SERVER_IDX: usize = 3;
 const EP: usize = 5;
 const GEN: u32 = 9;
+const TURN: u32 = 1;
 const LINK: PortLink = PortLink { port: 0x41, epoch: 1, slot: 0 };
 const CALLS_KEY: u64 = 0xCA11;
 
@@ -187,8 +188,8 @@ impl Scene {
     fn unbound(base: usize) -> Self {
         let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         ep_queue::close(EP);
-        let _ = ep_queue::drain(EP, -1, SERVER, |_| {});
-        ep_queue::open(EP, GEN, SERVER);
+        let _ = ep_queue::drain(EP, TURN, -1, SERVER, |_| {});
+        ep_queue::open(EP, GEN, SERVER, TURN);
         Scene { srv: Server::new(Fake::default()), h: Echo::default(), base, _g: g }
     }
 

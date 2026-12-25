@@ -19,6 +19,7 @@ pub(super) const LIBSYS: &[&str] = &[
     include_str!("../../../../../crates/core/libsys/src/lib.rs"),
     include_str!("../../../../../crates/core/libsys/src/pure.rs"),
     include_str!("../../../../../crates/core/rt-core/src/trap.rs"),
+    include_str!("../../../../../crates/core/rt-core/src/checked.rs"),
     include_str!("../../../../../crates/core/libsys/src/task_page.rs"),
     // The foreign-ABI calls (`azos_lx_sys::NAME(..)`), followed as libsys's own.
     include_str!("../../../../../userspace/lib/lx-sys/src/lib.rs"),
@@ -57,13 +58,13 @@ pub(super) const TYPED_MODULES: &[&str] = &[
     "port", "posix", "rand", "ring", "roles", "rv32", "sched", "swap", "thread", "time", "utest",
 ];
 pub(super) const NON_ISSUING_MODULES: &[&str] = &[
-    "call_error", "families", "foreign_abi", "hwcap", "invoke_abi", "ipc_msg_abi", "power",
+    "call_error", "checked", "families", "foreign_abi", "hwcap", "invoke_abi", "ipc_msg_abi", "power",
     "pure", "record", "rights", "spawn", "task_page", "targets", "trace", "trace_abi", "ty",
 ];
 // A path can continue through an associated item of a root type.
 pub(super) const ROOT_TYPE_PATHS: &[&str] = &[
-    "BytesProducer", "Cap", "CapPerms", "CapRef", "Claim", "ClockId", "Lock", "MapFlags", "Move", "MsgDesc", "OpenFlags", "NodeKind",
-    "Prot", "Publish", "RingSleep", "RingStats", "RingStep", "Role", "ServedError", "SockAddr", "SocketKind",
+    "BytesProducer", "Cap", "CapPerms", "CapRef", "Claim", "ClockId", "Lock", "MapFlags", "Move", "MsgDesc", "Name", "OpenFlags",
+    "NodeKind", "Prot", "Publish", "RingSleep", "RingStats", "RingStep", "Role", "ServedError", "SharedMap", "SockAddr", "SocketKind",
     "SpawnReq", "Status", "StopReason",
 ];
 pub(super) fn is_libsys_module(id: &str) -> bool {
@@ -219,6 +220,8 @@ pub(super) const PIPE_REACH: &[(&str, &[&str])] = &[
     // peer); both closed release the region.
     ("close", &["MEMOBJ_END_DROP", "SYS_MO_UNMAP"]),
     ("region_of", &[]),
+    ("capacity", &[]),
+    ("claimed", &[]),
 ];
 pub(super) const TOPOLOGY_SRC: &str = include_str!("../../../../../crates/core/topology/src/builder.rs");
 
@@ -504,6 +507,40 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("third_party/ports/kibi/src/syntax.rs"),
         src!("third_party/ports/kibi/src/azos.rs"),
     ]),
+    // The commands built from uutils: the program, and what the command itself names of `std`.
+    ("CAT.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/cat.rs"),
+        src!("third_party/patches/uu_cat/src/cat.rs"),
+    ]),
+    ("TRUE.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/true.rs"),
+        src!("third_party/vendor/uu_true/src/true.rs"),
+    ]),
+    ("FALSE.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/false.rs"),
+        src!("third_party/vendor/uu_false/src/false.rs"),
+    ]),
+    ("PWD.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/pwd.rs"),
+        src!("third_party/vendor/uu_pwd/src/pwd.rs"),
+    ]),
+    ("BASENAME.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/basename.rs"),
+        src!("third_party/vendor/uu_basename/src/basename.rs"),
+    ]),
+    ("DIRNAME.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/dirname.rs"),
+        src!("third_party/patches/uu_dirname/src/dirname.rs"),
+    ]),
+    ("UUTILS.ELF", Lang::RustStd, &[
+        src!("third_party/ports/uutils/src/bin/uutils.rs"),
+        src!("third_party/patches/uu_cat/src/cat.rs"),
+        src!("third_party/vendor/uu_true/src/true.rs"),
+        src!("third_party/vendor/uu_false/src/false.rs"),
+        src!("third_party/vendor/uu_pwd/src/pwd.rs"),
+        src!("third_party/vendor/uu_basename/src/basename.rs"),
+        src!("third_party/patches/uu_dirname/src/dirname.rs"),
+    ]),
     // The Packages object's installer (the pure half is the library's)
     // and its client tool. The installer is a std program (its package
     // source dials a pinned HTTPS server with `std::net`, userspace/lib/tls).
@@ -552,6 +589,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ]),
     ("REFLEX.ELF", Lang::Rust, &[
         src!("userspace/services/reflex/src/main.rs"),
+        src!("userspace/services/reflex/src/decide.rs"),
         src!("userspace/services/companion_client/src/stopask.rs"),
     ]),
     ("COMPCLI.ELF", Lang::Rust, &[
@@ -600,12 +638,27 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     ]),
     ("NTEST.ELF", Lang::Rust, &[
         src!("userspace/tests/ntest/src/main.rs"),
+        // The frame, the crate's library: no `mod` line of the entry names it.
+        src!("userspace/tests/ntest/src/lib.rs"),
+        src!("userspace/tests/ntest/src/start.rs"),
         src!("userspace/tests/ntest/src/caps.rs"),
         src!("userspace/tests/ntest/src/dirs.rs"),
         src!("userspace/tests/ntest/src/exhaust.rs"),
+        src!("userspace/tests/ntest/src/files.rs"),
         src!("userspace/tests/ntest/src/ipc.rs"),
         src!("userspace/tests/ntest/src/memory.rs"),
         src!("userspace/tests/ntest/src/sched.rs"),
+    ]),
+    // The frame without `start.rs`: this image starts no other.
+    ("NTFILES.ELF", Lang::Rust, &[
+        src!("userspace/tests/ntest/src/bin/ntfiles/main.rs"),
+        src!("userspace/tests/ntest/src/lib.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/cut.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/full.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/names.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/race.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/record.rs"),
+        src!("userspace/tests/ntest/src/bin/ntfiles/tcp.rs"),
     ]),
     ("IPCTEST.ELF", Lang::Rust, &[
         src!("userspace/tests/ipctest/src/main.rs"),
@@ -753,6 +806,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // their own).
     ("AUDIOD.ELF", Lang::Rust, &[
         src!("userspace/services/audiod/src/main.rs"),
+        src!("userspace/services/audiod/src/budget.rs"),
         src!("userspace/services/audiod/src/mixer.rs"),
         src!("userspace/services/audiod/src/server.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
@@ -796,15 +850,12 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // The SSH server: its loop and the pure modules beside it (the protocol
     // engine, the session), the line discipline and the shell's path and
     // request modules it includes, and the allocator it links.
-    ("SSHD.ELF", Lang::Rust, &[
+    ("SSHD.ELF", Lang::RustStd, &[
         src!("userspace/services/sshd/src/main.rs"),
         src!("userspace/services/sshd/src/auth.rs"),
-        src!("userspace/services/sshd/src/kex.rs"),
-        src!("userspace/services/sshd/src/packet.rs"),
         src!("userspace/services/sshd/src/policy.rs"),
         src!("userspace/services/sshd/src/server.rs"),
         src!("userspace/services/sshd/src/session.rs"),
-        src!("userspace/services/sshd/src/wire.rs"),
         src!("userspace/services/termd/src/disc.rs"),
         src!("userspace/services/termd/src/edit.rs"),
         src!("userspace/services/sh/src/path.rs"),
@@ -878,13 +929,6 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         // The trap rings' wire form, the kernel's file that vmmd includes.
         src!("crates/core/hv/src/trapwire.rs"),
     ]),
-    // The Linux driver server skeleton.
-    ("LXSRV.ELF", Lang::Rust, &[
-        src!("userspace/services/lxsrv/src/main.rs"),
-        src!("userspace/services/lxsrv/src/tasks.rs"),
-        // The allocator it links: the calls it issues are the image's.
-        src!("userspace/lib/ualloc/src/native.rs"),
-    ]),
     // The Linux personality's test binary.
     ("LXHELLO.ELF", Lang::LinuxC, &[src!("userspace/tests/lxhello/lxhello.c")]),
 ];
@@ -945,8 +989,13 @@ pub(super) const AUDITED_OPS: &[(&str, u16, &str)] = &[
     ("CAPTEST.ELF", azos_abi::invoke::DOMAIN_SOCKET, "a socket asked without a grant"),
     // Not audit rows: the std file layer names the mutators, which these read-only tools
     // never call; their rows leave the class out, so a call to one is killed.
-    ("RG.ELF", azos_abi::invoke::NODE_MKDIRAT, "the std file layer's mutators, withheld from a read-only tool"),
-    ("FD.ELF", azos_abi::invoke::NODE_MKDIRAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("KIBI.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from an editor that writes in place"),
+    ("RG.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("FD.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("CAT.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("UUTILS.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a read-only tool"),
+    ("PWD.ELF", azos_abi::invoke::NODE_RENAMEAT, "the std file layer's mutators, withheld from a tool that opens nothing"),
+    ("PWD.ELF", azos_abi::invoke::NODE_OPENAT, "the std file layer's open, withheld from a tool that opens nothing"),
 ];
 
 /// Ops an image reaches only as io_ring entries, which the scanner (it

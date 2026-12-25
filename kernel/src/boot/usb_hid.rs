@@ -108,10 +108,9 @@ const LAYOUT: azos_usb::ring3::Layout =
 
 #[cfg(feature = "usb-hid-ring3")]
 const fn driver() -> UsbClassDirect<azos_usb_hid::ring3::Proxy<'static>> {
-    use azos_usb::ring3::{Bridge, View};
+    use azos_usb::ring3::Bridge;
     UsbClassDirect(azos_usb_hid::ring3::Proxy::new(
         Bridge::unarmed(&super::usb::RINGS),
-        View { base: 0, layout: LAYOUT },
         azos_usb_hid::Policy::BUILD,
     ))
 }
@@ -174,7 +173,7 @@ pub(crate) fn arm(index: usize, domain: &dyn azos_dma::DmaDomain, mask: u64) {
 
 #[cfg(feature = "usb-hid-ring3")]
 fn door_task(_arg: usize) {
-    DOOR.run(LAYOUT, super::usb::usb_kick)
+    DOOR.run(super::usb::usb_kick)
 }
 
 #[cfg(feature = "usb-hid-ring3")]
@@ -184,7 +183,7 @@ impl Hid {
         let Some(p) = self.placed else { return };
         let turn = self.class.0.poll(usb, &mut self.guard.over(&mut super::usb::gate::GATE.lock(), &mut self.sink, super::usb::now_ms()));
         if let Some(addr) = turn.wake_driver {
-            azos_ipc::port::notify_wake_kernel(p.obj, (addr - p.view.base) as u32, 1);
+            azos_ipc::port::notify_wake_kernel(p.obj, (addr - p.view.base()) as u32, 1);
         }
         if turn.lost != 0 {
             azos_records::kwarn!("[USB-HID] {} answer(s) for a removed device dropped: the ring-3 driver did not read them", turn.lost);

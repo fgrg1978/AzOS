@@ -24,6 +24,7 @@ mod service;
 use azos_abi::cap::CapPerms;
 use azos_libsys as sys;
 use sys::input_map::EventRing;
+use azos_inspect_lib::{Inspector, WaitingUsb};
 use azos_login::{ended, status, LoginClient, LoginCall};
 use azos_term::MsgDesc;
 use input::Input;
@@ -76,6 +77,8 @@ fn open_input() -> Option<Input<EventRing>> {
 /// No right means no gate and no question. The shell is the component manager's, and a down login service must not take the console. No answer, or a right the row grants that this server does not hold (`LoginRight::Missing`), leaves the console locked.
 struct LoginGate {
     right: LoginRight,
+    /// The public inspect tree, granted where a USB device may wait for an administrator, and mapped at the first look.
+    tree: Option<Inspector<'static>>,
 }
 
 struct Ep(azos_abi::cap::HandleWord);
@@ -117,10 +120,38 @@ impl Gate for LoginGate {
         let LoginRight::Held(ep) = self.right else { return self.right == LoginRight::NotGranted };
         matches!(LoginClient::new(Ep(ep)).end(), Ok(ended::OK))
     }
+
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+        if !azos_limits::USB_APPROVE {
+            return None;
+        }
+        if self.tree.is_none() {
+            self.tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok().and_then(|m| Inspector::from_words(m, None).ok());
+        }
+        self.tree.as_mut()?.waiting_usb(past, ports)
+    }
+
+    fn answer_usb(&mut self, user: [u64; azos_login::NAME_WORDS], credential: [u64; azos_login::CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32 {
+        let LoginRight::Held(ep) = self.right else { return status::NOT_READY };
+        let mut c = LoginClient::new(Ep(ep));
+        let said = if yes { c.allow_usb(user, credential, claim) } else { c.refuse_usb(user, credential, claim) };
+        said.unwrap_or(status::NOT_NOW)
+    }
+
+    fn ssh_key(&mut self, user: [u64; azos_login::NAME_WORDS], credential: [u64; azos_login::CREDENTIAL_WORDS], act: u32, key: [u64; azos_login::KEY_WORDS]) -> [u64; azos_login::KEY_REPLY_WORDS] {
+        // No answer: whether the change was made is not known.
+        let unknown = [status::NOT_KEPT.into(), 0, 0, 0, 0];
+        let LoginRight::Held(ep) = self.right else { return unknown };
+        let mut c = LoginClient::new(Ep(ep));
+        if act == azos_login::key_act::SET && c.offer_key(key).is_err() {
+            return unknown;
+        }
+        c.ssh_key(user, credential, act).unwrap_or(unknown)
+    }
 }
 
 static SERVICE: sys::Claim<Service<Uart, LoginGate>> =
-    sys::Claim::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted }));
+    sys::Claim::new(Service::with_gate(Uart { term: 0 }, LoginGate { right: LoginRight::NotGranted, tree: None }));
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
@@ -143,6 +174,7 @@ fn main() -> ! {
     svc.gate.right = LoginRight::of(sys::call_error::word_of(sys::caps::lookup_endpoint(b"login", CapPerms::WRITE, CapPerms::READ)));
     svc.con.term = sys::caps::lookup_endpoint(b"term", CapPerms::WRITE.union(CapPerms::DUP), CapPerms::READ).map_or(0, sys::Cap::into_raw);
     svc.sak_serial = azos_limits::LOGIN_SAK_SERIAL_BYTE as u8;
+    svc.ssh_keys = azos_limits::CONSOLE_FIRST_USER;
     svc.gate_up();
     let _ = sys::console_write(sys::STDOUT, b"[termd] AzOS terminal server (Terminal on endpoint.term)\n");
     if let Some(inp) = &svc.inp {

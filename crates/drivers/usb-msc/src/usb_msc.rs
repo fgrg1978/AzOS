@@ -55,6 +55,14 @@ pub enum Event {
     Swapped,
 }
 
+/// Which driver has it, as which unit, and the unit's [`Msc::unit_medium_gen`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Medium {
+    driver: usize,
+    unit: u8,
+    gen: u32,
+}
+
 pub struct UsbDisk<'q, M: Memory, C: Clock> {
     /// Its driver, idle while the disk is another device's unit.
     msc: Mutex<Msc<'q, M, C>>,
@@ -71,6 +79,8 @@ pub struct UsbDisk<'q, M: Memory, C: Clock> {
     /// The console said that USB Attached SCSI was given up for Bulk-Only.
     told_bulk_only: AtomicBool,
     medium_gen: AtomicU32,
+    /// The medium the disk was taken into use with ([`UsbDisk::accept`]). No command reaches another.
+    accepted: SpinLock<Option<Medium>>,
     /// Where the disk is and its serial number, since it was last ready. `None` without one.
     name: Mutex<Option<DiskName>>,
 }
@@ -88,7 +98,7 @@ fn power_off_by(now_us: u64) -> u64 {
 
 impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
     pub fn new(msc: Msc<'q, M, C>) -> Self {
-        UsbDisk { msc: Mutex::new(msc), of: SpinLock::new(None), told_full: AtomicBool::new(false), rq: ReqQueue::new(), waiter: DeviceWait::new(), progress: AtomicBool::new(false), shown: AtomicU8::new(0), told_bulk_only: AtomicBool::new(false), medium_gen: AtomicU32::new(0), name: Mutex::new(None) }
+        UsbDisk { msc: Mutex::new(msc), of: SpinLock::new(None), told_full: AtomicBool::new(false), rq: ReqQueue::new(), waiter: DeviceWait::new(), progress: AtomicBool::new(false), shown: AtomicU8::new(0), told_bulk_only: AtomicBool::new(false), medium_gen: AtomicU32::new(0), accepted: SpinLock::new(None), name: Mutex::new(None) }
     }
 
     /// [`UsbDisk::new`] in place. The request queue is `HARTS` x `DEPTH` and passes through neither the caller's frame nor `.rodata`.
@@ -106,6 +116,7 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
             core::ptr::addr_of_mut!((*p).shown).write(AtomicU8::new(0));
             core::ptr::addr_of_mut!((*p).told_bulk_only).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*p).medium_gen).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).accepted).write(SpinLock::new(None));
             core::ptr::addr_of_mut!((*p).name).write(Mutex::new(None));
             &mut *p
         }
@@ -122,6 +133,32 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
             Some((device, unit)) => f(&mut device.msc.lock(), unit),
             None => f(&mut self.msc.lock(), 0),
         }
+    }
+
+    /// Take the medium that is there into use, once nothing is left of the one before it: its data disk and its volume are gone. Until then, and from the
+    /// moment another one comes, every request ends `NoDevice`, also one queued before. `false`: it changed since it was reported, and that is reported next.
+    pub fn accept(&self) -> bool {
+        let there = self.on(|m, unit| {
+            let reported = self.shown.load(Ordering::Acquire) == state_code(State::Ready) && self.medium_gen.load(Ordering::Acquire) == m.unit_medium_gen(unit);
+            let there = reported && m.unit_state(unit) == State::Ready;
+            if there {
+                *self.accepted.lock() = Some(Self::medium(m, unit));
+            }
+            there
+        });
+        if there {
+            self.rq.rearm();
+        }
+        there
+    }
+
+    fn medium(m: &Msc<'q, M, C>, unit: u8) -> Medium {
+        Medium { driver: core::ptr::from_ref(m) as usize, unit, gen: m.unit_medium_gen(unit) }
+    }
+
+    /// Is the medium there the one that was accepted?
+    fn serves(&self, m: &Msc<'q, M, C>, unit: u8) -> bool {
+        *self.accepted.lock() == Some(Self::medium(m, unit))
     }
 
     /// The registry holds this disk's lock for a whole service call.
@@ -334,6 +371,11 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
         *self.name.lock()
     }
 
+    /// Two sticks may have one serial number, and a card is not in the name of its reader.
+    fn still(&self, name: &DiskName) -> bool {
+        self.on(|m, unit| self.serves(m, unit)) && self.name() == Some(*name)
+    }
+
     fn last_call(&self) {
         self.on(|m, _| m.last_call(power_off_by(m.now_us())));
     }
@@ -343,7 +385,7 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
     }
 
     fn claim(&self) -> Claim {
-        match self.on(|m, unit| m.take_on(unit)) {
+        match self.on(|m, unit| if self.serves(m, unit) { m.take_on(unit) } else { Take::Dead }) {
             Take::Granted(tag) => Claim::Tag(tag),
             Take::Busy => Claim::Busy,
             Take::Dead => Claim::Dead,
@@ -351,8 +393,10 @@ impl<M: Memory + Send, C: Clock + Send> HwQueue for UsbDisk<'_, M, C> {
     }
 
     fn start(&self, tag: u8, cmd: &HwCmd<'_>) -> Result<(), ()> {
-        let (r, kick) = self.on(|m, _| {
+        let (r, kick) = self.on(|m, unit| {
             let r = match cmd.op {
+                // It changed since the claim.
+                _ if !self.serves(m, unit) => Err(()),
                 HwOp::Read => m.start_read(tag, cmd.lba, cmd.sectors),
                 HwOp::Write => m.start_write(tag, cmd.lba, cmd.sectors, cmd.fua, cmd.segs),
                 HwOp::Flush => m.start_flush(tag),

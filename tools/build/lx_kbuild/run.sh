@@ -2,31 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
-# Build the crates/drivers/lx/ module set with Linux's Kbuild inside the pinned container
+# Build the Linux images of vsbench's Linux column inside the pinned container
 # (podman on the Mac).
 #
-#   tools/build/lx_kbuild/run.sh build <outdir>   # the three ISAs + the xz fixture
-#   tools/build/lx_kbuild/run.sh image            # build the image (network: apt)
-#   tools/build/lx_kbuild/run.sh check            # exit 0 if a build can run
-#   tools/build/lx_kbuild/run.sh linux <outdir>   # the Linux comparison kernels
-#   tools/build/lx_kbuild/run.sh vsbench [<outdir>]  # the Linux images of vsbench's Linux column (all three ISAs)
+#   tools/build/lx_kbuild/run.sh image                # build the image (network: apt)
+#   tools/build/lx_kbuild/run.sh bootstrap-image      # the same, only from the pinned base
+#   tools/build/lx_kbuild/run.sh check                # exit 0 if a build can run
+#   tools/build/lx_kbuild/run.sh vsbench [<outdir>]   # the images, on the three ISAs
 #
-# `linux` (after `build` into build/lx/kbuild) builds, for riscv64 and aarch64, a Linux
-# kernel from the FULL pinned tree with the modules' exact configuration,
-# lxbench.ko (crates/drivers/lx/glue/bench) and an initramfs holding the same xz_dec.ko and
-# XZTEST.XZ the AzOS volume carries: the "same QEMU, same .ko" baseline
-#. The full tree is streamed with `git archive` from
-# the checkout's object store (the sparse checkout is not widened).
+# `vsbench` builds the kernels tools/bench/vsbench_linux.conf names (defconfig plus
+# tools/bench/vsbench_linux_in.sh's options) into <outdir> (default
+# $AZOS_OUT/build/vsbench-linux); one that is there is not rebuilt. The full pinned tree is
+# streamed from the object store, so the sparse tree on disk stays as it is.
+# Every build runs with --network=none.
 #
-# `build` exits 3 and prints "SKIP: <reason>" when it cannot run here: no
-# podman, the podman machine is down, the image is not built, or no fetched
-# Linux tree at the pin. LX_LINUX_SRC points at a fetched tree elsewhere
-# (default third_party/linux; the iCloud checkout cannot hold one, so a gate
-# run from it sets LX_LINUX_SRC to a worktree's tree).
-# `vsbench` builds, from the same full pinned tree, the kernels tools/bench/vsbench_linux.conf
-# names (defconfig plus tools/bench/vsbench_linux_in.sh's options), into
-# <outdir> (default $AZOS_OUT/build/vsbench-linux); one that is there is not rebuilt.
-# Every Kbuild run is --network=none and mounts the tree read-only.
+# It exits 3 and prints "SKIP: <reason>" when it cannot run here: no podman, the podman
+# machine is down, the image is not built, or no fetched Linux tree at the pin.
+# LX_LINUX_SRC points at a tree fetched elsewhere (default third_party/linux).
 set -euo pipefail
 # Outputs live under $AZOS_OUT (tools/lib/out_dir.py), never in the checkout.
 AZOS_OUT="${AZOS_OUT:-$(python3 "$(dirname "$0")/../../lib/out_dir.py")}"; export AZOS_OUT
@@ -35,14 +27,6 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 src="${LX_LINUX_SRC:-$root/third_party/linux}"
 podman="${PODMAN:-podman}"
 tag="azos-lx-kbuild:$(shasum -a 256 "$here/Containerfile" | cut -c1-12)"
-# The upstream modules, as SYMBOL=path/in/tree.ko (the RFC 8.1 validated list).
-modules=(XZ_DEC=lib/xz/xz_dec.ko)
-# The filesystem set (the ext4 slice), in load order:
-# built in the same configuration, written to <isa>/fs/, and gated by the
-# recorded list of imports nothing provides yet (crates/drivers/lx/FS_EXT4_UNRESOLVED), not
-# by the validated set's rule. ext4 selects JBD2, CRC16, BUFFER_HEAD,
-# FS_IOMAP; FS_MBCACHE defaults to m with it; CRC32 is built into the base.
-fs_modules=(fs:CRC16=lib/crc/crc16.ko fs:FS_MBCACHE=fs/mbcache.ko fs:JBD2=fs/jbd2/jbd2.ko fs:EXT4_FS=fs/ext4/ext4.ko)
 
 skip() { echo "SKIP: $*"; exit 3; }
 
@@ -80,7 +64,7 @@ image)
     } > "$here/IMAGE"
     echo "lx-kbuild: image $tag; recorded in tools/build/lx_kbuild/IMAGE"
     ;;
-check|build|linux|vsbench)
+check|vsbench)
     usable
     "$podman" image exists "$tag" || skip "image $tag not built (make lx-kbuild-image; needs the network once)"
     [ -f "$src/Makefile" ] || skip "no Linux tree at $src (tools/build/third_party_fetch.sh linux in a checkout outside iCloud, or set LX_LINUX_SRC)"
@@ -88,50 +72,15 @@ check|build|linux|vsbench)
     head="$(git -C "$src" rev-parse HEAD 2>/dev/null || true)"
     [ "$head" = "$pin" ] || skip "Linux tree at $src is $head, the pin is $pin"
     [ "$1" = check ] && exit 0
-    if [ "$1" = vsbench ]; then
-        out="${2:-$AZOS_OUT/build/vsbench-linux}"
-        mkdir -p "$out"; out="$(cd "$out" && pwd)"
-        for pair in riscv:Image-riscv64 arm64:Image-aarch64 x86_64:bzImage-x86_64; do
-            [ -f "$out/${pair#*:}" ] && { echo "vsbench: ${pair#*:} is there"; continue; }
-            git -C "$src" archive --format=tar "$pin" | "$podman" run -i --rm --network=none \
-                -v "$root/tools/bench:/vs:ro" -v "$out:/out" "$tag" \
-                sh -c 'mkdir -p /work/linux && tar -x -C /work/linux && sh /vs/vsbench_linux_in.sh "$1"' sh "${pair%%:*}"
-        done
-        exit 0
-    fi
-    if [ "$1" = linux ]; then
-        out="${2:?usage: run.sh linux <outdir>}"
-        mods="$AZOS_OUT/build/lx/kbuild"
-        [ -f "$mods/SHA256SUMS" ] || { echo "run.sh linux: build the modules first (run.sh build $mods)" >&2; exit 1; }
-        rm -rf "$out"; mkdir -p "$out"; out="$(cd "$out" && pwd)"
-        for arch in riscv arm64; do
-            git -C "$src" archive --format=tar "$pin" | "$podman" run -i --rm --network=none \
-                -v "$here:/cfg:ro" -v "$root/crates/drivers/lx/glue:/glue:ro" -v "$mods:/mods:ro" \
-                -v "$root/userspace/tests/lxbench:/bench-src:ro" -v "$out:/out" "$tag" \
-                sh -c 'mkdir -p /work/linux && tar -x -C /work/linux && sh /cfg/kbuild-in.sh linux "$@"' sh "$arch" "${modules[@]}" "${fs_modules[@]}"
-        done
-        exit 0
-    fi
-    out="${2:?usage: run.sh build <outdir>}"
-    rm -rf "$out"; mkdir -p "$out"
-    out="$(cd "$out" && pwd)"
-    run() {
-        "$podman" run --rm --network=none -v "$src:/src:ro" -v "$here:/cfg:ro" \
-            -v "$root/crates/drivers/lx/glue:/glue:ro" -v "$out:/out" "$tag" sh /cfg/kbuild-in.sh "$@"
-    }
-    run riscv "${modules[@]}" "${fs_modules[@]}"
-    run arm64 "${modules[@]}" "${fs_modules[@]}"
-    run x86_64 "${modules[@]}" "${fs_modules[@]}"
-    mv "$out/riscv" "$out/riscv64"; mv "$out/arm64" "$out/aarch64"
-    python3 "$here/xz_fixture.py" > "$out/xztest.bin"
-    run xz /out/xztest.bin /out/XZTEST.XZ
-    # The gate's canary volume: a valid stream of a DIFFERENT plaintext (seed
-    # 1), so a server that accepted any clean decode would still pass.
-    python3 "$here/xz_fixture.py" 1 > "$out/xzother.bin"
-    run xz /out/xzother.bin /out/XZOTHER.XZ
-    (cd "$out" && shasum -a 256 riscv64/*.ko aarch64/*.ko x86_64/*.ko riscv64/fs/*.ko aarch64/fs/*.ko x86_64/fs/*.ko riscv64/SOURCES aarch64/SOURCES x86_64/SOURCES XZTEST.XZ XZOTHER.XZ > SHA256SUMS)
-    cat "$out/SHA256SUMS"
+    out="${2:-$AZOS_OUT/build/vsbench-linux}"
+    mkdir -p "$out"; out="$(cd "$out" && pwd)"
+    for pair in riscv:Image-riscv64 arm64:Image-aarch64 x86_64:bzImage-x86_64; do
+        [ -f "$out/${pair#*:}" ] && { echo "vsbench: ${pair#*:} is there"; continue; }
+        git -C "$src" archive --format=tar "$pin" | "$podman" run -i --rm --network=none \
+            -v "$root/tools/bench:/vs:ro" -v "$out:/out" "$tag" \
+            sh -c 'mkdir -p /work/linux && tar -x -C /work/linux && sh /vs/vsbench_linux_in.sh "$1"' sh "${pair%%:*}"
+    done
     ;;
 *)
-    echo "usage: $0 image | bootstrap-image | check | build <outdir> | linux <outdir> | vsbench [<outdir>]" >&2; exit 2 ;;
+    echo "usage: $0 image | bootstrap-image | check | vsbench [<outdir>]" >&2; exit 2 ;;
 esac

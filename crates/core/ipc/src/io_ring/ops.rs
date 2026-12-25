@@ -53,8 +53,9 @@ pub struct IoRingOps {
     /// in `owner_tid`'s table (`WRITE`, with containment) as the typed call
     /// does, record a refusal as it does, and queue the bytes of `data` on the
     /// socket WITHOUT waiting (no ARP or window wait): `Ok(bytes queued)`,
-    /// `Ok(0)` for a closed window, `Err` for a refusal.
-    pub net_send:      fn(owner_tid: u32, cap: u64, data: SharedWindow<'_>) -> OpResult,
+    /// `Ok(0)` for a closed window, `Err` for a refusal. `label` is the provenance of the bytes: what the
+    /// owner had read when it published the entry.
+    pub net_send:      fn(owner_tid: u32, cap: u64, data: SharedWindow<'_>, label: u32) -> OpResult,
     /// `NODE_RECV` below the trap: resolve the `Cap<Socket>` handle `cap` in
     /// `owner_tid`'s table (`READ`) as the typed call does, record a refusal as
     /// it does, and take at most `buf.len()` bytes off the socket into `buf` WITHOUT
@@ -192,7 +193,8 @@ pub struct IoRingOps {
     /// refusal made before the interface ran, and, when the refusal has a
     /// receipt (an expired `deadline`: the pass's, 0 = none), `rep` holding the
     /// words of [`azos_abi::io_ring::CALL_REFUSED_WORDS`] for the entry's window.
-    pub idl_call:      fn(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32>,
+    /// `label` is the label of the data the entry works on: the interface and its effects are judged on it.
+    pub idl_call:      fn(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, label: u32, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32>,
     /// `NODE_ACCEPT` below the trap: resolve the listener `cap` in `owner_tid`'s
     /// table (`READ`) as the typed call does, then take one waiting connection, stamp it the owner's and mint its
     /// `Cap<Socket>` into the owner's table: `Some(Ok(handle))`, `None` when no
@@ -204,8 +206,8 @@ pub struct IoRingOps {
     /// `Ok(0)` done (a datagram socket), `Ok(a)` with `a > 0` a handshake
     /// running that `a` names (the entry parks), `Ok` with a negative status
     /// for the stack's refusal (the egress gate), `Err` for a refusal before
-    /// anything was started.
-    pub net_connect:   fn(owner_tid: u32, cap: u64, req: &azos_abi::net::ConnectReq) -> OpResult,
+    /// anything was started. `label` as in [`Self::idl_call`], for the egress gate.
+    pub net_connect:   fn(owner_tid: u32, cap: u64, req: &azos_abi::net::ConnectReq, label: u32) -> OpResult,
     /// A look at the connect `attempt` names: `None` while its handshake runs
     /// and `deadline_ns` (`u64::MAX`: none of its own) has not passed; else
     /// `Some(Ok(0))` connected, `Some(Ok(TimedOut))` past the deadline (that

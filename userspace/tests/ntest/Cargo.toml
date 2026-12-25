@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Native system test from ring 3: one image that checks a kernel area per module and starts copies of itself, with only the grants each needs, as the other side of a check."
+description = "Native system test from ring 3: one image that checks a kernel area per module and starts copies of itself, with only the grants each needs, as the other side of a check; a second image is the child of the file and stream checks."
 
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
@@ -20,3 +20,7 @@ panic = "abort"
 
 # Keeps the crate out of any workspace above it, as userspace/tests/abitest.
 [workspace]
+
+# The FAT32 images this crate builds (tools/build/gen_userspace_kconfig.py).
+[package.metadata.azos]
+images = ["NTEST.ELF", "NTFILES.ELF"]

@@ -54,7 +54,8 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
     let Some(row) = row else { return };
     let caps = t.caps_of(row);
     let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
-    let n = 5 + coreutil as usize;
+    let commands: Vec<_> = azos_topology::builder::COMMANDS.iter().filter(|c| c.carried && (c.for_logins || coreutil)).map(|c| c.image).collect();
+    let n = 5 + coreutil as usize + commands.len();
     assert_eq!(caps.len(), n + 1, "entropy, the keystore, the volume, the tool launch(es), the logins view, the network");
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].target.as_bytes()), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..]));
     assert_eq!(
@@ -77,7 +78,8 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
         (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.logins"[..])
     );
     let launches: Vec<_> = caps.iter().filter(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC).collect();
-    assert_eq!(launches.len(), 1 + coreutil as usize, "a login starts the read-only tool image, and the write one only by Kconfig");
+    assert_eq!(launches.len(), 1 + coreutil as usize + commands.len(), "a login starts the read-only tool images, and the write one only by Kconfig");
+    assert!(commands.iter().all(|i| launches.iter().any(|c| c.target.as_bytes() == *i)), "a command it may start has no grant");
     assert!(caps.iter().all(|c| !c.transfer), "nothing it holds can be passed on");
     assert!(row.start, "the kernel starts it with the row");
     assert!(t.exports_of(row).is_empty());
@@ -133,7 +135,9 @@ fn the_ssh_row_starts_the_write_tools_only_when_the_option_says_so() {
     assert!(!off.iter().any(|c| is_exec(c, b"COREUTIL.ELF")), "a login can start the tool whose row writes the volume");
     let on = azos_topology::builder::sshd_caps(true);
     assert!(on.iter().any(|c| is_exec(c, b"COREUTIL.ELF")));
-    assert_eq!(on.len(), off.len() + 1, "the option adds the one launch grant and nothing else");
+    let more = azos_topology::builder::COMMANDS.iter().filter(|c| c.carried && !c.for_logins).count();
+    assert_eq!(on.len(), off.len() + 1 + more, "the option adds launch grants and nothing else");
+    assert!(on.iter().filter(|c| !off.iter().any(|o| o.target == c.target)).all(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC));
 }
 
 #[test]
@@ -181,14 +185,14 @@ fn the_builders_signer_mask_is_the_interfaces() {
 }
 
 /// **The builder's copy of the login mask is the interface's**: `login`,
-/// `login_drop` and `first_user`, and nothing a signer or a key user needs.
+/// `login_drop`, `first_user`, `ssh_key` and `device_answer`, and nothing a signer or a key user needs.
 ///
 /// **Canary.** Move `login` in the trait (or change the builder's constant): red.
 #[test]
 fn the_builders_login_mask_is_the_interfaces() {
     assert_eq!(azos_topology::builder::KEYS_LOGIN_OPS, azos_devif::keys::LOGIN_OPS);
     let bit = |name: &str| azos_devif::KeysIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
-    assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login") | bit("login_drop") | bit("first_user"));
+    assert_eq!(azos_devif::keys::LOGIN_OPS, bit("login") | bit("login_drop") | bit("first_user") | bit("ssh_key") | bit("device_answer"));
     assert_eq!(azos_devif::keys::LOGIN_OPS & azos_devif::keys::SIGNER_OPS, 0);
 }
 

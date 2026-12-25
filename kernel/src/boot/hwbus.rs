@@ -550,7 +550,7 @@ pub(crate) fn attach_i6300esb(
         hwbus::ProbeError::Failed
     })?;
     let bar0 = bars[0];
-    let sized = f.bars[..f.bar_count].iter().flatten().any(|b| b.index == 0 && b.size >= t::BAR0_BYTES);
+    let sized = f.bar_len(0) >= t::BAR0_BYTES;
     if bar0 == 0 || !sized {
         azos_records::kerr!("[WDT] 6300ESB {}: BAR 0 is not a memory BAR of {} bytes", f.bdf, t::BAR0_BYTES);
         return Err(hwbus::ProbeError::Failed);
@@ -921,18 +921,12 @@ impl Sink for Console {
             Event::Bound { dev, choice, .. } => match choice {
                 Choice::Native(n) => kprintln!(
                     "[HWBUS] {} {} base={:#x} irq={} bound {}", dev.name.as_str(), Ident(dev), dev.base, dev.irq, n),
-                #[cfg(feature = "lx-server")]
-                Choice::Foreign { class, module } => kprintln!(
-                    "[HWBUS] {} {} base={:#x} irq={} bound linux/{} ({})",
-                    dev.name.as_str(), Ident(dev), dev.base, dev.irq, class, module),
             },
             Event::ProbeFailed { dev, driver, err, .. } => azos_records::kwarn!(
                 "[HWBUS] {} {} probe of {} failed: {:?}", dev.name.as_str(), Ident(dev), driver, err),
             Event::NotAdmitted { h, dev, natural, why } => {
                 let (what, who) = match natural {
                     Some(Choice::Native(n)) => ("native", *n),
-                    #[cfg(feature = "lx-server")]
-                    Some(Choice::Foreign { class, .. }) => ("linux", *class),
                     None => ("-", "-"),
                 };
                 kprintln!(
@@ -965,7 +959,7 @@ impl Sink for Console {
     }
 }
 
-/// The text of a binding: the native driver, or `linux/<class>/<module>`.
+/// The text of a binding: the native driver.
 struct BindingName<'a>(&'a Binding);
 
 impl core::fmt::Display for BindingName<'_> {
@@ -973,8 +967,6 @@ impl core::fmt::Display for BindingName<'_> {
         match self.0 {
             Binding::None => f.write_str("-"),
             Binding::Native(n) => f.write_str(n.as_str()),
-            #[cfg(feature = "lx-server")]
-            Binding::Foreign { class, module } => write!(f, "linux/{}/{}", class.as_str(), module.as_str()),
         }
     }
 }
@@ -1014,10 +1006,6 @@ fn current_rows() -> ([Row<'static>; MAX_ROWS], usize) {
 fn with_rules<R>(f: impl FnOnce(&Rules<'_>) -> R) -> R {
     let (rows, n) = current_rows();
     let rules = Rules::new(NATIVE, &rows[..n], Policy::BUILD);
-    // The Linux table exists only in an image that carries Linux drivers at
-    // all (Kconfig FOREIGN_DRIVERS_LX: never on a small board).
-    #[cfg(feature = "lx-server")]
-    let rules = rules.with_foreign(azos_lx_ids::LINUX, cfg!(feature = "lx-server-per-device"));
     f(&rules)
 }
 
@@ -1107,27 +1095,43 @@ fn dt_memory(dtb_ptr: usize, f: &mut dyn FnMut(u64, u64)) -> bool {
     unsafe { azos_dtb::dtb_memory(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8, f).is_some() }
 }
 
-/// Mark all memory, the kernel image and the platform's own registers as ranges no device window may overlap, and how ring 3
-/// maps windows. The device tree names them, or the tables `FIRMWARE_WINDOWS` reads. What cannot be listed or recorded costs
-/// ring 3 every window.
+/// What the pages of a window ring 3 asks for hold, by the check every device window passes.
+fn memory_refusal(base: u64, len: u64, own: Option<hwbus::WindowRefusal>) -> Option<hwbus::WindowRefusal> {
+    use azos_mm::vmm::{check_device_window, DeviceWindowRefusal as Mm, SpanKind, WindowKind};
+    use azos_drv_bus::hwbus::WindowRefusal;
+    let own = match own {
+        Some(WindowRefusal::Ram) => Some(SpanKind::Memory),
+        Some(WindowRefusal::OtherDevice) => Some(SpanKind::Fixed),
+        _ => None,
+    };
+    match check_device_window(WindowKind::Task(own), base as usize, len as usize, azos_arch::PAGE_SIZE) {
+        Ok(_) => None,
+        Err(Mm::Memory) => Some(WindowRefusal::Ram),
+        Err(Mm::KernelImage) => Some(WindowRefusal::KernelImage),
+        Err(Mm::Fixed) => Some(WindowRefusal::OtherDevice),
+        Err(Mm::Empty | Mm::Wraps | Mm::TooLarge | Mm::Unchecked) => Some(WindowRefusal::Unchecked),
+    }
+}
+
+/// Tell the device-window check what the firmware calls memory and what it keeps, and the bus to ask it and how ring 3 maps windows.
+/// The device tree names them, or the tables `FIRMWARE_WINDOWS` reads. What cannot be listed or recorded costs ring 3 every window.
 fn protect_memory_windows(dtb_ptr: usize) {
     use azos_drv_bus::hwbus::WindowRefusal;
-    // SAFETY: linker symbols; only their addresses are taken.
-    let (start, end) = unsafe {
-        (azos_mm::addr::virt_to_phys(&crate::_text_start as *const u8 as usize),
-         azos_mm::addr::virt_to_phys(&crate::_kernel_end as *const u8 as usize))
-    };
+    use azos_mm::vmm::{note_span, SpanKind};
     let ok = hwbus::with(|b| {
         b.set_user_pages(azos_arch::PAGE_SIZE as u64, super::dma::ring3_unconfined());
         b.set_confinement(super::dma::device_confinable);
         b.set_group_peers(super::dma::same_group);
-        let mut ok = b.protect(start as u64, end.saturating_sub(start) as u64, WindowRefusal::KernelImage);
+        b.set_memory_check(memory_refusal);
+        let mut ok = true;
+        let mut note = |kind, base: u64, size: u64| ok &= note_span(kind, base as usize, base.saturating_add(size) as usize);
         let listed = match crate::boot_hooks::FIRMWARE_WINDOWS {
             Some(list) => list(&mut |why, base, size| match why {
-                WindowRefusal::Ram | WindowRefusal::OtherDevice => ok &= b.protect(base, size, why),
+                WindowRefusal::Ram => note(SpanKind::Memory, base, size),
+                WindowRefusal::OtherDevice => note(SpanKind::Fixed, base, size),
                 _ => b.protect_block(b"", Some(why), &[(base, size)], true),
             }),
-            None => dt_memory(dtb_ptr, &mut |base, size| ok &= b.protect(base, size, WindowRefusal::Ram)),
+            None => dt_memory(dtb_ptr, &mut |base, size| note(SpanKind::Memory, base, size)),
         };
         ok &= listed;
         if !ok {
@@ -1137,7 +1141,7 @@ fn protect_memory_windows(dtb_ptr: usize) {
     });
     if !ok {
         azos_records::kerr!("[HWBUS] the machine's memory is not all known (HWBUS_PROTECTED_RANGES {}): every device window is refused to ring 3",
-                            hwbus::PROTECTED_RANGES);
+                            azos_limits::HWBUS_PROTECTED_RANGES);
     }
     if crate::boot_hooks::FIRMWARE_WINDOWS.is_none() && dtb_ptr != 0 {
         protect_core_blocks(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8);
@@ -1309,19 +1313,6 @@ pub(crate) fn enumerate_firmware(dtb_ptr: usize) {
     // handles are the same with it or without it.
     #[cfg(feature = "gpio-soft-expander")]
     add(Device::dt("gpio-soft", b"azos,soft-gpio", 0, 0, 0));
-
-    // The skeleton server's test leaves (`crates/drivers/lx/FIXTURE_IDS`): one
-    // node per leaf, which the bus matches to the leaf's module and class. A
-    // server's module list is what the bus admitted, so without the second node
-    // (gate canary `lx-skel-xz-absent`) the base and its decompression test are
-    // neither handed to the server nor verified for it.
-    #[cfg(feature = "lx-server")]
-    {
-        add(Device::dt("lx-test", b"azos,lx-test", 0, 0, 0));
-        if !canary!("lx-skel-xz-absent") {
-            add(Device::dt("lx-xz", b"azos,lx-xz", 0, 0, 0));
-        }
-    }
 
     report_refused_windows(false);
     run_stage(&super::driver_records::pinned, KernelEnv::plain());
@@ -1591,27 +1582,6 @@ pub(crate) fn settle(later: &[&str]) {
         if refused != 0 { " (the table was full: some devices are not listed)" } else { "" });
 }
 
-/// The kernel refused the module list of the Linux class `class` whole
-/// (`azos_syscall::module_ops::class_list`): its devices are taken back from
-/// the class and each refusal is said and recorded (`DeviceAdmission` why 5).
-#[cfg(feature = "lx-server")]
-pub(crate) fn refuse_linux_class(class: &str) {
-    with_rules(|rules| hwbus::Locked.refuse_foreign_class(class, rules, &mut Console));
-}
-
-/// The server of row `row` starts because the bus bound a device of its Linux
-/// class `class`: the placement record of that binding, as a native driver's
-/// move has one (`placement::record_bound`), naming the device. `false` when
-/// no device of the class is bound (the row does not start).
-#[cfg(feature = "lx-server")]
-pub(crate) fn place_linux_class(row: u32, class: &str) -> bool {
-    let bound = azos_drv_bus::hwbus::with(|b| b.foreign_class_bound(class).and_then(|h| Some((h, b.get(h)?.dev))));
-    let Some((h, dev)) = bound else { return false };
-    let id = azos_topology::placement::record_bound(row, h.0, ident_key(&dev));
-    kprintln!("[HWBUS] {} {} placed: linux/{} serves it from row {} (decision {})", dev.name.as_str(), Ident(&dev), class, row, id);
-    true
-}
-
 /// The topology is installed: run the decision again under its rows. A
 /// signed topology that admits fewer devices than the built-in one asked for
 /// takes effect on the drivers that can let go; a disk with a mounted volume
@@ -1641,40 +1611,38 @@ pub(crate) fn sync_volumes() {
     }
 }
 
-/// The device step of a system suspend. The mounted volumes are made durable
-/// first (FAT32's flush runs on `fs-wb`, so before it is held), then FAT32's
-/// write-back and swap are held so nothing is written while the disk is down, then every
-/// kernel device goes down through its record, newest bind first, all or
-/// nothing (`Access::quiesce`: what each was given finishes first; `Err(n)`
-/// with the ones already down back up). A volume that would not sync keeps its
-/// dirty data in its cache, written after the resume.
+/// The storage step of a system suspend, after [`sync_volumes`] (FAT32's flush runs on `fs-wb`, so before it is held) and
+/// before any ring-3 driver is told: FAT32's write-back and swap are held, so nothing is written while a disk is down.
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
-pub(crate) fn quiesce() -> Result<(), u32> {
-    sync_volumes();
+pub(crate) fn hold_storage_writers() {
     if !super::fs_wb_hold(true) {
         azos_records::kwarn!("[PM] suspend: the write-back pass did not end in time: its writes wait for the disk");
     }
     if !super::swap::hold_for_suspend() {
         azos_records::kwarn!("[PM] suspend: a swap step did not end in time: it waits for the disk");
     }
-    let mut env = KernelEnv::plain();
-    let downed = hwbus::Locked.quiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console);
-    if downed.is_err() {
-        super::swap::release_after_suspend();
-        super::fs_wb_hold(false);
-    }
-    downed
 }
 
-/// Undo [`quiesce`]: the devices back, oldest bind first, then the
-/// write-back let go. How many devices did not come back.
+/// Undo [`hold_storage_writers`], once every driver runs again.
+#[cfg(any(feature = "system-suspend", feature = "ktest"))]
+pub(crate) fn release_storage_writers() {
+    super::swap::release_after_suspend();
+    super::fs_wb_hold(false);
+}
+
+/// The device step of a system suspend: every kernel device goes down through its record, newest bind first, all or
+/// nothing (`Access::quiesce`: what each was given finishes first; `Err(n)` with the ones already down back up).
+#[cfg(any(feature = "system-suspend", feature = "ktest"))]
+pub(crate) fn quiesce() -> Result<(), u32> {
+    let mut env = KernelEnv::plain();
+    hwbus::Locked.quiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console)
+}
+
+/// Undo [`quiesce`]: the devices back, oldest bind first. How many devices did not come back.
 #[cfg(any(feature = "system-suspend", feature = "ktest"))]
 pub(crate) fn unquiesce() -> u32 {
     let mut env = KernelEnv::plain();
-    let failed = hwbus::Locked.unquiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console);
-    super::swap::release_after_suspend();
-    super::fs_wb_hold(false);
-    failed
+    hwbus::Locked.unquiesce(&mut Records { records: &RECORDS, env: &mut env }, &mut Console)
 }
 
 

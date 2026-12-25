@@ -38,6 +38,12 @@ fn install_boot_seed() {
     azos_crypto::ct::secure_zero(&mut seed);
 }
 
+// A boot that waits for a seed needs a source that can give one.
+const _: () = assert!(
+    azos_limits::ENTROPY_CREDITED || !azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED,
+    "ENTROPY_UNSEEDED_FAIL_CLOSED with no credited entropy source: this image would never seed its pool"
+);
+
 const CREDIT_JITTER: bool = azos_limits::ENTROPY_JITTER_ASSESSED && azos_limits::ENTROPY_JITTER_SOURCE_CREDIT;
 
 fn mix_jitter(deadline: Option<u64>) -> usize {
@@ -74,7 +80,7 @@ pub(super) fn install_jitter() {
 /// Mixed as Kconfig `ENTROPY_CPU_SOURCE` says: `credit` (the default: each instruction at its own rate, `azos_arch_api::entropy::Source::credit`, RDSEED and RNDRRS 1:1, Zkr ES16 1:2, RDRAND 0), `mix-only`, or `off` (never read).
 /// The draw is twice the seed (`DRAW_PER_CREDIT`), so Zkr alone seeds the pool. A CPU with no such instruction, or one its extension choice leaves at `n`, reads nothing.
 /// Canary `entropy-cpu-skip`: the CPU source is not drawn.
-/// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's; credit only from an on-die TPM or `TPM_BUS_TRUSTED`, `tpm::credit`). The same step starts it, extends the kernel image into its PCR and brings up the OTA floor's NV index.
+/// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's; credit only from an on-die TPM or `TPM_BUS_TRUSTED`, `tpm::credit`). The same step starts it, extends the kernel image into its PCR and brings up the stop state's and the security log's NV indexes; the floors' wait for [`install_floors`].
 pub(crate) fn install_entropy(dtb_ptr: usize) {
     azos_caps::cap_store::set_isa_code(super::isa::ISA_CODE);
     use azos_arch_api::entropy::CpuCredit;
@@ -85,8 +91,13 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
     let virtio = read_seed(&mut seed[..crate::boot::entropy_pool::POOL_SEED_BYTES]);
     match virtio {
         SeedRead::Read(n) => {
-            crate::boot::entropy_pool::pool_mix(&seed[..n], n);
-            kprintln!("[ENTROPY] pool seeded: {} bytes from virtio-rng", n);
+            let credited = if azos_limits::ENTROPY_OUTSIDE_CREDIT { n } else { 0 };
+            crate::boot::entropy_pool::pool_mix(&seed[..n], credited);
+            if credited != 0 {
+                kprintln!("[ENTROPY] pool seeded: {} bytes from virtio-rng", n);
+            } else {
+                kprintln!("[ENTROPY] virtio-rng: {} bytes mixed, not credited (ENTROPY_OUTSIDE_CREDIT)", n);
+            }
         }
         SeedRead::NotPresent => {}
         SeedRead::Failed(why) => azos_records::kerr!(
@@ -135,19 +146,12 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
                 }
             }
         }
-        if up {
-            crate::boot::tpm::install_nv();
-        }
+        crate::boot::tpm::install_nv(up);
     }
     #[cfg(not(feature = "tpm"))]
     let _ = dtb_ptr;
-    #[cfg(feature = "key-rotation")]
-    if !azos_ota::key_floor::keys_active() {
-        azos_records::kwarn!("[OTA] key floor: bootmeta-only: whoever can write the volume can lower the key set's floors");
-        azos_decision::record_fallback(azos_decision::Guard::KeyFloorOnVolume, azos_decision::Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
-    }
     crate::boot::measure::kernel();
-    if matches!(virtio, SeedRead::NotPresent) && !azos_crypto::entropy::seeded() {
+    if (matches!(virtio, SeedRead::NotPresent) || !azos_limits::ENTROPY_OUTSIDE_CREDIT) && !azos_crypto::entropy::seeded() {
         azos_records::kwarn!("[ENTROPY] pool unseeded: no entropy device or boot source seeded it");
     }
     if azos_limits::ALLOC_RANDOM {
@@ -214,6 +218,19 @@ pub(crate) fn finish_entropy_boot() {
         azos_records::kerr!("[SEC] Stack canary FAILED: the canary was refused");
     }
     azos_crypto::ct::secure_zero(&mut c);
+}
+
+/// The rollback floors the TPM holds. After [`finish_entropy_boot`]: an index that an earlier loader or kernel defined is
+/// believed only in a session with a key from the seeded pool, and the persisted seed may be what seeds it. Before the
+/// volume is mounted: BOOTMETA and the key set are read against these floors.
+pub(crate) fn install_floors() {
+    #[cfg(feature = "tpm")]
+    crate::boot::tpm::install_floor();
+    #[cfg(feature = "key-rotation")]
+    if !azos_ota::key_floor::keys_active() {
+        azos_records::kwarn!("[OTA] key floor: bootmeta-only: whoever can write the volume can lower the key set's floors");
+        azos_decision::record_fallback(azos_decision::Guard::KeyFloorOnVolume, azos_decision::Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
+    }
 }
 
 /// Whether this boot may read and write the persisted-seed sector: set by [`install_entropy_seed`] once the tail check passed, read by the orderly power-off refresh.

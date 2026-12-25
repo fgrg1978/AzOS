@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 30
+# api_level 32
 acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
 acpi::const ARGS	const ARGS: usize = 3
 acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
@@ -130,12 +130,11 @@ authority::trait Authority/fn put	fn put(&mut self, offset: u32, words: [u64; PU
 block::const ASKED_ERASED	const ASKED_ERASED: u32 = 4
 block::const ASKED_ERASING	const ASKED_ERASING: u32 = 5
 block::const ASKED_NOTHING	const ASKED_NOTHING: u32 = 0
+block::const ASKED_NOT_DONE	const ASKED_NOT_DONE: u32 = 6
 block::const ASKED_OPEN	const ASKED_OPEN: u32 = 2
 block::const ASKED_REFUSED	const ASKED_REFUSED: u32 = 3
 block::const ASKED_WAITING	const ASKED_WAITING: u32 = 1
 block::const ASKED_WHOLE	const ASKED_WHOLE: u32 = 1 <<16
-block::const BLANK_AT_MMIO	const BLANK_AT_MMIO: u64 = 1 <<63
-block::const BLANK_AT_USB	const BLANK_AT_USB: u64 = 1 <<62
 block::const BLANK_ID_SERIAL	const BLANK_ID_SERIAL: u8 = 1
 block::const BLANK_ID_WWN	const BLANK_ID_WWN: u8 = 2
 block::const BLOCK_ID	const BLOCK_ID: u32 = 0x424C_4B20
@@ -151,7 +150,6 @@ block::const REQ_FLUSH	const REQ_FLUSH: u32 = 2
 block::const REQ_READ	const REQ_READ: u32 = 0
 block::const REQ_WRITE	const REQ_WRITE: u32 = 1
 block::const SECTOR_BYTES	const SECTOR_BYTES: usize = 512
-block::field BlankDisk.at	u64
 block::field BlankDisk.block_shift	u8
 block::field BlankDisk.id	[u8; 20]
 block::field BlankDisk.id_kind	u8
@@ -303,7 +301,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 30
+crate::const API_LEVEL	const API_LEVEL: u16 = 32
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16
@@ -717,13 +715,13 @@ input::field Status.pending	u32
 input::field Status.refused	u32
 input::field Status.sak	u32
 input::field TrustedLease.page	Lent<TrustedPage>
-input::fn EventRing::close	fn close(base: usize)
-input::fn EventRing::closed	fn closed(base: usize) -> bool
-input::fn EventRing::drop_one	fn drop_one(base: usize)
-input::fn EventRing::drops	fn drops(base: usize) -> u32
-input::fn TrustedPage::at_ns	fn at_ns(base: usize) -> u64
-input::fn TrustedPage::count	fn count(base: usize) -> u32
-input::fn TrustedPage::record	fn record(base: usize, now_ns: u64)
+input::fn EventRing::close	fn close(head: RingHead<'_>)
+input::fn EventRing::closed	fn closed(head: RingHead<'_>) -> bool
+input::fn EventRing::drop_one	fn drop_one(head: RingHead<'_>)
+input::fn EventRing::drops	fn drops(head: RingHead<'_>) -> u32
+input::fn TrustedPage::at_ns	fn at_ns(head: TrustedHead<'_>) -> u64
+input::fn TrustedPage::count	fn count(head: TrustedHead<'_>) -> u32
+input::fn TrustedPage::record	fn record(head: TrustedHead<'_>, now_ns: u64)
 input::fn generation_of	const fn generation_of(badge: u32) -> Option<u32>
 input::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
 input::fn warrant_badge	const fn warrant_badge(generation: u32) -> u32
@@ -743,6 +741,7 @@ input::trait Input/fn release	fn release(&mut self) -> Out<()> @req
 input::trait Input/fn status	fn status(&self) -> Out<Status> @req
 input::trait Input/fn take_focus	fn take_focus(&mut self) -> Out<FocusLease> @req
 input::trait Input/fn trusted	fn trusted(&mut self) -> Out<TrustedLease> @req
+input::type TrustedHead	type TrustedHead<'m> = SharedWords<'m, 64>
 key::const ADC	const ADC: u16 = 19
 key::const AUTHORITY	const AUTHORITY: u16 = 30
 key::const BEHAVIOR	const BEHAVIOR: u16 = 5
@@ -814,6 +813,7 @@ keys::struct Policy	struct Policy
 keys::trait Keys	trait Keys
 keys::trait Keys/fn derive	fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn destroy	fn destroy(&mut self, key: u32) -> Out<()> @req
+keys::trait Keys/fn device_answer	fn device_answer(&mut self, device: u64, yes: u32) -> Out<()> @req
 keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64> @req
 keys::trait Keys/fn generate	fn generate(&mut self, name: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn import	fn import(&mut self, policy: Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32> @req
@@ -827,6 +827,7 @@ keys::trait Keys/fn public	fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WOR
 keys::trait Keys/fn seal	fn seal(&mut self, key: u32, data: [u64; BLOCK_WORDS]) -> Out<[u64; SEALED_WORDS]> @req
 keys::trait Keys/fn sign	fn sign(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32> @req
 keys::trait Keys/fn sign_kex	fn sign_kex(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32> @req
+keys::trait Keys/fn ssh_key	fn ssh_key(&mut self, key: [u64; BLOCK_WORDS]) -> Out<()> @req
 keys::trait Keys/fn unseal	fn unseal(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<[u64; BLOCK_WORDS]> @req
 keys::trait Keys/fn unwrap	fn unwrap(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<u32> @req
 keys::trait Keys/fn wrap	fn wrap(&mut self, key: u32, target: u32) -> Out<[u64; SEALED_WORDS]> @req
@@ -1396,8 +1397,8 @@ vmctl::field Receipt.arg	u64
 vmctl::field Receipt.cause	u32
 vmctl::field Receipt.id	u32
 vmctl::field Receipt.serial	u32
-vmctl::fn ConsoleRing::close	fn close(base: usize)
-vmctl::fn ConsoleRing::closed	fn closed(base: usize) -> bool
+vmctl::fn ConsoleRing::close	fn close(head: RingHead<'_>)
+vmctl::fn ConsoleRing::closed	fn closed(head: RingHead<'_>) -> bool
 vmctl::fn ImageName::pack	fn pack(name: &[u8]) -> Option<ImageName>
 vmctl::fn ImageName::unpack	fn unpack(&self, out: &mut [u8; IMAGE_MAX]) -> usize
 vmctl::impl impl Default for ConsoleLease	

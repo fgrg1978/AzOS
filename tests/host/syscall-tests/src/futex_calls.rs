@@ -6,7 +6,7 @@
 // meeting of a shm word is proved in ring 3 (IPCTEST phase R), because it
 // needs two page tables and a real region mapped in both.
 //
-// The caller is a kernel task (`user_pt == 0`): the shim's `copy_from_user`
+// The caller is a kernel task (`user_pt == 0`): `UserPtr`
 // then reads the host address itself, so a host `AtomicU32` is a readable
 // "user word". An unreadable word needs a page table this crate does not
 // build; ring 3 covers it (`R/futex wake (unmapped) [Fault]`).

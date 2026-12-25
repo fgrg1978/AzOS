@@ -6,7 +6,7 @@
 # throttled disk in the background (the caller waits for `$!`).
 blk_stall_qemu() {
     local isa="$1" kimg="$2" disk="$3" log="$4"
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = riscv64 ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \

@@ -20,6 +20,8 @@ pub mod v2 {
 
 #[allow(dead_code, reason = "Only the azos feature of the benchmark client uses the entire ring protocol")]
 pub mod ring {
+    use azos_libsys::{SharedMap, SpscRing};
+
     /// Moves the ring `Cap<Shm>` in `a5`. The reply is this plus 1, and that word shares `a0` with the error code, so it stays positive.
     pub const RING_SETUP: u64 = 0x5249_4E47_0000_0001; // "RING"
     pub const RING_CAP: u32 = 128;
@@ -31,10 +33,17 @@ pub mod ring {
     pub const TAG_STOP: u64 = 4;
     pub const RING_STOP_ACK: u64 = 0x5354_4F50; // "STOP"
     pub const fn ring_tag(tag: u64, v: u64) -> u64 { (tag << 56) | (v & ((1 << 56) - 1)) }
+
+    /// The request and the response ring in `page`.
+    pub fn ring_pair(page: SharedMap<'static>) -> Option<(SpscRing<'static>, SpscRing<'static>)> {
+        SpscRing::new(page, RING_CAP).zip(SpscRing::new(page.part(RING_RESP_OFFSET, RING_RESP_OFFSET)?, RING_CAP))
+    }
 }
 
 #[expect(dead_code, reason = "Each frame benchmark image uses only its side of the shared protocol")]
 pub mod frame {
+    use azos_libsys::{SharedMap, SpscBytes};
+
     pub const FRAME_SETUP: u64 = 0x4652_4D00_0000_0001; // "FRM"
     pub const FRAME_RING_SLOTS: u32 = 16;
     pub const FRAME_PAYLOAD_BYTES: usize = 1440;
@@ -42,6 +51,12 @@ pub mod frame {
     pub const FRAME_SLOT_BYTES: u32 = 1472;
     pub const FRAME_RING_BYTES: usize = 256 + 16 * 1472;
     pub const FRAME_STATS_BYTES: usize = 16;
+
+    /// The frame ring in `map`, at least `FRAME_RING_BYTES`.
+    pub fn frame_ring(map: SharedMap<'static>) -> Option<SpscBytes<'static>> {
+        SpscBytes::new(map, FRAME_RING_SLOTS, FRAME_SLOT_BYTES)
+    }
+
     #[inline(always)]
     pub const fn frame_word(i: u64, k: usize) -> u64 { (i << 16) | k as u64 }
     #[inline(always)]

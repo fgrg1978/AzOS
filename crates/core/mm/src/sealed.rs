@@ -4,6 +4,7 @@
 
 use azos_arch_api::{PagePerms, PAGE_SIZE};
 use core::sync::atomic::{AtomicUsize, Ordering};
+use crate::held_frame::page_decref_kept;
 use crate::{cow_table, pmm, vmm};
 
 /// Two runs for each of the two system images, three for the Linux runtime and its vDSO.
@@ -66,7 +67,8 @@ pub fn map(run: Run, user_pt: usize, va: usize) -> Option<()> {
         let pa = run.pa + i * PAGE_SIZE;
         cow_table::page_addref(pa).ok()?;
         if vmm::map(user_pt, va + i * PAGE_SIZE, pa, perms).is_err() {
-            let _ = cow_table::page_decref(pa);
+            // The run holds its frames for good.
+            page_decref_kept(pa);
             return None;
         }
     }

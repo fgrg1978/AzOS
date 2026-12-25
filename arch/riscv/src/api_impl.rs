@@ -95,6 +95,9 @@ impl Cpu for Riscv64 {
 
     #[inline]
     fn halt(&self) -> ! {
+        let _ = self.disable_all();
+        // `wfi` ends on a pending interrupt that `sie` enables, masked in `sstatus` or not.
+        crate::cpu::write_sie(0);
         loop {
             crate::cpu::wfi();
         }

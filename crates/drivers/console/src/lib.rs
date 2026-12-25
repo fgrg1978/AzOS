@@ -12,6 +12,8 @@ pub mod console_defer;
 
 pub mod console_rx;
 
+mod rx_queue;
+
 pub mod ratelimit;
 
 impl ratelimit::RateLimit {
@@ -19,5 +21,3 @@ impl ratelimit::RateLimit {
         self.check_at(azos_time::now(), azos_time::TIMER_FREQ)
     }
 }
-
-pub use uart::Uart;

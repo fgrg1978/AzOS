@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Host test that every `zig cc` caller of the third-party C builds is pinned and reproducible:
+"""Host test that the `zig cc` caller of the third-party C builds (zig_cc.sh) is pinned and reproducible:
 
   1. a zig other than the pinned release is refused before it compiles anything;
   2. the pinned zig is called with -ffile-prefix-map for the repository, and SOURCE_DATE_EPOCH is
-     exported (a value the caller set is kept);
-  3. this holds for zig_cc.sh, relibc_cc.sh and `relibc_build.sh cc` alike.
+     exported (a value the caller set is kept).
 
     python3 tools/build/test_zig_repro.py      (exit 0 = all pass)
 """
@@ -27,18 +26,10 @@ FAKE_ZIG = """#!/bin/sh
 """
 
 
-def callers(tmp):
-    out = os.path.join(tmp, "out")
-    for d in ("include", "riscv64/lib"):
-        os.makedirs(os.path.join(out, d))
-    open(os.path.join(out, "riscv64/lib/libc.a"), "w").close()
+def callers():
     return {
         "zig_cc": (["bash", os.path.join(HERE, "zig_cc.sh"), "-c", "x.c"],
                    {"ZIG_CC": None, "ZIG_CC_TARGET": "riscv64-linux-musl"}),
-        "relibc_cc": (["bash", os.path.join(HERE, "relibc_cc.sh"), "-c", "x.c"],
-                      {"RELIBC_ZIG": None, "AZOS_ISA": "riscv64"}),
-        "relibc_build cc": (["bash", os.path.join(HERE, "relibc_build.sh"), "cc", "riscv64", os.path.join(tmp, "o.elf"), "x.c"],
-                            {"RELIBC_ZIG": None, "RELIBC_OUT": out, "AZOS_OUT": os.path.join(tmp, "azos-out")}),
     }
 
 
@@ -63,7 +54,7 @@ def main():
         with open(zig, "w") as f:
             f.write(FAKE_ZIG)
         os.chmod(zig, 0o755)
-        for name, (cmd, extra) in callers(tmp).items():
+        for name, (cmd, extra) in callers().items():
             p, log = run(cmd, extra, zig, "9.9.9", tmp)
             if p.returncode == 0 or log:
                 fails.append(f"{name}: a zig other than {PIN} was not refused (rc={p.returncode}, compiled={bool(log)})")
@@ -79,7 +70,7 @@ def main():
                 fails.append(f"{name}: a caller's SOURCE_DATE_EPOCH was replaced: {log!r}")
     for f in fails:
         print("FAIL", f)
-    print("zig_repro:", "FAIL" if fails else "ok (3 callers x refuse / flags / epoch)")
+    print("zig_repro:", "FAIL" if fails else "ok (refuse / flags / epoch)")
     return 1 if fails else 0
 
 

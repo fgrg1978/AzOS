@@ -16,6 +16,7 @@ azos_rt_core = { path = "../../../crates/core/rt-core" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_idl = { path = "../../../crates/core/idl" }
 azos_term = { path = "../../../userspace/lib/term" }
+azos_ualloc = { path = "../../../userspace/lib/ualloc" }
 
 [features]
 tls-foreign-main-canary = ["azos_stdrt/tls-foreign-main-canary"]

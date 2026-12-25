@@ -8,6 +8,7 @@ use crate::memobj::{
     memobj_create_cap, memobj_frames_pin, memobj_frames_unpin, memobj_release_cap, MemObjError, MemPerms, MemSpec,
 };
 use azos_bytepipe::{BytePipe, PipeError, Scatter, Slept, Sys, HEADER_BYTES, SCATTER_MAX};
+use azos_mm::uaccess::UserError;
 use azos_sched::futex::{self, Key};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -30,9 +31,9 @@ pub fn create(tid: u32) -> Result<Cap<Shm>, MemObjError> {
     let r = crate::cap_store::get(tid, cap, CapPerms::RW).map_err(|e| undo(e.into()))?;
     let mut frames = [0usize; SCATTER_MAX];
     let n = memobj_frames_pin(r, &mut frames).map_err(undo)?;
-    let started = BytePipe::cap_for(n * azos_arch::PAGE_SIZE)
-        // SAFETY: the header page of a region created a moment ago. `init` writes the header only, and `memobj_frames_pin` keeps the frames, also if a sibling thread has found the handle and closed it.
-        .and_then(|ring| unsafe { BytePipe::init(frames[0], ring) });
+    // SAFETY: the frames of a region created a moment ago. `memobj_frames_pin` keeps them, also if a sibling thread has found the handle and closed it.
+    let started = unsafe { Scatter::new(azos_arch::PAGE_SIZE, &frames[..n]) }
+        .and_then(|frames| BytePipe::init_scattered(frames, BytePipe::cap_for(frames.bytes())?));
     memobj_frames_unpin(r);
     if started.is_none() {
         return Err(undo(MemObjError::BadArg));
@@ -52,12 +53,10 @@ impl Bell {
 }
 
 impl Sys for Bell {
-    fn wait(&self, addr: usize, expected: u32) -> Slept {
-        // SAFETY: a word of the pinned region, 4-aligned (the header's words).
-        let word = unsafe { &*(addr as *const AtomicU32) };
+    fn wait(&self, word: &AtomicU32, expected: u32) -> Slept {
         let deadline = azos_time::now()
             .saturating_add(azos_abi::time::ns_to_ticks_ceil(RING_WAIT_NS, azos_time::TIMER_FREQ));
-        let rc = futex::wait(&|| Some((self.key(addr), word.load(Ordering::Acquire))), &|| false, expected, Some(deadline));
+        let rc = futex::wait(&|| Some((self.key(word.as_ptr() as usize), word.load(Ordering::Acquire))), &|| Err(UserError::Fault), expected, Some(deadline));
         if rc == -futex::INTERRUPTED { Slept::Interrupted } else { Slept::Again }
     }
 
@@ -87,7 +86,7 @@ impl KPipe {
         let mut frames = [0usize; SCATTER_MAX];
         let n = memobj_frames_pin(r, &mut frames)?;
         // SAFETY: the frames are the direct-map pages of a live region, kept by the pin until this view drops.
-        let pipe = Scatter::new(azos_arch::PAGE_SIZE, &frames[..n]).and_then(|sc| unsafe { BytePipe::open_scattered(sc) });
+        let pipe = unsafe { Scatter::new(azos_arch::PAGE_SIZE, &frames[..n]) }.and_then(BytePipe::open_scattered);
         match pipe {
             Some(pipe) => Ok(KPipe { bell: Bell { r, base: frames[0] }, pipe }),
             None => {

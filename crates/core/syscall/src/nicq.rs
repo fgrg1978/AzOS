@@ -14,7 +14,7 @@ use azos_caps::cap_store::{self, CapEvent};
 use azos_net::nic_queue::{self as taken, Refusal, Stamp};
 use azos_drv_api::net::NetError;
 use azos_net::{IfIndex, MAX_IFS};
-use azos_rings::region::{BytesProducer, Publish, RingSleep, RingStep, SlotInfo, SpscBytes, RING_HEAD, RING_SLOTS, SLOT_HDR_BYTES};
+use azos_rings::region::{ProducerState, Publish, RingCap, RingSleep, RingStep, SlotInfo, SpscBytes, RING_HEAD, RING_SLOTS, SLOT_HDR_BYTES};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -31,27 +31,21 @@ const _: () = assert!(
 
 const _: () = assert!(nq::FRAME_MAX == azos_drv_api::net::ETH_FRAME_MAX, "a slot and a driver disagree on the longest frame");
 
-/// The slots of a ring in a region of `bytes`: the most a power of two fits,
-/// `None` below two.
-fn slots_in(bytes: usize) -> Option<u32> {
-    let room = bytes.checked_sub(SpscBytes::bytes(0, SLOT_BYTES))? / SLOT_BYTES as usize;
-    if room < 2 {
-        return None;
-    }
-    Some(1u32 << (usize::BITS - 1 - room.leading_zeros()).min(30))
-}
-
-fn view(base: usize, cap: u32) -> SpscBytes {
-    SpscBytes { base, cap, slot_bytes: SLOT_BYTES }
+/// Run `step` on the ring of `cap` slots in `region`. `None` when the kernel cannot touch it as one piece.
+fn on_ring<R>(region: u32, cap: RingCap, step: impl FnOnce(SpscBytes<'_>) -> R) -> Option<R> {
+    let r = azos_ipc::memobj::memobj_with_span_ref(region, SpscBytes::bytes(cap.get(), SLOT_BYTES), |map| {
+        SpscBytes::with_cap(map, cap, SLOT_BYTES).map(step)
+    });
+    r.ok().flatten().flatten()
 }
 
 /// The kernel's end of a queue's receive ring: the region (a packed reference,
-/// no address), the slot count its size implies, and the producer with its own
-/// head, sequence and counts.
+/// no address), the slot count its size implies, and the producer's own head,
+/// sequence and counts.
 pub struct RxRing {
     region: u32,
-    cap: u32,
-    prod: BytesProducer,
+    cap: RingCap,
+    prod: ProducerState,
     /// A push asked for the reader's doorbell since the last ring.
     wake: bool,
 }
@@ -61,11 +55,9 @@ impl RxRing {
     /// written. `None` for a region too small for two slots, or one the kernel
     /// cannot touch as one piece.
     pub fn lay_out(region: u32, bytes: usize) -> Option<RxRing> {
-        let cap = slots_in(bytes)?;
-        let prod = azos_ipc::memobj::memobj_with_span_ref(region, SpscBytes::bytes(cap, SLOT_BYTES), |base| {
-            BytesProducer::new(view(base, cap))
-        });
-        Some(RxRing { region, cap, prod: prod.ok()??, wake: false })
+        let cap = RingCap::largest(bytes, SLOT_BYTES as usize)?;
+        let prod = on_ring(region, cap, |ring| ProducerState::init(&ring))?;
+        Some(RxRing { region, cap, prod, wake: false })
     }
 
     /// Push `desc`, then `frame` (cut to a slot). A full ring drops it (and
@@ -74,17 +66,9 @@ impl RxRing {
         let head = desc.encode();
         let frame = &frame[..frame.len().min(nq::FRAME_MAX)];
         let prod = &mut self.prod;
-        let step = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            prod.rebase(base);
-            prod.push_parts(stamp_ns, &head, frame)
-        });
-        match step {
-            Ok(Some(p)) => {
-                self.wake |= p == Publish::Wake;
-                Ok(())
-            }
-            _ => Err(()),
-        }
+        let p = on_ring(self.region, self.cap, |ring| prod.push_parts(&ring, stamp_ns, &head, frame)).ok_or(())?;
+        self.wake |= p == Publish::Wake;
+        Ok(())
     }
 
     /// The region whose head word to wake, once, when a push since the last
@@ -98,22 +82,19 @@ impl RxRing {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TxRing {
     region: u32,
-    cap: u32,
+    cap: RingCap,
 }
 
 impl TxRing {
     /// Lay the ring out in `region` of `bytes`, as [`RxRing::lay_out`].
     pub fn lay_out(region: u32, bytes: usize) -> Option<TxRing> {
-        let cap = slots_in(bytes)?;
-        let laid = azos_ipc::memobj::memobj_with_span_ref(region, SpscBytes::bytes(cap, SLOT_BYTES), |base| {
-            view(base, cap).init()
-        });
-        matches!(laid, Ok(Some(()))).then_some(TxRing { region, cap })
+        let cap = RingCap::largest(bytes, SLOT_BYTES as usize)?;
+        on_ring(region, cap, |ring| ring.init()).map(|()| TxRing { region, cap })
     }
 
     /// Slots of the ring.
     pub fn slots(&self) -> u32 {
-        self.cap
+        self.cap.get()
     }
 
     /// Take the answered slot `done` off the ring and copy the next one into
@@ -125,39 +106,31 @@ impl TxRing {
         done: Option<u32>,
         buf: Option<&mut [u8; nq::SLOT_PAYLOAD]>,
     ) -> Result<(Option<usize>, Option<(u32, SlotInfo)>), ()> {
-        let step = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            let ring = view(base, self.cap);
+        let step = on_ring(self.region, self.cap, |ring| {
             let wake = done.and_then(|t| match ring.release(t) {
-                RingStep::DoneWake { addr } => Some(addr - base),
+                RingStep::DoneWake { addr } => Some(addr - ring.base()),
                 _ => None,
             });
             // The head is the program's word. One further ahead than the ring holds would name slots for ever.
-            (ring.len() <= self.cap).then(|| (wake, buf.and_then(|b| ring.peek(b))))
+            (ring.len() <= ring.cap()).then(|| (wake, buf.and_then(|b| ring.peek(b))))
         });
-        step.ok().flatten().flatten().ok_or(())
+        step.flatten().ok_or(())
     }
 
     /// Say on the ring whether anyone drains it: `true` when nobody does and it is empty, so the next push has to kick. `false`:
     /// it holds frames, and says nothing. A region that is gone has none.
     fn sleep(&self) -> bool {
-        let r = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            view(base, self.cap).consumer_sleep()
-        });
-        r.ok().flatten() != Some(RingSleep::Retry)
+        on_ring(self.region, self.cap, |ring| ring.consumer_sleep()) != Some(RingSleep::Retry)
     }
 
     /// Nobody drains the ring until its program kicks, whatever is on it.
     fn leave(&self) {
-        let _ = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            view(base, self.cap).consumer_left()
-        });
+        let _ = on_ring(self.region, self.cap, |ring| ring.consumer_left());
     }
 
     /// Someone drains the ring: a push needs no kick.
     fn wake(&self) {
-        let _ = azos_ipc::memobj::memobj_with_span_ref(self.region, SpscBytes::bytes(self.cap, SLOT_BYTES), |base| {
-            view(base, self.cap).consumer_woke()
-        });
+        let _ = on_ring(self.region, self.cap, |ring| ring.consumer_woke());
     }
 }
 

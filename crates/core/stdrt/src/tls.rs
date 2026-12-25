@@ -78,7 +78,7 @@ pub struct Registry {
     /// Moves when the key is destroyed. Stable for as long as the key is live.
     key_gen: [AtomicU32; KEYS_MAX],
     alloc: fn(usize, usize) -> *mut u8,
-    free: fn(*mut u8, usize),
+    free: unsafe fn(*mut u8, usize),
 }
 
 fn split(k: usize) -> Option<(usize, u32)> {
@@ -92,7 +92,7 @@ fn split(k: usize) -> Option<(usize, u32)> {
 
 impl Registry {
     /// An empty registry. Blocks come from `alloc(size, align)` and go back through `free(ptr, size)`.
-    pub const fn new(alloc: fn(usize, usize) -> *mut u8, free: fn(*mut u8, usize)) -> Registry {
+    pub const fn new(alloc: fn(usize, usize) -> *mut u8, free: unsafe fn(*mut u8, usize)) -> Registry {
         Registry {
             slots: [EMPTY_SLOT; MAX_THREADS],
             main: AtomicPtr::new(ptr::null_mut()),
@@ -315,6 +315,7 @@ impl Registry {
         // A destructor can store values again. One that keeps recreating its value
         // past the bound leaks that value. The block is freed either way.
         cell.store(ptr::null_mut(), Ordering::Release);
-        (self.free)(b as *mut u8, BLOCK_SIZE);
+        // SAFETY: `alloc` made the block with this size, and the cell that named it is clear.
+        unsafe { (self.free)(b as *mut u8, BLOCK_SIZE) };
     }
 }

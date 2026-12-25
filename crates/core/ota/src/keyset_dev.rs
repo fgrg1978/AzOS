@@ -171,7 +171,7 @@ pub fn key_set_apply(rec: &[u8], each: &mut dyn FnMut(&Judged)) -> Outcome {
         return o;
     };
     let held = *SET.lock();
-    if crate::ota_read_boot_meta().refused {
+    if crate::ota_read_boot_meta().refused || crate::floor::updates_refused() {
         let o = refuse(Refusal::Cut, &held.keys(anchor));
         each(&Judged::plain(o));
         return o;

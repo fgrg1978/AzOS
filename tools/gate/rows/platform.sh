@@ -102,7 +102,7 @@ raspi3b_row() { # raspi3b_row <label> <shell|usb|reboot>
     local usb=()
     [ "$mode" = usb ] && usb=(-device usb-net,netdev=n0 -netdev user,id=n0)
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     "$QEMU_A64" -M raspi3b -dtb "$dtb" -kernel "$kimg" -nographic -monitor none \
         -serial null -serial stdio ${usb[@]+"${usb[@]}"} <"$fifo" >"$log" 2>&1 &
     local pid=$! i=0 sent=0 done=""
@@ -400,6 +400,7 @@ host_job mutant_row "power: masked line of another task canary" unacked-any-owne
 host_job mutant_row "power: armed line named as masked canary" unacked-idle-line
 host_job mutant_row "platform: suspend counts cpus unheld canary" suspend-counts-cpus-unheld
 host_job mutant_row "platform: suspend keeps the cpus canary" suspend-keeps-the-cpus
+host_job host_canary_row "power: suspend storage late canary" power-tests suspend-storage-late-canary storage_held_before_drivers_stop
 } # gate rows
 
 # gate-slot: hv_host_row 60

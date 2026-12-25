@@ -876,10 +876,8 @@ pub enum GrantDenied {
     PoolFull = 4,
 }
 
-/// The image names `azos_ipc::launch_cap` interns (its `MAX_LAUNCH_NAMES`;
-/// `pkg_boot` holds the two equal at compile time). A grant on a name past
-/// them cannot be minted, so none is made.
-pub const LAUNCH_NAMES_MAX: usize = 32;
+/// The image names launch grants can name at once. A grant on a name past them cannot be minted, so none is made.
+pub use azos_limits::LAUNCH_NAMES_MAX;
 
 /// The record of the launch grant of row `row` (an index into the topology):
 /// `denied` says why there is none.

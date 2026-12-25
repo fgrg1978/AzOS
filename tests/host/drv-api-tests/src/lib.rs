@@ -64,6 +64,11 @@ mod disk_name_tests {
         digests.sort();
         digests.dedup();
         assert_eq!(digests.len(), names.len());
+        // A person tells two disks with one serial number apart by it.
+        let mut tags: Vec<String> = names.iter().map(|&(path, id)| DiskName { path, id }.tag().to_string()).collect();
+        tags.sort();
+        tags.dedup();
+        assert_eq!((tags.len(), tags.iter().all(|t| t.len() == 8)), (names.len(), true));
         assert_eq!(pci(0x0118, Some(2)).to_string(), "pci 01:03.0 port 2");
         assert_eq!((usb(0, 3, 0).to_string(), usb(1, 2, 0x41).to_string()), ("usb 0 port 3".into(), "usb 1 port 2.1.4".into()));
         assert_eq!(second.to_string(), "usb 0 port 1.8.1 unit 1");

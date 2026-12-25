@@ -16,6 +16,8 @@ TABLES = {
     "unsafe_core.tsv": 0,
     "unsafe_debt.tsv": 0,
     "unsafe_rule.tsv": 0,
+    "unsafe_address.tsv": 0,
+    "unsafe_address_ok.tsv": (0, 1),
     "compile_time_hooks.tsv": 0,
     "test_names.tsv": 0,
     "file_size.tsv": 0,

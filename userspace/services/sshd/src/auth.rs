@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! RFC 4252 public keys only (`ssh-ed25519`): no password, no keyboard-interactive, nothing to guess.
+//! The keys that may log in, and how a key is written: its wire form and the fingerprint `ssh` prints.
 //! A login is a signature by a key the signed topology lists for that name (`[login.NAME]`, one per key). No volume file adds a key.
 
-use crate::kex::HOSTKEY_ALG;
-use crate::wire::{Reader, Writer, MSG_USERAUTH_REQUEST};
 use alloc::vec::Vec;
-use azos_crypto::ed25519::sig_verify_message;
+use azos_crypto::sha256::Sha256;
+
+/// What the wire form of an ed25519 key starts with (RFC 8709 section 4): the type's name and the length of the key, each behind its length.
+const BLOB_HEAD: &[u8] = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuthKey {
@@ -29,72 +30,31 @@ impl Parsed {
     }
 }
 
+/// The key of an OpenSSH `.pub` file's blob.
+#[cfg(test)]
 pub fn key_of_blob(blob: &[u8]) -> Option<[u8; 32]> {
-    let mut r = Reader::new(blob);
-    if r.string()? != HOSTKEY_ALG.as_bytes() {
-        return None;
-    }
-    let k = r.string()?;
-    if r.remaining() != 0 {
-        return None;
-    }
-    k.try_into().ok()
+    blob.strip_prefix(BLOB_HEAD)?.try_into().ok()
 }
 
-pub struct PublicKeyRequest<'a> {
-    pub user: &'a [u8],
-    pub service: &'a [u8],
-    pub signed: bool,
-    pub alg: &'a [u8],
-    pub blob: &'a [u8],
-    pub signature: &'a [u8],
+/// `SHA256:` and the unpadded base64 of the hash of the key's wire form. Same text `ssh` prints for the user to compare.
+pub fn fingerprint(key: &[u8; 32]) -> Vec<u8> {
+    let mut h = Sha256::new();
+    h.update(BLOB_HEAD);
+    h.update(key);
+    let mut out = b"SHA256:".to_vec();
+    out.extend_from_slice(&base64_nopad(&h.finalize()));
+    out
 }
 
-pub enum Method<'a> {
-    None,
-    PublicKey(PublicKeyRequest<'a>),
-    /// Any other method (password, keyboard-interactive, hostbased): not offered.
-    Other,
-}
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub fn parse_request(payload: &[u8]) -> Option<(&[u8], &[u8], Method<'_>)> {
-    let mut r = Reader::new(payload);
-    if r.u8()? != MSG_USERAUTH_REQUEST {
-        return None;
-    }
-    let user = r.string()?;
-    let service = r.string()?;
-    let method = r.string()?;
-    let m = match method {
-        b"none" => Method::None,
-        b"publickey" => {
-            let signed = r.boolean()?;
-            let alg = r.string()?;
-            let blob = r.string()?;
-            let signature = if signed { r.string()? } else { &[] };
-            Method::PublicKey(PublicKeyRequest { user, service, signed, alg, blob, signature })
+pub fn base64_nopad(b: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..=c.len() {
+            out.push(B64[(n >> (18 - 6 * i)) as usize & 63]);
         }
-        _ => Method::Other,
-    };
-    Some((user, service, m))
-}
-
-/// RFC 4252 section 7: the signature covers the session id and the request. The raw signature when it verifies.
-pub fn signature_ok(session_id: &[u8; 32], req: &PublicKeyRequest, key: &[u8; 32]) -> Option<[u8; 64]> {
-    let mut r = Reader::new(req.signature);
-    let (Some(alg), Some(sig), 0) = (r.string(), r.string(), r.remaining()) else { return None };
-    if alg != HOSTKEY_ALG.as_bytes() {
-        return None;
     }
-    let sig = <[u8; 64]>::try_from(sig).ok()?;
-    let mut w = Writer::default();
-    w.string(session_id);
-    w.u8(MSG_USERAUTH_REQUEST);
-    w.string(req.user);
-    w.string(req.service);
-    w.string(b"publickey");
-    w.boolean(true);
-    w.string(req.alg);
-    w.string(req.blob);
-    sig_verify_message(key, &sig, &w.buf).then_some(sig)
+    out
 }

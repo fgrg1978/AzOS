@@ -5,3 +5,4 @@
 # matched file with unsafe must be owned by AREA.
 # glob	area	reason
 crates/core/common/src/order.rs	core-abi	device-order barrier asm, one name on the ISAs
+crates/core/common/src/{cell,zeroed}.rs	core-abi	the cells a static shares, and zeroed memory handed between crates

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device that can type, plugged in after boot, is not heard until somebody types on it the code the trusted screen shows.
-//! The first keyboard and the first serial console present at boot need no code. Trust ends when the device leaves its port.
+//! The first keyboard and the first serial console present at boot need no code, unless no signed row admits them. Trust ends when the device leaves its port.
 //! A device copies any id it likes: only a signed row that names it, or an accepted keyboard, lets in one that cannot type a code.
 
 use crate::admit::{record, Reason};
@@ -65,6 +65,8 @@ impl Code {
 pub trait Prompt {
     /// Draw a code and show it, for the device behind `at`, in place of any other. `None`: that cannot be done, and the device is refused.
     fn challenge(&mut self, at: RootPort) -> Option<Code>;
+    /// Whether the trusted screen shows the code, and not a serial line alone.
+    fn on_screen(&self) -> bool;
     /// Take the code off the screen.
     fn withdraw(&mut self);
 }
@@ -80,6 +82,10 @@ pub struct Subject {
     pub before: Option<Claim>,
     /// A signed row names its vendor, product and class.
     pub named: bool,
+    /// No signed row admits it. It types a code whenever it was plugged in, and takes no listed device's place.
+    pub unlisted: bool,
+    /// An administrator approved it, which stands in for the code only on a machine with no trusted screen.
+    pub approved: bool,
 }
 
 impl Subject {
@@ -158,11 +164,15 @@ struct Trial {
     strayed_at: Option<RootPort>,
     /// A new code does not extend it.
     until_ms: u64,
+    /// A code of this trial was on the trusted screen.
+    on_screen: bool,
+    /// A wrong code was typed behind its port.
+    wrong: bool,
 }
 
 impl Trial {
     fn new(device: Claim, at: RootPort, code: Code, until_ms: u64) -> Trial {
-        Trial { device, at, code, typed: [0; DIGITS], n: 0, entered: false, vouch: [0; DIGITS], open: [0; DIGITS], leaked: false, stray: [0; DIGITS], strayed: false, strayed_at: None, until_ms }
+        Trial { device, at, code, typed: [0; DIGITS], n: 0, entered: false, vouch: [0; DIGITS], open: [0; DIGITS], leaked: false, stray: [0; DIGITS], strayed: false, strayed_at: None, until_ms, on_screen: false, wrong: false }
     }
 
     fn verdict(&self, now_ms: u64) -> Option<bool> {
@@ -188,6 +198,8 @@ pub struct Gate {
     tallies: [Tally; PORTS],
     /// The last ticket given: the order devices came and ports were asked in.
     ticket: u64,
+    /// [`Gate::take_unanswered`].
+    unanswered: Option<Claim>,
     /// Devices not let in.
     pub refused: u32,
 }
@@ -207,6 +219,7 @@ impl Gate {
             boot_serial: false,
             tallies: [Tally::NONE; PORTS],
             ticket: 0,
+            unanswered: None,
             refused: 0,
         }
     }
@@ -272,7 +285,7 @@ impl Gate {
         }
         let reason = if e.who.before.is_some_and(|b| left.contains(&device(b))) {
             Reason::KeptOverReset
-        } else if e.at_boot && !taken {
+        } else if e.at_boot && !taken && !e.who.unlisted {
             Reason::FirstAtBoot
         } else if e.who.named {
             Reason::NamedByRow
@@ -290,6 +303,16 @@ impl Gate {
         }
         record(who.claim.controller(), who.root_port, who.vid_pid, who.triple, reason);
         Standing::Trusted
+    }
+
+    /// A keyboard of a device the gate lets type.
+    pub fn has_keyboard(&self) -> bool {
+        self.entries.iter().flatten().any(|e| e.standing == Standing::Trusted && e.who.triple == 0x03_01_01)
+    }
+
+    /// A keyboard no signed row admits whose code was on a serial line alone and that nobody typed, once. It was refused, and may wait for an administrator.
+    pub fn take_unanswered(&mut self) -> Option<Claim> {
+        self.unanswered.take()
     }
 
     /// One byte typed on a device that is not trusted. It goes nowhere else. The code on another device than the one asked
@@ -340,7 +363,7 @@ impl Gate {
     /// Once a turn, with or without a device: judge the code that was typed, and ask the next device.
     /// No device waits for a code or for its turn to be asked.
     pub fn at_rest(&self) -> bool {
-        self.trial.is_none() && !self.stale && self.entries.iter().flatten().all(|e| e.standing != Standing::Asked)
+        self.trial.is_none() && !self.stale && self.unanswered.is_none() && self.entries.iter().flatten().all(|e| e.standing != Standing::Asked)
     }
 
     pub fn tend(&mut self, now_ms: u64, prompt: &mut dyn Prompt) {
@@ -348,20 +371,26 @@ impl Gate {
         if let Some(t) = self.trial.as_ref() {
             let (until, at) = (t.until_ms, t.at);
             let typed_at = if t.entered { Some(at) } else { t.strayed_at };
+            let silent = (!t.on_screen && !t.wrong && !t.entered && !t.strayed).then_some(t.device);
             if t.vouch == t.code.0 {
                 self.end(Reason::Vouched);
             } else {
                 match t.verdict(now_ms) {
-                    None if t.leaked => self.new_code(until, prompt),
+                    None if t.leaked => self.new_code(until, false, prompt),
                     None => {}
                     Some(true) => {
                         self.tally(at).wrong = 0;
                         self.end(Reason::Confirmed);
                     }
-                    Some(false) if now_ms >= until => self.end(Reason::ConfirmRefused),
+                    Some(false) if now_ms >= until => {
+                        if let Some(d) = silent.filter(|&d| self.find(d).is_some_and(|e| e.who.unlisted && !e.who.approved)) {
+                            self.unanswered = Some(d);
+                        }
+                        self.end(Reason::ConfirmRefused);
+                    }
                     Some(false) => {
                         let last = typed_at.is_some_and(|by| self.strike(by, now_ms) && by == at);
-                        if last { self.end(Reason::ConfirmRefused) } else { self.new_code(until, prompt) }
+                        if last { self.end(Reason::ConfirmRefused) } else { self.new_code(until, typed_at == Some(at), prompt) }
                     }
                 }
             }
@@ -370,11 +399,17 @@ impl Gate {
             let Some(who) = self.next_up() else { break };
             let at = who.at();
             let locked = now_ms < self.tally(at).locked_until_ms;
-            let code = if locked { Err(Reason::ConfirmRefused) } else { prompt.challenge(at).ok_or(Reason::CannotAsk) };
+            let code = if who.approved && !prompt.on_screen() {
+                Err(Reason::Approved)
+            } else if locked {
+                Err(Reason::ConfirmRefused)
+            } else {
+                prompt.challenge(at).ok_or(Reason::CannotAsk)
+            };
             match code {
                 Ok(code) => {
                     self.tally(at).asked = self.next_ticket();
-                    self.trial = Some(Trial::new(device(who.claim), at, code, now_ms.saturating_add(CONFIRM_MS)));
+                    self.trial = Some(Trial { on_screen: prompt.on_screen(), ..Trial::new(device(who.claim), at, code, now_ms.saturating_add(CONFIRM_MS)) });
                     self.stale = false;
                     record(who.claim.controller(), who.root_port, who.vid_pid, who.triple, Reason::AwaitingConfirm);
                 }
@@ -398,10 +433,10 @@ impl Gate {
     }
 
     /// The device being asked gets another code, in the time that is left.
-    fn new_code(&mut self, until_ms: u64, prompt: &mut dyn Prompt) {
-        let Some((device, at)) = self.trial.as_ref().map(|t| (t.device, t.at)) else { return };
+    fn new_code(&mut self, until_ms: u64, wrong: bool, prompt: &mut dyn Prompt) {
+        let Some((device, at, shown, was_wrong)) = self.trial.as_ref().map(|t| (t.device, t.at, t.on_screen, t.wrong)) else { return };
         match prompt.challenge(at) {
-            Some(code) => self.trial = Some(Trial::new(device, at, code, until_ms)),
+            Some(code) => self.trial = Some(Trial { on_screen: shown || prompt.on_screen(), wrong: wrong || was_wrong, ..Trial::new(device, at, code, until_ms) }),
             None => self.end(Reason::CannotAsk),
         }
     }

@@ -264,20 +264,6 @@ else bad; printf '%s\n' "$ss_out" | grep FAIL | sed -n '1,6p' | sed 's/^/      /
 fi; ci_row_end
 } # gate rows
 
-# gate-slot: seccomp_tests_az_modules 60
-gate_rows_driver_env_row() {
-driver_env_row() { # <label> <args>
-    local label="$1" args="$2" out
-    printf "  %-26s" "${label}..."
-    if out="$(python3 "${REPO_ROOT}/tools/lint/driver_env_lint.py" $args 2>&1)"; then ok
-    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
-}
-# tools/lint/driver_env_lint.py: each foreign driver environment is its crates and one
-# row, and nothing outside the row reads its facts; the canary adds a second row alone.
-ci_row "foreign drivers: env lint" driver_env_row "foreign drivers: env lint" ""
-ci_row "foreign drivers: env lint canary" driver_env_row "foreign drivers: env lint canary" "--self-test"
-} # gate rows
-
 # gate-slot: seccomp_tests_az_modules 65
 gate_rows_kernel_lto() {
 kernel_lto_row() { # <label> <python -c body>

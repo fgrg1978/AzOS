@@ -6,49 +6,23 @@
 use crate::edid::{self, Edid};
 use crate::pixel::PixelFormat;
 use crate::trusted;
+use azos_common::cell::SetOnce;
 use azos_devif::display::{
     self, ConnectorInfo, Mode, Scanout, CONN_CONNECTED, CONN_EDID, DEFAULT_REFRESH_MHZ, FORMAT_RGB565, FORMAT_RGB888,
     FORMAT_XBGR8888, FORMAT_XRGB8888, MODE_CURRENT, MODE_PREFERRED,
 };
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 pub struct FbScanout;
 
 /// The one scanout of this build.
 pub static SCANOUT: FbScanout = FbScanout;
 
-struct Slot {
-    lock: AtomicBool,
-    edid: UnsafeCell<Option<Edid>>,
-}
+/// Read with a spinlock held and by tasks of any priority, so a reader never waits.
+static EDID: SetOnce<Edid> = SetOnce::new();
 
-// SAFETY: every access holds `lock`.
-unsafe impl Sync for Slot {}
-
-static EDID: Slot = Slot { lock: AtomicBool::new(false), edid: UnsafeCell::new(None) };
-
-/// Published EDID, copied out so the caller does not keep the lock.
-fn published() -> Option<Edid> {
-    while EDID.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held.
-    let e = unsafe { *EDID.edid.get() };
-    EDID.lock.store(false, Ordering::Release);
-    e
-}
-
-/// Hand over the display's EDID. `false` when [`edid::parse`] rejects the blob, and the connector keeps its previous modes.
+/// Hand over the display's EDID, once. `false` when [`edid::parse`] rejects the blob or there is one already: the connector keeps its modes.
 pub fn publish_edid(blob: &[u8]) -> bool {
-    let Ok(e) = edid::parse(blob) else { return false };
-    while EDID.lock.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: the lock is held.
-    unsafe { *EDID.edid.get() = Some(e) };
-    EDID.lock.store(false, Ordering::Release);
-    true
+    edid::parse(blob).is_ok_and(|e| EDID.try_put(e).is_ok())
 }
 
 /// `FORMAT_*` for this pixel format, or 0 when the interface does not name it.
@@ -112,7 +86,7 @@ fn current(edid: Option<&Edid>) -> Option<(crate::FbInfo, (u32, u32, u32))> {
 
 impl Scanout for FbScanout {
     fn connector(&self) -> Option<ConnectorInfo> {
-        let e = published();
+        let e = EDID.get();
         let (fb, cur) = current(e.as_ref())?;
         let (width_mm, height_mm) = e.map_or((0, 0), |e| (e.width_mm, e.height_mm));
         Some(ConnectorInfo {
@@ -130,7 +104,7 @@ impl Scanout for FbScanout {
     }
 
     fn mode(&self, index: u32) -> Option<Mode> {
-        let e = published();
+        let e = EDID.get();
         let (_, cur) = current(e.as_ref())?;
         mode_at(cur, e.as_ref(), index)
     }

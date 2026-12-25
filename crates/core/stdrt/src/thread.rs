@@ -136,7 +136,7 @@ struct Ctl {
     slot: usize,
     stack: usize,
     stack_len: usize,
-    f: extern "C" fn(usize),
+    f: unsafe extern "C" fn(usize),
     arg: usize,
 }
 
@@ -144,7 +144,8 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
     let ctl = arg as *mut Ctl;
     // SAFETY: `spawn` made it and keeps it until the join or the leak.
     let (f, a, slot) = unsafe { ((*ctl).f, (*ctl).arg, (*ctl).slot) };
-    f(a);
+    // SAFETY: `spawn`'s contract; this thread runs it once.
+    unsafe { f(a) };
     REG.run_dtors(sp());
     // Past this point nothing keys off the registry.
     REG.release(slot);
@@ -154,7 +155,10 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
 }
 
 /// Start `f(arg)` on a new stack of `stack` bytes, rounded up to pages. 0 uses the default.
-pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
+///
+/// # Safety
+/// `f(arg)` is sound to run once on another thread. After an error it has not run and will not.
+pub unsafe fn spawn(stack: usize, f: unsafe extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
     let Some(len) = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack }) else { return Err(Status::NoMemory) };
     let Some(base) = mem::map(len) else { return Err(Status::NoMemory) };
     let ctl = alloc::malloc_shared(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
@@ -164,7 +168,8 @@ pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread
         return Err(Status::NoMemory);
     }
     let Some(slot) = REG.claim(base, len) else {
-        alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
+        // SAFETY: the block made above; no thread was given it.
+        unsafe { alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>()) };
         // SAFETY: the new stack has no running thread.
         unsafe { mem::unmap(base, len) };
         return Err(Status::Again);
@@ -191,7 +196,8 @@ pub fn spawn(stack: usize, f: extern "C" fn(usize), arg: usize) -> Result<Thread
         Ok(handle) => Ok(Thread { ctl, handle }),
         Err(e) => {
             REG.release(slot);
-            alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>());
+            // SAFETY: the block made above; the thread that was to have it did not start.
+            unsafe { alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>()) };
             // SAFETY: the new stack has no running thread.
             unsafe { mem::unmap(base, len) };
             Err(e)
@@ -229,6 +235,7 @@ impl Drop for Thread {
         let (stack, len) = unsafe { ((*self.ctl).stack, (*self.ctl).stack_len) };
         // SAFETY: its thread has ended.
         unsafe { mem::unmap(stack, len) };
-        alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>());
+        // SAFETY: `spawn` made the block with this size, and its thread has ended.
+        unsafe { alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>()) };
     }
 }

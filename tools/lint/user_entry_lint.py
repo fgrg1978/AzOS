@@ -17,9 +17,9 @@ Checks:
            enable overflow checks, and each binary asserts its own compiler setting.
   image    the first instruction of each x86_64 ELF named is `_azos_entry`'s
            (`[endbr64] xor ebp, ebp; and rsp, -16`), read from the bytes at
-           `e_entry`, or at the target of the one `jmp` a system-image client
-           enters through (in the client or in a system image), so it needs
-           no symbol table
+           `e_entry`, or at the address in the slot that a system-image client
+           enters through (`endbr64; jmp *slot(%rip)`, tools/build/sysimage_jump.py),
+           so it needs no symbol table
 
   user_entry_lint.py [--root DIR]    the source check
   user_entry_lint.py --image [--sysimage=SYSIMG.ELF ...] ELF...
@@ -59,8 +59,8 @@ ENTRY_SCRIPT = f"ENTRY({ENTRY_SYMBOL})"
 ENDBR64 = b"\xf3\x0f\x1e\xfa"
 # xor ebp, ebp; and rsp, -16
 REALIGN = b"\x31\xed\x48\x83\xe4\xf0"
-# A system-image client enters through one `jmp rel32` to `_azos_entry`.
-JMP_REL32 = b"\xe9"
+# A system-image client enters through one stub: `endbr64; jmp *slot(%rip)`.
+JMP_SLOT = ENDBR64 + b"\xff\x25"
 
 
 def image_sources(crate, manifest):
@@ -208,10 +208,10 @@ def image_finding(data, sysimages=()):
     head = code_at(data, entry(data))
     if head is None:
         return "not a 64-bit little-endian ELF"
-    if head[:1] == JMP_REL32 and len(head) >= 5:
-        target = entry(data) + 5 + struct.unpack_from("<i", head, 1)[0]
-        heads = [code_at(image, target) or b"" for image in (data, *sysimages)]
-        head = next(filter(realigns, heads), b"")
+    if head.startswith(JMP_SLOT) and len(head) >= 10:
+        slot = code_at(data, entry(data) + 10 + struct.unpack_from("<i", head, 6)[0])
+        target = struct.unpack_from("<Q", slot)[0] if len(slot) >= 8 else 0
+        head = next(filter(realigns, (code_at(image, target) or b"" for image in sysimages)), b"")
     if not realigns(head):
         return "e_entry is not `_azos_entry` (xor ebp, ebp; and rsp, -16): linked without the ISA's shared entry script?"
     return None
@@ -278,16 +278,13 @@ def self_test():
     expect(image_finding(crafted(ENDBR64 + REALIGN)) is None, "an endbr64-prefixed realigning entry is refused")
     expect(image_finding(crafted(ENDBR64 + b"\x50\x48\x89\xf7")) is not None, "a bare `_start` (push rax) is accepted")
     expect(image_finding(b"MZ") is not None, "a non-ELF is accepted")
-    expect(image_finding(crafted(JMP_REL32 + struct.pack("<i", 2) + b"\xcc\xcc" + REALIGN)) is None,
-           "a system-image client jumping to `_azos_entry` is refused")
-    expect(image_finding(crafted(JMP_REL32 + struct.pack("<i", 2) + REALIGN)) is not None,
-           "a jump into the middle of `_azos_entry` is accepted")
-    expect(image_finding(crafted(JMP_REL32 + struct.pack("<i", -5))) is not None, "a jump to itself is accepted")
-    client = crafted(JMP_REL32 + struct.pack("<i", 0x100000 - 5))
+    client = crafted(JMP_SLOT + struct.pack("<iQ", 0, 0x110000))
     window = bytearray(crafted(REALIGN))
     struct.pack_into("<QQ", window, 64 + 16, 0x110000, 0x110000)
     expect(image_finding(client, [crafted(b"\x90"), bytes(window)]) is None, "a client entering the system image's `_azos_entry` is refused")
-    expect(image_finding(client) is not None, "a client jumping out of its own image is accepted without the system image")
+    expect(image_finding(client) is not None, "a client entering an image that is not there is accepted")
+    expect(image_finding(crafted(JMP_SLOT + struct.pack("<iQ", 0x100000, 0x110000)), [bytes(window)]) is not None,
+           "a client whose slot is outside its file is accepted")
     struct.pack_into("<QQ", window, 64 + 16, 0x110010, 0x110010)
     expect(image_finding(client, [bytes(window)]) is not None, "a client jumping outside the system image is accepted")
     with tempfile.TemporaryDirectory() as root:

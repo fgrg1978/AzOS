@@ -156,7 +156,7 @@ fn ids_index_descriptors() {
 /// Mutation: release a lease that is only held (canary `lease-release-unquiet-canary`): the unquiet drop returns the block.
 #[test]
 fn lease_returns_only_when_quiet() {
-    fn give_back(n: &mut u32) {
+    fn give_back(n: &mut u32, _: &dyn Fn(u32)) {
         *n += 1;
     }
     let mut gave = 0u32;
@@ -183,24 +183,26 @@ static CLOCK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new
 static DISARMED_AT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 static RELEASED_AT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-fn disarm() {
+fn disarm(id: u32) {
     use core::sync::atomic::Ordering::SeqCst;
+    assert_eq!(id, 7, "an identity that is not this route's");
     DISARMED_AT.store(CLOCK.fetch_add(1, SeqCst) + 1, SeqCst);
 }
 
-fn release(_: &mut u32) {
+fn release(id: &mut u32, disarm: &dyn Fn(u32)) {
     use core::sync::atomic::Ordering::SeqCst;
+    disarm(*id);
     RELEASED_AT.store(CLOCK.fetch_add(1, SeqCst) + 1, SeqCst);
 }
 
-/// A route that goes back is disarmed first, and a route that stays is not.
+/// A route that goes back tells the driver which identity to stop answering for, and a route that stays tells nothing.
 ///
-/// Mutation: drop the `disarm()` call in `Lease::drop` (canary `lease-release-armed-canary`): the route is released and the driver
-/// never disarmed. Run the disarm after the release: the order check fails.
+/// Mutation: hand the release a disarm that does nothing in `Lease::drop` (canary `lease-release-armed-canary`): the driver is never
+/// disarmed.
 #[test]
 fn lease_disarms_before_release() {
     use core::sync::atomic::Ordering::SeqCst;
-    let mut r = 0u32;
+    let mut r = 7u32;
     let mut lease = Lease::new(&mut r, release).disarmed_by(&disarm);
     lease.running();
     drop(lease);

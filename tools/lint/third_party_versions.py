@@ -3,7 +3,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 """Version manifest of the third-party code in the tree.
 
-third_party/MANIFEST.json names each source tree (limine, linux, lvgl, relibc,
+third_party/MANIFEST.json names each source tree (limine, linux, lvgl,
 u-boot): upstream, tag, version, pinned commit and the date the pin was taken.
 Its `packages` name each package copied into third_party/<name> from a release archive:
 version, licence, the archive's sha256 and the sha256 of every file kept.
@@ -302,14 +302,14 @@ def self_test():
         checks, errs = parse_checks(c)
         assert len(checks) == 3 and len(errs) == 2, (checks, errs)
         man = {"trees": [{"name": "busybox", "version": "1.36.1", "commit": "0" * 40, "pinned": "2026-01-01", "upstream": "u"},
-                         {"name": "relibc", "version": None, "commit": "ab" * 20, "pinned": "2026-01-01", "upstream": "u"}]}
+                         {"name": "untagged", "version": None, "commit": "ab" * 20, "pinned": "2026-01-01", "upstream": "u"}]}
         comps = components(man, [("a", "1.0.0")])
-        assert comps == [("busybox", "1.36.1"), ("relibc", "abababababab"), ("crate:a", "1.0.0")], comps
+        assert comps == [("busybox", "1.36.1"), ("untagged", "abababababab"), ("crate:a", "1.0.0")], comps
         found = report(d, man, [("a", "1.0.0")], rows, quiet=True)
         assert found == ["busybox 1.36.1: CVE-X fixed in 1.37.0: sample",
                          "crate:a 1.0.0: RUSTSEC-2026-0001 fixed in 0.9.0,1.0.1: accepted"], found
         ages = check_ages(comps, checks, datetime.date(2026, 3, 1))
-        assert ages == ["relibc abababababab: no CVE check recorded (add a `check` row to known_cves.tsv)",
+        assert ages == ["untagged abababababab: no CVE check recorded (add a `check` row to known_cves.tsv)",
                         "crate:a 1.0.0: CVE check of 2025-09-01 is 181 days old (limit 90)",
                         "crate:z 1.0.0: CVE check of a version that is not pinned"], ages
         bb = [("busybox", "1.36.1")]

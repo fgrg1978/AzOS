@@ -239,6 +239,8 @@ impl<'q> HidClass<'q> {
                     triple: b.triple,
                     before: d.before,
                     named: d.named,
+                    unlisted: d.unlisted,
+                    approved: d.approved,
                 });
                 let Some(buf) = usb.mem(b.claim).alloc_region(PAGE, PAGE, usb.dma_mask()) else {
                     b.state = State::Failed;

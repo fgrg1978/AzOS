@@ -40,11 +40,8 @@ choice HWBUS_AUTOBIND
     config HWBUS_AUTOBIND_AUTO
         bool "Auto: bind every device a driver table matches"
         help
-          The native table is consulted first, then the Linux table (large
-          boards only: HWBUS binds a Linux class only when the image has
-          FOREIGN_DRIVERS_LX); the first match is bound. A `[device.*]` row of
-          the topology may still name another native driver or refuse a
-          device.
+          The first match of the driver table is bound. A `[device.*]` row
+          of the topology may still name another driver or refuse a device.
 
     config HWBUS_AUTOBIND_TOPOLOGY
         bool "Topology only: bind what the signed topology admits"

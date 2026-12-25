@@ -22,9 +22,10 @@ Rust crates (stored in this repository)
 third_party/vendor holds the crates.io packages the build uses, unmodified
 except where third_party/VENDOR_PIN marks a package as pruned to a stub.
 third_party/ports (ripgrep, fd-find, kibi) and third_party/patches (grep,
-rustls-rustcrypto) hold packages with AzOS changes, which are licensed under
-the package's own license; third_party/ports/kibi/src/azos.rs is AzOS code
-under the AzOS license. Their licenses include MIT, Apache-2.0,
+rustls-rustcrypto, sunset, uucore, uu_cat, uu_dirname) hold packages with AzOS
+changes, which are licensed under the package's own license. AzOS code under the AzOS
+license: third_party/ports/kibi/src/azos.rs, third_party/ports/uutils,
+third_party/patches/fluent, and mods/locale.rs and mods/messages.rs of uucore. Their licenses include MIT, Apache-2.0,
 Apache-2.0 WITH LLVM-exception, BSD-1-Clause, BSD-2-Clause, BSD-3-Clause, 0BSD,
 ISC, Zlib, Unicode-3.0, the Unlicense, LGPL-2.1-or-later and MPL-2.0, most of
 them as one choice among several. Each package directory keeps its own
@@ -55,19 +56,14 @@ tools/build/third_party_fetch.sh checks it out.
 - musl, MIT, Copyright (c) 2005-2020 Rich Felker, et al., as bundled by zig cc
   (not fetched). The Linux-ABI test program LXTHR.ELF links it statically.
   Images: LXTHR.ELF.
-- relibc, the C library of Redox OS, MIT, Copyright (c) 2018 Redox OS. It is
-  linked into the C programs of `make relibc`. The patch that ports it
-  (userspace/lib/relibc-azos/patches) is MIT as well.
-  Images: HELLOC.ELF.
 - Limine, BSD-2-Clause, Copyright (C) 2019-2026 Mintsuki and contributors.
   Its BOOTX64.EFI boots the x86_64 PC image, whose ESP carries Limine's
   license as LIMINE.TXT; the netboot TFTP root and its HTTP Boot image carry
   it the same way.
   Images: BOOTX64.EFI.
-- Linux, GPL-2.0-only (uapi headers with the Linux-syscall-note). The Linux
-  driver modules built from it, and the AzOS glue that includes its headers
-  (crates/drivers/lx/glue), are GPL-2.0-only.
-  Images: *.KO.
+- Linux, GPL-2.0-only (uapi headers with the Linux-syscall-note). Pinned; the
+  Linux side of the benchmarks is built from it.
+  Images: none.
 - U-Boot, GPL-2.0-or-later for most files (its Licenses/README). Built only
   for test boots.
   Images: none.

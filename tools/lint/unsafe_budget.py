@@ -52,13 +52,13 @@ BASELINE = "tools/lint/unsafe_budget.tsv"
 FIELDS = ("blocks", "fns", "impls", "attrs")
 # Directory names never walked, anywhere; `tests` only at the top or in a crate.
 PRUNE = {"target", "third_party"}
-# Source trees that are a crate's modules without being a crate: the files
-# overlaid on relibc (userspace/lib/relibc-azos) are compiled inside upstream's
-# Cargo package, so they have no Cargo.toml of their own. Each counts as a crate.
-EXTRA_CRATES = ("userspace/lib/relibc-azos/overlay",)
 
 _IDENT_START = re.compile(r"[A-Za-z_]")
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+# lex()'s short way, for speed: blanks and line comments, then a word that opens no string or raw identifier, or a
+# lone character. Each repeat ends in a newline, so a failed match costs one pass.
+_PLAIN = re.compile(r"\s*(?://[^\n]*\n\s*)*"
+                    r"(?:([A-Za-z_][A-Za-z0-9_]*)(?![A-Za-z0-9_\"'#])|([][(){}<>;:,.=&*!|?$#@^%~+-]))")
 
 
 def lex(src, pos=None):
@@ -69,6 +69,14 @@ def lex(src, pos=None):
     toks = []
     i, n = 0, len(src)
     while i < n:
+        m = _PLAIN.match(src, i)
+        if m:
+            k = m.lastindex
+            toks.append(("id" if k == 1 else "p", m[k]))
+            if pos is not None:
+                pos.append(m.start(k))
+            i = m.end()
+            continue
         start, before = i, len(toks)
         c = src[i]
         if c.isspace():
@@ -325,11 +333,10 @@ def _code_lines(src, pos, skipped):
 
 
 def crate_of(root, path):
-    """Repository-relative directory of the nearest Cargo.toml above `path` (or
-    of an `EXTRA_CRATES` tree)."""
+    """Repository-relative directory of the nearest Cargo.toml above `path`."""
     d = os.path.dirname(path)
     while True:
-        if os.path.isfile(os.path.join(root, d, "Cargo.toml")) or d in EXTRA_CRATES:
+        if os.path.isfile(os.path.join(root, d, "Cargo.toml")):
             return d or "."
         if not d:
             return "(none)"
@@ -395,17 +402,21 @@ def file_scan(root):
         with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
             counts, test_mods, test_file, lines, rule = count(f.read())
         per_file[rel] = counts, lines, rule
-        if test_file:
-            excluded.add(rel)
-        d, base = os.path.dirname(rel), os.path.basename(rel)
-        # `mod x;` lives at d/x.rs or d/x/mod.rs; from a non-mod-rs file
-        # d/base.rs it lives under d/base/.
-        home = d if base in ("mod.rs", "lib.rs", "main.rs") else os.path.join(d, base[:-3])
-        for m in test_mods:
-            excluded.add(os.path.join(home, m + ".rs"))
-            excluded.add(os.path.join(home, m, "mod.rs"))
+        excluded |= test_files(rel, test_mods, test_file)
     return {rel: v for rel, v in per_file.items()
             if rel not in excluded and not _under_excluded_mod(rel, excluded)}
+
+
+def test_files(rel, test_mods, test_file):
+    """The files that file `rel` makes test files: itself, and those of its `#[cfg(test)] mod x;`."""
+    out = {rel} if test_file else set()
+    d, base = os.path.dirname(rel), os.path.basename(rel)
+    # `mod x;` lives at d/x.rs or d/x/mod.rs; from a non-mod-rs file
+    # d/base.rs it lives under d/base/.
+    home = d if base in ("mod.rs", "lib.rs", "main.rs") else os.path.join(d, base[:-3])
+    for m in test_mods:
+        out |= {os.path.join(home, m + ".rs"), os.path.join(home, m, "mod.rs")}
+    return out
 
 
 def _proc_macro(root, crate):
@@ -831,7 +842,8 @@ def self_test():
         _put(root, "m/src/lib.rs", "#![forbid(unsafe_code)]\nfn e() -> T { quote! { #[no_mangle] fn f() {} } }\n")
         _put(root, "s/src/tests/k.rs", "fn k() {}\n")
         _put(root, "s/tests/it.rs", "unsafe fn z() {}\n")
-        _put(root, EXTRA_CRATES[0] + "/src/m.rs", "unsafe fn o() {}\n")
+        _put(root, "o/Cargo.toml", "")
+        _put(root, "o/src/m.rs", "unsafe fn o() {}\n")
         subprocess.run(["git", "-C", root, "init", "-q"], check=True)
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         # canary: an untracked .rs file must not count (before the git-only scan
@@ -841,7 +853,7 @@ def self_test():
         kernel = {"a", "b"}
         cur = scan(root, kernel)
         eq("scan", {k: tuple(v[f] for f in FIELDS) for k, v in cur.items()},
-           {"a": (1, 1, 0, 0), "a/inner": (0, 0, 2, 0), "b": (0, 0, 0, 0), "m": (0, 0, 0, 1), EXTRA_CRATES[0]: (0, 1, 0, 0)})
+           {"a": (1, 1, 0, 0), "a/inner": (0, 0, 2, 0), "b": (0, 0, 0, 0), "m": (0, 0, 0, 1), "o": (0, 1, 0, 0)})
         eq("lines", {k: (v["lines"], v["unsafe_lines"]) for k, v in cur.items() if v["kernel"]},
            {"a": (4, 3), "b": (2, 0)})
         eq("forbid", sorted(k for k, v in cur.items() if v["forbid"]), ["b", "m"])
@@ -851,7 +863,7 @@ def self_test():
         eq("one root without forbid", forbids_unsafe(root, "c"), False)
         _put(root, "c/src/main.rs", "#![forbid(unsafe_code)]\nfn main() {}\n")
         eq("every root forbids", forbids_unsafe(root, "c"), True)
-        eq("no root, no forbid", forbids_unsafe(root, EXTRA_CRATES[0]), False)
+        eq("no root, no forbid", forbids_unsafe(root, "o"), False)
         eq("share", share(cur["a"]), 75)
         eq("totals", totals(cur), {"unsafe-share": 500, "allowed-share": 667})
 

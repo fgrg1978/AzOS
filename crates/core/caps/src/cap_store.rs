@@ -2031,6 +2031,19 @@ fn revoke_range(kind: crate::cap::CapType, takes: impl Fn(u32) -> bool) -> usize
     revoked
 }
 
+/// Tell `held` the resource of every capability of `kind`, in the table of any Domain. One table lock at a time and no other of the
+/// caller's: one minted or moved meanwhile can be missed.
+pub fn each_resource_held(kind: crate::cap::CapType, mut held: impl FnMut(u32)) {
+    for (_, cell) in CAP_TABLES.made() {
+        let table = cell.lock();
+        table.lookup_where(kind, |resource, _, _| {
+            held(resource);
+            false
+        });
+    }
+    notices();
+}
+
 /// Revoke every binding capability of wired line `line` before one of its generations is issued again.
 pub fn sweep_irq_line(line: u32) {
     assert!(line < 1 << crate::cap::objref::IRQ_LINE_BITS);

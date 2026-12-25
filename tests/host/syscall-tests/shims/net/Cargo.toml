@@ -47,6 +47,7 @@ mcast-ungated-canary = []
 egress-one-guest-canary = []
 socket-lowest-index-canary = []
 loopback-bind-open-canary = []
+loopback-net-canary = []
 foreign-bind-canary = []
 # Pulled in by #[path] from crates/net/stack/src/tcp.rs and tcp/backlog.rs.
 tcp-backlog-ceiling-canary = []

@@ -757,7 +757,7 @@ audref_row() { # audref_row <riscv64|aarch64|x86_64> <pass|off>
             -global virtio-mmio.force-legacy=false \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
     elif [ "$isa" = x86_64 ]; then
-        qemu-system-x86_64 -M microvm -cpu max -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -m 1024M \
+        "$QEMU_X86" -M microvm -cpu max -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 -m 1024M \
             -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -kernel "$kern" </dev/null >"$log" 2>&1 &
     else
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -m 512M -nographic -kernel "$kern" -no-reboot \
@@ -972,7 +972,7 @@ aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY|PROCESS>
     a64_kernel_check || return
     cp "$A64_IMG" "$img"; row_disk $AZOS_OUT/build/disk-aarch64-sdktest.img "$dimg"
     par_ready
-    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     # A std program draws on the entropy pool (`HashMap`'s keys); the device
     # makes the pool seeded whatever the CPU model offers (`-cpu max` has FEAT_RNG).
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
@@ -1271,7 +1271,7 @@ gate_rows_a64_ktest_5g_row() {
         a64_kernel_check || return
         cp "$A64_IMG" "$kimg"
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 1 -m 5G -nographic \
             -semihosting-config enable=on,target=native -kernel "$kimg" -append "canary=a64-boot-alias-narrow" \
             </dev/null >"$log" 2>&1 &

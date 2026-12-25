@@ -4,7 +4,27 @@
 //! What a holder writes can make the screen wrong. Kernel writers keep their own index copies, so it cannot change a kernel access.
 
 use crate::cap::{ty, CapHandle, CapPerms};
+use crate::memobj::{memobj_create_kernel, MemSpec};
+use azos_bytepipe::SharedMap;
 use core::sync::atomic::{AtomicU32, Ordering};
+
+/// A kernel object that is never released, as the kernel maps it.
+#[derive(Clone, Copy, Debug)]
+pub struct Kept {
+    pub obj: u32,
+    pub phys: usize,
+    pub map: SharedMap<'static>,
+}
+
+/// The whole pages that hold `bytes`, zeroed ([`memobj_create_kernel`]).
+pub fn create(bytes: usize, spec: &MemSpec) -> Option<Kept> {
+    let pages = bytes.div_ceil(azos_arch::PAGE_SIZE);
+    let (obj, phys) = memobj_create_kernel(pages, spec)?;
+    // SAFETY: one run of frames made here, which nothing gives back, and its first use. Whoever is granted the object maps it
+    // for the layout the creator makes of this.
+    let map = unsafe { SharedMap::from_mapping(azos_mm::addr::phys_to_virt(phys), pages * azos_arch::PAGE_SIZE) }?;
+    Some(Kept { obj, phys, map })
+}
 
 /// No region published.
 const NONE: u32 = u32::MAX;

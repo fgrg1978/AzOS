@@ -6,7 +6,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::netpure::{self, Addr, Backoff, Kind, Op, RecvStep};
-use crate::sys::{invoke, syscall6};
+use crate::sys::{invoke_args, invoke_reads, invoke_values, invoke_writes, syscall6};
 use crate::time;
 use azos_abi::cap::{ty, HandleWord, CAP_NULL};
 use azos_abi::invoke as inv;
@@ -34,24 +34,24 @@ fn authority() -> Option<HandleWord> {
     (r > 0).then_some(r as HandleWord)
 }
 
-/// A constructor of the network authority: the object's handle. A program with no grant is `PermissionDenied`.
-fn make(op: u16, addr: &Addr, w2: u64, why: Op) -> Result<HandleWord, Kind> {
+/// The constructor `OP` of the network authority: the object's handle. A program with no grant is `PermissionDenied`.
+fn make<const OP: u16>(addr: &Addr, w2: u64, why: Op) -> Result<HandleWord, Kind> {
     let authority = authority().ok_or(Kind::PermissionDenied)?;
     let mut raw = [0u8; netpure::SOCKADDR_LEN];
     let len = addr.encode(&mut raw);
-    let (h, _) = invoke(authority, op, [raw.as_ptr() as u64, len as u64, w2, 0]);
+    let (h, _) = invoke_reads::<OP>(authority, &raw[..len], w2, 0);
     HandleWord::try_from(h).map_err(|_| netpure::kind_of(h, why))
 }
 
 /// [`make`] at `addr`, and the port taken. Nothing reports a port the stack chose, so port 0 draws from the ephemeral range here;
 /// a port already taken tries another.
-fn make_at(op: u16, addr: &Addr, why: Op) -> Result<(HandleWord, u16), Kind> {
+fn make_at<const OP: u16>(addr: &Addr, why: Op) -> Result<(HandleWord, u16), Kind> {
     if addr.port() != 0 {
-        return make(op, addr, 0, why).map(|h| (h, addr.port()));
+        return make::<OP>(addr, 0, why).map(|h| (h, addr.port()));
     }
     for _ in 0..BIND_TRIES {
         let port = random_ephemeral_port();
-        match make(op, &addr.with_port(port), 0, why) {
+        match make::<OP>(&addr.with_port(port), 0, why) {
             Ok(h) => return Ok((h, port)),
             Err(Kind::AddrInUse) => {}
             Err(e) => return Err(e),
@@ -63,17 +63,17 @@ fn make_at(op: u16, addr: &Addr, why: Op) -> Result<(HandleWord, u16), Kind> {
 impl Socket {
     /// A connection to `addr`. The handshake waits in the kernel until `deadline_ns` (absolute), or for the stack's own time.
     pub fn dial(addr: &Addr, deadline_ns: Option<u64>) -> Result<Socket, Kind> {
-        make(inv::NET_CONNECT, addr, deadline_ns.unwrap_or(u64::MAX), Op::Connect).map(|h| Socket::from_handle(h, true))
+        make::<{ inv::NET_CONNECT }>(addr, deadline_ns.unwrap_or(u64::MAX), Op::Connect).map(|h| Socket::from_handle(h, true))
     }
 
     /// A listener at `addr` and its port.
     pub fn listener(addr: &Addr) -> Result<(Socket, u16), Kind> {
-        make_at(inv::NET_LISTEN, addr, Op::Listen).map(|(h, port)| (Socket::from_handle(h, true), port))
+        make_at::<{ inv::NET_LISTEN }>(addr, Op::Listen).map(|(h, port)| (Socket::from_handle(h, true), port))
     }
 
     /// A UDP port at `addr` and its number.
     pub fn port(addr: &Addr) -> Result<(Socket, u16), Kind> {
-        make_at(inv::NET_DGRAM, addr, Op::Bind).map(|(h, port)| (Socket::from_handle(h, false), port))
+        make_at::<{ inv::NET_DGRAM }>(addr, Op::Bind).map(|(h, port)| (Socket::from_handle(h, false), port))
     }
 
     fn from_handle(h: HandleWord, stream: bool) -> Socket {
@@ -113,7 +113,7 @@ impl Socket {
         loop {
             let r = {
                 let held = self.hold().ok_or(Kind::InvalidInput)?;
-                invoke(held.h(), inv::NET_ACCEPT, [0; 4]).0
+                invoke_values::<{ inv::NET_ACCEPT }>(held.h(), [0; 4]).0
             };
             if r >= 0 {
                 return Ok(Socket::from_handle(r as HandleWord, true));
@@ -130,8 +130,12 @@ impl Socket {
             return Err(Kind::InvalidInput);
         }
         let held = self.hold().ok_or(Kind::InvalidInput)?;
-        let op = if join { inv::NET_MCAST_JOIN } else { inv::NET_MCAST_LEAVE };
-        let (r, _) = invoke(held.h(), op, [u32::from_be_bytes(group) as u64, 0, 0, 0]);
+        let w = [u32::from_be_bytes(group) as u64, 0, 0, 0];
+        let (r, _) = if join {
+            invoke_values::<{ inv::NET_MCAST_JOIN }>(held.h(), w)
+        } else {
+            invoke_values::<{ inv::NET_MCAST_LEAVE }>(held.h(), w)
+        };
         if r < 0 {
             return Err(netpure::kind_of(r, Op::Bind));
         }
@@ -188,12 +192,15 @@ impl Socket {
             if self.read_shut.load(Ordering::Acquire) {
                 return Ok((0, None));
             }
-            let len = buf.len().min(netpure::RECV_MAX) as u64;
+            let len = buf.len().min(netpure::RECV_MAX);
             let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::InvalidInput)?;
-                let (op, sender) = if self.stream { (inv::NET_RECV, 0) } else { (inv::NET_RECVFROM, raw.as_mut_ptr() as u64) };
-                invoke(held.h(), op, [buf.as_mut_ptr() as u64, len, sender, 0]).0
+                if self.stream {
+                    invoke_writes::<{ inv::NET_RECV }>(held.h(), &mut buf[..len], 0, 0).0
+                } else {
+                    invoke_args::<{ inv::NET_RECVFROM }, _>(held.h(), (&mut buf[..len], &mut raw)).0
+                }
             };
             match netpure::recv_step(self.stream, r) {
                 RecvStep::Data(n) => {
@@ -234,16 +241,15 @@ impl Socket {
         let op = if self.stream { Op::SendStream } else { Op::SendDgram };
         loop {
             // A datagram goes whole or is refused; a stream takes what its window admits and answers the count.
-            let len = buf.len() as u64;
             let mut raw = [0u8; netpure::SOCKADDR_LEN];
             let r = {
                 let held = self.hold().ok_or(Kind::BrokenPipe)?;
                 match to {
                     Some(a) => {
                         a.encode(&mut raw);
-                        invoke(held.h(), inv::NET_SENDTO, [buf.as_ptr() as u64, len, raw.as_ptr() as u64, 0]).0
+                        invoke_args::<{ inv::NET_SENDTO }, _>(held.h(), (buf, &raw)).0
                     }
-                    None => invoke(held.h(), inv::NET_SEND, [buf.as_ptr() as u64, len, 0, 0]).0,
+                    None => invoke_reads::<{ inv::NET_SEND }>(held.h(), buf, 0, 0).0,
                 }
             };
             if r > 0 {
@@ -318,7 +324,7 @@ impl Drop for Socket {
 /// `0.0.0.0` until the interface has a lease, and for a program with no network.
 pub fn local_ip_v4() -> [u8; 4] {
     let authority = authority().unwrap_or(CAP_NULL.to_word());
-    let (r, _) = invoke(authority, inv::NET_GETIP, [0; 4]);
+    let (r, _) = invoke_values::<{ inv::NET_GETIP }>(authority, [0; 4]);
     (r.max(0) as u32).to_be_bytes()
 }
 

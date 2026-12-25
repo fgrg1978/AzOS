@@ -5,10 +5,10 @@
 use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{rights::{Has, Read}, targets::{Domain, Launch}, Cap, CapRef};
-use azos_abi::invoke::{DomainMemory, DOMAIN_INFO, DOMAIN_MEMORY, DOMAIN_MEMORY_BYTES, DOMAIN_NARROW, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
+use azos_abi::invoke::{DomainMemory, DOMAIN_INFO, DOMAIN_MEMORY, DOMAIN_NARROW, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
 use azos_abi::syscall_nr::SYS_SPAWN_EX;
 use azos_abi::ushell::SpawnReq;
-use super::{invoke, syscall3};
+use super::{invoke_args, invoke_values, syscall3};
 
 word64! {
 use azos_abi::call_error::StopError;
@@ -17,7 +17,7 @@ use azos_abi::syscall_nr::{STOP_LOANS_LEFT, SYS_STOP};
 use azos_abi::ushell::{StopReason, KILL_FORCE, KILL_REQUEST, KILL_SUBTREE, SPAWN_F_DOMAIN_CAP, STOP_WITHDRAW, SPAWN_REQ_VERSION};
 
 use super::caps::{Names, Revoked};
-use super::{has_nul, syscall5, syscall_replies};
+use super::{has_nul, invoke_writes, syscall5, syscall_replies};
 }
 
 /// The kernel's name for a task. It confers nothing: stop and wait take the `Cap<Domain>`, and no call takes an id.
@@ -50,7 +50,7 @@ pub fn task_id_with_pmm_snapshot() -> Result<TaskId, DomainError> {
 
 fn task_info_id(flags: u64) -> Result<TaskId, DomainError> {
     let mut facts = [0u8; azos_abi::syscall_nr::TASKINFO_BYTES];
-    let (r, _) = invoke(DOMAIN_SELF.to_word(), DOMAIN_TASKINFO, [facts.as_mut_ptr() as u64, facts.len() as u64, flags, 0]);
+    let (r, _) = invoke_writes::<DOMAIN_TASKINFO>(DOMAIN_SELF.to_word(), &mut facts, flags, 0);
     if r < 0 {
         return Err(domain_error(r));
     }
@@ -224,7 +224,7 @@ pub fn stop_and_withdraw(task: impl Names<Domain>, how: Stop) -> Result<(u32, Re
 /// Ask the Domain `task` names (`WRITE`) to give `pages` back and keep running, and tell it it has `wait_ms` milliseconds (1 to `TRIM_WAIT_MS_MAX`). The Domain gets a `PORT_EVENT_TRIM` on the port it bound for its own pressure and sends no reply: its next pressure event shows what it released. `NotFound` when it has no such port, `Again` when that port's queue was full.
 #[inline(always)]
 pub fn trim(task: CapRef<'_, Domain>, pages: u32, wait_ms: u32) -> Result<(), DomainError> {
-    let r = invoke(task.raw(), DOMAIN_TRIM, [u64::from(pages), u64::from(wait_ms), 0, 0]).0;
+    let r = invoke_values::<DOMAIN_TRIM>(task.raw(), [u64::from(pages), u64::from(wait_ms), 0, 0]).0;
     if r >= 0 {
         Ok(())
     } else {
@@ -240,7 +240,7 @@ pub fn limit_pages(task: CapRef<'_, Domain>, pages: u32) -> Result<(), DomainErr
     if pages == 0 {
         return Err(DomainError::Denied);
     }
-    let r = invoke(task.raw(), DOMAIN_NARROW, [0, 0, u64::from(pages), 0]).0;
+    let r = invoke_values::<DOMAIN_NARROW>(task.raw(), [0, 0, u64::from(pages), 0]).0;
     if r >= 0 {
         Ok(())
     } else {
@@ -252,7 +252,7 @@ pub fn limit_pages(task: CapRef<'_, Domain>, pages: u32) -> Result<(), DomainErr
 /// The handle stays open. A note this ABI does not name is `ExitNote::Other`, and the word is kept.
 #[inline(always)]
 pub fn wait(task: CapRef<'_, Domain, impl Has<Read>>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
-    let (r, rep) = invoke(task.raw(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
+    let (r, rep) = invoke_values::<DOMAIN_WAIT>(task.raw(), [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }
@@ -275,7 +275,7 @@ pub fn self_label() -> Result<u64, DomainError> {
 
 #[inline(always)]
 fn label_of(task: azos_abi::cap::HandleWord) -> Result<u64, DomainError> {
-    let (r, rep) = invoke(task, DOMAIN_LABEL, [0; 4]);
+    let (r, rep) = invoke_values::<DOMAIN_LABEL>(task, [0; 4]);
     if r < 0 {
         return Err(domain_error(r));
     }
@@ -287,7 +287,7 @@ fn label_of(task: azos_abi::cap::HandleWord) -> Result<u64, DomainError> {
 /// `NotHeld` when the wait would sleep and no child could end.
 #[inline(always)]
 pub fn reap_any(timeout_ns: u64) -> Result<(TaskId, ExitNote), WaitError> {
-    let (r, rep) = invoke(DOMAIN_SELF.to_word(), DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
+    let (r, rep) = invoke_values::<DOMAIN_WAIT>(DOMAIN_SELF.to_word(), [timeout_ns, 0, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }
@@ -307,7 +307,7 @@ pub struct Own {
 
 /// How much memory this Domain uses and may use. The machine's free memory is in the introspection region.
 pub fn own() -> Result<Own, DomainError> {
-    let (r, w) = invoke(DOMAIN_SELF.to_word(), DOMAIN_INFO, [0; 4]);
+    let (r, w) = invoke_values::<DOMAIN_INFO>(DOMAIN_SELF.to_word(), [0; 4]);
     if r < 0 {
         return Err(domain_error(r));
     }
@@ -318,8 +318,7 @@ pub fn own() -> Result<Own, DomainError> {
 /// What this Domain's memory is made of, in bytes ([`DomainMemory::get`]). A word this kernel does not count is not told.
 pub fn memory() -> Result<DomainMemory, DomainError> {
     let mut told = DomainMemory::NONE;
-    let at = core::ptr::addr_of_mut!(told) as u64;
-    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_MEMORY, [at, DOMAIN_MEMORY_BYTES as u64, 0, 0]).0;
+    let r = invoke_args::<DOMAIN_MEMORY, _>(DOMAIN_SELF.to_word(), (&mut told,)).0;
     if r < 0 {
         return Err(domain_error(r));
     }
@@ -329,7 +328,7 @@ pub fn memory() -> Result<DomainMemory, DomainError> {
 /// Narrow what this Domain may ask to `mask` (pledge case and class bits), one way. Returns the mask now in force. Domains created later start narrowed.
 #[inline(always)]
 pub fn pledge(mask: u32) -> Result<u32, DomainError> {
-    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_PLEDGE, [mask as u64, 0, 0, 0]).0;
+    let r = invoke_values::<DOMAIN_PLEDGE>(DOMAIN_SELF.to_word(), [mask as u64, 0, 0, 0]).0;
     if r >= 0 {
         Ok(r as u32)
     } else {
@@ -340,7 +339,7 @@ pub fn pledge(mask: u32) -> Result<u32, DomainError> {
 /// Put this Domain under the syscall filter `profile`, one way.
 #[inline(always)]
 pub fn filter(profile: u64) -> Result<(), DomainError> {
-    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_SET_FILTER, [profile, 0, 0, 0]).0;
+    let r = invoke_values::<DOMAIN_SET_FILTER>(DOMAIN_SELF.to_word(), [profile, 0, 0, 0]).0;
     if r >= 0 {
         Ok(())
     } else {

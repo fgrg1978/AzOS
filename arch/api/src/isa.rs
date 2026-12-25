@@ -99,6 +99,18 @@ pub fn first_missing(exts: &[Ext]) -> Option<&Ext> {
     exts.iter().find(|e| e.state() == ExtState::Missing)
 }
 
+/// The [`Ext`] rows that protect the kernel or a program from another. A row's place is its bit in the security log: add at the end, never move one.
+pub const PROTECTIONS: [&str; 12] =
+    ["smep", "smap", "pan", "umip", "cet-ibt", "cet-shstk", "e0pd", "pauth", "bti", "mte", "zicfiss", "zicfilp"];
+
+/// One bit of [`PROTECTIONS`] for each that this build would use (`probe`) and the CPU lacks. `n` asked for none, and `require` refuses the boot.
+pub fn lacking(exts: &[Ext]) -> u64 {
+    exts.iter()
+        .filter(|e| e.state() == ExtState::Absent)
+        .filter_map(|e| PROTECTIONS.iter().position(|n| *n == e.name))
+        .fold(0, |m, i| m | 1 << i)
+}
+
 /// `[ISA] baseline=<level> <name>=<state> ...`, no newline.
 pub fn write_report<W: fmt::Write>(w: &mut W, baseline: &str, exts: &[Ext]) -> fmt::Result {
     write!(w, "[ISA] baseline={}", baseline)?;
@@ -353,6 +365,8 @@ pub mod x86_64 {
     pub const L1D_FLUSH: ExtPolicy = ext_policy!(X86_L1D_FLUSH_NEVER, X86_L1D_FLUSH_REQUIRE);
 
     pub const MIT_MELTDOWN: ExtPolicy = ext_policy!(X86_MIT_MELTDOWN_NEVER, X86_MIT_MELTDOWN_REQUIRE);
+    /// `Never` not built, `Probe` on the cores that need it, `Require` on every core.
+    pub const ISOLATE_KERNEL: ExtPolicy = ext_policy!(X86_ISOLATE_KERNEL_NEVER, X86_ISOLATE_KERNEL_ALWAYS);
     pub const MIT_L1TF: ExtPolicy = ext_policy!(X86_MIT_L1TF_NEVER, X86_MIT_L1TF_REQUIRE);
     pub const MIT_MDS_TAA: ExtPolicy = ext_policy!(X86_MIT_MDS_TAA_NEVER, X86_MIT_MDS_TAA_REQUIRE);
     pub const MIT_RFDS: ExtPolicy = ext_policy!(X86_MIT_RFDS_NEVER, X86_MIT_RFDS_REQUIRE);

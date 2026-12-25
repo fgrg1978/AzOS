@@ -20,7 +20,7 @@ mk/**	build-gate
 config/{Kconfig,subsys/Kconfig.ports}	build-gate
 config/extensions/**	build-gate
 config/limits/**	build-gate
-config/axes/{Kconfig.build,Kconfig.libc,Kconfig.preset,Kconfig.structure}	build-gate
+config/axes/{Kconfig.build,Kconfig.preset,Kconfig.structure}	build-gate
 tools/**	build-gate
 kernel/Cargo.toml	build-gate
 kernel/build.rs	build-gate

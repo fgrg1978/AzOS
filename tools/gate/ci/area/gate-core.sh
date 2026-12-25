@@ -37,7 +37,7 @@ refuse_icloud_duplicates() {
     fi
 }
 
-gate_disk_free_gb() { df -k "$REPO_ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
+gate_disk_free_gb() { df -kP "$REPO_ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
 
 kconf_val() { # kconf_val <resolved .config> <symbol without CONFIG_>
     awk -v key="CONFIG_$2" '
@@ -71,10 +71,9 @@ kconf_val() { # kconf_val <resolved .config> <symbol without CONFIG_>
 # rule landed (to re-run in the arm phase): the energy and thermal rows
 # (ENERGY, THERMAL and CPU_IDLE_POWERDOWN now set), the mmc rows (DRV_PCI
 # now set, and with it IOMMU_RISCV), the lat masked-window, irq-off, FAT and
-# virtio-blk canaries (LAT_TRACE, KTRACE_CLASS_LAT, LAT_FAT_SMOKE), the
-# sched-rt-util canaries (SCHED_RT_UTIL_SMOKE) and the lx tamper and W^X
-# canaries (LX_SERVER_SKELETON). The robot hooks build from the robot cell,
-# where nothing moved.
+# virtio-blk canaries (LAT_TRACE, KTRACE_CLASS_LAT, LAT_FAT_SMOKE) and the
+# sched-rt-util canaries (SCHED_RT_UTIL_SMOKE). The robot hooks build from the
+# robot cell, where nothing moved.
 kbuild() { # kbuild <comma-separated-features> [extra cargo args...]
     local feats="$1"; shift
     # Deferred here, before the cell routing: the routed build runs under another
@@ -739,7 +738,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
             # This shell's own row: it too starts only when the host has a
             # slot for each QEMU it starts at once (`-n`; no job of this gate
             # is running now, so every QEMU counted is foreign).
-            while [ $(( $(par_qemu_count) + need )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+            qemu_wait "$need"
         fi
         local saved_key="$PAR_KEY" v0=$((PASS + FAIL)) s0=$SKIP; PAR_KEY="$key"
         par_run_row "$@"
@@ -759,7 +758,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
         if [ "$running" -lt "$CI_JOBS" ]; then
             [ "$host" = 1 ] && break
             mine="$(par_qemu_count mine)"; others=$(( $(par_qemu_count) - mine ))
-            [ $((running + others + need - 1)) -lt "$CI_QEMU_MAX" ] && break
+            [ $((running + others + need - 1)) -lt "$GATE_QEMU_MAX" ] && break
         fi
         sleep 0.5
     done

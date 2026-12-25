@@ -151,7 +151,7 @@ fn storm_counts_by_the_second() {
 /// The CPU delivers on the stack its TSS names. A frame is lost when a check starts on a stack whose handler has not returned.
 /// **Mutation.** Always name the other stack, or never look at the own bit: red.
 #[test]
-fn nested_checks_never_share_a_stack() {
+fn nested_checks_never_share_stack() {
     let s = CheckStacks::new();
     let mut tss = 0;
     // One after another they take turns.

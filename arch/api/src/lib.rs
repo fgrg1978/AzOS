@@ -130,8 +130,8 @@ pub trait Cpu: Send + Sync {
         self.cpu_idle(depth)
     }
 
-    /// Park this hart forever (used in panic-handler paths). Does
-    /// not return.
+    /// Park this hart forever with interrupts masked, whatever state the
+    /// caller had them in: no handler runs here again. Does not return.
     fn halt(&self) -> !;
 
     /// Read the monotonic tick counter.
@@ -532,7 +532,8 @@ pub trait Mmu: Send + Sync {
     /// extension: the bit is reserved without it.
     fn pte_guarded(&self, word: u64) -> u64 { word }
 
-    /// Does this CPU check the landing pads of a user page mapped [`PagePerms::guarded`], by the policy of the build?
+    /// Does this CPU check the landing pads of an image whose text is mapped [`PagePerms::guarded`], by the policy of the build?
+    /// aarch64 checks the page; x86_64 the thread, which gets it as it enters the image.
     fn guards_user_text(&self) -> bool { false }
 
     /// A level-0 leaf for `pa` as a kernel guarded-control-stack page: EL1
@@ -677,6 +678,15 @@ pub trait Mmu: Send + Sync {
     /// installs one (riscv64 `tlb::AZOS_HART_SATP`, x86_64
     /// `tlb::AZOS_HART_CR3`, aarch64 `tlb::AZOS_HART_TTBR0`).
     fn root_holders(&self, root_phys: usize) -> CpuMask;
+
+    /// Does ring 3 run on a root of its own, with the kernel unmapped, so that a user space's root is two adjacent frames, the first
+    /// aligned to both? One answer from before the first root is allocated. x86_64 says so on a core that reads past the privilege
+    /// check (Kconfig `X86_ISOLATE_KERNEL`). aarch64 keeps the kernel in `TTBR1_EL1`, which a trampoline would swap: a user root stays one
+    /// frame there. riscv64 has one root, and the cores of its supported boards execute in order.
+    fn user_root_is_pair(&self) -> bool { false }
+
+    /// The second frame of a new pair, zeroed, gets what the entry from ring 3 needs.
+    fn user_root_init(&self, _root_phys: usize) {}
 
     // ── Page aging (MM-MGLRU): the Accessed bit ─────────────────────────
 
@@ -904,8 +914,9 @@ pub struct PagePerms {
     pub accessed: bool,
     /// Pre-set the Dirty bit at creation time. Same nature as `accessed`.
     pub dirty: bool,
-    /// Indirect branches into this executable page land only on landing pads, on a model that checks it per page
+    /// Indirect branches into this executable page land only on landing pads, on a CPU that checks them
     /// ([`Mmu::guards_user_text`]); no other sets it.
+    /// x86_64 also: on text with `dirty`, the image asks for a shadow stack; on data that is read only and `dirty`, the page of one.
     pub guarded: bool,
 }
 

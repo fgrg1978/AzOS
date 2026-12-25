@@ -94,7 +94,7 @@
 //! and is best-effort. The pump asks for its own deadline reservation at
 //! start (`main.rs`), on the row's `time` warrant. Until that exists, no
 //! playback stream is served ([`Server::set_playback`]). If admission
-//! refuses, no playback stream is ever served. Real-time mixing needs the
+//! refuses for good, no playback stream is ever served. Real-time mixing needs the
 //! reservation.
 //!
 //! Known limits:
@@ -124,7 +124,7 @@ use azos_devif::sound::{
     PERIOD_CANCELLED, PERIOD_END, PERIOD_XRUN, SLOT_WORDS, STATE_DRAINING, STATE_OPEN, STATE_RUNNING,
 };
 use azos_devif::{Lent, Out};
-use azos_rings::region::{RingStep, SpscSlots, RING_SLOTS};
+use azos_rings::region::{RingCap, RingStep, SharedMap, SpscSlots};
 
 /// Table capacity. `AUDIO_MAX_STREAMS` may be lower, not higher.
 pub const STREAMS_MAX: usize = 32;
@@ -151,8 +151,7 @@ pub const LEASE_STALL_XRUNS: u32 = 256;
 /// A memory object mapped into this task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mapped {
-    pub va: usize,
-    pub bytes: usize,
+    pub map: SharedMap<'static>,
     /// Writable: the object is read-write and the lent cap has `WRITE`.
     pub rw: bool,
 }
@@ -161,8 +160,8 @@ pub struct Mapped {
 /// the device agreed to.
 #[derive(Clone, Copy)]
 pub struct DevMem {
-    pub ready: SpscSlots<SLOT_WORDS>,
-    pub done: SpscSlots<SLOT_WORDS>,
+    pub ready: SpscSlots<'static, SLOT_WORDS>,
+    pub done: SpscSlots<'static, SLOT_WORDS>,
     pub arena: usize,
     pub geo: snd::Geometry,
 }
@@ -173,7 +172,7 @@ pub trait Env {
     fn now_ns(&mut self) -> u64;
     /// Map the memory object behind a capability this task holds.
     fn map(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped>;
-    /// Unmap what [`Env::map`] mapped.
+    /// Unmap what [`Env::map`] mapped, with nothing made from it still in use.
     fn unmap(&mut self, m: &Mapped);
     /// Close the handle `cap`. Another stream may map the same object through its own handle: that stays.
     fn release(&mut self, cap: azos_abi::cap::HandleWord);
@@ -211,15 +210,11 @@ pub struct Limits {
     pub capture: bool,
 }
 
-/// Ring slots that fit in `bytes`: the largest power of two after the 256-byte
-/// header. Same rule as the kernel and the client, so the three agree on the
-/// wrap. `None` when fewer than two slots fit.
-pub fn slots_for(bytes: usize) -> Option<u32> {
-    let room = bytes.checked_sub(RING_SLOTS)? / (SLOT_WORDS * 8);
-    if room < 2 {
-        return None;
-    }
-    Some(1u32 << (usize::BITS - 1 - room.leading_zeros()).min(31))
+/// The queue in a writable `map`, as many slots as fit. Same rule as the
+/// kernel and the client, so the three agree on the wrap. `None` when fewer
+/// than two slots fit.
+pub fn queue_in(map: SharedMap<'static>) -> Option<SpscSlots<'static, SLOT_WORDS>> {
+    SpscSlots::with_cap(map, RingCap::largest(map.len(), SLOT_WORDS * 8)?)
 }
 
 #[derive(Clone, Copy)]
@@ -234,8 +229,8 @@ struct Stream {
     geo: snd::Geometry,
     caps: [azos_abi::cap::HandleWord; 3],
     maps: [Mapped; 3],
-    ready: SpscSlots<SLOT_WORDS>,
-    done: SpscSlots<SLOT_WORDS>,
+    ready: SpscSlots<'static, SLOT_WORDS>,
+    done: SpscSlots<'static, SLOT_WORDS>,
     arena: usize,
     state: u32,
     cur: Option<Cur>,
@@ -514,18 +509,16 @@ impl<E: Env> Server<E> {
 
     /// All three objects, or none left mapped.
     fn map_all(&mut self, caps: [azos_abi::cap::HandleWord; 3]) -> Option<[Mapped; 3]> {
-        let mut maps = [Mapped { va: 0, bytes: 0, rw: false }; 3];
-        for (i, cap) in caps.into_iter().enumerate() {
-            match self.env.map(cap) {
-                Some(m) => maps[i] = m,
-                None => {
-                    let mapped = if cfg!(feature = "canary-audiod-refused-open-kept") { 0 } else { i };
-                    self.unmap_all(&maps[..mapped]);
-                    return None;
-                }
+        let maps = caps.map(|cap| self.env.map(cap));
+        if let [Some(r), Some(d), Some(a)] = maps {
+            return Some([r, d, a]);
+        }
+        if !cfg!(feature = "canary-audiod-refused-open-kept") {
+            for m in maps.iter().flatten() {
+                self.env.unmap(m);
             }
         }
-        Some(maps)
+        None
     }
 
     /// Device playback parameters: its rate and channels, s16, a period no
@@ -958,19 +951,22 @@ impl<E: Env> Server<E> {
         };
         let Some(maps @ [r, d, a]) = self.map_all(caps) else { return out_err(outcome::BAD_ARGUMENT) };
         // Too small for two slots is too small for the periods.
-        let (rs, ds) = (slots_for(r.bytes).unwrap_or(0), slots_for(d.bytes).unwrap_or(0));
+        let Some((ready, done)) = queue_in(r.map).zip(queue_in(d.map)) else {
+            self.unmap_all(&maps);
+            return out_err(outcome::BAD_ARGUMENT);
+        };
         // Each queue fits the periods and the end marker, the three objects are
         // distinct, and the arena holds every period.
         // Both ends write a queue (the consumer moves the tail). A read-only
         // queue faults this task on the first pop or push.
         if !r.rw
             || !d.rw
-            || rs < geo.queue_slots
-            || ds < geo.queue_slots
-            || r.va == d.va
-            || r.va == a.va
-            || d.va == a.va
-            || (a.bytes as u64) < geo.arena_bytes
+            || ready.cap() < geo.queue_slots
+            || done.cap() < geo.queue_slots
+            || r.map.base() == d.map.base()
+            || r.map.base() == a.map.base()
+            || d.map.base() == a.map.base()
+            || (a.map.len() as u64) < geo.arena_bytes
         {
             self.unmap_all(&maps);
             return out_err(outcome::BAD_ARGUMENT);
@@ -981,9 +977,9 @@ impl<E: Env> Server<E> {
             geo,
             caps,
             maps,
-            ready: SpscSlots { base: r.va, cap: rs },
-            done: SpscSlots { base: d.va, cap: ds },
-            arena: a.va,
+            ready,
+            done,
+            arena: a.map.base(),
             state: STATE_OPEN,
             cur: None,
             gain: None,

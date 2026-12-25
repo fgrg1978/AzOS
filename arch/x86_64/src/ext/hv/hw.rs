@@ -167,7 +167,7 @@ pub unsafe fn with_guest_fp(fp: *mut u8, guest_xcr0: u64, cpu: usize, enter: imp
     unsafe {
         if live != 0 {
             crate::X86_64.fp_set_live(cpu, 0);
-            crate::fp::save_eager(live as *mut u8);
+            crate::X86_64.fp_save(live as *mut crate::user_fp::XsaveImage);
         }
         crate::fp::restore_eager(fp);
         if guest_xcr0 != host_xcr0 {
@@ -178,6 +178,7 @@ pub unsafe fn with_guest_fp(fp: *mut u8, guest_xcr0: u64, cpu: usize, enter: imp
             xsetbv(host_xcr0);
         }
         crate::fp::save_eager(fp);
+        crate::X86_64.fp_scrub();
     }
 }
 

@@ -390,11 +390,11 @@ pub fn i6300esb_attach(cfg: usize, bar0: usize) -> Result<bool, crate::wdt_i6300
 #[cfg(feature = "wdt-itco")]
 mod itco {
     use crate::wdt_itco as t;
+    use azos_common::cell::SetOnce;
     use azos_drvkit::Mmio;
-    use azos_sync::once_obj::SetOnce;
 
     /// The TCO registers over I/O ports, from the kernel.
-    pub(super) static PORTS: SetOnce<dyn Mmio + Sync> = SetOnce::new();
+    pub(super) static PORTS: SetOnce<&'static (dyn Mmio + Sync)> = SetOnce::new();
 
     fn ports() -> Option<&'static (dyn Mmio + Sync)> {
         PORTS.get()

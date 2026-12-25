@@ -33,21 +33,33 @@ fn pools_ask_the_descriptor() {
     }
 }
 
-/// On each ISA the handlers go before the numbers do.
+/// On each ISA the driver is told each number, then the handlers go, then the numbers do.
 ///
-/// Mutants `imsic-route-keeps-handler`, `its-route-keeps-handler`, `apic-route-keeps-handler`.
+/// Mutants `imsic-route-keeps-handler`, `its-route-keeps-handler`, `apic-route-keeps-handler`, `imsic-route-tells-nobody`,
+/// `its-route-tells-nobody`, `apic-route-tells-nobody`.
 #[test]
 fn handler_leaves_before_its_number() {
-    for (text, name, off, back) in [
-        (include_str!("../../../../crates/drivers/virtio/src/virtio/pci.rs"), "impl MsiRoute for AiaRoute", "desc::retire(id,", "free_msi_ids("),
-        (include_str!("../../../../kernel/src/entry/aarch64/ext/its_route.rs"), "fn give_back(", "line_handlers::unbind(", "LPI_DOMAIN.free("),
-        (include_str!("../../../../kernel/src/entry/x86_64/ext/apic_route.rs"), "fn release_quiesced(", "line_handlers::unbind(", "msi_free("),
+    for (text, name, told, off, back) in [
+        (include_str!("../../../../crates/drivers/virtio/src/virtio/pci.rs"), "impl MsiRoute for AiaRoute", "self.count).for_each(disarm);", "desc::retire(id,", "free_msi_ids("),
+        (include_str!("../../../../kernel/src/entry/aarch64/ext/its_route.rs"), "fn give_back(", "disarm(self.first + i)", "line_handlers::unbind(", "LPI_DOMAIN.free("),
+        (include_str!("../../../../kernel/src/entry/x86_64/ext/apic_route.rs"), "fn release_quiesced(", "disarm(u32::from(self.first + i))", "line_handlers::unbind(", "msi_free("),
     ] {
         let code = code(text);
         let route = &code[code.find(name).unwrap_or_else(|| panic!("{name} is gone"))..];
         let off = route.find(off).unwrap_or_else(|| panic!("{name}: the handler stays on"));
+        assert!(route.find(told).unwrap_or_else(|| panic!("{name}: the driver is not told")) < off, "{name}: the driver is told late");
         assert!(off < route.find(back).unwrap_or_else(|| panic!("{name}: the number never goes back")), "{name}: the number goes first");
     }
+}
+
+/// The number a driver answers for on x86_64 is the vector, not the data of the message, which names no vector behind VT-d.
+///
+/// Mutant `apic-token-is-message-data`.
+#[test]
+fn x86_token_is_the_vector() {
+    let route = code(include_str!("../../../../kernel/src/entry/x86_64/ext/apic_route.rs"));
+    let token = body(&route, "fn isr_token(", "\n    }");
+    assert!(token.contains("u32::from(self.first + vec as u8)"), "{token}");
 }
 
 /// A disk line the driver refused is never bound nor enabled: the boot stage returns on the refusal before either.

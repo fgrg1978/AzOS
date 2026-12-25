@@ -702,9 +702,9 @@ pub const HWCAP_X86_FSGSBASE: u64 = 1 << 13;
 pub const HWCAP_X86_PKU: u64 = 1 << 14;
 /// x86_64 CET indirect-branch tracking of ring 3: set only when the kernel
 /// switches it on for an image that asks. That ring 0 has it (CR4.CET) or the
-/// CPU does is not enough. Today the bit stays 0.
+/// CPU does is not enough.
 pub const HWCAP_X86_CET_IBT: u64 = 1 << 15;
-/// x86_64 CET shadow stack of ring 3, on the same terms. Today the bit stays 0.
+/// x86_64 CET shadow stack of ring 3, on the same terms.
 pub const HWCAP_X86_CET_SHSTK: u64 = 1 << 16;
 /// x86_64 invariant TSC (CPUID.0x80000007:EDX\[8\]): `rdtsc` (and the vDSO
 /// counter scale) keeps its rate across C/P-states. A property, not an

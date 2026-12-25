@@ -71,7 +71,7 @@ impl core::ops::BitOr for Prot {
 }
 
 /// How a mapping is made. `SYS_MO_MAP` (anonymous memory) takes `POPULATE`,
-/// `LOCKED` and `EXACT`; `NODE_MMAP` (a file) takes exactly one of `SHARED`
+/// `LOCKED`, `EXACT` and `GUARDS`; `NODE_MMAP` (a file) takes exactly one of `SHARED`
 /// and `PRIVATE`. A bit the call does not take is `-EINVAL`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(transparent)]
@@ -90,10 +90,13 @@ impl MapFlags {
     pub const LOCKED: Self = Self(8);
     /// Exactly at the address given, never over another mapping.
     pub const EXACT: Self = Self(16);
+    /// The first and the last page of the range are held and never mapped: a touch faults. They are not charged, and go with
+    /// the unmap of the whole range.
+    pub const GUARDS: Self = Self(32);
     /// Every bit the type names.
-    pub const ALL: Self = Self(1 | 2 | 4 | 8 | 16);
+    pub const ALL: Self = Self(1 | 2 | 4 | 8 | 16 | 32);
     /// The bits `SYS_MO_MAP` takes for anonymous memory.
-    pub const ANON: Self = Self(4 | 8 | 16);
+    pub const ANON: Self = Self(4 | 8 | 16 | 32);
     /// The bits `NODE_MMAP` takes for a file.
     pub const FILE: Self = Self(1 | 2);
 

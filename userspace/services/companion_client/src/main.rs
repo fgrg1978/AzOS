@@ -1133,7 +1133,7 @@ fn link_key_init() -> bool {
 }
 
 fn read_companion_addr() -> Option<([u8; 4], u16)> {
-    // The trailing NUL is load-bearing. The kernel scans for a terminator (`copy_cstr_from_user`) instead of using the slice length, and walks past the literal without one.
+    // The trailing NUL is load-bearing. The kernel scans for a terminator (`UserCStr`) instead of using the slice length, and walks past the literal without one.
     let mut buf = [0u8; 1024];
     let n = read_config(&mut buf);
     if n == 0 { return None; }

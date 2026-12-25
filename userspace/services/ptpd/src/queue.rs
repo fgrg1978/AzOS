@@ -4,9 +4,8 @@
 //! Each frame carries a stamp taken where it crossed the driver, or the NIC's own stamp when the driver reads that. The daemon's poll period stays out of the measurement. A send asks for a departure stamp, which comes back on the receive ring behind any frame that arrived in between: before the kick returns, or from the kernel's network poller when that has the ring. Those frames wait in [`Stash`] until the next drain.
 
 use azos_abi::nic_queue::{self as nq, Desc};
-use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
 use azos_libsys as sys;
-use sys::{BytesProducer, Publish, RingSleep, RingStep, SpscBytes};
+use sys::{Publish, RingSleep, RingStep};
 
 /// Longest frame read or sent: a PTP message, its Ethernet header, and a VLAN tag.
 pub const FRAME_MAX: usize = crate::RX_MAX + crate::l2::HDR + 4;
@@ -62,8 +61,6 @@ enum Item {
 
 pub struct Queue {
     rings: sys::device::NicRings,
-    rx: SpscBytes,
-    tx: BytesProducer,
     /// Interface MAC. Source of every frame sent.
     pub mac: [u8; 6],
     stash: &'static mut Stash,
@@ -80,15 +77,6 @@ pub enum Unused {
     Refused(sys::call_error::DeviceError),
 }
 
-fn region_bytes(slots: u32) -> usize {
-    nq::ring_bytes(slots).next_multiple_of(sys::page_size())
-}
-
-/// Read-write contiguous ring region, `bytes` long. The NIC queue requires both.
-fn region(bytes: usize) -> Option<sys::Cap<sys::targets::Shm>> {
-    sys::mem::create((bytes / sys::page_size()) as u64, sys::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT).ok()
-}
-
 impl Queue {
     /// The NIC stamps PTP event messages on the wire.
     pub fn nic_stamps(&self) -> bool {
@@ -100,22 +88,23 @@ impl Queue {
         let queue = (1..=azos_limits::NET_MAX_INTERFACES as u8)
             .find_map(|ifx| sys::device::nicq(nq::resource(ifx, 0)).ok())
             .ok_or(Unused::NotGranted)?;
-        let bytes = region_bytes(slots);
-        let (Some(rx), Some(tx)) = (region(bytes), region(bytes)) else { return Err(Unused::NoMemory) };
-        let rings = sys::device::nicq_attach(queue, rx, tx, bytes).map_err(Unused::Refused)?;
+        let rings = sys::device::nicq_attach(queue, slots).map_err(|e| match e {
+            sys::call_error::DeviceError::NoMemory => Unused::NoMemory,
+            e => Unused::Refused(e),
+        })?;
         // Without it every group of the link would come: more work, and nothing PTP needs.
         let _ = sys::device::nicq_join(&rings, crate::l2::GROUP);
-        let (rx, tx, mac) = (rings.rx(), BytesProducer::attach(rings.tx()), rings.mac());
+        let mac = rings.mac();
         // The daemon opens one queue and owns its buffers until exit.
         static STASHED: sys::Claim<Stash> = sys::Claim::new(Stash::new());
         static SLOT: sys::Claim<[u8; nq::SLOT_PAYLOAD]> = sys::Claim::new([0; nq::SLOT_PAYLOAD]);
         let (Some(stash), Some(slot)) = (STASHED.take(), SLOT.take()) else { return Err(Unused::NoMemory) };
-        Ok(Queue { rings, rx, tx, mac, stash, slot })
+        Ok(Queue { rings, mac, stash, slot })
     }
 
     /// One receive-ring item. A frame is copied into `out`; a completion comes back as its descriptor. `None` if the ring is empty.
     fn pop(&mut self, out: &mut [u8]) -> Option<Item> {
-        let (step, info) = self.rx.try_pop(self.slot);
+        let (step, info) = self.rings.rx().try_pop(self.slot);
         if step == RingStep::Blocked {
             return None;
         }
@@ -135,8 +124,8 @@ impl Queue {
         let mut item = [0u8; nq::DESC_BYTES + FRAME_MAX];
         item[..nq::DESC_BYTES].copy_from_slice(&Desc { kind: nq::DESC_TX, flags: nq::TX_STAMP, ..Desc::default() }.encode());
         let n = crate::l2::frame(self.mac, msg, &mut item[nq::DESC_BYTES..])?;
-        let seq = self.tx.seq();
-        let pushed = self.tx.push(0, &item[..nq::DESC_BYTES + n]);
+        let seq = self.rings.tx().seq();
+        let pushed = self.rings.push_parts(0, &item[..nq::DESC_BYTES], &item[nq::DESC_BYTES..][..n]);
         if pushed == Publish::Dropped || sys::device::nicq_publish(&self.rings, pushed).is_err() {
             return None;
         }
@@ -185,9 +174,9 @@ impl Queue {
 
     /// Sleep until the kernel pushes on the receive ring, or `ms` milliseconds pass.
     fn sleep(&mut self, ms: u64) {
-        if let RingSleep::Wait { addr, expected } = self.rx.consumer_sleep() {
+        if let RingSleep::Wait { addr, expected } = self.rings.rx().consumer_sleep() {
             let _ = sys::futex::wait(addr, expected, ms * 1_000_000);
         }
-        self.rx.consumer_woke();
+        self.rings.rx().consumer_woke();
     }
 }

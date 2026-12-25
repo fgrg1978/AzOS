@@ -17,7 +17,7 @@
 # anyway): the ktest kernel (`qemu,ktest,chaos,decisions`) for boots 1 and 2,
 # the plain `qemu` kernel for boot 3 (a ktest kernel powers off after its
 # tests). The ISAs' boot chains then run in parallel, CI_JOBS of them
-# (default 3), never past 4 QEMUs host-wide.
+# (default 3), never past GATE_QEMU_MAX (4) QEMUs host-wide.
 #
 #   CHECK_FAST_ISAS="rv arm x86"   which ISAs
 #   CHECK_FAST_SYSTEM_APPEND=...   kernel command line of the system boot
@@ -131,8 +131,6 @@ if [ "${CHECK_FAST_NOBUILD:-0}" != 1 ]; then
 fi
 tb=$SECONDS
 
-qemu_slots() { echo $(qemu_count); }
-
 # boot <isa> <kind: ktest|canary|system> <log> [append]; prints QEMU's status.
 boot() {
     local isa="$1" kind="$2" log="$3" app="${4:-}" k disk="" stop="" i=0
@@ -144,7 +142,7 @@ boot() {
     else
         k="$OUT/$isa-ktest.k"
     fi
-    while [ "$(qemu_slots)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     : >"$log"
     case $isa in
         rv) tools/gate/qemu_rv.py -machine virt -nographic -bios default -kernel "$k" \

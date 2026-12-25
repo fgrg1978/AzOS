@@ -174,7 +174,7 @@ entseed_orderly_row() { # entseed_orderly_row <riscv64|aarch64>
     if [ "$isa" = riscv64 ]; then dsrc=$AZOS_OUT/build/disk.img; else dsrc=$AZOS_OUT/build/disk-aarch64.img; fi
     row_disk "$dsrc" "$disk"
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = riscv64 ]; then
         par_ready
         "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "${ENTSEED_ORD_RV_KERNEL}" -no-reboot -smp 2 \
@@ -956,7 +956,7 @@ pstore_row() { # pstore_row <isa: rv|arm> <mode: valid|corrupt>
     fi
     row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready   # the wait below happens in the job, not in the gate
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         par_ready
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
@@ -2741,10 +2741,10 @@ gate_rows_con_row() {
         cp "$disk" "$img"; cp "$kern" "$kimg"
         if ! mkfifo "$fifo"; then bad; echo "      mkfifo failed: $fifo"; return; fi
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         local qa=(); [ -n "$app" ] && qa=(-append "$app")
         if [ "$isa" = x86 ]; then
-            qemu-system-x86_64 -M microvm -cpu max -m 256M -nographic -no-reboot \
+            "$QEMU_X86" -M microvm -cpu max -m 256M -nographic -no-reboot \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$kimg" ${qa[@]+"${qa[@]}"} \
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 <"$fifo" >"$log" 2>&1 &

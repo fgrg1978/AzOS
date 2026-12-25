@@ -89,16 +89,26 @@ impl Drop for Undo {
     fn drop(&mut self) {
         STOP.store(false, Ordering::SeqCst);
         REFUSE.store(false, Ordering::SeqCst);
-        azos_sched::shim_before_cstr_copy(None);
+        azos_mm::uaccess::shim_set_hook(None);
         crate::file_ops::__file_ops_clear_for_tests();
         azos_sched::set_current_user_pt(0);
     }
 }
 
-/// Ring 3, task `tid` with an empty capability table, one user page at `SCRATCH` and nothing mapped after it. Returns the page.
-fn ring3(tid: u32) -> *mut u8 {
+fn hooks() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| set_hooks(charge, charge, discharge, stop));
+}
+
+/// `azos_mm`'s stop hook is this flag, for every test of the suite.
+pub(super) fn stopping(on: bool) {
+    hooks();
+    STOP.store(on, Ordering::SeqCst);
+}
+
+/// Ring 3, task `tid` with an empty capability table, one user page at `SCRATCH` and nothing mapped after it. Returns the page.
+fn ring3(tid: u32) -> *mut u8 {
+    hooks();
     let _ = at_work();
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_caps::cap_store::reset(tid);
@@ -502,13 +512,13 @@ fn image_paths_start_at_root() {
     assert!(all_units_free());
 }
 
-fn rewrite_first_byte() {
+fn rewrite_first_byte(_pa: usize) {
     if CSTR_COPIES.fetch_add(1, Ordering::SeqCst) == 1 {
         unsafe { *(USER_PAGE.load(Ordering::SeqCst) as *mut u8) = b'!' };
     }
 }
 
-/// Ring 3 changes the name between the two looks (after the readability probe, before the copy into the unit): what is used is the second copy, whole, never the first stack bytes with a tail.
+/// Ring 3 changes the name between the two looks (after the stack copy, before the copy into the unit): what is used is the second copy, whole, never the first stack bytes with a tail.
 #[test]
 fn second_pass_is_the_truth() {
     let _g = serial();
@@ -516,7 +526,7 @@ fn second_pass_is_the_truth() {
     let page = ring3(0x7B00_0009);
     let name = put(page, 0, 400);
     CSTR_COPIES.store(0, Ordering::SeqCst);
-    azos_sched::shim_before_cstr_copy(Some(rewrite_first_byte));
+    azos_mm::uaccess::shim_set_hook(Some(rewrite_first_byte));
     let buf = copy(0).expect("copy");
     assert!(buf.is_leased());
     assert_eq!(buf.name()[0], b'!', "the first copy was used");

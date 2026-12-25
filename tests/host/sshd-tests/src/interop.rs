@@ -4,7 +4,7 @@
 
 use crate::auth::{key_of_blob, AuthKey};
 use crate::server::{Config, Decision, Event, Server};
-use crate::session::{Read, Runner, Session};
+use crate::session::{Exit, Read, Runner, Session};
 use crate::harness::{base64_decode, host_seed, pubkey, TestEnv};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -19,6 +19,7 @@ struct Cmds {
     exit: Option<i32>,
     cat: bool,
     input_closed: bool,
+    unread: usize,
     started: bool,
 }
 
@@ -45,6 +46,8 @@ impl Runner for Cmds {
     fn write_stdin(&mut self, data: &[u8]) -> usize {
         if self.cat {
             self.out.extend_from_slice(data);
+        } else {
+            self.unread += data.len();
         }
         data.len()
     }
@@ -66,8 +69,16 @@ impl Runner for Cmds {
         if self.exit.is_some() { Read::Eof } else { Read::Empty }
     }
 
-    fn exit_status(&mut self) -> Option<i32> {
-        if self.started { self.exit } else { None }
+    fn exit_status(&mut self) -> Option<Exit> {
+        if self.started { self.exit.map(Exit::Code) } else { None }
+    }
+
+    fn stdin_capacity(&self) -> usize {
+        16 * 1024
+    }
+
+    fn unread(&mut self) -> usize {
+        self.unread
     }
 
     fn stop(&mut self, _force: bool) {

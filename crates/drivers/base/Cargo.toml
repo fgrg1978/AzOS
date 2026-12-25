@@ -11,6 +11,9 @@ publish = false
 # claims its vector while masked; its notify wakes no sleeper.
 kit-irq-claims-masked-canary = []
 kit-irq-notify-no-wake-canary = []
+# Canary of `OneVector` (built by tests/host/drivers-tests and the gate's AHCI row): a vector that goes back disarms the driver, whoever
+# held it.
+one-vector-any-canary = []
 # Kconfig BOARD_QEMU (the kernel's `qemu`): `ON_QEMU`.
 qemu = []
 # `ports.rs`: the I/O ports of a PC. Turned on by the x86_64 builds of its users.

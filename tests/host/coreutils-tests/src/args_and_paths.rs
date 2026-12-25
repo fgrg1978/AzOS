@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use azos_coreutils::argp::{parse_i64, parse_u64, ArgError, Argp, Item, NUM};
 use azos_coreutils::glob::glob_match;
-use azos_coreutils::path::{base_name, dir_name, PathBuf};
+use azos_coreutils::path::{base_name, PathBuf};
 use azos_coreutils::regex::{Regex, RegexError};
 
 fn items<'a>(args: &'a [&'a [u8]], spec: &'static [u8]) -> Vec<Result<Item<'a>, ArgError>> {
@@ -104,14 +104,10 @@ fn path_is_within() {
 }
 
 #[test]
-fn base_and_dir_names() {
+fn base_names() {
     assert_eq!(base_name(b"/a/b.txt"), b"b.txt");
     assert_eq!(base_name(b"a/b/"), b"b");
     assert_eq!(base_name(b"/"), b"/");
-    assert_eq!(dir_name(b"/a/b.txt"), b"/a");
-    assert_eq!(dir_name(b"b.txt"), b".");
-    assert_eq!(dir_name(b"/b"), b"/");
-    assert_eq!(dir_name(b"a/b/"), b"a");
 }
 
 #[test]

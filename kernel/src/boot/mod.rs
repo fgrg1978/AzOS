@@ -213,6 +213,8 @@ mod ext_ktests;
 mod qos_ktests;
 #[cfg(feature = "ktest")]
 mod contain_ktests;
+#[cfg(feature = "ktest")]
+mod device_window_ktests;
 #[cfg(all(feature = "ktest", not(feature = "use-robot")))]
 mod effect_ktests;
 #[cfg(feature = "ktest")]

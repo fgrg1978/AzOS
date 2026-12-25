@@ -10,7 +10,6 @@ THERMAL	industrial,automotive	thermal capping needs the energy framework, which 
 MM_DEMAND_PAGING	robot	industrial and automotive commit at map time; the robot keeps demand paging and pre-commits its real-time tasks (MM_PRECOMMIT_RT)
 MM_PRELOAD_CACHES	robot	the robot gets it through RT_HARD
 SCHED_BALANCE	robot	the robot balances its general CPUs and leaves the real-time ones alone; industrial and automotive keep each task on the CPU its row chose
-SHARED_SYSIMAGE	industrial,automotive	denied for the robot alone; the others share the system image as any large-board domain
 choice:VIRT_NONE	robot	the robot runs no static partitions; VIRT static is industrial's and automotive's
 choice:A64_POE_NEVER	robot	the robot keeps the general posture; the overlay is probed only under the hardened and static separation postures
 choice:X86_PKS_NEVER	robot	the robot keeps the general posture; supervisor keys are probed only under the hardened and static separation postures

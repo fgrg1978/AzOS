@@ -956,8 +956,7 @@ azos_ktest::ktest_late! {
             if vmm::harvest_user_dirty(pt, VA, 1) != Some(0) {
                 return Err("the leaf did not read clean after a harvest");
             }
-            let byte = 0x5Au8;
-            if !uaccess::copy_out(pt, VA, &byte, 1) {
+            if uaccess::copy_out(pt, VA, &[0x5A]).is_err() {
                 return Err("copy_out refused");
             }
             if vmm::harvest_user_dirty(pt, VA, 1) != Some(1) {

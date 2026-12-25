@@ -94,6 +94,29 @@ fn moved_image_costs_one_table() {
     }
 }
 
+/// **A program and its system image, each at its own place, fit the budget of the linked file.** The generated layout puts
+/// the image's data block right behind the program (`userspace/image_hashes.py`); the window's tables are counted apart.
+///
+/// **Mutation.** Drop the `+ 1` of `placed_window_tables`: with both across a table boundary nothing is left for the vDSO's path.
+#[test]
+fn moved_client_fits_budget() {
+    use azos_topology::memory::{image_frames, placed_window_tables};
+    let (own, window, data) = (0x8_0000u64, 0xF_0000u64, 0x1_0000u64);
+    for (shift, levels, top) in [(12u32, 3u32, 0x8000_0000u64), (12, 5, 0x8000_0000), (14, 3, 0x4000_0000), (16, 3, 0x4000_0000)] {
+        let page = 1u64 << shift;
+        let (lo, base) = (0x20_0000u64, 0x100_0000u64);
+        let stack = (top - 2 * page, top);
+        let bound = image_frames((lo, lo + own + data, 2 * page), top, shift, levels).unwrap()
+            + placed_window_tables(base, base + window, shift, levels);
+        for (a, b) in [(lo, base), (0x3f_0000, 0x11f_0000), (0x120_0000, 0x40_0000), (0x13f_0000, 0x5f_0000)] {
+            let segments = [(a, a + own), (b, b + window), (b + window, b + window + data)];
+            // The window's frames are the image's, not the program's.
+            let moved = mapped_frames(&segments, stack, shift, levels) - window / page;
+            assert!(bound >= moved + u64::from(levels - 1), "{shift}/{levels} {a:#x} {b:#x}: bound {bound}, mapped {moved}");
+        }
+    }
+}
+
 #[test]
 fn compmgr_image_size_boundary() {
     use azos_topology::memory::image_fits;

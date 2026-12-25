@@ -36,7 +36,7 @@ Checks (exit 1 on any ERROR; REPORT lines never fail):
             same value with one of them unconditional: the conditions decide
             nothing.
   module-ns a symbol whose name has a MODULE or KMOD word is AZ_* (native .az
-            modules) or LX_* (Linux-driver modules), a DRV_<name>_PLACEMENT_*
+            modules), a DRV_<name>_PLACEMENT_*
             choice member, or listed in SHARED_MODULE_SYMBOLS with its reason.
   cost      a help `Cost` figure is computed (tools/lint/kconfig_cost.py) or
             listed in its known file (the follow-ups per owner).
@@ -85,15 +85,15 @@ _KEYWORD_RE = re.compile(r"^\s*(?:choice|endchoice|menu|endmenu|if|endif|comment
 
 
 _MODULE_WORD_RE = re.compile(r"(?:^|_)(?:MODULES?|KMODS?|KMODULES?)(?:_|$)")
-_MODULE_NS_RE = re.compile(r"^(?:SECURITY_WEAKER_)?(?:AZ_|LX_|DRV_\w+_PLACEMENT_)")
+_MODULE_NS_RE = re.compile(r"^(?:SECURITY_WEAKER_)?(?:AZ_|DRV_\w+_PLACEMENT_)")
 SHARED_MODULE_SYMBOLS = {
-    "MODULE_TOKENS": "one token table shared by the native .az hosts and the Linux-driver environments",
+    "MODULE_TOKENS": "the token table of every native .az host",
     "KASLR_MODULE": "one of the KASLR_* places: where the pool the native .az modules load into lies",
 }
 
 
 def module_namespace_errors(defined):
-    return [f"module-ns: {s} names a module but is neither AZ_* (native .az) nor LX_* (Linux driver); "
+    return [f"module-ns: {s} names a module but is not AZ_* (native .az); "
             f"rename it, or list it in SHARED_MODULE_SYMBOLS with the reason it serves both"
             for s in sorted(defined)
             if _MODULE_WORD_RE.search(s) and not _MODULE_NS_RE.match(s) and s not in SHARED_MODULE_SYMBOLS]
@@ -583,7 +583,7 @@ def self_test():
             'config C\n\t# cargo-feature: nosuch\n\tbool\n'
             'endmenu\n# cargo-feature: fa\nconfig D\n\tbool\n\tselect HIDDEN\n'
             'config HIDDEN\n\tbool\n'
-            'config PLAIN_MODULE\n\tbool\nconfig AZ_MODULES\n\tbool\nconfig LX_MODULE_X\n\tbool\n'
+            'config PLAIN_MODULE\n\tbool\nconfig AZ_MODULES\n\tbool\n'
             'config MODULE_TOKENS\n\tint\nconfig DRV_X_PLACEMENT_MODULE\n\tbool\nconfig MODULATION\n\tbool\n')
         ct = os.path.join(d, "Cargo.toml")
         open(ct, "w").write('[features]\ndefault = ["fa"]\nfa = []\npolicy-x = []\nx-canary = []\n'
@@ -601,7 +601,7 @@ def self_test():
                 "demo: kernel feature `leak` turns on `dep_a/g-canary`", "demo: kernel feature `via-leak`",
                 "demo: kernel feature `qemu` turns on `dep_a/dev-key`", "demo: the board feature `qemu` turns on `dep_b/profile-actuation`"]
         miss = [w for w in want if not any(w in e for e in errors)]
-        if miss or any(w in e for e in errors for w in ("HIDDEN", "x-canary", "AZ_MODULES", "LX_MODULE_X",
+        if miss or any(w in e for e in errors for w in ("HIDDEN", "x-canary", "AZ_MODULES",
                                                       "MODULE_TOKENS", "DRV_X_", "MODULATION",
                                                       "demo: kernel feature `grants`", "demo: kernel feature `via-grants`")):
             print("kconfig_lint self-test FAILED:", miss, errors)

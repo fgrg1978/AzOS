@@ -263,13 +263,3 @@ pub fn __file_ops_clear_for_tests() {
 pub fn file_ops() -> Option<&'static dyn FileOps> {
     *FILE_OPS.lock()
 }
-
-/// A string with no NUL walks until it finds one. Kernel pointers only.
-/// # Safety
-/// `ptr` must point at a NUL-terminated byte string that stays valid for the lifetime of the returned slice.
-pub unsafe fn cstr_to_bytes<'a>(ptr: *const u8) -> &'a [u8] {
-    if ptr.is_null() { return &[]; }
-    let mut len = 0usize;
-    while *ptr.add(len) != 0 { len += 1; }
-    core::slice::from_raw_parts(ptr, len)
-}

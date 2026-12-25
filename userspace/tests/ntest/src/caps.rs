@@ -263,7 +263,7 @@ fn pledge(t: &mut Tap) {
 
 fn pledge_child() -> ! {
     use sys::invoke_abi::{CLASS_READ, DOMAIN_SELF, DOMAIN_UPTIME, PLEDGE_ALL, PLEDGE_ALWAYS};
-    let uptime = || sys::invoke(DOMAIN_SELF.to_word(), DOMAIN_UPTIME, [0; 4]).0;
+    let uptime = || sys::invoke_values::<DOMAIN_UPTIME>(DOMAIN_SELF.to_word(), [0; 4]).0;
     let keep = PLEDGE_ALL & !sys::invoke_abi::pledge_class(CLASS_READ);
     let denied = st(Status::Denied);
     let steps = [

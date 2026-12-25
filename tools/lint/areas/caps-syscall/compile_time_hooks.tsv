@@ -26,10 +26,8 @@ image-digest-skip-canary	host-shared	crates/core/syscall/src/image_by_name.rs, a
 personality-refusal-native-word-canary	host-shared	crates/core/syscall/src/trap/syscall.rs (the syscall flow), also built by tests/host/trap-tests with this feature
 fd-table-pi-canary	pending	
 hosted-startup-canary	pending	
-hwcap-clear-canary	pending	
 irq-ack-canary	pending	
 irq-route-canary	pending	
-lx-verify-canary	pending	
 mmap-break-only-canary	hot	crates/core/syscall/src/handlers.rs: mmap_place, on the syscall path, in a crate `canary!` does not reach
 mmap-prot-canary	pending	
 cap-table-cross-type-canary	hot	crates/core/caps/src/cap_store.rs: cell_source, on the first claim of a table slot (task create path)

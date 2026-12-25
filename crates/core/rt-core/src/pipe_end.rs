@@ -32,7 +32,7 @@ impl PipeEnd {
         self.write
     }
 
-    /// The end as a number, for a layer that keeps handles and pipes in one table of integers (relibc, the Linux runtime). It is no capability handle.
+    /// The end as a number, for a layer that keeps handles and pipes in one table of integers (the Linux runtime). It is no capability handle.
     pub const fn token(self) -> u32 {
         TAG | (self.entry as u32) << 1 | self.write as u32
     }

@@ -98,7 +98,7 @@ fn the_session_s_servers_outrank_it() {
         assert!(prio(&t, s.as_bytes()) < sh, "{s} does not outrank the shell");
     }
     // A ring-3 driver never competes equal with the session.
-    for d in ["GPIODRV.ELF", "BUZZDRV.ELF", "INADRV.ELF", "LXSRV.ELF"] {
+    for d in ["GPIODRV.ELF", "BUZZDRV.ELF", "INADRV.ELF"] {
         if t.find_task(&MaybeStr::from_bytes(d.as_bytes())).is_some() {
             assert_ne!(prio(&t, d.as_bytes()), sh, "{d} runs equal with the shell");
         }

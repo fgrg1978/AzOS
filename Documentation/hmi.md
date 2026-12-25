@@ -43,7 +43,7 @@ words; word 0 is unchanged.
 |--------------|------|---------|
 | `device` | 0..15 | id of the input device, assigned by the driver that owns it; 0 is the kernel console keyboard |
 | `origin` | 16..19 | who produced the event, below |
-| `flags` | 20..23 | reserved, zero |
+| `person` | 20..23 | reserved, must be zero: the slot of the person who acted, 0 the session's. A reader refuses an event that sets it (`event::person_untold`) |
 | `time` | 24..63 | microseconds on the monotonic clock, wrapping; readers compare differences |
 
 `origin` values: `HW` (0, a device read by a driver), `TRUSTED` (1, written by the compositor or `inputd` itself, for

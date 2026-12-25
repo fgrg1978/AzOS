@@ -2184,7 +2184,7 @@ PYEOF
     par "x86_64: signed change of the operator key" operator_key_row x86 changed
 } # gate rows
 
-# gate-slot: lx_module_row 160
+# gate-slot: rcfence_row 20
 gate_rows_rcfence_row() {
 # ── RC input and geofence wired into the safety path ─────────────
 #

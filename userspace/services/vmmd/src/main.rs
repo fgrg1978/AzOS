@@ -33,6 +33,7 @@ mod virtq;
 mod wire;
 
 use azos_libsys as sys;
+use azos_rings::region::{SharedMap, SpscStream};
 use blk::{Blk, IoError};
 use console::{Console, Guarded, Term};
 use core::cell::UnsafeCell;
@@ -82,14 +83,14 @@ const LOOP_STACK_BYTES: usize = 16384;
 const _: () = assert!(life::RUN_RUNNING == sys::dev::vm::RUN_RUNNING && life::RUN_FAULTED == sys::dev::vm::RUN_FAULTED);
 // The console ring's region holds the ring the lease promises, on the smallest page of any kernel.
 const _: () = assert!(
-    azos_rings::region::SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * azos_abi::vdso::VDSO_PAGE_SIZE_MIN
+    SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * azos_abi::vdso::VDSO_PAGE_SIZE_MIN
 );
 
 /// Loop-thread state, in the image because it does not fit the task stack.
 struct Single<T>(UnsafeCell<T>);
 
 // SAFETY: every use is on the loop's thread, or before that thread exists (see `Single::get`). The accepting thread then touches only `MAILBOX` and `PORT`.
-unsafe impl<T> Sync for Single<T> {}
+unsafe impl<T: Send> Sync for Single<T> {}
 
 impl<T> Single<T> {
     const fn new(v: T) -> Single<T> {
@@ -214,14 +215,10 @@ static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
 
 /// Revoke the holder's copy before release, or a tool that keeps it charges this Domain forever.
 fn revoke_lent(cap: azos_abi::cap::HandleWord) {
-    let left = match sys::Cap::<sys::targets::Shm>::from_raw(cap) {
-        Some(mut c) => {
-            let _ = sys::caps::revoke(&mut c);
-            c.into_raw()
-        }
-        None => cap,
-    };
-    let _ = sys::mem::release(left);
+    if let Some(mut c) = sys::Cap::<sys::targets::Shm>::from_raw(cap) {
+        let _ = sys::caps::revoke(&mut c);
+        let _ = sys::mem::release(c);
+    }
 }
 
 /// Capability for the kernel, address for this task. The caller records it.
@@ -242,7 +239,9 @@ fn region(held: &mut Held, bytes: usize) -> Option<(azos_abi::cap::HandleWord, *
 
 fn release_held(held: &mut Held) {
     for cap in &held.caps[..held.n] {
-        let _ = sys::mem::release(*cap);
+        if let Some(shm) = sys::Cap::from_raw(*cap) {
+            let _ = sys::mem::release(shm);
+        }
     }
     held.n = 0;
 }
@@ -323,7 +322,7 @@ fn log(msg: &[u8]) {
 
 /// Close the ring so the holder can drain it. The region stays mapped until the caller releases it.
 fn retire(r: Retired) {
-    vmctl::ConsoleRing::close(r.ring.base);
+    vmctl::ConsoleRing::close(r.ring.head());
     if r.lost == 0 {
         return;
     }
@@ -496,14 +495,15 @@ impl Host for Monitor<'_> {
         }
         // The trap page, which `port` says has an entry.
         let rings = match region(self.held, trap::PAGE_BYTES) {
-            // SAFETY: the page is `PAGE_BYTES` long, page-aligned and ours until the guest is given back.
             Some((cap, page)) if sys::dev::succeeded(self.vm.traps(Cap::from_raw(cap), Cap::from_raw(self.port), EVENT_KEY)) => {
-                unsafe { Rings::new(page) }
+                // SAFETY: the page is `PAGE_BYTES` long, and ours until the guest, which holds the rings, is given back.
+                unsafe { SharedMap::from_mapping(page as usize, trap::PAGE_BYTES) }.and_then(Rings::new)
             }
-            _ => {
-                log(b"[vmmd] the trap page could not be attached: no guest access can be served\n");
-                return fail(self, 3);
-            }
+            _ => None,
+        };
+        let Some(rings) = rings else {
+            log(b"[vmmd] the trap page could not be attached: no guest access can be served\n");
+            return fail(self, 3);
         };
         // This end of a ring pair. The envelope may refuse the network.
         let wants_net = self.kinds.contains(&Some(Kind::Net));
@@ -636,10 +636,19 @@ impl Host for Monitor<'_> {
         let Some((cap, va)) = make_region(vmctl::CONSOLE_RING_PAGES as usize * sys::page_size()) else {
             return Err(Fail::new(cause::NO_CONSOLE, 0));
         };
-        let ring = azos_rings::region::SpscStream { base: va as usize, cap: vmctl::CONSOLE_RING_CAP };
+        // SAFETY: the whole pages just mapped. The sink gives the ring back before its handle is released.
+        let map = unsafe { SharedMap::from_mapping(va as usize, vmctl::CONSOLE_RING_PAGES as usize * sys::page_size()) };
+        let Some(ring) = map.and_then(|m| SpscStream::new(m, vmctl::CONSOLE_RING_CAP)) else {
+            if let Some(shm) = sys::Cap::from_raw(cap) {
+                let _ = sys::mem::release(shm);
+            }
+            return Err(Fail::new(cause::NO_CONSOLE, 0));
+        };
         ring.init();
         let Some(g) = self.guest() else {
-            let _ = sys::mem::release(cap);
+            if let Some(shm) = sys::Cap::from_raw(cap) {
+                let _ = sys::mem::release(shm);
+            }
             return Err(Fail::new(cause::NOT_CREATED, 0));
         };
         if let Some(old) = g.machine.console.as_mut().and_then(|t| t.dev.term.inner.attach(ring)) {

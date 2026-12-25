@@ -93,25 +93,6 @@ fn absolute(p: &[u8], out: &mut [u8; PATH_MAX + 1]) -> Option<usize> {
     Some(b.len())
 }
 
-fn copy_input() -> i32 {
-    let mut b = [0u8; 1024];
-    loop {
-        let r = match sys::roles::read(Role::In, &mut b) {
-            Ok(0) => return 0,
-            Ok(n) => n,
-            Err(sys::call_error::IoError::Interrupted) => return 130,
-            Err(_) => return 1,
-        };
-        let w = put(Role::Out, &b[..r]);
-        if w == sys::E_PIPE {
-            return 0;
-        }
-        if w < 0 {
-            return if w == sys::E_INTR { 130 } else { 1 };
-        }
-    }
-}
-
 struct Out {
     buf: [u8; 256],
     n: usize,
@@ -340,45 +321,6 @@ fn ps() -> i32 {
         return 1;
     }
     0
-}
-
-fn cat() -> i32 {
-    if sys::argc() < 2 {
-        return copy_input();
-    }
-    let Ok(here) = sys::fs::here() else {
-        fail(b"cat", b"no root directory granted");
-        return 1;
-    };
-    let mut st = 0;
-    for i in 1..sys::argc() {
-        let a = sys::arg(i).unwrap_or(b"");
-        let mut p = [0u8; PATH_MAX + 1];
-        let Some(n) = absolute(a, &mut p) else {
-            fail(a, b"path too long");
-            st = 1;
-            continue;
-        };
-        let Ok(file) = sys::fs::open_at(here.dir, here.name(&p[..n + 1]), sys::OpenFlags::READ) else {
-            fail(a, b"no such file");
-            st = 1;
-            continue;
-        };
-        let (mut at, mut b) = (0, [0u8; 1024]);
-        loop {
-            match sys::fs::read_next(file.as_ref(), &mut at, &mut b) {
-                Ok(0) => break,
-                Ok(r) if put(Role::Out, &b[..r]) < 0 => break,
-                Ok(_) => {}
-                Err(_) => {
-                    fail(a, b"read error: the output is not complete");
-                    st = 1;
-                    break;
-                }
-            }
-        }
-    }
-    st
 }
 
 fn echo() -> i32 {
@@ -895,10 +837,8 @@ fn main() -> i32 {
     let code = match base {
         b"args" => args(),
         b"beep" => sound::run(),
-        b"cat" => cat(),
         b"clock" => clock(),
         b"echo" => echo(),
-        b"false" => 1,
         b"fsck" => fsck(),
         b"hold" => hold(),
         b"host" => host(),
@@ -913,13 +853,14 @@ fn main() -> i32 {
         b"spin" => spin(),
         b"swapon" => swap::run(true),
         b"swapoff" => swap::run(false),
-        b"true" => 0,
+        // The program `vsbench` starts to time a start and an end; Linux's side starts itself with the same word.
+        b"--exit" => 0,
         b"vm" => vm::run(),
         b"wc" => wc(),
         b"window" => window::run(),
         b"yes" => yes(),
         _ => {
-            fail(b"toolbox", b"run as one of: args beep cat clock echo false fsck hold host input inspect log ls ntp ps sensors sleep spin swapoff swapon true vm wc window yes");
+            fail(b"toolbox", b"run as one of: args beep clock echo fsck hold host input inspect log ls ntp ps sensors sleep spin swapoff swapon vm wc window yes");
             2
         }
     };

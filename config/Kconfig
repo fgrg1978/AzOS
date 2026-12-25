@@ -185,10 +185,6 @@ menu "Linux compatibility"
 source "config/axes/Kconfig.personality"
 endmenu # Linux compatibility
 
-menu "C library (relibc)"
-source "config/axes/Kconfig.libc"
-endmenu # C library (relibc)
-
 menu "Audio"
 source "userspace/services/audiod/Kconfig.audio"
 endmenu # Audio

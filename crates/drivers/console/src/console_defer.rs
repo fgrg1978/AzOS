@@ -68,28 +68,31 @@ pub const DRAIN_BUDGET: usize = 8192;
 /// Room [`drop_marker`] needs.
 pub const DROP_MARKER_MAX: usize = 112;
 
-/// Where output goes. The two callers can disagree while the TX ring is busy.
+/// Where output goes in a step that holds the lock. In the kernel that is
+/// the UART spinlock, interrupts masked, so nothing here waits.
 ///
-/// [`put`](Wire::put) runs with the caller's lock held. In the kernel that is
-/// the UART spinlock, interrupts masked. It must not wait. It takes the
-/// longest prefix of `b` that fits and returns that length. The caller defers
-/// the rest ([`ConsoleDefer::kernel_write`], [`ConsoleDefer::help`]), so
-/// order holds.
+/// [`put`](Wire::put) takes the longest prefix of `b` that fits and returns
+/// that length. The caller defers the rest ([`ConsoleDefer::kernel_write`],
+/// [`ConsoleDefer::help`]), so order holds. [`fits`](Wire::fits) is whether
+/// `put` would take all of `b`. The drop report goes out whole or waits.
+/// [`room`](Wire::room) is how many wire bytes `put` would take.
 ///
-/// [`put_all`](Wire::put_all) runs from an owner with the lock released. It
-/// writes all of `b` and may wait for room.
-///
-/// Any `FnMut(&[u8])` is a `Wire` that always takes everything. Host tests
-/// use those, and so does the kernel's synchronous halt, panic, and reboot path.
-///
-/// [`fits`](Wire::fits), lock held, is whether `put` would take all of `b`.
-/// The drop report goes out whole or waits. [`room`](Wire::room), lock held,
-/// is how many wire bytes `put` would take.
+/// Any `FnMut(&[u8])` is a `Wire` that always takes everything.
 pub trait Wire {
     fn put(&mut self, b: &[u8]) -> usize;
-    fn put_all(&mut self, b: &[u8]);
     fn fits(&self, b: &[u8]) -> bool;
     fn room(&self) -> usize;
+}
+
+/// A writer's way out, with the lock held and with it released. `Q` is what
+/// the lock guards besides the deferred state ([`DeferLock::Queue`]): the
+/// kernel's TX ring. Only a hold can lend it, so a step without the lock has
+/// no way to reach the queue.
+pub trait Outlet<Q> {
+    /// Run `f` once, on the wire that puts into `q`.
+    fn held(&mut self, q: &mut Q, f: &mut dyn FnMut(&mut dyn Wire));
+    /// All of `b`, from an owner with the lock released. It may wait for room.
+    fn put_all(&mut self, b: &[u8]);
 }
 
 /// A kernel line starts on the wire only when the wire has this much room.
@@ -112,7 +115,12 @@ impl<F: FnMut(&[u8]) + ?Sized> Wire for F {
         self(b);
         b.len()
     }
-    #[inline]
+}
+
+impl<F: FnMut(&[u8])> Outlet<()> for F {
+    fn held(&mut self, _: &mut (), f: &mut dyn FnMut(&mut dyn Wire)) {
+        f(self)
+    }
     fn put_all(&mut self, b: &[u8]) {
         self(b)
     }
@@ -279,13 +287,12 @@ impl<const N: usize> ConsoleDefer<N> {
 
     /// Everything deferred, then the drop report. Halt, panic, and reboot call
     /// this. The masked window does not matter there. The caller holds the
-    /// lock, so `direct` must be a synchronous wire whose
-    /// [`put_all`](Wire::put_all) does not take it.
-    pub fn flush_residual<F: Wire + ?Sized>(&mut self, direct: &mut F) {
+    /// lock, so `direct` writes synchronously and does not take it.
+    pub fn flush_residual(&mut self, direct: &mut dyn FnMut(&[u8])) {
         while self.len > 0 {
             let start = self.head;
             let n = self.len.min(N - start);
-            direct.put_all(&self.buf[start..start + n]);
+            direct(&self.buf[start..start + n]);
             self.consume(n);
         }
         if self.dropped_bytes > 0 {
@@ -293,7 +300,7 @@ impl<const N: usize> ConsoleDefer<N> {
             let k = drop_marker(self.dropped_bytes, self.dropped_lines, &mut m);
             self.dropped_bytes = 0;
             self.dropped_lines = 0;
-            direct.put_all(&m[..k]);
+            direct(&m[..k]);
         }
     }
 
@@ -435,7 +442,9 @@ fn fmt_u32(mut v: u32, buf: &mut [u8; 10]) -> &[u8] {
 /// Lock around a [`ConsoleDefer`]. The UART spinlock in the kernel, a
 /// `Mutex` in the host tests.
 pub trait DeferLock<const N: usize> {
-    fn with<R>(&self, f: impl FnOnce(&mut ConsoleDefer<N>) -> R) -> R;
+    /// The queue in front of the wire, under the same lock. `()`: none.
+    type Queue;
+    fn with<R>(&self, f: impl FnOnce(&mut ConsoleDefer<N>, &mut Self::Queue) -> R) -> R;
 }
 
 /// Drain what the kernel deferred, up to [`DRAIN_BUDGET`] bytes and then
@@ -454,7 +463,7 @@ pub fn owner_drain<const N: usize, L: DeferLock<N>, K: FnMut(&[u8])>(
 
 /// [`owner_drain`] with a budget shared across calls. `drained` is what this
 /// owner has already drained.
-fn drain<const N: usize, L: DeferLock<N>, K: Wire + ?Sized>(
+fn drain<const N: usize, L: DeferLock<N>, K: FnMut(&[u8])>(
     lock: &L,
     kernel_wire: &mut K,
     release: bool,
@@ -466,7 +475,7 @@ fn drain<const N: usize, L: DeferLock<N>, K: Wire + ?Sized>(
     let mut mid_line = false;
     loop {
         let spent = *drained >= DRAIN_BUDGET && !mid_line;
-        let step = lock.with(|st| {
+        let step = lock.with(|st, _| {
             let step = if spent { Step::Empty } else { st.owner_step(&mut chunk) };
             if step == Step::Empty && release {
                 st.release();
@@ -475,14 +484,14 @@ fn drain<const N: usize, L: DeferLock<N>, K: Wire + ?Sized>(
         });
         match step {
             Step::Bytes(n) => {
-                kernel_wire.put_all(&chunk[..n]);
+                kernel_wire(&chunk[..n]);
                 *drained += n;
                 mid_line = chunk[n - 1] != b'\n';
             }
             Step::Dropped { bytes, lines } => {
                 let mut m = [0u8; DROP_MARKER_MAX];
                 let k = drop_marker(bytes, lines, &mut m);
-                kernel_wire.put_all(&m[..k]);
+                kernel_wire(&m[..k]);
             }
             Step::Empty => return spent,
         }
@@ -503,7 +512,7 @@ pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[
         return false;
     }
     // Older kernel output goes out first.
-    if lock.with(|st| st.take()) {
+    if lock.with(|st, _| st.take()) {
         owner_drain(lock, kernel_wire, false);
     }
     let mut start = 0;
@@ -525,12 +534,21 @@ pub fn owner_write<const N: usize, L: DeferLock<N>, R: FnMut(&[u8]), K: FnMut(&[
 /// it defers meanwhile after. They pass no buffer of this module and no other output: `wire` is all they are given to.
 /// `f` instead of plain bytes, so a caller may hold the console while it does something else.
 pub fn owner_alone<const N: usize, L: DeferLock<N>, K: FnMut(&[u8]), R>(lock: &L, wire: &mut K, f: impl FnOnce(&mut K) -> R) -> R {
-    if lock.with(|st| st.take()) {
+    if lock.with(|st, _| st.take()) {
         owner_drain(lock, wire, false);
     }
     let r = f(wire);
     owner_drain(lock, wire, true);
     r
+}
+
+/// [`ConsoleDefer::kernel_line`] on the wire `wire` makes of this hold's queue.
+fn line_held<const N: usize, Q, K, E>(st: &mut ConsoleDefer<N>, queue: &mut Q, wire: &mut K, emit: &mut E)
+where
+    K: Outlet<Q> + ?Sized,
+    E: FnMut(&mut dyn FnMut(&[u8])) + ?Sized,
+{
+    wire.held(queue, &mut |w: &mut dyn Wire| st.kernel_line(w, emit));
 }
 
 /// One kernel line: `kprint!`, `kprintln!`, `puts_locked`, a shell write.
@@ -573,7 +591,7 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
     L: DeferLock<N>,
     T: FnOnce() -> Option<G>,
     W: FnOnce() -> Option<G>,
-    K: Wire + ?Sized,
+    K: Outlet<L::Queue> + ?Sized,
     E: FnMut(&mut dyn FnMut(&[u8])) + ?Sized,
 {
     // `wait_line` (the line lock, waited for) is only for a writer that may
@@ -585,14 +603,14 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
     // spinlock holders, RT callers, and the idle drain keep the append path.
     let may_wait = may_own && wait_line.is_some();
     enum Next { Done, Take, Wait }
-    let next = lock.with(|st| {
+    let next = lock.with(|st, queue| {
         if may_own && !st.is_owned() && st.has_residual() {
             return Next::Take;
         }
         if may_wait && st.is_owned() && st.free() < LINE_RESERVE {
             return Next::Wait;
         }
-        st.kernel_line(wire, emit);
+        line_held(st, queue, wire, emit);
         Next::Done
     });
     let line = match next {
@@ -602,11 +620,11 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
             None => {
                 // The line lock is busy. Append behind its holder when the line
                 // fits. A writer that may sleep waits instead.
-                let done = lock.with(|st| {
+                let done = lock.with(|st, queue| {
                     if may_wait && st.free() < LINE_RESERVE {
                         return false;
                     }
-                    st.kernel_line(wire, emit);
+                    line_held(st, queue, wire, emit);
                     true
                 });
                 if done {
@@ -615,7 +633,7 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
                 match wait_line.and_then(|w| w()) {
                     Some(line) => line,
                     None => {
-                        lock.with(|st| st.kernel_line(wire, emit));
+                        lock.with(|st, queue| line_held(st, queue, wire, emit));
                         return;
                     }
                 }
@@ -626,32 +644,32 @@ pub fn kernel_print<const N: usize, L, G, T, W, K, E>(
             None => {
                 // The writer holds a sleeping lock and will not wait. Append, and
                 // count a drop if the buffer is full.
-                lock.with(|st| st.kernel_line(wire, emit));
+                lock.with(|st, queue| line_held(st, queue, wire, emit));
                 return;
             }
         },
     };
     // Re-check under the lock. A helper may have emptied the residual.
     // Nobody else can own the console: ring-3 owners hold `line`.
-    let took = lock.with(|st| {
+    let took = lock.with(|st, queue| {
         if st.take_residual() {
             return true;
         }
-        st.kernel_line(wire, emit);
+        line_held(st, queue, wire, emit);
         false
     });
     if took {
         let mut drained = 0usize;
         loop {
-            if !drain(lock, wire, false, &mut drained) {
+            if !drain(lock, &mut |b: &[u8]| wire.put_all(b), false, &mut drained) {
                 emit(&mut |b: &[u8]| wire.put_all(b));
-                drain(lock, wire, true, &mut drained);
+                drain(lock, &mut |b: &[u8]| wire.put_all(b), true, &mut drained);
                 break;
             }
             // Budget spent, bytes still deferred. This line goes behind them
             // and the next writer carries on. If it would not fit and this
             // writer may wait, drain another budget instead of dropping it.
-            let appended = lock.with(|st| {
+            let appended = lock.with(|st, _| {
                 if may_wait && st.free() < LINE_RESERVE {
                     return false;
                 }
@@ -692,41 +710,51 @@ pub fn may_own(irqs_on: bool, preempt_depth: u32, rt: bool) -> bool {
     !rt && irqs_on && preempt_depth == 0
 }
 
-/// A real-time caller's wire. Append only.
+/// A real-time caller's way out. Append only.
 ///
-/// [`put`](Wire::put) takes a prefix only while the wire is a queue
+/// In a hold the wire takes a prefix only while it is a queue
 /// (`queued` is the TX ring its interrupt drains, in the kernel). That is a
 /// copy and no wait. On a synchronous wire, no TX interrupt yet or an ISA
 /// without one, it takes nothing. The whole line sits in the defer buffer
 /// until a non-RT context carries it: the next kernel line from task
 /// context, the TX interrupt, or [`idle_drain`].
 ///
-/// [`put_all`](Wire::put_all) is the call that waits for the wire. An RT
+/// [`put_all`](Outlet::put_all) is the call that waits for the wire. An RT
 /// caller never reaches it. [`kernel_print`] with `may_own` false does not
 /// call it. It runs `on_wait` first, and the kernel's dev check (Kconfig
 /// `RT_CONSOLE_WIRE_CHECK`) panics there.
-pub struct BandWire<'a, K: Wire + ?Sized> {
+pub struct BandWire<'a, K: ?Sized> {
     pub inner: &'a mut K,
     pub queued: bool,
     pub on_wait: fn(),
 }
 
-impl<K: Wire + ?Sized> Wire for BandWire<'_, K> {
-    #[inline]
-    fn put(&mut self, b: &[u8]) -> usize {
-        if self.queued { self.inner.put(b) } else { 0 }
+impl<Q, K: Outlet<Q> + ?Sized> Outlet<Q> for BandWire<'_, K> {
+    fn held(&mut self, q: &mut Q, f: &mut dyn FnMut(&mut dyn Wire)) {
+        let queued = self.queued;
+        self.inner.held(q, &mut |wire: &mut dyn Wire| f(&mut IfQueued { wire, queued }));
     }
     fn put_all(&mut self, b: &[u8]) {
         (self.on_wait)();
         self.inner.put_all(b);
     }
-    #[inline]
-    fn fits(&self, b: &[u8]) -> bool {
-        self.queued && self.inner.fits(b)
+}
+
+/// The wire of a [`BandWire`]'s hold: nothing goes on it unless it is a queue.
+struct IfQueued<'a> {
+    wire: &'a mut dyn Wire,
+    queued: bool,
+}
+
+impl Wire for IfQueued<'_> {
+    fn put(&mut self, b: &[u8]) -> usize {
+        if self.queued { self.wire.put(b) } else { 0 }
     }
-    #[inline]
+    fn fits(&self, b: &[u8]) -> bool {
+        self.queued && self.wire.fits(b)
+    }
     fn room(&self) -> usize {
-        if self.queued { self.inner.room() } else { 0 }
+        if self.queued { self.wire.room() } else { 0 }
     }
 }
 
@@ -739,7 +767,7 @@ pub fn idle_drain<const N: usize, L, G, T, K>(lock: &L, stranded: bool, try_line
 where
     L: DeferLock<N>,
     T: FnOnce() -> Option<G>,
-    K: Wire + ?Sized,
+    K: Outlet<L::Queue> + ?Sized,
 {
     if !stranded {
         return;

@@ -2,6 +2,14 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # time: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
 # api_level 4
+awake::fn Awake::at	fn at(&self, now: u64) -> u64
+awake::fn Awake::new	const fn new() -> Self
+awake::fn Awake::read	fn read(&self, now: impl Fn() -> u64) -> u64
+awake::fn Awake::sleep	fn sleep(&self, now: u64)
+awake::fn Awake::slept_until	fn slept_until(&self) -> u64
+awake::fn Awake::wake	fn wake(&self, now: u64)
+awake::impl impl Default for Awake	
+awake::struct Awake	struct Awake @opaque
 clockdisc::const ACQUIRE_SAMPLES	const ACQUIRE_SAMPLES: u32 = 8
 clockdisc::const DELAYS	const DELAYS: usize = 8
 clockdisc::const DELAY_SLACK_NS	const DELAY_SLACK_NS: u64 = 1_000_000
@@ -77,21 +85,29 @@ crate::const IDLE_POLL_US	const IDLE_POLL_US: u64 = 100_000
 crate::const SOURCE	const SOURCE: ArchTime = ArchTime
 crate::const TIMER_FREQ	const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64
 crate::fn arm_if_earlier	fn arm_if_earlier(deadline: u64) -> bool
+crate::fn awake_at	fn awake_at(ticks: u64) -> u64
+crate::fn awake_now	fn awake_now() -> u64
+crate::fn awake_now_ms	fn awake_now_ms() -> u64
 crate::fn calibrated	fn calibrated() -> bool
 crate::fn canary_fixed_tick	fn canary_fixed_tick()
 crate::fn canary_record_16	fn canary_record_16()
+crate::fn clock_ramp_end	fn clock_ramp_end() -> u64
+crate::fn clock_ramp_leaves	fn clock_ramp_leaves(from: usize, to: usize) -> bool
 crate::fn console_stranded	fn console_stranded() -> bool
 crate::fn counter_freq	fn counter_freq() -> u64
 crate::fn deadline_after_ms	fn deadline_after_ms(ms: u64) -> u64
 crate::fn deadline_after_ns	fn deadline_after_ns(ns: u64) -> u64
 crate::fn freq	fn freq() -> u64
 crate::fn idle_keepalive_us	fn idle_keepalive_us() -> Option<u64>
+crate::fn machine_sleeps	fn machine_sleeps()
+crate::fn machine_wakes	fn machine_wakes()
 crate::fn now	fn now() -> u64
 crate::fn now_ms	fn now_ms() -> u64
 crate::fn program_at	fn program_at(_hart: u32, next: u64)
 crate::fn programmed	fn programmed() -> u64
 crate::fn sched_hz_get	fn sched_hz_get() -> u64
 crate::fn sched_hz_set	fn sched_hz_set(hz: u64)
+crate::fn set_clock_ramp_end	fn set_clock_ramp_end(end: u64)
 crate::fn set_console_stranded	fn set_console_stranded(stranded: bool)
 crate::fn set_idle_poll_hook	fn set_idle_poll_hook(f: fn() -> bool)
 crate::fn set_next_tick	fn set_next_tick(_hart: u32)
@@ -99,6 +115,7 @@ crate::fn set_next_tick_smart	fn set_next_tick_smart(_hart: u32, nearest_deadlin
 crate::fn set_next_tick_tickless	fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idle: bool) -> u64
 crate::fn set_tick_stop_hook	fn set_tick_stop_hook(f: fn() -> bool)
 crate::fn set_watchdog_armed_ms	fn set_watchdog_armed_ms(ms: u32)
+crate::fn slept_until	fn slept_until() -> u64
 crate::fn tick_period	fn tick_period() -> u64
 crate::fn tick_restart	fn tick_restart()
 crate::fn tick_stopped	fn tick_stopped() -> bool
@@ -107,6 +124,7 @@ crate::fn vdso_ns	const fn vdso_ns(ticks: u64) -> u64
 crate::fn watchdog_armed_ms	fn watchdog_armed_ms() -> u32
 crate::impl impl TimeSource for ArchTime	
 crate::impl impl azos_drvkit::Ticks for Timebase	
+crate::mod awake	
 crate::mod clockdisc	
 crate::mod nohz	
 crate::mod source	
@@ -136,6 +154,7 @@ source::fn deadline_after_ms	fn deadline_after_ms<S: TimeSource>(s: &S, ms: u64)
 source::fn deadline_after_ns	fn deadline_after_ns<S: TimeSource>(s: &S, ns: u64) -> u64
 source::fn now_ms	fn now_ms<S: TimeSource>(s: &S) -> u64
 source::fn reached	fn reached<S: TimeSource>(s: &S, deadline: u64) -> bool
+source::fn ticks_to_ms	fn ticks_to_ms(t: u64, hz: u64) -> u64
 source::trait TimeSource	trait TimeSource
 source::trait TimeSource/fn arm	fn arm(&self, deadline_ticks: u64) @req
 source::trait TimeSource/fn hz	fn hz(&self) -> u64 @req
@@ -146,8 +165,15 @@ timer_arm::enum Cap	enum Cap
 timer_arm::enum Cap/Busy	
 timer_arm::enum Cap/IdleCeiling	
 timer_arm::enum Cap/IdleKeepalive	
+timer_arm::fn RampEnd::bound	fn bound(&self, cpu: usize, next: u64, now: impl FnOnce() -> u64, period: impl FnOnce() -> u64) -> u64
+timer_arm::fn RampEnd::get	fn get(&self) -> u64
+timer_arm::fn RampEnd::leaves	fn leaves(&self, from: usize, to: usize) -> bool
+timer_arm::fn RampEnd::new	const fn new() -> Self
+timer_arm::fn RampEnd::publish	fn publish(&self, end: u64, cpu: usize, arm: impl FnOnce(u64))
 timer_arm::fn earlier_than_programmed	fn earlier_than_programmed(programmed: u64, deadline: u64) -> bool
 timer_arm::fn keepalive_us	const fn keepalive_us(timeout_ms: u32) -> Option<u64>
+timer_arm::fn must_write	fn must_write(programmed: u64, next: u64, fired: bool) -> bool
 timer_arm::fn next_event	fn next_event(now: u64, nearest: Option<u64>, cap: Cap, period: u64, keepalive: u64, ceiling: u64) -> u64
 timer_arm::fn overdue	fn overdue(programmed: u64, now: u64) -> u64
 timer_arm::fn watchdog_floor_ms	const fn watchdog_floor_ms(sched_hz: u64, hard_floor_ms: u32) -> u32
+timer_arm::struct RampEnd	struct RampEnd @opaque

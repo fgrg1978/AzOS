@@ -11,7 +11,7 @@
 
 use azos_abi::{cap::{ty, CapType, DirRights}, fs::{OpenFlags, Place, DIR_BUF_MIN}, mem::{MapFlags, Prot}};
 use azos_caps::cap_store::net_scope::Under;
-use azos_mm::pager;
+use azos_mm::{pager, uaccess::UserError};
 use crate::denial_record::{record_denial_decision, running_tid};
 use crate::dir_gate::{admit_open, allow, allow_change, entry_rights, judges, name_in_root, Admitted, Need, ScratchNames};
 pub use crate::folder_ops::{sys_renameat, sys_renameat_as, sys_subdir_typed};
@@ -1529,6 +1529,11 @@ mod shared_place;
 
 /// `NODE_READ`: a0=cap, a1=buf, a2=count, a3=the place. Requires `READ`.
 pub fn sys_file_read_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
+    sys_file_read_as(cap_raw, buf, count, place, UserError::to_syscall_ret)
+}
+
+/// [`sys_file_read_at`], a failed copy to the user's bytes answered `user`. A personality that has one answer for it says so.
+pub fn sys_file_read_as(cap_raw: u64, buf: u64, count: u64, place: u64, user: fn(UserError) -> i64) -> i64 {
     let Some(place @ (Place::At(_) | Place::Cursor)) = Place::from_word(place) else {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
@@ -1539,9 +1544,9 @@ pub fn sys_file_read_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
         Ok(fd) => {
             let mut held = || file_cap_held(cap_raw, fd, need, azos_abi::invoke::NODE_READ);
             if place == Place::Cursor {
-                return shared_place::read(fd as u32, |at| read_run(fd, Place::At(at), buf, count, &mut held));
+                return shared_place::read(fd as u32, |at| read_run(fd, Place::At(at), buf, count, &mut held, user));
             }
-            read_run(fd, place, buf, count, &mut held)
+            read_run(fd, place, buf, count, &mut held, user)
         }
         Err(e) => e,
     }
@@ -1549,6 +1554,11 @@ pub fn sys_file_read_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
 
 /// `NODE_WRITE`: a0=cap, a1=buf, a2=count, a3=the place. Requires `WRITE`.
 pub fn sys_file_write_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 {
+    sys_file_write_as(cap_raw, buf, count, place, UserError::to_syscall_ret)
+}
+
+/// [`sys_file_write_at`], as [`sys_file_read_as`] reads.
+pub fn sys_file_write_as(cap_raw: u64, buf: u64, count: u64, place: u64, user: fn(UserError) -> i64) -> i64 {
     let Some(place) = Place::from_word(place) else {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     };
@@ -1559,9 +1569,9 @@ pub fn sys_file_write_at(cap_raw: u64, buf: u64, count: u64, place: u64) -> i64 
         Ok(fd) => {
             let mut held = || file_cap_held(cap_raw, fd, need, azos_abi::invoke::NODE_WRITE);
             if place == Place::Cursor {
-                return shared_place::write(fd as u32, |place| write_run(fd, place, buf, count, &mut held));
+                return shared_place::write(fd as u32, |place| write_run(fd, place, buf, count, &mut held, user));
             }
-            write_run(fd, place, buf, count, &mut held)
+            write_run(fd, place, buf, count, &mut held, user)
         }
         Err(e) => e,
     }
@@ -1585,14 +1595,15 @@ fn io_goes_on(write: bool, held: &mut dyn FnMut() -> bool) -> bool {
     !crate::sleep::stop_requested() && !(write && untyped_write_contained()) && held()
 }
 
-/// The bytes a ring-3 call moves: the count asked for, capped at `IO_CALL_MAX` (Gate canary `io-run-uncapped-canary`: not capped).
+/// The bytes a call moves: the count asked for, capped at `IO_CALL_MAX` (Gate canary `io-run-uncapped-canary`: not capped).
 fn io_total(count: usize) -> usize {
     if cfg!(feature = "io-run-uncapped-canary") { count } else { count.min(IO_CALL_MAX) }
 }
 
 /// A user copy can fault after copying whole VM pages. Account for each page
 /// separately, even when a 4 KiB file request straddles a user page boundary.
-fn copy_io_step(at: &mut u64, buf: &mut [u8], write: bool) -> usize {
+/// `Err`: nothing was copied, and why.
+fn copy_io_step(at: &mut u64, buf: &mut [u8], write: bool) -> Result<usize, UserError> {
     let mut copied = 0;
     while copied < buf.len() {
         let page_left = azos_arch::PAGE_SIZE - (*at as usize % azos_arch::PAGE_SIZE);
@@ -1600,11 +1611,14 @@ fn copy_io_step(at: &mut u64, buf: &mut [u8], write: bool) -> usize {
         let part = &mut buf[copied..copied + len];
         let user = azos_sched::UserSlice::<u8>::new(*at, len);
         let result = if write { user.read_into(part) } else { user.write_from(part) };
-        if result.is_err() { break; }
+        if let Err(e) = result {
+            if copied == 0 { return Err(e); }
+            break;
+        }
         copied += len;
         *at += len as u64;
     }
-    copied
+    Ok(copied)
 }
 
 /// The user range a file transfer moves, from `base`.
@@ -1614,8 +1628,8 @@ struct UserSpan<'a> {
     write: bool,
     /// Where the copy through the kernel's buffer goes on.
     at: &'a core::cell::Cell<u64>,
-    /// A page was not the caller's to use.
-    fault: &'a core::cell::Cell<bool>,
+    /// Why the last page asked for could not be used.
+    refused: &'a core::cell::Cell<Option<UserError>>,
 }
 
 impl azos_common::caller_mem::CallerMem for UserSpan<'_> {
@@ -1627,12 +1641,12 @@ impl azos_common::caller_mem::CallerMem for UserSpan<'_> {
     fn resolve(&mut self, at: usize) -> bool {
         let addr = self.base.wrapping_add(at as u64);
         let there = if self.write {
-            azos_sched::UserPtr::<u8>::new(addr).read().is_ok()
+            azos_sched::UserPtr::<u8>::new(addr).read().map(|_| ())
         } else {
-            azos_sched::user_range_prepare_write(addr as usize, 1)
+            azos_sched::UserSlice::<u8>::new(addr, 1).prepare_write()
         };
-        self.fault.set(!there);
-        there
+        self.refused.set(there.err());
+        there.is_ok()
     }
 
     fn settle(&mut self, moved: usize) {
@@ -1640,26 +1654,32 @@ impl azos_common::caller_mem::CallerMem for UserSpan<'_> {
     }
 }
 
-fn user_file_transfer(
+/// `Err`: a copy of the caller's memory failed before a byte moved, and why. Every other refusal is an answer.
+fn file_transfer(
     ops: &dyn crate::file_ops::FileOps, fd: i32, place: Place, buf: u64, total: usize,
     write: bool, held: &mut dyn FnMut() -> bool,
-) -> i64 {
+) -> Result<i64, UserError> {
     use azos_abi::error::Status;
     use azos_sched::domain::{self, BounceCharge};
     let owner = azos_sched::scheduler::current_domain().unwrap_or(domain::NONE);
-    let Some(_charge) = BounceCharge::new(owner, IO_BOUNCE) else { return Status::NoMemory.to_syscall_ret() };
+    let Some(_charge) = BounceCharge::new(owner, IO_BOUNCE) else { return Ok(Status::NoMemory.to_syscall_ret()) };
     let mut tmp = core::mem::MaybeUninit::<[u8; IO_BOUNCE]>::uninit();
     let bounce = bounce_zeroed(&mut tmp, total.min(IO_BOUNCE));
-    let (at, fault) = (core::cell::Cell::new(buf), core::cell::Cell::new(false));
-    let mut span = UserSpan { base: buf, write, at: &at, fault: &fault };
-    let moved = ops.transfer_run(fd, place, write, total, Some(&mut span), bounce, &mut || io_goes_on(write, held), &mut |part| {
+    let (at, refused) = (core::cell::Cell::new(buf), core::cell::Cell::new(None));
+    let mut span = UserSpan { base: buf, write, at: &at, refused: &refused };
+    // A kernel task has no user pages to copy straight to or from.
+    let direct = (azos_sched::current_user_pt() != 0).then_some(&mut span as &mut dyn azos_common::caller_mem::CallerMem);
+    let moved = ops.transfer_run(fd, place, write, total, direct, bounce, &mut || io_goes_on(write, held), &mut |part| {
         let mut to = at.get();
         let n = copy_io_step(&mut to, part, write);
         at.set(to);
-        fault.set(n == 0 && !part.is_empty());
-        n
+        refused.set(n.err());
+        n.unwrap_or(0)
     });
-    if moved <= 0 && fault.get() { Status::Fault.to_syscall_ret() } else { moved }
+    match refused.get() {
+        Some(e) if moved <= 0 => Err(e),
+        _ => Ok(moved),
+    }
 }
 
 /// The typed file write over bytes already in a kernel buffer (the Linux
@@ -1875,51 +1895,41 @@ pub(crate) fn bounce_zeroed<const N: usize>(b: &mut core::mem::MaybeUninit<[u8; 
 }
 
 /// `len` bytes copied from user address `user` into a bounce buffer, as a
-/// slice; `None` when the copy faults. Like [`bounce_zeroed`], nothing past
+/// slice, or why the copy failed. Like [`bounce_zeroed`], nothing past
 /// `len` is written.
 #[inline(always)]
 pub(crate) fn bounce_from_user<const N: usize>(
     b: &mut core::mem::MaybeUninit<[u8; N]>,
     user: u64,
     len: usize,
-) -> Option<&[u8]> {
+) -> Result<&[u8], UserError> {
     let len = len.min(N);
     // SAFETY: `MaybeUninit<[u8; N]>` and `[MaybeUninit<u8>; N]` have one layout.
     let b = unsafe { &mut *(b as *mut core::mem::MaybeUninit<[u8; N]> as *mut [core::mem::MaybeUninit<u8>; N]) };
-    azos_sched::UserSlice::<u8>::new(user, len).read_uninit(&mut b[..len]).ok().map(|s| &*s)
+    azos_sched::UserSlice::<u8>::new(user, len).read_uninit(&mut b[..len]).map(|s| &*s)
 }
 
 pub fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
-    read_run(fd, Place::At(0), buf, count, &mut || true)
+    read_run(fd, Place::At(0), buf, count, &mut || true, UserError::to_syscall_ret)
 }
 
-/// A read of descriptor `fd` at `place` into `buf`. From ring 3 it moves at most `IO_CALL_MAX` bytes, in steps of
+/// A read of descriptor `fd` at `place` into `buf`, the caller's memory. It moves at most `IO_CALL_MAX` bytes, in steps of
 /// `IO_BOUNCE`, by the rules of `FileOps::transfer_run`: the whole destination is
 /// validated before the first step consumes anything, a step that cannot be copied is not consumed, and the
-/// bytes already delivered are the answer when a later step stops.
-fn read_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut() -> bool) -> i64 {
+/// bytes already delivered are the answer when a later step stops. `user` answers a copy that failed.
+fn read_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut() -> bool, user: fn(UserError) -> i64) -> i64 {
     let count = count as usize;
     let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
-    if azos_sched::current_user_pt() != 0 {
-        let total = io_total(count);
-        if total == 0 { return ops.read(fd as i32, place, &mut []); }
-        // The destination is checked BEFORE the destructive `ops.read`: a read consumes from the file or takes
-        // the bytes off a socket, and a bad destination found afterwards would lose them.
-        // Gate canary `io-run-first-step-canary`: only the first step is checked.
-        let checked = if cfg!(feature = "io-run-first-step-canary") { total.min(IO_BOUNCE) } else { total };
-        if !azos_sched::user_range_prepare_write(buf as usize, checked) {
-            return azos_abi::error::Status::Fault.to_syscall_ret();
-        }
-        user_file_transfer(ops, fd as i32, place, buf, total, false, held)
-    } else {
-        // Kernel context: `buf` is a kernel pointer the caller vouches for.
-        // The slice is built here rather than passed as a raw pointer so the
-        // trait stays safe; the unsafety is identical to the raw write this
-        // replaces, and stays at the one call site that has the information to
-        // justify it.
-        let dst = unsafe { core::slice::from_raw_parts_mut(buf as *mut u8, count) };
-        ops.read(fd as i32, place, dst)
-    }
+    let total = io_total(count);
+    if total == 0 { return ops.read(fd as i32, place, &mut []); }
+    // The destination is checked BEFORE the destructive `ops.read`: a read consumes from the file or takes
+    // the bytes off a socket, and a bad destination found afterwards would lose them.
+    // Gate canary `io-run-first-step-canary`: only the first step is checked.
+    let checked = if cfg!(feature = "io-run-first-step-canary") { total.min(IO_BOUNCE) } else { total };
+    azos_sched::UserSlice::<u8>::new(buf, checked)
+        .prepare_write()
+        .and_then(|()| file_transfer(ops, fd as i32, place, buf, total, false, held))
+        .unwrap_or_else(user)
 }
 
 /// Bytes from the user address `buf` to the console, at most
@@ -1929,9 +1939,13 @@ pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
     const MAX: usize = azos_abi::invoke::LOG_CONSOLE_WRITE_MAX as usize;
     let chunk = (count as usize).min(MAX);
     let mut tmp = core::mem::MaybeUninit::<[u8; MAX]>::uninit();
-    let Some(tmp) = bounce_from_user(&mut tmp, buf, chunk) else {
-        return -1;
+    let tmp = match bounce_from_user(&mut tmp, buf, chunk) {
+        Ok(tmp) => tmp,
+        Err(e) => return e.to_syscall_ret(),
     };
+    if crate::ushell::answer_lost(azos_sched::current_task_tid()) {
+        return chunk as i64;
+    }
     // Write directly to the UART.
     // This used to hold ONE `uart::acquire()`
     // (SIE off) across the whole polled transmit, up to `MAX` = 4096
@@ -1970,31 +1984,25 @@ pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
 /// `LOG_CONSOLE_WRITE`), and the Linux personality maps its fds 1 and 2 onto
 /// that console itself.
 pub fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
-    write_run(fd, Place::At(0), buf, count, &mut || true)
+    write_run(fd, Place::At(0), buf, count, &mut || true, UserError::to_syscall_ret)
 }
 
 /// A write of `buf` to descriptor `fd`, as [`read_run`] reads: at most `IO_CALL_MAX` bytes, in steps of
 /// `IO_BOUNCE`, containment and `held` asked again before every step after the first.
-fn write_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut() -> bool) -> i64 {
+fn write_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut() -> bool, user: fn(UserError) -> i64) -> i64 {
     let count = count as usize;
-    if azos_sched::current_user_pt() != 0 {
-        // Canary `fd-skip-removed-canary`: descriptors 1 and 2 are taken for
-        // the console, as before descriptors started at 0.
-        if cfg!(feature = "fd-skip-removed-canary") && matches!(fd, 1 | 2) {
-            return console_write_user(buf, count as u64);
-        }
-        let total = io_total(count);
-        // A write that reaches `file_ops` is the WRITE `NODE_WRITE` refuses
-        // while contained — see `untyped_write_contained`.
-        if untyped_write_contained() { return E_CONTAINED; }
-        let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
-        if total == 0 { return ops.write(fd as i32, place, &[]); }
-        user_file_transfer(ops, fd as i32, place, buf, total, true, held)
-    } else {
-        // Kernel context, as in `read_run`.
-        let src = unsafe { core::slice::from_raw_parts(buf as *const u8, count) };
-        match file_ops() { Some(o) => o.write(fd as i32, place, src), None => fs_absent() }
+    // Canary `fd-skip-removed-canary`: descriptors 1 and 2 are taken for
+    // the console, as before descriptors started at 0.
+    if cfg!(feature = "fd-skip-removed-canary") && matches!(fd, 1 | 2) {
+        return console_write_user(buf, count as u64);
     }
+    let total = io_total(count);
+    // A write that reaches `file_ops` is the WRITE `NODE_WRITE` refuses
+    // while contained — see `untyped_write_contained`.
+    if untyped_write_contained() { return E_CONTAINED; }
+    let ops = match file_ops() { Some(o) => o, None => return fs_absent() };
+    if total == 0 { return ops.write(fd as i32, place, &[]); }
+    file_transfer(ops, fd as i32, place, buf, total, true, held).unwrap_or_else(user)
 }
 
 // ── Filesystem ────────────────────────────────────────────────────────────────
@@ -2132,14 +2140,7 @@ pub fn sys_readdirat(dir_raw: u64, name_ptr: u64, cookie: u64, out: u64, len: u6
 /// Write `bytes` to the caller's `ptr` (a user pointer from ring 3, a kernel
 /// one from a kernel task).
 fn record_to_caller(ptr: u64, bytes: &[u8]) -> Result<(), i64> {
-    if azos_sched::current_user_pt() != 0 {
-        azos_sched::UserSlice::<u8>::new(ptr, bytes.len())
-            .write_from(bytes)
-            .map_err(|_| azos_abi::error::Status::Fault.to_syscall_ret())
-    } else {
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len()); }
-        Ok(())
-    }
+    azos_sched::UserSlice::<u8>::new(ptr, bytes.len()).write_from(bytes).map_err(UserError::to_syscall_ret)
 }
 
 /// `NODE_STATAT`: the record of `name` beneath `dir` (`.` the directory
@@ -2274,18 +2275,10 @@ pub fn sys_taskinfo(out_ptr: u64, out_len: u64) -> i64 {
     for (i, v) in fields.iter().enumerate() {
         blob[i * 8..(i + 1) * 8].copy_from_slice(&v.to_le_bytes());
     }
-    // The user path goes through the checked copy, the kernel path writes
-    // directly.
-    if azos_sched::current_user_pt() != 0 {
-        if azos_sched::UserPtr::<[u8; TASKINFO_BYTES]>::new(out_ptr).write(&blob).is_err() {
-            return Status::Fault.to_syscall_ret();
-        }
-    } else {
-        unsafe {
-            core::ptr::copy_nonoverlapping(blob.as_ptr(), out_ptr as *mut u8, TASKINFO_BYTES);
-        }
+    match azos_sched::UserPtr::<[u8; TASKINFO_BYTES]>::new(out_ptr).write(&blob) {
+        Ok(()) => TASKINFO_BYTES as i64,
+        Err(e) => e.to_syscall_ret(),
     }
-    TASKINFO_BYTES as i64
 }
 
 /// `DOMAIN_UPTIME`: nanoseconds, converted as the vDSO's readers convert the counter.
@@ -2609,9 +2602,8 @@ pub fn move_claim(
 }
 
 /// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
-/// `len` bytes: `-1` for no address or one that cannot be read (what these
-/// ops answered before they read one), `Invalid` for a length that is not
-/// the address's or an address that is not well formed.
+/// `len` bytes: `-1` for no address, `Invalid` for a length that is not
+/// the address's or an address that is not well formed, else the copy's [`UserError`].
 pub(crate) fn read_native_addr(ptr: u64, len: u64) -> Result<azos_net::socket::WireAddr, i64> {
     use azos_abi::net::{SockAddr as NativeAddr, SOCKADDR_LEN};
     if ptr == 0 {
@@ -2621,23 +2613,10 @@ pub(crate) fn read_native_addr(ptr: u64, len: u64) -> Result<azos_net::socket::W
         return Err(azos_abi::error::Status::Invalid.to_syscall_ret());
     }
     let mut raw = [0u8; SOCKADDR_LEN];
-    if !copy_in(&mut raw, ptr) {
-        return Err(-1);
-    }
+    azos_sched::UserSlice::<u8>::new(ptr, SOCKADDR_LEN).read_into(&mut raw).map_err(UserError::to_syscall_ret)?;
     NativeAddr::from_bytes(&raw)
         .map(|a| azos_net::socket::WireAddr::from_native(&a))
         .map_err(|e| e.to_syscall_ret())
-}
-
-/// Copy `dst.len()` bytes at `ptr` from the caller (user memory through its
-/// page tables; a kernel caller's pointer as is).
-fn copy_in(dst: &mut [u8], ptr: u64) -> bool {
-    if azos_sched::current_user_pt() != 0 {
-        return azos_sched::UserSlice::<u8>::new(ptr, dst.len()).read_into(dst).is_ok();
-    }
-    // SAFETY: a kernel caller passes a buffer of at least the length it named.
-    dst.copy_from_slice(unsafe { core::slice::from_raw_parts(ptr as *const u8, dst.len()) });
-    true
 }
 
 /// The socket kind word `kind` (`azos_abi::net::SocketKind`) as one ring 3 may
@@ -2806,10 +2785,10 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // `socket_recvfrom` — it takes the datagram off the socket's queue,
         // so discovering `buf_ptr` or `addr_ptr` is bad only afterwards
         // would drop the datagram for good with the caller told `Fault`.
-        if !azos_sched::user_range_prepare_write(buf_ptr as usize, count)
-            || !azos_sched::user_range_prepare_write(addr_ptr as usize, azos_abi::net::SOCKADDR_LEN)
-        {
-            return -1;
+        let ready = azos_sched::UserSlice::<u8>::new(buf_ptr, count).prepare_write()
+            .and_then(|()| azos_sched::UserSlice::<u8>::new(addr_ptr, azos_abi::net::SOCKADDR_LEN).prepare_write());
+        if let Err(e) = ready {
+            return e.to_syscall_ret();
         }
         let mut tmp = [0u8; 4096];
         let mut src = azos_net::socket::SockAddr { family: 0, port: 0, addr: [0; 4] };
@@ -2822,17 +2801,15 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // stream it is "nothing yet" and the caller's address stays as it was.
         if n == 0 && src.family == 0 { return 0; }
         socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
-        if n > 0
-            && azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]).is_err()
-        {
-            return -1;
+        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]) {
+            return e.to_syscall_ret();
         }
         // The address is written AFTER the data: if copying the sender out
         // fails, the caller already holds the datagram and loses only the
         // return address, instead of losing both.
         let raw = azos_abi::net::SockAddr::v4(src.addr, src.port).to_bytes();
-        if azos_sched::UserPtr::<[u8; azos_abi::net::SOCKADDR_LEN]>::new(addr_ptr).write(&raw).is_err() {
-            return -1;
+        if let Err(e) = azos_sched::UserPtr::<[u8; azos_abi::net::SOCKADDR_LEN]>::new(addr_ptr).write(&raw) {
+            return e.to_syscall_ret();
         }
         n as i64
     }
@@ -2874,7 +2851,7 @@ fn send_run(
     if datagram {
         return send_datagram(on, fd, buf_ptr, len as usize, to.as_ref());
     }
-    send_stream(on, fd, buf_ptr, io_total(len as usize), held)
+    send_stream(fd, buf_ptr, io_total(len as usize), held, &mut |data, resolve| push_segments(on, data, resolve))
 }
 
 /// One datagram of `len` bytes, copied once and handed to the stack whole.
@@ -2886,42 +2863,18 @@ fn send_datagram(on: azos_net::socket::Use, fd: u64, buf_ptr: u64, len: usize, t
     if len > limit { return azos_abi::error::Status::MessageTooLong.to_syscall_ret(); }
     let mut tmp = [0u8; azos_net::socket::DATAGRAM_PAYLOAD_MAX];
     let data = &mut tmp[..len];
-    if !copy_send_bytes(buf_ptr, data) { return -1; }
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, len).read_into(data) { return e.to_syscall_ret(); }
     match to {
         Some(a) => azos_net::socket::socket_sendto(on, data, a) as i64,
         None => azos_net::socket::socket_send(on, data) as i64,
     }
 }
 
-/// `dst` filled from the caller's memory (a kernel caller's own).
-fn copy_send_bytes(buf_ptr: u64, dst: &mut [u8]) -> bool {
-    if dst.is_empty() { return true; }
-    if azos_sched::current_user_pt() != 0 {
-        return azos_sched::UserSlice::<u8>::new(buf_ptr, dst.len()).read_into(dst).is_ok();
-    }
-    dst.copy_from_slice(kernel_send_bytes(buf_ptr, dst.len()));
-    true
-}
-
-/// The `len` bytes a kernel caller vouches for at `buf_ptr`, as it does for every kernel-side send.
-fn kernel_send_bytes<'a>(buf_ptr: u64, len: usize) -> &'a [u8] {
-    // SAFETY: kernel context; the caller vouches for the range.
-    unsafe { core::slice::from_raw_parts(buf_ptr as *const u8, len) }
-}
-
-/// Bytes of `total` the stream takes now: the count accepted, else what stopped the first step (`0`: the window is closed).
-fn send_stream(on: azos_net::socket::Use, fd: u64, buf_ptr: u64, total: usize, held: &mut dyn FnMut() -> bool) -> i64 {
-    let mut push = |data: &[u8], resolve: bool| push_segments(on, data, resolve);
-    if azos_sched::current_user_pt() == 0 {
-        return push(kernel_send_bytes(buf_ptr, total), true);
-    }
-    send_stream_user(fd, buf_ptr, total, held, &mut push)
-}
-
-/// The user's `total` bytes at `buf_ptr` in steps of `IO_BOUNCE`, each handed to `push` (the bytes, and whether this is
-/// the call's first step), which answers how many the stack took.
+/// The caller's `total` bytes at `buf_ptr` in steps of `IO_BOUNCE`, each handed to `push` (the bytes, and whether this is
+/// the call's first step), which answers how many the stack took. The answer: the count accepted, else what stopped the
+/// first step (`0`: the window is closed).
 #[inline(never)]
-fn send_stream_user(
+fn send_stream(
     fd: u64, buf_ptr: u64, total: usize, held: &mut dyn FnMut() -> bool, push: &mut dyn FnMut(&[u8], bool) -> i64,
 ) -> i64 {
     use azos_sched::domain::{self, BounceCharge};
@@ -2936,8 +2889,10 @@ fn send_stream_user(
         if done > 0 && !send_goes_on(fd, held) { break; }
         let step = (total - done).min(IO_BOUNCE);
         let chunk = &mut bounce[..step];
-        let copied = copy_io_step(&mut at, chunk, true);
-        if copied == 0 { return if done > 0 { done as i64 } else { -1 }; }
+        let copied = match copy_io_step(&mut at, chunk, true) {
+            Ok(n) => n,
+            Err(e) => return if done > 0 { done as i64 } else { e.to_syscall_ret() },
+        };
         // The peer's MAC is resolved once per call, by the first segment.
         let sent = push(&chunk[..copied], done == 0);
         if sent <= 0 { return if done > 0 { done as i64 } else { sent }; }
@@ -3026,10 +2981,8 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     // validated BEFORE the destructive `socket_recv` — it dequeues
     // from the socket's receive buffer, so a bad `buf_ptr` discovered only
     // after the recv succeeded would lose the data for good.
-    if azos_sched::current_user_pt() != 0
-        && !azos_sched::user_range_prepare_write(buf_ptr as usize, count)
-    {
-        return -1;
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, count).prepare_write() {
+        return e.to_syscall_ret();
     }
     let mut tmp = [0u8; 4096];
     let (n, label) = azos_net::socket::socket_recv_labeled(fd as i32, &mut tmp[..count]);
@@ -3038,12 +2991,8 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     }
     socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
     if n > 0 {
-        if azos_sched::current_user_pt() != 0 {
-            if azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]).is_err() {
-                return -1;
-            }
-        } else {
-            unsafe { core::ptr::copy_nonoverlapping(tmp.as_ptr(), buf_ptr as *mut u8, n as usize); }
+        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]) {
+            return e.to_syscall_ret();
         }
     }
     n as i64
@@ -3088,8 +3037,7 @@ pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
     } else {
         match read_native_addr(addr_ptr, addr_len) {
             Ok(a) => Some(a),
-            Err(-1) if addr_ptr == 0 => return Status::Invalid.to_syscall_ret(),
-            Err(-1) => return Status::Fault.to_syscall_ret(),
+            Err(-1) => return Status::Invalid.to_syscall_ret(),
             Err(e) => return e,
         }
     };
@@ -3410,6 +3358,10 @@ pub const MMAP_MAP_LOCKED: u64 = MapFlags::LOCKED.bits();
 /// mapping; replacing what a range holds has no bit. A native task's is its
 /// module window's (`crate::module_window`).
 pub const MMAP_MAP_EXACT: u64 = MapFlags::EXACT.bits();
+
+/// `flags` bit `sys_mmap` honours: the first and the last page of the range hold nothing.
+pub const MMAP_MAP_GUARDS: u64 = MapFlags::GUARDS.bits();
+
 /// Highest real-time `SchedClass` discriminant (SafetyCritical 0, HardRT 1,
 /// SoftRT 2).
 pub(crate) const RT_CLASS_MAX: u8 = 2;
@@ -3439,28 +3391,74 @@ pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "fork-chunks-
 /// value to return (`-1` or a negative errno). [`mmap_placed`] records it once
 /// the mapping is made.
 ///
-/// * **A native task** (and a task the ring-3 Linux runtime hosts): at its
-///   break, which the mapping then moves past, as always. `ualloc`'s guard
-///   pages count on that bump. The hint is not consulted. Its
-///   `MapFlags::EXACT` is the module window of a Linux driver server
+/// * **A native task** (and a task the ring-3 Linux runtime hosts): in an
+///   address range it gave back and that waited its turn ([`mmap_unmapped`]),
+///   else at its break, which the mapping then moves past. A hint is read only
+///   when it is the break itself: the caller grows the run that ends there. Its
+///   `MapFlags::EXACT` is the module window of a native module host
 ///   (`crate::module_window`), which `sys_mmap` hands the request to before
 ///   any placement: exact and committed there, the break untouched, so it
 ///   never reaches this arm.
 /// * **A Linux task**: in its mmap area (`azos_sched::user_mmap_area`),
-///   top-down from the cursor (`azos_sched::update_user_mmap_low`, the lowest
-///   address handed out), as Linux places mappings below its mmap base. The
-///   area starts where the break stops, so the two never meet. Everything
-///   between the floor and the cursor is vacant, so:
-///   - a hint is honoured when its range lies there (and the page table has
-///     nothing in it); otherwise the mapping goes below the cursor, as
+///   in a range it gave back, else top-down from the cursor
+///   (`azos_sched::update_user_mmap_low`, the lowest address handed out), as
+///   Linux places mappings below its mmap base. The area starts where the
+///   break stops, so the two never meet. Everything between the floor and the
+///   cursor is vacant, and so is what the task gave back:
+///   - a hint is honoured when its range lies in either, also in a range that
+///     still waits (the quarantine holds back what the kernel picks, not what
+///     the task names); otherwise the kernel places the mapping, as
 ///     Linux falls back. A libc that grows its heap downward by hints (zig's
 ///     `PageAllocator`) gets one contiguous run, one region record.
 ///   - `MapFlags::EXACT` takes exactly that range or nothing: `Invalid`
 ///     for an unaligned address, `NoMemory` outside the area, `Exists` when
-///     the range reaches the cursor. Above the cursor a `PROT_NONE` mapping
-///     leaves no record to tell it from a hole, so it is never presumed free.
+///     the range reaches a page handed out and not given back. A `PROT_NONE`
+///     mapping leaves no record to tell it from a hole, so a hole the task did
+///     not name in a `munmap` is never presumed free.
+///
+/// When nothing else has room, what still waits is handed out early.
 pub(crate) fn mmap_place(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
+    or_early(|| place_once(user_pt, addr, span, flags))
+}
+
+/// `place`, and once more without a quarantine when there is no room.
+fn or_early(place: impl Fn() -> Result<usize, i64>) -> Result<usize, i64> {
+    let first = place();
+    if first != Err(NO_ROOM) || returned(|r| r.release_one()) != Some(true) {
+        return first;
+    }
+    while returned(|r| r.release_one()) == Some(true) {}
+    join_returned();
+    place()
+}
+
+/// [`place_once`]'s refusal when no address is left.
+const NO_ROOM: i64 = -1;
+
+/// One hold of the space's lock, interrupts off: what grows with the number of ranges is a loop of these. `mm_lock` keeps the lists as
+/// they are in between.
+fn returned<T>(f: impl FnOnce(&mut azos_mm::aspace::Returned) -> T) -> Option<T> {
+    azos_sched::current_aspace()?.returned(f)
+}
+
+/// A ready range the task gave back, inside `[lo, hi)`. One that something else was put over since is forgotten.
+fn reuse(user_pt: usize, span: usize, lo: usize, hi: usize) -> Option<usize> {
+    loop {
+        let s = returned(|r| r.pick(span, lo, hi)).flatten()?;
+        if azos_mm::vmm::user_range_vacant(user_pt, s, s + span) {
+            return Some(s);
+        }
+        returned(|r| r.take(s, s + span));
+    }
+}
+
+/// The break on a page boundary, where a native task's next page goes.
+fn break_page() -> usize {
     let page = azos_arch::PAGE_SIZE;
+    (azos_sched::update_user_brk(0) as usize).saturating_add(page - 1) & !(page - 1)
+}
+
+fn place_once(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
     if mmap_at_break() {
         // **WHY the brk itself has to be checked (null-guard follow-up).**
         // A task whose brk was never initialised reports **0** (`scheduler.rs`
@@ -3471,60 +3469,86 @@ pub(crate) fn mmap_place(user_pt: usize, addr: u64, span: usize, flags: u64) -> 
         // access to such a pointer kill the task, but the allocation itself is
         // nonsense: refused here, at the only place that can tell.
         let base = azos_sched::update_user_brk(0) as usize;
-        if base < azos_mm::vmm::USER_GUARD_LIMIT { return Err(-1); }
-        let aligned = base.saturating_add(page - 1) & !(page - 1);
-        // The mapping must end at or below the mmap area's ceiling (and so
-        // strictly below the user VA ceiling: above it the "user" page table is
-        // the kernel's): the area is where shared objects and physical ranges
-        // are placed, and the vacancy check steps around them.
+        if base < azos_mm::vmm::USER_GUARD_LIMIT { return Err(NO_ROOM); }
+        let aligned = break_page();
+        let given_back = || reuse(user_pt, span, azos_mm::vmm::USER_GUARD_LIMIT, aligned);
+        let break_first = addr as usize == aligned;
+        if let Some(s) = (!break_first).then(given_back).flatten() {
+            return Ok(s);
+        }
+        // The mapping must end at or below the lowest address the mmap area
+        // handed out, or its ceiling (and so strictly below the user VA
+        // ceiling: above it the "user" page table is the kernel's). The vacancy
+        // check sees neither a reserved page nor a `PROT_NONE` one.
         let at_break = aligned
             .checked_add(span)
-            .is_some_and(|end| end <= azos_sched::user_mmap_area().1 && azos_mm::vmm::user_range_vacant(user_pt, aligned, end));
+            .is_some_and(|end| end <= area_low() && azos_mm::vmm::user_range_vacant(user_pt, aligned, end));
         if at_break {
             return Ok(aligned);
+        }
+        if let Some(s) = break_first.then(given_back).flatten() {
+            return Ok(s);
         }
         // The break runs into the first device window the kernel keeps in low
         // user space (32 MiB up on riscv64, 128 MiB on aarch64 QEMU virt): the
         // rest of the address space is no less the task's, so the mapping goes
         // in the mmap area a Linux task places in.
         if cfg!(feature = "mmap-break-only-canary") {
-            return Err(-1);
+            return Err(NO_ROOM);
         }
     }
     place_in_area(user_pt, addr, span, flags)
 }
 
 /// Where a shared mapping (a shared object, a shared file window) of `span`
-/// bytes goes: in the mmap area, top-down from the cursor, whatever the task
-/// is. The break stays where it is. [`mmap_area_placed`] records it.
+/// bytes goes: in the mmap area, in a range given back or top-down from the
+/// cursor, whatever the task is. The break stays where it is.
+/// [`mmap_area_placed`] records it.
 pub(crate) fn mmap_place_shared(user_pt: usize, span: usize) -> Result<usize, i64> {
-    place_in_area(user_pt, 0, span, 0)
+    or_early(|| place_in_area(user_pt, 0, span, 0))
 }
 
-/// Move the cursor of the mmap area down to a mapping [`mmap_place_shared`] placed.
-pub(crate) fn mmap_area_placed(start: usize) {
+/// `[start, end)` is a mapping of the mmap area: no longer given back, and the
+/// cursor is no higher than it. What it left unused below the old cursor (a
+/// hint further down, a slot the kernel shares) is ready for the next one.
+pub(crate) fn mmap_area_placed(start: usize, end: usize) {
     if high_placed(start) {
         return;
     }
-    let low = azos_sched::update_user_mmap_low(0) as usize;
-    if low == 0 || start < low {
+    returned(|r| r.take(start, end));
+    let low = area_low();
+    if start < low {
         azos_sched::update_user_mmap_low(start as u64);
+        if end < low {
+            returned(|r| r.add_unused(end, low));
+        }
     }
 }
 
-/// The mmap area's placement: the second half of [`mmap_place`].
+/// Every address of the mmap area below this one is vacant, down to the break.
+fn area_low() -> usize {
+    match azos_sched::update_user_mmap_low(0) as usize {
+        0 => azos_sched::user_mmap_area().1,
+        low => low,
+    }
+}
+
+/// The mmap area's placement: the second half of [`place_once`].
 fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
     use azos_abi::error::Status;
     let page = azos_arch::PAGE_SIZE;
     let addr = if mmap_at_break() { 0 } else { addr };
     let (floor, ceiling) = azos_sched::user_mmap_area();
-    let low = match azos_sched::update_user_mmap_low(0) as usize {
-        0 => ceiling,
-        c => c,
-    };
+    let low = area_low();
+    // A native task's break may have climbed into the area.
+    let floor = if mmap_at_break() && break_page() <= ceiling { floor.max(break_page()) } else { floor };
+    // Below the cursor, or given back, or across the two.
     let fits = |s: usize| {
         cfg!(feature = "mmap-hint-window-canary")
-            || (s >= floor && s.checked_add(span).is_some_and(|e| e <= low))
+            || (s >= floor
+                && s.checked_add(span).is_some_and(|e| {
+                    e <= low || (e <= ceiling && returned(|r| r.holds(s.max(low), e)).unwrap_or(false))
+                }))
     };
     let vacant = |s: usize| azos_mm::vmm::user_range_vacant(user_pt, s, s + span);
     if flags & MMAP_MAP_EXACT != 0 && !cfg!(feature = "mmap-noreplace-canary") {
@@ -3544,6 +3568,9 @@ fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<u
             }
         }
     }
+    if let Some(s) = reuse(user_pt, span, low, ceiling) {
+        return Ok(s);
+    }
     // Top-down below the cursor, stepping under whatever the page table holds
     // there (a slot the kernel shares on this board).
     let mut end = low;
@@ -3558,15 +3585,15 @@ fn place_in_area(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<u
         }
         end = p;
     }
-    if mmap_at_break() { place_high(user_pt, span) } else { Err(-1) }
+    if mmap_at_break() { place_high(user_pt, span) } else { Err(NO_ROOM) }
 }
 
-/// Below what the space's high area handed out last. `-1` with no such area (`aspace::high_end`) or no room in it.
+/// Below what the space's high area handed out last. [`NO_ROOM`] with no such area (`aspace::high_end`) or no room in it.
 fn place_high(user_pt: usize, span: usize) -> Result<usize, i64> {
     let start = azos_sched::current_aspace().and_then(|s| s.high_low().checked_sub(span));
     match start {
         Some(s) if s >= HIGH_FLOOR && azos_mm::vmm::user_range_vacant(user_pt, s, s + span) => Ok(s),
-        _ => Err(-1),
+        _ => Err(NO_ROOM),
     }
 }
 
@@ -3587,32 +3614,30 @@ fn mmap_at_break() -> bool {
     !azos_sched::scheduler::current_is_linux() || cfg!(feature = "mmap-brk-apart-canary")
 }
 
-/// Record a mapping [`mmap_place`] placed at `[start, end)`: a native task's
-/// break moves past it when it went at the break, the cursor of the mmap area
-/// down to it when it went there, as every Linux task's.
+/// Record a mapping [`mmap_place`] placed at `[start, end)`. In a range given
+/// back, it leaves the lists. At a native task's break, the break moves past
+/// it. In fresh addresses of the mmap area, the cursor goes down to it.
 pub(crate) fn mmap_placed(start: usize, end: usize) {
     if high_placed(start) {
         return;
     }
-    if mmap_at_break() {
-        let page = azos_arch::PAGE_SIZE;
-        let brk = azos_sched::update_user_brk(0) as usize;
-        if start == brk.saturating_add(page - 1) & !(page - 1) {
-            azos_sched::update_user_brk(end as u64);
-            return;
-        }
+    if returned(|r| r.holds(start, end)).unwrap_or(false) {
+        returned(|r| r.take(start, end));
+        return;
     }
-    let low = azos_sched::update_user_mmap_low(0) as usize;
-    if low == 0 || start < low {
-        azos_sched::update_user_mmap_low(start as u64);
+    if mmap_at_break() && start == break_page() {
+        azos_sched::update_user_brk(end as u64);
+        return;
     }
+    mmap_area_placed(start, end);
 }
 
-/// `sys_munmap` emptied `[start, end)`: a Linux task's cursor climbs back over
-/// it when the range began at or below the cursor, so the area below the
-/// cursor stays vacant and a range given back next to it is placed again
-/// (zig's allocator trims each slab's head, just below the cursor).
-/// Called with `mm_lock` held, once no leaf, record, booking or lease names the range: the next map may have it.
+/// The calling task has nothing at `[start, end)` any more: the addresses it
+/// had been handed out there wait in its quarantine, `MM_VA_QUARANTINE_MIB` of
+/// them at most, and then are handed out again. A native task's in the module
+/// window are the module host's own to place in, and the high area keeps a
+/// cursor alone.
+/// Called with `mm_lock` held, once no leaf, record, booking or lease names the range: a map may have it.
 pub(crate) fn mmap_unmapped(start: usize, end: usize) {
     if start >= HIGH_FLOOR {
         if let Some(space) = azos_sched::current_aspace().filter(|s| start <= s.high_low() && end > s.high_low()) {
@@ -3620,11 +3645,50 @@ pub(crate) fn mmap_unmapped(start: usize, end: usize) {
         }
         return;
     }
-    let (_, ceiling) = azos_sched::user_mmap_area();
-    let low = azos_sched::update_user_mmap_low(0) as usize;
-    if low != 0 && start <= low && end > low {
-        azos_sched::update_user_mmap_low(end.min(ceiling) as u64);
+    if mmap_at_break() && crate::module_window::contains(start, end) {
+        return;
     }
+    let (_, ceiling) = azos_sched::user_mmap_area();
+    if mmap_at_break() {
+        give_back(start.max(azos_mm::vmm::USER_GUARD_LIMIT), end.min(break_page()).min(ceiling));
+    }
+    let low = azos_sched::update_user_mmap_low(0) as usize;
+    if low != 0 {
+        give_back(start.max(low), end.min(ceiling));
+    }
+    join_returned();
+}
+
+fn give_back(start: usize, end: usize) {
+    const LIMIT: usize = (azos_limits::MM_VA_QUARANTINE_MIB as usize) << 20;
+    let mut at = start;
+    while at < end {
+        let Some(next) = returned(|r| r.give_back(at, end, LIMIT)) else { return };
+        at = next;
+        while returned(|r| r.trim(LIMIT)) == Some(true) {}
+    }
+}
+
+/// A ready range next to addresses never handed out is one of them again: the
+/// break of a native task comes down over it, the cursor of the area up. So a
+/// mapping longer than any one range given back finds the room of all of them.
+fn join_returned() {
+    if mmap_at_break() {
+        if let Some(start) = returned(|r| r.join_below(break_page())).flatten() {
+            azos_sched::update_user_brk(start as u64);
+        }
+    }
+    let low = azos_sched::update_user_mmap_low(0) as usize;
+    if low != 0 {
+        if let Some(end) = returned(|r| r.join_above(low)).flatten() {
+            azos_sched::update_user_mmap_low(end as u64);
+        }
+    }
+}
+
+/// Was the page at `va` given back? Nothing maps it but a new mapping. The lists hold nothing of the high area.
+fn mmap_given_back(va: usize) -> bool {
+    va < HIGH_FLOOR && returned(|r| r.holds(va, va + azos_arch::PAGE_SIZE)).unwrap_or(false)
 }
 
 /// Is `va` in the part of a Linux task's mmap area its mmaps handed out
@@ -3685,14 +3749,18 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     // and because the OOM path below returned without unwinding, the pages
     // already mapped stayed lost for the lifetime of the boot.
     if len > pager::MAX_MAP_BYTES { return -1; }
-    // A native task's `EXACT`: a Linux driver server's module
+    let page_size = azos_arch::PAGE_SIZE;
+    let guards = flags & MMAP_MAP_GUARDS != 0;
+    if guards && (flags & MMAP_MAP_EXACT != 0 || len < 3 * page_size) {
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
+    }
+    // A native task's `EXACT`: a module host's module
     // memory, an exact address inside its module window, the break untouched
     // (module_window.rs). A Linux task's is placed in its mmap area below.
     if flags & MMAP_MAP_EXACT != 0 && mmap_at_break() {
         return crate::module_window::map_fixed(user_pt, addr, len, prot, crate::module_window::caller_may_place());
     }
 
-    let page_size = azos_arch::PAGE_SIZE;
     let num_pages = len.saturating_add(page_size - 1) / page_size;
 
     let span = match num_pages.checked_mul(page_size) {
@@ -3704,6 +3772,10 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
         Err(e) => return e,
     };
     let end_va = aligned_base + span;
+    // The pages that hold something: all of them, or all but the two guards.
+    let edge = if guards { page_size } else { 0 };
+    let (body, body_end) = (aligned_base + edge, end_va - edge);
+    let num_pages = (body_end - body) / page_size;
 
     // Charge the whole request before taking one frame.
     //
@@ -3727,12 +3799,12 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     // Reserve; the fault path commits each page from
     // the region's pager with exactly these permissions (never executable).
     if !mmap_precommit(flags)
-        && pager::reserve(space, aligned_base, end_va, writable).is_ok()
+        && pager::reserve(space, body, body_end, writable).is_ok()
     {
         mmap_placed(aligned_base, end_va);
         return aligned_base as i64;
     }
-    if !commit_now(user_pt, aligned_base, num_pages, writable) {
+    if !commit_now(user_pt, body, num_pages, writable) {
         // The whole request was charged up front and none of it survives.
         azos_sched::mm_discharge(num_pages as u32);
         return -1;
@@ -3805,7 +3877,8 @@ fn mmap_unwind(user_pt: usize, base: usize, end: usize) {
 /// * Read or read-write: present pages and demand reservations change
 ///   permission; a page with nothing behind it below the break, or in the
 ///   part of a Linux task's mmap area its mmaps handed out (a `PROT_NONE`
-///   mapping's, or an unmapped one), is mapped zeroed and charged.
+///   mapping's), is mapped zeroed and charged; one a `munmap` gave back is not
+///   the task's any more.
 ///   Copy-on-write pages keep their sharing (`vmm::protect_user_range`).
 ///
 /// `Invalid` for a misaligned or empty range or unknown bits, `NoMemory` for a
@@ -3874,7 +3947,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
             // A reserved page is not missing (it is charged and
             // committed on first touch); its region takes the new `prot`.
             azos_mm::vmm::UserPage::Missing if !none && !pager::contains(space, va) => {
-                if va >= brk && !mmap_handed_out(va) { return Status::NoMemory.to_syscall_ret(); }
+                if (va >= brk && !mmap_handed_out(va)) || mmap_given_back(va) { return Status::NoMemory.to_syscall_ret(); }
                 missing += 1;
             }
             _ => {}

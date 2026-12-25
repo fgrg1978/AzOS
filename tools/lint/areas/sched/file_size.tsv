@@ -2,5 +2,5 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # path<TAB>code lines above the limit (tools/lint/file_size_lint.py --update rewrites the shards of the areas that own the files)
 tests/host/sched-policy-tests/src/lib.rs	2102
-tests/host/sync-tests/src/lib.rs	2011
+tests/host/sync-tests/src/lib.rs	2010
 tools/gate/rows/sched.sh	2127

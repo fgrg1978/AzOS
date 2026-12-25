@@ -147,9 +147,6 @@ SUBSYS = [
      "crates/core/syscall/src/linux.rs crates/core/syscall/src/linux_native.rs crates/core/syscall/src/foreign.rs "
      "crates/core/syscall/src/foreign_fork.rs crates/core/sched/src/foreign.rs crates/core/sched/src/signal_state.rs "
      "kernel/src/trap/foreign.rs userspace/tests/lxhello/** userspace/tests/lxthreads/**"),
-    ("lx", r"\blx\b|lx:|lx_|lxsrv|linux.?driver|linux module",
-     "crates/drivers/lx/** crates/core/relobj/** userspace/services/lxsrv/** userspace/tests/lxbench/** "
-     "userspace/tests/lxmod/**"),
     ("trace", r"trace|flight recorder", "crates/core/trace/** crates/core/rings/** kernel/src/lat_trace.rs"),
     ("energy", r"energy|power|thermal", "crates/core/energy/** crates/drivers/power/** crates/drivers/thermal/**"),
     ("ml", r"\bml\b|ml |ml-|gguf|mlsrv|infsrv", "userspace/lib/ml/** userspace/services/infsrv/**"),
@@ -1537,11 +1534,6 @@ def required_deps(r):
              "crates/core/abi/**", "crates/core/syscall/**", "crates/core/caps/src/seccomp.rs",
              "kernel/src/boot/seams.rs", "arch/api/**", "mk/images.mk", "mk/userspace.mk"],
             "entropy", "native startup and endpoint authority")
-        if r["args"][-1] in ("C", "G", "H"):
-            add(["userspace/tests/relibc/**", "userspace/lib/relibc-azos/**", "third_party/relibc",
-                 "config/axes/Kconfig.libc", "crates/core/pkg/**", "kernel/src/boot/pkg*.rs"], "relibc", "signed C probe")
-    if r["key"] == "relibc: random counts flags and errno":
-        add(["userspace/lib/relibc-azos/overlay/src/platform/azos/random.rs"], "relibc", "compiled into the host suite")
     if r["fn"] == "process_random_bench_row":
         add(["crates/core/crypto/**", "tests/host/crypto-tests/**"], "bench", "the timed draw paths")
     if r["fn"] in ("host_canary_row", "host_feature_row", "host_group_row", "opt_s_canary_row",
@@ -2015,7 +2007,7 @@ def self_test():
     expect("robot closure %r" % robot_features(toy), robot_features(toy) == ["a", "b", "use-robot"])
     row = dict(key="r", fn="f", args=[], body='kbuild "qemu,d"', prior=None, flags=[], boots="qemu-system-riscv64")
     lxt = {"personality-linux": [], "w": ["personality-linux"], "t": ["azos_topology/linux-abi-test"], "u": ["t"],
-           "personality-foreign": ["azos_sched/personality-foreign"], "relibc-hello-test": ["azos_topology/relibc-hello-test"], "d": []}
+           "personality-foreign": ["azos_sched/personality-foreign"], "other-hello-test": ["azos_topology/other-hello-test"], "d": []}
     expect("linux closure", linux_features(lxt) == ["personality-linux", "t", "u", "w"])
     expect("canary: the foreign family is not Linux", "personality-foreign" not in linux_features(lxt))
     man = {"r": ("n2", "crates/domains/robot/**")}

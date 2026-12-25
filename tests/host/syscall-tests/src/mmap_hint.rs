@@ -12,9 +12,8 @@
 //   `munmap` to the aligned 64 KiB. The slabs make one contiguous run in one
 //   region record. Canary `mmap-brk-apart-canary` (placed at the break, as
 //   before): every slab lands past the last trim, nine records then eager
-//   commits. `mmap-hint-canary` does NOT turn it red, and that is a finding,
-//   not a gap: the head trim gives the cursor back, so the top-down placement
-//   lands exactly where zig's hint points.
+//   commits. `mmap-hint-canary` turns it red where there is a quarantine: the
+//   trimmed head waits, and only the hint names it.
 // * A free hint is honoured, a taken one falls back. Canary
 //   `mmap-hint-canary` (the hint is not read).
 // * `MAP_FIXED_NOREPLACE`: the exact address or `Exists`, never over a

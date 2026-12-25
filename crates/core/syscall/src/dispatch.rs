@@ -868,36 +868,15 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     let privileged = azos_sched::current_user_pt() == 0;
     ipc_trace!("[IPC] REPLY srv={} handle={:#x} w0={:#x}", replier_tid, handle, words[0]);
     label_answer(handle, replier_tid);
-    match azos_ipc::fastcall::reply(handle, replier_tid, privileged, words) {
-        // `_slot_idx`: only the ipc-trace build reads it, and the
-        // warning gate compiles without that feature.
-        azos_ipc::FastIpcReply::Woke { caller_tid, slot_idx: _slot_idx } => {
-            // **WHY the wake is addressed by TID.** A
-            // sweep-keyed wake would match on
-            // `WaitReason::FastIpcClient(handle)`, which only exists
-            // once the client is already `Blocked`. `SYS_IPC_CALL`
-            // claims its slot, wakes the server and only *then* blocks,
-            // so on SMP this reply can land in the gap — `try_wake_task`
-            // sees a task that is not `Blocked` yet, returns early, and
-            // the client sleeps forever holding its slot. The TID-keyed
-            // variant stamps the wake in that case, which
-            // `block_current` consumes before committing to `Blocked`.
-            //
-            // The handle passed through is the server's own `a0`,
-            // verbatim — client and server handles of one exchange
-            // are the same value (the generation only advances on
-            // free), so this matches exactly the WaitReason the
-            // client blocked on.
-            azos_ipc::endpoint::label::leave(replier_tid);
-            azos_sched::wait::wake_fast_ipc_client_tid(
-                caller_tid, handle);
-            // The answer ends the call: the server gives back the caller's
-            // priority — AFTER the wake. Returned before it,
-            // a preemption in between leaves the reply deposited, the client
-            // asleep and the server back at its own priority behind whatever
-            // sits between them.
+    // The wake is addressed by TID, with the server's own `a0`: client and server handles of one exchange are the same value.
+    let replied = azos_ipc::fastcall::reply_waking(handle, replier_tid, privileged, words, |_| {
+        azos_ipc::endpoint::label::leave(replier_tid);
+    });
+    match replied {
+        // Only the ipc-trace build reads the two, and the warning gate compiles without that feature.
+        azos_ipc::FastIpcReply::Woke { caller_tid: _caller_tid, slot_idx: _slot_idx } => {
             ipc_trace!("[IPC] REPLY srv={} slot={} woke client tid={}",
-                replier_tid, _slot_idx, caller_tid);
+                replier_tid, _slot_idx, _caller_tid);
             0
         }
         // Distinct code on purpose: `Stale` is reachable **only** by
@@ -946,7 +925,9 @@ fn fast_ipc_reply_accept(handle: u64, words: [u64; 4], out: &mut SyscallOut) -> 
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
             // Out of the answered request, whatever the next accept finds.
             azos_ipc::endpoint::label::leave(server_tid);
-            fast_ipc_accept_into_waking(out, server_idx, server_tid, Some(next), Some((caller_tid, handle)))
+            // With a next call the reply woke its caller already (`fastcall::reply_then_accept`).
+            let owed = next.is_none().then_some((caller_tid, handle));
+            fast_ipc_accept_into_waking(out, server_idx, server_tid, Some(next), owed)
         }
         azos_ipc::FastIpcReply::Stale => azos_abi::error::Status::Over.to_syscall_ret(),
         azos_ipc::FastIpcReply::Refused => azos_abi::error::Status::NotOwner.to_syscall_ret(),
@@ -1038,7 +1019,7 @@ static SYSCALL_TABLE: [Handler; SYSCALL_TABLE_LEN] = syscall_table!(
         // never *what* was asked — which is not an RPC transport, and is why
         // the whole path had never carried a real request.
         //
-        // The alternative considered was a user pointer plus `copy_to_user`.
+        // The alternative considered was a user pointer plus a user copy.
         // It needs no trap-handler change, but it charges this path a
         // per-page VALID+USER+WRITE walk and a 40-byte copy on every accept,
         // permanently — on the one path whose entire reason to exist is

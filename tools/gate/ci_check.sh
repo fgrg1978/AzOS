@@ -19,6 +19,8 @@
 #                                             # per subsystem per ISA (FAST_ROWS)
 #        CI_FAST=1 CI_TIER=rows CI_ROWS=... ./tools/gate/ci_check.sh  # boot these again after a repair (ci/fast.sh)
 #        CI_JOBS=1 ./tools/gate/ci_check.sh        # rows one at a time (default 4 jobs)
+#        ACCEL=kvm GATE_JOBS=32 GATE_QEMU_MAX=32 ./tools/gate/ci_check.sh  # a bigger Linux host (ci/machine.sh)
+#        GATE_BUILD_JOBS=8 GATE_JOBS=32 GATE_QEMU_MAX=32 CI_TIER=rows CI_ROWS_FILE=... ./tools/gate/ci_check.sh  # 8 rows build at once
 #        CI_SKIP_QEMU=1 ./tools/gate/ci_check.sh   # explicit opt-out, see below
 #        CI_SKIP_FUZZ=1 ./tools/gate/ci_check.sh   # skips the cargo-fuzz rows (end of file)
 #        CI_INJECT_FAIL=<row> ./tools/gate/ci_check.sh  # canary: that row must FAIL
@@ -86,6 +88,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/arch-x86_64.d/acpi_service.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/intr_remap.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/machine_check.sh" || exit 2
+. "$CI_GATE_SRC/rows/arch-x86_64.d/meltdown.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.d/power_button.sh" || exit 2
 . "$CI_GATE_SRC/rows/arch-x86_64.sh" || exit 2
 . "$CI_GATE_SRC/rows/bench.sh" || exit 2
@@ -110,10 +113,10 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/hmi-audio.sh" || exit 2
 . "$CI_GATE_SRC/rows/hmi.sh" || exit 2
 . "$CI_GATE_SRC/rows/hv.sh" || exit 2
+. "$CI_GATE_SRC/rows/ipc.d/ntest_cut.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.sh" || exit 2
 . "$CI_GATE_SRC/rows/irq.sh" || exit 2
 . "$CI_GATE_SRC/rows/licensing.sh" || exit 2
-. "$CI_GATE_SRC/rows/lx-drivers.sh" || exit 2
 . "$CI_GATE_SRC/rows/lx-personality.sh" || exit 2
 . "$CI_GATE_SRC/rows/mm.sh" || exit 2
 . "$CI_GATE_SRC/rows/net-drivers.sh" || exit 2
@@ -133,7 +136,6 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-net.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb.sh" || exit 2
-. "$CI_GATE_SRC/rows/userspace-libc.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace-shell.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/file_map_canary.sh" || exit 2
 . "$CI_GATE_SRC/rows/userspace.d/power_off_x86.sh" || exit 2
@@ -146,8 +148,8 @@ rustc_cache_setup
 # (tools/gate/qemu_a64.py: HVF where the host has it, TCG where the row needs it).
 # One probe here; the helper and the rows below read the answer. ACCEL=tcg|hvf overrides.
 QEMU_A64="$CI_CHECK_DIR/gate/qemu_a64.py"
-# The x86_64 rows start QEMU through $QEMU_X86 the same way (tools/gate/qemu_x86.py:
-# KVM where the host has it, TCG where the row needs it).
+# The x86_64 rows start QEMU through $QEMU_X86 the same way (tools/gate/qemu_x86.py: KVM with ACCEL=kvm, but TCG
+# where the row needs it).
 QEMU_X86="$CI_CHECK_DIR/gate/qemu_x86.py"
 # The riscv64 rows start QEMU through $QEMU_RV (tools/gate/qemu_rv.py): a Zkr hart, so the image
 # slides and the pool has a CPU source as on the other ISAs; `--no-zkr` names the rows that want the
@@ -158,9 +160,10 @@ AZOS_HVF_OK=0
 AZOS_KVM_OK=0
 if [ -z "${RR_DIR:-}" ]; then
     AZOS_HVF_OK="$(sh "$CI_CHECK_DIR/dev/qemu_hvf.sh" && echo 1 || echo 0)"
-    AZOS_KVM_OK="$(python3 "$QEMU_X86" --probe)"
+    AZOS_KVM_OK="$(AZOS_KVM_OK= python3 "$QEMU_X86" --probe)"
 fi
 export QEMU QEMU_RV QEMU_A64 AZOS_HVF_OK QEMU_X86 AZOS_KVM_OK
+. "$CI_GATE_SRC/ci/machine.sh"   # ACCEL and GATE_QEMU_MAX: CI_MACHINE, the words every verdict carries
 . "$REPO_ROOT/tools/lib/companion_dir.sh"
 # The recovery console's prompt is `<preset>> ` (azos_limits::PRESET_PROMPT), and
 # the cell a row boots decides the preset: any preset's prompt matches.
@@ -254,12 +257,14 @@ refuse_icloud_duplicates
 # the filesystem of the tree (target/ grows, per-job kernels are clones, disks
 # are copied per job and removed as each job is reaped); refuse to start below.
 GATE_DISK_MIN_GB="${GATE_DISK_MIN_GB:-20}"
-gate_disk_free_gb() { df -k "$REPO_ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
-if [ "$(gate_disk_free_gb)" -lt "$GATE_DISK_MIN_GB" ]; then
+gate_disk_free_gb() { df -kP "$REPO_ROOT" | awk 'NR == 2 {printf "%d", $4 / 1048576}'; }
+if [ "$(gate_disk_free_gb)" -lt $((GATE_DISK_MIN_GB * GATE_BUILD_JOBS)) ]; then
     echo "ci_check: refusing to run, $(gate_disk_free_gb) GiB free on the tree's filesystem,"
-    echo "  below GATE_DISK_MIN_GB=${GATE_DISK_MIN_GB}. Prune (python3 tools/build/prune_build.py) and retry."
+    echo "  below GATE_DISK_MIN_GB=${GATE_DISK_MIN_GB} for each of $GATE_BUILD_JOBS output directories. Prune (python3 tools/build/prune_build.py) and retry."
     exit 2
 fi
+# More than one build at once: this process becomes the one that starts a gate per lane and joins their verdicts.
+[ "$GATE_BUILD_JOBS" -eq 1 ] || exec python3 "$CI_CHECK_DIR/gate/gate_lanes.py" run
 
 PASS=0
 FAIL=0
@@ -503,10 +508,9 @@ kconf_val() { # kconf_val <resolved .config> <symbol without CONFIG_>
 # rule landed (to re-run in the arm phase): the energy and thermal rows
 # (ENERGY, THERMAL and CPU_IDLE_POWERDOWN now set), the mmc rows (DRV_PCI
 # now set, and with it IOMMU_RISCV), the lat masked-window, irq-off, FAT and
-# virtio-blk canaries (LAT_TRACE, KTRACE_CLASS_LAT, LAT_FAT_SMOKE), the
-# sched-rt-util canaries (SCHED_RT_UTIL_SMOKE) and the lx tamper and W^X
-# canaries (LX_SERVER_SKELETON). The robot hooks build from the robot cell,
-# where nothing moved.
+# virtio-blk canaries (LAT_TRACE, KTRACE_CLASS_LAT, LAT_FAT_SMOKE) and the
+# sched-rt-util canaries (SCHED_RT_UTIL_SMOKE). The robot hooks build from the
+# robot cell, where nothing moved.
 kbuild() { # kbuild <comma-separated-features> [extra cargo args...]
     local feats="$1"; shift
     # Deferred here, before the cell routing: the routed build runs under another
@@ -1220,7 +1224,7 @@ BLK_STALL_IOPS=40
 # throttled disk in the background (the caller waits for `$!`).
 blk_stall_qemu() {
     local isa="$1" kimg="$2" disk="$3" log="$4"
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = riscv64 ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
@@ -1414,7 +1418,7 @@ fi
 # jobs before it finish their boots. For a group whose boots reuse build/
 # images it edits in between.
 #
-# QEMU stays at CI_QEMU_MAX (4) host-wide: a job starts only while
+# QEMU stays at GATE_QEMU_MAX (tools/gate/ci/machine.sh) host-wide: a job starts only while
 #   (this gate's running jobs) + (QEMUs on the host that are not this gate's)
 # is below it. Other fronts' QEMUs are counted with `qemu_count`; this gate's own
 # are the ones in its process group.
@@ -1463,7 +1467,6 @@ fi
 # GATE_JOBS is the QEMU job count; CI_JOBS, its older name, still works.
 CI_JOBS="${GATE_JOBS:-${CI_JOBS:-4}}"
 case "$CI_JOBS" in ''|*[!0-9]*|0) echo "ci_check: CI_JOBS must be a positive integer"; exit 2 ;; esac
-CI_QEMU_MAX="${GATE_QEMU_MAX:-${CI_QEMU_MAX:-4}}"
 # CI_INJECT_FAIL=<key>: the rows of that `par` key wait for a marker no kernel
 # prints (see `ci_marker`): the canary that a failing parallel row is reported.
 CI_INJECT_FAIL="${CI_INJECT_FAIL:-}"
@@ -1902,7 +1905,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
             # This shell's own row: it too starts only when the host has a
             # slot for each QEMU it starts at once (`-n`; no job of this gate
             # is running now, so every QEMU counted is foreign).
-            while [ $(( $(par_qemu_count) + need )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+            qemu_wait "$need"
         fi
         local saved_key="$PAR_KEY" v0=$((PASS + FAIL)) s0=$SKIP; PAR_KEY="$key"
         par_run_row "$@"
@@ -1922,7 +1925,7 @@ par() { # par [-a] [-h] [-n <qemus>] [-s|-w] <key> <command> [args...]
         if [ "$running" -lt "$CI_JOBS" ]; then
             [ "$host" = 1 ] && break
             mine="$(par_qemu_count mine)"; others=$(( $(par_qemu_count) - mine ))
-            [ $((running + others + need - 1)) -lt "$CI_QEMU_MAX" ] && break
+            [ $((running + others + need - 1)) -lt "$GATE_QEMU_MAX" ] && break
         fi
         sleep 0.5
     done
@@ -2050,8 +2053,6 @@ rt7: panic contain (rv)
 rt7: panic contain (arm)
 energy: riscv64 model/refuse/util
 energy: aarch64 model/refuse/util
-lx: module loads and runs
-aarch64 lx: module loads and runs
 linux: static ELF under the personality (rv)
 linux: static ELF under the personality (arm)
 '
@@ -2107,7 +2108,7 @@ ci_marker() { # ci_marker <marker>
 # Stated plainly: the POSITIVE case has no test. Provoking a real
 # out-of-memory at a COW break needs the arena genuinely empty at the instant
 # a forked task writes a shared page, and nothing in this gate can arrange that
-# reliably — the same reason the host test for `user_range_prepare_write` took
+# reliably — the same reason the host test for `prepare_write` took
 # three attempts. What is proven is that the message does not fire when it
 # should not.
 # `[CONSOLE] dropped`: kernel lines that did not fit the buffer they
@@ -2178,14 +2179,6 @@ iommu_net_verdict() { # iommu_net_verdict <log> <flavour> <PASS|CANARY> <trap ER
     if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
     bad; echo "      $why — log kept: $log"
 }
-# A row that needs relibc, on a host without its checkout or zig, is a recorded skip whichever row it
-# is. 0 when it was skipped.
-relibc_missing() { # relibc_missing <label>
-    local why
-    why="$(make -s relibc-check 2>&1)" && return 1
-    skip_row "$1..."
-    printf "  %-26s%s\n" "$1..." "SKIP ($(printf '%s\n' "$why" | sed -n 1p))"
-}
 # A QEMU whose amd-iommu lists no `dma-remap` property cannot remap DMA: the row that asks for it is a
 # recorded skip (0). A QEMU that lists no amd-iommu at all is no skip: the row runs, and fails.
 amd_vi_missing() { # amd_vi_missing <label> <the row's QEMU IOMMU device, or "">
@@ -2195,6 +2188,12 @@ amd_vi_missing() { # amd_vi_missing <label> <the row's QEMU IOMMU device, or "">
     case "$props" in *dma-remap=*) return 1 ;; *"amd-iommu options"*) ;; *) return 1 ;; esac
     skip_row "$1..."
     printf "  %-26s%s\n" "$1..." "SKIP (this QEMU's amd-iommu has no dma-remap property)"
+}
+# PCID and INVPCID exist under KVM only: a row that needs them is a recorded skip (0) on any other host.
+kvm_missing() { # kvm_missing <label>
+    [ "$AZOS_KVM_OK" = 1 ] && return 1
+    skip_row "$1..."
+    printf "  %-26s%s\n" "$1..." "SKIP (needs KVM: QEMU's emulation has no PCID)"
 }
 # A QEMU monitor of this run alone: its socket is in a directory made for it, short enough for a
 # socket path (103 bytes). QEMU gets QEMU_MON_ARGS; after it ended, `rm -rf "${QEMU_MON_DIR:?}"`.
@@ -2663,7 +2662,6 @@ gate_rows_aarch64_kernel_boots_el1_smp_4 "$@"
 gate_rows_aarch64_kernel_boots_gicv2_platform "$@"
 gate_rows_aarch64_kernel_boots_gicv2 "$@"
 gate_rows_aarch64_kernel_boots_gicv2_arch_hal "$@"
-gate_rows_aarch64_kernel_boots_gicv2_lx_drivers "$@"
 
 gate_rows_kaslr_row "$@"
 for kaslr_isa in aarch64 riscv64 x86_64; do
@@ -2874,7 +2872,7 @@ volume_vm() {
     case "$1" in
         riscv64) VOLUME_VM=("$QEMU_RV" -machine virt -bios default -smp 4 -global virtio-mmio.force-legacy=false) ;;
         aarch64) VOLUME_VM=("$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -global virtio-mmio.force-legacy=false) ;;
-        *) VOLUME_VM=("$QEMU_X86" --tcg -M microvm -cpu max -m 256M -smp 2 -device isa-debug-exit,iobase=0xf4,iosize=0x04) ;;
+        *) VOLUME_VM=("$QEMU_X86" -M microvm -cpu max -m 256M -smp 2 -device isa-debug-exit,iobase=0xf4,iosize=0x04) ;;
     esac
     VOLUME_VM+=(-nographic -no-reboot -kernel "$2" -drive "file=$3,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
 }
@@ -3330,7 +3328,7 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=327 ran fails
+    local log="$1" isa="${2:-arm}" want=334 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
     # A seeded pool serves five entropy checks where an unseeded one is refused in one.
@@ -3444,6 +3442,7 @@ gate_rows_sup_row "$@"
 gate_rows_tools_test_rows "$@"
 gate_rows_provision_floor_tools_test "$@"
 gate_rows_shell_row_tools_test "$@"
+gate_rows_dhcp_capture_judge "$@"
 
 gate_rows_hyp_h_1_secondary_pe_text_write_faults_arm "$@"
 
@@ -3458,6 +3457,7 @@ a64_kbuild "qemu" || true
 gate_rows_aarch64_ipctest_row "$@"
 gate_rows_aarch64_lent_revoke_canary "$@"
 gate_rows_aarch64_ntest_row "$@"
+gate_rows_ntest_cut_arm "$@"
 
 gate_rows_aarch64_phase3_qemu_row "$@"
 
@@ -3875,8 +3875,14 @@ gate_rows_drvplace_row "$@"
 #   topokey  the same payload signed with the topology key (test_priv.bin):
 #            refused as a key of another role (`KeyRole`), and no reading.
 #   retext   the module's text changed after relocation (runtime canary
-#            `lx-postreloc-tamper` flips a bit of it): MAP_X hashes it against
-#            the binding record, unmaps it and ends the host, and no reading.
+#            `module-text-tamper` flips a bit of it): MAP_X freezes the text,
+#            hashes it against the binding record, unmaps it and ends the
+#            host, and no reading. Two controls boot the same kernel: with the
+#            compare skipped (`module-text-skip`) the changed text is mapped,
+#            and with the text made executable first (`module-text-commit-first`)
+#            the frozen line is missing.
+#   wx       a kernel that leaves the text writable (`module-wx-canary`): the
+#            read-back refuses it (`W^X VIOLATED`) and no reading passes.
 #   rollback with BOOT_SLOTS, four boots of one disk. The module re-signed at
 #            epoch 2 loads and the machine stops before boot-good: its floor
 #            did not rise, so epoch 1 still loads. Epoch 1 and epoch 2 are then
@@ -4560,17 +4566,17 @@ HOST_SUITES="flight-sim regression-tests ota-tests sched-policy-tests scsi-tests
          nvme-tests x86-platform-tests fb-tests rings-tests seclog-tests bytepipe-tests idl-tests decisions-tests micro-tests hwbus-tests
          logind-tests stdrt-tests lx-compat-tests pkg-tests zenoh-tests mcp-tests inspect-tests actuation-tests latch-proof estop-ingress-tests
          decision-replay-tests audit-tests uefi-tests aml-tests acpid-tests
-         usb-tests usb-hid-tests relibc-azos-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests ntpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests accel-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
+         usb-tests usb-hid-tests rpc-tests tpm-tests soc-tests compmgr-tests compose-tests compositor-tests cfi-tests zenohd-tests tls-tests ptpd-tests ntpd-tests quic-tests mcpd-tests sshd-tests ethercat-tests infsrv-tests accel-tests usb-cdc-tests usb-uvc-tests srv-tests ext4-tests"
 # The same hole, one suite at a time: percpu-tests and four suites
 # from b6d74c00 were never in the list above. Every tracked suite is now either
-# in it or run by a row of its own (lx-loader-tests and azmod-tests, below,
-# need their modules).
+# in it or run by a row of its own (azmod-tests, below, needs its
+# modules).
 # micro-tests read the micro kernel's Kconfig ($AZOS_OUT/build/micro.config).
 logged make -s micro-config || ci_fail_note
 printf "  %-26s" "host suites: all listed..."
 hs_missing=""
 for c in $(cd "$REPO_ROOT" && git ls-files 'tests/host/*/Cargo.toml' | sed -n 's|^tests/host/\([^/]*\)/Cargo.toml$|\1|p'); do
-    case " $(echo $HOST_SUITES) lx-loader-tests azmod-tests " in *" $c "*) ;; *) hs_missing="$hs_missing $c" ;; esac
+    case " $(echo $HOST_SUITES) azmod-tests " in *" $c "*) ;; *) hs_missing="$hs_missing $c" ;; esac
 done
 if [ -z "$hs_missing" ]; then ok; else bad; echo "      not run by the gate:$hs_missing"; fi
 for c in $HOST_SUITES; do
@@ -4647,7 +4653,6 @@ gate_rows_pwm_panic_disable_lock_canary "$@"
 gate_rows_esc_disarm_wheel_channel_canary "$@"
 gate_rows_effect_lease_coast_on_gravity_canary "$@"
 gate_rows_lease_off_row "$@"
-gate_rows_lx_off_row "$@"
 gate_rows_effect_gate_stop_fence_canary "$@"
 gate_rows_estop_races_canaries "$@"
 gate_rows_attitude_navigation_canaries "$@"
@@ -4708,7 +4713,6 @@ gate_rows_mm_teardown_skips_unowned_frames_canary "$@"
 gate_rows_process_random_bench_row "$@"
 gate_rows_libsys_restore_requires_a_rekey "$@"
 gate_rows_linux_strict_unseeded_draw_refused "$@"
-gate_rows_relibc_random_counts_flags_and_errno "$@"
 gate_rows_dtb_rng_seed_wipe_canary_pci_virtio "$@"
 gate_rows_dtb_rng_seed_wipe_canary "$@"
 gate_rows_crypto_jitter_credit_canary "$@"
@@ -4725,7 +4729,7 @@ gate_rows_trap_expected_kernel_fault_model "$@"
 gate_rows_trap_expected_kernel_fault_model_crypto_ota "$@"
 gate_rows_boot_checks_canaries "$@"
 gate_rows_personality_native_arm_a_disabled_one_compiled_out "$@"
-gate_rows_topology_helloc_elf_row_holds_nothing "$@"
+gate_rows_topology_test_image_rows "$@"
 gate_rows_trap_a_refusal_in_the_personality_s_words "$@"
 gate_rows_personality_the_scheduler_stores_the_state_dispatches_on_the_abi "$@"
 gate_rows_linux_identity_calls_one_body_over_memory_only "$@"
@@ -4889,9 +4893,7 @@ gate_rows_hyp_bhb_row "$@"
 gate_rows_hyp_l_4_vlpi_frame_pointers_canary "$@"
 gate_rows_perm_vdso_mprotect_canary_host "$@"
 gate_rows_vdso_only_entry_range_canary_host "$@"
-gate_rows_lx_post_relocation_digest_canary_host "$@"
-gate_rows_lx_unlisted_module_canary_host "$@"
-gate_rows_lx_server_arguments_canary_host "$@"
+gate_rows_module_token_canaries "$@"
 gate_rows_audit_format_unchecked_canary "$@"
 gate_rows_nvme_doorbell_stride_canary "$@"
 gate_rows_tpm_crb_response_size_canary "$@"
@@ -5139,7 +5141,6 @@ gate_rows_domain_cap_child_handle_served_without_the_personality_canary "$@"
 gate_rows_domain_cap_child_handle_foreign_entry "$@"
 gate_rows_domain_cap_child_handle_foreign_entry_canary "$@"
 gate_rows_pipe_owner_label_canary "$@"
-gate_rows_relibc_process_id_canaries "$@"
 gate_rows_domain_wait_notice_by_key_canary "$@"
 gate_rows_schedctl_another_task_s_handle_canary "$@"
 gate_rows_linux_gettid_is_the_pid_canary_linux_abi "$@"
@@ -5376,8 +5377,6 @@ gate_rows_n0_lints "$@"
 
 gate_rows_user_stacks_self_test "$@"
 
-gate_rows_lx_device_table "$@"
-
 gate_rows_perfetto_export "$@"
 
 gate_rows_config_robot_configs_keep_the_structured_log "$@"
@@ -5432,17 +5431,6 @@ gate_rows_topology_neverallow_canary "$@"
 
 gate_rows_pkg_canary_row "$@"
 
-gate_rows_topology_lx_server "$@"
-
-gate_rows_lx_emul "$@"
-if ! ci_wants "lx-loader-tests"; then
-    ci_skip_rows "lx-loader-tests"
-elif logged make lx-modules; then
-    gate_rows_lx_loader_tests "$@"
-    gate_rows_host_canary_row "$@"
-else
-    printf "  %-26s" "lx-loader-tests..."; bad; echo "      make lx-modules failed (LX_CC=${LX_CC:-clang})"
-fi
 # ── Native driver modules (.az, Documentation/design/az-modules.md) ──
 #
 # * `azmod-tests`: the signed INA219.AZ of each ISA (`make az MOD=ina219`)
@@ -5456,8 +5444,8 @@ fi
 #   kit grown past it (kit-grown-fixture), the note's hardening byte. One canary per
 #   lifecycle and admission rule and one for the kernel's signature check,
 #   each failing its test alone.
-# * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module hosts
-#   (LXSRV.ELF, INADRV.ELF) list the module calls; without it LXSRV.ELF alone
+# * `seccomp-tests (az-modules)`: with Kconfig AZ_MODULES only the module host
+#   (INADRV.ELF) lists the module calls; without it no program does
 #   (the suite's default run).
 if ! ci_wants "azmod-tests"; then
     ci_skip_rows "azmod-tests"
@@ -5471,16 +5459,12 @@ gate_rows_seccomp_tests_az_modules "$@"
 gate_rows_az_native_window_is_its_own_kconfig_name "$@"
 gate_rows_c_runtime_notice_row "$@"
 gate_rows_sysimage_component_manager_static "$@"
-gate_rows_lx_lint_row "$@"
-gate_rows_driver_env_row "$@"
 gate_rows_kernel_lto "$@"
 gate_rows_abi_snapshot_row "$@"
 gate_rows_handle_cast "$@"
 gate_rows_abi_stride "$@"
 gate_rows_abi_numbers "$@"
 gate_rows_vendor_tree_pin "$@"
-gate_rows_relibc_build_row "$@"
-gate_rows_lx_kbuild_row "$@"
 gate_rows_topology_drvplace_buzzer "$@"
 gate_rows_gate_pgroup_row "$@"
 
@@ -5521,17 +5505,18 @@ else
     # at something else. This row reads each shell-volume image's request and its
     # deepest static call chain (tools/lint/stack_chain.py, plus 25% for what a static
     # chain does not see) and fails when the chain does not fit. The images that
-    # carry no symbols (the relibc programs) are reported, not checked. The
+    # carry no symbols are reported, not checked. The
     # volume's TOOLBOX.ELF and COREUTIL.ELF are stripped (their file limit), so the row reads the
     # cargo output it was stripped from. The canary checks named verdicts at 16 KiB and 1 KiB.
     user_stack_images() { # user_stack_images <rv|arm|x86>: the images, built; prints their paths
-        local dir n names="mlsrv toolbox coreutil logd tracectl vmmd sshd mcpd sh termd namesd compmgr power decisd rpcsrv zenohd ptpd audiod hid_drv ext4d compsrv why rpcquic pkgd sdktest vsbench" t=""
+        local dir ports n names="mlsrv toolbox coreutil logd tracectl vmmd sshd mcpd sh termd namesd compmgr power decisd rpcsrv zenohd ptpd audiod hid_drv ext4d compsrv why rpcquic pkgd sdktest vsbench" t=""
         case "$1" in
-            rv)  dir="$AZOS_OUT/build" ;;
-            arm) dir="$AZOS_OUT/build/aarch64" ;;
-            x86) dir="$AZOS_OUT/build/x86_64" ;;
+            rv)  dir="$AZOS_OUT/build" ports=riscv64 ;;
+            arm) dir="$AZOS_OUT/build/aarch64" ports=aarch64 ;;
+            x86) dir="$AZOS_OUT/build/x86_64" ports=x86_64 ;;
         esac
         for n in $names; do t="$t $dir/$n.elf"; done
+        for n in cat true false pwd basename dirname uutils; do t="$t $AZOS_OUT/build/ports/$ports/$n.elf"; done
         logged make -s $t || return 1
         printf '%s\n' $t
     }
@@ -6259,6 +6244,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     make_disk $AZOS_OUT/build/disk-abitest.img
     gate_rows_userspace_abi_conformance "$@"
     gate_rows_ntest_rv "$@"
+    gate_rows_ntest_cut_rv "$@"
 
     # The vDSO write is masked. `vdso_update` claims the page
     # by making `seq` odd; every ring-3 clock read retries while it is odd.
@@ -6888,6 +6874,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_group_mm_lock_pi_canary_rv "$@"
     gate_rows_ktest_wake_ipi_row "$@"
     gate_rows_ktest_hardened_rv "$@"
+    gate_rows_ktest_ring_poller "$@"
     for isa in rv arm; do
         gate_rows_ktest_cross_hart_wake_icount_isa "$@"
     done
@@ -6931,6 +6918,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_runtime_canaries_rv "$@"
     gate_rows_ktest_sum_switch_canary_rv "$@"
     gate_rows_ktest_rvv_rv "$@"
+    gate_rows_ktest_hv_exit_rv "$@"
     gate_rows_ktest_svade_svadu_rv "$@"
     # `canary=lockdep-abba` takes the test's two
     # SpinLocks in both orders (`lockdep_lock_order_consistent`);
@@ -7155,11 +7143,11 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # `canary=ipc-budget-canary` (a server's budget per call is not enforced:
     # ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget).
     KTEST_IPC_CANARIES="canary=ipc-no-peer-died,ipc-no-senders-wipe,port-no-vanish,ipc-reply-twice,ipc-desc-as-regs,ipc-v1-takes-v2,ipc-force-slow,ipc-typed-fast-skip-canary,port-calls-none,ipc-chain-canary,ipc-late-canary,ipc-budget-canary,ipc-hosted-chain-canary,ipc-reg-reply-canary,ipc-cancel-notice-canary"
-    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_typed_call_takes_the_fast_path ipc_fastpath_switches_directly_beside_a_reservation ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server a_power_read_of_a_hung_host_is_bounded"
+    KTEST_IPC_CANARIED="ipc_chain_holds_a_nested_call_to_the_ceiling ipc_server_death_completes_call_peer_died ipc_no_senders_once_after_staggered_exits port_source_gone_wakes_the_waiter port_serves_a_call_and_an_irq_on_one_wait port_serves_calls_and_a_doorbell_on_one_wait ipc_reply_warrant_moves_to_worker_and_is_send_once ipc_v2_call_carries_caps_words_and_badge ipc_v2_call_refused_by_v1_accept ipc_v2_refused_call_caps_revoked_on_caller_exit ipc_fastpath_taken_when_parked ipc_typed_call_takes_the_fast_path ipc_fastpath_switches_directly_beside_a_reservation ipc_fastpath_call_edge_is_in_the_graph waitgraph_ipc_call_boosts_server ipc_chain_server_death_ends_the_warrant ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_register_reply_of_a_deadline_call_is_refused ipc_chain_cancel_notice_reaches_the_server a_power_read_of_a_hung_host_is_bounded ipc_chain_withdrawn_ceiling_binds"
     KTEST_IPC_RESUME_CANARIES="canary=ipc-resume-off,ipc-resume-stale"
     KTEST_IPC_RESUME_CANARIED="ipc_fastpath_resumes_at_the_point ipc_fastpath_resume_point_kill ipc_fastpath_resume_point_drain ipc_fastpath_resume_point_ordinary_call"
     gate_rows_ktest_ipc_canary_rv "$@"
-    KTEST_IPC_TIMING_CANARIED="ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_holds_a_nested_call_to_the_ceiling ipc_chain_stop_lands_under_an_expired_ceiling"
+    KTEST_IPC_TIMING_CANARIED="ipc_late_answer_says_so ipc_call_budget_stops_the_donation_and_keeps_the_roots_budget ipc_chain_demonstrator ipc_chain_holds_a_nested_call_to_the_ceiling ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_withdrawn_ceiling_binds ipc_nested_register_calls_wait_only_until_the_inherited_deadline"
     gate_rows_ktest_ipc_timing_icount_rv "$@"
     gate_rows_ktest_resume_row "$@"
     gate_rows_ktest_ipc_direct_canary_rv "$@"
@@ -7296,10 +7284,10 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
         local img="$1" log="$2" secs="$3" stop="$4" i=0; shift 4
         X86_QRC=refused
         x86_kernel_check "$img" || return 1
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         : >"$log"   # exists before the first poll reads it
         stall_setup x86 "$(basename "$log" .log)"
-        "$QEMU_X86" --tcg -M "${X86_MACHINE:-microvm}" -cpu "${X86_CPU:-max}" -m 256M -nographic -no-reboot \
+        "$QEMU_X86" -M "${X86_MACHINE:-microvm}" -cpu "${X86_CPU:-max}" -m 256M -nographic -no-reboot \
             -device isa-debug-exit,iobase=0xf4,iosize=0x04 "$@" ${STALL_ARGS[@]+"${STALL_ARGS[@]}"} -kernel "$img" </dev/null >"$log" 2>&1 &
         local pid=$!
         stall_watch x86 "$img" "$log" "$pid"
@@ -7326,6 +7314,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_64_boots_to_the_shell "$@"
     gate_rows_x86_user_guard_require "$@"
     gate_rows_x86_intr_remap_require "$@"
+    gate_rows_x86_meltdown "$@"
     MCE_SMOKE="[MCE] smoke: CR4.MCE=1 on cpu 0, motor_stop=false before, raising #MC"
     gate_rows_x86_64_machine_check_stops_records_halts "$@"
     gate_rows_x86_64_machine_check_stop_canary "$@"
@@ -7375,7 +7364,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_nicq_ptp_row_x86_64 "$@"
     # No IA32_ARCH_CAPABILITIES under TCG, so no eIBRS and Meltdown is not
     # ruled out: the thunk keeps its retpoline body and SPEC_CTRL stays 0.
-    X86_PC_RETPOLINE="spectre_v2=retpoline|meltdown=vulnerable|bhi=retpoline"
+    X86_PC_RETPOLINE="spectre_v2=retpoline|meltdown=isolate|bhi=retpoline"
     X86_PC_NOT_EIBRS="spectre_v2=eibrs|spectre_v2=autoibrs"
     X86_PC_NO_LOOP="[MITIGATE] indirect branches: retpoline (thunk built), verw on exit false, bhb loop on syscall entry 0x0, SPEC_CTRL 0x0, AIBRS false"
     X86_PC_TCG_DROP="qemu-system-x86_64: warning: TCG doesn't support requested feature: CPUID"
@@ -7509,6 +7498,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_vdso_only_row "$@"
     gate_rows_ktest_hardened_x86 "$@"
     gate_rows_x86_ktest_stop_order "$@"
+    gate_rows_x86_ktest_ring_poller "$@"
     for vdso_isa in rv arm x86; do
         gate_rows_vdso_only_raw_trap_refused_vdso_isa "$@"
     done
@@ -7581,6 +7571,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_64_abitest_canaries "$@"
     gate_rows_x86_64_lent_revoke_canary "$@"
     gate_rows_x86_ntest_row "$@"
+    gate_rows_ntest_cut_x86 "$@"
     gate_rows_x86_64_abitest_foreign_regs_canary "$@"
     gate_rows_x86_64_abitest_udp_empty_canary "$@"
     gate_rows_x86_sdktest_row "$@"
@@ -7736,7 +7727,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
                 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
         elif [ "$isa" = x86 ]; then
             par_ready
-            "$QEMU_X86" --tcg -M microvm -cpu max -m 256M -smp 2 -nographic -no-reboot \
+            "$QEMU_X86" -M microvm -cpu max -m 256M -smp 2 -nographic -no-reboot \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$k" \
                 -drive file="$img",if=none,format=raw,id=hd0 \
                 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -8224,10 +8215,10 @@ PYEOF
         spid=$!
         case "$isa" in
             rv)  vm=("$QEMU_RV" -machine virt -bios default -smp 4 -global virtio-mmio.force-legacy=false) ;;
-            x86) vm=("$QEMU_X86" --tcg -M microvm -cpu max -m 256M -no-reboot) ;;
+            x86) vm=("$QEMU_X86" -M microvm -cpu max -m 256M -no-reboot) ;;
             *)   vm=("$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -global virtio-mmio.force-legacy=false) ;;
         esac
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         "${vm[@]}" -nographic -kernel "$kern" \
             -drive file="$img",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
@@ -8819,6 +8810,8 @@ PYEOF
     # so a recovery console that should not start has had the time to. The QEMU stdin is a fifo held open on fd 8 (fd 9 is the
     # help row's), as `shell_help_row` does. `expect` FAIL is a canary build:
     # the row passes when the property is missing.
+    # `USH_NONE=1` on a FAIL row: the script runs to its end and not one marker is shown, so the row
+    # speaks for every command it types and not for the first one that breaks.
     # `USH_VKBD=1` (virtio-input, Kconfig DRV_VIRTIO_INPUT): the guest gets a
     # `-device virtio-keyboard-device` and a QEMU monitor on a unix socket
     # (a RELATIVE path: a unix socket path is limited to 103 bytes), and every
@@ -8852,29 +8845,6 @@ PYEOF
     }
     # The rows that boot that volume.
     LX_THREADS_RE='^linux: (pthreads|pthreads tls canary|thread signal canary, leader only|tgkill canary, posted to the process|wait4 canary, signalled child exited|leader clear-tid canary|exec from a thread: dethread canary|writev one transfer canary|fork storm|fork storm canary)'
-    # relibc's C hello (`make relibc-one`: zig, cbindgen, the relibc checkout)
-    # and its volume, made before the rows' kernel, which compiles in
-    # HELLOC.ELF's digest, from a cell that sets RELIBC (the plain QEMU cells do
-    # not). RELIBC_STATE: yes, or why this ISA's rows FAIL.
-    relibc_ready() { # relibc_ready <rv|arm|x86>
-        local isa vol cfg log="$CI_LOG_DIR/relibc-one-$1.log"
-        local -a cell
-        case "$1" in
-            rv) isa=riscv64 vol=disk-relibc.img cfg="$PRIMARY_CONFIG" cell=("RELIBC_KCONFIG_riscv64=$PRIMARY_CONFIG") ;;
-            arm) isa=aarch64 vol=disk-aarch64-relibc.img cfg="$AARCH64_CONFIG" cell=("RELIBC_KCONFIG_aarch64=$AARCH64_CONFIG") ;;
-            x86) isa=x86_64 vol=disk-x86_64-relibc.img cfg="$AZOS_OUT/build/x86_64-$GATE_LX_DEFC_X86.config"
-                 cell=("X86_64_DEFCONFIG=$GATE_CELLS/$GATE_LX_DEFC_X86.config" "X86_64_KCONFIG=$cfg") ;;
-        esac
-        mkdir -p "$CI_LOG_DIR"
-        RELIBC_STATE="make relibc-one ISA=$isa failed; see $log"
-        # The configuration first: relibc-one takes its codegen flags from it before it runs a line.
-        if make -s "${cell[@]}" "$cfg" >"$log" 2>&1 && make -s relibc-one ISA="$isa" "${cell[@]}" >>"$log" 2>&1; then
-            RELIBC_STATE=yes
-            # x86_64's volume is made by its row, after the kernel (see `ushell_row`).
-            [ "$1" = x86 ] || make_disk "$AZOS_OUT/build/$vol"
-        fi
-    }
-    gate_rows_relibc_hello_row "$@"
     # x86 (`ushell_row ... x86 ...`): x86_64 hosts a Linux task only in the
     # ring-3 runtime, so its kernel is built from `USH_X86_DEFCONFIG` (default:
     # the QEMU defconfig plus PERSONALITY_LINUX_RUNTIME) into an image of its own, and
@@ -8942,7 +8912,7 @@ PYEOF
             vkbd+=("${QEMU_MON_ARGS[@]}")
         fi
         par_ready   # the wait below happens in the job, not in the gate
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ -n "$pcfg" ]; then
             local pmk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$pcfg" make -C "$REPO_ROOT" qemu QEMU_VOLUME="$img"
                 QEMU_ACCEL=tcg QEMU_SSH_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
@@ -8958,7 +8928,7 @@ PYEOF
             local xdev=(-device isa-debug-exit,iobase=0xf4,iosize=0x04 -device virtio-blk-device,drive=hd0)
             [ "${USH_X86_MACHINE:-microvm}" = microvm ] || xdev=(-device ich9-ahci,id=ahci -device ide-hd,drive=hd0,bus=ahci.0)
             par_ready
-            "$QEMU_X86" --tcg -M "${USH_X86_MACHINE:-microvm}" -cpu max -m 256M -nographic -no-reboot ${USH_QEMU_EXTRA:-} \
+            "$QEMU_X86" -M "${USH_X86_MACHINE:-microvm}" -cpu max -m 256M -nographic -no-reboot ${USH_QEMU_EXTRA:-} \
                 -drive file="$img",if=none,format=raw,id=hd0 "${xdev[@]}" \
                 ${vkbd[@]+"${vkbd[@]}"} ${STALL_ARGS[@]+"${STALL_ARGS[@]}"} -kernel "$kimg" <"$fifo" >"$log" 2>&1 &
         elif [ "$isa" = rv ]; then
@@ -9065,11 +9035,12 @@ PYEOF
         rm -f "$fifo" "$kimg" "$kimg.elf" "$kimg.features" "$vsock"; [ -n "${USH_IMG:-}" ] || rm -f "$img"
         [ -z "$QEMU_MON_DIR" ] || rm -rf "${QEMU_MON_DIR:?}"
         if [ "$verdict" = monitor ]; then bad; echo "      ${mon_why:-the monitor failed}"; echo "      log kept: $log"; return; fi
-        local missing="" m
+        local missing="" shown="" m
         # A marker starting with `re:` is an extended regular expression.
         for m in "$@"; do
-            if [ "${m#re:}" != "$m" ]; then tr -d '\r' <"$log" | grep -aE -- "${m#re:}" >/dev/null || missing="$missing [${m#re:}]"
-            else grep -aqF -- "$m" "$log" || missing="$missing [$m]"; fi
+            if [ "${m#re:}" != "$m" ]; then tr -d '\r' <"$log" | grep -aE -- "${m#re:}" >/dev/null || { missing="$missing [${m#re:}]"; continue; }
+            else grep -aqF -- "$m" "$log" || { missing="$missing [$m]"; continue; }; fi
+            shown="$shown [$m]"
         done
         local forbidden=""
         if [ -n "${USH_FORBID:-}" ] && grep -aqE -- "$USH_FORBID" "$log"; then
@@ -9097,6 +9068,8 @@ PYEOF
         if [ "$expect" = FAIL ]; then
             if [ -n "${USH_LOGIN:-}" ] && [ "$verdict" != unlocked ]; then
                 bad; echo "      the canary did not show a session before the login (stopped: ${verdict:-script done})"; echo "      log kept: $log"
+            elif [ -n "${USH_NONE:-}" ] && [ -n "$shown$verdict" ]; then
+                bad; echo "      the canary must show no marker and type its whole script; shown:${shown:- none} (stopped: ${verdict:-script done})"; echo "      log kept: $log"
             elif [ -n "$missing" ] || [ -n "$forbidden" ]; then
                 ok; echo "      canary failed as it must:${missing}${forbidden:+ forbidden: $forbidden}"; stall_report; rm -f "$log"
             else
@@ -9149,6 +9122,7 @@ PY
     gate_rows_usb_pkg_row "$@"
     gate_rows_usb_unplug_row "$@"
     gate_rows_usb_uas_row "$@"
+    gate_rows_usb_lease_row "$@"
     gate_rows_release_power_off_keeps_a_written_file_desktop_x86_64 "$@"
     gate_rows_release_sound_played_desktop_x86_64 "$@"
     gate_rows_release_a_name_looked_up_desktop "$@"
@@ -9162,6 +9136,7 @@ PY
         gate_rows_usb_a_package_on_the_stick_reaches_the_installer_ush_isa "$@"
         gate_rows_usb_pulled_stick_retires_its_volume_ush_isa "$@"
         gate_rows_usb_attached_drive_ush_isa "$@"
+        gate_rows_net_lease_over_usb_ush_isa "$@"
         # The input server (Kconfig INPUTD, on in the QEMU defconfigs): `input
         # watch` takes the focus and prints what the virtio keyboard sends, the
         # keys that make console bytes included (`q`, `x`) and the ones that do
@@ -9452,12 +9427,6 @@ cat RTOUT.TXT"
     for ush_isa in rv arm x86; do
         ush_feat=qemu; [ "$ush_isa" = x86 ] && ush_feat=spawn-log
         gate_rows_power_off_the_log_ring_is_drained_ush_isa "$@"
-        # C on the native ABI: relibc's hello (userspace/tests/relibc/hello.c)
-        # prints its argv. The canary runs it with no arguments and must see
-        # that output and none of the row's argv lines: a row whose lines did
-        # not come from the program's argv would pass the row and fail it.
-        if ci_wants "relibc: hello runs ($ush_isa)" "relibc: hello canary ($ush_isa)"; then relibc_ready "$ush_isa"; fi
-        gate_rows_relibc_hello_runs_ush_isa "$@"
     done
 
     # ── sh: lockdown (both ISAs) ───────────────────────────────────────────
@@ -9987,7 +9956,7 @@ cat RTOUT.TXT"
 
     # ── Linux off (three ISAs) ────────────────────────────────────────────
     #
-    # `linux off proof`: Linux, the foreign family and the lx drivers off leave nothing of Linux, read
+    # `linux off proof`: Linux and the foreign family off leave nothing of Linux, read
     # on the native microvm system. `foreign off` and `foreign on`: Linux and the foreign family are
     # two options, each without the other's symbols, read on the gate's own QEMU presets.
     gate_rows_linux_off_proof_row "$@"
@@ -10072,23 +10041,8 @@ gate_rows_hv_guest_judge "$@"
 
 gate_rows_hv_guest_enter_rv "$@"
 
-gate_rows_lx_module_row "$@"
-gate_rows_lx_module_loads_and_runs "$@"
-gate_rows_lx_module_tamper_refused "$@"
-gate_rows_lx_w_x_canary_text_writable "$@"
-gate_rows_lx_default_kernel_no_server "$@"
-gate_rows_lx_post_relocation_tamper_refused "$@"
-gate_rows_aarch64_lx_module_loads_and_runs "$@"
-gate_rows_aarch64_lx_module_tamper_refused "$@"
-gate_rows_aarch64_lx_w_x_canary "$@"
-gate_rows_aarch64_lx_post_relocation_tamper_refused "$@"
-gate_rows_lx_kbuild_xz_dec_ko_runs_rv "$@"
-gate_rows_lx_kbuild_module_tamper_refused_rv "$@"
-gate_rows_lx_kbuild_fixture_canary_rv "$@"
-gate_rows_lx_kbuild_module_tamper_refused_arm "$@"
-gate_rows_lx_kbuild_fixture_canary_arm "$@"
+gate_rows_hwcap_word_row "$@"
 gate_rows_rcfence_row "$@"
-gate_rows_lx_licence_manifest_volume "$@"
 kbuild "qemu"
 a64_kbuild "qemu" || true
 
@@ -10261,9 +10215,9 @@ ci_phase_report
 ci_console_report
 echo ""
 if [ "$SKIP" -gt 0 ]; then
-    echo "[4/4] Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped (CI_TIER=${CI_TIER}${CI_FAST:+, FAST}; each is marked above)"
+    echo "[4/4] Results: ${PASS} passed, ${FAIL} failed, ${SKIP} skipped (CI_TIER=${CI_TIER}${CI_FAST:+, FAST}; each is marked above); $CI_MACHINE"
 else
-    echo "[4/4] Results: ${PASS} passed, ${FAIL} failed"
+    echo "[4/4] Results: ${PASS} passed, ${FAIL} failed; $CI_MACHINE"
 fi
 
 if [ "$FAIL" -gt 0 ]; then

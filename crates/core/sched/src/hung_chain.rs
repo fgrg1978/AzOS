@@ -70,6 +70,11 @@ impl Watch {
         (waited > timeout && state != SETTLED).then_some(Late { waited, again: state == ASKED })
     }
 
+    /// Its task was frozen for the last `step`: the wait has not aged.
+    pub fn stand(&self, step: u64) {
+        self.since.fetch_add(step, Relaxed);
+    }
+
     /// What came of [`Self::late`]: `settled`, or to be asked again in the next pass.
     pub fn answered(&self, settled: bool) {
         self.state.store(if settled { SETTLED } else { ASKED }, Relaxed);

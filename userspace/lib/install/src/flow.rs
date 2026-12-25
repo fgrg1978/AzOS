@@ -3,7 +3,7 @@
 //! The order of an installation. A disk is given its first table last, once what the table names is durable and was read back, so one that was cut short starts nothing and can be installed again.
 
 use azos_crypto::sha256::{Digest, Sha256};
-use azos_devif::block::{BlankDisk, ASKED_ERASED, ASKED_OPEN};
+use azos_devif::block::{BlankDisk, ASKED_ERASED, ASKED_NOT_DONE, ASKED_OPEN};
 use azos_devif::outcome;
 use azos_drv_api::partition::{Guid, SECTOR};
 
@@ -56,6 +56,8 @@ pub enum Stop {
     EmptyOnly,
     /// Nobody typed the code.
     No,
+    /// They did, and the kernel found another disk there, or this one not as it was.
+    Changed,
     /// The question could not be put: the outcome.
     Unasked(u32),
     /// The image on the medium could not be read.
@@ -130,7 +132,11 @@ fn ask<M: Machine>(m: &mut M, name: u64, erase: bool, step: Step) -> Result<(), 
 
 fn heard<M: Machine>(m: &mut M, asked: Result<(), Stop>, want: u32) -> Result<(), Stop> {
     asked?;
-    if m.answer() == want { Ok(()) } else { Err(Stop::No) }
+    match m.answer() {
+        got if got == want => Ok(()),
+        ASKED_NOT_DONE => Err(Stop::Changed),
+        _ => Err(Stop::No),
+    }
 }
 
 fn copy<M: Machine>(m: &mut M, to: u64, sectors: u64, buf: &mut [u8; CHUNK]) -> Result<Digest, Stop> {
@@ -207,6 +213,7 @@ impl core::fmt::Display for Stop {
             Stop::TooSmall => "the disk is too small for the system",
             Stop::EmptyOnly => "it has data, and this system installs on empty disks only: empty it elsewhere",
             Stop::No => "nobody typed the code, so nothing was written",
+            Stop::Changed => "the code was typed, but the disk was left: it is not the one that was shown, something is written on it by now, or it could not be erased. List the disks again",
             Stop::Unasked(outcome::BUSY) => "another question is on the screen, the last one was refused a moment ago, or this system uses the disk: try again in a minute",
             Stop::Unasked(outcome::NOT_READY) => "this machine has no trusted screen, or no randomness for a code",
             Stop::Unasked(outcome::NO_RESOURCE | outcome::REFUSED) => "the disk is not what it was: list the disks again",

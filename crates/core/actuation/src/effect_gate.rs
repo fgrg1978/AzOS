@@ -19,7 +19,7 @@ pub use crate::kind::*;
 /// No restriction (`Envelope::Full`).
 pub const ENVELOPE_FULL: u8 = 0;
 
-/// Duty-percent cap for a [`KIND_MOTOR`] effect at each envelope level. Numbers live here so the gate links no robot domain.
+/// Percent cap for a [`KIND_MOTOR`], [`KIND_ESC`] or [`KIND_OUTPUT`] effect at each envelope level. Numbers live here so the gate links no robot domain.
 pub const ENVELOPE_DUTY_CAP_PCT: [u32; 4] = [100, 70, 30, 0];
 
 /// Label of the data task `tid` works on, and the meet of the envelopes of the kinds in it.
@@ -96,7 +96,7 @@ fn within(e: &Effect, meet: u8) -> bool {
     use azos_common::envelope::{rt_permitted, ConfigOp, DeleteOp, DestClass, OtaOp};
     let level = (meet as usize).min(ENVELOPE_DUTY_CAP_PCT.len() - 1);
     match e.kind {
-        KIND_MOTOR | KIND_ESC => e.a1 <= ENVELOPE_DUTY_CAP_PCT[level],
+        KIND_MOTOR | KIND_ESC | KIND_OUTPUT => e.a1 <= ENVELOPE_DUTY_CAP_PCT[level],
         KIND_STORAGE_DELETE => DeleteOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
         KIND_NET_EGRESS => DestClass::from_u8(e.a1 as u8).is_some_and(|c| c.permitted(level as u8)),
         KIND_CONFIG_WRITE => ConfigOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
@@ -403,13 +403,18 @@ pub fn record_unrefused(e: &Effect) -> bool {
 /// Commit the record, then run `op`. On refusal `op` does not run.
 /// `op` returns `(result, device took it)`. A failed reversible op is undone by `t.compensate_op`.
 pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Result<R, Refusal> {
+    issue_told(e, t, op).map(|(r, _)| r)
+}
+
+/// [`issue`], and with the result: is the effect's record committed? A stop that found the queue full ran without one.
+pub fn issue_told<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Result<(R, bool), Refusal> {
     // Gate canary (host suites only, feature `effect-issue-before-commit-canary`): the op first, the record after. `actuation-tests` must go red under it.
     #[cfg(feature = "effect-issue-before-commit-canary")]
     {
         let (r, _) = op();
-        let _ = logger::commit_effect_record(e.payload(), false);
+        let committed = matches!(logger::commit_effect_record(e.payload(), false), EffectCommit::Committed(_));
         let _ = t;
-        return Ok(r);
+        return Ok((r, committed));
     }
     #[cfg(not(feature = "effect-issue-before-commit-canary"))]
     {
@@ -425,16 +430,17 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 if !committed {
                     unrecorded(e);
                 }
-                Ok(r)
+                Ok((r, committed))
             }
             Route::Bare => {
                 // Nothing holds it: not recorded, not refusable.
                 let (r, _) = op();
-                Ok(r)
+                Ok((r, false))
             }
             Route::Durable => {
+                let mut committed = false;
                 match logger::commit_effect_record_durable(payload) {
-                    logger::DurableCommit::Durable => {}
+                    logger::DurableCommit::Durable => committed = true,
                     logger::DurableCommit::Full { queue, queued } => {
                         return Err(refuse(e, t, Why::RingFull, (queue as u64) << 32 | queued as u64));
                     }
@@ -455,7 +461,7 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 receipt_before_move(&payload, true);
                 let (r, landed) = op();
                 receipt_after_move(&payload, true, landed);
-                Ok(r)
+                Ok((r, committed))
             }
             Route::Recorded { watched } => {
                 let ticket = if watched {
@@ -497,7 +503,7 @@ pub fn issue<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> Resul
                 if !committed {
                     unrecorded(e);
                 }
-                Ok(r)
+                Ok((r, committed))
             }
         }
     }

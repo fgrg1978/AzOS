@@ -36,8 +36,8 @@ in `[package.metadata.azos]`, a C program in `azos.toml` (`[azos]` table):
     console  = "NAME.ELF"   # an image this directory builds that can run at
                             # boot as the console program
 
-`images = []` marks a directory that builds no AzOS program (a Linux module,
-a Linux baseline's init). A `topology = true` image defaults y and, outside a
+`images = []` marks a directory that builds no AzOS program (a Linux
+baseline's init). A `topology = true` image defaults y and, outside a
 small board, has no prompt: the board volume must carry every image the
 topology declares (`tools/image/gen_board_manifest.py` fails otherwise), so it is
 not a choice there.

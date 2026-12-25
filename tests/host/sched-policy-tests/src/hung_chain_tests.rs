@@ -160,3 +160,20 @@ fn watchdog_acts_on_the_chain() {
     assert!(wdt.contains("let link = |tid: u32| h.link(tid, now, input_wait);"));
     assert!(!include_str!("../../../../crates/core/sched/src/driver.rs").contains("heartbeat"));
 }
+
+/// A wait does not age while its task is frozen in a partial wake, and runs out of time as usual after the thaw.
+///
+/// Mutants `hung-ages-frozen`, `hung-scans-frozen`.
+#[test]
+fn frozen_wait_does_not_age() {
+    let (w, call) = (Watch::new(), id(CLIENT, 7));
+    assert_eq!(w.late(call, 100, T), None);
+    for _ in 0..3 {
+        w.stand(T);
+    }
+    assert_eq!(w.stood(call, 100 + 3 * T + PASS), Some(PASS), "the freeze counted as a wait");
+    assert_eq!(w.late(call, 100 + 4 * T, T), None);
+    assert_eq!(w.late(call, 101 + 4 * T, T), Some(Late { waited: T + 1, again: false }), "the wait after the thaw is not seen");
+    let hung: String = include_str!("../../../../crates/core/sched/src/hung.rs").split_whitespace().collect();
+    assert!(hung.contains("would_freeze(idx){seen.stand(step);continue;}"), "the scan ages a frozen task");
+}

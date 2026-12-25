@@ -167,14 +167,7 @@ pub(crate) fn sha256_follows(bit: u64) -> bool {
     }
 }
 
-/// What the CPU has and the kernel never switches on for ring 3, so a set bit would promise an instruction that faults. x86 CET needs `IA32_U_CET`. Each leaves this mask in the change that makes ring 3 able to use it.
-const RING3_OFF: u64 = match super::isa::ISA_CODE {
-    super::isa::ISA_X86_64 => azos_abi::vdso::HWCAP_X86_CET_IBT | azos_abi::vdso::HWCAP_X86_CET_SHSTK,
-    _ => 0,
-};
-
-/// From the ID registers, CPUID or the device tree, never from build flags. An extension ring 3 must have switched on is published only then ([`RING3_OFF`] holds the ones nothing switches on).
-/// Under `hwcap-clear-canary` the bits lxbase.ko keys its CRC path on are cleared.
+/// From the ID registers, CPUID or the device tree, never from build flags. An extension ring 3 must have switched on is published only then.
 pub(crate) fn detect_hwcap() -> u64 {
     // Each ISA numbers its bits from 0 and imports only its own table.
     #[cfg(target_arch = "aarch64")]
@@ -204,8 +197,8 @@ pub(crate) fn detect_hwcap() -> u64 {
     #[cfg(target_arch = "x86_64")]
     let h = {
         use azos_abi::vdso::*;
-        use azos_arch::mmu::cpu::{read_cr4, CR4_CET, CR4_FSGSBASE, CR4_PKE};
-        // Kconfig `n` hides an extension from ring 3. FSGSBASE, PKU and CET read CR4. AVX2 and FMA read the YMM state in XCR0.
+        use azos_arch::mmu::cpu::{read_cr4, CR4_FSGSBASE, CR4_PKE};
+        // Kconfig `n` hides an extension from ring 3. FSGSBASE and PKU read CR4. AVX2 and FMA read the YMM state in XCR0.
         use azos_arch_api::isa::x86_64 as p;
         let f = azos_arch::cpu::features::detect();
         let cr4 = read_cr4();
@@ -219,8 +212,8 @@ pub(crate) fn detect_hwcap() -> u64 {
          (p::ADX.gate(f.adx), HWCAP_X86_ADX),
          (p::FSGSBASE.gate(f.fsgsbase) && cr4 & CR4_FSGSBASE != 0, HWCAP_X86_FSGSBASE),
          (p::PKU.gate(f.pku) && cr4 & CR4_PKE != 0, HWCAP_X86_PKU),
-         (p::CET_IBT.gate(f.cet_ibt) && cr4 & CR4_CET != 0, HWCAP_X86_CET_IBT),
-         (p::CET_SHSTK.gate(f.cet_shstk) && cr4 & CR4_CET != 0, HWCAP_X86_CET_SHSTK),
+         (f.cet_ibt && azos_arch_api::Mmu::guards_user_text(&azos_arch::ARCH), HWCAP_X86_CET_IBT),
+         (f.cet_shstk && azos_arch::cpu::cfi::user_shadow_stack(), HWCAP_X86_CET_SHSTK),
          (p::INVARIANT_TSC.gate(f.invariant_tsc), HWCAP_X86_INVARIANT_TSC)]
             .iter()
             .fold(0u64, |h, &(on, bit)| if on { h | bit } else { h })
@@ -236,13 +229,8 @@ pub(crate) fn detect_hwcap() -> u64 {
     };
     #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "x86_64")))]
     let h = 0u64;
-    // Each ISA numbers its bits from 0, so the canary names its bit per ISA.
-    #[cfg(all(feature = "hwcap-clear-canary", target_arch = "aarch64"))]
-    let h = h & !azos_abi::vdso::HWCAP_A64_CRC32;
-    #[cfg(all(feature = "hwcap-clear-canary", target_arch = "riscv64"))]
-    let h = h & !azos_abi::vdso::HWCAP_RV_ZBC;
     // Ring 3's PMU counters, when the probe found them and the kernel opened them.
-    (h & !RING3_OFF) | pmu_hwcap()
+    h | pmu_hwcap()
 }
 
 /// What the probe found, then a self-test of mispredicted branches. A counter that reads 0 on hardware means the event selector or the firmware grant is wrong. QEMU TCG is expected to read 0.
@@ -403,9 +391,12 @@ pub(crate) fn install_ring3_seams() {
     azos_devhost::denial::set_untyped_sink(azos_syscall::handlers::record_cap_denial);
     // A periodic actuator row that stops writing is driven to its safe state by the system watchdog's pass.
     static STALE_CLOCK: azos_devhost::bus_stale::Clock =
-        azos_devhost::bus_stale::Clock { now: azos_time::now, ticks_per_second: azos_time::TIMER_FREQ };
+        azos_devhost::bus_stale::Clock { now: azos_time::awake_now, asleep: || azos_time::slept_until() == u64::MAX, ticks_per_second: azos_time::TIMER_FREQ };
     azos_devhost::bus_stale::set_clock(&STALE_CLOCK);
     azos_actuation::sys_wdt::set_stale_output_hooks(azos_devhost::bus_stale::due, azos_devhost::bus_stale::apply);
+    // A pin, a channel or a bus device the topology marks as an actuator goes through the effect gate, as a wheel does.
+    #[cfg(feature = "effect-gate")]
+    azos_devhost::output_gate::set_output_gate(|e, op| azos_actuation::output::issue(e.tid, e.iface, e.badge, e.pct, e.stop_known, op) == Some(true));
     azos_fs::init();
     kprintln!("[FS] tmpfs mounted at / and /tmp");
 
@@ -641,6 +632,7 @@ pub(crate) fn install_ring3_seams() {
             }
             fn fsync(&self, file: i32) -> i64 {
                 let Some((t, fd)) = fd_open(file) else { return STALE };
+                if canary!("fsync-answers-first") { return 0; }
                 // The write and the sync stay outside the table lock, on a copy of a dirty proxy.
                 let work = azos_fs::fd_fsync_begin(&t, fd);
                 drop(t);
@@ -854,6 +846,8 @@ pub(crate) fn install_ring3_seams() {
     }
     azos_syscall::motor_host::set_provider_check(motor_served);
     super::install_target::install();
+    #[cfg(feature = "usb-hc")]
+    super::usb::install_answer();
     fn donation_floored(tid: u32) {
         azos_syscall::topo_sched::record_refusal(azos_syscall::topo_sched::SITE_DONATION_FLOOR, tid);
     }
@@ -909,8 +903,9 @@ azos_ktest::ktest! {
 #[cfg(feature = "ktest")]
 azos_ktest::ktest! {
     fn hwcap_hides_what_ring3_cannot_use() {
-        if azos_mm::vdso::vdso_hwcap() & RING3_OFF != 0 {
-            return Err("the published hwcap carries an extension nothing enables for ring 3");
+        #[cfg(target_arch = "x86_64")]
+        if azos_mm::vdso::vdso_hwcap() & azos_abi::vdso::HWCAP_X86_CET_SHSTK != 0 && !azos_arch::cpu::cfi::user_shadow_stack() {
+            return Err("the published hwcap carries a shadow stack no program gets");
         }
         #[cfg(target_arch = "riscv64")]
         {

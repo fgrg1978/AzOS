@@ -25,7 +25,9 @@ impl Park for Sleep {
     }
 }
 
-struct NativeSys;
+struct NativeSys {
+    probe: Option<fn() -> bool>,
+}
 
 impl Sys for NativeSys {
     fn page(&self) -> usize {
@@ -57,6 +59,10 @@ impl Sys for NativeSys {
     fn note(&mut self, msg: &[u8]) {
         let _ = crate::console::write(crate::start::Role::Log, msg);
         let _ = crate::console::write(crate::start::Role::Log, b"\n");
+    }
+
+    fn pressure(&mut self) -> bool {
+        self.probe.is_some_and(|probe| probe())
     }
 
     fn fault(&mut self, kind: Fault, addr: usize) -> ! {
@@ -94,7 +100,7 @@ struct Global {
 // SAFETY: every access to `heap` holds `lock`.
 unsafe impl Sync for Global {}
 
-static HEAP: Global = Global { lock: Lock::new(), heap: UnsafeCell::new(Heap::new(NativeSys, CFG)) };
+static HEAP: Global = Global { lock: Lock::new(), heap: UnsafeCell::new(Heap::new(NativeSys { probe: None }, CFG)) };
 
 impl Shared<NativeSys, { config::USER_ALLOC_MAX_MAPS }, { config::USER_ALLOC_QUARANTINE_SLOTS }> for Global {
     fn locked<R>(&self, f: impl FnOnce(&mut NativeHeap) -> R) -> R {
@@ -106,6 +112,12 @@ fn with<R>(f: impl FnOnce(&mut NativeHeap) -> R) -> R {
     let _held = HEAP.lock.lock();
     // SAFETY: the lock is held. A fault never returns, so the lock is never left held for a thread that survives it.
     f(unsafe { &mut *HEAP.heap.get() })
+}
+
+/// `probe` says whether the program is short of memory. It runs under the heap's lock, where a new block is about to be
+/// mapped, and must not allocate. True gives quarantined chunks back to their free lists first.
+pub fn watch_pressure(probe: fn() -> bool) {
+    with(|h| h.sys().probe = Some(probe));
 }
 
 const CACHE_BYTES: usize = config::USER_ALLOC_THREAD_CACHE_KB * 1024;
@@ -146,7 +158,8 @@ fn cache() -> Option<*mut TCache> {
     // SAFETY: a block of the right size and alignment, owned by this thread from here.
     unsafe { fresh.write(TCache::new(CACHE_BYTES)) };
     if !me.key_set(key, fresh as *mut u8) {
-        free_shared(fresh as *mut u8, size_of::<TCache>());
+        // SAFETY: the block made above; no slot names it.
+        unsafe { free_shared(fresh as *mut u8, size_of::<TCache>()) };
         return None;
     }
     Some(fresh)
@@ -164,7 +177,8 @@ unsafe extern "C" fn cache_exit(p: *mut u8) {
     // SAFETY: `p` is the cache `cache` stored for this thread; the registry cleared the slot before calling.
     let c = unsafe { &mut *(p as *mut TCache) };
     c.flush(&HEAP);
-    free_shared(p, size_of::<TCache>());
+    // SAFETY: `cache` made the block with this size, and the slot that named it is clear.
+    unsafe { free_shared(p, size_of::<TCache>()) };
 }
 
 /// `size` bytes at alignment `align`, not zeroed. Null on failure.
@@ -172,10 +186,14 @@ pub fn malloc(size: usize, align: usize) -> *mut u8 {
     with_cache(|c| c.alloc(&HEAP, size, align)).unwrap_or_else(|| malloc_shared(size, align))
 }
 
-/// Free a [`malloc`] block of the size it was given. Any other pointer or size is a recorded fault.
-pub fn free(p: *mut u8, size: usize) {
+/// Free a [`malloc`] block. A pointer or a size the heap can tell is wrong is a recorded fault.
+///
+/// # Safety
+/// `p` came from [`malloc`] or [`malloc_shared`] of `size` bytes, is freed once, and nothing uses the block any more.
+pub unsafe fn free(p: *mut u8, size: usize) {
     if with_cache(|c| c.free(&HEAP, p, Some(size))).is_none() {
-        free_shared(p, size);
+        // SAFETY: the caller's contract.
+        unsafe { free_shared(p, size) };
     }
 }
 
@@ -185,6 +203,9 @@ pub fn malloc_shared(size: usize, align: usize) -> *mut u8 {
 }
 
 /// [`free`] straight on the shared heap.
-pub fn free_shared(p: *mut u8, size: usize) {
+///
+/// # Safety
+/// As [`free`].
+pub unsafe fn free_shared(p: *mut u8, size: usize) {
     with(|h| h.free(p, Some(size)))
 }

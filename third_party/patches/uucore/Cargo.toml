@@ -1,0 +1,34 @@
+# uucore 0.13.0 with fewer modules and no Fluent (see README.md).
+
+[package]
+edition = "2024"
+rust-version = "1.89"
+name = "uucore"
+version = "0.13.0"
+authors = ["uutils developers"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "uutils ~ 'core' uutils code library (cross-platform)"
+homepage = "https://github.com/uutils/coreutils"
+license = "MIT"
+repository = "https://github.com/uutils/coreutils/tree/main/src/uucore"
+
+[lib]
+path = "src/lib/lib.rs"
+
+[dependencies.clap]
+version = "4.5"
+features = ["wrap_help", "cargo", "color"]
+
+[dependencies.os_display]
+version = "0.1.3"
+
+[dependencies.thiserror]
+version = "2.0.3"
+
+[dependencies.uucore_procs]
+version = "0.13.0"

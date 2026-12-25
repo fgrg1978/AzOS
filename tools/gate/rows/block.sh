@@ -245,11 +245,48 @@ host_job mutant_row "block: used disk opened unerased canary" install-used-not-s
 host_job mutant_row "block: one yes for both ignored canary" install-used-one-yes-ignored
 host_job mutant_row "block: empty disks only ignored canary" install-used-never-ignored
 host_job mutant_row "block: erase not said in the question canary" install-used-both-unsaid
+# A yes is for one disk and for the time of its question: another stick in the same device is asked about again.
+host_job mutant_row "block: a yes to an erase never ends canary" install-yes-never-ends
+host_job mutant_row "block: an erase under way ends with its yes canary" install-yes-ends-midway
+host_job mutant_row "block: another stick is erased canary" install-erase-any-stick
+host_job mutant_row "block: a disk of another size is erased canary" install-erase-any-size
+host_job mutant_row "block: the disk looked at once canary" install-erase-looks-once
+# A yes to a blank disk opens it only as it was shown, and whoever asked and the person hear when it is not.
+host_job mutant_row "block: a written disk is opened as blank canary" install-open-not-looked-at
+host_job mutant_row "block: another stick is opened canary" install-open-any-stick
+host_job mutant_row "block: another stick is written canary" install-write-any-stick
+host_job mutant_row "block: the next disk is called used canary" install-next-disk-used
+# A request carries the disk it was found for, and keeps its place from the next one until it is over.
+host_job mutant_row "block: a request goes to the next disk canary" data-disk-next-in-place
+host_job mutant_row "block: the place of a disk in use is given away canary" data-disk-place-in-use
+host_job mutant_row "block: a swapped disk is told as a no canary" install-swap-told-as-no
+host_job mutant_row "block: an opened disk goes unsaid canary" install-opened-unsaid
+host_job mutant_row "install: a swapped disk is said as a no canary" install-swap-said-as-no
+host_job mutant_row "install: the list has no tag canary" install-list-without-tag
+host_job mutant_row "block: two disks have one tag canary" disk-tag-of-the-id-alone
 host_job mutant_row "nvme: ordinary commands on the urgent queue canary" nvme-urgent-queue-shared
 host_job mutant_row "block queue: built in place closed canary" blk-init-broken
 host_job mutant_row "block queue: built in place with a slot in use canary" blk-init-busy
 host_job mutant_row "nvme: weighted arbitration assumed canary" nvme-weighted-assumed
 host_job mutant_row "nvme: queue priority not sent canary" nvme-priority-dropped
+# A driver of one device keeps its vector when a second device's goes back, and a disk whose work ends with no interrupt is said once.
+host_job host_canary_row "irq: refused device takes the vector canary" drivers-tests one-vector-any-canary refused_device_keeps_the_first
+host_job mutant_row "virtio-net: refused NIC disarms canary" net-refused-nic-disarms
+host_job mutant_row "virtio-snd: refused card disarms canary" snd-refused-card-disarms
+host_job mutant_row "irq: imsic route tells nobody canary" imsic-route-tells-nobody
+host_job mutant_row "irq: its route tells nobody canary" its-route-tells-nobody
+host_job mutant_row "irq: apic route tells nobody canary" apic-route-tells-nobody
+host_job mutant_row "irq: x86 token is message data canary" apic-token-is-message-data
+host_job mutant_row "block: slow disk said silent canary" irq-watch-counts-slow
+host_job mutant_row "block: silent row never ends canary" irq-watch-keeps-row
+host_job mutant_row "block: silent disk said twice canary" irq-watch-repeats
+host_job mutant_row "ahci: silent disk unsaid canary" ahci-silent-disk-unsaid
+# Another disk on the port gets none of the commands of the one that was there.
+host_job mutant_row "ahci: a swapped disk is written canary" ahci-swap-unseen
+host_job mutant_row "ahci: a disk swapped beside commands is written canary" ahci-swap-unseen-beside
+host_job mutant_row "ahci: a swap under an error is forgotten canary" ahci-swap-forgotten
+host_job mutant_row "ahci: any disk after a link reset canary" ahci-relink-any-disk
+host_job mutant_row "nvme: silent disk unsaid canary" nvme-silent-disk-unsaid
 host_job mutant_row "ahci: urgent command not marked canary" ahci-urgent-unmarked
 host_job mutant_row "ahci: no slot kept for an urgent command canary" ahci-urgent-slot-not-kept
 host_job mutant_row "ahci: priority assumed of every disk canary" ahci-priority-assumed
@@ -305,6 +342,8 @@ host_job host_canary_row "ahci: a stuck port's page is shared canary" drivers-te
     a_port_that_does_not_stop_keeps_its_page_to_itself
 host_job host_canary_row "ahci: interface CRC error taken for the disk canary" drivers-tests ahci-crc-as-disk-canary \
     an_interface_crc_error_resets_the_link_and_may_be_retried
+host_job host_canary_row "nvme: doorbell past BAR 0 canary" nvme-tests canary-regs-past-bar \
+    doorbell_past_bar0_refused
 } # gate rows
 
 # gate-slot: riscv64_blk_guest_stop_survives 10

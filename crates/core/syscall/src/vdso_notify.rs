@@ -3,7 +3,7 @@
 //! Syscall edge for the vDSO map and the futex calls. A shared-memory futex key is the region plus the word's offset.
 
 use azos_ipc::memobj;
-use azos_sched::{current_proc_tid, futex, futex_table, UserPtr};
+use azos_sched::{current_proc_tid, futex, futex_table, UserError, UserPtr};
 use core::sync::atomic::{AtomicU64, Ordering};
 use azos_abi::error::Status;
 
@@ -169,16 +169,17 @@ pub fn futex_look(uaddr: u64, shared: bool) -> Option<(futex::Key, u32)> {
     let word = UserPtr::<u32>::new(uaddr);
     // Canary `futex-look-faults-canary`: the look faults the page in under the
     // table lock.
-    let v = if cfg!(feature = "futex-look-faults-canary") { word.read() } else { word.read_resident() };
-    v.ok().map(|v| (key, v))
+    let v = if cfg!(feature = "futex-look-faults-canary") { word.read().ok() } else { word.read_resident() };
+    v.map(|v| (key, v))
 }
 
 /// [`futex_look`] answered `None`: with no lock held, wait for the region
-/// table and fault the page in. `false` when the word cannot be read at all
+/// table and fault the page in. `Err`: why the word cannot be read at all
 /// (`azos_sched::futex::Settle`).
-pub fn futex_settle(uaddr: u64) -> bool {
+pub fn futex_settle(uaddr: u64) -> Result<(), UserError> {
     memobj::memobj_wait_unlocked();
-    futex::private_key(uaddr).is_some() && UserPtr::<u32>::new(uaddr).read().is_ok()
+    futex::private_key(uaddr).ok_or(UserError::Fault)?;
+    UserPtr::<u32>::new(uaddr).read().map(|_| ())
 }
 
 /// Run `f` on the shm futex word at `uaddr` (process `tid`'s mapping) while it
@@ -205,23 +206,25 @@ pub fn with_keyed_shm_word<R>(
 }
 
 /// A [`with_keyed_shm_word`] that answered `None` under the futex table, with
-/// no lock held: can it succeed if tried again? `false` when the mapping at
+/// no lock held: can it succeed if tried again? `Fault` when the mapping at
 /// `uaddr` names another word or none, or (for `write`) is not writable.
 #[cfg(any(test, feature = "personality-linux"))]
-pub fn keyed_shm_word_settle(tid: u32, uaddr: u64, key: (u32, usize), write: bool) -> bool {
+pub fn keyed_shm_word_settle(tid: u32, uaddr: u64, key: (u32, usize), write: bool) -> Result<(), UserError> {
     let any = cfg!(feature = "futex-key-outside-canary");
     match memobj::memobj_with_mapped_word(tid, uaddr as usize, write, |obj, off, _| any || (obj, off) == key) {
-        Ok(same) => same == Some(true),
+        Ok(Some(true)) => Ok(()),
+        Ok(_) => Err(UserError::Fault),
         // The word's page is out: reading it through the user's mapping faults
         // it in, and the step can be tried again. Canary `swap-settle-canary`:
         // it cannot, and the step gives up for good.
-        Err(_) => !cfg!(feature = "swap-settle-canary") && UserPtr::<u32>::new(uaddr).read().is_ok(),
+        Err(_) if cfg!(feature = "swap-settle-canary") => Err(UserError::Fault),
+        Err(_) => UserPtr::<u32>::new(uaddr).read().map(|_| ()),
     }
 }
 
 /// One read of the futex word at `uaddr` through the caller's own mapping
 /// before a wait takes the futex table (`azos_sched::futex::wait`): a word
-/// that cannot be read is refused (`Fault`) and one that does not hold
+/// that cannot be read is refused ([`UserError`]) and one that does not hold
 /// `expected` answered (`Again`: it did not at a point of the call, all
 /// `Again` promises) with neither the table nor a look at the mappings,
 /// and a word that matches is then at a resolved page for the look under the
@@ -229,7 +232,7 @@ pub fn keyed_shm_word_settle(tid: u32, uaddr: u64, key: (u32, usize), write: boo
 /// mapping as any other word: which word it is, is the look's to decide.
 pub fn futex_precheck(uaddr: u64, expected: u32) -> Result<(), i64> {
     match UserPtr::<u32>::new(uaddr).read() {
-        Err(_) => Err(Status::Fault.to_syscall_ret()),
+        Err(e) => Err(e.to_syscall_ret()),
         Ok(v) if v != expected => Err(Status::Again.to_syscall_ret()),
         Ok(_) => Ok(()),
     }
@@ -249,7 +252,7 @@ const UNKNOWN_FUTEX_OP: i64 = if cfg!(feature = "futex-unknown-op-invalid-canary
 /// `SYS_FUTEX_WAKE` on the same word; `Again` the word did not hold
 /// `expected` (nothing blocked); `TimedOut`; `Interrupted` a stop, or the
 /// scheduler refused to block (preemption disabled); `Invalid` misaligned;
-/// `Fault` unreadable.
+/// `Fault` unreadable, or what kept its page from coming in ([`UserError`]).
 pub fn sys_futex_wait(uaddr: u64, a1: u64, timeout_ns: u64, pi: u64) -> i64 {
     use azos_abi::syscall_nr::{futex_op, FUTEX_OP_PI_LOCK, FUTEX_OP_PI_TRYLOCK, FUTEX_OP_PI_WAIT_REQUEUE};
     use azos_sync::pi_futex::PiCmd;
@@ -471,7 +474,7 @@ impl futex::PiWord for ShmPiWord {
         })
         .ok_or(azos_sync::pi_futex::UserFault)
     }
-    fn fault_in(&self) -> bool {
+    fn fault_in(&self) -> Result<(), UserError> {
         keyed_shm_word_settle(self.tid, self.uaddr, self.key, true)
     }
 }
@@ -495,8 +498,10 @@ pub fn sys_futex_wake(uaddr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
         Ok(w) => w,
         Err(e) => return e,
     };
-    if !shm && UserPtr::<u32>::new(uaddr).read().is_err() {
-        return Status::Fault.to_syscall_ret();
+    if !shm {
+        if let Err(e) = UserPtr::<u32>::new(uaddr).read() {
+            return e.to_syscall_ret();
+        }
     }
     wake_word(key, n)
 }

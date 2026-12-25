@@ -16,6 +16,13 @@ const RESULT_VA: usize = azos_sched::process::LOCKED_ARENA_VA;
 const MARK: u64 = 0x1122_3344_5566_7788;
 const DONE: u64 = 0x600d;
 const BAD: u64 = 0xbad;
+/// Pages ring 3 touches for the first time under the NMI flood, one at a time.
+const TOUCH_VA: usize = 0x5000_0000;
+const TOUCH_PAGES: usize = 1000;
+const NMI_FLOOD: usize = 10_000;
+/// A positive 32-bit immediate: `cmpq` sign-extends it.
+const PATTERN: u64 = 0x5AFE_1DEA;
+const _: () = assert!(NMI_FLOOD % TOUCH_PAGES == 0 && TOUCH_VA < 1 << 31);
 /// First word of the result page the #DB test uses as ring 3's stack.
 const FILL_FROM: usize = 8;
 
@@ -129,7 +136,7 @@ core::arch::global_asm!(
     ".globl x86_ring3_debug_end",
     "x86_ring3_debug_start:",
     "    movabsq ${result}, %r15",
-    "    leaq ${page}(%r15), %rsp",
+    "    leaq {page}(%r15), %rsp",
     "    movabsq ${mark}, %rax",
     "    movl ${fill_from}, %ecx",
     "7:  movq %rax, (%r15,%rcx,8)",
@@ -147,7 +154,69 @@ core::arch::global_asm!(
     "9:  jmp 9b",
     "x86_ring3_debug_end:",
     ".popsection",
+    // Ring 3 under a flood of NMIs: every register but rsp and the two addresses holds `pattern` over a store that may fault and a run of
+    // instructions, then the ones a call keeps over a call. Result words: 0 rounds, 4 verdict, 5 stop, 6 pages open, 7 pages touched, 8 rsp, 9 pid.
+    ".pushsection .rodata.x86_ring3_flood, \"a\"",
+    ".globl x86_ring3_flood_start",
+    ".globl x86_ring3_flood_end",
+    ".macro x86_ring3_getpid",
+    "    x86_ring3_no_args",
+    "    movl ${getpid}, %eax",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${getpid_e}, %r11",
+    "    jmp *%r11",
+    "8:",
+    ".endm",
+    "x86_ring3_flood_start:",
+    "    subq $64, %rsp",
+    "    movabsq ${result}, %r15",
+    "    movq ${touch}, %r14",
+    "    movq %rsp, 64(%r15)",
+    "    x86_ring3_getpid",
+    "    movq %rax, 72(%r15)",
+    "1:",
+    ".irp reg, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13",
+    "    movq ${pattern}, %\\reg",
+    ".endr",
+    "    movb $1, (%r14)",
+    ".rept 64",
+    "    nop",
+    ".endr",
+    ".irp reg, rax, rbx, rcx, rdx, rsi, rdi, rbp, r8, r9, r10, r11, r12, r13",
+    "    cmpq ${pattern}, %\\reg",
+    "    jne 9f",
+    ".endr",
+    "    x86_ring3_getpid",
+    "    cmpq 72(%r15), %rax",
+    "    jne 9f",
+    ".irp reg, rbx, rbp, r13",
+    "    cmpq ${pattern}, %\\reg",
+    "    jne 9f",
+    ".endr",
+    "    cmpq 64(%r15), %rsp",
+    "    jne 9f",
+    "    movq 56(%r15), %rax",
+    "    cmpq 48(%r15), %rax",
+    "    jae 2f",
+    "    incq 56(%r15)",
+    "    addq ${page}, %r14",
+    "2:  incq (%r15)",
+    "    cmpq $0, 40(%r15)",
+    "    je 1b",
+    "    movq ${done}, 32(%r15)",
+    "    jmp 4f",
+    "9:  movq ${bad}, 32(%r15)",
+    "4:  x86_ring3_no_args",
+    "    movl ${exit}, %eax",
+    "    leaq 8f(%rip), %r12",
+    "    movabsq ${exit_e}, %r11",
+    "    jmp *%r11",
+    "8:",
+    "x86_ring3_flood_end:",
+    ".popsection",
     result = const RESULT_VA,
+    touch = const TOUCH_VA,
+    pattern = const PATTERN,
     mark = const MARK,
     done = const DONE,
     bad = const BAD,
@@ -177,12 +246,15 @@ unsafe extern "C" {
     static x86_ring3_code_end: u8;
     static x86_ring3_debug_start: u8;
     static x86_ring3_debug_end: u8;
+    static x86_ring3_flood_start: u8;
+    static x86_ring3_flood_end: u8;
 }
 
 static ROOT: AtomicUsize = AtomicUsize::new(0);
 static RESULT_FRAME: AtomicUsize = AtomicUsize::new(0);
 
-fn user_task(_: usize) {
+/// `touch`: pages reserved at [`TOUCH_VA`], each of which faults once.
+fn user_task(touch: usize) {
     use azos_arch::ArchPlatform;
     let root = ROOT.load(Ordering::Acquire);
     let word = azos_arch::ARCH.user_root_word(root, 0);
@@ -191,6 +263,9 @@ fn user_task(_: usize) {
         let page = azos_arch::PAGE_SIZE;
         let frame = RESULT_FRAME.load(Ordering::Acquire);
         let _ = azos_mm::pager::reserve_phys(space, RESULT_VA, RESULT_VA + page, true, frame, azos_arch_api::MemType::WB, false);
+        if touch != 0 {
+            let _ = azos_mm::pager::reserve(space, TOUCH_VA, TOUCH_VA + touch * page, true);
+        }
     }
     azos_sched::set_current_user_info(word as u64, space, 0);
     // SAFETY: `root` maps the code and stack pages USER and every kernel entry; this kernel task never returns to its kernel stack.
@@ -201,6 +276,12 @@ fn result(i: usize) -> u64 {
     let p = addr::phys_to_virt(RESULT_FRAME.load(Ordering::Acquire)) as *const u64;
     // SAFETY: the result frame is this test's, mapped in the kernel's RAM map.
     unsafe { core::ptr::read_volatile(p.add(i)) }
+}
+
+fn tell(i: usize, v: u64) {
+    let p = addr::phys_to_virt(RESULT_FRAME.load(Ordering::Acquire)) as *mut u64;
+    // SAFETY: as `result`; words 5 and 6 are the kernel's to write.
+    unsafe { core::ptr::write_volatile(p.add(i), v) }
 }
 
 fn setup(start: usize, end: usize) -> Result<(), &'static str> {
@@ -293,6 +374,89 @@ azos_ktest::ktest_late! {
         }
         if result(4) != 0 {
             return Err("ring 3 ran on past its int3");
+        }
+        Ok(())
+    }
+}
+
+/// NMIs CPU 1 took so far.
+static FLOOD_SENT: AtomicUsize = AtomicUsize::new(0);
+/// 0 while the sender runs, else how it ended.
+static FLOOD_OVER: AtomicUsize = AtomicUsize::new(0);
+const ALL_TAKEN: usize = 1;
+const ONE_LOST: usize = 2;
+const RING3_ENDED: usize = 3;
+
+/// One NMI at a time: two in a row are one to the CPU that has not taken the first. The gap between them walks over the loop of ring 3.
+fn flood_task(_: usize) {
+    use crate::entry::x86_64::trap::{send_nmi, NMIS};
+    use azos_arch::{Cpu, ARCH};
+    let mut over = ALL_TAKEN;
+    for i in 0..NMI_FLOOD {
+        if i % (NMI_FLOOD / TOUCH_PAGES) == 0 {
+            tell(6, (i / (NMI_FLOOD / TOUCH_PAGES)) as u64);
+        }
+        let before = NMIS.load(Ordering::Acquire);
+        let sent = send_nmi(1);
+        let start = ARCH.now_ticks();
+        while sent && NMIS.load(Ordering::Acquire) == before && ARCH.now_ticks().wrapping_sub(start) < ARCH.timer_freq() {
+            core::hint::spin_loop();
+        }
+        if NMIS.load(Ordering::Acquire) != before + 1 {
+            over = ONE_LOST;
+            break;
+        }
+        if result(4) != 0 {
+            over = RING3_ENDED;
+            break;
+        }
+        FLOOD_SENT.store(i + 1, Ordering::Release);
+        for _ in 0..i % 97 {
+            core::hint::spin_loop();
+        }
+    }
+    tell(5, 1);
+    FLOOD_OVER.store(over, Ordering::Release);
+}
+
+// NMIs that find a CPU in ring 3, in the kernel and, with the kernel isolated, on ring 3's root in the entry code. Canary:
+// `canary=x86-nmi-spoils-rbx`, an NMI from ring 3 gives back another rbx.
+azos_ktest::ktest_late! {
+    fn x86_nmi_flood_spares_ring3() {
+        use crate::entry::x86_64::trap::{ring3_isolated, NMIS_FROM_RING3, NMIS_IN_ENTRY};
+        if !azos_percpu::cpu_online(1) {
+            return azos_ktest::skip!("needs 2 CPUs (the sender and ring 3)");
+        }
+        setup((&raw const x86_ring3_flood_start) as usize, (&raw const x86_ring3_flood_end) as usize)?;
+        FLOOD_SENT.store(0, Ordering::Release);
+        FLOOD_OVER.store(0, Ordering::Release);
+        let (from_ring3, in_entry) = (NMIS_FROM_RING3.load(Ordering::Acquire), NMIS_IN_ENTRY.load(Ordering::Acquire));
+        azos_sched::task_create_affinity("x86-flooded", user_task, TOUCH_PAGES, azos_sched::DEFAULT_PRIORITY, 1);
+        crate::ktest::wait("ring 3 made no round", || result(0) != 0 || result(4) != 0)?;
+        azos_sched::task_create_affinity("x86-nmi-flood", flood_task, 0, azos_sched::DEFAULT_PRIORITY, 0);
+        while FLOOD_OVER.load(Ordering::Acquire) == 0 {
+            let sent = FLOOD_SENT.load(Ordering::Acquire);
+            crate::ktest::wait("the sender stopped", || FLOOD_OVER.load(Ordering::Acquire) != 0 || FLOOD_SENT.load(Ordering::Acquire) != sent)?;
+        }
+        if result(4) == BAD {
+            return Err("ring 3 found a register, its stack or its pid changed");
+        }
+        match FLOOD_OVER.load(Ordering::Acquire) {
+            ALL_TAKEN => {}
+            ONE_LOST => return Err("an NMI was not taken once: CPU 1 stopped, or another source sends them"),
+            _ => return Err("ring 3 ended before the flood did"),
+        }
+        crate::ktest::wait("ring 3 did not end after the flood", || result(4) != 0)?;
+        // CPU 1 still schedules.
+        crate::ktest::probe("x86-after-flood", |_| {}, 0, azos_sched::DEFAULT_PRIORITY, 1)?;
+        if result(4) != DONE {
+            return Err("ring 3 found a register, its stack or its pid changed");
+        }
+        if result(7) == 0 || NMIS_FROM_RING3.load(Ordering::Acquire) == from_ring3 {
+            return Err("no page fault, or no NMI in ring 3: the flood proved nothing");
+        }
+        if ring3_isolated() && NMIS_IN_ENTRY.load(Ordering::Acquire) == in_entry {
+            return Err("no NMI landed in the entry code: the flood proved nothing of it");
         }
         Ok(())
     }

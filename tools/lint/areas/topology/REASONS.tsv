@@ -89,3 +89,7 @@ topology	41	a login names a 64-bit principal, and a program's row says that it s
 topology	41	the locked console may look a name up and turn the machine off (owner 24-12) (+3 -0 ~0)
 topology	42	the installer takes a request's memory when it serves one: its pages are working pages of its row, no longer its image's (+2 -0 ~2)
 topology	43	arch: a store that faults on demand, one per architecture; topology: the adopted-configuration area (+11 -1 ~1)
+topology	44	[login.NAME] admin (format minor 37): who answers for a USB device no row lists (+4 -0 ~1)
+topology	44	SSH key and device answer operations of the keys interface; typed ring handles (+13 -0 ~3)
+topology	45	Joined block: command names, key files opened by copy, shared-image placement, protected bus ranges inside the window check (+18 -0 ~7)
+topology	46	block L: hwbus and topology lose the Linux driver classes and the C library's image; devif drops the blank disk's place; sched_core says what a leaving booking still owes; drv_api names a disk by a tag (+0 -14 ~3)

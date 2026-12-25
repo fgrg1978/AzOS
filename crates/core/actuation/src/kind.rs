@@ -33,4 +33,8 @@ pub const KIND_ESC: u8 = 13;
 pub const KIND_OS_FIRST: u8 = 14;
 pub const KIND_OS_LAST: u8 = 21;
 
-const _: () = assert!(KIND_ESC + 1 == KIND_OS_FIRST && KIND_OS_LAST - KIND_OS_FIRST == 7);
+/// A pin, a PWM channel or a bus device the signed topology marks as an actuator. `subject` is the interface's host key,
+/// `a0` the badge, `a1` how far from its rest the op drives it, in percent.
+pub const KIND_OUTPUT: u8 = 22;
+
+const _: () = assert!(KIND_ESC + 1 == KIND_OS_FIRST && KIND_OS_LAST - KIND_OS_FIRST == 7 && KIND_OS_LAST < KIND_OUTPUT);

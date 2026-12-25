@@ -4,7 +4,7 @@
 //! One camera. A failure sticks until unplug. Stream buffers must not cross a 64 KiB boundary (a TRB may not).
 
 use azos_cam_ring::{FrameInfo, FrameSink};
-use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
+use azos_devif::outcome::{BAD_ARGUMENT, BUSY, FAULT, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_rings::Push;
 
@@ -511,14 +511,14 @@ enum Phase {
 }
 
 /// A slot of the sink, or none when the sink refused one.
-struct Frame<'q> {
-    slot: Option<&'q mut [u8]>,
+struct Frame<'q, S: FrameSink + 'q> {
+    slot: Option<S::Claimed<'q>>,
     len: usize,
     /// A payload of it was flagged or lost, or it overflowed the slot.
     bad: bool,
 }
 
-pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
+pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink + 'q> {
     mem: M,
     clock: C,
     /// Highest bus address of the claim's controller ([`Memory::aim`]).
@@ -555,7 +555,7 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     pipe_open: bool,
     /// SET_INTERFACE selected an alternate setting.
     alt_set: bool,
-    frame: Frame<'q>,
+    frame: Frame<'q, S>,
     phase: Phase,
     /// A payload was lost between two frames: the next one is spoilt.
     hole: bool,
@@ -570,7 +570,7 @@ pub struct Uvc<'q, M: Memory, C: Clock, S: FrameSink> {
     stats: Stats,
 }
 
-impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
+impl<'q, M: Memory, C: Clock, S: FrameSink + 'q> Uvc<'q, M, C, S> {
     pub fn new(mem: M, clock: C, rings: &'q [PipeRings], sink: &'q S, want: Want, stamp: fn() -> u64) -> Self {
         Uvc {
             mem,
@@ -929,7 +929,7 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.abort_frame();
         if self.pipe_open {
             self.close_stream(reborrow(&mut dev));
-            if self.pipe_open {
+            if self.pipe_open || self.state != State::Stopping {
                 return;
             }
         }
@@ -948,15 +948,19 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
     /// Close the streaming pipe if there is a session. The setting stays selected: only the controller is told.
     fn close_stream(&mut self, dev: Option<&mut dyn UsbDevice>) {
         let Some(dev) = dev else { return };
+        let mut stopped = true;
         if let Some(mut e) = self.stream.take() {
-            let id = e.id;
-            let _ = dev.pipe_close(id as u32);
+            stopped = dev.pipe_close(e.id as u32).code != FAULT;
             // What the core completed on its way out is of no use now.
             while e.cq.pop().is_some() {}
         }
         self.pipe_open = false;
         self.inflight = [false; BUFS];
         self.halted = false;
+        // The controller may still fill the buffers: they are not queued again.
+        if !stopped {
+            self.fail(Fail::Pipe);
+        }
     }
 
     fn stopped(&mut self) {
@@ -1062,10 +1066,8 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
         self.eof_seen = false;
     }
 
+    /// The slot goes back to the sink as the frame is dropped.
     fn abort_frame(&mut self) {
-        if self.frame.slot.take().is_some() {
-            self.sink.abort();
-        }
         self.frame = Frame { slot: None, len: 0, bad: false };
     }
 
@@ -1124,10 +1126,11 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
 
     fn append(&mut self, buf: &DmaBuf, data: usize, len: usize) {
         let f = &mut self.frame;
-        let Some(slot) = f.slot.as_deref_mut() else { return };
+        let Some(slot) = f.slot.as_mut() else { return };
         if f.bad || len == 0 {
             return;
         }
+        let slot: &mut [u8] = slot.as_mut();
         // A JPEG the consumer cannot carry is as good as one the slot cannot.
         let cap = match self.choice {
             Some(Choice { pixels: Pixels::Mjpeg, .. }) => slot.len().min(self.want.max_jpeg),
@@ -1143,9 +1146,10 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
     }
 
     fn end_frame(&mut self, complete: bool) {
-        let Some(slot) = self.frame.slot.take() else { return };
+        let Some(mut slot) = self.frame.slot.take() else { return };
         let len = self.frame.len;
-        let ok = complete && !self.frame.bad && self.whole(&slot[..len]);
+        let bytes: &mut [u8] = slot.as_mut();
+        let ok = complete && !self.frame.bad && self.whole(&bytes[..len]);
         self.frame = Frame { slot: None, len: 0, bad: false };
         match (ok, self.choice) {
             (true, Some(c)) => {
@@ -1153,12 +1157,12 @@ impl<'q, M: Memory, C: Clock, S: FrameSink> Uvc<'q, M, C, S> {
                     Pixels::Mjpeg => FrameInfo::JPEG,
                     Pixels::Yuyv => FrameInfo::yuyv(c.width, c.height),
                 };
-                self.sink.commit(len, (self.stamp)(), info);
+                S::commit(slot, len, (self.stamp)(), info);
                 self.stats.frames = self.stats.frames.saturating_add(1);
                 self.restarts_in_a_row = 0;
             }
             _ => {
-                self.sink.abort();
+                drop(slot);
                 self.stats.dropped = self.stats.dropped.saturating_add(1);
             }
         }
@@ -1232,7 +1236,7 @@ fn open_one<'q>(dev: &mut dyn UsbDevice, rings: &'q [PipeRings], ep: u32) -> Opt
     }
 }
 
-impl<M: Memory, C: Clock, S: FrameSink> UsbClass for Uvc<'_, M, C, S> {
+impl<'q, M: Memory, C: Clock, S: FrameSink + 'q> UsbClass for Uvc<'q, M, C, S> {
     fn attach(&mut self, claim: u64, _vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         // Protocol 0 is UVC 1.0 and 1.1, 1 is UVC 1.5.
         if (triple >> 16) as u8 != CLASS_VIDEO || (triple >> 8) as u8 != SC_STREAMING || (triple as u8) > 1 {

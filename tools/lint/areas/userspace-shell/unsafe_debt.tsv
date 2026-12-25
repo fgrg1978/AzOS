@@ -10,4 +10,3 @@ userspace/services/famtools/src/bin/config.rs	1
 userspace/services/famtools/src/bin/flight.rs	1
 userspace/services/famtools/src/bin/ota.rs	1
 userspace/services/toolbox/src/sound.rs	1
-userspace/services/toolbox/src/window.rs	1

@@ -14,6 +14,49 @@
 //!
 //! The functions are re-implemented here by inclusion, not by copy: the module
 //! is pulled with `#[path]` so the code under test is the code that ships.
+//!
+//! A crate without unsafe code cannot make the raw trap:
+//!
+//! ```compile_fail,E0133
+//! #![forbid(unsafe_code)]
+//! use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF};
+//! azos_rt_core::invoke(DOMAIN_SELF.to_word(), DOMAIN_MPROTECT, [0x1000, 4096, 3, 0]);
+//! ```
+//!
+//! ```compile_fail,E0133
+//! #![forbid(unsafe_code)]
+//! use azos_abi::{invoke::ENDPOINT_DERIVE, ipc_msg::MsgDesc};
+//! fn derive(d: &mut MsgDesc) -> isize {
+//!     azos_rt_core::invoke_desc(1, ENDPOINT_DERIVE, d)
+//! }
+//! ```
+//!
+//! and a safe form refuses to build with an op whose words mean something else to it:
+//!
+//! ```compile_fail,E0080
+//! #![forbid(unsafe_code)]
+//! let _ = azos_rt_core::invoke_values::<{ azos_abi::invoke::NODE_READ }>(1, [0x1000, 4096, 0, 0]);
+//! ```
+//!
+//! ```compile_fail,E0080
+//! #![forbid(unsafe_code)]
+//! let _ = azos_rt_core::invoke_reads::<{ azos_abi::invoke::NODE_READ }>(1, b"shared", 0, 0);
+//! ```
+//!
+//! ```compile_fail,E0080
+//! #![forbid(unsafe_code)]
+//! let _ = azos_rt_core::invoke_args::<{ azos_abi::invoke::NODE_STAT }, _>(1, (&mut [0u8; 8],));
+//! ```
+//!
+//! The control: the same crate reads a file and its record, and asks the time.
+//!
+//! ```no_run
+//! #![forbid(unsafe_code)]
+//! use azos_abi::invoke::{DOMAIN_SELF, DOMAIN_UPTIME, NODE_READ, NODE_STAT};
+//! let _ = azos_rt_core::invoke_values::<DOMAIN_UPTIME>(DOMAIN_SELF.to_word(), [0; 4]);
+//! let _ = azos_rt_core::invoke_writes::<NODE_READ>(1, &mut [0; 16], 0, 0);
+//! let _ = azos_rt_core::invoke_args::<NODE_STAT, _>(1, (&mut [0u8; azos_abi::syscall_nr::STAT_BYTES],));
+//! ```
 
 // The real file, pulled in. The full `lib.rs` cannot be `#[path]`-pulled --
 // it is `#![no_std]` and its wrappers contain `ecall`, which does not
@@ -102,25 +145,26 @@ fn yield_now() {
 mod pi;
 
 mod pi_kernel;
+use std::sync::atomic::AtomicU32;
 fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
     if r >= 0 { Ok(()) } else { Err(azos_abi::error::Status::from_syscall_ret(r as i64).unwrap_or(azos_abi::error::Status::Invalid)) }
 }
-fn futex_trylock_pi_addr(addr: usize) -> Result<(), azos_abi::error::Status> {
-    status_of(pi_kernel::trylock(addr))
+fn futex_trylock_pi(word: &AtomicU32) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::trylock(word.as_ptr() as usize))
 }
-fn futex_lock_pi_addr(addr: usize, _timeout_ns: u64) -> Result<(), azos_abi::error::Status> {
-    status_of(pi_kernel::lock(addr))
+fn futex_lock_pi(word: &AtomicU32, _timeout_ns: u64) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::lock(word.as_ptr() as usize))
 }
-fn futex_unlock_pi_addr(addr: usize) -> Result<(), azos_abi::error::Status> {
-    status_of(pi_kernel::unlock(addr))
+fn futex_unlock_pi(word: &AtomicU32) -> Result<(), azos_abi::error::Status> {
+    status_of(pi_kernel::unlock(word.as_ptr() as usize))
 }
-fn futex_wait_requeue_pi_addr(cond: usize, expected: u32, timeout_ns: u64, pi: usize) -> Result<bool, azos_abi::error::Status> {
-    let r = pi_kernel::wait_requeue_pi(cond, expected, timeout_ns, pi);
+fn futex_wait_requeue_pi(cond: &AtomicU32, expected: u32, timeout_ns: u64, pi: &AtomicU32) -> Result<bool, azos_abi::error::Status> {
+    let r = pi_kernel::wait_requeue_pi(cond.as_ptr() as usize, expected, timeout_ns, pi.as_ptr() as usize);
     status_of(r)?;
     Ok(r == 0)
 }
-fn futex_cmp_requeue_pi_addr(cond: usize, nr_requeue: u32, pi: usize, expected: u32) -> Result<u32, azos_abi::error::Status> {
-    let r = pi_kernel::cmp_requeue_pi(cond, nr_requeue, pi, expected);
+fn futex_cmp_requeue_pi(cond: &AtomicU32, nr_requeue: u32, pi: &AtomicU32, expected: u32) -> Result<u32, azos_abi::error::Status> {
+    let r = pi_kernel::cmp_requeue_pi(cond.as_ptr() as usize, nr_requeue, pi.as_ptr() as usize, expected);
     status_of(r)?;
     Ok(r as u32)
 }
@@ -641,7 +685,7 @@ mod sockaddr {
     use super::libsys::has_nul;
 
     /// `has_nul` asks *contains*, not *ends with*: the kernel's
-    /// `copy_cstr_from_user` stops at the first zero, so a 256-byte scratch
+    /// `UserCStr` stops at the first zero, so a 256-byte scratch
     /// buffer holding a short path plus slack is legal and must be accepted.
     /// Requiring a terminator at the end would reject every real caller.
     #[test]
@@ -663,13 +707,19 @@ mod sockaddr {
 /// kernel-entry count is the same property measured.
 #[cfg(test)]
 mod spsc_ring {
-    use azos_rings::region::{RingSleep, RingStep, SpscRing, RING_HEAD, RING_TAIL};
+    use azos_rings::region::{RingSleep, RingStep, SharedMap, SpscRing, RING_HEAD, RING_TAIL};
 
     #[repr(C, align(64))]
     struct Buf([u8; 4096]);
 
-    fn ring(buf: &mut Buf, cap: u32) -> SpscRing {
-        let r = SpscRing { base: buf.0.as_mut_ptr() as usize, cap };
+    /// The test keeps the buffer for as long as the ring.
+    fn map(buf: &mut Buf) -> SharedMap<'static> {
+        // SAFETY: the caller's buffer, which only the ring and the test's raw words touch.
+        unsafe { SharedMap::from_mapping(buf.0.as_mut_ptr() as usize, buf.0.len()) }.unwrap()
+    }
+
+    fn ring(buf: &mut Buf, cap: u32) -> SpscRing<'static> {
+        let r = SpscRing::new(map(buf), cap).unwrap();
         r.init();
         r
     }
@@ -688,8 +738,8 @@ mod spsc_ring {
     fn a_consumer_that_announced_sleep_is_woken_by_the_next_push_only() {
         let mut b = Buf([0; 4096]);
         let r = ring(&mut b, 8);
-        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base + RING_HEAD, expected: 0 });
-        assert_eq!(r.try_push(1), RingStep::DoneWake { addr: r.base + RING_HEAD });
+        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base() + RING_HEAD, expected: 0 });
+        assert_eq!(r.try_push(1), RingStep::DoneWake { addr: r.base() + RING_HEAD });
         assert_eq!(r.try_push(2), RingStep::Done, "the flag was consumed by the first wake");
     }
 
@@ -698,8 +748,8 @@ mod spsc_ring {
         let mut b = Buf([0; 4096]);
         let r = ring(&mut b, 4);
         for i in 0..4 { r.try_push(i); }
-        assert_eq!(r.producer_sleep(), RingSleep::Wait { addr: r.base + RING_TAIL, expected: 0 });
-        assert_eq!(r.try_pop(), (RingStep::DoneWake { addr: r.base + RING_TAIL }, 0));
+        assert_eq!(r.producer_sleep(), RingSleep::Wait { addr: r.base() + RING_TAIL, expected: 0 });
+        assert_eq!(r.try_pop(), (RingStep::DoneWake { addr: r.base() + RING_TAIL }, 0));
         assert_eq!(r.try_pop(), (RingStep::Done, 1));
     }
 
@@ -730,8 +780,8 @@ mod spsc_ring {
         let r = ring(&mut b, 4);
         let near = u32::MAX - 1;
         unsafe {
-            core::ptr::write((r.base + RING_HEAD) as *mut u32, near);
-            core::ptr::write((r.base + RING_TAIL) as *mut u32, near);
+            core::ptr::write((r.base() + RING_HEAD) as *mut u32, near);
+            core::ptr::write((r.base() + RING_TAIL) as *mut u32, near);
         }
         for i in 0..4 { assert_eq!(r.try_push(i), RingStep::Done); }
         assert_eq!(r.try_push(9), RingStep::Blocked);
@@ -745,8 +795,8 @@ mod spsc_ring {
     // decisions are the same ones.
     use azos_rings::region::SpscSlots;
 
-    fn slots(buf: &mut Buf, cap: u32) -> SpscSlots<8> {
-        let r = SpscSlots::<8> { base: buf.0.as_mut_ptr() as usize, cap };
+    fn slots(buf: &mut Buf, cap: u32) -> SpscSlots<'static, 8> {
+        let r = SpscSlots::<8>::new(map(buf), cap).unwrap();
         r.init();
         r
     }
@@ -772,16 +822,16 @@ mod spsc_ring {
     fn a_slot_ring_wakes_only_an_announced_sleeper_once() {
         let mut b = Buf([0; 4096]);
         let r = slots(&mut b, 16);
-        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base + RING_HEAD, expected: 0 });
-        assert_eq!(r.try_push(&item(1)), RingStep::DoneWake { addr: r.base + RING_HEAD });
+        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base() + RING_HEAD, expected: 0 });
+        assert_eq!(r.try_push(&item(1)), RingStep::DoneWake { addr: r.base() + RING_HEAD });
         // A batch after the first push: no further doorbell.
         for i in 2..9 { assert_eq!(r.try_push(&item(i)), RingStep::Done, "suppressed {i}"); }
         let mut q = Buf([0; 4096]);
         let f = slots(&mut q, 4);
         for i in 0..4 { f.try_push(&item(i)); }
-        assert_eq!(f.producer_sleep(), RingSleep::Wait { addr: f.base + RING_TAIL, expected: 0 });
+        assert_eq!(f.producer_sleep(), RingSleep::Wait { addr: f.base() + RING_TAIL, expected: 0 });
         let mut out = [0u64; 8];
-        assert_eq!(f.try_pop(&mut out), RingStep::DoneWake { addr: f.base + RING_TAIL });
+        assert_eq!(f.try_pop(&mut out), RingStep::DoneWake { addr: f.base() + RING_TAIL });
         assert_eq!(f.try_pop(&mut out), RingStep::Done);
     }
 
@@ -790,8 +840,8 @@ mod spsc_ring {
         let mut b = Buf([0; 4096]);
         let r = slots(&mut b, 4);
         unsafe {
-            core::ptr::write((r.base + RING_HEAD) as *mut u32, u32::MAX - 1);
-            core::ptr::write((r.base + RING_TAIL) as *mut u32, u32::MAX - 1);
+            core::ptr::write((r.base() + RING_HEAD) as *mut u32, u32::MAX - 1);
+            core::ptr::write((r.base() + RING_TAIL) as *mut u32, u32::MAX - 1);
         }
         for i in 0..4 { assert_eq!(r.try_push(&item(i)), RingStep::Done); }
         assert_eq!(r.try_push(&item(9)), RingStep::Blocked);
@@ -805,7 +855,7 @@ mod spsc_ring {
 /// `azos_rings::region::{SpscBytes, BytesProducer}`.
 #[cfg(test)]
 mod spsc_bytes {
-    use azos_rings::region::{BytesProducer, Publish, RingSleep, RingStep, SpscBytes, RING_HEAD, RING_TAIL};
+    use azos_rings::region::{BytesProducer, Publish, RingSleep, RingStep, SharedMap, SpscBytes, RING_HEAD, RING_TAIL};
 
     const CAP: u32 = 4;
     const SLOT: u32 = 64;
@@ -813,8 +863,14 @@ mod spsc_bytes {
     #[repr(C, align(64))]
     struct Buf([u8; 4096]);
 
-    fn ring(b: &mut Buf) -> SpscBytes {
-        SpscBytes { base: b.0.as_mut_ptr() as usize, cap: CAP, slot_bytes: SLOT }
+    /// The test keeps the buffer for as long as the ring.
+    fn map(buf: &mut Buf) -> SharedMap<'static> {
+        // SAFETY: the caller's buffer, which only the ring and the test's raw words touch.
+        unsafe { SharedMap::from_mapping(buf.0.as_mut_ptr() as usize, buf.0.len()) }.unwrap()
+    }
+
+    fn ring(b: &mut Buf) -> SpscBytes<'static> {
+        SpscBytes::new(map(b), CAP, SLOT).unwrap()
     }
 
     #[test]
@@ -896,7 +952,7 @@ mod spsc_bytes {
         let mut b = Buf([0; 4096]);
         let mut p = BytesProducer::new(ring(&mut b));
         let r = *p.ring();
-        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base + RING_HEAD, expected: 0 });
+        assert_eq!(r.consumer_sleep(), RingSleep::Wait { addr: r.base() + RING_HEAD, expected: 0 });
         assert_eq!(p.push(0, b"a"), Publish::Wake);
         assert_eq!(p.push(0, b"b"), Publish::Done);
         assert_eq!(p.push(0, b"c"), Publish::Done);
@@ -908,11 +964,11 @@ mod spsc_bytes {
         let mut b = Buf([0; 4096]);
         let p = BytesProducer::new(ring(&mut b));
         let r = *p.ring();
-        let v = SpscBytes::from_header(r.base, 4096).expect("the producer's geometry");
-        assert_eq!((v.cap, v.slot_bytes), (CAP, SLOT));
-        assert!(SpscBytes::from_header(r.base, 256).is_none(), "does not fit the mapping");
-        unsafe { core::ptr::write((r.base + azos_rings::region::RING_GEOM_CAP) as *mut u32, 3) };
-        assert!(SpscBytes::from_header(r.base, 4096).is_none(), "cap not a power of two");
+        let v = SpscBytes::from_header(map(&mut b)).expect("the producer's geometry");
+        assert_eq!((v.cap(), v.slot_bytes()), (CAP, SLOT));
+        assert!(SpscBytes::from_header(map(&mut b).part(0, 256).unwrap()).is_none(), "does not fit the mapping");
+        unsafe { core::ptr::write((r.base() + azos_rings::region::RING_GEOM_CAP) as *mut u32, 3) };
+        assert!(SpscBytes::from_header(map(&mut b)).is_none(), "cap not a power of two");
     }
 
     #[test]
@@ -936,15 +992,15 @@ mod spsc_bytes {
         let end = SpscBytes::bytes(CAP, SLOT);
         let mut p = BytesProducer::new(r);
         for bad in [5u32, u32::MAX / 2, 0xDEAD_BEEF] {
-            unsafe { core::ptr::write((r.base + RING_TAIL) as *mut u32, bad) };
+            unsafe { core::ptr::write((r.base() + RING_TAIL) as *mut u32, bad) };
             for _ in 0..8 { let _ = p.push(0, &[0x11; 64]); }
         }
         assert!(b.0[end..].iter().all(|&x| x == 0xEE), "nothing written past the ring");
         assert!(p.drops() > 0, "a garbage tail reads as full");
         // A tail the consumer resets to the producer's head gives the
         // stream back.
-        let head = unsafe { core::ptr::read((r.base + RING_HEAD) as *const u32) };
-        unsafe { core::ptr::write((r.base + RING_TAIL) as *mut u32, head) };
+        let head = unsafe { core::ptr::read((r.base() + RING_HEAD) as *const u32) };
+        unsafe { core::ptr::write((r.base() + RING_TAIL) as *mut u32, head) };
         assert_eq!(p.push(0, b"ok"), Publish::Done);
     }
 }
@@ -1030,29 +1086,10 @@ mod streams {
     }
 }
 
-#[cfg(test)]
-#[path = "../../../../userspace/lib/relibc-azos/overlay/src/platform/azos/startup_layout.rs"]
-mod relibc_startup_layout;
-
 /// The startup block's string helpers.
 #[cfg(test)]
 mod startup_strings {
     use super::libsys::cstr_at;
-
-    #[test]
-    fn relibc_startup_stack_layout_scales() {
-        use super::relibc_startup_layout::startup_stack_size;
-        let mut argv = vec![b'x'; 100 * 1024];
-        for i in 0..299 { argv[2 * i + 1] = 0; }
-        *argv.last_mut().unwrap() = 0;
-        let pers = b"A=one\0B=two\0";
-        let (words, bytes) = startup_stack_size(300, &argv, pers).unwrap();
-        assert_eq!(words, 300 + 2 + 13);
-        assert_eq!(bytes, words * core::mem::size_of::<usize>() + argv.len() + pers.len());
-        assert!(startup_stack_size(300, &argv, b"A=unterminated").is_none());
-        assert!(startup_stack_size(301, &argv, pers).is_none());
-        assert_eq!(startup_stack_size(0, b"", b""), Some((14, 14 * core::mem::size_of::<usize>() + 1)));
-    }
 
     #[test]
     fn startup_decodes_all_counted_roles() {

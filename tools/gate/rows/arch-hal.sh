@@ -312,7 +312,7 @@ gate_rows_asym_build_row() {
         x86) x86_kbuild "" "$kimg" || { bad; echo "      x86_64 did not build"; return; } ;;
         esac
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         case "$isa" in
         rv) "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
@@ -495,7 +495,7 @@ gate_rows_vdso_only_row() {
                 row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk" || { bad; return; }
             fi
             par_ready
-            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            qemu_wait
             if [ "$isa" = rv ]; then
                 "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                     -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
@@ -812,7 +812,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     [ -z "$disk" ] || ram_override+=(QEMU_DISK="$disk" QEMU_IOMMU="$unit")
     mkfifo "$fifo" || { bad; echo "      mkfifo failed: $fifo"; return; }
     : >"$log"
-    while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+    qemu_wait
     par_ready
     (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_ACCEL="$run_accel" ${ram_override[@]+"${ram_override[@]}"}) <"$fifo" >"$log" 2>&1 &
     pid=$!

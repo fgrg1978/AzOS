@@ -77,6 +77,35 @@ config USB_ADMIT_WITHOUT_ROWS
       driver. Every decision is a record of the rule `usb-authorize`.
       Only with USB_HOST.
 
+config USB_APPROVE
+    bool "USB: a device no signed row names waits for an administrator's answer"
+    default y if SECURITY_HARDENED
+    default n
+    depends on USB_HOST && (!USB_HID || USB_HID_CONFIRM)
+    help
+      crates/drivers/usb/src/usbcore/approval.rs. y: a device whose
+      functions no `[usb.NAME]` row admits or refuses is read as far as its
+      name (device, BOS and configuration descriptors, maker, product, and
+      a disk's serial number) and then waits, not configured and with no
+      driver, so no block of a stick is read. The console and the inspect
+      tree name what it can do, a keyboard first. An administrator
+      (`admin = true` in `[login.NAME]`, or the user the device made while
+      no row lists one) gives the passphrase again and answers at the
+      login prompt, after the secure-attention key (`keys.device_answer`). A yes holds until the device leaves its port
+      or is reset; the device is read again first, and one that reads
+      otherwise is refused. A row that refuses a device is not asked about.
+      The boot protocol keyboard of a machine with no accepted keyboard is
+      not asked about either, unless no code can be shown: it types the code
+      of USB_HID_CONFIRM, also when it was present at boot. On a machine
+      with no trusted screen, one whose code nobody types in time waits for
+      an administrator too, and the answer replaces the code; elsewhere an
+      approved keyboard still types it. Each
+      step is a record of the rule `usb-authorize`. For many machines,
+      sign `[usb.NAME]` rows and set this to n. n: a device no row admits
+      is refused. Default y in the Hardened posture; the ones above bind
+      only what the signed topology names. Only with USB_HOST, and with
+      USB_HID only when USB_HID_CONFIRM is on.
+
 config USB_FAULT_BAN
     bool "USB: a port whose device keeps breaking its class driver is ignored for a while"
     default y if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE || !SECURITY_GENERAL
@@ -145,7 +174,8 @@ config USB_HID_BOOT_MS
     help
       crates/drivers/usb/src/confirm.rs. The first keyboard, and the first
       serial console, found within this time of the USB host's first turn was
-      present at boot and needs no code. It covers a keyboard behind a hub, whose ports power up after
+      present at boot and needs no code, unless USB_APPROVE is on and no
+      signed row admits it. It covers a keyboard behind a hub, whose ports power up after
       the host starts; a longer time lets a device plugged in just after boot
       pass for the machine's own. 0 asks every keyboard for a code.
       Only with USB_HID_CONFIRM.
@@ -244,17 +274,18 @@ config USB_MSC_MEDIUM_CHANGE
     help
       crates/drivers/usb/src/class/msc.rs, crates/drivers/usb-msc/src/usb_msc.rs.
       y: a command that is answered UNIT ATTENTION 28h (medium may have
-      changed) or NOT READY 3Ah (no medium) is failed, never retried, and the
-      unit is identified again from TEST UNIT READY on: the volume mounted
-      from the old medium is retired (its sector cache, its page cache and
-      every verified-image digest and kept frame taken from it go, and a
-      record says so) and the new medium is mounted afresh. A card reader
-      whose bridge keeps the unit enumerated across a card swap is the case;
-      without this its new card is served through the old card's geometry,
-      mount and cached sectors. n: such an attention is retried once like a
-      reset (29h always is), as before. On in every posture above General and
-      in the presets that mount removable volumes (a robot's log stick, a
-      gateway or desktop card slot).
+      changed), NOT READY 3Ah (no medium), or either of them with no code, and
+      a failed read or write whose sense data cannot be read, is failed, never
+      retried, and the unit is identified again from TEST UNIT READY on: the
+      volume mounted from the old medium is retired (its sector cache, its
+      page cache and every verified-image digest and kept frame taken from it
+      go, and a record says so) and the new medium is mounted afresh. A card
+      reader whose bridge keeps the unit enumerated across a card swap is the
+      case; without this its new card is served through the old card's
+      geometry, mount and cached sectors. n: such an attention is retried once
+      like a reset (29h always is), as before. On in every posture above
+      General and in the presets that mount removable volumes (a robot's log
+      stick, a gateway or desktop card slot).
 
 config USB_VOLUME_REPAIR
     bool "USB volume: repair a dirty stick at plug"
@@ -456,7 +487,8 @@ config USB_HID_CONFIRM
     depends on USB_HID || USB_CDC_CONSOLE
     help
       crates/drivers/usb/src/confirm.rs, crates/drivers/usb-hid/src/guard.rs.
-      y: the first keyboard present at boot works (USB_HID_BOOT_MS); any
+      y: the first keyboard present at boot works (USB_HID_BOOT_MS), with
+      USB_APPROVE only one a signed row admits; any
       other sends no key until a person types on it the six digits the
       trusted screen shows, then Enter, within USB_HID_CONFIRM_S. This stops
       a device that poses as a keyboard to type commands: it can copy the ids

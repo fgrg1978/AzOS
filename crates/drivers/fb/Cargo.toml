@@ -18,6 +18,7 @@ panic-screen = []
 trusted-plane = ["dep:azos_arch_api"]
 
 [dependencies]
+azos_common = { workspace = true }
 # The barrier of the trusted plane (`trusted.rs`): the framebuffer may be a device's window.
 azos_arch_api = { workspace = true, optional = true }
 azos_limits = { package = "azos_limits_drivers", path = "../../core/limits/drivers" }

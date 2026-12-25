@@ -111,7 +111,7 @@ class PortRows(unittest.TestCase):
 X86_STUBS = r"""
 note() { echo "$*" >>"$CALLS"; }
 ok() { echo PASS; }; bad() { echo FAIL; }
-qemu_count() { echo 0; }
+qemu_wait() { :; }
 par_ready() { [ -n "${READY:-}" ] || note ready; READY=1; }
 stall_setup() { STALL_ARGS=(); }; stall_watch() { :; }; stall_settle() { :; }; stall_finish() { :; }; stall_report() { :; }
 x86_kernel_check() { [ "$(cat "$1.features")" = "$WANT_FEATS" ]; }
@@ -312,7 +312,7 @@ open(vol, "w").write("".join(f"{k} {v}\n" for k, v in files.items()))
 
 PRESET_STUBS = r"""
 ok() { echo PASS; }; bad() { echo FAIL; }; skip_row() { echo SKIP; }
-qemu_count() { echo 0; }; par_ready() { :; }
+qemu_wait() { :; }; par_ready() { :; }
 stall_setup() { STALL_ARGS=(); }; stall_watch() { :; }; stall_settle() { :; }; stall_finish() { :; }; stall_report() { :; }
 """
 

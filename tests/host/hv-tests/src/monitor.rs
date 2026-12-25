@@ -113,8 +113,17 @@ fn the_row_names_which_backend_sits_at_which_index() {
         assert_eq!(Backend::from_name(b.name().as_bytes()), Some(b));
         assert_eq!(Backend::from_code(b as u8), Some(b));
     }
-    assert_eq!(Backend::from_name(b"virtio-gpu"), None);
     assert_eq!(Backend::from_code(0), None);
+}
+
+/// Mutants: `hv-kept-backend-served`, `hv-kept-backend-number-taken`.
+#[test]
+fn kept_backends_are_unknown() {
+    for (n, (code, name)) in backend::RESERVED.into_iter().enumerate() {
+        assert_eq!((code as usize, code >> backend::KIND_BITS), (Backend::ALL.len() + 1 + n, 0), "{name}");
+        assert_eq!((Backend::from_code(code), Backend::from_name(name.as_bytes())), (None, None), "{name}");
+        assert_eq!(backend::pack(&[azos_topology::MaybeStr::from_bytes(name.as_bytes())]), 0, "{name}");
+    }
 }
 
 #[test]

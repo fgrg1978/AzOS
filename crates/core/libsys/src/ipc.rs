@@ -11,7 +11,7 @@ use azos_abi::syscall_nr::{
     IPC_ACCEPT_F_POLL, SYS_IPC_ACCEPT, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_IPC_REPLY_DELEGATE,
 };
 
-use super::{fast_accept_regs, fast_call_regs, fast_reply_accept_regs, invoke, syscall2, syscall6};
+use super::{fast_accept_regs, fast_call_regs, fast_reply_accept_regs, invoke_values, syscall2, syscall6};
 
 pub const WORDS: usize = 4;
 
@@ -55,7 +55,7 @@ fn request(handle: u64, endpoint: u64, words: Words, moved: u64) -> Request {
 /// May sleep up to about `RCU_STALL_TIMEOUT_MS` for a destroyed endpoint's slot to come back: a real-time task creates its endpoints before its loop.
 #[inline(always)]
 pub fn create_endpoint() -> Result<Cap<Endpoint>, IpcError> {
-    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_CREATE_ENDPOINT, [0; 4]).0;
+    let r = invoke_values::<DOMAIN_CREATE_ENDPOINT>(DOMAIN_SELF.to_word(), [0; 4]).0;
     if r > 0 {
         Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
     } else {
@@ -68,7 +68,7 @@ pub fn create_endpoint() -> Result<Cap<Endpoint>, IpcError> {
 /// `Refused` when nobody serves it, `Quota` when it has all the servers the kernel allows (one, unless it was built for more).
 #[inline(always)]
 pub fn join(ep: CapRef<'_, Endpoint>) -> Result<usize, IpcError> {
-    let r = invoke(ep.raw(), ENDPOINT_JOIN, [0; 4]).0;
+    let r = invoke_values::<ENDPOINT_JOIN>(ep.raw(), [0; 4]).0;
     if r > 0 { Ok(r as usize) } else { Err(ipc_error(r)) }
 }
 

@@ -4,7 +4,10 @@
 //! After `enable_cpu_caches`, a single-frame alloc or free touches only this hart's cache. `free_pages` still counts those frames, so a dry allocator can refuse while other harts hold some.
 
 use azos_arch::ArchPlatform as _;
-use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU8, AtomicUsize, Ordering};
+use core::marker::PhantomData;
+use core::mem::size_of;
+use core::num::NonZeroUsize;
+use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use azos_arch::PAGE_SIZE;
 use azos_sync::SpinLock;
@@ -12,7 +15,7 @@ use crate::addr::PhysAddr;
 use crate::page_owner::{self, Owner};
 use crate::buddy::{order_for, Buddy, Pcp, MAX_ORDER};
 use crate::numa::{CpuDomains, NodeMap};
-use crate::zone::{tag_frame, Zone, ZoneList, ZONES};
+use crate::zone::{self, tag_frame, Zone, ZoneList, ZONES};
 pub use crate::frame::Pfn;
 use crate::frame::{
     table_bytes, FrameDesc, FrameTable, F_ALLOCATED, F_CACHED, F_COMPRESSED, F_FREE, F_PINNED,
@@ -228,7 +231,7 @@ pub(crate) fn desc_of(phys: usize) -> Option<&'static FrameDesc> {
     table().of_phys(phys).map(|d| unsafe { &*(d as *const FrameDesc) })
 }
 
-/// Run `f` on the 4-aligned 32-bit word at `phys` of a frame the allocator describes; `None`, `f` not run, for any other address.
+/// Run `f` on the 4-aligned 32-bit word at `phys` of a frame the allocator describes, in use or not; `None`, `f` not run, for any other address.
 /// The caller keeps the frame alive across `f` and touches the word only as an atomic.
 pub(crate) fn with_frame_word<R>(phys: usize, f: impl FnOnce(&core::sync::atomic::AtomicU32) -> R) -> Option<R> {
     if phys % 4 != 0 || desc_of(phys & !(PAGE_SIZE - 1)).is_none() {
@@ -238,7 +241,7 @@ pub(crate) fn with_frame_word<R>(phys: usize, f: impl FnOnce(&core::sync::atomic
     Some(f(unsafe { &*(crate::addr::phys_to_virt(phys) as *const core::sync::atomic::AtomicU32) }))
 }
 
-/// [`with_frame_word`] for every 64-bit word of the frame at `phys`.
+/// [`with_frame_word`] for every 64-bit word of the frame at `phys`, which must be in use ([`whole_frame`]).
 pub(crate) fn with_frame_words<R>(phys: usize, f: impl FnOnce(&[core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) -> R) -> Option<R> {
     if !whole_frame(PhysAddr::new(phys)) {
         return None;
@@ -265,15 +268,63 @@ pub(crate) fn with_frame_read<R>(phys: usize, f: impl FnOnce(&[u8]) -> R) -> Opt
     Some(f(unsafe { core::slice::from_raw_parts(crate::addr::phys_to_virt(phys) as *const u8, PAGE_SIZE) }))
 }
 
-/// The words of a chunk page an owner holds at kernel address `va`, live while the owner keeps it; `None` for 0.
-#[inline(always)]
-pub(crate) fn page_words<'a>(va: usize) -> Option<&'a [core::sync::atomic::AtomicU64; PAGE_SIZE / 8]> {
-    if va == 0 {
-        return None;
+const PAGE_WORDS: usize = PAGE_SIZE / 8;
+
+/// A frame of zeros nobody reaches yet, for a [`PageCell`]. It does not free itself: its holder owes a charge for it too, and gives both back.
+#[must_use = "a page dropped here is never freed"]
+pub struct WordPage(NonZeroUsize);
+
+impl WordPage {
+    #[cfg_attr(feature = "page-owner", track_caller)]
+    pub(crate) fn zeroed() -> KResult<Self> {
+        let page = alloc_page()?;
+        NonZeroUsize::new(crate::addr::phys_to_virt(page.as_usize())).map(Self).ok_or(KernelError::InvalidArg)
     }
-    debug_assert!(va % PAGE_SIZE == 0 && desc_of(crate::addr::virt_to_phys(va)).is_some(), "pmm: words of {va:#x}, not a frame");
-    // SAFETY: a whole frame of the direct map, aligned for its words, which its owner keeps for `'a` (above).
-    Some(unsafe { &*(va as *const [core::sync::atomic::AtomicU64; PAGE_SIZE / 8]) })
+
+    /// The page's kernel address, its holder's to free.
+    pub(crate) fn hand_over(self) -> usize {
+        self.0.get()
+    }
+}
+
+/// The place of one page of words, empty while it is zero. Only a [`WordPage`] goes in, so a reader names no address.
+/// Who frees an unhooked page waits until no reference from `get` is left.
+#[repr(transparent)]
+pub(crate) struct PageCell<T>(AtomicUsize, PhantomData<T>);
+
+const _: () = assert!(size_of::<PageCell<AtomicU64>>() == 8);
+
+impl<T> PageCell<T> {
+    #[inline(always)]
+    fn load(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// The cell is empty: a page it held would be lost.
+    pub(crate) fn install(&self, page: WordPage) {
+        self.0.store(page.hand_over(), Ordering::Release);
+    }
+
+    /// Empty the cell. The page it held, the caller's to free.
+    pub(crate) fn unhook(&self) -> Option<WordPage> {
+        NonZeroUsize::new(self.0.swap(0, Ordering::AcqRel)).map(WordPage)
+    }
+}
+
+impl PageCell<AtomicU64> {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&[AtomicU64; PAGE_WORDS]> {
+        // SAFETY: 0, or a whole frame of the direct map that came zeroed in a `WordPage` and is freed after the last reference (type doc). All its words are atomic.
+        unsafe { (self.load() as *const [AtomicU64; PAGE_WORDS]).as_ref() }
+    }
+}
+
+impl PageCell<PageCell<AtomicU64>> {
+    #[inline(always)]
+    pub(crate) fn get(&self) -> Option<&[PageCell<AtomicU64>; PAGE_WORDS]> {
+        // SAFETY: as for a page of words: a cell is one (`repr(transparent)`), and a zero is an empty cell.
+        unsafe { (self.load() as *const [PageCell<AtomicU64>; PAGE_WORDS]).as_ref() }
+    }
 }
 
 /// Who allocated the frame (its last owner once free); `None` when never recorded or with `PMM_PAGE_OWNER` off.
@@ -846,8 +897,13 @@ fn zone_free(t: &FrameTable, idx: usize) -> bool {
     true
 }
 
+/// [`zone::bound`] of this machine.
+pub fn zone_bound(z: Zone) -> usize {
+    zone::bound(z, total_pages(), azos_limits::PMM_ZONE_MAX_PAGES as usize)
+}
+
 /// Its free list first, else a fresh frame tagged on the way out. `free_page` needs no zone.
-/// `OutOfMemory` at `PMM_ZONE_MAX_PAGES` with nothing free. With zones off, this is `alloc_page`.
+/// `OutOfMemory` at [`zone_bound`] with nothing free. With zones off, this is `alloc_page`.
 #[cfg_attr(feature = "page-owner", track_caller)]
 pub fn alloc_page_zone(z: Zone) -> KResult<PhysAddr> {
     if !zones_on() { return alloc_page(); }
@@ -861,7 +917,7 @@ pub fn alloc_page_zone(z: Zone) -> KResult<PhysAddr> {
             zero_new_page(a);
             return Ok(a);
         }
-        if !l.grow(azos_limits::PMM_ZONE_MAX_PAGES as usize) {
+        if !l.grow(zone_bound(z)) {
             return Err(KernelError::OutOfMemory);
         }
     }
@@ -879,7 +935,7 @@ pub fn alloc_page_zone(z: Zone) -> KResult<PhysAddr> {
 }
 
 /// `n` contiguous zeroed frames of zone `z`: a pooled run of the zone first, else a fresh run tagged on the way out. [`free_run`] gives the run back to the zone.
-/// `OutOfMemory` when growing by `n` would pass `PMM_ZONE_MAX_PAGES` and no pooled run fits. With zones off, this is `alloc_contiguous`.
+/// `OutOfMemory` when growing by `n` would pass [`zone_bound`] and no pooled run fits. With zones off, this is `alloc_contiguous`.
 #[cfg_attr(feature = "page-owner", track_caller)]
 pub fn alloc_run_zone(z: Zone, n: usize) -> KResult<PhysAddr> {
     if n == 1 { return alloc_page_zone(z); }
@@ -894,7 +950,7 @@ pub fn alloc_run_zone(z: Zone, n: usize) -> KResult<PhysAddr> {
             zero_run(a, n);
             return Ok(a);
         }
-        if !l.grow_by(n, azos_limits::PMM_ZONE_MAX_PAGES as usize) {
+        if !l.grow_by(n, zone_bound(z)) {
             return Err(KernelError::OutOfMemory);
         }
     }
@@ -935,6 +991,7 @@ fn zone_free_run(t: &FrameTable, i0: usize, n: usize) -> bool {
     true
 }
 
+/// Its frames in nobody's use, and all it owns.
 pub fn zone_pages(z: Zone) -> (usize, usize) {
     let l = ZONE_LISTS[z.index()].lock_irqsave();
     (l.pooled(), l.total())
@@ -1024,9 +1081,9 @@ impl NewFrames {
         Ok(Self { first, n })
     }
 
-    /// One frame holding what the frame at `phys` holds, as [`copy_frame`]. `InvalidArg`: `phys` is not a frame of the allocator.
+    /// One frame holding what the frame at `phys` holds, as [`copy_frame`]. `InvalidArg`: `phys` is not a frame in use.
     #[cfg_attr(feature = "page-owner", track_caller)]
-    pub fn copy_of(phys: usize) -> KResult<Self> {
+    pub(crate) fn copy_of(phys: usize) -> KResult<Self> {
         let from = PhysAddr::new(phys);
         if !whole_frame(from) {
             return Err(KernelError::InvalidArg);
@@ -1095,13 +1152,14 @@ pub fn free_bytes(bytes: &'static mut [u8]) {
     free_each(PhysAddr::new(crate::addr::virt_to_phys(bytes.as_ptr() as usize)), bytes.len() / PAGE_SIZE);
 }
 
+/// The start of a managed frame in use: allocated, or reserved since boot. A free or a cached one is the next allocation's. Whose frame it is, the caller answers for.
 fn whole_frame(p: PhysAddr) -> bool {
-    p.is_page_aligned() && desc_of(p.as_usize()).is_some()
+    p.is_page_aligned() && frame_state(p.as_usize()).is_some_and(|f| f & (F_FREE | F_CACHED) == 0)
 }
 
-/// The bytes of one managed frame into another. The caller keeps both, and nobody writes them meanwhile.
-pub fn copy_frame(from: PhysAddr, to: PhysAddr) {
-    assert!(from != to && whole_frame(from) && whole_frame(to), "pmm: a copy between frames that are not two of the allocator's");
+/// The bytes of one frame in use into another. The caller keeps both, and nobody writes them meanwhile.
+pub(crate) fn copy_frame(from: PhysAddr, to: PhysAddr) {
+    assert!(from != to && whole_frame(from) && whole_frame(to), "pmm: a copy between what are not two frames in use");
     // SAFETY: two whole frames of RAM (above), both in the direct map.
     unsafe {
         core::ptr::copy_nonoverlapping(crate::addr::phys_to_virt(from.as_usize()) as *const u8, crate::addr::phys_to_virt(to.as_usize()) as *mut u8, PAGE_SIZE);
@@ -1230,7 +1288,10 @@ fn zero_new_page(addr: PhysAddr) {
     }
 }
 
-pub fn zero_frame(addr: PhysAddr) {
+/// For the holder of an allocated frame. Any other address is a bug of this kernel and halts it: zeros there would be somebody else's bytes.
+pub(crate) fn zero_frame(addr: PhysAddr) {
+    let held = frame_state(addr.as_usize()).is_some_and(|f| f & F_ALLOCATED != 0);
+    assert!(held, "pmm: zeroing what is not an allocated frame");
     zero_new_page(addr)
 }
 
@@ -1372,6 +1433,11 @@ pub fn total_pages() -> usize {
 
 pub fn managed_range() -> (usize, usize) {
     (FIRST_PFN.load(Ordering::Relaxed) * PAGE_SIZE, FRAME_COUNT.load(Ordering::Relaxed) * PAGE_SIZE)
+}
+
+/// The physical range `[start, end)` of the frame descriptors, reserved for good.
+pub fn descriptor_span() -> (usize, usize) {
+    (crate::addr::virt_to_phys(DESCS.load(Ordering::Relaxed) as usize), RESERVED_FLOOR.load(Ordering::Relaxed))
 }
 
 /// Lists, every hart's cache and every zone free list. A zone's free frames count as free and stay out of the other types' reach.

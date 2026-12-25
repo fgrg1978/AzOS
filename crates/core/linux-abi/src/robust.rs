@@ -18,7 +18,7 @@ pub trait RobustMem {
     /// Swap `old` for `new` at a 4-aligned `addr`. `Ok(())` on success, `Err(Some(current))` if the word changed, `Err(None)` if it cannot be written.
     fn cas_u32(&mut self, addr: u64, old: u32, new: u32) -> Result<(), Option<u32>>;
     fn wake_one(&mut self, addr: u64);
-    /// Pointer bit 0 marks this thread. `Some(woke)` when Kconfig `FUTEX_PI` is on: write `FUTEX_OWNER_DIED` and hand the word to the top waiter. `None` leaves the word to this walk. With PI off, nobody sleeps on it.
+    /// Pointer bit 0 marks this thread. `Some(woke)` when Kconfig `FUTEX_PI` is on: write `FUTEX_OWNER_DIED` and hand the word to the top waiter, or leave both to that waiter when the word cannot be written. `None` leaves the word to this walk. With PI off, nobody sleeps on it.
     fn pi_owner_died(&mut self, _addr: u64) -> Option<bool> {
         None
     }
@@ -36,14 +36,16 @@ fn word_death(mem: &mut impl RobustMem, uaddr: u64, tid: u32, pi: bool, pending:
     if uaddr & 3 != 0 {
         return;
     }
-    let Some(mut uval) = mem.read_u32(uaddr) else { return };
-    if pi && uval & FUTEX_TID_MASK == tid {
+    let seen = mem.read_u32(uaddr);
+    // Whose an unreadable PI word is, the kernel's own state tells.
+    if pi && seen.is_none_or(|v| v & FUTEX_TID_MASK == tid) {
         if let Some(woke) = mem.pi_owner_died(uaddr) {
             w.owner_died += 1;
             w.woken += woke as u32;
             return;
         }
     }
+    let Some(mut uval) = seen else { return };
     loop {
         if pending && !pi && uval == 0 {
             mem.wake_one(uaddr);

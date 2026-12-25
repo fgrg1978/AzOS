@@ -51,7 +51,7 @@ Source: `crates/core/energy/src/model.rs`, `crates/core/energy/src/dt.rs`, `crat
 
 ## Utilisation
 
-With `ENERGY`, the scheduler tracks how busy each task and each CPU has been. A signal is a `UtilState`; the value is on `SCALE` (1024 = running all the time). It is updated at dispatch and switch-out (`energy::on_switch`, including the direct IPC hand-off and the first dispatch) and at the tick (`energy::on_tick`). A wake-up updates nothing; a reader that needs the value now asks `task_util` or `cpu_util_at`, which project the signal forward without writing it. A task's signal is written only by the hart that switches it in or out or ticks it. Idle tasks are not tracked.
+With `ENERGY`, the scheduler tracks how busy each task and each CPU has been. A signal is a `UtilState`; the value is on `SCALE` (1024 = running all the time). It is updated at dispatch and switch-out (`energy::on_switch`, including the direct IPC hand-off and the first dispatch) and at the tick (`energy::on_tick`). A wake-up updates nothing; a reader that needs the value now asks `task_util` or `cpu_util_at`, which project the signal forward without writing it. A task's signal is written only by the hart that switches it in or out or ticks it, and a reader on another hart copies one whole write of it (`whole.rs`). Idle tasks are not tracked.
 
 Two trackers exist, chosen by Kconfig (`ENERGY_UTIL_WINDOW`, `ENERGY_UTIL_PELT`); both do O(1) work per update:
 
@@ -391,16 +391,20 @@ gates      enabled; the platform can sleep and come back; no system power
            online; the caller holds a wake source, and no line of its own
            waits for its acknowledgement
 record     Rule::Suspend, Admit, state ENTER
-notify     ring-3 drivers take their devices down, while they can run; the
+freeze     user tasks stop at their next return to user mode; the servers of
+           the device endpoints below, and the rows they call, run on
+storage    the mounted volumes are synced, then the file write-back and swap
+           are held, while every driver still runs (suspend to idle: synced
+           only)
+notify     ring-3 drivers take their devices down, then stop as well; the
            assertions and the live effects are read again after it
-freeze     user tasks stop at their next return to user mode
-quiesce    devices go down (suspend to idle: the volumes are synced only)
+quiesce    kernel devices go down (suspend to idle: none)
 save       CPU and interrupt state the sleep will not keep; a wake source
            that fired by now undoes the steps (WakePending)
 enter      the sleep; a partial wake is recorded (state WAKE_PARTIAL), its
            set runs, and once it is idle the machine goes down again (state
            REDARK), until a full wake
-restore, unquiesce, thaw, unnotify    in reverse
+restore, unquiesce, thaw, unnotify, storage    in reverse
 boot clock the slept time is added to the boot offset
 record     Rule::Suspend, Admit, state RESUME
 ```
@@ -430,7 +434,9 @@ The record states are `ENTER` (1), `RESUME` (2, the milliseconds slept above the
 
 ### Ring-3 drivers
 
-`notify` is a `DevicePower::suspend` call to every endpoint whose signed name is a device's (`endpoint.pm-<class>-<device>`) and that has a server, in the order of the endpoint table, made by the kernel with a badge of its own (`azos_syscall::suspend_notice`, `kcall::call_named_badged`): the caller of `suspend` lends no right to it and cannot leave a driver out. A device that was suspended before is left as it is. The first that stays up refuses the suspend; the ones already down are resumed, and so is that one, whose suspend may land late. The caller waits for each driver in turn, at most `POWER_DEVICE_ANSWER_MS`. `unnotify` resumes them in reverse order. A driver whose device is used between the notice and the freeze, or by a partial wake, resumes it as on any use.
+`notify` is a `DevicePower::suspend` call to every endpoint whose signed name is a device's (`endpoint.pm-<class>-<device>`) and that has a server, in the order of the endpoint table, made by the kernel with a badge of its own (`azos_syscall::suspend_notice`, `kcall::call_named_badged`): the caller of `suspend` lends no right to it and cannot leave a driver out. A device that was suspended before is left as it is. The first that stays up refuses the suspend; the ones already down are resumed, and so is that one, whose suspend may land late. The caller waits for each driver in turn, at most `POWER_DEVICE_ANSWER_MS`. `unnotify` resumes them in reverse order. A driver whose device is used by a partial wake resumes it as on any use.
+
+The programs stop before the sync, so nothing one of them writes from user mode is left in RAM only for the length of the sleep; a write that was already in the kernel when the freeze began ends there, and what it dirtied after the sync waits for the resume. The servers the notice goes to are not stopped with them (`freezer::let_run`): they answer the volumes' last writes and the notice, and what they call over fast IPC runs too. A driver that serves no device endpoint stops with the programs. While swap is held a page of a driver that is on the medium cannot come back, so a driver that needs one does not answer in time and the suspend is refused.
 
 ### The freezer
 

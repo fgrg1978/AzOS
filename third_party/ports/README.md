@@ -10,9 +10,11 @@ dependencies are in `third_party/vendor` (`userspace/lib/tls-probe/vendor.py`).
 | `ripgrep` | https://github.com/BurntSushi/ripgrep (`rg`) | 15.2.0 | Unlicense OR MIT |
 | `fd-find` | https://github.com/sharkdp/fd (`fd`) | 10.5.2 | MIT OR Apache-2.0 |
 | `kibi` | https://github.com/ilai-deutel/kibi | 0.3.3 | MIT OR Apache-2.0 |
+| `uutils` | https://github.com/uutils/coreutils (`basename`, `cat`, `dirname`, `false`, `pwd`, `true`) | 0.13.0 | MIT |
 
-The files are the crates.io packages with these changes, none of which touches
-a source file:
+`uutils` holds only the programs around the commands, which are crates in `third_party/vendor`
+and `third_party/patches`. The files of the others are the crates.io packages with these changes,
+none of which touches a source file:
 
 - tests, docs, benchmarks, scripts and changelogs are not kept;
 - `[dev-dependencies]` and `[[test]]` are removed, so test-only crates are not vendored;
@@ -33,7 +35,7 @@ Changes to sources are in later commits, each with the reason.
 ## Source changes for `*-unknown-azos`
 
 The target has no `unix` and no `windows` cfg. Each change is the smallest one that
-makes the program build there; `make ports` builds all three for the three ISAs.
+makes the program build there; `make ports` builds all of them for the three ISAs.
 
 - ripgrep: no source change (it builds as published; `memmap2` falls back to its stub). The `pcre2` feature
   is gone from its manifest and `grep` is taken from `third_party/patches/grep` (the same crate
@@ -69,3 +71,16 @@ takes the focus back it revokes the badge and puts the shell's mode back, so an 
 stopped in raw mode leaves a cooked terminal. Its boot rows (`sh: kibi edits and saves a
 file`, and the canary whose terminal server leaves the mode behind) are arm-phase rows
 (`CI_KIBI=1`).
+
+The six commands of `uutils` are on every volume that carries `COREUTIL.ELF`, in one of two
+shapes (Kconfig `UUTILS_EACH`, the default, or `UUTILS_ONE`):
+
+| | An image per command | One image, `UUTILS.ELF` |
+|---|---|---|
+| `cat` | `/` to look and read, the folder the shell lends, `entropy` | the row of all six |
+| `true`, `false`, `pwd`, `basename`, `dirname` | `entropy`, the allocator's key; no folder can be lent, and the seccomp row has no call that opens a file | run with the row `cat` needs; the shell lends them no folder, and nothing takes `/` from them |
+
+`/` stays in `cat`'s row because a program with no folder of its own to work in (the shell at `/`,
+a login over SSH) has no other way to a file: `/` itself cannot be lent. The texts are English
+only: `third_party/patches/uucore` reads them from the upstream `en-US.ftl` files and links
+neither Fluent nor ICU. Boot row: `sh: commands from uutils`.

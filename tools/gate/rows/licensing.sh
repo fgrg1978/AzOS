@@ -22,5 +22,14 @@ model_licenses_row() { # <label> <canary: 0|1>
 }
 ci_row "licence: model table" model_licenses_row "licence: model table" 0
 ci_row "licence: model table canary" model_licenses_row "licence: model table canary" 1
+third_party_lint_row() { # <label> <args>
+    local label="$1" args="$2" out
+    printf "  %-26s" "${label}..."
+    if out="$(python3 "${REPO_ROOT}/tools/lint/third_party_lint.py" $args 2>&1)"; then ok
+    else bad; printf '%s\n' "$out" | sed -n '1,6p' | sed 's/^/      /'; fi
+}
+ci_row "licence: third-party lint" third_party_lint_row "licence: third-party lint" ""
+ci_row "licence: third-party lint canary" third_party_lint_row "licence: third-party lint canary" "--self-test"
+ci_row "third_party: submodule == pin" third_party_lint_row "third_party: submodule == pin" "--pin"
 } # gate rows
 

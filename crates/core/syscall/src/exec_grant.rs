@@ -97,8 +97,8 @@ pub fn sys_lookup(name_ptr: u64, len: u64) -> i64 {
     }
     let mut buf = [0u8; TARGET_MAX];
     let name = &mut buf[..len as usize];
-    if azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name).is_err() {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name) {
+        return e.to_syscall_ret();
     }
     let resource = match parse(name) {
         Some(Target::Image(image)) => azos_ipc::launch_cap::launch_resource_of(image),
@@ -139,7 +139,7 @@ pub fn record(tid: u32, site: Site, basis: Basis, digest: &[u8; 32]) -> u64 {
     )
 }
 
-/// The record of a Linux module refused a place in the server's executable
+/// The record of a module refused a place in its host's executable
 /// space: `first` is the digest prefix for [`Basis::ModuleUnlisted`] and the
 /// address asked for the others. Canary `module-refusal-silent-canary`: the
 /// refusal leaves a console line and an errno only, as before.

@@ -115,68 +115,97 @@ impl Wire for Policy {
 pub trait Keys {
     /// Make a key of `policy` and return its handle. A zero `name` with `backend::VOLATILE` draws a fresh secret. A non-zero `name` with a deriving backend derives it from that root: the same name, owner, purpose and envelope give the same key at every boot, and opening it again returns the same handle when the owner already has this policy.
     /// A name with the volatile backend, or no name with another, is `BAD_ARGUMENT`. Needs `WRITE`.
+    #[op = 1]
     fn generate(&mut self, name: [u64; NAME_WORDS], policy: Policy) -> Out<u32>;
 
     /// Bring a 32-byte secret of the caller's own in as a volatile key of `policy` (no name, `backend::VOLATILE`). Needs `WRITE`.
+    #[op = 2]
     fn import(&mut self, policy: Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32>;
 
     /// A volatile child of the `purpose::DERIVE` key `parent`, named by `label`. The same parent and label give the same secret. The envelope is the parent's or narrower, and the child does not outlive the parent (`ttl_s` of 0 asks for the parent's remainder).
     /// Needs `WRITE` and a parent that allows `derive`.
+    #[op = 3]
     fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32>;
 
     /// Public key of the `purpose::SIGN` key `key`, four little-endian words. Not a use of the secret, so it is not counted against `max_uses`. Needs `READ`.
+    #[op = 4]
     fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]>;
 
     /// Sign with the `purpose::SIGN` key `key`. The message is the first `len` bytes (1..=[`SIGN_MSG_MAX`]) of `buf`. The signature (Ed25519, [`SIG_BYTES`] bytes) replaces them. The answer is that length.
     /// `UNSUPPORTED` for a buffer the kernel cannot touch as one piece. Needs `READ`.
+    #[op = 5]
     fn sign(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32>;
 
     /// Seal the 32-byte `data` under the `purpose::SEAL` key `key`. The answer is those bytes encrypted and a 16-byte tag. Deterministic. Needs `READ`.
+    #[op = 6]
     fn seal(&mut self, key: u32, data: [u64; BLOCK_WORDS]) -> Out<[u64; SEALED_WORDS]>;
 
     /// Open a block [`Keys::seal`] made under the same key. `DENIED` is a refused use. A block that does not open is `BAD_ARGUMENT`, and the use is counted. Needs `READ`.
+    #[op = 7]
     fn unseal(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<[u64; BLOCK_WORDS]>;
 
     /// Wrap `target`, which must be `wrappable`, under the `purpose::WRAP` key `key`. The answer is the target's secret sealed under `key`, bound to the target's purpose. Needs `EXEC`.
+    #[op = 8]
     fn wrap(&mut self, key: u32, target: u32) -> Out<[u64; SEALED_WORDS]>;
 
     /// A wrapped key, brought back. The new volatile key has the purpose it was wrapped with, the owner's envelope, the wrapping key's remaining time, and is not wrappable.
     /// `BAD_ARGUMENT` for a block that does not open under `key`. Needs `WRITE`.
+    #[op = 9]
     fn unwrap(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<u32>;
 
     /// Wipe the key and free its handle. Only the owner may, and an image-bound key only from that image. Needs `WRITE` of the capability, not of the system: allowed while contained.
+    #[op = 10]
     fn destroy(&mut self, key: u32) -> Out<()>;
 
     /// Log `user` in on the console with `credential`: 32 bytes the caller made of what was typed. The terminal server hashes the line. The typed text never reaches here. The `[login.NAME]` row of the signed topology lists the public part of the Ed25519 key that credential derives on this board (`azos_crypto::keystore::login_public`: the board's root, the user's root and name, the credential). No secret and no hash of one is stored.
     /// The answer is the user's root (`owner_root`, never 0): the principal, 64 opaque bits compared for equality only, stable, not a position and never reused. The caller's Domain holds a one-shot login grant: the next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts that session and spends the grant, which also lapses with time. With no `[login.NAME]` row nobody is enrolled, the console session is the system's, and an empty `user` is admitted with root 0 and recorded. Once any user is enrolled an empty `user` is refused.
     /// `DENIED`: unknown user, an account this device does not hold, or a credential that does not verify (the same answer, the same work), or locked after too many failures. A `login` record (`Rule::Login`, method 4 local console) is written for every call, a refusal durably. `BAD_ARGUMENT`: not a login name. `NOT_READY`: the board holds no root, or no signed topology is loaded. A table that cannot be read is not one with nobody in it. Needs `EXEC`.
+    #[op = 11]
     fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64>;
 
     /// A decision the SSH server took, recorded as the kernel's own `login` record (`Rule::Login`) in the sealed security log, as the console's is. `kind` is [`report_kind::KEY`] (a public-key login: the signature verified against an authorized key, or not), [`report_kind::KEX`] (a key exchange refused) or [`report_kind::REQUEST`] (a request refused).
     /// `admitted` non-zero means admitted, and only a key login can be. `attempt` is the refusals before it on the connection. `reason` is 0 admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed. A key exchange or request refusal is always 3. `user` is the login name, or zero when there is none. A name that is not a login name counts as none.
     /// The record names the `[login.NAME]` row when `user` is listed there (its topology row id), and nothing when it is not. A name a client made up is not recorded as one. An admitted key login also opens the caller's session of that user ([`Keys::login_grant`]). Another kind or reason, or an admitted login of a name the topology does not list, is refused. Grants nothing by itself. Needs `WRITE`.
+    #[op = 12]
     fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()>;
 
     /// Arm the one-shot grant of the caller's Domain for `user`, the user of the open key session ([`Keys::login_report`] admitted). The next `SYS_SPAWN_EX` with `SPAWN_F_USER` starts an image as that user's session and spends it, as the console login's does. The answer is the user's root. One command, one grant.
     /// `DENIED`: no session is open for that user (never reported admitted, another user's, dropped, or opened by another task). `BAD_ARGUMENT`: not a login name. `NOT_READY`: the Domain cannot hold a grant. Needs `WRITE`.
+    #[op = 13]
     fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64>;
 
     /// Drop the caller's unspent Domain grant (a spawn that failed after the credential was admitted must not leave it). A non-zero `end_session` also closes its key session and discards any pending exchange or proof. Always `ok` for a holder of `WRITE` or `EXEC`.
+    #[op = 14]
     fn login_drop(&mut self, end_session: u32) -> Out<()>;
 
-    /// Show the kernel the client's public-key login signature (RFC 4252 section 7) in [`PROOF_BYTES`] of `buf`: the ssh-ed25519 key, the SSH session id, the signature. It must verify, by a key the user's `[login.NAME]` row lists, over the session id of this task's last [`Keys::sign_kex`], not proved yet, or `DENIED`; then the next admitted [`Keys::login_report`] of this task for that user is accepted, once. `BAD_ARGUMENT`: not a login name. `UNSUPPORTED`: a buffer the kernel cannot touch as one piece. Needs `WRITE`.
+    /// Show the kernel the client's public-key login signature (RFC 4252 section 7) in [`PROOF_BYTES`] of `buf`: the ssh-ed25519 key, the SSH session id, the signature. It must verify, by a key the user's `[login.NAME]` row lists or the one [`Keys::ssh_key`] gave it, over the session id of this task's last [`Keys::sign_kex`], not proved yet, or `DENIED`; then the next admitted [`Keys::login_report`] of this task for that user is accepted, once. `BAD_ARGUMENT`: not a login name. `UNSUPPORTED`: a buffer the kernel cannot touch as one piece. Needs `WRITE`.
+    #[op = 15]
     fn login_prove(&mut self, buf: Cap<KeyBuf>, user: [u64; NAME_WORDS]) -> Out<()>;
 
     /// Begin a new exchange, discarding the caller's previous cookie, witness and pending proof. Return a fresh random cookie, [`COOKIE_BYTES`] little-endian, for the server KEXINIT. `NOT_READY`: the pool is unseeded. `BUSY`: every task slot of the exchange state is in use. Needs `WRITE`.
+    #[op = 16]
     fn kex_cookie(&mut self) -> Out<[u64; 2]>;
 
     /// Sign the SSH exchange hash (RFC 4253 section 8) with the `purpose::SIGN` key `key`. `buf` holds the hash's input, the first `len` bytes (1..=[`KEX_INPUT_MAX`]); the kernel hashes it with SHA-256 and signs that. The fourth string, the server KEXINIT, must carry the caller's [`Keys::kex_cookie`], which this call spends; the hash becomes the session id [`Keys::login_prove`] accepts. The signature replaces the input; the answer is its length.
     /// `DENIED`: no cookie, or not in the input. `UNSUPPORTED` for a buffer the kernel cannot touch as one piece (an input over one page needs a contiguous object). Needs `READ`.
+    #[op = 17]
     fn sign_kex(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32>;
 
     /// Make `user` the first user of a device whose topology lists none, with `credential` as [`Keys::login`] takes it and `code`, the code on the device's label. The answer is the user's root and the caller's Domain holds the one-shot grant, as after a login.
     /// An empty `user` asks: 0, a first user can be made. `UNSUPPORTED`: the build opens a console with no user (Kconfig `CONSOLE_FIRST_USER` off). `NO_RESOURCE`: there is a user already. `DENIED`: a wrong code, or locked after too many. `NOT_READY`: the board has no root, its record of the first user is not one it sealed, or it could not keep the user. Needs `EXEC`.
+    #[op = 18]
     fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64>;
+
+    /// Give the user [`Keys::first_user`] made the ssh-ed25519 public key `key` in place of the one it has, or none with zeros. It spends the grant [`Keys::login`] armed for that user, whatever the answer, so the credential was just checked. The key is on the medium before the answer, the view `inspect.logins` then lists it, and the user logs in over SSH with it ([`Keys::login_prove`]). What the key before it opened ends. A `login` record is written after the medium's answer for every call that may be served, an admission only for a change that was kept.
+    /// `DENIED`: no grant, or another user's. `REFUSED`: a new key under containment. `BAD_ARGUMENT`: not a key, or one of small order. `NO_RESOURCE`: the device made no user, its account is erased, or a `[login.NAME]` row lists the name. `BUSY`: the records are being written, nothing changed. `NOT_READY`: the medium did not confirm it, and no key is listed until a boot reads it back. `FAULT`: the write failed, or the TPM did not count the change, and the key before it, also one that was to be removed, may count again from the next boot: do it again. `UNSUPPORTED`: Kconfig `CONSOLE_FIRST_USER` off. Needs `EXEC`.
+    #[op = 19]
+    fn ssh_key(&mut self, key: [u64; BLOCK_WORDS]) -> Out<()>;
+
+    /// An administrator's answer about the USB device `device` that waits for one (Kconfig `USB_APPROVE`): `yes` 1 lets it in until it leaves its port or is reset, 0 refuses it. `device` is the `claim` the inspect tree shows, which another device, or the same one plugged in again, does not have.
+    /// It spends the one-shot grant of the caller's Domain, so the passphrase was given to [`Keys::login`] just before: one login, one answer, and no session.
+    /// `DENIED`: no grant, or its user is no administrator (`admin = true` in `[login.NAME]`, or the user the device made while no row lists one). `GONE`: that device left. `NO_RESOURCE`: nobody asks about it, or it was answered. `BAD_ARGUMENT`: another `yes`. `UNSUPPORTED`: the build asks about no device. Needs `EXEC`.
+    #[op = 20]
+    fn device_answer(&mut self, device: u64, yes: u32) -> Out<()>;
 }
 
 pub use azos_abi::keys_ops::{op, LOGIN_OPS, SIGNER_OPS, SSH_OPS};

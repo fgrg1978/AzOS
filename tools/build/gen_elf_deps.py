@@ -44,7 +44,7 @@ def cargo_rules(text):
         target, deps, recipe = match.groups()
         var = re.search(r"\bcd (\$\(\w+_DIR\)) .*\$\((?:USPACE_BUILD|MLSRV_\w+_BUILD)\)", recipe)
         if not var:
-            cargo = re.search(r"\$\((PKGD|TLSPROBE|RPCQUIC)_CARGO\)", recipe)
+            cargo = re.search(r"\$\((PKGD|TLSPROBE|RPCQUIC|SSHD)_CARGO\)", recipe)
             if cargo:
                 yield target, deps, f"$({cargo[1]}_DIR)"
                 continue
@@ -83,7 +83,7 @@ def closure(root, directory):
     cmd = ["cargo", "metadata", "--offline", "--locked", "--format-version", "1",
            "--all-features", "--manifest-path", str(manifest)]
     vendored = directory.startswith("third_party/ports/") or Path(directory).name in {
-        "pkgd", "tls-probe", "rpcquic",
+        "pkgd", "tls-probe", "rpcquic", "sshd",
     }
     if vendored:
         cmd += ["--config", 'source.crates-io.replace-with="azos-vendor"',

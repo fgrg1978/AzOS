@@ -1089,6 +1089,15 @@ config KIBI_WORK_PAGES
     range 0 1048576
     default 448
 
+config UUTILS_WORK_PAGES
+    int "Commands from uutils: option parser and buffers (4 KiB working pages)" if USERSPACE_COREUTIL
+    range 0 1048576
+    default 128
+    help
+      Added to the image of each command of third_party/ports/uutils (cat,
+      true, false, pwd, basename, dirname), whether it has an image of its
+      own or shares one.
+
 config PKGD_WORK_PAGES
     int "PKGD.ELF TLS handshake heap (4 KiB working pages)" if USERSPACE_PKGD
     range 0 1048576
@@ -1100,9 +1109,9 @@ config RPCQUIC_WORK_PAGES
     default 768
 
 config SSHD_WORK_PAGES
-    int "SSHD.ELF session heap and pipe mappings (4 KiB working pages)" if USERSPACE_SSHD
+    int "SSHD.ELF session heap, packet buffers and pipe mappings (4 KiB working pages)" if USERSPACE_SSHD
     range 0 1048576
-    default 128
+    default 160
 
 config ZENOHD_WORK_PAGES
     int "ZENOHD.ELF codec heap and link buffers (4 KiB working pages)" if USERSPACE_ZENOHD
@@ -1128,21 +1137,10 @@ config AUDIOD_WORK_PAGES
     range 0 1048576
     default 144
 
-config LXSRV_WORK_PAGES
-    int "LXSRV.ELF module mappings and host allocator (4 KiB working pages)" if USERSPACE_LXSRV
-    depends on LX_SERVER_SKELETON
-    range 0 1048576
-    default 96
-
 config CAPTEST_WORK_PAGES
     int "CAPTEST.ELF capability test mappings (4 KiB working pages)" if USERSPACE_CAPTEST
     range 0 1048576
     default 480
-
-config HELLOC_WORK_PAGES
-    int "HELLOC.ELF TLS block and libc heap (4 KiB working pages)" if PERSONALITY_LINUX
-    range 0 1048576
-    default 80
 
 config STRESS_RUN
     bool "Start the stress program at boot"

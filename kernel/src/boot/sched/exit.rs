@@ -154,13 +154,13 @@ pub(super) fn task_release_all_resources(tid: u32) {
             kprintln!("[FS] reclaimed {} fd(s) from task {}", freed, tid);
         }
     }
-    // A module host's (Linux or `.az`) unused verification token goes with its
+    // A module host's unused verification token goes with its
     // process: a live one is never evicted, so a dead one would hold its slot.
-    #[cfg(any(feature = "lx-server", feature = "az-modules"))]
+    #[cfg(feature = "az-modules")]
     {
         let tokens = azos_syscall::module_ops::module_tokens_release(tid);
         if tokens > 0 {
-            kprintln!("[LX] dropped {} module token(s) with task {}", tokens, tid);
+            kprintln!("[AZ] dropped {} module token(s) with task {}", tokens, tid);
         }
     }
     azos_sched::prof::add(19, t_ph);

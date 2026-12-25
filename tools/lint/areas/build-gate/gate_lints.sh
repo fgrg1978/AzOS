@@ -81,19 +81,6 @@ lint "limits presence lint" && { printf "  %-26s" "limits presence lint..."; if 
 # gate-slot: api_surface_lint 90
 # A build script reads CARGO_MANIFEST_DIR at run time (tools/lint/build_script_paths_lint.py).
 lint "build script paths lint" && { printf "  %-26s" "build script paths lint..."; if out="$(python3 tools/lint/build_script_paths_lint.py --self-test 2>&1 && python3 tools/lint/build_script_paths_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
-# gate-slot: api_surface_lint 130
-# The foreign driver environment lint (tools/lint/driver_env_lint.py), as the gate's rows do.
-if lint "driver env lint"; then
-    printf "  %-26s" "driver env lint..."
-    if out="$(python3 tools/lint/driver_env_lint.py --self-test 2>&1)" \
-       && out="$(python3 tools/lint/driver_env_lint.py 2>&1)"; then
-        echo ok
-    else
-        echo FAIL; fail=1
-        printf '%s\n' "$out" | red_head
-    fi
-fi
-
 # gate-slot: api_surface_lint 180
 # Native-not-Unix ratchets (tools/lint/native_not_unix.py): source, libsys and doc counts at their
 # baseline (tools/lint/native_not_unix.tsv); the kernel symbol part runs when `make native-not-unix` left its ELFs.
@@ -124,7 +111,7 @@ fi
 
 # gate-slot: facade_bypass 60
 # No native crate (relobj, azmod, the kit, the kernel with every feature, the .az host) reaches a crate
-# of the Linux layer under crates/drivers/lx/ (tools/lint/native_lx_free_lint.py).
+# of the Linux layer (tools/lint/native_lx_free_lint.py).
 if lint "native lx-free lint"; then
     printf "  %-26s" "native lx-free lint..."
     if out="$(python3 tools/lint/native_lx_free_lint.py --self-test 2>&1)" \
@@ -251,8 +238,7 @@ lint "area tables, ELF deps" && { printf "  %-26s" "area tables, ELF deps..."; i
 lint "buildq, compile plan" && { printf "  %-26s" "buildq, compile plan..."; if out="$(bash tools/dev/buildq --self-test 2>&1 && python3 tools/gate/compile_plan.py --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 440
 # The Kconfig option index (tools/build/gen_config_index.py --check: Documentation/config.md's table
-# is what the Kconfig tree declares; regenerate with it when a symbol changes), the Zbc CRC fold constants crates/drivers/lx/glue/lxbase.c carries
-# (tools/build/lx_kbuild/zbc_crc_constants.py), and the absolute-claim scanner (tools/lint/claims_check.sh,
+# is what the Kconfig tree declares; regenerate with it when a symbol changes) and the absolute-claim scanner (tools/lint/claims_check.sh,
 # a review aid: its self-test only, the scan of the tree is by hand).
 lint "config index" && { printf "  %-26s" "config index..."; if out="$(python3 tools/build/gen_config_index.py --self-test 2>&1 && python3 tools/dev/config_doc_hint.py --self-test 2>&1 && python3 tools/build/gen_config_index.py --check 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 470

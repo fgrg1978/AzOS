@@ -163,7 +163,7 @@ fn release_objects(n: usize) -> isize {
     let mut refused = 0;
     for o in &OBJECTS[..n] {
         let w = o.swap(0, Ordering::AcqRel);
-        if w == 0 || sys::mem::release(w as sys::HandleWord).is_err() {
+        if !sys::Cap::from_raw(w as sys::HandleWord).is_some_and(|c| sys::mem::release(c).is_ok()) {
             refused += 1;
         }
     }

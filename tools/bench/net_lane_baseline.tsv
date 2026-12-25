@@ -1,3 +1,5 @@
 # vsbench network lanes, ns/op = instructions under -icount shift=0 (tools/bench/net_lane_gate.py)
-# To be recorded from the tree before the queue pair,
-# at the start of the test phase: `net_lane_gate.py record rv|arm <logs>`.
+# Written by `net_lane_gate.py record <isa> <logs>`; the commit that changes a value says which tree it is of.
+arm	nic-egress	7607
+arm	tcp-bulk-rx	38113
+arm	tcp-bulk-tx	35777

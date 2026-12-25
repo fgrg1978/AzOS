@@ -35,11 +35,11 @@
 //! an unmapped region) are not inherited. `endpoint_inherit_at_fork` runs
 //! afterwards, into free slots.
 //!
-//! relibc `dup` and `dup2`, and the Linux personality's `dup3`, alias small
-//! fds onto one handle, with close-on-exec kept beside it. Both names reach
+//! The Linux personality's `dup` and `dup3` alias small fds onto one handle,
+//! with close-on-exec kept beside it. Both fds reach
 //! one `OpenDesc`, so offsets are already shared, and a fork duplicates each
 //! distinct handle once. A kernel `dup` per alias would spend a slot and a
-//! descriptor without changing either personality.
+//! descriptor without changing what the program sees.
 //!
 //! Lock order, never two at once: the parent's table while a chunk is copied
 //! out, then `KERNEL_FD_TABLE` (inside `ops.dup` or `set_owner`) or the region

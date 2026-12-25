@@ -107,3 +107,22 @@ fn sticks_wait_for_neutral() {
     assert_eq!(rc_after_release((60, 60), held), ((60, 60), false), "the hold took itself again");
     assert_eq!(rc_after_release((60, -60), false), ((60, -60), false), "no stop, no hold");
 }
+
+/// Nobody renews a command while the machine sleeps: it is a stop during the sleep and after it, and the sleep is no silence of the commander.
+///
+/// Mutants `motor-cmd-outlives-sleep`, `motor-silence-counts-sleep`.
+#[test]
+fn a_sleep_ends_the_command() {
+    let read = |ts, slept_until| read_command(GO, ts, zero_floor(slept_until, 0), 1, 1, [0, 0]);
+    assert_eq!((read(100, u64::MAX), age(900, 1_000, u64::MAX)), (STOP, 0), "asleep");
+    assert_eq!((read(100, 500), age(900, 1_000, 500)), (STOP, 500), "woken at 500");
+    assert_eq!((read(501, 500), age(499, 1_000, 500)), (GO, 499), "a command given since");
+    let src: String = include_str!("../../../../crates/domains/robot/robot/src/lib.rs").split_whitespace().collect();
+    for wired in [
+        "MOTOR_ZERO_AT.load(Ordering::Acquire).max(azos_time::slept_until())",
+        "motor_cmd::zero_floor(stopped_at(),cleared_at)",
+        "motor_cmd::age(CH_MOTOR_CMD.age(now),now,stopped_at())",
+    ] {
+        assert!(src.contains(wired), "lost `{wired}`");
+    }
+}

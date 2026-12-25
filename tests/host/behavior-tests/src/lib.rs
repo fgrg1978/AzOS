@@ -43,6 +43,11 @@ mod stopask;
 #[cfg(test)]
 mod stopask_tests;
 #[cfg(test)]
+#[path = "../../../../userspace/services/reflex/src/decide.rs"]
+mod reflex_decide;
+#[cfg(test)]
+mod reflex_tests;
+#[cfg(test)]
 mod refused_writes;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported module")]
 #[path = "../../../../crates/domains/robot/behavior/src/containment.rs"]

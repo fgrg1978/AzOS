@@ -1023,43 +1023,21 @@ mod read_path {
         assert!(n <= out.len());
     }
 
-    /// **A cluster past the end of the FAT must not extend the walk.** A
-    /// crafted directory entry can carry up to 0x0FFFFFFF; without
-    /// `chain_walk_limit` the parser reads past the table and starts
-    /// interpreting *file data* as FAT entries — an information leak, and a way
-    /// to steer later walks anywhere on the medium.
-    ///
-    /// **The geometry here is doing real work.** With the default `Geom`, clusters like 100_000 map
-    /// outside the 256-sector image and the *shim disk* refused the read, so the test stayed green
-    /// with the bound deleted. `fat_sz32 = 1` shrinks the FAT to 128 entries while the image still
-    /// holds ~220 clusters: cluster 150 is addressable on the medium but outside the table, so the
-    /// walk must stop because `fat32_next_cluster` refuses to look it up.
+    /// A table shorter than the volume's clusters is refused: past it, an entry is read out of the next FAT copy or of file data. One sector
+    /// names 128 entries, clusters 2 to 127.
+    /// **Mutant** `fat-short-table-mounts`.
     #[test]
-    fn a_cluster_beyond_the_fat_cannot_extend_the_walk() {
+    fn short_fat_is_refused() {
         let _g = serial();
-        let mut g = Geom::default();
-        g.fat_sz32 = 1;                  // 128 FAT entries, one sector
-        let mut img = build(&g);
-        // **Plant what the attack plants.** Past a one-sector FAT lies the
-        // second FAT copy and then file data — all attacker-controlled on a
-        // volume exported over USB. Leaving it zero makes an unbounded walk
-        // stop by accident (entry 0 < first data cluster), and the test then
-        // passes with the guard deleted. Verified: it did. So the out-of-table
-        // slot for cluster 150 gets a plausible cluster number, and only the
-        // bound can stop the walk.
-        //
-        // Entry 150 would live at FAT sector `rsvd + 150/128` = rsvd+1, byte
-        // offset `(150 % 128) * 4` = 88.
-        let planted = (g.rsvd as usize + 1) * SECTOR + 88;
-        img[planted..planted + 4].copy_from_slice(&4u32.to_le_bytes());
-        set_fat(&mut img, &g, 4, 0x0FFF_FFFF);
-        fill_cluster(&mut img, &g, 4, 0xEE);
-        mount(img);
-        let mut out = [0u8; 4096];
-        let n = fat32::fat32_read_chain(150, &mut out);
-        assert!(n <= (g.spc as usize) * SECTOR,
-                "cluster 150 is outside a 128-entry FAT; the walk must stop \
-                 after its own data, got {n} bytes");
+        let volume = |clusters: usize| build(&Geom { fat_sz32: 1, total_sectors: 32 + 2 + clusters, ..Geom::default() });
+        mount(volume(126));
+        for clusters in [127, 220] {
+            super::swap_medium(volume(clusters));
+            assert_eq!(fat32::fat32_mount(), Err(()), "{clusters} clusters");
+        }
+        let spc2 = Geom { spc: 2, fat_sz32: 1, total_sectors: 32 + 2 + 2 * 127, ..Geom::default() };
+        super::swap_medium(build(&spc2));
+        assert_eq!(fat32::fat32_mount(), Err(()), "127 clusters of two sectors");
     }
 
     /// Values at or past the end-of-chain marker are terminators, not data.

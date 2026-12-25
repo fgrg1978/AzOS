@@ -41,6 +41,8 @@ fn the_op_constants_are_the_traits_order() {
         ("kex_cookie", op::KEX_COOKIE),
         ("sign_kex", op::SIGN_KEX),
         ("first_user", op::FIRST_USER),
+        ("ssh_key", op::SSH_KEY),
+        ("device_answer", op::DEVICE_ANSWER),
     ];
     assert_eq!(KeysIdl::OPS.len(), want.len());
     for (name, n) in want {
@@ -75,11 +77,11 @@ fn only_buffer_ops_carry_caps() {
     assert_eq!((by("unwrap").req_words, by("wrap").rep_words), (8, 8));
 }
 
-/// `LOGIN_OPS` admits `login`, the making of the first user and the drop of a grant, and nothing else: it makes, uses, wraps and destroys no key.
+/// `LOGIN_OPS` admits `login`, the making of the first user, the change of its SSH key, the answer about a device and the drop of a grant, and nothing else: it makes, uses, wraps and destroys no key.
 /// **Canary.** Add an op to `LOGIN_OPS`: red.
 #[test]
 fn the_login_mask_is_login_alone() {
-    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN | 1u64 << op::LOGIN_DROP | 1u64 << op::FIRST_USER);
+    assert_eq!(LOGIN_OPS, 1u64 << op::LOGIN | 1u64 << op::LOGIN_DROP | 1u64 << op::FIRST_USER | 1u64 << op::SSH_KEY | 1u64 << op::DEVICE_ANSWER);
     assert_eq!(LOGIN_OPS & SIGNER_OPS, 0, "the signer cannot log anyone in, the login service cannot sign");
     // header + the user's name (2 words) + the credential (4 words) = 7 words;
     // status + outcome + the root.
@@ -87,6 +89,19 @@ fn the_login_mask_is_login_alone() {
     assert_eq!((by.req_words, by.req_caps), (7, 0));
     let first = KeysIdl::OPS.iter().find(|o| o.name == "first_user").unwrap();
     assert_eq!((first.req_words, first.req_caps), (8, 0), "and the device's code");
+}
+
+/// The numbers kept for a program's secrets name no op, so a call with one ends `BadOp`, and no mask a topology grants holds them.
+///
+/// Mutants: `keys-secret-op-taken`, `keys-secret-op-granted`.
+#[test]
+fn kept_secret_ops_are_refused() {
+    use azos_abi::reserved::secret_op::{FORGET, SAVE, USE};
+    assert_eq!([SAVE, USE, FORGET], [op::DEVICE_ANSWER + 1, op::DEVICE_ANSWER + 2, op::DEVICE_ANSWER + 3]);
+    for n in [SAVE, USE, FORGET] {
+        assert!(KeysIdl::OPS.iter().all(|o| u64::from(o.op) != n), "op {n}");
+        assert_eq!((LOGIN_OPS | SIGNER_OPS | keys::SSH_OPS) & 1 << n, 0, "op {n}");
+    }
 }
 
 fn encode(p: &Policy) -> MsgDesc {

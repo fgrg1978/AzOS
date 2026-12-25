@@ -8,9 +8,27 @@ use crate::console::Term;
 use crate::guest::{GuestMem, OutOfRam};
 use crate::mmio::{Device, Transport};
 use crate::net::Link;
+use crate::trap::{Rings, PAGE_BYTES};
+use azos_rings::region::SharedMap;
 
 pub const RAM_BASE: u64 = 0x8000_0000;
 pub const RAM_BYTES: usize = 1 << 20;
+
+/// The zeroed trap page, aligned as a mapping is.
+#[repr(C, align(4096))]
+pub struct TrapPage(pub [u8; 4096]);
+
+impl TrapPage {
+    pub fn new() -> Box<TrapPage> {
+        Box::new(TrapPage([0; 4096]))
+    }
+
+    /// The monitor's end, for a test that keeps the page as long.
+    pub fn rings(&mut self) -> Rings {
+        // SAFETY: a live page of this test's.
+        unsafe { SharedMap::from_mapping(self.0.as_mut_ptr() as usize, PAGE_BYTES) }.and_then(Rings::new).unwrap()
+    }
+}
 
 /// Counts every access outside the guest RAM. The models are supposed to make none.
 pub struct Ram {

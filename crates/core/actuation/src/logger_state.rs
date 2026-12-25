@@ -3,19 +3,34 @@
 //! The stop state a boot trusts, kept apart from the log: the latch, the release-nonce floor, the pinned release key and the serial the recorder opens next. Two fixed-size copies, each with a sequence number and a checksum, overwritten in place. The log files are history.
 
 use super::*;
+use azos_crypto::sha256::Sha256;
+pub use azos_crypto::sha256::{chained as extended, Digest};
 
 /// Bytes of one copy.
-pub const STOP_STATE_BYTES: usize = 64;
+pub const STOP_STATE_BYTES: usize = 128;
 /// Copies on the medium: 0 and 1.
 pub const STOP_STATE_COPIES: u8 = 2;
 
 const STATE_MAGIC: &[u8; 4] = b"AZSS";
-const STATE_VERSION: u16 = 1;
+const STATE_VERSION: u16 = 2;
 const PIN_AT: usize = 26;
 /// The sequence of the change that brought the pinned key, 24 bits.
 const PIN_SEQ_AT: usize = PIN_AT + OPERATOR_KEY_FP_BYTES;
 const CRC_AT: usize = STOP_STATE_BYTES - 4;
-const _: () = assert!(PIN_SEQ_AT + 3 <= CRC_AT);
+const OVER_AT: usize = 64;
+const _: () = assert!(PIN_SEQ_AT + 3 <= OVER_AT && OVER_AT + 32 <= CRC_AT);
+
+/// An extend index of the TPM, which whoever changes the medium does not reach (Kconfig `STOP_STATE_TPM`). A copy of the
+/// stop state is vouched for while the index holds [`extended`] of the value the copy was written over and its facts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Anchor {
+    /// This build or machine has none: the medium is taken at its word.
+    None,
+    /// Zeros while it was never extended.
+    Value(Digest),
+    /// There is one, and it cannot be used: nothing on the medium is vouched for.
+    Lost,
+}
 
 /// What a boot needs of the last session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +44,8 @@ pub struct StopState {
 }
 
 impl StopState {
-    pub fn encode(&self, seq: u32, out: &mut [u8; STOP_STATE_BYTES]) {
+    /// `over`: the anchor's value before this state is extended into it, zeros with no anchor.
+    pub fn encode(&self, seq: u32, over: &Digest, out: &mut [u8; STOP_STATE_BYTES]) {
         out.fill(0);
         out[0..4].copy_from_slice(STATE_MAGIC);
         out[4..6].copy_from_slice(&STATE_VERSION.to_le_bytes());
@@ -45,6 +61,7 @@ impl StopState {
             out[PIN_AT..PIN_SEQ_AT].copy_from_slice(&pin.fp);
             out[PIN_SEQ_AT..PIN_SEQ_AT + 3].copy_from_slice(&pin.sequence.to_le_bytes()[..3]);
         }
+        out[OVER_AT..OVER_AT + 32].copy_from_slice(over);
         let crc = azos_common::crc32c::crc32c(&out[..CRC_AT]);
         out[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
     }
@@ -79,6 +96,26 @@ impl StopState {
             next_serial: u32::from_le_bytes(raw[12..16].try_into().ok()?),
         };
         Some((u32::from_le_bytes(raw[8..12].try_into().ok()?), state))
+    }
+
+    /// The anchor's value the copy `raw`, which this state was decoded from, was written over.
+    pub(super) fn written_over(raw: &[u8; STOP_STATE_BYTES]) -> Digest {
+        let mut over = [0; 32];
+        over.copy_from_slice(&raw[OVER_AT..OVER_AT + 32]);
+        over
+    }
+
+    /// What is extended into the anchor: the facts [`Self::same_stop_facts`] compares.
+    pub fn facts(&self) -> Digest {
+        let mut h = Sha256::new();
+        h.update(b"azos-stop-state-v1");
+        h.update(&[u8::from(self.latch.is_some()), u8::from(self.pin.is_some())]);
+        h.update(&self.nonce.to_le_bytes());
+        if let Some(pin) = &self.pin {
+            h.update(&pin.fp);
+            h.update(&pin.sequence.to_le_bytes());
+        }
+        h.finalize()
     }
 
     /// The facts a boot must not lose, without the serial.
@@ -124,6 +161,155 @@ pub(super) static STATE_SEQ_SEED: AtomicU32 = AtomicU32::new(0);
 /// State writes that failed in a row.
 static STATE_FAILS: AtomicU32 = AtomicU32::new(0);
 
+/// What an index vouches for of the state on the medium. The copy it vouches for is never the one written, so a cut leaves
+/// it whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Vouch {
+    /// What the index held when it was last read, `None` while it cannot be used.
+    held: Option<Digest>,
+    /// The value the last facts were written over.
+    over: Digest,
+    /// The copy the index vouches for.
+    safe: Option<u8>,
+    /// The copy written last.
+    last: Option<u8>,
+    /// The facts on the medium are not in the index yet.
+    due: bool,
+    /// The boot took a stop nothing vouched for. Nothing is extended until a release, or the state that boot made up would
+    /// be the one the following boot believes.
+    distrust: bool,
+    /// What the boot read, where the index vouches for all of it.
+    state: Option<StopState>,
+}
+
+impl Vouch {
+    /// A boot whose newest copy, `copy`, is the one the index at `held` vouches for.
+    pub(super) fn whole(held: Digest, over: Digest, copy: u8, state: StopState) -> Self {
+        Vouch { held: Some(held), over, safe: Some(copy), last: Some(copy), due: false, distrust: false, state: Some(state) }
+    }
+
+    /// Any other boot with an anchor. `safe`: an older copy the index still vouches for.
+    pub(super) fn partial(held: Option<Digest>, safe: Option<u8>, last: Option<u8>, distrust: bool) -> Self {
+        Vouch { held, over: [0; 32], safe, last, due: false, distrust, state: None }
+    }
+
+    fn target(&self) -> u8 {
+        self.safe.or(self.last).map_or(0, |copy| 1 - copy)
+    }
+
+    /// A state is on the medium in the copy [`Self::target`] named: over `over`, with facts of its own when `facts`.
+    fn written(&mut self, over: Digest, facts: bool, released: bool) {
+        let copy = self.target();
+        self.over = over;
+        self.last = Some(copy);
+        self.due |= facts;
+        self.distrust &= !released;
+        if !self.due {
+            self.safe = Some(copy);
+        }
+    }
+}
+
+/// What a boot's replay hands to the first write.
+static VOUCH_SEED: SpinLock<Option<Vouch>> = SpinLock::new(None);
+
+pub(super) fn seed_vouch(v: Option<Vouch>) {
+    *VOUCH_SEED.lock() = v;
+}
+
+static VOUCH_REQ: AtomicU32 = AtomicU32::new(0);
+static VOUCH_WQ: WaitQueue = WaitQueue::new();
+
+/// Read before [`stop_state_vouch`], for [`stop_state_vouch_wait`].
+pub fn stop_state_vouch_requests() -> u32 {
+    VOUCH_REQ.load(Ordering::SeqCst)
+}
+
+/// Sleep until facts are written that the index does not hold, unless some were since `seen`.
+pub fn stop_state_vouch_wait(seen: u32) {
+    VOUCH_WQ.wait_if(|| VOUCH_REQ.load(Ordering::SeqCst) == seen);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VouchStep {
+    /// Nothing to extend.
+    Idle,
+    /// The facts moved while the index was busy: call again.
+    Again,
+    /// The index or the medium did not take it: call again later.
+    Retry,
+}
+
+/// Bring the index up to the facts on the medium. For a task of its own: the calls to the index may take tens of seconds,
+/// and no claim, lock or other task of the recorder waits for them.
+pub fn stop_state_vouch() -> VouchStep {
+    let Ok(storage) = current_storage() else { return VouchStep::Idle };
+    let (vouch, state) = {
+        let st = LOG_FILE.acquire();
+        (st.vouch, st.stop_state)
+    };
+    let (Some(Vouch { due: true, distrust: false, held, .. }), Some(state)) = (vouch, state) else { return VouchStep::Idle };
+    let facts = state.facts();
+    let now = match storage.anchor() {
+        // It may have taken an earlier try whose answer was lost, so its own word decides, not the call's.
+        Anchor::Value(v) if Some(v) == held => {
+            storage.extend_anchor(&facts);
+            match storage.anchor() {
+                Anchor::Value(now) if now != v => Some(now),
+                _ => None,
+            }
+        }
+        Anchor::Value(v) => Some(v),
+        // A boot that found it lost is distrusted until a release, so what is in the recorder now is good.
+        Anchor::Lost => storage.renew_anchor(),
+        Anchor::None => None,
+    };
+    let Some(now) = now else { return VouchStep::Retry };
+    let mut guard = LOG_FILE.acquire();
+    let st: &mut Flush = &mut guard;
+    let (Some(v), Some(state)) = (&mut st.vouch, st.stop_state) else { return VouchStep::Idle };
+    v.held = Some(now);
+    if extended(&v.over, &state.facts()) == now {
+        v.safe = v.last;
+        v.due = false;
+        return VouchStep::Idle;
+    }
+    // The index is at a value no copy was written over: write the facts of now over it.
+    v.safe = None;
+    match write_vouched(storage, st, state, true) {
+        Ok(()) => VouchStep::Again,
+        Err(_) => VouchStep::Retry,
+    }
+}
+
+/// Write `now` to the copy the index does not vouch for.
+fn write_vouched(storage: &'static dyn LogStorage, st: &mut Flush, now: StopState, facts: bool) -> Result<(), LogStorageError> {
+    let Some(mut v) = st.vouch else { return Ok(()) };
+    let over = if facts { v.held.unwrap_or([0; 32]) } else { v.over };
+    write_copy(storage, st, v.target(), &now, &over)?;
+    v.written(over, facts, now.latch.is_none());
+    st.vouch = Some(v);
+    st.stop_state = Some(now);
+    if v.due && !v.distrust {
+        VOUCH_REQ.fetch_add(1, Ordering::SeqCst);
+        VOUCH_WQ.wake_all();
+    }
+    Ok(())
+}
+
+fn write_copy(storage: &'static dyn LogStorage, st: &mut Flush, copy: u8, now: &StopState, over: &Digest) -> Result<(), LogStorageError> {
+    let seq = st.state_seq.max(STATE_SEQ_SEED.load(Ordering::Relaxed)).wrapping_add(1);
+    let mut raw = [0u8; STOP_STATE_BYTES];
+    now.encode(seq, over, &mut raw);
+    if let Err(e) = storage.write_state(copy, &raw) {
+        LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
+        STATE_FAILS.fetch_add(1, Ordering::Relaxed);
+        return Err(e);
+    }
+    st.state_seq = seq;
+    Ok(())
+}
+
 /// Mark the state changed. Called after a carry is.
 pub(super) fn stop_state_changed() {
     STATE_GEN.fetch_add(1, Ordering::AcqRel);
@@ -140,34 +326,32 @@ pub(super) fn state_retry_due(pass: u32) -> bool {
     fails < 2 || pass % (1u32 << (fails - 1).min(6)) == 0
 }
 
-/// Write the state when it differs from the last write. A change of the latch, the floor or the pin goes to both copies, one after the other, each synced: the older copy then never says less than the newer. A change of the serial alone goes to one, the one that is not the newest. Called with the flush claim held, before anything depends on a file being open. `next_serial` is on the medium before the file it names is created.
+/// Write the state when it differs from the last write. A change of the latch, the floor or the pin goes to both copies, one after the other, each synced: the older copy then never says less than the newer. A change of the serial alone goes to one, the one that is not the newest. With an anchor every change goes to one copy, the one the index does not vouch for, and [`stop_state_vouch`] extends the index afterwards: the change is on the medium, and reported so, before the TPM is asked anything. Called with the flush claim held, before anything depends on a file being open. `next_serial` is on the medium before the file it names is created.
 pub(super) fn commit_stop_state(storage: &'static dyn LogStorage, st: &mut Flush, next_serial: u32) -> Result<(), LogStorageError> {
     if STATE_OFF.load(Ordering::Acquire) {
         return Ok(());
     }
+    if st.stop_state.is_none() && st.vouch.is_none() {
+        st.vouch = *VOUCH_SEED.lock();
+        st.stop_state = st.vouch.and_then(|v| v.state);
+    }
     // Read before the carries: a change after the read leaves the count ahead of what this write covers.
     let gen = STATE_GEN.load(Ordering::Acquire);
     let now = current_stop_state(st.stop_state.as_ref(), next_serial);
-    let first = st.stop_state.is_none();
     let facts = st.stop_state.as_ref().is_none_or(|l| !l.same_stop_facts(&now));
-    if !first && !facts && st.stop_state.as_ref().is_some_and(|l| l.next_serial == now.next_serial) {
+    if !facts && st.stop_state.as_ref().is_some_and(|l| l.next_serial == now.next_serial) {
         STATE_WRITTEN.store(gen, Ordering::Release);
         return Ok(());
     }
-    let writes = if facts || first { STOP_STATE_COPIES } else { 1 };
-    let mut seq = st.state_seq.max(STATE_SEQ_SEED.load(Ordering::Relaxed));
-    for _ in 0..writes {
-        seq = seq.wrapping_add(1);
-        let mut raw = [0u8; STOP_STATE_BYTES];
-        now.encode(seq, &mut raw);
-        if let Err(e) = storage.write_state((seq & 1) as u8, &raw) {
-            LOG_FLUSH_ERRORS.fetch_add(1, Ordering::Relaxed);
-            STATE_FAILS.fetch_add(1, Ordering::Relaxed);
-            return Err(e);
+    if st.vouch.is_some() {
+        write_vouched(storage, st, now, facts)?;
+    } else {
+        for _ in 0..if facts { STOP_STATE_COPIES } else { 1 } {
+            let seq = st.state_seq.max(STATE_SEQ_SEED.load(Ordering::Relaxed)).wrapping_add(1);
+            write_copy(storage, st, (seq & 1) as u8, &now, &[0; 32])?;
         }
-        st.state_seq = seq;
+        st.stop_state = Some(now);
     }
-    st.stop_state = Some(now);
     STATE_FAILS.store(0, Ordering::Relaxed);
     STATE_WRITTEN.store(gen, Ordering::Release);
     Ok(())

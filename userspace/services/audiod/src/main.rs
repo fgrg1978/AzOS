@@ -28,10 +28,11 @@
 //! The pump asks for a deadline reservation first (`SYS_SCHEDCTL`, class DL,
 //! `AUDIOD_PUMP_RUNTIME_US` every `AUDIOD_PUMP_PERIOD_US` at
 //! `AUDIOD_PUMP_LEVEL`, on the `time` warrant). That budget is hard; past it
-//! the mixer is throttled. The main thread waits for the answer before it
-//! serves a call. If admission refuses (no room, the band cap, no warrant)
-//! a playback `open` returns `UNSUPPORTED`, the pump stays best-effort, and
-//! capture, which the kernel moves, is left alone.
+//! the mixer is throttled. The main thread waits for the first answer before
+//! it serves a call. While it is `Busy` the pump asks again for a bounded time
+//! (`budget.rs`). Until it is admitted a playback `open` returns
+//! `UNSUPPORTED`, the pump stays best-effort, and capture, which the kernel
+//! moves, is left alone.
 
 #![no_std]
 #![no_main]
@@ -40,6 +41,7 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
+mod budget;
 mod mixer;
 mod server;
 
@@ -63,20 +65,39 @@ struct Region {
     va: usize,
 }
 
-/// `pages` pages, read-write, mapped here. `kind` is the creation word's kind (`SHM_KIND_ANON` or `SHM_KIND_CONTIG`).
-fn make(pages: usize, kind: u64) -> Option<Region> {
-    let word = sys::SHM_RW | kind << azos_abi::syscall_nr::SHM_CREATE_KIND_SHIFT;
+/// `pages` contiguous pages, read-write, mapped here.
+fn make_arena(pages: usize) -> Option<Region> {
+    let word = sys::SHM_RW | azos_abi::syscall_nr::SHM_KIND_CONTIG << azos_abi::syscall_nr::SHM_CREATE_KIND_SHIFT;
     let (cap, va) = sys::mem::create_mapped(pages as u64, word).ok()?;
     Some(Region { cap: cap.into_raw(), va: va.as_ptr() as usize })
 }
 
 struct Kernel {
     snd: SoundClient<Ep>,
-    /// Ready queue, done queue, and arena while device playback is open.
-    dev: Option<[Region; 3]>,
+    /// The arena while device playback is open.
+    dev: Option<Region>,
+    /// Ready and done queue, a page each: made for the first device playback and kept for good.
+    queues: Option<[Queue; 2]>,
+}
+
+/// A queue page kept for good: its handle and its ring.
+type Queue = (azos_abi::cap::HandleWord, SpscSlots<'static, { snd::SLOT_WORDS }>);
+
+fn keep_queue(page: sys::mem::Mapped) -> Option<Queue> {
+    let (cap, map) = page.leak();
+    Some((cap.raw(), server::queue_in(map)?))
 }
 
 impl Kernel {
+    fn queues(&mut self) -> Option<[Queue; 2]> {
+        if self.queues.is_none() {
+            let page = || sys::mem::mapped(sys::page_size()).ok();
+            let (ready, done) = (page()?, page()?);
+            self.queues = Some([keep_queue(ready)?, keep_queue(done)?]);
+        }
+        self.queues
+    }
+
     fn code<T>(r: azos_idl::Result<azos_devif::Out<T>>) -> Result<T, u32> {
         sys::dev::value(r)
     }
@@ -90,13 +111,12 @@ impl Env for Kernel {
     fn map(&mut self, cap: azos_abi::cap::HandleWord) -> Option<Mapped> {
         let loan = sys::CapRef::from_raw(cap).and_then(|c| sys::mem::borrow(c).ok())?;
         let rw = loan.writable();
-        let (va, bytes) = loan.into_parts();
-        Some(Mapped { va, bytes, rw })
+        Some(Mapped { map: loan.leak()?, rw })
     }
 
     fn unmap(&mut self, m: &Mapped) {
-        // SAFETY: the pair `map` took apart; the stream that held it is gone.
-        drop(unsafe { sys::mem::Loan::from_parts(m.va, m.bytes) });
+        // SAFETY: what `map` leaked; the stream that held it is gone.
+        drop(unsafe { sys::mem::Loan::reclaim(m.map) });
     }
 
     fn release(&mut self, cap: azos_abi::cap::HandleWord) {
@@ -117,36 +137,29 @@ impl Env for Kernel {
 
     fn dev_open(&mut self, params: Params) -> Result<DevMem, u32> {
         let geo = params.check()?;
-        let slots = server::slots_for(sys::page_size()).ok_or(azos_devif::outcome::FAULT)?;
         let arena_pages = (geo.arena_bytes as usize).div_ceil(sys::page_size());
-        let (Some(ready), Some(done), Some(arena)) = (
-            make(1, azos_abi::syscall_nr::SHM_KIND_ANON),
-            make(1, azos_abi::syscall_nr::SHM_KIND_ANON),
-            make(arena_pages, azos_abi::syscall_nr::SHM_KIND_CONTIG),
-        ) else {
-            return Err(azos_devif::outcome::NO_RESOURCE);
-        };
-        let (rq, dq) = (SpscSlots::<{ snd::SLOT_WORDS }> { base: ready.va, cap: slots }, SpscSlots::<{ snd::SLOT_WORDS }> { base: done.va, cap: slots });
+        let [(ready, rq), (done, dq)] = self.queues().ok_or(azos_devif::outcome::NO_RESOURCE)?;
+        let arena = make_arena(arena_pages).ok_or(azos_devif::outcome::NO_RESOURCE)?;
         rq.init();
         dq.init();
         let opened = Self::code(self.snd.open(
             params,
-            Lent::dup(ready.cap, snd::QUEUE_RIGHTS),
-            Lent::dup(done.cap, snd::QUEUE_RIGHTS),
+            Lent::dup(ready, snd::QUEUE_RIGHTS),
+            Lent::dup(done, snd::QUEUE_RIGHTS),
             Lent::dup(arena.cap, snd::arena_rights(params.dir)),
             0,
         ));
         match opened {
             Ok(o) if o.period_bytes == geo.period_bytes => {
-                self.dev = Some([ready, done, arena]);
+                self.dev = Some(arena);
                 Ok(DevMem { ready: rq, done: dq, arena: arena.va, geo })
             }
             other => {
                 if other.is_ok() {
                     let _ = self.snd.close();
                 }
-                for r in [ready, done, arena] {
-                    let _ = sys::mem::release(r.cap);
+                if let Some(shm) = sys::Cap::from_raw(arena.cap) {
+                    let _ = sys::mem::release(shm);
                 }
                 Err(other.err().unwrap_or(azos_devif::outcome::FAULT))
             }
@@ -163,9 +176,9 @@ impl Env for Kernel {
 
     fn dev_close(&mut self) {
         let _ = self.snd.close();
-        if let Some(rs) = self.dev.take() {
-            for r in rs {
-                let _ = sys::mem::release(r.cap);
+        if let Some(arena) = self.dev.take() {
+            if let Some(shm) = sys::Cap::from_raw(arena.cap) {
+                let _ = sys::mem::release(shm);
             }
         }
     }
@@ -243,8 +256,13 @@ const TICK_NS: u64 = 5_000_000;
 /// Longest idle park, ns. Caps a lost wake, and how long a stopped client goes unnoticed.
 const IDLE_PARK_NS: u64 = 500_000_000;
 
-/// Pump reservation, for the main thread: 0 pending, 1 admitted, 2 refused. The main thread sleeps on this word before it serves.
-static MIXER_TIME: AtomicU32 = AtomicU32::new(0);
+/// 1 once the first request for the pump's reservation is answered. The main thread sleeps on this word before it serves.
+static ANSWERED: AtomicU32 = AtomicU32::new(0);
+
+fn let_calls_in() {
+    ANSWERED.store(1, Ordering::Release);
+    let _ = sys::futex::wake(&ANSWERED, 1);
+}
 
 fn decimal(mut v: u64, buf: &mut [u8; 20]) -> &[u8] {
     let mut i = buf.len();
@@ -269,21 +287,38 @@ fn say(parts: &[&[u8]]) {
     let _ = sys::console_write(sys::STDOUT, &line[..=n]);
 }
 
-/// Bind this thread (the pump) to a deadline reservation on the row's `time` warrant. Returns 0, a negative errno, or -1 when the row grants no warrant.
+/// Bind this thread (the pump) to a deadline reservation on the row's `time` warrant, asking again while [`budget::ask_again`] says so. Returns 0, a negative errno, or -1 when the row grants no warrant.
 fn reserve_mixer_time() -> i64 {
     let Some(warrant) = sys::dev::lookup(sys::dev::key::TIME, 0).and_then(sys::Cap::<sys::targets::Endpoint>::from_raw)
     else {
         return -1;
     };
-    let r = sys::sched::schedule(sys::sched::Class::Deadline {
-        prio: azos_limits::AUDIOD_PUMP_LEVEL as u32,
-        runtime_ns: azos_limits::AUDIOD_PUMP_RUNTIME_US as u64 * 1_000,
-        period_ns: azos_limits::AUDIOD_PUMP_PERIOD_US as u64 * 1_000,
-        warrant: warrant.as_ref(),
-    });
+    let period_ns = azos_limits::AUDIOD_PUMP_PERIOD_US as u64 * 1_000;
+    let mut waited_ns = 0;
+    let rc = loop {
+        let asked = sys::sched::schedule(sys::sched::Class::Deadline {
+            prio: azos_limits::AUDIOD_PUMP_LEVEL as u32,
+            runtime_ns: azos_limits::AUDIOD_PUMP_RUNTIME_US as u64 * 1_000,
+            period_ns,
+            warrant: warrant.as_ref(),
+        });
+        let Err(refused) = asked else { break 0 };
+        let Some(wait_ns) = budget::ask_again(refused, waited_ns, period_ns) else {
+            if waited_ns != 0 {
+                say(&[b"[audiod] mixer: gave up after ", decimal(waited_ns / 1_000_000, &mut [0; 20]), b" ms"]);
+            }
+            break -i64::from(refused.code());
+        };
+        if waited_ns == 0 {
+            say(&[b"[audiod] mixer: no room for the deadline reservation yet, asking again"]);
+            let_calls_in();
+        }
+        let _ = sys::time::sleep_for(wait_ns);
+        waited_ns += wait_ns;
+    };
     // Leave the warrant in the table. The reservation is held under it.
     let _ = warrant.into_raw();
-    r.map_or_else(|e| -i64::from(e.code()), |()| 0)
+    rc
 }
 
 static PUMP_STACK: sys::Claim<sys::thread::Stack<16384>> = sys::Claim::new(sys::thread::Stack::new());
@@ -306,8 +341,7 @@ extern "C" fn pump_thread(_: u64, _: u64, _: u64) -> ! {
     } else {
         say(&[b"[audiod] mixer: no deadline reservation (refused: -", decimal(rc.unsigned_abs(), &mut a), b"): no playback"]);
     }
-    MIXER_TIME.store(if admitted { 1 } else { 2 }, Ordering::Release);
-    let _ = sys::futex::wake(&MIXER_TIME, 1);
+    let_calls_in();
     loop {
         // Sample the word before the streams. A call in between bumps it, so the wait returns at once.
         let seen = CHANGED.load(Ordering::Acquire);
@@ -337,16 +371,16 @@ pub extern "C" fn _start() -> ! {
     };
     // SAFETY: no other thread exists yet.
     unsafe {
-        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), dev: None }, limits);
+        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), dev: None, queues: None }, limits);
         *SHARED.up.get() = true;
     }
     if PUMP_STACK.take().is_none_or(|s| sys::thread::create(pump_thread, s, 0).is_err()) {
         sys::println(b"[audiod] FAILED: no thread for the pump");
         sys::exit(1);
     }
-    // Serve no call until the pump knows whether it may mix.
-    while MIXER_TIME.load(Ordering::Acquire) == 0 {
-        let _ = sys::futex::wait(&MIXER_TIME, 0, sys::WAIT_FOREVER);
+    // Serve no call before the first answer: with room, no client finds playback closed.
+    while ANSWERED.load(Ordering::Acquire) == 0 {
+        let _ = sys::futex::wait(&ANSWERED, 0, sys::WAIT_FOREVER);
     }
     sys::println(b"[audiod] AzOS audio server (Sound on endpoint.audio, mixing into sound.0)");
 

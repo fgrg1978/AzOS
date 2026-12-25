@@ -1576,7 +1576,7 @@ fn ld_on(what: &'static str, on: bool) -> Result<(), &'static str> {
 }
 
 /// Run `f` as an interrupt on this CPU: interrupts off, ISR depth raised.
-fn ld_as_irq<R>(f: impl FnOnce(usize) -> R) -> R {
+pub(crate) fn ld_as_irq<R>(f: impl FnOnce(usize) -> R) -> R {
     use azos_arch::Cpu as _;
     let _irq = azos_sync::scope::IrqOff::new();
     let me = azos_arch::ARCH.hart_id();

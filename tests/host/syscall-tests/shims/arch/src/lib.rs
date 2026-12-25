@@ -135,6 +135,10 @@ pub static SHOOTDOWNS_ON_WATCHED_ROOT: core::sync::atomic::AtomicUsize =
 pub static LIVE_ROOT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// Answer of `user_root_is_pair`, and the roots `user_root_init` was given: false like riscv64's own impl.
+pub static USER_ROOT_PAIR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+pub static PAIRS_MADE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
 /// Answer of `block_change_needs_bbm`: false like riscv64's own impl; a test
 /// of the break-before-make sequence (`thp_bbm.rs`) turns it on.
 pub static NEEDS_BBM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -167,6 +171,14 @@ impl Mmu for Arch {
 
     fn block_change_needs_bbm(&self) -> bool {
         NEEDS_BBM.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn user_root_is_pair(&self) -> bool {
+        USER_ROOT_PAIR.load(core::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn user_root_init(&self, root_phys: usize) {
+        PAIRS_MADE.lock().unwrap().push(root_phys);
     }
 
     /// The host has no MMU state for the probe to depend on.
@@ -421,7 +433,8 @@ impl azos_arch_api::ArchPlatform for Arch {
     fn image_to_phys(&self, va: usize) -> usize { va }
     const KERNEL_HALF_IN_USER_ROOT: bool = false;
     const KERNEL_ROOT_SEPARATE: bool = false;
-    const DEVICE_REACH: usize = 1 << 38;
+    // The arena is the host heap, which starts past 256 GiB.
+    const DEVICE_REACH: usize = 1 << 47;
     const ELF_MACHINE: u16 = 0xf3;
     fn store_then_fault(_: u32) -> [u32; 6] { [0; 6] }
     /// Compressed instructions only, as a hart without F and D.

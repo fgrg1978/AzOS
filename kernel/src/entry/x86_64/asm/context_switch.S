@@ -20,23 +20,19 @@
 .equ PC_FP_LIVE, {pc_fp_live}
 .equ MIT_THUNK, {mit_thunk}
 .equ CET_IBT, {cet_ibt}
+.equ ISOLATE, {isolate}
 
 .section .text
 .balign 16
 .globl context_switch
 context_switch:
     endbr64                          // Indirect entry must land on ENDBR64 (X86_CET_IBT).
-    movq %gs:PC_FP_LIVE, %rax
-    testq %rax, %rax
-    jz 1f
-    movq $0, %gs:PC_FP_LIVE
-    testq %rdi, %rdi
-    jz 1f
+    cmpq $0, %gs:PC_FP_LIVE
+    je 1f
     pushq %rdi
     pushq %rsi
     subq $8, %rsp                    // The call needs 16-byte alignment.
-    movq %rax, %rdi
-    call x86_64_fp_save
+    call x86_64_fp_release           // `old` null: scrubbed, not saved
     addq $8, %rsp
     popq %rsi
     popq %rdi
@@ -79,6 +75,9 @@ restore_new_task:
     cmpq $2, (%r10,%r9,8)
     jne ctx_skip_pt_switch
     movq %rdx, %cr3
+.if ISOLATE
+    call x86_64_drop_user_pcid
+.endif
     jmp ctx_skip_pt_switch
 ctx_pt_switch:
     // Publish before the write. The CPU id is %gs:0.
@@ -94,6 +93,11 @@ ctx_pt_switch:
     btsq $63, %rcx
 1:
     movq %rcx, %cr3
+.if ISOLATE
+    testq %rcx, %rcx
+    js ctx_skip_pt_switch            // both PCIDs of the space are kept
+    call x86_64_drop_user_pcid
+.endif
 ctx_skip_pt_switch:
     // Release old only once this CPU is off its root: another CPU may then run it, end it and free that root.
     testq %rdi, %rdi

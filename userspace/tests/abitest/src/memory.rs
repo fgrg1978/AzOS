@@ -116,7 +116,7 @@ pub(crate) fn check_code_is_read_only() {
         }
     }
     // The kernel writing for the process (a `read` into its code) is refused
-    // the same way: `copy_to_user` breaks copy-on-write, and code is no
+    // the same way: a user copy breaks copy-on-write, and code is no
     // longer copy-on-write.
     let pid = spawn_child(&[b"read-into-code"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
@@ -140,14 +140,16 @@ pub(crate) fn check_rodata_not_executable() {
     expect_true(b"elfperm: a call into .rodata faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS);
 }
 
-/// This program's text is mapped so that an indirect branch must land on a pad, where the CPU checks it (`HWCAP_A64_BTI`): a
+/// This program's text is mapped so that an indirect branch must land on a pad, where the CPU checks it (`HWCAP_A64_BTI`, `HWCAP_X86_CET_IBT`): a
 /// child that branches beside one dies with `Faulted(LandingPad)`. Without the check it exits 0x66. Canary
 /// `user-bti-unguarded-canary`: the bit is published and the child exits 0x66.
 pub(crate) fn check_landing_pads() {
     use azos_abi::exit_note::{ExitNote, FaultKind};
     #[cfg(target_arch = "aarch64")]
     let checked = sys::vdso_hwcap() & sys::hwcap::HWCAP_A64_BTI != 0;
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    let checked = sys::vdso_hwcap() & sys::hwcap::HWCAP_X86_CET_IBT != 0;
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     let checked = false;
     let pid = spawn_child(&[b"off-pad"]);
     let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
@@ -156,6 +158,21 @@ pub(crate) fn check_landing_pads() {
     outln(b"");
     let want = if checked { ExitNote::Faulted(FaultKind::LandingPad).code() } else { 0x66 };
     expect_true(b"cfi: a branch beside a landing pad ends as the hwcap says", got == pid && st == want);
+    check_shadow_stack();
+}
+
+/// A child that returns where its call did not come from dies with `Faulted(ShadowStack)` where it has a shadow stack
+/// (`HWCAP_X86_CET_SHSTK`), and exits 0x66 elsewhere.
+fn check_shadow_stack() {
+    use azos_abi::exit_note::{ExitNote, FaultKind};
+    #[cfg(target_arch = "x86_64")]
+    let kept = sys::vdso_hwcap() & sys::hwcap::HWCAP_X86_CET_SHSTK != 0;
+    #[cfg(not(target_arch = "x86_64"))]
+    let kept = false;
+    let pid = spawn_child(&[b"smash"]);
+    let (got, st) = if pid > 0 { reap_by_tid(pid) } else { (-1, -1) };
+    let want = if kept { ExitNote::Faulted(FaultKind::ShadowStack).code() } else { 0x66 };
+    expect_true(b"cfi: a return to another address ends as the hwcap says", got == pid && st == want);
 }
 
 /// A word the linker places in the RELRO segment.
@@ -228,6 +245,17 @@ fn aslr_probe(mode: &[u8]) -> Places {
     let codes = &codes[..spawns];
     let distinct = (0..spawns).filter(|&i| !codes[..i].contains(&codes[i])).count();
     Places { distinct, near: codes.iter().filter(|c| **c & 0x40 != 0).count(), spawns }
+}
+
+/// The addresses a program unmaps come back to it, after a quarantine (Kconfig `MM_VA_QUARANTINE_MIB`): a loop of maps does not run
+/// out of them, and a stale pointer faults meanwhile.
+pub(crate) fn check_address_reuse() {
+    let run = |mode: &[u8]| {
+        let pid = spawn_child(&[mode]);
+        if pid > 0 { reap_by_tid(pid).1 as isize } else { -1 }
+    };
+    expect_eq(b"reuse: a loop of maps and unmaps never runs out", run(b"mmap-loop"), 0);
+    expect_eq(b"reuse: a store to an unmapped page faults (fault segv)", run(b"mmap-stale"), azos_abi::exit_note::code::FAULT_ACCESS as isize);
 }
 
 /// `mmap`'s `prot` is honoured (security): a store to a

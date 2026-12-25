@@ -417,7 +417,7 @@ drvcontain_row() { # drvcontain_row <label> <isa: rv|arm> [features] [PASS|FAIL-
     fi
     row_disk "$src_disk" "$disk" || { bad; echo "      make $src_disk failed"; return; }
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
             -global virtio-mmio.force-legacy=false \
@@ -495,7 +495,7 @@ theap_row() { # theap_row <isa: rv|arm> [features]
         cp "$A64_IMG" "$kimg"
     fi
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 </dev/null >"$log" 2>&1 &
     else
@@ -566,7 +566,7 @@ nrcpus_row() { # nrcpus_row <isa: rv|arm> <NR_CPUS> <smp> <features> <expect: PA
     fi
     rm -f "$log.build"
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp "$smp" </dev/null >"$log" 2>&1 &
     else
@@ -878,6 +878,20 @@ host_job host_canary_row "wait graph: late answer canary" sync-tests ipc-late-re
     answer_spares_next_calls_edge --test=next_call_edge
 host_job host_canary_row "wait graph: late completion canary" sync-tests ipc-late-retire-canary \
     completion_spares_next_calls_edge --test=next_call_edge
+# An answer ends the boost its caller lent: the replier keeps the CPU until that caller is woken.
+host_job host_canary_row "fast call: late wake canary" sync-tests ipc-reply-late-wake-canary \
+    reply_keeps_cpu_until_wake --test=reply_wake
+host_job mutant_row "fast call: reply wake preemptible canary" ipc-reply-wake-preemptible
+host_job mutant_row "fast call: reply-accept wake preemptible canary" ipc-reply-accept-wake-preemptible
+# A block refused after its first half: a boost another waiter's walk gave in between goes too (sync-tests tests/block_refused.rs).
+host_job mutant_row "wait graph: refused cycle keeps its boost canary" waitgraph-refused-boost-stays
+host_job mutant_row "wait graph: refused depth keeps its boost canary" waitgraph-refused-depth-stays
+# The cells a static shares (sync-tests tests/set_once.rs, tests/shared_cells.rs): one writer, one maker, one holder.
+host_job mutant_row "cells: second writer of a hook canary" set-once-two-writers
+host_job mutant_row "cells: two holders canary" try-cell-two-holders
+host_job mutant_row "cells: two makers of a table canary" once-obj-two-makers
+host_job mutant_row "cells: refused table never asked again canary" once-obj-refusal-final
+host_job mutant_row "cells: two owners of a table canary" once-obj-two-owners
 # A server's exec and its live update (sync-tests tests/fastcall_exec.rs: the kernel's
 # fast call over its queues and its wait graph): calls, lent priority and callers.
 host_job mutant_row "fast call: rebind keeps the old edge canary" fastcall-rebind-old-edge-kept
@@ -1063,7 +1077,7 @@ host_job domain_host_canary_row "domain death: thread exit notice canary" sched-
 host_job domain_host_canary_row "domain death: last member snapshot canary" sched-wake-tests domain-last-member-snapshot-canary \
     two_members_exiting_at_once_are_one_last_member_and_one_notice
 host_job domain_host_canary_row "domain death: exit code through get canary" sched-wake-tests domain-exit-code-through-get-canary \
-    the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again
+    exit_code_outlives_last_leave
 } # gate rows
 
 # gate-slot: domain_host_row 115
@@ -1196,7 +1210,7 @@ host_job host_feature_row "elf: foreign interpreter refused (host)" sched-wake-t
 # `foreign-interp-canary`: a foreign image may ask for a dynamic linker.
 host_job host_canary_row "elf: foreign interpreter canary (host)" sched-wake-tests foreign-interp-canary \
     foreign_interpreter_is_refused
-# A foreign static PIE loads at the personality's fixed base (`elf_bounds::load_bias`):
+# A foreign static PIE loads at the personality's fixed base (`elf_bounds::load_slide`):
 # `lx-dyn-bias-canary` gives it no bias, `elf-span-mmap-canary` leaves the mmap
 # area out of the ceiling its span is held to.
 host_job host_feature_row "elf: static-PIE placed (host)" sched-wake-tests "" pie_loads_above_the_guard
@@ -1218,6 +1232,10 @@ host_job host_canary_row "sysimage: digest unchecked canary (host)" sched-wake-t
     another_image_is_refused
 host_job host_canary_row "sysimage: window overlap canary (host)" sched-wake-tests sysimage-overlap-canary \
     segment_on_window_is_refused
+host_job host_canary_row "sysimage: program placed on image canary (host)" sched-wake-tests sysimage-place-taken-canary \
+    client_slides_clear_of_image
+host_job host_canary_row "sysimage: relocation unchecked canary (host)" sched-wake-tests sysimage-reloc-unchecked-canary \
+    image_relocation_outside_is_refused
 host_job host_canary_row "elf: unknown critical note canary (host)" sched-wake-tests note-unknown-ignored-canary \
     unknown_critical_note_is_refused
 host_job host_canary_row "sysimage: boot unverified canary (host)" sched-wake-tests sysimage-boot-unverified-canary \
@@ -1657,8 +1675,8 @@ gate_rows_ktest_ipc_timing_icount_rv() {
 
 # gate-slot: ktest_energy_generic_row 20
 gate_rows_ktest_energy_on_canary_rv() {
-    par "ktest energy on canary (rv)" ktest_energy_generic_row "ktest energy on canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
-    par "ktest energy on canary (arm)" ktest_energy_generic_row "ktest energy on canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest energy on canary (rv)" ktest_energy_generic_row "ktest energy on canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff ipc_typed_call_takes_the_fast_path"
+    par "ktest energy on canary (arm)" ktest_energy_generic_row "ktest energy on canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff ipc_typed_call_takes_the_fast_path"
 } # gate rows
 
 # gate-slot: asym_y_without_energy_x86 100
@@ -1686,7 +1704,7 @@ gate_rows_asym_late_row() {
 # gate-slot: asym_y_without_energy_x86 140
 gate_rows_ktest_17_cpus_canary_x86() {
     par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
-    par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
+    X86_TCG="unverified: the ticks are counted against a clock that the host can hold back" par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_leak_note_rv 50
@@ -2504,7 +2522,7 @@ gate_rows_sched_rt_row() {
         if [ "$isa" = x86 ]; then
             X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" 180 "$stop" -smp 4 "${drive[@]}" || { bad; return; }
         else
-            while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+            qemu_wait
             if [ "$isa" = rv ]; then
                 "$QEMU_RV" -machine virt -bios default -smp 4 -accel tcg,thread=multi -nographic \
                     -kernel "$kimg" -global virtio-mmio.force-legacy=false "${drive[@]}" </dev/null >"$log" 2>&1 &
@@ -3002,15 +3020,22 @@ gate_rows_ktest_domain_share_x86() {
 # gate-slot: ktest_ipc_timing_icount_rv 80
 gate_rows_ktest_domain_cap_rv() {
     # `canary=domain-cap-off`: a Domain past its ceiling runs on. `canary=domain-cap-holds-owner`: a lock owner held back before its
-    # waiter came stays held back until the budget returns.
+    # waiter came stays held back until the budget returns. `canary=kmutex-late-wake`: it runs, and is held back again after its unlock
+    # ended the boost and before the wake.
     par "ktest domain cap (rv)" ktest_row "ktest domain cap (rv)" rv "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
 ^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
     par "ktest domain cap canary off (rv)" ktest_row "ktest domain cap canary off (rv)" rv "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
     par "ktest domain cap canary owner (rv)" ktest_row "ktest domain cap canary owner (rv)" rv "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+    par "ktest domain cap canary late wake (rv)" ktest_row "ktest domain cap canary late wake (rv)" rv "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
+    par "ktest domain cap reply (rv)" ktest_row "ktest domain cap reply (rv)" rv "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
+    par "ktest domain cap canary reply (rv)" ktest_row "ktest domain cap canary reply (rv)" rv ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
     par "ktest domain cap (arm)" ktest_row "ktest domain cap (arm)" arm "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
 ^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
     par "ktest domain cap canary off (arm)" ktest_row "ktest domain cap canary off (arm)" arm "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
     par "ktest domain cap canary owner (arm)" ktest_row "ktest domain cap canary owner (arm)" arm "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+    par "ktest domain cap canary late wake (arm)" ktest_row "ktest domain cap canary late wake (arm)" arm "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
+    par "ktest domain cap reply (arm)" ktest_row "ktest domain cap reply (arm)" arm "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
+    par "ktest domain cap canary reply (arm)" ktest_row "ktest domain cap canary reply (arm)" arm ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
 } # gate rows
 
 # gate-slot: ktest_x86 80
@@ -3019,6 +3044,9 @@ gate_rows_ktest_domain_cap_x86() {
 ^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
     par "ktest domain cap canary off (x86)" x86_ktest_row "ktest domain cap canary off (x86)" "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
     par "ktest domain cap canary owner (x86)" x86_ktest_row "ktest domain cap canary owner (x86)" "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+    par "ktest domain cap canary late wake (x86)" x86_ktest_row "ktest domain cap canary late wake (x86)" "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
+    par "ktest domain cap reply (x86)" x86_ktest_row "ktest domain cap reply (x86)" "" "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
+    par "ktest domain cap canary reply (x86)" x86_ktest_row "ktest domain cap canary reply (x86)" ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
 } # gate rows
 
 # gate-slot: asym_y_asym_isa 50

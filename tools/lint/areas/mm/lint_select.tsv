@@ -4,3 +4,4 @@
 tools/lint/pt_writes.tsv	pt writes lint
 tools/lint/unsafe_budget.py	unsafe location
 tools/lint/unsafe_budget.py	unsafe rule
+tools/lint/unsafe_budget.py	unsafe address

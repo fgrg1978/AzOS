@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Functions that ask for a program's page without write (tools/lint/leaf_reads_lint.py): path, function, sites, why the kernel stores nothing through the answer, a line.
+crates/core/mm/src/cow.rs	leaf	1	ask	the leaf of the fork's child, compared with the frame of the object
+crates/core/mm/src/uaccess.rs	copy_pages	1	right	the end of the copy says it (End::RIGHT); a piece asked for with Read has no address to store through
+crates/core/mm/src/uaccess.rs	copy_resident	1	right	as copy_pages
+crates/core/mm/src/uaccess.rs	copy_small	1	right	as copy_pages
+crates/core/mm/src/uaccess.rs	cstr_in	1	bytes	a string copied to a kernel buffer
+crates/core/mm/src/uaccess.rs	fetch_insn_resident	1	bytes	one instruction
+crates/core/mm/src/uaccess.rs	fill_segment	1	image	text and read-only data of the image being loaded; a frame the kernel shares is refused
+crates/core/mm/src/uaccess.rs	image_read	1	bytes	bytes of the image being loaded
+crates/core/mm/src/uaccess.rs	resident	1	right	the walk of every copy; its callers have their rows
+crates/core/mm/src/uaccess.rs	with_frame	2	right	the fault-in of every copy; its callers have their rows
+crates/core/mm/src/vmm_walk.rs	translate_user	1	right	its callers have their rows
+crates/core/sched/src/process.rs	clean_image_text	1	bytes	cleans the data cache of the page
+crates/core/sched/src/process.rs	load_elf_into	1	ask	did an earlier segment map the page
+crates/core/syscall/src/handlers.rs	mmap_unwind	1	ask	the page this call mapped, to free it
+crates/core/syscall/src/module_ops.rs	sync_icache	1	bytes	cleans the data cache of the page
+crates/core/syscall/src/module_ops.rs	text_verdict	2	canary	hashes frozen pages; the runtime canary lx-postreloc-tamper flips a bit of the first
+crates/core/syscall/src/module_window.rs	map_fixed	1	ask	is a page there
+crates/core/syscall/src/vdso_notify.rs	sys_vdso_task_map	1	ask	compared with the task's own vDSO page
+kernel/src/boot/contain_ktests.rs	contained_and_back	2	ask	a boot test's own page
+kernel/src/boot/contain_ktests.rs	fault_in	1	ask	a boot test's own page
+kernel/src/trap/ras.rs	note	1	ask	names the broken frame to retire

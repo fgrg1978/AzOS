@@ -183,8 +183,14 @@ rtc3_verdict() {
 #   topokey  the same payload signed with the topology key (test_priv.bin):
 #            refused as a key of another role (`KeyRole`), and no reading.
 #   retext   the module's text changed after relocation (runtime canary
-#            `lx-postreloc-tamper` flips a bit of it): MAP_X hashes it against
-#            the binding record, unmaps it and ends the host, and no reading.
+#            `module-text-tamper` flips a bit of it): MAP_X freezes the text,
+#            hashes it against the binding record, unmaps it and ends the
+#            host, and no reading. Two controls boot the same kernel: with the
+#            compare skipped (`module-text-skip`) the changed text is mapped,
+#            and with the text made executable first (`module-text-commit-first`)
+#            the frozen line is missing.
+#   wx       a kernel that leaves the text writable (`module-wx-canary`): the
+#            read-back refuses it (`W^X VIOLATED`) and no reading passes.
 #   rollback with BOOT_SLOTS, four boots of one disk. The module re-signed at
 #            epoch 2 loads and the machine stops before boot-good: its floor
 #            did not rise, so epoch 1 still loads. Epoch 1 and epoch 2 are then

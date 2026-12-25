@@ -36,6 +36,15 @@ impl Scale {
         Some(Scale { mult: m as u64 })
     }
 
+    /// Back from this scale, rounded up: `self.apply(inverse.apply_ceil(x)) >= x` for every `x`. The scale of the opposite ratio does not
+    /// give that: `self` is truncated, so its clock runs behind by a share of all the time elapsed.
+    pub const fn inverse_up(self) -> Option<Scale> {
+        if self.mult < 2 {
+            return None;
+        }
+        Some(Scale { mult: (((1u128 << 64) + self.mult as u128 - 1) / self.mult as u128) as u64 })
+    }
+
     /// Rounded down, saturating at `u64::MAX`.
     #[inline(always)]
     pub const fn apply(self, x: u64) -> u64 {

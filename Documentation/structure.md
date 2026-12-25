@@ -27,7 +27,7 @@ Contents: [Top level](#top-level) | [crates/core](#cratescore) |
 | `tools/` | The host tools (Python and shell), one directory per role (see [Tests and tools](#tests-and-tools)); `tools/image/boot.cmd` is the U-Boot script that boots slots A/B/R from the SD card. |
 | `tests/` | `host/` (host-side test crates), `fuzz/` (fuzz targets), plus the emulator runner scripts `qemu_boot.sh` and `run_all.sh`. |
 | `formal/` | `tla/` (TLA+ models `cap_table` and `topology_load`, each with its `.cfg`), `INVARIANTS.md` and `README.md`. |
-| `third_party/` | `vendor/` (vendored crates) and its pin `VENDOR_PIN`; the third-party source trees `limine/`, `linux/`, `lvgl/`, `relibc/`, `u-boot/` (gitlinks in `.gitmodules`, `update = none`, fetched here by `tools/build/third_party_fetch.sh`); `kconfiglib/` (the Kconfig library and its tools, digests in `MANIFEST.json`); `patches/`. |
+| `third_party/` | `vendor/` (vendored crates) and its pin `VENDOR_PIN`; the third-party source trees `limine/`, `linux/`, `lvgl/`, `u-boot/` (gitlinks in `.gitmodules`, `update = none`, fetched here by `tools/build/third_party_fetch.sh`); `kconfiglib/` (the Kconfig library and its tools, digests in `MANIFEST.json`); `patches/`. |
 | `LICENSES/` | Licence texts: Apache-2.0, GPL-2.0-only, MIT. |
 
 Top-level files: `Cargo.toml` (workspace) and `Cargo.lock`, `Kconfig`, `Makefile`,
@@ -76,7 +76,7 @@ Source: the directories above; `Cargo.toml`, `Makefile`, `Kconfig`.
 | `percpu` | `azos_percpu` | Per-CPU areas, CPU masks and `nr_cpu_ids`. |
 | `pkg` | `azos_pkg` | Signed application packages: container, metadata, verification, admission, receipts. |
 | `recovery` | `azos_recovery` | The recovery console, a small kernel-task console on the UART. |
-| `relobj` | `azos_relobj` | Loader for relocatable (`ET_REL`) objects: layout, window placement and relocation, with a section policy and a text pass as hooks. The native module host links it; the Linux layer builds its loader on it. |
+| `relobj` | `azos_relobj` | Loader for relocatable (`ET_REL`) objects: layout, window placement and relocation, with a section policy and a text pass as hooks. The native module host links it. |
 | `sched` | `azos_sched` | Tasks and processes, EEVDF fair class, EDF/CBS real-time band, scheduling contexts, futex, seccomp profiles, timer heap, ASIDs, supervisor decisions. |
 | `stdrt` | `azos_stdrt` | The runtime under Rust `std` on `*-unknown-azos`. |
 | `sync` | `azos_sync` | Spinlocks, queued spinlocks, sleeping locks, wait queues, priority-inheritance futexes, QSBR RCU, lockdep, wait graph. |
@@ -130,7 +130,6 @@ Source: `crates/core/*/Cargo.toml` and the `//!` header of each `lib.rs`.
 | `kit` | What a driver reaches the machine through: the `Mmio`, `PortIo` and `Ticks` traits a driver is written over. |
 | `pcspk` | The PC speaker as the buzzer chip logic's PWM channel (8254 PIT channel 2). |
 | `virtio-rng` | The virtio entropy device on the virtio-mmio transport. |
-| `lx` | The Linux driver compatibility layer (not one crate): `emul/` (the Rust base), `loader/` (the `.ko` loader over `azos_relobj`: Kbuild sections, `.modinfo` admission, the ring-3 rewrite, `__ksymtab` exports), `glue/` (the C module built against a pinned Linux tree), and the lists it is checked against: `HOST_ABI` (every symbol the Linux driver server exports to modules), `DEVICE_SOURCES` (the Linux leaf drivers whose ids the hardware bus matches), `FS_EXT4_UNRESOLVED` (the imports of the ext4 module set). |
 | `chip_source.rs` | Not a crate: a file `include!`d by the build scripts of `buzzer` and `ina219` to fingerprint their source. |
 
 Source: `crates/drivers/*/Cargo.toml` and each `lib.rs` header.
@@ -271,10 +270,10 @@ ISA by the `mk/userspace.mk` rules.
 
 | Directory | Contents |
 |---|---|
-| `services/` | `compmgr` (component manager), `sh` and `toolbox` (shell and tools), `termd` (terminal server), `namesd` (name server), `logd` (sink of the structured kernel log and the sealed security log), `coreutil` (multicall image of the basic utilities), `ext4d` (read-only ext4 server), `logind` and `sshd` (login service, SSH server), `pkgd` and `azpkg` (package installer), `decisd` and `why` (decision server and query), `inputd` (input server), `compositor` (display server and trusted surface), `power`, `tracectl`, `mcpd`, `ptpd`, `audiod` (audio server), `zenohd`, `rpcsrv` and `rpcquic`, `vmmd` (virtual machine monitor), `lxsrv` and `lxrt` (Linux driver server, Linux runtime), `infsrv` (inference broker; its client is the robot engine), `famtools` (four small tool images: behavior, config, flight, ota), and the robot-domain `companion_client` (the ring-3 behaviour engine and companion link) and `reflex`. |
+| `services/` | `compmgr` (component manager), `sh` and `toolbox` (shell and tools), `termd` (terminal server), `namesd` (name server), `logd` (sink of the structured kernel log and the sealed security log), `coreutil` (multicall image of the basic utilities), `ext4d` (read-only ext4 server), `logind` and `sshd` (login service, SSH server), `pkgd` and `azpkg` (package installer), `decisd` and `why` (decision server and query), `inputd` (input server), `compositor` (display server and trusted surface), `power`, `tracectl`, `mcpd`, `ptpd`, `audiod` (audio server), `zenohd`, `rpcsrv` and `rpcquic`, `vmmd` (virtual machine monitor), `lxrt` (Linux runtime), `infsrv` (inference broker; its client is the robot engine), `famtools` (four small tool images: behavior, config, flight, ota), and the robot-domain `companion_client` (the ring-3 behaviour engine and companion link) and `reflex`. |
 | `drivers/` | Ring-3 hosts of drivers: `buzz_drv`, `ina_drv`, `gpio_drv`, `rng_drv`. |
-| `lib/` | Libraries for ring-3 programs: `compose` (the compositor's pixel engine), `compositor`, `decisions`, `inspect`, `names`, `packages`, `power`, `term` (typed objects over IPC); `rpc`, `quic`, `tls`, `zenoh`, `mcp`, `ml`, `ualloc` (hardened allocator), `linux_rt`, `relibc-azos` (overlay for the relibc C library); `coreutils` (the basic utilities, over a `Host` trait), `ext4` (the read-only ext4 parser), `srv` (the ring-3 server runtime), `login` (the `Login` object and the credential the login service checks); `tls-probe` (a rustls client/server handshake run over memory or a stream). |
-| `tests/` | Ring-3 test programs: `abitest` and `abichild` (the processes it spawns), `stress` (races on every CPU from one seed), `captest`, `ipctest`, `hello`, `uhello` (a minimal `no_std` program over `libsys`), `epsrv`, `syscall_test`, the `lx*` programs (`lxbench`, `lxhello`, `lxmod`, `lxthreads`) and `relibc`. |
+| `lib/` | Libraries for ring-3 programs: `compose` (the compositor's pixel engine), `compositor`, `decisions`, `inspect`, `names`, `packages`, `power`, `term` (typed objects over IPC); `rpc`, `quic`, `tls`, `zenoh`, `mcp`, `ml`, `ualloc` (hardened allocator), `linux_rt`; `coreutils` (the basic utilities, over a `Host` trait), `ext4` (the read-only ext4 parser), `srv` (the ring-3 server runtime), `login` (the `Login` object and the credential the login service checks); `tls-probe` (a rustls client/server handshake run over memory or a stream). |
+| `tests/` | Ring-3 test programs: `abitest` and `abichild` (the processes it spawns), `stress` (races on every CPU from one seed), `captest`, `ipctest`, `hello`, `uhello` (a minimal `no_std` program over `libsys`), `epsrv`, `syscall_test`, the `lx*` programs (`lxhello`, `lxthreads`). |
 | `bench/` | `latbench`, `vsbench`, `vssrv`: ring-3 measurement programs. |
 
 Source: `userspace/*/`, the header of each program's `main.rs`.

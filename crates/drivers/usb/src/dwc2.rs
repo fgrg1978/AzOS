@@ -704,25 +704,31 @@ impl<R: Regs, M: Memory, C: Clock> Dwc2<R, M, C> {
         Ok(())
     }
 
-    /// Drop endpoints by DCI. Descriptors still queued complete as stopped.
+    /// Drop endpoints by DCI. Descriptors still queued complete as stopped. `Dead`: a channel did not halt, and its endpoint stays.
     pub fn drop_endpoints(&mut self, slot: u8, dcis: u32) -> Result<(), Error> {
         self.slot_ix(slot)?;
         for ix in MAX_DEVICES..MAX_EPS {
             let e = &self.eps[ix];
             if e.used && e.slot == slot && e.dci >= 2 && dcis & (1 << e.dci) != 0 {
                 self.end_tds(ix, cc::STOPPED);
+                if self.dead {
+                    return Err(Error::Dead);
+                }
                 self.eps[ix] = Ep::FREE;
             }
         }
         Ok(())
     }
 
-    /// Drop the slot. Queued descriptors complete as stopped, and the address is free.
+    /// Drop the slot. Queued descriptors complete as stopped, and the address is free. `Dead` as in [`Dwc2::drop_endpoints`].
     pub fn disable_slot(&mut self, slot: u8) -> Result<(), Error> {
         let si = self.slot_ix(slot)?;
         for ix in 0..MAX_EPS {
             if self.eps[ix].used && self.eps[ix].slot == slot {
                 self.end_tds(ix, cc::STOPPED);
+                if self.dead {
+                    return Err(Error::Dead);
+                }
                 self.eps[ix] = Ep::FREE;
             }
         }

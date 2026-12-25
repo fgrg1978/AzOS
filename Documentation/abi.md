@@ -51,7 +51,8 @@ A call refuses (`Invalid`, before it does anything) a register it does not
 name that is not zero, so a later kernel can give it a meaning. The registers
 each call names, by form where a call has several, are
 `azos_abi::syscall_nr::args_named`; the words each `SYS_INVOKE` op names are
-`azos_abi::invoke::op_words` (an op that is not there answers `Unsupported`), and the rule covers the words the count of a
+`azos_abi::invoke::op_words` (an op that is not there answers `Unsupported`; `op_shape` says what each word is: a value, a
+length or the address of what), and the rule covers the words the count of a
 descriptor names (at most eight; the ones past it are
 [no part of the call](#the-message-descriptor)). A register or word a call reserves counts as named: the call
 judges it. `SYS_EXIT` and `SYS_THREAD_EXIT` always end their caller, whatever
@@ -444,8 +445,8 @@ classes can be named.
 | 2 | `CLASS_WAIT` | blocks for an event |
 | 3 | `CLASS_CTL` | makes or ends an object, or steers its life |
 | 4 | `CLASS_ADMIN` | acts on others or on the system |
-| 5 | `CLASS_FS_OPEN` | (`Node`) opens a file beneath a directory the caller holds |
-| 6 | `CLASS_FS_MUTATE` | (`Node`) changes the namespace beneath a directory the caller holds; needs a held tree with `WRITE` covering the entry |
+| 5 | `CLASS_FS_OPEN` | (`Node`) opens a file beneath a directory the caller holds, making it when asked, or makes a directory there; removes and renames nothing |
+| 6 | `CLASS_FS_MUTATE` | (`Node`) removes, renames or changes an entry beneath a directory the caller holds; needs the directory's right for the change |
 | 7 | `CLASS_MODULE` | (`Domain`) loads code |
 | 8 | `CLASS_NET` | the network |
 | 9 | `CLASS_DRIVER` | (`Domain`, `Device`) serves a device from ring 3 |
@@ -538,7 +539,7 @@ where the source states them.
 | `NODE_STATAT` | 0x6011 | READ | The record of a name beneath a directory handle into a `STAT_BYTES` (64) buffer (`azos_abi::fs::Stat`: size, kind, the rights the caller's trees allow on it, times; no owner or mode bits). Provisional: the record carries its times in seconds and no length; it will carry nanoseconds and its length ([the v1 freeze](#the-v1-freeze)). |
 | `NODE_READDIR` | 0x6012 | READ | Entries of the directory named `w0` from the cookie `w1` on (0: the first), as whole records into the buffer `w2` of `w3` bytes (at least `fs::DIR_BUF_MIN`, 280). Returns how many, 0 past the last; reply words: the bytes they take, and 1 when the directory ended with them. A failure after the first entry answers the entries before it. `NameTooLong`: the next name does not fit any record. A record (`fs::DirItem`, 8-byte aligned): `next` u64 at 0, `size` u64 at 8, kind u32 at 16, name length u16 at 20, the name at 24. `next` continues after the entry and stays good while other entries come and go. |
 | `NODE_STATFS` | 0x6013 | READ | Filesystem facts of the volume a name is on into a buffer of at least `STATFS_BYTES` (48); returns the bytes written. |
-| `NODE_MKDIRAT` | 0x6614 | FS_MUTATE | Make a directory beneath a directory handle. |
+| `NODE_MKDIRAT` | 0x6514 | FS_OPEN | Make a directory beneath a directory handle; needs the directory's `CREATE`, as an open that makes a file. |
 | `NODE_UNLINKAT` | 0x6615 | FS_MUTATE | Remove a file; with `UNLINK_DIR`, an empty directory (`NotEmpty`). |
 | `NODE_RENAMEAT` | 0x6616 | FS_MUTATE | Rename, both names beneath one directory handle, within one filesystem (`CrossDevice` across two). `w2` is the `fs::RenameMode`: 0 replaces a file, 1 refuses a taken name (`Exists`), 2 swaps two entries that both exist; any other word is `Invalid`. Each is one step, or `Unsupported` from a filesystem that cannot make it one, and nothing changed. |
 | `NODE_TRUNCATEAT` | 0x6617 | FS_MUTATE | Truncate or extend a file. |
@@ -805,7 +806,7 @@ range, with the corresponding known mask extended and `MSG_MINOR` raised,
 is an additive minor. The existing values, field offsets and meanings stay
 fixed. RPC carries the narrow label of a request and of its answer, and the receiver adds `LABEL_REMOTE`; a node built
 without labels refuses the request of an agent, and the other kinds end there. A message with a wide label, an origin or a flag
-the frame has no mark for is refused, never sent without it. A socket receive adds the ingress label to the receiving task’s scope, where it stays until the task ends. Only for a task whose row says `requests_apart = true`, and outside an IPC request, does an unconnected datagram receive or an accept call replace the scope; an io_ring entry never does. The ring owner is the receiving task for io_ring receives. Data that came over a wire has `LABEL_REMOTE`, and so has every IPv6 datagram. A delivery to an IPv4 address of the node itself adds no label of its own and keeps `LABEL_REMOTE` and `LABEL_AGENT` of the sending thread’s scope and principal: a datagram those of its send, a stream every one its sending connection has sent with, and both when that connection is gone. The other labels stop at the socket. A send of an io_ring entry has the label its owner has when the pass runs it.
+the frame has no mark for is refused, never sent without it. A socket receive adds the ingress label to the receiving task’s scope, where it stays until the task ends. Only for a task whose row says `requests_apart = true`, and outside an IPC request, does an unconnected datagram receive or an accept call replace the scope; an io_ring entry never does. The ring owner is the receiving task for io_ring receives. Data that came over a wire has `LABEL_REMOTE`, and so has every IPv6 datagram. A delivery to an IPv4 address of the node itself adds no label of its own and keeps `LABEL_REMOTE` and `LABEL_AGENT` of the sending thread’s scope and principal: a datagram those of its send, a stream every one its sending connection has sent with, and both when that connection is gone. The other labels stop at the socket. A send, a connect or a call of an io_ring entry has the label its owner had when it published the entry, whoever runs the pass: what the owner, or a thread of its process, has shed since the queue last ran empty counts too.
 
 Source: `crates/core/abi/src/ipc_msg.rs`, `config/limits/Kconfig.limits`.
 
@@ -889,11 +890,16 @@ every (name, number) pair written out.
 | Reserved for later call paths | `Medium` 51, `DataCheck` 52, `CrossDevice` 55, `FileTooLarge` 56, `LinkLoop` 57, `PeerReset` 58, `Unreachable` 59 |
 | Containment | `Contained` 54 |
 
+A call that reads or writes the caller's memory answers `Fault` only when the
+address is wrong. A good address whose page cannot be brought in answers
+`NoMemory` or `Io` ([Copies of user memory](memory.md#copies-of-user-memory)),
+so any such call can answer them. The bytes before the page that failed may have
+been written.
+
 A removed device answers `CapStale` (18) on calls through its stale
 capability. The removal notice carries `NoDevice` (32).
 
-The Linux personality and relibc (the overlay's `pure.rs`, through
-`azos_linux_abi::errno_of_status`) translate every status into a Linux errno
+The Linux personality (`azos_linux_abi::errno_of_status`) translates every status into a Linux errno
 through one table, `azos_linux_abi::STATUS_ERRNO`, with a row per status; a negative word that names no status becomes `Io`, never the same
 number.
 
@@ -989,7 +995,7 @@ One read-only physical page is mapped into every user process. Its address is
 the process's own: the `vdso_base` word of its startup block, and nothing else
 is a contract. The system-call entries follow at `VDSO_CODE_OFFSET` from it. An
 image takes the base at its entry, before its first call
-(`azos_abi::vdso::adopt_base`; the entries of libsys, stdrt and relibc do it),
+(`azos_abi::vdso::adopt_base`; the entries of libsys and stdrt do it),
 a `std` program for each copy of the runtime crates it holds,
 and a process started with no block has the page at `VDSO_USER_BASE`.
 
@@ -1023,7 +1029,7 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point; 0: ask the kernel |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
 | 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.4 as its word, major in bits 0..16, minor in 16..32) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.3, as its word) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.5, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 | 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
 | 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
@@ -1431,9 +1437,9 @@ major.
 <!-- abi-gen-slots: freeze -->
 | Surface | Version | Where |
 |---|---|---|
-| syscall table, `SYS_INVOKE` ops | `ABI` 1.3, provisional | `abi::syscall_nr`, `abi::invoke` |
-| shared types | `ABI` 1.3, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
-| `cap` (register-wide handle word, non-negative return) | `ABI` 1.3, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
+| syscall table, `SYS_INVOKE` ops | `ABI` 1.5, provisional | `abi::syscall_nr`, `abi::invoke` |
+| shared types | `ABI` 1.5, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
+| `cap` (register-wide handle word, non-negative return) | `ABI` 1.5, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
 | errors | `STATUS_VERSION` 1.6, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.1, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
@@ -1452,14 +1458,13 @@ major.
 | decision records, full and compact | 1.1, 1.1 | `azos_decision::prov` |
 | node RPC frame | 2.3, provisional | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
-| package syscall and invoke ceiling | `ABI` 1.3, provisional | `abi::package` |
+| package syscall and invoke ceiling | `ABI` 1.5, provisional | `abi::package` |
 | package metadata canonical grammar | 1.5 | `azos_pkg::meta` |
 | package container, index, index body | 1.1, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |
-| `CAPS.TOML` | 1.35 (`format = "major.minor"`) | `azos_topology::parser` |
+| `CAPS.TOML` | 1.37 (`format = "major.minor"`) | `azos_topology::parser` |
 | `CONFIG.SIG` sidecar | 1.0 | `azos_topology::verify` |
 | extension contract | `API_LEVEL` 1, `API_MINOR` 0 | `azos_ext_api` |
-| lx host ABI | 1.0 | `lxsrv`, `crates/drivers/lx/HOST_ABI` |
 | monitor ABI | 1.0 | `azos_hyp_api` |
 | audit contract | 1.0 | `userspace/lib/audit` |
 
@@ -1613,7 +1618,8 @@ surface, whose minor rises.
 
 | For | Place | Today |
 |---|---|---|
-| how far an effect got | bits 3 and 4 of `flags` in a reply (`MSG_OUTCOME_MASK`): 0 uncertain, 1 authorised, 2 sent, 3 confirmed | `Invalid`; a reply without it is uncertain |
+| how far an effect got | bits 3 to 5 of `flags` in a reply (`MSG_OUTCOME_MASK`): 0 uncertain, 1 authorised, 2 sent, 3 confirmed, 4 held for a person, 5 held and let go, 6 held and dropped | `Invalid`; a reply without it is uncertain |
+| which action an effect belongs to, and what became of it | flight-recorder record kinds 0x0A and 0x0B, below | no writer; the permit id that names them is refused |
 | data that does not leave this machine | `LABEL_WIDE_STAYS`, bit 32 of `label_wide` | `Invalid` |
 | a launch that can receive no new way out | `SPAWN_F_CLOSED` (64); topology key `closed` | `Invalid`; the file is refused (`Reserved`) |
 | a launch whose writes and effects are held | `SPAWN_F_REHEARSE` (128); topology key `rehearse`; IDL attribute `#[dry(..)]` | `Invalid`; the file is refused; the interface does not build |
@@ -1621,15 +1627,32 @@ surface, whose minor rises.
 | a revoke that another machine has not confirmed | `CAP_REVOKE_REMOTE`, bit 1 of the result register `a1` | 0; a reader takes any value but 0 as not ended |
 | why a shared ring was closed | the ring's closed word: 2 the link was cut, 3 taken back, 4 its time ran out | 0 open, 1 closed; a reader takes any value but 0 as closed |
 | the longest a row takes to stop | topology key `stop_bound_ms` | the file is refused |
-| where a server lives | bits 25 and 26 of the answer of `CAP_INFO_QUERY`: 1 inside the kernel, 2 in a program, 3 in another machine (a proxy endpoint, never 2); key `place` of a grant to demand it | 0; the file is refused |
+| where a server lives | bits 25 to 27 of the answer of `CAP_INFO_QUERY`: 1 inside the kernel, 2 in a program, 3 in another machine (a proxy endpoint, never 2), 4 in a virtual machine; key `place` of a grant to demand it | 0; the file is refused |
 | budgets of storage traffic and of bytes that leave | budget kinds 8 and 9 | no kind |
+| a budget that is an amount for each second | bit 7 of the kind byte (`BUDGET_RATE`); the kind has the seven below it. Without the bit the amount is a total | no kind |
+| secrets of one user and one signed program | ops 21 to 23 of `keys` (`secret_op`): save, use, forget; an inode kind of [azvol](storage.md) | `BadOp`; the volume is refused |
 | a copy of a volume its holder cannot read; undoing what one program did | classes `SEND_SEALED` (13) and `UNDO` (14) of `Node` | no op has them: `Unsupported` |
+
+The two record kinds carry a 20-byte payload, little-endian, and start with the permit id of the effect. That id must be zero in
+an effect record, so nothing refers to one of them.
+
+| Kind | Bytes | Field |
+|---|---|---|
+| 0x0A (`ACTION_RECORD_KIND`) | 4..20 | the action's id: 16 bytes drawn at random where the action starts, so that two machines never give the same one |
+| 0x0B (`STEP_RECORD_KIND`) | 4..8 | the permit whose effect must have happened first, 0 none |
+| | 8 | who allowed it (`approver`): 1 a person at the trusted surface, 2 a witness device, 3 a standing rule, 4 a second owner |
+| | 9 | the kind of service it left by (`counter_kind`): 1 message, 2 fetch, 3 pay, 4 put, 5 log in |
+| | 10 | what the action is (`action_kind`): 1 update, 2 driver, 3 helper, 4 agent |
+| | 11 | the outcome, as in `flags`, in the low three bits; the rest 0 |
+| | 12..20 | energy charged to the action, in millijoules; 0 not measured |
+
+In each list 0 is "not told".
 
 A revoke answers that the capability is withdrawn, and in `a1` whether every access under it has ended: only 0 says so. It says nothing of memory
 another program still holds: a memory query tells that to who pays for it.
 
 **No place is kept, because adding them later breaks nothing**, for a new op, a status, a caveat kind, a decision rule or a field at
-the end of `MsgDesc` or `SpawnReq`: an older kernel refuses each by its number or its size. That covers a right to move that
+the end of `MsgDesc` or `SpawnReq`: an older kernel refuses each by its number or its size. A new part of a compact decision record is refused by its number too, when it is 8 or above. That covers a right to move that
 lapses, a forgotten file (its record has a number, `reserved_rule::FORGOTTEN`) and a lent folder that is a branch (an op that
 answers a folder handle).
 

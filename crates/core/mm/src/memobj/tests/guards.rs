@@ -40,12 +40,16 @@ fn clone_copies_a_pipe_region() {
     const READERS: usize = 16;
     let _g = setup();
     azos_sched::shim_set_current(A, 0x1000);
-    let cap = memobj_create_cap(A, 1, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
+    let cap = memobj_create_cap(A, 2, &MemSpec::anon(MemPerms::ReadWrite)).unwrap();
     let r = cap_store::get(A, cap, CapPerms::READ).unwrap();
     let p = memobj_page_phys_ref(r, 0).unwrap().unwrap();
     let header = crate::addr::phys_to_virt(p);
-    // SAFETY: the first page of a live region of this test, page aligned.
-    unsafe { azos_bytepipe::BytePipe::init(header, azos_arch::PAGE_SIZE as u32) }.expect("a pipe header");
+    let mut frames = [0usize; 2];
+    assert_eq!(memobj_frames_pin(r, &mut frames), Ok(2));
+    // SAFETY: the pages of a live region of this test.
+    let frames = unsafe { azos_bytepipe::Scatter::new(azos_arch::PAGE_SIZE, &frames) }.expect("two pages");
+    azos_bytepipe::BytePipe::init_scattered(frames, azos_bytepipe::PIPE_BUF as u32).expect("a pipe header");
+    memobj_frames_unpin(r);
 
     let copy = memobj_clone_cap(A, cap, MemPerms::ReadWrite, 0).expect("clone");
     let c = cap_store::get(A, copy, CapPerms::READ).unwrap();
@@ -363,7 +367,7 @@ fn swap_pages_billed_once() {
     domain::set_limit(to, before + used);
     let held = memobj_rekey_reserve(from, to).expect("reserve");
     assert_eq!(domain::used_limit(to).0, before);
-    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(domain::used_limit(to).0, before + used);
     assert_eq!(domain::live(from), 0);
     assert_eq!(holder_key(B), Some(to));
@@ -393,7 +397,7 @@ fn rekey_settles_meta() {
     let first = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("create");
     let held = memobj_rekey_reserve(from, to).expect("reserve");
     let late = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("made after the reserve");
-    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(kmem_fake::used(to, KMEM_MEMOBJ_META), meta_bytes(1) * 2);
     assert_eq!(kmem_fake::used(from, KMEM_MEMOBJ_META), 0);
     assert_eq!(domain::used_limit(to).0, 2);
@@ -421,7 +425,7 @@ fn rekey_returns_unused_meta() {
     let kept = memobj_create_ref(B, 2, MemPerms::ReadWrite).expect("create");
     let held = memobj_rekey_reserve(from, to).expect("reserve");
     memobj_release_ref(B, r).expect("ended before adoption");
-    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(domain::kmem_used_limit(to, domain::KmemClass::MemObjMeta).2, meta_bytes(2));
     assert_eq!(domain::used_limit(to).0, 2);
     memobj_release_ref(B, kept).expect("remaining object");
@@ -444,7 +448,7 @@ fn late_rekey_refusal_preserves_objects() {
     domain::set_kmem_limit_kib(to, kib);
     let fill = u64::from(kib) * 1024 - held.meta;
     assert!(domain::kmem_charge(to, domain::KmemClass::Bounce, fill));
-    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(holder_key(B), Some(from));
     assert_eq!((domain::live(from), domain::live(to)), (1, 1));
     assert_eq!((domain::used_limit(from).0, domain::used_limit(to).0), (2, 0));
@@ -482,7 +486,7 @@ fn rekey_topups_are_bounded() {
     let first = memobj_create_ref(B, 1, MemPerms::ReadWrite).expect("made after reserve");
     TOPUPS.store(0, core::sync::atomic::Ordering::Relaxed);
     cap_store::set_kmem_hooks(growing, SwapDomains::discharge);
-    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(TOPUPS.load(core::sync::atomic::Ordering::Relaxed), 2);
     assert_eq!(holder_key(B), Some(from));
     assert_eq!(memobj_owner(LAYOUT.idx(first)), Some(from));
@@ -504,7 +508,7 @@ fn late_shared_object_refuses_swap() {
     assert!(!memobj_domains_share(from, to));
     let held = memobj_rekey_reserve(from, to).expect("reserve");
     memobj_acquire_ref(A, r).expect("both Domains now hold it");
-    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(holder_key(B), Some(from));
     assert_eq!(memobj_owner(LAYOUT.idx(r)), Some(from));
     assert_eq!(domain::used_limit(to).0, 0);
@@ -525,7 +529,7 @@ fn adoption_refusal_releases_meta() {
     let r = memobj_create_ref(B, 2, MemPerms::ReadWrite).expect("create");
     domain::set_limit(to, 1);
     let held = memobj_rekey_reserve(from, to).expect("metadata fits");
-    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(holder_key(B), Some(from));
     assert_eq!(domain::live(to), 1);
     assert_eq!(domain::used_limit(to).0, 0);
@@ -546,13 +550,47 @@ fn shared_source_adoption_refused() {
     let r = memobj_create_ref(B, 2, MemPerms::ReadWrite).expect("create");
     assert!(domain::join(from));
     let held = memobj_rekey_reserve(from, to).expect("reserve");
-    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A)));
+    assert!(!memobj_rekey(from, to, held, || task_adopt_domain(B, A).is_some()));
     assert_eq!(domain::live(from), 2);
     assert_eq!(domain::used_limit(to).0, 0);
     assert_eq!(domain::kmem_used_limit(to, domain::KmemClass::MemObjMeta).2, 0);
     assert_eq!(memobj_owner(LAYOUT.idx(r)), Some(from));
     domain::leave(from);
     memobj_release_ref(B, r).expect("successor still holds the object");
+}
+
+/// **The Domain a successor leaves by its join ends as an exit ends it.** Its bindings and its path reserve hear of it, once, after
+/// the MemObj rows moved; the code is kept for a late binder, and a bind from then on is refused.
+/// Mutant `adoption-ends-untold`: nobody is told.
+#[test]
+#[cfg(feature = "driver-swap")]
+fn adoption_tells_left_domain() {
+    use azos_sched::{real_domain as domain, swap::task_adopt_domain};
+    use std::sync::{Mutex, Once};
+    static TOLD: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
+    static HOOK: Once = Once::new();
+    fn tell(key: u32, code: i32) {
+        TOLD.lock().unwrap_or_else(|e| e.into_inner()).push((key, code));
+    }
+    let told = || std::mem::take(&mut *TOLD.lock().unwrap_or_else(|e| e.into_inner()));
+    HOOK.call_once(|| domain::set_death_hook(tell));
+    let _g = setup();
+    let _h = Hooks::install();
+    let _domains = SwapDomains::new();
+    let (from, to) = (holder_key(B).unwrap(), holder_key(A).unwrap());
+    let _ = told();
+    let held = memobj_rekey_reserve(from, to).expect("reserve");
+    let mut adopted = None;
+    assert!(memobj_rekey(from, to, held, || {
+        adopted = task_adopt_domain(B, A);
+        adopted.is_some()
+    }));
+    assert_eq!(told(), vec![], "nothing is told under the MemObj lock");
+    assert_eq!(domain::exit_code(from), Some(domain::ADOPTED_CODE), "the end is kept for a late binder");
+    assert!(!domain::held(from), "a bind from now on is refused");
+    adopted.expect("the join was made").tell();
+    assert_eq!(told(), vec![(from, domain::ADOPTED_CODE)], "the left Domain's end is told once");
+    assert_eq!(domain::live(to), 2);
 }
 
 /// **Canary (by hand).** Dropping the revoke in `memobj_paged_set_size_ref`:

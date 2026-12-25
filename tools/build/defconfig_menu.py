@@ -419,7 +419,7 @@ def self_test():
                         "BUILD_TYPE_DEV", "USERLAND_NATIVE"):
                 if k.syms[sym].str_value != "y":
                     fails.append(f"{name}: expands without {sym}")
-            for sym in ("PERSONALITY_LINUX", "RELIBC", "PERSONALITY_LINUX_RUNTIME"):
+            for sym in ("PERSONALITY_LINUX", "PERSONALITY_LINUX_RUNTIME"):
                 if k.syms[sym].str_value != "n":
                     fails.append(f"{name}: {sym} is {k.syms[sym].str_value}, want n")
             if (k.syms["INPUTD"].str_value == "y") != (p in OVERLAYS_BY_PRESET):
@@ -435,7 +435,7 @@ def self_test():
                         t.write(gen_defconfigs.assemble(explicit))
                         t.flush()
                         k.load_config(t.name)
-                    for sym in ("USERLAND_BOTH", "PERSONALITY_LINUX", "RELIBC"):
+                    for sym in ("USERLAND_BOTH", "PERSONALITY_LINUX"):
                         if k.syms[sym].str_value != "y":
                             fails.append(f"{explicit}: expands without {sym}")
                     if isa == "x86_64":

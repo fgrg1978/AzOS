@@ -75,7 +75,6 @@
 17	crates/drivers/console/src/uart_hw.rs
 15	crates/drivers/dtb/src/lib.rs
 2	crates/drivers/input/src/ps2.rs
-7	crates/drivers/lx/emul/src/switch/mod.rs
 5	crates/drivers/virtio/src/virtio/mod.rs
 3	crates/drivers/virtio/src/virtio/pci.rs
 2	kernel/src/boot/blk_irq.rs
@@ -130,14 +129,10 @@
 4	userspace/drivers/ina_drv/src/az.rs
 2	userspace/lib/linux_rt/src/lib.rs
 1	userspace/lib/quic/src/suite.rs
-2	userspace/lib/relibc-azos/overlay/src/platform/azos/fs.rs
-1	userspace/lib/relibc-azos/overlay/src/platform/azos/proc.rs
-11	userspace/lib/relibc-azos/overlay/src/platform/azos/start.rs
 5	userspace/lib/ualloc/src/native.rs
 5	userspace/services/infsrv/src/exec.rs
 1	userspace/services/infsrv/src/main.rs
 15	userspace/services/lxrt/src/main.rs
-13	userspace/services/lxsrv/src/main.rs
 2	userspace/services/vmmd/src/loader.rs
 33	userspace/tests/abichild/src/main.rs
 11	userspace/tests/abitest/src/fpu.rs

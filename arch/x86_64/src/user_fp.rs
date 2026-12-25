@@ -4,6 +4,7 @@
 
 use core::cell::UnsafeCell;
 
+use crate::cpu::cfi;
 use crate::fp;
 use crate::X86_64;
 use azos_arch_api::lazy_fp::Area;
@@ -17,10 +18,24 @@ const _: () = assert!(AREA_BYTES >= fp::LEGACY_BYTES + fp::XSAVE_HEADER_BYTES);
 #[derive(Clone, Copy)]
 pub struct XsaveImage(pub [u8; AREA_BYTES]);
 
-// `context_switch.S` hands `x86_64_fp_save` the live word: the area's address.
+// `ext/hv/hw.rs` saves through the live word: the area's address.
 const _: () = assert!(core::mem::offset_of!(Area<XsaveImage>, state) == 0);
 
-/// Loaded on return to ring 3 when no task area is live.
+/// The task's `IA32_U_CET` and SSP, in the bytes of the legacy region that FXSAVE and XSAVE leave to software (SDM vol. 1, 10.5.1 and 13.4.1).
+/// A fresh image has 0 there: no check.
+const CFI_WORDS: usize = 464;
+const _: () = assert!(CFI_WORDS + 16 <= fp::LEGACY_BYTES);
+
+fn cfi_words(image: *mut XsaveImage) -> *mut [u64; 2] {
+    image.cast::<u8>().wrapping_add(CFI_WORDS).cast()
+}
+
+/// `IA32_U_CET` in a saved image.
+pub fn cfi_word_of(image: &[u8; AREA_BYTES]) -> u64 {
+    u64::from_le_bytes(core::array::from_fn(|i| image[CFI_WORDS + i]))
+}
+
+/// What the registers hold while no task's state is live.
 struct Initial(UnsafeCell<XsaveImage>);
 // SAFETY: written once by the boot CPU before any other CPU or ring-3 task; only read after.
 unsafe impl Sync for Initial {}
@@ -42,11 +57,17 @@ impl UserFp for X86_64 {
     }
     #[inline]
     unsafe fn fp_save(&self, s: *mut XsaveImage) {
-        unsafe { fp::save_eager(s as *mut u8) }
+        unsafe {
+            fp::save_eager(s as *mut u8);
+            cfi_words(s).write(cfi::user_words());
+        }
     }
     #[inline]
     unsafe fn fp_load(&self, s: *const XsaveImage) {
-        unsafe { fp::restore_eager(s as *const u8) }
+        unsafe {
+            fp::restore_eager(s as *const u8);
+            cfi::load_user_words(cfi_words(s.cast_mut()).read());
+        }
     }
     #[inline]
     fn fp_live(&self, cpu: usize) -> usize {
@@ -72,19 +93,21 @@ impl UserFp for X86_64 {
     fn fp_user_enable(&self, _frame: usize) {}
     #[inline]
     fn fp_user_disable(&self, _frame: usize) {}
-    /// No trap guards the registers. Every return to ring 3 loads state first.
+    /// The kernel runs soft-float over whatever the registers hold, and a speculative read needs no permission.
     #[inline]
-    fn fp_scrub(&self) {}
+    fn fp_scrub(&self) {
+        // SAFETY: `INITIAL` is built, 64-byte aligned and AREA_BYTES long; interrupts are masked.
+        unsafe { fp::restore_eager((*INITIAL.0.get()).0.as_ptr()) }
+    }
     /// `xsaveopt` skips unmodified state, so the save is always asked.
     #[inline]
     fn fp_dirty(&self, _frame: usize) -> bool {
         true
     }
-    /// The switch saves the previous task's registers and does not scrub them.
     #[inline]
     fn fp_without_task(&self) -> bool {
-        // SAFETY: `INITIAL` is built, 64-byte aligned and AREA_BYTES long; interrupts are masked.
-        unsafe { fp::restore_eager((*INITIAL.0.get()).0.as_ptr()) };
+        self.fp_scrub();
+        cfi::load_user_words([0; 2]);
         true
     }
 }

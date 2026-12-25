@@ -23,21 +23,21 @@ pub fn kernel_pagetable() -> usize {
 pub fn destroy_pagetable(pt_phys: usize) {
     // Out of the merged-root roster before any table is freed. A direct caller may not have cleared it.
     meta_set_merged(pt_phys, false);
-    destroy_pagetable_at_level(pt_phys, 2)
+    if pt_phys != 0 {
+        free_tables_below(pt_phys, 2);
+        root_free(pt_phys);
+    }
 }
 
 /// aarch64's leaf test needs the level. RISC-V's ignores it.
-fn destroy_pagetable_at_level(pt_phys: usize, level: usize) {
-    if pt_phys == 0 {
-        return;
-    }
+fn free_tables_below(pt_phys: usize, level: usize) {
     for i in 0..entries_per_table() {
         let pte = pt_read(pt_phys, i);
         if ARCH.pte_is_valid(pte) && !ARCH.pte_is_leaf(pte, level) && level > 0 {
-            destroy_pagetable_at_level(ARCH.pte_phys(pte), level - 1);
+            free_tables_below(ARCH.pte_phys(pte), level - 1);
+            pmm::free_page(PhysAddr::new(ARCH.pte_phys(pte)));
         }
     }
-    pmm::free_page(PhysAddr::new(pt_phys));
 }
 
 /// [`enforce_wx`] needs 4 KiB leaves. Returns how many stayed whole because `alloc_page` failed (`verify_wx` calls those `UnsplitMegapage`).
@@ -127,7 +127,7 @@ pub fn init(mem_start: usize, mem_size: usize) -> KResult<()> {
     *KERNEL_PT.lock() = kpt;
     KERNEL_ROOT.store(kpt, Ordering::Relaxed);
     // A new table has none of these mapped, so [`map_mmio_region`] must not skip a window an earlier record covers.
-    *MMIO_REGION_COUNT.lock() = 0;
+    *WINDOWS.lock() = WindowRecords::new();
 
     let mem_end = mem_start + mem_size;
     RAM_END.store(mem_end, core::sync::atomic::Ordering::Relaxed);
@@ -233,28 +233,16 @@ pub fn map_kernel_image(va_start: usize, va_end: usize) -> KResult<usize> {
 /// On aarch64 a task switch rewrites `TTBR0_EL1`, and device registers sit in that half.
 /// The window is [`PagePerms::MMIO`]: present at EL1, absent at EL0. Fixed capacity: this can run before the heap.
 const MAX_MMIO_REGIONS: usize = azos_limits::MAX_MMIO_REGIONS;
-static MMIO_REGIONS: SpinLock<[(usize, usize); MAX_MMIO_REGIONS]> =
-    SpinLock::new([(0, 0); MAX_MMIO_REGIONS]);
-static MMIO_REGION_COUNT: SpinLock<usize> = SpinLock::new(0);
+static WINDOWS: SpinLock<WindowRecords<MAX_MMIO_REGIONS>> = SpinLock::new(WindowRecords::new());
 
 /// Windows mapped after the kernel moved to the upper half have to reach this table, or the kernel loses the register when a task's table is installed.
 static DEVICE_PT: SpinLock<usize> = SpinLock::new(0);
 
-/// Both in one hold, taken in [`map_mmio_region`]'s order: a record taken back moves the last one into its place.
-fn recorded_windows() -> ([(usize, usize); MAX_MMIO_REGIONS], usize) {
-    let count = MMIO_REGION_COUNT.lock();
-    let regions = MMIO_REGIONS.lock();
-    (*regions, *count)
-}
-
 /// Replay the recorded device windows into `pt`. Returns pages mapped.
 pub fn map_recorded_mmio_into(pt: usize) -> usize {
-    let (regions, count) = recorded_windows();
+    let held = *WINDOWS.lock();
     let mut entries = 0usize;
-    for &(base, size) in regions.iter().take(count) {
-        if size == 0 {
-            continue;
-        }
+    for &Window { base, size, .. } in held.windows() {
         // 2 MiB blocks: this runs on every fork, and the windows are device space no task maps (lowest 0x0800_0000, above the 0x20_0000 link address). A larger granule's level-1 block would swallow that link address, so those builds map page by page.
         if MEGA_SIZE == 2 * 1024 * 1024 {
             let block_start = base & !(MEGA_SIZE - 1);
@@ -282,9 +270,8 @@ pub fn map_recorded_mmio_into(pt: usize) -> usize {
 
 /// The first recorded device-window page `user_pt` already maps, as `(vpn2, vpn1)`.
 pub(super) fn mmio_page_collision(user_pt: usize) -> Option<(usize, usize)> {
-    let (regions, count) = recorded_windows();
-    for &(base, size) in regions.iter().take(count) {
-        if size == 0 { continue; }
+    let held = *WINDOWS.lock();
+    for &Window { base, size, .. } in held.windows() {
         let mut va = base & !(PAGE_SIZE - 1);
         let end = (base + size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         while va < end {
@@ -324,11 +311,9 @@ pub(crate) fn inherit_stack(parent: usize, child: usize) {
 
 /// Does a recorded device window take a block `[start, end)` touches?
 pub fn device_window_in(start: usize, end: usize) -> bool {
-    let count = MMIO_REGION_COUNT.lock();
-    let regions = MMIO_REGIONS.lock();
-    regions.iter().take(*count).any(|&(base, size)| {
-        let (lo, hi) = window_blocks(base, size);
-        size != 0 && lo < end && start < hi
+    WINDOWS.lock().windows().iter().any(|w| {
+        let (lo, hi) = window_blocks(w.base, w.size);
+        lo < end && start < hi
     })
 }
 
@@ -339,6 +324,29 @@ fn live_stack_in(base: usize, size: usize) -> bool {
         let [first, end] = m.stack.map(|b| b as usize * WINDOW_BLOCK);
         first < end && first < hi && lo < end
     })
+}
+
+/// What a task's root gets a window in: the whole megapages of [`map_recorded_mmio_into`] where the kernel has a root of its own, else the kernel's page leaves.
+pub const fn replayed_unit(kernel_root_separate: bool, mega: usize) -> usize {
+    if kernel_root_separate && mega == WINDOW_BLOCK { mega } else { PAGE_SIZE }
+}
+
+/// Everything [`map`] can fail for over the frames `[start, end)` at `va_of`: the tables under `root`, and a leaf the ISA can write for
+/// the last one. Done first, a window is mapped whole or not at all; the tables of one refused later stay, blank, for the next.
+fn window_tables(root: usize, va_of: impl Fn(usize) -> Option<usize>, start: usize, end: usize, perms: PagePerms) -> KResult<()> {
+    if root == 0 {
+        return Ok(());
+    }
+    ARCH.pte_make_leaf(end - PAGE_SIZE, perms, 0).map_err(mmu_error_to_kernel_error)?;
+    let table = PAGE_SIZE * entries_per_table();
+    let mut made = None;
+    for va in (start..end).step_by(PAGE_SIZE).filter_map(va_of) {
+        if made != Some(va / table) {
+            walk(root, va, true)?;
+            made = Some(va / table);
+        }
+    }
+    Ok(())
 }
 
 /// The kernel reports the first full record. This counts every one.
@@ -362,25 +370,21 @@ fn window_page_fits(pt: usize, pa: usize) -> bool {
     same_type && ARCH.pte_phys(word) & !mask == pa & !mask
 }
 
-/// `InvalidArg` past `DEVICE_REACH`, `CapacityFull` for a full record, `AlreadyMapped` where a page holds something else: those map and record nothing.
-/// A later `Err` takes the record back. A window an earlier record covers is `Ok` with no second record.
-/// `PermissionDenied`, and nothing mapped: a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
+/// `InvalidArg` for no length, one that wraps, one past `DEVICE_REACH` or larger than Kconfig MM_DEVICE_WINDOW_MAX_MIB, `CapacityFull` for a full record, `AlreadyMapped` where a page holds something else:
+/// those map and record nothing. A later `Err` takes the record back. `Ok`: every page of the window is mapped, by this call or by one that ended.
+/// `PermissionDenied`, and nothing mapped: [`check_device_window`] finds memory under it, or a moved vDSO, or a live task's stack, is in one of the window's 2 MiB blocks, and the window would lie over it in that task.
 pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
     const REACH: usize = <azos_arch::ArchImpl as ArchPlatform>::DEVICE_REACH;
-    let last = base.checked_add(size).filter(|&e| e <= REACH).ok_or(KernelError::InvalidArg)?;
-    let aligned_base = base & !(PAGE_SIZE - 1);
-    let end = (last + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    base.checked_add(size).filter(|&e| size != 0 && e <= REACH).ok_or(KernelError::InvalidArg)?;
     let kpt = *KERNEL_PT.lock();
     let device_pt = *DEVICE_PT.lock();
     // Once the device root exists the kernel root's copy is only an alias, and aarch64 has the image where a page past the linear map would land.
     let in_kernel_root = |pa: usize| device_pt == 0 || !crate::addr::is_image_va(crate::addr::phys_to_virt(pa));
-    let covered = {
-        let count = *MMIO_REGION_COUNT.lock();
-        MMIO_REGIONS.lock().iter().take(count).any(|&(b, s)| s != 0 && b <= base && last <= b.saturating_add(s))
-    };
-    if size != 0 && covered {
+    if WINDOWS.lock().mapped(base, size) {
         return Ok(());
     }
+    let replayed = replayed_unit(KERNEL_ROOT_SEPARATE, MEGA_SIZE);
+    let (aligned_base, end) = check_device_window(WindowKind::Registers, base, size, replayed)?;
     let fits = |pa: usize| {
         (!in_kernel_root(pa) || window_page_fits(kpt, pa)) && (device_pt == 0 || window_page_fits(device_pt, pa))
     };
@@ -390,17 +394,22 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
     if !crate::vdso::claim_device_window(base, size) {
         return Err(KernelError::PermissionDenied);
     }
+    window_tables(kpt, |pa| in_kernel_root(pa).then_some(pa), aligned_base, end, PagePerms::MMIO)?;
+    window_tables(device_pt, Some, aligned_base, end, PagePerms::MMIO)?;
     {
-        let mut count = MMIO_REGION_COUNT.lock();
-        if *count >= MAX_MMIO_REGIONS {
-            MMIO_REGIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
-            return Err(KernelError::CapacityFull);
+        let mut held = WINDOWS.lock();
+        match held.hold(base, size) {
+            Hold::Mapped => return Ok(()),
+            Hold::Full => {
+                MMIO_REGIONS_REFUSED.fetch_add(1, Ordering::Relaxed);
+                return Err(KernelError::CapacityFull);
+            }
+            Hold::Held => {}
         }
         if live_stack_in(base, size) {
+            held.settle(base, size, false);
             return Err(KernelError::PermissionDenied);
         }
-        MMIO_REGIONS.lock()[*count] = (base, size);
-        *count += 1;
     }
     let put = |pt: usize, pa: usize| match map(pt, pa, pa, PagePerms::MMIO) {
         Err(KernelError::AlreadyMapped) if window_page_fits(pt, pa) => Ok(()),
@@ -421,29 +430,26 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
     }
     ARCH.flush_tlb_all();
     if let Some(e) = failed {
-        let mut count = MMIO_REGION_COUNT.lock();
-        let mut regions = MMIO_REGIONS.lock();
-        if let Some(i) = regions.iter().take(*count).position(|&r| r == (base, size)) {
-            regions[i] = regions[*count - 1];
-            *count -= 1;
-        }
+        WINDOWS.lock().settle(base, size, false);
         return Err(e);
     }
     // Live roots were built before this window.
     let _ = propagate_kernel_entries();
+    WINDOWS.lock().settle(base, size, true);
     Ok(())
 }
 
 /// Rewritten in place, cache cleaned first, so there is no second cacheable alias.
 /// Not an MMIO record: replay would give the frames a second type. `WB` where `mem` has no encoding.
-pub fn map_framebuffer(pa: usize, len: usize, mem: MemType) -> KResult<(usize, MemType)> {
-    let start = pa & !(PAGE_SIZE - 1);
-    let end = (pa + len + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+/// `kind`: [`WindowKind::Pixels`] for a buffer of the kernel's own, [`WindowKind::Registers`] for an address the firmware gave.
+pub fn map_framebuffer(kind: WindowKind, pa: usize, len: usize, mem: MemType) -> KResult<(usize, MemType)> {
+    let (start, end) = check_device_window(kind, pa, len, PAGE_SIZE)?;
     let kpt = *KERNEL_PT.lock();
     let want = PagePerms { mem, ..PagePerms::KERNEL_RW };
     // A type with no encoding of its own leaves the pages as they are.
     let distinct = ARCH.pte_make_leaf(0, want, 0) != ARCH.pte_make_leaf(0, PagePerms::KERNEL_RW, 0);
     let perms = if distinct { want } else { PagePerms::KERNEL_RW };
+    window_tables(kpt, |p| Some(crate::addr::phys_to_virt(p)), start, end, perms)?;
     let mut p = start;
     while p < end {
         let va = crate::addr::phys_to_virt(p);

@@ -4,16 +4,16 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/core/percpu/src/lib.rs	7
+crates/core/percpu/src/lib.rs	6
 crates/core/sched/src/asid.rs	2
-crates/core/sched/src/classes.rs	13
-crates/core/sched/src/energy.rs	21
+crates/core/sched/src/classes.rs	12
+crates/core/sched/src/energy.rs	5
 crates/core/sched/src/fairq.rs	56
 crates/core/sched/src/fp.rs	7
 crates/core/sched/src/group.rs	1
-crates/core/sched/src/process.rs	17
+crates/core/sched/src/process.rs	14
 crates/core/sched/src/reap_pending.rs	2
-crates/core/sched/src/rt.rs	53
+crates/core/sched/src/rt.rs	40
 crates/core/sched/src/scheduler/donation.rs	2
 crates/core/sched/src/scheduler/ipc_fast.rs	11
 crates/core/sched/src/scheduler/lifecycle.rs	34

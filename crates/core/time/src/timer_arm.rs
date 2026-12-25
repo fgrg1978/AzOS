@@ -2,6 +2,52 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Next-event arithmetic. No hardware. Units are counter ticks, not durations.
 
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+/// A pending clock ramp's absolute end, and the one CPU whose timer is bounded by it: the others keep their idle and stopped ticks whole.
+#[derive(Default)]
+pub struct RampEnd {
+    end: AtomicU64,
+    cpu: AtomicUsize,
+}
+
+impl RampEnd {
+    pub const fn new() -> Self {
+        Self { end: AtomicU64::new(0), cpu: AtomicUsize::new(0) }
+    }
+
+    /// Zero when no ramp is pending.
+    pub fn get(&self) -> u64 {
+        self.end.load(Ordering::Relaxed)
+    }
+
+    /// The discipline serializes writers and masks local interrupts. `cpu`, the caller's, takes the end over and is armed:
+    /// the CPU that had it may see either pair, and wakes once for nothing at worst.
+    pub fn publish(&self, end: u64, cpu: usize, arm: impl FnOnce(u64)) {
+        self.cpu.store(cpu, Ordering::Relaxed);
+        self.end.store(end, Ordering::Relaxed);
+        if end != 0 {
+            arm(end);
+        }
+    }
+
+    /// `from` stops: `to` takes the end over. `true`: ring `to`, whose timer may be far past it.
+    pub fn leaves(&self, from: usize, to: usize) -> bool {
+        self.get() != 0 && self.cpu.compare_exchange(from, to, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    }
+
+    /// Bound a timer write of `cpu`. If the end has passed (the ISR may be rearming
+    /// before running the discipline), retry within one tick period.
+    pub fn bound(&self, cpu: usize, next: u64, now: impl FnOnce() -> u64, period: impl FnOnce() -> u64) -> u64 {
+        let end = self.get();
+        if end == 0 || next <= end || self.cpu.load(Ordering::Relaxed) != cpu {
+            return next;
+        }
+        let now = now();
+        next.min(if end <= now { now.saturating_add(period()) } else { end })
+    }
+}
+
 /// Comparator value before this hart has programmed it. The block path does
 /// not arm that hart: its timer interrupt is not up yet.
 pub const NOT_ARMED: u64 = 0;
@@ -46,6 +92,13 @@ pub fn next_event(now: u64, nearest: Option<u64>, cap: Cap,
 #[inline]
 pub fn earlier_than_programmed(programmed: u64, deadline: u64) -> bool {
     programmed != NOT_ARMED && deadline < programmed
+}
+
+/// Whether the comparator must be written: the record differs, or its event has fired. A one-shot timer that fired is off whatever the record
+/// says, and an interrupt can come before its instant.
+#[inline]
+pub fn must_write(programmed: u64, next: u64, fired: bool) -> bool {
+    fired || programmed != next
 }
 
 /// Counter ticks since the programmed event fell due, 0 while it is ahead or none was armed.

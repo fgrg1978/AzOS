@@ -12,6 +12,7 @@ use sync_test_sched::{self as sched, PI};
 
 const EP: usize = 1;
 const GEN: u32 = 9;
+const TURN: u32 = 1;
 const WORDS: [u64; 4] = [1, 2, 3, 4];
 
 const SERVER: (usize, u32) = (2, 1002);
@@ -40,12 +41,12 @@ fn setup() -> (MutexGuard<'static, ()>, watchdog::Armed) {
         }
     });
     ep_queue::close(EP);
-    fastcall::drain_endpoint(EP, REVOKED, 0);
+    fastcall::drain_endpoint(EP, TURN, REVOKED, 0);
     for (_, tid) in [URGENT, MIDDLE, PATIENT] {
         fastcall::release_all(tid);
     }
     fastcall::declare_takes(SERVER.0, TAKES_ANY);
-    ep_queue::open(EP, GEN, SERVER.1);
+    ep_queue::open(EP, GEN, SERVER.1, TURN);
     let _ = sched::wait::take_client_wakes();
     (g, armed)
 }

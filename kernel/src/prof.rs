@@ -204,7 +204,7 @@ fn read_user(a: u64) -> Option<u64> {
     // One resident read in one access section (uaccess-pin): a frame the
     // walk finds is not freed under the read.
     let mut w = [0u8; 8];
-    (azos_mm::uaccess::copy_in_resident(pt, w.as_mut_ptr(), a as usize, 8) == 8)
+    (azos_mm::uaccess::copy_in_resident(pt, &mut w, a as usize) == 8)
         .then(|| unsigned(u64::from_ne_bytes(w)))
 }
 

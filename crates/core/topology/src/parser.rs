@@ -118,10 +118,6 @@ pub enum ParseError {
     /// `raise_effect` names a class below the one the IDL declares for the
     /// op ([`check_effect_raise`]).
     EffectLowered,
-    /// `lx_class` in a build without the lx driver environment (Kconfig
-    /// `FOREIGN_DRIVERS_LX`): no server of the row's class could ever start,
-    /// so the file is refused instead.
-    ForeignDriversOff,
     /// The build does not let the firmware supply the device tree (Kconfig `TOPOLOGY_FIRMWARE_DTB`).
     DtbPosture,
     /// `format = 1.6` written as a number: a TOML reader reads it as a float, and 1.10 as 1.1. The
@@ -161,7 +157,6 @@ impl ParseError {
             ParseError::OptNotScalar => (23, 0),
             ParseError::Reserved => (24, 0),
             ParseError::EffectLowered => (25, 0),
-            ParseError::ForeignDriversOff => (26, 0),
             ParseError::DtbPosture => (27, 0),
             ParseError::FormatWriteAsString => (28, 0),
             ParseError::FillRefused(why) => (29, why as u32),
@@ -184,8 +179,8 @@ pub const CAPS_FORMAT_MAX: u8 = 1;
 /// A minor adds keys only (a section needs a new major, unless its name was reserved). In a file of a newer minor an unknown key is
 /// refused like any other, except when its name starts with [`OPT_PREFIX`] and its value is one plain
 /// scalar: then it is skipped. Unknown sections, enum values and cap kinds stay refused. A key of a
-/// minor above the file's is refused, never dropped ([`SAFE_ROW_MINOR`], [`REQUIRED_ROW_MINOR`], [`IMAGE_ROW_MINOR`], [`INSTALL_ROW_MINOR`], [`PRESSURE_SECTION_MINOR`], [`ACTUATOR_ROW_MINOR`], [`DEVICE_ALLOW_MINOR`], [`EARLY_FLOOR_MINOR`], [`IRQ_THREAD_MINOR`], [`NET_GRANT_MINOR`], [`CPU_SHARE_ROW_MINOR`], [`FOLDER_CLASSES_MINOR`], [`SIGNER_CLASSES_MINOR`]).
-pub const CAPS_FORMAT_MINOR: u16 = 35;
+/// minor above the file's is refused, never dropped ([`SAFE_ROW_MINOR`], [`REQUIRED_ROW_MINOR`], [`IMAGE_ROW_MINOR`], [`INSTALL_ROW_MINOR`], [`PRESSURE_SECTION_MINOR`], [`ACTUATOR_ROW_MINOR`], [`DEVICE_ALLOW_MINOR`], [`EARLY_FLOOR_MINOR`], [`IRQ_THREAD_MINOR`], [`NET_GRANT_MINOR`], [`CPU_SHARE_ROW_MINOR`], [`FOLDER_CLASSES_MINOR`], [`SIGNER_CLASSES_MINOR`], [`LOGIN_ADMIN_MINOR`]).
+pub const CAPS_FORMAT_MINOR: u16 = 37;
 
 /// The minor from which `measurement` in `[peer.NAME]` is an unknown key.
 pub const LEGACY_PEER_MEASUREMENT_BELOW: u16 = Minor::PeerMeasurement.number();
@@ -240,6 +235,9 @@ pub const CPU_SHARE_ROW_MINOR: u16 = Minor::CpuShareKeys.number();
 
 /// The minor that introduced `classes` in `[signer.NAME]`; a file of an older minor carrying it is refused.
 pub const SIGNER_CLASSES_MINOR: u16 = Minor::SignerClasses.number();
+
+/// The minor that introduced `admin` in `[login.NAME]`; a file of an older minor carrying it is refused.
+pub const LOGIN_ADMIN_MINOR: u16 = Minor::LoginAdmin.number();
 
 /// The mark of a key a writer lets an older reader of the same major drop:
 /// one that grants, limits and trusts nothing, so a row means the same
@@ -963,7 +961,7 @@ fn cap_spec_from_inline<'a>(
             },
             // Where the server must live, in the words of a driver row.
             "place" => match v {
-                InlineValue::Str(w) if matches!(&w[..], b"kernel" | b"ring3" | b"remote") => is_reserved = true,
+                InlineValue::Str(w) if matches!(&w[..], b"guest" | b"kernel" | b"ring3" | b"remote") => is_reserved = true,
                 InlineValue::Str(_) => return Err(ParseError::UnknownEnumValue),
                 _ => return Err(ParseError::TypeMismatch),
             },
@@ -1356,6 +1354,27 @@ fn finish_fill_row(
     topology.finish_fill(slot, fill.signer, &digest).map_err(ParseError::FillRefused)
 }
 
+fn commit_launch(
+    topology: &mut Topology<'_>,
+    start: bool,
+    restart: RestartPolicy,
+    abi: PersonalityId,
+) -> Result<(), ParseError> {
+    topology.set_last_task_start(start);
+    topology.set_last_task_restart(restart);
+    topology.set_last_task_abi(abi).map_err(ParseError::Admission)?;
+    Ok(())
+}
+
+fn commit_name_lists<'a>(
+    topology: &mut Topology<'a>,
+    imports: &[MaybeStr<'a>],
+    exports: &[crate::types::ExportSpec<'a>],
+) -> Result<(), ParseError> {
+    topology.set_last_task_imports(imports).map_err(ParseError::Admission)?;
+    topology.set_last_task_exports(exports).map_err(ParseError::Admission)
+}
+
 fn parse_caps_with<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
@@ -1375,7 +1394,6 @@ fn parse_caps_with<'a>(
     let mut current_task_restart = RestartPolicy::OnFailure;
     let mut current_task_abi = PersonalityId::NATIVE;
     let mut current_task_timer_slack = false;
-    let mut current_task_lx_class = MaybeStr::from_bytes(&[]);
     let mut current_task_place = PlaceSpec::DEFAULT;
     let mut current_task_ext = TaskExt::default();
     let mut current_task_imports: [MaybeStr<'a>; crate::types::MAX_IMPORTS] =
@@ -1432,22 +1450,10 @@ fn parse_caps_with<'a>(
                 if current_task_instances != 0 {
                     topology.set_last_task_instances(current_task_instances);
                 }
-                topology.set_last_task_start(current_task_start);
-                topology.set_last_task_restart(current_task_restart);
-                topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
+                commit_launch(topology, current_task_start, current_task_restart, current_task_abi)?;
                 topology.set_last_task_timer_slack(current_task_timer_slack);
-                #[cfg(feature = "foreign-drivers-lx")]
-                if !current_task_lx_class.is_empty() {
-                    topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
-                }
-                current_task_lx_class = MaybeStr::from_bytes(&[]);
                 topology.set_last_task_place(current_task_place);
-                topology
-                    .set_last_task_imports(&current_task_imports[..current_task_imports_len])
-                    .map_err(ParseError::Admission)?;
-                topology
-                    .set_last_task_exports(&current_task_exports[..current_task_exports_len])
-                    .map_err(ParseError::Admission)?;
+                commit_name_lists(topology, &current_task_imports[..current_task_imports_len], &current_task_exports[..current_task_exports_len])?;
                 current_task_ext.commit(topology, slot.is_some())?;
                 current_task_ext = TaskExt::default();
                 current_task_imports_len = 0;
@@ -1579,7 +1585,6 @@ fn parse_caps_with<'a>(
                 &mut current_task_restart,
                 &mut current_task_abi,
                 &mut current_task_timer_slack,
-                &mut current_task_lx_class,
                 &mut current_task_place,
                 &mut current_task_imports,
                 &mut current_task_imports_len,
@@ -1682,21 +1687,10 @@ fn parse_caps_with<'a>(
         if current_task_instances != 0 {
             topology.set_last_task_instances(current_task_instances);
         }
-        topology.set_last_task_start(current_task_start);
-        topology.set_last_task_restart(current_task_restart);
-        topology.set_last_task_abi(current_task_abi).map_err(ParseError::Admission)?;
+        commit_launch(topology, current_task_start, current_task_restart, current_task_abi)?;
         topology.set_last_task_timer_slack(current_task_timer_slack);
-        #[cfg(feature = "foreign-drivers-lx")]
-        if !current_task_lx_class.is_empty() {
-            topology.set_last_task_lx_class(current_task_lx_class).map_err(ParseError::Admission)?;
-        }
         topology.set_last_task_place(current_task_place);
-        topology
-            .set_last_task_imports(&current_task_imports[..current_task_imports_len])
-            .map_err(ParseError::Admission)?;
-        topology
-            .set_last_task_exports(&current_task_exports[..current_task_exports_len])
-            .map_err(ParseError::Admission)?;
+        commit_name_lists(topology, &current_task_imports[..current_task_imports_len], &current_task_exports[..current_task_exports_len])?;
         current_task_ext.commit(topology, slot.is_some())?;
         if current_task_mem_huge_mib != 0
             && !topology.set_last_task_mem_huge_mib(current_task_mem_huge_mib)
@@ -1850,7 +1844,6 @@ fn handle_task_kv<'a>(
     restart: &mut RestartPolicy,
     abi: &mut PersonalityId,
     timer_slack: &mut bool,
-    lx_class: &mut MaybeStr<'a>,
     place: &mut PlaceSpec,
     imports: &mut [MaybeStr<'a>; crate::types::MAX_IMPORTS],
     imports_len: &mut usize,
@@ -2061,29 +2054,6 @@ fn handle_task_kv<'a>(
             *timer_slack = b;
             Ok(())
         }
-        // This row serves a Linux driver class; the kernel starts it
-        // only when an id of that class matched a device the hardware bus
-        // admitted. A quoted word, nothing after it.
-        #[cfg(not(feature = "foreign-drivers-lx"))]
-        "lx_class" => {
-            let _ = lx_class;
-            if cfg!(feature = "lx-off-ignored-canary") {
-                return Ok(());
-            }
-            Err(ParseError::ForeignDriversOff)
-        }
-        #[cfg(feature = "foreign-drivers-lx")]
-        "lx_class" => {
-            let (v, tail) = parse_quoted_string(after, crate::types::DEVICE_DRIVER_MAX)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            if v.is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            *lx_class = MaybeStr::from_bytes(v);
-            Ok(())
-        }
         // The placement of a driver row (`crate::placement`).
         // `stateless`: `true` or `false` only.
         "stateless" => {
@@ -2257,8 +2227,9 @@ fn handle_task_kv<'a>(
         }
         // Reserved row keys, whatever the value: the mobility class, the
         // replay class and the projection endpoint of a row, and how it is
-        // launched (closed, as a rehearsal) and how soon it is stopped.
-        "mobility" | "replay" | "projection" | "closed" | "rehearse" | "stop_bound_ms" => reserved(),
+        // launched (closed, as a rehearsal), how soon it is stopped, and
+        // whether it has a way out or checks what leaves by one.
+        "mobility" | "replay" | "projection" | "closed" | "rehearse" | "stop_bound_ms" | "has_exit" | "is_counter" => reserved(),
         // The auditor role (`TaskSpec::auditor`), which only a
         // kernel built with the auditor contract knows.
         "auditor" => {
@@ -2583,6 +2554,7 @@ impl<'a> RowStage<'a> {
             RowStage::V8(Stage8::Usb(row)) if row.seen & UsbStage::TRANSPORT != 0 => Some(Minor::UsbTransport),
             RowStage::V8(Stage8::Usb(row)) if row.seen & UsbStage::HC != 0 => Some(Minor::UsbHc),
             RowStage::V8(Stage8::Sensor(_)) => Some(Minor::SensorRows),
+            RowStage::Login(row) if row.admin => Some(Minor::LoginAdmin),
             _ => None,
         }
     }
@@ -3820,11 +3792,12 @@ struct LoginStage<'a> {
     id: Option<u32>,
     seen: bool,
     erased: bool,
+    admin: bool,
 }
 
 impl<'a> LoginStage<'a> {
     fn new(name: MaybeStr<'a>) -> Self {
-        Self { keys: [[0; 32]; LOGIN_KEYS], keys_len: 0, name, id: None, seen: false, erased: false }
+        Self { keys: [[0; 32]; LOGIN_KEYS], keys_len: 0, name, id: None, seen: false, erased: false, admin: false }
     }
 
     fn kv(&mut self, line: &'a [u8]) -> Result<(), ParseError> {
@@ -3839,7 +3812,11 @@ impl<'a> LoginStage<'a> {
                 self.erased = true;
                 return Ok(());
             }
-            b"ssh_key" | b"id" | b"erased" => return Err(ParseError::BadValue),
+            b"admin" if !self.admin && after == b"true" => {
+                self.admin = true;
+                return Ok(());
+            }
+            b"ssh_key" | b"id" | b"erased" | b"admin" => return Err(ParseError::BadValue),
             _ => return Err(ParseError::UnknownField),
         }
         let mut hex = [MaybeStr::from_bytes(&[]); LOGIN_KEYS];
@@ -3854,7 +3831,14 @@ impl<'a> LoginStage<'a> {
     fn commit(self, topology: &mut Topology<'a>) -> Result<(), ParseError> {
         let id = self.id.ok_or(ParseError::MissingField)?;
         match (self.seen, self.erased) {
-            (true, false) => topology.push_login(self.name, id, &self.keys[..self.keys_len]).map_err(ParseError::Admission),
+            (_, true) if self.admin => Err(ParseError::BadValue),
+            (true, false) => {
+                topology.push_login(self.name, id, &self.keys[..self.keys_len]).map_err(ParseError::Admission)?;
+                if self.admin {
+                    topology.make_admin(id);
+                }
+                Ok(())
+            }
             (false, true) => topology.push_erased_login(self.name, id).map_err(ParseError::Admission),
             (true, true) => Err(ParseError::BadValue),
             (false, false) => Err(ParseError::MissingField),
@@ -3938,6 +3922,8 @@ impl<'a> GuestStage<'a> {
             b"static" => 32,
             b"pcpus" => 64,
             b"mem_base" => 128,
+            // Reserved: the Domain and the label of the guest, whatever the value.
+            b"domain" | b"label" => return reserved(),
             _ => return Err(ParseError::UnknownField),
         };
         if self.seen & bit != 0 {

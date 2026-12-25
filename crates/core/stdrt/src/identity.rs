@@ -15,7 +15,7 @@ pub fn process_label() -> u64 {
     if known != 0 {
         return known;
     }
-    let (page, _) = crate::sys::invoke(inv::DOMAIN_SELF.to_word(), inv::DOMAIN_VDSO_MAP, [0; 4]);
+    let (page, _) = crate::sys::invoke_values::<{ inv::DOMAIN_VDSO_MAP }>(inv::DOMAIN_SELF.to_word(), [0; 4]);
     if page <= 0 {
         return 0;
     }

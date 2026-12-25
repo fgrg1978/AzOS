@@ -40,7 +40,7 @@ relro-writable-canary = []
 # `elf_bounds::pick_delta` ignores its word and always takes one fixed place (host row in sched-wake-tests): every
 # spawn lands at the same address.
 aslr-fixed-seed-canary = []
-# A foreign `ET_DYN` image (`elf_bounds::load_bias`): `lx-dyn-bias-canary` gives
+# A foreign `ET_DYN` image (`elf_bounds::load_slide`): `lx-dyn-bias-canary` gives
 # it no load bias, so it is refused at the null guard; `elf-span-mmap-canary`
 # leaves the mmap area out of the ceiling its span is held to.
 lx-dyn-bias-canary = []
@@ -61,6 +61,11 @@ sysimage-note-ignored-canary = []
 sysimage-digest-unchecked-canary = []
 sysimage-overlap-canary = []
 note-unknown-ignored-canary = []
+# Where a system image and its clients go (`elf_bounds::{aslr_steps, sysimage_words}`), host rows in sched-wake-tests:
+# `sysimage-place-taken-canary` draws a program's place without leaving out the one its system image has,
+# `sysimage-reloc-unchecked-canary` takes a relocation of the image that points outside it.
+sysimage-place-taken-canary = []
+sysimage-reloc-unchecked-canary = []
 
 [lints]
 workspace = true

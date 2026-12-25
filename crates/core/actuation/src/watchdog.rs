@@ -62,7 +62,7 @@ pub fn ran_here(l: Loop) {
     RAN_ON[l as usize].store(azos_arch::ARCH.hart_id() as u32, Ordering::Relaxed);
 }
 
-/// When each watcher last took a tick.
+/// When each watcher last took a tick, in ticks awake, as every bound here.
 static LOOKED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// When watcher `watcher` (0 or 1) last took a tick; 0 before its first.
@@ -148,7 +148,7 @@ fn drop_silent_peer(watcher: usize, flight_judged: bool) {
     if !crate::estop::stall_seen_by(peer) {
         return;
     }
-    let now = azos_time::now();
+    let now = azos_time::awake_now();
     let (ground, flight) = bounds();
     let feed = if watcher == 0 { &WDT_FEED } else { &PEER_FEED };
     let keepalive = azos_time::idle_keepalive_us().map_or(0, |us| azos_time::TIMER_FREQ.saturating_mul(us) / 1_000_000);
@@ -159,15 +159,14 @@ fn drop_silent_peer(watcher: usize, flight_judged: bool) {
 }
 
 fn stall_of(watcher: usize, v: crate::liveness::Verdict, latched: bool) -> Option<Stall> {
-    let now = azos_time::now();
     let (ground, flight) = bounds();
     let feed = if watcher == 0 { &WDT_FEED } else { &PEER_FEED };
-    let (which, stood) = feed.stalled(v.flight_stalled, now, ground, flight)?;
+    let (which, stood) = feed.stalled(v.flight_stalled, azos_time::awake_now(), ground, flight)?;
     let cpu = RAN_ON[which as usize].load(Ordering::Relaxed);
     let ms = |ticks: u64| (ticks / (azos_time::TIMER_FREQ / 1_000)).min(u32::MAX as u64) as u32;
     Some(Stall {
         which, watcher: watcher as u8, cpu: cpu as u16, latched,
-        stood_ms: ms(stood), overdue_ms: ms(azos_time::timer_overdue(cpu as usize, now)),
+        stood_ms: ms(stood), overdue_ms: ms(azos_time::timer_overdue(cpu as usize, azos_time::now())),
     })
 }
 
@@ -194,7 +193,7 @@ pub fn feed_from_timer_tick() {
         FLIGHT_HEARTBEAT.load(Ordering::Relaxed),
     );
     let armed = FLIGHT_ARMED.load(Ordering::Relaxed);
-    let now = azos_time::now();
+    let now = azos_time::awake_now();
     LOOKED[hart].store(now, Ordering::Relaxed);
     if hart == 0 {
         // A stuck non-zero heartbeat stops the kick, or the last motor command stays. No second trap before `schedule()` (`sstatus.SIE` stays clear).

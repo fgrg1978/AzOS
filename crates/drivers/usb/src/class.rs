@@ -86,6 +86,7 @@ pub trait UsbDevice {
     /// Open endpoint `ep` (address, bit 7 = IN; 0 is control). Bits 15:8 are the alternate (0: the interface table, [`info`](UsbDevice::info) 6). Bits 31:16: how many streams the pipe carries (a bulk endpoint of USB 3; 0: none), `UNSUPPORTED` when the device or the controller has fewer. Returns the pipe number; the driver then takes that pipe's ring ends.
     fn pipe_open(&mut self, ep: u32) -> Out<u32>;
     /// Close one pipe of this claim. Transfers still queued are dropped.
+    /// `FAULT`: the controller did not confirm the stop. The pipe is closed, but its buffers may still be written: neither free them nor use them again.
     fn pipe_close(&mut self, pipe: u32) -> Out<u32>;
     /// The driver gives up on the device: a strike against its physical port, and a reset of the device in the next pass, a few times at most ([`crate::usbcore::Usb::start_over`]). Strikes survive replug. Enough of them ignore the port.
     /// 1 when the port is now ignored, otherwise 0. Also 0 when `USB_FAULT_BAN` is off. A device-scope claim is refused.
@@ -111,6 +112,10 @@ pub struct DeviceFacts {
     pub serial: Text,
     /// A signed row names its vendor, its product and this interface's class.
     pub named: bool,
+    /// No signed row admits it: an administrator approved it, or it is a keyboard on a machine that has no other.
+    pub unlisted: bool,
+    /// An administrator approved it.
+    pub approved: bool,
 }
 
 /// Session, DMA memory, and admission, aside from the pipes. `Usb` hosts a kernel driver. `ring3::Port` hosts a ring-3 one.

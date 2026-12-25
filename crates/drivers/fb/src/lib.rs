@@ -18,7 +18,8 @@ pub mod console;
 #[cfg(feature = "panic-screen")]
 pub mod panic;
 
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use azos_common::hook::{AtomicFn, Install};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use pixel::{PixelFormat, Surface};
 
 /// A rectangle of the framebuffer, in pixels.
@@ -85,8 +86,8 @@ static FMT: AtomicU64 = AtomicU64::new(0);
 static PANICKED: AtomicBool = AtomicBool::new(false);
 static RETIRED: AtomicBool = AtomicBool::new(false);
 static REDRAW: AtomicBool = AtomicBool::new(false);
-static FLIP: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
-static SERVICE: AtomicPtr<()> = AtomicPtr::new(core::ptr::null_mut());
+static FLIP: AtomicFn<FlipFn> = AtomicFn::new();
+static SERVICE: AtomicFn<ServiceFn> = AtomicFn::new();
 
 fn fmt_pack(f: PixelFormat) -> u64 {
     u64::from_le_bytes([f.bpp, f.r_shift, f.r_size, f.g_shift, f.g_size, f.b_shift, f.b_size, 0])
@@ -113,10 +114,7 @@ pub fn register(info: FbInfo, va: usize) -> bool {
 /// Commit hook (`fn(Rect)`) for a source scanning out its own copy. Any context, panic screen included. Once, after [`register`]. A second call, or no framebuffer, is refused.
 /// In task context it may wait on the display, bounded. It must not wait while [`panic_active`]. A rectangle it cannot commit yet stays pending and goes out when the display has room. Only a lost display, or a refusal, drops one.
 pub fn set_flip(f: FlipFn) -> bool {
-    if BASE.load(Ordering::Acquire) == 0 {
-        return false;
-    }
-    FLIP.compare_exchange(core::ptr::null_mut(), f as *mut (), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    BASE.load(Ordering::Acquire) != 0 && FLIP.install(f) == Install::Stored
 }
 
 /// One look at a display that does not show the CPU's writes by itself, by a task that watches it: `Some(beat)`, the milliseconds a still picture may go before the display is asked whether it is alive (0: never). It answers how many milliseconds from now to look again. `None`: nobody watches any more.
@@ -124,31 +122,19 @@ pub type ServiceFn = fn(Option<u32>) -> Option<u64>;
 
 /// The [`ServiceFn`] of the source, once, after [`register`].
 pub fn set_service(f: ServiceFn) -> bool {
-    BASE.load(Ordering::Acquire) != 0
-        && SERVICE.compare_exchange(core::ptr::null_mut(), f as *mut (), Ordering::AcqRel, Ordering::Relaxed).is_ok()
+    BASE.load(Ordering::Acquire) != 0 && SERVICE.install(f) == Install::Stored
 }
 
 /// `None` when there is nothing to look after.
 pub fn service(beat_ms: Option<u32>) -> Option<u64> {
-    let p = SERVICE.load(Ordering::Acquire);
-    if p.is_null() {
-        return None;
-    }
-    // SAFETY: only `set_service` stores here, always a `ServiceFn`.
-    let f: ServiceFn = unsafe { core::mem::transmute(p) };
-    f(beat_ms)
+    SERVICE.get()?(beat_ms)
 }
 
 /// `r` was drawn. Commit it. No-op when the CPU draws the scanout directly, or `r` is off the screen. Lock-free. The hook knows which caller contexts may block.
 pub fn flip(r: Rect) {
-    let p = FLIP.load(Ordering::Acquire);
-    if p.is_null() {
-        return;
-    }
+    let Some(f) = FLIP.get() else { return };
     let g = GEOM.load(Ordering::Relaxed);
     if let Some(r) = r.clip((g >> 32) as u32, g as u32) {
-        // SAFETY: only `set_flip` stores here, always a `FlipFn`.
-        let f: FlipFn = unsafe { core::mem::transmute(p) };
         f(r);
     }
 }

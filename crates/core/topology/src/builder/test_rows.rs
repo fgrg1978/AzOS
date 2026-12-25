@@ -188,6 +188,28 @@ pub const fn frames_first_kmem_kib(pages: u32) -> u32 {
         + pages * (4 + azos_limits::MAX_MEMOBJ_HOLDERS as u32 / 8)
 }
 
+/// Live `NTFILES.ELF` children at once: the four tasks of the file race, and a teardown each can overlap.
+#[cfg(feature = "ipc-endpoint-canary")]
+const NTFILES_INSTANCES: u16 = 8;
+
+/// The directory of the boot volume the FAT32 checks write; the test images carry it empty (`mk/images.mk`).
+#[cfg(feature = "ipc-endpoint-canary")]
+const NTFILES_FAT_TREE: &[u8] = b"/fat/NTEST.D";
+
+/// What the file and stream checks need and nothing above it: no root directory, the two write trees, and the ports they listen on
+/// and dial. The address is the node's own, which no row knows, so the ports alone are the limit.
+#[cfg(feature = "ipc-endpoint-canary")]
+const NTFILES_CAPS: &[CapSpec<'static>] = &[
+    scratch(b"/tmp/ntest.d"),
+    CapSpec {
+        kind: CapKind::Node,
+        perms: CapPerms::RW,
+        target: MaybeStr::from_bytes(NTFILES_FAT_TREE), transfer: false, actuator: false, ops: 0,
+    },
+    net_grant(b"connect>*:7340-7342+listen:7340-7341"),
+];
+
+#[cfg(any(feature = "linux-abi-test", feature = "linux-threads-test"))]
 const fn budget(pages: u32) -> Option<u32> {
     if pages == 0 { None } else { Some(pages) }
 }
@@ -281,21 +303,6 @@ pub const TEST_ROWS: &[TestRow] = &[
         mem_pages: budget(LXTHR_MEM_PAGES),
         instances: Some(LXTHR_INSTANCES),
     },
-    TestRow {
-        slot: Slot::Programs,
-        enabled: cfg!(feature = "relibc-hello-test"),
-        feature: "relibc-hello-test",
-        abi: None,
-        shell_grant: true,
-        receives_dir: false,
-        receives: &[],
-        image: TASK_HELLOC_IMAGE,
-        sched: Sched::Fixed(NAME_BEST_EFFORT, TOOL_PRIORITY),
-        caps: &[],
-        gated: &[],
-        mem_pages: budget(HELLOC_MEM_PAGES),
-        instances: None,
-    },
     #[cfg(feature = "ipc-endpoint-canary")]
     TestRow {
         slot: Slot::Children,
@@ -359,6 +366,22 @@ pub const TEST_ROWS: &[TestRow] = &[
         gated: &[],
         mem_pages: Some(AUTORUN_PAGES),
         instances: None,
+    },
+    #[cfg(feature = "ipc-endpoint-canary")]
+    TestRow {
+        slot: Slot::Children,
+        enabled: NTFILES_MEM_PAGES != 0,
+        feature: "ipc-endpoint-canary",
+        abi: None,
+        shell_grant: false,
+        receives_dir: false,
+        receives: &[],
+        image: TASK_NTFILES_IMAGE,
+        sched: Sched::Fixed(NAME_SOFT_RT, NTEST_CHILD_PRIORITY),
+        caps: NTFILES_CAPS,
+        gated: &[],
+        mem_pages: Some(NTFILES_MEM_PAGES),
+        instances: Some(NTFILES_INSTANCES),
     },
 ];
 

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The mass-storage class driver (`azos_usb::class::msc`) against a fake Bulk-Only stick behind the register-level xHCI mock.
 
-use azos_devif::outcome::{BUSY, OK, UNSUPPORTED};
+use azos_devif::outcome::{BUSY, FAULT, OK, UNSUPPORTED};
+use azos_devif::Out;
 use azos_scsi::bbb::{Cbw, Csw, CBW_TOTAL_LEN, CSW_STATUS_FAIL, CSW_STATUS_OK, CSW_STATUS_PHASE_ERROR, REQ_BULK_ONLY_RESET, REQ_GET_MAX_LUN};
 use azos_scsi::initiator::INQUIRY_LEN;
 use azos_scsi::target::{
@@ -21,6 +22,9 @@ use crate::devices::*;
 use crate::harness::Rig;
 use crate::mock::{MockClock, MockMem};
 
+mod faults;
+mod sense;
+
 type Driver = Msc<'static, MockMem, MockClock>;
 
 const SECTORS: u32 = 64;
@@ -29,6 +33,7 @@ const STOPPED: Sense = Sense { key: 2, asc: 0x04, ascq: 2 };
 const ABORTED: Sense = Sense { key: 0xB, asc: 0, ascq: 0 };
 /// Bulk IN 1 is DCI 3; bulk OUT 2 is DCI 4.
 const DCI_IN: usize = 3;
+const DCI_OUT: usize = 4;
 
 pub(crate) struct Stick {
     pub(crate) store: Vec<u8>,
@@ -51,6 +56,8 @@ pub(crate) struct Stick {
     short_rc16: bool,
     not_ready: u32,
     unit_attention: bool,
+    /// The additional sense code of that attention (29h: a reset).
+    attention_code: u8,
     fail_io: u32,
     /// The next command with this opcode fails with this sense. In order, each once.
     fail_ops: Vec<(u8, Sense)>,
@@ -68,6 +75,28 @@ pub(crate) struct Stick {
     resets: usize,
     /// The next READ(10) finds another medium here. It becomes the store and the capacity, and the READ reports UNIT ATTENTION 28h.
     swap_on_next_io: Option<Vec<u8>>,
+    /// Bytes of each REQUEST SENSE reply (fixed format is 18), and descriptor format (8 bytes) instead.
+    sense_len: usize,
+    descriptor_sense: bool,
+    /// This residue in the CSW of each REQUEST SENSE, whose reply is then full length with that many bytes of this padding at its end.
+    sense_residue: Option<(u32, u8)>,
+    inquiry_len: usize,
+    capacity_len: usize,
+    /// The next WRITE(10) stalls bulk-OUT instead of taking its data.
+    stall_write: bool,
+    /// The next CSW: stalled this many times first, sent this late, sent twice, cut to this length, with a broken signature, with this status.
+    stall_csw: u32,
+    late_us: u64,
+    dup_csw: bool,
+    csw_len: Option<usize>,
+    bad_sig: bool,
+    csw_status: Option<u8>,
+    /// The next READ(10): only this many bytes of data, and this residue in its CSW.
+    short_read: Option<usize>,
+    residue: Option<u32>,
+    /// CSWs held back: due time, stalls before them, bytes.
+    held: Vec<(u64, u32, Vec<u8>)>,
+    read_lbas: Vec<u64>,
 }
 
 impl Stick {
@@ -93,6 +122,7 @@ impl Stick {
             short_rc16: false,
             not_ready: 0,
             unit_attention: false,
+            attention_code: 0x29,
             fail_io: 0,
             fail_ops: Vec::new(),
             stopped: false,
@@ -104,6 +134,22 @@ impl Stick {
             phase_error: 0,
             resets: 0,
             swap_on_next_io: None,
+            sense_len: 18,
+            descriptor_sense: false,
+            sense_residue: None,
+            inquiry_len: INQUIRY_LEN,
+            capacity_len: 8,
+            stall_write: false,
+            stall_csw: 0,
+            late_us: 0,
+            dup_csw: false,
+            csw_len: None,
+            bad_sig: false,
+            csw_status: None,
+            short_read: None,
+            residue: None,
+            held: Vec::new(),
+            read_lbas: Vec::new(),
         }
     }
 
@@ -114,7 +160,7 @@ impl Stick {
     }
 
     fn last_lba(&self) -> u64 {
-        self.last_lba.unwrap_or(self.store.len() as u64 / self.block_len as u64 - 1)
+        self.last_lba.unwrap_or_else(|| self.store.len() as u64 / self.block_len as u64 - 1)
     }
 
     fn count(&self, op: u8) -> usize {
@@ -127,6 +173,18 @@ impl Stick {
         if resets > self.resets {
             self.resets = resets;
             self.awaiting = None;
+            self.held.clear();
+            dev.borrow_mut().in_queue[1].clear();
+        }
+        let now = hw.now.get();
+        let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut self.held).into_iter().partition(|h| h.0 <= now);
+        self.held = wait;
+        for (_, stalls, raw) in due {
+            let slot = hw.slot_of(dev).unwrap();
+            for _ in 0..stalls {
+                hw.inject_error(slot, DCI_IN, 6);
+            }
+            hw.inject_in(dev, 1, &raw);
         }
         let new: Vec<(u8, Vec<u8>)> = dev.borrow().out_log[self.seen..].to_vec();
         self.seen += new.len();
@@ -156,9 +214,25 @@ impl Stick {
             self.phase_error -= 1;
             CSW_STATUS_PHASE_ERROR
         } else {
-            status
+            self.csw_status.take().unwrap_or(status)
         };
-        hw.inject_in(dev, 1, &Csw::new(tag, residue, status).encode());
+        let mut raw = Csw::new(tag, residue, status).encode().to_vec();
+        if std::mem::take(&mut self.bad_sig) {
+            raw[0] ^= 0xff;
+        }
+        if let Some(n) = self.csw_len.take() {
+            raw.truncate(n);
+        }
+        if std::mem::take(&mut self.dup_csw) {
+            hw.inject_in(dev, 1, &raw);
+        }
+        let (stalls, late) = (std::mem::take(&mut self.stall_csw), std::mem::take(&mut self.late_us));
+        if stalls > 0 || late > 0 {
+            // Past the data stage, so the stall lands on the CSW's own transfer.
+            self.held.push((hw.now.get() + late.max(3_000), stalls, raw));
+        } else {
+            hw.inject_in(dev, 1, &raw);
+        }
     }
 
     fn fail(&mut self, hw: &crate::mock::Hw, dev: &DevRef, tag: u32, sense: Sense) {
@@ -185,7 +259,7 @@ impl Stick {
             failure = Some(Sense { key: 6, asc: 0x28, ascq: 0 });
         } else if self.unit_attention && op != SCSI_OP_REQUEST_SENSE && op != SCSI_OP_INQUIRY {
             self.unit_attention = false;
-            failure = Some(Sense { key: 6, asc: 0x29, ascq: 0 });
+            failure = Some(Sense { key: 6, asc: self.attention_code, ascq: 0 });
         } else if matches!(op, SCSI_OP_READ_10 | SCSI_OP_WRITE_10) && self.fail_io > 0 {
             self.fail_io -= 1;
             failure = Some(Sense::READ_ERROR);
@@ -216,14 +290,24 @@ impl Stick {
             SCSI_OP_TEST_UNIT_READY => self.csw(hw, dev, tag, 0, CSW_STATUS_OK),
             SCSI_OP_REQUEST_SENSE => {
                 let mut d = [0u8; 18];
-                d[0] = 0x70;
-                d[2] = self.sense.key;
-                d[7] = 10;
-                d[12] = self.sense.asc;
-                d[13] = self.sense.ascq;
+                if self.descriptor_sense {
+                    d[..4].copy_from_slice(&[0x72, self.sense.key, self.sense.asc, self.sense.ascq]);
+                } else {
+                    d[0] = 0x70;
+                    d[2] = self.sense.key;
+                    d[7] = 10;
+                    d[12] = self.sense.asc;
+                    d[13] = self.sense.ascq;
+                }
+                let n = self.sense_len.min(if self.descriptor_sense { 8 } else { 18 });
                 self.sense = Sense::NONE;
-                hw.inject_in(dev, 1, &d);
-                self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
+                let mut residue = cbw.data_transfer_len - n as u32;
+                if let Some((unsent, pad)) = self.sense_residue {
+                    residue = unsent;
+                    d[18usize.saturating_sub(unsent as usize)..].fill(pad);
+                }
+                hw.inject_in(dev, 1, &d[..n]);
+                self.csw(hw, dev, tag, residue, CSW_STATUS_OK);
             }
             SCSI_OP_INQUIRY => {
                 let mut d = [0u8; INQUIRY_LEN];
@@ -233,15 +317,15 @@ impl Stick {
                 d[8..16].copy_from_slice(b"TESTSTK ");
                 d[16..32].copy_from_slice(b"Bulk Only Disk  ");
                 d[32..36].copy_from_slice(b"1.00");
-                hw.inject_in(dev, 1, &d);
-                self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
+                hw.inject_in(dev, 1, &d[..self.inquiry_len]);
+                self.csw(hw, dev, tag, (INQUIRY_LEN - self.inquiry_len) as u32, CSW_STATUS_OK);
             }
             SCSI_OP_READ_CAPACITY_10 => {
                 let mut d = [0u8; 8];
                 d[0..4].copy_from_slice(&(self.last_lba().min(u32::MAX as u64) as u32).to_be_bytes());
                 d[4..8].copy_from_slice(&self.block_len.to_be_bytes());
-                hw.inject_in(dev, 1, &d);
-                self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
+                hw.inject_in(dev, 1, &d[..self.capacity_len]);
+                self.csw(hw, dev, tag, (8 - self.capacity_len) as u32, CSW_STATUS_OK);
             }
             SCSI_OP_SERVICE_ACTION_IN_16 if !self.no_rc16 => {
                 assert_eq!((cbw.cdb[1], cbw.cdb_len), (0x10, 16), "READ CAPACITY(16)");
@@ -263,18 +347,31 @@ impl Stick {
                 let (lba, blocks) = run_of(cbw);
                 assert_eq!(cbw.data_transfer_len, blocks * self.block_len);
                 assert!(cbw.direction_is_in());
+                self.read_lbas.push(lba);
                 if std::mem::take(&mut self.stall_read) {
                     let slot = hw.slot_of(dev).unwrap();
                     hw.inject_error(slot, DCI_IN, 6);
                 } else {
-                    hw.inject_in(dev, 1, &self.store[self.range(lba, blocks)]);
+                    let at = self.range(lba, blocks);
+                    // Past the store (a medium larger than the fake holds) reads as zeros.
+                    let mut data = self.store.get(at.clone()).map_or_else(|| vec![0u8; at.len()], <[u8]>::to_vec);
+                    if let Some(n) = self.short_read.take() {
+                        data.truncate(n);
+                    }
+                    hw.inject_in(dev, 1, &data);
                 }
-                self.csw(hw, dev, tag, 0, CSW_STATUS_OK);
+                let residue = self.residue.take().unwrap_or(0);
+                self.csw(hw, dev, tag, residue, CSW_STATUS_OK);
             }
             SCSI_OP_WRITE_10 | SCSI_OP_WRITE_16 => {
                 let (lba, blocks) = run_of(cbw);
                 assert_eq!(cbw.data_transfer_len, blocks * self.block_len);
                 assert!(!cbw.direction_is_in());
+                if std::mem::take(&mut self.stall_write) {
+                    let slot = hw.slot_of(dev).unwrap();
+                    hw.inject_error(slot, DCI_OUT, 6);
+                    return self.csw(hw, dev, tag, cbw.data_transfer_len, CSW_STATUS_OK);
+                }
                 self.awaiting = Some((tag, lba, blocks, failure));
             }
             SCSI_OP_SYNCHRONIZE_CACHE_10 if self.no_cache => self.fail(hw, dev, tag, Sense::INVALID_OPCODE),
@@ -1305,6 +1402,7 @@ fn unplugging_returns_the_driver_to_idle_and_a_new_stick_works() {
     assert_eq!(b.drv().state(), State::Idle);
     assert_eq!(b.drv().caps(), None);
     assert_eq!(b.drv().take(), Take::Dead);
+    assert_eq!(b.drv().medium_gen(), 1, "the next stick is another medium");
     b.dev = bot_device(0x50);
     b.stick = Stick::new();
     b.rig.hw.attach_root(1, b.dev.clone());
@@ -1362,4 +1460,67 @@ fn a_stick_removed_before_it_was_opened_leaves_nothing_behind() {
     }
     assert_eq!(msc.0.state(), State::Idle);
     assert_eq!(msc.0.session_wanted(), None);
+}
+
+/// A session that closes pipes and reports that the controller did not confirm the stop.
+struct NotStopped<'a> {
+    dev: &'a mut dyn UsbDevice,
+    opens: u32,
+}
+
+impl UsbDevice for NotStopped<'_> {
+    fn info(&self, what: u32) -> Out<u64> {
+        self.dev.info(what)
+    }
+    fn endpoint(&self, index: u32) -> Out<u64> {
+        self.dev.endpoint(index)
+    }
+    fn pipe_open(&mut self, ep: u32) -> Out<u32> {
+        self.opens += 1;
+        self.dev.pipe_open(ep)
+    }
+    fn pipe_close(&mut self, pipe: u32) -> Out<u32> {
+        let _ = self.dev.pipe_close(pipe);
+        Out::new(FAULT, 0)
+    }
+    fn misbehaved(&mut self) -> Out<u32> {
+        self.dev.misbehaved()
+    }
+    fn stream_cancel(&mut self, pipe: u32, stream: u32) -> Out<u32> {
+        self.dev.stream_cancel(pipe, stream)
+    }
+    fn idle(&mut self, on: u32) -> Out<u32> {
+        self.dev.idle(on)
+    }
+}
+
+#[test]
+fn unstopped_buffer_not_reused() {
+    let mut b = Bench::new();
+    b.stick.phase_error = 1;
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
+    assert!(b.until(|b| b.msc.0.session_wanted().is_some(), 1000), "no recovery was asked for");
+    let claim = b.msc.0.session_wanted().unwrap();
+    let mut session = b.rig.usb.session(claim);
+    let mut dev = NotStopped { dev: &mut session, opens: 0 };
+    b.msc.0.open(&mut dev);
+    assert_eq!(dev.opens, 0, "the staging buffer goes back on the wire");
+    assert_eq!(b.drv().state(), State::Failed(Fail::Transport));
+    assert_eq!(b.drv().reap(), Some((0, IoStatus::Io)));
+}
+
+#[test]
+fn unstopped_msc_buffer_kept() {
+    let mut b = Bench::new();
+    let held = b.rig.hw.live_regions();
+    b.stick.mute = u32::MAX;
+    assert_eq!(b.drv().take(), Take::Granted(0));
+    b.drv().start_read(0, 0, 1).unwrap();
+    b.run_turns(5);
+    b.rig.hw.stop_answering();
+    b.rig.hw.detach_root(1);
+    b.until(|b| b.msc.0.state() == State::Idle, 3000);
+    assert_eq!(b.drv().state(), State::Idle);
+    assert_eq!((b.rig.hw.leaked(), b.rig.hw.live_regions()), (1, held));
 }

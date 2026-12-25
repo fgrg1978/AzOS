@@ -32,10 +32,9 @@ config USER_ALLOC_QUARANTINE_KB
       double free is detected only until its chunk is allocated again.
       Cost: the bytes are resident while held (this is per process, not per
       thread cache as in Scudo). Large allocations are never quarantined: they
-      are unmapped on free and their address range is never reused (the
-      kernel's mmap only moves the break up and brk does not shrink it; a
-      kernel that lowered the break would void this), so a stale pointer into
-      one faults.
+      are unmapped on free, and the kernel holds their addresses back
+      (MM_VA_QUARANTINE_MIB): a stale pointer into one faults until they are
+      handed out again.
 
 config USER_ALLOC_QUARANTINE_SLOTS
     int "Ring-3 allocator: quarantine entries"
@@ -145,10 +144,15 @@ choice USER_ASLR
       a native child spawned with a startup block, to a 2 MiB slot drawn
       apart (`vdso-place`, Documentation/abi.md); and the stack and the
       mmap area of a native image, each by its own draw, up to 128 MiB
-      below their fixed tops (`aslr-areas`). What does not: the image of a
-      program that names a system image or is a fixed-address `ET_EXEC`,
-      and anything of a foreign (Linux) image. Text holds no relocations, so its bytes are the same
-      at every distance. The kernel relocates writable words only.
+      below their fixed tops (`aslr-areas`). A shared system image
+      (SHARED_SYSIMAGE) moves too, once per boot, to a place every program on
+      it shares until the next boot (`sysimage-place`); the program's own
+      code still moves at each spawn, clear of it. SYSIMAGE_PLACE_REQUIRE
+      says what a boot with no place for it does. What does not: a
+      fixed-address `ET_EXEC` image, and anything of a foreign (Linux) image.
+      Text holds no relocations, so its bytes are the same at every distance.
+      The kernel relocates writable words only, and a system image's read-only
+      ones before any process maps them.
 
       Room: the image sits under the end of the low area (32 MiB), so the
       places are `(32 MiB - image end) / step + 1`. A 1 MiB image linked at
@@ -157,7 +161,9 @@ choice USER_ASLR
       image linked lower, adds bits; this option does not move the area.
       The stack and the mmap area have 14 bits each at a 4 KiB page, 12 or
       more at 16 KiB, 10 or more at 64 KiB, and 6 in steps of 2 MiB; the
-      vDSO at most 7
+      vDSO at most 7. A system image has about 7400 places at a 4 KiB page
+      (~12.9 bits), ~10.9 bits at 16 KiB, ~8.9 at 64 KiB, and ~3.9 in steps
+      of 2 MiB
       (Documentation/contracts/image-placement.md). A build whose page policy
       leaves the stack or the mmap area under 9 bits fails.
 
@@ -496,7 +502,9 @@ config KASLR_PRINT_SLIDE
     default n
     help
       The boot line `[KASLR] image slid to 0x<base>`, which a debugger, the
-      stall watcher and the backtrace tools read. The line is also in the
+      stall watcher and the backtrace tools read, and with SHARED_SYSIMAGE the
+      `[SYSIMG]` lines that say where the shared images and the first programs
+      on them are. The lines are also in the
       crash log, so whoever reads either knows the layout. n: the line gives
       the number of random bits and no address. Development builds only, and
       off above General. Cost: none.
@@ -538,8 +546,7 @@ config SYSCALL_VDSO_ONLY
 config CAP_HANDLE_MASK
     bool "Mask capability handles per Domain"
     depends on !MICRO
-    default y if ENTROPY_CPU_SOURCE_CREDIT || ENTROPY_SEED_SOURCE_CREDIT || ENTROPY_DT_SEED_CREDIT || \
-                 ENTROPY_EFI_SEED_CREDIT || ENTROPY_JITTER_SOURCE_CREDIT || ENTROPY_TPM_SOURCE_CREDIT
+    default y if ENTROPY_CREDITED
     default n
     help
       XOR the generation and slot fields of user handles with a mask drawn

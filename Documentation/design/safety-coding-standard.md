@@ -128,7 +128,13 @@ the compiler enforces. The amount of `unsafe` is held by the unsafe budget
 crate whose count of unsafe blocks, functions, impls and attributes differs
 from `tools/lint/areas/*/unsafe_budget.tsv`, or that loses its
 `#![forbid(unsafe_code)]`, fails until the baseline is updated in the same
-change. It does not look at the comment.
+change. It does not look at the comment. A safe function that follows an address
+it is given (a raw pointer, or a number it turns into one) opens the same hole
+with no `unsafe` in its name: `tools/lint/unsafe_address.py` counts those per
+file, with the structs whose public address such a function follows. The count
+only goes down (`tools/lint/areas/*/unsafe_address.tsv`); a function that checks
+the address against something real is listed with its reason in
+`unsafe_address_ok.tsv` of its area.
 `CONTRIBUTING.md` asks for the comment on every new `unsafe` block anywhere
 in the tree.
 

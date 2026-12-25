@@ -7,34 +7,38 @@
 # ---------------------------------------------------------------------------
 config SSHD
     bool "SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only"
+    default y if PRESET_SERVER && CONSOLE_FIRST_USER
     default n
     help
-      Off in every profile, the development one included: a build that wants
-      the remote door says so with this symbol. It is not for the MCU kernel
+      On in the server preset, where the device's own user sets the key at
+      the console; off in every other one: a build that wants the remote
+      door says so with this symbol. It is not for the MCU kernel
       (MICRO: no TCP stack) nor a certifiable build (no remote door in a
-      certified image), and its row (192 pages) does not fit the memory
+      certified image), and its row (SSHD_WORK_PAGES) does not fit the memory
       admission of a 16 MiB embedded board.
 
-      A door needs a lock. With this option on, the topology that starts the
-      row must carry at least one `[login.NAME]` row: admission refuses the
-      combination (neverallow rule `ssh-row-needs-login`), so the built-in
-      topology, which enrols nobody, is refused and the node boots a signed
-      topology that enrols users. The server itself also leaves its port closed when it finds no
-      login.
+      A door needs a lock. The server keeps its port closed while nobody has
+      a key, and closes it when the last key goes. A key comes from a
+      `[login.NAME]` row of the signed topology, or, with CONSOLE_FIRST_USER,
+      from the user the device made, who sets it at the console with the
+      passphrase (`?` at the login prompt). Without CONSOLE_FIRST_USER
+      admission refuses a signed topology that starts the row and has no
+      `[login.NAME]` row (neverallow rule `ssh-row-needs-login`).
 
       The built-in topology carries a row for SSHD.ELF: a node can be reached with `ssh`. It
       listens on SSHD_PORT on the native TCP stack (the ring-3 listening
-      socket: one listening port of the row's network grant) and speaks SSH-2
-      with nothing downloaded: key exchange curve25519-sha256, host key
-      ssh-ed25519, cipher chacha20-poly1305@openssh.com, all from the in-tree
-      crypto crate. Strict key exchange is offered, and enforced for a client
-      that offers it; SSHD_REQUIRE_STRICT_KEX refuses one that does not.
+      socket: one listening port of the row's network grant). SSH-2 is the
+      crate sunset, with the patch in third_party/patches/sunset: key exchange
+      curve25519-sha256, host key ssh-ed25519, cipher
+      chacha20-poly1305@openssh.com and nothing else. Strict key exchange is
+      offered, and enforced for a client that offers it;
+      SSHD_REQUIRE_STRICT_KEX refuses one that does not.
 
       There are no passwords and no keyboard-interactive login. A login is a
       signature by an ssh-ed25519 key that the signed topology lists in a
-      `[login.NAME]` row (the kernel shows the rows to the server in its
-      `inspect.logins` view). With no row nobody can log in and the port stays
-      closed. The host key is a key of the kernel's keystore (the `keys`
+      `[login.NAME]` row, or that the device's own user set at the console
+      (the kernel shows both to the server in its `inspect.logins` view). The
+      host key is a key of the kernel's keystore (the `keys`
       interface, Documentation/security.md "Keystore"): named, bound to this
       image and derived from the board seed, so the same image on the same board
       has the same host key at every boot and nothing is stored on the volume or
@@ -53,10 +57,12 @@ config SSHD
       line, with the line editing, history, ^C and ^D of the terminal server.
       Pipelines, redirections and variables stay with SH.ELF on the console.
       Port forwarding, subsystems, agent and X11 forwarding are refused. Every
-      refused key exchange, login or session, and every login, is a line on the
-      console and in /fat/SSHAUTH.LOG. One connection is served at a time.
+      login is a line on the console and in /fat/SSHLOGIN.LOG; refused key
+      exchanges, logins and sessions are on the console and in
+      /fat/SSHAUTH.LOG, one line of each kind per window (10 s, up to an hour
+      under a flood) with their count. One connection is served at a time.
 
-      Cost: one task (SSHD_MEM_PAGES in the topology builder), two small files
+      Cost: one task (SSHD_MEM_PAGES in the topology builder), four small files
       at the root of the volume and two sockets while a client is connected.
 
 config SSHD_REQUIRE_STRICT_KEX
@@ -92,11 +98,12 @@ config SSHD_PROBE_WINDOW_MS
       authorized the answer is a refusal that is not a failed login, and the
       client can repeat it up to 24 times a connection, connection after
       connection, for nothing. Written as one line each, about two hundred
-      of them fill /fat/SSHAUTH.LOG and its rotation and push every real
-      login out of both, writing flash each time. With a window the server
-      counts them and records the count once per window and once when the
-      connection ends, as it does the connections it refuses while it
-      serves one. 0 writes one line each.
+      of them fill /fat/SSHAUTH.LOG and its rotation and push every other
+      refusal out of both, writing flash each time. With a window the server
+      counts them and records the count once per window, as it does the
+      connections it refuses while it serves one; the window doubles with
+      each record, up to an hour, and this value is back after an hour
+      without one. 0 writes one line each.
 
       On wherever the server is built.
 
@@ -105,7 +112,8 @@ config SSHD_LOG_RETRY
     depends on SSHD
     default y
     help
-      A failed append or rotation of /fat/SSHAUTH.LOG stops the log writing
+      A failed append or rotation of /fat/SSHLOGIN.LOG or /fat/SSHAUTH.LOG
+      stops that log
       (a record is never written over a log that a failed rotation did not
       save). Without this option the log stays stopped for the life of the
       server and every later refusal exists only on the console. With it the
@@ -157,8 +165,9 @@ config SSHD_COREUTIL_EXEC
     default n
     help
       The row of SSHD.ELF grants the right to start TOOLBOX.ELF (the read-only
-      applets: cat, ls, ps, wc ...). With this option it also grants the right
-      to start COREUTIL.ELF, whose own row holds the shell's write authority
+      applets: ls, ps, wc ...) and cat, true and false. With this option it
+      also grants the right to start pwd, basename and dirname, and
+      COREUTIL.ELF, whose own row holds the shell's write authority
       over the whole volume: a session could then remove the server's log of
       its refusals, the installer's index and snapshot-delete state and the
       source it fetches from, or rewrite them. Every user whose key the signed

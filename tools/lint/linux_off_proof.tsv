@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# Exceptions of tools/lint/linux_off_proof.py: what a kernel or volume built with PERSONALITY_LINUX,
-# PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off may still carry. One row per finding, never a count:
+# Exceptions of tools/lint/linux_off_proof.py: what a kernel or volume built with PERSONALITY_LINUX
+# and PERSONALITY_FOREIGN off may still carry. One row per finding, never a count:
 # kind (sym|str|kconfig|call|file)	isa (riscv64|aarch64|x86_64|*)	regex (searched in the finding)	owner (area)	reason
 # A row that matches nothing on the ISAs of a run is red: remove it with the code it excused.
 str	*	linux,phandle	platform	Devicetree property name: older device trees give a node's handle as linux,phandle; the parser reads it, the personality is not involved

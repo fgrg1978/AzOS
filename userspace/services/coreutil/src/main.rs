@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `COREUTIL.ELF`: the basic utilities (`azos_coreutils`: cp mv rm mkdir rmdir touch stat du df find head tail grep sort uniq tr cut tee date env pwd basename dirname seq printf, and the refusals of chmod, chown, ln, kill ...), dispatched on `argv[0]`.
+//! `COREUTIL.ELF`: the basic utilities (`azos_coreutils`: cp mv rm mkdir rmdir touch stat du df find head tail grep sort uniq tr cut tee date seq printf, and the refusals of chmod, chown, ln, kill ...), dispatched on `argv[0]`.
 //! Its topology row holds the root directory and the `/fat` and `/tmp` write trees and nothing else: no endpoint, no introspection region, no task view.
 //! The tools of `TOOLBOX.ELF` that look at the system hold no write tree; the tools that change files hold no view of the system.
 

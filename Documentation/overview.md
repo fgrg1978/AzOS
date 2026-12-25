@@ -287,10 +287,8 @@ What the code does not try to be:
 
 - **Not a POSIX system.** Authority in the native SDK is capability-based and
   the kernel delivers no signals; `std` on `*-unknown-azos` maps to handles,
-  threads, futexes and the vDSO clock (`sdk/README.md`). The native runtime
-  still carries POSIX-shaped conveniences that are being replaced: `libsys`
-  returns errno values, and relibc keeps the descriptor table with `dup2`
-  (`userspace/lib/relibc-azos/overlay/src/platform/azos/fdtab.rs`). A task that
+  threads, futexes and the vDSO clock (`sdk/README.md`). `libsys` returns
+  typed results and keeps no descriptor table. A task that
   needs Linux behaviour gets it from the Linux personality, which uses Linux
   numbers translated by `crates/core/linux-abi` or the ring-3 runtime
   `userspace/lib/linux_rt`. Those numbers are not in the native table.

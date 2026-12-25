@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Host tests for the module window (`crates/core/syscall/src/module_window.rs`):
-// `SYS_MO_MAP` with `MAP_FIXED_NOREPLACE` places a Linux driver server's
+// `SYS_MO_MAP` with `MAP_FIXED_NOREPLACE` places a module host's
 // module memory at an exact address inside the Kconfig window, and nowhere
 // else, on the real Sv39 walker (`shims/mm`).
 
@@ -12,9 +12,8 @@ const ANON: u64 = u64::MAX;
 const RW: u64 = 3;
 const NOREPLACE: u64 = crate::module_window::MMAP_MAP_EXACT;
 
-/// The lx row's window: the only environment this suite builds.
 fn win() -> (usize, usize) {
-    let w = azos_personality::driver_env::LX.window;
+    let w = crate::module_window::AZ_WINDOW;
     (w.base, w.end())
 }
 
@@ -48,6 +47,21 @@ fn the_window_is_where_kconfig_puts_it() {
     assert!(crate::module_window::contains(lo, hi) && !crate::module_window::contains(lo - PAGE_SIZE, hi));
     assert!(lo % PAGE_SIZE == 0 && hi > lo);
     assert!(hi - azos_mm::vmm::USER_GUARD_LIMIT <= 1 << 27);
+}
+
+/// The boot-time check of the window: whole pages, inside the reach the host has.
+#[test]
+fn unreachable_window_not_served() {
+    use crate::module_window::ModuleWindow;
+    let w = ModuleWindow { base: 0x0400_0000, size: 0x0200_0000 };
+    assert!(w.servable(PAGE_SIZE, w.base, w.end()));
+    assert!(!w.servable(PAGE_SIZE, w.base + PAGE_SIZE, w.end()), "below the reach");
+    assert!(!w.servable(PAGE_SIZE, w.base, w.end() - 1), "past the reach");
+    assert!(!ModuleWindow { base: w.base + 1, ..w }.servable(PAGE_SIZE, 0, usize::MAX), "misaligned base");
+    assert!(!ModuleWindow { size: w.size - 1, ..w }.servable(PAGE_SIZE, 0, usize::MAX), "a part of a page");
+    let empty = ModuleWindow { size: 0, ..w };
+    assert!(!empty.servable(PAGE_SIZE, 0, usize::MAX) && !empty.contains(w.base, w.base + 1));
+    assert!(!ModuleWindow { base: usize::MAX - PAGE_SIZE + 1, size: 2 * PAGE_SIZE }.servable(PAGE_SIZE, 0, usize::MAX), "it wraps");
 }
 
 /// Inside the window the pages land exactly at the address, committed and

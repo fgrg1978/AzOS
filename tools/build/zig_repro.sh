@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #
-# Sourced by every `zig cc` caller (zig_cc.sh, relibc_cc.sh, relibc_build.sh): the one zig
+# Sourced by the `zig cc` caller (zig_cc.sh): the one zig
 # the third-party C is built with, and the flags that keep its output (and so its seccomp
 # digest) the same on every host and checkout path.
 ZIG_PIN=0.17.0

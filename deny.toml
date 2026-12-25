@@ -85,6 +85,7 @@ allow = [
     "Unicode-3.0",
     "Zlib",
     "CC0-1.0",
+    "0BSD",
 ]
 # Pre-approved licences nothing uses yet are not an error.
 unused-allowed-license = "allow"

@@ -177,6 +177,8 @@ pub(crate) fn handle_ecall(frame: &mut TrapFrame) -> usize {
 /// `FAST` is only `SYS_IPC_CALL` and `SYS_IPC_REPLY_ACCEPT`.
 #[inline(always)]
 pub(crate) fn handle_ecall_as<const FAST: bool>(frame: &mut TrapFrame) -> usize {
+    #[cfg(feature = "ktest")]
+    super::ext::fs_entry::probe(frame);
     azos_syscall::trap::syscall::enter::<Kernel, TrapFrame, FAST>(frame) as usize
 }
 

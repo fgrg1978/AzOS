@@ -22,6 +22,16 @@ impl HeldFrame {
     }
 }
 
+/// One reference less of a frame that another holder keeps: the call says which. A debug build and the host suites stop if this was
+/// the last one; a release kernel leaks the frame, which nobody else would free, rather than hand out one somebody may map.
+/// Mutant `decref-kept-unchecked`: nothing looks.
+pub fn page_decref_kept(phys: usize) {
+    let last = page_decref(phys);
+    if cfg!(any(debug_assertions, not(target_os = "none"))) {
+        assert!(!last, "frame {phys:#x} was to be kept, and its last reference went");
+    }
+}
+
 /// The last reference frees the frame: a holder gives its own up only once no CPU translates to the frame through it.
 impl Drop for HeldFrame {
     fn drop(&mut self) {

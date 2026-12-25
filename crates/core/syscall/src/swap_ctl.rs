@@ -94,8 +94,8 @@ pub fn sys_lookup(name_ptr: u64, len: u64) -> i64 {
     }
     let mut buf = [0u8; swap_name::MAX];
     let name = &mut buf[..len as usize];
-    if azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name).is_err() {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name) {
+        return e.to_syscall_ret();
     }
     if !swap_name::is_valid(name) {
         return Status::Invalid.to_syscall_ret();

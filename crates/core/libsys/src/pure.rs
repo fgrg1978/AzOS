@@ -63,7 +63,7 @@ pub const fn rdtime_is_native(magic: u32, flags: u32) -> bool {
     magic == VDSO_MAGIC && flags & VDSO_FLAG_RDTIME_NATIVE != 0
 }
 
-/// Does `s` contain a NUL byte anywhere? The kernel's `copy_cstr_from_user` stops at the first zero byte, so the contract is *contains* a NUL, not *ends with* one. A 256-byte scratch buffer holding `b"/fat/X\0"` plus trailing slack is legal and must not be rejected. O(len), one byte-compare per byte, on paths bounded by the kernel's `PATH_MAX_BYTES`.
+/// Does `s` contain a NUL byte anywhere? The kernel's `UserCStr` stops at the first zero byte, so the contract is *contains* a NUL, not *ends with* one. A 256-byte scratch buffer holding `b"/fat/X\0"` plus trailing slack is legal and must not be rejected. O(len), one byte-compare per byte, on paths bounded by the kernel's `PATH_MAX_BYTES`.
 #[inline]
 pub fn has_nul(s: &[u8]) -> bool {
     let mut i = 0;

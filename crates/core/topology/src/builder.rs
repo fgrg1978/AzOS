@@ -26,6 +26,7 @@ pub use image_budgets::{
 pub use image_budgets::PKGD_REQUEST_PAGES;
 #[cfg(feature = "builtin-images")]
 use image_budgets::*;
+mod commands;
 mod hmi;
 mod net_services;
 mod pkg_ports;
@@ -41,11 +42,12 @@ mod tools;
 mod view_caps;
 mod vmm;
 
+pub use commands::{CommandRow, COMMANDS};
 pub use net_services::AUTORUN_NET;
 pub use pkg_ports::PKG_MOUNT;
 
 use self::{
-    hmi::*, net_services::*, pkg_ports::*, records::*, rpc::*, shell::*, term_login::*, tools::*, view_caps::*, vmm::*,
+    commands::*, hmi::*, net_services::*, pkg_ports::*, records::*, rpc::*, shell::*, term_login::*, tools::*, view_caps::*, vmm::*,
 };
 
 pub use tools::SWAP_MAIN;
@@ -117,6 +119,9 @@ const TASK_NTEST_IMAGE: &[u8] = b"NTEST.ELF";
 /// The ring-3 IPC probe, which starts itself again as its peers.
 #[cfg(feature = "ipc-endpoint-canary")]
 const TASK_IPCTEST_IMAGE: &[u8] = b"IPCTEST.ELF";
+/// The children of its file and stream checks: an image of its own, so a row of its own holds what they need.
+#[cfg(feature = "ipc-endpoint-canary")]
+const TASK_NTFILES_IMAGE: &[u8] = b"NTFILES.ELF";
 
 //
 // `Makefile`'s disk-image ELF list used to be hand-maintained and drifted
@@ -1078,8 +1083,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
                 target: MaybeStr::from_bytes(RESOURCE_IRQ_ABSENT), transfer: false, actuator: false, ops: 0,
         },
             // The root directory, read-only ([`ROOT_LENT`]): the programs this
-            // row hosts (the conformance and benchmark images, `relibc`
-            // programs) open the files they always read beneath it. The write
+            // row hosts (the conformance and benchmark images)
+            // open the files they always read beneath it. The write
             // trees above (`cap-refusal-canary`) are what lets one change any.
             ROOT_LENT,
     ];
@@ -1087,7 +1092,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // drivetrain, this list, the launch grants, the inspect regions and the
     // behaviour engine's two. A config that overflows does not build.
     #[cfg(feature = "ipc-endpoint-canary")]
-    const LAUNCH_IMAGES: [(&[u8], bool); 8] = [
+    const LAUNCH_IMAGES: [(&[u8], bool); 9] = [
         (TASK_TOOLBOX_IMAGE, azos_limits::USERSPACE_TOOLBOX),
         (TASK_ABICHILD_IMAGE, azos_limits::USERSPACE_ABICHILD),
         (TASK_UHELLO_IMAGE, azos_limits::USERSPACE_UHELLO),
@@ -1096,6 +1101,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         (TASK_NTEST_IMAGE, azos_limits::USERSPACE_NTEST),
         (b"SDKTEST.ELF", azos_limits::USERSPACE_SDKTEST && azos_limits::FS_SUBDIR_CAPS),
         (TASK_IPCTEST_IMAGE, azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row")),
+        (TASK_NTFILES_IMAGE, azos_limits::USERSPACE_NTFILES),
     ];
     #[cfg(feature = "ipc-endpoint-canary")]
     const LAUNCH: usize = {
@@ -1130,7 +1136,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     n += autorun_base.len();
     // The programs a conformance or benchmark image starts through
     // `SYS_SPAWN_EX`, which needs a launch grant on the image it starts:
-    // `vsbench`'s `spawn+wait` lane starts `TOOLBOX.ELF` (as `true`) and its
+    // `vsbench`'s `spawn+wait` lane starts `TOOLBOX.ELF` (as `--exit`) and its
     // `ipc-roundtrip` lane `VSSRV.ELF`; `abitest` starts `ABICHILD.ELF` (the
     // processes it watches), `UHELLO.ELF` (a program whose profile refuses
     // its probe) and `EPSRV.ELF` (the server of `endpoint.demo`). QEMU
@@ -1345,20 +1351,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             ..crate::types::DeviceSpec::empty()
         })
         .expect("default_minimal_topology: device row push failed");
-    }
-    // The skeleton server's test nodes (`crates/drivers/lx/FIXTURE_IDS`): a
-    // topology-only bus admits only what a row names, and the server waits for
-    // a device of its class.
-    #[cfg(feature = "lx-server")]
-    for (name, select) in [(&b"lx-test"[..], &b"dt:azos,lx-test"[..]), (&b"lx-xz"[..], &b"dt:azos,lx-xz"[..])] {
-        topo.push_device(crate::types::DeviceSpec {
-            name: MaybeStr::from_bytes(name),
-            select: MaybeStr::from_bytes(select),
-            admit: true,
-            driver: MaybeStr::from_bytes(&[]),
-            ..crate::types::DeviceSpec::empty()
-        })
-        .expect("default_minimal_topology: lx test device row push failed");
     }
 
     // The mode is the preset's (Kconfig `ENERGY_MODE`). No model: a board's own
@@ -1720,7 +1712,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             MaybeStr::from_bytes(TASK_SH_IMAGE),
             MaybeStr::from_bytes(NAME_SESSION),
             SH_PRIORITY,
-            if azos_limits::CONSOLE_LOCKDOWN { SH_CAPS_LOCKDOWN } else { SH_CAPS_UNLOCKED },
+            if azos_limits::CONSOLE_LOCKDOWN { SH_CAPS_LOCKDOWN } else { SH_CAPS_ROWS },
         )
         .expect("default_minimal_topology: SH.ELF push failed");
         topo.set_last_task_mem_pages(SH_MEM_PAGES);
@@ -1959,6 +1951,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(KIBI_MEM_PAGES);
         topo.set_last_task_receives(KIBI_RECEIVES).expect("default_minimal_topology: KIBI.ELF receives");
     }
+    push_commands(topo);
     // The installer of the system (Kconfig USERSPACE_INSTALL), for the medium it is started from: its row is the right to ask the
     // person for a disk, the system's image to read and names to draw. No file and no network.
     if azos_limits::USERSPACE_INSTALL {
@@ -2016,24 +2009,6 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
             topo.set_last_task_start(true);
         }
     }
-    // L0: the Linux driver server skeleton, only under `lx-server`
-    // (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON). One capability, READ on
-    // the entropy pool, for its allocator (`LXSRV_CAPS`); never an actuator
-    // (`Motor`, `Pwm`, `Gpio`, `Estop`): a Linux server holds none, and the
-    // skeleton needs nothing else (it opens its module read-only, which
-    // needs no grant). `best_effort`: no real-time task may depend on
-    // a Linux server; at [`SERVICE_PRIORITY`], the native drivers' number,
-    // above the interactive session. `start = true`, so a volume that carries
-    // LXSRV.ELF starts it; only the gate's `$AZOS_OUT/build/disk-lx.img` does.
-    // It serves the test class (`LXSRV_CLASS`): it waits for a device of it.
-    #[cfg(feature = "lx-server")]
-    {
-        topo.push_task(MaybeStr::from_bytes(TASK_LXSRV_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, LXSRV_CAPS)
-            .expect("default_minimal_topology: LXSRV.ELF push failed");
-        topo.set_last_task_mem_pages(LXSRV_MEM_PAGES);
-        topo.set_last_task_start(true);
-        topo.set_last_task_lx_class(MaybeStr::from_bytes(LXSRV_CLASS)).expect("default_minimal_topology: LXSRV.ELF lx_class");
-    }
     // Hypervisor H1 (Kconfig HV, `userspace/services/vmmd`): the ring-3 device
     // models of a guest. The guest holds no warrant; this row does, so the
     // guest's effects (its disk file, its console bytes, its frames) pass the
@@ -2058,7 +2033,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
 
-    // The programs the shell starts under a gate feature (`LXHELLO.ELF`, `LXTHR.ELF`, `HELLOC.ELF`):
+    // The programs the shell starts under a gate feature (`LXHELLO.ELF`, `LXTHR.ELF`):
     // pushed last so no index another test pins moves.
     test_rows::push(topo, test_rows::Slot::Programs);
     // `abitest`'s children (`TASK_ABICHILD_IMAGE`) and the IPC probe, after every other row so no
@@ -2185,12 +2160,12 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_start(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
-    // The SSH server (`userspace/services/sshd`, Kconfig SSHD: every preset but
-    // the MCU kernel and a certifiable build): the node's remote door. Its row
+    // The SSH server (`userspace/services/sshd`, Kconfig SSHD: on in the
+    // server preset, elsewhere by choice): the node's remote door. Its row
     // is its whole authority: `READ` on `entropy` (the ephemeral keys),
     // `READ` and `WRITE` on `keys` masked to open a key, read its public part and
     // sign (the host key lives in the kernel's keystore and never reaches the
-    // task), `/fat` read-write (it keeps `/fat/SSHAUTH.LOG`; see `SSHD_CAPS` for
+    // task), `/fat` read-write (it keeps its logs there; see `SSHD_CAPS` for
     // why not narrower), the right to
     // start `TOOLBOX.ELF` and nothing else (a login is not the console: the
     // privileged tools are not on this list), the read-only root directory it
@@ -2455,9 +2430,6 @@ pub const TASK_LXTHR_IMAGE: &[u8] = b"LXTHR.ELF";
 #[cfg(feature = "linux-threads-test")]
 const LXTHR_INSTANCES: u16 = 2;
 
-/// relibc's C hello (`make relibc-one`), gate only.
-pub const TASK_HELLOC_IMAGE: &[u8] = b"HELLOC.ELF";
-
 /// The flight tool's image (`flight arm | disarm`).
 pub const TASK_FLIGHT_IMAGE: &[u8] = b"FLIGHT.ELF";
 /// The behavior tool's image (`behavior status | enable | disable`).
@@ -2524,27 +2496,6 @@ const OTA_CAPS: &[CapSpec] = &[CapSpec {
     target: MaybeStr::from_bytes(b"ota"), transfer: false, actuator: false, ops: 0,
 }];
 
-/// The Linux driver server skeleton's image.
-#[cfg(feature = "lx-server")]
-pub const TASK_LXSRV_IMAGE: &[u8] = b"LXSRV.ELF";
-/// `LXSRV.ELF`'s authority: READ on the kernel-hosted `entropy` endpoint,
-/// which keys and randomizes the hardened allocator it links (`azos_ualloc`,
-/// Kconfig `USER_ALLOC_*`). Like every interface grant the kernel withholds it
-/// from an image whose seccomp row does not list the interface (the row does).
-/// And `/fat` read-only ([`FAT_RO`]), its own directory: the kernel modules it
-/// loads are files there.
-#[cfg(feature = "lx-server")]
-const LXSRV_CAPS: &[CapSpec] = &[
-    ENTROPY_READ,
-    FAT_RO,
-];
-
-/// The driver class the skeleton server answers to: the class of the test leaves
-/// of `crates/drivers/lx/FIXTURE_IDS`. The row starts only once the bus has
-/// admitted a device of this class (the soft test nodes a `lx-server` kernel adds).
-#[cfg(feature = "lx-server")]
-pub const LXSRV_CLASS: &[u8] = b"lxskel";
-
 /// Does the built-in topology carry the `VMMD.ELF` row? Wherever the
 /// hypervisor core is built (Kconfig `HV`, derived from `VIRT`).
 pub const VMMD_ROW: bool = azos_limits::HV;
@@ -2607,6 +2558,18 @@ pub fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::Tas
         })
         .map(|(_, t)| t)
 }
+
+/// The private scratches that must exist before a program runs under `row` on a volume that may carry no component manager: its
+/// own, and those of the rows it may start.
+pub fn scratches_for<'t, 'a>(
+    topo: &'t crate::types::Topology<'a>, row: &'t crate::types::TaskSpec<'a>,
+) -> impl Iterator<Item = &'a [u8]> + 't {
+    let starts = move |r: &&'t crate::types::TaskSpec<'a>| {
+        topo.caps_of(row).iter().any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target.as_bytes() == r.name.as_bytes())
+    };
+    scratch_of(topo, row).into_iter().chain(topo.tasks().iter().filter(starts).filter_map(move |r| scratch_of(topo, r)))
+}
+
 const fn launch(image: &'static [u8]) -> CapSpec<'static> {
     CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(image), transfer: false, actuator: false, ops: 0 }
 }
@@ -2747,6 +2710,13 @@ pub const SH_LAUNCHES: &[(&[u8], bool)] = &[
     (TASK_RG_IMAGE, azos_limits::USERSPACE_RG || SH_OPTIN_CANARY),
     (TASK_FD_IMAGE, azos_limits::USERSPACE_FD || SH_OPTIN_CANARY),
     (TASK_KIBI_IMAGE, azos_limits::USERSPACE_KIBI || SH_OPTIN_CANARY),
+    (TASK_CAT_IMAGE, azos_limits::USERSPACE_CAT),
+    (TASK_TRUE_IMAGE, azos_limits::USERSPACE_TRUE),
+    (TASK_FALSE_IMAGE, azos_limits::USERSPACE_FALSE),
+    (TASK_PWD_IMAGE, azos_limits::USERSPACE_PWD),
+    (TASK_BASENAME_IMAGE, azos_limits::USERSPACE_BASENAME),
+    (TASK_DIRNAME_IMAGE, azos_limits::USERSPACE_DIRNAME),
+    (TASK_UUTILS_IMAGE, azos_limits::USERSPACE_UUTILS),
     (TASK_INSTALL_IMAGE, azos_limits::USERSPACE_INSTALL),
 ];
 
@@ -2802,6 +2772,8 @@ pub const TASK_LOGIND_IMAGE: &[u8] = b"LOGIND.ELF";
 /// (`USERSPACE_LOGIND`): without the image a `start = true` row would be launched
 /// at every boot to fail. The row starts with it.
 pub const LOGIND_ROW: bool = azos_limits::CONSOLE_LOGIN && azos_limits::USERSPACE_LOGIND;
+/// Does the terminal server's prompt ask about a USB device that waits for an administrator?
+pub const TERM_ASKS_USB: bool = LOGIND_ROW && azos_limits::USB_APPROVE && azos_limits::INSPECT;
 /// Does the console wait for a login? The build has the login service and the
 /// signed topology enrols at least one user (`logins`, the `[login.NAME]` rows), or the
 /// build takes nobody but a first user (Kconfig `CONSOLE_FIRST_USER`): then it waits with
@@ -3089,8 +3061,7 @@ pub const MCP_BRIDGE_ROW: bool = azos_limits::MCP_BRIDGE;
 /// The SSH server's image (`userspace/services/sshd`).
 pub const TASK_SSHD_IMAGE: &[u8] = b"SSHD.ELF";
 /// Does the built-in topology carry the SSH server's row (Kconfig `SSHD`: on
-/// but for the MCU kernel, a certifiable build and the embedded profile)? It starts at boot with the
-/// row.
+/// in the server preset)? It starts at boot with the row.
 pub const SSHD_ROW: bool = azos_limits::SSHD;
 
 /// The row of `SSHD.ELF`, with or without the right to start `COREUTIL.ELF`.
@@ -3236,6 +3207,21 @@ pub const TASK_FD_IMAGE: &[u8] = b"FD.ELF";
 /// What the ported tools hold: the read-only root directory they read beneath,
 /// and the `entropy` interface that keys and randomizes the allocator `std` brings.
 pub const PORT_TOOL_CAPS: &[CapSpec] = &[ROOT_RO, WHY_ENTROPY];
+
+/// The images of the commands built from uutils (`third_party/ports/uutils`).
+pub const TASK_CAT_IMAGE: &[u8] = b"CAT.ELF";
+/// uutils `true`, a program of its own (`UUTILS_EACH`).
+pub const TASK_TRUE_IMAGE: &[u8] = b"TRUE.ELF";
+/// uutils `false`, a program of its own (`UUTILS_EACH`).
+pub const TASK_FALSE_IMAGE: &[u8] = b"FALSE.ELF";
+/// uutils `pwd`, a program of its own (`UUTILS_EACH`).
+pub const TASK_PWD_IMAGE: &[u8] = b"PWD.ELF";
+/// uutils `basename`, a program of its own (`UUTILS_EACH`).
+pub const TASK_BASENAME_IMAGE: &[u8] = b"BASENAME.ELF";
+/// uutils `dirname`, a program of its own (`UUTILS_EACH`).
+pub const TASK_DIRNAME_IMAGE: &[u8] = b"DIRNAME.ELF";
+/// Every uutils command in one program (`UUTILS_ONE`).
+pub const TASK_UUTILS_IMAGE: &[u8] = b"UUTILS.ELF";
 
 /// The system's installer (`userspace/services/install`).
 pub const TASK_INSTALL_IMAGE: &[u8] = b"INSTALL.ELF";

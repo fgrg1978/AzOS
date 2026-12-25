@@ -12,6 +12,9 @@ pub const ESTOP_ACTION_RESTORED: u8 = 5;
 /// `detail` of a restore record whose cause was a recorder that could not be read, rather than a recorded stop.
 pub const ESTOP_RESTORED_UNREADABLE: u32 = 0xFFFF_FFFF;
 
+/// ... or a stop state the TPM does not vouch for ([`BootLatch::Unvouched`]).
+pub const ESTOP_RESTORED_UNVOUCHED: u32 = 0xFFFF_FFFE;
+
 /// What one `SAFETY_ESTOP` record says about the latch after it: `Some(true)` latched, `Some(false)` released, `None` nothing at all. 3 is the operator clear and 7 the boot self-check's synthetic record, which is not a stop. Everything else latches: 0/1/2 are the sources, 4 is a refused clear and, in records written before 6 existed, the ring-3 stop (both are only written while the latch holds), 5 is a restore, 6 is the ring-3 stop, 14 (`ESTOP_ACTION_COMMANDER_LOST`) is a dead motor commander's SAFE STOP, recorded and never latched, and a code added later is a stop until someone says otherwise.
 pub const fn estop_action_latches(action: u8) -> Option<bool> {
     match action {
@@ -138,6 +141,10 @@ pub trait LogReplaySource {
         let _ = (copy, buf);
         Err(LogStorageError::Unavailable)
     }
+    /// As [`LogStorage::anchor`].
+    fn anchor(&mut self) -> Anchor {
+        Anchor::None
+    }
     fn open(&mut self, serial: u32) -> Result<(), LogStorageError>;
     /// Read from the open file into `buf`. A short read is valid. `Ok(0)` only at end of file.
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, LogStorageError>;
@@ -153,11 +160,14 @@ pub enum BootLatch {
     Armed(u8),
     /// A log file exists and could not be read. Boot latched.
     Unreadable,
+    /// The medium holds a stop state the TPM's index does not vouch for: an older one written back, one made elsewhere, or
+    /// an index lost to a loader or kernel update or with the TPM. Boot latched.
+    Unvouched,
 }
 
 impl BootLatch {
     pub const fn latches(self) -> bool {
-        matches!(self, BootLatch::Armed(_) | BootLatch::Unreadable)
+        matches!(self, BootLatch::Armed(_) | BootLatch::Unreadable | BootLatch::Unvouched)
     }
 }
 
@@ -173,6 +183,11 @@ pub struct BootReplay {
     pub operator_key_pin: Option<OperatorPin>,
     /// Sequence number of the stop state this came from, `0` when it came from the log files.
     pub state_seq: u32,
+    /// The machine starts latched on a medium its TPM does not vouch for, so the floor may be behind releases that were
+    /// recorded: [`crate::estop::distrust_recorded_warrants`].
+    pub distrust: bool,
+    /// Where the index and the copies stand, for the first write.
+    pub vouch: Option<Vouch>,
 }
 struct FileScan {
     /// The last latch-relevant `SAFETY_ESTOP` action.
@@ -195,8 +210,17 @@ impl FileScan {
 impl BootReplay {
     /// A medium that yielded no file: `latch`, serial 0, no nonce floor, no pinned key.
     pub const fn blank(latch: BootLatch) -> BootReplay {
-        BootReplay { latch, next_serial: 0, release_nonce_floor: 0, operator_key_pin: None, state_seq: 0 }
+        BootReplay { latch, next_serial: 0, release_nonce_floor: 0, operator_key_pin: None, state_seq: 0, distrust: false, vouch: None }
     }
+
+    /// There may be a stop on a medium this boot cannot read, and a floor of release nonces with it.
+    pub const UNREAD: BootReplay = BootReplay { distrust: true, ..BootReplay::blank(BootLatch::Unreadable) };
+}
+
+/// What a boot with no volume to replay starts from. A disk (`disk`) whose volume does not mount may hold a stop. With no
+/// disk, an anchor says that this machine keeps its stop state somewhere. `None`: a machine that never kept one.
+pub fn replay_no_volume(disk: bool, anchor: Anchor) -> Option<BootReplay> {
+    (disk || anchor != Anchor::None).then_some(BootReplay::UNREAD)
 }
 
 /// Boot latch, next serial, and operator-release nonce floor, one walk down from the highest existing serial. Newest file first. The walk continues until the latch, the nonce, and the key pin are answered, or a file opens with the state it carried forward ([`FileScan::snapshot`]): that file says what the older ones would, so the walk ends. Every file the recorder writes opens that way. Files without it are read down to [`REPLAY_MAX_FILES`], and a latch that walk has not ruled out is held.
@@ -258,6 +282,8 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
         release_nonce_floor: nonce_floor.unwrap_or(0),
         operator_key_pin: key_pin,
         state_seq: 0,
+        distrust: false,
+        vouch: None,
     }
 }
 
@@ -346,7 +372,7 @@ fn read_full(src: &mut dyn LogReplaySource, buf: &mut [u8]) -> Result<usize, Log
 enum CopyRead {
     /// No such copy, or one never written.
     Absent,
-    Valid(u32, StopState),
+    Valid(u32, StopState, [u8; STOP_STATE_BYTES]),
     /// There, and not a whole checked copy.
     Torn,
     /// The read failed twice.
@@ -368,7 +394,7 @@ fn read_copy(src: &mut dyn LogReplaySource, copy: u8) -> Option<CopyRead> {
                     return Some(CopyRead::Absent);
                 }
                 return Some(match StopState::decode(raw) {
-                    Some((seq, state)) => CopyRead::Valid(seq, state),
+                    Some((seq, state)) => CopyRead::Valid(seq, state, buf),
                     None => CopyRead::Torn,
                 });
             }
@@ -376,17 +402,25 @@ fn read_copy(src: &mut dyn LogReplaySource, copy: u8) -> Option<CopyRead> {
     }
 }
 
-/// What a boot decides from the stop state: `None` when the source keeps none. The newest valid copy is the whole answer, with no listing and no walk. A copy that does not read next to it moves the serial one on, and one that failed to read starts the machine latched. No valid copy is [`replay_state_lost`].
+/// What a boot decides from the stop state: `None` when the source keeps none. The newest valid copy is the whole answer, with no listing and no walk. A copy that does not read next to it moves the serial one on, and one that failed to read starts the machine latched. No valid copy is [`replay_state_lost`]. With an anchor, [`replay_vouched`] decides.
 fn replay_stop_state(src: &mut dyn LogReplaySource) -> Option<BootReplay> {
     let a = read_copy(src, 0)?;
     let b = read_copy(src, 1)?;
+    let held = match src.anchor() {
+        Anchor::None => None,
+        Anchor::Value(v) => Some(Some(v)),
+        Anchor::Lost => Some(None),
+    };
+    let damaged = [&a, &b].iter().any(|c| matches!(c, CopyRead::Torn | CopyRead::Unreadable));
+    if let Some(held) = held {
+        return Some(replay_vouched(src, &[a, b], held, damaged));
+    }
     let valid = |c: &CopyRead| match c {
-        CopyRead::Valid(seq, state) => Some((*seq, *state)),
+        CopyRead::Valid(seq, state, _) => Some((*seq, *state)),
         _ => None,
     };
-    let damaged = |c: &CopyRead| matches!(c, CopyRead::Torn | CopyRead::Unreadable);
     let Some((seq, state)) = newest_state(valid(&a), valid(&b)) else {
-        return Some(replay_state_lost(src, damaged(&a) || damaged(&b)));
+        return Some(replay_state_lost(src, damaged));
     };
     let unreadable = matches!(a, CopyRead::Unreadable) || matches!(b, CopyRead::Unreadable);
     let latch = match state.latch {
@@ -396,11 +430,57 @@ fn replay_stop_state(src: &mut dyn LogReplaySource) -> Option<BootReplay> {
     };
     Some(BootReplay {
         latch,
-        next_serial: state.next_serial.wrapping_add(u32::from(damaged(&a) || damaged(&b))),
+        next_serial: state.next_serial.wrapping_add(u32::from(damaged)),
         release_nonce_floor: state.nonce,
         operator_key_pin: state.pin,
         state_seq: seq,
+        distrust: false,
+        vouch: None,
     })
+}
+
+/// With an anchor holding `held` (`None`: it cannot be used), the newest copy is the whole answer when the anchor vouches for it and no other is damaged. Anything else starts the machine latched and distrusted ([`BootReplay::distrust`]): a change cut before the anchor took it, a pair written back or made elsewhere, a medium erased after the anchor was used. The floor and the pin then come from the copy the anchor still vouches for, or are none: what somebody else wrote could name a floor no release passes, or another key.
+fn replay_vouched(src: &mut dyn LogReplaySource, copies: &[CopyRead; 2], held: Option<Digest>, damaged: bool) -> BootReplay {
+    let valid = |i: usize| match &copies[i] {
+        CopyRead::Valid(seq, state, raw) => Some((*seq, *state, StopState::written_over(raw))),
+        _ => None,
+    };
+    let newest_of = |keep: &dyn Fn(usize) -> bool| (0..2).filter(|&i| keep(i)).max_by_key(|&i| valid(i).map(|(seq, ..)| seq));
+    let vouched = |i: usize| valid(i).zip(held).is_some_and(|((_, state, over), held)| extended(&over, &state.facts()) == held);
+    let Some(last) = newest_of(&|i| valid(i).is_some()) else {
+        let new_machine = held == Some([0; 32]) && !damaged;
+        let lost = replay_state_lost(src, !new_machine);
+        let distrust = lost.latch.latches();
+        let vouch = Some(Vouch::partial(held, None, None, distrust));
+        return if distrust { BootReplay { release_nonce_floor: 0, operator_key_pin: None, distrust, vouch, ..lost } } else { BootReplay { vouch, ..lost } };
+    };
+    let safe = newest_of(&vouched);
+    let both = [valid(0), valid(1)];
+    let known = both.iter().flatten();
+    let next_serial = known.clone().map(|c| c.1.next_serial).max().unwrap_or(0).wrapping_add(u32::from(damaged));
+    let state_seq = known.clone().map(|c| c.0).max().unwrap_or(0);
+    let base = safe.and_then(valid);
+    let latch = |action: Option<u8>, none: BootLatch| action.map_or(none, BootLatch::Armed);
+    if let (Some((_, state, over)), Some(held), true) = (base, held, safe == Some(last) && !damaged) {
+        return BootReplay {
+            latch: latch(state.latch, BootLatch::Released),
+            next_serial,
+            release_nonce_floor: state.nonce,
+            operator_key_pin: state.pin,
+            state_seq,
+            distrust: false,
+            vouch: Some(Vouch::whole(held, over, last as u8, state)),
+        };
+    }
+    BootReplay {
+        latch: latch(known.clone().find_map(|c| c.1.latch), BootLatch::Unvouched),
+        next_serial,
+        release_nonce_floor: base.map_or(0, |c| c.1.nonce),
+        operator_key_pin: base.and_then(|c| c.1.pin),
+        state_seq,
+        distrust: true,
+        vouch: Some(Vouch::partial(held, safe.map(|i| i as u8), Some(last as u8), true)),
+    }
 }
 
 /// Files the lost-state boot reads back for a floor and a pin, stopping at one that carries the whole state.
@@ -434,5 +514,7 @@ fn replay_state_lost(src: &mut dyn LogReplaySource, damaged: bool) -> BootReplay
         release_nonce_floor: nonce.unwrap_or(0),
         operator_key_pin: pin,
         state_seq: 0,
+        distrust: false,
+        vouch: None,
     }
 }

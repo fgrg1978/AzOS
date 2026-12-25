@@ -166,7 +166,7 @@ pub fn can_write() -> bool {
 #[inline]
 pub fn can_read() -> bool {
     if IRQ_MODE.load(Ordering::Relaxed) {
-        !RX.is_empty()
+        RX.len() != 0
     } else {
         hw::can_read_hw()
     }
@@ -404,7 +404,7 @@ impl fmt::Write for PreFormatted {
     }
 }
 
-struct Sink<'a>(&'a mut dyn FnMut(&[u8]));
+pub(super) struct Sink<'a>(pub(super) &'a mut dyn FnMut(&[u8]));
 
 impl fmt::Write for Sink<'_> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
@@ -443,18 +443,16 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
             // the lock here. Every other CPU's write is held at the device,
             // so the line goes out whole without it.
             match try_acquire() {
-                Some(_guard) => {
-                    // SAFETY: `_guard` holds the UART lock.
-                    unsafe { tx_state() }.flush_sync();
+                Some(mut guard) => {
+                    guard.state().tx.flush_sync();
                     emit(&mut |b: &[u8]| write_str_translated(b));
                 }
                 None => emit(&mut |b: &[u8]| write_str_translated(b)),
             }
             return;
         }
-        let _guard = acquire();
-        // SAFETY: `_guard` holds the UART lock.
-        unsafe { tx_state() }.flush_sync();
+        let mut guard = acquire();
+        guard.state().tx.flush_sync();
         emit(&mut |b: &[u8]| write_str_translated(b));
         return;
     }
@@ -472,7 +470,7 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
             // Gate canary `rt-console-own`: an RT caller putting its line out
             // in its own time and waiting for room. The dev check stops the
             // kernel here.
-            emit(&mut |b: &[u8]| crate::console_defer::Wire::put_all(&mut wire, b));
+            emit(&mut |b: &[u8]| crate::console_defer::Outlet::<TxRing>::put_all(&mut wire, b));
             return;
         }
         crate::console_defer::kernel_print(
@@ -711,7 +709,7 @@ pub fn console_write(bytes: &[u8]) {
 /// kernel bytes out, never across wire time, and writes its own bytes with
 /// interrupts on. A `kprint!` or `kprintln!` from any hart, or any interrupt
 /// handler that runs meanwhile, finds the console owned and appends its line
-/// to [`DEFER`] instead of touching the UART. Those lines go on the wire
+/// to the deferred buffer instead of touching the UART. Those lines go on the wire
 /// after each ring-3 line. The console comes back only when none are left,
 /// bounded by `DRAIN_BUDGET`. A residual is drained by the next kernel
 /// print, ahead of its own line, with interrupts on in task context
@@ -801,11 +799,16 @@ pub fn console_write_ring3(bytes: &[u8]) {
     ring3_probe::end_call(t_call);
 }
 
+/// Whether [`trusted_write`] would write.
+pub fn trusted_ready() -> bool {
+    HW_INIT_DONE.load(Ordering::Acquire) && !BYPASS.load(Ordering::Relaxed)
+}
+
 /// Put `bytes` on the board's UART and nowhere else: not on the screen mirror, the USB console tap, the kernel log or a
 /// registered console. For what only a person at the board may read. One piece on the wire, kernel lines wait behind it.
 /// `false`, with nothing written, before the UART is programmed or once a halt or panic owns it. Task context only.
 pub fn trusted_write(bytes: &[u8]) -> bool {
-    if !HW_INIT_DONE.load(Ordering::Acquire) || BYPASS.load(Ordering::Relaxed) {
+    if !trusted_ready() {
         return false;
     }
     let _line = CONSOLE_LINE_LOCK.lock();
@@ -826,7 +829,7 @@ pub fn console_hold<R>(f: impl FnOnce() -> R) -> R {
 /// Bytes the deferred buffer can still take before a line is dropped, and
 /// whether the console is owned. Read under the UART lock.
 pub fn console_defer_room() -> (usize, bool) {
-    crate::console_defer::DeferLock::with(&KernelDeferLock::<false>, |st| (st.free(), st.is_owned()))
+    crate::console_defer::DeferLock::with(&KernelDeferLock::<false>, |st, _| (st.free(), st.is_owned()))
 }
 
 /// Kernel lines deferred while ring 3 owns the console.
@@ -841,14 +844,6 @@ pub fn console_defer_room() -> (usize, bool) {
 /// How long an owner spends draining is [`crate::console_defer::DRAIN_BUDGET`],
 /// not this size. Kconfig `CONSOLE_DEFER_BYTES` (default 8192).
 pub const DEFER_BYTES: usize = azos_limits::CONSOLE_DEFER_BYTES;
-
-struct DeferCell(core::cell::UnsafeCell<crate::console_defer::ConsoleDefer<DEFER_BYTES>>);
-// SAFETY: every access is under the UART spinlock (see `defer_state`).
-unsafe impl Sync for DeferCell {}
-
-static DEFER: DeferCell = DeferCell(core::cell::UnsafeCell::new(
-    crate::console_defer::ConsoleDefer::new(),
-));
 
 /// [`crate::console_defer::ConsoleDefer::stranded`], published after every
 /// change of the deferred state, always under the UART lock. The idle loop
@@ -893,11 +888,3 @@ pub fn console_idle_drain() {
 /// and goes straight to the wire, so the last lines are not stuck behind an
 /// owner that will not run again.
 pub(super) static BYPASS: AtomicBool = AtomicBool::new(false);
-
-/// # Safety
-/// The caller holds the UART lock (an [`acquire`] or [`try_acquire`] guard)
-/// and does not keep the reference past it.
-#[inline]
-pub(super) unsafe fn defer_state() -> &'static mut crate::console_defer::ConsoleDefer<DEFER_BYTES> {
-    unsafe { &mut *DEFER.0.get() }
-}

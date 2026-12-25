@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1195. Domains: 13.
+Options and choices: 1210. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1158 | 303 | 37 | 0 |
-| robot | 1190 | 355 | 5 | 32 |
-| industrial | 1158 | 328 | 37 | 0 |
-| automotive | 1157 | 328 | 38 | 0 |
-| firmware | 1104 | 253 | 91 | 0 |
-| iot-hmi | 1158 | 345 | 37 | 0 |
-| wearable | 1104 | 270 | 91 | 0 |
-| gateway | 1158 | 326 | 37 | 0 |
-| desktop | 1158 | 364 | 37 | 0 |
-| laptop | 1158 | 364 | 37 | 0 |
-| server | 1158 | 358 | 37 | 0 |
-| ia | 1158 | 366 | 37 | 0 |
-| microvm | 1158 | 289 | 37 | 0 |
+| generic | 1173 | 310 | 37 | 0 |
+| robot | 1205 | 364 | 5 | 32 |
+| industrial | 1173 | 336 | 37 | 0 |
+| automotive | 1172 | 336 | 38 | 0 |
+| firmware | 1125 | 254 | 85 | 0 |
+| iot-hmi | 1173 | 354 | 37 | 0 |
+| wearable | 1125 | 271 | 85 | 0 |
+| gateway | 1173 | 335 | 37 | 0 |
+| desktop | 1173 | 374 | 37 | 0 |
+| laptop | 1173 | 374 | 37 | 0 |
+| server | 1173 | 374 | 37 | 0 |
+| ia | 1173 | 376 | 37 | 0 |
+| microvm | 1173 | 292 | 37 | 0 |
 
 ### Domain-specific features
 
@@ -106,7 +106,7 @@ On by default in exactly one domain, available in others:
 - iot-hmi (3): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`, `HMI_TRUSTED_PLANE`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
-- server (3): `MM_SWAP_BACKEND_PARTITION`, `PCIE_ERRORS`, `RAS_USER_COPY`
+- server (9): `MM_SWAP_BACKEND_PARTITION`, `PCIE_ERRORS`, `RAS_USER_COPY`, `SSHD`, `SSHD_LOG_RETRY`, `SSHD_REQUIRE_STRICT_KEX`, `SSHD_SEALED_REFUSALS`, `SSHD_USER_SESSION`, `USERSPACE_SSHD`
 - ia (2): `ACCEL`, `ACCEL_BACKEND_SOFT`
 - microvm (2): `IMAGE_TRUST_LOADER`, `SEC_LOG_SEAL_FORWARD`
 
@@ -215,6 +215,8 @@ does not reach it yet.
 | `KMEM_DEFAULT_KIB` | machine | 96 | 96 | 96 | 96 | 32 | 96 | 32 | 96 | 384 | 384 | 384 | 384 | 96 |
 | `KMEM_DEFAULT_PAGES_DIV` | program | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `KMUTEX_PARK_BUCKETS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 | 32 |
+| `LAUNCH_NAMES_MAX` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 128 | 32 | 32 |
+| `LAUNCH_PACKAGES_MAX` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 64 | 64 | 256 | 64 | 32 |
 | `LINUX_SIGINFO_SLOTS` | program |  |  |  |  |  |  |  |  |  |  |  |  |  |
 | `LOCKED_HUGE_MAX_MIB` | program | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
 | `LOG_FLUSHER_JOBS` | machine | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 | 4 |
@@ -237,6 +239,7 @@ does not reach it yet.
 | `MM_AGING_CHUNKS` | machine | 16384 | 16384 | 16384 | 16384 | 256 | 16384 | 256 | 16384 | 131072 | 131072 | 524288 | 131072 | 16384 |
 | `MM_BORROW_MIN_KIB` | program | 65536 | 65536 | 0 | 0 | 65536 | 4096 | 4096 | 65536 | 262144 | 262144 | 262144 | 262144 | 65536 |
 | `MM_BORROW_PCT` | program | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| `MM_DEVICE_WINDOW_MAX_MIB` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 |
 | `MM_MEMOBJ_MAX_PAGES` | machine | 65536 | 65536 | 65536 | 65536 | 64 | 65536 | 64 | 65536 | 262144 | 262144 | 1048576 | 262144 | 65536 |
 | `MM_REGIONS_PER_SPACE` | machine | 42 | 42 | 140 | 140 | 30 | 42 | 30 | 42 | 256 | 256 | 256 | 256 | 42 |
 | `MM_SLOTS_INLINE` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
@@ -261,6 +264,8 @@ does not reach it yet.
 | `PMM_PCP_BATCH` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `PMM_PCP_HIGH` | machine | 64 | 64 | 64 | 64 | 8 | 64 | 8 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `PMM_ZONE_MAX_PAGES` | machine | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| `PMM_ZONE_PAGE_TABLE_PCT` | machine | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 |
+| `PMM_ZONE_RING_PCT` | machine | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 |
 | `PORT_DOMAIN_CHUNKS` | machine | 8 | 8 | 8 | 8 | 1 | 8 | 1 | 8 | 64 | 64 | 256 | 64 | 8 |
 | `PORT_SOURCES_MAX` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 1024 | 1024 | 4096 | 1024 | 64 |
 | `PORT_SOURCE_CHUNKS` | machine | 32 | 32 | 32 | 32 | 0 | 32 | 0 | 32 | 256 | 256 | 1024 | 256 | 32 |
@@ -292,6 +297,8 @@ does not reach it yet.
 | `USB_PIPE_DEPTH` | machine | 8 | 32 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
 | `USER_STACK_MAX_KB` | machine | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 256 | 4096 | 4096 | 4096 | 4096 | 256 |
 | `USER_STACK_SIZE_KB` | program | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
+| `UUTILS_INSTANCES` | program | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
+| `UUTILS_TEXT_INSTANCES` | program | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
 | `VFS_MAX_FILES` | machine | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 128 | 4096 | 4096 | 4096 | 4096 | 128 |
 | `VFS_MAX_MOUNTS` | machine | 10 | 10 | 10 | 10 | 9 | 10 | 9 | 10 | 10 | 10 | 10 | 10 | 9 |
 | `VIRTIO_BLK_INFLIGHT` | machine | 4 | 4 | 4 | 4 | 2 | 4 | 2 | 4 | 16 | 16 | 32 | 16 | 4 |
@@ -449,7 +456,6 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_INSTALL` | INSTALL.ELF (userspace/services/install) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_LOGD` | LOGD.ELF (userspace/services/logd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_LOGIND` | LOGIND.ELF (userspace/services/logind) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
-| `USERSPACE_LXSRV` | LXSRV.ELF (userspace/services/lxsrv) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MCPD` | MCPD.ELF (userspace/services/mcpd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MLSRV` | MLSRV.ELF (userspace/services/infsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_NAMESD` | NAMESD.ELF (userspace/services/namesd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
@@ -463,7 +469,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_RPCQUIC` | RPCQUIC.ELF (userspace/services/rpcquic) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_RPCSRV` | RPCSRV.ELF (userspace/services/rpcsrv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_SH` | SH.ELF (userspace/services/sh) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
-| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_SSHD` | SSHD.ELF (userspace/services/sshd) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `USERSPACE_TERMD` | TERMD.ELF (userspace/services/termd) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_TOOLBOX` | TOOLBOX.ELF (userspace/services/toolbox) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
 | `USERSPACE_TRACECTL` | TRACECTL.ELF (userspace/services/tracectl) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
@@ -486,6 +492,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_LXTHR` | LXTHR.ELF (userspace/tests/lxthreads) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_MEMPRESS` | MEMPRESS.ELF (userspace/tests/mempress) | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_NTEST` | NTEST.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USERSPACE_NTFILES` | NTFILES.ELF (userspace/tests/ntest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SDKTEST` | SDKTEST.ELF (userspace/tests/sdktest) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_STRESS` | STRESS.ELF (userspace/tests/stress) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERSPACE_SYSTEST` | SYSTEST.ELF (userspace/tests/syscall_test) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -802,6 +809,8 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `X86_CET_SHSTK_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_CET_SHSTK_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_CET_SHSTK_REQUIRE` | require: baseline; refuse to boot without it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_USER_IBT` | CET indirect-branch tracking in programs | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_CET_USER_SHSTK` | CET shadow stack in programs | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_CPPC_CAPACITY` | Core capacity from the firmware's performance levels (AMD CPPC, Intel HWP) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_FMA_NEVER` | n: never use it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_FMA_PROBE` | probe: use it when the boot finds it, fall back otherwise | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1002,6 +1011,8 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `X86_EFI_CORRUPT_MAP_CANARY` | Gate canary: truncate the EFI memory map | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_HPET` | Calibrate the TSC against the HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_PMTIMER` | Calibrate the TSC against the ACPI PM timer when there is no HPET | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PV_CLOCK` | Take the TSC's rate from the hypervisor's clock page (KVM, Hyper-V) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_PV_TLB_FLUSH` | Leave a shootdown to KVM for a virtual CPU that is not running | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_TSC_CLOCK_ALWAYS` | always: the TSC is the clock, invariant or not (Linux) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_TSC_CLOCK_INVARIANT` | invariant: only an invariant TSC is the clock | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_TSC_FREQ_CPUID` | Trust the TSC rate CPUID reports (leaf 15H, hypervisor leaf) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1060,14 +1071,6 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | choice | Ring-3 LTO: network stack | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ● THIN | ○ | ○ | ○ | ○ | ● THIN |
 | choice | Ring-3 LTO: other programs | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ● OFF | ○ | ○ | ○ | ○ | ● OFF |
 
-## config/axes/Kconfig.libc
-
-### C library (relibc)
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `RELIBC` | relibc: libc.a and the test C programs (make relibc) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
-
 ## config/axes/Kconfig.personality
 
 ### Linux compatibility
@@ -1080,16 +1083,6 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERLAND_BOTH` | Both: native userland plus the Linux personality | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USERLAND_NATIVE` | Native: our shell and tools, no Linux personality | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | choice | Userland (the programs a user finds in the image) | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE | ● NATIVE |
-
-### Linux compatibility / Foreign driver environments
-
-| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `FOREIGN_DRIVERS_LX` | Linux drivers: the lx environment (ring-3 servers) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LX_MODULE_MAP_PER_ID` | A Linux class server loads only what its admitted devices need | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LX_MODULE_POSTRELOC_DIGEST` | MAP_X binds the relocated module text to a build-time digest | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LX_SERVER_PER_DEVICE` | One Linux server per device, not one per driver class | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
-| `LX_SERVER_SKELETON` | Server skeleton only (development) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## config/axes/Kconfig.rt
 
@@ -1135,6 +1128,9 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ELF_REFUSE_BAD_PROPERTIES` | ELF loader: refuse an image whose GNU properties do not read | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ELF_REFUSE_EXEC_HEADERS` | ELF loader: refuse an executable segment that maps the ELF headers | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `MITIGATION_SPECTRE_V1_INDEX` | Spectre v1: mask table indices that come from ring 3 | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| `X86_ISOLATE_KERNEL_ALWAYS` | always: on every CPU | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_ISOLATE_KERNEL_AUTO` | auto: on the CPUs that need it | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_ISOLATE_KERNEL_NEVER` | n: the kernel stays mapped | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_BHI_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_BHI_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_BHI_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1148,8 +1144,8 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `X86_MIT_MDS_TAA_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_MDS_TAA_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_MELTDOWN_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MELTDOWN_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `X86_MIT_MELTDOWN_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MELTDOWN_PROBE` | probe: isolate the kernel when the CPU is affected (X86_ISOLATE_KERNEL) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `X86_MIT_MELTDOWN_REQUIRE` | require: refuse to boot on an affected CPU | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_RETBLEED_NEVER` | n: do not look at it, do nothing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_RETBLEED_PROBE` | probe: mitigate when the CPU is affected, say so when the tree cannot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `X86_MIT_RETBLEED_REQUIRE` | require: refuse to boot on an affected CPU the tree cannot mitigate | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1168,6 +1164,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `X86_UCODE_LOAD` | Load CPU microcode at boot from a signed boot module | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Branch history injection | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Gather data sampling (Downfall) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Kernel isolation: ring 3 runs without the kernel mapped | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | L1 terminal fault: PTE inversion | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | MDS and TAA: clear the CPU buffers on return to ring 3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | choice | Meltdown (rogue data cache load): CSV3 | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1272,7 +1269,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `SDK_TEST_PROGRAMS` | Native SDK: build the SDK's own test and the TLS probe with the system | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SHARED_SYSIMAGE` | Sealed shared system image: one read-only copy of the leaf crates | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
 | `SYSIMAGE_CRYPTO` | Crypto crates in the system image | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
-| `SYSIMAGE_LX_CORE` | The lx core (lx_emul, the lx loader) in the system image | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SYSIMAGE_PLACE_REQUIRE` | Refuse a system image no random place was drawn for | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
 | `TCP_SIZING` | Size the TCP table from the detected RAM | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
 
 ## config/subsys/Kconfig.accel
@@ -1446,9 +1443,12 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `OTA_BLANK_BOOT_RECORD` | Development: a volume with no boot record is a new one | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● |
 | `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `OTA_FLOOR_UNREADABLE_REFUSE` | take no update in that boot | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_FLOOR_UNREADABLE_VOLUME` | BOOTMETA's floor holds alone | ● | ● | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 | `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | choice | OTA anti-rollback floor (min_sec_epoch) backend | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA |
+| choice `OTA_FLOOR_UNREADABLE` | A TPM floor that cannot be read | ● VOLUME | ● VOLUME | ● REFUSE | ● REFUSE | ○ | ● VOLUME | ○ | ● VOLUME | ● VOLUME | ● VOLUME | ● VOLUME | ● VOLUME | ○ |
 
 ## crates/core/pkg/Kconfig.packages
 
@@ -1858,6 +1858,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `DRV_USB_HID_PLACEMENT_KERNEL` | kernel | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `DRV_USB_HID_PLACEMENT_RING3` | ring3 | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USB_ADMIT_WITHOUT_ROWS` | USB: devices bind class drivers when the topology has no \[usb.\*\] row | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
+| `USB_APPROVE` | USB: a device no signed row names waits for an administrator's answer | ○ | ● | ○ | ○ | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_CDC` | USB CDC devices: network adapters (ECM, NCM) as NICs, serial devices (ACM) as Uart ports | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_CDC_CONSOLE` | USB serial console: the console on the first CDC-ACM device that comes up | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USB_DWC2` | DesignWare USB 2.0 OTG core as a host (Raspberry Pi; device tree) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1958,6 +1959,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ENTROPY_JITTER_SOURCE_CREDIT` | Mix and credit healthy batches | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_JITTER_SOURCE_MIX` | Mix without credit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ENTROPY_JITTER_SOURCE_OFF` | Skip jitter sampling | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_OUTSIDE_CREDIT` | Credit entropy that something outside the processor hands over | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ENTROPY_RING3_FEED_CREDIT` | credit: counted in full (trust the ring-3 driver as the kernel's) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_RING3_FEED_MIX` | mix-only: mixed, never credited | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `ENTROPY_SEED_SOURCE_CREDIT` | credit: a provisioned seed may seed the pool after durable rotation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1969,6 +1971,9 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ENTROPY_UNSEEDED_FAIL_CLOSED` | Require seeded entropy for boot networking and Linux processes (default on for robot and static separation) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RNGDRV_PCI` | virtio-rng ring-3 driver: the device is a PCI function | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `TPM_ABSENT_GO_ON` | go on | ● | ● | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `TPM_ABSENT_RECORD` | record it: a hardening-fallback record, subject 24 | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `TPM_ABSENT_REFUSE` | record it, and take no update in that boot | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TPM_BUS_TRUSTED` | Credit random bytes from a TPM on a board bus | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TPM_TIS_MMIO_DT` | Device-tree TPM over memory-mapped TIS (tcg,tpm-tis-mmio) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 | choice | CPU entropy instruction as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
@@ -1979,6 +1984,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | choice `ENTROPY_RING3_FEED` | Entropy fed by a ring-3 driver: credit | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX | ● MIX |
 | choice `ENTROPY_SEED_SOURCE` | Persisted entropy seed at boot | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT |
 | choice | TPM random bytes as a pool seed source | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ | ● CREDIT | ○ | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ● CREDIT | ○ |
+| choice `TPM_ABSENT` | No TPM answers at boot | ● GO_ON | ● GO_ON | ● RECORD | ● RECORD | ○ | ● GO_ON | ○ | ● GO_ON | ● GO_ON | ● GO_ON | ● GO_ON | ● GO_ON | ○ |
 
 ## kernel/src/boot/Kconfig.keystore
 
@@ -1991,6 +1997,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `KEYSTORE_TPM_NV` | Keystore: a secret in a TPM NV index as a root (backend tpm_nv) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 | `KEYSTORE_TPM_NV_AUTHORIZE` | Require a signed kernel release approval for the TPM root | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 | `KEYSTORE_TPM_NV_VACUOUS_REFUSE` | Refuse a TPM root without an external firmware measurement | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `STOP_STATE_TPM` | A TPM index vouches for the stop state on the boot medium | ○ | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 
 ## kernel/src/boot/Kconfig.livepatch
 
@@ -2061,6 +2068,9 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USERSPACE_FD` | FD.ELF: fd 10.5.2 (third_party/ports/fd-find) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ● | ● | ○ |
 | `USERSPACE_KIBI` | KIBI.ELF: kibi 0.3.3 (third_party/ports/kibi) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ● | ● | ○ |
 | `USERSPACE_RG` | RG.ELF: ripgrep 15.2.0 (third_party/ports/ripgrep) | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ● | ● | ● | ● | ○ |
+| `UUTILS_EACH` | One image per command | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
+| `UUTILS_ONE` | One image for all | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| choice | Images of the commands from uutils (third_party/ports/uutils) | ● EACH | ● EACH | ● EACH | ● EACH | ○ | ● EACH | ○ | ● EACH | ● EACH | ● EACH | ● EACH | ● EACH | ● EACH |
 
 ## userspace/services/audiod/Kconfig.audio
 
@@ -2136,12 +2146,12 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 
 ## userspace/services/zenohd/Kconfig.zenoh
 

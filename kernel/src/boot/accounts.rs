@@ -4,11 +4,13 @@
 
 use azos_drv_api::block::Durability;
 use azos_topology::accounts::{Accounts, Record, Refused, MAX_HELD};
+use azos_topology::device_record::DeviceRecord;
 use azos_topology::first_user::{self, Made};
-use azos_topology::paired::Fault;
+use azos_topology::paired::{Fault, Flush};
+use azos_topology::ssh_key;
 
 use crate::kprintln;
-use super::record_pair::{finish_pair, make_first_user, read_pair, records, rewrite_claimed, Paired};
+use super::record_pair::{finish_pair, make_first_user, read_pair, records, rewrite_claimed, write_ssh_key, Paired};
 
 /// `None` without a store that reads.
 fn read() -> Option<Record> {
@@ -42,6 +44,29 @@ fn keep_first_user(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; first_user:
         Made::Busy => {}
     }
     made
+}
+
+fn keep_ssh_key(make: &mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush> {
+    let mut what = "written";
+    let kept = write_ssh_key(&mut || {
+        let record = make()?;
+        what = if record == ssh_key::NONE { "removed" } else { "written" };
+        Some(record)
+    })?;
+    match kept {
+        Flush::Durable => {
+            kprintln!("[ACCOUNTS] the first user's SSH key was {} on the disk", what);
+            if what == "written" && !azos_syscall::first_user::counts_changes() {
+                azos_records::kwarn!("[ACCOUNTS] no TPM counts the changes of that key: once removed, an old copy of this disk \
+                                      brings it back");
+            }
+        }
+        Flush::Unconfirmed => azos_records::kwarn!("[ACCOUNTS] the first user's SSH key was {}, durability unconfirmed: none is listed \
+                                                    before the next boot", what),
+        Flush::Failed => azos_records::kerr!("[ACCOUNTS] the first user's SSH key is not known to be {}: what the disk holds may count \
+                                              from the next boot, so do it again", what),
+    }
+    Some(kept)
 }
 
 /// A console nobody can use says why. After [`settle`]: the user's account counts.
@@ -79,8 +104,12 @@ fn finish_cut_erase() {
 fn settle_rows() {
     let Some(topo) = azos_topology::get() else { return };
     if azos_limits::CONSOLE_FIRST_USER {
-        let record = read_pair(Paired::Device).map_or([0; first_user::LEN], |cur| first_user::of_sector(&cur.sector));
+        let device = read_pair(Paired::Device).ok();
+        let record = device.as_ref().map_or([0; first_user::LEN], |cur| first_user::of_sector(&cur.sector));
         azos_syscall::first_user::install(record, keep_first_user);
+        if let Some((cur, named)) = device.as_ref().and_then(|cur| Some((cur, DeviceRecord::decode(&cur.sector)?))) {
+            azos_syscall::first_user::install_ssh(ssh_key::of_sector(&cur.sector), named.device_id, keep_ssh_key);
+        }
     } else if topo.logins().is_empty() && topo.erased_logins().is_empty() {
         return;
     }

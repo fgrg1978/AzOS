@@ -4,3 +4,14 @@ target = "host-tuple"
 [unstable]
 build-std = []
 build-std-features = []
+
+# The SSH crate and its dependencies come from the one crates.io tree the
+# repository builds from (third_party/vendor), offline.
+[source.crates-io]
+replace-with = "azos-vendor"
+
+[source.azos-vendor]
+directory = "../../../third_party/vendor"
+
+[net]
+offline = true

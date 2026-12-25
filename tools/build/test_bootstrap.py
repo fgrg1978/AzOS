@@ -37,14 +37,10 @@ class BootstrapTests(unittest.TestCase):
         ])
         for tree in pins:
             self.assertIn(f"{tree['upstream']} {tree['commit']}", output)
-        self.assertIn("and its pinned dlmalloc-rs", output)
         channel, components = fetch.toolchain_spec(fetch.ROOT)
         args = [arg for component in components for arg in ("-c", component)]
         self.assertEqual(commands[len(pins):], [
             ["rustup", "toolchain", "install", channel, "--profile", "minimal", *args],
-            ["cargo", f"+{channel}", "--config", "net.offline=false", "install",
-             "cbindgen", "--locked", "--version", "=0.29.2", "--root",
-             os.path.expanduser("~/azos-tools/cbindgen")],
             ["bash", "tools/build/lx_kbuild/run.sh", "bootstrap-image"],
         ])
         for item in ("python-build", "qemu", "cargo-deny", "x86-ucode"):
@@ -64,7 +60,7 @@ class BootstrapTests(unittest.TestCase):
 
     def test_stops_on_fetch_failure(self):
         with patch.object(fetch.tpv, "check_manifest", return_value=[]), \
-                patch.object(fetch, "bootstrap_tree_ready", return_value=False), \
+                patch.object(fetch, "tree_state", return_value="missing"), \
                 patch.object(fetch, "run", return_value=7) as run:
             self.assertEqual(self.invoke()[0], 1)
         run.assert_called_once()
@@ -73,26 +69,20 @@ class BootstrapTests(unittest.TestCase):
         with patch.object(fetch.tpv, "check_manifest", return_value=[]), \
                 patch.object(fetch, "tree_state", return_value="ok"), \
                 patch.object(fetch, "status", return_value="ok"), \
-                patch.object(fetch, "run", return_value=0) as run, patch.object(fetch, "sh") as sh:
-            image = ["bash", "tools/build/lx_kbuild/run.sh", "bootstrap-image"]
-            for prefix in ("-", "+", "U", ""):
-                with self.subTest(prefix=prefix):
-                    run.reset_mock()
-                    sh.return_value = (0, f"{prefix}{'a' * 40} dlmalloc-rs")
-                    self.assertEqual(self.invoke()[0], 0)
-                    commands = [call.args[0] for call in run.call_args_list]
-                    relibc = [["bash", "tools/build/third_party_fetch.sh", "relibc"]] if prefix else []
-                    self.assertEqual(commands, relibc + [image])
+                patch.object(fetch, "run", return_value=0) as run:
+            self.assertEqual(self.invoke()[0], 0)
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(commands, [["bash", "tools/build/lx_kbuild/run.sh", "bootstrap-image"]])
 
     def test_cached_cargo_requires_exact_version(self):
-        item = next(it for it in fetch.INVENTORY if it["id"] == "cbindgen")
-        with patch.object(fetch, "which", return_value="/mock/cbindgen"), \
-                patch.object(fetch.shutil, "which", return_value="/pinned/cbindgen"), patch.object(fetch, "sh") as sh:
-            sh.return_value = (0, f"cbindgen 1{item['version']}")
+        item = dict(id="tool", kind="cargo", crate="tool", version="0.29.2", root="~/tool", provides=["tool"])
+        with patch.object(fetch, "which", return_value="/mock/tool"), \
+                patch.object(fetch.shutil, "which", return_value="/pinned/tool"), patch.object(fetch, "sh") as sh:
+            sh.return_value = (0, f"tool 1{item['version']}")
             self.assertNotEqual(fetch.status(fetch.ROOT, item), "ok")
-            sh.return_value = (0, f"cbindgen {item['version']}")
+            sh.return_value = (0, f"tool {item['version']}")
             self.assertEqual(fetch.status(fetch.ROOT, item), "ok")
-            sh.assert_called_with("/pinned/cbindgen", "--version")
+            sh.assert_called_with("/pinned/tool", "--version")
 
     def test_container_uses_pinned_base(self):
         source = Path(fetch.ROOT) / "tools/build/lx_kbuild"

@@ -7,6 +7,7 @@ use azos_sync::SpinLock;
 use crate::seq::{seq_in_window, fin_next_ack, seq_le, seq_lt};
 use super::{ip, ipv6};
 pub use azos_limits::TCP_MAX_CONNS;
+use azos_common::zeroed::Zeroed;
 use wcet_macro::wcet;
 
 #[path = "tcp/cookie.rs"]
@@ -1034,7 +1035,7 @@ struct TcpLayer {
 impl TcpLayer {
     const fn new() -> Self {
         TcpLayer {
-            conns:        ConnTable { p: core::ptr::null_mut(), len: 0 },
+            conns:        ConnTable(None),
             our_mac:      [0; 6],
             our_ip:       [0; 4],
             ix_key:       None,
@@ -1179,31 +1180,21 @@ pub const fn conn_table_bytes(len: usize) -> usize {
 
 const _: () = assert!(core::mem::align_of::<TcpConn>() >= core::mem::align_of::<index::Index<INDEX_LEN>>());
 
-/// Where the table is. Empty until the first lock of [`TCP`].
-struct ConnTable {
-    p: *mut TcpConn,
-    len: usize,
+struct ConnRun {
+    slots: &'static mut [TcpConn],
+    index: &'static mut index::Index<INDEX_LEN>,
 }
 
-// SAFETY: reached only under the `TCP` lock.
-unsafe impl Send for ConnTable {}
+/// Empty until the first lock of [`TCP`] takes the run from [`CONNS`].
+struct ConnTable(Option<ConnRun>);
 
 impl ConnTable {
     fn table(&self) -> Option<(&[TcpConn], &index::Index<INDEX_LEN>)> {
-        if self.p.is_null() { return None; }
-        // SAFETY: the source supplies len zeroed slots followed by the aligned index;
-        // the run lives for the kernel's lifetime and is accessed under TCP's lock.
-        unsafe {
-            Some((core::slice::from_raw_parts(self.p, self.len), &*self.p.add(self.len).cast()))
-        }
+        self.0.as_ref().map(|r| (&*r.slots, &*r.index))
     }
 
     fn table_mut(&mut self) -> Option<(&mut [TcpConn], &mut index::Index<INDEX_LEN>)> {
-        if self.p.is_null() { return None; }
-        // SAFETY: as above; the slots and index are disjoint and exclusively borrowed.
-        unsafe {
-            Some((core::slice::from_raw_parts_mut(self.p, self.len), &mut *self.p.add(self.len).cast()))
-        }
+        self.0.as_mut().map(|r| (&mut *r.slots, &mut *r.index))
     }
 }
 
@@ -1220,64 +1211,65 @@ impl core::ops::DerefMut for ConnTable {
     }
 }
 
-static CONN_SOURCE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// `None` is a refusal.
+type ConnSource = fn(usize) -> Option<Zeroed>;
+static CONN_SOURCE: azos_common::hook::AtomicFn<ConnSource> = azos_common::hook::AtomicFn::new();
 static CONN_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-/// Set at boot. The source must supply a permanent, aligned, zeroed run of
-/// `conn_table_bytes(len)` bytes, or null on failure.
-pub fn set_conn_source(f: fn(usize) -> *mut TcpConn) {
-    CONN_SOURCE.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+/// Set at boot. `f(len)` gives [`conn_table_bytes`]`(len)` bytes aligned for a [`TcpConn`].
+pub fn set_conn_source(f: ConnSource) {
+    CONN_SOURCE.set(Some(f));
 }
 
 #[cfg(not(target_os = "none"))]
-fn fallback_conns() -> *mut TcpConn {
+fn fallback_conns() -> Option<Zeroed> {
     #[repr(C)]
     struct Storage {
         _align: [TcpConn; 0],
         bytes: [u8; conn_table_bytes(TCP_MAX_CONNS)],
     }
     struct Host(core::cell::UnsafeCell<Storage>);
-    // SAFETY: handed out to the one `TCP` table.
+    // SAFETY: reached only through the `Zeroed` below.
     unsafe impl Sync for Host {}
     static HOST: Host = Host(core::cell::UnsafeCell::new(Storage {
         _align: [], bytes: [0; conn_table_bytes(TCP_MAX_CONNS)],
     }));
-    HOST.0.get().cast()
+    let p = core::ptr::NonNull::new(HOST.0.get().cast())?;
+    // SAFETY: all of `HOST`'s zeroed bytes, given to the one `TCP` table and to nobody else.
+    Some(unsafe { Zeroed::new(p, conn_table_bytes(TCP_MAX_CONNS)) })
 }
 #[cfg(target_os = "none")]
-fn fallback_conns() -> *mut TcpConn { core::ptr::null_mut() }
+fn fallback_conns() -> Option<Zeroed> { None }
 
-fn conns_source(len: usize) -> *mut TcpConn {
-    let f = CONN_SOURCE.load(core::sync::atomic::Ordering::Relaxed);
-    if f == 0 { return fallback_conns(); }
-    // SAFETY: stored by `set_conn_source` from a `fn(usize) -> *mut TcpConn`.
-    let f: fn(usize) -> *mut TcpConn = unsafe { core::mem::transmute(f) };
-    f(len)
+fn conns_source(len: usize) -> Option<ConnRun> {
+    let run = CONN_SOURCE.get().map_or_else(fallback_conns, |f| f(len))?.into_bytes();
+    assert!(run.len() >= conn_table_bytes(len), "TCP table: short memory");
+    let p = run.as_mut_ptr().cast::<TcpConn>();
+    assert!(p.is_aligned(), "TCP table: misaligned memory");
+    CONN_LEN.store(len, core::sync::atomic::Ordering::Relaxed);
+    // SAFETY: `run` holds `len` aligned slots, then the index, and is ours for good. All-zero bytes are a closed slot and an empty index.
+    unsafe {
+        Some(ConnRun { slots: core::slice::from_raw_parts_mut(p, len), index: &mut *p.add(len).cast() })
+    }
 }
 
-/// The zeroed run is made with no lock held. Publish its length with its pointer.
-static CONNS: azos_sync::once_obj::OnceObj<TcpConn> = azos_sync::once_obj::OnceObj::new();
+/// The run is made with no lock held. Its length is published with it.
+static CONNS: azos_sync::once_obj::OnceObj<ConnRun> = azos_sync::once_obj::OnceObj::new();
 
-fn get_conns(len: usize) -> *mut TcpConn {
-    CONNS.get(|| {
-        let p = conns_source(len);
-        if !p.is_null() {
-            CONN_LEN.store(len, core::sync::atomic::Ordering::Relaxed);
-        }
-        p
-    })
+fn make_conns(len: usize) -> bool {
+    CONNS.make(|| conns_source(len))
 }
 
 /// Make the table before the first lock of [`TCP`]. False when the memory is
 /// not there or the requested length does not match the provisioned table.
 pub fn provision(len: usize) -> bool {
-    len != 0 && len <= TCP_MAX_CONNS && !get_conns(len).is_null()
+    len != 0 && len <= TCP_MAX_CONNS && make_conns(len)
         && CONN_LEN.load(core::sync::atomic::Ordering::Relaxed) == len
 }
 
 /// The provisioned capacity, zero before successful provisioning.
 pub fn capacity() -> usize {
-    if CONNS.peek().is_null() { 0 } else { CONN_LEN.load(core::sync::atomic::Ordering::Relaxed) }
+    if !CONNS.is_made() { 0 } else { CONN_LEN.load(core::sync::atomic::Ordering::Relaxed) }
 }
 
 struct TcpCell(SpinLock<TcpLayer>);
@@ -1286,10 +1278,10 @@ impl TcpCell {
     #[inline]
     #[track_caller]
     fn lock(&self) -> azos_sync::SpinLockGuard<'_, TcpLayer> {
-        let p = get_conns(TCP_MAX_CONNS);
+        make_conns(TCP_MAX_CONNS);
         let key = if IX_KEYED.load(core::sync::atomic::Ordering::Acquire) { None } else { draw_index_key() };
         let mut g = self.0.lock();
-        if g.conns.p.is_null() && !p.is_null() { g.conns = ConnTable { p, len: capacity() }; }
+        if g.conns.0.is_none() { g.conns.0 = CONNS.take(); }
         // Set once, under the lock and before any entry, so no entry is ever hashed under another key.
         if let (Some(k), None) = (key, g.ix_key) {
             g.ix_key = Some(k);
@@ -1608,7 +1600,7 @@ fn connect_h<A: Into<IpAddr>>(dst_ip: A, dst_port: u16, src_port: u16) -> Option
     let mut t = TCP.lock();
     // Our address towards this destination. IPv6 is the one `ipv6` picks. None before `ipv6_init`.
     let ip = match dst_ip {
-        IpAddr::V4(_) => IpAddr::V4(t.our_ip),
+        IpAddr::V4(d) => IpAddr::V4(ip::our_end(&d, t.our_ip)),
         IpAddr::V6(d) => {
             if !ipv6::ipv6_ready() { return None; }
             IpAddr::V6(ipv6::ipv6_source_for(&d)?)
@@ -2268,8 +2260,8 @@ fn handle(src_ip: &IpAddr, dst_ip: &IpAddr, data: &[u8], ce: bool, remote: bool)
     // RFC 7323 §3.2: (TSval, TSecr). Meaningful only if timestamps were negotiated.
     let ts_in     = parse_ts(&data[TCP_HDR_MIN..off]);
 
-    // Answer from the address the segment was sent to when an interface owns it, else from the primary. A broadcast `dst_ip` is owned by none, so it is never the source of the reply.
-    let owned = match dst_ip { IpAddr::V4(d) => ip::iface_owning(d).is_some(), IpAddr::V6(_) => true };
+    // Answer from the address the segment was sent to when it is loopback or an interface owns it, else from the primary. A broadcast `dst_ip` is owned by none, so it is never the source of the reply.
+    let owned = match dst_ip { IpAddr::V4(d) => ip::is_loopback(d) || ip::iface_owning(d).is_some(), IpAddr::V6(_) => true };
     let (mac, ip) = {
         let t = TCP.lock();
         (t.our_mac, if owned { *dst_ip } else { IpAddr::V4(t.our_ip) })

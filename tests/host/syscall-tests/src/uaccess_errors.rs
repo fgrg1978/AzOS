@@ -1,0 +1,181 @@
+// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+// SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+// A user copy says why it failed: a bad address is `Fault`, a good one with no frame, no quota or a page taken back is not.
+
+use super::harness::serial;
+use azos_abi::error::Status;
+use azos_arch::mmu::PAGE_SIZE;
+use azos_sched::{UserError, UserPtr, UserSlice};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::SeqCst};
+
+const ANON: u64 = u64::MAX;
+const RW: u64 = 3;
+const BRK: u64 = 0x10_0000;
+const NOWHERE: u64 = 0x7000_0000;
+
+pub(super) fn space() -> usize {
+    let old = azos_sched::current_user_pt();
+    if old != 0 {
+        azos_sched::shim_forget_space(old);
+    }
+    let pt = azos_mm::pmm::alloc_page().expect("arena exhausted").as_usize();
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(pt);
+    azos_sched::set_current_task_tid(1);
+    azos_sched::shim_set_page_limit(0);
+    azos_sched::shim_set_mem_locked(false);
+    azos_sched::shim_set_sched_class(3);
+    azos_sched::shim_set_brk(BRK);
+    pt
+}
+
+/// `pages` reserved, none touched: the first address.
+pub(super) fn reserve(pages: usize) -> usize {
+    let base = sys_mmap(0, (pages * PAGE_SIZE) as u64, RW, 0, ANON, 0);
+    assert!(base > 0, "mmap failed: {base}");
+    base as usize
+}
+
+pub(super) fn done(pt: usize) {
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(0);
+}
+
+/// Mutant: `copy-all-fault`.
+#[test]
+fn no_frame_is_no_fault() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(2));
+    let at = base as u64;
+    let mut held = Vec::new();
+    while let Ok(p) = azos_mm::pmm::alloc_page() {
+        held.push(p);
+    }
+    let mut b = [0u8; 8];
+    let copies = [
+        UserSlice::<u8>::new(at, 8).read_into(&mut b),
+        UserSlice::<u8>::new(at, 8).write_from(&[1; 8]),
+        UserSlice::<u8>::new(at, 8).prepare_write(),
+        UserPtr::<u32>::new(at).cas(0, 1).map(|_| ()),
+        crate::vdso_notify::futex_settle(at),
+    ];
+    let calls = [crate::vdso_notify::futex_precheck(at, 0).unwrap_err(), console_write_user(at, 8)];
+    let mut paths = crate::name_lease::NameAndPath::empty();
+    let names = (paths.copy(at), paths.copy_as(at, |_| -99));
+    let (desc, version) = (azos_abi::ipc_msg::MsgDesc::default(), azos_abi::ipc_msg::MSG_VERSION);
+    let after = crate::ipc_handlers::write_back_desc(at, &desc, version);
+    let bad = (UserSlice::<u8>::new(NOWHERE, 8).read_into(&mut b), console_write_user(NOWHERE, 8));
+    for p in held {
+        azos_mm::pmm::free_page(p);
+    }
+    assert_eq!(copies, [Err(UserError::NoMemory); 5]);
+    assert_eq!(calls, [Status::NoMemory.to_syscall_ret(); 2]);
+    assert_eq!(after, Err(Status::Fault.to_syscall_ret()), "after the effect, never an answer that asks for the call again");
+    assert_eq!(names, (Err(Status::NoMemory.to_syscall_ret()), Err(-99)), "a personality picks its own answer for the copy");
+    assert_eq!(bad, (Err(UserError::Fault), Status::Fault.to_syscall_ret()), "a bad address is one with no memory left too");
+    assert_eq!(UserSlice::<u8>::new(at, 8).write_from(&[1; 8]), Ok(()), "the same address once there is a frame");
+    done(pt);
+}
+
+static EVICT: AtomicUsize = AtomicUsize::new(0);
+static EVICTIONS: AtomicU32 = AtomicU32::new(0);
+
+fn take_the_leaf_once() {
+    if EVICTIONS.fetch_add(1, SeqCst) == 0 {
+        azos_mm::vmm::unmap(azos_sched::current_user_pt(), EVICT.load(SeqCst));
+    }
+}
+
+/// The page goes as soon as its fault has brought it in, as one the reclaimer takes does. Ring 3 would fault again.
+///
+/// Mutant: `copy-lost-page-faults`.
+#[test]
+fn lost_page_is_no_fault() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    EVICT.store(base, SeqCst);
+    EVICTIONS.store(0, SeqCst);
+    azos_mm::pager::shim_set_published_hook(Some(take_the_leaf_once));
+    let r = UserPtr::<u32>::new(base as u64).write(&7);
+    azos_mm::pager::shim_set_published_hook(None);
+    assert_eq!((r, EVICTIONS.load(SeqCst)), (Ok(()), 2), "brought in twice, written once");
+    assert_eq!(UserPtr::<u32>::new(base as u64).read(), Ok(7));
+    done(pt);
+}
+
+fn take_the_leaf_often() {
+    if EVICTIONS.fetch_add(1, SeqCst) < 64 {
+        azos_mm::vmm::unmap(azos_sched::current_user_pt(), EVICT.load(SeqCst));
+    }
+}
+
+/// A page the reclaimer keeps taking back holds the copy only until the task is told to stop. A page that stays in is copied all the same.
+///
+/// Mutant: `copy-retry-ignores-stop`.
+#[test]
+fn a_stop_ends_the_retry() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    EVICT.store(base, SeqCst);
+    EVICTIONS.store(0, SeqCst);
+    super::name_lease_tests::stopping(true);
+    azos_mm::pager::shim_set_published_hook(Some(take_the_leaf_often));
+    let r = UserPtr::<u32>::new(base as u64).write(&7);
+    azos_mm::pager::shim_set_published_hook(None);
+    let kept = UserPtr::<u32>::new(base as u64).write(&8);
+    super::name_lease_tests::stopping(false);
+    assert_eq!((r, EVICTIONS.load(SeqCst)), (Err(UserError::Interrupted), 1), "brought in once, then the stop");
+    assert_eq!(kept, Ok(()), "a stop pending is no reason to refuse a page that stays");
+    assert_eq!(UserError::Interrupted.to_syscall_ret(), Status::Interrupted.to_syscall_ret());
+    done(pt);
+}
+
+/// A reader gets what the writer declared and zero past it, never the bytes beyond.
+///
+/// Mutants: `prefix-reads-past-len`, `prefix-tail-not-zero`.
+#[test]
+fn prefix_stops_at_length() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    assert_eq!(UserSlice::<u8>::new(base as u64, 16).write_from(&[0x5a; 16]), Ok(()));
+    let mut want = [0u8; 16];
+    want[..5].fill(0x5a);
+    assert_eq!(UserPtr::<[u8; 16]>::new(base as u64).read_prefix(5), Ok(want));
+    assert_eq!(UserPtr::<[u8; 16]>::new(base as u64).read_prefix(64), Ok([0x5a; 16]), "at most the value");
+    done(pt);
+}
+
+/// A length past the value writes the value and nothing after it.
+///
+/// Mutant: `kernel-end-unclamped`.
+#[test]
+fn prefix_writes_only_value() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    let more = [[0x5a; 16]; 4];
+    assert_eq!(UserPtr::<[u8; 16]>::new(base as u64).write_prefix(&more[0], 64), Ok(()));
+    let mut there = [0xff; 64];
+    assert_eq!(UserSlice::<u8>::new(base as u64, 64).read_into(&mut there), Ok(()));
+    assert_eq!((&there[..16], &there[16..]), (&[0x5a; 16][..], &[0; 48][..]));
+    done(pt);
+}
+
+/// An image's bytes cross pages and reach a page no program could write.
+#[test]
+fn image_bytes_reach_text() {
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    let va = base + 0x20_0000;
+    for (i, perms) in [azos_arch_api::PagePerms::USER_RX, azos_arch_api::PagePerms::USER_RW].into_iter().enumerate() {
+        let f = azos_mm::pmm::alloc_page().expect("arena").as_usize();
+        azos_mm::vmm::map(pt, va + i * PAGE_SIZE, f, perms).expect("map");
+    }
+    let (at, bytes) = (va + PAGE_SIZE - 5, *b"across a page");
+    let mut back = [0u8; 13];
+    assert_eq!(azos_mm::uaccess::fill_segment(pt, at, &bytes), Some(()));
+    assert_eq!(azos_mm::uaccess::image_read(pt, at, &mut back), Ok(()));
+    assert_eq!(back, bytes);
+    assert_eq!(UserSlice::<u8>::new(at as u64, 13).write_from(&bytes), Err(UserError::Fault), "the program may not");
+    assert_eq!(azos_mm::uaccess::fill_segment(pt, va + 2 * PAGE_SIZE - 4, &bytes), None, "past the image");
+    done(pt);
+}

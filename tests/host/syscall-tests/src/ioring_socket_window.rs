@@ -57,13 +57,13 @@ fn ring_entry_asks_ring_owner() {
     azos_sched::set_current_task_tid(RUNNER);
     ASKED.lock().unwrap().clear();
     let peer = azos_abi::net::SockAddr::v4([10, 0, 2, 9], 9000);
-    let _ = (KERNEL_IORING_OPS.net_connect)(s.tid, h, &azos_abi::net::ConnectReq::new(peer, u64::MAX));
+    let _ = (KERNEL_IORING_OPS.net_connect)(s.tid, h, &azos_abi::net::ConnectReq::new(peer, u64::MAX), 0);
     assert_eq!(*ASKED.lock().unwrap(), both, "connect");
 
     // The owner points its socket elsewhere: the next send is news to the ring's owner.
     assert_eq!(azos_net::socket::socket_connect(fd, &azos_net::SockAddr::v4([10, 0, 2, 8], 9000), 0), 0);
     ASKED.lock().unwrap().clear();
-    let _ = (KERNEL_IORING_OPS.net_send)(s.tid, h.into(), [b'x'].as_mut_slice().into());
+    let _ = (KERNEL_IORING_OPS.net_send)(s.tid, h.into(), [b'x'].as_mut_slice().into(), 0);
     assert_eq!(*ASKED.lock().unwrap(), [s.tid], "send");
     azos_sched::set_current_task_tid(s.tid);
 }
@@ -84,4 +84,115 @@ fn ring_window_reaches_nothing() {
     let (r, new) = race(&w, OP_NET_CONNECT, bare, azos_abi::net::CONNECT_REQ_LEN as u32);
     assert_eq!(r, STALE, "connect");
     assert_eq!(azos_net::socket_send(new, b"x"), -1, "the other task's socket was given a peer");
+}
+
+/// A send carries what its owner had read when it published it, also when the poller comes after the owner went on to other work. A send published once the queue ran empty carries only what the owner works on then.
+#[test]
+fn polled_send_keeps_published_label() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_ipc::endpoint::label;
+    use azos_net::socket::{self, SockAddr};
+    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    let _g = serial();
+    let _w = Window::open();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    let at = SockAddr::v4([127, 0, 0, 1], 7841);
+    let server = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
+    assert_eq!(azos_net::socket_bind(server, &at), 0);
+    let client = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
+    assert_eq!(socket::socket_connect(client, &at, 0), 0);
+    let send = sqe(OP_NET_SEND, grant::<azos_caps::cap::targets::Socket>(owner, CapPerms::RW, client as u32), 0, 4);
+    let publish = || unsafe {
+        let tail = (*ring).sq_tail.load(Ordering::Acquire);
+        (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = send;
+        (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+    };
+    let poll = || {
+        azos_sched::set_current_task_tid(POLLER_TID);
+        let _ = azos_ipc::io_ring::io_ring_sqpoll_pass(r);
+        azos_sched::set_current_task_tid(owner);
+    };
+    let read = || socket::socket_recv_labeled(server, &mut [0u8; 8]);
+
+    label::enter(owner, LABEL_AGENT);
+    publish();
+    label::enter(owner, 0);
+    publish();
+    poll();
+    assert_eq!(read(), (4, LABEL_AGENT), "the owner went on to other work and its send came out clean");
+    assert_eq!(read(), (4, LABEL_AGENT), "one that may have been published before is not told apart");
+    publish();
+    poll();
+    assert_eq!(read(), (4, 0), "the queue ran empty, and the label stayed");
+}
+
+/// `(label, level)` the egress gate finds behind each destination it is asked about.
+static BEHIND: Mutex<Vec<(u32, u8)>> = Mutex::new(Vec::new());
+
+fn label_gate(tid: u32, _: azos_common::envelope::DestClass, _: u32, _: u16) -> bool {
+    let p = azos_ipc::endpoint::label::provenance_of(tid);
+    BEHIND.lock().unwrap().push(p);
+    p.1 == 0
+}
+
+fn label_level(tid: u32) -> u8 {
+    azos_ipc::endpoint::label::provenance_of(tid).1
+}
+
+struct LabelGate;
+
+impl Drop for LabelGate {
+    fn drop(&mut self) {
+        azos_net::socket::clear_egress_gate_for_test();
+        azos_net::socket::clear_egress_level_probe_for_test();
+        azos_ipc::endpoint::label::__reset_for_tests();
+    }
+}
+
+/// A connect and a send ordered while the owner served an agent leave only where the agent's envelope lets them, also when
+/// the poller comes after the owner went on to other work.
+/// **Mutants** `ring-connect-label-late`, `ring-connect-unlabelled`, `ring-send-envelope-now`.
+#[test]
+fn polled_traffic_keeps_agent_envelope() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_ipc::endpoint::label;
+    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    const DENIED: i32 = Status::Denied.to_syscall_ret() as i32;
+    let _g = serial();
+    let _w = Window::open();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    let _poller = super::call_label::bound(POLLER_TID, SLOT + 1);
+    label::__reset_for_tests();
+    label::set_envelope(3, label::LEVEL_MAX);
+    azos_net::socket::set_egress_gate(label_gate);
+    azos_net::socket::set_egress_level_probe(label_level);
+    let _gate = LabelGate;
+    let fd = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
+    let h = grant::<azos_caps::cap::targets::Socket>(owner, CapPerms::RW, fd as u32);
+    let peer = azos_abi::net::SockAddr::v4([10, 0, 2, 9], 9000);
+    let req = azos_abi::net::ConnectReq::new(peer, u64::MAX).to_bytes();
+    unsafe { (&mut (*ring).data_buf)[..req.len()].copy_from_slice(&req) };
+    let connect = sqe(OP_NET_CONNECT, h, 0, req.len() as u32);
+    let ordered = |served: u32, e: SqEntry| unsafe {
+        BEHIND.lock().unwrap().clear();
+        label::enter(owner, served);
+        let tail = (*ring).sq_tail.load(Ordering::Acquire);
+        (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = e;
+        (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+        label::enter(owner, 0);
+        let cq = (*ring).cq_tail.load(Ordering::Acquire);
+        azos_sched::set_current_task_tid(POLLER_TID);
+        let _ = azos_ipc::io_ring::io_ring_sqpoll_pass(r);
+        azos_sched::set_current_task_tid(owner);
+        assert_eq!((*ring).cq_tail.load(Ordering::Acquire), cq.wrapping_add(1), "the entry did not end");
+        (*ring).cq_head.store(cq.wrapping_add(1), Ordering::Release);
+        ((*ring).cq_entries[cq as usize % RING_CQ_SIZE].result, BEHIND.lock().unwrap().clone())
+    };
+    let agent = vec![(LABEL_AGENT, label::LEVEL_MAX)];
+
+    assert_eq!(ordered(LABEL_AGENT, connect), (DENIED, agent.clone()), "connect");
+    assert_eq!(ordered(0, connect), (0, vec![(0, 0)]), "the owner's own connect");
+    assert_eq!(ordered(LABEL_AGENT, sqe(OP_NET_SEND, h, 0, 4)), (DENIED, agent), "send");
 }

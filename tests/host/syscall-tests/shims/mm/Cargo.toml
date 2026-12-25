@@ -116,9 +116,9 @@ swap-extent-unchecked-canary = []
 swap-path-attach-canary = []
 swap-other-disk-canary = []
 storm-ignore-locked-canary = []
-# Mirrors azos_mm's gate canary so `cfg(feature = "lx-wx-canary")` in
+# Mirrors azos_mm's gate canary so `cfg(feature = "module-wx-canary")` in
 # the #[path]-pulled vmm.rs is a known feature here.
-lx-wx-canary = []
+module-wx-canary = []
 # ... and `cfg(feature = "cow-ro-canary")` in the pulled-in `cow.rs`.
 cow-ro-canary = []
 # ... and the fork clone's `pager.rs` canary.
@@ -153,6 +153,7 @@ fault-block-leaf-canary = []
 keep-leaf-first-canary = []
 fork-hold-canary = []
 mega-cow-no-split-canary = []
+cow-reuse-unlocked-canary = []
 fork-demotes-canary = []
 fork-install-recheck-canary = []
 loan-lost-kills-canary = []

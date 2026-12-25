@@ -4,11 +4,13 @@
 
 use super::harness::{serial, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
+use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
 use azos_devif::i2c::{self, Bytes};
 use azos_devif::{gpio, key, outcome, Gpio, GpioIdl, I2c, Out, Pwm};
 use azos_drv_actuator::pwm::{set_pwm_probe, PwmOp};
 use azos_drv_bus::i2c::{set_i2c_detect_probe, set_i2c_read_probe, set_i2c_transfer_probe, set_i2c_write_probe};
 use azos_drv_gpio::gpio::{set_gpio_probe, GpioOp};
+use azos_ipc::endpoint::label;
 use azos_idl::{header, MsgDesc, Writer, MSG_VERSION};
 use crate::devices::{GpioServer, I2cServer, PwmServer};
 use crate::khost::Caller;
@@ -168,6 +170,10 @@ impl Drop for Scene {
 }
 
 fn scene(rc: i32) -> Scene {
+    scene_as(fresh_tid(), rc)
+}
+
+fn scene_as(tid: u32, rc: i32) -> Scene {
     CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     OBSERVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -180,7 +186,6 @@ fn scene(rc: i32) -> Scene {
     set_i2c_transfer_probe(Some(i2c_transfer_probe));
     azos_robot::motor::shim_clear_motor_channels();
     azos_robot::motor::shim_clear_motor_pins();
-    let tid = fresh_tid();
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_caps::cap_store::reset(tid);
     azos_sched::set_current_user_pt(0xBAD0_0000);
@@ -609,11 +614,11 @@ impl Page {
         let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(table_handle(self.tid, self.cap as u64)));
         let region = named.flatten().unwrap().2;
         let mut out = vec![0; len];
-        let done = azos_ipc::memobj::memobj_with_span_ref(region, len.max(new.len()), |base| {
-            // SAFETY: `base` addresses that many bytes of the object, held under the table's lock.
+        let done = azos_ipc::memobj::memobj_with_span_ref(region, len.max(new.len()), |map| {
+            // SAFETY: `map` is that many bytes of the object, held under the table's lock.
             unsafe {
-                core::ptr::copy_nonoverlapping(new.as_ptr(), base as *mut u8, new.len());
-                core::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), len);
+                core::ptr::copy_nonoverlapping(new.as_ptr(), map.base() as *mut u8, new.len());
+                core::ptr::copy_nonoverlapping(map.base() as *const u8, out.as_mut_ptr(), len);
             }
         });
         assert_eq!(done.unwrap(), Some(()));
@@ -637,12 +642,12 @@ fn i2c_transfer_uses_the_buffer() {
     let _g = serial();
     let s = scene(0);
     let page = Page::new(&s);
-    let mut d = I2cServer(caller(&s, i2c::badge(1, 0x50), CapPerms::RW));
+    let mut d = I2cServer(caller(&s, i2c::badge(1, 0x51), CapPerms::RW));
     page.swap(&[0x40, 0x10], 0);
     assert_eq!(d.transfer(2, 100, page.wire()), Out::ok(100));
     assert_eq!(page.swap(&[], 100), (0..100).map(|i| 0x40 + i).collect::<Vec<u8>>());
     assert_eq!(d.transfer(3, 0, page.wire()), Out::ok(0));
-    assert_eq!(calls(), vec![("i2c.transfer", i2c::badge(1, 0x50), 2 << 16 | 100), ("i2c.transfer", i2c::badge(1, 0x50), 3 << 16)]);
+    assert_eq!(calls(), vec![("i2c.transfer", i2c::badge(1, 0x51), 2 << 16 | 100), ("i2c.transfer", i2c::badge(1, 0x51), 3 << 16)]);
 }
 
 /// Every refusal comes before the bus moves, and sending is a write even when it only sets a register.
@@ -867,7 +872,8 @@ fn neverallow_records(tid: u32) -> Vec<[u64; 3]> {
 }
 
 // Canary `i2c-actuator-gate-off-canary` (the gate admits every write): the first write reaches the bus and the first assertion goes red.
-// Drop the row test in `bus_actuator::write_admitted`: the actuation row's write is refused and the second part goes red.
+// Mutants `i2c-read-byte-free`, `i2c-detect-byte-free`.
+// Drop the row test in `bus_actuator::row_admitted`: the actuation row's write is refused and the second part goes red.
 #[test]
 fn actuator_write_needs_actuation_row() {
     let _g = serial();
@@ -884,13 +890,46 @@ fn actuator_write_needs_actuation_row() {
     let write = azos_devif::I2cIdl::OP_WRITE as u64;
     assert_eq!(neverallow_records(s.tid), vec![[0, (key::I2C as u64) << 32 | device as u64, write]]);
 
-    assert!(d.read(1, 1).is_ok(), "reading an actuator device is observation");
+    // A register byte is the output on some parts, and a probe is judged as one.
+    assert_eq!(d.read(1, 1).code, outcome::REFUSED);
+    assert_eq!(d.detect().code, outcome::REFUSED);
+    assert_eq!(calls(), vec![], "the bus saw a read or a probe of a row that is no actuation row");
+    let refusals = neverallow_records(s.tid);
+    assert_eq!(refusals.iter().map(|r| r[2]).collect::<Vec<_>>(), vec![write, azos_devif::I2cIdl::OP_READ as u64, azos_devif::I2cIdl::OP_DETECT as u64]);
+    let mut looker = I2cServer(caller(&s, device, CapPerms::READ));
+    assert_eq!(looker.read(1, 1).code, outcome::DENIED, "READ alone drives nothing");
     let mut other = I2cServer(caller(&s, i2c::badge(1, 0x51), CapPerms::RW));
+    assert!(other.read(1, 1).is_ok() && other.detect().is_ok());
     assert!(other.write(Bytes::from_slice(&[1])).is_ok(), "a device nobody marks is open to the capability alone");
 
     azos_sched::seed_row::shim_bind_row(s.tid, row(b"FLIGHT.ELF"));
     assert!(d.write(Bytes::from_slice(&[1, 2])).is_ok(), "an actuation row writes it");
+    assert!(d.read(1, 1).is_ok());
     assert_eq!(calls().iter().filter(|c| c.0 == "i2c.write" && c.1 == device).count(), 1);
+    assert_eq!(neverallow_records(s.tid).len(), 3, "an admitted op leaves no refusal");
+}
+
+/// Sending with `transfer` writes the device as `write` does.
+/// **Mutant** `i2c-transfer-row-unasked`.
+#[test]
+fn actuator_transfer_needs_actuation_row() {
+    let _g = serial();
+    super::subtree_policy::topology();
+    let topo = azos_topology::get().expect("the test topology");
+    let flight = topo.tasks().iter().position(|r| r.name.as_bytes() == b"FLIGHT.ELF").expect("a row");
+    let s = scene(0);
+    let page = Page::new(&s);
+    let device = i2c::badge(1, 0x50);
+    let mut d = I2cServer(caller(&s, device, CapPerms::RW));
+
+    assert_eq!(d.transfer(2, 4, page.wire()).code, outcome::REFUSED);
+    assert_eq!(calls(), vec![], "the bus saw a write of a row that is no actuation row");
+    let transfer = azos_devif::I2cIdl::OP_TRANSFER as u64;
+    assert_eq!(neverallow_records(s.tid), vec![[0, (key::I2C as u64) << 32 | device as u64, transfer]]);
+    assert!(d.transfer(0, 4, page.wire()).is_ok(), "reading an actuator device is observation");
+
+    azos_sched::seed_row::shim_bind_row(s.tid, flight);
+    assert!(d.transfer(2, 4, page.wire()).is_ok(), "an actuation row writes it");
     assert_eq!(neverallow_records(s.tid).len(), 1, "an admitted write leaves no refusal");
 }
 
@@ -901,8 +940,10 @@ fn drive_safe(iface: u16, badge: u32) -> bool {
     badge != i2c::badge(2, 0x52)
 }
 
-static SAFE: crate::bus_stale::SafeOp = crate::bus_stale::SafeOp { name: "Safe", apply: drive_safe };
-static CLOCK: crate::bus_stale::Clock = crate::bus_stale::Clock { now: || 0, ticks_per_second: 1_000_000 };
+static SAFE: crate::bus_stale::SafeOp = crate::bus_stale::SafeOp { name: "Safe", apply: drive_safe, is_safe: |_, _, sent| sent == [0] };
+static ASLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static CLOCK: crate::bus_stale::Clock =
+    crate::bus_stale::Clock { now: || 0, asleep: || ASLEEP.load(std::sync::atomic::Ordering::SeqCst), ticks_per_second: 1_000_000 };
 
 fn safe_records(row: u32) -> Vec<(u8, u64)> {
     let mut v = Vec::new();
@@ -916,7 +957,7 @@ fn safe_records(row: u32) -> Vec<(u8, u64)> {
 
 // Canary `bus-stale-never-canary` (an output is never found stale): the first `due` goes red.
 // Drop the claim in `apply_at` (`APPLIED.swap`): the second pass drives the devices again and the call count goes red.
-// Drop the stamp in `write_admitted`: the write leaves no stamp and the row is never stale.
+// Drop the stamp in `output_gate::bus`: the write leaves no stamp and the row is never stale.
 #[test]
 fn stale_row_is_driven_safe() {
     let _g = serial();
@@ -947,9 +988,384 @@ fn stale_row_is_driven_safe() {
     assert!(!crate::bus_stale::due(1_000_001), "a write renews the output");
     assert!(crate::bus_stale::due(1_050_001));
 
+    // The clock stands in a sleep, and nobody can renew the output: it does not wait for the bound.
+    ASLEEP.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(crate::bus_stale::due(1_000_001), "an output is left on for the whole sleep");
+    crate::bus_stale::apply_at(topo, 1_000_001);
+    assert_eq!(SAFE_CALLS.lock().unwrap().len(), 4);
+    assert!(!crate::bus_stale::due(1_000_001), "once per sleep");
+    ASLEEP.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(!crate::bus_stale::due(1_050_001), "the wake finds nothing stale");
+
     let s = scene(0);
     azos_sched::seed_row::shim_bind_row(s.tid, flight);
     let mut d = I2cServer(caller(&s, first, CapPerms::RW));
+    {
+        let _gone = GateGone;
+        crate::output_gate::set_output_gate(|_, _| false);
+        assert_eq!(d.write(Bytes::from_slice(&[1])), Out::err(outcome::REFUSED));
+        assert!(!crate::bus_stale::due(50_002), "a refused write renewed the output");
+    }
+    assert!(d.read(1, 1).is_ok());
+    assert!(!crate::bus_stale::due(50_002), "a driver that only polls renewed the output");
     assert!(d.write(Bytes::from_slice(&[1])).is_ok());
     assert!(crate::bus_stale::due(50_002), "an admitted write stamps the row at the clock's tick");
+}
+
+// ── Marked outputs ────────────────────────────────────────────────────────
+
+/// Two tasks the label layer knows (a slot under `MAX_TASKS`): one of an actuation row, one of a row that is none.
+const DRIVER: u32 = 47;
+const OUTSIDER: u32 = 48;
+
+const VALVE: u32 = gpio::badge(0, 50);
+/// Rests high.
+const BRAKE: u32 = gpio::badge(0, 52);
+const SERVO: u32 = 3;
+const DEVICE: u32 = i2c::badge(1, 0x50);
+
+/// What the gate was asked, and the label of the data behind it.
+static ASKED: Mutex<Vec<(crate::output_gate::OutputEffect, u32)>> = Mutex::new(Vec::new());
+
+fn asked() -> Vec<(crate::output_gate::OutputEffect, u32)> {
+    core::mem::take(&mut *ASKED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The real gate's answer (`actuation-tests` `marked_output` has the real one): a move fits the envelope of its label, a stop always does.
+fn envelope_gate(e: &crate::output_gate::OutputEffect, op: &mut dyn FnMut() -> bool) -> bool {
+    let (label, level) = label::provenance_of(e.tid);
+    ASKED.lock().unwrap_or_else(|x| x.into_inner()).push((*e, label));
+    if e.pct > [100, 70, 30, 0][level as usize] {
+        return false;
+    }
+    op();
+    true
+}
+
+struct GateGone;
+impl Drop for GateGone {
+    fn drop(&mut self) {
+        crate::output_gate::clear_output_gate_for_test();
+        label::__reset_for_tests();
+        azos_sched::shim_unbind_domains();
+    }
+}
+
+/// Agents are held to 30 %. `tid` is in a Domain, so it has a label, and works on data labelled `label`.
+fn marked_scene(tid: u32, label: u32) -> (GateGone, Scene) {
+    super::subtree_policy::topology();
+    let topo = azos_topology::get().expect("the test topology");
+    let flight = topo.tasks().iter().position(|r| r.name.as_bytes() == b"FLIGHT.ELF").expect("a row");
+    azos_sched::seed_row::shim_bind_row(DRIVER, flight);
+    let s = scene_as(tid, 0);
+    azos_sched::shim_bind_domain(tid, 7);
+    label::__reset_for_tests();
+    label::set_envelope(3, 2);
+    label::enter(tid, label);
+    crate::output_gate::set_output_gate(envelope_gate);
+    asked();
+    (GateGone, s)
+}
+
+/// **Mutants** `output-pin-unasked`, `output-dir-unasked`, `output-pwm-unasked`, `output-pwm-duty-free`, `output-enable-free`.
+#[test]
+fn agent_held_on_marked_output() {
+    if !label::ENABLED { return; }
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
+    let refused = Out::err(outcome::REFUSED);
+
+    let mut valve = GpioServer(caller(&s, VALVE, CapPerms::WRITE));
+    assert_eq!(valve.write(1), refused);
+    assert_eq!(valve.set_dir(gpio::DIR_OUTPUT), refused);
+    let mut servo = PwmServer(caller(&s, SERVO, CapPerms::WRITE));
+    assert_eq!(servo.set_duty_pct(31), refused);
+    assert_eq!(servo.set_duty(300_001), refused, "31 % of the period, rounded up");
+    assert_eq!(servo.set_period(2_000_000), refused);
+    assert_eq!(calls(), vec![], "a refused move reached a driver");
+    let seen = asked();
+    assert_eq!(seen.iter().map(|a| a.0.pct).collect::<Vec<_>>(), vec![100, 100, 31, 31, 100]);
+    assert!(seen.iter().all(|a| a.0.tid == DRIVER && a.1 & LABEL_AGENT != 0), "the gate is told whose data it is: {seen:?}");
+    assert_eq!((seen[0].0.iface, seen[0].0.badge, seen[2].0.iface, seen[2].0.badge), (key::GPIO, VALVE, key::PWM, SERVO));
+
+    assert_eq!(servo.set_duty_pct(30), Out::ok(()), "its envelope is 30 %");
+    assert_eq!(servo.set_duty(300_000), Out::ok(()));
+    asked();
+    assert_eq!(servo.enable(), refused, "a duty may change before the channel is on: any but the rest is a full move");
+    assert_eq!(asked().iter().map(|a| a.0.pct).collect::<Vec<_>>(), vec![100]);
+    assert_eq!(servo.set_duty(0), Out::ok(()));
+    assert_eq!(servo.enable(), Out::ok(()), "at its rest");
+}
+
+/// A channel switched on at rest while another thread sets it a duty is not standing still: the next stop is news.
+/// **Mutants** `output-enable-unchecked`, `output-check-ignored`.
+#[test]
+fn enable_looks_at_rest_again() {
+    fn raced(op: PwmOp, ch: u32, _arg: u32) -> i32 {
+        if op == PwmOp::Enable { azos_drv_actuator::pwm::pwm_set_duty(ch, 800_000) } else { 0 }
+    }
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let mut servo = PwmServer(caller(&s, SERVO, CapPerms::WRITE));
+    let pcts = || asked().iter().map(|a| a.0.pct).collect::<Vec<_>>();
+    assert_eq!((servo.set_duty(0), servo.enable(), servo.disable()), (Out::ok(()), Out::ok(()), Out::ok(())));
+    assert_eq!(pcts(), vec![0], "nothing moved it");
+    set_pwm_probe(Some(raced));
+    assert_eq!(servo.enable(), Out::ok(()));
+    assert_eq!(pcts(), vec![], "it stood at rest when it was asked");
+    assert_eq!(servo.set_duty(0), Out::ok(()));
+    assert_eq!(pcts(), vec![0]);
+}
+
+/// **Mutants** `i2c-write-gate-unasked`, `i2c-transfer-row-unasked`, `i2c-detect-sends-stop`.
+#[test]
+fn agent_held_on_marked_bus() {
+    if !label::ENABLED { return; }
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
+    let page = Page::new(&s);
+    label::enter(DRIVER, LABEL_AGENT);
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    let mut d = I2cServer(caller(&s, DEVICE, CapPerms::RW));
+    assert_eq!(d.write(Bytes::from_slice(&[1, 2])), Out::err(outcome::REFUSED));
+    assert_eq!(d.transfer(2, 4, page.wire()).code, outcome::REFUSED);
+    assert_eq!(d.read(1, 1).code, outcome::REFUSED, "its register byte is a move");
+    assert_eq!(d.detect().code, outcome::REFUSED, "a probe sends no byte, so not the row's stop");
+    assert_eq!(calls(), vec![], "a refused move reached the bus");
+    let full = crate::output_gate::OutputEffect { tid: DRIVER, iface: key::I2C, badge: DEVICE, pct: 100, stop_known: true };
+    let seen = asked();
+    assert_eq!(seen.iter().map(|a| a.0).collect::<Vec<_>>(), vec![full; 4]);
+    assert!(seen.iter().all(|a| a.1 & LABEL_AGENT != 0));
+    assert!(d.transfer(0, 4, page.wire()).is_ok(), "a read that sends nothing is observation");
+    assert_eq!(asked(), vec![]);
+}
+
+/// Bytes the row's `safe_op` knows as its stop are one, and no others are.
+/// **Mutant** `bus-stop-unknown`.
+#[test]
+fn agent_bus_stop_lands() {
+    if !label::ENABLED { return; }
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    let mut d = I2cServer(caller(&s, DEVICE, CapPerms::RW));
+    assert_eq!(d.write(Bytes::from_slice(&[0])), Out::ok(()));
+    assert_eq!(d.write(Bytes::from_slice(&[0, 1])), Out::err(outcome::REFUSED));
+    assert_eq!(asked().iter().map(|a| a.0.pct).collect::<Vec<_>>(), vec![0, 100]);
+}
+
+/// The row `autorun` has no `safe_op`: the gate is told that no stop of the device would be seen.
+/// **Mutant** `output-stop-always-known`.
+#[test]
+fn unreadable_bus_stop_is_told() {
+    const STARTER: u32 = 49;
+    let _g = serial();
+    let (_gone, s) = marked_scene(STARTER, LABEL_USER);
+    let topo = azos_topology::get().expect("the test topology");
+    let row = topo.tasks().iter().position(|r| r.name.as_bytes() == b"autorun").expect("a row");
+    azos_sched::seed_row::shim_bind_row(STARTER, row);
+    assert_eq!(I2cServer(caller(&s, DEVICE, CapPerms::WRITE)).write(Bytes::from_slice(&[0])), Out::ok(()));
+    assert_eq!(asked().iter().map(|a| (a.0.pct, a.0.stop_known)).collect::<Vec<_>>(), vec![(100, false)]);
+}
+
+#[test]
+fn person_drives_marked_outputs() {
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    assert_eq!(GpioServer(caller(&s, VALVE, CapPerms::WRITE)).write(1), Out::ok(()));
+    assert_eq!(PwmServer(caller(&s, SERVO, CapPerms::WRITE)).set_duty_pct(100), Out::ok(()));
+    assert_eq!(I2cServer(caller(&s, DEVICE, CapPerms::WRITE)).write(Bytes::from_slice(&[1])), Out::ok(()));
+    assert_eq!(calls(), vec![("gpio.write", 50, 1), ("pwm.pct", SERVO, 100), ("i2c.write", DEVICE, 1)]);
+    assert_eq!(asked().len(), 3, "each move was the gate's to record");
+}
+
+/// A stop needs the right to write and nothing else: not the row, not the envelope, not the end of containment.
+/// **Mutants** `output-stop-contained`, `output-stop-gated-right`, `output-rest-always-low`, `output-row-unasked`.
+#[test]
+fn marked_output_stop_always_lands() {
+    let _g = serial();
+    let (_gone, s) = marked_scene(OUTSIDER, LABEL_AGENT);
+    let rights = CapPerms::WRITE;
+    let (mut valve, mut brake) = (GpioServer(caller(&s, VALVE, rights)), GpioServer(caller(&s, BRAKE, rights)));
+    let mut servo = PwmServer(caller(&s, SERVO, rights));
+    assert_eq!(valve.write(1), Out::err(outcome::REFUSED), "a row that is no actuation row moved it");
+    assert_eq!(asked(), vec![], "refused before the gate");
+    assert_eq!(neverallow_records(OUTSIDER).last(), Some(&[0, (key::GPIO as u64) << 32 | VALVE as u64, GpioIdl::OP_WRITE as u64]));
+
+    for contained in [false, true] {
+        azos_caps::cap::degraded_set(contained);
+        CALLS.lock().unwrap().clear();
+        assert_eq!(valve.write(0), Out::ok(()));
+        assert_eq!(brake.write(1), Out::ok(()), "this one rests high");
+        assert_eq!(servo.set_duty_pct(0), Out::ok(()));
+        assert_eq!(servo.disable(), Out::ok(()));
+        assert_eq!(calls(), vec![("gpio.write", 50, 0), ("gpio.write", 52, 1), ("pwm.pct", SERVO, 0), ("pwm.disable", SERVO, 0)]);
+        assert!(asked().iter().all(|a| a.0.pct == 0));
+        assert!(!brake.write(0).is_ok(), "low is the far end of a line that rests high");
+    }
+    let mut none = GpioServer(caller(&s, VALVE, CapPerms::READ));
+    assert_eq!(none.write(0), Out::err(outcome::DENIED), "a stop too is the holder's of the right");
+}
+
+/// A task that may only stop cannot fill the recorder: a stop is on record once until something moves the output. Each
+/// one still reaches the driver, one that fails included.
+/// **Mutants** `output-repeat-stop-recorded`, `output-move-keeps-stop`, `output-retry-unrecorded`, `output-result-forgotten`.
+#[test]
+fn repeated_stop_recorded_once() {
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let mut valve = GpioServer(caller(&s, VALVE, CapPerms::WRITE));
+    let pcts = || asked().iter().map(|a| a.0.pct).collect::<Vec<_>>();
+
+    azos_caps::cap::degraded_set(true);
+    for _ in 0..100 {
+        assert_eq!(valve.write(0), Out::ok(()));
+        assert!(!valve.write(1).is_ok(), "contained");
+    }
+    azos_caps::cap::degraded_set(false);
+    assert_eq!(calls(), vec![("gpio.write", 50, 0); 100], "a stop was held back");
+    assert_eq!(pcts(), vec![0], "a refused move in between makes no stop news");
+
+    assert_eq!(valve.write(1), Out::ok(()));
+    RC.store(-5, SeqCst);
+    for _ in 0..3 {
+        assert_eq!(valve.write(0), Out::err(outcome::FAULT));
+    }
+    assert_eq!(pcts(), vec![100, 0], "the first stop after a move is news");
+    for (rc, answer) in [(0, Out::ok(())), (-5, Out::err(outcome::FAULT))] {
+        RC.store(rc, SeqCst);
+        for _ in 0..3 {
+            assert_eq!(valve.write(0), answer);
+        }
+        assert_eq!(pcts(), vec![0], "another result is news once");
+    }
+    assert_eq!(calls().len(), 110, "a stop ran twice or not at all");
+}
+
+/// A stop the driver refuses for its argument says nothing of the device: between two that land it adds no record.
+/// **Mutant** `output-refusal-is-result`.
+#[test]
+fn refused_stop_is_no_result() {
+    use crate::output_gate::{issue, pins, Level};
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let who = caller(&s, VALVE, CapPerms::WRITE);
+    for _ in 0..10 {
+        for answer in [Out::ok(()), Out::err(outcome::BAD_ARGUMENT)] {
+            assert_eq!(issue(&who, key::GPIO, GpioIdl::OP_WRITE, pins(VALVE, |_| Level::LOW), || answer), answer);
+        }
+    }
+    assert_eq!(asked().len(), 1);
+}
+
+/// A stop whose record was lost is recorded when there is room again, and no answer of the gate holds one back.
+/// **Mutants** `output-lost-stop-kept`, `output-stop-gate-may-hold`.
+#[test]
+fn lost_stop_record_is_retried() {
+    fn full(e: &crate::output_gate::OutputEffect, op: &mut dyn FnMut() -> bool) -> bool {
+        envelope_gate(e, op);
+        false
+    }
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let mut valve = GpioServer(caller(&s, VALVE, CapPerms::WRITE));
+    let gates: [(crate::output_gate::OutputGate, usize); 3] = [(full, 3), (|_, _| false, 0), (envelope_gate, 1)];
+    for (gate, asks) in gates {
+        crate::output_gate::clear_output_gate_for_test();
+        crate::output_gate::set_output_gate(gate);
+        CALLS.lock().unwrap().clear();
+        for _ in 0..3 {
+            assert_eq!(valve.write(0), Out::ok(()));
+        }
+        assert_eq!(calls(), vec![("gpio.write", 50, 0); 3], "each stop ran once");
+        assert_eq!(asked().len(), asks);
+    }
+}
+
+/// A stop that comes while a move runs is news, and so is the next one: the output may have moved after it.
+/// **Mutants** `output-move-late-only`, `output-move-early-only`.
+#[test]
+fn stop_inside_move_is_recorded() {
+    use crate::output_gate::{issue, pins, Level};
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let who = caller(&s, VALVE, CapPerms::WRITE);
+    let ask = |level, op: &mut dyn FnMut()| {
+        issue(&who, key::GPIO, GpioIdl::OP_WRITE, pins(VALVE, |_| level), || {
+            op();
+            Out::ok(())
+        })
+    };
+    let stop = || assert_eq!(ask(Level::LOW, &mut || {}), Out::ok(()));
+    stop();
+    assert_eq!(ask(Level::HIGH, &mut || stop()), Out::ok(()));
+    stop();
+    stop();
+    assert_eq!(asked().iter().map(|a| a.0.pct).collect::<Vec<_>>(), vec![0, 100, 0, 0]);
+}
+
+/// A range that moves takes back the stop of every marked line in it, not of the farthest alone.
+/// **Mutant** `output-range-one-line`.
+#[test]
+fn range_move_renews_every_stop() {
+    use crate::output_gate::{issue, pins, Level};
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let (_, lines) = azos_devif::parse_target("gpio.49-52").expect("a range");
+    let who = caller(&s, lines, CapPerms::WRITE);
+    let range = |high: u32| {
+        let ask = pins(lines, |n| if high >> n & 1 == 1 { Level::HIGH } else { Level::LOW });
+        assert_eq!(issue(&who, key::GPIO, GpioIdl::OP_WRITE, ask, || Out::ok(())), Out::ok(()));
+    };
+    let (mut valve, mut brake) =
+        (GpioServer(caller(&s, VALVE, CapPerms::WRITE)), GpioServer(caller(&s, BRAKE, CapPerms::WRITE)));
+    range(0b1000);
+    assert_eq!((valve.write(0), brake.write(1)), (Out::ok(()), Out::ok(())));
+    assert_eq!(asked().len(), 1, "the range's stop is each line's");
+    range(0b0010);
+    assert_eq!((valve.write(0), brake.write(1)), (Out::ok(()), Out::ok(())));
+    let seen: Vec<_> = asked().into_iter().map(|a| (a.0.badge, a.0.pct)).collect();
+    assert_eq!(seen, vec![(VALVE, 100), (VALVE, 0), (BRAKE, 0)]);
+}
+
+/// A line nobody marks is the capability's alone, for an agent as for anybody.
+/// **Mutant** `output-marks-every-pin`.
+#[test]
+fn unmarked_output_never_asks() {
+    let _g = serial();
+    let (_gone, s) = marked_scene(OUTSIDER, LABEL_AGENT);
+    let mut led = GpioServer(caller(&s, gpio::badge(0, 51), CapPerms::WRITE));
+    assert_eq!((led.write(1), led.set_dir(gpio::DIR_OUTPUT)), (Out::ok(()), Out::ok(())));
+    assert_eq!(PwmServer(caller(&s, 2, CapPerms::WRITE)).set_duty_pct(100), Out::ok(()));
+    assert_eq!(I2cServer(caller(&s, i2c::badge(1, 0x51), CapPerms::WRITE)).write(Bytes::from_slice(&[1])), Out::ok(()));
+    assert_eq!(asked(), vec![]);
+}
+
+/// A range is judged on the marked line it moves the most, whichever lines go with it.
+/// **Mutant** `output-range-first-mark`.
+#[test]
+fn range_judged_by_farthest_line() {
+    let _g = serial();
+    let (_gone, s) = marked_scene(DRIVER, LABEL_USER);
+    let (_, lines) = azos_devif::parse_target("gpio.49-52").expect("a range");
+    let mut range = GpioServer(caller(&s, lines, CapPerms::WRITE));
+    // Bit 1 is the valve, bit 3 the brake, the others nobody marks.
+    for (level, badge, pct) in [(0b1000, VALVE, 0), (0b1010, VALVE, 100), (0b1101, VALVE, 0), (0b0000, BRAKE, 100)] {
+        let _ = range.write(level);
+        let seen: Vec<_> = asked().into_iter().map(|a| (a.0.badge, a.0.pct)).collect();
+        assert_eq!(seen, vec![(badge, pct)], "levels {level:#06b}");
+    }
+}
+
+/// A row that reads as a mark and is none is named at boot. A wheel's `safe_state` is not this file's.
+/// **Mutant** `output-bad-mark-unsaid`.
+#[test]
+fn unusable_mark_is_named() {
+    use crate::output_gate::bad_mark;
+    for (name, rest) in [("gpio.50", "low"), ("gpio.1.9", "high"), ("pwm.3", "low"), ("motor.0", "brake"), ("nvme", "stop")] {
+        assert_eq!(bad_mark(name, rest), None, "{name} {rest}");
+    }
+    for (name, rest) in [("i2c.1.0x50", "low"), ("spi.1.3", "low"), ("gpio.valve", "low"), ("pwm.3", "off"), ("gpio.50", "LOW")] {
+        assert!(bad_mark(name, rest).is_some(), "{name} {rest} was taken for a mark");
+    }
 }

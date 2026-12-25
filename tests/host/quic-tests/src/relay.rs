@@ -116,7 +116,7 @@ fn a_datagram_from_a_socket_that_is_not_rpcsrv_is_not_relayed() {
     b.stop().unwrap();
 }
 
-/// The address `rpcsrv` and the relay name each other by is this host's, toward the peer. The stack has no 127.0.0.0/8, so loopback is never assumed.
+/// The address `rpcsrv` and the relay name each other by is this host's, toward the peer; loopback is never assumed.
 #[test]
 fn own_ip_is_the_address_toward_the_peer() {
     assert_eq!(relay::own_ip(SocketAddr::new(LO, 9)).unwrap(), LO);

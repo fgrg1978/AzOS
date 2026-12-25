@@ -100,6 +100,7 @@ dependencies = [
  "azos_common",
  "azos_decision",
  "azos_limits",
+ "azos_percpu",
  "azos_sched_core",
  "sync_test_arch",
  "sync_test_ipc",

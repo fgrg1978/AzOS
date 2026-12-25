@@ -5,7 +5,7 @@
 
 use azos_rings::Push;
 use azos_usb::class::Match;
-use azos_usb::hw::Memory;
+use azos_usb::hw::{Memory, Quarantine};
 use azos_usb::usbcore::desc::REQ_GET_DESCRIPTOR;
 use azos_usb::usbcore::pipe::{Dir, Status, Transfer};
 use azos_usb::usbcore::OpenError;
@@ -172,4 +172,43 @@ fn a_dead_controller_keeps_the_memory_it_was_given() {
     rig.usb.controller().mem().free_region(buf);
     assert!(rig.hw.mapped(buf.bus()), "a controller nobody saw stop can still write this");
     assert_eq!(rig.hw.leaked(), 1);
+}
+
+#[test]
+fn unconfirmed_stop_fails_close() {
+    let (mut rig, _kb, claim) = with_keyboard();
+    let id = rig.usb.open_pipe(claim, 0x81).unwrap();
+    let mut end = rig.pipe_end(id);
+    let buf = rig.buffer(4096);
+    let t = Transfer { tag: 1, dir: Dir::In, setup: [0; 8], buf: buf.bus(), len: 8 };
+    assert!(matches!(end.sq.push(t), Push::Pushed));
+    rig.service();
+    rig.hw.stop_answering();
+    assert_eq!(rig.usb.close_pipe(claim, id), Err(OpenError::NotStopped));
+    assert_eq!(end.cq.pop(), None, "a transfer the controller still holds was reported over");
+    rig.usb.controller().mem().free_region(buf);
+    assert!(rig.hw.mapped(buf.bus()));
+    assert_eq!((rig.hw.leaked(), rig.hw.kept_pages()), (1, 1));
+    assert!(rig.hw.mem().alloc_region(4096, 4096, u64::MAX).is_none(), "a dead controller was given more memory");
+}
+
+/// A control pipe opens without a command, so nothing else would refuse it.
+#[test]
+fn dead_controller_opens_nothing() {
+    let (mut rig, _kb, claim) = with_keyboard();
+    rig.hw.stop_answering();
+    assert_eq!(rig.usb.open_pipe(claim, 0x81), Err(OpenError::Fault));
+    assert!(rig.usb.controller().is_dead());
+    assert_eq!(rig.usb.open_pipe(claim, 0), Err(OpenError::Fault));
+}
+
+#[test]
+fn quarantine_counts_kept_pages() {
+    let rig = Rig::new();
+    let buf = rig.buffer(3 * 4096);
+    let q = Quarantine::new();
+    assert!(!q.keep(&buf));
+    q.enter();
+    assert!(q.keep(&buf));
+    assert_eq!(q.kept(), (1, 3));
 }

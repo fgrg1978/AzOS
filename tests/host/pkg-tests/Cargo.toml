@@ -40,7 +40,6 @@ description = "Host-side tests for signed application packages (crates/core/pkg)
 # Signed topology parser features selected from the kernel build (mk/images.mk).
 cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
 profile-actuation = ["azos_topology/profile-actuation"]
-foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
 effect-leases = ["azos_topology/effect-leases"]
 effect-freshness = ["azos_topology/effect-freshness"]
 energy = ["azos_topology/energy"]
@@ -118,8 +117,6 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_drv_api = { path = "../../../crates/drivers/api" }
 azos_limits = { path = "../../../crates/core/limits" }
-# What the component manager's tree sizes a row's arguments by.
-azos_personality = { path = "../../../crates/core/personality" }
 azos_decision = { path = "../../../crates/core/decision", features = ["durable"] }
 azos_packages = { path = "../../../userspace/lib/packages", features = ["service"] }
 azos_idl = { path = "../../../crates/core/idl" }
@@ -140,7 +137,7 @@ ed25519-dalek = { version = "2", default-features = false }
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(kani)',
     'cfg(loom)',
-    'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
+    'cfg(feature, values("compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
 ] }
 
 [profile.release]

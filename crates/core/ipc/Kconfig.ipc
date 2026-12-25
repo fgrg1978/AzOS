@@ -189,7 +189,7 @@ config IPC_LABELS
     default y if !HWCLASS_EMBEDDED
     default n
     help
-      Innovation B4, crates/core/ipc/src/endpoint.rs (label). Every task has
+      Innovation B4, crates/core/ipc/src/endpoint/label.rs. Every task has
       a principal (the kind its SCHED.TOML class declares: system, service,
       user, agent) and a scope (the label of the data it works on); a message
       carries its sender's scope with the sender's principal ORed in, on the
@@ -393,7 +393,7 @@ config LAZY_START
       Refused at topology parse, whatever the option: a lazy row with a
       scheduling profile (a deadline or a reservation), one that serves an
       interface with a `#[once_only]` op, one that serves no endpoint (nothing could wake it), the component
-      manager itself, a row of Linux class and a row hosted by the kernel.
+      manager itself and a row hosted by the kernel.
       A row that starts on demand cannot promise a start time, an actuation
       cannot wait for a service to boot, and a caller must be able to give up.
 

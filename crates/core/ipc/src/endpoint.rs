@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `Cap<Endpoint>`: `WRITE` is the right to send to whoever serves it. A name is how two tasks share one.
 
-use azos_sync::once_obj::{ArrPtr, OnceObj};
+use azos_sync::once_obj::OnceObj;
 use azos_sync::SpinLock;
 
 use crate::cap::objref;
@@ -33,6 +33,12 @@ pub const PROXY_NAME_PREFIX: &[u8] = b"rpc-";
 pub struct Endpoint {
     /// Serving task, `UNCLAIMED` if named and unclaimed, `0` while the slot is free.
     pub owner_tid: u32,
+    /// The last server of a name nobody serves, whose calls may still be waiting for their end: a claim ends them first. `0` for none.
+    left: u32,
+    /// Servers this slot has had, over every endpoint it held: up one at a create and at a claim, so it is `left`'s while nobody
+    /// serves. It tells a late drain that another server came and left. It wraps: a drain held off its CPU over exactly 2^32 of them
+    /// would end the last one's calls.
+    turn: u32,
     /// Topology name. Empty (`name_len` 0) when anonymous.
     pub name: [u8; ENDPOINT_NAME_MAX],
     /// Bytes of `name` in use.
@@ -99,6 +105,8 @@ impl Endpoint {
     const fn empty() -> Self {
         Self {
             owner_tid: 0,
+            left: 0,
+            turn: 0,
             name: [0u8; ENDPOINT_NAME_MAX],
             name_len: 0,
             generation: 0,
@@ -124,6 +132,11 @@ impl Endpoint {
         if key != 0 { self.kmem_key == key } else { self.owner_tid == tid }
     }
 
+    /// The task whose table the capabilities the queued calls moved are in.
+    fn called(&self) -> u32 {
+        if self.owner_tid == UNCLAIMED && self.left != 0 { self.left } else { self.owner_tid }
+    }
+
     fn name_bytes(&self) -> &[u8] {
         &self.name[..self.name_len as usize]
     }
@@ -133,7 +146,8 @@ const EMPTY_ENDPOINT: Endpoint = Endpoint::empty();
 
 /// Endpoints and their per-slot generation sources, one lock. Derefs to the array. Only `create_core` reads `next_gen`.
 struct EndpointTable {
-    eps: ArrPtr<EndpointArray>,
+    /// `None` until the first lock takes it from [`EP_ARRAY`].
+    eps: Option<&'static mut EndpointArray>,
     /// Next generation `create` stamps. Starts at 1. `0` marks a slot mid-sweep and is cleared only by that slot's wrap sweep.
     next_gen: [u32; MAX_ENDPOINTS],
     /// Bumped when the slot wraps. With the generation it names one incarnation, which a rollback needs after a wrap.
@@ -143,40 +157,49 @@ struct EndpointTable {
 impl core::ops::Deref for EndpointTable {
     type Target = EndpointArray;
     fn deref(&self) -> &Self::Target {
-        &self.eps
+        self.eps.as_deref().expect(NOT_PROVISIONED)
     }
 }
 
 impl core::ops::DerefMut for EndpointTable {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.eps
+        self.eps.as_deref_mut().expect(NOT_PROVISIONED)
     }
 }
 
 type EndpointArray = [Endpoint; MAX_ENDPOINTS];
 
-/// Built once outside the lock. Pages are never returned, so a stale pointer still names an endpoint. [`provision`] makes it at boot.
-static EP_ARRAY: OnceObj<EndpointArray> = OnceObj::new();
+const NOT_PROVISIONED: &str = "endpoint table: not provisioned";
+
+/// Built once outside the lock, then owned by the table under it. [`provision`] makes it at boot.
+static EP_ARRAY: OnceObj<&'static mut EndpointArray> = OnceObj::new();
 
 #[cfg(target_os = "none")]
 static EP_CACHE: azos_mm::cache::Cache<EndpointArray> = azos_mm::cache::Cache::retained();
 
 #[cfg(target_os = "none")]
-fn ep_source() -> *mut EndpointArray { EP_CACHE.alloc() }
+fn ep_storage() -> *mut EndpointArray { EP_CACHE.alloc() }
 
 #[cfg(not(target_os = "none"))]
-fn ep_source() -> *mut EndpointArray {
+fn ep_storage() -> *mut EndpointArray {
     struct Host(core::cell::UnsafeCell<core::mem::MaybeUninit<EndpointArray>>);
-    // SAFETY: handed out once, by `OnceObj`.
+    // SAFETY: handed out once, by `ep_source`.
     unsafe impl Sync for Host {}
     static HOST: Host = Host(core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()));
     HOST.0.get().cast()
 }
 
-fn ep_init(a: *mut EndpointArray) {
-    for i in 0..MAX_ENDPOINTS {
-        // SAFETY: `a` is a whole, unused array; one element at a time keeps the stack small.
-        unsafe { core::ptr::addr_of_mut!((*a)[i]).write(EMPTY_ENDPOINT) };
+fn ep_source() -> Option<&'static mut EndpointArray> {
+    let a = ep_storage();
+    if a.is_null() {
+        return None;
+    }
+    // SAFETY: a whole array that nothing else reaches and that is never given back; `OnceObj` asks for it once. Every element is written before the borrow, one at a time to keep the stack small.
+    unsafe {
+        for i in 0..MAX_ENDPOINTS {
+            a.cast::<Endpoint>().add(i).write(EMPTY_ENDPOINT);
+        }
+        Some(&mut *a)
     }
 }
 
@@ -185,31 +208,25 @@ struct EndpointCell(SpinLock<EndpointTable>);
 impl EndpointCell {
     #[inline]
     #[track_caller]
-    fn attach<G: core::ops::DerefMut<Target = EndpointTable>>(&self, mut g: G, p: *mut EndpointArray) -> G {
-        if g.eps.is_null() {
-            assert!(!p.is_null(), "endpoint table: not provisioned");
-            g.eps.set(p);
+    fn lock_irqsave(&self) -> azos_sync::IrqSaveGuard<'_, EndpointTable> {
+        EP_ARRAY.make(ep_source);
+        let mut g = self.0.lock_irqsave();
+        if g.eps.is_none() {
+            g.eps = EP_ARRAY.take();
         }
         g
-    }
-
-    #[inline]
-    #[track_caller]
-    fn lock_irqsave(&self) -> azos_sync::IrqSaveGuard<'_, EndpointTable> {
-        let p = EP_ARRAY.get_with(ep_source, ep_init);
-        self.attach(self.0.lock_irqsave(), p)
     }
 }
 
 static ENDPOINTS: EndpointCell = EndpointCell(SpinLock::new(EndpointTable {
-    eps: ArrPtr::null(),
+    eps: None,
     next_gen: [1u32; MAX_ENDPOINTS],
     epoch: [0u32; MAX_ENDPOINTS],
 }));
 
 /// Make the array now. `false` when the memory is not there. With `MM_PRELOAD_CACHES` the cache is then sealed.
 pub fn provision() -> bool {
-    if EP_ARRAY.get_with(ep_source, ep_init).is_null() { return false; }
+    if !EP_ARRAY.make(ep_source) { return false; }
     #[cfg(target_os = "none")]
     if azos_mm::cache::PRELOAD { return EP_CACHE.preload(1); }
     true
@@ -491,7 +508,7 @@ fn unpublish(eps: &mut [Endpoint; MAX_ENDPOINTS], i: usize) {
         view_note(eps[i].name_bytes(), None, UNCLAIMED);
     }
     eps[i].release_kmem();
-    eps[i] = Endpoint::empty();
+    eps[i] = Endpoint { turn: eps[i].turn, ..Endpoint::empty() };
     LOOKUP[i].store(0, Ordering::Release);
     SENDERS[i].store(0, Ordering::Release);
     PROXY[i].store(false, Ordering::Relaxed);
@@ -518,18 +535,18 @@ mod glue {
         }
     }
     pub const QUEUE_BYTES: usize = crate::ep_queue::QUEUE_BYTES;
-    pub fn open(i: usize, gen: u32, owner: u32) {
-        crate::ep_queue::open(i, gen, owner)
+    pub fn open(i: usize, gen: u32, owner: u32, turn: u32) {
+        crate::ep_queue::open(i, gen, owner, turn)
     }
-    pub fn set_owner(i: usize, gen: u32, owner: u32) {
-        crate::ep_queue::set_owner(i, gen, owner)
+    pub fn set_owner(i: usize, gen: u32, owner: u32, turn: u32) {
+        crate::ep_queue::set_owner(i, gen, owner, turn)
     }
     pub fn close(i: usize) {
         crate::ep_queue::close(i)
     }
     /// Complete slot `i`'s calls with `code`. `ENDPOINTS` is not held.
-    pub fn drain(i: usize, code: i32, server: u32) {
-        crate::fastcall::drain_endpoint(i, code, server)
+    pub fn drain(i: usize, turn: u32, code: i32, server: u32) {
+        crate::fastcall::drain_endpoint(i, turn, code, server)
     }
     use super::HandoverError;
     fn map(e: crate::ep_queue::HandoverError) -> HandoverError {
@@ -664,18 +681,22 @@ mod glue {
         }
     }
     pub const QUEUE_BYTES: usize = 0;
-    pub fn open(_i: usize, _gen: u32, _owner: u32) {}
-    pub fn set_owner(_i: usize, _gen: u32, _owner: u32) {}
+    pub fn open(_i: usize, _gen: u32, _owner: u32, _turn: u32) {}
+    pub fn set_owner(_i: usize, _gen: u32, _owner: u32, _turn: u32) {}
     pub fn close(_i: usize) {}
     /// Completions the host would have made: `(slot, code, server)`.
     #[cfg(test)]
     static DRAINS: std::sync::Mutex<Vec<(usize, i32, u32)>> = std::sync::Mutex::new(Vec::new());
+    /// The slot's published server at the last drain.
     #[cfg(test)]
-    pub fn drain(i: usize, code: i32, server: u32) {
+    pub static DRAINED_OWNER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    #[cfg(test)]
+    pub fn drain(i: usize, _turn: u32, code: i32, server: u32) {
+        DRAINED_OWNER.store(super::LOOKUP[i].load(core::sync::atomic::Ordering::Acquire) as u32, core::sync::atomic::Ordering::SeqCst);
         DRAINS.lock().unwrap_or_else(|e| e.into_inner()).push((i, code, server));
     }
     #[cfg(not(test))]
-    pub fn drain(_i: usize, _code: i32, _server: u32) {}
+    pub fn drain(_i: usize, _turn: u32, _code: i32, _server: u32) {}
     #[cfg(test)]
     pub fn drained() -> Vec<(usize, i32, u32)> {
         core::mem::take(&mut *DRAINS.lock().unwrap_or_else(|e| e.into_inner()))
@@ -900,6 +921,7 @@ fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner:
         e.kmem_key = kmem.take();
         e.owner_tid = owner_tid;
         e.generation = gen;
+        e.turn = eps[slot].turn.wrapping_add(1);
         e.active = true;
         if let Some(n) = name {
             e.name[..n.len()].copy_from_slice(n);
@@ -909,7 +931,7 @@ fn create_or_find(owner_tid: u32, name: Option<&[u8]>, quota: bool, reuse_owner:
         PROXY[slot].store(name.is_some_and(|n| n.starts_with(PROXY_NAME_PREFIX)), Ordering::Relaxed);
         SENDERS[slot].store(u64::from(gen) << 32, Ordering::Release);
         publish(&eps, slot);
-        glue::open(slot, gen, owner_tid);
+        glue::open(slot, gen, owner_tid, eps[slot].turn);
         return Some((LAYOUT.pack(slot as u32, gen), eps.epoch[slot], true));
     }
 }
@@ -1288,6 +1310,15 @@ fn live_in_epoch(eps: &EndpointTable, r: u32, epoch: u32) -> Result<usize, Endpo
     Ok(i)
 }
 
+/// What a server grant changed on an endpoint it found: all a refused grant puts back.
+enum Took {
+    Nothing,
+    /// Nobody served it.
+    Claim,
+    /// A swap was open and had no successor yet.
+    Swap,
+}
+
 /// [`named_cap_core`] with `window` run after the endpoint is found or made and claimed, before the grant.
 fn named_cap_in(
     tid: u32,
@@ -1323,30 +1354,44 @@ fn named_cap_in(
     };
 
     // A server grant on an endpoint this call did not create claims it.
-    let mut claimed = None;
+    let mut took = Took::Nothing;
     if serves && !created {
         // The first server pays. Charged before the table lock, given back unless used.
         let mut kmem = KmemPrecharge::new(crate::cap_store::domain_key_of(tid), 1)?;
         let mut eps = ENDPOINTS.lock_irqsave();
-        let i = live_in_epoch(&eps, r, epoch).ok()?;
-        if eps[i].owner_tid != UNCLAIMED && eps[i].owner_tid != tid {
-            // Someone else serves it, unless a swap is open and this is the successor. The successor holds the cap and claims nothing. The rebind makes it the server.
-            if eps[i].successor != SWAP_OPEN && eps[i].successor != tid {
-                return None;
+        let mut i = live_in_epoch(&eps, r, epoch).ok()?;
+        // Before the claim: the last server's own drain, if it still runs, leaves alone every call it finds after it.
+        while eps[i].left != 0 {
+            let (left, turn) = (eps[i].left, eps[i].turn);
+            drop(eps);
+            glue::drain(i, turn, PEER_DIED, left);
+            eps = ENDPOINTS.lock_irqsave();
+            i = live_in_epoch(&eps, r, epoch).ok()?;
+            if eps[i].turn == turn {
+                eps[i].left = 0;
             }
-            eps[i].successor = tid;
-        } else {
+        }
+        if eps[i].owner_tid == UNCLAIMED {
             if eps[i].kmem_key == 0 {
                 eps[i].kmem_key = kmem.take();
             }
             eps[i].owner_tid = tid;
+            eps[i].turn = eps[i].turn.wrapping_add(1);
             publish(&eps, i);
-            glue::set_owner(i, eps[i].generation, tid);
-            claimed = Some(i);
+            glue::set_owner(i, eps[i].generation, tid, eps[i].turn);
+            took = Took::Claim;
+        } else if eps[i].owner_tid != tid {
+            // Someone else serves it, unless a swap is open and this is the successor. The successor holds the cap and claims nothing. The rebind makes it the server.
+            if eps[i].successor == SWAP_OPEN {
+                eps[i].successor = tid;
+                took = Took::Swap;
+            } else if eps[i].successor != tid {
+                return None;
+            }
         }
     }
-    if let (Some(i), Some(wake)) = (claimed, CLAIM_HOOK.get()) {
-        wake(i);
+    if let (Took::Claim, Some(wake)) = (&took, CLAIM_HOOK.get()) {
+        wake(LAYOUT.idx(r) as usize);
     }
 
     window();
@@ -1363,22 +1408,23 @@ fn named_cap_in(
         None => {
             if created {
                 let _ = destroy_in_epoch(r, Some(epoch));
-            } else if serves {
-                // The grant failed, so this task serves nothing. Leaving its TID would lock the name.
+            } else if !matches!(took, Took::Nothing) {
+                // Leaving this TID as server or successor would lock the name. One it served already it still serves.
                 let mut eps = ENDPOINTS.lock_irqsave();
                 let found = if cfg!(feature = "serves-rollback-epochless-canary") {
                     live_index(&eps, r)
                 } else {
                     live_in_epoch(&eps, r, epoch)
                 };
-                if let Ok(i) = found {
-                    if eps[i].owner_tid == tid {
-                        eps[i].owner_tid = UNCLAIMED;
-                        eps[i].grouped = false;
-                        eps[i].release_kmem();
-                        publish(&eps, i);
-                        glue::set_owner(i, eps[i].generation, UNCLAIMED);
+                match (found, took) {
+                    (Ok(i), Took::Claim) if eps[i].owner_tid == tid => {
+                        // A call made since the claim waits for a server that never came: it ends as at that server's death.
+                        let o = orphan_locked(&mut eps, i);
+                        drop(eps);
+                        orphan_finish(o, tid);
                     }
+                    (Ok(i), Took::Swap) if eps[i].successor == tid && !eps[i].handover => eps[i].successor = SWAP_OPEN,
+                    _ => {}
                 }
             }
             None
@@ -1708,39 +1754,39 @@ pub fn destroy_ref(r: u32) -> Result<(), EndpointCapError> {
 
 /// [`destroy_ref`], and with `Some(epoch)` only the incarnation drawn under that wrap epoch: a rollback must not take an endpoint that reused the same generation after a wrap.
 fn destroy_in_epoch(r: u32, epoch: Option<u32>) -> Result<(), EndpointCapError> {
-    let (i, owner, link) = {
+    let (i, turn, called, link) = {
         let mut eps = ENDPOINTS.lock_irqsave();
         let i = live_index(&eps, r)?;
         if epoch.is_some_and(|e| e != eps.epoch[i]) && !cfg!(feature = "create-rollback-epochless-canary") {
             return Err(EndpointCapError::Cap(CapError::Stale));
         }
-        let (owner, link) = (eps[i].owner_tid, eps[i].link);
+        let (turn, called, link) = (eps[i].turn, eps[i].called(), eps[i].link);
         unpublish(&mut eps, i);
-        (i, owner, link)
+        (i, turn, called, link)
     };
-    retire_after_drain(i, REVOKED, owner);
+    retire_after_drain(i, turn, REVOKED, called);
     post_gone(link, r, CODE_REVOKED);
     Ok(())
 }
 
 /// With `ENDPOINTS` released: complete slot `i`'s calls with `code`, then return the slot after a grace period.
-fn retire_after_drain(i: usize, code: i32, server: u32) {
-    glue::drain(i, code, server);
+fn retire_after_drain(i: usize, turn: u32, code: i32, server: u32) {
+    glue::drain(i, turn, code, server);
     glue::retire(i);
 }
 
-/// Destroy `r` only when `tid` owns it. A capability is the right to send, not to take the service down.
+/// Destroy `r` only when `tid` owns it ([`UNCLAIMED`]: only while nobody serves it). A capability is the right to send, not to take the service down.
 pub fn destroy_ref_as(r: u32, tid: u32) -> Result<(), EndpointCapError> {
     let mut eps = ENDPOINTS.lock_irqsave();
     let i = live_index(&eps, r)?;
     if eps[i].owner_tid != tid {
         return Err(EndpointCapError::NotOwner);
     }
-    let link = eps[i].link;
+    let (turn, called, link) = (eps[i].turn, eps[i].called(), eps[i].link);
     unpublish(&mut eps, i);
     drop(eps);
     // The owner destroyed it. Callers' calls end `REVOKED`.
-    retire_after_drain(i, REVOKED, tid);
+    retire_after_drain(i, turn, REVOKED, called);
     post_gone(link, r, CODE_REVOKED);
     Ok(())
 }
@@ -1767,7 +1813,7 @@ pub fn endpoint_release_all(tid: u32) {
                         promoted = Some(p);
                         break;
                     }
-                    hit = Some((i, LAYOUT.pack(i as u32, eps[i].generation), eps[i].link));
+                    hit = Some((i, eps[i].turn, LAYOUT.pack(i as u32, eps[i].generation), eps[i].link));
                     unpublish(&mut eps, i);
                 }
             }
@@ -1776,8 +1822,8 @@ pub fn endpoint_release_all(tid: u32) {
             promote_finish(p, tid);
         }
         // The server died. Callers end `PEER_DIED`. A bound port hears the endpoint is gone.
-        if let Some((i, r, link)) = hit {
-            retire_after_drain(i, PEER_DIED, tid);
+        if let Some((i, turn, r, link)) = hit {
+            retire_after_drain(i, turn, PEER_DIED, tid);
             post_gone(link, r, CODE_PEER_DIED);
         }
     }
@@ -1877,6 +1923,7 @@ fn promote_finish(p: Promotion, old: u32) {
 /// What [`orphan_locked`] decided, finished once `ENDPOINTS` is released.
 struct Orphaned {
     slot: usize,
+    turn: u32,
     /// Anonymous, and gone. A named one is kept, unclaimed.
     freed: bool,
     r: u32,
@@ -1886,11 +1933,12 @@ struct Orphaned {
 /// Under `ENDPOINTS`: slot `i` stops being served. Named stays unclaimed. Anonymous is unpublished.
 fn orphan_locked(eps: &mut [Endpoint; MAX_ENDPOINTS], i: usize) -> Orphaned {
     // The dead server's notice binding goes with it. The successor binds its own.
-    let (r, link) = (LAYOUT.pack(i as u32, eps[i].generation), eps[i].link);
+    let (turn, r, link) = (eps[i].turn, LAYOUT.pack(i as u32, eps[i].generation), eps[i].link);
     let freed = eps[i].name_len == 0;
     if freed {
         unpublish(eps, i);
     } else {
+        eps[i].left = eps[i].owner_tid;
         eps[i].owner_tid = UNCLAIMED;
         eps[i].grouped = false;
         eps[i].release_kmem();
@@ -1899,17 +1947,22 @@ fn orphan_locked(eps: &mut [Endpoint; MAX_ENDPOINTS], i: usize) -> Orphaned {
         eps[i].successor = 0;
         eps[i].handover = false;
         publish(eps, i);
-        glue::set_owner(i, eps[i].generation, UNCLAIMED);
+        glue::set_owner(i, eps[i].generation, UNCLAIMED, turn);
     }
-    Orphaned { slot: i, freed, r, link }
+    Orphaned { slot: i, turn, freed, r, link }
 }
 
 /// `ENDPOINTS` released. Queued and in-service calls end `PEER_DIED`, so a successor starts empty. A freed slot waits out its grace period.
 fn orphan_finish(o: Orphaned, server: u32) {
     if o.freed {
-        retire_after_drain(o.slot, PEER_DIED, server);
+        retire_after_drain(o.slot, o.turn, PEER_DIED, server);
     } else {
-        glue::drain(o.slot, PEER_DIED, server);
+        glue::drain(o.slot, o.turn, PEER_DIED, server);
+        let mut eps = ENDPOINTS.lock_irqsave();
+        // A server that came since has cleared it, and may have left in its turn.
+        if eps[o.slot].turn == o.turn {
+            eps[o.slot].left = 0;
+        }
     }
     post_gone(o.link, o.r, CODE_PEER_DIED);
 }
@@ -2008,7 +2061,9 @@ pub fn endpoint_handover_begin_all(old: u32, new: u32) -> Result<usize, Handover
     if let Some(e) = fail {
         for &i in &done[..n] {
             let _ = glue::abort_handover(i, eps[i].generation, slot_of(old));
-            eps[i].successor = if eps[i].name_len > 0 { SWAP_OPEN } else { 0 };
+            if eps[i].name_len == 0 {
+                eps[i].successor = 0;
+            }
             eps[i].handover = false;
         }
         drop(eps);
@@ -2225,302 +2280,8 @@ pub fn __endpoint_set_next_gen_for_tests(i: usize, next_gen: u32) {
 
 /// Who a message's data passed through. Principal, scope and envelope are plain atomics, no lock on the send path.
 /// `SYS_IPC_FAST_*` has no label word, so [`label::accepted`] and [`label::answering`] read it from the tasks. Only a one-shot declassify warrant lowers a label.
-pub mod label {
-    use azos_abi::ipc_msg::{principal_bit, send_label, LABEL_KNOWN};
-    use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
-
-    /// `IPC_LABELS`. Off, every function below answers "no label" and the tables have no slots.
-    pub const ENABLED: bool = azos_limits::IPC_LABELS;
-    const SLOTS: usize = if ENABLED { azos_sched::task::MAX_TASKS } else { 0 };
-    /// Kinds the ABI knows (`LABEL_KNOWN`).
-    const KINDS: usize = 4;
-    /// `Envelope::Contained`.
-    pub const LEVEL_MAX: u8 = 3;
-
-    static PRINCIPAL: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-    static SCOPE: [AtomicU32; SLOTS] = [const { AtomicU32::new(0) }; SLOTS];
-    /// In a scope word: an IPC request or a call guard set this scope, and no socket request replaces it. Never part of a label.
-    const SERVING: u32 = 1 << 31;
-    /// A scope word's upper half: labels read off sockets by a task that does not keep its requests [`apart`]. No accept, reply or read takes them out.
-    const KEPT_SHIFT: u32 = 16;
-    const KEPT: u32 = LABEL_KNOWN << KEPT_SHIFT;
-    /// In a scope word: a call guard set it, and no accept or reply has replaced it since.
-    const GUARD: u32 = 1 << 30;
-    /// In the scope word of the task [`set_apart`] named: its row keeps its requests apart. In the word, so the fast
-    /// path reads it from the line it writes.
-    const APART: u32 = 1 << 29;
-    /// What no accept, reply or request takes out of a word.
-    const STICKY: u32 = KEPT | APART;
-    const _: () = assert!(LABEL_KNOWN < 1 << KEPT_SHIFT && STICKY & (SERVING | GUARD) == 0 && KEPT & APART == 0);
-    static ENVELOPE: [AtomicU8; KINDS] = [const { AtomicU8::new(0) }; KINDS];
-
-    fn slot(tid: u32) -> Option<usize> {
-        if !ENABLED {
-            return None;
-        }
-        azos_sched::idx_for_tid(tid)
-    }
-
-    /// Set `tid`'s principal to `kind`. `false` when the task is gone or the ABI does not know `kind`.
-    pub fn set_principal(tid: u32, kind: u8) -> bool {
-        match (slot(tid), principal_bit(kind)) {
-            (Some(i), b) if b != 0 => {
-                PRINCIPAL[i].store(b, Ordering::Release);
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// The thread in slot `from` execs, and its process's leader in `to` runs the image: it sheds neither who the thread
-    /// was besides the process nor what it had read. The leader's own scope was the old image's. The new image declared no
-    /// [`apart`], so its socket reads add to its scope.
-    #[cfg(any(test, feature = "personality-linux"))]
-    pub fn carry(from: usize, to: usize) {
-        if cfg!(feature = "exec-principal-lost-canary") {
-            return;
-        }
-        if let (Some(a), Some(b)) = (PRINCIPAL.get(from), PRINCIPAL.get(to)) {
-            b.fetch_or(a.load(Ordering::Acquire), Ordering::AcqRel);
-        }
-        if let (Some(a), Some(b)) = (SCOPE.get(from), SCOPE.get(to)) {
-            b.store(a.load(Ordering::Acquire) & !APART, Ordering::Release);
-        }
-    }
-
-    /// `tid`'s principal bits, or'd with its process leader's. A thread of an agent is an agent.
-    pub fn principal_of(tid: u32) -> u32 {
-        if !ENABLED {
-            return 0;
-        }
-        let own = slot(tid).map_or(0, |i| PRINCIPAL[i].load(Ordering::Acquire));
-        let lead = azos_sched::group::proc_tid(tid);
-        if lead == tid {
-            return own;
-        }
-        own | slot(lead).map_or(0, |i| PRINCIPAL[i].load(Ordering::Acquire))
-    }
-
-    /// The labels of a scope word, kept or not.
-    fn labels_in(word: u32) -> u32 {
-        (word | (word >> KEPT_SHIFT)) & LABEL_KNOWN
-    }
-
-    /// Label of a message `tid` sends: `label`, its principal, and its scope.
-    pub fn outgoing(tid: u32, label: u32) -> u32 {
-        if !ENABLED {
-            return 0;
-        }
-        send_label(label | slot(tid).map_or(0, |i| labels_in(SCOPE[i].load(Ordering::Acquire))), principal_of(tid))
-    }
-
-    /// The badge and outgoing label of a call resolved through this handle.
-    pub fn call_metadata(tid: u32, h: azos_abi::cap::CapHandle, label: u32) -> Option<(u32, u32)> {
-        crate::cap_store::with_table(tid, |t| {
-            let badge = t.ext_of(h)?.badge;
-            Some((badge, declassified(t, h, label)))
-        })?
-    }
-
-    /// `label` sent through `h` of `t`, less what a declassify warrant on `h` lowers (spending it).
-    #[inline]
-    pub fn declassified(t: &crate::cap::CapTable, h: azos_abi::cap::CapHandle, label: u32) -> u32 {
-        if label == 0 { 0 } else { t.take_declassify(h, label).map_or(label, |lowered| label & !lowered) }
-    }
-
-    /// `tid` accepted `label`. Its scope is that, and what it keeps of its sockets, until it replies ([`leave`]).
-    pub fn enter(tid: u32, label: u32) {
-        if let Some(i) = slot(tid) {
-            enter_slot(i, label);
-        }
-    }
-
-    /// `tid` replied: out of the request. Its scope is what it keeps of its sockets.
-    pub fn leave(tid: u32) {
-        if let Some(i) = slot(tid) {
-            leave_slot(i);
-        }
-    }
-
-    /// `tid` read an answer labelled `label`: data like a socket [`read`], held as one.
-    pub fn absorb(tid: u32, label: u32) {
-        read(tid, label);
-    }
-
-    /// `tid`'s row says it keeps its socket requests apart (`requests_apart`): one request's data never reaches the next.
-    pub fn set_apart(tid: u32, on: bool) {
-        if let Some(i) = slot(tid) {
-            if on {
-                SCOPE[i].fetch_or(APART, Ordering::AcqRel);
-            } else {
-                SCOPE[i].fetch_and(!APART, Ordering::AcqRel);
-            }
-        }
-    }
-
-    /// `tid`'s process keeps its requests apart: the row is the process's, and each thread has a scope of its own.
-    pub fn apart(tid: u32) -> bool {
-        slot(azos_sched::group::proc_tid(tid)).is_some_and(|i| SCOPE[i].load(Ordering::Acquire) & APART != 0)
-    }
-
-    /// `tid` took a request of its own off a socket (an unconnected datagram, a new connection). Its label adds to the
-    /// scope. Only a task that keeps its requests [`apart`] starts again from that label, and only outside an IPC
-    /// request or a call guard, whose scope a socket request never lowers.
-    pub fn request(tid: u32, label: u32) {
-        let Some(i) = slot(tid) else { return };
-        if !apart(tid) {
-            return read(tid, label);
-        }
-        let label = label & LABEL_KNOWN;
-        let _ = SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
-            Some(if s & SERVING != 0 { s | label } else { (s & STICKY) | label })
-        });
-    }
-
-    /// `tid` read bytes labelled `label` off a socket. They add to its scope, and stay in it past the next accept or
-    /// reply unless `tid` keeps its requests [`apart`].
-    pub fn read(tid: u32, label: u32) {
-        let Some(i) = slot(tid) else { return };
-        let label = label & LABEL_KNOWN;
-        if label != 0 {
-            SCOPE[i].fetch_or(if apart(tid) { label } else { label << KEPT_SHIFT }, Ordering::AcqRel);
-        }
-    }
-
-    /// Register-only accept. No label word, so the label is the caller's. The caller stays parked, so its scope cannot move.
-    pub fn accepted(server: u32, caller: u32) {
-        if ENABLED {
-            enter(server, outgoing(caller, 0));
-        }
-    }
-
-    /// Before the reply is published. By collect time the server may already be in the next request, and a fast-path caller never collects.
-    pub fn answering(server: u32, caller: u32) {
-        if ENABLED {
-            absorb(caller, outgoing(server, 0));
-        }
-    }
-
-    /// [`enter`] by slot. The fast path already holds the slot, under the endpoint lock.
-    #[inline(always)]
-    pub fn enter_slot(idx: usize, label: u32) {
-        if let Some(s) = SCOPE.get(idx) {
-            // One step: a ring's pass on another hart may add to the word, or read it.
-            let _ = s.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| Some((w & STICKY) | label | SERVING));
-        }
-    }
-
-    /// [`leave`] by slot, as [`enter_slot`].
-    #[inline(always)]
-    pub fn leave_slot(idx: usize) {
-        if let Some(s) = SCOPE.get(idx) {
-            s.fetch_and(STICKY, Ordering::AcqRel);
-        }
-    }
-
-    /// [`absorb`] by slot, as [`enter_slot`]. The opt-in is read from the slot's own word: a thread other than the one
-    /// the row named keeps the answer, the safe side of [`apart`].
-    #[inline(always)]
-    pub fn absorb_slot(idx: usize, label: u32) {
-        let label = label & LABEL_KNOWN;
-        if let (Some(s), true) = (SCOPE.get(idx), label != 0) {
-            let _ = s.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| {
-                Some(w | if w & APART != 0 { label } else { label << KEPT_SHIFT })
-            });
-        }
-    }
-
-    /// Holds `tid`'s scope at `label` for one call. The drop gives back the scope it held, plus what was read meanwhile;
-    /// after an accept or a reply inside the call, only what `tid` keeps of its sockets comes back.
-    pub struct Scope {
-        slot: Option<usize>,
-        prev: u32,
-        set: u32,
-    }
-
-    pub fn scope(tid: u32, label: u32) -> Scope {
-        let slot = slot(tid);
-        let set = (label & LABEL_KNOWN) | SERVING | GUARD;
-        let swap = |w: u32| Some(set | (w & APART));
-        let prev = slot.map_or(0, |i| SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Acquire, swap).unwrap_or_else(|w| w));
-        Scope { slot, prev, set: set | (prev & APART) }
-    }
-
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            if let Some(i) = self.slot {
-                let (prev, set) = (self.prev, self.set);
-                let _ = SCOPE[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |w| {
-                    Some(if w & GUARD != 0 { prev | (w & !set) } else { w | (prev & KEPT) })
-                });
-            }
-        }
-    }
-
-    /// Scope plus own principal.
-    pub fn effective(tid: u32) -> u32 {
-        outgoing(tid, 0)
-    }
-
-    /// Meet `kind`'s envelope with `level`. Several classes keep the most restrictive. Clamped to [`LEVEL_MAX`].
-    pub fn set_envelope(kind: u8, level: u8) {
-        if !ENABLED {
-            return;
-        }
-        if let Some(e) = ENVELOPE.get(kind as usize) {
-            e.fetch_max(level.min(LEVEL_MAX), Ordering::AcqRel);
-        }
-    }
-
-    /// Most restrictive envelope of the kinds in `label`. 0 (`Full`) when empty.
-    pub fn envelope_of(label: u32) -> u8 {
-        let mut meet = 0u8;
-        for (k, e) in ENVELOPE.iter().enumerate() {
-            if label >> k & 1 != 0 {
-                meet = meet.max(e.load(Ordering::Acquire));
-            }
-        }
-        meet
-    }
-
-    /// Label of the data `tid` works on, and the meet of the envelopes over it.
-    pub fn provenance_of(tid: u32) -> (u32, u8) {
-        if !ENABLED {
-            return (0, 0);
-        }
-        let label = effective(tid);
-        (label, envelope_of(label))
-    }
-
-    /// `tid` is gone or restarting.
-    pub(super) fn forget(tid: u32) {
-        if let Some(i) = slot(tid) {
-            PRINCIPAL[i].store(0, Ordering::Release);
-            SCOPE[i].store(0, Ordering::Release);
-        }
-    }
-
-    /// A fork child keeps the parent's principal, how it serves requests and every label the parent holds: the bytes are
-    /// in its copy of the memory, so no reply of the child's takes them out. It starts out of any request.
-    #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign"))]
-    pub(super) fn inherit(parent: u32, child: u32) {
-        let (Some(p), Some(c)) = (slot(parent), slot(child)) else { return };
-        PRINCIPAL[c].store(PRINCIPAL[p].load(Ordering::Acquire), Ordering::Release);
-        let opt = if apart(parent) { APART } else { 0 };
-        SCOPE[c].store(opt | labels_in(SCOPE[p].load(Ordering::Acquire)) << KEPT_SHIFT, Ordering::Release);
-    }
-
-    #[doc(hidden)]
-    pub fn __reset_for_tests() {
-        for i in 0..SLOTS {
-            PRINCIPAL[i].store(0, Ordering::Relaxed);
-            SCOPE[i].store(0, Ordering::Relaxed);
-        }
-        for e in ENVELOPE.iter() {
-            e.store(0, Ordering::Relaxed);
-        }
-    }
-}
+#[path = "endpoint/label.rs"]
+pub mod label;
 
 #[cfg(test)]
 #[path = "endpoint/tests.rs"]

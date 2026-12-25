@@ -867,12 +867,12 @@ impl RunHost for KHost {
     fn post(&mut self, t: &Trap) -> Result<(), PostError> {
         let link = self.link;
         with(|m| {
-            let posted = memobj_with_span_ref(link.page, PAGE_BYTES, |base| {
-                // SAFETY: `base` is the direct-map address of the trap page,
+            let posted = memobj_with_span_ref(link.page, PAGE_BYTES, |map| {
+                // SAFETY: `map` is the direct map of the trap page,
                 // which the kernel pins and the region table keeps locked for
                 // the length of this closure; the page is `PAGE_BYTES` long,
                 // 4-aligned, and its other end follows `azos_hv::trapwire`.
-                let mut page = unsafe { RawPage::new(base as *mut u8) };
+                let mut page = unsafe { RawPage::new(map.base() as *mut u8) };
                 page.post_trap(t)
             });
             match posted {
@@ -899,9 +899,9 @@ impl RunHost for KHost {
         let link = self.link;
         let got = with(|m| {
             let table = &mut m.table;
-            let _ = memobj_with_span_ref(link.page, PAGE_BYTES, |base| {
+            let _ = memobj_with_span_ref(link.page, PAGE_BYTES, |map| {
                 // SAFETY: as in `post`.
-                let mut page = unsafe { RawPage::new(base as *mut u8) };
+                let mut page = unsafe { RawPage::new(map.base() as *mut u8) };
                 table.collect(self.vm, &mut page);
             });
             table.answer(self.vm, self.k)

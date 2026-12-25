@@ -5,12 +5,10 @@
 
 extern crate alloc;
 
-#[path = "../../../../userspace/services/sshd/src/wire.rs"]
-pub mod wire;
-#[path = "../../../../userspace/services/sshd/src/packet.rs"]
+/// The test client's own wire types and packets: nothing of the server's.
 pub mod packet;
-#[path = "../../../../userspace/services/sshd/src/kex.rs"]
-pub mod kex;
+pub mod wire;
+
 #[path = "../../../../userspace/services/sshd/src/auth.rs"]
 pub mod auth;
 #[path = "../../../../userspace/services/sshd/src/policy.rs"]
@@ -32,6 +30,8 @@ mod interop;
 mod t_auth;
 #[cfg(test)]
 mod t_conn;
+#[cfg(test)]
+mod t_faults;
 #[cfg(test)]
 mod t_kex;
 #[cfg(test)]

@@ -3,9 +3,11 @@
 //! One command, or a prompt that runs one command per line. Pipelines, redirections, variables, and jobs are refused: a session does not own the console.
 //! On a pty, `^C` stops the command, `^D` on an empty line ends its input, and `\n` is sent as `\r\n`. Without a pty, bytes pass through.
 
-use crate::disc::{Discipline, Event as DEvent};
+use crate::disc::{Discipline, Event as DEvent, HELD_MAX};
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
+use azos_crypto::ct::secure_zero;
 
 pub const PROMPT: &[u8] = b"azos-ssh$ ";
 /// Output held for the channel before the command is made to wait.
@@ -23,6 +25,15 @@ pub enum Read {
     Eof,
 }
 
+/// How a command ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Exit {
+    /// By itself, with this code.
+    Code(i32),
+    /// It was stopped, faulted or was lost. The status told to the client.
+    Broken(i32),
+}
+
 pub trait Runner {
     /// Start `argv` as `user`, with pipes for stdin and stdout/stderr.
     /// `Err` is text for the client: not found, not allowed, or no pipe.
@@ -33,10 +44,57 @@ pub trait Runner {
     fn close_stdin(&mut self);
     /// Non-blocking read of the command's stdout and stderr.
     fn read_output(&mut self, buf: &mut [u8]) -> Read;
-    /// Exit code once the command has exited. `None` until then.
-    fn exit_status(&mut self) -> Option<i32>;
+    /// `None` until the command has ended.
+    fn exit_status(&mut self) -> Option<Exit>;
+    /// The most bytes the command's stdin holds.
+    fn stdin_capacity(&self) -> usize;
+    /// How many bytes a command that ended left in its stdin. It is the command's word, any number: it could write the pipe.
+    fn unread(&mut self) -> usize;
     /// Ask the command to stop. `force` kills it.
     fn stop(&mut self, force: bool);
+}
+
+/// The last bytes a command was given, as many as its stdin holds. What it left unread is taken from here, never from the pipe:
+/// the command could write there, and a line of its own would run as the user's.
+#[derive(Default)]
+pub struct Given {
+    pub(crate) ring: Vec<u8>,
+    end: usize,
+    len: usize,
+}
+
+impl Given {
+    pub fn keep(&mut self, bytes: &[u8], capacity: usize) {
+        if self.ring.len() != capacity {
+            self.wipe();
+            self.ring = alloc::vec![0; capacity];
+        }
+        let skip = bytes.len().saturating_sub(capacity);
+        for &b in &bytes[skip..] {
+            self.ring[self.end] = b;
+            self.end = (self.end + 1) % capacity;
+            self.len = (self.len + 1).min(capacity);
+        }
+    }
+
+    /// The last `n` bytes, or all there are.
+    pub fn last(&self, n: usize) -> impl Iterator<Item = u8> + '_ {
+        let n = n.min(self.len);
+        let from = self.end + self.ring.len() - n;
+        (from..from + n).map(move |i| self.ring[i % self.ring.len()])
+    }
+
+    /// They may hold a password.
+    pub fn wipe(&mut self) {
+        secure_zero(&mut self.ring);
+        (self.end, self.len) = (0, 0);
+    }
+}
+
+impl Drop for Given {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 enum State {
@@ -44,7 +102,7 @@ enum State {
     Idle,
     Prompt,
     /// A command is running. `interactive` returns to the prompt when it exits.
-    Running { interactive: bool, stdin_open: bool, stop_at: Option<u64>, forced: bool, status: Option<i32> },
+    Running { interactive: bool, stdin_open: bool, stop_at: Option<u64>, forced: bool, status: Option<Exit> },
     /// Finished. The `u32` is the status told to the client.
     Done(u32),
 }
@@ -55,12 +113,16 @@ pub struct Session<R: Runner> {
     user: Vec<u8>,
     /// Heap, not stack. History and type-ahead are about 10 KiB, and ring 3 only has 16 KiB of stack.
     disc: Box<Discipline>,
+    /// Typed, and not given to `disc` yet.
+    typed: VecDeque<u8>,
     state: State,
     pty: bool,
     /// Bytes waiting for the channel. Newline translation is already done.
     out: Vec<u8>,
     /// Stdin the command has not accepted yet.
     stdin: Vec<u8>,
+    /// What a command of the prompt has accepted.
+    given: Given,
     client_eof: bool,
     /// The running command should see EOF. On a pty that is `^D`.
     cmd_eof: bool,
@@ -135,10 +197,12 @@ impl<R: Runner> Session<R> {
             runner,
             user,
             disc: Box::new(const { Discipline::new() }),
+            typed: VecDeque::new(),
             state: State::Idle,
             pty: false,
             out: Vec::new(),
             stdin: Vec::new(),
+            given: Given::default(),
             client_eof: false,
             cmd_eof: false,
         }
@@ -183,17 +247,23 @@ impl<R: Runner> Session<R> {
         match &self.state {
             State::Idle | State::Done(_) => {}
             State::Prompt => {
-                self.disc.push(bytes);
+                self.typed.extend(bytes);
                 self.drain_prompt(now_ms);
             }
             State::Running { .. } => {
-                if self.pty {
-                    self.disc.push(bytes);
-                    self.drain_running(now_ms);
-                } else if self.stdin.len() < OUT_HIGH {
-                    self.stdin.extend_from_slice(bytes);
-                }
+                self.typed.extend(bytes);
+                self.feed(now_ms);
             }
+        }
+    }
+
+    /// `false`: the command is behind with its input, or the client with the prompt's output, so the client's data waits.
+    /// A command on a pty never makes it wait: a `^C` may be in it.
+    pub fn takes_data(&self) -> bool {
+        match self.state {
+            State::Prompt => self.typed.is_empty() && self.out.len() < OUT_HIGH,
+            State::Running { .. } => self.pty || self.stdin.len() < OUT_HIGH,
+            State::Idle | State::Done(_) => true,
         }
     }
 
@@ -231,10 +301,17 @@ impl<R: Runner> Session<R> {
     /// Push stdin, pull output, notice exit. `true` if any of that happened.
     pub fn pump(&mut self, now_ms: u64) -> bool {
         let mut moved = false;
-        if let State::Running { .. } = &self.state {
-            if !self.stdin.is_empty() {
+        if matches!(self.state, State::Prompt) && !self.typed.is_empty() && self.out.len() < OUT_HIGH {
+            self.drain_prompt(now_ms);
+            moved = true;
+        }
+        if let State::Running { interactive, stdin_open, status, .. } = self.state {
+            if stdin_open && status.is_none() && !self.stdin.is_empty() {
                 let n = self.runner.write_stdin(&self.stdin);
                 if n > 0 {
+                    if interactive {
+                        self.given.keep(&self.stdin[..n], self.runner.stdin_capacity());
+                    }
                     self.stdin.drain(..n);
                     moved = true;
                 }
@@ -293,13 +370,23 @@ impl<R: Runner> Session<R> {
     }
 
     fn command_over(&mut self, now_ms: u64) {
-        let State::Running { interactive, status, .. } = self.state else { return };
-        let status = status.unwrap_or(0);
+        let State::Running { interactive, status, stop_at, .. } = self.state else { return };
+        let (status, broken) = match status {
+            Some(Exit::Code(c)) => (c, false),
+            Some(Exit::Broken(c)) => (c, true),
+            None => (0, false),
+        };
+        // What the command did not read is the prompt's. A `^C` drops it, as a terminal does, and so does a command on a pty that broke: its user has not seen that yet.
+        let dropped = stop_at.is_some() || self.pty && broken;
+        if interactive && !dropped {
+            self.typed = self.given.last(self.runner.unread()).collect();
+            self.typed.extend(&self.stdin);
+        }
+        self.given.wipe();
         self.stdin.clear();
         self.cmd_eof = false;
         if interactive {
             self.prompt();
-            // Lines the user typed while the command was still running.
             self.drain_prompt(now_ms);
         } else {
             self.state = State::Done(status as u32);
@@ -327,10 +414,32 @@ impl<R: Runner> Session<R> {
         self.emit(b"\n");
     }
 
+    /// The echo of a client that does not read is dropped, as a terminal's is.
     fn flush_disc(&mut self) {
         let o = self.disc.take_output().to_vec();
-        if !o.is_empty() {
+        if self.out.len() < 2 * OUT_HIGH {
             self.emit(&o);
+        }
+    }
+
+    /// Give `disc` the next line of what was typed, or as much of it as it holds: it drops the rest. `false`: there is no more.
+    /// No byte after the line: that may be the input of the command it starts.
+    /// Call it when `disc` has nothing left.
+    fn refill(&mut self) -> bool {
+        let end = self.typed.iter().take(HELD_MAX).position(|b| matches!(b, b'\n' | b'\r'));
+        let n = end.map_or(self.typed.len().min(HELD_MAX), |i| i + 1);
+        for b in self.typed.drain(..n) {
+            self.disc.push(&[b]);
+        }
+        n != 0
+    }
+
+    /// The command and the prompt read one input, as with any shell: while a command runs, it is the command's.
+    fn feed(&mut self, now_ms: u64) {
+        if self.pty {
+            self.drain_running(now_ms);
+        } else {
+            self.stdin.extend(core::mem::take(&mut self.typed));
         }
     }
 
@@ -368,8 +477,11 @@ impl<R: Runner> Session<R> {
             self.flush_disc();
             match ev {
                 None => {
+                    if self.out.len() < OUT_HIGH && self.refill() {
+                        continue;
+                    }
                     // Nothing typed is left waiting. If the client already sent EOF, the session ends.
-                    if self.client_eof && matches!(self.state, State::Prompt) {
+                    if self.client_eof && self.typed.is_empty() && matches!(self.state, State::Prompt) {
                         self.state = State::Done(0);
                     }
                     return;
@@ -377,6 +489,9 @@ impl<R: Runner> Session<R> {
                 Some(DEvent::Line) => {
                     let line = self.disc.line().to_vec();
                     if self.line(&line, now_ms) {
+                        if matches!(self.state, State::Running { .. }) {
+                            self.feed(now_ms);
+                        }
                         return;
                     }
                 }
@@ -415,7 +530,7 @@ impl<R: Runner> Session<R> {
                 true
             }
             Some(b"help") => {
-                self.say("a command is an applet of TOOLBOX.ELF (args cat echo false inspect ls ps sleep spin true wc yes) or another image the server's row may start (NAME or NAME.ELF); exit leaves");
+                self.say("a command is cat, false or true, an applet of TOOLBOX.ELF (args echo inspect ls ps sleep spin wc yes) or another image the server's row may start (NAME or NAME.ELF); exit leaves");
                 self.prompt();
                 false
             }
@@ -435,12 +550,14 @@ impl<R: Runner> Session<R> {
             let ev = self.disc.step();
             self.flush_disc();
             match ev {
+                None if self.refill() => {}
                 None => return,
-                Some(DEvent::Line) => {
-                    let mut l = self.disc.line().to_vec();
-                    l.push(b'\n');
-                    self.stdin.extend_from_slice(&l);
+                // What a command does not read is lost past the limit, as on a terminal.
+                Some(DEvent::Line) if self.stdin.len() < OUT_HIGH => {
+                    self.stdin.extend_from_slice(self.disc.line());
+                    self.stdin.push(b'\n');
                 }
+                Some(DEvent::Line) => {}
                 Some(DEvent::Interrupt(_)) => {
                     if let State::Running { stop_at, forced, .. } = &mut self.state {
                         if stop_at.is_none() {

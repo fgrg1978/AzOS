@@ -29,8 +29,10 @@ fn process_id_one_bare_call() {
 #[test]
 fn clear_word_to_own_domain() {
     kernel(&[0, -(Status::Unsupported as isize)]);
-    assert_eq!(lx_sys::foreign_set_clear_tid(0x2000), 0);
-    assert_eq!(lx_sys::foreign_set_clear_tid(0), -(Status::Unsupported as isize));
+    // SAFETY: the recorder uses no word it is given.
+    let clear = |word| unsafe { lx_sys::foreign_set_clear_tid(word) };
+    assert_eq!(clear(0x2000), 0);
+    assert_eq!(clear(0), -(Status::Unsupported as isize));
     let op = u64::from(DOMAIN_SET_CLEAR_TID) | INVOKE_REGS;
     assert_eq!(calls(), vec![(SYS_INVOKE, [own_domain(), op, 0x2000, 0, 0, 0]), (SYS_INVOKE, [own_domain(), op, 0, 0, 0, 0])]);
 }
@@ -47,8 +49,10 @@ fn child_handle_by_task_id() {
 #[test]
 fn trap_entry_is_first_word() {
     kernel(&[0, 0]);
-    assert_eq!(lx_sys::foreign_entry(0x1234), 0);
-    assert_eq!(lx_sys::foreign_entry(0), 0);
+    // SAFETY: the recorder enters nothing.
+    let enter = |entry| unsafe { lx_sys::foreign_entry(entry) };
+    assert_eq!(enter(0x1234), 0);
+    assert_eq!(enter(0), 0);
     assert_eq!(calls(), vec![(SYS_FOREIGN_ENTRY, [0x1234, 0, 0, 0, 0, 0]), (SYS_FOREIGN_ENTRY, [0; 6])]);
 }
 
@@ -57,10 +61,14 @@ fn trap_entry_is_first_word() {
 fn pi_words_carry_foreign_flag() {
     kernel(&[0, 0, 0, 0, -(Status::Denied as isize)]);
     assert_eq!(lx_sys::futex_pi_name(77), Ok(()));
-    assert_eq!(lx_sys::futex_lock_pi_foreign_addr(0x3000, 5, false), Ok(()));
-    assert_eq!(lx_sys::futex_lock_pi_foreign_addr(0x3000, 0, true), Ok(()));
-    assert_eq!(lx_sys::futex_unlock_pi_foreign_addr(0x3000), Ok(()));
-    assert_eq!(lx_sys::futex_unlock_pi_foreign_addr(0x3000), Err(Status::Denied));
+    // SAFETY: the recorder uses no word it is given.
+    let lock = |ns, try_only| unsafe { lx_sys::futex_lock_pi_foreign_addr(0x3000, ns, try_only) };
+    // SAFETY: as `lock`.
+    let unlock = || unsafe { lx_sys::futex_unlock_pi_foreign_addr(0x3000) };
+    assert_eq!(lock(5, false), Ok(()));
+    assert_eq!(lock(0, true), Ok(()));
+    assert_eq!(unlock(), Ok(()));
+    assert_eq!(unlock(), Err(Status::Denied));
     let word = |op| futex_a1(op, FUTEX_PI_FOREIGN);
     assert_eq!(
         calls(),

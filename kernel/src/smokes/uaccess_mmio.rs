@@ -16,14 +16,18 @@ azos_ktest::ktest! {
             return Err("the probe window did not map");
         }
         let mut b = [0u8; 64];
-        let small_in = uaccess::copy_in(root, b.as_mut_ptr(), PROBE_VA, 8);
-        let run_in = uaccess::copy_in(root, b.as_mut_ptr(), PROBE_VA, 64);
-        let out = uaccess::copy_out(root, PROBE_VA, b.as_ptr(), 64);
+        let small_in = uaccess::copy_in(root, &mut b[..8], PROBE_VA);
+        let run_in = uaccess::copy_in(root, &mut b, PROBE_VA);
+        let out = uaccess::copy_out(root, PROBE_VA, &b);
         let s = uaccess::cstr_in(root, &mut b, PROBE_VA);
+        // The walk refuses these too, before the frame check the host suite reaches with a freed frame.
+        let loaded = [uaccess::copy_to_unpublished(root, PROBE_VA, &b), uaccess::fill_segment(root, PROBE_VA, &b)];
+        let image_in = uaccess::image_read(root, PROBE_VA, &mut b);
         // A device frame the PMM never owned: unmapped, not freed.
         vmm::unmap(root, PROBE_VA);
         vmm::destroy_user_pagetable(root);
-        if small_in || run_in || out || s.is_some() {
+        let refused = Err(uaccess::UserError::Fault);
+        if [small_in, run_in, out, image_in] != [refused; 4] || loaded != [None; 2] || s != Err(uaccess::UserError::Fault) {
             return Err("a user device window was copied through the kernel's map");
         }
         Ok(())

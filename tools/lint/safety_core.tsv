@@ -57,6 +57,7 @@ core	crates/core/actuation/src/fault_stop.rs	the stop of a fault, a program or t
 core	crates/core/actuation/src/freshness.rs	freshness at actuation: a non-Safe effect citing a stale sample is refused
 core	crates/core/actuation/src/gate.rs	the actuation gate
 core	crates/core/actuation/src/kind.rs	effect kinds
+core	crates/core/actuation/src/output.rs	the gate of a pin, channel or bus device marked as an actuator: a move needs no latched stop, a stop is Safe
 core	crates/core/actuation/src/lease.rs	effect leases: the fallback to a Safe op when a holder stops renewing
 core	crates/core/actuation/src/lib.rs	crate root
 core	crates/core/actuation/src/liveness.rs	liveness of the safety loop

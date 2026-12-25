@@ -882,29 +882,9 @@ pub struct Task {
     // must move under one CAS. It is now bit 3 of `state_word`; see
     // [`sched_word`] for the full protocol and the history.
 
-    // Child register hand-off, shared by spawn, thread creation and fork.
-    //
-    // `sys_fork_impl()` (parent) writes where the newly created child should
-    // resume in userspace (entry PC + user SP + child's own SATP);
-    // `fork_child_entry()` (child, on whatever hart it gets dispatched to)
-    // reads it back and SRETs there. This used to be a single global
-    // `Option<ForkChildCtx>` slot: two concurrent forks (different parent
-    // tasks, different harts) could overwrite each other's context before
-    // either child read it back — a child could SRET with a *different*
-    // process's SATP. Storing it on the CHILD's own Task struct (indexed by
-    // its own, exclusively-owned pool slot) removes any cross-fork
-    // ambiguity: only the one parent that created this child ever writes
-    // these fields, and only this child ever reads them.
-    //
-    // `fork_ctx_ready` is the publish flag: the parent writes
-    // entry/user_sp/satp first, then stores `true` here (Release); the
-    // child polls it (Acquire) and only reads the payload fields once it
-    // observes `true` — same publish protocol as `context_saving`. This
-    // closes the residual window where the child is dispatched (e.g. on an
-    // idle hart) before the parent — still running the tail of
-    // sys_fork_impl() — has finished writing: instead of finding `None` and
-    // silently exiting (the old bug), the child yields and retries a
-    // bounded number of times.
+    // Child register hand-off, shared by spawn, thread creation and fork: where the child enters user mode.
+    // Its creator writes it, then this flag (Release), while the child is Held and in no queue.
+    // The child takes it (Acquire) the first time it runs. On the child's own slot, so two creators never share it.
     pub fork_ctx_ready:  core::sync::atomic::AtomicBool,
     pub fork_entry:      u64,
     pub fork_user_sp:    u64,
@@ -1018,6 +998,8 @@ pub struct Task {
     /// task is in no queue. A word ([`QueuedFlag`]) since
     /// The claim is one `amoswap.w` instead of a masked byte AMO.
     pub queued: QueuedFlag,
+    /// The CPU pressure cell a queued task is counted ready in (`psi::Cells::task_ready`); 0 while it is not counted.
+    pub psi_joined: core::sync::atomic::AtomicU32,
 
     /// K-C26 provenance: who last set this task `Ready`, and on which hart.
     ///

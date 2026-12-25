@@ -16,6 +16,8 @@ azos_term = { path = "../../../userspace/lib/term" }
 azos_rings = { path = "../../../crates/core/rings" }
 azos_input_wire = { path = "../../../crates/drivers/input/wire" }
 azos_login = { path = "../../../userspace/lib/login" }
+azos_inspect = { path = "../../../crates/core/inspect" }
+azos_inspect_lib = { path = "../../../userspace/lib/inspect" }
 
 [features]
 # The canary of tests/host/term-tests/src/input_tests.rs: the server stops

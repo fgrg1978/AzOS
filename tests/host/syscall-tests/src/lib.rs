@@ -24,6 +24,62 @@
 //! kernel code and is deliberately written to assert the broken behaviour —
 //! read its doc comment before changing it.
 //!
+//! A copy of user memory takes a buffer, never an address and a length. This must not compile:
+//!
+//! ```compile_fail,E0308
+//! let at: *mut u8 = core::ptr::null_mut();
+//! let _ = azos_mm::uaccess::copy_in(0, at, 0);
+//! ```
+//!
+//! The control, which must:
+//!
+//! ```no_run
+//! let at: &mut [u8] = &mut [0; 8];
+//! let _ = azos_mm::uaccess::copy_in(0, at, 0);
+//! ```
+//!
+//! A chunk of slots leaves its object as a page with one owner. While a slot of the space is lent, none can be taken:
+//!
+//! ```compile_fail,E0502
+//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
+//! fn read_after_free(mm: &MmHeld<'_>, space: &mut Space) -> Option<u64> {
+//!     let slot = space.anon_at(0)?.1.slot(0)?;
+//!     anon_obj::free_chunk(0, anon_obj::take_chunk(mm, space, 0, 0)?);
+//!     Some(slot.load(core::sync::atomic::Ordering::Relaxed))
+//! }
+//! ```
+//!
+//! And one that was freed is gone:
+//!
+//! ```compile_fail,E0382
+//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
+//! fn free_twice(mm: &MmHeld<'_>, space: &mut Space) -> Option<()> {
+//!     let chunk = anon_obj::take_chunk(mm, space, 0, 0)?;
+//!     anon_obj::free_chunk(0, chunk);
+//!     Some(anon_obj::free_chunk(0, chunk))
+//! }
+//! ```
+//!
+//! A reader without the space's lock has the group's `mm_lock`, so a chunk is not taken without it:
+//!
+//! ```compile_fail,E0061
+//! use azos_mm::{anon_obj, aspace::Space};
+//! fn take_under_a_reader(space: &mut Space) -> bool {
+//!     anon_obj::take_chunk(space, 0, 0).is_some()
+//! }
+//! ```
+//!
+//! The control for the three, which must compile:
+//!
+//! ```no_run
+//! use azos_mm::{anon_obj, aspace::Space, pager::MmHeld};
+//! fn read_then_free(mm: &MmHeld<'_>, space: &mut Space) -> Option<u64> {
+//!     let seen = space.anon_at(0)?.1.slot(0)?.load(core::sync::atomic::Ordering::Relaxed);
+//!     anon_obj::free_chunk(0, anon_obj::take_chunk(mm, space, 0, 0)?);
+//!     Some(seen)
+//! }
+//! ```
+//!
 //! **The whole file is pulled in with `include!`, real code, not a copy —
 //! and `include!` rather than `#[path]` specifically so the tests can sit
 //! *inside* `mod handlers` and see its private items.** Two of the targets
@@ -55,11 +111,8 @@
 //! - `shims/mm` is `crates/core/mm` itself — see its own doc for why a model page
 //!   table was rejected, and for the one thing that *is* faked on that path
 //!   (`sfence.vma` and `satp`, in `shims/arch`).
-//! - `shims/sched` is the exception: `copy_from_user`/`copy_to_user` are
-//!   transcribed from `crates/core/sched/src/process.rs`, not pulled, because
-//!   they live inside a module of RV64 assembly. The permission decision
-//!   inside them is still a call into the real `vmm::translate_user`; the
-//!   shim's own doc says exactly which half is which.
+//! - `shims/sched` is a stand-in: it says which task runs. The copies of that
+//!   task's memory are the real `azos_mm::uaccess`.
 //!
 //! A stub body is `todo!()`, never a plausible return value: a stub that
 //! quietly "succeeded" would make some other test's canary un-fireable.
@@ -270,6 +323,8 @@ pub mod keys;
 // The kernel's check of an SSH key login's signature, which `keys` asks for.
 #[path = "../../../../crates/core/syscall/src/first_user.rs"]
 pub mod first_user;
+#[path = "../../../../crates/core/syscall/src/device_answer.rs"]
+pub mod device_answer;
 #[path = "../../../../crates/core/syscall/src/login_proof.rs"]
 mod login_proof;
 // `SYS_SCHEDCTL`, the real file, over the scheduler shim's priorities.
@@ -281,6 +336,9 @@ pub mod effect;
 // The write gate of an I2C or SPI device the topology marks as an actuator.
 #[path = "../../../../crates/core/devhost/src/bus_actuator.rs"]
 pub mod bus_actuator;
+// The way of a pin, a channel or a bus device the topology marks to the effect gate.
+#[path = "../../../../crates/core/devhost/src/output_gate.rs"]
+pub mod output_gate;
 // The safe state of a periodic row whose bus output went stale.
 #[path = "../../../../crates/core/devhost/src/bus_stale.rs"]
 pub mod bus_stale;
@@ -340,10 +398,9 @@ pub mod trace_ctl;
 // file, and its exit release.
 #[path = "../../../../crates/core/syscall/src/module_tokens.rs"]
 pub mod module_tokens;
-// The pure justification `DOMAIN_MODULE_VERIFY` adds with Kconfig
-// `LX_MODULE_MAP_PER_ID`, the real file.
-#[path = "../../../../crates/core/syscall/src/module_map.rs"]
-pub mod module_map;
+// What becomes of a host whose module text is not the signed one, the real file.
+#[path = "../../../../crates/core/syscall/src/module_postreloc.rs"]
+pub mod module_postreloc;
 // The module window (`SYS_MO_MAP` with `MAP_FIXED_NOREPLACE`), the real
 // file: `handlers.rs` names `crate::module_window`.
 #[path = "../../../../crates/core/syscall/src/module_window.rs"]
@@ -383,7 +440,7 @@ mod module_tokens_tests {
     use azos_sync::SpinLock;
     use std::cell::Cell;
 
-    type Table = Tokens<(), 4>;
+    type Table = Tokens<usize, 4>;
 
     /// Host `n`: a Domain of one process.
     fn host(n: u32) -> Holder {
@@ -397,12 +454,12 @@ mod module_tokens_tests {
     #[test]
     fn a_dead_hosts_token_is_released_at_exit() {
         let mut t = Table::new();
-        let dead = t.grant(host(10), 0x11, 3, 0, None).unwrap();
+        let dead = t.grant(host(10), 0x11, 3, 0).unwrap();
         assert_eq!(t.release(11), 0, "another host's exit took the token");
         assert_eq!(t.release(10), 1, "the exiting host's token was not released");
         assert!(!t.holds(host(10)));
         for n in 20..24 {
-            assert!(t.grant(host(n), 0x21 + 2 * n, 1, 0, None).is_some(), "host {n} has no slot");
+            assert!(t.grant(host(n), 0x21 + 2 * n, 1, 0).is_some(), "host {n} has no slot");
         }
         assert_eq!(t.take(dead + 1, host(10), 0x11), None, "a dead token was accepted");
     }
@@ -411,11 +468,11 @@ mod module_tokens_tests {
     #[test]
     fn a_token_is_one_shot() {
         let mut t = Table::new();
-        let s = t.grant(host(7), 0x31, 2, 5, None).unwrap() + 1;
+        let s = t.grant(host(7), 0x31, 2, 5).unwrap() + 1;
         assert_eq!(t.take(s, host(7), 0x33), None, "a wrong nonce was accepted");
         assert_eq!(t.take(0, host(7), 0x31), None);
         assert_eq!(t.take(5, host(7), 0x31), None);
-        assert_eq!(t.take(s, host(7), 0x31), Some((2, 5, None)), "the token lost its module row");
+        assert_eq!(t.take(s, host(7), 0x31), Some((2, 5)), "the token lost its record");
         assert_eq!(t.take(s, host(7), 0x31), None, "the token was used twice");
         assert_eq!(t.release(7), 0, "a consumed token is not live");
     }
@@ -425,11 +482,11 @@ mod module_tokens_tests {
     fn another_domain_is_refused_the_token() {
         let mut t = Table::new();
         let who = host(7);
-        let s = t.grant(who, 0x31, 2, 5, None).unwrap() + 1;
+        let s = t.grant(who, 0x31, 2, 5).unwrap() + 1;
         let other = Holder { process: 8, domain: 8, ..who };
         assert_eq!(t.take(s, other, 0x31), None, "another Domain used the token");
         assert!(!t.holds(other), "another Domain may place in the window");
-        assert_eq!(t.take(s, who, 0x31), Some((2, 5, None)), "the refused attempt spent the token");
+        assert_eq!(t.take(s, who, 0x31), Some((2, 5)), "the refused attempt spent the token");
     }
 
     /// A driver swap puts the successor in the old server's Domain, in its own
@@ -441,12 +498,12 @@ mod module_tokens_tests {
         let mut t = Table::new();
         let old = host(7);
         let new = Holder { process: 8, space: 0xa000, ..old };
-        let s = t.grant(old, 0x41, 2, 1, None).unwrap() + 1;
+        let s = t.grant(old, 0x41, 2, 1).unwrap() + 1;
         assert!(!t.holds(new), "the successor may place by the old server's token");
         assert_eq!(t.take(s, new, 0x41), None, "the successor used the old server's token");
-        let n = t.grant(new, 0x43, 1, 0, None).unwrap() + 1;
-        assert_eq!(t.take(s, old, 0x41), Some((2, 1, None)), "the successor's verify took the old server's token");
-        assert_eq!(t.take(n, new, 0x43), Some((1, 0, None)));
+        let n = t.grant(new, 0x43, 1, 0).unwrap() + 1;
+        assert_eq!(t.take(s, old, 0x41), Some((2, 1)), "the successor's verify took the old server's token");
+        assert_eq!(t.take(n, new, 0x43), Some((1, 0)));
     }
 
     /// Every slot taken: one more host is told so, and no live token is lost.
@@ -455,12 +512,12 @@ mod module_tokens_tests {
     #[test]
     fn a_full_table_refuses_and_evicts_nobody() {
         let mut t = Table::new();
-        let slots: Vec<usize> = (1..5).map(|n| t.grant(host(n), 0x51 + 2 * n, 1, 0, None).unwrap()).collect();
-        assert_eq!(t.grant(host(5), 0x71, 1, 0, None), None, "a full table took one more");
-        assert_eq!(t.grant(host(2), 0x73, 9, 3, None), Some(slots[1]), "a host replaces its own");
-        assert_eq!(t.take(slots[1] + 1, host(2), 0x73), Some((9, 3, None)));
+        let slots: Vec<usize> = (1..5).map(|n| t.grant(host(n), 0x51 + 2 * n, 1, 0).unwrap()).collect();
+        assert_eq!(t.grant(host(5), 0x71, 1, 0), None, "a full table took one more");
+        assert_eq!(t.grant(host(2), 0x73, 9, 3), Some(slots[1]), "a host replaces its own");
+        assert_eq!(t.take(slots[1] + 1, host(2), 0x73), Some((9, 3)));
         for n in [1u32, 3, 4] {
-            assert_eq!(t.take(slots[n as usize - 1] + 1, host(n), 0x51 + 2 * n), Some((1, 0, None)), "host {n} lost its token");
+            assert_eq!(t.take(slots[n as usize - 1] + 1, host(n), 0x51 + 2 * n), Some((1, 0)), "host {n} lost its token");
         }
     }
 
@@ -473,11 +530,11 @@ mod module_tokens_tests {
         const DOMAIN: u32 = 0x1_0003;
         let (first, second) = (holder(41, 41, DOMAIN, Some(0x9000)).unwrap(), holder(42, 41, DOMAIN, Some(0x9000)).unwrap());
         let mut t = Table::new();
-        let s = t.grant(first, 0x81, 2, 1, None).unwrap() + 1;
+        let s = t.grant(first, 0x81, 2, 1).unwrap() + 1;
         assert!(t.holds(second), "the window is shut to the host's other thread");
-        assert_eq!(t.take(s, second, 0x81), Some((2, 1, None)), "another thread of the host could not finish the load");
-        let slot = t.grant(first, 0x83, 1, 0, None);
-        assert_eq!(t.grant(second, 0x85, 1, 0, None), slot, "one token for each process");
+        assert_eq!(t.take(s, second, 0x81), Some((2, 1)), "another thread of the host could not finish the load");
+        let slot = t.grant(first, 0x83, 1, 0);
+        assert_eq!(t.grant(second, 0x85, 1, 0), slot, "one token for each process");
         assert_eq!(holder(44, 44, 0, Some(0x9000)), None, "a task in no Domain was given a holder");
         assert_eq!(holder(44, 44, DOMAIN, None), None, "a task with no address space was given a holder");
     }
@@ -491,13 +548,13 @@ mod module_tokens_tests {
         let mut t = Table::new();
         for n in 1..5 {
             let old = host(n);
-            let s = t.grant(old, 0x91 + 2 * n, 1, 0, None).unwrap() + 1;
+            let s = t.grant(old, 0x91 + 2 * n, 1, 0).unwrap() + 1;
             assert_eq!(t.execed(n), 1, "process {n}: the exec left a token behind");
             assert!(!t.holds(old));
             assert_eq!(t.take(s, old, 0x91 + 2 * n), None, "a space key that came round again took the old token");
         }
         for n in 11..15 {
-            assert!(t.grant(host(n), 0xa1 + 2 * n, 1, 0, None).is_some(), "host {n} has no slot");
+            assert!(t.grant(host(n), 0xa1 + 2 * n, 1, 0).is_some(), "host {n} has no slot");
         }
     }
 
@@ -520,12 +577,12 @@ mod module_tokens_tests {
         // The swap: the move, then the clearing under the lock.
         domain.set(JOINED);
         table.lock().release(41);
-        let slot = as_caller(&table, &who, |t, who| t.grant(who, 0xb1, 1, 0, None)).flatten().unwrap();
+        let slot = as_caller(&table, &who, |t, who| t.grant(who, 0xb1, 1, 0)).flatten().unwrap();
         assert!(locked.get(), "the holder was read with the table unlocked: a swap fits between");
-        assert_eq!(as_caller(&table, &who, |t, who| t.take(slot + 1, who, 0xb1)).flatten(), Some((1, 0, None)));
+        assert_eq!(as_caller(&table, &who, |t, who| t.take(slot + 1, who, 0xb1)).flatten(), Some((1, 0)));
         // The other order: granted, then moved.
         domain.set(OWN);
-        as_caller(&table, &who, |t, who| t.grant(who, 0xb3, 1, 0, None)).flatten().unwrap();
+        as_caller(&table, &who, |t, who| t.grant(who, 0xb3, 1, 0)).flatten().unwrap();
         domain.set(JOINED);
         assert_eq!(table.lock().release(41), 1, "the swap left the token in the Domain it ended");
         assert_eq!(as_caller(&table, || None, |t: &mut Table, who| t.holds(who)), None);
@@ -546,14 +603,13 @@ mod module_tokens_tests {
         assert!(exec.contains("module_host_execed(tid);"), "an exec keeps the old image's token");
         let sup = code(include_str!("../../../../kernel/src/drv_supervisor.rs"));
         let adopt = sup.find("task_adopt_domain(new,old)").expect("the move");
-        let moved = sup.find("module_host_moved(new,own,joined);").expect("the swap clears the old Domain");
+        let moved = sup.find("module_host_moved(new);").expect("the swap clears the old Domain");
         assert!(adopt < moved, "cleared before the move: a verify in flight still names the old Domain");
         let ops = code(include_str!("../../../../crates/core/syscall/src/module_ops.rs"));
-        for (table, own) in [("TOKENS.lock().", &["release(", "execed("][..]), ("PINS.lock().", &["moved("][..])] {
-            for (at, _) in ops.match_indices(table) {
-                let next = &ops[at + table.len()..];
-                assert!(own.iter().any(|f| next.starts_with(f)), "{table}{}: the caller is not read under this lock", &next[..next.len().min(24)]);
-            }
+        let table = "TOKENS.lock().";
+        for (at, _) in ops.match_indices(table) {
+            let next = &ops[at + table.len()..];
+            assert!(["release(", "execed("].iter().any(|f| next.starts_with(f)), "{table}{}: the caller is not read under this lock", &next[..next.len().min(24)]);
         }
     }
 
@@ -562,191 +618,26 @@ mod module_tokens_tests {
     #[test]
     fn a_token_brings_back_its_own_record() {
         let mut t: Tokens<&'static str, 4> = Tokens::new();
-        let a = t.grant(host(1), 0x61, 1, usize::MAX, Some("INA219")).unwrap() + 1;
-        let b = t.grant(host(2), 0x63, 1, usize::MAX, Some("BMP280")).unwrap() + 1;
-        let c = t.grant(host(3), 0x65, 1, 0, None).unwrap() + 1;
-        assert_eq!(t.take(b, host(2), 0x63), Some((1, usize::MAX, Some("BMP280"))));
-        assert_eq!(t.take(a, host(1), 0x61), Some((1, usize::MAX, Some("INA219"))));
-        assert_eq!(t.take(c, host(3), 0x65), Some((1, 0, None)));
-        t.grant(host(1), 0x67, 1, usize::MAX, Some("OLD")).unwrap();
-        let s = t.grant(host(1), 0x69, 1, 0, None).unwrap() + 1;
-        assert_eq!(t.take(s, host(1), 0x69), Some((1, 0, None)), "a replaced token left its record behind");
+        let a = t.grant(host(1), 0x61, 1, "INA219").unwrap() + 1;
+        let b = t.grant(host(2), 0x63, 1, "BMP280").unwrap() + 1;
+        assert_eq!(t.take(b, host(2), 0x63), Some((1, "BMP280")));
+        assert_eq!(t.take(a, host(1), 0x61), Some((1, "INA219")));
+        t.grant(host(1), 0x67, 1, "OLD").unwrap();
+        let s = t.grant(host(1), 0x69, 1, "NEW").unwrap() + 1;
+        assert_eq!(t.take(s, host(1), 0x69), Some((1, "NEW")), "a replaced token left its record behind");
     }
 }
 
 #[cfg(test)]
-mod module_table_tests {
-    use crate::module_tokens::{verdict, Verdict};
+mod module_text_tests {
+    use crate::module_postreloc::{outcome, Outcome, Verdict};
 
-    const A: [u8; 32] = [0xa1; 32];
-    const B: [u8; 32] = [0xb2; 32];
-    /// The shape `tools/build/module_hashes.py` writes: `(8.3 name, SHA-256)`.
-    const TABLE: &[(&str, [u8; 32])] = &[("LXBASE.KO", A), ("XZ_DEC.KO", B)];
-
-    /// A module outside the build-time table is refused, whatever its bytes:
-    /// with a digest nobody lists, with the digest of a listed module, under
-    /// a name that only resembles a row's, and against an empty table. Canary
-    /// `module-unlisted-canary` (a name with no row is admitted, as a second
-    /// root of trust would make it): the first assertion goes red.
+    /// Canary `module-tamper-eperm-canary`: an error code, so a host whose
+    /// text changed under its hash goes on running.
     #[test]
-    fn a_ko_outside_the_table_is_refused() {
-        assert_eq!(verdict(TABLE, b"EXTRA.KO", &[0x5a; 32]), Verdict::NoEntry, "a module outside the table was admitted");
-        assert_eq!(verdict(TABLE, b"EXTRA.KO", &A), Verdict::NoEntry, "a listed module's digest admitted another name");
-        for near in [&b"LXBASE"[..], b"LXBASE.K", b"LXBASE.KO\0", b"lxbase.ko", b"LXBASE.KO "] {
-            assert_eq!(verdict(TABLE, near, &A), Verdict::NoEntry, "{:?} matched the LXBASE.KO row", near);
-        }
-        assert_eq!(verdict(&[], b"LXBASE.KO", &A), Verdict::NoEntry, "an empty table admitted a module");
-    }
-
-    /// A listed name is admitted only with its own row's digest.
-    #[test]
-    fn a_listed_ko_needs_its_own_digest() {
-        assert_eq!(verdict(TABLE, b"LXBASE.KO", &A), Verdict::Listed);
-        assert_eq!(verdict(TABLE, b"XZ_DEC.KO", &B), Verdict::Listed);
-        assert_eq!(verdict(TABLE, b"XZ_DEC.KO", &A), Verdict::DigestNotInTable, "another row's digest was accepted");
-        let mut flipped = B;
-        flipped[31] ^= 1;
-        assert_eq!(verdict(TABLE, b"XZ_DEC.KO", &flipped), Verdict::DigestNotInTable);
-    }
-}
-
-#[cfg(test)]
-mod module_map_tests {
-    use crate::module_map::{justified, load_order, PinRefusal, Pins, Row};
-
-    /// The shape `tools/build/module_hashes.py` writes, dependencies first: two
-    /// USB leaves sharing a library over the base, a net leaf over the base, a
-    /// test leaf with no dependency, and a module nobody names.
-    const MAP: &[Row] = &[
-        ("LXBASE.KO", "-", &[]),
-        ("LIB.KO", "-", &["LXBASE.KO"]),
-        ("HID_X.KO", "usb", &["LIB.KO"]),
-        ("HID_Y.KO", "usb", &["LXBASE.KO"]),
-        ("NET_A.KO", "net", &["LXBASE.KO"]),
-        ("LXTEST.KO", "lxskel", &[]),
-        ("STRAY.KO", "-", &[]),
-    ];
-
-    /// A leaf an admitted device wants, and what it needs, are admitted; a
-    /// leaf nothing wants, another class's leaf, a module nobody names and a
-    /// name the map does not list are not. Canary `module-unjustified-canary`
-    /// (a listed module is admitted whatever the devices say): the refusals
-    /// below go red.
-    #[test]
-    fn a_module_no_admitted_device_justifies_is_refused() {
-        assert!(justified(MAP, "usb", &["HID_X.KO"], "HID_X.KO"), "the wanted leaf");
-        assert!(!justified(MAP, "usb", &["HID_X.KO"], "HID_Y.KO"), "a leaf of the class no device wants was admitted");
-        assert!(!justified(MAP, "usb", &[], "HID_X.KO"), "with no admitted device nothing is justified");
-        assert!(!justified(MAP, "usb", &["NET_A.KO"], "NET_A.KO"), "a leaf of another class counts for this one");
-        assert!(!justified(MAP, "usb", &["HID_X.KO"], "STRAY.KO"), "a module no leaf needs was admitted");
-        assert!(!justified(MAP, "usb", &["HID_X.KO"], "GONE.KO"), "a name outside the map was admitted");
-        assert!(!justified(MAP, "usb", &["GONE.KO"], "GONE.KO"));
-        assert!(!justified(MAP, "net", &["HID_X.KO"], "HID_X.KO"), "a leaf wanted under the wrong class was admitted");
-    }
-
-    /// What a wanted leaf needs is admitted, through any number of levels,
-    /// and nothing it does not need.
-    #[test]
-    fn what_a_wanted_leaf_needs_is_admitted_through_every_level() {
-        for dep in ["LIB.KO", "LXBASE.KO"] {
-            assert!(justified(MAP, "usb", &["HID_X.KO"], dep), "{dep} is a dependency of HID_X.KO");
-        }
-        assert!(justified(MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"));
-        assert!(!justified(MAP, "usb", &["HID_Y.KO"], "LIB.KO"), "HID_Y.KO does not need LIB.KO");
-        assert!(justified(MAP, "usb", &["HID_X.KO", "HID_Y.KO"], "HID_Y.KO"), "two devices, two leaves");
-        assert!(justified(MAP, "lxskel", &["LXTEST.KO"], "LXTEST.KO"), "a leaf with no dependency");
-    }
-
-    /// The list a server loads: dependencies first, the admitted devices' leaves
-    /// only, or with no device list the whole class.
-    #[test]
-    fn the_load_order_is_dependencies_first_for_the_wanted_leaves_or_the_whole_class() {
-        let mut out = [""; 16];
-        let n = load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut out).unwrap();
-        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO"], "one leaf and what it needs");
-        let n = load_order(MAP, "usb", Some(&["HID_Y.KO", "HID_X.KO"]), &mut out).unwrap();
-        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "map order, each once");
-        assert_eq!(load_order(MAP, "usb", Some(&[]), &mut out), Some(0), "no admitted device, no module");
-        let n = load_order(MAP, "usb", None, &mut out).unwrap();
-        assert_eq!(&out[..n], ["LXBASE.KO", "LIB.KO", "HID_X.KO", "HID_Y.KO"], "the whole class, without STRAY.KO");
-        let n = load_order(MAP, "lxskel", None, &mut out).unwrap();
-        assert_eq!(&out[..n], ["LXTEST.KO"]);
-    }
-
-    /// A list that does not fit is refused whole: never the base without the
-    /// leaf it is for (dependencies come first, so a cut drops the leaf). A
-    /// list that fits exactly is whole. Canary `module-list-cut-canary` (the
-    /// list is cut where it is full): the refusals go red.
-    #[test]
-    fn a_module_list_that_does_not_fit_is_refused_whole() {
-        let mut three = [""; 3];
-        assert_eq!(load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut three), Some(3), "exactly full is whole");
-        assert_eq!(three, ["LXBASE.KO", "LIB.KO", "HID_X.KO"]);
-        assert_eq!(load_order(MAP, "usb", None, &mut three), None, "four modules in three places were cut");
-        let mut two = [""; 2];
-        assert_eq!(load_order(MAP, "usb", Some(&["HID_X.KO"]), &mut two), None, "the leaf was dropped and its base kept");
-        let names: Vec<&'static str> = (0..crate::module_map::MAX_MODULES + 1).map(|i| &*Box::leak(format!("M{i}.KO").into_boxed_str())).collect();
-        let big: Vec<Row> = names.iter().map(|n| (*n, "x", &[] as &[&str])).collect();
-        let mut out = [""; 128];
-        assert_eq!(load_order(&big, "x", None, &mut out), None, "an oversized map listed modules");
-    }
-
-    /// With the per-device option a task serves one leaf: the second is refused
-    /// whatever the devices want, what the first needs stays admitted, and the
-    /// pin goes with its Domain. Without it (`justified` alone) both load.
-    /// Canary `module-pin-canary` (the pin is not kept): the refusal goes red.
-    #[test]
-    fn a_server_serves_one_device_and_the_pin_goes_with_its_domain() {
-        let both = ["HID_X.KO", "HID_Y.KO"];
-        let mut pins = Pins::<4>::new();
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "a dependency pins nothing");
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_Y.KO"), Ok(()), "the first leaf");
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Err(PinRefusal::OtherLeaf), "a second leaf for one server");
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "LIB.KO"), Err(PinRefusal::OtherLeaf), "what only the other leaf needs");
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "LXBASE.KO"), Ok(()), "what the pinned leaf needs");
-        assert_eq!(pins.permit(8, MAP, "usb", &both, "HID_X.KO"), Ok(()), "another server, another device");
-        pins.release(7);
-        assert_eq!(pins.permit(7, MAP, "usb", &both, "HID_X.KO"), Ok(()), "a server that ended left its pin behind");
-        assert_eq!(pins.permit(9, MAP, "usb", &both, "STRAY.KO"), Err(PinRefusal::Unjustified), "justification still applies");
-        // Without the option every wanted leaf loads: the rule is `justified` alone.
-        assert!(justified(MAP, "usb", &both, "HID_X.KO") && justified(MAP, "usb", &both, "HID_Y.KO"));
-    }
-
-    /// A pin table with no free slot refuses a new leaf, never admits it, and
-    /// says that it is full rather than that nothing justifies the leaf.
-    #[test]
-    fn a_full_pin_table_refuses_a_new_leaf() {
-        let mut pins = Pins::<1>::new();
-        assert_eq!(pins.permit(1, MAP, "usb", &["HID_X.KO"], "HID_X.KO"), Ok(()));
-        assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "HID_Y.KO"), Err(PinRefusal::NoPin));
-        assert_eq!(pins.permit(2, MAP, "usb", &["HID_Y.KO"], "LXBASE.KO"), Ok(()));
-    }
-
-    /// A driver swap takes the successor's pin into the Domain it joins; a pin
-    /// that Domain already has stays, and nothing is left under the old one.
-    #[test]
-    fn a_swap_takes_the_pin_along() {
-        let both = ["HID_X.KO", "HID_Y.KO"];
-        let mut pins = Pins::<2>::new();
-        assert_eq!(pins.permit(1, MAP, "usb", &both, "HID_X.KO"), Ok(()));
-        pins.moved(1, 2);
-        assert_eq!(pins.permit(2, MAP, "usb", &both, "HID_Y.KO"), Err(PinRefusal::OtherLeaf), "the pin did not move");
-        assert_eq!(pins.permit(3, MAP, "usb", &both, "HID_Y.KO"), Ok(()));
-        pins.moved(3, 2);
-        assert_eq!(pins.permit(2, MAP, "usb", &both, "HID_X.KO"), Ok(()), "the Domain's own pin was replaced");
-        assert_eq!(pins.permit(4, MAP, "usb", &both, "HID_Y.KO"), Ok(()), "a pin was left under the ended Domain");
-    }
-
-    /// A dependency cycle the build refuses must still terminate, and a map
-    /// longer than the closure's table justifies nothing.
-    #[test]
-    fn a_cycle_ends_and_an_oversized_map_admits_nothing() {
-        const CYCLE: &[Row] = &[("A.KO", "x", &["B.KO"]), ("B.KO", "-", &["A.KO"])];
-        assert!(justified(CYCLE, "x", &["A.KO"], "B.KO"));
-        assert!(!justified(CYCLE, "y", &["A.KO"], "B.KO"));
-        let names: Vec<&'static str> = (0..crate::module_map::MAX_MODULES + 1).map(|i| &*Box::leak(format!("M{i}.KO").into_boxed_str())).collect();
-        let big: Vec<Row> = names.iter().map(|n| (*n, "x", &[] as &[&str])).collect();
-        assert!(!justified(&big, "x", &[names[0]], names[0]), "an oversized map admitted a module");
+    fn changed_text_ends_the_host() {
+        assert_eq!(outcome(Verdict::Match), Outcome::Admit);
+        assert_eq!(outcome(Verdict::Tampered), Outcome::Terminate);
     }
 }
 
@@ -814,6 +705,8 @@ pub mod ushell {
     pub fn ms_ticks(ms: u64) -> u64 { ms }
     pub fn park_until(_deadline: u64) {}
     pub fn stop_requested() -> bool { true }
+    /// The console canary, never armed here.
+    pub fn answer_lost(_tid: u32) -> bool { false }
     /// The `(caller, Domain)` the last give-up reached the supervisor's hook with.
     pub static GAVE_UP: std::sync::Mutex<Option<(u32, u32)>> = std::sync::Mutex::new(None);
     pub fn sys_sup_give_up(caller: u32, dead: u32) -> i64 {
@@ -904,6 +797,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod uaccess_errors {
+        use super::*;
+        include!("uaccess_errors.rs");
+    }
+
+    #[cfg(test)]
     mod futex_shm_race {
         use super::*;
         include!("futex_shm_race.rs");
@@ -978,6 +877,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod mmap_reuse {
+        use super::*;
+        include!("mmap_reuse.rs");
+    }
+
+    #[cfg(test)]
     mod mmap_hint {
         use super::*;
         include!("mmap_hint.rs");
@@ -1029,6 +934,18 @@ mod handlers {
     mod phys_ranges {
         use super::*;
         include!("phys_ranges.rs");
+    }
+
+    #[cfg(test)]
+    mod window_records_tests {
+        use super::*;
+        include!("window_records_tests.rs");
+    }
+
+    #[cfg(test)]
+    mod device_window_tests {
+        use super::*;
+        include!("device_window_tests.rs");
     }
 
     #[cfg(test)]
@@ -1387,6 +1304,10 @@ mod handlers {
     mod typed_ipc {
         use super::*;
         include!("typed_ipc.rs");
+
+        mod domain_bind_end {
+            include!("domain_bind_end.rs");
+        }
     }
 
     #[cfg(test)]
@@ -1470,6 +1391,11 @@ mod handlers {
         mod buf_rights {
             use super::*;
             include!("ioring_buf_rights.rs");
+        }
+
+        mod call_label {
+            use super::*;
+            include!("ioring_call_label.rs");
         }
 
         mod socket_window {

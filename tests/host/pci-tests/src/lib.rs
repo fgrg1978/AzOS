@@ -446,3 +446,21 @@ fn enumerate_and_format_one_line_per_function() {
     assert!(line.contains("msix=y"), "got: {line}");
     assert!(line.contains("msi=n"), "got: {line}");
 }
+
+/// An AHCI function as QEMU's ich9: BAR 4 is I/O, BAR 5 the registers, and nothing below them.
+#[test]
+fn bar_is_found_by_number() {
+    let mut bus = FakeBus::new();
+    let mut f = FakeFunction::new();
+    f.set_header(0x8086, 0x2922);
+    f.configure_io_bar(4, 0xc040, 0x20, false);
+    f.configure_mem_bar(5, false, false, 0xfebf_1000, 0x1000);
+    bus.put(3, f);
+    let info = probe_function(&mut bus, Bdf::new(0, 3, 0)).unwrap();
+    assert_eq!(info.bar_count, 2);
+    assert_eq!(info.bar(5).map(|b| (b.index, b.kind, b.size)), Some((5, BarKind::Mem32, 0x1000)));
+    assert_eq!((info.bar_len(4), info.bar_len(5)), (0x20, 0x1000));
+    // The first two entries of the packed table are not BARs 0 and 1.
+    assert!(info.bar(0).is_none() && info.bar(1).is_none());
+    assert_eq!(info.bar_len(0), 0);
+}

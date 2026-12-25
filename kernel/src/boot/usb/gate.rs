@@ -22,9 +22,18 @@ impl Prompt for Screen {
         ask(&code, at).then_some(code)
     }
 
+    fn on_screen(&self) -> bool {
+        trusted_screen::on_screen()
+    }
+
     fn withdraw(&mut self) {
         trusted_screen::clear();
     }
+}
+
+/// Whether a code could be drawn and shown now.
+pub(super) fn can_ask() -> bool {
+    azos_crypto::rng::seeded() && trusted_screen::works()
 }
 
 fn ask(code: &Code, at: RootPort) -> bool {

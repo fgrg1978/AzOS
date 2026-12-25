@@ -34,7 +34,7 @@ use azos_input_wire::event::{
     DROPS_OFFSET, FOCUS_OFFSET, REGION_BYTES, RING_CAP, STREAM_CAP, STREAM_CONSOLE, STREAM_DROPS_OFFSET, STREAM_OFFSET,
 };
 pub use azos_input_wire::event::FOCUS_BYTES;
-use azos_rings::region::{RingStep, SpscRing};
+use azos_rings::region::{RingStep, SharedMap, SharedWords, SpscRing};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -56,51 +56,82 @@ fn no_waker(_: u32, _: u32, _: u32) -> u32 {
     0
 }
 
-/// Installed region. `base` is the kernel direct map, 0 until [`install`].
-/// `focus` is the focus page with the stream ring, 0 when there is none and the console holds the keyboard.
+/// The ring termd drains, and the drop counter behind it.
+#[derive(Clone, Copy)]
+struct Events {
+    ring: SpscRing<'static>,
+    page: SharedWords<'static, REGION_BYTES>,
+}
+
+impl Events {
+    fn new(map: SharedMap<'static>) -> Option<Events> {
+        Some(Events { ring: SpscRing::new(map, RING_CAP)?, page: map.words()? })
+    }
+
+    fn drops(&self) -> &'static AtomicU32 {
+        self.page.word::<AtomicU32, DROPS_OFFSET>()
+    }
+}
+
+/// The focus page: the focus word, the stream ring and its drop counter.
+#[derive(Clone, Copy)]
+pub struct Focus {
+    page: SharedWords<'static, FOCUS_BYTES>,
+    stream: SpscRing<'static>,
+}
+
+impl Focus {
+    /// `None` when `map` is shorter than [`FOCUS_BYTES`].
+    pub fn new(map: SharedMap<'static>) -> Option<Focus> {
+        let stream = map.part(STREAM_OFFSET, SpscRing::bytes(STREAM_CAP))?;
+        Some(Focus { page: map.words()?, stream: SpscRing::new(stream, STREAM_CAP)? })
+    }
+
+    /// Whoever holds the devices. 0: the console.
+    fn holder(&self) -> &'static AtomicU32 {
+        self.page.word::<AtomicU32, FOCUS_OFFSET>()
+    }
+
+    fn drops(&self) -> &'static AtomicU32 {
+        self.page.word::<AtomicU32, STREAM_DROPS_OFFSET>()
+    }
+}
+
+/// Installed regions, in the kernel direct map. `events` is `None` until [`install`]. `focus` is `None` when there is no focus
+/// page and the console holds the keyboard.
 #[derive(Clone, Copy)]
 struct Region {
-    base: usize,
-    focus: usize,
+    events: Option<Events>,
+    focus: Option<Focus>,
     obj: u32,
     wake: Waker,
 }
 
-static BASE: SpinLock<Region> = SpinLock::new(Region { base: 0, focus: 0, obj: 0, wake: no_waker });
+static REGION: SpinLock<Region> = SpinLock::new(Region { events: None, focus: None, obj: 0, wake: no_waker });
 
-/// Point the event ring at `base`: at least [`RING_BYTES`] of zeroed, 64-byte
-/// aligned memory the kernel owns for good. The headers are cleared. `focus` is
-/// the focus page (at least [`FOCUS_BYTES`], under the same rules) or 0 when the
-/// build has no input server. `obj` is the reference of that page `wake` uses for
-/// the stream's consumer. Once, at boot, before the input lines are enabled.
-///
-/// # Safety
-/// `base` and `focus` must satisfy the above and stay valid and mapped for the
-/// life of the kernel; the consumers' mappings of them are shared memory by
-/// design.
-pub unsafe fn install(base: usize, focus: usize, obj: u32, wake: Waker) -> bool {
-    if base == 0 || base % 64 != 0 || focus % 64 != 0 {
+/// Point the event ring at `ring`, at least [`RING_BYTES`]. The headers are cleared. `focus` is the focus page (at least
+/// [`FOCUS_BYTES`]) and its reference, which `wake` names for the stream's consumer, or `None` when the build has no input server.
+/// `false` when either is too short, and the second time. Once, at boot, before the input lines are enabled.
+pub fn install(ring: SharedMap<'static>, focus: Option<(u32, SharedMap<'static>)>, wake: Waker) -> bool {
+    let Some(ev) = Events::new(ring) else { return false };
+    let obj = focus.map_or(0, |(obj, _)| obj);
+    let focus_page = focus.and_then(|(_, page)| Focus::new(page));
+    if focus.is_some() && focus_page.is_none() {
         return false;
     }
-    let mut g = BASE.lock();
-    if g.base != 0 {
+    let mut g = REGION.lock();
+    if g.events.is_some() {
         return false;
     }
-    SpscRing { base, cap: RING_CAP }.init();
-    word(base, DROPS_OFFSET).store(0, Ordering::Relaxed);
-    if focus != 0 {
-        word(focus, FOCUS_OFFSET).store(0, Ordering::Relaxed);
-        SpscRing { base: focus + STREAM_OFFSET, cap: STREAM_CAP }.init();
-        word(focus, STREAM_DROPS_OFFSET).store(0, Ordering::Relaxed);
+    ev.ring.init();
+    ev.drops().store(0, Ordering::Relaxed);
+    if let Some(f) = focus_page {
+        f.holder().store(0, Ordering::Relaxed);
+        f.stream.init();
+        f.drops().store(0, Ordering::Relaxed);
     }
-    *g = Region { base, focus, obj, wake };
+    *g = Region { events: Some(ev), focus: focus_page, obj, wake };
     true
-}
-
-fn word(base: usize, off: usize) -> &'static AtomicU32 {
-    // SAFETY: `install` checked the base, the regions are as long as its
-    // contract says and never freed; every offset used is inside them.
-    unsafe { &*((base + off) as *const AtomicU32) }
 }
 
 /// True when the console holds the keyboard and the pointer.
@@ -110,8 +141,8 @@ pub fn console_holds() -> bool {
     if !azos_limits::INPUTD {
         return true;
     }
-    let g = BASE.lock();
-    g.focus == 0 || word(g.focus, FOCUS_OFFSET).load(Ordering::Acquire) == 0
+    let g = REGION.lock();
+    g.focus.is_none_or(|f| f.holder().load(Ordering::Acquire) == 0)
 }
 
 /// The Secure Attention chord was pressed. The focus word goes back to the
@@ -121,9 +152,9 @@ pub fn attention() {
     if !azos_limits::INPUTD {
         return;
     }
-    let g = BASE.lock();
-    if g.focus != 0 {
-        word(g.focus, FOCUS_OFFSET).store(0, Ordering::Release);
+    let g = REGION.lock();
+    if let Some(f) = g.focus {
+        f.holder().store(0, Ordering::Release);
     }
 }
 
@@ -150,20 +181,19 @@ impl Pushed {
     }
 }
 
-/// Push `word` onto the stream ring of the focus page at `focus`. A full ring drops it and counts
+/// Push `word` onto the stream ring of `focus`. A full ring drops it and counts
 /// the drop. `Some(offset)` means the consumer armed a sleep: wake the word at that offset.
 /// Public so the host suite can drive it with `INPUTD` off.
-pub fn stream_push(focus: usize, word: u64) -> Option<u32> {
-    let ring = SpscRing { base: focus + STREAM_OFFSET, cap: STREAM_CAP };
-    match ring.try_push(word) {
+pub fn stream_push(focus: &Focus, word: u64) -> Option<u32> {
+    match focus.stream.try_push(word) {
         RingStep::Blocked => {
-            let d = self::word(focus, STREAM_DROPS_OFFSET);
+            let d = focus.drops();
             // The caller holds the lock, so only one producer updates this.
             d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
             None
         }
         RingStep::Done => None,
-        RingStep::DoneWake { addr } => Some((addr - focus) as u32),
+        RingStep::DoneWake { addr } => Some((addr - focus.page.base()) as u32),
     }
 }
 
@@ -180,9 +210,9 @@ pub fn observe(word: u64, console: bool) {
     if !azos_limits::INPUTD {
         return;
     }
-    let g = BASE.lock();
+    let g = REGION.lock();
     let r = *g;
-    let wake = if r.focus != 0 { stream_push(r.focus, tagged(word, console)) } else { None };
+    let wake = r.focus.and_then(|f| stream_push(&f, tagged(word, console)));
     drop(g);
     if let Some(off) = wake {
         (r.wake)(r.obj, off, 1);
@@ -193,16 +223,13 @@ pub fn observe(word: u64, console: bool) {
 /// `INPUTD` on the stream too. `console` means the console holds the focus,
 /// and the stream copy is tagged as the console's.
 pub fn publish(word: u64, console: bool) -> Pushed {
-    let g = BASE.lock();
+    let g = REGION.lock();
     let r = *g;
-    if r.base == 0 {
-        return Pushed::Lost;
-    }
-    let wake = if azos_limits::INPUTD && r.focus != 0 { stream_push(r.focus, tagged(word, console)) } else { None };
-    let ring = SpscRing { base: r.base, cap: RING_CAP };
-    let pushed = match ring.try_push(word) {
+    let Some(ev) = r.events else { return Pushed::Lost };
+    let wake = r.focus.filter(|_| azos_limits::INPUTD).and_then(|f| stream_push(&f, tagged(word, console)));
+    let pushed = match ev.ring.try_push(word) {
         RingStep::Blocked => {
-            let d = self::word(r.base, DROPS_OFFSET);
+            let d = ev.drops();
             // The caller holds the lock, so only one producer updates this.
             d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
             Pushed::Lost

@@ -2,6 +2,30 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # kernel/src/boot/Kconfig.entropy — Entropy sources and the TPM
 
+config ENTROPY_OUTSIDE_CREDIT
+    bool "Credit entropy that something outside the processor hands over"
+    default n if SECURITY_CONFIDENTIAL
+    default y
+    help
+      The boot loader's seed (device tree, EFI), virtio-rng, the TPM's
+      GetRandom and the seed record on the boot medium reach the kernel
+      through somebody who may have read or chosen them. Under Confidential
+      that somebody is the host the workload is kept apart from, so none of
+      them counts toward a seed: they are mixed, and the `credit` value of
+      their own options below does not exist. n leaves the CPU's
+      instruction (ENTROPY_CPU_SOURCE), and assessed jitter, to seed the
+      pool, so the CPU's is credited at every level: a CPU that lies there
+      could read the keys as well. Mixing never lowers what the pool holds.
+
+config ENTROPY_CREDITED
+    def_bool ENTROPY_CPU_SOURCE_CREDIT || ENTROPY_JITTER_SOURCE_CREDIT || ENTROPY_SEED_SOURCE_CREDIT || \
+             ENTROPY_DT_SEED_CREDIT || ENTROPY_EFI_SEED_CREDIT || ENTROPY_TPM_SOURCE_CREDIT || ENTROPY_RING3_FEED_CREDIT || \
+             (DRV_VIRTIO_RNG_PLACEMENT_KERNEL && ENTROPY_OUTSIDE_CREDIT)
+    help
+      Hidden: some source of this build can seed the pool. A build with
+      ENTROPY_UNSEEDED_FAIL_CLOSED and none is refused: its network would
+      never start.
+
 choice DRV_VIRTIO_RNG_PLACEMENT
     prompt "virtio entropy device (virtio-rng): placement"
     default DRV_VIRTIO_RNG_PLACEMENT_RING3 if DRV_RING3_DEFAULT
@@ -9,8 +33,8 @@ choice DRV_VIRTIO_RNG_PLACEMENT
     help
       Who drives the virtio-rng device (QEMU's `-device virtio-rng-device`,
       a virtio-mmio slot). Both feed the kernel entropy pool what the device
-      delivered; the kernel's read is credited, the ring-3 driver's only as
-      ENTROPY_RING3_FEED says. Not read by any safety decision.
+      delivered; the kernel's read is credited with ENTROPY_OUTSIDE_CREDIT, the
+      ring-3 driver's only as ENTROPY_RING3_FEED says. Not read by any safety decision.
 
     config DRV_VIRTIO_RNG_PLACEMENT_KERNEL
         bool "kernel"
@@ -49,6 +73,7 @@ endchoice
 choice ENTROPY_SEED_SOURCE
     prompt "Persisted entropy seed at boot"
     default ENTROPY_SEED_SOURCE_CREDIT
+    default ENTROPY_SEED_SOURCE_MIX
     help
       Select the trust placed in this board's reserved seed sector. Hardware
       entropy is credited according to its own source settings. Even in
@@ -56,6 +81,7 @@ choice ENTROPY_SEED_SOURCE
 
     config ENTROPY_SEED_SOURCE_CREDIT
         bool "credit: a provisioned seed may seed the pool after durable rotation"
+        depends on ENTROPY_OUTSIDE_CREDIT
     config ENTROPY_SEED_SOURCE_MIX
         bool "mix-only: mix the persisted seed, never credit"
     config ENTROPY_SEED_SOURCE_OFF
@@ -76,6 +102,7 @@ choice ENTROPY_RING3_FEED
         bool "mix-only: mixed, never credited"
     config ENTROPY_RING3_FEED_CREDIT
         bool "credit: counted in full (trust the ring-3 driver as the kernel's)"
+        depends on ENTROPY_OUTSIDE_CREDIT
 endchoice
 
 config RNGDRV_PCI
@@ -154,6 +181,7 @@ choice
     prompt "Device-tree rng-seed as a pool seed source"
     depends on FW_DEVICE_TREE
     default ENTROPY_DT_SEED_CREDIT
+    default ENTROPY_DT_SEED_MIX
     help
       The boot loader supplies /chosen/rng-seed on device-tree systems.
       Credit counts each byte taken toward seeding the pool. Select mix-only
@@ -162,6 +190,7 @@ choice
 
     config ENTROPY_DT_SEED_CREDIT
         bool "Mix and credit the boot loader's seed"
+        depends on ENTROPY_OUTSIDE_CREDIT
     config ENTROPY_DT_SEED_MIX
         bool "Mix without credit"
     config ENTROPY_DT_SEED_OFF
@@ -173,6 +202,7 @@ choice
     depends on X86_BOOT_LIMINE || X86_BOOT_EFI
     default ENTROPY_EFI_SEED_MIX if X86_BOOT_EFI
     default ENTROPY_EFI_SEED_CREDIT
+    default ENTROPY_EFI_SEED_MIX
     help
       The native AzOS EFI stub takes up to 32 bytes from EFI_RNG_PROTOCOL
       as additional pool input, with zero entropy credit. A UEFI loader
@@ -187,7 +217,7 @@ choice
 
     config ENTROPY_EFI_SEED_CREDIT
         bool "Mix and credit the loader's seed"
-        depends on X86_BOOT_LIMINE
+        depends on X86_BOOT_LIMINE && ENTROPY_OUTSIDE_CREDIT
     config ENTROPY_EFI_SEED_MIX
         bool "Mix without credit"
     config ENTROPY_EFI_SEED_OFF
@@ -297,9 +327,39 @@ config TPM
       with a TPM, a few commands at boot (milliseconds each). n: none of
       it is compiled.
 
+choice TPM_ABSENT
+    prompt "No TPM answers at boot"
+    depends on TPM
+    default TPM_ABSENT_REFUSE if SECURITY_CONFIDENTIAL
+    default TPM_ABSENT_RECORD if SECURITY_SEPARATION_STATIC
+    default TPM_ABSENT_GO_ON
+    help
+      What the boot does when the kernel looks for a TPM and finds none, or
+      one that does not start. The boot is then not measured, the TPM root of
+      the keystore does not exist (what is sealed under it stays shut) and
+      the rollback floors are the volume's alone. Every value boots. An image
+      that keeps a floor in the TPM of a measured machine (OTA_FLOOR_TPM_NV
+      with KEYSTORE_TPM_CHAIN) knows it had one: OTA_FLOOR_UNREADABLE then
+      counts as well, the stronger of the two answers, so a TPM taken out
+      costs no less than a broken one.
+
+    config TPM_ABSENT_GO_ON
+        bool "go on"
+    config TPM_ABSENT_RECORD
+        bool "record it: a hardening-fallback record, subject 24"
+    config TPM_ABSENT_REFUSE
+        bool "record it, and take no update in that boot"
+        help
+          A system update, a kernel-only install and a record of the key set
+          are refused: nothing vouches for the floor they would be judged
+          against. Such a machine is updated by writing its medium, or once
+          its TPM answers again.
+endchoice
+
 choice
     prompt "TPM random bytes as a pool seed source"
     default ENTROPY_TPM_SOURCE_CREDIT
+    default ENTROPY_TPM_SOURCE_MIX
     depends on TPM
     help
       The TPM's GetRandom (48 bytes, two commands) is mixed into the
@@ -314,6 +374,7 @@ choice
 
     config ENTROPY_TPM_SOURCE_CREDIT
         bool "credit: mix and credit (trust the TPM)"
+        depends on ENTROPY_OUTSIDE_CREDIT
     config ENTROPY_TPM_SOURCE_MIX
         bool "mix-only: mix, never credit"
     config ENTROPY_TPM_SOURCE_OFF

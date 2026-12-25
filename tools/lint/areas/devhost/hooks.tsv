@@ -3,12 +3,13 @@
 # Runtime hooks defined in files of this area (tools/lint/hooks_lint.py).
 crates/core/devhost/src/block_host.rs	ERASED	-	trait-pending	DeviceHost
 crates/core/devhost/src/block_host.rs	LOOK	-	trait-pending	DeviceHost
+crates/core/devhost/src/block_host.rs	OPENED	-	trait-pending	DeviceHost
 crates/core/devhost/src/block_host.rs	SHOW	-	trait-pending	DeviceHost
 crates/core/devhost/src/block_host.rs	set_install_hooks	kernel/src/boot/install_target.rs	trait-pending	DeviceHost
 crates/core/devhost/src/authority_host.rs	HANDLER	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/denial.rs	SINK	-	trait-pending	DeviceHost
 crates/core/devhost/src/denial.rs	UNTYPED	-	trait-pending	DeviceHost
-crates/core/devhost/src/denial.rs	set_sink	crates/drivers/lx/emul/src/printk.rs,kernel/src/boot/seams.rs	trait-pending	DeviceHost
+crates/core/devhost/src/denial.rs	set_sink	kernel/src/boot/seams.rs	trait-pending	DeviceHost
 crates/core/devhost/src/denial.rs	set_untyped_sink	kernel/src/boot/seams.rs	trait-pending	DeviceHost
 crates/core/devhost/src/frame_host.rs	LEND	-	trait-pending	DeviceHost
 crates/core/devhost/src/frame_host.rs	PRODUCER_WAKE	-	trait-pending	DeviceHost
@@ -23,8 +24,9 @@ crates/core/devhost/src/motor_host.rs	RECEIPT_GATE	-	extension	robot effect prov
 crates/core/devhost/src/volume_host.rs	CHECK_HOOK	-	trait-pending	DeviceHost
 crates/core/devhost/src/volume_host.rs	set_check_hook	kernel/src/boot/azvol.rs	trait-pending	DeviceHost
 crates/drivers/api/src/recovery.rs	SINK	-	trait-pending	azos_records sink
-crates/drivers/api/src/recovery.rs	set_sink	crates/drivers/lx/emul/src/printk.rs,kernel/src/drv_supervisor.rs	trait-pending	azos_records sink
+crates/drivers/api/src/recovery.rs	set_sink	kernel/src/drv_supervisor.rs	trait-pending	azos_records sink
 kernel/src/drv_supervisor.rs	register_block_sink	kernel/src/boot/rt/mod.rs	const	the kernel's own installer: the one composition point, not a seam
 crates/core/devhost/src/effect.rs	INDICATOR	-	trait-pending	mic/camera indicator sink (console today); hmi-audio-01 brings the real indicator
 crates/drivers/api/src/net.rs	TX_KICK	-	trait-pending	NetQueue contract
 crates/core/devhost/src/bus_stale.rs	CLOCK	-	trait-pending	time source of the stale-output check; the clock contract of azos_devif
+crates/core/devhost/src/output_gate.rs	OUTPUT_GATE	-	extension	the effect gate of azos_actuation, which a build without EFFECT_WRITE_AHEAD does not link

@@ -306,6 +306,9 @@ ISA's base window and first line).
 | `Backend::Input` | `virtio-input` | none (inert) | no model in `vmmd`: reads as an empty bus |
 | `Backend::Gpio` | `gpio` | a physical pin | no model in `vmmd`: reads as an empty bus |
 
+The names `virtio-fs` (7), `virtio-gpu` (8), `virtio-snd` (9) and `virtio-vsock` (10) are reserved with their numbers
+(`backend::RESERVED`). A row that lists one is refused, as any unknown name is.
+
 The transport is virtio-mmio version 2 (`VIRTIO_F_VERSION_1` is mandatory, so the net header is
 12 bytes). The guest is untrusted: `virtq.rs` trusts nothing in guest memory (an avail index past
 the queue, a descriptor past the table, a loop, an address outside RAM), and a queue found corrupt
@@ -343,6 +346,7 @@ A guest is a `[guest.NAME]` row of the signed topology.
 | `devices` | The backends, each 1 to 24 bytes of `[A-Za-z0-9_-]`, none twice. Defaults to none. |
 | `passthrough` | Format 8: physical devices named for the guest itself, none twice and none also in `devices`. Parsed, checked and emitted by the topology; the hypervisor core and the monitor do not read it, so no device is handed to a guest. |
 | `static`, `pcpus`, `mem_base` | Format 8: a static partition (its physical CPUs as a mask of `cpus` bits, its memory at a 4 KiB-aligned `mem_base`, overlapping no other static guest). Parsed and checked by the topology; admission does not read them (a static plan comes from `VIRT_STATIC`). |
+| `domain`, `label` | Reserved: a row with either is refused. |
 
 Each key appears at most once; an unknown key is a parse error. The guest's RAM starts at the
 address of the platform's own machine model (`default_ram_base`): `0x8000_0000` on RISC-V,

@@ -16,7 +16,7 @@ fn the_shipped_forkers_and_non_forkers() {
     for img in ["ABICHILD.ELF", "VSBENCH.ELF"] {
         assert_eq!(profile_can_fork(row(img)), cfg!(feature = "personality-foreign"), "{img}: it forks only with the personality");
     }
-    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF", "NTEST.ELF", "IPCTEST.ELF"] {
+    for img in ["GPIODRV.ELF", "REFLEX.ELF", "COMPCLI.ELF", "EPSRV.ELF", "VSSRV.ELF", "UHELLO.ELF", "NTEST.ELF", "NTFILES.ELF", "IPCTEST.ELF"] {
         assert!(!profile_can_fork(row(img)), "{img} cannot fork");
     }
     assert!(profile_named(b"NOSUCH.ELF").is_none());
@@ -44,10 +44,10 @@ fn native_profiles_exclude_foreign_calls() {
 }
 
 /// A Linux image's row is compiled only with the option that runs the image. Run under `--no-default-features`.
-#[cfg(not(any(feature = "personality-linux", feature = "lx-server")))]
+#[cfg(not(feature = "personality-linux"))]
 #[test]
 fn native_table_names_no_linux() {
-    for img in ["LXHELLO.ELF", "LXTHR.ELF", "LXSRV.ELF"] {
+    for img in ["LXHELLO.ELF", "LXTHR.ELF"] {
         assert!(profile_named(img.as_bytes()).is_none(), "{img} has a row in a native build");
     }
 }

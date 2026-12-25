@@ -7,6 +7,7 @@
 //! Per process, the [`PROCS`] entry [`State`] names holds the descriptor table (console, `Cap<File>`, pipe regions, open directories), the working directory, and the signal actions and mask. The umask is `crate::linux_native`'s. The entry is written at spawn ([`proc_init`], [`proc_set_startup`]) and dropped at `exit_group`. An entry whose task is gone is reused.
 //! The entry is the process's, keyed by the group leader's TID, and every thread reaches it. `clone` in the fork and vfork shapes and `execve` of a Linux image are answered. `posix_spawn`'s `CLONE_VM | CLONE_VFORK` child with a stack is not. Anything outside `azos_linux_abi::TABLE` is `-ENOSYS` and is reported.
 
+use azos_mm::uaccess::Pod;
 use azos_abi::cap::{ty, CapHandle};
 use azos_abi::fs::Place;
 use azos_arch::PAGE_SIZE;
@@ -270,8 +271,10 @@ fn neg(e: i64) -> i64 {
     -e
 }
 
-fn put_user(ptr: u64, bytes: &[u8]) -> bool {
-    ptr != 0 && azos_sched::UserSlice::<u8>::new(ptr, bytes.len()).write_from(bytes).is_ok()
+/// Linux answers `EFAULT` for a user copy that fails for any reason, a page with no memory to back it included, so this
+/// layer keeps one bit of the copy's [`azos_sched::UserError`].
+fn put_user<T: Pod>(ptr: u64, v: &[T]) -> bool {
+    ptr != 0 && azos_sched::UserSlice::<T>::new(ptr, v.len()).write_from(v).is_ok()
 }
 
 pub(crate) const GETRANDOM_NR: u64 = match lx::Arch::native() {
@@ -283,12 +286,23 @@ pub(crate) const GETRANDOM_NR: u64 = match lx::Arch::native() {
 pub(crate) fn sys_getrandom(ptr: u64, len: u64, flags: u64) -> i64 {
     lx::random::getrandom::<{ PAGE_SIZE }>(
         ptr, len, flags as u32, azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED,
-        crate::entropy::kernel_fill_hook(), put_user,
+        crate::entropy::kernel_fill_hook(), put_user::<u8>,
     )
 }
 
-fn get_user(ptr: u64, bytes: &mut [u8]) -> bool {
-    ptr != 0 && azos_sched::UserSlice::<u8>::new(ptr, bytes.len()).read_into(bytes).is_ok()
+/// The one native answer for a failed user copy, whatever kept the page out: `EFAULT` once translated.
+fn copy_fault(_: azos_sched::UserError) -> i64 {
+    azos_abi::error::Status::Fault.to_syscall_ret()
+}
+
+/// As [`put_user`].
+fn get_user<T: Pod>(ptr: u64, v: &mut [T]) -> bool {
+    ptr != 0 && azos_sched::UserSlice::<T>::new(ptr, v.len()).read_into(v).is_ok()
+}
+
+/// Before what a failed [`put_user`] would lose is consumed.
+fn user_writable(ptr: u64, len: usize) -> bool {
+    ptr != 0 && azos_sched::UserSlice::<u8>::new(ptr, len).prepare_write().is_ok()
 }
 
 fn get_u64(ptr: u64) -> Option<u64> {
@@ -324,7 +338,7 @@ fn resolve(dirfd: u64, path_ptr: u64) -> Result<NameAndPath, i64> {
         return Err(neg(le::EFAULT));
     }
     let mut paths = NameAndPath::empty();
-    paths.copy(path_ptr).map_err(|e| lx::errno_from_native(e, le::EFAULT))?;
+    paths.copy_as(path_ptr, copy_fault).map_err(|e| lx::errno_from_native(e, le::EFAULT))?;
     let path = paths.name();
     if path.is_empty() {
         return Err(neg(le::ENOENT));
@@ -604,7 +618,7 @@ fn dispatch_slow(num: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64)
             let Some(pin) = azos_sched::task_cpu_affinity(tid) else { return neg(le::ESRCH) };
             let online = azos_sched::smp::NUM_ONLINE_CPUS.load(core::sync::atomic::Ordering::Acquire);
             let words = lx::cpu_set::<WORDS>(pin, online);
-            if put_user_words(a2, &words) { (WORDS * 8) as i64 } else { neg(le::EFAULT) }
+            if put_user(a2, &words) { (WORDS * 8) as i64 } else { neg(le::EFAULT) }
         }
         nr::PRCTL => match a0 {
             // PR_SET_NAME, PR_GET_NAME.
@@ -691,15 +705,15 @@ fn sys_write(fd: u64, buf: u64, count: u64) -> i64 {
     match e.kind {
         Kind::Console => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(crate::handlers::console_write_user(buf, n), le::EFAULT)
+            lx::copy_from_native(crate::handlers::console_write_user(buf, n))
         }
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::errno_from_native(write_file(&e, |place| crate::handlers::sys_file_write_at(e.syscall_word(), buf, n, place.word())), le::EPERM)
+            lx::errno_from_native(write_file(&e, |place| crate::handlers::sys_file_write_as(e.syscall_word(), buf, n, place.word(), copy_fault)), le::EPERM)
         }
         Kind::Pipe => {
             let mut k = core::mem::MaybeUninit::<[u8; IO_MAX]>::uninit();
-            let Some(k) = crate::handlers::bounce_from_user(&mut k, buf, n as usize) else { return neg(le::EFAULT) };
+            let Ok(k) = crate::handlers::bounce_from_user(&mut k, buf, n as usize) else { return neg(le::EFAULT) };
             pipe_write(&e, k)
         }
         Kind::Dir => neg(le::EISDIR),
@@ -719,14 +733,14 @@ fn sys_read(fd: u64, buf: u64, count: u64) -> i64 {
         Kind::Console => console_read(buf, n),
         Kind::Handle => {
             reach(k::SYS_INVOKE);
-            lx::read_from_native(read_file(&e, |at| crate::handlers::sys_file_read_at(e.syscall_word(), buf, n, at)), le::EPERM)
+            lx::read_from_native(read_file(&e, |at| crate::handlers::sys_file_read_as(e.syscall_word(), buf, n, at, copy_fault)), le::EPERM)
         }
         Kind::Pipe => {
             let n = n as usize;
             if n == 0 {
                 return 0;
             }
-            if !azos_sched::user_range_prepare_write(buf as usize, n) {
+            if !user_writable(buf, n) {
                 return neg(le::EFAULT);
             }
             let mut k = core::mem::MaybeUninit::<[u8; IO_MAX]>::uninit();
@@ -881,7 +895,7 @@ impl lx::iov::IovMem for UserIov {
         put_user(base, src)
     }
     fn writable(&mut self, base: u64, len: usize) -> bool {
-        base != 0 && azos_sched::user_range_prepare_write(base as usize, len)
+        user_writable(base, len)
     }
 }
 
@@ -1301,7 +1315,7 @@ fn sys_pipe2(fds_ptr: u64, flags: u64) -> i64 {
         return neg(le::EINVAL);
     }
     // `int fds[2]` is 8 bytes, checked before anything is made.
-    if fds_ptr == 0 || !azos_sched::user_range_prepare_write(fds_ptr as usize, 8) {
+    if !user_writable(fds_ptr, 8) {
         return neg(le::EFAULT);
     }
     // The region is a memory object (the native `SYS_MO_CREATE`'s authority), under the same creation gate.
@@ -1502,6 +1516,12 @@ fn futex_answer(r: i64) -> i64 {
     lx::errno_from_native(r, le::EPERM)
 }
 
+/// A futex word's page brought in, failed for any reason as Linux fails it: `EFAULT` (see [`put_user`]). Mapped here, not in
+/// [`futex_answer`]: a full PI table is a real `ENOMEM`.
+fn lx_settle(uaddr: u64) -> Result<(), azos_sched::UserError> {
+    crate::vdso_notify::futex_settle(uaddr).map_err(|_| azos_sched::UserError::Fault)
+}
+
 /// An absolute futex deadline `ns`, on `CLOCK_REALTIME` if `realtime` and on the monotonic clock otherwise, in the timer ticks the waits count. The real clock is the monotonic one plus the published real offset and rate: the deadline is converted at the rate in force now.
 fn abs_deadline_ticks(ns: u64, realtime: bool) -> u64 {
     let mono = if realtime { azos_mm::vdso::clock_offsets().mono_of_real(ns) } else { ns };
@@ -1542,11 +1562,11 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
             }
             reach(k::SYS_FUTEX_WAIT);
             if let Err(e) = crate::vdso_notify::futex_precheck(uaddr, val as u32) {
-                return futex_answer(e);
+                return lx::copy_from_native(e);
             }
             futex_answer(azos_sched::futex::wait(
                 &|| futex_look(uaddr, private),
-                &|| crate::vdso_notify::futex_settle(uaddr),
+                &|| lx_settle(uaddr),
                 val as u32,
                 deadline,
             ))
@@ -1587,7 +1607,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 Some(key) => Some((key, 0)),
                 None => futex_look(uaddr, private),
             };
-            let settle = || crate::vdso_notify::futex_settle(uaddr);
+            let settle = || lx_settle(uaddr);
             // Linux answers woken + requeued for both ops; the wake half rings the source word's doorbell, as a `FUTEX_WAKE` does.
             let ring = &crate::vdso_notify::ring_word;
             match azos_sched::futex::requeue_user(&look, &settle, to, nr_wake as u32, nr_requeue as u32, cmp, ring) {
@@ -1605,7 +1625,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 Err(e) => return e,
             };
             let look = || futex_look(uaddr, private);
-            let settle = || crate::vdso_notify::futex_settle(uaddr);
+            let settle = || lx_settle(uaddr);
             if cmd == FUTEX_WAIT_REQUEUE_PI {
                 // Absolute, on the clock the flag names, as `FUTEX_LOCK_PI2`'s.
                 let deadline = if timeout == 0 {
@@ -1620,7 +1640,7 @@ fn sys_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u64
                 };
                 reach(k::SYS_FUTEX_WAIT);
                 if let Err(e) = crate::vdso_notify::futex_precheck(uaddr, val as u32) {
-                    return futex_answer(e);
+                    return lx::copy_from_native(e);
                 }
                 return futex_answer(azos_sched::futex::wait_requeue_pi(&look, &settle, to, val as u32, deadline, &word, azos_sync::pi_futex::Names::LinuxTid));
             }
@@ -1717,11 +1737,12 @@ impl azos_sched::futex::PiWord for LxPiWord {
             LxPiWord::User(w) => w.cmpxchg(expected, new),
         }
     }
-    fn fault_in(&self) -> bool {
-        match self {
+    fn fault_in(&self) -> Result<(), azos_sched::UserError> {
+        let r = match self {
             LxPiWord::Shm(w) => w.fault_in(),
             LxPiWord::User(w) => w.fault_in(),
-        }
+        };
+        r.map_err(|_| azos_sched::UserError::Fault)
     }
 }
 
@@ -2126,14 +2147,6 @@ fn sys_kill(pid: i64, s: u64) -> i64 {
 /// The frame being built or read back, as words, one at a time. A frame is built or read at a return to user mode, short and free of waits.
 static FRAME_BUF: SpinLock<[u64; sig::FRAME_WORDS_MAX]> = SpinLock::new([0; sig::FRAME_WORDS_MAX]);
 
-fn put_user_words(ptr: u64, w: &[u64]) -> bool {
-    ptr != 0 && azos_sched::UserSlice::<u64>::new(ptr, w.len()).write_from(w).is_ok()
-}
-
-fn get_user_words(ptr: u64, w: &mut [u64]) -> bool {
-    ptr != 0 && azos_sched::UserSlice::<u64>::new(ptr, w.len()).read_into(w).is_ok()
-}
-
 /// End the current task's process as signal `s`'s default does. The whole thread group goes (`exit_group` stops every other member), with the note of a stop it was asked for (`lx::stop`'s reason for `s`), and a Linux parent's `wait4` sees the child killed by `s`. At a return to user mode, a safe point where no lock is held.
 fn die_by_signal(s: u32) -> ! {
     let me = azos_sched::current_task_tid();
@@ -2184,10 +2197,10 @@ pub fn on_return_to_user(
         let n = sig::head_words(a);
         let restored = {
             let mut buf = FRAME_BUF.lock();
-            match get_user_words(sp, &mut buf[..n]).then(|| sig::read_frame_below(a, &buf[..n], azos_sched::process::USER_STACK_TOP as u64)).flatten() {
+            match get_user(sp, &mut buf[..n]).then(|| sig::read_frame_below(a, &buf[..n], azos_sched::process::USER_STACK_TOP as u64)).flatten() {
                 Some((r, mask, true)) => {
                     let f = sig::fp_words(a);
-                    get_user_words(sp + 8 * f.start as u64, &mut buf[f.clone()]).then(|| {
+                    get_user(sp + 8 * f.start as u64, &mut buf[f.clone()]).then(|| {
                         fp_load(&buf[f]);
                         (r, mask)
                     })
@@ -2259,12 +2272,12 @@ pub fn on_return_to_user(
                     let mut buf = FRAME_BUF.lock();
                     let fp = fp_save(&mut buf[sig::fp_words(a)]);
                     match sig::write_frame(a, &mut buf[..], ctx, saved, &info, fp) {
-                        Some(n) => put_user_words(base, &buf[..n]),
+                        Some(n) => put_user(base, &buf[..n]),
                         None => false,
                     }
                 } && (a != lx::Arch::Aarch64
                     // The frame record {fp, lr} after the ucontext.
-                    || put_user_words(base + 8 * sig::a64_frame_record_word() as u64, &[ctx.gpr[29], ctx.gpr[30]]));
+                    || put_user(base + 8 * sig::a64_frame_record_word() as u64, &[ctx.gpr[29], ctx.gpr[30]]));
                 if !ok {
                     // The stack cannot take the frame: `SIGSEGV`'s default.
                     die_by_signal(11);

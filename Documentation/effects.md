@@ -18,13 +18,70 @@ that principal is allowed. Every refusal leaves a decision record that
 **Bus actuators.** A device on an I2C or SPI bus that moves something (a motor controller, a servo driver) is marked
 `class = "actuator"` in the grant that names it. Only an actuation row may write it: the topology refuses any other
 ring-3 row a `WRITE` grant of it, and the kernel's I2C and SPI servers refuse and record a write from a caller whose row
-is not one, whatever its capability says. The record names the row, the device and the operation, never the bytes.
+is not one, whatever its capability says: by `write`, by a `transfer` that sends, and by every SPI operation that puts
+bytes on the wire. An I2C `read` sends a register byte first, which on a part with one register is its output, so on a
+marked device it asks what a write does, and so does the probe of `detect`, which sends none. A `transfer` that sends
+nothing only observes. The record names the row, the device and the operation, never the bytes.
 A row that runs on a period declares `period_us`, `stale_after_us` and `safe_op`; a periodic row with no safe operation
 is not admitted. Each admitted write of such a row to a marked device stamps the row. When `stale_after_us` pass with
 no write, the system watchdog's pass finds the output stale and the flusher runs the row's `safe_op` on each marked device
 the row may write, once per stale output, and records each with `Rule::SafeState` (cause 6, stale output). Which function
 a `safe_op` name runs is the device driver's to register; a name nobody registered is refused and recorded, and the
-device stays as it was.
+device stays as it was. The span is time awake, and a suspend does not wait for it: once the rows are frozen nobody can
+renew an output, so each one goes to its safe state then, and again when a partial wake ends.
+
+**Marked outputs.** A pin or a PWM channel that moves something (a relay, a valve, a servo) is marked by a device row
+whose `safe_state` says the level it rests at:
+
+```toml
+[device.gpio.22]
+match = "dt:vendor,valve"
+safe_state = "low"      # or "high"
+```
+
+`gpio.N`, `gpio.C.N`, a range of either and `pwm.N` can be marked. An operation on a marked pin, channel or bus device, by
+a call or by a ring entry, goes through the effect gate as a wheel's does (`KIND_OUTPUT`):
+
+- A **move** needs an actuation row, no containment, no latched e-stop, a record, and the envelope of the data behind it:
+  how far the operation drives the output from its rest, in percent, may not exceed the level's ceiling. A refusal's
+  record names the task and the label, so an agent's request is seen as the agent's.
+- A **stop**, an operation that leaves the output at its rest, needs `WRITE` on it and nothing else. It lands under
+  containment, under a latched e-stop and for a task whose row may not move the output. It always reaches the driver. It
+  is recorded once: the same stop again, with no move admitted in between, adds no record, so a task that may only stop
+  cannot fill the recorder that every move needs. It is recorded again when the device's answer changes (a stop that
+  failed and then lands, or the other way round) and when the record of the first one found no room.
+
+A pin is at 0 or 100 %. A duty counts as its part of the period, from the end the channel rests at. A change of
+direction or of period counts as a full move, and so does enabling a channel that is not at its rest: another thread may
+set its duty meanwhile. A channel enabled at its rest is looked at again afterwards, and the next stop is recorded if it
+moved. A range of pins is judged on the marked pin it moves the most. The kernel does not know what bytes on a bus ask
+of a device, so every write to a marked one is a full move but the one the row's `safe_op` recognises
+(`SafeOp::is_safe`), which is a stop. An agent held to an envelope below `Full` therefore moves no marked bus device at
+all. A row with no `safe_op` that a driver registered has no stop the kernel would see: the latch does not refuse its
+writes, since one of them may be the stop, and containment and the envelope do.
+
+An output nobody marks (a LED, a sensor register) asks its capability and nothing else. What it pays is the look for a
+mark: each write of a pin or a channel walks the topology's device rows, and each I2C or SPI operation that sends bytes
+walks its grants.
+
+The boot names a device row that reads as a mark and is none (a bus device, a name that is no pin or channel, a
+`safe_state` that is neither word). Without `EFFECT_WRITE_AHEAD` a marked output asks its caller's row and is not held
+to the envelope or the latch, and the boot says so.
+
+What this does not do: the e-stop refuses the moves that follow it and does not itself drive a marked pin, channel or bus
+device to its rest. An output the stop must cut is a wheel, an ESC or a payload actuator, whose driver the stop calls. The
+interfaces that act on the world, and what each is asked:
+
+| Interface | Asked for the label | Why |
+|-----------|---------------------|-----|
+| `Motor` | yes | `KIND_MOTOR` |
+| `Gpio`, `Pwm`, `I2c`, `Spi` | on a marked output | `KIND_OUTPUT` |
+| ESC, payload | by the gate | `KIND_ESC`, `KIND_PAYLOAD`: the kernel issues them, no ring-3 interface drives them |
+| `Buzzer` | no | a sound, on a channel of its own |
+| `Can`, `Uart` | no | the topology has no mark for a frame or a port; the `WRITE` right decides, and containment refuses a CAN frame |
+| `Power`, `Flight`, `Behavior` | no | the `WRITE` right decides; a machine that is armed to fly refuses to power off |
+| `Config` | yes | `KIND_CONFIG_WRITE` |
+| `Ota` | staging and the slot switch | `KIND_OTA_APPLY`; a rollback asks the `WRITE` right |
 
 **Who may cause an effect.** The caller first resolves a capability. For the
 kernel-hosted `Motor` interface, one wheel is one endpoint (`motor.0`,
@@ -86,6 +143,7 @@ recorder stores: bytes 0..16 hold those words and bytes 16..20 the permit id
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
 | `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
 | `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle below the last recorded one is `Safe` (0 is the ESC's safe state), a channel a wheel owns is refused, and a move is recorded when it is 5 % or more from the last recorded throttle. A raise that finds no room for its record is not made: the motor gets the part of it that needs none (under 5 %), and a warning counts it. While the recorder stays full a motor that made a large correction comes back only that far, which costs a multirotor balance |
+| `KIND_OUTPUT`      | 22    | a pin, a PWM channel or a bus device the topology marks as an actuator: the subject is the interface, `a0` the badge, `a1` how far from its rest it is driven, in percent; at rest it is `Safe` |
 
 | `Class`      | Meaning                                                            | Refused when it cannot be recorded |
 |--------------|--------------------------------------------------------------------|------------------------------------|
@@ -116,7 +174,9 @@ shows it undecoded): it never skips the word and reads the effect as unpermitted
 because a record whose permit was dropped would look like an effect nothing
 approved. The intent hash is 32 bytes of SHA-256, held by the permit; a second
 record of kind `LOG_EVT_EFFECT_INTENT` (reserved, no writer) will carry the id
-and the first 16 bytes of the hash, so the two records pair by the id. A record
+and the first 16 bytes of the hash, so the two records pair by the id. Two more
+kinds named by the id are reserved, with no writer (`LOG_EVT_EFFECT_ACTION`,
+`LOG_EVT_EFFECT_STEP`; [abi.md](abi.md#places-kept)). A record
 that carries an id belongs to a flight-recorder file of version 3 or later
 (`EFFECT_RECORD_RESERVED_PERMIT`); version 2, the current one, never has one. The
 decision record needs no new field for it: the capability a decision is about
@@ -606,6 +666,44 @@ shared by every domain with an actuator.
   latched, the serial follows the highest name, and the floor and the pin are
   what the newest file carries. A source that keeps no stop state decides from
   the log files, newest first.
+- The two files have a checksum and no secret, so whoever takes the medium out can
+  write an older pair back or make one. With Kconfig `STOP_STATE_TPM` (on above the
+  General posture), in an image that declares a measured boot chain
+  (`KEYSTORE_TPM_CHAIN`), an NV extend index of the TPM (`0x0150000A`) vouches for
+  them. A change of the latch, the floor or the pin is then written to one copy, the
+  one the index does not vouch for, together with the value the index holds; it is
+  durable, and reported so, at that point. A task of its own extends the index afterwards
+  (`stop_state_vouch`), with no claim of the recorder held, so no stop and no flush waits
+  for the TPM.
+- Boot believes the newest copy when the index holds what that copy was written over
+  extended by its facts, and the other copy checks out or is missing. Everything else starts the
+  machine latched and distrusted: a change cut before the index took it, an older pair
+  written back, a copy made elsewhere, a damaged one, a medium erased after the index was
+  used, an index left behind by a loader or kernel update, and a TPM that is gone. The
+  floor and the pin then come from the copy the index still vouches for, or are none, so
+  a forged copy can stop the machine and nothing else.
+- A distrusted start may have a floor behind warrants somebody recorded, and the first
+  arming of a start is always the same number. So the latch moves to an arming number drawn
+  from the entropy pool (`distrust_recorded_warrants`), which the status shows and the
+  operator signs, and hold releases and relaxations, which name no arming, are refused
+  (`ReleaseDenial::Distrusted`) until that release. With no entropy yet no warrant is
+  taken. Nothing is extended before the release either, so the start after it is distrusted
+  as well. The release raises the floor above what was recorded and, where the index was
+  lost, defines it again. Without a TPM each start takes one release.
+- A start with no volume to read is latched and distrusted too: a disk whose volume does
+  not mount or fails its check (`FS_CHECK_FAILED_REFUSE`) may hold a stop, and so may a disk
+  that is missing from a machine whose TPM keeps the index. So does a boot partition that
+  the loader named (the firmware's word, or `azos.part=`) and that no disk, or more than one,
+  holds: a full copy of the boot disk plugged in beside it is enough. A machine with no disk,
+  no named partition and no index starts released. The latch holds the actuators and nothing else, so the rest of the
+  system comes up. The operator key is in the signed topology of the volume, and a release
+  is recorded before it frees anything, so this start takes no release. Put the volume
+  back, or repair it, and restart: that start reads the stop state and, if it is latched,
+  takes the signed release. A volume made new has no stop state: without an index the
+  machine then starts released, and with one that was used the start takes one signed release.
+- Whoever holds the TPM's owner authority can delete the index: the files then start the
+  machine latched, and with a blank medium as well it passes for a new machine. In an image that
+  declares no measured chain the files are taken at their word.
 - The recorder's current file can still end under it (a medium that went, a
   handle the file layer ended). The next write or sync answers
   `LogStorageError::Gone`, and the recorder goes on in the next serial in the
@@ -1039,8 +1137,8 @@ The row's `level` is a ceiling (`azos_common::envelope`):
   changes; a refusal answers `Denied`, and a delete that finds nothing to delete
   asks nothing.
 * **Egress** is a socket's first packet to a destination that is not this node
-  (never asked about: for IPv4 loopback and the node's own addresses, for IPv6
-  `::1`): the connect, or an unconnected `sendto` once per change of
+  (never asked about: for IPv4 loopback and the node's own addresses; a dial to `::1`
+  is refused): the connect, or an unconnected `sendto` once per change of
   destination (the socket remembers the last destination it was cleared to); an
   IPv6 socket is asked once, at its connect. A name a program has the
   kernel's resolver look up counts as its datagram to the name server
@@ -1261,8 +1359,8 @@ For a reversible effect this is the first check `issue` makes:
 | Meet        | What the gate allows                                                              |
 |-------------|-----------------------------------------------------------------------------------|
 | `Full`      | no restriction                                                                    |
-| `Cautious`, `Slow` | the effect must fit the level's ceiling. A motor effect's duty percent (`a1`) may not exceed `ENVELOPE_DUTY_CAP_PCT` for the level (100, 70, 30, 0 for `Full` to `Contained`); an envelope-row kind is held to the level's own ceiling (the tables above); a SoC kind has no magnitude to compare and passes |
-| `Contained` | no reversible effect but a motor effect at duty 0 (the level's cap)               |
+| `Cautious`, `Slow` | the effect must fit the level's ceiling. The percent (`a1`) of a motor, an ESC or a marked output may not exceed `ENVELOPE_DUTY_CAP_PCT` for the level (100, 70, 30, 0 for `Full` to `Contained`); an envelope-row kind is held to the level's own ceiling (the tables above); a SoC kind has no magnitude to compare and passes |
+| `Contained` | no reversible effect but one at 0 % (the level's cap)               |
 
 The gate admits or refuses; it never rewrites an effect, so an issuer whose
 effect is refused for its duty retries lower. The refusal is `Why::Provenance`
@@ -1287,9 +1385,18 @@ over a wire. Between two sockets of the node over IPv4 it carries only the
 `system`, `service` or `user`: the reader learns what was read, not who sends. A
 stream keeps every label its sending connection has sent with. Once data leaves
 the node its frames say nothing of the sender, so another node reads it as
-`remote`. A send of an io_ring entry has the label its owner has when the pass
-runs it, so an owner that answers an IPC request before the pass has run sends
-that request's data without the request's label. Bytes a task places in memory another task maps (a pipe, a shared
+`remote`. An io_ring entry has the label its owner had when it published it: a
+send, a connect or a call ordered while the owner served an agent is judged as
+the agent's, whichever task runs the pass and whatever the owner does by then.
+The kernel does not see an entry published, so the label is what the owner works
+on when the pass runs and every kind with an envelope, `agent` and `remote` it
+went on from since the queue last ran empty. A ring is the process's and a scope
+the thread's: every thread of the process counts. A control loop therefore does
+not share a process's ring with a thread that serves agents: while that thread
+works on an agent's request, or until the queue next runs empty, the loop's
+drives are judged as the agent's too, and its stops still land. The loop makes
+its calls directly (`SYS_IPC_CALL`), which carry its own scope alone, or runs in
+a process of its own, with a ring of its own. Bytes a task places in memory another task maps (a pipe, a shared
 region, a mapped file) or in a file another task reads later carry no label: the
 reader's scope is its own. A pipe is read and written without entering the
 kernel, by design, so a label per write would cost the call the pipe exists to
@@ -1299,8 +1406,8 @@ through such a channel, the topology does not grant that channel between the
 agent's row and the row that issues the effect.
 
 Source: `crates/core/abi/src/ipc_msg.rs` (`LABEL_*`, `LABEL_KNOWN`,
-`principal_bit`, `send_label`, `MsgDesc`), `crates/core/ipc/src/endpoint.rs`
-(`label`, including `outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `envelope_of`,
+`principal_bit`, `send_label`, `MsgDesc`), `crates/core/ipc/src/endpoint/label.rs`
+(`outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `envelope_of`,
 `provenance_of`), `crates/net/stack/src/socket.rs` (`Use::carrying`),
 `crates/net/stack/src/tcp/provenance.rs`, `crates/core/topology/src/types.rs` (`PrincipalKind`,
 `Envelope`), `crates/core/syscall/src/topo_sched.rs`,

@@ -134,12 +134,6 @@ fn lazy_refusal_names_its_rule() {
     assert_eq!(why(&t, 1), Some(LazyRefusal::NoEndpoint));
     assert_eq!(why(&t, 2), Some(LazyRefusal::NotStarted));
     assert_eq!(why(&t, 3), Some(LazyRefusal::OnceOnly));
-    #[cfg(feature = "foreign-drivers-lx")]
-    {
-        let mut linux = t.tasks()[0];
-        linux.lx_class = azos_topology::MaybeStr::from_bytes(b"net");
-        assert_eq!(t.lazy_refusal(&linux), Some(LazyRefusal::NotStartable), "a Linux class row");
-    }
     assert!(t.set_last_task_lazy().is_err());
     t = Topology::empty();
     assert_eq!(t.set_last_task_lazy(), Ok(false));

@@ -8,7 +8,7 @@ use azos_inspect_lib::{str_in, u64_in, Error, NodeId, Reader, Str, Value};
 use azos_abi::call_error::FsError;
 
 use crate::scratch::{self, List, Scratch};
-use crate::tree::{ARGS_MAX, MAX_COMPONENTS, MODULES_MAX};
+use crate::tree::MAX_COMPONENTS;
 
 /// One row of the plan, copied out of the tree.
 #[derive(Clone, Copy)]
@@ -19,30 +19,13 @@ pub struct PlanRow {
     pub needs: Str,
     pub dir: Str,
     pub path: Str,
-    pub modules: Args,
     /// Row number in the topology. A wake event names the row by this.
     pub row: u32,
     pub lazy: bool,
     /// `install = deferred`: its image may arrive later.
     pub deferred: bool,
-    /// The kernel can start it, and the module list fits.
+    /// The kernel can start it.
     pub start: bool,
-}
-
-/// Arguments as the manager passes them: the `modules/<n>` strings of the
-/// component, separated by spaces.
-#[derive(Clone, Copy)]
-pub struct Args {
-    b: [u8; ARGS_MAX],
-    n: usize,
-}
-
-impl Args {
-    const EMPTY: Args = Args { b: [0; ARGS_MAX], n: 0 };
-
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.b[..self.n]
-    }
 }
 
 /// The plan as read: every listed row, and whether that read was whole.
@@ -62,17 +45,17 @@ impl Plan {
 
 /// Read the plan and the scratch of every row this manager starts. `whole`
 /// when every listed row was kept and every listed scratch was whole. `note`
-/// hears of a row kept but not started, or a scratch not kept, and why.
+/// hears of a scratch not kept, and why.
 pub fn read(r: &Reader<'_>, plan: &mut Plan, scratch: &mut List, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<(), Error> {
     (plan.n, plan.whole) = (0, false);
     *scratch = List::EMPTY;
-    let rows_whole = read_components(r, plan, note)?;
+    let rows_whole = read_components(r, plan)?;
     plan.whole = read_scratch(r, plan, scratch, note)? && rows_whole;
     Ok(())
 }
 
 /// Read `components/` into `plan`. Whether every listed row was kept.
-fn read_components(r: &Reader<'_>, plan: &mut Plan, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<bool, Error> {
+fn read_components(r: &Reader<'_>, plan: &mut Plan) -> Result<bool, Error> {
     let Some(dir) = r.lookup("components")? else { return Ok(false) };
     let (mut listed, mut over, mut err) = (0u64, false, None);
     r.children(dir, &mut |info, v| {
@@ -80,7 +63,7 @@ fn read_components(r: &Reader<'_>, plan: &mut Plan, note: &mut dyn FnMut(&[u8], 
             return;
         }
         listed += 1;
-        match read_row(r, info.id, note) {
+        match read_row(r, info.id) {
             Ok(row) if plan.n < MAX_COMPONENTS => {
                 plan.rows[plan.n] = Some(row);
                 plan.n += 1;
@@ -95,47 +78,14 @@ fn read_components(r: &Reader<'_>, plan: &mut Plan, note: &mut dyn FnMut(&[u8], 
     Ok(!over && u64_in(r, dir, "rows")? == Some(listed))
 }
 
-fn read_row(r: &Reader<'_>, id: NodeId, note: &mut dyn FnMut(&[u8], &[u8])) -> Result<PlanRow, Error> {
+fn read_row(r: &Reader<'_>, id: NodeId) -> Result<PlanRow, Error> {
     let s = |p| str_in(r, id, p).map(|v| v.unwrap_or(Str::EMPTY));
     let image = s("image")?;
     let row = u64_in(r, id, "row")?.and_then(|v| u32::try_from(v).ok()).ok_or(Error::Corrupt)?;
-    let mut start = u64_in(r, id, "start")? == Some(1);
-    let modules = read_modules(r, id)?.unwrap_or_else(|| {
-        if start {
-            note(image.as_bytes(), b"module list longer than a server is handed: not started");
-        }
-        start = false;
-        Args::EMPTY
-    });
+    let start = u64_in(r, id, "start")? == Some(1);
     let lazy = u64_in(r, id, "lazy")? == Some(1);
     let deferred = s("install")?.as_bytes() == b"deferred";
-    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, path: s("path")?, modules, row, lazy, deferred, start })
-}
-
-/// Module list of the component at `row`, or `None` when it is longer than a
-/// server is handed ([`MODULES_MAX`]). That row is not started.
-/// Starting it with part of the list would be the wrong server.
-fn read_modules(r: &Reader<'_>, row: NodeId) -> Result<Option<Args>, Error> {
-    let mut a = Args::EMPTY;
-    let Some(dir) = r.lookup_in(row, "modules")? else { return Ok(Some(a)) };
-    let (mut count, mut fits) = (0usize, true);
-    r.children(dir, &mut |_, v| {
-        let (Value::Str(m) | Value::Bytes(m)) = v else { return };
-        let m = m.as_bytes();
-        let sep = usize::from(a.n != 0);
-        count += 1;
-        fits &= (1..=MODULES_MAX).contains(&count);
-        let end = a.n + sep + m.len();
-        match a.b.get_mut(a.n..end) {
-            Some(at) if fits => {
-                at[..sep].fill(b' ');
-                at[sep..].copy_from_slice(m);
-                a.n = end;
-            }
-            _ => fits = false,
-        }
-    })?;
-    Ok(fits.then_some(a))
+    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, path: s("path")?, row, lazy, deferred, start })
 }
 
 /// Each listed scratch: the first of every row of `plan` that the kernel

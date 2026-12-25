@@ -6,10 +6,8 @@
 # path	sites
 crates/core/caps/src/cap_store.rs	5
 crates/core/caps/src/seccomp.rs	1
-crates/core/syscall/src/file_ops.rs	1
-crates/core/syscall/src/handlers.rs	13
+crates/core/syscall/src/handlers.rs	8
 crates/core/syscall/src/module_ops.rs	3
-crates/core/syscall/src/name_lease.rs	1
 crates/core/syscall/src/vm.rs	4
 kernel/src/boot/seams.rs	1
 userspace/tests/abichild/src/main.rs	22

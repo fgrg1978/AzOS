@@ -55,6 +55,8 @@ fn default_rows_resolve_to_the_documented_class_and_priority() {
         (b"NAMESD.ELF", k::USERSPACE_NAMESD, "best_effort", 24),
         (b"SH.ELF", k::USERSPACE_SH, "session", sh),
         (b"TOOLBOX.ELF", k::USERSPACE_TOOLBOX, "best_effort", tool),
+        (b"CAT.ELF", k::USERSPACE_CAT, "best_effort", tool),
+        (b"UUTILS.ELF", k::USERSPACE_UUTILS, "best_effort", tool),
         (b"POWER.ELF", k::USERSPACE_POWER, "best_effort", tool),
         (b"FLIGHT.ELF", FLIGHT_ROW, "best_effort", tool),
         (b"BEHAVIOR.ELF", BEHAVIOR_ROW, "best_effort", tool),

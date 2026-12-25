@@ -3,7 +3,7 @@
 //! The coded numbers of the rules that more than one place writes: one enum per field, one writer per rule.
 //! They are part of the record format. A number is added, never moved or given again. `tests/host/decisions-tests/src/record_numbers.tsv` pins these and the ones a single file owns.
 
-use crate::{record_receipt, ProvenanceRecord, Rule, Verdict};
+use crate::{record_keyed_with, record_receipt, ProvenanceRecord, Rule, Verdict};
 
 macro_rules! numbers {
     ($($(#[$m:meta])* $name:ident { $($(#[$vm:meta])* $v:ident = $n:expr,)* })*) => {
@@ -92,6 +92,8 @@ numbers! {
         ErasedWhole = 26,
         /// As `Erased`, on a disk whose own erase failed or could not be proven.
         ErasedEdgesOnly = 27,
+        /// They said yes, and it is not the disk that was on the screen, or something is written on it by now.
+        Changed = 28,
     }
     /// `boot-chain` subject. `reason` is each stage's own.
     BootStage {
@@ -272,6 +274,18 @@ numbers! {
         Vouched = 16,
         /// Trusted before a reset of the controller, and never unplugged.
         KeptOverReset = 17,
+        /// No row admits it: an administrator is asked.
+        AwaitingApproval = 18,
+        Approved = 19,
+        ApprovalRefused = 20,
+        /// Approved, and then it could not be read again or was not the device that was asked about.
+        Changed = 21,
+        /// No row admits it and the machine has no other keyboard: it is asked for a code.
+        OnlyKeyboard = 22,
+        /// An approved device left or was reset.
+        ApprovalEnded = 23,
+        /// The answer about a device came from an account that is no administrator's, or with no login before it. No port, device or class.
+        NotAdministrator = 24,
     }
     /// `login` `method`.
     LoginMethod {
@@ -283,6 +297,9 @@ numbers! {
         CompanionLink = 5,
         SshKex = 6,
         SshRequest = 7,
+        /// The first user's SSH key, set or replaced on the console.
+        SshKeySet = 8,
+        SshKeyRemoved = 9,
     }
     /// `login` `reason`.
     LoginWhy {
@@ -295,6 +312,8 @@ numbers! {
         NoSecretToVerify = 4,
         /// No signed topology, so no table of accounts.
         NoTopology = 5,
+        /// A change of an SSH key the medium did not take, or is not known to have taken.
+        NotKept = 6,
     }
     /// `accel-admission` third number, bits 32 on.
     AccelWhy {
@@ -330,7 +349,7 @@ numbers! {
         NoRow = 7,
         /// Its package is below the security floor the signed index names, whatever grant the caller holds.
         BelowSecFloor = 8,
-        /// The module's name or digest is in no row of the module table. The first number is the digest's.
+        /// The module's name or digest is in no row the kernel admits. The first number is the digest's.
         ModuleUnlisted = 9,
         /// More pages than the verification allowed.
         ModulePages = 10,
@@ -340,7 +359,7 @@ numbers! {
         ModuleMemory = 12,
         /// A page was still writable after the flip, and the range was unmapped.
         ModuleWx = 13,
-        /// Not the text placement, or not the relocated text, the build computed (`LX_MODULE_POSTRELOC_DIGEST`).
+        /// Not the relocated text whose digest the verification fixed.
         ModulePostReloc = 14,
         /// A native module started and its rollback floor could not be kept. The first number is its epoch.
         ModuleFloor = 15,
@@ -357,7 +376,7 @@ numbers! {
         SpawnEx = 0,
         /// The Linux `execve`.
         Execve = 1,
-        /// A relocatable Linux module asked a place in the server's executable space.
+        /// A native module asked a place in its host's executable space.
         Module = 2,
         /// The autorun loader, which only records a refusal.
         Autorun = 3,
@@ -441,6 +460,7 @@ pub fn record_cpu_refused(verdict: Verdict, cpu: u32, fact: CpuFact, boot: u64, 
     record_receipt(Rule::CpuRefused, verdict, cpu, [fact.code(), boot, here]);
 }
 
-pub fn record_usb(verdict: Verdict, port: u32, vid_pid: u32, class: u32, why: UsbWhy) -> u64 {
-    record_receipt(Rule::UsbAuthorize, verdict, port, [u64::from(vid_pid), u64::from(class), why.code()])
+/// `by` is the `[login.NAME]` row, from 1, of the account that answered for the device, and 0 without one.
+pub fn record_usb(verdict: Verdict, port: u32, vid_pid: u32, class: u32, why: UsbWhy, by: u32) -> u64 {
+    record_keyed_with(Rule::UsbAuthorize, verdict, port, port, [u64::from(vid_pid), u64::from(class), why.code()], by)
 }

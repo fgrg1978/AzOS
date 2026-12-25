@@ -137,16 +137,14 @@ fn the_file_syscalls_route_through_the_seam() {
     // handler.
 
     // `read` in kernel context: the seam must be handed a slice of exactly
-    // `count` bytes aimed at the caller's buffer. This is the call the move
-    // was most able to break — it used to pass a raw pointer and a length,
-    // and it now builds the slice at the call site.
+    // `count` bytes, and they must reach the caller's buffer.
     let mut dst = [0u8; 16];
     let n = super::sys_read(7, dst.as_mut_ptr() as u64, 16);
     assert_eq!(n, 16, "read returned {n}, want 16");
     assert_eq!(drain(), vec![Call::Read { fd: 7, len: 16 }]);
     for (i, b) in dst.iter().enumerate() {
         assert_eq!(*b, (i as u8).wrapping_add(0xA0),
-            "byte {i} of the read landed wrong: the slice did not point at the caller's buffer");
+            "byte {i} of the read landed wrong");
     }
 
     // A short read must narrow the slice, not the return value alone: passing
@@ -225,7 +223,7 @@ fn the_file_syscalls_route_through_the_seam() {
     assert_eq!(drain(), vec![Call::Mkdir { path: b"/fat/CONFIG.INI".to_vec() }]);
 
     // Point the name buffer at mapped user memory: this branch writes it
-    // with `copy_to_user`, not a raw store.
+    // with a user copy, not a raw store.
     let out = map_scratch(pt, SCRATCH + 0x1000);
     assert_eq!(
         super::sys_readdirat(dir, SCRATCH as u64, 3, (SCRATCH + 0x1000) as u64, DIR_BUF_MIN as u64),

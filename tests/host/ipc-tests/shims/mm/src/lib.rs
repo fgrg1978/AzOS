@@ -297,7 +297,7 @@ pub mod cow {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub use crate::held_frame::HeldFrame;
+    pub use crate::held_frame::{page_decref_kept, HeldFrame};
 
     static REFS: [AtomicU32; SHIM_PAGES] = [const { AtomicU32::new(0) }; SHIM_PAGES];
 
@@ -312,6 +312,7 @@ pub mod cow {
         REFS[i].fetch_update(Ordering::AcqRel, Ordering::Relaxed, |c| (c > 1).then_some(c.saturating_add(1))).is_ok()
     }
 
+    #[must_use]
     pub fn page_decref(phys: usize) -> bool {
         let Some(i) = index_of(phys) else { return true };
         let mut last = true;

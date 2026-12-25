@@ -117,23 +117,3 @@ pub fn base_name(p: &[u8]) -> &[u8] {
         None => p,
     }
 }
-
-/// Everything but the last part of `p`: `.` for a bare name, `/` at the top.
-pub fn dir_name(p: &[u8]) -> &[u8] {
-    let mut e = p.len();
-    while e > 1 && p[e - 1] == b'/' {
-        e -= 1;
-    }
-    let p = &p[..e];
-    match p.iter().rposition(|&c| c == b'/') {
-        None => b".",
-        Some(0) => b"/",
-        Some(i) => {
-            let mut d = i;
-            while d > 1 && p[d - 1] == b'/' {
-                d -= 1;
-            }
-            &p[..d]
-        }
-    }
-}

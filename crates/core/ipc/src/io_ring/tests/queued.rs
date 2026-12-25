@@ -243,12 +243,12 @@ fn a_flush_ending_mid_pass_is_posted_at_the_release() {
     let (id, phys) = io_ring_create(OWNER as usize).unwrap();
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all`).
     assert_eq!(unsafe { push_all(id, phys, &[ent(OP_FSYNC, FILE, 0, 1)]) }, 0);
-    let (p, owner, _) = claim_ring(id).expect("claim");
-    assert_eq!((p, owner), (phys, OWNER));
+    let claim = claim_ring(id).expect("claim");
+    assert_eq!((claim.phys(), claim.owner_tid()), (phys, OWNER));
     flush_now(false);
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
     assert!(unsafe { drain(phys) }.is_empty(), "posted while another pass held the ring");
-    release_ring(id);
+    claim.release(None, false);
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
     assert_eq!(unsafe { drain(phys) }, vec![(1, 0, CQE_F_DURABLE)]);
     assert!(io_ring_destroy(id));
@@ -375,9 +375,9 @@ fn a_handoff_found_in_flight_is_rerun_after_the_release() {
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all`).
     assert_eq!(unsafe { push_all(id, phys, &[ent(OP_FILE_WRITE, FILE, 0, 1)]) }, 0);
     assert_eq!(KICKS.load(AOrd::SeqCst), 1);
-    claim_ring(id).expect("claim");
+    let claim = claim_ring(id).expect("claim");
     assert_eq!(io_ring_worker_pass(), 0, "the worker ran a ring another pass held");
-    release_ring(id);
+    claim.release(None, false);
     assert_eq!(KICKS.load(AOrd::SeqCst), 2, "the release did not wake the worker");
     assert_eq!(io_ring_worker_pass(), 1);
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
@@ -817,10 +817,10 @@ fn a_ring_that_dies_with_a_request_in_flight_hands_it_to_the_worker() {
     // The owner exits while a pass holds the ring: orphaned at the release.
     let (id, phys) = io_ring_create(OWNER as usize).unwrap();
     assert_eq!(q(id, phys), 0);
-    claim_ring(id).expect("claim");
+    let claim = claim_ring(id).expect("claim");
     io_ring_release_all(OWNER);
     assert_eq!(block_orphans(), vec![1, 2], "orphaned under a live pass");
-    release_ring(id);
+    claim.release(None, false);
     assert_eq!(block_orphans(), vec![1, 2, 3]);
     io_ring_worker_pass();
     assert!(block_reqs().is_empty());

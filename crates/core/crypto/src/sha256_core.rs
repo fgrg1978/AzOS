@@ -96,3 +96,12 @@ pub fn sha256(data: &[u8]) -> Digest {
     h.update(data);
     h.finalize()
 }
+
+/// What a TPM's SHA-256 extend index holds after `data` is extended into `old`.
+#[must_use]
+pub fn chained(old: &Digest, data: &Digest) -> Digest {
+    let mut h = Sha256::new();
+    h.update(old);
+    h.update(data);
+    h.finalize()
+}

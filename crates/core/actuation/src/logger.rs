@@ -47,6 +47,23 @@ pub trait LogStorage: Sync {
         let _ = (copy, bytes);
         Ok(())
     }
+
+    /// The index outside the medium that vouches for the stop state ([`Anchor`]). It may take as long as the TPM does, so
+    /// only [`stop_state_vouch`] asks, never a write of the state.
+    fn anchor(&self) -> Anchor {
+        Anchor::None
+    }
+
+    /// Extend it with `data`. `false` when it did not say it did.
+    fn extend_anchor(&self, data: &Digest) -> bool {
+        let _ = data;
+        false
+    }
+
+    /// Make a [`Anchor::Lost`] index usable again and return its value. Asked only after a release, by [`stop_state_vouch`].
+    fn renew_anchor(&self) -> Option<Digest> {
+        None
+    }
 }
 
 /// Registered storage. `None` until [`logger_set_storage`] (once, at boot, before `logger_init`). No storage is [`LogStorageError::Unavailable`]. `SpinLock`: a pointer copy, never held across I/O. `logger_flush` takes this and releases it before `LOG_FILE`. `logger_shutdown` takes this while `LOG_FILE` is held, only for the pointer copy in `current_storage()`, never across the `fsync` and `close` that follow. `LOG_STORAGE` is never held while a caller acquires `LOG_FILE`.
@@ -74,6 +91,9 @@ pub const LOG_EVT_WAYPOINT: u8 = 0x07;
 pub const LOG_EVT_ERROR: u8 = 0x08;
 /// Reserved for the intent-hash record of a once-only effect permit ([`azos_abi::permit`]). Nothing writes it.
 pub const LOG_EVT_EFFECT_INTENT: u8 = azos_abi::permit::INTENT_RECORD_KIND;
+/// Reserved for which action an effect belongs to, and for what became of it ([`azos_abi::reserved`]). Nothing writes them.
+pub const LOG_EVT_EFFECT_ACTION: u8 = azos_abi::reserved::ACTION_RECORD_KIND;
+pub const LOG_EVT_EFFECT_STEP: u8 = azos_abi::reserved::STEP_RECORD_KIND;
 /// `flags` of a [`LOG_EVT_ACTUATOR_CMD`] write-ahead effect (`effect_gate`), committed before the device op. Payload is the effect's, not `log_actuator_cmd`'s channel values.
 pub const LOG_FLAG_EFFECT: u8 = 0x01;
 /// `flags` of a [`LOG_EVT_SAFETY_VIOLATION`] latch or release carried into a
@@ -821,6 +841,8 @@ struct Flush {
     /// The stop state last written, and the sequence number of that write.
     stop_state: Option<StopState>,
     state_seq: u32,
+    /// With an anchor: what the index vouches for of it.
+    vouch: Option<Vouch>,
 }
 
 impl Flush {
@@ -837,6 +859,7 @@ impl Flush {
         dropped_at_open_fail: 0,
         stop_state: None,
         state_seq: 0,
+        vouch: None,
     };
 }
 
@@ -1054,6 +1077,7 @@ pub fn logger_flusher_pass() -> u32 {
     // A stall the timer interrupt latched: queued before this pass flushes. Best effort against the hardware reset that follows an uncut stall.
     #[cfg(not(feature = "stall-record-in-tick-canary"))]
     crate::estop::record_pending_stall();
+    crate::estop::draw_arming(azos_crypto::rng::fill);
     // A stop state waiting to be written needs no queued record and no file, and the back-offs of a failing log do not hold it.
     let state_waits = stop_state_pending() && state_retry_due(pass);
     if (LOG_ACTIVE.load(Ordering::Acquire) || state_waits)
@@ -1150,9 +1174,10 @@ pub fn logger_seed_next_serial(next: u32) {
 pub fn logger_seed_boot_state(r: &BootReplay) {
     logger_seed_next_serial(r.next_serial);
     STATE_SEQ_SEED.store(r.state_seq, Ordering::Relaxed);
+    seed_vouch(r.vouch);
     let carried = match r.latch {
         BootLatch::Armed(action) => LATCH_SET | action as u32,
-        BootLatch::Unreadable => LATCH_SET | ESTOP_ACTION_RESTORED as u32,
+        BootLatch::Unreadable | BootLatch::Unvouched => LATCH_SET | ESTOP_ACTION_RESTORED as u32,
         BootLatch::NoRecord | BootLatch::Released => 0,
     };
     LATCH_CARRY.store(carried, Ordering::Relaxed);
@@ -1195,6 +1220,8 @@ pub fn logger_shutdown() {
     guard.wrap_noted = None;
     guard.stop_state = None;
     guard.state_seq = 0;
+    guard.vouch = None;
+    seed_vouch(None);
     if let Some(open) = guard.file.take() {
         if let Ok(storage) = current_storage() {
             let _ = storage.fsync(open.handle);

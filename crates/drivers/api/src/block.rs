@@ -524,6 +524,20 @@ impl DiskName {
         let bytes = head.iter().copied().chain(at.to_le_bytes()).chain(port.to_le_bytes()).chain(self.id.bytes);
         bytes.fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
     }
+
+    pub fn tag(&self) -> DiskTag {
+        DiskTag(self.digest())
+    }
+}
+
+/// A [`DiskName::digest`] in eight hexadecimal digits, for a person: a program's list and the kernel's question say the same ones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskTag(pub u64);
+
+impl core::fmt::Display for DiskTag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:08x}", (self.0 ^ self.0 >> 32) as u32)
+    }
 }
 
 /// Commands a device may hold at once through [`HwQueue`]. 32 is the tag
@@ -692,6 +706,11 @@ pub trait HwQueue: Sync {
     fn name(&self) -> Option<DiskName> {
         None
     }
+    /// Is the disk that is there now still `name`? Asked while the queue is in use, so it costs no request. A device that
+    /// keeps its object for the disk put in after this one says no then.
+    fn still(&self, name: &DiskName) -> bool {
+        self.name() == Some(*name)
+    }
     /// The machine goes down: what is still asked of the device is a last flush. A device that can hold that up bounds it from now on.
     fn last_call(&self) {}
 
@@ -741,7 +760,7 @@ pub trait HwQueue: Sync {
     fn wait(&self, until_ns: u64) -> bool;
 }
 
-use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Two looks further apart than this mean the guest did not run in between.
 /// A hypervisor paused it, or the host starved it. The device is not being
@@ -914,6 +933,44 @@ impl DeviceWait {
 }
 
 impl Default for DeviceWait {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What a disk driver says, after its name, when [`IrqWatch`] tells it to.
+pub const SILENT_DISK: &str = "WARNING: the disk ends its commands and no interrupt comes: each wait runs to its timer";
+
+/// Whether a disk that was set to interrupt does. A lost interrupt leaves every answer right and every wait long, so nothing else tells.
+pub struct IrqWatch {
+    taken: AtomicU32,
+    missed: AtomicU32,
+    said: AtomicBool,
+}
+
+impl IrqWatch {
+    /// One command can end just as the timer does, before its interrupt. This many in a row cannot.
+    pub const ROW: u32 = 16;
+
+    pub const fn new() -> Self {
+        IrqWatch { taken: AtomicU32::new(0), missed: AtomicU32::new(0), said: AtomicBool::new(false) }
+    }
+
+    /// Call after a wait slept, with the interrupts `taken` so far. `done`, whether the disk ended a command nobody told of, is asked only
+    /// when none came since the last call. `true` once in the watch's life: say [`SILENT_DISK`].
+    pub fn silent(&self, taken: u32, done: impl FnOnce() -> bool) -> bool {
+        if self.said.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.taken.swap(taken, Ordering::Relaxed) != taken {
+            self.missed.store(0, Ordering::Relaxed);
+            return false;
+        }
+        done() && self.missed.fetch_add(1, Ordering::Relaxed) + 1 >= Self::ROW && !self.said.swap(true, Ordering::Relaxed)
+    }
+}
+
+impl Default for IrqWatch {
     fn default() -> Self {
         Self::new()
     }

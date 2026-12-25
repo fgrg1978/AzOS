@@ -70,7 +70,7 @@ impl Drop for SweptHook {
 /// What the server reads at `at`.
 fn take16(at: usize) -> [u8; 16] {
     let mut b = [0u8; 16];
-    assert!(azos_sched::copy_from_user(b.as_mut_ptr(), at, b.len()), "take at {at:#x}");
+    assert!(azos_sched::UserSlice::<u8>::new(at as u64, b.len()).read_into(&mut b).is_ok(), "take at {at:#x}");
     b
 }
 

@@ -29,6 +29,7 @@ global_asm!(
 #[cfg(target_arch = "x86_64")]
 global_asm!(
     include_str!("asm/trap_entry.S"),
+    include_str!("ext/isolate_entry.S"),
     tf_size        = const core::mem::size_of::<entry::x86_64::TrapFrame>(),
     tf_cr2         = const core::mem::offset_of!(entry::x86_64::TrapFrame, cr2),
     tf_gs_saved    = const core::mem::offset_of!(entry::x86_64::TrapFrame, gs_saved),
@@ -56,6 +57,15 @@ global_asm!(
     pc_user_rsp    = const azos_arch::cpu::PERCPU_USER_RSP,
     pc_fp_live     = const azos_arch::cpu::PERCPU_FP_LIVE,
     pc_tss_rsp0    = const azos_arch::cpu::PERCPU_TSS_RSP0,
+    isolate        = const azos_arch::mmu::isolate::BUILT as u32,
+    pc_cr3_flip    = const azos_arch::cpu::PERCPU_CR3_FLIP,
+    pc_self        = const azos_arch::cpu::PERCPU_SELF,
+    pc_ist         = const azos_arch::cpu::PERCPU_IST,
+    pc_entry_flip  = const azos_arch::cpu::PERCPU_ENTRY_FLIP,
+    pc_entry_rsp   = const azos_arch::cpu::PERCPU_ENTRY_RSP,
+    pc_entry_end   = const azos_arch::cpu::entry_stack_end(0),
+    cr3_user_root  = const azos_arch::mmu::isolate::USER_ROOT,
+    user_pcid      = const azos_arch::mmu::isolate::USER_PCID,
     syscall_vector = const azos_arch::trap::idt::SYSCALL_VECTOR,
     gp_vector      = const azos_arch::trap::idt::GP,
     first_interrupt = const azos_arch::trap::idt::FIRST_INTERRUPT,
@@ -100,5 +110,6 @@ global_asm!(
     mit_thunk = const matches!(azos_arch_api::isa::x86_64::MIT_SPECTRE_V2, azos_arch_api::isa::ExtPolicy::Probe) as u32,
     // 1 when the kernel is built with ENDBR64 pads (Kconfig X86_CET_IBT not n): the resume may not be an indirect jump then.
     cet_ibt = const azos_arch_api::isa::x86_64::CET_IBT.allowed() as u32,
+    isolate = const azos_arch::mmu::isolate::BUILT as u32,
     options(att_syntax),
 );

@@ -104,6 +104,7 @@ struct Owned {
     first: &'static str,
     marker: &'static str,
     numbers: Vec<(String, Option<u64>)>,
+    retired: Vec<(String, u64)>,
 }
 
 fn owned() -> Vec<Owned> {
@@ -111,8 +112,9 @@ fn owned() -> Vec<Owned> {
     for l in TABLE.lines().filter(|l| !l.starts_with(['#', '='])) {
         let f: Vec<&str> = l.split('\t').collect();
         match f[..] {
-            ["@", family, file, first, marker] => out.push(Owned { family, file, first, marker, numbers: vec![] }),
+            ["@", family, file, first, marker] => out.push(Owned { family, file, first, marker, numbers: vec![], retired: vec![] }),
             ["", who, n] => out.last_mut().expect("a family first").numbers.push((who.to_string(), (n != "-").then(|| n.parse().unwrap()))),
+            ["", who, n, "retired"] => out.last_mut().expect("a family first").retired.push((who.to_string(), n.parse().unwrap())),
             _ => panic!("not a row: {l}"),
         }
     }
@@ -145,7 +147,7 @@ fn owned_numbers_are_pinned() {
 fn no_number_twice() {
     let mut seen: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
     for o in &owned() {
-        for (who, n) in o.numbers.iter().filter_map(|(who, n)| Some((who, (*n)?))) {
+        for (who, n) in o.numbers.iter().filter_map(|(who, n)| Some((who, (*n)?))).chain(o.retired.iter().map(|(who, n)| (who, *n))) {
             assert!(seen.entry(o.family).or_default().insert(n), "{}: {n} has two meanings, one is {who}", o.family);
         }
     }

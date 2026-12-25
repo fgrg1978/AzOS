@@ -451,6 +451,7 @@ pub struct FunctionInfo {
     pub device: u16,
     /// Class code: base class, sub class, programming interface (config 0x09..0x0b); `0x010802` for NVMe.
     pub class: u32,
+    /// Packed: the implemented BARs in order, not by BAR number. [`FunctionInfo::bar`] looks one up.
     pub bars: [Option<Bar>; BAR_COUNT],
     pub bar_count: usize,
     pub msi: Option<MsiInfo>,
@@ -464,6 +465,16 @@ pub struct FunctionInfo {
 }
 
 impl FunctionInfo {
+    /// BAR number `index`, if the function implements it.
+    pub fn bar(&self, index: u8) -> Option<&Bar> {
+        self.bars.iter().flatten().find(|b| b.index == index)
+    }
+
+    /// Bytes BAR number `index` decodes, 0 when there is none.
+    pub fn bar_len(&self, index: u8) -> u64 {
+        self.bar(index).map_or(0, |b| b.size)
+    }
+
     /// Its assigned memory BARs.
     pub fn memory_bars(&self) -> impl Iterator<Item = &Bar> + Clone {
         self.bars.iter().flatten().filter(|b| b.kind != BarKind::Io && b.address != 0)

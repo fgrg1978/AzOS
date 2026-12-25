@@ -5,7 +5,7 @@
 //! Nesting stops at [`WALK_MAX`]: the ancestor walk then sees every ancestor.
 //! [`pledge_narrow`] only clears bits. Charge kernel memory before taking a spinlock: a durable refusal record can block. A discharge is two atomic subtracts and may run under any lock.
 
-use core::sync::atomic::{fence, AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use azos_abi::invoke::{PLEDGE_ALL, PLEDGE_ALWAYS};
 use azos_abi::syscall_nr::CASES;
@@ -241,8 +241,9 @@ struct Domain {
     share: AtomicU8,
     /// 0 means no page cap. An exec's own limit is held to it.
     page_cap: AtomicU32,
-    exit: AtomicI32,
-    ended: AtomicBool,
+    /// The generation that last ended here and its exit code ([`end_word`]), one word so neither is read without the other. The
+    /// slot's next Domain does not clear it: a binder of the one that ended still reads its own end.
+    end: AtomicU64,
     mem_policy: AtomicU8,
     /// Times the slot's generation wrapped: the high half of [`label`].
     wraps: AtomicU32,
@@ -289,8 +290,7 @@ impl Domain {
             flags: AtomicU32::new(0),
             share: AtomicU8::new(0),
             page_cap: AtomicU32::new(0),
-            exit: AtomicI32::new(0),
-            ended: AtomicBool::new(false),
+            end: AtomicU64::new(0),
             mem_policy: AtomicU8::new(0),
             wraps: AtomicU32::new(0),
             owner_root: AtomicU64::new(0),
@@ -376,9 +376,17 @@ fn key_of(slot: usize, d: &Domain) -> Key {
 
 #[inline(always)]
 fn get(key: Key) -> Option<&'static Domain> {
+    get_in(key, || {})
+}
+
+/// The member count before the generation: the other way round, a slot taken again between the two loads answers for its next
+/// Domain through the ended one's key. `window` runs between them (host tests).
+#[inline(always)]
+fn get_in(key: Key, window: impl FnOnce()) -> Option<&'static Domain> {
     let d = DOMAINS.get(index(key))?;
-    (key != NONE && d.gen.load(Ordering::Acquire) == gen_of(key) && d.live.load(Ordering::Acquire) != 0)
-        .then_some(d)
+    let live = d.live.load(Ordering::Acquire) != 0;
+    window();
+    (live && key != NONE && d.gen.load(Ordering::Acquire) == gen_of(key)).then_some(d)
 }
 
 pub fn root_of(key: Key) -> Key {
@@ -467,6 +475,8 @@ pub fn create_child_with(parent: Key, fresh: impl Fn(usize)) -> Option<Key> {
             continue;
         }
         DOMAINS[slot].wraps.fetch_add(1, Ordering::Release);
+        // The generations start over: an end kept from before the wrap would be a live Domain's.
+        DOMAINS[slot].end.store(0, Ordering::Relaxed);
         DOMAINS[slot].gen.store(0, Ordering::Relaxed);
     }
 }
@@ -540,8 +550,6 @@ fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> 
         d.page_cap.store(cap, Ordering::Relaxed);
         // Release: a reader that sees it sees the generation above gone.
         d.objects.store(new_share(), Ordering::Release);
-        d.exit.store(0, Ordering::Relaxed);
-        d.ended.store(false, Ordering::Relaxed);
         d.departing.store(0, Ordering::Relaxed);
         d.order.store(p.map_or(NONE, |p| p.order.load(Ordering::Relaxed)), Ordering::Release);
         d.closed.store(false, Ordering::Relaxed);
@@ -566,6 +574,10 @@ pub fn seed_gen(slot: usize, gen: u32) -> bool {
     let d = &DOMAINS[slot];
     let free = d.live.load(Ordering::Relaxed) == 0;
     if free {
+        // A kept end of a generation still to come would be a live Domain's.
+        if (d.end.load(Ordering::Relaxed) >> 32) as u32 > gen {
+            d.end.store(0, Ordering::Relaxed);
+        }
         d.gen.store(gen, Ordering::Relaxed);
     }
     free
@@ -826,40 +838,78 @@ pub fn depart(key: Key) -> bool {
 /// exits while others remain tells nobody. Canary
 /// `death-notice-on-thread-exit-canary`: every member's exit tells.
 pub fn end_member(key: Key, last: bool, code: i32) {
-    let Some(d) = get(key) else { return };
-    let every_exit = cfg!(feature = "death-notice-on-thread-exit-canary");
-    if !every_exit && (!last || d.ended.load(Ordering::Acquire)) {
-        return;
+    if record_end(key, last, code) {
+        tell_end(key, code);
     }
-    d.exit.store(code, Ordering::Relaxed);
-    d.ended.store(true, Ordering::Release);
+}
+
+/// The code kept and the end marked, nobody told yet: whether this call is the one that tells.
+fn record_end(key: Key, last: bool, code: i32) -> bool {
+    let Some(d) = get(key) else { return false };
+    let every_exit = cfg!(feature = "death-notice-on-thread-exit-canary");
+    if !every_exit && (!last || code_of(d, key).is_some()) {
+        return false;
+    }
+    d.end.store(end_word(key, code), Ordering::Release);
     // The count of bindings a bind raises is read after this store, and the
-    // binder reads `ended` after its raise: one of them sees the other.
+    // binder reads `end` after its raise: one of them sees the other.
     fence(Ordering::SeqCst);
+    true
+}
+
+fn tell_end(key: Key, code: i32) {
     if let Some(f) = DEATH_HOOK.get() {
         f(key, code);
     }
 }
 
-/// The exit code of the Domain `key` names once its end was told
-/// ([`end_member`]); `None` while it has not, and once its slot holds another
-/// Domain. Read by generation, not through the live check: a binder that
-/// passed its handle's check before the last member's end and `leave` reports
-/// the end itself, after the Domain has no member left.
+/// The exit code of a Domain whose last member joined another Domain (a live update's successor joins the old server's).
+pub const ADOPTED_CODE: i32 = 0;
+
+/// The end of a Domain left by adoption, kept and not told yet ([`leave_adopted`]).
+#[must_use = "the Domain's end is told only by `tell`"]
+pub struct Ended(Key);
+
+impl Ended {
+    /// Tell the [`DEATH_HOOK`]. With no lock held: the hook takes the ports' locks and the path reserve's.
+    pub fn tell(self) {
+        tell_end(self.0, ADOPTED_CODE);
+    }
+}
+
+/// The member of `key` that joins another Domain leaves this one. Its last member ends it as an exit does: the end is kept for
+/// [`exit_code`] with [`ADOPTED_CODE`], a bind from then on is refused (`held`), and the end goes to the [`DEATH_HOOK`] by the
+/// returned [`Ended`]. `None` while another member remains.
+///
+/// Mutant `adoption-ends-untold`: the Domain is left as a refused creation leaves it, and nobody is told.
+pub fn leave_adopted(key: Key) -> Option<Ended> {
+    let last = depart(key);
+    let told = record_end(key, last, ADOPTED_CODE);
+    leave_departed(key);
+    told.then_some(Ended(key))
+}
+
+const fn end_word(key: Key, code: i32) -> u64 {
+    (gen_of(key) as u64) << 32 | code as u32 as u64
+}
+
+/// The exit code `d` keeps, when it is that of the Domain `key` names. No key has generation 0, which an empty word reads as.
+fn code_of(d: &Domain, key: Key) -> Option<i32> {
+    let end = d.end.load(Ordering::Acquire);
+    (key != NONE && (end >> 32) as u32 == gen_of(key)).then_some(end as u32 as i32)
+}
+
+/// The exit code of the Domain `key` names once its end was told ([`end_member`]). Kept past its last `leave`, until a later Domain of
+/// the slot ends: a binder that passed its handle's check before the end reports it itself. `None` for a key that is not [`held`]
+/// either: the Domain has ended and its code is gone.
 ///
 /// Canary `domain-exit-code-through-get-canary`: the code is read only while
 /// the Domain has a member.
 pub fn exit_code(key: Key) -> Option<i32> {
     if cfg!(feature = "domain-exit-code-through-get-canary") {
-        let d = get(key)?;
-        return d.ended.load(Ordering::Acquire).then(|| d.exit.load(Ordering::Relaxed));
+        return code_of(get(key)?, key);
     }
-    if key == NONE {
-        return None;
-    }
-    let d = DOMAINS.get(index(key))?;
-    let told = d.ended.load(Ordering::Acquire) && d.gen.load(Ordering::Acquire) == gen_of(key);
-    told.then(|| d.exit.load(Ordering::Relaxed))
+    code_of(DOMAINS.get(index(key))?, key)
 }
 
 /// Live members of the domain `key` names (0 for none).
@@ -1124,8 +1174,21 @@ pub fn clear_pressure_port(key: Key, is: impl FnOnce(&PressureBind) -> bool) -> 
 /// bind that finds another live one is refused by the caller, which read it first. `Err(true)` when
 /// the slot holds something else (read again), `Err(false)` for a key that names no live domain.
 pub fn set_pressure_observer(key: Key, bind: PressureBind, expected: Option<PressureBind>) -> Result<(), bool> {
-    let Some(d) = get(key) else { return Err(false) };
+    set_pressure_observer_in(key, bind, expected, || {})
+}
+
+/// [`set_pressure_observer`] with `window` run before the slot's lock (host tests). The key is checked under the lock, which the
+/// slot's next Domain takes to clear the binding: the caller is no member of the Domain, so it can end at any point.
+#[doc(hidden)]
+pub fn set_pressure_observer_in(
+    key: Key, bind: PressureBind, expected: Option<PressureBind>, window: impl FnOnce(),
+) -> Result<(), bool> {
+    let d = DOMAINS.get(index(key)).ok_or(false)?;
+    window();
     let mut slot = d.pressure_observer.lock();
+    if get(key).is_none() {
+        return Err(false);
+    }
     if *slot != expected {
         return Err(true);
     }
@@ -1135,9 +1198,9 @@ pub fn set_pressure_observer(key: Key, bind: PressureBind, expected: Option<Pres
 
 /// Stop telling the observer of the domain `key` names, if `is` says it is the one meant.
 pub fn clear_pressure_observer(key: Key, is: impl FnOnce(&PressureBind) -> bool) -> bool {
-    let Some(d) = get(key) else { return false };
+    let Some(d) = DOMAINS.get(index(key)) else { return false };
     let mut slot = d.pressure_observer.lock();
-    if slot.as_ref().is_some_and(is) {
+    if get(key).is_some() && slot.as_ref().is_some_and(is) {
         *slot = None;
         true
     } else {
@@ -1147,12 +1210,28 @@ pub fn clear_pressure_observer(key: Key, is: impl FnOnce(&PressureBind) -> bool)
 
 /// The Port that observes the pressure of the domain `key` names, if one is bound.
 pub fn pressure_observer(key: Key) -> Option<PressureBind> {
-    get(key).and_then(|d| *d.pressure_observer.lock())
+    bound_in(key, |d| &d.pressure_observer, || {})
 }
 
 /// The Port the domain `key` names is told its pressure on, if one is bound.
 pub fn pressure_port(key: Key) -> Option<PressureBind> {
-    get(key).and_then(|d| *d.pressure_port.lock())
+    bound_in(key, |d| &d.pressure_port, || {})
+}
+
+/// The binding in `slot` of the domain `key` names. The key is checked under the slot's lock, as in [`set_pressure_observer_in`]: the
+/// readers are kernel tasks, and the Domain can end under them. `window` runs before the lock (host tests).
+fn bound_in(key: Key, slot: fn(&Domain) -> &SpinLock<Option<PressureBind>>, window: impl FnOnce()) -> Option<PressureBind> {
+    let d = DOMAINS.get(index(key))?;
+    window();
+    let bind = slot(d).lock();
+    get(key)?;
+    *bind
+}
+
+/// Test aid: [`pressure_observer`] and [`pressure_port`] with `window` run before the slot's lock.
+#[cfg(test)]
+pub fn pressure_bound_in(key: Key, observer: bool, window: impl FnOnce()) -> Option<PressureBind> {
+    if observer { bound_in(key, |d| &d.pressure_observer, window) } else { bound_in(key, |d| &d.pressure_port, window) }
 }
 
 /// `(used, limit)`; zeroes for a key that names no domain.
@@ -2137,7 +2216,13 @@ fn rechecked(key: Key, early: &'static Domain) -> Option<&'static Domain> {
 /// is compared, so a handle to a Domain that ended answers `false`, and so
 /// does one whose slot another Domain has taken since.
 pub fn held(key: Key) -> bool {
-    get(key).is_some()
+    held_in(key, || {})
+}
+
+/// [`held`] with `window` run between the two loads that decide it (host tests).
+#[doc(hidden)]
+pub fn held_in(key: Key, window: impl FnOnce()) -> bool {
+    get_in(key, window).is_some()
 }
 
 /// The key of the live Domain in table slot `index`, [`NONE`] for a free one.

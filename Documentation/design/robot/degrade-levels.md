@@ -254,7 +254,7 @@ separate from the companion-set global level above: they do not write
 topology declares an `envelope` (`Envelope::Full`, `Cautious`, `Slow`,
 `Contained` in `crates/core/topology/src/types.rs`) and a principal kind. The
 kernel keeps, per task, a label of the principal kinds whose data the task is
-serving or has read (`label` in `crates/core/ipc/src/endpoint.rs`), and per
+serving or has read (`crates/core/ipc/src/endpoint/label.rs`), and per
 kind the most restrictive envelope any class declares for it. When a ring-3
 task issues a motor effect through the `Motor` interface (a call or an I/O ring
 `OP_CALL`), the effect gate (`issue` in

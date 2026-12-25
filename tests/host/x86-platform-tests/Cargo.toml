@@ -21,6 +21,10 @@ x86-region-round-canary = []
 # acpi.rs `parse_srat` trusts a structure length that runs past the table (acpi tests `srat_past_end_is_refused`).
 x86-srat-length-canary = []
 x86-srat-x2apic-canary = []
+# ext/pv.rs takes a KVM clock scale its host does not vouch for (pv_tests::kvm_scale_needs_stable_flag).
+pvclock-unstable-trusted-canary = []
+# ext/pv.rs leaves a preempted CPU out of a shootdown and tells nobody (pv_tests::preempted_cpu_flushed_on_entry).
+pv-tlb-skip-without-flag-canary = []
 
 [dependencies]
 azos_arch_api = { path = "../../../arch/api" }

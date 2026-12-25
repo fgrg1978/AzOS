@@ -192,6 +192,7 @@ impl Mmu for X86_64 {
     fn pte_perms(&self, word: u64) -> PagePerms { mmu::perms_of(word) }
     #[inline]
     fn pte_is_cow(&self, word: u64) -> bool { mmu::is_cow(word) }
+    fn guards_user_text(&self) -> bool { crate::cpu::cfi::user_ibt() }
     #[inline]
     fn pte_share_cow(&self, word: u64) -> u64 { mmu::share_cow(word) }
     #[inline]
@@ -217,18 +218,14 @@ impl Mmu for X86_64 {
             self.restore(irq);
         }, "x86_64: flush_tlb_all: invpcid all / CR4.PGE toggle")
     }
-    /// 12 with CR4.PCIDE, else 0.
+    /// 12 with CR4.PCIDE, 11 when ring 3 has a PCID beside the kernel's, else 0.
     fn asid_bits(&self) -> u32 {
-        if mmu::pcid_on() { mmu::PCID_BITS } else { 0 }
+        if mmu::pcid_on() { mmu::PCID_BITS - mmu::isolate::on() as u32 } else { 0 }
     }
     #[inline]
     fn asid_bits_readable(&self) -> bool { true }
     fn flush_tlb_page(&self, _va: usize) {
-        on_x86!({
-            mmu::cpu::invlpg(_va);
-            // `invlpg` drops the current PCID only. Retained PCIDs stay (`TLB_RETAIN`).
-            azos_arch_api::tlb_gen::mark_all_stale(usize::MAX);
-        }, "x86_64: flush_tlb_page: invlpg")
+        on_x86!(tlb::flush_page(_va), "x86_64: flush_tlb_page: invlpg")
     }
     /// INVLPGB when probed (0 CPUs interrupted), else an IPI runs `invlpg` on each CPU that holds the root.
     fn tlb_shootdown(&self, _root_phys: usize, _va: usize, _len: usize) -> usize {
@@ -236,6 +233,18 @@ impl Mmu for X86_64 {
     }
     #[inline]
     fn root_holders(&self, root_phys: usize) -> azos_arch_api::CpuMask { tlb::holders(root_phys) }
+    #[inline]
+    fn user_root_is_pair(&self) -> bool { mmu::isolate::on() }
+    fn user_root_init(&self, root_phys: usize) {
+        let template = mmu::isolate::template();
+        // The kernel's own root is made before the template, and ring 3 never runs on it.
+        if template != 0 {
+            // SAFETY: two frames of page tables the caller just allocated, and the template's, which lives for ever. In the direct map.
+            unsafe {
+                mmu::isolate::fill_kernel_half(&*self.table_word(root_phys).cast(), &*self.table_word(template).cast())
+            }
+        }
+    }
     /// The A bit, bit 5 of every paging-structure entry.
     #[inline]
     fn pte_accessed_bit(&self) -> u64 { mmu::A }
@@ -251,15 +260,16 @@ impl Mmu for X86_64 {
     #[inline]
     fn accessed_in_hardware(&self) -> bool { true }
 
-    /// D, bit 6: the walker sets it with an atomic update on the first store through a leaf that has it clear.
+    /// D, bit 6: the walker sets it with an atomic update on the first store through a leaf that has it clear. A shadow-stack page
+    /// has none to clear: D is what makes it one.
     #[inline]
     fn dirty_in_hardware(&self) -> bool { true }
     #[inline]
-    fn pte_hw_dirty(&self, word: u64) -> Option<bool> { Some(word & mmu::D != 0) }
+    fn pte_hw_dirty(&self, word: u64) -> Option<bool> { (!mmu::is_shadow(word)).then(|| mmu::is_dirty(word)) }
     #[inline]
-    fn pte_clear_dirty(&self, word: u64) -> u64 { word & !mmu::D }
+    fn pte_clear_dirty(&self, word: u64) -> u64 { mmu::clear_dirty(word) }
     #[inline]
-    fn pte_set_dirty(&self, word: u64) -> u64 { word | mmu::D }
+    fn pte_set_dirty(&self, word: u64) -> u64 { mmu::set_dirty(word) }
 }
 
 impl Boot for X86_64 {

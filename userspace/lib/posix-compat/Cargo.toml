@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "Handle-as-integer file calls for the POSIX layers (relibc for AzOS, the Linux runtime), written on azos_libsys's typed API. Only those images link it; a native program uses azos_libsys::fs (tools/lint/native_lx_free_lint.py)."
+description = "Handle-as-integer file calls for the Linux runtime, written on azos_libsys's typed API. Only its image links it; a native program uses azos_libsys::fs (tools/lint/native_lx_free_lint.py)."
 
 [dependencies]
 azos_abi = { workspace = true }

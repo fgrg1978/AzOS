@@ -323,7 +323,7 @@ pub(crate) fn sendto_labeled(sock: impl Into<Ref>, dst_ip: &[u8; 4], dst_port: u
         t.socks[idx].local_port
     };
 
-    let (mac, ip) = (crate::net_get_mac(), crate::net_get_ip());
+    let (mac, ip) = (crate::net_get_mac(), ip::our_end(dst_ip, crate::net_get_ip()));
     send_from(&mac, &ip, dst_ip, src_port, dst_port, data, label)
 }
 

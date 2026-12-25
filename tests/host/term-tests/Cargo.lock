@@ -77,6 +77,17 @@ name = "azos_input_wire"
 version = "0.1.0"
 
 [[package]]
+name = "azos_inspect"
+version = "0.1.0"
+
+[[package]]
+name = "azos_inspect_lib"
+version = "0.1.0"
+dependencies = [
+ "azos_inspect",
+]
+
+[[package]]
 name = "azos_login"
 version = "0.1.0"
 dependencies = [
@@ -107,6 +118,8 @@ dependencies = [
  "azos_crng",
  "azos_idl",
  "azos_input_wire",
+ "azos_inspect",
+ "azos_inspect_lib",
  "azos_login",
  "azos_rings",
  "azos_term",

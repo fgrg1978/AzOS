@@ -4,6 +4,34 @@
 # gate-slot: lazy_host_row 250
 gate_rows_time_deadline_rounds_up_canary() {
 host_job host_canary_row "time: deadline rounds up canary" time-tests deadline-floor-canary a_deadline_is_never_reached_early
+host_job mutant_row "time: idle timer runs past a clock ramp canary" clock-ramp-unbounded
+host_job mutant_row "time: clock ramp end not published canary" clock-ramp-unpublished
+host_job mutant_row "time: clock ramp arms no timer canary" clock-ramp-no-arm
+host_job mutant_row "time: clock ramp end of zero bounds canary" clock-ramp-zero-bound
+host_job mutant_row "time: missed ramp end not retried canary" clock-ramp-overdue
+host_job mutant_row "time: ramp ended a tick late canary" clock-ramp-tick-late
+host_job mutant_row "time: clock ramp wakes every CPU canary" clock-ramp-wakes-all
+host_job mutant_row "time: clock ramp stays on a stopped CPU canary" clock-ramp-stays-behind
+host_job mutant_row "time: CPU that takes a ramp not rung canary" offline-ramp-unrung
+host_job mutant_row "time: timer interrupt trusts the record canary" isr-arm-trusts-record
+host_job mutant_row "time: fired timer not armed again canary" fired-timer-not-armed
+host_job mutant_row "time: deadline early on a long uptime canary" scale-inverse-truncated
+host_job mutant_row "time: clock read torn by a sleep canary" awake-torn-read
+host_job mutant_row "time: awake clock runs in a sleep canary" awake-runs-asleep
+host_job mutant_row "time: control watchdog counts a sleep canary" watchdog-counts-sleep
+host_job mutant_row "time: hung task counts a sleep canary" hung-counts-sleep
+host_job mutant_row "time: preemptible stamp on another clock canary" hung-tick-on-counter
+host_job mutant_row "time: driver heartbeat counts a sleep canary" driver-counts-sleep
+host_job mutant_row "time: output left on at the freeze canary" output-left-on-asleep
+host_job mutant_row "time: output left on at the redark canary" output-left-on-redark
+host_job mutant_row "time: output waits for its bound asleep canary" bus-stale-waits-asleep
+host_job mutant_row "time: recorder heartbeat counts a sleep canary" sink-silent-in-sleep
+host_job mutant_row "time: motor command outlives a sleep canary" motor-cmd-outlives-sleep
+host_job mutant_row "time: motor silence counts a sleep canary" motor-silence-counts-sleep
+host_job mutant_row "time: awake clock runs on at the freeze canary" freeze-clock-runs
+host_job mutant_row "time: awake clock runs on at the redark canary" redark-clock-runs
+host_job mutant_row "time: awake clock stands in a partial wake canary" partial-wake-clock-stands
+host_job mutant_row "time: awake clock stands after the thaw canary" thaw-clock-stands
 } # gate rows
 
 

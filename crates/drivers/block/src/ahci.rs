@@ -8,7 +8,7 @@ use crate::queue::{Claim, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAG
 use azos_dma::{Direction, DmaDomain};
 use crate::dma_pages::{alloc_mapped, in_runs, DmaPages, FRAME_PAGES};
 use azos_drvkit::Mmio;
-use azos_drv_api::block::{DeviceWait, StallClock, SECTOR_SHIFT, STALL_GAP_US, STALL_SAY_EVERY_US};
+use azos_drv_api::block::{DeviceWait, IrqWatch, StallClock, SECTOR_SHIFT, SILENT_DISK, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -71,6 +71,8 @@ const CMD_ASP: u32 = 1 << 27;
 const IS_DHRS: u32 = 1 << 0;
 const IS_PSS: u32 = 1 << 1;
 const IS_SDBS: u32 = 1 << 3;
+/// Port Connect Change: the device sent COMINIT, so it was put in, or lost its power. Reads as `PxSERR.DIAG.X` does, and is cleared there (AHCI 1.3 §3.3.5).
+const IS_PCS: u32 = 1 << 6;
 const IS_IFS: u32 = 1 << 27;
 const IS_HBDS: u32 = 1 << 28;
 const IS_HBFS: u32 = 1 << 29;
@@ -364,6 +366,19 @@ pub enum AhciError {
     /// Not the disk the loader booted from, or a copy of it (`crate::boot_part`).
     NotBootDisk,
     Dma,
+    /// The ABAR is smaller than the global registers.
+    RegistersOutsideBar,
+}
+
+/// The `PI` bits whose 128-byte port block lies wholly inside an ABAR of `abar_len` bytes.
+pub fn ports_inside(pi: u32, abar_len: u64) -> u32 {
+    if cfg!(feature = "ahci-port-past-bar-canary") {
+        return pi;
+    }
+    (0..32u32)
+        .filter(|&n| ((PORT_BASE + (n as usize + 1) * PORT_STRIDE) as u64) <= abar_len)
+        .fold(0, |m, n| m | 1 << n)
+        & pi
 }
 
 /// IDENTIFY DEVICE (ACS-3 table 45). Requires 48-bit LBA and a logical sector of 512 bytes to 4 KiB.
@@ -775,6 +790,7 @@ pub enum Which {
 /// One HBA, one ATA disk.
 pub struct Ahci<R: Mmio> {
     r: R,
+    abar_len: u64,
     pbase: usize,
     /// Requester id of the HBA, once [`attach`] keeps it.
     function: Option<u32>,
@@ -824,6 +840,7 @@ pub struct Ahci<R: Mmio> {
     restarting: AtomicBool,
     stall: StallClock,
     waiter: DeviceWait,
+    irq_watch: IrqWatch,
     /// Waiters may sleep ([`Ahci::enable_sleep`]).
     sleep: AtomicBool,
     taken: AtomicU32,
@@ -867,14 +884,15 @@ impl<R: Mmio> Ahci<R> {
     }
 
     /// First ATA disk on `r`. `dma_mask` caps bus addresses (`u64::MAX`: none). `dma` is the controller's domain.
-    /// `irq`: the MSI is routed, so HBA interrupts are enabled.
-    pub fn attach(r: R, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets) -> Result<Self, AhciError> {
-        Self::attach_on(r, dma_mask, dma, irq, b, u32::MAX).map_err(|(e, _)| e)
+    /// `irq`: the MSI is routed, so HBA interrupts are enabled. `abar_len` is the ABAR's size: a port block past it is ignored.
+    pub fn attach(r: R, abar_len: u64, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets) -> Result<Self, AhciError> {
+        Self::attach_on(r, abar_len, dma_mask, dma, irq, b, u32::MAX).map_err(|(e, _)| e)
     }
 
     /// The disk of `which` that `ask` takes, the only one left up. `ask(None)`: a port that may have a disk could not be asked.
     pub fn attach_asked(
         r: R,
+        abar_len: u64,
         dma_mask: u64,
         dma: &'static dyn DmaDomain,
         irq: bool,
@@ -891,7 +909,7 @@ impl<R: Mmio> Ahci<R> {
         // A look at the ports past the first disk said there is another in `left`.
         let mut seen = false;
         while left != 0 {
-            match Self::attach_on(r.clone(), dma_mask, dma, irq, b, left) {
+            match Self::attach_on(r.clone(), abar_len, dma_mask, dma, irq, b, left) {
                 Ok(a) => {
                     let mine = ask(Some(&a));
                     left = if every && !cfg!(feature = "ahci-first-disk-only-canary") { a.other_disks(left & above(a.port)) } else { 0 };
@@ -920,13 +938,16 @@ impl<R: Mmio> Ahci<R> {
             }
         }
         match taken {
-            Some(port) => Self::attach_on(r, dma_mask, dma, irq, b, 1 << port).map_err(|(e, _)| e),
+            Some(port) => Self::attach_on(r, abar_len, dma_mask, dma, irq, b, 1 << port).map_err(|(e, _)| e),
             None => Err(why),
         }
     }
 
     /// The first ATA disk among `ports`. A failure names the port whose disk could not be driven.
-    fn attach_on(r: R, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets, ports: u32) -> Result<Self, (AhciError, Option<u8>)> {
+    fn attach_on(r: R, abar_len: u64, dma_mask: u64, dma: &'static dyn DmaDomain, irq: bool, b: Budgets, ports: u32) -> Result<Self, (AhciError, Option<u8>)> {
+        if abar_len < PORT_BASE as u64 {
+            return Err((AhciError::RegistersOutsideBar, None));
+        }
         // `GHC.AE`: AHCI mode, not the legacy register set.
         r.write32(REG_GHC, r.read32(REG_GHC) | GHC_AE);
         bios_handoff(&r, &b).map_err(|e| (e, None))?;
@@ -936,7 +957,11 @@ impl<R: Mmio> Ahci<R> {
         }
         r.write32(REG_GHC, GHC_AE);
         let cap = r.read32(REG_CAP);
-        let pi = r.read32(REG_PI);
+        let implemented = r.read32(REG_PI);
+        let pi = ports_inside(implemented, abar_len);
+        if pi != implemented {
+            azos_records::kprintln!("[AHCI] ports {:#x} ignored: their registers lie past the {:#x}-byte ABAR", implemented & !pi, abar_len);
+        }
         // Without `CAP.S64A` every address given to the HBA fits in 32 bits.
         let mask = if cap & CAP_S64A != 0 { dma_mask } else { dma_mask.min(0xFFFF_FFFF) };
 
@@ -980,6 +1005,7 @@ impl<R: Mmio> Ahci<R> {
         };
         let mut me = Ahci {
             r,
+            abar_len,
             pbase: PORT_BASE + port as usize * PORT_STRIDE,
             function: None,
             port,
@@ -1027,6 +1053,7 @@ impl<R: Mmio> Ahci<R> {
             restarting: AtomicBool::new(false),
             stall: StallClock::new(),
             waiter: DeviceWait::new(),
+            irq_watch: IrqWatch::new(),
             sleep: AtomicBool::new(false),
             taken: AtomicU32::new(0),
             slept: AtomicU32::new(0),
@@ -1081,7 +1108,7 @@ impl<R: Mmio> Ahci<R> {
     fn other_disks(&self, ports: u32) -> u32 {
         let mut page: Option<(u64, u64)> = None;
         let mut disks = 0;
-        for n in bits(ports & self.r.read32(REG_PI)) {
+        for n in bits(ports & ports_inside(self.r.read32(REG_PI), self.abar_len)) {
             page = page.or_else(|| alloc_dma(self.dma, self.mask, PAGE, Direction::Bidirectional).map(|(_, pa, bus)| (pa, bus)));
             let Some((_, bus)) = page else { return disks | 1 << n };
             let p = Port { r: &self.r, base: PORT_BASE + n * PORT_STRIDE };
@@ -1458,6 +1485,11 @@ impl<R: Mmio> Ahci<R> {
             azos_records::kerr!("[AHCI] port {}: no disk after the reset", self.port);
             return false;
         }
+        self.same_disk_started()
+    }
+
+    /// Start the port after a link or HBA reset, and look which disk is on it: another one does not get this one's commands.
+    fn same_disk_started(&self) -> bool {
         match self.start_port() {
             Ok(id) if Ident { write_cache: false, ..id } == Ident { write_cache: false, ..self.ident } => {
                 self.events.store(0, Ordering::Release);
@@ -1526,24 +1558,21 @@ impl<R: Mmio> Ahci<R> {
         if !p.stop(&self.b) {
             return false;
         }
-        p.wr(P_SERR, 0xFFFF_FFFF);
+        // That a disk was put in stays to be seen: only a link or HBA reset looks which one.
+        p.wr(P_SERR, !SERR_DIAG_X);
         p.wr(P_IS, 0xFFFF_FFFF);
         self.r.write32(REG_IS, 1 << self.port);
         self.events.store(0, Ordering::Release);
         p.start(self.cap, &self.b)
     }
 
-    /// Link or host error, not a task-file error: the disk may still hold commands the HBA forgot. COMRESET before those tags are reused. `false` if the port does not come back.
+    /// Link or host error, not a task-file error: the disk may still hold commands the HBA forgot. COMRESET before those tags are reused. Also when a disk was put in.
+    /// `false` if the port does not come back, or with another disk.
     fn relink(&self) -> bool {
         let p = self.port_regs();
-        if !p.stop(&self.b) || !p.comreset(&self.b) {
-            return false;
-        }
-        p.wr(P_SERR, 0xFFFF_FFFF);
-        p.wr(P_IS, 0xFFFF_FFFF);
-        self.r.write32(REG_IS, 1 << self.port);
-        self.events.store(0, Ordering::Release);
-        p.start(self.cap, &self.b)
+        // IDENTIFY is polled.
+        p.wr(P_IE, 0);
+        p.stop(&self.b) && p.comreset(&self.b) && self.same_disk_started()
     }
 
     /// Issue armed commands in start order. Queued commands together. A non-queued one goes alone, and queued ones started after it wait. Caller holds `st`.
@@ -1557,9 +1586,16 @@ impl<R: Mmio> Ahci<R> {
             if st.single != 0 || (!c.queued && st.queued != 0) {
                 break;
             }
+            let ev = if st.queued == 0 { self.take_events() } else { 0 };
+            if ev & IS_PCS != 0 || (st.queued != 0 && self.port_regs().rd(P_SERR) & SERR_DIAG_X != 0) {
+                // It may be another disk. The next `reap` resets the link and looks, and the layer sends these again.
+                let armed = st.armed;
+                st.end(armed, HwStatus::Reset);
+                return;
+            }
             if st.queued == 0 {
                 // An error that stopped the engine while the device was empty must be cleared, or this command is ignored.
-                if self.take_events() & IS_FATAL != 0 && !cfg!(feature = "ahci-idle-error-canary") && !self.restart_port() {
+                if ev & IS_FATAL != 0 && !cfg!(feature = "ahci-idle-error-canary") && !self.restart_port() {
                     self.latch_dead("port restart failed", false);
                     st.end_all(HwStatus::Io);
                     return;
@@ -1603,7 +1639,7 @@ impl<R: Mmio> Ahci<R> {
         if st.log.is_some() {
             return self.ncq_log_step(st, ev, t);
         }
-        if st.queued | st.single == 0 {
+        if st.queued | st.single == 0 && ev & IS_PCS == 0 {
             return After::Nothing;
         }
         let p = self.port_regs();
@@ -1628,8 +1664,8 @@ impl<R: Mmio> Ahci<R> {
             let ci = if st.single != 0 { p.rd(P_CI) } else { 0 };
             (ci, p.rd(P_TFD))
         };
-        if ev & IS_FATAL != 0 {
-            if ev & IS_TFES != 0 && st.queued != 0 && st.single == 0 {
+        if ev & (IS_FATAL | IS_PCS) != 0 {
+            if ev & IS_PCS == 0 && ev & IS_TFES != 0 && st.queued != 0 && st.single == 0 {
                 self.ncq_error(st);
                 return After::Nothing;
             }
@@ -1638,11 +1674,11 @@ impl<R: Mmio> Ahci<R> {
             let crc = ev & IS_TFES != 0 && link_fault(tfd);
             let aborted = optional && !crc && (tfd >> 8) & ATA_ERR_ABRT != 0 && ev & IS_TFES != 0;
             // A task-file error leaves the disk as it was, unless it blames the link. A link or host error leaves it holding what it was given.
-            let link = (ev & (IS_IFS | IS_HBDS | IS_HBFS) != 0 || crc) && !cfg!(feature = "ahci-no-link-reset-canary");
+            let link = (ev & (IS_IFS | IS_HBDS | IS_HBFS | IS_PCS) != 0 || crc) && !cfg!(feature = "ahci-no-link-reset-canary");
             let held = if link { HwStatus::Reset } else { HwStatus::Io };
             if !aborted {
                 azos_records::kerr!("[AHCI] port {}: error interrupt {:#010x}, task file {:#06x}: {} command(s) failed, port {}",
-                    self.port, ev & IS_FATAL, tfd & 0xFFFF, (st.queued | single).count_ones(),
+                    self.port, ev & (IS_FATAL | IS_PCS), tfd & 0xFFFF, (st.queued | single).count_ones(),
                     if link { "restarted after a link reset" } else { "restarted" });
             }
             st.end(st.queued, held);
@@ -2034,23 +2070,26 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         if tid == 0 {
             return false;
         }
+        let answered = || {
+            let p = self.port_regs();
+            let (q, s) = (self.in_queued.load(Ordering::Acquire), self.in_single.load(Ordering::Acquire));
+            self.events.load(Ordering::Acquire) != 0
+                || self.ready.load(Ordering::Acquire) != 0
+                || p.rd(P_IS) != 0
+                || (s != 0 && p.rd(P_CI) & s != s)
+                || (q != 0 && p.rd(P_SACT) & q != q)
+        };
         // Re-check after listing the waiter. A completion whose interrupt came first woke nobody.
         self.waiter.park(
             tid,
-            || {
-                let p = self.port_regs();
-                let (q, s) = (self.in_queued.load(Ordering::Acquire), self.in_single.load(Ordering::Acquire));
-                !self.recovery.live()
-                    || self.events.load(Ordering::Acquire) != 0
-                    || self.ready.load(Ordering::Acquire) != 0
-                    || p.rd(P_IS) != 0
-                    || (s != 0 && p.rd(P_CI) & s != s)
-                    || (q != 0 && p.rd(P_SACT) & q != q)
-            },
+            || !self.recovery.live() || answered(),
             || {
                 let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     self.slept.fetch_add(1, Ordering::Relaxed);
+                    if self.irq_watch.silent(self.taken.load(Ordering::Relaxed), || self.recovery.live() && answered()) {
+                        azos_records::kwarn!("[AHCI] {}", SILENT_DISK);
+                    }
                 }
                 s
             },
@@ -2149,23 +2188,23 @@ static mut CONTROLLER: core::mem::MaybeUninit<Ahci<azos_drvkit::Window>> = core:
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ahci")]
 static UP: AtomicBool = AtomicBool::new(false);
-/// MSI token [`msi_irq`] expects. `u32::MAX` means none, so the controller is polled.
+/// The vector [`msi_irq`] answers for. None: the controller is polled.
 #[cfg(feature = "ahci")]
-static TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
+static VECTOR: azos_drv_base::kit_irq::OneVector = azos_drv_base::kit_irq::OneVector::new();
 
-/// The controller no longer answers for its vector: its identity goes back to the pool.
+/// `token` goes back to the pool: the controller that answered for it, if any, no longer does.
 #[cfg(feature = "ahci")]
-pub fn disarm() {
-    TOKEN.store(u32::MAX, Ordering::Release);
+pub fn disarm(token: u32) {
+    VECTOR.give_back(token);
 }
 
 /// Bring the HBA at `abar` (mapped BAR 5) up as the boot block device, after PCI enumeration and before `blkdev::init`.
 /// `dma_mask` is the top DMA address (`u64::MAX` for none). `msi_token` is what the interrupt path passes to [`msi_irq`], or `None` to poll. `requester_id` names the DMA domain.
 ///
 /// # Safety
-/// `abar` is the HBA's ABAR (BAR 5), mapped for the life of the kernel and covering every register this driver names.
+/// `abar` is the HBA's ABAR (BAR 5), mapped for the life of the kernel over its `abar_len` bytes.
 #[cfg(feature = "ahci")]
-pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
+pub unsafe fn attach(abar: usize, abar_len: u64, dma_mask: u64, requester_id: Option<u32>, msi_token: Option<u32>) -> Result<(), AhciError> {
     let taken = crate::queue::bound().is_some();
     let ask = crate::boot_part::worth_asking(requester_id, taken);
     // Beside a boot disk that is up, this HBA's first disk is a data disk.
@@ -2178,7 +2217,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
         return Err(AhciError::Taken);
     }
     // Before the HBA can interrupt: the arm that recognises its token.
-    TOKEN.store(msi_token.unwrap_or(u32::MAX), Ordering::Release);
+    VECTOR.arm(msi_token);
     // SAFETY: the caller's contract: `abar` is the mapped ABAR.
     let window = unsafe { azos_drvkit::Window::new(abar) };
     let dma = azos_dma::registry::domain_for(requester_id);
@@ -2192,7 +2231,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
         Some(b) => b.function.and(b.port).map_or(Which::Every, Which::Port),
     };
     let up = if ask {
-        Ahci::attach_asked(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT, which, |disk| match disk {
+        Ahci::attach_asked(window, abar_len, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT, which, |disk| match disk {
             Some(a) => crate::boot_part::ask_queue(requester_id, a),
             None => {
                 crate::boot_part::note_unasked();
@@ -2203,7 +2242,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
         Err(AhciError::NotBootDisk)
     };
     let (up, boot) = match up {
-        Err(AhciError::NotBootDisk) if spare() => (Ahci::attach(window, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT), false),
+        Err(AhciError::NotBootDisk) if spare() => (Ahci::attach(window, abar_len, dma_mask, dma, msi_token.is_some(), Budgets::DEFAULT), false),
         up => (up, true),
     };
     let done = match up {
@@ -2223,7 +2262,7 @@ pub unsafe fn attach(abar: usize, dma_mask: u64, requester_id: Option<u32>, msi_
         }
         Err(e) => Err(e),
     };
-    TOKEN.store(u32::MAX, Ordering::Release);
+    VECTOR.arm(None);
     CLAIMED.store(false, Ordering::Release);
     done
 }
@@ -2272,13 +2311,13 @@ pub fn queue_counts() -> (usize, u32, u32, u32) {
 /// The vector the controller armed: what [`msi_irq`] answers for.
 #[cfg(feature = "ahci")]
 pub fn msi_token() -> Option<u32> {
-    Some(TOKEN.load(Ordering::Acquire)).filter(|&t| t != u32::MAX)
+    VECTOR.token()
 }
 
 /// MSI arm for `token`, interrupt context, any CPU. `None` if it is not this controller. Otherwise [`Ahci::irq`], and an MSI needs no further acknowledge.
 #[cfg(feature = "ahci")]
 pub fn msi_irq(token: u32) -> Option<bool> {
-    if token != TOKEN.load(Ordering::Acquire) {
+    if !VECTOR.is(token) {
         return None;
     }
     // Before a disk is taken the bring-up polls: the causes stay in the port for it.

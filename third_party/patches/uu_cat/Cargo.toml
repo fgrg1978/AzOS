@@ -1,0 +1,34 @@
+[package]
+edition = "2024"
+rust-version = "1.89"
+name = "uu_cat"
+version = "0.13.0"
+authors = ["uutils developers"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "cat ~ (uutils) concatenate and display input"
+homepage = "https://github.com/uutils/coreutils"
+license = "MIT"
+repository = "https://github.com/uutils/coreutils/tree/main/src/uu/cat"
+
+[lib]
+name = "uu_cat"
+path = "src/cat.rs"
+doctest = false
+
+[dependencies.clap]
+version = "4.5"
+features = ["wrap_help", "cargo", "color"]
+
+[dependencies.memchr]
+version = "2.7.2"
+
+[dependencies.thiserror]
+version = "2.0.3"
+
+[dependencies.uucore]
+version = "0.13.0"

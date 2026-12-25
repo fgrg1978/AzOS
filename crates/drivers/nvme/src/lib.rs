@@ -103,6 +103,16 @@ pub const fn doorbell_offset(qid: u16, cq: bool, dstrd: u32) -> usize {
     DOORBELL_BASE + (2 * qid as usize + cq as usize) * stride
 }
 
+/// Every register bring-up and I/O touch lies inside BAR 0: the controller block and each doorbell up to queue `max_qid`'s
+/// completion doorbell. `CAP.DSTRD` comes from the device, so a stride past the BAR is refused before the first write.
+pub const fn regs_fit(bar_len: u64, max_qid: u16, dstrd: u32) -> bool {
+    if dstrd > 0xf {
+        return false;
+    }
+    let end = doorbell_offset(max_qid, true, dstrd) as u64 + 4;
+    end <= bar_len || cfg!(feature = "canary-regs-past-bar")
+}
+
 pub const fn ring_next(i: u16, depth: u16) -> u16 {
     if i + 1 >= depth { 0 } else { i + 1 }
 }

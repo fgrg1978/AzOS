@@ -449,6 +449,7 @@ config INSPECT_PUBLIC_PAGES
     int "Introspection tree: pages of the public region"
     depends on INSPECT
     range 1 64
+    default 32 if USB_APPROVE
     default 28 if USB_HOST
     default 24
     help
@@ -467,6 +468,7 @@ config INSPECT_PUBLIC_PAGES
       so. With USB_HOST the `usb/` subtree adds 7 nodes per USB_MAX_DEVICES
       slot (about 32 nodes fit a page), which the default of 15 pages covers
       for 16 slots; raise it with USB_MAX_DEVICES.
+      USB_APPROVE adds 5 nodes a slot.
 
 config INSPECT_ADMIN_PAGES
     int "Introspection tree: pages of the admin region (0 = none)"

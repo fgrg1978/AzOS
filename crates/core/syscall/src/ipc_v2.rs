@@ -62,12 +62,12 @@ pub fn canary_desc_as_regs() {
 
 
 use crate::acting_for::{self, Carried};
-use crate::ipc_handlers::{label_mask, read_msg_desc as read_desc, sent_desc_ok, take_back, tell};
+use crate::ipc_handlers::{label_mask, read_msg_desc as read_desc, sent_desc_ok, take_back, tell, write_back_desc};
 
-/// Write `d` at `ptr`, into a descriptor whose header is `declared`: never
-/// past the size its writer declared (`MsgDesc::write_back_len`).
-fn write_desc(ptr: u64, d: &MsgDesc, declared: Header) -> bool {
-    azos_sched::UserPtr::<MsgDesc>::new(ptr).write_prefix(d, MsgDesc::write_back_len(declared)).is_ok()
+/// Write `d` at `ptr`, into a descriptor whose header is `declared`: never past the size its writer declared
+/// (`MsgDesc::write_back_len`). Before the operation takes effect: the copy says why it failed. After, [`write_back_desc`].
+fn write_desc(ptr: u64, d: &MsgDesc, declared: Header) -> Result<(), i64> {
+    azos_sched::UserPtr::<MsgDesc>::new(ptr).write_prefix(d, MsgDesc::write_back_len(declared)).map_err(azos_sched::UserError::to_syscall_ret)
 }
 
 const NO_XFER: CapXfer = CapXfer::new(azos_abi::cap::CAP_NULL, false);
@@ -227,7 +227,7 @@ pub(crate) fn sys_ipc_call_v2_with<H: Hop>(ep_raw: u64, msg_ptr: u64, hop: &mut 
     let r = call_v2_after(ep_raw, &d, &mut out, false, hop);
     // The caller has a word for each entry of a call that failed, and none for what an answer brought.
     let known: &[CapDesc] = if r == 0 { &[] } else { &d.caps };
-    if writes_back(r, &out) && !tell(known, &out, |m| write_desc(msg_ptr, m, d.version)) {
+    if writes_back(r, &out) && !tell(known, &out, |m| write_back_desc(msg_ptr, m, d.version).is_ok()) {
         return efault();
     }
     r
@@ -550,7 +550,14 @@ fn wait_task_reply(
             }
             None => azos_sched::task_block_unless_killed(azos_sched::WaitReason::FastIpcClient(handle)),
         }
-    }, || until.is_some_and(timed_expired));
+    }, || {
+        let over = until.is_some_and(timed_expired);
+        #[cfg(feature = "ktest")]
+        if over {
+            settle_held(caller_idx, caller_tid, handle);
+        }
+        over
+    });
     match result {
         Ok(azos_ipc::ep_queue::Collected::Reply(w, _)) => Ok(w),
         Ok(azos_ipc::ep_queue::Collected::Done(code, _)) => {
@@ -732,8 +739,8 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
         Err(e) => return e,
     };
     // Written before a call is taken, so an unwritable buffer never strands an accepted call.
-    if !write_desc(msg_ptr, &MsgDesc { version: declared, ..MsgDesc::default() }, declared) {
-        return efault();
+    if let Err(e) = write_desc(msg_ptr, &MsgDesc { version: declared, ..MsgDesc::default() }, declared) {
+        return e;
     }
     if let Some((idx, _)) = azos_sched::current_task_slot() {
         fastcall::declare_takes(idx, takes);
@@ -778,7 +785,7 @@ pub fn sys_ipc_accept_v2(msg_ptr: u64, flags: u64) -> i64 {
     let d = if fastcall::more_queued(idx) { MsgDesc { flags: d.flags | azos_abi::ipc_msg::MSG_MORE, ..d } } else { d };
     // The server works on this request's data until it replies.
     azos_ipc::endpoint::label::enter(tid, d.label);
-    if tell(&[], &d, |m| write_desc(msg_ptr, m, declared)) { handle as i64 } else { efault() }
+    if tell(&[], &d, |m| write_back_desc(msg_ptr, m, declared).is_ok()) { handle as i64 } else { efault() }
 }
 
 /// `SYS_IPC_REPLY` — `a0` = call handle, `a1 = *mut MsgDesc`. See the
@@ -847,15 +854,13 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         fastcall::retained_answered(tid, handle);
         azos_ipc::FastIpcReply::Refused
     } else {
-        fastcall::reply_warrant(handle, tid, first_words(&p))
+        fastcall::reply_warrant_waking(handle, tid, first_words(&p), |_| azos_ipc::endpoint::label::leave(tid))
     };
     let refusal = match replied {
         azos_ipc::FastIpcReply::Woke { caller_tid, .. } => {
-            azos_ipc::endpoint::label::leave(tid);
             if let Some(c) = late {
                 crate::ipc_deadline::late(now, c, caller_tid, tid);
             }
-            azos_sched::wait::wake_fast_ipc_client_tid(caller_tid, handle);
             // After the wake: the release may pass over the call records (bounded by their
             // number), and the caller does not wait for it. A reader that meets the word
             // before then finds the answered warrant gone and checks the records itself.
@@ -873,8 +878,27 @@ pub fn sys_ipc_reply_v2(handle: u64, msg_ptr: u64) -> i64 {
         azos_ipc::FastIpcReply::Refused => NOT_HOLDER,
     };
     match take_back(caller, tid, &xs[..nx], got, &d) {
-        Some(told) if !tell(&d.caps, &told, |m| write_desc(msg_ptr, m, d.version)) => efault(),
+        Some(told) if !tell(&d.caps, &told, |m| write_back_desc(msg_ptr, m, d.version).is_ok()) => efault(),
         _ => refusal,
+    }
+}
+
+/// The caller whose timed-out waits settle only once their call is answered (0: none).
+#[cfg(feature = "ktest")]
+static SETTLES_HELD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Hold `tid` between the end of its timed wait and its withdrawal until the server that has its call answers; 0 ends it.
+#[cfg(feature = "ktest")]
+pub fn hold_settle_of(tid: u32) {
+    SETTLES_HELD.store(tid, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(feature = "ktest")]
+fn settle_held(caller_idx: usize, tid: u32, handle: u64) {
+    while SETTLES_HELD.load(core::sync::atomic::Ordering::Acquire) == tid
+        && azos_ipc::ep_queue::in_service_call(caller_idx).is_some_and(|(_, h)| h == handle)
+    {
+        azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + TIMER_FREQ / 1000));
     }
 }
 

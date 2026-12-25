@@ -45,9 +45,25 @@ Source: `crates/core/time/src/lib.rs`, `arch/api/src/lib.rs` (`Cpu::now_ticks`, 
 | `IdleKeepalive` | idle hart 0 with a hardware watchdog armed, or idle with kernel work that only the tick observes (`IDLE_POLL_US`, 100 ms) | `min(nearest, now + keepalive)` |
 | `IdleCeiling` | any other idle hart | the nearest sleeper, else `now + IDLE_HART_CEILING_US` (60 s); a wake arrives by IPI or device interrupt |
 
-A task that blocks on a timer deadline moves the comparator only when the deadline is earlier than what the hart already has programmed (`timebase::arm_if_earlier`, `timer_arm::earlier_than_programmed`); otherwise nothing is written. A CPU that stops its tick under `NOHZ_FULL` uses `IdleKeepalive` with the stop bound as the cap (see [scheduler.md](scheduler.md)).
+A task that blocks on a timer deadline moves the comparator only when the deadline is earlier than what the hart already has programmed (`timebase::arm_if_earlier`, `timer_arm::earlier_than_programmed`); otherwise nothing is written. The timer interrupt writes the comparator whatever the record says: on x86_64 the timer is one-shot, and it is off once it fired. There a deadline becomes a TSC value by the inverse of the scale the clock is read with (`Scale::inverse_up`), so it is never early, however long the machine has been up. A CPU that stops its tick under `NOHZ_FULL` uses `IdleKeepalive` with the stop bound as the cap (see [scheduler.md](scheduler.md)).
 
 Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `crates/core/sched/Kconfig.sched` (`SCHED_HZ`).
+
+## The awake clock
+
+`azos_time::awake_now()` is the monotonic counter without the time the machine was suspended (`awake.rs`). It is kernel only and has no clock id. A rule that calls something dead after a silence reads it, because nobody beats during a sleep, whether the counter stops there or runs on:
+
+* the control, enforcement and flight loops the timer interrupt judges, and the system watchdog's look at the flight loop;
+* a driver's heartbeat and restart cooldown, hung tasks and stuck CPUs, an RCU grace period's stall report;
+* the security log's sink heartbeat, and the uptime that proves an image good.
+
+The freezer moves it. It stands from the moment every row is frozen, runs in a partial wake, and stands again when the woken set goes idle. In a partial wake a task that is still frozen does not age towards a hung-task report. The word that holds it changes with interrupts masked on the one CPU a suspend leaves online; a reader takes no lock. Without `SUSPEND_FREEZER` it is `now()`.
+
+A deadline stays on the monotonic counter: the timer does not follow the awake clock.
+
+An output nobody can renew does not wait for its bound. A wheel command given before or during a sleep reads as a stop, during it and after it (`slept_until()`), and the outputs of periodic rows go to their safe state at the freeze and at each return to sleep ([effects.md](effects.md)).
+
+Source: `crates/core/time/src/awake.rs`, `crates/core/time/src/lib.rs` (`awake_now`, `awake_at`, `slept_until`), `crates/core/sched/src/freezer.rs`.
 
 ## Clock ids
 
@@ -66,7 +82,7 @@ A `ClockId` is one `u32`: the kind in bits 24..32, an index in bits 0..24. `Cloc
 
 A reserved id is a number a caller can name; reading it returns `ClockError::Unsupported`, so it is refused instead of silently read on the wrong clock. `clock_now_with(id, mono, offsets)` is the one reader: it calls `mono` and `offsets` only if the id needs them.
 
-`azos_linux_abi::clock::to_native` is the one table the Linux personality, the Linux runtime and the C library use for POSIX `clockid_t` numbers:
+`azos_linux_abi::clock::to_native` is the one table the Linux personality and the Linux runtime use for POSIX `clockid_t` numbers:
 
 | `clockid_t` | Number | Clock |
 |---|---|---|
@@ -134,7 +150,7 @@ A measurement is `offset_ns` (reference minus our wall clock at the same instant
 The kernel applies the discipline (`azos_syscall::clock`):
 
 * `feed` advances the loop to now, reads the real offset the page publishes at now, takes the sample, and under the same lock publishes with `vdso_step_wall` (a step, or for a slewed sample a zero delta that publishes the new rate and re-derives TAI).
-* `tick()` is called from the timer interrupt on every hart; it returns at once unless a ramp is pending (`ACTIVE`) and its end (`NEXT_NS`) has passed. It never waits for the lock; the next tick publishes the rate that follows the ramp with `vdso_set_rate`. The interrupt writes the page once per ramp, not every 8 ms. The rate falls at the first tick after the ramp's end, so the clock may run up to one tick period too long at the slew rate; the next sample measures it.
+* `tick()` is called from the timer interrupt on every hart; it returns at once unless the published ramp end is nonzero and has arrived. The discipline publishes its end rounded up to counter ticks, advances its CPU's comparator if needed, and every timer rearm of that CPU is bounded by the deadline, tickless idle and stopped ticks included. The other CPUs are not woken for it: an isolated CPU's stopped tick stays stopped. A CPU that goes offline hands the end to the CPU that takes its timers and rings it. With no ramp, the bound is a single atomic load and no extra clock read or timer write. The interrupt never waits for the discipline lock; if it is held or the end was missed, the timer retries within a tick period. The interrupt publishes the following rate once per ramp with `vdso_set_rate`.
 * A step made, and a step refused, is a decision record: `Rule::ClockStep` (verdict `Admit` or `Refuse`, subject `ClockId::REAL`, numbers: the clock in the low 32 bits and the `Cause` above them (0 a reference's step, 1 past the panic threshold, 2 the window, 3 the floor, 4 the operator, 5 a receiver alone), the delta, the threshold crossed). The records are written after the lock is dropped.
 * A satellite receiver (`source::GNSS`) corrects the wall clock and never sets it. Its signal carries no proof of who sent it, so anyone in range can say what day it is, and certificates and updates are judged by that day. An unset clock stays unset whatever the receiver says; a set one follows it within the same window and floor as any untrusted source, and never further than `panic_ns` (1000 s) from where another source (the network, PTP, the real-time clock, the operator) last put it, however many steps, slews or rates took it there. A step it made is not written to the real-time clock, or the forged time would come back at the next boot as the chip's. Its delays do not enter the filter that judges the network's samples, and while another source is live (`REFERENCE_LIVE_NS`) a sentence's time, up to a second late, gives way to it. With its pulse per second wired to a GPIO line the time is the edge's, late by the interrupt's delay. Refusals carry the cause `Alone`. Where the window allows no untrusted step (a robot's default), a sentence's time moves nothing.
 * Trust is declared by the signed topology per emitter, never per protocol. The one trusted label is `source::PTP_PINNED` (`clock.ptp.pinned`): PTP from a grandmaster the `[clock]` row lists under `trusted`; the kernel trusts the label only while the row lists one. NTP is never trusted until its time is authenticated. Plain PTP and NTP stay inside the budget.
@@ -223,6 +239,7 @@ Source: `userspace/services/ntpd/src/main.rs`, `wire.rs`, `select.rs`, `servers.
 * **Masters.** The `[clock]` row may list `masters` (grandmaster `clockIdentity`, 16 hex digits each, at most 8): an Announce from another grandmaster selects nothing and is said once. Without the key any grandmaster may follow; a list the daemon cannot read follows none. `trusted` names the grandmasters whose samples go out under `clock.ptp.pinned`, so their steps take no budget; each must also be in `masters` when that is declared. The identity is not authenticated on the wire: the list keeps a stray or misconfigured master out, and a node on the segment that copies a listed identity is what the step budget bounds. Authenticated time is l2-time-07.
 * **Trust.** Master selection uses PTP messages in the configured domain that carry no authentication. A deployment that enables PTP trusts the network segment carrying those messages, up to the step budget; only a pinned grandmaster is outside it.
 * **Protocol.** The best master clock algorithm for a slave-only ordinary clock (`bmc.rs`), then end-to-end delay measurement from Sync, Follow_Up, Delay_Req and Delay_Resp (`port.rs`, wire format in `wire.rs`). The master's PTP-scale (TAI) timestamps are moved by the `currentUtcOffset` its Announce states before they meet the wall clock; a master that does not state a valid offset gives no sample.
+* **Change of master.** The master followed is kept while it is heard: a better one replaces it after it has been the better one for `PTPD_MASTER_HOLD_WINDOWS` qualification windows without a break (0: as soon as it qualifies). A master that falls silent is replaced at once.
 * **Timestamps.** Over UDP, software timestamps, taken after a datagram is taken off the socket. On a NIC queue, the queue's: the NIC's own where it stamps PTP frames, else the kernel's at the driver ([network.md](network.md#nic-queues-in-ring-3)). Both are monotonic, so the daemon treats them alike.
 * **Feeding the kernel.** A valid exchange yields an `(offset_ns, delay_ns)` pair, offered with `Clock::sample` and source `SOURCE_PTP`. The kernel's loops filter, slew or step.
 

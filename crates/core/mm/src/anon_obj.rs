@@ -8,12 +8,12 @@ use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use azos_arch::PAGE_SIZE;
 use azos_common::error::{KResult, KernelError};
 
-use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
-use crate::aspace::Space;
+use crate::addr::{virt_to_phys, PhysAddr};
+use crate::aspace::{MmHeld, Space};
 use crate::cache::{Boxed, Cache, Keeps};
 use crate::slot;
 use crate::vmm::{self, TableCharge};
-use crate::pmm;
+use crate::pmm::{self, PageCell, WordPage};
 
 /// Slots held inside the object (Kconfig `MM_SLOTS_INLINE`).
 pub const SLOTS_INLINE: usize = azos_limits::MM_SLOTS_INLINE as usize;
@@ -32,13 +32,13 @@ pub struct AnonObj {
     ibase: usize,
     /// The chunk the near pointers and the directory's window are counted from.
     cbase: usize,
-    /// Kernel address of the directory page, 0 while there is none.
-    dir: AtomicUsize,
+    /// The directory page.
+    dir: PageCell<PageCell<AtomicU64>>,
     /// The child's object while a fork copies the space (`pager::fork_clone`,
     /// under the group's layout lock): the mappings of one object in the parent
     /// map one object in the child.
     twin: AtomicUsize,
-    near: [AtomicUsize; NEAR],
+    near: [PageCell<AtomicU64>; NEAR],
     inline: [AtomicU64; SLOTS_INLINE],
 }
 
@@ -99,14 +99,12 @@ impl Owned {
     /// Free the object and its slot pages, returning their charge to `root`. What its slots name is not touched (module doc: the leaf sweep frees frames,
     /// the pool's entries go with the space's key).
     pub fn destroy(self, root: usize) {
-        for c in self.near.iter().map(|c| c.load(Ordering::Acquire)).filter(|&c| c != 0) {
-            free_page(root, c);
+        let far = self.dir.get().into_iter().flatten();
+        for chunk in self.near.iter().chain(far).filter_map(PageCell::unhook) {
+            free_chunk(root, chunk);
         }
-        if let Some(d) = self.dir() {
-            for c in d.iter().map(|c| c.load(Ordering::Acquire) as usize).filter(|&c| c != 0) {
-                free_page(root, c);
-            }
-            free_page(root, self.dir.load(Ordering::Acquire));
+        if let Some(dir) = self.dir.unhook() {
+            free_chunk(root, dir);
         }
         self.free();
     }
@@ -141,12 +139,27 @@ pub fn create_twin(o: &AnonObj) -> Option<Owned> {
     Owned::new(o.ibase, o.cbase)
 }
 
-/// Free a chunk [`AnonObj::take_chunk`] unhooked, its charge back to `root`.
-pub fn free_chunk(root: usize, va: usize) {
-    free_page(root, va);
+/// Unhook the chunk of page numbers `c * PER_CHUNK ..` of the object the record at `at` names (the slots of a range no mapping of the
+/// object covers any more: all empty), for the caller to free once the space's lock is dropped ([`free_chunk`]).
+/// `space` is borrowed whole, so no slot read under this hold of its lock is still lent. A reader without that lock has the group's
+/// `mm_lock`, and `_mm` says the caller is the one who has it. The examples at the head of syscall-tests hold both.
+pub fn take_chunk(_mm: &MmHeld<'_>, space: &mut Space, at: usize, c: usize) -> Option<WordPage> {
+    let (_, o) = space.anon_at(at)?;
+    let r = c.wrapping_sub(o.cbase);
+    let chunk = match o.near.get(r) {
+        Some(near) => near,
+        None => o.dir.get()?.get(r.wrapping_add(BELOW))?,
+    };
+    chunk.unhook()
 }
 
-fn free_page(root: usize, va: usize) {
+/// Free a page of slots nothing names any more, its charge back to `root`.
+pub fn free_chunk(root: usize, chunk: WordPage) {
+    free_page(root, chunk.hand_over());
+}
+
+/// [`free_chunk`] for a loan's own page ([`Spare::page`]), which its record names by address and which never holds slots.
+pub(crate) fn free_page(root: usize, va: usize) {
     pmm::free_page(PhysAddr::new(virt_to_phys(va)));
     let _ = vmm::table_charge(root, TableCharge::Return);
 }
@@ -155,7 +168,7 @@ fn free_page(root: usize, va: usize) {
 /// space's lock is; what the install did not use goes back when this drops.
 pub struct Spare {
     root: usize,
-    pages: [usize; 2],
+    pages: [Option<WordPage>; 2],
     n: usize,
 }
 
@@ -164,7 +177,7 @@ impl Spare {
     /// `OutOfMemory` when the allocator has none: nothing is held then.
     #[inline]
     pub fn take(root: usize, n: usize) -> KResult<Self> {
-        let s = Spare { root, pages: [0; 2], n: 0 };
+        let s = Spare { root, pages: [None, None], n: 0 };
         if n == 0 {
             return Ok(s);
         }
@@ -180,9 +193,9 @@ impl Spare {
             if !vmm::table_charge(s.root, take) {
                 return Err(KernelError::OutOfMemory);
             }
-            match pmm::alloc_page() {
+            match WordPage::zeroed() {
                 Ok(p) => {
-                    s.pages[s.n] = phys_to_virt(p.as_usize());
+                    s.pages[s.n] = Some(p);
                     s.n += 1;
                 }
                 Err(_) => {
@@ -194,17 +207,14 @@ impl Spare {
         Ok(self)
     }
 
-    /// One zeroed page charged to `root`, the caller's to give to [`free_chunk`].
+    /// One zeroed page charged to `root`, the caller's to give to [`free_page`].
     pub fn page(root: usize) -> KResult<usize> {
-        Self::take(root, 1)?.pop().ok_or(KernelError::OutOfMemory)
+        Self::take(root, 1)?.pop().map(WordPage::hand_over).ok_or(KernelError::OutOfMemory)
     }
 
-    fn pop(&mut self) -> Option<usize> {
-        if self.n == 0 {
-            return None;
-        }
-        self.n -= 1;
-        Some(core::mem::take(&mut self.pages[self.n]))
+    fn pop(&mut self) -> Option<WordPage> {
+        self.n = self.n.checked_sub(1)?;
+        self.pages[self.n].take()
     }
 }
 
@@ -220,21 +230,15 @@ impl Drop for Spare {
 impl Spare {
     #[cold]
     fn give_back(&mut self) {
-        while let Some(va) = self.pop() {
-            free_page(self.root, va);
+        while let Some(page) = self.pop() {
+            free_chunk(self.root, page);
         }
     }
 }
 
-/// The words of the chunk or directory page at `page`: an object installed it and frees it only with itself, or unhooks it first ([`AnonObj::take_chunk`]). `None`: none there.
 #[inline(always)]
-fn words<'a>(page: usize) -> Option<&'a [AtomicU64; PER_CHUNK]> {
-    pmm::page_words(page)
-}
-
-#[inline(always)]
-fn chunk_run<'a>(chunk: usize, k: usize, n: usize) -> Option<&'a [AtomicU64]> {
-    words(chunk)?.get(k..k.checked_add(n)?)
+fn chunk_run(chunk: &PageCell<AtomicU64>, k: usize, n: usize) -> Option<&[AtomicU64]> {
+    chunk.get()?.get(k..k.checked_add(n)?)
 }
 
 impl AnonObj {
@@ -259,20 +263,15 @@ impl AnonObj {
         lo < hi && self.place(lo).is_some() && self.place(hi - 1).is_some()
     }
 
-    #[inline(always)]
-    fn dir(&self) -> Option<&[AtomicU64; PER_CHUNK]> {
-        words(self.dir.load(Ordering::Acquire))
-    }
-
     /// The slot of page `i`, if it has storage yet (none: `Empty`).
     #[inline(always)]
     pub fn slot(&self, i: usize) -> Option<&AtomicU64> {
         let (chunk, k) = match self.place(i)? {
             Place::Inline(j) => return Some(&self.inline[j]),
-            Place::Near(r, k) => (self.near[r].load(Ordering::Acquire), k),
-            Place::Dir(d, k) => (self.dir()?[d].load(Ordering::Acquire) as usize, k),
+            Place::Near(r, k) => (&self.near[r], k),
+            Place::Dir(d, k) => (&self.dir.get()?[d], k),
         };
-        Some(&words(chunk)?[k])
+        Some(&chunk.get()?[k])
     }
 
     /// The slots of pages `i..i + n` as one run, when all of them have storage
@@ -287,8 +286,8 @@ impl AnonObj {
         }
         match (self.place(i)?, self.place(last)?) {
             (Place::Inline(a), Place::Inline(_)) => self.inline.get(a..a + n),
-            (Place::Near(r, k), Place::Near(q, _)) if r == q => chunk_run(self.near[r].load(Ordering::Acquire), k, n),
-            (Place::Dir(d, k), Place::Dir(e, _)) if d == e => chunk_run(self.dir()?[d].load(Ordering::Acquire) as usize, k, n),
+            (Place::Near(r, k), Place::Near(q, _)) if r == q => chunk_run(&self.near[r], k, n),
+            (Place::Dir(d, k), Place::Dir(e, _)) if d == e => chunk_run(&self.dir.get()?[d], k, n),
             _ => None,
         }
     }
@@ -299,14 +298,14 @@ impl AnonObj {
     pub fn look(&self, i: usize) -> (u64, usize) {
         let (chunk, k) = match self.place(i) {
             Some(Place::Inline(j)) => return (self.inline[j].load(Ordering::Relaxed), 0),
-            Some(Place::Near(r, k)) => (self.near[r].load(Ordering::Acquire), k),
-            Some(Place::Dir(d, k)) => match self.dir() {
+            Some(Place::Near(r, k)) => (&self.near[r], k),
+            Some(Place::Dir(d, k)) => match self.dir.get() {
                 None => return (slot::EMPTY, 2),
-                Some(dir) => (dir[d].load(Ordering::Acquire) as usize, k),
+                Some(dir) => (&dir[d], k),
             },
             None => return (slot::EMPTY, 0),
         };
-        words(chunk).map_or((slot::EMPTY, 1), |w| (w[k].load(Ordering::Relaxed), 0))
+        chunk.get().map_or((slot::EMPTY, 1), |w| (w[k].load(Ordering::Relaxed), 0))
     }
 
     /// Pages a [`Spare`] needs for [`Self::slot_fill`] of page `i`.
@@ -320,24 +319,20 @@ impl AnonObj {
     /// has no place ([`Self::holds`]).
     #[inline]
     pub fn slot_fill(&self, i: usize, spare: &mut Spare) -> Option<&AtomicU64> {
-        match self.place(i)? {
-            Place::Inline(_) => {}
-            Place::Near(r, _) => {
-                if self.near[r].load(Ordering::Acquire) == 0 {
-                    self.near[r].store(spare.pop()?, Ordering::Release);
+        let (chunk, k) = match self.place(i)? {
+            Place::Inline(j) => return Some(&self.inline[j]),
+            Place::Near(r, k) => (&self.near[r], k),
+            Place::Dir(d, k) => {
+                if self.dir.get().is_none() {
+                    self.dir.install(spare.pop()?);
                 }
+                (&self.dir.get()?[d], k)
             }
-            Place::Dir(d, _) => {
-                if self.dir.load(Ordering::Acquire) == 0 {
-                    self.dir.store(spare.pop()?, Ordering::Release);
-                }
-                let dir = self.dir()?;
-                if dir[d].load(Ordering::Acquire) == 0 {
-                    dir[d].store(spare.pop()? as u64, Ordering::Release);
-                }
-            }
+        };
+        if chunk.get().is_none() {
+            chunk.install(spare.pop()?);
         }
-        self.slot(i)
+        Some(&chunk.get()?[k])
     }
 
     /// Call `f(i, slot)` for every page in `[lo, hi)` that has slot storage.
@@ -347,23 +342,6 @@ impl AnonObj {
                 f(i, s);
             }
         }
-    }
-
-    /// Unhook the chunk of page numbers `c * PER_CHUNK ..` (the slots of a range
-    /// no mapping of the object covers any more: all empty), for the caller to
-    /// free once the space's lock is dropped ([`free_chunk`]). Under that lock.
-    pub fn take_chunk(&self, c: usize) -> Option<usize> {
-        let r = c.wrapping_sub(self.cbase);
-        let p = if r < NEAR {
-            self.near[r].swap(0, Ordering::AcqRel)
-        } else {
-            let d = r.wrapping_add(BELOW);
-            if d >= PER_CHUNK {
-                return None;
-            }
-            self.dir()?[d].swap(0, Ordering::AcqRel) as usize
-        };
-        (p != 0).then_some(p)
     }
 
     /// The twin a fork gave the object, 0 when none (`pager::fork_clone`).

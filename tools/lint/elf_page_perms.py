@@ -222,7 +222,7 @@ def under_aligned(data, page):
 
 def sysimage_client(data):
     """Does a note of the image name the system image it runs on (tools/image/sysimage_pack.py)?"""
-    head = sysimage_pack.note_bytes(bytes(32), 0, 0)[:12 + len(sysimage_pack.NOTE_NAME)]
+    head = sysimage_pack.note_bytes(bytes(32), 0, 0, 0)[:12 + len(sysimage_pack.NOTE_NAME)]
     phoff, = struct.unpack_from("<Q", data, 32)
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     for i in range(phnum):
@@ -336,7 +336,7 @@ def self_test():
         print(f"self-test: an aarch64 image linked for 64 KiB read {findings(bytes(apart))}")
         return 1
     # The second header as the note of a system-image client: held to its own kernel's page.
-    note = sysimage_pack.note_bytes(bytes(32), 0x10000, 0x1000)
+    note = sysimage_pack.note_bytes(bytes(32), 0x10000, 0x1000, 0x1000)
     struct.pack_into("<IIQQQQQQ", apart, 120, 4, 4, len(apart), 0, 0, len(note), len(note), 4)
     struct.pack_into("<Q", apart, 64 + 48, PAGE)
     if findings(bytes(apart) + note) != []:

@@ -189,7 +189,7 @@ pub(super) const COREUTIL_CAPS: &[CapSpec] = &[FAT_RW, COREUTIL_SCRATCH, TOOLBOX
 pub(super) const COREUTIL_CAPS_LOCKDOWN: &[CapSpec] = &[COREUTIL_SCRATCH, ROOT_RO];
 
 /// What the shell holds outside `CONSOLE_LOCKDOWN`, before the launch grants
-/// of the optional rows ([`SH_CAPS_UNLOCKED`]): [`SH_CAPS_BASE`], and with
+/// of the optional rows ([`SH_CAPS_ROWS`]): [`SH_CAPS_BASE`], and with
 /// Kconfig `USB_STORAGE_VOLUME` the stick's volume read-write ([`USB_RW`]),
 /// so a redirection writes the crash log out to it (`cat /fat/CRASH.LOG >
 /// /usb/CRASH.LOG`). No other row may change the stick; every row reads it

@@ -1349,7 +1349,7 @@ where
     if dev_base == 0 {
         return Err(PciNetError::NoVirtioCaps);
     }
-    let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, super::pci::bar_size(info, common_bar))
+    let mut dev = VirtioPciDevice::new(kernel_bar(dev_base), &caps, n, common_bar, info.bar_len(common_bar))
         .ok_or(PciNetError::NoVirtioCaps)?;
     if !dev.device_cfg_holds(6) {
         return Err(PciNetError::NoVirtioCaps);
@@ -1448,8 +1448,12 @@ pub fn msi_armed() -> bool {
     MSI_ARMED.load(Ordering::Acquire)
 }
 
-/// The NIC no longer answers for its vectors: their identities go back to the pool, so the next holder is not matched by this one.
-pub fn disarm() {
+/// `token` goes back to the pool. When it is the NIC's, the NIC no longer answers for any of its vectors, so the next holder is not
+/// matched by this one. The vectors of a second NIC this driver refused are not its own.
+pub fn disarm(token: u32) {
+    if !MSI_ARMED.load(Ordering::Acquire) || MSI_TOKEN.iter().all(|t| t.load(Ordering::Relaxed) != token) {
+        return;
+    }
     MSI_ARMED.store(false, Ordering::Release);
     for t in &MSI_TOKEN {
         t.store(u32::MAX, Ordering::Relaxed);
@@ -1632,7 +1636,8 @@ mod tests {
 
     /// A NIC that gave its vectors back answers for none of them.
     ///
-    /// Mutation: leave a token in `disarm` (or drop the `MSI_ARMED` store): the old vector is still claimed.
+    /// Mutation: leave a token in `disarm` (or drop the `MSI_ARMED` store): the old vector is still claimed. Mutant
+    /// `net-refused-nic-disarms`: the vectors of a second NIC, refused, take the first one's with them.
     #[test]
     fn disarm_ends_msi_answers() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1641,7 +1646,9 @@ mod tests {
         }
         MSI_ARMED.store(true, Ordering::Release);
         assert!(msi_irq(11), "armed");
-        disarm();
+        disarm(10 + NUM_VECTORS as u32);
+        assert!(msi_irq(11), "another NIC's vector went back");
+        disarm(11);
         assert!(!msi_armed());
         for v in 0..NUM_VECTORS {
             assert!(!msi_irq(10 + v as u32), "vector {v} still claimed");

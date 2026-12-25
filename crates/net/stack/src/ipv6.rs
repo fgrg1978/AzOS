@@ -269,8 +269,14 @@ pub fn is_link_local(addr: &[u8; 16]) -> bool {
     addr[0] == 0xFE && addr[1] & 0xC0 == 0x80
 }
 
+/// `::1` (RFC 4291 §2.5.3) and `::ffff:0:0/96`, an IPv4 address in IPv6 form (§2.5.5.2), are never on a wire.
+pub fn never_leaves(dst: &[u8; 16]) -> bool {
+    *dst == LOOPBACK || (dst[..10] == [0; 10] && dst[10..12] == [0xFF; 2])
+}
+
 /// Link-local for a link-local or multicast destination. `None` for a global destination before SLAAC: a router will not forward `fe80::` to a global address.
 pub fn ipv6_source_for(dst: &[u8; 16]) -> Option<[u8; 16]> {
+    if never_leaves(dst) { return None; }
     if is_link_local(dst) || is_multicast(dst) { return Some(ipv6_link_local()); }
     ipv6_global()
 }

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Shared-memory region and legacy entry points for the kernel tracer.
 
+use crate::kregion;
 use crate::memobj::{self, MemPerms, MemSpec};
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -43,14 +44,13 @@ pub fn init(ncpu: usize, ts_hz: u64, text: (usize, usize)) {
     }
     let bytes = azos_rings::region::trace::region_bytes(ncpu, entries);
     let pages = bytes.div_ceil(page);
-    let Some((region, phys)) = memobj::memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
+    let Some(region) = kregion::create(bytes, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
         azos_records::kerr!("[TRACE] no region ({} pages): the tracer stays off", pages);
         return;
     };
-    let base = azos_mm::addr::phys_to_virt(phys);
-    azos_trace::install(base, ncpu, entries, ts_hz);
+    azos_trace::install(region.map, ncpu, entries, ts_hz);
     REGION_PAGES.store(pages as u32, Ordering::Relaxed);
-    REGION_REF.store(region, Ordering::Release);
+    REGION_REF.store(region.obj, Ordering::Release);
     if azos_trace::STATIC_KEYS {
         keys_init(text);
     }

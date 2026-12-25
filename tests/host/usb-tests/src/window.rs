@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Offsets the controller reports stay inside the BAR it sits behind.
 
-use azos_usb::xhci::regs::Caps;
+use azos_usb::xhci::regs::{self, Caps};
 use azos_usb::xhci::{Error, Xhci};
 
 use crate::mock::{Config, Hw, WINDOW};
@@ -42,7 +42,7 @@ fn layout_ends_inside_window() {
 fn no_room_means_no_start() {
     for window in [0, 0x1c, 0x2000, 0x2083] {
         let (hw, r) = start(Config { window, ..Config::default() });
-        assert!(matches!(r, Err(Error::BadCaps)), "window {window:#x}");
+        assert!(matches!(r, Err(Error::RegistersOutsideWindow)), "window {window:#x}");
         assert_eq!(hw.fault(), None, "window {window:#x}: a register past the window was touched");
         assert!(!hw.running());
         assert_eq!(hw.live_regions(), 0, "window {window:#x}: memory taken for a refused controller");
@@ -56,15 +56,44 @@ fn no_room_means_no_start() {
 fn xecp_past_window_refused() {
     // Legacy Support is the last dword of the window: its control register is out.
     let (hw, r) = start(Config { xecp: WINDOW - 4, ..Config::default() });
-    assert!(matches!(r, Err(Error::BadCaps)));
+    assert!(matches!(r, Err(Error::RegistersOutsideWindow)));
     assert_eq!(hw.fault(), None);
     assert!(!hw.running());
     // A hop that leaves the window.
     let (hw, r) = start(Config { xecp: WINDOW - 0x100, legacy_next: 0x40, ..Config::default() });
-    assert!(matches!(r, Err(Error::BadCaps)));
+    assert!(matches!(r, Err(Error::RegistersOutsideWindow)));
     assert_eq!(hw.fault(), None);
     // A hop that stays inside is walked.
     let (hw, r) = start(Config { xecp: WINDOW - 0x100, legacy_next: 0x3f, ..Config::default() });
     assert!(r.is_ok());
+    assert_eq!(hw.fault(), None);
+}
+
+/// Each lie is refused with the firmware still the owner: not one register was written.
+#[test]
+fn lying_offset_writes_nothing() {
+    let lies = [
+        (regs::DBOFF, 0xffff_fffc, Error::RegistersOutsideWindow),
+        (regs::RTSOFF, 0xffff_ffe0, Error::RegistersOutsideWindow),
+        // 2047 interrupters.
+        (regs::HCSPARAMS1, 32 | 0x7ff << 8 | 4 << 24, Error::RegistersOutsideWindow),
+        (regs::HCCPARAMS1, 1 | 0xffff << 16, Error::RegistersOutsideWindow),
+        // Operational registers at an odd address.
+        (regs::CAPLENGTH, 0x21 | 0x0120 << 16, Error::BadCaps),
+    ];
+    for (at, value, want) in lies {
+        let (hw, r) = start(Config { bios_owned: true, lie: Some((at, value)), ..Config::default() });
+        assert_eq!(r.err(), Some(want), "register {at:#x}");
+        assert_eq!(hw.fault(), None, "register {at:#x}");
+        assert_eq!((hw.register_writes(), hw.live_regions()), (0, 0), "register {at:#x}");
+    }
+}
+
+/// Legacy Support is good and the capability after it is not: the hand-over is not started.
+#[test]
+fn bad_list_stops_handover() {
+    let (hw, r) = start(Config { bios_owned: true, xecp: WINDOW - 0x100, legacy_next: 0x40, ..Config::default() });
+    assert_eq!(r.err(), Some(Error::RegistersOutsideWindow));
+    assert_eq!(hw.register_writes(), 0);
     assert_eq!(hw.fault(), None);
 }

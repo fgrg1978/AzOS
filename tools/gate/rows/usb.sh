@@ -115,6 +115,25 @@ host_job mutant_row "usb: free before halt canary" usb-free-before-halt
 host_job mutant_row "usb: running controller frees canary" usb-free-never-halted
 host_job host_canary_row "usb: DWC2 stuck channel taken for halted canary" usb-tests canary-dwc2-halt-ignored \
     a_channel_that_will_not_halt_kills_the_controller
+# Offsets are checked before the first write, and what a controller that never
+# confirmed its stop was lent is neither freed nor used again.
+host_job mutant_row "usb: hand-over before the list is checked canary" usb-xhci-handover-before-walk
+host_job mutant_row "usb: unaligned operational registers canary" usb-xhci-odd-caplength
+host_job mutant_row "usb: close hides an unconfirmed stop canary" usb-close-hides-failure
+host_job mutant_row "usb: dead controller opens a pipe canary" usb-dead-opens
+host_job mutant_row "usb: kept pages not counted canary" usb-quarantine-uncounted
+host_job mutant_row "usb: DWC2 drop hides a running channel canary" usb-dwc2-drop-hides-failure
+host_job mutant_row "usb: ring-3 window reused canary" usb-ring3-window-reused
+host_job mutant_row "usb: ring-3 close gives up early canary" usb-ring3-close-gives-up
+host_job mutant_row "usb: unanswered ring-3 close canary" usb-ring3-silence-is-no-pipe
+host_job mutant_row "usb-msc: unstopped buffer reused canary" usb-msc-reuses-unstopped
+host_job mutant_row "usb-uvc: unstopped stream restarted canary" usb-uvc-restarts-unstopped
+host_job mutant_row "usb-msc: unstopped buffer freed canary" usb-msc-frees-unstopped
+host_job mutant_row "usb-cdc: unstopped NIC buffer freed canary" usb-net-frees-unstopped
+host_job mutant_row "usb-cdc: unstopped serial buffer freed canary" usb-acm-frees-unstopped
+host_job mutant_row "usb-smsc: unstopped buffer freed canary" usb-smsc-frees-unstopped
+host_job mutant_row "usb-uvc: unstopped buffers freed canary" usb-uvc-frees-unstopped
+host_job mutant_row "usb-uvc: unplug keeps frame canary" usb-uvc-cleanup-keeps-frame
 } # gate rows
 
 # gate-slot: opt_s_canary_row 590
@@ -291,6 +310,12 @@ host_job mutant_row "usb: 4 KiB disk's table read in sectors canary" usbvol-tabl
 host_job mutant_row "usb-msc: only unit 0 addressed canary" usb-msc-first-unit-only
 host_job mutant_row "usb-msc: last unit not bounded canary" usb-msc-max-lun-trusted
 host_job mutant_row "usb-msc: request waits for a card canary" usb-msc-card-holds-requests
+# Another card or another stick of the same name and size is another disk: it takes no command until it is taken into use.
+host_job mutant_row "usb-msc: next stick is the same medium canary" usb-msc-detach-same-medium
+host_job mutant_row "usb-msc: next medium takes commands canary" usb-msc-any-medium-claimed
+host_job mutant_row "usb-msc: next medium is the disk asked about canary" usb-msc-any-medium-still
+host_job mutant_row "usb-msc: old command starts on the next medium canary" usb-msc-any-medium-started
+host_job mutant_row "usb-msc: medium in use before it was reported canary" usb-msc-accepts-unreported
 host_job mutant_row "usb: gone disk still holds the mount canary" usbvol-holder-kept
 host_job mutant_row "usb: interrupt flags cleared after the dequeue pointer canary" usb-flags-cleared-after-erdp
 host_job mutant_row "usb: interrupt moderation not programmed canary" usb-no-moderation
@@ -528,29 +553,51 @@ gate_rows_usb_attached_drive_ush_isa() {
 
 # gate-slot: usb_mount_row 90
 gate_rows_release_usb_stick_desktop_x86_64() {
-# The desktop preset on x86_64 uses a USB stick (tools/gate/preset_release.tsv) on the preset's own build: q35 with the
-# volume on NVMe and AMD-Vi (QEMU_DISK=nvme), the stick on a qemu-xhci, so the xHCI masters the bus only through its
-# IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The volume mounts and a file is read. Canary: the controller with no stick.
-# NOT RUN YET: the desktop is Hardened, so with no [usb.*] row in its topology the stick is refused
-# (USB_ADMIT_WITHOUT_ROWS off); `CI_RELEASE_USB=1` runs the pair.
-release_usb_row() { # release_usb_row <label> <with|without> <PASS|FAIL>
-    local dir="$ROW_DIR/release-usb" stick args
-    rm -rf "$dir"; mkdir -p "$dir/files"; stick="$dir/stick.img"
+# A person and a USB stick on the desktop preset on x86_64 (tools/gate/preset_release.tsv), on the preset's own build: q35
+# with the volume on NVMe and AMD-Vi (QEMU_DISK=nvme), the stick on a qemu-xhci, so the xHCI masters the bus only through
+# its IOMMU domain (DMA_MASTER_NEEDS_IOMMU). The desktop is Hardened and no [usb.*] row names the stick, so the prompt asks
+# about it (USB_APPROVE). Allowed: its volume mounts and a file is read. Refused: nothing mounts and it is not asked about
+# again. Not answered: nothing mounts and the next prompt asks again. Each canary types the other answer.
+release_usb_row() { # release_usb_row <label> <read|refused|waiting> <what is typed: yes|no|(nothing)> <PASS|FAIL>
+    local dir="$ROW_DIR/release-usb" stick want="$2" typed="$3" script forbid="volume mounted at|stick says hello"
+    local asked=1 shells=1 nl=$'\n'   # the preset's first user typed one passphrase and got one shell
+    local -a markers
+    rm -rf "${dir:?}"; mkdir -p "$dir/files"; stick="$dir/stick.img"
     printf 'stick says hello\n' >"$dir/files/HELLO.TXT"
     if ! usb_stick_image "$stick" "$dir/files/HELLO.TXT"; then printf "  %-26s" "$1..."; bad; echo "      the stick image did not build"; return; fi
-    args="$(usb_stick_args "$stick")"
-    [ "$2" = with ] || args="-device qemu-xhci,id=xhci"
-    USH_PRESET=desktop USH_PRESET_DISK=nvme USH_QEMU_EXTRA="$args" \
-        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|not probed|volume not mounted" \
-        ushell_row "$1" x86 - "$3" \
-        "#wait \[USB\] volume (mounted|not mounted)
-cat /usb/HELLO.TXT" 300 \
-        "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello"
-    rm -rf "$dir"
+    usb_passphrase() { asked=$((asked + 1)); script+="${nl}#count $asked passphrase: ${nl}!the gate row"; }
+    usb_login() { # usb_login <which login prompt of the boot>
+        script+="${nl}#count $1 ^login: ${nl}!gate"; usb_passphrase
+        shells=$((shells + 1)); script+="${nl}#count $shells gate@azos"
+    }
+    script="#wait \[USB\] .* waits for an administrator${nl}#ctl ]${nl}#wait Allow it until it is unplugged${nl}!$typed"
+    if [ -n "$typed" ]; then script+="${nl}#wait administrator: ${nl}!gate"; usb_passphrase; fi
+    usb_login 1
+    case "$want" in
+        read) forbid="volume not mounted"
+            markers=("Your yes is taken." "[USB] mass storage" "[USB] volume mounted at /usb: FAT32 at LBA 2048 (1 partition(s))" "stick says hello")
+            script+="${nl}#wait \[USB\] volume (mounted|not mounted)|Refused until${nl}cat /usb/HELLO.TXT" ;;
+        refused)
+            markers=("Refused until it is unplugged" "re:^not-asked-again")
+            script+="${nl}cat /usb/HELLO.TXT${nl}#ctl ]"; usb_login 2; script+="${nl}echo not-asked-again" ;;
+        waiting)
+            markers=("what it can do: storage" "re:^asked-again")
+            script+="${nl}cat /usb/HELLO.TXT${nl}#ctl ]${nl}#count 2 Allow it until it is unplugged|volume mounted at${nl}!"
+            usb_login 2; script+="${nl}echo asked-again" ;;
+    esac
+    USH_PRESET=desktop USH_PRESET_DISK=nvme USH_QEMU_EXTRA="$(usb_stick_args "$stick")" \
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|not probed|$forbid" \
+        ushell_row "$1" x86 - "$4" "$script" 300 "${markers[@]}"
+    rm -rf "${dir:?}"
 }
-if ci_opt_in CI_RELEASE_USB "release: a USB stick read (desktop x86_64)" "release: a USB stick read (desktop x86_64) canary"; then
-    par -s "release: a USB stick read (desktop x86_64)" release_usb_row "release: a USB stick read (desktop x86_64)" with PASS
-    par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
-        "release: a USB stick read (desktop x86_64) canary" without FAIL
-fi
+par -s "release: a USB stick read (desktop x86_64)" release_usb_row "release: a USB stick read (desktop x86_64)" read yes PASS
+par -s "release: a USB stick read (desktop x86_64) canary" release_usb_row \
+    "release: a USB stick read (desktop x86_64) canary" read no FAIL
+par -s "release: a USB stick refused (desktop x86_64)" release_usb_row "release: a USB stick refused (desktop x86_64)" refused no PASS
+par -s "release: a USB stick refused (desktop x86_64) canary" release_usb_row \
+    "release: a USB stick refused (desktop x86_64) canary" refused yes FAIL
+par -s "release: a USB stick not answered (desktop x86_64)" release_usb_row \
+    "release: a USB stick not answered (desktop x86_64)" waiting "" PASS
+par -s "release: a USB stick not answered (desktop x86_64) canary" release_usb_row \
+    "release: a USB stick not answered (desktop x86_64) canary" waiting yes FAIL
 } # gate rows

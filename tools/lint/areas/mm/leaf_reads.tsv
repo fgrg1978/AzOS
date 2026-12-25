@@ -36,6 +36,7 @@ crates/core/mm/src/vmm_boot.rs	split_mega_range	1	kernel	boot-time change or che
 crates/core/mm/src/vmm_boot.rs	verify_guarded	1	kernel	boot-time change or check of the kernel table
 crates/core/mm/src/vmm_boot.rs	verify_pt_pool	1	kernel	boot-time change or check of the kernel table
 crates/core/mm/src/vmm_boot.rs	verify_ranges	1	kernel	boot-time change or check of the kernel table
+crates/core/mm/src/vmm_boot.rs	window_tables	1	kernel	the kernel table or its device-only one, whose tables are never freed
 crates/core/mm/src/vmm_fault.rs	heap_floor	1	kernel	the kernel table
 crates/core/mm/src/vmm_fault.rs	kernel_collision_l2	4	private	asked of an image or a fork child before it runs
 crates/core/mm/src/vmm_fault.rs	kernel_collision_upper	1	upper	levels above 1 of both tables
@@ -88,3 +89,6 @@ kernel/src/entry/aarch64/ext/hyp_monitor.rs	pt_probe	2	kernel	a probe page of th
 kernel/src/entry/x86_64/boot_hooks.rs	unmap_direct_map_holes	1	kernel	boot checks
 kernel/src/entry/x86_64/boot_hooks.rs	verify_guards	1	kernel	boot checks
 kernel/src/entry/x86_64/boot_hooks.rs	x86_low_half_maps_no_ram	2	private	a root made for the check
+kernel/src/boot/dt_ram.rs	mm_fdt_ram_map	1	kernel	the kernel's map of RAM
+kernel/src/boot/dt_ram.rs	unmap	1	kernel	the kernel's map of RAM, before it goes live
+kernel/src/entry/x86_64/ext/acpi_service.rs	copy	1	kernel	the kernel's map of RAM

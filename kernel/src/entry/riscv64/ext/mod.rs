@@ -12,6 +12,8 @@ pub(crate) mod sum_entry;
 #[cfg(feature = "ktest")]
 mod sum_switch;
 #[cfg(feature = "ktest")]
+pub(crate) mod fs_entry;
+#[cfg(feature = "ktest")]
 mod svadu;
 #[cfg(feature = "ktest")]
 mod misaligned;
@@ -19,5 +21,7 @@ mod misaligned;
 mod imsic_files;
 #[cfg(feature = "ktest")]
 mod ipi;
+#[cfg(all(feature = "ktest", feature = "hv"))]
+mod hv_exit_ktest;
 #[cfg(all(feature = "ktest", feature = "rvv"))]
 mod rvv_matmul_ktest;

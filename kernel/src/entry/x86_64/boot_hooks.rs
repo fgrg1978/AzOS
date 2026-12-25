@@ -378,7 +378,7 @@ pub fn cpu_features(_fw: &()) {
 pub(crate) fn mitigation_policies() -> azos_arch::ext::mitigations::Policies {
     use azos_arch_api::isa::x86_64 as p;
     azos_arch::ext::mitigations::Policies {
-        meltdown: p::MIT_MELTDOWN, l1tf: p::MIT_L1TF, mds_taa: p::MIT_MDS_TAA, rfds: p::MIT_RFDS,
+        meltdown: p::MIT_MELTDOWN, isolate: p::ISOLATE_KERNEL, l1tf: p::MIT_L1TF, mds_taa: p::MIT_MDS_TAA, rfds: p::MIT_RFDS,
         gds: p::MIT_GDS, spectre_v2: p::MIT_SPECTRE_V2, bhi: p::MIT_BHI, retbleed: p::MIT_RETBLEED,
         srso: p::MIT_SRSO, zenbleed: p::MIT_ZENBLEED,
     }
@@ -554,6 +554,7 @@ fn widen_boot_map(pd_pa: u64, pd_bytes: u64, mem_end: u64) {
         let pds = core::slice::from_raw_parts_mut(pds, (pd_bytes / azos_arch::PAGE_SIZE as u64) as usize);
         azos_arch::mmu::fill_boot_extension(&mut *core::ptr::addr_of_mut!(boot_pdpt), pds, pd_pa, mem_end)
     };
+    azos_mm::vmm::note_kernel_span(pd_pa as usize, (pd_pa + pd_bytes) as usize);
     kprintln!("[MM] Boot direct map widened by {} GiB to {:#x}", added, mem_end);
 }
 
@@ -596,11 +597,13 @@ pub fn reserve_firmware_table(_fw_table: usize) {
     // starts an AP there, so the PMM must never hand it out.
     if let Some(t) = p.trampoline_pa {
         azos_mm::pmm::reserve_range(t as usize, azos_arch::PAGE_SIZE);
+        azos_mm::vmm::note_kernel_span(t as usize, t as usize + azos_arch::PAGE_SIZE);
         boot += azos_arch::PAGE_SIZE as u64;
     }
     // The microcode patch every secondary loads (Kconfig X86_UCODE_LOAD);
     // in a hole (a Limine module) it is not the allocator's anyway.
     if let Some((s, l)) = crate::entry::x86_64::ext::ucode::kept_frames() {
+        azos_mm::vmm::note_kernel_span(s as usize, (s + l) as usize);
         if s < end {
             azos_mm::pmm::reserve_range(s as usize, l as usize);
             boot += l;
@@ -610,7 +613,15 @@ pub fn reserve_firmware_table(_fw_table: usize) {
     // Kconfig X86_MIT_L1TF: a not-present PTE this kernel writes names frame 0
     // (it holds no address), so PTE inversion holds only while nothing lives there.
     if azos_arch_api::isa::x86_64::MIT_L1TF.allowed() {
-        if azos_mm::pmm::range_is_free(0, azos_arch::PAGE_SIZE) {
+        let free = azos_mm::pmm::range_is_free(0, azos_arch::PAGE_SIZE) || canary!("l1tf-frame0-free");
+        let pol = mitigation_policies();
+        let (r, _) = azos_arch::ext::mitigations::decide(&azos_arch::ext::mitigations::probe(), &pol);
+        if let Some(f) = r.with_frame0(free).refusal(&pol) {
+            use core::fmt::Write;
+            crate::boot::isa::refuse(|w| write!(w, "[MITIGATE] REFUSED: {} is vulnerable ({}); Kconfig {}=require",
+                                                f.name, f.why, f.symbol));
+        }
+        if free {
             azos_records::kerr!("[MITIGATE] FAILED: frame 0 is allocatable; L1TF's PTE inversion needs it reserved");
         } else {
             kprintln!("[MITIGATE] frame 0 reserved: not-present PTEs name no data (L1TF)");
@@ -786,12 +797,17 @@ fn pcid_erratum_record() {
 /// The paging choices: each extension's Kconfig policy over the probe.
 pub(crate) fn paging_caps() -> azos_arch::mmu::PagingCaps {
     use azos_arch_api::isa::x86_64 as p;
+    use azos_arch::mmu::isolate;
     let f = azos_arch::cpu::features::detect();
+    let invpcid = p::INVPCID.gate(f.invpcid);
+    // `canary=x86-isolate-pcid` is no fault: the run that proves the pair.
+    let proven = isolate::PCID_PROVEN || canary!("x86-isolate-pcid");
     azos_arch::mmu::PagingCaps {
-        pcid: p::PCID.gate(f.pcid && !pcid_withheld()),
+        pcid: p::PCID.gate(f.pcid && !pcid_withheld() && isolate::pcid_usable(isolate::on(), invpcid, proven)),
+        global: !isolate::on(),
         // Its own policy (Kconfig `X86_INVPCID`); `mmu` also needs PCIDE
         // before it names a PCID.
-        invpcid: p::INVPCID.gate(f.invpcid),
+        invpcid,
         gbpages: p::GBPAGES.gate(f.gbpages),
         smep: p::SMEP.gate(f.smep),
         smap: p::SMAP.gate(f.smap),
@@ -996,9 +1012,81 @@ pub fn post_heap(_heap_start: usize, _kernel_end_aligned: usize) {
     // an ENDBR64 (the whole kernel is built with them, crates/core/topology/Kconfig.topology).
     let ibt = enable_ibt();
     IBT_ON.store(ibt, core::sync::atomic::Ordering::Relaxed);
-    kprintln!("[CFI] x86_64 IBT={} (X86_CET_IBT {})", ibt,
-        if azos_arch_api::isa::x86_64::CET_IBT.allowed() { "probe/require" } else { "n" });
+    azos_arch::cpu::cfi::allow_user_ibt(ibt && azos_limits::X86_CET_USER_IBT);
+    let shstk = azos_arch_api::isa::x86_64::CET_SHSTK.gate(azos_arch::cpu::features::detect().cet_shstk);
+    azos_arch::cpu::cfi::allow_user_shadow_stack(shstk && azos_arch::cpu::cfi::user_ibt() && azos_limits::X86_CET_USER_SHSTK);
+    kprintln!("[CFI] x86_64 IBT={} (X86_CET_IBT {}), programs {}", ibt,
+        if azos_arch_api::isa::x86_64::CET_IBT.allowed() { "probe/require" } else { "n" },
+        if azos_arch::cpu::cfi::user_ibt() { "too, where the image has the pads" } else { "not held to it" });
+    if azos_arch::cpu::cfi::user_shadow_stack() {
+        kprintln!("[CFI] x86_64 shadow stack of {} KiB for each thread of a program that asks", azos_limits::X86_SHADOW_STACK_KB);
+    }
     crate::boot_stack_report();
+    isolate_kernel();
+}
+
+/// Kconfig `X86_ISOLATE_KERNEL`, on the cores [`mitigations`] decided it for.
+fn isolate_kernel() {
+    use azos_arch::mmu;
+    if !mmu::isolate::on() {
+        return;
+    }
+    let alloc = || azos_mm::pmm::alloc_page_zone(azos_mm::zone::Zone::PageTable).ok().map(|p| p.as_usize());
+    // SAFETY: table frames are RAM in the direct map, and the boot CPU alone runs.
+    let mut tables = unsafe { mmu::DirectMap::new(mmu::DIRECT_MAP_BASE as usize, alloc) };
+    // Without it every return to ring 3 would be on the kernel's root: a boot that cannot close the defect it found does not go on.
+    if !crate::entry::x86_64::ext::cpu_init::isolate_ring3(&mut tables) {
+        panic!("[MITIGATE] no memory for the page tables that keep the kernel out of ring 3's");
+    }
+    if canary!("x86-isolate-leak") {
+        // SAFETY: a linker symbol's address, not dereferenced.
+        let va = unsafe { &crate::_rodata_start as *const u8 as usize };
+        let _ = mmu::map(&mut tables, mmu::isolate::template(), mmu::levels(), va, azos_mm::addr::virt_to_phys(va), 0,
+                         azos_arch::PagePerms::KERNEL_RO, false);
+    }
+    kprintln!("[MITIGATE] ring 3 runs without the kernel mapped: the entry code, the IDT and {} CPU entry area(s) stay; PCID {}",
+              crate::MAX_HARTS, if mmu::pcid_on() { "on" } else { "off: every entry and exit drops the TLB" });
+}
+
+// A new user root as ring 3 walks it: the kernel half holds the pages `mmu::isolate::Stays` names and no other, and a table that mm hangs in
+// the user half is there after one fault. Canary: `canary=x86-isolate-leak` maps a page of the kernel's read-only data beside them.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn x86_ring3_root_lacks_kernel() {
+        use azos_arch::mmu::{self as m, TableMem as _};
+        if !m::isolate::on() {
+            return azos_ktest::skip!("this CPU keeps the kernel mapped (X86_ISOLATE_KERNEL)");
+        }
+        let root = azos_mm::vmm::create_pagetable().map_err(|_| "no page table")?;
+        azos_mm::vmm::copy_kernel_entries_to_user(root);
+        let (other, known) = crate::entry::x86_64::ext::cpu_init::user_root_leaves(&DirectTables, root);
+        let levels = m::levels();
+        // The kernel's device windows hang under slot 0.
+        let first = follow_root(root, 0);
+        let again = follow_root(root, 0);
+        let same = m::phys_addr(DirectTables.read(root, 0)) == m::phys_addr(DirectTables.read(root + m::isolate::USER_ROOT, 0));
+        let kernel_text = m::translate(&DirectTables, root + m::isolate::USER_ROOT, levels, isolate_kernel as *const () as usize).is_some();
+        azos_mm::vmm::destroy_user_pagetable(root);
+        if other != 0 || kernel_text {
+            return Err("ring 3's root maps a kernel page that is not of the entry");
+        }
+        if known < 2 + crate::MAX_HARTS {
+            return Err("ring 3's root lacks a page the entry needs");
+        }
+        if !first || again || !same {
+            return Err("a table under the kernel's root did not follow to ring 3's, once");
+        }
+        Ok(())
+    }
+}
+
+/// Ring 3 faulted at `va` on the current root: true when its root only lacked a table the kernel's has.
+pub(crate) fn follow_root(root: usize, va: usize) -> bool {
+    use azos_arch::{mmu, Mmu};
+    let top = mmu::levels() - 1;
+    // SAFETY: a user root is the pair `create_pagetable` allocated, in the direct map, and it lives while a task of it runs.
+    let pair = unsafe { &*azos_arch::ARCH.table_word(root).cast::<mmu::isolate::Pair>() };
+    mmu::isolate::follow(pair, mmu::vpn(va, top), top)
 }
 
 /// Kernel IBT on this CPU when Kconfig `X86_CET_IBT` allows it and CPUID has
@@ -1073,6 +1161,7 @@ pub fn irqchip_init(hart_id: usize, _fw_table: usize) {
     }
     azos_arch::irq::apic::init_local(hart_id);
     crate::entry::x86_64::ext::mca::start_this_cpu(hart_id);
+    crate::entry::x86_64::ext::pv::start_this_cpu(hart_id);
     // The TLB shootdown: a fixed-vector IPI per target CPU, served by
     // `tlb::handle_ipi` on each (x86 has no broadcast invalidate).
     azos_arch::tlb::register_ipi_sender(send_tlb_ipi, tlb_no_preempt, azos_sync::preempt::disabled);
@@ -1875,5 +1964,24 @@ mod fs_base_ktests {
                 _ => Err("the next task found the FS selector the previous one loaded"),
             }
         }
+    }
+}
+
+// The ACPI tables share a 2 MiB block with free RAM, and a driver (the TPM's) reads one through a device window.
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn device_window_on_acpi_tables() {
+        use azos_arch::{ArchImpl, ArchPlatform, PAGE_SIZE};
+        use azos_mm::vmm::{check_device_window, replayed_unit, DeviceWindowRefusal, WindowKind, MEGA_SIZE};
+        let p = platform();
+        let unit = replayed_unit(<ArchImpl as ArchPlatform>::KERNEL_ROOT_SEPARATE, MEGA_SIZE);
+        let asked = |pa: u64, len: usize| check_device_window(WindowKind::Registers, pa as usize, len, unit);
+        if p.acpi.tables().iter().any(|&(_, pa, len)| asked(pa, len as usize).is_err()) {
+            return Err("the kernel cannot map an ACPI table");
+        }
+        if p.trampoline_pa.is_some_and(|t| asked(t, PAGE_SIZE) != Err(DeviceWindowRefusal::KernelImage)) {
+            return Err("a device window may lie over the AP trampoline");
+        }
+        Ok(())
     }
 }

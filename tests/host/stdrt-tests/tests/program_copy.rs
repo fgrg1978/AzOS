@@ -78,6 +78,7 @@ fn foreign_buffer_is_initialized() {
 fn daemons_forbid_unsafe() {
     for src in [
         include_str!("../../../../userspace/services/rpcquic/src/main.rs"),
+        include_str!("../../../../userspace/services/sshd/src/main.rs"),
         include_str!("../../../../userspace/services/termd/src/main.rs"),
         include_str!("../../../../userspace/services/companion_client/src/main.rs"),
     ] {
@@ -89,6 +90,7 @@ fn daemons_forbid_unsafe() {
 fn shared_random_hook_is_linked() {
     for src in [
         include_str!("../../../../userspace/services/rpcquic/src/main.rs"),
+        include_str!("../../../../userspace/services/sshd/src/main.rs"),
         include_str!("../../../../userspace/services/pkgd/src/main.rs"),
         include_str!("../../../../userspace/lib/tls-probe/src/main.rs"),
     ] {

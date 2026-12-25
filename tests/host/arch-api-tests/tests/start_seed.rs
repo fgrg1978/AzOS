@@ -27,7 +27,7 @@ fn private_seed_per_image() {
         assert_eq!(word & START_SEED_STRONG, usize::from(i != 0));
         let va = word & !START_SEED_STRONG;
         assert_eq!((va % 16, va + seed.len()), (0, top));
-        assert!(uaccess::copy_in(root, seed.as_mut_ptr(), va, seed.len()));
+        assert!(uaccess::copy_in(root, seed, va).is_ok());
         assert!(*seed != [0; START_SEED_BYTES]);
     }
     assert!(seeds[0] != seeds[1] && seeds[0] != seeds[2] && seeds[1] != seeds[2]);

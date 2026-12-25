@@ -99,7 +99,7 @@ fn the_table_parses_whole_entries_only() {
     assert!(parse(&raw[..raw.len() - 1]).is_none());
 }
 
-// PAN probe sites from a built kernel's `copy_to_user` window: linked `b` 0x1400000b, `msr PAN, #0` d500409f, `msr PAN, #1` d500419f.
+// PAN probe sites from a built kernel's user-copy window: linked `b` 0x1400000b, `msr PAN, #0` d500409f, `msr PAN, #1` d500419f.
 #[test]
 fn a_pan_site_is_patched_to_the_assembler_s_msr_or_nop() {
     let clr = KeySite { site: 0xffff_ff80_401a_8590, target: 0xffff_ff80_401a_85bc, key: KEY_A64_PAN, kind: KIND_A64_PAN_CLR };

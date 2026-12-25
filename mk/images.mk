@@ -32,9 +32,9 @@ endef
 $(IMAGE_HASHES_BOARD): userspace/image_hashes.py $(if $(LXRT_NEED),$(LXRT_ELF)) \
                $(HELLO_ELF) $(SYSTEST_ELF) $(GPIO_DRV_ELF) $(MLSRV_ELF_BOARD) \
                $(UHELLO_ELF) $(REFLEX_ELF) $(COMPCLI_ELF) $(CAPTEST_ELF) \
-               $(LATBENCH_ELF) $(ABITEST_ELF) $(IPCTEST_ELF) $(MEMPRESS_ELF) $(STRESS_ELF) $(ACCEL_ELF) $(VSBENCH_ELF) \
+               $(LATBENCH_ELF) $(ABITEST_ELF) $(NTEST_ELF) $(NTFILES_ELF) $(IPCTEST_ELF) $(MEMPRESS_ELF) $(STRESS_ELF) $(ACCEL_ELF) $(VSBENCH_ELF) \
                $(EPSRV_ELF) $(ABICHILD_ELF) $(VSSRV_ELF) $(BUZZ_DRV_ELF) $(INA_DRV_ELF) \
-               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(ACPID_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(INSTALL_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF) $(FAM_ELFS) $(LXSRV_ELF) $(LXHELLO_ELF)
+               $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(TRACECTL_ELF) $(DECISD_ELF) $(ACPID_ELF) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(RG_ELF) $(FD_ELF) $(KIBI_ELF) $(CAT_ELF) $(TRUE_ELF) $(FALSE_ELF) $(PWD_ELF) $(BASENAME_ELF) $(DIRNAME_ELF) $(UUTILS_ELF) $(INSTALL_ELF) $(PKGD_ELF_BOARD) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF) $(FAM_ELFS) $(LXHELLO_ELF)
 	@mkdir -p $(BOARD_DIR)
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOARD) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF))
 
@@ -49,13 +49,12 @@ SYSIMG_ELF         := $(OUT_BUILD)/SYSIMG.ELF
 SYSIMG_ELF_AARCH64 := $(AARCH64_DIR)/SYSIMG.ELF
 SYSIMG_ELF_X86_64  := $(X86_64_DIR)/SYSIMG.ELF
 sysimg_conf = $(shell sed -n 's/^CONFIG_$(1)=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)
-SYSIMG_TOOLS := tools/build/sysimage_link.py tools/image/sysimage_pack.py tools/build/sysimage_ld.py
+SYSIMG_TOOLS := tools/build/sysimage_link.py tools/build/sysimage_jump.py tools/image/sysimage_pack.py tools/build/sysimage_ld.py
 # $(call sysimage_link,<isa>,<NAME=path ...>,<page size>,<work dir>)
 define sysimage_link
 	python3 tools/build/sysimage_link.py --isa $(1) --records $(SYSIMG_RECORDS) --work $(4) --out $@ --std-out $(call std_image,$@) \
 	    --window-kib $(call sysimg_conf,SYSIMAGE_WINDOW_KIB) --page $(3) \
 	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_CRYPTO)),,--no-crypto) \
-	    $(if $(filter y,$(call sysimg_conf,SYSIMAGE_LX_CORE)),--lx-core) \
 	    --static='$(call sysimg_conf,SYSIMAGE_STATIC)' $(2)
 endef
 $(SYSIMG_ELF): $(SYSIMG_TOOLS) $(IMAGE_ELF_PATHS_ON) $(USER_ON_STAMP) $(KCONFIG_CONFIG)
@@ -107,23 +106,8 @@ $(OUT_BUILD)/disk-aarch64-lxthr.img: $(OUT_BUILD)/disk-aarch64-lxabi.img $(wildc
 	$(volume_c_runtime)
 	@echo "[DISK] aarch64 FAT32 image: $@ (user shell, LXHELLO.ELF, LXTHR.ELF)"
 
-# $(call relibc_volume,<isa>): the first prerequisite plus the C hello of that ISA.
-define relibc_volume
-	@[ -f "$(RELIBC_HELLO_ELF_$(1))" ] || { echo "no $(RELIBC_HELLO_ELF_$(1)): run make relibc-one ISA=$(1)"; exit 1; }
-	cp $< $@
-	mcopy -i $@ "$(RELIBC_HELLO_ELF_$(1))" ::HELLOC.ELF
-	@echo "[DISK] $(1) FAT32 image: $@ (user shell, relibc HELLOC.ELF)"
-endef
-$(OUT_BUILD)/disk-relibc.img: $(OUT_BUILD)/disk-sh.img $(wildcard $(RELIBC_HELLO_ELF_riscv64))
-	$(call relibc_volume,riscv64)
-$(OUT_BUILD)/disk-aarch64-relibc.img: $(OUT_BUILD)/disk-aarch64-sh.img $(wildcard $(RELIBC_HELLO_ELF_aarch64))
-	$(call relibc_volume,aarch64)
-$(OUT_BUILD)/disk-x86_64-relibc.img: $(OUT_BUILD)/disk-x86_64.img $(wildcard $(RELIBC_HELLO_ELF_x86_64))
-	$(call relibc_volume,x86_64)
-
 $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_BOUND) $(USER_ON_STAMP) \
-               $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64)) $(if $(LXVDSO_NEED),$(LXVDSO_SO_AARCH64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64)) \
-               $(wildcard $(RELIBC_HELLO_ELF_aarch64))
+               $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64)) $(if $(LXVDSO_NEED),$(LXVDSO_SO_AARCH64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64) --stdimage=$(call std_image,$(SYSIMG_ELF_AARCH64)))
@@ -160,6 +144,10 @@ $(OUT_BUILD)/disk-captest.img: $(LOGD_ELF)
 $(OUT_BUILD)/disk-latbench.img: AUTORUN_ELF := /fat/LATBENCH.ELF
 $(OUT_BUILD)/disk-abitest.img: AUTORUN_ELF := /fat/ABITEST.ELF
 $(OUT_BUILD)/disk-ntest.img: AUTORUN_ELF := /fat/NTEST.ELF
+# The two boots of the power-cut proof (gate rows `ntest: power cut`).
+$(OUT_BUILD)/disk-ntcut.img: AUTORUN_ELF := /fat/NTFILES.ELF
+# The directory the NTFILES.ELF row writes: a grant names it and makes nothing.
+ntest_dir = $(if $(filter %-ntest.img %-ntcut.img,$@),mmd -i $@ ::NTEST.D)
 $(OUT_BUILD)/disk-sdktestbase.img: AUTORUN_ELF := /fat/SDKTEST.ELF
 # The envelope scenario runs no ring-3 program: it exercises the kernel's own
 # actuation chokepoint and then reads the flight-recorder file back. An autorun
@@ -167,7 +155,7 @@ $(OUT_BUILD)/disk-sdktestbase.img: AUTORUN_ELF := /fat/SDKTEST.ELF
 $(OUT_BUILD)/disk-envelope.img: AUTORUN_ELF :=
 $(OUT_BUILD)/disk-ipctest.img: AUTORUN_ELF := /fat/IPCTEST.ELF
 $(OUT_BUILD)/disk-vsbench.img: AUTORUN_ELF := /fat/VSBENCH.ELF
-# Vsbench's `spawn+wait` lane starts TOOLBOX.ELF (as `true`), so the
+# Vsbench's `spawn+wait` lane starts TOOLBOX.ELF (as `--exit`), so the
 # bench volume carries it; no other image of this recipe does.
 $(OUT_BUILD)/disk-vsbench.img: DISK_EXTRA := $(TOOLBOX_ELF)=TOOLBOX.ELF
 $(OUT_BUILD)/disk-vsbench.img: $(TOOLBOX_ELF)
@@ -203,10 +191,6 @@ $(OUT_BUILD)/disk-estopgpio.img: AUTORUN_ELF := /fat/COMPCLI.ELF
 # The base of the ring-3 drivers disk (`build/disk-drv.img`,
 # after this recipe). No autorun: the drivers are the only ring-3 tasks.
 $(OUT_BUILD)/disk-drvbase.img: AUTORUN_ELF :=
-# L1, the Linux comparison (`make lx-compare`): LXSRV.ELF as the
-# autorun, because a `bench-minimal` kernel parks the topology launcher with
-# every other boot task, so the server runs alone, as /init does on Linux.
-$(OUT_BUILD)/disk-lxbench-base.img: AUTORUN_ELF := /fat/LXSRV.ELF
 
 # The optional third argument is the signing key (default: the TEST key; the
 # board volume passes BOARD_SIGN_PRIV).
@@ -249,13 +233,13 @@ provision_and_sign_config = python3 tools/sign/device_provision.py $@ >/dev/null
 # used to share /tmp/_robtos_config.ini and ship each other's CONFIG.INI.
 $(OUT_BUILD)/disk.img $(OUT_BUILD)/disk-systest.img $(OUT_BUILD)/disk-uhello.img \
 $(OUT_BUILD)/disk-reflex.img $(OUT_BUILD)/disk-compcli.img $(OUT_BUILD)/disk-captest.img \
-$(OUT_BUILD)/disk-latbench.img $(OUT_BUILD)/disk-abitest.img $(OUT_BUILD)/disk-ntest.img $(OUT_BUILD)/disk-ipctest.img $(OUT_BUILD)/disk-vsbench.img \
+$(OUT_BUILD)/disk-latbench.img $(OUT_BUILD)/disk-abitest.img $(OUT_BUILD)/disk-ntest.img $(OUT_BUILD)/disk-ntcut.img $(OUT_BUILD)/disk-ipctest.img $(OUT_BUILD)/disk-vsbench.img \
 $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 		$(OUT_BUILD)/disk-companionrec.img $(OUT_BUILD)/disk-companionestop.img \
-		$(OUT_BUILD)/disk-estopgpio.img $(OUT_BUILD)/disk-drvbase.img $(OUT_BUILD)/disk-sdktestbase.img $(OUT_BUILD)/disk-lxbench-base.img: \
+		$(OUT_BUILD)/disk-estopgpio.img $(OUT_BUILD)/disk-drvbase.img $(OUT_BUILD)/disk-sdktestbase.img: \
 		$(HELLO_ELF) $(SYSTEST_ELF) $(GPIO_DRV_ELF) $(MLSRV_ELF) $(UHELLO_ELF) \
 		$(EPSRV_ELF) $(ABICHILD_ELF) $(VSSRV_ELF) \
-		$(REFLEX_ELF) $(COMPCLI_ELF) $(CAPTEST_ELF) $(LATBENCH_ELF) $(ABITEST_ELF) $(NTEST_ELF) \
+		$(REFLEX_ELF) $(COMPCLI_ELF) $(CAPTEST_ELF) $(LATBENCH_ELF) $(ABITEST_ELF) $(NTEST_ELF) $(NTFILES_ELF) \
 		$(VSBENCH_ELF) \
 		$(IPCTEST_ELF) $(MEMPRESS_ELF) $(STRESS_ELF) $(ACCEL_ELF) \
 		$(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
@@ -302,6 +286,8 @@ $(OUT_BUILD)/disk-envelope.img $(OUT_BUILD)/disk-companionlies.img \
 	mcopy -i $@ $(LATBENCH_ELF) ::LATBENCH.ELF
 	mcopy -i $@ $(ABITEST_ELF) ::ABITEST.ELF
 	mcopy -i $@ $(NTEST_ELF) ::NTEST.ELF
+	mcopy -i $@ $(NTFILES_ELF) ::NTFILES.ELF
+	$(ntest_dir)
 	mcopy -i $@ $(IPCTEST_ELF) ::IPCTEST.ELF
 	mcopy -i $@ $(MEMPRESS_ELF) ::MEMPRESS.ELF
 	mcopy -i $@ $(STRESS_ELF) ::STRESS.ELF
@@ -340,7 +326,7 @@ $(OUT_BUILD)/disk-drv.img: $(OUT_BUILD)/disk-drvbase.img $(BUZZ_DRV_ELF) $(INA_D
 # SH.ELF, TOOLBOX.ELF and POWER.ELF. The only gate image that carries them: on every
 # other volume `/fat/SH.ELF` is absent, so the kernel console is the recovery
 # console at once, as before, and no scenario gains a task.
-$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(call image_if,ACPID,$(ACPID_ELF)) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(INSTALL_ELF) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF)
+$(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $(NAMESD_ELF) $(COMPMGR_ELF) $(TOOLBOX_ELF) $(COREUTIL_ELF) $(EXT4D_ELF) $(POWER_ELF) $(FAM_ELFS) $(TRACECTL_ELF) $(DECISD_ELF) $(call image_if,ACPID,$(ACPID_ELF)) $(INPUTD_ELF) $(COMPSRV_ELF) $(LOGD_ELF) $(WHY_ELF) $(call image_if,RG,$(RG_ELF)) $(call image_if,FD,$(FD_ELF)) $(call image_if,KIBI,$(KIBI_ELF)) $(call image_if,CAT,$(CAT_ELF)) $(call image_if,TRUE,$(TRUE_ELF)) $(call image_if,FALSE,$(FALSE_ELF)) $(call image_if,PWD,$(PWD_ELF)) $(call image_if,BASENAME,$(BASENAME_ELF)) $(call image_if,DIRNAME,$(DIRNAME_ELF)) $(call image_if,UUTILS,$(UUTILS_ELF)) $(INSTALL_ELF) $(PKGD_ELF) $(PKG_ELF) $(RPCSRV_ELF) $(ZENOHD_ELF) $(VMMD_ELF) $(PTPD_ELF) $(NTPD_ELF) $(AUDIOD_ELF) $(RPCQUIC_ELF) $(MCPD_ELF) $(SSHD_ELF) $(LOGIND_ELF) $(AUDREF_ELF) $(PRESSD_ELF)
 	cp $(OUT_BUILD)/disk-drvbase.img $@
 	mmd -i $@ ::PKG
 	mmd -i $@ ::AUDIT
@@ -367,6 +353,13 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF) ::KIBI.ELF)
+	$(call image_if,CAT,mcopy -i $@ $(CAT_ELF) ::CAT.ELF)
+	$(call image_if,TRUE,mcopy -i $@ $(TRUE_ELF) ::TRUE.ELF)
+	$(call image_if,FALSE,mcopy -i $@ $(FALSE_ELF) ::FALSE.ELF)
+	$(call image_if,PWD,mcopy -i $@ $(PWD_ELF) ::PWD.ELF)
+	$(call image_if,BASENAME,mcopy -i $@ $(BASENAME_ELF) ::BASENAME.ELF)
+	$(call image_if,DIRNAME,mcopy -i $@ $(DIRNAME_ELF) ::DIRNAME.ELF)
+	$(call image_if,UUTILS,mcopy -i $@ $(UUTILS_ELF) ::UUTILS.ELF)
 	mcopy -i $@ $(INSTALL_ELF) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF) ::PKGD.ELF
 	mcopy -i $@ $(PKG_ELF) ::AZPKG.ELF
@@ -383,29 +376,6 @@ $(OUT_BUILD)/disk-sh.img: $(OUT_BUILD)/disk-drvbase.img $(SH_ELF) $(TERMD_ELF) $
 	mcopy -i $@ $(PRESSD_ELF) ::PRESSD.ELF
 	mcopy -i $@ $(VMMD_ELF) ::VMMD.ELF
 	@echo "[DISK] FAT32 image: $@ (user shell SH.ELF with its terminal server TERMD.ELF and name server NAMESD.ELF, TOOLBOX.ELF, POWER.ELF, FLIGHT/BEHAVIOR/CONFIG/OTA.ELF, TRACECTL.ELF, DECISD.ELF, LOGD.ELF, WHY.ELF, PKGD.ELF, AZPKG.ELF, RPCSRV.ELF, ZENOHD.ELF, PTPD.ELF, NTPD.ELF, RPCQUIC.ELF, MCPD.ELF, SSHD.ELF)"
-
-# The Linux-server disk -- the drivers base (no autorun) plus
-# LXSRV.ELF and its test module. The only gate image that carries them; a
-# kernel built with `lx-server` starts LXSRV.ELF from its topology row
-# (`start = true`), and every other volume lacks the image, so no other
-# scenario gains a task. The module is copied under its 8.3 name, which is
-# also its key in `build/module_hashes.rs`. When `make
-# lx-kbuild` has built them, the Kbuild modules LXBASE.KO and XZ_DEC.KO and
-# the fixture XZTEST.XZ go on too (the only volumes that ever carry a
-# Linux-compiled object). LXLICENS.TXT, written from the finished volume, lists
-# its modules and the source offer (tools/build/lx_licences.py).
-$(OUT_BUILD)/disk-lx.img: $(OUT_BUILD)/disk-drvbase.img $(LXSRV_ELF) $(COMPMGR_ELF) $(LXTEST_KO) $(LX_KO_RV) $(LX_XZTEST) tools/build/lx_licences.py
-	cp $(OUT_BUILD)/disk-drvbase.img $@
-	mcopy -i $@ $(LXSRV_ELF) ::LXSRV.ELF
-	mcopy -i $@ $(COMPMGR_ELF) ::COMPMGR.ELF
-	mcopy -i $@ $(OUT_BUILD)/lx/lxtest-riscv64.ko ::LXTEST.KO
-	@if [ -f $(LX_KBUILD_DIR)/riscv64/xz_dec.ko ]; then \
-		mcopy -i $@ $(LX_KBUILD_DIR)/riscv64/lxbase.ko ::LXBASE.KO && \
-		mcopy -i $@ $(LX_KBUILD_DIR)/riscv64/xz_dec.ko ::XZ_DEC.KO && \
-		mcopy -i $@ $(LX_KBUILD_DIR)/XZTEST.XZ ::XZTEST.XZ && \
-		echo "[DISK] $@: + Kbuild modules LXBASE.KO, XZ_DEC.KO, fixture XZTEST.XZ"; fi
-	python3 tools/build/lx_licences.py --write $@
-	@echo "[DISK] FAT32 image: $@ (Linux server skeleton LXSRV.ELF, test module LXTEST.KO)"
 
 # The user-shell disk plus LXHELLO.ELF, the static Linux
 # test binary the `linux:` gate rows start from the shell. Only a kernel
@@ -568,6 +538,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-systest.img: AUTORUN_ELF_AARCH64 :
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-uhello.img: AUTORUN_ELF_AARCH64 := /fat/UHELLO.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-abitest.img: AUTORUN_ELF_AARCH64 := /fat/ABITEST.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntest.img: AUTORUN_ELF_AARCH64 := /fat/NTEST.ELF
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntcut.img: AUTORUN_ELF_AARCH64 := /fat/NTFILES.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img: AUTORUN_ELF_AARCH64 := /fat/SDKTEST.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ipctest.img: AUTORUN_ELF_AARCH64 := /fat/IPCTEST.ELF
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img: AUTORUN_ELF_AARCH64 := /fat/CAPTEST.ELF
@@ -592,15 +563,14 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-compcli.img: DISK_EXTRA := $(COMPM
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-compcli.img: $(COMPMGR_ELF_AARCH64)
 # The base of `build/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img`; see `build/disk-drv.img`.
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img: AUTORUN_ELF_AARCH64 :=
-$(OUT_BUILD)/disk-aarch64-lxbench-base.img: AUTORUN_ELF_AARCH64 := /fat/LXSRV.ELF
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX).img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-systest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-abitest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntest.img \
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX).img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-systest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-abitest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ntcut.img \
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-uhello.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ipctest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-captest.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-vsbench.img \
 $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-reflex.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-compcli.img \
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img $(OUT_BUILD)/disk-aarch64-lxbench-base.img: \
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sdktestbase.img: \
 		$(HELLO_ELF_AARCH64) $(SYSTEST_ELF_AARCH64) $(GPIO_DRV_ELF_AARCH64) $(MLSRV_ELF_AARCH64) \
 		$(UHELLO_ELF_AARCH64) $(EPSRV_ELF_AARCH64) $(ABICHILD_ELF_AARCH64) $(VSSRV_ELF_AARCH64) \
 		$(REFLEX_ELF_AARCH64) $(COMPCLI_ELF_AARCH64) $(CAPTEST_ELF_AARCH64) \
-		$(LATBENCH_ELF_AARCH64) $(ABITEST_ELF_AARCH64) $(NTEST_ELF_AARCH64) $(IPCTEST_ELF_AARCH64) $(MEMPRESS_ELF_AARCH64) $(STRESS_ELF_AARCH64) $(ACCEL_ELF_AARCH64) \
+		$(LATBENCH_ELF_AARCH64) $(ABITEST_ELF_AARCH64) $(NTEST_ELF_AARCH64) $(NTFILES_ELF_AARCH64) $(IPCTEST_ELF_AARCH64) $(MEMPRESS_ELF_AARCH64) $(STRESS_ELF_AARCH64) $(ACCEL_ELF_AARCH64) \
 		$(VSBENCH_ELF_AARCH64) $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
 		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(VOLUME_NOTICES)
 	@mkdir -p $(OUT_BUILD)
@@ -635,6 +605,8 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(OUT_BUILD)/disk-aarc
 	mcopy -i $@ $(LATBENCH_ELF_AARCH64) ::LATBENCH.ELF
 	mcopy -i $@ $(ABITEST_ELF_AARCH64) ::ABITEST.ELF
 	mcopy -i $@ $(NTEST_ELF_AARCH64) ::NTEST.ELF
+	mcopy -i $@ $(NTFILES_ELF_AARCH64) ::NTFILES.ELF
+	$(ntest_dir)
 	mcopy -i $@ $(IPCTEST_ELF_AARCH64) ::IPCTEST.ELF
 	mcopy -i $@ $(MEMPRESS_ELF_AARCH64) ::MEMPRESS.ELF
 	mcopy -i $@ $(STRESS_ELF_AARCH64) ::STRESS.ELF
@@ -665,7 +637,7 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drv.img: $(OUT_BUILD)/disk-aarch64
 	@echo "[DISK] aarch64 FAT32 image: $@ (ring-3 drivers BUZZDRV.ELF, INADRV.ELF, RNGDRV.ELF, RTCDRV.ELF, and COMPMGR.ELF, which starts them)"
 
 # See `build/disk-sh.img`.
-$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(call image_if,ACPID,$(ACPID_ELF_AARCH64)) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(INSTALL_ELF_AARCH64) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(NTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64) $(AUDREF_ELF_AARCH64) $(PRESSD_ELF_AARCH64)
+$(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-drvbase.img $(SH_ELF_AARCH64) $(TERMD_ELF_AARCH64) $(NAMESD_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(TOOLBOX_ELF_AARCH64) $(COREUTIL_ELF_AARCH64) $(EXT4D_ELF_AARCH64) $(POWER_ELF_AARCH64) $(FAM_ELFS_AARCH64) $(TRACECTL_ELF_AARCH64) $(DECISD_ELF_AARCH64) $(call image_if,ACPID,$(ACPID_ELF_AARCH64)) $(INPUTD_ELF_AARCH64) $(COMPSRV_ELF_AARCH64) $(LOGD_ELF_AARCH64) $(WHY_ELF_AARCH64) $(call image_if,RG,$(RG_ELF_AARCH64)) $(call image_if,FD,$(FD_ELF_AARCH64)) $(call image_if,KIBI,$(KIBI_ELF_AARCH64)) $(call image_if,CAT,$(CAT_ELF_AARCH64)) $(call image_if,TRUE,$(TRUE_ELF_AARCH64)) $(call image_if,FALSE,$(FALSE_ELF_AARCH64)) $(call image_if,PWD,$(PWD_ELF_AARCH64)) $(call image_if,BASENAME,$(BASENAME_ELF_AARCH64)) $(call image_if,DIRNAME,$(DIRNAME_ELF_AARCH64)) $(call image_if,UUTILS,$(UUTILS_ELF_AARCH64)) $(INSTALL_ELF_AARCH64) $(PKGD_ELF_AARCH64) $(PKG_ELF_AARCH64) $(RPCSRV_ELF_AARCH64) $(ZENOHD_ELF_AARCH64) $(VMMD_ELF_AARCH64) $(PTPD_ELF_AARCH64) $(NTPD_ELF_AARCH64) $(AUDIOD_ELF_AARCH64) $(RPCQUIC_ELF_AARCH64) $(MCPD_ELF_AARCH64) $(SSHD_ELF_AARCH64) $(LOGIND_ELF_AARCH64) $(AUDREF_ELF_AARCH64) $(PRESSD_ELF_AARCH64)
 	cp $< $@
 	mmd -i $@ ::PKG
 	mmd -i $@ ::AUDIT
@@ -692,6 +664,13 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-sh.img: $(OUT_BUILD)/disk-aarch64$
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF_AARCH64) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF_AARCH64) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF_AARCH64) ::KIBI.ELF)
+	$(call image_if,CAT,mcopy -i $@ $(CAT_ELF_AARCH64) ::CAT.ELF)
+	$(call image_if,TRUE,mcopy -i $@ $(TRUE_ELF_AARCH64) ::TRUE.ELF)
+	$(call image_if,FALSE,mcopy -i $@ $(FALSE_ELF_AARCH64) ::FALSE.ELF)
+	$(call image_if,PWD,mcopy -i $@ $(PWD_ELF_AARCH64) ::PWD.ELF)
+	$(call image_if,BASENAME,mcopy -i $@ $(BASENAME_ELF_AARCH64) ::BASENAME.ELF)
+	$(call image_if,DIRNAME,mcopy -i $@ $(DIRNAME_ELF_AARCH64) ::DIRNAME.ELF)
+	$(call image_if,UUTILS,mcopy -i $@ $(UUTILS_ELF_AARCH64) ::UUTILS.ELF)
 	mcopy -i $@ $(INSTALL_ELF_AARCH64) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF_AARCH64) ::PKGD.ELF
 	mcopy -i $@ $(PKG_ELF_AARCH64) ::AZPKG.ELF
@@ -725,37 +704,6 @@ $(OUT_BUILD)/disk-aarch64$(AARCH64_PG_SUFFIX)-ext4.img: $(OUT_BUILD)/disk-aarch6
 	python3 tools/image/make_parted_disk.py --gpt --id ext4 --vol $(EXT4_FIXTURE) $@.vol $@
 	@rm -f $@.vol
 	@echo "[DISK] aarch64 ext4 medium: $@ (the shell volume with EXT4D.ELF, and an ext4 partition)"
-
-# See `build/disk-lx.img`.
-$(OUT_BUILD)/disk-aarch64-lx.img: $(OUT_BUILD)/disk-aarch64-drvbase.img $(LXSRV_ELF_AARCH64) $(COMPMGR_ELF_AARCH64) $(LXTEST_KO_AARCH64) $(LX_KO_A64) $(LX_XZTEST) tools/build/lx_licences.py
-	cp $(OUT_BUILD)/disk-aarch64-drvbase.img $@
-	mcopy -i $@ $(LXSRV_ELF_AARCH64) ::LXSRV.ELF
-	mcopy -i $@ $(COMPMGR_ELF_AARCH64) ::COMPMGR.ELF
-	mcopy -i $@ $(OUT_BUILD)/lx/lxtest-aarch64.ko ::LXTEST.KO
-	@if [ -f $(LX_KBUILD_DIR)/aarch64/xz_dec.ko ]; then \
-		mcopy -i $@ $(LX_KBUILD_DIR)/aarch64/lxbase.ko ::LXBASE.KO && \
-		mcopy -i $@ $(LX_KBUILD_DIR)/aarch64/xz_dec.ko ::XZ_DEC.KO && \
-		mcopy -i $@ $(LX_KBUILD_DIR)/XZTEST.XZ ::XZTEST.XZ && \
-		echo "[DISK] $@: + Kbuild modules LXBASE.KO, XZ_DEC.KO, fixture XZTEST.XZ"; fi
-	python3 tools/build/lx_licences.py --write $@
-	@echo "[DISK] aarch64 FAT32 image: $@ (Linux server skeleton LXSRV.ELF, test module LXTEST.KO)"
-
-# The comparison volumes (`make lx-compare`): the lx disk's
-# files (taken from that disk, so each image keeps ONE recipe line that copies
-# it, which tests/host/seccomp-tests checks against IMAGE_ELFS) on a volume
-# whose CONFIG.INI autoruns LXSRV.ELF.
-LX_BENCH_FILES := LXSRV.ELF LXTEST.KO LXBASE.KO XZ_DEC.KO XZTEST.XZ LXLICENS.TXT
-$(OUT_BUILD)/disk-lxbench.img: $(OUT_BUILD)/disk-lxbench-base.img $(OUT_BUILD)/disk-lx.img
-	rm -rf $(OUT_BUILD)/lx/bench-rv && mkdir -p $(OUT_BUILD)/lx/bench-rv
-	for f in $(LX_BENCH_FILES); do mcopy -i $(OUT_BUILD)/disk-lx.img ::$$f $(OUT_BUILD)/lx/bench-rv/$$f || exit 1; done
-	cp $(OUT_BUILD)/disk-lxbench-base.img $@
-	for f in $(LX_BENCH_FILES); do mcopy -i $@ $(OUT_BUILD)/lx/bench-rv/$$f ::$$f || exit 1; done
-
-$(OUT_BUILD)/disk-aarch64-lxbench.img: $(OUT_BUILD)/disk-aarch64-lxbench-base.img $(OUT_BUILD)/disk-aarch64-lx.img
-	rm -rf $(OUT_BUILD)/lx/bench-a64 && mkdir -p $(OUT_BUILD)/lx/bench-a64
-	for f in $(LX_BENCH_FILES); do mcopy -i $(OUT_BUILD)/disk-aarch64-lx.img ::$$f $(OUT_BUILD)/lx/bench-a64/$$f || exit 1; done
-	cp $(OUT_BUILD)/disk-aarch64-lxbench-base.img $@
-	for f in $(LX_BENCH_FILES); do mcopy -i $@ $(OUT_BUILD)/lx/bench-a64/$$f ::$$f || exit 1; done
 
 # See `build/disk-lxabi.img`.
 $(OUT_BUILD)/disk-aarch64-lxabi.img: $(OUT_BUILD)/disk-aarch64-sh.img $(LXHELLO_ELF_AARCH64)
@@ -1042,20 +990,12 @@ $(OUT_BUILD)/disk-recovery.img: $(OUT_BUILD)/disk.img $(OUT_BUILD)/KERN_R.BIN $(
 	mcopy -o -i $@ $(OUT_BUILD)/KERN_R.SIG ::KERN_R.SIG
 	@echo "[DISK] FAT32 image with unsigned slot A and a SIGNED recovery slot: $@"
 
-
-# The third-party table (each ELF that was built, empty
-# otherwise) is a target of its own, so an output tree whose image table is
-# already current still gets it.
 $(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_BOUND) $(USER_ON_STAMP) \
-               $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(if $(LXVDSO_NEED_X86_64),$(LXVDSO_SO_X86_64)) $(THIRDPARTY_HASHES_X86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
+               $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(if $(LXVDSO_NEED_X86_64),$(LXVDSO_SO_X86_64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(or $(SYSIMG_ON),$(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND))),python3 tools/lint/user_entry_lint.py --image $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64) --sysimage=$(call std_image,$(SYSIMG_ELF_X86_64))) $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
 	$(if $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_X86_64_BOUND) $(if $(LXRT_NEED_X86_64),--runtime=$(LXRT_ELF_X86_64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64) --stdimage=$(call std_image,$(SYSIMG_ELF_X86_64)))
-
-$(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(RELIBC_HELLO_ELF_x86_64))
-	@mkdir -p $(OUT_BUILD)
-	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $@ $(THIRDPARTY_ELFS_X86_64)
 
 # ── x86_64 disk images ──────────────────────────────────────────────────────
 #
@@ -1068,6 +1008,7 @@ $(THIRDPARTY_HASHES_X86_64): userspace/image_hashes.py $(wildcard $(RELIBC_HELLO
 $(OUT_BUILD)/disk-x86_64.img:         AUTORUN_ELF_X86_64 :=
 $(OUT_BUILD)/disk-x86_64-abitest.img: AUTORUN_ELF_X86_64 := /fat/ABITEST.ELF
 $(OUT_BUILD)/disk-x86_64-ntest.img: AUTORUN_ELF_X86_64 := /fat/NTEST.ELF
+$(OUT_BUILD)/disk-x86_64-ntcut.img: AUTORUN_ELF_X86_64 := /fat/NTFILES.ELF
 $(OUT_BUILD)/disk-x86_64-ipctest.img: AUTORUN_ELF_X86_64 := /fat/IPCTEST.ELF
 $(OUT_BUILD)/disk-x86_64-systest.img: AUTORUN_ELF_X86_64 := /fat/SYSTEST.ELF
 $(OUT_BUILD)/disk-x86_64-uhello.img: AUTORUN_ELF_X86_64 := /fat/UHELLO.ELF
@@ -1077,7 +1018,7 @@ $(OUT_BUILD)/disk-x86_64-sdktestbase.img: AUTORUN_ELF_X86_64 := /fat/SDKTEST.ELF
 # vsbench (tools/bench/vsbench_x86_64.sh); its `spawn+wait` lane starts TOOLBOX.ELF,
 # which every x86_64 image carries.
 $(OUT_BUILD)/disk-x86_64-vsbench.img: AUTORUN_ELF_X86_64 := /fat/VSBENCH.ELF
-$(OUT_BUILD)/disk-x86_64.img $(OUT_BUILD)/disk-x86_64-abitest.img $(OUT_BUILD)/disk-x86_64-ntest.img $(OUT_BUILD)/disk-x86_64-ipctest.img $(OUT_BUILD)/disk-x86_64-vsbench.img \
+$(OUT_BUILD)/disk-x86_64.img $(OUT_BUILD)/disk-x86_64-abitest.img $(OUT_BUILD)/disk-x86_64-ntest.img $(OUT_BUILD)/disk-x86_64-ntcut.img $(OUT_BUILD)/disk-x86_64-ipctest.img $(OUT_BUILD)/disk-x86_64-vsbench.img \
 $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_BUILD)/disk-x86_64-latbench.img $(OUT_BUILD)/disk-x86_64-sdktestbase.img: \
 		$(IMAGE_ELF_PATHS_X86_64) $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
 		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(INA219_AZ_X86_64) $(VOLUME_NOTICES)
@@ -1099,6 +1040,8 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	mcopy -i $@ $(COMPCLI_ELF_X86_64) ::COMPCLI.ELF
 	mcopy -i $@ $(ABITEST_ELF_X86_64) ::ABITEST.ELF
 	mcopy -i $@ $(NTEST_ELF_X86_64) ::NTEST.ELF
+	mcopy -i $@ $(NTFILES_ELF_X86_64) ::NTFILES.ELF
+	$(ntest_dir)
 	mcopy -i $@ $(IPCTEST_ELF_X86_64) ::IPCTEST.ELF
 	mcopy -i $@ $(MEMPRESS_ELF_X86_64) ::MEMPRESS.ELF
 	mcopy -i $@ $(STRESS_ELF_X86_64) ::STRESS.ELF
@@ -1133,6 +1076,13 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	$(call image_if,RG,mcopy -i $@ $(RG_ELF_X86_64) ::RG.ELF)
 	$(call image_if,FD,mcopy -i $@ $(FD_ELF_X86_64) ::FD.ELF)
 	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF_X86_64) ::KIBI.ELF)
+	$(call image_if,CAT,mcopy -i $@ $(CAT_ELF_X86_64) ::CAT.ELF)
+	$(call image_if,TRUE,mcopy -i $@ $(TRUE_ELF_X86_64) ::TRUE.ELF)
+	$(call image_if,FALSE,mcopy -i $@ $(FALSE_ELF_X86_64) ::FALSE.ELF)
+	$(call image_if,PWD,mcopy -i $@ $(PWD_ELF_X86_64) ::PWD.ELF)
+	$(call image_if,BASENAME,mcopy -i $@ $(BASENAME_ELF_X86_64) ::BASENAME.ELF)
+	$(call image_if,DIRNAME,mcopy -i $@ $(DIRNAME_ELF_X86_64) ::DIRNAME.ELF)
+	$(call image_if,UUTILS,mcopy -i $@ $(UUTILS_ELF_X86_64) ::UUTILS.ELF)
 	mcopy -i $@ $(INSTALL_ELF_X86_64) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF_X86_64) ::PKGD.ELF
 	mcopy -i $@ $(PKG_ELF_X86_64) ::AZPKG.ELF
@@ -1154,7 +1104,6 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	mcopy -i $@ $(OTA_ELF_X86_64) ::OTA.ELF
 	mcopy -i $@ $(VSBENCH_ELF_X86_64) ::VSBENCH.ELF
 	mcopy -i $@ $(VSSRV_ELF_X86_64) ::VSSRV.ELF
-	mcopy -i $@ $(LXSRV_ELF_X86_64) ::LXSRV.ELF
 	mcopy -i $@ $(LXHELLO_ELF_X86_64) ::LXHELLO.ELF
 	mcopy -i $@ $(OUT_BUILD)/behavior.mbl ::BEHAVIOR.MBL
 	mcopy -i $@ $(OUT_BUILD)/policy.gguf ::POLICY.GGF
@@ -1235,7 +1184,7 @@ topo_set = $(1)/CAPS.TOM $(1)/CAPS.SIG $(1)/SCHED.TOM
 # $(2) turns on, as `--features` arguments: the kernel's features are the
 # configuration's with the selection applied (copy $(3)), as its build has them.
 # pkgd takes the features of the signed-file parser alone. Its trust key is selected separately.
-pkgd_parser_features := cap-refusal-canary|profile-actuation|foreign-drivers-lx|effect-leases|effect-freshness|energy
+pkgd_parser_features := cap-refusal-canary|profile-actuation|effect-leases|effect-freshness|energy
 topo_features = $$(args=$$(python3 tools/build/kconfig_to_cargo.py $(if $(3),--select '$(2)' --out '$(3)') '$(1)') && \
 	resolved=$$($(CARGO) tree -q -p azos_kernel -e features -i azos_topology --prefix none $$args) && \
 	printf '%s\n' "$$resolved" | sed -n 's/^azos_topology feature "\(.*\)"$$/\1/p' | \

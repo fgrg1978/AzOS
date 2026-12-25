@@ -140,15 +140,16 @@ fn unnamed_word_must_be_zero() {
     }
 }
 
-/// Every op constant of `invoke.rs` has its arm in `op_words`, but the ones reserved: any call of them is `Unsupported`, whatever its words.
+const INVOKE_RS: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
+
+/// Every op constant of `invoke.rs` has its arm in `op_shape`, but the ones reserved: any call of them is `Unsupported`, whatever its words.
 /// An op left out would be served with words it does not name, or not at all with one.
 /// Mutant `abi-op-words-forgets-one`.
 #[test]
 fn every_op_has_its_words() {
-    const SRC: &str = include_str!("../../../../crates/core/abi/src/invoke.rs");
-    let table = SRC.split_once("pub const fn op_words(").expect("the table").1.split_once("\n}\n").expect("its end").0;
+    let table = INVOKE_RS.split_once("pub const fn op_shape(").expect("the table").1.split_once("\n}\n").expect("its end").0;
     let listed: Vec<&str> = table.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').collect();
-    let mut left_out: Vec<&str> = SRC
+    let mut left_out: Vec<&str> = INVOKE_RS
         .lines()
         .filter_map(|l| l.strip_prefix("pub const ")?.split_once(": u16 = op("))
         .map(|(name, _)| name)
@@ -156,4 +157,77 @@ fn every_op_has_its_words() {
         .collect();
     left_out.sort_unstable();
     assert_eq!(left_out, ["NODE_LINKAT", "NODE_READLINKAT", "NODE_SYMLINKAT"]);
+}
+
+/// The ops no safe call makes, whatever its arguments: they keep an address, change what it means or open memory to a device.
+/// Mutant `invoke-values-take-mprotect`.
+#[test]
+fn only_raw_call_names_place() {
+    let named: Vec<u16> = (0..=u16::MAX).filter(|op| op_shape(*op).is_some_and(|s| s.contains(&Word::Place))).collect();
+    let mut raw = [
+        DOMAIN_SET_CLEAR_TID, DOMAIN_SET_THREAD_POINTER, DOMAIN_MPROTECT, DOMAIN_MODULE_MAP_X, DEVICE_DMA_MAP, QUEUE_NICQ_ATTACH,
+    ];
+    raw.sort_unstable();
+    assert_eq!(named, raw);
+}
+
+/// How the doc of an op says that a word, here `_`, is the address of memory.
+const SAYS_ADDRESS: &[&str] = &[
+    "user address _", "buffer _", "_ the buffer", "_ a buffer", "_ a user buffer", "_ is the address", "_ the page-aligned address",
+    "bytes at _", "SockAddr` at _", "into _", "name _", "named _", "_ the name,", "entry _", "file _", "directory _", "Dial _",
+    "Bind _", "port at _",
+];
+
+/// The words the docs of `src` say are addresses, each with its op.
+fn addresses_told(src: &str) -> Vec<(&str, usize)> {
+    let (mut doc, mut told) = (String::new(), Vec::new());
+    for line in src.lines() {
+        if let Some(text) = line.strip_prefix("///") {
+            doc.push_str(text.trim());
+            doc.push(' ');
+            continue;
+        }
+        if let Some((name, _)) = line.strip_prefix("pub const ").and_then(|l| l.split_once(": u16 = op(")) {
+            let says = |n: &usize| SAYS_ADDRESS.iter().any(|s| doc.contains(&s.replace('_', &format!("`w{n}`"))));
+            told.extend((0..INVOKE_REG_WORDS).filter(says).map(|n| (name, n)));
+        }
+        if !line.starts_with("#[") {
+            doc.clear();
+        }
+    }
+    told
+}
+
+macro_rules! by_name {
+    ($($op:ident)*) => { [$((stringify!($op), $op)),*] };
+}
+
+/// What the doc of an op calls a buffer or a name is not a plain value in its shape, or a safe call would send any number there.
+/// Mutant `op-shape-calls-buffer-value`.
+#[test]
+fn documented_address_is_no_value() {
+    let ops = by_name![
+        LOG_CONSOLE_WRITE LOG_CONSOLE_WAIT PORT_POLL MEMOBJ_ACQUIRE DOMAIN_TASKINFO DOMAIN_MODULE_VERIFY DOMAIN_MPROTECT DOMAIN_MEMORY
+        NODE_READ NODE_WRITE NODE_BIND NODE_CONNECT NODE_SEND NODE_RECV NODE_SENDTO NODE_RECVFROM NODE_OPENAT NODE_SUBDIR NODE_STATAT
+        NODE_READDIR NODE_STATFS NODE_MKDIRAT NODE_UNLINKAT NODE_RENAMEAT NODE_TRUNCATEAT NODE_SETTIMESAT NODE_STAT
+        NET_CONNECT NET_LISTEN NET_DGRAM NET_SEND NET_RECV NET_SENDTO NET_RECVFROM QUEUE_RING_RESTRICT
+    ];
+    let mut others = Vec::new();
+    for (name, n) in addresses_told(INVOKE_RS) {
+        let Some((_, op)) = ops.iter().find(|o| o.0 == name) else {
+            others.push(name);
+            continue;
+        };
+        let word = op_shape(*op).and_then(|shape| shape.get(n)).copied();
+        assert!(word.is_some_and(|w| !matches!(w, Word::Value | Word::Len)), "{name} w{n}: {word:?}");
+    }
+    others.dedup();
+    assert_eq!(others, ["NODE_READLINKAT", "NODE_LINKAT"], "an op missing above, or one that is not served");
+}
+
+/// **Canary.** The reading of the docs sees an address and leaves a number alone.
+#[test]
+fn told_address_is_found() {
+    assert_eq!(addresses_told("/// Reads into the\n/// buffer `w1` of `w2` bytes.\npub const A: u16 = op(X, Y, 1);"), [("A", 1)]);
+    assert!(addresses_told("/// Into the buffer `w0`.\n\n/// `w0` the length.\npub const B: u16 = op(X, Y, 2);").is_empty());
 }

@@ -1,19 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # hwbus: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 16
+# api_level 18
 bus::const BLOCK_FRAMES	const BLOCK_FRAMES: usize = 64
 bus::const HOLDERS	const HOLDERS: usize = azos_limits::HWBUS_HOLDERS
 bus::const Handle::INDEX_BITS	const INDEX_BITS: u32 = 12
 bus::const LINKS	const LINKS: usize = azos_limits::HWBUS_LINKS
 bus::const MAX_DEVICES	const MAX_DEVICES: usize = azos_limits::HWBUS_MAX_DEVICES
-bus::const PROTECTED_RANGES	const PROTECTED_RANGES: usize = azos_limits::HWBUS_PROTECTED_RANGES
 bus::const Part::FIRST	const FIRST: Part = Part { window: 0, offset: 0, len: 0 }
 bus::enum AddError	enum AddError
 bus::enum AddError/Full	
 bus::enum AddError/Held	
 bus::enum Binding	enum Binding
-bus::enum Binding/Foreign { class: Name, module: Name }	
 bus::enum Binding/Native(Name)	
 bus::enum Binding/None	
 bus::enum Event	enum Event<'a>
@@ -70,15 +68,12 @@ bus::field Handle.0	u32
 bus::field Part.len	u64
 bus::field Part.offset	u64
 bus::field Part.window	usize
-bus::field Rules.foreign	&'a [ForeignEntry]
-bus::field Rules.foreign_per_device	bool
 bus::field Rules.native	&'a [NativeEntry]
 bus::field Rules.policy	Policy
 bus::field Rules.rows	&'a [Row<'a>]
 bus::field Slot.binding	Binding
 bus::field Slot.dev	Device
 bus::field Slot.state	State
-bus::fn Binding::foreign	const fn foreign(&self) -> bool
 bus::fn Bus::at	fn at(&self, i: usize) -> Option<Handle>
 bus::fn Bus::claim_dma_window	fn claim_dma_window(&mut self, h: Handle, tid: u32) -> Option<(u64, u64)>
 bus::fn Bus::claim_user_config	fn claim_user_config(&mut self, h: Handle, tid: u32) -> Option<u64>
@@ -89,8 +84,6 @@ bus::fn Bus::dma_owner	fn dma_owner(&self, h: Handle) -> Option<u32>
 bus::fn Bus::find	fn find(&self, pattern: &Pattern<'_>, nth: usize) -> Option<Handle>
 bus::fn Bus::firmware_port_in	fn firmware_port_in(&self, first: u16, last: u16) -> Option<u16>
 bus::fn Bus::firmware_ports	fn firmware_ports(&self, h: Handle) -> Option<(u16, u16)>
-bus::fn Bus::foreign_class_bound	#[cfg(feature = "foreign")] fn foreign_class_bound(&self, class: &str) -> Option<Handle>
-bus::fn Bus::foreign_modules_wanted	#[cfg(feature = "foreign")] fn foreign_modules_wanted(&self, class: &str, out: &mut [Name]) -> usize
 bus::fn Bus::get	fn get(&self, h: Handle) -> Option<&Slot>
 bus::fn Bus::insert	fn insert(&mut self, dev: Device) -> Result<Handle, AddError>
 bus::fn Bus::iter	fn iter(&self) -> impl Iterator<Item = (Handle, &Slot)>
@@ -98,13 +91,11 @@ bus::fn Bus::len	fn len(&self) -> usize
 bus::fn Bus::line_ends_with	fn line_ends_with(&self, h: Handle, tid: u32) -> bool
 bus::fn Bus::line_shared	fn line_shared(&self, h: Handle) -> bool
 bus::fn Bus::link	fn link(&mut self, consumer: Handle, supplier: Handle) -> bool
-bus::fn Bus::memory	fn memory(&self) -> impl Iterator<Item = (u64, u64)> + '_
 bus::fn Bus::message_source	fn message_source(&self, h: Handle, tid: u32) -> Option<u16>
 bus::fn Bus::new	const fn new() -> Self
 bus::fn Bus::offered	fn offered(&self, h: Handle) -> bool
 bus::fn Bus::pages_of	fn pages_of(&self, base: u64, size: u64) -> (u64, u64)
 bus::fn Bus::peers_open_to	fn peers_open_to(&self, except: Handle, tid: u32, member: impl Fn(&Device) -> bool) -> Result<bool, PeerRefusal>
-bus::fn Bus::protect	fn protect(&mut self, base: u64, size: u64, why: WindowRefusal) -> bool
 bus::fn Bus::protect_block	fn protect_block(&mut self, compatible: &[u8], marked: Option<WindowRefusal>, regs: &[(u64, u64)], whole: bool)
 bus::fn Bus::refresh	fn refresh(&mut self, h: Handle, dev: Device) -> bool
 bus::fn Bus::refuse_every_window	fn refuse_every_window(&mut self)
@@ -112,6 +103,7 @@ bus::fn Bus::refused	fn refused(&self) -> u32
 bus::fn Bus::release_task	fn release_task(&mut self, tid: u32)
 bus::fn Bus::set_confinement	fn set_confinement(&mut self, confined: fn(&Device) -> bool)
 bus::fn Bus::set_group_peers	fn set_group_peers(&mut self, same_group: fn(&Device, &Device) -> bool)
+bus::fn Bus::set_memory_check	fn set_memory_check(&mut self, check: MemoryCheck)
 bus::fn Bus::set_user_pages	fn set_user_pages(&mut self, page: u64, shared_masters: bool)
 bus::fn Bus::sound_window	fn sound_window(&self, h: Handle, number: usize) -> Option<(u64, u64)>
 bus::fn Bus::suspended	fn suspended(&self, h: Handle) -> bool
@@ -123,7 +115,6 @@ bus::fn Bus::user_windows	fn user_windows(&self, h: Handle) -> impl Iterator<Ite
 bus::fn Bus::window_refusal	fn window_refusal(&self, h: Handle) -> Option<WindowRefusal>
 bus::fn Handle::index	const fn index(self) -> usize
 bus::fn Rules::new	const fn new(native: &'a [NativeEntry], rows: &'a [Row<'a>], policy: Policy) -> Self
-bus::fn Rules::with_foreign	#[cfg(feature = "foreign")] const fn with_foreign(self, foreign: &'a [ForeignEntry], per_device: bool) -> Self
 bus::fn Slot::generation	fn generation(&self) -> u32
 bus::fn Slot::user_settled	fn user_settled(&self) -> bool
 bus::impl impl Access for Bus	
@@ -140,7 +131,6 @@ bus::trait Access/fn bind_where	fn bind_where(&mut self, rules: &Rules<'_>, driv
 bus::trait Access/fn quiesce	fn quiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), u32> @dflt
 bus::trait Access/fn rebind	fn rebind(&mut self, h: Handle, driver: &str, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> bool @dflt
 bus::trait Access/fn reconcile	fn reconcile(&mut self, rules: &Rules<'_>, drivers: &mut dyn Drivers, sink: &mut dyn Sink) @dflt
-bus::trait Access/fn refuse_foreign_class	#[cfg(feature = "foreign")] fn refuse_foreign_class(&mut self, class: &str, rules: &Rules<'_>, sink: &mut dyn Sink) -> usize @dflt
 bus::trait Access/fn remove	fn remove(&mut self, h: Handle, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), UnbindError> @dflt
 bus::trait Access/fn unbind	fn unbind(&mut self, h: Handle, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> Result<(), UnbindError> @dflt
 bus::trait Access/fn unquiesce	fn unquiesce(&mut self, drivers: &mut dyn Drivers, sink: &mut dyn Sink) -> u32 @dflt
@@ -155,7 +145,8 @@ bus::trait Drivers/fn resume	fn resume(&mut self, _driver: &str, _h: Handle, _de
 bus::trait Drivers/fn suspend	fn suspend(&mut self, _driver: &str, _h: Handle, _dev: &Device) -> Result<(), ProbeError> @dflt
 bus::trait Sink	trait Sink
 bus::trait Sink/fn event	fn event(&mut self, ev: &Event<'_>) @req
-crate::const API_LEVEL	const API_LEVEL: u16 = 16
+bus::type MemoryCheck	type MemoryCheck = fn(u64, u64, Option<WindowRefusal>) -> Option<WindowRefusal>
+crate::const API_LEVEL	const API_LEVEL: u16 = 18
 crate::mod bus	
 crate::mod device	
 crate::mod masters	
@@ -164,7 +155,7 @@ crate::mod record
 crate::mod tables	
 crate::use azos_hwbus_match::pattern	
 crate::use bus::PeerRefusal	
-crate::use bus::{ Access, AddError, Binding, Bus, Drivers, Event, Handle, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal, MAX_DEVICES, PROTECTED_RANGES}	
+crate::use bus::{ Access, AddError, Binding, Bus, Drivers, Event, Handle, MemoryCheck, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal, MAX_DEVICES}	
 crate::use bus::{BLOCK_FRAMES, HOLDERS, LINKS}	
 crate::use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, MESSAGE_RANGES, NAME_LEN, WINDOWS}	
 crate::use masters::{dt_role, DtRole}	
@@ -172,7 +163,6 @@ crate::use pattern::{Pattern, ANY}
 crate::use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict}	
 crate::use record::{Env, Held, Host, Op, Ops, Power, Record, Records, Unbind}	
 crate::use tables::{DriverIds, NativeEntry, DRIVERS, NATIVE}	
-crate::use tables::{first_conflict, ForeignEntry}	#[cfg(feature = "foreign")]
 device::const COMPAT_LEN	const COMPAT_LEN: usize = 96
 device::const Device::EMPTY	const EMPTY: Device = Device::blank(BusKind::Dt)
 device::const IO_BARS	const IO_BARS: usize = 6
@@ -248,15 +238,11 @@ masters::enum DtRole/Unknown
 masters::fn dt_role	fn dt_role<'a>(list: impl Iterator<Item = &'a str>) -> DtRole
 policy::const Policy::BUILD	const BUILD: Policy = if azos_limits::HWBUS_AUTOBIND_TOPOLOGY { Policy::TopologyOnly } else { Policy::Auto }
 policy::enum Choice	enum Choice<'a>
-policy::enum Choice/Foreign { class: &'static str, module: &'static str }	
 policy::enum Choice/Native(&'a str)	
 policy::enum Policy	enum Policy
 policy::enum Policy/Auto	
 policy::enum Policy/TopologyOnly	
 policy::enum Refusal	enum Refusal
-policy::enum Refusal/ClassServed	
-policy::enum Refusal/ForeignBusMaster	
-policy::enum Refusal/ModuleList	
 policy::enum Refusal/NoRow	
 policy::enum Refusal/Row	
 policy::enum Verdict	enum Verdict<'a>
@@ -314,13 +300,8 @@ tables::field DriverIds.boot	bool
 tables::field DriverIds.dma	bool
 tables::field DriverIds.ids	&'static [Pattern<'static>]
 tables::field DriverIds.name	&'static str
-tables::field ForeignEntry.class	&'static str
-tables::field ForeignEntry.module	&'static str
-tables::field ForeignEntry.pattern	Pattern<'static>
 tables::field NativeEntry.boot	bool
 tables::field NativeEntry.driver	&'static str
 tables::field NativeEntry.pattern	Pattern<'static>
-tables::fn first_conflict	#[cfg(feature = "foreign")] fn first_conflict(native: &[NativeEntry], foreign: &[ForeignEntry]) -> Option<(usize, usize)>
 tables::struct DriverIds	struct DriverIds
-tables::struct ForeignEntry	#[cfg(feature = "foreign")] struct ForeignEntry
 tables::struct NativeEntry	struct NativeEntry

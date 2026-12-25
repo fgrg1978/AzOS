@@ -489,14 +489,12 @@ fn without_the_policy_a_package_below_its_floor_starts() {
     assert_eq!(spawn(tid, h, "LOWPKG.ELF", &LOW), Ok(Basis::Package));
 }
 
-/// **A refused Linux module is a decision record.** Each way `DOMAIN_MODULE_VERIFY`
+/// **A refused module is a decision record.** Each way `DOMAIN_MODULE_VERIFY`
 /// and `DOMAIN_MODULE_MAP_X` refuse a module (`module_ops.rs`) writes an
 /// `ExecGrant` refusal at site `Module` naming the basis and the address (or the
-/// digest prefix); a MAP_X the post-relocation digest refuses (placement or
-/// relocated text) is `ModulePostReloc`, appended after the others so the
+/// digest prefix); a MAP_X the text digest refuses is `ModulePostReloc`, appended after the others so the
 /// numbers already written keep their meaning. The syscalls themselves are not
-/// hosted here (they need the generated module-hash table and the Linux lane's
-/// address space); the QEMU ktest on the Linux lane drives them.
+/// hosted here; the QEMU rows of the native module host drive them.
 ///
 /// **Canary** `module-refusal-silent-canary`: the refusal leaves an errno only.
 #[test]

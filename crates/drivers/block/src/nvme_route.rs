@@ -19,8 +19,8 @@ pub trait CpuVectors {
     fn prepare(&mut self, n: u16) -> bool;
     fn target(&self, vec: u16) -> (u64, u32);
     fn isr_token(&self, vec: u16) -> u32;
-    /// The source is quiet: give the vectors back. Nothing for a route that was never prepared.
-    fn release_quiesced(&mut self) {}
+    /// The source is quiet: give the vectors back, each told to `disarm` first. Nothing for a route that was never prepared.
+    fn release_quiesced(&mut self, _disarm: &dyn Fn(u32)) {}
 }
 
 /// Vector 0 is the admin queue. Vector `q` (1-based) is I/O queue `q` on CPU `q - 1`.
@@ -31,8 +31,8 @@ pub trait QueueRoute {
     fn isr_token(&self, vec: u16) -> u32;
     /// Queue `q`'s vector is prepared on CPU `q - 1`. Otherwise every vector is on the boot CPU.
     fn per_cpu(&self) -> bool;
-    /// The controller's MSI-X is off: give every vector back. Nothing for a route that was never prepared.
-    fn release_quiesced(&mut self) {}
+    /// The controller's MSI-X is off: give every vector back, each told to `disarm` first. Nothing for a route that was never prepared.
+    fn release_quiesced(&mut self, _disarm: &dyn Fn(u32)) {}
 }
 
 /// No vector for this controller: every queue is polled.
@@ -102,8 +102,8 @@ impl<R: CpuVectors, F: FnMut(usize) -> R> QueueRoute for PerCpuRoute<R, F> {
         true
     }
 
-    fn release_quiesced(&mut self) {
-        self.routes.iter_mut().flatten().for_each(CpuVectors::release_quiesced);
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+        self.routes.iter_mut().flatten().for_each(|r| r.release_quiesced(disarm));
     }
 }
 

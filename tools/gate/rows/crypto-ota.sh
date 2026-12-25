@@ -403,7 +403,7 @@ gate_rows_login_row() {
             vkbd=(-device virtio-keyboard-device -chardev "socket,id=mon0,path=$sock,server=on,wait=off" -mon chardev=mon0,mode=readline)
         fi
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ "$isa" = rv ]; then
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device \
@@ -495,8 +495,138 @@ gate_rows_login_console_serial_login_isa() {
 
 # gate-slot: sshd_row 10
 gate_rows_sshd_row() {
-    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary>
-        local label="$1" isa="$2" mode="$3"
+    sshd_row_cfg() { # sshd_row_cfg <rv|arm> <mode>: sshd_cfg's, and for a mode that logs in with a console login and its first user
+        local cfg out
+        cfg="$(sshd_cfg "$1")" || return 1
+        case "$2" in keys|kept|flood|noin) ;; *) printf '%s\n' "$cfg"; return ;; esac
+        out="${cfg%.config}-$2.config"
+        cp "$cfg" "$out" && printf 'CONFIG_CONSOLE_LOGIN=y\nCONFIG_USERSPACE_LOGIND=y\nCONFIG_CONSOLE_FIRST_USER=y\n' >>"$out" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$out" python3 -m olddefconfig >/dev/null 2>&1) \
+            && grep -q '^CONFIG_CONSOLE_FIRST_USER=y' "$out" && grep -q '^CONFIG_SSHD=y' "$out" && printf '%s\n' "$out"
+    }
+    # The first user's SSH key, from the console (`?` at the login prompt) to the port and back, as ssh_keys_script types it
+    # in a running guest. `keys` sets a key, logs in with it, sets another, and removes it while a session of it is open; the
+    # first key is then set again, so a refusal is the server's and not a dead network's. `kept` only looks at the second key
+    # where `keys` removes it, so its open session and its login go on and the row must say both. `flood` logs in once and then
+    # has key exchanges refused, for sshd_logs_judge to read what is left of it; `noin` is `flood` with nobody logged in.
+    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin>: fd 8 is the console
+        local log="$1" pid="$2" port="$3" code="$4" dir="$5" mode="$6" from=1 end=$(( $(date +%s) + 400 )) act=remove told='Removed\.'
+        sk_since() { sed -n "$from,\$p" "$log" | LC_ALL=C tr -d '\r'; }
+        sk_wait() { # sk_wait <ERE>: until the guest prints it after what was typed last
+            while ! sk_since | grep -aE -- "$1" >/dev/null; do
+                kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$end" ] \
+                    && ! grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" || { SK_WHY="waited for: $1"; return 1; }
+                sleep 0.5
+            done
+        }
+        sk_type() { # a line, then Enter
+            local i; from=$(( $(wc -l <"$log") + 1 ))
+            for ((i = 0; i < ${#1}; i++)); do printf '%s' "${1:i:1}" >&8; sleep 0.02; done; printf '\r' >&8
+        }
+        sk_sak() { from=$(( $(wc -l <"$log") + 1 )); printf '\035' >&8; }
+        sk_key() { # sk_key <key line|show|remove> <ERE>: at the prompt, with the passphrase, until the console says so
+            sk_sak && sk_wait 'login: ' && sk_type '?' && sk_wait 'Paste the new key' && sk_type "$1" && sk_wait 'your name: ' \
+                && sk_type gate && sk_wait 'passphrase: ' && sk_type 'the gate row' && sk_wait "$2"
+        }
+        local -a client=(/usr/bin/ssh -F /dev/null -p "$port" -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes
+            -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=20 -o ServerAliveInterval=10)
+        sk_ssh() { # sk_ssh <k1|k2> <word>: run `echo word` over SSH
+            "${client[@]}" -i "$dir/$1" gate@127.0.0.1 "echo $2" </dev/null >"$ROW_DIR/ssh.log" 2>&1
+        }
+        sk_open() { # sk_open <key>: a session of it that stays open, which answered a command
+            local i
+            mkfifo "$dir/keys" || { SK_WHY="mkfifo failed"; return 1; }
+            exec 9<>"$dir/keys"   # both ways, so a client that is gone is no SIGPIPE here
+            "${client[@]}" -tt -i "$dir/$1" gate@127.0.0.1 <"$dir/keys" >"$ROW_DIR/open.log" 2>&1 &
+            SK_OPEN=$!
+            sleep 3; printf 'echo open-with-%s\r' "$1" >&9
+            for i in $(seq 1 40); do
+                tr -d '\r' <"$ROW_DIR/open.log" | grep -aE "^open-with-$1" >/dev/null && return 0
+                sleep 0.5
+            done
+            SK_WHY="no open session of $1: $(tr -d '\r' <"$ROW_DIR/open.log" | tr '\n' ' ')"; return 1
+        }
+        sk_ended() { # the server ends the open session, and says why
+            local i
+            for i in $(seq 1 40); do
+                kill -0 "$SK_OPEN" 2>/dev/null || { grep -aF 'the key was removed' "$ROW_DIR/open.log" >/dev/null; return; }
+                sleep 0.5
+            done
+            return 1
+        }
+        sk_drop() { # what is left of the open session
+            [ -z "$SK_OPEN" ] || { exec 9>&-; kill "$SK_OPEN" 2>/dev/null; wait "$SK_OPEN" 2>/dev/null; SK_OPEN=""; }
+        }
+        sk_in() { # the key logs in; the server may still end the connection before
+            local i
+            for i in 1 2 3; do sk_ssh "$1" "in-with-$1" && grep -aq "in-with-$1" "$ROW_DIR/ssh.log" && return 0; sleep 3; done
+            SK_WHY="$1 did not log in: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
+        }
+        sk_out() { # sk_out <key> [ERE]: it does not log in, and ssh says why
+            ! sk_ssh "$1" "in-with-$1" && ! grep -aq "in-with-$1" "$ROW_DIR/ssh.log" && grep -aqE -- "${2:-.}" "$ROW_DIR/ssh.log" && return 0
+            SK_WHY="$1 was not refused: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
+        }
+        sk_flood() { # a client whose one key exchange method the server does not have; it needs no key
+            local i got=0
+            for i in $(seq 1 40); do
+                "${client[@]}" -o KexAlgorithms=diffie-hellman-group14-sha256 -i "$dir/k2" gate@127.0.0.1 true </dev/null >"$ROW_DIR/flood.log" 2>&1
+                grep -aq 'no matching key exchange method' "$ROW_DIR/flood.log" && got=$((got + 1))
+            done
+            [ "$got" -ge 20 ] || { SK_WHY="$got of 40 key exchanges were refused: $(tr -d '\r' <"$ROW_DIR/flood.log" | tr '\n' ' ')"; return 1; }
+        }
+        sk_after() { # the second key is gone: its open session, its login, and then the server still answers another key
+            local on=""
+            sk_ended || on="its open session was not ended"
+            sk_drop; sleep 5
+            if sk_ssh k2 in-with-k2 || grep -aq in-with-k2 "$ROW_DIR/ssh.log"; then on="$on, it logs in"; fi
+            [ -z "$on" ] || { SK_WHY="k2 is not gone: $on"; return 1; }
+            sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_in k1 && sk_out k2 'Permission denied'
+        }
+        if [ "$mode" = flood ] || [ "$mode" = noin ]; then
+            # The volume is read once the guest is stopped: its write-back cache is let out first (FS_WRITEBACK_MAX_AGE_MS).
+            sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
+                && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
+                && sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key' \
+                && { [ "$mode" = noin ] || sk_in k1; } && sk_flood && sk_wait 'kex refuse .* count=[0-9]+ ' \
+                && sleep "$(( 10#0$(sed -n 's/^CONFIG_FS_WRITEBACK_MAX_AGE_MS=//p' "$cfg") / 500 + 5 ))"
+            return
+        fi
+        [ "$mode" = keys ] || { act=show; told='logs you in over SSH'; }
+        sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_out k1 && sk_sak \
+            && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
+            && sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key' && sk_in k1 \
+            && sk_key "$(cat "$dir/k2.pub")" 'logs you in over SSH' && sleep 5 && sk_out k1 'Permission denied' && sk_in k2 \
+            && sleep 3 && sk_open k2 && sk_key "$act" "$told" && sk_after
+        local rc=$?
+        sk_drop
+        return "$rc"
+    }
+    sshd_logs_fill() { # sshd_logs_fill <image>: a log of refusals 32 bytes short of its 32 KiB, so the first refusal rotates it
+        local i
+        for i in $(seq 1 1023); do printf 'filler %024d\n' "$i"; done >"$ROW_DIR/SSHAUTH.LOG"
+        mcopy -o -i "$1" "$ROW_DIR/SSHAUTH.LOG" ::SSHAUTH.LOG
+    }
+    sshd_logs_judge() { # sshd_logs_judge <image>: the stopped guest's logs after the flood; SK_WHY says what is wrong
+        local f n d="$ROW_DIR/logs"
+        mkdir -p "$d"
+        SK_WHY="no SSHAUTH.LOG or no SSHAUTH.OLD on the volume"
+        for f in SSHAUTH.LOG SSHAUTH.OLD; do mcopy -n -i "$1" "::$f" "$d/$f" 2>/dev/null || return 1; done
+        SK_WHY="the refusals did not rotate their log"
+        grep -aq '^filler ' "$d/SSHAUTH.OLD" && ! grep -aq '^filler ' "$d/SSHAUTH.LOG" || return 1
+        SK_WHY="a login is written where the refusals are"
+        ! grep -aq 'login admit' "$d/SSHAUTH.LOG" "$d/SSHAUTH.OLD" || return 1
+        n="$(grep -ac '^kex refuse ' "$d/SSHAUTH.LOG")"
+        SK_WHY="$n lines for the refused key exchanges: at most 8 wanted, and one with a count="
+        [ "$n" -le 8 ] && grep -aqE '^kex refuse .* count=[0-9]+ ' "$d/SSHAUTH.LOG" || return 1
+        SK_WHY="no login in SSHLOGIN.LOG"
+        mcopy -n -i "$1" ::SSHLOGIN.LOG "$d/SSHLOGIN.LOG" 2>/dev/null && grep -aqE '^login admit user=gate key=' "$d/SSHLOGIN.LOG" || return 1
+        SK_WHY="a refusal is written where the logins are"
+        ! grep -aq ' refuse ' "$d/SSHLOGIN.LOG" || return 1
+        SK_WHY=""
+    }
+    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin>
+        local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN=""
+        local -a nic=()
         printf "  %-26s" "${label}..."
         local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
         slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
@@ -504,22 +634,32 @@ gate_rows_sshd_row() {
         rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$img" "$kimg"
         [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
         if [ "$isa" = rv ]; then
-            tisa=riscv64; cfg="$(sshd_cfg rv)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            tisa=riscv64; cfg="$(sshd_row_cfg rv "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
             KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
             cp "$KERNEL" "$kimg"
             row_disk "$AZOS_OUT/build/disk-sh.img" "$img"
         else
-            tisa=aarch64; cfg="$(sshd_cfg arm)" || { bad; echo "      could not make a config with SSHD on"; return; }
+            tisa=aarch64; cfg="$(sshd_row_cfg arm "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
             AARCH64_CONFIG="$cfg" a64_kbuild "$feats" || { bad; echo "      aarch64 kernel did not build"; return; }
             cp "$A64_IMG" "$kimg"
             row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
-        dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
-            && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
-            || { bad; echo "      could not write a board seed into the volume"; return; }
-        seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
-        pub="$(login_enroll --seed "$seed" --user alice --id 1 --passphrase "test passphrase")" \
-            || { bad; echo "      login_enroll failed"; return; }
+        case "$mode" in
+            keys|kept|flood|noin)
+                code="$(python3 tools/sign/companion_pin_provision.py "$img" random --user-code-out -)" \
+                    && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C first -f "$work/k1" && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C second -f "$work/k2" \
+                    && port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" \
+                    && mkfifo "$work/console" || { bad; echo "      no board secret, SSH keys, port or console for the row"; return; }
+                case "$mode" in flood|noin) sshd_logs_fill "$img" || { bad; echo "      could not fill the log of refusals"; return; } ;; esac
+                in="$work/console"; nic=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-device,netdev=net0) ;;
+            *)
+                dd if=/dev/urandom of="$work/seed" bs=32 count=1 2>/dev/null \
+                    && python3 tools/sign/companion_pin_provision.py "$img" "$work/seed" \
+                    || { bad; echo "      could not write a board seed into the volume"; return; }
+                seed="$(od -An -tx1 "$work/seed" | tr -d ' \n')"
+                pub="$(login_enroll --seed "$seed" --user alice --id 1 --passphrase "test passphrase")" \
+                    || { bad; echo "      login_enroll failed"; return; } ;;
+        esac
         par_shared "make topo-volume" || return 1
         if ! make topo-volume TOPO_IMAGE="$img" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$cfg" TOPO_KCONFIG_AARCH64="$cfg" \
                 >"$work/topo.log" 2>&1; then
@@ -536,16 +676,32 @@ gate_rows_sshd_row() {
             bad; echo "      could not sign the volume's topology"; return
         fi
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         if [ "$isa" = rv ]; then
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
-                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device ${nic[@]+"${nic[@]}"} <"$in" >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
                 -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 -device virtio-rng-device </dev/null >"$log" 2>&1 &
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device ${nic[@]+"${nic[@]}"} <"$in" >"$log" 2>&1 &
         fi
         pid=$!; t0=$(date +%s)
+        if [ -n "$code" ]; then
+            exec 8>"$in"
+            local ended=no
+            ssh_keys_script "$log" "$pid" "$port" "$code" "$work" "$mode" && ended=yes
+            kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+            exec 8>&-
+            case "$mode:$ended" in flood:yes|noin:yes) sshd_logs_judge "$img" || ended=no ;; esac
+            rm -f "${img:?}" "${kimg:?}" "${work:?}/k1" "${work:?}/k2" "${work:?}/keys" "${in:?}"
+            case "$mode:$ended:$SK_WHY" in
+                "noin:no:no login in SSHLOGIN.LOG") ok; echo "      canary caught: nobody logged in, and the row misses the line"; rm -f "${log:?}" ;;
+                keys:yes:*|flood:yes:*) ok; rm -f "$log" ;;
+                "kept:no:k2 is not gone: its open session was not ended, it logs in") ok; echo "      canary caught: a key that was not removed keeps its session and logs in"; rm -f "$log" ;;
+                *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      log kept: $log" ;;
+            esac
+            return
+        fi
         while kill -0 "$pid" 2>/dev/null && [ $(( $(date +%s) - t0 )) -lt 150 ]; do
             grep -aqE "\[sshd\] listening on port|\[sshd\] no \[login.NAME\] row|neverallow rule [0-9]+ \(ssh-row-needs-login\)" "$log" 2>/dev/null && { sleep 3; break; }
             sleep 0.5
@@ -572,5 +728,9 @@ gate_rows_sshd_listens_with_a_login_sshd_isa() {
         par_row sshd_row "sshd: listens with a login ($sshd_isa)" "$sshd_isa" login
         par_row sshd_row "sshd: row without login refused ($sshd_isa)" "$sshd_isa" nologin
         par_row sshd_row "sshd: open row canary ($sshd_isa)" "$sshd_isa" canary
+        par_row sshd_row "sshd: key set and removed at the console ($sshd_isa)" "$sshd_isa" keys
+        par_row sshd_row "sshd: key kept at the console canary ($sshd_isa)" "$sshd_isa" kept
+        par_row sshd_row "sshd: login kept through a flood ($sshd_isa)" "$sshd_isa" flood
+        par_row sshd_row "sshd: flood without a login canary ($sshd_isa)" "$sshd_isa" noin
 } # gate rows
 

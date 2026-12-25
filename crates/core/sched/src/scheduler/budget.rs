@@ -75,6 +75,7 @@ pub fn current_task_tid() -> u32 {
 }
 
 /// `tid` is the read itself, so a function-pointer installer does not jump to [`current_task_tid`].
+#[derive(Clone, Copy, Debug)]
 pub struct Current;
 
 impl azos_percpu::CurrentTask for Current {

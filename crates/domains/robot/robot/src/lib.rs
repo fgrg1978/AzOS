@@ -116,11 +116,17 @@ pub fn set_cleared_at(f: fn() -> u64) {
     CLEARED_AT.set(f);
 }
 
-/// A command published before the last e-stop release reads as a stop, and so does one granted at another arming than the current one.
+/// The last stop request, or the end of the last suspend: nobody renews a command while the machine sleeps, so none outlives the sleep or
+/// is taken during it. 0: neither yet.
+fn stopped_at() -> u64 {
+    MOTOR_ZERO_AT.load(Ordering::Acquire).max(azos_time::slept_until())
+}
+
+/// A command published before the last e-stop release or the last suspend reads as a stop, and so does one granted at another arming than the current one.
 pub fn motor_cmd_read() -> MotorCmd {
     let snap = CH_MOTOR_CMD.read();
     let cleared_at = match CLEARED_AT.get() { Some(f) => f(), None => 0 };
-    let zero_at = motor_cmd::zero_floor(MOTOR_ZERO_AT.load(Ordering::Acquire), cleared_at);
+    let zero_at = motor_cmd::zero_floor(stopped_at(), cleared_at);
     let wheel_zero_at = [WHEEL_ZERO_AT[0].load(Ordering::Acquire), WHEEL_ZERO_AT[1].load(Ordering::Acquire)];
     let (speed_l, speed_r) = motor_cmd::read_command(
         (snap.val.cmd.speed_l, snap.val.cmd.speed_r), snap.timestamp, zero_at, snap.val.arming, motor::motor_arming(), wheel_zero_at);
@@ -132,10 +138,13 @@ pub fn motor_cmd_is_valid() -> bool {
     CH_MOTOR_CMD.is_valid() || MOTOR_ZERO_AT.load(Ordering::Acquire) != 0
 }
 
-/// Age in CLINT ticks since the last published command or stop request. `u64::MAX` if neither has happened yet.
+/// Age in timer ticks since the last published command or stop request, counted from the last wake: a suspend is no silence. `u64::MAX` if neither has happened yet.
 pub fn motor_cmd_age_ticks() -> u64 {
+    if !motor_cmd_is_valid() {
+        return u64::MAX;
+    }
     let now = azos_time::now();
-    motor_cmd::age(CH_MOTOR_CMD.age(now), now, MOTOR_ZERO_AT.load(Ordering::Acquire))
+    motor_cmd::age(CH_MOTOR_CMD.age(now), now, stopped_at())
 }
 
 pub fn motor_watchdog_fired() -> bool {

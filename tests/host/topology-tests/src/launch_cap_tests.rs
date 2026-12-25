@@ -293,15 +293,20 @@ fn the_terminal_endpoint_has_one_server_termd_and_one_caller_the_shell() {
     let termd = topo.find_task(&MaybeStr::from_bytes(b"TERMD.ELF")).unwrap();
     // Its endpoint, and the two kernel-owned regions it turns into keys and
     // a mouse: nothing else.
+    // Where a USB device may wait for an administrator, also what the device says it is, to read only.
+    let public = MaybeStr::from_bytes(b"inspect.public");
     assert!(
         topo.caps_of(termd).iter().all(|c| c.kind == CapKind::Endpoint
             || (c.kind == CapKind::MemObj
                 && (c.target == MaybeStr::from_bytes(b"input.events") || c.target == MaybeStr::from_bytes(b"console.screen"))
                 && c.perms == CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP)
-                && !c.transfer)),
+                && !c.transfer)
+            || (c.kind == CapKind::MemObj && c.target == public && c.perms == CapPerms::READ.union(CapPerms::MAP) && !c.transfer)),
         "the terminal server holds its endpoint and the input regions, read-write and not transferable"
     );
-    let regions = topo.caps_of(termd).iter().filter(|c| c.kind == CapKind::MemObj).count();
+    let asks = topo.caps_of(termd).iter().filter(|c| c.target == public).count();
+    assert_eq!(asks, azos_topology::builder::TERM_ASKS_USB as usize, "the public tree only where it asks about USB devices");
+    let regions = topo.caps_of(termd).iter().filter(|c| c.kind == CapKind::MemObj && c.target != public).count();
     assert_eq!(
         regions,
         azos_topology::builder::TERM_INPUT_RING as usize + (azos_topology::builder::TERM_INPUT_RING && azos_topology::builder::TERM_SCREEN_REGION) as usize,
@@ -518,6 +523,39 @@ fn the_ported_tools_hold_the_read_only_root_and_entropy_only() {
             assert_eq!(held, want, "{} holds other than PORT_TOOL_CAPS", String::from_utf8_lossy(image));
         }
     }
+}
+
+/// A command from uutils that opens no file holds the allocator's key and no folder, and none can be lent to it; the image that
+/// holds `cat` reads and changes nothing. The volume carries one shape of them.
+///
+/// **Canary.** `reads_files: true` in `commands::text`: red, naming `TRUE.ELF`.
+#[test]
+fn commands_hold_what_they_read() {
+    use azos_topology::builder::COMMANDS;
+    let topo = default_minimal();
+    let (mut each, mut one) = (0, 0);
+    for c in &COMMANDS {
+        let name = String::from_utf8_lossy(c.image);
+        assert_eq!(c.reads_files, matches!(c.image, b"CAT.ELF" | b"UUTILS.ELF"), "{name}");
+        let row = topo.tasks().iter().find(|t| t.name.as_bytes() == c.image);
+        assert_eq!(row.is_some(), c.carried, "{name}: a row exactly when the volume carries it");
+        let Some(row) = row else { continue };
+        if c.image == b"UUTILS.ELF" { one += 1 } else { each += 1 }
+        let held = topo.caps_of(row);
+        assert!(held.iter().any(|c| c.kind == CapKind::Endpoint && c.perms == CapPerms::READ && c.target.as_bytes() == b"entropy"));
+        if c.reads_files {
+            assert_eq!(held.len(), 2, "{name} holds more than the root and the key");
+            assert!(held.iter().all(|c| !c.dir_rights().is_some_and(|r| r.changes())), "{name} may change a file");
+        } else {
+            assert_eq!(held.len(), 1, "{name} names a file");
+        }
+        assert_eq!(row.receives_dir, c.reads_files && azos_limits::FS_SUBDIR_CAPS, "{name}: a folder to work in");
+    }
+    assert_eq!((each, one), match (azos_limits::USERSPACE_COREUTIL, azos_limits::USERSPACE_UUTILS) {
+        (false, _) => (0, 0),
+        (true, false) => (6, 0),
+        (true, true) => (0, 1),
+    });
 }
 
 /// The ported editor (`KIBI.ELF`): the shell's write trees, the root and the
@@ -760,7 +798,7 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
     }
     assert!(!sh_launch_kept(b"NOTLISTED.ELF", SH_LAUNCHES), "a grant for an image the list does not name");
 
-    let options: [(&[u8], bool); 13] = [
+    let options: [(&[u8], bool); 20] = [
         (b"TOOLBOX.ELF", azos_limits::USERSPACE_TOOLBOX),
         (b"COREUTIL.ELF", azos_limits::USERSPACE_COREUTIL),
         (b"POWER.ELF", azos_limits::USERSPACE_POWER),
@@ -773,6 +811,13 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
         (b"RG.ELF", azos_limits::USERSPACE_RG),
         (b"FD.ELF", azos_limits::USERSPACE_FD),
         (b"KIBI.ELF", azos_limits::USERSPACE_KIBI),
+        (b"CAT.ELF", azos_limits::USERSPACE_CAT),
+        (b"TRUE.ELF", azos_limits::USERSPACE_TRUE),
+        (b"FALSE.ELF", azos_limits::USERSPACE_FALSE),
+        (b"PWD.ELF", azos_limits::USERSPACE_PWD),
+        (b"BASENAME.ELF", azos_limits::USERSPACE_BASENAME),
+        (b"DIRNAME.ELF", azos_limits::USERSPACE_DIRNAME),
+        (b"UUTILS.ELF", azos_limits::USERSPACE_UUTILS),
         (b"INSTALL.ELF", azos_limits::USERSPACE_INSTALL),
     ];
     assert_eq!(
@@ -786,7 +831,8 @@ fn the_shell_launches_only_the_images_the_volume_carries() {
         let grant = topo.caps_of(sh).iter()
             .any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target == MaybeStr::from_bytes(img));
         let allowed = !azos_limits::CONSOLE_LOCKDOWN || matches!(img, b"TOOLBOX.ELF" | b"COREUTIL.ELF" | b"INSTALL.ELF")
-            || (img == b"POWER.ELF" && azos_topology::builder::LOCKED_POWER_LAUNCH);
+            || (img == b"POWER.ELF" && azos_topology::builder::LOCKED_POWER_LAUNCH)
+            || azos_topology::builder::COMMANDS.iter().any(|c| c.image == img);
         assert_eq!(grant, on && allowed, "{}: the shell's launch grant under this policy", name(img));
         assert_eq!(topo.find_task(&MaybeStr::from_bytes(img)).is_some(), on, "{}: its row follows its option", name(img));
     }
@@ -820,13 +866,6 @@ fn a_row_may_arm_flight_only_with_the_whole_drivetrain() {
     assert_eq!(parse(flies("", "r")), Ok(()), "READ arms nothing");
 }
 
-/// The Linux driver server skeleton has a row only under
-/// `lx-server`; there it is started, `best_effort`, and holds one
-/// capability, READ on the entropy pool for its allocator (a Linux server
-/// never holds an actuator), and no other row may launch it.
-///
-/// **Canary.** Give the row a gpio endpoint in `builder.rs`: red under
-/// `--features lx-server`.
 /// **A Linux row reads where it always could and writes only where its
 /// row says.** Every Linux row holds the read-only root directory (its
 /// guest opens `/fat/...` read-only: the personality, or `lxrt` through
@@ -928,7 +967,6 @@ fn narrowed_rows_hold_their_dir() {
         (b"TRACECTL.ELF", azos_limits::USERSPACE_TRACECTL, FAT_TREE, "userspace/services/tracectl/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
         (b"VMMD.ELF", b::VMMD_ROW, VMMD_TREE, "userspace/services/vmmd/src/main.rs", "const DISK: &[u8] = b\"DISK.IMG\\0\";"),
         (b"SSHD.ELF", b::SSHD_ROW, FAT_TREE, "userspace/services/sshd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
-        (b"LXSRV.ELF", cfg!(feature = "lx-server"), FAT_TREE, "userspace/services/lxsrv/src/main.rs", "sys::name_beneath(b\"/fat\", path)"),
         (b"MLSRV.ELF", azos_limits::USERSPACE_MLSRV, FAT_TREE, "userspace/services/infsrv/src/volume.rs", "pub const OWN: &[u8] = b\"/fat\";"),
         (b"PKGD.ELF", b::PKGD_ROW, FAT_TREE, "userspace/services/pkgd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
         (b"STRESS.ELF", b::STRESS_ROW, FAT_TREE, "userspace/tests/stress/src/filed.rs", "sys::fs::open_own(NAME,"),
@@ -1014,63 +1052,4 @@ fn scratch_is_private_per_row() {
         }
     }
     assert!(distinct.len() <= crate::file_cap::MAX_TREES, "{} distinct trees: {distinct:?}", distinct.len());
-}
-
-/// The skeleton server serves the class of the test leaves
-/// (`crates/drivers/lx/FIXTURE_IDS`), so it starts when the soft test
-/// nodes are admitted and waits for them otherwise. A class the file and
-/// the row disagree on would leave the server waiting for ever.
-#[cfg(feature = "foreign-drivers-lx")]
-#[test]
-fn the_linux_server_row_serves_the_class_of_the_fixture_ids() {
-    let ids = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../crates/drivers/lx/FIXTURE_IDS")).unwrap();
-    let classes: Vec<&str> = ids.lines().map(|l| l.split('#').next().unwrap()).filter_map(|l| l.split_whitespace().next()).collect();
-    assert!(!classes.is_empty(), "no fixture ids");
-    let topo = default_minimal();
-    let Some(lx) = topo.find_task(&MaybeStr::from_bytes(b"LXSRV.ELF")) else {
-        assert!(!cfg!(feature = "lx-server"));
-        return;
-    };
-    assert!(classes.iter().all(|c| *c == lx.lx_class.as_str()), "classes {classes:?}, row {:?}", lx.lx_class.as_str());
-    assert!(topo.tasks().iter().filter(|t| t.name.as_bytes() != b"LXSRV.ELF").all(|t| t.lx_class.is_empty()));
-    // A topology-only bus admits a device only by a row: the fixture nodes have theirs.
-    let selects: Vec<&str> = ids.lines().map(|l| l.split('#').next().unwrap()).filter_map(|l| l.split_whitespace().nth(1)).collect();
-    for sel in selects {
-        assert!(topo.devices().iter().any(|d| d.admit && d.select.as_str() == sel), "no admit row for {sel}");
-    }
-}
-
-#[test]
-fn the_linux_server_row_exists_only_under_lx_server_and_holds_only_entropy_read_and_the_root() {
-    let topo = default_minimal();
-    let row = topo.find_task(&MaybeStr::from_bytes(b"LXSRV.ELF"));
-    if !cfg!(feature = "lx-server") {
-        assert!(row.is_none(), "a default topology names a Linux server");
-        return;
-    }
-    let lx = row.expect("LXSRV.ELF row under lx-server");
-    assert!(lx.start, "the skeleton is started from its row");
-    let caps = topo.caps_of(lx);
-    assert!(
-        caps.len() == 2 && caps[0].kind == CapKind::Endpoint && caps[0].target == MaybeStr::from_bytes(b"entropy")
-            && caps[0].perms == CapPerms::READ && !caps[0].transfer
-            && caps[1].kind == CapKind::Node && caps[1].target == MaybeStr::from_bytes(b"/")
-            && caps[1].perms == CapPerms::READ && !caps[1].transfer,
-        "LXSRV.ELF holds {} capabilities, want a non-transferable READ on the entropy pool and the read-only root directory",
-        caps.len(),
-    );
-    // The component manager starts every `start = true` row, this one
-    // included (`manager_starts`: one `EXEC` grant per component, nothing
-    // wider); no other row holds a grant on the image.
-    for t in topo.tasks() {
-        let grants = topo.caps_of(t).iter()
-            .filter(|c| c.kind == CapKind::Node && c.target == MaybeStr::from_bytes(b"LXSRV.ELF"))
-            .collect::<Vec<_>>();
-        if t.name.as_bytes() == azos_topology::builder::TASK_COMPMGR_IMAGE {
-            assert!(grants.iter().all(|c| c.perms == CapPerms::EXEC && !c.transfer),
-                    "COMPMGR.ELF holds more than a launch grant on the Linux server");
-        } else {
-            assert!(grants.is_empty(), "{} may launch the Linux server", t.name.as_str());
-        }
-    }
 }

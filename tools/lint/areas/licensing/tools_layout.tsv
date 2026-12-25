@@ -5,3 +5,4 @@ lint	spdx_headers.py	placed	-
 lint	test_c_runtime_notice.py	placed	-
 lint	model_licenses.py	placed	-
 lint	image_crates.py	placed	-
+lint	third_party_lint.py	placed	-

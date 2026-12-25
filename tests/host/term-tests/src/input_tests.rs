@@ -9,7 +9,7 @@ use crate::mouse::{Sink, CLIP_MAX, MICKEYS_X, MICKEYS_Y};
 use crate::service::{Console, Service};
 use azos_input_wire::event::*;
 use azos_input_wire::screen::*;
-use azos_rings::region::{RingSleep, RingStep, SpscRing, RING_CONS_WAIT};
+use azos_rings::region::{RingSleep, RingStep, SharedMap, SpscRing, RING_CONS_WAIT};
 use core::sync::atomic::{AtomicU32, Ordering};
 use azos_term::{unpack_event, Kind, Terminal, WAIT_FOREVER};
 
@@ -21,8 +21,15 @@ const L: Layout = Layout { cols_max: COLS, rows_max: ROWS, sb_cap: SB };
 #[repr(align(64))]
 struct RingMem([u8; REGION_BYTES]);
 
+/// The caller keeps the box for as long as the ring.
+fn ring_in(mem: &mut RingMem) -> SpscRing<'static> {
+    // SAFETY: the caller's box, which only the ring and the test's atomics touch.
+    let map = unsafe { SharedMap::from_mapping(mem.0.as_mut_ptr() as usize, REGION_BYTES) }.unwrap();
+    SpscRing::new(map, RING_CAP).unwrap()
+}
+
 struct Rig {
-    ring: SpscRing,
+    ring: SpscRing<'static>,
     _ring_mem: Box<RingMem>,
     _scr_mem: Vec<u32>,
     p: Publisher,
@@ -34,7 +41,7 @@ struct Rig {
 impl Rig {
     fn new() -> (Rig, Viewer) {
         let mut ring_mem = Box::new(RingMem([0; REGION_BYTES]));
-        let ring = SpscRing { base: ring_mem.0.as_mut_ptr() as usize, cap: RING_CAP };
+        let ring = ring_in(&mut ring_mem);
         ring.init();
         let mut scr_mem = vec![0u32; L.bytes().div_ceil(4)];
         let base = scr_mem.as_mut_ptr() as *mut u8;
@@ -57,12 +64,12 @@ impl Rig {
 
     /// What `events::publish` does to the region's counter when the ring is full.
     fn drop_one(&self) {
-        let d = unsafe { &*((self.ring.base + DROPS_OFFSET) as *const AtomicU32) };
+        let d = unsafe { &*((self.ring.base() + DROPS_OFFSET) as *const AtomicU32) };
         d.store(d.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
     fn announced(&self) -> bool {
-        unsafe { &*((self.ring.base + RING_CONS_WAIT) as *const AtomicU32) }.load(Ordering::Relaxed) != 0
+        unsafe { &*((self.ring.base() + RING_CONS_WAIT) as *const AtomicU32) }.load(Ordering::Relaxed) != 0
     }
 
     fn goto(&mut self, col: u32, row: u32) {
@@ -109,8 +116,14 @@ impl Sink for Typed {
     }
 }
 
+/// The consumer's view of the rig's region at `base`, which the rig keeps for as long.
+pub(crate) fn event_ring(base: usize) -> crate::EventRing {
+    // SAFETY: the rig's aligned region of `REGION_BYTES`.
+    unsafe { SharedMap::from_mapping(base, REGION_BYTES) }.and_then(crate::EventRing::new).unwrap()
+}
+
 fn input(rig: &Rig, v: Viewer) -> Input<crate::EventRing> {
-    Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, Some(v))
+    Input::new(event_ring(rig.ring.base()), Some(v))
 }
 
 #[test]
@@ -730,7 +743,7 @@ fn the_mouse_mode_is_forgotten_when_the_job_ends() {
 #[test]
 fn without_a_screen_the_keys_still_work_and_the_mouse_is_ignored() {
     let (rig, _v) = Rig::new();
-    let mut inp = Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, None);
+    let mut inp = Input::new(event_ring(rig.ring.base()), None);
     let mut t = Typed::default();
     rig.key(KEY_LEFT, 1);
     rig.send(EV_REL, REL_X, 5);
@@ -754,7 +767,7 @@ mod served {
         clock: u64,
         refreshes: usize,
         /// Events published while the server sleeps. Each wait is cut short by one, as the kernel's nudge does.
-        producer: Option<(SpscRing, VecDeque<u64>)>,
+        producer: Option<(SpscRing<'static>, VecDeque<u64>)>,
         announced: Vec<bool>,
     }
 
@@ -763,7 +776,7 @@ mod served {
             self.timeouts.push(timeout_ns);
             assert!(self.timeouts.len() < 100, "the wait never ended");
             if let Some((ring, events)) = self.producer.as_mut() {
-                let flag = unsafe { &*((ring.base + RING_CONS_WAIT) as *const AtomicU32) };
+                let flag = unsafe { &*((ring.base() + RING_CONS_WAIT) as *const AtomicU32) };
                 self.announced.push(flag.load(Ordering::Relaxed) != 0);
                 if let Some(w) = events.pop_front() {
                     // The producer's push finds the announcement: it nudges.
@@ -798,7 +811,7 @@ mod served {
     fn raw_service(rig: &Rig, v: Option<Viewer>) -> Service<Fake> {
         let mut s = Service::new(Fake::default());
         s.set_mode(true);
-        s.inp = Some(Input::new(unsafe { crate::EventRing::from_mapping(rig.ring.base, REGION_BYTES).unwrap() }, v));
+        s.inp = Some(Input::new(event_ring(rig.ring.base()), v));
         s
     }
 
@@ -917,9 +930,9 @@ mod served {
 #[test]
 fn input_mapping_checks_bounds() {
     let (rig, _) = Rig::new();
-    let base = rig.ring.base;
-    // SAFETY: the rig holds the aligned mapping; only the full one may be opened.
-    assert!(unsafe { crate::EventRing::from_mapping(base, REGION_BYTES - 1) }.is_none());
-    assert!(unsafe { crate::EventRing::from_mapping(base + 1, REGION_BYTES) }.is_none());
-    assert!(unsafe { crate::EventRing::from_mapping(base, REGION_BYTES) }.is_some());
+    let base = rig.ring.base();
+    // SAFETY: the rig holds the mapping.
+    let map = unsafe { SharedMap::from_mapping(base, REGION_BYTES) }.unwrap();
+    assert!(crate::EventRing::new(map.part(0, REGION_BYTES - 1).unwrap()).is_none());
+    assert!(crate::EventRing::new(map).is_some());
 }

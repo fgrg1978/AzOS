@@ -90,7 +90,6 @@ crate	azos_imu	io
 crate	azos_ina219	io
 crate	azos_input_wire	io
 crate	azos_iommu	io
-crate	azos_lx_ids	io
 crate	azos_net	io
 crate	azos_nvme	io
 crate	azos_pci	io
@@ -324,7 +323,7 @@ root	kernel/src/prof.rs	profiler: binds arch,memory,io; linker symbols
 root	kernel/src/pstore.rs	driver glue: binds arch,irq-time,memory
 root	kernel/src/tasks/buzzer_host.rs	driver host task: binds irq-time,scheduler
 root	kernel/src/tasks/cam_capture.rs	driver host task: binds arch,caps-ipc,irq-time,memory,scheduler,syscall
-root	kernel/src/tasks/cam_pool.rs	camera frame pool task: binds arch,caps-ipc,diagnostics,io,memory,syscall
+root	kernel/src/tasks/cam_pool.rs	camera frame pool task: binds arch,diagnostics,io,memory,syscall
 root	kernel/src/tasks/capsweep.rs	capability sweep task: binds caps-ipc,scheduler
 root	kernel/src/tasks/contain.rs	containment worker task: binds arch,boot-security,caps-ipc,memory,scheduler
 root	kernel/src/tasks/create.rs	scheduler boot: binds arch,boot-security,io

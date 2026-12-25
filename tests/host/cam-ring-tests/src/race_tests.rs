@@ -16,8 +16,7 @@ static POOL: AtomicPtr<Ring> = AtomicPtr::new(core::ptr::null_mut());
 
 fn pool() -> &'static Ring {
     let p: &'static Ring = Box::leak(Box::new(Ring::new(Policy::OverwriteOldest)));
-    let bufs: Vec<usize> = (0..4).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
-    p.install(&bufs).unwrap();
+    p.install((0..4).map(|_| Box::leak(Box::new([0u8; SZ])))).unwrap();
     POOL.store(p as *const Ring as *mut Ring, Ordering::Release);
     p
 }
@@ -33,9 +32,9 @@ fn mine(pool: usize) -> bool {
 }
 
 fn put(p: &Ring, byte: u8) -> u64 {
-    let slot = p.claim().expect("a buffer");
-    slot[..SZ].fill(byte);
-    p.commit(SZ, byte as u64)
+    let mut slot = p.claim().expect("a buffer");
+    slot.bytes().fill(byte);
+    slot.commit(SZ, byte as u64)
 }
 
 static REUSED: AtomicBool = AtomicBool::new(false);
@@ -125,9 +124,9 @@ fn producer_leaves_newly_taken_buffer() {
         put(p, b);
     }
     race::set(&race::BEFORE_FILL, Some(producer_waits_for_the_reader));
-    if let Some(slot) = p.claim() {
-        slot[..SZ].fill(0xEE);
-        p.commit(SZ, 9);
+    if let Some(mut slot) = p.claim() {
+        slot.bytes().fill(0xEE);
+        slot.commit(SZ, 9);
     }
     race::set(&race::BEFORE_FILL, None);
     race::set(&race::BEFORE_REF, None);

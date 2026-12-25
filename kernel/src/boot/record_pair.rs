@@ -6,6 +6,7 @@ use azos_drv_api::block::Durability;
 use azos_topology::accounts::Accounts;
 use azos_topology::first_user;
 use azos_topology::paired::{self, Claim, Claimed, Current, Fault, Flush};
+use azos_topology::ssh_key;
 
 use crate::reserved_tail;
 
@@ -95,6 +96,11 @@ pub(super) fn blank_damaged(p: Paired) {
 /// Add the first user to the accounts as the medium holds them, and write its record (`azos_topology::first_user::make`).
 pub(crate) fn make_first_user(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; first_user::LEN]>) -> first_user::Made {
     first_user::make(&Paired::TopologyFloor, &Paired::Device, &RECORDS, add)
+}
+
+/// Write the first user's SSH key record. `None`: another writer holds the records.
+pub(crate) fn write_ssh_key(make: &mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush> {
+    ssh_key::write(&Paired::Device, &RECORDS, make)
 }
 
 fn durability(flushed: Flush) -> Durability {

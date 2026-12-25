@@ -7,8 +7,8 @@ use crate::seccomp::profile_named;
 
 const TABLE: &str = include_str!("../../../../tools/lint/test_images.tsv");
 
-/// **Canary.** Drop `THIRDPARTY_NATIVE_PROFILES` from `thirdparty_profiles`:
-/// `HELLOC.ELF` resolves to nothing, red.
+/// **Canary.** Drop `THIRDPARTY_PROFILES` from `profile_named`: `LXTHR.ELF`
+/// resolves to nothing, red.
 #[test]
 fn every_test_image_has_row() {
     let images: Vec<&str> = TABLE

@@ -39,8 +39,8 @@ pub const SMALL_SCRATCH_BYTES: usize = 4096;
 
 /// Every command this crate answers to.
 pub const NAMES: &[&[u8]] = &[
-    b"basename", b"chgrp", b"chmod", b"chown", b"cp", b"cut", b"date", b"df", b"dirname", b"du", b"find",
-    b"grep", b"head", b"kill", b"ln", b"mkdir", b"mkfifo", b"mv", b"printf", b"pwd", b"rm", b"rmdir", b"seq",
+    b"chgrp", b"chmod", b"chown", b"cp", b"cut", b"date", b"df", b"du", b"find",
+    b"grep", b"head", b"kill", b"ln", b"mkdir", b"mkfifo", b"mv", b"printf", b"rm", b"rmdir", b"seq",
     b"sort", b"stat", b"tail", b"tee", b"touch", b"tr", b"umask", b"uniq",
 ];
 
@@ -63,12 +63,10 @@ pub fn run<H: Host>(h: &mut H, name: &[u8], args: &[&[u8]], scratch: &mut [u8]) 
     use misc_tools as m;
     use text_tools as t;
     Some(match name {
-        b"basename" => m::basename(h, args, scratch),
         b"cp" => f::cp(h, args, scratch),
         b"cut" => t::cut(h, args, scratch),
         b"date" => m::date(h, args, scratch),
         b"df" => f::df(h, args, scratch),
-        b"dirname" => m::dirname(h, args, scratch),
         b"du" => f::du(h, args, scratch),
         b"find" => f::find(h, args, scratch),
         b"grep" => t::grep(h, args, scratch),
@@ -76,7 +74,6 @@ pub fn run<H: Host>(h: &mut H, name: &[u8], args: &[&[u8]], scratch: &mut [u8]) 
         b"mkdir" => f::mkdir(h, args, scratch),
         b"mv" => f::mv(h, args, scratch),
         b"printf" => m::printf(h, args, scratch),
-        b"pwd" => m::pwd(h, args, scratch),
         b"rm" => f::rm(h, args, scratch),
         b"rmdir" => f::rmdir(h, args, scratch),
         b"seq" => m::seq(h, args, scratch),

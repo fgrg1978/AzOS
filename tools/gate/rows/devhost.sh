@@ -714,6 +714,7 @@ host_job host_canary_row "ahci: cached disk without a flush canary" drivers-test
 # command that fails between the two looks at the port is not Ok (`PxCI` is
 # read before `PxTFD`); the interrupt handler leaves `PxIS` to the reset.
 host_job host_canary_row "ahci: pages of an unstopped HBA canary" drivers-tests ahci-free-unstopped-canary a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop
+host_job host_canary_row "ahci: port past the ABAR canary" drivers-tests ahci-port-past-bar-canary port_past_abar_ignored
 host_job host_canary_row "ahci: task file read order canary" drivers-tests ahci-tfd-first-canary a_command_that_fails_as_it_is_looked_at_is_not_ok
 host_job host_canary_row "ahci: interrupt during reset canary" drivers-tests ahci-irq-in-reset-canary the_interrupt_handler_does_not_read_the_port_while_it_is_reset
 # A controller whose DMA domain is not coherent: the command list, tables and
@@ -791,24 +792,6 @@ host_job host_canary_row "hwbus: unbind taken on the driver's word canary" hwbus
     a_record_whose_unbind_leaves_the_irq_bound_keeps_its_device_and_the_rebind_fails
 host_job host_canary_row "hwbus: unbind leaves the line bound canary" hwbus-tests leak-canary \
     unbind_and_rebind_each_bound_driver_once_and_the_device_is_driven_after
-# `module-set-canary`: the set of modules a Linux class may load is every bound
-# Linux module of the bus, so the per-class row sees another class's leaf.
-host_job host_canary_row "hwbus: module set per class canary" hwbus-tests module-set-canary \
-    a_class_wants_the_leaves_of_its_admitted_devices_once_each
-# No Linux driver is given a device that may master the bus (Documentation/lx-limits.md):
-# `linux-dma-master-canary` binds the PCI, virtio and unclassified device-tree
-# masters to their Linux leaves, and the row that pins the refusal must fail.
-host_job host_canary_row "hwbus: Linux bus-master canary" hwbus-tests linux-dma-master-canary \
-    a_linux_driver_is_never_given_a_bus_master
-# One Linux server per device (Kconfig LX_SERVER_PER_DEVICE): the second device of
-# a class is refused at bind and recorded; the canary binds it to nothing.
-host_job host_canary_row "hwbus: one device per Linux class canary" hwbus-tests linux-class-served-canary \
-    with_one_server_per_device_a_second_device_of_a_class_is_refused_and_recorded
-# A Linux class whose module list the kernel refused whole has its devices taken
-# back and each refusal recorded (DeviceAdmission why 5); the canary leaves them
-# shown bound with nothing said.
-host_job host_canary_row "hwbus: refused module list canary" hwbus-tests module-list-refusal-canary \
-    a_class_whose_module_list_is_refused_has_its_devices_taken_back_and_recorded
 } # gate rows
 
 # gate-slot: noext_host_row 360
@@ -899,7 +882,7 @@ host_job host_canary_row "ring-3: BAR over a device canary" hwbus-tests window-o
 host_job host_canary_row "ring-3: BAR over RAM canary" hwbus-tests window-bus-canary \
     every_bus_refuses_ram
 host_job host_canary_row "ring-3: window unchecked canary" hwbus-tests window-unchecked-canary \
-    full_table_refuses_every_window
+    unread_machine_refuses_every_window
 host_job host_canary_row "ring-3: MSI-X table window canary" hwbus-tests window-messages-canary \
     windows_end_before_the_messages
 host_job host_canary_row "ring-3: PCI host window canary" hwbus-tests window-messages-canary \
@@ -1893,357 +1876,6 @@ gate_rows_lat_riscv64_virtio_blk_lock_across_wait_canary() {
     par_row -s lat_wake_row "lat: aarch64 virtio-blk lock-across-wait canary" arm "qemu,blk-lock-wait-canary" BLKCANARY
 } # gate rows
 
-# gate-slot: lx_module_row 10
-gate_rows_lx_module_row() {
-# ── The module loader end to end (both ISAs) ────
-#
-# `lx-server` kernels (Kconfig FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON) start the
-# empty Linux driver server LXSRV.ELF from its topology row; only
-# `build/disk-lx.img` / `build/disk-aarch64-lx.img` carry it and the test
-# module LXTEST.KO (our own C, compiled to an ET_REL `.ko` by `make
-# lx-modules`; no Linux object exists in any image before stage L1). The
-# server reads the module, has the kernel verify its SHA-256 against the
-# table built into the kernel (`DOMAIN_MODULE_VERIFY`), relocates it into its
-# own memory, has the kernel flip the text read-write -> read-execute
-# (`DOMAIN_MODULE_MAP_X`, token-gated, the result read back by the kernel) and
-# calls its init, whose value it recomputes. It also probes a forged token, an
-# oversized range and a reused token, each of which must be refused.
-#
-#   load    PASS = the server's `init=... PASS` line (value equal, all three
-#           probes refused) and the kernel's `mapped RX ... W^X read back`;
-#   tamper  one byte inside LXTEST.KO's .text flipped on the volume copy:
-#           PASS = the kernel's `verify REFUSED ... RECORDED` line, the
-#           server's refusal line, and NO executable mapping or init;
-#   reloc-tamper  Kconfig LX_MODULE_POSTRELOC_DIGEST: the kernel flips one bit of
-#           the module text after the flip to read-execute (kernel feature
-#           runtime canary `lx-postreloc-tamper`, what a server writing after relocation
-#           leaves): PASS = `map_x REFUSED ... RECORDED` for LXTEST.KO, the
-#           kernel's `map_x TERMINATED the server` line (the server task ends,
-#           the supervisor decides), and no executable mapping or init;
-#   off     the default `qemu` kernel on the same volume: PASS = the boot
-#           reaches the topology launcher and no `[LXSRV]`/`[LX] module`
-#           line ever appears (no row, 630/631 unassigned).
-#
-# The Kbuild modules (`lx: Kbuild modules` row) on the
-# same volume. SKIP, with the reason, when they were not built.
-#   linux        PASS = LXBASE.KO (license=GPL) and XZ_DEC.KO (license=Dual
-#                BSD/GPL) admitted with the pin's vermagic, kernel-verified and
-#                mapped RX, and xz_dec.ko's decompression of XZTEST.XZ equal
-#                to the server's own regeneration of the plaintext, a
-#                corrupted copy refused, every kmalloc freed;
-#   linux-tamper one bit of XZ_DEC.KO's .text flipped on the volume: PASS =
-#                the kernel refuses and records XZ_DEC.KO, and xz_dec never
-#                runs (the digest table covers the Linux modules too);
-#   linux-other  canary: XZTEST.XZ replaced by XZOTHER.XZ (a valid stream of
-#                another plaintext) and judged as `linux`: it must go red.
-#
-# The cooperative loop (crates/drivers/lx/emul on the server's guard-paged
-# stacks and the vDSO clock, userspace/services/lxsrv/src/tasks.rs), which the
-# server runs before the module path:
-#   tasks        PASS = the `[LXSRV] tasks:` line has the order abcdefg (a
-#                contended mutex handed over, a delayed work item waking a wait
-#                queue, a completion, kthread_stop returning the thread's 7),
-#                msleep(20) at least 20000 us on the vDSO clock (read off the
-#                line here, not only the server's verdict), no error, PASS;
-#   tasks-canary the same judgement on an LXSRV.ELF built with
-#                `tasks-clock-canary` (a clock that jumps a second per pass,
-#                no sleep): it must go red on the msleep time.
-#
-# Canaries, each its own row with expect FAIL: `lx-verify-canary` (the kernel
-# skips the digest compare: the tamper row must go red), `lx-wx-canary` (the
-# text is mapped writable AND executable: the kernel's readback must refuse,
-# so the load row goes red) and `lx-server` under `off` (the server starts).
-# A canary that "passes" means the property it guards is not what the row
-# measures. Boots copies of the kernel and the disk (one image per QEMU).
-lx_module_row() { # <label> <isa: rv|arm> <features> <mode: load|tamper|reloc-tamper|off|linux|linux-tamper|linux-other|tasks|tasks-canary|unlisted|per-device|whole-class> <expect: PASS|FAIL> [runtime canaries, comma-separated]
-    local label="$1" isa="$2" feats="$3" mode="$4" expect="$5" rtc="${6:-}"
-    local append=""; [ -n "$rtc" ] && append="canary=$rtc"
-    local kdir="$AZOS_OUT/build/lx/kbuild/riscv64"; [ "$isa" = arm ] && kdir="$AZOS_OUT/build/lx/kbuild/aarch64"
-    case "$mode" in linux*|hwcap*|zknh|unlisted|whole-class)
-        if [ ! -f "$kdir/xz_dec.ko" ]; then
-            skip_row "$label"
-            printf "  %-26s%s\n" "${label}..." "SKIP (no Kbuild modules: see the 'lx: Kbuild modules' row)"; return 0
-        fi ;;
-    esac
-    printf "  %-26s" "${label}..."
-    mkdir -p "$CI_LOG_DIR"
-    local tag; tag="lx-$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
-    local log="$CI_LOG_DIR/$tag.log" disk="$CI_LOG_DIR/$tag.img" kimg="$CI_LOG_DIR/$tag.kernel" diskname
-    local tko=LXTEST.KO; [ "$mode" = linux-tamper ] && tko=XZ_DEC.KO
-    rm -f "$log" "$disk" "$kimg"
-    if ! logged make lx-modules; then bad; echo "      make lx-modules failed"; return; fi
-    if [ "$isa" = rv ]; then
-        if ! kbuild "$feats"; then bad; echo "      riscv64 kernel (--features $feats) did not build"; return; fi
-        cp "$KERNEL" "$kimg"; diskname=$AZOS_OUT/build/disk-lx.img
-    else
-        if ! a64_kbuild "$feats"; then bad; echo "      aarch64 kernel (--features $feats) did not build"; return; fi
-        cp "$A64_IMG" "$kimg"; diskname=$AZOS_OUT/build/disk-aarch64-lx.img
-    fi
-    local lxf=""; [ "$mode" = tasks-canary ] && lxf=tasks-clock-canary
-    row_disk "$diskname" "$disk" LXSRV_FEATURES="$lxf" || { bad; echo "      make $diskname failed"; return; }
-    if [ "$mode" = linux-other ]; then
-        if ! mcopy -o -i "$disk" "$AZOS_OUT/build/lx/kbuild/XZOTHER.XZ" ::XZTEST.XZ 2>/dev/null; then
-            bad; echo "      could not put XZOTHER.XZ on the volume"; return
-        fi
-    fi
-    if [ "$mode" = tamper ] || [ "$mode" = linux-tamper ]; then
-        local ko="$CI_LOG_DIR/$tag.ko"
-        rm -f "$ko"
-        if ! mcopy -i "$disk" "::$tko" "$ko" 2>/dev/null \
-           || ! python3 - "$ko" <<'PY'
-import sys
-p = sys.argv[1]
-b = bytearray(open(p, "rb").read())
-shoff = int.from_bytes(b[40:48], "little"); shnum = int.from_bytes(b[60:62], "little")
-shstr = int.from_bytes(b[62:64], "little")
-def sh(i, o, n): return int.from_bytes(b[shoff + i * 64 + o:shoff + i * 64 + o + n], "little")
-names = sh(shstr, 24, 8)
-for i in range(shnum):
-    n = b[names + sh(i, 0, 4):].split(b"\0", 1)[0]
-    if n == b".text" and sh(i, 32, 8) > 8:
-        b[sh(i, 24, 8) + 4] ^= 0x01   # one bit of one instruction
-        open(p, "wb").write(b)
-        sys.exit(0)
-sys.exit(1)
-PY
-        then bad; echo "      could not flip a byte of $tko's .text"; return; fi
-        mcopy -o -i "$disk" "$ko" "::$tko"
-        rm -f "$ko"
-    fi
-    par_ready   # the wait below happens in the job, not in the gate
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
-    if [ "$isa" = rv ]; then
-        par_ready
-        # `zknh`: the same board with the SHA-2 scalar extension declared.
-        local rvcpu=""; [ "$mode" = zknh ] && rvcpu="-cpu rv64,zknh=true"
-        "$QEMU_RV" -machine virt $rvcpu -nographic -bios default -kernel "$kimg" -smp 4 \
-            -global virtio-mmio.force-legacy=false ${append:+-append "$append"} \
-            -drive file="$disk",if=none,format=raw,id=hd0 \
-            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
-    else
-        par_ready
-        "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
-            -kernel "$kimg" ${append:+-append "$append"} -global virtio-mmio.force-legacy=false \
-            -drive file="$disk",if=none,format=raw,id=hd0 \
-            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
-    fi
-    local pid=$! i=0 seen=0
-    # Clock deadline, not a yield count: 120 s of wall time at most.
-    local deadline=$(( $(date +%s) + 120 ))
-    while [ "$(date +%s)" -lt "$deadline" ]; do
-        grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
-        kill -0 "$pid" 2>/dev/null || break
-        case "$mode" in
-            load|tamper|reloc-tamper|linux*|hwcap*|zknh|unlisted|per-device|whole-class) grep -aqE "\[LXSRV\] (idle|.*FAIL)|\[LX\] module map_x TERMINATED" "$log" 2>/dev/null && break ;;
-            tasks*) grep -aqE "\[LXSRV\] (tasks: |idle|.*FAIL)" "$log" 2>/dev/null && break ;;
-            off) if grep -aqF "[compmgr] AzOS component manager" "$log" 2>/dev/null; then
-                     # The launcher walks every row in one pass; give a started
-                     # server 5 s to print before judging it absent.
-                     [ "$seen" -eq 0 ] && seen=$(( $(date +%s) + 5 ))
-                     [ "$(date +%s)" -ge "$seen" ] && break
-                 fi ;;
-        esac
-        sleep 1
-    done
-    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-    rm -f "$kimg" "$disk"
-    local v=FAIL why=""
-    if grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log"; then
-        why="the kernel crashed"
-    else
-        case "$mode" in
-        # The server's start is the placement record of its class's binding.
-        load)
-            if grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" \
-               && grep -aqE "\[LX\] module text mapped RX: .* W\^X read back" "$log" \
-               && grep -aqE "\[HWBUS\] lx-test dt:azos,lx-test placed: linux/lxskel serves it from row [0-9]+ \(decision [1-9][0-9]*\)" "$log" \
-               && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
-            else why="no init PASS with a W^X read-back and the class's placement record (or a FAIL/VIOLATED line)"; fi ;;
-        # The kernel lists the modules the bus's admitted devices justify, and a
-        # module outside the list is refused (Kconfig LX_MODULE_MAP_PER_ID). The
-        # skeleton's second test node is absent (canary `lx-skel-xz-absent`) or the
-        # server serves one device (`LX_SERVER_PER_DEVICE`), so the list is
-        # LXTEST.KO alone: the base and XZ_DEC.KO are neither handed over nor
-        # loaded, and the server's own probe for XZ_DEC.KO, which a compromised
-        # server could make, is refused and recorded. A kernel that admits what
-        # the map lists (canary `lx-unjustified`) answers the probe with a token.
-        unlisted)
-            if grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" \
-               && ! grep -aqE "\[LX\] module (LXBASE|XZ_DEC)\.KO license=" "$log" \
-               && grep -aqE "\[LXSRV\] probe unlisted module XZ_DEC\.KO: rc -1" "$log" \
-               && grep -aqE "\[LX\] module verify REFUSED: tid [0-9]+ XZ_DEC\.KO no admitted device .* RECORDED" "$log" \
-               && ! grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then v=PASS
-            else why="the list was not LXTEST.KO alone, or the probe for an unlisted module was not refused and recorded"; fi ;;
-        # One server per device (LX_SERVER_PER_DEVICE): the class's second test
-        # node is refused at bind, said and recorded, instead of shown bound to
-        # a server that never drives it; the first is served, and the server
-        # reaches idle in its first run. Needs no Kbuild module.
-        per-device)
-            if ! grep -aqE "\[HWBUS\] lx-xz dt:azos,lx-xz detected, not admitted \(linux lxskel\): another device of its class has the class's one server" "$log"; then
-                why="the second device of the class was not refused at bind"
-            elif grep -aqE "\[HWBUS\] lx-xz .* bound linux/" "$log"; then
-                why="the second device of the class was shown bound"
-            elif ! grep -aqE "\[LXSRV\] module lxtest init=.* refused: PASS" "$log" || grep -aqE "\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then
-                why="the first device's leaf was not loaded and run (or a FAIL/VIOLATED line)"
-            elif grep -aqE "\[compmgr\] (restart|give-up) LXSRV\.ELF" "$log" || ! grep -aqF "[LXSRV] idle" "$log"; then
-                why="the server did not reach idle in its first run (it ended and was restarted)"
-            else v=PASS; fi ;;
-        # Without the option the kernel lists the whole class, whichever nodes are
-        # there: the base and the decompression test load and pass.
-        whole-class)
-            if grep -aqE "\[LX\] module XZ_DEC\.KO license=.*kernel-verified, mapped RX" "$log" \
-               && grep -aqE "\[LX\] xz_dec\.ko decompressed XZTEST\.XZ: .*: PASS" "$log" \
-               && ! grep -aqE "\[LXSRV\] probe unlisted|\[LX\] module verify REFUSED|\[LXSRV\] .*FAIL" "$log"; then v=PASS
-            else why="the whole class list was not loaded with the option off"; fi ;;
-        reloc-tamper)
-            if grep -aqE "\[LX\] module text frozen read-only, not executable: tid [0-9]+ LXTEST\.KO" "$log" \
-               && grep -aqE "\[LX\] module map_x REFUSED: tid [0-9]+ LXTEST\.KO: .*relocated text.* RECORDED" "$log" \
-               && grep -aqE "\[LX\] module map_x TERMINATED the server: tid [0-9]+ LXTEST\.KO" "$log" \
-               && ! grep -aqE "\[LX\] module text mapped RX|\[LXSRV\] module lxtest init=" "$log"; then v=PASS
-            else why="the text was not frozen before its digest, or the flipped text was mapped or run, or its refusal was not recorded, or the server was not ended"; fi ;;
-        tamper)
-            # Since L1 the server goes on to the Kbuild modules (when the
-            # volume has them), each mapped once: every `text mapped RX` must
-            # be one of theirs, none LXTEST.KO's.
-            # A refused LXTEST.KO still takes its slot of the module window, so
-            # the Kbuild set (two modules, when built) must still map at the
-            # addresses the build hashed them at.
-            local maps lxm want=0
-            [ -f "$kdir/xz_dec.ko" ] && want=2
-            maps="$(grep -acF "[LX] module text mapped RX" "$log")"
-            lxm="$(grep -acE "\[LX\] module (LXBASE|XZ_DEC)\.KO license=" "$log")"
-            if grep -aqE "\[LX\] module verify REFUSED: tid [0-9]+ LXTEST\.KO .*RECORDED" "$log" \
-               && grep -aqF "[LXSRV] module LXTEST.KO verify REFUSED by the kernel" "$log" \
-               && [ "${maps:-x}" = "${lxm:-y}" ] && [ "$maps" = "$want" ] \
-               && ! grep -aqE "\[LXSRV\] module lxtest init=" "$log"; then v=PASS
-            else why="the tampered module was not refused and recorded (or it was mapped/run)"; fi ;;
-        off)
-            if grep -aqF "[compmgr] AzOS component manager" "$log" \
-               && ! grep -aqE "\[LXSRV\]|\[LX\] module" "$log"; then v=PASS
-            else why="the boot did not reach the launcher, or a Linux server ran"; fi ;;
-        linux|linux-other)
-            local arch=riscv; [ "$isa" = arm ] && arch=aarch64
-            local vm; vm="$(git -C "$REPO_ROOT" config -f .gitmodules --get-regexp '^submodule\..*/linux\.tag$' | awk '{ sub(/^v/, "", $2); print $2 }') SMP preempt $arch"
-            # The first unmet condition is the reason, so a canary row shows
-            # WHICH property caught it. (`[LX] module map_x REFUSED` is the
-            # L0b oversized-range probe on LXTEST.KO: expected, not a fault.)
-            # lxbase: lxh_alloc, lxh_free, lxh_hwcap, memset.
-            local bimp=4
-            if ! grep -aqF "[LX] module LXBASE.KO license=GPL vermagic='$vm' imports $bimp exports 9: kernel-verified, mapped RX" "$log"; then
-                why="LXBASE.KO not admitted (GPL, vermagic '$vm'), verified and mapped"
-            elif ! grep -aqF "[LX] module XZ_DEC.KO license=Dual BSD/GPL vermagic='$vm' imports 11 exports 4: kernel-verified, mapped RX" "$log"; then
-                why="XZ_DEC.KO not admitted (Dual BSD/GPL, vermagic '$vm'), verified and mapped"
-            elif ! grep -aqE "\[LX\] xz_dec\.ko decompressed XZTEST\.XZ: [0-9]+ -> 49152 bytes, ret 1, equal to the pattern; corrupted copy ret [2-8]; kmalloc/kfree ([1-9][0-9]*)/\1: PASS" "$log"; then
-                why="xz_dec.ko's output is not the pattern, a corrupted copy decoded, or an allocation leaked"
-            elif grep -aqE "\[LX\] (module (LXBASE|XZ_DEC)\.KO|XZ_DEC\.KO) .*(FAIL|REFUSED)|\[LX\] module verify REFUSED|\[LXSRV\] .*FAIL|W\^X VIOLATED" "$log"; then
-                why="a FAIL/REFUSED line for a Linux module"
-            else v=PASS; fi ;;
-        hwcap|hwcap-canary|zknh)
-            # The vDSO hwcap word this QEMU model must produce (
-            # each ISA numbers its bits from 0): aarch64 `-cpu max`: crc32
-            # aes pmull sha2 atomics (bits 0-4); riscv64 default `rv64`: zbb
-            # zbc (bits 0-1); `-cpu rv64,zknh=true`: + zknh (bit 3).
-            local want="0x1f" sha="armv8-ce" crc="arm64 CRC32 instructions" hz
-            if [ "$isa" = rv ]; then
-                want="0x3"; sha="zbb"; crc="riscv64 Zbc carry-less multiply"
-                [ "$mode" = zknh ] && { want="0xb"; sha="zknh"; }
-                hz=10000000
-            else
-                hz="$(grep -aoE "\[TIMER\] CNTFRQ_EL0: [0-9]+ Hz" "$log" | sed -n '1s/.*: \([0-9][0-9]*\) Hz/\1/p')"
-            fi
-            # The canary kernel publishes the word minus CRC32 (0x1e) / Zbc
-            # (0x1), so the row reaches the check that matters: which CRC path
-            # lxbase took.
-            [ "$mode" = hwcap-canary ] && { [ "$isa" = rv ] && want="0x1" || want="0x1e"; }
-            # The bits above are judged, the rest of the word is what the
-            # model and the build add (the PMU counters ring 3 may read,
-            # PMU_USER; aarch64 PAUTH): lxsrv must read the whole word.
-            local mask=0x1f got hex; [ "$isa" = rv ] && mask=0xf
-            got="$(grep -aoE '\[VDSO\] hwcap=0x[0-9a-f]+' "$log" | sed -n '1s/.*=//p')"
-            hex="$(printf '0x%016x' "${got:-0}")"
-            if [ -z "$got" ] || [ "$(( got & mask ))" -ne "$(( want ))" ]; then
-                why="the kernel's hwcap word does not carry $want under $mask ($(grep -aoE '\[VDSO\] hwcap=[^ ]*' "$log" | sed -n 1p))"
-            elif ! grep -aqF "[LX] vdso hwcap $hex; lxbase crc32_le: $crc" "$log"; then
-                why="lxsrv did not read $hex from the vDSO, or lxbase did not pick '$crc' ($(grep -aoE 'lxbase crc32_le: .*' "$log" | sed -n 1p | tr -d '\r'))"
-            elif ! grep -aqF "[CRYPTO] sha256 blocks: $sha" "$log"; then
-                why="the kernel SHA-256 is not on '$sha'"
-            elif [ -z "$hz" ] || ! tr -d '\r' < "$log" | qgrep -aqE "; counter hz $hz\$"; then
-                why="lxsrv's counter frequency is not the kernel's ($hz Hz)"
-            elif ! grep -aqE "\[LX\] xz_dec\.ko decompressed XZTEST\.XZ: .* equal to the pattern; .*: PASS" "$log"; then
-                why="xz_dec.ko did not decompress XZTEST.XZ correctly on this path"
-            else v=PASS; fi ;;
-        tasks|tasks-canary)
-            local tl us
-            tl="$(grep -aE '\[LXSRV\] tasks: ' "$log" | sed -n 1p | tr -d '\r')"
-            us="$(printf '%s' "$tl" | sed -n 's/.*msleep(20) \([0-9][0-9]*\) us.*/\1/p')"
-            if [ -z "$tl" ]; then
-                why="no [LXSRV] tasks: line (the loop hung or the server died)"
-            elif [ -z "$us" ] || [ "$us" -lt 20000 ]; then
-                why="msleep(20) took ${us:-?} us on the vDSO clock, under 20 ms"
-            elif ! printf '%s' "$tl" | grep -qE 'order abcdefg, .* kthread_stop 7, .* errors 0, stacks [0-9]+x[0-9]+ KiB guarded: PASS$'; then
-                why="the scene's verdict is not PASS: ${tl#*tasks: }"
-            else v=PASS; fi ;;
-        linux-tamper)
-            if grep -aqE "\[LX\] module verify REFUSED: tid [0-9]+ XZ_DEC\.KO .*RECORDED" "$log" \
-               && grep -aqF "[LX] module XZ_DEC.KO verify REFUSED by the kernel" "$log" \
-               && grep -aqF "[LX] module LXBASE.KO license=GPL" "$log" \
-               && ! grep -aqE "\[LX\] (module XZ_DEC\.KO license|xz_dec\.ko decompressed)" "$log"; then v=PASS
-            else why="the tampered XZ_DEC.KO was not refused and recorded (or it was mapped/run)"; fi ;;
-        esac
-    fi
-    if [ "$v" = "$expect" ]; then
-        ok
-        # A canary row says what it caught, so "red for the right reason" is
-        # read off the gate output, not assumed.
-        if [ "$expect" = FAIL ]; then
-            echo "      canary caught: ${why}"
-            grep -aE "W\^X VIOLATED|text mapped RX|init=|verify REFUSED|map_x REFUSED|\[LXSRV\] (up|.*FAIL)|xz_dec\.ko decompressed" "$log" \
-                | grep -avE "asked for [0-9]+ pages" | tr -d '\r' | sed -n '1,3p' | sed 's/^/        /'
-        fi
-        rm -f "$log"
-    else
-        bad; echo "      expected $expect, got $v${why:+ ($why)}"; echo "      log kept: $log"
-        grep -aE "\[LXSRV\]|\[LX\]" "$log" | tr -d '\r' | sed -n '1,8p' | sed 's/^/        /'
-    fi
-}
-} # gate rows
-
-# gate-slot: lx_module_row 60
-gate_rows_lx_post_relocation_tamper_refused() {
-par_row lx_module_row "lx: post-relocation tamper refused"     rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "lx: post-relocation canary (no digest)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "lx: post-relocation commit-first canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "lx: post-relocation option off loads"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "lx: post-relocation option-off canary"  rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
-# Device-justified loading (Kconfig LX_MODULE_MAP_PER_ID, on by default with
-# FOREIGN_DRIVERS_LX): with the second test node absent only the test leaf is listed,
-# loaded and admitted; the option off lists the whole class; one server per
-# device (LX_SERVER_PER_DEVICE) lists the first device's leaf. The canary admits
-# what the map lists, so the probe gets a token. Rows that need the Kbuild
-# modules skip without them.
-par_row lx_module_row "lx: unlisted module refused (rv)"          rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "lx: unlisted module canary (rv)"           rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "lx: option off lists the whole class (rv)" rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-par_row lx_module_row "lx: option-off canary (rv)"                rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server,lx-map-per-id" whole-class FAIL lx-skel-xz-absent
-par_row lx_module_row "lx: one server per device (rv)"            rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "lx: per-id off loads (rv)"                 rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: unlisted module refused"       arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted PASS lx-skel-xz-absent
-par_row lx_module_row "aarch64 lx: unlisted module canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" unlisted FAIL lx-skel-xz-absent,lx-unjustified
-par_row lx_module_row "aarch64 lx: one server per device"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_SERVER_PER_DEVICE=y,lx-server" per-device PASS
-par_row lx_module_row "aarch64 lx: option off lists the whole class" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_MAP_PER_ID=n,lx-server" whole-class PASS lx-skel-xz-absent
-} # gate rows
-
-# gate-slot: lx_module_row 100
-gate_rows_aarch64_lx_post_relocation_tamper_refused() {
-par_row lx_module_row "aarch64 lx: post-relocation tamper refused"     arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper PASS lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: post-relocation canary (no digest)" arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-skip
-par_row lx_module_row "aarch64 lx: post-relocation commit-first canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server" reloc-tamper FAIL lx-postreloc-tamper,lx-postreloc-commit-first
-par_row lx_module_row "aarch64 lx: post-relocation option off loads"   arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server" load PASS
-par_row lx_module_row "aarch64 lx: post-relocation option-off canary"  arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,CONFIG_LX_MODULE_POSTRELOC_DIGEST=n,lx-server,lx-postreloc" load FAIL lx-postreloc-tamper
-par_row lx_module_row "aarch64 lx: cooperative tasks"         arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks        PASS
-par_row lx_module_row "aarch64 lx: tasks clock canary"        arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-server"        tasks-canary FAIL
-} # gate rows
-
 # gate-slot: iommu_net_row_riscv64 34
 gate_rows_pci_bus_master_off_before_the_drivers() {
     par "pci: bus master off before the drivers" iommu_boot_row_riscv64 "pci: bus master off before the drivers" PASS master
@@ -2282,6 +1914,7 @@ gate_rows_x86_master_row() {
         done
         par_ready
         local X86_MACHINE=q35
+        [ -z "$unit" ] || local -x X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM"
         x86_qemu "$kimg" "$log" 90 'DHCPSMOKE\]|KERNEL PANIC|\[X86-TRAP\]' -smp 1 -nic none ${unit:+-device "$unit"} \
             -netdev user,id=net0 -device virtio-net-pci,netdev=net0,disable-legacy=on,iommu_platform=on -device lsi53c895a \
             ${armed:+-append canary=$armed} \
@@ -2340,15 +1973,21 @@ gate_rows_drvaz_a64_row() {
 #   strict   the same kernel, its floor store failing (`canary=az-floor-unkept`): the unkept floor is said, the host ends
 #            on the refusal and no reading passes.
 #   lenient  AZ_MODULE_FLOOR_STRICT=n, the same failure: said, and the module reads on. The strict row's control.
-drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient>
-    local label="$1" kind="$2" strict=y append=""
+#   retext   the module's text changed after relocation (`canary=module-text-tamper`): frozen, refused, the host ended.
+#   wx       a kernel that leaves the text writable (`module-wx-canary`): the read-back refuses it.
+drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient|retext|wx>
+    local label="$1" kind="$2" strict=y append="" feats="qemu,ring3-drv-smoke,az-modules"
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
     # The compilers' cache of each kind outlives the row; what the row boots is made in its own directory.
     local cache="$AZOS_OUT/drvaz-a64-$kind/target"
     local sub="$ROW_DIR/out" log="$ROW_DIR/${tag}.log" img="$ROW_DIR/volume.img" kimg="$ROW_DIR/kernel.img"
     [ "$kind" = lenient ] && strict=n
-    [ "$kind" = load ] || append="canary=az-floor-unkept"
+    case "$kind" in
+        strict|lenient) append="canary=az-floor-unkept" ;;
+        retext) append="canary=module-text-tamper" ;;
+        wx) feats="$feats,module-wx-canary" ;;
+    esac
     mkdir -p "$sub/build" "$CI_LOG_DIR"; rm -f "$log" "$img" "$kimg"
     mkdir -p "$cache" && ln -s "$cache" "$sub/target"
     local cfg="$sub/build/drvaz-a64.config"
@@ -2365,19 +2004,19 @@ drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient>
           && AZOS_OUT="$sub" CARGO_TARGET_DIR="$sub/target" AARCH64_CONFIG="$cfg" \
                A64_KERNEL_OUT="$sub/target/aarch64-unknown-none-softfloat/release/kernel" \
                A64_IMG_OUT="$kimg" \
-               a64_kbuild_out "qemu,ring3-drv-smoke,az-modules"); then
+               a64_kbuild_out "$feats"); then
         bad; echo "      the aarch64 module placement did not build (config, volume, image table or kernel)"; return
     fi
     mv "$sub/build/disk-aarch64-drv.img" "$img" || { bad; echo "      no volume in $sub"; return; }
     mdir -i "$img" ::INA219.AZ >/dev/null 2>&1 || { bad; echo "      the volume carries no INA219.AZ"; rm -f "$img" "$kimg"; return; }
     par_ready
-    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" ${append:+-append "$append"} \
         -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
     local pid=$! i=0
     while [ "$i" -lt 480 ]; do
-        grep -aqE 'DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED' "$log" 2>/dev/null && break
+        grep -aqE 'DRV1\] ina219 (PASS|FAIL)|\[inadrv\] FAILED|TERMINATED the server' "$log" 2>/dev/null && break
         grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 0.5
@@ -2404,6 +2043,15 @@ drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient>
             grep -aqE "\[DRV1\] ina219 PASS 7400 mV 1500 mA" "$log" || why="the module did not read on with its floor unkept"
             grep -aqF "[inadrv] FAILED" "$log" && why="the host ended on a lenient image"
             ;;
+        retext)
+            grep -aqF "module text frozen read-only, not executable" "$log" || why="the text was not frozen before its digest was taken"
+            grep -aqF "module map_x TERMINATED the server" "$log" || why="MAP_X did not end the host over text that is not the bound one"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with text that is not the bound one"
+            ;;
+        wx)
+            grep -aqF "module map_x W^X VIOLATED" "$log" || why="the read-back did not refuse writable text"
+            grep -aqF "[DRV1] ina219 PASS" "$log" && why="a reading passed with writable text"
+            ;;
     esac
     rm -rf "${sub:?}"
     if [ -z "$why" ]; then ok; rm -f "$log"
@@ -2416,4 +2064,6 @@ drvaz_a64_row() { # drvaz_a64_row <label> <kind: load|strict|lenient>
 par "aarch64: INA219 as a .az module" drvaz_a64_row "aarch64: INA219 as a .az module" load
 par "aarch64: .az strict floor stops the module" drvaz_a64_row "aarch64: .az strict floor stops the module" strict
 par "aarch64: .az lenient floor runs on" drvaz_a64_row "aarch64: .az lenient floor runs on" lenient
+par "aarch64: .az text changed refused" drvaz_a64_row "aarch64: .az text changed refused" retext
+par "aarch64: .az writable text refused" drvaz_a64_row "aarch64: .az writable text refused" wx
 } # gate rows

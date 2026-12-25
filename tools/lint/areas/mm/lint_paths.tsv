@@ -3,9 +3,10 @@
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 pt writes lint	@src @archcfg tools/lint/pt_writes.tsv
 uaccess wait lint	crates/core/mm/src/uaccess.rs crates/core/mm/src/vmm_walk.rs @src tools/lint/uaccess_wait_lint.py
-leaf reads lint	@src @archcfg tools/lint/leaf_reads_lint.py tools/lint/areas/*/leaf_reads.tsv
+leaf reads lint	@src @archcfg tools/lint/leaf_reads_lint.py tools/lint/areas/*/leaf_reads.tsv tools/lint/areas/*/frame_holds.tsv tools/lint/areas/*/user_reads.tsv
 shootdown lint	crates/core/mm/src/shoot.rs @src tools/lint/shootdown_lint.py
 unsafe budget	*.rs *Cargo.toml @areas @maint
 unsafe rule	*.rs *Cargo.toml tools/lint/unsafe_budget.py tools/lint/area_tables.py @areas @maint
+unsafe address	*.rs *Cargo.toml tools/lint/unsafe_budget.py tools/lint/area_tables.py @areas @maint
 unsafe location	*.rs tools/lint/unsafe_budget.py tools/lint/maintainers_lint.py MAINTAINERS.d/** MAINTAINERS.tsv third_party/known_cves.tsv third_party/models/MODELS.tsv @areas
 memobj addr lint	crates/core/mm/src/memobj.rs crates/core/mm/src/memobj/*.rs tools/lint/memobj_addr_lint.py tools/lint/areas/mm/memobj_addr.tsv

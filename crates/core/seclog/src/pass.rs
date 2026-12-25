@@ -22,6 +22,8 @@ pub trait Hw {
 
 pub trait Host {
     fn now(&self) -> u64;
+    /// [`now`](Host::now) without the time the machine was suspended.
+    fn awake_now(&self) -> u64;
     /// Copies, and what the cap held back, both by class, plus the subjects held most often as `(subject, count)`.
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]);
     /// Publish one record of `kind` on the security ring. Returns its sequence number, or `None`
@@ -129,7 +131,7 @@ pub struct Pass<const LOG: usize> {
     hw_retry_at: u64,
     candidate: Option<Candidate>,
     flags: u8,
-    /// Last heartbeat value seen. `beat_at` is when it last changed.
+    /// Last heartbeat value seen. `beat_at` is when it last changed, in [`Host::awake_now`].
     beat: u64,
     beat_at: u64,
 }
@@ -181,7 +183,7 @@ impl<const LOG: usize> Pass<LOG> {
     ) -> Option<u64> {
         let now = host.now();
         let mut declared = self.drain(ring, host, now);
-        declared |= self.declare(ring, sink, host, now, cfg.urgent_s.saturating_mul(cfg.hz));
+        declared |= self.declare(ring, sink, host, cfg.urgent_s.saturating_mul(cfg.hz));
         if declared {
             // The declaration is in the ring now. Fold it before the seal, so the seal covers it.
             self.drain(ring, host, now);
@@ -310,7 +312,7 @@ impl<const LOG: usize> Pass<LOG> {
     }
 
     /// Publish this pass's loss, what the cap held back, and any sink claims. A sink loss records whether the heartbeat moved within `stall`. Returns whether a loss was declared.
-    fn declare(&mut self, ring: &Ring, sink: Option<&Page>, host: &mut dyn Host, now: u64, stall: u64) -> bool {
+    fn declare(&mut self, ring: &Ring, sink: Option<&Page>, host: &mut dyn Host, stall: u64) -> bool {
         let mut declared = self.loss.is_some();
         self.flush_loss(host);
         let (_, held, subjects) = host.tally();
@@ -323,6 +325,7 @@ impl<const LOG: usize> Pass<LOG> {
             land(host, LOG, kind::HELD, &Held { by_class: delta, subjects }.encode());
         }
         let Some(page) = sink else { return declared };
+        let now = host.awake_now();
         let b = page.beat.load(core::sync::atomic::Ordering::Relaxed);
         if b != self.beat {
             (self.beat, self.beat_at) = (b, now);

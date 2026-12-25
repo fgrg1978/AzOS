@@ -111,7 +111,7 @@ pub mod version;
 ///  * **The vDSO.** The kernel publishes [`ABI_VERSION`] at
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
-pub const ABI: version::Version = version::Version::new(1, 3);
+pub const ABI: version::Version = version::Version::new(1, 5);
 /// [`ABI`] as the word the ELF note, the vDSO page and a
 /// package's `abi` carry ([`version::Version::to_word`]).
 pub const ABI_VERSION: u32 = ABI.to_word();
@@ -125,11 +125,12 @@ pub const ABI_NOTE_TYPE_PRE_V1: u32 = 1;
 pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
 /// The note type that binds a native image to a sealed system image: its
 /// descriptor is [`SYSIMAGE_NOTE_DESC_LEN`] bytes, `sha256 [u8; 32]`, `base
-/// u64`, `len u32`, `flags u32` (zero), all little-endian. The loader runs
-/// such an image only while it maps the system image of that digest at
-/// `[base, base + len)`; a kernel with no such image refuses it. If the loader
-/// relocates an image that names a system image, it keeps the displacement
-/// between the two.
+/// u64`, `len u32`, `data u32`, all little-endian. The loader runs such an
+/// image only while it maps the system image of that digest, linked at
+/// `[base, base + len)`; a kernel with no such image refuses it. The `data`
+/// bytes after the window are the program's own copy of the image's writable
+/// data and move with the window. A stored address from `base` to the end of
+/// that data takes the window's displacement, every other the program's.
 pub const SYSIMAGE_NOTE_TYPE: u32 = 3;
 /// The length of that note's descriptor.
 pub const SYSIMAGE_NOTE_DESC_LEN: usize = 48;

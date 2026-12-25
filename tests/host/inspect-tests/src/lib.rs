@@ -720,6 +720,50 @@ mod tests {
         assert_eq!(ins.render(&mut Full).err(), Some(RenderError::Write));
     }
 
+    /// Mutants `waiting-usb-any-standing`, `waiting-usb-answered-again`, `waiting-usb-same-port-first`, `waiting-usb-any-controller`.
+    #[test]
+    fn waiting_usb_is_the_first_unanswered() {
+        let v = words(4096);
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        let rows = [
+            ("hc0", vec![("dev0", 0, 0, ""), ("dev1", 4, 11, "refused"), ("dev2", 1, 12, "stick")]),
+            ("hc1", vec![("dev0", 1, 13, "other")]),
+        ];
+        w.rebuild(|b| {
+            let usb = b.dir(NodeId::ROOT, "usb")?;
+            b.u64(usb, "devices", 4)?;
+            for (hc, devices) in &rows {
+                let hc = b.dir(usb, hc)?;
+                for &(dev, standing, claim, name) in devices {
+                    let d = b.dir(hc, dev)?;
+                    b.u64(d, "root_port", 3)?;
+                    b.u64(d, "vendor", 0x0781)?;
+                    b.u64(d, "product", 0x5567)?;
+                    b.u64(d, "standing", standing)?;
+                    b.string(d, "functions", 88, "storage")?;
+                    b.u64(d, "claim", claim)?;
+                    b.string(d, "maker", 24, "SanDisk")?;
+                    b.string(d, "name", 24, name)?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        let mut ins = Inspector::new(Region::from_atomics(&v), None).unwrap();
+        let d = ins.waiting_usb(&[], &[]).unwrap();
+        assert_eq!((d.claim, d.controller, d.root_port, d.vendor, d.product), (12, 0, 3, 0x0781, 0x5567));
+        assert_eq!((d.functions.as_str(), d.maker.as_str(), d.name.as_str()), ("storage", "SanDisk", "stick"));
+        let d = ins.waiting_usb(&[0, 12], &[]).unwrap();
+        assert_eq!((d.claim, d.controller, d.name.as_str()), (13, 1, "other"), "the one after it");
+        assert_eq!(ins.waiting_usb(&[], &[(0, 3)]).unwrap().claim, 13, "one on a port asked about comes last");
+        assert_eq!(ins.waiting_usb(&[], &[(1, 3)]).unwrap().claim, 12, "a port is one controller's");
+        assert_eq!(ins.waiting_usb(&[13], &[(0, 3), (1, 3)]).unwrap().claim, 12, "but it does come: a hub's devices share the port");
+        assert!(ins.waiting_usb(&[13, 12], &[]).is_none(), "none left");
+        let empty = words(1024);
+        build_sample(&Writer::init(Region::from_atomics(&empty), Class::Public).unwrap());
+        assert!(Inspector::new(Region::from_atomics(&empty), None).unwrap().waiting_usb(&[], &[]).is_none(), "no USB host");
+    }
+
     #[test]
     fn library_refreshes_after_rebuild() {
         let v = words(1024);

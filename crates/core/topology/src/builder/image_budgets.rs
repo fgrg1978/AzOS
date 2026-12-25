@@ -106,7 +106,7 @@ const fn pages(name: &[u8], layout: BuiltImage, working_pages: u32) -> Option<u3
         extra += (LEVELS - 1) as u64;
     } // the shared Linux vDSO's table path
     if let Some((lo, hi, _)) = programs::SHARED_LAYOUT {
-        extra += crate::memory::segment_tables(lo, hi, azos_limits::PAGE_SHIFT as u32, LEVELS);
+        extra += crate::memory::placed_window_tables(lo, hi, azos_limits::PAGE_SHIFT as u32, LEVELS);
     }
     let max = crate::memory::program_ceiling(azos_limits::RAM_SIZE as u64 * 256, azos_limits::PROGRAM_MEM_PAGES_MAX as u64);
     crate::memory::image_budget(
@@ -148,6 +148,7 @@ pub(super) const AUTORUN_PAGES: u32 = {
     check!(azos_limits::USERSPACE_SDKTEST, "SDKTEST");
     check!(azos_limits::USERSPACE_ABITEST, "ABITEST");
     check!(azos_limits::USERSPACE_NTEST, "NTEST");
+    check!(azos_limits::USERSPACE_NTFILES, "NTFILES");
     ceiling
 };
 #[cfg(feature = "mem-quota-canary")]
@@ -198,6 +199,11 @@ pub(super) const ABITEST_MEM_PAGES: u32 = row!(true, "ABITEST", azos_limits::AUT
 pub(super) const ABICHILD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_ABICHILD, "ABICHILD", units(8) + 2 * VIEW_MAP);
 #[cfg(feature = "ipc-endpoint-canary")]
 pub(super) const NTEST_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_NTEST, "NTEST", units(8));
+// The megabyte the short send offers, two sender stacks of four base pages, and a table path for each mapping.
+#[cfg(feature = "ipc-endpoint-canary")]
+const NTFILES_WORK_PAGES: u32 = (1 << 20) / crate::memory::TOPOLOGY_PAGE as u32 + units(8) + 3 * TABLES;
+#[cfg(feature = "ipc-endpoint-canary")]
+pub(super) const NTFILES_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_NTFILES, "NTFILES", NTFILES_WORK_PAGES);
 #[cfg(feature = "ipc-endpoint-canary")]
 pub(super) const IPCTEST_MEM_PAGES: u32 =
     row!(azos_limits::USERSPACE_IPCTEST && !cfg!(feature = "vsbench-row"), "IPCTEST", IPC_WINDOW_PAGES + units(8));
@@ -214,7 +220,7 @@ pub(super) const CONFIG_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_CONFIG, "CO
 pub(super) const OTA_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_OTA, "OTA", TABLES);
 pub(super) const TRACECTL_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_TRACECTL, "TRACECTL", TABLES);
 pub(super) const TERMD_MEM_PAGES: u32 =
-    row!(azos_limits::USERSPACE_TERMD, "TERMD", (TERM_INPUT_RING as u32 + TERM_SCREEN_REGION as u32) * TABLES);
+    row!(azos_limits::USERSPACE_TERMD, "TERMD", (TERM_INPUT_RING as u32 + TERM_SCREEN_REGION as u32) * TABLES + TERM_ASKS_USB as u32 * VIEW_MAP);
 pub(super) const NAMESD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_NAMESD, "NAMESD", 2 * VIEW_MAP);
 pub(super) const DECISD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_DECISD, "DECISD", 2 * VIEW_MAP + TABLES);
 pub(super) const MEMPRESS_MEM_PAGES: u32 = row!(
@@ -231,6 +237,13 @@ pub(super) const WHY_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_WHY, "WHY", WH
 pub(super) const RG_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_RG, "RG", azos_limits::RG_WORK_PAGES as u32);
 pub(super) const FD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_FD, "FD", azos_limits::FD_WORK_PAGES as u32);
 pub(super) const KIBI_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_KIBI, "KIBI", azos_limits::KIBI_WORK_PAGES as u32);
+pub(super) const CAT_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_CAT, "CAT", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const TRUE_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_TRUE, "TRUE", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const FALSE_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_FALSE, "FALSE", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const PWD_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_PWD, "PWD", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const BASENAME_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_BASENAME, "BASENAME", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const DIRNAME_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_DIRNAME, "DIRNAME", azos_limits::UUTILS_WORK_PAGES as u32);
+pub(super) const UUTILS_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_UUTILS, "UUTILS", azos_limits::UUTILS_WORK_PAGES as u32);
 // Its ring's page.
 pub(super) const INSTALL_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_INSTALL, "INSTALL", units(4) + 2 * TABLES);
 /// What the installer takes for one request (`azos_packages::service::REQUEST_MAX`; the host suite holds the two together):
@@ -249,8 +262,6 @@ pub const PKGD_MEM_PAGES: u32 =
 /// Package tool image and largest package object it can create.
 pub const PKG_MEM_PAGES: u32 = row!(PKGD_ROW, "AZPKG", azos_limits::PKG_MAX_KB.div_ceil(4) as u32 + TABLES);
 pub(super) const RPCSRV_MEM_PAGES: u32 = row!(azos_limits::USERSPACE_RPCSRV, "RPCSRV", 2 * VIEW_MAP + TABLES + loans(1));
-#[cfg(feature = "lx-server")]
-pub(super) const LXSRV_MEM_PAGES: u32 = row!(true, "LXSRV", azos_limits::LXSRV_WORK_PAGES as u32);
 const VMMD_WORK_PAGES: u32 = units(3) + 9 + TABLES;
 /// Monitor image and control mappings before adding guest RAM.
 pub const VMMD_MEM_PAGES: u32 = row!(VMMD_ROW, "VMMD", VMMD_WORK_PAGES);
@@ -258,7 +269,6 @@ pub const VMMD_MEM_PAGES: u32 = row!(VMMD_ROW, "VMMD", VMMD_WORK_PAGES);
 pub(super) const LXHELLO_MEM_PAGES: u32 = row!(LXHELLO_ROW, "LXHELLO", 6 + TABLES);
 #[cfg(feature = "linux-threads-test")]
 pub(super) const LXTHR_MEM_PAGES: u32 = row!(LXTHR_ROW, "LXTHR", azos_limits::LXTHR_WORK_PAGES as u32);
-pub(super) const HELLOC_MEM_PAGES: u32 = row!(cfg!(feature = "relibc-hello-test"), "HELLOC", azos_limits::HELLOC_WORK_PAGES as u32);
 pub(super) const ZENOHD_MEM_PAGES: u32 = row!(ZENOH_GW_ROW, "ZENOHD", azos_limits::ZENOHD_WORK_PAGES as u32);
 pub(super) const PTPD_MEM_PAGES: u32 =
     row!(PTPD_ROW, "PTPD", if PTPD_NICQ { PTPD_RING_UNITS + TABLES } else { 0 });

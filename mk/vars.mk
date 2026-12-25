@@ -41,7 +41,7 @@ export CARGO_TARGET_DIR := $(OUT_TARGET)
 # copies it out in the same recipe that built it, because two crates (or one
 # crate with other features: MLSRV, LXRT_FEATURES, VSBENCH_FEATURES) must not
 # share a <bin>. No two images in these dirs have the same bin name. The std
-# programs (pkgd, rpcquic, why, sdktest) go through tools/build/sdk_cargo.py
+# programs (pkgd, rpcquic, sshd, why, sdktest) go through tools/build/sdk_cargo.py
 # and have their own dirs. aarch64's has the granule suffix: its link flag
 # changes every unit, and the 4k/16k/64k builds must not meet in one <bin>.
 UTGT_RV64   := $(OUT_TGT)/user-riscv64
@@ -217,6 +217,13 @@ INSTALL_ELF   := $(OUT_BUILD)/install.elf
 RG_ELF        := $(OUT_BUILD)/ports/riscv64/rg.elf
 FD_ELF        := $(OUT_BUILD)/ports/riscv64/fd.elf
 KIBI_ELF      := $(OUT_BUILD)/ports/riscv64/kibi.elf
+CAT_ELF       := $(OUT_BUILD)/ports/riscv64/cat.elf
+TRUE_ELF      := $(OUT_BUILD)/ports/riscv64/true.elf
+FALSE_ELF     := $(OUT_BUILD)/ports/riscv64/false.elf
+PWD_ELF       := $(OUT_BUILD)/ports/riscv64/pwd.elf
+BASENAME_ELF  := $(OUT_BUILD)/ports/riscv64/basename.elf
+DIRNAME_ELF   := $(OUT_BUILD)/ports/riscv64/dirname.elf
+UUTILS_ELF    := $(OUT_BUILD)/ports/riscv64/uutils.elf
 # Signed application packages: the installer (`Packages` on
 # `endpoint.packages`) and `azpkg`, its client tool, over `userspace/lib/packages`
 # and the format/verification/admission in `crates/core/pkg`. The installer
@@ -255,11 +262,10 @@ AUDIOD_ELF   := $(OUT_BUILD)/audiod.elf
 MCPD_DIR      := userspace/services/mcpd
 MCPD_BUILT    = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/mcpd
 MCPD_ELF      := $(OUT_BUILD)/mcpd.elf
-# The SSH server (Kconfig SSHD, default n). It pulls in the terminal
+# The SSH server (Kconfig SSHD), a std program. It pulls in the terminal
 # server's line discipline and the shell's path and spawn-request modules with
 # #[path], so their files are among its sources.
 SSHD_DIR      := userspace/services/sshd
-SSHD_BUILT    = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/sshd
 SSHD_ELF      := $(OUT_BUILD)/sshd.elf
 # The login service (Kconfig CONSOLE_LOGIN, default n): the Login object's
 # server. The interface (`LOGIN_LIB_SRC`, above) is a library of its own.
@@ -346,12 +352,6 @@ KCONFIG_FILES := Kconfig $(shell find config -name 'Kconfig*' -not -name '* [0-9
 # input of the programs that link it (KCONFIG_CONFIG is defined further down).
 UALLOC_SRC    := $(wildcard userspace/lib/ualloc/src/*.rs) userspace/lib/ualloc/Cargo.toml \
                  $(or $(KCONFIG_CONFIG),.config)
-# The Linux driver server skeleton. Links, of crates/drivers/lx/, only the
-# project's own Rust: the module loader (lx/loader, over crates/core/relobj)
-# and lx_emul (the cooperative loop and its tasks).
-LXSRV_DIR     := userspace/services/lxsrv
-LXSRV_BUILT   = $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/lxsrv
-LXSRV_ELF     := $(OUT_BUILD)/lxsrv.elf
 # Three more standalone Rust ring-3 ELFs. They compiled and were never once
 # executed: nothing built them (they are absent from the `userspace:` target
 # below), so nothing copied them to a disk image and nothing could exec them.
@@ -401,6 +401,9 @@ ABITEST_ELF   := $(OUT_BUILD)/abitest.elf
 NTEST_DIR     := userspace/tests/ntest
 NTEST_BUILT   := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ntest
 NTEST_ELF     := $(OUT_BUILD)/ntest.elf
+# ntfiles - the children of its file and stream checks, a second image of the crate.
+NTFILES_BUILT := $(UTGT_RV64)/$(TARGET_RISCV64_USER)/release/ntfiles
+NTFILES_ELF   := $(OUT_BUILD)/ntfiles.elf
 # ipctest - ring-3 IPC probe: fast-path round trip, server impersonation, and
 # the shm/port/io_ring ownership gates.
 IPCTEST_DIR   := userspace/tests/ipctest
@@ -505,6 +508,13 @@ INSTALL_ELF_AARCH64   := $(AARCH64_DIR)/install.elf
 RG_ELF_AARCH64        := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/rg.elf
 FD_ELF_AARCH64        := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/fd.elf
 KIBI_ELF_AARCH64      := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/kibi.elf
+CAT_ELF_AARCH64       := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/cat.elf
+TRUE_ELF_AARCH64      := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/true.elf
+FALSE_ELF_AARCH64     := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/false.elf
+PWD_ELF_AARCH64       := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/pwd.elf
+BASENAME_ELF_AARCH64  := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/basename.elf
+DIRNAME_ELF_AARCH64   := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/dirname.elf
+UUTILS_ELF_AARCH64    := $(OUT_BUILD)/ports/aarch64$(AARCH64_PG_SUFFIX)/uutils.elf
 PKGD_ELF_AARCH64      := $(AARCH64_DIR)/pkgd.elf
 PKG_ELF_AARCH64       := $(AARCH64_DIR)/azpkg.elf
 RPCSRV_ELF_AARCH64    := $(AARCH64_DIR)/rpcsrv.elf
@@ -526,7 +536,6 @@ BEHAVIOR_ELF_AARCH64  := $(AARCH64_DIR)/behavior.elf
 CONFIG_ELF_AARCH64    := $(AARCH64_DIR)/config.elf
 OTA_ELF_AARCH64       := $(AARCH64_DIR)/ota.elf
 FAM_ELFS_AARCH64      := $(FLIGHT_ELF_AARCH64) $(BEHAVIOR_ELF_AARCH64) $(CONFIG_ELF_AARCH64) $(OTA_ELF_AARCH64)
-LXSRV_ELF_AARCH64     := $(AARCH64_DIR)/lxsrv.elf
 UHELLO_ELF_AARCH64    := $(AARCH64_DIR)/uhello.elf
 EPSRV_ELF_AARCH64     := $(AARCH64_DIR)/epsrv.elf
 ABICHILD_ELF_AARCH64  := $(AARCH64_DIR)/abichild.elf
@@ -537,6 +546,7 @@ CAPTEST_ELF_AARCH64   := $(AARCH64_DIR)/captest.elf
 LATBENCH_ELF_AARCH64  := $(AARCH64_DIR)/latbench.elf
 ABITEST_ELF_AARCH64   := $(AARCH64_DIR)/abitest.elf
 NTEST_ELF_AARCH64     := $(AARCH64_DIR)/ntest.elf
+NTFILES_ELF_AARCH64   := $(AARCH64_DIR)/ntfiles.elf
 IPCTEST_ELF_AARCH64   := $(AARCH64_DIR)/ipctest.elf
 MEMPRESS_ELF_AARCH64  := $(AARCH64_DIR)/mempress.elf
 STRESS_ELF_AARCH64    := $(AARCH64_DIR)/stress.elf
@@ -766,15 +776,14 @@ IMAGE_ELFS := HELLO.ELF=$(HELLO_ELF) SYSTEST.ELF=$(SYSTEST_ELF) \
               EPSRV.ELF=$(EPSRV_ELF) ABICHILD.ELF=$(ABICHILD_ELF) VSSRV.ELF=$(VSSRV_ELF) \
               REFLEX.ELF=$(REFLEX_ELF) COMPCLI.ELF=$(COMPCLI_ELF) \
               CAPTEST.ELF=$(CAPTEST_ELF) LATBENCH.ELF=$(LATBENCH_ELF) \
-              ABITEST.ELF=$(ABITEST_ELF) NTEST.ELF=$(NTEST_ELF) IPCTEST.ELF=$(IPCTEST_ELF) MEMPRESS.ELF=$(MEMPRESS_ELF) STRESS.ELF=$(STRESS_ELF) ACCEL.ELF=$(ACCEL_ELF) \
+              ABITEST.ELF=$(ABITEST_ELF) NTEST.ELF=$(NTEST_ELF) NTFILES.ELF=$(NTFILES_ELF) IPCTEST.ELF=$(IPCTEST_ELF) MEMPRESS.ELF=$(MEMPRESS_ELF) STRESS.ELF=$(STRESS_ELF) ACCEL.ELF=$(ACCEL_ELF) \
               VSBENCH.ELF=$(VSBENCH_ELF) \
               BUZZDRV.ELF=$(BUZZ_DRV_ELF) INADRV.ELF=$(INA_DRV_ELF) RNGDRV.ELF=$(RNG_DRV_ELF) RTCDRV.ELF=$(RTC_DRV_ELF) HIDDRV.ELF=$(HID_DRV_ELF) \
               COMPMGR.ELF=$(COMPMGR_ELF) SH.ELF=$(SH_ELF) TERMD.ELF=$(TERMD_ELF) NAMESD.ELF=$(NAMESD_ELF) TOOLBOX.ELF=$(TOOLBOX_ELF) COREUTIL.ELF=$(COREUTIL_ELF) EXT4D.ELF=$(EXT4D_ELF) POWER.ELF=$(POWER_ELF) \
               FLIGHT.ELF=$(FLIGHT_ELF) BEHAVIOR.ELF=$(BEHAVIOR_ELF) \
               CONFIG.ELF=$(CONFIG_ELF) OTA.ELF=$(OTA_ELF) \
-              TRACECTL.ELF=$(TRACECTL_ELF) DECISD.ELF=$(DECISD_ELF) ACPID.ELF=$(ACPID_ELF) INPUTD.ELF=$(INPUTD_ELF) COMPSRV.ELF=$(COMPSRV_ELF) LOGD.ELF=$(LOGD_ELF) WHY.ELF=$(WHY_ELF) RG.ELF=$(RG_ELF) FD.ELF=$(FD_ELF) KIBI.ELF=$(KIBI_ELF) INSTALL.ELF=$(INSTALL_ELF) \
+              TRACECTL.ELF=$(TRACECTL_ELF) DECISD.ELF=$(DECISD_ELF) ACPID.ELF=$(ACPID_ELF) INPUTD.ELF=$(INPUTD_ELF) COMPSRV.ELF=$(COMPSRV_ELF) LOGD.ELF=$(LOGD_ELF) WHY.ELF=$(WHY_ELF) RG.ELF=$(RG_ELF) FD.ELF=$(FD_ELF) KIBI.ELF=$(KIBI_ELF) CAT.ELF=$(CAT_ELF) TRUE.ELF=$(TRUE_ELF) FALSE.ELF=$(FALSE_ELF) PWD.ELF=$(PWD_ELF) BASENAME.ELF=$(BASENAME_ELF) DIRNAME.ELF=$(DIRNAME_ELF) UUTILS.ELF=$(UUTILS_ELF) INSTALL.ELF=$(INSTALL_ELF) \
               PKGD.ELF=$(PKGD_ELF) AZPKG.ELF=$(PKG_ELF) RPCSRV.ELF=$(RPCSRV_ELF) ZENOHD.ELF=$(ZENOHD_ELF) PTPD.ELF=$(PTPD_ELF) NTPD.ELF=$(NTPD_ELF) AUDIOD.ELF=$(AUDIOD_ELF) RPCQUIC.ELF=$(RPCQUIC_ELF) MCPD.ELF=$(MCPD_ELF) SSHD.ELF=$(SSHD_ELF) LOGIND.ELF=$(LOGIND_ELF) AUDREF.ELF=$(AUDREF_ELF) PRESSD.ELF=$(PRESSD_ELF) VMMD.ELF=$(VMMD_ELF) \
-              LXSRV.ELF=$(LXSRV_ELF) \
               LXHELLO.ELF=$(LXHELLO_ELF) SDKTEST.ELF=$(SDKTEST_ELF)
 IMAGE_HASHES := $(OUT_BUILD)/image_hashes.rs
 
@@ -954,15 +963,14 @@ IMAGE_ELFS_AARCH64 := HELLO.ELF=$(HELLO_ELF_AARCH64) SYSTEST.ELF=$(SYSTEST_ELF_A
               EPSRV.ELF=$(EPSRV_ELF_AARCH64) ABICHILD.ELF=$(ABICHILD_ELF_AARCH64) VSSRV.ELF=$(VSSRV_ELF_AARCH64) \
               REFLEX.ELF=$(REFLEX_ELF_AARCH64) COMPCLI.ELF=$(COMPCLI_ELF_AARCH64) \
               CAPTEST.ELF=$(CAPTEST_ELF_AARCH64) LATBENCH.ELF=$(LATBENCH_ELF_AARCH64) \
-              ABITEST.ELF=$(ABITEST_ELF_AARCH64) NTEST.ELF=$(NTEST_ELF_AARCH64) IPCTEST.ELF=$(IPCTEST_ELF_AARCH64) MEMPRESS.ELF=$(MEMPRESS_ELF_AARCH64) STRESS.ELF=$(STRESS_ELF_AARCH64) ACCEL.ELF=$(ACCEL_ELF_AARCH64) \
+              ABITEST.ELF=$(ABITEST_ELF_AARCH64) NTEST.ELF=$(NTEST_ELF_AARCH64) NTFILES.ELF=$(NTFILES_ELF_AARCH64) IPCTEST.ELF=$(IPCTEST_ELF_AARCH64) MEMPRESS.ELF=$(MEMPRESS_ELF_AARCH64) STRESS.ELF=$(STRESS_ELF_AARCH64) ACCEL.ELF=$(ACCEL_ELF_AARCH64) \
               VSBENCH.ELF=$(VSBENCH_ELF_AARCH64) \
               BUZZDRV.ELF=$(BUZZ_DRV_ELF_AARCH64) INADRV.ELF=$(INA_DRV_ELF_AARCH64) RNGDRV.ELF=$(RNG_DRV_ELF_AARCH64) RTCDRV.ELF=$(RTC_DRV_ELF_AARCH64) HIDDRV.ELF=$(HID_DRV_ELF_AARCH64) \
               COMPMGR.ELF=$(COMPMGR_ELF_AARCH64) SH.ELF=$(SH_ELF_AARCH64) TERMD.ELF=$(TERMD_ELF_AARCH64) NAMESD.ELF=$(NAMESD_ELF_AARCH64) TOOLBOX.ELF=$(TOOLBOX_ELF_AARCH64) COREUTIL.ELF=$(COREUTIL_ELF_AARCH64) EXT4D.ELF=$(EXT4D_ELF_AARCH64) POWER.ELF=$(POWER_ELF_AARCH64) \
               FLIGHT.ELF=$(FLIGHT_ELF_AARCH64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_AARCH64) \
               CONFIG.ELF=$(CONFIG_ELF_AARCH64) OTA.ELF=$(OTA_ELF_AARCH64) \
-              TRACECTL.ELF=$(TRACECTL_ELF_AARCH64) DECISD.ELF=$(DECISD_ELF_AARCH64) ACPID.ELF=$(ACPID_ELF_AARCH64) INPUTD.ELF=$(INPUTD_ELF_AARCH64) COMPSRV.ELF=$(COMPSRV_ELF_AARCH64) LOGD.ELF=$(LOGD_ELF_AARCH64) WHY.ELF=$(WHY_ELF_AARCH64) RG.ELF=$(RG_ELF_AARCH64) FD.ELF=$(FD_ELF_AARCH64) KIBI.ELF=$(KIBI_ELF_AARCH64) INSTALL.ELF=$(INSTALL_ELF_AARCH64) \
+              TRACECTL.ELF=$(TRACECTL_ELF_AARCH64) DECISD.ELF=$(DECISD_ELF_AARCH64) ACPID.ELF=$(ACPID_ELF_AARCH64) INPUTD.ELF=$(INPUTD_ELF_AARCH64) COMPSRV.ELF=$(COMPSRV_ELF_AARCH64) LOGD.ELF=$(LOGD_ELF_AARCH64) WHY.ELF=$(WHY_ELF_AARCH64) RG.ELF=$(RG_ELF_AARCH64) FD.ELF=$(FD_ELF_AARCH64) KIBI.ELF=$(KIBI_ELF_AARCH64) CAT.ELF=$(CAT_ELF_AARCH64) TRUE.ELF=$(TRUE_ELF_AARCH64) FALSE.ELF=$(FALSE_ELF_AARCH64) PWD.ELF=$(PWD_ELF_AARCH64) BASENAME.ELF=$(BASENAME_ELF_AARCH64) DIRNAME.ELF=$(DIRNAME_ELF_AARCH64) UUTILS.ELF=$(UUTILS_ELF_AARCH64) INSTALL.ELF=$(INSTALL_ELF_AARCH64) \
               PKGD.ELF=$(PKGD_ELF_AARCH64) AZPKG.ELF=$(PKG_ELF_AARCH64) RPCSRV.ELF=$(RPCSRV_ELF_AARCH64) ZENOHD.ELF=$(ZENOHD_ELF_AARCH64) PTPD.ELF=$(PTPD_ELF_AARCH64) NTPD.ELF=$(NTPD_ELF_AARCH64) AUDIOD.ELF=$(AUDIOD_ELF_AARCH64) RPCQUIC.ELF=$(RPCQUIC_ELF_AARCH64) MCPD.ELF=$(MCPD_ELF_AARCH64) SSHD.ELF=$(SSHD_ELF_AARCH64) LOGIND.ELF=$(LOGIND_ELF_AARCH64) AUDREF.ELF=$(AUDREF_ELF_AARCH64) PRESSD.ELF=$(PRESSD_ELF_AARCH64) VMMD.ELF=$(VMMD_ELF_AARCH64) \
-              LXSRV.ELF=$(LXSRV_ELF_AARCH64) \
               LXHELLO.ELF=$(LXHELLO_ELF_AARCH64) SDKTEST.ELF=$(SDKTEST_ELF_AARCH64)
 IMAGE_HASHES_AARCH64 := $(OUT_BUILD)/image_hashes_aarch64$(AARCH64_PG_TABLE).rs
 AARCH64_USER_ELFS := $(foreach e,$(IMAGE_ELFS_AARCH64),$(word 2,$(subst =, ,$(e))))
@@ -1082,9 +1090,8 @@ QEMU_X86_64_FLAGS := -M microvm -cpu $(QEMU_X86_64_CPU) -nographic -no-reboot \
 # for riscv64's hand-assembled `hello.S` (its binary keeps the crate's
 # `hello_aarch64` name). Not in the set yet: syscall_test (aarch64-only),
 # latbench (it reads the raw counter and converts it at the vDSO's
-# TIMER_FREQ; on x86_64 that counter is the TSC, at its own rate),
-# captest (board RTC/IRQ fixtures) and lxsrv (the Linux personality's
-# register layout is aarch64/riscv64 only).
+# TIMER_FREQ; on x86_64 that counter is the TSC, at its own rate) and
+# captest (board RTC/IRQ fixtures).
 TARGET_X86_64 := x86_64-unknown-azos
 X86_64_DIR    := $(OUT_BUILD)/x86_64
 X86_64_UFLAGS  = --target $(USER_SPECS)/$(TARGET_X86_64).json \
@@ -1099,6 +1106,7 @@ REFLEX_ELF_X86_64    := $(X86_64_DIR)/reflex.elf
 COMPCLI_ELF_X86_64  := $(X86_64_DIR)/companion_client.elf
 ABITEST_ELF_X86_64   := $(X86_64_DIR)/abitest.elf
 NTEST_ELF_X86_64     := $(X86_64_DIR)/ntest.elf
+NTFILES_ELF_X86_64   := $(X86_64_DIR)/ntfiles.elf
 IPCTEST_ELF_X86_64   := $(X86_64_DIR)/ipctest.elf
 MEMPRESS_ELF_X86_64  := $(X86_64_DIR)/mempress.elf
 STRESS_ELF_X86_64    := $(X86_64_DIR)/stress.elf
@@ -1131,6 +1139,13 @@ INSTALL_ELF_X86_64   := $(X86_64_DIR)/install.elf
 RG_ELF_X86_64        := $(OUT_BUILD)/ports/x86_64/rg.elf
 FD_ELF_X86_64        := $(OUT_BUILD)/ports/x86_64/fd.elf
 KIBI_ELF_X86_64      := $(OUT_BUILD)/ports/x86_64/kibi.elf
+CAT_ELF_X86_64       := $(OUT_BUILD)/ports/x86_64/cat.elf
+TRUE_ELF_X86_64      := $(OUT_BUILD)/ports/x86_64/true.elf
+FALSE_ELF_X86_64     := $(OUT_BUILD)/ports/x86_64/false.elf
+PWD_ELF_X86_64       := $(OUT_BUILD)/ports/x86_64/pwd.elf
+BASENAME_ELF_X86_64  := $(OUT_BUILD)/ports/x86_64/basename.elf
+DIRNAME_ELF_X86_64   := $(OUT_BUILD)/ports/x86_64/dirname.elf
+UUTILS_ELF_X86_64    := $(OUT_BUILD)/ports/x86_64/uutils.elf
 PKGD_ELF_X86_64      := $(X86_64_DIR)/pkgd.elf
 PKG_ELF_X86_64       := $(X86_64_DIR)/azpkg.elf
 RPCSRV_ELF_X86_64    := $(X86_64_DIR)/rpcsrv.elf
@@ -1151,7 +1166,6 @@ CONFIG_ELF_X86_64    := $(X86_64_DIR)/config.elf
 OTA_ELF_X86_64       := $(X86_64_DIR)/ota.elf
 VSBENCH_ELF_X86_64   := $(X86_64_DIR)/vsbench.elf
 VSSRV_ELF_X86_64     := $(X86_64_DIR)/vssrv.elf
-LXSRV_ELF_X86_64     := $(X86_64_DIR)/lxsrv.elf
 LXHELLO_ELF_X86_64   := $(X86_64_DIR)/lxhello.elf
 # The Linux runtime the x86_64 kernel embeds (Kconfig PERSONALITY_LINUX_RUNTIME), as
 # LXRT_ELF is for riscv64: a prerequisite of the image-hash table, not a disk
@@ -1163,17 +1177,16 @@ LXRT_NEED_X86_64      = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX_RUNTIME=y' $
 LXVDSO_NEED_X86_64    = $(shell grep -qs '^CONFIG_PERSONALITY_LINUX=y' $(X86_64_KCONFIG) $(X86_64_DEFCONFIG) </dev/null && echo yes)
 IMAGE_ELFS_X86_64 := HELLO.ELF=$(HELLO_ELF_X86_64) SYSTEST.ELF=$(SYSTEST_ELF_X86_64) UHELLO.ELF=$(UHELLO_ELF_X86_64) EPSRV.ELF=$(EPSRV_ELF_X86_64) ABICHILD.ELF=$(ABICHILD_ELF_X86_64) \
               REFLEX.ELF=$(REFLEX_ELF_X86_64) COMPCLI.ELF=$(COMPCLI_ELF_X86_64) \
-              ABITEST.ELF=$(ABITEST_ELF_X86_64) NTEST.ELF=$(NTEST_ELF_X86_64) IPCTEST.ELF=$(IPCTEST_ELF_X86_64) MEMPRESS.ELF=$(MEMPRESS_ELF_X86_64) STRESS.ELF=$(STRESS_ELF_X86_64) ACCEL.ELF=$(ACCEL_ELF_X86_64) \
+              ABITEST.ELF=$(ABITEST_ELF_X86_64) NTEST.ELF=$(NTEST_ELF_X86_64) NTFILES.ELF=$(NTFILES_ELF_X86_64) IPCTEST.ELF=$(IPCTEST_ELF_X86_64) MEMPRESS.ELF=$(MEMPRESS_ELF_X86_64) STRESS.ELF=$(STRESS_ELF_X86_64) ACCEL.ELF=$(ACCEL_ELF_X86_64) \
               CAPTEST.ELF=$(CAPTEST_ELF_X86_64) LATBENCH.ELF=$(LATBENCH_ELF_X86_64) \
               GPIODRV.ELF=$(GPIO_DRV_ELF_X86_64) BUZZDRV.ELF=$(BUZZ_DRV_ELF_X86_64) INADRV.ELF=$(INA_DRV_ELF_X86_64) RNGDRV.ELF=$(RNG_DRV_ELF_X86_64) HIDDRV.ELF=$(HID_DRV_ELF_X86_64) \
               MLSRV.ELF=$(MLSRV_ELF_X86_64) \
               SH.ELF=$(SH_ELF_X86_64) TERMD.ELF=$(TERMD_ELF_X86_64) NAMESD.ELF=$(NAMESD_ELF_X86_64) COMPMGR.ELF=$(COMPMGR_ELF_X86_64) TOOLBOX.ELF=$(TOOLBOX_ELF_X86_64) COREUTIL.ELF=$(COREUTIL_ELF_X86_64) EXT4D.ELF=$(EXT4D_ELF_X86_64) POWER.ELF=$(POWER_ELF_X86_64) \
-              TRACECTL.ELF=$(TRACECTL_ELF_X86_64) DECISD.ELF=$(DECISD_ELF_X86_64) ACPID.ELF=$(ACPID_ELF_X86_64) INPUTD.ELF=$(INPUTD_ELF_X86_64) COMPSRV.ELF=$(COMPSRV_ELF_X86_64) LOGD.ELF=$(LOGD_ELF_X86_64) WHY.ELF=$(WHY_ELF_X86_64) RG.ELF=$(RG_ELF_X86_64) FD.ELF=$(FD_ELF_X86_64) KIBI.ELF=$(KIBI_ELF_X86_64) INSTALL.ELF=$(INSTALL_ELF_X86_64) \
+              TRACECTL.ELF=$(TRACECTL_ELF_X86_64) DECISD.ELF=$(DECISD_ELF_X86_64) ACPID.ELF=$(ACPID_ELF_X86_64) INPUTD.ELF=$(INPUTD_ELF_X86_64) COMPSRV.ELF=$(COMPSRV_ELF_X86_64) LOGD.ELF=$(LOGD_ELF_X86_64) WHY.ELF=$(WHY_ELF_X86_64) RG.ELF=$(RG_ELF_X86_64) FD.ELF=$(FD_ELF_X86_64) KIBI.ELF=$(KIBI_ELF_X86_64) CAT.ELF=$(CAT_ELF_X86_64) TRUE.ELF=$(TRUE_ELF_X86_64) FALSE.ELF=$(FALSE_ELF_X86_64) PWD.ELF=$(PWD_ELF_X86_64) BASENAME.ELF=$(BASENAME_ELF_X86_64) DIRNAME.ELF=$(DIRNAME_ELF_X86_64) UUTILS.ELF=$(UUTILS_ELF_X86_64) INSTALL.ELF=$(INSTALL_ELF_X86_64) \
               PKGD.ELF=$(PKGD_ELF_X86_64) AZPKG.ELF=$(PKG_ELF_X86_64) RPCSRV.ELF=$(RPCSRV_ELF_X86_64) ZENOHD.ELF=$(ZENOHD_ELF_X86_64) PTPD.ELF=$(PTPD_ELF_X86_64) NTPD.ELF=$(NTPD_ELF_X86_64) AUDIOD.ELF=$(AUDIOD_ELF_X86_64) RPCQUIC.ELF=$(RPCQUIC_ELF_X86_64) MCPD.ELF=$(MCPD_ELF_X86_64) SSHD.ELF=$(SSHD_ELF_X86_64) LOGIND.ELF=$(LOGIND_ELF_X86_64) AUDREF.ELF=$(AUDREF_ELF_X86_64) PRESSD.ELF=$(PRESSD_ELF_X86_64) VMMD.ELF=$(VMMD_ELF_X86_64) \
               FLIGHT.ELF=$(FLIGHT_ELF_X86_64) BEHAVIOR.ELF=$(BEHAVIOR_ELF_X86_64) \
               CONFIG.ELF=$(CONFIG_ELF_X86_64) OTA.ELF=$(OTA_ELF_X86_64) \
               VSBENCH.ELF=$(VSBENCH_ELF_X86_64) VSSRV.ELF=$(VSSRV_ELF_X86_64) \
-              LXSRV.ELF=$(LXSRV_ELF_X86_64) \
               LXHELLO.ELF=$(LXHELLO_ELF_X86_64) SDKTEST.ELF=$(SDKTEST_ELF_X86_64)
 IMAGE_ELF_PATHS_X86_64 := $(foreach e,$(IMAGE_ELFS_X86_64),$(lastword $(subst =, ,$(e))))
 IMAGE_HASHES_X86_64 := $(OUT_BUILD)/image_hashes_x86_64.rs

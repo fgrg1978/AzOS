@@ -6,6 +6,7 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 
 use azos_sync::lockdep::OrderClass;
+use azos_sync::spinlock::SpinLock;
 
 pub(crate) static ORDER: OrderClass = OrderClass::raw();
 
@@ -25,23 +26,22 @@ impl Irq for NoIrq {
     fn on(_: ()) {}
 }
 
-/// What a Domain's cells add up to, in timer counts.
+/// What a Domain's cells add up to, in timer counts: CPU time, so a state on two CPUs at once counts twice.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct Sample {
-    /// Time with at least one task of the Domain ready and not running.
+    /// Time a CPU had at least one task of the Domain ready and not running.
     pub some: u64,
-    /// Time with at least one task of the Domain running.
+    /// Time a CPU ran a task of the Domain.
     pub run: u64,
-    /// Time with a task of the Domain ready or running: what the share is taken of.
+    /// Time a CPU had a task of the Domain ready or running: what the share is taken of.
     pub busy: u64,
 }
 
-/// The cell of one Domain: a count of its ready tasks, a count of its running tasks, and the time of the states. A CPU takes the cell for a few instructions, with interrupts off, so contention is only between CPUs that change the same Domain at once.
+/// The cell of one Domain on one CPU: a count of its tasks ready there, whether one runs there, and the time of the states. Its CPU and one that queues or takes a task of it there hold it for a few instructions, with interrupts off.
 pub struct Cell<I: Irq = NoIrq> {
     lock: AtomicU32,
     ready: AtomicU32,
     running: AtomicU32,
-    reported: [AtomicU64; 3],
     some_since: AtomicU64,
     run_since: AtomicU64,
     busy_since: AtomicU64,
@@ -57,7 +57,6 @@ impl<I: Irq> Cell<I> {
             lock: AtomicU32::new(0),
             ready: AtomicU32::new(0),
             running: AtomicU32::new(0),
-            reported: [const { AtomicU64::new(0) }; 3],
             some_since: AtomicU64::new(0),
             run_since: AtomicU64::new(0),
             busy_since: AtomicU64::new(0),
@@ -169,7 +168,6 @@ impl<I: Irq> Cell<I> {
             for w in [&c.ready, &c.running] {
                 w.store(0, Relaxed);
             }
-            for w in &c.reported { w.store(0, Relaxed); }
             for w in [&c.some_since, &c.run_since, &c.busy_since, &c.some, &c.run, &c.busy] {
                 w.store(0, Relaxed);
             }
@@ -182,34 +180,26 @@ impl<I: Irq> Cell<I> {
             let (ready, running) = (c.ready.load(Relaxed), c.running.load(Relaxed));
             let open = |on: bool, since: &AtomicU64| if on { now.saturating_sub(since.load(Relaxed)) } else { 0 };
             let weight = if cfg!(feature = "psi-some-double-count-canary") { u64::from(ready) } else { 1 };
-            // A tick can be sampled before a concurrent edge takes the cell.
-            // Preserve the published totals without changing the durations charged by edges.
-            let publish = |i: usize, total: u64| {
-                let value = total.max(c.reported[i].load(Relaxed));
-                c.reported[i].store(value, Relaxed);
-                value
-            };
             Sample {
-                some: publish(0, c.some.load(Relaxed) + open(ready != 0, &c.some_since) * weight),
-                run: publish(1, c.run.load(Relaxed) + open(running != 0, &c.run_since)),
-                busy: publish(2, c.busy.load(Relaxed) + open(ready != 0 || running != 0, &c.busy_since)),
+                some: c.some.load(Relaxed) + open(ready != 0, &c.some_since) * weight,
+                run: c.run.load(Relaxed) + open(running != 0, &c.run_since),
+                busy: c.busy.load(Relaxed) + open(ready != 0 || running != 0, &c.busy_since),
             }
         })
     }
 }
 
-/// Cells for `D` Domain slots, the Domain each of `C` CPUs runs, and the cell each of `T` tasks joined.
-pub struct Table<const C: usize, const D: usize, const T: usize, I: Irq = NoIrq> {
+/// One CPU's cells for `D` Domain slots, on lines no other CPU's cells share. All zero is empty.
+#[repr(C, align(64))]
+pub struct Cells<const D: usize, I: Irq = NoIrq> {
+    /// The Domain slot the CPU runs, plus one; 0 for none. Written only by that CPU.
+    running: AtomicU32,
     cells: [Cell<I>; D],
-    /// The Domain slot, plus one, a queued task was counted ready under; 0 for a task not counted. Written by whoever queues or dequeues the task.
-    counted: [AtomicU32; T],
-    /// The Domain slot each CPU runs, plus one; 0 for none. Written only by that CPU.
-    running: [AtomicU32; C],
 }
 
-impl<const C: usize, const D: usize, const T: usize, I: Irq> Table<C, D, T, I> {
+impl<const D: usize, I: Irq> Cells<D, I> {
     pub const fn new() -> Self {
-        Self { cells: [const { Cell::new() }; D], counted: [const { AtomicU32::new(0) }; T], running: [const { AtomicU32::new(0) }; C] }
+        Self { running: AtomicU32::new(0), cells: [const { Cell::new() }; D] }
     }
 
     #[inline(always)]
@@ -226,32 +216,27 @@ impl<const C: usize, const D: usize, const T: usize, I: Irq> Table<C, D, T, I> {
         }
     }
 
-    /// Task `task` joined a ready queue while in Domain slot `dom`. It leaves the cell it joined, whatever Domain it is in by then.
+    /// A task joins this CPU's queue. `joined` is the task's own word: the Domain slot it is counted ready under, plus one, 0 while it is not counted. Written by whoever queues or dequeues the task.
     #[inline(always)]
-    pub fn task_ready(&self, task: usize, dom: usize, now: u64) {
-        if let (Some(c), Some(rec)) = (self.cells.get(dom), self.counted.get(task)) {
-            rec.store(dom as u32 + 1, Relaxed);
-            c.ready(now);
+    pub fn task_ready(&self, joined: &AtomicU32, dom: usize, now: u64) {
+        if dom < D {
+            joined.store(dom as u32 + 1, Relaxed);
+            self.ready(dom, now);
         }
     }
 
-    /// Task `task` left a ready queue, to run or to go away.
+    /// It leaves this CPU's queue, and the cell it joined there, whatever Domain it is in now.
     #[inline(always)]
-    pub fn task_unready(&self, task: usize, now: u64) {
-        let Some(rec) = self.counted.get(task) else { return };
-        let joined = rec.swap(0, Relaxed);
-        if joined != 0 {
-            if let Some(c) = self.cells.get(joined as usize - 1) {
-                c.unready(now);
-            }
+    pub fn task_unready(&self, joined: &AtomicU32, now: u64) {
+        if let Some(dom) = joined.swap(0, Relaxed).checked_sub(1) {
+            self.unready(dom as usize, now);
         }
     }
 
-    /// `cpu` now runs a task of Domain slot `next` (`None`: no Domain).
+    /// The CPU runs a task of Domain slot `next` from now on.
     #[inline(always)]
-    pub fn switched(&self, cpu: usize, next: Option<usize>, now: u64) {
-        let Some(slot) = self.running.get(cpu) else { return };
-        let prev = slot.load(Relaxed);
+    pub fn switched(&self, next: Option<usize>, now: u64) {
+        let prev = self.running.load(Relaxed);
         let want = next.filter(|&d| d < D).map_or(0, |d| d as u32 + 1);
         if prev == want {
             return;
@@ -262,7 +247,7 @@ impl<const C: usize, const D: usize, const T: usize, I: Irq> Table<C, D, T, I> {
         if want != 0 {
             self.cells[want as usize - 1].run_start(now);
         }
-        slot.store(want, Relaxed);
+        self.running.store(want, Relaxed);
     }
 
     pub fn reset(&self, dom: usize) {
@@ -271,8 +256,41 @@ impl<const C: usize, const D: usize, const T: usize, I: Irq> Table<C, D, T, I> {
         }
     }
 
-    pub fn sample(&self, dom: usize, now: u64) -> Sample {
+    pub fn read(&self, dom: usize, now: u64) -> Sample {
         self.cells.get(dom).map_or_else(Sample::default, |c| c.read(now))
+    }
+}
+
+/// The readers' side: what was last answered of each Domain slot. An edge whose clock was read before a sample was taken closes its
+/// interval short of it, and an answer never goes back.
+/// One lock over a whole answer and over a whole reset, taken before a cell's: a reader that lost the CPU with a former Domain's sum
+/// would else leave it to the slot's new one, whose pressure then reads as none until it has used as much. The queues and the switch
+/// never take it.
+pub struct Reported<const D: usize>(SpinLock<[[u64; 3]; D]>);
+
+impl<const D: usize> Reported<D> {
+    pub const fn new() -> Self {
+        Self(SpinLock::new([[0; 3]; D]))
+    }
+
+    /// Who Domain slot `dom` holds (`key`) and its sample: the sum of its cell on each CPU (`parts`), or what was answered before if
+    /// that is more. `None` for a slot nobody holds.
+    pub fn answer<K>(&self, dom: usize, key: impl FnOnce() -> Option<K>, parts: impl Iterator<Item = Sample>) -> Option<(K, Sample)> {
+        let mut all = self.0.lock();
+        let key = key()?;
+        let Some(last) = all.get_mut(dom) else { return Some((key, Sample::default())) };
+        let sum = parts.fold(Sample::default(), |a, b| Sample { some: a.some + b.some, run: a.run + b.run, busy: a.busy + b.busy });
+        *last = [last[0].max(sum.some), last[1].max(sum.run), last[2].max(sum.busy)];
+        Some((key, Sample { some: last[0], run: last[1], busy: last[2] }))
+    }
+
+    /// The slot is another Domain's: `cells` clears its cell on each CPU.
+    pub fn reset(&self, dom: usize, cells: impl FnOnce()) {
+        let mut all = self.0.lock();
+        if let Some(last) = all.get_mut(dom) {
+            *last = [0; 3];
+        }
+        cells();
     }
 }
 

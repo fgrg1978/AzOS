@@ -206,6 +206,17 @@ pub fn map_from_native(ret: i64) -> i64 {
     }
 }
 
+/// A native answer whose only failure is a user copy's, as Linux answers it: `EFAULT`, whatever kept the page out (no frame, a
+/// failed read-back, a stop). `Again`, a futex word that did not match, is the one other answer.
+pub fn copy_from_native(ret: i64) -> i64 {
+    use azos_abi::error::Status as N;
+    match N::from_syscall_ret(ret) {
+        _ if ret >= 0 => ret,
+        Some(N::Again) => -errno::EAGAIN,
+        _ => -errno::EFAULT,
+    }
+}
+
 /// A native read as a Linux read. `Eof` is a clean end, 0. Anything else goes through [`errno_from_native`].
 pub fn read_from_native(ret: i64, generic: i64) -> i64 {
     if ret == azos_abi::error::Status::Eof.to_syscall_ret() {

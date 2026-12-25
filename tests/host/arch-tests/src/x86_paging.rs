@@ -70,6 +70,18 @@ mod tests {
         assert!(!map_boot_gib(&mut pdpt, &mut pds, 0x1000, BOOT_MAP_MAX_BYTES), "past the PDPT");
     }
 
+    /// The mark is software's: the CPU ignores bits 11:9. Only text carries it, and a copy-on-write leaf keeps it.
+    #[test]
+    fn landing_pad_mark_on_text() {
+        let text = PagePerms { guarded: true, ..PagePerms::USER_RX };
+        let (plain, marked) = (make_leaf_with(0x5000, PagePerms::USER_RX, 0, true).unwrap(), make_leaf_with(0x5000, text, 0, true).unwrap());
+        assert_eq!(marked ^ plain, 1 << 10);
+        assert_eq!(perms_of(marked), text);
+        assert!(perms_of(break_cow(share_cow(marked))).guarded);
+        let data = PagePerms { guarded: true, ..PagePerms::USER_RW };
+        assert!(!perms_of(make_leaf_with(0x5000, data, 0, true).unwrap()).guarded);
+    }
+
     #[test]
     fn every_perms_constant_round_trips_at_every_leaf_level() {
         for p in ALL_PERMS {
@@ -157,6 +169,49 @@ mod tests {
         assert_eq!(b & NX, NX, "exec state survives the round trip");
     }
 
+    /// With the shadow stack no leaf a program can fill is read only and dirty, and what was written stays known.
+    /// **Mutation.** Leave D on a read-only leaf, or lose it: red.
+    #[test]
+    fn read_only_dirty_never_encoded() {
+        for user in [false, true] {
+            for (write, dirty) in [(false, false), (false, true), (true, false), (true, true)] {
+                let p = PagePerms { write, dirty, user, ..PagePerms::USER_RW };
+                let w = settled(attr_bits_with(p, true).unwrap(), true);
+                assert!(w & (RW | D) != D, "{p:?}");
+                assert_eq!(perms_of(w), p, "{p:?}");
+            }
+        }
+        let written = 0x7000 | P | RW | US | NX | A | D;
+        let shared = settled((written & !RW) | SW_COW, true);
+        assert_eq!((shared & D, is_dirty(shared), is_cow(shared)), (0, true, true));
+        let broken = break_cow(shared);
+        assert_eq!(broken, written, "the copy is writable, dirty and carries no mark");
+        assert!(!is_dirty(clear_dirty(shared)));
+        assert_eq!(settled(clear_dirty(shared) | D, true), shared, "a kernel store marks a read-only leaf the same way");
+        // Off, a word is what it was.
+        assert_eq!(settled(written & !RW, false), written & !RW);
+    }
+
+    /// The only read-only dirty leaf is the one asked for, and it is read back as what it is.
+    /// **Mutation.** Send it through `settled`: red.
+    #[test]
+    fn shadow_page_has_own_leaf() {
+        let page = PagePerms { write: false, dirty: true, guarded: true, ..PagePerms::USER_RW };
+        let leaf = |p: PagePerms| finished(p, attr_bits_with(p, true).unwrap(), true);
+        let w = leaf(page);
+        assert_eq!(w & (RW | D), D);
+        assert!(is_shadow(w));
+        assert_eq!(perms_of(w), page, "no store of ring 3 or of the kernel for it is allowed");
+        // A program that asks for write permission gets a plain page, and never the way back.
+        let open = leaf(PagePerms { write: true, ..perms_of(w) });
+        assert!(open & RW != 0 && !is_shadow(open) && !is_shadow(leaf(PagePerms { write: false, ..perms_of(open) })));
+        for other in [PagePerms { exec: true, ..page }, PagePerms { user: false, ..page }, PagePerms { guarded: false, ..page },
+                      PagePerms { dirty: false, ..page }] {
+            assert!(!is_shadow(leaf(other)) && leaf(other) & (RW | D) != D, "{other:?}");
+        }
+        assert!(!is_shadow(finished(page, attr_bits_with(page, true).unwrap(), false)), "no such page without the option");
+    }
+
     #[test]
     fn vpn_and_canonical_form_for_four_and_five_levels() {
         let va = 0xFFFF_8123_4567_8000usize;
@@ -209,6 +264,91 @@ mod tests {
             self.tables.insert(pa, [0; 512]);
             Some(pa)
         }
+    }
+
+    use isolate::{Span, Stays};
+
+    /// An image of 64 pages: entry code in two, the IDT in one, two CPUs' areas of two pages whose first is the kernel's.
+    const IMAGE: usize = KERNEL_VA_OFFSET as usize + 0x20_0000;
+    const IMAGE_PA: usize = 0x4_1000;
+
+    fn stays() -> [Span; 4] {
+        let span = |what, page: usize, pages: usize| Span { what, va: IMAGE + page * 4096, pa: IMAGE_PA + page * 4096, bytes: pages * 4096 };
+        [span(Stays::EntryText, 3, 2), span(Stays::Idt, 20, 1), span(Stays::CpuEntry, 41, 1), span(Stays::CpuEntry, 43, 1)]
+    }
+
+    /// Ring 3's root is walked whole: each leaf is a page of a span, at the span's frame, with its rights, and none is ring 3's.
+    ///
+    /// **Mutation.** Map one page more than a span has: the page after it, the kernel's own, is there, red.
+    #[test]
+    fn ring3_root_holds_only_entry() {
+        for levels in [4, 5] {
+            let (mut mem, _) = Mem::new(64);
+            let root = isolate::build(&mut mem, levels, stays()).unwrap();
+            let mut seen = Vec::new();
+            for_each_leaf(&mem, root, levels, 0..512, &mut |va, leaf| seen.push((va, leaf)));
+            assert_eq!(seen.len(), 5, "levels {levels}: {seen:x?}");
+            for (va, leaf) in seen {
+                let s = stays().into_iter().find(|s| (s.va..s.va + s.bytes).contains(&va)).unwrap_or_else(|| panic!("{va:#x} is nobody's"));
+                assert_eq!((leaf.level, leaf.phys), (0, s.pa + (va - s.va)), "{va:#x}");
+                let rights = (leaf.word & RW != 0, leaf.word & NX == 0, leaf.word & US != 0);
+                assert_eq!(rights, (s.what == Stays::CpuEntry, s.what == Stays::EntryText, false), "{:?}", s.what);
+            }
+            for hidden in [IMAGE, IMAGE + 5 * 4096, IMAGE + 40 * 4096, IMAGE + 42 * 4096, DIRECT_MAP_BASE as usize + IMAGE_PA] {
+                assert!(translate(&mem, root, levels, hidden).is_none(), "{hidden:#x} is the kernel's");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_page_is_refused() {
+        let (mut mem, _) = Mem::new(64);
+        let whole = stays()[2];
+        for bad in [Span { bytes: 0x800, ..whole }, Span { va: whole.va + 0x40, ..whole }, Span { va: 0x40_0000, ..whole }] {
+            assert_eq!(isolate::build(&mut mem, 4, [bad]), Err(WalkError::Misaligned), "{bad:x?}");
+        }
+    }
+
+    /// CR3 goes from either root to the other with one word, and back to what it was, bit 63 aside, which a read never returns.
+    ///
+    /// **Mutation.** Leave the PCID out of the flip: ring 3 walks its root with the kernel's cached entries, red.
+    #[test]
+    fn cr3_flips_both_ways() {
+        for (pcid, asid) in [(true, 0x7FF), (true, 1), (false, 0)] {
+            let kernel = make_cr3(0x1234_4000, asid, pcid);
+            let user = kernel ^ isolate::cr3_flip(pcid);
+            assert_eq!(cr3_root(user), 0x1234_5000);
+            assert_eq!(user & CR3_NOFLUSH != 0, pcid, "bit 63 is reserved without PCIDs");
+            assert_eq!(cr3_pcid(user), if pcid { asid | isolate::USER_PCID } else { 0 });
+            assert_eq!((user & !CR3_NOFLUSH) ^ isolate::cr3_flip(pcid), kernel | if pcid { CR3_NOFLUSH } else { 0 });
+        }
+        assert!(isolate::pcid_usable(true, true, true) && isolate::pcid_usable(false, false, false));
+        assert!(!isolate::pcid_usable(true, false, true), "no INVPCID");
+        assert!(!isolate::pcid_usable(true, true, false), "no CPU with both has run it");
+    }
+
+    /// A table mm hangs under the kernel's root follows once; the kernel half and an empty slot never do.
+    ///
+    /// **Mutation.** Answer true whenever the kernel's root has a table: ring 3 faults on the same address for ever, red.
+    #[test]
+    fn user_tables_follow_once() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let pair: Box<isolate::Pair> = Box::new([const { AtomicU64::new(0) }; 1024]);
+        let word = |i: usize| pair[i].load(Relaxed);
+        assert!(!isolate::follow(&pair, 2, 3), "nothing there: mm's fault");
+        pair[2].store(make_table(0x5000), Relaxed);
+        assert!(isolate::follow(&pair, 2, 3) && !isolate::follow(&pair, 2, 3));
+        assert_eq!((word(512 + 2), word(512 + 3)), (make_table(0x5000), 0));
+        pair[2].store(word(2) | A, Relaxed);
+        assert!(!isolate::follow(&pair, 2, 3), "the walker's A bit is not another table");
+        pair[511].store(make_table(0x6000), Relaxed);
+        assert!(!isolate::follow(&pair, 511, 3));
+        assert_eq!(word(1023), 0, "the kernel's image under ring 3's root");
+        let template: Box<[AtomicU64; 512]> = Box::new([const { AtomicU64::new(0) }; 512]);
+        template[511].store(make_table(0x7000), Relaxed);
+        template[0].store(make_table(0x8000), Relaxed);
+        isolate::fill_kernel_half(&pair, &template);
+        assert_eq!((word(1023), word(512)), (make_table(0x7000), 0), "the user half is the space's own");
     }
 
     #[test]
@@ -318,6 +458,16 @@ mod tests {
         assert_eq!(f(0, 34 * 4096, true, 33), Everything);
         assert_eq!(f(0, ALL, false, 33), Context);
         assert_eq!(f(0, ALL, true, 33), Everything);
+    }
+
+    #[test]
+    fn kernel_page_leaves_every_pcid() {
+        use tlb::{kernel_flush_for as f, LocalFlush::*};
+        let page = Pages { start: 0x1000, pages: 1 };
+        assert_eq!(f(0x1000, 4096, false, true, 33), Everything, "invlpg would leave the other PCIDs' copies");
+        assert_eq!(f(0x1000, 4096, true, true, 33), page, "invlpg drops a global entry whatever the PCID");
+        assert_eq!(f(0x1000, 4096, false, false, 33), page, "without PCIDs the live context is the only one");
+        assert_eq!(f(0x1000, 0, false, true, 33), Pages { start: 0x1000, pages: 0 }, "the empty request is not a flush");
     }
 
     #[test]

@@ -21,7 +21,7 @@ pub struct Relay {
 }
 
 /// This host's address on the way to `toward`; unspecified (`0.0.0.0`) while the stack has none yet (no lease).
-/// A UDP socket connected to `toward` names it without sending anything. The stack has no 127.0.0.0/8, so `rpcsrv` and the relay address each other at this address.
+/// A UDP socket connected to `toward` names it without sending anything. `rpcsrv` and the relay address each other at this address.
 pub fn own_ip(toward: SocketAddr) -> io::Result<IpAddr> {
     let probe = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0))?;
     probe.connect(toward)?;

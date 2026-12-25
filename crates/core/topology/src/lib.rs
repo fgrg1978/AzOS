@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 43;
+pub const API_LEVEL: u16 = 46;
 
 pub mod accounts;
 pub mod adopted;
@@ -81,6 +81,7 @@ pub mod paired;
 pub mod paths;
 pub mod placement;
 pub mod signed;
+pub mod ssh_key;
 pub mod state;
 mod swap_grants;
 pub mod test_signer;
@@ -183,10 +184,6 @@ pub enum AdmissionError {
     /// A row of a non-native personality (`abi = "linux"`) declares a
     /// capability other than a file, socket, pipe or launch grant.
     ForeignRowHoldsHardware,
-    /// A row with `lx_class` (a Linux driver server) holds anything but
-    /// directory trees and read-only entropy, sensor or clock endpoints.
-    #[cfg(feature = "foreign-drivers-lx")]
-    LinuxServerRowHoldsEffect,
     /// An `imports` name is empty, too long, outside `[A-Za-z0-9_-]`, or listed
     /// twice in one row.
     BadImport,
@@ -269,8 +266,6 @@ impl AdmissionError {
             Self::BadDevice => 14,
             Self::Lease(_) => 15,
             Self::ForeignRowHoldsHardware => 16,
-            #[cfg(feature = "foreign-drivers-lx")]
-            Self::LinuxServerRowHoldsEffect => 17,
             Self::BadImport => 18,
             Self::TooManyImports => 19,
             Self::UnknownImport => 20,

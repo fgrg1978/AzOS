@@ -7,4 +7,3 @@
 # `python3 tools/lint/duplication_lint.py --update`.
 # tokens	file	file
 264	kernel/src/drv_supervisor.rs	kernel/src/drv_supervisor.rs
-206	crates/core/relobj/src/lib.rs	crates/drivers/lx/loader/src/lib.rs

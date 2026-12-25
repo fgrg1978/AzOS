@@ -9,8 +9,9 @@ from its linked address. The kernel does the move; the program carries no reloca
 - The places an image has are `k * step` for `k` in `0..count`, `step` being the policy's (the kernel
   page size, or 2 MiB) raised to the page size and to the largest `p_align` of the image, and `count`
   the steps that leave the image's end under the low area (`SegLimits::low_max`, 32 MiB), plus one:
-  `elf_bounds::aslr_steps`. An image with no second place, a fixed-address image, a foreign image and an
-  image that names a system image have none and stay where they were linked.
+  `elf_bounds::aslr_steps`. An image with no second place, a fixed-address image and a foreign image have
+  none and stay where they were linked. A program that names a shared system image has the places clear of it
+  (*Shared system images*).
 - The distance of a spawn is `HMAC-SHA256(boot key, "azos-aslr-1" || spawn count)`, first 8 bytes, taken
   to a place with `elf_bounds::pick_delta` (a multiply-shift, so every place is as likely). The boot
   key is drawn from the kernel generator once it is seeded and stays in the loader.
@@ -52,7 +53,7 @@ what bounds these.
 
 ## Loading at a distance
 
-The walk (`SegWalk`, `elf_bounds::load_bias`) takes the distance as `ImageParams::aslr_delta` and checks
+The walk (`SegWalk`, `elf_bounds::load_slide`) takes the distance as `ImageParams::aslr_delta` and checks
 it before the first segment is mapped: a multiple of the page size and of every segment alignment, the
 lowest segment above the null guard, the end under the low area. Every segment address, the entry, the
 program-header address of the auxiliary vector and the break move with it. The stack, the mmap area and the
@@ -75,11 +76,63 @@ library, a text relocation or a `DT_REL` table refuses the image.
 A verified image kept for faster spawns holds frames mapped at the linked address, so while `USER_ASLR`
 is on the loader keeps none (`spawn::capture_image`).
 
+## Shared system images
+
+`SYSIMG.ELF` and `STDIMG.ELF` (Kconfig `SHARED_SYSIMAGE`) hold library code that many programs run, one sealed
+read-only copy in memory. With `USER_ASLR` the kernel picks the place of each once per boot, when it admits the file. All
+programs of a boot see an image at the same address, or its frames could not be shared; the next boot draws again.
+
+A program on an image is two blocks that move apart:
+
+| Block | Holds | Moves |
+|---|---|---|
+| image group | the image's window, then the program's own copy of the image's writable data | to the image's place, once per boot |
+| own group | the program's code, constants, data and break | by its own distance, at every launch |
+
+- **The draw.** `HMAC-SHA256(boot key, "azos-sysimage-1" || image)`, first 8 bytes, over the multiples of the policy's step in
+  `[2 MiB, 32 MiB)` that leave room for the group (`elf_bounds::image_place`). A program's own places leave out those that touch
+  the group. The linker keeps the own group under 14 MiB and the image group under 2 MiB, so there is always room on one side.
+- **The image's own addresses.** A table in the file (`DT_RELR` form) lists the read-only words that hold an address.
+  The kernel checks the file's SHA-256, then the whole table, and then moves the words while it copies the image into its frames.
+  Only after that are the frames mapped, read-only or read-execute, and nothing writes them again. An entry outside the
+  read-only part, or a word that names an address outside the group, refuses the image. The text holds no address.
+- **Calls from the program.** Each image function a program uses has one short jump in the program's text and one word in its
+  read-only relocated data. The kernel fills the word at launch with the program's other relocations. A static of the image is
+  reached through such a word too, and so are the functions the image calls in the program. Cost: a load and an indirect
+  jump per call, 24 bytes per function used, no table built at launch and no page of the image copied.
+- **Which distance a word takes.** An address in the image group, its end included, takes the image's; every other takes the
+  program's. The build links each program a second time with the blocks elsewhere, and fails if anything but the relocated words
+  differs (`tools/build/sysimage_link.py`).
+- **Which segments load.** A segment of a program is wholly in its data for the image, or clear of the whole image group, both
+  at its linked and at its loaded addresses. The kernel stores a relocation only in a page the program may write, so never in a
+  frame of an image (`uaccess::copy_to_unpublished`). The bytes of a segment also go into its text, but not into a frame
+  that programs share (`uaccess::fill_segment`).
+- **No seed, no room.** Kconfig `SYSIMAGE_PLACE_REQUIRE` decides, y above the General security level. y: the image is refused
+  (boot-chain record, reason 6), and so are the programs on it. n: it stays at its linked address, and a build above General
+  says at boot that this value is weaker. Both ways the `sysimage-place` record is Deny with the reason. With `USER_ASLR` = n
+  there is no draw and no record. The files do not change with the policy.
+- **Records.** `sysimage-place` (Admit) holds the place, the number of places and the image, and is written once the image is
+  sealed. The console says the place with Kconfig `KASLR_PRINT_SLIDE`, and with `DECISION_RECORDS_CONSOLE`, which prints every
+  record.
+
+Places of a 1 MiB group, the same on the three ISAs:
+
+| Step | Places | Bits |
+|---|---|---|
+| 4 KiB | 7,425 | 12.9 |
+| 16 KiB | 1,857 | 10.9 |
+| 64 KiB | 465 | 8.9 |
+| 2 MiB | 15 | 3.9 |
+
+One leak of an image address tells where the image is in every program until the next boot. It does not tell where any
+program's own code, stack or mappings are.
+
 ## Admission
 
 `image_frames` already counts the vDSO path apart from the image and the stack, which share upper
 tables in fact. That spare frame covers the one more last-level table a moved image can need
-(`topology-tests`: `moved_image_costs_one_table`).
+(`topology-tests`: `moved_image_costs_one_table`). A program on a system image is two moved blocks and is charged one table more
+(`moved_client_fits_budget`).
 
 ## Tests
 
@@ -88,3 +141,10 @@ draw, the unseeded boot, both relocation forms, text identical across distances,
 mmap area. The canary
 `aslr-fixed-seed-canary` makes `pick_delta` ignore its word. On a boot, the gate rows `aarch64 aslr: ...` start six
 children for each of the image, the stack, the mmap area and the vDSO and count their places.
+
+`tests/host/sched-wake-tests/src/sysimage_walk.rs`: the two blocks and the words of each, the places of both, and the refusals
+of a bad table. Its canaries are `sysimage-place-taken-canary` (a program may land on the image) and
+`sysimage-reloc-unchecked-canary` (a word may name any address). Mutants of `tools/test/mutants.tsv` load a segment that
+reaches into the window and ignore `SYSIMAGE_PLACE_REQUIRE`. `sealed_page_refuses_the_loader` in `tests/host/syscall-tests`
+tries both stores of the loader on a sealed page. The gate rows `sysimage: image moves each boot (...)` boot twice
+and compare; the runtime canary `sysimage-place-fixed` puts the images at one place every time.

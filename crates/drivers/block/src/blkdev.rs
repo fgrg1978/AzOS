@@ -567,9 +567,9 @@ pub fn set_write_observer(f: fn(u64, u32)) {
 }
 
 /// A data disk's answer. One that is dead is gone: its capabilities end.
-fn answer(disk: Disk, r: Result<(), BlockError>) -> Result<(), BlockError> {
+fn answer(l: data_disks::Life, r: Result<(), BlockError>) -> Result<(), BlockError> {
     if r == Err(BlockError::NoDevice) {
-        data_disks::gone(disk);
+        data_disks::gone(l);
     }
     r
 }
@@ -578,9 +578,9 @@ fn answer(disk: Disk, r: Result<(), BlockError>) -> Result<(), BlockError> {
 pub fn read_raw(disk: Disk, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), BlockError> {
     match disk {
         Disk::Boot => backend().submit(BlockReq { count, ..BlockReq::read(sector, buf) }),
-        Disk::Data(n) => {
-            let (hw, q) = data_disks::at(n).ok_or(BlockError::NoDevice)?;
-            answer(disk, q.read(hw, owner_now(), sector, count, buf).map_err(BlockError::from))
+        Disk::Data(l) => {
+            let d = data_disks::of(l).ok_or(BlockError::NoDevice)?;
+            answer(l, d.q.read(d.hw, owner_now(), sector, count, buf).map_err(BlockError::from))
         }
     }
 }
@@ -589,9 +589,9 @@ pub fn read_raw(disk: Disk, sector: u64, count: u32, buf: &mut [u8]) -> Result<(
 pub fn write_raw(disk: Disk, sector: u64, count: u32, buf: &[u8]) -> Result<(), BlockError> {
     match disk {
         Disk::Boot => backend().submit(BlockReq { count, ..BlockReq::write(sector, buf) }),
-        Disk::Data(n) => {
-            let (hw, q) = data_disks::at(n).ok_or(BlockError::NoDevice)?;
-            answer(disk, q.write(hw, owner_now(), sector, count, 0, buf).map_err(BlockError::from))
+        Disk::Data(l) => {
+            let d = data_disks::of(l).ok_or(BlockError::NoDevice)?;
+            answer(l, d.q.write(d.hw, owner_now(), sector, count, 0, buf).map_err(BlockError::from))
         }
     }
 }
@@ -609,7 +609,7 @@ impl Medium {
     pub fn of(disk: Disk) -> Option<Medium> {
         match disk {
             Disk::Boot => Some(Medium::Boot(Boot::observed())),
-            Disk::Data(n) => data_disks::hold(n).map(Medium::Data),
+            Disk::Data(l) => data_disks::hold(l).map(Medium::Data),
         }
     }
 
@@ -623,8 +623,8 @@ impl BlockDev for Medium {
     fn geometry(&self) -> Geometry {
         match self {
             Medium::Boot(b) => b.geometry(),
-            Medium::Data(l) => data_disks::of(*l).map_or(Geometry { sectors: 0, fua: false }, |(hw, _)| {
-                let caps = hw.caps();
+            Medium::Data(l) => data_disks::of(*l).map_or(Geometry { sectors: 0, fua: false }, |d| {
+                let caps = d.hw.caps();
                 Geometry { sectors: caps.sectors, fua: azos_limits::BLK_FUA && caps.fua }
             }),
         }
@@ -650,12 +650,8 @@ impl BlockDev for Medium {
         if req.op == BlockOp::Discard && !DISCARD {
             return Err(BlockError::Unsupported);
         }
-        let (hw, q) = data_disks::of(l).ok_or(BlockError::NoDevice)?;
-        let r = io(|| q.request(hw, owner_now(), req));
-        if r == Err(BlockError::NoDevice) {
-            data_disks::ended(l);
-        }
-        r
+        let d = data_disks::of(l).ok_or(BlockError::NoDevice)?;
+        answer(l, io(|| d.q.request(d.hw, owner_now(), req)))
     }
 }
 
@@ -672,7 +668,7 @@ pub struct RawTicket {
 pub fn raw_max_sectors(disk: Disk) -> Option<u32> {
     match disk {
         Disk::Boot => crate::queue::bound().map(|b| on_bound!(b, hw => hw.caps().max_sectors)),
-        Disk::Data(n) => data_disks::at(n).map(|(hw, _)| hw.caps().max_sectors),
+        Disk::Data(l) => data_disks::of(l).map(|d| d.hw.caps().max_sectors),
     }
 }
 
@@ -692,12 +688,12 @@ pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count
             let b = crate::queue::bound().ok_or(())?;
             on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf, start_by_ns))
         }
-        Disk::Data(n) => {
-            let (hw, q) = data_disks::at(n).ok_or(())?;
-            if write && hw.caps().block_shift != SECTOR_SHIFT {
+        Disk::Data(l) => {
+            let d = data_disks::of(l).ok_or(())?;
+            if write && d.hw.caps().block_shift != SECTOR_SHIFT {
                 return Err(());
             }
-            q.enqueue_only(hw, &BlockRequest::rw(write, sector, count, owner), buf, if start_by_ns == 0 { u64::MAX } else { start_by_ns })
+            d.q.enqueue_only(d.hw, &BlockRequest::rw(write, sector, count, owner), buf, if start_by_ns == 0 { u64::MAX } else { start_by_ns })
         }
     };
     t.map(|t| RawTicket { disk, t }).map_err(|_| ())
@@ -713,9 +709,9 @@ pub fn wait_raw(t: RawTicket) -> Result<(), BlockError> {
             let b = crate::queue::bound().ok_or(BlockError::NoDevice)?;
             on_bound!(b, hw => crate::queue::wait(hw, t.t)).result()
         }
-        Disk::Data(n) => {
-            let (hw, q) = data_disks::even_gone(n).ok_or(BlockError::NoDevice)?;
-            answer(t.disk, q.wait(hw, t.t).result())
+        Disk::Data(l) => {
+            let (hw, q) = data_disks::even_gone(l).ok_or(BlockError::NoDevice)?;
+            answer(l, q.wait(hw, t.t).result())
         }
     })
 }

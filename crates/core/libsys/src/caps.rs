@@ -53,9 +53,6 @@ pub trait Handle {
     fn give(self) -> HandleWord;
 }
 
-/// A [`Handle`] of type `T`, or a word its holder says is one.
-pub trait HandleOf<T: CapTarget>: Handle {}
-
 impl<T: CapTarget, R: Rights> Handle for Cap<T, R> {
     #[inline(always)]
     fn give(self) -> HandleWord {
@@ -63,16 +60,12 @@ impl<T: CapTarget, R: Rights> Handle for Cap<T, R> {
     }
 }
 
-impl<T: CapTarget, R: Rights> HandleOf<T> for Cap<T, R> {}
-
 impl Handle for HandleWord {
     #[inline(always)]
     fn give(self) -> HandleWord {
         self
     }
 }
-
-impl<T: CapTarget> HandleOf<T> for HandleWord {}
 
 /// The caller's `T` handle on `resource`, as a view: the table keeps the slot, so nothing closes it.
 #[inline(always)]
@@ -236,7 +229,8 @@ fn derive_words(
         d.words[2] |= (kind as u64) << (8 * i);
         d.words[3 + i] = arg;
     }
-    let copy = handle(invoke_desc(ep, ENDPOINT_DERIVE, &mut d))?;
+    // SAFETY: the words are rights, times and caveats; none is an address.
+    let copy = handle(unsafe { invoke_desc(ep, ENDPOINT_DERIVE, &mut d) })?;
     Ok((copy, if d.n_words == 1 { d.words[0] } else { 0 }))
 }
 

@@ -10,7 +10,7 @@ use azos_topology::EffectKind;
 use azos_devif::frame::{self, Meta};
 use azos_devif::{outcome, Cap, Out};
 use azos_sync::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::caller::Caller;
 
@@ -60,32 +60,46 @@ pub fn set_producer_wake(wake: fn(bool)) {
 /// Failed lends before the boot stops trying. `frame-lend-once-canary` tries once.
 pub const LEND_TRIES: u32 = if cfg!(feature = "frame-lend-once-canary") { 1 } else { 8 };
 
-/// Each attach or read that finds the pool empty tries `lend` again, one at a time, until [`LEND_TRIES`] fail.
+/// After a failed lend, calls do not lend for this long: a reader that polls cannot spend every try in one short shortage.
+pub const LEND_SPACING_MS: u64 = 1000;
+
+/// An attach or a read that finds the pool empty tries `lend` again, one at a time and [`LEND_SPACING_MS`] apart, until [`LEND_TRIES`] fail.
 pub struct Lender {
     failures: AtomicU32,
+    failed_ms: AtomicU64,
     busy: AtomicBool,
 }
 
 impl Lender {
     pub const fn new() -> Self {
-        Lender { failures: AtomicU32::new(0), busy: AtomicBool::new(false) }
+        Lender { failures: AtomicU32::new(0), failed_ms: AtomicU64::new(0), busy: AtomicBool::new(false) }
     }
 
-    /// Whether the pool is ready, lending first when empty, one lend at a time, under [`LEND_TRIES`] failures.
-    pub fn ensure(&self, ready: impl Fn() -> bool, lend: impl FnOnce()) -> bool {
+    /// Whether the pool is ready, lending first when it is empty and a lend is due by `now_ms`.
+    pub fn ensure(&self, now_ms: impl Fn() -> u64, ready: impl Fn() -> bool, lend: impl FnOnce()) -> bool {
         if ready() {
             return true;
         }
-        if self.failures.load(Ordering::Acquire) >= LEND_TRIES || self.busy.swap(true, Ordering::AcqRel) {
+        if self.busy.swap(true, Ordering::AcqRel) {
             return ready();
         }
-        lend();
-        self.busy.store(false, Ordering::Release);
-        let ok = ready();
-        if !ok {
-            self.failures.fetch_add(1, Ordering::AcqRel);
+        if self.due(now_ms()) && !ready() {
+            lend();
+            if !ready() {
+                self.failed_ms.store(now_ms(), Ordering::Relaxed);
+                self.failures.fetch_add(1, Ordering::AcqRel);
+            }
         }
-        ok
+        // Last: the next caller finds this failure counted.
+        self.busy.store(false, Ordering::Release);
+        ready()
+    }
+
+    /// Only the holder of `busy` asks.
+    fn due(&self, now_ms: u64) -> bool {
+        let failures = self.failures();
+        let waited = now_ms.saturating_sub(self.failed_ms.load(Ordering::Relaxed)) >= LEND_SPACING_MS;
+        failures < LEND_TRIES && (failures == 0 || waited)
     }
 
     /// Lends that left the pool without buffers.
@@ -101,11 +115,27 @@ pub fn lend_failures() -> u32 {
 }
 
 fn lent() -> bool {
-    LENDER.ensure(|| POOL.ready(), || {
+    LENDER.ensure(azos_time::now_ms, || POOL.ready(), || {
         if let Some(lend) = LEND.get() {
             lend();
         }
     })
+}
+
+/// Give `pool` one run of memory per buffer, asking `take` up to its first refusal. A run becomes a buffer (`keep`) only as the pool takes it; the others are dropped.
+/// `Err`: how many runs there were, too few for the readers or for a pool that takes none.
+pub fn install_runs<R>(pool: &Pool, mut take: impl FnMut() -> Option<R>, keep: impl FnMut(R) -> Option<&'static mut [u8; BYTES]>) -> Result<usize, usize> {
+    let mut runs = [const { None::<R> }; SLOTS];
+    let mut n = 0;
+    while n < SLOTS {
+        let Some(run) = take() else { break };
+        runs[n] = Some(run);
+        n += 1;
+    }
+    if n < Pool::LEAST {
+        return Err(n);
+    }
+    pool.install(runs.into_iter().flatten().filter_map(keep)).map_err(|_| n)
 }
 
 /// Attach reader `c` and wake the producers if it is the first. `false`: no buffers.

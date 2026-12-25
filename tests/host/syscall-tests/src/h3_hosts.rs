@@ -19,7 +19,7 @@ use std::rc::Rc;
 use azos_idl::{IdlError, MsgDesc, OpInfo, Transport};
 use azos_caps::cap::targets::Shm;
 use azos_ipc::memobj::{memobj_create_cap, memobj_page_phys_ref, memobj_release_cap, MemPerms, MemSpec};
-use azos_rings::region::{RingStep, SpscSlots, RING_CONS_WAIT};
+use azos_rings::region::{RingStep, SharedMap, SpscSlots, RING_CONS_WAIT};
 use azos_sched::futex::{shim_take_calls, Call, Key};
 use crate::adc_host::AdcServer;
 use crate::devices::{
@@ -431,9 +431,11 @@ fn page_slots<const W: usize>() -> u32 {
 }
 
 /// The test's view of the ring in region `r`.
-fn ring<const W: usize>(r: u32) -> SpscSlots<W> {
+fn ring<const W: usize>(r: u32) -> SpscSlots<'static, W> {
     let phys = memobj_page_phys_ref(r, 0).expect("live").expect("a page");
-    SpscSlots { base: azos_mm::addr::phys_to_virt(phys), cap: page_slots::<W>() }
+    // SAFETY: the host's memory backs the page for the process's life, and only the two ends' rings touch it.
+    let map = unsafe { SharedMap::from_mapping(azos_mm::addr::phys_to_virt(phys), azos_arch::PAGE_SIZE) };
+    SpscSlots::new(map.expect("a page"), page_slots::<W>()).expect("it fits a page")
 }
 
 fn pop_record(r: u32) -> Option<Record> {
@@ -674,7 +676,7 @@ fn a_push_wakes_a_reader_that_announced_it_sleeps() {
     pump(1);
     assert_eq!(shim_take_calls(), vec![], "a reader that is awake is not woken");
     // The reader found the ring empty and announced it.
-    let base = ring::<5>(rx_r).base;
+    let base = ring::<5>(rx_r).base();
     unsafe { (*((base + RING_CONS_WAIT) as *const core::sync::atomic::AtomicU32)).store(1, core::sync::atomic::Ordering::SeqCst) };
     pump(2);
     assert_eq!(

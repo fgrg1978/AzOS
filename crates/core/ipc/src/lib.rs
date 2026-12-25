@@ -232,8 +232,8 @@ pub fn task_exec(tid: u32, old_root: usize) {
 ///
 /// Called from `sys_fork_impl`, still running as the PARENT (no context
 /// switch has happened), so `parent_tid` is exactly `current_task_tid()` at
-/// the call site and needs no lookup. Fires before `set_task_fork_ctx`
-/// publishes the child's entry point, so the grant is visible in the
+/// the call site and needs no lookup. Fires before the child is
+/// queued (`HeldChild::release`), so the grant is visible in the
 /// child's own cap table before the child ever runs a single user
 /// instruction — no window in which the child could observe its own empty
 /// table and miss the inheritance.

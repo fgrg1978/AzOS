@@ -67,7 +67,8 @@ fn fork_keeping() -> (isize, u64) {
 /// Exits with [`FORK_STEPS`] and one bit for each promise that did not hold; [`FORK_NO_PERSONALITY`] when this kernel
 /// has no such call; any other code is a step that could not be made.
 pub fn run() -> ! {
-    let rc = azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64);
+    // SAFETY: an entry written for the state the kernel leaves at a foreign call.
+    let rc = unsafe { azos_lx_sys::foreign_entry(foreign_probe_entry as *const () as usize as u64) };
     if rc != 0 {
         sys::exit(if rc as isize == -(sys::Status::Unsupported as isize) { FORK_NO_PERSONALITY } else { 17 });
     }

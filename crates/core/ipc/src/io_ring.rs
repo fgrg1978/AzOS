@@ -33,6 +33,9 @@ mod worker;
 mod admit;
 #[path = "io_ring/restrict.rs"]
 mod restrict;
+#[path = "io_ring/left.rs"]
+mod left;
+pub(crate) use left::shed;
 #[path = "io_ring/dispatch.rs"]
 mod dispatch;
 #[path = "io_ring/pass.rs"]

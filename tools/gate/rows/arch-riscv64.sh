@@ -207,7 +207,7 @@ selftests_off_row() { # selftests_off_row <rv|arm>
     fi
     rm -f "$log.build"
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = rv ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 </dev/null >"$log" 2>&1 &
     else
@@ -347,7 +347,7 @@ gate_rows_riscv64_sdktest_row() {
         ci_kernel_check || return
         cp "$KERNEL" "$kimg"; row_disk $AZOS_OUT/build/disk-sdktest.img "$dimg"
         par_ready
-        while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         # A std program draws on the pool (`HashMap`'s keys); virtio-rng is a source besides the
         # hart's Zkr.
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 \
@@ -426,7 +426,7 @@ gate_rows_riscv64_uefi_boot() {
         cp "${code%-code.fd}-vars.fd" "$ROW_DIR/vars.fd" && chmod u+w "$ROW_DIR/vars.fd" || { bad; echo "      no vars template beside $code"; return; }
         [ "$mode" = tree ] && mach="$mach,acpi=off"
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU" -M "$mach" -smp "$smp" -m 1G -nographic -net none \
             -drive "if=pflash,unit=0,format=raw,readonly=on,file=$code" -drive "if=pflash,unit=1,format=raw,file=$ROW_DIR/vars.fd" \
             -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp </dev/null >"$log" 2>&1 &
@@ -644,7 +644,7 @@ gate_rows_core_fault_row() {
                 row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk" || { bad; return; }
             fi
             par_ready
-            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            qemu_wait
             if [ "$isa" = rv ]; then
                 "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
                     -drive file="$disk",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &

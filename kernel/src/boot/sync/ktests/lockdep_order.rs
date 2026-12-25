@@ -3,8 +3,10 @@
 
 //! The raw locks of the scheduler and the heap, and the shootdowns, reach lockdep's graph, and a shootdown under a `SpinLock` is in order.
 //! `canary=lockdep-raw-shoot`: one under `POOL_LOCK`. Lockdep reports the cycle and the runner fails the test.
+//! A lock taken with interrupts on may be tried in interrupt context, and a loop over a try is a wait there.
 
-use azos_sync::lockdep::{order_seen, ON, SECTION, SHOOT};
+use crate::ktest::ld_as_irq;
+use azos_sync::lockdep::{class_info, order_seen, IRQ_INFERENCE, ON, SECTION, SHOOT};
 use azos_sync::SpinLock;
 
 static HELD: SpinLock<u32> = SpinLock::new(0);
@@ -35,6 +37,30 @@ azos_ktest::ktest_late! {
         }
         if canary!("lockdep-raw-shoot") {
             azos_sched::scheduler::ktest_shoot_under_pool_lock();
+        }
+        Ok(())
+    }
+}
+
+static TRIED: SpinLock<u32> = SpinLock::new(0);
+static LOOPED: SpinLock<u32> = SpinLock::new(0);
+
+azos_ktest::ktest_late! {
+    // The runner fails it for the report a try in interrupt context must not leave.
+    fn lockdep_ignores_an_irq_try() {
+        if !ON || !IRQ_INFERENCE {
+            return Err("LOCKDEP or LOCKDEP_IRQ_INFERENCE is off in this ktest kernel");
+        }
+        *TRIED.lock() += 1;
+        if class_info(TRIED.lockdep_key()).is_none_or(|c| c.on_site.is_none()) {
+            return Err("the lock was not taken with interrupts on: the test proves nothing");
+        }
+        if ld_as_irq(|_| TRIED.try_lock().is_none()) {
+            return Err("a free lock refused a try");
+        }
+        ld_as_irq(|_| LOOPED.will_wait());
+        if class_info(LOOPED.lockdep_key()).is_none_or(|c| c.irq_site.is_none()) {
+            return Err("a loop over a try in interrupt context is not known as a wait");
         }
         Ok(())
     }

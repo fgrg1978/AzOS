@@ -6,6 +6,10 @@ use crate::harness::*;
 use crate::server::*;
 use crate::wire::*;
 
+/// What the crate offers for a channel (`config.rs`).
+const LOCAL_WINDOW: u32 = 64 * 1024;
+const LOCAL_MAX_PACKET: u32 = 16 * 1024;
+
 fn chan_msg(p: &[u8]) -> (u8, u32, Vec<u8>) {
     let mut r = Reader::new(p);
     let t = r.u8().unwrap();
@@ -69,7 +73,7 @@ fn typed_bytes_come_out_as_events_and_give_the_window_back() {
     cl.data(0, b"ls\n");
     exchange(&mut cl, &mut srv, &mut env);
     assert_eq!(srv.pop_event(), Some(Event::Data(b"ls\n".to_vec())));
-    // Past a quarter of the window consumed, the server tells the client.
+    // Past half of the window consumed, the server tells the client.
     let chunk = vec![b'x'; LOCAL_MAX_PACKET as usize];
     let mut sent = 0u32;
     let mut adjusted = 0u64;
@@ -93,6 +97,7 @@ fn typed_bytes_come_out_as_events_and_give_the_window_back() {
     assert!(sent as u64 <= LOCAL_WINDOW as u64 + adjusted, "the client was let send more than the window it was given");
 }
 
+/// **Canary.** Drop `len > self.recv.window` from the crate's `Channel::take_window`.
 #[test]
 fn data_over_the_window_ends_the_connection() {
     let cfg = config();
@@ -249,6 +254,44 @@ fn strict_key_exchange_refuses_any_other_message_during_the_first_exchange() {
     cl.send(&w.buf);
     exchange(&mut cl, &mut srv, &mut env);
     assert!(srv.is_closed());
+}
+
+/// How the connection fares when `packet` comes, still in the clear, between the client's ECDH_INIT and its NEWKEYS.
+fn before_newkeys(strict: bool, packet: &[u8]) -> (bool, Option<u32>) {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let mut srv = Server::new(&cfg, &mut env);
+    let mut cl = Client::new(strict);
+    for _ in 0..8 {
+        if cl.kex.as_ref().is_some_and(|k| k.theirs.is_some()) {
+            break;
+        }
+        srv.feed(&mut env, &std::mem::take(&mut cl.out));
+        let b = srv.pending().to_vec();
+        srv.advance(b.len());
+        cl.feed(&b);
+    }
+    assert!(!cl.out.is_empty() && cl.session_id.is_none(), "the ECDH_INIT is ready to go");
+    cl.send(packet);
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(cl.session_id.is_some(), "the server answered the ECDH_INIT");
+    (srv.is_closed(), cl.disconnected)
+}
+
+/// The server's NEWKEYS does not end the strict exchange, the client's does.
+/// **Canary.** Use `is_first_kex` in the crate's `Conn::is_strict_first_kex`.
+#[test]
+fn strict_refuses_ignore_before_newkeys() {
+    let mut w = Writer::new(MSG_IGNORE);
+    w.string(b"injected");
+    assert_eq!(before_newkeys(true, &w.buf), (true, Some(DISCONNECT_PROTOCOL_ERROR)));
+    assert_eq!(before_newkeys(false, &w.buf), (false, None), "a client that is not strict is served");
+}
+
+/// The same canary: the number is answered with UNIMPLEMENTED.
+#[test]
+fn strict_refuses_unknown_before_newkeys() {
+    assert_eq!(before_newkeys(true, &[0xee, 1, 2, 3]), (true, Some(DISCONNECT_PROTOCOL_ERROR)));
 }
 
 #[test]
@@ -428,15 +471,6 @@ fn two_connections_have_different_ephemeral_keys_and_session_ids() {
 }
 
 #[test]
-fn the_server_speaks_first_with_its_version_and_kexinit() {
-    let cfg = config();
-    let mut env = TestEnv::default();
-    let srv = Server::new(&cfg, &mut env);
-    assert!(srv.pending().starts_with(b"SSH-2.0-AzOS_1\r\n"));
-    assert!(srv.pending().len() > 100);
-}
-
-#[test]
 fn a_peer_that_is_not_ssh_2_is_dropped() {
     for line in [&b"GET / HTTP/1.1\r\n"[..], b"SSH-1.5-ancient\r\n", b"\x16\x03\x01\x02\x00\x01\x00\x01\xfc\x03\x03\n"] {
         let cfg = config();
@@ -452,28 +486,44 @@ fn a_version_line_that_never_ends_is_dropped() {
     let cfg = config();
     let mut env = TestEnv::default();
     let mut srv = Server::new(&cfg, &mut env);
-    srv.feed(&mut env, &vec![b'S'; 300]);
+    srv.feed(&mut env, &[&b"SSH-2.0-"[..], &[b'S'; 300]].concat());
     assert!(srv.is_closed());
 }
 
 #[test]
-fn the_version_line_may_arrive_in_pieces_and_end_in_a_bare_newline() {
+fn version_arrives_in_pieces() {
     let cfg = config();
     let mut env = TestEnv::default();
     let mut srv = Server::new(&cfg, &mut env);
-    for piece in [&b"SSH-2"[..], b".0-pieces", b"\n"] {
+    for piece in [&b"SSH-2"[..], b".0-pieces", b"\r", b"\n"] {
         srv.feed(&mut env, piece);
     }
     assert!(!srv.is_closed());
 }
 
+/// RFC 4253 section 4.2: the line ends in CR LF, and 1.99 is what a server says, not a client.
 #[test]
-fn ssh_1_99_is_taken_as_2_0() {
+fn other_version_lines_are_refused() {
+    for line in [&b"SSH-1.99-compat\r\n"[..], b"SSH-2.0-bare\n"] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let mut srv = Server::new(&cfg, &mut env);
+        srv.feed(&mut env, line);
+        assert!(srv.is_closed(), "{line:?}");
+    }
+}
+
+/// The client says nothing: it gets our version, then our KEXINIT.
+#[test]
+fn server_speaks_first() {
     let cfg = config();
     let mut env = TestEnv::default();
     let mut srv = Server::new(&cfg, &mut env);
-    srv.feed(&mut env, b"SSH-1.99-compat\r\n");
-    assert!(!srv.is_closed());
+    assert_eq!(srv.pending(), b"SSH-2.0-AzOS_1\r\n");
+    let n = srv.backlog();
+    srv.advance(n);
+    assert!(srv.backlog() > 100);
+    assert_eq!(srv.pending()[5], MSG_KEXINIT);
 }
 
 #[test]
@@ -518,8 +568,10 @@ fn requests_that_are_not_offered_are_refused_and_recorded() {
     let cfg = config();
     let mut env = TestEnv::default();
     let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
-    for kind in [&b"subsystem"[..], b"x11-req", b"auth-agent-req@openssh.com", b"no-such-thing"] {
-        cl.channel_request(0, kind, true, &[]);
+    let mut name = Writer::default();
+    name.string(b"sftp");
+    for (kind, rest) in [(&b"subsystem"[..], &name.buf[..]), (b"x11-req", b""), (b"auth-agent-req@openssh.com", b""), (b"no-such-thing", b"")] {
+        cl.channel_request(0, kind, true, rest);
         exchange(&mut cl, &mut srv, &mut env);
         cl.take_type(MSG_CHANNEL_FAILURE);
         let d = env.decisions.last().unwrap();
@@ -536,8 +588,8 @@ fn requests_that_are_not_offered_are_refused_and_recorded() {
     assert_eq!(env.decisions.len(), n + 1);
     assert_eq!(env.decisions.last().unwrap().subject, b"env");
     // A request that wants no reply gets none.
-    cl.channel_request(0, b"signal", false, &[]);
-    cl.channel_request(0, b"subsystem", false, &[]);
+    cl.channel_request(0, b"signal", false, &name.buf);
+    cl.channel_request(0, b"subsystem", false, &name.buf);
     exchange(&mut cl, &mut srv, &mut env);
     assert!(cl.got.is_empty());
 }
@@ -598,15 +650,16 @@ fn eof_and_close_from_the_client_end_the_channel_cleanly() {
 }
 
 #[test]
-fn a_message_for_a_channel_that_is_not_open_ends_the_connection() {
+fn stray_channel_data_is_ignored() {
     let cfg = config();
     let mut env = TestEnv::default();
     let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
-    let mut w = Writer::new(MSG_CHANNEL_DATA);
-    w.u32(3).string(b"x");
-    cl.send(&w.buf);
+    srv.pop_event();
+    cl.data(3, b"x");
+    cl.data(0, b"y");
     exchange(&mut cl, &mut srv, &mut env);
-    assert!(srv.is_closed());
+    assert_eq!(srv.pop_event(), Some(Event::Data(b"y".to_vec())));
+    assert!(!srv.is_closed());
 }
 
 #[test]
@@ -679,7 +732,6 @@ fn a_client_that_does_not_read_is_not_read_from_without_bound() {
     srv.advance(b.len());
     assert!(srv.wants_input(), "reading resumes once the replies are sent");
 }
-
 
 /// Reason 3 is "the method is not allowed", and a request names the user who made it.
 /// **Canary.** `sshd-seal-canary`: no refusal carries a report.

@@ -3,7 +3,7 @@
 //! What accepted keyboards type while a code is on the trusted screen (`crates/drivers/input/src/vouch.rs`).
 
 use super::vouch::{digits, Pause, PAUSE_MS, Question, Verdict, Vouch};
-use azos_input_wire::event::{EV_KEY, EV_REL, KEY_A, KEY_LEFTALT, KEY_RIGHTCTRL};
+use azos_input_wire::event::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, KEY_A, KEY_LEFTALT, KEY_RIGHTCTRL};
 
 const KEY_4: u16 = 5;
 const KEYPAD_7: u16 = 71;
@@ -25,6 +25,20 @@ fn chorded_digit_reaches_no_program() {
     assert!(!k.key(EV_REL, KEY_4, 1));
     assert!(k.take().eq([(b'4', true), (b'7', false)]));
     assert_eq!(k.take().count(), 0, "taken once");
+}
+
+/// A mouse works at once and a driver in ring 3 may speak for it, so no button is a person's word.
+/// Mutation: take a code that is no digit for one.
+#[test]
+fn buttons_confirm_nothing() {
+    let k = Vouch::new();
+    k.watch(true);
+    k.key(EV_KEY, KEY_RIGHTCTRL, 1);
+    k.key(EV_KEY, KEY_LEFTALT, 1);
+    for button in [BTN_LEFT, BTN_RIGHT] {
+        assert_eq!(stroke(&k, button), [false; 3], "programs get it");
+    }
+    assert_eq!(k.take().count(), 0);
 }
 
 /// The code left the screen under a key that was down.

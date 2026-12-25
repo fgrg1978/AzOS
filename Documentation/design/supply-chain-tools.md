@@ -149,7 +149,7 @@ What the file says:
 | Table | Setting |
 |-------|---------|
 | `graph` | Checked for four targets: `riscv64imac-unknown-none-elf`, `aarch64-unknown-none-softfloat`, `x86_64-unknown-none`, `aarch64-apple-darwin`, so a dependency that exists for only one of them cannot slip in. |
-| `licenses` | Allowed: MIT, BSD-3-Clause, BSD-2-Clause, ISC, Unicode-3.0, Zlib, CC0-1.0. The project is licensed `Apache-2.0 OR GPL-2.0-only`, so every dependency must be usable under both: a dependency licensed Apache-2.0 alone is refused, and `MIT OR Apache-2.0` passes through its MIT option. Workspace crates are `publish = false` and skipped. The confidence threshold is 0.8. |
+| `licenses` | Allowed: MIT, BSD-3-Clause, BSD-2-Clause, ISC, Unicode-3.0, Zlib, CC0-1.0, 0BSD. The project is licensed `Apache-2.0 OR GPL-2.0-only`, so every dependency must be usable under both: a dependency licensed Apache-2.0 alone is refused, and `MIT OR Apache-2.0` passes through its MIT option. Workspace crates are `publish = false` and skipped. The confidence threshold is 0.8. |
 | `bans` | Wildcard version requirements are denied (path dependencies between workspace crates are allowed); multiple versions of a crate only warn. `openssl`, `openssl-sys` and `ring` are banned: the project uses pure-Rust cryptography, and `ring` brings assembly that would need vetting per ISA. |
 | `sources` | Unknown registries and unknown git sources are denied; only the crates.io index is allowed. |
 | `advisories` | Yanked crates denied; the RustSec database is read from `~/.cargo/advisory-db`. An advisory that does not apply to any AzOS build is ignored only through the `ignore` list of the `[advisories]` block, which gives each one its reason. Most concern the vendored TLS provider: `userspace/lib/tls` and `userspace/lib/quic` build every configuration from `azos_tls::provider()`, which keeps only X25519 key exchange, Ed25519 signature checks and Ed25519 private keys, and the host tests in `tests/host/tls-tests` and `tests/host/quic-tests` check that RSA private keys, NIST-curve key exchange and ECDSA keys and signatures are refused. |
@@ -178,8 +178,9 @@ Source: `deny.toml`, `tools/gate/gate_tier.sh`, `userspace/lib/tls-probe/vendor.
 programs that use the standard library and have registry dependencies (the TLS
 and QUIC programs under `userspace/`). It holds what the lockfile of
 `userspace/lib/tls-probe` names (rustls with the RustCrypto provider and
-`quinn-proto` with its dependencies) plus the dependencies of the toolchain's
-own `std` workspace, because `-Zbuild-std` resolves them through the same
+`quinn-proto` with its dependencies), what the lockfiles of the ported programs
+(`third_party/ports`) and of the SSH server (`userspace/services/sshd`) name, and the
+dependencies of the toolchain's own `std` workspace, because `-Zbuild-std` resolves them through the same
 replacement. The second half moves with `rust-toolchain.toml`: a toolchain
 change means regenerating the tree.
 
@@ -219,7 +220,7 @@ the `files` map lists what is on disk.
 `pruned` flag against the pin (a line missing from either side is an error);
 every file listed in `.cargo-checksum.json` against its SHA-256; and the files on
 disk against the checksum file (a file that is not listed is an error). It then
-runs `cargo metadata --offline --locked` over the probe's manifest with the
+runs `cargo metadata --offline --locked` over each of those manifests with the
 vendor source configured and runs `cargo deny` with `licenses`, `bans` and
 `sources` (and `advisories` when the database is present).
 
@@ -234,7 +235,7 @@ Source: `third_party/VENDOR_PIN`, `userspace/lib/tls-probe/vendor.py`
 ## Licence headers: `REUSE.toml` and `tools/lint/spdx_headers.py`
 
 Every tracked source file (`.rs`, `.S`, `.ld`, `.py`, `.sh`, `.mk`, `Makefile`)
-outside `third_party/` and `crates/drivers/lx/glue/` carries an `SPDX-License-Identifier` and `SPDX-FileCopyrightText` header.
+outside `third_party/` carries an `SPDX-License-Identifier` and `SPDX-FileCopyrightText` header.
 `tools/lint/spdx_headers.py` adds a missing one; with `--check` it writes nothing,
 lists the files that lack one and exits 1, which is a row of the gate's first
 tier.
@@ -244,8 +245,7 @@ without a header of its own (documentation, data, images, keys, lock files) gets
 the project licence. Later tables label other material, and when several tables
 match a file the last one wins, as the REUSE specification says:
 
-- `crates/drivers/lx/glue/**` is GPL-2.0-only, the relibc patches under
-  `userspace/lib/relibc-azos/patches/` are MIT and the Raspberry Pi device-tree
+- The Raspberry Pi device-tree
   fixtures derived from Linux are GPL-2.0-only.
 - Between the `# BEGIN third-party packages` and `# END third-party packages`
   markers, `spdx_headers.py` writes one table per package under
@@ -273,11 +273,12 @@ and build dependencies, procedural macros and a dependency whose `cfg` no AzOS
 target satisfies; what a `cfg` leaves open counts as satisfied. The x86_64 PC
 boot partition also carries Limine's licence as `LIMINE.TXT`.
 
-That no GPL-only source or symbol leaves `crates/drivers/lx/glue/` and
-`third_party/` is checked by `tools/lint/lx_license_lint.py` ([linux.md](../linux.md)).
+`tools/lint/third_party_lint.py` checks that every source outside `third_party/`
+offers `Apache-2.0`, that none includes a Linux kernel header, and that each
+submodule is at its pin.
 
 Source: `REUSE.toml` (path, precedence and order of the tables),
 `tools/lint/spdx_headers.py` (`reuse_block`, `missing_texts`, `notices`, `image_notice`,
 `third_party`), `NOTICE`, `mk/images.mk` (`volume_notices`,
 the `THIRD-PARTY.txt` rule), `mk/system.mk`, `mk/qemu.mk` (`x86-pc-esp`),
-`tools/gate/gate_tier.sh`, `tools/lint/lx_license_lint.py`.
+`tools/gate/gate_tier.sh`, `tools/lint/third_party_lint.py`.

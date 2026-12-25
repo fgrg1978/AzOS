@@ -17,3 +17,6 @@ azos_input_wire = { workspace = true }
 [features]
 # Host canary only: a code typed without Ctrl and Alt answers yes.
 question-open-digits-canary = []
+
+[lints]
+workspace = true

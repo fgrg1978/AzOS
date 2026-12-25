@@ -413,6 +413,15 @@ mod tests {
         }
     }
 
+    /// Mutant: `devhost-resume-answered`.
+    #[test]
+    fn a_resume_is_refused() {
+        let (h, pwm) = host();
+        assert!(h.bind(None, &PLACE).is_ok() && h.quiesce().is_ok());
+        pwm.take();
+        assert_eq!((h.resume(), pwm.take()), (Err(HostError::NotBound), vec![]));
+    }
+
     /// `reset` takes the device to its power-on state (silent), and `unbind` issues nothing.
     #[test]
     fn reset_silences_and_unbind_issues_nothing() {

@@ -31,6 +31,11 @@ fn contained() -> i64 {
     Status::Contained.to_syscall_ret()
 }
 
+/// What a call answers once it reaches [`UNMAPPED`].
+fn fault() -> i64 {
+    azos_abi::error::Status::Fault.to_syscall_ret()
+}
+
 /// Puts back every process static a test here can touch, panic or not.
 struct Scene {
     tid: u32,
@@ -205,10 +210,10 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), -1, "recvfrom");
 
     azos_caps::cap::degraded_set(false);
-    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), -1, "send did not reach its copy");
-    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), -1, "sendto did not reach its copy");
-    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), -1, "sendto did not reach its address");
-    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 24, u64::MAX), -1, "connect did not reach its address");
+    assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), fault(), "send did not reach its copy");
+    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, 0), fault(), "sendto did not reach its copy");
+    assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), fault(), "sendto did not reach its address");
+    assert_eq!(sys_connect_syscall(fd, UNMAPPED, 24, u64::MAX), fault(), "connect did not reach its address");
 
 }
 
@@ -1171,14 +1176,14 @@ fn a_contained_engine_writes_only_its_companion_socket() {
     let other_cap = held::<Socket>(s.tid, CapPerms::RW_DELEGATE, other_stream as u32);
 
     azos_caps::cap::degraded_set(true);
-    assert_eq!(sys_send_syscall(link, UNMAPPED, 4, 0), -1, "the companion socket was refused");
-    assert_eq!(sys_sendto_syscall(link, UNMAPPED, 4, 0), -1, "sendto on the companion socket was refused");
-    assert_eq!(sys_send_typed(link_cap, UNMAPPED, 4), -1, "typed send on the companion socket was refused");
+    assert_eq!(sys_send_syscall(link, UNMAPPED, 4, 0), fault(), "the companion socket was refused");
+    assert_eq!(sys_sendto_syscall(link, UNMAPPED, 4, 0), fault(), "sendto on the companion socket was refused");
+    assert_eq!(sys_send_typed(link_cap, UNMAPPED, 4), fault(), "typed send on the companion socket was refused");
     assert_eq!(sys_send_syscall(other_stream, UNMAPPED, 4, 0), contained(), "another stream socket");
     assert_eq!(sys_send_typed(other_cap, UNMAPPED, 4), contained(), "typed send, another stream socket");
     assert_eq!(sys_send_syscall(datagram, UNMAPPED, 4, 0), contained(), "a datagram socket");
     // A connect: the address is read, so it must be the companion's.
-    assert_eq!(sys_connect_syscall(other_stream, UNMAPPED, 24, u64::MAX), -1, "the holder's connect did not reach its address");
+    assert_eq!(sys_connect_syscall(other_stream, UNMAPPED, 24, u64::MAX), fault(), "the holder's connect did not reach its address");
     assert_eq!(sys_connect_syscall(datagram, UNMAPPED, 24, u64::MAX), contained(), "connect of a datagram socket");
 
     map_scratch();

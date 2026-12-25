@@ -13,6 +13,8 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_coreutils = { path = "../../../userspace/lib/coreutils" }
 
 [features]
+# The six commands from uutils in one image (Kconfig UUTILS_ONE).
+one-command-image = []
 # Host canary: omit the counted move tail from the encoded request.
 spawn-copy-tail-canary = []
 # `jail.rs`: a jail without `-w` is writable (`jail_defaults_to_read_only` goes red).

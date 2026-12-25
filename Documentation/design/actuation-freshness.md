@@ -82,8 +82,7 @@ learns that by a refusal, not by a stale sample passing.
 ### Which streams are stamped
 
 Streams whose producer side is kernel code: a kernel driver, and the kernel's
-republication of what a ring-3 or Linux driver hands it. See "Ring-3 and Linux
-drivers". A ring that a ring-3 task produces into directly, with no kernel
+republication of what a ring-3 driver hands it. See "Ring-3 drivers". A ring that a ring-3 task produces into directly, with no kernel
 entry, is not stamped (a syscall for authority and sleeping only; data moves
 without one), and its samples cannot be cited: they resolve to nothing.
 
@@ -218,11 +217,11 @@ Time is the monotonic clock in nanoseconds (never the wall clock, which steps).
 * A bound exactly equal to the age is fresh (the bound is inclusive).
 * An effect that cites nothing has no clock dependence.
 
-## Ring-3 and Linux drivers
+## Ring-3 drivers
 
-The stamp is applied at the kernel's queue boundary, which for a ring-3 or Linux
+The stamp is applied at the kernel's queue boundary, which for a ring-3
 driver is where the kernel takes the sample from the driver (the driver's reply
-to the `Sensor` interface, the Linux bridge's delivery) and publishes it into
+to the `Sensor` interface) and publishes it into
 the stream. The driver's own timestamp is not the stamp.
 
 What that means, stated plainly: the age is counted from the moment the kernel
@@ -234,8 +233,7 @@ A ring that a ring-3 driver writes directly into the consumer's mapping is not a
 stamped stream and cannot be cited.
 
 The device generation moves with the kernel's view of the device: a ring-3
-driver that restarts, or a Linux driver whose device the bridge re-probes, bumps
-it, so samples from before the restart are refused even though the driver's own
+driver that restarts bumps it, so samples from before the restart are refused even though the driver's own
 state reset invisibly.
 
 ## Kconfig and tests

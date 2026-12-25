@@ -61,13 +61,57 @@
 //! p.push(1);
 //! assert_eq!(c.pop(), Some(1));
 //! ```
+//!
+//! A ring over shared memory is cut from a mapping. A number does not make one:
+//!
+//! ```compile_fail,E0560
+//! #![forbid(unsafe_code)]
+//! use azos_rings::region::SpscRing;
+//! let ring = SpscRing { base: 0x1000, cap: 8 };
+//! ```
+//!
+//! nor does one grow past what was checked:
+//!
+//! ```compile_fail,E0451
+//! #![forbid(unsafe_code)]
+//! use azos_rings::region::SpscRing;
+//! fn grow(ring: SpscRing<'_>) -> SpscRing<'_> {
+//!     SpscRing { cap: 1 << 20, ..ring }
+//! }
+//! ```
+//!
+//! nor can a crate without unsafe code call the constructor:
+//!
+//! ```compile_fail
+//! #![forbid(unsafe_code)]
+//! use azos_rings::region::SharedMap;
+//! let map: Option<SharedMap<'static>> = unsafe { SharedMap::from_mapping(0x1000, 4096) };
+//! ```
+//!
+//! The control: such a crate uses a mapping it was given.
+//!
+//! ```
+//! #![forbid(unsafe_code)]
+//! use azos_rings::region::{RingStep, SharedMap, SpscRing};
+//! fn put(map: SharedMap<'_>) -> Option<RingStep> {
+//!     Some(SpscRing::new(map, 8)?.try_push(1))
+//! }
+//! let _ = put;
+//! ```
 
+#[cfg(test)]
+#[path = "../../../../crates/core/channel/src/lib.rs"]
+mod azos_channel;
+#[cfg(test)]
+mod channel;
 #[cfg(test)]
 mod log_model;
 #[cfg(test)]
 mod model;
 #[cfg(test)]
 mod record;
+#[cfg(test)]
+mod shape;
 #[cfg(test)]
 mod slot_model;
 #[cfg(test)]
@@ -308,12 +352,14 @@ mod tests {
 
     #[test]
     fn queue_is_a_region_ring() {
-        use azos_rings::region::{RingStep, SpscRing};
+        use azos_rings::region::{RingStep, SharedMap, SpscRing};
         // The queue's own address is a ring base: the region's view reads what
         // the queue pushed and the queue pops what the region view pushed, so
         // the two forms are one protocol over one layout, not two look-alikes.
         let q = Queue::<u64, 8>::new(Full::Backpressure);
-        let ring = SpscRing { base: &q as *const _ as usize, cap: 8 };
+        // SAFETY: `q` outlives the ring, and both views are the same atomics.
+        let map = unsafe { SharedMap::from_mapping(&q as *const _ as usize, size_of_val(&q)) }.unwrap();
+        let ring = SpscRing::new(map, 8).unwrap();
         let mut p = q.producer().unwrap();
         let mut c = q.consumer().unwrap();
         assert_eq!(p.push(7), Push::Pushed);
@@ -471,10 +517,12 @@ mod tests {
     }
 
     /// A 64-byte-aligned region for a byte ring of `cap` bytes.
-    fn stream(cap: u32) -> (Vec<u64>, azos_rings::region::SpscStream) {
+    fn stream(cap: u32) -> (Vec<u64>, azos_rings::region::SpscStream<'static>) {
         let mem = vec![0u64; (azos_rings::region::SpscStream::bytes(cap) + 64) / 8];
         let base = (mem.as_ptr() as usize + 63) & !63;
-        let r = azos_rings::region::SpscStream { base, cap };
+        // SAFETY: the vector is returned beside the ring, never resized, and only the ring touches it.
+        let map = unsafe { azos_rings::region::SharedMap::from_mapping(base, azos_rings::region::SpscStream::bytes(cap)) }.unwrap();
+        let r = azos_rings::region::SpscStream::new(map, cap).unwrap();
         r.init();
         (mem, r)
     }
@@ -530,7 +578,7 @@ mod tests {
         // The indices are u32 byte counters: push the head past 2^32 worth of
         // bytes in small steps by pre-setting both near the limit.
         let (_m, r) = stream(16);
-        let w = |off: usize, v: u32| unsafe { (*((r.base + off) as *const AtomicU32)).store(v, Ordering::Relaxed) };
+        let w = |off: usize, v: u32| unsafe { (*((r.base() + off) as *const AtomicU32)).store(v, Ordering::Relaxed) };
         w(azos_rings::region::RING_HEAD, u32::MAX - 5);
         w(azos_rings::region::RING_TAIL, u32::MAX - 5);
         assert_eq!(r.write(&[9u8; 12]).0, 12, "crosses u32::MAX");

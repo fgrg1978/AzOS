@@ -190,6 +190,9 @@ impl DmaDomain for Shifted {
 }
 
 /// Successful waits finish in a few polls; the ones that must expire do so in tens of milliseconds.
+/// An ABAR that holds all 32 port blocks.
+const ABAR_LEN: u64 = 0x1100;
+
 const BUDGETS: Budgets = Budgets {
     handoff_us: 200_000,
     reset_us: 200_000,
@@ -532,7 +535,8 @@ impl Inner {
             P_CLBU => p.clbu,
             P_FB => p.fb,
             P_FBU => p.fbu,
-            P_IS => p.is,
+            // PCS shows DIAG.X.
+            P_IS => p.is | if p.serr & SERR_DIAG_X != 0 { 1 << 6 } else { 0 },
             P_IE => p.ie,
             P_CMD => p.cmd,
             P_SERR => p.serr,
@@ -1300,7 +1304,7 @@ fn pattern(sector: u64) -> u8 {
 }
 
 fn new_ahci(m: &Mock, irq: bool) -> Ahci<Mock> {
-    Ahci::attach(m.clone(), u64::MAX, &COHERENT, irq, BUDGETS).expect("attach")
+    Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, irq, BUDGETS).expect("attach")
 }
 
 fn data_cmd(op: HwOp, lba: u64, sectors: u32, segs: &[&[u8]]) -> HwCmd<'static> {
@@ -1569,7 +1573,7 @@ fn a_controller_with_no_disk_is_not_used() {
         m.ports[1].present = true;
         m.ports[1].atapi = true;
     });
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
+    assert!(matches!(Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
     m.with(|m| assert!(m.ports.iter().all(|p| !p.running && p.cmd & CMD_FRE == 0)));
     expect(&m, 0);
 }
@@ -1577,7 +1581,7 @@ fn a_controller_with_no_disk_is_not_used() {
 /// `ask` over the disks of `m`: takes the ports in `mine`, and what it was asked.
 fn attach_asked(m: &Mock, which: Which, mine: &[u8]) -> (Result<Ahci<Mock>, AhciError>, Vec<Option<u8>>) {
     let mut asked = Vec::new();
-    let r = Ahci::attach_asked(m.clone(), u64::MAX, &COHERENT, false, BUDGETS, which, |disk: Option<&Ahci<Mock>>| {
+    let r = Ahci::attach_asked(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS, which, |disk: Option<&Ahci<Mock>>| {
         let port = disk.map(|a| a.port());
         asked.push(port);
         port.is_some_and(|p| mine.contains(&p))
@@ -1656,13 +1660,45 @@ fn a_port_that_does_not_stop_keeps_its_page_to_itself() {
     assert_eq!(read(&hw, 9, 1), (HwStatus::Ok, m.disk(9, 1)));
 }
 
+/// A lying HBA: `PI` names a port whose block lies past the ABAR. That port is never programmed, and an ABAR smaller than
+/// the global registers refuses the controller before the first write. Canary `ahci-port-past-bar-canary`.
+#[test]
+fn port_past_abar_ignored() {
+    assert_eq!(ports_inside(u32::MAX, 0x1100), u32::MAX);
+    assert_eq!(ports_inside(u32::MAX, 0x1000), 0x3fff_ffff, "4 KiB ABAR: ports 30 and 31 lie past it");
+    assert_eq!(ports_inside(0b111, 0x1ff), 0b1);
+    assert_eq!(ports_inside(0b100, 0x200), 0);
+
+    let m = Mock::new(3, 2, 16);
+    assert!(matches!(Ahci::attach(m.clone(), 0x200, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
+    m.with(|m| {
+        let p = &m.ports[2];
+        assert_eq!((p.clb, p.clbu, p.fb, p.fbu, p.cmd), (0, 0, 0, 0, 0), "port 2 lies past the ABAR");
+    });
+
+    let m = Mock::new(1, 0, 16);
+    assert!(matches!(Ahci::attach(m.clone(), 0xff, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::RegistersOutsideBar)));
+    m.with(|m| assert_eq!((m.ghc, m.resets), (0, 0), "nothing written"));
+
+    // Nor when the ports past a first disk are looked at for another.
+    let m = Mock::new(3, 0, 16);
+    m.with(|m| m.ports[2].present = true);
+    let mut asked = Vec::new();
+    let r = Ahci::attach_asked(m.clone(), 0x200, u64::MAX, &COHERENT, false, BUDGETS, Which::Every, |disk: Option<&Ahci<Mock>>| {
+        asked.push(disk.map(|a| a.port()));
+        true
+    });
+    assert_eq!((r.expect("the disk of port 0").port(), asked), (0, vec![Some(0)]));
+    m.with(|m| assert_eq!((m.ports[2].clb, m.ports[2].fb, m.ports[2].cmd), (0, 0, 0), "port 2 lies past the ABAR"));
+}
+
 /// A disk that is not driveable fails attach, and the port is stopped again.
 /// Canary: drop `teardown()` in `attach`.
 #[test]
 fn a_disk_the_driver_cannot_drive_stops_the_port_again() {
     let m = Mock::new(1, 0, 16);
     m.with(|m| m.lba48 = false);
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Format(_))));
+    assert!(matches!(Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Format(_))));
     m.with(|m| {
         assert!(!m.ports[0].running, "the port was left running");
         assert_eq!(m.resets, 2, "bring-up reset, then teardown reset");
@@ -1683,7 +1719,7 @@ fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
             m.hr_stuck_after = stuck.then_some(1);
         });
         let before = azos_mm::pmm::freed_pages().len();
-        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Identify(_))));
+        assert!(matches!(Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Identify(_))));
         azos_mm::pmm::freed_pages().len() - before
     };
     assert!(hang(false) > 0, "a stopped HBA's pages were not given back");
@@ -1696,7 +1732,7 @@ fn a_failed_bring_up_keeps_its_pages_when_the_hba_did_not_stop() {
             m.stop_stuck = stuck;
         });
         let before = azos_mm::pmm::freed_pages().len();
-        assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
+        assert!(matches!(Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::NoDisk)));
         azos_mm::pmm::freed_pages().len() - before
     };
     assert_eq!(empty(false), 1, "the command list page was not given back");
@@ -1723,7 +1759,7 @@ fn the_hba_is_taken_from_the_firmware_before_it_is_reset() {
         m.bohc = 1;
         m.handoff_polls = u32::MAX;
     });
-    assert!(matches!(Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Handoff)));
+    assert!(matches!(Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS), Err(AhciError::Handoff)));
     m.with(|m| assert_eq!(m.resets, 0));
 }
 
@@ -1737,13 +1773,13 @@ fn an_hba_without_64bit_addressing_is_given_memory_below_4gib() {
         let m = Mock::new(1, 0, 16);
         m.with(|m| m.cap &= !CAP_S64A);
         azos_mm::pmm::use_low_phys(false);
-        let r = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS);
+        let r = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS);
         assert!(matches!(r, Err(AhciError::NoMemory)), "a 32-bit HBA was given pages above 4 GiB");
 
         azos_mm::pmm::use_low_phys(true);
         let m = Mock::new(1, 0, 16);
         m.with(|m| m.cap &= !CAP_S64A);
-        let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, BUDGETS).expect("low pages");
+        let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, BUDGETS).expect("low pages");
         azos_mm::pmm::use_low_phys(false);
         m.with(|m| {
             let p = &m.ports[0];
@@ -1778,7 +1814,7 @@ fn read_every_slot(hw: &Ahci<Mock>, m: &Mock) -> usize {
 fn hba_sees_only_mapped_addresses() {
     let dom = Shifted::new(true);
     let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
-    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS).expect("attach");
     let slots = read_every_slot(&hw, &m);
     let bytes: Vec<u8> = (0..8 * SECTOR).map(|i| (i % 253) as u8).collect();
     assert_eq!(run(&hw, &data_cmd(HwOp::Write, 3000, 8, &[&bytes])).0, HwStatus::Ok);
@@ -1807,7 +1843,7 @@ fn hba_sees_only_mapped_addresses() {
 fn enable_precedes_first_hba_dma() {
     let dom = Shifted::new(true);
     let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
-    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS).expect("attach");
     assert_eq!(dom.enables(), 1);
     let at_enable = dom.maps_at_enable.load(Ordering::Relaxed);
     assert!(at_enable >= 1 && dom.maps() > at_enable, "slot pages mapped after enable: {at_enable} of {}", dom.maps());
@@ -1824,7 +1860,7 @@ fn failed_attach_unmaps_before_free() {
         let m = Mock::new(1, 0, 16).behind(dom);
         m.with(setup);
         let before = azos_mm::pmm::freed_pages().len();
-        let r = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).err();
+        let r = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS).err();
         let freed = azos_mm::pmm::freed_pages().len() - before;
         expect(&m, 0);
         assert!(dom.maps() > 0, "nothing was mapped");
@@ -1846,7 +1882,7 @@ fn hba32_bus_stays_below_4gib() {
         let dom = Shifted::new(honest);
         let m = Mock::new(1, 0, 16).behind(dom);
         m.with(|m| m.cap &= !CAP_S64A);
-        let r = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS);
+        let r = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS);
         azos_mm::pmm::use_low_phys(false);
         assert!(matches!(r, Err(AhciError::NoMemory)), "honest {honest}: a 32-bit HBA got {:?}", r.as_ref().err());
         m.with(|m| {
@@ -1861,7 +1897,7 @@ fn hba32_bus_stays_below_4gib() {
 
         let dom = Shifted::new(honest);
         let m = Mock::new(1, 0, 16).behind(dom);
-        let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("64-bit HBA");
+        let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS).expect("64-bit HBA");
         assert_eq!(read(&hw, 5, 2), (HwStatus::Ok, m.disk(5, 2)));
         expect(&m, 0);
     }
@@ -1889,7 +1925,7 @@ fn structures_share_frames() {
     let dom = Shifted::new(true);
     let m = Mock::ncq(1, 0, 4096, 32).behind(dom);
     let before = azos_mm::pmm::asked_frames().len();
-    let hw = Ahci::attach(m.clone(), u64::MAX, dom, false, BUDGETS).expect("attach");
+    let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, dom, false, BUDGETS).expect("attach");
     let asked = azos_mm::pmm::asked_frames()[before..].to_vec();
     let slots = read_every_slot(&hw, &m);
     let tables = &asked[..asked.len() - slots];
@@ -2217,7 +2253,7 @@ fn a_second_timeout_latches_the_driver_dead_and_says_so() {
 
     crate::recovery_records::listen();
     let m = Mock::new(1, 0, 64);
-    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsWithin { resets: 0, window_s: 0 }, ..BUDGETS }).expect("attach");
+    let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsWithin { resets: 0, window_s: 0 }, ..BUDGETS }).expect("attach");
     m.with(|m| m.fault = Fault::Hang);
     assert_eq!(read(&hw, 2, 1).0, HwStatus::Timeout);
     assert!(hw.is_dead(), "with no reset to give, the first timeout must latch");
@@ -2234,7 +2270,7 @@ fn a_second_timeout_latches_the_driver_dead_and_says_so() {
 fn a_disk_the_reset_brings_back_is_not_given_up() {
     crate::recovery_records::listen();
     let m = Mock::new(1, 0, 64);
-    let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsInRow(1), ..BUDGETS }).expect("attach");
+    let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, Budgets { latch: Latch::ResetsInRow(1), ..BUDGETS }).expect("attach");
     for lba in [1, 7, 9] {
         m.with(|m| m.fault = Fault::Hang);
         assert_eq!(read(&hw, lba, 1).0, HwStatus::Timeout);
@@ -2253,7 +2289,7 @@ fn a_disk_the_reset_brings_back_is_not_given_up() {
 
 /// A reset that finds a different disk (another size) latches dead and records `ResetFailed` (action 6).
 /// It does not serve a disk the layer sized for another one.
-/// Canary: drop the `id == self.ident` check in `reset_after_timeout`.
+/// Canary: drop the `id == self.ident` check in `same_disk_started`.
 #[test]
 fn a_reset_that_finds_another_disk_latches_dead() {
     crate::recovery_records::listen();
@@ -2648,7 +2684,7 @@ fn sleeping_link_survives_its_reset() {
             m.cap |= if hba { CAP_SALP } else { 0 };
             m.link_sleep = disk;
         });
-        let hw = Ahci::attach(m.clone(), u64::MAX, &COHERENT, false, Budgets { link_sleeps: build, ..BUDGETS }).expect("attach");
+        let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &COHERENT, false, Budgets { link_sleeps: build, ..BUDGETS }).expect("attach");
         (m, hw)
     };
     for (build, hba, disk) in [(false, true, true), (true, false, true), (true, true, false)] {
@@ -2879,7 +2915,7 @@ mod noncoherent {
         let _h = crate::dwmshc_tests::CACHE_HOOKS.lock().unwrap_or_else(|e| e.into_inner());
         azos_dma::cache::install(clean_fn, flush_fn);
         let m = Mock::new(1, 0, 64);
-        let hw = Ahci::attach(m.clone(), u64::MAX, &NONCOHERENT, false, BUDGETS).expect("attach");
+        let hw = Ahci::attach(m.clone(), ABAR_LEN, u64::MAX, &NONCOHERENT, false, BUDGETS).expect("attach");
         m.with(|m| m.on_issue = Some(issued));
         let split = |m: &Mock| {
             let calls: Vec<_> = CALLS.lock().unwrap().drain(..).collect();
@@ -2913,9 +2949,82 @@ mod noncoherent {
     }
 }
 
+/// Pull the disk of port 0 and put one in: the same, or one of half its size. What was in it is lost.
+fn swap_disk(m: &mut Inner, other: bool) {
+    if other {
+        let half = m.disk.len() / 2;
+        m.disk.truncate(half);
+    }
+    let p = &mut m.ports[0];
+    p.pending.clear();
+    p.serr |= SERR_DIAG_X;
+}
+
+/// A disk put in while the driver is up gets no command before it is identified, and none at all when it is another one.
+/// Found by the next command with the port empty, by the next one beside others, and while the engine is started again after an error.
+/// Mutants `ahci-swap-unseen`, `ahci-swap-unseen-beside`, `ahci-swap-forgotten`.
+#[test]
+fn swapped_disk_is_never_reached() {
+    let write = |lba| data_cmd(HwOp::Write, lba, 1, &[&[0xEE; SECTOR]]);
+    let written = |m: &Mock| m.log().iter().filter(|l| l.write).count();
+    for other in [true, false] {
+        let m = Mock::new(1, 0, 64);
+        let hw = new_ahci(&m, false);
+        m.with(|m| swap_disk(m, other));
+        assert_eq!((run(&hw, &write(4)).0, written(&m)), (HwStatus::Reset, 0));
+        assert_eq!((hw.is_dead(), m.with(|m| m.comresets)), (other, 1));
+        if !other {
+            assert_eq!((run(&hw, &write(4)).0, written(&m)), (HwStatus::Ok, 1), "the same disk is back");
+        }
+        expect(&m, 0);
+    }
+
+    // The engine stops for an error, and the disk changes under it.
+    let m = Mock::new(1, 0, 64);
+    let hw = new_ahci(&m, false);
+    m.raise(IS_TFES);
+    let (m2, mut fired) = (m.clone(), false);
+    *m.1.lock().unwrap() = Some(Box::new(move |off| {
+        if off == P_BASE + P_CMD && !std::mem::replace(&mut fired, true) {
+            m2.with(|m| swap_disk(m, true));
+        }
+    }));
+    assert_eq!((read(&hw, 4, 1).0, hw.is_dead()), (HwStatus::Reset, true));
+
+    if MAX_SLOTS < 2 {
+        return;
+    }
+    let m = Mock::ncq(1, 0, 64, 4);
+    let hw = new_ahci(&m, false);
+    let first = start_read(&hw, 4, 1);
+    m.with(|m| swap_disk(m, true));
+    let Claim::Tag(second) = hw.claim() else { panic!("no free slot") };
+    hw.start(second, &write(5)).expect("start");
+    assert_eq!((finish(&hw, &[first, second]), written(&m), hw.is_dead()), (vec![HwStatus::Reset; 2], 0, true));
+}
+
+/// A link error may be the disk being pulled: the one that answers after the link reset is identified before it is given anything.
+/// Mutant `ahci-relink-any-disk`.
+#[test]
+fn relink_finds_another_disk() {
+    for other in [false, true] {
+        let m = Mock::new(1, 0, 64);
+        let hw = new_ahci(&m, false);
+        let t = start_read(&hw, 4, 1);
+        m.raise(IS_IFS);
+        m.with(|m| if other { m.disk.truncate(32 * SECTOR) });
+        assert_eq!((finish(&hw, &[t]), hw.is_dead()), (vec![HwStatus::Reset], other));
+        hw.release(t);
+        if !other {
+            assert_eq!(read(&hw, 4, 1), (HwStatus::Ok, m.disk(4, 1)));
+        }
+        expect(&m, 0);
+    }
+}
+
 /// If the disk reports a different queue depth after reset, the driver latches dead
 /// even when the reported capacity matches.
-/// Canary: compare only `sectors` and `flush_ext` in `reset_after_timeout`.
+/// Canary: compare only `sectors` and `flush_ext` in `same_disk_started`.
 #[test]
 fn a_reset_that_finds_another_queue_depth_latches_dead() {
     if MAX_SLOTS < 2 {
@@ -3101,6 +3210,8 @@ thread_local! {
     static HARNESS: RefCell<Option<(Mock, usize)>> = const { RefCell::new(None) };
     static WOKEN: Cell<u32> = const { Cell::new(0) };
     static BLOCKED: Cell<u32> = const { Cell::new(0) };
+    /// The controller's interrupt reaches nobody.
+    static LOST: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn h_tid() -> u32 {
@@ -3123,7 +3234,7 @@ pub(crate) fn h_block(_deadline: u64) -> bool {
     HARNESS.with(|h| {
         let h = h.borrow();
         let (m, ahci) = h.as_ref().unwrap();
-        if m.step() {
+        if m.step() && !LOST.with(|l| l.get()) {
             // SAFETY: the pointer of the `Ahci` the running test owns.
             unsafe { &*(*ahci as *const Ahci<Mock>) }.irq();
         }
@@ -3159,6 +3270,32 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
     assert!(slept >= 3, "waits that slept: {slept}");
     assert!(WOKEN.with(|w| w.get()) >= 3, "the handler did not wake the sleeper");
     expect(&m, 0);
+    HARNESS.with(|h| *h.borrow_mut() = None);
+}
+
+/// A controller whose interrupts reach nobody answers right and slowly. The driver says so once, and says nothing while they come.
+/// Mutant `ahci-silent-disk-unsaid`.
+#[test]
+fn silent_disk_says_so_once() {
+    use azos_drv_api::block::{IrqWatch, SILENT_DISK};
+    let m = Mock::new(1, 0, 64);
+    let hw = new_ahci(&m, true);
+    crate::wait_fake::install();
+    hw.enable_sleep();
+    HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), &hw as *const Ahci<Mock> as usize)));
+    let heard = crate::warned::count(SILENT_DISK);
+    for (lost, said) in [(false, heard), (true, heard + 1)] {
+        LOST.with(|l| l.set(lost));
+        let before = hw.irq_counts();
+        for _ in 0..3 * IrqWatch::ROW {
+            assert_eq!(read(&hw, 16, 3), (HwStatus::Ok, m.disk(16, 3)));
+        }
+        let (taken, slept) = hw.irq_counts();
+        assert_eq!(taken == before.0, lost);
+        assert!(slept - before.1 >= 3 * IrqWatch::ROW, "a read that did not sleep");
+        assert_eq!(crate::warned::count(SILENT_DISK), said, "lost: {lost}");
+    }
+    LOST.with(|l| l.set(false));
     HARNESS.with(|h| *h.borrow_mut() = None);
 }
 

@@ -118,13 +118,7 @@ fn install_leaf(space: SpaceRef, page: usize, r: &Mapping, frame: PhysAddr, writ
         t.committed += 1;
     }
     drop(t);
-    #[cfg(not(target_os = "none"))]
-    {
-        let hook = *PUBLISHED_HOOK.lock();
-        if let Some(h) = hook {
-            h();
-        }
-    }
+    leaf_published();
     ARCH.flush_tlb_page(page);
     Ok(())
 }
@@ -442,6 +436,7 @@ fn anon_run_fault(space: SpaceRef, page: usize, m: &Mapping) -> KResult<Option<S
         return Ok(None);
     }
     frames.mapped = true;
+    leaf_published();
     for i in 0..pages {
         ARCH.flush_tlb_page(base + i * PAGE_SIZE);
     }
@@ -630,6 +625,7 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
         src.give_back(root, block);
         return Ok(Step::Again);
     }
+    leaf_published();
     ARCH.flush_tlb_page(page);
     if let Some((gen, owner)) = restored {
         zpool_release(space.key(), page, gen);

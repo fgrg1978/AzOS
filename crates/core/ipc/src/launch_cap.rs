@@ -1,92 +1,142 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The resource is the interned image name, matched against the digest's profile, not the path the caller typed.
-//! A package grant sets [`PACKAGE_RESOURCE`] so it cannot collide with an image-name slot.
+//! The resource is the number of an image name, matched against the digest's profile and not the path the caller typed, or of a
+//! package id ([`PACKAGE_RESOURCE`] set). A number is of one target for good: when nothing holds it any more its row serves another
+//! target under a new number.
 
 use crate::cap::{targets, Cap, CapPerms};
 use azos_abi::cap::launch_name::{parse, Target};
-use azos_abi::cap::CapKind;
+use azos_abi::cap::{ty, CapKind};
 use azos_decision::{numbers::DenialWhy, Rule, Verdict};
 use azos_sync::SpinLock;
 
-pub const MAX_LAUNCH_NAMES: usize = 32;
 pub use azos_abi::cap::launch_name::{is_valid as name_is_valid, MAX as LAUNCH_NAME_MAX};
 
-/// Packages the launch grants of one boot can name. An id is never dropped, so a resource never changes its package.
-pub const MAX_LAUNCH_PACKAGES: usize = 8;
+/// Image names the launch grants held at once can name.
+pub const MAX_LAUNCH_NAMES: usize = azos_limits::LAUNCH_NAMES_MAX;
+/// Packages they can name.
+pub const MAX_LAUNCH_PACKAGES: usize = azos_limits::LAUNCH_PACKAGES_MAX;
 
 /// Bit 31. An image-name resource never has it.
 pub const PACKAGE_RESOURCE: u32 = 1 << 31;
 
-struct Packages {
-    ids: [[u8; 32]; MAX_LAUNCH_PACKAGES],
-    count: usize,
+/// Low bits of a number: its row. The bits up to 31 count the targets the row had.
+const ROW_BITS: u32 = 10;
+/// The last target count that fits. A row past it is not used again.
+const LAST_USE: u32 = (1 << (31 - ROW_BITS)) - 1;
+const _: () = assert!(MAX_LAUNCH_NAMES <= 1 << ROW_BITS && MAX_LAUNCH_PACKAGES <= 1 << ROW_BITS);
+
+#[derive(Clone, Copy)]
+struct Row<const L: usize> {
+    target: Option<[u8; L]>,
+    /// Targets it had before this one.
+    uses: u32,
+    /// Grants being minted: no table shows them yet.
+    minting: u32,
+    /// [`Rows::begun`] when the last of them began.
+    last: u64,
 }
 
-static PACKAGES: SpinLock<Packages> = SpinLock::new(Packages { ids: [[0; 32]; MAX_LAUNCH_PACKAGES], count: 0 });
-
-struct Names {
-    names: [[u8; LAUNCH_NAME_MAX]; MAX_LAUNCH_NAMES],
-    lens: [u8; MAX_LAUNCH_NAMES],
-    count: usize,
+struct Rows<const L: usize, const N: usize> {
+    rows: [Row<L>; N],
+    /// Grants begun on any row.
+    begun: u64,
 }
 
-static NAMES: SpinLock<Names> = SpinLock::new(Names {
-    names: [[0; LAUNCH_NAME_MAX]; MAX_LAUNCH_NAMES],
-    lens: [0; MAX_LAUNCH_NAMES],
-    count: 0,
-});
+struct Table<const L: usize, const N: usize> {
+    /// The bit every number of the table has.
+    mark: u32,
+    rows: SpinLock<Rows<L, N>>,
+}
 
-/// The resource for image `name`, interning it; `None` for a name
-/// [`name_is_valid`] refuses or a full table.
-pub fn launch_resource(name: &[u8]) -> Option<u32> {
+static NAMES: Table<LAUNCH_NAME_MAX, MAX_LAUNCH_NAMES> = Table::new(0);
+static PACKAGES: Table<32, MAX_LAUNCH_PACKAGES> = Table::new(PACKAGE_RESOURCE);
+
+impl<const L: usize, const N: usize> Table<L, N> {
+    const fn new(mark: u32) -> Self {
+        let rows = [Row { target: None, uses: 0, minting: 0, last: 0 }; N];
+        Self { mark, rows: SpinLock::new(Rows { rows, begun: 0 }) }
+    }
+
+    fn number(&self, i: usize, uses: u32) -> u32 {
+        self.mark | uses << ROW_BITS | i as u32
+    }
+
+    /// The number of `target`, when it has one.
+    fn find(&self, target: &[u8; L]) -> Option<u32> {
+        let t = self.rows.lock();
+        let i = t.rows.iter().position(|r| r.target.as_ref() == Some(target))?;
+        Some(self.number(i, t.rows[i].uses))
+    }
+
+    /// `mint` with the number of `target`, which keeps it until `mint` returns and then for as long as a capability has it.
+    /// `None` when every row is some held grant's.
+    fn grant<T>(&self, target: [u8; L], mint: impl FnOnce(u32) -> T) -> Option<T> {
+        let (i, number) = self.begin(target).or_else(|| {
+            self.free_unheld(|| {});
+            self.begin(target)
+        })?;
+        let minted = mint(number);
+        self.rows.lock().rows[i].minting -= 1;
+        Some(minted)
+    }
+
+    fn begin(&self, target: [u8; L]) -> Option<(usize, u32)> {
+        let mut t = self.rows.lock();
+        let i = t.rows.iter().position(|r| r.target == Some(target))
+            .or_else(|| t.rows.iter().position(|r| r.target.is_none() && r.uses <= LAST_USE))?;
+        t.begun += 1;
+        let last = t.begun;
+        let r = &mut t.rows[i];
+        (r.target, r.last) = (Some(target), last);
+        r.minting += 1;
+        Some((i, self.number(i, r.uses)))
+    }
+
+    /// Free the rows no capability names. The tables are read with no lock of this one, so a row a grant began on meanwhile stays:
+    /// `scanned` runs between the reading and the freeing.
+    fn free_unheld(&self, scanned: impl FnOnce()) {
+        let start = self.rows.lock().begun;
+        let mut held = [0u64; (1 << ROW_BITS) / 64];
+        crate::cap_store::each_resource_held(ty::LAUNCH, |r| {
+            if r & PACKAGE_RESOURCE == self.mark {
+                let i = (r & ((1 << ROW_BITS) - 1)) as usize;
+                held[i / 64] |= 1 << (i % 64);
+            }
+        });
+        scanned();
+        let mut t = self.rows.lock();
+        for (i, r) in t.rows.iter_mut().enumerate() {
+            if r.target.is_some() && r.minting == 0 && r.last <= start && held[i / 64] & 1 << (i % 64) == 0 {
+                (r.target, r.uses) = (None, r.uses + 1);
+            }
+        }
+    }
+}
+
+/// `name` as the table keeps it; `None` for one [`name_is_valid`] refuses, which is any longer one.
+fn padded(name: &[u8]) -> Option<[u8; LAUNCH_NAME_MAX]> {
     if !name_is_valid(name) {
         return None;
     }
-    let mut t = NAMES.lock();
-    for i in 0..t.count {
-        if &t.names[i][..t.lens[i] as usize] == name {
-            return Some(i as u32);
-        }
-    }
-    if t.count >= MAX_LAUNCH_NAMES {
-        return None;
-    }
-    let i = t.count;
-    t.names[i][..name.len()].copy_from_slice(name);
-    t.lens[i] = name.len() as u8;
-    t.count += 1;
-    Some(i as u32)
+    let mut out = [0; LAUNCH_NAME_MAX];
+    out[..name.len()].copy_from_slice(name);
+    Some(out)
 }
 
-/// The resource image `name` was interned under, without interning it. An
-/// image no row grants launch rights on has none, and no capability can name
-/// it.
+/// The number of image `name`, given now if it has none; `None` for a name [`name_is_valid`] refuses or a full table.
+pub fn launch_resource(name: &[u8]) -> Option<u32> {
+    NAMES.grant(padded(name)?, |r| r)
+}
+
+/// The number image `name` has. An image no held grant names has none, and no capability can name it.
 pub fn launch_resource_of(name: &[u8]) -> Option<u32> {
-    let t = NAMES.lock();
-    (0..t.count).find(|&i| &t.names[i][..t.lens[i] as usize] == name).map(|i| i as u32)
+    NAMES.find(&padded(name)?)
 }
 
-/// The resource for package `id`, interning it; `None` on a full table.
-pub fn package_resource(id: &[u8; 32]) -> Option<u32> {
-    let mut t = PACKAGES.lock();
-    if let Some(i) = t.ids[..t.count].iter().position(|p| p == id) {
-        return Some(PACKAGE_RESOURCE | i as u32);
-    }
-    if t.count >= MAX_LAUNCH_PACKAGES {
-        return None;
-    }
-    let i = t.count;
-    t.ids[i] = *id;
-    t.count += 1;
-    Some(PACKAGE_RESOURCE | i as u32)
-}
-
-/// The resource package `id` was interned under, without interning it. A
-/// package no row grants launch rights on has none.
+/// The number package `id` has; `None` when no held grant names it.
 pub fn package_resource_of(id: &[u8; 32]) -> Option<u32> {
-    let t = PACKAGES.lock();
-    t.ids[..t.count].iter().position(|p| p == id).map(|i| PACKAGE_RESOURCE | i as u32)
+    PACKAGES.find(id)
 }
 
 /// Mint a `Cap<Launch>` on `target` (an image name, or `pkg.` and a package
@@ -101,28 +151,32 @@ pub fn launch_grant_cap(tid: u32, target: &str, perms: CapPerms) -> Option<Cap<t
         p if p == CapPerms::EXEC.union(CapPerms::DELEGATE) => CapPerms::EXEC.union(CapPerms::DUP),
         _ => return None,
     };
-    let resource = match parse(target.as_bytes())? {
-        Target::Image(name) => launch_resource(name),
-        Target::Package(id) => package_resource(&id),
+    let mint = |r| crate::cap_store::grant::<targets::Launch>(tid, perms, r);
+    let minted = match parse(target.as_bytes())? {
+        Target::Image(name) => NAMES.grant(padded(name)?, mint),
+        Target::Package(id) => PACKAGES.grant(id, mint),
     };
-    // `parse` admits only valid names, so `None` is a full table.
-    let Some(resource) = resource else {
+    minted.unwrap_or_else(|| {
         azos_decision::record(
             Rule::CapDenial,
             Verdict::Refuse,
             tid,
             [CapKind::Node.denial_code() as u64, DenialWhy::LaunchTableFull.code(), 0],
         );
-        return None;
-    };
-    crate::cap_store::grant::<targets::Launch>(tid, perms, resource)
+        None
+    })
 }
 
-/// Empty the table (host tests only).
+/// `free_unheld` of the packages, with `scanned` in its window.
+#[cfg(not(target_os = "none"))]
 #[doc(hidden)]
-pub fn reset_for_tests() {
-    let mut t = NAMES.lock();
-    t.count = 0;
-    t.lens = [0; MAX_LAUNCH_NAMES];
-    PACKAGES.lock().count = 0;
+pub fn __free_packages_for_tests(scanned: impl FnOnce()) {
+    PACKAGES.free_unheld(scanned);
+}
+
+/// [`launch_grant_cap`]'s step on a package, with a `mint` of the test's.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn __grant_package_for_tests<T>(id: [u8; 32], mint: impl FnOnce(u32) -> T) -> Option<T> {
+    PACKAGES.grant(id, mint)
 }

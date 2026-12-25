@@ -11,7 +11,7 @@ use crate::aspace::SpaceRef;
 use crate::pmm::{self, NewFrames};
 use crate::vmm;
 
-pub use crate::held_frame::HeldFrame;
+pub use crate::held_frame::{page_decref_kept, HeldFrame};
 pub use crate::cow_table::{page_addref, page_addref_shared, page_decref, page_forget_if_sole, page_getref, page_is_sole};
 pub use crate::cow_table::{cow_break_frames, note_cow_break};
 #[cfg(not(target_os = "none"))]
@@ -382,7 +382,7 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                     vmm::pt_put(child_l0.wrapping_add(vpn0), l0_pte);
                     break None;
                 }
-                // Clear WRITE, set COW. Another thread may break or unmap meanwhile (the fork holds the layout lock, not faults); then the reference goes back and the entry is retaken.
+                // Clear WRITE, set COW. The CPU and the reclaimer still write the accessed and dirty bits of the entry: then the reference goes back and the entry is retaken.
                 let cow_pte = ARCH.pte_share_cow(l0_pte);
                 if !CONCURRENT {
                     vmm::pt_put(l0_pte_ptr, cow_pte);
@@ -392,7 +392,8 @@ fn fork_cow_l2<const CONCURRENT: bool>(
                 match crate::pt::pt_cas(slot, l0_pte, cow_pte) {
                     Ok(_) => break Some(cow_pte),
                     Err(cur) => {
-                        let _ = page_decref(phys);
+                        // The parent's entry holds the frame until the walk ends: an unmap waits for the layout lock, a break and reclaim for the fork's hold.
+                        page_decref_kept(phys);
                         perms = ARCH.pte_perms(cur);
                         if !ARCH.pte_is_valid(cur) || !ARCH.pte_is_leaf(cur, 0) || !perms.user {
                             break None;
@@ -433,13 +434,13 @@ pub fn handle_cow_fault(pt: usize, fault_addr: usize) -> KResult<()> {
 
 enum InPlace {
     Answer(KResult<bool>),
-    /// The entry changed: the caller shoots the page down.
-    Swapped,
+    /// Only this space mapped the frame: `new` is the entry that writes it. `slot` as below.
+    Reuse { slot: *const u64, pte: u64, new: u64 },
     /// Another space maps the frame. `slot` may be freed once the read section ends: [`crate::pager::cow_swap`] checks it.
     Copy { slot: *const u64, pte: u64, held: HeldFrame },
 }
 
-/// The part of a break that needs no new frame, in one read section (`uaccess::walking`): a sibling's fault or the gathering pass may promote the block and free the table this walks.
+/// What a break has to do, nothing written yet, in one read section (`uaccess::walking`): a sibling's fault or the gathering pass may promote the block and free the table this walks.
 fn break_in_place(pt: usize, va: usize) -> InPlace {
     use InPlace::Answer;
     let leaf = match vmm::look(pt, va) {
@@ -475,19 +476,10 @@ fn break_in_place(pt: usize, va: usize) -> InPlace {
     if pmm::desc_of(phys).is_none() {
         return Answer(Err(KernelError::NotMapped));
     }
-    // The last holder keeps the frame. The count, the entry and the clear are three steps: a fork that addrefs between the read and the clear loses `page_forget_if_sole` and the entry goes back to COW, so nobody writes a frame the child maps. No wait for a fork hold: the frame stays the parent's.
-    let Ok(new_pte) = ARCH.pte_make_leaf(phys, ARCH.pte_perms(ARCH.pte_break_cow(pte)), 0) else {
+    let Ok(new) = ARCH.pte_make_leaf(phys, ARCH.pte_perms(ARCH.pte_break_cow(pte)), 0) else {
         return Answer(Err(KernelError::EncodeFailed));
     };
-    if crate::pt::pt_cas(leaf.entry(), pte, new_pte).is_err() {
-        // The access retries on whatever the entry says.
-        return Answer(Ok(true));
-    }
-    if !crate::cow_table::page_forget_if_sole(phys) {
-        // A fork counted the frame since the read: undo the write bit. A lost swap means that fork already rewrote the entry.
-        let _ = crate::pt::pt_cas(leaf.entry(), new_pte, pte);
-    }
-    InPlace::Swapped
+    InPlace::Reuse { slot: leaf.slot, pte, new }
 }
 
 /// One try of [`handle_cow_fault`]: `false` when a fork held the space, or a shared block went back to pages, and the break should be tried again.
@@ -503,10 +495,10 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     }
     let (slot, pte, held) = match crate::uaccess::walking(|| break_in_place(pt, aligned_addr)) {
         InPlace::Answer(r) => return r,
-        InPlace::Swapped => {
-            // Drop the stale read-only translation, or the next store faults again.
-            crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
-            return Ok(true);
+        InPlace::Reuse { slot, pte, new } => {
+            let leaf = || vmm::leaf0_again(pt, aligned_addr, slot);
+            let sole = || page_forget_if_sole(ARCH.pte_phys(pte));
+            return Ok(crate::pager::cow_reuse(pt, aligned_addr, PAGE_SIZE, (pte, new), leaf, sole));
         }
         InPlace::Copy { slot, pte, held } => (slot, pte, held),
     };
@@ -545,7 +537,7 @@ fn cow_break_once(pt: usize, fault_addr: usize) -> KResult<bool> {
     crate::vmm::user_shootdown(pt, aligned_addr, PAGE_SIZE);
 
     // This space's reference first; the break's own is the last to go, and frees the frame if every other holder left meanwhile.
-    let _ = page_decref(old_phys);
+    page_decref_kept(old_phys);
     drop(held);
     Ok(true)
 }

@@ -25,4 +25,5 @@ kstack-overflow-probe	pending
 guard-fault-probe-stack	pending	
 spin-service-canary	pending	
 dirty-fault-ignored-canary	host-shared	arch/api/src/aging.rs (resolve_dirty): arch-api-tests builds the same source with the same feature
+lazy-fp-scrub-canary	host-shared	arch/api/src/lazy_fp.rs (scrub): arch-api-tests builds the same source with the same feature
 kstack-ovf-open-canary	host-shared	arch/api/src/kstack_slots.rs: arch-tests builds the same source with the same feature

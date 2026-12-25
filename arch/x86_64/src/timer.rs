@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `ticks = base_ticks + (tsc - base_tsc) * mult >> 32`. Rate: CPUID 15H, else the hypervisor leaf, else HPET, the ACPI PM timer or the PIT, else CPUID 16H. The switch keeps the clock continuous and happens once.
+//! A hypervisor that states the TSC's scale (`ext/pv.rs`) is asked first, and again while the machine runs: a guest that moved takes the new rate.
 //! While the TSC is not the clock, the reference (HPET, else the PM timer) is extended past its wraps. A drift demotes the TSC, at most once.
 //! The deadline is the TSC-deadline MSR when allowed (rounded up), else the LAPIC one-shot.
 
@@ -11,16 +12,48 @@ use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering}
 use crate::irq::encode::{self, Scale, TimerMode, TIMER_VECTOR};
 pub use crate::irq::encode::{Clocksource, Watch};
 use crate::cpu;
+use crate::ext::pv;
 use crate::firmware::platform::{cpuid, platform};
 
 /// The clock's rate (Kconfig `TIMER_FREQ`).
 pub const TICK_HZ: u64 = azos_limits::TIMER_FREQ as u64;
 
-static TSC_HZ: AtomicU64 = AtomicU64::new(0);
-static TO_TICKS: AtomicU64 = AtomicU64::new(Scale::IDENTITY.mult);
-static TO_TSC: AtomicU64 = AtomicU64::new(Scale::IDENTITY.mult);
-static BASE_TSC: AtomicU64 = AtomicU64::new(0);
-static BASE_TICKS: AtomicU64 = AtomicU64::new(0);
+/// `ticks = base_ticks + (tsc - base_tsc) * to_ticks >> 32`, and back.
+struct TscScale {
+    hz: AtomicU64,
+    to_ticks: AtomicU64,
+    to_tsc: AtomicU64,
+    base_tsc: AtomicU64,
+    base_ticks: AtomicU64,
+}
+
+impl TscScale {
+    const fn new() -> Self {
+        Self {
+            hz: AtomicU64::new(0),
+            to_ticks: AtomicU64::new(Scale::IDENTITY.mult),
+            to_tsc: AtomicU64::new(Scale::IDENTITY.mult),
+            base_tsc: AtomicU64::new(0),
+            base_ticks: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Two, so that a new rate is written where no CPU reads. A reader would have to take as long as two changes to see a half of each.
+static SCALES: [TscScale; 2] = [const { TscScale::new() }; 2];
+static SCALE: AtomicUsize = AtomicUsize::new(0);
+
+#[inline(always)]
+fn scale() -> &'static TscScale {
+    &SCALES[SCALE.load(Ordering::Acquire) & 1]
+}
+
+/// The hypervisor's clock page, taken by [`calibrate`].
+static PV: AtomicU8 = AtomicU8::new(PV_NONE);
+const PV_NONE: u8 = 0;
+const PV_KVM: u8 = 1;
+const PV_HYPERV: u8 = 2;
+
 static SOURCE: AtomicU8 = AtomicU8::new(TscSource::Assumed as u8);
 static DEADLINE_MODE: AtomicBool = AtomicBool::new(false);
 static LAPIC_HZ: AtomicU64 = AtomicU64::new(0);
@@ -58,6 +91,8 @@ pub enum TscSource {
     Pit = 4,
     Cpuid16 = 5,
     PmTimer = 6,
+    KvmClock = 7,
+    HyperV = 8,
 }
 
 impl TscSource {
@@ -70,6 +105,8 @@ impl TscSource {
             TscSource::Pit => "PIT channel 0",
             TscSource::Cpuid16 => "CPUID 16H (nominal)",
             TscSource::PmTimer => "ACPI PM timer",
+            TscSource::KvmClock => "KVM's clock page",
+            TscSource::HyperV => "Hyper-V's reference TSC page",
         }
     }
     fn from_u8(v: u8) -> Self {
@@ -80,6 +117,8 @@ impl TscSource {
             4 => TscSource::Pit,
             5 => TscSource::Cpuid16,
             6 => TscSource::PmTimer,
+            7 => TscSource::KvmClock,
+            8 => TscSource::HyperV,
             _ => TscSource::Assumed,
         }
     }
@@ -91,32 +130,35 @@ pub fn now_ticks() -> u64 {
     if CLOCK.load(Ordering::Acquire) != Clocksource::Tsc as u8 {
         return reference_ticks();
     }
+    // `rdtsc` may run before the load of a scale another CPU has just written: then it reads the base.
+    let s = scale();
     let tsc = cpu::rdtsc();
-    let scale = Scale { mult: TO_TICKS.load(Ordering::Relaxed) };
-    BASE_TICKS.load(Ordering::Relaxed)
-        .wrapping_add(scale.apply(tsc.wrapping_sub(BASE_TSC.load(Ordering::Relaxed))))
+    let run = Scale { mult: s.to_ticks.load(Ordering::Relaxed) };
+    s.base_ticks.load(Ordering::Relaxed).wrapping_add(run.apply(tsc.saturating_sub(s.base_tsc.load(Ordering::Relaxed))))
 }
 
 /// `(TSC at base, ticks at base, 32.32 multiplier)` as ring 3 applies it. `base_ticks + ((tsc - base_tsc) * mult >> 32)` is [`now_ticks`].
 pub fn counter_scale() -> (u64, u64, u64) {
-    (BASE_TSC.load(Ordering::Relaxed), BASE_TICKS.load(Ordering::Relaxed), TO_TICKS.load(Ordering::Relaxed))
+    let s = scale();
+    (s.base_tsc.load(Ordering::Relaxed), s.base_ticks.load(Ordering::Relaxed), s.to_ticks.load(Ordering::Relaxed))
 }
 
 /// Rounded up. A past tick gives a past TSC value.
 #[inline(always)]
 pub fn ticks_to_tsc(ticks: u64) -> u64 {
-    let base_ticks = BASE_TICKS.load(Ordering::Relaxed);
-    let base_tsc = BASE_TSC.load(Ordering::Relaxed);
+    let s = scale();
+    let base_ticks = s.base_ticks.load(Ordering::Relaxed);
+    let base_tsc = s.base_tsc.load(Ordering::Relaxed);
     if ticks <= base_ticks {
         return base_tsc;
     }
-    let scale = Scale { mult: TO_TSC.load(Ordering::Relaxed) };
+    let scale = Scale { mult: s.to_tsc.load(Ordering::Relaxed) };
     base_tsc.saturating_add(scale.apply_ceil(ticks - base_ticks))
 }
 
 /// The TSC rate in Hz (0 before [`calibrate`]).
 pub fn tsc_hz() -> u64 {
-    TSC_HZ.load(Ordering::Relaxed)
+    scale().hz.load(Ordering::Relaxed)
 }
 
 pub fn source() -> TscSource {
@@ -341,7 +383,8 @@ pub fn calibrate() -> TscSource {
     let ms = azos_limits::X86_TSC_CALIBRATE_MS as u32;
     let stated = clock_plan() == encode::ClockPlan::Stated;
     let trust_cpuid = azos_limits::X86_TSC_FREQ_CPUID && stated;
-    let found = None
+    let pv = azos_limits::X86_PV_CLOCK.then(start_pv).flatten();
+    let found = pv
         .or_else(|| trust_cpuid.then(rate_cpuid15).flatten().map(|hz| (hz, TscSource::Cpuid15)))
         .or_else(|| trust_cpuid.then(rate_hypervisor).flatten().map(|hz| (hz, TscSource::Hypervisor)))
         .or_else(|| azos_limits::X86_HPET.then(|| rate_hpet(ms)).flatten().map(|hz| (hz, TscSource::Hpet)))
@@ -352,10 +395,45 @@ pub fn calibrate() -> TscSource {
     set_rate(hz);
     SOURCE.store(src as u8, Ordering::Relaxed);
     find_reference();
-    if !encode::tsc_is_clock(azos_limits::X86_TSC_CLOCK_ALWAYS, clock_plan(), reference().is_some()) {
+    // A hypervisor hides the invariant bit from a guest it may move; one that states the scale vouches for the TSC itself.
+    if pv.is_none() && !encode::tsc_is_clock(azos_limits::X86_TSC_CLOCK_ALWAYS, clock_plan(), reference().is_some()) {
         switch_to_reference();
     }
     src
+}
+
+fn start_pv() -> Option<(u64, TscSource)> {
+    let (h, hz) = pv::start_clock()?;
+    let (kind, source) = match h {
+        pv::Hypervisor::Kvm(_) => (PV_KVM, TscSource::KvmClock),
+        pv::Hypervisor::HyperV => (PV_HYPERV, TscSource::HyperV),
+    };
+    PV.store(kind, Ordering::Relaxed);
+    Some((hz, source))
+}
+
+/// Does a hypervisor state the TSC's scale?
+pub fn follows_pv() -> bool {
+    PV.load(Ordering::Relaxed) != PV_NONE
+}
+
+/// The rate the TSC took while the machine ran, when its hypervisor states another than the clock uses: the guest moved. The clock
+/// goes on from where it was; the caller publishes [`counter_scale`]. One thread.
+pub fn follow_pv() -> Option<u64> {
+    let h = match PV.load(Ordering::Relaxed) {
+        // The base of the leaves is not read again.
+        PV_KVM => pv::Hypervisor::Kvm(0),
+        PV_HYPERV => pv::Hypervisor::HyperV,
+        _ => return None,
+    };
+    let hz = pv::clock_rate(h).filter(|&hz| pv::moved(tsc_hz(), hz))?;
+    let on = cpu::rflags() & (1 << 9) != 0;
+    cpu::cli();
+    set_rate(hz);
+    if on {
+        cpu::sti();
+    }
+    Some(hz)
 }
 
 /// HPET if its count moves, else the PM timer. The PIT wraps every 55 ms, so it is not a reference.
@@ -477,16 +555,18 @@ pub fn watch(w: &mut Watchdog, inject_ppm: u64) -> Watch {
 }
 
 fn set_rate(hz: u64) {
-    let (Some(to_ticks), Some(to_tsc)) = (Scale::new(hz, TICK_HZ), Scale::new(TICK_HZ, hz)) else {
-        return;
-    };
+    let Some(to_ticks) = Scale::new(hz, TICK_HZ) else { return };
+    let Some(to_tsc) = to_ticks.inverse_up() else { return };
     // Continuity: the clock goes on from where the old scale had it.
+    let next = SCALE.load(Ordering::Relaxed) ^ 1;
+    let s = &SCALES[next & 1];
+    s.to_ticks.store(to_ticks.mult, Ordering::Relaxed);
+    s.to_tsc.store(to_tsc.mult, Ordering::Relaxed);
+    s.hz.store(hz, Ordering::Relaxed);
     let now = now_ticks();
-    BASE_TSC.store(cpu::rdtsc(), Ordering::Relaxed);
-    BASE_TICKS.store(now, Ordering::Relaxed);
-    TO_TICKS.store(to_ticks.mult, Ordering::Relaxed);
-    TO_TSC.store(to_tsc.mult, Ordering::Relaxed);
-    TSC_HZ.store(hz, Ordering::Relaxed);
+    s.base_tsc.store(cpu::rdtsc(), Ordering::Relaxed);
+    s.base_ticks.store(now, Ordering::Relaxed);
+    SCALE.store(next, Ordering::Release);
 }
 
 /// TSC-deadline or LAPIC one-shot, for every CPU (boot CPU, once).
@@ -553,7 +633,7 @@ pub fn set_deadline(deadline: u64) {
             ticks_to_tsc(deadline)
         } else {
             // Convert the time left, so a TSC that drifts misses by its drift over one timeout, not over the boot.
-            let scale = Scale { mult: TO_TSC.load(Ordering::Relaxed) };
+            let scale = Scale { mult: scale().to_tsc.load(Ordering::Relaxed) };
             cpu::rdtsc().saturating_add(scale.apply_ceil(deadline.saturating_sub(now_ticks())))
         };
         // 0 would disarm.

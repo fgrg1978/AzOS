@@ -16,7 +16,7 @@ configuration that turns every program on) and prints `<label>\\t<command>`, one
   * each feature of `check_addons`, added to that line (vsbench `fork-bomb`).
 
 `c-targets` reads make's rule database and prints `<program dir>\\t<target>` for each file rule with a
-C source of a C program directory as a prerequisite (lxthreads, lxhello, lxmod).
+C source of a C program directory as a prerequisite (lxthreads, lxhello).
 
 Red (exit 1, one line each on stderr, after the units): a Cargo program directory no rule builds on
 any ISA, a C program directory with no rule and no `check_skip` reason in its azos.toml, a feature

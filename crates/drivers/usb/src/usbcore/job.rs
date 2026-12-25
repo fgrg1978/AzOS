@@ -7,7 +7,7 @@ use super::budget;
 use super::desc::{self, HubDesc, Setup, DT_BOS, DT_CONFIG, DT_DEVICE, DT_STRING};
 use super::hub::{HubAsk, PortAsk};
 use super::power::Power;
-use super::{Device, Text, Usb, UsbError, CONTROL_TIMEOUT_US, MAX_TIERS};
+use super::{Device, Standing, Text, Usb, UsbError, CONTROL_TIMEOUT_US, MAX_TIERS};
 use crate::class::Registry;
 use crate::event::EventKind;
 use crate::hw::{Clock, Memory, Regs, PAGE};
@@ -36,8 +36,9 @@ pub(crate) enum Ask {
     Device,
     BosHead,
     Bos,
-    ConfigHead,
-    Config,
+    /// A configuration, by its index.
+    ConfigHead(u8),
+    Config(u8),
     Manufacturer,
     Product,
     Serial,
@@ -108,6 +109,8 @@ pub(crate) struct Job {
     pub(crate) reset_until_us: u64,
     /// The hub did not say what its port is.
     pub(crate) silent: bool,
+    /// Its device is in the table already and is read again ([`super::approval`]). What it is after that.
+    pub(crate) then: Option<Standing>,
 }
 
 impl Job {
@@ -130,7 +133,26 @@ impl Job {
             status: (0, 0),
             reset_until_us: 0,
             silent: false,
+            then: None,
         }
+    }
+
+    /// Read `d`, which has its address, again from the start.
+    pub(super) fn again(d: &Device, then: Standing, now_us: u64) -> Job {
+        let mut j = Job::on_root(d.root_port, now_us);
+        j.parent = (d.parent != 0).then_some((d.parent, d.port));
+        j.route = d.route;
+        j.speed = d.speed;
+        j.target = d.slot;
+        j.then = Some(then);
+        j.go(Step::Settle, now_us);
+        let blank = Device { desc: desc::DeviceDesc::default(), config: desc::ConfigDesc::default(), bos: None, product: Text::EMPTY, manufacturer: Text::EMPTY, serial: Text::EMPTY, ..*d };
+        j.dev = Some(blank);
+        j
+    }
+
+    pub(super) fn target(&self) -> u8 {
+        self.target
     }
 
     /// Port `port` of the hub in slot `hub`.
@@ -162,7 +184,7 @@ enum Turn {
 
 impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     pub(crate) fn job_on_root(&self, port: u8) -> bool {
-        self.job.as_ref().is_some_and(|j| j.parent.is_none() && j.root_port == port)
+        self.job.as_ref().is_some_and(|j| j.parent.is_none() && j.then.is_none() && j.root_port == port)
     }
 
     /// Give up the job without a word against its port.
@@ -175,7 +197,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         if j.step == Step::Address {
             self.hc.address_cancel();
         }
-        if let Some(d) = j.dev {
+        if let Some(d) = j.dev.filter(|_| j.then.is_none()) {
             self.give_back(d.slot);
         }
     }
@@ -183,6 +205,13 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     /// The hub in `slot` is leaving, and the job may be for one of its ports.
     pub(crate) fn drop_job_below(&mut self, slot: u8) {
         if self.job.as_ref().is_some_and(|j| j.parent.is_some_and(|(hub, _)| hub == slot)) {
+            self.drop_job();
+        }
+    }
+
+    /// The device in `slot` is leaving while it is read again.
+    pub(crate) fn drop_job_of(&mut self, slot: u8) {
+        if self.job.as_ref().is_some_and(|j| j.then.is_some() && j.target == slot) {
             self.drop_job();
         }
     }
@@ -211,6 +240,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     /// One turn of the enumeration: go on with the job, or take the next port that waits. Root ports and hub ports take turns.
     pub(crate) fn run_job(&mut self, reg: &mut Registry<'_>) {
         if self.job.is_none() {
+            self.job = self.next_answer_job();
+        }
+        if self.job.is_none() {
             self.hubs_first = !self.hubs_first;
             self.job = if self.hubs_first {
                 match self.next_hub_job() {
@@ -227,6 +259,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let Some(mut j) = self.job.take() else { return };
         match self.advance(reg, &mut j) {
             Turn::Wait => self.job = Some(j),
+            Turn::End(r) if j.then.is_some() => self.finish_answer(reg, j, r),
             Turn::End(r) if j.parent.is_none() => self.finish_root(reg, j, r),
             Turn::End(r) => self.finish_on_hub(reg, j, r),
             Turn::Nothing => {}
@@ -368,7 +401,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             Step::Read(ask) => {
                 let mut buf = [0u8; CONFIG_MAX];
                 let got = match j.done.take() {
-                    Some(d) => self.answer(j, &d, &mut buf),
+                    Some(d) => self.finished(j, &d, &mut buf),
                     // The controller reset on the error it reported, so this transfer is gone.
                     None if self.hc.reset_pending() => return Err(UsbError::Hc(crate::xhci::Error::Reset)),
                     None if over => {
@@ -441,6 +474,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             owner: [0; desc::MAX_IFACES],
             watchers: [0; 4],
             before: None,
+            standing: Standing::ByRow,
+            unanswered: false,
             renew: false,
             idle: 0,
             power: Power::On { since_us: self.hc.clock().now_us() },
@@ -466,7 +501,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     }
 
     /// The bytes of a finished read, in `out`.
-    fn answer(&mut self, j: &Job, d: &Done, out: &mut [u8]) -> Result<usize, UsbError> {
+    fn finished(&mut self, j: &Job, d: &Done, out: &mut [u8]) -> Result<usize, UsbError> {
         match d.code {
             cc::SUCCESS | cc::SHORT_PACKET => {
                 let n = (d.actual as usize).min(j.len as usize).min(out.len());
@@ -520,16 +555,21 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 d.bos = got.ok().and_then(|b| desc::parse_bos(b).ok());
                 config_head(d)?
             }
-            Ask::ConfigHead => {
-                let total = desc::config_total_len(got?)?.min(CONFIG_MAX as u16);
-                (Ask::Config, Setup::get_descriptor(DT_CONFIG, 0, 0, total))
-            }
-            Ask::Config => {
-                match desc::parse_config_lenient(got?) {
-                    (Some(c), _) if c.num_interfaces > 0 => d.config = c,
-                    _ => return Err(UsbError::NoConfig),
+            Ask::ConfigHead(index) => match got.and_then(|b| Ok(desc::config_total_len(b)?)) {
+                Ok(total) => (Ask::Config(index), Setup::get_descriptor(DT_CONFIG, index, 0, total.min(CONFIG_MAX as u16))),
+                // The first configuration serves when the second cannot be read.
+                Err(_) if index > 0 => manufacturer(d),
+                Err(e) => return Err(e),
+            },
+            Ask::Config(index) => {
+                match got.map(desc::parse_config_lenient) {
+                    Ok((Some(c), _)) if c.num_interfaces > 0 => d.config = desc::ConfigDesc { index, ..c },
+                    _ if index > 0 => {}
+                    Ok(_) => return Err(UsbError::NoConfig),
+                    Err(e) => return Err(e),
                 }
-                manufacturer(d)
+                // An adapter with both puts RNDIS first and CDC Ethernet, which has a class here, second.
+                if index == 0 && d.config.starts_with_rndis() && d.desc.num_configs > 1 { read_config(1) } else { manufacturer(d) }
             }
             Ask::Manufacturer => {
                 d.manufacturer = text(got);
@@ -553,6 +593,11 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             }
             Ask::Hub(_) | Ask::Port(_) => return Ok(Next::Nothing),
         };
+        if ask == Ask::Configure {
+            if let Some(next) = self.before_configuring(j)? {
+                return Ok(next);
+            }
+        }
         Ok(Next::Ask(ask, setup))
     }
 
@@ -588,7 +633,11 @@ fn config_head(d: &Device) -> Result<(Ask, Setup), UsbError> {
     if d.desc.num_configs == 0 {
         return Err(UsbError::NoConfig);
     }
-    Ok((Ask::ConfigHead, Setup::get_descriptor(DT_CONFIG, 0, 0, 9)))
+    Ok(read_config(0))
+}
+
+fn read_config(index: u8) -> (Ask, Setup) {
+    (Ask::ConfigHead(index), Setup::get_descriptor(DT_CONFIG, index, 0, 9))
 }
 
 /// Strings are read in English (0x0409), truncated to what fits.

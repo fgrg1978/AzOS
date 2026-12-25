@@ -3,7 +3,7 @@
 //! One `Irq` contract and one `Dma` contract, each run against every implementer.
 //! A driver written against the trait sees the same behaviour in either host.
 
-use azos_drv_base::kit_irq::MsiIrq;
+use azos_drv_base::kit_irq::{MsiIrq, OneVector};
 use azos_drv_virtio::virtio::kit_dma::{KernelDma, Storage};
 use azos_drv_virtio::virtio::Dma as Domain;
 use azos_drvkit::fake::{FakeDma, FakeIrq};
@@ -59,6 +59,19 @@ fn kernel_msi_holds_the_contract() {
     };
     irq_contract(&irq, &raise, &|| {});
     assert!(!irq.claim(10), "another vector is not this interrupt");
+}
+
+/// The driver answers for vector 52 and refuses a second device, whose vector 53 goes back.
+/// Canary `one-vector-any-canary`: the first device's vector goes with it.
+#[test]
+fn refused_device_keeps_the_first() {
+    let v = OneVector::new();
+    assert!(!v.is(u32::MAX), "polled: no number is its own");
+    v.arm(Some(52));
+    v.give_back(53);
+    assert_eq!((v.token(), v.is(52), v.is(53)), (Some(52), true, false));
+    v.give_back(52);
+    assert_eq!((v.token(), v.is(52)), (None, false), "its own");
 }
 
 /// A thread asleep in the kernel's wait is woken by the entry's notify, not by its deadline.

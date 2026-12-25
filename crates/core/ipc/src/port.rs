@@ -676,7 +676,7 @@ impl Detached {
 /// **Wakes run after the port lock is released** (`Detached::wake`), never
 /// under it: no path nests a port lock with the scheduler's `CPU_LOCKS`.
 /// One scheduler path does take one, through a hook: a reservation that
-/// ran out under a passive server (`azos_sched::rt::flush_timeout`, from the
+/// ran out under a passive server (`Notices::tell` of `azos_sched::rt`, from the
 /// pick and the tick of its CPU once its owner state is written and before a
 /// run-queue lock is taken) reaches `fastcall::proxy_timed_out` and
 /// `endpoint::post_call_notice`, which takes `ENDPOINTS`, then the port
@@ -1884,14 +1884,15 @@ pub fn port_doorbell_bucket_live(obj: u32) -> bool {
 }
 
 /// Free the source of the port `r` names that holds `kind` (the undo of a
-/// bind whose capability went meanwhile). Nothing for a stale `r`.
-pub fn port_unbind_kind(r: u32, kind: PortSourceKind) {
-    let Ok(mut t) = lock_live(r) else { return };
+/// bind whose capability went meanwhile): `false` when there was none to free,
+/// for a stale `r` too.
+pub fn port_unbind_kind(r: u32, kind: PortSourceKind) -> bool {
+    let Ok(mut t) = lock_live(r) else { return false };
     // A slot already gone holds an event not yet taken, and is not the bind
     // being undone.
-    if let Some(s) = t.sources.position(|src| src.kind == kind && src.gone == 0) {
-        free_source_locked(&mut t, s);
-    }
+    let Some(s) = t.sources.position(|src| src.kind == kind && src.gone == 0) else { return false };
+    free_source_locked(&mut t, s);
+    true
 }
 
 /// Wake up to `n` waiters on (`region`, `offset`) from kernel code, an

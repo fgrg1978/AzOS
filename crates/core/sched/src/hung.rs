@@ -3,7 +3,7 @@
 //! Hung task: `Blocked`, the wait names an owner, and the switch count is unchanged for the timeout.
 //! A server, a wait queue, a port, a timed sleep, and a PI futex name no owner.
 //! Stuck CPU: in the kernel for the timeout, QSBR word unmoved, and no tick found it preemptible.
-//! Times are timebase ticks.
+//! Times are ticks awake (`azos_time::awake_now`). In a partial wake a task the suspend still freezes does not age.
 
 use crate::hung_chain::{Link, WaitId, Watch};
 use crate::scheduler::BlockedRow;
@@ -80,10 +80,10 @@ pub fn canary_blind_cpus() {
     BLIND_CPUS.store(true, Ordering::Relaxed);
 }
 
-/// The newest tick at which each CPU was preemptible, in timebase ticks.
+/// The newest tick at which each CPU was preemptible, in ticks awake.
 static PREEMPTIBLE_AT: [AtomicU64; NCPU] = [const { AtomicU64::new(0) }; NCPU];
 
-/// Note that this CPU was preemptible at timebase `now`. Interrupt context.
+/// Note that this CPU was preemptible at `now`, in ticks awake. Interrupt context.
 #[inline]
 pub fn tick(now: u64) {
     if NCPU != 0 && azos_sync::preempt::depth() == 0 {
@@ -98,6 +98,7 @@ pub fn tick(now: u64) {
 pub struct Hung {
     tasks: [Watch; NTASK],
     cpus: [CpuSeen; NCPU],
+    scanned: AtomicU64,
 }
 
 impl Hung {
@@ -107,6 +108,7 @@ impl Hung {
             cpus: [const {
                 CpuSeen { word: AtomicU64::new(0), since: AtomicU64::new(0), state: AtomicU32::new(0) }
             }; NCPU],
+            scanned: AtomicU64::new(0),
         }
     }
 
@@ -127,7 +129,12 @@ impl Hung {
 
     /// One scan. Each hang is handed to `found` until it answers `true`, then watched afresh after it moves. A stuck CPU, once.
     pub fn scan(&self, now: u64, task_ticks: u64, cpu_ticks: u64, external_wait: impl Fn(usize, u32) -> bool, mut found: impl FnMut(Finding) -> bool) {
+        let step = now.saturating_sub(self.scanned.swap(now, Ordering::Relaxed));
         for (idx, seen) in self.tasks.iter().enumerate() {
+            if crate::scheduler::freezer::would_freeze(idx) {
+                seen.stand(step);
+                continue;
+            }
             self.task(idx, seen, now, task_ticks, &external_wait, &mut found);
         }
         self.cpus(now, cpu_ticks, &mut found);

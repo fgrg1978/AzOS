@@ -3,8 +3,8 @@
 //! `socket(2)` words and `sockaddr_in` / `sockaddr_in6`, translated to the
 //! native socket kind and address (`azos_abi::net`).
 //!
-//! Address families, socket types, and protocol numbers live here and in
-//! relibc only. The native ABI has none of them.
+//! Address families, socket types, and protocol numbers live here
+//! only. The native ABI has none of them.
 //!
 //! Nothing calls these yet. `socket`, `bind`, `connect`, `accept4`,
 //! `sendto`, and `recvfrom` are not in [`crate::TABLE`].

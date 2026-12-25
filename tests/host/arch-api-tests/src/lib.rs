@@ -2039,7 +2039,20 @@ mod lat_tests {
 /// three-way choice, its resolution against the probe, and the boot line.
 #[cfg(test)]
 mod isa_tests {
-    use azos_arch_api::isa::{first_missing, write_refusal, write_report, Ext, ExtPolicy, ExtState};
+    use azos_arch_api::isa::{first_missing, lacking, write_refusal, write_report, Ext, ExtPolicy, ExtState, PROTECTIONS};
+
+    /// What goes in the security log: a protection the build wants and the CPU lacks, at its own bit. `n`, `require` and a row that protects nothing are not in it.
+    ///
+    /// **Mutation.** Take every absent row whatever its policy: `bti` at `n` is in, red.
+    #[test]
+    fn lacking_protections_take_their_bits() {
+        let e = |name, policy, present| Ext { name, symbol: "S", policy, present };
+        let exts = [e("umip", ExtPolicy::Probe, false), e("sse4.2", ExtPolicy::Probe, false), e("bti", ExtPolicy::Never, false),
+                    e("smap", ExtPolicy::Probe, true), e("pan", ExtPolicy::Require, false), e("cet-shstk", ExtPolicy::Probe, false)];
+        assert_eq!(lacking(&exts), 1 << 3 | 1 << 5);
+        assert_eq!(PROTECTIONS, ["smep", "smap", "pan", "umip", "cet-ibt", "cet-shstk", "e0pd", "pauth", "bti", "mte", "zicfiss", "zicfilp"],
+                   "the bits are in the log of machines already installed");
+    }
 
     #[test]
     fn the_choice_members_map_to_one_policy() {

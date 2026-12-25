@@ -26,7 +26,6 @@ fn scheduled(root: &Path, scratch: &Path, newer: Option<&Path>) -> BTreeSet<Stri
         ])
         .arg(format!("AZOS_OUT={}", scratch.display()))
         .args([
-            "tp_tag=",
             "TOPOLOGY_PRIVKEY_PATH=",
             "TOPOLOGY_PUBKEY_PATH=",
         ]);

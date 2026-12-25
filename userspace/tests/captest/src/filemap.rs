@@ -37,15 +37,17 @@ pub(crate) fn run() {
         report(b"filemap: the scratch file, HELLO.TXT and the console open", false, sys::E_INVAL);
         return;
     };
-    let takes = |at: u64, len: u64| sys::invoke(console.raw(), LOG_CONSOLE_WRITE, [at, len, 0, 0]).0;
+    // SAFETY: the op only reads, and refuses a range this process does not map.
+    let takes = |at: u64, len: u64| unsafe { sys::invoke(console.raw(), LOG_CONSOLE_WRITE, [at, len, 0, 0]) }.0;
 
-    let (at, _) = sys::invoke(file.raw(), NODE_MMAP, [sys::page_size() as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]);
+    let (at, _) = sys::invoke_values::<NODE_MMAP>(file.raw(), [sys::page_size() as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]);
     report(b"filemap: a shared writable mapping through the file capability", at > 0, at);
     if at > 0 {
         let at = at as u64;
         let live = takes(at, SEED.len() as u64);
         report(b"filemap: the kernel reads the live mapping", live == SEED.len() as isize, live);
-        let stored = sys::invoke(hello.raw(), NODE_READ, [at, HELLO_LEN, 0 /* the file's first byte */, 0]).0;
+        // SAFETY: the page just mapped, which no reference names.
+        let stored = unsafe { sys::invoke(hello.raw(), NODE_READ, [at, HELLO_LEN, 0 /* the file's first byte */, 0]) }.0;
         report(b"filemap: the kernel stores through the mapping", stored == HELLO_LEN as isize, stored);
         let shown = takes(at, HELLO_LEN);
         report(b"filemap: the kernel reads the stored bytes", shown == HELLO_LEN as isize, shown);

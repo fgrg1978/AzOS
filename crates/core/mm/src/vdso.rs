@@ -390,13 +390,18 @@ pub fn vdso_init() {
     }
 }
 
-/// Host tests: the page is gone. The arena reset puts its frame back in the
-/// allocator, where another test gets it as an ordinary page and writes into
+/// Host tests: the page and every task's page are gone. The arena reset puts their frames back in the
+/// allocator, where another test gets one as an ordinary page and writes into
 /// the clock words (a clock sample then spins on an odd generation); a test
 /// that needs the page calls [`vdso_init`] again.
 #[cfg(not(target_os = "none"))]
 pub fn shim_forget_page() {
     VDSO_PHYS.store(0, Ordering::Relaxed);
+    for slot in &TASK_PAGES {
+        slot.owner.store(0, Ordering::Relaxed);
+        slot.va.store(0, Ordering::Relaxed);
+        slot.phys.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Return the physical address of the vDSO page, or 0 if not initialised.

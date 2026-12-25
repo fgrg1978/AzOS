@@ -69,6 +69,7 @@ host_job mutant_row "usb-hid: prompt without the port canary" usb-hid-confirm-po
 host_job mutant_row "usb-hid: code a program saw stays canary" usb-hid-confirm-leak-kept
 host_job mutant_row "input: chorded digit released to a program canary" input-vouch-stuck-release
 host_job mutant_row "input: digits kept with no code canary" input-vouch-always-on
+host_job mutant_row "input: a mouse button confirms canary" input-vouch-button-digit
 host_job mutant_row "input: PS/2 digit reaches the console canary" input-ps2-digit-leaks
 host_job mutant_row "input: virtio digit reaches the console canary" input-virtio-digit-leaks
 } # gate rows

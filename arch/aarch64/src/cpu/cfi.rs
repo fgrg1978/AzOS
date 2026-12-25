@@ -86,7 +86,6 @@
 //! | `azos_cpu_save_run` / `azos_cpu_resume_restore` (`resume.rs`) | `GCSPR_EL1` lives in the `SaveArea`. Resume enables `GCSCR_EL1` and restores the pointer before its `ret`. |
 //! | `_azos_cfi_enable` and its GCS twin | `PCRSEL` cannot flip inside a function that later `ret`s on an empty GCS. Inline it in boot.S before `bl kernel_main` / `secondary_main` (they never return), or on each CPU's first `context_switch(NULL, ..)`. |
 //! | boot.S `br x9` (twice), `_azos_drop_to_el1` `bl` then `eret` | GCS is still off on those paths. |
-//! | lx-emul `switch` (`crates/drivers/lx/emul/src/switch/aarch64.rs`) | `ret` lands on another stack. One GCS per lx stack, switched with `GCSSS1` / `GCSSS2`. |
 //! | EL2 (hypervisor stub, monitor) | `GCSEn` stays 0 for guests. A guest GCS needs `GCSCR_EL1` / `GCSPR_EL1` in the world switch and `VTCR_EL2.GCSH`. |
 //!
 //! Encodings: `GCSCR_EL1` is S3_0_C2_C5_0 (PCRSEL 0, RVCHKEN 5, EXLOCKEN 6,

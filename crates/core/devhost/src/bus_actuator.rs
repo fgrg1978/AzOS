@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's own look at a write to an I2C or SPI device the topology marks as an actuator
-//! (`class = "actuator"`): only an actuation row may write it, whatever a capability says. The rule
+//! Which I2C and SPI devices the topology marks as actuators (`class = "actuator"`), and the kernel's own look at who
+//! moves a marked output: only an actuation row may, whatever a capability says. The rule
 //! `bus-actuator-outside-actuation-row` refuses the grant when the topology is read; this refuses the write
 //! when a row holds the capability anyway (a capability moved or derived at run time).
-//! The record names the row, the device and the op, never the bytes written. An admitted write is also the row's
-//! proof of life for [`crate::bus_stale`].
+//! The record names the row, the device and the op, never the bytes written.
 
 use azos_decision::{Rule, Verdict};
 
@@ -13,22 +12,25 @@ fn is_device(grant: &azos_topology::CapSpec<'_>, iface: u16, badge: u32) -> bool
     azos_devif::parse_target(grant.target.as_str()).is_some_and(|(i, b)| i.key == iface && b == badge)
 }
 
-/// May task `tid` write device `badge` of the interface with host key `iface` by op `op`? A device nobody marks
-/// is open to the capability alone; a marked one needs the caller's row to be an actuation row, and a caller
-/// with no row has none. A refusal is recorded.
-pub fn write_admitted(tid: u32, iface: u16, badge: u32, op: u32) -> bool {
+/// Does the topology mark device `badge` of the bus interface with host key `iface` as an actuator?
+pub fn marked(iface: u16, badge: u32) -> bool {
+    position(iface, badge).is_some()
+}
+
+/// Which of the marked bus devices it is, by the first grant that marks it. Below `MAX_CAPS_TOTAL`.
+pub fn position(iface: u16, badge: u32) -> Option<usize> {
+    azos_topology::get()?.actuator_devices().position(|c| is_device(c, iface, badge))
+}
+
+/// May task `tid` move marked output `badge` of `iface` by op `op`? Its row must be an actuation row, and a task with no
+/// row has none. A refusal is recorded.
+pub fn row_admitted(tid: u32, iface: u16, badge: u32, op: u32) -> bool {
     if cfg!(feature = "i2c-actuator-gate-off-canary") {
         return true;
     }
-    let Some(topo) = azos_topology::get() else { return true };
-    if !topo.actuator_devices().any(|c| is_device(c, iface, badge)) {
-        return true;
-    }
     let row = azos_sched::seed_row::row_of(tid);
-    if row.and_then(|r| topo.tasks().get(r)).is_some_and(azos_topology::neverallow::is_actuation_row) {
-        if let Some(r) = row {
-            crate::bus_stale::note_write(r);
-        }
+    let spec = row.and_then(|r| azos_topology::get()?.tasks().get(r));
+    if spec.is_some_and(azos_topology::neverallow::is_actuation_row) {
         return true;
     }
     azos_decision::record_keyed(

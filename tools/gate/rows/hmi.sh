@@ -70,7 +70,11 @@ host_job mutant_row "fb: blank over a frame canary" fb-plane-blank-over-frame
 host_job mutant_row "fb: trusted plane over a panic canary" fb-plane-over-panic
 host_job mutant_row "fb: part of the trusted plane canary" fb-plane-part-not-clipped
 host_job mutant_row "fb: hole one pixel short canary" fb-hole-one-pixel-short
+# A screen region offered while another CPU prints (fb-tests tests/attach_screen.rs).
+host_job mutant_row "fb: screen region lost to a busy grid canary" fb-screen-left-behind
 host_job mutant_row "console: code spliced canary" console-code-deferred
+host_job mutant_row "console: rt line on a slow wire canary" console-rt-line-written
+host_job mutant_row "console: input byte lost unsaid canary" console-rx-drop-unsaid
 host_job mutant_row "display: repaint under the trusted plane canary" display-repaint-nothing
 } # gate rows
 

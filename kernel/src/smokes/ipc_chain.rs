@@ -879,6 +879,8 @@ const PROXY_EP: &[u8] = b"ipc.lend.proxy";
 const PROXY_KEY: u64 = 0xC4_0002;
 static PROXY_READY: AtomicBool = AtomicBool::new(false);
 static PROXY_RESULT: AtomicI64 = AtomicI64::new(NOT_YET);
+/// What the server's accept returned: 0 for a call taken.
+static PROXY_ACCEPT: AtomicI64 = AtomicI64::new(NOT_YET);
 
 fn untimed_proxy_server(_: usize) {
     use azos_sched::rt;
@@ -889,9 +891,10 @@ fn untimed_proxy_server(_: usize) {
         return;
     }
     PROXY_READY.store(true, Ordering::Release);
-    let mut m = desc(0, 0);
+    let mut m = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
     let mut out = SyscallOut::new();
     let h = dispatch(SYS_IPC_ACCEPT, [&mut m as *mut MsgDesc as u64, 0, 0, 0, 0, 0], &mut out);
+    PROXY_ACCEPT.store(h.min(0), Ordering::Release);
     if h < 0 { return; }
     let holder = azos_ipc::fastcall::warrant_peer(h as u64, tid).and_then(|(c, _)| azos_sched::idx_for_tid(c));
     let before = holder.and_then(rt::task_reservation);
@@ -937,7 +940,10 @@ azos_ktest::ktest_late! {
             12 => Err("the passive server did not run on the lent reservation"),
             13 => Err("the caller's reservation was not exhausted and stopped"),
             14 => Err("the server did not receive the timeout notice"),
-            _ => Err("the untimed proxy call did not complete"),
+            rc => {
+                azos_records::kprintln!("# untimed proxy: the call returned {}, the server's accept {}", rc, PROXY_ACCEPT.load(Ordering::Acquire));
+                Err("the untimed proxy call did not complete")
+            }
         }
     }
 }
@@ -963,6 +969,8 @@ mod stop_lands {
     static SL_RECORDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
     static SL_TID: AtomicU64 = AtomicU64::new(0);
     static SL_BACK: AtomicBool = AtomicBool::new(false);
+    /// The test gave up: the server answers instead of waiting for its caller to leave.
+    static SL_GIVE_UP: AtomicBool = AtomicBool::new(false);
 
     fn sl_reset() {
         for ((rc, status), records) in SL_RC.iter().zip(&SL_STATUS).zip(&SL_RECORDS) {
@@ -973,6 +981,7 @@ mod stop_lands {
         SL_READY.store(false, Ordering::Relaxed);
         SL_DONE.store(false, Ordering::Relaxed);
         SL_BACK.store(false, Ordering::Relaxed);
+        SL_GIVE_UP.store(false, Ordering::Relaxed);
         SL_STEP.store(0, Ordering::Relaxed);
     }
 
@@ -1018,6 +1027,9 @@ mod stop_lands {
         let ep = azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), cap.raw());
         if withdrawn == 1 {
             while !SL_BACK.load(Ordering::Acquire) {
+                if SL_GIVE_UP.load(Ordering::Acquire) {
+                    return sl_answer(h);
+                }
                 sleep_ms(1);
             }
         } else {
@@ -1066,8 +1078,12 @@ mod stop_lands {
                 SL_RECORDS[2 + k].store(effect_deadline_records(me) - before, Ordering::Relaxed);
             }
         }
+        sl_answer(h);
+    }
+
+    fn sl_answer(h: i64) {
         let r = desc(1, 0);
-        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut out);
+        dispatch(SYS_IPC_REPLY, [h as u64, &r as *const MsgDesc as u64, 0, 0, 0, 0], &mut SyscallOut::new());
         SL_DONE.store(true, Ordering::Release);
     }
 
@@ -1124,7 +1140,12 @@ mod stop_lands {
             azos_sched::task_create_affinity("r1-sg-srv", sl_server, 1, BUD_SERVER_PRIO, 0);
             crate::ktest::wait("the server never claimed its endpoint", || SL_READY.load(Ordering::Acquire))?;
             azos_sched::task_create_affinity("r1-sg-cli", sl_client, 1, PRIO, 0);
-            crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire))?;
+            let finished = crate::ktest::wait("the server never finished", || SL_DONE.load(Ordering::Acquire));
+            if finished.is_err() {
+                SL_GIVE_UP.store(true, Ordering::Release);
+                let _ = crate::ktest::until_for(2_000, || SL_DONE.load(Ordering::Acquire) && SL_BACK.load(Ordering::Acquire));
+            }
+            finished?;
             stop_lands_result()
         }
     }

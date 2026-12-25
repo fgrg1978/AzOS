@@ -94,10 +94,13 @@ fn fair_last() -> Result<(), SchedError> {
 pub fn run(t: &mut Tap) {
     yields(t);
     rt_gaps(t);
+    shares_back();
     let code = run_child(b"sched", b"rtfill", RT_CHILD_MS);
     t.check(b"rt threads fill every cpu at the first call", code == 0, code);
+    shares_back();
     let code = run_child(b"sched", b"overrun", RT_CHILD_MS);
     t.check(b"an rt thread that never sleeps loses the band past its budget, also moved to another cpu", code == 0, code);
+    shares_back();
     let code = run_child(b"sched", b"dlspin", RT_CHILD_MS);
     t.check(b"a deadline thread that never sleeps is off the cpu once its budget is gone", code == 0, code);
     no_warrant(t);
@@ -105,6 +108,11 @@ pub fn run(t: &mut Tap) {
         exit_order(t, order);
     }
     leader_first(t);
+}
+
+/// What a program ran ahead of its budgets stays booked after it ended, for less than one of its periods.
+fn shares_back() {
+    let _ = sys::time::sleep_until(now_ns().saturating_add(2 * PERIOD_NS));
 }
 
 pub fn child(mode: &[u8]) {

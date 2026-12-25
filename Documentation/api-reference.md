@@ -227,7 +227,8 @@ region.
 The `region` module holds the shared-memory forms over one SPSC index
 protocol: `SpscRing` (one `u64` per slot), `SpscSlots` (`W` words per slot),
 `SpscBytes` (byte slots with variable-length payloads) and `SpscStream` (a
-byte stream). Beside them, `trace` holds the per-CPU trace record rings and
+byte stream). Each is cut from a `SharedMap`, the memory a program mapped, which
+checks the shape once. Beside them, `trace` holds the per-CPU trace record rings and
 `record` the record substrate: one overwrite ring per record source, every
 record behind the same `Envelope`, and one reader, `Merge`, that takes them
 all in time order. The doorbell is a trait; the ring is pure `no_std`.

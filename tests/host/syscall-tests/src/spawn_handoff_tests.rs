@@ -641,7 +641,7 @@ fn startup_pages_charge_child() {
     assert!(vmm::translate_user_writable_nofault(root, top - 27 * PAGE_SIZE).is_none());
     assert_eq!(azos_mm::uaccess::copy_to_unpublished(root, base, &data), Some(()));
     let mut copied = vec![0; data.len()];
-    assert!(azos_mm::uaccess::copy_in(root, copied.as_mut_ptr(), base, copied.len()));
+    assert!(azos_mm::uaccess::copy_in(root, &mut copied, base).is_ok());
     assert_eq!(copied, data);
     azos_sched::shim_forget_space(root);
 }

@@ -95,7 +95,9 @@ impl Platform for SysPlatform {
 
     fn drop_log(&mut self, slot: usize) {
         if let Some((cap, _)) = self.logs.get_mut(slot).and_then(Option::take) {
-            let _ = sys::mem::release(cap);
+            if let Some(shm) = sys::Cap::from_raw(cap) {
+                let _ = sys::mem::release(shm);
+            }
         }
     }
 
@@ -178,7 +180,9 @@ impl SysPlatform {
 
     /// Give the object back. The mapping goes with it.
     fn drop_blobs(&mut self, cap: azos_abi::cap::HandleWord) {
-        let _ = sys::mem::release(cap);
+        if let Some(shm) = sys::Cap::from_raw(cap) {
+            let _ = sys::mem::release(shm);
+        }
         self.blobs = BlobMem { cap: None, droppable: false };
     }
 

@@ -7,7 +7,7 @@ use std::alloc::{alloc_zeroed, Layout};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use azos_usb::hw::{Clock, DmaBuf, Memory};
+use azos_usb::hw::{Clock, DmaBuf, Memory, Quarantine};
 
 use crate::devices::DevRef;
 
@@ -48,6 +48,8 @@ pub struct Config {
     pub xecp: usize,
     /// USB Legacy Support's next-capability pointer, in dwords.
     pub legacy_next: u32,
+    /// A capability register that lies: offset and the value it reads.
+    pub lie: Option<(usize, u32)>,
     /// A short packet on a non-last TRB is followed by an event for the descriptor's last TRB (xHCI 1.2 4.10.1.1). NEC and Etron parts omit it.
     pub trailing_short: bool,
     /// HCCPARAMS1.MaxPSASize. 0: a controller without streams.
@@ -58,7 +60,7 @@ pub struct Config {
 
 impl Default for Config {
     fn default() -> Config {
-        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, bios_stuck: false, halt_us: 0, noncoherent: false, refuse_dma: false, window: WINDOW, xecp: XECP, legacy_next: 0, trailing_short: true, max_psa: 7, dbc: false }
+        Config { ac64: true, csz64: false, scratch: 0, max_slots: 32, ports: 4, ppc: false, pagesize: 1, reset_us: 20_000, bios_owned: false, bios_stuck: false, halt_us: 0, noncoherent: false, refuse_dma: false, window: WINDOW, xecp: XECP, legacy_next: 0, lie: None, trailing_short: true, max_psa: 7, dbc: false }
     }
 }
 
@@ -211,6 +213,8 @@ pub struct St {
     /// How long HCRST stays set, and when the one under way ends.
     hcrst_us: u64,
     hcrst_until: Option<u64>,
+    /// Register writes seen.
+    writes: u32,
     /// The command the ring is stopped at: its device does not answer.
     held_command: Option<u64>,
     /// Host controller resets done (HCRST writes that completed).
@@ -225,12 +229,10 @@ pub struct St {
     pub fault: Option<String>,
     /// The next command of a type is answered with this code and does nothing.
     refuse: Vec<(u8, u8)>,
-    /// `free_region` keeps the memory from now on ([`Memory::quarantine`]).
-    quarantined: bool,
+    /// What `free_region` keeps ([`Memory::quarantine`]).
+    kept: Quarantine,
     /// [`Memory::enable`] succeeded: the domain translates.
     dma_enabled: bool,
-    /// Regions the driver gave back after the quarantine.
-    pub leaked: u32,
     /// Transfer events posted: (slot, dci, completion code).
     pub xfer_events: Vec<(u8, u8, u8)>,
     /// The first TRB of every data transfer descriptor the controller ran: (slot, dci, TRB words).
@@ -949,6 +951,11 @@ impl St {
             return u32::MAX;
         }
         let cfg = &self.cfg;
+        if let Some((at, v)) = cfg.lie {
+            if at == off {
+                return v;
+            }
+        }
         match off {
             0x00 => CAPLENGTH as u32 | 0x0120 << 16,
             0x04 => cfg.max_slots | 1 << 8 | cfg.ports << 24,
@@ -1324,6 +1331,7 @@ impl Hw {
                 absent: false,
                 hcrst_us: 0,
                 hcrst_until: None,
+                writes: 0,
                 held_command: None,
                 hc_resets: 0,
                 commands: Vec::new(),
@@ -1332,9 +1340,8 @@ impl Hw {
                 late_event: false,
                 fault: None,
                 refuse: Vec::new(),
-                quarantined: false,
+                kept: Quarantine::new(),
                 dma_enabled: false,
-                leaked: 0,
                 xfer_events: Vec::new(),
                 td_first: Vec::new(),
                 cfg,
@@ -1494,8 +1501,15 @@ impl Hw {
     pub fn freed_unhalted(&self) -> u32 {
         self.st.borrow().freed_unhalted
     }
+    /// Regions the driver gave back after the quarantine.
     pub fn leaked(&self) -> u32 {
-        self.st.borrow().leaked
+        self.st.borrow().kept.kept().0
+    }
+    pub fn kept_pages(&self) -> u32 {
+        self.st.borrow().kept.kept().1
+    }
+    pub fn register_writes(&self) -> u32 {
+        self.st.borrow().writes
     }
 
     /// Map memory that is not this controller's own, as a slice of a shared region is.
@@ -1527,6 +1541,12 @@ impl Hw {
     }
     pub fn stick_hcrst(&self) {
         self.st.borrow_mut().hcrst_stuck = true;
+    }
+
+    /// The next command goes unanswered and the halt the reset asks for never comes: the controller confirms no stop.
+    pub fn stop_answering(&self) {
+        self.st.borrow_mut().cfg.halt_us = u64::MAX;
+        self.lose_commands(1);
     }
 
     /// Host controller resets done, the bring-up's included.
@@ -1604,6 +1624,7 @@ impl MockRegs {
     }
     fn wr(&self, off: usize, val: u32) {
         let mut st = self.0.st.borrow_mut();
+        st.writes += 1;
         let window = st.cfg.window;
         if off + 4 > window {
             st.fault(format!("register write at {off:#x}, past the {window:#x}-byte window"));
@@ -1676,6 +1697,9 @@ impl Memory for MockMem {
 
     fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
         let mut st = self.0.st.borrow_mut();
+        if st.kept.is_on() {
+            return None;
+        }
         let align = align.max(4096);
         let layout = Layout::from_size_align(len, align).ok()?;
         // SAFETY: the layout has a non-zero size; the memory is leaked, which
@@ -1711,8 +1735,7 @@ impl Memory for MockMem {
 
     fn free_region(&self, b: DmaBuf) {
         let mut st = self.0.st.borrow_mut();
-        if st.quarantined {
-            st.leaked += 1;
+        if st.kept.keep(&b) {
             return;
         }
         st.freed_unhalted += (st.usbsts & 1 == 0) as u32;
@@ -1720,7 +1743,7 @@ impl Memory for MockMem {
     }
 
     fn quarantine(&self) {
-        self.0.st.borrow_mut().quarantined = true;
+        self.0.st.borrow().kept.enter();
     }
 
     fn enable(&self) -> bool {
@@ -1734,6 +1757,48 @@ impl Memory for MockMem {
     }
     fn from_device(&self, cpu: *const u8, len: usize) {
         self.sync(cpu, len);
+    }
+}
+
+/// The mock's memory and clock are `Rc`s; the kernel's adapters want `Send`, as the kernel's are. For a bench that stays on its test's own thread.
+pub struct SendMem(pub MockMem);
+pub struct SendClock(pub MockClock);
+
+// SAFETY: the test never moves a bench to another thread.
+unsafe impl Send for SendMem {}
+// SAFETY: as above.
+unsafe impl Send for SendClock {}
+
+impl Memory for SendMem {
+    fn aim(&mut self, index: u8) -> Option<u64> {
+        self.0.aim(index)
+    }
+    fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
+        self.0.alloc_region(len, align, mask)
+    }
+    fn free_region(&self, b: DmaBuf) {
+        self.0.free_region(b)
+    }
+    fn quarantine(&self) {
+        self.0.quarantine()
+    }
+    fn enable(&self) -> bool {
+        self.0.enable()
+    }
+    fn to_device(&self, cpu: *const u8, len: usize) {
+        self.0.to_device(cpu, len)
+    }
+    fn from_device(&self, cpu: *const u8, len: usize) {
+        self.0.from_device(cpu, len)
+    }
+}
+
+impl Clock for SendClock {
+    fn now_us(&self) -> u64 {
+        self.0.now_us()
+    }
+    fn delay_us(&self, us: u32) {
+        self.0.delay_us(us)
     }
 }
 

@@ -852,10 +852,12 @@ config SCHED_PSI
       Each Domain counts how long some task of it was ready and not running
       ("some": one or more waited, not the sum of the waits), how long a task
       of it ran, and how long it was ready or running (what the "some" share
-      is taken of). The cell changes under the queue lock the enqueue, the
-      pick and the removal already hold, with interrupts off, for a few
-      instructions: CPUs contend for it only when they change the same Domain
-      at once. A kernel task reads the counters every SCHED_PSI_POLL_MS and tells
+      is taken of). Each CPU keeps its own counts, in its own memory, and a
+      reader adds them up: the enqueue, the pick and the switch touch no line
+      that two CPUs running one Domain share. A count changes under the queue
+      lock the enqueue, the pick and the removal already hold, with interrupts
+      off, for a few instructions. A kernel task reads the counters every
+      SCHED_PSI_POLL_MS and tells
       the Port a Domain bound with PORT_BIND (PORT_SRC_PRESSURE) when its
       level changes, with a PORT_EVENT_PRESSURE_CPU event: the level (0
       normal, 1 warning, 2 critical) in the source id and the per mille of
@@ -865,8 +867,8 @@ config SCHED_PSI
 
       Off: no cell, no clock read at the enqueue, the pick or the switch, and
       PORT_SRC_PRESSURE needs MM_RECLAIM_COMPRESS as before.
-      Cost: RAM per task slot (MAX_TASKS), one clock read at an
-      enqueue, a removal and a switch.
+      Cost: 64 bytes per task slot (MAX_TASKS) on each CPU the machine has,
+      one clock read at an enqueue, a removal and a switch.
 
 config SCHED_PSI_POLL_MS
     int "CPU pressure window (ms)"

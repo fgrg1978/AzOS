@@ -10,6 +10,7 @@ use azos_input_wire::event::*;
 use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
 use azos_usb::hw::Clock;
 use azos_usb::listing::Lister;
+use azos_rings::region::SharedMap;
 use azos_usb::ring3::{Bridge, Event, Layout, Port, Sys, View, Window, WindowMemory};
 use azos_usb::usbcore::pipe::PipeRings;
 use azos_usb::MAX_PIPES;
@@ -52,6 +53,8 @@ impl Sink for Collect {
 #[derive(Default)]
 pub(crate) struct Screen {
     pub works: bool,
+    /// Only the serial line shows the code.
+    pub serial: bool,
     pub shown: Option<[u8; 6]>,
     /// The port named with the last code.
     pub at: Option<RootPort>,
@@ -69,6 +72,9 @@ impl Prompt for Screen {
         self.at = Some(at);
         Some(code)
     }
+    fn on_screen(&self) -> bool {
+        self.works && !self.serial
+    }
     fn withdraw(&mut self) {
         self.shown = None;
     }
@@ -83,6 +89,13 @@ pub(crate) struct Desk {
 }
 
 impl Desk {
+    /// What the kernel tells the core before its turn.
+    fn tell(&mut self, usb: &mut TestUsb) {
+        if let Some(claim) = self.gate.take_unanswered() {
+            usb.code_unanswered(claim);
+        }
+        usb.set_keyboard(self.gate.has_keyboard(), self.screen.works);
+    }
     fn new() -> Desk {
         Desk { gate: Gate::new(false), guard: Guard::new(), screen: Screen::default(), sink: Collect::default() }
     }
@@ -155,6 +168,7 @@ impl Place for Direct {
         let mut reg = Registry::new();
         reg.register(0, Lister::rule(), &mut self.rig.lister).unwrap();
         reg.register(1, HidClass::rule(), &mut self.hid).unwrap();
+        self.desk.tell(&mut self.rig.usb);
         self.rig.usb.service(&mut reg);
         drop(reg);
         let Direct { rig, hid, desk, now } = self;
@@ -190,6 +204,7 @@ impl Kernel {
         let mut reg = Registry::new();
         reg.register(0, Lister::rule(), &mut self.rig.lister).unwrap();
         reg.register(1, Proxy::rule(), &mut self.proxy).unwrap();
+        self.desk.tell(&mut self.rig.usb);
         self.rig.usb.service(&mut reg);
         drop(reg);
         let Kernel { rig, proxy, desk } = self;
@@ -205,6 +220,9 @@ impl Sys for KSys {
     fn park(&mut self, _view: &View, _seen: u32) -> bool {
         self.0.borrow_mut().turn();
         true
+    }
+    fn now_us(&mut self) -> u64 {
+        self.0.borrow().rig.hw.clock().now_us()
     }
 }
 
@@ -223,9 +241,11 @@ impl Place for Ring3 {
         let layout = Layout::new(UPPER_BYTES, WINDOW);
         let region = rig.buffer(layout.total);
         // SAFETY: the mock's region is zeroed, page aligned and ours.
-        let view = unsafe { View::create(region.cpu() as usize, layout) };
+        let view = unsafe { SharedMap::from_mapping(region.cpu() as usize, layout.total) }.and_then(|mem| View::create(mem, layout)).unwrap();
         let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.slice_len() };
-        let proxy = UsbClassDirect(Proxy::new(Bridge::new(rig.rings, window), view, policy));
+        let mut proxy = Proxy::new(Bridge::new(rig.rings, window), policy);
+        proxy.place(view);
+        let proxy = UsbClassDirect(proxy);
         let kernel = Rc::new(RefCell::new(Kernel { rig, proxy, desk: Desk::new() }));
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the window of the region the mock allocated, used by nothing else here.
@@ -233,7 +253,7 @@ impl Place for Ring3 {
         let mut port = Port::new(view, KSys(kernel.clone()), mem, local);
         assert!(port.hello());
         let hid = UsbClassDirect(HidClass::new(local, POLICY));
-        Ring3 { kernel, port, hid, ring: RingSink::new(view.upper()), view, now: 1000 }
+        Ring3 { kernel, port, hid, ring: view.upper().and_then(RingSink::new).unwrap(), view, now: 1000 }
     }
     fn with_desk<T>(&mut self, f: impl FnOnce(&mut Desk) -> T) -> T {
         f(&mut self.kernel.borrow_mut().desk)
@@ -387,7 +407,7 @@ fn forged_events_cut_the_driver_off() {
     b.hw().attach_root(1, kb.clone());
     b.settle();
     assert_eq!(b.running(), 1);
-    let ring = azos_rings::region::SpscRing { base: b.view.upper(), cap: azos_usb_hid::ring3::EVENT_CAP };
+    let ring = azos_rings::region::SpscRing::new(b.view.upper().unwrap(), azos_usb_hid::ring3::EVENT_CAP).unwrap();
     for _ in 0..8 {
         ring.try_push(0xff);
     }
@@ -411,7 +431,7 @@ fn restart_gets_its_interface_again() {
     assert!(port.hello());
     b.port = port;
     b.hid = UsbClassDirect(HidClass::new(rings, POLICY));
-    b.ring = RingSink::new(b.view.upper());
+    b.ring = b.view.upper().and_then(RingSink::new).unwrap();
     b.settle();
     assert_eq!(b.running(), 1);
     b.hw().inject_in(&kb, 1, &[0, 0, 5, 0, 0, 0, 0, 0]);

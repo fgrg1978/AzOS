@@ -36,8 +36,9 @@ use super::{
     VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE,
 };
 use azos_dma::Direction;
-use azos_drv_api::block::{Claim, DeviceWait, DiskId, DiskName, DiskPath, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, StallClock, HW_TAGS_MAX, SECTOR_SHIFT, STALL_GAP_US, STALL_SAY_EVERY_US};
+use azos_drv_api::block::{Claim, DeviceWait, DiskId, DiskName, DiskPath, HwCaps, HwCmd, HwDone, HwOp, HwQueue, HwStatus, IrqWatch, StallClock, HW_TAGS_MAX, SECTOR_SHIFT, SILENT_DISK, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
+use azos_drv_base::kit_irq::OneVector;
 use azos_records::kprintln;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
@@ -289,6 +290,7 @@ static IRQ_TAKEN: AtomicU32 = AtomicU32::new(0);
 static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
 /// The task asleep in [`HwQueue::wait`], or 0. The layer admits one task at a time.
 static WAITER: DeviceWait = DeviceWait::new();
+static IRQ_WATCH: IrqWatch = IrqWatch::new();
 azos_common::ro_hook! {
     /// Block until woken or `deadline` (timebase ticks). `false` when the caller cannot block.
     static BLOCK_FN: fn(u64) -> bool;
@@ -347,8 +349,8 @@ pub fn set_irq_mode(line: u32, block_until: fn(u64) -> bool, wake: fn(u32)) -> b
     true
 }
 
-/// The MSI-X token of the virtio-pci function (`u32::MAX`: none, or virtio-mmio), and whether waits sleep for it.
-static MSI_TOKEN: AtomicU32 = AtomicU32::new(u32::MAX);
+/// The MSI-X vector of the virtio-pci function (none on virtio-mmio), and whether waits sleep for it.
+static MSI_VECTOR: OneVector = OneVector::new();
 static MSI_SLEEP: AtomicBool = AtomicBool::new(false);
 /// Requester id of the virtio-pci function the disk is behind (`u32::MAX`: none, or virtio-mmio).
 static PCI_FUNCTION: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -360,26 +362,20 @@ pub fn function() -> Option<u32> {
 
 /// Take completions by the function's MSI-X vector, once a waiter can sleep. `false`: it has none, or the hooks were refused.
 pub fn set_msi_mode(block_until: fn(u64) -> bool, wake: fn(u32)) -> bool {
-    let on = READY.load(Ordering::Acquire) && MSI_TOKEN.load(Ordering::Acquire) != u32::MAX && !cfg!(feature = "blk-poll-canary")
+    let on = READY.load(Ordering::Acquire) && MSI_VECTOR.token().is_some() && !cfg!(feature = "blk-poll-canary")
         && BLOCK_FN.ensure(block_until).and(WAKE_FN.ensure(wake)).is_ok();
     MSI_SLEEP.store(on, Ordering::Release);
     on
 }
 
-/// The device no longer answers for its vector: its identity goes back to the pool.
-#[cfg(all(feature = "pci", target_os = "none"))]
-fn disarm() {
-    MSI_TOKEN.store(u32::MAX, Ordering::Release);
-}
-
 /// The vector the device's completions come on, when it has one.
 pub fn msi_token() -> Option<u32> {
-    Some(MSI_TOKEN.load(Ordering::Acquire)).filter(|&t| t != u32::MAX)
+    MSI_VECTOR.token()
 }
 
 /// Handler for the MSI `token`, as [`irq`] is for a line. The message is the device's whole signal: nothing to acknowledge.
 pub fn msi_irq(token: u32) -> Option<bool> {
-    (token != u32::MAX && token == MSI_TOKEN.load(Ordering::Acquire)).then(completed)
+    MSI_VECTOR.is(token).then(completed)
 }
 
 /// Return to polling. The controller refused `line`, so a wait must not sleep until its deadline.
@@ -522,6 +518,7 @@ where
         return Err(());
     }
     let mut opened = None;
+    let disarm = |token| MSI_VECTOR.give_back(token);
     let mut lease = Lease::new(route, R::release_quiesced).disarmed_by(&disarm);
     let r = init_on(None, || {
         let o = open(cfg, info, window).map_err(|e| azos_records::kerr!("[VIRTIO-BLK] {}: {:?}", info.bdf, e))?;
@@ -537,12 +534,12 @@ where
             dev.queue_vector = 0;
             lease.running();
         }
-        MSI_TOKEN.store(token.unwrap_or(u32::MAX), Ordering::Release);
+        MSI_VECTOR.arm(token);
         kprintln!("[VIRTIO-BLK] Found block device {}", info.bdf);
         Ok((Link::Pci(dev), dma))
     });
     if let (Err(()), Some(mut dev)) = (r, opened) {
-        disarm();
+        MSI_VECTOR.arm(None);
         if !dev.give_up(cfg, info, &azos_time::Timebase) {
             azos_records::kerr!("[VIRTIO-BLK] {}: the device did not confirm its reset", info.bdf);
         }
@@ -1194,6 +1191,11 @@ impl HwQueue for VirtioBlk {
         Some(DiskName { path, id: DiskId::serial(&serial_number()?)? })
     }
 
+    /// The device is its disk: another one is another device. `name` would put a command beside the layer's.
+    fn still(&self, _name: &DiskName) -> bool {
+        usable()
+    }
+
     fn cpu(&self) -> usize {
         azos_arch::Cpu::hart_id(&azos_arch::ARCH)
     }
@@ -1396,6 +1398,10 @@ impl HwQueue for VirtioBlk {
                 let s = f(ns_to_ticks(until_ns));
                 if s {
                     IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
+                    let done = || RECOVERY.live() && completions_pending(canary.is_some());
+                    if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), done) {
+                        azos_records::kwarn!("[VIRTIO-BLK] {}", SILENT_DISK);
+                    }
                 }
                 s
             },

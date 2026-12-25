@@ -75,8 +75,8 @@ const _: () = assert!(JOURNAL_ENTRIES >= 8);
 pub const VIEW_ROWS: usize = azos_limits::DECISION_VIEW_ROWS as usize;
 
 /// Run-time reservation refusal names, by `Refusal::code` (0 = none). The third number carries the code in bits 32..40.
-pub const REFUSAL_REASONS: [&str; 10] =
-    ["none", "malformed", "no-room", "band-cap", "busy", "levels", "class-off", "envelope", "core-class", "unschedulable"];
+pub const REFUSAL_REASONS: [&str; 11] =
+    ["none", "malformed", "no-room", "band-cap", "busy", "levels", "class-off", "envelope", "core-class", "unschedulable", "run-ahead"];
 
 /// Variants 15..=33 and 36..=62 keep fixed names, numbers and field names, and write nothing until a producer exists.
 /// A rule after `RefusalLimited` takes no explicit discriminant. Its number is its place in this enum and in [`RULES`], so two additions cannot take the same number.
@@ -291,6 +291,8 @@ pub enum Rule {
     SensorFault,
     /// A PCI Express function reported an error that nothing mended.
     PcieError,
+    /// A system image was placed at boot for all its clients (Kconfig `USER_ASLR`), or stayed at its linked address for want of a seed.
+    SysimagePlace,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -407,6 +409,12 @@ pub enum Guard {
     NicByOrder = 22,
     /// A trust policy set weaker than the SECURITY posture's default (`kernel/src/boot/weaker.rs`): the posture, then how many.
     BelowLevel = 23,
+    /// The build uses a TPM and none answers.
+    TpmMissing = 24,
+    /// A hardware rollback floor could not be read: the index, then the TPM's code or the driver's.
+    FloorUnreadable = 25,
+    /// What the boot CPU lacks above the General level: a mask of `azos_arch_api::isa::PROTECTIONS`, then its open core defects.
+    CpuGaps = 26,
 }
 
 /// Write a [`Rule::HardeningFallback`]. Nothing else writes one: a number that is not a [`Guard`] has no owner.
@@ -432,8 +440,6 @@ pub enum Verdict {
     Place = 2,
     Deny = 3,
 }
-/// A [`Rule::Placement`] `move` word's reason for a binding, not a move.
-pub const PLACEMENT_BOUND: u8 = 3;
 
 pub const VERDICTS: [&str; 4] = ["admit", "refuse", "place", "deny"];
 
@@ -523,7 +529,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "install the topology: a signed row holds an authority a neverallow rule forbids, whatever the file says",
     },
     RuleInfo {
-        // Subject is the bus handle. `bus` 0 PCI, 1 device tree, 2 virtio-mmio, 3 platform. `id` is vendor<<16|device, the virtio id, or FNV-1a of the first `compatible`. `why` 1 no row, 2 a row refuses it, 3 a Linux driver and the device may master the bus, 4 another device of its class has the one server (`LX_SERVER_PER_DEVICE`), 5 the module list is longer than one server (`LX_MODULES_PER_SERVER`).
+        // Subject is the bus handle. `bus` 0 PCI, 1 device tree, 2 virtio-mmio, 3 platform. `id` is vendor<<16|device, the virtio id, or FNV-1a of the first `compatible`. `why` 1 no row, 2 a row refuses it.
         // Bus 4 is a `[volume.NAME]` row (subject and `id` are its place in the topology, from 1, and 0 the FAT32 boot volume). `why` is [`numbers::VolumeWhy`].
         // Bus 5 is the blank disk an installer asked for: `id` is the digest of its path and serial number, and the subject its low half. `why` is [`numbers::InstallWhy`].
         name: "device-admission",
@@ -541,11 +547,11 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep delivering: an interrupt storm would run the handler past its admitted budget and take the time of the tasks admitted beside it",
     },
     RuleInfo {
-        // Subject is the row index. `move` is `cause << 24 | reason << 16 | from << 8 | to` (hosts 1 kernel, 2 ring 3; reasons 1 fault, 2 deadline; cause 0 if the move happened). A refusal's `limit_ns` is what the move would have had to fit. A binding (reason [`PLACEMENT_BOUND`], host 4 foreign) carries the device handle and identity instead.
+        // Subject is the row index. `move` is `cause << 24 | reason << 16 | from << 8 | to` (hosts 1 kernel, 2 ring 3; reasons 1 fault, 2 deadline; cause 0 if the move happened). A refusal's `limit_ns` is what the move would have had to fit.
         name: "placement",
         subject: "row",
-        fields: ["move", "measured_ns|device", "limit_ns|id"],
-        rejected_if_yes: "leave the driver on its host: it faulted there (to ring 3), or its measured call cost broke the row's admitted budget (to the kernel)|leave the device unbound and the row's server stopped: an id of the server's class matched a device the bus admitted",
+        fields: ["move", "measured_ns", "limit_ns"],
+        rejected_if_yes: "leave the driver on its host: it faulted there (to ring 3), or its measured call cost broke the row's admitted budget (to the kernel)",
         rejected_if_no: "move the driver: the other host's measured cost does not fit the row's admitted budget, the row does not allow the move (not stateless, or flapping), or a safety decision reads the driver",
     },
     RuleInfo {
@@ -807,7 +813,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "refuse the action: a task may act only on tasks its capability reaches",
     },
     RuleInfo {
-        // Subject is the session (0 before one exists; for a session, its user root). `method` 1 password, 2 key, 3 token, 4 local console, 5 the companion link (pre-shared link key, checked at boot: a keyless boot is refused, subject 0), 6 an SSH key exchange the server refused, 7 an SSH request refused after login (both reason 3; the topology row is the user's `[login.NAME]` row when one is named). `attempt` is how many failed in a row. `reason` 0 admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed on this transport, 4 no root to verify with, 5 no signed topology (no table of accounts). No secret is ever a number here.
+        // Subject is the session (0 before one exists; for a session, its user root). `method` 1 password, 2 key, 3 token, 4 local console, 5 the companion link (pre-shared link key, checked at boot: a keyless boot is refused, subject 0), 6 an SSH key exchange the server refused, 7 an SSH request refused after login (both reason 3; the topology row is the user's `[login.NAME]` row when one is named), 8 the first user's SSH key set on the console, 9 the same removed (reason 1 no fresh passphrase, 3 no such user or not a key). `attempt` is how many failed in a row. `reason` 0 admitted, 1 wrong secret, 2 locked out, 3 the method is not allowed on this transport, 4 no root to verify with, 5 no signed topology (no table of accounts). No secret is ever a number here.
         name: "login",
         subject: "session",
         fields: ["method", "attempt", "reason"],
@@ -879,7 +885,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "give no quote: a quote of a state that does not match, or to a caller without the right, would vouch for a machine it should not",
     },
     RuleInfo {
-        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many. Stage `BootPartition`: `version` and `floor` are the halves of the partition's GPT GUID as on the medium, `reason` 0 the loader named it, 1 the loader named none, 2 it named something that is no GUID (1 and 2: the first disk was searched), 3 no disk has it.
+        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout, 5 a bad relocation, 6 no random place and Kconfig `SYSIMAGE_PLACE_REQUIRE`. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many. Stage `BootPartition`: `version` and `floor` are the halves of the partition's GPT GUID as on the medium, `reason` 0 the loader named it, 1 the loader named none, 2 it named something that is no GUID (1 and 2: the first disk was searched), 3 no disk has it.
         name: "boot-chain",
         subject: "stage",
         fields: ["version", "floor", "reason"],
@@ -1410,6 +1416,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["severity", "uncorrectable", "corrected"],
         rejected_if_yes: "take the function out of service: its driver recovers it, or gives it up",
         rejected_if_no: "-",
+    },
+    RuleInfo {
+        // Subject is the image (0 SYSIMG.ELF, 1 STDIMG.ELF). Admit: `place` is where its window starts, the same in every client until the next boot, `places` how many the draw chose among. Deny: `place` is the linked address, 0 if the image was refused for it, and `places` the reason (1 no seed, 2 no room). The key never appears.
+        name: "sysimage-place",
+        subject: "image",
+        fields: ["place", "places", "image"],
+        rejected_if_yes: "-",
+        rejected_if_no: "place the image from a seeded draw: without it the code all programs share sits at a known address",
     },
 ];
 

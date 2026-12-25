@@ -112,6 +112,35 @@ impl<'a> Inspector<'a> {
         .flatten()
     }
 
+    /// The first USB device that waits for an administrator (`usb/hcN/devN`), but none that `past` names. One on a port in
+    /// `ports` ([`WaitingUsb::port`]) comes after all the others: a device can take a new claim as often as it likes, not a new
+    /// port.
+    pub fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+        self.with(Source::Public, |r| {
+            let Some(usb) = r.lookup("usb")? else { return Ok(None) };
+            let (mut first, mut later, mut read) = (None, None, Ok(()));
+            r.children(usb, &mut |hc, _| {
+                let Some(controller) = hc.name.as_str().strip_prefix("hc").and_then(|n| n.parse().ok()) else { return };
+                let listed = r.children(hc.id, &mut |dev, _| {
+                    if first.is_some() || read.is_err() {
+                        return;
+                    }
+                    match WaitingUsb::at(r, dev.id, controller, past) {
+                        Ok(Some(d)) if ports.contains(&d.port()) => later = later.or(Some(d)),
+                        Ok(d) => first = d,
+                        Err(e) => read = Err(e),
+                    }
+                });
+                if let Err(e) = listed {
+                    read = Err(e);
+                }
+            })?;
+            read.map(|()| first.or(later))
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Public nodes, then admin. A rebuild restarts at the root, so the callback can see the old tree first.
     pub fn walk(&mut self, f: &mut dyn FnMut(Source, &NodeInfo, &Value)) -> Result<(), Error> {
         for src in [Source::Public, Source::Admin] {
@@ -142,6 +171,53 @@ impl<'a> Inspector<'a> {
         });
         r.map_err(RenderError::Tree)?;
         if failed { Err(RenderError::Write) } else { Ok(()) }
+    }
+}
+
+/// A USB device no signed row names, which waits for an administrator.
+#[derive(Clone, Copy)]
+pub struct WaitingUsb {
+    /// What an answer names it by: this device in this plug, and no other.
+    pub claim: u64,
+    pub controller: u32,
+    pub root_port: u64,
+    pub vendor: u64,
+    pub product: u64,
+    /// What it can do, in the kernel's words.
+    pub functions: Str,
+    /// The device's own words.
+    pub maker: Str,
+    pub name: Str,
+}
+
+impl WaitingUsb {
+    /// `standing` of a device nobody has answered for (`azos_usb::usbcore::approval::Standing`).
+    pub const STANDING: u64 = 1;
+
+    /// The controller and its root port. The devices behind a hub share one.
+    pub fn port(&self) -> (u32, u64) {
+        (self.controller, self.root_port)
+    }
+
+    /// The claim is read first and the kernel writes it last, so the rest is this device's or that of a later one, and then
+    /// an answer finds it gone.
+    fn at(r: &Reader<'_>, dev: NodeId, controller: u32, past: &[u64]) -> Result<Option<Self>, Error> {
+        let claim = u64_in(r, dev, "claim")?.unwrap_or(0);
+        if claim == 0 || past.contains(&claim) || u64_in(r, dev, "standing")? != Some(Self::STANDING) {
+            return Ok(None);
+        }
+        let number = |path: &str| u64_in(r, dev, path).map(|v| v.unwrap_or(0));
+        let text = |path: &str| str_in(r, dev, path).map(|v| v.unwrap_or(Str::EMPTY));
+        Ok(Some(Self {
+            claim,
+            controller,
+            root_port: number("root_port")?,
+            vendor: number("vendor")?,
+            product: number("product")?,
+            functions: text("functions")?,
+            maker: text("maker")?,
+            name: text("name")?,
+        }))
     }
 }
 

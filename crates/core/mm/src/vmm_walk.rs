@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use super::*;
+use crate::uaccess::UserError;
 
 pub(crate) fn walk(pt_phys: usize, vaddr: usize, alloc: bool) -> KResult<*mut u64> {
     walk_charged(pt_phys, vaddr, alloc, false)
@@ -756,8 +757,7 @@ pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     let mut pt = l2_table(pt_phys, vaddr);
     if no_l2(pt) { return None; }
 
-    let vpn2 = ARCH.vpn(vaddr, 2);
-    let l2_pte = pt_read(pt, vpn2);
+    let l2_pte = pt_read(pt, ARCH.vpn(vaddr, 2));
     if !ARCH.pte_is_valid(l2_pte) { return None; }
     if ARCH.pte_is_leaf(l2_pte, 2) {
         return Some(ARCH.pte_phys(l2_pte) + (vaddr & (GIGA_SIZE - 1)));
@@ -778,21 +778,67 @@ pub fn translate(pt_phys: usize, vaddr: usize) -> Option<usize> {
     Some(ARCH.pte_phys(l0_pte) + (vaddr & (ARCH.pte_leaf0_span(l0_pte) - 1)))
 }
 
-/// Needs USER+READ, and WRITE when `write`. A merged kernel or MMIO leaf is valid but not USER. A COW leaf is broken and re-walked.
+/// [`fault_in_user`] for a caller that only asks which frame.
 pub fn translate_user(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize> {
+    fault_in_user(pt_phys, vaddr, write).ok()
+}
+
+/// The frame byte behind `vaddr`, brought in or made writable as a ring-3 access would. Needs USER+READ, and WRITE when `write`. A merged kernel or MMIO leaf is valid but not USER.
+pub fn fault_in_user(pt_phys: usize, vaddr: usize, write: bool) -> Result<usize, UserError> {
     azos_sync::lockdep::might_sleep("user page fault-in");
-    match user_leaf(pt_phys, vaddr) {
-        Some((pte, mask)) => user_leaf_ok(pt_phys, vaddr, pte, mask, write),
-        // Tail call: an inline miss saved three extra registers on every hit.
-        None => translate_user_reserved(pt_phys, vaddr, write),
+    if let Some((pte, mask)) = user_leaf(pt_phys, vaddr) {
+        if let Some(pa) = leaf_allows(vaddr, pte, mask, write)? {
+            return Ok(pa);
+        }
+    }
+    // Tail call: an inline miss saved three extra registers on every hit.
+    fault_in_user_slow(pt_phys, vaddr, write)
+}
+
+/// The page may be taken back as soon as it is in, and a break may find the leaf changed: the access starts again, as ring 3's does.
+/// Mutant `copy-lost-page-faults`: a page taken back is a fault.
+#[cold]
+#[inline(never)]
+fn fault_in_user_slow(pt_phys: usize, vaddr: usize, write: bool) -> Result<usize, UserError> {
+    let mut lost = false;
+    loop {
+        let Some((pte, mask)) = user_leaf(pt_phys, vaddr) else {
+            if lost {
+                crate::uaccess::may_retry()?;
+            }
+            commit_reserved(pt_phys, vaddr)?;
+            lost = true;
+            continue;
+        };
+        if let Some(pa) = leaf_allows(vaddr, pte, mask, write)? {
+            return Ok(pa);
+        }
+        match crate::cow::handle_cow_fault(pt_phys, vaddr) {
+            Ok(()) => {}
+            Err(KernelError::NotMapped) if user_leaf(pt_phys, vaddr).map(|(now, _)| now) != Some(pte) => crate::uaccess::may_retry()?,
+            Err(e) => return Err(e.into()),
+        }
+        lost = true;
     }
 }
 
-/// Commit a reserved page the way a ring-3 fault would, then translate again. `AlreadyMapped` is retried.
+/// `None`: a copy-on-write page, to be broken first. No USER bit, unreadable, or a user device window is a fault.
+#[inline(always)]
+fn leaf_allows(vaddr: usize, pte: u64, mask: usize, write: bool) -> Result<Option<usize>, UserError> {
+    let f = ARCH.pte_perms(pte);
+    let pa = ARCH.pte_phys(pte) + (vaddr & mask);
+    if !f.user || !f.read || !kernel_reaches(f.mem, pa) {
+        return Err(UserError::Fault);
+    }
+    if !write || f.write {
+        return Ok(Some(pa));
+    }
+    if ARCH.pte_is_cow(pte) { Ok(None) } else { Err(UserError::Fault) }
+}
+
+/// Commit a reserved page the way a ring-3 fault would. `AlreadyMapped`: another CPU did.
 /// Canary `uaccess-mapped-refused-canary`: that answer is a refusal.
-#[cold]
-#[inline(never)]
-fn translate_user_reserved(pt_phys: usize, vaddr: usize, write: bool) -> Option<usize> {
+fn commit_reserved(pt_phys: usize, vaddr: usize) -> Result<(), UserError> {
     #[cfg(not(target_os = "none"))]
     {
         let h = MISS_HOOK.lock().take();
@@ -801,12 +847,9 @@ fn translate_user_reserved(pt_phys: usize, vaddr: usize, write: bool) -> Option<
         }
     }
     match demand_fault(pt_phys, crate::aspace::current_with_root(pt_phys), vaddr) {
-        Ok(()) => {}
-        Err(KernelError::AlreadyMapped) if !cfg!(feature = "uaccess-mapped-refused-canary") => {}
-        Err(_) => return None,
+        Err(KernelError::AlreadyMapped) if !cfg!(feature = "uaccess-mapped-refused-canary") => Ok(()),
+        r => r.map_err(UserError::from),
     }
-    let (pte, mask) = user_leaf(pt_phys, vaddr)?;
-    user_leaf_ok(pt_phys, vaddr, pte, mask, write)
 }
 
 /// Host suites: run once between a kernel copy's miss and its fault.
@@ -819,7 +862,7 @@ pub fn shim_set_miss_hook(hook: Option<fn()>) {
 }
 
 /// Already writable. Never breaks COW, commits, allocates, waits for another CPU, or shoots a TLB down (a futex word under a spinlock).
-/// `None`, a word another CPU has parked included: leave the section or drop the lock, [`translate_user`] with `write`, and retry.
+/// `None`, a word another CPU has parked included: leave the section or drop the lock, [`fault_in_user`] with `write`, and retry.
 ///
 /// The answer is for a store through the kernel's map of RAM, which no walker sees: the leaf's dirty state is set here, before the caller stores
 /// (see [`mark_written`]). Every kernel write into user memory resolves its frame through this function (`uaccess`), so none can forget it.
@@ -925,7 +968,7 @@ pub(super) fn settled(pt_phys: usize, vaddr: usize) -> Result<UserLeaf, u64> {
     }
 }
 
-/// The leaf and its in-page mask. One walk for [`translate_user`] and [`user_write_would_be_permitted`]. It waits as [`settled`] does.
+/// The leaf and its in-page mask. One walk for [`fault_in_user`] and [`user_write_would_be_permitted`]. It waits as [`settled`] does.
 #[inline(always)]
 pub(super) fn user_leaf(pt_phys: usize, vaddr: usize) -> Option<(u64, usize)> {
     settled(pt_phys, vaddr).ok().map(|l| (l.pte, l.mask))
@@ -937,7 +980,7 @@ pub fn user_frame(pt_phys: usize, vaddr: usize) -> Option<usize> {
     ARCH.pte_perms(pte).user.then(|| ARCH.pte_phys(pte) + (vaddr & mask))
 }
 
-/// [`user_leaf`] for the `*_nofault` translations, which run inside user-copy sections and under spinlocks: a parked word is absent, the caller leaves the section and waits in [`translate_user`].
+/// [`user_leaf`] for the `*_nofault` translations, which run inside user-copy sections and under spinlocks: a parked word is absent, the caller leaves the section and waits in [`fault_in_user`].
 /// Canary `parked-walk-waits-canary`: it waits as [`user_leaf`] does.
 fn user_leaf_nowait(pt_phys: usize, vaddr: usize) -> Option<UserLeaf> {
     if cfg!(feature = "parked-walk-waits-canary") {
@@ -959,12 +1002,9 @@ pub(crate) struct UserLeaf {
     pub level: usize,
 }
 
-impl UserLeaf {
-    /// The entry itself, inside the read section of the look.
-    #[inline(always)]
-    pub fn entry(&self) -> &core::sync::atomic::AtomicU64 {
-        pt_slot(self.slot)
-    }
+/// The word of the leaf that maps `vaddr` in a space that may be running on another CPU. `None` when nothing maps it. It waits as [`settled`] does.
+pub fn running_leaf(pt_phys: usize, vaddr: usize) -> Option<u64> {
+    user_leaf(pt_phys, vaddr).map(|(pte, _)| pte)
 }
 
 /// One walk to the valid leaf that maps `vaddr`; `Err`: the word where it ended, not valid (`PTE_BBM_PARK`: another CPU is about to put a leaf there). It never waits.
@@ -993,26 +1033,4 @@ pub(crate) fn look(pt_phys: usize, vaddr: usize) -> Result<UserLeaf, u64> {
     if !ARCH.pte_is_valid(l0_pte) { return Err(l0_pte); }
     // A NAPOT word names its whole run (`pte_leaf0_span`).
     Ok(UserLeaf { pte: l0_pte, mask: ARCH.pte_leaf0_span(l0_pte) - 1, slot: slot0, level: 0 })
-}
-
-/// `mask` selects the in-page offset for the leaf's page size.
-#[inline]
-fn user_leaf_ok(pt_phys: usize, vaddr: usize, mut pte: u64, mut mask: usize, write: bool) -> Option<usize> {
-    loop {
-        let f = ARCH.pte_perms(pte);
-        let pa = ARCH.pte_phys(pte) + (vaddr & mask);
-        // No USER bit, unreadable, or a user device window.
-        if !f.user || !f.read || !kernel_reaches(f.mem, pa) {
-            return None;
-        }
-        if !write || f.write {
-            return Some(pa);
-        }
-        if !ARCH.pte_is_cow(pte) {
-            return None;
-        }
-        // A break that lost its swap (another thread, the MMU, a table promoted away) changed nothing: the leaf is looked at again.
-        crate::cow::handle_cow_fault(pt_phys, vaddr).ok()?;
-        (pte, mask) = user_leaf(pt_phys, vaddr)?;
-    }
 }

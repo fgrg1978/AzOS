@@ -380,6 +380,9 @@ static GATE_UNSET_NOTED_GLOBAL: core::sync::atomic::AtomicBool = core::sync::ato
 /// What `connect` and `sendto` return when the gate refuses: `Denied`.
 pub const EGRESS_REFUSED: i32 = -(azos_abi::error::Status::Denied as i32);
 
+/// What a dial to an address the stack neither delivers inside the node nor sends answers: `Unsupported`.
+pub const NOT_DELIVERED: i32 = -(azos_abi::error::Status::Unsupported as i32);
+
 /// Who is still to be asked about the next packet, and the clearance that holds if they all admit it.
 struct Due {
     /// The owner read, asked or not.
@@ -544,7 +547,9 @@ fn egress_admitted_v4(u: Use, dst: &SockAddr) -> Result<(), i32> {
 }
 
 /// [`egress_admitted_v4`] for IPv6. The gate records the address's last four bytes.
+/// `::1` and an IPv4 address in its IPv6 form are refused by name: neither is delivered inside the node, and neither may leave it.
 fn egress_admitted_v6(u: Use, dst: &SockAddr6) -> Result<(), i32> {
+    if ipv6::never_leaves(&dst.addr) { return Err(NOT_DELIVERED); }
     let Some(class) = classify_v6(dst.addr) else { return Ok(()) };
     let Some(due) = egress_due(u, dst.addr)? else { return Ok(()) };
     let a = &dst.addr;

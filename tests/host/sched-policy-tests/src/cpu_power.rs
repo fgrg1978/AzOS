@@ -295,6 +295,18 @@ fn offline_cpu_hands_timers_over() {
     assert!(cut < moved && rung < at("tlb_leave(cpu);"), "in another order");
 }
 
+/// A CPU that goes offline hands over the end of a clock ramp too, and rings the CPU that takes it.
+///
+/// Mutant `offline-ramp-unrung`.
+#[test]
+fn offline_cpu_hands_ramp_over() {
+    let code = squeezed(include_str!("../../../../crates/core/sched/src/smp.rs"));
+    let body = &code[code.find("unsafefnoffline_here(").expect("offline_here")..];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
+    let left = at("ifazos_time::clock_ramp_leaves(cpu,to){useazos_arch::Interrupts;azos_arch::ARCH.send_ipi(to);}");
+    assert!(at("publish_prefix(after);") < left && left < at("tlb_leave(cpu);"), "in another order");
+}
+
 /// The code without comments and white space.
 fn squeezed(src: &str) -> String {
     src.lines().map(|l| l.split("//").next().unwrap()).flat_map(str::chars).filter(|c| !c.is_whitespace()).collect()

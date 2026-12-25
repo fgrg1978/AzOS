@@ -9,9 +9,12 @@
 //!              task holds a system power assertion; no row to freeze holds a
 //!              live effect; one CPU is online; the caller holds a wake source
 //!   record     Rule::Suspend, Admit, state ENTER
-//!   notify     ring-3 drivers take their devices down, while they can still
-//!              run; what a gate counts and a program changes is read again
-//!   freeze     user tasks stop at their next return to user mode
+//!   freeze     user tasks stop at their next return to user mode; the tasks
+//!              that serve a device, and who they call, run on
+//!   storage    the mounted volumes are made durable and every storage writer
+//!              (file write-back, swap) is held, while every driver still runs
+//!   notify     ring-3 drivers take their devices down, then stop like the
+//!              rest; what a gate counts is read again
 //!   quiesce    devices go down through runtime PM (DevicePower::suspend)
 //!   save       the CPU and interrupt state the sleep will not keep; a wake
 //!              source that fired by now undoes the steps (WAKE_PENDING)
@@ -22,6 +25,7 @@
 //!   unquiesce  reverse of quiesce
 //!   thaw       reverse of freeze
 //!   unnotify   reverse of notify
+//!   storage    the writers let go
 //!   boot clock the suspended time is added to the boot offset (CLOCK_BOOTTIME)
 //!   record     Rule::Suspend, Admit, state RESUME
 //! ```
@@ -273,6 +277,13 @@ pub trait Platform {
     /// A wake source fired since the freeze.
     fn wake_pending(&self) -> bool;
 
+    /// The storage step, while every driver still runs: the mounted volumes made durable, then every writer of
+    /// storage held (file write-back, swap). One that did not stop in time is said; its writes wait for the resume.
+    fn hold_storage(&self);
+
+    /// Reverse of [`hold_storage`](Platform::hold_storage), once the drivers run again.
+    fn release_storage(&self);
+
     /// Ask every ring-3 driver to take its device down (`DevicePower::suspend`), while it can run.
     /// All or nothing, as [`quiesce`](Platform::quiesce).
     fn notify(&self) -> Result<(), u32>;
@@ -280,11 +291,14 @@ pub trait Platform {
     /// Reverse of [`notify`](Platform::notify), once the drivers run again. Returns how many devices stayed down.
     fn unnotify(&self) -> u32;
 
-    /// Keep user tasks from being picked. The caller, drivers doing quiesce,
-    /// and kernel tasks stay runnable.
+    /// User tasks stop at their next return to user mode. The ring-3 drivers [`notify`](Platform::notify) asks, and whoever
+    /// they call, run on; so do the caller, in its call, and kernel tasks.
     fn freeze(&self) -> Result<(), ()>;
 
-    /// Reverse of [`freeze`](Platform::freeze).
+    /// The drivers stop as well.
+    fn freeze_drivers(&self);
+
+    /// Reverse of [`freeze`](Platform::freeze) and [`freeze_drivers`](Platform::freeze_drivers).
     fn thaw(&self);
 
     /// Take every device down through runtime PM (`DevicePower::suspend`).
@@ -387,6 +401,14 @@ fn effect_live<P: Platform + ?Sized>(p: &P) -> Option<Refusal> {
     (effects > 0 && !skipped).then_some(Refusal { reason: Reason::EffectLive, blockers: effects, detail: 0 })
 }
 
+/// The tasks back, their devices, then the storage writers. How many devices stayed down.
+fn thaw<P: Platform + ?Sized>(p: &P) -> u32 {
+    p.thaw();
+    let down = p.unnotify();
+    p.release_storage();
+    down
+}
+
 /// Suspend for `caller`. Returns when the machine is back, or why it stayed
 /// up. Records are about `subject`, the caller's domain.
 pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
@@ -425,48 +447,52 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     }
 
     p.record(subject, Record { verdict: Verdict::Admit, state: STATE_ENTER, blockers: 0, reason: 0 });
+    // Before the sync: what a program writes after it would live only in RAM through the sleep.
+    if p.freeze().is_err() {
+        return refuse(p, subject, Refusal::of(Reason::FreezeFailed));
+    }
+    if !cfg!(feature = "suspend-storage-late-canary") {
+        p.hold_storage();
+    }
     if !cfg!(feature = "suspend-skips-notice-canary") {
         if let Err(up) = p.notify() {
+            p.thaw();
+            p.release_storage();
             return refuse(p, subject, Refusal { reason: Reason::DriverBusy, blockers: up, detail: 0 });
         }
     }
-    // Programs ran while the drivers answered.
+    if cfg!(feature = "suspend-storage-late-canary") {
+        p.hold_storage();
+    }
+    p.freeze_drivers();
+    // Programs ran until the freeze, and the drivers until now.
     if let Some(r) = asserted(p).or_else(|| effect_live(p)) {
-        p.unnotify();
+        thaw(p);
         return refuse(p, subject, r);
     }
-    if p.freeze().is_err() {
-        p.unnotify();
-        return refuse(p, subject, Refusal::of(Reason::FreezeFailed));
-    }
     if let Err(busy) = p.quiesce() {
-        p.thaw();
-        p.unnotify();
+        thaw(p);
         return refuse(p, subject, Refusal { reason: Reason::DeviceBusy, blockers: busy, detail: 0 });
     }
     if p.save().is_err() {
         p.unquiesce();
-        p.thaw();
-        p.unnotify();
+        thaw(p);
         return refuse(p, subject, Refusal::of(Reason::SaveFailed));
     }
 
     if p.wake_pending() {
         p.restore();
         p.unquiesce();
-        p.thaw();
-        p.unnotify();
+        thaw(p);
         return refuse(p, subject, Refusal { reason: Reason::WakePending, blockers: 0, detail: 0 });
     }
 
     let before = p.clocks();
     let entered = sleep(p, subject);
 
-    // Newest step first: restore, then devices, then tasks, then the drivers among them.
+    // Newest step first: restore, then devices, then tasks, then the drivers among them, then the storage writers.
     p.restore();
-    let mut unresumed = p.unquiesce();
-    p.thaw();
-    unresumed += p.unnotify();
+    let unresumed = p.unquiesce() + thaw(p);
     if let Err(code) = entered {
         return refuse(p, subject, Refusal { reason: Reason::EnterFailed, blockers: 0, detail: code });
     }

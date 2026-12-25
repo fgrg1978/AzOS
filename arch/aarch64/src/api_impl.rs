@@ -126,6 +126,9 @@ impl Cpu for Aarch64 {
 
     #[inline]
     fn halt(&self) -> ! {
+        let _ = self.disable_all();
+        // `wfi` ends on a pending interrupt, masked or not, and the tick would leave one pending for good.
+        crate::timer::disarm();
         loop {
             crate::cpu::wfi();
         }

@@ -616,10 +616,11 @@ pkg_canary_row neverallow-canary cases::a_manifest_that_breaks_a_neverallow_rule
 # gate-slot: x86_pc_nehalem 40
 gate_rows_x86_floor_anchor_row() {
     # The server's own EFI on q35 under OVMF over one swtpm state, for the rows below. The firmware measures BOOTX64.EFI,
-    # which carries the kernel, into PCR 4. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk.
+    # which carries the kernel, into PCR 4. The disk is the one `make qemu` boots; its first partition ($img@@1M) holds that
+    # application and the system's files. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk.
     # Without swtpm, or with an OVMF that measures nothing, the row SKIPs. Return 1: the row has its verdict.
     efi_tpm_system() { # efi_tpm_system <configuration line>...: builds it, and leaves factory.img and vars.fd in $ROW_DIR
-        local cfg="$ROW_DIR/efi-tpm.config" made="$ROW_DIR/make.log" name esp n
+        local cfg="$ROW_DIR/efi-tpm.config" made="$ROW_DIR/make.log" name n
         mk=(env KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" --no-print-directory)
         printf "  %-26s" "${label}..."
         if ! command -v swtpm >/dev/null 2>&1; then
@@ -637,10 +638,10 @@ gate_rows_x86_floor_anchor_row() {
             grep -qxF "$n" "$cfg" || { bad; echo "      the configuration lost $n: $made"; return 1; }
         done
         "${mk[@]}" build >>"$made" 2>&1 || { bad; echo "      the system did not build: $made"; return 1; }
-        volume="$("${mk[@]}" -s print-SYSTEM_VOLUME)" && cp "$volume" "$ROW_DIR/factory.img" \
-            && esp="$("${mk[@]}" -s print-X86_EFI_ESP)" && [ -s "$esp/EFI/BOOT/BOOTX64.EFI" ] && cp "$vars" "$ROW_DIR/vars.fd" \
-            || { bad; echo "      no volume or EFI image: $made"; return 1; }
-        mdir -i "$ROW_DIR/factory.img" ::KERN_A.SIG >/dev/null 2>&1 || { bad; echo "      the volume has no signed slot A"; return 1; }
+        volume="$("${mk[@]}" -s print-QEMU_MEDIUM)" && cp "$volume" "$ROW_DIR/factory.img" && cp "$vars" "$ROW_DIR/vars.fd" \
+            && mdir -i "$ROW_DIR/factory.img@@1M" ::EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1 \
+            || { bad; echo "      no disk with an EFI application: $made"; return 1; }
+        mdir -i "$ROW_DIR/factory.img@@1M" ::KERN_A.SIG >/dev/null 2>&1 || { bad; echo "      the volume has no signed slot A"; return 1; }
         rm -rf "${tdir:?}"; mkdir -p "$tdir"
     }
     efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after>: disk.img of $ROW_DIR, log in boot<n>.log
@@ -655,7 +656,7 @@ gate_rows_x86_floor_anchor_row() {
         if [ ! -S "$tdir/sock" ]; then
             kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; bad; echo "      swtpm did not open its socket"; return 1
         fi
-        while [ $(( $(par_qemu_count) + 1 )) -gt "$CI_QEMU_MAX" ]; do sleep 2; done
+        qemu_wait
         qemu-system-x86_64 "${argv[@]}" -accel tcg -chardev socket,id=chrtpm,path="$tdir/sock" \
             -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 </dev/null >"$log" 2>&1 &
         pid=$!; i=0
@@ -689,7 +690,7 @@ gate_rows_x86_floor_anchor_row() {
             CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
         # Slot A as an install records it: the version its signature binds, which the confirmation makes the floor.
         printf 'format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=1\nauth_fw_version_a=1\n' >"$ROW_DIR/BOOTMETA"
-        mcopy -o -i "$ROW_DIR/factory.img" "$ROW_DIR/BOOTMETA" ::BOOTMETA 2>/dev/null \
+        mcopy -o -i "$ROW_DIR/factory.img@@1M" "$ROW_DIR/BOOTMETA" ::BOOTMETA 2>/dev/null \
             || { bad; echo "      the volume takes no BOOTMETA"; return; }
         cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
         index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
@@ -709,14 +710,83 @@ gate_rows_x86_floor_anchor_row() {
             fi
             grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
             grep -aqF 'did not take the raised floors' "$log" && { why="boot $n: the TPM refused the extend"; break; }
-            mcopy -o -i "$ROW_DIR/disk.img" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
-                && mcopy -o -i "$ROW_DIR/disk.img" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
+            mcopy -o -i "$ROW_DIR/disk.img@@1M" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
+                && mcopy -o -i "$ROW_DIR/disk.img@@1M" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
                 && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF 'min_fw_version=1' "$ROW_DIR/floors.a" \
                 || { why="boot $n left no floor of 1 in both files"; break; }
         done
         efi_tpm_verdict
     }
     par -s "x86_64: old volume refused by the TPM's floors" x86_floor_anchor_row "x86_64: old volume refused by the TPM's floors"
+    # The same floors after an update of the kernel (kernel/src/boot/tpm.rs ANCHOR_MOVED, `anchor_renew`), where a floor the
+    # TPM cannot read refuses updates. Two systems are built: the second's kernel waits another time before it confirms.
+    #   1: the first kernel. The floor is 1 and the index is bound to it;
+    #   2: the second kernel, signed at version 2, on the same disk with BOOTMETA as it left the factory. The index is of an
+    #      earlier kernel: it still vouches for the floor, is defined again, and the floor rises to 2. No update is refused;
+    #   3: the same again: the index is this kernel's;
+    #   4: the first kernel's factory disk written back whole. The index is of another kernel again, and says the disk is old.
+    # First boot: not run when this was written.
+    x86_floor_update_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n made="$ROW_DIR/make.log"
+        local other=CONFIG_OTA_BOOT_GOOD_DELAY_S=11 payload efi key vol="$ROW_DIR/disk.img@@1M" want
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 \
+            CONFIG_OTA_BOOT_GOOD_DELAY_S=10 || return
+        for n in 1 2; do
+            printf 'format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\nfw_version_a=%s\nauth_fw_version_a=%s\n' "$n" "$n" >"$ROW_DIR/BOOTMETA.$n"
+        done
+        mcopy -o -i "$ROW_DIR/factory.img@@1M" "$ROW_DIR/BOOTMETA.1" ::BOOTMETA 2>/dev/null \
+            || { bad; echo "      the volume takes no BOOTMETA"; return; }
+        index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
+        [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return; }
+        payload="$("${mk[@]}" -s print-X86_EFI_PAYLOAD)" && efi="$("${mk[@]}" -s print-X86_EFI_IMG)" \
+            && key="$("${mk[@]}" -s print-TEST_PRIV_KEY)" && cp "$efi" "$ROW_DIR/first.efi" \
+            || { bad; echo "      the first build left no EFI application: $made"; return; }
+        printf '%s\n' "$other" >>"$ROW_DIR/efi-tpm.config"
+        "${mk[@]}" olddefconfig >>"$made" 2>&1 && grep -qxF "$other" "$ROW_DIR/efi-tpm.config" \
+            && "${mk[@]}" build >>"$made" 2>&1 || { bad; echo "      the second kernel did not build: $made"; return; }
+        cmp -s "$efi" "$ROW_DIR/first.efi" && { bad; echo "      the two kernels are the same"; return; }
+        cp "$efi" "$ROW_DIR/second.efi" && cp "$payload" "$ROW_DIR/second.bin" \
+            && (cd "$REPO_ROOT" && python3 tools/sign/sign_ota.py "$ROW_DIR/second.bin" --fw-version 2 --priv "$key" --out "$ROW_DIR/second.sig") >>"$made" 2>&1 \
+            || { bad; echo "      the second kernel was not signed: $made"; return; }
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        par_ready
+        for n in 1 2 3 4; do
+            log="$ROW_DIR/boot$n.log"; want=2; [ "$n" = 1 ] && want=1
+            if [ "$n" = 2 ]; then
+                mdel -i "$vol" ::BOOTMETA.A ::BOOTMETA.B 2>/dev/null
+                mcopy -o -i "$vol" "$ROW_DIR/BOOTMETA.2" ::BOOTMETA 2>/dev/null \
+                    && mcopy -o -i "$vol" "$ROW_DIR/second.bin" ::KERN_A.BIN 2>/dev/null \
+                    && mcopy -o -i "$vol" "$ROW_DIR/second.sig" ::KERN_A.SIG 2>/dev/null \
+                    && mcopy -o -i "$vol" "$ROW_DIR/second.efi" ::EFI/BOOT/BOOTX64.EFI 2>/dev/null \
+                    || { why="the disk does not take the second kernel"; break; }
+            fi
+            [ "$n" = 4 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|vouches for:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
+            [ -z "$why" ] || break
+            grep -aqF 'and takes no update' "$log" && { why="boot $n refuses updates: $(grep -aF 'and takes no update' "$log" | sed -n 1p)"; break; }
+            case "$n" in
+                2|4) grep -aF "[TPM] OTA floor anchor: NV index $index" "$log" | grep -qF ', of an earlier loader or kernel' \
+                         || { why="boot $n: the index was not taken for another kernel's"; break; } ;;
+                *) grep -aqF "[TPM] OTA floor anchor: NV index $index" "$log" || { why="boot $n: no floor anchor"; break; }
+                   grep -aqF ', of an earlier loader or kernel' "$log" && { why="boot $n: the index is not this kernel's"; break; } ;;
+            esac
+            if [ "$n" = 4 ]; then
+                grep -aqF "that are not the ones the TPM's anchor vouches for" "$log" || why="boot 4: the old disk was not told from the last one"
+                grep -aqF '[OTA] Boot marked good' "$log" && why="boot 4: the old disk was confirmed"
+                grep -aqF 'defined again over the same floors' "$log" && why="boot 4: the index was bound over floors it does not vouch for"
+                break
+            fi
+            [ "$n" != 2 ] || grep -aqF 'defined again over the same floors' "$log" || { why="boot 2: the index was not defined again"; break; }
+            grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
+            mcopy -o -i "$vol" ::FLOORS.A "$ROW_DIR/floors.a" 2>/dev/null \
+                && mcopy -o -i "$vol" ::FLOORS.B "$ROW_DIR/floors.b" 2>/dev/null \
+                && cmp -s "$ROW_DIR/floors.a" "$ROW_DIR/floors.b" && grep -aqF "min_fw_version=$want" "$ROW_DIR/floors.a" \
+                || { why="boot $n left no floor of $want in both files"; break; }
+        done
+        efi_tpm_verdict
+    }
+    par -s "x86_64: TPM's floors follow a new kernel" x86_floor_update_row "x86_64: TPM's floors follow a new kernel"
     # The TPM keystore root under the approval the image build signs with the TEST key (tools/sign/tpm_approval.py), with
     # the signed loader list enforced (KEYSTORE_TPM_BOOT_CODE), in three boots.
     #   1: the TPM is new: the root is made;
@@ -729,7 +799,7 @@ gate_rows_x86_floor_anchor_row() {
         key="$(python3 "$tool" pubkey --test)" || { printf "  %-26s" "${label}..."; bad; echo "      no TEST key"; return; }
         efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 \
             CONFIG_KEYSTORE_TPM_NV_AUTHORIZE=y CONFIG_KEYSTORE_TPM_BOOT_CODE=y "CONFIG_KEYSTORE_TPM_POLICY_KEY=\"$key\"" || return
-        mdir -i "$ROW_DIR/factory.img" ::KERN_A.TPL >/dev/null 2>&1 || { bad; echo "      the build left no KERN_A.TPL"; return; }
+        mdir -i "$ROW_DIR/factory.img@@1M" ::KERN_A.TPL >/dev/null 2>&1 || { bad; echo "      the build left no KERN_A.TPL"; return; }
         elf="$("${mk[@]}" -s print-KERNEL_ELF)" && loader="$("${mk[@]}" -s print-X86_EFI_IMG)" && cp "$loader" "$other" \
             && printf 'another loader' >>"$other" \
             && python3 "$tool" build --kconfig "$("${mk[@]}" -s print-SYSTEM_KCONFIG)" --elf "$elf" --loader "$other" \
@@ -739,7 +809,7 @@ gate_rows_x86_floor_anchor_row() {
         par_ready
         for n in 1 2 3; do
             log="$ROW_DIR/boot$n.log"
-            [ "$n" = 3 ] && ! mcopy -o -i "$ROW_DIR/disk.img" "$ROW_DIR/other.tpl" ::KERN_A.TPL 2>/dev/null \
+            [ "$n" = 3 ] && ! mcopy -o -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/other.tpl" ::KERN_A.TPL 2>/dev/null \
                 && { why="the volume takes no KERN_A.TPL"; break; }
             efi_tpm_boot "$n" '\[KEYS\] roots:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 1 || return
             [ -z "$why" ] || break

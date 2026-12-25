@@ -41,6 +41,10 @@ pub trait DeviceHost: Sync {
     fn bind(&self, dev: Option<&Device>, place: &PlaceSpec) -> Result<(), HostError>;
     /// No new op starts. In-flight ops complete or fail, and work an earlier op left pending (a timed step) is dropped.
     fn quiesce(&self) -> Result<(), HostError>;
+    /// Reserved, between `quiesce` and `reset`: serve again over the device as it was left. No host has it.
+    fn resume(&self) -> Result<(), HostError> {
+        Err(HostError::NotBound)
+    }
     /// Power-on state: no DMA bound, no interrupt line held.
     fn reset(&self) -> Result<(), HostError>;
     /// Give the device up. Nothing of the host's state survives.

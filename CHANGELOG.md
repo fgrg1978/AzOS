@@ -9,12 +9,20 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Changed
 
+- `basename`, `cat`, `dirname`, `false`, `pwd` and `true` come from uutils coreutils 0.13.0 (`third_party/ports/uutils`), as one
+  image each or as one for all (Kconfig `UUTILS_EACH`, `UUTILS_ONE`). They take uutils' options (`cat -n`, `basename -a`, `--help`,
+  `--version`), and a wrong use of `basename`, `dirname` or `pwd` ends with status 1, where it was 2. `pwd` with an operand warns
+  and answers. A file `cat` cannot find in a pipeline is said as `cat: FILE: No such file or directory`. The commands `cat`, `pwd`,
+  `true` and `false` typed alone are still the shell's own ([third_party/ports/README.md](third_party/ports/README.md)).
+- With `USER_ASLR` the kernel picks at every boot a random place for each shared system image (`SYSIMG.ELF`, `STDIMG.ELF`), the same
+  for every program of that boot, and the programs on it take a random place of their own at every launch
+  ([Documentation/contracts/image-placement.md](Documentation/contracts/image-placement.md#shared-system-images)).
 - A capability handle is 64 bits on the 64-bit machines: bit 63 is always 0, the type is in bits 57 to 62, and the rest is the
   kernel's, under the program's mask with a check that has to vanish. A program that kept a handle in 32 bits loses it
   ([Documentation/abi.md](Documentation/abi.md#handles)).
 - A spawn lends a directory and an endpoint, and no longer takes them: the spawner's handle stays good, the child's is a child of
   it, and a revoke of it ends that launch's loan and no other's. A spawner that does not want to take the loan back closes its
-  handle after the spawn, as `std` and relibc do ([Documentation/abi.md](Documentation/abi.md)).
+  handle after the spawn, as `std` does ([Documentation/abi.md](Documentation/abi.md)).
 - `SYS_STOP` takes `STOP_WITHDRAW`: the Domains it stops, and those they start meanwhile, take back all they lent when they end,
   and the call says when that is over as `SYS_CAP_REVOKE` does (`azos_libsys::domain::stop_and_withdraw`). An end nobody asked so
   is a close, as before ([Documentation/capabilities.md](Documentation/capabilities.md)).
@@ -49,7 +57,7 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
   lend (`cap::DirRights`). `perm` on a directory in `CAPS.TOML` spells them (`lracwdt`; format minor 31), and a file of
   an older minor that grants a directory is refused: `rw` there becomes `lracwd`, `r` becomes `lr`. `NODE_SUBDIR`, a
   `Role::Dir` entry of a spawn and `fs::subdir` take the same word. A program lends a directory on, or a file opened
-  through it, only if it was lent with `LEND`: the shell, `std` and relibc lend the working directory so, and `jail` does not; each built-in row has the classes its program uses. A handle opened to
+  through it, only if it was lent with `LEND`: the shell and `std` lend the working directory so, and `jail` does not; each built-in row has the classes its program uses. A handle opened to
   append maps nothing writable
   ([Documentation/storage.md](Documentation/storage.md#directory-capabilities-and-capdir-namespaces)).
 
@@ -107,6 +115,15 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
 
 ### Added
 
+- The first user a device made may have one SSH key, set or removed after the passphrase (`keys.ssh_key`) and listed in
+  `inspect.logins`. It is set, shown and removed at the console (`?` at the login prompt), logs the user in, and once removed
+  does not come back with an old copy of the disk where a TPM counts the changes. The SSH server waits with its port closed
+  until there is a key, and ends the connections of one that is removed
+  ([Documentation/security.md](Documentation/security.md)).
+- On a Hardened machine a USB device no `[usb.NAME]` row names waits, not configured, until an administrator answers for it
+  (Kconfig `USB_APPROVE`, `keys.device_answer`, `admin = true` in `[login.NAME]`). The prompt of Ctrl+Alt+Del says what the
+  device can do and what it says it is, and takes the answer
+  ([Documentation/security.md](Documentation/security.md#usb-device-admission)).
 - The package volume (Kconfig `PKG_VOLUME`, on by default in the desktop and server presets): the built-in
   topology mounts it at `/pkg` and lets the installer alone write it, and the disk `make build` makes carries
   its partition, `PKG_VOLUME_MIB` large. Where it is on, the installer's `SOURCE.CFG` is on that volume
@@ -449,8 +466,7 @@ tagged; this file records changes on the main branch. The ABI crate keeps its ow
     crash log); `crates/net/` (the TCP/IP stack, an EtherCAT master, a TFTP
     client).
   - **User space:** ring-3 services, drivers, libraries and test programs under
-    `userspace/`; the native `std` SDK (`sdk/`); the relibc port
-    (`userspace/lib/relibc-azos`); the optional Linux personality
+    `userspace/`; the native `std` SDK (`sdk/`); the optional Linux personality
     (`crates/core/linux-abi`, `crates/core/syscall/src/linux.rs`,
     `userspace/lib/linux_rt`); Linux driver glue (`crates/drivers/lx/`).
   - **Other kernels and domains:** AzOS-micro for parts without an MMU

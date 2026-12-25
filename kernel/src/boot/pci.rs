@@ -206,8 +206,7 @@ pub(crate) fn attach_rp1<C: azos_pci::ConfigSpace>(
         azos_records::kwarn!("[RP1] {}: BARs not mapped: {:?}", f.bdf, e);
     })?;
     let base = bars[rp1::PERIPHERAL_BAR];
-    let len = f.bars[..f.bar_count].iter().flatten()
-        .find(|b| b.index as usize == rp1::PERIPHERAL_BAR).map_or(0, |b| b.size as usize);
+    let len = f.bar_len(rp1::PERIPHERAL_BAR as u8) as usize;
     if base == 0 || len < 4 {
         azos_records::kwarn!("[RP1] {}: BAR {} is not a memory window", f.bdf, rp1::PERIPHERAL_BAR);
         return Err(());

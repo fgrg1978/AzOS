@@ -533,7 +533,7 @@ impl<F: ArchFrame> IrqServices<F> for Kernel {
     }
 
     fn hung_tick(now: u64) {
-        azos_sched::hung::tick(now);
+        azos_sched::hung::tick(azos_time::awake_at(now));
     }
 
     fn vdso_tick(ticks: u64, uptime_ms: Option<u64>, now: u64) {

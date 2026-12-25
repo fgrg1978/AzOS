@@ -201,6 +201,35 @@ mod tests {
         assert_eq!(lines::irq_overruns(), 0, "a hold is not an overrun");
     }
 
+    /// A throttle runs from the tick with interrupts off. It looks at the bindings that run on a reservation, not at the table, and
+    /// lets go of the table after so many of them. Mutants `irq-throttle-walks-table`, `irq-throttle-one-hold`, `irq-unbind-stays-budgeted`.
+    #[test]
+    fn throttle_looks_at_budgeted_bindings() {
+        let _g = setup();
+        let all = lines::WIRED_LINES as u32 - 1;
+        let looks = |on: bool| {
+            lines::THROTTLE_LOOKS.store(0, Ordering::Relaxed);
+            lines::THROTTLE_LONGEST.store(0, Ordering::Relaxed);
+            lines::irq_sc_throttle(&CHIP, OWNER, on);
+            (lines::THROTTLE_LOOKS.load(Ordering::Relaxed), lines::THROTTLE_LONGEST.load(Ordering::Relaxed))
+        };
+        for irq in 0..all {
+            store(binding(irq, OWNER, 0, irq == 3 || irq == all - 1)).expect("stored");
+        }
+        assert_eq!((looks(true), looks(false)), ((2, 2), (2, 2)), "the lines without a reservation cost the tick");
+        let last = lines::IRQ_BINDINGS.lock_irqsave().clear(all as usize - 1);
+        assert_eq!((last.irq, looks(true).0), (all - 1, 1), "a line that is gone is still looked at");
+        looks(false);
+
+        for irq in 0..all {
+            store(binding(irq, OWNER, 0, true)).expect("stored");
+        }
+        assert_eq!(looks(true), (all, all.min(64)));
+        assert!((0..all).all(|irq| lines::binding_of(irq).is_some_and(|b| b.throttled)), "a line was passed over between two holds");
+        assert_eq!(looks(false), (all, all.min(64)));
+        assert!((0..all).all(|irq| lines::binding_of(irq).is_some_and(|b| !b.throttled)));
+    }
+
     #[test]
     fn stale_kernel_ack_preserves_the_new_owners_delivery() {
         let _g = setup();
@@ -544,7 +573,7 @@ mod tests {
         let _g = setup();
         let gen = pending();
         // Hotplug skips reserved lines. Attach the reservation after the pending move.
-        azos_irq::desc::DESCS.set_budgeted_for_host_tests(LINE, true);
+        lines::attach_reservation_for_host_tests(LINE);
         lines::irq_sc_throttle(&CHIP, OWNER, true);
         assert_eq!(cap_ack(gen), Ok(Ack::Held));
         assert!(fake::take_log().is_empty());

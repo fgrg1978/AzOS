@@ -11,7 +11,7 @@ desktop	x86_64	make the first user and log in	preset	preset boot: desktop x86_64
 desktop	x86_64	open the desktop session	other	compositor: session after the login (x86)	a window drawn after the login and none before it; secure boot off
 desktop	x86_64	open the desktop session	other	compositor: virtio-gpu, trusted path (x86)	no login
 desktop	x86_64	play a sound	preset	release: sound played to the host (desktop x86_64)	the tone is read from QEMU's wav backend on the host
-desktop	x86_64	use a USB stick	gap	-	the preset has the xHCI behind AMD-Vi and the row is written (release: a USB stick read (desktop x86_64), CI_RELEASE_USB=1), but a Hardened desktop admits no stick without a [usb.*] row (USB_ADMIT_WITHOUT_ROWS off)
+desktop	x86_64	use a USB stick	preset	release: a USB stick read (desktop x86_64)	no [usb.*] row names it, so the person allows it at the prompt with the passphrase; its neighbours refuse it and leave it for later
 desktop	x86_64	get the network by itself	other	net: first lease at boot (x86_64)	DHCP
 desktop	x86_64	look a name up	preset	release: a name looked up (desktop x86_64)	tools/gate/dns_peer.py is the network
 desktop	x86_64	install a package	gap	-	the package rows need their signed repository and keys on the preset's volume (pkgup_volume); not written for the preset
@@ -40,7 +40,7 @@ desktop	aarch64	come back after a crash	preset	release: back after a power cut (
 server	x86_64	install on an empty disk	preset	install: the system on an empty disk (x86_64)	the medium is the server cell with the installer
 server	x86_64	start from the machine's firmware	preset	x86_64: server cell boots on q35 under OVMF (own EFI)	UEFI, the disk on NVMe
 server	x86_64	make the first user and log in	preset	preset boot: server x86_64	the device's code, a name and a passphrase, then the shell answers
-server	x86_64	log in over SSH	gap	-	the server's configuration has no SSH server (USERSPACE_SSHD off): turning it on is the preset's decision
+server	x86_64	log in over SSH	gap	-	the SSH server is in this configuration, and no row logs in to it here; the key set at the console and used is `sshd: key set and removed at the console (arm)` on the gate's cell
 server	x86_64	use an NVMe disk	preset	x86_64: server cell boots on q35 under OVMF (own EFI)	the root disk
 server	x86_64	use a virtio disk	preset	preset boot: server x86_64	the root disk
 server	x86_64	use a virtio disk	other	storage: virtio-blk-pci root disk (x86_64)	the root disk
@@ -60,7 +60,7 @@ server	x86_64	come back after a crash	other	release: back after a power cut (des
 server	aarch64	install on an empty disk	other	install: the system on an empty disk (aarch64)	QEMU loads the kernel; no firmware reads the new disk
 server	aarch64	start from the machine's firmware	other	aarch64: UEFI boot (ACPI)	-
 server	aarch64	make the first user and log in	preset	preset boot: server aarch64	the device's code, a name and a passphrase, then the shell answers
-server	aarch64	log in over SSH	gap	-	the server's configuration has no SSH server (USERSPACE_SSHD off): turning it on is the preset's decision
+server	aarch64	log in over SSH	gap	-	the SSH server is in this configuration, and no row logs in to it here; the key set at the console and used is `sshd: key set and removed at the console (arm)` on the gate's cell
 server	aarch64	use an NVMe disk	other	nvme: 4Kn namespace (aarch64)	the root disk
 server	aarch64	use a virtio disk	preset	preset boot: server aarch64	the root disk
 server	aarch64	use a virtio disk	other	storage: virtio-blk-pci root disk (aarch64)	the root disk

@@ -5,6 +5,7 @@
 use azos_input_wire::event::*;
 use azos_usb::admit::{Admission, Reason, Row};
 use azos_usb::confirm::{Code, Gate, Kind, RootPort, Standing, Subject, DIGITS, LOCK_MS, TRIES};
+use azos_usb::usbcore::Standing as Admitted;
 use azos_usb::Claim;
 use azos_usb_tests::devices::*;
 
@@ -327,6 +328,220 @@ fn naming_row<P: Place>() {
     assert!(shown(&mut b).is_some());
 }
 
+fn row(pid: u16) -> Row {
+    Row { port: None, vid: Some(0x7777), pid: Some(pid), class: Some(3), allow: true, on: azos_usb::admit::On::Any, bulk_only: false }
+}
+
+/// A machine at boot whose signed rows name the keyboard `listed` and nothing else. It asks about other devices.
+fn asking<P: Place>(listed: u16) -> P {
+    let mut b = P::gated();
+    let mut rows = Admission::with_default(false);
+    rows.push(row(listed));
+    b.with_usb(|u| {
+        u.set_admission(rows);
+        u.set_approval(true);
+    });
+    b
+}
+
+/// The device `pid`: how the core admitted it, and its name for an answer.
+fn found<P: Place>(b: &mut P, pid: u16) -> (Admitted, Claim) {
+    b.with_usb(|u| u.devices().find(|d| d.vid_pid() == 0x7777_0000 | pid as u32).map(|d| (d.standing(), u.claim_of(d)))).expect("device")
+}
+
+fn approve<P: Place>(b: &mut P, pid: u16) {
+    let (standing, claim) = found(b, pid);
+    assert_eq!(standing, Admitted::Waiting);
+    b.with_usb(|u| u.answer(claim, 1, true)).unwrap();
+    b.run(600);
+}
+
+fn unlisted_at_boot<P: Place>() {
+    let mut b: P = asking(0x30);
+    let kb = plug(&mut b, 1, 0x31);
+    assert!(!types(&mut b, &kb), "present at boot, and still silent");
+    let code = shown(&mut b).expect("a code is on the screen");
+    type_code(&mut b, &kb, code);
+    assert!(types(&mut b, &kb));
+    assert!(reasons(0x7777_0031).iter().all(|&r| r != Reason::FirstAtBoot as u64));
+}
+
+fn unlisted_ignores_code<P: Place>() {
+    let mut b: P = asking(0x32);
+    let kb = plug(&mut b, 1, 0x33);
+    b.run(CONFIRM_MS + 1);
+    assert!(!types(&mut b, &kb));
+    assert_eq!((shown(&mut b), b.with_desk(|d| d.gate.refused)), (None, 1));
+    let (standing, claim) = found(&mut b, 0x33);
+    assert_eq!(standing, Admitted::OnlyKeyboard, "the screen showed the code");
+    assert!(b.with_usb(|u| u.answer(claim, 1, true)).is_err(), "nothing waits");
+}
+
+/// A machine with a serial line and no trusted screen, whose code nobody types on the keyboard `pid`.
+fn serial_only<P: Place>(listed: u16, pid: u16) -> (P, DevRef) {
+    let mut b: P = asking(listed);
+    b.with_desk(|d| d.screen.serial = true);
+    let kb = plug(&mut b, 1, pid);
+    assert!(shown(&mut b).is_some(), "the serial line shows a code");
+    b.run(CONFIRM_MS + 1);
+    (b, kb)
+}
+
+fn serial_then_approved<P: Place>() {
+    let (mut b, kb): (P, _) = serial_only(0x40, 0x41);
+    assert_eq!((found(&mut b, 0x41).0, b.running(), b.pipes_in_use()), (Admitted::Waiting, 0, 0));
+    assert_eq!(b.with_usb(|u| u.devices().count()), 1);
+    let asked = kb.borrow().requests.len();
+    b.run(CONFIRM_MS + 1);
+    assert_eq!(kb.borrow().requests.len(), asked, "nothing is read from it");
+    assert_eq!((found(&mut b, 0x41).0, b.with_desk(|d| d.screen.challenges)), (Admitted::Waiting, 1), "no second code");
+    approve(&mut b, 0x41);
+    assert!(types(&mut b, &kb));
+    assert_eq!(b.with_desk(|d| d.screen.challenges), 1, "the answer replaces the code");
+}
+
+fn serial_then_refused<P: Place>() {
+    let (mut b, _kb): (P, _) = serial_only(0x42, 0x43);
+    let (standing, claim) = found(&mut b, 0x43);
+    assert_eq!(standing, Admitted::Waiting);
+    b.with_usb(|u| u.answer(claim, 1, false)).unwrap();
+    b.run(600);
+    assert_eq!((found(&mut b, 0x43).0, b.running()), (Admitted::Refused, 0));
+    assert!(reasons(0x7777_0043).iter().all(|&r| r != Reason::Approved as u64));
+}
+
+fn serial_wrong_code<P: Place>() {
+    let mut b: P = asking(0x44);
+    b.with_desk(|d| d.screen.serial = true);
+    let kb = plug(&mut b, 1, 0x45);
+    let code = shown(&mut b).unwrap();
+    type_code(&mut b, &kb, wrong(code));
+    b.run(CONFIRM_MS + 1);
+    assert_eq!((found(&mut b, 0x45).0, shown(&mut b)), (Admitted::OnlyKeyboard, None), "a wrong code is not a missing one");
+}
+
+fn unlisted_no_screen<P: Place>() {
+    let mut b: P = asking(0x34);
+    b.with_desk(|d| d.screen.works = false);
+    let kb = plug(&mut b, 1, 0x35);
+    assert_eq!((found(&mut b, 0x35).0, b.running()), (Admitted::Waiting, 0), "no driver has it");
+    approve(&mut b, 0x35);
+    assert!(types(&mut b, &kb), "nobody could read a code to type");
+}
+
+fn unlisted_beside_listed<P: Place>() {
+    let mut b: P = asking(0x36);
+    let (unlisted, listed) = (keyboard_with_descriptor(0x7777, 0x37), keyboard_with_descriptor(0x7777, 0x36));
+    b.hw().attach_root(1, unlisted.clone());
+    b.run(600);
+    assert_eq!(found(&mut b, 0x37).0, Admitted::OnlyKeyboard, "it came first");
+    b.hw().attach_root(2, listed.clone());
+    b.run(600);
+    assert!(!types(&mut b, &unlisted));
+    assert!(types(&mut b, &listed));
+    assert_eq!(b.with_desk(|d| d.screen.challenges), 1, "only the unlisted one is asked");
+}
+
+fn listed_at_boot<P: Place>() {
+    let mut b: P = asking(0x38);
+    let kb = plug(&mut b, 1, 0x38);
+    assert!(types(&mut b, &kb));
+    assert_eq!(b.with_desk(|d| d.screen.challenges), 0);
+}
+
+fn approved_types_code<P: Place>() {
+    let mut b: P = asking(0x39);
+    plug(&mut b, 1, 0x39);
+    let kb = plug(&mut b, 2, 0x3a);
+    approve(&mut b, 0x3a);
+    assert!(!types(&mut b, &kb), "a yes is not the code");
+    let code = shown(&mut b).expect("a code is on the screen");
+    type_code(&mut b, &kb, code);
+    assert!(types(&mut b, &kb));
+}
+
+/// How many records of `reason` the device has.
+fn count(vid_pid: u32, reason: Reason) -> usize {
+    reasons(vid_pid).iter().filter(|&&r| r == reason as u64).count()
+}
+
+#[test]
+fn answer_recorded_before_unplug() {
+    let mut b: Direct = asking(0x3b);
+    plug(&mut b, 1, 0x3b);
+    plug(&mut b, 2, 0x3c);
+    let (standing, claim) = found(&mut b, 0x3c);
+    assert_eq!(standing, Admitted::Waiting);
+    b.with_usb(|u| u.answer(claim, 1, true)).unwrap();
+    b.hw().detach_root(2);
+    b.run(300);
+    assert_eq!(b.running(), 1, "it was never let in");
+    assert_eq!((count(0x7777_003c, Reason::Approved), count(0x7777_003c, Reason::ApprovalEnded)), (1, 1));
+}
+
+#[test]
+fn answer_recorded_once() {
+    let mut b: Direct = asking(0x3d);
+    plug(&mut b, 1, 0x3d);
+    plug(&mut b, 2, 0x3e);
+    approve(&mut b, 0x3e);
+    assert_eq!((b.running(), count(0x7777_003e, Reason::Approved)), (2, 1));
+}
+
+#[test]
+fn unlisted_boot_keyboard_is_asked() {
+    unlisted_at_boot::<Direct>();
+    unlisted_at_boot::<Ring3>();
+}
+
+#[test]
+fn unlisted_keyboard_refused_without_code() {
+    unlisted_ignores_code::<Direct>();
+    unlisted_ignores_code::<Ring3>();
+}
+
+#[test]
+fn serial_code_missed_then_approved() {
+    serial_then_approved::<Direct>();
+    serial_then_approved::<Ring3>();
+}
+
+#[test]
+fn serial_code_missed_then_refused() {
+    serial_then_refused::<Direct>();
+    serial_then_refused::<Ring3>();
+}
+
+#[test]
+fn serial_wrong_code_stays_refused() {
+    serial_wrong_code::<Direct>();
+    serial_wrong_code::<Ring3>();
+}
+
+#[test]
+fn unlisted_keyboard_waits_without_screen() {
+    unlisted_no_screen::<Direct>();
+    unlisted_no_screen::<Ring3>();
+}
+
+#[test]
+fn listed_keyboard_beats_unlisted() {
+    unlisted_beside_listed::<Direct>();
+    unlisted_beside_listed::<Ring3>();
+}
+
+#[test]
+fn listed_boot_keyboard_not_asked() {
+    listed_at_boot::<Direct>();
+    listed_at_boot::<Ring3>();
+}
+
+#[test]
+fn approved_keyboard_types_the_code() {
+    approved_types_code::<Direct>();
+    approved_types_code::<Ring3>();
+}
+
 #[test]
 fn first_boot_keyboard_not_asked() {
     first_at_boot::<Direct>();
@@ -445,7 +660,7 @@ fn code_digits_follow_random_number() {
 /// The console over a serial device has no keyboard to share a turn with.
 #[test]
 fn late_serial_console_is_asked() {
-    let who = |n: u32| Subject { claim: Claim::new(1, 1, n), root_port: 1, vid_pid: 0x7778_0000 | n, triple: 0x0a_0000, before: None, named: false };
+    let who = |n: u32| Subject { claim: Claim::new(1, 1, n), root_port: 1, vid_pid: 0x7778_0000 | n, triple: 0x0a_0000, before: None, named: false, unlisted: false, approved: false };
     let (mut g, mut screen) = (Gate::new(true), Screen { works: true, ..Screen::default() });
     g.seen(&who(1), 0);
     assert_eq!(g.meet(who(1).claim, Kind::Serial), Standing::Trusted);
@@ -483,7 +698,7 @@ impl Bare {
 
     fn come(&mut self, n: u32, root_port: u8) -> Claim {
         let claim = Claim::new(1, 1, n);
-        self.gate.seen(&Subject { claim, root_port, vid_pid: 0x7779_0000 | n, triple: 0x03_0101, before: None, named: false }, self.now_ms);
+        self.gate.seen(&Subject { claim, root_port, vid_pid: 0x7779_0000 | n, triple: 0x03_0101, before: None, named: false, unlisted: false, approved: false }, self.now_ms);
         self.gate.meet(claim, Kind::Keyboard);
         self.pass(1);
         claim

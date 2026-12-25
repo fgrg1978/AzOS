@@ -18,10 +18,14 @@
 //! `trap_entry.S`) cannot trust GS (an NMI can land between `syscall` and
 //! its `swapgs`), so it saves the live GS base, loads this one, and puts
 //! the saved one back on the way out (Linux's paranoid entry).
+//!
+//! **Isolated** (`mmu::isolate`), the TSS names each CPU's small entry stacks instead, which ring 3's root maps, and
+//! `isolate_entry.S` moves the frame to the stacks above.
 
 use core::cell::UnsafeCell;
 
 use azos_arch::cpu::{self, PerCpu};
+use azos_arch::mmu::isolate;
 use azos_arch::trap::{gdt, idt};
 
 use crate::{IRQ_STACK_SIZE, MAX_HARTS};
@@ -32,9 +36,10 @@ pub(crate) const IST_STACK_SIZE: usize = azos_limits::X86_IST_STACK_SIZE_KB * 10
 pub(crate) const IST_TOTAL: usize = IST_STACK_SIZE * idt::IST_USED;
 /// What is left below them for device interrupt handlers.
 pub(crate) const IRQ_HANDLER_STACK: usize = IRQ_STACK_SIZE - IST_TOTAL;
-/// Bytes reserved above each IST stack's initial RSP (the `PerCpu` address
-/// and a pad word, keeping the RSP 16-byte aligned).
-pub(crate) const IST_TOP_RESERVED: usize = 16;
+/// Bytes reserved above each IST stack's initial RSP: the `PerCpu` address and
+/// a word that stays 0, then with the isolation built the two words of
+/// `isolate_entry.S` (`IST_GO_BACK` is the second). The RSP stays 16-byte aligned.
+pub(crate) const IST_TOP_RESERVED: usize = if isolate::BUILT { 32 } else { 16 };
 
 const _: () = assert!(
     IRQ_HANDLER_STACK >= 4096,
@@ -44,7 +49,9 @@ const _: () = assert!(IST_STACK_SIZE % 16 == 0 && IRQ_STACK_SIZE % 16 == 0);
 
 /// The per-CPU areas; `IA32_GS_BASE` points at this CPU's element.
 /// `boot.S` points the boot CPU's GS at element 0 before Rust runs.
-#[repr(transparent)]
+///
+/// Page-aligned: ring 3's root may map a part of each element, whole pages of it.
+#[repr(C, align(4096))]
 pub struct PerCpuAreas(pub [UnsafeCell<PerCpu>; MAX_HARTS]);
 // SAFETY: each element is written only by its own CPU (init, the entry asm
 // through GS) once that CPU runs; the boot CPU writes element `cpu` before
@@ -78,6 +85,16 @@ unsafe extern "C" {
     static x86_64_vector_stubs: [u64; idt::VECTORS];
     /// The `IA32_LSTAR` target (`trap_entry.S`).
     fn syscall_entry();
+    /// The same two of `isolate_entry.S`, and the pages they are in.
+    static x86_iso_vector_stubs: [u64; idt::VECTORS];
+    fn x86_iso_syscall_entry();
+    static x86_entry_text_start: u8;
+    static x86_entry_text_end: u8;
+}
+
+/// The isolation is live: `isolate::on` says it was decided, the published template that the pages ring 3 needs are mapped.
+fn isolated() -> bool {
+    isolate::on() && isolate::template() != 0
 }
 
 /// Fill the shared IDT from the stub table: every vector an interrupt gate
@@ -94,8 +111,98 @@ fn build_idt() {
 /// The address vector `v` enters at.
 pub(crate) fn vector_stub(v: usize) -> u64 {
     assert!(v < idt::VECTORS);
-    // SAFETY: the stub table is 256 initialised addresses in .rodata.
-    unsafe { (&raw const x86_64_vector_stubs).cast::<u64>().add(v).read() }
+    let stubs = if isolated() { &raw const x86_iso_vector_stubs } else { &raw const x86_64_vector_stubs };
+    // SAFETY: both stub tables are 256 initialised addresses in .rodata.
+    unsafe { stubs.cast::<u64>().add(v).read() }
+}
+
+fn syscall_target() -> u64 {
+    if isolated() { x86_iso_syscall_entry as *const () as u64 } else { syscall_entry as *const () as u64 }
+}
+
+/// The first RSP of `cpu`'s IST stack `k` (0 is #DF's).
+fn ist_stack(cpu: usize, k: usize) -> usize {
+    crate::boot::irq_stack_base(cpu) + IRQ_STACK_SIZE - k * IST_STACK_SIZE - IST_TOP_RESERVED
+}
+
+/// What the TSS names for it: the stack, or the entry stack on the way to it.
+fn ist_gate_stack(cpu: usize, k: usize) -> usize {
+    if isolated() {
+        X86_64_PERCPU.0[cpu].get() as usize + cpu::entry_stack_end(k + 1) - cpu::ENTRY_IST_TOP
+    } else {
+        ist_stack(cpu, k)
+    }
+}
+
+/// CPU `cpu`'s entry stacks and flip word, and its TSS onto them. Each word is one store, and until the TSS has the new address a
+/// frame on the old one is taken as it is (`iso_ist`).
+///
+/// # Safety
+/// `cpu` is the calling CPU, or one not started. The IDT holds the stubs of `isolate_entry.S`, or `cpu` has not loaded it. No ring 3 on it yet.
+unsafe fn arm_isolation(cpu: usize) {
+    let area = X86_64_PERCPU.0[cpu].get();
+    let flip = isolate::cr3_flip(azos_arch::mmu::pcid_on());
+    // SAFETY: the caller's contract: nobody else touches this area. The TSS fields are inside a packed struct.
+    unsafe {
+        for k in 0..idt::IST_USED {
+            (&raw mut (*area).ist).cast::<u64>().add(k).write_volatile(ist_stack(cpu, k) as u64);
+            let top = ist_gate_stack(cpu, k) as *mut u64;
+            top.write_volatile(area as u64);
+            top.add(1).write_volatile(k as u64 + 1);
+        }
+        (&raw mut (*area).entry_words).cast::<u64>().write_volatile(flip);
+        for k in 0..idt::IST_USED {
+            (&raw mut (*area).tss.ist).cast::<u64>().add(k).write_unaligned(ist_gate_stack(cpu, k) as u64);
+        }
+        (&raw mut (*area).tss.rsp).cast::<u64>().write_unaligned(area as u64 + cpu::entry_stack_end(0) as u64);
+        // Last: a return to ring 3 on it changes CR3 from here on.
+        (&raw mut (*area).cr3_flip).write_volatile(flip);
+    }
+}
+
+/// Everything ring 3's root maps in the kernel half ([`isolate::Stays`] says why): the area of every CPU this kernel can run, started or not.
+fn stays_mapped() -> impl Iterator<Item = isolate::Span> {
+    use isolate::{Span, Stays};
+    let span = |what, va: usize, bytes| Span { what, va, pa: azos_mm::addr::virt_to_phys(va), bytes };
+    let text = &raw const x86_entry_text_start as usize;
+    let entry = move |cpu: usize| X86_64_PERCPU.0[cpu].get() as usize + cpu::PERCPU_ENTRY;
+    [span(Stays::EntryText, text, &raw const x86_entry_text_end as usize - text),
+     span(Stays::Idt, IDT.0.get() as usize, core::mem::size_of::<Idt>())]
+        .into_iter()
+        .chain((0..MAX_HARTS).map(move |c| span(Stays::CpuEntry, entry(c), core::mem::size_of::<PerCpu>() - cpu::PERCPU_ENTRY)))
+}
+
+/// Boot CPU, after the kernel's tables are final and before the first user root, any other CPU and the seal of the IDT: ring 3 will run
+/// on roots without the kernel. False when there is no memory for the few tables of it.
+pub fn isolate_ring3(tables: &mut impl azos_arch::mmu::TableMem) -> bool {
+    assert!(azos_mm::vmm::kernel_pagetable() & isolate::USER_ROOT == 0, "the kernel's root has the bit that marks ring 3's");
+    let Ok(root) = isolate::build(tables, azos_arch::mmu::levels(), stays_mapped()) else { return false };
+    isolate::publish(root);
+    // An NMI between two gates takes either stub: the new ones know a frame that is on its IST stack already.
+    build_idt();
+    // SAFETY: the calling CPU, no ring 3 yet, and the IDT was just filled with the stubs of `isolate_entry.S`.
+    unsafe { arm_isolation(0) };
+    cpu::enable_syscall(syscall_target());
+    true
+}
+
+/// Is `rip` in the code ring 3's root maps? Nothing is, in a kernel built without it.
+#[cfg(feature = "ktest")]
+pub(crate) fn in_entry_text(rip: usize) -> bool {
+    (&raw const x86_entry_text_start as usize..&raw const x86_entry_text_end as usize).contains(&rip)
+}
+
+/// The kernel-half leaves of `root` as ring 3 walks them that no span of [`stays_mapped`] covers, and those it covers.
+#[cfg(feature = "ktest")]
+pub(crate) fn user_root_leaves(tables: &impl azos_arch::mmu::TableMem, root: usize) -> (usize, usize) {
+    use azos_arch::mmu as m;
+    let (mut other, mut known) = (0, 0);
+    m::for_each_leaf(tables, root + isolate::USER_ROOT, m::levels(), m::KERNEL_HALF_FIRST_SLOT..m::PT_ENTRIES, &mut |va, leaf| {
+        let mine = leaf.level == 0 && leaf.word & m::US == 0
+            && stays_mapped().any(|s| (s.va..s.va + s.bytes).contains(&va) && s.pa + (va - s.va) == leaf.phys);
+        if mine { known += 1 } else { other += 1 }
+    });
+    (other, known)
 }
 
 /// Bring up CPU `cpu`'s tables: GS base, GDT + TSS (RSP0 later, IST now),
@@ -115,10 +222,8 @@ pub fn init_cpu(cpu: usize) {
     // SAFETY: this CPU's own area, not yet loaded into any descriptor
     // register; nothing else touches it.
     unsafe {
-        let top = irq_base + IRQ_STACK_SIZE;
         for k in 0..idt::IST_USED {
-            let slot_top = top - k * IST_STACK_SIZE;
-            let rsp = slot_top - IST_TOP_RESERVED;
+            let rsp = ist_stack(cpu, k);
             // The paranoid entry's GS: [rsp] = PerCpu address, [rsp+8] = 0.
             (rsp as *mut u64).write_volatile(area as u64);
             ((rsp + 8) as *mut u64).write_volatile(0);
@@ -127,6 +232,9 @@ pub fn init_cpu(cpu: usize) {
         }
         let tss_base = (&raw const (*area).tss) as u64;
         (*area).gdt = gdt::table(tss_base);
+        if isolated() {
+            arm_isolation(cpu);
+        }
     }
 
     if cpu == 0 {
@@ -143,7 +251,7 @@ pub fn init_cpu(cpu: usize) {
     // `ltr` and the far return leave GS alone, but reassert the base: the
     // trap entry depends on it from the first interrupt on.
     cpu::set_percpu(cpu);
-    cpu::enable_syscall(syscall_entry as *const () as u64);
+    cpu::enable_syscall(syscall_target());
     // The #MC gate and its IST stack are loaded: from here a machine check
     // reaches the handler instead of shutting the CPU down. Gate canary
     // `mce-cr4-canary`: left clear.
@@ -175,13 +283,14 @@ pub(crate) fn check_stack_of(cpu: usize, addr: usize) -> Option<usize> {
 #[cfg(feature = "ktest")]
 pub(crate) fn check_frame(cpu: usize) -> *mut super::super::TrapFrame {
     // SAFETY: a plain read of this CPU's own TSS.
-    let top = unsafe { (&raw const (*X86_64_PERCPU.0[cpu].get()).tss.ist[CHECK_SLICES[0]]).read_unaligned() };
-    (top as usize - core::mem::size_of::<super::super::TrapFrame>()) as *mut _
+    let gate = unsafe { (&raw const (*X86_64_PERCPU.0[cpu].get()).tss.ist[CHECK_SLICES[0]]).read_unaligned() } as usize;
+    let slice = if gate == ist_gate_stack(cpu, CHECK_SLICES[1]) { CHECK_SLICES[1] } else { CHECK_SLICES[0] };
+    (ist_stack(cpu, slice) - core::mem::size_of::<super::super::TrapFrame>()) as *mut _
 }
 
 /// The calling CPU's next machine check starts on its stack `which`.
 pub(crate) fn next_check_stack(cpu: usize, which: usize) {
-    let top = crate::boot::irq_stack_base(cpu) + IRQ_STACK_SIZE - CHECK_SLICES[which] * IST_STACK_SIZE - IST_TOP_RESERVED;
+    let top = ist_gate_stack(cpu, CHECK_SLICES[which]);
     // SAFETY: a field of this CPU's own TSS, which the processor reads as it delivers and nothing else writes after `init_cpu`.
     unsafe { (&raw mut (*X86_64_PERCPU.0[cpu].get()).tss.ist[CHECK_SLICES[0]]).write_unaligned(top as u64) };
 }

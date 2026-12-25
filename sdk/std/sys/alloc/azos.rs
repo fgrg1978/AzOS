@@ -12,6 +12,7 @@ unsafe impl GlobalAlloc for System {
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        azos_stdrt::alloc::free(ptr, layout.size())
+        // SAFETY: the caller's contract: a block of `alloc` with this layout, given back once.
+        unsafe { azos_stdrt::alloc::free(ptr, layout.size()) }
     }
 }

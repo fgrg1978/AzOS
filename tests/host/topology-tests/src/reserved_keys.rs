@@ -3,13 +3,10 @@
 //! The CAPS.TOML keys v1 reserves (`telemetry`, `tripwire`, `ttl`,
 //! `raise_effect`): a well formed one is refused as
 //! `Reserved`, a malformed one by its own error, and the `false` default of
-//! the two flags says nothing. The effect rule only raises, and an lx row may
-//! hold the shared region of a USB class.
+//! the two flags says nothing. The effect rule only raises.
 
 use crate::topo_rows::{parse_with, SCHED};
 use azos_topology::parser::{check_effect_raise, effect_class_word, EFFECT_RAISE_KEY, STORAGE_ROOT_MINOR};
-#[cfg(feature = "foreign-drivers-lx")]
-use azos_topology::AdmissionError;
 use azos_topology::{parse_binding, ParseError};
 
 fn caps(body: &str) -> Result<(), ParseError> {
@@ -27,7 +24,8 @@ fn grant(fields: &str) -> Result<(), ParseError> {
     caps(&format!("[task.A.ELF]\ncaps = [ {{ {fields} }} ]\n"))
 }
 
-/// **Canary** `topo-reserved-canary`: a reserved key is read as no key. Mutants: `topo-closed-key-unknown`, `topo-place-key-dropped`, `topo-place-remote-unknown`.
+/// **Canary** `topo-reserved-canary`: a reserved key is read as no key. Mutants: `topo-closed-key-unknown`, `topo-place-key-dropped`, `topo-place-remote-unknown`,
+/// `topo-place-guest-unknown`, `topo-exit-mark-unknown`, `topo-counter-mark-unknown`.
 #[test]
 fn reserved_keys_are_refused() {
     let node = "kind = \"node\", target = \"/fat\", perm = \"r\"";
@@ -35,12 +33,13 @@ fn reserved_keys_are_refused() {
     assert_eq!(grant(&format!("{node}, tripwire = true")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, ttl = 30")), Err(ParseError::Reserved));
     assert_eq!(grant(&format!("{node}, {EFFECT_RAISE_KEY} = \"irreversible\"")), Err(ParseError::Reserved));
-    for key in ["mobility = \"pinned\"", "replay = true", "projection = true", "closed = true", "rehearse = true", "stop_bound_ms = 200"] {
+    for key in ["mobility = \"pinned\"", "replay = true", "projection = true", "closed = true", "rehearse = true", "stop_bound_ms = 200",
+                "has_exit = true", "is_counter = true"] {
         assert_eq!(caps(&format!("[task.A.ELF]\n{key}\n")), Err(ParseError::Reserved), "{key}");
     }
     assert_eq!(grant(&format!("{node}, label = \"secret\"")), Err(ParseError::Reserved));
     let server = "kind = \"endpoint\", target = \"i2c\", perm = \"w\"";
-    for place in ["kernel", "ring3", "remote"] {
+    for place in ["kernel", "ring3", "remote", "guest"] {
         assert_eq!(grant(&format!("{server}, place = \"{place}\"")), Err(ParseError::Reserved), "{place}");
     }
     assert_eq!(grant(&format!("{server}, place = \"moon\"")), Err(ParseError::UnknownEnumValue));
@@ -53,6 +52,16 @@ fn reserved_keys_are_refused() {
         assert_eq!(storage(&format!("root = \"{root}\"\n")), Err(ParseError::Reserved), "{root}");
     }
     assert_eq!(caps("[device.x]\nirq.vectors = 8\n"), Err(ParseError::Reserved));
+}
+
+/// Mutants: `topo-guest-domain-unknown`, `topo-guest-label-unknown`.
+#[test]
+fn guest_domain_and_label_reserved() {
+    let guest = |key: &str| caps(&format!("[guest.a]\ncpus = 1\nmem_mib = 64\nenvelope = \"slow\"\n{key}"));
+    for key in ["domain = \"A\"\n", "label = \"secret\"\n"] {
+        assert_eq!(guest(key), Err(ParseError::Reserved), "{key}");
+    }
+    assert_eq!(guest("domains = \"A\"\n"), Err(ParseError::UnknownField));
 }
 
 /// `irq.vectors` is read from the minor that has it, survives the emitter, and is a ceiling: the lowest of the rows that name the
@@ -133,37 +142,6 @@ fn an_effect_row_only_raises() {
     assert_eq!(check_effect_raise(class("irreversible"), class("reversible")), Err(ParseError::EffectLowered));
     assert_eq!(check_effect_raise(class("reversible"), class("safe")), Err(ParseError::EffectLowered));
     assert_eq!(check_effect_raise(class("safe"), 0), Err(ParseError::EffectLowered));
-}
-
-/// **Canary** `lx-usb-region-canary`: the USB region is refused like any
-/// other memory object.
-#[cfg(feature = "foreign-drivers-lx")]
-#[test]
-fn lx_row_holds_usb_region() {
-    let row = |cap: &str| format!("[task.LXUSB.ELF]\nlx_class = \"usb\"\ncaps = [ {{ kind = \"memobj\", target = \"{cap}\", perm = \"rw\" }} ]\n");
-    for ok in ["usb.serial", "usb.hid", "usb.mass-storage"] {
-        assert_eq!(caps(&row(ok)), Ok(()), "{ok}");
-    }
-    let refused = Err(ParseError::Admission(AdmissionError::LinuxServerRowHoldsEffect));
-    for bad in ["klog.ring", "stream.x", "usb.", "usb", "usb.Serial", "usb.a.b", "input.events"] {
-        assert_eq!(caps(&row(bad)), refused, "{bad}");
-    }
-    let plain = "[task.N.ELF]\ncaps = [ { kind = \"memobj\", target = \"klog.ring\", perm = \"r\" } ]\n";
-    assert_ne!(caps(plain), refused);
-}
-
-/// Without the lx environment (Kconfig `FOREIGN_DRIVERS_LX` off, feature
-/// `foreign-drivers-lx` off) a row that names a Linux class is refused, not
-/// ignored: no server of the class could ever start. With it the same row
-/// is admitted.
-#[test]
-fn lx_class_refused_when_off() {
-    let row = "[task.LXFS.ELF]\nlx_class = \"fs\"\n";
-    if cfg!(feature = "foreign-drivers-lx") {
-        assert_eq!(caps(row), Ok(()));
-    } else {
-        assert_eq!(caps(row), Err(ParseError::ForeignDriversOff));
-    }
 }
 
 #[test]

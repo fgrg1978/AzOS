@@ -66,7 +66,7 @@ impl Transport for Socket {
         if matches!(cc, wire::CC_PCR_EVENT | wire::CC_PCR_EXTEND) && cmd.get(18..22) == Some(&wire::RS_PW.to_be_bytes()) {
             self.password_pcr += 1;
         }
-        let changes = matches!(cc, wire::CC_NV_DEFINE_SPACE | wire::CC_NV_UNDEFINE_SPACE | wire::CC_NV_SET_BITS);
+        let changes = matches!(cc, wire::CC_NV_DEFINE_SPACE | wire::CC_NV_UNDEFINE_SPACE | wire::CC_NV_SET_BITS | wire::CC_NV_EXTEND);
         match self.fault {
             Some(Fault::Cut) => return Err(Error::Bus),
             Some(Fault::CutAfter(0)) if changes => {

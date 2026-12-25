@@ -11,7 +11,7 @@ use azos_devif::sound::{
     self as snd, Info, Opened, Params, Period, Status, DIR_CAPTURE, DIR_PLAYBACK, FMT_S16, NO_PERIOD, PERIOD_END, SLOT_WORDS,
 };
 use azos_idl::Lent;
-use azos_rings::region::{RingStep, SpscSlots};
+use azos_rings::region::{RingStep, SharedMap, SpscSlots};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -36,6 +36,17 @@ impl Mem {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
+}
+
+/// The [`Mem`] at `va`, which the world keeps for as long as a stream uses it.
+fn map_at(va: usize, bytes: usize) -> SharedMap<'static> {
+    // SAFETY: its storage, aligned as `Chunk` is.
+    unsafe { SharedMap::from_mapping(va, bytes) }.unwrap()
+}
+
+/// The queue in the [`Mem`] at `va`, as many slots as fit.
+fn queue_at(va: usize, bytes: usize) -> Option<SpscSlots<'static, { SLOT_WORDS }>> {
+    crate::server::queue_in(map_at(va, bytes))
 }
 
 /// The device the fake `sound.0` models: 48 kHz, stereo, signed 16-bit.
@@ -102,8 +113,8 @@ pub struct World {
 }
 
 pub struct DevState {
-    pub ready: SpscSlots<{ SLOT_WORDS }>,
-    pub done: SpscSlots<{ SLOT_WORDS }>,
+    pub ready: SpscSlots<'static, { SLOT_WORDS }>,
+    pub done: SpscSlots<'static, { SLOT_WORDS }>,
     pub arena: usize,
     pub geo: snd::Geometry,
     pub started: bool,
@@ -166,16 +177,16 @@ impl Env for Fake {
         let mut w = self.0.borrow_mut();
         let object = w.same_as.get(&cap).copied().unwrap_or(cap);
         let m = w.mems.get(&object)?;
-        let m = Mapped { va: m.va(), bytes: m.bytes(), rw: !w.read_only.contains(&cap) };
-        if w.mapped.contains(&m.va) {
+        let m = Mapped { map: map_at(m.va(), m.bytes()), rw: !w.read_only.contains(&cap) };
+        if w.mapped.contains(&m.map.base()) {
             return None;
         }
-        w.mapped.push(m.va);
+        w.mapped.push(m.map.base());
         Some(m)
     }
     fn unmap(&mut self, m: &Mapped) {
         let mut w = self.0.borrow_mut();
-        let i = w.mapped.iter().position(|&va| va == m.va).expect("unmapped once, after it was mapped");
+        let i = w.mapped.iter().position(|&va| va == m.map.base()).expect("unmapped once, after it was mapped");
         w.mapped.remove(i);
     }
     fn release(&mut self, cap: azos_abi::cap::HandleWord) {
@@ -198,9 +209,8 @@ impl Env for Fake {
         }
         assert_eq!((params.dir, params.format, params.rate_hz, params.channels), (DIR_PLAYBACK, FMT_S16, 48_000, 2));
         let geo = params.check().expect("the server asks the device for a valid stream");
-        let slots = crate::server::slots_for(4096).unwrap();
         let (r, d, a) = (Mem::new(4096), Mem::new(4096), Mem::new(geo.arena_bytes as usize));
-        let (ready, done) = (SpscSlots { base: r.va(), cap: slots }, SpscSlots { base: d.va(), cap: slots });
+        let (ready, done) = (queue_at(r.va(), 4096).unwrap(), queue_at(d.va(), 4096).unwrap());
         ready.init();
         done.init();
         let arena = a.va();
@@ -305,8 +315,8 @@ pub fn lend<T>(h: azos_abi::cap::HandleWord) -> Lent<T> {
 /// A client's side of one stream: the objects it made and lent.
 pub struct Client {
     pub caps: [azos_abi::cap::HandleWord; 3],
-    pub ready: SpscSlots<{ SLOT_WORDS }>,
-    pub done: SpscSlots<{ SLOT_WORDS }>,
+    pub ready: SpscSlots<'static, { SLOT_WORDS }>,
+    pub done: SpscSlots<'static, { SLOT_WORDS }>,
     pub arena: usize,
     pub geo: snd::Geometry,
     pub badge: u32,
@@ -318,11 +328,10 @@ impl Client {
         let mut wm = w.borrow_mut();
         let (rv, dv) = (wm.add(caps[0], 4096), wm.add(caps[1], 4096));
         let av = wm.add(caps[2], geo.arena_bytes as usize);
-        let slots = crate::server::slots_for(4096).unwrap();
         let c = Client {
             caps,
-            ready: SpscSlots { base: rv, cap: slots },
-            done: SpscSlots { base: dv, cap: slots },
+            ready: queue_at(rv, 4096).unwrap(),
+            done: queue_at(dv, 4096).unwrap(),
             arena: av,
             geo,
             badge,

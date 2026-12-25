@@ -513,6 +513,8 @@ const FIRST_USER_LABEL: &[u8] = b"azos first user v1";
 pub const FIRST_USER_SEAL: &[u8] = b"seal";
 /// Seals which files of its medium an installed machine took over.
 pub const ADOPTED_SEAL: &[u8] = b"adopted";
+/// Seals the SSH key of the first user.
+pub const SSH_KEY_SEAL: &[u8] = b"ssh key";
 const FIRST_USER_CODE: &[u8] = b"code";
 /// Bits of the device's code: twelve characters of five.
 pub const FIRST_USER_CODE_BITS: u32 = 60;

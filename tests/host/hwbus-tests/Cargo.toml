@@ -10,18 +10,10 @@ description = "Host-side tests for crates/drivers/hwbus (patterns, match tables,
 #            cargo test --features policy-canary   (the policy rows must FAIL)
 #            cargo test --features leak-canary     (the unbind/rebind rows must FAIL)
 #            cargo test --features unbind-canary   (the leaked-unbind row must FAIL)
-#            cargo test --features module-set-canary (the per-class module set row must FAIL)
-#            cargo test --features linux-dma-master-canary (the foreign bus-master rows must FAIL)
-#            cargo test --features linux-class-served-canary (the one-device-per-class row must FAIL)
-#            cargo test --features module-list-refusal-canary (the refused-list row must FAIL)
 #            cargo test --features ids-dma-ignored-canary|ids-dma-disagree-canary|ids-dma-unconditional-canary (src/ids.rs)
 
 [dependencies]
-# With the foreign binding: this suite pins the foreign-driver rules (the
-# lx table's own ids, the bus-master refusal, one server per device). The
-# build without it is the one syscall-tests, usb-tests and topology-tests run.
-azos_hwbus = { path = "../../../crates/drivers/hwbus", features = ["foreign"] }
-azos_lx_ids = { path = "../../../crates/drivers/lx/ids" }
+azos_hwbus = { path = "../../../crates/drivers/hwbus" }
 # src/ids.rs reads the real hwbus.ids files as build.rs does.
 azos-config = { path = "../../../crates/core/azos-config" }
 
@@ -44,13 +36,9 @@ window-unchecked-canary = ["azos_hwbus/window-unchecked-canary"]
 window-messages-canary = ["azos_hwbus/window-messages-canary"]
 window-frames-canary = ["azos_hwbus/window-frames-canary"]
 window-blocks-canary = ["azos_hwbus/window-blocks-canary"]
-module-set-canary = ["azos_hwbus/module-set-canary"]
 dt-lossy-compatible-canary = ["azos_hwbus/dt-lossy-compatible-canary"]
 dt-inherited-coherent-canary = ["azos_hwbus/dt-inherited-coherent-canary"]
 ports-claim-canary = ["azos_hwbus/ports-claim-canary"]
-linux-dma-master-canary = ["azos_hwbus/linux-dma-master-canary"]
-linux-class-served-canary = ["azos_hwbus/linux-class-served-canary"]
-module-list-refusal-canary = ["azos_hwbus/module-list-refusal-canary"]
 # The hwbus.ids grammar (crates/drivers/hwbus/native_ids.rs, pulled into src/ids.rs): the `dma` option
 # is read as absent; a `dma=SYMBOL` holds whatever the config says; a driver's lines may disagree on it.
 ids-dma-ignored-canary = []

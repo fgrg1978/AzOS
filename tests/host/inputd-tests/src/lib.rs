@@ -14,9 +14,19 @@ mod inputd {
     use azos_devif::{outcome, InputClient, InputIdl};
     use azos_idl::{IdlError, MsgDesc, Transport, CAP_MODE_DUP};
     use azos_input_wire::event::*;
+    use azos_rings::region::{RingHead, SharedMap, SpscRing};
     use std::cell::RefCell;
     use std::collections::VecDeque;
     use std::rc::Rc;
+
+    /// A zeroed page held for the rest of the process.
+    fn page() -> SharedMap<'static> {
+        #[repr(align(4096))]
+        struct Page([u8; 4096]);
+        let page = Box::leak(Box::new(Page([0; 4096])));
+        // SAFETY: leaked, and only the atomics of its layout touch it.
+        unsafe { SharedMap::from_mapping(page.0.as_mut_ptr() as usize, 4096) }.unwrap()
+    }
 
     #[derive(Default)]
     struct FakeRing {
@@ -87,7 +97,7 @@ mod inputd {
             let cap = w.ring_cap;
             let n = w.rings.len();
             w.rings.push(FakeRing { cap, ..FakeRing::default() });
-            Some(Ring { handle: RING_HANDLE0 + n, base: ((RING_HANDLE0 + n) as usize) << 12 })
+            Some(Ring { handle: RING_HANDLE0 + n, at: SpscRing::new(page(), RING_SLOTS).unwrap() })
         }
         fn push(&mut self, ring: &Ring, word: u64) -> bool {
             let mut w = self.0.borrow_mut();
@@ -697,27 +707,26 @@ mod inputd {
     /// Mutant `input-closed-reason-open`. **Canaries.** Give `CLOSED_OFF` the value of `DROPS_OFF`: the "a drop is not a close" assertion goes red. Give `SAK_AT_OFF` the value of `SAK_COUNT_OFF`: the count/time assertion goes red.
     #[test]
     fn the_ring_and_page_words_read_back() {
-        #[repr(align(64))]
-        struct Page([u8; 4096]);
-        let mut p = Box::new(Page([0; 4096]));
-        let base = p.0.as_mut_ptr() as usize;
-        assert!(!EventRing::closed(base));
-        EventRing::drop_one(base);
-        EventRing::drop_one(base);
-        assert_eq!(EventRing::drops(base), 2);
-        assert!(!EventRing::closed(base), "a drop is not a close");
-        EventRing::close(base);
-        assert!(EventRing::closed(base));
-        assert_eq!(EventRing::drops(base), 2);
+        let map = page();
+        let ring: RingHead<'_> = map.words().unwrap();
+        assert!(!EventRing::closed(ring));
+        EventRing::drop_one(ring);
+        EventRing::drop_one(ring);
+        assert_eq!(EventRing::drops(ring), 2);
+        assert!(!EventRing::closed(ring), "a drop is not a close");
+        EventRing::close(ring);
+        assert!(EventRing::closed(ring));
+        assert_eq!(EventRing::drops(ring), 2);
         use azos_abi::reserved::{CLOSED_EXPIRED, CLOSED_LINK_CUT, CLOSED_WITHDRAWN};
         for why in [CLOSED_LINK_CUT, CLOSED_WITHDRAWN, CLOSED_EXPIRED] {
-            p.0[8..12].copy_from_slice(&why.to_le_bytes());
-            assert!(EventRing::closed(base), "closed, reason {why}");
+            ring.word::<std::sync::atomic::AtomicU32, 8>().store(why, std::sync::atomic::Ordering::SeqCst);
+            assert!(EventRing::closed(ring), "closed, reason {why}");
         }
-        assert_eq!(TrustedPage::count(base), 0);
-        TrustedPage::record(base, 77);
-        TrustedPage::record(base, 99);
-        assert_eq!((TrustedPage::count(base), TrustedPage::at_ns(base)), (2, 99));
+        let head: TrustedHead<'_> = map.words().unwrap();
+        assert_eq!(TrustedPage::count(head), 0);
+        TrustedPage::record(head, 77);
+        TrustedPage::record(head, 99);
+        assert_eq!((TrustedPage::count(head), TrustedPage::at_ns(head)), (2, 99));
         assert!(RING_SLOTS.is_power_of_two());
     }
 
@@ -881,20 +890,17 @@ mod inputd {
 
     /// A zeroed, initialized focus page held for the rest of the process, read as the server reads it.
     fn live_stream() -> Stream {
-        #[repr(align(64))]
-        struct Page([u8; FOCUS_BYTES]);
-        let page = Box::leak(Box::new(Page([0; FOCUS_BYTES])));
-        let s = Stream::new(page.0.as_mut_ptr() as usize);
+        let s = Stream::new(page()).unwrap();
         s.ring.init();
         s
     }
 
-    fn store(base: usize, off: usize, v: u32) {
-        azos_rings::region::atomic_at::<std::sync::atomic::AtomicU32>(base, off).store(v, std::sync::atomic::Ordering::SeqCst);
+    fn store<const OFF: usize>(ring: RingHead<'_>, v: u32) {
+        ring.word::<std::sync::atomic::AtomicU32, OFF>().store(v, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn load(base: usize, off: usize) -> u32 {
-        azos_rings::region::atomic_at::<std::sync::atomic::AtomicU32>(base, off).load(std::sync::atomic::Ordering::SeqCst)
+    fn load<const OFF: usize>(ring: RingHead<'_>) -> u32 {
+        ring.word::<std::sync::atomic::AtomicU32, OFF>().load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// A head or a tail written by anyone but the drivers can say anything. The
@@ -904,7 +910,7 @@ mod inputd {
     fn hostile_head_tail_are_clamped() {
         use azos_rings::region::{RING_HEAD, RING_TAIL};
         let mut s = live_stream();
-        let base = s.ring.base;
+        let base = s.ring.head();
         for i in 0..STREAM_CAP {
             assert!(s.ring.try_push(pack(EV_KEY, KEY_A, i)) != azos_rings::region::RingStep::Blocked);
         }
@@ -914,14 +920,14 @@ mod inputd {
         assert_eq!((s.pop(), s.drops()), (None, 0), "drained, nothing skipped");
 
         // The head far ahead of the tail.
-        let tail = load(base, RING_TAIL);
-        store(base, RING_HEAD, tail.wrapping_add(STREAM_CAP + 1));
+        let tail = load::<RING_TAIL>(base);
+        store::<RING_HEAD>(base, tail.wrapping_add(STREAM_CAP + 1));
         assert_eq!(s.pop(), None, "one more than a ring holds is not a fill");
         assert_eq!(s.ring.len(), 0, "the tail went to the head");
         assert_eq!(s.drops(), 1, "and the skip is a drop");
 
         // The tail ahead of the head: the wrapping fill is huge.
-        store(base, RING_TAIL, load(base, RING_HEAD).wrapping_add(5));
+        store::<RING_TAIL>(base, load::<RING_HEAD>(base).wrapping_add(5));
         assert_eq!(s.pop(), None);
         assert_eq!(s.ring.len(), 0);
         assert_eq!(s.drops(), 2);
@@ -956,13 +962,13 @@ mod inputd {
 
         let forged = live_stream();
         fill(&forged);
-        let base = forged.ring.base;
-        store(base, RING_HEAD, load(base, RING_HEAD).wrapping_add(1000));
+        let base = forged.ring.head();
+        store::<RING_HEAD>(base, load::<RING_HEAD>(base).wrapping_add(1000));
         let w = Fake::default();
         w.0.borrow_mut().wire = Some(forged);
         let l = lp(&w);
         pump(&l);
         assert_eq!(w.0.borrow().sak.len(), 0, "a forged head makes no chord");
-        assert_eq!(load(base, RING_TAIL), load(base, RING_HEAD), "the forged span was skipped, not read");
+        assert_eq!(load::<RING_TAIL>(base), load::<RING_HEAD>(base), "the forged span was skipped, not read");
     }
 }

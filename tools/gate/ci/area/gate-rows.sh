@@ -260,15 +260,6 @@ host_job() {
     par -a -h "$key" host_job_run "$@"
 }
 
-# A row that needs relibc, on a host without its checkout or zig, is a recorded skip whichever row it
-# is. 0 when it was skipped.
-relibc_missing() { # relibc_missing <label>
-    local why
-    why="$(make -s relibc-check 2>&1)" && return 1
-    skip_row "$1..."
-    printf "  %-26s%s\n" "$1..." "SKIP ($(printf '%s\n' "$why" | sed -n 1p))"
-}
-
 # A QEMU whose amd-iommu lists no `dma-remap` property cannot remap DMA: the row that asks for it is a
 # recorded skip (0). A QEMU that lists no amd-iommu at all is no skip: the row runs, and fails.
 amd_vi_missing() { # amd_vi_missing <label> <the row's QEMU IOMMU device, or "">
@@ -278,6 +269,13 @@ amd_vi_missing() { # amd_vi_missing <label> <the row's QEMU IOMMU device, or "">
     case "$props" in *dma-remap=*) return 1 ;; *"amd-iommu options"*) ;; *) return 1 ;; esac
     skip_row "$1..."
     printf "  %-26s%s\n" "$1..." "SKIP (this QEMU's amd-iommu has no dma-remap property)"
+}
+
+# PCID and INVPCID exist under KVM only: a row that needs them is a recorded skip (0) on any other host.
+kvm_missing() { # kvm_missing <label>
+    [ "$AZOS_KVM_OK" = 1 ] && return 1
+    skip_row "$1..."
+    printf "  %-26s%s\n" "$1..." "SKIP (needs KVM: QEMU's emulation has no PCID)"
 }
 
 # A QEMU monitor of this run alone: its socket is in a directory made for it, short enough for a
@@ -428,7 +426,7 @@ volume_vm() {
     case "$1" in
         riscv64) VOLUME_VM=("$QEMU_RV" -machine virt -bios default -smp 4 -global virtio-mmio.force-legacy=false) ;;
         aarch64) VOLUME_VM=("$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -global virtio-mmio.force-legacy=false) ;;
-        *) VOLUME_VM=("$QEMU_X86" --tcg -M microvm -cpu max -m 256M -smp 2 -device isa-debug-exit,iobase=0xf4,iosize=0x04) ;;
+        *) VOLUME_VM=("$QEMU_X86" -M microvm -cpu max -m 256M -smp 2 -device isa-debug-exit,iobase=0xf4,iosize=0x04) ;;
     esac
     VOLUME_VM+=(-nographic -no-reboot -kernel "$2" -drive "file=$3,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
 }
@@ -959,7 +957,7 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=327 ran fails
+    local log="$1" isa="${2:-arm}" want=334 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
     # A seeded pool serves five entropy checks where an unseeded one is refused in one.

@@ -13,7 +13,7 @@ gate	ci_split.py	placed	-
 gate	core_features.tsv	placed	-
 gate	core_rows.py	placed	-
 gate	core_rows.tsv	placed	-
-gate	relibc_package_disk.sh	placed	-
+gate	package_row_disk.sh	placed	-
 gate	console_allow.tsv	placed	-
 gate	console_judge.py	placed	-
 gate	console_splice_count.sh	placed	-
@@ -33,6 +33,7 @@ gate	tlc_models.sh	placed	-
 gate	tlc_models_selftest.sh	placed	-
 gate	step_timeouts.tsv	placed	-
 gate	fast_make/	placed	-
+gate	gate_lanes.py	placed	-
 gate	gate_out.py	placed	-
 gate	gate_rows.py	placed	-
 gate	row_paths.tsv	placed	-

@@ -192,6 +192,8 @@ call-abandon-keeps-served-canary = []
 ipc-withdraw-drops-ceiling-canary = []
 # `ep_queue.rs`: the caller's wait edge is dropped after its answer is published (sync-tests `next_call_edge`). Host suites only.
 ipc-late-retire-canary = []
+# Host canary (tests/host/sync-tests `reply_wake`): an answered caller is woken after preemption came back.
+ipc-reply-late-wake-canary = []
 # `ep_queue.rs` `refused_ends_kept`: a reply that is refused leaves its server the ceiling it kept for that call (`refused_reply_ends_ceiling` goes red).
 ipc-refused-reply-keeps-canary = []
 # `retained.rs` `keep`: one withdrawn call per server, so answering the first leaves the next without a ceiling (`two_withdrawn_calls_both_kept` goes red).

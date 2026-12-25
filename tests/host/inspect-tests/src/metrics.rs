@@ -91,7 +91,7 @@ fn expected_nodes(s: &Shape) -> usize {
     }
     n += 1 + (1 + 2) + (1 + 3) + (1 + 4) + s.ifaces * 4; // net
     n += 2; // mm/bad_frees
-    n += 1 + (1 + 4); // memory/zones
+    n += 1 + (1 + 6); // memory/zones
     if s.zpool {
         n += 1 + 7;
     }
@@ -422,7 +422,7 @@ fn snap(k: u64) -> Snapshot {
     s.arp_txq = [k, k, 0, 0];
     s.iface[0] = [1500, 1, 1];
     s.bad_frees = k;
-    s.zones = [7, 8, 9, 10];
+    s.zones = [7, 8, 20, 9, 10, 21];
     s.zpool = [k, 64, k, 2, 8, k * 100, k * 4096];
     for (i, c) in s.by_rule.iter_mut().enumerate().take(rule_count()) {
         *c = k + i as u64;
@@ -464,6 +464,7 @@ fn a_refresh_publishes_every_value_where_its_name_says() {
     assert_eq!(val(&rd, "metrics/net/eth1/mtu"), Some(0));
     assert_eq!(val(&rd, "metrics/mm/bad_frees"), Some(9));
     assert_eq!(val(&rd, "metrics/memory/zones/pagetable_total"), Some(8));
+    assert_eq!(val(&rd, "metrics/memory/zones/ring_max"), Some(21));
     assert_eq!(val(&rd, "metrics/memory/zpool/resident_bytes"), Some(9 * 4096));
     assert_eq!(val(&rd, "metrics/decisions/by_rule/wake-placement"), Some(9 + 3));
     assert_eq!(val(&rd, "metrics/decisions/by_rule/effect-record"), Some(9 + 34));

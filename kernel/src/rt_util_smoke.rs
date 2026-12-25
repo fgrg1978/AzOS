@@ -197,6 +197,14 @@ fn isa() -> &'static str {
     crate::boot_hooks::ISA
 }
 
+/// The tasks of a phase leave, and what they ran ahead of their budgets no longer counts against the next phase's.
+fn settle() {
+    block_until(now() + ms(20));
+    while rt::draining() {
+        block_until(now() + ms(1));
+    }
+}
+
 fn block_until(deadline: u64) {
     while now() < deadline {
         if task_block_outcome(WaitReason::Timer(deadline)) == BlockOutcome::Refused {
@@ -360,7 +368,7 @@ fn phase_set(name: &str, set: &[(u64, u64, u64); 4], first: usize, harts: usize,
         "[RTUTIL] {} {} {} harts={} first_hart={} density_pct_per_hart={} hart_load_ppm={} band_load_ppm={} jobs={} expected_jobs={} misses={} overrunner_overruns={} demotions={} cbs_exhausted={} admitted={}",
         name, if pass { "PASS" } else { "FAIL" }, isa(), harts, first, density, base.total_ppm, base.band_ppm,
         jobs, expect, misses, over, band1 - band0, cbs1 - cbs0, ok);
-    block_until(now() + ms(20));
+    settle();
 }
 
 /// The self-suspending server of the `suspend` phase: computes
@@ -407,7 +415,7 @@ fn phase_suspend() {
     kprintln!("[RTUTIL] suspend {} {} density_pct={} hart_load_ppm={} band_load_ppm={} a_q_us={} jobs={} misses={} suspender_density_ppm={} suspender_ran_ppm={} admitted={}",
         if pass { "PASS" } else { "FAIL" }, isa(), (a_us * 100 / 10_000) + b_ppm as u64 / 10_000,
         base.total_ppm, base.band_ppm, a_us, jobs, misses, b_ppm, ran_ppm, ok);
-    block_until(now() + ms(20));
+    settle();
 }
 
 /// Two reservations at different levels (see the module doc).
@@ -437,7 +445,7 @@ fn phase_mixed() {
     kprintln!("[RTUTIL] mixed {} {} density_pct=75 hart_load_ppm={} band_load_ppm={} high={:?} low={:?} counted_jobs={} counted_misses={} low_misses={}",
         if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, base.band_ppm, if h { "ok" } else { "refused" },
         lr.map(|_| "ok").map_err(|e| e.name()), jobs, misses, STATS[1].misses.load(Ordering::Relaxed));
-    block_until(now() + ms(20));
+    settle();
 }
 
 static HOG_RAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -533,7 +541,7 @@ fn phase_fp10() {
     kprintln!("[RTUTIL] fp10 {} {} hart_load_ppm={} declared_ok={} reservation_ok={} eleventh={:?} jobs={} misses={} over_bound={} band_ppm={} fair_ppm={}",
         if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, ok, dl,
         eleventh.map(|_| "admitted").map_err(|e| e.name()), jobs, misses, late_bound, band_ppm, fair_ppm);
-    block_until(now() + ms(20));
+    settle();
 }
 
 /// One declared task never stops: it alone is demoted.
@@ -565,7 +573,7 @@ fn phase_fp_overrun() {
     let pass = ok && demotions == 1 && !still[3] && runaway_fair && still[..3].iter().all(|&d| d) && misses == 0 && jobs >= 290;
     kprintln!("[RTUTIL] fp-overrun {} {} declared_ok={} demotions={} runaway_declared={} runaway_fair={} others_declared={:?} jobs={} misses={}",
         if pass { "PASS" } else { "FAIL" }, isa(), ok, demotions, still[3], runaway_fair, &still[..3], jobs, misses);
-    block_until(now() + ms(20));
+    settle();
 }
 
 fn ctl_task(_: usize) {

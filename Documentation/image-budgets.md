@@ -26,7 +26,6 @@ The former ceiling is in **4 KiB topology pages**. Each ISA column is in **nativ
 | FD | 1536 | 589 | 549 | 644 | 153 | 44 |
 | FLIGHT | 32 | 17 | 18 | 19 | **10** | **8** |
 | GPIODRV | 1024 | 18 | 18 | 19 | 10 | 8 |
-| HELLOC | 128 | missing | — | — | — | — |
 | HIDDRV | 64 / 64 / 128 | 35 | 35 | 36 | 15† | **9** |
 | INADRV | 64 / 64 / 128 | 20 | 20 | 21 | 11 | 8† |
 | INPUTD | 64 | 19 | 18 | 20 | 10 | **8** |
@@ -72,7 +71,7 @@ The former ceiling is in **4 KiB topology pages**. Each ISA column is in **nativ
 
 The calculation walks the loadable segments (including BSS), rounds the ELF stack request to native frames, and counts the root and distinct intermediate tables for the segments, stack and shared vDSO addresses. The stack defaults to 16 KiB when the ELF requests none. x86 measurements use four-level paging. The production bound supports five levels and counts table paths independently. The x86 Linux rows include the hosted runtime's private writable pages and the page tables for its shared text and Linux vDSO. LXHELLO's old ceiling was 64 pages with that runtime enabled. Other columns use the native Linux syscall path where supported. The table excludes deployment-specific MMIO windows and optional shared system images. It measures the linked images without booting them.
 
-The inventory uses locally available release ELFs from the three-ISA userspace build and the granule-specific Arm build. SH and SSHD at 4K, SH at both larger granules, and missing larger-granule programs were rebuilt in this worktree. A dash denotes an ISA or granule outside that image's shipping manifest. The relibc checkout and its Arm 4K HELLOC image were unavailable.
+The inventory uses locally available release ELFs from the three-ISA userspace build and the granule-specific Arm build. SH and SSHD at 4K, SH at both larger granules, and missing larger-granule programs were rebuilt in this worktree. A dash denotes an ISA or granule outside that image's shipping manifest.
 
 The old values use the SBC profile, a 1 MiB maximum package, a 320-page compositor surface pool, no PTP NIC queue and no example guest. VMMD adds 256 topology pages for each MiB of guest RAM. PTPD adds its NIC ring when configured. The old Linux-personality rows added 16 pages when the in-process runtime was selected. DECISD and PKGD include their configured tables, and COMPMGR includes its 16-native-frame components view. The inherited rows used the profile's 1,024-page default. The fallback console row can name any configured image. TERMD illustrates the fallback comparison and has a dedicated row in normal builds.
 
@@ -102,4 +101,4 @@ In the watchdog message, 37 identifies the blocked task. Zero means the detector
 
 The build checks each enabled built-in row against installed RAM and the optional `PROGRAM_MEM_PAGES_MAX` ceiling. It uses the larger of the resident image plus working memory and the temporary disk staging requirement. Host tests cover an exact fit, a one-page overflow, a missing image, and a staging peak larger than the running program. Removing WHY from the input table and setting the ceiling to one page each stopped the build with a diagnostic naming WHY.ELF. A separate canary that ignored resident image frames failed the real WHY row test.
 
-Kernel type-checks and unsigned topology emission passed for all five columns. The console login path, allocator high-water marks and board-specific MMIO page-table costs still need runtime verification. The Arm 4K HELLOC measurement requires the pinned relibc build.
+Kernel type-checks and unsigned topology emission passed for all five columns. The console login path, allocator high-water marks and board-specific MMIO page-table costs still need runtime verification.

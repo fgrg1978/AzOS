@@ -20,7 +20,7 @@ pub trait Caller {
 
 /// Could another CPU answer the request otherwise?
 const fn is_about_room(e: Refusal) -> bool {
-    matches!(e, Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::Unschedulable)
+    matches!(e, Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::Unschedulable | Refusal::RunAhead)
 }
 
 /// `book` on a CPU of `mask` that has room, its own first: the booking may still lose the room to another request, and then the next CPU

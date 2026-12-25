@@ -31,11 +31,6 @@ pub struct VirtioPciCap {
 /// Bytes of `virtio_pci_common_cfg` (virtio 1.x spec §4.1.4.3).
 const COMMON_CFG_LEN: u32 = 56;
 
-/// Size of BAR `index`. 0 when `info` has none, which no capability fits.
-pub fn bar_size(info: &azos_pci::FunctionInfo, index: u8) -> u64 {
-    info.bars[..info.bar_count].iter().flatten().find(|b| b.index == index).map_or(0, |b| b.size)
-}
-
 /// Capability layout follows Virtio 1.x §4.1.4.
 pub fn parse_virtio_cap<C: ConfigSpace>(cfg: &C, bdf: Bdf, cap: Capability) -> VirtioPciCap {
     debug_assert_eq!(cap.id, CAP_ID_VENDOR);

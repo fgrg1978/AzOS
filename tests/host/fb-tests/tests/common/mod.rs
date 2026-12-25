@@ -3,7 +3,11 @@
 //! EDID blobs the `azos_fb` tests share, and the helpers that read them.
 #![allow(dead_code, reason = "each integration test compiles a subset of the shared EDID fixtures")]
 
+use azos_devif::display::Scanout;
 use azos_fb::edid::BLOCK;
+use azos_fb::pixel::PixelFormat;
+use azos_fb::scanout::{publish_edid, SCANOUT};
+use azos_fb::FbInfo;
 
 pub const FHD_1_3: &str = concat!(
     "00ffffffffffff0007543412010101010c1f010380331d782aee91a3544c9926",
@@ -50,6 +54,21 @@ pub const WUXGA_RB_1_3: &str = concat!(
 
 pub fn hex(s: &str) -> Vec<u8> {
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+}
+
+/// Width, height, refresh and flags of every mode the scanout lists.
+pub fn modes(s: &dyn Scanout) -> Vec<(u32, u32, u32, u32)> {
+    let n = s.connector().unwrap().modes;
+    (0..n).map(|i| s.mode(i).unwrap()).map(|m| (m.width, m.height, m.refresh_mhz, m.flags)).collect()
+}
+
+/// The modes of a 640x480 screen whose display sent `edid`. Once per process, as the screen and the EDID are.
+pub fn modes_with(edid: &str) -> Vec<(u32, u32, u32, u32)> {
+    let mem: &'static mut [u8] = Box::leak(vec![0u8; 640 * 480 * 4].into_boxed_slice());
+    let info = FbInfo { phys: 0x9000_0000, width: 640, height: 480, stride: 640 * 4, format: PixelFormat::XRGB8888 };
+    assert!(azos_fb::register(info, mem.as_mut_ptr() as usize));
+    assert!(publish_edid(&hex(edid)));
+    modes(&SCANOUT)
 }
 
 /// Rewrite the checksum byte of the block at `block` (0 for the base block).

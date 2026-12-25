@@ -3,6 +3,7 @@
 //! Framebuffer bring-up (`FB_GENERIC`). Sources, first match wins: virtio-gpu (guest RAM the driver allocated, told through the flip hook), QEMU `ramfb` (the `ramfb` feature configures the device), Limine (x86_64), a device-tree `simple-framebuffer` (riscv64, aarch64).
 
 use azos_arch_api::MemType;
+use azos_mm::vmm::WindowKind;
 use azos_records::{kerr, kprintln, kwarn};
 use azos_fb::{pixel::PixelFormat, FbInfo};
 
@@ -16,14 +17,15 @@ struct Ram {
 struct Found {
     source: &'static str,
     info: FbInfo,
+    /// Whose buffer it is: the kernel's own, or an address the firmware gave, which may lie over no frame in use.
+    over: WindowKind,
     ram: Option<Ram>,
 }
 
 /// A scanout the CPU draws into directly: the device shows what is written.
-impl From<(&'static str, FbInfo)> for Found {
-    fn from((source, info): (&'static str, FbInfo)) -> Self {
-        Self { source, info, ram: None }
-    }
+#[cfg(any(feature = "ramfb", feature = "x86-efi", feature = "x86-limine", not(target_arch = "x86_64")))]
+fn direct(source: &'static str, info: FbInfo, over: WindowKind) -> Option<Found> {
+    Some(Found { source, info, over, ram: None })
 }
 
 fn flip_virtio_gpu(r: azos_fb::Rect) {
@@ -54,23 +56,24 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
         return Some(Found {
             source: "virtio-gpu",
             info: FbInfo { phys: g.phys, width: g.width, height: g.height, stride: g.stride, format: PixelFormat::XRGB8888 },
+            over: WindowKind::Pixels,
             ram: Some(Ram { va: g.va, flip: flip_virtio_gpu, hz: g.hz }),
         });
     }
     #[cfg(feature = "ramfb")]
     if let Some(info) = azos_display::qemu_display_init() {
-        return Some(Found::from(("ramfb", info)));
+        return direct("ramfb", info, WindowKind::Pixels);
     }
     #[cfg(feature = "x86-efi")]
     if let Some(f) = azos_arch::firmware::platform::platform().efi.map(|e| e.gop).filter(|f| f.base != 0) {
-        return Some(Found::from(("efi-gop", FbInfo {
+        return direct("efi-gop", FbInfo {
             phys: f.base, width: f.width, height: f.height, stride: f.pitch,
             format: PixelFormat::new(32, f.red_shift, f.red_size, f.green_shift, f.green_size, f.blue_shift, f.blue_size),
-        })));
+        }, WindowKind::Registers);
     }
     #[cfg(feature = "x86-limine")]
     if let Some(f) = crate::entry::x86_64::ext::limine::framebuffer() {
-        return Some(Found::from((
+        return direct(
             "limine",
             FbInfo {
                 phys: f.phys,
@@ -81,7 +84,8 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
                     f.bpp as u8, f.red_shift, f.red_size, f.green_shift, f.green_size, f.blue_shift, f.blue_size,
                 ),
             },
-        )));
+            WindowKind::Registers,
+        );
     }
     #[cfg(not(target_arch = "x86_64"))]
     if dtb_ptr != 0 {
@@ -94,14 +98,14 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
                 kwarn!("[FB] simple-framebuffer format {:?} is not drawn", core::str::from_utf8(&n.format).unwrap_or("?"));
                 return None;
             };
-            return Some(Found::from(("dt", FbInfo { phys: n.base, width: n.width, height: n.height, stride: n.stride, format })));
+            return direct("dt", FbInfo { phys: n.base, width: n.width, height: n.height, stride: n.stride, format }, WindowKind::Registers);
         }
     }
     None
 }
 
 pub(crate) fn init(dtb_ptr: usize) {
-    let Some(Found { source, info, ram }) = discover(dtb_ptr) else {
+    let Some(Found { source, info, over, ram }) = discover(dtb_ptr) else {
         kprintln!("[FB] no framebuffer");
         return;
     };
@@ -114,7 +118,7 @@ pub(crate) fn init(dtb_ptr: usize) {
         Some(r) => (r.va, Reach(None, r.hz)),
         None => {
             // Write-combining: the pixels are only written, and merged writes are what a framebuffer wants. The leaf reports what the hart could encode.
-            match azos_mm::vmm::map_framebuffer(info.phys as usize, info.size(), MemType::WC) {
+            match azos_mm::vmm::map_framebuffer(over, info.phys as usize, info.size(), MemType::WC) {
                 Ok((va, mem)) => (va, Reach(Some(mem), 0)),
                 Err(e) => {
                     kerr!("[FB] {}: mapping {:#x}+{:#x} failed: {:?}", source, info.phys, info.size(), e);

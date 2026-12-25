@@ -236,7 +236,7 @@ ALLOWED = {
     ],
     "t.sh": [
         'DISK="$AZOS_OUT/build/disk.img"\nKERNEL="${AZOS_OUT}/target/x/kernel"\n',
-        '# cd build is a comment\nwork="$HOME/azos-tools/build/relibc"\n',
+        '# cd build is a comment\nwork="$HOME/azos-tools/build/tool"\n',
     ],
     "t.py": [
         'import os\nOUT = "/x"\np = os.path.join(OUT, "build", "disk.img")\n',

@@ -921,7 +921,7 @@ fn lockdep_hears_section_and_walk() {
     touch(pt, va);
     let copy = waits_heard(|| {
         let mut buf = [0u8; 8];
-        assert!(azos_mm::uaccess::copy_in(pt, buf.as_mut_ptr(), va, buf.len()));
+        assert!(azos_mm::uaccess::copy_in(pt, &mut buf, va).is_ok());
     });
     assert_eq!(copy, [("section", "hold"), ("section", "leave")]);
     let walk = waits_heard(|| assert!(azos_mm::vmm::translate_user(pt, va, false).is_some()));
@@ -1198,7 +1198,7 @@ fn copy_waits_outside_section() {
     let copier = std::thread::spawn(move || {
         azos_mm::uaccess::shim_set_cpu(1);
         let mut buf = [0u8; 8];
-        azos_mm::uaccess::copy_in(pt, buf.as_mut_ptr(), va, buf.len())
+        azos_mm::uaccess::copy_in(pt, &mut buf, va).is_ok()
     });
     let t = std::time::Instant::now();
     while !(maker.is_finished() && copier.is_finished()) && t.elapsed() < NO_WAIT {
@@ -1210,4 +1210,104 @@ fn copy_waits_outside_section() {
     maker.join().unwrap();
     assert!(both, "the copy and the CPU that parked the word waited for each other");
     assert!(copied, "the copy goes on once the leaf is back");
+}
+
+/// A break that takes a page or a block back in place against a fork of the same space, on three threads.
+#[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
+mod fork_race {
+    use super::*;
+    use core::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    /// Far over what a fork of one block takes.
+    const GRACE: Duration = Duration::from_millis(300);
+    const OLD: u8 = 0x11;
+    const LATE: u8 = 0x77;
+
+    static ROOT: AtomicUsize = AtomicUsize::new(0);
+    static VA: AtomicUsize = AtomicUsize::new(0);
+    static DECIDED: AtomicBool = AtomicBool::new(false);
+    static FORKED: AtomicBool = AtomicBool::new(false);
+
+    /// In the break. Once it has decided the fork gets its time. Once the entry is written a third thread stores, if the fork is over.
+    fn fork_then_store(written: bool) {
+        if !written {
+            DECIDED.store(true, Ordering::SeqCst);
+            let t = Instant::now();
+            while !FORKED.load(Ordering::SeqCst) && t.elapsed() < GRACE {
+                std::thread::yield_now();
+            }
+        } else if FORKED.load(Ordering::SeqCst) {
+            std::thread::spawn(late_store).join().expect("the third thread");
+        }
+    }
+
+    /// A store of a CPU that finds the entry writable takes no fault.
+    fn late_store() {
+        azos_mm::uaccess::shim_set_cpu(2);
+        let (pt, va) = (ROOT.load(Ordering::SeqCst), VA.load(Ordering::SeqCst));
+        if azos_mm::vmm::user_page_writable(pt, va) {
+            page_bytes(pa(pt, va))[0] = LATE;
+        }
+    }
+
+    /// `pt` holds the page at `va` alone, copy-on-write. CPU 1 breaks it while this thread forks. Neither side sees the other's stores.
+    fn fork_meets_break(pt: usize, va: usize) {
+        ROOT.store(pt, Ordering::SeqCst);
+        VA.store(va, Ordering::SeqCst);
+        DECIDED.store(false, Ordering::SeqCst);
+        FORKED.store(false, Ordering::SeqCst);
+        azos_mm::pager::shim_set_reuse_hook(Some(fork_then_store));
+        azos_sched::shim_serial_share(true);
+        let child = std::thread::scope(|sc| {
+            let breaker = sc.spawn(move || {
+                azos_mm::uaccess::shim_set_cpu(1);
+                azos_mm::cow::handle_cow_fault(pt, va).is_ok()
+            });
+            while !DECIDED.load(Ordering::SeqCst) && !breaker.is_finished() {
+                std::thread::yield_now();
+            }
+            let child = fork_child(pt);
+            FORKED.store(true, Ordering::SeqCst);
+            assert!(breaker.join().expect("the breaker"), "the break");
+            child
+        });
+        azos_sched::shim_serial_share(false);
+        azos_mm::pager::shim_set_reuse_hook(None);
+        assert!(DECIDED.load(Ordering::SeqCst), "the break did not take the frame back in place");
+        assert_eq!(page_bytes(pa(child, va))[0], OLD, "the child sees a store made after the fork");
+        assert!(!azos_mm::vmm::user_page_writable(pt, va), "the parent writes a frame the child has");
+        store(pt, va, 0x33);
+        assert_eq!(page_bytes(pa(child, va))[0], OLD);
+        azos_sched::shim_end_space(child);
+    }
+
+    /// **Canary** `cow-reuse-unlocked-canary`: the fork counts the page between the look and the write.
+    #[test]
+    fn page_reuse_excludes_fork() {
+        let _g = serial();
+        let pt = space();
+        region(RW);
+        touch(pt, BLOCK_A);
+        store(pt, BLOCK_A, OLD);
+        azos_sched::shim_end_space(fork_child(pt));
+        assert_eq!(level(pt, BLOCK_A), Some(0));
+        fork_meets_break(pt, BLOCK_A);
+    }
+
+    /// **Canary** `cow-reuse-unlocked-canary`, with `MM_THP_RESV`.
+    #[test]
+    fn block_reuse_excludes_fork() {
+        if !on() {
+            return;
+        }
+        let _g = serial();
+        let pt = space();
+        region(RW);
+        fill(pt, BLOCK_A, PAGES);
+        store(pt, BLOCK_A, OLD);
+        azos_sched::shim_end_space(fork_child(pt));
+        assert_eq!(level(pt, BLOCK_A), Some(1));
+        fork_meets_break(pt, BLOCK_A);
+    }
 }

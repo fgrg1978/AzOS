@@ -11,7 +11,7 @@ use azos_rings::Push;
 use crate::class::{Claim, Match, Owed, UsbClass, UsbDevice};
 use crate::hw::{Clock, DmaBuf, Memory, PAGE};
 use crate::usbcore::desc::{
-    Setup, DT_CONFIG, DT_STRING, REQ_SET_INTERFACE, RT_DIR_IN, RT_RECIP_INTERFACE, RT_TYPE_CLASS, RT_TYPE_STANDARD,
+    is_rndis, Setup, DT_CONFIG, DT_STRING, REQ_SET_INTERFACE, RT_DIR_IN, RT_RECIP_INTERFACE, RT_TYPE_CLASS, RT_TYPE_STANDARD,
 };
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
 
@@ -2119,6 +2119,9 @@ impl<M: Memory, C: Clock> UsbClass for CdcAcm<'_, M, C> {
     fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
         if self.gone || !matches!(self.state, State::Idle | State::Claimed) {
             return Out::new(BUSY, 0);
+        }
+        if is_rndis(triple) {
+            return Out::new(UNSUPPORTED, 0);
         }
         if self.state == State::Idle {
             let Some(mask) = self.mem.aim(Claim(claim).controller()) else { return Out::new(UNSUPPORTED, 0) };

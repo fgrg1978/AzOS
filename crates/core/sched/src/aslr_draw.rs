@@ -7,10 +7,10 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use azos_decision::{Rule, Verdict};
-use azos_image::elf_bounds::{self, ElfHeader, ImageParams};
+use azos_image::elf_bounds::{self, ElfHeader, ImageParams, SysImageFile};
 use azos_sync::spinlock::SpinLock;
 
-use crate::aslr::{area_places, area_slide, place, place_stack, Placement, StackPlace, BLOCK};
+use crate::aslr::{area_places, area_slide, place, place_image, place_stack, ImagePlace, Placement, StackPlace, BLOCK};
 use crate::process::{ASLR_MMAP_SPAN, ASLR_STACK_SPAN, USER_MMAP_CEILING, USER_STACK_TOP};
 
 /// Bytes of one displacement step: Kconfig `USER_ASLR`'s page (the kernel page size) or 2 MiB; 0 when off.
@@ -30,7 +30,7 @@ static UNSEEDED: AtomicU64 = AtomicU64::new(0);
 
 /// Why a record is not a displacement (`n[1]` of a denied record).
 const UNSEEDED_REASON: u64 = 1;
-/// Why a vDSO or a stack stayed at its fixed place with a seed: no free slot, or every place drawn was occupied.
+/// Why a vDSO, a stack or a system image stayed at its fixed place with a seed: no free slot, or every place drawn was occupied.
 const NO_SLOT_REASON: u64 = 2;
 
 fn word(label: &[u8], spawn: u64) -> Option<u64> {
@@ -74,6 +74,32 @@ pub(crate) fn delta_for(elf: &[u8], hdr: ElfHeader, params: &ImageParams) -> usi
             0
         }
     }
+}
+
+/// Runtime canary `sysimage-place-fixed`: the draw of a system image's place is the same word at every boot.
+pub static CANARY_SYSIMAGE_PLACE_FIXED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The draw of this boot for the window of system image `which`, for every client the same (`"azos-sysimage-1" || which`).
+pub(crate) fn draw_image_place(which: usize, file: &SysImageFile) -> ImagePlace {
+    let fixed = CANARY_SYSIMAGE_PLACE_FIXED.load(Ordering::Relaxed);
+    place_image(file, crate::process::seg_limits(), STEP_BYTES, || {
+        word(b"azos-sysimage-1", which as u64).map(|w| if fixed { u64::MAX } else { w })
+    })
+}
+
+/// Record where image `which` is, once it is there (`Rule::SysimagePlace`): Admit with the place, the number of places and the
+/// image. Deny with the reason when none was drawn: `at` is then its linked address, or `None` if it was refused for it.
+pub(crate) fn record_image_place(which: usize, drawn: ImagePlace, at: Option<usize>) {
+    let (verdict, n) = match drawn {
+        ImagePlace::Linked => return,
+        ImagePlace::Moved { count, .. } => (Verdict::Admit, count as u64),
+        ImagePlace::Unseeded => (Verdict::Deny, UNSEEDED_REASON),
+        ImagePlace::NoRoom => (Verdict::Deny, NO_SLOT_REASON),
+    };
+    if verdict == Verdict::Deny && at.is_some() {
+        azos_records::kwarn!("[ASLR] system image {} stays at its linked address (reason {})", which, n);
+    }
+    azos_decision::record(Rule::SysimagePlace, verdict, which as u32, [at.unwrap_or(0) as u64, n, which as u64]);
 }
 
 /// Where a native image's stack ends and its mmap area starts.

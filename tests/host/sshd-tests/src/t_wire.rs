@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! RFC 4251 section 5 data types.
 
+use crate::auth::base64_nopad;
 use crate::harness::base64_decode;
 use crate::wire::*;
 

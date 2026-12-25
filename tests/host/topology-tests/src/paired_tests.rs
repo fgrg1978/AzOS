@@ -236,7 +236,7 @@ fn tools_match_the_kernel() {
 fn cut_key_change_leaves_one() {
     use operator_record::Record as Key;
     let (old, new) = (Key::Whole([0x11; 16], 1), Key::Whole([0x22; 16], 2));
-    let alice = LoginSpec { name: MaybeStr::from_bytes(b"alice"), id: 1, keys: [[1; 32]; azos_topology::LOGIN_KEYS], keys_len: 1 };
+    let alice = LoginSpec { name: MaybeStr::from_bytes(b"alice"), id: 1, keys: [[1; 32]; azos_topology::LOGIN_KEYS], keys_len: 1, admin: false };
     let held = |d: &Disk| {
         let cur = read(d).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(topo_floor_decode(&cur.sector), Some(7), "the floor stays");
@@ -444,4 +444,33 @@ fn key_record_decodes_or_refuses() {
     s[31] = 0;
     s[24] ^= 1;
     assert_eq!(decode(&s), Record::Damaged);
+}
+
+/// **A replaced or removed SSH key is in neither copy, a held claim writes nothing, and the next first user finds no key of an
+/// earlier one.**
+///
+/// Mutants `ssh-key-one-copy`, `ssh-key-kept-for-next`.
+#[test]
+fn removed_ssh_key_leaves_nothing() {
+    use azos_topology::ssh_key::{into_sector, write, SshKey, NONE};
+    let of = |seed: u8| SshKey::of(6, &azos_crypto::ed25519::public_from_seed(&[seed; 32])).unwrap();
+    let rec = |k: SshKey| k.seal(1, &[9; 16], &[5; 32]);
+    let (device, claim) = (Disk::holding(b""), Claim::new());
+    assert_eq!(write(&device, &claim, &mut || Some(rec(of(1)))), Some(Flush::Durable));
+    assert_eq!(write(&device, &claim, &mut || Some(rec(of(2)))), Some(Flush::Durable));
+    assert!(device.has(of(2).key()) && !device.has(of(1).key()), "the replaced key");
+    let writing = claim.try_take().unwrap();
+    assert_eq!(write(&device, &claim, &mut || panic!("counted beside another writer")), None, "beside another writer");
+    drop(writing);
+    assert_eq!(write(&device, &claim, &mut || None), Some(Flush::Failed), "a change that was not counted");
+    assert!(device.has(of(2).key()));
+    assert_eq!(write(&device, &claim, &mut || Some(NONE)), Some(Flush::Durable));
+    assert!(!device.has(of(2).key()), "the removed key");
+
+    let (floor, device) = (Disk::new(), Disk::holding(b""));
+    alice_on(&floor);
+    assert_eq!(rewrite(&device, |s| into_sector(s, &rec(of(3)))), Flush::Durable);
+    assert!(matches!(first_user_made(&floor, &device).0, Made::Now(_)));
+    let now = read(&device).unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(azos_topology::ssh_key::of_sector(&now.sector), NONE, "bob has the key of an earlier user");
 }

@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Safe functions tools/lint/unsafe_address.py does not count, because they check the address they follow against
+# something real. REASON says against what. A range check on the number alone is not one.
+# path	name	reason

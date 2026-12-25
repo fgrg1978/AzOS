@@ -118,6 +118,8 @@ pub struct MockDev {
     pub speed_psiv: u32,
     pub dev_desc: Vec<u8>,
     pub config: Vec<u8>,
+    /// Configurations 1 and up.
+    pub more_configs: Vec<Vec<u8>>,
     pub bos: Option<Vec<u8>>,
     /// String descriptors by index (1-based).
     pub strings: Vec<Vec<u8>>,
@@ -154,6 +156,7 @@ impl MockDev {
             speed_psiv,
             dev_desc,
             config,
+            more_configs: Vec::new(),
             bos: None,
             strings: Vec::new(),
             hub: None,
@@ -215,7 +218,10 @@ impl MockDev {
         match (rt, req) {
             (0x80, 6) => match (value >> 8) as u8 {
                 1 => Ok(self.dev_desc.clone()),
-                2 => Ok(self.config.clone()),
+                2 => match (value & 0xff) as usize {
+                    0 => Ok(self.config.clone()),
+                    n => self.more_configs.get(n - 1).cloned().ok_or(()),
+                },
                 15 => self.bos.clone().ok_or(()),
                 3 => {
                     let i = (value & 0xff) as usize;

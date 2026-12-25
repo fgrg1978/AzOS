@@ -117,6 +117,7 @@ fn network_rows_are_listed() {
         ("PTPD.ELF", "dgram:319-320>224.0.1.129:319-320", "the event and general ports, sending to the group alone"),
         ("NTPD.ELF", "dgram", "the one port its requests leave from"),
         ("ABICHILD.ELF", "dgram", "the other end of the UDP checks"),
+        ("NTFILES.ELF", "connect>*:7340-7342+listen:7340-7341", "the stream checks dial the node itself, on their ports alone"),
     ];
     let t = azos_topology::default_minimal();
     for row in t.tasks() {

@@ -250,6 +250,22 @@ fn an_invoke_is_judged_by_the_class_of_its_op() {
     domain::leave(k);
 }
 
+/// A program that pledges to open files and make directories cannot remove or rename one.
+#[test]
+fn dir_maker_removes_none() {
+    let _d = domains();
+    reset();
+    let k = running();
+    let steady = BLOCK_WAKE | pledge_class(CLASS_FS_OPEN);
+    assert_eq!(domain::pledge_narrow(k, steady), Ok(steady | PLEDGE_ALWAYS));
+    for (o, ok) in [(NODE_OPENAT, true), (NODE_MKDIRAT, true), (NODE_UNLINKAT, false), (NODE_RENAMEAT, false), (NODE_TRUNCATEAT, false)] {
+        let mut f = rv_call(SYS_INVOKE, [0, o as u64]);
+        enter::<_, false>(&mut f);
+        assert_eq!(f.regs[10], if ok { 1000 } else { eacces() }, "op {o:#06x}");
+    }
+    domain::leave(k);
+}
+
 #[test]
 fn a_child_domain_inherits_the_mask() {
     let _d = domains();

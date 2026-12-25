@@ -217,20 +217,20 @@ the other. A module signed with the topology or the update key is refused
 (`Refusal::KeyRole`), even when the module keys hold its bytes, and the build
 refuses a module anchor with the bytes of either; a module key verifies no
 kernel, manifest or livepatch. Compromise of one key gives nothing of the
-other. `DOMAIN_MODULE_MAP_X` then works as for a Linux module:
+other. `DOMAIN_MODULE_MAP_X` then checks the text:
 the range inside the module window, the caller's own private memory, frozen
 read-only before it is made read-execute, never writable and executable at
 once. No syscall number, capability kind or verdict is new. `INADRV.ELF`'s
 image profile lists the module calls, the file read and the window mapping
 only with `AZ_MODULES`.
 
-The signature is a second root of trust beside the digest table: a key, not
-a kernel rebuild, admits a module. That is the point of the format, and it
+The signature is a second root of trust beside the image table
+(`IMAGE_SHA256`): a key, not a kernel rebuild, admits a module. That is the point of the format, and it
 is the kernel's decision, not the host's: a host alone cannot make anything
 executable.
 
-**The relocated text is bound.** As `LX_MODULE_POSTRELOC_DIGEST` binds a
-Linux module, a `.az` binds what becomes executable, always: the signed
+**The relocated text is bound.** A `.az` binds what becomes executable,
+always: the signed
 payload starts with a binding record (`azos_azmod::binding`, 144 bytes: the
 module's name, the page size, and for each of the two slots of the module
 window its text address, page-rounded text length, data address and the
@@ -241,7 +241,7 @@ hashes (never re-read) into the token; the file name's stem must be the
 record's name. MAP_X then refuses a range that is not one slot's text, and
 otherwise freezes it read-only, hashes it through the kernel's alias and
 compares with that slot's digest: a mismatch unmaps it and ends the host
-(`module_postreloc::outcome`), as for a Linux module. A module relocated
+(`module_postreloc::outcome`). A module relocated
 anywhere else, or written after its relocation, never runs.
 
 The text depends on its slot alone: an import resolves to a kit stub at the
@@ -256,7 +256,7 @@ configuration (`AZ_MODULE_WINDOW_BASE`, `AZ_MODULE_WINDOW_SIZE`,
 the kernel (`Refusal::Binding`), and so does one whose relocated text is not
 the bound one.
 
-Source: `crates/core/syscall/src/module_ops.rs` (`verify_az`),
+Source: `crates/core/syscall/src/module_ops.rs` (`sys_module_verify`),
 `crates/core/caps/src/seccomp.rs`.
 
 **Rollback.** The `RSIG`'s `fw_version` is the module's epoch, and each
@@ -389,7 +389,7 @@ QEMU `drivers: topology-signed .az refused`. Text binding:
 `azmod-tests` `text_is_the_bound_one`, `kit_calls_reach_the_kit` (the
 stubs decoded on every ISA), `unbound_text_is_refused` (canary
 `text-unbound-canary`); QEMU `drivers: .az text changed refused` (runtime
-canary `lx-postreloc-tamper` flips a bit after relocation). Rollback:
+canary `module-text-tamper` flips a bit after relocation). Rollback:
 `azmod-tests` `rolled_back_module_is_refused` (canary
 `floor-ignored-canary`), `floor_rises_after_the_entry` (canary
 `floor-before-entry-canary`), `strict_posture_stops_unkept` (canary

@@ -6,7 +6,7 @@
 mod steady;
 
 use super::tid_lookup::{body, strip};
-use steady::{two_in_a_tick, Overtime, Stalls, Timed, Turns, Wake};
+use steady::{two_in_a_tick, Overtime, Share, Shares, Stalls, Timed, Turns, Wake};
 
 const TICK: u64 = 10_000;
 const SLICES: u64 = 6_000;
@@ -153,6 +153,106 @@ fn time_before_due_not_counted() {
     }
 }
 
+const WEIGHTS: [u64; 2] = [7, 3];
+const TURN: u64 = 3_000;
+
+/// Two tasks that share a CPU by `weights`: the one behind for its weight runs next.
+struct Pair {
+    shares: Shares,
+    weights: [u64; 2],
+    charged: [u64; 2],
+    now: u64,
+}
+
+impl Pair {
+    fn new(weights: [u64; 2]) -> Self {
+        Self { shares: Shares::new(), weights, charged: [0; 2], now: 1 }
+    }
+
+    fn next(&self) -> usize {
+        usize::from(self.charged[1] * self.weights[0] < self.charged[0] * self.weights[1])
+    }
+
+    /// `who` runs one turn. Halfway the CPU leaves it for `stop`, which it is charged for, and for `away`, which it is not.
+    fn turn(&mut self, who: usize, stop: u64, away: u64) {
+        for k in 0..TURN / READ {
+            if k == TURN / READ / 2 {
+                self.now += stop + away;
+            }
+            self.shares.look(who, self.now, GAP);
+            self.now += READ;
+        }
+        self.charged[who] += TURN + stop;
+    }
+
+    /// `n` turns, those of the second task stopped for `stop`.
+    fn turns(&mut self, n: u32, stop: u64) {
+        for _ in 0..n {
+            let who = self.next();
+            self.turn(who, if who == 1 { stop } else { 0 }, 0);
+        }
+    }
+
+    fn says(&self) -> Share {
+        self.shares.says(self.charged, WEIGHTS, 8)
+    }
+}
+
+/// The second task works in 3 000 of each 23 000 ticks it is charged for, so the first does 94 % of the work and has its 70 % of the time.
+#[test]
+fn stopped_task_keeps_its_share() {
+    let mut p = Pair::new(WEIGHTS);
+    p.turns(400, 20_000);
+    assert_eq!(p.says(), Share::Right);
+}
+
+/// Mutant `steady-share-never-wrong`.
+#[test]
+fn equal_shares_are_wrong() {
+    for stop in [0, 20_000] {
+        let mut p = Pair::new([1, 1]);
+        p.turns(400, stop);
+        assert_eq!(p.says(), Share::Wrong, "stops of {stop}");
+    }
+}
+
+/// Mutant `steady-late-stop-is-wrong`.
+#[test]
+fn late_stop_says_nothing() {
+    let mut p = Pair::new(WEIGHTS);
+    p.turns(400, 0);
+    p.turn(1, 300_000, 0);
+    assert_eq!(p.says(), Share::Unknown);
+    p.turns(400, 0);
+    assert_eq!(p.says(), Share::Right, "the scheduler makes up for it");
+}
+
+/// Mutants `steady-uncharged-is-right`, `steady-share-before-window`.
+#[test]
+fn uncharged_run_is_told() {
+    let mut p = Pair::new(WEIGHTS);
+    for _ in 0..400 {
+        p.turn(0, 0, 0);
+    }
+    p.shares.open();
+    p.charged = [0; 2];
+    p.turns(400, 0);
+    assert_eq!(p.says(), Share::Right, "what ran before the window counts");
+    let half = p.charged.map(|c| c / 2);
+    assert_eq!(p.shares.says(half, WEIGHTS, 8), Share::Uncharged);
+}
+
+/// Mutant `steady-time-away-is-run`.
+#[test]
+fn time_away_is_not_run() {
+    let mut p = Pair::new(WEIGHTS);
+    for _ in 0..400 {
+        let who = p.next();
+        p.turn(who, 0, 2 * TURN);
+    }
+    assert_eq!(p.says(), Share::Right);
+}
+
 /// An interrupt between the start of the run and the booking is taken out of nothing: both sit in one masked step.
 #[test]
 fn self_declared_run_starts_masked() {
@@ -160,7 +260,7 @@ fn self_declared_run_starts_masked() {
     let start = body(&rt, "fn start_running(");
     let at = |needle: &str| start.find(needle).unwrap_or_else(|| panic!("{needle} is gone"));
     assert!(at("disable_all()") < at("now()"));
-    assert!(at("now()") < at("b.start(at)"));
-    assert!(at("b.start(at)") < at("fp_cur = idx"));
+    assert!(at("now()") < at("h.fp[k].start(at)"));
+    assert!(at("h.fp[k].start(at)") < at("fp_cur = idx"));
     assert!(at("fp_cur = idx") < at("restore(irqs)"));
 }

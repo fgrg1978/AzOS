@@ -2,12 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Regions for the ring-3 terminal, published once after the framebuffer is up and before any input line or task is seeded.
 
-use azos_ipc::memobj::{memobj_create_kernel, MemPerms, MemSpec};
+use azos_ipc::kregion::{self, Kept};
+use azos_ipc::memobj::{MemPerms, MemSpec};
 
-fn region(bytes: usize) -> Option<(u32, *mut u8, usize)> {
-    let pages = bytes.div_ceil(azos_arch::PAGE_SIZE);
-    let (obj, phys) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, false))?;
-    Some((obj, azos_mm::addr::phys_to_virt(phys) as *mut u8, pages * azos_arch::PAGE_SIZE))
+fn region(bytes: usize) -> Option<Kept> {
+    kregion::create(bytes, &MemSpec::contig(MemPerms::ReadWrite, false))
 }
 
 pub(crate) fn install() {
@@ -22,30 +21,26 @@ pub(crate) fn install() {
 }
 
 fn install_input_ring() {
-    let Some((obj, base, _)) = region(azos_drv_input::events::RING_BYTES) else {
+    let Some(ring) = region(azos_drv_input::events::RING_BYTES) else {
         azos_records::kwarn!("[INPUT] no memory for the event ring: keys with no byte and the mouse are not delivered");
         return;
     };
     // With the input server, a page only that server's row is granted (the terminal's event grant is read-write). Without memory the console keeps the keyboard and the input server has no word to arbitrate with.
     let focus = if azos_limits::INPUTD {
-        match region(azos_drv_input::events::FOCUS_BYTES) {
-            Some((fobj, fbase, _)) => Some((fobj, fbase as usize)),
-            None => {
-                azos_records::kwarn!("[INPUT] no memory for the focus word: the console keeps the keyboard");
-                None
-            }
+        let page = region(azos_drv_input::events::FOCUS_BYTES);
+        if page.is_none() {
+            azos_records::kwarn!("[INPUT] no memory for the focus word: the console keeps the keyboard");
         }
+        page.map(|p| (p.obj, p.map))
     } else {
         None
     };
-    // SAFETY: fresh, zeroed, page-aligned kernel-owned regions, never freed; the consumers' mappings of them are shared memory by design.
     // The input server sleeps on a word of the focus page; the producers wake it through the futex key that page's reference names.
-    let (fobj, fbase) = focus.unwrap_or((0, 0));
-    if unsafe { azos_drv_input::events::install(base as usize, fbase, fobj, azos_syscall::vdso_notify::notify_wake_kernel) } {
-        azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputEvents, obj);
+    if azos_drv_input::events::install(ring.map, focus, azos_syscall::vdso_notify::notify_wake_kernel) {
+        azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputEvents, ring.obj);
         azos_records::kprintln!("[INPUT] event ring {} slots, granted as MemObj input.events", azos_input_wire::event::RING_CAP);
-        if focus.is_some() {
-            azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputFocus, fobj);
+        if let Some((obj, _)) = focus {
+            azos_ipc::kregion::publish(azos_ipc::kregion::Region::InputFocus, obj);
             azos_records::kprintln!("[INPUT] focus word and stream ring, granted as MemObj input.focus");
         }
     }
@@ -59,18 +54,18 @@ fn install_screen() {
         rows_max: azos_limits::FB_CONSOLE_ROWS_MAX as u32,
         sb_cap: azos_limits::FB_CONSOLE_SCROLLBACK as u32,
     };
-    let Some((obj, base, len)) = region(l.bytes()) else {
+    let Some(Kept { obj, map, .. }) = region(l.bytes()) else {
         azos_records::kwarn!("[FB] no memory for the screen region: no selection or scrollback");
         return;
     };
     // SAFETY: a fresh, zeroed, kernel-owned region that is never freed; every other access to it goes through `azos_input_wire::screen`.
-    let Some(p) = (unsafe { Publisher::format(base, len, l) }) else { return };
+    let Some(p) = (unsafe { Publisher::format(map.base() as *mut u8, map.len(), l) }) else { return };
     azos_ipc::kregion::publish(azos_ipc::kregion::Region::ConsoleScreen, obj);
     // Without a framebuffer there is no grid to publish: the region stays formatted at 0x0, which the server reads as "no screen".
     let live = azos_fb::console::attach_screen(p);
     azos_records::kprintln!(
         "[FB] screen region {} KiB ({} lines of scrollback), granted as MemObj console.screen{}",
-        len / 1024,
+        map.len() / 1024,
         l.sb_cap,
         if live { "" } else { " (no console to publish)" }
     );

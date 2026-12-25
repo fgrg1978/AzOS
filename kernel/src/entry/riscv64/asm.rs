@@ -25,7 +25,6 @@ global_asm!(
     // (`riscv64_early_kaslr`, arch/riscv/src/mmu/kaslr_boot.rs).
     kaslr = const azos_arch::mmu::kaslr::ENABLED as u8,
     sstatus_entry_clear = const azos_arch::cpu::SSTATUS_ENTRY_CLEAR,
-    sstatus_entry_set = const azos_arch::cpu::SSTATUS_ENTRY_SET,
     sbi_legacy_putchar = const azos_arch::firmware::EXT_LEGACY_PUTCHAR,
     early_trap_canary = const cfg!(feature = "early-trap-canary") as u8,
     early_trap_secondary_canary = const cfg!(feature = "early-trap-secondary-canary") as u8,
@@ -63,8 +62,9 @@ global_asm!(
     tf_tag = const core::mem::offset_of!(TrapFrame, regs),
     syscall_abi_canary = const cfg!(feature = "syscall-abi-canary") as u32,
     udf_lean_canary = const cfg!(feature = "udf-lean-canary") as u32,
-    sum_entry_canary = const cfg!(feature = "rv-sum-entry-canary") as u32,
-    sstatus_sum = const azos_arch::cpu::SSTATUS_SUM,
+    sstatus_off_kernel = const TRAP_SUM_OFF,
+    sstatus_off_user = const TRAP_SUM_OFF | TRAP_FS_OFF,
+    sstatus_fs = const TRAP_FS_OFF,
     syscall_abi_canary_a1 = const azos_abi::syscall_nr::SYSCALL_ABI_CANARY_A1,
     // Chain E commit 9: the IPC fast path's resume stub reads the task's
     // `reap_on_resume` (Kconfig IPC_FASTPATH_RESUME).
@@ -78,6 +78,12 @@ global_asm!(
     kstack_wshift = const azos_mm::kstack::WINDOW_SHIFT,
     kstack_wtag = const azos_mm::kstack::WINDOW_TAG,
 );
+/// Canary `rv-sum-entry-canary`: the handler keeps `SUM`.
+#[cfg(target_arch = "riscv64")]
+const TRAP_SUM_OFF: usize = if cfg!(feature = "rv-sum-entry-canary") { 0 } else { azos_arch::cpu::SSTATUS_SUM };
+/// Canary `rv-fs-entry-canary`: a syscall from ring 3 keeps FS.
+#[cfg(target_arch = "riscv64")]
+const TRAP_FS_OFF: usize = if cfg!(feature = "rv-fs-entry-canary") { 0 } else { azos_arch::cpu::SSTATUS_FS_MASK };
 // `addi t0, t0, -KSTACK_WTAG` takes a 12-bit immediate.
 #[cfg(target_arch = "riscv64")]
 const _: () = assert!(azos_mm::kstack::WINDOW_TAG < 2048);

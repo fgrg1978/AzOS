@@ -145,11 +145,11 @@ impl Drop for PreemptGuard {
 
                 // `irqs_enabled()` first: it reads a CSR, so host tests can inject a tick there and the next line sees it.
                 let irqs = irqs_enabled();
+                // percpu-hint: at depth 0 the task can be on another hart by now, so this only says a debt is likely
                 let need = s.need_resched.load(Ordering::Relaxed);
 
-                if preempt_core::should_fire(need, irqs) {
-                    // Cleared before the callback. An inner drop would otherwise fire again for a debt already being paid.
-                    s.need_resched.store(false, Ordering::Relaxed);
+                // Cleared before the callback. An inner drop would otherwise fire again for a debt already being paid.
+                if preempt_core::should_fire(need, irqs) && take_debt() {
                     bump(&FIRED);
                     if let Some(f) = resched_callback() { f(); }
                 }
@@ -159,7 +159,25 @@ impl Drop for PreemptGuard {
     }
 }
 
-/// Host injection between the depth load and store. A host thread cannot interrupt itself. `cfg(test)` is off in the kernel.
+/// Whether the hart this runs on owes a switch, which is then the caller's to pay. The flag of the hart a tick took the task from
+/// belongs to the task that runs there now: clearing it would leave a woken task waiting for the following tick.
+#[inline(never)]
+fn take_debt() -> bool {
+    use azos_arch::Interrupts;
+    let irq = azos_arch::ARCH.disable_all();
+    let owed = this_slot().is_some_and(|s| {
+        #[cfg(test)]
+        window_hook::fire();
+        s.need_resched.load(Ordering::Relaxed) && {
+            s.need_resched.store(false, Ordering::Relaxed);
+            true
+        }
+    });
+    azos_arch::ARCH.restore(irq);
+    owed
+}
+
+/// Host injection between the depth load and store, and between the slot and its flag. A host thread cannot interrupt itself. `cfg(test)` is off in the kernel.
 #[cfg(test)]
 pub(crate) mod window_hook {
     use std::cell::Cell;

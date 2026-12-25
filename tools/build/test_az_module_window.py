@@ -7,10 +7,8 @@ that its defaults are the format constants every signed binding holds:
   1. with the Linux personality off and AZ_MODULES on, the configuration
      carries AZ_MODULE_WINDOW_* at 0x04000000 / 0x02000000;
   2. that configuration gives no Linux sizing (LX*, LINUX_*) a value, and
-     the options turned on bring them back;
-  3. `az_module.window_of` reads AZ_MODULE_WINDOW_*;
-  4. no native-host source (the .az host, azmod, relobj) reads an
-     LX_MODULE_WINDOW_* name.
+     the option turned on brings them back;
+  3. `az_module.window_of` reads AZ_MODULE_WINDOW_*.
 
     python3 tools/build/test_az_module_window.py      (exit 0 = all pass)
 """
@@ -69,29 +67,19 @@ def window(cfg_lines):
                 os.environ["KCONFIG_CONFIG"] = old
 
 
-got = olddefconfig(["CONFIG_FOREIGN_DRIVERS_LX=n", "CONFIG_AZ_MODULES=y"])
+got = olddefconfig(["CONFIG_PERSONALITY_LINUX=n", "CONFIG_AZ_MODULES=y"])
 check(got is not None, "olddefconfig with the Linux personality off and AZ_MODULES on")
 if got is not None:
-    check(got.get("CONFIG_AZ_MODULES") == "y" and got.get("CONFIG_FOREIGN_DRIVERS_LX") in (None, "n"), "no-lx AZ_MODULES kept")
+    check(got.get("CONFIG_AZ_MODULES") == "y" and got.get("CONFIG_PERSONALITY_LINUX") in (None, "n"), "AZ_MODULES kept without the personality")
     check((int(got["CONFIG_AZ_MODULE_WINDOW_BASE"], 0), int(got["CONFIG_AZ_MODULE_WINDOW_SIZE"], 0)) == (BASE, SIZE),
           "AZ_MODULE_WINDOW_* defaults are the format constants")
     sizings = [k for k in got if re.match(r"CONFIG_(LX|LINUX_)", k)]
     check(not sizings, f"no Linux sizing with the personality off: {sizings}")
 
-lx = olddefconfig(["CONFIG_USERLAND_BOTH=y", "CONFIG_FOREIGN_DRIVERS_LX=y", "CONFIG_LX_SERVER_SKELETON=y", "CONFIG_MODULE_TOKENS=2"])
-check(lx is not None and lx.get("CONFIG_LX_MODULE_TOKENS") == "2" and lx.get("CONFIG_LINUX_FDS") == "16",
-      "the Linux sizings are back with the options on, the token share at most the table")
+linux = olddefconfig(["CONFIG_USERLAND_BOTH=y", "CONFIG_PERSONALITY_LINUX=y"])
+check(linux is not None and linux.get("CONFIG_LINUX_FDS") == "16", "the Linux sizings are back with the personality on")
 
 check(window([]) == (BASE, SIZE, 4096), "no configuration: the format constants")
 check(window(["CONFIG_AZ_MODULE_WINDOW_BASE=0x6000000"])[0] == 0x6000000, "az_module reads AZ_MODULE_WINDOW_BASE")
-
-native = ["tools/build/az_module.py", "userspace/drivers/ina_drv/src/az.rs"]
-native += [str(p.relative_to(ROOT)) for d in ("crates/core/relobj/src", "crates/core/azmod/src")
-           for p in sorted((ROOT / d).glob("*.rs"))]
-for rel in native:
-    check("LX_MODULE_WINDOW" not in (ROOT / rel).read_text(), f"{rel} reads no LX_ window name")
-src = (ROOT / "crates/core/syscall/src/module_window.rs").read_text()
-live = [l for l in src.splitlines() if "azos_limits::LX_MODULE_WINDOW" in l]
-check(not live, "module_window.rs: AZ_WINDOW reads no azos_limits LX_ name")
 
 sys.exit(1 if fails else 0)

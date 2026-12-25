@@ -360,7 +360,7 @@ fn a_class_change_orders_steps() {
     let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
     let sw = &rt[rt.find("unsafe fn on_switch_slow(").expect("on_switch_slow is gone")..];
     let sw = &sw[..sw.find("\n}\n").unwrap()];
-    assert!(sw.contains("f.armed"), "a booked task is charged before its priority is set");
+    assert!(sw.contains(".armed[k].load("), "a booked task is charged before its priority is set");
     let sc = include_str!("../../../../crates/core/syscall/src/schedctl.rs");
     assert!(sc.contains("azos_sched::rt::declare_and_enter(idx, prio as u32, runtime_us, period_us)"), "SYS_SCHEDCTL RT does not go through it");
 }

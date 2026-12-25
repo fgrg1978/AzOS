@@ -2,210 +2,8 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # config/axes/Kconfig.personality — Linux compatibility
 #
-# The FOREIGN_DRIVERS axis: one FOREIGN_DRIVERS_<ENV> symbol per foreign driver
-# environment, each the row of FOREIGN_DRIVER_ENVS
-# (crates/core/personality/src/driver_env.rs) that its server and the kernel's
-# module loader read; the <ENV>_* symbols are that row's values. lx is the
-# first: unmodified Linux modules run in
-# ring-3 servers (lxsrv-<class>), built from a pinned Linux tree
-# (third_party/linux/) against a compatibility layer (crates/drivers/lx/).
-# What exists is the pinned submodule, the crates/drivers/lx/ base skeleton,
-# the module loader (DOMAIN_MODULE_VERIFY / DOMAIN_MODULE_MAP_X) and the empty
-# server (LX_SERVER_SKELETON). A driver class gets its option in the change
-# that lands it; no option is declared ahead of its code, and
-# crates/core/limits/build.rs refuses FOREIGN_DRIVERS_LX without
-# LX_SERVER_SKELETON.
-#
-# Every symbol is default n: the default image contains no Linux-derived
-# object. A small board (HWCLASS_EMBEDDED, HWCLASS_EMBEDDED) runs only the
-# native drivers its board topology names: nothing in this file can be on
-# there (`make check-presets` asserts it for every preset on every ISA).
-
-menu "Foreign driver environments"
-
-config FOREIGN_DRIVERS_LX
-    bool "Linux drivers: the lx environment (ring-3 servers)"
-    default n
-    depends on !HWCLASS_EMBEDDED
-    help
-      Implemented: the module loader and an
-      empty server. On its own it fails the build; it builds only with
-      LX_SERVER_SKELETON (below), which puts the lx row in
-      FOREIGN_DRIVER_ENVS (crates/core/personality/src/driver_env.rs): its
-      module window (AZ_MODULE_WINDOW_BASE and _SIZE), token count and list
-      length (the LX_* values below) are what the server places modules by
-      and the kernel's module loader admits; the tools read its host ABI list
-      from it.
-
-      Runs validated, unmodified Linux modules in ring-3 server processes,
-      one process per driver class, through a compatibility layer (crates/drivers/lx/)
-      over a pinned Linux tree (third_party/linux/). A server holds no
-      actuator capability, and no safety decision reads its output.
-
-      Licence: an image that contains a Linux module is distributed as
-      GPL-2.0-only as a whole (Linux is GPL-2.0-only; the project is
-      "Apache-2.0 OR GPL-2.0-only", and the combination takes the GPL
-      branch). Shipping it requires offering the corresponding source.
-
-      Needs an MMU and more memory than the Embedded profile has.
-
-if FOREIGN_DRIVERS_LX
-
-config LX_SERVER_SKELETON
-    # cargo-feature: lx-server
-    bool "Server skeleton only (development)"
-    default n
-    help
-      Builds the module loader's two syscalls (DOMAIN_MODULE_VERIFY,
-      DOMAIN_MODULE_MAP_X, with the module digest table built into the
-      kernel) and starts the empty Linux driver server LXSRV.ELF from its
-      topology row (no capability). The server runs the cooperative loop
-      of crates/drivers/lx/emul (stackful kernel threads and the workqueue
-      worker on four 16 KiB guard-paged stacks, timed by the vDSO clock)
-      through its blocking primitives, loads only the test module
-      LXTEST.KO, compiled from this project's own C, and idles. No Linux
-      object is built or linked: the image stays
-      "Apache-2.0 OR GPL-2.0-only". Kernel feature `lx-server`; the row's
-      frame budget covers the loop's stacks.
-
-config LX_MODULE_POSTRELOC_DIGEST
-    # cargo-feature: lx-postreloc
-    bool "MAP_X binds the relocated module text to a build-time digest"
-    depends on LX_SERVER_SKELETON
-    default y if FOREIGN_DRIVERS_LX
-    default n
-    help
-      DOMAIN_MODULE_MAP_X refuses to make a range executable unless it is the
-      text the build computed for that module at its exact address of the
-      module window. The range is first frozen read-only and not executable,
-      hashed, and made read-execute only on a match; a mismatch unmaps and
-      frees it, records the refusal and ends the calling server task (the
-      supervisor decides about a restart). No thread can run a
-      byte of the text before its digest has matched.
-      Without it the kernel binds only the module FILE (DOMAIN_MODULE_VERIFY),
-      so a compromised server could write any code into the range between
-      relocating and the flip.
-
-      Modules are placed at exact addresses (AZ_MODULE_WINDOW_BASE) and the
-      relocation is deterministic, so the build can compute the relocated text
-      (tools/build/module_hashes.py, with the lx loader and the server's
-      symbol addresses). The cost is one SHA-256 over the module text per
-      MAP_X (about 100 KiB for the ext4 set) and a server image that must be
-      built before the kernel, as the module table already is. Generic default
-      n (no Linux driver code exists in a default kernel); every selection that
-      enables FOREIGN_DRIVERS_LX turns it on, because the digest is what makes the
-      loader safe against a compromised server.
-
-config LX_MODULE_MAP_PER_ID
-    # cargo-feature: lx-map-per-id
-    bool "A Linux class server loads only what its admitted devices need"
-    depends on LX_SERVER_SKELETON
-    default y if FOREIGN_DRIVERS_LX
-    default n
-    help
-      The build already knows, for every Linux device id, the leaf module
-      that lists it (the hardware bus's Linux match table) and, from each
-      module's `depends=`, the modules it needs. With this on:
-
-        * the build writes a module map: per module its class and its
-          dependencies, in an order where dependencies come first, and a
-          fixed window slot for every module of the class. A build fails on
-          a dependency cycle, on a dependency that is no module of the
-          set, and on a module the digest table does not list;
-        * a class server is told the modules to load (the leaves of its
-          admitted devices, with their dependencies, in that order) and
-          places each at its slot, so a module's relocated text is the same
-          for any subset and the post-relocation digest holds for each;
-        * DOMAIN_MODULE_VERIFY refuses a module that no admitted device of
-          the caller's class justifies and that is no dependency of one,
-          and records the refusal like a digest mismatch.
-
-      A compromised class server can then make executable only code the
-      hardware present and the signed topology rows justify; Linux's
-      modprobe loads whatever it is asked for. Unload is the server's exit:
-      there is no rmmod.
-
-      Off: a server loads its class's whole module list in map order and
-      the kernel judges only the digest (and, with the post-relocation
-      digest, the placement) as before. Generic default n (no Linux driver
-      code exists in a default kernel); every selection that enables
-      FOREIGN_DRIVERS_LX turns it on because it narrows what a compromised server
-      can run, at the price of one fixed slot per module of the class in
-      the module window (the ext4 set takes under 2 MiB of the 32 MiB).
-
-config LX_SERVER_PER_DEVICE
-    # cargo-feature: lx-server-per-device
-    bool "One Linux server per device, not one per driver class"
-    depends on LX_MODULE_MAP_PER_ID
-    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
-    default n
-    help
-      By default one server process hosts every module of a driver class:
-      the modules of two devices of the class share an address space, so a
-      fault or a compromise in one driver reaches the other device's driver.
-      With this on a server serves ONE device: the kernel pins the first leaf
-      module a server verifies and refuses another, and hands the server the
-      module list of the class's one admitted device.
-
-      What is built today is one server per class (the topology has one row
-      per class), so one device per class is served: the bus binds the
-      first device of a Linux class and refuses every other device of that
-      class, as "detected, not admitted" with its decision record
-      (DeviceAdmission why 4), instead of showing it bound to a server that
-      never drives it. When the first device lets go, the next one binds.
-      The pins are LX_MODULE_TOKENS slots: that many servers at once.
-
-      Cost: the other devices of a class are not driven at all. Default y
-      only where the threat model is an attacker with the device in hand or
-      a workload kept apart from the host (SECURITY_SEPARATION_STATIC,
-      SECURITY_CONFIDENTIAL): there a driver bug must not cross from one
-      peripheral to another, and a device left undriven and recorded is the
-      safer failure. Generic default n.
-
-config LX_MODULE_TOKENS
-    int "Linux driver servers verifying modules at once"
-    range 1 MODULE_TOKENS
-    default MODULE_TOKENS
-    # What the constant is in a build that hides the option (tools/build/limits_split.py takes a literal).
-    default 4
-    help
-      The lx environment's share of the module token table (MODULE_TOKENS,
-      which it may not exceed): its row's token count, and the number of
-      server pins LX_SERVER_PER_DEVICE keeps, so that many Linux driver
-      servers at once (crates/core/syscall/src/module_ops.rs, built only with
-      LX_SERVER_SKELETON).
-
-      The static pin table grows with this limit when LX_SERVER_SKELETON is on.
-
-config LX_MODULES_PER_SERVER
-    int "Modules one Linux class server is handed at most"
-    range 1 15
-    default 8
-    help
-      The longest module list the kernel works out for one Linux class
-      server (the leaves its admitted devices justify, with what they
-      depend on, or the whole class with LX_MODULE_MAP_PER_ID off). One
-      limit for every layer that carries the list: the kernel's list and
-      its count of wanted leaves, the component manager's argument block
-      and the server's own list. The range ends at 15 because a spawn
-      takes 16 arguments and the first is the program's name.
-
-      The list is never cut: the build refuses a module map in which any
-      class's whole list (every leaf of the class with everything it
-      needs) is longer than this, and every list the kernel writes at run
-      time is a part of that whole. Should a list still not fit, the
-      kernel hands the server nothing, takes the class's devices back and
-      records each as not admitted (DeviceAdmission why 5), and the server
-      loads nothing; a leaf is never left out while its base loads.
-
-      The component manager's plan and live tree both reserve storage per
-      component up to this limit. The kernel's view keeps one string node
-      per listed module. Raise it when a class needs
-      more modules than this (a media leaf with its V4L2 libraries).
-
-endif # FOREIGN_DRIVERS_LX
-
-endmenu # Foreign driver environments
+# Every symbol is default n on HWCLASS_EMBEDDED: a small board runs only native
+# programs.
 
 # USERLAND is one choice of the image's user-visible programs; it acts only
 # through the defaults of the symbols below and of CONSOLE_PROGRAM
@@ -236,9 +34,7 @@ choice
           The native userland (sh, toolbox, the family tools, built against
           the SDK) and nothing Linux: PERSONALITY_LINUX and the ring-3 Linux
           runtime are off by default, so no Linux code is compiled. The
-          console program is the native shell. The way to bring ported programs in is the
-          relibc front; the coreutils tools a port would add (uutils) are
-          not in the tree.
+          console program is the native shell.
 
     config USERLAND_BOTH
         bool "Both: native userland plus the Linux personality"
@@ -257,9 +53,8 @@ config PERSONALITY_LINUX
     default n
     help
       On with USERLAND both, off with native (the USERLAND choice
-      above says which presets default to which; Linux DRIVERS are
-      FOREIGN_DRIVERS_LX and do not need this). The QEMU test defconfigs name
-      their USERLAND so the gate keeps testing it.
+      above says which presets default to which). The QEMU test defconfigs
+      name their USERLAND so the gate keeps testing it.
 
       Run a static Linux binary (riscv64 or aarch64, asm-generic syscall
       table) unmodified: the kernel translates each Linux call onto the

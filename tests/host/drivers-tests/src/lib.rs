@@ -147,8 +147,24 @@ macro_rules! kerr {
 }
 #[macro_export]
 macro_rules! kwarn {
-    () => { println!() };
-    ($($arg:tt)*) => { println!($($arg)*) };
+    ($($arg:tt)*) => { $crate::warned::say(format!($($arg)*)) };
+}
+
+/// The warnings the drivers of this thread printed.
+pub mod warned {
+    thread_local! {
+        static LINES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    pub fn say(line: String) {
+        println!("{line}");
+        // A thread that is ending has no list left and no test to read it.
+        let _ = LINES.try_with(|l| l.borrow_mut().push(line));
+    }
+    /// How many held `text`.
+    #[cfg(test)]
+    pub fn count(text: &str) -> usize {
+        LINES.with(|l| l.borrow().iter().filter(|l| l.contains(text)).count())
+    }
 }
 #[macro_export]
 macro_rules! kinfo {
@@ -365,6 +381,13 @@ mod own_erase;
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 #[path = "../../../../crates/drivers/block/src/install.rs"]
 mod install;
+
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/usb-msc/src/usb_msc.rs"]
+mod usb_msc;
+
+#[cfg(test)]
+mod usb_msc_tests;
 
 #[cfg(test)]
 mod block_queue_tests;
@@ -2196,6 +2219,12 @@ mod msi_pending_tests {
 mod console_defer;
 
 #[cfg(test)]
+#[path = "../../../../crates/drivers/console/src/rx_queue.rs"]
+mod rx_queue;
+#[cfg(test)]
+mod rx_queue_tests;
+
+#[cfg(test)]
 mod console_ownership {
     use super::console_defer::*;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2210,8 +2239,9 @@ mod console_ownership {
     struct HostLock<const N: usize>(Mutex<ConsoleDefer<N>>, Mutex<()>);
 
     impl<const N: usize> DeferLock<N> for HostLock<N> {
-        fn with<R>(&self, f: impl FnOnce(&mut ConsoleDefer<N>) -> R) -> R {
-            f(&mut self.0.lock().unwrap())
+        type Queue = ();
+        fn with<R>(&self, f: impl FnOnce(&mut ConsoleDefer<N>, &mut ()) -> R) -> R {
+            f(&mut self.0.lock().unwrap(), &mut ())
         }
     }
 
@@ -2816,14 +2846,20 @@ mod console_ownership {
             self.free -= n;
             n
         }
-        fn put_all(&mut self, b: &[u8]) {
-            self.out.extend_from_slice(b);
-        }
         fn fits(&self, b: &[u8]) -> bool {
             b.len() <= self.free
         }
         fn room(&self) -> usize {
             self.free
+        }
+    }
+
+    impl Outlet<()> for RingWire {
+        fn held(&mut self, _: &mut (), f: &mut dyn FnMut(&mut dyn super::console_defer::Wire)) {
+            f(self)
+        }
+        fn put_all(&mut self, b: &[u8]) {
+            self.out.extend_from_slice(b);
         }
     }
 
@@ -2901,6 +2937,51 @@ mod console_ownership {
         // Deferred bytes first, the report once the buffer is empty (the
         // protocol's order) — and the report in one piece.
         assert_eq!(text, "after\n[CONSOLE] dropped 13 kernel bytes (1 lines) while ring 3 held the console\n");
+    }
+
+    /// A lock with a queue under it, as the UART lock has its TX ring.
+    struct QueueLock(Mutex<(ConsoleDefer<4096>, Vec<u8>)>);
+
+    impl DeferLock<4096> for QueueLock {
+        type Queue = Vec<u8>;
+        fn with<R>(&self, f: impl FnOnce(&mut ConsoleDefer<4096>, &mut Vec<u8>) -> R) -> R {
+            let mut held = self.0.lock().unwrap();
+            let (st, queue) = &mut *held;
+            f(st, queue)
+        }
+    }
+
+    /// What went out with the lock released.
+    struct Unlocked(Vec<u8>);
+
+    impl Outlet<Vec<u8>> for Unlocked {
+        fn held(&mut self, q: &mut Vec<u8>, f: &mut dyn FnMut(&mut dyn super::console_defer::Wire)) {
+            f(&mut |b: &[u8]| q.extend_from_slice(b))
+        }
+        fn put_all(&mut self, b: &[u8]) {
+            self.0.extend_from_slice(b);
+        }
+    }
+
+    /// A line in one hold goes into the queue of that hold. An owner, with the lock released, never touches it.
+    #[test]
+    fn a_hold_lends_its_queue() {
+        let lock = QueueLock(Mutex::new((ConsoleDefer::new(), Vec::new())));
+        let mut out = Unlocked(Vec::new());
+        let print = |out: &mut Unlocked, line: &[u8]| {
+            kernel_print(&lock, true, || Some(()), no_wait(), out, &mut |sink: &mut dyn FnMut(&[u8])| sink(line))
+        };
+        print(&mut out, b"held\n");
+        assert_eq!((lock.0.lock().unwrap().1.as_slice(), out.0.as_slice()), (&b"held\n"[..], &b""[..]));
+        {
+            let mut held = lock.0.lock().unwrap();
+            let st = &mut held.0;
+            st.take();
+            st.kernel_write(b"left\n", &mut |_: &[u8]| {});
+            st.release();
+        }
+        print(&mut out, b"owner\n");
+        assert_eq!((lock.0.lock().unwrap().1.as_slice(), out.0.as_slice()), (&b"held\n"[..], &b"left\nowner\n"[..]));
     }
 
     // ── A real-time caller only appends ──────────────────────

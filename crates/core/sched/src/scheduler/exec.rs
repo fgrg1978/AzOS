@@ -185,6 +185,8 @@ pub(super) fn enter_if_handed(idx: usize, lead: u32) {
     if !crate::group::holds_image(lead) {
         return;
     }
+    // Its old code had ended (`group_exit`). The new one locks as any does.
+    classes::owns_pi_futexes_again(idx);
     let top = task_stack_top(TASKS[idx].stack_idx);
     // SAFETY: the current task's own stack. The exit path holds no lock and owns nothing: it was not going to return.
     unsafe { azos_arch::ARCH.restart_stack(top, enter_handed) }

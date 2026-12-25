@@ -7,7 +7,7 @@
 // Cargo-feature canary `rt-self-declare-unowned-canary` (a task that declares itself is not booked as the one running):
 // `a_self_declared_spinner_is_demoted_and_cannot_declare_again` is `not ok`.
 
-use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
@@ -16,7 +16,7 @@ use azos_arch::Interrupts;
 use azos_sched::sc::Class;
 use azos_syscall::schedctl::sys_schedctl;
 
-use super::steady::{Overtime, Stalls, Wake};
+use super::steady::{Overtime, Share, Shares, Stalls, Wake};
 
 const LEVEL: u64 = 5;
 /// Nanoseconds, the unit of `SYS_SCHEDCTL`, in a microsecond.
@@ -279,55 +279,84 @@ azos_ktest::ktest_late! {
     }
 }
 
-static SHARE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// Timer time the two tasks are charged for together in one try.
+const SHARE_WINDOW_US: u64 = 2_000_000;
+/// How long to wait for it.
+const SHARE_LIMIT_MS: u64 = 10_000;
+/// Points of the whole a share may be off by.
+const SHARE_POINTS: u64 = 8;
+/// A read farther than this from the last is not time the task is known to have run.
+const SHARE_READ_US: u64 = 200;
+static SHARES: Shares = Shares::new();
+static SHARE_SLOT: [AtomicUsize; 2] = [const { AtomicUsize::new(usize::MAX) }; 2];
+static SHARE_UP: AtomicU32 = AtomicU32::new(0);
+static SHARE_GONE: AtomicU32 = AtomicU32::new(0);
 
-fn counter(slot: usize) {
-    let mut x = 0x9E37_79B9u32;
+fn sharer(k: usize) {
+    SHARE_SLOT[k].store(azos_sched::idx_for_tid(azos_sched::current_task_tid()).unwrap_or(usize::MAX), Ordering::Relaxed);
+    SHARE_UP.fetch_add(1, Ordering::AcqRel);
+    let gap = us(SHARE_READ_US);
     while !STOP.load(Ordering::Acquire) {
-        for _ in 0..1_000 {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-        }
-        core::hint::black_box(x);
-        SHARE[slot].fetch_add(1, Ordering::Relaxed);
+        let irq = azos_arch::ARCH.disable_all();
+        SHARES.look(k, azos_time::now(), gap);
+        azos_arch::ARCH.restore(irq);
+        core::hint::spin_loop();
     }
+    SHARE_GONE.fetch_add(1, Ordering::AcqRel);
 }
 
-// Two fair tasks on one CPU, the favoured one four levels above the other, run for two seconds: the chunks each got stand as the
-// weights do, within 8 points of the share.
+fn share_once(prio: [u32; 2], weights: [u64; 2]) -> Result<Share, &'static str> {
+    let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
+    STOP.store(false, Ordering::Release);
+    SHARE_UP.store(0, Ordering::Release);
+    SHARE_GONE.store(0, Ordering::Release);
+    azos_sched::task_create_affinity("fair-hi", sharer, 0, prio[0], cpu);
+    azos_sched::task_create_affinity("fair-lo", sharer, 1, prio[1], cpu);
+    let up = crate::ktest::wait("a fair task never ran", || SHARE_UP.load(Ordering::Acquire) == 2);
+    let read = || SHARE_SLOT.each_ref().map(|i| azos_sched::scheduler::fairq::ktest_charged(i.load(Ordering::Relaxed)));
+    SHARES.open();
+    let from = read();
+    let charged = || {
+        let now = read();
+        [0, 1].map(|k: usize| now[k].saturating_sub(from[k]))
+    };
+    let full = up.is_ok() && crate::ktest::until_for(SHARE_LIMIT_MS, || charged().iter().sum::<u64>() >= us(SHARE_WINDOW_US));
+    let got = charged();
+    STOP.store(true, Ordering::Release);
+    up?;
+    crate::ktest::wait("the fair tasks never ended", || SHARE_GONE.load(Ordering::Acquire) == 2)?;
+    if !full {
+        return Err("the two fair tasks were not charged for the window");
+    }
+    let says = SHARES.says(got, weights, SHARE_POINTS);
+    let whole = got[0] + got[1];
+    azos_records::kprintln!("# fair share: favoured task got {}% of {} us, weights say {}%; longest stop {} us: {:?}",
+        got[0] * 100 / whole, whole / us(1).max(1), weights[0] * 100 / (weights[0] + weights[1]), SHARES.longest() / us(1).max(1), says);
+    Ok(says)
+}
+
+// Two fair tasks on one CPU, the favoured one four levels above the other: the time each is charged for stands as the weights do, within 8
+// points of the share. A host that stops the CPU takes work from the task it stops, not time.
 azos_ktest::ktest_late! {
     fn fair_share_follows_the_weights() {
-        use azos_sched::eevdf_core::weight_of_prio;
-        const HI: u32 = 12;
-        const LO: u32 = 16;
-        let cpu = (azos_percpu::nr_cpu_ids() - 1) as i8;
-        STOP.store(false, Ordering::Release);
-        SHARE[0].store(0, Ordering::Relaxed);
-        SHARE[1].store(0, Ordering::Relaxed);
-        azos_sched::task_create_affinity("fair-hi", counter, 0, HI, cpu);
-        azos_sched::task_create_affinity("fair-lo", counter, 1, LO, cpu);
-        azos_syscall::sleep::sleep_ms(2_000);
-        STOP.store(true, Ordering::Release);
-        let (a, b) = (SHARE[0].load(Ordering::Relaxed), SHARE[1].load(Ordering::Relaxed));
-        if a == 0 || b == 0 {
-            return Err("a fair task never ran");
+        const PRIO: [u32; 2] = [12, 16];
+        let weights = PRIO.map(|p| u64::from(azos_sched::eevdf_core::weight_of_prio(p, azos_sched::task::DEFAULT_PRIORITY)));
+        for _ in 0..TRIES {
+            match share_once(PRIO, weights)? {
+                Share::Right => return Ok(()),
+                Share::Wrong => return Err("the favoured fair task's share is not the weights' share"),
+                Share::Uncharged => return Err("a fair task ran for longer than it was charged"),
+                Share::Unknown => {}
+            }
         }
-        let (wa, wb) = (u64::from(weight_of_prio(HI, azos_sched::task::DEFAULT_PRIORITY)), u64::from(weight_of_prio(LO, azos_sched::task::DEFAULT_PRIORITY)));
-        let want = wa * 100 / (wa + wb);
-        let got = a * 100 / (a + b);
-        if got.abs_diff(want) > 8 {
-            azos_records::kprintln!("# fair share: favoured task got {}% of {} chunks, weights say {}%", got, a + b, want);
-            return Err("the favoured fair task's share is not the weights' share");
-        }
-        Ok(())
+        Err("the CPU was stopped for too long in every try")
     }
 }
 
 const SPIN_LIMIT_US: u64 = 100_000;
 /// The spinner and the hog read the counter every few microseconds: reads farther apart than this mean their CPU was stopped.
 const STOPPED_US: u64 = 1_000;
-/// Declarations to try, each by a new task.
+/// Tries, each by new tasks.
 const TRIES: u32 = 5;
 static SPIN: [AtomicI64; 6] = [const { AtomicI64::new(NOT_RUN) }; 6];
 

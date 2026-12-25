@@ -1,0 +1,35 @@
+# The commands taken from uutils coreutils 0.13.0. The programs are AzOS code: each hands its command
+# the texts it shows and runs it. The commands are the published crates, or their patched copies below.
+[package]
+name = "uutils"
+version = "0.13.0"
+authors = ["Fernando Rodriguez"]
+edition = "2021"
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[dependencies]
+uu_basename = "0.13.0"
+uu_cat = "0.13.0"
+uu_dirname = "0.13.0"
+uu_false = "0.13.0"
+uu_pwd = "0.13.0"
+uu_true = "0.13.0"
+uucore = "0.13.0"
+
+[patch.crates-io]
+fluent = { path = "../../patches/fluent" }
+uu_cat = { path = "../../patches/uu_cat" }
+uu_dirname = { path = "../../patches/uu_dirname" }
+uucore = { path = "../../patches/uucore" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

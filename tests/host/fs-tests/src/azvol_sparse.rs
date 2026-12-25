@@ -280,24 +280,79 @@ mod tests {
         assert_eq!(Volume::mount(dev).err(), Some(Error::Corrupt("dead blocks exceed volume")));
     }
 
-    #[test]
-    fn mkazvol_refuses_same_holes() {
+    /// What `mkazvol.py verify` says of `dev`; `name` is the caller's own, for its image file.
+    fn tool_verify(name: &str, dev: &MemDev) -> (bool, String) {
+        let path = std::env::temp_dir().join(format!("azvol-{name}-{}.img", std::process::id()));
+        std::fs::write(&path, &dev.0).unwrap();
+        let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/image/mkazvol.py");
+        let out = std::process::Command::new("python3").arg(tool).arg("verify").arg(&path).output();
+        std::fs::remove_file(&path).unwrap();
+        let out = out.expect("python3 must be on PATH");
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+
+    /// [`fresh`] without its snapshot, which the tool does not read.
+    fn without_snapshot() -> Volume<MemDev> {
         let mut v = Volume::mount(fresh()).unwrap();
-        // The tool reads no snapshots.
         let id = v.snapshots()[0].id;
         v.snapshot_delete(id).unwrap();
+        v
+    }
+
+    /// The places kept in an extent and in an inode are refused by both readers, by name in the engine.
+    ///
+    /// Mutants: `azvol-origin-ignored`, `azvol-secret-as-corrupt`, `azvol-inode-word-ignored`, `azvol-tool-origin-ignored`,
+    /// `azvol-tool-secret-ignored`, `azvol-tool-word-ignored`.
+    #[test]
+    fn reserved_places_are_refused() {
+        let mut v = without_snapshot();
+        // The snapshot's feature bit goes with the next change, not with the deletion.
+        v.write(FILE, 0, b"one").unwrap();
+        v.commit().unwrap();
+        let dev = v.into_device();
+        let (ok, said) = tool_verify("reserved", &dev);
+        assert!(ok, "the control: {said}");
+        let slot = |at: usize, word: u32| {
+            let mut bad = dev.clone();
+            let table = first_block(&bad.sb().itable);
+            bad.edit_data(table, |b| layout::wr32(b, FILE as usize * INODE_SIZE + at, word));
+            bad
+        };
+        let flags = 64 + 20;
+        let kind = u32::from(layout::KIND_RESERVED_SECRET) | 1 << 16;
+        let cases = [
+            (slot(flags, layout::EXT_RESERVED_OUTSIDE), "extent flags", "unsupported extent"),
+            (slot(flags, 1 << layout::EXT_RESERVED_ORIGIN_SHIFT), "extent flags", "unsupported extent"),
+            (slot(flags, 1 << 31), "extent flags", "unsupported extent"),
+            (slot(52, kind), "inode kind", "unsupported kind"),
+            (slot(60, 1), "inode flags", "unsupported flags"),
+        ];
+        for (n, (bad, engine, tool)) in cases.into_iter().enumerate() {
+            let (ok, said) = tool_verify("reserved", &bad);
+            assert!(!ok && said.contains(tool), "case {n}: {said}");
+            assert_eq!(Volume::mount(bad).and_then(|mut v| v.check(true)).err(), Some(Error::Unsupported(engine)), "case {n}");
+        }
+    }
+
+    /// The header of a sealed secret has a place for each field and none over another. Mutant: `azvol-secret-counter-moved`.
+    #[test]
+    fn secret_header_fields_are_apart() {
+        use layout::{SECRET_ALG, SECRET_COUNTER, SECRET_HDR, SECRET_LEN, SECRET_OWNER, SECRET_PROGRAM};
+        let fields = [(SECRET_OWNER, 8), (SECRET_PROGRAM, 32), (SECRET_COUNTER, 8), (SECRET_LEN, 4), (SECRET_ALG, 4)];
+        let end = fields.iter().fold(0, |at, &(start, len)| {
+            assert_eq!(start, at);
+            start + len
+        });
+        assert_eq!((end, SECRET_HDR), (56, 64), "the last eight bytes are zero");
+    }
+
+    #[test]
+    fn mkazvol_refuses_same_holes() {
+        let mut v = without_snapshot();
         v.truncate(FILE, MAX_FILE_BYTES).unwrap();
         v.commit().unwrap();
         let dev = v.into_device();
-        let path = std::env::temp_dir().join(format!("azvol-sparse-{}.img", std::process::id()));
-        let verify = |dev: &MemDev| {
-            std::fs::write(&path, &dev.0).unwrap();
-            let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/image/mkazvol.py");
-            let out = std::process::Command::new("python3").arg(tool).arg("verify").arg(&path).output();
-            std::fs::remove_file(&path).unwrap();
-            let out = out.expect("python3 must be on PATH");
-            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
-        };
+        let verify = |dev: &MemDev| tool_verify("sparse", dev);
         let (ok, said) = verify(&dev);
         assert!(ok, "a sparse regular file is legal: {said}");
         assert!(Volume::mount(dev.clone()).unwrap().check(true).unwrap().is_clean());

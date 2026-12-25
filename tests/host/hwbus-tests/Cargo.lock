@@ -25,7 +25,6 @@ version = "0.1.0"
 dependencies = [
  "azos-config",
  "azos_hwbus",
- "azos_lx_ids",
 ]
 
 [[package]]
@@ -41,12 +40,4 @@ version = "0.1.0"
 dependencies = [
  "azos-config",
  "azos_limits_core",
-]
-
-[[package]]
-name = "azos_lx_ids"
-version = "0.1.0"
-dependencies = [
- "azos-config",
- "azos_hwbus",
 ]

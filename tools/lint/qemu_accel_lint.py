@@ -18,12 +18,19 @@ how 111 of 112 rows ran. So:
     `-icount`, a `virtualization=on` or `mte=on` machine, a raspi machine, a CPU
     model other than `max`, or a counter frequency cannot be put on HVF.
 
-The x86_64 twin is tools/gate/qemu_x86.py (KVM where the host has it, TCG where the
-row needs it). The rows of other areas that still name `qemu-system-x86_64` are listed
-in X86_BARE with their count: a new bare line fails, and so does a count that fell
+The x86_64 twin is tools/gate/qemu_x86.py: KVM with ACCEL=kvm, TCG where the row needs
+it. A row that needs TCG says why in X86_TCG="<reason>" (its `par` line or its function), and
+the PATH tap refuses to start it under KVM; TCG_ROWS lists those rows, so a lost mark and a
+new one both fail. `--tcg` is for the scripts of TCG_SCRIPTS, which are no rows. The rows of
+other areas that still name `qemu-system-x86_64` run under QEMU's default, TCG; they are
+listed in X86_BARE with their count: a new bare line fails, and so does a count that fell
 (move the line to the helper, then lower the number).
 
+No script waits for a free QEMU by a number of its own: `qemu_wait` (tools/lib/qemu_count.sh)
+follows GATE_QEMU_MAX.
+
   qemu_accel_lint.py              check the tree (exit 1 on a finding)
+  qemu_accel_lint.py --tcg-rows   the x86_64 rows that never run under KVM, with their reason
   qemu_accel_lint.py --self-test  canaries: a planted bare line, an untagged
                                   feature row and a wrong table entry must each
                                   be found
@@ -41,17 +48,26 @@ import azos_tools  # noqa: E402
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 HELPER = "tools/gate/qemu_a64.py"
 HELPER_X86 = "tools/gate/qemu_x86.py"
-NAMES_QEMU = {HELPER, HELPER_X86, "tools/gate/qemu_accel.py", "tools/gate/qemu_tap.py", "tools/lint/qemu_accel_lint.py"}
-# The only gate scripts whose x86_64 starts may go to KVM: every other line through the helper carries
-# `--tcg`, because the rows assert CPU features (SVM, CPUID bits) the host's CPU may not have.
-X86_KVM_OK = {"tools/gate/kaslr_boot_row.sh"}
+NAMES_QEMU = {HELPER, HELPER_X86, "tools/gate/qemu_accel.py", "tools/gate/qemu_tap.py", "tools/lint/qemu_accel_lint.py",
+              "tools/gate/ci/preflight.sh"}  # preflight.sh asks whether the programs are there
+# Scripts that are no rows of the gate and fix TCG with `--tcg`.
+TCG_SCRIPTS = {"tools/gate/check_fast.sh", "tools/gate/netboot/row.sh", "tools/gate/sysimage_boot_row.sh"}
+# The owner of every X86_TCG mark: the label of a `par` line, else the function.
+TCG_ROWS = {
+    "ktest (x86)", "ktest bhb vmexit canary (x86)", "ktest rsb vmexit canary (x86)", "ktest gpr vmexit canary (x86)",
+    "ktest mca consumed canary (x86)", "ktest mca nested canary (x86)", "x86_corrected_error_row",
+    "x86_ktest_row_pks", "x86_64: an AP without the pool lock is offline", "x86_64: AVX probe canary", "x86_ir_row",
+    "ktest iommu unmap batch (x86)", "x86_iommu_row", "x86_iommu_nvme2_row", "x86_ahci_row", "x86_master_row",
+    "nic_iommu_row", "blk_pci_row", "x86_tsc_watchdog_row", "ktest tick rate canary (x86)",
+}
 X86_BARE = {
     "tools/gate/netboot/row.sh": 1,  # `qemu-system-x86_64 -L help`, a query
-    "tools/gate/rows/arch-aarch64.sh": 1,
+    "tools/gate/ci/area/gate-rows.sh": 1,  # `-device amd-iommu,help`, a query
+    "tools/gate/ci_check.sh": 1,  # the same, generated
     "tools/gate/rows/arch-hal.sh": 2,
     "tools/gate/rows/arch-x86_64.sh": 3,
-    "tools/gate/rows/fs.sh": 1,
     "tools/gate/rows/ipc.sh": 1,
+    "tools/gate/rows/ota-pkg.sh": 1,
 }
 
 # Functions of tools/gate/ci_check.sh whose arm QEMU lines need TCG for the CPU
@@ -74,11 +90,10 @@ TABLE = [
     ("--tcg -M virt,gic-version=3 -cpu max,pauth=on", "tcg"),
 ]
 
-# The same for tools/gate/qemu_x86.py on a host with KVM.
+# The same for tools/gate/qemu_x86.py under ACCEL=kvm on a host with KVM; under any other ACCEL all are TCG.
 TABLE_X86 = [
     ("-M microvm -cpu max -m 256M -smp 2", "kvm"),
     ("-M q35 -cpu max", "kvm"),
-    ("-M microvm -cpu host", "kvm"),
     ("-M microvm -cpu qemu64", "tcg"),
     ("-M q35 -cpu max,svm=on", "tcg"),
     ("-M microvm -cpu max -icount shift=0,sleep=off", "tcg"),
@@ -121,17 +136,41 @@ def x86_bare(files, allowed):
     return out
 
 
-def x86_untagged(files):
-    """Starts through the x86_64 helper outside X86_KVM_OK that lack `--tcg`."""
-    out = []
+def tcg_marks(files):
+    """{owner: reason} of the X86_TCG marks of the rows."""
+    out = {}
     for rel, text in files:
-        if rel in NAMES_QEMU or rel in X86_KVM_OK:
+        if not rel.startswith("tools/gate/") or rel == "tools/gate/ci_check.sh":
+            continue
+        fn = ""
+        for _, line in text:
+            m = re.match(r"^\s*([A-Za-z0-9_]+)\(\)\s*\{", line)
+            fn = m.group(1) if m else fn
+            mark = re.search(r'\bX86_TCG="([^"]+)"', line)
+            if mark:
+                label = re.search(r'\bpar (?:-\w+ )*"([^"]+)"', line[mark.end():])
+                out[label.group(1) if label else fn] = mark.group(1)
+    return out
+
+
+def tcg_findings(files, rows, scripts):
+    """Marks that differ from `rows`, and `--tcg` where a row should give its reason."""
+    marks = tcg_marks(files)
+    out = [f"{o}: no X86_TCG mark, and it needs TCG (TCG_ROWS)" for o in sorted(rows - set(marks))]
+    out += [f"{o}: marked X86_TCG and not in TCG_ROWS" for o in sorted(set(marks) - rows)]
+    for rel, text in files:
+        if rel in NAMES_QEMU or rel in scripts:
             continue
         for n, line in text:
-            if re.search(r'\$QEMU_X86"|(?<!\w)qemu_x86\.py', line) and "QEMU_X86=" not in line \
-                    and not re.search(r"--(tcg|probe|classify)\b", line):
-                out.append(f"{rel}:{n}: {line.strip()[:90]} lacks --tcg (X86_KVM_OK lists the scripts that may use KVM)")
+            if re.search(r'(?:\$QEMU_X86"|(?<!\w)qemu_x86\.py"?) .*--tcg\b', line):
+                out.append(f"{rel}:{n}: {line.strip()[:90]} says --tcg without a reason: X86_TCG=\"<reason>\"")
     return out
+
+
+def fixed_waits(files):
+    """Waits for a free QEMU that compare the count with a number."""
+    return [f"{rel}:{n}: {line.strip()[:90]} waits at a fixed number of QEMUs: qemu_wait" for rel, text in files
+            for n, line in text if re.search(r"qemu_(?:count|slots)\b.*-(?:ge|gt) \"?\d", line)]
 
 
 def functions(text):
@@ -163,8 +202,9 @@ def untagged(text):
     return out
 
 
-def table_errors(accel_hvf="1", helper=HELPER, table=None, var="AZOS_HVF_OK"):
-    env = dict(os.environ, ACCEL="auto")
+def table_errors(accel_hvf="1", helper=HELPER, table=None, var="AZOS_HVF_OK", accel="auto"):
+    env = dict(os.environ, ACCEL=accel)
+    env.pop("X86_TCG", None)
     env[var] = accel_hvf
     bad = []
     for args, want in (TABLE if table is None else table):
@@ -187,8 +227,10 @@ def check():
     files = load()
     by_path = dict(files)
     text = [l for rel in azos_tools.gate_sources() for l in by_path[rel]]
-    out = bare_names(files) + x86_bare(files, X86_BARE) + x86_untagged(files) + untagged(text) + table_errors()
-    out += table_errors("1", HELPER_X86, TABLE_X86, "AZOS_KVM_OK")
+    out = bare_names(files) + x86_bare(files, X86_BARE) + untagged(text) + table_errors()
+    out += tcg_findings(files, TCG_ROWS, TCG_SCRIPTS) + fixed_waits(files)
+    out += table_errors("1", HELPER_X86, TABLE_X86, "AZOS_KVM_OK", "kvm")
+    out += table_errors("1", HELPER_X86, [(args, "tcg") for args, _ in TABLE_X86], "AZOS_KVM_OK")
     if "$QEMU_A64" not in " ".join(l for _, l in text):
         out.append("ci_check.sh never names $QEMU_A64")
     return out
@@ -219,11 +261,18 @@ def self_test():
         bad.append("a bare qemu-system-x86_64 line was not found")
     if x86_bare([("planted.sh", [(1, '    "$QEMU_X86" -M microvm -kernel k &')])], {}):
         bad.append("an x86 line through the helper was flagged")
-    planted = [("planted.sh", [(1, '    "$QEMU_X86" -M microvm -cpu max -kernel k &')])]
-    if len(x86_untagged(planted)) != 1 or x86_untagged([("tools/gate/kaslr_boot_row.sh", planted[0][1])]):
-        bad.append("an untagged x86 start was not the one finding, or the KVM-ok script was flagged")
-    if x86_untagged([("planted.sh", [(1, '    "$QEMU_X86" --tcg -M microvm -kernel k &'), (2, 'python3 "$QEMU_X86" --probe')])]):
-        bad.append("a tagged x86 start was flagged")
+    marked = [("tools/gate/rows/planted.sh", [
+        (1, '    X86_TCG="needs it" par "row a" row_fn "row a"'), (2, "row_b() {"), (3, '    local -x X86_TCG="unverified: b"')])]
+    if tcg_marks(marked) != {"row a": "needs it", "row_b": "unverified: b"} or tcg_findings(marked, {"row a", "row_b"}, set()):
+        bad.append("the X86_TCG marks of a row line and of a function were not read")
+    if len(tcg_findings(marked, {"row a"}, set())) != 1 or len(tcg_findings([], {"row a"}, set())) != 1:
+        bad.append("a new or a lost X86_TCG mark was not the one finding")
+    fixed = [("planted.sh", [(1, '    "$QEMU_X86" --tcg -M microvm -kernel k &')])]
+    if len(tcg_findings(fixed, set(), set())) != 1 or tcg_findings(fixed, set(), {"planted.sh"}):
+        bad.append("--tcg without a reason was not the one finding, or a script of TCG_SCRIPTS was flagged")
+    waits = [("planted.sh", [(1, 'while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done'), (2, "qemu_wait")])]
+    if len(fixed_waits(waits)) != 1:
+        bad.append("a wait at a fixed number of QEMUs was not the one finding")
     nested = [("tools/gate/netboot/row.sh", [(1, "    run_qemu qemu-system-x86_64 stop -M q35")])]
     if not x86_bare(nested, {}):
         bad.append("a bare x86 start in a nested gate script was not found")
@@ -231,9 +280,9 @@ def self_test():
         bad.append("the nested gate scripts are not read")
     if not x86_bare([("planted.sh", [])], {"planted.sh": 1}):
         bad.append("an X86_BARE count that fell was not found")
-    if table_errors("1", HELPER_X86, [(TABLE_X86[0][0], "tcg")], "AZOS_KVM_OK") == []:
+    if table_errors("1", HELPER_X86, [(TABLE_X86[0][0], "tcg")], "AZOS_KVM_OK", "kvm") == []:
         bad.append("a wrong x86 table entry was not found")
-    if table_errors("0", HELPER_X86, TABLE_X86, "AZOS_KVM_OK") == []:
+    if table_errors("0", HELPER_X86, TABLE_X86, "AZOS_KVM_OK", "kvm") == []:
         bad.append("with no KVM on the host the x86 table still holds: the probe is not read")
     return bad
 
@@ -244,6 +293,10 @@ def main(argv):
         for b in bad:
             print(f"qemu_accel_lint self-test: {b}")
         return 1 if bad else 0
+    if "--tcg-rows" in argv:
+        for owner, why in sorted(tcg_marks(load()).items(), key=lambda row: (row[1].startswith("unverified:"), row)):
+            print(f"{owner}\t{why}")
+        return 0
     out = check()
     for o in out:
         print(f"qemu_accel_lint: {o}")

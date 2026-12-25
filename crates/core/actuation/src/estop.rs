@@ -3,7 +3,7 @@
 //! The emergency-stop latch, its release authority and safe mode.
 //! The extension provider replaces the cached remote action with the stop when the latch arms.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use azos_sync::SpinLock;
 use crate::liveness::Stall;
 use crate::logger::{OperatorPin, OPERATOR_KEY_FP_BYTES};
@@ -39,6 +39,44 @@ pub const ARMING_BITS: u32 = 63;
 /// Latch word for `arming`, which must be below 2^[`ARMING_BITS`].
 const fn armed_word(arming: u64) -> u64 {
     (arming << 1) | 1
+}
+
+/// Every signed warrant is judged by the nonce floor and the arming number.
+const WARRANTS_JUDGED: u8 = 0;
+/// None is taken: the arming number that sets this boot apart is not drawn yet.
+const WARRANTS_WAIT: u8 = 1;
+/// Only a release that names the drawn arming is.
+const WARRANTS_DRAWN: u8 = 2;
+static WARRANTS: AtomicU8 = AtomicU8::new(WARRANTS_JUDGED);
+
+/// The boot latched on a stop state its TPM does not vouch for, so the nonce floor may be behind warrants somebody recorded,
+/// and a boot's first arming is always the same number. Move the latch to an arming drawn at random, which no recorded release
+/// names and the operator reads in the status, and refuse the warrants that name none until that release. `draw` fills
+/// bytes from the seeded pool; while it cannot, [`draw_arming`] tries again and no warrant is taken.
+pub fn distrust_recorded_warrants(draw: fn(&mut [u8]) -> bool) {
+    WARRANTS.store(WARRANTS_WAIT, Ordering::Release);
+    draw_arming(draw);
+}
+
+/// Every flusher pass: nothing unless a boot still waits for its number.
+pub fn draw_arming(draw: fn(&mut [u8]) -> bool) {
+    let mut b = [0u8; 8];
+    if WARRANTS.load(Ordering::Acquire) != WARRANTS_WAIT || !draw(&mut b) {
+        return;
+    }
+    // Above every number a boot counts to, and room for as many again.
+    let arming = 1 << 61 | u64::from_le_bytes(b) >> 3;
+    ESTOP_STATE.store(armed_word(arming), Ordering::SeqCst);
+    let _ = WARRANTS.compare_exchange(WARRANTS_WAIT, WARRANTS_DRAWN, Ordering::AcqRel, Ordering::Acquire);
+}
+
+/// Whether a warrant that names an arming (`named`), or none, may be judged at all.
+fn warrants_open(named: bool) -> Result<(), ReleaseDenial> {
+    match WARRANTS.load(Ordering::Acquire) {
+        WARRANTS_JUDGED => Ok(()),
+        WARRANTS_DRAWN if named => Ok(()),
+        _ => Err(ReleaseDenial::Distrusted),
+    }
 }
 
 // REQ: SC-ESTOP-001
@@ -663,6 +701,7 @@ fn estop_deactivate_unchecked(seen: Option<u64>, past: Option<Held>) -> Release 
                               [arming_of(ESTOP_STATE.load(Ordering::Acquire)), RESTOP_REASON_RELEASE, 0]);
         return Release::Relatched(held);
     }
+    WARRANTS.store(WARRANTS_JUDGED, Ordering::Release);
     lift_stop_holds();
     let past_dead = past.filter(|h| HELD_ASSERTED[*h as usize].load(Ordering::Acquire));
     // The stamp lets a stop that lands right after the clear say so in its record.
@@ -1013,6 +1052,7 @@ pub fn test_reset_operator_authority() {
     *OPERATOR_KEY_PIN.lock() = None;
     *RELEASE_DEVICE_ID.lock() = None;
     RELEASE_NONCE_FLOOR.store(0, Ordering::Relaxed);
+    WARRANTS.store(WARRANTS_JUDGED, Ordering::Relaxed);
 }
 
 fn operator_pubkey() -> Option<[u8; 32]> {
@@ -1054,6 +1094,9 @@ pub enum ReleaseDenial {
     /// The proof was good, but no recorder is active, so a captured proof could replay after reset.
     /// Refused except in a development build.
     NoDurableRecorder,
+    /// This boot started from a stop state its TPM does not vouch for: only a release of the arming it drew is taken
+    /// ([`distrust_recorded_warrants`]).
+    Distrusted,
 }
 
 impl ReleaseDenial {
@@ -1065,6 +1108,7 @@ impl ReleaseDenial {
             ReleaseDenial::NoDeviceIdentity => 3,
             ReleaseDenial::NonceNotDurable => 4,
             ReleaseDenial::NoDurableRecorder => 5,
+            ReleaseDenial::Distrusted => 6,
         }
     }
 }
@@ -1130,6 +1174,7 @@ pub fn verify_operator_relax_for(
     }
     let key = operator_pubkey().ok_or(ReleaseDenial::NoAuthorityKey)?;
     let device = device_for(dev_build)?;
+    warrants_open(false)?;
     accept_signed(dev_build, &key, &relax_message(&device, kind, body, nonce), nonce, sig)
 }
 
@@ -1225,6 +1270,7 @@ pub fn verify_operator_release_for(
 ) -> Result<ReleaseAuthority, ReleaseDenial> {
     let key = operator_pubkey().ok_or(ReleaseDenial::NoAuthorityKey)?;
     let device = device_for(dev_build)?;
+    warrants_open(!matches!(target, ReleaseTarget::Hold { .. }))?;
     // Canary: the signature does not cover the arming, and the warrant
     // releases whichever arming is current when it is checked.
     #[cfg(feature = "estop-warrant-arming-canary")]

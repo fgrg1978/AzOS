@@ -60,6 +60,8 @@ struct Fake {
     block_shift: AtomicU8,
     fua: bool,
     name: Option<DiskName>,
+    /// The name and the size of the disk put in after this one, in the same device.
+    now: Mutex<Option<(Option<DiskName>, u64)>>,
     /// Completions are held until `thaw`.
     hold: AtomicBool,
     dead: AtomicBool,
@@ -160,6 +162,7 @@ impl Fake {
             begun: AtomicUsize::new(0),
             given_up: AtomicUsize::new(0),
             on_start: Mutex::new(None),
+            now: Mutex::new(None),
         }
     }
 
@@ -269,7 +272,7 @@ impl HwQueue for Fake {
 
     fn caps(&self) -> HwCaps {
         HwCaps {
-            sectors: self.sectors,
+            sectors: self.now.lock().unwrap().map_or(self.sectors, |(_, sectors)| sectors),
             block_shift: self.block_shift.load(Ordering::SeqCst),
             max_sectors: self.max_sectors,
             max_discard_sectors: self.max_discard,
@@ -278,7 +281,7 @@ impl HwQueue for Fake {
     }
 
     fn name(&self) -> Option<DiskName> {
-        self.name
+        self.now.lock().unwrap().map_or(self.name, |(name, _)| name)
     }
 
     fn cpu(&self) -> usize {
@@ -1963,9 +1966,9 @@ fn disk_with(guid: &[u8; 16]) -> &'static Fake {
 /// Part of the test below, which owns the hooks of `blkdev`. Two data disks: each partition is reached by its own GUID, one that dies takes only its own names with it, and its place
 /// is free once the last request to it was collected.
 /// Canaries: `data-disk-shared-queue-canary` (the live disk answers `NoDevice` with the dead one), `data-disk-any-life-canary` (a volume follows the place to the next disk). Mutation: `free` without `idle`
-/// (the place is given away under a queued request).
+/// (the place is given away under a queued request). Mutants `data-disk-next-in-place`, `data-disk-place-in-use`.
 fn data_disks_are_reached_by_guid_and_die_alone() {
-    use crate::blkdev::{read_raw, submit_raw, wait_raw, write_raw, Medium};
+    use crate::blkdev::{raw_max_sectors, read_raw, submit_raw, wait_raw, write_raw, Medium};
     use crate::data_disks::{self, AddError};
     use crate::queue::Bound;
     use crate::registry::{resolve, Disk, Miss, DATA_DISKS};
@@ -2029,21 +2032,36 @@ fn data_disks_are_reached_by_guid_and_die_alone() {
     let three = disk_with(&c);
     // A USB disk is one too.
     data_disks::add(Bound::Usb(three)).unwrap();
-    assert_eq!(at(&c, 0).unwrap().0, disk_a, "the premise: the same place");
+    let disk_c = at(&c, 0).unwrap().0;
+    let place = |d: Disk| if let Disk::Data(l) = d { l } else { panic!("the boot disk") };
+    assert_eq!(place(disk_c).n, place(disk_a).n, "the premise: the same place");
     assert_eq!(vol.write(50, &pattern(50, 1, 9)), Err(BlockError::NoDevice), "a volume wrote to another disk");
+    // Nor by a request that found its disk before the other one came.
+    assert_eq!(write_raw(disk_a, 50, 1, &pattern(50, 1, 9)), Err(BlockError::NoDevice), "a request went to the next disk in the place");
+    assert_eq!(read_raw(disk_a, 50, 1, &mut buf), Err(BlockError::NoDevice));
+    // SAFETY: nothing is queued.
+    assert!(unsafe { submit_raw(disk_a, 7, true, 50, 1, buf.as_mut_ptr(), 0) }.is_err());
+    assert!(raw_max_sectors(disk_a).is_none() && Medium::of(disk_a).is_none());
     assert_eq!(three.medium(50, 1), vec![0; SECTOR]);
     assert_eq!(vol.geometry().sectors, 0);
-    let next = Medium::of(disk_a).unwrap();
+    let next = Medium::of(disk_c).unwrap();
     let (was, is) = (vol.disk_start().unwrap(), next.disk_start().unwrap());
     assert_eq!((was.1, is.1), (0, 0));
     assert!(was.0 != is.0 && was.0 != BOOT_DISK && is.0 != BOOT_DISK, "two disks have one number");
     assert_eq!(Medium::of(Disk::Boot).unwrap().disk_start(), Medium::of(Disk::Boot).unwrap().medium_start().map(|s| (BOOT_DISK, s)));
     assert!(Medium::of(Disk::Boot).unwrap().medium_start().is_some(), "a swap file on the boot disk has no sectors");
-    assert!(Medium::of(disk_a).unwrap().read(50, &mut buf).is_ok(), "the new disk ended with the old one's volume");
+    assert!(Medium::of(disk_c).unwrap().read(50, &mut buf).is_ok(), "the new disk ended with the old one's volume");
     data_disks::device_gone(Bound::Usb(one));
     assert!(at(&c, 0).is_ok(), "another disk of its kind went");
+    // Whoever is at a disk when it goes keeps its place from the next one.
+    let late = data_disks::of(place(disk_c)).unwrap();
     data_disks::device_gone(Bound::Usb(three));
     assert!(at(&c, 0).is_err());
+    assert!(!data_disks::room(), "the place of a disk somebody is at was given away");
+    assert_eq!(late.q.write(late.hw, 7, 50, 1, 0, &pattern(50, 1, 9)).map_err(BlockError::from), Err(BlockError::NoDevice));
+    assert_eq!(three.medium(50, 1), vec![0; SECTOR], "written after it was gone");
+    drop(late);
+    assert!(data_disks::room());
     a_blank_disk_is_written_on_a_persons_word_alone();
 }
 
@@ -2051,13 +2069,14 @@ fn data_disks_are_reached_by_guid_and_die_alone() {
 /// that question, only that one, and closed again when its table names partitions or the task that asked ends. A used one is erased first.
 /// Canaries: `install-open-unasked-canary` (it is open before the answer), `install-any-disk-canary` (a disk with data is offered as blank),
 /// `install-open-outlives-holder-canary`, `install-twin-named-canary` (a GUID the disk beside it has is taken).
-/// Mutations: `answer` without looking at the disk (another disk in its place is opened), or at the number (an old yes opens the new one);
+/// Mutation: `answer` without looking at the number (an old yes opens the new one).
 /// Canary `install-erase-mounted-canary` (a volume comes to be on a disk under the zeros).
+/// Mutants `install-open-not-looked-at`, `install-open-any-stick`, `install-write-any-stick`, `install-next-disk-used`, `install-yes-never-ends`, `install-erase-any-stick`, `install-erase-any-size`, `install-erase-looks-once`.
 /// `take_to_erase` without `held` (a volume's disk is wiped under it); `answer` that erases itself (the disk's own server waits for it); `erase` without `withdraw` (the old partition still has a name).
 fn a_blank_disk_is_written_on_a_persons_word_alone() {
     use crate::blkdev::{write_raw, Medium};
     use crate::data_disks::{self, AddError};
-    use crate::install::{self, answer, answered, ask, erase_due, holder_gone, named, offered, Answer, Erase, Why};
+    use crate::install::{self, answer, answered, ask, erase_due, holder_gone, named, offered, open_due, Answer, Erase, Why};
     use crate::queue::Bound;
     use crate::registry::{find, resolve, sectors, Miss};
     use azos_devif::block::{badge_of_guid, INSTALL_TARGET};
@@ -2069,6 +2088,8 @@ fn a_blank_disk_is_written_on_a_persons_word_alone() {
     install::reset_for_tests();
     const N: u64 = 4096;
     const ME: u32 = 7;
+    /// When each question ends.
+    const END: u64 = 1000;
     let name = |serial: &[u8; 20]| DiskName { path: DiskPath::Pci { function: 0x20, port: None }, id: DiskId::serial(serial).unwrap() };
     let disk = |name: Option<DiskName>| -> &'static Fake { Box::leak(Box::new(Fake { name, ..Fake::new(N, 8, 3) })) };
     let table = |guid: &[u8; 16]| {
@@ -2097,32 +2118,74 @@ fn a_blank_disk_is_written_on_a_persons_word_alone() {
     let first = asked(false);
     assert_eq!((answered(), ask(digest, false, ME)), (Answer::Waiting, Err(Why::Busy)));
     assert_eq!(resolve(INSTALL_TARGET, 0, 1), Err(Miss::Closed), "written before the answer");
-    answer(first, false);
-    answer(first, true);
+    answer(first, false, END);
+    answer(first, true, END);
     assert_eq!((answered(), sectors(INSTALL_TARGET)), (Answer::Refused, Err(Miss::Closed)), "a late yes");
 
     // Another disk comes to the place of the one on the screen.
     let second = asked(false);
-    answer(first, true);
+    answer(first, true, END);
     assert_eq!(answered(), Answer::Waiting, "the yes to an earlier question");
     data_disks::device_gone(Bound::Host(new));
     let other = disk(Some(name(b"OTHER               ")));
     data_disks::add(Bound::Host(other)).unwrap();
-    answer(second, true);
-    assert_eq!((answered(), resolve(INSTALL_TARGET, 0, 1)), (Answer::Refused, Err(Miss::Closed)));
+    assert!(!answer(second, true, END), "there is nothing left to do for the one that asked");
+    assert_eq!((answered(), resolve(INSTALL_TARGET, 0, 1)), (Answer::NotDone, Err(Miss::Closed)));
+
+    // The yes opens nothing by itself: the one that asked looks at the disk again, and no other task.
+    let opened = || open_due(ME).map(|(_, open)| open);
+    assert_eq!(opened(), None);
+    let before = other.starts.load(Ordering::SeqCst);
+    assert!(answer(asked(false), true, END));
+    assert_eq!((open_due(ME + 1), answered(), sectors(INSTALL_TARGET)), (None, Answer::Waiting, Err(Miss::Closed)));
+    let heard = other.starts.load(Ordering::SeqCst);
+    assert_eq!((opened(), answered(), sectors(INSTALL_TARGET)), (Some(true), Answer::Open, Ok(N)));
+    assert!(before < heard && heard < other.starts.load(Ordering::SeqCst), "it was not read again after the answer");
+    // Another stick in the same device once it is open: no request reaches it.
+    *other.now.lock().unwrap() = Some((Some(name(b"SWAPPED             ")), N));
+    assert_eq!((answered(), resolve(INSTALL_TARGET, 0, 1), named()), (Answer::NotDone, Err(Miss::Gone), Err(Why::Closed)));
+    *other.now.lock().unwrap() = None;
+    assert!(holder_gone(ME));
+    // Between the question and the write: another by its name, another by its size, and this one with something on it.
+    for (name, sectors) in [(Some(name(b"SWAPPED             ")), N), (other.name(), N - 8)] {
+        answer(asked(false), true, END);
+        *other.now.lock().unwrap() = Some((name, sectors));
+        assert_eq!(opened(), Some(false), "a disk nobody was asked about is open");
+        *other.now.lock().unwrap() = None;
+        assert_eq!((answered(), resolve(INSTALL_TARGET, 0, 1)), (Answer::NotDone, Err(Miss::Closed)));
+        assert!(offered(0, false).is_some(), "the disk that was asked about is a used one");
+    }
+    answer(asked(false), true, END);
+    other.inner.lock().unwrap().cache[(N as usize - 1) * SECTOR] = 1;
+    assert_eq!((opened(), answered()), (Some(false), Answer::NotDone), "written over though it is not blank");
+    assert_eq!((offered(0, false), offered(0, true).is_some()), (None, true));
+    // Emptied, and found so when it is put in again.
+    other.inner.lock().unwrap().cache.fill(0);
+    data_disks::device_gone(Bound::Host(other));
+    data_disks::add(Bound::Host(other)).unwrap();
+    // Another disk has the place by the time the yes is acted on: it is not the one that is called used.
+    answer(asked(false), true, END);
+    data_disks::device_gone(Bound::Host(other));
+    let third = disk(Some(name(b"THIRD               ")));
+    data_disks::add(Bound::Host(third)).unwrap();
+    assert_eq!((opened(), offered(0, false).map(|b| b.name)), (Some(false), third.name));
+    data_disks::device_gone(Bound::Host(third));
+    data_disks::add(Bound::Host(other)).unwrap();
 
     // It ends with the task that asked, asked or open.
     asked(false);
     assert!(!holder_gone(ME + 1) && holder_gone(ME));
     assert_eq!(answered(), Answer::None);
-    answer(asked(false), true);
-    assert_eq!(answered(), Answer::Open);
+    answer(asked(false), true, END);
+    assert_eq!((holder_gone(ME), opened()), (true, None), "a yes nobody is left to act on");
+    answer(asked(false), true, END);
+    assert_eq!((opened(), answered()), (Some(true), Answer::Open));
     assert!(holder_gone(ME));
     assert_eq!(sectors(INSTALL_TARGET), Err(Miss::Closed), "open to whoever has the right next");
 
     // Written, with a GUID the disk beside it has, then with one of its own.
-    answer(asked(false), true);
-    assert_eq!((sectors(INSTALL_TARGET), named()), (Ok(N), Err(Why::Table)));
+    answer(asked(false), true, END);
+    assert_eq!((opened(), sectors(INSTALL_TARGET), named()), (Some(true), Ok(N), Err(Why::Table)));
     *other.flush_status.lock().unwrap() = HwStatus::Io;
     assert_eq!((named(), answered()), (Err(Why::Lost), Answer::Open), "an installer took a failed flush for a durable image");
     *other.flush_status.lock().unwrap() = HwStatus::Ok;
@@ -2143,23 +2206,50 @@ fn a_blank_disk_is_written_on_a_persons_word_alone() {
     assert_eq!(ask(used, false, ME), Err(Why::Used));
     // The answer is heard by the task that reads the keyboards, which may be the one that serves this disk: it writes nothing. The one that asked does.
     let before = other.starts.load(Ordering::SeqCst);
-    answer(asked(true), true);
+    answer(asked(true), true, END);
     assert_eq!((other.starts.load(Ordering::SeqCst), answered()), (before, Answer::Waiting), "the disk was written where the answer was heard");
-    assert_eq!((erase_due(ME + 1), holder_gone(ME)), (None, true), "a yes nobody is left to act on");
-    assert_eq!((erase_due(ME), answered()), (None, Answer::None));
-    answer(asked(true), true);
+    assert_eq!((erase_due(ME + 1, 0), holder_gone(ME)), (None, true), "a yes nobody is left to act on");
+    assert_eq!((erase_due(ME, END - 1), answered()), (None, Answer::None));
+    answer(asked(true), true, END);
     // No volume comes to be on it between the look at who uses it and the last zero.
     let mounted: &'static Mutex<Option<bool>> = Box::leak(Box::new(Mutex::new(None)));
     *other.on_start.lock().unwrap() = Some(Box::new(move || *mounted.lock().unwrap() = Some(Medium::of(at).is_some())));
-    let done = erase_due(ME).map(|(name, how)| (name.digest(), how));
+    let done = erase_due(ME, END - 1).map(|(name, how)| (name.digest(), how));
     assert_eq!((*mounted.lock().unwrap(), done), (Some(false), Some((used, Erase::Edges))), "a volume on a disk under the zeros");
     assert_eq!((answered(), sectors(INSTALL_TARGET)), (Answer::Erased(Erase::Edges), Err(Miss::Closed)), "one yes was enough to write");
     assert_eq!((find(&guid), other.medium(0, 3)), (None, vec![0; 3 * SECTOR]));
     assert_eq!((offered(0, true), offered(0, false).map(|b| b.name.digest())), (None, Some(used)));
 
-    // One the kernel has a volume on is not erased.
+    // The yes ends with its question, however late the one that asked comes for it.
     write_raw(at, lba, 3, &table(&guid)).unwrap();
     assert_eq!(ask(used, false, ME), Err(Why::Used), "blank when it was found, not when it was asked for");
+    let writes = || other.medium(0, 3);
+    let kept = writes();
+    let came_to = |now: u64| erase_due(ME, now).map(|(_, how)| how);
+    answer(asked(true), true, END);
+    assert_eq!(came_to(END), Some(Erase::Failed), "an old yes");
+    assert_eq!((answered(), writes() == kept), (Answer::NotDone, true));
+
+    // Another stick in the same device: the place and the object are the ones that were asked about. By its name, then by its size.
+    for (name, sectors) in [(Some(name(b"SWAPPED             ")), N), (other.name(), N - 8)] {
+        answer(asked(true), true, END);
+        *other.now.lock().unwrap() = Some((name, sectors));
+        assert_eq!(came_to(END - 1), Some(Erase::Failed));
+        *other.now.lock().unwrap() = None;
+        assert_eq!((answered(), writes() == kept), (Answer::NotDone, true), "zeros over a disk nobody was asked about");
+    }
+    // It leaves between two writes: the rest is not written.
+    answer(asked(true), true, END);
+    let swapped: &'static Fake = other;
+    *other.on_start.lock().unwrap() = Some(Box::new(move || *swapped.now.lock().unwrap() = Some((None, N))));
+    let before = other.starts.load(Ordering::SeqCst);
+    assert_eq!(came_to(END - 1), Some(Erase::Failed));
+    *other.now.lock().unwrap() = None;
+    // One run of 64 sectors, eight to a command.
+    assert_eq!(other.starts.load(Ordering::SeqCst), before + 8);
+
+    // One the kernel has a volume on is not erased.
+    write_raw(at, lba, 3, &table(&guid)).unwrap();
     let _volume = Medium::of(at).unwrap();
     assert_eq!(ask(used, true, ME), Err(Why::Busy));
     data_disks::device_gone(Bound::Host(other));
@@ -2168,7 +2258,7 @@ fn a_blank_disk_is_written_on_a_persons_word_alone() {
 
 /// Part of the test above, for its hooks. The disk's own erase counts only when what it held is gone; zeros go over the tables whatever it says.
 /// It goes on without whoever asked, and over a power cut, and the disk is no blank one until it has ended.
-/// Mutants `erase-own-believed`, `erase-own-begun-twice`, `erase-own-unfinished-ignored`, `erase-own-left-erasing`, `erase-own-no-zeros`.
+/// Mutants `erase-own-believed`, `erase-own-begun-twice`, `erase-own-unfinished-ignored`, `erase-own-left-erasing`, `erase-own-no-zeros`, `install-yes-ends-midway`.
 fn a_disk_that_erases_itself_is_not_believed() {
     use crate::data_disks;
     use crate::install::{answer, answered, ask, erase_due, holder_gone, offered, Answer, Erase, Why};
@@ -2189,8 +2279,13 @@ fn a_disk_that_erases_itself_is_not_believed() {
     };
     let says = |d: &Fake, step| *d.step.lock().unwrap() = Some(step);
     let cleared = |d: &Fake| d.inner.lock().unwrap().cache.fill(0xFF);
-    let yes = || answer(ask(offered(0, true).unwrap().name.digest(), true, ME).unwrap().question, true);
-    let turn = || erase_due(ME).map(|(_, how)| how);
+    // The time of the question is over from the second turn on: an erase that has begun goes on.
+    let now = Cell::new(0);
+    let yes = || {
+        now.set(0);
+        answer(ask(offered(0, true).unwrap().name.digest(), true, ME).unwrap().question, true, 1)
+    };
+    let turn = || erase_due(ME, now.replace(1)).map(|(_, how)| how);
     let far = |d: &Fake| d.medium(FAR, 1)[..8] == (FAR + 1).to_le_bytes();
     let zeros = |d: &Fake| d.medium(0, 8) == vec![0; 8 * SECTOR] && d.medium(N - 8, 8) == vec![0; 8 * SECTOR];
     let gone = |d: &'static Fake| data_disks::device_gone(Bound::Host(d));
@@ -2200,7 +2295,7 @@ fn a_disk_that_erases_itself_is_not_believed() {
     assert_eq!((turn(), answered(), d.begun.load(Ordering::SeqCst)), (None, Answer::Erasing(0), 1));
     assert_eq!(ask(name.digest(), true, ME), Err(Why::Busy));
     says(d, EraseStep::Running(0x4000));
-    assert_eq!((erase_due(ME + 1), answered()), (None, Answer::Erasing(0)), "another task's turn");
+    assert_eq!((erase_due(ME + 1, 0), answered()), (None, Answer::Erasing(0)), "another task's turn");
     assert_eq!((turn(), answered()), (None, Answer::Erasing(0x4000)));
     // It says nothing for a while.
     *d.step.lock().unwrap() = None;
@@ -2251,7 +2346,7 @@ fn a_disk_that_erases_itself_is_not_believed() {
     yes();
     assert_eq!((turn(), answered(), d.begun.load(Ordering::SeqCst)), (None, Answer::Erasing(9), 0));
     gone(d);
-    assert_eq!((turn(), answered()), (Some(Erase::Failed), Answer::Refused), "taken out in the middle");
+    assert_eq!((turn(), answered()), (Some(Erase::Failed), Answer::NotDone), "taken out in the middle");
 }
 
 /// Mutant `erase-own-waits-for-ever`.
@@ -2629,7 +2724,7 @@ fn a_waiter_whose_wake_is_dropped_books_its_expiry_and_the_lost_wake() {
 }
 
 mod device_wait {
-    use azos_drv_api::block::DeviceWait;
+    use azos_drv_api::block::{DeviceWait, IrqWatch};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     /// Canary: drop `ready()` in `DeviceWait::park` and the `block` closure runs.
@@ -2643,6 +2738,26 @@ mod device_wait {
         let slept = w.park(7, || event.load(Ordering::SeqCst), || panic!("blocked with its event already posted"));
         assert!(slept, "the caller looks again at once");
         assert_eq!(w.sleeper(), 0, "the sleeper leaves the slot when it returns");
+    }
+
+    /// Said once, after a row of finished commands nobody told of. A slow command is not one, and one interrupt ends the row.
+    /// Mutants `irq-watch-counts-slow`, `irq-watch-keeps-row`, `irq-watch-repeats`.
+    #[test]
+    fn silent_disk_is_said_once() {
+        let w = IrqWatch::new();
+        for _ in 0..4 * IrqWatch::ROW {
+            assert!(!w.silent(0, || false), "a command still in the disk");
+        }
+        for taken in 1..=3 {
+            assert!(!w.silent(taken, || panic!("asked although an interrupt came")));
+            for _ in 1..IrqWatch::ROW {
+                assert!(!w.silent(taken, || true));
+            }
+        }
+        assert!(w.silent(3, || true), "the row is full");
+        for _ in 0..4 * IrqWatch::ROW {
+            assert!(!w.silent(3, || true), "said twice");
+        }
     }
 
     #[test]

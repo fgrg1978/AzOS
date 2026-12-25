@@ -88,7 +88,7 @@ tests/host/syscall-tests/src/named_cap_tests.rs	3
 tests/host/syscall-tests/src/net_guards.rs	4
 tests/host/syscall-tests/src/nicq_tests.rs	6
 tests/host/syscall-tests/src/pagecache_hooks.rs	12
-tests/host/syscall-tests/src/personality_authority.rs	7
+tests/host/syscall-tests/src/personality_authority.rs	6
 tests/host/syscall-tests/src/phys_ranges.rs	8
 tests/host/syscall-tests/src/pledge.rs	8
 tests/host/syscall-tests/src/power_guards.rs	9

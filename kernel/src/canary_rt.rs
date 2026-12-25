@@ -15,14 +15,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 pub(crate) const NAMES: &[&str] = &[
     // `ClassSensors` reads a constant, not the zone's sensor (gate rows `thermal: ... class canary`).
     "thermal-class",
-    "lx-postreloc-tamper",
-    // The module text is made executable before its digest is taken, as a one-phase flip would (gate row `lx: post-relocation commit-first canary`).
-    "lx-postreloc-commit-first",
-    // The post-relocation compare is not made (gate row `lx: post-relocation canary (no digest)`).
-    "lx-postreloc-skip",
-    // DOMAIN_MODULE_VERIFY does not ask what the admitted devices justify (gate row `lx: unlisted module canary (rv)`).
-    "lx-unjustified",
-    "lx-skel-xz-absent",
+    // One bit of a native module's text is flipped before it is hashed, as a host writing after relocation would (gate row `drivers: .az text changed refused`).
+    "module-text-tamper",
+    // The module text is made executable before its digest is taken, as a one-phase flip would (gate row `drivers: .az text changed refused`).
+    "module-text-commit-first",
+    // The digest of the module text is not compared (gate row `drivers: .az text changed refused`).
+    "module-text-skip",
     // `tach_pulses`: every fan's tachometer reads as spinning, whatever its line did (gate rows `thermal: ... fan canary`).
     "fan-spin",
     "stack-guard-skip",
@@ -55,6 +53,8 @@ pub(crate) const NAMES: &[&str] = &[
     "ap-ptlock-fail-last",
     // Not breakage: the boot CPU passes for a Gracemont on old microcode (gate row `x86_64: PCID off for the INVLPG erratum`).
     "x86-pcid-erratum",
+    // Frame 0 reads as allocatable, so a `require`d L1TF stops the boot (gate row `x86_64: L1TF require refuses a free frame 0`, x86_64 only).
+    "l1tf-frame0-free",
     // `pmm_floor`: the boot alias keeps to its first gigabyte of RAM, so `vmm::init` writes a page-table page above it and the boot faults (gate row `ktest above 4 GiB canary (arm)`, aarch64 only).
     "a64-boot-alias-narrow",
     "pan-patch-skip",
@@ -129,7 +129,11 @@ pub(crate) const NAMES: &[&str] = &[
     "net-event-idx-flags",
     // The boot sends no DISCOVER (gate rows `net: first lease at boot canary (riscv64|aarch64|x86_64)`).
     "dhcp-boot-unasked",
+    // A NIC that comes with the machine running is asked no lease for (gate rows `net: lease over USB, card replaced canary (rv|arm)`).
+    "dhcp-replug-unasked",
     "ioring-fsync-inline",
+    // The file seam's `fsync` answers done and writes nothing (gate row `ntest: power cut canary (arm)`).
+    "fsync-answers-first",
     // `sync_all`: no volume is synced, by `Power::sync` or by the orderly power-off (gate rows `sh: power-off keeps a written file` and its canary).
     "power-off-sync-skip",
     "power-off-unmount-skip",
@@ -281,6 +285,7 @@ pub(crate) const NAMES: &[&str] = &[
     "pi-depth-1",
     "kmutex-io-held",
     "kmutex-steal-any",
+    "kmutex-late-wake",
     "kmutex-park-aba",
     "exit-keeps-graph",
     "owner-died-silent",
@@ -325,6 +330,8 @@ pub(crate) const NAMES: &[&str] = &[
     "ro-seal-skip",
     // A frame with a hardware error goes and no port that watches its object is told (ktest `ras_report_retires_and_tells`, in the ktest canary rows).
     "ras-holder-untold",
+    // `fp::start_image`: an image marked for landing pads runs unchecked (abitest `cfi:` on a CPU with CET, x86_64 only).
+    "x86-user-ibt-off",
     // `ext::mca::check`: a task goes on with the bad data it was about to use (ktest `mca_consumed_error_ends_its_task`, x86_64 only).
     "mca-consumed-ignored",
     // `ext::mca::started`: every check starts on the same stack, and nobody sees two on it (ktest `mca_nested_check_spares_the_first`, x86_64 only).
@@ -342,6 +349,10 @@ pub(crate) const NAMES: &[&str] = &[
     "mte-user-window-checked",
     // The device tree is read as naming the other GIC version (gate rows `aarch64: GIC named wrong canary`).
     "gic-named-wrong",
+    "cpu-gap-record-skip",
+    "x86-isolate-leak",
+    "x86-isolate-pcid",
+    "x86-nmi-spoils-rbx",
     "zicboz-skip",
     "svadu-token-trust",
     // Only the boot hart takes misaligned accesses of ring 3 from the firmware (gate row `ktest misaligned kill canary (rv)`).
@@ -366,6 +377,8 @@ pub(crate) const NAMES: &[&str] = &[
     "clock-scale-skip",
     // A refused SYSIMG.ELF leaves no decision record (gate row `sysimage: unrecorded refusal canary`).
     "sysimage-unrecorded",
+    // Each system image has the same place at every boot (gate rows `sysimage: fixed place canary`).
+    "sysimage-place-fixed",
     // `create_contain_task`: the degrade edge hook is not registered, the worker is never woken (gate rows `ktest contain canary (rv|arm)`).
     "contain-hook-unset",
     // `mm_refused_free_halts`: a refused frame free must halt the kernel (gate rows `ktest hardened bad free halts` and `ktest hardened bad free canary, posture off`).
@@ -382,6 +395,8 @@ pub(crate) const NAMES: &[&str] = &[
     "suspend-fp-dropped",
     // The store does not keep a native module's rollback floor, as a full or unwritable BOOTMETA (gate rows `aarch64: .az strict floor stops the module` and `aarch64: .az lenient floor runs on`).
     "az-floor-unkept",
+    // What a program writes to the console is taken and not shown, the terminal server's prompt and echo apart (gate rows `sh: ... answers lost canary`).
+    "console-answer-lost",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 
@@ -461,12 +476,11 @@ pub(crate) fn destroy_stale_root(space: azos_mm::aspace::SpaceRef) -> azos_percp
 pub(crate) fn arm_from_cmdline(read: impl FnOnce(&mut [u8]) -> Option<usize>) {
     if ON {
         arm(read);
-        #[cfg(all(any(feature = "lx-server", feature = "az-modules"), feature = "canary-runtime"))]
-        azos_syscall::module_ops::arm_postreloc_canaries(
-            canary!("lx-postreloc-tamper"),
-            canary!("lx-postreloc-skip"),
-            canary!("lx-postreloc-commit-first"),
-            canary!("lx-unjustified"),
+        #[cfg(all(feature = "az-modules", feature = "canary-runtime"))]
+        azos_syscall::module_ops::arm_text_canaries(
+            canary!("module-text-tamper"),
+            canary!("module-text-skip"),
+            canary!("module-text-commit-first"),
         );
     }
 }

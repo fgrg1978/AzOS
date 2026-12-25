@@ -202,3 +202,28 @@ pub fn ncm_device(in_max: u32, out_max: u32) -> DevRef {
 pub fn acm_device() -> DevRef {
     device(2, AcmFn::new().bytes(), "")
 }
+
+/// QEMU's `usb-net`: RNDIS (value 2) first, then CDC Ethernet (value 1).
+pub fn rndis_then_ecm_device() -> DevRef {
+    let d = ecm_device();
+    {
+        let mut d = d.borrow_mut();
+        let ecm = std::mem::replace(&mut d.config, rndis_config());
+        d.more_configs = vec![ecm];
+        *d.dev_desc.last_mut().unwrap() = 2;
+    }
+    d
+}
+
+pub fn rndis_config() -> Vec<u8> {
+    let mut b = iface(0, 0, 1, 2, 2);
+    // bInterfaceProtocol: vendor.
+    b[7] = 0xff;
+    b.extend(ep(0x83, 3, 16, 8));
+    b.extend(iface(1, 0, 2, 0x0a, 0));
+    b.extend(ep(0x81, 2, 512, 0));
+    b.extend(ep(0x02, 2, 512, 0));
+    let mut c = config(2, b);
+    c[5] = 2;
+    c
+}

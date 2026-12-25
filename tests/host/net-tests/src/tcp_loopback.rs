@@ -182,6 +182,52 @@ fn data_without_sender_is_suspect() {
     assert_eq!(label, LABEL_AGENT | LABEL_REMOTE);
 }
 
+/// 127.0.0.0/8 is this node, whatever its address, and also while it has none.
+/// **Canary** `loopback-net-canary`: the SYN goes to the router.
+#[test]
+fn localhost_reaches_a_listener() {
+    let _g = begin();
+    let l = tcp::TcpHandle::listen(PORT).expect("listen");
+    for (host, ours) in [([127, 0, 0, 1], OUR_IP), ([127, 3, 2, 1], OUR_IP), ([127, 0, 0, 1], [0; 4])] {
+        tcp::set_our_ip(ours);
+        crate::raw::reset();
+        let c = bounded("connect", || tcp::TcpHandle::connect(host, PORT, 0)).expect("connect");
+        assert!(c.state() == tcp::TcpState::Established, "{host:?} from {ours:?}: {}", st(c.state()));
+        let s = tcp::TcpHandle::accept(PORT).expect("accept");
+        assert!(matches!(s.peer(), Some((tcp::IpAddr::V4(a), _)) if a == host), "seen from another address than {host:?}");
+        assert_eq!(c.send_data(b"A"), 1);
+        assert_eq!(s.recv(&mut [0u8; 4]), 1);
+        assert!(crate::raw::all().is_empty(), "traffic to {host:?} left by the NIC");
+        c.abort();
+        s.abort();
+    }
+    tcp::set_our_ip(OUR_IP);
+    l.close();
+}
+
+/// A socket connected to localhost hears the answer: it comes from the address it dialled.
+#[test]
+fn localhost_datagram_is_answered() {
+    use crate::socket::{self, SockAddr};
+    use azos_abi::net::SocketKind;
+    let _g = begin();
+    let to = SockAddr::v4([127, 0, 0, 1], 7317);
+    let server = socket::socket_create(SocketKind::UDP4);
+    assert_eq!(socket::socket_bind(server, &to), 0);
+    let client = socket::socket_create(SocketKind::UDP4);
+    assert_eq!(socket::socket_bind(client, &SockAddr::v4([0; 4], 7318)), 0);
+    assert_eq!(socket::socket_connect(client, &to, 0), 0);
+    crate::raw::reset();
+    let mut buf = [0u8; 4];
+    assert_eq!(socket::socket_send(client, b"q"), 1);
+    assert_eq!(socket::socket_recv(server, &mut buf), 1, "the datagram stays in the node");
+    assert_eq!(socket::socket_sendto(server, b"ok", &SockAddr::v4([127, 0, 0, 1], 7318)), 2);
+    assert_eq!(socket::socket_recv(client, &mut buf), 2, "the answer is not from the address dialled");
+    assert!(crate::raw::all().is_empty(), "local traffic left by the NIC");
+    socket::socket_close(client);
+    socket::socket_close(server);
+}
+
 mod two_harts {
     use super::*;
     use crate::ip::loopback_test::{close_delivery, drain, held, hold, on_hart, open_delivery, DRAIN_MAX, HARTS};

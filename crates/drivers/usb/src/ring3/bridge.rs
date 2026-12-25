@@ -468,8 +468,7 @@ impl<'q> Bridge<'q> {
                 while s.end.cq.pop().is_some() {}
             }
         }
-        // SAFETY: the region is the kernel's and the old driver is stopped.
-        unsafe { View::create(view.base, view.layout) };
+        view.clear();
         for h in self.held.iter_mut() {
             match h {
                 Some((_, Held::Retire(_), _)) => *h = None,

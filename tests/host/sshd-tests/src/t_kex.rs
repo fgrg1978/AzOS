@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::harness::*;
-use crate::kex::*;
+use crate::auth::{base64_nopad, fingerprint, key_of_blob};
+use crate::server::{Config, Server};
 use crate::wire::*;
 use sha2::{Digest, Sha256};
 
@@ -69,103 +70,6 @@ fn sha256_agrees_with_the_reference_on_every_length_around_the_blocks() {
     }
 }
 
-fn sample_exchange() -> ([u8; 32], Vec<u8>, Vec<u8>, Vec<u8>, [u8; 32], [u8; 32]) {
-    let k = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
-    let i_c = good_kexinit(true);
-    let i_s = server_kexinit(&[9u8; 16]);
-    let blob = host_key_blob(&pubkey(&host_seed()));
-    let q_c = hex32("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a");
-    let q_s = hex32("de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f");
-    (k, i_c, i_s, blob, q_c, q_s)
-}
-
-#[test]
-fn exchange_hash_is_the_rfc8731_hash() {
-    let (k, i_c, i_s, blob, q_c, q_s) = sample_exchange();
-    let want = exchange_hash_ref(&k, &i_c, &i_s, &blob, &q_c, &q_s);
-    let got = crate::kex::exchange_hash(&exchange_input(
-        &Exchange {
-            client_version: CLIENT_VERSION,
-            server_version: VERSION,
-            client_kexinit: &i_c,
-            server_kexinit: &i_s,
-            host_key: &blob,
-            client_public: &q_c,
-            server_public: &q_s,
-        },
-        &k,
-    ));
-    assert_eq!(got, want);
-}
-
-fn exchange_hash_ref(k: &[u8; 32], i_c: &[u8], i_s: &[u8], blob: &[u8], q_c: &[u8; 32], q_s: &[u8; 32]) -> [u8; 32] {
-    crate::harness::exchange_hash(&HashInputs { v_c: CLIENT_VERSION, v_s: VERSION, i_c, i_s, k_s: blob, q_c, q_s, k })
-}
-
-#[test]
-fn the_shared_secret_is_an_mpint_of_the_bytes_as_they_are() {
-    // The RFC 7748 secret starts 0x4a, top bit clear, so no sign byte. One starting 0x80 gets one, one starting 00 00 loses them, and the hash must follow.
-    let (_, i_c, i_s, blob, q_c, q_s) = sample_exchange();
-    for first in [[0x80u8, 1], [0x7f, 1], [0, 1], [0, 0x80]] {
-        let mut k = [0x11u8; 32];
-        k[0] = first[0];
-        k[1] = first[1];
-        let got = crate::kex::exchange_hash(&exchange_input(
-            &Exchange {
-                client_version: CLIENT_VERSION,
-                server_version: VERSION,
-                client_kexinit: &i_c,
-                server_kexinit: &i_s,
-                host_key: &blob,
-                client_public: &q_c,
-                server_public: &q_s,
-            },
-            &k,
-        ));
-        assert_eq!(got, exchange_hash_ref(&k, &i_c, &i_s, &blob, &q_c, &q_s), "secret starting {first:02x?}");
-    }
-}
-
-#[test]
-fn keys_are_derived_as_rfc4253_section_7_2() {
-    let k = hex32("4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742");
-    let h = Sha256::digest(b"exchange hash").into();
-    let sid: [u8; 32] = Sha256::digest(b"session id").into();
-    // The first exchange: the session id is H itself.
-    let (c2s, s2c) = derive_keys(&k, &h, &h);
-    // Seal with each key and with ring keyed by this derivation: the bytes match only if all 64 key bytes do.
-    for (key, letter) in [(&c2s, b'C'), (&s2c, b'D')] {
-        let m: [u8; 64] = derive(&k, &h, letter, &h, 64).try_into().unwrap();
-        let mut ours = Vec::new();
-        crate::packet::seal(key, 5, b"payload", &mut ours).unwrap();
-        let sk = ring::aead::chacha20_poly1305_openssh::SealingKey::new(&m);
-        let mut buf = Vec::new();
-        let pad = 8 - (1 + 7) % 8;
-        let pad = if pad < 4 { pad + 8 } else { pad };
-        buf.extend_from_slice(&((1 + 7 + pad) as u32).to_be_bytes());
-        buf.push(pad as u8);
-        buf.extend_from_slice(b"payload");
-        buf.resize(buf.len() + pad, 0);
-        let mut tag = [0u8; 16];
-        sk.seal_in_place(5, &mut buf, &mut tag);
-        buf.extend_from_slice(&tag);
-        assert_eq!(ours, buf, "letter {}", letter as char);
-    }
-    // A later exchange keeps the first session id, so the keys differ.
-    let (c2, s2) = derive_keys(&k, &h, &sid);
-    let mut a = Vec::new();
-    let mut b = Vec::new();
-    crate::packet::seal(&c2s, 0, b"x", &mut a).unwrap();
-    crate::packet::seal(&c2, 0, b"x", &mut b).unwrap();
-    assert_ne!(a, b);
-    let _ = s2;
-    // The second 32 bytes extend the first (HASH(K || H || K1)).
-    let k64 = derive(&k, &h, b'C', &h, 64);
-    let k32 = derive(&k, &h, b'C', &h, 32);
-    assert_eq!(k64[..32], k32[..]);
-    assert_ne!(k64[..32], k64[32..]);
-}
-
 #[test]
 fn the_fingerprint_is_openssh_s() {
     let pk = pubkey(&host_seed());
@@ -180,25 +84,42 @@ fn the_fingerprint_is_openssh_s() {
     assert_eq!(fingerprint(&pk), want);
     // 32 bytes of hash are 43 base64 characters without padding.
     assert_eq!(want.len(), 7 + 43);
-    assert_eq!(host_key_blob(&pk), blob);
-    let sig = [3u8; 64];
-    let sb = signature_blob(&sig);
-    assert_eq!(&sb[..4], 11u32.to_be_bytes());
-    assert_eq!(sb.len(), 4 + 11 + 4 + 64);
+    assert_eq!(key_of_blob(&blob), Some(pk));
 }
 
+const CIPHER: &str = "chacha20-poly1305@openssh.com";
+
+fn offer(kex: &[&str], host: &[&str], enc: &[&str], comp: &[&str]) -> Vec<u8> {
+    client_kexinit(2, false, kex, host, enc, comp)
+}
+
+fn answered<'c>(cfg: &'c Config, env: &mut TestEnv, mut cl: Client) -> (Server<'c>, Client) {
+    let mut srv = Server::new(cfg, env);
+    exchange(&mut cl, &mut srv, env);
+    (srv, cl)
+}
+
+/// The kernel's cookie, one algorithm of each kind, and strict key exchange.
 #[test]
-fn the_server_kexinit_is_well_formed_and_offers_one_of_each() {
-    let p = server_kexinit(&[1u8; 16]);
+fn server_offers_one_of_each() {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let mut srv = Server::new(&cfg, &mut env);
+    let n = srv.backlog();
+    srv.advance(n);
+    let mut rx = crate::packet::Rx::new();
+    rx.push(srv.pending());
+    let p = rx.next().unwrap().unwrap();
     let mut r = Reader::new(&p);
     assert_eq!(r.u8(), Some(MSG_KEXINIT));
+    assert_eq!(p[1..17], env.cookie.unwrap());
     r.skip(16).unwrap();
     let lists: Vec<Vec<u8>> = (0..10).map(|_| r.string().unwrap().to_vec()).collect();
     assert!(list_has(&lists[0], "curve25519-sha256"));
     assert!(list_has(&lists[0], "kex-strict-s-v00@openssh.com"));
     assert_eq!(lists[1], b"ssh-ed25519");
-    assert_eq!(lists[2], b"chacha20-poly1305@openssh.com");
-    assert_eq!(lists[3], b"chacha20-poly1305@openssh.com");
+    assert_eq!(lists[2], CIPHER.as_bytes());
+    assert_eq!(lists[3], CIPHER.as_bytes());
     assert_eq!(lists[6], b"none");
     assert_eq!(lists[7], b"none");
     assert_eq!(r.boolean(), Some(false));
@@ -206,54 +127,95 @@ fn the_server_kexinit_is_well_formed_and_offers_one_of_each() {
     assert_eq!(r.remaining(), 0);
 }
 
-fn offer(kex: &[&str], host: &[&str], enc: &[&str], comp: &[&str]) -> Vec<u8> {
-    client_kexinit(2, false, kex, host, enc, comp)
+#[test]
+fn common_algorithms_are_taken() {
+    for ours in [
+        // The libssh name of the same exchange.
+        offer(&["curve25519-sha256@libssh.org"], &["ssh-ed25519"], &[CIPHER], &["none"]),
+        // Many choices, ours among them, in OpenSSH's usual order.
+        offer(
+            &["sntrup761x25519-sha512@openssh.com", "curve25519-sha256", "ecdh-sha2-nistp256"],
+            &["ecdsa-sha2-nistp256", "ssh-ed25519", "rsa-sha2-512"],
+            &["aes128-ctr", CIPHER],
+            &["none", "zlib@openssh.com"],
+        ),
+    ] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let (srv, cl) = answered(&cfg, &mut env, Client::offering(false, ours));
+        assert!(!srv.is_closed() && cl.session_id.is_some());
+    }
 }
 
 #[test]
-fn negotiation_takes_what_is_common_and_nothing_else() {
-    let ok = negotiate(&good_kexinit(false)).unwrap();
-    assert!(!ok.strict && !ok.skip_next);
-    assert!(negotiate(&good_kexinit(true)).unwrap().strict);
-    // The libssh name of the same exchange.
-    assert!(negotiate(&offer(&["curve25519-sha256@libssh.org"], &["ssh-ed25519"], &["chacha20-poly1305@openssh.com"], &["none"])).is_ok());
-    // A client with many choices, ours among them, in OpenSSH's usual order.
-    assert!(negotiate(&offer(
-        &["sntrup761x25519-sha512@openssh.com", "curve25519-sha256", "ecdh-sha2-nistp256"],
-        &["ecdsa-sha2-nistp256", "ssh-ed25519", "rsa-sha2-512"],
-        &["aes128-ctr", "chacha20-poly1305@openssh.com"],
-        &["none", "zlib@openssh.com"],
-    ))
-    .is_ok());
-    assert_eq!(negotiate(&offer(&["ecdh-sha2-nistp256"], &["ssh-ed25519"], &["chacha20-poly1305@openssh.com"], &["none"])), Err(KexError::NoKex));
-    assert_eq!(negotiate(&offer(&["curve25519-sha256"], &["ssh-rsa", "rsa-sha2-512"], &["chacha20-poly1305@openssh.com"], &["none"])), Err(KexError::NoHostKey));
-    assert_eq!(negotiate(&offer(&["curve25519-sha256"], &["ssh-ed25519"], &["aes128-ctr", "aes256-gcm@openssh.com"], &["none"])), Err(KexError::NoCipher));
-    assert_eq!(negotiate(&offer(&["curve25519-sha256"], &["ssh-ed25519"], &["chacha20-poly1305@openssh.com"], &["zlib"])), Err(KexError::NoCompression));
+fn each_missing_algorithm_is_named() {
+    for (ours, why) in [
+        (offer(&["ecdh-sha2-nistp256"], &["ssh-ed25519"], &[CIPHER], &["none"]), "no common key exchange (curve25519-sha256 only)"),
+        (offer(&["curve25519-sha256"], &["ssh-rsa", "rsa-sha2-512"], &[CIPHER], &["none"]), "no common host key algorithm (ssh-ed25519 only)"),
+        (offer(&["curve25519-sha256"], &["ssh-ed25519"], &["aes128-ctr", "aes256-gcm@openssh.com"], &["none"]), "no common cipher (chacha20-poly1305@openssh.com only)"),
+        (offer(&["curve25519-sha256"], &["ssh-ed25519"], &[CIPHER], &["zlib"]), "compression none is not offered"),
+    ] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let (srv, cl) = answered(&cfg, &mut env, Client::offering(false, ours));
+        assert!(srv.is_closed());
+        assert_eq!(cl.disconnected, Some(DISCONNECT_KEY_EXCHANGE_FAILED), "{why}");
+        assert_eq!(env.decisions.last().map(|d| d.why), Some(why));
+    }
+}
+
+/// The byte before the last u32 says that a packet follows the KEXINIT.
+fn follows(mut kexinit: Vec<u8>) -> Vec<u8> {
+    let n = kexinit.len();
+    kexinit[n - 5] = 1;
+    kexinit
+}
+
+/// A client may send its ECDH_INIT behind its KEXINIT. Ours is not out yet.
+/// **Canary.** Have `Runner::is_input_ready` ignore the KEXINIT we owe.
+#[test]
+fn right_guess_is_read() {
+    for strict in [true, false] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let mut cl = Client::offering(strict, follows(good_kexinit(strict)));
+        cl.guess();
+        let (srv, cl) = answered(&cfg, &mut env, cl);
+        assert!(!srv.is_closed() && cl.session_id.is_some(), "strict {strict}");
+    }
 }
 
 #[test]
-fn a_wrong_first_guess_is_flagged_so_its_packet_is_dropped() {
-    let mut p = offer(
-        &["ecdh-sha2-nistp256", "curve25519-sha256"],
-        &["ssh-ed25519"],
-        &["chacha20-poly1305@openssh.com"],
-        &["none"],
-    );
-    // first_kex_packet_follows is the byte before the last u32.
-    let n = p.len();
-    p[n - 5] = 1;
-    assert!(negotiate(&p).unwrap().skip_next, "the guess named ecdh-sha2-nistp256, the server chose curve25519");
-    let mut good = good_kexinit(false);
-    let n = good.len();
-    good[n - 5] = 1;
-    assert!(!negotiate(&good).unwrap().skip_next, "a right guess is the packet to read");
+fn wrong_guess_is_dropped() {
+    let ours = offer(&["ecdh-sha2-nistp256", "curve25519-sha256"], &["ssh-ed25519"], &[CIPHER], &["none"]);
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let mut cl = Client::offering(false, follows(ours));
+    // A P-256 point is 65 bytes.
+    let mut w = Writer::new(MSG_KEX_ECDH_INIT);
+    w.string(&[4u8; 65]);
+    cl.send(&w.buf);
+    let (srv, cl) = answered(&cfg, &mut env, cl);
+    assert!(!srv.is_closed() && cl.session_id.is_some());
 }
 
 #[test]
-fn malformed_kexinit_is_refused() {
+fn malformed_kexinit_ends_it() {
     let good = good_kexinit(false);
-    assert_eq!(negotiate(&good[..20]), Err(KexError::Malformed));
-    assert_eq!(negotiate(&good[..good.len() - 1]), Err(KexError::Malformed));
-    assert_eq!(negotiate(&[MSG_NEWKEYS]), Err(KexError::Malformed));
-    assert_eq!(negotiate(&[]), Err(KexError::Malformed));
+    for cut in [&good[..20], &good[..good.len() - 1]] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let (srv, cl) = answered(&cfg, &mut env, Client::offering(false, cut.to_vec()));
+        assert!(srv.is_closed() && cl.session_id.is_none());
+    }
+}
+
+/// The client hashes and derives with its own code. Over many secrets, some start with a high bit or a zero byte, where an mpint changes shape.
+#[test]
+fn many_exchanges_all_agree() {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    for _ in 0..300 {
+        connected(&cfg, &mut env, true);
+    }
 }

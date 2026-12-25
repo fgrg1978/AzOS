@@ -130,8 +130,8 @@ fn check_domain_label() {
     let page = sys::vdso_task_map().ok();
     let label = page.and_then(|p| p.domain_label()).unwrap_or(0);
     expect_true(b"vdso: this Domain has a label", label != 0);
-    let (wait, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_WAIT, [0; 4]);
-    let (info, _) = sys::invoke(label as azos_abi::cap::HandleWord, sys::invoke_abi::DOMAIN_INFO, [0; 4]);
+    let (wait, _) = sys::invoke_values::<{ sys::invoke_abi::DOMAIN_WAIT }>(label as azos_abi::cap::HandleWord, [0; 4]);
+    let (info, _) = sys::invoke_values::<{ sys::invoke_abi::DOMAIN_INFO }>(label as azos_abi::cap::HandleWord, [0; 4]);
     expect_true(b"vdso: no op takes the label for a Domain", wait < 0 && info < 0);
 }
 

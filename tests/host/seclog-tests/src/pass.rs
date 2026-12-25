@@ -79,6 +79,7 @@ impl Rig {
 struct FakeHost<'a> {
     rig: &'a Rig,
     now: u64,
+    slept: u64,
     copied: [u32; CLASSES],
     held: [u32; CLASSES],
     seals: Vec<(Seal, bool)>,
@@ -87,7 +88,7 @@ struct FakeHost<'a> {
 
 impl<'a> FakeHost<'a> {
     fn new(rig: &'a Rig) -> Self {
-        FakeHost { rig, now: 0, copied: [0; CLASSES], held: [0; CLASSES], seals: Vec::new(), notes: Vec::new() }
+        FakeHost { rig, now: 0, slept: 0, copied: [0; CLASSES], held: [0; CLASSES], seals: Vec::new(), notes: Vec::new() }
     }
 
     fn event(&mut self, class: Class, subject: u32) -> u64 {
@@ -104,6 +105,9 @@ impl<'a> FakeHost<'a> {
 impl Host for FakeHost<'_> {
     fn now(&self) -> u64 {
         self.now
+    }
+    fn awake_now(&self) -> u64 {
+        self.now - self.slept
     }
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]) {
         (self.copied, self.held, [(0, 0); Held::SUBJECTS])
@@ -291,6 +295,36 @@ fn pass_a_sink_loss_says_whether_the_sink_was_running() {
     };
     assert_eq!(run(true), (true, true), "a running sink's claim is marked");
     assert_eq!(run(false), (false, false), "a stopped sink's is not");
+}
+
+/// Nobody beats while the machine is suspended: a sleep does not make the sink a stopped one.
+///
+/// Mutant `sink-silent-in-sleep`.
+#[test]
+fn sleep_does_not_silence_sink() {
+    for (awake, slept, alive) in [(1000, 1_000_000, true), (6000, 0, false)] {
+        let rig = Rig::new();
+        let mut host = FakeHost::new(&rig);
+        let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+        let page: Page = unsafe { core::mem::zeroed() };
+        let mut p = new_boot(&rig, &mut host, &tpm);
+        let lost = host.event(Class::Camera, 9);
+        for i in 0..(ENTRIES + 8) {
+            host.event(Class::CapDenial, 200 + i);
+            if i % 8 == 0 {
+                host.now += 1000;
+                page.beat.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+            }
+        }
+        host.now += awake + slept;
+        host.slept += slept;
+        page.claim(lost, 1);
+        pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+        let sl = kinds(&rig.records(), kind::SINK_LOSS);
+        assert_eq!(sl.len(), 1);
+        assert_eq!(Loss::decode(&sl[0].1).unwrap().sink_alive, alive, "{awake} awake, {slept} asleep");
+    }
 }
 
 /// Read at most one page of claims and report a lap if the sink's count is farther ahead.

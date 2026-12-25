@@ -55,7 +55,8 @@ use azos_libsys as sys;
 use sys::targets::{Dir, File};
 use sys::roles::Role;
 use sys::{Cap, CapRef};
-use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry, TraceRecord};
+use azos_rings::region::trace::{Pop, TraceConsumer, TraceGeometry, TraceHead, TraceRecord};
+use azos_rings::region::SharedMap;
 use azos_abi::trace::*;
 
 
@@ -290,21 +291,26 @@ fn cap() -> azos_abi::cap::HandleWord {
         .map_or_else(|_| azos_abi::cap::CapHandle::pack_checked(sys::ty::TRACE, 0, 0).map_or(0, |h| h.to_word()), |h| h.raw())
 }
 
-fn ctl(cap: azos_abi::cap::HandleWord, op: u16, arg: u64) -> isize {
-    sys::call_error::word_of(sys::trace_ctl(cap, op, arg))
+fn ctl<const OP: u16>(cap: azos_abi::cap::HandleWord, arg: u64) -> isize {
+    sys::call_error::word_of(sys::trace_ctl::<OP>(cap, arg))
 }
 
-fn map(cap: azos_abi::cap::HandleWord) -> Result<(usize, TraceGeometry), i32> {
-    let bytes = ctl(cap, sys::invoke_abi::LOG_TRACE_REGION_BYTES, 0);
+/// The trace region, its header words and the geometry they state.
+type Mapped = (SharedMap<'static>, TraceHead<'static>, TraceGeometry);
+
+fn map(cap: azos_abi::cap::HandleWord) -> Result<Mapped, i32> {
+    let bytes = ctl::<{ sys::invoke_abi::LOG_TRACE_REGION_BYTES }>(cap, 0);
     if bytes < 0 {
         return Err(err_rc(b"region", bytes));
     }
-    let base = ctl(cap, sys::invoke_abi::LOG_TRACE_MAP, 0);
+    let base = ctl::<{ sys::invoke_abi::LOG_TRACE_MAP }>(cap, 0);
     if base < 0 {
         return Err(err_rc(b"map", base));
     }
-    match TraceGeometry::from_header(base as usize, bytes as usize) {
-        Some(g) => Ok((base as usize, g)),
+    // SAFETY: the kernel mapped its region here for good, `bytes` long and writable, and this program reads it as that layout only.
+    let region = unsafe { SharedMap::from_mapping(base as usize, bytes as usize) };
+    match region.and_then(|m| Some((m, m.words()?, TraceGeometry::from_header(m)?))) {
+        Some(v) => Ok(v),
         None => {
             err(b"the trace region's header is not one this reader knows");
             Err(1)
@@ -314,11 +320,11 @@ fn map(cap: azos_abi::cap::HandleWord) -> Result<(usize, TraceGeometry), i32> {
 
 fn info() -> i32 {
     let c = cap();
-    let classes = ctl(c, sys::invoke_abi::LOG_TRACE_INFO, 0);
+    let classes = ctl::<{ sys::invoke_abi::LOG_TRACE_INFO }>(c, 0);
     if classes < 0 {
         return err_rc(b"info", classes);
     }
-    let (base, g) = match map(c) {
+    let (region, head, g) = match map(c) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -330,10 +336,10 @@ fn info() -> i32 {
     o.s(if g.ts_source == azos_rings::region::trace::TS_CYCLES { b" ts=cycles" } else { b" ts=timebase" });
     o.kv(b"hz", g.ts_hz);
     o.kx(b"classes", classes as u64);
-    o.kx(b"mask", TraceGeometry::mask(base) as u64);
+    o.kx(b"mask", TraceGeometry::mask(head) as u64);
     o.s(b"\n");
     for cpu in 0..g.ncpu {
-        let cons = TraceConsumer::new(base, &g, cpu);
+        let cons = TraceConsumer::new(region, &g, cpu);
         o.s(b"tracectl: cpu");
         o.dec(cpu as u64);
         o.kv(b"drops", cons.drops() as u64);
@@ -346,11 +352,11 @@ fn info() -> i32 {
 
 fn set_mask(mask: u32, what: &[u8]) -> i32 {
     let c = cap();
-    let prev = ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, mask as u64);
+    let prev = ctl::<{ sys::invoke_abi::LOG_TRACE_SET_MASK }>(c, mask as u64);
     if prev < 0 {
         return err_rc(what, prev);
     }
-    let now = ctl(c, sys::invoke_abi::LOG_TRACE_GET_MASK, 0);
+    let now = ctl::<{ sys::invoke_abi::LOG_TRACE_GET_MASK }>(c, 0);
     let mut o = Out::new(None, false);
     o.s(b"tracectl: ");
     o.s(what);
@@ -422,12 +428,8 @@ fn per_ring(ncpu: usize) -> usize {
 }
 
 /// The per-poll batches, in `.bss`: 16 KiB would not fit the stack.
-struct Batches(core::cell::UnsafeCell<[TraceRecord; BATCH_RECORDS]>);
-// SAFETY: this program is single-threaded.
-unsafe impl Sync for Batches {}
-static BATCH_BUF: Batches = Batches(core::cell::UnsafeCell::new(
-    [TraceRecord { ts: 0, seq: 0, event: 0, cpu: 0, flags: 0, args: [0; 4] }; BATCH_RECORDS],
-));
+static BATCH_BUF: sys::Claim<[TraceRecord; BATCH_RECORDS]> =
+    sys::Claim::new([TraceRecord { ts: 0, seq: 0, event: 0, cpu: 0, flags: 0, args: [0; 4] }; BATCH_RECORDS]);
 
 /// Ftrace-like text line for one record.
 fn emit(o: &mut Out, r: &TraceRecord, hz: u64) {
@@ -559,20 +561,21 @@ fn parse_stream_opts() -> Option<Opts> {
     Some(o)
 }
 
-fn restore_mask(c: azos_abi::cap::HandleWord, base: usize, want: u32, prev: isize) {
-    capture::restore_mask(TraceGeometry::mask(base), want, || {
-        ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, prev as u64);
+fn restore_mask(c: azos_abi::cap::HandleWord, head: TraceHead<'static>, want: u32, prev: isize) {
+    capture::restore_mask(TraceGeometry::mask(head), want, || {
+        ctl::<{ sys::invoke_abi::LOG_TRACE_SET_MASK }>(c, prev as u64);
     });
 }
 
 fn stream() -> i32 {
     let Some(opts) = parse_stream_opts() else { return usage() };
+    let Some(batch) = BATCH_BUF.take() else { return 1 };
     let c = cap();
-    let compiled = ctl(c, sys::invoke_abi::LOG_TRACE_INFO, 0);
+    let compiled = ctl::<{ sys::invoke_abi::LOG_TRACE_INFO }>(c, 0);
     if compiled < 0 {
         return err_rc(b"info", compiled);
     }
-    let (base, g) = match map(c) {
+    let (region, head, g) = match map(c) {
         Ok(v) => v,
         Err(code) => return code,
     };
@@ -583,7 +586,7 @@ fn stream() -> i32 {
     // count drops from here on.
     let mut stale = 0u64;
     for cpu in 0..ncpu {
-        let mut k = TraceConsumer::new(base, &g, cpu as u32);
+        let mut k = TraceConsumer::new(region, &g, cpu as u32);
         while let Pop::Rec(_) | Pop::Lost(_) = k.pop() {
             stale += 1;
         }
@@ -592,7 +595,7 @@ fn stream() -> i32 {
         cons[cpu] = Some(k);
     }
     let want = opts.classes.unwrap_or(TRACE_MASK_ALL) & compiled as u32;
-    let prev = ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, want as u64);
+    let prev = ctl::<{ sys::invoke_abi::LOG_TRACE_SET_MASK }>(c, want as u64);
     if prev < 0 {
         return err_rc(b"start", prev);
     }
@@ -601,14 +604,14 @@ fn stream() -> i32 {
             let root = match root_dir() {
                 Ok(r) => r,
                 Err(code) => {
-                    restore_mask(c, base, want, prev);
+                    restore_mask(c, head, want, prev);
                     return code;
                 }
             };
             match open_beneath(root, path, REWRITE) {
                 Ok(f) => Some(f),
                 Err(e) => {
-                    restore_mask(c, base, want, prev);
+                    restore_mask(c, head, want, prev);
                     return err_rc(b"open", -(e.code() as isize));
                 }
             }
@@ -620,7 +623,7 @@ fn stream() -> i32 {
     {
         let mut hello = Out::new(None, false);
         hello.s(b"tracectl: stream");
-        hello.kx(b"mask", TraceGeometry::mask(base) as u64);
+        hello.kx(b"mask", TraceGeometry::mask(head) as u64);
         hello.kv(b"cpus", ncpu as u64);
         hello.s(b"\n");
         hello.flush();
@@ -629,13 +632,11 @@ fn stream() -> i32 {
     let t0 = sys::vdso_now_ns();
     let mut segs = [Seg::new(0, 0); MAX_SEGS];
     let mut nsegs = 1;
-    segs[0] = Seg::new(t0, TraceGeometry::mask(base));
+    segs[0] = Seg::new(t0, TraceGeometry::mask(head));
     let mut changes_done_at: Option<u64> = None;
     let deadline = if opts.ms == 0 { u64::MAX } else { t0 + opts.ms * 1_000_000 };
     let (mut read, mut lost) = (0u64, 0u64);
     let mut per_class = [0u64; TRACE_CLASSES as usize];
-    // SAFETY: the one reference to the static batch, in a single-threaded program.
-    let batch = unsafe { &mut *BATCH_BUF.0.get() };
     let mut n = [0usize; MAX_RINGS];
     let per = per_ring(ncpu);
     let mut unprinted = 0;
@@ -663,11 +664,11 @@ fn stream() -> i32 {
         // a record of this batch that is later than the change belongs to
         // the new segment.
         let now = sys::vdso_now_ns();
-        let m = TraceGeometry::mask(base);
+        let m = TraceGeometry::mask(head);
         if m != segs[nsegs - 1].mask && nsegs < MAX_SEGS {
             // Dated by the kernel's clock when it can be (the same timebase
             // as the records), else by when this reader saw it.
-            let kts = TraceGeometry::mask_ts(base);
+            let kts = TraceGeometry::mask_ts(head);
             let at = if g.ts_hz != 0 && kts != 0 { (kts as u128 * 1_000_000_000 / g.ts_hz as u128) as u64 } else { now };
             segs[nsegs] = Seg::new(at, m);
             nsegs += 1;
@@ -714,7 +715,7 @@ fn stream() -> i32 {
         }
     }
     let elapsed_ms = (sys::vdso_now_ns() - t0) / 1_000_000;
-    restore_mask(c, base, want, prev);
+    restore_mask(c, head, want, prev);
     let output = out.close();
     let mut drops = 0u64;
     for cpu in 0..ncpu {

@@ -37,7 +37,7 @@ fn mark(p: u64, i: usize) -> u64 {
 /// Page `p` of the file, mapped, seen to be that page, and written with what it holds. `None`: refused, as a full table may.
 fn map_page(file: usize, p: u64) -> Option<usize> {
     let page = sys::page_size();
-    let at = sys::invoke(file, NODE_MMAP, [page as u64, p * page as u64, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]).0;
+    let at = sys::invoke_values::<NODE_MMAP>(file, [page as u64, p * page as u64, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]).0;
     let at = usize::try_from(at).ok().filter(|a| *a != 0)?;
     MAPS.fetch_add(1, Ordering::Relaxed);
     for i in 0..WORDS {

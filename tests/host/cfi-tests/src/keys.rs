@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 use crate::a64_cfi::{derive_key, isar0_has_rng, signing_on};
-use crate::x86_cfi::{CR4_CET, IA32_S_CET, S_CET_ENDBR_EN, S_CET_KERNEL};
+use crate::x86_cfi::{CR4_CET, IA32_S_CET, IA32_U_CET, S_CET_ENDBR_EN, IA32_PL3_SSP, S_CET_KERNEL, U_CET_PADS, U_CET_SHSTK};
 
 /// Under `key-canary` the counter is ignored, as a mix that forgot an input would.
 fn key(rng: [u64; 2], counter: u64, ids: u64, addr: u64) -> (u64, u64) {
@@ -72,6 +72,10 @@ fn the_x86_s_cet_word_is_the_documented_bits() {
     assert_eq!(S_CET_KERNEL & (1 << 4), 0, "NO_TRACK_EN would let a `notrack jmp` skip the ENDBR check");
     assert_eq!(S_CET_KERNEL & 0b11, 0, "the kernel turns no shadow-stack bit on");
     assert_eq!(CR4_CET, 1 << 23);
+    // Ring 3's register has the same layout. Its programs have `notrack` jump tables; no shadow stack and no tracker state.
+    assert_eq!(IA32_U_CET, 0x6A0);
+    assert_eq!(U_CET_PADS, 1 << 2 | 1 << 4);
+    assert_eq!((IA32_PL3_SSP, U_CET_SHSTK), (0x6A7, 1));
 }
 
 #[test]

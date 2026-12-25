@@ -4,7 +4,6 @@
 # <count><TAB><file><TAB><what they touch>. Edited by hand: memory, or a device
 # register the ISA crate or the EL2 monitor reaches itself; a driver's register
 # goes through azos_drvkit::Mmio instead.
-1	userspace/bench/vsbench/src/abi_azos.rs	a futex word
 2	userspace/bench/vsbench/src/abi_linux.rs	futex words
 2	userspace/bench/vsbench/src/mem.rs	test pages
 1	userspace/bench/vsbench/src/proc.rs	test pages

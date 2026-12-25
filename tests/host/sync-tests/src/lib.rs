@@ -1,6 +1,72 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Preemption control, pulled unmodified. Only `hart_id` and `read_sstatus` are substituted. The scheduler wiring is not run: `crates/core/sched` does not build on the host. What is proved is `tick_dispatch`, `voluntary_admission` and `enable`, and that a `Defer` answer terminates.
+//!
+//! A cell in a `static` shares what is `Send`, and nothing else.
+//!
+//! ```
+//! fn shared<T: Sync>() {}
+//! shared::<azos_common::cell::SetOnce<&'static u32>>();
+//! shared::<azos_common::cell::TryCell<u32>>();
+//! shared::<azos_sync_tests::once_obj::OnceObj<&'static mut u32>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn shared<T: Sync>() {}
+//! shared::<azos_common::cell::SetOnce<*mut u32>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn shared<T: Sync>() {}
+//! shared::<azos_common::cell::TryCell<*mut u32>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn shared<T: Sync>() {}
+//! shared::<azos_sync_tests::once_obj::OnceObj<*mut u32>>();
+//! ```
+//!
+//! A `TryCell` turns a caller away. It has nothing to wait with.
+//!
+//! ```compile_fail,E0599
+//! let _ = azos_common::cell::TryCell::new(1).wait();
+//! ```
+//!
+//! A variable with one instance per CPU too: the task that uses an instance is not the one that made it.
+//!
+//! ```
+//! use azos_sync_tests::scope::{CpuOwned, PerCpu};
+//! static ONE: PerCpu<u32> = unsafe { PerCpu::zeroed() };
+//! static TWO: PerCpu<std::sync::atomic::AtomicU32, true> = unsafe { PerCpu::zeroed() };
+//! static THREE: CpuOwned<u32> = CpuOwned::with_init(|_| {});
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use azos_sync_tests::scope::PerCpu;
+//! static ONE: PerCpu<*mut u32> = PerCpu::with_init(|_| {});
+//! ```
+//!
+//! ```compile_fail,E0277
+//! use azos_sync_tests::scope::CpuOwned;
+//! static ONE: CpuOwned<*mut u32> = CpuOwned::with_init(|_| {});
+//! ```
+//!
+//! A guard that counts on this CPU, or on this task, does not leave it.
+//!
+//! ```compile_fail,E0277
+//! fn moved<T: Send>() {}
+//! moved::<azos_sync_tests::spinlock::IrqsOffGuard<'static, u32>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn shared<T: Sync>() {}
+//! shared::<azos_sync_tests::spinlock::IrqsOffGuard<'static, u32>>();
+//! ```
+//!
+//! ```compile_fail,E0277
+//! fn moved<T: Send>() {}
+//! moved::<azos_sync_tests::claim::ClaimGuard<'static, u32>>();
+//! ```
 
 // The real preemption modules — no stubs, no copies.
 /// The held-lock table (`held::PI_HELD`) is process-global: every test that
@@ -113,6 +179,8 @@ pub mod kmutex;
 pub mod pi_owner;
 #[path = "../../../../crates/core/sync/src/once_obj.rs"]
 pub mod once_obj;
+#[path = "../../../../crates/core/sync/src/scope.rs"]
+pub mod scope;
 #[path = "../../../../crates/core/sync/src/pi_futex.rs"]
 pub mod pi_futex;
 #[path = "../../../../crates/core/sync/src/pi_names.rs"]
@@ -647,6 +715,7 @@ mod lockdep_cycles;
 
 #[cfg(test)]
 mod lockdep_tests {
+    mod irq_use;
     mod user_window;
 
     use super::lockdep::*;
@@ -795,24 +864,6 @@ mod lockdep_tests {
     type Cl = Classes<64, 8>;
 
     #[test]
-    fn irq_inference_needs_both_contexts() {
-        let t = Cl::new();
-        let c = class(Kind::Spin);
-        let i = t.slot(&held(&c, 1));
-        assert_ne!(i, NO_CLASS);
-        assert_eq!(t.slot(&held(&c, 2)), i, "one class, one slot, whatever the instance");
-        assert!(t.infer(i, false, false, 0x10).is_none(), "task context, interrupts off: neither");
-        assert!(t.infer(i, true, false, 0x20).is_none(), "interrupt context alone: IRQ-safe, fine");
-        assert!(t.infer(i, true, false, 0x21).is_none());
-        assert_eq!(t.infer(i, false, true, 0x30), Some((0x20, 0x30)),
-                   "then task context with interrupts on: the inversion, first sites kept");
-        let d = class(Kind::Spin);
-        let j = t.slot(&held(&d, 3));
-        assert!(t.infer(j, false, true, 0x40).is_none(), "interrupts on alone: IRQ-unsafe, fine");
-        assert_eq!(t.infer(j, true, false, 0x50), Some((0x50, 0x40)), "either order");
-    }
-
-    #[test]
     fn hold_histogram_and_top() {
         assert_eq!(hold_bucket(0, 8), 0);
         assert_eq!(hold_bucket(1, 8), 1);
@@ -846,7 +897,7 @@ mod lockdep_tests {
         assert_ne!(t.slot(&k[1]), NO_CLASS);
         assert_eq!(t.slot(&k[2]), NO_CLASS);
         assert_eq!(t.counts(), (2, 1));
-        assert!(t.infer(NO_CLASS, true, false, 1).is_none());
+        assert!(t.infer(NO_CLASS, true, true, false, 1).is_none());
         t.hold(NO_CLASS, 1, 1, 1);
     }
 
@@ -1156,7 +1207,7 @@ mod tests {
     }
 
     /// How many times the registered resched callback fired.
-    static CALLS: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static CALLS: AtomicU32 = AtomicU32::new(0);
     /// What `need_resched()` read *inside* the callback.
     static NEED_AT_CALL: AtomicBool = AtomicBool::new(false);
 
@@ -1165,7 +1216,7 @@ mod tests {
         CALLS.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn arm_callback() {
+    pub(crate) fn arm_callback() {
         preempt::set_resched_callback(record_resched);
     }
 

@@ -20,11 +20,11 @@ import sys
 
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.."))
 WAITS = (
-    "translate", "translate_user", "user_leaf", "l0_read", "l1_read", "l1_load", "wait_readers", "wait_out_parked_fault", "settled", "user_frame",
+    "translate", "translate_user", "fault_in_user", "prepare_write", "user_leaf", "l0_read", "l1_read", "l1_load", "wait_readers", "wait_out_parked_fault", "settled", "user_frame",
     "user_write_would_be_permitted", "user_exec_is_set", "demand_fault", "tlb_shootdown", "user_shootdown", "shootdown_user_range",
 )
 SLEEPS = ("schedule", "do_schedule", "might_sleep", "might_wait_device", "might_fault", "task_yield", r"task_block\w*", r"(?:wq_)?block_current",
-          r"block_until\w*", r"wait_if\w*", "with_frame", "copy_out", "copy_in")
+          r"block_until\w*", r"wait_if\w*", "with_frame", "copy_out", "copy_in", "copy_user")
 WAITS += SLEEPS
 # Opens a window by itself to see lockdep report the switch in it.
 WINDOW_TESTS = ("kernel/src/boot/sched/ktests/user_window.rs",)
@@ -194,6 +194,9 @@ def self_test():
     assert sections("x.rs", other) != [], "a section of another file is found"
     sleeps = "fn f() {\n    let _s = enter();\n    task_yield();\n}\n"
     assert sections("x.rs", sleeps) != [], "a sleep in the section is found"
+    copies = "fn f() {\n    let _s = enter();\n    copy_user(pt, va, k);\n}\n"
+    assert sections("x.rs", copies) != [], "a copy that faults pages in is found"
+    assert sections("x.rs", copies.replace("copy_user", "move_bytes")) == [], "a copy that does not is accepted"
     bare = "fn f() {\n    { let _s = enter(); }\n    let _ua = ARCH.user_access();\n}\n"
     assert windows("x.rs", bare) != [], "a window outside a section is found"
     assert windows("x.rs", "fn f() {\n    let _s = enter();\n    let _ua = ARCH.user_access();\n}\n") == [], "a window in a section is accepted"

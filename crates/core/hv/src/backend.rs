@@ -33,6 +33,9 @@ pub enum Reach {
 /// Four bits per device in [`pack`]. Sixteen fit, the `TOPOLOGY_GUEST_DEVICES` ceiling.
 pub const KIND_BITS: u32 = 4;
 
+/// Numbers and names kept for backends nobody serves: a row that lists one is refused like any unknown name.
+pub const RESERVED: [(u8, &str); 4] = [(7, "virtio-fs"), (8, "virtio-gpu"), (9, "virtio-snd"), (10, "virtio-vsock")];
+
 impl Backend {
     pub const ALL: [Backend; 6] =
         [Backend::Blk, Backend::Net, Backend::Console, Backend::Rng, Backend::Input, Backend::Gpio];

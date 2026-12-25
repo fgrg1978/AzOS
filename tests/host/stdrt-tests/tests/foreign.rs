@@ -62,8 +62,9 @@ fn core_has_no_foreign() {
 fn lx_sys_has_them() {
     let src = fs::read_to_string(root().join("userspace/lib/lx-sys/src/lib.rs")).unwrap();
     for f in [
-        "pub fn foreign_entry(", "pub fn foreign_fork(", "pub unsafe fn foreign_resume(", "pub fn futex_pi_name(",
-        "pub fn futex_lock_pi_foreign_addr(", "pub fn futex_unlock_pi_foreign_addr(", "pub fn domain_child_cap(",
+        "pub unsafe fn foreign_entry(", "pub fn foreign_fork(", "pub unsafe fn foreign_resume(", "pub fn futex_pi_name(",
+        "pub unsafe fn futex_lock_pi_foreign_addr(", "pub unsafe fn futex_unlock_pi_foreign_addr(",
+        "pub unsafe fn foreign_set_clear_tid(", "pub fn domain_child_cap(",
     ] {
         assert!(src.contains(f), "lx-sys lacks `{f}`");
     }
@@ -77,6 +78,6 @@ fn a_foreign_call_is_noticed() {
     assert!(names_foreign_call("pub use azos_abi::foreign as foreign_abi;"));
     assert!(names_foreign_call("pub fn futex_lock_pi_foreign_addr(a: usize) {"));
     assert!(names_foreign_call("pub fn domain_child_cap(tid: u32) -> isize {"));
-    assert!(!names_foreign_call("pub fn futex_lock_pi_addr(a: usize) {"));
+    assert!(!names_foreign_call("pub fn futex_lock_pi(a: &AtomicU32) {"));
     assert!(!names_foreign_call("// SYS_FOREIGN_FORK in a comment"));
 }

@@ -48,7 +48,9 @@ static LATE_CAP: AtomicI64 = AtomicI64::new(NOT_YET);
 /// The first op the server saw after its delay (`QUEUED`): the withdrawn call must not be it.
 static FIRST_OP: AtomicI64 = AtomicI64::new(NOT_YET);
 
-const ROUNDS: usize = 21;
+const ROUNDS: usize = 22;
+/// The last round: its answer comes after the caller's wait ran out and before the caller withdraws the call.
+const HELD_ROUND: usize = ROUNDS - 1;
 const DEADLINE_MS: u64 = 40;
 const RACE_FIRST_MS: u64 = DEADLINE_MS - 10;
 
@@ -121,7 +123,8 @@ fn server(rig: usize) {
                 LATE_RC.store(rc, Ordering::Release);
             }
             OP_DELAY => {
-                sleep_ms(RACE_FIRST_MS + req.words[1]);
+                let held = req.words[1] as usize == HELD_ROUND;
+                sleep_ms(RACE_FIRST_MS + req.words[1] + if held { DEADLINE_MS } else { 0 });
                 REPLY_RC[req.words[1] as usize].store(reply(h, &mut answer(req.words[1])), Ordering::Release);
             }
             OP_EDGE | OP_CYCLE => {
@@ -212,7 +215,13 @@ fn hung_client(_: usize) {
 azos_ktest::ktest_late! {
     fn a_user_call_with_a_deadline_to_a_hung_server_ends_at_it() {
         azos_sched::task_create_affinity("ipcdl-hung", hung_client, 0, PRIO, -1);
-        crate::ktest::wait("the caller never returned from a call to a server that answers nothing", || HUNG_STEP.load(Ordering::Acquire) != NOT_YET)?;
+        let returned = crate::ktest::wait("the caller never returned from a call to a server that answers nothing", || HUNG_STEP.load(Ordering::Acquire) != NOT_YET);
+        if returned.is_err() {
+            // The held reply polls every millisecond until its call is over: released, it ends the call and both tasks.
+            azos_syscall::ipc_v2::hold_replies_of(0);
+            let _ = crate::ktest::until_for(2_000, || DONE[HUNG].load(Ordering::Acquire));
+        }
+        returned?;
         match HUNG_STEP.load(Ordering::Acquire) {
             1 => {}
             11 => return Err("the rig did not start"),
@@ -242,8 +251,12 @@ fn race_client(_: usize) {
     // The server answers after RACE_FIRST_MS + round ms, so rounds fall on both sides of the deadline.
     let mut step = 1;
     for round in 0..ROUNDS {
+        if round == HELD_ROUND {
+            azos_syscall::ipc_v2::hold_settle_of(azos_sched::current_task_tid());
+        }
         let mut m = request(OP_DELAY, round as u64, now_ns() + DEADLINE_MS * 1_000_000);
         let rc = call(ep, &mut m);
+        azos_syscall::ipc_v2::hold_settle_of(0);
         if rc == 0 {
             RACE_DELIVERED.fetch_add(1, Ordering::Relaxed);
         }
@@ -251,7 +264,7 @@ fn race_client(_: usize) {
         let server = REPLY_RC[round].load(Ordering::Acquire);
         step = match (rc, server) {
             (0, 0) if m.words[0] == round as u64 => step,
-            (DEADLINE, s) if s != 0 && s != NOT_YET => step,
+            (DEADLINE, s) if s != 0 && s != NOT_YET => if round == HELD_ROUND { 15 } else { step },
             (0, _) => 12,
             (DEADLINE, 0) => 13,
             _ => 14,
@@ -273,6 +286,7 @@ azos_ktest::ktest_late! {
             11 => return Err("the rig did not start"),
             12 => return Err("the server's reply was refused but the caller got the answer, or the reverse"),
             13 => return Err("the caller timed out but the server's reply was taken"),
+            15 => return Err("the held caller withdrew its call before the answer came"),
             _ => return Err("a round ended in neither an answer nor Deadline"),
         }
         azos_records::kprintln!("# settle once: {} of {} calls were answered before their deadline", RACE_DELIVERED.load(Ordering::Acquire), ROUNDS);

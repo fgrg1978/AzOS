@@ -25,7 +25,7 @@ use azos_libsys::spawn;
 use core::fmt::Write as _;
 use azos_inspect_lib::{Error, Inspector, Source};
 use plan::Plan;
-use tree::{Event, EventKind, Host, Intensity, Row, Tree, ARGS_MAX, DIR_MAX, FAT_DIR, MAX_COMPONENTS, NAME_MAX, PATH_MAX};
+use tree::{Event, EventKind, Host, Intensity, Row, Tree, DIR_MAX, FAT_DIR, MAX_COMPONENTS, NAME_MAX, PATH_MAX};
 
 /// Pause between two restarts of one component inside its window.
 const COOLDOWN_NS: u64 = 1_000_000_000;
@@ -189,13 +189,9 @@ enum NoPlan {
 
 const _: () = assert!(NAME_MAX <= 128 && DIR_MAX <= 128 && PATH_MAX <= azos_abi::syscall_nr::PATH_MAX_BYTES);
 impl Kernel {
-    fn start(&mut self, path: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
-        let mut argv = [0u8; NAME_MAX + 1 + ARGS_MAX + 1];
-        let bytes = if args.is_empty() { 0 } else {
-            request::argv_block(image, args, &mut argv).ok_or(-(sys::Status::Invalid as i32))?.0 as usize
-        };
-        let mut storage = [0; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>() + NAME_MAX + 1 + ARGS_MAX + 1];
-        let req = request::child_request(&mut storage, &argv[..bytes]).ok_or(-(sys::Status::Invalid as i32))?;
+    fn start(&mut self, path: &[u8], image: &[u8]) -> Result<u32, i32> {
+        let mut storage = [0; azos_abi::ushell::SPAWN_REQ_SIZE + core::mem::size_of::<azos_abi::ushell::Move>()];
+        let req = request::child_request(&mut storage).ok_or(-(sys::Status::Invalid as i32))?;
         let launch = sys::domain::launch_for(image).map_err(|e| -i32::from(e.code()))?;
         self.scratch.fresh(image).map_err(|e| -i32::from(e.code()))?;
         match sys::domain::spawn(launch, path, Some(req)) {
@@ -209,7 +205,7 @@ impl Kernel {
 }
 
 impl Host for Kernel {
-    fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
         let mut path = [0u8; PATH_MAX];
         let dir: &[u8] = if dir.is_empty() { FAT_DIR } else { dir };
         let n = dir.len() + 1 + image.len();
@@ -219,16 +215,16 @@ impl Host for Kernel {
         path[..dir.len()].copy_from_slice(dir);
         path[dir.len()] = b'/';
         path[dir.len() + 1..n].copy_from_slice(image);
-        self.start(&path[..n + 1], image, args)
+        self.start(&path[..n + 1], image)
     }
 
-    fn spawn_path(&mut self, file: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32> {
+    fn spawn_path(&mut self, file: &[u8], image: &[u8]) -> Result<u32, i32> {
         let mut path = [0u8; PATH_MAX];
         if file.len() + 1 > PATH_MAX {
             return Err(-(sys::Status::Invalid as i32));
         }
         path[..file.len()].copy_from_slice(file);
-        self.start(&path[..file.len() + 1], image, args)
+        self.start(&path[..file.len() + 1], image)
     }
 
     fn stop(&mut self, tid: u32) {
@@ -377,7 +373,7 @@ fn main() -> ! {
         sys::exit(NO_VIEW_EXIT);
     }
     // Rows the kernel will start, ahead of the ones it will not.
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", path: b"", args: b"", lazy: false, deferred: false }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false }; MAX_COMPONENTS];
     let listed = || plan.rows[..plan.n].iter().flatten();
     let startable = listed().filter(|p| p.start).count();
     let ordered = listed().filter(|p| p.start).chain(listed().filter(|p| !p.start));
@@ -389,7 +385,6 @@ fn main() -> ! {
             needs: p.needs.as_bytes(),
             dir: p.dir.as_bytes(),
             path: p.path.as_bytes(),
-            args: p.modules.as_bytes(),
             lazy: p.lazy,
             deferred: p.deferred,
         };

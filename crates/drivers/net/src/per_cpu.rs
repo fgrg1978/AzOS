@@ -30,7 +30,7 @@ impl<R: MsiRoute, F: FnMut(usize) -> R, const N: usize> MsiRoute for PerCpu<R, F
         for v in 0..n as usize {
             let mut r = (self.make)(if v + 1 == n as usize { 0 } else { v });
             if !r.prepare(1) {
-                self.release_quiesced();
+                self.release_quiesced(&|_| ());
                 return false;
             }
             self.routes[v] = Some(r);
@@ -38,9 +38,9 @@ impl<R: MsiRoute, F: FnMut(usize) -> R, const N: usize> MsiRoute for PerCpu<R, F
         true
     }
 
-    fn release_quiesced(&mut self) {
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
         for mut r in self.routes.iter_mut().filter_map(Option::take) {
-            r.release_quiesced();
+            r.release_quiesced(disarm);
         }
     }
 
@@ -77,7 +77,8 @@ mod tests {
             self.out.borrow_mut().push(self.cpu);
             true
         }
-        fn release_quiesced(&mut self) {
+        fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+            disarm(self.isr_token(0));
             self.out.borrow_mut().retain(|&c| c != self.cpu);
         }
         fn target(&self, _vec: u16) -> (u64, u32) {
@@ -96,8 +97,10 @@ mod tests {
         assert!(r.prepare(4));
         assert_eq!(*out.borrow(), [0, 1, 2, 0], "the last one is CPU 0's");
         assert_eq!((r.target(2), r.isr_token(1)), ((0x3000, 42), 41));
-        r.release_quiesced();
+        let told = RefCell::new(Vec::new());
+        r.release_quiesced(&|t| told.borrow_mut().push(t));
         assert!(out.borrow().is_empty());
+        assert_eq!(*told.borrow(), [40, 41, 42, 40], "each vector is told as it goes back");
         assert_eq!((r.target(3), r.isr_token(3)), ((0, 0), u32::MAX), "given back");
     }
 

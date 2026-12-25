@@ -191,7 +191,7 @@ fn a_measurement_is_never_torn() {
 
 static SWEPT: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
-fn note_sweep(slot: u32) {
+pub(crate) fn note_sweep(slot: u32) {
     SWEPT.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
 }
 

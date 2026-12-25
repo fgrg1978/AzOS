@@ -21,6 +21,12 @@ struct World {
     ignores_soft: bool,
     /// `cat`: echoes its stdin, ends when it is closed.
     cat: bool,
+    /// It did not end by itself.
+    broken: bool,
+    /// What the command says it left unread, when that is not what is in `stdin`.
+    claim: Option<usize>,
+    /// The bytes its stdin holds; `None`: 16 KiB.
+    capacity: Option<usize>,
     stops: Vec<bool>,
     running: bool,
     /// An endless writer, for back-pressure.
@@ -41,6 +47,7 @@ impl Runner for Fake {
         w.stops.clear();
         w.exit = None;
         w.cat = false;
+        w.broken = false;
         w.runs_until_stopped = false;
         w.ignores_soft = false;
         w.flood = false;
@@ -69,6 +76,9 @@ impl Runner for Fake {
 
     fn write_stdin(&mut self, data: &[u8]) -> usize {
         let mut w = self.0.borrow_mut();
+        if w.stdin_closed {
+            return data.len();
+        }
         w.stdin.extend_from_slice(data);
         if w.cat {
             w.output.extend(data.iter().copied());
@@ -100,9 +110,20 @@ impl Runner for Fake {
         Read::Data(n)
     }
 
-    fn exit_status(&mut self) -> Option<i32> {
+    fn stdin_capacity(&self) -> usize {
+        self.0.borrow().capacity.unwrap_or(16 * 1024)
+    }
+
+    /// Only `cat` reads.
+    fn unread(&mut self) -> usize {
         let w = self.0.borrow();
-        if w.running { w.exit } else { None }
+        w.claim.unwrap_or(if w.cat { 0 } else { w.stdin.len() })
+    }
+
+    fn exit_status(&mut self) -> Option<Exit> {
+        let w = self.0.borrow();
+        let how = if w.broken { Exit::Broken } else { Exit::Code };
+        if w.running { w.exit.map(how) } else { None }
     }
 
     fn stop(&mut self, force: bool) {
@@ -415,6 +436,187 @@ fn output_is_not_read_faster_than_the_channel_takes_it() {
     assert!(!s.output().is_empty());
 }
 
+/// `ssh host cmd < file`: past the limit the data waits outside, and what was given is all there.
+#[test]
+fn slow_command_loses_no_input() {
+    let (mut s, f) = session();
+    s.on_exec(b"spin", 0);
+    let chunk = vec![7u8; OUT_HIGH - 1];
+    assert!(s.takes_data());
+    s.on_data(&chunk, 0);
+    assert!(s.takes_data());
+    s.on_data(&chunk, 0);
+    assert!(!s.takes_data());
+    s.on_data(b"end", 0);
+    s.pump(0);
+    assert_eq!(f.0.borrow().stdin.len(), 2 * chunk.len() + 3);
+    assert!(s.takes_data());
+}
+
+/// `ssh host < script`: the script comes in one piece, longer than the line discipline holds, and so is its first line.
+/// Each command is offered the rest of it and reads nothing.
+/// **Canary.** Give the discipline more than it holds, or drop what a command left.
+#[test]
+fn long_script_runs_whole() {
+    let (mut s, f) = session();
+    s.on_shell();
+    let script: String = (0..100).map(|i| format!("echo line-{i}\n")).collect();
+    s.on_data(format!("echo {}\n{script}", "x".repeat(300)).as_bytes(), 0);
+    s.on_eof(0);
+    for _ in 0..100 {
+        settle(&mut s, 0);
+    }
+    assert_eq!(s.finished(), Some(0));
+    let spawned = &f.0.borrow().spawned;
+    assert_eq!(spawned.len(), 101);
+    assert!(spawned[1..].iter().enumerate().all(|(i, a)| a[1] == format!("line-{i}").as_bytes()));
+}
+
+/// The rest of the script comes while a command runs, one that reads nothing, and once more after its `^D`.
+/// **Canary.** Drop what a command left, or write past the end of its input.
+#[test]
+fn later_input_is_not_lost() {
+    let (mut s, f) = session();
+    s.on_shell();
+    s.on_data(b"echo one\n", 0);
+    s.on_data(b"echo two\nec", 0);
+    s.on_data(b"ho three\n", 0);
+    settle(&mut s, 0);
+    let words: Vec<_> = f.0.borrow().spawned.iter().map(|a| a[1].clone()).collect();
+    assert_eq!(words, [b"one".to_vec(), b"two".to_vec(), b"three".to_vec()]);
+
+    let (mut s, f) = session();
+    s.on_pty(80, 24);
+    s.on_shell();
+    s.on_data(b"spin\r\x04", 0);
+    settle(&mut s, 0);
+    assert!(f.0.borrow().stdin_closed);
+    s.on_data(b"echo later\r", 0);
+    settle(&mut s, 0);
+    f.0.borrow_mut().exit = Some(0);
+    settle(&mut s, 0);
+    assert_eq!(f.0.borrow().spawned.last().unwrap()[1], b"later");
+}
+
+/// The command can write its stdin's memory. What runs next is what the user typed.
+/// **Canary.** Keep no copy of what the command was given.
+#[test]
+fn forged_stdin_does_not_run() {
+    let (mut s, f) = session();
+    s.on_shell();
+    s.on_data(b"spin\necho mine\n", 0);
+    settle(&mut s, 0);
+    {
+        let mut w = f.0.borrow_mut();
+        assert_eq!(w.stdin, b"echo mine\n");
+        w.stdin = b"echo evil\n".to_vec();
+        w.exit = Some(0);
+    }
+    settle(&mut s, 0);
+    let words: Vec<_> = f.0.borrow().spawned[1..].iter().map(|a| a[1].clone()).collect();
+    assert_eq!(words, [b"mine".to_vec()]);
+}
+
+/// The command can also write the count. No more comes back than its stdin holds, nor than it was given.
+/// **Canary.** Take the count as it is in `Given::last`.
+#[test]
+fn unread_claim_is_bounded() {
+    let (mut s, f) = session();
+    f.0.borrow_mut().capacity = Some(18);
+    f.0.borrow_mut().claim = Some(usize::MAX);
+    s.on_shell();
+    s.on_data(b"spin\necho one\necho two\necho six\n", 0);
+    settle(&mut s, 0);
+    f.0.borrow_mut().exit = Some(0);
+    settle(&mut s, 0);
+    settle(&mut s, 0);
+    let words: Vec<_> = f.0.borrow().spawned[1..].iter().map(|a| a[1].clone()).collect();
+    assert_eq!(words, [b"two".to_vec(), b"six".to_vec()], "the last 18 bytes, once");
+}
+
+/// **Canary.** Leave the bytes in `Given::wipe`, or count past the capacity in `Given::keep`.
+#[test]
+fn kept_input_is_wiped() {
+    let mut g = Given::default();
+    g.keep(b"a pass", 8);
+    g.keep(b"word", 8);
+    assert_eq!(g.last(99).collect::<Vec<_>>(), b"password");
+    g.wipe();
+    assert_eq!(g.ring, [0; 8]);
+    assert_eq!(g.last(99).count(), 0);
+}
+
+/// On a pty the user has not seen that the command broke. A script goes on, as under any shell.
+/// **Canary.** Look at the `^C` alone.
+#[test]
+fn broken_command_drops_typed_lines() {
+    for (pty, runs) in [(true, 1), (false, 2)] {
+        let (mut s, f) = session();
+        if pty {
+            s.on_pty(80, 24);
+        }
+        s.on_shell();
+        s.on_data(b"spin\necho next\n", 0);
+        settle(&mut s, 0);
+        f.0.borrow_mut().broken = true;
+        f.0.borrow_mut().exit = Some(255);
+        settle(&mut s, 0);
+        assert_eq!(f.0.borrow().spawned.len(), runs, "pty: {pty}");
+        assert_eq!(s.finished(), None);
+    }
+}
+
+/// The rest of a paste is not run after a `^C`.
+/// **Canary.** Give the prompt what the stopped command left.
+#[test]
+fn interrupt_drops_typed_lines() {
+    let (mut s, f) = session();
+    s.on_pty(80, 24);
+    s.on_shell();
+    s.on_data(b"spin\recho no\r", 0);
+    settle(&mut s, 0);
+    s.on_data(&[3], 0);
+    let out = text(&settle(&mut s, 0));
+    assert!(out.ends_with("azos-ssh$ "), "{out:?}");
+    assert_eq!(f.0.borrow().spawned.len(), 1);
+}
+
+/// Short lines with long answers, for a client that does not read them. What it typed waits, and is not lost.
+#[test]
+fn prompt_waits_for_the_reader() {
+    let (mut s, _) = session();
+    s.on_shell();
+    s.on_data(&b"help\n".repeat(2000), 0);
+    s.pump(0);
+    assert!(!s.takes_data());
+    assert!(s.output().len() < 2 * OUT_HIGH, "{} bytes held", s.output().len());
+    let mut out = Vec::new();
+    for _ in 0..100 {
+        out.extend(settle(&mut s, 0));
+    }
+    assert_eq!(text(&out).matches("TOOLBOX.ELF").count(), 2000);
+    assert!(s.takes_data());
+}
+
+/// A command on a pty that reads nothing, and a client that reads nothing: both ends are bounded, and `^C` still arrives.
+#[test]
+fn pty_input_is_bounded() {
+    let (mut s, f) = session();
+    s.on_pty(80, 24);
+    s.on_exec(b"spin", 0);
+    let line = [&[b'x'; 99][..], b"\r"].concat();
+    for _ in 0..2000 {
+        assert!(s.takes_data());
+        s.on_data(&line, 0);
+    }
+    assert!(s.output().len() < 3 * OUT_HIGH, "{} bytes of echo held", s.output().len());
+    s.on_data(&[3], 0);
+    assert_eq!(f.0.borrow().stops, vec![false]);
+    s.pump(0);
+    let n = f.0.borrow().stdin.len();
+    assert!((OUT_HIGH..OUT_HIGH + 256).contains(&n), "{n} bytes for the command");
+}
+
 #[test]
 fn a_client_that_goes_away_stops_the_command() {
     let (mut s, f) = session();
@@ -452,7 +654,7 @@ fn finished_waits_for_the_output_to_be_taken() {
 fn a_script_piped_into_the_prompt_runs_in_order_and_then_the_session_ends() {
     let (mut s, f) = session();
     s.on_shell();
-    // All at once, then EOF, as `ssh host < script` sends it: `cat` sees the end of its input at once and the next line runs.
+    // All at once, then EOF, as `ssh host < script` sends it: `cat` reads the rest of the script, as under any shell.
     s.on_data(b"echo one\ncat\necho three\n", 0);
     s.on_eof(0);
     let out = settle(&mut s, 0);
@@ -460,10 +662,10 @@ fn a_script_piped_into_the_prompt_runs_in_order_and_then_the_session_ends() {
     let spawned = f.0.borrow().spawned.clone();
     assert_eq!(
         spawned.iter().map(|a| a[0].clone()).collect::<Vec<_>>(),
-        vec![b"echo".to_vec(), b"cat".to_vec(), b"echo".to_vec()]
+        vec![b"echo".to_vec(), b"cat".to_vec()]
     );
     let t = text(&out);
-    assert!(t.contains("one\n") && t.contains("three\n"), "{t:?}");
+    assert!(t.ends_with("one\necho three\n"), "{t:?}");
 }
 
 #[test]

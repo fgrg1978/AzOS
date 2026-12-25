@@ -6,6 +6,8 @@
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Lent, Reader, Wire, Writer};
+use azos_rings::region::RingHead;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 pub const VMCTL_ID: u32 = 0x564D_0003;
 
@@ -19,19 +21,14 @@ pub struct ConsoleRing;
 const CLOSED_OFF: usize = 8;
 
 impl ConsoleRing {
-    fn closed_word(base: usize) -> &'static core::sync::atomic::AtomicU32 {
-        // `base` starts a console ring (2 pages, 64-byte aligned, zeroed when made), shared by the monitor and its one holder.
-        azos_rings::region::atomic_at(base, CLOSED_OFF)
-    }
-
-    /// The ring at `base` is not written any more. Call after the last byte is published and before the region is released.
-    pub fn close(base: usize) {
-        Self::closed_word(base).store(1, core::sync::atomic::Ordering::Release);
+    /// The ring is not written any more. Call after the last byte is published and before the region is released.
+    pub fn close(head: RingHead<'_>) {
+        head.word::<AtomicU32, CLOSED_OFF>().store(1, Ordering::Release);
     }
 
     /// Whether the monitor has stopped writing. Once this is true, a drain sees every byte published before the close.
-    pub fn closed(base: usize) -> bool {
-        Self::closed_word(base).load(core::sync::atomic::Ordering::Acquire) != 0
+    pub fn closed(head: RingHead<'_>) -> bool {
+        head.word::<AtomicU32, CLOSED_OFF>().load(Ordering::Acquire) != 0
     }
 }
 

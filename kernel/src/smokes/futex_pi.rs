@@ -7,6 +7,7 @@
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 
 use azos_sched::futex::{pi_call_key, Key, KvaWord};
+use azos_sched::UserError;
 use azos_sync::pi_futex::{self as pf, Names, PiCmd};
 use azos_sync::waitgraph::{self as wg, PiAttr, SchedPi};
 
@@ -315,7 +316,7 @@ fn rq_waiter(i: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let deadline = azos_time::now() + 10_000 * per_ms;
     let look = || Some((RQ_COND_KEY, RQ_COND.load(Ordering::Acquire)));
-    let rc = azos_sched::futex::wait_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, 0, Some(deadline), &KvaWord(&RQ_MUTEX), Names::KernelTid);
+    let rc = azos_sched::futex::wait_requeue_pi(&look, &|| Err(UserError::Fault), RQ_MUTEX_KEY, 0, Some(deadline), &KvaWord(&RQ_MUTEX), Names::KernelTid);
     RQ_RC[i].store(rc, Ordering::Release);
     if rc == 0 {
         RQ_OWNED_OWN[i].store(RQ_MUTEX.load(Ordering::Acquire) & pf::FUTEX_TID_MASK == me, Ordering::Release);
@@ -365,10 +366,10 @@ azos_ktest::ktest_late! {
         let mutex = KvaWord(&RQ_MUTEX);
         // A plain wake, a plain requeue, or a requeue-PI with a stale cmpval takes none of them.
         let plain = azos_sched::futex::wake_key(RQ_COND_KEY, 8);
-        let moved = azos_sched::futex::requeue(&look, &|| false, RQ_MUTEX_KEY, 0, 8, None);
-        let stale = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 7, &mutex, Names::KernelTid);
+        let moved = azos_sched::futex::requeue(&look, &|| Err(UserError::Fault), RQ_MUTEX_KEY, 0, 8, None);
+        let stale = azos_sched::futex::cmp_requeue_pi(&look, &|| Err(UserError::Fault), RQ_MUTEX_KEY, i32::MAX as u32, 7, &mutex, Names::KernelTid);
         RQ_COND.store(1, Ordering::Release);
-        let n = azos_sched::futex::cmp_requeue_pi(&look, &|| false, RQ_MUTEX_KEY, i32::MAX as u32, 1, &mutex, Names::KernelTid);
+        let n = azos_sched::futex::cmp_requeue_pi(&look, &|| Err(UserError::Fault), RQ_MUTEX_KEY, i32::MAX as u32, 1, &mutex, Names::KernelTid);
         // Proxied (Linux `rt_mutex_start_proxy_lock`): both asleep on the PI word, the owner already boosted.
         let proxied = ft::TABLE.lock_irqsave().proxied();
         let boosted = || {
@@ -486,7 +487,7 @@ fn nq_owner(_: usize) {
     if held {
         if nq_until(filed) {
             NQ_COND.store(1, Ordering::Release);
-            nq_call(1, azos_sched::futex::cmp_requeue_pi(&nq_look, &|| false, NQ_LOCK_KEY, 0, 1, &lock, Names::Native));
+            nq_call(1, azos_sched::futex::cmp_requeue_pi(&nq_look, &|| Err(UserError::Fault), NQ_LOCK_KEY, 0, 1, &lock, Names::Native));
             NQ_PROXIED.store(azos_sched::futex_table::TABLE.lock_irqsave().proxied(), Ordering::Release);
         }
         nq_call(2, pi_call_key(NQ_LOCK_KEY, &lock, Names::Native, PiCmd::Unlock));
@@ -502,7 +503,7 @@ fn nq_waiter(_: usize) {
         return;
     }
     let deadline = azos_time::now() + 10 * azos_time::TIMER_FREQ;
-    let rc = azos_sched::futex::wait_requeue_pi(&nq_look, &|| false, NQ_LOCK_KEY, 0, Some(deadline), &lock, Names::Native);
+    let rc = azos_sched::futex::wait_requeue_pi(&nq_look, &|| Err(UserError::Fault), NQ_LOCK_KEY, 0, Some(deadline), &lock, Names::Native);
     if nq_call(3, rc) == 0 {
         let mine = azos_sched::classes::current().and_then(|i| azos_sync::pi_names::NAMES.native_of(i as wg::TaskId));
         NQ_NAMED.store(mine.is_some() && pf::word_owner(NQ_LOCK.load(Ordering::Acquire)) == mine, Ordering::Release);

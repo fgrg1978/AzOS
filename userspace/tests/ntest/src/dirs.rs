@@ -201,5 +201,5 @@ fn names(dir: CapRef<'_, Dir>, name: &[u8]) -> bool {
 
 /// Does the kernel map the file shared and writable? It stays mapped if so, and the check fails.
 fn maps_shared(file: CapRef<'_, File, impl sys::rights::Rights>) -> bool {
-    sys::invoke(file.raw(), NODE_MMAP, [sys::page_size() as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]).0 > 0
+    sys::invoke_values::<NODE_MMAP>(file.raw(), [sys::page_size() as u64, 0, Prot::READ_WRITE.bits(), MapFlags::SHARED.bits()]).0 > 0
 }

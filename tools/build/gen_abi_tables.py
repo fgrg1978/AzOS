@@ -89,7 +89,6 @@ SLOTS = {
         "`CAPS.TOML`": {1: ["ver:topology#1"]},
         "`CONFIG.SIG` sidecar": {1: ["ver:topology#0"]},
         "extension contract": {1: ["maj:ext_api#0", "min:ext_api#0"]},
-        "lx host ABI": {1: ["ver:lx_host#0"]},
         "monitor ABI": {1: ["ver:hyp#0"]},
         "audit contract": {1: ["ver:audit#0"]},
     },

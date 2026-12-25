@@ -22,9 +22,15 @@ import re
 import struct
 import sys
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../tools/image"))
+import sysimage_pack  # noqa: E402
+
 
 def image_layout(name, image):
-    """Resident address span (including BSS) and the main thread's stack request."""
+    """Resident address span (including BSS) and the main thread's stack request.
+
+    A client of a system image has its copy of the image's data far above its own segments, and the kernel places the two
+    apart: nothing is mapped between them, so the span puts that block right after the program's last page."""
     if image[:6] != b"\x7fELF\x02\x01" or len(image) < 64:
         raise ValueError(f"{name}: expected little-endian ELF64")
     off, = struct.unpack_from("<Q", image, 32)
@@ -33,17 +39,25 @@ def image_layout(name, image):
         raise ValueError(f"{name}: incomplete program header table")
     loads = []
     stack = 0
+    page = 1
     for i in range(count):
-        kind, _, _, va, _, _, size, _ = struct.unpack_from("<IIQQQQQQ", image, off + i * stride)
+        kind, _, _, va, _, _, size, align = struct.unpack_from("<IIQQQQQQ", image, off + i * stride)
         if kind == 1 and size:
             if va + size >= 1 << 64:
                 raise ValueError(f"{name}: overflowing PT_LOAD")
             loads.append((va, va + size))
+            page = max(page, align)
         elif kind == 0x6474e551:
             stack = max(stack, size)
     if not loads:
         raise ValueError(f"{name}: no resident segments")
-    return min(lo for lo, _ in loads), max(hi for _, hi in loads), stack
+    lo, hi = min(lo for lo, _ in loads), max(hi for _, hi in loads)
+    named = sysimage_pack.named_image(sysimage_pack.Elf(image))
+    if named:
+        _, base, length, _ = named
+        own = max((end for at, end in loads if at < base), default=lo)
+        hi = -(-own // page) * page + max(hi - (base + length), 0)
+    return lo, hi, stack
 
 
 def check(table_path, pairs):

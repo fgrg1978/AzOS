@@ -42,7 +42,6 @@ pub(crate) fn feature_on(feature: &str) -> Option<bool> {
         "-" => None,
         "linux-abi-test" => Some(cfg!(feature = "linux-abi-test")),
         "linux-threads-test" => Some(cfg!(feature = "linux-threads-test")),
-        "relibc-hello-test" => Some(cfg!(feature = "relibc-hello-test")),
         other => panic!("test_images.tsv: {other} is not a feature of topology-tests"),
     }
 }
@@ -63,8 +62,8 @@ fn sh_launches(topo: &Topology<'static>) -> Vec<&'static [u8]> {
 /// the shell may start it.
 ///
 /// **Canaries.** `if false` on `LXTHR.ELF`'s `push_task` (feature
-/// `linux-threads-test`), or the shell's `SH_CAPS_UNLOCKED` replaced by
-/// `SH_CAPS_ROWS` (feature `relibc-hello-test`): red.
+/// `linux-threads-test`), or `LXTHR.ELF`'s launch grant dropped from
+/// `LX_LAUNCHES`: red.
 #[test]
 fn test_images_have_row_grant() {
     let topo = default_minimal();

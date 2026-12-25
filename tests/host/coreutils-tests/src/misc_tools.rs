@@ -48,26 +48,6 @@ fn date_says_when_the_clock_is_not_set_and_will_not_set_it() {
 }
 
 #[test]
-fn pwd_prints_the_current_place() {
-    assert_eq!(ok("pwd", &[]), "/fat/work\n");
-    let mut m = Mem::new();
-    assert!(!azos_coreutils::is_tool(b"env"));
-    assert_eq!(run(&mut m, "pwd", &["-P"]), 2);
-}
-
-#[test]
-fn basename_and_dirname() {
-    assert_eq!(ok("basename", &["/a/b/c.txt"]), "c.txt\n");
-    assert_eq!(ok("basename", &["/a/b/c.txt", ".txt"]), "c\n");
-    assert_eq!(ok("basename", &["c.txt", "c.txt"]), "c.txt\n");
-    assert_eq!(ok("basename", &["/a/b/"]), "b\n");
-    assert_eq!(ok("dirname", &["/a/b/c.txt", "c.txt", "/x", "/"]), "/a/b\n.\n/\n/\n");
-    let mut m = Mem::new();
-    assert_eq!(run(&mut m, "basename", &[]), 2);
-    assert_eq!(run(&mut m, "dirname", &[]), 2);
-}
-
-#[test]
 fn seq_counts_up_down_and_by_steps() {
     assert_eq!(ok("seq", &["3"]), "1\n2\n3\n");
     assert_eq!(ok("seq", &["2", "4"]), "2\n3\n4\n");
@@ -169,6 +149,7 @@ fn the_name_list_and_the_dispatch_agree() {
     let mut s = vec![0u8; 64];
     assert!(azos_coreutils::run(&mut m, b"nosuch", &[], &mut s).is_none());
     assert!(!azos_coreutils::is_tool(b"ls"), "ls stays in the toolbox's own table");
+    assert!(!azos_coreutils::is_tool(b"env"));
     let mut sorted: Vec<_> = azos_coreutils::NAMES.to_vec();
     sorted.sort();
     sorted.dedup();

@@ -8,7 +8,7 @@
 //! reverse order as well. The order is the [`Rank`] list, not the order of
 //! registration, so it reads in one place.
 
-use azos_sync::once_obj::SetOnce;
+use azos_common::cell::SetOnce;
 
 use super::hart_set::HotplugReason as Why;
 
@@ -43,7 +43,7 @@ pub struct Step {
 
 pub type Table<'a> = [Option<&'a Step>; RANKS];
 
-static STEPS: [SetOnce<Step>; RANKS] = [const { SetOnce::new() }; RANKS];
+static STEPS: [SetOnce<&'static Step>; RANKS] = [const { SetOnce::new() }; RANKS];
 
 /// Give `rank` its step. Boot only, once per rank: a second step for a rank
 /// panics, since two areas would then each believe they hold it.

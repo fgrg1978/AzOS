@@ -138,13 +138,11 @@ impl Wire for BlockRequest {
     }
 }
 
-/// A disk an installer may ask for: where it is and which one it says it is.
+/// A disk an installer may ask for: which one it says it is, and not where it is or who serves it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlankDisk {
-    /// What [`Block::ask`] takes. A digest of the fields below but the size.
+    /// What [`Block::ask`] takes: a number to show and to give back, and nothing else. Two disks with the same serial number differ in it. Its short form (`azos_drv_api::block::DiskTag`) is in the kernel's question too, where the person finds the disk of the list again.
     pub name: u64,
-    /// Requester id of its PCI function, and from bit 32 the port on it plus one (0: none). With [`BLANK_AT_MMIO`], the base of its virtio-mmio window. With [`BLANK_AT_USB`], bits 48 to 55 the logical unit of its device, 40 to 47 its USB controller, 32 to 39 the root port, 0 to 31 the hub ports below it, four bits each.
-    pub at: u64,
     /// Zeros after `id_len` bytes: ASCII for [`BLANK_ID_SERIAL`], most significant byte first for [`BLANK_ID_WWN`].
     pub id: [u8; 20],
     pub id_kind: u8,
@@ -155,30 +153,26 @@ pub struct BlankDisk {
     pub sectors: u64,
 }
 
-pub const BLANK_AT_MMIO: u64 = 1 << 63;
-pub const BLANK_AT_USB: u64 = 1 << 62;
 pub const BLANK_ID_SERIAL: u8 = 1;
 pub const BLANK_ID_WWN: u8 = 2;
 
 impl Wire for BlankDisk {
-    const WORDS: usize = 6;
+    const WORDS: usize = 5;
     const CAPS: usize = 0;
     fn put(&self, w: &mut Writer<'_>) {
         let word = |at: usize| u64::from_le_bytes(core::array::from_fn(|i| self.id.get(at + i).copied().unwrap_or(0)));
         self.name.put(w);
-        self.at.put(w);
         word(0).put(w);
         word(8).put(w);
         (word(16) | (self.id_kind as u64) << 32 | (self.id_len as u64) << 40 | (self.block_shift as u64) << 48).put(w);
         self.sectors.put(w);
     }
     fn get(r: &mut Reader<'_>) -> Self {
-        let (name, at) = (u64::get(r), u64::get(r));
+        let name = u64::get(r);
         let words = [u64::get(r), u64::get(r), u64::get(r)];
         let id = core::array::from_fn(|i| words[i / 8].to_le_bytes()[i % 8]);
         BlankDisk {
             name,
-            at,
             id,
             id_kind: (words[2] >> 32) as u8,
             id_len: (words[2] >> 40) as u8,
@@ -194,7 +188,7 @@ pub const ASKED_NOTHING: u32 = 0;
 pub const ASKED_WAITING: u32 = 1;
 /// The disk is open: `sectors` answers, and the ring reads and writes it.
 pub const ASKED_OPEN: u32 = 2;
-/// The person did not say yes in time, the code was typed where a program reads it, or the disk left. No question is put for a minute, twice as long after each further one.
+/// The person did not say yes in time, or the code was typed where a program reads it. No question is put for a minute, twice as long after each further one.
 pub const ASKED_REFUSED: u32 = 3;
 /// The used disk is a blank one now ([`Block::erase`]). To write it is another question.
 /// With [`ASKED_WHOLE`]: the disk erased all of itself, and what it held was looked for after. Without: zeros over its tables and the heads of its file systems, and what is further in stays until it is written over.
@@ -202,6 +196,8 @@ pub const ASKED_ERASED: u32 = 4;
 /// They said yes, and the disk erases itself: [`asked_part`] says how far it is. It goes on alone; the kernel looks at it, and ends the erase, when it is asked again.
 pub const ASKED_ERASING: u32 = 5;
 pub const ASKED_WHOLE: u32 = 1 << 16;
+/// They said yes, and the disk is not open: it left, another is in its place, something is written on one that was blank, or its erase failed. The list has what is there now.
+pub const ASKED_NOT_DONE: u32 = 6;
 
 /// The `ASKED_*` in an answer of [`Block::asked`].
 pub const fn asked_state(answer: u32) -> u32 {
@@ -230,7 +226,7 @@ pub trait Block {
     #[effect(safe)]
     fn blank(&self, n: u32) -> Out<BlankDisk>;
 
-    /// Have the kernel show the disk with this `name` to the person at the machine, with a code, where no program can write or read. It opens when they type the code with Ctrl and Alt held on an accepted keyboard. Needs `WRITE`.
+    /// Have the kernel show the disk with this `name` to the person at the machine, with a code, where no program can write or read. It opens when they type the code with Ctrl and Alt held on an accepted keyboard, and the caller's next [`Block::asked`] finds the same disk there, still blank. Needs `WRITE`.
     /// It is the caller's: when the task that asked ends, the question and the disk go with it.
     /// `NO_RESOURCE` when no disk has the name. `REFUSED` when something is written on it, unless this build has one yes for both: the disk is then erased first. `BUSY` while another question is on the screen, and for a while after a no. `NOT_READY` when this machine has no such screen, or no randomness for a code.
     #[on_failure(degrade)]

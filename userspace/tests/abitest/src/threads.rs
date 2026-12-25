@@ -528,9 +528,11 @@ fn check_pi_names() {
 
     let named = rc(azos_lx_sys::futex_pi_name(77));
     let fw = AtomicU32::new(0);
-    let took = rc(azos_lx_sys::futex_lock_pi_foreign_addr(fw.as_ptr() as usize, 0, true));
+    // SAFETY: `fw` outlives the lock, which this thread takes and gives back here.
+    let took = rc(unsafe { azos_lx_sys::futex_lock_pi_foreign_addr(fw.as_ptr() as usize, 0, true) });
     let seen = fw.load(AO::Acquire);
-    let freed = rc(azos_lx_sys::futex_unlock_pi_foreign_addr(fw.as_ptr() as usize));
+    // SAFETY: as above.
+    let freed = rc(unsafe { azos_lx_sys::futex_unlock_pi_foreign_addr(fw.as_ptr() as usize) });
     let _ = azos_lx_sys::futex_pi_name(0);
     report(b"pi lock: a foreign name is the caller's own", named == 0 && took == 0 && seen == 77 && freed == 0, seen as isize);
 }
@@ -538,7 +540,7 @@ fn check_pi_names() {
 /// `FUTEX_OP_PI_TRYLOCK` on a word that holds `name`: the answer and the word after.
 fn pi_trylock_word(name: u32) -> (isize, u32) {
     let w = AtomicU32::new(name);
-    let r = sys::call_error::word_of(sys::futex_trylock_pi_addr(w.as_ptr() as usize));
+    let r = sys::call_error::word_of(sys::futex_trylock_pi(&w));
     (r, w.load(AO::Acquire))
 }
 
@@ -584,7 +586,7 @@ extern "C" fn x_cv_raw(_z: u64, _stack: u64, _arg: u64) -> ! {
     if let Ok(me) = sys::pi::PiSelf::learn() {
         CV_NAME.store(me.name(), AO::Release);
         CV_READY.store(1, AO::Release);
-        let r = sys::futex_wait_requeue_pi_addr(CV_COND.as_ptr() as usize, 0, TWO_S, CV_PI.as_ptr() as usize);
+        let r = sys::futex_wait_requeue_pi(&CV_COND, 0, TWO_S, &CV_PI);
         let owner = CV_PI.load(AO::Acquire) & azos_abi::syscall_nr::FUTEX_PI_OWNER_MASK;
         let code = match r {
             Ok(true) => 0,
@@ -592,7 +594,7 @@ extern "C" fn x_cv_raw(_z: u64, _stack: u64, _arg: u64) -> ! {
             Err(e) => e as u64,
         };
         if r == Ok(true) {
-            let _ = sys::futex_unlock_pi_addr(CV_PI.as_ptr() as usize);
+            let _ = sys::futex_unlock_pi(&CV_PI);
         }
         CV_SEEN.store(code << 32 | u64::from(owner), AO::Release);
     }
@@ -645,19 +647,18 @@ fn check_pi_condvar() {
     CV_SEEN.store(u64::MAX, AO::Release);
     CV_NAME.store(0, AO::Release);
     CV_ERR.store(0, AO::Release);
-    let (cond, pi) = (CV_COND.as_ptr() as usize, CV_PI.as_ptr() as usize);
 
-    let held = sys::call_error::word_of(sys::futex_trylock_pi_addr(pi)) == 0;
+    let held = sys::call_error::word_of(sys::futex_trylock_pi(&CV_PI)) == 0;
     T_CTID[1].store(u32::MAX, AO::Release);
     let started = t_start(x_cv_raw, 1, 0) > 0;
     let ready = started && cv_until(2_000, || CV_READY.load(AO::Acquire) == 1);
     let mut moved = Ok(0);
     // `Ok(0)` until the waiter is queued; the word stays 0, so no wake is lost.
     let requeued = ready && cv_until(1_500, || {
-        moved = sys::futex_cmp_requeue_pi_addr(cond, 0, pi, 0);
+        moved = sys::futex_cmp_requeue_pi(&CV_COND, 0, &CV_PI, 0);
         moved != Ok(0)
     });
-    let freed = held && sys::call_error::word_of(sys::futex_unlock_pi_addr(pi)) == 0;
+    let freed = held && sys::call_error::word_of(sys::futex_unlock_pi(&CV_PI)) == 0;
     let joined = started && t_join(1);
     let seen = CV_SEEN.load(AO::Acquire);
     let name = CV_NAME.load(AO::Acquire);
@@ -694,7 +695,6 @@ fn check_pi_condvar() {
 
 /// The `FUTEX_OP_REQUEUE` lines of [`check_pi_condvar`].
 fn check_requeue() {
-    let (a, b) = (RQ_A.as_ptr() as usize, RQ_B.as_ptr() as usize);
     CV_READY.store(0, AO::Release);
     for (i, rc) in RQ_RC.iter().enumerate() {
         rc.store(u64::MAX, AO::Release);
@@ -704,9 +704,9 @@ fn check_requeue() {
     let ready = started && cv_until(2_000, || CV_READY.load(AO::Acquire) == 2);
     // Both asleep on A before the requeue counts them.
     sys::sleep(100);
-    let r = sys::futex_requeue_addr(a, 1, b, 1, 0);
-    let on_b = sys::call_error::word_of(sys::futex::wake(b, 2));
-    let _ = sys::futex::wake(a, 2);
+    let r = sys::futex_requeue(&RQ_A, 1, &RQ_B, 1, 0);
+    let on_b = sys::call_error::word_of(sys::futex::wake(&RQ_B, 2));
+    let _ = sys::futex::wake(&RQ_A, 2);
     let joined = t_join(1) & t_join(2);
     let woke = RQ_RC.iter().all(|rc| rc.load(AO::Acquire) == 0);
     let rc = |r: Result<(u32, u32), sys::Status>| r.map_or_else(|e| -(e as isize), |(w, m)| w as isize | (m as isize) << 32);
@@ -714,7 +714,7 @@ fn check_requeue() {
            ready && r == Ok((1, 1)) && on_b == 1 && joined && woke, rc(r));
 
     RQ_A.store(1, AO::Release);
-    let r = sys::futex_requeue_addr(a, 1, b, 1, 0);
+    let r = sys::futex_requeue(&RQ_A, 1, &RQ_B, 1, 0);
     let kept = RQ_A.load(AO::Acquire) == 1;
     RQ_A.store(0, AO::Release);
     report(b"pi condvar: a requeue on a changed word is Again", r == Err(sys::Status::Again) && kept, rc(r));
@@ -768,12 +768,15 @@ fn thread_pointer() -> u64 {
 fn check_set_thread_pointer() {
     let word = |r: Result<(), sys::Status>| r.map_or_else(|e| e.to_syscall_ret() as isize, |()| 0);
     let was = thread_pointer();
-    let set = sys::set_thread_pointer(TP_A);
+    // SAFETY: here and below, this image keeps nothing behind the thread pointer (no `PT_TLS`).
+    let set = unsafe { sys::set_thread_pointer(TP_A) };
     let now = thread_pointer();
     if KERNEL_WRITES_TP {
-        let past = sys::set_thread_pointer(1 << azos_abi::USER_VA_BITS);
+        // SAFETY: as above.
+        let past = unsafe { sys::set_thread_pointer(1 << azos_abi::USER_VA_BITS) };
         let kept = thread_pointer();
-        let back = sys::set_thread_pointer(was);
+        // SAFETY: as above.
+        let back = unsafe { sys::set_thread_pointer(was) };
         report(b"tls: the main thread sets its own thread pointer",
                set.is_ok() && now == TP_A && back.is_ok() && thread_pointer() == was, now as i64 as isize);
         report(b"tls: a thread pointer past the user half is Invalid",

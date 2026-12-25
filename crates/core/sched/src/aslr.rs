@@ -3,7 +3,7 @@
 //! Where a native image, its stack and its mmap area are placed at spawn (Kconfig `USER_ASLR`): the decision, apart
 //! from the key that feeds it.
 
-use azos_image::elf_bounds::pick_delta;
+use azos_image::elf_bounds::{image_place, pick_delta, Places, SegLimits, SysImageFile};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Placement {
@@ -17,11 +17,44 @@ pub(crate) enum Placement {
 
 /// `shape` is [`azos_image::elf_bounds::aslr_steps`] of the image, `word` the keyed draw for this spawn (`None`
 /// without a seed). Never a draw from a weak source: no seed is no displacement.
-pub(crate) fn place(shape: Option<(usize, usize)>, spawn: u64, word: Option<u64>) -> Placement {
-    let Some((step, count)) = shape else { return Placement::Stays };
+pub(crate) fn place(shape: Option<Places>, spawn: u64, word: Option<u64>) -> Placement {
+    let Some(places) = shape else { return Placement::Stays };
     match word {
-        Some(w) => Placement::Moved { delta: pick_delta(w, step, count), count, spawn },
+        Some(w) => Placement::Moved { delta: places.pick(w), count: places.count, spawn },
         None => Placement::Unseeded { spawn },
+    }
+}
+
+/// Where a system image goes for a whole boot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ImagePlace {
+    /// ASLR is off: linked address, nothing to record.
+    Linked,
+    Moved { at: usize, count: usize },
+    Unseeded,
+    NoRoom,
+}
+
+/// `step` is the policy's, 0 when off. `word` is the keyed draw of this boot for the image (`None` without a seed).
+pub(crate) fn place_image(file: &SysImageFile, limits: SegLimits, step: usize, word: impl FnOnce() -> Option<u64>) -> ImagePlace {
+    if step == 0 {
+        return ImagePlace::Linked;
+    }
+    let Some(word) = word() else { return ImagePlace::Unseeded };
+    match image_place(file, limits, step, word) {
+        (_, 0) => ImagePlace::NoRoom,
+        (at, count) => ImagePlace::Moved { at, count },
+    }
+}
+
+impl ImagePlace {
+    /// The address of an image linked at `linked`. An image nothing was drawn for stays there, or with `require` has none.
+    pub(crate) fn address(self, linked: usize, require: bool) -> Option<usize> {
+        match self {
+            ImagePlace::Linked => Some(linked),
+            ImagePlace::Moved { at, .. } => Some(at),
+            ImagePlace::Unseeded | ImagePlace::NoRoom => (!require).then_some(linked),
+        }
     }
 }
 

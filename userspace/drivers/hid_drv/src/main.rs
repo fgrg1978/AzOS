@@ -11,11 +11,8 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
-use core::sync::atomic::AtomicU32;
-
 use azos_abi::cap::SHM_USB_CLASS;
 use azos_libsys as sys;
-use azos_rings::region::atomic_at;
 use azos_usb::class::UsbClass;
 use azos_usb::ring3::{DoorSleep, Event, Port, Sys, View, WindowMemory};
 use azos_usb::usbcore::pipe::PipeRings;
@@ -41,17 +38,17 @@ struct Doors {
 
 impl Sys for Doors {
     fn wake(&mut self, addr: usize) {
-        let _ = sys::futex::wake(atomic_at::<AtomicU32>(addr, 0), 1);
+        let _ = sys::futex::wake(addr, 1);
     }
 
     fn park(&mut self, view: &View, seen: u32) -> bool {
         let ms = if self.busy { BUSY_PARK_MS } else { IDLE_PARK_MS };
         sys::futex::wait(view.driver_door_word(), seen, ms * 1_000_000).is_ok()
     }
-}
 
-fn map_region() -> Option<(usize, usize)> {
-    sys::map_region(SHM_USB_CLASS).ok().map(|(va, bytes)| (va as usize, bytes))
+    fn now_us(&mut self) -> u64 {
+        sys::vdso_now_ns() / 1_000
+    }
 }
 
 fn now_ms() -> u64 {
@@ -60,12 +57,11 @@ fn now_ms() -> u64 {
 
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
-    let Some((base, mapped)) = map_region() else {
+    let Ok(region) = sys::shared_region(SHM_USB_CLASS) else {
         log(b"[HIDDRV] no region granted: nothing to serve\n");
         sys::exit(0);
     };
-    // SAFETY: the kernel mapped `mapped` bytes read-write at `base` for the life of the task.
-    let Some(view) = (unsafe { View::open(base, mapped, UPPER_BYTES) }) else {
+    let Some(view) = View::open(region, UPPER_BYTES) else {
         log(b"[HIDDRV] the region is not this driver's layout\n");
         sys::exit(1);
     };
@@ -80,7 +76,7 @@ fn main() -> ! {
         sys::exit(1);
     }
     let Some(hid) = HID.take() else { sys::exit(1) };
-    let mut sink = RingSink::new(view.upper());
+    let Some(mut sink) = view.upper().and_then(RingSink::new) else { sys::exit(1) };
     log(b"[HIDDRV] serving\n");
     loop {
         // Read before looking: a ring rung after this is a door that moved.

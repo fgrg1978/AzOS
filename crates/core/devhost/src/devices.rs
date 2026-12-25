@@ -5,8 +5,9 @@
 //!
 //! An op checks class (containment refuses `WRITE`), that the badge is a real
 //! resource, and that an acting op is not a motor pin or channel (`Motor`
-//! runs the e-stop latch and the envelope). No capability-table lock: it
-//! disables preemption and would nest the driver's.
+//! runs the e-stop latch and the envelope). One on an output the topology marks
+//! as an actuator goes through [`crate::output_gate`]. No capability-table lock:
+//! it disables preemption and would nest the driver's.
 //!
 //! Queues are region rings. The kernel keeps the packed reference and
 //! re-resolves it every step, so a freed, resized or copy-on-write-broken
@@ -25,15 +26,18 @@ use azos_devif::uart::{self, Chunk, ChunkSink, ChunkSource, RxQueue, TxQueue};
 use azos_devif::{outcome, Cap, Out};
 use azos_drv_bus::uart_bridge::{BridgePort, BRIDGE_PORT};
 use azos_devif::GpioIdl;
+#[cfg(feature = "board-io")]
+use azos_devif::PwmIdl;
 use azos_drv_gpio::chips::{Fault, GpioChip, Lease};
 use azos_drv_gpio::gpio::GpioDir;
-use azos_rings::region::{RingStep, SpscSlots, RING_SLOTS};
+use azos_rings::region::{RingCap, RingStep, SpscSlots};
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 #[cfg(not(feature = "use-robot"))]
 use crate::no_robot::robot as azos_robot;
 use crate::caller::Caller;
+use crate::output_gate::{self, Level};
 
 /// A motor's PWM channel: a duty here sits below `gate_speed`. A grant of
 /// `pwm.0` under `cap-refusal-canary` stays off the wheel because of this.
@@ -187,11 +191,11 @@ fn pwm_write_may_sleep() -> bool {
 pub struct GpioServer(pub Caller);
 
 impl GpioServer {
-    /// Class `class` on the pin; an acting op (`op`) also needs nobody holding it.
-    fn pin(&self, class: CapPerms, op: u32) -> Result<GpioPin, Out<()>> {
-        self.0.gate::<()>(class)?;
+    /// The pin for acting op `op`: the right to write, and nobody holding it. `marked`: see [`output_gate::writer`].
+    fn driven(&self, op: u16, marked: bool) -> Result<GpioPin, Out<()>> {
+        output_gate::writer::<()>(&self.0, marked)?;
         let p = GpioPin::of(self.0.badge).map_err(Out::err)?;
-        if class.contains(CapPerms::WRITE) && p.held(self.0.tid, op).is_some() {
+        if p.held(self.0.tid, op.into()).is_some() {
             return Err(Out::err(outcome::REFUSED));
         }
         Ok(p)
@@ -207,23 +211,29 @@ fn served(r: Result<(), Fault>) -> Out<()> {
 
 impl azos_devif::Gpio for GpioServer {
     fn read(&self) -> Out<u32> {
-        match self.pin(CapPerms::READ, GpioIdl::OP_READ as u32) {
+        if let Err(o) = self.0.gate::<u32>(CapPerms::READ) {
+            return o;
+        }
+        match GpioPin::of(self.0.badge) {
             Ok(p) => p.read().map_or(Out::err(outcome::FAULT), Out::ok),
-            Err(o) => Out::err(o.code),
+            Err(code) => Out::err(code),
         }
     }
 
     fn write(&mut self, level: u32) -> Out<()> {
-        match self.pin(CapPerms::WRITE, GpioIdl::OP_WRITE as u32) {
+        let ask = output_gate::pins(self.0.badge, |line| if level >> line & 1 != 0 { Level::HIGH } else { Level::LOW });
+        match self.driven(GpioIdl::OP_WRITE, ask.is_some()) {
             // Refused, not masked: a level 2 is not a 0.
             Ok(p) if !p.fits(level) => Out::err(outcome::BAD_ARGUMENT),
-            Ok(p) => served(p.write(level)),
+            Ok(p) => output_gate::issue(&self.0, azos_devif::key::GPIO, GpioIdl::OP_WRITE, ask, || served(p.write(level))),
             Err(o) => o,
         }
     }
 
     fn set_dir(&mut self, dir: u32) -> Out<()> {
-        let p = match self.pin(CapPerms::WRITE, GpioIdl::OP_SET_DIR as u32) {
+        // A line that is let go, or driven at whatever level it last held, may do anything.
+        let ask = output_gate::pins(self.0.badge, |_| Level::UNKNOWN);
+        let p = match self.driven(GpioIdl::OP_SET_DIR, ask.is_some()) {
             Ok(p) => p,
             Err(o) => return o,
         };
@@ -232,12 +242,33 @@ impl azos_devif::Gpio for GpioServer {
             azos_devif::gpio::DIR_OUTPUT => GpioDir::Output,
             _ => return Out::err(outcome::BAD_ARGUMENT),
         };
-        served((p.pin..p.pin + p.n).try_for_each(|pin| p.chip.set_dir(pin, dir)))
+        output_gate::issue(&self.0, azos_devif::key::GPIO, GpioIdl::OP_SET_DIR, ask, || {
+            served((p.pin..p.pin + p.n).try_for_each(|pin| p.chip.set_dir(pin, dir)))
+        })
     }
 }
 
 /// The `I2c` interface served for one caller.
 pub struct I2cServer(pub Caller);
+
+impl I2cServer {
+    fn marked(&self) -> bool {
+        crate::bus_actuator::marked(azos_devif::key::I2C, self.0.badge)
+    }
+
+    /// Op `op_nr`, which reads and puts `sent` on the wire first. On a part whose one register is its output, that byte
+    /// is a move; an access that sends nothing is judged as one. It renews no output of a periodic row: a driver that
+    /// only polls has stopped driving.
+    fn ask_and_read<T: Default>(&self, op_nr: u16, sent: &[u8], op: impl FnOnce() -> Out<T>) -> Out<T> {
+        let ask = output_gate::sent_to(&self.0, azos_devif::key::I2C, sent);
+        if ask.is_some() {
+            if let Err(o) = output_gate::writer(&self.0, true) {
+                return o;
+            }
+        }
+        output_gate::issue(&self.0, azos_devif::key::I2C, op_nr, ask, op)
+    }
+}
 
 impl azos_devif::I2c for I2cServer {
     fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> {
@@ -249,33 +280,35 @@ impl azos_devif::I2c for I2cServer {
             return Out::err(outcome::BAD_ARGUMENT);
         }
         let (bus, addr) = i2c::unbadge(self.0.badge);
-        let mut buf = [0u8; i2c::MAX_BYTES];
-        let n = azos_drv_bus::i2c::i2c_read(bus, addr, reg as u8, &mut buf[..len]);
-        if n < 0 {
-            return Out::err(outcome::FAULT);
-        }
-        Out::ok(Bytes::from_slice(&buf[..(n as usize).min(len)]))
+        self.ask_and_read(azos_devif::I2cIdl::OP_READ, &[reg as u8], || {
+            let mut buf = [0u8; i2c::MAX_BYTES];
+            let n = azos_drv_bus::i2c::i2c_read(bus, addr, reg as u8, &mut buf[..len]);
+            if n < 0 {
+                return Out::err(outcome::FAULT);
+            }
+            Out::ok(Bytes::from_slice(&buf[..(n as usize).min(len)]))
+        })
     }
 
     fn write(&mut self, data: Bytes) -> Out<()> {
-        if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
+        let marked = self.marked();
+        if let Err(o) = output_gate::writer(&self.0, marked) {
             return o;
         }
         let n = data.n as usize;
         if n == 0 || n > i2c::MAX_BYTES {
             return Out::err(outcome::BAD_ARGUMENT);
         }
-        if !crate::bus_actuator::write_admitted(self.0.tid, azos_devif::key::I2C, self.0.badge, azos_devif::I2cIdl::OP_WRITE as u32) {
-            return Out::err(outcome::REFUSED);
-        }
         let (bus, addr) = i2c::unbadge(self.0.badge);
         let mut buf = [0u8; i2c::MAX_BYTES];
         data.copy_to(&mut buf);
-        if azos_drv_bus::i2c::i2c_write(bus, addr, &buf[..n]) == 0 {
-            Out::ok(())
-        } else {
-            Out::err(outcome::FAULT)
-        }
+        output_gate::bus(&self.0, azos_devif::key::I2C, azos_devif::I2cIdl::OP_WRITE, marked, &buf[..n], || {
+            if azos_drv_bus::i2c::i2c_write(bus, addr, &buf[..n]) == 0 {
+                Out::ok(())
+            } else {
+                Out::err(outcome::FAULT)
+            }
+        })
     }
 
     fn detect(&mut self) -> Out<u32> {
@@ -283,13 +316,16 @@ impl azos_devif::I2c for I2cServer {
             return o;
         }
         let (bus, addr) = i2c::unbadge(self.0.badge);
-        Out::ok(u32::from(azos_drv_bus::i2c::i2c_detect(bus, addr)))
+        // The probe sends no byte, so it is nobody's stop.
+        self.ask_and_read(azos_devif::I2cIdl::OP_DETECT, &[], || Out::ok(u32::from(azos_drv_bus::i2c::i2c_detect(bus, addr))))
     }
 
     fn transfer(&mut self, send: u32, len: u32, buf: Cap<i2c::TransferBuf>) -> Out<u32> {
+        let marked = send != 0 && self.marked();
         for (bytes, class) in [(send, CapPerms::WRITE), (len, CapPerms::READ)] {
             if bytes != 0 {
-                if let Err(o) = self.0.gate::<u32>(class) {
+                let right = if class == CapPerms::WRITE { output_gate::writer::<u32>(&self.0, marked) } else { self.0.gate(class) };
+                if let Err(o) = right {
                     return o;
                 }
             }
@@ -308,7 +344,10 @@ impl azos_devif::I2c for I2cServer {
             return Out::err(code);
         }
         let (bus, addr) = i2c::unbadge(self.0.badge);
-        let done = azos_drv_bus::i2c::i2c_transfer(bus, addr, out, back);
+        // On the copy: the caller can change its buffer meanwhile.
+        let done = output_gate::bus(&self.0, azos_devif::key::I2C, azos_devif::I2cIdl::OP_TRANSFER, marked, out, || {
+            azos_drv_bus::i2c::i2c_transfer(bus, addr, out, back)
+        });
         if done.is_ok() && len != 0 {
             if let Err(code) = self.0.copy_to_buffer(buf.raw(), need, back) {
                 return Out::err(code);
@@ -359,14 +398,20 @@ pub struct PwmServer(pub Caller);
 
 #[cfg(feature = "board-io")]
 impl PwmServer {
+    /// `level(ch)` is what the op `op_nr` drives channel `ch` of its reach to.
     /// `fits` is range independent of channel state (a percentage past 100).
     /// Period vs duty is the driver's `OUT_OF_RANGE`: `BAD_ARGUMENT`, not a clamp.
-    fn run(&self, reach: Reach, fits: impl FnOnce(u32) -> bool, op: impl FnOnce(u32) -> i32) -> Out<()> {
-        if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
-            return o;
-        }
+    fn run(&self, op_nr: u16, reach: Reach, level: impl Fn(u32) -> Level, fits: impl FnOnce(u32) -> bool, op: impl FnOnce(u32) -> i32) -> Out<()> {
         let domain = azos_drv_actuator::pwm_domain::PWM_DOMAIN;
         let ch = self.0.badge;
+        let reached = match reach {
+            Reach::Control => azos_drv_actuator::pwm_domain::pwm_control_reach(domain, ch),
+            Reach::DutyOnly => 1u32.checked_shl(ch).unwrap_or(0),
+        };
+        let ask = output_gate::channels(reached, &level);
+        if let Err(o) = output_gate::writer(&self.0, ask.is_some()) {
+            return o;
+        }
         if ch >= domain.channels || !fits(ch) {
             return Out::err(outcome::BAD_ARGUMENT);
         }
@@ -374,15 +419,17 @@ impl PwmServer {
         // write reaches only what it names, a control write reaches every
         // channel of a shared-control part.
         let blocked = match reach {
-            Reach::Control => {
-                pwm_control_reaches_a_motor(domain, ch)
-                    || pwm_reach_is_claimed(azos_drv_actuator::pwm_domain::pwm_control_reach(domain, ch))
-            }
-            Reach::DutyOnly => pwm_channel_is_motor_bound(ch) || pwm_reach_is_claimed(1 << ch),
-        };
+            Reach::Control => pwm_control_reaches_a_motor(domain, ch),
+            Reach::DutyOnly => pwm_channel_is_motor_bound(ch),
+        } || pwm_reach_is_claimed(reached);
         if blocked {
             return Out::err(outcome::REFUSED);
         }
+        let at_rest = || output_gate::channels(reached, &level).is_none_or(output_gate::Ask::is_stop);
+        output_gate::issue_checked(&self.0, azos_devif::key::PWM, op_nr, ask, || Self::write(ch, op), at_rest)
+    }
+
+    fn write(ch: u32, op: impl FnOnce(u32) -> i32) -> Out<()> {
         // The buzzer's channel has one holder at a time (the kernel host or
         // the ring-3 one); a write from the other is refused, not queued.
         let rc = if ch == azos_drv_actuator::buzzer_channel::CHANNEL {
@@ -401,22 +448,33 @@ impl PwmServer {
     }
 }
 
+/// `duty_ns` as channel `ch` would run it now. `None`: the duty it has. Unknown where the part keeps no period.
+#[cfg(feature = "board-io")]
+fn pwm_level(ch: u32, duty_ns: Option<u32>) -> Level {
+    if duty_ns == Some(0) {
+        return Level::LOW;
+    }
+    azos_drv_actuator::pwm::pwm_get(ch).map_or(Level::UNKNOWN, |now| Level(duty_ns.unwrap_or(now.duty_ns), now.period_ns))
+}
+
 #[cfg(feature = "board-io")]
 impl azos_devif::Pwm for PwmServer {
     fn enable(&mut self) -> Out<()> {
-        self.run(Reach::Control, |_| true, azos_drv_actuator::pwm::pwm_enable)
+        // As a period: another thread may set a duty meanwhile. Only a channel that stands at an end is judged by it.
+        self.run(PwmIdl::OP_ENABLE, Reach::Control, |ch| pwm_level(ch, None).at_an_end(), |_| true, azos_drv_actuator::pwm::pwm_enable)
     }
     fn disable(&mut self) -> Out<()> {
-        self.run(Reach::Control, |_| true, azos_drv_actuator::pwm::pwm_disable)
+        self.run(PwmIdl::OP_DISABLE, Reach::Control, |_| Level::LOW, |_| true, azos_drv_actuator::pwm::pwm_disable)
     }
     fn set_period(&mut self, ns: u32) -> Out<()> {
-        self.run(Reach::Control, |_| true, |ch| azos_drv_actuator::pwm::pwm_set_period(ch, ns))
+        // Another thread may set a duty between the look and the write: any period is a full move.
+        self.run(PwmIdl::OP_SET_PERIOD, Reach::Control, |_| Level::UNKNOWN, |_| true, |ch| azos_drv_actuator::pwm::pwm_set_period(ch, ns))
     }
     fn set_duty(&mut self, ns: u32) -> Out<()> {
-        self.run(Reach::DutyOnly, |_| true, |ch| azos_drv_actuator::pwm::pwm_set_duty(ch, ns))
+        self.run(PwmIdl::OP_SET_DUTY, Reach::DutyOnly, |ch| pwm_level(ch, Some(ns)), |_| true, |ch| azos_drv_actuator::pwm::pwm_set_duty(ch, ns))
     }
     fn set_duty_pct(&mut self, pct: u32) -> Out<()> {
-        self.run(Reach::DutyOnly, |_| pct <= 100, |ch| azos_drv_actuator::pwm::pwm_set_duty_pct(ch, pct))
+        self.run(PwmIdl::OP_SET_DUTY_PCT, Reach::DutyOnly, |_| Level(pct, 100), |_| pct <= 100, |ch| azos_drv_actuator::pwm::pwm_set_duty_pct(ch, pct))
     }
 }
 
@@ -459,45 +517,29 @@ impl SpiServer {
         azos_drv_bus::spi::SpiPort::from_badge(self.0.badge)
     }
 
-    /// The write gate of a device the topology marks as an actuator (see [`crate::bus_actuator`]).
-    fn actuating<T: Default>(&self, op: u32) -> Result<(), Out<T>> {
-        if crate::bus_actuator::write_admitted(self.0.tid, azos_devif::key::SPI, self.0.badge, op) {
-            Ok(())
-        } else {
-            Err(Out::err(outcome::REFUSED))
+    /// Op `op_nr`, which puts `sent` on the wire. Only a write's own bytes can be a stop.
+    fn send<T: Default>(&self, op_nr: u16, sent: Bytes, op: impl FnOnce(azos_drv_bus::spi::SpiPort) -> Out<T>) -> Out<T> {
+        let marked = crate::bus_actuator::marked(azos_devif::key::SPI, self.0.badge);
+        if let Err(o) = output_gate::writer(&self.0, marked) {
+            return o;
         }
+        let mut buf = [0u8; i2c::MAX_BYTES];
+        let n = if marked { sent.copy_to(&mut buf) } else { 0 };
+        output_gate::bus(&self.0, azos_devif::key::SPI, op_nr, marked, &buf[..n], || op(self.port()))
     }
 }
 
 impl azos_devif::Spi for SpiServer {
     fn transfer(&mut self, data: Bytes) -> Out<Bytes> {
-        if let Err(o) = self.0.gate::<Bytes>(CapPerms::WRITE) {
-            return o;
-        }
-        if let Err(o) = self.actuating::<Bytes>(azos_devif::SpiIdl::OP_TRANSFER as u32) {
-            return o;
-        }
-        self.port().transfer(data)
+        self.send(azos_devif::SpiIdl::OP_TRANSFER, data, |mut port| port.transfer(data))
     }
 
     fn write(&mut self, data: Bytes) -> Out<()> {
-        if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
-            return o;
-        }
-        if let Err(o) = self.actuating::<()>(azos_devif::SpiIdl::OP_WRITE as u32) {
-            return o;
-        }
-        self.port().write(data)
+        self.send(azos_devif::SpiIdl::OP_WRITE, data, |mut port| port.write(data))
     }
 
     fn read(&mut self, reg: u32, len: u32) -> Out<Bytes> {
-        if let Err(o) = self.0.gate::<Bytes>(CapPerms::WRITE) {
-            return o;
-        }
-        if let Err(o) = self.actuating::<Bytes>(azos_devif::SpiIdl::OP_READ as u32) {
-            return o;
-        }
-        self.port().read(reg, len)
+        self.send(azos_devif::SpiIdl::OP_READ, Bytes::default(), |mut port| port.read(reg, len))
     }
 
     fn set_mode(&mut self, mode: u32) -> Out<()> {
@@ -515,13 +557,7 @@ impl azos_devif::Spi for SpiServer {
     }
 
     fn hold_cs(&mut self, hold: bool) -> Out<()> {
-        if let Err(o) = self.0.gate::<()>(CapPerms::WRITE) {
-            return o;
-        }
-        if let Err(o) = self.actuating::<()>(azos_devif::SpiIdl::OP_HOLD_CS as u32) {
-            return o;
-        }
-        self.port().hold_cs(hold)
+        self.send(azos_devif::SpiIdl::OP_HOLD_CS, Bytes::default(), |mut port| port.hold_cs(hold))
     }
 }
 
@@ -611,19 +647,6 @@ impl azos_devif::Can for CanServer {
     }
 }
 
-/// Most slots a queue's ring can have (the region protocol's index width).
-const SLOTS_MAX: usize = 1 << 31;
-
-/// Slots of a `W`-word ring in `bytes`: the largest power of two that fits, `None` below two.
-fn slots_for<const W: usize>(bytes: usize) -> Option<u32> {
-    let room = bytes.checked_sub(RING_SLOTS)? / (W * 8);
-    if room < 2 {
-        return None;
-    }
-    let n = 1usize << (usize::BITS - 1 - room.leading_zeros());
-    Some(n.min(SLOTS_MAX) as u32)
-}
-
 /// Why a handle a client hands the kernel as a ring is not one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegionRefusal {
@@ -659,7 +682,7 @@ pub fn ring_region(tid: u32, handle: CapHandle, need: CapPerms, site: azos_decis
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct QueueEnd {
     pub(crate) region: u32,
-    pub(crate) slots: u32,
+    pub(crate) slots: RingCap,
 }
 
 impl QueueEnd {
@@ -672,7 +695,7 @@ impl QueueEnd {
             RegionRefusal::Denied => outcome::DENIED,
             RegionRefusal::Swappable => outcome::UNSUPPORTED,
         })?;
-        let Some(slots) = slots_for::<W>(bytes) else {
+        let Some(slots) = RingCap::largest(bytes, W * 8) else {
             return Err(outcome::BAD_ARGUMENT);
         };
         let end = QueueEnd { region, slots };
@@ -684,20 +707,28 @@ impl QueueEnd {
     }
 
     fn ring_bytes<const W: usize>(&self) -> usize {
-        SpscSlots::<W>::bytes(self.slots)
+        SpscSlots::<W>::bytes(self.slots.get())
+    }
+
+    /// Run `step` on the ring. `None` when the region is gone or is not one piece.
+    fn on_ring<const W: usize, R>(&self, step: impl FnOnce(SpscSlots<'_, W>) -> R) -> Option<R> {
+        let r = azos_ipc::memobj::memobj_with_span_ref(self.region, self.ring_bytes::<W>(), |map| {
+            SpscSlots::with_cap(map, self.slots).map(step)
+        });
+        r.ok().flatten().flatten()
     }
 
     /// Append `item`: `Ok(false)` when full (the item is lost), `Err` when the region is gone.
     pub(crate) fn push<const W: usize>(&self, item: &[u64; W]) -> Result<bool, ()> {
-        let step = azos_ipc::memobj::memobj_with_span_ref(self.region, self.ring_bytes::<W>(), |base| {
-            match (SpscSlots::<W> { base, cap: self.slots }).try_push(item) {
+        let step = self.on_ring::<W, _>(|ring| {
+            match ring.try_push(item) {
                 RingStep::Done => (true, None),
-                RingStep::DoneWake { addr } => (true, Some(addr - base)),
+                RingStep::DoneWake { addr } => (true, Some(addr - ring.base())),
                 RingStep::Blocked => (false, None),
             }
         });
         match step {
-            Ok(Some((pushed, wake))) => {
+            Some((pushed, wake)) => {
                 if let Some(off) = wake {
                     // The reader announced it may be asleep: wake it after the
                     // region table is released.
@@ -705,28 +736,28 @@ impl QueueEnd {
                 }
                 Ok(pushed)
             }
-            _ => Err(()),
+            None => Err(()),
         }
     }
 
     /// Take the oldest item: `Ok(None)` when the ring is empty.
     pub(crate) fn pop<const W: usize>(&self) -> Result<Option<[u64; W]>, ()> {
-        let step = azos_ipc::memobj::memobj_with_span_ref(self.region, self.ring_bytes::<W>(), |base| {
+        let step = self.on_ring::<W, _>(|ring| {
             let mut out = [0u64; W];
-            match (SpscSlots::<W> { base, cap: self.slots }).try_pop(&mut out) {
+            match ring.try_pop(&mut out) {
                 RingStep::Done => (Some(out), None),
-                RingStep::DoneWake { addr } => (Some(out), Some(addr - base)),
+                RingStep::DoneWake { addr } => (Some(out), Some(addr - ring.base())),
                 RingStep::Blocked => (None, None),
             }
         });
         match step {
-            Ok(Some((item, wake))) => {
+            Some((item, wake)) => {
                 if let Some(off) = wake {
                     azos_ipc::port::notify_wake_kernel(self.region, off as u32, 1);
                 }
                 Ok(item)
             }
-            _ => Err(()),
+            None => Err(()),
         }
     }
 }

@@ -2,7 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! How often a refused connection is recorded, and when the Domain counts as short of memory.
 
-use crate::policy::{may_listen, Pressure, Refusals, SeedStep, SeedWait, Trail, Volume};
+use crate::harness::*;
+use crate::policy::{may_listen, Clock, Logs, Pressure, Records, Refusals, SeedStep, SeedWait, Stage, Trail, Volume, WINDOW_MAX_MS};
+use crate::server::{Decision, Report, Rule, Verdict, MAX_FAILURES};
+use crate::t_auth::at_service;
 
 #[test]
 fn a_flood_of_refusals_is_one_record_per_window() {
@@ -16,9 +19,32 @@ fn a_flood_of_refusals_is_one_record_per_window() {
     // The window ends: the next one carries the held count.
     assert_eq!(r.refused(11_000), Some(1_001));
     assert_eq!(r.refused(11_001), None);
-    // At the end of the connection the rest is written, once.
-    assert_eq!(r.flush_due(21_001), Some(1));
-    assert_eq!(r.flush_due(21_002), None);
+    // The rest is written at the end of the next window, which is twice as long, and once.
+    assert_eq!(r.flush_due(30_999), None);
+    assert_eq!(r.flush_due(31_000), Some(1));
+    assert_eq!(r.flush_due(100_000), None);
+}
+
+/// **Canary.** Leave the window as it is after the quiet hour.
+#[test]
+fn window_falls_back_after_quiet() {
+    let mut r = Refusals::new(10_000);
+    let mut last = 0;
+    for now in (0..WINDOW_MAX_MS).step_by(1_000) {
+        if r.refused(now).is_some() {
+            last = now;
+        }
+    }
+    let end = WINDOW_MAX_MS - 1_000;
+    assert!(end - last > 10_000, "the window did not grow");
+    // Less than an hour of quiet is a flood that pauses.
+    assert!(r.flush_due(last + WINDOW_MAX_MS).is_some());
+    assert_eq!(r.refused(end + WINDOW_MAX_MS - 1), None);
+    // An hour of it is the end: a record at once, and the next after the first window.
+    let later = end + 2 * WINDOW_MAX_MS;
+    assert!(r.refused(later).is_some());
+    assert_eq!(r.refused(later + 9_999), None);
+    assert_eq!(r.refused(later + 10_000), Some(2));
 }
 
 fn drain(levels: &[u8]) -> impl FnMut() -> Option<u8> + '_ {
@@ -162,6 +188,136 @@ fn one_refusal_per_connection_costs_one_record_a_window() {
     let due = r.flush_due(12_000).expect("due");
     assert_eq!(counted + due, 100);
     assert_eq!(r.flush_due(12_001), None);
+}
+
+fn refusal(rule: Rule, why: &'static str) -> Decision {
+    let report = Some(Report { reason: 3, attempt: 0, user: Vec::new(), proof: None });
+    Decision { rule, verdict: Verdict::Refuse, subject: b"mallory".to_vec(), key: None, why, count: 1, report }
+}
+
+/// **Canary.** Leave out the `Verdict::Admit` of `Records::record`.
+#[test]
+fn login_is_never_held_back() {
+    let mut r = Records::new(10_000);
+    let first = r.record(refusal(Rule::Login, "first"), 1_000).expect("the first refusal is written at once");
+    assert_eq!((first.count, first.report.as_ref().unwrap().attempt), (1, 0));
+    assert_eq!(r.record(refusal(Rule::Login, "second"), 1_001), None);
+    let mut login = refusal(Rule::Login, "in");
+    login.verdict = Verdict::Admit;
+    assert_eq!(r.record(login.clone(), 1_002), Some(login), "written, and as it is");
+    assert_eq!(r.record(refusal(Rule::Login, "third"), 1_003), None);
+    // Another kind has its own window.
+    assert!(r.record(refusal(Rule::Session, "session"), 1_004).is_some());
+    assert!(r.record(refusal(Rule::Kex, "kex"), 1_005).is_some());
+    assert_eq!(r.due(10_999), None);
+    // The window is over: the count shows the last one.
+    let held = r.due(11_000).expect("two were held back");
+    assert_eq!((held.why, held.count, held.report.as_ref().unwrap().attempt), ("third", 2, 2));
+    assert!(String::from_utf8(held.line()).unwrap().contains("login refuse user=mallory count=2 why=third"));
+    assert_eq!(r.due(50_000), None);
+}
+
+/// The count goes with the next refusal when that comes before the end of the window is seen.
+#[test]
+fn next_refusal_carries_the_count() {
+    let mut r = Records::new(10_000);
+    for now in 0..5 {
+        let _ = r.record(refusal(Rule::Session, "early"), now);
+    }
+    let next = r.record(refusal(Rule::Session, "late"), 10_000).expect("a new window");
+    assert_eq!((next.why, next.count), ("late", 5));
+    assert_eq!(r.due(50_000), None, "nothing is counted twice");
+}
+
+/// Strangers who try keys, and a user who asks for what is not offered: one record of each kind a window.
+/// **Canary.** Write every decision in `Records::record`.
+#[test]
+fn flood_keeps_the_login_record() {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
+    let login = env.decisions.last().expect("the login").line();
+    for _ in 0..200 {
+        cl.channel_request(0, b"x11-req", false, b"");
+        exchange(&mut cl, &mut srv, &mut env);
+    }
+    for _ in 0..40 {
+        let (mut srv, mut cl) = at_service(&cfg, &mut env);
+        for _ in 0..MAX_FAILURES {
+            cl.auth_publickey(b"root", &other_seed(), true);
+            exchange(&mut cl, &mut srv, &mut env);
+        }
+        assert!(srv.is_closed());
+    }
+    let made = std::mem::take(&mut env.decisions);
+    assert_eq!(made.len() as u32, 1 + 200 + 40 * MAX_FAILURES);
+
+    let mut records = Records::new(10_000);
+    let mut written = Vec::new();
+    for (now, d) in made.into_iter().enumerate() {
+        written.extend(records.record(d, now as u64));
+    }
+    while let Some(d) = records.due(20_000) {
+        written.push(d);
+    }
+    // The login, and of each kind the first refusal and the count of the rest.
+    assert_eq!(written.len(), 1 + 2 + 2);
+    let refused: u32 = written.iter().filter(|d| d.verdict == Verdict::Refuse).map(|d| d.count).sum();
+    assert_eq!(refused, 200 + 40 * MAX_FAILURES, "every refusal is in a count");
+    let mut trail = Trail::new(8 * 1024, true);
+    let mut disk = Disk::default();
+    for d in &written {
+        assert!(trail.record(&mut disk, &d.line()));
+    }
+    assert!(disk.log.starts_with(&login), "the login was pushed out of the log");
+}
+
+/// A week of refusals of every kind, each second.
+/// **Canary.** Write the logins where the refusals are, or let the window stay at 10 s.
+#[test]
+fn login_outlives_days_of_flood() {
+    const HOURS: u64 = 7 * 24;
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let _ = logged_in(&cfg, &mut env, true);
+    let login = env.decisions.last().expect("the login");
+    let mut logs = Logs::new(32 * 1024, true, Disk::default(), Disk::default(), b"logins are elsewhere\n");
+    assert!(logs.record(login.verdict, &login.line()));
+    let mut records = Records::new(10_000);
+    let mut written = 0;
+    for s in 0..HOURS * 3600 {
+        for rule in [Rule::Kex, Rule::Login, Rule::Session] {
+            if let Some(d) = records.record(refusal(rule, "flood"), s * 1000) {
+                assert!(logs.record(d.verdict, &d.line()));
+                written += 1;
+            }
+        }
+    }
+    assert_eq!(logs.logins.log, login.line(), "the first login is not in its log");
+    assert!(logs.logins.old.is_empty());
+    assert!(!logs.refusals.old.is_empty(), "the flood was too short to rotate its own log");
+    for log in [&logs.refusals.log, &logs.refusals.old] {
+        assert!(log.starts_with(b"logins are elsewhere\n"), "a log of refusals does not say where the logins are");
+    }
+    // One an hour of each kind, once the window has grown.
+    assert!(written <= 3 * (HOURS + 10), "{written} writes of the flash");
+}
+
+/// A client that keeps the only connection without a session keeps everybody out.
+#[test]
+fn only_a_session_may_last() {
+    let late = Clock::STAGE_MS + 1;
+    let mut c = Clock::new(0);
+    assert_eq!(c.overdue(Clock::STAGE_MS), None);
+    assert_eq!(c.overdue(late), Some(Stage::Login));
+    c.reach(Stage::Idle, 5_000);
+    assert_eq!(c.overdue(late), None, "the login starts its own time");
+    assert_eq!(c.overdue(5_000 + late), Some(Stage::Idle));
+    c.reach(Stage::Session, 6_000);
+    assert_eq!(c.overdue(u64::MAX), None);
+    c.reach(Stage::Over, 7_000);
+    c.reach(Stage::Session, 8_000);
+    assert_eq!(c.overdue(7_000 + late), Some(Stage::Over), "a second session does not start it again");
 }
 
 /// **Canary.** `sshd-listen-canary`: it listens with none.

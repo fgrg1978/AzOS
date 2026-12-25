@@ -16,7 +16,7 @@ use crate::dev_queue::{DevQueue, IrqHooks, Turn};
 use crate::sd_csd::csd_bits;
 pub use crate::sd_csd::csd_sectors;
 use azos_dma::Direction;
-use azos_drv_api::block::{DeviceWait, FlushError};
+use azos_drv_api::block::{DeviceWait, FlushError, IrqWatch, SILENT_DISK};
 use azos_drvkit::{Mmio, Window};
 use azos_records::kerr;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -349,6 +349,7 @@ static IRQ_LINE: AtomicU32 = AtomicU32::new(u32::MAX);
 /// The task sleeping for the controller's next event, listed with the fences
 /// that make the list-then-look-again handshake sound.
 static WAIT: DeviceWait = DeviceWait::new();
+static IRQ_WATCH: IrqWatch = IrqWatch::new();
 /// Interrupts taken / waits that slept (diagnostics, [`irq_counts`]).
 static IRQ_TAKEN: AtomicU32 = AtomicU32::new(0);
 static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
@@ -422,7 +423,7 @@ pub fn irq_on<R: Mmio>(r: &R) -> bool {
 /// CPU under `-icount ... sleep=off` jumps its clock to the next timer). `ready`
 /// is what the sleeper looks at after it is listed. `false` when the caller
 /// cannot sleep (polled mode, no scheduler): it then spins.
-fn sleep_until<R: Mmio>(r: &R, deadline: u64, ready: impl FnOnce(&R) -> bool) -> bool {
+fn sleep_until<R: Mmio>(r: &R, deadline: u64, ready: impl Fn(&R) -> bool) -> bool {
     if !irq_mode() {
         return false;
     }
@@ -442,6 +443,9 @@ fn sleep_until<R: Mmio>(r: &R, deadline: u64, ready: impl FnOnce(&R) -> bool) ->
     });
     if blocked {
         IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
+        if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), || ready(r)) {
+            azos_records::kwarn!("[SDMMC] {}", SILENT_DISK);
+        }
     }
     blocked
 }

@@ -246,6 +246,10 @@ pub struct InterfaceDesc {
 }
 
 impl InterfaceDesc {
+    /// Class, subclass, then protocol, one byte each from the top.
+    pub fn triple(&self) -> u32 {
+        (self.class as u32) << 16 | (self.subclass as u32) << 8 | self.protocol as u32
+    }
     pub fn endpoints(&self) -> &[EndpointDesc] {
         &self.endpoints[..self.num_endpoints as usize]
     }
@@ -261,6 +265,8 @@ pub struct AltEndpoint {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ConfigDesc {
+    /// Its place in the device's list: the index a descriptor read names it by. `value` is what SET_CONFIGURATION takes.
+    pub index: u8,
     pub value: u8,
     pub attrs: u8,
     /// bMaxPower in descriptor units (2 mA, or 8 mA for SuperSpeed).
@@ -275,7 +281,16 @@ pub struct ConfigDesc {
     pub dropped: u8,
 }
 
+/// RNDIS: the ACM class and subclass under a vendor protocol. Not a serial line, and no class here drives it. `triple` is class, subclass and protocol.
+pub fn is_rndis(triple: u32) -> bool {
+    triple == 0x02_02_ff
+}
+
 impl ConfigDesc {
+    pub fn starts_with_rndis(&self) -> bool {
+        self.interfaces().first().is_some_and(|i| is_rndis((i.class as u32) << 16 | (i.subclass as u32) << 8 | i.protocol as u32))
+    }
+
     pub fn interfaces(&self) -> &[InterfaceDesc] {
         &self.interfaces[..self.num_interfaces as usize]
     }

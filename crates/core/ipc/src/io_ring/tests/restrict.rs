@@ -171,8 +171,8 @@ fn busy_ring_is_not_restricted() {
 #[test]
 fn registered_buffer_holds_off_list() {
     let (_g, id, phys) = setup_unpriv();
-    // SAFETY: this thread is the ring's only user and no pass runs. The state is set by hand: the option may be off.
-    let bufs = |r| unsafe { regbufs_of(id as usize).e[RING_MAX_REGBUFS - 1] = RegBuf { r, len: 64, ..RegBuf::FREE } };
+    // The state is set by hand: the option may be off.
+    let bufs = |r| sets_for_tests(id as usize).1.e[RING_MAX_REGBUFS - 1] = RegBuf { r, len: 64, ..RegBuf::FREE };
     bufs(7);
     assert_eq!(restrict(id, bits(&[OP_NOP]), Some(&[0x11])), Err(IoRingCapError::Busy));
     // SAFETY: as above.

@@ -145,7 +145,7 @@ fn only_the_terminal_server_lists_console_input() {
             "image profile {} and the console's input: only TERMD.ELF may list it", ip.image,
         );
     }
-    for ip in THIRDPARTY_PROFILES.iter().chain(THIRDPARTY_NATIVE_PROFILES) {
+    for ip in THIRDPARTY_PROFILES {
         assert!(!image_filter(ip).op_listed(k, c), "third-party row {} lists console input", ip.image);
     }
     for p in RESTRICTED {
@@ -242,26 +242,17 @@ fn each_family_interface_is_its_tools_alone() {
     }
 }
 
-/// The module ops are `LXSRV.ELF`'s alone (and, with Kconfig
-/// AZ_MODULES, `INADRV.ELF`'s, the host of `INA219.AZ`), and
-/// the Linux server's profile holds no actuator, device, fork/exec
-/// or untyped power call: a Linux server never holds an
-/// actuator), by profile as well as by topology row. It lists
-/// `SYS_CAP_INFO` and `SYS_IPC_CALL` for one reason, the entropy
-/// endpoint its allocator reads (`azos_ualloc`); the lookup reads the
-/// task's own table, and the row holds that one capability
-/// (topology-tests).
+/// The module ops are the module host's alone: with Kconfig AZ_MODULES,
+/// `INADRV.ELF`, the host of `INA219.AZ`.
 ///
-/// **Canary.** Add `DOMAIN_MODULE_MAP_X` to `TOOLBOX.ELF`'s row, or
-/// `azos_devif::key::GPIO` to `LXSRV.ELF`'s ifaces: red, naming it.
+/// **Canary.** Add `DOMAIN_MODULE_MAP_X` to `TOOLBOX.ELF`'s row: red, naming it.
 #[test]
-fn only_the_linux_server_lists_the_module_calls() {
+fn only_module_hosts_load_modules() {
     use azos_abi::invoke::{op_class, op_kind, DOMAIN_MODULE_MAP_X, DOMAIN_MODULE_VERIFY};
-    use azos_abi::syscall_nr as nr;
     for op in [DOMAIN_MODULE_VERIFY, DOMAIN_MODULE_MAP_X] {
         let (k, c) = (op_kind(op), op_class(op));
         for ip in IMAGE_PROFILES {
-            let host = ip.image == "LXSRV.ELF" || (cfg!(feature = "az-modules") && ip.image == "INADRV.ELF");
+            let host = cfg!(feature = "az-modules") && ip.image == "INADRV.ELF";
             assert_eq!(image_filter(ip).op_listed(k, c), host,
                        "image profile {} and module op {op:#06x}: only a module host may list it", ip.image);
         }
@@ -270,12 +261,6 @@ fn only_the_linux_server_lists_the_module_calls() {
                     "role profile {p} grants module op {op:#06x}");
         }
     }
-    let lx = row("LXSRV.ELF");
-    let f = image_filter(lx);
-    assert!(!f.is_allowed(nr::SYS_SPAWN_EX as u16), "LXSRV.ELF lists spawn_ex");
-    assert_no_process_ops(&f, "LXSRV.ELF");
-    assert_eq!(lx.ifaces, &[azos_devif::key::ENTROPY], "the allocator rekeys through the entropy endpoint");
-    assert!(!lx.audit, "the Linux server's row is enforcing, not audit");
 }
 
 /// The Linux runtime (`userspace/services/lxrt`) has no row of its own: it

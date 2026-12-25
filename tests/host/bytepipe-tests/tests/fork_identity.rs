@@ -33,5 +33,5 @@ fn child_asks_again() {
 fn pipes_keep_the_core_id() {
     let code: String = PIPE.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
     assert!(code.contains("azos_rt_core::identity::cached("));
-    assert!(!code.contains("AtomicU32"), "a copy of the cache would outlive the notice");
+    assert!(!code.contains("AtomicU32::new"), "a copy of the cache would outlive the notice");
 }

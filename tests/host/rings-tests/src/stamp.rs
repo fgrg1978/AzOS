@@ -3,7 +3,7 @@
 //! `canary-stamp-no-seq-check`: the book hands back the entry of whichever sample shares the slot.
 //! `canary-stamp-dropped`: the producer stamps what it dropped.
 
-use azos_rings::region::{BytesProducer, Publish, RingStep, SpscBytes};
+use azos_rings::region::{BytesProducer, Publish, RingStep, SharedMap, SpscBytes};
 use azos_rings::{Stamp, StampBook};
 
 const CAP: u32 = 4;
@@ -12,8 +12,11 @@ const SLOT: u32 = 64;
 #[repr(C, align(64))]
 struct Buf([u8; 4096]);
 
-fn producer(b: &mut Buf) -> BytesProducer {
-    BytesProducer::new(SpscBytes { base: b.0.as_mut_ptr() as usize, cap: CAP, slot_bytes: SLOT })
+/// The test keeps `b` for as long as the producer.
+fn producer(b: &mut Buf) -> BytesProducer<'static> {
+    // SAFETY: the caller's buffer, which only the ring touches.
+    let map = unsafe { SharedMap::from_mapping(b.0.as_mut_ptr() as usize, b.0.len()) }.unwrap();
+    BytesProducer::new(SpscBytes::new(map, CAP, SLOT).unwrap())
 }
 
 #[test]

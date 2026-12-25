@@ -167,6 +167,9 @@ egress-one-guest-canary = []
 socket-lowest-index-canary = []
 # Canary (host suite `net-tests`): a port bound to localhost is open to the network.
 loopback-bind-open-canary = []
+# Canary (host suite `net-tests`): 127.0.0.0/8 is routed as any other network.
+# Never in a real build.
+loopback-net-canary = []
 # Canary (host suite `net-tests`): a port is bound to another host's address.
 foreign-bind-canary = []
 # Canary (host suite `net-tests`): a listener's accept queue is unbounded.
@@ -238,7 +241,7 @@ estop-udp-unfiltered-canary = []
 estop-udp-bind-canary = []
 # Gate canary (host suite `net-tests`): a frame whose source cannot be a peer is accepted. Never in a real build.
 martian-source-canary = []
-# Canary (host suite `net-tests`): a frame to another host's address reaches ARP and IP.
+# Canary (host suite `net-tests`): a frame to another host's address reaches ARP and IP, or the holder of a NIC queue.
 # Never in a real build.
 l2-foreign-unicast-canary = []
 # Canary (host suite `net-tests`): the NICs are not asked for the all-hosts group.

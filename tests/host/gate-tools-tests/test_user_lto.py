@@ -47,8 +47,7 @@ class UserLto(unittest.TestCase):
                     subdir = "" if isa == "riscv64" else isa
                     goals = [str(out_root / "build" / subdir / f"{name}.elf") for name in CASES.values()]
                     plan = subprocess.check_output(
-                        ["make", "-n", f"AZOS_OUT={out_root}", "BUILDQ=0", "LX_LINUX_RELEASE=",
-                         *goals],
+                        ["make", "-n", f"AZOS_OUT={out_root}", "BUILDQ=0", *goals],
                         cwd=ROOT, env=env, text=True,
                     )
                     for group, name in CASES.items():

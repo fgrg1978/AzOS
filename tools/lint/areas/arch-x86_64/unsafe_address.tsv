@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unsafe address debt (tools/lint/unsafe_address.py): safe functions that follow an address they
+# are given, and structs whose public address such a function follows. Rows only go down:
+# python3 tools/lint/unsafe_address.py --update
+# path	fns	structs
+arch/x86_64/src/ext/hv/hw.rs	2	0
+arch/x86_64/src/ext/hv/vmx_hw.rs	1	0
+arch/x86_64/src/firmware/platform.rs	1	0
+arch/x86_64/src/mmu.rs	2	0
+kernel/src/entry/x86_64/arch_entry.rs	1	0
+kernel/src/entry/x86_64/boot_hooks.rs	3	0
+kernel/src/entry/x86_64/ext/hv.rs	4	0
+kernel/src/entry/x86_64/ext/limine.rs	1	0
+userspace/services/acpid/src/main.rs	1	0

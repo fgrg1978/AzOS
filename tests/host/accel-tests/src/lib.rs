@@ -317,32 +317,39 @@ fn unsupported_and_bad_slot() {
 mod serve_tests {
     use super::*;
     use azos_accel::serve::{Attach, Server};
-    use azos_rings::region::{RingStep, SpscSlots};
+    use azos_rings::region::{RingStep, SharedMap, SpscSlots};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     const SLOTS: u32 = 4;
 
     struct Client {
-        cmds: SpscSlots<8>,
-        done: SpscSlots<8>,
-        arena: &'static mut [u8],
+        cmds: SpscSlots<'static, 8>,
+        done: SpscSlots<'static, 8>,
+        arena: &'static [AtomicU8],
         at: Attach,
     }
 
-    fn region(bytes: usize) -> &'static mut [u8] {
+    /// Aligned as a mapping is.
+    fn region(bytes: usize) -> &'static [AtomicU8] {
         let v = vec![0u64; bytes.div_ceil(8) + 8].leak();
         let base = (v.as_mut_ptr() as usize).next_multiple_of(64);
-        unsafe { core::slice::from_raw_parts_mut(base as *mut u8, bytes) }
+        // SAFETY: inside the leaked words, which nothing else reaches.
+        unsafe { core::slice::from_raw_parts(base as *const AtomicU8, bytes) }
+    }
+
+    fn ring() -> SpscSlots<'static, 8> {
+        let r = region(SpscSlots::<8>::bytes(SLOTS));
+        // SAFETY: leaked, aligned by `region`, and only the ring touches it.
+        let map = unsafe { SharedMap::from_mapping(r.as_ptr() as usize, r.len()) };
+        SpscSlots::new(map.unwrap(), SLOTS).unwrap()
     }
 
     fn client(domain: u32, mem: u64, slice_us: u32) -> Client {
-        let ring = SpscSlots::<8>::bytes(SLOTS);
-        let (c, d) = (region(ring), region(ring));
-        let cmds = SpscSlots::<8> { base: c.as_ptr() as usize, cap: SLOTS };
-        let done = SpscSlots::<8> { base: d.as_ptr() as usize, cap: SLOTS };
+        let (cmds, done) = (ring(), ring());
         cmds.init();
         done.init();
         let arena = region(mem as usize);
-        let at = Attach { domain, mem_bytes: mem, slice_us, cmds, done, arena_base: arena.as_ptr() as usize, arena_len: mem as usize };
+        let at = Attach { domain, mem_bytes: mem, slice_us, cmds, done, arena };
         Client { cmds, done, arena, at }
     }
 
@@ -354,6 +361,10 @@ mod serve_tests {
         assert_ne!(c.cmds.try_push(&j.to_slot()), RingStep::Blocked);
     }
 
+    fn bytes(arena: &[AtomicU8]) -> Vec<u8> {
+        arena.iter().map(|b| b.load(Ordering::Relaxed)).collect()
+    }
+
     fn reap(c: &Client) -> Option<Completion> {
         let mut s = [0u64; 8];
         (c.done.try_pop(&mut s) != RingStep::Blocked).then(|| Completion::from_slot(&s).unwrap())
@@ -361,7 +372,7 @@ mod serve_tests {
 
     fn put(c: &mut Client, j: &Job, bytes: &[i8]) {
         for (i, b) in bytes.iter().enumerate() {
-            c.arena[j.in_off as usize + i] = *b as u8;
+            c.arena[j.in_off as usize + i].store(*b as u8, Ordering::Relaxed);
         }
     }
 
@@ -376,7 +387,7 @@ mod serve_tests {
         assert_eq!(s.poll(clock(1000), |_| {}), 1);
         let d = reap(&c).unwrap();
         assert_eq!((d.tag, d.code), (7, code::OK));
-        assert_eq!(out_i32(c.arena, &j, 4), vec![1 * 5 + 2 * 7, 1 * 6 + 2 * 8, 3 * 5 + 4 * 7, 3 * 6 + 4 * 8]);
+        assert_eq!(out_i32(&bytes(c.arena), &j, 4), vec![1 * 5 + 2 * 7, 1 * 6 + 2 * 8, 3 * 5 + 4 * 7, 3 * 6 + 4 * 8]);
         assert!(reap(&c).is_none());
         s.detach(i, |_| {});
     }
@@ -416,6 +427,12 @@ mod serve_tests {
         let mut seen = 0;
         assert_eq!(s.attach(c.at, |_| seen += 1).unwrap_err().reason, reason::ARENA);
         assert_eq!(seen, 1, "the refusal is recorded");
+        c.at.mem_bytes = 33 * 1024;
+        let mut records = 0;
+        assert_eq!(s.attach(c.at, |_| records += 1).unwrap_err().reason, reason::DOMAIN_MEMORY, "over its cap first");
+        assert_eq!(records, 1);
+        let all = client(3, 32 * 1024, 100);
+        assert!(s.attach(all.at, |_| {}).is_ok(), "the refusals reserved nothing");
     }
 
     #[test]
@@ -446,8 +463,8 @@ mod serve_tests {
         assert_eq!(reap(&a).map(|d| d.tag), Some(100));
         assert_eq!(reap(&b).map(|d| d.tag), Some(200));
         assert!(reap(&a).is_none() && reap(&b).is_none());
-        assert_eq!(out_i32(a.arena, &j, 1), vec![2]);
-        assert_eq!(out_i32(b.arena, &j, 1), vec![8]);
+        assert_eq!(out_i32(&bytes(a.arena), &j, 1), vec![2]);
+        assert_eq!(out_i32(&bytes(b.arena), &j, 1), vec![8]);
     }
 
     #[test]

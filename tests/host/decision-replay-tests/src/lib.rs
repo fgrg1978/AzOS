@@ -198,7 +198,7 @@ fn the_reason_codes_are_the_schedulers() {
     assert_eq!(rd::rt_short_by_us(n), Some(rt_no_room_short_us()));
     for (i, name) in azos_decision::REFUSAL_REASONS.iter().enumerate().skip(1) {
         let r = [Refusal::Malformed, Refusal::NoRoom, Refusal::BandCap, Refusal::Busy, Refusal::Levels, Refusal::ClassOff,
-            Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable][i - 1];
+            Refusal::Envelope, Refusal::CoreClass, Refusal::Unschedulable, Refusal::RunAhead][i - 1];
         assert_eq!((r.code() as usize, r.name()), (i, *name));
     }
 }

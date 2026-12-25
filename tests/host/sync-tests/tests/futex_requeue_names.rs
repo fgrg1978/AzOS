@@ -11,7 +11,7 @@ use azos_abi::error::Status;
 use azos_sync_tests::pi_futex::{self as pf, word_owner, Names, PiCmd};
 use azos_sync_tests::pi_names::NAMES;
 use azos_sync_tests::waitgraph::{self, EdgeKind, PiWaiters, SchedPi, UnblockReason};
-use sync_test_sched::{addr, boot, call, futex, futex_table, page_out, page_out_again, run_woken, scheduler, turns, user_word, wake, Call, PI};
+use sync_test_sched::{addr, boot, call, futex, futex_table, no_frames, page_out, page_out_again, run_woken, scheduler, turns, user_word, wake, Call, UserError, PI};
 
 /// Slots of one process. `NAMED` takes no part: its owner name is `WAITER`'s TID.
 const OWNER: usize = 1;
@@ -96,7 +96,7 @@ fn look(w: Words) -> Option<(futex::Key, u32)> {
 /// `WAITER` sleeps on the condition, bound for the lock.
 fn wait(w: Words) -> Call {
     let seen = w.cond.load(SeqCst);
-    let a = call(WAITER, move || futex::wait_requeue_pi_native(&|| look(w), &|| false, addr(w.lock), seen, None));
+    let a = call(WAITER, move || futex::wait_requeue_pi_native(&|| look(w), &|| Err(UserError::Fault), addr(w.lock), seen, None));
     assert_eq!(a.answer(), None, "the waiter sleeps on the condition");
     a
 }
@@ -104,7 +104,7 @@ fn wait(w: Words) -> Call {
 /// `OWNER` changes the condition and signals one waiter.
 fn signal(w: Words) -> Option<i64> {
     let now = w.cond.fetch_add(1, SeqCst) + 1;
-    call(OWNER, move || futex::cmp_requeue_pi_native(&|| look(w), &|| false, addr(w.lock), 0, now)).answer()
+    call(OWNER, move || futex::cmp_requeue_pi_native(&|| look(w), &|| Err(UserError::Fault), addr(w.lock), 0, now)).answer()
 }
 
 /// Is `t` on an object of the wait graph?
@@ -258,6 +258,29 @@ fn fault_in_waits_off_graph() {
     s.finish();
 }
 
+/// A word whose page has no frame to come back to is not a bad address: the lock and the woken waiter answer `NoMemory`.
+///
+/// Mutants: `futex-word-all-fault`, `futex-wake-all-fault`.
+#[test]
+fn no_frame_is_no_fault() {
+    let no_memory = Some(Status::NoMemory.to_syscall_ret());
+    let Some(s) = setup() else { return };
+    assert_eq!(lock(OWNER, s.w).answer(), Some(0));
+    let a = lock(WAITER, s.w);
+    assert_eq!(a.answer(), None);
+    page_out(s.w.lock, || {});
+    no_frames(true);
+    let refused = lock(NAMED, s.w).answer();
+    wake(WAITER);
+    run_woken(TURNS);
+    let woken = a.answer();
+    no_frames(false);
+    assert_eq!((refused, woken), (no_memory, no_memory));
+    assert!(!queued(WAITER), "it left the graph");
+    assert_eq!(unlock(OWNER, s.w), Some(0));
+    s.finish();
+}
+
 /// A leader exits before its threads, and one of them waits for a PI lock it holds. The robust walk hands the word over
 /// although its page goes out again after the fault-in: the graph ends the leader's edges only once its threads are gone,
 /// so a waiter the walk leaves asleep keeps the process for good.
@@ -283,5 +306,123 @@ fn owner_death_survives_page_out() {
     assert_eq!(word_owner(word).map(|o| o.raw()), scheduler::tid_for_idx(WAITER), "the word names the waiter");
     assert_ne!(word & pf::FUTEX_OWNER_DIED, 0, "the waiter is not told that the owner died");
     assert_eq!(linux(WAITER, PiCmd::Unlock).answer(), Some(0));
+    s.finish();
+}
+
+/// A lock of the Linux personality whose word has no frame to come back to. `WAITER` sleeps on it, then `FIRST` when `two`.
+fn held_and_out_of_reach(w: &'static AtomicU32, two: bool) -> Vec<Call> {
+    let linux = |t: usize| call(t, move || pf::sys_futex_pi(addr(w), PiCmd::Lock { deadline: None }, Names::LinuxTid));
+    assert_eq!(linux(OWNER).answer(), Some(0));
+    let waiters: Vec<Call> = [WAITER, FIRST][..1 + usize::from(two)].iter().map(|&t| linux(t)).collect();
+    assert!(waiters.iter().all(|a| a.answer().is_none()), "the waiters sleep on the lock");
+    page_out(w, || {});
+    no_frames(true);
+    waiters
+}
+
+/// The walk of the dying owner.
+fn robust_walk(w: &'static AtomicU32) -> Option<i64> {
+    call(OWNER, move || pf::robust_owner_died(PROCESS, addr(w), OWNER as u32).map_or(-1, i64::from)).answer()
+}
+
+/// The owner dies while its word cannot be written: the state alone hands the lock over, and the heir writes the word once
+/// it can, with the mark the walk owed it. Mutants `robust-pi-word-only`, `robust-pi-mark-lost`.
+#[test]
+fn owner_death_needs_no_page() {
+    let Some(s) = setup() else { return };
+    let w = s.w.lock;
+    let a = held_and_out_of_reach(w, false);
+    let woke = robust_walk(w);
+    no_frames(false);
+    assert_eq!(woke, Some(1), "the walk left the waiter asleep");
+    run_woken(TURNS);
+    assert_eq!(a[0].answer(), Some(0), "the waiter never got the lock");
+    let word = w.load(SeqCst);
+    assert_eq!(word_owner(word).map(|o| o.raw()), scheduler::tid_for_idx(WAITER), "the word names the waiter");
+    assert_ne!(word & pf::FUTEX_OWNER_DIED, 0, "the waiter is not told that the owner died");
+    assert_eq!(call(WAITER, move || pf::sys_futex_pi(addr(w), PiCmd::Unlock, Names::LinuxTid)).answer(), Some(0));
+    s.finish();
+}
+
+/// An heir that cannot reach the word either answers `NoMemory`, and does not keep the lock from who waits behind it.
+/// Mutant `pi-heir-keeps-lock`.
+#[test]
+fn pageless_heir_hands_on() {
+    let no_memory = Some(Status::NoMemory.to_syscall_ret());
+    let Some(s) = setup() else { return };
+    let w = s.w.lock;
+    let a = held_and_out_of_reach(w, true);
+    let woke = robust_walk(w);
+    run_woken(TURNS);
+    no_frames(false);
+    assert_eq!(woke, Some(1));
+    assert_eq!((a[0].answer(), a[1].answer()), (no_memory, no_memory), "the second waiter sleeps behind an heir that gave up");
+    assert_eq!(call(OWNER, move || pf::sys_futex_pi(addr(w), PiCmd::Unlock, Names::LinuxTid)).answer(), Some(0));
+    s.finish();
+}
+
+/// 0: no switch yet. Else 1, plus 1 if the heir had its wake by then.
+static AT_SWITCH: AtomicU32 = AtomicU32::new(0);
+
+fn switched_out() {
+    AT_SWITCH.store(1 + u32::from(sync_test_sched::has_wake(WAITER)), SeqCst);
+}
+
+/// An owner that gives a lock up loses its waiter's urgency, and a tick takes the CPU from it right then. The heir has its wake
+/// already: a former owner that gets no turn, held back by its Domain's ceiling, keeps nobody asleep.
+/// Mutants `futex-unlock-late-wake`, `futex-walk-late-wake`, `futex-exec-late-wake`.
+#[test]
+fn heir_woken_before_switch() {
+    let Some(s) = setup() else { return };
+    let w = s.w.lock;
+    let linux = |t: usize, cmd: PiCmd| call(t, move || pf::sys_futex_pi(addr(w), cmd, Names::LinuxTid));
+    azos_sync_tests::preempt::set_resched_callback(switched_out);
+    PI.set_rt(WAITER, 5);
+    let ways: [(&str, fn(u64) -> i64); 3] = [
+        ("unlock", |a| pf::sys_futex_pi(a, PiCmd::Unlock, Names::LinuxTid)),
+        ("robust walk", |a| pf::robust_owner_died(PROCESS, a, OWNER as u32).map_or(-1, |_| 0)),
+        ("exec", |_| {
+            waitgraph::release_owned(OWNER as u32, EdgeKind::FutexPi, false);
+            0
+        }),
+    ];
+    for (name, give_up) in ways {
+        assert_eq!(linux(OWNER, PiCmd::Lock { deadline: None }).answer(), Some(0));
+        let a = linux(WAITER, PiCmd::Lock { deadline: None });
+        assert_eq!((a.answer(), PI.runs_at(OWNER)), (None, 5), "{name}: the owner runs for its waiter");
+        AT_SWITCH.store(0, SeqCst);
+        sync_test_sched::tick_at_unboost();
+        assert_eq!(call(OWNER, move || give_up(addr(w))).answer(), Some(0), "{name}");
+        assert_eq!(AT_SWITCH.load(SeqCst), 2, "{name}: 1 is a switch with the heir asleep, 0 no switch at all");
+        run_woken(TURNS);
+        assert_eq!(a.answer(), Some(0), "{name}");
+        assert_eq!(linux(WAITER, PiCmd::Unlock).answer(), Some(0), "{name}");
+    }
+    PI.set_rt(WAITER, 0);
+    s.finish();
+}
+
+/// A process's first thread ends holding a lock nobody waits for, and waits for its threads. One that locks it AFTER that gets it at
+/// once, with the mark of a dead owner: asleep it would keep the process, which waits for it, for good. In Linux words, whose
+/// lock no list named, the answer is Linux's, `NoTask`. Mutants `pi-gone-unset`, `pi-gone-name-not-ended`.
+#[test]
+fn late_locker_of_ended_leader() {
+    let Some(s) = setup() else { return };
+    let w = s.w.lock;
+    let linux = |t: usize, cmd: PiCmd| call(t, move || pf::sys_futex_pi(addr(w), cmd, Names::LinuxTid));
+    let ends = || call(OWNER, || { waitgraph::release_owned(OWNER as u32, EdgeKind::FutexPi, true); 0 }).answer();
+
+    assert_eq!(lock(OWNER, s.w).answer(), Some(0));
+    assert_eq!(ends(), Some(0));
+    assert_eq!(lock(WAITER, s.w).answer(), Some(0), "the thread sleeps behind the leader that waits for it");
+    assert!(owns(WAITER, s.w) && w.load(SeqCst) & pf::FUTEX_OWNER_DIED != 0, "it is not told that the owner died");
+    assert_eq!(unlock(WAITER, s.w), Some(0));
+
+    waitgraph::back(OWNER as u32);
+    assert_eq!(linux(OWNER, PiCmd::Lock { deadline: None }).answer(), Some(0));
+    assert_eq!(ends(), Some(0));
+    assert_eq!(linux(WAITER, PiCmd::Lock { deadline: None }).answer(), Some(Status::NoTask.to_syscall_ret()));
+    waitgraph::back(OWNER as u32);
+    assert_eq!(linux(OWNER, PiCmd::Unlock).answer(), Some(0));
     s.finish();
 }

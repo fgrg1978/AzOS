@@ -554,7 +554,7 @@ fn map_pieces(space: azos_mm::aspace::SpaceRef, file: azos_abi::cap::HandleWord,
         return failure;
     }
     if shared {
-        crate::handlers::mmap_area_placed(base);
+        crate::handlers::mmap_area_placed(base, end);
     } else {
         crate::handlers::mmap_placed(base, end);
     }

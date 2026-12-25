@@ -11,6 +11,8 @@ const FW: &[u8] = b"min_fw_version";
 struct Fake {
     files: [Vec<u8>; 2],
     nv: Digest,
+    /// The index is bound to the loader and kernel before this one.
+    moved: bool,
     steps: usize,
     /// The TPM extends and its answer is lost.
     mute: bool,
@@ -18,7 +20,7 @@ struct Fake {
 
 impl Fake {
     fn new() -> Self {
-        Fake { files: [Vec::new(), Vec::new()], nv: [0; 32], steps: usize::MAX, mute: false }
+        Fake { files: [Vec::new(), Vec::new()], nv: [0; 32], moved: false, steps: usize::MAX, mute: false }
     }
 
     fn step(&mut self) -> bool {
@@ -54,9 +56,19 @@ impl Home for Fake {
         (!self.mute).then_some(self.nv)
     }
     fn extend(&mut self, data: &Digest) -> bool {
-        let on = self.step();
+        let on = !self.moved && self.step();
         if on {
             self.nv = extended(&self.nv, data);
+        }
+        on
+    }
+    fn moved(&mut self) -> bool {
+        self.moved
+    }
+    fn renew(&mut self, data: &Digest) -> bool {
+        let on = self.step();
+        if on {
+            (self.nv, self.moved) = (extended(&[0; 32], data), false);
         }
         on
     }
@@ -100,7 +112,7 @@ fn replaced_floor_files_are_lost() {
     let mut bent = home.files.clone();
     bent.iter_mut().for_each(|f| *f.last_mut().unwrap() ^= 1);
     for files in [old, [Vec::new(), Vec::new()], bent] {
-        let mut home = Fake { files, nv: home.nv, steps: usize::MAX, mute: false };
+        let mut home = Fake { files, nv: home.nv, moved: false, steps: usize::MAX, mute: false };
         assert_eq!(home.floor(FW), Err(Lost));
         assert_eq!(home.floor(FW), Err(Lost), "reading them changed nothing");
         assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true), "a repair starts them again");
@@ -149,6 +161,69 @@ impl Home for Unanswered<'_> {
     fn extend(&mut self, data: &Digest) -> bool {
         self.0.extend(data);
         false
+    }
+    fn moved(&mut self) -> bool {
+        self.0.moved()
+    }
+    fn renew(&mut self, data: &Digest) -> bool {
+        self.0.renew(data);
+        false
+    }
+}
+
+/// Another loader or kernel starts, and its boot is cut after each step: the floors are the ones the old index vouched for,
+/// and the boot after it has them bound to itself, whichever kernel it is.
+/// **Mutants** `floor-anchor-stays-moved`, `floor-anchor-renews-over-old`: red.
+#[test]
+fn another_kernel_keeps_the_floors() {
+    for lost in [None, Some(0), Some(1)] {
+        for steps in 0..=4 {
+            for again in [false, true] {
+                let mut home = holding(4);
+                assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true));
+                if let Some(i) = lost {
+                    home.files[i].clear();
+                }
+                (home.moved, home.steps) = (true, steps);
+                let held = load(&mut home).map(|h| h.unwrap().get(FW));
+                let case = format!("file {lost:?} lost, cut after {steps}");
+                assert_eq!(held, Ok(5), "{case}: a move that fails loses nothing this boot");
+                home.moved |= again;
+                assert_eq!(home.floor(FW), Ok(5), "{case}");
+                assert!(!home.moved, "{case}: nothing binds the index to this kernel");
+                assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true), "{case}: and it rises");
+                assert_eq!(home.floor(FW), Ok(6), "{case}");
+            }
+        }
+    }
+}
+
+/// The old value is asked before the index is bound again: files it does not vouch for stay lost, and only the repair ends it.
+/// **Mutant** `floor-anchor-binds-old-files`: red.
+#[test]
+fn another_kernel_refuses_old_files() {
+    let mut home = holding(4);
+    let old = home.files.clone();
+    assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true));
+    let nv = home.nv;
+    (home.files, home.moved) = (old, true);
+    assert_eq!(home.floor(FW), Err(Lost));
+    assert_eq!((home.nv, home.moved), (nv, true), "the value that says so is kept");
+    assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true), "the repair binds it");
+    assert_eq!(home.floor(FW), Ok(5));
+}
+
+/// The TPM bound the index and its answer was lost: the same boot and the next one both find the floors.
+#[test]
+fn unanswered_renewal_is_found_again() {
+    for next in [false, true] {
+        let mut home = holding(4);
+        home.moved = true;
+        assert_eq!(load(&mut Unanswered(&mut home)).map(|h| h.unwrap().get(FW)), Ok(4));
+        if !next {
+            assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true));
+        }
+        assert_eq!(home.floor(FW), Ok(if next { 4 } else { 6 }));
     }
 }
 

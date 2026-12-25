@@ -20,6 +20,9 @@ mod buddy;
 #[allow(dead_code, reason = "cfg(test) exercises zone policies on simulated memory")]
 #[path = "../../../../crates/core/mm/src/zone.rs"]
 mod zone;
+#[allow(dead_code, reason = "cfg(test) exercises the lists of returned addresses")]
+#[path = "../../../../crates/core/mm/src/va_reuse.rs"]
+mod va_reuse;
 
 #[allow(dead_code, reason = "the suite reads the owner without the kernel's hook or Domains")]
 #[path = "../../../../crates/core/mm/src/page_owner.rs"]
@@ -472,6 +475,8 @@ mod pmm_tests;
 mod buddy_tests;
 #[cfg(test)]
 mod zone_tests;
+#[cfg(test)]
+mod va_reuse_tests;
 #[cfg(test)]
 mod ro_hooks;
 #[cfg(test)]

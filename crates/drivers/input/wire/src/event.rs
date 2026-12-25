@@ -92,6 +92,15 @@ pub const fn unpack(w: u64) -> (u16, u16, u32) {
     (w as u16, (w >> 16) as u16, (w >> 32) as u32)
 }
 
+/// Word 1 of a 16-byte event (`Documentation/hmi.md`): the lowest bit of the slot of the person who acted. Reserved, 0.
+pub const PERSON_SHIFT: u32 = 20;
+pub const PERSON_BITS: u32 = 4;
+
+/// Whether a reader takes this word 1: not when it names a person, which none knows.
+pub const fn person_untold(word1: u64) -> bool {
+    word1 >> PERSON_SHIFT & ((1 << PERSON_BITS) - 1) == 0
+}
+
 /// The digit of a key, `b'0'` to `b'9'`, on the digit row or the keypad. By key, not by character: the digit row is the
 /// same key on every layout.
 pub const fn key_digit(code: u16) -> Option<u8> {

@@ -313,10 +313,6 @@ loopback_preempt_row	$AZOS_OUT/build/disk-aarch64-vsbench.img	1
 loopback_preempt_row	$AZOS_OUT/build/disk-vsbench.img	1
 loopback_preempt_row	$CI_LOG_DIR/loopback-$want-$isa.img	1
 loopback_preempt_row	$CI_LOG_DIR/loopback-$want-$isa.log	1
-lx_module_row	$AZOS_OUT/build/disk-aarch64-lx.img	1
-lx_module_row	$AZOS_OUT/build/disk-lx.img	1
-lx_module_row	$CI_LOG_DIR/$tag.img	1
-lx_module_row	$CI_LOG_DIR/$tag.log	1
 masked_window_row	$AZOS_OUT/build/disk-aarch64-ipctest.img	1
 masked_window_row	$CI_LOG_DIR/${slug}-disk.img	1
 masked_window_row	$CI_LOG_DIR/${slug}-kernel.img	1

@@ -58,6 +58,9 @@ host_job mutant_row "iommu: doorbell left after an error canary" doorbell-kept-o
 host_job mutant_row "iommu: raw message inside a window canary" raw-message-in-window
 # So does a kernel driver's.
 host_job mutant_row "iommu: kernel driver told the interrupt file canary" kernel-message-raw
+# Two installers of one device: one is refused (dma-tests tests/install_race.rs).
+host_job mutant_row "dma: device installed twice canary" dma-install-twice
+host_job mutant_row "dma: installer that looks first canary" dma-install-scan-first
 host_job mutant_row "iommu: message refused once the rings are mapped canary" kernel-message-rings-first
 host_job mutant_row "iommu: no window left, raw message canary" window-refusal-raw
 host_job mutant_row "iommu: message for some member of a group canary" kernel-message-any-member
@@ -65,6 +68,8 @@ host_job mutant_row "iommu: translating with a lost window canary" enable-withou
 host_job mutant_row "iommu: function the firmware left running cut canary" kept-function-cut
 host_job mutant_row "iommu: any function left running canary" kept-any-function
 host_job mutant_row "dma: sibling thread cannot unmap canary" dma-unmap-thread-owner
+# BARs are kept packed: a driver that names one asks by its number.
+host_job mutant_row "pci: BAR read by position canary" pci-bar-by-position
 # A driver's own PCI function (`azos_pci::Function`, the kit's PciConfig):
 # its MSI programmed through it lands on that function, as over the kit's fake.
 host_job host_canary_row "pci: function view reaches its device canary" pci-tests function-is-dev0-canary function_view_matches_fake
@@ -229,6 +234,7 @@ gate_rows_x86_iommu_row() {
     # NIC on a kernel built failing closed (`x86_fc_defconfig`),
     # `iommu_boot_verdict`; its canary builds `azos_iommu/translate-starts-open-canary`.
     x86_iommu_row() { # x86_iommu_row <label> <qemu IOMMU device> <flavour> <PASS|CANARY> [bail|pool|boot|measure]
+        local -x X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM"
         local label="$1" unit="$2" flavour="$3" expect="$4" mode="${5:-}" feats="dhcp-smoke" stop='DHCPSMOKE\]|KERNEL PANIC|\[X86-TRAP\]' armed="" bail=""
         amd_vi_missing "$label" "$unit" && return
         case "$mode" in bail|pool) bail=1; [ "$expect" = CANARY ] && armed=iommu-fail-open ;; esac
@@ -422,7 +428,7 @@ gate_rows_blk_pci_row() {
         rm -f "$log"
         par_ready
         if [ "$isa" = x86_64 ]; then
-            X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|KERNEL PANIC|\[X86-TRAP\]" -smp 1 -nic none \
+            X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM" X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|KERNEL PANIC|\[X86-TRAP\]" -smp 1 -nic none \
                 -device amd-iommu,dma-remap=on "${dev[@]}" || { rm -f "$kcopy" "$kcopy.features" "$disk"; return; }
         else
             if [ "$isa" = riscv64 ]; then

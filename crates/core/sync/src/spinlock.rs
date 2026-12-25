@@ -181,7 +181,7 @@ impl<T> SpinLock<T> {
         #[cfg(feature = "lockdep")]
         self.ld_acquire(true);
         self.acquire_spin();
-        IrqsOffGuard { lock: self }
+        IrqsOffGuard { lock: self, _here: core::marker::PhantomData }
     }
 
     /// Before a caller's own wait, a loop over `try_lock`: the order is checked as [`lock`](Self::lock) checks it.
@@ -316,6 +316,8 @@ impl<T> Drop for IrqSaveGuard<'_, T> {
 /// Drops the lock only. Interrupt state and the preemption count stay the caller's.
 pub struct IrqsOffGuard<'a, T> {
     lock: &'a SpinLock<T>,
+    /// Neither `Send` nor `Sync`: the interrupts it counts on are this CPU's.
+    _here: core::marker::PhantomData<*mut ()>,
 }
 
 impl<T> core::ops::Deref for IrqsOffGuard<'_, T> {

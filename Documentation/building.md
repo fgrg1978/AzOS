@@ -9,7 +9,7 @@ list. Configuration is in [config.md](config.md); writing programs is in [sdk.md
 ## Toolchains
 
 Source: `rust-toolchain.toml`, `.cargo/config.toml`, `Makefile`, `mk/vars.mk`,
-`tools/build/relibc_build.sh`, `deny.toml`.
+`deny.toml`.
 
 | Tool | Used for |
 |---|---|
@@ -18,9 +18,9 @@ Source: `rust-toolchain.toml`, `.cargo/config.toml`, `Makefile`, `mk/vars.mk`,
 | QEMU: `qemu-system-riscv64`, `qemu-system-aarch64`, `qemu-system-x86_64` | `make qemu*` targets and the QEMU scenarios of the gate. |
 | riscv64 binutils: `riscv64-unknown-elf-as`, `riscv64-unknown-elf-objcopy` | On every host: the hand-assembled riscv64 test programs whose digests `build/image_hashes.rs` holds, which every kernel build and host suite reads; `objcopy` makes the VF2 and U-Boot kernel binaries. |
 | `mkfs.fat` (dosfstools) and mtools (`mcopy`) | Every FAT volume and disk image. Homebrew installs `mkfs.fat` in an `sbin` directory, which must be on `PATH`. |
-| `zig`, `cbindgen` | `make relibc` and `make lxthreads` (C programs): `zig` is the C compiler and linker, `cbindgen` generates relibc's headers. |
-| A Linux-targeting `clang` (`LX_CC`) | The Linux module fixtures (`LXTEST.KO`) and the static Linux test program. |
-| A container runtime | `make lx-kbuild`, which builds Linux modules with Linux's own Kbuild in a pinned container. Without one the target prints `SKIP: <reason>`. |
+| `zig` | `make lxthreads`, the pthreads test of the Linux personality: `zig` is its C compiler and linker. |
+| A Linux-targeting `clang` (`LX_CC`) | The static Linux test program. |
+| A container runtime | The Linux kernels of vsbench's Linux column, built with Linux's own Kbuild in a pinned container (`make lx-kbuild-image`, `tools/build/lx_kbuild/run.sh vsbench`). Without one the script prints `SKIP: <reason>`. |
 | `cargo-deny` | The supply-chain check of the N0 tier, offline. |
 
 `tools/gate/ci_check.sh` looks for the tools its selected rows need before its first build and
@@ -42,12 +42,12 @@ Source: `mk/fetch.mk`, `tools/build/fetch.py`, `tools/build/third_party_fetch.sh
 `third_party/MANIFEST.json`, `third_party/known_cves.tsv`.
 
 `make build` never downloads. `make fetch` is the one target that does, and it fetches
-everything the build takes from outside the checkout: the five pinned source trees
-(`limine`, `linux`, `lvgl` (sparse; no build consumes it yet), `relibc`, `u-boot`, through `third_party_fetch.sh`), the dated
+everything the build takes from outside the checkout: the four pinned source trees
+(`limine`, `linux`, `lvgl` (sparse; no build consumes it yet), `u-boot`, through `third_party_fetch.sh`), the dated
 Rust toolchain with `rust-src` and `llvm-tools-preview`, the host tools the recipes call
 (Homebrew on macOS: the exact `brew install` line is printed and run; on Linux the apt or dnf
-line is printed and not run), `cbindgen` at its pinned version, the Python packages
-(in a venv under `$AZOS_OUT/venv` when the host interpreter lacks them), the `make lx-kbuild`
+line is printed and not run), the Python packages
+(in a venv under `$AZOS_OUT/venv` when the host interpreter lacks them), the `make lx-kbuild-image`
 container image and, from the pinned Linux tree, the kernels of vsbench's Linux column
 (`$AZOS_OUT/build/vsbench-linux`, `tools/bench/vsbench_linux_in.sh`). Every explicit
 `cargo +<channel>` uses the dated channel of `rust-toolchain.toml` (`RUST_CHANNEL`). Anything
@@ -58,17 +58,20 @@ installed or already OK. The vendored crates are in the tree and need no network
 |---|---|
 | `make fetch` | Everything above. A tree is skipped when its `HEAD` is the pinned gitlink. |
 | `make fetch ADVISORIES=1` | Also rewrites the tracked RustSec snapshot (`third_party/advisory-db`) when it is older than its 45-day limit. Without it `make fetch` changes no tracked file; `fetch-check` shows the snapshot's age. |
-| `make fetch CONFIG=1` | Only the trees the `.config` consumes: `RELIBC` gives `relibc`, `X86_BOOT_LIMINE` gives `limine`, `FOREIGN_DRIVERS_LX` gives `linux`. `u-boot` has no symbol (only the riscv64 netboot gate row builds it) and comes with plain `make fetch`. |
+| `make fetch CONFIG=1` | Only the trees the `.config` consumes: `X86_BOOT_LIMINE` gives `limine`. `u-boot` (only the riscv64 netboot gate row builds it) and `linux` (vsbench's Linux column) have no symbol and come with plain `make fetch`. |
 | `make fetch COMPANION=1` | Also the optional companion peer's venv from its hashed lock files; `COMPANION_OPTIONAL=1` adds matplotlib, Pillow, scipy, opencv-python and astropy. |
 | `make fetch-check` | Read-only. For each tree: the pin, the checkout state, the newest stable upstream tag (`git ls-remote --tags`; `OFFLINE=1` skips it), the CVEs of `known_cves.tsv` and whether an update exists; the RustSec result for the lockfiles; every inventory item with its state, where it is used, its pinned version, source and checksum. |
-| `make fetch-update NAME=<tree> [VERSION=<tag>]` | Moves one pin: the `tag` in `.gitmodules`, the gitlink, `third_party/MANIFEST.json`; fetches the tree (which verifies the tag peels to the gitlink); prints what changed and what to rebuild and test. It does not commit. `relibc` is a commit pin: `VERSION` is a full commit id, default the upstream `HEAD`. |
+| `make fetch-update NAME=<tree> [VERSION=<tag>]` | Moves one pin: the `tag` in `.gitmodules`, the gitlink, `third_party/MANIFEST.json`; fetches the tree (which verifies the tag peels to the gitlink); prints what changed and what to rebuild and test. It does not commit. |
 
 A vendored crate is not moved by `fetch-update`. `python3 tools/build/vendor.py bump CRATE VERSION
 FILE.crate [--from OLD]` replaces one package under `third_party/vendor` offline. It records
 the new version and the archive's SHA-256 in `VENDOR_PIN` and in each tracked consumer
 `Cargo.lock` outside the vendor directory that pins the old version. It refuses an unknown or pruned
 crate, a malformed or older version, a `.crate` of another name or version or with a member outside
-its directory, and a lockfile with another checksum. `userspace/lib/tls-probe/vendor.py check` then
+its directory, and a lockfile with another checksum. `vendor.py add CRATE VERSION FILE.crate` puts in a
+package the tree does not hold, with the same checks. A second version of a crate goes to
+`CRATE-VERSION`, beside the first. It writes no lockfile. Both verbs leave out a crate's `.pem` and `.key`
+test files, and its `.gitignore` and `.gitattributes`. `userspace/lib/tls-probe/vendor.py check` then
 judges the tree; `regen` moves all of it. `fetch-check` reports advisories offline through
 `tools/lint/advisories.sh`.
 
@@ -269,8 +272,8 @@ Other targets:
 | Target | What |
 |---|---|
 | `make sdk`, `make sdk-check` | The SDK of the `.config` ISA; the port layer's checks ([sdk.md](sdk.md)) |
-| `make ports` | ripgrep (`rg`), fd (`fd`) and kibi (`kibi`) for the three ISAs from `third_party/ports` and the vendored crates; all three are system-volume images (Kconfig `USERSPACE_RG`, `USERSPACE_FD`, `USERSPACE_KIBI`) |
-| `make relibc`, `make lxthreads` | C programs against relibc (needs `zig` and the fetched tree, `tools/build/third_party_fetch.sh relibc`); the pthreads test of the Linux personality, linked with musl by `zig` |
+| `make ports` | ripgrep (`rg`), fd (`fd`), kibi (`kibi`) and six commands of uutils for the three ISAs from `third_party/ports` and the vendored crates; all are system-volume images (Kconfig `USERSPACE_RG`, `USERSPACE_FD`, `USERSPACE_KIBI`, and `UUTILS_EACH` or `UUTILS_ONE`) |
+| `make lxthreads` | The pthreads test of the Linux personality, linked with musl by `zig` |
 | `make micro-config`, `micro-topology`, `micro-check`, `micro`, `micro-test`, `micro-qemu` | The MCU kernel (`micro/`): riscv32imac, M-mode, PMP |
 | `make vf2`, `flash-vf2`, `vf2-console`, `vf2-ktest`, `vf2-pstore` | The VisionFive 2 image, writing it to an SD card (`VF2_SD`), its serial console (`VF2_SERIAL`), and the board-farm rows (`tools/dev/farm/README.md`) |
 | `make k1`, `flash-k1`, `k1-console` | The same for the SpacemiT K1 (`K1_SD`, `K1_SERIAL`) |
@@ -281,7 +284,7 @@ Other targets:
 | `make make-gguf` | The policy file |
 | `make qemu-systest` | The system-call test program in ring 3 |
 | `make qemu-dhcp-smoke`, `qemu-net-pair` | Network smoke runs |
-| `make lx-kbuild`, `lx-compare` | Linux modules built by Linux's Kbuild in a container; instruction counts against Linux on the same QEMU |
+| `make lx-kbuild-image` | The pinned container that builds vsbench's Linux kernels |
 | `make ota-send`, `tftp-serve`, `boot-scr` | Send firmware over TCP; serve it over TFTP; the U-Boot A/B slot-selection script |
 | `make worktree-seed FROM=<worktree>` | Seed a fresh worktree's cargo caches from another |
 | `make wt-prepare WT=<worktree>` | Put a fresh worktree's untracked inputs in place: `.config` from the gate's riscv64 defconfig (or `WT_DEFCONFIG=<name>`), the userspace Kconfig (`tools/build/gen_userspace_kconfig.py`) and the test key pair (`tools/sign/gen_test_key.py`); what is already there is kept |
@@ -538,7 +541,7 @@ boot, trap, `kernel/src/smokes/`), then the other glob hits; at most `GATE_N1_MA
 `GATE_BASE` (default `HEAD`); `GATE_DRY=1` prints what would run.
 Knobs of the full gate: `CI_TIER=fast` (every build, host and lint row, one QEMU row per
 subsystem per ISA), `CI_TIER=rows` with `CI_ROWS` (the rows named) or `CI_TIER=core` (below); `CI_JOBS` or
-`GATE_JOBS` (jobs at once, default 4); `CI_SKIP_QEMU=1`; `CI_SKIP_FUZZ=1`; `CI_INJECT_FAIL=<row>` (a
+`GATE_JOBS` (jobs at once, default 4); `GATE_QEMU_MAX` (QEMUs at once on the host, default 4); `CI_SKIP_QEMU=1`; `CI_SKIP_FUZZ=1`; `CI_INJECT_FAIL=<row>` (a
 canary: that row must fail). Per-row timing goes to `$AZOS_OUT/build/ci-logs/timing.tsv`. The
 gate is run by hand; there is no hosted CI.
 
@@ -547,6 +550,16 @@ there, with the pid of the first (`CI_GATE_WAIT=<seconds>` waits for it, another
 The short tiers (`make check0`, `check1`, `check-compile`, `check-contracts`, `check-fast`) take the directory in the
 same way. A `make` that builds or boots, and the lints, share it with each other but not with a gate: each refuses the
 other while it runs, and `make qemu` runs until its QEMU ends.
+
+A bigger host is told by its settings; nothing is guessed from the cores. `GATE_JOBS` and `GATE_QEMU_MAX` widen the
+boots, `GATE_DISK_MIN_GB` (default 20) is the free disk below which the gate does not start, and the build queue has
+`BUILD_SLOT_SLOTS`, `BUILD_SLOT_JOBS` and the load caps `BUILD_SLOT_LOAD_MAX_AGENT` and `BUILD_SLOT_LOAD_MAX_L1`. In
+one output directory the rows build one at a time and only their boots overlap. `GATE_BUILD_JOBS=<n>` (default 1) shares
+out the rows of a `CI_TIER=rows` run over n lanes. A lane is a gate of its own with a directory of its own: `$AZOS_OUT`,
+then `$AZOS_OUT-lane2` and so on, each with the free disk of `GATE_DISK_MIN_GB`. The lanes share out `GATE_JOBS` and the
+build threads. Rows of one kernel configuration stay in one lane, which builds it once; a `par -s` row runs alone, after
+the lanes. One result line and one ledger in `$AZOS_OUT/build/ci-logs` cover them all (`lanes.tsv` says which lane had
+which row), and a lane that dies is a failure.
 
 A rows run makes only what its rows read: the image table and the volumes of their ISA, and the kernels
 they boot. Of the lints it runs one, that aarch64 rows boot the Image; `make check0` runs the others.
@@ -577,15 +590,18 @@ machine that enters at EL2 (`virtualization=on`), a machine other than `virt`, a
 the 64 KiB granule, the ID-register probe). `tools/lint/qemu_accel_lint.py` (n0) fails a gate script that
 names `qemu-system-aarch64` itself or an untagged feature row.
 
-The x86_64 launcher, `tools/gate/qemu_x86.py`, selects KVM when QEMU can initialize a KVM guest on Linux x86_64.
-Otherwise it selects TCG. `ACCEL=tcg` forces TCG. For KVM-eligible rows, `ACCEL=kvm` requires a successful probe.
-A row selects TCG with `-icount`, `--tcg`, a CPU model other than `max` or `host`, or feature properties on `max`.
-The `host` CPU model requires KVM. The gate's x86_64 rows, which need CPU features such as SVM or specific CPUID bits, carry `--tcg`; only the KASLR
-boot row may use KVM. One `ACCEL` covers a mixed-ISA gate: `hvf` and `kvm` apply to their own ISA and read as `auto`
-for the other. The gate counts each launcher-selected accelerator once per row verdict,
-including failed rows. Rows that bypass both launchers contribute no tags. The accelerator lint checks the
-x86_64 table, the `--tcg` tag of every x86_64 start outside the KVM-eligible scripts, and direct QEMU calls in the
-gate scripts, nested directories included.
+The x86_64 launcher, `tools/gate/qemu_x86.py`, selects TCG unless `ACCEL=kvm` asks for KVM. The gate then refuses to
+start where QEMU cannot initialize a KVM guest (a Linux x86_64 host with a usable `/dev/kvm`). The first line of a run and
+its result line name the accelerator of the x86_64 rows and the cap of QEMUs. Under `ACCEL=kvm` a row still gets TCG with
+`-icount`, a CPU model other than `max` or `host`, feature properties on `max`, or its own mark: `X86_TCG="<reason>"` on
+its `par` line or in its function, for what KVM cannot give (SVM on an Intel host, supervisor protection keys, a machine
+check bank the test fills). A reason that starts with `unverified:` marks a row nobody has judged under KVM yet.
+`tools/gate/qemu_tap.py` refuses to start a marked row under anything but TCG, and
+`python3 tools/lint/qemu_accel_lint.py --tcg-rows` lists the marks. The `host` CPU model requires KVM. One `ACCEL` covers a
+mixed-ISA gate: `hvf` and `kvm` apply to their own ISA and read as `auto` for the other. The gate counts the accelerator
+of every start once per row verdict, including failed rows. The accelerator lint checks the x86_64 table, that the marks
+are the listed ones, that no script waits at a number of QEMUs of its own, and direct QEMU calls in the gate scripts,
+nested directories included.
 
 A QEMU row that reached its marker also fails when its console printed a warning (`tools/gate/console_judge.py`):
 a console program that gave up, a component or program that did not run or is not on the volume, lockdep, a
@@ -656,14 +672,13 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Conflict markers | `git grep` | no tracked file outside `third_party/` holds a merge-conflict marker line |
 | Config index | `python3 tools/build/gen_config_index.py --check` | `Documentation/config.md`'s option index is what the Kconfig tree declares; `--self-test` runs first |
 | Kernel constants | `python3 tools/build/export_kernel_consts.py --self-test` | every Kconfig symbol the companion's constant mirror exports is declared (`make ci-full` compares the mirror itself) |
-| Zbc CRC constants | `python3 tools/build/lx_kbuild/zbc_crc_constants.py` | the CRC-32 fold constants `crates/drivers/lx/glue/lxbase.c` carries are the derived ones |
 | OTA sender | `python3 tools/dev/ota_send.py --self-test` | the sender's header and its single and fleet sends, against a localhost receiver |
 | Claims scanner | `bash tools/lint/claims_check.sh --self-test` | the absolute-claim scanner still finds what it looks for; the scan of the tree (a review aid that always passes) is by hand |
 | Supply chain | `cargo deny check licenses bans sources` | licences, bans and sources of the registry crates (`deny.toml`) |
 
 Other checks live in `tools/`: `tools/lint/aarch64_fp_free_check.sh`
 (the kernel names no FP register outside the lazy user-FP save and restore),
-and `tools/lint/lx_license_lint.py` (the licences of the Linux driver layer).
+and `tools/lint/third_party_lint.py` (licences and pins of the third-party trees).
 
 ## Moving files
 

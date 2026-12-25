@@ -23,6 +23,11 @@ lowers the row. A member with no [lints] table, no unsafe fn in any of its sourc
 #[path] files included) and no rule fails, so a new crate starts checked. So does a root table
 without the two lints.
 
+An `unsafe impl` of Send or Sync for a generic type says what its parameter must be: with none, a
+static of that type hands one thread's raw pointer or guard to another. A parameter with no bound,
+or with only bounds a raw pointer meets (IDLE_BOUNDS), fails. A const or lifetime parameter does
+not count. UNBOUNDED holds the impls still to bound; a row that excuses nothing fails.
+
   unsafe_rule.py              check the tree (the gate row)
   unsafe_rule.py --update     lower the rows to the tree; refuses any rise
   unsafe_rule.py --report     counts per area and the crates still unchecked
@@ -53,6 +58,10 @@ HEADER = (
     "# python3 tools/lint/unsafe_rule.py --update\n"
     "# area\tundoc\tbare\n"
 )
+# `path:Type` of the impls whose parameter still has no bound. Only shrinks.
+UNBOUNDED = frozenset()
+IDLE_BOUNDS = {"Sized", "Copy", "Clone", "Default", "Unpin"}
+_GENERIC_IMPL = re.compile(r"\bunsafe\s+impl\s*<")
 _INCLUDED = re.compile(r'#\[path\s*=\s*"([^"]+)"\]|\binclude!\(\s*"([^"]+)"\s*\)')
 
 
@@ -138,12 +147,102 @@ def unruled(root, members, ws_deny):
     return bad
 
 
+def _split(toks):
+    """Tokens split at the commas outside every bracket. The `>` of `->` closes nothing."""
+    parts, depth, prev = [[]], 0, None
+    for t in toks:
+        if t == ("p", ",") and depth == 0:
+            parts.append([])
+        else:
+            if t[0] == "p" and t[1] in "<([{":
+                depth += 1
+            elif t[0] == "p" and t[1] in ")]}" or t == ("p", ">") and prev != ("p", "-"):
+                depth -= 1
+            parts[-1].append(t)
+        prev = t
+    return parts
+
+
+def _generics_end(toks, i):
+    """Index after the `>` that closes the `<` at `i`."""
+    depth = 0
+    for j in range(i, len(toks)):
+        if toks[j] == ("p", "<"):
+            depth += 1
+        elif toks[j] == ("p", ">") and toks[j - 1] != ("p", "-"):
+            depth -= 1
+            if depth == 0:
+                return j + 1
+    return len(toks)
+
+
+def _bounds(param):
+    """The traits after the `:` of `T: a::A + B<X> = Default`, less the ones a raw pointer meets."""
+    if param[1:2] != [("p", ":")] or param[2:3] == [("p", ":")]:
+        return set()
+    names, last, depth, prev = set(), None, 0, None
+    for t in param[2:]:
+        if depth == 0 and t in (("p", "="), ("p", "+")):
+            names.add(last)
+            last = None
+            if t[1] == "=":
+                break
+        elif t[0] == "p" and t[1] in "<(":
+            depth += 1
+        elif t == ("p", ")") or t == ("p", ">") and prev != ("p", "-"):
+            depth -= 1
+        elif depth == 0 and t[0] == "id" and prev != ("p", ">"):
+            last = t[1]
+        prev = t
+    return (names | {last}) - IDLE_BOUNDS - {None}
+
+
+def unbounded(src):
+    """-> [(type, parameter)] of the `unsafe impl` of Send or Sync with a type parameter that has no bound."""
+    if not _GENERIC_IMPL.search(src):
+        return []
+    t, found = unsafe_budget.lex(src), []
+    for i in range(len(t) - 2):
+        if t[i:i + 3] != [("id", "unsafe"), ("id", "impl"), ("p", "<")]:
+            continue
+        end = _generics_end(t, i + 2)
+        stop = next((j for j in range(end, len(t)) if t[j] in (("p", "{"), ("p", ";"))), len(t))
+        head = t[end:stop]
+        if ("id", "for") not in head:
+            continue
+        at = head.index(("id", "for"))
+        if at == 0 or head[at - 1] not in (("id", "Send"), ("id", "Sync")):
+            continue
+        where = head[head.index(("id", "where")) + 1:] if ("id", "where") in head else []
+        bound = {p[0][1] for p in _split(where) if p and p[0][0] == "id" and _bounds(p)}
+        name = next((x[1] for x in head[at + 1:] if x[0] == "id"), "?")
+        for p in _split(t[i + 3:end - 1]):
+            if p and p[0][0] == "id" and p[0][1] != "const" and p[0][1] not in bound and not _bounds(p):
+                found.append((name, p[0][1]))
+    return found
+
+
+def unbounded_impls(root, files, known=UNBOUNDED):
+    """The problems of the non-test `files`: a new unbounded impl, a row whose file has none."""
+    bad, used = [], set()
+    for rel in sorted(files):
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+            for name, param in unbounded(f.read()):
+                key = f"{rel}:{name}"
+                used |= {key} & known
+                if key not in known:
+                    bad.append(f"{rel}: unsafe impl of Send or Sync for {name}: {param} has no bound (want {param}: Send)")
+    return bad + [f"{k}: bounded now, delete it from UNBOUNDED in tools/lint/unsafe_rule.py"
+                  for k in sorted(known - used) if k.rsplit(":", 1)[0] in files]
+
+
 def scan(root):
     """-> ({area: {undoc, bare}} above zero, {unchecked crate: bare}, problems)."""
     ws = manifest(root, ".")
     members = {os.path.normpath(m) for m in ws.get("workspace", {}).get("members", [])}
     ws_deny, problems = root_rule(ws)
-    per_file = {rel: v[2] for rel, v in unsafe_budget.file_scan(root).items() if any(v[2].values())}
+    files = unsafe_budget.file_scan(root)
+    per_file = {rel: v[2] for rel, v in files.items() if any(v[2].values())}
     crate = {rel: unsafe_budget.crate_of(root, rel) for rel in per_file}
     bare = {}
     for rel, r in per_file.items():
@@ -155,7 +254,7 @@ def scan(root):
         a = areas.setdefault(owner[rel], dict.fromkeys(RULE, 0))
         a["undoc"] += r["undoc"]
         a["bare"] += r["bare"] if crate[rel] in unchecked else 0
-    problems += unruled(root, members, ws_deny)
+    problems += unruled(root, members, ws_deny) + unbounded_impls(root, files)
     return {a: v for a, v in sorted(areas.items()) if any(v.values())}, unchecked, problems
 
 
@@ -276,6 +375,34 @@ def self_test():
 
         def track():
             subprocess.run(["git", "-C", root, "add", "-A"], check=True)
+
+        for name, src, want in [
+            ("no bound", "unsafe impl<T> Sync for Cell<T> {}", [("Cell", "T")]),
+            ("Send too", "unsafe impl<T> Send for Cell<T> {}", [("Cell", "T")]),
+            ("path to the trait", "unsafe impl<T> core::marker::Sync for Cell<T> {}", [("Cell", "T")]),
+            ("bounds a raw pointer meets", "unsafe impl<T: ?Sized + core::marker::Copy + 'static> Sync for Cell<T> {}",
+             [("Cell", "T")]),
+            ("one of two", "unsafe impl<A: Send, B, const N: usize> Sync for Pair<A, B, N> {}", [("Pair", "B")]),
+            ("an associated type is not the parameter", "unsafe impl<T> Sync for C<T> where T::A: Send {}", [("C", "T")]),
+            ("inline", "unsafe impl<T: Send> Sync for Cell<T> {}", []),
+            ("where", "unsafe impl<T, F> Sync for Cell<T, F> where T: Send, F: Fn(u8) -> u8 + Send {}", []),
+            ("a trait of its own", "unsafe impl<H: Regs<Word = u32>, const N: usize> Sync for Area<H, N> {}", []),
+            ("arrow in a bound", "unsafe impl<F: Fn(u8) -> u8, T> Sync for Cell<F, T> {}", [("Cell", "T")]),
+            ("const and lifetime", "unsafe impl<'a, const N: usize> Sync for Words<'a, N> {}", []),
+            ("another trait", "unsafe impl<T> PreemptOff for Guard<'_, T> {}", []),
+            ("a comment", "// unsafe impl<T> Sync for Cell<T> {}", []),
+        ]:
+            eq("unbounded, " + name, unbounded(src), want)
+        cell = "a/src/cell.rs"
+        put(root, cell, "// SAFETY: fixture.\nunsafe impl<T> Sync for Cell<T> {}\n")
+        eq("a new one is a problem", len(unbounded_impls(root, [cell], frozenset())), 1)
+        eq("a listed one is not", unbounded_impls(root, [cell], frozenset({cell + ":Cell"})), [])
+        track()
+        eq("the check reads every tracked file", len(scan(root)[2]), 1)
+        put(root, cell, "// SAFETY: fixture.\nunsafe impl<T: Send> Sync for Cell<T> {}\n")
+        eq("a listed one that got its bound is", len(unbounded_impls(root, [cell], frozenset({cell + ":Cell"}))), 1)
+        os.remove(os.path.join(root, cell))
+        track()
 
         cur, unchecked, problems = scan(root)
         eq("per area", cur, {"ka": {"undoc": 1, "bare": 1}, "other": {"undoc": 0, "bare": 1}})

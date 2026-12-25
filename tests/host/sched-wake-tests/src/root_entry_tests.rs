@@ -110,7 +110,9 @@ fn handed_root_is_settled() {
         let t = code(trap);
         let from = &t[t.find("fn exec_enter(").expect("the exec hand-off")..];
         let body = &from[..from[1..].find("\nfn ").map_or(from.len(), |n| n + 1)];
-        assert!(!body.contains("satp") && body.contains(";\n0\n}\n"), "{isa}: the return loads the root of the hand-off");
+        // The root names the image whose FPU state starts; nothing else in the hand-off may read it.
+        let rest = body.replace("fp::start_image(ctx.satp, ctx.entry);", "");
+        assert!(!rest.contains("satp") && body.contains(";\n0\n}\n"), "{isa}: the return loads the root of the hand-off");
     }
 }
 

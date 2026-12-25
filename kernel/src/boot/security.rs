@@ -10,7 +10,8 @@ fn weaker_than_level() -> impl Iterator<Item = &'static str> {
     super::weaker::POLICIES.iter().filter(|(weaker, _)| *weaker).map(|&(_, name)| name)
 }
 
-const LEVEL: u64 = if azos_limits::SECURITY_HARDENED {
+/// The SECURITY posture's number in the records: 0 is General.
+pub(super) const LEVEL: u64 = if azos_limits::SECURITY_HARDENED {
     1
 } else if azos_limits::SECURITY_SEPARATION_STATIC {
     2

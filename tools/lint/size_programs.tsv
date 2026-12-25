@@ -41,7 +41,6 @@ aarch64	latbench	46000	19
 aarch64	logd	27656	22
 aarch64	logind	27704	19
 aarch64	lxhello	36348	25
-aarch64	lxsrv	89520	65
 aarch64	mcpd	11025	71
 aarch64	mempress	38484	21
 aarch64	mlsrv	24896	38
@@ -95,7 +94,6 @@ riscv64	latbench	3136	8
 riscv64	logd	14920	17
 riscv64	logind	5272	12
 riscv64	lxhello	36312	22
-riscv64	lxsrv	71120	56
 riscv64	mcpd	4145	66
 riscv64	mempress	11540	13
 riscv64	mlsrv	8720	39
@@ -149,7 +147,6 @@ x86_64	latbench	1992	8
 x86_64	logd	15328	18
 x86_64	logind	4216	13
 x86_64	lxhello	2720	6
-x86_64	lxsrv	68080	58
 x86_64	mcpd	2601	70
 x86_64	mempress	12044	14
 x86_64	mlsrv	6488	38

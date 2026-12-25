@@ -721,7 +721,7 @@ def test_threat_profile_implies_never_forces() -> None:
 
 def test_access_defaults_are_secure_and_dev_relaxes_them() -> None:
     """A release image meets an attacker with the doors shut: the console
-    lockdown and login on, the SSH server off, no operator warrant on the
+    lockdown and login on, the SSH server off but in the server preset, no operator warrant on the
     console. The development profile (BUILD_TYPE_DEV with the general posture)
     opens them, with a banner; Hardened and above, and a release or certifiable
     image, never have it. Canary: drop `!DEV_RELAXED_ACCESS` from a default and
@@ -734,7 +734,10 @@ def test_access_defaults_are_secure_and_dev_relaxes_them() -> None:
         assert "CONFIG_CONSOLE_LOCKDOWN=y" in rel and "CONFIG_CONSOLE_LOGIN=y" in rel, "a release console is open"
         assert "CONFIG_DEV_RELAXED_ACCESS=y" not in rel, "a release image carries the development profile"
         assert "CONFIG_SSHD=y" not in rel, "the SSH server is on in a release image nobody asked it of"
-        assert "CONFIG_SSHD=y" not in _expand(["CONFIG_PRESET_SERVER=y"], t, "srv.config"), "a preset turned the SSH server on"
+        assert "CONFIG_SSHD=y" in _expand(["CONFIG_PRESET_SERVER=y"], t, "srv.config"), "the server preset has no SSH server"
+        assert "CONFIG_SSHD=y" not in _expand(["CONFIG_PRESET_SERVER=y", "# CONFIG_CONSOLE_FIRST_USER is not set"], t, "nouser.config"), (
+            "an SSH server for a device that takes no user's key")
+        assert "CONFIG_SSHD=y" not in _expand(["CONFIG_PRESET_DESKTOP=y"], t, "desk.config"), "the desktop has an SSH server nobody asked for"
         assert "CONFIG_MCP_OPERATOR_WARRANT_CONSOLE=y" not in _expand(["CONFIG_MCP_BRIDGE=y"], t, "mcp.config")
         dev = _expand(["CONFIG_PRESET_ROBOT=y", "CONFIG_BUILD_TYPE_DEV=y"], t, "dev.config")
         assert "CONFIG_DEV_RELAXED_ACCESS=y" in dev and "# CONFIG_CONSOLE_LOCKDOWN is not set" in dev
@@ -916,28 +919,8 @@ def test_no_defconfig_enables_unimplemented_options() -> None:
             cfg = Path(td) / d.name
             shutil.copyfile(d, cfg)
             out = _expand(cfg.read_text(encoding="utf-8").splitlines(), Path(td), d.name)
-            on = [l for l in out if (l.startswith("CONFIG_LX_") or l.startswith("CONFIG_FOREIGN_DRIVERS_LX")) and l.endswith("=y")]
+            on = [l for l in out if l.startswith("CONFIG_LX_") and l.endswith("=y")]
             assert not on, f"{d.name} enables {on}"
-
-
-def test_lx_server_skeleton_reaches_the_build() -> None:
-    """FOREIGN_DRIVERS_LX + LX_SERVER_SKELETON emits `lx-server`
-    (the module loader and the empty server); the skeleton cannot be chosen
-    without FOREIGN_DRIVERS_LX (Kconfig `if`), and neither alone emits anything."""
-    import tempfile
-
-    with tempfile.TemporaryDirectory() as td:
-        t = Path(td)
-        _expand(["CONFIG_FOREIGN_DRIVERS_LX=y", "CONFIG_LX_SERVER_SKELETON=y"], t, "lx.config")
-        _t, feats = parse_output(run_bridge(t / "lx.config"))
-        assert "lx-server" in feats, f"FOREIGN_DRIVERS_LX+LX_SERVER_SKELETON: got {feats}"
-        out = _expand(["CONFIG_LX_SERVER_SKELETON=y"], t, "sk.config")
-        assert "CONFIG_LX_SERVER_SKELETON=y" not in out, "the skeleton survived without FOREIGN_DRIVERS_LX"
-        _t, feats = parse_output(run_bridge(t / "sk.config"))
-        assert "lx-server" not in feats, f"skeleton without FOREIGN_DRIVERS_LX emitted {feats}"
-        _expand(["CONFIG_FOREIGN_DRIVERS_LX=y"], t, "ld.config")
-        _t, feats = parse_output(run_bridge(t / "ld.config"))
-        assert "lx-server" not in feats, f"FOREIGN_DRIVERS_LX alone emitted {feats}"
 
 
 def _isa(cfg: Path, *flags: str) -> str:
@@ -2199,7 +2182,6 @@ def _run_all_tests() -> int:
         test_isa_level_and_require_reach_the_codegen,
         test_ring3_images_drop_panic_locations_and_the_kernel_keeps_them,
         test_x86_64_level_and_require_reach_the_codegen,
-        test_lx_server_skeleton_reaches_the_build,
         test_profile_defconfigs_generic_robot_variants_robot,
         test_generic_drops_only_the_domain_feature,
         test_refusal_receipts_follow_their_symbol,

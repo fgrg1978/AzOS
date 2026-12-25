@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! A guard is `mmap` with `prot = 0`. The three calls of a block must come back adjacent, or the set is dropped.
+//! A block is one mapping, and its guards are the first and the last page of it (`MapFlags::GUARDS`): they come and go with it.
 //! A fault prints one line and takes a trap instruction, so the kernel kills the task.
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -17,19 +17,7 @@ pub struct NativeSys {
     probe: Option<fn() -> bool>,
 }
 
-const MAP_ATTEMPTS: usize = 4;
 const NAP_NS: u64 = 1_000_000;
-
-fn mmap(len: usize, prot: sys::mem::Prot) -> Option<usize> {
-    sys::mem::map_anon(len, prot).ok().map(|p| p.as_ptr() as usize)
-}
-
-fn munmap(base: usize, len: usize) {
-    if let Some(at) = core::ptr::NonNull::new(base as *mut u8) {
-        // SAFETY: the heap returns an unused or newly mapped range.
-        let _ = unsafe { sys::mem::unmap_anon(at, len) };
-    }
-}
 
 impl Sys for NativeSys {
     fn page(&self) -> usize {
@@ -37,25 +25,14 @@ impl Sys for NativeSys {
     }
 
     fn map(&mut self, len: usize) -> Option<usize> {
-        let page = self.page();
-        for _ in 0..MAP_ATTEMPTS {
-            let before = mmap(page, sys::mem::Prot::NONE);
-            let body = mmap(len, sys::mem::Prot::READ_WRITE);
-            let after = mmap(page, sys::mem::Prot::NONE);
-            match (before, body, after) {
-                (Some(g0), Some(b), Some(g1)) if b == g0 + page && g1 == b + len => return Some(b),
-                (_, Some(b), _) => {
-                    munmap(b, len);
-                }
-                _ => return None,
-            }
-        }
-        None
+        sys::mem::map_guarded(len, sys::mem::Prot::READ_WRITE).ok().map(|p| p.as_ptr() as usize)
     }
 
     fn unmap(&mut self, base: usize, len: usize) {
-        // The guards hold no page; only the body is unmapped.
-        munmap(base, len);
+        if let Some(at) = core::ptr::NonNull::new(base as *mut u8) {
+            // SAFETY: the heap gives back a block it mapped and holds no chunk of.
+            let _ = unsafe { sys::mem::unmap_guarded(at, len) };
+        }
     }
 
     fn entropy(&mut self, out: &mut [u8]) -> SeedStatus {

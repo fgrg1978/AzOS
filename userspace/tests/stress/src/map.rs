@@ -11,7 +11,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 use sys::Prot;
 
-/// Address space one worker takes in its life: a mapping never reuses an address, and each 2 MiB walked costs a table.
+/// Address space one worker takes in its life: an address comes back only after the quarantine, and each 2 MiB walked costs a table.
 const REACH: usize = 4 << 20;
 const MOST_PAGES: u64 = 24;
 /// Words looked at in a page: enough to cross its cache lines, few enough to keep the race moving.

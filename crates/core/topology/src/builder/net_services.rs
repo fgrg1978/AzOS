@@ -238,22 +238,35 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 /// the host key is not on it either. An image it
 /// rewrites still has to match the table of digests the kernel spawns by. A
 /// signed topology adds the launch grants of the images a login may run.
-pub(super) const SSHD_CAPS: &[CapSpec] = &[
-    ENTROPY_READ,
-    KEYS_SIGNER,
-    FAT_KEPT,
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
-    INSPECT_LOGINS_CAP,
-    NET_SERVE,
-];
+pub(super) const SSHD_CAPS: &[CapSpec] = &sshd_row::<{ SSHD_FIXED + SSHD_STARTS.len() }>(&SSHD_STARTS);
 
-/// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` (Kconfig `SSHD_COREUTIL_EXEC`).
-pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] = &[
-    ENTROPY_READ,
-    KEYS_SIGNER,
-    FAT_KEPT,
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_TOOLBOX_IMAGE), transfer: false, actuator: false, ops: 0 },
-    CapSpec { kind: CapKind::Node, perms: CapPerms::EXEC, target: MaybeStr::from_bytes(TASK_COREUTIL_IMAGE), transfer: false, actuator: false, ops: 0 },
-    INSPECT_LOGINS_CAP,
-    NET_SERVE,
-];
+/// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` and the commands no login gets without it (Kconfig `SSHD_COREUTIL_EXEC`).
+pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] =
+    &sshd_row::<{ SSHD_FIXED + SSHD_STARTS_COREUTIL.len() }>(&SSHD_STARTS_COREUTIL);
+
+const SSHD_FIRST: [CapSpec; 3] = [ENTROPY_READ, KEYS_SIGNER, FAT_KEPT];
+const SSHD_LAST: [CapSpec; 2] = [INSPECT_LOGINS_CAP, NET_SERVE];
+const SSHD_FIXED: usize = SSHD_FIRST.len() + SSHD_LAST.len();
+const SSHD_STARTS: [CapSpec; 1 + command_count(true)] =
+    caps_concat(&[launch(TASK_TOOLBOX_IMAGE)], &command_launches::<{ command_count(true) }>(true));
+const SSHD_STARTS_COREUTIL: [CapSpec; 2 + command_count(false)] = caps_concat(
+    &[launch(TASK_TOOLBOX_IMAGE), launch(TASK_COREUTIL_IMAGE)],
+    &command_launches::<{ command_count(false) }>(false),
+);
+
+const fn sshd_row<const N: usize>(starts: &[CapSpec<'static>]) -> [CapSpec<'static>; N] {
+    let lists: [&[CapSpec]; 3] = [&SSHD_FIRST, starts, &SSHD_LAST];
+    let mut out = [ENTROPY_READ; N];
+    let (mut l, mut n) = (0, 0);
+    while l < lists.len() {
+        let mut i = 0;
+        while i < lists[l].len() {
+            out[n] = lists[l][i];
+            n += 1;
+            i += 1;
+        }
+        l += 1;
+    }
+    assert!(n == N, "sshd_row: N is every grant");
+    out
+}

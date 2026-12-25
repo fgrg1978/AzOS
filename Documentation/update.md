@@ -61,6 +61,13 @@ version that does not know it, and all the keys an older version does not know t
 `key=value` lines. A record with more, a longer file or another `format` is refused, never cut.
 `format`, `seq`, `crc` and `factory` are never copied; comments are not kept.
 
+**Who can change it.** The kernel's own update code, and no program: opening one of the three files,
+or of the two that hold the floors a TPM index vouches for, for write or create, cutting, renaming (either name), removing it or making a directory of that
+name is refused in the file layer (`FsErr::Denied`), whatever right the task holds on the volume
+(`boot_record_name_admitted`). The gate is asked with the name the volume resolves and covers the boot
+volume; reading stays open. It does not cover a grant on the raw partition, the volume exported
+over USB, or the medium in another machine: there only the TPM floor stands.
+
 **A lost record.** A file that cannot be read is not a missing file, and a damaged one is not an
 old one. While one file holds a valid record it is used. With none, the record is lost
 (`MetaLoss`: another format, unreadable, gone, or floors the TPM's anchor does not vouch for): every floor reads as its maximum, nothing is
@@ -559,7 +566,9 @@ the image was built without it. The sequence:
    for the successor (`endpoint_handover_represent_all`).
 4. **Flip.** The successor's own seeded capability table is wiped, it joins the
    old server's domain (`task_adopt_domain`), so the same table and handles
-   apply. The successor must be the sole member of its original Domain. Its
+   apply. The successor must be the sole member of its original Domain, which
+   ends with the join as an exit ends it: its port bindings are told (exit code
+   0) and its path reserve is retired, once the object rows have moved. Its
    resident pages are charged once at adoption. MemObj metadata is separately
    reserved and checked under the object-table lock, with at most two attempts
    to extend the reserve before adoption. A refused reserve or adoption returns
@@ -832,7 +841,23 @@ The policy is in `floor.rs`, all of it pure:
   its `min_sec_epoch`. A boot whose check did not pass hands the hardware no raise.
 - With no TPM found, no loader measurement in the bound PCRs, or a TPM that
   fails to provision or read, the backend is not installed and BOOTMETA's floor
-  holds alone; the boot says so.
+  holds alone; the boot says so. What else happens is an option for each case, and
+  its default follows the `SECURITY` posture:
+
+| Case | Kconfig | General, Hardened | Separation static | Confidential |
+|------|---------|-------------------|-------------------|--------------|
+| No TPM answers, in a build that uses one | `TPM_ABSENT` | go on | recorded (`hardening-fallback` subject 24) | recorded, no update taken |
+| A TPM answers and a floor index cannot be read | `OTA_FLOOR_UNREADABLE` | recorded (subject 25) | recorded, no update taken | recorded, no update taken |
+
+  "No update taken" lasts for that boot (`floor::OnLoss`): the system switch answers
+  `Denied`, the kernel-only receive refuses before it writes, and a record of the key
+  set is refused. What is installed keeps running, confirming a boot and
+  `ota rollback` work as before, and packages and live patches are judged by
+  BOOTMETA's floor. The second case includes an image that declares a measured
+  chain (`KEYSTORE_TPM_CHAIN`) and finds PCR 4 without a measurement; a build that
+  declares none has no TPM floor and nothing to lose. A machine whose TPM is gone
+  (unplugged, held in reset) gets the stronger answer of the two rows when its image keeps
+  a floor in the TPM and declares the chain: such an image knows it had one.
 
 The NV index (`0x01500001`) is a `TPM_NT_BITS` one, defined once per TPM: floor
 `n` is bit `n - 1`, set with `NV_SetBits`, so the TPM refuses to lower the
@@ -900,9 +925,10 @@ What the TPM floor does not cover:
   readable: its level holds for good and nothing raises it further, and the boot records
   that (`hardening-fallback` subject 4, second number 2). Later raises
   are then in BOOTMETA alone, so integration material should not provision these
-  indexes undeletable on a board whose loader or kernel PCRs move. The floors' anchor and the
-  security log's anchor and counter cannot be carried, since their values cannot be set: the log records
-  `binding-changed` at every boot until somebody undefines `0x01500003`, `0x01500004` and `0x01500008`
+  indexes undeletable on a board whose loader or kernel PCRs move. The floors' anchor holds a hash, which
+  no command sets, so it is not carried over: it is bound again over the same floors
+  ("Floors in files, and their anchor" below). The security log's anchor and counter stay behind: the log records
+  `binding-changed` at every boot until somebody undefines `0x01500003` and `0x01500004`
   with the owner auth (`tpm2_nvundefine -C o <index>`) and reboots.
 - With no loader measurement in the bound PCRs, or no declared measured chain
   (QEMU, boards whose firmware does not measure the loader) no TPM floor exists.
@@ -914,7 +940,7 @@ What the TPM floor does not cover:
   either. A second session that only authenticates needs the audit attribute;
   swtpm accepts it, and the kernel does not rely on it.
 - A later option binds the floor to the release signing key (`PolicyAuthorize`)
-  instead of the loader's PCRs, so a loader update no longer strands it.
+  instead of the loader's PCRs, and then no index is carried over.
 
 With `KEY_ROTATION` the backend also holds the key set's floors (`min_key_epoch`,
 `min_mod_key_epoch`, `min_key_seq`), each in its own bit field index (`0x01500005` to
@@ -947,9 +973,24 @@ file's.
   older volume written back, the files deleted, a reflashed card) makes the boot record lost, as above. Only
   `ota bootmeta repair` on the signed recovery slot starts the files again, at the floors the
   recovery image and the BOOTMETA record still show.
-- **No anchor.** With no TPM, no measured loader or an index that is not ours (the PCRs moved),
-  BOOTMETA's floors hold alone and no floor file is written. Floors raised meanwhile
-  are BOOTMETA's only; when the anchor can be read again the higher of the two holds.
+- **After an update of the loader or the kernel** the index is still bound to the old PCR values: it can be
+  read, not extended. The boot reads it under the salted session, checks the two files against
+  the old value once `/fat` is mounted, and only for files it vouches for binds the anchor to the current
+  values: it writes the file that is not in force for an anchor that starts again at zeros, extends a spare index
+  (`0x01500108`) by those floors, undefines the old index, defines it again with the same extend, and drops
+  the spare one (`Sealed::chain_rebind`). A cut at any step leaves the old value or the new one, and a file for it. Files
+  the old value does not vouch for are lost floors, as above, and the repair binds the index.
+  When the TPM does not let the index be bound again (an owner password, or an index the platform made
+  undeletable), it goes on vouching for the floors it held: they hold, an older volume is refused, updates are
+  taken, and the boot records `hardening-fallback` subject 4, second number 2. The next raise or
+  boot tries again, and floors raised meanwhile are BOOTMETA's only. If the two files are lost in that state,
+  `ota bootmeta repair` cannot start them again: the way back is a copy of either file, a boot of the
+  loader and kernel the index is bound to, or whoever holds the password or the platform's authority deleting the index.
+- **An anchor that cannot be read** (an index that is not ours, an error of the TPM, no entropy for the salted
+  session after an update, though the floors are read after the persisted seed) is a floor index that cannot be read: it is recorded (`hardening-fallback` subject 25)
+  and `OTA_FLOOR_UNREADABLE` decides whether that boot takes updates.
+- **No anchor.** With no TPM or no measured loader, BOOTMETA's floors hold alone and no floor file is written.
+  Floors raised meanwhile are BOOTMETA's only; when the anchor can be read again the higher of the two holds.
 - A name a version does not know is kept in the files by every raise that version makes. An index
   undefined by whoever holds the owner auth starts at zeros, which vouches for no floor: the limits
   listed for the epoch index hold for this one too.

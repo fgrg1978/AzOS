@@ -15,7 +15,7 @@ use azos_abi::fs::Place;
 use azos_abi::invoke::{QUEUE_RING_RESTRICT, RING_RESTRICT_F_SLOTS};
 use azos_abi::syscall_nr::{SYS_CAP_CLOSE, SYS_RING_ENTER, SYS_RING_SETUP};
 
-use super::{invoke, syscall1, syscall3};
+use super::{invoke_args, syscall1, syscall3};
 
 // Page layout, opcodes, and flags: one definition in `crates/core/abi`, which the kernel's `IoRing` is asserted against at compile time.
 pub use azos_abi::io_ring::{
@@ -173,7 +173,7 @@ pub fn enter_and_drain(ring: &Ring, mut each: impl FnMut(Cqe)) -> Result<(), Rin
 /// `Full` while a pass runs or an entry is parked ([`Ring::cancel`] withdraws it), with nothing changed.
 #[inline(always)]
 pub fn restrict(ring: &Ring, ops: u64) -> Result<(), RingError> {
-    restricted(invoke(ring.cap.raw(), QUEUE_RING_RESTRICT, [ops, 0, 0, 0]).0)
+    narrow(ring, ops, None)
 }
 
 /// [`restrict`], and from here on the ring's entries reach no capability but `handles`, once in its life: a stray write on the ring page names nothing else this program holds.
@@ -181,15 +181,18 @@ pub fn restrict(ring: &Ring, ops: u64) -> Result<(), RingError> {
 /// The ring keeps `handles` borrowed. `Invalid` for more of them than the kernel takes (Kconfig `IORING_MAX_SLOTS`). `Full` also while a buffer is registered: register it after, by its listed handle.
 #[inline(always)]
 pub fn restrict_to<'l>(ring: &mut Ring<'l>, ops: u64, handles: &'l [HandleWord]) -> Result<(), RingError> {
-    let (at, n) = (handles.as_ptr() as u64, handles.len() as u64);
-    restricted(invoke(ring.cap.raw(), QUEUE_RING_RESTRICT, [ops, RING_RESTRICT_F_SLOTS, at, n]).0)?;
+    narrow(ring, ops, Some(handles))?;
     ring.list = handles;
     Ok(())
 }
 
 #[inline(always)]
-fn restricted(r: isize) -> Result<(), RingError> {
-    if r == 0 { Ok(()) } else { Err(ring_error(r)) }
+fn narrow(ring: &Ring, ops: u64, list: Option<&[HandleWord]>) -> Result<(), RingError> {
+    let flags = if list.is_some() { RING_RESTRICT_F_SLOTS } else { 0 };
+    match invoke_args::<QUEUE_RING_RESTRICT, _>(ring.cap.raw(), (ops, flags, list)).0 {
+        0 => Ok(()),
+        r => Err(ring_error(r)),
+    }
 }
 
 /// Free `ring` and learn whether the kernel took the handle (a drop frees it too, and drops the answer). The handle is revoked by the same call.

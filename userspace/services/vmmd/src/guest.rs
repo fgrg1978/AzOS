@@ -57,6 +57,9 @@ struct Seg {
     base: *mut u8,
 }
 
+// SAFETY: guest RAM is mapped in the process, not in a thread, and its one user is whoever holds the `SegRam`.
+unsafe impl Send for Seg {}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SegError {
     /// Not the next range: RAM is attached in ascending order from its base, each range where the last ended.
@@ -137,8 +140,8 @@ impl SegRam {
             let s = self.segs[i];
             let off = at - s.gpa;
             let take = (len - done).min((s.len - off) as usize);
-            // SAFETY: `off < s.len`, so the pointer stays inside the range.
-            f(unsafe { s.base.add(off as usize) }, take, done);
+            // `off < s.len` and `off + take <= s.len`: the piece stays inside the range.
+            f(s.base.wrapping_add(off as usize), take, done);
             at += take as u64;
             done += take;
             i += 1;

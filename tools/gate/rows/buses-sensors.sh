@@ -389,7 +389,7 @@ gate_rows_tpm_tis_rows() {
             X86_MACHINE=q35 x86_qemu "$kimg" "$log" 60 "$stop" -smp 1 "${tpm[@]}" -device tpm-tis,tpmdev=tpm0 \
                 || { tpm_swtpm_down; return 1; }
         else
-            while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+            qemu_wait
             if [ "$isa" = rv ]; then
                 "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 "${tpm[@]}" \
                     -device tpm-tis-device,tpmdev=tpm0 ${can:+-append "canary=$can"} </dev/null >"$log" 2>&1 &

@@ -311,7 +311,9 @@ def cfi_rustflags(cfg: dict[str, str], user: bool = False) -> list[str]:
     if cfg.get("CONFIG_ARCH_X86_64") == "y":
         if cfi_policy(cfg, "X86_CET_IBT") == "never":
             return []
-        return ["-Z", "cf-protection=branch"] + ([] if user else ["-C", "jump-tables=no"])
+        # `full` adds no code: it lets the linker mark an image that lives with a shadow stack (X86_CET_USER_SHSTK).
+        kind = "full" if user and cfg.get("CONFIG_X86_CET_USER_SHSTK") == "y" else "branch"
+        return ["-Z", f"cf-protection={kind}"] + ([] if user else ["-C", "jump-tables=no"])
     return []
 
 

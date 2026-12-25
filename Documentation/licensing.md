@@ -8,8 +8,9 @@ Every file is `Apache-2.0 OR GPL-2.0-only` unless its own SPDX header, or
 `REUSE.toml`, says otherwise. The texts are in `LICENSES/`; `NOTICE` lists the
 third-party material and its licences. `tools/lint/spdx_headers.py` checks the
 headers and writes the notice files of a volume (`NOTICE.TXT`, `THIRDPTY.TXT`). Rust
-dependencies are checked by `deny.toml`. Linux driver code is GPL-2.0-only and
-confined to `crates/drivers/lx/glue/` (`tools/lint/lx_license_lint.py`).
+dependencies are checked by `deny.toml`. No source outside `third_party/`
+includes a Linux kernel header, which would make it GPL-2.0-only
+(`tools/lint/third_party_lint.py`).
 
 ## Model weights
 

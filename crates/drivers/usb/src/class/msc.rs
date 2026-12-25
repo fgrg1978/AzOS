@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! SCSI disks (class 8 / subclass 6): Bulk-Only (protocol 0x50: CBW, optional data, CSW) or, where the device and its controller have streams, USB Attached SCSI ([`uas`]) with several commands at once. One disk per device over Bulk-Only: its first logical unit that is one. Over USB Attached SCSI every unit that is one ([`Unit`]). Logical blocks of 512 to 4096 bytes. The interface counts in 512-byte sectors.
-//! BBB §6.6–§6.7 and Reset Recovery §5.3.4, once per command and once per identification. A second or a failed recovery fails the disk and owes the core a strike ([`Msc::strike_owed`]), which resets the device. Medium change (28h / 3Ah, `USB_MSC_MEDIUM_CHANGE`) re-identifies. FUA is WRITE(10) plus SYNCHRONIZE CACHE(10).
+//! BBB §6.6–§6.7 and Reset Recovery §5.3.4, once per command and once per identification. A second or a failed recovery fails the disk and owes the core a strike ([`Msc::strike_owed`]), which resets the device. Medium change (28h, 3Ah, or a cause the device does not name, `USB_MSC_MEDIUM_CHANGE`) re-identifies. FUA is WRITE(10) plus SYNCHRONIZE CACHE(10).
 
-use azos_devif::outcome::{BAD_ARGUMENT, BUSY, OK, UNSUPPORTED};
+use azos_devif::outcome::{BAD_ARGUMENT, BUSY, FAULT, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_scsi::bbb::{
     Csw, CSW_STATUS_FAIL, CSW_STATUS_OK, CSW_TOTAL_LEN, CBW_TOTAL_LEN, INTERFACE_CLASS, INTERFACE_PROTOCOL_BBB,
@@ -540,7 +540,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.unit(unit).caps
     }
 
-    /// Medium changes seen on it. One that completes between two looks stays visible as a different number.
+    /// Medium changes and unplugs seen on it. One that completes between two looks stays visible as a different number.
     pub fn unit_medium_gen(&self, unit: u8) -> u32 {
         self.unit(unit).medium_gen
     }
@@ -690,12 +690,15 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
     /// Close before releasing the ends, and drain after: a completion the close posts must not pin the ring.
     fn reopen_bulk(&mut self, dev: &mut dyn UsbDevice) -> Result<(), Fail> {
         let Some(Pipes { ctl, mut bin, mut bout, ep_in, ep_out, .. }) = self.pipes.take() else { return Err(Fail::Pipe) };
+        let mut stopped = true;
         for e in [&mut bin, &mut bout] {
-            let _ = dev.pipe_close(e.id as u32);
+            stopped &= dev.pipe_close(e.id as u32).code != FAULT;
             while e.cq.pop().is_some() {}
         }
         drop((bin, bout));
-        match (open_one(dev, self.rings, ep_in), open_one(dev, self.rings, ep_out)) {
+        // A controller that did not stop may still use the staging buffer: no command goes through it again.
+        let mut open = |ep| if stopped { open_one(dev, self.rings, ep) } else { Err(Fail::Pipe) };
+        match (open(ep_in), open(ep_out)) {
             (Ok(bin), Ok(bout)) => {
                 self.pipes = Some(Pipes { ctl, bin, bout, ep_in, ep_out, uas: None });
                 Ok(())
@@ -790,7 +793,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         self.unit_caps(0)
     }
 
-    /// Medium changes reported by the first disk (`USB_MSC_MEDIUM_CHANGE`).
+    /// Of the first disk ([`Msc::unit_medium_gen`]).
     pub fn medium_gen(&self) -> u32 {
         self.unit_medium_gen(0)
     }
@@ -1099,13 +1102,15 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         if csw.data_residue > run.data.len() {
             return self.transport_error(l, Fail::Transport);
         }
+        // Bytes both sent and processed: a device may pad its answer to the length asked and say so in the residue (BBB §6.7.2).
+        let moved = if run.stalled { 0 } else { run.actual.min(run.data.len() - csw.data_residue) };
         match csw.status {
             CSW_STATUS_OK => {
                 // A data stage that moved less than asked, or stalled, did not do what was asked.
                 let short = run.stalled || csw.data_residue != 0 || run.actual != run.data.len();
-                self.after(l, run.step, run.actual, if short { Outcome::Short } else { Outcome::Good });
+                self.after(l, run.step, moved, if short { Outcome::Short } else { Outcome::Good });
             }
-            CSW_STATUS_FAIL => self.after(l, run.step, run.actual, Outcome::CheckCondition),
+            CSW_STATUS_FAIL => self.after(l, run.step, moved, Outcome::CheckCondition),
             _ => self.transport_error(l, Fail::Transport),
         }
     }
@@ -1161,7 +1166,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             (Step::Ready, Outcome::Good) => self.begin(l, Step::Capacity, Cdb::read_capacity_10(), Data::In { off: SMALL_OFF, len: READ_CAPACITY_10_LEN as u32 }),
             (Step::Ready, _) => self.ask_sense(l, Step::SenseAfterReady),
             (Step::SenseAfterReady, _) => {
-                let s = self.sense(l, out);
+                let s = self.sense(l, actual, out);
                 if s.is_some_and(|s| s.is_no_medium()) {
                     self.slot_empty = true;
                     return self.pass(Fail::NotReady);
@@ -1188,7 +1193,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             }
             (Step::Capacity | Step::Capacity16, _) => self.ask_sense(l, Step::SenseAfterCapacity),
             (Step::SenseAfterCapacity, _) => {
-                let sense = self.sense(l, out);
+                let sense = self.sense(l, actual, out);
                 if sense.is_some_and(|s| s.is_invalid_opcode()) {
                     return self.pass(Fail::Capacity(CapacityError::TooLarge));
                 }
@@ -1202,9 +1207,14 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             (Step::Io, Outcome::Short) => self.finish_io(l, IoStatus::Io),
             (Step::Io, Outcome::CheckCondition) => self.ask_sense(l, Step::SenseAfterIo),
             (Step::SenseAfterIo, _) => {
-                let sense = self.sense(l, out).unwrap_or(Sense::NONE);
+                let reply = self.sense(l, actual, out);
+                let sense = reply.unwrap_or(Sense::NONE);
                 let Some(io) = self.lanes[l].io else { return };
-                let changed = self.medium_change && !cfg!(feature = "canary-msc-medium-retried") && sense.is_medium_change();
+                // With no readable sense the attention may have been a new medium, and it is not reported twice. A flush is left out: a stick
+                // with no cache refuses every one of them.
+                let unreadable = reply.is_none() && !io.syncing && io.kind != IoKind::Flush;
+                let named = sense.is_medium_change() || sense.is_unnamed_change() || unreadable;
+                let changed = self.medium_change && !cfg!(feature = "canary-msc-medium-retried") && named;
                 if changed || sense.is_capacity_change() {
                     return self.medium_changed(l);
                 }
@@ -1514,16 +1524,17 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         }
     }
 
-    fn sense(&mut self, l: usize, out: Outcome) -> Option<Sense> {
+    /// A REQUEST SENSE may be answered with less than asked for (SPC-4): the rest of the area is padding or an older reply.
+    fn sense(&mut self, l: usize, actual: u32, out: Outcome) -> Option<Sense> {
         if self.attached() {
             return self.lanes[l].sense.take();
         }
-        if out != Outcome::Good {
+        if out == Outcome::CheckCondition {
             return None;
         }
         let mut d = [0u8; SMALL_LEN];
         self.small(l, &mut d);
-        parse_sense(&d[..SENSE_LEN])
+        parse_sense(&d[..(actual as usize).min(SENSE_LEN)])
     }
 
     /// The first `SMALL_LEN` bytes of the small area, as the device left them.
@@ -1658,6 +1669,8 @@ impl<M: Memory, C: Clock> UsbClass for Msc<'_, M, C> {
         if self.claim == Some(Claim(claim)) {
             // The core killed the pipes: queued work completes as disconnected, and `service` drops the ring ends.
             self.gone = true;
+            // What is plugged in next is another medium, whatever it calls itself.
+            self.units.iter_mut().for_each(|u| u.medium_gen = u.medium_gen.wrapping_add(1));
             self.lanes.iter_mut().for_each(|l| l.run = None);
             self.state = State::Failed(Fail::Gone);
         }

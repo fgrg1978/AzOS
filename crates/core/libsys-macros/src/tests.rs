@@ -16,7 +16,7 @@ fn err(r: syn::Result<TokenStream>) -> String {
 fn main_returning_i32_exits_with_its_value() {
     let out = text(expand_main(quote! {}, quote! { fn main() -> i32 { 3 } }));
     assert!(out.contains("fn main () -> i32"), "{out}");
-    assert!(out.contains("pub extern \"C\" fn _start (_a0 : usize , a1 : usize) -> !"), "{out}");
+    assert!(out.contains("pub extern \"C\" fn _start (_a0 : usize , a1 : :: azos_libsys :: StartupWord) -> !"), "{out}");
     assert!(out.contains(":: azos_libsys :: startup_init (a1)"), "{out}");
     assert!(out.contains(":: azos_libsys :: exit (main ())"), "{out}");
     assert!(!out.contains("panic_handler"), "{out}");

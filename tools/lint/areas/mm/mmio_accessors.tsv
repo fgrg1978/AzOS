@@ -9,7 +9,7 @@
 1	crates/core/mm/src/pt.rs	a page table entry (the funnel)
 2	crates/core/mm/src/slab.rs	per-CPU cache counts, in RAM
 8	crates/core/mm/src/text_poke.rs	page table entries and kernel text
-12	crates/core/mm/src/uaccess.rs	user pages
+13	crates/core/mm/src/uaccess.rs	user pages
 20	crates/core/mm/src/vmm_boot.rs	page table entries and user pages
 15	crates/core/mm/src/vmm_walk.rs	page table entries and user pages
 3	kernel/src/boot/stacks.rs	stack paint and magic words

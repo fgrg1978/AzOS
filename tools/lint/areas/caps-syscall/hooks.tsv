@@ -49,5 +49,8 @@ crates/core/caps/src/serving.rs	FLUSH	crates/core/caps/src/senders.rs	trait-pend
 crates/core/caps/src/serving.rs	set_hooks	crates/core/caps/src/senders.rs,crates/core/ipc/src/dma_bind.rs,crates/core/ipc/src/lend.rs,kernel/src/boot/sched/canaries.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/syscall/src/victim_cap.rs	MINTER	-	trait-pending	finds the live Domain of a row; set once by the kernel before any task is seeded
 crates/core/syscall/src/first_user.rs	STORE	-	trait-pending	account persistence backend (installed by first_user::install in kernel/src/boot/accounts.rs)
+crates/core/syscall/src/first_user.rs	SSH_STORE	-	trait-pending	SSH key persistence backend (installed by first_user::install_ssh in kernel/src/boot/accounts.rs)
+crates/core/syscall/src/first_user.rs	SSH_SHOW	-	trait-pending	lister of the SSH key (installed by first_user::install_ssh_show in kernel/src/boot/inspect_views.rs)
+crates/core/syscall/src/device_answer.rs	ANSWER	-	trait-pending	the USB host's waiting devices (installed by device_answer::install in kernel/src/boot/usb.rs)
 crates/core/caps/src/ending.rs	END_HOOK	-	trait-pending	CapsHooks struct of azos_caps / azos_ipc
 crates/core/caps/src/ending.rs	set_end_hook	kernel/src/boot/ipc/mod.rs	trait-pending	CapsHooks struct of azos_caps / azos_ipc

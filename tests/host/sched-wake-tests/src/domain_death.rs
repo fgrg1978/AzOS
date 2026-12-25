@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Told once, when the last member exits, never for a thread's exit. The code is kept for a late binder and does not outlive the Domain.
+//! Told once, when the last member exits, never for a thread's exit. The code is kept for a late binder until the slot's next end.
 //! `death-notice-on-thread-exit-canary`: every member's exit tells, and `a_domains_end_is_told_once_and_a_threads_exit_is_not` goes red.
 //! `domain-last-member-snapshot-canary`: the last member is decided on the member count as read, and `two_members_exiting_at_once_are_one_last_member_and_one_notice` goes red.
-//! `domain-exit-code-through-get-canary`: the code is read through the live check, and `the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again` goes red.
+//! `domain-exit-code-through-get-canary`: the code is read through the live check, and `exit_code_outlives_last_leave` goes red.
 
 use crate::domain::{self, Key};
-use crate::domain_tests::serial;
+use crate::domain_tests::{note_sweep, serial};
 use std::sync::{Mutex, Once};
 
 static TOLD: Mutex<Vec<(Key, i32)>> = Mutex::new(Vec::new());
@@ -53,12 +53,12 @@ fn a_domains_end_is_told_once_and_a_threads_exit_is_not() {
 /// **The end is still told after the last `leave`.** A binder checks its handle
 /// while the Domain lives, and the last member's end and `leave` both land
 /// before its bind looks for the end: the code is there by generation, so the
-/// binder reports it, until the slot holds another Domain.
+/// binder reports it, with the slot already another Domain's too.
 ///
 /// **Canary.** `domain-exit-code-through-get-canary`: the code is read through
 /// the live check, and the binder after the leave hears nothing.
 #[test]
-fn the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again() {
+fn exit_code_outlives_last_leave() {
     let _s = serial();
     armed();
     let k = domain::create().unwrap();
@@ -69,7 +69,71 @@ fn the_exit_code_outlives_the_last_leave_until_the_slot_is_taken_again() {
     assert_eq!(domain::exit_code(k), Some(12), "the bind that passed its check still learns the end");
     let next = domain::create().unwrap();
     assert_eq!(domain::index(next), domain::index(k));
-    assert_eq!(domain::exit_code(k), None, "the slot's next Domain is not the one that ended");
+    assert_eq!(domain::exit_code(k), Some(12), "the slot taken again does not take the end back");
+    assert_eq!(domain::exit_code(next), None, "the slot's next Domain has not ended");
+    assert!(exit(next, 0));
+    assert_eq!(domain::exit_code(next), Some(0), "0 is a code like another");
+    assert_eq!(domain::exit_code(k), None, "never the code of the Domain that ended after it");
+    assert!(!domain::held(k), "which the binder tells from a Domain that lives");
+    assert!(domain::leave_departed(next));
+}
+
+/// **An end kept from before a wrap is no live Domain's.** The slot's generations start over, and the Domain that draws the one the
+/// kept end carries has not ended: its first exit is told.
+#[test]
+fn wrap_forgets_kept_end() {
+    let _s = serial();
+    armed();
+    domain::set_sweep_hook(note_sweep);
+    let k = domain::create().unwrap();
+    let slot = domain::index(k);
+    assert!(domain::leave(k));
+    assert!(domain::seed_gen(slot, 0));
+    let first = domain::create().unwrap();
+    assert_eq!((domain::index(first), domain::LAYOUT.gen(first)), (slot, 1));
+    assert!(exit(first, 5));
+    assert!(domain::leave_departed(first));
+    assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let again = domain::create().unwrap();
+    assert_eq!(again, first, "the same key after the wrap");
+    assert_eq!(domain::exit_code(again), None, "it lives");
+    let _ = told();
+    assert!(exit(again, 6));
+    assert_eq!(told(), vec![(again, 6)]);
+    assert!(domain::leave_departed(again));
+}
+
+/// **A look at an ended Domain's key never answers for the slot's next Domain.** The slot is taken again between the two loads that
+/// decide whether the key names a live one.
+#[test]
+fn look_across_reuse_is_stale() {
+    let _s = serial();
+    let k = domain::create().unwrap();
+    let mut next = domain::NONE;
+    let held = domain::held_in(k, || {
+        assert!(domain::leave(k));
+        next = domain::create().unwrap();
+    });
+    assert_eq!(domain::index(next), domain::index(k), "the slot is reused");
+    assert!(!held, "the ended Domain's key named the next one");
+    domain::leave(next);
+}
+
+/// **A Domain is observed only through its own key.** The observer's bind is on its way when the Domain ends and the slot is taken
+/// again: the next Domain, whose handle the observer does not hold, starts and stays unobserved.
+#[test]
+fn late_observer_misses_next_domain() {
+    let _s = serial();
+    let k = domain::create().unwrap();
+    let bind = domain::PressureBind { port: 3, epoch: 1, key: 9 };
+    let mut next = domain::NONE;
+    let r = domain::set_pressure_observer_in(k, bind, None, || {
+        assert!(domain::leave(k));
+        next = domain::create().unwrap();
+    });
+    assert_eq!(domain::index(next), domain::index(k), "the slot is reused");
+    assert_eq!(r, Err(false), "the key names no live Domain");
+    assert_eq!(domain::pressure_observer(next), None, "the next Domain is observed by nobody");
     domain::leave(next);
 }
 
@@ -110,7 +174,7 @@ fn a_leave_without_an_exit_keeps_the_count() {
 }
 
 #[test]
-fn the_exit_code_does_not_outlive_the_domain_into_the_slots_next_occupant() {
+fn stale_key_ends_nobody() {
     let _s = serial();
     armed();
     let k = domain::create().unwrap();
@@ -119,7 +183,7 @@ fn the_exit_code_does_not_outlive_the_domain_into_the_slots_next_occupant() {
     assert!(domain::leave_departed(k));
     let next = domain::create().unwrap();
     assert_eq!(domain::index(next), domain::index(k), "the slot is reused");
-    assert_eq!(domain::exit_code(k), None, "the old key names nobody now");
+    assert_eq!(domain::exit_code(k), Some(-7), "the old key still reads its own end");
     assert_eq!(domain::exit_code(next), None, "and the new Domain has not ended");
     domain::end_member(k, true, 1);
     assert_eq!(told(), vec![(k, -7)], "a stale key tells nobody");
@@ -133,4 +197,30 @@ fn a_leave_that_is_no_exit_tells_nobody() {
     let k = domain::create().unwrap();
     assert!(domain::leave(k), "a refused creation's Domain goes without a notice");
     assert_eq!(told(), vec![]);
+}
+
+/// **A Domain's pressure is told to its own listeners.** The kernel task that tells it looks the listener up when the Domain has ended
+/// and its slot is another's, with listeners of its own: neither is given.
+#[test]
+fn late_tell_misses_next_listeners() {
+    let _s = serial();
+    for observer in [true, false] {
+        let k = domain::create().unwrap();
+        let bind = domain::PressureBind { port: 3, epoch: 1, key: 9 };
+        let listen = |k: Key| {
+            domain::set_pressure_observer(k, bind, None).unwrap();
+            assert!(domain::set_pressure_port(k, bind));
+        };
+        listen(k);
+        assert_eq!(domain::pressure_bound_in(k, observer, || {}), Some(bind));
+        let mut next = domain::NONE;
+        let told = domain::pressure_bound_in(k, observer, || {
+            assert!(domain::leave(k));
+            next = domain::create().unwrap();
+            listen(next);
+        });
+        assert_eq!(domain::index(next), domain::index(k), "the slot is reused");
+        assert_eq!(told, None, "observer {observer}: the next Domain's listener was found");
+        domain::leave(next);
+    }
 }

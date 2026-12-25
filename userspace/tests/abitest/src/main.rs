@@ -209,7 +209,7 @@ fn domain_wait(tid: u32, status: *mut i32) -> isize {
 
 /// The subreaper op's word: the mark after `op`, or the negative status.
 fn task_subreaper(op: u64) -> isize {
-    sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_SUBREAPER, [op, 0, 0, 0]).0
+    sys::invoke_values::<{ sys::invoke_abi::DOMAIN_SUBREAPER }>(sys::invoke_abi::DOMAIN_SELF.to_word(), [op, 0, 0, 0]).0
 }
 
 /// **A refused task reads its own receipt** (`VTP_LAST_DECISION`): a child
@@ -278,6 +278,7 @@ fn abitest_main() -> ! {
     check_inline_dispatch_arms_refuse();
     check_udp_loopback();
     check_udp_empty_datagram();
+    check_localhost();
     check_wait_reaps_child();
     check_wait_status_reports_the_exit_code();
     check_waitpid_targets_one_child();
@@ -294,6 +295,7 @@ fn abitest_main() -> ! {
     check_rodata_not_executable();
     check_relro_sealed();
     check_mmap_prot();
+    check_address_reuse();
     check_aslr_places();
     // Native threads. They reap their own children.
     check_thread_storm();

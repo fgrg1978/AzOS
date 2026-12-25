@@ -65,6 +65,11 @@ mod cpu {
     pub(crate) const RFLAGS_RF: u64 = 1 << 16;
     pub(crate) use super::x86_debug as debug;
 }
+#[path = "../../../../arch/x86_64/src/cpu/shstk.rs"]
+#[cfg(test)]
+mod shstk;
+#[cfg(test)]
+mod shstk_tests;
 #[allow(dead_code, reason = "The host plans breakpoints without loading them")]
 #[path = "../../../../arch/x86_64/src/cpu/debug.rs"]
 mod x86_debug;
@@ -76,11 +81,21 @@ mod mce;
 #[cfg(test)]
 mod mce_tests;
 
+#[expect(dead_code, reason = "The host reads recorded clock pages without a hypervisor")]
+#[path = "../../../../arch/x86_64/src/ext/pv.rs"]
+mod pv;
+
+#[cfg(test)]
+mod pv_tests;
+
 #[cfg(test)]
 mod entry_exit_tests;
 
 #[cfg(test)]
 mod debug_tests;
+
+#[cfg(test)]
+mod isolate_tests;
 
 #[cfg(test)]
 mod ap_start_tests;

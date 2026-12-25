@@ -37,6 +37,12 @@ pub fn reached<S: TimeSource>(s: &S, deadline: u64) -> bool {
 /// multiply cannot overflow. A constant rate needs no 128-bit division.
 #[inline]
 pub fn now_ms<S: TimeSource>(s: &S) -> u64 {
-    let (t, hz) = (s.now_ticks(), s.hz().max(1));
+    ticks_to_ms(s.now_ticks(), s.hz())
+}
+
+/// Milliseconds in `t` ticks of a counter at `hz`, truncated.
+#[inline]
+pub fn ticks_to_ms(t: u64, hz: u64) -> u64 {
+    let hz = hz.max(1);
     (t / hz).saturating_mul(1000) + (t % hz) * 1000 / hz
 }

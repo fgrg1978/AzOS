@@ -28,6 +28,18 @@ pub const LEN: usize = BODY + 32;
 const HEAD: [u8; 8] = *b"KADO\x01\0\0\0";
 const _: () = assert!(AT == 220 && AT + LEN <= paired::CONTENT);
 
+/// Write the tag of a record of `device` over its last 32 bytes.
+pub(crate) fn seal_record(rec: &mut [u8], device: &[u8; DEVICE_ID_LEN], key: &[u8; 32]) {
+    let (body, tag) = rec.split_at_mut(rec.len() - 32);
+    tag.copy_from_slice(&hmac_sha256(key, &[device, body]));
+}
+
+/// Whether `device` wrote the tag of `rec` under `key`.
+pub(crate) fn is_sealed(rec: &[u8], device: &[u8; DEVICE_ID_LEN], key: &[u8; 32]) -> bool {
+    let (body, tag) = rec.split_at(rec.len() - 32);
+    ct_eq(tag, &hmac_sha256(key, &[device, body]))
+}
+
 /// What was taken over. A digest of zeros is no file's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Adopted {
@@ -57,14 +69,13 @@ impl Adopted {
         rec[..8].copy_from_slice(&HEAD);
         rec[8..40].copy_from_slice(&self.config);
         rec[40..BODY].copy_from_slice(&self.caps);
-        let tag = hmac_sha256(key, &[device, &rec[..BODY]]);
-        rec[BODY..].copy_from_slice(&tag);
+        seal_record(rec, device, key);
     }
 
     /// The record `device` sealed; `None` for anything else.
     pub fn open(sector: &[u8; 512], device: &[u8; DEVICE_ID_LEN], key: &[u8; 32]) -> Option<Self> {
         let rec = &sector[AT..AT + LEN];
-        if !ct_eq(&rec[BODY..], &hmac_sha256(key, &[device, &rec[..BODY]])) || rec[..8] != HEAD {
+        if !is_sealed(rec, device, key) || rec[..8] != HEAD {
             return None;
         }
         let mut a = Self::default();

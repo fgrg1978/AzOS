@@ -277,6 +277,9 @@ pub(crate) mod commander_exit;
 pub(crate) mod wheel_guard;
 #[cfg(all(feature = "ktest", feature = "use-robot", feature = "effect-gate"))]
 mod held_wheel;
+// A drive ordered for an agent on a polled ring is refused by the real effect gate, and the stop behind it lands.
+#[cfg(all(feature = "ktest", feature = "use-robot", feature = "effect-gate"))]
+mod ring_call_label;
 #[cfg(feature = "ktest")]
 mod memobj_map_flight;
 #[cfg(feature = "tail-smoke")]

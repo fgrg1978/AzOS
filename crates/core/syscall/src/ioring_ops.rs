@@ -190,8 +190,9 @@ fn write_contained() -> bool {
 
 /// Not a task-hosted endpoint, and not a driver that may sleep. Neither goes to the worker: a nap there holds every ring's file entries.
 /// An expired deadline does not refuse the entry. A stop must land. The effect gate holds the effect to what is left.
-/// Deadline and label are the owner's, as `SYS_IPC_CALL` gives them; from the poller the deadline only.
-fn idl_call(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
+/// The deadline is the owner's, as `SYS_IPC_CALL` gives it. `label` is the entry's: a drive ordered while the owner served
+/// an agent is the agent's, whoever runs it and whenever.
+fn idl_call(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline: u64, label: u32, rep: &mut [u64; CALL_WORDS]) -> Result<(), i32> {
     use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
     use crate::ipc_deadline::Chain;
     let ep = crate::caps::open_handle(owner_tid, ep).map_err(|e| e as i32)?.to_word();
@@ -232,9 +233,11 @@ fn idl_call(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline
             return Err(errno(Status::Admission));
         }
     };
-    // From the poller the owner runs elsewhere: its scope slot is not ours to swap.
+    // From another task the owner may run elsewhere: its scope is not ours to swap, nor its declassify warrant ours to spend.
+    let judged = if cfg!(feature = "ring-call-unlabelled-canary") { 0 } else { label };
+    let _acting = me.is_none().then(|| azos_ipc::endpoint::label::acting(owner_tid, judged));
     let _scope = me.map(|_| {
-        let label = match azos_ipc::endpoint::label::outgoing(owner_tid, 0) {
+        let label = match label {
             0 => 0,
             l => azos_caps::cap_store::with_table(owner_tid, |t| {
                 azos_ipc::endpoint::label::declassified(t, azos_abi::cap::CapHandle::from_word(ep).unwrap_or(azos_abi::cap::CAP_NULL), l)
@@ -266,7 +269,7 @@ fn owner_dest(owner_tid: u32, ep: azos_abi::cap::HandleWord) -> Option<azos_ipc:
 }
 
 /// Queued, never waited. `Ok(0)` is a closed window.
-fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>) -> OpResult {
+fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: u32) -> OpResult {
     use azos_abi::cap::CapPerms;
     let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)?;
@@ -277,7 +280,8 @@ fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>) -> OpResult {
     let mut tmp = bounce();
     let src = crate::handlers::bounce_zeroed(&mut tmp, data.len().min(BOUNCE));
     data.copy_out(src);
-    socket_answer(owner_tid, fd, socket_send(ring_use(owner_tid, fd), src))
+    let _acting = azos_ipc::endpoint::label::acting(owner_tid, label);
+    socket_answer(owner_tid, fd, socket_send(ring_use(owner_tid, fd).carrying(label), src))
 }
 
 /// Straight into the window. It is kernel memory. `0` on a stream is also an empty datagram.
@@ -338,7 +342,7 @@ fn ring_use(owner_tid: u32, fd: i32) -> Use {
     if cfg!(feature = "ring-caller-unasked-canary") {
         return fd.into();
     }
-    crate::handlers::socket_use_by(fd, owner_tid).carrying(azos_ipc::endpoint::label::outgoing(owner_tid, 0))
+    crate::handlers::socket_use_by(fd, owner_tid)
 }
 
 /// `n`, or `CapStale` for a bare -1 from an operation whose socket closed while it ran.
@@ -371,7 +375,7 @@ fn net_accept(owner_tid: u32, cap_raw: u64) -> Option<Result<u64, i32>> {
 }
 
 /// No wait. A deadline already past is `Deadline`, before anything leaves.
-fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq) -> OpResult {
+fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq, label: u32) -> OpResult {
     use azos_abi::cap::CapPerms;
     let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_CONNECT)?;
@@ -382,6 +386,7 @@ fn net_connect(owner_tid: u32, cap_raw: u64, req: &azos_abi::net::ConnectReq) ->
     if d != u64::MAX && deadline_reached(d) {
         return Err(errno(Status::Deadline));
     }
+    let _acting = azos_ipc::endpoint::label::acting(owner_tid, label);
     socket_answer(owner_tid, fd, socket_connect_start(ring_use(owner_tid, fd), &WireAddr::from_native(&req.to)))
 }
 
@@ -924,7 +929,7 @@ mod size_tests {
     #[test]
     fn a_pending_slot_is_the_size_the_kconfig_help_quotes() {
         if usize::BITS == 64 {
-            assert_eq!(core::mem::size_of::<Pending>(), 72, "update the Kconfig help");
+            assert_eq!(core::mem::size_of::<Pending>(), 80, "update the Kconfig help");
         }
     }
 }

@@ -52,8 +52,9 @@ where
     if token.is_some() {
         route.running();
     }
-    // SAFETY: `abar` is BAR 5 of the function, mapped by `map_bars` above for the life of the kernel; the HBA's register file is inside the BAR.
-    let up = match unsafe { crate::ahci::attach(abar, dma_mask, Some(f.bdf.requester_id()), token) } {
+    let abar_len = f.bar_len(ABAR as u8);
+    // SAFETY: `abar` is BAR 5 of the function, mapped by `map_bars` above for the life of the kernel over at least `abar_len` bytes.
+    let up = match unsafe { crate::ahci::attach(abar, abar_len, dma_mask, Some(f.bdf.requester_id()), token) } {
         Ok(()) => true,
         Err(e) => {
             kprintln!("[AHCI] controller {} not used: {:?}", f.bdf, e);

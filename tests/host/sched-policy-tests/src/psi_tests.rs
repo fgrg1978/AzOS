@@ -3,7 +3,30 @@
 use crate::psi::*;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-type T = Table<2, 4, 3>;
+/// The cells of `C` CPUs and the readers' side, as the scheduler puts them together, with the words of three tasks.
+struct Table<const C: usize, const D: usize, I: Irq = NoIrq> {
+    cpu: [Cells<D, I>; C],
+    reported: Reported<D>,
+    joined: [AtomicU32; 3],
+}
+
+impl<const C: usize, const D: usize, I: Irq> Table<C, D, I> {
+    fn new() -> Self {
+        Self { cpu: std::array::from_fn(|_| Cells::new()), reported: Reported::new(), joined: [const { AtomicU32::new(0) }; 3] }
+    }
+    // On CPU 0.
+    fn ready(&self, dom: usize, now: u64) { self.cpu[0].ready(dom, now) }
+    fn unready(&self, dom: usize, now: u64) { self.cpu[0].unready(dom, now) }
+    fn task_ready(&self, task: usize, dom: usize, now: u64) { self.cpu[0].task_ready(&self.joined[task], dom, now) }
+    fn task_unready(&self, task: usize, now: u64) { self.cpu[0].task_unready(&self.joined[task], now) }
+    fn switched(&self, cpu: usize, next: Option<usize>, now: u64) { self.cpu[cpu].switched(next, now) }
+    fn reset(&self, dom: usize) { self.reported.reset(dom, || self.cpu.iter().for_each(|c| c.reset(dom))) }
+    fn sample(&self, dom: usize, now: u64) -> Sample {
+        self.reported.answer(dom, || Some(()), self.cpu.iter().map(|c| c.read(dom, now))).unwrap().1
+    }
+}
+
+type T = Table<2, 4>;
 
 const MARKS: Marks = Marks { warn: 100, crit: 400, hyst: 30 };
 
@@ -50,19 +73,98 @@ fn busy_unions_states() {
     assert_eq!((s.some, s.run, s.busy), (40, 100, 100));
 }
 
+/// Each CPU counts its own states and a read adds them: a Domain that waits on one CPU and runs without a wait on the other has
+/// stalled for half of its busy time. Mutant `psi-one-cpu-read`.
 #[test]
-fn cpus_share_one_stall() {
+fn all_cpus_cells_add_up() {
     let t = T::new();
-    t.ready(1, 10);
-    t.ready(1, 20);
-    t.unready(1, 30);
-    t.unready(1, 50);
-    t.switched(0, Some(1), 0);
-    t.switched(1, Some(1), 40);
-    t.switched(0, None, 60);
-    t.switched(1, None, 90);
+    t.cpu[0].ready(1, 10);
+    t.cpu[1].switched(Some(1), 10);
+    t.cpu[1].switched(None, 50);
+    t.cpu[0].unready(1, 50);
     let s = t.sample(1, 100);
-    assert_eq!((s.some, s.run), (40, 90), "the Domain ran while one CPU or the other held a task of it");
+    assert_eq!((s.some, s.run, s.busy), (40, 40, 80));
+    assert_eq!(permille(s.some, s.busy), 500);
+}
+
+/// The slot of a Domain that used a CPU for long is made for another. Neither a reader that stops with the old sum in its hands nor
+/// one that comes in the middle of the reset leaves the old total to the new Domain, which would then read as never stalled.
+/// Mutants `psi-sum-before-lock`, `psi-reset-in-two`.
+#[test]
+fn slot_reset_drops_old_total() {
+    use std::{sync::mpsc, time::Duration};
+    /// Long enough for the other thread to finish if nothing holds it, and the time the test waits when the lock does.
+    const HELD: Duration = Duration::from_millis(200);
+    let used = || {
+        let t = T::new();
+        t.cpu[0].switched(Some(1), 0);
+        t.cpu[0].switched(None, 1_000_000);
+        t
+    };
+    let new_domain_reads_its_own = |t: &T| {
+        t.cpu[0].switched(Some(1), 2_000_000);
+        assert_eq!(t.sample(1, 2_000_030).run, 30, "the new Domain has the old one's total");
+    };
+
+    let t = used();
+    std::thread::scope(|s| {
+        let (done, finished) = mpsc::channel();
+        let (t, mut done) = (&t, Some(done));
+        let stops = (0..=t.cpu.len()).filter_map(|k| {
+            if let Some(c) = t.cpu.get(k) {
+                return Some(c.read(1, 1_000_000));
+            }
+            let done = done.take()?;
+            s.spawn(move || { t.reset(1); let _ = done.send(()); });
+            let _ = finished.recv_timeout(HELD);
+            None
+        });
+        assert_eq!(t.reported.answer(1, || Some(7), stops).map(|(k, s)| (k, s.run)), Some((7, 1_000_000)));
+    });
+    new_domain_reads_its_own(&t);
+
+    let t = used();
+    std::thread::scope(|s| {
+        let (done, finished) = mpsc::channel();
+        let t = &t;
+        t.reported.reset(1, || {
+            s.spawn(move || { t.sample(1, 1_000_000); let _ = done.send(()); });
+            let _ = finished.recv_timeout(HELD);
+            t.cpu.iter().for_each(|c| c.reset(1));
+        });
+    });
+    new_domain_reads_its_own(&t);
+}
+
+/// A slot nobody holds answers nothing.
+#[test]
+fn free_slot_answers_nothing() {
+    assert_eq!(T::new().reported.answer(1, || None::<u32>, std::iter::empty()), None);
+}
+
+/// Waits on two CPUs at once are the stall of both: no CPU's cell knows of the other.
+#[test]
+fn two_cpus_stall_twice() {
+    let t = T::new();
+    t.cpu[0].ready(1, 10);
+    t.cpu[1].ready(1, 20);
+    t.cpu[0].unready(1, 30);
+    assert_eq!(t.sample(1, 40).some, 20 + 20, "the second one is open still");
+    t.cpu[1].unready(1, 50);
+    let s = t.sample(1, 90);
+    assert_eq!((s.some, s.busy), (50, 50));
+}
+
+/// What two CPUs write at an enqueue or a switch is on lines of their own.
+#[test]
+fn cpus_share_no_line() {
+    assert_eq!(std::mem::align_of::<Cells<4>>(), 64);
+    assert_eq!(std::mem::size_of::<Cells<4>>() % 64, 0);
+    let hooks = crate::tid_lookup::strip(include_str!("../../../../crates/core/sched/src/scheduler/psi_hooks.rs"));
+    for f in ["fn psi_ready(", "fn psi_unready(", "fn psi_switched("] {
+        let b = crate::tid_lookup::body(&hooks, f);
+        assert!(b.contains("cpu_queue_state(cpu).psi.") && !b.contains("REPORTED"), "{f} writes outside its CPU's area: {b}");
+    }
 }
 
 #[test]
@@ -223,15 +325,15 @@ impl Irq for Probe {
 
 #[test]
 fn cell_masks_every_entry() {
-    let t = Table::<2, 4, 3, Probe>::new();
+    let t = Table::<2, 4, Probe>::new();
     t.ready(1, 10);
     t.unready(1, 30);
     t.switched(0, Some(1), 30);
     t.switched(0, None, 60);
     t.reset(2);
     let _ = t.sample(1, 90);
-    assert_eq!(OFF.load(Ordering::SeqCst), 6, "ready, unready, run start and stop, reset, read: one mask each");
-    assert_eq!(ON.load(Ordering::SeqCst), 6, "and each is undone");
+    assert_eq!(OFF.load(Ordering::SeqCst), 8, "ready, unready, run start and stop, and the reset and the read of two CPUs: one mask each");
+    assert_eq!(ON.load(Ordering::SeqCst), 8, "and each is undone");
     assert_eq!(MASKED.load(Ordering::SeqCst), 0);
 }
 

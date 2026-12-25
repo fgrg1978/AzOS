@@ -236,6 +236,8 @@ struct Queue {
     gen: u32,
     /// The serving task, [`UNCLAIMED`], or [`HANDOVER`].
     owner: u32,
+    /// The endpoint's count of servers (`endpoint::Endpoint::turn`) when `owner` was last set; kept by [`close`].
+    turn: u32,
     /// While `owner` is [`HANDOVER`]: the server being replaced, still the
     /// one the callers resolved, and the one that finishes its calls in
     /// service; and the server that takes the endpoint over at [`rebind`].
@@ -277,7 +279,7 @@ impl Member {
 impl Queue {
     const fn closed() -> Self {
         Queue {
-            gen: 0, owner: UNCLAIMED, old: UNCLAIMED, new: UNCLAIMED, send_head: NIL, send_tail: NIL,
+            gen: 0, owner: UNCLAIMED, turn: 0, old: UNCLAIMED, new: UNCLAIMED, send_head: NIL, send_tail: NIL,
             link: PortLink::NONE, next_link: PortLink::NONE, refused: 0,
             joined: [Member::NONE; GROUP_MAX - 1], n_joined: 0,
         }
@@ -287,6 +289,11 @@ impl Queue {
     fn clear_group(&mut self) {
         JOINED_TOTAL.fetch_sub(u32::from(self.n_joined), Ordering::Relaxed);
         self.n_joined = 0;
+    }
+
+    /// Nobody serves the endpoint since its server of `turn` left.
+    fn left_in(&self, turn: u32) -> bool {
+        self.owner == UNCLAIMED && self.turn == turn
     }
 
     /// `tid` joined the group (the owner is not asked).
@@ -502,19 +509,21 @@ fn free(i: usize, gen: u64) {
 // ── Endpoint lifecycle (called by `endpoint.rs` under `ENDPOINTS`) ─────────
 
 /// Endpoint slot `ep` now holds the endpoint of generation `gen`, served by
-/// `owner` (or [`UNCLAIMED`]).
-pub fn open(ep: usize, gen: u32, owner: u32) {
+/// `owner` (or [`UNCLAIMED`]), in `turn`.
+pub fn open(ep: usize, gen: u32, owner: u32, turn: u32) {
     let Some(l) = QUEUES.get(ep) else { return };
     let mut q = l.lock_irqsave();
     *q = Queue::closed();
     q.gen = gen;
     q.owner = owner;
+    q.turn = turn;
     OWNERS[ep].store(owner, Ordering::Relaxed);
 }
 
 /// The endpoint in slot `ep` (generation `gen`) is now served by `owner`
-/// ([`UNCLAIMED`] when its server died and it is kept for a successor).
-pub fn set_owner(ep: usize, gen: u32, owner: u32) {
+/// ([`UNCLAIMED`] when its server died and it is kept for a successor), in
+/// `turn`.
+pub fn set_owner(ep: usize, gen: u32, owner: u32, turn: u32) {
     let Some(l) = QUEUES.get(ep) else { return };
     let mut q = l.lock_irqsave();
     if q.gen == gen {
@@ -526,6 +535,7 @@ pub fn set_owner(ep: usize, gen: u32, owner: u32) {
             q.clear_group();
         }
         q.owner = owner;
+        q.turn = turn;
         OWNERS[ep].store(owner, Ordering::Relaxed);
     }
 }
@@ -966,12 +976,15 @@ fn take_v2_caps(i: usize, gen: u64) -> (u8, [azos_abi::cap::HandleWord; V2_CAPS]
 ///
 /// Called after [`close`] (`Revoked`, or `PeerDied` when the server died)
 /// or after [`set_owner`] to `UNCLAIMED` (`PeerDied`): no call can be
-/// queued or accepted on `ep` meanwhile, so this ends. The queued calls are
+/// queued or accepted on `ep` until it has a server again, and then every call
+/// is that server's and is left alone, also once it left in its `turn`. So
+/// whoever gives `ep` a server drains it first, whatever another drain has still
+/// to do. The queued calls are
 /// the send queue; the calls in service are found by their tags (endpoint
 /// `ep`, state ACCEPTED), one pass over the records with no lock held but
 /// the endpoint's, per record found: an in-service call is on no list, which
 /// keeps the accept and the reply free of list work.
-pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed)) -> usize {
+pub fn drain(ep: usize, turn: u32, code: i32, server: u32, mut done: impl FnMut(Completed)) -> usize {
     let Some(l) = QUEUES.get(ep) else { return 0 };
     let dying = if code == PEER_DIED { server } else { NO_DONEE };
     let mut n = 0usize;
@@ -979,7 +992,7 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
     loop {
         let c = {
             let mut q = l.lock_irqsave();
-            if q.send_head == NIL {
+            if q.send_head == NIL || !q.left_in(turn) {
                 break;
             }
             let i = pop_send(&mut q);
@@ -992,23 +1005,7 @@ pub fn drain(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed))
     if code == PEER_DIED && CANARY_NO_PEER_DIED.load(Ordering::Relaxed) {
         return n;
     }
-    for (i, r) in RECORDS.iter().enumerate() {
-        let t = r.tag.load(Ordering::Acquire);
-        if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED {
-            continue;
-        }
-        let c = {
-            let _q = l.lock_irqsave();
-            let t = r.tag.load(Ordering::Relaxed);
-            if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED {
-                continue;
-            }
-            complete_locked(i, ep, code, server, false, dying)
-        };
-        n += 1;
-        done(c);
-    }
-    n
+    n + end_in_service(ep, code, server, |q, _| q.left_in(turn), done)
 }
 
 /// End record `i`'s call with `code` (state DONE), under `ep`'s lock. An edge to `dying` stays for the caller's collect.
@@ -5062,4 +5059,5 @@ mod tests {
     include!("ep_queue/retained_tests.rs");
 
     include!("ep_queue/group_tests.rs");
+    include!("ep_queue/drain_tests.rs");
 }

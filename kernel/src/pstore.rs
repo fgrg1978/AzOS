@@ -67,8 +67,15 @@ pub fn reserve(mem_start: usize, mem_size: usize, image: (usize, usize), dtb: Op
             base, end);
         return;
     }
+    azos_mm::vmm::note_kernel_span(base, base + SIZE);
     REGION_PA.store(base, Ordering::Release);
     kprintln!("[PSTORE] region reserved: {:#x} - {:#x} ({} KiB)", base, base + SIZE, SIZE / 1024);
+}
+
+/// The region's physical base, 0 when there is none.
+#[cfg(feature = "ktest")]
+pub(crate) fn region_pa() -> usize {
+    REGION_PA.load(Ordering::Acquire)
 }
 
 /// Publish the region's kernel virtual address once the kernel page table maps all RAM.

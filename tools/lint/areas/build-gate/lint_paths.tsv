@@ -10,7 +10,7 @@
 @maint	MAINTAINERS.d/** MAINTAINERS.tsv third_party/known_cves.tsv third_party/models/MODELS.tsv
 @areas	tools/lint/areas/** tools/lint/file_size.tsv tools/lint/area_tables.py tools/lint/maintainers_lint.py
 @mutate	tools/test/mutate.py tools/test/mutants.tsv tools/lint/test_names.py @areas tools/dev/rename_tests.py tools/gate/ci_check.sh tools/gate/rows/*.sh tests/host/decisions-tests/src/record_numbers.tsv tools/gate/nightly_mutants.py tools/gate/nightly_rows.py
-@gaterows	tools/gate/ci/** tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/gen_driver.py tools/gate/rows_for_diff.py tools/gate/gate_rows.py tools/gate/row_kernels.py tools/gate/row_paths.tsv tools/gate/linux_native.tsv tools/gate/row_layout.py @maint @areas tools/gate/rows/*.tsv tools/gate/rows/*.d/*.py tools/gate/skip_allow.py tools/gate/skip_allow.tsv tools/gate/layers.tsv tools/gate/gate_needs.tsv tools/gate/gate_pgroup.sh tools/gate/fake_companion.py tools/gate/relibc_package_disk.sh tools/build/sdk_std.py @mutate tests/host/decisions-tests/src/record_numbers.tsv tools/gate/nightly_mutants.py tools/gate/nightly_rows.py
+@gaterows	tools/gate/ci/** tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/gen_driver.py tools/gate/rows_for_diff.py tools/gate/gate_rows.py tools/gate/row_kernels.py tools/gate/row_paths.tsv tools/gate/linux_native.tsv tools/gate/row_layout.py @maint @areas tools/gate/rows/*.tsv tools/gate/rows/*.d/*.py tools/gate/skip_allow.py tools/gate/skip_allow.tsv tools/gate/layers.tsv tools/gate/gate_needs.tsv tools/gate/gate_pgroup.sh tools/gate/fake_companion.py tools/gate/package_row_disk.sh tools/build/sdk_std.py @mutate tests/host/decisions-tests/src/record_numbers.tsv tools/gate/nightly_mutants.py tools/gate/nightly_rows.py
 @archcfg	tools/lint/arch_cfg_lint.py tools/lint/arch_cfg_lint.baseline
 @depdir	tools/lint/dep_direction_lint.py tools/lint/layers.tsv tools/lint/dep_direction.baseline tools/lint/host_cfg_features.py
 @defconfigs	tools/build/gen_defconfigs.py
@@ -22,10 +22,9 @@ hwbus id file list	crates/drivers/**
 output dir lint	Makefile tools/** @src .cargo/** *config.toml *.sh *.py
 limits presence lint	@src @kconfig @k2c
 build script paths lint	*build.rs
-driver env lint	@src @cargo config/** @archcfg tools/lint/lx_license_lint.py
 native not unix	@src Documentation/** sdk/** userspace/**
 dep direction lint	@cargo tools/lint/layers.tsv tools/lint/dep_direction.baseline tools/lint/host_cfg_features.py
-native lx-free lint	@src @cargo @kconfig @depdir tools/build/lx_device_table.py
+native lx-free lint	@src @cargo @kconfig @depdir
 maintainers lint	*
 hooks lint	@src @areas @maint
 vdso entry lint	@src userspace/** sdk/**
@@ -39,7 +38,7 @@ profile-cut lint	@kconfig *Cargo.toml Cargo.lock Makefile tools/build/kconfig_to
 extension lint	@src @cargo @kconfig
 config colors	Makefile
 vendor bump	tools/build/vendor.py
-zig repro	tools/build/zig_repro.sh tools/build/relibc_cc.sh tools/build/zig_cc.sh tools/build/relibc_build.sh tools/build/third_party_fetch.sh
+zig repro	tools/build/zig_repro.sh tools/build/zig_cc.sh tools/build/third_party_fetch.sh
 qemu machine	Makefile mk/vars.mk mk/qemu.mk config/arch/Kconfig.platform tools/build/test_qemu_machine.py tools/gate/rows/arch-x86_64.sh tools/gate/skip_allow.tsv @kconfig
 volume contents	mk/*.mk Makefile tools/lint/volume_contents.py tools/lint/test_volume_contents.py LICENSES/** NOTICE
 host-test suite	Makefile mk/lints.mk mk/vars.mk tests/host/libsys-tests/** tests/host/gate-tools-tests/** tools/test/host_env.sh tools/build/gen_userspace_kconfig.py tools/build/test_host_test_suite.py tools/gate/check_compile.sh tools/gate/ci/gate_tier.sh.in

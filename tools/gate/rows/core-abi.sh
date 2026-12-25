@@ -83,6 +83,32 @@ host_job mutant_row "topology: place key dropped canary" topo-place-key-dropped
 host_job mutant_row "topology: remote place unknown canary" topo-place-remote-unknown
 host_job mutant_row "abi: remote place as a program canary" place-remote-as-ring3
 host_job mutant_row "abi: remote revoke state canary" revoke-remote-as-pending
+host_job mutant_row "abi: held outcome sendable canary" msg-outcome-held-sendable
+host_job mutant_row "ipc: held outcome sent canary" msg-outcome-held-sent
+host_job mutant_row "abi: guest place as another machine canary" place-guest-as-remote
+host_job mutant_row "abi: budget rate read as a total canary" budget-rate-as-total
+host_job mutant_row "abi: action record fields overlap canary" step-outcome-over-kind
+host_job mutant_row "abi: action record accepted canary" permit-first-ids-served
+host_job mutant_row "abi: standing rule read as a person canary" approver-rule-as-person
+host_job mutant_row "logger: action record kind taken canary" action-record-kind-taken
+host_job mutant_row "keys: secret op number taken canary" keys-secret-op-taken
+host_job mutant_row "keys: secret op granted canary" keys-secret-op-granted
+host_job mutant_row "topology: guest place unknown canary" topo-place-guest-unknown
+host_job mutant_row "topology: exit mark unknown canary" topo-exit-mark-unknown
+host_job mutant_row "topology: counter mark unknown canary" topo-counter-mark-unknown
+host_job mutant_row "topology: guest Domain unknown canary" topo-guest-domain-unknown
+host_job mutant_row "topology: guest label unknown canary" topo-guest-label-unknown
+host_job mutant_row "hv: kept backend served canary" hv-kept-backend-served
+host_job mutant_row "hv: kept backend number taken canary" hv-kept-backend-number-taken
+host_job mutant_row "input: person slot ignored canary" input-person-ignored
+host_job mutant_row "devhost: resume answered by no host canary" devhost-resume-answered
+host_job mutant_row "azvol: origin of an extent ignored canary" azvol-origin-ignored
+host_job mutant_row "azvol: sealed secret not told apart canary" azvol-secret-as-corrupt
+host_job mutant_row "azvol: reserved inode word ignored canary" azvol-inode-word-ignored
+host_job mutant_row "azvol: secret header fields overlap canary" azvol-secret-counter-moved
+host_job mutant_row "mkazvol: origin of an extent ignored canary" azvol-tool-origin-ignored
+host_job mutant_row "mkazvol: sealed secret ignored canary" azvol-tool-secret-ignored
+host_job mutant_row "mkazvol: reserved inode word ignored canary" azvol-tool-word-ignored
 host_job mutant_row "libsys: revoke owed read by one bit canary" libsys-revoke-owed-by-bit
 host_job mutant_row "input: ring closed for a reason canary" input-closed-reason-open
 host_job mutant_row "idl: rehearsal attribute passed on canary" idl-dry-passed-on

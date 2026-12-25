@@ -460,8 +460,8 @@ impl ExecFreeze {
             if let Some(l0_ptr) = user_l0_leaf(self.pt, va) {
                 let pte: u64 = pt_peek(l0_ptr);
                 let f = ARCH.pte_perms(pte);
-                // Gate canary only (`lx-wx-canary`): leave the page writable too.
-                let rx = PagePerms { write: cfg!(feature = "lx-wx-canary"), exec: true, ..f };
+                // Gate canary only (`module-wx-canary`): leave the page writable too.
+                let rx = PagePerms { write: cfg!(feature = "module-wx-canary"), exec: true, ..f };
                 if let Ok(word) = ARCH.pte_make_leaf(ARCH.pte_phys(pte), rx, 0) {
                     pt_put(l0_ptr, word);
                     changed += 1;
@@ -671,7 +671,7 @@ pub fn destroy_user_pagetable_of(pt_phys: usize, books: pmm::Books) -> CpuMask {
     free_user_upper_tables(pt_phys, kpt);
 
     meta_remove(pt_phys);
-    pmm::free_page(PhysAddr::new(pt_phys));
+    root_free(pt_phys);
     CpuMask::EMPTY
 }
 
@@ -987,7 +987,10 @@ pub(crate) fn share_user_block(proot: usize, croot: usize, block_va: usize, pa: 
 
 /// Is a frame of the block at `pa` held by another space too?
 fn block_is_shared(pa: usize) -> bool {
-    (0..crate::resv::BLOCK_PAGES).any(|i| !crate::cow_table::page_is_sole(pa + i * PAGE_SIZE))
+    let shared = (0..crate::resv::BLOCK_PAGES).any(|i| !crate::cow_table::page_is_sole(pa + i * PAGE_SIZE));
+    // Pairs with the release of the last `page_decref`: its holder's reads come before our writes.
+    core::sync::atomic::fence(Ordering::Acquire);
+    shared
 }
 
 /// A store to a block that is copy-on-write. When this space is the last to hold every page of it, the block may be written again,
@@ -1012,16 +1015,9 @@ pub(crate) fn break_shared_block(pt_phys: usize, vaddr: usize) -> Option<KResult
     let Ok(whole) = ARCH.pte_make_leaf(pa, ARCH.pte_perms(ARCH.pte_break_cow(w)), 1) else {
         return Some(Err(KernelError::EncodeFailed));
     };
-    if crate::pt::pt_cas(slot, w, whole).is_err() {
-        return Some(Ok(false));
-    }
-    // A fork that counted a frame between the look and the swap loses nothing: the block is copy-on-write again before anybody is told.
-    let sole = (0..crate::resv::BLOCK_PAGES).all(|i| crate::cow_table::page_forget_if_sole(pa + i * PAGE_SIZE));
-    if !sole && !cfg!(feature = "mega-cow-no-split-canary") {
-        let _ = crate::pt::pt_cas(slot, whole, w);
-    }
-    user_shootdown(pt_phys, block, MEGA_SIZE);
-    Some(Ok(sole || cfg!(feature = "mega-cow-no-split-canary")))
+    // Asked again with loads only: 512 swaps would keep interrupts off too long. A level-1 table stays while the space runs.
+    let sole = || !block_is_shared(pa) || cfg!(feature = "mega-cow-no-split-canary");
+    Some(Ok(crate::pager::cow_reuse(pt_phys, block, MEGA_SIZE, (w, whole), || Some(slot), sole)))
 }
 
 /// Split every promoted block of a root.

@@ -215,7 +215,11 @@ pub(super) const SH_CAPS_LOCKDOWN: &[CapSpec] = {
         (false, false) => &[SH_SCRATCH, ROOT_LENT],
     };
     const ON_A_MEDIUM: [CapSpec<'static>; TOOLS.len() + 1] = caps_concat(TOOLS, &[launch(TASK_INSTALL_IMAGE)]);
-    const BASE: &[CapSpec] = if azos_limits::USERSPACE_INSTALL { &ON_A_MEDIUM } else { TOOLS };
+    const TOOLS_AND_INSTALL: &[CapSpec] = if azos_limits::USERSPACE_INSTALL { &ON_A_MEDIUM } else { TOOLS };
+    const COMMANDS_HELD: usize = command_count(false);
+    const WITH_COMMANDS: [CapSpec<'static>; TOOLS_AND_INSTALL.len() + COMMANDS_HELD] =
+        caps_concat(TOOLS_AND_INSTALL, &command_launches::<COMMANDS_HELD>(false));
+    const BASE: &[CapSpec] = &WITH_COMMANDS;
     const WITH_POWER: [CapSpec<'static>; BASE.len() + 1] = caps_concat(BASE, &[launch(TASK_POWER_IMAGE)]);
     if LOCKED_POWER_LAUNCH { &WITH_POWER } else { BASE }
 };

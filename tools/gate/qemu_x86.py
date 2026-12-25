@@ -6,13 +6,13 @@
     qemu_x86.py [--tcg] <qemu-system-x86_64 arguments>
     qemu_x86.py --classify [--tcg] <arguments>     print "<kvm|tcg|named> <why>", start nothing
     qemu_x86.py --probe                            print 1 where this host can use KVM, else 0
+    qemu_x86.py --setting                          print kvm or tcg, what ACCEL asks for x86_64 rows; exit 2 if refused
 
 The process is replaced (exec), so the pid a row keeps and kills is QEMU's.
 
-ACCEL=auto (default): KVM where this host can run an x86_64 guest under it (a
-Linux x86_64 host with a usable /dev/kvm), TCG otherwise. ACCEL=tcg forces TCG;
-ACCEL=kvm asks for KVM and refuses to start where there is none (ACCEL=hvf, meant for the
-aarch64 launcher of the same gate, reads as auto here). AZOS_KVM_OK=0|1
+TCG unless ACCEL=kvm asks for KVM, which is refused where this host cannot run an x86_64 guest under it
+(a Linux x86_64 host with a usable /dev/kvm): a verdict never changes its accelerator with the host by
+itself. ACCEL=hvf, meant for the aarch64 launcher of the same gate, reads as auto here. AZOS_KVM_OK=0|1
 carries one probe to the processes below it.
 
 TCG is forced, whatever ACCEL says, by what KVM cannot do or would change:
@@ -21,7 +21,10 @@ TCG is forced, whatever ACCEL says, by what KVM cannot do or would change:
     properties (`svm=on`, `+smep`, ...): under KVM the guest sees the host's
     features, so a row that asserts a feature set or needs one the host lacks
     would judge the host instead of the kernel;
-  * `--tcg`, the tag of a row that asserts the CPU's identity or timing.
+  * `X86_TCG=<reason>` in the environment, how a row says that it needs TCG
+    (`unverified: ...`: nobody has seen it judge right under KVM); qemu_tap.py
+    refuses to start such a row under KVM, however it got there;
+  * `--tcg`, the same for a script that is not a row of the gate.
 An argument list that names `-accel` itself is passed on unchanged.
 """
 
@@ -59,6 +62,8 @@ def why_tcg(args, tagged):
     """What forces TCG for this argument list, or None."""
     if tagged:
         return "tagged --tcg"
+    if os.environ.get(qemu_accel.X86_TCG):
+        return f"the row: {os.environ[qemu_accel.X86_TCG]}"
     if "-icount" in args or "--icount" in args:
         return "-icount"
     cpu = qemu_accel.option(args, ("-cpu",))
@@ -78,16 +83,22 @@ def decide(args, tagged, accel, kvm):
     forced = why_tcg(args, tagged)
     if forced:
         return "tcg", forced
-    if accel == "tcg":
-        return "tcg", "ACCEL=tcg"
     if accel == "kvm":
-        return ("kvm", "ACCEL=kvm") if kvm else ("error", "ACCEL=kvm but this host has no KVM")
-    return ("kvm", "auto: KVM host") if kvm else ("tcg", "auto: no KVM here")
+        return ("kvm", "ACCEL=kvm") if kvm else ("error", "ACCEL=kvm, but this host has no usable KVM (/dev/kvm)")
+    return "tcg", f"ACCEL={accel}"
 
 
 def main(argv):
     if argv == ["--probe"]:
         print(int(kvm_host()))
+        return 0
+    if argv == ["--setting"]:
+        accel = qemu_accel.requested("kvm", "qemu_x86")
+        pick, why = decide([], False, accel, accel == "kvm" and kvm_host())
+        if pick == "error":
+            print(f"qemu_x86: {why}", file=sys.stderr)
+            return 2
+        print(pick)
         return 0
     classify = bool(argv) and argv[0] == "--classify"
     if classify:
@@ -96,7 +107,7 @@ def main(argv):
     if tagged:
         argv = argv[1:]
     accel = qemu_accel.requested("kvm", "qemu_x86")
-    kvm = False if (tagged or why_tcg(argv, False) or accel == "tcg") else kvm_host()
+    kvm = accel == "kvm" and not why_tcg(argv, tagged) and kvm_host()
     pick, why = decide(argv, tagged, accel, kvm)
     if pick == "tcg" and (qemu_accel.option(argv, ("-cpu",)) or "").split(",")[0] == "host":
         pick, why = "error", f"-cpu host needs KVM ({why})"
@@ -105,7 +116,6 @@ def main(argv):
         return 0
     if pick == "error":
         sys.exit(f"qemu_x86: {why}")
-    qemu_accel.note("x86_64", pick, argv)
     args = ([] if pick is None else ["-accel", pick]) + argv
     os.execvp(QEMU, [QEMU] + args)
 

@@ -15,6 +15,7 @@
 .equ TF_CS,         {tf_cs}
 .equ TF_RFLAGS,     {tf_rflags}
 .equ TF_RSP,        {tf_rsp}
+.equ TF_SS,         TF_RSP + 8
 .equ R_RAX,         {r_rax}
 .equ R_RBX,         {r_rbx}
 .equ R_RCX,         {r_rcx}
@@ -34,6 +35,9 @@
 .equ PC_USER_RSP,   {pc_user_rsp}
 .equ PC_FP_LIVE,    {pc_fp_live}
 .equ PC_TSS_RSP0,   {pc_tss_rsp0}
+.equ PC_CR3_FLIP,   {pc_cr3_flip}
+// 1 assembles isolate_entry.S: on a CPU whose PC_CR3_FLIP is not 0, ring 3 runs on a root without the kernel.
+.equ ISOLATE,       {isolate}
 .equ SYSCALL_VEC,   {syscall_vector}
 .equ GP_VEC,        {gp_vector}
 .equ FIRST_IRQ_VEC, {first_interrupt}
@@ -286,6 +290,9 @@ trap_return:
     leaq AZOS_HART_CR3(%rip), %rdx
     movq %rbx, (%rdx,%rcx,8)
     movq %rbx, %cr3
+.if ISOLATE
+    call x86_64_drop_user_pcid
+.endif
 1:  testb $3, TF_CS(%rsp)
     jz ret_kernel
 
@@ -295,6 +302,10 @@ trap_return:
     call x86_64_fp_restore
 2:  leaq TF_SIZE(%rsp), %rax         // this task's kernel stack top
     movq %rax, %gs:PC_KERNEL_RSP
+.if ISOLATE
+    cmpq $0, %gs:PC_CR3_FLIP
+    jne iso_return                   // RSP0 stays the entry stack
+.endif
     movq %rax, %gs:PC_TSS_RSP0
 .if USE_SYSRET
     cmpq $SYSCALL_VEC, TF_VECTOR(%rsp)
@@ -372,6 +383,12 @@ ist_common:
     movq %rax, %rdx
     shrq $32, %rdx
     wrmsr
+.if ISOLATE
+    cmpq $0, TF_SIZE+8(%rsp)         // the word above PerCpu: a CR3 to go back to
+    je 1f
+    jmp iso_ist_return
+1:
+.endif
     RESTORE_REGS
     addq $TF_RIP, %rsp
     VERW_ON_EXIT
@@ -381,6 +398,9 @@ ist_common:
 syscall_entry:
     endbr64                          // CFI landing pad (Kconfig X86_CET_IBT)
     swapgs
+.if ISOLATE
+syscall_on_kernel_root:              // from `x86_iso_syscall_entry` too
+.endif
     movq %rsp, %gs:PC_USER_RSP
     movq %gs:PC_KERNEL_RSP, %rsp
     pushq $USER_DS                   // ss
@@ -429,11 +449,18 @@ syscall_return:
     leaq AZOS_HART_CR3(%rip), %rdx
     movq %rbx, (%rdx,%rcx,8)
     movq %rbx, %cr3
+.if ISOLATE
+    call x86_64_drop_user_pcid
+.endif
 1:  cmpq $0, %gs:PC_FP_LIVE
     jne 2f
     call x86_64_fp_restore
 2:  leaq TF_SIZE(%rsp), %rax         // this task's kernel stack top
     movq %rax, %gs:PC_KERNEL_RSP
+.if ISOLATE
+    cmpq $0, %gs:PC_CR3_FLIP
+    jne iso_syscall_return
+.endif
     movq %rax, %gs:PC_TSS_RSP0
     movq TF_RIP(%rsp), %rcx
     movq TF_RFLAGS(%rsp), %r11

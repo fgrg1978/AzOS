@@ -406,11 +406,11 @@ pub(super) fn libsys_fns() -> Fns {
                 None => name.to_string(),
             };
             let key = if module.is_empty() { name.clone() } else { format!("{module}::{name}") };
-            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), and the copies out of a mapping (`mem::Mapped`, `mem::Loan`) share a bare name. Nothing is lost while neither body issues a call.
+            // Constructors of two types, and the one word of each kind of handle (`caps::Names`, `caps::Handle`), and what both views of a mapping do (`mem::Mapped`, `mem::Loan`), and the words of each argument (`invoke_args`) share a bare name. Nothing is lost while neither body issues a call.
             let issues = !syms.is_empty();
             if let Some((had, more)) = fns.get_mut(&key) {
                 assert!(
-                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at" | "read"),
+                    !issues && had.is_empty() && matches!(name.as_str(), "new" | "name" | "give" | "at" | "read" | "shared" | "leak" | "put"),
                     "libsys defines `{name}` more than once; this scanner would merge \
                      the bodies. Teach it which one the image compiles.",
                 );
@@ -758,7 +758,7 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 imported_modules.contains(name).then_some(name)
             });
             // An op the program names itself (a generic wrapper such as
-            // `sys::trace_ctl(cap, OP, ..)` takes the op as an argument).
+            // `sys::trace_ctl::<OP>(cap, ..)` takes the op as an argument).
             if let Some(&o) = opn.get(id) {
                 ops_out.insert(o);
                 continue;

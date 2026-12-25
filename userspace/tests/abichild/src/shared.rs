@@ -179,7 +179,7 @@ pub fn forget(tid: u32) {
 
 /// One try, no sleep. Child id, with its note in `note`, or a negative status.
 pub fn wait_handle(h: azos_abi::cap::HandleWord, note: &mut i32) -> isize {
-    let (r, rep) = sys::invoke(h, sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
+    let (r, rep) = sys::invoke_values::<{ sys::invoke_abi::DOMAIN_WAIT }>(h, [0; 4]);
     if r > 0 {
         *note = rep[0] as u32 as i32;
     }
@@ -188,7 +188,7 @@ pub fn wait_handle(h: azos_abi::cap::HandleWord, note: &mut i32) -> isize {
 
 /// One look by the kernel for any ended child: its id and note, or a negative status.
 fn reap_first() -> Result<(u32, i32), isize> {
-    let (r, rep) = sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_WAIT, [0, 0, 0, 0]);
+    let (r, rep) = sys::invoke_values::<{ sys::invoke_abi::DOMAIN_WAIT }>(sys::invoke_abi::DOMAIN_SELF.to_word(), [0; 4]);
     if r > 0 { Ok((r as u32, rep[0] as u32 as i32)) } else { Err(r) }
 }
 
@@ -341,6 +341,9 @@ pub fn parse_dec(s: &[u8]) -> Option<u64> {
     }
     Some(v)
 }
+
+/// `stack` mode: the child came back from as deep as it was told to go.
+pub const STACK_HELD: i32 = 0x6B;
 
 /// `vzero` mode: every vector register and `vl`, `vtype`, `vcsr` read zero; some did not; the hart has no V.
 pub const VZERO_OK: i32 = 0x68;

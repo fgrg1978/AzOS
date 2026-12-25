@@ -6,7 +6,7 @@
 # the build variants its Cargo metadata names, and compile the C test programs:
 #   tools/build/userspace_check.sh [--list] <riscv64|aarch64|x86_64>...
 # The units come from make's rule database and the program metadata (tools/build/optional_programs.py),
-# so a program that only an option builds (lxrt, lxsrv, stress, the bench variants) is checked
+# so a program that only an option builds (lxrt, stress, the bench variants) is checked
 # whatever the caller's configuration, and a program no rule builds is red. Nothing is linked or copied
 # for a Rust program. std programs check against the SDK `make sdk` builds. The board variants
 # (build/board/) are left out: they are the same crates under the fleet's own key, which only a

@@ -4,7 +4,7 @@
 // Canary `notice-no-exec-canary`: every driver answers `DENIED`, so the round is refused.
 
 use super::harness::serial;
-use crate::suspend_notice::{down, up};
+use crate::suspend_notice::{down, each_server, up};
 use azos_abi::cap::CapPerms;
 use azos_abi::error::Status;
 use azos_abi::ipc_msg::{MsgDesc, MSG_BADGED};
@@ -104,6 +104,20 @@ fn round_reaches_every_served_device() {
     assert_eq!(up(), 0);
     assert_eq!([moves("pm-io-a"), moves("pm-monitor-b")], [(1, 1); 2]);
     assert!(with("ina", |d| d.deadlines.is_empty()), "no device's endpoint");
+    end();
+}
+
+/// The freeze before the round leaves the servers of the devices running, and no other.
+///
+/// Mutant `freeze-parks-other-names`.
+#[test]
+fn only_device_servers_run_on() {
+    let _g = serial();
+    boot(&["pm-io-a", "pm-monitor-b", "ina"]);
+    endpoint_named_cap(CALLER, CapPerms::WRITE, b"pm-io-unserved").expect("a name with no server");
+    let mut kept = Vec::new();
+    each_server(|tid| kept.push(tid));
+    assert_eq!(kept, [SERVER; 2], "one per served device");
     end();
 }
 

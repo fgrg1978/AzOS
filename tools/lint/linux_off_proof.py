@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""With PERSONALITY_LINUX, PERSONALITY_FOREIGN and FOREIGN_DRIVERS_LX off, no trace of Linux is left.
+"""With PERSONALITY_LINUX and PERSONALITY_FOREIGN off, no trace of Linux is left.
 
-Per ISA it reads OFF (the native kernel), ON (the same configuration with the three on), both
+Per ISA it reads OFF (the native kernel), ON (the same configuration with both on), both
 .config files and OFF's volume (a FAT32 image or a directory), and fails on any of:
 
   sym      a defined symbol of OFF whose demangled name carries a marker: native_not_unix's SYM_DENY
            plus SYM_MARKS;
   str      a printable run in an allocated, non-executable section of OFF that carries a STR_MARKS
-           marker (panic paths of the Linux modules, row names, DT strings);
+           marker (panic paths of the Linux layer, row names, DT strings);
   kconfig  a CONFIG_ line of the OFF .config that gives a value to a symbol of the Linux layer
            (KCONFIG_MARK): a sizing the native build still carries;
   call     a function of OFF that OFF's own roots do not reach and whose every caller in ON's call
@@ -51,7 +51,7 @@ KINDS = ("sym", "str", "kconfig", "call", "file")
 SYM_MARKS = dict(nnu.SYM_DENY)
 SYM_MARKS.update({
     "linux": r"(?i)linux",
-    "lx": r"\bazos_lx|\blx_sys\b|\blxrt\b|::lx::|azos_drv_lx|\blx_server\b",
+    "lx": r"\blx_sys\b|\blxrt\b",
     "foreign_abi": r"foreign_entry|foreign_resume|foreign_fork|::foreign::",
 })
 SYM_RE = {k: re.compile(v) for k, v in SYM_MARKS.items()}
@@ -780,9 +780,9 @@ def self_test():
             or not file_hits({"LICENSES/OTHER.txt": lgpl}) or not file_hits({"NOTICE": read(os.path.join(nnu.ROOT, "NOTICE"), "rb")}):
         bad.append("file: a changed licence text, or its words in another file, passed")
 
-    if kconfig_hits("CONFIG_LINUX_FDS=16\n# CONFIG_PERSONALITY_LINUX is not set\nCONFIG_USERLAND_NATIVE=y\nCONFIG_LX_MODULE_TOKENS=4\n"
-                    "CONFIG_LXTHR_WORK_PAGES=320\nCONFIG_SYSIMAGE_LX_CORE=y\nCONFIG_AZ_MODULE_WINDOW_BASE=0x4000000\n") \
-            != ["LINUX_FDS", "LX_MODULE_TOKENS", "LXTHR_WORK_PAGES", "SYSIMAGE_LX_CORE"]:
+    if kconfig_hits("CONFIG_LINUX_FDS=16\n# CONFIG_PERSONALITY_LINUX is not set\nCONFIG_USERLAND_NATIVE=y\nCONFIG_LX_ET_DYN_BASE=0x2000000\n"
+                    "CONFIG_LXTHR_WORK_PAGES=320\nCONFIG_AZ_MODULE_WINDOW_BASE=0x4000000\n") \
+            != ["LINUX_FDS", "LX_ET_DYN_BASE", "LXTHR_WORK_PAGES"]:
         bad.append("kconfig: the sizings not found, or an unset line counted")
     if str_hits([b"a native program", b"crates/core/syscall/src/linux.rs", b"LXTHR.ELF", b"IPCTEST.ELFLXHELLO.ELFHELLO.ELF"]) != \
             ["IPCTEST.ELFLXHELLO.ELFHELLO.ELF", "LXTHR.ELF", "crates/core/syscall/src/linux.rs"]:

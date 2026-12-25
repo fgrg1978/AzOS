@@ -64,8 +64,9 @@ queue).
 The vsbench network lanes that reach a driver (`nic-egress`, `net-pps-64`,
 `net-pps-1500`, `tcp-bulk-tx`, `tcp-bulk-rx`, and through a ring-3 queue `nicq-tx-pps`, `nicq-rx-pps`; `udp-roundtrip` is loopback and never does) have a gate row per
 ISA that holds them to a recorded baseline (`tools/bench/net_lane_gate.py`; the
-TCP lanes have a wider tolerance, the host peer runs beside the guest). The baseline is recorded from the tree before the queue pair; one recorded after the change
-would make what it costs the reference. The rows skip until a baseline exists.
+TCP lanes have a wider tolerance, the host peer runs beside the guest). A lane with no recorded
+baseline fails. A baseline recorded after a change makes what the change costs
+the reference.
 riscv64 (`vsbench_compare.sh`) and aarch64 (`vsbench_aarch64.sh`) run the UDP and TCP lanes against Linux; x86_64 has no
 network lane yet (its microvm line has no NIC). The gate runs `PTPD.ELF` on an igb's
 queue against a grandmaster on the host (`tools/gate/ptp_l2_peer.py`).
@@ -277,11 +278,12 @@ DHCP client can hear its server). TCP is unicast only: a segment to a
 broadcast or multicast destination is dropped (RFC 1122 section 4.2.3.10).
 
 A port bound to a loopback address (`127.x.y.z` or `::1`) is closed to the
-wire: a SYN is answered with a reset and a datagram is dropped. Nothing is
-delivered to `127.0.0.0/8` or `::1` inside the node either: a program of the node
-reaches an IPv4 port bound there by the node's own address, and an IPv6 one is
-reached by nobody. A bind to one of the node's addresses does not narrow a port,
-and one to another host's address is refused.
+wire: a SYN is answered with a reset and a datagram is dropped. A TCP connection
+or a datagram to `127.0.0.0/8` is delivered inside the node, whether or not it has
+an address, and carries the address that was dialled as its source. An IPv6 port
+bound to `::1` is reached by nobody: a dial to `::1`, or to an IPv4 address in its
+IPv6 form (`::ffff:0:0/96`), is refused with `Unsupported` and nothing is sent. A bind to one of the node's addresses does
+not narrow a port, and one to another host's address is refused.
 
 A frame reaches ARP, IP and IPv6 only when its destination is the interface's
 own address, broadcast or a group address: what a NIC lets through is not the
@@ -1041,7 +1043,9 @@ shape (Kconfig `NET_NIC_QUEUES`):
   the taken queue on the receive ring with its stamp, instead of handing it to
   the packet sockets, ARP and IP. The reader sleeps on the ring's head word
   and is woken once per pass when it said it may be asleep. A full ring drops
-  the newest frame and counts it.
+  the newest frame and counts it. The frames are the interface's own, broadcast
+  and group ones; one to another host's address, which a NIC without a filter
+  lets through, is dropped and counted (`ip::foreign_l2_drops`).
 - **Transmit is a kick** (`QUEUE_NICQ_KICK`, the AF_XDP `sendto`): the kernel
   walks the transmit ring, checks every frame (an Ethernet header at least, a
   slot at most, the interface's own MAC as source) and hands it to the NIC. A

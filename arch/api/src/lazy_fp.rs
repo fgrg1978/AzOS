@@ -39,7 +39,7 @@ pub trait UserFp {
     /// aarch64 untraps EL0 FP. riscv64 sets `FS = Clean` in `frame`. Nothing for [`FpFirstUse::BeforeUserReturn`].
     fn fp_user_enable(&self, frame: usize);
 
-    /// aarch64 traps EL0 FP. riscv64 sets `FS = Off` in `frame` (0: no frame left).
+    /// aarch64 traps EL0 FP. Nothing where the state is loaded before user mode. `frame` 0: no frame left.
     fn fp_user_disable(&self, frame: usize);
 
     fn fp_scrub(&self);

@@ -12,6 +12,8 @@
 //! An interrupt on a line of the suspend's caller is a full wake; one on
 //! another task's line is not.
 //!
+//! The awake clock stands from the freeze to the thaw, and an order given before the thaw is void.
+//!
 //! Canaries: `freezer-no-park-canary` (the freeze point parks nothing, the
 //! second row runs on) and `freezer-irq-ignored-canary` (the caller's
 //! interrupt does not end the sleep) fail the test.
@@ -96,7 +98,28 @@ fn scenario() -> Result<(), &'static str> {
     let early_full = freezer::full_requested() && freezer::wake_seen();
     freezer::thaw_all();
     freezer::set_full_waker(0);
+    // No wake source: nothing thaws until the end.
+    freezer::install_sources(&[]);
+    let before = (azos_time::now(), azos_time::awake_now());
+    freezer::freeze();
+    let fell = azos_time::awake_now();
+    sleep_ms(PERIOD_MS);
+    let stood = azos_time::awake_now() == fell && azos_time::slept_until() == u64::MAX;
+    freezer::thaw_all();
+    let after = (azos_time::now(), azos_time::awake_now());
+    let slept_until = azos_time::slept_until();
+    sleep_ms(1);
+    let runs = azos_time::awake_now() > after.1;
 
+    if !stood || !runs {
+        return Err("the awake clock does not stop with the rows and start with them");
+    }
+    if (after.0 - before.0) - (after.1 - before.1) < PERIOD_MS * azos_time::TIMER_FREQ / 1000 {
+        return Err("the awake clock counted the sleep");
+    }
+    if slept_until <= before.0 || slept_until > after.0 {
+        return Err("the end of the sleep is not when the rows thawed");
+    }
     if t1 <= t0 {
         return Err("the timer row did not run while frozen: its wake did not thaw it");
     }

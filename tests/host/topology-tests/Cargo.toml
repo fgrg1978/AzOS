@@ -23,7 +23,7 @@ description = "Host-side tests for the W2 topology parser and the P1 topology->c
 unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(kani)',
     'cfg(loom)',
-    'cfg(feature, values("compmgr-args-canary", "compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
+    'cfg(feature, values("compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
     'cfg(feature, values("fork-row-instance-canary", "exec-pin-kept-canary", "personality-linux", "personality-foreign", "row-failure-done-canary"))',
     'cfg(feature, values("personality-state", "az-modules", "sysimage", "board-image", "page-16k", "page-64k"))',
 ] }
@@ -101,8 +101,6 @@ rt-dl-cap-canary = ["azos_topology/rt-dl-cap-canary"]
 # Host canary: a row without a profile in an EDF class is admitted.
 edf-noprofile-canary = ["azos_topology/edf-noprofile-canary"]
 usb-port-ignored-canary = ["azos_topology/usb-port-ignored-canary"]
-# Host canary: an `lx_class` row is admitted with any capability.
-lx-row-caps-canary = ["foreign-drivers-lx", "azos_topology/lx-row-caps-canary"]
 # Host canary: the default topology carries no `[usb.*]` row.
 usb-default-rows-canary = ["azos_topology/usb-default-rows-canary"]
 # Host canary (`compmgr_budget`): the manager's budget is the old fixed 32 pages.
@@ -184,22 +182,16 @@ move-lifts-depth-canary = []
 # feature, so `--no-default-features` builds topology the way a production
 # build without `TOPOLOGY_PUBKEY_PATH` does: the gate's `topology key` row
 # uses exactly that to watch the build refuse.
-default = ["dev-key", "effect-leases", "foreign-drivers-lx", "personality-foreign"]
+default = ["dev-key", "effect-leases", "personality-foreign"]
 # Pulled in by #[path] from crates/core/caps/src/seccomp.rs (the forking test images' profiles).
 personality-foreign = []
 # Canary: the forking test images list the foreign calls in a native build too.
 native-profile-foreign-canary = []
-# Kconfig FOREIGN_DRIVERS_LX: the `lx_class` key, its field and its allowlist. `--no-default-features` (with dev-key) is the build with it off.
-foreign-drivers-lx = ["azos_topology/foreign-drivers-lx"]
-# Host canary: with it off, an `lx_class` key is ignored (`lx_class_refused_when_off`).
-lx-off-ignored-canary = ["azos_topology/lx-off-ignored-canary"]
 # Kconfig EFFECT_LEASES: the device row's lease keys parse. `--no-default-features` (with dev-key) is the build with it off.
 effect-leases = ["azos_topology/effect-leases"]
 # Host canary: coast is admitted on a gravity axis.
 lease-coast-gravity-canary = ["azos_topology/lease-coast-gravity-canary"]
 dev-key = ["azos_topology/dev-key"]
-# The gate's HELLOC.ELF row and the shell's grant (`relibc_hello_row`).
-relibc-hello-test = ["azos_topology/relibc-hello-test"]
 # Mirrors the kernel's `qemu` build. The gate runs this crate BOTH ways:
 # without it (a board topology, which must grant no motor-bound resource)
 # and with it (the canary grants the refusal scenario needs).
@@ -272,10 +264,6 @@ flight-tool-drivetrain = ["azos_topology/flight-tool-drivetrain"]
 linux-abi-test = ["azos_topology/linux-abi-test"]
 # The gate's LXTHR.ELF row and the shell's grant (`test_images`).
 linux-threads-test = ["linux-abi-test", "azos_topology/linux-threads-test"]
-# The Linux driver server skeleton's row (`LXSRV.ELF`).
-lx-server = ["azos_topology/lx-server"]
-# Host canary: `placement::record_bound` writes nothing (`foreign_binding_is_placement`).
-placement-bound-norecord-canary = ["azos_topology/placement-bound-norecord-canary"]
 # The emitter (`src/bin/topo_emit.rs`, `make topology-files`) writes the
 # topology a kernel of one ISA builds, kernel-only rows included.
 emit-target-riscv64 = ["azos_topology/emit-target-riscv64"]
@@ -331,7 +319,6 @@ topo-minor-registry-canary = ["azos_topology/topo-minor-registry-canary"]
 wake-closure-canary = ["azos_topology/wake-closure-canary"]
 wake-open-canary = ["azos_topology/wake-open-canary"]
 topo-effect-lower-canary = ["azos_topology/topo-effect-lower-canary"]
-lx-usb-region-canary = ["foreign-drivers-lx", "azos_topology/lx-usb-region-canary"]
 topo-same-lax-canary = ["azos_topology/topo-same-lax-canary"]
 # Placement canary: a move is committed without its record.
 placement-norecord-canary = ["azos_topology/placement-norecord-canary"]
@@ -418,8 +405,6 @@ azos_hwbus = { path = "../../../crates/drivers/hwbus" }
 # `azos_drv_*` (shimmed below — the real one is RV64-only).
 wcet-macro = { path = "../../../crates/core/wcet-macro" }
 azos_limits = { path = "../../../crates/core/limits" }
-# What the component manager's tree sizes a row's arguments by.
-azos_personality = { path = "../../../crates/core/personality" }
 # `ioport_cap.rs` (pulled by #[path]): the ISA's port space.
 azos_arch_api = { path = "../../../arch/api" }
 azos_decision = { path = "../../../crates/core/decision", features = ["on", "durable"] }

@@ -13,8 +13,8 @@ pub const CMDLINE_MAX: usize = azos_limits::X86_CMDLINE_MAX;
 pub const VIRTIO_MAX: usize = azos_limits::X86_VIRTIO_MMIO_MAX;
 
 struct BootCell<T>(UnsafeCell<T>);
-// SAFETY: see the type doc: one writer, before any concurrent reader exists.
-unsafe impl<T> Sync for BootCell<T> {}
+// SAFETY: see the type doc: one writer, before any concurrent reader exists. The readers share one `&T`.
+unsafe impl<T: Send + Sync> Sync for BootCell<T> {}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {

@@ -7,6 +7,7 @@ use azos_arch::ARCH;
 use azos_arch_api::{MemType, Mmu, PagePerms, PAGE_SIZE};
 use core::sync::atomic::Ordering::Relaxed;
 use crate::addr::PhysAddr;
+use crate::held_frame::page_decref_kept;
 use crate::pmm::{self, NewFrames};
 use crate::{cow_table, vmm};
 
@@ -104,8 +105,6 @@ fn user_leaf(user_pt: usize, va: usize) -> Option<u64> {
 /// The pages of `zero` are left out. `None` keeps nothing: a page was not an ordinary user frame, or the image, the frame cap, or memory ran out.
 pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_frames: u32) -> Option<ImagePages> {
     if lo & (PAGE_SIZE - 1) != 0 || hi <= lo { return None; }
-    let pages = ((hi - lo) / PAGE_SIZE).saturating_sub(zero.1.saturating_sub(zero.0) / PAGE_SIZE);
-    if pages > MAX_PAGES || (pages as u32).saturating_add(1) > max_frames { return None; }
     let meta = pmm::alloc_page().ok()?.as_usize();
     let mut kept = ImagePages { meta, n: 0, shared: 0, sealed_at: None };
     let mut va = lo;
@@ -123,6 +122,11 @@ pub fn capture(user_pt: usize, lo: usize, hi: usize, zero: (usize, usize), max_f
             continue;
         }
         if !perms.user || ARCH.pte_is_cow(pte) || pmm::frame_index(phys).is_none() {
+            release(kept);
+            return None;
+        }
+        // The holes between the segments hold nothing: only a page that is there counts.
+        if kept.n as usize == MAX_PAGES || kept.frames_held() >= max_frames {
             release(kept);
             return None;
         }
@@ -153,8 +157,8 @@ pub fn map_into(p: &ImagePages, user_pt: usize) -> Option<u32> {
         if w & SHARED != 0 {
             cow_table::page_addref(phys).ok()?;
             if vmm::map(user_pt, va, phys, perms).is_err() {
-                // The records still hold the frame: never the last decref.
-                let _ = cow_table::page_decref(phys);
+                // The records still hold the frame.
+                page_decref_kept(phys);
                 return None;
             }
         } else {

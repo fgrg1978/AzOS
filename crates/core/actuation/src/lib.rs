@@ -32,6 +32,8 @@ pub mod liveness;
 pub mod logger;
 pub mod operator_key;
 pub mod operator_rotation;
+#[cfg(feature = "effect-gate")]
+pub mod output;
 pub mod power_down;
 pub mod providers;
 #[cfg(feature = "effect-gate")]

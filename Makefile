@@ -6,7 +6,7 @@
 # This file holds the includes and the top-level targets. The rest is in mk/:
 #   vars.mk       variables (read first; it defines no rule)
 #   lock.mk       no make beside a gate in one output directory
-#   userspace.mk  ring-3 ELFs, SDK, Linux personality binaries, relibc
+#   userspace.mk  ring-3 ELFs, SDK, Linux personality binaries
 #   images.mk     image-hash tables, disk images, fixtures, board volumes, topology files
 #   system.mk     the images the .config enables and the system volume of each ISA
 #   firmware.mk   firmware the kernel loads into the hardware (the x86 microcode image)

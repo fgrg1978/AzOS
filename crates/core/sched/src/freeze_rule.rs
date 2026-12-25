@@ -143,6 +143,14 @@ impl Events {
         self.n += 1;
     }
 
+    /// Drops the thaws a call made and keeps those of a wake source, in order.
+    pub fn forget_widens(&mut self) {
+        let old = core::mem::replace(self, Self::new());
+        for e in old.list.into_iter().flatten().filter(|e| matches!(e, Event::Partial { .. })) {
+            self.push(e);
+        }
+    }
+
     pub fn take(&mut self) -> Option<Event> {
         let e = self.list[0].take()?;
         self.list.rotate_left(1);

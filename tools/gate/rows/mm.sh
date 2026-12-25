@@ -611,7 +611,7 @@ par "aarch64 granule 64 KiB" aarch64_granule_row 64
         a64_kernel_check || return
         cp "$A64_IMG" "$img"; row_disk "$AZOS_OUT/build/disk-aarch64-uhello.img" "$dimg"
         par_ready
-        while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic \
             -kernel "$img" -global virtio-mmio.force-legacy=false \
             -drive file="$dimg",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
@@ -727,6 +727,9 @@ host_job mutant_row "mm: changed kept image served canary" kept-image-changed-se
 host_job mutant_row "mm: dropped image still watched canary" kept-image-still-watched
 host_job host_feature_row "mm: kept image names its window" syscall-tests sealed kept_image_names_its_window
 host_job mutant_row "mm: kept image window lost canary" kept-image-window-lost
+host_job host_feature_row "mm: sealed page refuses loader" syscall-tests sealed sealed_page_refuses_the_loader
+host_job mutant_row "mm: loader store unasked canary" loader-store-unasked
+host_job mutant_row "mm: segment fill shared canary" segment-fill-shared
 host_job mutant_row "mm: scrub reads unheld canary" scrub-reads-unheld
 host_job mutant_row "mm: new frames leak canary" new-frames-leak
 host_job mutant_row "mm: new frames kept owned canary" new-frames-kept-owned
@@ -1339,7 +1342,7 @@ gate_rows_x86_ktest_row_pks() {
     # CR4.PKS / IA32_PKRS and the page-table tags back, and the late one reads them on every CPU
     # (-smp 4: each secondary reports its own lock). A model without PKS fails the row on
     # purpose. The canary skips the lock: the early ktest fails.
-    x86_ktest_row_pks() { KCFG_TAG=pks KCFG_LINE="CONFIG_X86_PKS_PROBE=y" x86_ktest_row_cfgline "$@"; }
+    x86_ktest_row_pks() { X86_TCG="KVM offers a guest no supervisor protection keys" KCFG_TAG=pks KCFG_LINE="CONFIG_X86_PKS_PROBE=y" x86_ktest_row_cfgline "$@"; }
     par "ktest pt-protection (x86)" x86_ktest_row_pks "ktest pt-protection (x86)" "" "" "" "" \
         $'^\\[MM\\] page tables: kernel-root tables write-protected \\([0-9]+ pool pages\n^ok [0-9]+ - mm_pt_pool_is_write_protected$\n^ok [0-9]+ - mm_pt_pool_is_write_protected_on_every_cpu$\n^ok [0-9]+ - mm_pt_pool_refuses_a_store_outside_a_window$\n^ok [0-9]+ - mm_pt_protection_is_recorded$'
 } # gate rows
@@ -1598,7 +1601,7 @@ gate_rows_mm_halt_row() {
         arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg" ;;
         esac
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         case "$isa" in
         rv) "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
         arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 4 -nographic -kernel "$kimg" -append "canary=$can" </dev/null >"$log" 2>&1 & ;;
@@ -1640,14 +1643,71 @@ echo after-lx" 150 \
             "lx: mprot: mprotect(RW) on the vDSO is refused ok" "lx: mprot: a store to the vDSO faults ok"
 } # gate rows
 
-# gate-slot: lx_module_row 40
-gate_rows_lx_w_x_canary_text_writable() {
-par_row lx_module_row "lx: W^X canary (text writable)"   rv  "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
-} # gate rows
-
-# gate-slot: lx_module_row 90
-gate_rows_aarch64_lx_w_x_canary() {
-par_row lx_module_row "aarch64 lx: W^X canary"                arm "qemu,CONFIG_FOREIGN_DRIVERS_LX=y,lx-wx-canary"     load   FAIL
+# gate-slot: rcfence_row 10
+gate_rows_hwcap_word_row() {
+# ── The vDSO hwcap word on riscv64 and aarch64 ─────────────
+#
+# x86_64's word is judged by its abitest row. Here: what the CPU model must
+# publish is in the kernel's `[VDSO] hwcap=` line, abitest reads the same word
+# in ring 3, and the kernel's SHA-256 took the path the word allows. A canary
+# boots a CPU without the last feature asked for: only its absence may be red.
+hwcap_word_row() { # hwcap_word_row <label> <isa: rv|arm> <cpu> <features> <sha256 path> [feature the canary must miss]
+    local label="$1" isa="$2" cpu="$3" want="$4" sha="$5" miss="${6:-}"
+    printf "  %-26s" "${label}..."
+    mkdir -p "$CI_LOG_DIR"
+    local slug log kcopy dcopy pid
+    slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
+    log="$ROW_DIR/${slug}.log"; kcopy="$ROW_DIR/kernel.img"; dcopy="$ROW_DIR/volume.img"
+    if [ "$isa" = rv ]; then
+        if ! kbuild "qemu"; then bad; echo "      riscv64 kernel (qemu) did not build"; return; fi
+        cp "$KERNEL" "$kcopy"
+        row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy" || { bad; echo "      no abitest disk"; return; }
+        par_ready
+        "$QEMU_RV" -machine virt -cpu "$cpu" -nographic -bios default -kernel "$kcopy" -smp 4 \
+            -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    else
+        if ! a64_kbuild "qemu"; then bad; echo "      aarch64 kernel (qemu) did not build"; return; fi
+        cp "$A64_IMG" "$kcopy"
+        row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$dcopy" || { bad; echo "      no abitest disk"; return; }
+        par_ready
+        "$QEMU_A64" -M virt,gic-version=3 -cpu "$cpu" -smp 2 -nographic \
+            -kernel "$kcopy" -global virtio-mmio.force-legacy=false \
+            -drive file="$dcopy",if=none,format=raw,id=hd0 \
+            -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    fi
+    pid=$!
+    local i=0 fault='panic|\[FATAL\]|AARCH64-TRAP\] unhandled'
+    while [ "$i" -lt 180 ]; do
+        grep -aqE '\[ABITEST\] cpus=' "$log" 2>/dev/null && break
+        grep -aqiE "$fault" "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "${kcopy:?}" "${dcopy:?}"
+    local why="" kline kw uw n
+    kline="$(grep -aoE '\[VDSO\] hwcap=[^[:cntrl:]]*' "$log" | sed -n 1p)"
+    kw="$(printf '%s' "$kline" | sed -n 's/^\[VDSO\] hwcap=\(0x[0-9a-f]*\):.*/\1/p')"
+    uw="$(grep -aoE '\[ABITEST\] hwcap=0x[0-9a-f]+' "$log" | sed -n '1s/.*=//p')"
+    if grep -aqiE "$fault" "$log"; then why="the kernel faulted"
+    elif [ -z "$kw" ]; then why="the kernel printed no [VDSO] hwcap= line"
+    elif [ "$kw" != "$uw" ]; then why="ring 3 read hwcap ${uw:-nothing}, the kernel published $kw"
+    else
+        for n in $want; do
+            printf ' %s \n' "${kline#*:}" | qgrep -qF " $n " || { why="hwcap lacks $n"; break; }
+        done
+        [ -n "$why" ] || grep -aqF "[CRYPTO] sha256 blocks: $sha" "$log" || why="the kernel's SHA-256 is not on '$sha'"
+    fi
+    if [ "$why" = "${miss:+hwcap lacks $miss}" ]; then ok; rm -f "${log:?}"; return; fi
+    bad; echo "      ${why:-the canary CPU published $miss}${kline:+ ($kline)}"; echo "      log kept: $log"
+}
+par_row hwcap_word_row "hwcap: word and SHA-256 path (rv)"  rv  rv64            "zbb zbc" zbb
+par_row hwcap_word_row "hwcap: Zknh SHA-256 path (rv)"      rv  rv64,zknh=true  "zbb zbc zknh" zknh
+par_row hwcap_word_row "hwcap: no Zknh canary (rv)"         rv  rv64            "zbb zbc zknh" zknh zknh
+par_row hwcap_word_row "hwcap: word and SHA-256 path (arm)" arm max,pauth=on    "crc32 aes pmull sha2 atomics" armv8-ce
+par_row hwcap_word_row "hwcap: ARMv8.0 canary (arm)"        arm cortex-a72      "crc32 aes pmull sha2 atomics" armv8-ce atomics
 } # gate rows
 
 # gate-slot: reclaim_row 10
@@ -1711,7 +1771,7 @@ numa_boot_row() { # numa_boot_row <label> <rv|arm> <two|one>
     [ "$mode" = two ] && nodes=(-object "memory-backend-ram,id=m0,size=${node}M" -object "memory-backend-ram,id=m1,size=${node}M"
         -numa node,nodeid=0,cpus=0,memdev=m0 -numa node,nodeid=1,cpus=1,memdev=m1)
     par_ready
-    while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = arm ]; then
         "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -m "${mib}M" -nographic -kernel "$kimg" \
             ${nodes[@]+"${nodes[@]}"} </dev/null >"$log" 2>&1 &

@@ -23,40 +23,12 @@ use azos_drv_base::platform::hw::UART_BASE;
 
 const RX_BUF_CAP: usize = 256;
 
-/// RX ring. One producer, the RX interrupt, and one consumer, the console
-/// reader. A full ring drops the newest byte.
-static RX: azos_rings::Queue<u8, RX_BUF_CAP> = azos_rings::Queue::new(azos_rings::Full::DropNewest);
-
-/// Queue handle kept in a static, filled on first use. One context per handle.
-/// The producer runs under `RX_PRODUCER_LOCK` with interrupts off. The consumer
-/// is the console-input owner ([`CONSOLE_RX`]). The two cells are never aliased.
-struct RxHandle<H>(core::cell::UnsafeCell<Option<H>>);
-// SAFETY: see above; the access rules are the ring's own (one producer, one
-// consumer).
-unsafe impl<H> Sync for RxHandle<H> {}
-static RX_PRODUCER: RxHandle<azos_rings::Producer<'static, u8, RX_BUF_CAP>> = RxHandle(core::cell::UnsafeCell::new(None));
-static RX_CONSUMER: RxHandle<azos_rings::Consumer<'static, u8, RX_BUF_CAP>> = RxHandle(core::cell::UnsafeCell::new(None));
-
-/// Serializes the RX queue's single producer. The UART interrupt and a
-/// virtio-input keyboard ([`rx_push`]) can run on different harts. Both
-/// enter with interrupts already off and hold this for a few instructions.
-static RX_PRODUCER_LOCK: AtomicBool = AtomicBool::new(false);
+/// Console input. The UART interrupt and a virtio-input keyboard
+/// ([`rx_push`]) can push from different harts.
+static RX: crate::rx_queue::RxQueue<RX_BUF_CAP> = crate::rx_queue::RxQueue::new();
 
 /// Set by [`enable_irq`]. [`can_read`] and [`getc`] then read the ring, not the FIFO.
 static IRQ_MODE: AtomicBool = AtomicBool::new(false);
-
-fn rx_ring_push(c: u8) -> bool {
-    while RX_PRODUCER_LOCK.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
-        core::hint::spin_loop();
-    }
-    // SAFETY: `RX_PRODUCER_LOCK` makes this the one producer context; see
-    // [`RxHandle`].
-    let p = unsafe { &mut *RX_PRODUCER.0.get() }
-        .get_or_insert_with(|| RX.producer().expect("UART RX: second producer"));
-    let queued = matches!(p.push(c), azos_rings::Push::Pushed);
-    RX_PRODUCER_LOCK.store(false, Ordering::Release);
-    queued
-}
 
 /// A non-UART byte (virtio-input keyboard) into the console RX ring. Same
 /// owner ([`CONSOLE_RX`]) and the same `^C` intercept as a UART byte.
@@ -67,15 +39,32 @@ pub fn rx_push(c: u8) -> bool {
     if !IRQ_MODE.load(Ordering::Relaxed) || rx_intercept(c) {
         return false;
     }
-    rx_ring_push(c)
+    RX.push(c)
 }
 
-/// UART spinlock. Spins only after [`enable_smp_lock`].
+/// UART spinlock. Recorded from the first line on, so a trap inside a hold
+/// finds it taken. Spins only after [`enable_smp_lock`].
 static UART_LOCK: AtomicBool = AtomicBool::new(false);
 /// More than one hart can take the UART. Set by [`enable_smp_lock`].
 static SMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 
-/// Drops the UART lock and puts interrupts back as they were.
+/// What the UART lock guards.
+struct Guarded {
+    tx: TxRing,
+    defer: crate::console_defer::ConsoleDefer<DEFER_BYTES>,
+}
+
+struct GuardedCell(core::cell::UnsafeCell<Guarded>);
+// SAFETY: only `UartGuard::state` reaches it, and `UART_LOCK` lets one guard live at a time.
+unsafe impl Sync for GuardedCell {}
+
+static GUARDED: GuardedCell = GuardedCell(core::cell::UnsafeCell::new(Guarded {
+    tx: TxRing { buf: [0; TX_RING_BYTES], head: 0, len: 0, active: false, hwm: 0, irqs: 0 },
+    defer: crate::console_defer::ConsoleDefer::new(),
+}));
+
+/// Drops the UART lock and puts interrupts back as they were. The only way
+/// to the TX ring and the deferred output.
 ///
 /// They stay masked for the life of the guard. A timer tick on the holding
 /// hart must not re-enter the UART (`kprintln!`, a WCET probe, panic, fault)
@@ -87,60 +76,80 @@ pub struct UartGuard {
     /// `console-splice-smoke` only: tick when the lock was taken ([`lock_probe`]).
     #[cfg(feature = "console-splice-smoke")]
     t0: u64,
+    /// Not `Send`: it restores the interrupts of the hart that masked them.
+    _here: core::marker::PhantomData<*mut ()>,
+}
+
+impl UartGuard {
+    /// The caller has just taken [`UART_LOCK`], with interrupts masked.
+    fn new(prev_sstatus: azos_arch::InterruptState) -> Self {
+        #[cfg(feature = "console-splice-smoke")]
+        lock_probe::begin_hold();
+        UartGuard {
+            prev_sstatus,
+            #[cfg(feature = "console-splice-smoke")]
+            t0: azos_time::now(),
+            _here: core::marker::PhantomData,
+        }
+    }
+
+    #[inline]
+    fn state(&mut self) -> &mut Guarded {
+        // SAFETY: this is the one live guard, borrowed for as long as the reference.
+        unsafe { &mut *GUARDED.0.get() }
+    }
 }
 
 impl Drop for UartGuard {
     fn drop(&mut self) {
         #[cfg(feature = "console-splice-smoke")]
         lock_probe::end_hold(self.t0);
-        if SMP_ACTIVE.load(Ordering::Relaxed) {
-            azos_arch::ARCH.order_device_writes(true);
-            UART_LOCK.store(false, Ordering::Release);
-        }
+        azos_arch::ARCH.order_device_writes(true);
+        UART_LOCK.store(false, Ordering::Release);
         azos_arch::ARCH.restore(self.prev_sstatus);
     }
+}
+
+/// Take [`UART_LOCK`] if it is free. Interrupts are masked. Before
+/// [`enable_smp_lock`] one hart runs, so a load and a store are enough, and
+/// an atomic read-modify-write may not work yet with the MMU off (aarch64).
+#[inline]
+fn take_lock() -> bool {
+    if SMP_ACTIVE.load(Ordering::Relaxed) {
+        return UART_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
+    }
+    if UART_LOCK.load(Ordering::Relaxed) {
+        return false;
+    }
+    UART_LOCK.store(true, Ordering::Relaxed);
+    true
+}
+
+/// One turn of a wait for [`UART_LOCK`]. With one hart the holder is the
+/// caller itself, and the wait would never end.
+#[inline]
+fn lock_busy() {
+    assert!(SMP_ACTIVE.load(Ordering::Relaxed), "UART lock taken twice by one CPU");
+    core::hint::spin_loop();
 }
 
 /// Take the UART lock and mask interrupts.
 pub fn acquire() -> UartGuard {
     let prev_sstatus = azos_arch::ARCH.disable_all();
-    if SMP_ACTIVE.load(Ordering::Relaxed) {
-        while UART_LOCK
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
+    while !take_lock() {
+        lock_busy();
     }
-    #[cfg(feature = "console-splice-smoke")]
-    lock_probe::begin_hold();
-    UartGuard {
-        prev_sstatus,
-        #[cfg(feature = "console-splice-smoke")]
-        t0: azos_time::now(),
-    }
+    UartGuard::new(prev_sstatus)
 }
 
 /// UART lock if it is free. On `None`, interrupts are already restored.
 pub fn try_acquire() -> Option<UartGuard> {
     let prev_sstatus = azos_arch::ARCH.disable_all();
-    if SMP_ACTIVE.load(Ordering::Relaxed) {
-        if UART_LOCK
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            // Nothing returns a guard here, so put interrupts back now.
-            azos_arch::ARCH.restore(prev_sstatus);
-            return None;
-        }
+    if !take_lock() {
+        azos_arch::ARCH.restore(prev_sstatus);
+        return None;
     }
-    #[cfg(feature = "console-splice-smoke")]
-    lock_probe::begin_hold();
-    Some(UartGuard {
-        prev_sstatus,
-        #[cfg(feature = "console-splice-smoke")]
-        t0: azos_time::now(),
-    })
+    Some(UartGuard::new(prev_sstatus))
 }
 
 /// From here the UART lock spins. Call once a second hart can enter the console.
@@ -184,7 +193,7 @@ pub use uart_console::*;
 // line, or one 128-byte [`crate::console_defer::DRAIN_CHUNK`]: about 11 ms
 // per 128 B at 115200 baud.
 //
-// [`KernelWire::put`] (lock held) takes what fits and never waits. The rest
+// [`TxWire::put`] (lock held) takes what fits and never waits. The rest
 // is deferred, same as a line written while ring 3 owns the console. A later
 // writer, the idle loop, or [`tx_irq`] carries it. [`tx_write_wait`] (owner,
 // lock released) copies one piece per hold and waits for room with the
@@ -197,8 +206,7 @@ pub use uart_console::*;
 //
 // Panic, halt, and reset empty the ring first (older output) and then write
 // the wire directly. Until [`enable_tx_irq`], and for good once [`BYPASS`]
-// is set, every path is that synchronous write. The UART spinlock guards
-// the ring, as it does [`DEFER`].
+// is set, every path is that synchronous write.
 
 /// How long queued output can sit, not whether it is kept. A ring-3 writer
 /// that outruns the wire waits for room with interrupts on. A kernel line
@@ -232,29 +240,8 @@ pub(crate) struct TxRing {
     irqs: u64,
 }
 
-struct TxCell(core::cell::UnsafeCell<TxRing>);
-// SAFETY: every access is under the UART spinlock (see `tx_state`).
-unsafe impl Sync for TxCell {}
-
-static TX: TxCell = TxCell(core::cell::UnsafeCell::new(TxRing {
-    buf: [0; TX_RING_BYTES],
-    head: 0,
-    len: 0,
-    active: false,
-    hwm: 0,
-    irqs: 0,
-}));
-
 /// Set by [`enable_tx_irq`] once the UART interrupt is wired and [`irq_handler`] runs.
 static TX_ASYNC: AtomicBool = AtomicBool::new(false);
-
-/// # Safety
-/// The caller holds the UART lock and does not keep the reference past it,
-/// nor alongside another one from this function.
-#[inline]
-unsafe fn tx_state() -> &'static mut TxRing {
-    unsafe { &mut *TX.0.get() }
-}
 
 #[inline]
 fn tx_async() -> bool {
@@ -391,40 +378,41 @@ impl TxRing {
     }
 }
 
-/// The kernel's [`crate::console_defer::Wire`]. Lock held: a prefix into the
-/// TX ring, or the synchronous write if [`enable_tx_irq`] has not run or
-/// bypass is set. Lock released: all of it, waiting for room ([`tx_write_wait`]).
-struct KernelWire;
+/// The wire of one UART lock hold: a prefix into the TX ring, or the
+/// synchronous write if [`enable_tx_irq`] has not run or bypass is set.
+struct TxWire<'a>(&'a mut TxRing);
 
-impl crate::console_defer::Wire for KernelWire {
+impl crate::console_defer::Wire for TxWire<'_> {
     fn put(&mut self, b: &[u8]) -> usize {
-        // SAFETY: `Wire::put` is called with the UART lock held.
-        let tx = unsafe { tx_state() };
         if !tx_async() {
-            tx.flush_sync();
+            self.0.flush_sync();
             write_str_translated(b);
             return b.len();
         }
-        let n = tx.put(b, true);
-        tx.kick();
+        let n = self.0.put(b, true);
+        self.0.kick();
         n
+    }
+
+    fn fits(&self, b: &[u8]) -> bool {
+        !tx_async() || self.0.free() >= translated_len(b)
+    }
+
+    fn room(&self) -> usize {
+        if tx_async() { self.0.free() } else { usize::MAX }
+    }
+}
+
+/// The kernel's way out: [`TxWire`] in a hold, [`tx_write_wait`] outside one.
+struct KernelWire;
+
+impl crate::console_defer::Outlet<TxRing> for KernelWire {
+    fn held(&mut self, tx: &mut TxRing, f: &mut dyn FnMut(&mut dyn crate::console_defer::Wire)) {
+        f(&mut TxWire(tx))
     }
 
     fn put_all(&mut self, b: &[u8]) {
         tx_write_wait(b, true);
-    }
-
-    fn fits(&self, b: &[u8]) -> bool {
-        // SAFETY: `Wire::fits` is called with the UART lock held.
-        !tx_async() || unsafe { tx_state() }.free() >= translated_len(b)
-    }
-
-    fn room(&self) -> usize {
-        if !tx_async() {
-            return usize::MAX;
-        }
-        // SAFETY: `Wire::room` is called with the UART lock held.
-        unsafe { tx_state() }.free()
     }
 }
 
@@ -436,7 +424,7 @@ fn acquire_spinning_unmasked() -> UartGuard {
             return g;
         }
         while UART_LOCK.load(Ordering::Relaxed) {
-            core::hint::spin_loop();
+            lock_busy();
         }
     }
 }
@@ -460,9 +448,8 @@ pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
         }
         let piece = &rest[..rest.len().min(TX_OWNER_PIECE)];
         let n = {
-            let _guard = acquire_spinning_unmasked();
-            // SAFETY: `_guard` holds the UART lock for this block.
-            let tx = unsafe { tx_state() };
+            let mut guard = acquire_spinning_unmasked();
+            let tx = &mut guard.state().tx;
             if tx_async() {
                 let n = tx.put(piece, translate);
                 if n == 0 {
@@ -494,7 +481,7 @@ fn tx_irq() {
     if !TX_ASYNC.load(Ordering::Relaxed) {
         return;
     }
-    let _guard = loop {
+    let mut guard = loop {
         if let Some(g) = try_acquire() {
             break g;
         }
@@ -504,34 +491,24 @@ fn tx_irq() {
         }
         core::hint::spin_loop();
     };
-    let low = {
-        // SAFETY: `_guard` holds the UART lock; this reference ends here.
-        let tx = unsafe { tx_state() };
-        // Another CPU owns the console for its panic report. `fill` would
-        // move nothing and the interrupt would come straight back, so this
-        // CPU would miss its stop IPI. The owner flushes the ring itself.
-        if BYPASS.load(Ordering::Relaxed) || panic_foreign() {
-            hw::tx_irq_set(false);
-            tx.active = false;
-            return;
-        }
-        if !tx.active {
-            return;
-        }
-        tx.irqs += 1;
-        tx.fill(TX_IRQ_BUDGET);
-        tx.len < TX_RING_BYTES / 2
-    };
-    if low {
-        // SAFETY: `_guard` holds the UART lock.
-        let st = unsafe { defer_state() };
-        if st.stranded() {
-            st.help(&mut KernelWire);
-            publish(st);
-        }
+    let Guarded { tx, defer } = guard.state();
+    // Another CPU owns the console for its panic report. `fill` would
+    // move nothing and the interrupt would come straight back, so this
+    // CPU would miss its stop IPI. The owner flushes the ring itself.
+    if BYPASS.load(Ordering::Relaxed) || panic_foreign() {
+        hw::tx_irq_set(false);
+        tx.active = false;
+        return;
     }
-    // SAFETY: `_guard` holds the UART lock; the reference above has ended.
-    let tx = unsafe { tx_state() };
+    if !tx.active {
+        return;
+    }
+    tx.irqs += 1;
+    tx.fill(TX_IRQ_BUDGET);
+    if tx.len < TX_RING_BYTES / 2 && defer.stranded() {
+        defer.help(&mut TxWire(&mut *tx));
+        publish(defer);
+    }
     if tx.len == 0 && tx.active {
         hw::tx_irq_set(false);
         tx.active = false;
@@ -547,27 +524,23 @@ pub fn enable_tx_irq() {
 
 /// `(tx_async, ring high-water bytes, tx interrupts)`, under the UART lock.
 pub fn console_tx_stats() -> (bool, usize, u64) {
-    let _guard = acquire();
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    let tx = unsafe { tx_state() };
+    let mut guard = acquire();
+    let tx = &guard.state().tx;
     (TX_ASYNC.load(Ordering::Relaxed), tx.hwm, tx.irqs)
 }
 
-/// Kernel output. The caller holds the UART lock for the whole line.
-/// Only `wcet`'s `try_acquire` report calls this, through [`Uart`]. It
-/// defers behind a residual instead of draining it. Every other kernel
-/// writer goes through [`kernel_emit`].
-fn kernel_write_locked(bytes: &[u8]) {
+/// A piece of kernel output, for a caller that keeps the UART lock for the
+/// whole line ([`try_print`]). It defers behind a residual instead of
+/// draining it. Every other kernel writer goes through [`kernel_emit`].
+fn kernel_write_locked(held: &mut Guarded, bytes: &[u8]) {
+    let Guarded { tx, defer } = held;
     if BYPASS.load(Ordering::Relaxed) {
-        // SAFETY: caller holds the UART lock (this function's contract).
-        unsafe { tx_state() }.flush_sync();
+        tx.flush_sync();
         write_str_translated(bytes);
         return;
     }
-    // SAFETY: caller holds the UART lock (this function's contract).
-    let st = unsafe { defer_state() };
-    st.kernel_write(bytes, &mut KernelWire);
-    publish(st);
+    defer.kernel_write(bytes, &mut TxWire(tx));
+    publish(defer);
 }
 
 /// UART spinlock for an owner (ring 3, or a kernel writer draining a
@@ -577,14 +550,15 @@ fn kernel_write_locked(bytes: &[u8]) {
 struct KernelDeferLock<const RING3: bool>;
 
 impl<const RING3: bool> crate::console_defer::DeferLock<DEFER_BYTES> for KernelDeferLock<RING3> {
-    fn with<R>(&self, f: impl FnOnce(&mut crate::console_defer::ConsoleDefer<DEFER_BYTES>) -> R) -> R {
-        let guard = acquire_spinning_unmasked();
+    type Queue = TxRing;
+
+    fn with<R>(&self, f: impl FnOnce(&mut crate::console_defer::ConsoleDefer<DEFER_BYTES>, &mut TxRing) -> R) -> R {
+        let mut guard = acquire_spinning_unmasked();
         #[cfg(feature = "console-splice-smoke")]
         let t_hold = ring3_probe::start();
-        // SAFETY: `guard` holds the UART lock until the end of this block.
-        let st = unsafe { defer_state() };
-        let r = f(&mut *st);
-        publish(st);
+        let Guarded { tx, defer } = guard.state();
+        let r = f(&mut *defer, tx);
+        publish(defer);
         #[cfg(feature = "console-splice-smoke")]
         if RING3 {
             ring3_probe::end_hold(t_hold);
@@ -637,14 +611,12 @@ pub fn console_flush_for_reboot() {
         );
     let _line = if may_wait { CONSOLE_LINE_LOCK.lock_checked().ok() } else { None };
     BYPASS.store(true, Ordering::SeqCst);
-    let _guard = acquire();
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    unsafe { tx_state() }.flush_sync();
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    let st = unsafe { defer_state() };
-    if st.has_residual() {
-        st.flush_residual(&mut |b: &[u8]| write_str_translated(b));
-        publish(st);
+    let mut guard = acquire();
+    let Guarded { tx, defer } = guard.state();
+    tx.flush_sync();
+    if defer.has_residual() {
+        defer.flush_residual(&mut |b: &[u8]| write_str_translated(b));
+        publish(defer);
     }
     hw::tx_wait_idle();
 }
@@ -656,9 +628,8 @@ pub fn console_flush_for_reboot() {
 /// died, and the ring stays behind. The panic text still goes out.
 pub fn console_enter_bypass() {
     BYPASS.store(true, Ordering::SeqCst);
-    if let Some(_guard) = try_acquire() {
-        // SAFETY: `_guard` holds the UART lock for this scope.
-        unsafe { tx_state() }.flush_sync();
+    if let Some(mut guard) = try_acquire() {
+        guard.state().tx.flush_sync();
     }
 }
 
@@ -746,15 +717,13 @@ pub fn console_release_panic_owner() {
 /// Deferred kernel output, if the UART lock is free, with a note first so a
 /// reader can tell it is older than what precedes it. Whether the lock was free.
 pub fn flush_deferred_if_free() -> bool {
-    let Some(_guard) = try_acquire() else { return false };
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    unsafe { tx_state() }.flush_sync();
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    let st = unsafe { defer_state() };
-    if st.has_residual() {
+    let Some(mut guard) = try_acquire() else { return false };
+    let Guarded { tx, defer } = guard.state();
+    tx.flush_sync();
+    if defer.has_residual() {
         write_str_translated(b"[CONSOLE] deferred kernel output follows\n");
-        st.flush_residual(&mut |b: &[u8]| write_str_translated(b));
-        publish(st);
+        defer.flush_residual(&mut |b: &[u8]| write_str_translated(b));
+        publish(defer);
     }
     true
 }
@@ -762,9 +731,8 @@ pub fn flush_deferred_if_free() -> bool {
 /// `(high_water_bytes, total_dropped_lines, total_deferred_bytes)`, under the
 /// UART lock. Fine from any context that may `kprintln!`.
 pub fn console_defer_stats() -> (usize, u32, u64) {
-    let _guard = acquire();
-    // SAFETY: `_guard` holds the UART lock for this scope.
-    let st = unsafe { defer_state() };
+    let mut guard = acquire();
+    let st = &guard.state().defer;
     (st.high_water(), st.total_dropped_lines(), st.total_deferred())
 }
 
@@ -924,22 +892,6 @@ pub mod lock_probe {
 /// not contend for it.
 static CONSOLE_LINE_LOCK: Mutex<()> = Mutex::new(());
 
-/// `core::fmt::Write` for kernel output. Zero-sized.
-///
-/// Call only with the UART lock held (`acquire` / `try_acquire`), as `wcet`'s
-/// interrupt-context report does. While ring 3 owns the console, or a
-/// residual is waiting, the bytes go into state that lock guards. This
-/// writer never drains a residual. `kprint!` and `kprintln!` go through
-/// [`kernel_print`], which does. The lock-free writer is [`puts`].
-pub struct Uart;
-
-impl fmt::Write for Uart {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        kernel_write_locked(s.as_bytes());
-        Ok(())
-    }
-}
-
 // `azos_records::log` calls these by link name. The consts make a definition
 // that drifts from the declaration a compile error.
 const _: azos_records::log::LogFn = kernel_log;
@@ -949,11 +901,12 @@ const _: azos_records::log::BypassFn = console_bypass_for_halt;
 
 /// `args` straight to the wire when the UART lock is free, otherwise nothing.
 /// An interrupt-context report (`azos_wcet`'s bound violation) must not spin
-/// on the lock.
+/// on the lock, and it never drains a residual.
 #[export_name = "azos_console_try_print"]
 pub fn try_print(args: fmt::Arguments<'_>) {
-    if let Some(_guard) = try_acquire() {
-        let _ = fmt::Write::write_fmt(&mut Uart, args);
+    if let Some(mut guard) = try_acquire() {
+        let held = guard.state();
+        let _ = fmt::Write::write_fmt(&mut Sink(&mut |b: &[u8]| kernel_write_locked(held, b)), args);
     }
 }
 
@@ -1139,10 +1092,8 @@ pub fn rx_available() -> usize {
     RX.len()
 }
 
-/// One byte from the RX ring, or `None` when it is empty.
+/// One byte from the RX ring, or `None` when it is empty or another reader
+/// is taking one.
 pub fn try_getc() -> Option<u8> {
-    // SAFETY: the one consumer context; see [`RxHandle`].
-    unsafe { &mut *RX_CONSUMER.0.get() }
-        .get_or_insert_with(|| RX.consumer().expect("UART RX: second consumer"))
-        .pop()
+    RX.pop()
 }

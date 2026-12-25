@@ -56,7 +56,7 @@ fn a_look_under_the_table_commits_nothing_and_the_settle_does() {
     assert!(!committed(pt, va as usize), "the look under the table committed the page");
     assert_eq!(azos_mm::shim_pages_in_use(), frames, "the look under the table allocated");
 
-    assert!(crate::vdso_notify::futex_settle(va), "with no lock held the page commits");
+    assert_eq!(crate::vdso_notify::futex_settle(va), Ok(()), "with no lock held the page commits");
     assert!(committed(pt, va as usize));
     let (key, v) = crate::vdso_notify::futex_look(va, false).expect("resident now");
     assert_eq!(v, 0);
@@ -64,7 +64,7 @@ fn a_look_under_the_table_commits_nothing_and_the_settle_does() {
 
     // A word that is mapped nowhere: unreadable for good, the settle says so.
     assert_eq!(crate::vdso_notify::futex_look(0x7000_0000, false), None);
-    assert!(!crate::vdso_notify::futex_settle(0x7000_0000));
+    assert_eq!(crate::vdso_notify::futex_settle(0x7000_0000), Err(azos_sched::UserError::Fault));
     azos_sched::set_current_user_pt(0);
     azos_sched::shim_forget_space(pt);
 }

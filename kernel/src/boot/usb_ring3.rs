@@ -3,13 +3,13 @@
 //! One region per placed USB class driver, created before any task is seeded and published for its row (`azos_usb::ring3`).
 //! Each slice of the window is pages one controller reaches, mapped once and for it alone, and never handed to ring 3 as an address. Nothing in the region is trusted: every check is `Bridge`'s.
 
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
 use azos_dma::{Direction, DmaDomain};
 use azos_ipc::kregion::{self, Region};
-use azos_ipc::memobj::{memobj_create_kernel, MemSpec, MemPerms};
-use azos_rings::region::atomic_at;
+use azos_ipc::memobj::{MemPerms, MemSpec};
 use azos_sched::futex::Key;
+use azos_sync::SpinLock;
 use azos_usb::ring3::{DoorSleep, Layout, View, Window};
 
 use azos_records::kwarn;
@@ -22,25 +22,24 @@ pub(crate) struct Placed {
 }
 
 pub(crate) fn create(which: Region, layout: Layout, what: &str) -> Option<Placed> {
-    let pages = layout.total.div_ceil(azos_arch::PAGE_SIZE);
-    let Some((obj, phys)) = memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadWrite, true)) else {
+    let Some(region) = kregion::create(layout.total, &MemSpec::contig(MemPerms::ReadWrite, true)) else {
         kwarn!("[USB] no memory for the {} driver's region: it is not served", what);
         return None;
     };
     azos_ipc::cap_seed::set_shm_inspect_minter(kregion::seed_mint_any);
-    let base = azos_mm::addr::phys_to_virt(phys) as usize;
-    // SAFETY: a new object the kernel alone references: zeroed, contiguous, and
-    // `layout.total` bytes long (`pages` rounds up).
-    let view = unsafe { View::create(base, layout) };
-    kregion::publish(which, obj);
-    Some(Placed { obj, view, phys: phys as u64 })
+    let Some(view) = View::create(region.map, layout) else {
+        kwarn!("[USB] the {} driver's region has no place for its rings: it is not served", what);
+        return None;
+    };
+    kregion::publish(which, region.obj);
+    Some(Placed { obj: region.obj, view, phys: region.phys as u64 })
 }
 
 impl Placed {
     /// The one mapping of the slice of controller `index`, in its own domain. `None` when the domain refuses or the controller cannot address it.
     pub(crate) fn window(&self, index: usize, domain: &dyn DmaDomain, mask: u64, what: &str) -> Option<Window> {
-        let (at, len) = (self.view.slice(index), self.view.layout.slice_len());
-        let pa = self.phys + (at - self.view.base) as u64;
+        let (at, len) = (self.view.slice(index), self.view.layout().slice_len());
+        let pa = self.phys + (at - self.view.base()) as u64;
         match domain.map(pa, len, Direction::Bidirectional) {
             Ok(bus) if bus.0.checked_add(len as u64 - 1).is_some_and(|end| end <= mask) => Some(Window {
                 cpu: at as *mut u8,
@@ -63,36 +62,31 @@ impl Placed {
     }
 }
 
-pub(crate) struct Door {
-    base: AtomicUsize,
-    obj: AtomicU32,
-}
+pub(crate) struct Door(SpinLock<Option<Placed>>);
 
 impl Door {
     pub(crate) const fn new() -> Door {
-        Door { base: AtomicUsize::new(0), obj: AtomicU32::new(0) }
+        Door(SpinLock::new(None))
     }
 
     pub(crate) fn arm(&self, p: &Placed) {
-        self.obj.store(p.obj, Ordering::Relaxed);
-        self.base.store(p.view.base, Ordering::Release);
+        *self.0.lock() = Some(*p);
     }
 
     /// Wake the `usb` task when the driver rings the kernel door. The wait is bounded, so a ring that raced the announcement costs one period and not a stall.
-    pub(crate) fn run(&self, layout: Layout, wake: fn()) -> ! {
-        let base = loop {
-            match self.base.load(Ordering::Acquire) {
-                0 => azos_syscall::sleep::sleep_ms(100),
-                b => break b,
+    pub(crate) fn run(&self, wake: fn()) -> ! {
+        let Placed { obj, view, .. } = loop {
+            let placed = *self.0.lock();
+            match placed {
+                Some(p) => break p,
+                None => azos_syscall::sleep::sleep_ms(100),
             }
         };
-        let obj = self.obj.load(Ordering::Relaxed);
-        let view = View { base, layout };
         loop {
             let seen = view.kernel_door();
             if let DoorSleep::Wait { addr, expected } = view.sleep_kernel(seen) {
-                let off = (addr - base) as u32;
-                let word = atomic_at::<AtomicU32>(addr, 0);
+                let off = (addr - view.base()) as u32;
+                let word = view.kernel_door_word();
                 let look = || Some((Key::Shared { obj, offset: off }, word.load(Ordering::Acquire)));
                 let deadline = azos_time::now().saturating_add(azos_syscall::sleep::ms_to_ticks(DOOR_PERIOD_MS));
                 let _ = azos_sched::futex::wait(&look, &|| true, expected, Some(deadline));

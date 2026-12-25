@@ -10,9 +10,10 @@ use azos_usb::dwc2::Dwc2;
 use azos_usb::hw::{Clock, DmaBuf, Memory};
 use azos_usb::listing::Lister;
 use azos_usb::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
-use azos_usb::usbcore::Usb;
-use azos_usb::xhci::{Error, Speed};
-use azos_usb::{Claim, EventKind, UsbEvent, EVENT_DEPTH, MAX_PIPES};
+use azos_usb::usbcore::{OpenError, Usb};
+use azos_usb::xhci::context::{SlotParams, EP_TYPE_BULK_IN};
+use azos_usb::xhci::{EpSpec, Error, Owner, Speed, TdKind, TdSpec};
+use azos_usb::{Claim, EventKind, UsbEvent, EVENT_DEPTH, MAX_DEVICES, MAX_PIPES};
 
 use crate::devices::*;
 use crate::dwc2_mock::{Clock2, Config2, Hw2, Mem2, Regs2};
@@ -430,7 +431,7 @@ fn a_channel_that_will_not_halt_kills_the_controller() {
     rig.service();
     assert_eq!(end.cq.pop(), None);
     rig.hw.stick_halts();
-    rig.usb.close_pipe(claim, id).unwrap();
+    assert_eq!(rig.usb.close_pipe(claim, id), Err(OpenError::NotStopped));
     assert!(rig.usb.controller().is_dead(), "a channel that never halted was taken for halted");
     assert_eq!(end.cq.pop(), None, "a transfer the channel still runs was reported over");
     drop(end);
@@ -439,3 +440,24 @@ fn a_channel_that_will_not_halt_kills_the_controller() {
     assert_eq!(rig.hw.leaked(), 1);
 }
 
+
+/// The driver itself, with no core above it: a drop that stopped nothing says so.
+#[test]
+fn running_channel_fails_the_drop() {
+    let hw = Hw2::new(Config2::default());
+    let mut d = Dwc2::new(hw.regs(), hw.mem(), hw.clock(), u64::MAX).expect("dwc2 start");
+    hw.attach_root(stick());
+    d.port_reset(1);
+    hw.clock().delay_us(100_000);
+    assert!(d.port_status(1).enabled());
+    let slot = d.enable_slot().unwrap();
+    d.address_device(slot, SlotParams { speed_psiv: Speed::High.psiv(), root_port: 1, ..SlotParams::default() }, 64).unwrap();
+    let ep = MAX_DEVICES as u16;
+    let bulk_in = EpSpec { dci: 3, ep_type: EP_TYPE_BULK_IN, mps: 512, burst: 0, mult: 0, interval: 0, max_esit: 0, ep, streams: 0 };
+    d.configure_endpoints(slot, &[bulk_in]).unwrap();
+    let buf = hw.mem().alloc_region(4096, 4096, u32::MAX as u64).unwrap();
+    d.queue_td(ep, TdSpec { owner: Owner::Pipe(0), tag: 1, kind: TdKind::Data { buf: buf.bus(), len: 512, dir_in: true } }).unwrap();
+    hw.stick_halts();
+    assert_eq!(d.drop_endpoints(slot, 1 << 3), Err(Error::Dead));
+    assert_eq!(d.disable_slot(slot), Err(Error::Dead));
+}

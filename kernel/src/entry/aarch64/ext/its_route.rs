@@ -115,8 +115,9 @@ impl ItsRoute {
 
     /// Give the vectors back: the device is unmapped, and the pool holds each LPI until it is not pending and no call of its handler is
     /// inside. A refusal keeps the block taken, so no other function is handed an LPI that may still be raised.
-    fn give_back(&mut self) {
+    fn give_back(&mut self, disarm: &dyn Fn(u32)) {
         let (Some(slot), Some((which, _))) = (self.slot.take(), self.dev) else { return };
+        (0..self.count).for_each(|i| disarm(self.first + i));
         (0..self.count).for_each(|i| line_handlers::unbind(line_handlers::vector_hwirq(self.first + i)));
         if let Some(Err(e)) = crate::boot_hooks::with_its(which, |its| its.unmap_device(slot)) {
             azos_records::kwarn!("[ITS] teardown refused: {:?}: its LPIs are kept", e);
@@ -172,8 +173,8 @@ impl azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute for ItsRoute {
             }
         }
     }
-    fn release_quiesced(&mut self) {
-        self.give_back();
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+        self.give_back(disarm);
     }
     fn target(&self, vec: u16) -> (u64, u32) {
         // A route exists only once its ITS is up, so there is a base.
@@ -263,7 +264,7 @@ pub(crate) fn probe_six(cfg: &mut impl azos_pci::ConfigSpace, funcs: &[Option<az
     }
     let mut unmapped = 0;
     for route in routes.iter_mut().flatten() {
-        route.release_quiesced();
+        route.release_quiesced(&|_| ());
         if !route.held {
             unmapped += 1;
         }
@@ -288,7 +289,7 @@ impl azos_drv_block::nvme::QueueRoute for ItsRoute {
     fn per_cpu(&self) -> bool {
         false
     }
-    fn release_quiesced(&mut self) {
-        azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute::release_quiesced(self)
+    fn release_quiesced(&mut self, disarm: &dyn Fn(u32)) {
+        azos_drv_virtio::virtio::pci::msix_selftest::MsiRoute::release_quiesced(self, disarm)
     }
 }

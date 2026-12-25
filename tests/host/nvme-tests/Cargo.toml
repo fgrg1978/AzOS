@@ -20,6 +20,7 @@ canary-free-before-rdy = ["azos_nvme/canary-free-before-rdy"]
 canary-copy-span = ["azos_nvme/canary-copy-span"]
 canary-ring-while-resetting = ["azos_nvme/canary-ring-while-resetting"]
 canary-dnr-ignored = ["azos_nvme/canary-dnr-ignored"]
+canary-regs-past-bar = ["azos_nvme/canary-regs-past-bar"]
 
 [profile.release]
 overflow-checks = true

@@ -126,6 +126,18 @@ pub(crate) fn publish_partitions() {
     }
 }
 
+/// The boot has no volume to replay the recorder from. `disk`: there is a disk and its volume did not mount, or the loader
+/// named its partition and no one disk could be told to hold it.
+pub(crate) fn start_without_recorder(disk: bool) {
+    #[cfg(feature = "tpm")]
+    let anchor = super::tpm::stop_anchor();
+    #[cfg(not(feature = "tpm"))]
+    let anchor = azos_actuation::logger::Anchor::None;
+    if let Some(replay) = azos_actuation::logger::replay_no_volume(disk, anchor) {
+        azos_actuation::boot_latch::apply(replay);
+    }
+}
+
 /// Call only after `fat32_mount()` or `vfs_mount(b"/fat", ...)` has succeeded. Neither mount happens here.
 /// Replay and re-record the latch before `robot_init()` and `install_board_hw()`, while no motor exists, so the next boot sees this verdict.
 pub(crate) fn install_flight_recorder() {
@@ -252,13 +264,32 @@ pub(crate) fn install_flight_recorder() {
             let _ = azos_fs::fat32_close(f);
             done.map_err(|_| E::Io)
         }
+
+        #[cfg(feature = "tpm")]
+        fn anchor(&self) -> azos_actuation::logger::Anchor {
+            super::tpm::stop_anchor()
+        }
+
+        #[cfg(feature = "tpm")]
+        fn extend_anchor(&self, data: &azos_actuation::logger::Digest) -> bool {
+            super::tpm::stop_anchor_extend(data)
+        }
+
+        #[cfg(feature = "tpm")]
+        fn renew_anchor(&self) -> Option<azos_actuation::logger::Digest> {
+            super::tpm::stop_anchor_renew()
+        }
     }
 
     static KERNEL_LOG_STORAGE: KernelLogStorage = KernelLogStorage;
     azos_actuation::logger::logger_set_storage(&KERNEL_LOG_STORAGE);
 
-    // The recorder's own files change only by its own rotation, which does not go through the file layer.
+    // The recorder's own files change only by its own rotation, which does not go through the file layer; the boot record only by the OTA code, which says so.
     fn recorder_names(path: &[u8], op: azos_fs::NameOp) -> bool {
+        #[cfg(feature = "boot-slots")]
+        if !azos_ota::boot_record_name_admitted(path) {
+            return false;
+        }
         azos_actuation::logger::recorder_name_admitted(path, op as u8)
     }
     azos_fs::set_name_gate(recorder_names);
@@ -319,6 +350,11 @@ pub(crate) fn install_flight_recorder() {
             done
         }
 
+        #[cfg(feature = "tpm")]
+        fn anchor(&mut self) -> azos_actuation::logger::Anchor {
+            super::tpm::stop_anchor()
+        }
+
         fn open(&mut self, serial: u32)
             -> Result<(), azos_actuation::logger::LogStorageError>
         {
@@ -345,12 +381,12 @@ pub(crate) fn install_flight_recorder() {
         }
     }
 
-    use azos_actuation::logger::{BootLatch, BootReplay};
+    use azos_actuation::logger::BootReplay;
     let boot_replay = match azos_fs::fat32_mount_volume() {
         Ok(vol) => azos_actuation::logger::replay_boot(
             &mut FatReplay { vol, file: None }),
         // Mounted a moment ago and no volume now: the medium is there and cannot be read, which fails safe.
-        Err(_) => BootReplay::blank(BootLatch::Unreadable),
+        Err(_) => BootReplay::UNREAD,
     };
     azos_actuation::boot_latch::apply(boot_replay);
 

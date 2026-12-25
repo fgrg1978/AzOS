@@ -49,7 +49,9 @@ first channel first; formats `S16`, `S24` (low bytes of a 32-bit word), `S32`,
   `DEV_AHEAD` periods ahead. At 48 kHz a device period is 21.3 ms.
 * The mixer thread asks for its own deadline reservation at start
   (`AUDIOD_PUMP_RUNTIME_US` every `AUDIOD_PUMP_PERIOD_US` at level
-  `AUDIOD_PUMP_LEVEL`). If admission refuses it, no playback stream is served:
+  `AUDIOD_PUMP_LEVEL`). `Busy` may only mean that a thread that ended still has
+  its share booked, so the mixer asks again until one second, the longest period of
+  the built-in rows, has passed. Until it is admitted no playback stream is served:
   the mixer never runs without a budget.
 * Identity is the badge of the capability a call arrived on. The holder picks
   it; a client that learns another's badge can stop that stream. The endpoint is

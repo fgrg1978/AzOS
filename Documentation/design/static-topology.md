@@ -249,7 +249,7 @@ Source: `crates/core/topology/src/parser.rs` (`parse_energy`),
 The lines before the first section are the top-level keys:
 
 ```toml
-format = "1.35"
+format = "1.37"
 dtb = image
 device = "00112233445566778899aabbccddeeff"
 counter = 3
@@ -281,7 +281,7 @@ before the `format` line except the binding keys, and any other top-level key
 is an unknown key.
 
 ```toml
-format = "1.35"
+format = "1.37"
 [task.CAM.ELF]
 opt_note = "front camera"   # a 1.2 reader skips it; an unmarked key would be refused
 caps = []
@@ -334,7 +334,6 @@ rows.
 | `place` | 6 | string | `kernel` or `ring3` (default): the host a driver starts in. |
 | `stateless` | 6 | boolean | The driver can be started on the other host with no state transfer. Default `false`. |
 | `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the turn budget of a passive server: what a call with a deadline is admitted against, and the most of the caller's reservation that call may then spend (Kconfig `IPC_CALL_BUDGET_ENFORCE`). 0 means none. |
-| `lx_class` | 6 | string | The row serves a Linux driver class; the kernel starts it only once a device of that class has been bound. Refused (`ForeignDriversOff`) in a build without `FOREIGN_DRIVERS_LX`. |
 | `shadow` | 7 | boolean | Observe-only admission: the task starts with weak (read-only) capabilities and each effect it asks for that a strong holder would have been refused is recorded instead of applied. |
 | `isolated` | 7 | boolean | The row owns one CPU of `[sched] isolcpus` by itself. |
 | `kmem_kib` | 7 | integer (`u32`) | Ceiling on the kernel memory charged to the row's domain. 0 means no ceiling of its own. |
@@ -591,7 +590,7 @@ compensate = "stop"
 | `driver` | 6 | Native driver to bind instead of the table's choice. Up to 32 bytes. |
 | `admit` | 6 | `false` refuses the device: it is detected and never bound. Default `true`. |
 | `irq.vectors` | 7 | How many MSI-X vectors, from the first of its table, the ring-3 driver of a PCI function may bind (`PORT_SRC_MSI`), 0 to 2048; format minor 17, `DEVICE_VECTORS_MINOR`. The lowest of the rows that match the function counts; 1 when none says. A bind past it is `Quota` and recorded (`msi-vector`, why 4). |
-| `safe_state` | 7 | Operation of the device's interface that drives it to a safe state. Read for the wheels (`motor.0`, `motor.1`): `coast` (the default), `stop` or `brake`. Any other name is said at boot, and the wheel's first missed deadline stops the machine ([effects](../effects.md#deadline-or-safe-state)). |
+| `safe_state` | 7 | Operation of the device's interface that drives it to a safe state. Read for the wheels (`motor.0`, `motor.1`): `coast` (the default), `stop` or `brake`. Any other name is said at boot, and the wheel's first missed deadline stops the machine ([effects](../effects.md#deadline-or-safe-state)). On `gpio.N` or `pwm.N` it marks the output as an actuator and says the level it rests at, `low` or `high` ([effects](../effects.md#effect-gate-and-actuation-authority)). |
 | `commit_ns` | 7 | Longest time from an accepted command to its effect being committed. |
 | `compensate` | 7 | Operation that undoes a reversible effect. |
 | `max_age_us` | 7 | Oldest a sample an effect on the device cites may be, in microseconds, `> 0`. Read only in a build with Kconfig `EFFECT_FRESHNESS`; otherwise the file is refused (unknown field). See [actuation-freshness.md](actuation-freshness.md). |
@@ -738,7 +737,7 @@ action = "drop"
 | `[degrade.NAME]` | `level` (`cautious`, `slow`, `contained`; required); `battery_pct` (1 to 100, required); `clear_pct` (`battery_pct` to 100; defaults to `battery_pct`). | At most three rows, one per level. A more restrictive level has a strictly lower threshold. |
 | `[clock]` | `ptp_domain` (0 to 127); `leaps` (string array of `"unix_seconds:tai_offset"`, oldest first); `masters` and `trusted` (string arrays of 16-hex-digit PTP `clockIdentity`, at most 8 each). | At most one `[clock]` section; it must declare something. Times strictly increase and the offset changes by exactly one second between entries; no offset of 0. `masters` and `trusted` need a `ptp_domain`; no identity is all-zero or listed twice; with `masters` declared, every `trusted` identity is in it. `masters` absent means any grandmaster may be followed; `trusted` ones step the clock without the budget an unauthenticated source gets. |
 | `[swap.NAME]` | Exactly one of `partition` (`"gpt:<GUID>"`, the partition with that GPT GUID, on whichever disk it is; a number names none) or `volume` (the name of a `[volume.NAME]` row). | A partition is used by no other swap or volume row. The named volume row may come before or after the swap row; its format must be `azvol`, and it must be read-write, not `aead` and without `verity_root`, since raw swap blocks carry no seal and no hash tree. A volume is named by one swap row at most, and the volume form claims no partition of its own. |
-| `[login.NAME]` | `id` (required, 1 to 2147483647: the account); `ssh_key` (array of 64-hex-digit ssh-ed25519 public keys, at most `TOPOLOGY_LOGIN_KEYS`) or `erased = true`, exactly one of the two. | NAME is the user name `ssh` is given and the name typed at the console login (at most 16 bytes there). No key all-zero, none listed twice in the topology (a key two accounts share would log in as either). No id and no name twice. An erased row is no login and does not count as one. At most `TOPOLOGY_MAX_LOGINS` rows of each kind. What the device adds to this is in [security.md](../security.md), "Accounts". |
+| `[login.NAME]` | `id` (required, 1 to 2147483647: the account); `ssh_key` (array of 64-hex-digit ssh-ed25519 public keys, at most `TOPOLOGY_LOGIN_KEYS`) or `erased = true`, exactly one of the two; `admin = true` (format minor 37, `LOGIN_ADMIN_MINOR`), an administrator, who answers for a USB device no `[usb.NAME]` row names. | NAME is the user name `ssh` is given and the name typed at the console login (at most 16 bytes there). No key all-zero, none listed twice in the topology (a key two accounts share would log in as either). No id and no name twice. An erased row is no login, does not count as one and takes no `admin`. At most `TOPOLOGY_MAX_LOGINS` rows of each kind. What the device adds to this is in [security.md](../security.md), "Accounts". |
 | `[volume.NAME]` | `partition` and `mount` (required); `read_only`, `aead` (booleans, default `false`); `verity_root` (64 hex digits). | Partition as for swap. `mount` is absolute, has no trailing slash and no empty, `.` or `..` component, is not `/`, `/fat` or beneath `/fat`, and is unique. `verity_root` only on a read-only volume and never all-zero. |
 | `[guest.NAME]` | `cpus` (1 to 255), `mem_mib` (at least 1) and `envelope` (all required: there is no default for a guest); `devices` (string array of backend names, default none). | Backend names in the endpoint alphabet, none twice. |
 | `[route.NAME]` | `dest` (required, `addr/len`, IPv4 or IPv6) and `dev` (required, an interface name of 1 to 15 bytes of `[A-Za-z0-9_.-]`); `via` (gateway address); `metric` (default 0). | The gateway is of the destination's family and not the unspecified address. No two rows share a destination and metric. A prefix with host bits set is refused. |
@@ -1014,7 +1013,6 @@ topology get them from the same `push_*` and `set_last_task_*` methods):
 | The built-in topology's component manager row (`builder::manager_caps`) starts no more rows than its table holds (`builder::MANAGER_CAPS_MAX`). | `TooManyComponents` |
 | A class's `priority_range` is not inverted. | `InvalidPriorityRange` |
 | A row of a non-native personality holds only `node` grants (`Topology::set_last_task_abi`). | `ForeignRowHoldsHardware` |
-| A row with `lx_class` holds only directory trees and read-only entropy, sensor, clock and time endpoints (`Topology::set_last_task_lx_class`). | `LinuxServerRowHoldsEffect` |
 | Pool sizes, name alphabets, repeated names and the per-row rules listed in the sections above. | `BadRow`, `DuplicateRow`, `BadDevice`, `BadSigner`, `BadPeer`, `BadImport`, ... |
 
 ### Real-time feasibility
@@ -1076,12 +1074,12 @@ cannot excuse itself.
 | `msi-slot-one-device` | yes | Two rows holding one `msi.<k>` slot while driving different devices (`mmio.<selector>` and `ioport.*` grants): a vector a holder gave back is kept for its slot, so the slot's holders must share a device. Admission already refuses every `msi.<k>` grant (`TooManyMsiSlots`), so no admitted row reaches this rule. |
 | `msi-grant-not-transferable` | yes | An `msi.<k>` grant carrying TRANSFER or DUP, or any `mmio.*`/`ioport.*` grant doing so while a row holds an `msi.<k>`: the slot's kept vector would reach a holder of another device. As above, no admitted row holds an `msi.<k>`. The kernel refuses the arrival of such a capability in a task that holds a slot as well (`cap_store`, recorded as `msi-vector` why 3). |
 | `endpoint-grant-transfer-server-only` | | A ring-3 row holding `DUP` or `TRANSFER` (`transfer = true`, or perm `"d"` or `"t"`) on a task-hosted endpoint it does not serve. The table excuses the rows that derive badged or attenuated copies: `NAMESD.ELF` (`endpoint.term`, `endpoint.vmctl`), `RPCSRV.ELF`, `ZENOHD.ELF` and `MCPD.ELF` (`endpoint.decisions`), `TOOLBOX.ELF` (`endpoint.audio`). |
-| `keys-grant-masked` | | A `keys` grant with every op (no ops mask); one with `login_report` or `login_grant` (which start a session as any listed user) on any row but the SSH server's; one with `login_drop` on any row but the SSH server's and the login service's; one with `first_user` on any row but the login service's. |
+| `keys-grant-masked` | | A `keys` grant with every op (no ops mask); one with `login_report` or `login_grant` (which start a session as any listed user) on any row but the SSH server's; one with `login_drop` on any row but the SSH server's and the login service's; one with `first_user`, `ssh_key` or `device_answer` on any row but the login service's. |
 | `safety-read-device-not-ring3` | yes | A ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`, `irqs.<selector>`) of a device whose driver a safety decision reads (`# safety-read:` in `config/subsys/Kconfig.drivers`). |
 | `record-objects-designated-rows` | yes | A grant on `klog.ring`, `klog.ack` or `klog.sec` held by any row but the one designated for it: `LOGD.ELF` (`klog.ring`, `klog.ack`), `DECISD.ELF` and the rows of the auditor role (`klog.sec`). |
 | `decision-records-readers` | yes | A grant on `endpoint.decisions` or `endpoint.rpc-decisions` held by any row but the decision server, the record readers the table names (`WHY.ELF`, `COMPSRV.ELF`, `RPCSRV.ELF`, `ZENOHD.ELF`, `MCPD.ELF`) and the rows of the auditor role. |
-| `ssh-row-needs-login` | yes | A signed topology that starts the row of `SSHD.ELF` with no `[login.NAME]` row. |
-| `linux-row-native-only` | yes | A row of a non-native class (a personality process, a foreign driver server) acting as an agent or holding a mobility, replay or label attribute (the parser reserves their keys). |
+| `ssh-row-needs-login` | yes | A signed topology that starts the row of `SSHD.ELF` with no `[login.NAME]` row, in a build without `CONSOLE_FIRST_USER`. |
+| `linux-row-native-only` | yes | A row of a non-native class (a personality process) acting as an agent or holding a mobility, replay or label attribute (the parser reserves their keys). |
 | `projection-endpoint-reserved` | yes | Any grant on a projection endpoint (`endpoint.proj-*`): the name is reserved. |
 | `input-regions-designated-rows` | yes | A grant on `MemObj input.events` by any row but `TERMD.ELF`, or on `MemObj input.focus` by any row but `INPUTD.ELF`. The focus page holds the focus word and the stream the drivers write; the input server takes the stream as the drivers' own, so a row that maps the page could forge any key and the Secure Attention chord. |
 | `install-target-installer-only` | yes | A grant on `block.install_target` by any row but `INSTALL.ELF`: its holder may have the kernel ask the person at the machine for a whole disk. |
@@ -1089,10 +1087,11 @@ cannot excuse itself.
 | `pressure-service-holds-only-its-list` | | A grant of a row's Domain (`kind = "domain"`, target `victim.<ROW>`) held by a row other than the `[pressure_service]` task, by it for a row off its `terminates` list, or with rights other than `READ` and `WRITE` or `transfer`; and any other Domain grant of that task. |
 | `pressure-service-needs-reserve` | | The task a `[pressure_service]` row names, when its own row does not hold locked frames (`mem = "locked"` with `mem_pages`) and a declared CPU profile. |
 | `safe-row-minimal-authority` | yes | A `safe = true` row that is not `NAMESD.ELF` or `LOGD.ELF`, or that holds a grant its own image does not need: the name server holds `endpoint.names`, `endpoint.term`, `endpoint.vmctl`, `inspect.names`; the log sink `klog.ring`, `klog.ack` and the `/fat/LOG` tree (never the `/fat` root, where the configuration is). Nothing that actuates, releases the e-stop, changes power, or writes the configuration or an image. |
-| `required-row-system` | yes | A `required = true` row that is not started at boot by the component manager (not started, lazy, placed in the kernel), is of a foreign class (`abi` other than native, `lx_class`), acts as another principal than `system`, or is `install = "deferred"`. |
+| `required-row-system` | yes | A `required = true` row that is not started at boot by the component manager (not started, lazy, placed in the kernel), is of a foreign personality (`abi` other than native), acts as another principal than `system`, or is `install = "deferred"`. |
 | `bus-actuator-outside-actuation-row` | yes | A ring-3 row that is not an actuation row (`autorun`, `FLIGHT.ELF`, `BUZZDRV.ELF`) holding `WRITE` on an I2C or SPI device that any grant marks `class = "actuator"`. The mark is the device's. `actuation-grant-not-transferable` also refuses `transfer` on such a grant. |
 | `device-allow-not-on-certifiable` | yes | A `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (off in the separation-static and confidential postures and in a certifiable build). The rule reads the table, not a grant; the refusal names row 0. |
 | `net-grant-stays` | yes | A network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`. |
+| `trace-readers` | yes | A trace grant (`kind = "log"`) that reads past the holder's own Domain, `trace` (the whole machine's) above all, held by any row but the tracing tool (`TRACECTL.ELF`). |
 
 In the rows of the AI profile the applications and the agent Domains hold neither
 `endpoint.compositor` nor `display.0`: the renderer and the trusted compositor are

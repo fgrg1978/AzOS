@@ -91,6 +91,18 @@ if lint "unsafe rule"; then
         printf '%s\n' "$out" | red_head
     fi
 fi
+# gate-slot: unsafe_budget 35
+# The unsafe address lint (tools/lint/unsafe_address.py): no new safe function that follows an address it is given.
+if lint "unsafe address"; then
+    printf "  %-26s" "unsafe address..."
+    if out="$(python3 tools/lint/unsafe_address.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/unsafe_address.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
 
 
 # gate-slot: api_surface_lint 150

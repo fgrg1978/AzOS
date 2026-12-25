@@ -14,8 +14,8 @@ config GPIO_CONTROLLERS
       the boot. A topology names a pin `gpio.<controller>.<pin>`, or
       `gpio.<pin>` on controller 0; a capability on a controller past this
       limit, or one not bound, answers NO_RESOURCE. A driver that binds
-      when every number is taken is refused. Cost: three words per
-      controller.
+      when every number is taken is refused. Cost: three words and
+      64 bytes per controller.
 
 config INSTANCE_UNBIND_WAIT_US
     int "Controllers: how long an unbind waits for the ops inside one (us)"

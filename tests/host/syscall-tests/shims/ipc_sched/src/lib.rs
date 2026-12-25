@@ -160,7 +160,7 @@ static PORT_TIMED_WAKES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec:
 
 /// No thread groups unless a test calls `shim_set_member`. That thread then shares the leader's table.
 pub mod group {
-    pub fn lead_of_idx(_idx: usize) -> u32 { 0 }
+    pub fn lead_of_idx(idx: usize) -> u32 { syscall_test_sched::group::shim_leader_of(cap_test_sched::tid_at_slot(idx)).unwrap_or(0) }
     pub fn any_groups() -> bool { syscall_test_sched::group::any_groups() }
     pub fn proc_of(_idx: usize, tid: u32) -> u32 { tid }
     pub fn proc_tid(tid: u32) -> u32 { syscall_test_sched::group::proc_tid(tid) }

@@ -231,7 +231,15 @@ pub fn pass(
         return None;
     }
     let sink = SINK.get();
+    let mac = ip::iface_get(ifindex).map(|i| i.mac);
     let mut deliver = |frame: &[u8]| {
+        // Another host's frame, from a NIC that does not filter: seeing it takes the `PROMISC` class, which no grant gives.
+        if let (Some(mac), Some(dst)) = (&mac, frame.first_chunk()) {
+            if !super::ethernet::for_host(dst, mac) {
+                ip::note_foreign_l2_drop();
+                return;
+            }
+        }
         let stamp = Stamp::of(came());
         if let Some(f) = sink {
             f(ifindex, frame, stamp);

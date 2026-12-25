@@ -21,7 +21,7 @@ use crate::alloc;
 use crate::fspure::{normalize, PathError, Stat, PATH_MAX};
 use crate::native::caps;
 use crate::start::{cap, role, Role};
-use crate::sys::{answer, invoke};
+use crate::sys::{answer, invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 use azos_abi::call_error::TableError;
 use azos_abi::cap::{targets::Dir, ty};
 use azos_abi::invoke as inv;
@@ -108,7 +108,8 @@ fn with_bytes<T>(len: usize, f: impl FnOnce(&mut [u8]) -> Result<T, Status>) -> 
         p.write_bytes(0, len);
         core::slice::from_raw_parts_mut(p, len)
     });
-    alloc::free(p, len);
+    // SAFETY: the block made above with this size; `f` has given its borrow back.
+    unsafe { alloc::free(p, len) };
     r
 }
 
@@ -175,6 +176,11 @@ pub(crate) fn beneath(abs: &[u8]) -> Result<(azos_abi::cap::HandleWord, &[u8]), 
     Ok((root()?, if name.first() == Some(&0) { b".\0" } else { name }))
 }
 
+/// `name` for the call. [`with_abs`] ends every one with its NUL.
+fn ended(name: &[u8]) -> Result<Name<'_>, Status> {
+    Name::new(name).ok_or(Status::Invalid)
+}
+
 fn done(rc: isize) -> Result<(), Status> {
     answer(rc).map(|_| ())
 }
@@ -182,7 +188,7 @@ fn done(rc: isize) -> Result<(), Status> {
 fn stat_abs(abs: &[u8]) -> Result<Stat, Status> {
     let (dir, name) = beneath(abs)?;
     let mut b = [0u8; STAT_BYTES];
-    done(invoke(dir, inv::NODE_STATAT, [name.as_ptr() as u64, b.as_mut_ptr() as u64, 0, 0]).0)?;
+    done(invoke_args::<{ inv::NODE_STATAT }, _>(dir, (ended(name)?, &mut b)).0)?;
     Ok(Stat::from_bytes(&b))
 }
 
@@ -195,7 +201,7 @@ pub fn stat(path: &[u8]) -> Result<Stat, Status> {
 pub fn open(path: &[u8], flags: crate::fspure::OpenFlags) -> Result<azos_abi::cap::HandleWord, Status> {
     with_abs(path, |abs| {
         let (dir, name) = beneath(abs)?;
-        answer(invoke(dir, inv::NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0)
+        answer(invoke_name::<{ inv::NODE_OPENAT }>(dir, name, flags.bits(), 0).0)
     })
 }
 
@@ -203,7 +209,7 @@ pub fn open(path: &[u8], flags: crate::fspure::OpenFlags) -> Result<azos_abi::ca
 pub fn read_dir(path: &[u8], cookie: u64, buf: &mut [u8]) -> Result<(usize, bool), Status> {
     with_abs(path, |abs| {
         let (dir, rel) = beneath(abs)?;
-        let (rc, rep) = invoke(dir, inv::NODE_READDIR, [rel.as_ptr() as u64, cookie, buf.as_mut_ptr() as u64, buf.len() as u64]);
+        let (rc, rep) = invoke_args::<{ inv::NODE_READDIR }, _>(dir, (ended(rel)?, cookie, &mut *buf));
         done(rc)?;
         Ok(((rep[0] as usize).min(buf.len()), rep[1] != 0))
     })
@@ -212,7 +218,7 @@ pub fn read_dir(path: &[u8], cookie: u64, buf: &mut [u8]) -> Result<(usize, bool
 pub fn mkdir(path: &[u8]) -> Result<(), Status> {
     with_abs(path, |abs| {
         let (dir, name) = beneath(abs)?;
-        done(invoke(dir, inv::NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+        done(invoke_name::<{ inv::NODE_MKDIRAT }>(dir, name, 0, 0).0)
     })
 }
 
@@ -223,7 +229,7 @@ pub fn unlink(path: &[u8]) -> Result<(), Status> {
             return Err(Status::IsDir);
         }
         let (dir, name) = beneath(abs)?;
-        done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+        done(invoke_name::<{ inv::NODE_UNLINKAT }>(dir, name, 0, 0).0)
     })
 }
 
@@ -233,7 +239,7 @@ pub fn rmdir(path: &[u8]) -> Result<(), Status> {
             return Err(Status::NotDir);
         }
         let (dir, name) = beneath(abs)?;
-        done(invoke(dir, inv::NODE_UNLINKAT, [name.as_ptr() as u64, inv::UNLINK_DIR, 0, 0]).0)
+        done(invoke_name::<{ inv::NODE_UNLINKAT }>(dir, name, inv::UNLINK_DIR, 0).0)
     })
 }
 
@@ -242,36 +248,35 @@ pub fn rename(from: &[u8], to: &[u8]) -> Result<(), Status> {
         with_abs(to, |to| {
             let (dir, from) = beneath(from)?;
             let (_, to) = beneath(to)?;
-            done(invoke(dir, inv::NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, 0, 0]).0)
+            done(invoke_args::<{ inv::NODE_RENAMEAT }, _>(dir, (ended(from)?, ended(to)?)).0)
         })
     })
 }
 
 /// Read from byte `at`.
 pub fn read_at(h: azos_abi::cap::HandleWord, at: u64, buf: &mut [u8]) -> Result<usize, Status> {
-    let len = buf.len().min(IO_MAX) as u64;
-    answer(invoke(h, inv::NODE_READ, [buf.as_mut_ptr() as u64, len, Place::At(at).word(), 0]).0)
+    let len = buf.len().min(IO_MAX);
+    answer(invoke_writes::<{ inv::NODE_READ }>(h, &mut buf[..len], Place::At(at).word(), 0).0)
 }
 
 /// Write at `place`: an offset, or the end.
 pub fn write_to(h: azos_abi::cap::HandleWord, place: Place, buf: &[u8]) -> Result<usize, Status> {
-    let len = buf.len().min(IO_MAX) as u64;
-    answer(invoke(h, inv::NODE_WRITE, [buf.as_ptr() as u64, len, place.word(), 0]).0)
+    answer(invoke_reads::<{ inv::NODE_WRITE }>(h, &buf[..buf.len().min(IO_MAX)], place.word(), 0).0)
 }
 
 /// Stat record of the open file, whatever name it has now.
 pub fn stat_file(h: azos_abi::cap::HandleWord) -> Result<Stat, Status> {
     let mut b = [0u8; STAT_BYTES];
-    done(invoke(h, inv::NODE_STAT, [b.as_mut_ptr() as u64, 0, 0, 0]).0)?;
+    done(invoke_args::<{ inv::NODE_STAT }, _>(h, (&mut b,)).0)?;
     Ok(Stat::from_bytes(&b))
 }
 
 pub fn set_size(h: azos_abi::cap::HandleWord, len: u64) -> Result<(), Status> {
-    done(invoke(h, inv::NODE_TRUNCATE, [len, 0, 0, 0]).0)
+    done(invoke_values::<{ inv::NODE_TRUNCATE }>(h, [len, 0, 0, 0]).0)
 }
 
 pub fn fsync(h: azos_abi::cap::HandleWord) -> Result<(), Status> {
-    done(invoke(h, inv::NODE_FSYNC, [0; 4]).0)
+    done(invoke_values::<{ inv::NODE_FSYNC }>(h, [0; 4]).0)
 }
 
 /// Longest path a call takes or answers, NUL included.

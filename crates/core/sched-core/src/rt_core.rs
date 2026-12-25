@@ -69,6 +69,19 @@ pub fn rta_ok(fp: &[FpDecl], dl: &[Interf], blocking: u64) -> bool {
     cfg!(feature = "rt-fp-admit-canary") || (0..fp.len()).all(|i| rta_response(fp, i, dl, blocking).is_some())
 }
 
+/// How far a budget is ahead of its rate as its task leaves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lead {
+    /// When its rate has caught up with what the task ran: the zero-lag time.
+    pub until: u64,
+    /// What the task ran in the period in progress, in ticks.
+    pub ran: u64,
+}
+
+impl Lead {
+    pub const NONE: Self = Self { until: 0, ran: 0 };
+}
+
 /// The enforced budget of one declared task: `c` ticks of run time in each period of `t` ticks, the periods tiling time from the
 /// declaration. The budget is whole again at every period boundary; a task that runs more than `c` inside one period has
 /// overrun. A task within it demands at most `c * ceil(L / t)` in `L` ticks, the staircase [`rta_response`] assumes.
@@ -141,6 +154,15 @@ impl Budget {
         let over = self.charge(now);
         self.since = u64::MAX;
         over
+    }
+
+    /// What the task leaves at `now`, its run booked up to `now`. An overrun does not reach into the next period: [`latch_until`] answers it.
+    pub fn lead(&self, now: u64) -> Lead {
+        if now >= self.next {
+            return Lead::NONE;
+        }
+        let ahead = (self.used as u128 * self.t as u128).div_ceil(self.c.max(1) as u128).min(self.t as u128) as u64;
+        Lead { until: self.next.saturating_sub(self.t).saturating_add(ahead), ran: self.used }
     }
 
     /// Ticks the task may run on from `now`, the run booked up to `now`, before the period holds more than `c`: at least 1. Past
@@ -364,6 +386,13 @@ impl Cbs {
         true
     }
 
+    /// What its task leaves, charged up to now: the deadline less the time the budget left is worth at rate `q / d` (Linux
+    /// `task_non_contending`).
+    pub fn lead(&self) -> Lead {
+        let unused = (self.budget as u128 * self.d as u128 / self.q.max(1) as u128).min(u64::MAX as u128) as u64;
+        Lead { until: self.deadline.saturating_sub(unused), ran: self.q.saturating_sub(self.budget) }
+    }
+
     #[inline]
     pub const fn eligible(&self) -> bool {
         !self.throttled
@@ -438,6 +467,8 @@ pub enum Refusal {
     CoreClass,
     /// The hart has room by density, but the response-time analysis ([`rta_ok`]) says a declared task or a reservation could miss its period.
     Unschedulable,
+    /// It fits, but for the time threads that are gone ran ahead of their rate. Asked again within their period, it is admitted.
+    RunAhead,
 }
 
 impl Refusal {
@@ -446,7 +477,8 @@ impl Refusal {
         use azos_abi::error::Status;
         match self {
             Refusal::Malformed => Status::Invalid,
-            Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::CoreClass | Refusal::Unschedulable => {
+            Refusal::NoRoom | Refusal::BandCap | Refusal::Busy | Refusal::Levels | Refusal::CoreClass | Refusal::Unschedulable
+            | Refusal::RunAhead => {
                 Status::Busy
             }
             // Policy answer from the domain row. The hart may still have room.
@@ -467,6 +499,7 @@ impl Refusal {
             Refusal::Envelope => 7,
             Refusal::CoreClass => 8,
             Refusal::Unschedulable => 9,
+            Refusal::RunAhead => 10,
         }
     }
     pub const fn name(self) -> &'static str {
@@ -480,6 +513,7 @@ impl Refusal {
             Refusal::Envelope => "envelope",
             Refusal::CoreClass => "core-class",
             Refusal::Unschedulable => "unschedulable",
+            Refusal::RunAhead => "run-ahead",
         }
     }
 }

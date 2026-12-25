@@ -26,7 +26,7 @@ asks for `--update`.
          `Result<_, isize>`) in libsys, stdrt and rt-core, one count each: the
          errno-as-return-value shape.
   native lines of the native crates, services, tests and kernel (comments
-         stripped; paths that name linux, lxrt, lx-sys, posix-compat, relibc or lx/emul exempt) that
+         stripped; paths that name linux, lxrt, lx-sys, posix-compat or lx/emul exempt) that
          spell an errno (`errno` rule: the `Errno` type or an `E*` errno name),
          a Unix verb (`unix_verb`: mmap, munmap, waitpid, getpid, dup, fork,
          kill, ioctl, fcntl called or defined, `MAP_ANON_FD`), a status by
@@ -41,12 +41,12 @@ asks for `--update`.
          field that spells a Unix concept (`abi_unix_field`: `pub uid|gid|mode|umask: ..` in
          crates/core/abi), the POSIX compatibility crate (`posix_import`: any mention of
          `azos_posix_compat`, whatever it is renamed to by `use .. as`). Only the
-         exempt compatibility crates (relibc, lxrt, linux_rt) may name it; any native program that does, the conformance and benchmark
+         exempt compatibility crates (lxrt, linux_rt) may name it; any native program that does, the conformance and benchmark
          images included, is a rise. `posix_control` fails when the
          compatibility crates themselves show no such import, so a pattern
          that matches nothing cannot read as a clean tree.
-  posix  lines of the POSIX side that read a native word (relibc's azos
-         platform, the ring-3 Linux runtime) which turn it into an errno by
+  posix  lines of the POSIX side that read a native word (the
+         ring-3 Linux runtime) which turn it into an errno by
          negating it instead of through the status table (`raw_native`:
          `Errno((-e) as c_int)`, `Errno(e as c_int)`, `neg(-r)`, `-e.code()`).
          Held at 0.
@@ -98,7 +98,7 @@ SRC_RULES = {
 SRC_RE = {k: re.compile(v) for k, v in SRC_RULES.items()}
 NATIVE_ROOTS = ["crates/core", "kernel/src", "micro/src", "userspace/services", "userspace/tests",
                 "userspace/lib", "userspace/bench", "userspace/drivers"]
-NATIVE_EXEMPT = re.compile(r"linux|lxrt|lx-sys|posix-compat|relibc|lx/emul|/vendor/|(?<!/userspace)/tests/|/benches/")
+NATIVE_EXEMPT = re.compile(r"linux|lxrt|lx-sys|posix-compat|lx/emul|/vendor/|(?<!/userspace)/tests/|/benches/")
 ERRNO_NAMES = ("PERM|NOENT|SRCH|INTR|IO|BADF|CHILD|AGAIN|NOMEM|ACCES|FAULT|BUSY|EXIST|NODEV|NOTDIR|ISDIR|"
                "INVAL|MFILE|NOSPC|ROFS|PIPE|NOSYS|NAMETOOLONG|NOTEMPTY|TIMEDOUT|CANCELED|NOTOWNER|CAPKIND|"
                "CAPPERMS|CAPSTALE|TOPOLOGY|SAFETY|AUTH|REPLAY|OTASIG|ROLLBACK|QUOTA|ABIVERSION|PEERDIED|"
@@ -119,7 +119,7 @@ NEG1_SCOPE = re.compile(r"\btrait\s+FileOps\b|\bimpl\b[^{;]*\bFileOps\s+for\b|\b
 POSIX_IMPORT = re.compile(r"\bazos_posix_compat\b")
 CANARY_LINE = re.compile(r'feature\s*=\s*"[\w-]+-canary"')
 NATIVE_RE = {k: re.compile(*v) if isinstance(v, tuple) else re.compile(v) for k, v in NATIVE_RULES.items()}
-POSIX_ROOTS = ["userspace/lib/relibc-azos/overlay", "userspace/lib/linux_rt/src"]
+POSIX_ROOTS = ["userspace/lib/linux_rt/src"]
 POSIX_RULES = {
     "raw_native": r"\bErrno\(\s*\(?\s*-|\bErrno\(\s*[a-z_]\w*\s+as\s+c_int\s*\)|\bneg\(\s*-|(?<!errno_of\()(?<!errno_from_native\()-\(?\s*[a-z_]\w*\.code\(\)",
 }
@@ -493,7 +493,7 @@ def self_test():
                 "let q = posix::file_read_typed(h, b);\nuse azos_posix_compat::{self, file_read_typed};\n"
                 "// azos_posix_compat::file_read_typed\nlet fine = sys::fs::stat_at(d, n);\n",
             "userspace/services/lxrt/src/posix.rs": "azos_posix_compat::file_read_typed(h, b);\n",
-            "userspace/lib/relibc-azos/overlay/src/a.rs": "azos_posix_compat::mkdir_at(d, n);\n",
+            "userspace/lib/linux_rt/src/a.rs": "azos_posix_compat::mkdir_at(d, n);\n",
             "userspace/tests/captest/src/main.rs": "azos_posix_compat::mkdir_at(root, n);\n",
         }.items():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
@@ -509,7 +509,7 @@ def self_test():
         if not compare(n, {k: v for k, v in n.items() if k[1] != "posix_import"}, "src")[0]:
             bad.append("posix import: a native program naming azos_posix_compat did not rise")
         if posix_control(t) != 2:
-            bad.append(f"posix control: {posix_control(t)} != 2 (lxrt and relibc imports)")
+            bad.append(f"posix control: {posix_control(t)} != 2 (lxrt and linux_rt imports)")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
             "crates/core/syscall/src/p.rs": "fn foreign_fork() {}\nlet a = AT_AUXV_X; let b = set_clear_tid(0);\nlet c = SYS_GETPID; fork();\nlet fine = forked + prefork;\n// subreaper\n",
@@ -532,13 +532,13 @@ def self_test():
         if not compare(n, {}, "src")[0]:
             bad.append("essence lint: a planted violation did not rise")
     with tempfile.TemporaryDirectory() as t:
-        os.makedirs(os.path.join(t, "userspace/lib/relibc-azos/overlay/src"))
-        open(os.path.join(t, "userspace/lib/relibc-azos/overlay/src/a.rs"), "w").write("let r = azos_libsys::stat_at(d, n);\n")
+        os.makedirs(os.path.join(t, "userspace/lib/linux_rt/src"))
+        open(os.path.join(t, "userspace/lib/linux_rt/src/a.rs"), "w").write("let r = azos_libsys::stat_at(d, n);\n")
         if posix_control(t) != 0:
             bad.append("posix control: a compatibility crate with no posix import counted one")
     with tempfile.TemporaryDirectory() as t:
         for rel, text in {
-            "userspace/lib/relibc-azos/overlay/src/platform/azos/a.rs":
+            "userspace/lib/linux_rt/src/a.rs":
                 "let e = f().map_err(|e| Errno((-e) as c_int))?;\nErr(e) => Err(Errno(e as c_int)),\n"
                 "Errno(pure::errno_of_native(ret) as c_int)\nlet x = f().map_err(errno_of)?;\n// Errno((-e) as c_int)\n",
             "userspace/lib/linux_rt/src/lib.rs":
@@ -548,7 +548,7 @@ def self_test():
             os.makedirs(os.path.dirname(os.path.join(t, rel)), exist_ok=True)
             open(os.path.join(t, rel), "w").write(text)
         n = posix_counts(t)
-        want = {("userspace/lib/relibc-azos/overlay/src/platform/azos/a.rs", "raw_native"): 2,
+        want = {("userspace/lib/linux_rt/src/a.rs", "raw_native"): 2,
                 ("userspace/lib/linux_rt/src/lib.rs", "raw_native"): 2}
         if n != want:
             bad.append(f"posix lint: {n} != {want}")

@@ -132,6 +132,32 @@ pub(crate) fn ioring_lanes(abi: &impl Abi, floor_ns: u64) {
     abi.write(b"\n");
 }
 
+/// `ring-setup xN`: a ring of N entries made, mapped and given back. Shared with the Linux twin.
+pub(crate) const N_RING_SETUPS: u64 = 256;
+pub(crate) const RING_SETUP_SIZES: [u32; 2] = [32, 1024];
+
+/// What the pages of a ring cost to take and give back: one page, and a contiguous run. With Kconfig `PMM_TYPE_ZONES` they come from a list of the rings' own.
+#[cfg(feature = "azos")]
+pub(crate) fn ring_setup_lanes(abi: &impl Abi, floor_ns: u64) {
+    use azos_libsys as sys;
+
+    for &n in RING_SETUP_SIZES.iter() {
+        let mut bad = 0i64;
+        let t = batch(N_RING_SETUPS, || match sys::ring::setup_sized(n) {
+            Ok(ring) => drop(ring),
+            Err(e) => bad = ring_err_word(e),
+        });
+        if bad != 0 {
+            abi.write(b"[VSBENCH] ring-setup: FAIL rc=");
+            put_i(abi, bad);
+            abi.write(b" (create)\n");
+            continue;
+        }
+        let (label, len) = label_n(b"ring-setup x", n);
+        report(abi, &label[..len], t, N_RING_SETUPS, floor_ns);
+    }
+}
+
 /// Ops per `ioring-deep` point and its batches, shared with the Linux twin: each batch divides the count.
 pub(crate) const N_DEEP_OPS: u64 = 8192;
 pub(crate) const DEEP_BATCHES: [u32; 6] = [32, 64, 128, 256, 512, 1024];
@@ -302,7 +328,7 @@ pub(crate) fn ioring_recv_lanes(abi: &(impl Abi + Net), floor_ns: u64) {
     let cleanup = |ring: sys::ring::Ring| {
         drop(ring);
         let _ = sys::caps::close(sock);
-        if shm > 0 { let _ = sys::mem::release(shm as azos_libsys::HandleWord); }
+        if let Some(shm) = sys::Cap::from_raw(shm.max(0) as azos_libsys::HandleWord) { let _ = sys::mem::release(shm); }
     };
     if va <= 0 {
         cleanup(ring);
@@ -428,7 +454,7 @@ pub(crate) fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     let _ = ring.push_raw(sys::ring::OP_FILE_READ, 0, [0, 0, 16], 0, 0x0F);
     if kick() { syscalls += 1; }
     let mut sink = [0u8; 16];
-    let direct = sys::invoke(0, sys::invoke_abi::NODE_READ, [sink.as_mut_ptr() as u64, 16, 0, 0]).0;
+    let direct = sys::invoke_writes::<{ sys::invoke_abi::NODE_READ }>(0, &mut sink, 0, 0).0;
     match wait_one(&mut syscalls) {
         Some(c) if c.tag() == 0x0F && c.refused() && cqe_word(&c) as isize == direct => {
             abi.write(b"[VSBENCH] sqpoll: forged Cap<File> read refused by the poller, rc=");

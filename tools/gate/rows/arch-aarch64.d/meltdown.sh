@@ -21,7 +21,7 @@ gate_rows_a64_meltdown() {
         AARCH64_CONFIG="$cfg" a64_kbuild "qemu" || { bad; echo "      aarch64 kernel did not build"; return; }
         cp "$A64_IMG" "$kimg"
         par_ready
-        while [ "$(qemu_count)" -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU_A64" -M virt,gic-version=3 -cpu a64fx -smp 2 -nographic -kernel "$kimg" </dev/null >"$log" 2>&1 &
         pid=$!
         while [ "$i" -lt 120 ] && kill -0 "$pid" 2>/dev/null; do

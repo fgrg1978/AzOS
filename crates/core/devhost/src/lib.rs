@@ -9,6 +9,7 @@ pub mod bus_stale;
 pub mod caller;
 pub mod denial;
 pub mod hosted_deadline;
+pub mod output_gate;
 pub mod row;
 
 pub use azos_devhost_api::{buzzer, host, DeviceHost, HostError, HostLock, Who};

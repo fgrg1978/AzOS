@@ -78,7 +78,7 @@ fn domain_wait(tid: u32, code: &mut i32, timeout_ns: u64) -> isize {
             Err(e) => return e,
         }
     };
-    let (r, rep) = sys::invoke(handle, DOMAIN_WAIT, [timeout_ns, 0, 0, 0]);
+    let (r, rep) = sys::invoke_values::<DOMAIN_WAIT>(handle, [timeout_ns, 0, 0, 0]);
     if !kept {
         let _ = sys::caps::close(handle);
     }
@@ -252,7 +252,8 @@ impl Native for Sys {
         azos_posix_compat::file_seek_typed(h, offset, u64::from(whence)) as i64
     }
     fn mprotect(&self, addr: u64, len: u64, prot: sys::Prot) -> i64 {
-        sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_MPROTECT, [addr, len, prot.bits(), 0]).0 as i64
+        // SAFETY: the hosted program names its own pages and answers for them: it shares this address space and could make the call itself.
+        unsafe { sys::invoke(sys::invoke_abi::DOMAIN_SELF.to_word(), sys::invoke_abi::DOMAIN_MPROTECT, [addr, len, prot.bits(), 0]) }.0 as i64
     }
     fn futex_wait(&self, addr: u64, expected: u32, timeout_ns: u64) -> i64 {
         sys::call_error::word_of(sys::futex::wait(addr as usize, expected, timeout_ns)) as i64
@@ -261,10 +262,12 @@ impl Native for Sys {
         sys::call_error::word_of(sys::futex::wake(addr as usize, n)) as i64
     }
     fn futex_lock_pi(&self, addr: u64, timeout_ns: u64, try_only: bool) -> i64 {
-        status_word(azos_lx_sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only))
+        // SAFETY: as `mprotect`: the word is the program's.
+        status_word(unsafe { azos_lx_sys::futex_lock_pi_foreign_addr(addr as usize, timeout_ns, try_only) })
     }
     fn futex_unlock_pi(&self, addr: u64) -> i64 {
-        status_word(azos_lx_sys::futex_unlock_pi_foreign_addr(addr as usize))
+        // SAFETY: as `mprotect`: the word is the program's.
+        status_word(unsafe { azos_lx_sys::futex_unlock_pi_foreign_addr(addr as usize) })
     }
     fn pi_name(&self, name: u32) -> i64 {
         status_word(azos_lx_sys::futex_pi_name(name))
@@ -307,7 +310,8 @@ impl Native for Sys {
         sys::thread_exit(code)
     }
     fn set_clear_tid(&self, addr: u64) -> i64 {
-        azos_lx_sys::foreign_set_clear_tid(addr) as i64
+        // SAFETY: as `mprotect`: the word is the program's.
+        unsafe { azos_lx_sys::foreign_set_clear_tid(addr) as i64 }
     }
     fn thread_pointer(&self) -> u64 {
         let tp: u64;
@@ -669,7 +673,8 @@ unsafe extern "C" {
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
     // The runtime is entered at `_start`, not through libsys's entry.
-    sys::adopt_vdso(startup as usize);
+    // SAFETY: the caller's contract.
+    unsafe { sys::adopt_vdso(startup as usize) };
     // SAFETY: the kernel laid the stack out; argc, argv, envp and the
     // auxiliary vector are walked up to their terminators.
     let (entry, execfn) = unsafe {
@@ -729,7 +734,8 @@ unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
         Some(Startup { roles, flags: b.flags, cwd })
     };
     // First: the process id is served only to a thread that hosts a foreign program.
-    if azos_lx_sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) != 0 {
+    // SAFETY: the entry above, written for the state the kernel leaves at a foreign call.
+    if unsafe { azos_lx_sys::foreign_entry(lxrt_trap_entry as *const () as usize as u64) } != 0 {
         sys::exit(126);
     }
     RT.init(&name[..n], given.as_ref(), sp as u64);

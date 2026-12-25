@@ -51,6 +51,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
     let claim = claim_share(idx, rt_core::density_ppm(runtime_us, period_us, 0).unwrap_or(0));
     let was_booked = booked_anywhere(idx);
     let held = !was_booked && idx < MAX_TASKS && crate::rt_receipt::held_by_row(tid, runtime_us, period_us, 0, claim.beside());
+    let ahead = !was_booked && !held && idx < MAX_TASKS && held_by_debt(idx, runtime_us, period_us, 0, claim.beside());
     let mut quiet = false;
     let admission = azos_sync::preempt::critical_section();
     let me = crate::smp::current_cpu_id();
@@ -64,6 +65,9 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         if was_booked {
             cause = BUSY_BOOKED;
             return Err(Refusal::Busy);
+        }
+        if ahead {
+            return Err(Refusal::RunAhead);
         }
         if !azos_limits::SCHED_CLASS_RT {
             return Err(Refusal::ClassOff);
@@ -111,10 +115,9 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
             })?;
         let base = t.base_priority.load(Ordering::Relaxed);
         let back = if base >= RT_PRIORITY_THRESHOLD { base } else { crate::task::DEFAULT_PRIORITY };
-        // The slot is unpublished: nothing else reads it until the store below.
-        with_fp(cpu, k, |f| {
-            *f = Fp { b: rt_core::Budget::new(cand.c, cand.t, now()), level: cand.level, back, density_ppm: density, armed: !defer };
-        });
+        let booked = Decl { c: cand.c, t: cand.t, level: cand.level, back, density_ppm: density };
+        rt_cpu(cpu).declared[k].write(booked.words());
+        rt_cpu(cpu).armed[k].store(!defer, Ordering::Relaxed);
         let prev_affinity = t.affinity();
         t.set_affinity(cpu as i8);
         crate::scheduler::band_reaccount(idx);
@@ -124,7 +127,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         claim.keep(idx);
         rt_cpu(cpu).fp_set[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_FP, Ordering::Release);
-        admit_changed();
+        admit_changed(cpu);
         // The caller declared itself: it is the task running here, and no switch will charge it unless it is booked as running.
         let here = cpu == me && here;
         if !defer && here && !cfg!(feature = "rt-self-declare-unowned-canary") {
@@ -134,7 +137,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
     })();
     drop(admission);
     let res_ = res_.and_then(|(cpu, density, load, prev_affinity, back, here)| {
-        move_ready_task(idx, cpu, prev_affinity).inspect_err(|_| cause = BUSY_RUNNING_ELSEWHERE)?;
+        move_ready_task(idx, cpu, prev_affinity, here).inspect_err(|_| cause = BUSY_RUNNING_ELSEWHERE)?;
         Ok((cpu, density, load, back, here))
     });
     match res_ {
@@ -152,7 +155,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         }
         Err(why) => {
             REFUSALS.fetch_add(1, Ordering::Relaxed);
-            let load = *ADMIT.lock_irqsave();
+            let load = ADMIT.lock_irqsave().booked(now());
             azos_records::kwarn!(
                 "[SCHED-RT] declaration REFUSED tid={} reason={} cause={} status=-{} runtime_us={} period_us={} level={} mask={:#x} \
                  hart0_load_ppm={} band_limit_ppm={}",

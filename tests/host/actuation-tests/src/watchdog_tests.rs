@@ -131,6 +131,45 @@ fn stalled_wheel_loop_latches() {
     assert!(estop::estop_is_active(), "only the operator lifts it");
 }
 
+/// Nothing beats while the machine is suspended, however long and whether or not the timer still ticks. Awake again, the bound counts.
+///
+/// Mutant `watchdog-counts-sleep`.
+#[test]
+fn sleep_is_no_stall() {
+    let _r = Robot::new(true, true);
+    beh_test_drivers::machine_sleeps();
+    for _ in 0..100 {
+        tick(0, 100);
+        tick(1, 0);
+    }
+    beh_test_drivers::machine_wakes();
+    for _ in 0..FLIGHT_MS {
+        tick(0, 1);
+    }
+    assert_eq!(cut(), (false, false), "the sleep passed for a stall");
+    tick(0, 1);
+    assert_eq!(cut(), (true, true), "a loop dead since the wake is not seen");
+}
+
+/// A rule that calls something dead after a silence reads the clock that stands in a sleep, and so does whoever stamps for it.
+///
+/// Mutants `hung-counts-sleep`, `hung-tick-on-counter`, `driver-counts-sleep`, `output-left-on-asleep`, `output-left-on-redark`.
+#[test]
+fn silence_rules_read_awake_clock() {
+    let has = |src: &str, what: &str| assert!(code(src).contains(what), "lost `{what}`");
+    let wdt = include_str!("../../../../crates/core/actuation/src/sys_wdt.rs");
+    has(wdt, "driver_check_health(azos_time::awake_now_ms());");
+    has(wdt, "&HUNG,azos_time::awake_now(),");
+    has(wdt, "due(azos_time::awake_now())");
+    has(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"), "driver_on_crash_with_time(exit_tid,azos_time::awake_now_ms());");
+    has(include_str!("../../../../kernel/src/trap/kernel.rs"), "hung::tick(azos_time::awake_at(now));");
+    has(include_str!("../../../../kernel/src/boot/seams.rs"), "bus_stale::Clock{now:azos_time::awake_now,");
+    has(include_str!("../../../../crates/core/sync/src/qsbr.rs"), "fnnow_ms()->u64{azos_time::awake_now_ms()}");
+    let sleep = include_str!("../../../../kernel/src/boot/energy.rs");
+    has(sleep, "freezer::freeze();azos_devhost::bus_stale::apply();");
+    has(sleep, "freezer::redark();azos_devhost::bus_stale::apply();");
+}
+
 /// The enforcement task alone, while the wheel loop beats.
 #[test]
 fn stalled_enforcer_latches() {

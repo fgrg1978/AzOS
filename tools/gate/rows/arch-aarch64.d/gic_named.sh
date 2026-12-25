@@ -20,7 +20,7 @@ gate_rows_a64_gic_named() {
         cp "$A64_IMG" "$kimg"
         local -a app=(); [ "$mode" = canary ] && app=(-append "canary=gic-named-wrong")
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         "$QEMU_A64" -M "virt,gic-version=$v" -cpu max,pauth=on -smp 1 -nographic \
             -semihosting-config enable=on,target=native -kernel "$kimg" "${app[@]}" </dev/null >"$log" 2>&1 &
         pid=$!

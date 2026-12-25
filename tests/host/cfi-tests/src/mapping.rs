@@ -93,6 +93,8 @@ fn x86_64_ibt_drives_cf_protection_in_the_kernel_and_the_user_images() {
     assert!(!k.contains("jump-tables") && !u.contains("jump-tables"), "{k} | {u}");
     let (k, u) = both(&expand("x86-req.config", &[X86, "CONFIG_X86_CET_IBT_REQUIRE=y"]));
     assert!(k.contains(CF) && k.contains(NO_JT) && u.contains(CF) && !u.contains("jump-tables"), "{k} | {u}");
+    let (k, u) = both(&expand("x86-shstk.config", &[X86, "CONFIG_X86_CET_USER_IBT=y", "CONFIG_X86_CET_USER_SHSTK=y"]));
+    assert!(k.contains(CF) && u.contains("-Z cf-protection=full"), "only a program lives with a shadow stack: {k} | {u}");
 }
 
 #[test]

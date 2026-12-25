@@ -267,19 +267,19 @@ fn lx_sys_calls_are_followed() {
 }
 
 /// **A POSIX-layer call is followed into `azos_posix_compat`.** The handle
-/// calls left libsys: relibc and the Linux runtime name them qualified, and
-/// their ops are what the profile of those images allows.
+/// calls are not in libsys: the Linux runtime names them qualified, and
+/// their ops are what its images' profiles allow.
 ///
 /// **Canary.** Drop the `azos_posix_compat::` branch of the scanner: red.
 #[test]
 fn compat_calls_are_followed() {
     use azos_abi::{invoke as op, syscall_nr as nr};
     let src = "fn f(h: usize, b: &mut [u8]) { azos_posix_compat::file_read_typed(h, b); }";
-    let (calls, ops) = derive_files("RELIBC.ELF", Lang::Rust, &[("fs.rs", src)]);
+    let (calls, ops) = derive_files("COMPAT.ELF", Lang::Rust, &[("fs.rs", src)]);
     assert!(calls.contains(&(nr::SYS_INVOKE as u16)));
     assert!(ops.contains(&op::NODE_READ));
     let src = "fn f(d: usize) { let _ = azos_posix_compat::mkdir_at(d, b\"x\"); }";
-    let (calls, ops) = derive_files("RELIBC.ELF", Lang::Rust, &[("fs.rs", src)]);
+    let (calls, ops) = derive_files("COMPAT.ELF", Lang::Rust, &[("fs.rs", src)]);
     assert!(calls.contains(&(nr::SYS_INVOKE as u16)));
     assert!(ops.contains(&op::NODE_MKDIRAT), "mkdir_at issues NODE_MKDIRAT through libsys fs");
 }
@@ -373,36 +373,6 @@ fn a_third_party_row_lists_only_what_the_personality_reaches() {
     }
 }
 
-/// A third-party image on the native ABI (relibc) gets no more than a
-/// package image: its calls and ops are within `package_profile`'s, so no
-/// spawn, signal, scheduling or `SYS_FOREIGN_*` call, and it serves no
-/// kernel-hosted interface.
-///
-/// **Canary.** Add `SYS_FOREIGN_FORK` to `HELLOC.ELF`'s row: red.
-#[test]
-fn native_rows_within_package_bounds() {
-    use azos_abi::invoke::{op_class, op_kind};
-    use azos_abi::syscall_nr as nr;
-    let pkg = crate::package_images::whole_profile("AZPKG.ELF", NO_IFACES);
-    let pkg_filter = image_filter(&pkg);
-    let mut names: BTreeSet<&str> = IMAGE_PROFILES.iter().chain(THIRDPARTY_PROFILES).map(|p| p.image).collect();
-    assert!(!THIRDPARTY_NATIVE_PROFILES.is_empty());
-    for p in THIRDPARTY_NATIVE_PROFILES {
-        assert!(names.insert(p.image), "{} has another row", p.image);
-        assert!(!p.audit, "{}: a third-party row is never in audit mode", p.image);
-        assert!(p.ifaces.is_empty(), "{}: lists a kernel-hosted interface", p.image);
-        for n in [nr::SYS_FOREIGN_ENTRY, nr::SYS_FOREIGN_RESUME, nr::SYS_FOREIGN_FORK] {
-            assert!(!p.syscalls.contains(&(n as u16)), "{}: lists personality call {n}", p.image);
-        }
-        for &n in p.syscalls {
-            assert!(pkg.syscalls.contains(&n), "{}: {n} is not in a package row", p.image);
-        }
-        for &o in p.ops {
-            assert!(pkg_filter.op_listed(op_kind(o), op_class(o)), "{}: op {o:#06x} is not in a package row", p.image);
-        }
-    }
-}
-
 /// A program that links `azos_ualloc` sleeps on a futex when its allocator lock is contended: its sources scan
 /// `native.rs`, and its row lists both futex calls, so contention never kills it.
 ///
@@ -429,7 +399,7 @@ fn ualloc_users_list_futex() {
         .map(|m| m.parent().unwrap().strip_prefix(&root).unwrap().to_string_lossy().into_owned())
         .filter(|dir| dir != "userspace/lib/ualloc")
         .collect();
-    assert!(users.len() >= 4, "{users:?}");
+    assert!(users.len() >= 3, "{users:?}");
     for dir in users {
         let main = format!("{dir}/src/main.rs");
         let &(image, _, files) = SOURCES
@@ -445,26 +415,6 @@ fn ualloc_users_list_futex() {
             assert!(p.syscalls.contains(&(n as u16)), "{image}: its allocator lock sleeps on futex call {n}");
         }
     }
-}
-
-/// `HELLOC.ELF` (`userspace/tests/relibc/hello.c`) lists exactly what
-/// relibc's startup, heap, console stdio and exit reach, on every ISA.
-///
-/// **Canary.** Add `SYS_MO_UNMAP` to `HELLOC.ELF`'s row: red.
-#[test]
-fn helloc_row_is_exact() {
-    use azos_abi::syscall_nr as nr;
-    let p = profile_named(b"HELLOC.ELF").expect("HELLOC.ELF row");
-    let got: BTreeSet<u16> = p.syscalls.iter().copied().collect();
-    let want: BTreeSet<u16> = [
-        nr::SYS_EXIT, nr::SYS_INVOKE, nr::SYS_CAP_INFO, nr::SYS_MO_MAP,
-        nr::SYS_FUTEX_WAKE,
-    ].into_iter().map(|n| n as u16).collect();
-    assert_eq!(got, want, "HELLOC.ELF's calls");
-    assert_eq!(p.syscalls.len(), want.len(), "HELLOC.ELF lists a call twice");
-    use azos_abi::invoke::{DOMAIN_LABEL, DOMAIN_SET_THREAD_POINTER, LOG_CONSOLE_WRITE};
-    assert_eq!(p.ops, &[LOG_CONSOLE_WRITE, DOMAIN_LABEL, DOMAIN_SET_THREAD_POINTER][..], "HELLOC.ELF's ops");
-    assert!(locked_compatible(p) && !profile_can_fork(p), "HELLOC.ELF cannot fork");
 }
 
 /// Resolve a `#[path = "..."]` attribute immediately preceding the

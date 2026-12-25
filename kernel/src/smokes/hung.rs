@@ -60,7 +60,7 @@ fn hang_records(from: u64, mut each: impl FnMut(u32, u8, [u64; 3])) {
 }
 
 fn now() -> u64 {
-    azos_time::now()
+    azos_time::awake_now()
 }
 
 azos_ktest::ktest_late! {

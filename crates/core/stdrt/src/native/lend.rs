@@ -8,7 +8,7 @@ use azos_abi::invoke::NODE_SUBDIR;
 
 use super::pipe::{self, End};
 use crate::start::{cap, role, Lent, Role};
-use crate::sys::{answer, invoke};
+use crate::sys::{answer, invoke_name};
 
 /// A stream of this process, as a child may be lent it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -46,7 +46,7 @@ pub fn directory(path: &[u8]) -> Result<Option<(HandleWord, DirRights)>, Status>
         }
         let (dir, name) = crate::fs::beneath(abs)?;
         let mint = |rights: DirRights| {
-            answer(invoke(dir, NODE_SUBDIR, [name.as_ptr() as u64, u64::from(rights.bits()), 0, 0]).0).map(|h| Some((h, rights)))
+            answer(invoke_name::<NODE_SUBDIR>(dir, name, u64::from(rights.bits()), 0).0).map(|h| Some((h, rights)))
         };
         match mint(DirRights::ALL) {
             Err(Status::Denied | Status::CapPerms) => mint(DirRights::VIEW | DirRights::LEND),

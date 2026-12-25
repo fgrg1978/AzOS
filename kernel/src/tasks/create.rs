@@ -71,6 +71,8 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     create_readahead_task();
     create_ioring_worker_task();
     crate::boot::seclog::create_task();
+    #[cfg(feature = "tpm")]
+    crate::boot::tpm::create_stop_vouch_task();
     #[cfg(all(feature = "qemu", feature = "use-robot"))]
     if azos_records::log::LOG_LEVEL >= azos_records::log::level::INFO {
         azos_sched::task_create("bench-boot", bench_boot_task, 0, azos_limits::BOOT_BENCH_PRIORITY as u32);

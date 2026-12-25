@@ -98,8 +98,8 @@ static REQUESTS_END: Words<2> = Words(UnsafeCell::new(lm::REQUESTS_END_MARKER));
 /// Written by the boot CPU in `limine_prepare` (before anything else runs),
 /// read-only after.
 struct BootCell<T>(UnsafeCell<T>);
-// SAFETY: one writer, before any reader.
-unsafe impl<T> Sync for BootCell<T> {}
+// SAFETY: one writer, before any reader. The readers share one `&T`.
+unsafe impl<T: Send + Sync> Sync for BootCell<T> {}
 
 /// The PVH-shaped record `kernel_main`'s `fw_table` names.
 #[repr(C)]

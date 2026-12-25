@@ -4,8 +4,5 @@
 SYS_FOREIGN_*	lx-one-implementation	the foreign-program entry
 SYS_GETPID	lx-one-implementation	answers only a foreign program
 DOMAIN_SUBREAPER	lx-one-implementation	answers only a foreign program
-cmd:lxsrv	lx-one-implementation	the Linux personality
 CONFIG_PERSONALITY_*	lx-one-implementation	the Linux personality
-CONFIG_LX_*	lx-one-implementation	the Linux personality
-CONFIG_*_LX	lx-one-implementation	the Linux driver layer
 CONFIG_*LINUX*	lx-one-implementation	the Linux personality

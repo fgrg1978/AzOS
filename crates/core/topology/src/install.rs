@@ -184,8 +184,6 @@ pub fn within_slot<'a>(topo: &Topology<'a>, slot: &TaskSpec<'a>, row: &TaskSpec<
         && row.timer_slack == slot.timer_slack
         && row.periodic == slot.periodic
         && row.required == slot.required;
-    #[cfg(feature = "foreign-drivers-lx")]
-    let same = same && row.lx_class == slot.lx_class;
     let narrower = (!row.start || slot.start)
         && (!row.safe || slot.safe)
         && (!row.auditor || slot.auditor)

@@ -23,7 +23,7 @@ entseed_boot() { # entseed_boot <riscv64|aarch64> <disk|-> <log> <rng yes|no> <s
     # nothing about the persisted seed.
     [ "$rng" = no ] && [ "$isa" = aarch64 ] && nocpu="canary=entropy-cpu-skip"
     [ "$disk" != "-" ] && diskarg="-drive file=$disk,if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0"
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = riscv64 ]; then
         # shellcheck disable=SC2086
         "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "${ENTSEED_RV_KERNEL}" -smp 2 \

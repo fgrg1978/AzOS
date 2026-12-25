@@ -21,13 +21,14 @@ Contents:
 6. [Anonymous objects and slots](#anonymous-objects-and-slots)
 7. [2 MiB reservations and contiguous leaves](#2-mib-reservations-and-contiguous-leaves)
 8. [User stacks](#user-stacks)
-9. [Kept image frames](#kept-image-frames)
-10. [Kernel heap](#kernel-heap)
-11. [Kernel image permissions (W^X)](#kernel-image-permissions-wx)
-12. [Kernel memory charged to the Domain](#kernel-memory-charged-to-the-domain)
-13. [Reclaim order](#reclaim-order)
-14. [Page markers](#page-markers)
-15. [TLB invalidation per ISA](#tlb-invalidation-per-isa)
+9. [Copies of user memory](#copies-of-user-memory)
+10. [Kept image frames](#kept-image-frames)
+11. [Kernel heap](#kernel-heap)
+12. [Kernel image permissions (W^X)](#kernel-image-permissions-wx)
+13. [Kernel memory charged to the Domain](#kernel-memory-charged-to-the-domain)
+14. [Reclaim order](#reclaim-order)
+15. [Page markers](#page-markers)
+16. [TLB invalidation per ISA](#tlb-invalidation-per-isa)
 
 ## Physical allocator and frame descriptors
 
@@ -42,6 +43,35 @@ The claim is vetted before `pmm::init` sizes the array from it (`pmm::vet_range`
 board's RAM, and `FW_MEM_VET` cuts device-tree device windows (`reg` of device
 nodes, PCI ECAM and `ranges`) out of it, away from the kernel image, and halts
 on a claim that does not hold the image or a window that covers it.
+
+A device window's record is held before the window is mapped, so no new task's
+table misses it, and answers another caller of the same window only once the map
+ended (`window_records.rs`): one that asks earlier maps the window too.
+
+The opposite direction is one check, `vmm::check_device_window`, on every map
+of a device window: the kernel's (`vmm::map_mmio_region`, which every driver,
+the hardware bus, PCI BARs and host-bridge ranges reach), the framebuffer
+(`vmm::map_framebuffer`) and a task's uncached grant (`phys_map::map_user`). It
+refuses a window of no length, one whose end or last page or block passes the
+top of the address space, one larger than Kconfig `MM_DEVICE_WINDOW_MAX_MIB`,
+and one over a frame the allocator describes as free, cached or allocated. A
+register window may lie only over reserved frames, and not over those the
+kernel uses itself: the boot records its image, the frame descriptors, the
+panic record, the device tree and, where there is one, the sanitizer's shadow,
+the AP trampoline and the kept microcode (`vmm::note_kernel_span`). A
+framebuffer the firmware placed is held to the same rule; one the kernel gives
+a display (`WindowKind::Pixels`) may lie in its image or over allocated frames.
+Other reserved frames pass, because a driver reads firmware tables there.
+
+A kernel window is checked over the whole 2 MiB blocks a task's table replays
+it in where the kernel has a root of its own (aarch64 at a 4 KiB granule), and
+over its pages elsewhere (`vmm::replayed_unit`). Its page tables are made before
+its first page is mapped, so a window is mapped whole or not at all.
+
+The hardware bus asks the same check (`WindowKind::Task`) before it offers ring
+3 a window: it is refused over any memory the firmware names, whoever has it,
+and over registers the firmware keeps; when one of those ranges could not be
+recorded (`HWBUS_PROTECTED_RANGES`), every window is.
 
 | `FrameDesc` field | Meaning |
 |-------------------|---------|
@@ -90,7 +120,7 @@ The API in `pmm.rs` has three groups of calls:
 |-------|-----------|
 | Blocks by frame number, contents unspecified | `pmm::alloc(order, colour_mask, node)`, `pmm::free(pfn, order)`. `colour_mask` is accepted and ignored. `node` names the node to take from (`ANY_NODE`: the calling CPU's node, then the nearest that has frames); see Memory nodes below. |
 | Physical addresses, zeroed | `alloc_page`, `alloc_contiguous`, `alloc_contiguous_aligned`, `alloc_contiguous_below(n, top)` (a run whose last byte is at or below `top`, from the node that starts lowest first), `free_page`, `free_run`, `reserve_range`, `release_reserved`, `reserve_dma_pool`. |
-| Caller promises to overwrite | `alloc_page_uninit`, `alloc_contiguous_aligned_uninit` (both `unsafe`), `zero_frame`. |
+| Caller promises to overwrite | `alloc_page_uninit`, `alloc_contiguous_aligned_uninit` (both `unsafe`). |
 | Frames their owner alone reaches | `NewFrames::one`, `run` (contents unspecified), `zeroed`, `copy_of`. `bytes` and `words` lend the contents; `hand_over` answers the address once something else maps or frees the frames, `leak` the bytes until `free_bytes`. Dropped before either, the frames go back. |
 
 `free`, `free_page` and `free_run` take back only allocated, unpinned frames
@@ -149,7 +179,10 @@ buddy lists, and only a zoned allocation of the same zone takes it back.
 | `Zone::PageTable` | Page-table pages of every level. |
 | `Zone::Ring` | io_ring pages. |
 
-`PMM_ZONE_MAX_PAGES` bounds the frames each zone owns (`0`: no bound).
+A zone owns at most its share of the frames the machine has (`pmm::zone_bound`:
+Kconfig `PMM_ZONE_PAGE_TABLE_PCT`, 25 %, and `PMM_ZONE_RING_PCT`, 10 %), or
+`PMM_ZONE_MAX_PAGES` frames when that is not `0`. At the bound a request no free
+run of the zone holds is refused with `OutOfMemory`; nothing else is.
 `alloc_page_zone` is the zoned allocator of one frame and `alloc_run_zone` of a
 contiguous run (an io_ring over more than one page); with the option off they
 are `alloc_page` and `alloc_contiguous`. `free_run` of a zoned run gives it back to the pool of its
@@ -160,7 +193,9 @@ no pooled run does.
 A zone keeps its frames when nothing in it is in use. Erasing a frame before
 giving it to another type would hide its old bytes, but a stale kernel pointer
 or table entry could still write into the new owner's data. A
-zone's free frames are counted free.
+zone's free frames are counted free, and apart in
+`metrics/memory/zones/{pagetable,ring}_{free,total,max}`: what it holds idle,
+what it owns and its bound.
 
 **Retired frames** (`retire.rs`, state bit `F_RETIRED`). A frame taken out of
 service (an error source named it, the patrol found an error, or an immutable
@@ -284,7 +319,7 @@ Operations on an object, in `memobj.rs` and `memobj/`:
 |-----------|-----------|
 | Map/unmap | The mapping a task made is recorded on its holder record (`MemHolder::map_va`, `map_space`, `map_pages`, `map_write`). `memobj_resolve_map` bounds a map by the capability's rights; `memobj_protect_ref` changes access within what the map was allowed. |
 | Revoke | A share is taken back with the warrant it derived from: the sweep of `SYS_CAP_REVOKE` hands each swept `Cap<Shm>` to `memobj_warrant_swept_keeping` (the `SweptHook` of `cap_store.rs`, registered at boot) with the rights the Domain still holds over the object by other `Cap<Shm>` slots (`SweptSet::note_held`, asked under the table's lock). A holder whose mapping, write access or reference those rights do not cover is unmapped on every hart and gives back its references; a read-only mapping they do cover stays and loses the write access `DOMAIN_MPROTECT` could raise it to. Other Domains' holders are untouched. A map or restore rechecks its capability after taking its reference, so a revoke between the capability's resolution and the reference leaves no mapping. A fault that looked before the revoke publishes no leaf: the holder's record is checked and the leaf written in one `MEMOBJS` section (`memobj_publish_leaf_ref`), so the revoke ends before it (no leaf) or after it (it finds the leaf and unmaps it). There is no resize operation: an object's page count is fixed at creation, and reclaim takes frames only from a volatile object (`ATTR_VOLATILE`). |
-| Clone | `memobj_clone`: frames are shared through `FrameDesc::refcount` until a write mapping or `memobj_cow_break` gives the clone its own. A source with a writable holder, a pipe region or a Contig source is copied at once; the copy holds a kernel reference on the source, so reclaim leaves it in place until the copy ends. A source whose clone is gone has its shared marks cleared when reclaim, a kernel pin or a protect next asks. |
+| Clone | `memobj_clone`: frames are shared through `FrameDesc::refcount` until a write mapping or `memobj_cow_break` gives the clone its own. Of two breaks of one page the later finds it private and answers success. A source with a writable holder, a pipe region or a Contig source is copied at once; the copy holds a kernel reference on the source, so reclaim leaves it in place until the copy ends. A source whose clone is gone has its shared marks cleared when a break, reclaim, a kernel pin or a protect next asks: the mark of a page and the share count of its frame go back in one hold of the table's lock, which a clone counts under (`share::take_back`). |
 | Kernel view | `memobj_create_kernel_view` is a second kernel object over frames of a kernel Contig object. The view owns no frame and holds a kernel reference on the object it views, so that object outlives it. |
 | Kernel pin | `memobj_frames_pin` hands the kernel direct-map addresses of an Anon or Contig object's frames. It refuses (`Busy`) pages a clone shares and (`BadArg`) a page with no frame, and a Paged object. |
 | Move | `memobj_move` hands a task's references to another task, which owns the object, if the sender did, once it takes it. |
@@ -400,7 +435,10 @@ The same `refcount` field is the copy-on-write share count used by
 `pager::fork_clone`, `cow::fork_cow`, `page_addref` and `page_decref` (`crates/core/mm/src/cow.rs`,
 `crates/core/mm/src/cow_table.rs`): a first `addref` takes an untracked page to
 2, a `decref` from 1 or 0 means "free it", and counts saturate rather than wrap
-(a saturated page leaks and is never freed).
+(a saturated page leaks and is never freed). A caller that gives back a reference
+while another holder keeps the frame uses `page_decref_kept` (`held_frame.rs`) and
+says who that holder is; the host suites and debug builds stop if it was the last
+reference after all.
 
 Source: `crates/core/mm/src/frame.rs`, `crates/core/mm/src/pmm.rs`,
 `crates/core/mm/src/cow.rs`, `crates/core/mm/src/cow_table.rs`,
@@ -780,7 +818,12 @@ the share through the slot (`cow::handle_cow_fault`, `pager::cow_swap`): a copy
 while another holder is left, the frame itself once the count is down to one.
 The break that copies holds a reference of its own on the old frame until its
 swap is done (`HeldFrame`): no holder is the last one meanwhile, so nobody writes
-the frame in place under the copy. An unmap gives up its count of a frame after
+the frame in place under the copy. The last holder takes its page or its block back
+under the space's lock (`pager::cow_reuse`), the lock a clone counts frames under:
+either the break sees the count and copies, or the clone sees a writable leaf, makes it
+read-only and shoots it down. No thread stores to a frame a child already has. The
+walk counts the pages outside anonymous mappings without that lock, so a break
+of one of those waits until the fork is over. An unmap gives up its count of a frame after
 the shootdown, never before.
 The copy-on-write walk of `cow.rs` passes every leaf table an anonymous mapping
 holds whole and every page one holds; it shares only the pages no anonymous
@@ -827,7 +870,7 @@ does it in one of three ways: under the space's lock, which every promotion
 holds, with the entry looked up again there if the walk came first
 (`vmm::leaf0_again`: a fault's install, a break's swap); in a read section
 (`uaccess::walking`: the Accessed and Dirty fault handlers, a copy-on-write break
-in place, `vmm::translate_user`, `vmm::user_frame`, the fault's first look, the
+in place, `vmm::fault_in_user`, `vmm::user_frame`, the fault's first look, the
 search for a free range, the merge of a late device window); or through a
 record that keeps the block from being promoted (a shared object's holder under
 `MEMOBJS`, a pause of the space during `mprotect` or a fork). A section never
@@ -842,9 +885,27 @@ leaf in each space, read-only and marked copy-on-write, and one reference on eac
 of its frames. A store, by the task or by the kernel for it, splits the block of
 the space that stores and copies the one page (`vmm::break_shared_block`); the
 other space keeps its leaf. When a space is the last to hold every page of the
-block its next store makes the block writable again, whole, with no copy. A block
+block its next store makes the block writable again, whole, with no copy, under the
+space's lock as for a page. A block
 that the mapping holds only in part, or that takes no part in the clone, is
 split and shared page by page.
+
+A frame of a private mapping is never held by a device or a ring: a store after
+a fork moves the page, and the holder would keep the old frame. A device
+(`memobj_dma_pin`), a registered ring buffer (`memobj_buffer_pin`), the screen
+and sound hold a memory object, by its reference. A fork leaves an object's
+pages where they are and writable: the child has them too, shared, or not at
+all. The kernel's own copies end before a fork goes on (`uaccess::wait_readers`).
+`tools/lint/leaf_reads_lint.py` refuses a function that takes, counts or pins a
+program's frame, unless its row in `frame_holds.tsv` says why nothing keeps it.
+
+The kernel's map of RAM is writable, so a store through a page asked for only to
+read would go round copy-on-write, the program's rights and the dirty mark. The
+kernel asks with write for every page it stores in (`uaccess::copy_out`,
+`vmm::translate_user_writable_nofault`). Inside `uaccess` the right is a type: a
+page asked for with `Read` has no address to store through. The same lint refuses a function that
+asks without it and has no row in `user_reads.tsv`, and a listed reader that
+stores.
 
 A permission change of a user leaf, 4 KiB or promoted (`vmm::protect_user_range`,
 `vmm::set_user_range_write`), is a compare-and-swap that starts again on the word
@@ -1077,6 +1138,55 @@ which an ELF note in the middle of the file would not.
 Source: `crates/core/sched/src/process.rs`, `crates/core/image/src/elf_bounds.rs`,
 `tools/lint/user_stacks.py`, `config/limits/Kconfig.limits`.
 
+## Copies of user memory
+
+`azos_mm::uaccess` holds every copy between the kernel and a program's memory.
+`UserPtr`, `UserSlice` and `UserCStr` name an address of the running task; the
+scheduler only says whose page table that is (`uaccess::RunningSpace`), so the
+aliases `azos_sched::UserPtr` and its siblings are the same types with that
+answer bound. A kernel task has no user table: it may name its own kernel memory
+and nothing below `KERNEL_CTX_FLOOR`. A file or socket call copies for it the same way.
+
+The kernel's end of a copy is a slice, so its length is the buffer's. The program's end is
+resolved inside the read section it is used in. The loader fills and reads the pages
+of an image nobody runs yet through `pmm::with_frame_bytes` and `with_frame_read`, which
+refuse an address that is not a frame of the allocator in use (allocated, or reserved
+since boot).
+
+A copy that fails says why (`uaccess::UserError`), and a call answers the status
+of that reason:
+
+| `UserError` | Meaning | Status |
+|---|---|---|
+| `Fault` | The address is wrong: not mapped, not the program's, without the right, or the range wraps. | `Fault` |
+| `NoMemory` | The address is good and there is no frame for its page. | `NoMemory` |
+| `Io` | The page could not be read back from its file or from swap, or its memory is bad (Kconfig `RAS_USER_COPY`). | `Io` |
+| `Interrupted` | The page went again as soon as it came in, and the task has a stop pending. | `Interrupted` |
+
+A page that is taken back between its fault and the copy, or a copy-on-write
+break that another thread wins, is none of these: `vmm::fault_in_user` starts
+again, as the program's own access would. It looks for a pending stop before each new
+try, so a page the reclaimer keeps taking cannot hold a stopped task in the kernel; no count
+bounds the tries, since a bound would answer `Fault` for a good address. A string with no NUL in the space given
+is `Ok(None)`, so a name that is too long is not taken for one that cannot be
+read.
+
+A caller under a spinlock uses the `*_resident` forms, which never fault a page
+in: `None`, or a short count, means "not now". It drops its lock, brings the page in
+(`read`, `UserPtr::fault_in`, `UserSlice::prepare_write`), learns the reason there
+if it cannot, and tries again. The futex calls work this way
+(`futex::Settle`, `futex::PiWord::fault_in`).
+
+A call that consumes something before it writes the answer (a pipe, a datagram, a
+port event) asks for `prepare_write` on the whole destination first. A later write
+can still fail, since another thread may unmap the page. A write-back after the operation has
+taken effect (an IPC answer, a taken call, a `SYS_INVOKE` reply) answers `Fault` for every
+reason: `NoMemory` there would ask the caller to run it again.
+
+The Linux personality answers `EFAULT` for every reason, as Linux does
+(`azos_linux_abi::copy_from_native`, `NameAndPath::copy_as`, `sys_file_read_as` and `sys_file_write_as`, and
+the futex word's settle). A buffer of the kernel's that a limit refuses is no copy: it stays `ENOMEM`.
+
 ## Kept image frames
 
 A spawn or exec by path hashes the whole image (SHA-256) to pick its profile
@@ -1105,6 +1215,63 @@ task's teardown. One record frame holds `image_frames::MAX_PAGES` pages
 
 Source: `crates/core/syscall/src/image_cache.rs`,
 `crates/core/mm/src/image_frames.rs`, `config/limits/Kconfig.limits`.
+
+## Addresses given back
+
+The addresses a program unmaps (`munmap`, the release of a shared object, a
+loan, a ring) come back to it, so one that maps and unmaps for ever runs out of
+neither addresses nor page tables: the tables stay where they are and serve the
+next mapping there. `va_reuse.rs` keeps them in the address space object, in two
+fixed lists.
+
+1. **Waiting.** A range waits until Kconfig `MM_VA_QUARANTINE_MIB` were given
+   back behind it, oldest first. A stale pointer into it faults. The last range
+   given back waits for the next, whatever its length. Neighbours given back in
+   a row share an entry, up to an eighth of the quarantine; when all
+   `MM_VA_QUARANTINE_RANGES` entries are taken the oldest leaves early.
+2. **Ready.** The kernel places a mapping in the shortest ready range that holds
+   it, before it uses fresh addresses. Ready neighbours join, and one that
+   touches the break of a native task or the cursor of the mmap area goes back
+   to it; one that lies across the point where the two have met goes back to
+   both. Addresses a placement skipped in the mmap area are ready at once.
+   There are `MM_REGIONS_PER_SPACE` entries; past them the shortest range
+   is lost to the space.
+
+| Level | MiB | Ranges | Page tables that stay, at most | Lists in each space |
+|---|---|---|---|---|
+| General | 4 | 32 | 8 KiB | 256 B |
+| Hardened | 16 | 128 | 32 KiB | 1 KiB |
+| Separation static | 32 | 256 | 64 KiB | 2 KiB |
+| Confidential | 64 | 256 | 128 KiB | 2 KiB |
+
+The pages themselves are freed at the unmap. The ready list adds 8 bytes for each
+mapping record. The table column is for 4 KiB pages, where a table maps 2 MiB,
+and for ranges that fill it; tables are charged to the Domain.
+
+A map or an unmap walks the lists under the space's lock with interrupts off, a
+fixed number of times in one hold: an unmap over many ranges, and the early
+release of all that waits, move one range per hold (`mm_lock` keeps the lists
+still in between). The longest hold visits `3 * waiting + 5 * ready` entries of
+8 bytes:
+
+| Level | 42 mapping records | 256 (desktop, server) |
+|---|---|---|
+| General | 306 | 1376 |
+| Hardened | 594 | 1664 |
+| Separation static, Confidential | 978 | 2048 |
+
+An address the program names (a Linux task's hint or `MAP_FIXED_NOREPLACE`) is
+not held back, and `mprotect` opens no page that was given back. A map that finds
+no other room gets what waits, early. A native task's addresses in a module
+window are the module host's own and are not kept here. A fork's child inherits both lists.
+
+The area above 4 GiB has no quarantine: it keeps one cursor, a range unmapped next
+to the cursor is handed out again at once, and any other is lost to the space.
+
+`MapFlags::GUARDS` makes the first and the last page of a mapping hold nothing:
+they fault, are not charged, and are unmapped with the rest. Allocators and
+thread stacks use it (`libsys::mem::map_guarded`), because two mappings made one
+after the other need not be neighbours.
 
 ## Sealed ranges
 

@@ -22,6 +22,8 @@ azos_sync = { path = "../..", package = "azos_sync_tests" }
 [features]
 # The caller's wait edge is dropped after its answer is published (tests/next_call_edge.rs).
 ipc-late-retire-canary = []
+# An answered caller is woken after preemption came back (tests/reply_wake.rs).
+ipc-reply-late-wake-canary = []
 # An exec leaves the calls the old image had accepted without an answer (tests/fastcall_exec.rs).
 exec-accepted-kept-canary = []
 # Named by ep_queue.rs, never on here.

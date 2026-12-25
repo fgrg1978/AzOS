@@ -229,19 +229,22 @@ config BLK_INSTALL_TARGET
     # cargo-feature: blk-install-target
     bool "An installer may ask for a blank disk"
     depends on BLK_DATA_DISKS != 0
+    depends on USB_MSC_MEDIUM_CHANGE || !USB_STORAGE
     default n
     help
       crates/drivers/block/src/install.rs, kernel/src/boot/install_target.rs:
       for the medium that installs the system. A disk with nothing written on
       it has no GUID a signed row could name, so the installer's row
       (INSTALL.ELF, USERSPACE_INSTALL, which holds `block.install_target`) may see such disks
-      and ask for one, by where it is and its serial number or WWN. The kernel shows that disk and a code
+      and ask for one, by a number that stands for where it is and its serial
+      number or WWN. The kernel shows that disk and a code
       on the trusted screen (HMI_TRUSTED_PLANE, or the board's UART), and it
       opens, for that row alone, when the person at the machine types the
       code with Ctrl and Alt held on an accepted keyboard: a machine with no
       keyboard cannot install. The boot disk is never offered. A disk with
       any data in its first MiB or its last 34 blocks is what
-      BLK_INSTALL_USED says. When the installer is done the kernel reads the
+      BLK_INSTALL_USED says. With USB disks it needs USB_MSC_MEDIUM_CHANGE: a card
+      put in a reader after the question is not the disk the person said yes to. When the installer is done the kernel reads the
       new table, and its partitions are reached by their GUIDs like any other's. n: a blank
       disk is not used at all.
 

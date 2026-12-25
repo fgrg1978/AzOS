@@ -3,6 +3,7 @@
 //! A device is a slot plus a generation ([`Claim`]), never a pointer. Removing a hub removes its children first. A reset drops every device as an unplug and enumerates again, so it returns with a new generation.
 //! A claim opens only its interface's endpoints and may send only the requests [`Usb::control_allowed`] names. SET_CONFIGURATION and SET_ADDRESS stay with the core.
 
+mod approval;
 pub mod desc;
 pub mod budget;
 mod enumerate;
@@ -23,6 +24,7 @@ use crate::hw::{Clock, DmaBuf, Memory, Regs};
 use crate::xhci::regs as hwregs;
 use crate::xhci::trb::cc;
 use crate::xhci::{self, Done, EpSpec, HcEvent, Owner, Speed, TdKind, TdSpec, Xhci};
+pub use approval::Standing;
 use hc::Hc;
 use crate::{MAX_DEVICES, MAX_PIPES, PIPE_DEPTH};
 use desc::{
@@ -54,6 +56,8 @@ pub enum UsbError {
     /// The port did not reset or did not stay connected.
     Port,
     Timeout,
+    /// An approved device is not what it was when it was asked about.
+    Changed,
 }
 
 impl From<xhci::Error> for UsbError {
@@ -69,14 +73,15 @@ impl From<DescError> for UsbError {
 }
 
 /// ASCII taken from a string descriptor. Fixed capacity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Text {
-    bytes: [u8; 24],
+    bytes: [u8; Text::ROOM],
     len: u8,
 }
 
 impl Text {
-    pub const EMPTY: Text = Text { bytes: [0; 24], len: 0 };
+    pub const ROOM: usize = 24;
+    pub const EMPTY: Text = Text { bytes: [0; Text::ROOM], len: 0 };
     pub(crate) fn from_ascii(b: &[u8]) -> Text {
         let mut t = Text::EMPTY;
         let n = b.len().min(t.bytes.len());
@@ -136,6 +141,9 @@ pub struct Device {
     pub(crate) watchers: [u8; 4],
     /// [`DeviceFacts::before`].
     pub(crate) before: Option<Claim>,
+    pub(crate) standing: Standing,
+    /// Nobody typed the code of this keyboard, and no trusted screen showed it: an administrator is asked ([`Usb::code_unanswered`]).
+    pub(crate) unanswered: bool,
     /// Its driver gave up on it, and the next pass resets it.
     pub(crate) renew: bool,
     /// Interfaces whose driver said it waits for nothing but the device's next word, by index.
@@ -158,6 +166,9 @@ impl Device {
     /// [`DeviceFacts::before`].
     pub fn was(&self) -> Option<Claim> {
         self.before
+    }
+    pub fn standing(&self) -> Standing {
+        self.standing
     }
 }
 
@@ -287,6 +298,11 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     seq: u32,
     pub(crate) stats: Stats,
     admission: Admission,
+    /// [`Usb::set_approval`]. Off, a device no row admits is refused.
+    approval: bool,
+    /// [`Usb::set_keyboard`].
+    keyboard: bool,
+    can_ask: bool,
     budget: budget::PortBudget,
     /// `USB_AUTOSUSPEND_MS`. 0: never.
     autosuspend_us: u64,
@@ -393,6 +409,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             core::ptr::addr_of_mut!((*p).seq).write(0);
             core::ptr::addr_of_mut!((*p).stats).write(Stats::default());
             core::ptr::addr_of_mut!((*p).admission).write(Admission::build());
+            core::ptr::addr_of_mut!((*p).approval).write(false);
+            core::ptr::addr_of_mut!((*p).keyboard).write(false);
+            core::ptr::addr_of_mut!((*p).can_ask).write(false);
             core::ptr::addr_of_mut!((*p).budget).write(budget::PortBudget::new());
             core::ptr::addr_of_mut!((*p).autosuspend_us).write(azos_limits::USB_AUTOSUSPEND_MS as u64 * 1000);
             &mut *p
@@ -517,9 +536,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
         let ports = self.root_connect == [0; 4] && self.root_pending == [0; 4];
         let quiet = self.hc.events_read() == self.read_before && self.next_deadline_us().is_none();
-        let devices = self.devices().all(|d| !d.renew && d.hub.is_none_or(|h| h.armed && h.changed & !1 == 0 && h.retry == 0));
+        let devices = self.devices().all(|d| !d.renew && !d.goes_back() && d.hub.is_none_or(|h| h.armed && h.changed & !1 == 0 && h.retry == 0));
         let power = self.power_due_us().is_none_or(|t| t > self.hc.clock().now_us());
-        ports && quiet && devices && power && !self.submissions_wait()
+        ports && quiet && devices && power && !self.submissions_wait() && !self.answer_due()
     }
     /// [`crate::xhci::Xhci::irq_off`].
     pub fn irq_off(&mut self) {
@@ -605,6 +624,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         if !self.hc.resetting() && self.stays_are_back() {
             self.root_ports(reg);
             self.renew_devices(reg);
+            self.put_back(reg);
             self.arm_hubs();
             self.run_job(reg);
             self.power_turn();
@@ -835,6 +855,10 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         if !self.owns(&d, claim) {
             return Err(OpenError::Denied);
         }
+        // A dead controller may still write what the last holder queued: nothing is lent to it again.
+        if self.hc.is_dead() {
+            return Err(OpenError::Fault);
+        }
         // A free slot whose rings the previous holder left empty.
         let id = (0..MAX_PIPES)
             .find(|&i| {
@@ -925,14 +949,14 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             .is_some_and(|ix| d.owner[ix] != 0)
     }
 
-    /// Close a pipe `claim` opened. Queued transfers are dropped and in-flight ones stopped. The buffers are the caller's again on return.
+    /// Close a pipe `claim` opened. Queued transfers are dropped and in-flight ones stopped. On `Ok` the buffers are the caller's again.
+    /// On [`OpenError::NotStopped`] the pipe is closed and its buffers stay the controller's.
     pub fn close_pipe(&mut self, claim: Claim, id: u8) -> Result<(), OpenError> {
         let ix = (id as usize).wrapping_sub(self.first_pipe());
         if ix >= MAX_PIPES || self.pipes[ix].kind != PipeKind::Class || self.pipes[ix].claim != claim {
             return Err(OpenError::NoDevice);
         }
-        self.release_pipe(ix);
-        Ok(())
+        if self.release_pipe(ix) { Ok(()) } else { Err(OpenError::NotStopped) }
     }
 
     /// End the transfer on `stream` of a pipe `claim` opened with streams. Its completion is in the pipe's ring on return, unless the controller went down.
@@ -954,7 +978,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         Ok(())
     }
 
-    pub(crate) fn release_pipe(&mut self, ix: usize) {
+    /// `false`: the controller did not confirm that it stopped. A refused or unanswered stop resets it, and that is a stop too unless it left the controller dead.
+    fn release_pipe(&mut self, ix: usize) -> bool {
         let (slot, dci, dead, is_ctl, inflight) = {
             let p = &self.pipes[ix];
             (p.slot, p.dci, p.dead, p.dci == 1, p.inflight)
@@ -972,6 +997,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             self.drain();
         }
         self.pipes[ix] = Pipe::FREE;
+        !self.hc.is_dead()
     }
 
     fn pipe_done(&mut self, id: u8, d: Done) {
@@ -1045,14 +1071,18 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             (p.slot, p.claim, p.ep_addr)
         };
         let kind = if ep_addr == 0 {
-            let setup = Setup::from_bytes(t.setup);
+            let mut setup = Setup::from_bytes(t.setup);
             if !self.control_allowed(claim, &setup) {
                 return Err(SubmitError::Refused(Status::Denied));
             }
             if t.len < setup.length as u32 {
                 return Err(SubmitError::Refused(Status::Invalid));
             }
-            TdKind::Control { setup: t.setup, buf: t.buf, len: setup.length, dir_in: setup.is_in() }
+            // Configuration 0 of a claim is the one its device is in, wherever the device lists it.
+            if setup.kind() == 0 && setup.request == desc::REQ_GET_DESCRIPTOR && setup.value == (desc::DT_CONFIG as u16) << 8 {
+                setup.value |= self.device(slot).map_or(0, |d| d.config.index as u16);
+            }
+            TdKind::Control { setup: setup.to_bytes(), buf: t.buf, len: setup.length, dir_in: setup.is_in() }
         } else {
             let want_in = ep_addr & 0x80 != 0;
             if (t.dir == Dir::In) != want_in {
@@ -1090,7 +1120,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     pub(crate) fn reap_pipes(&mut self, slot: u8) {
         for ix in 0..MAX_PIPES {
             if self.pipes[ix].kind != PipeKind::Free && self.pipes[ix].slot == slot {
-                self.release_pipe(ix);
+                // The class driver frees its buffers itself; a dead controller's are kept ([`Memory::quarantine`]).
+                let _ = self.release_pipe(ix);
             }
         }
     }
@@ -1173,6 +1204,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Host<'q> for Usb<'q, R, M, C> {
             tier: d.tier,
             composite_conflict: d.config.interfaces().iter().any(|i| conflicting(i.class)),
             before: d.before,
+            unlisted: d.standing.unlisted(),
+            approved: matches!(d.standing, Standing::Approved { .. }),
             route: d.route,
             serial: d.serial,
             named: d.config.interfaces().iter().any(|i| {
@@ -1192,8 +1225,10 @@ pub enum OpenError {
     Busy,
     /// Isochronous OUT, or a transfer type other than bulk, interrupt or isochronous.
     Unsupported,
-    /// The controller refused the endpoint.
+    /// The controller refused the endpoint, or is dead.
     Fault,
+    /// The controller did not confirm that the pipe stopped.
+    NotStopped,
 }
 
 enum SubmitError {
@@ -1272,7 +1307,7 @@ impl<R: Regs, M: Memory, C: Clock> UsbDevice for Session<'_, '_, R, M, C> {
             Err(OpenError::Denied) => Out::new(DENIED, 0),
             Err(OpenError::Busy) => Out::new(BUSY, 0),
             Err(OpenError::Unsupported) => Out::new(UNSUPPORTED, 0),
-            Err(OpenError::Fault) => Out::new(FAULT, 0),
+            Err(OpenError::Fault | OpenError::NotStopped) => Out::new(FAULT, 0),
         }
     }
 
@@ -1293,6 +1328,7 @@ impl<R: Regs, M: Memory, C: Clock> UsbDevice for Session<'_, '_, R, M, C> {
         let Ok(pipe) = u8::try_from(pipe) else { return Out::new(BAD_ARGUMENT, 0) };
         match self.usb.close_pipe(self.claim, pipe) {
             Ok(()) => Out::new(OK, 0),
+            Err(OpenError::NotStopped) => Out::new(FAULT, 0),
             Err(_) if self.usb.claim_device(self.claim).is_none() => Out::new(GONE, 0),
             Err(_) => Out::new(NO_RESOURCE, 0),
         }

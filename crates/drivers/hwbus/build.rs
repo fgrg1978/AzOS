@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! Build fails if two native drivers claim overlapping patterns. A foreign driver's table is built by that environment, never here.
+//! Build fails if two native drivers claim overlapping patterns.
 
 use std::env;
 use std::fmt::Write as _;

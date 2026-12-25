@@ -631,6 +631,31 @@ fn init_solicits_routers_and_an_advertisement_configures_a_global_address() {
     assert_eq!(ipv6::ipv6_source_for(&FE80_PEER), Some(before), "a link-local one from the link-local");
 }
 
+/// `::1` and an IPv4 address in IPv6 form are refused by name with a global address and a router at hand, and nothing is sent. The envelope takes both for local and is not asked.
+#[test]
+fn local_forms_never_leave() {
+    use super::socket::{self, SockAddr6, WireAddr};
+    use azos_abi::net::SocketKind;
+    let _g = v4_begin();
+    inbound::reset();
+    ipv6::ipv6_init(&OUR_MAC);
+    slaac_up(ra_with_prefix(3600, 1800));
+    assert!(ipv6::ipv6_global().is_some());
+    for ip in [ipv6::LOOPBACK, addr(0, 0, 0, 0, 0, 0xFFFF, 0x7F00, 1), addr(0, 0, 0, 0, 0, 0xFFFF, 0x0A00, 0x0202)] {
+        raw::reset();
+        assert_eq!(ipv6::ipv6_source_for(&ip), None, "{ip:02x?}");
+        assert_eq!(ipv6::udpv6_send(&ip, 1000, 2000, b"x"), -1);
+        assert!(tcp::TcpHandle::connect(ip, 80, 0).is_none());
+        let to = WireAddr::V6(SockAddr6 { port: 80, addr: ip });
+        for kind in [SocketKind::TCP6, SocketKind::UDP6] {
+            let fd = socket::socket_create(kind);
+            assert_eq!(socket::socket_connect_wire_with_yield(fd, &to, 0, socket::NO_DEADLINE, || {}), socket::NOT_DELIVERED);
+            socket::socket_close(fd);
+        }
+        assert_eq!(raw::count(), 0, "{ip:02x?} left by the NIC");
+    }
+}
+
 #[test]
 fn an_advertisement_that_could_not_come_from_this_link_changes_nothing() {
     let _g = v4_begin();

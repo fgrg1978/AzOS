@@ -21,6 +21,8 @@ const ASK_MS: u64 = azos_limits::BLK_INSTALL_ASK_S as u64 * 1000;
 struct Up {
     question: Question,
     blank: Blank,
+    /// When it comes down, ms.
+    until: u64,
 }
 
 /// Taken after the USB gate's lock, never before it.
@@ -31,7 +33,7 @@ static PAUSE: SpinLock<Pause> = SpinLock::new(Pause::new());
 /// Before the hooks are sealed.
 pub(super) fn install() {
     if install::ON {
-        azos_syscall::block_host::set_install_hooks(show, look, erased);
+        azos_syscall::block_host::set_install_hooks(show, look, erased, opened);
         if azos_limits::BLK_INSTALL_USED_WEAKER {
             kprintln!("[DISK] an installer may do more to a disk with data than this security level has by default");
             let bus = DeviceBus::InstallTarget.code();
@@ -87,21 +89,22 @@ fn show(blank: &Blank) -> Result<(), u32> {
         return Err(outcome::NOT_READY);
     }
     let code = azos_drv_input::vouch::digits(u64::from_le_bytes(random));
-    let (path, id, mb) = (blank.name.path, blank.name.id, blank.sectors / 2048);
+    let (path, id, tag, mb) = (blank.name.path, blank.name.id, blank.name.tag(), blank.sectors / 2048);
     let place = Text::<40>::of(format_args!("{path}, {mb} MB"));
     let which = Text::<40>::of(format_args!("{id}"));
-    let (heading, ask): (&[u8], &str) = match (blank.used, blank.opens) {
-        (false, _) => (b"Install the system on this blank disk?", "Install the system on"),
-        (true, false) => (b"ERASE ALL DATA on this disk?", "ERASE ALL DATA on"),
-        (true, true) => (b"ERASE ALL DATA here and install?", "ERASE ALL DATA and install the system on"),
+    // The tag is what the installer's list calls the disk.
+    let (heading, ask) = match (blank.used, blank.opens) {
+        (false, _) => (Text::<40>::of(format_args!("Install on the blank disk {tag}?")), "Install the system on"),
+        (true, false) => (Text::of(format_args!("ERASE ALL DATA on the disk {tag}?")), "ERASE ALL DATA on"),
+        (true, true) => (Text::of(format_args!("ERASE ALL DATA of {tag} and install?")), "ERASE ALL DATA and install the system on"),
     };
-    let line = Text::<256>::of(format_args!(
-        "\n[TRUSTED] {ask} the disk {path}, {id}, {mb} MB{}? To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
+    let line = Text::<288>::of(format_args!(
+        "\n[TRUSTED] {ask} the disk {path}, {id}, {mb} MB, listed as {tag}{}? To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
         if blank.used { "" } else { ", which is blank" },
         core::str::from_utf8(&code).unwrap_or("?"),
     ));
     let shown = trusted_screen::show(
-        &[heading, place.bytes(), which.bytes(), b"Yes: type this with Ctrl+Alt held", &trusted_screen::spaced(&code)],
+        &[heading.bytes(), place.bytes(), which.bytes(), b"Yes: type this with Ctrl+Alt held", &trusted_screen::spaced(&code)],
         line.bytes(),
     );
     if !shown {
@@ -109,7 +112,8 @@ fn show(blank: &Blank) -> Result<(), u32> {
         return Err(outcome::NOT_READY);
     }
     KEYS.watch(true);
-    *up = Some(Up { question: Question::new(code, now.saturating_add(ASK_MS)), blank: *blank });
+    let until = now.saturating_add(ASK_MS);
+    *up = Some(Up { question: Question::new(code, until), blank: *blank, until });
     record(&blank.name, if blank.used { InstallWhy::EraseAsked } else { InstallWhy::Asked });
     Ok(())
 }
@@ -127,20 +131,20 @@ fn look() {
         Verdict::Waiting if asked => return,
         verdict => asked && verdict == Verdict::Yes,
     };
-    let blank = u.blank;
+    let (blank, until) = (u.blank, u.until);
     *up = None;
     KEYS.watch(false);
     trusted_screen::clear();
     drop(up);
     PAUSE.lock().answered(yes, now);
-    install::answer(blank.question, yes);
-    let (why, what) = match install::answered() {
+    // The task that asked looks at the disk again, or erases it, and `opened` or `erased` hears how that ended.
+    if install::answer(blank.question, yes, until) {
+        return;
+    }
+    let (why, what) = match yes {
         _ if !asked => (InstallWhy::AskerEnded, "left alone, the program that asked ended"),
-        _ if !yes => (InstallWhy::Refused, "left alone, nobody said yes"),
-        // The task that asked erases it, and `erased` hears how that ended.
-        Answer::Waiting | Answer::Erasing(_) | Answer::Erased(_) | Answer::Open if blank.used => return,
-        Answer::Open => (InstallWhy::Opened, OPENED),
-        _ => (InstallWhy::Refused, "gone"),
+        false => (InstallWhy::Refused, "left alone, nobody said yes"),
+        true => (InstallWhy::Changed, "gone"),
     };
     record(&blank.name, why);
     kprintln!("[DISK] {}, {}: {}", blank.name.path, blank.name.id, what);
@@ -148,19 +152,27 @@ fn look() {
 
 const OPENED: &str = "opened for the installer, a person said yes";
 
+fn opened(name: &DiskName, open: bool) {
+    let (why, what) = match open {
+        true => (InstallWhy::Opened, OPENED),
+        false => (InstallWhy::Changed, "NOT opened, though a person said yes: another disk is in its place, or something is written on it by now"),
+    };
+    record(name, why);
+    kprintln!("[DISK] {}, {}: {}", name.path, name.id, what);
+}
+
 fn erased(name: &DiskName, how: Erase) {
     let (why, what) = match how {
         Erase::Whole => (InstallWhy::ErasedWhole, "erased, a person said yes: all of it, by the disk itself, and what it held is gone"),
         Erase::Edges => (InstallWhy::Erased, "erased, a person said yes: its tables alone, the disk has no command that erases it and nothing else"),
         Erase::EdgesOnly => (InstallWhy::ErasedEdgesOnly, "erased, a person said yes: its tables ALONE. The disk's own erase failed, or what it held may still be there"),
-        Erase::Failed => (InstallWhy::EraseFailed, "not erased: it did not take the zeros, or the kernel uses it"),
+        Erase::Failed => (InstallWhy::EraseFailed, "not erased: the yes was too old, it is another disk, it did not take the zeros, or the kernel uses it"),
     };
     record(name, why);
     kprintln!("[DISK] {}, {}: {}", name.path, name.id, what);
     // One yes was for both.
     if how != Erase::Failed && install::answered() == Answer::Open {
-        record(name, InstallWhy::Opened);
-        kprintln!("[DISK] {}, {}: {OPENED}", name.path, name.id);
+        opened(name, true);
     }
 }
 

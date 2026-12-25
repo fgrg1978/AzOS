@@ -432,6 +432,14 @@ class Image:
             raise VolError("block %d fails its checksum" % blk)
         return b
 
+    @staticmethod
+    def known(rec, owner):
+        """Refuse a record with a kind or a reserved word this tool does not read."""
+        if rec[52] > KIND_TABLE:
+            raise VolError("unsupported kind of inode %d" % owner)
+        if any(rec[58:64]):
+            raise VolError("unsupported flags of inode %d" % owner)
+
     def extents(self, rec, owner, used):
         """All extents of an inode record, walking its tree."""
         level, count = rec[53], struct.unpack_from("<H", rec, 54)[0]
@@ -496,6 +504,7 @@ def verify(image, verity_root=None):
     sb = img.sb
     used = set(range(img.geo.data_start))
     itable = sb["itable"]
+    img.known(itable, 0)
     if itable[52] != KIND_TABLE:
         raise VolError("inode table record is not a table")
     size = struct.unpack_from("<Q", itable, 8)[0]
@@ -508,6 +517,7 @@ def verify(image, verity_root=None):
         rec = table[ino * INODE_SIZE:(ino + 1) * INODE_SIZE]
         if struct.unpack_from("<Q", rec, 0)[0] != ino:
             raise VolError("inode %d: record carries another number" % ino)
+        img.known(rec, ino)
         if rec[52] != KIND_FREE:
             recs[ino] = rec
     listing = {}

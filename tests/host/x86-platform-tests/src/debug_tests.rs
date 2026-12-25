@@ -94,6 +94,17 @@ fn handlers_disarm_first() {
     assert_eq!(mc.iter().filter(|l| *l == "cpu::debug::resume(armed);").count(), 2, "both ways out: {mc:?}");
 }
 
+/// Every way into ring 3 of a new image or thread asks what it is held to, after the FP state that carries the answer is its own.
+/// **Mutation.** Drop the call in `x86_64_enter_user_forked`, where a spawned image enters: red.
+#[test]
+fn fresh_images_start_marked() {
+    assert_eq!(TRAP.matches("fp::start_image(").count(), 2);
+    assert_eq!(TRAP.matches("fp::discard_current(").count(), 0);
+    let child = body(TRAP, "pub unsafe extern \"C\" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *const azos_sched::UserRegs) -> ! {");
+    let adopt = child.iter().position(|l| l == "fp::adopt(&regs.fp);").expect("the child takes its state");
+    assert!(child[adopt + 1].starts_with("fp::start_child("), "{child:?}");
+}
+
 /// Every CPU starts with nothing armed, whatever the firmware left.
 #[test]
 fn each_cpu_clears_debug_registers() {

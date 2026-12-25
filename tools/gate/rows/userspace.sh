@@ -12,54 +12,28 @@ host_job mutant_row "libsys: refused kick forgotten canary" libsys-kick-forgotte
 gate_rows_entropy_process_row() {
 # ABITEST reads the one-byte mode from its private disk. The two boots
 # differ only in virtio-rng, so a permissive weak draw cannot pass as strong.
-# C, G and H boot a C program linked with relibc instead: random, stackguard (its
-# main runs past the stack and must fault) and its canary, which stays inside.
-# F and N run the C probe as a deferred row of the signed topology that its package fills (F), or that
-# a package naming another digest cannot fill (N: the row waits and the probe never runs).
-entropy_process_row() { # <label> <isa> <S|W|C|G|H|F|N>
+entropy_process_row() { # <label> <isa> <S|W>
     local isa="$2" mode="$3" base="$ROW_DIR/process-random-$2-$3" rng=no
     local sel="CONFIG_ENTROPY_CPU_SOURCE_OFF=y,CONFIG_ENTROPY_JITTER_SOURCE_OFF=y,CONFIG_ENTROPY_SEED_SOURCE_OFF=y"
     local ENTSEED_RV_KERNEL="$base.kernel" ENTSEED_A64_IMG="$base.kernel"
     local stop='\[ABITEST\] (ALL PASSED|FAILED:)'
     local src="$AZOS_OUT/build/disk-abitest.img" marker='strict unseeded draw refused intact'
     local -a devices=()
-    local cfg="$PRIMARY_CONFIG" prog=""
-    case "$mode" in C|F|N) prog=random ;; G) prog=stackguard ;; H) prog=stackguard_shallow ;; esac
     [ "$isa" = x86_64 ] || sel="$sel,CONFIG_ENTROPY_DT_SEED_OFF=y"
     sel="$sel,CONFIG_ENTROPY_UNSEEDED_WAIT_MS=50"
     if [ "$mode" != W ]; then
         rng=yes; devices=(-device virtio-rng-device); marker='parent rekeys from its held Entropy handle'
     fi
-    [ -n "$prog" ] && relibc_missing "$1" && return 0
     printf "  %-26s" "${1}..."
     case "$isa" in
         riscv64) kbuild "qemu,$sel" && cp "$KERNEL" "$base.kernel" ;;
-        aarch64) cfg="$AARCH64_CONFIG"; src="$AZOS_OUT/build/disk-aarch64-abitest.img"
+        aarch64) src="$AZOS_OUT/build/disk-aarch64-abitest.img"
                  a64_kbuild "qemu,$sel" && cp "$A64_IMG" "$base.kernel" ;;
-        x86_64) cfg="$AZOS_OUT/build/x86_64-$(gate_defc x86 "$sel").config"; src="$AZOS_OUT/build/disk-x86_64-abitest.img"
+        x86_64) src="$AZOS_OUT/build/disk-x86_64-abitest.img"
                 x86_kbuild "$sel" "$base.kernel" ;;
     esac || { bad; echo "      could not prepare $isa kernel"; return; }
-    local fixture=""
-    case "$mode" in F) fixture=fill ;; N) fixture=bad-filler ;; esac
-    if [ -n "$prog" ]; then
-        case "$isa" in
-            riscv64) src="$AZOS_OUT/build/disk-drv.img" ;;
-            aarch64) src="$AZOS_OUT/build/disk-aarch64-drv.img" ;;
-            x86_64) src="$AZOS_OUT/build/disk-x86_64.img" ;;
-        esac
-        stop='random: getrandom, getentropy and EINVAL ok'
-        case "$mode" in
-            G|H) stop='stackguard: NO FAULT|\[PAGE FAULT\] Killing user task' ;;
-            N) stop='\[DRVLAUNCH\] CPROBE.ELF waits for its image \(install = deferred\)' ;;
-        esac
-        row_disk "$src" "$base.fat" &&
-            bash tools/gate/relibc_package_disk.sh "$isa" "$base.fat" "$base.img" "$cfg" "$sel" "$prog" $fixture >"$base.fixture.log" 2>&1 ||
-            { bad; echo "      relibc disk preparation failed: $base.fixture.log"; return; }
-        rm -f "$base.fat"
-    else
-        row_disk "$src" "$base.img" && printf '%s' "$mode" | mcopy -o -i "$base.img" - ::ENTROPY.TST ||
-            { bad; echo "      could not prepare $isa ABITEST disk"; return; }
-    fi
+    row_disk "$src" "$base.img" && printf '%s' "$mode" | mcopy -o -i "$base.img" - ::ENTROPY.TST ||
+        { bad; echo "      could not prepare $isa ABITEST disk"; return; }
     par_ready
     if [ "$isa" = x86_64 ]; then
         x86_qemu "$base.kernel" "$base.log" 150 "$stop|KERNEL PANIC|\[X86-TRAP\]" -smp 2 \
@@ -72,27 +46,7 @@ entropy_process_row() { # <label> <isa> <S|W|C|G|H|F|N>
     if grep -aqE 'KERNEL PANIC|\[FATAL\]|AARCH64-TRAP\] unhandled|\[X86-TRAP\]|\[ABITEST\]  FAIL' "$base.log"; then
         bad; echo "      guest fault: $base.log"; return
     fi
-    if [ "$mode" = N ]; then
-        if grep -aqE "$stop" "$base.log" && ! grep -aqF 'random: getrandom, getentropy and EINVAL ok' "$base.log"; then ok; rm -f "$base.log"
-        else bad; echo "      the row a package could not fill started or never waited: $base.log"; fi
-    elif [ "$mode" = F ]; then
-        if grep -aqF "$stop" "$base.log" &&
-           grep -aqF '[PKG] 1 package(s) applied: 1 row(s) merged into the topology (in deferred rows)' "$base.log" &&
-           ! grep -aqF 'waits for its image' "$base.log"; then ok; rm -f "$base.log"
-        else bad; echo "      the filled row did not run, or the apply did not count the fill: $base.log"; fi
-    elif [ "$mode" = C ]; then
-        if grep -aqF "$stop" "$base.log"; then ok; rm -f "$base.log"
-        else bad; echo "      missing relibc random result: $base.log"; fi
-    elif [ -n "$prog" ]; then
-        local faulted=no
-        grep -aqF 'stackguard: descending' "$base.log" && ! grep -aqF 'stackguard: NO FAULT' "$base.log" &&
-            grep -aqE '\[PAGE FAULT\] CPU [0-9]+ - write at .*task=CPROBE' "$base.log" &&
-            grep -aqF 'stack: below the stack this image asked for' "$base.log" && faulted=yes
-        if [ "$mode" = G ] && [ "$faulted" = yes ]; then ok; rm -f "${base:?}.log"
-        elif [ "$mode" = H ] && [ "$faulted" = no ] && grep -aqF 'stackguard: NO FAULT' "$base.log"; then
-            ok; echo "      canary caught: no fault reported"; rm -f "${base:?}.log"
-        else bad; echo "      stackguard: faulted=$faulted; log kept: $base.log"; fi
-    elif grep -aqF '[ABITEST]   ok   three distinct process streams' "$base.log" &&
+    if grep -aqF '[ABITEST]   ok   three distinct process streams' "$base.log" &&
          grep -aqF "[ABITEST]   ok   $marker" "$base.log" &&
          grep -aqF '[ABITEST] ALL PASSED' "$base.log"; then
         ok; rm -f "$base.log"
@@ -1045,9 +999,6 @@ par_row orphan_row "aarch64 orphans late adopter"    arm qemu,orphan-late-adopte
 gate_rows_aarch64_process_random_rekey() {
 par "aarch64: process random rekey" entropy_process_row "aarch64: process random rekey" aarch64 S
 par "aarch64: process random strict refusal" entropy_process_row "aarch64: process random strict refusal" aarch64 W
-par "aarch64: relibc random" entropy_process_row "aarch64: relibc random" aarch64 C
-par "aarch64: relibc stack guard" entropy_process_row "aarch64: relibc stack guard" aarch64 G
-par "aarch64: relibc stack guard canary" entropy_process_row "aarch64: relibc stack guard canary" aarch64 H
 } # gate rows
 
 # gate-slot: power_off_durable_row 10
@@ -1081,7 +1032,7 @@ power_off_durable_row() { # power_off_durable_row <riscv64|aarch64> <pass|canary
     fi
     row_disk "$dsrc" "$disk" || { bad; echo "      could not prepare $disk from $dsrc"; return; }
     par_ready
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     if [ "$isa" = riscv64 ]; then
         "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -no-reboot -smp 2 \
             -global virtio-mmio.force-legacy=false ${app:+-append "$app"} \
@@ -1369,9 +1320,6 @@ gate_rows_shell_answers_help() {
 gate_rows_riscv64_process_random_rekey() {
     par "riscv64: process random rekey" entropy_process_row "riscv64: process random rekey" riscv64 S
     par "riscv64: process random strict refusal" entropy_process_row "riscv64: process random strict refusal" riscv64 W
-    par "riscv64: relibc random" entropy_process_row "riscv64: relibc random" riscv64 C
-    par "riscv64: relibc stack guard" entropy_process_row "riscv64: relibc stack guard" riscv64 G
-    par "riscv64: relibc stack guard canary" entropy_process_row "riscv64: relibc stack guard canary" riscv64 H
 } # gate rows
 
 # gate-slot: rv_captest_group 10
@@ -1530,9 +1478,6 @@ gate_rows_cap_denial_record_scenario() {
 gate_rows_x86_64_process_random_rekey() {
     par "x86_64: process random rekey" entropy_process_row "x86_64: process random rekey" x86_64 S
     par "x86_64: process random strict refusal" entropy_process_row "x86_64: process random strict refusal" x86_64 W
-    par "x86_64: relibc random" entropy_process_row "x86_64: relibc random" x86_64 C
-    par "x86_64: relibc stack guard" entropy_process_row "x86_64: relibc stack guard" x86_64 G
-    par "x86_64: relibc stack guard canary" entropy_process_row "x86_64: relibc stack guard canary" x86_64 H
 } # gate rows
 
 # gate-slot: x86_user_shell_row 70
@@ -1736,18 +1681,6 @@ gate_rows_seccomp_renamed_scenario() {
     par "seccomp: replaced image is refused" seccomp_replaced_scenario
 } # gate rows
 
-# gate-slot: relibc_hello_row 10
-gate_rows_relibc_hello_row() {
-    relibc_hello_row() { # relibc_hello_row <ushell_row args>, after relibc_ready
-        relibc_missing "$1" && return 0
-        case "${RELIBC_STATE:-}" in
-            yes) ;;
-            *) printf "  %-26s" "${1}..."; bad; echo "      ${RELIBC_STATE:-relibc_ready did not run}"; return ;;
-        esac
-        ushell_row "$@"
-    }
-} # gate rows
-
 # gate-slot: sh_prompt_exclusive_reader_ush_isa 10
 gate_rows_sh_prompt_exclusive_reader_ush_isa() {
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: prompt + exclusive reader ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
@@ -1920,7 +1853,8 @@ find /fat/Q1 | wc
 chmod 644 /fat/Q1/F.TXT" 300 \
             "3 3 30" "2 2 10" "PLUM" "2 2 22" "chmod: files have no mode bits"
         # What a person types every day, each command with the answer it gives; then each one asked wrongly, which it says. The lines
-        # carry none of the answers. The same rows run on x86_64 below.
+        # carry none of the answers, and no kernel line does: the canary types the same words, what programs write to the console is
+        # lost (runtime canary `console-answer-lost`), and not one answer may be there. The same rows run on x86_64 below.
         ush_daily="mkdir /fat/DAY
 cd /fat/DAY
 pwd > P.TXT
@@ -1937,24 +1871,53 @@ cat M.TXT | wc
 du -b M.TXT | wc
 df
 mkdir SUB
+ls
 rmdir SUB
 find . -type d | wc
 echo xyz | tee A.TXT | wc
 echo one:two | cut -d : -f 2 | tr a-z A-Z
 basename /q/leaf.txt .txt | tr a-z A-Z
-dirname /ab/cd | tr a-z A-Z
+dirname /twig/leafy | tr a-z A-Z
 printf '<%04d>\n' 42
 type touch
+args one two
 uptime > U.TXT
 cut -d ' ' -f 1,3 U.TXT | tr ' ' =
 false
-echo rc=\$?
+echo false=\$?
 true
-echo rc=\$?
+echo true=\$?
 help"
+        ush_daily_says=("1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "SUB/" "1 1 2" "1 1 4" "TWO" "LEAF" "/TWIG" "<0042>"
+            "COREUTIL.ELF applet" "argv[2]=two" "up=s" "false=1" "true=0" "basic utilities (COREUTIL.ELF)")
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
-            "$ush_daily" 300 \
-            "1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "1 1 2" "1 1 4" "TWO" "LEAF" "/AB" "<0042>" "COREUTIL.ELF applet" "up=s" "rc=1" "rc=0" "basic utilities (COREUTIL.ELF)"
+            "$ush_daily" 300 "${ush_daily_says[@]}"
+        USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
+            par_row ushell_row "sh: daily commands, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "$ush_daily" 300 "${ush_daily_says[@]}"
+        # What the commands from uutils do that ours never did, and that each still gets its folder: `cat` reads in it, `pwd` names
+        # it, `true` starts inside a jail it is not lent, and `type` names an image of the command's own.
+        ush_uutils_each="mkdir /fat/UU
+cd /fat/UU
+seq 3 > N.TXT
+cat -n N.TXT | wc
+basename -a /q/oak7 /q/elm7 | tr a-z A-Z
+dirname /twig/leafy /bough/leaf | tr a-z A-Z
+pwd -P | tr a-z A-Z
+jail /fat/UU true | wc
+type basename
+cat NONE.TXT | wc
+dirname
+echo bad=\$?"
+        ush_uutils_each_says=("3 6 27" "OAK7" "ELM7" "/TWIG" "/BOUGH" "/FAT/UU" "0 0 0" "BASENAME.ELF applet" "cat: NONE.TXT: No such file or directory"
+            "dirname: missing operand" "bad=1")
+        # covers: CONFIG_UUTILS_EACH boot test
+        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
+        # covers: CONFIG_UUTILS_EACH red
+        USH_NONE=1 USH_QEMU_EXTRA="-append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
+            par_row ushell_row "sh: commands from uutils canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: daily commands canary ($ush_isa)" "$ush_isa" "$ush_feat,coreutil-write-canary" FAIL \
             "mkdir /fat/DAY
 cd /fat/DAY
@@ -1964,7 +1927,9 @@ seq 3 > N.TXT
 mv N.TXT M.TXT
 rmdir /fat/DAY
 echo xyz | tee A.TXT | wc" 200 "Type: file"
-        # What the machine says of itself. The clock is put on a date of its own, so that `date` is right for one reason only.
+        # What the machine says of itself, and what a person sets on it. The clock is put on a date of its own, so that `date` is right
+        # for one reason only. The sound card is QEMU's, played to nobody. This machine has no swap row, guest or named host to show:
+        # `swapon`, `swapoff`, `vm` and `host` are here for their complaint, which the canary loses too.
         ush_machine="fsck 0
 ntp
 log -n 3 | cut -c 1 | wc
@@ -1975,10 +1940,37 @@ grep 'step 18' /fat/H.TXT | cut -d ' ' -f 2,3 | tr a-z A-Z
 sleep 3 &
 jobs
 wait
-echo waited=\$?"
-        USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: the machine's own commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
-            "$ush_machine" 300 \
-            "volume 0: clean" "client " "3 3 6" "clock: stepped to unix second" "2027-01-15 08:0" "STEP 1800000000" "running, tids" "waited=0"
+echo waited=\$?
+echo quince > /fat/S1.TXT
+cp /fat/S1.TXT /fat/S2.TXT
+head -n 1 /fat/S2.TXT | tr a-z A-Z
+rm /fat/S2.TXT
+cat /fat/S2.TXT
+swapon NONE
+swapoff NONE
+vm x
+host
+ps
+inspect metrics/wake
+why
+why woke 3
+tracectl info
+input status
+beep
+power sched_hz 200
+config set log_level 2
+config get log_level"
+        ush_machine_says=("volume 0: clean" "exchanges, " "3 3 6" "stepped to unix second 1800000000" "2027-01-15 08:0" "STEP 1800000000"
+            "running, tids" "waited=0" "QUINCE" "/fat/S2.TXT: no such file" "  TID  PPID PRI S NAME"
+            're:^ *[0-9]+ +[0-9]+ +[0-9]+ [A-Z] TERMD\.ELF' 're:^metrics/wake/total = [1-9]' "decisions since boot (why <id> for the chain)"
+            "wakes since boot, " 're:cpus=[0-9]+ entries=[0-9]+ policy=' "sak 0 pending 0" "12 of 12 periods played" "sched_hz set 200" "log_level=2")
+        ush_sound="-audiodev none,id=a -device virtio-sound-device,audiodev=a"
+        USH_QEMU_EXTRA="$ush_sound" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" \
+            par_row ushell_row "sh: the machine's own commands ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
+            "$ush_machine" 420 "${ush_machine_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage"
+        USH_NONE=1 USH_QEMU_EXTRA="$ush_sound -append canary=console-answer-lost" USH_FORBID="$RECOVERY_PROMPT_RE" \
+            par_row ushell_row "sh: the machine's own commands, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
+            "$ush_machine" 420 "${ush_machine_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage"
         ush_wrong="cp
 mv
 touch
@@ -2014,12 +2006,41 @@ swapon
 swapoff
 sleep x
 cd /fat/NONE
-take %9"
+take %9
+inspect -z
+vm x
+why x
+config x
+echo config=\$?
+kill abc
+cat /fat/NONE
+echo cat=\$?
+ls /fat/NONE
+type zz
+wc < /fat/NONE
+args > /fat/NONE/A
+echo x > /fat/NONE/E
+false > /fat/NONE/F
+true > /fat/NONE/T"
+        # `args`, `echo`, `false` and `true` take any word: what can be wrong is where their answer goes.
         # covers: cmd:cd bad
         # covers: cmd:take bad
+        # covers: cmd:config bad
+        # covers: cmd:kill bad
+        # covers: cmd:cat bad
+        # covers: cmd:ls bad
+        # covers: cmd:type bad
+        # covers: cmd:wc bad
+        # covers: cmd:args bad
+        # covers: cmd:echo bad
+        # covers: cmd:false bad
+        # covers: cmd:true bad
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
             "$ush_wrong" 300 \
-            "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job"
+            "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job" \
+            "inspect: usage" "vm: usage" "why: unknown command" "usage: config get <key>" "config=2" "abc: not a TID or %job" "/fat/NONE: no such file" "cat=1" \
+            "/fat/NONE: no such directory" "zz: command not found" "/fat/NONE: cannot open for reading" "/fat/NONE/A: cannot open for writing" \
+            "/fat/NONE/E: cannot open for writing" "/fat/NONE/F: cannot open for writing" "/fat/NONE/T: cannot open for writing"
         # Without the write trees in COREUTIL.ELF's row the same lines make nothing.
         USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: basic utilities canary ($ush_isa)" "$ush_isa" "$ush_feat,coreutil-write-canary" FAIL \
             "mkdir -p /fat/Q1/A/B
@@ -2526,18 +2547,6 @@ echo after-storm \$?" 120 \
                 "lxthr: fork storm: every child kept its own copy FAIL" "after-storm 1"
 } # gate rows
 
-# gate-slot: relibc_hello_runs_ush_isa 10
-gate_rows_relibc_hello_runs_ush_isa() {
-        USH_DISK=relibc USH_FORBID="$RECOVERY_PROMPT_RE|SECCOMP|PAGE FAULT" par_row relibc_hello_row "relibc: hello runs ($ush_isa)" "$ush_isa" "$ush_feat,spawn-log,relibc-hello-test" PASS \
-            "helloc a b
-echo after-helloc \$?" 120 \
-            "row=HELLOC.ELF" "Hello from C on AzOS (relibc), argc=3" "argv[1] = a" "argv[2] = b" "page size: sysconf 4096, getpagesize 4096" "after-helloc 0"
-        USH_DISK=relibc USH_FORBID="$RECOVERY_PROMPT_RE|SECCOMP|PAGE FAULT|argc=3|argv\[1\] = a|argv\[2\] = b" par_row relibc_hello_row "relibc: hello canary ($ush_isa)" "$ush_isa" "$ush_feat,spawn-log,relibc-hello-test" PASS \
-            "helloc
-echo after-helloc \$?" 120 \
-            "row=HELLOC.ELF" "Hello from C on AzOS (relibc), argc=1" "argv[0] = " "after-helloc 0"
-} # gate rows
-
 # gate-slot: linux_fork_child_mprotect_is_private_ush_isa 30
 gate_rows_trace_producer_index_canary_ush_isa() {
         USH_SMP=4 USH_QEMU_EXTRA='-icount shift=0,sleep=off' USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "trace: producer-index canary ($ush_isa)" "$ush_isa" "$ush_feat,trace-producer-canary" FAIL \
@@ -2717,7 +2726,7 @@ gate_rows_ush_safe_mode_row() {
         fi
         for n in 1 2 3 4; do
             log="$CI_LOG_DIR/ush-safe-mode-$tag-boot$n.log"
-            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            qemu_wait
             if [ "$isa" = rv ]; then
                 par_ready
                 "$QEMU_RV" -machine virt -nographic -bios default -kernel "$KERNEL" -no-reboot -smp 4 \
@@ -2801,7 +2810,7 @@ gate_rows_generic_boot_row() {
             [ -f "$elf" ] || { bad; echo "      no Generic kernel at $elf (build row failed?)"; return; }
             cp "$elf" "$img"; row_disk $AZOS_OUT/build/disk-abitest.img "$disk"
             par_ready   # the wait below happens in the job, not in the gate
-            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            qemu_wait
             par_ready
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$img" -smp 4 \
                 -global virtio-mmio.force-legacy=false \
@@ -2822,7 +2831,7 @@ gate_rows_generic_boot_row() {
             fi
             row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk"
             par_ready   # the wait below happens in the job, not in the gate
-            while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+            qemu_wait
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
                 -kernel "$img" -global virtio-mmio.force-legacy=false \
@@ -3012,16 +3021,23 @@ par -s "release: reboot keeps a written file (server x86_64) canary" release_dur
 
 # gate-slot: boot_x86_64_desktop_reaches_the_shell 20
 gate_rows_sh_daily_commands_x86() {
-    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands (x86)" x86 "" PASS \
-        "$ush_daily" 300 \
-        "1 1 9" "/FAT/DAY" "Type: file" "2 2 4" "3 3 6" "6 6 12" "1 2 9" "USE%" "1 1 2" "1 1 4" "TWO" "LEAF" "/AB" "<0042>" "COREUTIL.ELF applet" "up=s" "rc=1" "rc=0" "basic utilities (COREUTIL.ELF)"
-    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: the machine's own commands (x86)" x86 "" PASS \
-        "$ush_machine" 300 \
-        "volume 0: clean" "client " "3 3 6" "clock: stepped to unix second" "2027-01-15 08:0" "STEP 1800000000" "running, tids" "waited=0"
-    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said (x86)" x86 "" PASS \
+    # The gate's x86_64 cell, whose shell is as open as the other two ISAs': the desktop preset locks its console, and there these
+    # tools hold no right to write on the volume, set the clock or read the machine.
+    local ush_x86_def="$GATE_CELLS/$GATE_DEFC_X86.config"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: daily commands (x86)" x86 "" PASS \
+        "$ush_daily" 300 "${ush_daily_says[@]}"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils (x86)" x86 "" PASS \
+        "$ush_uutils_each" 240 "${ush_uutils_each_says[@]}"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" USH_QEMU_EXTRA="-global virtio-mmio.force-legacy=false $ush_sound" \
+        par_row ushell_row "sh: the machine's own commands (x86)" x86 "" PASS \
+        "$ush_machine" 420 "${ush_machine_says[@]}" "swapon: " "swapoff: " "vm: usage" "host: usage"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: wrong arguments are said (x86)" x86 "" PASS \
         "$ush_wrong" 300 \
-        "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job"
-    USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid|PAGE FAULT|Killing user task" par_row ushell_row "sh: folder taken back from a job (x86)" x86 "" PASS \
+        "cp: usage" "mv: usage" "touch: usage" "stat: usage" "rmdir: usage" "mkdir: usage" "rm: usage" "basename: usage" "dirname: usage" "printf: usage" "seq: usage" "cut: usage" "tr: usage" "grep: usage" "uniq: " "sort: " "head: " "tail: -f: files have no change notification here" "tee: " "du: " "df: " "date: " "find: " "ps: takes no arguments" "host: usage" "clock: usage" "hold: usage" "fsck: usage" "ntp: usage" "sensors: usage" "log: usage" "swapon: usage" "swapoff: usage" "sleep: usage" "/fat/NONE: not a directory" "%9: no such job" \
+        "inspect: usage" "vm: usage" "why: unknown command" "usage: config get <key>" "config=2" "abc: not a TID or %job" "/fat/NONE: no such file" "cat=1" \
+        "/fat/NONE: no such directory" "zz: command not found" "/fat/NONE: cannot open for reading" "/fat/NONE/A: cannot open for writing" \
+        "/fat/NONE/E: cannot open for writing" "/fat/NONE/F: cannot open for writing" "/fat/NONE/T: cannot open for writing"
+    USH_X86_DEFCONFIG="$ush_x86_def" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: folder taken back from a job (x86)" x86 "" PASS \
         "mkdir /fat/TK
 yes | jail -w /fat/TK tee OUT.TXT | wc &
 #sleep 1
@@ -3030,4 +3046,9 @@ take %1
 kill %1
 echo kept > /fat/TK/K.TXT
 jail /fat/TK cat K.TXT | tr a-z A-Z" 150 "tee: OUT.TXT: input/output error" "KEPT"
+    USH_X86_DEFCONFIG="$ush_x86_def" par_row ushell_row "sh: exit gives the console back (x86)" x86 "" PASS \
+        "spin &
+!exit 0
+#wait $RECOVERY_PROMPT_RE" 150 \
+        "die-with-parent" "[CONSOLE] console program /fat/TERMD.ELF gave up: recovery console (tid=" "re:$RECOVERY_PROMPT_RE"
 } # gate rows

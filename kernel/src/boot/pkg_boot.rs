@@ -49,10 +49,6 @@ use azos_ota::pkg_apply::{self, Applied, AppliedImage, Boot, Sink, Stock};
 use azos_caps::seccomp::PackageImage;
 use crate::kprintln;
 
-// A launch grant on a name past the table `azos_ipc::launch_cap` interns cannot be
-// minted: the apply's own bound on the names must be that table's.
-const _: () = assert!(pkg_apply::LAUNCH_NAMES_MAX == azos_ipc::launch_cap::MAX_LAUNCH_NAMES);
-
 /// `BootValidation::prior_unconfirmed` and `max_attempts`, as `ota.rs` read
 /// them: what the trial rule needs of the boot counter.
 static PRIOR_UNCONFIRMED: AtomicU32 = AtomicU32::new(0);

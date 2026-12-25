@@ -38,6 +38,12 @@ impl<T> SpinLock<T> {
         self.0.try_lock().ok()
     }
 }
+static TID: AtomicU32 = AtomicU32::new(7);
+pub mod waitqueue {
+    pub fn caller_tid() -> u32 {
+        super::TID.load(super::SeqCst)
+    }
+}
 pub mod claim {
     pub use super::SpinLock as Claim;
     pub use std::sync::MutexGuard as ClaimGuard;
@@ -154,9 +160,27 @@ static BACKEND: floor::Backend = floor::Backend { raise };
 
 /// The extend index, `None` for a machine with none.
 static NV: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// The loader and kernel that run, and the ones the index is bound to.
+static KERNEL: AtomicU32 = AtomicU32::new(0);
+static BOUND: AtomicU32 = AtomicU32::new(0);
+/// The TPM defines no index: its owner has a password.
+static OWNED: AtomicBool = AtomicBool::new(false);
 static ANCHOR: floor_anchor::Backend = floor_anchor::Backend {
     read: || *NV.lock().unwrap(),
+    moved: || BOUND.load(SeqCst) != KERNEL.load(SeqCst),
+    renew: |data| {
+        let mut nv = NV.lock().unwrap();
+        let on = nv.is_some() && !OWNED.load(SeqCst);
+        if on {
+            *nv = Some(floor_anchor::extended(&[0; 32], data));
+            BOUND.store(KERNEL.load(SeqCst), SeqCst);
+        }
+        on
+    },
     extend: |data| {
+        if BOUND.load(SeqCst) != KERNEL.load(SeqCst) {
+            return false;
+        }
         let mut nv = NV.lock().unwrap();
         *nv = nv.map(|old| floor_anchor::extended(&old, data));
         nv.is_some()
@@ -170,7 +194,11 @@ fn with_anchor() {
 }
 
 static FILES: TmpFs = TmpFs::new(false);
+/// Its keys are names, as those of the file systems a machine boots from.
 struct Volume;
+fn stored(key: &InodeKey) -> InodeKey {
+    FILES.key_for(key.bytes.split(|&c| c == 0).next().unwrap()).unwrap()
+}
 impl FileSystem for Volume {
     fn fs_type(&self) -> u32 {
         FILES.fs_type()
@@ -186,28 +214,31 @@ impl FileSystem for Volume {
         }
     }
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
-        FILES.key_for(name)
+        FILES.key_for(name)?;
+        let mut key = InodeKey { bytes: [0; vfs::INODE_KEY_LEN] };
+        key.bytes[..name.len()].copy_from_slice(name);
+        Some(key)
     }
     fn stat(&self, key: &InodeKey) -> Result<FileStat, FsErr> {
-        FILES.stat(key)
+        FILES.stat(&stored(key))
     }
     fn unlink(&self, key: &InodeKey) -> Result<(), FsErr> {
-        FILES.unlink(key)
+        FILES.unlink(&stored(key))
     }
     fn create(&self, key: &InodeKey) -> Result<(), FsErr> {
-        FILES.create(key)
+        FILES.create(&stored(key))
     }
     fn truncate(&self, key: &InodeKey, len: u64) -> Result<(), FsErr> {
-        FILES.truncate(key, len)
+        FILES.truncate(&stored(key), len)
     }
     fn streaming(&self) -> bool {
         fails(Fault::Write)
     }
     fn read_all(&self, k: &InodeKey, s: &FileStat, out: &mut [u8]) -> Result<usize, FsErr> {
-        FILES.read_all(k, s, out)
+        FILES.read_all(&stored(k), s, out)
     }
     fn read_at(&self, k: &InodeKey, off: u64, out: &mut [u8]) -> Result<usize, FsErr> {
-        FILES.read_at(k, off, out)
+        FILES.read_at(&stored(k), off, out)
     }
     fn write_at(&self, _: &InodeKey, _: u64, _: &[u8]) -> Result<usize, FsErr> {
         Err(FsErr::Io)
@@ -216,16 +247,14 @@ impl FileSystem for Volume {
         Err(FsErr::Io)
     }
     fn write_all(&self, k: &InodeKey, bytes: &[u8]) -> Result<(), FsErr> {
-        let plain = FILES
-            .key_for(b"BOOTMETA")
-            .is_some_and(|p| p.bytes == k.bytes);
+        let plain = k.bytes.starts_with(b"BOOTMETA\0");
         if fails(Fault::Close) || (plain && fails(Fault::PlainClose)) {
             return Err(FsErr::Io);
         }
         if (plain && fails(Fault::StalePlain)) || (!plain && fails(Fault::StaleRecord)) {
             return Ok(());
         }
-        FILES.write_all(k, bytes)
+        FILES.write_all(&stored(k), bytes)
     }
 }
 
@@ -245,8 +274,11 @@ fn reset() -> MutexGuard<'static, ()> {
         let _ = vfs_unlink(path);
     }
     *NV.lock().unwrap() = None;
+    BOUND.store(KERNEL.load(SeqCst), SeqCst);
+    OWNED.store(false, SeqCst);
     slots::ota_load_held_floors();
     DEV_BUILD.store(true, SeqCst);
+    floor::allow_updates_for_test();
     slots::ota_set_boot_entry(slots::BootEntry::Loader);
     slots::ota_set_loader_slot(Some(SLOT_A));
     assert!(slots::ota_boot_validate().recorded);
@@ -722,6 +754,41 @@ fn lost_records_fail_closed() {
     }
 }
 
+/// Each value of `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE`: whether the loss is recorded, and whether a receive, an install
+/// and a system switch are taken. A record already on the volume and its confirmation are left alone.
+/// **Mutants** `floor-loss-open`, `floor-loss-recv-open`, `floor-loss-switch-open`: red.
+#[test]
+fn floor_loss_follows_the_policy() {
+    use floor::OnLoss;
+    for (on, recorded, refused) in [(OnLoss::GoOn, false, false), (OnLoss::Record, true, false), (OnLoss::RefuseUpdates, true, true)] {
+        let _guard = reset();
+        assert_eq!(slots::ota_recv_guard(), Ok(()), "{on:?}: taken before the loss");
+        assert_eq!(on.apply(), recorded, "{on:?}");
+        let recv = if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(()) };
+        assert_eq!(slots::ota_recv_guard(), recv, "{on:?}");
+        let switch = slots::ota_update_switch(0).err();
+        assert_eq!(switch == Some(slots::UpdateError::FloorUnknown), refused, "{on:?}: {switch:?}");
+        let before = slots::ota_read_boot_meta().active_slot;
+        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), recv, "{on:?}");
+        assert_eq!(slots::ota_read_boot_meta().active_slot, if refused { before } else { SLOT_B }, "{on:?}");
+    }
+}
+
+/// A TPM taken out costs at least what a floor that cannot be read does, where the image keeps a floor in it.
+/// **Mutant** `floor-loss-unplugged-weaker`: the answer for no TPM stands alone, red.
+#[test]
+fn unplugged_tpm_is_no_weaker() {
+    use floor::OnLoss::{GoOn, Record, RefuseUpdates};
+    for (absent, unreadable, both) in [(GoOn, Record, Record), (Record, RefuseUpdates, RefuseUpdates), (RefuseUpdates, Record, RefuseUpdates)] {
+        assert_eq!(absent.without_tpm(None), absent, "no floor was ever in it");
+        assert_eq!(absent.without_tpm(Some(unreadable)), both);
+    }
+    let _guard = reset();
+    assert!(Record.without_tpm(Some(RefuseUpdates)).apply(), "said");
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::FloorUnknown));
+    assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::FloorUnknown));
+}
+
 #[test]
 fn deleted_records_not_new_volume() {
     const FACTORY: &[u8] = b"format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\n";
@@ -1021,6 +1088,100 @@ fn lost_floor_files_refuse_boot() {
     }
 }
 
+/// The first boot of another loader or kernel.
+fn updated() {
+    KERNEL.fetch_add(1, SeqCst);
+    slots::ota_load_held_floors();
+}
+
+/// An update of the kernel costs no floor and no later update: an old BOOTMETA lowers nothing, the floors rise, and the next
+/// update is taken, one after another. **Mutant** `floor-anchor-move-unseen`: red.
+#[test]
+fn updates_follow_updates() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let old = volume();
+    let mut held = anchored(5).min_fw_version;
+    for fw in [8, 11, 14] {
+        put_back(&old[..3]);
+        updated();
+        let read = slots::ota_read_boot_meta();
+        assert_eq!((read.min_fw_version, read.mod_floor(b"ADC")), (held, Some(held)));
+        assert!(!floor::updates_refused());
+        assert_eq!(slots::ota_recv_guard(), Ok(()), "the next update is taken");
+        held = anchored(fw).min_fw_version;
+        assert_eq!(held, fw);
+        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, fw, Some(fw), 10, 20), Ok(()));
+    }
+}
+
+/// An index that cannot be bound again keeps its floors in force and takes updates, and the first raise that can bind it does.
+/// **Mutant** `floor-anchor-frozen-is-lost`: red.
+#[test]
+fn frozen_anchor_takes_updates() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let old = volume();
+    anchored(5);
+    OWNED.store(true, SeqCst);
+    for _ in 0..2 {
+        put_back(&old[..3]);
+        updated();
+        assert_eq!(slots::ota_read_boot_meta().min_fw_version, 5);
+        assert_eq!(slots::ota_recv_guard(), Ok(()));
+    }
+    assert_eq!(anchored(7).min_fw_version, 7, "BOOTMETA holds what the anchor did not take");
+    OWNED.store(false, SeqCst);
+    anchored(9);
+    put_back(&old[..3]);
+    slots::ota_load_held_floors();
+    assert_eq!(slots::ota_read_boot_meta().min_fw_version, 9);
+}
+
+/// An index that never binds to the new kernel still tells an older volume from the last one, at every start.
+#[test]
+fn frozen_anchor_refuses_old_volume() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let old = volume();
+    anchored(5);
+    let last = volume();
+    OWNED.store(true, SeqCst);
+    for _ in 0..2 {
+        put_back(&old);
+        updated();
+        assert!(slots::ota_read_boot_meta().refused);
+        put_back(&last);
+        updated();
+        let read = slots::ota_read_boot_meta();
+        assert_eq!((read.refused, read.min_fw_version), (false, 5), "the last volume is taken");
+    }
+}
+
+/// An older volume put back over an update is refused, and the recovery image, another kernel, repairs it for the next one.
+#[cfg(not(feature = "key-rotation"))]
+#[test]
+fn update_hides_no_old_volume() {
+    let _guard = reset();
+    with_anchor();
+    anchored(3);
+    let old = volume();
+    anchored(8);
+    put_back(&old);
+    updated();
+    assert!(slots::ota_read_boot_meta().refused);
+    slots::ota_set_loader_slot(Some(SLOT_R));
+    updated();
+    slots::ota_boot_validate();
+    assert!(slots::ota_read_boot_meta().refused);
+    assert_eq!(slots::ota_repair_boot_meta().unwrap().min_fw_version, 3);
+    updated();
+    assert!(!slots::ota_read_boot_meta().refused, "the next kernel goes on from the repaired floors");
+}
+
 /// The anchor takes what this boot verified, never BOOTMETA's word: a forged floor goes away with the forged file.
 #[test]
 fn forged_floors_stay_unanchored() {
@@ -1051,4 +1212,140 @@ fn no_anchor_keeps_record() {
     assert!(OTA_FLOOR_PATHS.iter().all(|f| read(f, |_| ()).is_none()));
     slots::ota_load_held_floors();
     assert_eq!(slots::ota_read_boot_meta(), now);
+}
+
+/// The gate as the kernel installs it, for one test.
+struct Gated;
+impl Gated {
+    fn on() -> Self {
+        vfs::set_name_gate(|path, _| slots::boot_record_name_admitted(path));
+        Gated
+    }
+}
+impl Drop for Gated {
+    fn drop(&mut self) {
+        vfs::clear_name_gate_for_test();
+    }
+}
+
+/// The boot record's files are written by the OTA code alone. A program with write on the volume cannot open one for
+/// write, remove it, put another in its place or move it away, in any case.
+/// **Mutants** `bootmeta-name-open`, `bootmeta-own-write-shut`, `bootmeta-floor-files-open`: red.
+#[test]
+fn programs_cannot_write_the_record() {
+    let _guard = reset();
+    with_anchor();
+    slots::fs_replace_file(b"/fat/OTHER", b"mine").unwrap();
+    let _gate = Gated::on();
+    let before = slots::ota_read_boot_meta();
+    for path in [&b"/fat/BOOTMETA.A"[..], b"/fat/BOOTMETA.B", b"/fat/BOOTMETA", b"/fat/bootmeta.a", OTA_FLOOR_PATHS[0], OTA_FLOOR_PATHS[1]] {
+        let name = String::from_utf8_lossy(path);
+        assert!(vfs_replace_file(path, b"format=1").is_err(), "{name}: replaced");
+        assert!(slots::fs_replace_file(path, b"format=1").is_err(), "{name}: opened for write");
+        assert_eq!(vfs_unlink(path), Err(FsErr::Denied), "{name}: removed");
+        assert_eq!(vfs_rename(b"/fat/OTHER", path), Err(FsErr::Denied), "{name}: replaced by a rename");
+        assert_eq!(vfs_rename(path, b"/fat/ELSE"), Err(FsErr::Denied), "{name}: moved away");
+        assert_eq!(vfs_truncate(path, 0), Err(FsErr::Denied), "{name}: cut");
+    }
+    assert_eq!(slots::ota_read_boot_meta(), before);
+    assert!(slots::fs_replace_file(b"/fat/OTHER", b"still mine").is_ok());
+    assert!(slots::ota_raise_mod_floor(b"ADC", 9), "the kernel's own write is not refused");
+    assert_eq!(slots::ota_mod_floor(b"ADC"), Some(9));
+    assert!(OTA_FLOOR_PATHS.iter().all(|f| read(f, |_| ()).is_some()), "nor of the floor files");
+    assert!(slots::ota_steer_refused_to_recovery());
+}
+
+/// The kernel's write opens the names to the task that makes it, not to one that runs meanwhile.
+/// **Mutant** `bootmeta-any-writer`: any task passes while a write is on, red.
+#[test]
+fn own_write_is_one_task() {
+    let _guard = reset();
+    let _gate = Gated::on();
+    static SEEN: AtomicU32 = AtomicU32::new(0);
+    // Asked in the middle of the kernel's write, as another task.
+    vfs::clear_name_gate_for_test();
+    vfs::set_name_gate(|path, _| {
+        TID.store(8, SeqCst);
+        SEEN.fetch_add(1 + 100 * u32::from(slots::boot_record_name_admitted(path)), SeqCst);
+        TID.store(7, SeqCst);
+        slots::boot_record_name_admitted(path)
+    });
+    assert!(slots::ota_raise_mod_floor(b"ADC", 9));
+    let seen = SEEN.load(SeqCst);
+    assert!(seen > 0 && seen < 100, "asked {seen}");
+    assert!(!slots::boot_record_name_admitted(b"BOOTMETA.A"), "and to nobody once it is over");
+}
+
+/// Run `op` in another thread while this one owns the record: it has to wait. `mine` is what the owner then writes, and `op`
+/// starts from it.
+fn waits_for_owner<R: Send>(op: impl FnOnce() -> R + Send, mine: impl FnOnce()) -> R {
+    let own = slots::ota_own_boot_meta();
+    std::thread::scope(|s| {
+        let (done, wait) = std::sync::mpsc::channel();
+        s.spawn(move || done.send(op()));
+        let early = wait.recv_timeout(std::time::Duration::from_millis(300)).is_ok();
+        mine();
+        drop(own);
+        assert!(!early, "it did not wait for the record's owner");
+        wait.recv().unwrap()
+    })
+}
+
+/// A repair asked while another task writes the record judges what that task wrote: a record that is whole again is not
+/// replaced. **Mutant** `bootmeta-repair-unowned`: red.
+#[cfg(not(feature = "key-rotation"))]
+#[test]
+fn repair_waits_for_the_owner() {
+    let _guard = reset();
+    slots::ota_set_loader_slot(Some(SLOT_R));
+    let whole = volume();
+    lose_records(1);
+    slots::ota_boot_validate();
+    let repaired = waits_for_owner(slots::ota_repair_boot_meta, || put_back(&whole));
+    assert_eq!(repaired, Err(RepairRefusal::NotRefused));
+    assert_eq!(volume(), whole);
+}
+
+/// The boot's own writers keep what another writer put in the record while they waited.
+/// **Mutants** `bootmeta-validate-unowned`, `bootmeta-steer-unowned`, `bootmeta-choose-unowned`, `bootmeta-brand-unowned`: red.
+#[test]
+fn boot_writers_wait_for_owner() {
+    let writers: [(&str, fn() -> bool, fn(&BootMeta) -> bool); 4] = [
+        ("validate", || slots::ota_boot_validate().recorded, |m| m.boot_count == 1),
+        ("steer", slots::persist_recovery_steer, |m| m.active_slot == SLOT_R),
+        ("choose", || slots::ota_choose_next_slot(SLOT_B).is_ok(), |m| m.active_slot == SLOT_B),
+        ("brand", || slots::ota_mark_slots_bad([SLOT_B]).is_ok_and(|mask| mask.is_some()), |m| m.slot_is_bad(SLOT_B)),
+    ];
+    for (what, writer, wrote) in writers {
+        let _guard = reset();
+        let mut meta = slots::ota_read_boot_meta();
+        meta.min_fw_version += 7;
+        assert!(waits_for_owner(writer, || slots::ota_write_boot_meta(&meta).unwrap()), "{what}");
+        let after = slots::ota_read_boot_meta();
+        assert_eq!(after.min_fw_version, meta.min_fw_version, "{what}: the owner's floor is gone");
+        assert!(wrote(&after), "{what}: {after:?}");
+    }
+}
+
+/// A slot that failed secure boot is written once, and says nothing when the record has it.
+#[test]
+fn failed_slot_is_recorded_once() {
+    let _guard = reset();
+    let mask = slots::ota_mark_slots_bad([SLOT_B]).unwrap().expect("a new verdict");
+    assert_eq!(slots::ota_read_boot_meta().bad_slots, mask);
+    let before = volume();
+    assert_eq!(slots::ota_mark_slots_bad([SLOT_B]), Ok(None));
+    assert_eq!(slots::ota_mark_slots_bad([]), Ok(None));
+    assert_eq!(volume(), before);
+}
+
+/// The kernel's boot step writes the record through the calls that own it.
+/// **Mutant** `bootmeta-kernel-stale-copy`: red.
+#[test]
+fn kernel_leaves_record_to_owner() {
+    let boot = include_str!("../../../../kernel/src/boot/ota.rs");
+    for raw in ["ota_commit_slot_choice(", "ota_write_boot_meta("] {
+        assert!(!boot.contains(raw), "{raw}");
+    }
+    assert_eq!(boot.matches("azos_ota::ota_choose_next_slot(").count(), 2);
 }

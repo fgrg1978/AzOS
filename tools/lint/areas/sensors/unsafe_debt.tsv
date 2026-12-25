@@ -4,7 +4,6 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/drivers/cam-ring/src/pool.rs	6
+crates/drivers/cam-ring/src/pool.rs	3
 crates/drivers/ina219/az/src/lib.rs	14
-kernel/src/tasks/cam_capture.rs	1
 kernel/src/tasks/ina219_kmod.rs	3

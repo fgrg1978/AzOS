@@ -136,8 +136,7 @@ pub(crate) fn native(a: &WireAddr) -> SockAddr {
 /// The address at `ptr`, read once: what is checked is what is used.
 fn address(ptr: u64, len: u64) -> Result<WireAddr, i64> {
     h::read_native_addr(ptr, len).map_err(|e| match e {
-        -1 if ptr == 0 => Status::Invalid.to_syscall_ret(),
-        -1 => Status::Fault.to_syscall_ret(),
+        -1 => Status::Invalid.to_syscall_ret(),
         e => e,
     })
 }

@@ -38,7 +38,7 @@ fn an_execute_only_page_gives_its_instruction() {
     let frame = text_page(pt, VA, XO);
     put(frame, 0x40, &VSETVLI.to_le_bytes());
     let mut b = [0u8; 4];
-    assert_eq!(azos_mm::uaccess::copy_in_resident(pt, b.as_mut_ptr(), VA + 0x40, 4), 0,
+    assert_eq!(azos_mm::uaccess::copy_in_resident(pt, &mut b, VA + 0x40), 0,
         "a data read of an execute-only page must stay refused");
     assert_eq!(azos_mm::uaccess::fetch_insn_resident(pt, VA + 0x40), Some(VSETVLI));
 }

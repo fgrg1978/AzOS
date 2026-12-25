@@ -71,7 +71,8 @@ op	Node READ 16	NODE_SEEK	caps-syscall
 op	Node READ 17	NODE_STATAT	caps-syscall
 op	Node READ 18	NODE_READDIR	caps-syscall
 op	Node READ 19	NODE_STATFS	caps-syscall
-op	Node FS_MUTATE 20	NODE_MKDIRAT	caps-syscall
+op	Node FS_MUTATE 20	retired	caps-syscall
+op	Node FS_OPEN 20	NODE_MKDIRAT	caps-syscall
 op	Node FS_MUTATE 21	NODE_UNLINKAT	caps-syscall
 op	Node FS_MUTATE 22	NODE_RENAMEAT	caps-syscall
 op	Node FS_MUTATE 23	NODE_TRUNCATEAT	caps-syscall
@@ -329,6 +330,7 @@ decision rule	119	AslrAreas	topology
 decision rule	120	HwIntegrity	records
 decision rule	121	SensorFault	sensors
 decision rule	122	PcieError	pci-virtio
+decision rule	123	SysimagePlace	topology
 KmemClass	0	CapTable	mm
 KmemClass	1	EpQueue	mm
 KmemClass	2	MemObjMeta	mm
@@ -346,3 +348,5 @@ TPM NV index	0x01500005	KEY_FLOOR_INDEX	buses-sensors
 TPM NV index	0x01500006	KEY_FLOOR_INDEX	buses-sensors
 TPM NV index	0x01500007	KEY_FLOOR_INDEX	buses-sensors
 TPM NV index	0x01500008	FLOOR_ANCHOR_INDEX	ota-pkg
+TPM NV index	0x01500009	SSH_KEY_COUNTER_INDEX	crypto-ota
+TPM NV index	0x0150000A	STOP_ANCHOR_INDEX	actuation-domains

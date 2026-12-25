@@ -114,6 +114,7 @@ impl ArchEntry for Entry {
     fn secondary_irq_init(&self, cpu: usize) {
         azos_arch::irq::apic::init_local(cpu);
         crate::entry::x86_64::ext::mca::start_this_cpu(cpu);
+        crate::entry::x86_64::ext::pv::start_this_cpu(cpu);
         azos_arch::pmu::start_this_cpu();
         azos_irq::user_irq::hart_ready(cpu as u32);
     }

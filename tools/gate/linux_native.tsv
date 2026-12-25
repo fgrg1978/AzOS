@@ -30,7 +30,6 @@ linux vdso: cached bytes kept across a generation change canary	native	aarch64: 
 linux vdso: key not replaced canary	native	aarch64: process random rekey
 linux vdso: no recheck after the fill canary	native	aarch64: process random rekey
 linux vdso: chacha constant canary	native	aarch64: process random rekey
-linux module: refusal decision canary	gap	a refused module decision record is probed only through the Linux module shim
 x86_64 linux: hosted by the ring-3 runtime	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
 linux: static ELF under the personality (rv)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow
 linux: static ELF under the personality (arm)	abi	Linux binary hosting and ENOSYS surface; no native analogue to shadow

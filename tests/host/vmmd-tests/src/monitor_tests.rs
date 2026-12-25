@@ -6,12 +6,11 @@ use std::collections::VecDeque;
 
 use crate::fakes::ScriptHv;
 use crate::guest::{attach_all, AttachStop, GuestMem, SegRam};
-use crate::harness::{MemStore, Ram, TestLink, TestTerm};
+use crate::harness::{MemStore, Ram, TestLink, TestTerm, TrapPage};
 use crate::blk::Blk;
 use crate::console::Console;
 use crate::model::{irq_line, kinds_of, window_base, Kind, Machine, CODE_BLK, CODE_CONSOLE, CODE_NET};
 use crate::net::Net;
-use crate::trap::{Rings, PAGE_BYTES};
 use azos_arch_api::{Exit, GuestCtx, HvKind, HvStatus, MmioAccess, MmioDone, Stage2Root};
 use azos_hv::admit::{self, HostFacts, VirtRole};
 use azos_hv::backend::Backend;
@@ -132,7 +131,7 @@ type M = Machine<MemStore, TestLink, TestTerm>;
 
 /// The kernel's trap page and port, and vmmd behind them.
 struct Rig {
-    page: Vec<u64>,
+    page: Box<TrapPage>,
     mailbox: Mailbox,
     /// The events on the port: one per trap posted, until vmmd takes it.
     port: VecDeque<u64>,
@@ -149,7 +148,7 @@ struct Rig {
 impl Rig {
     fn new(m: M) -> Rig {
         Rig {
-            page: vec![0; PAGE_BYTES.div_ceil(8)],
+            page: TrapPage::new(),
             mailbox: Mailbox::new(),
             port: VecDeque::new(),
             machine: m,
@@ -162,15 +161,14 @@ impl Rig {
     }
 
     fn raw(&mut self) -> RawPage {
-        // SAFETY: the page is a live 8-aligned Vec of PAGE_BYTES, which only
+        // SAFETY: a live page, which only
         // this rig reads and writes.
-        unsafe { RawPage::new(self.page.as_mut_ptr() as *mut u8) }
+        unsafe { RawPage::new(self.page.0.as_mut_ptr()) }
     }
 
     /// vmmd's loop body, run when its port has an event.
     fn vmmd_pass(&mut self) {
-        // SAFETY: as `raw`.
-        let mut rings = unsafe { Rings::new(self.page.as_mut_ptr() as *mut u8) };
+        let mut rings = self.page.rings();
         let served = self.machine.serve(&mut rings, &mut self.ram);
         for k in 0..64u8 {
             if served.answered & (1 << k) != 0 {

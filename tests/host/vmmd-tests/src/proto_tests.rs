@@ -29,27 +29,24 @@ fn the_records_round_trip_and_have_the_documented_layout() {
     assert!(PAGE_BYTES <= 4096);
 }
 
-struct Page(Vec<u64>);
+struct Page(Box<TrapPage>);
 
 impl Page {
     fn new() -> Page {
-        Page(vec![0; 512])
+        Page(TrapPage::new())
     }
 
     fn rings(&mut self) -> Rings {
-        // SAFETY: a live, 8-aligned 4096-byte Vec.
-        unsafe { Rings::new(self.0.as_mut_ptr() as *mut u8) }
+        self.0.rings()
     }
 
     fn set(&mut self, off: usize, v: u32) {
-        let b = unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut u8, 4096) };
-        b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        self.0 .0[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
 
     fn put_trap(&mut self, slot: u32, t: &Trap) {
-        let b = unsafe { std::slice::from_raw_parts_mut(self.0.as_mut_ptr() as *mut u8, 4096) };
         let at = 0x40 + (slot % TRAPS) as usize * 32;
-        b[at..at + 32].copy_from_slice(&t.encode());
+        self.0 .0[at..at + 32].copy_from_slice(&t.encode());
     }
 }
 

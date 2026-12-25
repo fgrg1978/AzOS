@@ -21,6 +21,7 @@ import azos_tools  # noqa: E402
 _spec = importlib.util.spec_from_file_location("sysimage_link", os.path.join(azos_tools.ROOT, "tools/build/sysimage_link.py"))
 link = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(link)
+import sysimage_jump as jump  # noqa: E402
 
 GLOBAL, WEAK, OBJECT, FUNC = link.STB_GLOBAL, link.STB_WEAK, link.STT_OBJECT, link.STT_FUNC
 SYSROOT = "/out/sdk/aarch64/sysroot/lib/rustlib/aarch64-unknown-azos/lib"
@@ -115,27 +116,61 @@ class SysimageLink(unittest.TestCase):
         self.assertTrue(link.is_upcall("main") and link.is_upcall("_start"))
         self.assertFalse(link.is_upcall("azos_cap_close"))
 
-    def test_std_window_comes_first(self):
-        for isa in ("riscv64", "aarch64", "x86_64"):
-            script = link.layout(isa, 0x20_0000, 0x20_1000, ["main"], True)
-            order = [script.index(f"  {s} :") for s in (".note.azos.abi", ".sysimg.rodata", ".sysimg.text", ".sysimg.data",
-                                                        ".sysimg.bss", ".rodata", ".text", ".data.rel.ro", ".data")]
-            self.assertEqual(order, sorted(order), isa)
-            self.assertEqual(re.findall(r"^  \. = (0x\w+);", script, re.M), ["0x200400", "0x201000"])
-            self.assertIn("KEEP(*sysimage.o(.note.azos.abi)) *(.note.azos.abi)", script)
-            self.assertIn(".sysimg.rodata : AT(0x201000) {", script)
-            self.assertNotIn("reach the system-image window", script)
+    def test_image_follows_the_program(self):
+        """The program's segments start at the image base and the image at its own place, whatever either holds."""
+        script = link.layout(0x100_0000, ["_start"], 0x20_0000)
+        order = [script.index(f"  {s} :") for s in (".note.azos.abi", ".rodata", ".text", ".data.rel.ro", ".data", ".bss",
+                                                    ".sysimg.rodata", ".sysimg.text", ".sysimg.data", ".sysimg.bss")]
+        self.assertEqual(order, sorted(order))
+        self.assertEqual(re.findall(r"^  \. = (0x\w+)", script, re.M), ["0x200000", "0x1000000"])
+        self.assertIn(".sysimg.rodata : AT(0x1000000) {", script)
+        self.assertIn("ASSERT(__sysimg_own_end < 0x1000000", script)
 
     def test_table_starts_the_window(self):
-        for window_first in (True, False):
-            script = link.layout("aarch64", 0x20_0000, 0x30_0000, ["main"], window_first)
-            body = script[script.index("  .sysimg.rodata :"):]
-            self.assertEqual(re.findall(r"KEEP\(\*sysimage\.o\(([^ )]+)", body)[:2], [link.TABLE, ".rodata"])
+        body = link.layout(0x100_0000, ["main"], 0x20_0000)
+        body = body[body.index("  .sysimg.rodata :"):]
+        self.assertEqual(re.findall(r"KEEP\(\*sysimage\.o\(([^ )]+)", body)[:2], [link.TABLE, ".rodata"])
 
-    def test_leaf_window_stays_last(self):
-        script = link.layout("aarch64", 0x20_0000, 0x30_0000, ["_start"])
-        self.assertLess(script.index("  .text :"), script.index("  .sysimg.rodata :"))
-        self.assertIn("ASSERT(__sysimg_own_end <= 0x300000", script)
+    def test_either_side_has_room(self):
+        """With the image anywhere in the kernel's low area, the program fits below it or above it."""
+        low, high = 0x20_0000, 0x200_0000
+        for at in range(low, high - link.SPAN + 1, 0x1000):
+            self.assertTrue(at - low >= link.OWN_SPAN or high - (at + link.SPAN) >= link.OWN_SPAN, hex(at))
+
+    def test_code_is_told_from_data(self):
+        text = bytearray(obj([strong(HOOK), ("main", GLOBAL, 0, 0, False)]))
+        self.assertEqual(link.code_defs(bytes(text)), set())
+        shoff, = struct.unpack_from("<Q", text, 0x28)
+        struct.pack_into("<Q", text, shoff + 64 + 8, 6)
+        self.assertEqual(link.code_defs(bytes(text)), {HOOK[0]})
+
+    def test_jumps_hold_no_distance(self):
+        """Each stub opens with the landing pad of its ISA and reads its target from its own slot, a word the kernel can move."""
+        pads = {"riscv64": 0x17.to_bytes(4, "little"), "aarch64": 0xD503245F.to_bytes(4, "little"), "x86_64": b"\xf3\x0f\x1e\xfa"}
+        for isa, pad in pads.items():
+            jumps = [("f", "f.sysimg", False, False), ("g", "g.sysimg", True, True)]
+            data = link.jump_object(isa, 0, jumps, ".text.call", ".data.rel.ro.call")
+            abs64 = jump.ISAS[isa][1]
+            sh, names = link.headers_of(data)
+            title = lambda s: data[sh[names][4] + s[0]:data.index(b"\0", sh[names][4] + s[0])].decode()
+            by_name = {title(s): s for s in sh}
+            symtab = next(s for s in sh if s[1] == 2)
+            strings = sh[symtab[6]][4]
+
+            def symbol(i):
+                name, info, _, section = struct.unpack_from("<IBBH", data, symtab[4] + 24 * i)
+                return data[strings + name:data.index(b"\0", strings + name)].decode(), info >> 4, section
+
+            relocs = lambda section: [struct.unpack_from("<QII", data, o) for o in range(section[4], section[4] + section[5], 24)]
+            for i, (name, target, name_weak, target_weak) in enumerate(jumps):
+                code, slot = by_name[f".text.call.{i}"], by_name[f".data.rel.ro.call.{i}"]
+                self.assertEqual((code[2], slot[2], slot[5]), (6, 3, 8), isa)
+                self.assertTrue(data[code[4]:code[4] + code[5]].startswith(pad), isa)
+                (at, kind, sym), = relocs(by_name[f".rela.data.rel.ro.call.{i}"])
+                self.assertEqual((at, kind, symbol(sym)[:2]), (0, abs64, (target, WEAK if target_weak else GLOBAL)), isa)
+                here = {sh.index(code), sh.index(slot)}
+                self.assertTrue(all(symbol(sym)[2] in here for _, _, sym in relocs(by_name[f".rela.text.call.{i}"])), isa)
+                self.assertEqual(bindings(data)[name], WEAK if name_weak else GLOBAL, isa)
 
 
 if __name__ == "__main__":

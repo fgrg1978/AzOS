@@ -30,6 +30,15 @@ mod tests {
         }
     }
 
+    /// The device, the origin and the time beside the slot are not taken for it. Mutant: `input-person-ignored`.
+    #[test]
+    fn a_person_slot_is_refused() {
+        assert!(person_untold(0) && person_untold(0xFFFF_FFFF_FF0F_FFFF));
+        for slot in 1..16u64 {
+            assert!(!person_untold(slot << 20), "slot {slot}");
+        }
+    }
+
     #[test]
     fn the_viewer_reads_what_the_publisher_wrote() {
         let mut m = mem();

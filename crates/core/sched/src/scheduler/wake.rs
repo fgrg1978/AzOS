@@ -74,7 +74,7 @@ pub(super) unsafe fn wake_enqueue_preempting(cpu: usize, idx: usize, check: bool
     appended
 }
 
-/// The facts of task `idx` for [`preempt::must_preempt`]. A DL task's deadline is the owner hart's state, readable because `cpu` is the calling hart (a reservation is pinned to its admitting hart). The running task competes as the pick sees it (`classes::level_class`), the woken one by its label.
+/// The facts of task `idx` for [`preempt::must_preempt`]. A DL task's deadline is the one its hart last published; `cpu` is that hart (a reservation is pinned to its admitting hart). The running task competes as the pick sees it (`classes::level_class`), the woken one by its label.
 #[inline]
 unsafe fn preempt_facts(cpu: usize, idx: usize, running: bool) -> preempt::Running {
     use crate::sc::Class;

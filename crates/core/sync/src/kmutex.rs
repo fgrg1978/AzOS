@@ -13,6 +13,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_arch::{SpinWait as _, ARCH};
 
+use crate::preempt::critical_section;
 use crate::spinlock::SpinLock;
 use crate::waitgraph::{self, EdgeKind, PiAttr, PiWaiters, UnblockReason, WaitError};
 use crate::waitqueue::WaitQueue;
@@ -143,6 +144,14 @@ pub fn canary_io_held() {
 /// rule broken). The ktest
 /// `kmutex_steal_rule_holds_for_top_waiter` goes red.
 static CANARY_STEAL_ANY: AtomicBool = AtomicBool::new(false);
+
+/// Runtime canary `kmutex-late-wake`: a tick takes the CPU from an unlocking task between the end of its boost and the wake.
+static CANARY_LATE_WAKE: AtomicBool = AtomicBool::new(false);
+
+/// Arm the `kmutex-late-wake` canary (boot only).
+pub fn canary_late_wake() {
+    CANARY_LATE_WAKE.store(true, Ordering::Relaxed);
+}
 
 /// Arm the `kmutex-steal-any` canary (boot, from the command line).
 pub fn canary_steal_any() {
@@ -630,6 +639,9 @@ impl Core {
     #[inline(never)]
     fn unlock_slow(&self) {
         let b = bucket(self.addr());
+        // Until the wake is out. The release ends the caller's boost, and a caller that then loses the CPU, held back by its
+        // Domain's ceiling or behind more urgent work, would leave the waiters asleep on a free lock.
+        let mut whole = Some(critical_section());
         // The owner that inherited a dead owner's Mutex releases it: the
         // next owner sees a normal hand-over. Ordered by the swap below.
         if self.died.load(Ordering::Relaxed) {
@@ -656,9 +668,14 @@ impl Core {
             old & word::OWNER_MASK == word::BOOT_OWNER || word::owner(old) == Some(me()),
             "kmutex: Mutex released by a task that does not own it"
         );
+        if azos_limits::CANARY_RUNTIME && CANARY_LATE_WAKE.load(Ordering::Relaxed) {
+            crate::preempt::set_need_resched();
+            whole = None;
+        }
         if old & word::WAITERS != 0 {
             wake_bucket(b);
         }
+        drop(whole);
     }
 }
 

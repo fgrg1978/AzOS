@@ -6,7 +6,7 @@ S26 is a report surface. Its reservation is the vocabulary below; the
 wire contract will be frozen when its last consumer lands. See
 [static topology](design/static-topology.md) for the existing rows.
 
-The canonical form has a version (`format = "1.35"`, a string, in the CAPS header).
+The canonical form has a version (`format = "1.37"`, a string, in the CAPS header).
 The emitter writes keys and section kinds in schema order, rows of a kind
 and lists in declaration order, decimal integers without leading zeroes, lowercase hexadecimal
 for digests, double-quoted strings without escapes, and LF line endings.
@@ -25,13 +25,16 @@ mark and a plain value; the version written as a number is refused.
 | `[image.NAME]` | Image declarations. |
 | `personality` | `native` or `linux`, using the ABI personality registry. |
 | `abi` | Numeric version of the ABI; legacy task rows carrying the personality in `abi` remain readable until migration. |
-| `lx_class` | Foreign driver class, independent of personality. |
 | `dtb` | `image` or `firmware`. |
 | `floor_now` | `true` in the signed binding: raise the counter floor when the file is admitted instead of at boot-good, where the build honours it (`TOPOLOGY_EARLY_FLOOR`). |
 | `tpm_anchor` | Per-device TPM anchor public key in the device-bound signed configuration. |
 | `closed`, `rehearse` | Task keys: the row is launched so that it can receive no new way out, or with its writes and effects held. Refused. |
 | `stop_bound_ms` | Task key: the longest the row may take to stop. Refused. |
-| `place` | Grant key: `kernel`, `ring3` or `remote` (another machine), where the server of the endpoint must live. Refused. |
+| `has_exit` | Task key: what the row sends can leave the machine. Refused. |
+| `is_counter` | Task key: the row checks what leaves by another. Refused. |
+| `domain` | Key of `[guest.NAME]`: the Domain the guest is charged to. Refused. |
+| `label` | Key of `[guest.NAME]` and of a grant: the label of the guest, or of what the grant reaches. Refused. |
+| `place` | Grant key: `kernel`, `ring3`, `remote` (another machine) or `guest` (a virtual machine of this one), where the server of the endpoint must live. Refused. |
 | `sec_epoch` | Security epoch, unsigned 32-bit on every surface. |
 
 ## Device tree by security posture

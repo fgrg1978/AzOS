@@ -46,6 +46,7 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
         refuse(|w| isa::write_refusal(w, e));
     }
     warn_user_access_fallbacks(exts);
+    warn_lacking(exts);
     report_patch();
 }
 
@@ -72,6 +73,57 @@ fn warn_user_access_fallbacks(exts: &[Ext]) {
     FALLBACK.store(absent, Ordering::Release);
 }
 
+/// [`isa::lacking`] of the boot CPU, for the record.
+static LACKING: AtomicU64 = AtomicU64::new(0);
+
+/// Above the General level each protection the CPU lacks is named. The user-memory guards have the line above at every level, and an open core defect the ISA's own.
+fn warn_lacking(exts: &[Ext]) {
+    if super::security::LEVEL == 0 {
+        return;
+    }
+    let lacking = isa::lacking(exts);
+    LACKING.store(lacking, Ordering::Release);
+    for (i, name) in isa::PROTECTIONS.iter().enumerate() {
+        if lacking >> i & 1 != 0 && !USER_ACCESS_GUARDS.iter().any(|(n, _)| n == name) {
+            let _ = write!(Raw, "[SECURITY] CPU LACKS {}: the boot goes on without it (its Kconfig choice `require` refuses such a CPU)\n", name);
+        }
+    }
+}
+
+/// One record a boot above the General level: the protections the boot CPU lacks and the core defects it stays open to, as two masks.
+/// Runtime canary `canary=cpu-gap-record-skip`: no record.
+fn record_lacking() {
+    use azos_arch::ArchEntry as _;
+    if super::security::LEVEL == 0 || canary!("cpu-gap-record-skip") {
+        return;
+    }
+    let (lacking, open) = (LACKING.load(Ordering::Acquire), crate::ARCH_ENTRY.open_defects().0);
+    if lacking | open != 0 {
+        azos_records::kwarn!("[SECURITY] CPU gaps recorded: {} protection(s) lacking ({:#x}), {} core defect(s) open ({:#x})",
+                             lacking.count_ones(), lacking, open.count_ones(), open);
+        azos_decision::record_fallback(Guard::CpuGaps, azos_decision::Verdict::Refuse, [ISA_CODE, lacking, open]);
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest! {
+    fn security_cpu_gaps_recorded_once() {
+        use azos_arch::ArchEntry as _;
+        if !azos_decision::ON {
+            return Ok(());
+        }
+        let want = (LACKING.load(Ordering::Acquire), crate::ARCH_ENTRY.open_defects().0);
+        let mut records = (1..=azos_decision::total()).filter_map(azos_decision::get)
+            .filter(|r| r.rule == azos_decision::Rule::HardeningFallback as u8 && r.subject == Guard::CpuGaps as u32)
+            .map(|r| (r.n[1], r.n[2]));
+        match (records.next(), records.next()) {
+            (None, _) if super::security::LEVEL == 0 || want == (0, 0) => Ok(()),
+            (Some(first), None) if super::security::LEVEL != 0 && first == want => Ok(()),
+            _ => Err("the boot did not leave one record of what this CPU lacks"),
+        }
+    }
+}
+
 pub(crate) const ISA_RISCV64: u64 = 0;
 pub(crate) const ISA_AARCH64: u64 = 1;
 pub(crate) const ISA_X86_64: u64 = 2;
@@ -95,6 +147,7 @@ pub(crate) fn record_fallbacks() {
             record_hardening(guard, 0, false);
         }
     }
+    record_lacking();
 }
 
 // Empty `"ax"` input so the pool is executable. Kept out of `.text.*` so `*(.text .text.*)` does not swallow it.

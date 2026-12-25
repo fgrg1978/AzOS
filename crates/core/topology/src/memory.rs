@@ -76,6 +76,12 @@ pub(crate) const fn segment_tables(lo: u64, hi: u64, page_shift: u32, levels: u3
     frames
 }
 
+/// The tables of a system image's window and of the data block behind it, wherever the boot places them: together they
+/// span at most one last-level table, so off its boundary they take a second.
+pub const fn placed_window_tables(lo: u64, hi: u64, page_shift: u32, levels: u32) -> u64 {
+    segment_tables(lo, hi, page_shift, levels) + 1
+}
+
 pub(crate) const fn segment_frames(lo: u64, hi: u64, page_shift: u32, levels: u32) -> u64 {
     ((hi - 1) >> page_shift) - (lo >> page_shift) + 1 + segment_tables(lo, hi, page_shift, levels)
 }

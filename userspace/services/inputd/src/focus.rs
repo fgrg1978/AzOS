@@ -130,11 +130,11 @@ pub struct Record {
 
 const NO_RECORD: Record = Record { at_ns: 0, from: 0, to: 0, reason: 0 };
 
-/// A holder's ring: the region's capability and where it is mapped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A holder's ring: the region's capability and the ring in its mapping.
+#[derive(Clone, Copy, Debug)]
 pub struct Ring {
     pub handle: azos_abi::cap::HandleWord,
-    pub base: usize,
+    pub at: azos_rings::region::SpscRing<'static>,
 }
 
 /// What the server needs from its surroundings.

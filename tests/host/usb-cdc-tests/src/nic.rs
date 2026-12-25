@@ -24,10 +24,10 @@ pub fn recv_one<Q: NetQueue>(nic: &Q, buf: &mut [u8]) -> usize {
 }
 use azos_usb::class::cdc::State;
 use azos_usb::class::{Registry, UsbClassDirect};
-use azos_usb::hw::{Clock, DmaBuf, Memory};
+use azos_usb::hw::Clock;
 use azos_usb_tests::devices::DevRef;
 use azos_usb_tests::harness::Rig;
-use azos_usb_tests::mock::{MockClock, MockMem};
+pub(crate) use azos_usb_tests::mock::{SendClock, SendMem};
 
 use crate::fixtures::*;
 use crate::net::{datagrams, eth, ncm_block};
@@ -44,48 +44,6 @@ fn kick() {
 
 fn kicks() -> u32 {
     KICKS.with(|k| k.get())
-}
-
-/// The mock's memory and clock are `Rc`s; the adapter wants `Send` (the kernel's are). Everything here runs on the test's own thread.
-pub(crate) struct SendMem(pub(crate) MockMem);
-pub(crate) struct SendClock(pub(crate) MockClock);
-
-// SAFETY: the test never moves a bench to another thread.
-unsafe impl Send for SendMem {}
-// SAFETY: as above.
-unsafe impl Send for SendClock {}
-
-impl Memory for SendMem {
-    fn aim(&mut self, index: u8) -> Option<u64> {
-        self.0.aim(index)
-    }
-    fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
-        self.0.alloc_region(len, align, mask)
-    }
-    fn free_region(&self, b: DmaBuf) {
-        self.0.free_region(b)
-    }
-    fn quarantine(&self) {
-        self.0.quarantine()
-    }
-    fn enable(&self) -> bool {
-        self.0.enable()
-    }
-    fn to_device(&self, cpu: *const u8, len: usize) {
-        self.0.to_device(cpu, len)
-    }
-    fn from_device(&self, cpu: *const u8, len: usize) {
-        self.0.from_device(cpu, len)
-    }
-}
-
-impl Clock for SendClock {
-    fn now_us(&self) -> u64 {
-        self.0.now_us()
-    }
-    fn delay_us(&self, us: u32) {
-        self.0.delay_us(us)
-    }
 }
 
 type Cdc = azos_usb::class::cdc::CdcNet<'static, SendMem, SendClock>;

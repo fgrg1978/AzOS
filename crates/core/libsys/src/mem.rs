@@ -5,16 +5,18 @@
 use core::ptr::NonNull;
 
 use azos_abi::call_error::{is_error_word, MemError};
-use azos_abi::cap::{targets::Shm, Cap};
-use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_ACQUIRE, MEMOBJ_DESCRIBE, MEMOBJ_RESTORE};
+use azos_abi::cap::{rights::Rights, targets::Shm, Cap};
+use azos_abi::invoke::{DOMAIN_MPROTECT, DOMAIN_SELF, MEMOBJ_ACQUIRE, MEMOBJ_DESCRIBE, MEMOBJ_INFO_BYTES, MEMOBJ_RESTORE};
 use azos_abi::syscall_nr::{SHM_CREATE_CLONE, SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP};
 
-use super::caps::{HandleOf, Names};
-use super::{invoke, syscall2, syscall3, syscall5};
+use super::caps::Names;
+use super::{invoke, invoke_args, invoke_values, syscall2, syscall3, syscall5};
 
 word64! {
 use azos_abi::cap::CapRef;
 use azos_abi::invoke::MEMOBJ_END_DROP;
+use azos_rings::region::SharedMap;
+use core::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 }
 
 pub use azos_abi::mem::{MapFlags, Prot};
@@ -23,9 +25,6 @@ pub use azos_abi::mem::{MapFlags, Prot};
 pub const SHM_RO: u64 = 0;
 /// [`create`]'s access: read-write.
 pub const SHM_RW: u64 = 1;
-
-/// Bytes `MEMOBJ_ACQUIRE` writes: the page count as a little-endian `u32`, the access ([`SHM_RO`] or [`SHM_RW`]), three of padding.
-const SHM_INFO_BYTES: usize = 8;
 
 /// Zeroed anonymous memory of `len` bytes with `prot`, placed by the kernel.
 #[inline(always)]
@@ -74,6 +73,30 @@ pub unsafe fn unmap_anon(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
     done(unsafe { syscall3(SYS_MO_UNMAP, 0, at.as_ptr() as u64, len as u64) })
 }
 
+/// `len` bytes, whole pages, with a page on each side that holds nothing: a touch of either faults. The address is the first byte
+/// between them. [`unmap_guarded`] gives all of it back.
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+pub fn map_guarded(len: usize, prot: Prot) -> Result<NonNull<u8>, MemError> {
+    let page = super::page_size();
+    let Some(whole) = len.checked_add(2 * page) else { return Err(MemError::Invalid) };
+    let base = map_pages(0, whole, prot, MapFlags::GUARDS)?;
+    NonNull::new(base.as_ptr().wrapping_add(page)).ok_or(MemError::Invalid)
+}
+
+/// The `len` bytes [`map_guarded`] gave at `at`, and their guards.
+///
+/// # Safety
+/// As [`unmap_anon`].
+#[cfg(not(target_arch = "riscv32"))]
+#[inline(always)]
+pub unsafe fn unmap_guarded(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
+    let page = super::page_size();
+    let Some(base) = NonNull::new(at.as_ptr().wrapping_sub(page)) else { return Err(MemError::Invalid) };
+    // SAFETY: the caller's promise, and nothing is in the guards.
+    unsafe { unmap_anon(base, len + 2 * page) }
+}
+
 /// New access for the caller's own pages at `at`. `Prot::NONE` returns their backing pages.
 ///
 /// # Safety
@@ -81,7 +104,8 @@ pub unsafe fn unmap_anon(at: NonNull<u8>, len: usize) -> Result<(), MemError> {
 /// For `Prot::NONE`, the requirements of [`unmap_anon`] apply.
 #[inline(always)]
 pub unsafe fn protect(at: NonNull<u8>, len: usize, prot: Prot) -> Result<(), MemError> {
-    done(invoke(DOMAIN_SELF.to_word(), DOMAIN_MPROTECT, [at.as_ptr() as u64, len as u64, prot.bits(), 0]).0)
+    // SAFETY: the caller's contract.
+    done(unsafe { invoke(DOMAIN_SELF.to_word(), DOMAIN_MPROTECT, [at.as_ptr() as u64, len as u64, prot.bits(), 0]) }.0)
 }
 
 /// A shared region of `pages` pages. `perms` is `SHM_RO` or `SHM_RW`, plus the kind and attribute fields of `SYS_MO_CREATE`. [`snapshot`] clones.
@@ -136,19 +160,24 @@ pub fn create_filled(data: &[u8]) -> Result<Cap<Shm>, MemError> {
 }
 
 /// Private read-write region owned by this process, for exchanges with the kernel or another Domain.
-/// Accesses copy words or bytes; no reference into the shared mapping escapes.
 #[cfg(target_pointer_width = "64")]
 pub struct Mapped {
     cap: CapRef<'static, Shm>,
-    base: usize,
-    bytes: usize,
+    map: SharedMap<'static>,
 }
 
 #[cfg(target_pointer_width = "64")]
 pub fn mapped(bytes: usize) -> Result<Mapped, MemError> {
     let pages = bytes.div_ceil(super::page_size()).max(1);
     let (cap, base) = create_mapped(pages as u64, SHM_RW)?;
-    Ok(Mapped { cap: cap.leak(), base: base.as_ptr() as usize, bytes })
+    // SAFETY: `pages` pages mapped read-write just now, which this value alone unmaps, in its drop.
+    match unsafe { SharedMap::from_mapping(base.as_ptr() as usize, bytes) } {
+        Some(map) => Ok(Mapped { cap: cap.leak(), map }),
+        None => {
+            let _ = release(cap);
+            Err(MemError::Invalid)
+        }
+    }
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -157,33 +186,37 @@ impl Mapped {
         self.cap
     }
 
-    fn span(&self, off: usize, len: usize) -> bool {
-        off.checked_add(len).is_some_and(|end| end <= self.bytes)
+    /// The mapping as memory a ring can sit in.
+    pub fn shared(&self) -> SharedMap<'_> {
+        self.map
+    }
+
+    /// Keep the region and its mapping for the life of this task: no owner of the handle is left to [`release`] it.
+    pub fn leak(self) -> (CapRef<'static, Shm>, SharedMap<'static>) {
+        let m = core::mem::ManuallyDrop::new(self);
+        (m.cap, m.map)
     }
 
     pub fn read(&self, off: usize, out: &mut [u8]) -> bool {
-        if !self.span(off, out.len()) { return false; }
-        for (i, b) in out.iter_mut().enumerate() {
-            // SAFETY: the live mapping contains this byte; the peer may update it.
-            *b = unsafe { ((self.base + off + i) as *const u8).read_volatile() };
+        let Some(cells) = self.map.cells::<AtomicU8>(off, out.len()) else { return false };
+        for (b, c) in out.iter_mut().zip(cells) {
+            *b = c.load(Ordering::Relaxed);
         }
         true
     }
 
     pub fn read_words(&self, out: &mut [u32]) -> bool {
-        if !self.span(0, core::mem::size_of_val(out)) { return false; }
-        for (i, w) in out.iter_mut().enumerate() {
-            // SAFETY: page-aligned live mapping, checked word range.
-            *w = u32::from_le(unsafe { (self.base as *const u32).add(i).read_volatile() });
+        let Some(cells) = self.map.cells::<AtomicU32>(0, out.len()) else { return false };
+        for (w, c) in out.iter_mut().zip(cells) {
+            *w = u32::from_le(c.load(Ordering::Relaxed));
         }
         true
     }
 
     pub fn write_words(&mut self, words: &[u32]) -> bool {
-        if !self.span(0, core::mem::size_of_val(words)) { return false; }
-        for (i, w) in words.iter().enumerate() {
-            // SAFETY: page-aligned writable mapping, checked word range.
-            unsafe { (self.base as *mut u32).add(i).write_volatile(w.to_le()) };
+        let Some(cells) = self.map.cells::<AtomicU32>(0, words.len()) else { return false };
+        for (w, c) in words.iter().zip(cells) {
+            c.store(w.to_le(), Ordering::Relaxed);
         }
         true
     }
@@ -192,11 +225,13 @@ impl Mapped {
 #[cfg(target_pointer_width = "64")]
 impl Drop for Mapped {
     fn drop(&mut self) {
-        let _ = release(self.cap.raw());
+        if let Some(shm) = Cap::from_raw(self.cap.raw()) {
+            let _ = release(shm);
+        }
     }
 }
 
-/// Zeroed memory of this process alone until the drop. The next can have its addresses; anonymous memory never gets them again.
+/// Zeroed memory of this process alone until the drop. Its addresses come back to the process after a quarantine.
 #[cfg(target_pointer_width = "64")]
 pub struct Scratch(Mapped);
 
@@ -210,7 +245,7 @@ pub fn scratch(bytes: usize) -> Result<Scratch, MemError> {
 impl AsMut<[u8]> for Scratch {
     fn as_mut(&mut self) -> &mut [u8] {
         // SAFETY: a read-write mapping of `bytes` until the drop, and the region's handle never leaves this value to be mapped again.
-        unsafe { core::slice::from_raw_parts_mut(self.0.base as *mut u8, self.0.bytes) }
+        unsafe { core::slice::from_raw_parts_mut(self.0.map.base() as *mut u8, self.0.map.len()) }
     }
 }
 
@@ -234,35 +269,49 @@ pub struct Offer {
 /// Read what the region `shm` names is (`READ`) before choosing to use it. Takes no reference and is charged nothing.
 #[inline(always)]
 pub fn describe(shm: impl Names<Shm>) -> Result<Offer, MemError> {
-    let (r, w) = invoke(shm.name(), MEMOBJ_DESCRIBE, [0; 4]);
+    let (r, w) = invoke_values::<MEMOBJ_DESCRIBE>(shm.name(), [0; 4]);
     if r < 0 {
         return Err(mem_error(r));
     }
     Ok(Offer { region: Region { pages: w[0] as usize, writable: w[1] & 1 != 0 }, borrows: w[2] as usize })
 }
 
+word64! {
+/// Map all of `shm` for the life of this task: the view of a handle nobody owns any more ([`Cap::leak`]), so nobody has one to
+/// [`release`]. A store through a region that is not writable ends the task.
+pub fn map_whole(shm: CapRef<'static, Shm>) -> Result<(Region, SharedMap<'static>), MemError> {
+    let region = acquire(shm)?;
+    let base = map(shm)?;
+    // SAFETY: all its pages, mapped just now. A region is mapped once in a task, so this is the only view of them.
+    let whole = unsafe { SharedMap::from_mapping(base.as_ptr() as usize, region.pages * super::page_size()) };
+    whole.map(|map| (region, map)).ok_or(MemError::Invalid)
+}
+}
+
 /// Take a reference on the region `shm` names (`READ`), which [`release`] gives back, and read its size and access.
 #[inline(always)]
 pub fn acquire(shm: impl Names<Shm>) -> Result<Region, MemError> {
-    let mut info = [0u8; SHM_INFO_BYTES];
-    let r = invoke(shm.name(), MEMOBJ_ACQUIRE, [info.as_mut_ptr() as u64, 0, 0, 0]).0;
+    let mut info = [0u8; MEMOBJ_INFO_BYTES];
+    let r = invoke_args::<MEMOBJ_ACQUIRE, _>(shm.name(), (&mut info,)).0;
     if r < 0 {
         return Err(mem_error(r));
     }
     Ok(Region { pages: u32::from_le_bytes([info[0], info[1], info[2], info[3]]) as usize, writable: u64::from(info[4]) == SHM_RW })
 }
 
-/// Give the region back (`READ`): unmap it here, drop every reference this process holds on it and close the handle.
+/// Give the region back (`READ`): unmap it here, drop every reference this process holds on it and close the handle. It takes the
+/// handle's owner, not a name for it: a leaked handle, whose mapping may be borrowed for good, has none.
 #[inline(always)]
-pub fn release(shm: impl HandleOf<Shm>) -> Result<(), MemError> {
-    done(unsafe { syscall3(SYS_MO_UNMAP, shm.give() as u64, 0, 0) })
+pub fn release<R: Rights>(shm: Cap<Shm, R>) -> Result<(), MemError> {
+    // SAFETY: what was mapped goes with its owner; the pointers `map` gave are raw.
+    done(unsafe { syscall3(SYS_MO_UNMAP, shm.into_raw() as u64, 0, 0) })
 }
 
 word64! {
 /// Give up the pipe `ends` this process holds on the region of `shm` (`SHM_END_READ`, `SHM_END_WRITE`). The kernel wakes the peers when an end loses its last holder.
 #[inline(always)]
 pub fn end_drop(shm: CapRef<'_, Shm>, ends: u64) -> Result<(), MemError> {
-    done(invoke(shm.raw(), MEMOBJ_END_DROP, [ends, 0, 0, 0]).0)
+    done(invoke_values::<MEMOBJ_END_DROP>(shm.raw(), [ends, 0, 0, 0]).0)
 }
 }
 
@@ -309,6 +358,12 @@ impl Loan {
         self.writable
     }
 
+    /// The mapping as memory a ring can sit in. A store through one that is not [`writable`](Self::writable) ends this task.
+    pub fn shared(&self) -> Option<SharedMap<'_>> {
+        // SAFETY: mapped readable until the drop, and no reference into it is ever handed out.
+        unsafe { SharedMap::from_mapping(self.base(), self.bytes) }
+    }
+
     /// Copy the bytes from `off` into `dst`, as many as the mapping holds: the count. The lender can store to the same
     /// pages meanwhile, so the bytes are copied once and never handed out as a slice.
     pub fn read(&self, off: usize, dst: &mut [u8]) -> usize {
@@ -321,16 +376,21 @@ impl Loan {
         n
     }
 
-    /// For a table of plain words: the mapping stays until [`Loan::from_parts`] of the same pair is dropped.
-    pub fn into_parts(self) -> (usize, usize) {
-        let l = core::mem::ManuallyDrop::new(self);
-        (l.base(), l.bytes)
+    /// Keep the mapping until [`Loan::reclaim`], as [`Loan::shared`]. Once the handle is closed or the owner takes the object
+    /// back, it reads as zeros.
+    pub fn leak(self) -> Option<SharedMap<'static>> {
+        // SAFETY: as in `shared`, and only `reclaim` unmaps it from here on.
+        let map = unsafe { SharedMap::from_mapping(self.base(), self.bytes) }?;
+        core::mem::forget(self);
+        Some(map)
     }
 
+    /// The loan again, whose drop unmaps it.
+    ///
     /// # Safety
-    /// `(base, bytes)` came from [`Loan::into_parts`], once, and nothing uses the mapping after the drop.
-    pub unsafe fn from_parts(base: usize, bytes: usize) -> Option<Loan> {
-        NonNull::new(base as *mut u8).map(|base| Loan { base, bytes, writable: false })
+    /// `map` came whole from [`Loan::leak`], once, and nothing made from it is used after the drop.
+    pub unsafe fn reclaim(map: SharedMap<'static>) -> Option<Loan> {
+        NonNull::new(map.base() as *mut u8).map(|base| Loan { base, bytes: map.len(), writable: false })
     }
 }
 
@@ -345,7 +405,7 @@ impl Drop for Loan {
 /// Needs `READ` and `MAP`, and a process that pins memory (`Invalid` otherwise).
 #[inline(always)]
 pub fn restore(shm: &Cap<Shm>) -> Result<(), MemError> {
-    done(invoke(shm.raw(), MEMOBJ_RESTORE, [0; 4]).0)
+    done(invoke_values::<MEMOBJ_RESTORE>(shm.raw(), [0; 4]).0)
 }
 
 #[inline(always)]

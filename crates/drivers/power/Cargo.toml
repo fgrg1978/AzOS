@@ -12,6 +12,8 @@ publish = false
 suspend-effect-gate-canary = []
 # Canary (tests/host/power-tests): the ring-3 drivers are not told of a system suspend.
 suspend-skips-notice-canary = []
+# Host canary only (tests/host/power-tests): the storage step comes after the ring-3 drivers took their disks down.
+suspend-storage-late-canary = []
 # Host canary only (tests/host/power-tests, `pm_wdt`): the boot partition of a
 # PM reset is written unspread, so a power-off boots again. Never in a build.
 pm-partition-canary = []

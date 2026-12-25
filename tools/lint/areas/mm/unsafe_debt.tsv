@@ -8,7 +8,6 @@ crates/core/mm/src/anon_obj.rs	4
 crates/core/mm/src/aspace.rs	10
 crates/core/mm/src/kheap_guard.rs	3
 crates/core/mm/src/kheap_leaks.rs	4
-crates/core/mm/src/memobj/pipe.rs	1
 crates/core/mm/src/memobj/share.rs	1
 crates/core/mm/src/pager.rs	3
 crates/core/mm/src/pager_fault.rs	1

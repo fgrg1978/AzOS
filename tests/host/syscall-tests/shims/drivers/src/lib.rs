@@ -300,6 +300,17 @@ pub mod pwm {
     /// period, is refused (`pwm_range`) before the probe sees it.
     static RANGE: Mutex<[(u32, u32); PWM_MAX_CHANNELS]> = Mutex::new([(1_000_000, 0); PWM_MAX_CHANNELS]);
 
+    pub struct PwmChannel {
+        pub enabled: bool,
+        pub period_ns: u32,
+        pub duty_ns: u32,
+    }
+
+    pub fn pwm_get(ch: u32) -> Option<PwmChannel> {
+        let r = RANGE.lock().unwrap_or_else(|e| e.into_inner());
+        r.get(ch as usize).map(|&(period_ns, duty_ns)| PwmChannel { enabled: true, period_ns, duty_ns })
+    }
+
     pub fn pwm_set_period(ch: u32, period_ns: u32) -> i32 {
         let mut r = RANGE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = r.get_mut(ch as usize) {
@@ -474,6 +485,23 @@ pub mod buzzer {
 /// for the pulled-in `syscall/src/clock.rs`.
 #[path = "../../../../../../crates/core/time/src/clockdisc.rs"]
 pub mod clockdisc;
+
+#[path = "../../../../../../crates/core/time/src/timer_arm.rs"]
+pub mod timer_arm;
+
+static RAMP_END: timer_arm::RampEnd = timer_arm::RampEnd::new();
+
+pub fn clock_ramp_end() -> u64 {
+    RAMP_END.get()
+}
+
+pub fn set_clock_ramp_end(end: u64) {
+    RAMP_END.publish(end, 0, |_| {});
+}
+
+pub fn ramp_bounded_timer(next: u64) -> u64 {
+    RAMP_END.bound(0, next, now, || TIMER_FREQ / sched_hz_get())
+}
 
 pub mod clint {
     /// The board's mtime rate. QEMU's 10 MHz, which is what the real
@@ -857,6 +885,11 @@ pub mod timebase {
         super::clint::get_time()
     }
 
+    /// Mirrors `azos_time::now_ms`.
+    pub fn now_ms() -> u64 {
+        now() / (TIMER_FREQ / 1000)
+    }
+
     /// Mirrors `azos_time::vdso_ns`.
     pub const fn vdso_ns(ticks: u64) -> u64 {
         if ticks == 0 { 0 } else { azos_abi::time::ticks_to_ns(ticks, TIMER_FREQ) }
@@ -877,7 +910,7 @@ pub mod timebase {
 }
 
 /// The `azos_time` stand-in: the clock the shim already pins.
-pub use timebase::{now, sched_hz_get, sched_hz_set, vdso_ns, TIMER_FREQ};
+pub use timebase::{now, now_ms, sched_hz_get, sched_hz_set, vdso_ns, TIMER_FREQ};
 
 #[path = "../../../../../../crates/drivers/power/src/pm/notice.rs"]
 pub mod pm_notice;
@@ -981,13 +1014,14 @@ pub mod registry;
 #[path = "../../../../../../crates/drivers/block/src/install.rs"]
 pub mod install;
 
-/// One blank disk, as a test arms it: data disk 3.
+/// One blank disk, as a test arms it: [`BLANK_DISK`](data_disks::BLANK_DISK).
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 pub mod data_disks {
     use crate::install::{Blank, Erase, Why};
-    use crate::registry::Disk;
-    use azos_drv_api::block::HwCaps;
+    pub use crate::registry::Life;
     use std::sync::Mutex;
+
+    pub const BLANK_DISK: Life = Life { n: 3, life: 1 };
 
     /// The disk, and how many partitions its table names once it is written.
     static BLANK: Mutex<Option<(Blank, usize)>> = Mutex::new(None);
@@ -998,24 +1032,14 @@ pub mod data_disks {
         *BLANK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Life;
-    impl Life {
-        pub(crate) fn disk(self) -> Disk {
-            Disk::Data(3)
-        }
-    }
-    pub(crate) struct Hw(u64);
-    impl Hw {
-        pub(crate) fn caps(&self) -> HwCaps {
-            HwCaps { sectors: self.0, block_shift: 9, max_sectors: 8, max_discard_sectors: 0, fua: false }
-        }
-    }
     pub(crate) fn offered() -> impl Iterator<Item = (Life, Blank)> {
-        armed().into_iter().map(|(b, _)| (Life, b))
+        armed().into_iter().map(|(b, _)| (BLANK_DISK, b))
     }
-    pub(crate) fn of(_: Life) -> Option<(Hw, ())> {
-        armed().map(|(b, _)| (Hw(b.sectors), ()))
+    pub(crate) fn of(_: Life) -> Option<()> {
+        armed().map(|_| ())
+    }
+    pub(crate) fn is(_: Life, name: &azos_drv_api::block::DiskName, sectors: u64) -> bool {
+        armed().is_some_and(|(b, _)| b.name == *name && b.sectors == sectors)
     }
     pub(crate) fn name_again(_: Life) -> Result<usize, Why> {
         armed().map(|(_, n)| n).filter(|&n| n != 0).ok_or(Why::Table)
@@ -1024,7 +1048,7 @@ pub mod data_disks {
         false
     }
     pub(crate) fn still_blank(_: Life) -> bool {
-        true
+        armed().is_some_and(|(b, _)| !b.used)
     }
     pub(crate) enum Step {
         Running(u16),
@@ -1036,7 +1060,7 @@ pub mod data_disks {
         *TURNS.lock().unwrap_or_else(|e| e.into_inner()) = t.to_vec();
     }
     /// The armed disk is a blank one once it is over.
-    pub(crate) fn erase(_: Life, first: bool) -> Step {
+    pub(crate) fn erase(_: Life, _: &azos_drv_api::block::DiskName, _: u64, first: bool) -> Step {
         if let Some(part) = TURNS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Step::Running(part);
         }

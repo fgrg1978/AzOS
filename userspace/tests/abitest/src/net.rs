@@ -115,6 +115,46 @@ pub(crate) fn check_net_grant() {
     let _ = sys::caps::close(l);
 }
 
+/// A port bound to 127.0.0.1 is reached at 127.0.0.1, with no NIC and no route. `::1` is refused by name.
+pub(crate) fn check_localhost() {
+    use azos_abi::cap::HandleWord;
+    use sys::net;
+    let mut six = [0u8; 16];
+    six[15] = 1;
+    expect_eq(b"localhost: ::1 is not delivered", sys::call_error::word_of(net::connect(&sys::SockAddr::v6(six, 7319), sys::NO_DEADLINE)),
+              -(sys::Status::Unsupported as isize));
+    let at = sys::SockAddr::v4([127, 0, 0, 1], 7319);
+    let l = sys::call_error::word_of(net::listen(&at, 0));
+    expect_true(b"localhost: a listener", l >= 0);
+    if l < 0 { return; }
+    let c = sys::call_error::word_of(net::connect(&at, sys::NO_DEADLINE));
+    expect_true(b"localhost: a dial reaches it", c >= 0);
+    if c >= 0 {
+        let again = -(sys::Status::Again as isize);
+        let mut a = again;
+        let mut deadline = Deadline::in_ms(5_000);
+        while a == again && !deadline.expired() {
+            a = sys::call_error::word_of(net::accept(l as HandleWord));
+            sys::yield_now();
+        }
+        expect_true(b"localhost: the listener gives the other end", a >= 0);
+        if a >= 0 {
+            let sent = sys::call_error::word_of(net::send(c as HandleWord, b"L"));
+            let mut buf = [0u8; 4];
+            let mut n = again;
+            deadline = Deadline::in_ms(5_000);
+            while n == again && !deadline.expired() {
+                n = sys::call_error::word_of(net::recv(a as HandleWord, &mut buf));
+                sys::yield_now();
+            }
+            expect_true(b"localhost: a byte crosses", sent == 1 && n == 1 && buf[0] == b'L');
+            let _ = sys::caps::close(a as HandleWord);
+        }
+        let _ = sys::caps::close(c as HandleWord);
+    }
+    let _ = sys::caps::close(l as HandleWord);
+}
+
 /// A datagram socket tells an empty queue (`Again`) from an empty datagram
 /// (`0`): an empty one and a non-empty one are sent, and both arrive, in order,
 /// the empty one with its sender.

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The kernel's own check of an SSH public-key login: the client's Ed25519 signature over the RFC 4252 section 7 message, by a key the signed `[login.NAME]` row lists, for the session id of a key exchange the kernel hashed itself with a cookie it chose. An admitted key login report spends the proof of the same task and user, once.
+//! The kernel's own check of an SSH public-key login: the client's Ed25519 signature over the RFC 4252 section 7 message, by a key the signed `[login.NAME]` row lists or the one the device's first user has, for the session id of a key exchange the kernel hashed itself with a cookie it chose. An admitted key login report spends the proof of the same task and user, once.
 
 use azos_crypto::{ct::{ct_eq, secure_zero}, ed25519::sig_verify_message, sha256::Sha256};
 use azos_devif::{keys::{COOKIE_BYTES, NAME_WORDS, PROOF_BYTES, SIGN_MSG_MAX}, outcome, Out};
 use azos_sched::domain::Key;
 use azos_sync::SpinLock;
 
-use crate::keys::{bytes_of, name_account, LoginRows, LOGIN_NAME_MAX};
+use crate::keys::{bytes_of, name_account, Account, LoginRows, LOGIN_NAME_MAX};
 
 const SSH_SERVICE: &[u8] = b"ssh-connection";
 const SSH_METHOD: &[u8] = b"publickey";
@@ -23,14 +23,18 @@ const SERVER_KEXINIT: usize = 3;
 // V_C, V_S, I_C, I_S, K_S, Q_C, Q_S and the shared mpint K.
 const EXCHANGE_FIELDS: usize = 8;
 
+/// An open key session: its Domain, the user's root and the key that opened it.
+pub(crate) type Session = (Key, u32, [u8; 32]);
+
 /// What the key exchange and login of one task have so far.
 #[derive(Clone, Copy)]
 struct Slot {
     tid: u32,
     cookie: Option<[u8; COOKIE_BYTES]>,
     witnessed: Option<[u8; 32]>,
-    proved: Option<u32>,
-    session: Option<(Key, u32)>,
+    /// The user and the key that proved it.
+    proved: Option<(u32, [u8; 32])>,
+    session: Option<Session>,
 }
 
 impl Slot {
@@ -82,20 +86,46 @@ pub(crate) fn end_task(tid: u32) {
     }
 }
 
+/// The key of `owner` changed: what the one before it proved or opened is over.
+pub(crate) fn end_user(owner: u32) {
+    for s in PROOFS.lock().slots.iter_mut().flatten() {
+        if s.proved.is_some_and(|(o, _)| o == owner) {
+            s.proved = None;
+        }
+        if s.session.is_some_and(|(_, o, _)| o == owner) {
+            s.session = None;
+        }
+    }
+}
+
 pub(crate) fn discard_proof(tid: u32) {
     if let Some(s) = PROOFS.lock().get(tid) {
         s.proved = None;
     }
 }
 
-/// The key session `tid` has open: its Domain and the user's root.
-pub(crate) fn session(tid: u32) -> Option<(Key, u32)> {
+pub(crate) fn session(tid: u32) -> Option<Session> {
     PROOFS.lock().get(tid).and_then(|s| s.session)
 }
 
 /// Open `tid`'s key session, replacing its own; `false` when no slot is free.
-pub(crate) fn open_session(tid: u32, dom: Key, owner: u32) -> bool {
-    PROOFS.lock().slot(tid).map(|s| s.session = Some((dom, owner))).is_some()
+pub(crate) fn open_session(tid: u32, session: Session) -> bool {
+    PROOFS.lock().slot(tid).map(|s| s.session = Some(session)).is_some()
+}
+
+pub(crate) fn close_session(tid: u32) {
+    if let Some(s) = PROOFS.lock().get(tid) {
+        s.session = None;
+    }
+}
+
+/// Whether `key` logs `account` in now. Whoever keeps something of a login looks once more after keeping it: a change of the
+/// key ends what is there at that moment ([`end_user`]), and what came later must see the new key.
+pub(crate) fn is_listed(rows: LoginRows<'_>, account: Account, key: &[u8; 32]) -> bool {
+    match account.at {
+        Some(at) => rows.and_then(|r| r.get(at)).is_some_and(|l| l.keys().iter().fold(false, |a, k| a | ct_eq(k, key))),
+        None => crate::first_user::held_ssh_key(rows).is_some_and(|(_, k)| ct_eq(k.key(), key)),
+    }
 }
 
 /// A fresh cookie for `tid`'s next server KEXINIT: `NOT_READY` while the pool is unseeded, `BUSY` when every slot is in use.
@@ -200,26 +230,28 @@ pub(crate) fn prove_in(
     let sig: &[u8; 64] = sig.try_into().unwrap_or(&[0; 64]);
     let name: [u8; LOGIN_NAME_MAX] = bytes_of(user);
     let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
-    let row = rows.zip(account).and_then(|(r, a)| r.get(a.at));
-    let listed = row.is_some_and(|l| l.keys().iter().fold(false, |a, k| a | ct_eq(k, key)));
+    let listed = || account.is_some_and(|a| is_listed(rows, a, key));
+    let listed_first = listed();
     let mut msg = [0u8; AUTH_MSG_MAX];
     let n = userauth_message(sid, &name[..len], key, &mut msg);
     let verified = sig_verify_message(key, sig, &msg[..n]);
     let mut p = PROOFS.lock();
     let slot = p.slot(tid);
     let witnessed = cfg!(feature = "kex-witness-skip-canary") || slot.as_ref().is_some_and(|s| s.witnessed == Some(*sid));
-    let Some(slot) = slot.filter(|_| listed && verified && witnessed) else { return Out::err(outcome::DENIED) };
+    let Some(slot) = slot.filter(|_| listed_first && verified && witnessed) else { return Out::err(outcome::DENIED) };
     slot.witnessed = None;
-    slot.proved = account.map(|a| a.id);
+    slot.proved = account.map(|a| (a.id, *key));
+    drop(p);
+    if !listed() {
+        discard_proof(tid);
+        return Out::err(outcome::DENIED);
+    }
     Out::ok(())
 }
 
-/// Spend the proof of `tid` for the user whose root is `owner`.
-pub(crate) fn take(tid: u32, owner: u32) -> bool {
-    if cfg!(feature = "login-proof-skip-canary") {
-        return true;
-    }
-    PROOFS.lock().get(tid).is_some_and(|s| s.proved.take() == Some(owner))
+/// Spend the proof of `tid`: the key that proved the user whose root is `owner`.
+pub(crate) fn take(tid: u32, owner: u32) -> Option<[u8; 32]> {
+    PROOFS.lock().get(tid)?.proved.take().filter(|(o, _)| *o == owner).map(|(_, key)| key)
 }
 
 /// RFC 4252 section 7: what the client signs for a public-key request.

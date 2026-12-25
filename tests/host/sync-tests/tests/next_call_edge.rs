@@ -13,6 +13,7 @@ use sync_test_ipc::fastcall::{self, call_server_of, Collected, Delegated, FastIp
 use sync_test_sched::{self as sched, At, PI};
 
 const GEN: u32 = 9;
+const TURN: u32 = 1;
 const WORDS: [u64; 4] = [1, 2, 3, 4];
 
 const CALLER: usize = 3;
@@ -87,7 +88,7 @@ fn next_call_survives(ends: &[End]) {
             for (next, boosts) in [(0, false), (0, true), (1, false)] {
                 let case = format!("{name}, {at:?}, next {next}, boosts {boosts}");
                 for (ep, server) in [HERE, NEXT[0], NEXT[1]] {
-                    ep_queue::open(ep, GEN, tid(server));
+                    ep_queue::open(ep, GEN, tid(server), TURN);
                 }
                 PI.set_rt(FIRST, ABOVE);
                 let own = if boosts { BELOW } else { ABOVE };
@@ -115,7 +116,7 @@ fn next_call_survives(ends: &[End]) {
                 assert_eq!((PI.runs_at(FIRST), PI.runs_at(SECOND)), (ABOVE, own), "{case}: a waiter left behind");
                 for (ep, _) in [HERE, NEXT[0], NEXT[1]] {
                     ep_queue::close(ep);
-                    fastcall::drain_endpoint(ep, REVOKED, 0);
+                    fastcall::drain_endpoint(ep, TURN, REVOKED, 0);
                 }
             }
         }
@@ -153,7 +154,7 @@ fn completion_spares_next_calls_edge() {
     next_call_survives(&[
         ("endpoint gone", || {
             ep_queue::close(HERE.0);
-            fastcall::drain_endpoint(HERE.0, REVOKED, tid(FIRST));
+            fastcall::drain_endpoint(HERE.0, TURN, REVOKED, tid(FIRST));
             told_once();
         }),
         ("holder gone", || {

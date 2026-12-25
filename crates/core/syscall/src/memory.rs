@@ -30,7 +30,7 @@ fn target(handle: u64) -> Target {
 ///   protection (`PROT_READ|PROT_WRITE`; executable is refused), `a4` the flags
 ///   (`MAP_POPULATE`, `MAP_LOCKED`, `MAP_FIXED_NOREPLACE`: Linux's values).
 ///   Returns the address. Placed by `handlers::mmap_place`: at the break for a
-///   native task (the hint unread; its `MAP_FIXED_NOREPLACE` is `lxsrv`'s
+///   native task (the hint unread; its `MAP_FIXED_NOREPLACE` is a module host's
 ///   module window, `crate::module_window`), in its mmap area for a Linux
 ///   task.
 /// * A region: `a1` 0 to map it (or the protect form: see

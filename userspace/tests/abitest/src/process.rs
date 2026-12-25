@@ -12,7 +12,8 @@ pub(crate) fn check_process() {
     let label = sys::domain::self_label().unwrap_or(0);
     expect_true(b"a process has a label", label != 0);
     expect_eq(b"a native program is refused a process id", azos_lx_sys::null_call() as isize, -(sys::Status::Unsupported as isize));
-    expect_eq(b"and a word its end clears", azos_lx_sys::foreign_set_clear_tid(0), -(sys::Status::Unsupported as isize));
+    // SAFETY: 0 names no word.
+    expect_eq(b"and a word its end clears", unsafe { azos_lx_sys::foreign_set_clear_tid(0) }, -(sys::Status::Unsupported as isize));
 
     // Free pages, not bytes.
     expect_pos(b"meminfo() > 0 (free PAGES, not bytes)", free_pages());
@@ -118,6 +119,16 @@ pub(crate) fn check_fault_kills_only_the_child() {
         let (reaped, status) = reap(pid);
         expect_eq(b"fault: NULL-write child reaped", reaped, pid);
         expect_eq(b"fault: NULL-write status is fault segv", status as isize, azos_abi::exit_note::code::FAULT_ACCESS as isize);
+    }
+
+    let ends: [(&[u8], &[u8], i32); 2] = [
+        (b"inside", b"stack: a child has the stack its image asks for", shared::STACK_HELD),
+        (b"past", b"stack: a store past the end faults", azos_abi::exit_note::code::FAULT_ACCESS),
+    ];
+    for (how, said, want) in ends {
+        let pid = spawn_child(&[b"stack", how]);
+        let (reaped, status) = if pid > 0 { reap(pid) } else { (pid, 0) };
+        report(said, pid > 0 && reaped == pid && status == want, status as isize);
     }
 
     // Known registers and a known stack word at the fault: what the core file row reads back.
@@ -864,7 +875,7 @@ pub(crate) fn check_user_shell_calls_refuse() {
     expect_eq(b"cap_info(forged handle) -> stale handle", sys::caps::describe(0).map_or_else(|e| e.word(), |_| 0), -(sys::Status::CapStale as isize));
     expect_eq(
         b"console wait(w3=1) -> Invalid",
-        sys::invoke(console as azos_abi::cap::HandleWord, sys::invoke_abi::LOG_CONSOLE_WAIT, [0, 0, 0, 1]).0,
+        sys::invoke_writes::<{ sys::invoke_abi::LOG_CONSOLE_WAIT }>(console as azos_abi::cap::HandleWord, &mut [], 0, 1).0,
         INVALID,
     );
     // 611: a task id is no Domain handle, a task that is not a descendant (TID

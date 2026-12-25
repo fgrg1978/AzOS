@@ -188,10 +188,11 @@ config LOCKDEP_IRQ_INFERENCE
     bool "Lockdep: infer interrupt safety per class"
     default y
     help
-      A class seen taken in interrupt context and also taken with
+      A class waited for in interrupt context and also taken with
       interrupts on in task context is reported (an interrupt arriving
       while the task holds it, on that CPU, spins forever): Linux's
       hardirq-safe/unsafe inference, one state (AzOS has no softirq).
+      A try in interrupt context does not wait and does not count.
       Per acquisition: one class-table probe and a flag test. Off, not
       compiled.
 

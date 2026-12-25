@@ -40,7 +40,6 @@ mem-quota-canary	pending	adds rows to the built-in topology (crates/core/topolog
 neverallow-row-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 placement-norecord-canary	pending	
 power-cap-canary	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
-relibc-hello-test	pending	adds rows to the built-in topology (crates/core/topology/src/builder.rs): a runtime name needs the row gated at run time too (open)
 relro-writable-canary	pending	
 launch-fat-only-canary	pending	
 launch-missing-ignored-canary	pending	

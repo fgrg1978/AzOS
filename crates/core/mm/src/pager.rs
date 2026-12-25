@@ -569,9 +569,9 @@ fn zpool_store_at(owner: usize, obj: u64, pg: u64, frame: PhysAddr) -> Result<(u
     // The staging page: `pack` writes what is read of it.
     let mut scratch = NewFrames::one().map_err(|_| zpool::Error::Full)?;
     let buf = scratch.bytes();
-    // SAFETY: a frame of the direct map that is out of the table and shot down (above), so no thread writes it.
-    let page = unsafe { core::slice::from_raw_parts(addr::phys_to_virt(frame.as_usize()) as *const u8, PAGE_SIZE) };
-    let r = with_codec(|c| c.pack(page, buf)).and_then(|r| r).and_then(|packed| match packed {
+    // The frame is out of the table and shot down (above), so no thread writes it.
+    let packed = pmm::with_frame_read(frame.as_usize(), |page| with_codec(|c| c.pack(page, buf))).unwrap_or(Err(zpool::Error::BadPageSize));
+    let r = packed.and_then(|r| r).and_then(|packed| match packed {
         Packed::Skip => Err(zpool::Error::Incompressible),
         Packed::Fill(w) => with_pool(|p| p.insert_fill(owner, obj, pg, w).map(|()| (0, p.gen_of(obj, pg)))),
         Packed::Blob { len, nonce } => {

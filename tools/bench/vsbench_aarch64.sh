@@ -159,8 +159,7 @@ BENCH_MINIMAL_BANNER='[BENCH] bench-minimal: only idle+autorun run; all other ta
 
 # VSBENCH_ALL_USER_IMAGES (default 1): build every userspace image the hash tables
 # list. Set empty (VSBENCH_ALL_USER_IMAGES=) to build the ones the configuration
-# (KCONFIG_CONFIG) enables, which is all the bench-minimal kernel boots and needs no
-# relibc ports.
+# (KCONFIG_CONFIG) enables, which is all the bench-minimal kernel boots.
 VSBENCH_ALL_USER_IMAGES="${VSBENCH_ALL_USER_IMAGES-1}"
 
 # ── Build prerequisites: image hash tables + disk images, both ISAs ─────────
@@ -183,6 +182,9 @@ case "$VSBENCH_LOG_LEVEL" in
     *) die "VSBENCH_LOG_LEVEL=$VSBENCH_LOG_LEVEL: want err, warn, info or debug" ;;
 esac
 AZ_LEVEL="CONFIG_LOG_LEVEL_$(printf '%s' "$VSBENCH_LOG_LEVEL" | tr '[:lower:]' '[:upper:]')=y"
+# A `canary=` on the command line of the TCP boot does nothing in a kernel without the runtime canaries, and at this log level they are off.
+AZ_CANARY=""
+case "${VSBENCH_TCP_AZOS_APPEND:-}" in *canary=*) AZ_CANARY="CONFIG_CANARY_RUNTIME=y" ;; esac
 # The same diagnostic knobs as tools/bench/vsbench_compare.sh.
 # VSBENCH_AZOS_EXTRA_FEATURES: extra kernel features on both ISAs (e.g.
 # `switch-census`, whose `[SW-CENSUS]` lines need VSBENCH_LOG_LEVEL=debug).
@@ -217,9 +219,10 @@ A_IMG="$BENCH_TARGET/azos-aarch64/kernel.img"
 # kernel riscv64 constants (TIMER_FREQ 10 MHz against the aarch64 config's
 # value): every sleep/deadline lane in the aarch64 column fired early.
 A_CONFIG="$WORK/qemu-aarch64.config"
-{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config" && echo "$AZ_LEVEL"; } >"$A_CONFIG" \
+{ grep -v 'LOG_LEVEL' "$REPO_ROOT/config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config" && echo "$AZ_LEVEL" && echo "$AZ_CANARY"; } >"$A_CONFIG" \
     && ( cd "$REPO_ROOT" && KCONFIG_CONFIG="$A_CONFIG" python3 -m olddefconfig >/dev/null 2>&1 ) \
     && grep -q '^CONFIG_ARCH_AARCH64=y$' "$A_CONFIG" && grep -q "^$AZ_LEVEL\$" "$A_CONFIG" \
+    && { [ -z "$AZ_CANARY" ] || grep -q "^$AZ_CANARY\$" "$A_CONFIG"; } \
     || die "could not expand config/defconfigs/robot-sbc-aarch64-dev+qemu+native+gui.config"
 ( cd "$REPO_ROOT" && args="$(python3 tools/build/kconfig_to_cargo.py --select "$K_FEATURES" --out "$A_CONFIG.sel" "$A_CONFIG")" \
     && env -u RUSTFLAGS -u CARGO_BUILD_RUSTFLAGS \

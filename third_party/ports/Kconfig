@@ -58,3 +58,58 @@ config USERSPACE_KIBI
 
       y: the system volume carries /fat/KIBI.ELF and the built-in topology has
       its row (the shell may start it). Cost: the image's size on the volume.
+
+choice
+    prompt "Images of the commands from uutils (third_party/ports/uutils)"
+    depends on USERSPACE_COREUTIL
+    default UUTILS_EACH
+    help
+      basename, cat, dirname, false, pwd and true come from uutils
+      coreutils 0.13.0 (MIT), ported to the native SDK std target without
+      its message catalogues in other languages. A program does what it
+      does in both shapes; what differs is the room it takes and what it
+      may reach. Built by `make ports`.
+
+config UUTILS_EACH
+    bool "One image per command"
+    help
+      /fat/CAT.ELF, TRUE.ELF, FALSE.ELF, PWD.ELF, BASENAME.ELF and
+      DIRNAME.ELF, each with a topology row and a seccomp profile of its
+      own: only CAT.ELF holds a folder and may open a file.
+
+config UUTILS_ONE
+    bool "One image for all"
+    help
+      /fat/UUTILS.ELF, which runs the command it is started as. One row
+      holds what the widest of them needs, so `true` runs with the right
+      to read files that `cat` has; the shell lends it no folder.
+
+endchoice
+
+config USERSPACE_CAT
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_TRUE
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_FALSE
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_PWD
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_BASENAME
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_DIRNAME
+    bool
+    default y if UUTILS_EACH
+
+config USERSPACE_UUTILS
+    bool
+    default y if UUTILS_ONE

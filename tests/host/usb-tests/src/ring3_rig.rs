@@ -9,6 +9,7 @@ use azos_devif::outcome::{BAD_ARGUMENT, OK};
 use azos_usb::class::{Claim, Match, Registry, UsbClass, UsbClassDirect};
 use azos_usb::hw::Clock;
 use azos_usb::listing::Lister;
+use azos_rings::region::SharedMap;
 use azos_usb::ring3::{Bridge, Layout, Port, Sys, View, Window, WindowMemory};
 use azos_usb::usbcore::pipe::PipeRings;
 use azos_usb::MAX_PIPES;
@@ -36,6 +37,8 @@ pub struct Kernel {
     pub bridge: Bridge<'static>,
     pub view: View,
     pub woke_driver: u32,
+    /// Driver parks of 10 ms that time out before the kernel's next turn.
+    pub deaf_parks: u32,
 }
 
 impl Kernel {
@@ -61,8 +64,17 @@ pub struct KSys(pub Rc<RefCell<Kernel>>);
 impl Sys for KSys {
     fn wake(&mut self, _addr: usize) {}
     fn park(&mut self, _view: &View, _seen: u32) -> bool {
-        self.0.borrow_mut().turn();
+        let mut k = self.0.borrow_mut();
+        if k.deaf_parks > 0 {
+            k.deaf_parks -= 1;
+            k.rig.hw.clock().delay_us(10_000);
+            return false;
+        }
+        k.turn();
         true
+    }
+    fn now_us(&mut self) -> u64 {
+        self.0.borrow().rig.hw.clock().now_us()
     }
 }
 
@@ -80,10 +92,10 @@ impl Placed {
         let layout = Layout::new(upper, WINDOW);
         let region = rig.buffer(layout.total);
         // SAFETY: the mock's region is zeroed, page aligned and ours.
-        let view = unsafe { View::create(region.cpu() as usize, layout) };
+        let view = unsafe { SharedMap::from_mapping(region.cpu() as usize, layout.total) }.and_then(|mem| View::create(mem, layout)).unwrap();
         let window = Window { cpu: region.cpu().wrapping_add(layout.window), bus: region.bus() + layout.window as u64, len: layout.slice_len() };
         let bridge = Bridge::new(rig.rings, window);
-        let kernel = Rc::new(RefCell::new(Kernel { rig, rule, bridge, view, woke_driver: 0 }));
+        let kernel = Rc::new(RefCell::new(Kernel { rig, rule, bridge, view, woke_driver: 0, deaf_parks: 0 }));
         let local: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
         // SAFETY: the window of the region the mock allocated, used by nothing else here.
         let mem = unsafe { WindowMemory::slices(&view) }.unwrap();

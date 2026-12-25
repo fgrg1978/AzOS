@@ -63,7 +63,8 @@ pub struct PerCpu<T, const REMOTE_READ: bool = false> {
     v: PerCpuRemote<T>,
 }
 
-impl<T, const R: bool> PerCpu<T, R> {
+// `Send`: each CPU has its own instance, but the task that uses one is not the one that made it.
+impl<T: Send, const R: bool> PerCpu<T, R> {
     /// # Safety
     /// All-zero bytes must be a valid `T`.
     pub const unsafe fn zeroed() -> Self {
@@ -102,7 +103,7 @@ impl<T, const R: bool> PerCpu<T, R> {
     }
 }
 
-impl<T> PerCpu<T, false> {
+impl<T: Send> PerCpu<T, false> {
     #[inline(always)]
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn with_mut<X>(&self, _irq: &IrqOff, f: impl FnOnce(&mut T) -> X) -> X {
@@ -124,7 +125,7 @@ impl<T> PerCpu<T, false> {
     }
 }
 
-impl<T: Sync> PerCpu<T, true> {
+impl<T: Send + Sync> PerCpu<T, true> {
     /// Another CPU's instance, no lock. `T` is atomics read `Relaxed`, and the owner only ever has `&T`. `None` if that CPU has no area.
     #[inline(always)]
     pub fn remote_read<X>(&self, cpu: usize, f: impl FnOnce(&T) -> X) -> Option<X> {
@@ -133,7 +134,7 @@ impl<T: Sync> PerCpu<T, true> {
     }
 }
 
-impl<T: 'static, const R: bool> PerCpuVar for PerCpu<T, R> {
+impl<T: Send + 'static, const R: bool> PerCpuVar for PerCpu<T, R> {
     fn size(&self) -> usize { self.v.size() }
     fn align(&self) -> usize { self.v.align() }
     fn attached(&self, cpu: usize) -> bool { PerCpuVar::attached(&self.v, cpu) }
@@ -149,7 +150,7 @@ pub struct CpuOwned<T> {
     v: PerCpuRemote<SpinLock<T>>,
 }
 
-impl<T> CpuOwned<T> {
+impl<T: Send> CpuOwned<T> {
     /// One constructor site, so one lockdep class for every CPU's lock.
     pub const fn with_init(init: unsafe fn(*mut SpinLock<T>)) -> Self {
         CpuOwned { v: PerCpuRemote::with_init(init) }
@@ -174,7 +175,7 @@ impl<T> CpuOwned<T> {
     }
 }
 
-impl<T: 'static> PerCpuVar for CpuOwned<T> {
+impl<T: Send + 'static> PerCpuVar for CpuOwned<T> {
     fn size(&self) -> usize { self.v.size() }
     fn align(&self) -> usize { self.v.align() }
     fn attached(&self, cpu: usize) -> bool { PerCpuVar::attached(&self.v, cpu) }

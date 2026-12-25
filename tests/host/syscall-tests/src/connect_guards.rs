@@ -5,16 +5,8 @@
 // straight from a1, and the ownership gate / source-port arithmetic it does
 // on a0 first.
 //
-// The `addr_ptr` path goes through `read_sockaddr` (`handlers.rs:881`), which
-// for a user caller copies the 24-byte address with `azos_sched::copy_from_user`.
-// **What that costs and what it buys:** `copy_from_user` is the one place in
-// this crate where kernel logic is transcribed rather than pulled (see
-// `shims/sched/src/lib.rs`) — but the decision it makes per page is a call
-// into the real `azos_mm::vmm::translate_user`, which is the actual Sv39
-// permission walk. So the refusals below are the kernel's real answer about
-// whether a user VA is mapped, USER, and readable; only the chunking loop
-// around it is local. Read these as "what `sys_connect` does with a refusal",
-// not as coverage of `crates/core/sched/src/process.rs`.
+// The `addr_ptr` path goes through `read_native_addr` (`handlers.rs`), which copies the 24-byte address with
+// `azos_sched::UserSlice`, the kernel's own `azos_mm::uaccess` code: the refusals below are the real page walk's answer.
 
 use super::harness::serial;
 use azos_arch::mmu::PAGE_SIZE;
@@ -24,8 +16,7 @@ use azos_arch_api::PagePerms;
 const SCRATCH: usize = 0x0020_0000;
 
 /// A UDP socket owned by, and current for, tid 1 — with a user page table
-/// installed, so `read_sockaddr` takes the `copy_from_user` branch rather
-/// than the kernel raw-pointer branch.
+/// installed, so the copy walks the user's table rather than checking a kernel task's own memory.
 ///
 /// UDP and not TCP on purpose: `socket_connect_with_yield` completes a UDP
 /// connect immediately (no handshake to wait for), so the *success* control
@@ -58,14 +49,8 @@ fn write_sockaddr(dst: *mut u8) {
 
 /// A null `sockaddr` pointer, from both kinds of caller.
 ///
-/// **Divergence is on the kernel-context call, not the user one.** For a user
-/// caller, deleting `read_sockaddr`'s `if ptr == 0` line changes nothing: the
-/// copy still goes through `translate_user`, VA 0 is unmapped, the copy
-/// fails, the answer is still -1. The check earns its place on the
-/// `user_pt == 0` branch, which does a raw 24-byte read at the pointer — with
-/// the line removed that is a load from address 0 in S-mode, i.e. a fatal
-/// fault and a reset. Both are asserted, with which is which recorded, so the
-/// user-context assertion is not mistaken for coverage of the check.
+/// Without `read_native_addr`'s `if ptr == 0` line both calls answer `Fault` instead of -1: the user's VA 0 is unmapped, and a kernel
+/// task may not name memory below `KERNEL_CTX_FLOOR`.
 #[test]
 fn connect_refuses_a_null_sockaddr() {
     let _g = serial();
@@ -83,7 +68,7 @@ fn connect_refuses_a_null_sockaddr() {
 }
 
 /// A pointer into the caller's own address space that simply is not mapped.
-/// The required outcome is a clean -1 — on the board this is a page fault in
+/// The required outcome is a clean `Fault` — on the board this is a page fault in
 /// S-mode while servicing a syscall, which `panic = "abort"` turns into a
 /// reset.
 ///
@@ -96,7 +81,7 @@ fn connect_refuses_an_unmapped_sockaddr() {
     let pt = azos_mm::pmm::alloc_page().unwrap().as_usize();
     let fd = udp_socket_for_current_task(pt);
 
-    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 24, u64::MAX), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, SCRATCH as u64, 24, u64::MAX), azos_abi::error::Status::Fault.to_syscall_ret());
 
     let p = map_scratch(pt, SCRATCH, PagePerms::USER_RW);
     write_sockaddr(p);
@@ -142,7 +127,7 @@ fn connect_refuses_a_sockaddr_that_straddles_into_an_unmapped_page() {
     for off in 1..=23usize {
         assert_eq!(
             sys_connect_syscall(fd as u64, (last_ok + off) as u64, 24, u64::MAX),
-            -1,
+            azos_abi::error::Status::Fault.to_syscall_ret(),
             "sockaddr at page_end - {} must be refused, not partially read",
             24 - off
         );
@@ -169,7 +154,7 @@ fn connect_refuses_a_kernel_page_named_by_a_user_task() {
     write_sockaddr(p);
     assert_eq!(
         sys_connect_syscall(fd as u64, SCRATCH as u64, 24, u64::MAX),
-        -1,
+        azos_abi::error::Status::Fault.to_syscall_ret(),
         "a kernel-only page must not be readable through a syscall argument"
     );
 

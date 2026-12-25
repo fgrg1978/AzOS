@@ -80,7 +80,7 @@ rows += re.findall(r'^\s*host_job host_features_row\s+"[^"]*"\s+([\w-]+)\s+(\S+)
 for r in dict.fromkeys(rows):
     print("\t".join(r))
 PY
-    for p in micro-config "host-image-table PROGRAMS_CHECK=0" lx-modules "az MOD=ina219"; do
+    for p in micro-config "host-image-table PROGRAMS_CHECK=0" "az MOD=ina219"; do
         make $p </dev/null >"$dir.tmp/logs/prereq-${p%% *}.log" 2>&1 || echo "prereq make $p failed" >>"$dir.tmp/prereq-failed"
     done
     while IFS="$(printf '\t')" read -r s feats; do

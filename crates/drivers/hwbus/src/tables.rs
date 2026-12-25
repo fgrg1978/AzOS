@@ -22,17 +22,4 @@ pub struct DriverIds {
     pub dma: bool,
 }
 
-#[cfg(feature = "foreign")]
-#[derive(Clone, Copy, Debug)]
-pub struct ForeignEntry {
-    pub pattern: Pattern<'static>,
-    pub class: &'static str,
-    pub module: &'static str,
-}
-
 include!(concat!(env!("OUT_DIR"), "/hwbus_native.rs"));
-
-#[cfg(feature = "foreign")]
-pub fn first_conflict(native: &[NativeEntry], foreign: &[ForeignEntry]) -> Option<(usize, usize)> {
-    crate::pattern::first_overlap(native, foreign, |n| n.pattern, |l| l.pattern)
-}

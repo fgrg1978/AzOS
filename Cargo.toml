@@ -133,8 +133,6 @@ exclude = [
     "tests/host/behavior-tests/shims/ota",
     "tests/host/behavior-tests/shims/fs",
     "tests/host/libsys-tests",
-    # relibc-azos-tests — the pure helpers of the relibc platform layer.
-    "tests/host/relibc-azos-tests",
     # The user shell's pure modules, and the shell and
     # tool images themselves (each carries its own `[workspace]` marker).
     "tests/host/sh-tests",
@@ -321,13 +319,6 @@ exclude = [
     # nvme-tests: the NVMe wire protocol (crates/drivers/nvme). Run with:
     #   cd tests/host/nvme-tests && cargo test --release
     "tests/host/nvme-tests",
-    "tests/host/lx-loader-tests",
-    # The Linux layer: never a member, so a workspace build links none of it;
-    # the kernel links only azos_lx_ids (ids, no Linux code), and only under
-    # its Linux feature `lx-server`.
-    "crates/drivers/lx/emul",
-    "crates/drivers/lx/loader",
-    "crates/drivers/lx/ids",
     "tests/host/dma-tests",
     "tests/host/iommu-tests",
     "tests/host/tpm-tests",
@@ -389,7 +380,7 @@ exclude = [
     # mcpd: the MCP bridge, a ring-3 image with its own [workspace]; mcpd-tests is its host suite.
     "userspace/services/mcpd",
     "tests/host/mcpd-tests",
-    # sshd: the SSH server, a ring-3 image with its own [workspace]; sshd-tests is its host suite.
+    # sshd: the SSH server, a std program (tools/build/sdk_cargo.py) with its own [workspace]; sshd-tests is its host suite.
     "userspace/services/sshd",
     "tests/host/sshd-tests",
     # vmmd: the virtual-machine monitor, a ring-3 image with its own [workspace]; vmmd-tests is its host suite.
@@ -622,8 +613,8 @@ members = [
     # Real-time clocks (goldfish, PL031, MC146818, PCF8563); no_std, pure, host-tested via
     # tests/host/drivers-tests. Kernel consumer: boot/rtc.rs (Kconfig DRV_RTC).
     "crates/drivers/rtc",
-    # The relocatable-object loader of the native module host (azmod) and the
-    # Linux layer's loader; no_std; host-tested via tests/host/azmod-tests.
+    # The relocatable-object loader of the native module host (azmod);
+    # no_std; host-tested via tests/host/azmod-tests.
     "crates/core/relobj",
 ]
 

@@ -19,7 +19,7 @@ use azos_abi::invoke::{
     DOMAIN_SUBREAPER,
     is_domain_self, op, op_class, op_kind, op_of, LOG_CONSOLE_WAIT, LOG_CONSOLE_WRITE, INVOKE_FLAGS_KNOWN, INVOKE_OP_MASK, INVOKE_REGS, INVOKE_REG_WORDS,
 };
-#[cfg(feature = "module-loader")]
+#[cfg(feature = "az-modules")]
 use azos_abi::invoke::{DOMAIN_MODULE_MAP_X, DOMAIN_MODULE_STARTED, DOMAIN_MODULE_VERIFY};
 use azos_abi::ipc_msg::{MsgDesc, MSG_WORDS_MAX, MSG_VERSION};
 use azos_caps::cap::{targets, Cap, CapError};
@@ -163,11 +163,11 @@ pub(crate) fn sys_invoke(
             desc.version = MSG_VERSION;
             desc.n_words = c.nrep as u8;
             desc.words[..c.nrep].copy_from_slice(&c.rep[..c.nrep]);
-            if azos_sched::UserPtr::<MsgDesc>::new(a2).write_prefix(&desc, MsgDesc::write_back_len(declared)).is_err() {
+            if let Err(e) = crate::ipc_handlers::write_back_desc(a2, &desc, declared) {
                 if c.op == ENDPOINT_DERIVE && rc > 0 {
                     let _ = crate::caps::sys_cap_close(rc as u64);
                 }
-                return Status::Fault.to_syscall_ret();
+                return e;
             }
         }
     }
@@ -383,11 +383,11 @@ fn domain_self_op(c: &mut Call) -> i64 {
             }
         }
         DOMAIN_VDSO_MAP => crate::vdso_notify::sys_vdso_task_map(),
-        #[cfg(feature = "module-loader")]
+        #[cfg(feature = "az-modules")]
         DOMAIN_MODULE_VERIFY => crate::module_ops::sys_module_verify(w[0], w[1], w[2], w[3]),
-        #[cfg(feature = "module-loader")]
+        #[cfg(feature = "az-modules")]
         DOMAIN_MODULE_MAP_X => crate::module_ops::sys_module_map_x(w[0], w[1], w[2]),
-        #[cfg(feature = "module-loader")]
+        #[cfg(feature = "az-modules")]
         DOMAIN_MODULE_STARTED => crate::module_ops::sys_module_started(w[0]),
         DOMAIN_SUP_GIVE_UP => crate::domain_cap::give_up(c.tid, w[0]),
         #[cfg(any(feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]

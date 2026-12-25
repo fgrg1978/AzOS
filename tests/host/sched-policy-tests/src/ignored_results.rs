@@ -77,7 +77,7 @@ fn overcharged_fork_abandons_child() {
     let f = body(&p, "fn fork_hooked_inner(");
     let charge = f.find("set_task_mem(child_idx").expect("the child is not charged");
     let gate = f.find("charged.and_then(|()| before_release(child_tid))").expect("a refused charge does not stop the child");
-    let abandon = f.find("task_abandon_unstarted(child_tid)").unwrap();
+    let abandon = f.find("held.abandon()").unwrap();
     assert!(charge < gate && gate < abandon);
     assert!(f[charge..gate].contains("MemRefusal::OverBudget => ForkRefusalSite::MemBudget"));
 }
@@ -138,7 +138,7 @@ fn adoption_charge_precedes_swap() {
     let charge = f.find("domain::charge(key, used).is_none()").expect("a refused adoption charge is ignored");
     let refused = &f[charge..];
     let leave = refused.find("domain::leave(key)").expect("a refused charge keeps the joined domain");
-    assert!(leave < refused.find("return false").unwrap());
+    assert!(leave < refused.find("return None").unwrap());
     assert!(charge < f.find(".domain.swap(key").unwrap(), "the task moves before its pages are charged");
 }
 

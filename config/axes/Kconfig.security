@@ -174,6 +174,9 @@ config SECURITY_WEAKER_CONSOLE_LOCKDOWN
 config SECURITY_WEAKER_CONSOLE_LOGIN
     def_bool !CONSOLE_LOGIN && !DEV_RELAXED_ACCESS && !MICRO && CONSOLE_PROGRAM_SH && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
 
+config SECURITY_WEAKER_CRASHDUMP
+    def_bool CRASHDUMP && SECURITY_CONFIDENTIAL
+
 config SECURITY_WEAKER_DECISION_REFUSALS_DURABLE
     def_bool !DECISION_REFUSALS_DURABLE && !SECURITY_GENERAL
 
@@ -188,6 +191,9 @@ config SECURITY_WEAKER_DTB_FROM_IMAGE
 
 config SECURITY_WEAKER_ELF_REFUSE_BAD_PROPERTIES
     def_bool !ELF_REFUSE_BAD_PROPERTIES && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_ENTROPY_OUTSIDE_CREDIT
+    def_bool ENTROPY_OUTSIDE_CREDIT && SECURITY_CONFIDENTIAL
 
 config SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED
     def_bool !ENTROPY_UNSEEDED_FAIL_CLOSED && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
@@ -249,9 +255,6 @@ config SECURITY_WEAKER_KLOG
 config SECURITY_WEAKER_LINK_PROVISIONING_ENFORCED
     def_bool !LINK_PROVISIONING_ENFORCED && USE_ROBOT && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
 
-config SECURITY_WEAKER_LX_SERVER_PER_DEVICE
-    def_bool !LX_SERVER_PER_DEVICE && LX_MODULE_MAP_PER_ID && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
-
 config SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX
     def_bool !MITIGATION_SPECTRE_V1_INDEX && !SECURITY_GENERAL
 
@@ -261,6 +264,12 @@ config SECURITY_WEAKER_MM_BORROW_MIN_KIB
 config SECURITY_WEAKER_NET_NICQ_ETH_NAMES
     def_bool NET_NICQ_ETH_NAMES && !SECURITY_GENERAL
 
+config SECURITY_WEAKER_MM_VA_QUARANTINE_MIB
+    def_bool (((SECURITY_HARDENED) && MM_VA_QUARANTINE_MIB < 16) || ((SECURITY_SEPARATION_STATIC) && MM_VA_QUARANTINE_MIB < 32) || ((SECURITY_CONFIDENTIAL) && MM_VA_QUARANTINE_MIB < 64))
+
+config SECURITY_WEAKER_MM_VA_QUARANTINE_RANGES
+    def_bool (((SECURITY_HARDENED) && MM_VA_QUARANTINE_RANGES < 128) || ((SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL) && MM_VA_QUARANTINE_RANGES < 256))
+
 config SECURITY_WEAKER_NTPD_MIN_SOURCES
     def_bool NTPD_MIN_SOURCES < 2 && NTPD && !SECURITY_GENERAL
 
@@ -269,6 +278,9 @@ config SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD
 
 config SECURITY_WEAKER_OTA_FLOOR_TPM_NV
     def_bool !OTA_FLOOR_TPM_NV && TPM && KEY_ROTATION && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_REFUSE
+    def_bool !OTA_FLOOR_UNREADABLE_REFUSE && OTA_FLOOR_TPM_NV && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
 config SECURITY_WEAKER_OTA_SIG_MANDATORY
     def_bool !OTA_SIG_MANDATORY && BOOT_SLOTS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
@@ -333,11 +345,17 @@ config SECURITY_WEAKER_SSHD_REQUIRE_STRICT_KEX
 config SECURITY_WEAKER_SSHD_SEALED_REFUSALS
     def_bool !SSHD_SEALED_REFUSALS && !SECURITY_GENERAL && SSHD
 
+config SECURITY_WEAKER_STOP_STATE_TPM
+    def_bool !STOP_STATE_TPM && KEYSTORE_TPM_NV && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_SYSCALL_VDSO_ONLY
     def_bool !SYSCALL_VDSO_ONLY && !SECURITY_GENERAL
 
 config SECURITY_WEAKER_SYSIMAGE_CRYPTO
     def_bool SYSIMAGE_CRYPTO && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_SYSIMAGE_PLACE_REQUIRE
+    def_bool !SYSIMAGE_PLACE_REQUIRE && SHARED_SYSIMAGE && !USER_ASLR_NEVER && (SECURITY_HARDENED || SECURITY_CONFIDENTIAL)
 
 config SECURITY_WEAKER_TOPOLOGY_DEFERRED_ROWS
     def_bool TOPOLOGY_DEFERRED_ROWS && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
@@ -363,8 +381,17 @@ config SECURITY_WEAKER_TOPOLOGY_SOURCE_SIGNED_REQUIRED
 config SECURITY_WEAKER_TPM
     def_bool !TPM && !SECURITY_GENERAL && !HWCLASS_EMBEDDED && !PRESET_MICROVM
 
+config SECURITY_WEAKER_TPM_ABSENT_GO_ON
+    def_bool TPM_ABSENT_GO_ON && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
+
+config SECURITY_WEAKER_TPM_ABSENT_REFUSE
+    def_bool !TPM_ABSENT_REFUSE && TPM && SECURITY_CONFIDENTIAL && SECURITY_CONFIDENTIAL
+
 config SECURITY_WEAKER_USB_ADMIT_WITHOUT_ROWS
     def_bool USB_ADMIT_WITHOUT_ROWS && (!SECURITY_GENERAL || !BUILD_TYPE_DEV)
+
+config SECURITY_WEAKER_USB_APPROVE
+    def_bool USB_APPROVE && !SECURITY_GENERAL && (SECURITY_GENERAL || SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
 config SECURITY_WEAKER_USB_FAULT_BAN
     def_bool !USB_FAULT_BAN && USB_HOST && !SECURITY_GENERAL
@@ -411,6 +438,9 @@ config SECURITY_WEAKER_X86_INTR_REMAP_REQUIRE
 config SECURITY_WEAKER_X86_IOMMU_REQUIRED
     def_bool ARCH_X86_64 && !X86_IOMMU_REQUIRED && SECURITY_CONFIDENTIAL
 
+config SECURITY_WEAKER_X86_ISOLATE_KERNEL_NEVER
+    def_bool ARCH_X86_64 && X86_ISOLATE_KERNEL_NEVER && !SECURITY_GENERAL
+
 config SECURITY_WEAKER_X86_MIT_BHI_NEVER
     def_bool ARCH_X86_64 && X86_MIT_BHI_NEVER && !SECURITY_GENERAL
 
@@ -425,6 +455,9 @@ config SECURITY_WEAKER_X86_MIT_MDS_TAA_NEVER
 
 config SECURITY_WEAKER_X86_MIT_MELTDOWN_NEVER
     def_bool ARCH_X86_64 && X86_MIT_MELTDOWN_NEVER && !SECURITY_GENERAL
+
+config SECURITY_WEAKER_X86_MIT_MELTDOWN_REQUIRE
+    def_bool ARCH_X86_64 && !X86_MIT_MELTDOWN_REQUIRE && (SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL)
 
 config SECURITY_WEAKER_X86_MIT_RETBLEED_NEVER
     def_bool ARCH_X86_64 && X86_MIT_RETBLEED_NEVER && !SECURITY_GENERAL
@@ -500,8 +533,8 @@ config DEV_RELAXED_ACCESS
         CONSOLE_LOGIN           default y (the shell is behind a login)
         MCP_OPERATOR_WARRANT_CONSOLE  default n (the operator's warrant is not printed)
 
-      SSHD is off in every profile, and where it is on its row starts only
-      with a [login.NAME] row, even in development.
+      SSHD is on only in the server preset, and wherever it is on its port
+      stays closed while nobody has a key, even in development.
 
       On a development image (BUILD_TYPE_DEV) with the base security posture
       this option is y by default and turns the three the other way, so a QEMU
@@ -633,23 +666,58 @@ comment "Chosen by probe: ARCH_CAPABILITIES and CPUID first, the family/model ta
 
 choice
     prompt "Meltdown (rogue data cache load): kernel page-table isolation"
+    default X86_MIT_MELTDOWN_REQUIRE if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
     default X86_MIT_MELTDOWN_PROBE
     help
       Intel cores that speculate a user load past the privilege check read
       kernel memory (CVE-2017-5754). Affected unless
       IA32_ARCH_CAPABILITIES.RDCL_NO says otherwise; AMD and Hygon cores never
-      are. The mitigation is KPTI (a user page table without the kernel), which
-      is NOT in the tree yet: on an affected CPU probe prints
-      `meltdown=vulnerable` and require refuses to boot.
-      n: not looked at. Cost when KPTI lands: a CR3 write per kernel entry and
-      exit (PCID makes it a few tens of cycles).
+      are. probe: ring 3 of an affected CPU runs without the kernel mapped
+      (X86_ISOLATE_KERNEL, which states the cost); with that option at n the
+      boot prints `meltdown=vulnerable` and, above the General level, records
+      it. An affected secondary whose boot CPU is not isolated stays offline
+      (with X86_ISOLATE_KERNEL at n it runs, and the boot says so).
+      require: an affected boot CPU stops the boot and an affected secondary
+      stays offline, isolation or not (the default of the Separation and
+      Confidential postures).
+      n: not looked at. Cost: none.
 
     config X86_MIT_MELTDOWN_NEVER
         bool "n: do not look at it, do nothing"
     config X86_MIT_MELTDOWN_PROBE
-        bool "probe: mitigate when the CPU is affected, say so when the tree cannot"
+        bool "probe: isolate the kernel when the CPU is affected (X86_ISOLATE_KERNEL)"
     config X86_MIT_MELTDOWN_REQUIRE
-        bool "require: refuse to boot on an affected CPU the tree cannot mitigate"
+        bool "require: refuse to boot on an affected CPU"
+endchoice
+
+choice
+    prompt "Kernel isolation: ring 3 runs without the kernel mapped"
+    default X86_ISOLATE_KERNEL_AUTO
+    help
+      Each user address space gets a second root table for ring 3. Its kernel
+      half holds what the CPU touches before the entry code changes CR3 and
+      nothing else: the entry code, the IDT and, per CPU, the GDT, the TSS and
+      small entry stacks (Documentation/security.md lists them and what they
+      hold). A core that reads past the privilege check (Meltdown) then finds
+      no kernel memory to read: what stays besides are the registers of the
+      kernel's devices, mapped uncached in every address space.
+      auto: on a CPU that X86_MIT_MELTDOWN = probe finds affected.
+      always: on every CPU, for a measurement or a test.
+      n: never, and the code is not built.
+      Cost where it is on: a CR3 write on each entry from ring 3 and each
+      return, a second root page per address space, a few pages per CPU, one
+      page fault for each root slot a program first uses, and no global TLB
+      entries.
+      PCID stays off on such a CPU, so each of those writes drops the TLB:
+      `mmu::isolate::PCID_PROVEN` says what lets it on. Cost where it
+      is built and off: a compare and a branch per return to ring 3.
+
+    config X86_ISOLATE_KERNEL_NEVER
+        bool "n: the kernel stays mapped"
+    config X86_ISOLATE_KERNEL_AUTO
+        bool "auto: on the CPUs that need it"
+    config X86_ISOLATE_KERNEL_ALWAYS
+        bool "always: on every CPU"
 endchoice
 
 choice
@@ -1005,8 +1073,6 @@ endif # ARCH_AARCH64
 comment "Not implemented (no symbol until the code exists):"
 
 comment "  branch-predictor / buffer flush on a switch between address spaces"
-
-comment "  kernel page-table isolation (KPTI-equivalent; X86_MIT_MELTDOWN only reports it)"
 
 comment "  speculation barrier on syscall entry"
 

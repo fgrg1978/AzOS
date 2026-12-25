@@ -39,7 +39,7 @@ The turn budget is `call_budget_us`. Admission compares it with the budget the c
 
 ### Exhaustion
 
-When a call has used its turn budget under a borrowed reservation, the scheduler stops running the server on it (`Owner::budget_due`, `flush_budget`): the server runs at its own priority from then on, the caller's reservation keeps what is left and is not charged further, the server is told with `CALL_NOTICE_BUDGET` and one decision record is written. The next call is not refused for this: admission already compares the budget with each call's deadline, and a server that overruns every turn is a row whose budget is wrong, which the notice and the record show. A refused call would turn a server's overrun into the callers' failure; the degrade moves it onto the server alone.
+When a call has used its turn budget under a borrowed reservation, the scheduler stops running the server on it (`Owner::budget_due`, `Notices::tell`): the server runs at its own priority from then on, the caller's reservation keeps what is left and is not charged further, the server is told with `CALL_NOTICE_BUDGET` and one decision record is written. The next call is not refused for this: admission already compares the budget with each call's deadline, and a server that overruns every turn is a row whose budget is wrong, which the notice and the record show. A refused call would turn a server's overrun into the callers' failure; the degrade moves it onto the server alone.
 
 The enforcement instant is armed by `rt_core::proxy_run_bound`, the sooner of the reservation's budget left and the call's budget left, at least one tick.
 

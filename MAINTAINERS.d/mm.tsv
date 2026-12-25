@@ -16,11 +16,12 @@ userspace/tests/mempress/**	mm
 tools/gate/reclaim_row.py	mm
 userspace/lib/ualloc/**	mm
 tests/host/ualloc-tests/**	mm
-tools/lint/unsafe_{budget,core,debt,location,rule}.*	mm
+tools/lint/unsafe_{address,budget,core,debt,location,rule}.*	mm
 tools/gate/rows/mm.{sh,tsv,d/**}	mm
 tools/lint/areas/mm/**	mm
 tests/host/syscall-tests/src/file_fault_cover.rs	mm
 tests/host/syscall-tests/src/file_contain.rs	mm
 kernel/src/tasks/contain.rs	mm
 kernel/src/boot/contain_ktests.rs	mm
+kernel/src/boot/device_window_ktests.rs	mm
 tools/lint/memobj_addr*	mm

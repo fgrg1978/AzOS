@@ -6,14 +6,18 @@
 
 use azos_abi::call_error::IpcError;
 use azos_abi::invoke::{join_words, DOMAIN_SELF, DOMAIN_UPTIME, INVOKE_REGS, LOG_CONSOLE_WRITE};
+use crate::checked::{invoke_reads, invoke_values};
 use azos_abi::syscall_nr::{
     SYS_CAP_CLOSE, SYS_EXIT, SYS_INVOKE, SYS_IPC_ACCEPT, SYS_IPC_CALL,
     SYS_IPC_REPLY_ACCEPT,
 };
 
 /// Raw trap: `nr` in a7, `a` in a0..a5, result in a0.
+///
+/// # Safety
+/// The arguments meet the contract of syscall `nr`: memory they name is valid for what the call does to it.
 #[inline(always)]
-pub fn syscall(nr: u64, a: [usize; 6]) -> isize {
+pub unsafe fn syscall(nr: u64, a: [usize; 6]) -> isize {
     let ret: isize;
     // SAFETY: `ecall` traps to the kernel; every register it writes is declared.
     unsafe {
@@ -37,11 +41,13 @@ pub fn syscall(nr: u64, a: [usize; 6]) -> isize {
 /// `SYS_CAP_CLOSE` for a dropped `azos_abi::cap::Cap`.
 #[no_mangle]
 pub extern "Rust" fn azos_cap_close(raw: azos_abi::cap::HandleWord) {
-    syscall(SYS_CAP_CLOSE, [raw as usize, 0, 0, 0, 0, 0]);
+    // SAFETY: the kernel checks the word.
+    unsafe { syscall(SYS_CAP_CLOSE, [raw as usize, 0, 0, 0, 0, 0]) };
 }
 
 pub fn exit(code: i32) -> ! {
-    syscall(SYS_EXIT, [code as usize, 0, 0, 0, 0, 0]);
+    // SAFETY: a plain call.
+    unsafe { syscall(SYS_EXIT, [code as usize, 0, 0, 0, 0, 0]) };
     // The kernel does not return to a task that exited.
     loop {}
 }
@@ -80,22 +86,25 @@ pub(crate) unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> (isize, [u64; 4]) 
 }
 
 /// Register-form invoke (`azos_abi::invoke`): words in `a2..a5`, value in `a0`, reply words in `a1..a4` (the words passed, if the op replies none).
+///
+/// # Safety
+/// Memory a word names is valid for what `op` does to it, and what the program still uses keeps the access it relies on.
 #[inline(always)]
-pub fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
-    // SAFETY: as for the register-form invoke ABI, the kernel checks the handle and operation.
+pub unsafe fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
+    // SAFETY: the caller's contract.
     unsafe { syscall_replies(SYS_INVOKE, [handle as u64, INVOKE_REGS | op as u64, w[0], w[1], w[2], w[3]]) }
 }
 
 /// Nanoseconds since boot (`DOMAIN_UPTIME`), always a trap: the two reply words, joined.
 pub fn uptime_ns() -> u64 {
-    let (_, w) = invoke(DOMAIN_SELF.to_word(), DOMAIN_UPTIME, [0; 4]);
+    let (_, w) = invoke_values::<DOMAIN_UPTIME>(DOMAIN_SELF.to_word(), [0; 4]);
     join_words(w[0], w[1], usize::BITS)
 }
 
 /// Write `s` to the console. Nothing is written if this task holds no console.
 pub fn print(s: &[u8]) {
     if let Ok(h) = super::caps::find::<azos_abi::cap::targets::Console>(0) {
-        invoke(h.raw(), LOG_CONSOLE_WRITE, [s.as_ptr() as usize as u64, s.len() as u64, 0, 0]);
+        invoke_reads::<LOG_CONSOLE_WRITE>(h.raw(), s, 0, 0);
     }
 }
 
@@ -209,7 +218,8 @@ fn einval() -> isize {
 
 pub(crate) unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> isize {
     match narrow([a0, a1, a2, a3, a4, a5]) {
-        Some(a) => syscall(nr, a),
+        // SAFETY: the caller's contract.
+        Some(a) => unsafe { syscall(nr, a) },
         None => einval(),
     }
 }
@@ -230,7 +240,11 @@ pub(crate) unsafe fn syscall1(nr: u64, a0: u64) -> isize {
 }
 
 /// Descriptor-form invoke: `*desc` carries the words in and the reply out.
-pub(crate) fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut azos_abi::ipc_msg::MsgDesc) -> isize {
+///
+/// # Safety
+/// As [`invoke`], for the words `desc` carries.
+pub(crate) unsafe fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut azos_abi::ipc_msg::MsgDesc) -> isize {
     let d = desc as *mut azos_abi::ipc_msg::MsgDesc as usize;
-    syscall(SYS_INVOKE, [handle as usize, op as usize, d, 0, 0, 0])
+    // SAFETY: the caller's contract, and the descriptor is this call's for its whole length.
+    unsafe { syscall(SYS_INVOKE, [handle as usize, op as usize, d, 0, 0, 0]) }
 }

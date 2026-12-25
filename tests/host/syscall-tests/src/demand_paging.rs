@@ -146,7 +146,7 @@ fn a_kernel_copy_into_fresh_mmap_memory_commits_it() {
     let pt = space();
     let base = map(2, RW, 0);
     assert!(azos_mm::vmm::user_write_would_be_permitted(pt, base + 8), "a reserved RW page is writable");
-    assert!(azos_mm::vmm::translate_user(pt, base + 8, true).is_some(), "copy_to_user must not see EFAULT");
+    assert!(azos_mm::vmm::translate_user(pt, base + 8, true).is_some(), "a kernel copy must not see a fault");
     assert!(committed(pt, base));
     let ro = map(1, RO, 0);
     assert!(!azos_mm::vmm::user_write_would_be_permitted(pt, ro));

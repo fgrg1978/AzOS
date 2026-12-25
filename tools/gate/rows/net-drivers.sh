@@ -188,7 +188,7 @@ nic_iommu_row() { # nic_iommu_row <label> <riscv64|aarch64|x86_64> <e1000e|igb> 
     esac
     par_ready
     if [ "$isa" = x86_64 ]; then
-        X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|$NIC_TRAP" -smp 1 -nic none -device intel-iommu "${dev[@]}" \
+        X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM" X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|$NIC_TRAP" -smp 1 -nic none -device intel-iommu "${dev[@]}" \
             || { rm -f "$kcopy" "$kcopy.features"; return; }
     else
         if [ "$isa" = riscv64 ]; then

@@ -80,8 +80,10 @@
 .equ IPC_FAST_LO,      {ipc_fast_lo}
 
 .equ SYSCALL_ABI_CANARY, {syscall_abi_canary}
-.equ SUM_ENTRY_CANARY, {sum_entry_canary}   # canary `rv-sum-entry-canary`: no SUM clear
-.equ SSTATUS_SUM_BIT,  {sstatus_sum}
+# What a handler runs without, by where the trap came from.
+.equ SSTATUS_OFF_KERNEL, {sstatus_off_kernel}
+.equ SSTATUS_OFF_USER,   {sstatus_off_user}
+.equ SSTATUS_FS,         {sstatus_fs}
 .equ SYSCALL_ABI_CANARY_A1, {syscall_abi_canary_a1}
 .equ TASK_REAP_OFFSET, {task_reap_off}  # Task::reap_on_resume (Chain E commit 9)
 .equ RESUME_EXIT_CALL, {resume_exit_call}  # azos_sched::scheduler::IPC_FAST_EXIT_CALL
@@ -297,12 +299,15 @@ trap_save_context:
     # x5/t0 is already saved in the frame at this point, so it is free.
     csrr t0, stvec              # per-hart CSR; U-mode cannot write it
     lw   tp, -4(t0)             # id word sits 4 bytes below every vector slot
+    li   t4, SSTATUS_OFF_USER
     j save_csrs
 
 save_smode_sp:
     # Came from S-mode: original SP = current SP + frame size
     addi t0, sp, TRAP_FRAME_SIZE
     sd t0, TF_SP(sp)            # regs[2] = kernel SP before frame
+    # FS stays: the interrupted task may be inside `VectorFpAccess`.
+    li t4, SSTATUS_OFF_KERNEL
 
 save_csrs:
     csrr t0, sepc
@@ -310,12 +315,11 @@ save_csrs:
 
     sd t5, TF_SSTATUS(sp)
 
-    # The frame keeps the SUM the trap interrupted (the return restores it);
-    # the handler, and any task it switches to, runs with user memory closed.
-.if SUM_ENTRY_CANARY == 0
-    li t0, SSTATUS_SUM_BIT
-    csrc sstatus, t0
-.endif
+    # The frame keeps the SUM, FS and VS the trap interrupted (the return
+    # restores them); the handler, and any task it switches to, runs with user
+    # memory closed and FS off. VS stays: on, it says ring 3's vector state is
+    # in the registers, and the switch reads it to save them.
+    csrc sstatus, t4
 
     csrr t0, stval
     sd t0, TF_STVAL(sp)
@@ -625,6 +629,13 @@ trap_from_user:
     sd   a1, TF_SEPC(sp)
     csrr a1, sstatus
     sd   a1, TF_SSTATUS(sp)
+    # FS off for the kernel; the frame keeps the user's. An sstatus write
+    # serialises the pipeline, so none when it is already off.
+    li   t1, SSTATUS_FS
+    and  t2, a1, t1
+    beqz t2, .Llean_fs_off
+    csrc sstatus, t1
+.Llean_fs_off:
     sd   zero, TF_STVAL(sp)          # an `ecall` has no faulting value
     sd   a0, TF_SCAUSE(sp)
 

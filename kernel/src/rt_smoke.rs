@@ -340,6 +340,9 @@ fn ctl_task(_: usize) {
         ns(STAT_C.resp.load(Ordering::Relaxed)), x_over, exhausted, shut, others));
     STOP.store(true, Ordering::Release);
     block_until(now() + ms(20));
+    while rt::draining() {
+        block_until(now() + ms(1));
+    }
 
     // ── admit ──
     let mk = |prio| azos_sched::task_create_affinity("rt-adm", idle_holder, 0, prio, HART);

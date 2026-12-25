@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Host-side tests for the audio server (`userspace/services/audiod`).
 //!
-//! `mixer.rs` and `server.rs` are pulled in with `#[path]`, so the code under
+//! `budget.rs`, `mixer.rs` and `server.rs` are pulled in with `#[path]`, so the code under
 //! test is the code `AUDIOD.ELF` is built from. The server asks the world for
 //! everything through its `Env` trait; here the world is a heap (the clients'
 //! queues and arenas, the device's) and a fake device that plays what is
@@ -10,6 +10,9 @@
 //! the device in one thread, one `tick` at a time.
 //!
 //! Every test names the canary that turns it red.
+
+#[path = "../../../../userspace/services/audiod/src/budget.rs"]
+pub mod budget;
 
 #[path = "../../../../userspace/services/audiod/src/mixer.rs"]
 pub mod mixer;
@@ -1005,6 +1008,50 @@ mod wire {
         assert_eq!(r.code, outcome::BAD_ARGUMENT);
         assert_eq!(std::mem::take(&mut w.borrow_mut().released), [21, 23]);
         assert_eq!(srv.live_streams(), 0);
+    }
+}
+
+#[cfg(test)]
+mod reservation {
+    use crate::budget::{ask_again, LONGEST_PERIOD_NS};
+    use azos_abi::call_error::SchedError;
+
+    /// The waits of a mixer that is always told `Busy`.
+    fn waits(period_ns: u64) -> Vec<u64> {
+        let mut waited = 0;
+        std::iter::from_fn(|| {
+            let wait = ask_again(SchedError::Busy, waited, period_ns)?;
+            waited += wait;
+            Some(wait)
+        })
+        .take(100)
+        .collect()
+    }
+
+    /// Kconfig lets the period be 1 ms to 100 ms.
+    #[test]
+    fn busy_is_asked_again() {
+        for period_ns in [1_000_000, 10_000_000, 100_000_000] {
+            let waits = waits(period_ns);
+            assert_eq!(waits[0], period_ns);
+            assert!(waits.iter().sum::<u64>() >= LONGEST_PERIOD_NS, "the last request comes after the longest debt");
+            assert!(waits.len() <= 10, "{} requests", waits.len());
+        }
+    }
+
+    #[test]
+    fn other_refusals_are_final() {
+        for refused in [SchedError::Refused, SchedError::Denied] {
+            assert_eq!(ask_again(refused, 0, 10_000_000), None);
+        }
+    }
+
+    #[test]
+    fn no_booked_period_is_longer() {
+        let longest_us = (LONGEST_PERIOD_NS / 1_000) as u32;
+        assert!(azos_topology::builder::RNGDRV_RT.period_us <= longest_us);
+        assert!(azos_topology::types::IRQ_THREAD_PERIOD_RANGE_US.1 <= longest_us);
+        assert!(azos_topology::default_minimal().tasks().iter().all(|t| t.profile.period_us <= longest_us));
     }
 }
 

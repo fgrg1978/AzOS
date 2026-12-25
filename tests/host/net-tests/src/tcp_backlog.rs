@@ -120,14 +120,14 @@ fn sized_table_refuses_extra_connection() {
     if let Ok(value) = std::env::var(CHILD) {
         let len: usize = value.parse().unwrap();
         static SOURCE_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-        fn allocate(len: usize) -> *mut tcp::TcpConn {
+        fn allocate(len: usize) -> Option<azos_common::zeroed::Zeroed> {
             SOURCE_LEN.store(len, core::sync::atomic::Ordering::Relaxed);
             let layout = std::alloc::Layout::from_size_align(tcp::conn_table_bytes(len),
                 core::mem::align_of::<tcp::TcpConn>()).unwrap();
             // SAFETY: this layout is nonempty and the zeroed allocation lives until process exit.
-            unsafe { std::alloc::alloc_zeroed(layout).cast() }
+            unsafe { Some(azos_common::zeroed::Zeroed::new(core::ptr::NonNull::new(std::alloc::alloc_zeroed(layout))?, layout.size())) }
         }
-        tcp::set_conn_source(|_| core::ptr::null_mut());
+        tcp::set_conn_source(|_| None);
         assert!(!tcp::provision(len), "a refused allocation must fail provisioning");
         assert_eq!(tcp::capacity(), 0);
         tcp::set_conn_source(allocate);

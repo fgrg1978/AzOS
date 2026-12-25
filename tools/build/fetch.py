@@ -14,7 +14,7 @@
 pinned Rust toolchain with its components, the host tools the recipes call
 (Homebrew on macOS; on Linux the apt/dnf line is printed and not run), the
 pinned cargo tools, the Python packages in a venv under $AZOS_OUT, the RustSec
-snapshot when it is stale and the container image of `make lx-kbuild`. What is
+snapshot when it is stale and the container image of `make lx-kbuild-image`. What is
 already present is skipped; the end is a table of what was fetched, installed or
 already OK. `--config-only` fetches only the trees the .config consumes.
 
@@ -42,12 +42,11 @@ import third_party_versions as tpv  # noqa: E402  (the pin/CVE parsing is its ow
 import azos_tools  # noqa: E402  (the one companion-repo resolver)
 
 # ── trees: the .config symbol that makes a tree needed, and where the build reads it ──
-# u-boot has no symbol: only the netboot gate row (tools/gate/netboot/uboot_build.sh) builds it.
+# A tree with no symbol is no part of a system: u-boot feeds the netboot gate row, linux the Linux column of vsbench.
 TREES = {
     "limine": ("X86_BOOT_LIMINE", "mk/qemu.mk"),
-    "linux": ("FOREIGN_DRIVERS_LX", "mk/userspace.mk"),
+    "linux": (None, "tools/build/lx_kbuild/run.sh"),
     "lvgl": (None, "tools/build/third_party_fetch.sh"),
-    "relibc": ("RELIBC", "mk/userspace.mk"),
     "u-boot": (None, "tools/gate/netboot/uboot_build.sh"),
 }
 TAG_RE = {  # which upstream tags count as a stable release of each tree
@@ -58,9 +57,8 @@ TAG_RE = {  # which upstream tags count as a stable release of each tree
 }
 REBUILD = {
     "limine": "the x86_pc and netboot x86 rows (make x86-pc-esp, tools/gate/netboot/row.sh)",
-    "linux": "an Lbump: make lx-kbuild lx-kbuild-repro, LX_LINUX_RELEASE (module vermagic), the sparse set in third_party_fetch.sh, every validated lx module row",
+    "linux": "the Linux images of vsbench (tools/build/lx_kbuild/run.sh vsbench) and its Linux column, the sparse set in third_party_fetch.sh",
     "lvgl": "nothing builds it yet: the licence lint and the pin rows (the graphics front owns its build)",
-    "relibc": "make relibc on the three ISAs and the relibc patch (userspace/lib/relibc-azos) against the new tree",
     "u-boot": "tools/gate/netboot/row.sh riscv64-tftp (uboot_build.sh rebuilds on a new pin)",
 }
 
@@ -80,7 +78,7 @@ INVENTORY = [
          pinned="@rust-toolchain.toml", source="https://static.rust-lang.org (rustup)", sum="-",
          provides=["cargo", "rustc", "llvm-objcopy", "llvm-objdump", "llvm-nm", "llvm-readelf", "llvm-readobj", "llvm-strip", "llvm-size", "llvm-cov", "llvm-profdata", "llvm-tools", "llvm-ar", "rust-lld", "ld.lld"]),
     dict(id="zig", cat="build", kind="pkg", pkg=pkg("zig"), provides=["zig"],
-         used="make lxthreads, make relibc (C compiler and linker: tools/build/zig_cc.sh, relibc_cc.sh)",
+         used="make lxthreads (C compiler and linker: tools/build/zig_cc.sh)",
          pinned="0.17.0 (tools/build/zig_repro.sh refuses any other)", source="https://ziglang.org (Homebrew zig)", sum="-"),
     dict(id="qemu", cat="build", kind="pkg", pkg=pkg("qemu", "qemu-system-misc qemu-system-arm qemu-system-x86 qemu-utils", "qemu-system-riscv qemu-system-aarch64 qemu-system-x86 qemu-img"),
          provides=["qemu-system-riscv64", "qemu-system-riscv32", "qemu-system-aarch64", "qemu-system-x86_64", "qemu-img"],
@@ -95,14 +93,12 @@ INVENTORY = [
          used="every FAT volume and disk image (mk/images.mk, mk/system.mk, tools/image/make_parted_disk.py); the macOS sbin must be on PATH",
          pinned="the formulas' current releases", source="https://github.com/dosfstools/dosfstools, https://www.gnu.org/software/mtools", sum="-"),
     dict(id="llvm", cat="build", kind="pkg", pkg=pkg("llvm", "clang lld", "clang lld"), provides=["clang"],
-         used="LX_CC (mk/userspace.mk): the Linux-targeting clang of the lx module fixtures and the static Linux test program",
+         used="LX_CC (mk/userspace.mk): the Linux-targeting clang of the static Linux test program",
          pinned="the formula's current release", source="https://llvm.org (Homebrew llvm)", sum="-"),
     dict(id="python-build", cat="build", kind="pip", venv="build", packages=["cryptography"], lock="tools/build/requirements-build.txt",
          provides=["python3", "python3.14", "python3.13", "python3.12", "python3.11"],
          used="the build tools (tomllib; kconfiglib is in third_party/), the signing and image tools (cryptography); mk/kernel.mk picks the interpreter",
          pinned="the exact versions of tools/build/requirements-build.txt", source="https://pypi.org", sum="sha256 per wheel in tools/build/requirements-build.txt"),
-    dict(id="cbindgen", cat="build", kind="cargo", crate="cbindgen", version="0.29.2", root="~/azos-tools/cbindgen", provides=["cbindgen"],
-         used="make relibc (tools/build/relibc_build.sh headers)", pinned="0.29.2 (--locked)", source="https://crates.io/crates/cbindgen", sum="crates.io lockfile (--locked)"),
     dict(id="dtc+uboot-tools", cat="gate", kind="pkg", pkg=pkg("dtc u-boot-tools", "device-tree-compiler u-boot-tools", "dtc uboot-tools"),
          provides=["dtc", "fdtput", "mkimage"], used="the netboot and entropy firmware rows, nvme_dma_mask_row.sh, the U-Boot boot script (mk/host.mk)",
          pinned="the formulas' current releases", source="https://git.kernel.org (dtc), https://source.denx.de (U-Boot tools)", sum="-"),
@@ -112,10 +108,10 @@ INVENTORY = [
               "-objcopy: the VF2 and U-Boot kernel binaries (mk/kernel.mk, mk/host.mk); -gcc: the S-mode U-Boot of the riscv64 netboot row (tools/gate/netboot/uboot_build.sh)",
          pinned="the tap's current release", source="https://github.com/riscv-software-src/homebrew-riscv", sum="-"),
     dict(id="podman", cat="gate", kind="pkg", pkg=pkg("podman"), provides=["podman"],
-         used="make lx-kbuild (Linux's Kbuild in a pinned container); without it the target prints SKIP",
+         used="the Linux images of vsbench (tools/build/lx_kbuild/run.sh, a pinned container); without it the script prints SKIP",
          pinned="the formula's current release", source="https://podman.io", sum="-"),
     dict(id="lx-kbuild-image", cat="gate", kind="container",
-         used="make lx-kbuild (tools/build/lx_kbuild/run.sh image builds it; IMAGE records the tag, base digest and packages)",
+         used="make lx-kbuild-image (tools/build/lx_kbuild/run.sh image builds it; IMAGE records the tag, base digest and packages)",
          pinned="@tools/build/lx_kbuild/IMAGE", source="docker.io/library/debian (digest in IMAGE), apt", sum="@tools/build/lx_kbuild/IMAGE", provides=[]),
     dict(id="cargo-deny", cat="gate", kind="cargo", crate="cargo-deny", version=None, root=None, provides=["cargo-deny"],
          used="the supply-chain check of the N0 tier, tools/lint/advisories.sh", pinned="latest (unpinned)", source="https://crates.io/crates/cargo-deny", sum="-"),
@@ -158,7 +154,6 @@ VERB_FILES = {
     "tools/build/fetch.py": "this tool",
     "tools/build/lx_kbuild/run.sh": "lx-kbuild-image",
     "tools/build/lx_kbuild/Containerfile": "lx-kbuild-image",
-    "tools/build/lx_kbuild/kbuild-in.sh": "lx-kbuild-image",
     "tools/gate/netboot/row.sh": "local",   # http:// to the QEMU host's own server
     "tools/gate/ci_check.sh": "inventory",  # its install hints are checked by name
     "mk/userspace.mk": "inventory",
@@ -167,7 +162,7 @@ VERB_RE = re.compile(r"(?:\bcurl\s|\bwget\s|\bgit\s+clone\b|\bgit\s+fetch\b|\bgi
                      r"|\bcargo\s+install\s+(?:--[a-z-]+(?:\s+=?[0-9.]+)?\s+)*([A-Za-z0-9_-]+)|\bbrew\s+install\s+([A-Za-z0-9@._-]+)"
                      r"|\brustup\s+(?:component|target|toolchain)\s+(?:add\s+|install\s+)?([A-Za-z0-9_.-]+)|https?://[A-Za-z0-9./_:~?=&%-]+)")
 CMD_RE = re.compile(r"\b(qemu-system-[a-z0-9_]+|qemu-img|mkfs\.[a-z0-9]+|m(?:copy|format|mmd|dir|del|type)|llvm-(?:objcopy|objdump|nm|readelf|readobj|strip|size|cov|profdata|ar|tools|config|mc|lipo)|cargo-(?:deny|fuzz|nextest)"
-                    r"|riscv64-[a-z-]*-(?:gcc|as|objcopy)|zig|cbindgen|dtc|fdtput|mkimage|podman|docker(?![.\w/-])|gdb|lldb|picocom|minicom|dfu-util|openocd|esptool\.py)\b")
+                    r"|riscv64-[a-z-]*-(?:gcc|as|objcopy)|zig|dtc|fdtput|mkimage|podman|docker(?![.\w/-])|gdb|lldb|picocom|minicom|dfu-util|openocd|esptool\.py)\b")
 
 
 VSBENCH_SUBDIR = ("build", "vsbench-linux")  # where run.sh vsbench writes, under $AZOS_OUT
@@ -191,7 +186,7 @@ def extra_path():
         r = subprocess.run(["brew", "--prefix"], capture_output=True, text=True)
         if r.returncode == 0 and r.stdout.strip():
             dirs += [os.path.join(r.stdout.strip(), "bin"), os.path.join(r.stdout.strip(), "sbin")]
-    return os.pathsep.join(dirs + [os.path.join(HOME, ".cargo/bin"), os.path.join(HOME, "azos-tools/cbindgen/bin")])
+    return os.pathsep.join(dirs + [os.path.join(HOME, ".cargo/bin")])
 
 
 def which(cmd):
@@ -543,10 +538,8 @@ def cmd_bootstrap(root, dry):
         label = f"third_party/{name}: {t['upstream']} {t['commit']}"
         if t["tag"]:
             label += f" ({t['tag']})"
-        if name == "relibc":
-            label += " and its pinned dlmalloc-rs"
         if not execute(label, ["bash", "tools/build/third_party_fetch.sh", name],
-                       lambda: bootstrap_tree_ready(root, name)):
+                       lambda: tree_state(root, name) == "ok"):
             return 1
 
     for it in INVENTORY:
@@ -571,17 +564,6 @@ def cmd_bootstrap(root, dry):
                        lambda: kind != "container" and status(root, it) == "ok"):
             return 1
     return 0
-
-
-def bootstrap_tree_ready(root, name):
-    if tree_state(root, name) != "ok":
-        return False
-    if name == "relibc":
-        path = os.path.join(root, "third_party", name)
-        rc, output = sh("git", "-C", path, "submodule", "status", "--", "dlmalloc-rs")
-        # A leading +, - or U marks a wrong, uninitialized or conflicted submodule.
-        return rc == 0 and re.match(r"^[0-9a-f]{40} ", output) is not None
-    return True
 
 
 def cargo_install_argv(it, cargo_options=()):
@@ -852,14 +834,13 @@ def self_test():
         if sym:
             kc = "".join(open(os.path.join(dp, f)).read() for dp, _, fs in os.walk(os.path.join(root, "config")) for f in fs if f.startswith("Kconfig"))
             assert re.search(rf"^\s*config {sym}\b", kc, re.M), f"no Kconfig symbol {sym}"
-    cases = {"": [], "CONFIG_RELIBC=y\n": ["relibc"], "# CONFIG_RELIBC is not set\nCONFIG_FOREIGN_DRIVERS_LX=y\n": ["linux"],
-             "CONFIG_X86_BOOT_LIMINE=y\nCONFIG_FOREIGN_DRIVERS_LX=y\n": ["limine", "linux"],
-             "CONFIG_X86_BOOT_LIMINE=m\nCONFIG_RELIBC=n\n": []}
+    cases = {"": [], "CONFIG_X86_BOOT_LIMINE=y\n": ["limine"], "# CONFIG_X86_BOOT_LIMINE is not set\n": [],
+             "CONFIG_X86_BOOT_LIMINE=m\n": []}
     for text, want in cases.items():
         assert trees_for_config(text) == want, (text, trees_for_config(text), want)
     # canary: a table that maps a tree to the wrong symbol is caught by the cases
     saved = TREES["limine"]
-    TREES["limine"] = ("RELIBC", saved[1])
+    TREES["limine"] = ("OTHER_SYMBOL", saved[1])
     assert trees_for_config("CONFIG_X86_BOOT_LIMINE=y\n") != ["limine"], "canary: the mapping test does not discriminate"
     TREES["limine"] = saved
     # 2. rewriting a pin on a temp copy, no network
@@ -882,9 +863,9 @@ def self_test():
         assert tpv.gitlinks(d)["third_party/linux"] == new
         assert tpv.submodules(d)["third_party/linux"]["tag"] == "v7.3.1"
         assert open(os.path.join(d, "third_party/MANIFEST.json")).read().count("\n") == before.count("\n")
-        rewrite_pin(d, "relibc", None, new, "2030-01-02")  # a commit pin: no tag, version null
+        rewrite_pin(d, "u-boot", None, new, "2030-01-02")  # a commit pin: no tag, version null
         assert tpv.check_manifest(d, manifest(d)) == []
-        assert tree_entry(d, "relibc")["version"] is None and "tag" not in tpv.submodules(d)["third_party/relibc"]
+        assert tree_entry(d, "u-boot")["version"] is None and "tag" not in tpv.submodules(d)["third_party/u-boot"]
         # canary: a rewrite that leaves the gitlink behind is flagged by the same check
         subprocess.run(["git", "-C", d, "update-index", "--add", "--cacheinfo", f"160000,{'cd' * 20},third_party/linux"], check=True)
         assert tpv.check_manifest(d, manifest(d)), "canary: the rewrite check does not discriminate"

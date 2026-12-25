@@ -227,8 +227,18 @@ pub mod wait {
 
     static CLIENT_WAKES: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
 
+    static PREEMPTIBLE_WAKES: AtomicU32 = AtomicU32::new(0);
+
     pub fn wake_fast_ipc_client_tid(caller_tid: u32, handle: u64) {
+        if !azos_sync::preempt::disabled() {
+            PREEMPTIBLE_WAKES.fetch_add(1, Ordering::Relaxed);
+        }
         lock(&CLIENT_WAKES).push((caller_tid, handle));
+    }
+
+    /// Callers woken with preemption on since the last look: the waker could have lost the CPU just before.
+    pub fn take_preemptible_wakes() -> u32 {
+        PREEMPTIBLE_WAKES.swap(0, Ordering::Relaxed)
     }
 
     /// The callers woken since the last look, each with its call.
@@ -371,21 +381,30 @@ fn resident(a: u64) -> Option<&'static AtomicU32> {
     lock(&MEMORY).iter().find(|w| addr(w.word) == a && w.resident).map(|w| w.word)
 }
 
-pub mod process {
-    use std::sync::atomic::Ordering;
+/// `azos_mm::uaccess::UserError`, as far as the futex code uses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserError {
+    Fault,
+    NoMemory,
+}
 
-    pub fn fault_in_user_writable(user_addr: usize) -> bool {
-        let f = super::lock(&super::ON_FAULT).take();
-        if let Some(f) = f {
-            f();
+impl UserError {
+    pub fn to_syscall_ret(self) -> i64 {
+        use azos_abi::error::Status;
+        match self {
+            UserError::Fault => Status::Fault,
+            UserError::NoMemory => Status::NoMemory,
         }
-        let stays = super::OUT_AGAIN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err();
-        super::set_resident(user_addr as u64, stays)
+        .to_syscall_ret()
     }
 }
 
-#[derive(Debug)]
-pub struct Efault;
+static NO_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While `dry`, no page that is out comes back: there is no frame for it.
+pub fn no_frames(dry: bool) {
+    NO_MEMORY.store(dry, Ordering::SeqCst);
+}
 
 pub struct UserPtr<T>(u64, PhantomData<T>);
 
@@ -394,19 +413,44 @@ impl UserPtr<u32> {
         UserPtr(addr, PhantomData)
     }
 
-    pub fn read(self) -> Result<u32, Efault> {
-        process::fault_in_user_writable(self.0 as usize);
-        self.read_resident()
+    pub fn fault_in(self) -> Result<(), UserError> {
+        if NO_MEMORY.load(Ordering::SeqCst) {
+            return Err(UserError::NoMemory);
+        }
+        let f = lock(&ON_FAULT).take();
+        if let Some(f) = f {
+            f();
+        }
+        let stays = OUT_AGAIN.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_err();
+        if set_resident(self.0, stays) { Ok(()) } else { Err(UserError::Fault) }
     }
 
-    pub fn read_resident(self) -> Result<u32, Efault> {
-        resident(self.0).map(|w| w.load(Ordering::SeqCst)).ok_or(Efault)
+    pub fn read(self) -> Result<u32, UserError> {
+        if self.read_resident().is_none() {
+            UserPtr::new(self.0).fault_in()?;
+        }
+        self.read_resident().ok_or(UserError::Fault)
     }
 
-    pub fn cas_resident(self, old: u32, new: u32) -> Result<(), Option<u32>> {
-        let Some(w) = resident(self.0) else { return Err(None) };
-        w.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).map(|_| ()).map_err(Some)
+    pub fn read_resident(&self) -> Option<u32> {
+        resident(self.0).map(|w| w.load(Ordering::SeqCst))
     }
+
+    pub fn cas_resident(self, old: u32, new: u32) -> Option<Result<(), u32>> {
+        resident(self.0).map(|w| w.compare_exchange(old, new, Ordering::SeqCst, Ordering::SeqCst).map(|_| ()))
+    }
+}
+
+static TICK_AT_UNBOOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The next time the graph takes a task's urgency back, a tick asks for its CPU: the switch comes as the critical section ends.
+pub fn tick_at_unboost() {
+    TICK_AT_UNBOOST.store(true, Ordering::SeqCst);
+}
+
+/// Has the task in `slot` a wake it has not run for yet?
+pub fn has_wake(slot: usize) -> bool {
+    lock(&HART).tasks.get(&slot).is_some_and(|t| t.woken)
 }
 
 /// Every task is fair unless a test makes it real-time ([`Classes::set_rt`]). The graph's edges, and the priority it gives
@@ -460,6 +504,9 @@ impl SchedPi for Classes {
     }
     fn unboost(&self, t: TaskId, to: PiAttr) {
         self.give(t, to);
+        if TICK_AT_UNBOOST.swap(false, Ordering::SeqCst) {
+            azos_sync::preempt::set_need_resched();
+        }
     }
     fn set_blocked_on(&self, t: TaskId, on: Option<WaitObj>) {
         if on.is_none() {

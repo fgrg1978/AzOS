@@ -5,19 +5,21 @@
 use crate::install::{self, Blank, Erase, Why};
 use crate::own_erase::{self, Own};
 use crate::queue::{Bound, ReqQueue};
+pub use crate::registry::Life;
 use crate::registry::{self, Disk, DATA_DISKS};
 use azos_devif::block::{BlockRequest, OWNER_KERNEL};
 use azos_drv_api::block::{BlockError, HwQueue};
 use azos_drv_api::block::DiskName;
 use azos_drv_api::partition::{parse, GuidText, PartError, Scheme, Table, SECTOR};
 use azos_sync::SpinLock;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// A place for a disk. A disk that is gone keeps it until the last request to it is collected.
 #[derive(Clone, Copy)]
 struct Place {
     dev: Option<Bound>,
     gone: bool,
-    /// How many disks the place has had: which one a kernel-held [`Life`] is of.
+    /// How many disks the place has had: which one a [`Life`] is of.
     lives: u32,
     /// Which disk it says it is, for [`crate::install`]. Asked only in a build with it.
     name: Option<DiskName>,
@@ -31,34 +33,18 @@ struct Place {
 
 const EMPTY: Place = Place { dev: None, gone: false, lives: 0, name: None, used: false, held: false, erasing: false };
 
-/// One disk in one place. Another disk in the same place is not it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Life {
-    n: u8,
-    life: u32,
-}
-
-impl Life {
-    pub(crate) fn disk(self) -> Disk {
-        Disk::Data(self.n)
-    }
-
-    /// Of this disk alone, and never the boot disk's: a place counts its disks from 1.
-    pub(crate) fn number(self) -> u32 {
-        self.life.wrapping_mul(DATA_DISKS as u32).wrapping_add(self.n as u32)
-    }
-}
-
 static PLACES: SpinLock<[Place; DATA_DISKS]> = SpinLock::new([EMPTY; DATA_DISKS]);
 static QUEUES: [ReqQueue; DATA_DISKS] = [const { ReqQueue::new() }; DATA_DISKS];
+/// Who is at the disk of a place now ([`InUse`]).
+static USERS: [AtomicU32; DATA_DISKS] = [const { AtomicU32::new(0) }; DATA_DISKS];
 
 /// The queue of place `n`. Canary `data-disk-shared-queue-canary`: one for all.
 fn queue(n: usize) -> &'static ReqQueue {
     &QUEUES[if cfg!(feature = "data-disk-shared-queue-canary") { 0 } else { n }]
 }
 
-fn free(p: &Place, q: &ReqQueue) -> bool {
-    p.dev.is_none() || (p.gone && q.idle())
+fn free(p: &Place, n: usize) -> bool {
+    p.dev.is_none() || (p.gone && queue(n).idle() && USERS[n].load(Ordering::Acquire) == 0)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,28 +56,38 @@ pub enum AddError {
     Nameless,
 }
 
-/// The device and the queue of data disk `n`. `None` once it is gone.
-pub(crate) fn at(n: u8) -> Option<(&'static dyn HwQueue, &'static ReqQueue)> {
-    let p = PLACES.lock().get(n as usize).copied()?;
-    if p.gone { None } else { Some((p.dev?.device(), queue(n as usize))) }
+/// The device and the queue of a data disk. While it is held no other disk gets the place, so what is asked here after the disk is gone meets a closed queue.
+pub(crate) struct InUse {
+    pub hw: &'static dyn HwQueue,
+    pub q: &'static ReqQueue,
+    n: usize,
 }
 
-/// The disk in place `n` now.
-pub(crate) fn life(n: u8) -> Option<Life> {
-    let p = PLACES.lock().get(n as usize).copied()?;
-    p.dev.filter(|_| !p.gone).map(|_| Life { n, life: p.lives })
+impl Drop for InUse {
+    fn drop(&mut self) {
+        USERS[self.n].fetch_sub(1, Ordering::Release);
+    }
 }
 
-/// [`life`] for a volume or swap: the disk is not erased under it, and one that is being erased has none.
+fn enter(n: usize, this: impl FnOnce(&Place) -> bool) -> Option<InUse> {
+    // Counted under the lock the place is given away under.
+    let places = PLACES.lock();
+    let p = places.get(n).filter(|p| !p.gone)?;
+    let hw = if this(p) { p.dev?.device() } else { return None };
+    USERS[n].fetch_add(1, Ordering::Relaxed);
+    Some(InUse { hw, q: queue(n), n })
+}
+
+/// Keep the disk of `l` for a volume or swap: it is not erased under it, and one that is being erased has none.
 /// Canary `install-erase-mounted-canary`: it has.
-pub(crate) fn hold(n: u8) -> Option<Life> {
+pub(crate) fn hold(l: Life) -> Option<Life> {
     let mut places = PLACES.lock();
-    let p = places.get_mut(n as usize).filter(|p| p.dev.is_some() && !p.gone)?;
+    let p = places.get_mut(l.n as usize).filter(|p| p.dev.is_some() && !p.gone && p.lives == l.life)?;
     if p.erasing && !cfg!(feature = "install-erase-mounted-canary") {
         return None;
     }
     p.held = true;
-    Some(Life { n, life: p.lives })
+    Some(l)
 }
 
 /// Take the disk of `l` to erase it, unless the kernel has something on it. [`erase`] gives it back.
@@ -107,29 +103,29 @@ pub(crate) fn held(l: Life) -> bool {
     PLACES.lock()[l.n as usize].held
 }
 
-/// [`at`] while the disk is still the one `l` was taken of. Canary `data-disk-any-life-canary`: whichever is there.
-pub(crate) fn of(l: Life) -> Option<(&'static dyn HwQueue, &'static ReqQueue)> {
-    if life(l.n) == Some(l) || cfg!(feature = "data-disk-any-life-canary") { at(l.n) } else { None }
+/// The disk of `l`, while it is there. Canary `data-disk-any-life-canary`: whichever is there.
+pub(crate) fn of(l: Life) -> Option<InUse> {
+    enter(l.n as usize, |p| p.lives == l.life || cfg!(feature = "data-disk-any-life-canary"))
 }
 
-/// [`at`] for a request already queued, which has to be collected whatever became of the disk.
-pub(crate) fn even_gone(n: u8) -> Option<(&'static dyn HwQueue, &'static ReqQueue)> {
-    let p = PLACES.lock().get(n as usize).copied()?;
-    Some((p.dev?.device(), queue(n as usize)))
+/// [`of`] for a request already queued, which has to be collected whatever became of the disk. Its place is nobody else's until then.
+pub(crate) fn even_gone(l: Life) -> Option<(&'static dyn HwQueue, &'static ReqQueue)> {
+    let p = PLACES.lock().get(l.n as usize).copied().filter(|p| p.lives == l.life)?;
+    Some((p.dev?.device(), queue(l.n as usize)))
 }
 
 /// Is there a place for one more?
 pub fn room() -> bool {
-    PLACES.lock().iter().enumerate().any(|(n, p)| free(p, queue(n)))
+    PLACES.lock().iter().enumerate().any(|(n, p)| free(p, n))
 }
 
 /// Drive `dev` as a data disk and name its partitions. On `Err` the caller still has the device.
 pub fn add(dev: Bound) -> Result<(), AddError> {
-    let n = {
+    let (n, l) = {
         let mut places = PLACES.lock();
-        let n = (0..DATA_DISKS).find(|&n| free(&places[n], queue(n))).ok_or(AddError::Full)?;
+        let n = (0..DATA_DISKS).find(|&n| free(&places[n], n)).ok_or(AddError::Full)?;
         places[n] = Place { dev: Some(dev), lives: places[n].lives.wrapping_add(1), ..EMPTY };
-        n
+        (n, Life { n: n as u8, life: places[n].lives })
     };
     let (hw, q) = (dev.device(), queue(n));
     q.reopen();
@@ -138,7 +134,7 @@ pub fn add(dev: Bound) -> Result<(), AddError> {
     let table = if unfinished { Err(PartError::Io) } else { table_of(hw, q) };
     // Before the names: with one out the queue has users, and the device is asked on it.
     let name = if install::ON { hw.name() } else { None };
-    let named = table.as_ref().map_or(0, |t| registry::publish(Disk::Data(n as u8), t));
+    let named = table.as_ref().map_or(0, |t| registry::publish(Disk::Data(l), t));
     let used = !matches!(&table, Ok(t) if t.scheme == Scheme::None) || !install::ON || !empty(hw, q);
     if named != 0 || (name.is_some() && (unfinished || table != Err(PartError::Io))) {
         let mut places = PLACES.lock();
@@ -205,9 +201,26 @@ pub(crate) fn offered() -> impl Iterator<Item = (Life, Blank)> {
 
 /// Look again. One that is not blank any more is a used disk.
 pub(crate) fn still_blank(l: Life) -> bool {
-    let blank = of(l).is_some_and(|(hw, q)| empty(hw, q));
-    PLACES.lock()[l.n as usize].used |= !blank;
+    let blank = of(l).is_some_and(|d| empty(d.hw, d.q));
+    in_place(l, |p| p.used |= !blank);
     blank
+}
+
+/// Change the place of `l`, unless another disk has it by now.
+fn in_place(l: Life, change: impl FnOnce(&mut Place)) {
+    if let Some(p) = PLACES.lock().get_mut(l.n as usize).filter(|p| p.lives == l.life) {
+        change(p);
+    }
+}
+
+/// Is the disk of `l` there, and the one `name` of `sectors` a person was asked about?
+/// A USB device keeps its place and its object for the stick put in after this one, so the life alone does not say.
+pub(crate) fn is(l: Life, name: &DiskName, sectors: u64) -> bool {
+    of(l).is_some_and(|d| same_disk(d.hw, name, sectors))
+}
+
+fn same_disk(hw: &dyn HwQueue, name: &DiskName, sectors: u64) -> bool {
+    hw.still(name) && hw.caps().sectors == sectors
 }
 
 pub(crate) enum Step {
@@ -218,14 +231,20 @@ pub(crate) enum Step {
 
 /// One turn of erasing a disk, the `first` or a later one. Its partitions end, and every capability to them. The disk erases itself when it can;
 /// then, and also when that failed, zeros go over where every table and the head of most file systems are, so that nothing is found again by name.
-/// [`Erase::Failed`]: a volume of the kernel is on it, or it is not blank afterwards.
-pub(crate) fn erase(l: Life, first: bool) -> Step {
+/// [`Erase::Failed`]: a volume of the kernel is on it, it is not the disk `name` of `sectors` a person was asked about, or it is not blank afterwards.
+/// The name is looked at again in each turn and before each write, for the reason [`is`] has.
+pub(crate) fn erase(l: Life, name: &DiskName, sectors: u64, first: bool) -> Step {
     if first && !take_to_erase(l) {
         return Step::Over(Erase::Failed);
     }
-    let how = of(l).map_or(Ok(Erase::Failed), |(hw, q)| {
+    let how = of(l).map_or(Ok(Erase::Failed), |d| {
+        let (hw, q) = (d.hw, d.q);
+        let same = || same_disk(hw, name, sectors);
+        if !same() {
+            return Ok(Erase::Failed);
+        }
         let own = if first {
-            registry::withdraw(l.disk());
+            registry::withdraw(Disk::Data(l));
             own_erase::begin(hw, q)
         } else {
             own_erase::go_on(hw, q)
@@ -236,7 +255,7 @@ pub(crate) fn erase(l: Life, first: bool) -> Step {
             Own::Unproven => Erase::EdgesOnly,
             Own::Proven => Erase::Whole,
         };
-        Ok(if wipe(hw, q) { how } else { Erase::Failed })
+        Ok(if wipe(hw, q, &same) { how } else { Erase::Failed })
     });
     match how {
         Err(part) => Step::Running(part),
@@ -254,19 +273,16 @@ pub(crate) fn leave(l: Life) {
 
 fn over(l: Life, used: bool) {
     own_erase::forget();
-    // Another disk may have the place by now.
-    if let Some(p) = PLACES.lock().get_mut(l.n as usize).filter(|p| p.lives == l.life) {
-        (p.used, p.erasing) = (used, false);
-    }
+    in_place(l, |p| (p.used, p.erasing) = (used, false));
 }
 
-fn wipe(hw: &dyn HwQueue, q: &ReqQueue) -> bool {
+fn wipe(hw: &dyn HwQueue, q: &ReqQueue, same: &dyn Fn() -> bool) -> bool {
     let zeros = alloc::vec![0u8; EDGE_RUN as usize * SECTOR];
     let wiped = edges(hw).is_some_and(|parts| {
         parts.into_iter().all(|(from, end)| {
             (from..end).step_by(EDGE_RUN as usize).all(|lba| {
                 let n = (end - lba).min(EDGE_RUN);
-                q.write(hw, OWNER_KERNEL, lba, n as u32, 0, &zeros[..n as usize * SECTOR]).is_ok()
+                same() && q.write(hw, OWNER_KERNEL, lba, n as u32, 0, &zeros[..n as usize * SECTOR]).is_ok()
             })
         })
     });
@@ -279,7 +295,8 @@ fn durable(hw: &dyn HwQueue, q: &ReqQueue) -> bool {
 
 /// Read the table of a disk that was blank, once what was written is durable, and name its partitions. With an `Err` nothing changed.
 pub(crate) fn name_again(l: Life) -> Result<usize, Why> {
-    let (hw, q) = of(l).ok_or(Why::Closed)?;
+    let d = of(l).ok_or(Why::Closed)?;
+    let (hw, q) = (d.hw, d.q);
     if !durable(hw, q) {
         return Err(Why::Lost);
     }
@@ -287,7 +304,7 @@ pub(crate) fn name_again(l: Life) -> Result<usize, Why> {
     if registry::has_twin(&t) {
         return Err(Why::Twin);
     }
-    let named = registry::publish(l.disk(), &t);
+    let named = registry::publish(Disk::Data(l), &t);
     if named == 0 {
         return Err(Why::Table);
     }
@@ -296,50 +313,47 @@ pub(crate) fn name_again(l: Life) -> Result<usize, Why> {
     Ok(named)
 }
 
-/// The disk is gone, taken out or latched dead: its names go, every capability to them ends, and what waits in its queue fails.
-pub fn gone(disk: Disk) {
-    let Disk::Data(n) = disk else { return };
+/// The disk of `l` is gone, taken out or latched dead: its names go, every capability to them ends, and what waits in its queue fails. Nothing when another has its place by now.
+pub(crate) fn gone(l: Life) {
     let was = {
         let mut places = PLACES.lock();
-        let Some(p) = places.get_mut(n as usize).filter(|p| p.dev.is_some()) else { return };
+        let Some(p) = places.get_mut(l.n as usize).filter(|p| p.dev.is_some() && p.lives == l.life) else { return };
         core::mem::replace(&mut p.gone, true)
     };
     if was {
         return;
     }
-    registry::withdraw(disk);
-    queue(n as usize).close();
+    registry::withdraw(Disk::Data(l));
+    queue(l.n as usize).close();
     azos_records::kerr!("[DISK] a data disk is gone: its partitions are closed to everyone who had them");
 }
 
-/// [`gone`] for the disk of `l`, unless another has its place by now.
-pub(crate) fn ended(l: Life) {
-    if life(l.n) == Some(l) {
-        gone(Disk::Data(l.n));
-    }
+fn life_of(dev: Bound) -> Option<Life> {
+    let places = PLACES.lock();
+    let n = places.iter().position(|p| !p.gone && p.dev.is_some_and(|d| d.same(dev)))?;
+    Some(Life { n: n as u8, life: places[n].lives })
 }
 
 /// The data disk behind `dev`, while it is there.
 pub fn disk_of(dev: Bound) -> Option<Disk> {
-    let n = PLACES.lock().iter().position(|p| !p.gone && p.dev.is_some_and(|d| d.same(dev)))?;
-    Some(Disk::Data(n as u8))
+    life_of(dev).map(Disk::Data)
 }
 
 /// [`gone`] for the disk behind `dev`: an unbind.
 pub fn device_gone(dev: Bound) {
-    if let Some(disk) = disk_of(dev) {
-        gone(disk);
+    if let Some(l) = life_of(dev) {
+        gone(l);
     }
 }
 
 /// Flush every data disk, for an orderly power-off, all side by side: one that does not answer takes no time from the others. `false` when one failed.
 pub fn flush_all() -> bool {
-    let disks: [_; DATA_DISKS] = core::array::from_fn(|n| at(n as u8));
-    disks.iter().flatten().for_each(|(hw, _)| hw.last_call());
+    let disks: [_; DATA_DISKS] = core::array::from_fn(|n| enter(n, |_| true));
+    disks.iter().flatten().for_each(|d| d.hw.last_call());
     // SAFETY: a flush has no buffer.
-    let asked = disks.map(|d| d.map(|(hw, q)| (hw, q, unsafe { q.submit(hw, &BlockRequest::flush(OWNER_KERNEL), core::ptr::null_mut()) })));
-    asked.into_iter().flatten().fold(true, |ok, (hw, q, t)| {
-        let r = t.map_err(BlockError::from).and_then(|t| q.wait(hw, t).result());
+    let asked = disks.map(|d| d.map(|d| (unsafe { d.q.submit(d.hw, &BlockRequest::flush(OWNER_KERNEL), core::ptr::null_mut()) }, d)));
+    asked.into_iter().flatten().fold(true, |ok, (t, d)| {
+        let r = t.map_err(BlockError::from).and_then(|t| d.q.wait(d.hw, t).result());
         ok & matches!(r, Ok(()) | Err(BlockError::Unsupported))
     })
 }

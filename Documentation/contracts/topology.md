@@ -49,7 +49,7 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `safety-read-device-not-ring3` | ring-3 registers or line of a device a safety decision reads |
 | `record-objects-designated-rows` | `klog.ring`, `klog.ack` or `klog.sec` on a row not designated for it |
 | `decision-records-readers` | the decision endpoints on a row that is not a named reader or an auditor |
-| `ssh-row-needs-login` | the SSH row with no `[login.NAME]` row |
+| `ssh-row-needs-login` | the SSH row with no `[login.NAME]` row, without `CONSOLE_FIRST_USER` |
 | `linux-row-native-only` | agent, mobility, replay or label attributes on a non-native row |
 | `projection-endpoint-reserved` | any grant on a projection endpoint |
 | `input-regions-designated-rows` | the input regions on a row not designated for them |
@@ -62,6 +62,7 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `bus-actuator-outside-actuation-row` | a ring-3 row that is not an actuation row holding `WRITE` on an I2C or SPI device the topology marks `class = "actuator"` on any grant |
 | `device-allow-not-on-certifiable` | a `[device_allow.NAME]` row in a certifiable build or the static separation posture |
 | `net-grant-stays` | a network grant (`kind = "net"`) carrying `DUP` or `TRANSFER` |
+| `trace-readers` | a trace grant (`kind = "log"`) past the holder's own Domain on any row but `TRACECTL.ELF` |
 
 ## 2. Image identity and what an exec costs
 

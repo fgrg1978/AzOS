@@ -13,7 +13,7 @@ use azos_abi::syscall_nr::{
 };
 use azos_abi::time::ClockId;
 
-use super::{invoke, syscall3};
+use super::{invoke_args, invoke_values, syscall3};
 
 pub type Event = PortEventInfo;
 
@@ -60,7 +60,7 @@ pub fn create_acking() -> Result<Cap<Port>, PortError> {
 
 #[inline(always)]
 fn create_with(flags: u64) -> Result<Cap<Port>, PortError> {
-    let r = invoke(DOMAIN_SELF.to_word(), DOMAIN_CREATE_PORT, [0, flags, 0, 0]).0;
+    let r = invoke_values::<DOMAIN_CREATE_PORT>(DOMAIN_SELF.to_word(), [0, flags, 0, 0]).0;
     if r > 0 {
         Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
     } else {
@@ -87,26 +87,26 @@ pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), 
         Source::Observe(d) => [PORT_SRC_PRESSURE, d.raw() as u64, key, 0],
         Source::Lazy => [PORT_SRC_LAZY, 0, key, 0],
     };
-    done(invoke(port.raw(), PORT_BIND, w).0)
+    done(invoke_values::<PORT_BIND>(port.raw(), w).0)
 }
 
 /// Drop sources of `kind` bound under `key`. `NoSource` when there were none.
 #[inline(always)]
 pub fn unbind(port: CapRef<'_, Port>, kind: Kind, key: u64) -> Result<(), PortError> {
-    done(invoke(port.raw(), PORT_BIND, [kind as u64 | PORT_BIND_F_REMOVE, 0, key, 0]).0)
+    done(invoke_values::<PORT_BIND>(port.raw(), [kind as u64 | PORT_BIND_F_REMOVE, 0, key, 0]).0)
 }
 
 /// Stop observing the pressure of the Domain `domain` names, bound under `key`. `NoSource` when this port was not its observer.
 #[inline(always)]
 pub fn unobserve(port: CapRef<'_, Port>, domain: CapRef<'_, Domain>, key: u64) -> Result<(), PortError> {
-    done(invoke(port.raw(), PORT_BIND, [PORT_SRC_PRESSURE | PORT_BIND_F_REMOVE, domain.raw() as u64, key, 0]).0)
+    done(invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_PRESSURE | PORT_BIND_F_REMOVE, domain.raw() as u64, key, 0]).0)
 }
 
 /// Next event, or `None` if none is pending. Does not block.
 #[inline(always)]
 pub fn poll(port: CapRef<'_, Port>) -> Result<Option<Event>, PortError> {
     let mut b = [0u8; PORT_WAIT_EVENT_BYTES];
-    match invoke(port.raw(), PORT_POLL, [b.as_mut_ptr() as u64, 0, 0, 0]).0 {
+    match invoke_args::<PORT_POLL, _>(port.raw(), (&mut b,)).0 {
         r if r > 0 => Ok(Some(port_event_decode(&b))),
         r if r == -(azos_abi::error::Status::Again as isize) => Ok(None),
         r => Err(port_error(r)),
@@ -127,7 +127,7 @@ pub fn wait(port: CapRef<'_, Port>, deadline_ns: u64) -> Result<Option<Event>, P
 /// Destroy the port. The `Cap` word stays and a later use is `Cap(Stale)`. Drop destroys it too.
 #[inline(always)]
 pub fn destroy(port: CapRef<'_, Port>) -> Result<(), PortError> {
-    done(invoke(port.raw(), PORT_DESTROY, [0; 4]).0)
+    done(invoke_values::<PORT_DESTROY>(port.raw(), [0; 4]).0)
 }
 
 /// Pressure level: 0 normal, 1 warning (reclaim is due), 2 critical (the limit is reached). `None` for any other event.

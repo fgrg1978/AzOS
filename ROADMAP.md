@@ -59,8 +59,7 @@ Each item names the code that implements it; the reference documentation is in
   microVM, plus a separate MMU-less kernel (`micro/`) for microcontrollers.
   A release is tested with the Desktop and Server presets on x86_64 and
   aarch64; the others are available and are not part of those tests.
-- **Interfaces.** A native Rust `std` target, C through a relibc port,
-  optional Linux binaries in a capability box, and endpoints exported to peer
+- **Interfaces.** A native Rust `std` target, optional Linux binaries in a capability box, and endpoints exported to peer
   nodes under per-session warrants.
 - **Model checking and bounded proofs.** TLA+ models of the capability table,
   topology admission and the memory model; Kani harnesses over the capability
@@ -77,7 +76,7 @@ These are directions, in no order and with no dates.
 | Proofs of the effect gate and the e-stop latch | Machine-checked properties for the latch, the gate, capability narrowing, IPC transfer and admission arithmetic, each a permanent row of the test gate. |
 | Receipts everywhere | A receipt for every admitted or refused grant of time, memory, energy, placement and effect, on every preset, with the provenance of the inputs behind an effect. A signed retention policy with kernel minimums, and erasure of personal fields by key destruction. An operator, an insurer or a regulator can ask why a machine moved, and get an answer the machine cannot rewrite. |
 | ROS 2 through Zenoh | A ring-3 gateway that speaks `rmw_zenoh`: ROS 2 nodes request effects and AzOS decides, with receipts. The gateway carries data, never authority. |
-| Linux outside the core | Linux binaries through a ring-3 runtime, a full Linux guest on the built-in hypervisor, and Linux leaf drivers in ring-3 servers behind native subsystem cores. The kernel itself carries no Linux personality. |
+| Linux outside the core | Linux binaries through a ring-3 runtime, a full Linux guest on the built-in hypervisor, and Linux drivers inside a virtual machine that serves the native side over virtio. The kernel itself carries no Linux personality. |
 | Every domain on its own hardware | Industrial: envelopes for outputs, setpoints, recipes and mode changes, with time-sensitive networking. IoT and gateways: atomic signed updates, configuration writes and network egress as admitted effects. Desktop: a framebuffer console, an input server and a compositor with a trusted path for consent. Server and PC: Intel and AMD platforms with their IOMMUs. Microcontrollers: the same scheduling, topology and ABI sources on RISC-V and Arm MCUs. |
 | Releases | A versioned ABI level that programs can test for. |
 

@@ -148,8 +148,8 @@ pub enum SqpollPass {
     },
 }
 
-/// Claim live ring `r` for its poller: `(slot, claim, idle_ms)`.
-fn poller_claim(r: u32) -> Result<(u32, (usize, u32, bool), u32), SqpollPass> {
+/// Claim live ring `r` for its poller: `(claim, idle_ms)`.
+fn poller_claim(r: u32) -> Result<(Claim, u32), SqpollPass> {
     let mut rings = IO_RINGS.lock_irqsave();
     let Ok(i) = live_index(&rings, r) else { return Err(SqpollPass::Gone) };
     let st = &mut rings[i];
@@ -158,7 +158,7 @@ fn poller_claim(r: u32) -> Result<(u32, (usize, u32, bool), u32), SqpollPass> {
     }
     let idle_ms = st.sqpoll_idle_ms;
     match claim_locked(st) {
-        Some(c) => Ok((i as u32, c, idle_ms)),
+        Some(c) => Ok((c, idle_ms)),
         None => Err(SqpollPass::Busy),
     }
 }
@@ -166,14 +166,14 @@ fn poller_claim(r: u32) -> Result<(u32, (usize, u32, bool), u32), SqpollPass> {
 /// One pass of ring `r`'s SQ poller: the submit pass, run from the poller.
 pub fn io_ring_sqpoll_pass(r: u32) -> SqpollPass {
     let Some(ops) = ops_table() else { return SqpollPass::Gone };
-    let (i, (phys, owner_tid, owner_priv), idle_ms) = match poller_claim(r) {
+    let (mut claim, idle_ms) = match poller_claim(r) {
         Ok(c) => c,
         Err(e) => return e,
     };
-    // SAFETY: `poller_claim` took the claim; released just below.
+    let (i, owner_tid) = (claim.slot(), claim.owner_tid());
     let may_block = (ops.may_block)();
-    let out = unsafe { run_pass(i, Some(r), phys, owner_tid, owner_priv, ops, true, may_block, None) };
-    release_ring_with(i, None, out.n > 0);
+    let out = run_pass(&mut claim, Some(r), ops, true, may_block, None);
+    claim.release(None, out.n > 0);
     if out.handoff || out.blocks {
         kick_for(ops, i, owner_tid);
     }
@@ -196,23 +196,23 @@ pub fn io_ring_sqpoll_pass(r: u32) -> SqpollPass {
 pub fn io_ring_sqpoll_retire(r: u32) -> bool {
     let Some(ops) = ops_table() else { return true };
     let mut claim = match poller_claim(r) {
-        Ok((i, c, _)) => (i, c),
+        Ok((c, _)) => c,
         Err(SqpollPass::Gone) => return true,
         Err(_) => return false,
     };
     let mut head = None;
     loop {
-        let (i, (phys, owner_tid, owner_priv)) = claim;
-        // SAFETY: the claim keeps the page alive until the release below.
-        let out = unsafe {
-            let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+        let (i, owner_tid) = (claim.slot(), claim.owner_tid());
+        // SAFETY: the claim keeps the page alive until its release below.
+        unsafe {
+            let ring = azos_mm::addr::phys_to_virt(claim.phys()) as *mut IoRing;
             (*ring).sq_flags.fetch_or(SQ_F_NEED_WAKEUP, Ordering::SeqCst);
             (*ring).sq_flags.fetch_and(!SQ_F_SQPOLL, Ordering::SeqCst);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            run_pass(i, Some(r), phys, owner_tid, owner_priv, ops, false, (ops.may_block)(), None)
-        };
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let out = run_pass(&mut claim, Some(r), ops, false, (ops.may_block)(), None);
         let reached = SQ_HEAD[i as usize].load(Ordering::Relaxed);
-        release_ring_with(i, Some(out.started.unwrap_or((0, 0))), out.n > 0);
+        claim.release(Some(out.started.unwrap_or((0, 0))), out.n > 0);
         if out.handoff || out.blocks {
             kick_for(ops, i, owner_tid);
         }
@@ -238,14 +238,14 @@ pub(super) fn published(st: &IoRingState) -> (u32, u32) {
 }
 
 /// The claim of a ring no poller runs that holds published entries no pass has taken.
-fn claim_left(r: u32) -> Option<(u32, (usize, u32, bool))> {
+fn claim_left(r: u32) -> Option<Claim> {
     let mut rings = IO_RINGS.lock_irqsave();
     let i = live_index(&rings, r).ok()?;
     let st = &mut rings[i];
     if st.poller_tid != 0 || published(st).0 == SQ_HEAD[i].load(Ordering::Relaxed) {
         return None;
     }
-    claim_locked(st).map(|c| (i as u32, c))
+    claim_locked(st)
 }
 
 /// What a poller about to park found.
@@ -267,14 +267,15 @@ pub enum SqpollPark {
 /// other's store, so an entry published during the park is either seen here
 /// or answered by ring 3's wake-up submit.
 pub fn io_ring_sqpoll_prepare_park(r: u32) -> SqpollPark {
-    let (i, (phys, _, _), _) = match poller_claim(r) {
+    let (claim, _) = match poller_claim(r) {
         Ok(c) => c,
         Err(SqpollPass::Gone) => return SqpollPark::Gone,
         Err(_) => return SqpollPark::Busy,
     };
-    // SAFETY: the claim keeps the page alive until `release_ring` below.
+    let i = claim.slot();
+    // SAFETY: the claim keeps the page alive until its release below.
     let pending = unsafe {
-        let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+        let ring = azos_mm::addr::phys_to_virt(claim.phys()) as *mut IoRing;
         (*ring).sq_flags.fetch_or(SQ_F_NEED_WAKEUP, Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
         let pending = (*ring).sq_tail.load(Ordering::SeqCst) != SQ_HEAD[i as usize].load(Ordering::Relaxed);
@@ -283,7 +284,7 @@ pub fn io_ring_sqpoll_prepare_park(r: u32) -> SqpollPark {
         }
         pending
     };
-    release_ring(i);
+    claim.release(None, false);
     if pending { SqpollPark::NotIdle } else { SqpollPark::Parked }
 }
 

@@ -544,7 +544,6 @@ kernel	CONFIG_SWITCH_CENSUS	test red
 kernel	CONFIG_SYSCALL_LEAN_ENTRY	test red
 kernel	CONFIG_SYSCALL_VDSO_ONLY	test red
 kernel	CONFIG_SYSIMAGE_CRYPTO	test red
-kernel	CONFIG_SYSIMAGE_LX_CORE	test red
 kernel	CONFIG_SYSTEM_SUSPEND	red measure limit
 kernel	CONFIG_TCP_DELACK_PASS_FLUSH	test red
 kernel	CONFIG_TCP_ECN	test red
@@ -609,7 +608,6 @@ kernel	CONFIG_USERSPACE_LATBENCH	test red
 kernel	CONFIG_USERSPACE_LOGD	test red
 kernel	CONFIG_USERSPACE_LOGIND	test red
 kernel	CONFIG_USERSPACE_LXHELLO	test red
-kernel	CONFIG_USERSPACE_LXSRV	test red
 kernel	CONFIG_USERSPACE_LXTHR	test red
 kernel	CONFIG_USERSPACE_MALLOCBE	test red
 kernel	CONFIG_USERSPACE_MCPD	test red
@@ -1793,56 +1791,21 @@ user	CONFIG_X86_X2APIC_PROBE	boot red
 user	CONFIG_X86_XSAVEOPT_PROBE	boot red
 user	CONFIG_X86_XSAVES_PROBE	boot red
 user	CONFIG_X86_XSAVE_PROBE	boot red
-user	cmd:args	good@x86 bad
-user	cmd:basename	red
-user	cmd:beep	good@x86
 user	cmd:behavior	good@x86 red
-user	cmd:cat	bad
-user	cmd:clock	good@rv good@arm good@x86 red
-user	cmd:config	good@x86 bad red
-user	cmd:cp	good@x86
-user	cmd:cut	red
-user	cmd:date	red
-user	cmd:df	red
-user	cmd:dirname	red
-user	cmd:du	red
-user	cmd:echo	bad
-user	cmd:exit	good@x86 bad red
-user	cmd:false	bad red
+user	cmd:exit	bad red
 user	cmd:flight	good@x86 red
-user	cmd:fsck	red
-user	cmd:grep	red
-user	cmd:head	good@x86
-user	cmd:help	bad red
-user	cmd:history	bad red
-user	cmd:host	good@rv good@arm good@x86 red
-user	cmd:input	red
-user	cmd:inspect	good@rv good@arm good@x86 bad red
-user	cmd:jobs	bad red
-user	cmd:kill	bad
-user	cmd:log	red
-user	cmd:ls	good@x86 bad
-user	cmd:ntp	red
+user	cmd:help	bad
+user	cmd:history	bad
+user	cmd:host	good@rv good@arm good@x86
+user	cmd:jobs	bad
 user	cmd:ota	good@x86 red
-user	cmd:power	good@x86 red
-user	cmd:printf	red
-user	cmd:ps	good@x86
-user	cmd:pwd	bad red
-user	cmd:rm	good@x86 red
-user	cmd:sleep	red
-user	cmd:spin	good@x86 bad
-user	cmd:swapoff	good@rv good@arm good@x86 red
-user	cmd:swapon	good@rv good@arm good@x86 red
-user	cmd:tail	red
-user	cmd:tracectl	good@x86
-user	cmd:true	bad red
-user	cmd:type	bad red
-user	cmd:uniq	red
-user	cmd:uptime	bad red
-user	cmd:vm	good@rv good@arm good@x86 bad red
-user	cmd:wait	bad red
-user	cmd:wc	bad
-user	cmd:why	good@rv good@arm good@x86 bad red
+user	cmd:pwd	bad
+user	cmd:spin	bad
+user	cmd:swapoff	good@rv good@arm good@x86
+user	cmd:swapon	good@rv good@arm good@x86
+user	cmd:uptime	bad
+user	cmd:vm	good@rv good@arm good@x86
+user	cmd:wait	bad
 user	cmd:yes	bad
 user	recovery:bench	good@rv good@arm good@x86 red
 user	recovery:cat	good@rv good@arm good@x86 red
@@ -1888,6 +1851,6 @@ user	svc:rpcquic	good@rv good@arm good@x86 death red
 user	svc:rpcsrv	good@x86 death
 user	svc:rtc_drv	good@x86 death red
 user	svc:sshd	good@x86 death
-user	svc:termd	good@x86 death
+user	svc:termd	death
 user	svc:vmmd	good@rv good@x86 death red
 user	svc:zenohd	good@arm good@x86 death red

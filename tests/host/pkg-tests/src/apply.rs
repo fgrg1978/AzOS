@@ -928,7 +928,7 @@ struct Manager<'t> {
 }
 
 impl tree::Host for Manager<'_> {
-    fn spawn(&mut self, dir: &[u8], image: &[u8], _args: &[u8]) -> Result<u32, i32> {
+    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32> {
         let name = String::from_utf8(image.to_vec()).unwrap();
         if launch_grants(self.topo, &name) == 0 {
             self.refused.push(name);
@@ -961,7 +961,6 @@ fn plan(t: &Topology<'static>, first_package_row: usize) -> Vec<tree::Row<'stati
             needs: b"-",
             dir: if i >= first_package_row { b"/pkg/APPS" } else { b"" },
             path: b"",
-            args: b"",
             lazy: r.lazy,
             deferred: r.install == azos_topology::types::InstallMode::Deferred,
         })

@@ -737,8 +737,7 @@ azos_ktest::ktest_late! {
     }
 }
 
-// A system suspend's device step on the real bus (volumes synced, write-back
-// held): every device a kernel driver is bound to goes down through its
+// A system suspend's storage step, then its device step on the real bus: every device a kernel driver is bound to goes down through its
 // record (the disk and the NIC are seen down) and comes back, or the first
 // that cannot refuses and none is left down; the disk reads after. Not run
 // while a volume or swap is on the disk: the late phase of the other rows
@@ -752,6 +751,8 @@ azos_ktest::ktest_late! {
             return Ok(());
         }
         let (disk_up, nic_up) = (azos_drv_virtio::virtio::blk::init().is_ok(), azos_drv_virtio::virtio::net::is_ready());
+        super::hwbus::sync_volumes();
+        super::hwbus::hold_storage_writers();
         let downed = super::hwbus::quiesce();
         let left = hwbus::with(|b| b.iter().filter(|(h, _)| b.suspended(*h)).count());
         match downed {
@@ -759,6 +760,7 @@ azos_ktest::ktest_late! {
                 let still_up = (disk_up && azos_drv_virtio::virtio::blk::init().is_ok())
                     || (nic_up && azos_drv_virtio::virtio::net::is_ready());
                 let failed = super::hwbus::unquiesce();
+                super::hwbus::release_storage_writers();
                 if still_up {
                     return Err("a quiesced device was still up");
                 }
@@ -773,8 +775,13 @@ azos_ktest::ktest_late! {
                 };
                 crate::kprintln!("[KTEST] driver records: {} device(s) quiesced and brought back{}", left, among);
             }
-            Err(_) if left != 0 => return Err("a refused quiesce left devices down"),
-            Err(_) => crate::kprintln!("[KTEST] driver records: quiesce refused by a driver without power ops"),
+            Err(_) => {
+                super::hwbus::release_storage_writers();
+                if left != 0 {
+                    return Err("a refused quiesce left devices down");
+                }
+                crate::kprintln!("[KTEST] driver records: quiesce refused by a driver without power ops");
+            }
         }
         if hwbus::with(|b| b.iter().any(|(h, _)| b.suspended(h))) {
             return Err("a device is still down after the resume");

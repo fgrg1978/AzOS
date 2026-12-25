@@ -347,19 +347,26 @@ pub fn revoke_members(ep: usize, gen: u32) -> Option<Revoked> {
 }
 
 /// Complete with `code` the calls `server` has in service on endpoint slot `ep`, and no other: the queued calls stay. Each handed to `done` with no lock held, which must wake its caller. How many.
-pub fn drain_served(ep: usize, code: i32, server: u32, mut done: impl FnMut(Completed)) -> usize {
+pub fn drain_served(ep: usize, code: i32, server: u32, done: impl FnMut(Completed)) -> usize {
+    end_in_service(ep, code, server, |_, r| r.server.load(Ordering::Relaxed) == server, done)
+}
+
+/// Complete with `code` each call in service on endpoint slot `ep` that `ends` names under the endpoint's lock, one per hold of it.
+pub(super) fn end_in_service(
+    ep: usize, code: i32, server: u32, ends: impl Fn(&Queue, &Rec) -> bool, mut done: impl FnMut(Completed),
+) -> usize {
     let Some(l) = QUEUES.get(ep) else { return 0 };
     let dying = if code == PEER_DIED { server } else { NO_DONEE };
     let mut n = 0usize;
     for (i, r) in RECORDS.iter().enumerate() {
         let t = r.tag.load(Ordering::Acquire);
-        if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED || r.server.load(Ordering::Relaxed) != server {
+        if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED {
             continue;
         }
         let c = {
-            let _q = l.lock_irqsave();
+            let q = l.lock_irqsave();
             let t = r.tag.load(Ordering::Relaxed);
-            if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED || r.server.load(Ordering::Relaxed) != server {
+            if tag_ep(t) != ep || tag_state(t) != S_ACCEPTED || !ends(&q, r) {
                 continue;
             }
             complete_locked(i, ep, code, server, false, dying)

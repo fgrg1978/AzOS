@@ -76,6 +76,9 @@ struct Net {
     d_sm: i128,
 }
 
+/// Announce intervals a better master waits once it has qualified.
+const HOLD: u64 = bmc::HOLD_WINDOWS * bmc::FOREIGN_MASTER_WINDOW;
+
 fn flags_utc() -> u16 {
     flag::PTP_TIMESCALE | flag::UTC_OFFSET_VALID
 }
@@ -333,11 +336,14 @@ fn the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes() {
         now += iv;
     }
     assert_eq!(t.best(now).unwrap().data.identity, GM_A);
-    // B's lower priority1 takes over once B qualifies, not before.
-    t.announce(pid(GM_B), flags_utc(), &b, iv, now);
-    t.announce(pid(GM_A), flags_utc(), &a, iv, now);
-    assert_eq!(t.best(now).unwrap().data.identity, GM_A, "B has sent one Announce");
-    now += iv;
+    // B's lower priority1 takes over once B has qualified and held for its windows, not before.
+    let qualified = now + iv;
+    while now < qualified + HOLD * iv {
+        t.announce(pid(GM_B), flags_utc(), &b, iv, now);
+        t.announce(pid(GM_A), flags_utc(), &a, iv, now);
+        assert_eq!(t.best(now).unwrap().data.identity, GM_A, "B leads after {} intervals", now.saturating_sub(qualified) / iv);
+        now += iv;
+    }
     t.announce(pid(GM_B), flags_utc(), &b, iv, now);
     t.announce(pid(GM_A), flags_utc(), &a, iv, now);
     assert_eq!(t.best(now).unwrap().data.identity, GM_B);
@@ -346,6 +352,45 @@ fn the_table_follows_the_better_master_and_returns_to_the_other_when_it_goes() {
         t.announce(pid(GM_A), flags_utc(), &a, iv, now);
     }
     assert_eq!(t.best(now).unwrap().data.identity, GM_A);
+}
+
+/// A better master that comes and goes starts its wait again each time, and one that states a short interval waits as long as the master followed asks.
+#[test]
+fn better_master_waits_unbroken() {
+    let iv = SEC as u64;
+    let (a, good, bad) = (announce_body(GM_A, 128), announce_body(GM_B, 100), announce_body(GM_B, 200));
+    let mut t = Table::new();
+    for now in [0, iv] {
+        t.announce(pid(GM_A), flags_utc(), &a, iv, now);
+    }
+    assert_eq!(t.best(iv).unwrap().data.identity, GM_A);
+    for n in 2..4 * HOLD {
+        t.announce(pid(GM_A), flags_utc(), &a, iv, n * iv);
+        for now in [n * iv, n * iv + iv / 2] {
+            // For one interval in HOLD it is the worse one.
+            t.announce(pid(GM_B), flags_utc(), if n % HOLD == 0 { &bad } else { &good }, iv / 2, now);
+            assert_eq!(t.best(now).unwrap().data.identity, GM_A, "interval {n}");
+        }
+    }
+}
+
+/// Better masters that fill the table do not push out the one followed.
+#[test]
+fn crowd_does_not_end_followed() {
+    let iv = SEC as u64;
+    let a = announce_body(GM_A, 128);
+    let mut t = Table::new();
+    for now in [0, iv] {
+        t.announce(pid(GM_A), flags_utc(), &a, iv, now);
+    }
+    assert_eq!(t.best(iv).unwrap().data.identity, GM_A);
+    for i in 1..=2 * bmc::MAX_FOREIGN as u8 {
+        let id = [i; 8];
+        for _ in 0..2 {
+            t.announce(pid(id), flags_utc(), &announce_body(id, 100 - i), iv, 2 * iv);
+        }
+        assert_eq!(t.best(2 * iv).unwrap().data.identity, GM_A, "after {i} better masters");
+    }
 }
 
 #[test]
@@ -363,7 +408,8 @@ fn a_better_fifth_master_can_qualify_in_a_full_table() {
         t.announce(pid(GM_A), flags_utc(), &better, iv, 2 * iv);
         assert_ne!(t.best(2 * iv).map(|f| f.sender), Some(pid(GM_A)));
         t.announce(pid(GM_A), flags_utc(), &better, iv, 3 * iv);
-        assert_eq!(t.best(3 * iv).map(|f| f.sender), Some(pid(GM_A)));
+        // The four are silent by now, the one followed among them.
+        assert_eq!(t.best(5 * iv).map(|f| f.sender), Some(pid(GM_A)));
     }
 }
 
@@ -576,9 +622,10 @@ fn a_better_master_replaces_the_old_one_and_drops_what_was_measured_against_it()
     let (a, b) = (pid(GM_A), pid(GM_B));
     let mut now = qualify(&mut p, &mut w, 0, 0, a, flags_utc(), &announce_body(GM_A, 128));
     deliver_sync(&mut p, &mut w, net, now, a, 1, T0, 0);
-    // B arrives with a lower priority1, and A keeps announcing.
-    for _ in 0..2 {
+    // B arrives with a lower priority1, and A keeps announcing. B qualifies with its second Announce, then waits.
+    for n in 0..2 + HOLD {
         now += SEC as u64;
+        deliver_sync(&mut p, &mut w, net, now, a, 2 + n as u16, T0, 0);
         p.rx(&mut w, now, 0, &announce_msg(0, 0, a, 5, flags_utc(), &announce_body(GM_A, 128)));
         p.rx(&mut w, now, 0, &announce_msg(0, 0, b, 5, flags_utc(), &announce_body(GM_B, 100)));
     }

@@ -166,6 +166,7 @@ impl azos_usb::class::Controllers for Two<'_> {
 /// controller.
 #[test]
 fn each_controller_has_its_slice() {
+    use azos_rings::region::SharedMap;
     use azos_usb::ring3::wire::{decode_open, encode_sub, Event};
     use azos_usb::ring3::{Bridge, Layout, Op, Reply, Request, View, Window};
     use azos_usb::usbcore::pipe::{Dir, PipeRings, Transfer};
@@ -178,7 +179,7 @@ fn each_controller_has_its_slice() {
     let layout = Layout::new(64, 65536);
     let region = rigs[0].buffer(layout.total);
     // SAFETY: the mock's memory, page aligned and ours.
-    let view = unsafe { View::create(region.cpu() as usize, layout) };
+    let view = unsafe { SharedMap::from_mapping(region.cpu() as usize, layout.total) }.and_then(|mem| View::create(mem, layout)).unwrap();
     let mut bridge = Bridge::unarmed(rings);
     let mut claims = vec![];
     let mut keyboards = vec![];

@@ -12,11 +12,14 @@ const TX: usize = 0;
 const STREAM: usize = 1;
 type Ring = FramePool<N, SZ, 2>;
 
-/// `N` buffers lent from the heap, as the kernel lends memory objects.
+/// `n` buffers from the heap, as the kernel lends memory objects.
+fn buffers(n: usize) -> impl Iterator<Item = &'static mut [u8; SZ]> {
+    (0..n).map(|_| Box::leak(Box::new([0u8; SZ])))
+}
+
 fn pool(policy: Policy) -> Ring {
     let p = Ring::new(policy);
-    let bufs: Vec<usize> = (0..N).map(|_| Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize).collect();
-    assert_eq!(p.install(&bufs), Ok(N));
+    assert_eq!(p.install(buffers(N)), Ok(N));
     p
 }
 
@@ -42,9 +45,9 @@ fn stamp_of(seq: u64) -> u64 {
 
 fn produce(r: &Ring) -> Option<u64> {
     let next = r.last_seq() + 1;
-    let slot = r.claim()?;
-    let len = fill(slot, next);
-    Some(r.commit(len, stamp_of(next)))
+    let mut slot = r.claim()?;
+    let len = fill(slot.bytes(), next);
+    Some(slot.commit(len, stamp_of(next)))
 }
 
 #[test]
@@ -55,12 +58,33 @@ fn empty_pool_claims_nothing() {
     assert!(!r.attach(TX));
     assert!(!r.any_attached());
     // Fewer buffers than a reader, the newest, and the one being written need: the pool takes none of them.
-    let one = Box::leak(vec![0u8; SZ].into_boxed_slice()).as_mut_ptr() as usize;
-    assert_eq!(r.install(&[one; N - 1]), Err(NoRoom));
+    assert_eq!(r.install(buffers(N - 1)), Err(NoRoom));
     assert!(!r.ready());
-    assert_eq!(r.install(&[one; N]), Ok(N));
+    assert_eq!(r.install(buffers(N + 1)), Ok(N), "no more than the pool has slots for");
     assert!(r.ready() && r.attach(TX));
-    assert_eq!(r.install(&[one; N]), Err(NoRoom), "lent once");
+    assert_eq!(r.install(buffers(N)), Err(NoRoom), "lent once");
+}
+
+/// What the pool does not take stays its owner's to free.
+#[test]
+fn second_lend_takes_no_buffer() {
+    let r = pool(Policy::OverwriteOldest);
+    let mut taken = 0;
+    assert_eq!(r.install(buffers(N).inspect(|_| taken += 1)), Err(NoRoom));
+    assert_eq!(taken, 0);
+}
+
+/// A second owner lends while the first is still handing its buffers over.
+#[test]
+fn overlapping_lend_refused() {
+    let r = Ring::new(Policy::OverwriteOldest);
+    let mut second = None;
+    let first = buffers(N).inspect(|_| {
+        second.get_or_insert_with(|| r.install(buffers(N)));
+    });
+    assert_eq!(r.install(first), Ok(N));
+    assert_eq!(second, Some(Err(NoRoom)));
+    assert_eq!(produce(&r), Some(1), "the pool works with the first owner's buffers");
 }
 
 #[test]
@@ -239,14 +263,15 @@ fn readers_never_see_torn_frame() {
     assert!(ga >= 1000 && gb >= 1000, "both readers took frames ({ga}, {gb})");
 }
 
-fn write_through_sink(sink: &dyn FrameSink, payloads: &[&[u8]], stamp: u64, info: FrameInfo) -> bool {
-    let Some(slot) = sink.claim() else { return false };
+fn write_through_sink<S: FrameSink>(sink: &S, payloads: &[&[u8]], stamp: u64, info: FrameInfo) -> bool {
+    let Some(mut slot) = sink.claim() else { return false };
+    let bytes: &mut [u8] = slot.as_mut();
     let mut off = 0;
     for p in payloads {
-        slot[off..off + p.len()].copy_from_slice(p);
+        bytes[off..off + p.len()].copy_from_slice(p);
         off += p.len();
     }
-    sink.commit(off, stamp, info);
+    S::commit(slot, off, stamp, info);
     true
 }
 
@@ -267,9 +292,9 @@ fn sink_frame_carries_format_size() {
     assert_eq!(f.bytes().len(), 8);
     drop(f);
     // The capture task's own commit is a JPEG again.
-    let slot = r.claim().unwrap();
-    slot[..2].copy_from_slice(&[0xff, 0xd8]);
-    r.commit(2, 33);
+    let mut slot = r.claim().unwrap();
+    slot.bytes()[..2].copy_from_slice(&[0xff, 0xd8]);
+    slot.commit(2, 33);
     assert_eq!(r.acquire_latest(TX).unwrap().info(), FrameInfo::JPEG);
 }
 
@@ -287,13 +312,11 @@ fn sink_wanted_only_while_attached() {
 fn aborted_sink_frame_publishes_nothing() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
-    let sink: &dyn FrameSink = &r;
-    assert!(sink.claim().is_some());
-    sink.abort();
+    drop(FrameSink::claim(&r).expect("a slot"));
     assert_eq!(r.produced(), 0);
     assert!(r.acquire_latest(TX).is_none());
     // The window is closed again: the next claim works.
-    assert!(write_through_sink(sink, &[b"x"], 1, FrameInfo::JPEG));
+    assert!(write_through_sink(&r, &[b"x"], 1, FrameInfo::JPEG));
     assert_eq!(r.produced(), 1);
 }
 
@@ -302,15 +325,15 @@ fn second_producer_cannot_claim() {
     let r = pool(Policy::OverwriteOldest);
     r.attach(TX);
     // The USB driver holds a slot across turns of its task. The capture task finds the ring taken and writes nothing, instead of racing it.
-    let held = r.claim().expect("the first producer");
-    held[0] = 0xaa;
+    let mut held = r.claim().expect("the first producer");
+    held.bytes()[0] = 0xaa;
     assert!(r.claim().is_none(), "a claim inside another's window must be refused");
     assert_eq!(r.refused(), 0, "that is not backpressure");
-    r.commit(1, 5);
+    held.commit(1, 5);
     // After the commit the other producer gets its turn, in another slot.
-    let second = r.claim().expect("the window is closed");
-    second[0] = 0xbb;
-    r.commit(1, 6);
+    let mut second = r.claim().expect("the window is closed");
+    second.bytes()[0] = 0xbb;
+    second.commit(1, 6);
     assert_eq!(r.acquire_latest(TX).unwrap().bytes(), &[0xbb]);
 }
 
@@ -326,9 +349,9 @@ fn producers_never_share_slot() {
         let (r, stop, wrote) = (r.clone(), stop.clone(), wrote.clone());
         hs.push(std::thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                if let Some(slot) = FrameSink::claim(&*r) {
-                    slot[..SZ].fill(who);
-                    FrameSink::commit(&*r, SZ, 0, FrameInfo::JPEG);
+                if let Some(mut slot) = r.claim() {
+                    slot.bytes().fill(who);
+                    slot.commit(SZ, 0);
                     wrote.fetch_add(1, Ordering::Relaxed);
                 }
             }

@@ -15,6 +15,8 @@ pub const HALF_LIFE: u64 = 32;
 const PELT_FRAC: u32 = 10;
 const PELT_FULL: u64 = (SCALE as u64) << PELT_FRAC;
 const Q32_ONE: u64 = 1 << 32;
+/// `running` beside `avg` in the last of [`UtilState::words`].
+const RUNNING: u32 = 1 << 31;
 
 /// `round(y^n · 2^32)` for `n` in `0..32`, `y = 2^(-1/32)`. Entry 0 is unused: a step of zero never indexes it. The stored value is `2^32 - 1` so the table fits in `u32`.
 pub const Y_INV: [u32; 32] = [
@@ -68,6 +70,33 @@ impl UtilState {
     /// Idle since tick 0.
     pub const ZERO: Self =
         Self { last: 0, start: 0, busy: 0, hist: [0; HISTORY], avg: 0, running: false };
+
+    /// Length of [`Self::words`].
+    pub const WORDS: usize = 5;
+
+    /// The state as 64-bit words, for a store other CPUs copy. The high half of the last one is 0 and [`Self::from_words`] ignores it: the
+    /// owner of the store may keep something there. All 0 is [`Self::ZERO`].
+    #[inline]
+    pub fn words(&self) -> [u64; Self::WORDS] {
+        const { assert!(HISTORY * 16 == 64 && PELT_FULL < RUNNING as u64) };
+        let hist = self.hist.iter().rev().fold(0u64, |w, &h| w << 16 | h as u64);
+        let run = if self.running { RUNNING } else { 0 };
+        [self.last, self.start, self.busy, hist, (run | self.avg) as u64]
+    }
+
+    /// The state [`Self::words`] gave.
+    #[inline]
+    pub fn from_words(w: [u64; Self::WORDS]) -> Self {
+        let end = w[4] as u32;
+        Self {
+            last: w[0],
+            start: w[1],
+            busy: w[2],
+            hist: core::array::from_fn(|i| (w[3] >> (16 * i)) as u16),
+            avg: end & !RUNNING,
+            running: end & RUNNING != 0,
+        }
+    }
 
     /// Whether the entity is accounted as running since the last update.
     #[inline]

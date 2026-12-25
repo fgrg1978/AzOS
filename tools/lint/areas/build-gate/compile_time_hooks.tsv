@@ -57,6 +57,7 @@ hyp-rd-open-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which sepa
 hyp-its-skip-mapti-canary	const	kernel/src/entry/aarch64/ext/hyp_monitor.rs: which separately built monitor image is `.incbin`'d (a link-time choice, no runtime site)
 ipc-census	hot	a site on crates/core/sched/src/scheduler/wake.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs, kernel/src/entry/riscv64/irq.rs
 ipc-trace	hot	a site on crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs
+ring-call-unlabelled-canary	hot	a site on crates/core/syscall/src/ioring_ops.rs (idl_call, on every OP_CALL of a ring)
 irq-mask-canary	hot	a site on kernel/src/entry/aarch64/irq.rs, kernel/src/entry/riscv64/irq.rs
 irq-nomem-canary	pending	
 kheap-census	hot	a site on crates/core/mm/src/kheap.rs, crates/core/syscall/src/dispatch.rs, crates/core/syscall/src/fastpath.rs

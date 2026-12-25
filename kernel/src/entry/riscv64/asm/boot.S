@@ -29,17 +29,13 @@
 # vector replaces it (`trap_init` on the boot hart, its `trap_hart_vectors`
 # slot on a secondary), a trap lands in `early_trap`, not in whatever vector
 # firmware left; `sstatus` becomes the kernel's (azos_arch::cpu::
-# SSTATUS_ENTRY_CLEAR / SSTATUS_ENTRY_SET). `lla`: a slid image runs this
+# SSTATUS_ENTRY_CLEAR). `lla`: a slid image runs this
 # before its relocations are applied.
 .macro ENTRY_STATE
     lla     t0, early_trap
     csrw    stvec, t0
     li      t0, {sstatus_entry_clear}
     csrc    sstatus, t0
-.if {sstatus_entry_set}
-    li      t0, {sstatus_entry_set}
-    csrs    sstatus, t0
-.endif
 .endm
 
 .section .text.boot

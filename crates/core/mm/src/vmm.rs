@@ -424,14 +424,36 @@ pub fn pt_getref(pt: usize) -> Option<i32> {
     meta_find(&meta, pt).map(|idx| meta[idx].refcount)
 }
 
+/// The frames of a new root, zeroed: one, or the pair of [`Mmu::user_root_is_pair`].
+fn root_alloc() -> KResult<usize> {
+    if !ARCH.user_root_is_pair() {
+        return pmm::alloc_page_zone(Zone::PageTable).map(|p| p.as_usize());
+    }
+    // A run the zone hands out again has no alignment of its own. Three frames hold a pair either way, and the odd one goes back.
+    let run = pmm::alloc_run_zone(Zone::PageTable, 3)?.as_usize();
+    let (pair, spare) = pair_of_three(run);
+    pmm::free_page(PhysAddr::new(spare));
+    ARCH.user_root_init(pair);
+    Ok(pair)
+}
+
+/// The aligned pair in a run of three frames, and the frame left over.
+pub const fn pair_of_three(run: usize) -> (usize, usize) {
+    if run & PAGE_SIZE == 0 { (run, run + 2 * PAGE_SIZE) } else { (run + PAGE_SIZE, run) }
+}
+
+fn root_free(pt_phys: usize) {
+    let page = PhysAddr::new(pt_phys);
+    if ARCH.user_root_is_pair() { pmm::free_run(page, 2) } else { pmm::free_page(page) }
+}
+
 /// A new zeroed page table, refcount 1.
 pub fn create_pagetable() -> KResult<usize> {
-    let page = pmm::alloc_page_zone(Zone::PageTable)?; // zeroed, as alloc_page
-    let pt_phys = page.as_usize();
+    let pt_phys = root_alloc()?;
     // Free the page if it cannot be tracked. A full table must deny the
     // caller, not leak a frame on every later fork.
     if let Err(e) = meta_add(pt_phys) {
-        pmm::free_page(page);
+        root_free(pt_phys);
         return Err(e);
     }
     Ok(pt_phys)
@@ -607,6 +629,12 @@ pub use vmm_walk::*;
 #[path = "vmm_boot.rs"]
 mod vmm_boot;
 pub use vmm_boot::*;
+#[path = "window_records.rs"]
+mod window_records;
+use window_records::{Hold, Window, WindowRecords};
+#[path = "device_window.rs"]
+mod device_window;
+pub use device_window::*;
 #[path = "vmm_fault.rs"]
 mod vmm_fault;
 pub use vmm_fault::*;

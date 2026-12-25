@@ -669,15 +669,11 @@ impl ProvenanceRecord {
         }
     }
 
-    fn is_binding(&self) -> bool {
-        self.rule == crate::Rule::Placement as u8 && (self.n[0] >> 16) as u8 == crate::PLACEMENT_BOUND
-    }
-
     /// The name this record's writer uses out of a `first|second` pair.
     fn alt(&self, s: &'static str) -> &'static str {
         match s.split_once('|') {
             Some((first, second)) => {
-                if self.is_rt_refusal() || self.is_binding() {
+                if self.is_rt_refusal() {
                     second
                 } else {
                     first

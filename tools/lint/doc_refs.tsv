@@ -3,7 +3,6 @@
 # tools/lint/doc_refs.py exceptions: file-glob<TAB>name-glob<TAB>reason
 *	USERSPACE_*	the symbols of config/Kconfig.userspace, which gen_userspace_kconfig.py writes and git ignores
 Documentation/design/prior-art/*	*	prior-art notes name the identifiers of other systems
-Documentation/linux.md	CONFIG_*	Linux kernel option names, which the Linux personality discusses
 Documentation/debugging.md	CONFIG_*	Linux kernel option names, which the debugging notes compare with
 Documentation/building.md	CONFIG_*	Linux and U-Boot option names and placeholders in the build notes
 *	CLOCK_*	POSIX clock ids, which the Linux personality serves by number
@@ -18,7 +17,6 @@ Documentation/abi.md	DOMAIN_TRUNCATE	a retired op named by a range; the op names
 Documentation/storage.md	BLK_DISCARD	the Linux block-layer request flag
 Documentation/memory.md	BLK_DISCARD	the Linux block-layer request flag
 Documentation/storage.md	VIRTIO_BLK_F_MQ	a virtio-blk feature bit of the virtio specification
-Documentation/design/lx-driver-slices.md	IRQF_PERCPU	a Linux kernel interrupt flag
 Documentation/config.md	*MY_TABLE_ENTRIES	a made-up name in the how-to for a new limit
 Documentation/drivers.md	KCONFIG_SYMBOL	a placeholder in a driver-registration example
 Documentation/design/static-topology.md	Topology::set_last_task_	a wildcard: the setters set_last_task_*

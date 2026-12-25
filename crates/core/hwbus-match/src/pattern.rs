@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A driver's identity: a PCI id or class, a device-tree `compatible`, a virtio device id, or what the kernel offers of the ACPI firmware.
 //!
-//! The native and Linux driver table build scripts reuse this module to check claims
-//! with [`Pattern::overlaps`] before emitting their tables.
+//! The driver table's build script reuses this module to check claims
+//! with [`Pattern::overlaps`] before emitting the table.
 //!
 //! One spelling serves driver id files, topology `[device.*]` rows, and `mmio.<selector>` grants:
 //!

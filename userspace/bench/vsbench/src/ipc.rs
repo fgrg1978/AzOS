@@ -209,17 +209,16 @@ pub(crate) const RING_CANARY_DIVISOR: u64 = 8;
 pub(crate) fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     use crate::ipc_proto::ring::*;
     use azos_libsys as sys;
-    let cap = sys::call_error::word_of(sys::mem::create(1, sys::SHM_RW));
-    if cap <= 0 { fail_line(abi, b"ring shm_create", cap as i64); return; }
-    let va = sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord));
-    if va <= 0 { fail_line(abi, b"ring shm_map", va as i64); return; }
-    let req = sys::SpscRing { base: va as usize, cap: RING_CAP };
-    let resp = sys::SpscRing { base: va as usize + RING_RESP_OFFSET, cap: RING_CAP };
+    let (shm, page) = match sys::mem::mapped(sys::page_size()) {
+        Ok(m) => m.leak(),
+        Err(e) => { fail_line(abi, b"ring shm_create or shm_map", e.word() as i64); return; }
+    };
+    let Some((req, resp)) = ring_pair(page) else { fail_line(abi, b"ring page", page.base() as i64); return; };
     req.init();
     resp.init();
 
     // Empty path, nothing sleeps. A wake with no waiter, and a wait whose word already changed (`Again`). Both resolve (region, offset) from this mapping and take the waiter-table lock: that is their cost over the syscall floor.
-    let w0 = req.base;
+    let w0 = req.base();
     let t_wk = batch(N_VDSO, || { core::hint::black_box(sys::call_error::word_of(sys::futex::wake(w0, 1))); });
     let t_wt = batch(N_VDSO, || { core::hint::black_box(sys::call_error::word_of(sys::futex::wait(w0, 1, sys::WAIT_FOREVER))); });
     if sys::call_error::word_of(sys::futex::wake(w0, 1)) != 0 || sys::call_error::word_of(sys::futex::wait(w0, 1, sys::WAIT_FOREVER)) != -(sys::Status::Again as isize) {
@@ -233,7 +232,7 @@ pub(crate) fn ring_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
         fail_line(abi, b"notify on an unmapped address", sys::call_error::word_of(sys::futex::wake(0x1000, 1)) as i64);
     }
     // SHARE, not MOVE. A move would drop this side's mapping, and the futex key is resolved from it.
-    let (Some(ep), Some(shm)) = (sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as azos_libsys::HandleWord), sys::CapRef::<sys::targets::Shm>::from_raw(cap as azos_libsys::HandleWord)) else {
+    let Some(ep) = sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as azos_libsys::HandleWord) else {
         fail_line(abi, b"ring setup call", -1);
         return;
     };
@@ -406,13 +405,12 @@ pub(crate) fn frame_report(abi: &impl Abi, t: u64, run: &FrameRun, floor_ns: u64
 pub(crate) fn frame_lanes(abi: &(impl Abi + Ipc), peer: u64, floor_ns: u64) {
     use crate::ipc_proto::frame::*;
     use azos_libsys as sys;
-    let pages = FRAME_RING_BYTES.div_ceil(sys::page_size()) as u64;
-    let cap = sys::call_error::word_of(sys::mem::create(pages, sys::SHM_RW));
-    if cap <= 0 { fail_line(abi, b"frame shm_create", cap as i64); return; }
-    let va = sys::call_error::word_of(sys::mem::map(cap as azos_libsys::HandleWord));
-    if va <= 0 { fail_line(abi, b"frame shm_map", va as i64); return; }
-    let r = sys::SpscBytes { base: va as usize, cap: FRAME_RING_SLOTS, slot_bytes: FRAME_SLOT_BYTES };
-    let (Some(ep), Some(shm)) = (sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as azos_libsys::HandleWord), sys::CapRef::<sys::targets::Shm>::from_raw(cap as azos_libsys::HandleWord)) else {
+    let (shm, map) = match sys::mem::mapped(FRAME_RING_BYTES) {
+        Ok(m) => m.leak(),
+        Err(e) => { fail_line(abi, b"frame shm_create or shm_map", e.word() as i64); return; }
+    };
+    let Some(r) = frame_ring(map) else { fail_line(abi, b"frame ring", map.base() as i64); return; };
+    let Some(ep) = sys::CapRef::<sys::targets::Endpoint>::from_raw(peer as azos_libsys::HandleWord) else {
         fail_line(abi, b"frame setup call", -1);
         return;
     };

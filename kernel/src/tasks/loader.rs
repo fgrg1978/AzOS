@@ -308,9 +308,10 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
         azos_syscall::seed_row::record_row_named(tid, b"autorun");
         let (minted, skipped) = match topo.zip(azos_syscall::seed_row::row_index(b"autorun")).and_then(|(t, row)| Some((t, row, t.tasks().get(row)?))) {
             Some((topo, row, task)) => {
-                // The row's private scratch exists before its program runs: the
-                // volume may carry no component manager to make it.
-                if let Some(dir) = azos_topology::builder::scratch_of(topo, task) {
+                // The row's private scratch, and that of each row it may start,
+                // exists before its program runs: the volume may carry no
+                // component manager to make it.
+                for dir in azos_topology::builder::scratches_for(topo, task) {
                     let root = azos_topology::builder::SCRATCH_ROOT;
                     match azos_fs::vfs::vfs_mkdir_beneath(root, dir) {
                         Ok(()) => {}

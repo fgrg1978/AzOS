@@ -553,7 +553,7 @@ pub struct ForkHold(Option<SpaceRef>);
 
 #[cfg(any(test, feature = "ktest", feature = "personality-linux", feature = "personality-foreign"))]
 impl ForkHold {
-    /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root without records).
+    /// A hold on `r`, whose [`fork_begin`] succeeded (none: a root no space has).
     pub(crate) fn new(r: Option<SpaceRef>) -> Self {
         // Canary `fork-hold-canary`: the hold ends with the walk, so a sibling's restore or store runs while the markers are copied.
         if cfg!(feature = "fork-hold-canary") {
@@ -574,13 +574,14 @@ impl Drop for ForkHold {
     }
 }
 
-/// Counted, so holds nest. `false`: no records. Sleeps while a store is in flight, so call it outside this module's locks.
+/// Counted, so holds nest. A space with no records is held too: its image pages are copy-on-write. `false`: the space is gone. Sleeps while a store is in flight, so call it outside this module's locks.
 fn reclaim_hold(r: SpaceRef) -> bool {
     loop {
         let seen = MARKER_SEQ.load(Ordering::Acquire);
         {
-            let Some(mut sp) = r.lock().filter(|sp| sp.recorded) else { return false };
-            if sp.reclaiming == 0 {
+            let Some(mut sp) = r.lock() else { return false };
+            // Without records nothing of it is in flight, whatever the last ones left in the count.
+            if sp.reclaiming == 0 || !sp.recorded {
                 sp.forking += 1;
                 return true;
             }
@@ -590,7 +591,7 @@ fn reclaim_hold(r: SpaceRef) -> bool {
 }
 
 fn reclaim_release(r: SpaceRef) {
-    if let Some(mut sp) = r.lock().filter(|sp| sp.recorded) {
+    if let Some(mut sp) = r.lock() {
         sp.forking = sp.forking.saturating_sub(1);
     }
     // The restores that waited for the hold to end.
@@ -840,7 +841,7 @@ pub fn reserve_loan(r: SpaceRef, start: usize, end: usize, obj: u32) -> Result<(
         None => Err(MapError::Full),
     };
     if res.is_err() {
-        anon_obj::free_chunk(r.root(), scratch);
+        anon_obj::free_page(r.root(), scratch);
     }
     res
 }

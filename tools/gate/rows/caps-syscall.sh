@@ -133,6 +133,10 @@ host_job host_canary_row "sound: mic indicator unshown canary" syscall-tests mic
 host_job host_canary_row "sound: mic admit before open canary" syscall-tests mic-admit-before-open-canary failed_open_leaves_no_admit
 host_job mutant_row "sound: mic open skips the indicator canary" mic-open-skips-indicator
 host_job mutant_row "frame: cam open skips the indicator canary" cam-open-skips-indicator
+host_job mutant_row "frame: lend tries unspaced canary" frame-lend-unspaced
+host_job mutant_row "frame: failed lend counted late canary" frame-lend-released-uncounted
+host_job mutant_row "frame: refused lend keeps runs canary" frame-lend-keeps-runs
+host_job mutant_row "frame: lend asks after refusal canary" frame-lend-asks-on
 host_job host_canary_row "frame: cam effect ignored canary" syscall-tests frame-effect-ignored-canary a_class_without_the_cam_effect_is_refused_and_recorded
 host_job host_canary_row "frame: unrecorded canary" syscall-tests frame-unrecorded-canary the_grant_the_first_frame_and_the_refusals_are_recorded
 host_job host_canary_row "frame: first read always canary" syscall-tests frame-first-read-always-canary the_grant_the_first_frame_and_the_refusals_are_recorded
@@ -279,9 +283,7 @@ host_job host_canary_row "perm: vdso mprotect canary (host)" syscall-tests vdso-
 } # gate rows
 
 # gate-slot: opt_s_canary_row 360
-gate_rows_lx_unlisted_module_canary_host() {
-host_job host_canary_row "lx: unlisted module canary (host)" syscall-tests module-unlisted-canary \
-    a_ko_outside_the_table_is_refused
+gate_rows_module_token_canaries() {
 # A module token is held by a Domain in one address space (module_tokens.rs):
 # not by the thread that verified, not by another Domain, not by a swapped-in
 # successor; a full table evicts nobody, and a dead host keeps none.
@@ -301,20 +303,9 @@ host_job host_canary_row "module: exec keeps the token canary" syscall-tests mod
     an_exec_frees_the_old_images_token
 host_job host_canary_row "module: holder read before the lock canary" syscall-tests module-holder-early-canary \
     a_verify_that_meets_a_swap_leaves_nothing_behind
-# VERIFY also asks what the hardware present justifies (Kconfig
-# LX_MODULE_MAP_PER_ID): the canary admits a listed module whatever the admitted
-# devices want, so the refusal of a leaf no device wants must fail alone.
-host_job host_canary_row "lx: unjustified module canary (host)" syscall-tests module-unjustified-canary \
-    a_module_no_admitted_device_justifies_is_refused
-# One server per device (Kconfig LX_SERVER_PER_DEVICE): a Domain that verified a leaf
-# may not verify another; the canary keeps no pin.
-host_job host_canary_row "lx: one leaf per server canary (host)" syscall-tests module-pin-canary \
-    a_server_serves_one_device_and_the_pin_goes_with_its_domain
-# The module list a class server is handed is refused whole when it does not fit
-# (Kconfig LX_MODULES_PER_SERVER), never cut so that the leaf is dropped and its
-# base kept: the canary cuts it where it is full.
-host_job host_canary_row "lx: module list cut canary (host)" syscall-tests module-list-cut-canary \
-    a_module_list_that_does_not_fit_is_refused_whole
+# MAP_X over text its signature does not bind ends the module's host: the canary returns an error instead.
+host_job host_canary_row "module: changed text ends the host canary" syscall-tests module-tamper-eperm-canary \
+    changed_text_ends_the_host
 } # gate rows
 
 # gate-slot: opt_s_canary_row 450
@@ -478,6 +469,8 @@ host_job mutant_row "net: an op on another role canary" net-op-other-role
 host_job mutant_row "net: raw in a default grant canary" net-raw-default
 host_job mutant_row "net: a grant seeded transferable canary" net-grant-delegable
 host_job mutant_row "net: a transferable grant admitted canary" net-grant-leaves
+host_job mutant_row "trace: the machine's trace in any row canary" trace-any-row
+host_job mutant_row "fs: mkdir in the class of unlink canary" mkdir-in-the-class-of-unlink
 host_job mutant_row "net: a grant in an older file canary" net-old-file-grant
 host_job mutant_row "net: a ring entry past its profile canary" net-ring-any-profile
 host_job mutant_row "net: captest network canary" captest-demo-network
@@ -719,6 +712,9 @@ host_job thp_host_canary_row "thp: downgrade of a block canary" protect-mega-sin
 # A fork shares a promoted 2 MiB block as one leaf: a store splits the block of the space that stores.
 host_job thp_host_canary_row "thp: fork demotes canary" fork-demotes-canary fork_keeps_the_parents_block
 host_job thp_host_canary_row "thp: block COW without split canary" mega-cow-no-split-canary store_splits_only_the_writer
+# The last holder takes a block back under the space's lock (pager::cow_reuse). cow-reuse-unlocked-canary: without it, and a
+# fork counts the block between the look and the write.
+host_job thp_host_canary_row "thp: block reuse against a fork canary" cow-reuse-unlocked-canary block_reuse_excludes_fork
 host_job thp_host_canary_row "thp: undone page shot before free canary" compact-undo-no-shoot-canary undone_page_is_shot_first
 } # gate rows
 
@@ -1093,7 +1089,7 @@ host_job host_canary_row "cap denial: window summary decision canary" syscall-te
     the_count_a_window_held_back_is_a_decision_record
 host_job host_canary_row "cap denial: no hook still a decision canary" syscall-tests cap-denial-needs-recorder-canary \
     a_typed_denial_without_the_flight_recorder_is_still_a_decision
-host_job host_canary_row "linux module: refusal decision canary" syscall-tests module-refusal-silent-canary \
+host_job host_canary_row "module: refusal decision canary" syscall-tests module-refusal-silent-canary \
     a_refused_module_is_a_decision_record
 } # gate rows
 
@@ -1258,6 +1254,11 @@ host_job host_canary_row "fork: refused clone file counts canary" syscall-tests 
     a_refused_fork_leaves_the_parents_file_counts
 host_job host_canary_row "fork: COW break waits for the fork canary" syscall-tests cow-break-during-fork-canary \
     a_copy_on_write_break_waits_for_the_fork_to_end
+# The last holder of a page takes it back under the space's lock (pager::cow_reuse).
+# cow-reuse-unlocked-canary: a fork counts the page between the look and the write,
+# and a third thread's store reaches the child.
+host_job host_canary_row "fork: page reuse against a fork canary" syscall-tests cow-reuse-unlocked-canary \
+    page_reuse_excludes_fork
 host_job host_canary_row "fork: leafless frame refused canary" syscall-tests fork-leafless-frame-canary \
     missing_parent_leaf_refuses_fork
 # A parent that grew past its base still forks (handlers::fork_regions_to_child
@@ -1314,7 +1315,7 @@ host_job host_canary_row "shm: closed handle keeps a pipe end canary" syscall-te
     ended_loan_returns_pipe_end
 host_job host_canary_row "shm: exec flip atomic canary" syscall-tests exec-flip-unlocked-canary \
     the_flip_to_executable_holds_the_spaces_records_until_it_is_done
-host_job host_canary_row "lx: freeze-before-execute canary (host)" syscall-tests exec-freeze-executable-canary \
+host_job host_canary_row "module: freeze-before-execute canary" syscall-tests exec-freeze-executable-canary \
     module_text_is_not_executable_between_the_freeze_and_the_commit
 host_job host_canary_row "module: placement over a record canary" syscall-tests module-fixed-record-canary \
     a_placement_over_a_record_without_leaves_is_eexist
@@ -1359,6 +1360,8 @@ host_job host_canary_row "phys: munmap spares the owner's frame canary" syscall-
     munmap_does_not_free_a_frame_the_task_does_not_own
 host_job host_canary_row "phys: fork walk passes a range canary" syscall-tests fork-passes-nothing-canary \
     fork_leaves_a_physical_range_out_of_the_child
+host_job host_canary_row "fork: held frame stays canary" syscall-tests fork-passes-nothing-canary \
+    fork_keeps_held_frame
 host_job host_canary_row "phys: locked region munmap canary" syscall-tests phys-grant-ends-by-owner-canary \
     huge_region_is_two_level1_leaves_that_munmap_cannot_take
 host_job host_canary_row "phys: locked region record end canary" syscall-tests mm-rmap-missing-canary \
@@ -1386,7 +1389,7 @@ gate_rows_uaccess_munmap_under_a_copy_canary() {
 # syscall-tests uaccess_race.rs). uaccess-race-canary: a user-leaf shootdown
 # returns without waiting for the access sections, as before the module.
 host_job host_canary_row "uaccess: munmap under a copy canary" syscall-tests uaccess-race-canary \
-    copy_to_user_keeps_its_frame_until_the_copy_ends
+    a_write_keeps_its_frame
 # The user walk refuses a user device window (syscall-tests uaccess_mmio.rs).
 # uaccess-mmio-canary: the walk checks the leaf's USER and R/W bits only.
 host_job host_canary_row "uaccess: device window buffer canary" syscall-tests uaccess-mmio-canary \
@@ -1697,6 +1700,11 @@ host_job host_canary_row "swap: any row answers a handle canary" syscall-tests s
 host_job host_canary_row "swap: minted handle lendable canary" syscall-tests swap-grant-lendable-canary grant_cannot_be_lent
 host_job mutant_row "caps: spare extension bit minted canary" ext-spare-bit-minted
 host_job mutant_row "launch grant: full table unsaid canary" launch-table-full-unsaid
+host_job mutant_row "launch grant: held row freed canary" launch-held-row-freed
+host_job mutant_row "launch grant: row never given back canary" launch-row-kept
+host_job mutant_row "launch grant: number of two packages canary" launch-number-reused
+host_job mutant_row "launch grant: row freed while minting canary" launch-minting-ignored
+host_job mutant_row "launch grant: row freed under a late grant canary" launch-late-grant-ignored
 host_job mutant_row "expired record: derive keeps the user word canary" late-derive-user-word
 host_job mutant_row "records: fallback written by number canary" fallback-written-by-number
 host_job mutant_row "mmio: write window with a read right canary" mmio-map-any-access

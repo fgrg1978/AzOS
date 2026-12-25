@@ -425,7 +425,7 @@ fn send_flags(
         super::filter::Verdict::Reject => return -1,
     }
 
-    // An address this host owns is delivered locally, not the rest of `127.0.0.0/8`.
+    // An address of this node is delivered locally.
     // With several interfaces, a datagram to another interface's address is delivered as arriving there.
     if let Some((lo_mac, lo_ip)) = loopback_endpoint(our_mac, our_ip, dst_ip) {
         // A TCP ACK over loopback is sent from inside the delivery of the segment it answers: `loopback_deliver` holds it.
@@ -736,7 +736,13 @@ pub(crate) fn hidden(node_only: bool, remote: bool) -> bool {
     node_only && remote && !cfg!(feature = "loopback-bind-open-canary")
 }
 
+/// Our address of a packet to `dst`: `dst` itself when it is loopback, so the reply comes back from the address that was dialled, else `primary`.
+pub(crate) fn our_end(dst: &[u8; 4], primary: [u8; 4]) -> [u8; 4] {
+    if is_loopback(dst) { *dst } else { primary }
+}
+
 pub(crate) fn loopback_endpoint(our_mac: &[u8; 6], our_ip: &[u8; 4], dst: &[u8; 4]) -> Option<([u8; 6], [u8; 4])> {
+    if is_loopback(dst) && !cfg!(feature = "loopback-net-canary") { return Some((*our_mac, *dst)); }
     iface_owning(dst).and_then(iface_get).map(|i| (i.mac, i.ip))
         .or_else(|| (dst == our_ip && *dst != [0; 4]).then_some((*our_mac, *our_ip)))
 }
@@ -1172,9 +1178,13 @@ pub(crate) fn note_martian_drop() {
 
 static FOREIGN_L2_DROPS: AtomicU32 = AtomicU32::new(0);
 
-/// Packets for another host that arrived in a frame not unicast to our MAC and were not routed. Monotonic, never reset.
+/// Packets for another host that arrived in a frame not unicast to our MAC and were not routed, and frames kept from the holder of a NIC queue. Monotonic, never reset.
 pub fn foreign_l2_drops() -> u32 {
     FOREIGN_L2_DROPS.load(Ordering::Relaxed)
+}
+
+pub(crate) fn note_foreign_l2_drop() {
+    FOREIGN_L2_DROPS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Only a frame unicast to our MAC is a routing request. A broadcast, multicast or flooded foreign frame is dropped and counted.

@@ -47,6 +47,7 @@ pub mod swap_extents;
 pub mod swap_hold;
 pub mod pager;
 pub mod aspace;
+pub mod va_reuse;
 pub mod memobj;
 pub mod contain;
 /// Keeps a frame a kernel copy is using from being freed under it.

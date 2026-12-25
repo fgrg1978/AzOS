@@ -73,7 +73,7 @@ fn contained_and_back(r: u32, space: SpaceRef) -> Result<(), &'static str> {
     if !fault_in(space)? {
         return Err("the mapping did not write before containment");
     }
-    if !azos_mm::uaccess::copy_out(pt, VA, &STORED, 1) {
+    if azos_mm::uaccess::copy_out(pt, VA, &[STORED]).is_err() {
         return Err("the store through the mapping failed");
     }
 

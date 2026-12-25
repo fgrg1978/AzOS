@@ -6,6 +6,7 @@ use azos_abi::error::Status;
 pub use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::syscall_nr::SYS_IPC_CALL;
 pub use azos_rt_core::{invoke, syscall6, trap};
+pub use azos_rt_core::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 
 /// A call's answer: its count, or the status it was refused with. A word that names no status is `Io`.
 pub fn answer(r: isize) -> Result<usize, Status> {

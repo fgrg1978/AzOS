@@ -360,6 +360,17 @@ fn timebase_program_masks_before_it_reads_the_hart() {
     in_order(&body(&s, "pub fn tick_restart("), &["disable_all()", "tick_stopped()", "programmed()", "program(", "restore("]);
 }
 
+/// Both ways the timer interrupt re-arms write the comparator whatever the record says.
+///
+/// Mutant `isr-arm-trusts-record`.
+#[test]
+fn timer_interrupt_always_arms() {
+    let s = read("crates/core/time/src/lib.rs");
+    for f in ["pub fn program_at(", "pub fn set_next_tick_smart("] {
+        assert_eq!(body(&s, f).matches(", true);").count(), 2, "{f}");
+    }
+}
+
 #[test]
 fn classes_current_masks_across_the_hart_and_its_slot() {
     let s = read("crates/core/sched/src/classes.rs");
@@ -463,4 +474,14 @@ fn the_x86_shootdown_flushes_and_reads_its_cpu_in_one_window() {
         &body(&read("arch/x86_64/src/ext/hv/mod.rs"), "fn stage2_flush("),
         &["disable_all()", "vcpu::flush(vmid, crate::cpu::percpu_id()", "restore("],
     );
+}
+
+/// `Cpu::halt` is called with interrupts on (`secondary_tlb_online`, the per-CPU area and the overflow stack at boot): a tick would
+/// run the scheduler on a hart that was stopped.
+/// **Mutation.** Wait without the mask on one ISA: red.
+#[test]
+fn halt_masks_before_it_waits() {
+    in_order(&body(&read("arch/riscv/src/api_impl.rs"), "fn halt(&self)"), &["disable_all()", "write_sie(0)", "loop", "wfi()"]);
+    in_order(&body(&read("arch/aarch64/src/api_impl.rs"), "fn halt(&self)"), &["disable_all()", "disarm()", "loop", "wfi()"]);
+    in_order(&body(&read("arch/x86_64/src/cpu/mod.rs"), "pub fn halt_forever("), &["loop", "cli()", "hlt()"]);
 }

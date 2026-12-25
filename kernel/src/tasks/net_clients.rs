@@ -22,7 +22,7 @@ static KICK: AtomicBool = AtomicBool::new(false);
 /// A NIC came for the primary interface: ask for a lease on it now. From the task that serves the NIC, with the machine running.
 #[cfg(feature = "usb-net")]
 pub(crate) fn lease_for_new_nic() {
-    if !leases() {
+    if !leases() || canary!("dhcp-replug-unasked") {
         return;
     }
     azos_net::dhcp::ask();

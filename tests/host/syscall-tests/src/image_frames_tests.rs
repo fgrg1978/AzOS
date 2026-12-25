@@ -290,6 +290,29 @@ fn kept_image_names_its_window() {
     azos_mm::vmm::destroy_user_pagetable(pt);
 }
 
+/// **The loader stores nothing in a sealed page, whatever address it computed.** A relocation needs a page the program can write;
+/// the bytes of a segment also go into its text, never into a frame programs share.
+///
+/// Mutants `loader-store-unasked`, `segment-fill-shared`.
+#[cfg(feature = "sealed")]
+#[test]
+fn sealed_page_refuses_the_loader() {
+    use azos_mm::uaccess::{copy_to_unpublished, fill_segment};
+    let _g = start();
+    let (pt, f) = loaded();
+    let run = azos_mm::sealed::seal(&[2; PAGE_SIZE], false).expect("sealed");
+    azos_mm::sealed::map(run, pt, END_VA).expect("mapped");
+    let word = [0x5a; 8];
+    assert!(copy_to_unpublished(pt, DATA_VA, &word).is_some() && bytes(f[3])[..8] == word);
+    for va in [CODE_VA, RODATA_VA, END_VA, END_VA - 4] {
+        assert!(copy_to_unpublished(pt, va, &word).is_none(), "{va:#x}");
+    }
+    assert!(fill_segment(pt, CODE_VA + 8, &word).is_some() && bytes(f[0])[8..16] == word);
+    assert!(fill_segment(pt, END_VA, &word).is_none() && fill_segment(pt, END_VA - 4, &word).is_none());
+    assert_eq!(bytes(run.pa), [2; PAGE_SIZE]);
+    azos_mm::vmm::destroy_user_pagetable(pt);
+}
+
 /// **The frames of a dropped image are nobody's to watch.** Their next holder writes them freely.
 ///
 /// Mutant `kept-image-still-watched`.

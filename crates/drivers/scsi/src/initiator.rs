@@ -257,11 +257,12 @@ pub fn parse_luns(data: &[u8], out: &mut [u8]) -> usize {
 }
 
 /// Parse sense data, fixed format (response code 0x70 or 0x71) or descriptor format (0x72 or 0x73).
-/// `None` for anything else, or when the data is too short to hold the key, ASC and ASCQ.
+/// `None` for anything else, or when the data is too short to hold the key. Codes the device did not send are 0: no additional sense information.
 pub fn parse_sense(data: &[u8]) -> Option<Sense> {
+    let at = |i: usize| data.get(i).copied().unwrap_or(0);
     match *data.first()? & 0x7F {
-        0x70 | 0x71 if data.len() >= 14 => Some(Sense { key: data[2] & 0x0F, asc: data[12], ascq: data[13] }),
-        0x72 | 0x73 if data.len() >= 4 => Some(Sense { key: data[1] & 0x0F, asc: data[2], ascq: data[3] }),
+        0x70 | 0x71 if data.len() >= 3 => Some(Sense { key: data[2] & 0x0F, asc: at(12), ascq: at(13) }),
+        0x72 | 0x73 if data.len() >= 2 => Some(Sense { key: data[1] & 0x0F, asc: at(2), ascq: at(3) }),
         _ => None,
     }
 }
@@ -303,6 +304,10 @@ impl Sense {
     /// NOT READY 3Ah: a slot without a card.
     pub const fn is_no_medium(&self) -> bool {
         self.key == 0x02 && self.asc == 0x3A
+    }
+    /// UNIT ATTENTION or NOT READY with no additional sense code: the cause may be a medium change, and the device did not say.
+    pub const fn is_unnamed_change(&self) -> bool {
+        (self.is_unit_attention() || self.is_not_ready()) && self.asc == 0
     }
     /// ILLEGAL REQUEST / INVALID COMMAND OPERATION CODE. The device does not implement the command.
     pub const fn is_invalid_opcode(&self) -> bool {

@@ -7,7 +7,6 @@
 //! A server that declares no failure contract restarts its dependents ([`Strategy::RestForOne`]). `escalate` is not restarted here.
 
 use azos_idl::OnFailure;
-use azos_personality::driver_env::{self, FOREIGN_DRIVER_ENVS};
 
 /// Components at once (Kconfig `COMPMGR_MAX_COMPONENTS`, at most 256: `order` holds `u8` indexes).
 pub const MAX_COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
@@ -15,10 +14,6 @@ pub const MAX_COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
 pub const NAME_MAX: usize = azos_limits::TOPOLOGY_NAME_MAX;
 /// Longest image directory kept (`/pkg/APPS` is 9).
 pub const DIR_MAX: usize = 16;
-/// Most modules a driver server is handed. 0 when this build serves no foreign driver environment.
-pub const MODULES_MAX: usize = driver_env::modules_per_server(FOREIGN_DRIVER_ENVS);
-/// Most bytes of arguments a row may carry: such a server's module list, space separated.
-pub const ARGS_MAX: usize = driver_env::module_list_bytes(FOREIGN_DRIVER_ENVS);
 /// Largest `burst` an [`Intensity`] may name.
 pub const BURST_MAX: usize = 16;
 
@@ -35,7 +30,6 @@ pub fn sleep_deadline(now: u64, wake_at: Option<u64>, unwatched: bool) -> u64 {
 }
 
 const _: () = assert!(MAX_COMPONENTS <= 256);
-const _: () = assert!(NAME_MAX + 1 + ARGS_MAX + 1 <= azos_limits::SPAWN_ARGS_MAX, "the longest module list does not fit a spawn");
 
 /// 64-bit words of a [`Set`].
 pub const WORDS: usize = MAX_COMPONENTS.div_ceil(64);
@@ -200,14 +194,10 @@ pub trait Host {
     /// Start `image` from `dir` (empty: `/fat`) with `SYS_SPAWN_EX`. Its TID,
     /// or a negative errno. The row of the image grants everything the child
     /// holds, so the manager passes no handle.
-    ///
-    /// `args` are the arguments the row carries, space separated, after the
-    /// image's own name (empty: none). For a Linux driver server, they are
-    /// the modules the kernel decided it loads.
-    fn spawn(&mut self, dir: &[u8], image: &[u8], args: &[u8]) -> Result<u32, i32>;
+    fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32>;
     /// As [`Host::spawn`], from the file `path` the row declared (`image = "/path"`).
     /// A host that cannot start from a declared path refuses.
-    fn spawn_path(&mut self, _path: &[u8], _image: &[u8], _args: &[u8]) -> Result<u32, i32> {
+    fn spawn_path(&mut self, _path: &[u8], _image: &[u8]) -> Result<u32, i32> {
         Err(-22)
     }
     /// Ask the task `tid` to stop (`SYS_STOP`, forced).
@@ -230,8 +220,6 @@ struct Comp {
     dir_len: u8,
     path: [u8; PATH_MAX],
     path_len: u8,
-    args: [u8; ARGS_MAX],
-    args_len: u16,
     restart: Restart,
     /// A lazy row: dormant until woken, dormant again after a clean end.
     lazy: bool,
@@ -265,8 +253,6 @@ impl Comp {
             dir_len: 0,
             path: [0; PATH_MAX],
             path_len: 0,
-            args: [0; ARGS_MAX],
-            args_len: 0,
             restart: Restart::OnFailure,
             lazy: false,
             strategy: Strategy::OneForOne,
@@ -318,8 +304,6 @@ pub struct Row<'a> {
     pub dir: &'a [u8],
     /// The row's declared image file (`image = "/path"`); empty: `dir` and `image`.
     pub path: &'a [u8],
-    /// The arguments to start it with, space separated (`modules` of the view).
-    pub args: &'a [u8],
     /// The row is lazy (`lazy` of the view): started by [`Tree::wake`], not at load.
     pub lazy: bool,
     /// `install = deferred`: when the kernel cannot start it, it waits for its image.
@@ -352,8 +336,7 @@ fn valid(r: &Row<'_>) -> Option<Restart> {
     let dir_ok = r.dir.len() <= DIR_MAX && (r.dir.is_empty() || r.dir[0] == b'/');
     let file = if r.dir.is_empty() { FAT_DIR.len() } else { r.dir.len() } + 1 + r.image.len() + 1;
     let located = dir_ok && if r.path.is_empty() { file <= RULE_PATH_MAX } else { declared_path_ok(r.path) };
-    let fits = r.image.len() <= NAME_MAX && (0..=ARGS_MAX).contains(&r.args.len());
-    (!r.image.is_empty() && located && fits).then_some(restart)
+    (!r.image.is_empty() && located && r.image.len() <= NAME_MAX).then_some(restart)
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -439,8 +422,6 @@ impl Tree {
             c.dir_len = r.dir.len() as u8;
             c.path[..r.path.len()].copy_from_slice(r.path);
             c.path_len = r.path.len() as u8;
-            c.args[..r.args.len()].copy_from_slice(r.args);
-            c.args_len = r.args.len() as u16;
             c.restart = restart;
             c.lazy = r.lazy;
             if r.lazy && !cfg!(feature = "compmgr-lazy-eager-canary") {
@@ -613,18 +594,14 @@ impl Tree {
         }
     }
 
-    // The canary feature is the host suite's (`tests/host/compmgr-tests`); no crate
-    // that ships declares it.
     fn launch(&mut self, i: usize, host: &mut impl Host) {
-        let (name, dir, path, args) = (self.comps[i].name, self.comps[i].dir, self.comps[i].path, self.comps[i].args);
+        let (name, dir, path) = (self.comps[i].name, self.comps[i].dir, self.comps[i].path);
         let name = &name[..self.comps[i].name_len as usize];
-        // Gate canary: the arguments of the row are not passed.
-        let args = if cfg!(feature = "compmgr-args-canary") { &[][..] } else { &args[..self.comps[i].args_len as usize] };
         let path = &path[..self.comps[i].path_len as usize];
         let started = if path.is_empty() {
-            host.spawn(&dir[..self.comps[i].dir_len as usize], name, args)
+            host.spawn(&dir[..self.comps[i].dir_len as usize], name)
         } else {
-            host.spawn_path(path, name, args)
+            host.spawn_path(path, name)
         };
         match started {
             Ok(tid) => {

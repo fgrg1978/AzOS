@@ -197,7 +197,7 @@ pub(super) mod ns16550a {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::rx_ring_push(c);
+            super::RX.push(c);
         }
         any
     }
@@ -342,7 +342,7 @@ pub(super) mod pl011 {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::rx_ring_push(c);
+            super::RX.push(c);
         }
         write_reg(REG_ICR, INT_RX | INT_RT);
         any
@@ -461,7 +461,7 @@ pub(super) mod bcm2835_aux {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::rx_ring_push(c);
+            super::RX.push(c);
         }
         any
     }
@@ -718,7 +718,7 @@ pub(super) mod com16550_pio {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::rx_ring_push(c);
+            super::RX.push(c);
         }
         any
     }

@@ -19,18 +19,19 @@
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
 //! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
 //! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`, `irqs.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
-//! | `linux-row-native-only` | a row of a non-native class (a personality process, a foreign driver server) that acts as an agent |
+//! | `linux-row-native-only` | a row of a non-native class (a personality process) that acts as an agent |
 //! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
 //! | `input-regions-designated-rows` | a grant on the input regions (`MemObj input.events`, `input.focus`) by any row but the one designated for it: the terminal server for the console's ring, the input server for the focus page, where the drivers write the stream the server trusts as theirs |
 //! | `install-target-installer-only` | a grant on `block.install_target` by any row but the installer's (`INSTALL.ELF`): its holder may have the kernel ask the person for a whole disk |
 //! | `agent-row-needs-egress-limit` | a row that acts as an agent whose class has no `[envelope.NAME]` row of kind `egress` below `full`: with none, the effect gate lets the agent's first packet out |
-//! | `required-row-system` | a `required = true` row that is not platform code the component manager starts at boot: lazy or not started, kernel-hosted, of a foreign class, or acting as a service, a user or an agent, or `install = "deferred"` |
+//! | `required-row-system` | a `required = true` row that is not platform code the component manager starts at boot: lazy or not started, kernel-hosted, of a foreign personality, or acting as a service, a user or an agent, or `install = "deferred"` |
 //! | `safe-row-minimal-authority` | a `safe = true` row that is not `NAMESD.ELF` or `LOGD.ELF`, or that holds a grant beyond the ones its own row needs |
 //! | `pressure-service-holds-only-its-list` | a grant of a row's Domain (`kind = "domain"`, `victim.<ROW>`) held by any row but the `[pressure_service]` task, or by it for a row it does not end, or with rights other than `READ` and `WRITE`; and any other Domain grant of that task |
 //! | `pressure-service-needs-reserve` | the row of the `[pressure_service]` task without its own reserve: frames declared `mem = "locked"` and a declared CPU profile, so the policy that frees memory is not stalled by the pressure it resolves |
 //! | `bus-actuator-outside-actuation-row` | a ring-3 row that is not an actuation row holding `WRITE` on an I2C or SPI device (`i2c.<bus>.<address>`, `spi.<bus>.<chip select>`) the topology marks `class = "actuator"` on any grant: the mark belongs to the device, so a row that lists it without the mark is refused too |
 //! | `device-allow-not-on-certifiable` | a `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (certifiable, separation static, confidential): no function there may master the bus unconfined |
 //! | `net-grant-stays` | a network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`: the authority stays in the row it was given to |
+//! | `trace-readers` | a trace grant (`kind = "log"`) that reads past the holder's own Domain, the whole machine's (`trace`) or another row's (`trace.<ROW>`), by any row but the tracing tool: a reader of a trace sees each task's syscalls with their arguments |
 //!
 //! An exception lives in this table, in the kernel image. A topology file cannot add one. It excuses those grants of that holder from that rule only.
 //! A role (`auditor = true`) is the topology's word. A package row takes it only under a signer the owner certified, before this table. A row cannot vouch for itself.
@@ -244,10 +245,10 @@ fn bus_actuator_outside_actuation_row(_: &Env, t: &Topology<'_>, row: &TaskSpec<
 
 /// `login_report` and `login_grant` (ops 12 and 13 of `keys`, bit n = op n:
 /// `azos_devif::keys::op`, held to these by `tests/host/topology-tests`), and
-/// `login_drop` (op 14). `first_user` (op 18) is the login service's alone.
+/// `login_drop` (op 14). `first_user`, `ssh_key` and `device_answer` (ops 18 to 20) are the login service's alone.
 const KEYS_SESSION_OPS: u64 = 1 << 12 | 1 << 13;
 const KEYS_DROP_OP: u64 = 1 << 14;
-const KEYS_FIRST_USER_OP: u64 = 1 << 18;
+const KEYS_CONSOLE_OPS: u64 = 1 << 18 | 1 << 19 | 1 << 20;
 
 /// A `keys` grant with no op mask is every op, the ones that start a session as
 /// a user among them; the session ops are held by the images that run one.
@@ -259,17 +260,13 @@ fn keys_grant_masked(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec
     let sshd = name == crate::builder::TASK_SSHD_IMAGE;
     let logind = name == crate::builder::TASK_LOGIND_IMAGE;
     c.ops == 0 || (c.ops & KEYS_SESSION_OPS != 0 && !sshd) || (c.ops & KEYS_DROP_OP != 0 && !sshd && !logind)
-        || (c.ops & KEYS_FIRST_USER_OP != 0 && !logind)
+        || (c.ops & KEYS_CONSOLE_OPS != 0 && !logind)
 }
 
 /// A row of a non-native class: a personality process (`abi` other than
-/// native), a foreign driver server (`lx_class`). A guest has no grants and no
+/// native). A guest has no grants and no
 /// row keys of these kinds, so it is covered by the parser's reserved keys.
 fn non_native_row(row: &TaskSpec<'_>) -> bool {
-    #[cfg(feature = "foreign-drivers-lx")]
-    if !row.lx_class.is_empty() {
-        return true;
-    }
     !row.abi.is_native()
 }
 
@@ -406,6 +403,14 @@ fn net_grant_leaves(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec
     c.kind == CapKind::Net && hands_on(c)
 }
 
+/// The one trace a row may hold with no exception: that of its own Domain. A row's own name is not it, since another user may
+/// run the same row.
+const OWN_TRACE: &str = "trace.self";
+
+fn trace_past_own_domain(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::Log && c.target.as_str() != OWN_TRACE
+}
+
 /// A slot's vector is kept for the slot when its holder gives it back
 /// (`irq_bind`), so every row holding `msi.<k>` must drive the same devices.
 fn msi_slot_one_device(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
@@ -492,14 +497,16 @@ fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, 
 }
 
 /// The SSH server listens only where a login can be authenticated: a signed
-/// topology starts its row only when it enrols a user (`[login.NAME]`). The
-/// built-in topology enrols nobody and is not refused; the server itself
-/// leaves its port closed when it finds no login.
+/// topology starts its row only when it enrols a user (`[login.NAME]`), or in a
+/// build whose own first user sets a key at the console (`CONSOLE_FIRST_USER`).
+/// The built-in topology enrols nobody and is not refused; the server itself
+/// leaves its port closed while nobody has a key.
 fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
     row.name.as_bytes() == crate::builder::TASK_SSHD_IMAGE
         && t.parsed()
         && row.start
         && t.logins().is_empty()
+        && !azos_limits::CONSOLE_FIRST_USER
         && !cfg!(feature = "sshd-open-canary")
 }
 
@@ -543,7 +550,7 @@ const ACTUATION_ROWS: &[Exception] = &[
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 26] = [
+pub const RULES: [Rule; 27] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -663,7 +670,7 @@ pub const RULES: [Rule; 26] = [
     },
     Rule {
         id: "keys-grant-masked",
-        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, login_drop the SSH server's and the login service's, and first_user the login service's alone",
+        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, login_drop the SSH server's and the login service's, and first_user, ssh_key and device_answer the login service's alone",
         always: false,
         exceptions: &[],
         breaks: keys_grant_masked,
@@ -772,7 +779,7 @@ pub const RULES: [Rule; 26] = [
     },
     Rule {
         id: "ssh-row-needs-login",
-        text: "a signed topology starts the row of SSHD.ELF only with at least one [login.NAME] row: an open port with nobody to authenticate is not a door",
+        text: "a signed topology starts the row of SSHD.ELF only with at least one [login.NAME] row, unless the device's own first user can set a key (CONSOLE_FIRST_USER): an open port with nobody to authenticate is not a door",
         always: true,
         exceptions: &[],
         breaks: ssh_row_starts_without_login,
@@ -781,7 +788,7 @@ pub const RULES: [Rule; 26] = [
     },
     Rule {
         id: "linux-row-native-only",
-        text: "a row of a non-native class (a personality process, a foreign driver server) acts as no agent and holds no mobility, replay or label attribute (the parser reserves their keys)",
+        text: "a row of a non-native class (a personality process) acts as no agent and holds no mobility, replay or label attribute (the parser reserves their keys)",
         always: true,
         exceptions: &[],
         breaks: no_grant_breaks,
@@ -927,6 +934,19 @@ pub const RULES: [Rule; 26] = [
         always: true,
         exceptions: &[],
         breaks: net_grant_leaves,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "trace-readers",
+        text: "no row but the tracing tool holds a trace grant (kind log) past its own Domain's (trace.self)",
+        always: true,
+        exceptions: &[Exception {
+            holder: Holder::Row("TRACECTL.ELF"),
+            permits: &[Permit { kind: CapKind::Log, target: "trace" }],
+            reason: "the tracing tool is the one reader of the machine's rings and sets what they record",
+        }],
+        breaks: trace_past_own_domain,
         table_breaks: None,
         row_breaks: None,
     },

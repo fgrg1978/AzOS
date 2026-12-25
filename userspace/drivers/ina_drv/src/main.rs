@@ -401,9 +401,9 @@ fn served_stats(st: &State) -> Out<PowerStats> {
 /// A static the program's own threads take turns on, by its own rule.
 #[cfg(feature = "az")]
 struct Static<T>(core::cell::UnsafeCell<T>);
-// SAFETY: every user says which thread touches it.
+// SAFETY: every user says which one thread touches it.
 #[cfg(feature = "az")]
-unsafe impl<T> Sync for Static<T> {}
+unsafe impl<T: Send> Sync for Static<T> {}
 #[cfg(feature = "az")]
 impl<T> Static<T> {
     const fn new(v: T) -> Self {

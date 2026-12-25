@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // A device window passed as a buffer must not be copied through the RAM map.
-// Canary `uaccess-mmio-canary`: `vmm::kernel_reaches` answers `true` and both tests fail.
+// Canary `uaccess-mmio-canary`: `vmm::kernel_reaches` answers `true` and both device window tests fail.
 
 use super::harness::serial;
+use azos_mm::uaccess::UserError;
 use azos_arch::mmu::PAGE_SIZE;
 use azos_arch_api::PagePerms;
 
@@ -42,15 +43,19 @@ impl Drop for Pbmt {
 /// as `fill` (nothing read through, nothing written).
 fn refused_everywhere(pt: usize, frame: *mut u8, fill: u8) {
     let src = [0x5Au8; 64];
-    assert!(!azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), 8), "small copy out");
-    assert!(!azos_mm::uaccess::copy_out(pt, VA, src.as_ptr(), 64), "run copy out");
+    assert_eq!(azos_mm::uaccess::copy_out(pt, VA, &src[..8]), Err(UserError::Fault), "small copy out");
+    assert_eq!(azos_mm::uaccess::copy_out(pt, VA, &src), Err(UserError::Fault), "run copy out");
     let mut dst = [0u8; 64];
-    assert!(!azos_mm::uaccess::copy_in(pt, dst.as_mut_ptr(), VA, 8), "small copy in");
-    assert!(!azos_mm::uaccess::copy_in(pt, dst.as_mut_ptr(), VA, 64), "run copy in");
-    assert_eq!(azos_mm::uaccess::copy_in_resident(pt, dst.as_mut_ptr(), VA, 64), 0, "resident read");
-    assert_eq!(azos_mm::uaccess::cstr_in(pt, &mut dst, VA), None, "string");
-    assert_eq!(azos_mm::uaccess::cas_u32(pt, VA, 0, 1, true), Err(None), "cas");
-    assert_eq!(azos_mm::uaccess::cas_u32(pt, VA, 0, 1, false), Err(None), "cas, no fault-in");
+    assert_eq!(azos_mm::uaccess::copy_in(pt, &mut dst[..8], VA), Err(UserError::Fault), "small copy in");
+    assert_eq!(azos_mm::uaccess::copy_in(pt, &mut dst, VA), Err(UserError::Fault), "run copy in");
+    assert_eq!(azos_mm::uaccess::copy_in_resident(pt, &mut dst, VA), 0, "resident read");
+    assert_eq!(azos_mm::uaccess::cstr_in(pt, &mut dst, VA), Err(UserError::Fault), "string");
+    // The page walk refuses the loader's three, as it does the copies above; the frame check behind it is `loader_refuses_freed_frame`'s.
+    assert_eq!(azos_mm::uaccess::copy_to_unpublished(pt, VA, &src), None, "loader store");
+    assert_eq!(azos_mm::uaccess::fill_segment(pt, VA, &src), None, "segment fill");
+    assert_eq!(azos_mm::uaccess::image_read(pt, VA, &mut dst), Err(UserError::Fault), "image read");
+    assert_eq!(azos_mm::uaccess::cas_u32(pt, VA, 0, 1), Err(UserError::Fault), "cas");
+    assert_eq!(azos_mm::uaccess::cas_u32_resident(pt, VA, 0, 1), None, "cas, no fault-in");
     assert!(azos_mm::vmm::translate_user(pt, VA, true).is_none(), "translate for a write");
     assert!(!azos_mm::vmm::user_write_would_be_permitted(pt, VA), "write query");
     for k in 0..64 {
@@ -73,8 +78,23 @@ fn a_device_window_outside_ram_is_refused() {
     let pt2 = fresh_root();
     let ram = azos_mm::pmm::alloc_page().expect("arena").as_usize();
     azos_mm::vmm::map(pt2, VA, ram, PagePerms::USER_RW).expect("map");
-    let v = 7u64;
-    assert!(azos_mm::uaccess::copy_out(pt2, VA, &v as *const u64 as *const u8, 8));
+    assert!(azos_mm::uaccess::copy_out(pt2, VA, &[7; 8]).is_ok());
+}
+
+/// The page walk lets a RAM frame through whatever its state; the loader's copies refuse one that was freed under its leaf.
+///
+/// Mutants: `loader-fills-raw`, `loader-reads-raw`.
+#[test]
+fn loader_refuses_freed_frame() {
+    use azos_mm::uaccess::{copy_to_unpublished, fill_segment, image_read};
+    let _g = serial();
+    let (pt, page) = (fresh_root(), azos_mm::pmm::alloc_page().expect("arena"));
+    azos_mm::vmm::map(pt, VA, page.as_usize(), PagePerms::USER_RW).expect("map");
+    let loader = || (copy_to_unpublished(pt, VA, &[7; 8]), fill_segment(pt, VA, &[7; 8]), image_read(pt, VA, &mut [0; 8]));
+    assert_eq!(loader(), (Some(()), Some(()), Ok(())));
+    azos_mm::pmm::free_page(page);
+    assert_eq!(azos_mm::vmm::translate_user(pt, VA, true), Some(page.as_usize()), "the walk still answers");
+    assert_eq!(loader(), (None, None, Err(UserError::Fault)));
 }
 
 /// A device-typed leaf over a frame inside the PMM's span (x86_64: a device

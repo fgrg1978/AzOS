@@ -4,7 +4,8 @@
 
 use super::*;
 use azos_tpm::root::Binding;
-use azos_tpm::tpm::{Bound, CHAIN_BYTES, CHAIN_INDEX, COUNTER_BYTES, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, FLOOR_ATTRS, FLOOR_BANKS, FLOOR_MAX, KEY_FLOOR_INDEX, floor_bank, floor_spare};
+use azos_tpm::salted::CarriedChain;
+use azos_tpm::tpm::{Bound, CHAIN_BYTES, CHAIN_INDEX, COUNTER_BYTES, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, FLOOR_ATTRS, FLOOR_BANKS, FLOOR_MAX, KEY_FLOOR_INDEX, SSH_KEY_COUNTER_INDEX, STOP_ANCHOR_INDEX, floor_bank, floor_spare};
 
 const LOADER_PCR: u8 = 4;
 const MASK: u32 = 1 << LOADER_PCR | 1 << FIRMWARE_PCR;
@@ -392,12 +393,178 @@ fn opened_bank_alone_is_whole() {
 fn floor_banks_are_all_different() {
     let floors = [&[FLOOR_INDEX][..], &KEY_FLOOR_INDEX].concat();
     let mut all: Vec<u32> = floors.iter().flat_map(|&i| (0..FLOOR_BANKS).map(move |n| floor_bank(i, n))).collect();
-    all.extend([SECRET_INDEX, CHAIN_INDEX, COUNTER_INDEX, FLOOR_ANCHOR_INDEX]);
+    all.extend([SECRET_INDEX, CHAIN_INDEX, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, SSH_KEY_COUNTER_INDEX, STOP_ANCHOR_INDEX]);
     let count = all.len();
     all.sort_unstable();
     all.dedup();
     assert_eq!(all.len(), count);
     assert!(all.iter().all(|i| (0x0100_0000..0x01c0_0000).contains(i)), "the owner range");
+}
+
+/// The count of the SSH key's changes is no board's and no build's: other PCR values raise it, and one that somebody
+/// undefined comes back above every number it gave.
+///
+/// Mutant `tpm-open-counter-any-value`.
+#[test]
+fn open_counter_never_goes_back() {
+    let Some(mut sw) = Swtpm::start("nv-open-counter") else { return };
+    let t = &mut sw.tpm;
+    let next = |t: &mut Tpm<Socket>| t.with_nv(&mut seeded(), |s| s.open_counter_increment(SSH_KEY_COUNTER_INDEX));
+    assert_eq!(t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[]), Ok(Adopted::Owner));
+    assert_eq!(t.with_nv(&mut seeded(), |s| s.counter_read(SSH_KEY_COUNTER_INDEX)), Ok((0, true)));
+    let (first, sealed) = next(t).unwrap();
+    assert!(first > 0 && sealed);
+    assert_eq!(next(t), Ok((first + 1, true)));
+    assert_eq!(t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[]), Ok(Adopted::Owner), "adopted at the next boot");
+    assert_eq!(t.with_nv(&mut seeded(), |s| s.counter_read(SSH_KEY_COUNTER_INDEX)), Ok((first + 1, true)));
+    owner_undefines(t, SSH_KEY_COUNTER_INDEX);
+    t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[]).unwrap();
+    assert!(next(t).unwrap().0 > first + 1);
+}
+
+/// An index that vouches for something is defined again empty: what it held under the other PCR values says nothing now.
+/// **Mutant** `tpm-renew-keeps`: the old index is not deleted, red.
+#[test]
+fn renewed_chain_starts_empty() {
+    let Some(mut sw) = Swtpm::start("nv-renew") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    provision(t, &b);
+    operate(t, &b).unwrap();
+    assert_eq!(b.renew(t, CHAIN_INDEX, Bound::Chain), Ok(Adopted::Owner));
+    let read = |t: &mut Tpm<Socket>, b: &Binding| t.with_nv(&mut seeded(), |s| s.chain_read_adopted(CHAIN_INDEX, b)).unwrap().0.0;
+    assert_ne!(read(t, &b), [0; 32], "still ours: kept");
+    let moved = updated(t);
+    assert_eq!(moved.renew(t, CHAIN_INDEX, Bound::Chain), Ok(Adopted::Owner));
+    assert_eq!(read(t, &moved), [0; 32]);
+    t.with_nv(&mut seeded(), |s| s.chain_extend(CHAIN_INDEX, MASK, BUS_MARKER)).unwrap();
+    assert_ne!(read(t, &moved), [0; 32]);
+}
+
+fn carried(t: &mut Tpm<Socket>, b: &Binding) -> Result<Option<CarriedChain>, Error> {
+    t.with_nv(&mut seeded(), |s| s.chain_carried(FLOOR_ANCHOR_INDEX, b)).map(|(c, _)| c)
+}
+
+fn rebind(t: &mut Tpm<Socket>, b: &Binding, data: &Digest) -> Result<(), Error> {
+    t.with_nv(&mut seeded(), |s| s.chain_rebind(FLOOR_ANCHOR_INDEX, b, data)).map(|(v, _)| v)
+}
+
+/// An index of `b` extended once by `data`, and its value.
+fn anchor(t: &mut Tpm<Socket>, b: &Binding, data: &Digest) -> Digest {
+    assert_eq!(b.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain), Ok(Adopted::Owner));
+    t.with_nv(&mut seeded(), |s| s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, data)).unwrap();
+    sha(&[&[0; 32], data])
+}
+
+/// After an update the index still says what it holds, nothing extends it, and it is bound again to that boot only when asked.
+/// **Mutant** `tpm-chain-unsealed-move`: red.
+#[test]
+fn moved_chain_reads_until_rebound() {
+    let Some(mut sw) = Swtpm::start("nv-chain-move") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    assert_eq!(carried(t, &b), Ok(None));
+    let value = anchor(t, &b, &[0x11; 32]);
+    assert_eq!(carried(t, &b), Ok(Some(CarriedChain { value, moved: false, fixed: false })));
+    let now = updated(t);
+    let before = CarriedChain { value, moved: true, fixed: false };
+    let unseeded = t.with_nv(&mut |_| false, |s| s.chain_carried(FLOOR_ANCHOR_INDEX, &now));
+    assert_eq!(unseeded.map(|(c, _)| c), Err(Error::NoEntropy), "what the bus says without a session is not believed");
+    assert!(t.with_nv(&mut seeded(), |s| s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &[0x22; 32])).is_err());
+    assert_eq!(carried(t, &now), Ok(Some(before)), "asking changes nothing");
+    assert_eq!(rebind(t, &now, &[0x22; 32]), Ok(()));
+    let after = CarriedChain { value: sha(&[&[0; 32], &[0x22; 32]]), moved: false, fixed: false };
+    assert_eq!(carried(t, &now), Ok(Some(after)));
+    assert!(t.nv_read_public(floor_spare(FLOOR_ANCHOR_INDEX)).is_err(), "the spare index is gone");
+}
+
+/// Power lost after each command that changes an index: whatever kernel starts next finds the old value or the new one, never
+/// an index that says it was never extended, and ends the move.
+/// **Mutants** `tpm-chain-spare-skipped`, `tpm-chain-spare-unread`: red.
+#[test]
+fn a_cut_keeps_the_chain() {
+    let (old, new) = ([0x11; 32], [0x22; 32]);
+    let mut cuts = 0;
+    for updates in 0..3 {
+        for cut in 0.. {
+            let Some(mut sw) = Swtpm::start("nv-chain-cut") else { return };
+            let b = binding(&mut sw.tpm);
+            let value = anchor(&mut sw.tpm, &b, &old);
+            let moved = updated(&mut sw.tpm);
+            sw.tpm.transport().fault = Some(Fault::CutAfter(cut));
+            let _ = rebind(&mut sw.tpm, &moved, &new);
+            let whole = sw.tpm.transport().fault.take() != Some(Fault::Cut);
+            sw.reboot();
+            let t = &mut sw.tpm;
+            let mut now = binding(t);
+            for _ in 0..updates {
+                now = updated(t);
+            }
+            let case = format!("{updates} updates later, after {cut} commands");
+            let wanted = sha(&[&[0; 32], &new]);
+            let found = carried(t, &now).unwrap().expect(&case).value;
+            assert!(found == value || found == wanted, "{case}");
+            assert_eq!(rebind(t, &now, &new), Ok(()), "{case}");
+            assert_eq!(carried(t, &now), Ok(Some(CarriedChain { value: wanted, moved: false, fixed: false })), "{case}");
+            assert!(t.nv_read_public(floor_spare(FLOOR_ANCHOR_INDEX)).is_err(), "{case}");
+            if whole {
+                break;
+            }
+            cuts += 1;
+        }
+    }
+    assert_eq!(cuts, 3 * 6, "each command was cut");
+}
+
+/// An index that cannot be deleted, or whose owner has a password, keeps its value, and nothing is lost trying to bind it.
+/// **Mutant** `tpm-chain-fixed-tried`: red.
+#[test]
+fn fixed_chain_keeps_its_value() {
+    for password in [false, true] {
+        let Some(mut sw) = Swtpm::start("nv-chain-fixed") else { return };
+        let t = &mut sw.tpm;
+        let b = binding(t);
+        if !password {
+            let policy = b.nv_policy(Bound::Chain).unwrap();
+            let made = t.nv_create_undeletable(FLOOR_ANCHOR_INDEX, Bound::Chain.attrs(), CHAIN_BYTES, &[], &policy);
+            assert_eq!(made, Ok(Adopted::Undeletable));
+        } else {
+            assert_eq!(b.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain), Ok(Adopted::Owner));
+        }
+        t.with_nv(&mut seeded(), |s| s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &[0x11; 32])).unwrap();
+        if password {
+            t.with_nv(&mut seeded(), |s| s.owner_change_auth(Auth::Password(&[]), &[0x22; 32])).unwrap();
+        }
+        let now = updated(t);
+        for _ in 0..2 {
+            let kept = CarriedChain { value: sha(&[&[0; 32], &[0x11; 32]]), moved: true, fixed: !password };
+            assert_eq!(carried(t, &now), Ok(Some(kept)), "password {password}");
+            assert!(rebind(t, &now, &[0x33; 32]).is_err(), "password {password}");
+            assert!(t.nv_read_public(floor_spare(FLOOR_ANCHOR_INDEX)).is_err(), "password {password}: no spare index is left");
+        }
+    }
+}
+
+#[test]
+fn foreign_chain_is_not_carried() {
+    let Some(mut sw) = Swtpm::start("nv-chain-foreign") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    t.nv_define(&[], FLOOR_ANCHOR_INDEX, FLOOR_ATTRS, FLOOR_BYTES, &[]).unwrap();
+    assert_eq!(carried(t, &b), Err(Error::NvMismatch));
+    assert_eq!(rebind(t, &b, &[0x11; 32]), Err(Error::NvMismatch));
+    assert_eq!(t.nv_read_public(FLOOR_ANCHOR_INDEX).map(|p| p.attrs), Ok(FLOOR_ATTRS), "left as it was");
+}
+
+/// **Mutant** `tpm-carry-any-index`: the shape is not asked, red.
+#[test]
+fn foreign_floor_is_not_carried() {
+    let Some(mut sw) = Swtpm::start("nv-carry-foreign") else { return };
+    let t = &mut sw.tpm;
+    let b = binding(t);
+    t.nv_define(&[], FLOOR_INDEX, FLOOR_ATTRS, FLOOR_BYTES, &[]).unwrap();
+    assert_eq!(carry(t, FLOOR_INDEX, &b), Err(Error::NvMismatch), "a password index is not ours to undefine");
+    assert_eq!(t.nv_read_public(FLOOR_INDEX).map(|p| p.attrs), Ok(FLOOR_ATTRS), "left as it was");
 }
 
 #[test]

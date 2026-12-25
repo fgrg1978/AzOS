@@ -38,6 +38,7 @@ name = "azos_fb"
 version = "0.1.0"
 dependencies = [
  "azos_arch_api",
+ "azos_common",
  "azos_devif",
  "azos_input_wire",
  "azos_limits_drivers",
@@ -49,6 +50,7 @@ version = "0.1.0"
 dependencies = [
  "azos_devif",
  "azos_fb",
+ "azos_input_wire",
  "azos_limits",
 ]
 

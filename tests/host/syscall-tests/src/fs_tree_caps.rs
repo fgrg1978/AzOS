@@ -272,14 +272,14 @@ fn a_name_cannot_climb_above_its_directory() {
 
 /// **A write tree's caveats hold against the op that changes the tree.** The
 /// only write tree on `/tmp` carries an op mask naming `FS_OPEN` alone: a
-/// creating open beneath it is admitted, mkdirat, unlinkat, renameat and
+/// creating open and a mkdirat beneath it are admitted; unlinkat, renameat and
 /// truncateat are refused with the mask's refusal (`CapPerms`) and never
 /// reach the filesystem. An unmasked tree held beside it admits them again: every
 /// covering tree is tried, a masked one does not hide another.
 ///
 /// **Canary.** Resolve the covering tree with the held probe again in
 /// `dir_gate::judge` (`t.dir_rights(handle)` alone, without
-/// `t.get_op`): the masked tree admits the unlink.
+/// `t.get_op`): the masked tree admits the unlink. Mutant `mkdir-in-the-class-of-unlink`.
 #[test]
 fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     use super::harness::{classes, op_masked};
@@ -296,11 +296,11 @@ fn a_write_trees_op_mask_holds_against_the_tree_ops() {
     let (a, b) = paths(page, b"tmp/A", b"tmp/B");
     assert_eq!(super::sys_file_openat_typed(root, a, WRITE | CREATE), FS_ANSWER, "the mask names FS_OPEN");
     let refused = ecapperms();
-    assert_eq!(mkdirat(root, a), refused);
+    assert_eq!(mkdirat(root, a), FS_ANSWER, "a program that makes directories needs no more than the mask");
     assert_eq!(unlinkat(root, a), refused);
     assert_eq!(renameat(root, a, b), refused);
     assert_eq!(truncateat(root, a), refused);
-    assert_eq!(calls(), vec!["open / /tmp/A 0x6"], "a masked tree op reached the filesystem");
+    assert_eq!(calls(), vec!["open / /tmp/A 0x6", "mkdir / /tmp/A"], "a masked tree op reached the filesystem");
 
     dir(tid, "/tmp", DirRights::WORK);
     assert_eq!(unlinkat(root, a), FS_ANSWER, "an unmasked tree beside the masked one");

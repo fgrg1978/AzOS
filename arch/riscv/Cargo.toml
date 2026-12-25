@@ -25,6 +25,9 @@ riscv-fp-clean-canary = []
 # Canary of `src/fp.rs` (the row `rvv: vector state isolated`): neither the switch nor a closed region zeroes the
 # vector registers, so the next task reads what the last one left.
 rvv-scrub-canary = []
+# `ext/hv/enter.rs`: the guest exit leaves the guest's caller-saved registers to the host; ktest
+# `rv_guest_exit_zeroes_regs` must fail.
+rv-guest-exit-canary = []
 # Gate canary for the TLB shootdown (`src/tlb.rs`): skip the remote fence.
 # Never part of a real build; see the `tlb-smoke` rows in tools/gate/ci_check.sh.
 tlb-local-only = []

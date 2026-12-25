@@ -205,9 +205,9 @@ impl Holder {
 
     fn put(&self, cap: azos_abi::cap::HandleWord, bytes: &[u8]) {
         let r = self.region(cap);
-        let ok = memobj_with_span_ref(r, bytes.len(), |base| {
-            // SAFETY: `base` addresses `bytes.len()` bytes of the object, held under the table's lock.
-            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), base as *mut u8, bytes.len()) }
+        let ok = memobj_with_span_ref(r, bytes.len(), |map| {
+            // SAFETY: `map` is `bytes.len()` bytes of the object, held under the table's lock.
+            unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), map.base() as *mut u8, bytes.len()) }
         });
         assert_eq!(ok.unwrap(), Some(()), "the buffer cannot be written from the kernel's side");
     }
@@ -215,9 +215,9 @@ impl Holder {
     fn get(&self, cap: azos_abi::cap::HandleWord, len: usize) -> Vec<u8> {
         let r = self.region(cap);
         let mut out = vec![0u8; len];
-        let ok = memobj_with_span_ref(r, len, |base| {
+        let ok = memobj_with_span_ref(r, len, |map| {
             // SAFETY: as in `put`.
-            unsafe { core::ptr::copy_nonoverlapping(base as *const u8, out.as_mut_ptr(), len) }
+            unsafe { core::ptr::copy_nonoverlapping(map.base() as *const u8, out.as_mut_ptr(), len) }
         });
         assert_eq!(ok.unwrap(), Some(()));
         out
@@ -959,6 +959,10 @@ mod first_user {
     include!("first_user_guards.rs");
 }
 
+mod device_answer {
+    include!("device_answer_guards.rs");
+}
+
 /// What a sound server does for an admitted key login: show the signature, then report.
 fn admit_by_key(rows: &[azos_topology::types::LoginSpec<'_>], tid: u32, who: &[u8], sid: u8) -> Out<()> {
     assert_eq!(login_proof::prove(rows, tid, who, &login_proof::ssh_proof(who, who, sid)), Out::ok(()));
@@ -1327,8 +1331,8 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     // the sealed copy).
     let rows = table();
     let of = |rows: crate::keys::LoginRows<'_>, who: &[u8]| crate::keys::name_account(rows, &name(who)).unwrap().map(|a| (a.at, a.id));
-    assert_eq!(of(Some(&rows), b"bob"), Some((1, 2)), "bob's row and account");
-    assert_eq!(of(Some(&rows), b"alice"), Some((0, 1)), "alice's");
+    assert_eq!(of(Some(&rows), b"bob"), Some((Some(1), 2)), "bob's row and account");
+    assert_eq!(of(Some(&rows), b"alice"), Some((Some(0), 1)), "alice's");
     assert_eq!(of(Some(&rows), b"mallory"), None, "nobody's");
     assert_eq!(of(Some(&rows), b""), None, "no user, no row");
     assert_eq!(of(None, b"bob"), None, "no topology, no row");

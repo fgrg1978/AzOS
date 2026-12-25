@@ -8,7 +8,8 @@ pub const ED25519_SIGNATURE_SIZE: usize = 64;
 /// Largest message [`sig_verify`] accepts, so a small fixed message is not handed an unbounded one. [`sig_verify_message`] has no cap.
 pub const MAX_VERIFY_MESSAGE_SIZE: usize = 4096;
 
-pub(crate) fn usable_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
+/// Whether `key` is a point whose signatures only its secret makes: one of small order is not.
+pub fn usable_key(key: &[u8; ED25519_PUBLIC_KEY_SIZE]) -> bool {
     ed25519_dalek::VerifyingKey::from_bytes(key).is_ok_and(|k| !k.is_weak())
 }
 

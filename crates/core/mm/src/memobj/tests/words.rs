@@ -34,9 +34,9 @@ fn a_span_is_the_regions_own_memory_under_the_lock_and_only_when_whole() {
     let page = azos_arch::PAGE_SIZE;
     let (cap, r) = create(A);
     let phys = memobj_page_phys_ref(r, 0).unwrap().unwrap();
-    let (base, unlocked) = memobj_with_span_ref(r, 64, |b| {
-        unsafe { *(b as *mut u8) = 0x5a };
-        (b, __memobj_table_unlocked_for_tests())
+    let (base, unlocked) = memobj_with_span_ref(r, 64, |map| {
+        unsafe { *(map.base() as *mut u8) = 0x5a };
+        (map.base(), __memobj_table_unlocked_for_tests())
     })
     .expect("live")
     .expect("one page, read-write, whole");

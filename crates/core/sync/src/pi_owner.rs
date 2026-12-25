@@ -6,6 +6,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use crate::preempt::{critical_section, PreemptGuard};
 use crate::spinlock::SpinLock;
 use crate::waitgraph::{self, EdgeKind, PiWaiters, TaskId, UnblockReason};
 use crate::waitqueue::{caller_tid, WaitQueue};
@@ -113,9 +114,11 @@ impl ClaimPi {
         }
     }
 
-    /// Release: clear the owner, release the graph's boost and run `free`
-    /// (the busy bit) under `st`.
-    pub fn release(&self, owner: &AtomicU32, free: impl FnOnce()) {
+    /// Release: clear the owner, release the graph's boost and run `free` (the busy bit) under `st`.
+    /// The caller wakes the waiters under the guard: its boost is gone, and without the CPU it would leave them asleep on a free claim.
+    #[must_use = "the waiters are woken before it is dropped"]
+    pub fn release(&self, owner: &AtomicU32, free: impl FnOnce()) -> PreemptGuard {
+        let whole = critical_section();
         let _g = self.st.lock();
         owner.store(0, Ordering::SeqCst);
         let n = &self.node;
@@ -124,6 +127,7 @@ impl ClaimPi {
             n.set_owner(None);
         }
         free();
+        whole
     }
 }
 
@@ -205,7 +209,7 @@ impl PiOwner {
     /// Give the ownership back and wake the waiters.
     #[inline]
     pub fn disown(&self) {
-        self.pi.release(&self.owner, || {});
+        let _whole = self.pi.release(&self.owner, || {});
         self.gen.fetch_add(1, Ordering::SeqCst);
         if !cfg!(feature = "pi-owner-no-wake-canary") {
             self.wq.wake_all();

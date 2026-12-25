@@ -234,8 +234,6 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.restart != RestartPolicy::OnFailure { writeln!(out, "restart = \"{}\"", t.restart.as_str())?; }
         if !t.abi.is_native() { writeln!(out, "abi = \"{}\"", t.abi.name())?; }
         if t.timer_slack { writeln!(out, "timer_slack = true")?; }
-        #[cfg(feature = "foreign-drivers-lx")]
-        if !t.lx_class.is_empty() { writeln!(out, "lx_class = \"{}\"", quoted(&t.lx_class)?)?; }
         if t.place.host != Host::Ring3 { writeln!(out, "place = \"{}\"", t.place.host.as_str())?; }
         if t.place.stateless { writeln!(out, "stateless = true")?; }
         if t.place.call_budget_us != 0 { writeln!(out, "call_budget_us = {}", t.place.call_budget_us)?; }
@@ -454,6 +452,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         writeln!(out)?;
         writeln!(out, "[login.{}]", section_name(&l.name)?)?;
         writeln!(out, "id = {}", l.id)?;
+        if l.admin { writeln!(out, "admin = true")?; }
         write!(out, "ssh_key = [")?;
         for (i, k) in l.keys().iter().enumerate() {
             write!(out, "{}\"", if i == 0 { "" } else { ", " })?;
@@ -636,8 +635,6 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.restart != y.restart { return Some("task restart"); }
         if x.abi != y.abi { return Some("task abi"); }
         if x.timer_slack != y.timer_slack { return Some("task timer_slack"); }
-        #[cfg(feature = "foreign-drivers-lx")]
-        if x.lx_class != y.lx_class { return Some("task lx_class"); }
         if x.place != y.place { return Some("task placement"); }
         if x.shadow != y.shadow { return Some("task shadow"); }
         if x.isolated != y.isolated { return Some("task isolated"); }
@@ -803,7 +800,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         return Some("login count");
     }
     for (x, y) in a.logins().iter().zip(b.logins()) {
-        if x.name != y.name || x.id != y.id || x.keys() != y.keys() {
+        if x.name != y.name || x.id != y.id || x.keys() != y.keys() || x.admin != y.admin {
             return Some("login");
         }
     }

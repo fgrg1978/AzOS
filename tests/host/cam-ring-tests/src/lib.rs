@@ -23,13 +23,57 @@
 //! let _ = bytes;
 //! ```
 //!
-//! The same calls, reading and not keeping, build.
+//! A producer cannot write a frame it has committed: not through bytes it took before.
 //!
-//! ```
+//! ```compile_fail,E0505
 //! use azos_cam_ring::{FramePool, Policy};
 //! let pool = FramePool::<4, 8, 1>::new(Policy::OverwriteOldest);
-//! let n = pool.acquire_latest(0).map(|f| f.bytes()[0]);
-//! assert!(n.is_none());
+//! let mut slot = pool.claim().unwrap();
+//! let bytes = slot.bytes();
+//! slot.commit(8, 0);
+//! bytes[0] = 1;
+//! ```
+//!
+//! nor through the claim, which the commit consumed.
+//!
+//! ```compile_fail,E0382
+//! use azos_cam_ring::{FramePool, Policy};
+//! let pool = FramePool::<4, 8, 1>::new(Policy::OverwriteOldest);
+//! let mut slot = pool.claim().unwrap();
+//! slot.commit(8, 0);
+//! slot.bytes()[0] = 1;
+//! ```
+//!
+//! The pool takes memory its owner gives up for good. An address is none.
+//!
+//! ```compile_fail,E0271
+//! use azos_cam_ring::{FramePool, Policy};
+//! let pool = FramePool::<4, 8, 1>::new(Policy::OverwriteOldest);
+//! let _ = pool.install([0x1000usize; 4].into_iter());
+//! ```
+//!
+//! Nor is a buffer that ends before the pool may.
+//!
+//! ```compile_fail,E0597
+//! use azos_cam_ring::{FramePool, Policy};
+//! let pool = FramePool::<4, 8, 1>::new(Policy::OverwriteOldest);
+//! let mut buffers = [[0u8; 8]; 4];
+//! let _ = pool.install(buffers.iter_mut());
+//! ```
+//!
+//! The same calls in the right order build, in a crate without unsafe code.
+//!
+//! ```
+//! #![forbid(unsafe_code)]
+//! use azos_cam_ring::{FramePool, Policy};
+//! let pool = FramePool::<4, 8, 1>::new(Policy::OverwriteOldest);
+//! assert!(pool.acquire_latest(0).is_none());
+//! pool.install((0..4).map(|_| Box::leak(Box::new([0u8; 8])))).unwrap();
+//! pool.attach(0);
+//! let mut slot = pool.claim().unwrap();
+//! slot.bytes()[0] = 7;
+//! slot.commit(8, 0);
+//! assert_eq!(pool.acquire_latest(0).map(|f| f.bytes()[0]), Some(7));
 //! ```
 
 #[cfg(test)]

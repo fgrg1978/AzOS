@@ -65,20 +65,6 @@ impl ParkedSet {
     };
 }
 
-/// Per-slot parked sets.
-///
-/// **Guarded by the in-flight claim, not by a lock**, exactly as the ring page
-/// is: set `i` is read and written only by the pass holding slot `i`'s claim
-/// (`claim_locked` hands out at most one), and reset by `create_core` under
-/// the table lock while slot `i` is neither active nor orphaned, so no pass
-/// can hold it. A set left behind by a destroyed ring is never read before
-/// that reset.
-struct ParkedTable(core::cell::UnsafeCell<[ParkedSet; MAX_IO_RINGS]>);
-// SAFETY: see the type's doc — every access is serialised by the claim
-// protocol or the table lock.
-unsafe impl Sync for ParkedTable {}
-static PARKED: ParkedTable = ParkedTable(core::cell::UnsafeCell::new([ParkedSet::EMPTY; MAX_IO_RINGS]));
-
 /// Slot `i` may hold a parked [`OP_FSYNC`]: set by the pass that parks one,
 /// consumed by [`io_ring_flush_posted`] under the claim's table lock. A hint only
 /// (a stale `true` costs one claim); the parked set is the truth.
@@ -98,7 +84,8 @@ pub(super) static CHILD_WAITERS: AtomicU32 = AtomicU32::new(0);
 /// A child of slot `i`'s waiting owner ended: the worker owes the ring a look.
 pub(super) static CHILD_ENDED: [AtomicBool; MAX_IO_RINGS] = [const { AtomicBool::new(false) }; MAX_IO_RINGS];
 
-/// Slot `i` waits for a child of `owner_tid`, 0 for none. The caller holds the slot as [`parked_of`] asks.
+/// Slot `i` waits for a child of `owner_tid`, 0 for none. The caller holds slot `i`'s [`Claim`], or the table lock
+/// with the slot idle.
 pub(super) fn set_child_waiter(i: usize, owner_tid: u32) {
     match (CHILD_WAITER[i].swap(owner_tid, Ordering::Relaxed), owner_tid) {
         (0, 0) => {}
@@ -130,15 +117,6 @@ pub fn io_ring_child_ended(parent_tid: u32) {
     }
 }
 
-/// Slot `i`'s parked set.
-///
-/// # Safety
-/// The caller holds slot `i`'s in-flight claim, or the table lock with no pass
-/// holding that claim.
-#[allow(clippy::mut_from_ref, reason = "the in-flight claim makes the slot exclusive (see Safety)")]
-pub(super) unsafe fn parked_of(i: usize) -> &'static mut ParkedSet {
-    &mut (*PARKED.0.get())[i]
-}
 #[cfg(test)]
 pub(super) static PARKED_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
 
@@ -182,24 +160,21 @@ pub(super) fn post_parked(i: usize, wake: ParkedWake<'_>) -> bool {
         }
         claim_locked(st)
     };
-    let Some((phys, owner_tid, _)) = claim else { return true };
-    // SAFETY: the claim keeps the page alive and makes this the only user of
-    // slot `i`'s parked set until the release below.
-    let done = unsafe {
-        let parked = parked_of(i);
-        let n = reap_parked(&View::of(i, phys), parked, ops, owner_tid);
-        if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Flush(_))) {
-            FLUSH_PARKED[i].store(true, Ordering::Release);
-        }
-        if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Block(..))) {
-            BLOCK_PARKED[i].store(true, Ordering::Release);
-        }
-        if !parked.e.iter().any(|p| matches!(p.on, ParkedOn::Child(_))) {
-            set_child_waiter(i, 0);
-        }
-        n
-    };
-    release_ring_with(i as u32, None, done > 0);
+    let Some(mut claim) = claim else { return true };
+    let (phys, owner_tid) = (claim.phys(), claim.owner_tid());
+    let parked = claim.parked();
+    // SAFETY: the claim keeps the page alive until its release below.
+    let done = unsafe { reap_parked(&View::of(i, phys), parked, ops, owner_tid) };
+    if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Flush(_))) {
+        FLUSH_PARKED[i].store(true, Ordering::Release);
+    }
+    if parked.e.iter().any(|p| matches!(p.on, ParkedOn::Block(..))) {
+        BLOCK_PARKED[i].store(true, Ordering::Release);
+    }
+    if !parked.e.iter().any(|p| matches!(p.on, ParkedOn::Child(_))) {
+        set_child_waiter(i, 0);
+    }
+    claim.release(None, done > 0);
     true
 }
 
@@ -367,6 +342,5 @@ pub(super) fn cancel_parked(parked: &mut ParkedSet, tag: u64) -> (OpResult, u32)
 #[cfg(test)]
 pub fn __io_ring_parked_for_tests(i: usize) -> u32 {
     let _rings = IO_RINGS.lock_irqsave();
-    // SAFETY: host tests read this between passes, never during one.
-    unsafe { parked_of(i).n }
+    sets_for_tests(i).0.n
 }

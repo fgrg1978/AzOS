@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-"""Host tests of tools/gate/qemu_x86.py and the accelerator tag of the verdict.  Run: python3 tests/host/gate-tools-tests/test_qemu_x86.py"""
+"""Host tests of tools/gate/qemu_x86.py, the accelerator tag of the verdict and the machine settings of the gate.  Run: python3 tests/host/gate-tools-tests/test_qemu_x86.py"""
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -13,14 +14,30 @@ from unittest import mock
 ROOT = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../.."))
 GATE = os.path.join(ROOT, "tools/gate")
 sys.path.insert(0, GATE)
+import qemu_tap  # noqa: E402
 import qemu_x86  # noqa: E402
 
 
-def classify(args, kvm, accel="auto"):
-    env = dict(os.environ, AZOS_KVM_OK="1" if kvm else "0", ACCEL=accel)
+def classify(args, kvm, accel="kvm", **env):
+    env = dict(os.environ, AZOS_KVM_OK="1" if kvm else "0", ACCEL=accel, **env)
     r = subprocess.run([sys.executable, os.path.join(GATE, "qemu_x86.py"), "--classify", *args.split()],
                        capture_output=True, text=True, env=env)
     return r.stdout.split()[:1], r.returncode
+
+
+def gate_copy(d, **mutants):
+    """The launcher, the tap and the settings under `d`, each named file with one text replaced."""
+    for rel in ("gate/qemu_x86.py", "gate/qemu_accel.py", "gate/qemu_tap.py", "gate/ci/machine.sh",
+                "lib/azos_tools.py", "lib/qemu_count.sh"):
+        path = pathlib.Path(d, "tools", rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(os.path.join(ROOT, "tools", rel), path)
+        old, new = mutants.get(path.name.replace(".", "_"), ("", ""))
+        if old:
+            text = path.read_text()
+            assert text.count(old) == 1, (rel, old)
+            path.write_text(text.replace(old, new))
+    return os.path.join(d, "tools")
 
 
 def fake_qemu(d, name):
@@ -31,9 +48,14 @@ def fake_qemu(d, name):
 
 
 class Classify(unittest.TestCase):
-    def test_plain_max_goes_to_kvm_only_on_a_kvm_host(self):
+    def test_kvm_only_when_asked(self):
+        for accel in ("auto", "", "tcg", "hvf"):
+            self.assertEqual(classify("-M microvm -cpu max -smp 2", True, accel)[0], ["tcg"], accel)
         self.assertEqual(classify("-M microvm -cpu max -smp 2", True)[0], ["kvm"])
-        self.assertEqual(classify("-M microvm -cpu max -smp 2", False)[0], ["tcg"])
+
+    def test_marked_row_stays_on_tcg(self):
+        self.assertEqual(classify("-M microvm -cpu max", True, X86_TCG="needs it")[0], ["tcg"])
+        self.assertEqual(classify("-M microvm -cpu max", True, X86_TCG="")[0], ["kvm"])
 
     def test_what_kvm_cannot_do_stays_on_tcg(self):
         for args in ("-M microvm -cpu qemu64", "-M q35 -cpu max,svm=on", "-M q35 -cpu max,+smep",
@@ -79,7 +101,7 @@ class GateWideAccel(unittest.TestCase):
         return r.returncode, r.stdout.split()[:1]
 
     def test_hvf_does_not_abort_x86_and_kvm_does_not_abort_arm(self):
-        self.assertEqual(self.classify_with("qemu_x86.py", True, "-cpu max", "hvf"), (0, ["kvm"]))
+        self.assertEqual(self.classify_with("qemu_x86.py", True, "-cpu max", "hvf"), (0, ["tcg"]))
         self.assertEqual(self.classify_with("qemu_x86.py", False, "-cpu max", "hvf"), (0, ["tcg"]))
         self.assertEqual(self.classify_with("qemu_a64.py", True, "-M virt -cpu max", "kvm"), (0, ["hvf"]))
         self.assertEqual(self.classify_with("qemu_a64.py", False, "-M virt -cpu max", "kvm"), (0, ["tcg"]))
@@ -103,47 +125,92 @@ class GateLaunchLines(unittest.TestCase):
         import qemu_accel_lint
         return qemu_accel_lint
 
-    def test_feature_sensitive_starts_carry_the_tag_and_none_is_bare(self):
+    def test_marks_and_waits_are_listed(self):
         lint = self.lint()
         files = lint.load()
-        self.assertEqual(lint.x86_untagged(files), [])
+        self.assertEqual(lint.tcg_findings(files, lint.TCG_ROWS, lint.TCG_SCRIPTS), [])
+        self.assertEqual(lint.fixed_waits(files), [])
         self.assertEqual(lint.x86_bare(files, lint.X86_BARE), [])
 
     def test_netboot_and_ci_starts_are_read(self):
         lint = self.lint()
         text = {rel: "\n".join(l for _, l in lines) for rel, lines in lint.load()}
         self.assertRegex(text["tools/gate/netboot/row.sh"], r'qemu_x86\.py" "\$stop" --tcg')
-        self.assertRegex(text["tools/gate/ci_check.sh"], r'"\$QEMU_X86" --tcg -M "\$\{X86_MACHINE')
+        self.assertRegex(text["tools/gate/ci_check.sh"], r'"\$QEMU_X86" -M "\$\{X86_MACHINE')
         self.assertRegex(text["tools/gate/check_fast.sh"], r"qemu_x86\.py --tcg -M microvm")
         self.assertRegex(text["tools/gate/kaslr_boot_row.sh"], r'x86_64\)\s+qemu="[^\n]*?/qemu_x86\.py";\s+args=\(-M ')
 
 
 class Launch(unittest.TestCase):
-    def run_launcher(self, launcher, qemu, env_extra, *args):
-        with tempfile.TemporaryDirectory() as d:
-            fake_qemu(d, qemu)
-            out = os.path.join(d, "args")
-            reg = os.path.join(d, "job1.reg")
-            env = dict(os.environ, ACCEL="auto", PATH=d + os.pathsep + os.environ["PATH"], FAKE_QEMU_OUT=out, CI_QTAP_REG=reg, **env_extra)
-            subprocess.run([sys.executable, os.path.join(GATE, launcher), *args], env=env, check=True)
-            tag = pathlib.Path(reg + ".accel").read_text() if os.path.exists(reg + ".accel") else ""
-            return pathlib.Path(out).read_text().split(), tag
+    """A start as the gate makes it: the launcher, then the tap that PATH finds as QEMU, then QEMU."""
 
-    def test_x86_start_names_the_accelerator_and_tags_the_verdict(self):
-        got, tag = self.run_launcher("qemu_x86.py", "qemu-system-x86_64", {"AZOS_KVM_OK": "1"}, "-M", "microvm", "-cpu", "max")
-        self.assertEqual(got[:2], ["-accel", "kvm"])
-        self.assertEqual(tag, "x86_64:kvm\n")
-        got, tag = self.run_launcher("qemu_x86.py", "qemu-system-x86_64", {"AZOS_KVM_OK": "1"}, "-cpu", "qemu64")
-        self.assertEqual(got[:2], ["-accel", "tcg"])
-        self.assertEqual(tag, "x86_64:tcg\n")
-        got, tag = self.run_launcher("qemu_x86.py", "qemu-system-x86_64", {"AZOS_KVM_OK": "1"}, "-accel", "tcg,thread=single")
-        self.assertEqual(got, ["-accel", "tcg,thread=single"])
-        self.assertEqual(tag, "x86_64:tcg\n")
+    def start(self, name, command, env_extra, tools=os.path.join(ROOT, "tools")):
+        with tempfile.TemporaryDirectory() as d:
+            tap = os.path.join(d, "tap")
+            os.makedirs(tap)
+            os.symlink(os.path.join(tools, "gate/qemu_tap.py"), os.path.join(tap, name))
+            fake_qemu(d, name)
+            out, reg = pathlib.Path(d, "args"), pathlib.Path(d, "job1.reg")
+            env = dict(os.environ, ACCEL="kvm", PATH=os.pathsep.join([tap, d, os.environ["PATH"]]),
+                       FAKE_QEMU_OUT=str(out), CI_QTAP_REG=str(reg), **env_extra)
+            r = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+            tag = pathlib.Path(f"{reg}.accel")
+            return (out.read_text().split() if out.exists() else None), (tag.read_text() if tag.exists() else ""), r.stderr
+
+    def launch(self, launcher, name, env_extra, *args):
+        return self.start(name, [sys.executable, os.path.join(GATE, launcher), *args], env_extra)[:2]
+
+    def test_x86_start_tags_the_verdict(self):
+        x86, kvm = ("qemu_x86.py", "qemu-system-x86_64"), {"AZOS_KVM_OK": "1"}
+        got, tag = self.launch(*x86, kvm, "-M", "microvm", "-cpu", "max")
+        self.assertEqual((got[:2], tag), (["-accel", "kvm"], "x86_64:kvm\n"))
+        got, tag = self.launch(*x86, kvm, "-cpu", "qemu64")
+        self.assertEqual((got[:2], tag), (["-accel", "tcg"], "x86_64:tcg\n"))
+        got, tag = self.launch(*x86, kvm, "-accel", "tcg,thread=single")
+        self.assertEqual((got, tag), (["-accel", "tcg,thread=single"], "x86_64:tcg\n"))
 
     def test_arm_start_tags_the_verdict_the_same_way(self):
-        got, tag = self.run_launcher("qemu_a64.py", "qemu-system-aarch64", {"AZOS_HVF_OK": "0"}, "-M", "virt", "-cpu", "max")
-        self.assertEqual(got[:2], ["-accel", "tcg"])
-        self.assertEqual(tag, "aarch64:tcg\n")
+        got, tag = self.launch("qemu_a64.py", "qemu-system-aarch64", {"AZOS_HVF_OK": "0"}, "-M", "virt", "-cpu", "max")
+        self.assertEqual((got[:2], tag), (["-accel", "tcg"], "aarch64:tcg\n"))
+
+    def test_start_without_launcher_is_tagged(self):
+        name = "qemu-system-x86_64"
+        self.assertEqual(self.start(name, [name, "-M", "q35"], {})[1], "x86_64:tcg\n")
+        self.assertEqual(self.start(name, [name, "-L", "help"], {})[1], "")
+
+    def marked_under_kvm(self, tools=os.path.join(ROOT, "tools")):
+        """What QEMU gets when a row marked X86_TCG names KVM itself, past the launcher."""
+        name = "qemu-system-x86_64"
+        return self.start(name, [name, "-accel", "kvm"], {"X86_TCG": "needs it"}, tools)
+
+    def test_marked_row_never_starts_on_kvm(self):
+        got, tag, err = self.marked_under_kvm()
+        self.assertEqual((got, tag), (None, ""))
+        self.assertIn("only under TCG (needs it)", err)
+
+    def test_mutant_tap_starts_the_marked_row(self):
+        with tempfile.TemporaryDirectory() as d:
+            tools = gate_copy(d, qemu_tap_py=("if need and name", "if False and name"))
+            self.assertEqual(self.marked_under_kvm(tools)[0], ["-accel", "kvm"])
+
+    def test_mark_reaches_qemu_from_a_row(self):
+        script = """boot() { "$LAUNCHER" -M microvm -cpu max; cat "$FAKE_QEMU_OUT" >>"$ALL"; }
+            par() { ( "$@" ) & wait $!; }
+            row() { local -x X86_TCG="a function says so"; boot; }
+            X86_TCG="the row line says so" par boot; par row; par boot"""
+        with tempfile.TemporaryDirectory() as d:
+            fake_qemu(d, "qemu-system-x86_64")
+            env = dict(os.environ, ACCEL="kvm", AZOS_KVM_OK="1", PATH=d + os.pathsep + os.environ["PATH"], ALL=os.path.join(d, "all"),
+                       FAKE_QEMU_OUT=os.path.join(d, "args"), LAUNCHER=os.path.join(GATE, "qemu_x86.py"))
+            subprocess.run(["bash", "-c", script], env=env, check=True)
+            self.assertEqual([l.split()[1] for l in pathlib.Path(d, "all").read_text().splitlines()], ["tcg", "tcg", "kvm"])
+
+    def test_linux_console_file_is_found(self):
+        with tempfile.NamedTemporaryFile() as f, mock.patch.object(qemu_tap.sys, "platform", "linux"):
+            with mock.patch.object(qemu_tap.os, "readlink", return_value=f.name):
+                self.assertEqual(qemu_tap.stdout_path(), f.name)
+            with mock.patch.object(qemu_tap.os, "readlink", return_value="pipe:[1]"):
+                self.assertIsNone(qemu_tap.stdout_path())
 
     def test_no_registry_no_tag(self):
         with tempfile.TemporaryDirectory() as d:
@@ -153,6 +220,75 @@ class Launch(unittest.TestCase):
             env.pop("CI_QTAP_REG", None)
             subprocess.run([sys.executable, os.path.join(GATE, "qemu_x86.py"), "-cpu", "max"], env=env, cwd=d, check=True)
             self.assertCountEqual(os.listdir(d), ["qemu-system-x86_64", "o"])
+
+
+class MachineSettings(unittest.TestCase):
+    """ACCEL and GATE_QEMU_MAX (tools/gate/ci/machine.sh, qemu_wait): said at the head and in the result, never guessed."""
+
+    def head(self, tools=os.path.join(ROOT, "tools"), **env):
+        base = {k: v for k, v in os.environ.items() if k not in ("ACCEL", "GATE_QEMU_MAX", "GATE_BUILD_JOBS", "GATE_JOBS", "CI_JOBS", "CI_TIER", "CI_FAST", "X86_TCG")}
+        script = '. "$T/gate/ci/machine.sh"; sh -c \'echo "children: $GATE_QEMU_MAX"\''
+        r = subprocess.run(["bash", "-uc", script], capture_output=True, text=True,
+                           env=dict(base, T=tools, QEMU_X86=os.path.join(tools, "gate/qemu_x86.py"), **env))
+        return r.returncode, r.stdout
+
+    def test_settings_are_said(self):
+        said = "ci_check: x86_64 rows under %s, at most %s QEMUs at once\nchildren: %s\n"
+        self.assertEqual(self.head(AZOS_KVM_OK="1"), (0, said % ("tcg", 4, 4)))
+        self.assertEqual(self.head(AZOS_KVM_OK="1", ACCEL="kvm", GATE_QEMU_MAX="16"), (0, said % ("kvm", 16, 16)))
+
+    def test_unusable_kvm_is_refused(self):
+        rc, out = self.head(AZOS_KVM_OK="0", ACCEL="kvm")
+        self.assertEqual(rc, 2)
+        self.assertNotIn("children", out)
+
+    def test_mutant_falls_back_in_silence(self):
+        with tempfile.TemporaryDirectory() as d:
+            tools = gate_copy(d, qemu_x86_py=('else ("error", "ACCEL=kvm, but', 'else ("tcg", "ACCEL=kvm, but'))
+            self.assertEqual(self.head(tools, AZOS_KVM_OK="0", ACCEL="kvm")[0], 0)
+
+    def test_bad_settings_are_refused(self):
+        for bad in ({"GATE_QEMU_MAX": v} for v in ("0", "1", "-3", "many", "08")):
+            self.assertEqual(self.head(AZOS_KVM_OK="0", **bad)[0], 2, bad)
+        self.assertEqual(self.head(AZOS_KVM_OK="0", ACCEL="fast")[0], 2)
+
+    def test_every_result_line_says_them(self):
+        text = pathlib.Path(ROOT, "tools/gate/ci_check.sh").read_text()
+        lines = re.findall(r'echo "\[4/4\] Results: .*', text)
+        self.assertEqual(len(lines), 2)
+        for line in lines:
+            self.assertTrue(line.endswith('; $CI_MACHINE"'), line)
+
+    def waited(self, running, need="", tools=os.path.join(ROOT, "tools"), **env):
+        """Did qemu_wait sleep with `running` QEMUs on the host?  The first sleep ends them all."""
+        with tempfile.TemporaryDirectory() as d:
+            for name, body in (("ps", 'cat "$D/ps.out"'), ("sleep", 'echo >"$D/slept"; : >"$D/ps.out"')):
+                path = pathlib.Path(d, name)
+                path.write_text(f"#!/bin/sh\n{body}\n")
+                path.chmod(0o755)
+            pathlib.Path(d, "ps.out").write_text("  7 qemu-system-x86\n" * running + "  7 bash\n")
+            base = {k: v for k, v in os.environ.items() if k != "GATE_QEMU_MAX"}
+            subprocess.run(["bash", "-uc", f'. "$T/lib/qemu_count.sh"; qemu_wait {need}'], check=True, timeout=30,
+                           env=dict(base, D=d, T=tools, PATH=d + os.pathsep + os.environ["PATH"], **env))
+            return os.path.exists(os.path.join(d, "slept"))
+
+    def test_wait_follows_the_cap(self):
+        self.assertEqual([self.waited(3), self.waited(4), self.waited(3, "2")], [False, True, True])
+        self.assertEqual([self.waited(n, GATE_QEMU_MAX="16") for n in (4, 15, 16)], [False, False, True])
+        self.assertEqual([self.waited(n, GATE_QEMU_MAX="2") for n in (1, 2)], [False, True])
+
+    def test_builds_at_once_are_a_setting(self):
+        rows = {"AZOS_KVM_OK": "0", "CI_TIER": "rows", "GATE_BUILD_JOBS": "4"}
+        self.assertNotIn("builds", self.head(AZOS_KVM_OK="0")[1])
+        rc, out = self.head(**rows, GATE_JOBS="8", GATE_QEMU_MAX="8")
+        self.assertEqual((rc, out.splitlines()[0]), (0, "ci_check: x86_64 rows under tcg, at most 8 QEMUs at once, 4 builds at once"))
+        for bad in ({"CI_TIER": "full"}, {"CI_FAST": "1"}, {"GATE_BUILD_JOBS": "0"}, {"GATE_BUILD_JOBS": "two"}, {"GATE_BUILD_JOBS": "5"}):
+            self.assertEqual(self.head(**{**rows, "GATE_JOBS": "4", **bad})[0], 2, bad)
+
+    def test_mutant_waits_at_four(self):
+        with tempfile.TemporaryDirectory() as d:
+            tools = gate_copy(d, qemu_count_sh=('"${GATE_QEMU_MAX:-4}"', "4"))
+            self.assertTrue(self.waited(4, tools=tools, GATE_QEMU_MAX="16"))
 
 
 class GateReport(unittest.TestCase):

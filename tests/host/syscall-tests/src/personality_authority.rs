@@ -40,7 +40,7 @@ fn the_fork_claims_its_row_before_the_child_exists_and_gives_it_back() {
     let raw = include_str!("../../../../crates/core/sched/src/process.rs");
     let fork = code(&body(raw, "fn fork_hooked_inner("));
     let claim = fork.find("row_claim_for_fork(parent_row)").expect("the fork claims its row");
-    let create = fork.find("try_task_create_init(").expect("the child is created");
+    let create = fork.find("HeldChild::create(").expect("the child is created");
     assert!(claim < create, "the claim comes before the child exists");
     let refused = &fork[claim..create];
     assert!(refused.contains("note_fork_refusal(ForkRefusalSite::Instances)"), "a refusal is recorded");
@@ -48,9 +48,7 @@ fn the_fork_claims_its_row_before_the_child_exists_and_gives_it_back() {
     let after = &fork[create..];
     let pool = after.find("ForkRefusalSite::PoolExhausted").expect("pool exit");
     assert!(after[..pool].contains("row_release(parent_row)"), "a full pool gives the count back");
-    let miss = after.find("ForkRefusalSite::TidLookupMiss").expect("tid exit");
-    assert!(after[pool..miss].contains("row_release(parent_row)"), "a lost slot gives the count back");
-    assert!(after[miss..].contains("set_task_mem_row(child_idx,parent_row)"), "the child's exit gives it back");
+    assert!(after[pool..].contains("set_task_mem_row(child_idx,parent_row)"), "the child's exit gives it back");
     // The exit that returns the count is the one that returns a spawn's.
     let life = code(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
     assert!(life.contains("row_end(TASKS[idx].mem.row.swap(0,Ordering::Relaxed),code==0);"), "the exit releases the task's row once");
@@ -236,21 +234,20 @@ fn every_native_futex_answer_reaches_linux_through_the_table() {
         }
         assert!(seen > 0, "{call} moved out of sys_futex");
     }
-    let prechecks = futex.matches("futex_precheck(uaddr,valasu32){returnfutex_answer(e);}").count();
+    let prechecks = futex.matches("futex_precheck(uaddr,valasu32){returnlx::copy_from_native(e);}").count();
     assert_eq!(prechecks, futex.matches("futex_precheck(").count(), "a precheck refusal answers untranslated");
     assert!(futex.contains("Err(e)=>futex_answer(e),"), "a requeue refusal answers untranslated");
 }
 
 /// The bare `-1` (`Refused`) of a file read or write reaches a Linux program
-/// as EPERM, as relibc's `check` answers it (relibc-azos-tests holds the two
-/// equal): each of the personality's four file transfers names EPERM as its
+/// as EPERM: each of the personality's four file transfers names EPERM as its
 /// generic errno, and the reads answer the end of a stream as 0.
 #[test]
-fn a_refused_file_transfer_is_eperm_as_in_relibc() {
+fn refused_file_transfer_is_eperm() {
     let linux = code(include_str!("../../../../crates/core/syscall/src/linux.rs"));
     for (via, call) in [
-        ("errno_from_native(write_file(", "sys_file_write_at("),
-        ("read_from_native(read_file(", "sys_file_read_at("),
+        ("errno_from_native(write_file(", "sys_file_write_as("),
+        ("read_from_native(read_file(", "sys_file_read_as("),
         ("errno_from_native(write_file(", "file_write_typed_kbuf("),
         ("read_from_native(read_file(", "file_read_typed_kbuf("),
     ] {
@@ -259,5 +256,8 @@ fn a_refused_file_transfer_is_eperm_as_in_relibc() {
         assert!(head.contains(&format!("lx::{via}")), "{call} answers Linux untranslated: {head}");
         let tail = &linux[at..(at + 200).min(linux.len())];
         assert!(tail.contains("),le::EPERM)"), "{call} names another generic errno: {tail}");
+        if call.starts_with("sys_") {
+            assert!(tail.contains(",copy_fault)"), "{call} tells a Linux program why its buffer failed: {tail}");
+        }
     }
 }

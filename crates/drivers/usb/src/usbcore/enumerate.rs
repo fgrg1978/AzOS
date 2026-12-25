@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use super::desc;
-use super::{Refusal, Usb};
+use super::{Device, Refusal, Standing, Usb};
 use crate::admit;
 use crate::class::{Registry, Scope, WHOLE_DEVICE};
 use crate::event::EventKind;
@@ -56,7 +56,17 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
     }
 
+    /// The device in `slot` is new: tell the watchers, and offer its interfaces unless it waits for an answer.
     pub(crate) fn bind_classes(&mut self, reg: &mut Registry<'_>, slot: u8) {
+        self.tell_watchers(reg, slot);
+        if self.device(slot).is_some_and(|d| d.standing == Standing::Waiting) {
+            self.record_each(slot, admit::Reason::AwaitingApproval, 0);
+        } else {
+            self.offer_interfaces(reg, slot);
+        }
+    }
+
+    fn tell_watchers(&mut self, reg: &mut Registry<'_>, slot: u8) {
         let Some(d) = self.device(slot).copied() else { return };
         let speed_port = d.speed.psiv() << 8 | d.root_port as u32;
         let mut watchers = [0u8; 4];
@@ -73,12 +83,22 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                 }
             }
         }
+        if let Some(dev) = self.devices[slot as usize - 1].as_mut() {
+            dev.watchers = watchers;
+        }
+    }
+
+    pub(crate) fn offer_interfaces(&mut self, reg: &mut Registry<'_>, slot: u8) {
+        let Some(d) = self.device(slot).copied() else { return };
+        let speed_port = d.speed.psiv() << 8 | d.root_port as u32;
         let mut owner = [0u8; desc::MAX_IFACES];
         if !d.is_hub() {
             for (ix, i) in d.config.interfaces().iter().enumerate() {
-                let triple = (i.class as u32) << 16 | (i.subclass as u32) << 8 | i.protocol as u32;
-                let reason = self.admission.decide(d.root_port, (d.vid_pid() >> 16) as u16, d.vid_pid() as u16, i.class);
-                let receipt = admit::record(self.index, d.root_port, d.vid_pid(), triple, reason);
+                let triple = i.triple();
+                let rows = self.admission.decide(d.root_port, (d.vid_pid() >> 16) as u16, d.vid_pid() as u16, i.class);
+                let reason = Self::with_answer(&d, i, rows);
+                // The answer left its record when it was given.
+                let receipt = if reason == admit::Reason::Approved { 0 } else { admit::record(self.index, d.root_port, d.vid_pid(), triple, reason) };
                 if !reason.admitted() {
                     self.stats.refused = self.stats.refused.saturating_add(1);
                     self.stats.last_refusal = Some(Refusal { root_port: d.root_port, vid_pid: d.vid_pid(), triple, receipt });
@@ -96,8 +116,21 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             }
         }
         if let Some(dev) = self.devices[slot as usize - 1].as_mut() {
-            dev.watchers = watchers;
             dev.owner = owner;
+        }
+    }
+
+    /// Its watchers and drivers lose `d`. No transfer of it may still reach their memory.
+    pub(super) fn tell_gone(&self, reg: &mut Registry<'_>, d: &Device) {
+        for w in d.watchers.iter().filter(|w| **w != 0) {
+            if let Some(e) = reg.by_id(w - 1) {
+                let _ = e.driver.detach(self.claim_on(d.slot, WHOLE_DEVICE, d.generation).0);
+            }
+        }
+        for (i, o) in d.owner.iter().enumerate().filter(|(_, o)| **o != 0) {
+            if let (Some(e), Some(iface)) = (reg.by_id(o - 1), d.config.interfaces().get(i)) {
+                let _ = e.driver.detach(self.claim_on(d.slot, iface.number, d.generation).0);
+            }
         }
     }
 
@@ -108,6 +141,8 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         let Some(d) = self.devices[ix].take() else { return };
         #[cfg(feature = "canary-unplug")]
         let Some(d) = self.devices[ix] else { return };
+        self.drop_job_of(slot);
+        self.approval_ended(&d);
         if let Some(h) = d.hub {
             self.drop_job_below(slot);
             self.budget.clear_below(d.root_port, d.route, d.tier);
@@ -120,16 +155,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.kill_pipes(slot);
         let _ = self.hc.disable_slot(slot);
         self.drain();
-        for w in d.watchers.iter().filter(|w| **w != 0) {
-            if let Some(e) = reg.by_id(w - 1) {
-                let _ = e.driver.detach(self.claim_on(slot, WHOLE_DEVICE, d.generation).0);
-            }
-        }
-        for (i, o) in d.owner.iter().enumerate().filter(|(_, o)| **o != 0) {
-            if let (Some(e), Some(iface)) = (reg.by_id(o - 1), d.config.interfaces().get(i)) {
-                let _ = e.driver.detach(self.claim_on(slot, iface.number, d.generation).0);
-            }
-        }
+        self.tell_gone(reg, &d);
         self.reap_pipes(slot);
         if d.parent == 0 {
             if self.root_dev[d.root_port as usize - 1] == slot {

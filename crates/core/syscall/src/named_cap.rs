@@ -72,8 +72,8 @@ pub(crate) fn sys_lookup(name_ptr: u64, len: u64, masks: u64) -> i64 {
         return Status::Invalid.to_syscall_ret();
     }
     let mut name = [0u8; azos_ipc::endpoint::ENDPOINT_NAME_MAX];
-    if azos_sched::UserSlice::<u8>::new(name_ptr, len).read_into(&mut name[..len]).is_err() {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(name_ptr, len).read_into(&mut name[..len]) {
+        return e.to_syscall_ret();
     }
     let (need, deny) = (CapPerms::from_bits_truncate(masks as u8), CapPerms::from_bits_truncate((masks >> 8) as u8));
     let me = azos_sched::current_task_tid();

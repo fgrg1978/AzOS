@@ -15,11 +15,14 @@
 //! Input stays with `azos_devif::input`. This object routes none.
 
 #![no_std]
+#![forbid(unsafe_code)]
 
 use azos_devif::display::Rect;
 use azos_devif::outcome::Out;
 use azos_idl::{azos_interface, Lent, Reader, Wire, Writer};
-use azos_rings::region::{RingStep, SpscRing, RING_SLOTS as RING_HEADER_BYTES};
+pub use azos_rings::region::SharedMap;
+use azos_rings::region::{RingStep, SharedWords, SpscRing, RING_SLOTS as RING_HEADER_BYTES};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 /// The interface id (ASCII "CMPS").
 pub const COMPOSITOR_ID: u32 = 0x434D_5053;
@@ -197,39 +200,38 @@ pub trait Compositor {
 /// The client is the sole producer and the compositor is the sole consumer.
 /// Each word describes one rectangle in window pixels. A full ring drops the rectangle and increments the overflow count.
 #[derive(Clone, Copy)]
-pub struct WindowRing {
-    pub base: usize,
+pub struct WindowRing<'m> {
+    ring: SpscRing<'m>,
+    control: SharedWords<'m, CONTROL_BYTES>,
 }
 
 /// Offset of the overflow word in the control page (after the ring's slots).
 const OVERFLOW_OFF: usize = RING_HEADER_BYTES + DAMAGE_SLOTS as usize * 8;
 const _: () = assert!(OVERFLOW_OFF + 4 <= CONTROL_BYTES);
 
-impl WindowRing {
-    fn ring(&self) -> SpscRing {
-        SpscRing { base: self.base, cap: DAMAGE_SLOTS }
+impl<'m> WindowRing<'m> {
+    /// The ring in the control area at the start of `buffer`. `None` when that is shorter than [`CONTROL_BYTES`].
+    pub fn new(buffer: SharedMap<'m>) -> Option<Self> {
+        Some(WindowRing { ring: SpscRing::new(buffer, DAMAGE_SLOTS)?, control: buffer.words()? })
     }
 
-    fn overflow_word(&self) -> &'static core::sync::atomic::AtomicU32 {
-        // SAFETY: `base` is the start of a mapping at least `CONTROL_BYTES` long
-        // and page aligned (the caller's contract), and the word is inside the
-        // control page, aligned for its type; any bit pattern is a valid atomic.
-        unsafe { &*((self.base + OVERFLOW_OFF) as *const core::sync::atomic::AtomicU32) }
+    fn overflow_word(&self) -> &'m AtomicU32 {
+        self.control.word::<AtomicU32, OVERFLOW_OFF>()
     }
 
     /// Initialise the client's ring before sharing the buffer. A new zero-filled object is already empty.
     pub fn init(&self) {
-        self.ring().init();
-        self.overflow_word().store(0, core::sync::atomic::Ordering::Relaxed);
+        self.ring.init();
+        self.overflow_word().store(0, Ordering::Relaxed);
     }
 
     /// Record that `rect` changed. False means the ring was full and the overflow word asks for a full repaint.
     pub fn post(&self, rect: Rect) -> bool {
         let word = rect_word(rect);
-        match self.ring().try_push(word) {
+        match self.ring.try_push(word) {
             RingStep::Blocked => {
                 let w = self.overflow_word();
-                w.store(w.load(core::sync::atomic::Ordering::Relaxed).wrapping_add(1), core::sync::atomic::Ordering::Release);
+                w.store(w.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
                 false
             }
             // The compositor polls; it never announces a sleep.
@@ -239,7 +241,7 @@ impl WindowRing {
 
     /// The oldest posted rectangle, if the ring has one.
     pub fn take(&self) -> Option<Rect> {
-        match self.ring().try_pop() {
+        match self.ring.try_pop() {
             (RingStep::Blocked, _) => None,
             (_, w) => Some(rect_of(w)),
         }
@@ -247,7 +249,7 @@ impl WindowRing {
 
     /// Rectangles lost for lack of room since the window began. The count wraps; a change means a full repaint.
     pub fn overflowed(&self) -> u32 {
-        self.overflow_word().load(core::sync::atomic::Ordering::Acquire)
+        self.overflow_word().load(Ordering::Acquire)
     }
 }
 

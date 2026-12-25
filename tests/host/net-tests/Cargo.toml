@@ -110,6 +110,8 @@ egress-one-guest-canary = []
 socket-lowest-index-canary = []
 # Canary (crates/net/stack): a port bound to localhost is open to the network.
 loopback-bind-open-canary = []
+# Canary (crates/net/stack): 127.0.0.0/8 is routed as any other network.
+loopback-net-canary = []
 # Canary (crates/net/stack): a port is bound to another host's address.
 foreign-bind-canary = []
 # Canary (crates/net/stack): a listener's accept queue is unbounded.

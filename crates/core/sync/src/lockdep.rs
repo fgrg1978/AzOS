@@ -313,7 +313,7 @@ pub enum What {
     /// boosts (what must exclude
     /// across one is a `Claim`, which holds no Mutex).
     MutexAcrossDeviceWait = 11,
-    /// The class of `held` was taken in interrupt context (at `held.site`)
+    /// The class of `held` was waited for in interrupt context (at `held.site`)
     /// and with interrupts on in task context (at `taken.site`).
     IrqInversion = 12,
     /// The SpinLock `held` was held `value` us, over `value2` us
@@ -642,8 +642,8 @@ pub struct ClassInfo<const B: usize> {
     pub key: u32,
     pub kind: Kind,
     pub decl: Option<&'static Location<'static>>,
-    /// First acquisition in interrupt context, and with interrupts on in
-    /// task context.
+    /// First wait in interrupt context, and first acquisition with interrupts
+    /// on in task context.
     pub irq_site: Option<&'static Location<'static>>,
     pub on_site: Option<&'static Location<'static>>,
     pub holds: u32,
@@ -712,14 +712,19 @@ impl<const N: usize, const B: usize> Classes<N, B> {
     }
 
     /// Interrupt-safety inference for an acquisition of class slot `i` at
-    /// `site`: in interrupt context, or in task context with interrupts on.
+    /// `site`: a wait in interrupt context, or in task context with interrupts on.
     /// `Some((irq_site, on_site))` once the class has been seen both ways.
-    pub fn infer(&self, i: u16, irq_ctx: bool, irqs_on: bool, site: usize) -> Option<(usize, usize)> {
+    /// A try (`waits` false) in interrupt context is neither: it gives up on a lock the interrupted task holds.
+    /// With interrupts on a try counts: once it has the lock, an interrupt can wait for it.
+    pub fn infer(&self, i: u16, waits: bool, irq_ctx: bool, irqs_on: bool, site: usize) -> Option<(usize, usize)> {
         let i = i as usize;
         if i >= N || site == 0 {
             return None;
         }
         let cell = if irq_ctx {
+            if !waits {
+                return None;
+            }
             &self.irq_site[i]
         } else if irqs_on {
             &self.on_site[i]
@@ -1011,17 +1016,22 @@ pub fn acquire(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'st
     }
 }
 
-/// [`acquire`]'s checks only (a sleeping lock checks before it waits and
-/// records itself held with [`acquired`] once it has the lock).
+/// [`acquire`]'s checks only (a sleeping lock, or a loop over a try, checks before it waits
+/// and records itself held with [`acquired`] once it has the lock).
 #[inline]
 pub fn check(c: &LockClass, addr: usize, kind: Kind, site: &'static Location<'static>) {
     if ON {
         with_cells(|cpu, search, n| {
             if !cpu.busy {
                 cpu.busy = true;
-                let new = Held::new(c, addr, kind, false, crate::isr_depth::in_isr(n), site);
+                let mut new = Held::new(c, addr, kind, false, crate::isr_depth::in_isr(n), site);
                 if let Some(r) = GRAPH.check(cpu.held.held(), &new, search) {
                     record(r);
+                }
+                if IRQ_INFERENCE && kind == Kind::Spin {
+                    new.cls = CLASSES.slot(&new);
+                    // Not held yet: whether interrupts are on is for `acquired` to say.
+                    infer_irq_use(&new, true, false);
                 }
                 cpu.busy = false;
             }
@@ -1029,8 +1039,8 @@ pub fn check(c: &LockClass, addr: usize, kind: Kind, site: &'static Location<'st
     }
 }
 
-/// Record a lock held without checking its order (a `try_lock` cannot
-/// deadlock; a sleeping lock checked before its wait).
+/// Record a lock held without checking its order (a `try_lock` does not wait;
+/// a sleeping lock checked before its wait). What is taken under it is checked against it.
 #[inline]
 pub fn acquired(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'static Location<'static>) {
     if ON {
@@ -1046,6 +1056,14 @@ pub fn acquire_level(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, leve
                      site: &'static Location<'static>) {
     if ON {
         acquire_full(c, addr, kind, irqsave, site, true, level, paired);
+    }
+}
+
+/// Tell the class table of the spinlock `new`, and report a class that interrupts wait for and that is held with interrupts on.
+fn infer_irq_use(new: &Held, waits: bool, irqs_on: bool) {
+    if let Some((irq_site, on_site)) = CLASSES.infer(new.cls, waits, new.irq_ctx, irqs_on, site_word(new.site)) {
+        let at = |s: usize| Held { site: loc_of(s), irq_ctx: s == irq_site, ..*new };
+        record(Report::new(What::IrqInversion, at(irq_site), at(on_site)));
     }
 }
 
@@ -1086,10 +1104,7 @@ fn acquire_full(c: &LockClass, addr: usize, kind: Kind, irqsave: bool, site: &'s
         if !cpu.busy && kind.timed() && (IRQ_INFERENCE || HOLD_BUCKETS != 0) {
             new.cls = CLASSES.slot(&new);
             if IRQ_INFERENCE && kind == Kind::Spin {
-                if let Some((irq_site, on_site)) = CLASSES.infer(new.cls, new.irq_ctx, irqs_on && !new.irq_ctx, site_word(new.site)) {
-                    let at = |s: usize| Held { site: loc_of(s), irq_ctx: s == irq_site, ..new };
-                    record(Report::new(What::IrqInversion, at(irq_site), at(on_site)));
-                }
+                infer_irq_use(&new, check, irqs_on);
             }
         }
         new.t0 = stamp(kind);

@@ -214,19 +214,15 @@ restarts a ring-3 driver that dies.
 
 ### Linux
 
-Two optional layers. The Linux ABI personality runs static Linux binaries: a
+The Linux ABI personality, optional, runs static Linux binaries: a
 task whose topology row says `abi = "linux"` traps with Linux syscall numbers,
 and the kernel translates them to native handlers
 (`crates/core/syscall/src/linux.rs`) or a ring-3 runtime does
-(`userspace/lib/linux_rt`, `userspace/services/lxrt`). The Linux driver layer
-is made of a loader for relocatable Linux driver modules (`crates/drivers/lx/loader`,
-over the native relocatable-object loader `crates/core/relobj`), a
-ring-3 server (`userspace/services/lxsrv`), a Rust reimplementation of the
-kernel APIs such modules call (`crates/drivers/lx/emul`) and a small C base module built
-against a pinned Linux tree (`crates/drivers/lx/glue`).
+(`userspace/lib/linux_rt`, `userspace/services/lxrt`). The kernel loads no
+Linux driver: a Linux kernel runs only as a guest of the hypervisor.
 
-- Source: `crates/core/linux-abi`, `crates/drivers/lx/`,
-  `userspace/services/{lxsrv,lxrt}`, `config/axes/Kconfig.personality`.
+- Source: `crates/core/linux-abi`, `userspace/services/lxrt`,
+  `config/axes/Kconfig.personality`.
 - Doc: [linux.md](Documentation/linux.md).
 
 ### Network
@@ -292,10 +288,9 @@ capability handles and return `Result<_, Status>`, and a process finds what its
 spawner lent by role name (`azos_abi::ushell::Role`), never by a handle
 number. Integer-handle calls for the POSIX layers live apart in the crate
 `azos_posix_compat`, which native programs do not link, and descriptor numbers such as `dup2`
-exist only in the relibc overlay. C programs are
-ported through a relibc overlay.
+are no word of the native ABI.
 
-- Source: `sdk/`, `crates/core/stdrt`, `crates/core/libsys`, `userspace/lib/relibc-azos`.
+- Source: `sdk/`, `crates/core/stdrt`, `crates/core/libsys`.
 - Doc: [sdk.md](Documentation/sdk.md), [sdk/README.md](sdk/README.md).
 
 ### Services

@@ -137,8 +137,8 @@ slab-align-canary = []
 # `vdso: write window` row boots abitest with it.
 vdso-write-window = []
 # Gate canary only: `set_user_range_exec` maps the module
-# text read-write-EXECUTE. `lx: module text W^X` must go red with it on.
-lx-wx-canary = []
+# text read-write-EXECUTE. `drivers: .az writable text refused` boots with it.
+module-wx-canary = []
 # Gate canary only: a fork marks read-only and executable pages
 # copy-on-write again, so a store to one gets a writable copy that keeps its
 # execute bit. The `wx:` abitest checks must go red with it on.
@@ -225,6 +225,9 @@ age-table-fixed-canary = []
 # runs while the markers are copied: `syscall-tests` pte_truth.rs fork rows fail.
 fork-hold-canary = []
 mega-cow-no-split-canary = []
+# Host-suite canary: a break in place takes no lock, so a fork can count the frame
+# between its look and its write: `syscall-tests` thp_vmm.rs `fork_race`.
+cow-reuse-unlocked-canary = []
 fork-demotes-canary = []
 # Host-suite canary: a restore that was supplying when a fork began holding
 # the space installs during the hold, so the child's copy of the markers

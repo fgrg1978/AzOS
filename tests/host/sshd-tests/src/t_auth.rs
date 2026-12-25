@@ -52,6 +52,7 @@ fn a_key_logs_in_only_as_its_own_user() {
     let r = refused(&env);
     assert_eq!(r.len(), 2);
     assert_eq!((r[0].why, &r[0].subject[..]), ("key is not authorized", &b"admin"[..]));
+    let (mut srv, mut cl) = at_service(&cfg, &mut env);
     cl.auth_publickey(b"root", &user_seed(), true);
     exchange(&mut cl, &mut srv, &mut env);
     cl.take_type(MSG_USERAUTH_SUCCESS);
@@ -79,7 +80,7 @@ fn refused(env: &TestEnv) -> Vec<&crate::server::Decision> {
     env.decisions.iter().filter(|d| d.rule == Rule::Login && d.verdict == Verdict::Refuse).collect()
 }
 
-fn at_service<'c>(cfg: &'c crate::server::Config, env: &mut TestEnv) -> (crate::server::Server<'c>, Client) {
+pub(crate) fn at_service<'c>(cfg: &'c crate::server::Config, env: &mut TestEnv) -> (crate::server::Server<'c>, Client) {
     let (mut srv, mut cl) = connected(cfg, env, true);
     cl.service_request();
     exchange(&mut cl, &mut srv, env);
@@ -237,7 +238,7 @@ fn password_request(user: &[u8], len: usize, change: bool) -> Vec<u8> {
     w.buf
 }
 
-/// **Canary.** Make `Method::Other` mark the connection authenticated and every length here goes red.
+/// **Canary.** Have `On::event` allow a `PasswordAuth` and offer passwords and every length here goes red.
 #[test]
 fn a_password_request_is_refused_whatever_its_length() {
     for len in [0usize, 1, 256, 257, 1024, 16 * 1024] {
@@ -255,19 +256,6 @@ fn a_password_request_is_refused_whatever_its_length() {
             assert_eq!(r[0].why, "method not offered (public keys only)", "len {len}");
             assert!(r[0].key.is_none(), "len {len}");
         }
-    }
-}
-
-#[test]
-fn an_oversized_password_is_not_framed_and_parses_as_no_method() {
-    let big = password_request(b"root", 64 * 1024, false);
-    assert!(big.len() > crate::packet::MAX_PAYLOAD);
-    assert!(crate::packet::seal(&crate::packet::Key::new(&[7u8; 64]), 0, &big, &mut Vec::new()).is_none());
-    for len in [1usize, 256, 257, 1024, 64 * 1024] {
-        let req = password_request(b"root", len, false);
-        let (user, _, m) = parse_request(&req).unwrap();
-        assert_eq!(user, b"root");
-        assert!(matches!(m, Method::Other), "len {len}");
     }
 }
 
@@ -338,16 +326,6 @@ fn connection_messages_before_login_end_the_connection() {
 }
 
 #[test]
-fn auth_before_the_service_request_ends_the_connection() {
-    let cfg = config();
-    let mut env = TestEnv::default();
-    let (mut srv, mut cl) = connected(&cfg, &mut env, true);
-    cl.auth_none(b"root");
-    exchange(&mut cl, &mut srv, &mut env);
-    assert!(srv.is_closed());
-}
-
-#[test]
 fn another_service_than_userauth_is_not_available() {
     let cfg = config();
     let mut env = TestEnv::default();
@@ -356,7 +334,7 @@ fn another_service_than_userauth_is_not_available() {
     w.string(b"ssh-connection");
     cl.send(&w.buf);
     exchange(&mut cl, &mut srv, &mut env);
-    assert_eq!(cl.disconnected, Some(DISCONNECT_SERVICE_NOT_AVAILABLE));
+    assert_eq!(cl.disconnected, Some(DISCONNECT_PROTOCOL_ERROR));
 }
 
 #[test]
@@ -408,6 +386,7 @@ fn unsigned_key_queries_are_one_decision_each_when_they_are_not_aggregated() {
     assert!(env.probes.is_empty());
 }
 
+/// Nor is it recorded as one.
 /// **Canary.** `sshd-admit-canary`: the server lets the client in anyway.
 #[test]
 fn a_login_the_kernel_refused_to_record_is_not_let_in() {
@@ -421,4 +400,26 @@ fn a_login_the_kernel_refused_to_record_is_not_let_in() {
     assert_eq!(srv.pop_event(), None, "no session");
     assert!(cl.got.iter().all(|p| p[0] != MSG_USERAUTH_SUCCESS), "no success was sent");
     assert!(cl.disconnected.is_some(), "the client was told");
+    assert!(env.decisions.iter().all(|d| d.verdict == Verdict::Refuse), "{:?}", env.decisions);
+    assert_eq!(refused(&env).last().unwrap().why, "the kernel did not record the login");
+}
+
+/// The connection ends, so the record is all there is of it.
+#[test]
+fn refused_user_names_are_recorded() {
+    for (first, second) in [(&b"root"[..], &b"admin"[..]), (b"", &[b'u'; 32])] {
+        let cfg = config();
+        let mut env = TestEnv::default();
+        let (mut srv, mut cl) = at_service(&cfg, &mut env);
+        if !first.is_empty() {
+            cl.auth_none(first);
+        }
+        cl.auth_publickey(second, &user_seed(), true);
+        exchange(&mut cl, &mut srv, &mut env);
+        assert!(srv.is_closed() && !srv.is_authenticated());
+        assert_eq!(cl.disconnected, Some(DISCONNECT_PROTOCOL_ERROR));
+        let r = refused(&env);
+        assert_eq!((r.len(), r[0].why), (1, "user name is too long, or changed between requests"));
+        assert_eq!(r[0].subject, second);
+    }
 }

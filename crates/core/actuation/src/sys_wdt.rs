@@ -19,7 +19,7 @@ azos_common::ro_hook! {
     static DENIAL_FLUSH_HOOK: fn();
 }
 azos_common::ro_hook! {
-    /// Has a periodic row's output gone stale (`now` in timer ticks)? Atomics only: runs in every pass.
+    /// Has a periodic row's output gone stale (`now` in ticks awake)? Atomics only: runs in every pass.
     static STALE_OUTPUT_DUE: fn(u64) -> bool;
 }
 azos_common::ro_hook! {
@@ -70,7 +70,7 @@ pub fn hung_scans() -> u32 {
 /// Detectors for the watchdog pass (`azos_sched::hung`). It is their only scanner.
 static HUNG: azos_sched::hung::Hung = azos_sched::hung::Hung::new();
 
-/// One detector pass at timebase `now`. Timeouts are milliseconds. Returns how many findings there were.
+/// One detector pass at `now` (`azos_time::awake_now`). Timeouts are milliseconds. Returns how many findings there were.
 pub fn hung_pass(h: &azos_sched::hung::Hung, now: u64, task_ms: u64, cpu_ms: u64, action: HungAction) -> u32 {
     let per_ms = (TIMER_FREQ / 1000).max(1);
     let mut found = 0;
@@ -204,8 +204,8 @@ pub fn system_wdt_task(_: usize) {
     let mut last_tick    = TICK_COUNT.load(Ordering::Relaxed);
     let mut frozen_count = 0u32;
     let mut tick_source_reported = false;
-    // Delay is `azos_time::now()` / `TIMER_FREQ` (`mtime` on RISC-V, `CNTVCT_EL0` on aarch64). `TICK_COUNT` is one global every hart increments, so ticks per hz is not wall seconds.
-    let boot_start_count = azos_time::now();
+    // Seconds awake: a sleep is no proof that the image is good. `TICK_COUNT` is one global every hart increments, so ticks per hz is not wall seconds.
+    let boot_start_count = azos_time::awake_now();
 
     loop {
         // One pass per `WDT_PASS_MS` on a scheduler timer. A yield spin would starve the hart at RT priority.
@@ -265,7 +265,7 @@ pub fn system_wdt_task(_: usize) {
                     let outcome = fault_stop(crate::estop::ESTOP_ACTION_TIMER_FROZEN, frozen_count);
                     azos_records::kerr!("[WDT] Timer FROZEN after {} stalls — {}", frozen_count, said(outcome));
                 }
-                if frozen_count >= WDT_FROZEN_THRESHOLD && crate::watchdog::dead_flight_is_cut(azos_time::now()) && crate::fault_stop::waiting() {
+                if frozen_count >= WDT_FROZEN_THRESHOLD && crate::watchdog::dead_flight_is_cut(azos_time::awake_now()) && crate::fault_stop::waiting() {
                     crate::fault_stop::landed();
                     azos_records::kerr!("[WDT] the flight loop is dead too: nobody flies the landing, envelope latched");
                 }
@@ -285,13 +285,12 @@ pub fn system_wdt_task(_: usize) {
         // RT priority 11. This only wakes `log-flush`. It never does block I/O.
         crate::logger::logger_request_flush();
 
-        let now_ms = azos_time::now_ms();
-        azos_sched::driver_check_health(now_ms);
+        azos_sched::driver_check_health(azos_time::awake_now_ms());
 
         if azos_sched::hung::ON {
             hung_pass(
                 &HUNG,
-                azos_time::now(),
+                azos_time::awake_now(),
                 azos_limits::HUNG_TASK_TIMEOUT_MS as u64,
                 azos_limits::HUNG_CPU_TIMEOUT_MS as u64,
                 HUNG_ACTION,
@@ -299,7 +298,7 @@ pub fn system_wdt_task(_: usize) {
         }
 
         // A stale output is driven on the flusher: the safe state of a bus device is bus I/O.
-        if STALE_OUTPUT_DUE.get().is_some_and(|due| due(azos_time::now()))
+        if STALE_OUTPUT_DUE.get().is_some_and(|due| due(azos_time::awake_now()))
             && !STALE_OUTPUT_QUEUED.swap(true, Ordering::AcqRel)
             && !crate::logger::logger_defer_io(stale_output_job)
         {
@@ -307,7 +306,7 @@ pub fn system_wdt_task(_: usize) {
         }
 
         // BOOTMETA is block I/O, deferred to `log-flush`.
-        let elapsed_s = azos_time::now().wrapping_sub(boot_start_count) / TIMER_FREQ;
+        let elapsed_s = azos_time::awake_now().wrapping_sub(boot_start_count) / TIMER_FREQ;
         BOOT_GOOD_ASK.pass(
             elapsed_s,
             BOOT_GOOD_DELAY_S.load(Ordering::Relaxed) as u64,

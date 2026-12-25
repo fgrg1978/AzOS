@@ -5,7 +5,7 @@
 
 use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
-use azos_rings::region::{RingStep, SpscRing};
+use azos_rings::region::{RingStep, SharedMap, SpscRing};
 use azos_usb::class::{Claim, Controllers, Match, UsbClass};
 use azos_usb::confirm::Subject;
 use azos_usb::ring3::{Bridge, View, Window};
@@ -47,15 +47,16 @@ pub fn unpack(w: u64) -> Option<Item> {
 }
 
 pub struct RingSink {
-    ring: SpscRing,
+    ring: SpscRing<'static>,
     /// A word landed since [`RingSink::take_pushed`]. The kernel still owes a wake.
     pushed: bool,
     pub dropped: u32,
 }
 
 impl RingSink {
-    pub fn new(base: usize) -> RingSink {
-        RingSink { ring: SpscRing { base, cap: EVENT_CAP }, pushed: false, dropped: 0 }
+    /// `upper` is the region's class rings. `None` when they are shorter than [`UPPER_BYTES`].
+    pub fn new(upper: SharedMap<'static>) -> Option<RingSink> {
+        Some(RingSink { ring: SpscRing::new(upper, EVENT_CAP)?, pushed: false, dropped: 0 })
     }
 
     pub fn take_pushed(&mut self) -> bool {
@@ -147,7 +148,8 @@ pub struct Turn {
 /// Kernel stand-in for [`HidClass`]. The `usb-authorize` record is written here, and only a device the policy accepted is offered.
 pub struct Proxy<'q> {
     bridge: Bridge<'q>,
-    view: View,
+    /// The region and the driver's event ring in it. `None` until [`Proxy::arm`].
+    region: Option<(View, SpscRing<'static>)>,
     policy: Policy,
     entries: [Entry; MAX_BINDS],
     cut: bool,
@@ -155,8 +157,8 @@ pub struct Proxy<'q> {
 }
 
 impl<'q> Proxy<'q> {
-    pub const fn new(bridge: Bridge<'q>, view: View, policy: Policy) -> Proxy<'q> {
-        Proxy { bridge, view, policy, entries: [FREE; MAX_BINDS], cut: false, strikes: 0 }
+    pub const fn new(bridge: Bridge<'q>, policy: Policy) -> Proxy<'q> {
+        Proxy { bridge, region: None, policy, entries: [FREE; MAX_BINDS], cut: false, strikes: 0 }
     }
 
     pub const fn rule() -> Match {
@@ -167,9 +169,14 @@ impl<'q> Proxy<'q> {
         &self.bridge
     }
 
+    /// The region the driver is served from. One without room for the event ring is none, and nothing is served.
+    pub fn place(&mut self, view: View) {
+        self.region = view.upper().and_then(|upper| SpscRing::new(upper, EVENT_CAP)).map(|ring| (view, ring));
+    }
+
     /// `window` is the slice of the region `view` that is mapped for controller `index`.
     pub fn arm(&mut self, view: View, index: u8, window: Window) {
-        self.view = view;
+        self.place(view);
         self.bridge.arm(index, window);
     }
 
@@ -180,9 +187,7 @@ impl<'q> Proxy<'q> {
     /// After the core's service. A cut-off driver is left alone.
     pub fn poll(&mut self, usb: &mut dyn Controllers, sink: &mut dyn Sink) -> Turn {
         let mut turn = Turn::default();
-        if self.cut {
-            return turn;
-        }
+        let Some((view, ring)) = self.region.filter(|_| !self.cut) else { return turn };
         for e in self.entries.iter_mut().filter(|e| e.stage == Stage::Left) {
             sink.left(e.claim);
             *e = FREE;
@@ -203,6 +208,8 @@ impl<'q> Proxy<'q> {
                     triple: e.triple,
                     before: d.before,
                     named: d.named,
+                    unlisted: d.unlisted,
+                    approved: d.approved,
                 });
             }
             e.stage = if reason == Reason::Authorized && self.bridge.offer(e.claim, e.vid_pid, e.triple, e.speed_port) {
@@ -212,18 +219,17 @@ impl<'q> Proxy<'q> {
             };
         }
         let lost = self.bridge.lost();
-        let pump = self.bridge.pump(usb, &self.view);
+        let pump = self.bridge.pump(usb, &view);
         turn.lost = self.bridge.lost() - lost;
         if pump.to_driver {
-            turn.wake_driver = self.view.ring_driver();
+            turn.wake_driver = view.ring_driver();
         }
-        let ring = SpscRing { base: self.view.upper(), cap: EVENT_CAP };
         let entries = &self.entries;
         turn.events = drain(&ring, sink, &mut self.strikes, |controller, slot, iface| {
             entries.iter().find(|e| e.stage == Stage::Offered && (e.claim.controller(), e.claim.slot(), e.claim.iface()) == (controller, slot, iface)).map(|e| e.claim)
         });
         if self.bridge.faulted() || self.strikes >= MAX_STRIKES {
-            self.bridge.reset(usb, &self.view);
+            self.bridge.reset(usb, &view);
             self.bridge.cut_off();
             self.cut = true;
             turn.cut_off = true;

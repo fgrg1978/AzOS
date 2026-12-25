@@ -51,7 +51,7 @@ use azos_compose::{Format, Image, Source, Sources};
 use azos_compositor::{CompositorIdl, PIXEL_BYTES};
 use azos_decisions::{DecisionsClient, Filter};
 use azos_devif::display::{connector_badge, Present, SurfaceBand};
-use azos_devif::input::{TrustedPage, TRUSTED_BADGE};
+use azos_devif::input::{TrustedHead, TrustedPage, TRUSTED_BADGE};
 use azos_devif::{DisplayCall, DisplayClient, InputCall, InputClient};
 use azos_idl::MsgDesc;
 use azos_libsys as sys;
@@ -93,14 +93,17 @@ impl Host for Sys {
             return None;
         };
         let rw = loan.writable();
-        let (base, bytes) = loan.into_parts();
-        Some(Mapped { cap, base, pages: (bytes / sys::page_size()) as u64, rw })
+        let Some(map) = loan.leak() else {
+            self.close(cap);
+            return None;
+        };
+        Some(Mapped { cap, map, rw })
     }
 
     fn unmap_window(&mut self, m: &Mapped) {
         self.close(m.cap);
-        // SAFETY: the pair `map_window` took apart. The window left its slot, and no frame borrows it (both under the server lock).
-        drop(unsafe { sys::mem::Loan::from_parts(m.base, m.pages as usize * sys::page_size()) });
+        // SAFETY: what `map_window` leaked. The window left its slot, and no frame borrows it (both under the server lock).
+        drop(unsafe { sys::mem::Loan::reclaim(m.map) });
     }
 
     fn lent(&self, m: &Mapped) -> bool {
@@ -112,10 +115,10 @@ impl Host for Sys {
     }
 
     fn pixels(&self, m: &Mapped, bytes: usize) -> &[u8] {
-        let len = bytes.min(m.pages as usize * sys::page_size());
-        // SAFETY: `map_window` mapped `m.pages` pages at `m.base` until `unmap_window`, which the caller does not call while a frame borrows this (both under the server lock).
+        let len = bytes.min(m.map.len());
+        // SAFETY: `map_window` mapped `m.map` until `unmap_window`, which the caller does not call while a frame borrows this (both under the server lock).
         // The client may write pixels during the read. A torn frame is tolerated (the module doc of `azos_compositor`). That is a data race, so nothing may index, branch, or take a size from a pixel: the bytes are only copied, and a byte read twice may differ.
-        unsafe { core::slice::from_raw_parts(m.base as *const u8, len) }
+        unsafe { core::slice::from_raw_parts(m.map.base() as *const u8, len) }
     }
 
     fn derive_right(&mut self, badge: u32) -> Option<azos_abi::cap::HandleWord> {
@@ -176,8 +179,8 @@ struct State {
     display: Option<Display>,
     /// The trusted surface's call right on `endpoint.input` (0: none).
     input: azos_abi::cap::HandleWord,
-    /// Where the trusted-path page is mapped (0: none).
-    page: usize,
+    /// The trusted-path page, once the input server lent it.
+    page: Option<TrustedHead<'static>>,
 }
 
 impl State {
@@ -188,7 +191,7 @@ impl State {
             why_up: false,
             display: None,
             input: 0,
-            page: 0,
+            page: None,
         }
     }
 }
@@ -196,7 +199,7 @@ impl State {
 struct Shared<T>(UnsafeCell<T>);
 
 // SAFETY: every access is under `LOCK` (see `with`).
-unsafe impl<T> Sync for Shared<T> {}
+unsafe impl<T: Send> Sync for Shared<T> {}
 
 static STATE: Shared<State> = Shared(UnsafeCell::new(State::new()));
 /// All zero, so it is in `.bss`.
@@ -324,8 +327,8 @@ fn gate_closed(input: azos_abi::cap::HandleWord) -> bool {
 /// One pass over the trusted page. A new chord raises the banner. Once the
 /// banner interval has elapsed, hand focus on and take the banner down.
 fn trusted_path(st: &mut State, panels: &mut Panels, now: u64) {
-    if st.page != 0 {
-        let count = TrustedPage::count(st.page);
+    if let Some(page) = st.page {
+        let count = TrustedPage::count(page);
         if st.trust.observe(count, now) {
             st.svc.counters.chords = count;
             panel::render_banner(&mut panels.banner, count, azos_limits::COMPOSITOR_BANNER_MS as u32);
@@ -399,10 +402,10 @@ fn paint(st: &mut State, panels: &Panels) {
 
 extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
     let input = with(|st, _| st.input);
-    let page = if input != 0 { map_trusted_page(input) } else { 0 };
+    let page = if input != 0 { map_trusted_page(input) } else { None };
     with(|st, _| {
         st.page = page;
-        if page != 0 {
+        if let Some(page) = page {
             st.trust = Trust::new(TrustedPage::count(page), azos_limits::COMPOSITOR_BANNER_MS as u32);
             st.svc.counters.chords = st.trust.chords();
         }
@@ -443,7 +446,7 @@ extern "C" fn painter(_: u64, _: u64, _: u64) -> ! {
 }
 
 /// Ask the input server for the trusted-path page and map the lent object read-only.
-fn map_trusted_page(input: azos_abi::cap::HandleWord) -> usize {
+fn map_trusted_page(input: azos_abi::cap::HandleWord) -> Option<TrustedHead<'static>> {
     let mut client = InputClient::new(Ep(input));
     let page = match client.trusted() {
         Ok(o) if o.is_ok() => o.value.page.get(),
@@ -451,15 +454,15 @@ fn map_trusted_page(input: azos_abi::cap::HandleWord) -> usize {
     };
     let Some(page) = page else {
         log(b"[compsrv] no trusted-path page: the input server did not lend it\n");
-        return 0;
+        return None;
     };
     let Some(loan) = sys::CapRef::from_raw(page.raw()).and_then(|p| sys::mem::borrow(p).ok()) else {
         log(b"[compsrv] the trusted-path page cannot be mapped\n");
-        return 0;
+        return None;
     };
     // Mapped, and the handle held (nothing closes it), for the life of this server. A page the input server takes
     // back reads as count 0: one more banner.
-    loan.into_parts().0
+    loan.leak()?.words()
 }
 
 fn fetch_refusals(ep: azos_abi::cap::HandleWord, why: &mut Why) {

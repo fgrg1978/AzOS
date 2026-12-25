@@ -134,3 +134,24 @@ fn impossible_rates_refused() {
         assert!(COUNTER_HZ_RANGE.contains(&hz));
     }
 }
+
+/// The x86_64 clock is one scale over all the time since boot, so an error of the scale back grows with the uptime. No deadline may come early.
+///
+/// Mutant `scale-inverse-truncated`.
+#[test]
+fn inverse_is_never_early() {
+    let mut opposite_early = false;
+    for hz in [1_000_000_000u64, 2_099_999_999, 2_994_373_000, 3_700_000_123, 5_800_000_001] {
+        let to_ticks = Scale::new(hz, TIMER_FREQ).unwrap();
+        let back = to_ticks.inverse_up().unwrap();
+        for days in [0u64, 1, 30, 3_650] {
+            let t = days * 86_400 * TIMER_FREQ + 12_345;
+            let reached = to_ticks.apply(back.apply_ceil(t));
+            assert!(reached >= t, "{hz} Hz, {days} days: {} ticks early", t - reached);
+            assert!(reached - t <= 1 + t / 1_000_000_000, "{hz} Hz, {days} days: {} ticks late", reached - t);
+            opposite_early |= to_ticks.apply(Scale::new_up(TIMER_FREQ, hz).unwrap().apply_ceil(t)) < t;
+        }
+    }
+    assert!(opposite_early, "the scale of the opposite ratio would do");
+    assert_eq!(Scale { mult: 1 }.inverse_up(), None);
+}

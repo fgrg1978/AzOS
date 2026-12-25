@@ -7,17 +7,21 @@ accel.elf	other
 acpid.elf	other
 audiod.elf	hmi
 audref.elf	other
+basename.elf	other
 behavior.elf	other
 buzz_drv.elf	other
 captest.elf	other
+cat.elf	other
 companion_client.elf	other
 compmgr.elf	other
 compsrv.elf	hmi
 config.elf	other
 coreutil.elf	other
 decisd.elf	other
+dirname.elf	other
 epsrv.elf	other
 ext4d.elf	other
+false.elf	other
 fd.elf	other
 flight.elf	other
 gpio_drv.elf	other
@@ -33,7 +37,6 @@ linux_rt.elf	other
 logd.elf	other
 logind.elf	other
 lxhello.elf	other
-lxsrv.elf	other
 lxthr-aarch64.elf	other
 lxthr-riscv64.elf	other
 mallocbench.elf	other
@@ -42,6 +45,7 @@ mempress.elf	other
 mlsrv.elf	other
 namesd.elf	other
 ntest.elf	other
+ntfiles.elf	other
 ntpd.elf	net-stack
 ota.elf	other
 azpkg.elf	other
@@ -49,6 +53,7 @@ pkgd.elf	other
 power.elf	other
 pressd.elf	other
 ptpd.elf	net-stack
+pwd.elf	other
 reflex.elf	other
 rg.elf	other
 rng_drv.elf	drivers-hot
@@ -64,7 +69,9 @@ termd.elf	other
 tls-probe.elf	other
 toolbox.elf	other
 tracectl.elf	other
+true.elf	other
 uhello.elf	other
+uutils.elf	other
 vmmd.elf	other
 vsbench.elf	other
 vssrv.elf	other

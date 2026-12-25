@@ -24,6 +24,7 @@ use azos_crypto::hkdf::hmac_sha256;
 
 use crate::accounts::{self, Accounts};
 use crate::paired::{self, Flush, Medium};
+use crate::ssh_key;
 use crate::types::{LOGIN_ID_MAX, LOGIN_NAME_MAX};
 
 /// First byte of the record in the device sector.
@@ -142,7 +143,12 @@ pub fn make(floor: &impl Medium, device: &impl Medium, claim: &paired::Claim, ad
     if first == Flush::Failed {
         return Made::Not;
     }
-    match (first, paired::rewrite(device, |s| into_sector(s, &record))) {
+    // A key left by an earlier user must not open for this one.
+    let put = |s: &mut [u8; 512]| {
+        into_sector(s, &record);
+        ssh_key::into_sector(s, &ssh_key::NONE);
+    };
+    match (first, paired::rewrite(device, put)) {
         (_, Flush::Failed) => {
             if paired::rewrite_both(device, |s| into_sector(s, &before_record)) == Flush::Durable {
                 paired::rewrite_both(floor, |s| before.encode(s));

@@ -492,7 +492,7 @@ impl Gp {
 }
 
 fn now_ms() -> u64 {
-    azos_time::now_ms()
+    azos_time::awake_now_ms()
 }
 
 /// Sleep `ms` on a timer through the wait seam; spin where the caller cannot

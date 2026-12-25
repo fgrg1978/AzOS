@@ -7,7 +7,9 @@ use crate::disc::{Discipline, Event as DEvent};
 use crate::input::Input;
 use crate::mouse::Sink;
 use crate::secure::{wipe, Echo, Prompt, Step};
-use azos_login::{pack_credential, pack_name, parse_code, state, status, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, NAME_WORDS};
+use azos_inspect_lib::WaitingUsb;
+use azos_login::{fingerprint, key_act, pack_credential, pack_key, pack_name, parse_code, parse_key_line, state, status, unpack_key, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, KEY_BYTES, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
+use core::fmt::Write;
 use crate::EventRing;
 use azos_term::{
     pack_chunk, pack_event, pack_size, unpack_bytes, Event, EventWords, JobTerminal, Kind, Lent, MsgDesc, Terminal,
@@ -40,6 +42,80 @@ pub trait Gate {
     /// Stop the shell and everything under it. `true` only when the service says nothing is left (`ended::OK`).
     /// A shell that survived, or a service that cannot be asked, returns `false`. The prompt is not drawn while anything of the last user may still be running.
     fn end(&mut self) -> bool;
+    /// `Inspector::waiting_usb`: the first device that waits and that `past` does not name, those on `ports` last.
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb>;
+    fn answer_usb(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32;
+    /// `Login::ssh_key` with `act`, after `Login::offer_key` of `key`.
+    fn ssh_key(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], act: u32, key: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS];
+}
+
+/// What the secure prompt is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Task {
+    Login,
+    First,
+    AskUsb(Asked),
+    Usb { dev: Asked, yes: bool },
+    AskKey,
+    Key { act: u32, key: [u64; KEY_WORDS] },
+}
+
+/// Printable ASCII, and nothing that could end the quotes around it.
+fn quoted(text: &[u8]) -> impl Iterator<Item = char> + '_ {
+    text.iter().map(|&b| if (b == b' ' || b.is_ascii_graphic()) && b != b'"' { b as char } else { '?' })
+}
+
+/// USB devices one prompt asks about before the login.
+const USB_ASKED_MAX: usize = 15;
+
+/// The USB device a question is about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Asked {
+    claim: u64,
+    port: (u32, u64),
+}
+
+/// The devices this prompt is done with. The first claim is the one answered last: the tree may still list it at the next prompt.
+struct Past {
+    claims: [u64; 1 + USB_ASKED_MAX],
+    ports: [(u32, u64); USB_ASKED_MAX],
+    len: usize,
+}
+
+impl Past {
+    const NONE: Past = Past { claims: [0; 1 + USB_ASKED_MAX], ports: [(0, 0); USB_ASKED_MAX], len: 0 };
+
+    fn add(&mut self, dev: Asked) {
+        if !self.is_full() {
+            self.ports[self.len] = dev.port;
+            self.len += 1;
+            self.claims[self.len] = dev.claim;
+        }
+    }
+
+    fn answered(&mut self, dev: Asked) {
+        self.claims[0] = dev.claim;
+        self.add(dev);
+    }
+
+    /// Ask again about what was left for later.
+    fn again(&mut self) {
+        self.claims[1..].fill(0);
+        self.len = 0;
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == USB_ASKED_MAX
+    }
+}
+
+struct Screen<'a, C: Console>(&'a mut C);
+
+impl<C: Console> Write for Screen<'_, C> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.0.write(s.as_bytes());
+        Ok(())
+    }
 }
 
 /// The call right on login, looked up by the endpoint it names (`CAP_INFO_ENDPOINT`).
@@ -90,6 +166,15 @@ impl Gate for NoGate {
     fn end(&mut self) -> bool {
         true
     }
+    fn waiting_usb(&mut self, _: &[u64], _: &[(u32, u64)]) -> Option<WaitingUsb> {
+        None
+    }
+    fn answer_usb(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS], _: u64, _: bool) -> u32 {
+        status::NOT_NOW
+    }
+    fn ssh_key(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS], _: u32, _: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS] {
+        [status::NOT_NOW.into(), 0, 0, 0, 0]
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +224,8 @@ impl Sink for Quiet<'_> {
 
 /// Bytes that followed the serial secure-attention key in the same read, kept for the prompt.
 const CARRY_MAX: usize = 64;
+/// More rows than any screen has. The size the terminal keeps is what a program last set, so it does not say.
+const ROWS_CLEARED: usize = 200;
 
 /// The canary's sink: bytes go nowhere.
 #[cfg(feature = "canary-drop-input")]
@@ -183,7 +270,10 @@ pub struct Service<C: Console, G: Gate = NoGate> {
     pub mode: Mode,
     /// Serial secure-attention byte. 0 means there is none, so only the keyboard chord counts.
     pub sak_serial: u8,
+    /// The device's own user may have an SSH key, so the prompt offers it.
+    pub ssh_keys: bool,
     prompt: Prompt,
+    past: Past,
     /// Set when the input sink sees the chord.
     attention: bool,
     carry: [u8; CARRY_MAX],
@@ -210,7 +300,9 @@ impl<C: Console, G: Gate> Service<C, G> {
             gate,
             mode: Mode::Open,
             sak_serial: 0,
+            ssh_keys: false,
             prompt: Prompt::new(),
+            past: Past::NONE,
             attention: false,
             carry: [0; CARRY_MAX],
             carry_len: 0,
@@ -449,16 +541,11 @@ impl<C: Console, G: Gate> Service<C, G> {
     /// Returns in `Session` on a fresh discipline, so one user's history is not the next user's. Stays `Locked` if the person gave up.
     pub fn secure_prompt(&mut self) {
         let mut echo = Echo::new();
+        self.clear_screen();
         'prompt: loop {
             self.prompt.reset();
             self.attention = false;
-            let first = self.gate.state() == state::FIRST_USER;
-            if first {
-                self.prompt.ask_first();
-                self.say(b"\nAzOS has no user yet. The code is on the device's label.\ndevice code: ");
-            } else {
-                self.say(b"\nAzOS login\nlogin: ");
-            }
+            let mut task = self.begin();
             loop {
                 let mut buf = [0u8; 64];
                 let n = match self.secure_read(&mut buf) {
@@ -470,12 +557,14 @@ impl<C: Console, G: Gate> Service<C, G> {
                 };
                 if core::mem::take(&mut self.attention) {
                     wipe(&mut buf);
+                    self.clear_screen();
                     continue 'prompt;
                 }
                 for i in 0..n {
                     let b = buf[i];
                     if self.sak_serial != 0 && b == self.sak_serial {
                         wipe(&mut buf);
+                        self.clear_screen();
                         continue 'prompt;
                     }
                     let step = self.prompt.feed(b, &mut echo);
@@ -486,6 +575,19 @@ impl<C: Console, G: Gate> Service<C, G> {
                     match step {
                         Step::More => {}
                         Step::User => self.say(b"new user: "),
+                        Step::Key if self.ssh_keys => {
+                            task = Task::AskKey;
+                            self.prompt.ask_line();
+                            self.say(b"?\nSSH key of this device's own user. Paste the new key (ssh-ed25519 AAAA...), or type show or remove (^C to leave): ");
+                        }
+                        Step::Key => {}
+                        Step::Line => match self.answer(task) {
+                            Some(next) => task = next,
+                            None => {
+                                wipe(&mut buf);
+                                continue 'prompt;
+                            }
+                        },
                         Step::Passphrase => self.say(b"passphrase: "),
                         Step::Again => self.say(b"passphrase again: "),
                         Step::Differ => {
@@ -501,7 +603,7 @@ impl<C: Console, G: Gate> Service<C, G> {
                         }
                         Step::Submit => {
                             wipe(&mut buf);
-                            if self.submit(first) {
+                            if self.submit(task) {
                                 return;
                             }
                             continue 'prompt;
@@ -513,8 +615,135 @@ impl<C: Console, G: Gate> Service<C, G> {
         }
     }
 
-    /// Build the credential, wipe the passphrase, then ask the login service, `first` to make the device's first user. `true` when the user's shell started.
-    fn submit(&mut self, first: bool) -> bool {
+    /// The secure-attention key was pressed: undo what a program did to the terminal (colours, another alphabet, a hidden
+    /// cursor) and take its text off, so what is asked next stands alone. A screen that takes no `ESC c` scrolls it away.
+    fn clear_screen(&mut self) {
+        self.past.again();
+        self.say(b"\x1bc");
+        for _ in 0..ROWS_CLEARED {
+            self.say(b"\n");
+        }
+    }
+
+    /// Draw the first question: the device's first user, a USB device that waits, or a login.
+    fn begin(&mut self) -> Task {
+        if self.gate.state() == state::FIRST_USER {
+            self.prompt.ask_first();
+            self.say(b"\nAzOS has no user yet. The code is on the device's label.\ndevice code: ");
+            return Task::First;
+        }
+        if let Some(d) = self.gate.waiting_usb(&self.past.claims, &self.past.ports[..self.past.len]) {
+            if !self.past.is_full() {
+                self.prompt.ask_answer();
+                self.show_usb(&d);
+                return Task::AskUsb(Asked { claim: d.claim, port: d.port() });
+            }
+            self.say(b"\nMore USB devices wait than one prompt asks about. Answer some with yes or no to get to the rest.\n");
+        }
+        self.say(b"\nAzOS login");
+        if self.ssh_keys {
+            self.say(b" (? for your SSH key)");
+        }
+        self.say(b"\nlogin: ");
+        Task::Login
+    }
+
+    fn show_usb(&mut self, d: &WaitingUsb) {
+        let mut s = Screen(&mut self.con);
+        let functions = if d.functions.as_bytes().is_empty() { "not known" } else { d.functions.as_str() };
+        let _ = write!(s, "\nA USB device waits for an administrator. It does nothing until you answer.\n  what it can do: {functions}\n  where it is: USB {}, port {}\n  what it says it is: \"", d.controller, d.root_port);
+        for text in [d.maker.as_bytes(), b" ", d.name.as_bytes()] {
+            for c in quoted(text) {
+                let _ = s.write_char(c);
+            }
+        }
+        let _ = write!(s, "\" ({:04x}:{:04x})\n  These are the device's own words, and they can be false.\nAllow it until it is unplugged? yes, no, or Enter to decide later: ", d.vendor, d.product);
+    }
+
+    /// Take the line that answers `task`. `None`: begin again.
+    fn answer(&mut self, task: Task) -> Option<Task> {
+        let next = match (task, self.prompt.code().trim_ascii()) {
+            (Task::AskUsb(_), _) if self.prompt.strayed() => return self.ask_usb_again(task),
+            (Task::AskUsb(dev), b"") => {
+                self.past.add(dev);
+                return None;
+            }
+            // The Enter after `?`.
+            (_, b"") => {
+                self.prompt.ask_line();
+                return Some(task);
+            }
+            (Task::AskUsb(dev), b"yes") => Task::Usb { dev, yes: true },
+            (Task::AskUsb(dev), b"no") => Task::Usb { dev, yes: false },
+            (Task::AskUsb(_), _) => return self.ask_usb_again(task),
+            (_, b"show") => Task::Key { act: key_act::SHOW, key: [0; KEY_WORDS] },
+            (_, b"remove") => Task::Key { act: key_act::REMOVE, key: [0; KEY_WORDS] },
+            (_, line) => {
+                let Some(key) = parse_key_line(line) else {
+                    self.say(b"\nThat is not an ssh-ed25519 public key. Paste the whole line of the .pub file.\n");
+                    return None;
+                };
+                self.say(b"This key replaces the one before it: ");
+                self.con.write(&fingerprint(&key));
+                self.say(b"\n");
+                Task::Key { act: key_act::SET, key: pack_key(&key) }
+            }
+        };
+        self.prompt.ask_user();
+        self.say(if matches!(next, Task::Usb { .. }) { b"administrator: " } else { b"your name: " });
+        Some(next)
+    }
+
+    fn ask_usb_again(&mut self, task: Task) -> Option<Task> {
+        self.prompt.ask_answer();
+        self.say(b"yes, no, or Enter to decide later: ");
+        Some(task)
+    }
+
+    /// Neither a name nor a passphrase that is wrong is told from the other.
+    fn told_failure(&mut self, rc: u32) {
+        self.say(match rc {
+            status::REFUSED => b"\nWrong name or passphrase. Nothing changed.\n",
+            status::NOT_READY => b"\nThis board cannot check a passphrase. Nothing changed.\n",
+            _ => b"\nNot possible now. Nothing changed: try again.\n",
+        });
+    }
+
+    fn told_usb(&mut self, rc: u32, dev: Asked, yes: bool) {
+        if matches!(rc, status::DONE | status::GONE) {
+            self.past.answered(dev);
+        }
+        match rc {
+            status::DONE if yes => self.say(b"\nYour yes is taken. The device is read once more: if it is still the same it works until it is unplugged.\nA keyboard also types the code this screen shows.\n"),
+            status::DONE => self.say(b"\nRefused until it is unplugged.\n"),
+            status::GONE => self.say(b"\nThat device left or was answered already. Nothing changed.\n"),
+            status::NOT_ALLOWED => self.say(b"\nThat user is not an administrator. Nothing changed.\n"),
+            _ => self.told_failure(rc),
+        }
+    }
+
+    /// A key is called gone, or the only one, only when the kernel says the change is on the disk.
+    fn told_key(&mut self, rc: u32, act: u32, held: &[u8; KEY_BYTES]) {
+        match rc {
+            status::DONE if act == key_act::REMOVE => self.say(b"\nRemoved. No key logs you in over SSH, and sessions opened with it are over.\n"),
+            status::DONE if *held == [0; KEY_BYTES] => self.say(b"\nYou have no key set here.\n"),
+            status::DONE => {
+                self.say(b"\nThis key logs you in over SSH: ");
+                self.con.write(&fingerprint(held));
+                self.say(b"\n");
+            }
+            status::BAD_KEY => self.say(b"\nThat key cannot be used. Nothing changed.\n"),
+            status::NOT_ALLOWED => self.say(b"\nOnly the user this device made sets a key here. Others have theirs in the signed configuration. Nothing changed.\n"),
+            status::CONTAINED => self.say(b"\nThis machine is contained after an attack or a fault, so it takes no new key. You can still remove one. Nothing changed.\n"),
+            status::UNCONFIRMED => self.say(b"\nNOT DONE: the disk did not confirm it. No key logs you in now. After a restart look at it again.\n"),
+            status::NOT_KEPT => self.say(b"\nNOT DONE: the disk or the TPM failed. The key before may count again after a restart, so do it again.\n"),
+            _ => self.told_failure(rc),
+        }
+    }
+
+    /// Build the credential, wipe the passphrase, then ask the login service for `task`. `true` when the user's shell started.
+    fn submit(&mut self, task: Task) -> bool {
+        let first = task == Task::First;
         let Some(name) = pack_name(self.prompt.user()) else {
             self.prompt.reset();
             return false;
@@ -530,8 +759,29 @@ impl<C: Console, G: Gate> Service<C, G> {
         self.prompt.reset();
         let mut words = pack_credential(&cred);
         wipe(&mut cred);
-        let rc = if first { self.gate.first(name, words, code) } else { self.gate.login(name, words) };
+        let mut held = [0; KEY_WORDS];
+        let rc = match task {
+            Task::First => self.gate.first(name, words, code),
+            Task::Usb { dev, yes } => self.gate.answer_usb(name, words, dev.claim, yes),
+            Task::Key { act, key } => {
+                let [rc, key @ ..] = self.gate.ssh_key(name, words, act, key);
+                held = key;
+                rc as u32
+            }
+            _ => self.gate.login(name, words),
+        };
         wipe(&mut words);
+        match task {
+            Task::Usb { dev, yes } => {
+                self.told_usb(rc, dev, yes);
+                return false;
+            }
+            Task::Key { act, .. } => {
+                self.told_key(rc, act, &unpack_key(&held));
+                return false;
+            }
+            _ => {}
+        }
         match rc {
             status::STARTED => {
                 // New user, new terminal. Drop the previous history, size, and mode.

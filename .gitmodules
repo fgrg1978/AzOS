@@ -3,7 +3,7 @@
 # that no clone or `git submodule update` pulls it by accident.
 # tools/build/third_party_fetch.sh is the one way in: it checks the tree out at its
 # path (never inside iCloud Drive), at the gitlink, and verifies it; the gate
-# row `third_party: submodule == pin` (tools/lint/lx_license_lint.py --pin) holds
+# row `third_party: submodule == pin` (tools/lint/third_party_lint.py --pin) holds
 # every entry here to its gitlink and checkout. `tag` is the upstream tag the
 # commit carries (fetched by name, verified to peel to the gitlink); a tree
 # pinned to a commit of a branch has none.
@@ -19,10 +19,10 @@
 	update = none
 	tag = v11.4.1-binary
 
-# Linux (GPL-2.0-only), the kernel.org stable tree: the crates/drivers/lx/ layer's modules
-# are built against it (fetched sparse). Its tag is also the module
-# `vermagic` release (this tag is its one record); changing it is an
-# "Lbump" (every validated module row re-runs).
+# Linux (GPL-2.0-only), the kernel.org stable tree: the kernels of vsbench's
+# Linux column are built from it (tools/build/lx_kbuild/run.sh), and two native
+# drivers cite its register headers. Fetched sparse. No part of it enters an
+# AzOS image.
 [submodule "third_party/linux"]
 	path = third_party/linux
 	url = https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
@@ -39,16 +39,6 @@
 	shallow = true
 	update = none
 	tag = v9.6.1
-
-# relibc (Redox's libc, MIT), a commit of `master` (its last tag, 0.6.0, is a
-# 2020 tree unrelated to the current library): `make relibc`, patched by
-# userspace/lib/relibc-azos. Its own submodule dlmalloc-rs is fetched at the
-# commit relibc's tree records; openlibm is not (relibc's `math_libm`).
-[submodule "third_party/relibc"]
-	path = third_party/relibc
-	url = https://gitlab.redox-os.org/redox-os/relibc.git
-	shallow = true
-	update = none
 
 # U-Boot (GPL-2.0+): the S-mode U-Boot of the riscv64 netboot row
 # (tools/gate/netboot/uboot_build.sh). The GitHub mirror of source.denx.de.

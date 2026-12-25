@@ -39,11 +39,6 @@ const PERIPHERALS: &[&str] = &[
     "sony,imx219",
 ];
 
-#[cfg(feature = "foreign")]
-const FOREIGN_FIXTURES: &[&str] = &["azos,lx-test", "azos,lx-xz"];
-#[cfg(not(feature = "foreign"))]
-const FOREIGN_FIXTURES: &[&str] = &[];
-
 /// Names the old substring rule took for peripherals; kept only for the canary.
 const BARE_TOKENS: &[&str] = &["uart", "serial", "rtc", "gpio", "i2c", "pwm", "wdt", "pinctrl", "thermal"];
 
@@ -53,7 +48,6 @@ pub fn dt_role<'a>(list: impl Iterator<Item = &'a str>) -> DtRole {
     for (i, c) in list.enumerate() {
         master |= MASTERS.iter().any(|t| c.contains(t));
         let listed = PERIPHERALS.contains(&c)
-            || FOREIGN_FIXTURES.contains(&c)
             || (cfg!(feature = "dt-bare-token-canary") && BARE_TOKENS.iter().any(|t| c.contains(t)));
         peripheral |= listed && (i == 0 || cfg!(feature = "dt-fallback-canary"));
     }

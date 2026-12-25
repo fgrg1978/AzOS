@@ -5,7 +5,6 @@
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
 crates/drivers/block/src/ahci_boot.rs	1
-crates/drivers/dma/src/registry.rs	7
 crates/drivers/virtio/src/virtio/blk.rs	35
 crates/drivers/virtio/src/virtio/gpu.rs	18
 crates/drivers/virtio/src/virtio/input.rs	17

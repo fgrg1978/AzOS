@@ -81,6 +81,7 @@ pub use azos_devhost::adc_host;
 pub mod memctl;
 pub mod keys;
 pub mod first_user;
+pub mod device_answer;
 mod login_proof;
 /// The envelope rule of the effects a task asks for (`mic`, `cam`).
 pub use azos_devhost::effect;
@@ -136,18 +137,15 @@ pub mod kcall;
 pub mod schedctl;
 /// Which ring-3 task commands each wheel; its exit stops them.
 pub use azos_devhost::motor_commander;
-#[cfg(feature = "module-loader")]
+#[cfg(feature = "az-modules")]
 pub mod module_ops;
 /// The module window: exact placement for a module host's modules.
 pub mod module_window;
-#[cfg(feature = "module-loader")]
+#[cfg(feature = "az-modules")]
 pub mod module_tokens;
-/// The build-time digest of a module's relocated text (host-tested).
-#[cfg(feature = "module-loader")]
+/// What a digest mismatch of a module's relocated text does (host-tested).
+#[cfg(feature = "az-modules")]
 pub mod module_postreloc;
-/// Which modules an admitted device justifies (host-tested).
-#[cfg(feature = "module-loader")]
-pub mod module_map;
 // What the motor and robot-sensor syscalls see without the Robot domain.
 #[cfg(not(feature = "use-robot"))]
 pub use azos_devhost::no_robot;

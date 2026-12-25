@@ -110,7 +110,7 @@ config PANIC_STOP_WAIT_US
 config CRASHDUMP
     # cargo-feature: crashdump
     bool "Crash dump: a minidump of every ring-3 task a fault kills"
-    default n if HWCLASS_EMBEDDED
+    default n if HWCLASS_EMBEDDED || SECURITY_CONFIDENTIAL
     default y
     help
       A ring-3 task that a fault kills (page fault it cannot resolve, illegal
@@ -137,6 +137,10 @@ config CRASHDUMP
       `why crash <tid>` prints a dump (userspace/services/why), reading the
       files beneath the read-only root directory its row holds. A kernel
       panic is not a dump: it keeps /fat/CRASH.LOG.
+
+      Off in the Confidential posture: registers and stack are the program's
+      memory, and a file outlives it. A fault there leaves the Log record
+      (task, status) alone, and no core file.
 
       Cost: CRASHDUMP_RING x (a few KiB) of .bss, one page-table walk and
       one fixed-size copy per killed task. Nothing on any other path.

@@ -34,6 +34,8 @@ pm-partition-canary = []
 suspend-effect-gate-canary = []
 # Likewise: the ring-3 drivers are not told (`a_busy_driver_refuses_suspend` must FAIL).
 suspend-skips-notice-canary = []
+# Likewise: the storage step runs after the ring-3 drivers are told (`storage_held_before_drivers_stop` must FAIL).
+suspend-storage-late-canary = []
 
 [dependencies]
 # The PM block's registers (pm_wdt) are reached through the driver kit.

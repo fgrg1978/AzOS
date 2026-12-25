@@ -7,10 +7,8 @@
 crates/drivers/usb/src/dwc2.rs	3
 crates/drivers/usb/src/hw.rs	6
 crates/drivers/usb/src/ring3/bridge.rs	3
-crates/drivers/usb/src/ring3/layout.rs	4
 crates/drivers/usb/src/ring3/port.rs	3
 crates/drivers/usb/src/usbcore/hc.rs	6
 crates/drivers/usb/src/usbcore/mod.rs	4
 crates/drivers/usb/src/xhci/controller.rs	2
 kernel/src/boot/usb.rs	7
-kernel/src/boot/usb_ring3.rs	1

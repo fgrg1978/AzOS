@@ -9,7 +9,7 @@
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Lent, Reader, Wire, Writer};
-use azos_rings::region::{atomic_at, RegionWord};
+use azos_rings::region::{RingHead, SharedWords};
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// The interface id (ASCII "INPT").
@@ -59,42 +59,36 @@ pub struct Warrant;
 /// One holder's event region: an `SpscRing` of [`RING_SLOTS`]. The server produces.
 pub struct EventRing;
 
-/// Shared region at `base`: one page, 64-byte aligned, zeroed. Named offsets sit in its first lines.
-fn cell<T: RegionWord>(base: usize, off: usize) -> &'static T {
-    atomic_at(base, off)
-}
-
 // Head-line words the ring leaves free. The head index is the first word.
 const CLOSED_OFF: usize = 8;
 const DROPS_OFF: usize = 12;
 
 impl EventRing {
-    fn word(base: usize, off: usize) -> &'static AtomicU32 {
-        cell(base, off)
-    }
-
-    /// Stop writing the ring at `base`. Call after the last event is published and before the region is released.
-    pub fn close(base: usize) {
-        Self::word(base, CLOSED_OFF).store(1, Ordering::Release);
+    /// Stop writing the ring. Call after the last event is published and before the region is released.
+    pub fn close(head: RingHead<'_>) {
+        head.word::<AtomicU32, CLOSED_OFF>().store(1, Ordering::Release);
     }
 
     /// Whether the server has stopped writing, whatever the reason (`azos_abi::reserved::CLOSED_LINK_CUT` and its neighbours).
     /// Once this is true, a drain sees every earlier event, and after it every key and button is up: no release event comes.
-    pub fn closed(base: usize) -> bool {
-        Self::word(base, CLOSED_OFF).load(Ordering::Acquire) != 0
+    pub fn closed(head: RingHead<'_>) -> bool {
+        head.word::<AtomicU32, CLOSED_OFF>().load(Ordering::Acquire) != 0
     }
 
-    pub fn drop_one(base: usize) {
-        let w = Self::word(base, DROPS_OFF);
+    pub fn drop_one(head: RingHead<'_>) {
+        let w = head.word::<AtomicU32, DROPS_OFF>();
         w.store(w.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
     /// Moves when events for this ring were lost since the grant, here or in the drivers' stream: what is held down may be
     /// out of step. Wraps.
-    pub fn drops(base: usize) -> u32 {
-        Self::word(base, DROPS_OFF).load(Ordering::Acquire)
+    pub fn drops(head: RingHead<'_>) -> u32 {
+        head.word::<AtomicU32, DROPS_OFF>().load(Ordering::Acquire)
     }
 }
+
+/// The first line of a [`TrustedPage`].
+pub type TrustedHead<'m> = SharedWords<'m, 64>;
 
 /// One read-only page, the server the only writer. [`TrustedPage::count`] moves when the attention chord is pressed.
 pub struct TrustedPage;
@@ -103,20 +97,20 @@ const SAK_COUNT_OFF: usize = 0;
 const SAK_AT_OFF: usize = 8;
 
 impl TrustedPage {
-    pub fn record(base: usize, now_ns: u64) {
-        cell::<AtomicU64>(base, SAK_AT_OFF).store(now_ns, Ordering::Relaxed);
-        let c = cell::<AtomicU32>(base, SAK_COUNT_OFF);
+    pub fn record(head: TrustedHead<'_>, now_ns: u64) {
+        head.word::<AtomicU64, SAK_AT_OFF>().store(now_ns, Ordering::Relaxed);
+        let c = head.word::<AtomicU32, SAK_COUNT_OFF>();
         c.store(c.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
     }
 
     /// Chords since the server started. Wraps.
-    pub fn count(base: usize) -> u32 {
-        cell::<AtomicU32>(base, SAK_COUNT_OFF).load(Ordering::Acquire)
+    pub fn count(head: TrustedHead<'_>) -> u32 {
+        head.word::<AtomicU32, SAK_COUNT_OFF>().load(Ordering::Acquire)
     }
 
     /// Monotonic nanoseconds of the last chord, or 0. Read after [`TrustedPage::count`].
-    pub fn at_ns(base: usize) -> u64 {
-        cell::<AtomicU64>(base, SAK_AT_OFF).load(Ordering::Relaxed)
+    pub fn at_ns(head: TrustedHead<'_>) -> u64 {
+        head.word::<AtomicU64, SAK_AT_OFF>().load(Ordering::Relaxed)
     }
 }
 

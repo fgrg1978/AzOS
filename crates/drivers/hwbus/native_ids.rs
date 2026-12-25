@@ -3,7 +3,7 @@
 //! Native id lines this image keeps (`<driver> <selector> [boot] [dma[=A|B]] [if=A|B]`), the per-driver records they
 //! make, and a selector's Rust literal. A line whose `if=` symbols are all off is left out. `dma`: the driver maps every
 //! page its device reaches through its DMA domain (`DmaDomain::map` before the device starts, `DmaDomain::enable` before
-//! it runs); `dma=A|B` declares it only when one of the symbols is on. A foreign environment refuses an id this table holds.
+//! it runs); `dma=A|B` declares it only when one of the symbols is on.
 
 use std::collections::BTreeMap;
 use std::fs;

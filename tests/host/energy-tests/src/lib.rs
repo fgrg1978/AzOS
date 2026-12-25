@@ -46,6 +46,22 @@ mod util {
         assert_eq!(y_pow(u64::MAX), 0);
     }
 
+    /// Mutant `util-words-lose-running`.
+    #[test]
+    fn state_survives_its_words() {
+        assert_eq!(UtilState::ZERO.words(), [0; UtilState::WORDS]);
+        for tr in [UtilTracker::window(1_000), UtilTracker::pelt(1_000)] {
+            let mut st = tr.new_state(7);
+            for (at, on) in [(1_100, true), (1_900, false), (2_300, true), (9_999, true), (12_345, false), (12_400, true)] {
+                tr.set_running(&mut st, at, on);
+                let mut w = st.words();
+                assert_eq!(w[UtilState::WORDS - 1] >> 32, 0, "the store's half of the last word is used");
+                w[UtilState::WORDS - 1] |= 0xdead_beef << 32;
+                assert_eq!(UtilState::from_words(w), st);
+            }
+        }
+    }
+
     #[test]
     fn zero_state_reads_idle() {
         for tr in both() {

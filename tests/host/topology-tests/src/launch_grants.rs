@@ -125,6 +125,25 @@ fn the_built_in_launch_grants_parse() {
     assert!(seen > 0, "the built-in topology holds no launch grant");
 }
 
+/// One table of packages for the whole process: the tests that fill it take turns.
+static PACKAGE_TABLE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn package(n: usize) -> [u8; 32] {
+    let mut id = [0xAC; 32];
+    id[..8].copy_from_slice(&n.to_le_bytes());
+    id
+}
+
+fn mint_package(tid: u32, n: usize) -> Option<crate::cap::Cap<crate::cap::targets::Launch>> {
+    use crate::cap_seed::{seed_one_cap_outcome, SeedOutcome};
+    let target = format!("pkg.{}", package(n).iter().map(|b| format!("{b:02x}")).collect::<String>());
+    match seed_one_cap_outcome(tid, CapKind::Node, CapPerms::EXEC, &target) {
+        SeedOutcome::Minted(h) => Some(crate::cap::Cap::from_raw(h)),
+        SeedOutcome::Refused => None,
+        o => panic!("{o:?}"),
+    }
+}
+
 /// **A package grant mints EXEC on the package's own resource.** The
 /// resource carries `PACKAGE_RESOURCE`, so no image name collides with it; the
 /// same id is the same resource however many rows name it; the table holds
@@ -133,39 +152,27 @@ fn the_built_in_launch_grants_parse() {
 ///
 /// **Canary.** Make `launch_grant_cap` intern a package id as an image name's
 /// slot (drop `PACKAGE_RESOURCE`): the bit assertion goes red.
+/// Mutant `launch-held-row-freed`.
 #[test]
 fn a_package_grant_mints_on_the_packages_own_resource() {
-    use crate::cap::targets;
-    use crate::cap_seed::{seed_one_cap_outcome, SeedOutcome};
     use crate::launch_cap::{launch_resource_of, package_resource_of, MAX_LAUNCH_PACKAGES, PACKAGE_RESOURCE};
-    use azos_abi::cap::CapKind;
+    let _table = PACKAGE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
 
     let tid = crate::cap_seed_bridge_tests::fresh_tid();
-    let id_of = |n: u8| {
-        let mut id = [0u8; 32];
-        id[0] = 0xAC;
-        id[1] = n;
-        id
-    };
-    let target = |n: u8| format!("pkg.{}", id_of(n).iter().map(|b| format!("{b:02x}")).collect::<String>());
-    assert_eq!(package_resource_of(&id_of(0)), None, "a package no row names has no resource");
+    assert_eq!(package_resource_of(&package(0)), None, "a package no row names has no resource");
 
-    let mint = |n: u8| match seed_one_cap_outcome(tid, CapKind::Node, CapPerms::EXEC, &target(n)) {
-        SeedOutcome::Minted(h) => Some(crate::cap::Cap::<targets::Launch>::from_raw(h)),
-        SeedOutcome::Refused => None,
-        o => panic!("{o:?}"),
-    };
-    let first = mint(0).expect("a package grant is minted");
+    let first = mint_package(tid, 0).expect("a package grant is minted");
     let r = crate::cap_store::get(tid, first, CapPerms::EXEC).expect("it resolves with EXEC");
     assert_ne!(r & PACKAGE_RESOURCE, 0, "a package resource is told from an image's");
-    assert_eq!(package_resource_of(&id_of(0)), Some(r));
-    assert_eq!(launch_resource_of(target(0).as_bytes()), None, "and it is no image name");
+    assert_eq!(package_resource_of(&package(0)), Some(r));
+    let spelled = format!("pkg.{}", package(0).iter().map(|b| format!("{b:02x}")).collect::<String>());
+    assert_eq!(launch_resource_of(spelled.as_bytes()), None, "and it is no image name");
 
-    let again = mint(0).expect("the same id again");
+    let again = mint_package(tid, 0).expect("the same id again");
     assert_eq!(crate::cap_store::get(tid, again, CapPerms::EXEC), Ok(r), "one id, one resource");
 
-    for n in 1..MAX_LAUNCH_PACKAGES as u8 {
-        assert!(mint(n).is_some(), "package {n} fits the table");
+    for n in 1..MAX_LAUNCH_PACKAGES {
+        assert!(mint_package(tid, n).is_some(), "package {n} fits the table");
     }
     let table_full = || {
         let want = [CapKind::Node.denial_code() as u64, azos_decision::numbers::DenialWhy::LaunchTableFull.code(), 0];
@@ -176,9 +183,66 @@ fn a_package_grant_mints_on_the_packages_own_resource() {
         n
     };
     crate::assert_recorded(table_full(), 0, "a grant that fits leaves no refusal");
-    assert!(mint(MAX_LAUNCH_PACKAGES as u8).is_none(), "past the table the grant is not minted");
+    assert!(mint_package(tid, MAX_LAUNCH_PACKAGES).is_none(), "past the table the grant is not minted");
     crate::assert_recorded(table_full(), 1, "and the refusal is recorded against the task");
-    assert_eq!(package_resource_of(&id_of(MAX_LAUNCH_PACKAGES as u8)), None);
+    assert_eq!(package_resource_of(&package(MAX_LAUNCH_PACKAGES)), None);
+    crate::cap_store::reset(tid);
+}
+
+/// **The last grant on a package gives its row back.** The next package takes it under a number no other package had, so the old
+/// number, kept by a caller, names neither.
+///
+/// Mutants `launch-row-kept` and `launch-number-reused`.
+#[test]
+fn ended_grant_frees_its_row() {
+    use crate::launch_cap::{package_resource_of, MAX_LAUNCH_PACKAGES};
+    let _table = PACKAGE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (held, gone) = (crate::cap_seed_bridge_tests::fresh_tid(), crate::cap_seed_bridge_tests::fresh_tid());
+    let last = 1000 + MAX_LAUNCH_PACKAGES;
+
+    let cap = mint_package(gone, 1000).expect("room");
+    let old = crate::cap_store::get(gone, cap, CapPerms::EXEC).expect("resolves");
+    for n in 1001..last {
+        assert!(mint_package(held, n).is_some(), "package {n} fits the table");
+    }
+    assert!(mint_package(held, last).is_none(), "every row is held");
+
+    crate::cap_store::reset(gone);
+    let cap = mint_package(held, last).expect("the row of the grant that ended");
+    let new = crate::cap_store::get(held, cap, CapPerms::EXEC).expect("resolves");
+    assert_ne!(new, old, "a number was given to two packages");
+    assert_eq!((package_resource_of(&package(last)), package_resource_of(&package(1000))), (Some(new), None));
+    for n in 1001..last {
+        assert!(package_resource_of(&package(n)).is_some(), "package {n} is held and lost its row");
+    }
+    crate::cap_store::reset(held);
+}
+
+/// **A row is not freed under a grant being minted on it**, nor under one minted while the tables were being read.
+///
+/// Mutants `launch-minting-ignored` and `launch-late-grant-ignored`.
+#[test]
+fn new_grant_keeps_its_row() {
+    use crate::launch_cap::{package_resource_of, __free_packages_for_tests, __grant_package_for_tests};
+    let _table = PACKAGE_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    let tid = crate::cap_seed_bridge_tests::fresh_tid();
+
+    let number = __grant_package_for_tests(package(2000), |number| {
+        __free_packages_for_tests(|| {});
+        assert_eq!(package_resource_of(&package(2000)), Some(number), "freed before its capability was in a table");
+        number
+    });
+    assert!(number.is_some());
+
+    __free_packages_for_tests(|| {
+        let cap = mint_package(tid, 2000).expect("room");
+        assert_eq!(crate::cap_store::get(tid, cap, CapPerms::EXEC).ok(), number, "the row was still the package's");
+    });
+    assert_eq!(package_resource_of(&package(2000)), number, "freed under a grant the reading missed");
+
+    crate::cap_store::reset(tid);
+    __free_packages_for_tests(|| {});
+    assert_eq!(package_resource_of(&package(2000)), None);
 }
 
 /// **The conformance row lends one child, `abitest`'s:** `ABICHILD.ELF`'s grant says `transfer`, which its check of a lent Domain
@@ -221,4 +285,55 @@ fn ntest_children_receive_only_the_parents_call_right() {
         .map(|c| (c.perms, c.transfer)).collect();
     assert_eq!(meet, [(CapPerms::RW, true)]);
     assert!(topo.caps_of(autorun).iter().any(|c| c.perms == CapPerms::EXEC && c.target.as_str() == "NTEST.ELF" && !c.transfer));
+}
+
+/// **The file and stream checks have a row of their own, with nothing above what they name:** two write trees, each one directory,
+/// and a network of three ports; no `/`, no launch and nothing lent. The `autorun` row starts it and gains neither tree, and the
+/// test images carry the directory the second tree names.
+///
+/// Mutants: `ntfiles-holds-the-volume`, `ntfiles-dials-any-port`.
+#[test]
+fn ntfiles_row_is_narrow() {
+    use azos_topology::builder::{PRIVATE_SCRATCH, SCRATCH_ROOT};
+    let topo = default_minimal();
+    let Some(row) = topo.tasks().iter().find(|t| t.name.as_str() == "NTFILES.ELF") else {
+        assert!(!(cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_NTFILES), "the NTFILES.ELF row is missing");
+        return;
+    };
+    let scratch = if PRIVATE_SCRATCH { "/tmp/ntest.d" } else { core::str::from_utf8(SCRATCH_ROOT).unwrap() };
+    let own: Vec<(CapKind, CapPerms, &str, bool)> =
+        topo.caps_of(row).iter().map(|c| (c.kind, c.perms, c.target.as_str(), c.transfer)).collect();
+    assert_eq!(own, [
+        (CapKind::Node, CapPerms::RW, scratch, false),
+        (CapKind::Node, CapPerms::RW, "/fat/NTEST.D", false),
+        (CapKind::Net, CapPerms::RW, "connect>*:7340-7342+listen:7340-7341", false),
+    ]);
+    assert!(topo.receives_of(row).is_empty(), "nothing is lent to it");
+    let autorun = topo.tasks().iter().find(|t| t.name.as_str() == "autorun").expect("the autorun row");
+    let held = topo.caps_of(autorun);
+    assert!(held.iter().any(|c| c.perms == CapPerms::EXEC && c.target.as_str() == "NTFILES.ELF" && !c.transfer));
+    assert!(!held.iter().any(|c| c.target.as_str() == "/fat/NTEST.D" || c.target.as_str() == "/tmp/ntest.d"));
+    let images = include_str!("../../../../mk/images.mk");
+    assert!(images.contains("mmd -i $@ ::NTEST.D)"), "no image carries the directory");
+    assert_eq!(images.lines().filter(|l| *l == "\t$(ntest_dir)").count(), 3, "one recipe per ISA makes it");
+}
+
+/// **A program finds the scratch of every row it may start:** the loader makes them before the `autorun` program runs, on a volume
+/// that may carry no component manager, and no scratch of a row that program cannot start.
+///
+/// Mutant: `autorun-makes-own-scratch-alone`.
+#[test]
+fn started_rows_have_scratch() {
+    use azos_topology::builder::{scratch_of, scratches_for};
+    let topo = default_minimal();
+    for row in topo.tasks() {
+        let starts = |name: &str| topo.caps_of(row).iter().any(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target.as_str() == name);
+        let mut want: Vec<&[u8]> = scratch_of(&topo, row).into_iter().collect();
+        want.extend(topo.tasks().iter().filter(|r| starts(r.name.as_str())).filter_map(|r| scratch_of(&topo, r)));
+        assert_eq!(scratches_for(&topo, row).collect::<Vec<_>>(), want, "{}", row.name.as_str());
+    }
+    let autorun = topo.tasks().iter().find(|t| t.name.as_str() == "autorun").expect("the autorun row");
+    let made = scratches_for(&topo, autorun).any(|d| d == b"/tmp/ntest.d");
+    let shipped = cfg!(feature = "ipc-endpoint-canary") && azos_limits::USERSPACE_NTFILES && azos_topology::builder::PRIVATE_SCRATCH;
+    assert_eq!(made, shipped, "the scratch of NTFILES.ELF, which the autorun program starts");
 }

@@ -3,35 +3,69 @@
 //! Builtins, then applets, then images in the shell’s search directory.
 //! The child's profile and topology are taken from the image bytes.
 
+use azos_abi::cap::DirRights;
+
 /// Longest absolute path the shell builds.
 pub const PATH_MAX: usize = 128;
 /// Multicall image for the small tools.
 pub const TOOLBOX: &[u8] = b"/fat/TOOLBOX.ELF";
 /// Basic utilities image (`azos_coreutils`).
 pub const COREUTIL: &[u8] = b"/fat/COREUTIL.ELF";
+/// The image of every command from uutils, where they share one (Kconfig `UUTILS_ONE`).
+pub const UUTILS: &[u8] = b"/fat/UUTILS.ELF";
 /// Image search directory of the native shell.
 pub const IMAGE_DIR: &[u8] = b"/fat";
 
 /// Names `TOOLBOX.ELF` dispatches from `argv[0]`. Core utilities come from `COREUTIL.ELF`.
 pub const APPLETS: &[&[u8]] = &[
-    b"args", b"beep", b"cat", b"clock", b"echo", b"false", b"fsck", b"hold", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sensors", b"sleep", b"spin", b"swapoff", b"swapon", b"true", b"vm", b"wc", b"window",
+    b"args", b"beep", b"clock", b"echo", b"fsck", b"hold", b"host", b"input", b"inspect", b"log", b"ls", b"ntp", b"ps", b"sensors", b"sleep", b"spin", b"swapoff", b"swapon", b"vm", b"wc", b"window",
     b"yes",
 ];
 
+/// The commands from uutils: the name, its own image (Kconfig `UUTILS_EACH`), and whether it opens files.
+pub const COMMANDS: &[(&[u8], &[u8], bool)] = &[
+    (b"basename", b"/fat/BASENAME.ELF", false),
+    (b"cat", b"/fat/CAT.ELF", true),
+    (b"dirname", b"/fat/DIRNAME.ELF", false),
+    (b"false", b"/fat/FALSE.ELF", false),
+    (b"pwd", b"/fat/PWD.ELF", false),
+    (b"true", b"/fat/TRUE.ELF", false),
+];
+
+/// The image of a command from uutils, in the shape `one` says.
+pub fn command_image(name: &[u8], one: bool) -> Option<&'static [u8]> {
+    COMMANDS.iter().find(|c| c.0 == name).map(|c| if one { UUTILS } else { c.1 })
+}
+
+/// What a program started as `name` from `image` may do in the folder it is lent. `None`: it opens nothing, and is lent none.
+pub fn folder_rights(image: &[u8], name: &[u8]) -> Option<DirRights> {
+    let of_name = |c: &&(&[u8], &[u8], bool)| image == UUTILS && c.0 == name;
+    match COMMANDS.iter().find(|c| c.1 == image || of_name(c)) {
+        Some((_, _, false)) => None,
+        _ if image == COREUTIL => Some(DirRights::WORK),
+        _ => Some(DirRights::VIEW),
+    }
+}
+
+/// `pwd`, with nothing but the options that ask for the path itself: a program works in its folder as in its root, so only the
+/// shell can say where that is.
+pub fn asks_where(words: &[&[u8]]) -> bool {
+    words.split_first().is_some_and(|(name, options)| {
+        *name == b"pwd" && options.iter().all(|o| matches!(*o, b"-L" | b"-P" | b"--logical" | b"--physical"))
+    })
+}
+
 /// Image an applet runs from, or `None` when `name` is not an applet.
 pub fn applet_image(name: &[u8]) -> Option<&'static [u8]> {
-    if APPLETS.iter().any(|a| *a == name) {
+    if let Some(image) = command_image(name, azos_limits::UUTILS_ONE) {
+        Some(image)
+    } else if APPLETS.iter().any(|a| *a == name) {
         Some(TOOLBOX)
     } else if azos_coreutils::is_tool(name) {
         Some(COREUTIL)
     } else {
         None
     }
-}
-
-/// Whether `name` is an applet of `TOOLBOX.ELF` or `COREUTIL.ELF`.
-pub fn is_applet(name: &[u8]) -> bool {
-    applet_image(name).is_some()
 }
 
 /// Why a name or path did not resolve.

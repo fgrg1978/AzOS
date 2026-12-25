@@ -3,9 +3,7 @@
 //! Monotonic ticks since reset, never wall time. Nothing steers this counter,
 //! and a reading does not compare across a reboot. Units are platform-defined
 //! ([`TIMER_FREQ`] converts). Tests shim this crate so flight-recorder bytes
-//! stay stable. [`set_watchdog_armed_ms`] (`azos_wdt`) and
-//! [`set_console_stranded`] (`azos_console::uart`) are the only writers of
-//! the two words other crates publish here.
+//! stay stable.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -16,6 +14,7 @@ use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Interrupts};
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
+pub mod awake;
 pub mod nohz;
 pub mod source;
 pub mod timer_arm;
@@ -76,6 +75,48 @@ pub fn deadline_after_ms(ms: u64) -> u64 {
 #[inline]
 pub fn now_ms() -> u64 {
     source::now_ms(&SOURCE)
+}
+
+static AWAKE: awake::Awake = awake::Awake::new();
+
+/// [`now`] without the time the machine was suspended: the clock of a rule that calls something dead after a silence. It stands while a
+/// suspend freezes every row, and runs in a partial wake. Not for a deadline: the timer does not follow it.
+#[inline]
+pub fn awake_now() -> u64 {
+    if azos_limits::SUSPEND_FREEZER { AWAKE.read(now) } else { now() }
+}
+
+/// [`awake_now`] for a caller that read the counter with interrupts masked, and still has them so.
+#[inline]
+pub fn awake_at(ticks: u64) -> u64 {
+    if azos_limits::SUSPEND_FREEZER { AWAKE.at(ticks) } else { ticks }
+}
+
+/// Milliseconds of [`awake_now`], truncated.
+#[inline]
+pub fn awake_now_ms() -> u64 {
+    source::ticks_to_ms(awake_now(), SOURCE.hz())
+}
+
+/// [`now`] value up to which the last suspend reaches: `u64::MAX` during one, 0 before the first. An order given before it is void.
+#[inline]
+pub fn slept_until() -> u64 {
+    if azos_limits::SUSPEND_FREEZER { AWAKE.slept_until() } else { 0 }
+}
+
+/// Every row is frozen, on the one CPU online. The freezer only.
+pub fn machine_sleeps() {
+    // Masked: a stamp taken between the counter and the word would lie ahead of a clock that stands.
+    let prev = ARCH.disable_all();
+    AWAKE.sleep(now());
+    ARCH.restore(prev);
+}
+
+/// Rows run again, some or all. The freezer and the suspend sequence only.
+pub fn machine_wakes() {
+    let prev = ARCH.disable_all();
+    AWAKE.wake(now());
+    ARCH.restore(prev);
 }
 
 /// [`now`] as vDSO nanoseconds (`azos_abi::sensor_sample`). 0 stays 0: unknown.
@@ -182,6 +223,25 @@ fn record(cpu: usize) -> Option<&'static AtomicU64> {
 /// Last value each hart programmed ([`timer_arm::NOT_ARMED`] until the first arm).
 static PROGRAMMED: [AtomicU64; ARM_HARTS] = [const { AtomicU64::new(timer_arm::NOT_ARMED) }; ARM_HARTS];
 
+static RAMP_END: timer_arm::RampEnd = timer_arm::RampEnd::new();
+
+/// The clock discipline publishes under its IRQ-saving lock, in counter ticks.
+/// Zero clears the bound; otherwise this CPU's comparator is advanced if needed.
+pub fn set_clock_ramp_end(end: u64) {
+    // percpu-hint: the discipline's lock masks interrupts
+    RAMP_END.publish(end, ARCH.hart_id(), |end| { arm_if_earlier(end); });
+}
+
+/// CPU `from` stops: `to` ends the pending ramp. `true` when the caller must ring `to`.
+pub fn clock_ramp_leaves(from: usize, to: usize) -> bool {
+    RAMP_END.leaves(from, to)
+}
+
+/// The pending ramp's end in counter ticks, or zero.
+pub fn clock_ramp_end() -> u64 {
+    RAMP_END.get()
+}
+
 /// The only comparator write: `stimecmp` or SBI `set_timer` (riscv64),
 /// `CNTV_CVAL_EL0` (aarch64), TSC deadline (x86_64). `_hart` is unused.
 /// Only [`program`] and [`arm_if_earlier`] may call it. Another caller lets a sleeper skip an arm.
@@ -192,19 +252,22 @@ fn set_timer(_hart: u32, time: u64) {
 
 /// Program `next` and record it. Skip the write when the record already
 /// matches (block-then-idle computes the same instant twice). `stopped`
-/// marks a stopped tick ([`tick_stopped`]); `false` ends one.
+/// marks a stopped tick ([`tick_stopped`]); `false` ends one. `fired`: the
+/// timer interrupt asks ([`timer_arm::must_write`]). Returns the
+/// actual deadline, including the clock ramp's bound.
 #[inline]
-fn program(next: u64, stopped: bool) {
+fn program(next: u64, stopped: bool, fired: bool) -> u64 {
     // Mask before the hart id is read. A tick between the two would file
     // this hart's write under another hart's slot.
     let prev = ARCH.disable_all();
     let cpu = ARCH.hart_id();
+    let next = RAMP_END.bound(cpu, next, now, tick_period);
     if let Some(flag) = STOPPED.get(cpu) {
         flag.store(stopped, Ordering::Relaxed);
     }
     match record(cpu) {
         Some(slot) => {
-            if slot.load(Ordering::Relaxed) != next {
+            if timer_arm::must_write(slot.load(Ordering::Relaxed), next, fired) {
                 set_timer(cpu as u32, next);
                 slot.store(next, Ordering::Relaxed);
             }
@@ -212,6 +275,7 @@ fn program(next: u64, stopped: bool) {
         None => set_timer(cpu as u32, next),
     }
     ARCH.restore(prev);
+    next
 }
 
 /// Program `deadline` when it is strictly earlier than the record. Returns
@@ -239,14 +303,14 @@ pub fn arm_if_earlier(deadline: u64) -> bool {
     wrote
 }
 
-/// Program an absolute instant and record it. If the tick may stop, arm
+/// From the timer interrupt: program an absolute instant and record it. If the tick may stop, arm
 /// [`stop_bound`] from now instead of `next`.
 #[inline]
 pub fn program_at(_hart: u32, next: u64) {
     if stop_wanted() {
-        program(now().saturating_add(stop_bound()), true);
+        program(now().saturating_add(stop_bound()), true, true);
     } else {
-        program(next, false);
+        program(next, false, true);
     }
 }
 
@@ -327,17 +391,17 @@ pub fn tick_restart() {
     if tick_stopped() {
         let period_end = now().saturating_add(tick_period());
         let held = programmed();
-        program(if held != timer_arm::NOT_ARMED && held < period_end { held } else { period_end }, false);
+        program(if held != timer_arm::NOT_ARMED && held < period_end { held } else { period_end }, false, false);
     }
     ARCH.restore(prev);
 }
 
 /// Arm the next periodic tick at [`sched_hz_get`] (default 100 Hz).
 pub fn set_next_tick(_hart: u32) {
-    program(now() + tick_period(), false);
+    program(now() + tick_period(), false, false);
 }
 
-/// Earlier of `nearest_deadline` (`azos_sched::nearest_timer_deadline()`,
+/// From the timer interrupt: the earlier of `nearest_deadline` (`azos_sched::nearest_timer_deadline()`,
 /// a `WaitReason::Timer`; `None` is the periodic tick) and one period.
 /// Where the tick may stop, that clamp is [`stop_bound`].
 pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
@@ -345,12 +409,12 @@ pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
         program(timer_arm::next_event(
             now(), nearest_deadline, timer_arm::Cap::IdleKeepalive,
             tick_period(), stop_bound(), 0,
-        ), true);
+        ), true, true);
     } else {
         program(timer_arm::next_event(
             now(), nearest_deadline, timer_arm::Cap::Busy,
             tick_period(), 0, 0,
-        ), false);
+        ), false, true);
     }
 }
 
@@ -440,8 +504,9 @@ const IDLE_HART_CEILING_US: u64 = 60_000_000;
 /// period, folded with the nearest sleeper. Idle with a watchdog keepalive,
 /// or with idle-poll or a stranded console: that bound, folded the same way.
 /// Otherwise the nearest sleeper, or [`IDLE_HART_CEILING_US`] if none (a wake
-/// arrives by IPI or a device interrupt). Saturating: an overflow here would
-/// panic the timer ISR into a reset.
+/// arrives by IPI or a device interrupt). The clock ramp can advance any of
+/// these deadlines. Saturating: an overflow here would panic the timer ISR
+/// into a reset.
 pub fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idle: bool) -> u64 {
     let keepalive = if hart_idle && hart == 0 { idle_keepalive_ticks() } else { None };
     let bound = nohz::idle_bound(
@@ -462,6 +527,5 @@ pub fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idl
         bound.unwrap_or(u64::MAX),
         TIMER_FREQ.saturating_mul(IDLE_HART_CEILING_US) / 1_000_000,
     );
-    program(next, false);
-    next
+    program(next, false, false)
 }

@@ -1,16 +1,15 @@
 # Linux integration
 
-Three separate mechanisms connect AzOS to Linux. They do not share code, and each has its own boundary.
+Two separate mechanisms connect AzOS to Linux. They do not share code, and each has its own boundary.
 
 | Path | What runs | Where | Licence boundary |
 |---|---|---|---|
 | [Linux personality](#path-1-the-linux-personality) | Unmodified static Linux user programs | In the kernel (translation table) or in a ring-3 runtime inside the program's own address space | None: the personality is AzOS code that implements Linux's syscall ABI |
-| [Linux kernel driver slice](#path-2-the-linux-kernel-driver-slice-cratesdriverslx) | Loader for unmodified Linux kernel modules (`.ko`); exercised with a test module, no device class enabled | Ring-3 server processes (`lxsrv`) | GPL-2.0-only code lives only in `crates/drivers/lx/glue/`, `third_party/linux` and the built `.ko` files |
-| [Linux as a guest](#path-3-linux-as-a-guest-under-the-hypervisor) | A guest kernel in a virtual machine | Behind the hypervisor core, with device models in a ring-3 monitor | None: the guest is data in a memory object |
+| [Linux as a guest](#path-2-linux-as-a-guest-under-the-hypervisor) | A guest kernel in a virtual machine | Behind the hypervisor core, with device models in a ring-3 monitor | None: the guest is data in a memory object |
 
-Related pages: [hal.md](hal.md) for the `Hypervisor` trait and the trap layer; [drivers.md](drivers.md) for the hardware bus that matches Linux driver ids and for DMA and interrupt handling.
+Related pages: [hal.md](hal.md) for the `Hypervisor` trait and the trap layer; [drivers.md](drivers.md) for the native drivers.
 
-Paths 1 and 2 compile out: with `PERSONALITY_LINUX`, `PERSONALITY_FOREIGN` and `FOREIGN_DRIVERS_LX` off, `make linux-off-proof` (gate rows `linux off proof`, one per ISA) builds the native microvm system and the same configuration with the three on, and fails on any trace in the native one: a marked symbol or string, a Linux-layer Kconfig value, a volume file with a Linux name, an interpreter or a marked string, and a function that nothing native reaches in the native kernel and only personality code calls in the other (an inlined function counts as called, by the kernels' debug info). A verbatim licence text is no trace; the notice files of the volume list only the components it carries. An exception is a row of `tools/lint/linux_off_proof.tsv` with its owner and reason.
+Path 1 compiles out: with `PERSONALITY_LINUX` and `PERSONALITY_FOREIGN` off, `make linux-off-proof` (gate rows `linux off proof`, one per ISA) builds the native microvm system and the same configuration with both on, and fails on any trace in the native one: a marked symbol or string, a Linux-layer Kconfig value, a volume file with a Linux name, an interpreter or a marked string, and a function that nothing native reaches in the native kernel and only personality code calls in the other (an inlined function counts as called, by the kernels' debug info). A verbatim licence text is no trace; the notice files of the volume list only the components it carries. An exception is a row of `tools/lint/linux_off_proof.tsv` with its owner and reason.
 
 ## Path 1: the Linux personality
 
@@ -89,126 +88,7 @@ The image's userland is a Kconfig choice, `USERLAND`: `native` (our shell and to
 
 The tree holds no third-party Linux program and no image carries one. The programs that exercise the personality are our own: `LXHELLO.ELF` and `LXTHR.ELF` (linked with musl), in gate volumes only. With `PERSONALITY_LINUX` off and `PERSONALITY_FOREIGN` on, as in the native presets of the gate, the kernel has no Linux symbol (gate row `foreign on: the family without Linux`).
 
-## Path 2: the Linux kernel driver slice (`crates/drivers/lx/`)
-
-The mechanism to load unmodified Linux kernel modules into ring-3 server processes, one process per driver class, through a compatibility layer over a pinned Linux tree, exists and is exercised with a test module; no device driver class is enabled yet. A server holds no actuator capability, and no safety decision reads its output. The kernel never links a Linux object.
-
-Source: `crates/drivers/lx/`, `crates/core/relobj`, `crates/core/syscall/src/module_ops.rs`, `userspace/services/lxsrv`, `config/axes/Kconfig.personality`, `tools/build/lx_*`, `tools/lint/lx_license_lint.py`.
-
-### Pieces
-
-| Piece | Path | Role |
-|---|---|---|
-| Pinned tree | `third_party/linux` (a shallow submodule, `update = none`; its `tag` in `.gitmodules`) | A tag of the kernel.org stable tree; the gitlink is its commit. `tools/build/third_party_fetch.sh linux` is the one way to fetch it (shallow and sparse). |
-| Glue | `crates/drivers/lx/glue/lxbase.c`, `crates/drivers/lx/glue/Kbuild` | `lxbase.ko`: the base of the layer, compiled by Linux's own Kbuild against the pinned tree. It exports the Linux symbols the validated modules import and forwards them to the host ABI. GPL-2.0-only. |
-| Host ABI | `crates/drivers/lx/HOST_ABI` | Every symbol `lxsrv` exports to modules: `lxh_alloc`, `lxh_free`, `lxh_hwcap`, and the C string and memory functions. Plain scalars and pointers, no Linux type. |
-| Compatibility base | `crates/drivers/lx/emul` (`lx_emul`) | A `no_std` Rust crate that re-implements the behaviour of Linux core APIs drivers call (allocation, locks, timers, workqueues, RCU, `printk`, the device model, reference counts, the exported-symbol table) with fixed-capacity containers and generation-checked handles. No Linux source is copied. See [Threads in the server](#threads-in-the-server). |
-| Loader | `crates/drivers/lx/loader` (`azos_lx_loader`) | Turns a relocatable `.ko` into code and data a ring-3 server can run: the Kbuild section rules, the `.modinfo` admission, the ring-3 rewrite and the `__ksymtab` exports, over the native relocatable-object loader `crates/core/relobj` (`azos_relobj`). |
-| Kernel half of loading | `crates/core/syscall/src/module_ops.rs` | `DOMAIN_MODULE_VERIFY` and `DOMAIN_MODULE_MAP_X`. |
-| Server | `userspace/services/lxsrv` (`LXSRV.ELF`) | Runs the `lx_emul` loop on its own stacks and clock (`src/tasks.rs`) and the whole module path; its topology row (kernels with the `lx-server` feature) grants one capability, READ on the kernel entropy pool, which keys its allocator. |
-| Module build | `tools/build/lx_kbuild/`, `make lx-kbuild` | Runs Kbuild for riscv64 and aarch64 in a pinned container with no network and the tree mounted read-only; `make lx-kbuild-repro` rebuilds from scratch and requires identical `.ko` hashes. |
-| Device ids | `crates/drivers/lx/DEVICE_SOURCES`, `tools/build/lx_device_table.py` | See [Leaf drivers](#leaf-drivers-and-the-hardware-bus). |
-| Licence lint | `tools/lint/lx_license_lint.py` | See [Licensing of the driver layer](#licensing-of-the-driver-layer). |
-
-### Threads in the server
-
-`lx_emul` runs on one AzOS thread. Kernel threads, the workqueue worker and whatever they call (a probe called from a task included) are stackful cooperative tasks (`crates/drivers/lx/emul/src/sched.rs`): each has its own stack, given by the server (`Env::add_stack`), and gives the hart up only at a block point: `msleep`, `usleep_range`, `schedule`, `schedule_timeout`, `wait_event`, `wait_event_timeout`, `wait_for_completion[_timeout]`, a contended `mutex_lock`, `down`, `flush_workqueue`, `kthread_stop`. A task blocks on the address of the object it waits for, and wake-ups (`wake_up`, `complete`, `mutex_unlock`, `up`, `wake_up_process`, a timeout) run waiters in the order they started waiting; a mutex or semaphore is handed to the first waiter. Timer, RCU and interrupt callbacks run to completion in atomic context, where a sleeping call is refused and counted. The switch saves the callee-saved registers only, one file per ISA (`crates/drivers/lx/emul/src/switch/{riscv64,aarch64,x86_64}.rs`).
-
-The server's loop needs no kernel mechanism of its own: `Env::run_once(now)` runs one pass and returns the next deadline, and the server waits until it. `lxsrv` (`userspace/services/lxsrv/src/tasks.rs`) keeps the environment in a static, so it never moves, gives it four 16 KiB stacks, each an anonymous mapping whose lowest page it unmaps again as a guard (native tasks map at the break, which only grows, so the hole is never reused), takes its time from the vDSO clock (`Clock::set_source`), and sleeps in `SYS_SLEEP_UNTIL` between passes. A server with an interrupt line waits in `SYS_PORT_WAIT` with that deadline instead and hands each interrupt notification to `Env::deliver_irq`. At start `lxsrv` runs three kernel threads and a delayed work item through a contended mutex, a sleep under it eight frames deep, a completion, a wait queue, a completion timeout and `kthread_stop`, and prints one `[LXSRV] tasks:` line with the order they ran in and the sleeps measured on the vDSO clock (gate rows `aarch64 lx: cooperative tasks` and its clock canary). Work items run in one worker task, so an item that sleeps holds up the items behind it, as on an ordered workqueue.
-
-Interrupt lines (`crates/drivers/lx/emul/src/irq.rs`) follow the kernel's mask-until-ACK delivery. At the first `request_irq` or `request_threaded_irq` of a line the server binds it to its port with the Linux irq number as the event key (`PORT_BIND`, `PORT_SRC_IRQ`), once for the life of the server. Each `PORT_EVENT_IRQ` leaves the line masked, and the layer sends `DEVICE_IRQ_ACK` after the primary handler, or after the thread function of an `IRQF_ONESHOT` line, so a level device is not taken again before its thread has quietened it. `disable_irq` only counts a depth, as on Linux: an event that arrives while the line is disabled runs nothing and keeps the line masked, and the `enable_irq` that ends the disable ACKs a level line and replays an edge line's handler in the next pass. A thread function runs on its own task (Linux's `irq/N-name` thread), where it may sleep; `disable_irq`, `synchronize_irq` and `free_irq` wait for it. A freed line stays bound and masked until it is requested again. The layer makes no system call: the server gives it the bind and the ACK as an `IrqChip`.
-
-To Linux the server is one CPU, number 0, with a per-CPU offset of 0 (`crates/drivers/lx/emul/src/percpu.rs`). The spinlock calls raise a preemption count, as on Linux, so a task that sleeps while it holds a spinlock is refused and counted. Each task carries a current word, the address of the `task_struct` the glue allocates for it, which the server installs at every switch into the task (`CurrentOps`). The per-ISA detail and what more than one thread would need are in [lx-driver-slices.md](design/lx-driver-slices.md#3-per-cpu-state-and-current).
-
-### The module path
-
-The loader is three pure steps (`azos_lx_loader` over `azos_relobj`; it allocates nothing and holds no state, and the host tests in `tests/host/lx-loader-tests` run the code the server runs):
-
-1. `Module::parse` checks the header (ELF64, little-endian, `ET_REL`, riscv64 or aarch64) and every section header against the file length.
-2. `Module::layout` places every allocated section in one of two regions: text (`SHF_EXECINSTR`) and data (everything else, `.rodata` included).
-3. `Module::load` copies the bytes, resolves each undefined symbol through the caller's table, and applies relocations.
-
-Modules are compiled with `-mcmodel=medany -mno-relax` (riscv64) or the small code model with `-mgeneral-regs-only` (aarch64), `-fno-pic -fno-common`. That rules out a GOT, a PLT, TLS, IFUNC and the dynamic-linking relocation types, and the loader refuses each by name (`Error::RefusedSection`, `RefusedSymbol`, `UnsupportedReloc`) instead of mis-applying it. A branch that does not reach its target is refused, never truncated. Sections named `.altinstructions` or `.alternative` are refused too. `admit` adds the two checks a Linux loader makes on `.modinfo`: a GPL-compatible licence tag (`license_is_gpl_compatible`) and the exact `vermagic`.
-
-The kernel decides whether bytes may run at all, because this tree's rules forbid the obvious loader: `mmap` refuses `PROT_EXEC`, there is no `mprotect` that adds execute, and every executable is bound to a SHA-256 the build computed.
-
-1. The server reads the module file and hands the file bytes to `DOMAIN_MODULE_VERIFY`. The kernel hashes them and looks the module name up in `MODULE_SHA256`, a table `tools/build/module_hashes.py` generates into the kernel image (the signed artefact). On a match it grants a one-shot token bound to the caller's Domain and address space and to the module's length: any thread of the server may finish the load, a server swapped into the same Domain may not, a second verify replaces an unused token, and it ends with the process, or with its image at an exec. With every slot of `MODULE_TOKENS` held by other hosts the answer is `Busy`: a live token is never evicted; otherwise the refusal is recorded (a count, `REFUSALS` in `module_ops.rs`, and a console line).
-2. The server lays the module out in two anonymous regions (text, data) at the addresses its module window gives them (Kconfig `AZ_MODULE_WINDOW_BASE`, `AZ_MODULE_WINDOW_SIZE`, the range every module host has in its own address space; `azos_lx_loader::Window`: text, data from the next page, one guard page), mapped exactly there with `SYS_MO_MAP` and `MAP_FIXED_NOREPLACE`, which the kernel honours only inside the window and only while the caller holds a live token. It then resolves the module's imports (the host ABI first, then the exports, `__ksymtab`, of modules loaded earlier) and relocates it. The build checks that the window is clear of the break and the vDSO and ends within an aarch64 direct branch (128 MiB) of the lowest user address, so every relocation reaches on all three ISAs.
-3. The server calls `DOMAIN_MODULE_MAP_X` with the token and the text range. The kernel consumes the token, checks the range (inside the module window, at most the verified length rounded up to a page, every page the caller's own private read-write page), and flips it read-write to read-execute one PTE update per page (`vmm::set_user_range_exec`). Data stays read-write and never executable; text is never writable and executable at once.
-4. The server calls the module's init function.
-
-The relocation engine runs in ring 3 because a kernel that relocated would parse untrusted input in supervisor mode. `MODULE_TOKENS` sizes the token table every module host shares (`LX_MODULE_TOKENS`, at most that, is the Linux servers' share and their pins); a token is dropped when its task exits. The two calls exist only with the `module-loader` feature, which the `lx-loader` feature (`FOREIGN_DRIVERS_LX` with `LX_SERVER_SKELETON`: the digest table) and `az-modules` (Kconfig `AZ_MODULES`) turn on.
-
-`LXSRV.ELF` also probes the token rules: a forged token, a range larger than the verified module and a token used twice are each refused. Its test module `LXTEST.KO` is compiled by `make` for both ISAs from this project's own C (`userspace/tests/lxmod/lxtest.c`), with no Linux header.
-
-### Only the build-time table admits a module
-
-A `.ko` loads only if the signed build-time table lists it. There is no second root of trust for module code: no manifest, signing key or runtime list that the kernel consults besides `MODULE_SHA256`. Anonymous memory becomes executable only through `DOMAIN_MODULE_MAP_X`, and `exec` maps only images whose SHA-256 the build computed. The kernel looks the name up exactly (no prefix or case folding) and compares the digest with that row's only (`azos_syscall::module_tokens::verdict`), so a module outside the table is refused even when its bytes equal a listed module's. `tools/build/module_hashes.py` writes the table only from the `NAME=path` pairs the Makefile passes for the modules the build produced, refuses a name listed twice, and leaves out a module that was not produced (`--skip-missing`), so a kernel built without it refuses it too. Adding, removing or changing a module is a kernel rebuild and an update of the signed image ([update.md](update.md)).
-
-The cost is that every new or changed `.ko` needs a kernel rebuild and an image update. The rejected alternative was a module manifest signed with the topology key and checked by the kernel, which would let a module ship without a kernel rebuild. It would make that key a second root of trust for executable code, and the manifest's parser and its rollback rules a second admission path to audit. Linux's equivalent (`CONFIG_MODULE_SIG` with keys on the builtin trusted keyring) admits any module signed by a trusted key; this layer admits only the exact bytes the build hashed.
-
-`tests/host/syscall-tests` holds the verdict to that (`a_ko_outside_the_table_is_refused`, with the gate canary `module-unlisted-canary`, which admits an unlisted name and must turn the test red), and the gate's QEMU rows hold the kernel path: a tampered `LXTEST.KO` or `XZ_DEC.KO` is refused and recorded, and the `lx-verify-canary` kernel, which skips the digest compare for a listed name, turns the tamper row red.
-
-### Modules follow the hardware present
-
-With `LX_MODULE_MAP_PER_ID` a class server loads only what an admitted device justifies. The build writes a module map next to the digest table (`tools/build/lx_module_map.py`, through `module_hashes.py`): each module's class (the hardware bus's Linux match table gives it for a leaf) and its `depends=` from `.modinfo`, dependencies first; a dependency cycle, a dependency that is no module of the set, a built module with no digest row, a leaf that needs another class's leaf, and an import from another module of the set that the importer's `depends=` does not name (each leaf is built against the base's exports alone, so modpost writes no edge for it) fail the build. The bus keeps, per bound device, the leaf module its id came from (`Bus::foreign_modules_wanted`). A device that may master the bus (`Device::may_master_bus`: every PCI function and virtio transport, and a device-tree node with DMA properties or a `compatible` not known to be a peripheral) is never bound to a Linux leaf, whatever a row says: the bus refuses it as "detected, not admitted" (`DeviceAdmission` why 3), and `lx_device_table.py` refuses pci, pciclass and virtio ids as Linux leaf ids, so no such id justifies a module. The kernel works out the server's list (the admitted devices' leaves and what they need, in map order), writes it as one view string per module (`components/<n>/modules/<i>`), and the component manager passes it as the server's arguments, each module with its slot. A list is at most `LX_MODULES_PER_SERVER` modules, the one limit the kernel, the manager and the server size it by. The build refuses a map longer than the kernel's closure holds (`module_map::MAX_MODULES`) and a class whose whole list (every leaf of the class with what it needs) is longer than the limit, so no list is ever cut: dependencies come first, and a cut list would load the base and drop the leaf it is for. Should a list still not fit, the kernel hands the server nothing, counts the refusal, and takes the class's devices back from the bus, each recorded as "detected, not admitted" (`DeviceAdmission` why 5), so none is shown bound to a server that drives nothing; the server loads nothing from an overlong or malformed list.
-
-Every module has a fixed slot in the module window, planned once over the whole set, so a module's relocated text depends only on its own slot and its dependencies' and the post-relocation digest holds for any subset. `DOMAIN_MODULE_VERIFY` refuses, with a recorded refusal, a module that no admitted device of the caller's class justifies (the caller's class is its topology row's `lx_class`) and that is no dependency of one. With `LX_SERVER_PER_DEVICE` a server also serves one device: the first leaf it verifies pins it (a pin is one of `LX_MODULE_TOKENS` slots). The topology has one server row per class, so the bus binds the first device of a Linux class and refuses every other device of that class as "detected, not admitted" (`DeviceAdmission` why 4) rather than showing it bound to a server that never drives it; when the first lets go, the next one binds. Without the option a server loads its class's whole list in map order and the kernel judges the digest and, with the post-relocation digest, the placement.
-
-There is no unload: a module lives as long as its server, and a server's exit is the unload. A module still needs its row in the build-time table, so this narrows what a compromised class server can run; it adds no way to admit a module.
-
-### Module set and symbol discipline
-
-`lxbase.ko` is built first and every other module after it. The rules, in `tools/lint/lx_license_lint.py --ko DIR` over the Kbuild output:
-
-| Rule | Checks |
-|---|---|
-| K1 | Every `.ko` carries a GPL-compatible `license` and `vermagic` equal to the pinned release, `SMP preempt` and the ISA. |
-| K2 | `lxbase.ko` imports only the host ABI (`crates/drivers/lx/HOST_ABI`). |
-| K3 | Every other module imports only the host ABI and symbols exported by modules earlier in the order. An unprovided Linux symbol fails the build, not the boot. |
-| K4 | No image (kernel ELF or userspace ELF) has a symbol named like one a `.ko` defines. |
-| K0 | An empty `.ko` set or image set is a failure, so a row cannot pass by finding nothing. |
-
-The filesystem set (`<isa>/fs/*.ko`: `crc16`, `mbcache`, `jbd2`, `ext4`, built by `make lx-kbuild` from `fs/ext4`, `fs/jbd2`, `fs/mbcache.c` and `lib/crc/crc16.c`) is held to K1 and K4. Its imports are not K3-gated. `crates/drivers/lx/FS_EXT4_UNRESOLVED` lists, per ISA, the imports of that set that neither `crates/drivers/lx/HOST_ABI` nor an earlier module exports, and `tests/host/lx-loader-tests` fails when the list differs from the set the built modules compute. A symbol leaves the list in the change that provides it.
-
-The Kconfig menu "Linux compatibility" (`config/axes/Kconfig.personality`) defines `FOREIGN_DRIVERS_LX`, the development option `LX_SERVER_SKELETON`, and the module limits (`LX_MODULE_TOKENS`, `LX_MODULES_PER_SERVER`). A sizing of the personality or of the driver servers depends on the option that uses it, so a configuration without them holds none. No driver-class option is declared yet: a class gets its option in the change that lands it, so no symbol of the menu is inert. The configuration validator in `crates/core/limits/build.rs` requires `LX_SERVER_SKELETON` with `FOREIGN_DRIVERS_LX`. `FOREIGN_DRIVERS_LX` and `LX_SERVER_SKELETON` default to `n`; `LX_MODULE_TOKENS` and `LX_MODULES_PER_SERVER` are counts (the pinned tag is the `tag` of `third_party/linux` in `.gitmodules`, not a Kconfig option). A small board (`HWCLASS_EMBEDDED`) cannot enable `FOREIGN_DRIVERS_LX` at all.
-
-### Leaf drivers and the hardware bus
-
-`crates/drivers/lx/DEVICE_SOURCES` lists the Linux leaf drivers whose ids the hardware bus matches, one `<lxsrv class> <path under third_party/linux>` line each. `tools/build/lx_device_table.py` reads each file's `MODULE_DEVICE_TABLE`, and `crates/drivers/lx/ids/build.rs` turns the ids into the `LINUX` match table of `azos_lx_ids`, which the kernel hands the hardware bus as its foreign table (`Rules::with_foreign`) only with `FOREIGN_DRIVERS_LX` (see [drivers.md](drivers.md#match-tables)). The build refuses an id that is also in a native `hwbus.ids`. A native build never runs the script and never reads `third_party/linux`, so its tables are the same with or without the tree (`tools/lint/native_lx_free_lint.py`). The first listed leaf is the sensor pilot, `drivers/media/i2c/imx219.c` (class `media`, selector `dt:sony,imx219`); the slices that follow, and the Linux sources each needs, are in [design/lx-driver-slices.md](design/lx-driver-slices.md). At bind time the native table is consulted first. A class server (`lxsrv-<class>`) is launched only when one of its ids matched a device the bus admitted (`Bus::foreign_class_bound`; the topology row marks the task as the server of a class, a key refused without `FOREIGN_DRIVERS_LX`). That start is a `placement` decision record naming the row and the device, which `why` reads like a native driver's move.
-
-A leaf-driver server drives devices only through ring-3 capabilities: a mapped register window (`DEVICE_MMIO_MAP`), interrupt binding to a port (`PORT_SRC_IRQ`), and the DMA and IOMMU services described in [drivers.md](drivers.md#dma). A bus master can write any physical address on a machine with no IOMMU, so a DMA-capable class on such a board will need a recorded build-time acceptance; the class that lands first adds that option with its code.
-
-### Licensing of the driver layer
-
-The project is `Apache-2.0 OR GPL-2.0-only`. Code that includes a Linux kernel header is GPL-2.0-only, and the layer keeps it in one place: `crates/drivers/lx/glue/`. Every source file there carries `SPDX-License-Identifier: GPL-2.0-only`, exactly. The rule is set by directory, not by file content: a C or assembly file anywhere else may not include a Linux kernel header (`<linux/...>`, `<asm/...>`, `<asm-generic/...>`, `<uapi/...>`) at all, so a shim that needs one is glue and moves to `crates/drivers/lx/glue/`. Everything else in the layer keeps the project licence:
-
-| Part | Licence | Why |
-|---|---|---|
-| `crates/drivers/lx/glue/` (`lxbase.c`, its `Kbuild`) | GPL-2.0-only | Compiled against Linux headers by Linux's Kbuild |
-| `third_party/linux` and every `.ko` built from it | GPL-2.0-only | Unmodified Linux; the submodule carries no patch |
-| `crates/drivers/lx/emul`, `crates/drivers/lx/loader`, `userspace/services/lxsrv` | `Apache-2.0 OR GPL-2.0-only` | Rust that includes no Linux header and copies no Linux code: it re-implements behaviour |
-| `crates/drivers/lx/` data files (`HOST_ABI`, `DEVICE_SOURCES`, `FS_EXT4_UNRESOLVED`) and `tools/build/lx_*`, `tools/lint/lx_*` | `Apache-2.0 OR GPL-2.0-only` | Lists and tools of this project; they read the Linux tree as data |
-| `LXTEST.KO` (`userspace/tests/lxmod/lxtest.c`) | `Apache-2.0 OR GPL-2.0-only`, module tag `Dual Apache/GPL` | This project's C, built with no Linux header |
-| The kernel image | `Apache-2.0 OR GPL-2.0-only` | It never links a Linux object: no GPL code runs in ring 0 |
-
-A server process that loads a Linux module runs GPL-2.0-only code as part of one program, and is distributed under GPL-2.0-only as a whole. The rule `tools/lint/lx_license_lint.py` enforces is: no GPL-only source, symbol or object outside `crates/drivers/lx/glue/` and `third_party/`. Its `--self-test` plants one violation per rule and requires each rule to report it.
-
-| Rule | Checks (over `git ls-files`) |
-|---|---|
-| T1 | Every SPDX line under `crates/drivers/lx/glue/` says exactly `GPL-2.0-only`, and every source file there has one. |
-| T2 | Outside `crates/drivers/lx/glue/` and `third_party/`, every SPDX expression offers `Apache-2.0`. |
-| T3 | Outside `crates/drivers/lx/glue/` and `third_party/`, no C or assembly source includes a Linux kernel header (`<linux/...>`, `<asm/...>`, `<asm-generic/...>`). |
-| T4 | No `Cargo.toml` outside `crates/drivers/lx/glue/` depends on a path inside it. |
-| T5 | `third_party/linux` is named only by the files allowed to. |
-| A1 | No symbol of the GPL glue appears in a kernel ELF, a userspace ELF or a module. |
-| A2 | Every `build/lx/*.ko` of the output root carries the project's own licence tag (`Dual Apache/GPL`). |
-| K0 to K4 | The module rules above. |
-| `--pin` | Every third-party tree of `.gitmodules` (Limine, Linux, LVGL, relibc, U-Boot) is a shallow `update = none` gitlink; a checked-out tree is at its gitlink, carries its tag (peeled to the gitlink) and no local change; relibc's MIT text and notice are present. Gate row `third_party: submodule == pin`. |
-
-An image that contains a Linux module is distributed as GPL-2.0-only as a whole; shipping it requires offering the corresponding source. The default image contains no Linux-derived object.
-
-## Path 3: Linux as a guest under the hypervisor
+## Path 2: Linux as a guest under the hypervisor
 
 A guest kernel is not a separate component. It is a virtual machine the signed topology declares, hosted by the same hypervisor core as any other guest. Nothing in `crates/core/hv` or `userspace/services/vmmd` is specific to Linux; this section describes the path any unmodified guest kernel takes, and the boundary around it.
 
@@ -306,3 +186,9 @@ A backend is one of `Blk` (`virtio-blk`), `Net` (`virtio-net`), `Console` (`virt
 - Its devices are the monitor's handles; the kernel enforces the envelope at the trap.
 - Its vCPUs never run on a hart that holds a deadline reservation.
 - The guest kernel image is data the monitor copies in; no Linux code runs in the kernel or in the monitor.
+
+### Linux drivers
+
+The kernel loads no Linux kernel module and links no Linux object. A device is driven by a native driver ([drivers.md](drivers.md)), or, by design, by an unmodified Linux kernel in a virtual machine of its own. That driver VM needs a device handed to a guest, which the hypervisor core does not do; the reserved names, the rules and the state are in [virtualization.md](virtualization.md#the-two-linux-guests).
+
+`third_party/linux` pins a Linux tree by commit. The Linux kernels that the benchmarks compare against are built from it (`tools/build/lx_kbuild/run.sh vsbench`); no AzOS image carries anything built from it.

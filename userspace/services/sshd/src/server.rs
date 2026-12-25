@@ -1,33 +1,39 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One SSH connection, as a state machine that does no I/O. The host feeds socket bytes, sends the queue, and acts on the events.
-//! Before authentication only transport and userauth messages are accepted. A connection-layer message before login ends it.
+//! The protocol is the crate `sunset`; here is what this server decides: who logs in, what a session may ask, what is recorded, and the limits.
 
-use crate::auth::{self, AuthKey, Method};
-use crate::kex::{self, Exchange, KexError, Proposal};
-use crate::packet::{Key, PacketError, Rx, Tx};
-use crate::wire::*;
+use crate::auth::{self, AuthKey};
+use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
-use azos_crypto::x25519::{x25519_checked, BASEPOINT};
+use sunset::packets::Ed25519PubKey;
+use sunset::sshwire::Blob;
+use sunset::{ChanData, ChanFail, ChanHandle, Error, OwnedSig, PubKey, Refusal, Refused, Runner, ServEvent, SignKey};
+
+// RFC 4253 section 11.1.
+const DISCONNECT_PROTOCOL_ERROR: u32 = 2;
+const DISCONNECT_KEY_EXCHANGE_FAILED: u32 = 3;
+pub const DISCONNECT_BY_APPLICATION: u32 = 11;
+const DISCONNECT_NO_MORE_AUTH_METHODS: u32 = 14;
 
 /// Bad logins before the connection is dropped.
 pub const MAX_FAILURES: u32 = 6;
 /// Userauth messages we will still answer, key queries included.
 pub const MAX_REQUESTS: u32 = 24;
-/// Unsent bytes, counting packets parked across a key exchange, before we stop reading the peer.
+/// Output bytes, sent or not, since the output was last empty, before we stop reading the peer. The crate's buffer starts over only then, and it holds 35000.
 pub const MAX_BACKLOG: usize = 32 * 1024;
-/// Channel data we let the client have in flight.
-pub const LOCAL_WINDOW: u32 = 65536;
-pub const LOCAL_MAX_PACKET: u32 = 16384;
+/// Socket bytes kept while the protocol cannot take them.
+pub const MAX_INBOX: usize = 4096;
+/// Events the host has not taken, before we stop reading the peer. They wait behind data a command does not read.
+pub const MAX_EVENTS: usize = 256;
 /// Most channel data one packet carries. With the framing, that is about one TCP segment.
 /// The ring-3 allocator maps anything over 2 KiB with guard pages, and a long run of those exhausts the address space.
 pub const MAX_DATA: usize = 1400;
-/// Longest version line RFC 4253 §4.2 allows.
-const MAX_VERSION_LINE: usize = 255;
+/// Room a data packet takes besides its data.
+const FRAMING: usize = 64;
 
 pub trait Env {
-    fn random(&mut self, out: &mut [u8]);
     /// The kernel's cookie for the first server KEXINIT. `None`: no key exchange on this connection.
     fn kex_cookie(&mut self) -> Option<[u8; 16]>;
     /// Sign the first exchange from its hash input: the kernel checks its cookie in our KEXINIT, hashes the input and keeps that hash as the only session id a login proof may name.
@@ -36,11 +42,8 @@ pub trait Env {
     /// `None` (here and in [`Env::sign_kex`]) means the keystore refused or is gone, and the exchange fails.
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]>;
     fn decision(&mut self, d: Decision);
-    /// A login we are about to allow. `false`: the kernel refused the report, so the client stays out.
-    fn admit(&mut self, d: Decision) -> bool {
-        self.decision(d);
-        true
-    }
+    /// Give the kernel its record of a login we are about to allow. `false`: it refused, so the client stays out. The [`Env::decision`] follows.
+    fn admit(&mut self, d: &Decision) -> bool;
     /// Unsigned query for a key we do not list. That is not a failed login, and anyone can send it again.
     /// With [`Config::aggregate_probes`], count them and write the count once per window, not a [`Decision`] each time.
     fn probe_refused(&mut self, user: &[u8], key: [u8; 32]);
@@ -69,6 +72,8 @@ pub struct Decision {
     pub subject: Vec<u8>,
     pub key: Option<[u8; 32]>,
     pub why: &'static str,
+    /// Refusals this record stands for: itself, and those held back since the last one.
+    pub count: u32,
     /// The kernel's copy, through `keys` `login_report`.
     /// `None` for an unsigned login, a key query anyone can repeat, or a kex or session refusal while [`Config::seal_refusals`] is off.
     pub report: Option<Report>,
@@ -78,7 +83,7 @@ pub struct Decision {
 pub struct Report {
     /// 0 admitted, 1 wrong secret, 3 method not allowed (a kex, or a request we do not offer).
     pub reason: u32,
-    /// Refusals already seen on this connection.
+    /// Refusals already seen on this connection. For a record of several, [`Decision::count`] when that is more.
     pub attempt: u32,
     /// NAME from `[login.NAME]`. Empty when no user sits behind the decision. The kernel names the row when that name is listed.
     pub user: Vec<u8>,
@@ -94,6 +99,20 @@ pub struct Proof {
 }
 
 impl Decision {
+    /// This refusal, as the record of `n`.
+    pub fn standing_for(mut self, n: u32) -> Self {
+        self.count = n;
+        if let Some(r) = self.report.as_mut().filter(|_| n > 1) {
+            r.attempt = r.attempt.max(n);
+        }
+        self
+    }
+
+    /// A question about a key we do not list, asked without a signature.
+    pub fn is_key_query(&self) -> bool {
+        self.rule == Rule::Login && self.key.is_some() && self.report.is_none()
+    }
+
     pub fn rejected(&self) -> &'static str {
         match (self.rule, self.verdict) {
             (Rule::Kex, Verdict::Refuse) => "negotiate down to an algorithm the server does not offer",
@@ -123,7 +142,10 @@ impl Decision {
         }
         if let Some(k) = &self.key {
             s.extend_from_slice(b" key=");
-            s.extend_from_slice(&kex::fingerprint(k));
+            s.extend_from_slice(&auth::fingerprint(k));
+        }
+        if self.count > 1 {
+            s.extend_from_slice(alloc::format!(" count={}", self.count).as_bytes());
         }
         s.extend_from_slice(b" why=");
         s.extend_from_slice(self.why.as_bytes());
@@ -171,119 +193,161 @@ impl Config {
     }
 }
 
-enum Step {
-    /// Our KEXINIT has been sent. The client's has not arrived.
-    WaitKexInit,
-    /// Both KEXINITs are in. The client's ECDH_INIT is next.
-    WaitEcdhInit,
-    /// Our NEWKEYS is sent. The client's is next, and this is the key it will install.
-    WaitNewKeys(Key),
+/// Why a connection ends.
+enum Stop {
+    /// Told to the client.
+    Tell(u32, &'static str),
+    /// Not SSH, or a packet that failed its tag: no answer.
+    Silent,
 }
 
-struct Kex {
-    step: Step,
-    ours: Vec<u8>,
-    theirs: Vec<u8>,
-    /// The next packet is the client's wrong guess. Drop it.
-    skip: bool,
+fn tell<T>(code: u32, why: &'static str) -> Result<T, Stop> {
+    Err(Stop::Tell(code, why))
 }
 
-struct Chan {
-    peer: u32,
-    /// Bytes the client will still accept from us.
-    peer_window: u64,
-    peer_max_packet: u32,
-    /// Bytes we will still accept from the client.
-    local_window: u32,
-    /// Window credit to return once the host has taken the data.
-    returned: u32,
-    sent_close: bool,
-    sent_eof: bool,
-}
-
-pub struct Server<'c> {
-    cfg: &'c Config,
-    closed: bool,
-    /// Version lines are done. What follows is packets.
-    versioned: bool,
-    ver_buf: Vec<u8>,
-    client_version: Vec<u8>,
-    rx: Rx,
-    tx: Tx,
-    out: Vec<u8>,
-    /// Upper-layer packets parked until this key exchange finishes.
-    held: Vec<Vec<u8>>,
-    kex: Option<Kex>,
-    strict: bool,
-    /// The first exchange is finished. Both NEWKEYS have gone through.
-    established: bool,
-    session_id: Option<[u8; 32]>,
-    service_ok: bool,
+/// Who asks, and what they already did.
+#[derive(Default)]
+struct Peer {
     user: Vec<u8>,
     authed: bool,
     failures: u32,
     requests: u32,
+}
+
+impl Peer {
+    fn login_request(&mut self) -> Result<(), Stop> {
+        self.requests += 1;
+        if self.requests > MAX_REQUESTS {
+            return tell(DISCONNECT_NO_MORE_AUTH_METHODS, "too many authentication requests");
+        }
+        Ok(())
+    }
+
+    /// Record a refused login. `counts`: it is a failed one, and too many of those end the connection.
+    fn login_refused<E: Env>(&mut self, cfg: &Config, env: &mut E, user: &[u8], key: Option<[u8; 32]>, why: &'static str, counts: bool) -> Result<(), Stop> {
+        if !counts && cfg.aggregate_probes && !cfg!(feature = "sshd-probe-canary") {
+            if let Some(key) = key {
+                env.probe_refused(user, key);
+                return Ok(());
+            }
+        }
+        // A signed key we refuse is a wrong secret. Any other refusal that counts is a method we do not allow.
+        let reason = if key.is_some() { 1 } else { 3 };
+        let report = counts.then(|| Report { reason, attempt: self.failures, user: user.to_vec(), proof: None });
+        env.decision(Decision { rule: Rule::Login, verdict: Verdict::Refuse, subject: user.to_vec(), key, why, count: 1, report });
+        self.failures += counts as u32;
+        if self.failures >= MAX_FAILURES {
+            return tell(DISCONNECT_NO_MORE_AUTH_METHODS, "too many authentication failures");
+        }
+        Ok(())
+    }
+
+    fn session_refused<E: Env>(&self, cfg: &Config, env: &mut E, subject: &[u8], why: &'static str) {
+        let report = cfg.refusal_report(&self.user);
+        env.decision(Decision { rule: Rule::Session, verdict: Verdict::Refuse, subject: subject.to_vec(), key: None, why, count: 1, report });
+    }
+}
+
+const NOT_OFFERED: &str = "channel request not offered (pty, shell, exec and window-change only)";
+
+struct Chan {
+    handle: ChanHandle,
+    /// The client's EOF was told to the host.
+    eof: bool,
+    /// Exit status to send, once there is room.
+    status: Option<u32>,
+    /// Nothing more goes to the client but the exit status.
+    over: bool,
+}
+
+pub struct Server<'c> {
+    cfg: &'c Config,
+    ssh: Box<Runner<'static, sunset::Server>>,
+    /// Bytes from the socket the protocol has not taken.
+    inbox: Vec<u8>,
+    /// Bytes of the output already sent, while some of it is still pending.
+    sent: usize,
+    closed: bool,
+    /// The first exchange is signed.
+    exchanged: bool,
+    peer: Peer,
     chan: Option<Chan>,
     events: VecDeque<Event>,
 }
-
-type Fail = (u32, &'static str);
 
 impl<'c> Server<'c> {
     pub fn new<E: Env>(cfg: &'c Config, env: &mut E) -> Self {
         let mut s = Self {
             cfg,
+            ssh: Box::new(Runner::new_server_owned()),
+            inbox: Vec::new(),
+            sent: 0,
             closed: false,
-            versioned: false,
-            ver_buf: Vec::new(),
-            client_version: Vec::new(),
-            rx: Rx::new(),
-            tx: Tx::new(),
-            out: Vec::new(),
-            held: Vec::new(),
-            kex: None,
-            strict: false,
-            established: false,
-            session_id: None,
-            service_ok: false,
-            user: Vec::new(),
-            authed: false,
-            failures: 0,
-            requests: 0,
+            exchanged: false,
+            peer: Peer::default(),
             chan: None,
             events: VecDeque::new(),
         };
-        s.out.extend_from_slice(kex::VERSION);
-        s.out.extend_from_slice(b"\r\n");
+        let cookie = env.kex_cookie();
+        if let Some(cookie) = cookie {
+            s.ssh.set_kex_cookie(cookie);
+        }
+        // The version line. Our KEXINIT follows once it is sent.
+        if s.ssh.set_auth_methods(false, true).is_err() || s.ssh.progress().is_err() {
+            s.closed = true;
+        }
         // Only a KEXINIT carrying the kernel's cookie can get the first exchange signed, so without one there is nothing to offer.
-        match env.kex_cookie() {
-            Some(cookie) => {
-                let ours = kex::server_kexinit(&cookie);
-                s.send_now(&ours);
-                s.kex = Some(Kex { step: Step::WaitKexInit, ours, theirs: Vec::new(), skip: false });
-            }
-            None => s.disconnect(DISCONNECT_KEY_EXCHANGE_FAILED, "key exchange unavailable"),
+        if cookie.is_none() {
+            s.disconnect(DISCONNECT_KEY_EXCHANGE_FAILED, "key exchange unavailable");
         }
         s
     }
 
-    pub fn pending(&self) -> &[u8] {
-        &self.out
+    pub fn pending(&mut self) -> &[u8] {
+        self.ssh.output_buf()
     }
 
-    /// Bytes still owed to the peer, parked packets included.
-    pub fn backlog(&self) -> usize {
-        self.out.len() + self.held.iter().map(|p| p.len()).sum::<usize>()
+    /// Bytes still owed to the peer.
+    pub fn backlog(&mut self) -> usize {
+        self.pending().len()
     }
 
-    /// Stop reading once unsent replies could grow without bound. One unknown message becomes one UNIMPLEMENTED, and the socket window is what fills.
+    /// Stop reading once unsent replies or events could grow without bound. One unknown message becomes one UNIMPLEMENTED, and the socket window is what fills.
+    /// Data nobody takes does not stop it: the channel window bounds that, and a client that leaves is still noticed.
     /// Test canary `sshd-backlog-canary`: always.
-    pub fn wants_input(&self) -> bool {
-        cfg!(feature = "sshd-backlog-canary") || self.backlog() < MAX_BACKLOG
+    pub fn wants_input(&mut self) -> bool {
+        self.has_room() && (self.inbox.len() < MAX_INBOX || cfg!(feature = "sshd-backlog-canary"))
+    }
+
+    fn has_room(&mut self) -> bool {
+        cfg!(feature = "sshd-backlog-canary") || (self.sent + self.backlog() < MAX_BACKLOG && self.events.len() < MAX_EVENTS)
+    }
+
+    /// Something was left over and the protocol takes it now: call [`Server::feed`], with no bytes if none came.
+    pub fn has_input(&mut self) -> bool {
+        !self.closed && (self.ssh.has_packet() && !self.ssh.is_output_pending() || self.takes_inbox())
+    }
+
+    fn takes_inbox(&mut self) -> bool {
+        !self.inbox.is_empty() && self.ssh.is_input_ready() && self.has_room()
     }
 
     pub fn advance(&mut self, n: usize) {
-        self.out.drain(..n.min(self.out.len()));
+        self.ssh.consume_output(n);
+        if self.ssh.is_output_pending() {
+            self.sent += n;
+            return;
+        }
+        self.sent = 0;
+        // A KEXINIT of ours waits for the output to empty. A packet in hand may be an event, which is for `feed`.
+        while !self.closed && !self.ssh.has_packet() {
+            match self.ssh.progress() {
+                Ok(sunset::Event::Progressed) => {}
+                Ok(_) => break,
+                Err(_) => self.closed = true,
+            }
+        }
+        self.end_session();
     }
 
     /// The connection is over: we queued DISCONNECT, or the peer sent one. Send what is pending, then close the socket.
@@ -291,24 +355,22 @@ impl<'c> Server<'c> {
         self.closed
     }
 
+    #[cfg(test)]
     pub fn is_authenticated(&self) -> bool {
-        self.authed
+        self.peer.authed
     }
 
+    /// The next event is channel data.
+    pub fn has_data(&self) -> bool {
+        matches!(self.events.front(), Some(Event::Data(_)))
+    }
+
+    /// Taking [`Event::Data`] gives the client its window back.
     pub fn pop_event(&mut self) -> Option<Event> {
         let ev = self.events.pop_front()?;
-        if let Event::Data(d) = &ev {
-            // The host has the bytes, so return window credit, in batches.
-            if let Some(c) = &mut self.chan {
-                c.returned += d.len() as u32;
-                if c.returned >= LOCAL_WINDOW / 4 && self.kex.is_none() {
-                    let n = core::mem::take(&mut c.returned);
-                    let peer = c.peer;
-                    c.local_window += n;
-                    let mut w = Writer::new(MSG_CHANNEL_WINDOW_ADJUST);
-                    w.u32(peer).u32(n);
-                    self.send(&w.buf);
-                }
+        if let (Event::Data(d), Some(c)) = (&ev, &self.chan) {
+            if self.ssh.credit_channel(&c.handle, d.len()).is_err() {
+                self.closed = true;
             }
         }
         Some(ev)
@@ -318,582 +380,338 @@ impl<'c> Server<'c> {
         if self.closed {
             return;
         }
-        let mut w = Writer::new(MSG_DISCONNECT);
-        w.u32(code).string(why.as_bytes()).string(b"");
-        self.send_now(&w.buf);
+        // An output too full for the reason is a client that is not reading it.
+        let _ = self.ssh.disconnect(code, why);
         self.closed = true;
     }
 
-    pub fn can_write(&self) -> bool {
-        self.kex.is_none()
-            && !self.closed
-            && self.chan.as_ref().is_some_and(|c| !c.sent_eof && c.peer_window > 0)
+    /// The server starts a key exchange: its KEXINIT is the next output.
+    #[cfg(test)]
+    pub fn rekey<E: Env>(&mut self, env: &mut E) {
+        self.ssh.need_rekey();
+        self.feed(env, &[]);
+        self.feed(env, &[]);
     }
 
-    /// Bytes taken. 0 when [`Server::can_write`] is false. Never more than one packet.
+    #[cfg(test)]
+    pub fn can_write(&self) -> bool {
+        self.writable() > 0
+    }
+
+    /// Bytes of channel data the client and the protocol take now.
+    fn writable(&self) -> usize {
+        match &self.chan {
+            Some(c) if !self.closed && !c.over => self.ssh.write_channel_ready(&c.handle, ChanData::Normal).ok().flatten().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    /// Bytes taken. 0 when the client or the protocol takes none now. Never more than one packet.
     pub fn write(&mut self, data: &[u8]) -> usize {
-        if !self.can_write() {
+        let n = data.len().min(self.writable()).min(MAX_DATA);
+        if n == 0 || self.sent + self.backlog() + n + FRAMING > MAX_BACKLOG {
             return 0;
         }
-        let c = self.chan.as_mut().unwrap();
-        let n = data.len().min(c.peer_window.min(u32::MAX as u64) as usize).min(c.peer_max_packet as usize).min(MAX_DATA);
-        if n == 0 {
-            return 0;
-        }
-        c.peer_window -= n as u64;
-        let mut w = Writer::new(MSG_CHANNEL_DATA);
-        w.u32(c.peer).string(&data[..n]);
-        self.send(&w.buf);
-        n
+        let Some(c) = &self.chan else { return 0 };
+        self.ssh.write_channel(&c.handle, ChanData::Normal, &data[..n]).unwrap_or(0)
     }
 
     pub fn finish(&mut self, status: u32) {
+        if let Some(c) = &mut self.chan {
+            if !c.over {
+                c.over = true;
+                c.status = Some(status);
+            }
+        }
+        self.end_session();
+    }
+
+    /// Send the exit status that waits, if the keys are not changing and there is room.
+    fn end_session(&mut self) {
         let Some(c) = &mut self.chan else { return };
-        if c.sent_close {
+        let Some(status) = c.status else { return };
+        if self.closed {
             return;
         }
-        let peer = c.peer;
-        c.sent_eof = true;
-        c.sent_close = true;
-        let mut w = Writer::new(MSG_CHANNEL_REQUEST);
-        w.u32(peer).string(b"exit-status").boolean(false).u32(status);
-        self.send(&w.buf);
-        let mut w = Writer::new(MSG_CHANNEL_EOF);
-        w.u32(peer);
-        self.send(&w.buf);
-        let mut w = Writer::new(MSG_CHANNEL_CLOSE);
-        w.u32(peer);
-        self.send(&w.buf);
+        match self.ssh.end_session(&c.handle, status) {
+            Ok(true) => c.status = None,
+            Ok(false) => {}
+            Err(_) => self.closed = true,
+        }
     }
 
     pub fn feed<E: Env>(&mut self, env: &mut E, bytes: &[u8]) {
         if self.closed {
             return;
         }
-        let mut rest = bytes;
-        if !self.versioned {
-            self.ver_buf.extend_from_slice(rest);
-            let Some(nl) = self.ver_buf.iter().position(|&c| c == b'\n') else {
-                if self.ver_buf.len() > MAX_VERSION_LINE {
-                    self.closed = true;
-                }
-                return;
-            };
-            if nl >= MAX_VERSION_LINE {
-                self.closed = true;
-                return;
+        self.inbox.extend_from_slice(bytes);
+        if let Err(stop) = self.run(env) {
+            match stop {
+                Stop::Tell(code, why) => self.disconnect(code, why),
+                Stop::Silent => self.closed = true,
             }
-            let line = &self.ver_buf[..nl];
-            let line = line.strip_suffix(b"\r").unwrap_or(line);
-            if !(line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-")) {
-                // Not an SSH-2 banner. Closing is the whole answer.
-                self.closed = true;
-                return;
-            }
-            self.client_version = line.to_vec();
-            let tail = self.ver_buf[nl + 1..].to_vec();
-            self.ver_buf = Vec::new();
-            self.versioned = true;
-            self.rx.push(&tail);
-            rest = &[];
         }
-        self.rx.push(rest);
+        self.end_session();
+    }
+
+    fn run<E: Env>(&mut self, env: &mut E) -> Result<(), Stop> {
         loop {
-            if self.closed {
-                return;
-            }
-            match self.rx.next() {
-                Ok(None) => return,
-                Ok(Some(p)) => {
-                    if let Err((code, why)) = self.dispatch(env, &p) {
-                        self.disconnect(code, why);
-                        return;
+            loop {
+                match self.step(env) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(End::Stop(stop)) => return Err(stop),
+                    Err(End::NotStrict) => {
+                        self.kex_refused(env, "strict key exchange is required and the client did not offer it");
+                        return tell(DISCONNECT_KEY_EXCHANGE_FAILED, "strict key exchange required");
                     }
+                    Err(End::Ssh(e)) => return Err(self.failed(env, e)),
                 }
-                Err(e) => {
-                    let why = match e {
-                        PacketError::Mac => "bad packet authentication",
-                        PacketError::Malformed => "malformed packet",
-                        PacketError::SeqExhausted => "sequence numbers used up",
-                    };
-                    // A forged or damaged packet gets no reply under the keys it already failed. Drop the connection.
-                    let _ = why;
-                    self.closed = true;
-                    return;
-                }
+            }
+            if self.closed || !self.takes_inbox() {
+                return Ok(());
+            }
+            match self.ssh.input(&self.inbox) {
+                Ok(0) => return Ok(()),
+                Ok(n) => drop(self.inbox.drain(..n)),
+                Err(e) => return Err(self.failed(env, e)),
             }
         }
     }
 
-    /// Transport messages go out immediately. They are not held for key exchange.
-    fn send_now(&mut self, payload: &[u8]) {
-        if self.tx.send(payload, &mut self.out).is_none() {
-            self.closed = true;
+    /// One packet, at most. `false`: nothing more to do without input.
+    fn step<E: Env>(&mut self, env: &mut E) -> Result<bool, End> {
+        let more = match self.ssh.progress()? {
+            sunset::Event::None => false,
+            sunset::Event::Serv(event) => {
+                let mut on = On { cfg: self.cfg, env: &mut *env, peer: &mut self.peer, chan: &mut self.chan, events: &mut self.events, exchanged: &mut self.exchanged };
+                self.closed = !on.event(event)?;
+                true
+            }
+            _ => true,
+        };
+        if let Some(r) = self.ssh.take_refusal() {
+            self.refused(env, &r)?;
         }
+        self.channel()?;
+        Ok(more && !self.closed)
     }
 
-    /// Queue an upper-layer packet. Hold it while keys are changing.
-    fn send(&mut self, payload: &[u8]) {
-        if self.kex.is_some() {
-            self.held.push(payload.to_vec());
-        } else {
-            self.send_now(payload);
+    /// What the last packet left on the channel: data, the client's EOF, its close.
+    fn channel(&mut self) -> Result<(), Stop> {
+        let Some(c) = &mut self.chan else { return Ok(()) };
+        if let Some((_, _, n)) = self.ssh.read_channel_ready() {
+            let mut data = alloc::vec![0; n];
+            match self.ssh.read_channel_either(&c.handle, &mut data) {
+                Ok((n, _)) => data.truncate(n),
+                Err(_) => return tell(DISCONNECT_PROTOCOL_ERROR, "bad channel data"),
+            }
+            match self.events.back_mut() {
+                Some(Event::Data(last)) => last.extend_from_slice(&data),
+                _ => self.events.push_back(Event::Data(data)),
+            }
         }
+        if self.ssh.is_channel_closed(&c.handle) {
+            if let Some(c) = self.chan.take() {
+                let _ = self.ssh.channel_done(c.handle);
+            }
+            // The command is about to be stopped: what it did not read must not hold the close back.
+            self.events.retain(|e| !matches!(e, Event::Data(_)));
+            self.events.push_back(Event::Closed);
+        } else if !c.eof && self.ssh.is_channel_eof(&c.handle) {
+            c.eof = true;
+            self.events.push_back(Event::Eof);
+        }
+        Ok(())
     }
 
-    fn dispatch<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
-        let msg = p[0];
-        let index = self.rx.seq().wrapping_sub(1);
-        if self.kex.as_ref().is_some_and(|k| k.skip) {
-            self.kex.as_mut().unwrap().skip = false;
+    /// What the crate refused by itself.
+    fn refused<E: Env>(&mut self, env: &mut E, r: &Refusal) -> Result<(), Stop> {
+        let why = match r.what {
+            Refused::NoMethod => {
+                // The probe every client opens with. It was answered with the method that works.
+                return self.peer.login_request();
+            }
+            Refused::ChannelType => "channel type not offered (session only: no forwarding)",
+            Refused::ChannelPacketSize => "peer's maximum packet size is zero",
+            Refused::ChannelRequest => NOT_OFFERED,
+            Refused::Method => "method not offered (public keys only)",
+            Refused::KeyType => "key type not accepted (ssh-ed25519 only)",
+            Refused::Signature => "signature does not verify",
+            Refused::Service => "service is not ssh-connection",
+            Refused::UserName => "user name is too long, or changed between requests",
+        };
+        if matches!(r.what, Refused::ChannelType | Refused::ChannelPacketSize | Refused::ChannelRequest) {
+            self.peer.session_refused(self.cfg, env, r.name(), why);
             return Ok(());
         }
-        // Strict key exchange: in the first exchange, IGNORE or DEBUG is how Terrapin shifts sequence numbers.
-        let initial = !self.established;
-        if initial && self.strict && !matches!(msg, MSG_KEXINIT | MSG_KEX_ECDH_INIT | MSG_NEWKEYS | MSG_DISCONNECT) {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected message during strict key exchange"));
-        }
-        match msg {
-            MSG_DISCONNECT => {
-                self.closed = true;
-                if self.chan.take().is_some() {
-                    self.events.push_back(Event::Closed);
-                }
-                Ok(())
-            }
-            MSG_IGNORE | MSG_DEBUG => Ok(()),
-            MSG_UNIMPLEMENTED => Ok(()),
-            MSG_KEXINIT => self.on_kexinit(env, p, index),
-            MSG_KEX_ECDH_INIT => self.on_ecdh_init(env, p),
-            MSG_NEWKEYS => self.on_newkeys(),
-            _ if self.kex.is_some() => Err((DISCONNECT_PROTOCOL_ERROR, "unexpected message during key exchange")),
-            _ if self.session_id.is_none() => Err((DISCONNECT_PROTOCOL_ERROR, "message before key exchange")),
-            MSG_SERVICE_REQUEST => self.on_service_request(p),
-            MSG_USERAUTH_REQUEST => self.on_userauth(env, p),
-            _ if !self.authed => Err((DISCONNECT_PROTOCOL_ERROR, "message before authentication")),
-            MSG_GLOBAL_REQUEST => self.on_global_request(p),
-            MSG_CHANNEL_OPEN => self.on_channel_open(env, p),
-            MSG_CHANNEL_WINDOW_ADJUST => self.on_window_adjust(p),
-            MSG_CHANNEL_DATA => self.on_channel_data(p, false),
-            MSG_CHANNEL_EXTENDED_DATA => self.on_channel_data(p, true),
-            MSG_CHANNEL_EOF => self.on_channel_eof(p),
-            MSG_CHANNEL_CLOSE => self.on_channel_close(p),
-            MSG_CHANNEL_REQUEST => self.on_channel_request(env, p),
-            MSG_CHANNEL_SUCCESS | MSG_CHANNEL_FAILURE => Ok(()),
-            _ => {
-                // RFC 4253 §11.4: an unknown message number gets UNIMPLEMENTED and the sequence number we did not understand.
-                let mut w = Writer::new(MSG_UNIMPLEMENTED);
-                w.u32(index);
-                self.send(&w.buf);
-                Ok(())
-            }
-        }
+        self.peer.login_request()?;
+        self.peer.login_refused(self.cfg, env, r.name(), r.key, why, true)
     }
 
-    fn on_kexinit<E: Env>(&mut self, env: &mut E, p: &[u8], index: u32) -> Result<(), Fail> {
-        let initial = !self.established;
-        let proposal: Proposal = match kex::negotiate(p) {
-            Ok(x) => x,
-            Err(e) => {
-                env.decision(Decision {
-                    rule: Rule::Kex,
-                    verdict: Verdict::Refuse,
-                    subject: self.client_version.clone(),
-                    key: None,
-                    why: e.why(),
-                    report: self.cfg.refusal_report(b""),
-                });
-                return Err((
-                    DISCONNECT_KEY_EXCHANGE_FAILED,
-                    if e == KexError::Malformed { "malformed key exchange init" } else { "no common algorithms" },
-                ));
-            }
-        };
-        if initial {
-            if self.cfg.require_strict_kex && !proposal.strict && !cfg!(feature = "sshd-strict-kex-canary") {
-                env.decision(Decision {
-                    rule: Rule::Kex,
-                    verdict: Verdict::Refuse,
-                    subject: self.client_version.clone(),
-                    key: None,
-                    why: "strict key exchange is required and the client did not offer it",
-                    report: self.cfg.refusal_report(b""),
-                });
-                return Err((DISCONNECT_KEY_EXCHANGE_FAILED, "strict key exchange required"));
-            }
-            self.strict = proposal.strict;
-            if self.strict && index != 0 {
-                return Err((DISCONNECT_PROTOCOL_ERROR, "strict key exchange: KEXINIT was not the first packet"));
-            }
-            let k = self.kex.as_mut().ok_or((DISCONNECT_PROTOCOL_ERROR, "unexpected KEXINIT"))?;
-            if !matches!(k.step, Step::WaitKexInit) {
-                return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected KEXINIT"));
-            }
-            k.theirs = p.to_vec();
-            k.skip = proposal.skip_next;
-            k.step = Step::WaitEcdhInit;
-        } else {
-            if self.kex.is_some() {
-                return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected KEXINIT"));
-            }
-            let mut cookie = [0u8; 16];
-            env.random(&mut cookie);
-            let ours = kex::server_kexinit(&cookie);
-            self.send_now(&ours);
-            self.kex = Some(Kex { step: Step::WaitEcdhInit, ours, theirs: p.to_vec(), skip: proposal.skip_next });
-        }
-        Ok(())
+    fn kex_refused<E: Env>(&self, env: &mut E, why: &'static str) {
+        let subject = self.ssh.client_version().unwrap_or_default().to_vec();
+        env.decision(Decision { rule: Rule::Kex, verdict: Verdict::Refuse, subject, key: None, why, count: 1, report: self.cfg.refusal_report(b"") });
     }
 
-    fn on_ecdh_init<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
-        let fail = (DISCONNECT_KEY_EXCHANGE_FAILED, "key exchange failed");
-        let Some(k) = &self.kex else { return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected ECDH_INIT")) };
-        if !matches!(k.step, Step::WaitEcdhInit) {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected ECDH_INIT"));
-        }
-        let mut r = Reader::new(p);
-        r.u8();
-        let qc: [u8; 32] = r.string().and_then(|q| q.try_into().ok()).ok_or(fail)?;
-        if r.remaining() != 0 {
-            return Err(fail);
-        }
-        let mut secret = [0u8; 32];
-        env.random(&mut secret);
-        let qs = azos_crypto::x25519::x25519(&secret, &BASEPOINT);
-        // A small-order public key collapses the shared secret to all zeros. Refuse it.
-        let shared = x25519_checked(&secret, &qc);
-        azos_crypto::ct::secure_zero(&mut secret);
-        let mut shared = shared.ok_or(fail)?;
-
-        let blob = kex::host_key_blob(&self.cfg.host_public);
-        let mut input = kex::exchange_input(
-            &Exchange {
-                client_version: &self.client_version,
-                server_version: kex::VERSION,
-                client_kexinit: &k.theirs,
-                server_kexinit: &k.ours,
-                host_key: &blob,
-                client_public: &qc,
-                server_public: &qs,
-            },
-            &shared,
-        );
-        let h = kex::exchange_hash(&input);
-        // The host key signs in the keystore; the first exchange through the kernel, which takes its hash as the session id. No signature means no identity to offer, so stop before either key is installed.
-        let sig = if self.session_id.is_none() { env.sign_kex(&input) } else { env.sign_host(&h) };
-        azos_crypto::ct::secure_zero(&mut input);
-        let Some(sig) = sig else {
-            azos_crypto::ct::secure_zero(&mut shared);
-            return Err((DISCONNECT_KEY_EXCHANGE_FAILED, "host key unavailable"));
-        };
-        let session_id = *self.session_id.get_or_insert(h);
-        let (c2s, s2c) = kex::derive_keys(&shared, &h, &session_id);
-        azos_crypto::ct::secure_zero(&mut shared);
-
-        let mut w = Writer::new(MSG_KEX_ECDH_REPLY);
-        w.string(&blob).string(&qs).string(&kex::signature_blob(&sig));
-        self.send_now(&w.buf);
-        self.send_now(&[MSG_NEWKEYS]);
-        self.tx.set_key(s2c);
-        if self.strict {
-            self.tx.reset_seq();
-        }
-        self.kex.as_mut().unwrap().step = Step::WaitNewKeys(c2s);
-        Ok(())
-    }
-
-    fn on_newkeys(&mut self) -> Result<(), Fail> {
-        let Some(k) = self.kex.take() else { return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected NEWKEYS")) };
-        let Step::WaitNewKeys(c2s) = k.step else {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "unexpected NEWKEYS"));
-        };
-        self.rx.set_key(c2s);
-        if self.strict {
-            self.rx.reset_seq();
-        }
-        self.established = true;
-        // Exchange is over. Send what was queued during it.
-        for p in core::mem::take(&mut self.held) {
-            self.send_now(&p);
-        }
-        Ok(())
-    }
-
-    fn on_service_request(&mut self, p: &[u8]) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        let name = r.string().ok_or((DISCONNECT_PROTOCOL_ERROR, "malformed service request"))?;
-        if name != b"ssh-userauth" {
-            return Err((DISCONNECT_SERVICE_NOT_AVAILABLE, "service not available"));
-        }
-        self.service_ok = true;
-        let mut w = Writer::new(MSG_SERVICE_ACCEPT);
-        w.string(name);
-        self.send(&w.buf);
-        Ok(())
-    }
-
-    fn auth_failure(&mut self, partial: bool) {
-        let mut w = Writer::new(MSG_USERAUTH_FAILURE);
-        w.name_list(&["publickey"]).boolean(partial);
-        self.send(&w.buf);
-    }
-
-    fn on_userauth<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
-        if !self.service_ok {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "authentication before service request"));
-        }
-        if self.authed {
-            // RFC 4252 §5.1: once the user is in, further userauth requests are ignored.
-            return Ok(());
-        }
-        self.requests += 1;
-        if self.requests > MAX_REQUESTS {
-            return Err((DISCONNECT_NO_MORE_AUTH_METHODS, "too many authentication requests"));
-        }
-        let Some((user, service, method)) = auth::parse_request(p) else {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "malformed authentication request"));
-        };
-        let user = user.to_vec();
-        let refuse = |s: &mut Self, env: &mut E, key: Option<[u8; 32]>, why: &'static str, counts: bool| -> Result<(), Fail> {
-            // A signed key we refuse is a wrong secret. Any other refusal that counts is a method we do not allow.
-            let reason = if key.is_some() { 1 } else { 3 };
-            if !counts && s.cfg.aggregate_probes && !cfg!(feature = "sshd-probe-canary") {
-                if let Some(key) = key {
-                    env.probe_refused(&user, key);
-                    s.auth_failure(false);
-                    return Ok(());
-                }
+    /// The end that an error of the crate means.
+    fn failed<E: Env>(&mut self, env: &mut E, e: Error) -> Stop {
+        if let Some(r) = self.ssh.take_refusal() {
+            if let Err(stop) = self.refused(env, &r) {
+                return stop;
             }
-            let report = counts.then(|| Report { reason, attempt: s.failures, user: user.clone(), proof: None });
-            env.decision(Decision { rule: Rule::Login, verdict: Verdict::Refuse, subject: user.clone(), key, why, report });
-            if counts {
-                s.failures += 1;
-            }
-            if s.failures >= MAX_FAILURES {
-                return Err((DISCONNECT_NO_MORE_AUTH_METHODS, "too many authentication failures"));
-            }
-            s.auth_failure(false);
-            Ok(())
-        };
-        if service != b"ssh-connection" {
-            return refuse(self, env, None, "service is not ssh-connection", true);
         }
-        match method {
-            // The probe every client opens with. Answer with the method that works.
-            Method::None => {
-                self.auth_failure(false);
-                Ok(())
-            }
-            Method::Other => refuse(self, env, None, "method not offered (public keys only)", true),
-            Method::PublicKey(req) => {
-                if req.alg != kex::HOSTKEY_ALG.as_bytes() {
-                    return refuse(self, env, None, "key type not accepted (ssh-ed25519 only)", true);
-                }
-                let Some(key) = auth::key_of_blob(req.blob) else {
-                    return refuse(self, env, None, "malformed public key", true);
+        match e {
+            Error::AlgoNoMatch { algo } => {
+                let why = match algo {
+                    "kex" => "no common key exchange (curve25519-sha256 only)",
+                    "hostkey" => "no common host key algorithm (ssh-ed25519 only)",
+                    "encryption" => "no common cipher (chacha20-poly1305@openssh.com only)",
+                    _ => "compression none is not offered",
                 };
-                let listed = self.cfg.authorized.iter().any(|a| a.key == key && a.user == user);
-                if !listed {
-                    // Asking about a key we do not list is not a bad signature. The client may have another. A signed attempt is a failure.
-                    return refuse(self, env, Some(key), "key is not authorized", req.signed);
-                }
-                if !req.signed {
-                    let mut w = Writer::new(MSG_USERAUTH_PK_OK);
-                    w.string(req.alg).string(req.blob);
-                    self.send(&w.buf);
-                    return Ok(());
-                }
-                let sid = self.session_id.ok_or((DISCONNECT_PROTOCOL_ERROR, "no session id"))?;
-                let Some(signature) = auth::signature_ok(&sid, &req, &key) else {
-                    return refuse(self, env, Some(key), "signature does not verify", true);
-                };
-                let recorded = env.admit(Decision {
-                    rule: Rule::Login,
-                    verdict: Verdict::Admit,
-                    subject: user.clone(),
-                    key: Some(key),
-                    why: "authorized key, signature verifies",
-                    report: Some(Report { reason: 0, attempt: self.failures, user: user.clone(), proof: Some(Proof { session_id: sid, signature }) }),
-                });
-                if !recorded && !cfg!(feature = "sshd-admit-canary") {
-                    return Err((DISCONNECT_NO_MORE_AUTH_METHODS, "login refused by the kernel"));
-                }
-                self.authed = true;
-                self.user = user.clone();
-                self.send(&[MSG_USERAUTH_SUCCESS]);
-                self.events.push_back(Event::Authenticated { user, key });
-                Ok(())
+                self.kex_refused(env, why);
+                Stop::Tell(DISCONNECT_KEY_EXCHANGE_FAILED, "no common algorithms")
             }
+            Error::BadKex => Stop::Tell(DISCONNECT_KEY_EXCHANGE_FAILED, "key exchange failed"),
+            Error::NotSSH | Error::BadDecrypt | Error::BigPacket { .. } | Error::WrongPacketLength | Error::NoRoom { .. } => Stop::Silent,
+            _ => Stop::Tell(DISCONNECT_PROTOCOL_ERROR, "protocol error"),
         }
     }
+}
 
-    fn on_global_request(&mut self, p: &[u8]) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        let bad = (DISCONNECT_PROTOCOL_ERROR, "malformed global request");
-        r.string().ok_or(bad)?;
-        let want_reply = r.boolean().ok_or(bad)?;
-        // Forwarding, keepalive, the rest of them: none of it is served.
-        if want_reply {
-            self.send(&[MSG_REQUEST_FAILURE]);
+enum End {
+    Stop(Stop),
+    /// The client did not offer the strict key exchange that is required.
+    NotStrict,
+    Ssh(Error),
+}
+
+impl From<Stop> for End {
+    fn from(stop: Stop) -> Self {
+        End::Stop(stop)
+    }
+}
+
+impl From<Error> for End {
+    fn from(e: Error) -> Self {
+        End::Ssh(e)
+    }
+}
+
+/// The connection without its protocol state, which the event in hand borrows. An event dropped unanswered is a refusal.
+struct On<'s, E> {
+    cfg: &'s Config,
+    env: &'s mut E,
+    peer: &'s mut Peer,
+    chan: &'s mut Option<Chan>,
+    events: &'s mut VecDeque<Event>,
+    exchanged: &'s mut bool,
+}
+
+impl<E: Env> On<'_, E> {
+    /// `false`: the peer ended the connection.
+    fn event(&mut self, event: ServEvent) -> Result<bool, End> {
+        match event {
+            ServEvent::Hostkeys(ask) => self.host_key(ask)?,
+            ServEvent::PubkeyAuth(ask) => self.login(ask)?,
+            ServEvent::OpenSession(ask) => {
+                if self.chan.is_some() {
+                    ask.reject(ChanFail::SSH_OPEN_RESOURCE_SHORTAGE)?;
+                    self.peer.session_refused(self.cfg, self.env, b"session", "one session at a time");
+                } else {
+                    *self.chan = Some(Chan { handle: ask.accept()?, eof: false, status: None, over: false });
+                }
+            }
+            ServEvent::SessionPty(ask) => {
+                let p = ask.request()?;
+                let event = Event::Pty { term: p.term.0.to_vec(), cols: p.cols, rows: p.rows };
+                ask.succeed()?;
+                self.events.push_back(event);
+            }
+            ServEvent::WindowChange { cols, rows, .. } => self.events.push_back(Event::Resize { cols, rows }),
+            ServEvent::SessionShell(ask) => {
+                ask.succeed()?;
+                self.events.push_back(Event::Shell);
+            }
+            ServEvent::SessionExec(ask) => {
+                let command = ask.raw_command()?.0.to_vec();
+                ask.succeed()?;
+                self.events.push_back(Event::Exec(command));
+            }
+            ServEvent::SessionSubsystem(ask) => {
+                ask.fail()?;
+                self.peer.session_refused(self.cfg, self.env, b"subsystem", NOT_OFFERED);
+            }
+            ServEvent::SessionEnv(ask) => {
+                ask.fail()?;
+                self.peer.session_refused(self.cfg, self.env, b"env", NOT_OFFERED);
+            }
+            ServEvent::Defunct => return Ok(false),
+            // The refusal that comes with a first or a password request is recorded by `Server::refused`.
+            ServEvent::FirstAuth(_) | ServEvent::PasswordAuth(_) | ServEvent::Authenticated | ServEvent::PollAgain => {}
         }
-        Ok(())
+        Ok(true)
     }
 
-    fn open_failure(&mut self, sender: u32, reason: u32, text: &str) {
-        let mut w = Writer::new(MSG_CHANNEL_OPEN_FAILURE);
-        w.u32(sender).u32(reason).string(text.as_bytes()).string(b"");
-        self.send(&w.buf);
-    }
-
-    fn on_channel_open<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
-        let bad = (DISCONNECT_PROTOCOL_ERROR, "malformed channel open");
-        let mut r = Reader::new(p);
-        r.u8();
-        let kind = r.string().ok_or(bad)?;
-        let sender = r.u32().ok_or(bad)?;
-        let window = r.u32().ok_or(bad)?;
-        let max_packet = r.u32().ok_or(bad)?;
-        let refuse = |s: &mut Self, env: &mut E, why: &'static str, reason: u32| {
-            let report = s.cfg.refusal_report(&s.user);
-            env.decision(Decision { rule: Rule::Session, verdict: Verdict::Refuse, subject: kind.to_vec(), key: None, why, report });
-            s.open_failure(sender, reason, why);
-        };
-        if kind != b"session" {
-            refuse(self, env, "channel type not offered (session only: no forwarding)", 3);
-            return Ok(());
+    fn host_key(&mut self, ask: sunset::event::ServHostkeys) -> Result<(), End> {
+        if !*self.exchanged && self.cfg.require_strict_kex && !ask.is_strict() && !cfg!(feature = "sshd-strict-kex-canary") {
+            return Err(End::NotStrict);
         }
-        if self.chan.is_some() {
-            refuse(self, env, "one session at a time", 4);
-            return Ok(());
-        }
-        if max_packet == 0 {
-            refuse(self, env, "peer's maximum packet size is zero", 2);
-            return Ok(());
-        }
-        self.chan = Some(Chan {
-            peer: sender,
-            peer_window: window as u64,
-            peer_max_packet: max_packet,
-            local_window: LOCAL_WINDOW,
-            returned: 0,
-            sent_close: false,
-            sent_eof: false,
+        let key = SignKey::from_agent_pubkey(&PubKey::Ed25519(Ed25519PubKey { key: Blob(self.cfg.host_public) }))?;
+        let env = &mut *self.env;
+        let mut refused = false;
+        // The host key signs in the keystore; the first exchange through the kernel, which takes its hash as the session id.
+        let done = ask.hostkeys_agent(&[&key], &mut |k| {
+            let sig = if k.first { env.sign_kex(k.input) } else { env.sign_host(k.hash) };
+            refused = sig.is_none();
+            sig.map(OwnedSig::Ed25519)
         });
-        let mut w = Writer::new(MSG_CHANNEL_OPEN_CONFIRMATION);
-        w.u32(sender).u32(0).u32(LOCAL_WINDOW).u32(LOCAL_MAX_PACKET);
-        self.send(&w.buf);
+        if refused {
+            return Ok(tell(DISCONNECT_KEY_EXCHANGE_FAILED, "host key unavailable")?);
+        }
+        if done.is_err() {
+            return Ok(tell(DISCONNECT_KEY_EXCHANGE_FAILED, "key exchange failed")?);
+        }
+        *self.exchanged = true;
         Ok(())
     }
 
-    /// The channel the message names. Ours is always 0.
-    fn chan_of(&mut self, r: &mut Reader) -> Result<&mut Chan, Fail> {
-        let id = r.u32().ok_or((DISCONNECT_PROTOCOL_ERROR, "malformed channel message"))?;
-        match &mut self.chan {
-            Some(c) if id == 0 => Ok(c),
-            _ => Err((DISCONNECT_PROTOCOL_ERROR, "message for a channel that is not open")),
+    /// A key the client asks about, or signed with. The signature, if there is one, verifies.
+    fn login(&mut self, ask: sunset::event::ServPubkeyAuth) -> Result<(), End> {
+        self.peer.login_request()?;
+        let user = ask.raw_username()?.0.to_vec();
+        let PubKey::Ed25519(key) = ask.pubkey()? else { return Ok(()) };
+        let key = key.key.0;
+        let signature = ask.signature()?;
+        if !self.cfg.authorized.iter().any(|a| a.key == key && a.user == user) {
+            // Asking about a key we do not list is not a bad signature. The client may have another. A signed attempt is a failure.
+            ask.reject()?;
+            return Ok(self.peer.login_refused(self.cfg, self.env, &user, Some(key), "key is not authorized", signature.is_some())?);
         }
-    }
-
-    fn on_window_adjust(&mut self, p: &[u8]) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        let c = self.chan_of(&mut r)?;
-        let n = r.u32().ok_or((DISCONNECT_PROTOCOL_ERROR, "malformed window adjust"))?;
-        // RFC 4254 §5.2: the window stays at or below 2^32 - 1.
-        c.peer_window = (c.peer_window + n as u64).min(u32::MAX as u64);
-        Ok(())
-    }
-
-    fn on_channel_data(&mut self, p: &[u8], extended: bool) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        let c = self.chan_of(&mut r)?;
-        if extended {
-            r.u32().ok_or((DISCONNECT_PROTOCOL_ERROR, "malformed extended data"))?;
+        let Some(OwnedSig::Ed25519(signature)) = signature else { return Ok(ask.allow()?) };
+        let session_id = <[u8; 32]>::try_from(ask.session_id()?).map_err(|_| Error::BadKex)?;
+        let mut d = Decision {
+            rule: Rule::Login,
+            verdict: Verdict::Admit,
+            subject: user.clone(),
+            key: Some(key),
+            why: "authorized key, signature verifies",
+            count: 1,
+            report: Some(Report { reason: 0, attempt: self.peer.failures, user: user.clone(), proof: Some(Proof { session_id, signature }) }),
+        };
+        let admitted = self.env.admit(&d) || cfg!(feature = "sshd-admit-canary");
+        if !admitted {
+            // The kernel has made its own record of this refusal.
+            (d.verdict, d.why, d.report) = (Verdict::Refuse, "the kernel did not record the login", None);
         }
-        let data = r.string().ok_or((DISCONNECT_PROTOCOL_ERROR, "malformed channel data"))?;
-        if data.len() > LOCAL_MAX_PACKET as usize || data.len() as u32 > c.local_window {
-            return Err((DISCONNECT_PROTOCOL_ERROR, "channel data over the window"));
+        self.env.decision(d);
+        if !admitted {
+            return Ok(tell(DISCONNECT_NO_MORE_AUTH_METHODS, "login refused by the kernel")?);
         }
-        c.local_window -= data.len() as u32;
-        if extended {
-            // A client has no stderr to send. Drop the bytes and give the window back.
-            c.returned += data.len() as u32;
-        } else if !data.is_empty() {
-            self.events.push_back(Event::Data(data.to_vec()));
-        }
-        Ok(())
-    }
-
-    fn on_channel_eof(&mut self, p: &[u8]) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        self.chan_of(&mut r)?;
-        self.events.push_back(Event::Eof);
-        Ok(())
-    }
-
-    fn on_channel_close(&mut self, p: &[u8]) -> Result<(), Fail> {
-        let mut r = Reader::new(p);
-        r.u8();
-        let c = self.chan_of(&mut r)?;
-        let (peer, sent) = (c.peer, c.sent_close);
-        if !sent {
-            let mut w = Writer::new(MSG_CHANNEL_CLOSE);
-            w.u32(peer);
-            self.send(&w.buf);
-        }
-        self.chan = None;
-        self.events.push_back(Event::Closed);
-        Ok(())
-    }
-
-    fn on_channel_request<E: Env>(&mut self, env: &mut E, p: &[u8]) -> Result<(), Fail> {
-        let bad = (DISCONNECT_PROTOCOL_ERROR, "malformed channel request");
-        let mut r = Reader::new(p);
-        r.u8();
-        let peer = self.chan_of(&mut r)?.peer;
-        let kind = r.string().ok_or(bad)?;
-        let want_reply = r.boolean().ok_or(bad)?;
-        let mut ok = true;
-        match kind {
-            b"pty-req" => {
-                let term = r.string().ok_or(bad)?.to_vec();
-                let cols = r.u32().ok_or(bad)?;
-                let rows = r.u32().ok_or(bad)?;
-                self.events.push_back(Event::Pty { term, cols, rows });
-            }
-            b"window-change" => {
-                let cols = r.u32().ok_or(bad)?;
-                let rows = r.u32().ok_or(bad)?;
-                self.events.push_back(Event::Resize { cols, rows });
-            }
-            b"shell" => self.events.push_back(Event::Shell),
-            b"exec" => {
-                let cmd = r.string().ok_or(bad)?.to_vec();
-                self.events.push_back(Event::Exec(cmd));
-            }
-            // Signals have nothing to act on here. Not a refusal, and no answer unless one was asked for.
-            b"signal" | b"eow@openssh.com" => {}
-            _ => {
-                ok = false;
-                env.decision(Decision {
-                    rule: Rule::Session,
-                    verdict: Verdict::Refuse,
-                    subject: kind.to_vec(),
-                    key: None,
-                    why: "channel request not offered (pty, shell, exec and window-change only)",
-                    report: self.cfg.refusal_report(&self.user),
-                });
-            }
-        }
-        if want_reply {
-            let mut w = Writer::new(if ok { MSG_CHANNEL_SUCCESS } else { MSG_CHANNEL_FAILURE });
-            w.u32(peer);
-            self.send(&w.buf);
-        }
+        ask.allow()?;
+        self.peer.authed = true;
+        self.peer.user = user.clone();
+        self.events.push_back(Event::Authenticated { user, key });
         Ok(())
     }
 }

@@ -9,7 +9,7 @@ use crate::tpm::{bank_base, floor_bank, floor_level, floor_spare, nv_definition,
     FLOOR_BYTES, FLOOR_MAX, NV_WRITTEN, UNDELETABLE_ATTRS};
 use crate::wire::{self, Cmd, Reader};
 use crate::{Error, Transport};
-use azos_crypto::{aes::Aes128, ct::{ct_eq, scrub_stack, secure_zero}, hkdf::hmac_sha256, sha256::sha256};
+use azos_crypto::{aes::Aes128, ct::{ct_eq, scrub_stack, secure_zero}, hkdf::hmac_sha256, sha256::{chained, sha256}};
 use azos_ecdh::{agree, Agreement, Refused, Zeroizing};
 
 mod pcr;
@@ -127,11 +127,32 @@ impl Carried {
     }
 }
 
+/// Whose an index of ours is.
+#[derive(Clone, Copy)]
+struct Place {
+    /// Bound to the PCR values of this boot.
+    current: bool,
+    /// The owner hierarchy cannot delete it.
+    fixed: bool,
+    written: bool,
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     bits: u64,
     current: bool,
     fixed: bool,
+}
+
+/// What [`Sealed::chain_carried`] found of an extend index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CarriedChain {
+    pub value: Digest,
+    /// The value is still bound to the PCR values of an earlier loader or kernel, or a move from them was cut:
+    /// [`Sealed::chain_rebind`] ends it.
+    pub moved: bool,
+    /// Its index cannot be deleted: while it is bound to other PCR values it says what it holds and takes no more.
+    pub fixed: bool,
 }
 
 /// What [`Sealed::floor_carry_banks`] found of a floor.
@@ -686,19 +707,25 @@ impl<T: Transport> Sealed<'_, T> {
         Ok(to)
     }
 
-    /// One index of a floor, `None` when there is none. One that is not ours under any PCR values is `NvMismatch`.
-    fn floor_slot(&mut self, index: u32, binding: &Binding) -> Result<Option<Slot>, Error> {
-        let mut b = [0; FLOOR_BYTES as usize];
-        let public = match self.load(index, &mut b) {
+    /// One index of `kind` and what it holds, `None` when there is none. One that is not ours under any PCR values is
+    /// `NvMismatch`.
+    fn place(&mut self, index: u32, binding: &Binding, kind: Bound, out: &mut [u8]) -> Result<Option<Place>, Error> {
+        let public = match self.load(index, out) {
             Err(Error::Tpm(wire::RC_HANDLE_1)) => return Ok(None),
             r => r?,
         };
-        let kind = Bound::Floor;
         let current = nv_definition(&public, kind.attrs(), kind.size(), &binding.nv_policy(kind)?).is_ok();
         if !current && !binding.of_other_pcrs(&public, kind) {
             return Err(Error::NvMismatch);
         }
-        Ok(Some(Slot { bits: u64::from_be_bytes(b), current, fixed: public.attrs & UNDELETABLE_ATTRS != 0 }))
+        Ok(Some(Place { current, fixed: public.attrs & UNDELETABLE_ATTRS != 0, written: public.attrs & NV_WRITTEN != 0 }))
+    }
+
+    /// One index of a floor, as [`Self::place`].
+    fn floor_slot(&mut self, index: u32, binding: &Binding) -> Result<Option<Slot>, Error> {
+        let mut b = [0; FLOOR_BYTES as usize];
+        let at = self.place(index, binding, Bound::Floor, &mut b)?;
+        Ok(at.map(|p| Slot { bits: u64::from_be_bytes(b), current: p.current, fixed: p.fixed }))
     }
 
     /// Have `index`, missing or already of `binding`, hold `bits` and read them back.
@@ -786,9 +813,18 @@ impl<T: Transport> Sealed<'_, T> {
 
     /// The counter after the increment, as the TPM proved it: a value not above the one read before is `Integrity`.
     pub fn counter_increment(&mut self, index: u32, mask: u32) -> Result<u64, Error> {
+        self.count(index, |s, public| s.bound(mask, wire::CC_NV_INCREMENT, |s, auth| s.nv_increment(public, auth)))
+    }
+
+    /// [`Self::counter_increment`] for a counter of [`Tpm::counter_provision`] with an empty password.
+    pub fn open_counter_increment(&mut self, index: u32) -> Result<u64, Error> {
+        self.count(index, |s, public| s.nv_increment(public, Auth::Session(&[])))
+    }
+
+    fn count(&mut self, index: u32, raise: impl FnOnce(&mut Self, &NvPublic) -> Result<(), Error>) -> Result<u64, Error> {
         let before = self.counter_read(index)?;
         let mut public = self.state(index)?;
-        self.bound(mask, wire::CC_NV_INCREMENT, |s, auth| s.nv_increment(&public, auth))?;
+        raise(self, &public)?;
         public.attrs |= NV_WRITTEN;
         let mut b = [0; COUNTER_BYTES as usize];
         self.nv_read(&public, Auth::Session(&[]), 0, &mut b)?;
@@ -802,6 +838,67 @@ impl<T: Transport> Sealed<'_, T> {
         let mut b = [0; CHAIN_BYTES as usize];
         self.load(index, &mut b)?;
         Ok(b)
+    }
+
+    /// The value of an extend index, whatever PCR values it is bound to: from the index, or from the spare one
+    /// ([`floor_spare`]) while a move that was cut left it there alone. `None` when there is no index of ours.
+    pub fn chain_carried(&mut self, index: u32, binding: &Binding) -> Result<Option<CarriedChain>, Error> {
+        let mut value = [0; CHAIN_BYTES as usize];
+        let at = self.place(index, binding, Bound::Chain, &mut value)?;
+        if let Some(Place { current: true, fixed, written: true }) = at {
+            return Ok(Some(CarriedChain { value, moved: false, fixed }));
+        }
+        let mut aside = [0; CHAIN_BYTES as usize];
+        let spare = match self.place(floor_spare(index), binding, Bound::Chain, &mut aside) {
+            Err(Error::NvMismatch) => None,
+            r => r?.filter(|s| s.written),
+        };
+        let found = match (at, spare) {
+            (Some(a), _) if a.written => CarriedChain { value, moved: true, fixed: a.fixed },
+            (_, Some(_)) => CarriedChain { value: aside, moved: true, fixed: false },
+            (Some(a), None) => CarriedChain { value, moved: !a.current, fixed: a.fixed },
+            (None, None) => return Ok(None),
+        };
+        if found.moved && !self.is_salted() { Err(Error::NoEntropy) } else { Ok(Some(found)) }
+    }
+
+    /// Bind an extend index to the PCR values of this boot, extended once, by `data`. An index that holds a value goes only
+    /// after the spare one holds the new value, so a cut anywhere leaves the old value or the new one for
+    /// [`Self::chain_carried`]. What the old value vouched for is the caller's to check first.
+    pub fn chain_rebind(&mut self, index: u32, binding: &Binding, data: &Digest) -> Result<(), Error> {
+        if !self.is_salted() {
+            return Err(Error::NoEntropy);
+        }
+        let aside = floor_spare(index);
+        let mut held = [0; CHAIN_BYTES as usize];
+        let at = self.place(index, binding, Bound::Chain, &mut held)?;
+        let mut spare = self.place(aside, binding, Bound::Chain, &mut held)?.is_some();
+        match at {
+            Some(a) if a.fixed && (a.written || !a.current) => return Err(Error::NvMismatch),
+            Some(a) if a.written => {
+                if spare {
+                    self.tpm.nv_undefine(&[], aside)?;
+                }
+                self.chain_put(aside, binding, data)?;
+                spare = true;
+                self.tpm.nv_undefine(&[], index)?;
+            }
+            Some(a) if !a.current => self.tpm.nv_undefine(&[], index)?,
+            _ => {}
+        }
+        self.chain_put(index, binding, data)?;
+        // The index holds the value now. A spare one that stays is not read while it does.
+        if spare {
+            let _ = self.tpm.nv_undefine(&[], aside);
+        }
+        Ok(())
+    }
+
+    /// Have `index`, missing or never extended, hold zeros extended by `data`, and read it back.
+    fn chain_put(&mut self, index: u32, binding: &Binding, data: &Digest) -> Result<(), Error> {
+        binding.provision(self.tpm, index, Bound::Chain)?;
+        self.chain_extend(index, binding.mask(), data)?;
+        if self.chain_read(index)? == chained(&[0; CHAIN_BYTES as usize], data) { Ok(()) } else { Err(Error::Integrity) }
     }
 
     pub fn chain_extend(&mut self, index: u32, mask: u32, data: &[u8]) -> Result<(), Error> {

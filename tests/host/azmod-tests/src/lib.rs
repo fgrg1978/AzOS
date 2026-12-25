@@ -8,7 +8,9 @@
 mod floor;
 mod kconfig;
 mod placed;
+mod relocations;
 mod ring0;
+mod window;
 
 use azos_azmod::{Host, Platform, Refusal};
 use azos_crypto::sig::{key_id, manifest_message, RsigKind, SigAlg};

@@ -29,7 +29,7 @@
 //!                                 exports/<n>/{endpoint, class} (of the endpoints listed)
 //! inspect.mcp         MCPD.ELF    endpoints/<name>/{index, server}
 //! inspect.components  COMPMGR.ELF components/<n>/{image, restart, serves, needs, dir, start, lazy, row}, scratch/<n>/{image, path}, scratch/rows, components/rows
-//! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}
+//! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}, first/{user, key} (Kconfig CONSOLE_FIRST_USER)
 //! inspect.clock       PTPD.ELF    clock/ptp_domain, clock/masters and clock/trusted = "<16 hex>,..." (when the row lists any)
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
 //! ```
@@ -56,7 +56,8 @@
 //! before the change's caller goes on: an endpoint's index and server from
 //! the endpoint pool, under its lock (`azos_ipc::endpoint::set_view_hook`), a
 //! component's `start` when the boot launcher finds its image missing
-//! ([`component_unstartable`]), a decision record where it is recorded
+//! ([`component_unstartable`]), the SSH key of the user the device made, which
+//! no signed row names ([`list_ssh_key`]), a decision record where it is recorded
 //! (`azos_decision::set_view_sink`). A reader never waits for a refresh. The
 //! counters (the file system's, the registry's, chaos's) are rewritten at
 //! every refresh. `components/rows` is written last and only when every
@@ -114,6 +115,8 @@ struct ViewIds {
     /// Each component's `start` and its topology row number, at most
     /// [`COMPONENTS`].
     starts: alloc::vec::Vec<(NodeId, usize)>,
+    /// `user` and `key` of the user the device made.
+    first: Option<(NodeId, NodeId)>,
 }
 
 /// Every view built, by [`ViewKind`].
@@ -270,6 +273,7 @@ fn build_view(
 ) -> Result<(), Error> {
     ids.endpoints.clear();
     ids.starts.clear();
+    ids.first = None;
     let root = NodeId::ROOT;
     if matches!(v, ViewKind::Names | ViewKind::Rpc | ViewKind::Mcp) {
         let mut eps = alloc::vec::Vec::new();
@@ -300,6 +304,10 @@ fn build_view(
                     b.bytes(d, "key", 32, key)?;
                     n += 1;
                 }
+            }
+            if azos_limits::CONSOLE_FIRST_USER {
+                let d = b.dir(root, "first")?;
+                ids.first = Some((b.string(d, "user", azos_topology::types::LOGIN_NAME_MAX, "")?, b.bytes(d, "key", 32, &[])?));
             }
             Ok(())
         }
@@ -438,7 +446,6 @@ fn build_components(
             let dir_s = "";
             text(b, d, "dir", dir_s)?;
             text(b, d, "path", if dir_s.is_empty() { row.image.as_str() } else { "" })?;
-            lx_modules(b, d, row)?;
             ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
             b.u64(d, "lazy", row.lazy as u64)?;
             b.u64(d, "row", i as u64)?;
@@ -467,30 +474,6 @@ fn build_scratch(b: &mut Builder<'_, '_>, top: NodeId, topo: &azos_topology::Top
         n += 1;
     }
     b.u64(dir, "rows", n)?;
-    Ok(())
-}
-
-/// The modules the row's server loads (`modules/<n>` of its component, one
-/// string per module, in load order): for a row that serves a Linux driver
-/// class, the list the kernel works out from the devices the bus admitted
-/// (`azos_syscall::module_ops::class_list`), which the manager hands the
-/// server as its arguments. No `modules` for any other row, or for a list the
-/// kernel refused: then the class's devices are taken back and each refusal
-/// is recorded (`boot::hwbus::refuse_linux_class`).
-fn lx_modules(b: &mut Builder<'_, '_>, d: NodeId, row: &azos_topology::TaskSpec<'_>) -> Result<(), Error> {
-    #[cfg(feature = "lx-server")]
-    if !row.lx_class.is_empty() {
-        let mut list = azos_syscall::module_ops::ModuleList::new();
-        if !azos_syscall::module_ops::class_list(row.lx_class.as_str(), &mut list) {
-            crate::boot::hwbus::refuse_linux_class(row.lx_class.as_str());
-        } else if list.iter().next().is_some() {
-            let dir = b.dir(d, "modules")?;
-            for (i, m) in list.iter().enumerate() {
-                text(b, dir, &Num::name("", i as u64), m)?;
-            }
-        }
-    }
-    let _ = (b, d, row);
     Ok(())
 }
 
@@ -571,6 +554,7 @@ pub(crate) fn install_views() {
             endpoint_changed(&name[..len], Some(i as u32), owner);
         }
     }
+    azos_syscall::first_user::install_ssh_show(list_ssh_key);
 }
 
 /// The named endpoint `name` was made, claimed, left unserved, handed over or
@@ -598,6 +582,18 @@ pub(crate) fn component_unstartable(row: usize) {
     let Some((w, ids)) = &all.0[ViewKind::Components as usize] else { return };
     for (id, _) in ids.starts.iter().filter(|(_, r)| *r == row) {
         let _ = w.set_u64(*id, 0);
+    }
+}
+
+/// The SSH key of the user the device made; an empty name and zeros for none. The key goes first and comes last, so no reader
+/// finds one under another's name.
+fn list_ssh_key(user: &str, key: &[u8; 32]) {
+    let Some((w, ids)) = views().and_then(|all| all.0[ViewKind::Logins as usize].as_ref()) else { return };
+    let Some((name, bytes)) = ids.first else { return };
+    let _ = w.set_bytes(bytes, &[]);
+    let _ = w.set_str(name, user);
+    if !user.is_empty() {
+        let _ = w.set_bytes(bytes, key);
     }
 }
 

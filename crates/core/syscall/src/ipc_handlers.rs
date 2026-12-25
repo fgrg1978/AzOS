@@ -5,7 +5,7 @@
 use azos_decision::numbers::PinSite;
 use azos_caps::cap_store;
 use azos_ipc::memobj;
-use azos_mm::pager;
+use azos_mm::{pager, uaccess::UserError};
 use azos_abi::cap::{ty, CapType};
 use azos_abi::invoke::{CLASS_CTL, CLASS_WAIT, CLASS_WRITE};
 use crate::handlers::note_typed_denial;
@@ -56,16 +56,23 @@ pub(crate) fn sent_desc_ok(d: &azos_abi::ipc_msg::MsgDesc, words: usize, caps: u
         && d.label & !label_mask() == 0
 }
 
+/// Write `d` back at `ptr` once the operation has taken effect, never past what its writer declared (`MsgDesc::write_back_len`).
+/// Any failure is `Fault`: `NoMemory` would read "not done, try again", and the caller would run it twice.
+/// Mutant `write-back-says-why`.
+pub(crate) fn write_back_desc(ptr: u64, d: &azos_abi::ipc_msg::MsgDesc, declared: azos_abi::version::Header) -> Result<(), i64> {
+    use azos_abi::{error::Status, ipc_msg::MsgDesc};
+    azos_sched::UserPtr::<MsgDesc>::new(ptr).write_prefix(d, MsgDesc::write_back_len(declared)).map_err(|_| Status::Fault.to_syscall_ret())
+}
+
 /// The descriptor at `ptr`: its header first, then the bytes the header
 /// declares (`MsgDesc::read_len`) and zero past them, so a writer that
 /// declared less never has memory read it did not give; the header the rest of
 /// the kernel judges is the one read first (`MsgDesc::with_header`). `Err` is
-/// the refusal: `Fault`, or `Invalid` when a field of a later minor is set.
+/// the refusal: the copy's ([`UserError`]), or `Invalid` when a field of a later minor is set.
 pub(crate) fn read_msg_desc(ptr: u64) -> Result<azos_abi::ipc_msg::MsgDesc, i64> {
     use azos_abi::{error::Status, ipc_msg::MsgDesc};
-    let fault = |_| Status::Fault.to_syscall_ret();
-    let head = azos_sched::UserPtr::<azos_abi::version::Header>::new(ptr).read().map_err(fault)?;
-    let body = azos_sched::UserPtr::<MsgDesc>::new(ptr).read_prefix(MsgDesc::read_len(head)).map_err(fault)?;
+    let head = azos_sched::UserPtr::<azos_abi::version::Header>::new(ptr).read().map_err(UserError::to_syscall_ret)?;
+    let body = azos_sched::UserPtr::<MsgDesc>::new(ptr).read_prefix(MsgDesc::read_len(head)).map_err(UserError::to_syscall_ret)?;
     let d = MsgDesc::with_header(body, head);
     match MsgDesc::unknown_len(head) {
         Some(0) => Ok(d),
@@ -139,7 +146,7 @@ fn unknown_fields_zero(ptr: u64, n: usize) -> Result<(), i64> {
     let own = core::mem::size_of::<azos_abi::ipc_msg::MsgDesc>();
     for at in (0..n).step_by(CHUNK) {
         let from = ptr.checked_add((own + at) as u64).ok_or(Status::Fault.to_syscall_ret())?;
-        let part = azos_sched::UserPtr::<[u8; CHUNK]>::new(from).read_prefix(n - at).map_err(|_| Status::Fault.to_syscall_ret())?;
+        let part = azos_sched::UserPtr::<[u8; CHUNK]>::new(from).read_prefix(n - at).map_err(UserError::to_syscall_ret)?;
         if part != [0; CHUNK] {
             return Err(Status::Invalid.to_syscall_ret());
         }
@@ -232,10 +239,8 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     if out_ptr == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    if azos_sched::current_user_pt() != 0
-        && !azos_sched::user_range_prepare_write(out_ptr as usize, PORT_WAIT_EVENT_BYTES)
-    {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(out_ptr, PORT_WAIT_EVENT_BYTES).prepare_write() {
+        return e.to_syscall_ret();
     }
     let cap: Cap<Port> = Cap::from_raw(crate::caps::handle_or_return!(cap_raw));
     let tid = azos_sched::current_task_tid();
@@ -243,10 +248,11 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     let result = cap_store::with_table(tid, |table| {
         table.get_op(cap, azos_abi::cap::CapPerms::READ, azos_abi::invoke::PORT_POLL)
     });
+    let mut refused = UserError::Fault;
     match result {
-        Some(Ok(r)) => match azos_ipc::port::port_poll_deliver_to(r, tid, now_ns, |e| copy_port_event_out(out_ptr, e)) {
+        Some(Ok(r)) => match azos_ipc::port::port_poll_deliver_to(r, tid, now_ns, |e| copy_port_event_out(out_ptr, e, &mut refused)) {
             Ok(true) => PORT_WAIT_EVENT_BYTES as i64,
-            Ok(false) => Status::Fault.to_syscall_ret(),
+            Ok(false) => refused.to_syscall_ret(),
             Err(e) => errno_for_port_err(e),
         },
         Some(Err(e)) => errno_for_port_err(azos_ipc::port::PortCapError::Cap(e)),
@@ -256,8 +262,8 @@ pub fn sys_port_poll_typed(cap_raw: u64, out_ptr: u64) -> i64 {
 
 use azos_abi::syscall_nr::PORT_WAIT_EVENT_BYTES;
 
-/// Write `event` through `out_ptr` as `port_event_decode` reads it (the bytes between code and source are 0) and report whether the copy succeeded.
-fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> bool {
+/// Write `event` through `out_ptr` as `port_event_decode` reads it (the bytes between code and source are 0). `false`: `refused` says why, and the port keeps the event.
+fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent, refused: &mut UserError) -> bool {
     let mut buf = [0u8; PORT_WAIT_EVENT_BYTES];
     buf[..8].copy_from_slice(&event.key.to_le_bytes());
     buf[8] = event.source_type;
@@ -265,16 +271,7 @@ fn copy_port_event_out(out_ptr: u64, event: &azos_ipc::port::PortEvent) -> bool 
     let c = azos_abi::syscall_nr::PORT_EVENT_CODE_OFFSET;
     buf[c..c + 2].copy_from_slice(&event.code.to_le_bytes());
     buf[azos_abi::syscall_nr::PORT_EVENT_SOURCE_OFFSET..].copy_from_slice(&event.source_id.to_le_bytes());
-    if azos_sched::current_user_pt() != 0 {
-        if azos_sched::UserPtr::<[u8; PORT_WAIT_EVENT_BYTES]>::new(out_ptr).write(&buf).is_err() {
-            return false;
-        }
-    } else {
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr as *mut u8, PORT_WAIT_EVENT_BYTES);
-        }
-    }
-    true
+    azos_sched::UserPtr::<[u8; PORT_WAIT_EVENT_BYTES]>::new(out_ptr).write(&buf).map_err(|e| *refused = e).is_ok()
 }
 
 /// `PORT_DESTROY`: a0=cap_handle. Frees the port slot
@@ -412,6 +409,35 @@ fn bind_object(
     Status::Busy.to_syscall_ret()
 }
 
+/// Bind the end of the Domain `dom`, which `tid` resolved through `handle`, to the port `r` names. The Domain may end, and its slot
+/// be taken again, at any point after the resolve. The death hook tells a binding it finds. One made after it is told here with the
+/// code the Domain kept, or, when a later end of the slot replaced that, undone and refused as a bind to an ended Domain is.
+/// `window` runs between the binding and the look at the Domain (host tests).
+pub(crate) fn bind_domain(
+    tid: u32, r: u32, dom: u32, handle: azos_abi::cap::CapHandle, key: u64, binder: Option<usize>, window: impl FnOnce(),
+) -> i64 {
+    use azos_abi::error::Status;
+    use azos_caps::cap::{targets::Domain, Cap};
+    use azos_ipc::port::{self, PortSourceKind};
+    if let Err(e) = port::port_bind_domain(r, dom, crate::caps::seal_handle(tid, handle), key, binder) {
+        return errno_for_port_err(e);
+    }
+    window();
+    let held = cap_store::with_table(tid, |t| {
+        port::source_still_held(t, Cap::<Domain>::from_raw(handle), dom, bind_op(ty::DOMAIN))
+    }) == Some(true);
+    if !held {
+        port::port_unbind_kind(r, PortSourceKind::Domain(dom));
+        return Status::CapStale.to_syscall_ret();
+    }
+    if let Some(code) = azos_sched::domain::exit_code(dom) {
+        port::port_domain_gone(dom, code);
+    } else if !azos_sched::domain::held(dom) && port::port_unbind_kind(r, PortSourceKind::Domain(dom)) {
+        return Status::CapStale.to_syscall_ret();
+    }
+    0
+}
+
 /// The doorbell word a `PORT_BIND` offset names in a region of `bytes`: a
 /// 4-aligned word wholly inside it, whose offset fits the futex key's `u32`.
 /// `offset` is the caller's raw word, so the end is computed checked.
@@ -473,7 +499,7 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 /// - `CapStale` / `CapKind` / `CapPerms` for the source capability,
 ///   recorded under its own kind;
 /// - `CapStale` when the port (or the ring) was destroyed before the
-///   binding was stored;
+///   binding was stored, or a Domain ended and its exit code is no longer kept;
 /// - `TableFull` when the port's source table is full;
 /// - `Refused` when the caller does not serve the endpoint;
 /// - `Busy` when the ring or endpoint already reports to another live port, or when another live
@@ -723,26 +749,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             0
         }
         Source::Domain(_) if !DOMAIN_BIND => Status::Invalid.to_syscall_ret(),
-        Source::Domain(dom) => {
-            let bound = port::port_bind_domain(r, dom, crate::caps::seal_handle(tid, handle), key, binder);
-            if let Err(e) = bound {
-                return errno_for_port_err(e);
-            }
-            let held = cap_store::with_table(tid, |t| {
-                port::source_still_held(t, Cap::<Domain>::from_raw(handle), dom, bind_op(ty::DOMAIN))
-            }) == Some(true);
-            if !held {
-                port::port_unbind_kind(r, PortSourceKind::Domain(dom));
-                return Status::CapStale.to_syscall_ret();
-            }
-            // The Domain's end was told between the resolve and the bind: the
-            // hook found no binding, so the end is reported here, with the code
-            // it kept.
-            if let Some(code) = azos_sched::domain::exit_code(dom) {
-                port::port_domain_gone(dom, code);
-            }
-            0
-        }
+        Source::Domain(dom) => bind_domain(tid, r, dom, handle, key, binder, || {}),
         Source::Pressure => {
             // A port destroyed (or its slot reused) after the epoch is read is
             // found stale by the first delivery, which clears the binding.
@@ -853,27 +860,22 @@ pub fn sys_port_wait(cap_raw: u64, out_ptr: u64, deadline_ns: u64) -> i64 {
         Some(Err(e)) => return errno_for_port_err(PortCapError::Cap(e)),
         None => return Status::Invalid.to_syscall_ret(),
     };
-    if azos_sched::current_user_pt() != 0
-        && !azos_sched::user_range_prepare_write(out_ptr as usize, PORT_WAIT_EVENT_BYTES)
-    {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(out_ptr, PORT_WAIT_EVENT_BYTES).prepare_write() {
+        return e.to_syscall_ret();
     }
     azos_ipc::irq_bind::irq_ack_on_wait(&azos_irq::CHIP, r, tid);
+    let mut refused = UserError::Fault;
     let waited = azos_ipc::port::port_wait_deliver(r, tid, deadline_ns, port_now_ns, |until| {
         task_block_killable(port_block_reason(r, until)) == BlockOutcome::Refused
-    }, |e| copy_port_event_out(out_ptr, e));
+    }, |e| copy_port_event_out(out_ptr, e, &mut refused));
     match waited {
         Ok(Some(true)) => PORT_WAIT_EVENT_BYTES as i64,
-        Ok(Some(false)) => Status::Fault.to_syscall_ret(),
+        Ok(Some(false)) => refused.to_syscall_ret(),
         Ok(None) => 0,
         Err(e) => errno_for_port_err(e),
     }
 }
 
-
-/// `shm_acquire_typed` out-blob layout: 8 bytes total.
-/// `[0..4] page_count u32 LE, [4] perms u8 (0=RO,1=RW), [5..8] pad`.
-const SHM_ACQUIRE_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_memobj_err(e: memobj::MemObjError) -> i64 {
     use azos_abi::error::Status;
@@ -995,12 +997,13 @@ pub fn sys_shm_create_typed(page_count: u64, creation: u64, src: u64) -> i64 {
 }
 
 /// `MEMOBJ_ACQUIRE`: a0=cap_handle, a1=out_ptr. Bumps
-/// the region refcount and writes an 8-byte blob (page_count u32 LE,
-/// perms u8, 3-byte pad) to `out_ptr`. Returns `SHM_ACQUIRE_OUT_BYTES`
+/// the region refcount and writes `MEMOBJ_INFO_BYTES` (page_count u32 LE,
+/// perms u8: 0 read-only, 1 read-write, 3-byte pad) to `out_ptr`. Returns that count
 /// on success or `-Status`. The reference is booked to the caller and given
 /// back, with the caller's others, by `SYS_MO_UNMAP`.
 pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     use azos_abi::error::Status;
+    use azos_abi::invoke::MEMOBJ_INFO_BYTES;
     use azos_caps::cap::{targets::Shm, Cap};
     use memobj::MemPerms;
 
@@ -1013,10 +1016,8 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     // stays booked forever after the caller is told `Fault`, since nothing
     // downstream of the failed copy releases it. Validating first means the
     // destination is already known-good by the time `memobj_acquire_cap` runs.
-    if azos_sched::current_user_pt() != 0
-        && !azos_sched::user_range_prepare_write(out_ptr as usize, SHM_ACQUIRE_OUT_BYTES)
-    {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u8>::new(out_ptr, MEMOBJ_INFO_BYTES).prepare_write() {
+        return e.to_syscall_ret();
     }
     let cap: Cap<Shm> = Cap::from_raw(crate::caps::handle_or_return!(cap_raw));
     // The process owns and holds it, not the thread.
@@ -1026,26 +1027,16 @@ pub fn sys_shm_acquire_typed(cap_raw: u64, out_ptr: u64) -> i64 {
     });
     match result {
         Some(Ok((page_count, perms))) => {
-            let mut buf = [0u8; SHM_ACQUIRE_OUT_BYTES];
+            let mut buf = [0u8; MEMOBJ_INFO_BYTES];
             buf[..4].copy_from_slice(&(page_count as u32).to_le_bytes());
             buf[4] = match perms {
                 MemPerms::ReadOnly => 0,
                 MemPerms::ReadWrite => 1,
             };
-            if azos_sched::current_user_pt() != 0 {
-                if azos_sched::UserPtr::<[u8; SHM_ACQUIRE_OUT_BYTES]>::new(out_ptr).write(&buf).is_err() {
-                    return Status::Fault.to_syscall_ret();
-                }
-            } else {
-                unsafe {
-                    core::ptr::copy_nonoverlapping(
-                        buf.as_ptr(),
-                        out_ptr as *mut u8,
-                        SHM_ACQUIRE_OUT_BYTES,
-                    );
-                }
+            match azos_sched::UserPtr::<[u8; MEMOBJ_INFO_BYTES]>::new(out_ptr).write(&buf) {
+                Ok(()) => MEMOBJ_INFO_BYTES as i64,
+                Err(e) => e.to_syscall_ret(),
             }
-            SHM_ACQUIRE_OUT_BYTES as i64
         }
         Some(Err(e)) => errno_for_memobj_err(e),
         None => Status::Invalid.to_syscall_ret(),
@@ -1407,7 +1398,7 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, (writable, max_write): (boo
     let access = MapAccess { write: writable, max_write: max_write && writable };
     match memobj::memobj_map_commit_ref(tid, r, space, va, page_count, access) {
         Ok(true) => {
-            crate::handlers::mmap_area_placed(va);
+            crate::handlers::mmap_area_placed(va, va + span);
             va as i64
         }
         _ => {
@@ -1537,7 +1528,7 @@ pub(crate) fn end_loan(space: pager::SpaceRef, r: u32, start: usize, end: usize)
     crate::handlers::mmap_unmapped(start, end);
 }
 
-/// Width in bytes of the phys-addr out-blob for SYS_RING_SETUP.
+/// Bytes of the address `SYS_RING_SETUP` writes.
 const IORING_PHYS_OUT_BYTES: usize = 8;
 
 pub(crate) fn errno_for_ioring_err(e: azos_ipc::io_ring::IoRingCapError) -> i64 {
@@ -1585,25 +1576,21 @@ fn unmap_ring_page(va: usize, phys: usize, pages: usize) {
 /// ring and write the address to `out_ptr`. A kernel caller gets the physical one. A refusal leaves a mapping only if it is recorded.
 fn place_ring(tid: u32, r: u32, phys: u64, pages: usize, out_ptr: u64) -> Result<(), i64> {
     use azos_abi::error::Status;
-    if azos_sched::current_user_pt() == 0 {
-        let buf = phys.to_le_bytes();
-        // SAFETY: a kernel caller's own buffer of `IORING_PHYS_OUT_BYTES`.
-        unsafe {
-            core::ptr::copy_nonoverlapping(buf.as_ptr(), out_ptr as *mut u8, IORING_PHYS_OUT_BYTES);
+    let at = if azos_sched::current_user_pt() == 0 {
+        phys
+    } else {
+        let grant = crate::phys_map::Grant { pa: phys as usize, pages, write: true, mem: azos_arch_api::MemType::WB };
+        let va = crate::phys_map::map_user(&grant).ok_or(Status::NoMemory.to_syscall_ret())?;
+        #[cfg(test)]
+        crate::file_lease::__run(&RING_MAPPED);
+        if azos_ipc::io_ring::io_ring_record_user_va(r, tid, va).is_err() {
+            // The destroy does not know of an unrecorded mapping.
+            unmap_ring_page(va, phys as usize, pages);
+            return Err(Status::NoMemory.to_syscall_ret());
         }
-        return Ok(());
-    }
-    let grant = crate::phys_map::Grant { pa: phys as usize, pages, write: true, mem: azos_arch_api::MemType::WB };
-    let va = crate::phys_map::map_user(&grant).ok_or(Status::NoMemory.to_syscall_ret())?;
-    #[cfg(test)]
-    crate::file_lease::__run(&RING_MAPPED);
-    if azos_ipc::io_ring::io_ring_record_user_va(r, tid, va).is_err() {
-        // The destroy does not know of an unrecorded mapping.
-        unmap_ring_page(va, phys as usize, pages);
-        return Err(Status::NoMemory.to_syscall_ret());
-    }
-    let buf = (va as u64).to_le_bytes();
-    azos_sched::UserSlice::<u8>::new(out_ptr, IORING_PHYS_OUT_BYTES).write_from(&buf).map_err(|_| Status::Fault.to_syscall_ret())
+        va as u64
+    };
+    azos_sched::UserSlice::<u8>::new(out_ptr, IORING_PHYS_OUT_BYTES).write_from(&at.to_le_bytes()).map_err(UserError::to_syscall_ret)
 }
 
 /// What a test runs, as a sibling thread of the caller, while a new ring's page is mapped and not recorded.
@@ -1771,8 +1758,8 @@ pub(crate) fn ring_restrict(cap_raw: u64, w: &[u64; azos_abi::ipc_msg::MSG_WORDS
         Some(Err(e)) => return errno_for_ioring_err(IoRingCapError::Cap(e)),
         None => return Status::Invalid.to_syscall_ret(),
     };
-    if !list.is_empty() && azos_sched::UserSlice::<u64>::new(q.list, list.len()).read_into(list).is_err() {
-        return Status::Fault.to_syscall_ret();
+    if let Err(e) = azos_sched::UserSlice::<u64>::new(q.list, list.len()).read_into(list) {
+        return e.to_syscall_ret();
     }
     if !list.iter().all(|&h| cap_store::open_handle(tid, h).is_some_and(|h| !h.is_null())) {
         return Status::CapStale.to_syscall_ret();

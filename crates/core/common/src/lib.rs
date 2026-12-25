@@ -3,6 +3,7 @@
 #![no_std]
 
 pub mod caller_mem;
+pub mod cell;
 pub mod crc32c;
 pub mod devgen;
 pub mod envelope;
@@ -16,6 +17,7 @@ pub mod window;
 // 64-bit atomics only. AzOS-micro (riscv32imac) has neither the counters nor the parked-CPU mask.
 #[cfg(target_has_atomic = "64")]
 pub mod wcet;
+pub mod zeroed;
 
 #[cfg(target_has_atomic = "64")]
 use core::sync::atomic::AtomicU64;

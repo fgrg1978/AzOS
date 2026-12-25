@@ -289,26 +289,15 @@ const BLOCK: usize = 2 * 1024 * 1024;
 /// The first page number of the pages left in the blocks, apart from the others'.
 const BLOCK_FIRST: u64 = 1 << 33;
 
-/// A mapping of one block at a block's boundary. The next mapping goes right after the last one, up or down: the space
-/// between is held while the block is asked for again.
+/// A mapping of one block at a block's boundary: cut out of one of two blocks.
 fn map_block() -> Option<usize> {
-    let mut pads = [(0usize, 0usize); 4];
-    let mut found = None;
-    for (step, pad) in pads.iter_mut().enumerate() {
-        let at = map(BLOCK / sys::page_size())?;
-        let off = at % BLOCK;
-        if off == 0 {
-            found = Some(at);
-            break;
-        }
-        unmap_word(at as u64, BLOCK as u64);
-        let len = if step % 2 == 0 { BLOCK - off } else { off };
-        *pad = (map(len / sys::page_size())?, len);
+    let whole = map(2 * BLOCK / sys::page_size())?;
+    let at = whole.next_multiple_of(BLOCK);
+    if at != whole {
+        unmap_word(whole as u64, (at - whole) as u64);
     }
-    for (at, len) in pads.into_iter().filter(|p| p.1 != 0) {
-        unmap_word(at as u64, len as u64);
-    }
-    found
+    unmap_word((at + BLOCK) as u64, (whole + BLOCK - at) as u64);
+    Some(at)
 }
 
 /// Leave one page in every free block of the machine, so that none is whole while most of RAM is free: the first touch of
@@ -372,7 +361,9 @@ fn purge_control(ctl: &MemCtl) {
             fail(b"purge FAIL contents of a held object", &[(b"page", i as u64)]);
         }
     }
-    let _ = sys::mem::release(cap);
+    if let Some(shm) = sys::Cap::from_raw(cap) {
+        let _ = sys::mem::release(shm);
+    }
     say(b"purge control PASS", &[]);
 }
 
@@ -416,7 +407,9 @@ fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: azos_abi::cap::HandleWo
     if again >= 0 {
         fail(b"purge FAIL a purged object mapped", &[]);
     }
-    let _ = sys::mem::release(cap);
+    if let Some(shm) = sys::Cap::from_raw(cap) {
+        let _ = sys::mem::release(shm);
+    }
     // The budget is all held: a rebuild is what a program gives room for.
     release(held, chunk);
     let (fresh, va) = volatile_object(8);
@@ -425,7 +418,9 @@ fn purge_round_trip(ctl: &MemCtl, p: &mut Pressure, cap: azos_abi::cap::HandleWo
             fail(b"purge FAIL rebuilt object", &[(b"page", i as u64)]);
         }
     }
-    let _ = sys::mem::release(fresh);
+    if let Some(shm) = sys::Cap::from_raw(fresh) {
+        let _ = sys::mem::release(shm);
+    }
     say(b"purge PASS", &[(b"rc", again.unsigned_abs() as u64), (b"waited_ms", waited)]);
 }
 

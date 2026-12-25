@@ -7,3 +7,4 @@ time	2	clock discipline: sample takes the wall clock, step budget, floor, trust 
 time	3	l2-time-03b: pinned PTP label, delay floor, [clock] master lists (+2 -0 ~4)
 time	3	L2 block 3: arch_api 9, devif 20, topology 37 raised in source; time adds (+2 -0 ~0)
 time	4	L3 block: devices, power, network queues and presets joined (+5 -0 ~2)
+time	4	Joined block: command names, key files opened by copy, shared-image placement, protected bus ranges inside the window check (+26 -0 ~0)

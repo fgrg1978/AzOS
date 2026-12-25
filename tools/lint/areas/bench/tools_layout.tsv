@@ -27,3 +27,4 @@ bench	vsbench_nicq.sh	placed	-
 bench	vsbench_tcp_peer.py	placed	-
 bench	vsbench_x86_64.sh	placed	-
 bench	xcore_linux/	manual	the Linux side of the in-kernel cross-CPU lines (KTEST_BENCH): a person runs it on a Linux machine or guest next to a ktest-bench boot
+build	lx_kbuild/	placed	-

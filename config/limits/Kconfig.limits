@@ -210,6 +210,29 @@ config NET_SCOPES_MAX
       bytes; rows with the same limit share it, and a grant without one takes
       none. A grant that finds the table full is refused.
 
+config LAUNCH_PACKAGES_MAX
+    int "Packages the launch grants held at once can name"
+    range 1 1024
+    default 8    if HWCLASS_EMBEDDED
+    default 64   if HWCLASS_DESKTOP
+    default 256  if HWCLASS_SERVER
+    default 32
+    help
+      A `node` grant on `pkg.<id>` is the right to start any program of that
+      package. Each distinct package among the grants tasks hold takes one row,
+      given back when the last grant on it goes. A grant that finds every row
+      taken is not minted and leaves a `cap-denial` record (`why`).
+
+config LAUNCH_NAMES_MAX
+    int "Images the launch grants held at once can name"
+    range 1 1024
+    default 128  if HWCLASS_SERVER
+    default 32
+    help
+      The same for the grants on one image (`TOOLBOX.ELF`). A package whose
+      program the component manager would start gets no grant for it when the
+      topology already names this many images.
+
 config MAX_SOCKETS
     int "Maximum total sockets (TCP + UDP)"
     range 1 65536
@@ -917,6 +940,23 @@ config COREUTIL_INSTANCES
       No static RAM (an integer the topology builder reads); each instance's
       pages are checked against free RAM at boot.
 
+config UUTILS_INSTANCES
+    int "Live CAT.ELF (or UUTILS.ELF) processes the shell can run at once"
+    range 2 32
+    default 8
+    help
+      As TOOLBOX_INSTANCES, for the command from uutils that reads files:
+      CAT.ELF, or UUTILS.ELF where one image holds the six commands.
+
+config UUTILS_TEXT_INSTANCES
+    int "Live processes of each command from uutils that opens no file"
+    range 1 32
+    default 2
+    help
+      TRUE.ELF, FALSE.ELF, PWD.ELF, BASENAME.ELF and DIRNAME.ELF end as soon
+      as they have written one line, so a pipeline seldom has two of one of
+      them alive. Boot checks the pages of every configured instance of each.
+
 config AUTORUN_MEM_PAGES
     int "Frame budget of the default topology's autorun row (pages)"
     range 16 1048576
@@ -1240,16 +1280,41 @@ config PMM_PCP_HIGH
       build time). Cached frames are counted by `pmm::free_pages()`.
 
 config PMM_ZONE_MAX_PAGES
-    int "Most frames one type zone may own (0: no bound)"
+    int "Most frames one type zone may own (0: its share of the RAM)"
     range 0 16777216
     default 0
     help
       A zone keeps every frame it was ever given, so a burst of page tables
       (a fork storm) or rings leaves that many frames out of general reach
-      for good. With a bound, a zoned allocation that finds the zone at the
-      bound and its free list empty fails with OutOfMemory, as an exhausted
-      allocator does; other zones and general allocation are untouched. 0 is
-      bounded by RAM only. Read only with PMM_TYPE_ZONES on.
+      for good. A zoned allocation that finds the zone at its bound and no
+      free run in it fails with OutOfMemory, as an exhausted allocator does;
+      other zones and general allocation are untouched. 0 takes the bound
+      from the frames the machine has: PMM_ZONE_PAGE_TABLE_PCT and
+      PMM_ZONE_RING_PCT. Another number is the bound of every zone. Read
+      only with PMM_TYPE_ZONES on.
+
+config PMM_ZONE_PAGE_TABLE_PCT
+    int "Page-table zone: most of the RAM it may own (percent)"
+    range 1 100
+    default 25
+    help
+      A page table of 4 KiB maps 2 MiB, so tables that are full need 1/512 of
+      what they map; a program that touches one page in each 2 MiB needs a
+      table for each. At the bound a map, a fault or a fork that needs one
+      more table is refused as with no memory. 100 is bounded by RAM only.
+      Read with PMM_TYPE_ZONES on and PMM_ZONE_MAX_PAGES 0.
+
+config PMM_ZONE_RING_PCT
+    int "io_ring zone: most of the RAM it may own (percent)"
+    range 1 100
+    default 10
+    help
+      A ring is one page, or a contiguous run of up to 21 pages for 1024
+      entries (IORING_SQ_MAX). Rings of unlike sizes can leave free runs none
+      of which holds the next ring, so the zone may own more than its rings
+      ever held at once: this is where that stops. At the bound a ring no free
+      run holds is refused as with no memory. Read with PMM_TYPE_ZONES on and
+      PMM_ZONE_MAX_PAGES 0.
 
 config USER_STACK_SIZE_KB
     int "Default user-task stack size (KiB)"
@@ -2457,38 +2522,38 @@ config SHARED_SYSIMAGE
     bool "Sealed shared system image: one read-only copy of the leaf crates"
     depends on !MICRO
     default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
-    default y if FOREIGN_DRIVERS_LX && LX_SERVER_SKELETON && LX_MODULE_TOKENS > 1 && !HWCLASS_EMBEDDED && !PRESET_ROBOT && !PRESET_IOT_HMI && !PRESET_WEARABLE
     default n
     help
       tools/build/sysimage_link.py, tools/image/sysimage_pack.py,
       crates/core/sched/src/sysimage.rs: the native system programs of one
       build share one physical, read-only copy of the leaf crates they all
       link (core, alloc, libsys, ualloc, crypto, inspect, srv), mapped into
-      each process at the window below its data; each process keeps its own
-      address space and holds only its own code and data. The copy is
+      each process at one window; each process keeps its own address space and
+      holds only its own code and data. With USER_ASLR the kernel picks the
+      window's place at random at every boot, the same for every process, and
+      each program's own code moves apart from it at every spawn. The copy is
       SYSIMG.ELF on the volume (and in the OTA set); every client carries a
       note with its SHA-256, the kernel hashes the file at boot against the
       digest the build compiled in and maps exactly that image, or refuses
       every client. The programs on Rust's std (the SDK's) share a second image
       made the same way, STDIMG.ELF: core, alloc, std and its system layer,
       stdrt and libsys as the SDK builds them. It exists when the build has two
-      or more of them. relibc and assembly programs stay static.
+      or more of them. Assembly programs stay static.
 
       Off: every program is a static, LTO-linked ELF, as before; the kernel
       maps no window, refuses an image that names one, and links none of
       the image's code (feature `sysimage`).
 
       Default y where many processes run the same leaf code: the desktop
-      and server profiles, and a build whose lx environment starts more
-      than one driver server (LX_MODULE_TOKENS > 1 servers at once, each a
-      spawn of LXSRV.ELF). Default n on the small profiles (MCU, micro, IoT,
+      and server profiles. Default n on the small profiles (MCU, micro, IoT,
       wearable, robot): few processes, and the image's resident pages and
       the clients' lost LTO cost more there than the sharing returns.
 
       Cost: the image's pages stay resident while the system runs, and the
-      clients are linked without LTO across the boundary (each call into the
-      image is a direct call; the allocator shims and the panic handler are
-      reached through one indirect jump). Off on the MCU profile: tasks there
+      clients are linked without LTO across the boundary. A call into the
+      image goes through a jump and a read-only word the kernel relocates at
+      launch, because the two move apart; so do the allocator shims and the
+      panic handler, which the image calls. Off on the MCU profile: tasks there
       are functions of one image already.
 
 config SYSIMAGE_WINDOW_KIB
@@ -2497,13 +2562,11 @@ config SYSIMAGE_WINDOW_KIB
     range 256 1024
     default 1024
     help
-      The VA window of SYSIMG.ELF, ending where the program's first
-      2 MiB leaf span ends (image base + 2 MiB - window): no page-table page
-      is added, and a client's own text and read-only data must fit below it
-      (one that does not stays static). The build fails when the image
-      outgrows it. STDIMG.ELF does not use this number: its window starts one
-      page above the image base, a client's own code follows it, and it may
-      take what is left of the 2 MiB.
+      The most SYSIMG.ELF may take, its code and read-only data: the build
+      fails when the image outgrows it. STDIMG.ELF does not use this number:
+      its limit is 2 MiB with the writable data each program has of its own.
+      Neither is an address: the kernel places the images
+      (Documentation/contracts/image-placement.md, "Shared system images").
 
 config SYSIMAGE_STATIC
     string "Programs that stay static (comma-separated FAT names)"
@@ -2528,16 +2591,23 @@ config SYSIMAGE_CRYPTO
       domains let one process probe which image code another executes
       (flush and reload), so the strict postures keep crypto out.
 
-config SYSIMAGE_LX_CORE
-    bool "The lx core (lx_emul, the lx loader) in the system image"
-    depends on SHARED_SYSIMAGE && FOREIGN_DRIVERS_LX
-    default y
+config SYSIMAGE_PLACE_REQUIRE
+    bool "Refuse a system image no random place was drawn for"
+    depends on SHARED_SYSIMAGE && !USER_ASLR_NEVER
+    default y if BUILD_TYPE_CERTIFIABLE || !SECURITY_GENERAL
+    default n
     help
-      The Linux driver emulation every lx server runs (crates/drivers/lx/emul
-      and the lx module loader) goes into the shared image, so every lx class
-      server maps one physical copy of it and holds only its .ko and its own
-      data. Off, each lxsrv carries its own copy (shared between spawns only
-      by the exec image cache).
+      crates/core/sched/src/sysimage.rs. The kernel draws the place of each
+      system image at boot. There is none to draw without an entropy seed, or
+      when no place has room for the image.
+
+      y: the image is refused, and so is every program on it, with a line on
+      the console and a boot-chain record (reason 6). The static programs run,
+      the component manager among them. n: the image stays at its linked
+      address, the same at every boot, and the sysimage-place record is Deny.
+
+      Default y above the General security level, as KASLR_REQUIRE for the
+      kernel's own place. A build that sets it lower says so at boot.
 
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
@@ -2667,10 +2737,12 @@ config HWBUS_PROTECTED_RANGES
     default 64 if (HWCLASS_DESKTOP || HWCLASS_SERVER)
     default 32
     help
-      crates/drivers/hwbus/src/bus.rs, PROTECTED_RANGES. The boot marks the
-      kernel image and every range of memory the firmware names (the banks
-      and reserved regions of a device tree, the memory map of a PC), so
-      that no register window handed to ring 3 shows memory. Ranges that
+      crates/core/mm/src/device_window.rs, SPANS. The boot records the
+      kernel image, the other memory the kernel keeps for itself (frame
+      descriptors, panic record, device tree) and every range of memory the
+      firmware names (the banks and reserved regions of a device tree, the
+      memory map of a PC), so that no register window handed to ring 3 shows
+      memory, and none of the kernel's lies over its own. Ranges that
       touch share an entry. When one has no entry, no window can be checked
       against it and ring 3 gets none, said at boot; raise this number then.
       A PC's firmware map has more ranges than a board's device tree, so a
@@ -2703,6 +2775,21 @@ config HWBUS_HOLDERS
       device's registers or has its I/O ports open, and in how many maps, so
       that a device two processes had is free again when both have ended.
       One more process than this is refused the map (`TableFull`).
+
+config MM_DEVICE_WINDOW_MAX_MIB
+    int "Largest device window the kernel maps (MiB)"
+    range 64 65536
+    default 256
+    help
+      crates/core/mm/src/device_window.rs. The kernel maps registers and a
+      framebuffer page by page, 2 MiB of page tables per GiB, at an address
+      and of a size a device tree, a PCI function or the firmware gives. A
+      window larger than this is refused with nothing mapped, and the
+      refusal is printed. 256 MiB holds an 8K framebuffer and every
+      interrupt controller this kernel drives (a PLIC takes 64 MiB, hence
+      the lower bound). Raise it for a device with a larger BAR that a
+      kernel driver maps whole. A window given to ring 3 has its own bound,
+      1 MiB. Cost: none until such a window is mapped.
 
 config MAX_MMIO_REGIONS
     int "Device windows the kernel records for replay into task tables"

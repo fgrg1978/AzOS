@@ -191,11 +191,11 @@ choice
       define it again at zero, so the TPM floor stands beside
       BOOTMETA's, never alone, unless the platform provisioned it. A
       change of a bound PCR (a loader update, or a kernel update on a
-      chained board) leaves an index the kernel no longer recognises:
-      BOOTMETA's floor holds and the index needs provisioning again
-      (Documentation/update.md). With no TPM found,
-      or one that fails, BOOTMETA's floors hold alone and the boot says
-      so. A release build with KEY_ROTATION and a TPM starts on TPM NV;
+      chained board) leaves an index with a policy for the old values: the
+      boot reads its level, defines it again under the new ones and sets the
+      level. The extend index is defined again once the two files match its
+      old value (Documentation/update.md). With no TPM found, or one that
+      fails, TPM_ABSENT and OTA_FLOOR_UNREADABLE decide. A release build with KEY_ROTATION and a TPM starts on TPM NV;
       without a TPM in the configuration (embedded classes) the floor stays
       in BOOTMETA, and with KEY_ROTATION the boot then records
       `key floor: bootmeta-only` (a hardening-fallback decision, subject 16),
@@ -208,6 +208,36 @@ choice
     config OTA_FLOOR_TPM_NV
         bool "TPM NV: BOOTMETA and a TPM NV index, the higher wins"
         depends on TPM
+endchoice
+
+choice OTA_FLOOR_UNREADABLE
+    prompt "A TPM floor that cannot be read"
+    depends on OTA_FLOOR_TPM_NV
+    default OTA_FLOOR_UNREADABLE_REFUSE if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default OTA_FLOOR_UNREADABLE_VOLUME
+    help
+      The TPM answers, and a floor index cannot be read: it is not ours, the
+      TPM returns an error, or the image declares a measured boot chain
+      (KEYSTORE_TPM_CHAIN) and PCR 4 holds no measurement. Each is recorded
+      (hardening-fallback, subject 25). The index that vouches for
+      /FLOORS.A and /FLOORS.B counts as one. An index of ours left behind by
+      a loader or kernel update is not lost: the boot defines it again at the
+      level or over the floors it held, or, where the TPM does not let it,
+      goes by them without raising them there. Such an index is believed
+      only in a session with a key from the seeded entropy pool. The floors
+      are read after the persisted seed, so a board where neither that seed
+      nor an earlier source is credited loses them at each boot after an
+      update. A build that declares no measured chain has no TPM floor to
+      lose. It counts for a machine whose TPM is gone too (TPM_ABSENT).
+
+    config OTA_FLOOR_UNREADABLE_VOLUME
+        bool "BOOTMETA's floor holds alone"
+    config OTA_FLOOR_UNREADABLE_REFUSE
+        bool "take no update in that boot"
+        help
+          Whoever wrote an older BOOTMETA back would otherwise choose the
+          floor. A system update, a kernel-only install and a record of the
+          key set are refused until a boot reads the floor.
 endchoice
 
 config OTA_BLANK_BOOT_RECORD

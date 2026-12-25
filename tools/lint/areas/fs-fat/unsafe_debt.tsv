@@ -4,4 +4,4 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/fs/src/fat32.rs	10
+crates/fs/src/fat32.rs	8

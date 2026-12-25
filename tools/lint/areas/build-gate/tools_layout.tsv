@@ -39,6 +39,7 @@ build	build_slot.py	placed	-
 build	test_build_slot.py	placed	-
 build	sysimage_ld.py	placed	-
 build	sysimage_link.py	placed	-
+build	sysimage_jump.py	placed	-
 build	test_sysimage_static.py	placed	-
 build	test_sysimage_link.py	placed	-
 build	affected.py	manual	the scope of a validation (crates, ISAs, host suites, rows, lane) for land.py: its caller is the harness hook that lands after the owner's decision
@@ -87,7 +88,6 @@ lint	hwbus_id_files.py	placed	-
 lint	driver_matrix.py	placed	-
 lint	lint_select.py	placed	-
 lint	lint_touched.sh	placed	-
-lint	driver_env_lint.py	placed	-
 lint	out_dir_lint.py	placed	-
 lint	size_budget.py	placed	-
 lint	size_budget.tsv	placed	-
@@ -162,7 +162,6 @@ dev	wt_prepare.sh	placed	-
 lib	azos_tools.py	placed	-
 lib	codestrip.py	placed	-
 lib	companion_dir.sh	placed	-
-lib	driver_envs.py	placed	-
 lib	out_dir.py	placed	-
 lib	qemu_count.sh	placed	-
 lib	rust_channel.sh	placed	-

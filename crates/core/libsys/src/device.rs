@@ -15,10 +15,10 @@ use azos_abi::invoke::{
     DEVICE_CONFIG_BYTES, DEVICE_WINDOW_CONFIG,
     PORT_BIND, QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_FILTER, QUEUE_NICQ_KICK,
 };
-use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI, SYS_CAP_INFO, SYS_MO_MAP};
-use azos_rings::region::{Publish, SpscBytes};
+use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, PORT_BIND_F_REMOVE, PORT_SRC_IRQ, PORT_SRC_MSI, SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG, SYS_CAP_INFO, SYS_MO_MAP};
+use azos_rings::region::{BytesProducer, Publish, SharedMap, SpscBytes};
 
-use super::{invoke, syscall2, syscall4};
+use super::{invoke, invoke_values, syscall2, syscall4};
 
 /// A hardware-bus device this task holds.
 #[derive(Debug)]
@@ -199,8 +199,8 @@ pub struct NicRings {
     queue: CapRef<'static, NicQueue>,
     _rx: Cap<Shm>,
     _tx: Cap<Shm>,
-    rx: SpscBytes,
-    tx: SpscBytes,
+    rx: SpscBytes<'static>,
+    tx: BytesProducer<'static>,
     mac: [u8; 6],
     frame_max: usize,
     stamp: u8,
@@ -219,15 +219,20 @@ impl NicRings {
 
     /// The receive ring: the kernel fills it with frames and completions.
     #[inline(always)]
-    pub fn rx(&self) -> SpscBytes {
+    pub fn rx(&self) -> SpscBytes<'_> {
         self.rx
     }
 
-    /// The transmit ring: the kernel drains it at each kick, and between them as [`nicq_publish`] says. The kernel laid it out:
-    /// push with `BytesProducer::attach`, never `new`.
+    /// The transmit ring's producer, to look at: the kernel drains the ring at each kick, and between them as [`nicq_publish`] says.
     #[inline(always)]
-    pub fn tx(&self) -> SpscBytes {
-        self.tx
+    pub fn tx(&self) -> &BytesProducer<'_> {
+        &self.tx
+    }
+
+    /// Put `head` and then `body` on the transmit ring as one item. What it returns goes to [`nicq_publish`].
+    #[inline(always)]
+    pub fn push_parts(&mut self, acq_ns: u64, head: &[u8], body: &[u8]) -> Publish {
+        self.tx.push_parts(acq_ns, head, body)
     }
 
     /// The interface's MAC.
@@ -252,7 +257,7 @@ impl NicRings {
 impl Drop for NicRings {
     #[inline(always)]
     fn drop(&mut self) {
-        let _ = invoke(self.queue.raw(), QUEUE_NICQ_DETACH, [0; 4]);
+        let _ = invoke_values::<QUEUE_NICQ_DETACH>(self.queue.raw(), [0; 4]);
     }
 }
 
@@ -286,7 +291,7 @@ pub fn mmio_map(dev: &Device, access: CapPerms) -> Result<NonNull<u8>, DeviceErr
 /// `offset`. `Invalid` when the part starts inside a page or is not in the window; `NoDevice` also for a window the device has not.
 #[inline(always)]
 pub fn mmio_map_part(dev: &Device, access: CapPerms, window: u32, offset: u64, len: u64) -> Result<(NonNull<u8>, usize), DeviceError> {
-    match invoke(dev.cap.raw(), DEVICE_MMIO_MAP, [access.bits() as u64, window as u64, offset, len]) {
+    match invoke_values::<DEVICE_MMIO_MAP>(dev.cap.raw(), [access.bits() as u64, window as u64, offset, len]) {
         (0, r) => NonNull::new(r[0] as usize as *mut u8).map(|base| (base, r[1] as usize)).ok_or(DeviceError::NoDevice),
         (e, _) => Err(device_error(e)),
     }
@@ -313,7 +318,7 @@ pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Op
         Some(c) => c as u64,
         None => DEVICE_IRQ_CPU_ANY,
     };
-    match invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ, line.raw() as u64, key, cpu]).0 {
+    match invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_IRQ, line.raw() as u64, key, cpu]).0 {
         0 => Ok(None),
         r if r > 0 => Cap::from_raw(r as azos_abi::cap::HandleWord).map(Some).ok_or(DeviceError::Invalid),
         r => Err(device_error(r)),
@@ -323,7 +328,7 @@ pub fn irq_bind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>, key: u64, cpu: Op
 /// Remove this task's binding of `line` from `port`. The line comes back masked. `NotFound` if the task binds none.
 #[inline(always)]
 pub fn irq_unbind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>) -> Result<(), DeviceError> {
-    done(invoke(port.raw(), PORT_BIND, [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line.raw() as u64, 0, 0]).0)
+    done(invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_IRQ | PORT_BIND_F_REMOVE, line.raw() as u64, 0, 0]).0)
 }
 
 /// Bind MSI-X vector `vector` of the PCI function `dev`, whose registers this process has mapped, to `port` with key `key` on
@@ -332,7 +337,7 @@ pub fn irq_unbind(line: CapRef<'_, Irq>, port: CapRef<'_, Port>) -> Result<(), D
 #[inline(always)]
 pub fn msi_bind(dev: &Device, vector: u16, port: CapRef<'_, Port>, key: u64, cpu: Option<u32>) -> Result<Cap<Irq>, DeviceError> {
     let at = u64::from(vector) << 32 | u64::from(cpu.unwrap_or(u32::MAX));
-    match invoke(port.raw(), PORT_BIND, [PORT_SRC_MSI, dev.cap.raw() as u64, key, at]).0 {
+    match invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_MSI, dev.cap.raw() as u64, key, at]).0 {
         r if r > 0 => Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(DeviceError::Invalid),
         r => Err(device_error(r)),
     }
@@ -341,7 +346,7 @@ pub fn msi_bind(dev: &Device, vector: u16, port: CapRef<'_, Port>, key: u64, cpu
 /// Remove the binding of vector `vector` of `dev`: the kernel masks its entry.
 #[inline(always)]
 pub fn msi_unbind(dev: &Device, vector: u16, port: CapRef<'_, Port>) -> Result<(), DeviceError> {
-    match invoke(port.raw(), PORT_BIND, [PORT_SRC_MSI | PORT_BIND_F_REMOVE, dev.cap.raw() as u64, 0, u64::from(vector) << 32]).0 {
+    match invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_MSI | PORT_BIND_F_REMOVE, dev.cap.raw() as u64, 0, u64::from(vector) << 32]).0 {
         0 => Ok(()),
         r => Err(device_error(r)),
     }
@@ -350,7 +355,7 @@ pub fn msi_unbind(dev: &Device, vector: u16, port: CapRef<'_, Port>) -> Result<(
 /// Acknowledge through `line`: the handle [`irq_bind`] answered, or the line's own when it answered none. Call it once the device was quietened.
 #[inline(always)]
 pub fn irq_ack(line: CapRef<'_, Irq>) -> Result<Ack, DeviceError> {
-    match invoke(line.raw(), DEVICE_IRQ_ACK, [0; 4]).0 {
+    match invoke_values::<DEVICE_IRQ_ACK>(line.raw(), [0; 4]).0 {
         0 => Ok(Ack::Live),
         r if r > 0 => Ok(Ack::Held),
         r => Err(device_error(r)),
@@ -363,7 +368,8 @@ pub fn irq_ack(line: CapRef<'_, Irq>) -> Result<Ack, DeviceError> {
 /// `Taken` if the region is already bound, `Cap(NoSpace)` if no binding is free, `Io` if the domain refused.
 #[inline(always)]
 pub fn dma_map<'a>(dev: &'a Device, region: &'a Cap<Shm>, dir: DmaDir) -> Result<DmaMapping<'a>, DeviceError> {
-    match invoke(dev.cap.raw(), DEVICE_DMA_MAP, [region.raw() as u64, dir as u64, 0, 0]) {
+    // SAFETY: no word is an address, and a program that can name `region` reaches its pages as shared memory only.
+    match unsafe { invoke(dev.cap.raw(), DEVICE_DMA_MAP, [region.raw() as u64, dir as u64, 0, 0]) } {
         (0, r) => Ok(DmaMapping { device: dev.cap(), region: region.as_ref(), bus: r[0], len: r[1], coherent: r[2] != 0 }),
         (e, _) => Err(device_error(e)),
     }
@@ -391,7 +397,7 @@ pub fn dma_unbind(dev: &Device, region: CapRef<'_, Shm>) -> Result<(), DeviceErr
 
 #[inline(always)]
 fn unmap_word(device: CapRef<'_, Mmio>, region: CapRef<'_, Shm>) -> isize {
-    invoke(device.raw(), DEVICE_DMA_UNMAP, [region.raw() as u64, 0, 0, 0]).0
+    invoke_values::<DEVICE_DMA_UNMAP>(device.raw(), [region.raw() as u64, 0, 0, 0]).0
 }
 
 /// Open `count` ports from `first` for this thread: the row grant `ioport.<first>.<count>`, then [`ioport_enable`].
@@ -414,7 +420,7 @@ pub fn ioport_open(first: u16, count: u16) -> Result<IoPorts, DeviceError> {
 /// Open the ports of `ports` to the calling thread (`DEVICE_IOPORT_ENABLE`).
 #[inline(always)]
 pub fn ioport_enable(ports: CapRef<'_, targets::IoPorts>) -> Result<(), DeviceError> {
-    done(invoke(ports.raw(), DEVICE_IOPORT_ENABLE, [0; 4]).0)
+    done(invoke_values::<DEVICE_IOPORT_ENABLE>(ports.raw(), [0; 4]).0)
 }
 
 /// Give the ports up now and report the result. Dropping them does the same without a result.
@@ -423,26 +429,36 @@ pub fn ioport_close(ports: IoPorts) -> Result<(), DeviceError> {
     done(unsafe { super::syscall1(azos_abi::syscall_nr::SYS_CAP_CLOSE, ports.cap.into_raw() as u64) })
 }
 
-/// Take `queue` off the kernel stack onto `rx` (kernel fills) and `tx` (kernel drains).
-/// Each ring is a zero-filled, read-write, physically contiguous region of `bytes` bytes, mapped here first.
-/// The kernel writes each ring's geometry into its header.
-/// `Invalid` if a region is too small for two slots, read-only, shared, or not contiguous.
+/// Take `queue` off the kernel stack onto two rings of `slots` slots: one the kernel fills, one it drains.
+/// Each sits in a contiguous region made and mapped here. `Invalid` for fewer than two slots.
 /// `NoDevice` if there is no NIC or no such queue, `Taken` (the kernel's `Busy`) if the queue is already attached.
 /// `Refused` (and recorded) for the queue carrying this node's stack or the e-stop and link path.
-/// `Unsupported` without `NET_NIC_QUEUES`. A region that does not map returns that refusal in this family.
+/// `Unsupported` without `NET_NIC_QUEUES`. A region that is not made or mapped returns that refusal.
 #[inline(always)]
-pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>, bytes: usize) -> Result<NicRings, DeviceError> {
-    let rx_at = map(&rx)?;
-    let tx_at = map(&tx)?;
-    let r = match invoke(queue.raw(), QUEUE_NICQ_ATTACH, [rx.raw() as u64, tx.raw() as u64, azos_abi::nic_queue::ATTACH_NEED_WAKEUP, 0]) {
+pub fn nicq_attach(queue: CapRef<'static, NicQueue>, slots: u32) -> Result<NicRings, DeviceError> {
+    let pages = azos_abi::nic_queue::ring_bytes(slots).div_ceil(super::page_size());
+    let region = || {
+        let shm = super::mem::create(pages as u64, super::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT)
+            .map_err(|e| device_error(e.word()))?;
+        map(&shm).map(|at| (shm, at))
+    };
+    let (rx, rx_at) = region()?;
+    let (tx, tx_at) = region()?;
+    // SAFETY: no word is an address; the kernel writes the two regions made above, which only the rings below read.
+    let r = match unsafe { invoke(queue.raw(), QUEUE_NICQ_ATTACH, [rx.raw() as u64, tx.raw() as u64, azos_abi::nic_queue::ATTACH_NEED_WAKEUP, 0]) } {
         (0, r) => r,
         (e, _) => return Err(device_error(e)),
     };
     let (frame_max, slot_bytes) = azos_abi::nic_queue::geometry_of_word(r[1]);
-    let ring = |at| SpscBytes::from_header(at, bytes).filter(|r| r.slot_bytes == slot_bytes);
+    let ring = |at| {
+        // SAFETY: a region of `pages` pages made and mapped above, which only the two rings use, and `NicRings` lends a ring only
+        // while its region is open.
+        let map = unsafe { SharedMap::<'static>::from_mapping(at, pages * super::page_size()) }?;
+        SpscBytes::from_header(map).filter(|r| r.slot_bytes() == slot_bytes)
+    };
     let Some((rx_ring, tx_ring)) = ring(rx_at).zip(ring(tx_at)) else {
         // A header the kernel did not write is no ring.
-        let _ = invoke(queue.raw(), QUEUE_NICQ_DETACH, [0; 4]);
+        let _ = invoke_values::<QUEUE_NICQ_DETACH>(queue.raw(), [0; 4]);
         return Err(DeviceError::Invalid);
     };
     Ok(NicRings {
@@ -450,7 +466,7 @@ pub fn nicq_attach(queue: CapRef<'static, NicQueue>, rx: Cap<Shm>, tx: Cap<Shm>,
         _rx: rx,
         _tx: tx,
         rx: rx_ring,
-        tx: tx_ring,
+        tx: BytesProducer::attach(tx_ring),
         mac: azos_abi::nic_queue::mac_of_word(r[0]),
         frame_max: frame_max as usize,
         stamp: r[2] as u8,
@@ -474,7 +490,7 @@ pub fn nicq_leave(rings: &NicRings, mac: [u8; 6]) -> Result<(), DeviceError> {
 
 #[inline(always)]
 fn group(rings: &NicRings, mac: [u8; 6], join: u64) -> Result<(), DeviceError> {
-    done(invoke(rings.queue().raw(), QUEUE_NICQ_FILTER, [azos_abi::nic_queue::mac_word(mac), join, 0, 0]).0)
+    done(invoke_values::<QUEUE_NICQ_FILTER>(rings.queue().raw(), [azos_abi::nic_queue::mac_word(mac), join, 0, 0]).0)
 }
 
 /// Get what the last push on `rings`' transmit ring announced sent; `pushed` is what that push answered. A call only when nobody
@@ -499,7 +515,7 @@ pub fn nicq_publish(rings: &NicRings, pushed: Publish) -> Result<(), DeviceError
 /// `NotFound` if this task has no attachment, `Taken` if another of its threads is draining the ring.
 #[inline(always)]
 pub fn nicq_kick(queue: CapRef<'_, NicQueue>) -> Result<u32, DeviceError> {
-    match invoke(queue.raw(), QUEUE_NICQ_KICK, [0; 4]).0 {
+    match invoke_values::<QUEUE_NICQ_KICK>(queue.raw(), [0; 4]).0 {
         r if r >= 0 => Ok(r as u32),
         r => Err(device_error(r)),
     }
@@ -588,7 +604,6 @@ impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
     }
 
     fn bind(&self, pages: usize, dir: azos_drvkit::Direction) -> Result<azos_drvkit::ring3::Bound, azos_drvkit::DmaError> {
-        use azos_abi::syscall_nr::{SHM_CREATE_KIND_SHIFT, SHM_KIND_CONTIG};
         use azos_drvkit::{Direction, DmaError};
         let obj = super::mem::create(pages as u64, super::SHM_RW | SHM_KIND_CONTIG << SHM_CREATE_KIND_SHIFT)
             .map_err(|_| DmaError::NoMemory)?;
@@ -599,22 +614,28 @@ impl azos_drvkit::ring3::DmaSys for KitDma<'_> {
             Direction::Bidirectional => DmaDir::Bidirectional,
         };
         // Once mapped, a refusal here or in `unbind` releases the mapping and the handle together (`SYS_MO_UNMAP`).
-        let obj = core::mem::ManuallyDrop::new(obj);
-        let handle = obj.raw();
-        let Ok(m) = dma_map(self.dev, &obj, dir) else {
-            let _ = super::mem::release(handle);
-            return Err(DmaError::Refused);
-        };
-        let b = azos_drvkit::ring3::Bound { handle, cpu: cpu.as_ptr(), bus: m.bus(), len: m.len() as usize, coherent: m.coherent() };
-        // The binding outlives this call: `unbind` ends it.
-        core::mem::forget(m);
-        Ok(b)
+        let bound = dma_map(self.dev, &obj, dir).map(|m| {
+            let b = azos_drvkit::ring3::Bound { handle: obj.raw(), cpu: cpu.as_ptr(), bus: m.bus(), len: m.len() as usize, coherent: m.coherent() };
+            // The binding outlives this call: `unbind` ends it.
+            core::mem::forget(m);
+            b
+        });
+        match bound {
+            Ok(b) => {
+                let _ = obj.into_raw();
+                Ok(b)
+            }
+            Err(_) => {
+                let _ = super::mem::release(obj);
+                Err(DmaError::Refused)
+            }
+        }
     }
 
     fn unbind(&self, handle: azos_abi::cap::HandleWord) -> Result<(), azos_drvkit::DmaError> {
-        let region = CapRef::<Shm>::from_raw(handle).ok_or(azos_drvkit::DmaError::Refused)?;
-        let r = dma_unbind(self.dev, region).map_err(|_| azos_drvkit::DmaError::Refused);
-        let _ = super::mem::release(handle);
+        let region = Cap::<Shm>::from_raw(handle).ok_or(azos_drvkit::DmaError::Refused)?;
+        let r = dma_unbind(self.dev, region.as_ref()).map_err(|_| azos_drvkit::DmaError::Refused);
+        let _ = super::mem::release(region);
         r
     }
 }

@@ -1801,8 +1801,8 @@ impl<N: Native> Runtime<N> {
     /// break; a native program maps memory, and a Linux program expects a
     /// break. The break is a run of anonymous pages mapped one after another:
     /// the first page on the first request, then whatever is missing at the
-    /// end. The kernel places anonymous mappings adjacently, so a mapping the
-    /// program made in the middle stops the run from growing. The answer is
+    /// end. The kernel places a mapping whose hint is the end of what the task
+    /// has right there, so a mapping the program made past the run stops it from growing. The answer is
     /// then the old break, which is how Linux refuses, and malloc falls back
     /// to `mmap`. Shrinking is not done. A request below the break returns
     /// the break.
@@ -1829,7 +1829,8 @@ impl<N: Native> Runtime<N> {
             };
             if want > s.brk_end {
                 let more = want - s.brk_end;
-                let at = self.native.mmap(0, more, Prot::READ_WRITE, MapFlags::NONE);
+                // The hint: at the end of the run if it is still the end of what the task has, not in an address given back.
+                let at = self.native.mmap(s.brk_end, more, Prot::READ_WRITE, MapFlags::NONE);
                 if at != s.brk_end as i64 {
                     // Not adjacent to the run, or refused. Give back whatever was mapped.
                     if at > 0 {

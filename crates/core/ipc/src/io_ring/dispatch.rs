@@ -32,6 +32,7 @@ fn dispatch_connect(
     data: SharedWindow<'_>,
     ops: &IoRingOps,
     owner_tid: u32,
+    label: u32,
     parked_free: bool,
     admitted: &Admitted,
 ) -> Step {
@@ -49,7 +50,7 @@ fn dispatch_connect(
     if !parked_free {
         return Step::Done(Err(IO_ERR_PARKED_FULL));
     }
-    match (ops.net_connect)(owner_tid, sqe.handle(), &req) {
+    match (ops.net_connect)(owner_tid, sqe.handle(), &req, label) {
         Ok(a) if a > 0 => Step::Park(ParkedOn::Connect(sqe.handle(), req.deadline()), a as u32),
         r => Step::Done(r),
     }
@@ -116,7 +117,7 @@ pub(super) fn dispatch_entry(
     // Every opcode below `OP_TIMER` completes now: one compare, not a chain,
     // on the path every ring entry takes.
     if sqe.opcode < OP_TIMER {
-        return Step::Done(dispatch_sqe(sqe, data, bufs, ops, owner_tid, deadline, &admitted));
+        return Step::Done(dispatch_sqe(sqe, data, bufs, ops, owner_tid, deadline, &admitted, limits));
     }
     match sqe.opcode {
         OP_TIMER if sqe.param2 != 0 || sqe.param3 != 0 => clocked_timer(sqe, ops),
@@ -144,7 +145,9 @@ pub(super) fn dispatch_entry(
             Some(r) => Step::Done(r),
             None => Step::Park(ParkedOn::Child(sqe.handle()), 0),
         },
-        OP_NET_CONNECT => dispatch_connect(sqe, data, ops, owner_tid, parked_free, &admitted),
+        OP_NET_CONNECT => {
+            dispatch_connect(sqe, data, ops, owner_tid, left::entry_label(limits.ring, owner_tid), parked_free, &admitted)
+        }
         OP_FSYNC => {
             let ticket = match (ops.file_fsync)(owner_tid, sqe.handle()) {
                 Ok(t) => t,
@@ -160,7 +163,7 @@ pub(super) fn dispatch_entry(
                 None => Step::Park(ParkedOn::Flush(ticket), 0),
             }
         }
-        _ => Step::Done(dispatch_sqe(sqe, data, bufs, ops, owner_tid, deadline, &admitted)),
+        _ => Step::Done(dispatch_sqe(sqe, data, bufs, ops, owner_tid, deadline, &admitted, limits)),
     }
 }
 
@@ -367,6 +370,7 @@ pub(super) fn dispatch_sqe(
     owner_tid: u32,
     deadline: u64,
     admitted: &Admitted,
+    limits: &Limits,
 ) -> OpResult {
     let cap = sqe.handle();
     let p1 = sqe.param1;
@@ -382,7 +386,7 @@ pub(super) fn dispatch_sqe(
         // (`SQE_F_FIXED`) in a registered buffer.
         OP_NET_SEND => {
             let win = sqe_window(owner_tid, sqe, data, bufs, ops, false)?;
-            (ops.net_send)(owner_tid, cap, win)
+            (ops.net_send)(owner_tid, cap, win, left::entry_label(limits.ring, owner_tid))
         }
 
         // The receive twin: `READ` on the same kind of handle, the bytes taken
@@ -440,7 +444,7 @@ pub(super) fn dispatch_sqe(
                 *w = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
             }
             let mut rep = [0u64; CALL_WORDS];
-            let answered = (ops.idl_call)(owner_tid, cap, &req, n, deadline, &mut rep);
+            let answered = (ops.idl_call)(owner_tid, cap, &req, n, deadline, left::entry_label(limits.ring, owner_tid), &mut rep);
             // The reply goes back whole, zeros past its last word; a refusal
             // that has a receipt leaves it in the window, the one that has none
             // leaves the window as ring 3 wrote it.

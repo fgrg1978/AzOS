@@ -11,6 +11,8 @@ pub mod idle;
 
 pub mod cfi;
 
+pub mod shstk;
+
 pub mod debug;
 
 pub mod pstate;
@@ -20,7 +22,31 @@ pub mod ucode;
 pub mod errata;
 
 use crate::trap::gdt::{Tss, GDT_ENTRIES};
+use crate::trap::idt::IST_USED;
+use azos_arch_api::PAGE_SIZE;
 
+/// As `mmu::isolate::BUILT`, which the host tests of this file do not have.
+const ISOLATE: bool = azos_arch_api::isa::x86_64::ISOLATE_KERNEL.allowed();
+
+/// Entry stacks of a CPU: ring 3's traps, then one for each IST stack. A frame is on one only while the entry and the exit code changes CR3.
+/// None in a kernel built without `X86_ISOLATE_KERNEL`.
+pub const ENTRY_STACKS: usize = if ISOLATE { 1 + IST_USED } else { 0 };
+/// Ring 3's `iretq` frame, one saved register, and below them the frame of a #GP at that `iretq`.
+pub const ENTRY_STACK_BYTES: usize = 256;
+/// Above the first frame of an IST entry stack: the address of this [`PerCpu`], then the number of the IST stack, from 1.
+pub const ENTRY_IST_TOP: usize = 16;
+
+#[repr(C, align(16))]
+pub struct EntryStack(pub [u64; ENTRY_STACK_BYTES / 8]);
+
+/// What [`PerCpu`] keeps to itself, up to the page ring 3's root maps.
+const HIDDEN_BYTES: usize = 8 * 8;
+const HIDDEN_PAD: usize = if ISOLATE { PAGE_SIZE - HIDDEN_BYTES - 8 * IST_USED } else { 0 };
+const ENTRY_WORDS: usize = if ISOLATE { 2 } else { 0 };
+const ENTRY_USED: usize = ENTRY_STACKS * ENTRY_STACK_BYTES + 8 * ENTRY_WORDS + 8 * GDT_ENTRIES + core::mem::size_of::<Tss>();
+const TAIL_PAD: usize = if ISOLATE { ENTRY_USED.next_multiple_of(PAGE_SIZE) - ENTRY_USED } else { 0 };
+
+/// With the kernel isolated the first page is the kernel's alone, and the rest ([`PERCPU_ENTRY`] on) stays mapped while ring 3 runs, on every CPU.
 #[repr(C, align(64))]
 pub struct PerCpu {
     /// At offset 0, so `mov %gs:0` reads it.
@@ -30,10 +56,20 @@ pub struct PerCpu {
     pub kernel_rsp: u64,
     pub user_rsp: u64,
     pub fp_live: u64,
+    /// `mmu::isolate::cr3_flip` once ring 3 runs on roots of its own. 0: it does not.
+    pub cr3_flip: u64,
     /// Padding so `gdt` stays 64-byte aligned. The live CR3 is `tlb::AZOS_HART_CR3`, not a field here.
-    pub _reserved: [u64; 3],
+    pub _reserved: [u64; 2],
+    /// Where a frame on an IST entry stack goes: the first RSP of each IST stack.
+    pub ist: [u64; if ISOLATE { IST_USED } else { 0 }],
+    _hidden: [u8; HIDDEN_PAD],
+    /// First in the mapped part: one that overflows meets a page ring 3's root has not.
+    pub entry_stacks: [EntryStack; ENTRY_STACKS],
+    /// `cr3_flip` again, and ring 3's RSP while `syscall` has no stack.
+    pub entry_words: [u64; ENTRY_WORDS],
     pub gdt: [u64; GDT_ENTRIES],
     pub tss: Tss,
+    _tail: [u8; TAIL_PAD],
 }
 
 impl PerCpu {
@@ -44,9 +80,15 @@ impl PerCpu {
             kernel_rsp: 0,
             user_rsp: 0,
             fp_live: 0,
-            _reserved: [0; 3],
+            cr3_flip: 0,
+            _reserved: [0; 2],
+            ist: [0; if ISOLATE { IST_USED } else { 0 }],
+            _hidden: [0; HIDDEN_PAD],
+            entry_stacks: [const { EntryStack([0; ENTRY_STACK_BYTES / 8]) }; ENTRY_STACKS],
+            entry_words: [0; ENTRY_WORDS],
             gdt: [0; GDT_ENTRIES],
             tss: Tss::new(),
+            _tail: [0; TAIL_PAD],
         }
     }
 }
@@ -63,6 +105,21 @@ pub const PERCPU_USER_RSP: usize = core::mem::offset_of!(PerCpu, user_rsp);
 pub const PERCPU_FP_LIVE: usize = core::mem::offset_of!(PerCpu, fp_live);
 pub const PERCPU_TSS_RSP0: usize = core::mem::offset_of!(PerCpu, tss) + crate::trap::gdt::TSS_RSP0;
 
+pub const PERCPU_SELF: usize = core::mem::offset_of!(PerCpu, self_ptr);
+pub const PERCPU_CR3_FLIP: usize = core::mem::offset_of!(PerCpu, cr3_flip);
+pub const PERCPU_IST: usize = core::mem::offset_of!(PerCpu, ist);
+/// The part ring 3's root maps, to the end of the area.
+pub const PERCPU_ENTRY: usize = core::mem::offset_of!(PerCpu, entry_stacks);
+pub const PERCPU_ENTRY_FLIP: usize = core::mem::offset_of!(PerCpu, entry_words);
+pub const PERCPU_ENTRY_RSP: usize = PERCPU_ENTRY_FLIP + 8;
+
+/// The byte past entry stack `k`.
+pub const fn entry_stack_end(k: usize) -> usize {
+    PERCPU_ENTRY + (k + 1) * ENTRY_STACK_BYTES
+}
+
+const _: () = assert!(!ISOLATE || (PERCPU_ENTRY == PAGE_SIZE && core::mem::size_of::<PerCpu>() % PAGE_SIZE == 0),
+    "ring 3's root maps whole pages: nothing the kernel keeps may share one");
 const _: () = assert!(PERCPU_CPU_ID == 0, "hart_id is `mov %gs:0`");
 const _: () = assert!(core::mem::offset_of!(PerCpu, gdt) % 8 == 0);
 

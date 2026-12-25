@@ -104,6 +104,9 @@ impl azos_seclog::pass::Host for KHost {
     fn now(&self) -> u64 {
         azos_time::now()
     }
+    fn awake_now(&self) -> u64 {
+        azos_time::awake_now()
+    }
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); azos_seclog::Held::SUBJECTS]) {
         azos_decision::security_tally()
     }
@@ -233,7 +236,7 @@ pub(crate) fn seal_at_power_off() {
     };
     let Some(st) = g.as_mut() else { return };
     let seq = run(st, true, Some(budget_end));
-    let alive = azos_time::now().wrapping_sub(st.sink_alive_at()) <= ms(2 * azos_limits::LOGD_POLL_MS as u64);
+    let alive = azos_time::awake_now().wrapping_sub(st.sink_alive_at()) <= ms(2 * azos_limits::LOGD_POLL_MS as u64);
     drop(g);
     let (Some(seq), Some(page)) = (seq, SINK.get()) else { return };
     if !alive {

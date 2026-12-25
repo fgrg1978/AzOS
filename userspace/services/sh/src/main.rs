@@ -501,9 +501,10 @@ impl Shell {
             b"help" => {
                 o.put(b"builtins: help echo cd pwd exit jobs wait kill take history\n\
                         \x20         true false ls cat uptime type\n\
-                        tools (TOOLBOX.ELF): args beep cat echo false hold host input inspect log ls ntp ps sleep spin true vm wc window yes\n\
+                        tools (TOOLBOX.ELF): args beep echo hold host input inspect log ls ntp ps sleep spin vm wc window yes\n\
+                        from uutils (an image each, or UUTILS.ELF): basename cat dirname false pwd true, --help on each\n\
                         basic utilities (COREUTIL.ELF): cp mv rm mkdir rmdir touch stat du df find head tail grep sort uniq tr cut tee\n\
-                        \x20         date pwd basename dirname seq printf\n\
+                        \x20         date seq printf\n\
                         refused (no native meaning, they say what to use): chmod chown chgrp umask ln kill mkfifo\n\
                         privileged tools: power flight behavior config ota (own row each)\n\
                         other commands: /fat/<NAME>.ELF (8.3 names), run under their own row\n\
@@ -685,12 +686,10 @@ impl Shell {
                     o.put(a);
                     if is_builtin(a) {
                         o.put(b": builtin\n");
-                    } else if path::is_applet(a) {
-                        o.put(if path::applet_image(a) == Some(path::COREUTIL) {
-                            &b": COREUTIL.ELF applet\n"[..]
-                        } else {
-                            &b": TOOLBOX.ELF applet\n"[..]
-                        });
+                    } else if let Some(image) = path::applet_image(a) {
+                        o.put(b": ");
+                        o.put(&image[path::IMAGE_DIR.len() + 1..]);
+                        o.put(b" applet\n");
                     } else {
                         let mut pb = [0u8; path::PATH_MAX];
                         match self.resolve(a, &mut pb) {
@@ -885,8 +884,7 @@ impl Shell {
                     }
                 }
             }
-            // A program works in its folder as in its root, so only the shell can say where that is.
-            let says_cwd = jailed.is_none() && words[skip..nwords] == [&b"pwd"[..]];
+            let says_cwd = jailed.is_none() && path::asks_where(&words[skip..nwords]);
             let name: &[u8] = if says_cwd { b"echo" } else { self.line.arg(s, skip) };
             let mut image = [0u8; path::PATH_MAX + 1];
             let il;
@@ -915,8 +913,12 @@ impl Shell {
 
             // The utility's directory is a strict subtree. A write grant
             // is requested only for the file-mutating image, or explicit -w.
-            if jailed.is_none() && self.cwd() != b"/" {
-                jail_rights = if &image[..il] == path::COREUTIL { DirRights::WORK } else { DirRights::VIEW };
+            let folder = path::folder_rights(&image[..il], name);
+            if folder.is_none() {
+                jailed = None;
+            }
+            if let (Some(rights), true) = (folder, jailed.is_none() && self.cwd() != b"/") {
+                jail_rights = rights;
                 let mut dir = self.mint_jail(self.cwd(), jail_rights);
                 if jail_rights.changes() && matches!(dir, Err(FsError::Denied | FsError::Cap(azos_abi::cap::CapError::MissingPerms))) {
                     jail_rights = DirRights::VIEW;
@@ -935,18 +937,18 @@ impl Shell {
                     }
                 }
             }
-            if jailed.is_none() && sys::fs::startup_dir().is_some() {
+            if folder.is_some() && jailed.is_none() && sys::fs::startup_dir().is_some() {
                 err_line(self.cwd(), b"cannot lend the current root; designate a subdirectory");
                 failure = 1;
                 break;
             }
 
             let mut rb = ReqBuilder::new();
-            for i in skip..c.argc + usize::from(says_cwd) {
-                let word = match (says_cwd, i - skip) {
+            for i in 0..if says_cwd { 2 } else { c.argc - skip } {
+                let word = match (says_cwd, i) {
                     (true, 0) => name,
                     (true, _) => self.cwd(),
-                    (false, _) => self.line.arg(s, i),
+                    (false, _) => self.line.arg(s, skip + i),
                 };
                 if !rb.arg(word) {
                     err_line(name, b"arguments too long");

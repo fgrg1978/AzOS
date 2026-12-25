@@ -969,7 +969,7 @@ fn lsusb_listing_is_published_through_the_inspection_tree() {
     let w = Writer::init(region, Class::Public).unwrap();
     let mut tree = None;
     w.rebuild(|b| {
-        tree = Some(azos_usb::listing::build(b, NodeId::ROOT, |_| false)?);
+        tree = Some(azos_usb::listing::build(b, NodeId::ROOT, |_| false, false)?);
         Ok(())
     })
     .unwrap();

@@ -913,9 +913,9 @@ choice
       `-Z cf-protection=branch` (the kernel and modules also with
       `-C jump-tables=no`), and the boot sets CR4.CET and
       IA32_S_CET.ENDBR_EN alone, NO_TRACK_EN clear, on every CPU that has it
-      (arch/x86_64/src/cpu/cfi.rs): ring 0 is enforced, ring 3
-      is not: the kernel never writes IA32_U_CET, so HWCAP_X86_CET_IBT in the
-      vDSO hwcap word reads 0 whatever CR4.CET says. An ENDBR64 at each function entry grows
+      (arch/x86_64/src/cpu/cfi.rs): ring 0 is enforced. Ring 3 is with
+      X86_CET_USER_IBT, and only then does HWCAP_X86_CET_IBT in the
+      vDSO hwcap word read 1. An ENDBR64 at each function entry grows
       the text, and CET state adds an XSAVES supervisor component.
       Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the
@@ -931,14 +931,57 @@ choice
         depends on !X86_XSAVES_NEVER
 endchoice
 
+config X86_CET_USER_IBT
+    bool "CET indirect-branch tracking in programs"
+    depends on !X86_CET_IBT_NEVER
+    default n
+    help
+      Has not run on a CPU with CET yet: QEMU without KVM has none. It starts
+      at n on every posture.
+      y: a program whose image says that it has landing pads throughout
+      (PT_GNU_PROPERTY, which the linker writes) is held to them: an indirect
+      jump or call beside an ENDBR64 ends it with `LandingPad`. Its threads
+      and children inherit the check. `notrack` jumps, which the compiler
+      emits for its own jump tables, stay allowed. An image without the mark
+      runs unchecked (ELF_REFUSE_BAD_PROPERTIES refuses a damaged one).
+      A switch between programs then costs one MSR read, and a write when they
+      differ, on a CPU with CET. n: only ring 0 is checked.
+
+config X86_CET_USER_SHSTK
+    bool "CET shadow stack in programs"
+    depends on X86_CET_USER_IBT && !X86_CET_SHSTK_NEVER
+    default n
+    help
+      Has not run on a CPU with CET yet: QEMU without KVM has none.
+      y: programs are built with the shadow-stack mark, and each thread of a
+      program that has it gets a second stack that only calls and returns
+      write: a return to an address its call did not leave ends the program
+      with `ShadowStack`. Code that leaves a call by another way does not work
+      (`longjmp` in C, stacks a program switches itself). A switch between
+      threads then costs one more MSR read and write. A read-only page keeps
+      the fact that it was written in a bit of the kernel's, because the CPU
+      takes one marked dirty for a shadow stack. A Linux program gets none.
+      n: no shadow stack, and the page tables stay as they are.
+
+config X86_SHADOW_STACK_KB
+    int "Shadow stack of each thread (KiB)"
+    range 4 1024
+    default 64
+    help
+      Eight bytes for each call that has not returned: a page holds 512. A
+      thread takes the pages as its calls first need them, charged to its
+      Domain, and a call past the last one ends it. The addresses for
+      GROUP_THREADS_MAX of them are set aside in every program. Unused
+      without X86_CET_USER_SHSTK.
+
 choice
     prompt "CET shadow stack"
     default X86_CET_SHSTK_PROBE
     help
       CPUID.(7,0):ECX[7]: a hardware return-address stack (the x86 twin of
-      aarch64 PAuth return signing). Nothing enables it, in ring 0 or in
-      ring 3, so HWCAP_X86_CET_SHSTK in the vDSO hwcap word reads 0, also when
-      X86_CET_IBT sets CR4.CET. Cost when
+      aarch64 PAuth return signing). Ring 0 has none. Ring 3 has one with
+      X86_CET_USER_SHSTK, and only then does HWCAP_X86_CET_SHSTK in the vDSO
+      hwcap word read 1. Cost when
       used: one shadow-stack page set per task and the CET XSAVES state.
       Needs X86_XSAVES.
       n: the fallback always. probe: the CPUID probe picks. require: the
@@ -1170,10 +1213,14 @@ config X86_KERNEL_GLOBAL_PAGES
       address space. The device windows in the low
       half are KERNEL_RW leaves too (G); a task's table borrows or copies
       them unchanged, and an unmap drops a G entry (invlpg, or the global
-      flush). Cost of n: every address-space switch also drops the
-      kernel's TLB entries, and the kernel re-walks its own text, data and
-      stacks after each switch (dozens of misses per switch). Say n to
-      measure that cost, or to rule G out while chasing a stale mapping.
+      flush). n: each PCID caches the kernel's translations for itself, so
+      the kernel re-walks its own text, data and stacks in every address
+      space (dozens of misses after a switch, and after every switch
+      without PCIDs or with TLB_RETAIN off), and an unmap of a kernel page
+      flushes the whole TLB of every CPU instead of one page, because
+      invlpg reaches the live PCID only. Say n to measure that cost, or to
+      rule G out while chasing a stale mapping. A CPU whose kernel is
+      isolated (X86_ISOLATE_KERNEL) runs as with n: CR4.PGE stays off there.
 
 # ── x86_64 trap entry and FP state ─────────────────────────────────────────
 # kernel/src/entry/x86_64/ (cpu_init.rs, fp.rs, asm/trap_entry.S).

@@ -119,6 +119,9 @@ static INPUT: SpinLock<State> = SpinLock::new(State { devs: [const { Dev::zeroed
 /// every interrupt arm before it takes the lock.
 static LINES: [AtomicU32; MAX_DEVS] = [const { AtomicU32::new(u32::MAX) }; MAX_DEVS];
 
+/// Bit `i`: device `i` is a keyboard whose line was wired.
+static KEYBOARDS: AtomicU32 = AtomicU32::new(0);
+
 // ---- Counters (read by `stats`) ----
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 static KEY_BYTES: AtomicU32 = AtomicU32::new(0);
@@ -296,6 +299,9 @@ pub fn set_irq_line(i: usize, line: u32) -> bool {
     unsafe {
         mmio_ack_irq(base);
     }
+    if st.devs[i].info.kind == Kind::Keyboard {
+        KEYBOARDS.fetch_or(1 << i, Ordering::Relaxed);
+    }
     LINES[i].store(line, Ordering::Release);
     true
 }
@@ -306,6 +312,12 @@ pub fn irq_line_off(i: usize) {
     if let Some(l) = LINES.get(i) {
         l.store(u32::MAX, Ordering::Release);
     }
+}
+
+/// A keyboard has its line. Lock-free.
+pub fn has_keyboard() -> bool {
+    let wired = |i: usize| LINES[i].load(Ordering::Acquire) != u32::MAX;
+    (0..MAX_DEVS).any(|i| wired(i) && KEYBOARDS.load(Ordering::Relaxed) & 1 << i != 0)
 }
 
 /// Is `line` one of the wired lines?

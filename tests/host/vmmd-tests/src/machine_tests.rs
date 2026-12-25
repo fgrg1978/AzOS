@@ -32,23 +32,21 @@ fn machine_of(row: u64, count: usize) -> M {
 
 /// The monitor's end of the two rings, over one shared page.
 struct Monitor {
-    page: Vec<u64>,
+    page: Box<TrapPage>,
     seq: u32,
 }
 
 impl Monitor {
     fn new() -> Monitor {
-        Monitor { page: vec![0; PAGE_BYTES.div_ceil(8)], seq: 0 }
+        Monitor { page: TrapPage::new(), seq: 0 }
     }
 
     fn rings(&mut self) -> Rings {
-        // SAFETY: the page is a live, 8-aligned Vec of PAGE_BYTES.
-        unsafe { Rings::new(self.page.as_mut_ptr() as *mut u8) }
+        self.page.rings()
     }
 
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: as above.
-        unsafe { std::slice::from_raw_parts_mut(self.page.as_mut_ptr() as *mut u8, PAGE_BYTES) }
+        &mut self.page.0[..PAGE_BYTES]
     }
 
     fn u32_at(&mut self, off: usize) -> u32 {

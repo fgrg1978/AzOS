@@ -53,6 +53,9 @@ mod nic_mac;
 mod placement;
 
 #[cfg(test)]
+mod breakglass_tests;
+
+#[cfg(test)]
 mod sha256_tests {
     use azos_crypto::sha256::{sha256, Sha256};
 

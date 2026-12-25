@@ -5,7 +5,7 @@
 //! one writable segment, native images only. Canary `relro-writable-canary` (gate row).
 
 use super::elf_bounds::{
-    check_native_layout, parse_header, relro_range, RelocReject, RelroRange, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, PT_GNU_RELRO,
+    check_native_layout, parse_header, relro_range, RelocReject, RelroRange, Slide, EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, PT_GNU_RELRO,
     PT_LOAD,
 };
 use super::elf_walk::{image, Ph};
@@ -151,9 +151,8 @@ fn relro_seals_where_loaded() {
     let ph = (PT_LOAD, RW, 0x25758, va, 0x1700, 0x18a8);
     let range = |phs: &[Ph]| range(EM_AARCH64, phs, 4096, true).unwrap().unwrap();
     let r = range(&[text(), ph, relro(va, 0x18a8)]);
-    assert_eq!(r.placed(0), Ok((0x227000, 0x229000)));
-    assert_eq!(r.placed(0x41000), Ok((0x268000, 0x26a000)));
-    assert_eq!(r.placed(usize::MAX), Err(RelocReject::Relro));
+    assert_eq!(r.placed(Slide::whole(0)), Ok((0x227000, 0x229000)));
+    assert_eq!(r.placed(Slide::whole(0x41000)), Ok((0x268000, 0x26a000)));
     let live_prefix = (PT_LOAD, RW, 0x25000, 0x227000, 8, 8);
-    assert_eq!(range(&[text(), live_prefix, ph, relro(va, 0x18a8)]).placed(0), Err(RelocReject::Relro));
+    assert_eq!(range(&[text(), live_prefix, ph, relro(va, 0x18a8)]).placed(Slide::whole(0)), Err(RelocReject::Relro));
 }

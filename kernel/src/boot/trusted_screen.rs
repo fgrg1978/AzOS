@@ -13,6 +13,23 @@ pub(super) fn show(lines: &[&[u8]], serial: &[u8]) -> bool {
     azos_console::uart::trusted_write(serial) || shown
 }
 
+/// Whether [`show`] has a place to show anything.
+#[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+pub(super) fn works() -> bool {
+    on_screen() || azos_console::uart::trusted_ready()
+}
+
+/// Whether the plane would show it, and not the UART alone.
+#[cfg(all(feature = "trusted-plane", any(feature = "usb-hid", feature = "usb-cdc-console")))]
+pub(super) fn on_screen() -> bool {
+    azos_fb::trusted::fits()
+}
+
+#[cfg(all(not(feature = "trusted-plane"), any(feature = "usb-hid", feature = "usb-cdc-console")))]
+pub(super) fn on_screen() -> bool {
+    false
+}
+
 #[cfg(feature = "trusted-plane")]
 fn on_plane(lines: &[&[u8]]) -> bool {
     azos_fb::trusted::show(lines)

@@ -6,9 +6,57 @@
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
 use azos_arch::{ArchPlatform as _, PAGE_SIZE, ARCH};
+use azos_common::error::KernelError;
 use azos_sync::lockdep::SECTION;
 
-use crate::vmm;
+use crate::{pmm, vmm};
+
+#[path = "uaccess/ends.rs"]
+mod ends;
+#[path = "uaccess/ptr.rs"]
+mod ptr;
+use ends::{End, Room, Source};
+pub use ptr::{Pod, RunningSpace, UserCStr, UserPtr, UserSlice};
+
+/// Why the caller's memory could not be used. Only [`Fault`](Self::Fault) says the address is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserError {
+    /// Not mapped, not the task's memory, without the right, or a range that wraps.
+    Fault,
+    /// No frame was to be had for the page.
+    NoMemory,
+    /// The page could not be read back from the file or the swap that holds it, or its memory is bad.
+    Io,
+    /// The page went again as soon as it was in, and the task has a stop pending.
+    Interrupted,
+}
+
+impl UserError {
+    pub const fn status(self) -> azos_abi::error::Status {
+        use azos_abi::error::Status;
+        match self {
+            UserError::Fault => Status::Fault,
+            UserError::NoMemory => Status::NoMemory,
+            UserError::Io => Status::Io,
+            UserError::Interrupted => Status::Interrupted,
+        }
+    }
+
+    pub const fn to_syscall_ret(self) -> i64 {
+        self.status().to_syscall_ret()
+    }
+}
+
+impl From<KernelError> for UserError {
+    /// Mutant `copy-all-fault`: every refusal is the address's.
+    fn from(e: KernelError) -> Self {
+        match e {
+            KernelError::OutOfMemory | KernelError::CapacityFull | KernelError::EncodeFailed => UserError::NoMemory,
+            KernelError::IoError => UserError::Io,
+            _ => UserError::Fault,
+        }
+    }
+}
 
 /// One word per CPU, on its own cache line.
 #[repr(C, align(64))]
@@ -174,13 +222,75 @@ pub fn wait_readers() {
     }
 }
 
-#[inline(always)]
-fn resident(pt: usize, va: usize, write: bool) -> Option<usize> {
-    if write {
-        vmm::translate_user_writable_nofault(pt, va)
-    } else {
-        vmm::translate_user_readable_nofault(pt, va)
+/// User bytes that share a page: [`chunk`], [`small`] and [`word`] make them.
+#[derive(Clone, Copy)]
+struct Span {
+    va: usize,
+    len: usize,
+}
+
+/// What a program's page is asked for. The kernel's map of RAM is writable, so only this keeps a store out of a page the program may not
+/// write, or shares.
+trait Right: Copy {
+    const WRITE: bool;
+    /// Where a copy between the user's `u` and the kernel's `k` stores, and where it loads.
+    fn ways(u: Piece<'_, Self>, k: *mut u8) -> (*mut u8, *const u8);
+}
+
+#[derive(Clone, Copy)]
+struct Read;
+#[derive(Clone, Copy)]
+struct Write;
+
+impl Right for Read {
+    const WRITE: bool = false;
+    #[inline(always)]
+    fn ways(u: Piece<'_, Self>, k: *mut u8) -> (*mut u8, *const u8) {
+        (k, u.at())
     }
+}
+
+impl Right for Write {
+    const WRITE: bool = true;
+    #[inline(always)]
+    fn ways(u: Piece<'_, Self>, k: *mut u8) -> (*mut u8, *const u8) {
+        (u.at_mut(), k)
+    }
+}
+
+/// A [`Span`] resolved in the section `'s` with the right `R`: `at` is valid for `len` bytes until the section ends. Only a piece asked
+/// for with [`Write`] has an address to store through.
+#[derive(Clone, Copy)]
+struct Piece<'s, R> {
+    pa: usize,
+    len: usize,
+    _in: core::marker::PhantomData<(&'s Section, R)>,
+}
+
+impl<R> Piece<'_, R> {
+    #[inline(always)]
+    fn at(&self) -> *const u8 {
+        crate::addr::phys_to_virt(self.pa) as *const u8
+    }
+}
+
+impl Piece<'_, Write> {
+    #[inline(always)]
+    fn at_mut(&self) -> *mut u8 {
+        crate::addr::phys_to_virt(self.pa) as *mut u8
+    }
+}
+
+/// Mutant `resident-copy-faults`: a page to write is only looked up as one to read.
+#[inline(always)]
+fn resident<'s, R: Right>(_in: &'s Section, pt: usize, user: Span, _right: R) -> Option<Piece<'s, R>> {
+    let pa = if R::WRITE {
+        vmm::translate_user_writable_nofault(pt, user.va)
+    } else {
+        vmm::translate_user_readable_nofault(pt, user.va)
+    }?;
+    run_hook(pa);
+    Some(Piece { pa, len: user.len, _in: core::marker::PhantomData })
 }
 
 /// Lockdep must see a fault-in, even when this call does not take one.
@@ -191,20 +301,32 @@ fn might_fault() {
 
 /// The fault-in runs outside the section. Interrupts are on between tries.
 #[inline(always)]
-fn with_frame<R>(pt: usize, va: usize, write: bool, f: impl FnOnce(usize) -> R) -> Option<R> {
+fn with_frame<R: Right, T>(pt: usize, user: Span, right: R, f: impl FnOnce(Piece<'_, R>) -> T) -> Result<T, UserError> {
     might_fault();
+    let mut lost = false;
     loop {
         {
             let _s = enter();
-            if let Some(pa) = resident(pt, va, write) {
-                run_hook(pa);
+            if let Some(u) = resident(&_s, pt, user, right) {
                 // PAN/SUM do not gate the kernel map. The walk above is what makes the access safe.
                 let _ua = ARCH.user_access();
-                return Some(f(pa));
+                return Ok(f(u));
             }
         }
-        vmm::translate_user(pt, va, write)?;
+        if lost {
+            may_retry()?;
+        }
+        vmm::fault_in_user(pt, user.va, R::WRITE)?;
+        lost = true;
     }
+}
+
+/// A page taken back again and again would hold a stopped task in the kernel, where ring 3 would have gone back to user mode and met the stop.
+/// No count bounds the retries: a bound would answer `Fault` for a good address.
+/// Mutant `copy-retry-ignores-stop`: the stop is not looked at.
+#[inline(never)]
+pub(crate) fn may_retry() -> Result<(), UserError> {
+    if crate::path_reserve::must_stop() { Err(UserError::Interrupted) } else { Ok(()) }
 }
 
 /// Bytes copied with interrupts off at most: a power of two, so a piece never leaves its page.
@@ -215,8 +337,8 @@ pub const HOLD: usize = {
 
 /// What one section copies of the `left` bytes at `va`.
 #[inline(always)]
-fn chunk(va: usize, left: usize) -> usize {
-    (HOLD - (va & (HOLD - 1))).min(left)
+fn chunk(va: usize, left: usize) -> Span {
+    Span { va, len: (HOLD - (va & (HOLD - 1))).min(left) }
 }
 
 /// # Safety
@@ -266,7 +388,7 @@ fn recovers() -> bool {
 /// As [`copy_bytes`].
 #[inline(always)]
 #[must_use]
-unsafe fn copy_user(dst: *mut u8, src: *const u8, n: usize) -> bool {
+unsafe fn copy_from_frame(dst: *mut u8, src: *const u8, n: usize) -> bool {
     // SAFETY: the caller's contract.
     unsafe {
         if recovers() {
@@ -381,136 +503,102 @@ const fn has_zero_byte(w: u64) -> bool {
 
 const SMALL: usize = 16;
 
-/// One section, so the general loop's frame is not paid. `None`: the page is not resident. `Some(false)`: its memory is bad.
-#[inline(never)]
-fn copy_small(pt: usize, user: usize, k: *mut u8, len: usize, to_user: bool) -> Option<bool> {
-    let _s = enter();
-    let pa = resident(pt, user, to_user)?;
-    run_hook(pa);
-    let _ua = ARCH.user_access();
-    let u = crate::addr::phys_to_virt(pa) as *mut u8;
-    // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `len` bytes fit in its page, and `k` holds `len` bytes.
-    unsafe {
-        if to_user {
-            copy_bytes(u, k, len);
-            Some(true)
+/// Moves `u.len` bytes, or what is left of `k`, between the user's `u` and `k` from byte `from` on. `Io`: the frame's memory is bad.
+#[inline(always)]
+fn move_bytes<E: End>(k: E, from: usize, u: Piece<'_, E::Right>) -> Result<(), UserError> {
+    let k = k.part(from, u.len);
+    let (dst, src) = E::Right::ways(u, k.at());
+    // SAFETY: `k` is as much of a live borrow ([`End`]) and `u` at least as much of a page of RAM until its section ends ([`Piece`]). They are
+    // apart: a kernel buffer that can be a page the program maps goes through [`copy_resident`], which asks first.
+    let whole = unsafe {
+        if E::TO_USER {
+            copy_bytes(dst, src, k.len());
+            true
         } else {
-            Some(copy_user(k, u, len))
+            copy_from_frame(dst, src, k.len())
         }
-    }
+    };
+    if whole { Ok(()) } else { Err(UserError::Io) }
+}
+
+/// One section, so the general loop's frame is not paid. `None`: the page is not resident.
+#[inline(never)]
+fn copy_small<E: End>(pt: usize, user: Span, k: E) -> Option<Result<(), UserError>> {
+    let _s = enter();
+    let u = resident(&_s, pt, user, E::RIGHT)?;
+    let _ua = ARCH.user_access();
+    Some(move_bytes(k, 0, u))
 }
 
 #[inline(always)]
-fn small(va: usize, len: usize) -> bool {
-    len != 0 && len <= SMALL && (va & (PAGE_SIZE - 1)) + len <= PAGE_SIZE
+fn small(va: usize, len: usize) -> Option<Span> {
+    (len != 0 && len <= SMALL && (va & (PAGE_SIZE - 1)) + len <= PAGE_SIZE).then_some(Span { va, len })
 }
 
-/// `false` when a page cannot be made user-writable. Pages before that one are written.
+/// `Err`: why the first page that could not be made user-writable was not. Pages before it are written.
 #[inline]
-pub fn copy_out(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
+pub fn copy_out(pt: usize, va: usize, src: &[u8]) -> Result<(), UserError> {
+    copy_user(pt, va, Source::of(src))
+}
+
+/// A reserved page not touched yet is committed first. A failed copy can leave a prefix in `dst`.
+#[inline]
+pub fn copy_in(pt: usize, dst: &mut [u8], va: usize) -> Result<(), UserError> {
+    copy_user(pt, va, Room::of(dst))
+}
+
+#[inline(always)]
+fn copy_user<E: End>(pt: usize, va: usize, k: E) -> Result<(), UserError> {
     might_fault();
-    if small(va, len) && copy_small(pt, va, src as *mut u8, len, true).is_some() {
-        return true;
+    if let Some(copied) = small(va, k.len()).and_then(|user| copy_small(pt, user, k)) {
+        return copied;
     }
-    copy_out_pages(pt, va, src, len)
+    copy_pages(pt, va, k)
 }
 
 /// Out of line: thirteen saved registers on riscv64, not paid by the scalar path.
 #[inline(never)]
-fn copy_out_pages(pt: usize, va: usize, src: *const u8, len: usize) -> bool {
-    if va.checked_add(len).is_none() {
-        return false;
-    }
+fn copy_pages<E: End>(pt: usize, va: usize, k: E) -> Result<(), UserError> {
+    va.checked_add(k.len()).ok_or(UserError::Fault)?;
     let mut done = 0;
-    while done < len {
-        let at = va + done;
-        let n = chunk(at, len - done);
-        // SAFETY: `pa` is a user-writable frame of `pt` resolved inside this section, `n` bytes stay inside its page, and `src` holds `len` bytes.
-        let ok = with_frame(pt, at, true, |pa| unsafe {
-            copy_bytes(crate::addr::phys_to_virt(pa) as *mut u8, src.add(done), n);
-        });
-        if ok.is_none() {
-            return false;
-        }
-        done += n;
+    while done < k.len() {
+        let user = chunk(va + done, k.len() - done);
+        with_frame(pt, user, E::RIGHT, |u| move_bytes(k, done, u))??;
+        done += user.len;
     }
-    true
+    Ok(())
 }
 
-/// A reserved page not touched yet is committed first.
-#[inline]
-pub fn copy_in(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
-    might_fault();
-    if small(va, len) {
-        if let Some(whole) = copy_small(pt, va, dst, len, false) {
-            return whole;
-        }
-    }
-    copy_in_pages(pt, dst, va, len)
-}
-
-#[inline(never)]
-fn copy_in_pages(pt: usize, dst: *mut u8, va: usize, len: usize) -> bool {
-    if va.checked_add(len).is_none() {
-        return false;
-    }
-    let mut done = 0;
-    while done < len {
-        let at = va + done;
-        let n = chunk(at, len - done);
-        // SAFETY: as `copy_out`, for a user-readable frame and `dst`.
-        let ok = with_frame(pt, at, false, |pa| unsafe {
-            copy_user(dst.add(done), crate::addr::phys_to_virt(pa) as *const u8, n)
-        });
-        if ok != Some(true) {
-            return false;
-        }
-        done += n;
-    }
-    true
-}
-
-/// Never faults a page in. For a reader in interrupt context, or one that holds a lock.
-pub fn copy_in_resident(pt: usize, dst: *mut u8, va: usize, len: usize) -> usize {
-    copy_resident(pt, va, dst, len, false)
+/// Never faults a page in: the bytes read before the first page that is not there. For a reader in interrupt context, or one that holds a lock.
+pub fn copy_in_resident(pt: usize, dst: &mut [u8], va: usize) -> usize {
+    copy_resident(pt, va, Room::of(dst))
 }
 
 /// [`copy_in_resident`] the other way: the bytes written before the first page that is not user-writable now. A
 /// copy-on-write page is not: breaking it is a fault.
-pub fn copy_out_resident(pt: usize, va: usize, src: *const u8, len: usize) -> usize {
-    copy_resident(pt, va, src as *mut u8, len, true)
+pub fn copy_out_resident(pt: usize, va: usize, src: &[u8]) -> usize {
+    copy_resident(pt, va, Source::of(src))
 }
 
 /// A page of the caller that is the kernel's own end of the copy (it mapped the file it reads) also ends it.
-fn copy_resident(pt: usize, va: usize, k: *mut u8, len: usize, to_user: bool) -> usize {
+fn copy_resident<E: End>(pt: usize, va: usize, k: E) -> usize {
     let mut done = 0;
-    while done < len {
+    while done < k.len() {
         let Some(at) = va.checked_add(done) else { break };
-        let n = chunk(at, len - done);
+        let user = chunk(at, k.len() - done);
         let _s = enter();
-        let Some(pa) = resident(pt, at, to_user) else { break };
-        run_hook(pa);
+        let Some(u) = resident(&_s, pt, user, E::RIGHT) else { break };
         let _ua = ARCH.user_access();
-        let (u, k) = (crate::addr::phys_to_virt(pa) as *mut u8, k.wrapping_add(done));
         // The whole page, not this piece: a later piece would read what this one wrote.
-        let page = u as usize & !(PAGE_SIZE - 1);
-        if page < k as usize + n && (k as usize) < page + PAGE_SIZE {
+        let page = u.at() as usize & !(PAGE_SIZE - 1);
+        let own = k.at() as usize + done;
+        if page < own + u.len && own < page + PAGE_SIZE {
             break;
         }
-        // SAFETY: `pa` is a frame of `pt` resolved inside this section with the permission the direction needs, `n` bytes stay
-        // inside its page, `k` holds `len` bytes, and the two do not overlap.
-        let whole = unsafe {
-            if to_user {
-                copy_bytes(u, k, n);
-                true
-            } else {
-                copy_user(k, u, n)
-            }
-        };
-        if !whole {
+        if move_bytes(k, done, u).is_err() {
             break;
         }
-        done += n;
+        done += u.len;
     }
     done
 }
@@ -534,74 +622,115 @@ pub fn fetch_insn_resident(pt: usize, va: usize) -> Option<u32> {
     Some(lo | parcel(va.checked_add(2)?)? << 16)
 }
 
-/// The length without the NUL. `None` when no NUL comes within `dst.len()` bytes.
-pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Option<usize> {
+/// The length without the NUL. `None`: `dst` is full of the string and holds no NUL.
+pub fn cstr_in(pt: usize, dst: &mut [u8], va: usize) -> Result<Option<usize>, UserError> {
     let mut len = 0usize;
     loop {
         if len >= dst.len() {
-            return None;
+            return Ok(None);
         }
-        let at = va.checked_add(len)?;
-        let n = chunk(at, dst.len() - len);
-        let start = len;
-        let found = with_frame(pt, at, false, |pa| {
-            let k = crate::addr::phys_to_virt(pa) as *const u8;
+        let at = va.checked_add(len).ok_or(UserError::Fault)?;
+        let user = chunk(at, dst.len() - len);
+        let out = &mut dst[len..len + user.len];
+        let nul = with_frame(pt, user, Read, |u| -> Result<_, UserError> {
             if recovers() {
                 // The scan reads as the copy does, so it runs on what was copied.
-                let out = &mut dst[start..start + n];
-                // SAFETY: `n` bytes of the frame's page, validated by the walk, into as many of `out`.
-                return unsafe { copy_user(out.as_mut_ptr(), k, n) }.then(|| out.iter().position(|&b| b == 0).map(|e| start + e));
+                move_bytes(Room::of(out), 0, u)?;
+                return Ok(out.iter().position(|&b| b == 0));
             }
-            // SAFETY: `n` bytes of the frame's page, validated by the walk.
-            let nul = unsafe { nul_in(k, n) };
-            let m = nul.map_or(n, |e| e + 1);
-            // SAFETY: `m <= n` bytes of the page into `dst[start..start + m]` (`n <= dst.len() - start`).
-            unsafe { copy_bytes(dst[start..start + m].as_mut_ptr(), k, m) };
-            Some(nul.map(|e| start + e))
+            // SAFETY: `u.len` bytes of one page ([`Piece`]), and `m` of them into `out`, which holds as many.
+            unsafe {
+                let nul = nul_in(u.at(), u.len);
+                let m = nul.map_or(u.len, |e| e + 1);
+                copy_bytes(out.as_mut_ptr(), u.at(), m);
+                Ok(nul)
+            }
         })??;
-        if found.is_some() {
-            return found;
+        if let Some(e) = nul {
+            return Ok(Some(len + e));
         }
-        len += n;
+        len += user.len;
     }
 }
 
-/// `fault` makes a copy-on-write page writable first. No lock may be held then.
-pub fn cas_u32(pt: usize, va: usize, old: u32, new: u32, fault: bool) -> Result<(), Option<u32>> {
-    if va & 3 != 0 {
-        return Err(None);
+/// Make every page of the range user-writable: copy-on-write broken, a reserved page committed. No lock may be held.
+pub fn prepare_write(pt: usize, va: usize, len: usize) -> Result<(), UserError> {
+    let end = va.checked_add(len).ok_or(UserError::Fault)?;
+    let mut at = va;
+    while at < end {
+        vmm::fault_in_user(pt, at, true)?;
+        at = (at | (PAGE_SIZE - 1)).saturating_add(1);
     }
-    let cas = |pa: usize| {
-        // SAFETY: a user-writable frame resolved in this section; `pa` is 4-aligned inside it, and the kernel's map of RAM is valid for an atomic 32-bit access.
-        let w = unsafe { &*(crate::addr::phys_to_virt(pa) as *const core::sync::atomic::AtomicU32) };
-        w.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).map(|_| ()).map_err(Some)
-    };
-    if fault {
-        return with_frame(pt, va, true, cas).unwrap_or(Err(None));
-    }
+    Ok(())
+}
+
+/// A futex word, `None` when it is not aligned: an aligned one does not leave its page.
+fn word(va: usize) -> Option<Span> {
+    (va & 3 == 0).then_some(Span { va, len: 4 })
+}
+
+/// The [`word`] at `u`, exchanged if it holds `old`. `Err(v)`: it held `v`.
+fn cas_at(u: Piece<'_, Write>, old: u32, new: u32) -> Result<(), u32> {
+    // SAFETY: a 4-aligned word of a page of RAM until `u`'s section ends, valid through the kernel's map for an atomic 32-bit access.
+    let w = unsafe { &*u.at_mut().cast::<core::sync::atomic::AtomicU32>() };
+    w.compare_exchange(old, new, Ordering::AcqRel, Ordering::Acquire).map(|_| ())
+}
+
+/// Makes a copy-on-write page writable first. No lock may be held then. A word that is not aligned is a fault.
+pub fn cas_u32(pt: usize, va: usize, old: u32, new: u32) -> Result<Result<(), u32>, UserError> {
+    with_frame(pt, word(va).ok_or(UserError::Fault)?, Write, |u| cas_at(u, old, new))
+}
+
+/// [`cas_u32`] that never faults. `None`: the page is not user-writable now.
+pub fn cas_u32_resident(pt: usize, va: usize, old: u32, new: u32) -> Option<Result<(), u32>> {
+    let user = word(va)?;
     let _s = enter();
-    match resident(pt, va, true) {
-        Some(pa) => {
-            let _ua = ARCH.user_access();
-            cas(pa)
-        }
-        None => Err(None),
-    }
+    let u = resident(&_s, pt, user, Write)?;
+    let _ua = ARCH.user_access();
+    Some(cas_at(u, old, new))
 }
 
 /// Copy into writable, resident pages of an address space nobody runs in yet. It takes no access section, so a
 /// published `user_pt` is a use after free: another CPU can unmap the frame under the copy.
-pub fn copy_to_unpublished(user_pt: usize, mut va: usize, mut src: &[u8]) -> Option<()> {
+pub fn copy_to_unpublished(user_pt: usize, va: usize, src: &[u8]) -> Option<()> {
+    unpublished_pages(va, src, |va| vmm::translate_user_writable_nofault(user_pt, va))
+}
+
+/// The file's bytes into the pages the loader mapped for a segment, under the rule of [`copy_to_unpublished`]. Text and read-only data are
+/// filled through it, so what the page lets the program do is not asked. A frame the kernel shares among programs is no page of this image.
+/// A relocation is no fill: its address comes from the image, and it asks for a writable page.
+pub fn fill_segment(user_pt: usize, va: usize, src: &[u8]) -> Option<()> {
+    unpublished_pages(va, src, |va| {
+        let pa = vmm::translate_user(user_pt, va, false)?;
+        (!vmm::user_leaf_is_kernel_shared(user_pt, va)).then_some(pa)
+    })
+}
+
+fn unpublished_pages(mut va: usize, mut src: &[u8], frame: impl Fn(usize) -> Option<usize>) -> Option<()> {
     va.checked_add(src.len())?;
     while !src.is_empty() {
-        let pa = vmm::translate_user_writable_nofault(user_pt, va)?;
-        let n = src.len().min(PAGE_SIZE - va % PAGE_SIZE);
-        // SAFETY: a writable user frame of the unpublished image, through the kernel's map of RAM; `n` stays in it.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), crate::addr::phys_to_virt(pa) as *mut u8, n);
-        }
+        let pa = frame(va)?;
+        let at = pa % PAGE_SIZE;
+        let n = src.len().min(PAGE_SIZE - at);
+        pmm::with_frame_bytes(pa - at, |page| page[at..at + n].copy_from_slice(&src[..n]))?;
         src = &src[n..];
         va += n;
     }
     Some(())
+}
+
+/// Bytes of an image being loaded, wherever its table maps them: relocations are read in text and read-only pages too.
+/// Nobody runs there yet, as for [`copy_to_unpublished`].
+pub fn image_read(user_pt: usize, va: usize, dst: &mut [u8]) -> Result<(), UserError> {
+    va.checked_add(dst.len()).ok_or(UserError::Fault)?;
+    let mut done = 0;
+    while done < dst.len() {
+        let at = va + done;
+        let n = (PAGE_SIZE - at % PAGE_SIZE).min(dst.len() - done);
+        let pa = vmm::fault_in_user(user_pt, at, false)?;
+        let from = pa % PAGE_SIZE;
+        pmm::with_frame_read(pa - from, |page| dst[done..done + n].copy_from_slice(&page[from..from + n])).ok_or(UserError::Fault)?;
+        done += n;
+    }
+    Ok(())
 }

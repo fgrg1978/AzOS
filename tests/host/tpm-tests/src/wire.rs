@@ -200,10 +200,25 @@ fn nv_installs_follow_entropy_mix() {
     let init = &tpm[tpm.find("pub(crate) fn init(").unwrap()..tpm.find("pub(crate) fn install_nv(").unwrap()];
     assert!(!init.contains("install_floor()") && !init.contains("install_seclog()"), "init reads NV before the pool is mixed");
     let install = &tpm[tpm.find("pub(crate) fn install_nv(").unwrap()..];
-    assert!(install.contains("install_floor();") && install.contains("install_seclog();"));
+    assert!(install.contains("install_stop_anchor();") && install.contains("install_seclog();"));
     let mixed = entropy.find("tpm::random(").unwrap();
-    let installed = entropy.find("tpm::install_nv()").unwrap();
+    let installed = entropy.find("tpm::install_nv(").unwrap();
     assert!(mixed < installed, "the NV installs run before the TPM's entropy is mixed");
+}
+
+/// The floors are read once the persisted seed had its turn, and before the volume whose records they judge.
+/// **Mutant** `tpm-floors-before-seed`: red.
+#[test]
+fn floors_follow_the_last_seed() {
+    let devices = include_str!("../../../../kernel/src/boot/devices.rs");
+    let entropy = include_str!("../../../../kernel/src/boot/entropy.rs");
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let at = |what: &str| devices.find(what).unwrap_or_else(|| panic!("no {what} in the boot"));
+    assert!(at("    install_entropy_seed();\n") < at("    finish_entropy_boot();\n"));
+    assert!(at("    finish_entropy_boot();\n") < at("    install_floors();\n") && at("    install_floors();\n") < at("fat32_mount()"));
+    let floors = entropy.split("pub(crate) fn install_floors() {").nth(1).and_then(|f| f.split("\n}\n").next()).unwrap();
+    assert!(floors.find("crate::boot::tpm::install_floor();").unwrap() < floors.find("key_floor::keys_active()").unwrap());
+    assert_eq!((tpm.matches("install_floor()").count(), entropy.matches("install_floor()").count()), (1, 1), "defined and called once");
 }
 
 #[test]
@@ -217,6 +232,33 @@ fn floors_need_loader_binding() {
     for password in ["nv_auth", "chain_auth", "index_auth", "Auth::Password", "Auth::Session("] {
         assert!(!tpm.contains(password), "the kernel still drives an index by a password: {password}");
     }
+}
+
+/// Every way a floor of this build can be missing goes through the policy for it, and an index that only has to be bound
+/// to a new loader or kernel is not missing.
+/// **Mutants** `tpm-missing-unsaid`, `tpm-floor-loss-unsaid`, `tpm-loss-policy-ignored`, `tpm-anchor-loss-unsaid`,
+/// `tpm-anchor-update-refused`, `tpm-anchor-fixed-dropped`: red.
+#[test]
+fn lost_floors_reach_the_policy() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let entropy = include_str!("../../../../kernel/src/boot/entropy.rs");
+    assert!(entropy.contains("crate::boot::tpm::install_nv(up);") && tpm.contains("    } else {\n        missing();\n    }"),
+        "a boot with no TPM does not ask TPM_ABSENT");
+    assert!(tpm.contains("if azos_limits::TPM_ABSENT_REFUSE {\n    OnLoss::RefuseUpdates") && tpm.contains("if ON_NO_TPM.without_tpm(EXPECTS_FLOOR.then_some(ON_NO_FLOOR)).apply() {"));
+    assert!(tpm.contains("if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE { OnLoss::RefuseUpdates }"));
+    let lost = &tpm[tpm.find("fn floor_unreadable(").unwrap()..tpm.find("pub(crate) fn install_nv(").unwrap()];
+    assert!(lost.contains("ON_NO_FLOOR.apply()"));
+    let installs = &tpm[tpm.find("fn install_key_floors(").unwrap()..tpm.find("fn chain_increment(").unwrap()];
+    let errors = installs.matches("Some(Err(e)) =>").count();
+    let renew = &installs[installs.find("fn anchor_renew(").unwrap()..installs.find("fn install_floor_anchor(").unwrap()];
+    assert!(renew.contains("anchor_frozen(e);") && !renew.contains("floor_unreadable("), "an update of the kernel ends updates");
+    assert_eq!((errors, installs.matches("floor_unreadable(").count()), (5, 6),
+        "each other error, an anchor that stops answering, and a declared chain that is not there");
+    let anchor = &installs[installs.find("fn install_floor_anchor(").unwrap()..installs.find("fn install_floor(").unwrap()];
+    assert!(anchor.contains("Some(Err(e)) => floor_unreadable(FLOOR_ANCHOR_INDEX, e),"));
+    assert_eq!((anchor.matches("Some(Ok(").count(), anchor.matches("floor_anchor::install(&ANCHOR);").count()), (1, 1),
+        "an index that reads vouches for its floors, one that cannot be deleted too");
+    assert_eq!(installs.matches("Some(Err(").count(), errors, "no error is told apart and dropped");
 }
 
 #[test]

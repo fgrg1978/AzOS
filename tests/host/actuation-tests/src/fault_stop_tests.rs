@@ -214,7 +214,7 @@ fn frozen_timer_ends_unflown_landing() {
         release();
     }
     let wdt = code(include_str!("../../../../crates/core/actuation/src/sys_wdt.rs"));
-    assert!(wdt.contains("iffrozen_count>=WDT_FROZEN_THRESHOLD&&crate::watchdog::dead_flight_is_cut(azos_time::now())&&crate::fault_stop::waiting(){crate::fault_stop::landed();"));
+    assert!(wdt.contains("iffrozen_count>=WDT_FROZEN_THRESHOLD&&crate::watchdog::dead_flight_is_cut(azos_time::awake_now())&&crate::fault_stop::waiting(){crate::fault_stop::landed();"));
 }
 
 /// The flight loop comes back while the system watchdog takes its stop: the one that finds nothing latches nothing.

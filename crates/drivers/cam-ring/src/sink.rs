@@ -3,7 +3,7 @@
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameFormat {
-    /// Baseline JPEG, what [`FramePool::commit`](crate::FramePool::commit) assumes.
+    /// Baseline JPEG, what [`Claimed::commit`](crate::Claimed::commit) assumes.
     Jpeg,
     Yuyv,
 }
@@ -42,11 +42,13 @@ impl FrameInfo {
 }
 
 pub trait FrameSink {
+    /// A buffer the driver is writing. Dropped, it goes back unpublished.
+    type Claimed<'a>: AsMut<[u8]>
+    where
+        Self: 'a;
     /// A driver streams only while someone reads.
     fn wanted(&self) -> bool;
-    /// Held until commit or abort. `None`: the pool refuses a frame now (its policy, or another producer), so the driver drops it.
-    #[allow(clippy::mut_from_ref, reason = "the claim is exclusive until commit or abort")]
-    fn claim(&self) -> Option<&mut [u8]>;
-    fn commit(&self, len: usize, stamp: u64, info: FrameInfo);
-    fn abort(&self);
+    /// `None`: the pool refuses a frame now (its policy, or another producer), so the driver drops it.
+    fn claim(&self) -> Option<Self::Claimed<'_>>;
+    fn commit(slot: Self::Claimed<'_>, len: usize, stamp: u64, info: FrameInfo);
 }

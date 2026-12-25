@@ -201,7 +201,7 @@ fn registers<F: ArchFrame>(frame: &F, out: &mut [u64; cd::MAX_REGS]) -> (cd::Isa
 /// Nothing is committed, copied-on-write, or allocated.
 fn read_stack(pt: usize, sp: u64, out: &mut [u8]) -> usize {
     // Each page in one access section (uaccess-pin).
-    azos_mm::uaccess::copy_in_resident(pt, out.as_mut_ptr(), sp as usize, out.len())
+    azos_mm::uaccess::copy_in_resident(pt, out, sp as usize)
 }
 
 /// SHA-256 of the image the build copied under `name`: the key of its symbol file.
@@ -318,7 +318,7 @@ fn core_capture<F: ArchFrame>(frame: &F, pt: usize, tid: u32, status: i32, root:
         sp: frame.user_sp(),
         regs: &regs[..nregs],
     };
-    let read = |addr: u64, buf: &mut [u8]| azos_mm::uaccess::copy_in_resident(pt, buf.as_mut_ptr(), addr as usize, buf.len());
+    let read = |addr: u64, buf: &mut [u8]| azos_mm::uaccess::copy_in_resident(pt, buf, addr as usize);
     let Some(bytes) = make_core(tid, &task, &runs[..stored], CORE_BYTES, read) else { return };
     let mut slots = CORES.lock();
     let Some(slot) = slots.iter_mut().find(|s| s.is_none()) else {

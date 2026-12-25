@@ -28,7 +28,6 @@ cow-spurious-canary	hot	crates/core/mm/src/cow.rs: the copy-on-write fault
 demand-region-canary	hot	crates/core/mm/src/vmm_fault.rs: the page-table walk
 kheap-guard-hold-canary	hot	crates/core/mm/src/kheap_guard.rs: the allocator path (every free while the heap guard is on)
 kheap-token-canary	hot	crates/core/mm/src/kheap.rs: every slab call reads the interrupt token
-lx-wx-canary	hot	crates/core/mm/src/vmm.rs: the page-table walk
 mem-ceiling-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
 mem-image-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
 mem-window-skip-canary	host-shared	crates/core/mm/src/pmm.rs: mm-tests builds the same source (vet_range, boot only)
@@ -81,3 +80,4 @@ cache-share-ignored-canary	host-shared	crates/core/mm/src/memobj/cache_share.rs 
 readahead-off-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (window): ipc-tests builds the same source with this feature
 readahead-waste-ignored-canary	host-shared	crates/core/mm/src/memobj/ahead.rs (evicted): ipc-tests builds the same source with this feature
 fill-after-cut-canary	host-shared	crates/core/mm/src/memobj/paged.rs (fill): ipc-tests builds the same source with this feature
+module-wx-canary	hot	crates/core/mm/src/vmm_user.rs: the page-table walk

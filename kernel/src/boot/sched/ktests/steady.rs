@@ -169,3 +169,71 @@ impl Timed {
         self.count > (self.ticks / slow.max(1) + self.ticks / fast.max(1)) / 2
     }
 }
+
+/// The reads two tasks of one CPU make, against what the scheduler charged them. All reads come from that CPU with interrupts off.
+/// A stop is charged to the task it fell in, so what each task got is the charge, not the work it did.
+pub struct Shares {
+    last: AtomicU64,
+    who: AtomicU64,
+    /// Ticks each task saw pass while it ran.
+    ran: [AtomicU64; 2],
+    longest: AtomicU64,
+}
+
+/// What a window says of the shares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    Right,
+    Wrong,
+    /// A task ran for longer than it was charged: the charges prove nothing.
+    Uncharged,
+    /// Off by no more than the longest stop explains.
+    Unknown,
+}
+
+impl Shares {
+    pub const fn new() -> Self {
+        Self { last: AtomicU64::new(0), who: AtomicU64::new(0), ran: [const { AtomicU64::new(0) }; 2], longest: AtomicU64::new(0) }
+    }
+
+    /// The window starts here.
+    pub fn open(&self) {
+        for w in [&self.ran[0], &self.ran[1], &self.longest] {
+            w.store(0, Relaxed);
+        }
+    }
+
+    /// Task `who` (0 or 1) runs at `now`. Reads more than `gap` ticks apart are not time it is known to have run.
+    pub fn look(&self, who: usize, now: u64, gap: u64) {
+        let apart = now.saturating_sub(self.last.swap(now, Relaxed));
+        let was = self.who.swap(who as u64, Relaxed);
+        self.longest.fetch_max(apart, Relaxed);
+        if was == who as u64 && apart <= gap {
+            self.ran[who].fetch_add(apart, Relaxed);
+        }
+    }
+
+    /// The longest the CPU was away from both tasks.
+    pub fn longest(&self) -> u64 {
+        self.longest.load(Relaxed)
+    }
+
+    /// Whether `charged` stands as `weights` do, within `points` hundredths of the whole. The scheduler makes up for a stop after it,
+    /// so one just before the window ends leaves the shares up to its length apart.
+    pub fn says(&self, charged: [u64; 2], weights: [u64; 2], points: u64) -> Share {
+        // A quarter over: a read counts the interrupts that came in it, and a run is charged at the tick.
+        if (0..2).any(|k| self.ran[k].load(Relaxed) > charged[k] + charged[k] / 4) {
+            return Share::Uncharged;
+        }
+        let whole = charged[0] + charged[1];
+        let off = charged[0].abs_diff(whole * weights[0] / (weights[0] + weights[1]).max(1));
+        let bound = whole * points / 100;
+        if off <= bound {
+            Share::Right
+        } else if off > bound + self.longest() {
+            Share::Wrong
+        } else {
+            Share::Unknown
+        }
+    }
+}

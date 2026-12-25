@@ -4,6 +4,11 @@
 [build]
 target = "host-tuple"
 
+# The stable rustdoc checks the error code of a `compile_fail` example only with this. The pinned nightly
+# cannot build the suite: the workspace's `build-std` merges with the empty one below (E0152).
+[env]
+RUSTC_BOOTSTRAP = "1"
+
 [unstable]
 build-std = []
 build-std-features = []

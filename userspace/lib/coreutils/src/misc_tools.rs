@@ -4,7 +4,6 @@
 use crate::argp::{parse_i64, parse_u64, Argp, Item};
 use crate::date::format;
 use crate::host::{Error, Host};
-use crate::path::{base_name, dir_name};
 use crate::util::*;
 
 pub fn date<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
@@ -29,46 +28,6 @@ pub fn date<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
     };
     if format(h, fmt, ns / 1_000_000_000).and_then(|_| put(h, b"\n")).is_err() {
         return FAILED;
-    }
-    OK
-}
-
-pub fn pwd<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
-    if !args.is_empty() {
-        return usage(h, b"pwd", b"pwd");
-    }
-    let mut line = [0u8; crate::path::PATH_MAX + 1];
-    let c = h.cwd();
-    let k = c.len().min(crate::path::PATH_MAX);
-    line[..k].copy_from_slice(&c[..k]);
-    line[k] = b'\n';
-    if h.out(&line[..k + 1]).is_err() { FAILED } else { OK }
-}
-
-pub fn basename<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
-    let (Some(&name), suffix) = (args.first(), args.get(1)) else {
-        return usage(h, b"basename", b"basename NAME [SUFFIX]");
-    };
-    if args.len() > 2 {
-        return usage(h, b"basename", b"basename NAME [SUFFIX]");
-    }
-    let mut b = base_name(name);
-    if let Some(s) = suffix {
-        if b.len() > s.len() && b.ends_with(s) {
-            b = &b[..b.len() - s.len()];
-        }
-    }
-    if put(h, b).and_then(|_| put(h, b"\n")).is_err() { FAILED } else { OK }
-}
-
-pub fn dirname<H: Host>(h: &mut H, args: &[&[u8]], _scratch: &mut [u8]) -> i32 {
-    if args.is_empty() {
-        return usage(h, b"dirname", b"dirname NAME...");
-    }
-    for &a in args {
-        if put(h, dir_name(a)).and_then(|_| put(h, b"\n")).is_err() {
-            return FAILED;
-        }
     }
     OK
 }

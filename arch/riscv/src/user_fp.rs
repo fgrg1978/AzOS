@@ -122,7 +122,6 @@ pub struct FdState(pub [u64; 33]);
 
 /// Off traps the first F/D instruction. Clean matches the saved state. Dirty is set by hardware on a write.
 pub const SSTATUS_FS_MASK: u64 = 3 << 13;
-pub const SSTATUS_FS_INITIAL: u64 = 1 << 13;
 pub const SSTATUS_FS_CLEAN: u64 = 2 << 13;
 pub const SSTATUS_FS_DIRTY: u64 = 3 << 13;
 

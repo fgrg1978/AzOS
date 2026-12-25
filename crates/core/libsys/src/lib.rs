@@ -19,6 +19,11 @@ compile_error!("libsys: the full API has no branch for this 64-bit ISA");
 #[cfg(target_arch = "riscv32")]
 mod rv32;
 #[cfg(target_arch = "riscv32")]
+#[path = "../../rt-core/src/checked.rs"]
+mod checked;
+#[cfg(target_arch = "riscv32")]
+pub use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+#[cfg(target_arch = "riscv32")]
 pub use rv32::*;
 #[cfg(target_arch = "riscv32")]
 use rv32::{invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
@@ -29,8 +34,8 @@ macro_rules! word64 {
     ($($item:item)*) => { $( #[cfg(not(target_arch = "riscv32"))] $item )* };
 }
 
-// The process entry the target spec names (`-e _azos_entry`). `std` and C programs take it from
-// stdrt and relibc (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `entry_init` takes the startup block in the second and the tagged seed slot in the third.
+// The process entry the target spec names (`-e _azos_entry`). `std` programs take it from
+// stdrt (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `entry_init` takes the startup block in the second and the tagged seed slot in the third.
 #[cfg(all(target_arch = "riscv64", target_os = "azos", not(azos_std)))]
 core::arch::global_asm!(
     ".globl _azos_entry",
@@ -86,9 +91,11 @@ core::arch::global_asm!(
 /// As [`rand::init`]: once, by the entry, with the registers the kernel started the image with.
 #[cfg(all(target_os = "azos", not(azos_std), not(target_arch = "riscv32")))]
 unsafe extern "C" fn entry_init(seed: usize, startup: usize) {
-    adopt_vdso(startup);
     // SAFETY: the caller's contract.
-    unsafe { rand::init(seed) }
+    unsafe {
+        adopt_vdso(startup);
+        rand::init(seed)
+    }
 }
 
 #[cfg(not(target_arch = "riscv32"))]
@@ -157,6 +164,8 @@ pub mod rand;
 pub use azos_libsys_macros::{main, test};
 // The shm rings (`azos_rings::region`), at this crate's root.
 pub use azos_rings::region::*;
+
+use core::sync::atomic::AtomicU32;
 
 use azos_abi::syscall_nr::CAP_INFO_LOOKUP;
 use azos_abi::syscall_nr::{
@@ -456,7 +465,7 @@ unsafe fn vdso_read_u32(offset: usize) -> u32 {
 /// Map the calling thread's own vDSO page (`DOMAIN_VDSO_MAP`); again answers the same page. A read of it takes no
 /// system call. The page goes with the thread, so each thread maps its own, and so does a forked child.
 pub fn vdso_task_map() -> Result<TaskPage, call_error::DomainError> {
-    let r = domain_op(invoke_abi::DOMAIN_VDSO_MAP, [0; 4]);
+    let r = invoke_values::<{ invoke_abi::DOMAIN_VDSO_MAP }>(invoke_abi::DOMAIN_SELF.to_word(), [0; 4]).0;
     if r <= 0 {
         return Err(call_error::DomainError::from_word(r));
     }
@@ -469,59 +478,65 @@ pub fn vdso_task_map() -> Result<TaskPage, call_error::DomainError> {
 
 pub use azos_rt_core::futex;
 
-/// A futex call `nr` on the word at `addr`; `a1` is the operation word, the rest are its arguments.
-fn futex_trap(nr: u64, addr: usize, a1: u64, a2: u64, a3: u64, a4: u64) -> isize {
-    // SAFETY: a plain call; the kernel checks every address it is given.
-    unsafe { syscall5(nr, addr as u64, a1, a2, a3, a4) }
+/// A futex call `nr` on `word`; `a1` is the operation word, the rest are its arguments.
+/// # Safety
+/// An argument that is an address names an atomic word that lives as long as the call.
+unsafe fn futex_trap(nr: u64, word: &AtomicU32, a1: u64, a2: u64, a3: u64, a4: u64) -> isize {
+    // SAFETY: the caller's contract; the call reads and writes `word` as the atomic it is.
+    unsafe { syscall5(nr, word.as_ptr() as u64, a1, a2, a3, a4) }
 }
 
-/// A PI futex call `nr` on the word at `addr`; `timeout_ns` 0 for a call that takes none.
-fn pi_trap(nr: u64, addr: usize, op: u64, flags: u32, timeout_ns: u64) -> isize {
-    futex_trap(nr, addr, azos_abi::syscall_nr::futex_a1(op, flags), timeout_ns, 0, 0)
+/// A PI futex call `nr` on `word`; `timeout_ns` 0 for a call that takes none.
+fn pi_trap(nr: u64, word: &AtomicU32, op: u64, timeout_ns: u64) -> isize {
+    // SAFETY: `word` is the only address of these calls.
+    unsafe { futex_trap(nr, word, azos_abi::syscall_nr::futex_a1(op, 0), timeout_ns, 0, 0) }
 }
 
-/// Wait on the condition word at `cond` while it holds `expected`, to wake owning the PI word at `pi`
+/// Wait on the condition word `cond` while it holds `expected`, to wake owning the PI word `pi`
 /// (`FUTEX_OP_PI_WAIT_REQUEUE`, see [`pi::PiCondvar`]). `Ok(true)` means the caller owns `pi`; `Ok(false)` or an error, it owns nothing.
-pub fn futex_wait_requeue_pi_addr(cond: usize, expected: u32, timeout_ns: u64, pi: usize) -> Result<bool, azos_abi::error::Status> {
+pub fn futex_wait_requeue_pi(cond: &AtomicU32, expected: u32, timeout_ns: u64, pi: &AtomicU32) -> Result<bool, azos_abi::error::Status> {
     use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_PI_WAIT_REQUEUE};
-    let r = futex_trap(SYS_FUTEX_WAIT, cond, futex_a1(FUTEX_OP_PI_WAIT_REQUEUE, expected), timeout_ns, pi as u64, 0);
+    // SAFETY: `pi` is borrowed for the call.
+    let r = unsafe { futex_trap(SYS_FUTEX_WAIT, cond, futex_a1(FUTEX_OP_PI_WAIT_REQUEUE, expected), timeout_ns, pi.as_ptr() as u64, 0) };
     status_of(r)?;
     Ok(r == 0)
 }
 
-/// Signal the condition word at `cond`, which holds `expected`, to the PI word at `pi` its caller holds
+/// Signal the condition word `cond`, which holds `expected`, to the PI word `pi` its caller holds
 /// (`FUTEX_OP_PI_REQUEUE`): the top waiter wakes owning `pi` if it was free, up to `nr_requeue` others wait for it.
 /// Answers how many woke or moved.
-pub fn futex_cmp_requeue_pi_addr(cond: usize, nr_requeue: u32, pi: usize, expected: u32) -> Result<u32, azos_abi::error::Status> {
+pub fn futex_cmp_requeue_pi(cond: &AtomicU32, nr_requeue: u32, pi: &AtomicU32, expected: u32) -> Result<u32, azos_abi::error::Status> {
     use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_PI_REQUEUE};
-    let r = futex_trap(SYS_FUTEX_WAKE, cond, futex_a1(FUTEX_OP_PI_REQUEUE, nr_requeue), pi as u64, expected as u64, 0);
+    // SAFETY: `pi` is borrowed for the call.
+    let r = unsafe { futex_trap(SYS_FUTEX_WAKE, cond, futex_a1(FUTEX_OP_PI_REQUEUE, nr_requeue), pi.as_ptr() as u64, expected as u64, 0) };
     status_of(r)?;
     Ok(r as u32)
 }
 
 /// Wake up to `nr_wake` waiters on `from` and move up to `nr_requeue` of the rest to `to`, when `from` holds `expected`
 /// (`FUTEX_OP_REQUEUE`). Answers `(woken, moved)`.
-pub fn futex_requeue_addr(from: usize, nr_wake: u32, to: usize, nr_requeue: u32, expected: u32) -> Result<(u32, u32), azos_abi::error::Status> {
+pub fn futex_requeue(from: &AtomicU32, nr_wake: u32, to: &AtomicU32, nr_requeue: u32, expected: u32) -> Result<(u32, u32), azos_abi::error::Status> {
     use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_REQUEUE};
-    let r = futex_trap(SYS_FUTEX_WAKE, from, futex_a1(FUTEX_OP_REQUEUE, nr_wake), to as u64, nr_requeue as u64, expected as u64);
+    // SAFETY: `to` is borrowed for the call.
+    let r = unsafe { futex_trap(SYS_FUTEX_WAKE, from, futex_a1(FUTEX_OP_REQUEUE, nr_wake), to.as_ptr() as u64, nr_requeue as u64, expected as u64) };
     status_of(r)?;
     Ok((r as u32, (r as u64 >> 32) as u32))
 }
 
-/// Take the PI word at `addr` (`FUTEX_OP_PI_LOCK`, see [`pi::PiLock`]); its owner runs at least at
+/// Take the PI word `word` (`FUTEX_OP_PI_LOCK`, see [`pi::PiLock`]); its owner runs at least at
 /// this thread's attribute meanwhile. `timeout_ns` relative, [`WAIT_FOREVER`]: none.
-pub fn futex_lock_pi_addr(addr: usize, timeout_ns: u64) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK, 0, timeout_ns))
+pub fn futex_lock_pi(word: &AtomicU32, timeout_ns: u64) -> Result<(), Status> {
+    status_of(pi_trap(SYS_FUTEX_WAIT, word, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK, timeout_ns))
 }
 
-/// Take the PI word at `addr` if it is free (`FUTEX_OP_PI_TRYLOCK`).
-pub fn futex_trylock_pi_addr(addr: usize) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAIT, addr, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK, 0, 0))
+/// Take the PI word `word` if it is free (`FUTEX_OP_PI_TRYLOCK`).
+pub fn futex_trylock_pi(word: &AtomicU32) -> Result<(), Status> {
+    status_of(pi_trap(SYS_FUTEX_WAIT, word, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK, 0))
 }
 
-/// Release the PI word at `addr` to its top waiter (`FUTEX_OP_PI_UNLOCK`).
-pub fn futex_unlock_pi_addr(addr: usize) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAKE, addr, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK, 0, 0))
+/// Release the PI word `word` to its top waiter (`FUTEX_OP_PI_UNLOCK`).
+pub fn futex_unlock_pi(word: &AtomicU32) -> Result<(), Status> {
+    status_of(pi_trap(SYS_FUTEX_WAKE, word, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK, 0))
 }
 
 /// The answer of a call that answers 0 or a status.
@@ -705,12 +720,6 @@ macro_rules! cstr {
 }
 
 word64! {
-/// `invoke` on the caller's own domain; the op's first reply word is the result.
-#[inline(always)]
-fn domain_op(op: u16, w: [u64; 4]) -> isize {
-    invoke(invoke_abi::DOMAIN_SELF.to_word(), op, w).0
-}
-
 /// Write a single character to the console.
 pub fn putchar(c: u8) {
     let _ = console_write(STDOUT, &[c]);
@@ -764,13 +773,17 @@ pub fn console_write(stream: u64, buf: &[u8]) -> Result<usize, call_error::IoErr
     if stream != STDOUT && stream != STDERR {
         return Err(call_error::IoError::Invalid);
     }
-    console_op(invoke_abi::LOG_CONSOLE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, 0, 0])
+    moved(invoke_reads::<{ invoke_abi::LOG_CONSOLE_WRITE }>(console()?, buf, 0, 0).0)
 }
 
-/// `op` on the console handle: the bytes it moved.
-fn console_op(op: u16, w: [u64; 4]) -> Result<usize, call_error::IoError> {
-    let h = console_cap().map_err(|e| call_error::IoError::from_word(e.word()))?;
-    match invoke(h, op, w).0 {
+/// The console handle, as the console's calls refuse without one.
+fn console() -> Result<HandleWord, call_error::IoError> {
+    console_cap().map_err(|e| call_error::IoError::from_word(e.word()))
+}
+
+/// The bytes a console call moved.
+fn moved(r: isize) -> Result<usize, call_error::IoError> {
+    match r {
         r if r >= 0 => Ok(r as usize),
         r => Err(call_error::IoError::from_word(r)),
     }
@@ -789,8 +802,11 @@ pub use azos_abi::syscall_nr::READDIR_NAME_BYTES;
 
 /// Set the calling thread's thread pointer (`DOMAIN_SET_THREAD_POINTER`). x86_64
 /// only: `Unsupported` where ring 3 writes the register itself.
-pub fn set_thread_pointer(base: u64) -> Result<(), Status> {
-    status_of(domain_op(invoke_abi::DOMAIN_SET_THREAD_POINTER, [base, 0, 0, 0]))
+/// # Safety
+/// `base` is a thread block laid out as this program's thread-local accesses expect, live until the thread ends or moves it again.
+pub unsafe fn set_thread_pointer(base: u64) -> Result<(), Status> {
+    // SAFETY: the caller's contract.
+    status_of(unsafe { invoke(invoke_abi::DOMAIN_SELF.to_word(), invoke_abi::DOMAIN_SET_THREAD_POINTER, [base, 0, 0, 0]) }.0)
 }
 
 /// Byte count [`taskinfo`] writes.
@@ -799,7 +815,7 @@ pub use azos_abi::syscall_nr::TASKINFO_BYTES;
 /// Facts about the calling task: tid, priority, voluntary and preempted switch counts (switches,
 /// not calls), its hart and its parent. Writes [`TASKINFO_BYTES`] into `out`; `Invalid` if short.
 pub fn taskinfo(out: &mut [u8]) -> Result<usize, call_error::DomainError> {
-    match invoke(invoke_abi::DOMAIN_SELF.to_word(), invoke_abi::DOMAIN_TASKINFO, [out.as_mut_ptr() as u64, out.len() as u64, 0, 0]).0 {
+    match invoke_writes::<{ invoke_abi::DOMAIN_TASKINFO }>(invoke_abi::DOMAIN_SELF.to_word(), out, 0, 0).0 {
         r if r >= 0 => Ok(r as usize),
         r => Err(call_error::DomainError::from_word(r)),
     }
@@ -813,7 +829,7 @@ pub fn uptime() -> u64 {
 
 /// `DOMAIN_UPTIME`, nanoseconds, always as a trap; 0 when the caller's profile refuses the op.
 pub fn uptime_ecall() -> u64 {
-    match invoke(invoke_abi::DOMAIN_SELF.to_word(), invoke_abi::DOMAIN_UPTIME, [0; 4]) {
+    match invoke_values::<{ invoke_abi::DOMAIN_UPTIME }>(invoke_abi::DOMAIN_SELF.to_word(), [0; 4]) {
         (0, [ns, ..]) => ns,
         _ => 0,
     }
@@ -845,7 +861,7 @@ pub fn println(s: &[u8]) {
 /// The component manager gives up the row whose task ran in the Domain `dead` names: the kernel
 /// releases the endpoints held for its restart and records it. `NotFound`, or the handle's refusal.
 pub fn sup_give_up(dead: CapRef<'_, targets::Domain>) -> Result<(), Status> {
-    status_of(domain_op(invoke_abi::DOMAIN_SUP_GIVE_UP, [dead.raw() as u64, 0, 0, 0]))
+    status_of(invoke_values::<{ invoke_abi::DOMAIN_SUP_GIVE_UP }>(invoke_abi::DOMAIN_SELF.to_word(), [dead.raw() as u64, 0, 0, 0]).0)
 }
 
 /// This task's capability to the kernel-hosted interface `key` (`azos_devif::key`) carrying `badge`
@@ -861,6 +877,7 @@ pub use azos_abi::cap::{ty, CapKind, CapType};
 pub use azos_abi::invoke as invoke_abi;
 
 pub use azos_rt_core::{invoke, invoke_desc};
+pub use azos_rt_core::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 
 static CONSOLE_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -1104,8 +1121,15 @@ pub fn inspect_map(key: u32) -> Result<&'static [core::sync::atomic::AtomicU64],
     Ok(unsafe { core::slice::from_raw_parts(base.cast::<core::sync::atomic::AtomicU64>(), bytes / 8) })
 }
 
-/// Map the region the row grants under `key`: its address and size, or the first refusal (no such capability, the
+/// Map the region the row grants under `key` for the rest of the task, or the first refusal (no such capability, the
 /// acquire or the map).
+#[cfg(target_pointer_width = "64")]
+pub fn shared_region(key: u32) -> Result<SharedMap<'static>, call_error::MemError> {
+    let cap = caps::find::<targets::Shm>(key).map_err(|e| call_error::MemError::from_word(e.word()))?;
+    mem::map_whole(cap).map(|(_, map)| map)
+}
+
+/// [`shared_region`] as its address and size.
 pub fn map_region(key: u32) -> Result<(*const u8, usize), call_error::MemError> {
     let cap = caps::find::<targets::Shm>(key).map_err(|e| call_error::MemError::from_word(e.word()))?;
     let region = mem::acquire(cap)?;
@@ -1120,13 +1144,18 @@ pub use azos_abi::ushell::{
     KILL_REQUEST, KILL_FORCE, KILL_SUBTREE, StopReason, CONSOLE_WAIT_FOREVER, SPAWN_REQ_VERSION,
 };
 
+/// The second register the kernel enters a program with: the address of its startup block, or 0. Only the entry gets one, as
+/// `a1` of `_start`; no code makes another.
+#[repr(transparent)]
+pub struct StartupWord(usize);
+
 /// Read the startup block `SYS_SPAWN_EX` left (`a1` of `_start`), first thing in `_start`; 0 leaves the
 /// defaults. Whether there was a block. One this program cannot read ends it with `EXIT_STARTUP_REFUSED`. It also takes the page size
 /// ([`page_size`]), once the vDSO is where the block says.
-pub fn startup_init(a1: usize) -> bool {
+pub fn startup_init(a1: StartupWord) -> bool {
     page_size();
     // SAFETY: `a1` is the entry register the kernel passed; `_start` runs before any thread exists.
-    match unsafe { azos_rt_core::startup::init(a1, pipe::adopt_role) } {
+    match unsafe { azos_rt_core::startup::init(a1.0, pipe::adopt_role) } {
         Ok(taken) => taken,
         Err(code) => exit(i32::from(code)),
     }
@@ -1134,8 +1163,10 @@ pub fn startup_init(a1: usize) -> bool {
 
 /// Take the vDSO base from the startup block at `a1` (0: none), before the first call. `_azos_entry`
 /// does it; an image with an entry of its own calls it first.
-pub fn adopt_vdso(a1: usize) {
-    // SAFETY: `a1` is the entry register the kernel passed, or 0.
+/// # Safety
+/// `a1` is the entry register the kernel passed, or 0.
+pub unsafe fn adopt_vdso(a1: usize) {
+    // SAFETY: the caller's contract.
     unsafe { azos_rt_core::startup::adopt_vdso(a1) }
 }
 
@@ -1147,7 +1178,7 @@ pub(crate) use azos_rt_core::startup::roles as startup_roles;
 /// Wait for console input or a child's exit: bytes read, 0 on timeout, `Interrupted` for an exit notice
 /// or stop request, `Other` with `Busy` when another task owns the input. An empty `buf` waits only for an exit.
 pub fn console_wait(buf: &mut [u8], timeout_ns: u64) -> Result<usize, call_error::IoError> {
-    console_op(invoke_abi::LOG_CONSOLE_WAIT, [buf.as_mut_ptr() as u64, buf.len() as u64, timeout_ns, 0])
+    moved(invoke_writes::<{ invoke_abi::LOG_CONSOLE_WAIT }>(console()?, buf, timeout_ns, 0).0)
 }
 
 /// The words of the power family's two interfaces.
@@ -1156,10 +1187,10 @@ pub use azos_abi::power;
 /// The kernel tracer's operations, classes and event ids.
 pub use azos_abi::trace as trace_abi;
 
-/// The kernel tracer's control: `LOG_TRACE_*` `op` with `arg` on the tracer's `Log` handle `cap`;
+/// The kernel tracer's control: the `LOG_TRACE_*` op `OP` with `arg` on the tracer's `Log` handle `cap`;
 /// its value, or `Unsupported` (tracer compiled out), `CapPerms`.
-pub fn trace_ctl(cap: impl caps::Names<targets::Trace>, op: u16, arg: u64) -> Result<usize, Status> {
-    let r = invoke(cap.name(), op, [arg, 0, 0, 0]).0;
+pub fn trace_ctl<const OP: u16>(cap: impl caps::Names<targets::Trace>, arg: u64) -> Result<usize, Status> {
+    let r = invoke_values::<OP>(cap.name(), [arg, 0, 0, 0]).0;
     status_of(r).map(|()| r as usize)
 }
 

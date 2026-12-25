@@ -26,6 +26,7 @@ azos_abi = { path = "../../../crates/core/abi" }
 azos_common = { path = "../../../crates/core/common" }
 azos_arch = { path = "shims/arch", package = "sync_test_arch" }
 azos_limits = { path = "../../../crates/core/limits" }
+azos_percpu = { path = "../../../crates/core/percpu" }
 azos_sched_core = { path = "../../../crates/core/sched-core" }
 # `waitgraph.rs` leaves a `wait-cycle` record on a refused block; `on` is the
 # ring the deadlock test reads back (the kernel enables it with `decisions`).
@@ -86,6 +87,8 @@ pi-heap-no-swap-canary = []
 pi-heap-twice-canary = []
 # A call's wait edge is dropped after its answer is published (tests/next_call_edge.rs).
 ipc-late-retire-canary = ["sync_test_ipc/ipc-late-retire-canary"]
+# An answered caller is woken after preemption came back (tests/reply_wake.rs).
+ipc-reply-late-wake-canary = ["sync_test_ipc/ipc-reply-late-wake-canary"]
 # An exec leaves the calls the old image had accepted without an answer (tests/fastcall_exec.rs).
 exec-accepted-kept-canary = ["sync_test_ipc/exec-accepted-kept-canary"]
 # The lazy owner scan joins every waiter in one hold (shared wait graph source).

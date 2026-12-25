@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
-description = "The AzOS SSH server (ring 3): SSH-2 over a listening TCP socket on the native stack, with no download and no library beyond the in-tree crypto. Key exchange curve25519-sha256, host key ssh-ed25519, cipher chacha20-poly1305@openssh.com, public-key authentication only (ssh-ed25519; there are no passwords). One session channel (pty-req, env, shell, exec, window-change) whose commands run as the images the row may launch, with the channel as their stdout. The protocol engine (wire.rs, packet.rs, kex.rs, auth.rs, server.rs) is sans-IO and tested on the host (tests/host/sshd-tests) against a client written there; main.rs is the loop around it. Excluded from workspace; built standalone."
+description = "The AzOS SSH server (ring 3, a std program): SSH-2 over a listening TCP socket on the native stack. The protocol is the crate sunset with our patch (third_party/patches/sunset): key exchange curve25519-sha256, host key ssh-ed25519, cipher chacha20-poly1305@openssh.com, public-key authentication only (ssh-ed25519; there are no passwords). The kernel holds the host key and signs. One session channel (pty-req, shell, exec, window-change) whose commands run as the images the row may launch, with the channel as their stdout. server.rs decides who logs in, what is recorded and the limits; it does no I/O and is tested on the host (tests/host/sshd-tests). main.rs is the loop around it. Excluded from workspace; built standalone through tools/build/sdk_cargo.py --vendored."
 
 [features]
 # server.rs `wants_input`: the host test canary (tests/host/sshd-tests); never in a build.
 sshd-backlog-canary = []
-# server.rs `on_kexinit`: a client that does not offer strict key exchange is let in
+# server.rs `On::host_key`: a client that does not offer strict key exchange is let in
 # although Config::require_strict_kex says no (tests/host/sshd-tests); never in a build.
 sshd-strict-kex-canary = []
 # server.rs: an unsigned query for an unauthorized key is a decision of its own
@@ -40,8 +40,12 @@ azos_inspect_lib = { path = "../../lib/inspect" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_crypto = { path = "../../../crates/core/crypto" }
-azos_ualloc = { path = "../../lib/ualloc" }
 azos_coreutils = { path = "../../lib/coreutils" }
+azos_random_hook = { path = "../../lib/random-hook", features = ["v04"] }
+sunset = { version = "0.6.0", default-features = false, features = ["alloc"] }
+
+[patch.crates-io]
+sunset = { path = "../../../third_party/patches/sunset" }
 
 [profile.release]
 opt-level = "s"
@@ -52,10 +56,14 @@ panic = "abort"
 # userspace/services/reflex/Cargo.toml).
 [workspace]
 
+# `azos` is not a target_os rustc knows; the program's entropy hook is built only for it.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }
+
 # The FAT32 image(s) this crate builds and their board-volume defaults
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs"). The
 # built-in topology has a row for it, and the kernel starts it at boot, only
-# when Kconfig SSHD is on (default n).
+# when Kconfig SSHD is on (the server preset).
 [package.metadata.azos]
 default = "SSHD"
 start = "SSHD"

@@ -45,6 +45,9 @@ pub const MSI_BINDINGS: usize = azos_limits::IRQ_MSI_SLOTS as usize * azos_limit
 /// Entries of the table. No ceiling of its own: the lines the board has, and the vectors its slots may hold.
 pub const MAX_IRQ_BINDINGS: usize = WIRED_LINES + MSI_BINDINGS;
 
+/// Bindings one hold of the table looks at in a walk of it: interrupts are off meanwhile.
+const HOLD_BINDINGS: usize = 64;
+
 /// A binding as a bind states it and a read shows it: the descriptor's facts and the entry's, together. Nothing stores this whole.
 #[derive(Clone, Copy)]
 pub struct IrqBinding {
@@ -262,10 +265,28 @@ pub struct BindingTable {
     last_message: u32,
     /// The line whose earlier capabilities are being revoked: no bind of it meanwhile, and no second sweep.
     sweeping: Option<u32>,
+    /// Table indexes whose binding runs on its owner's reservation: what a throttle looks at, from the tick with interrupts off.
+    budgeted: [u64; MAX_IRQ_BINDINGS.div_ceil(64)],
 }
 
 impl BindingTable {
-    const EMPTY: Self = Self { wired: [Entry::empty(); WIRED_LINES], msis: [MsiEntry::empty(); MSI_BINDINGS], last_serial: 0, last_message: 0, sweeping: None };
+    const EMPTY: Self = Self { wired: [Entry::empty(); WIRED_LINES], msis: [MsiEntry::empty(); MSI_BINDINGS], last_serial: 0, last_message: 0, sweeping: None, budgeted: [0; MAX_IRQ_BINDINGS.div_ceil(64)] };
+
+    fn mark_budgeted(&mut self, i: usize, on: bool) {
+        let bit = 1u64 << (i % 64);
+        if on { self.budgeted[i / 64] |= bit } else { self.budgeted[i / 64] &= !bit }
+    }
+
+    /// The first budgeted binding at table index `from` or after it.
+    fn next_budgeted(&self, from: usize) -> Option<usize> {
+        let mut w = from / 64;
+        let mut word = self.budgeted.get(w)? & (u64::MAX << (from % 64));
+        while word == 0 {
+            w += 1;
+            word = *self.budgeted.get(w)?;
+        }
+        Some(w * 64 + word.trailing_zeros() as usize)
+    }
 
     /// The binding of wired line `irq`.
     pub fn wired(&self, irq: u32) -> Option<&Entry> {
@@ -346,6 +367,7 @@ impl BindingTable {
     /// has released the line.
     pub fn clear(&mut self, i: usize) -> IrqBinding {
         let was = self.view(i);
+        self.mark_budgeted(i, false);
         if i < WIRED_LINES {
             self.wired[i] = Entry::empty();
         } else {
@@ -651,6 +673,7 @@ pub fn store_with_wrap(
     }
     bindings.last_serial = bindings.last_serial.wrapping_add(1).max(1);
     let serial = bindings.last_serial;
+    bindings.mark_budgeted(i, fresh.budgeted);
     if fresh.msi {
         bindings.msis[i - WIRED_LINES] = MsiEntry {
             active: true, serial, irq: fresh.irq, home: fresh.home, domain, gen, hw: fresh.hw, owner: fresh.owner_task, port: fresh.port,
@@ -722,11 +745,10 @@ pub fn ack_delivered<C: IrqChip>(chip: &C, tid: u32, port: u32) -> usize {
         return 0;
     }
     let any = cfg!(feature = "irq-ack-on-wait-stale-binding-canary");
-    const CHUNK: usize = 64;
     let mut acked = 0;
     let mut at = 0;
     while at < WIRED_LINES {
-        let end = (at + CHUNK).min(WIRED_LINES);
+        let end = (at + HOLD_BINDINGS).min(WIRED_LINES);
         let mut bindings = IRQ_BINDINGS.lock_irqsave();
         for e in bindings.wired[at..end].iter_mut() {
             if !e.active || !DESCS.read(e.irq).is_some_and(|s| s.port == port) || !(any || e.delivered_to == tid) {
@@ -875,6 +897,8 @@ fn name_if_stranded(e: &Entry) {
     azos_decision::record(Rule::LineGrant, Verdict::Deny, f.owner, [u64::from(e.irq), 0, azos_decision::numbers::LineWhy::CpuGone.code()]);
 }
 
+/// From the tick of the owner's CPU, interrupts off. The cost is the budgeted bindings of the machine, not the table: a word per 64
+/// indexes, and at most [`HOLD_BINDINGS`] bindings a hold.
 /// `throttled`: mask and hold `tid`'s idle budgeted lines. A line already masked by delivery waits for its ACK. Other lines of `tid`
 /// are left alone. One `Rule::IrqBudget` per overrun, and at replenishment one `Rule::MsiDrop` per binding that dropped. The scheduler calls it.
 pub fn irq_sc_throttle<C: IrqChip>(chip: &C, tid: u32, throttled: bool) {
@@ -897,6 +921,22 @@ static THROTTLE_CHUNK: SpinLock<(usize, Option<fn()>)> = SpinLock::new((THROTTLE
 #[cfg(not(target_os = "none"))]
 pub fn set_throttle_chunk_for_host_tests(notices: usize, after_first: Option<fn()>) {
     *THROTTLE_CHUNK.lock_irqsave() = (notices.clamp(1, THROTTLE_NOTICES), after_first);
+}
+
+/// Bindings the throttles and unthrottles looked at, and the most in one hold. Host suites only.
+#[cfg(not(target_os = "none"))]
+pub static THROTTLE_LOOKS: AtomicU32 = AtomicU32::new(0);
+#[cfg(not(target_os = "none"))]
+pub static THROTTLE_LONGEST: AtomicU32 = AtomicU32::new(0);
+
+/// The reservation of `irq`'s owner is attached to its bound line, which is not bound again.
+#[cfg(not(target_os = "none"))]
+pub fn attach_reservation_for_host_tests(irq: u32) {
+    let mut bindings = IRQ_BINDINGS.lock_irqsave();
+    DESCS.set_budgeted_for_host_tests(irq, true);
+    if let Some(i) = wired_index(irq) {
+        bindings.mark_budgeted(i, true);
+    }
 }
 
 fn throttle_notices() -> usize {
@@ -940,15 +980,21 @@ fn sc_throttle_stamped<C: IrqChip>(chip: &C, tid: u32, throttled: bool, overrun:
     let stale = |at: u64| at > clock && !(throttled && cfg!(feature = "irq-throttle-ignores-stamp-canary"));
     let mut first = 0u32;
     let mut masked = 0u64;
-    let mut at = 0;
-    while at < MAX_IRQ_BINDINGS {
+    let mut at = Some(0);
+    while let Some(from) = at {
         let mut ended = [(0u32, 0u32); THROTTLE_NOTICES];
         let mut n = 0;
         {
             let mut bindings = IRQ_BINDINGS.lock_irqsave();
-            while at < MAX_IRQ_BINDINGS && n < limit {
-                let i = at;
-                at += 1;
+            at = bindings.next_budgeted(from);
+            for _look in 1..=HOLD_BINDINGS {
+                let Some(i) = at.filter(|_| n < limit) else { break };
+                at = bindings.next_budgeted(i + 1);
+                #[cfg(not(target_os = "none"))]
+                {
+                    THROTTLE_LOOKS.fetch_add(1, Ordering::Relaxed);
+                    THROTTLE_LONGEST.fetch_max(_look as u32, Ordering::Relaxed);
+                }
                 if i >= WIRED_LINES {
                     let m = &mut bindings.msis[i - WIRED_LINES];
                     if !(m.active && m.budgeted && m.owner == tid) {

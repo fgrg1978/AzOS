@@ -39,14 +39,14 @@ import codestrip  # noqa: E402
 
 ROOT = azos_tools.ROOT
 TABLE = "parser_shared_state.tsv"
-UNREVIEWED_MAX = 7
+UNREVIEWED_MAX = 6
 NET_TREES = ("userspace/lib/rpc/", "userspace/lib/quic/", "userspace/lib/tls/", "userspace/lib/zenoh/",
              "userspace/lib/mcp/", "userspace/services/rpcsrv/", "userspace/services/rpcquic/", "userspace/services/zenohd/",
              "userspace/services/mcpd/", "userspace/services/sshd/")
 PARSER_WORDS = {"parse", "parser", "decode", "decoder", "codec", "wire", "asm", "reasm", "dns", "dhcp", "http", "json", "tlv",
                 "asn", "der", "x509", "cbor", "descriptor", "manifest", "proto", "packet", "header",
                 "handshake", "arp", "icmp", "ndp", "tftp", "mqtt", "nmea", "ubx", "elf", "idl"}
-WRAPPERS = re.compile(r"\b(UnsafeCell|SpinLock|Mutex|RwLock|RefCell|Cell|OnceCell|OnceLock|LazyLock|LazyCell|Lazy|OnceObj|AtomicPtr|Cache)\b")
+WRAPPERS = re.compile(r"\b(UnsafeCell|SpinLock|Mutex|RwLock|RefCell|Cell|OnceCell|OnceLock|LazyLock|LazyCell|Lazy|OnceObj|SetOnce|TryCell|AtomicPtr|Cache)\b")
 STATIC = re.compile(r"(?m)^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?static[ \t]+(mut[ \t]+|ref[ \t]+)?([A-Za-z_]\w*)[ \t]*:")
 DEFINITION = re.compile(r"\b(?:type|struct|enum|union)\s+([A-Za-z_]\w*)")
 LOCAL_MACRO = re.compile(r"\b(thread_local|lazy_static)!\s*\{")
@@ -240,6 +240,8 @@ def self_test():
     eq("an extern declaration is not", flagged("extern \"Rust\" { static HOOK: fn(); }\n", {}), [])
     eq("a function type with an arrow", flagged("static F: SpinLock<fn() -> u8> = SpinLock::new(g);\n", {}), ["F"])
     eq("an atomic pointer is flagged", flagged("static P: AtomicPtr<Entry> = AtomicPtr::new(null_mut());\n", {}), ["P"])
+    eq("canary: a try-lock or write-once cell is flagged",
+       flagged("static A: TryCell<[u8; 64]> = TryCell::new([0; 64]);\nstatic B: SetOnce<Peer> = SetOnce::new();\n", {}), ["A", "B"])
     defs = definitions("struct Slot(UnsafeCell<[u8; 64]>);\ntype Guarded<T> = SpinLock<T>;\n"
                        "pub struct Memo { inner: Mutex<HashMap<u64, u64>> }\nstruct Wrapped(Memo);\nstruct Plain { n: u32 }\n"
                        "type Pair = (Plain, [u8; 4]);\nenum E { A(Cell<u8>), B }\n")

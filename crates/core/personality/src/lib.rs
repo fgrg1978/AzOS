@@ -9,8 +9,6 @@
 
 use azos_abi::error::Status;
 
-pub mod driver_env;
-
 pub use azos_abi::personality::PersonalityId;
 
 /// Per-task state in the scheduler slot word (`azos_sched::task::PersonalityState`).

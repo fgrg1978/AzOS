@@ -174,3 +174,112 @@ fn rewritten_geometry_is_ignored() {
     assert_eq!(user.take(), vec![9]);
     assert!(io_ring_destroy(id));
 }
+
+const FILE: u32 = 0x11;
+/// The task that runs the worker's passes.
+const WK: u32 = 77;
+/// Entries of the long ring: three turns.
+const LONG: u32 = 3 * TURN;
+
+/// The one-page ring whose owner hands a file entry off while the first entry of the long ring runs.
+static ARRIVES: Mutex<Option<(u32, usize)>> = Mutex::new(None);
+
+fn hook_other_arrives(o: u32, c: u64, p: azos_abi::fs::Place, w: bool, b: SharedWindow<'_>) -> OpResult {
+    let ring = ARRIVES.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((id, phys)) = ring {
+        azos_sched::shim_set_current(OTHER, 0);
+        // SAFETY: `phys` is this test's live ring, and no pass is on it.
+        unsafe { queue(phys, sqe(OP_FILE_WRITE, FILE, 0, 8, 0, 0)) };
+        assert_eq!(io_ring_submit(id), 0, "the entry is the worker's");
+        azos_sched::shim_set_current(WK, 0);
+    }
+    hook_file_io(o, c, p, w, b)
+}
+
+/// A ring of [`OWNER`] with [`LONG`] file writes handed to the worker: `(slot, its page as ring 3 sees it)`.
+fn long_ring() -> (u32, User) {
+    cap_store::reset(OWNER);
+    azos_sched::shim_set_current(OWNER, 0);
+    let (id, phys) = sized_ring();
+    let user = User::of(phys);
+    for k in 0..LONG {
+        user.publish(tagged(sqe(OP_FILE_WRITE, FILE, 0, 8, 0, 0), k as u64));
+    }
+    MAY_BLOCK.store(false, AOrd::SeqCst);
+    assert_eq!(io_ring_submit(id), 0, "the entries are the worker's");
+    (id, user)
+}
+
+/// Where in what the worker ran the first entry of [`OTHER`] was.
+fn turn_of_other() -> Option<usize> {
+    io_seen().iter().position(|e| e.0 == OTHER)
+}
+
+/// **A long ring keeps the worker from another one for one turn**: from a more urgent owner's, and from an equal's, which has had
+/// fewer turns. Nothing of the long ring is lost or run twice.
+///
+/// Mutants `ring-worker-runs-it-all`, `ring-worker-turn-forgets`, `ring-worker-turn-by-slot`.
+#[test]
+fn long_ring_gives_way() {
+    static OPS: IoRingOps = IoRingOps { file_io: hook_other_arrives, ..TEST_OPS };
+    if !served(N) || LONG > N { return; }
+    for urge in [1, crate::lend::NONE] {
+        let _g = setup();
+        io_ring_register_ops(&OPS);
+        crate::lend::fake::install();
+        let (_, user) = long_ring();
+        crate::lend::fake::set_slot_urge(OTHER as usize, urge);
+        azos_sched::shim_set_current(OTHER, 0);
+        *ARRIVES.lock().unwrap() = Some(io_ring_create(OTHER as usize).unwrap());
+        azos_sched::shim_set_current(WK, 0);
+        assert_eq!(io_ring_worker_pass(), 2, "urge {urge}: two rings");
+        assert_eq!(turn_of_other(), Some(TURN as usize), "urge {urge}: the other ring waited for the long one");
+        assert_eq!(user.take(), (0..LONG as u64).collect::<Vec<_>>(), "urge {urge}");
+        assert_eq!(crate::lend::fake::live(), 0, "urge {urge}: a lend outlived the ring's last turn");
+    }
+}
+
+/// The long ring, and how many more entries its owner submits, one as each of its entries runs.
+static GROWS: Mutex<Option<(u32, usize, u32)>> = Mutex::new(None);
+
+fn hook_long_grows(o: u32, c: u64, p: azos_abi::fs::Place, w: bool, b: SharedWindow<'_>) -> OpResult {
+    if let Some((id, phys, more)) = GROWS.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if o == OWNER && *more > 0 {
+            *more -= 1;
+            User::of(*phys).publish(tagged(sqe(OP_FILE_WRITE, FILE, 0, 8, 0, 0), 0x9000));
+            assert_eq!(io_ring_submit_ref(OWNER, io_ring_ref(*id).expect("live")), Ok(0), "the ring is in the worker's hands");
+        }
+    }
+    hook_file_io(o, c, p, w, b)
+}
+
+/// **An urgent owner that submits without end holds the worker for what it owed when the sweep came to it.** The rest is owed to
+/// the next sweep, after the fair owner's ring.
+///
+/// Mutants `ring-worker-goal-moves`, `ring-worker-drops-later-debt`.
+#[test]
+fn growing_ring_ends_its_sweep() {
+    static OPS: IoRingOps = IoRingOps { file_io: hook_long_grows, ..TEST_OPS };
+    if !served(N) || LONG > N { return; }
+    for more in [10, LONG] {
+        let _g = setup();
+        io_ring_register_ops(&OPS);
+        crate::lend::fake::install();
+        crate::lend::fake::set_slot_urge(OWNER as usize, 1);
+        let (id, user) = long_ring();
+        let phys = user.base as usize;
+        azos_sched::shim_set_current(OTHER, 0);
+        let (other, page) = io_ring_create(OTHER as usize).unwrap();
+        // SAFETY: `page` is this test's live ring, and no pass is on it.
+        unsafe { queue(page, sqe(OP_FILE_WRITE, FILE, 0, 8, 0, 0)) };
+        assert_eq!(io_ring_submit(other), 0);
+        *GROWS.lock().unwrap() = Some((id, phys, more));
+        azos_sched::shim_set_current(WK, 0);
+        assert_eq!(handoff_sweep(&OPS), 2);
+        assert_eq!(turn_of_other(), Some(LONG as usize), "{more} more: the growing ring kept the sweep");
+        assert!(HANDOFF[id as usize].load(AOrd::SeqCst), "{more} more: what came later was dropped");
+        assert_eq!(handoff_sweep(&OPS), 1);
+        assert_eq!(user.take().len() as u32, LONG + more, "{more} more: each entry ran once");
+        *GROWS.lock().unwrap() = None;
+    }
+}

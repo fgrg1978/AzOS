@@ -489,7 +489,7 @@ gate_rows_ktest_row() {
         n_want="$(python3 tools/gate/ktest_registry.py count --isa "$isa" --select "$KTEST_FEATS$extra" --config "$rcfg" 2>&1)" \
             || { bad; echo "      the source's test list: $n_want"; rm -f "$kimg" "$kimg.elf"; return; }
         par_ready
-        while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+        qemu_wait
         stall_setup "$isa" "$tag"
         if [ "$isa" = rv ]; then
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp "${KTEST_SMP:-4}" ${KTEST_QEMU_EXTRA:-} \
@@ -864,25 +864,25 @@ gate_rows_ktest_kcall_atomic_canary_rv() {
     par "ktest kcall contain canary (arm)" ktest_row "ktest kcall contain canary (arm)" arm "" "kernel_named_act_call_is_refused_under_containment" "canary=kcall-contain-skip"
     # A descriptor-form call that carries a deadline waits on the timer
     # (kernel/src/smokes/ipc_user_deadline.rs).
-    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
-    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back"
+    par "ktest user call deadline handoff canary (rv)" ktest_row "ktest user call deadline handoff canary (rv)" rv ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back ipc_chain_withdrawn_ceiling_binds"
+    par "ktest user call deadline handoff canary (arm)" ktest_row "ktest user call deadline handoff canary (arm)" arm ",call-deadline-handoff-canary" "a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_that_times_out_in_the_queue_gets_its_capability_back ipc_chain_withdrawn_ceiling_binds"
     par "ktest user call settle once canary (rv)" ktest_row "ktest user call settle once canary (rv)" rv ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call settle once canary (arm)" ktest_row "ktest user call settle once canary (arm)" arm ",call-abandon-answered-canary" "a_user_call_and_its_deadline_settle_once"
     par "ktest user call queued caps canary (rv)" ktest_row "ktest user call queued caps canary (rv)" rv "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
     par "ktest user call queued caps canary (arm)" ktest_row "ktest user call queued caps canary (arm)" arm "" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back" "canary=call-timeout-strands-caps"
-    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
-    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff"
+    par "ktest user call direct handoff canary (rv)" ktest_row "ktest user call direct handoff canary (rv)" rv ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff ipc_chain_withdrawn_ceiling_binds ipc_typed_call_takes_the_fast_path"
+    par "ktest user call direct handoff canary (arm)" ktest_row "ktest user call direct handoff canary (arm)" arm ",call-wait-always-timed-canary" "a_user_call_that_times_out_in_the_queue_gets_its_capability_back a_user_call_with_a_deadline_to_a_hung_server_ends_at_it a_user_call_without_a_deadline_takes_the_handoff ipc_chain_withdrawn_ceiling_binds ipc_typed_call_takes_the_fast_path"
     # powermon-mint: the power read's call to the ring-3 INA219 host goes
     # through a capability minted into the reader's own table.
     par "ktest powermon mint canary (rv)" ktest_row "ktest powermon mint canary (rv)" rv "" "a_power_read_leaves_no_capability_with_the_reader" "canary=powermon-mint"
     par "ktest powermon mint canary (arm)" ktest_row "ktest powermon mint canary (arm)" arm "" "a_power_read_leaves_no_capability_with_the_reader" "canary=powermon-mint"
     # powermon-unbounded: a power read waits on a ring-3 host that does not
     # answer for as long as it takes.
-    par "ktest powermon unbounded canary (rv)" ktest_row "ktest powermon unbounded canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=powermon-unbounded"
-    par "ktest powermon unbounded canary (arm)" ktest_row "ktest powermon unbounded canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=powermon-unbounded"
+    par "ktest powermon unbounded canary (rv)" ktest_row "ktest powermon unbounded canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_lent_priority_reaches_the_host_in_its_own_class" "canary=powermon-unbounded"
+    par "ktest powermon unbounded canary (arm)" ktest_row "ktest powermon unbounded canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_lent_priority_reaches_the_host_in_its_own_class" "canary=powermon-unbounded"
     # call-no-lend: a waiting reader lends the call task no priority.
-    par "ktest powermon no lend canary (rv)" ktest_row "ktest powermon no lend canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
-    par "ktest powermon no lend canary (arm)" ktest_row "ktest powermon no lend canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded" "canary=call-no-lend"
+    par "ktest powermon no lend canary (rv)" ktest_row "ktest powermon no lend canary (rv)" rv "" "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_lent_priority_reaches_the_host_in_its_own_class a_refused_edge_is_busy" "canary=call-no-lend"
+    par "ktest powermon no lend canary (arm)" ktest_row "ktest powermon no lend canary (arm)" arm "" "a_power_read_of_a_hung_host_is_bounded a_lent_priority_follows_the_lenders_that_remain a_lent_priority_reaches_the_host_in_its_own_class a_refused_edge_is_busy" "canary=call-no-lend"
     # The classes through the paths a task reaches them by (`kernel/src/boot/sched/ktests/class_cover.rs`): SYS_SCHEDCTL moves a fair
     # caller into RT and into DL and observes the class, the refusals and the preempting wake; a reservation pins its holder's memory;
     # two fair tasks share by weight. Canaries `schedctl-no-move-canary` (the call returns 0 and moves nothing; the self-declaring spinner reaches its class through the same call, so it is `not ok` too), `pin-reserved-canary`,
@@ -990,6 +990,8 @@ gate_rows_ktest_sched_tpidr_canary_arm() {
     # closed (`rv_trap_entry_clears_sum`, kernel/src/entry/riscv64/ext/sum_entry.rs).
     # `rv-sum-entry-canary` leaves the clear out: that test alone goes not ok.
     par "ktest SUM trap entry canary (rv)" ktest_row "ktest SUM trap entry canary (rv)" rv ",rv-sum-entry-canary" "rv_trap_entry_clears_sum"
+    # A syscall from a ring-3 task with FS Dirty runs with FS off (kernel/src/entry/riscv64/ext/fs_entry.rs).
+    par "ktest FS trap entry canary (rv)" ktest_row "ktest FS trap entry canary (rv)" rv ",rv-fs-entry-canary" "rv_syscall_clears_fs"
 } # gate rows
 
 # gate-slot: ktest_runtime_canaries_rv 10
@@ -1011,6 +1013,14 @@ gate_rows_ktest_svade_svadu_rv() {
     par "ktest svade+svadu (rv)" ktest_svadu_row "ktest svade+svadu (rv)" rv "" "" "" '^\[MM\] PTE A/D update: hardware'
     par "ktest svadu token canary (rv)" ktest_svadu_row "ktest svadu token canary (rv)" rv "" \
         "+rv_hardware_ad_update_is_on_where_trusted" "canary=svadu-token-trust"
+} # gate rows
+
+# gate-slot: ktest_runtime_canaries_rv 26
+gate_rows_ktest_hv_exit_rv() {
+    # A guest exit leaves no guest caller-saved register to the host (kernel/src/entry/riscv64/ext/hv_exit_ktest.rs).
+    ktest_h_row() { KTEST_QEMU_EXTRA="-cpu rv64,h=true" ktest_row "$@"; }
+    par "ktest hv exit (rv)" ktest_h_row "ktest hv exit (rv)" rv ",CONFIG_VIRT_HOSTED=y" "" "" '^ok [0-9]+ - rv_guest_exit_zeroes_regs$'
+    par "ktest hv exit canary (rv)" ktest_h_row "ktest hv exit canary (rv)" rv ",CONFIG_VIRT_HOSTED=y,rv-guest-exit-canary" "rv_guest_exit_zeroes_regs"
 } # gate rows
 
 # gate-slot: ktest_lockdep_canaries_rv 10
@@ -1287,9 +1297,9 @@ gate_rows_x86_ktest_row() {
 
 # gate-slot: ktest_x86 10
 gate_rows_ktest_x86() {
-    par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
+    X86_TCG="the VM exits need SVM, which only an AMD host lends a guest" par "ktest (x86)" x86_ktest_row "ktest (x86)" "" "" "" "" "$x86_hv_ok_lines"
     X86_MACHINE=q35 KTEST_QEMU_EXTRA="-device intel-iommu -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on" \
-        par "ktest iommu unmap batch (x86)" x86_ktest_row "ktest iommu unmap batch (x86)" ",pci" "" "" "" '^\[KTEST\] iommu vt-d: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
+        X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM" par "ktest iommu unmap batch (x86)" x86_ktest_row "ktest iommu unmap batch (x86)" ",pci" "" "" "" '^\[KTEST\] iommu vt-d: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
     # As on riscv64 and aarch64: no irq-thread, so the console's COM1 line has no thread to serve it.
     par "ktest irq-thread canary (x86)" x86_ktest_row "ktest irq-thread canary (x86)" "" "irq_thread_serves_kernel_lines" "canary=irq-thread-skip"
 } # gate rows
@@ -1322,11 +1332,13 @@ gate_rows_ktest_ipc_direct_canary_x86() {
     par "ktest buddy rotate canary (x86)" x86_ktest_row "ktest buddy rotate canary (x86)" ",buddy-rotate-hot-canary" "pmm_new_seed_walks_no_list_on_alloc"
     par "ktest kstack reuse canary (x86)" x86_ktest_row "ktest kstack reuse canary (x86)" ",kstack-reuse-no-shootdown-canary" "kstack_reused_slot_is_seen_fresh_on_every_cpu"
     # The VM-exit stubs are built without the BHB-clearing loop.
-    par "ktest bhb vmexit canary (x86)" x86_ktest_row "ktest bhb vmexit canary (x86)" ",x86-bhb-vmexit-canary" "hv_exit_clears_branch_history"
+    X86_TCG="the VM exits need SVM, which only an AMD host lends a guest" par "ktest bhb vmexit canary (x86)" x86_ktest_row "ktest bhb vmexit canary (x86)" ",x86-bhb-vmexit-canary" "hv_exit_clears_branch_history"
     # The VM-exit stubs are built without the RSB fill.
-    par "ktest rsb vmexit canary (x86)" x86_ktest_row "ktest rsb vmexit canary (x86)" ",x86-rsb-vmexit-canary" "hv_exit_fills_the_return_stack"
+    X86_TCG="the VM exits need SVM, which only an AMD host lends a guest" par "ktest rsb vmexit canary (x86)" x86_ktest_row "ktest rsb vmexit canary (x86)" ",x86-rsb-vmexit-canary" "hv_exit_fills_the_return_stack"
     # The VM-exit stubs are built without the guest GPR clear.
-    par "ktest gpr vmexit canary (x86)" x86_ktest_row "ktest gpr vmexit canary (x86)" ",x86-gpr-vmexit-canary" "hv_exit_clears_guest_registers"
+    X86_TCG="the VM exits need SVM, which only an AMD host lends a guest" par "ktest gpr vmexit canary (x86)" x86_ktest_row "ktest gpr vmexit canary (x86)" ",x86-gpr-vmexit-canary" "hv_exit_clears_guest_registers"
+    # The switch saves the task's FP registers and leaves them in place.
+    par "ktest fp scrub canary (x86)" x86_ktest_row "ktest fp scrub canary (x86)" ",lazy-fp-scrub-canary" "x86_task_switch_scrubs_fp"
 } # gate rows
 
 # gate-slot: ktest_x86 50

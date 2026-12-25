@@ -190,7 +190,7 @@ fn syscall_probe() -> Verdict {
     let rc = super::kcall::dispatch(SYS_INVOKE,
         [DOMAIN_SELF.to_word() as u64, INVOKE_REGS | u64::from(DOMAIN_MEMORY), FIRST as u64, DOMAIN_MEMORY_BYTES as u64, 0, 0], &mut out);
     let mut told = [0u8; 8];
-    let read = azos_mm::uaccess::copy_in(space.root(), told.as_mut_ptr(), FIRST, told.len());
+    let read = azos_mm::uaccess::copy_in(space.root(), &mut told, FIRST).is_ok();
     if rc != DOMAIN_MEMORY_BYTES as i64 || !read || u64::from_le_bytes(told) & 1 << MEMORY_COMMITTED == 0 {
         return Err("a syscall did not write its answer into an untouched page");
     }

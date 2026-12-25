@@ -12,12 +12,19 @@ Every client of one image was linked with the same image prefix at the window
     difference fails the build, it never ships a wrong image;
   * writes the image: the window's read-only and read-execute bytes as two
     `PT_LOAD` segments at the window, read-only and read-execute whatever the
-    link said, nothing writable;
+    link said, nothing writable; and behind them the `DT_RELR` table of the
+    window's words, which the kernel adds the image's displacement to before
+    it seals the pages (program header `PT_SYSIMAGE_RELR`);
   * packs each client: the two window segments leave the file, the dynamic
     relocations that fall in the window leave its table, the section headers
     go (the linked ELF stays the symbol file), and an `AZOS` note of type
-    `azos_abi::SYSIMAGE_NOTE_TYPE` naming the image (digest, base, length)
-    goes first among the program headers, before any `PT_LOAD`.
+    `azos_abi::SYSIMAGE_NOTE_TYPE` naming the image (digest, base, length, bytes
+    of the data block behind it) goes first among the program headers, before
+    any `PT_LOAD`.
+
+The kernel moves the image with its data block, and the program, by two
+distances. `check_apart` holds two links of one client, the image at another
+place in the second, to what the kernel's own relocation gives.
 
 Canary `SYSIMAGE_PACK_NOCOMPARE=1` (environment): the compare is skipped
 (`test_sysimage_pack.py` must fail).
@@ -31,6 +38,8 @@ PF_X, PF_W, PF_R = 1, 2, 4
 DT_NULL, DT_RELA, DT_RELASZ, DT_RELACOUNT = 0, 7, 8, 0x6FFFFFF9
 DT_RELRSZ, DT_RELR = 35, 36
 SYSIMAGE_NOTE_TYPE = 3
+# `elf_bounds::PT_SYSIMAGE_RELR`.
+PT_SYSIMAGE_RELR = 0x60000001
 NOTE_NAME = b"AZOS\0"
 EHDR, PHDR, SHDR = "<16sHHIQQQIHHHHHH", "<IIQQQQQQ", "<IIQQQQIIQQ"
 
@@ -88,6 +97,63 @@ def window_of(elf):
     return base, t_at, t_at + t_len, d_at
 
 
+def group_of(elf):
+    """`[start, end)` of what moves with the image in a linked client: the window and the data block behind it."""
+    at, size, _ = elf.section(".sysimg.bss")
+    return elf.section(".sysimg.rodata")[0], at + size
+
+
+def relative_words(elf):
+    """`{address: the word there}` of each dynamic relocation of a linked client."""
+    dyn = next((p for p in elf.ph if p[0] == PT_DYNAMIC), None)
+    tags = {}
+    for tag, val in struct.iter_unpack("<QQ", elf.d[dyn[2]:dyn[2] + dyn[5] // 16 * 16]) if dyn else ():
+        if tag == DT_NULL:
+            break
+        tags[tag] = val
+    word = lambda at: struct.unpack("<Q", elf.read_va(at, 8))[0]
+    out = {}
+    for at, _, addend in struct.iter_unpack("<QQQ", elf.read_va(tags[DT_RELA], tags[DT_RELASZ]) if tags.get(DT_RELASZ) else b""):
+        out[at] = word(at)
+        if out[at] != addend:
+            raise PackError(f"the word at {at:#x} is not its relocation's addend")
+    if tags.get(DT_RELRSZ):
+        out.update((at, word(at)) for at in relr_places(elf.read_va(tags[DT_RELR], tags[DT_RELRSZ])))
+    return out
+
+
+def in_group(at, group):
+    """Whether the word `at` of a client points into the image's part. The end counts: nothing of the program is there."""
+    return group[0] <= at <= group[1]
+
+
+def check_apart(name, one, other):
+    """`one` and `other` are links of a client with the image at two places: moving `one`'s image to `other`'s place by its
+    relocations alone must give `other`. What differs is an instruction or a word that holds the distance between the two."""
+    group, by = group_of(one), group_of(other)[0] - group_of(one)[0]
+    moved = lambda at: at + by if in_group(at, group) else at
+    if not by or group_of(other)[1] - group[1] != by:
+        raise PackError(f"{name}: the image is not alike in its two links")
+    if {moved(at): moved(w) for at, w in relative_words(one).items()} != relative_words(other):
+        raise PackError(f"{name}: the relocations of its two links are not the same")
+    words = relative_words(one)
+    for sec, (_, kind, flags, at, off, size, *_) in one.sections.items():
+        if not flags & 2 or sec in (".relr.dyn", ".rela.dyn", ".dynsym", ".gnu.hash", ".hash"):
+            continue
+        there, size2, body2 = other.section(sec)
+        if there != moved(at) or size2 != size:
+            raise PackError(f"{name}: {sec} is at {there:#x}+{size2} when the image moves by {by:#x}, not {moved(at):#x}+{size}")
+        if kind == 8:
+            continue
+        body = bytearray(one.d[off:off + size])
+        for w, val in words.items():
+            if at <= w < at + size:
+                struct.pack_into("<Q", body, w - at, moved(val))
+        if body != body2:
+            i = next(i for i in range(size) if body[i] != body2[i])
+            raise PackError(f"{name}: {sec} at {at + i:#x} holds the distance between the program and the image")
+
+
 def compare(clients, slots):
     """Refuse unless every client carries the same window and data template.
     `clients` maps a name to its linked `Elf`; `slots` is the upcall table's
@@ -110,7 +176,7 @@ def compare(clients, slots):
 
 
 def sysimage_bytes(elf, page):
-    """The image's file from one linked client: a header page, then the window."""
+    """The image's file from one linked client: a header page, the window, then the table of the window's words."""
     base, t_at, t_end, d_at = window_of(elf)
     ro_at, ro_len, ro = elf.section(".sysimg.rodata")
     _, t_len, text = elf.section(".sysimg.text")
@@ -120,8 +186,15 @@ def sysimage_bytes(elf, page):
     win = bytearray(end - base)
     win[0:ro_len] = ro
     win[t_at - base:t_at - base + t_len] = text
+    group = group_of(elf)
+    words = {at: w for at, w in relative_words(elf).items() if base <= at < end}
+    for at, w in words.items():
+        if at % 8 or at + 8 > base + ro_len or not in_group(w, group):
+            raise PackError(f"the image's word at {at:#x} ({w:#x}) is not one the kernel may relocate")
+    table = relr_encode(sorted(words))
     phs = [(PT_LOAD, PF_R, page, base, base, ro_len, ro_len, page),
-           (PT_LOAD, PF_R | PF_X, page + t_at - base, t_at, t_at, t_len, t_len, page)]
+           (PT_LOAD, PF_R | PF_X, page + t_at - base, t_at, t_at, t_len, t_len, page),
+           (PT_SYSIMAGE_RELR, PF_R, page + end - base, base, base, len(table), group[1] - base, 8)]
     # Section headers in the header page (what tools/lint/size_budget.py and
     # objdump read): .rodata and .text over the two segments.
     names = b"\0.rodata\0.text\0.shstrtab\0"
@@ -139,11 +212,11 @@ def sysimage_bytes(elf, page):
         struct.pack_into(PHDR, head, 64 + 56 * i, *p)
     head[sh_at:sh_at + 64 * len(shs)] = b"".join(shs)
     head[str_at:str_at + len(names)] = names
-    return bytes(head) + bytes(win), base, end - base
+    return bytes(head) + bytes(win) + table, base, end - base
 
 
-def note_bytes(digest, base, length):
-    desc = digest + struct.pack("<QII", base, length, 0)
+def note_bytes(digest, base, length, data):
+    desc = digest + struct.pack("<QII", base, length, data)
     return struct.pack("<III", len(NOTE_NAME), len(desc), SYSIMAGE_NOTE_TYPE) + NOTE_NAME + b"\0" * 3 + desc
 
 
@@ -190,15 +263,24 @@ def own_pages(elf, page):
     return len(pages)
 
 
+def named_image(elf):
+    """`(digest, base, length, data)` of the image a packed client names, by the note of [`note_bytes`], or `None`."""
+    head = note_bytes(bytes(32), 0, 0, 0)[:20]
+    for p in elf.ph:
+        if p[0] == PT_NOTE and elf.d[p[2]:p[2] + 20] == head:
+            return struct.unpack_from("<32sQII", elf.d, p[2] + 20)
+    return None
+
+
 def names_image(elf):
-    """Whether this file is a packed client: it carries the note of [`note_bytes`]."""
-    head = note_bytes(bytes(32), 0, 0)[:20]
-    return any(p[0] == PT_NOTE and elf.d[p[2]:p[2] + 20] == head for p in elf.ph)
+    """Whether this file is a packed client."""
+    return named_image(elf) is not None
 
 
-def pack(elf, digest, base, length, page):
+def pack(elf, digest, page):
     """The shipped file of one linked client."""
-    lo, hi = base, base + length
+    lo, end = group_of(elf)
+    hi = elf.section(".sysimg.data")[0]
     d = bytearray(elf.d)
     dyn = next((p for p in elf.ph if p[0] == PT_DYNAMIC), None)
     if dyn:
@@ -227,7 +309,9 @@ def pack(elf, digest, base, length, page):
     if any(p[3] < hi and p[3] + p[6] > lo and not (lo <= p[3] and p[3] + p[6] <= hi) for p in loads):
         raise PackError("a program segment overlaps the window")
     kept = [p for p in loads if not lo <= p[3] < hi]
-    note = note_bytes(digest, base, length)
+    if any(p[3] < end and p[3] + p[6] > lo and not (hi <= p[3] and p[3] + p[6] <= end) for p in kept):
+        raise PackError("a segment holds bytes of the program and of the image's data block")
+    note = note_bytes(digest, lo, hi - lo, end - hi)
     out = bytearray()
     moved = []
     note_at = None

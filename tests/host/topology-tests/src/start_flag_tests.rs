@@ -189,7 +189,6 @@ fn only_the_ring3_driver_rows_start_and_only_under_qemu() {
     want.extend_from_slice(decisions);
     want.extend_from_slice(packages);
     want.extend_from_slice(rpc);
-    if cfg!(feature = "lx-server") { want.push("LXSRV.ELF"); }
     if azos_topology::builder::VMMD_ROW { want.push("VMMD.ELF"); }
     for service in [zenoh, ptpd, ntpd, audiod, rpcquic, mcp, sshd, logind, klog] {
         want.extend_from_slice(service);

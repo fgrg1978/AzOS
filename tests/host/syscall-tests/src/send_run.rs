@@ -78,7 +78,7 @@ fn sent() -> Vec<u8> {
 }
 
 fn run(total: usize, held: &mut dyn FnMut() -> bool) -> i64 {
-    super::send_stream_user(FD, BASE as u64, total, held, &mut push)
+    super::send_stream(FD, BASE as u64, total, held, &mut push)
 }
 
 #[test]
@@ -159,7 +159,7 @@ fn fault_counts_prefix() {
 fn first_fault_is_refused() {
     let _g = serial();
     let _s = scene(6709, 0, &[]);
-    assert_eq!(run(100, &mut || true), -1);
+    assert_eq!(run(100, &mut || true), azos_abi::error::Status::Fault.to_syscall_ret());
     assert!(st().steps.is_empty());
 }
 
@@ -238,4 +238,22 @@ fn cap_held_follows_the_cap() {
     assert!(!super::socket_cap_held(raw, fd as u64, CapPerms::READ, op), "the handle holds no READ");
     assert_eq!(super::sys_close_typed(raw), 0);
     assert!(!super::socket_cap_held(raw, fd as u64, CapPerms::WRITE, op), "a closed handle still stood");
+}
+
+/// A kernel task sends its own memory in the same steps, and nothing from below the floor.
+///
+/// Mutant: `kernel-send-raw`.
+#[test]
+fn kernel_send_asks_floor() {
+    let _g = serial();
+    let _s = scene(6715, 0, &[]);
+    azos_sched::set_current_user_pt(0);
+    let own = pattern(THREE);
+    let send = || super::send_stream(FD, own.as_ptr() as u64, own.len(), &mut || true, &mut push);
+    assert_eq!(send(), THREE as i64);
+    assert_eq!(sent(), own);
+    azos_sched::shim_set_kernel_floor(usize::MAX);
+    st().steps.clear();
+    assert_eq!(send(), Status::Fault.to_syscall_ret());
+    assert!(st().steps.is_empty(), "bytes below the floor reached the stack");
 }

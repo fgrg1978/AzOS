@@ -290,7 +290,7 @@ pub(crate) fn run() -> i32 {
 #[inline(never)]
 fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
     let c = cap();
-    let compiled = ctl(c, sys::invoke_abi::LOG_TRACE_INFO, 0);
+    let compiled = ctl::<{ sys::invoke_abi::LOG_TRACE_INFO }>(c, 0);
     if compiled < 0 {
         return Err(err_rc(b"info", compiled));
     }
@@ -298,27 +298,27 @@ fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
         err(b"the profiler is compiled out (Kconfig PROFILER)");
         return Err(1);
     }
-    let (base, g) = map(c)?;
+    let (region, head, g) = map(c)?;
     let ncpu = (g.ncpu as usize).min(MAX_RINGS);
     let mut cons = [None::<TraceConsumer>; MAX_RINGS];
     let mut drops0 = [0u32; MAX_RINGS];
     // What an earlier session left is not this run's.
     for cpu in 0..ncpu {
-        let mut k = TraceConsumer::new(base, &g, cpu as u32);
+        let mut k = TraceConsumer::new(region, &g, cpu as u32);
         while let Pop::Rec(_) | Pop::Lost(_) = k.pop() {}
         k.release();
         drops0[cpu] = k.drops();
         cons[cpu] = Some(k);
     }
     let want = 1 << TRACE_CLASS_PROF;
-    let prev = ctl(c, sys::invoke_abi::LOG_TRACE_SET_MASK, want as u64);
+    let prev = ctl::<{ sys::invoke_abi::LOG_TRACE_SET_MASK }>(c, want as u64);
     if prev < 0 {
         return Err(err_rc(b"start", prev));
     }
     {
         let mut hello = Out::new(None, false);
         hello.s(b"tracectl: profile");
-        hello.kx(b"mask", TraceGeometry::mask(base) as u64);
+        hello.kx(b"mask", TraceGeometry::mask(head) as u64);
         hello.kv(b"cpus", ncpu as u64);
         hello.kv(b"ms", opts.ms);
         hello.s(b"\n");
@@ -365,7 +365,7 @@ fn drain(opts: &Opts, st: &mut State, log_wanted: bool) -> Result<Run, i32> {
         }
     }
     let elapsed_ms = (sys::vdso_now_ns() - t0) / 1_000_000;
-    restore_mask(c, base, want, prev);
+    restore_mask(c, head, want, prev);
     let mut drops = 0u64;
     for cpu in 0..ncpu {
         st.asm[cpu].finish();

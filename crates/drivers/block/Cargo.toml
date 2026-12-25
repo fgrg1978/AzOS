@@ -111,6 +111,8 @@ ahci-no-hr-comreset-canary = []
 ahci-flush-lie-canary = []
 # A failed bring-up gives its pages back without a confirmed stop.
 ahci-free-unstopped-canary = []
+# Every `PI` port is probed, also one whose registers lie past the ABAR.
+ahci-port-past-bar-canary = []
 # `PxTFD` is read before `PxCI`.
 ahci-tfd-first-canary = []
 # The interrupt handler reads `PxIS` while the HBA is being reset.

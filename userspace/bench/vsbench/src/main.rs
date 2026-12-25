@@ -234,6 +234,10 @@ fn run<A: Abi + Handles + Ipc + Mem + Net + Proc + Shell + Vdso + Random + Threa
     #[cfg(feature = "linux")]
     if lanes.on(b"ioring") { abi_linux::ioring_deep_lanes(abi, floor_ns); }
     #[cfg(feature = "azos")]
+    if lanes.on(b"ioring") { ioring::ring_setup_lanes(abi, floor_ns); }
+    #[cfg(feature = "linux")]
+    if lanes.on(b"ioring") { abi_linux::ring_setup_lanes(abi, floor_ns); }
+    #[cfg(feature = "azos")]
     if lanes.on(b"ioring") { ioring::ioring_recv_lanes(abi, floor_ns); }
     #[cfg(feature = "linux")]
     if lanes.on(b"ioring") { abi_linux::ioring_recv_lanes(abi, floor_ns); }

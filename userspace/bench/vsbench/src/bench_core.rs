@@ -730,7 +730,7 @@ pub const N_THR: u64 = 200;
 /// The user shell's two primitives, starting a program by path and the pipe between two of them.
 ///
 /// Process start has posix_spawn's shape on both sides, with no copy of the address space: AzOS
-/// `SYS_SPAWN_EX` of `TOOLBOX.ELF` as `true` (read, hash for the seccomp digest binding, load),
+/// `SYS_SPAWN_EX` of `TOOLBOX.ELF` as `--exit` (read, hash for the seccomp digest binding, load),
 /// Linux `clone(CLONE_VM | CLONE_VFORK)` + `execve` of this binary with `--exit`. Both reap with
 /// WNOHANG polls and a [`SPAWN_NAP_NS`] sleep. The images differ (Linux has no toolbox): read
 /// the two numbers with their sizes beside them.

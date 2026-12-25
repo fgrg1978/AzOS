@@ -113,7 +113,8 @@ impl Platform for Proc {
         }
     }
     fn map_x(&mut self, token: u64, at: u64, len: u64) -> bool {
-        sys::module::map_x(token, at, len).is_ok()
+        // SAFETY: the host passes the text region it mapped and filled, whose `regions` borrow has ended.
+        unsafe { sys::module::map_x(token, at, len) }.is_ok()
     }
     fn unmap(&mut self, at: u64, len: u64) {
         if let Some(p) = NonNull::new(at as usize as *mut u8) {

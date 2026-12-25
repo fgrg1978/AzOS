@@ -65,7 +65,7 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbSerial<'q, M, C> {
             let f = usb.facts(claim, |_| false)?;
             let mut triple = 0;
             usb.with(claim, &mut |dev| triple = dev.info(1).value as u32);
-            Some(Subject { claim, root_port: f.root_port, vid_pid, triple, before: f.before, named: f.named })
+            Some(Subject { claim, root_port: f.root_port, vid_pid, triple, before: f.before, named: f.named, unlisted: f.unlisted, approved: f.approved })
         });
         match (who, self.up.swap(who.is_some(), Ordering::AcqRel)) {
             (Some(who), false) => Event::Up(who),

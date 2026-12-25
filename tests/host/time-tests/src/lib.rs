@@ -9,6 +9,8 @@
 pub mod source;
 #[path = "../../../../crates/core/time/src/timer_arm.rs"]
 pub mod timer_arm;
+#[path = "../../../../crates/core/time/src/awake.rs"]
+pub mod awake;
 
 #[cfg(test)]
 #[path = "../../../../crates/core/time/src/nohz.rs"]
@@ -179,6 +181,85 @@ mod tests {
         arm_if_earlier(&programmed, 400);
         arm_if_earlier(&programmed, 400);
         assert_eq!((s.writes.get(), s.armed.get()), (1, Some(400)));
+    }
+
+    #[test]
+    fn ramp_bounds_timer_writes() {
+        let ramp = RampEnd::new();
+        let s = Fake::new(10_000_000);
+        let bound = |next| ramp.bound(3, next, || s.now_ticks(), || 100);
+        assert_eq!(ramp.bound(3, 600, || panic!("clock read"), || panic!("period read")), 600);
+        ramp.publish(300, 3, |end| s.arm(end));
+        assert_eq!(s.armed.get(), Some(300));
+        assert_eq!(bound(600), 300);
+        assert_eq!(bound(200), 200);
+        s.advance(300);
+        assert_eq!(bound(600), 400);
+        ramp.publish(0, 3, |_| panic!("arm without ramp"));
+        assert_eq!(bound(600), 600);
+    }
+
+    /// One CPU ends a ramp. The others, idle or with a stopped tick, take no interrupt for it, until that CPU stops and one of them takes it over.
+    #[test]
+    fn one_cpu_ends_the_ramp() {
+        let ramp = RampEnd::new();
+        let bound = |cpu| ramp.bound(cpu, 600, || 0, || 100);
+        assert!(!ramp.leaves(0, 1), "no ramp, nobody to ring");
+        ramp.publish(300, 2, |_| {});
+        assert_eq!([0, 1, 2].map(bound), [600, 600, 300]);
+        assert!(!ramp.leaves(1, 0), "a CPU that does not end it");
+        assert!(ramp.leaves(2, 0));
+        assert_eq!([0, 1, 2].map(bound), [300, 600, 600]);
+        ramp.publish(400, 1, |_| {});
+        assert_eq!([0, 1, 2].map(bound), [600, 400, 600]);
+    }
+
+    /// The interrupt came a tick before the end of a ramp: the bound gives the same instant again, and a one-shot timer has to be armed for it.
+    #[test]
+    fn early_interrupt_arms_again() {
+        let ramp = RampEnd::new();
+        ramp.publish(300, 0, |_| {});
+        let next = ramp.bound(0, 600, || 299, || 100);
+        assert_eq!(next, 300);
+        assert!(must_write(300, next, true), "the timer is lost");
+        assert!(!must_write(300, next, false), "block then idle write once");
+        assert!(must_write(400, next, false));
+    }
+
+    /// The counter may run on through a sleep or stop: the awake clock stands, and goes on from where it stood.
+    #[test]
+    fn awake_clock_stands_asleep() {
+        for counter_ran in [0, 600_000] {
+            let a = super::awake::Awake::new();
+            assert_eq!((a.read(|| 1_000), a.slept_until()), (1_000, 0));
+            a.sleep(1_000);
+            a.sleep(1_000 + counter_ran);
+            assert_eq!((a.read(|| 1_000 + counter_ran), a.at(1_000 + counter_ran)), (1_000, 1_000));
+            assert_eq!(a.slept_until(), u64::MAX);
+            let woke = 1_000 + counter_ran;
+            a.wake(woke);
+            a.wake(woke + 50);
+            assert_eq!((a.read(|| woke + 50), a.at(woke + 50)), (1_050, 1_050));
+            assert_eq!(a.slept_until(), woke);
+            a.sleep(woke + 100);
+            a.wake(woke + 900);
+            assert_eq!(a.at(woke + 901), 1_101, "two sleeps");
+        }
+    }
+
+    /// A task is switched out between the two halves of its read, and the machine sleeps and wakes before it goes on.
+    #[test]
+    fn sleep_does_not_tear_read() {
+        let a = super::awake::Awake::new();
+        let slept = Cell::new(false);
+        let read = a.read(|| {
+            if !slept.replace(true) {
+                a.sleep(1_000);
+                a.wake(5_000);
+            }
+            5_000
+        });
+        assert_eq!(read, 1_000, "the sleep passed for time awake");
     }
 
     /// The next timer event folds the nearest sleeper into the cap: a busy

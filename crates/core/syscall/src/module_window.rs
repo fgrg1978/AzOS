@@ -1,56 +1,65 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `SYS_MO_MAP` with [`MMAP_MAP_EXACT`] places inside a window only while a module token is live. Everyone else keeps the bump at the break. A page already there is `Exists`. A page the kernel maps for itself is `Invalid`.
-//! Each window is page-aligned, clear of the break and the vDSO, overlaps no other, and sits within an aarch64 direct branch of the lowest user address, so a relocation placed there reaches on all three ISAs. Text becomes executable only through `DOMAIN_MODULE_MAP_X`.
+//! `SYS_MO_MAP` with [`MMAP_MAP_EXACT`] places inside the module window only while a module token is live. Everyone else keeps the bump at the break. A page already there is `Exists`. A page the kernel maps for itself is `Invalid`.
+//! The window is page-aligned, clear of the break and the vDSO, and sits within an aarch64 direct branch of the lowest user address, so a relocation placed there reaches on all three ISAs. Text becomes executable only through `DOMAIN_MODULE_MAP_X`.
 
 use azos_abi::error::Status;
 
 pub use crate::handlers::MMAP_MAP_EXACT;
 
-use azos_personality::driver_env::{self, ModuleWindow, FOREIGN_DRIVER_ENVS};
+/// Where a module host places module text and data: `[base, base + size)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleWindow {
+    pub base: usize,
+    pub size: usize,
+}
 
-const WINDOWS: [ModuleWindow; FOREIGN_DRIVER_ENVS.len()] = driver_env::windows(FOREIGN_DRIVER_ENVS);
+impl ModuleWindow {
+    pub const fn end(&self) -> usize {
+        self.base + self.size
+    }
 
-const _: () = assert!(
-    driver_env::fault(FOREIGN_DRIVER_ENVS, azos_arch::PAGE_SIZE, azos_sched::process::USER_LOW_MAX, azos_sched::process::MODULE_WINDOW_CEILING).is_none(),
-    "a foreign driver environment's module window is misaligned, out of reach or overlaps another"
-);
-const SINGLE: Option<ModuleWindow> = driver_env::single(WINDOWS);
+    /// Does `[start, end)` lie inside the window? Never for an empty one.
+    #[inline]
+    pub const fn contains(&self, start: usize, end: usize) -> bool {
+        start < end && start >= self.base && end <= self.end()
+    }
 
-/// The window of a native `.az` module host (Kconfig `AZ_MODULES`): no
-/// foreign environment's row, the range Kconfig `AZ_MODULE_WINDOW_BASE` and
-/// `AZ_MODULE_WINDOW_SIZE` give, in the host's own address space.
-#[cfg(feature = "az-modules")]
+    /// Whether the window is whole `page`-byte pages, at least one, inside `[lo, hi)`.
+    pub const fn servable(&self, page: usize, lo: usize, hi: usize) -> bool {
+        self.size != 0
+            && self.base % page == 0
+            && self.size % page == 0
+            && self.base >= lo
+            && self.base.checked_add(self.size).is_some()
+            && self.end() <= hi
+    }
+}
+
+/// The window of a native `.az` module host (Kconfig `AZ_MODULES`), in the
+/// host's own address space: `AZ_MODULE_WINDOW_BASE` and `AZ_MODULE_WINDOW_SIZE`.
 pub const AZ_WINDOW: ModuleWindow =
     ModuleWindow { base: azos_limits::AZ_MODULE_WINDOW_BASE, size: azos_limits::AZ_MODULE_WINDOW_SIZE };
 
 #[cfg(feature = "az-modules")]
 const _: () = assert!(
-    driver_env::window_fault(AZ_WINDOW, azos_arch::PAGE_SIZE, azos_sched::process::USER_LOW_MAX, azos_sched::process::MODULE_WINDOW_CEILING).is_none(),
+    AZ_WINDOW.servable(azos_arch::PAGE_SIZE, azos_sched::process::USER_LOW_MAX, azos_sched::process::MODULE_WINDOW_CEILING),
     "the native module host's window is misaligned or out of reach"
 );
 
-/// Does `[start, end)` lie inside the window of an environment this build
-/// serves, or of the native module host? None with neither built.
+/// Does `[start, end)` lie inside the module window?
 pub fn contains(start: usize, end: usize) -> bool {
-    #[cfg(feature = "az-modules")]
-    if AZ_WINDOW.contains(start, end) {
-        return true;
-    }
-    match SINGLE {
-        Some(w) => w.contains(start, end),
-        None => driver_env::in_a_window(&WINDOWS, start, end),
-    }
+    AZ_WINDOW.contains(start, end)
 }
 
-/// May the calling task place memory in the window? Only with the module
-/// loader, and only while its process holds a live module token.
+/// May the calling task place memory in the window? Only with module hosts
+/// built, and only while its process holds a live module token.
 pub fn caller_may_place() -> bool {
-    #[cfg(feature = "module-loader")]
+    #[cfg(feature = "az-modules")]
     {
         crate::module_ops::caller_holds_token()
     }
-    #[cfg(not(feature = "module-loader"))]
+    #[cfg(not(feature = "az-modules"))]
     {
         false
     }
@@ -58,7 +67,7 @@ pub fn caller_may_place() -> bool {
 
 /// `SYS_MO_MAP` with [`MMAP_MAP_EXACT`] in `user_pt`: `addr`, or
 /// `Refused` (`allowed` is false: the caller holds no module token),
-/// `Invalid` (not page-aligned, outside a window, `PROT_NONE`, or a page
+/// `Invalid` (not page-aligned, outside the window, `PROT_NONE`, or a page
 /// the kernel maps), `Exists` (a page of the range is mapped or held by a
 /// mapping's record), `NoMemory`
 /// (the frame budget or the frames ran out; nothing stays mapped). The caller

@@ -140,7 +140,7 @@ ROW_STUBS = r"""
 ok() { echo VERDICT ok; }
 bad() { echo VERDICT bad; }
 par_ready() { :; }
-qemu_count() { echo 0; }
+qemu_wait() { :; }
 row_disk() { : >"$2"; }
 stall_setup() { :; }; stall_watch() { :; }; stall_settle() { :; }; stall_finish() { :; }; stall_report() { :; }
 """

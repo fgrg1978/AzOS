@@ -17,12 +17,11 @@ host. The TCP lanes run against a host peer
 beside the guest and are not bit-exact, so their tolerance is wide
 (`TOLERANCE_PERMILLE`).
 
-The baseline is recorded from the tree before the queue pair, at the start of
-the test phase; until then a lane without a baseline is skipped. A baseline
-recorded after the change would make whatever the change costs the reference. `check` fails a lane that is missing from the log or that costs more than the
-baseline by `tolerance_permille`, and skips (exit 0, "SKIP") a lane the
-baseline does not hold yet: recording one needs a QEMU run; `record` writes the baseline from a run of the tree that
-is to be the reference (run it on main before the change lands).
+`check` fails a lane that is missing from the log, one that costs more than the
+baseline by `tolerance_permille`, and one the baseline does not hold: with
+nothing to compare with, nothing was checked. `record` writes the baseline from
+the logs of a run of the tree that is to be the reference; one recorded after a
+change makes what the change costs the reference.
 
     net_lane_gate.py check  <isa> <vsbench log>...
     net_lane_gate.py record <isa> <vsbench log>...
@@ -86,7 +85,7 @@ def main(argv):
         rows.update({(isa, l): seen["azos"][l] for l in lanes})
         with open(BASELINE, "w") as f:
             f.write("# vsbench network lanes, ns/op = instructions under -icount shift=0 (tools/bench/net_lane_gate.py)\n")
-            f.write("# Recorded from the tree before the queue pair.\n")
+            f.write("# Written by `net_lane_gate.py record <isa> <logs>`; the commit that changes a value says which tree it is of.\n")
             for (i, l), ns in sorted(rows.items()):
                 f.write(f"{i}\t{l}\t{ns}\n")
         return 0
@@ -96,7 +95,8 @@ def main(argv):
         lx = seen["linux"].get(lane)
         tail = f"  linux {lx}" if lx else ""
         if base is None:
-            print(f"net_lane_gate: SKIP {isa} {lane}: {now}, no baseline recorded{tail}")
+            print(f"net_lane_gate: {isa} {lane}: {now}, no baseline recorded (net_lane_gate.py record {isa} <logs>){tail}", file=sys.stderr)
+            bad = 1
         elif now * 1000 > base * (1000 + TOLERANCE_PERMILLE[lane]):
             print(f"net_lane_gate: {isa} {lane}: {now} against {base} (over by {(now - base) * 1000 // base} per mille, tolerance {TOLERANCE_PERMILLE[lane]}){tail}", file=sys.stderr)
             bad = 1

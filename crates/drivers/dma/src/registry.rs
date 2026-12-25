@@ -3,56 +3,27 @@
 //! Which DMA domain a device sits in.
 //! A PCI device is keyed by requester id (`bus << 8 | device << 3 | function`). A platform device uses the default, through [`declare_mmio`] when its coherence or `dma-ranges` differ.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU8, Ordering};
+use azos_common::cell::SetOnce;
 
 use crate::domain::{DmaDomain, IdentityDomain};
 
 /// How many devices may have a domain of their own (the units hand out as many domain ids). The table does not grow.
 pub const MAX_BOUND: usize = 64;
 
-const EMPTY: u8 = 0;
-const WRITING: u8 = 1;
-const READY: u8 = 2;
+static DEFAULT: SetOnce<&'static dyn DmaDomain> = SetOnce::new();
+static BOUND: [SetOnce<(u32, &'static dyn DmaDomain)>; MAX_BOUND] = [const { SetOnce::new() }; MAX_BOUND];
 
-struct Slot {
-    state: AtomicU8,
-    dev: UnsafeCell<u32>,
-    domain: UnsafeCell<Option<&'static dyn DmaDomain>>,
+/// `v` in the first free slot. Every installer walks the slots in the same order and looks at each value it passes, so of two that clash one sees the other.
+fn put_first<V: Copy + 'static>(slots: impl Iterator<Item = &'static SetOnce<V>>, v: V, clash: impl Fn(V) -> bool) -> Result<(), InstallError> {
+    for s in slots {
+        match s.try_put(v) {
+            Ok(()) => return Ok(()),
+            Err(there) if clash(there) => return Err(InstallError::Taken),
+            Err(_) => {}
+        }
+    }
+    Err(InstallError::Full)
 }
-
-// SAFETY: `dev` and `domain` are written only by the installer that won EMPTY -> WRITING, and read only after a READY load with Acquire.
-unsafe impl Sync for Slot {}
-
-impl Slot {
-    const fn new() -> Self {
-        Slot { state: AtomicU8::new(EMPTY), dev: UnsafeCell::new(0), domain: UnsafeCell::new(None) }
-    }
-
-    fn install(&self, dev: u32, d: &'static dyn DmaDomain) -> bool {
-        if self.state.compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return false;
-        }
-        // SAFETY: this thread won EMPTY -> WRITING, so no other thread reads or writes the fields until READY.
-        unsafe {
-            *self.dev.get() = dev;
-            *self.domain.get() = Some(d);
-        }
-        self.state.store(READY, Ordering::Release);
-        true
-    }
-
-    fn get(&self) -> Option<(u32, &'static dyn DmaDomain)> {
-        if self.state.load(Ordering::Acquire) != READY {
-            return None;
-        }
-        // SAFETY: READY was loaded with Acquire, pairing with the installer's Release. The fields are not written again.
-        unsafe { (*self.domain.get()).map(|d| (*self.dev.get(), d)) }
-    }
-}
-
-static DEFAULT: Slot = Slot::new();
-static BOUND: [Slot; MAX_BOUND] = [const { Slot::new() }; MAX_BOUND];
 
 /// Unchecked coherent domain used when boot installed no default. Machines that never install one never ask.
 static FALLBACK: IdentityDomain = IdentityDomain::new(true);
@@ -72,33 +43,22 @@ pub enum InstallError {
 
 /// Install the domain used by every device that has none of its own. Once.
 pub fn install_default(d: &'static dyn DmaDomain) -> Result<(), InstallError> {
-    if DEFAULT.install(0, d) { Ok(()) } else { Err(InstallError::Taken) }
+    DEFAULT.try_put(d).map_err(|_| InstallError::Taken)
 }
 
 /// Install the domain of PCI device `requester_id`. Once for that device.
 pub fn install_for(requester_id: u32, d: &'static dyn DmaDomain) -> Result<(), InstallError> {
-    if BOUND.iter().filter_map(Slot::get).any(|(dev, _)| dev == requester_id) {
-        return Err(InstallError::Taken);
-    }
-    for s in BOUND.iter() {
-        if s.install(requester_id, d) {
-            return Ok(());
-        }
-    }
-    Err(InstallError::Full)
+    put_first(BOUND.iter(), (requester_id, d), |(dev, _)| dev == requester_id)
 }
 
 /// Domain for `requester_id`: its own, else the default, else the unchecked identity stand-in.
 pub fn domain_for(requester_id: Option<u32>) -> &'static dyn DmaDomain {
     if let Some(id) = requester_id {
-        if let Some((_, d)) = BOUND.iter().filter_map(Slot::get).find(|(dev, _)| *dev == id) {
+        if let Some((_, d)) = BOUND.iter().filter_map(SetOnce::get).find(|(dev, _)| *dev == id) {
             return d;
         }
     }
-    match DEFAULT.get() {
-        Some((_, d)) => d,
-        None => &FALLBACK,
-    }
+    DEFAULT.get().unwrap_or(&FALLBACK)
 }
 
 /// Platform devices whose coherence or bus window may differ from the default.
@@ -150,49 +110,20 @@ impl MmioView {
 }
 
 /// One recorded range of platform-device register bases, and how those devices see the default domain. `[lo, hi]` is inclusive.
-struct MmioSlot {
-    state: AtomicU8,
-    range: UnsafeCell<(u64, u64)>,
-    view: UnsafeCell<MmioView>,
-}
-
-// SAFETY: `range` and `view` are written only by the installer that won EMPTY -> WRITING, and read only after a READY load with Acquire.
-unsafe impl Sync for MmioSlot {}
+struct MmioSlot(SetOnce<((u64, u64), MmioView)>);
 
 impl MmioSlot {
-    const fn new() -> Self {
-        MmioSlot { state: AtomicU8::new(EMPTY), range: UnsafeCell::new((0, 0)), view: UnsafeCell::new(MmioView::translated(0, u64::MAX)) }
-    }
-
-    fn declare(&self, range: (u64, u64), view: MmioView) -> bool {
-        if self.state.compare_exchange(EMPTY, WRITING, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return false;
-        }
-        // SAFETY: the compare-exchange won, so this thread owns `range` and `view` until it stores READY.
-        unsafe {
-            *self.range.get() = range;
-            *self.view.get() = view;
-        }
-        self.state.store(READY, Ordering::Release);
-        true
-    }
-
-    fn range(&self) -> Option<(u64, u64)> {
-        // SAFETY: the Acquire load of READY pairs with the declarer's Release. `range` is not written after that.
-        (self.state.load(Ordering::Acquire) == READY).then(|| unsafe { *self.range.get() })
-    }
-
     fn holds(&self, base: u64) -> bool {
-        self.range().is_some_and(|(lo, hi)| lo <= base && base <= hi)
+        self.0.get().is_some_and(|((lo, hi), _)| lo <= base && base <= hi)
     }
 
+    /// A device gets its slot as a domain only once [`holds`](Self::holds) saw the record.
     fn view(&self) -> MmioView {
-        // SAFETY: callers reach this only after `holds` has observed READY. `view` does not change after that.
-        unsafe { *self.view.get() }
+        self.0.get().map_or(MmioView::translated(0, u64::MAX), |(_, view)| view)
     }
 }
 
-static MMIO: [MmioSlot; MAX_MMIO] = [const { MmioSlot::new() }; MAX_MMIO];
+static MMIO: [MmioSlot; MAX_MMIO] = [const { MmioSlot(SetOnce::new()) }; MAX_MMIO];
 
 impl DmaDomain for MmioSlot {
     fn map(&self, pa: u64, len: usize, dir: crate::Direction) -> Result<crate::DmaAddr, crate::DmaError> {
@@ -235,15 +166,10 @@ impl DmaDomain for MmioSlot {
 /// Once: devices with registers in `[lo, hi]` share `view` (coherence, bus offset, window). Record only devices that differ, and never a range that also covers a device which does not share the view.
 /// A reversed range or an overlap is [`InstallError::Taken`].
 pub fn declare_mmio(lo: u64, hi: u64, view: MmioView) -> Result<(), InstallError> {
-    if lo > hi || MMIO.iter().any(|s| s.range().is_some_and(|(a, b)| a <= hi && lo <= b)) {
+    if lo > hi {
         return Err(InstallError::Taken);
     }
-    for s in MMIO.iter() {
-        if s.declare((lo, hi), view) {
-            return Ok(());
-        }
-    }
-    Err(InstallError::Full)
+    put_first(MMIO.iter().map(|s| &s.0), ((lo, hi), view), |((a, b), _)| a <= hi && lo <= b)
 }
 
 /// Domain of the platform device whose registers start at `base`: the default seen through its record, or the plain default if it declared nothing.

@@ -684,6 +684,20 @@ fn erase_encoding() {
     assert_eq!((state(5), state(7)), (None, None));
 }
 
+/// **Discriminates.** A device whose `CAP.DSTRD` or BAR size puts a doorbell past BAR 0 is refused. Canary: `canary-regs-past-bar`.
+#[test]
+fn doorbell_past_bar0_refused() {
+    // QEMU's nvme: 16 KiB BAR, stride 4, eight I/O queues: the last doorbell ends at 0x1000 + 17 * 4 + 4.
+    assert!(regs_fit(0x4000, 8, 0));
+    assert!(regs_fit(0x1000 + 18 * 4, 8, 0));
+    assert!(!regs_fit(0x1000 + 18 * 4 - 1, 8, 0));
+    // A 4 KiB BAR ends where the admin submission doorbell starts.
+    assert!(!regs_fit(0x1000, 0, 0));
+    let cap = decode_cap(1 << 37 | 12 << 32);
+    assert!(!regs_fit(0x4000, 0, cap.dstrd), "stride 16 KiB: the admin completion doorbell is at 0x5000");
+    assert!(!regs_fit(u64::MAX, 0, 16), "DSTRD is a 4-bit field");
+}
+
 const ADMIN_LISTED: [&str; 8] = ["set_power_transitions", "abort", "identify", "set_number_of_queues", "create_io_cq", "create_io_sq", "delete_io_sq", "delete_io_cq"];
 
 /// **Discriminates.** NVMe 1.4 admin opcodes 0x10 (Firmware Commit), 0x11 (Firmware Image Download) and the vendor range from 0xC0 are not the opcode of any admin constructor or constant.
@@ -768,5 +782,25 @@ fn leased_drivers_disarm_on_release() {
         let leases = src.matches("Lease::new(").count();
         assert!(leases >= 1, "{name}: the scan found no lease");
         assert_eq!(src.matches(".disarmed_by(").count(), leases, "{name}: a lease with nothing to disarm");
+    }
+}
+
+/// Every disk driver that sleeps for an interrupt says when none comes. The AHCI driver's word is heard over its model
+/// (`silent_disk_says_so_once`); the others make the same call after the same sleep.
+///
+/// Mutant `nvme-silent-disk-unsaid`.
+#[test]
+fn every_disk_driver_watches() {
+    let sources = [
+        ("nvme", include_str!("../../../../crates/drivers/block/src/nvme.rs")),
+        ("ahci", include_str!("../../../../crates/drivers/block/src/ahci.rs")),
+        ("mmc", include_str!("../../../../crates/drivers/block/src/mmc.rs")),
+        ("dwmshc", include_str!("../../../../crates/drivers/block/src/dwmshc.rs")),
+        ("virtio-blk", include_str!("../../../../crates/drivers/virtio/src/virtio/blk.rs")),
+    ];
+    for (name, src) in sources {
+        let asked = src.find(".silent(").unwrap_or_else(|| panic!("{name}: nobody watches its interrupts"));
+        let next = src[asked..].lines().nth(1).unwrap();
+        assert!(next.contains("kwarn!(") && next.contains("SILENT_DISK"), "{name}: it knows and does not say: {next}");
     }
 }

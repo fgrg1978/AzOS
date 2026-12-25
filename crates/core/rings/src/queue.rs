@@ -4,7 +4,7 @@
 
 use crate::region::{
     ring_consumer_sleep, ring_len, ring_pop_commit, ring_pop_reserve, ring_push_publish, ring_push_reserve,
-    ring_word, RingSleep, RingStep, RING_CONS_WAIT, RING_HEAD, RING_PROD_WAIT, RING_SLOTS, RING_TAIL,
+    ring_woke, RingHead, RingSleep, RingStep, RING_CONS_WAIT, RING_HEAD, RING_PROD_WAIT, RING_SLOTS, RING_TAIL,
 };
 use crate::{Doorbell, Pad, CLAIM_CONSUMER, CLAIM_PRODUCER};
 use core::cell::UnsafeCell;
@@ -71,8 +71,9 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
     }
 
     #[inline(always)]
-    fn base(&self) -> usize {
-        self as *const Self as usize
+    fn head(&self) -> RingHead<'_> {
+        // SAFETY: `with_bell` holds the four index words, atomics all, at a region header's offsets, and `self` outlives the handle.
+        unsafe { RingHead::at(self as *const Self as usize) }
     }
 
     #[inline(always)]
@@ -89,7 +90,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Queue<T, N, D> {
     }
 
     pub fn len(&self) -> usize {
-        ring_len(self.base()) as usize
+        ring_len(self.head()) as usize
     }
 
     pub fn is_empty(&self) -> bool {
@@ -126,12 +127,12 @@ pub struct Producer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
 impl<T: Copy, const N: usize, D: Doorbell> Producer<'_, T, N, D> {
     pub fn push(&mut self, v: T) -> Push<T> {
         let q = self.q;
-        let base = q.base();
+        let ring = q.head();
         // Canary: a full queue overwrites its oldest slot instead of refusing.
         #[cfg(feature = "canary-queue-overwrites")]
-        let reserved = Some(ring_word(base, RING_HEAD).load(Ordering::Relaxed));
+        let reserved = Some(crate::region::ring_word::<RING_HEAD>(ring).load(Ordering::Relaxed));
         #[cfg(not(feature = "canary-queue-overwrites"))]
-        let reserved = ring_push_reserve(base, N as u32);
+        let reserved = ring_push_reserve(ring, N as u32);
         let Some(h) = reserved else {
             return match q.policy() {
                 Full::Backpressure => Push::Full(v),
@@ -143,7 +144,7 @@ impl<T: Copy, const N: usize, D: Doorbell> Producer<'_, T, N, D> {
         };
         // Safety: the consumer cannot see slot `h` until `ring_push_publish` stores the head, and only this producer writes the slot.
         unsafe { q.slot(h).write(MaybeUninit::new(v)) };
-        if let RingStep::DoneWake { .. } = ring_push_publish(base, h) {
+        if let RingStep::DoneWake { .. } = ring_push_publish(ring, h) {
             q.bell.ring(h.wrapping_add(1) as u64);
         }
         Push::Pushed
@@ -176,22 +177,22 @@ pub struct Consumer<'a, T: Copy, const N: usize, D: Doorbell = ()> {
 impl<T: Copy, const N: usize, D: Doorbell> Consumer<'_, T, N, D> {
     pub fn pop(&mut self) -> Option<T> {
         let q = self.q;
-        let base = q.base();
-        let t = ring_pop_reserve(base)?;
+        let ring = q.head();
+        let t = ring_pop_reserve(ring)?;
         // Safety: `ring_pop_reserve` acquired the producer's slot write, and the producer does not reuse the slot before `ring_pop_commit` stores the tail.
         let v = unsafe { q.slot(t).read().assume_init() };
-        ring_pop_commit(base, t);
+        ring_pop_commit(ring, t);
         Some(v)
     }
 
     /// Announce the sleep, then re-check, so the next push rings the bell.
     pub fn sleep(&mut self) -> RingSleep {
-        ring_consumer_sleep(self.q.base())
+        ring_consumer_sleep(self.q.head())
     }
 
     /// The producer then skips the wake.
     pub fn woke(&mut self) {
-        ring_word(self.q.base(), RING_CONS_WAIT).store(0, Ordering::Relaxed);
+        ring_woke::<RING_CONS_WAIT>(self.q.head());
     }
 }
 

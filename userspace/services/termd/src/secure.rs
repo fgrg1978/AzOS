@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! User name and passphrase, and for a device's first user its code before them and the passphrase twice. The code and the name are echoed; the passphrase is not.
+//! User name and passphrase, and for a device's first user its code before them and the passphrase twice. A question about a USB device or the SSH key is one line before the name. All but the passphrase is echoed.
 
 use azos_login::{NAME_MAX, PASSPHRASE_MAX};
 
 /// Longest code taken as typed, dashes and blanks included.
 const CODE_TYPED_MAX: usize = 20;
+/// Longest answer: an `ssh-ed25519` line, 80 characters, with some of its comment.
+const LINE_MAX: usize = 160;
 
 /// Bytes of echo one input byte can make.
 pub const ECHO_MAX: usize = 64;
@@ -36,6 +38,10 @@ impl Echo {
 pub enum Stage {
     /// The device's code, asked of its first user only.
     Code,
+    /// `yes`, `no` or nothing. Who types a name and a passphrase here from habit must not see them.
+    Answer,
+    /// A line of any text, which may be empty.
+    Line,
     User,
     Passphrase,
     /// The passphrase once more: nobody saw what the first user typed.
@@ -47,6 +53,10 @@ pub enum Step {
     More,
     /// The code is in: ask for the name.
     User,
+    /// The answer is in.
+    Line,
+    /// `?` in place of a name, whose alphabet does not have it.
+    Key,
     Passphrase,
     Again,
     Submit,
@@ -71,8 +81,11 @@ pub struct Prompt {
     pass: [u8; PASSPHRASE_MAX],
     plen: usize,
     first: bool,
-    code: [u8; CODE_TYPED_MAX],
+    /// The code or the answer.
+    code: [u8; LINE_MAX],
     clen: usize,
+    /// Bytes that no answer has were typed, and dropped.
+    strayed: bool,
     again: [u8; PASSPHRASE_MAX],
     alen: usize,
     esc: Esc,
@@ -96,8 +109,9 @@ impl Prompt {
             pass: [0; PASSPHRASE_MAX],
             plen: 0,
             first: false,
-            code: [0; CODE_TYPED_MAX],
+            code: [0; LINE_MAX],
             clen: 0,
+            strayed: false,
             again: [0; PASSPHRASE_MAX],
             alen: 0,
             esc: Esc::None,
@@ -111,7 +125,25 @@ impl Prompt {
         self.stage = Stage::Code;
     }
 
-    /// The device's code as typed.
+    pub fn ask_line(&mut self) {
+        self.stage = Stage::Line;
+        self.clen = 0;
+    }
+
+    pub fn ask_answer(&mut self) {
+        self.stage = Stage::Answer;
+        (self.clen, self.strayed) = (0, false);
+    }
+
+    pub fn strayed(&self) -> bool {
+        self.strayed
+    }
+
+    pub fn ask_user(&mut self) {
+        self.stage = Stage::User;
+    }
+
+    /// The device's code, or the answer, as typed.
     pub fn code(&self) -> &[u8] {
         &self.code[..self.clen]
     }
@@ -176,6 +208,10 @@ impl Prompt {
             }
             b'\n' if cr_before => Step::More,
             b'\r' | b'\n' => match self.stage {
+                Stage::Answer | Stage::Line => {
+                    echo.put(b"\r\n");
+                    Step::Line
+                }
                 Stage::Code if self.clen == 0 => Step::More,
                 Stage::Code => {
                     self.stage = Stage::User;
@@ -209,7 +245,8 @@ impl Prompt {
                         self.user[self.ulen] = 0;
                         echo.put(b"\x08 \x08");
                     }
-                    Stage::Code if self.clen > 0 => {
+                    Stage::Answer if self.strayed => {}
+                    Stage::Code | Stage::Answer | Stage::Line if self.clen > 0 => {
                         self.clen -= 1;
                         self.code[self.clen] = 0;
                         echo.put(b"\x08 \x08");
@@ -246,6 +283,11 @@ impl Prompt {
                             }
                         }
                     }
+                    // An answer may be longer than what one key can take off the screen: a new line begins.
+                    Stage::Answer | Stage::Line => {
+                        (self.clen, self.strayed) = (0, false);
+                        echo.put(b"\r\n");
+                    }
                     Stage::Passphrase => {
                         wipe(&mut self.pass);
                         self.plen = 0;
@@ -257,8 +299,24 @@ impl Prompt {
                 }
                 Step::More
             }
+            b'?' if self.stage == Stage::User && self.ulen == 0 && !self.first => Step::Key,
             _ => {
                 match self.stage {
+                    Stage::Answer => {
+                        let at = self.clen;
+                        if !self.strayed && [&b"yes"[..], b"no"].iter().any(|w| w.starts_with(&self.code[..at]) && w.get(at) == Some(&b)) {
+                            self.code[at] = b;
+                            self.clen += 1;
+                            echo.put(&[b]);
+                        } else {
+                            self.strayed = true;
+                        }
+                    }
+                    Stage::Line if (b == b' ' || b.is_ascii_graphic()) && self.clen < LINE_MAX => {
+                        self.code[self.clen] = b;
+                        self.clen += 1;
+                        echo.put(&[b]);
+                    }
                     Stage::User if name_byte(b) && self.ulen < NAME_MAX => {
                         self.user[self.ulen] = b;
                         self.ulen += 1;
@@ -286,7 +344,7 @@ impl Prompt {
 
     fn field_len(&self) -> usize {
         match self.stage {
-            Stage::Code => self.clen,
+            Stage::Code | Stage::Answer | Stage::Line => self.clen,
             Stage::User => self.ulen,
             Stage::Passphrase => self.plen,
             Stage::Again => self.alen,

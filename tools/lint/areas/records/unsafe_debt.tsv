@@ -16,5 +16,5 @@ kernel/src/boot/klog_region.rs	2
 kernel/src/ktest.rs	42
 kernel/src/ktest/mm_late.rs	17
 userspace/lib/audit/src/lib.rs	1
-userspace/services/tracectl/src/main.rs	2
+userspace/services/tracectl/src/main.rs	1
 userspace/services/tracectl/src/profile.rs	2

@@ -115,7 +115,7 @@ pub fn ota_switch() -> i64 {
         Err(e) => {
             azos_records::kwarn!("[OTA] System update not switched: {:?}", e);
             match e {
-                UpdateError::NoKey | UpdateError::Switch(azos_ota::update::SwitchError::Refused(_)) => {
+                UpdateError::NoKey | UpdateError::FloorUnknown | UpdateError::Switch(azos_ota::update::SwitchError::Refused(_)) => {
                     refused(Status::Denied)
                 }
                 UpdateError::Switch(_) | UpdateError::Record => refused(Status::Io),

@@ -267,6 +267,18 @@ mod tests {
         assert_eq!(azos_linux_abi::map_from_native(0x4000_0000), 0x4000_0000);
     }
 
+    /// Linux has one answer for a user copy that fails: no frame, no quota or a failed read-back is not `ENOMEM`, `EDQUOT` or `EIO`.
+    /// Mutant: `lx-copy-errno-leaks`.
+    #[test]
+    fn a_failed_copy_is_efault() {
+        use azos_abi::error::Status as N;
+        for native in [N::Fault, N::NoMemory, N::Quota, N::Io, N::Interrupted, N::Refused] {
+            assert_eq!(azos_linux_abi::copy_from_native(native.to_syscall_ret()), -errno::EFAULT, "{native:?}");
+        }
+        assert_eq!(azos_linux_abi::copy_from_native(N::Again.to_syscall_ret()), -errno::EAGAIN);
+        assert_eq!(azos_linux_abi::copy_from_native(7), 7);
+    }
+
     /// Every native status has a real Linux errno (1..=133), and `errno_from_native` agrees with the table.
     #[test]
     fn every_native_status_maps_to_a_linux_errno() {
@@ -817,6 +829,23 @@ mod robust_list {
         m.put64(prev, HEAD);
         m.put64(HEAD + 8, OFF as u64);
         m.put64(HEAD + 16, pending);
+    }
+
+    /// Whose lock an unreadable word is, the kernel knows for a PI word: the hook is asked. A plain word is left alone.
+    /// Mutant `robust-pi-unread-skipped`.
+    #[test]
+    fn unreadable_pi_word_asks_hook() {
+        let mut m = Mem { pi_hook: Some(true), ..Default::default() };
+        let (plain, pi) = (0x2000u64, 0x3000u64);
+        m.put64(HEAD, plain);
+        m.put64(HEAD + 8, OFF as u64);
+        m.put64(HEAD + 16, 0);
+        m.put64(plain, pi | 1);
+        m.put64(pi, HEAD);
+        let w = exit_robust_list(&mut m, HEAD, TID, 16);
+        assert_eq!(m.pi_calls, [pi.wrapping_add(OFF as u64)], "only the PI word is asked about");
+        assert_eq!((w.entries, w.owner_died, w.woken), (2, 1, 1));
+        assert!(m.woken.is_empty());
     }
 
     /// The PI futex code owns a held PI word: the walk neither writes nor wakes it. With the hook off the walk

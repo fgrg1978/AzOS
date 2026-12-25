@@ -4,6 +4,8 @@
 
 use super::*;
 
+const WORKER_TID: u32 = 77;
+
 /// Counters before each run: a new ring's, and ones that wrap in it, signed and unsigned.
 const STARTS: [u32; 4] = [0, u32::MAX, u32::MAX - 1, i32::MAX as u32];
 
@@ -32,9 +34,9 @@ fn submit(id: u32) -> Result<u32, IoRingCapError> {
 
 /// The owner's submit while another pass holds the ring, which ends right after.
 fn submit_meeting_a_pass(id: u32) -> Result<u32, IoRingCapError> {
-    assert!(claim_ring(id).is_some());
+    let claim = claim_ring(id).expect("a free ring");
     let said = submit(id);
-    release_ring(id);
+    claim.release(None, false);
     said
 }
 
@@ -151,11 +153,15 @@ fn filled_queue_keeps_the_rest() {
     assert_eq!(CALLS.load(AOrd::SeqCst), full + 1);
 }
 
-/// The urgency the worker was lent for a debt ends with it, also when the owner's own pass paid.
+/// The urgency the worker was lent for a debt ends with it, also when the owner's own pass paid: by the worker, on
+/// the pass the hand-off's kick guarantees, never by the submit that paid. A submit that ends the lend may end the one
+/// a later hand-off made, or a new owner's in the same slot.
+///
+/// **Canaries.** End the lend in the claim's release again: the second assertion goes red. Drop the end of
+/// `io_ring_worker_pass` that ends the lends it was given: the last one does.
 #[test]
 fn paid_debt_ends_the_lend() {
     use crate::lend::fake;
-    const WORKER_TID: u32 = 77;
     let (_g, id, ring) = ring_at(0);
     fake::install();
     azos_sched::shim_set_current(WORKER_TID, 0);
@@ -166,7 +172,170 @@ fn paid_debt_ends_the_lend() {
     assert_eq!(submit_meeting_a_pass(id), Ok(0));
     assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6));
     assert_eq!(submit(id), Ok(1));
+    assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6), "a submit ended the worker's lend");
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 0, "the debt was paid: nothing to run");
     assert_eq!(fake::live(), 0, "a lend outlived its debt");
+}
+
+/// A lend for a ring the worker still owes a pass is kept by a worker pass that could not run it.
+///
+/// **Canary.** End every lend at the end of `io_ring_worker_pass` without asking `worker_done_with`: the assertion
+/// goes red.
+#[test]
+fn owed_ring_keeps_its_lend() {
+    use crate::lend::fake;
+    let (_g, id, ring) = ring_at(0);
+    fake::install();
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 0);
+    azos_sched::shim_set_current(OWNER, 0x1000);
+    fake::set_slot_urge(OWNER as usize, 6);
+    publish(ring, 1);
+    let claim = claim_ring(id).expect("a free ring");
+    assert_eq!(submit(id), Ok(0));
+    kick_for(&TEST_OPS, id, OWNER);
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 0, "the ring is in flight: the worker waits for its release");
+    assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6), "the worker ended a lend it still owes");
+    claim.release(None, false);
+    assert_eq!(io_ring_worker_pass(), 1);
+    assert_eq!(fake::live(), 0);
+}
+
+/// Ring 0 of an urgent owner, the worker known and still lent for a debt the owner's own pass has paid.
+fn paid_and_lent() -> (std::sync::MutexGuard<'static, ()>, u32, *mut IoRing) {
+    use crate::lend::fake;
+    let (g, id, ring) = ring_at(0);
+    assert_eq!(id, 0);
+    fake::install();
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 0);
+    azos_sched::shim_set_current(OWNER, 0x1000);
+    fake::set_slot_urge(OWNER as usize, 6);
+    publish(ring, 1);
+    assert_eq!(submit_meeting_a_pass(id), Ok(0));
+    assert_eq!(submit(id), Ok(1));
+    assert_eq!((fake::held_for_ring(WORKER_TID, id as usize), worker_done_with(0)), (Some(6), true));
+    (g, id, ring)
+}
+
+/// The page of ring 0.
+fn page() -> usize {
+    IO_RINGS.lock_irqsave()[0].phys_addr
+}
+
+/// The owner of ring 0, on another CPU, submits an entry the worker has to run.
+fn owes_a_pass() {
+    publish(page() as *mut IoRing, 1);
+    assert_eq!(submit_meeting_a_pass(0), Ok(0));
+}
+
+/// A child the owner of ring 0 waits for ends.
+fn child_ends() {
+    // SAFETY: the calling test's live ring page, used by this thread alone.
+    unsafe { queue(page(), sqe(OP_DOMAIN_WAIT, 1, 0, 0, 0, 0)) };
+    assert_eq!(submit(0), Ok(0));
+    CHILD_NOTES.lock().unwrap().push((1, 0));
+    io_ring_child_ended(OWNER);
+}
+
+/// The owner of ring 0 queues a block request.
+fn queues_a_block() {
+    // SAFETY: as above.
+    unsafe { queue(page(), sqe(OP_BLOCK_READ, 1, 0, 512, 0, 0)) };
+    assert_eq!(submit(0), Ok(0));
+}
+
+/// **The worker ends no lend made after it looked at the debt.** It found the ring paid; before it ends the lend the
+/// owner, on another CPU, owes it again and lends for it. The new lend stands until that debt is paid, whichever of
+/// the three debts it is.
+#[test]
+fn late_lend_stays() {
+    use crate::lend::fake;
+    let steps: [(&str, fn()); 3] = [("a pass", owes_a_pass), ("a child", child_ends), ("a block", queues_a_block)];
+    for (what, owes) in steps {
+        if what == "a block" && !azos_limits::IORING_ASYNC { continue; }
+        let (_g, id, _) = paid_and_lent();
+        grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::RW);
+        UNLEND_GAP.set(Some(owes));
+        azos_sched::shim_set_current(WORKER_TID, 0);
+        assert_eq!(io_ring_worker_pass(), 0, "{what}: the debt came after the sweeps");
+        assert!(!worker_done_with(0), "{what}: the step owed nothing");
+        assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6), "{what}: the worker ended the new lend");
+        assert_eq!(io_ring_worker_pass(), 1, "{what}");
+        assert_eq!(fake::live(), 0, "{what}: a lend outlived its debt");
+    }
+}
+
+/// The same at the end of the pass the worker runs for the ring: what the owner submits during it is owed, and the
+/// lend its release makes is not the one the pass ends.
+#[test]
+fn lend_during_pass_stays() {
+    use crate::lend::fake;
+    let (_g, id, ring) = paid_and_lent();
+    publish(ring, 1);
+    assert_eq!(submit_meeting_a_pass(id), Ok(0));
+    OWNER_PASS_GAP.set(Some(|| {
+        publish(page() as *mut IoRing, 1);
+        assert_eq!(submit(0), Ok(0), "the worker holds the ring");
+    }));
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 1);
+    assert!(HANDOFF[0].load(AOrd::SeqCst), "nothing was submitted during the pass");
+    assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6), "the pass ended the lend of the next one");
+    assert_eq!(io_ring_worker_pass(), 1);
+    assert_eq!((fake::live(), unread(ring)), (0, 3));
+}
+
+/// A debt paid between the worker's look and its new lend leaves no lend behind.
+#[test]
+fn paid_relend_ends() {
+    use crate::lend::fake;
+    let (_g, _, _) = paid_and_lent();
+    UNLEND_GAP.set(Some(owes_a_pass));
+    RELEND_GAP.set(Some(|| assert_eq!(submit(0), Ok(1), "the owner's own pass pays")));
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!(io_ring_worker_pass(), 0);
+    assert_eq!(fake::live(), 0, "a lend outlived its debt");
+}
+
+/// The worker found the ring in flight and sleeps with its lend. The pass in flight pays the debt: its release wakes
+/// the worker, which ends the lend.
+#[test]
+fn paid_release_wakes_worker() {
+    use crate::lend::fake;
+    let (_g, id, ring) = paid_and_lent();
+    publish(ring, 1);
+    assert_eq!(submit_meeting_a_pass(id), Ok(0));
+    OWNER_PASS_GAP.set(Some(|| {
+        azos_sched::shim_set_current(WORKER_TID, 0);
+        assert_eq!(io_ring_worker_pass(), 0, "the ring is in flight");
+        azos_sched::shim_set_current(OWNER, 0x1000);
+    }));
+    let kicks = KICKS.load(AOrd::SeqCst);
+    assert_eq!(submit(id), Ok(1));
+    assert_eq!(fake::held_for_ring(WORKER_TID, id as usize), Some(6), "a submit ended the worker's lend");
+    assert_eq!(KICKS.load(AOrd::SeqCst), kicks + 1, "the worker sleeps with a lend for nothing");
+    azos_sched::shim_set_current(WORKER_TID, 0);
+    assert_eq!((io_ring_worker_pass(), fake::live()), (0, 0));
+}
+
+/// A claim dropped without its release ends as a release does: the ring leaves flight and the debt a submit left
+/// during it is settled and kicked.
+///
+/// **Canary.** Empty `Claim`'s drop: the ring stays in flight.
+#[test]
+fn dropped_claim_is_released() {
+    let (_g, id, ring) = ring_at(0);
+    publish(ring, 1);
+    let claim = claim_ring(id).expect("a free ring");
+    assert_eq!(submit(id), Ok(0));
+    drop(claim);
+    assert!(!__io_ring_slot_for_tests(id).1, "a dropped claim kept the ring in flight");
+    assert_eq!(KICKS.load(AOrd::SeqCst), 1, "the debt left during the claim was not kicked");
+    assert_eq!(io_ring_worker_pass(), 1);
+    assert_eq!(unread(ring), 1);
 }
 
 /// Leave work for the worker without giving it a turn.

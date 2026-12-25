@@ -9,6 +9,7 @@ use core::ptr::{null_mut, write_bytes, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use azos_arch::PAGE_SIZE;
 use azos_arch_api::tlb_gen::{SpaceTable, SPACE_SLOTS};
+use azos_common::zeroed::Zeroed;
 use azos_sync::SpinLock;
 use crate::addr::{phys_to_virt, virt_to_phys, PhysAddr};
 use crate::boot_cache::BootCaches;
@@ -265,14 +266,17 @@ impl<T: 'static> core::ops::DerefMut for Boxed<T> {
     }
 }
 
-/// A permanent zeroed boot reservation, charged to the kernel heap ceiling.
-pub fn reserve_boot_bytes(bytes: usize) -> *mut u8 {
+/// A permanent page-aligned boot reservation, charged to the kernel heap ceiling.
+pub fn reserve_boot_bytes(bytes: usize) -> Option<Zeroed> {
     let pages = bytes.div_ceil(PAGE_SIZE);
-    if pages == 0 || !heap::take(pages) { return null_mut(); }
-    match pmm::alloc_contiguous(pages) {
-        Ok(a) => phys_to_virt(a.as_usize()) as *mut u8,
-        Err(_) => { heap::give(pages); null_mut() }
-    }
+    if pages == 0 || !heap::take(pages) { return None; }
+    let Ok(a) = pmm::alloc_contiguous(pages) else {
+        heap::give(pages);
+        return None;
+    };
+    let p = NonNull::new(phys_to_virt(a.as_usize()) as *mut u8)?;
+    // SAFETY: `pages` zeroed frames this call claimed and nothing frees, seen through the direct map.
+    Some(unsafe { Zeroed::new(p, bytes) })
 }
 
 type Spaces = SpaceTable<SPACE_SLOTS>;

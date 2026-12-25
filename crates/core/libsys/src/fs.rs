@@ -19,7 +19,7 @@ use azos_abi::invoke::{
 };
 use azos_abi::syscall_nr::STAT_BYTES;
 
-use super::{below_root, caps, has_nul, invoke};
+use super::{below_root, caps, invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 
 use azos_abi::fs::{OpenFlags, Place, Stat};
 pub use azos_abi::fs::{DirItem, DirItems, RenameMode, DIR_BUF_MIN};
@@ -145,10 +145,7 @@ pub fn beneath_root(path: &[u8]) -> Result<(CapRef<'static, Dir>, &[u8]), FsErro
 /// `NotFound` for a missing name, `IsDir` for a directory, `Invalid` for an escape, `Cap`'s table full when no file can be open any more.
 #[inline(always)]
 pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    let r = invoke(dir.raw(), NODE_OPENAT, [name.as_ptr() as u64, flags.bits(), 0, 0]).0;
+    let r = invoke_name::<NODE_OPENAT>(dir.raw(), name, flags.bits(), 0).0;
     if r > 0 {
         // SAFETY: `NODE_OPENAT` answers the word of the `Cap<File>` it minted.
         Ok(unsafe { Cap::from_raw_unchecked(r as azos_abi::cap::HandleWord) })
@@ -162,10 +159,7 @@ pub fn open_at(dir: CapRef<'_, Dir>, name: &[u8], flags: OpenFlags) -> Result<Ca
 /// Then `into_raw` on success, because the child owns the handle, or drop it if spawn refuses.
 #[inline(always)]
 pub fn subdir(dir: CapRef<'_, Dir>, name: &[u8], rights: DirRights) -> Result<Cap<Dir>, FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    let r = invoke(dir.raw(), NODE_SUBDIR, [name.as_ptr() as u64, u64::from(rights.bits()), 0, 0]).0;
+    let r = invoke_name::<NODE_SUBDIR>(dir.raw(), name, u64::from(rights.bits()), 0).0;
     if r > 0 {
         Cap::from_raw(r as azos_abi::cap::HandleWord).ok_or(FsError::Invalid)
     } else {
@@ -199,12 +193,12 @@ pub fn open_own(name: &[u8], flags: OpenFlags) -> Result<Cap<File>, FsError> {
 
 #[inline(always)]
 fn read_from(file: CapRef<'_, File, impl Has<Read>>, place: Place, buf: &mut [u8]) -> Result<usize, IoError> {
-    count(invoke(file.raw(), NODE_READ, [buf.as_mut_ptr() as u64, buf.len() as u64, place.word(), 0]).0)
+    count(invoke_writes::<NODE_READ>(file.raw(), buf, place.word(), 0).0)
 }
 
 #[inline(always)]
 fn write_to(file: CapRef<'_, File, impl Has<Write>>, place: Place, buf: &[u8]) -> Result<usize, IoError> {
-    count(invoke(file.raw(), NODE_WRITE, [buf.as_ptr() as u64, buf.len() as u64, place.word(), 0]).0)
+    count(invoke_reads::<NODE_WRITE>(file.raw(), buf, place.word(), 0).0)
 }
 
 /// Read into `buf` from byte `offset` of the file (`NODE_READ`, needs `READ`): bytes read, which can be fewer than asked, or 0 at the end.
@@ -246,28 +240,33 @@ pub fn write_next(file: CapRef<'_, File, impl Has<Write>>, at: &mut u64, buf: &[
 /// The record of the open file, whatever name it has now (`NODE_STAT`, any permission).
 #[inline(always)]
 pub fn stat(file: CapRef<'_, File, impl Rights>) -> Result<Stat, IoError> {
+    record(file).map(|(rec, _)| Stat::from_bytes(&rec))
+}
+
+/// [`stat`]'s bytes, and what the call answered.
+#[inline(always)]
+fn record(file: CapRef<'_, File, impl Rights>) -> Result<([u8; STAT_BYTES], usize), IoError> {
     let mut out = [0u8; STAT_BYTES];
-    count(invoke(file.raw(), NODE_STAT, [out.as_mut_ptr() as u64, 0, 0, 0]).0)?;
-    Ok(Stat::from_bytes(&out))
+    let n = count(invoke_args::<NODE_STAT, _>(file.raw(), (&mut out,)).0)?;
+    Ok((out, n))
 }
 
 /// Was the handle opened `APPEND`, so that it only adds? For a file somebody else opened: whoever opened it knows.
 #[inline(always)]
 pub fn only_adds(file: CapRef<'_, File, impl Rights>) -> Result<bool, IoError> {
-    let mut out = [0u8; STAT_BYTES];
-    count(invoke(file.raw(), NODE_STAT, [out.as_mut_ptr() as u64, 0, 0, 0]).0).map(|n| n as u64 == azos_abi::fs::FILE_ADDS)
+    record(file).map(|(_, n)| n as u64 == azos_abi::fs::FILE_ADDS)
 }
 
 /// Set the size of the open file (`NODE_TRUNCATE`, needs `WRITE`). `Invalid` through a handle opened `APPEND`.
 #[inline(always)]
 pub fn set_size(file: CapRef<'_, File, impl Has<Write>>, len: u64) -> Result<(), IoError> {
-    count(invoke(file.raw(), NODE_TRUNCATE, [len, 0, 0, 0]).0).map(|_| ())
+    count(invoke_values::<NODE_TRUNCATE>(file.raw(), [len, 0, 0, 0]).0).map(|_| ())
 }
 
 /// Make what was written through `file` durable (`NODE_FSYNC`).
 #[inline(always)]
 pub fn fsync(file: CapRef<'_, File, impl Rights>) -> Result<(), IoError> {
-    let r = invoke(file.raw(), NODE_FSYNC, [0; 4]).0;
+    let r = invoke_values::<NODE_FSYNC>(file.raw(), [0; 4]).0;
     if r >= 0 {
         Ok(())
     } else {
@@ -279,11 +278,8 @@ pub fn fsync(file: CapRef<'_, File, impl Rights>) -> Result<(), IoError> {
 /// A kind this ABI does not name is `NodeKind::Other`.
 #[inline(always)]
 pub fn stat_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<Stat, FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
     let mut out = [0u8; STAT_BYTES];
-    done(invoke(dir.raw(), NODE_STATAT, [name.as_ptr() as u64, out.as_mut_ptr() as u64, 0, 0]).0)?;
+    done(invoke_args::<NODE_STATAT, _>(dir.raw(), (ended(name)?, &mut out)).0)?;
     Ok(Stat::from_bytes(&out))
 }
 
@@ -298,10 +294,7 @@ pub struct DirRead {
 /// Go on from the last record's `next`. `Invalid` for a buffer under [`DIR_BUF_MIN`].
 #[inline(always)]
 pub fn read_dir(dir: CapRef<'_, Dir>, name: &[u8], cookie: u64, buf: &mut [u8]) -> Result<DirRead, FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    let (r, rep) = invoke(dir.raw(), NODE_READDIR, [name.as_ptr() as u64, cookie, buf.as_mut_ptr() as u64, buf.len() as u64]);
+    let (r, rep) = invoke_args::<NODE_READDIR, _>(dir.raw(), (ended(name)?, cookie, &mut *buf));
     done(r)?;
     Ok(DirRead { used: (rep[0] as usize).min(buf.len()), end: rep[1] != 0 })
 }
@@ -350,29 +343,20 @@ impl<const N: usize> Listing<'_, N> {
 /// Create directory `name` beneath `dir` (`NODE_MKDIRAT`). Needs a held tree with `WRITE` covering it.
 #[inline(always)]
 pub fn mkdir_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_MKDIRAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    done(invoke_name::<NODE_MKDIRAT>(dir.raw(), name, 0, 0).0)
 }
 
 /// Remove file `name` beneath `dir` (`NODE_UNLINKAT`). `IsDir` for a directory; use [`rmdir_at`].
 #[inline(always)]
 pub fn unlink_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_UNLINKAT, [name.as_ptr() as u64, 0, 0, 0]).0)
+    done(invoke_name::<NODE_UNLINKAT>(dir.raw(), name, 0, 0).0)
 }
 
 /// Remove empty directory `name` beneath `dir` (`NODE_UNLINKAT` with `UNLINK_DIR`).
 /// `NotEmpty`, `NotDir`, or `Unsupported` where the filesystem has no rmdir.
 #[inline(always)]
 pub fn rmdir_at(dir: CapRef<'_, Dir>, name: &[u8]) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_UNLINKAT, [name.as_ptr() as u64, UNLINK_DIR, 0, 0]).0)
+    done(invoke_name::<NODE_UNLINKAT>(dir.raw(), name, UNLINK_DIR, 0).0)
 }
 
 /// Rename `from` to `to`, both beneath `dir`, replacing a file ([`rename_as`]).
@@ -385,39 +369,33 @@ pub fn rename_at(dir: CapRef<'_, Dir>, from: &[u8], to: &[u8]) -> Result<(), FsE
 /// `CrossDevice` across two filesystems, `Exists` for a name taken under `NoReplace`, `Unsupported` where it takes two steps.
 #[inline(always)]
 pub fn rename_as(dir: CapRef<'_, Dir>, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), FsError> {
-    if !has_nul(from) || !has_nul(to) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_RENAMEAT, [from.as_ptr() as u64, to.as_ptr() as u64, mode as u64, 0]).0)
+    done(invoke_args::<NODE_RENAMEAT, _>(dir.raw(), (ended(from)?, ended(to)?, mode as u64)).0)
 }
 
 /// Set the last use and the last change of file `name` beneath `dir` (`NODE_SETTIMESAT`), in nanoseconds since the Unix epoch.
 /// `None` leaves one as it is. A filesystem keeps them as finely as it can.
 #[inline(always)]
 pub fn set_times_at(dir: CapRef<'_, Dir>, name: &[u8], atime: Option<u64>, mtime: Option<u64>) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_SETTIMESAT, [name.as_ptr() as u64, atime.unwrap_or(TIME_KEEP), mtime.unwrap_or(TIME_KEEP), 0]).0)
+    done(invoke_name::<NODE_SETTIMESAT>(dir.raw(), name, atime.unwrap_or(TIME_KEEP), mtime.unwrap_or(TIME_KEEP)).0)
 }
 
 /// Set the size of file `name` beneath `dir` to `len` bytes (`NODE_TRUNCATEAT`).
 #[inline(always)]
 pub fn truncate_at(dir: CapRef<'_, Dir>, name: &[u8], len: u64) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_TRUNCATEAT, [name.as_ptr() as u64, len, 0, 0]).0)
+    done(invoke_name::<NODE_TRUNCATEAT>(dir.raw(), name, len, 0).0)
 }
 
 /// Capacity and free space of the filesystem holding `name`, via `NODE_STATFS`, in the `STATFS_BYTES` layout.
 /// The kernel sees `out.len()` and returns `Invalid` for a short buffer.
 #[inline(always)]
 pub fn statfs_at(dir: CapRef<'_, Dir>, name: &[u8], out: &mut [u8]) -> Result<(), FsError> {
-    if !has_nul(name) {
-        return Err(FsError::Invalid);
-    }
-    done(invoke(dir.raw(), NODE_STATFS, [name.as_ptr() as u64, out.as_mut_ptr() as u64, out.len() as u64, 0]).0)
+    done(invoke_args::<NODE_STATFS, _>(dir.raw(), (ended(name)?, out)).0)
+}
+
+/// `name` for the call; without its NUL it is `Invalid`, before the trap.
+#[inline(always)]
+fn ended(name: &[u8]) -> Result<Name<'_>, FsError> {
+    Name::new(name).ok_or(FsError::Invalid)
 }
 
 #[inline(always)]

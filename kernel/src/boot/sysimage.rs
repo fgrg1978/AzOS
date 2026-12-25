@@ -11,9 +11,8 @@ use crate::*;
 
 /// In the order of `azos_caps::seccomp::sysimage_digests`.
 const PATHS: [&str; SYSIMAGES] = ["/fat/SYSIMG.ELF", "/fat/STDIMG.ELF"];
-/// A window ends inside the program's first 2 MiB leaf span: no file
-/// past that and its header page is an image.
-const MAX_FILE: usize = 0x20_0000 + PAGE_SIZE;
+/// A window is under 2 MiB, after a header page. Its relocation table names at most each of its words, 63 to an entry.
+const MAX_FILE: usize = 0x20_0000 + PAGE_SIZE + 0x20_0000 / 63 + 16;
 /// The boot-chain stage a system-image record names (CPU microcode is 6).
 pub(crate) const STAGE: u32 = BootStage::SystemImage as u32;
 
@@ -23,6 +22,8 @@ fn reason(r: SysImageFileRefusal) -> u64 {
         SysImageFileRefusal::Missing => 2,
         SysImageFileRefusal::Digest => 3,
         SysImageFileRefusal::Layout => 4,
+        SysImageFileRefusal::Reloc => 5,
+        SysImageFileRefusal::Place => 6,
     }
 }
 
@@ -31,6 +32,9 @@ fn head(d: &[u8; 32]) -> u64 {
 }
 
 pub(crate) fn install_sysimage() {
+    if canary!("sysimage-place-fixed") {
+        azos_sched::aslr_draw::CANARY_SYSIMAGE_PLACE_FIXED.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     let sealed: [Option<[u8; 32]>; SYSIMAGES] = azos_caps::seccomp::sysimage_digests();
     for (which, expected) in sealed.into_iter().enumerate() {
         if let Some(expected) = expected {
@@ -43,12 +47,15 @@ fn install(which: usize, expected: [u8; 32]) {
     let path = PATHS[which];
     let (res, got) = load(which, expected);
     match res {
-        Ok(len) => {
+        Ok((len, at)) => {
             azos_decision::numbers::record_boot_stage(Verdict::Admit, BootStage::SystemImage, [head(&got), head(&expected), 0]);
             kprintln!(
                 "[SYSIMG] {} sealed: {} KiB, sha256 {:02x}{:02x}{:02x}{:02x}",
                 path, len / 1024, expected[0], expected[1], expected[2], expected[3],
             );
+            if azos_limits::KASLR_PRINT_SLIDE {
+                kprintln!("[SYSIMG] {} placed at {:#x}", path, at);
+            }
         }
         Err(r) => {
             azos_records::kwarn!("[SYSIMG] {} REFUSED: {}; its clients are refused", path, r);
@@ -67,8 +74,8 @@ fn install(which: usize, expected: [u8; 32]) {
     }
 }
 
-/// The outcome and the file's SHA-256 (zeros when it did not read).
-fn load(which: usize, expected: [u8; 32]) -> (Result<usize, SysImageFileRefusal>, [u8; 32]) {
+/// The window's length and place, or the refusal, and the file's SHA-256 (zeros when it did not read).
+fn load(which: usize, expected: [u8; 32]) -> (Result<(usize, usize), SysImageFileRefusal>, [u8; 32]) {
     let path = PATHS[which].as_bytes();
     let Some(size) = azos_fs::vfs_stat(path).map(|s| s.size as usize) else {
         return (Err(SysImageFileRefusal::Missing), [0; 32]);
@@ -85,7 +92,7 @@ fn load(which: usize, expected: [u8; 32]) -> (Result<usize, SysImageFileRefusal>
     let res = match super::topology::read_whole(path, buf) {
         super::topology::FileRead::Read(n) if n == size => {
             digest = azos_caps::seccomp::image_digest(buf);
-            azos_sched::sysimage::admit(which, buf, &digest, Some(expected)).map(|f| f.len)
+            azos_sched::sysimage::admit(which, buf, &digest, Some(expected))
         }
         _ => Err(SysImageFileRefusal::Missing),
     };

@@ -142,7 +142,7 @@ pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5:
 /// # Safety
 /// The arguments meet the contract of syscall `nr`: pointers are valid for what the call reads and writes.
 #[inline(always)]
-pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> (isize, [u64; 4]) {
+pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> crate::checked::Reply {
     let ret: isize;
     let (r1, r2, r3, r4): (u64, u64, u64, u64);
     unsafe {
@@ -201,17 +201,24 @@ pub unsafe fn syscall_replies(nr: u64, a: [u64; 6]) -> (isize, [u64; 4]) {
     (ret, [r1, r2, r3, r4])
 }
 
-/// Invoke `op` on `handle` in the register form: words in `a2..a5`, the value back in `a0` and four reply words in `a1..a4` (the words passed in when the op replies none).
+/// Invoke `op` on `handle` in the register form: words in `a2..a5`, the value back in `a0` and four reply words in `a1..a4` (the words passed in when the op replies none). The kernel reads, writes, protects or makes executable what the words name.
+/// [`invoke_values`](crate::invoke_values), [`invoke_reads`](crate::invoke_reads), [`invoke_writes`](crate::invoke_writes) and [`invoke_name`](crate::invoke_name) are the safe forms.
+///
+/// # Safety
+/// Memory a word names is valid for what `op` does to it, and what the program still uses keeps the access it relies on.
 #[inline(always)]
-pub fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> (isize, [u64; 4]) {
-    // SAFETY: `SYS_INVOKE` takes a handle word, an op and four words; the kernel validates each.
+pub unsafe fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64; 4]) -> crate::checked::Reply {
+    // SAFETY: the caller's contract.
     unsafe { syscall_replies(SYS_INVOKE, [handle as u64, op as u64 | azos_abi::invoke::INVOKE_REGS, w[0], w[1], w[2], w[3]]) }
 }
 
 /// Invoke `op` on `handle` in the descriptor form: `*desc` carries the words in and the reply out.
+///
+/// # Safety
+/// As [`invoke`], for the words `desc` carries.
 #[inline(always)]
-pub fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut azos_abi::ipc_msg::MsgDesc) -> isize {
-    // SAFETY: the descriptor is this call's for its whole length. The three words the form does not name are zero.
+pub unsafe fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut azos_abi::ipc_msg::MsgDesc) -> isize {
+    // SAFETY: the caller's contract, and the descriptor is this call's for its whole length. The three words the form does not name are zero.
     unsafe { syscall3(SYS_INVOKE, handle as u64, op as u64, desc as *mut azos_abi::ipc_msg::MsgDesc as u64) }
 }
 

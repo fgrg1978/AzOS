@@ -3,6 +3,7 @@
 //! The words and spans of an object the kernel reads or writes through its own map of RAM.
 
 use super::*;
+use azos_bytepipe::SharedMap;
 
 /// The region `tid` maps at `va`: `(packed reference, byte offset)`, or `None`
 /// when nothing covers it or the kernel may not read the page (Paged and not
@@ -315,12 +316,25 @@ pub fn memobj_with_word_ref<R>(
     Ok(out)
 }
 
-/// Run `f` on the kernel address of the first `bytes`, table locked across `f`.
+/// The first `bytes` of `region` as the kernel maps them. `None` when they are not one piece, or a frame is missing.
+pub(super) fn direct_map(region: &MemObj, bytes: usize) -> Option<SharedMap<'_>> {
+    let page = azos_arch::PAGE_SIZE;
+    // A purged object has no first frame.
+    let first = region.frame(0)?;
+    if (1..bytes.div_ceil(page)).any(|k| region.frame(k) != Some(first + k * page)) {
+        return None;
+    }
+    // SAFETY: frames of a live object, one run in the direct map, that go back only under the table lock, which whoever
+    // reaches the object by reference holds.
+    unsafe { SharedMap::from_mapping(crate::addr::phys_to_virt(first), bytes) }
+}
+
+/// Run `f` on the kernel's view of the first `bytes`, table locked across `f`.
 /// `Ok(None)` when the span is not one direct-map piece (too long,
 /// `ATTR_NO_KERNEL_MAP`, read-only, `cow_shared`, or frames not contiguous).
-/// `Err` when stale. No address outlives the call. `f` must be short and must
+/// `Err` when stale. The view does not outlive the call. `f` must be short and must
 /// not take this lock.
-pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(usize) -> R) -> Result<Option<R>, MemObjError> {
+pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(SharedMap<'_>) -> R) -> Result<Option<R>, MemObjError> {
     let page = azos_arch::PAGE_SIZE;
     let regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
@@ -339,14 +353,7 @@ pub fn memobj_with_span_ref<R>(r: u32, bytes: usize, f: impl FnOnce(usize) -> R)
     {
         return Ok(None);
     }
-    // No first frame: a purged object has none.
-    let Some(first) = region.frame(0) else { return Ok(None) };
-    if (0..pages).any(|k| region.frame(k) != Some(first + k * page)) {
-        return Ok(None);
-    }
-    let out = f(crate::addr::phys_to_virt(first));
-    drop(regions);
-    Ok(Some(out))
+    Ok(direct_map(region, bytes).map(f))
 }
 
 /// Kernel hold on the first `bytes`, so a copy can run outside the table lock.

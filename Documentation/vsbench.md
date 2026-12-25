@@ -139,7 +139,7 @@ environment.
 | `proc` | `fork+exit`, `fork+exit+wait`, `brk-grow/pg` |
 | `thread` | `thread create+join`, `futex wake+wait rt`, `lock-contended` |
 | `vdso` | `clock [rdtm]`, `clock [vdso]`, `clock [call]`, `getcpu [vdso]`, `getcpu [call]`, `taskinfo [call]`, `taskinfo [vdso]`, `sensor-read-call`, `sensor-read-vdso` |
-| `ioring` | `ioring-nop xN`, `ioring-deep xN` (the same on a ring of 1024 entries), `ioring-recv xN`, `ioring-tmr xN`, `ioring-rfix xN`, `ioring-idl xN`, `recv-call`, `sleep-until0` |
+| `ioring` | `ioring-nop xN`, `ioring-deep xN` (the same on a ring of 1024 entries), `ring-setup xN` (a ring of N entries made and given back), `ioring-recv xN`, `ioring-tmr xN`, `ioring-rfix xN`, `ioring-idl xN`, `recv-call`, `sleep-until0` |
 | `shell` | `spawn+wait`, `pipe-rw 64B`, `pipe+close`, `file-dup`, `file-ord 64B`, `tmp-ord 64B`, `cap-lookup` |
 | `disk` | `file-write`, `file-wr+fsync` |
 | `timer` | `timer-periodic 1ms`: wake-ups of a program-armed periodic sleep and how late each came; `periodic-1khz`: the same for a timer the kernel re-arms |
@@ -153,6 +153,13 @@ environment.
 | `cyclic` | `cyclic-load p99`, `cyclic-load max`; only when named |
 | `domain` | `domain-share`, `domain-cap`; only when named (see below) |
 | `idle` | `idle-wakeups/s`: timer interrupts per second of an idle system (below); only when named |
+
+### The cost of the type zones
+
+`PMM_TYPE_ZONES` keeps the frames of page tables and rings on lists of their
+own. Two AzOS builds that differ in that option alone show what it costs:
+`ring-setup x32` and `ring-setup x1024` for the ring zone, `spawn+wait` and
+`fork+exit+wait` for the page tables an address space takes and gives back.
 
 ### Scheduler lanes
 

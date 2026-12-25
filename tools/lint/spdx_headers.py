@@ -66,10 +66,8 @@ BY_SUFFIX = {
 }
 BY_NAME = {"Makefile": LINE_HASH}
 
-# Trees that carry their own license (Linux sources, and our glue that includes
-# Linux headers, which is GPL-2.0-only): never stamped with the project header.
-# The rest of crates/drivers/lx/ (crates/drivers/lx/emul, our own Rust) takes the project header.
-SKIP_PREFIXES = ("third_party/", "crates/drivers/lx/glue/")
+# Trees that carry their own license: never stamped with the project header.
+SKIP_PREFIXES = ("third_party/",)
 
 C_RUNTIMES = (
     ("musl libc", "Copyright (c) 2005-2020 Rich Felker, et al."),

@@ -176,16 +176,6 @@ fn is_console_row(r: &azos_topology::TaskSpec) -> bool {
         || crate::console_mode::console_path().is_some_and(|c| n == c.name())
 }
 
-/// An `lx_class` row waits until the bus has bound a device of that class.
-#[cfg(feature = "lx-server")]
-fn launch_row_wanted(r: &azos_topology::TaskSpec) -> bool {
-    r.lx_class.is_empty() || azos_drv_bus::hwbus::with(|b| b.foreign_class_bound(r.lx_class.as_str()).is_some())
-}
-#[cfg(not(feature = "lx-server"))]
-fn launch_row_wanted(_: &azos_topology::TaskSpec) -> bool {
-    true
-}
-
 /// The console row is last. The shell that follows a terminal server starts after it, or its first call has nobody to answer.
 pub(crate) fn for_each_launch_row<'a>(
     topo: &'a azos_topology::Topology<'a>,
@@ -208,7 +198,7 @@ pub(crate) fn for_each_launch_row<'a>(
         .find(|(_, r)| r.start && session_follower(r))
         .filter(|_| console_row.is_some() && !gated);
     for (i, r) in rows.iter().enumerate().filter(|(_, r)| {
-        r.start && !is_console_row(r) && !session_follower(r) && launch_row_wanted(r) && super::safe_set::admits(r)
+        r.start && !is_console_row(r) && !session_follower(r) && super::safe_set::admits(r)
     }) {
         f(i, r);
     }
@@ -271,13 +261,6 @@ pub(crate) fn boot_launch_task(_: usize) {
         if c.overridden && !topo.tasks().iter().any(|r| r.start && r.name.as_bytes() == c.name()) {
             azos_records::kwarn!("[DRVLAUNCH] init={} has no topology row that starts it -- not started",
                 core::str::from_utf8(c.path()).unwrap_or("?"));
-        }
-    }
-    #[cfg(feature = "lx-server")]
-    for (i, r) in topo.tasks().iter().enumerate().filter(|(_, r)| r.start && !r.lx_class.is_empty()) {
-        if !crate::boot::hwbus::place_linux_class(i as u32, r.lx_class.as_str()) {
-            kprintln!("[DRVLAUNCH] {} waits: no device of Linux class {} was admitted",
-                r.name.as_str(), r.lx_class.as_str());
         }
     }
     let mut manager = false;

@@ -20,7 +20,7 @@ use azos_abi::invoke::{QUEUE_NICQ_ATTACH, QUEUE_NICQ_DETACH, QUEUE_NICQ_FILTER, 
 use azos_abi::nic_queue::{self as nq, Desc};
 use azos_caps::cap::targets::NicQueue;
 use azos_ipc::memobj::{memobj_create_cap, memobj_page_phys_ref, memobj_release_cap, MemPerms, MemSpec};
-use azos_rings::region::{BytesProducer, Publish, RingStep, SlotInfo, SpscBytes, RING_HEAD};
+use azos_rings::region::{BytesProducer, Publish, RingStep, SharedMap, SlotInfo, SpscBytes, RING_HEAD};
 use azos_sched::futex::{shim_take_calls, Key};
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 
@@ -85,10 +85,12 @@ fn region(s: &Scene, pages: usize) -> (u64, u32) {
 
 /// The program's view of the ring in region `r`, from the header the attach
 /// wrote.
-fn view(r: u32, pages: usize) -> SpscBytes {
+fn view(r: u32, pages: usize) -> SpscBytes<'static> {
     let phys = memobj_page_phys_ref(r, 0).expect("live").expect("a page");
     let base = azos_mm::addr::phys_to_virt(phys);
-    SpscBytes::from_header(base, pages * azos_arch::PAGE_SIZE).expect("the attach described the ring")
+    // SAFETY: contiguous pages of the host's memory, there for the process's life, and only the two ends' rings touch them.
+    let map = unsafe { SharedMap::from_mapping(base, pages * azos_arch::PAGE_SIZE) }.expect("a region");
+    SpscBytes::from_header(map).expect("the attach described the ring")
 }
 
 fn invoke(handle: u64, op: u16, w0: u64, w1: u64) -> (i64, [u64; 6]) {
@@ -113,7 +115,7 @@ fn attach(s: &Scene) -> Attached {
     assert_eq!(rc, 0, "eth1's queue attaches");
     assert_eq!(nq::mac_of_word(rep[0]), MAC_B, "the reply names the interface's MAC");
     assert_eq!((nq::geometry_of_word(rep[1]), rep[2]), ((nq::FRAME_MAX as u32, nq::SLOT_BYTES), nq::STAMP_SW as u64));
-    assert_eq!(view(rx.1, PAGES).slot_bytes, nq::SLOT_BYTES, "the header and the reply say one stride");
+    assert_eq!(view(rx.1, PAGES).slot_bytes(), nq::SLOT_BYTES, "the header and the reply say one stride");
     Attached { q, rx, tx }
 }
 
@@ -162,7 +164,7 @@ fn an_attached_queue_delivers_its_frames_stamped_on_the_receive_ring() {
     let a = attach(&s);
     assert!(azos_net::nic_queue::taken(2), "the stack no longer has eth1");
     let rx = view(a.rx.1, PAGES);
-    assert!(rx.cap >= 2 && rx.slot_bytes == crate::nicq::SLOT_BYTES);
+    assert!(rx.cap() >= 2 && rx.slot_bytes() == crate::nicq::SLOT_BYTES);
     // The program found the ring empty and announced it may sleep.
     assert!(matches!(rx.consumer_sleep(), azos_rings::region::RingSleep::Wait { .. }));
     let f = frame([0x02, 0x99, 0, 0, 0, 9], 60, 0x5A);
@@ -197,7 +199,7 @@ fn a_kick_sends_the_interfaces_frames_and_refuses_the_others() {
     let foreign = frame(MAC_A, 64, 2);
     let short = frame(MAC_B, 10, 3);
     prod.push(0, &tx_item(nq::TX_STAMP, &good));
-    if tx.cap >= 4 {
+    if tx.cap() >= 4 {
         prod.push(0, &tx_item(nq::TX_STAMP, &foreign));
         prod.push(0, &tx_item(0, &short));
     }
@@ -209,7 +211,7 @@ fn a_kick_sends_the_interfaces_frames_and_refuses_the_others() {
     let (info, d, f) = pop(&rx).expect("the stamped completion");
     assert_eq!((d.kind, d.flags, d.tx_seq, f.len()), (nq::DESC_TX_DONE, nq::STAMP_SW, 0, 0));
     assert!(info.acq_ns > 0, "the departure stamp");
-    if tx.cap >= 4 {
+    if tx.cap() >= 4 {
         let (_, d, _) = pop(&rx).expect("the refused frame's completion");
         assert_eq!((d.kind, d.flags, d.aux, d.tx_seq), (nq::DESC_TX_DONE, nq::TX_REFUSED, nq::REFUSED_SOURCE, 1));
     }
@@ -270,7 +272,7 @@ fn a_kick_shares_a_doorbell_and_a_stamped_frame_leaves_at_once() {
     let s = scene();
     let a = attach(&s);
     let tx = view(a.tx.1, PAGES);
-    assert!(tx.cap >= 4, "the transmit ring holds {} slots; the row needs 4", tx.cap);
+    assert!(tx.cap() >= 4, "the transmit ring holds {} slots; the row needs 4", tx.cap());
     let mut prod = BytesProducer::new(tx);
     let (f0, f1, f2) = (frame(MAC_B, 64, 1), frame(MAC_B, 64, 2), frame(MAC_B, 64, 3));
     prod.push(0, &tx_item(0, &f0));
@@ -289,7 +291,7 @@ fn full_nic_keeps_the_frames() {
     let s = scene();
     let a = attach(&s);
     let tx = view(a.tx.1, PAGES);
-    assert!(tx.cap >= 4, "the transmit ring holds {} slots; the test needs 4", tx.cap);
+    assert!(tx.cap() >= 4, "the transmit ring holds {} slots; the test needs 4", tx.cap());
     let mut prod = BytesProducer::new(tx);
     let frames: Vec<_> = (0..4).map(|i| frame(MAC_B, 64, i)).collect();
     for f in &frames {
@@ -369,8 +371,8 @@ fn a_kick_closes_its_batch_when_the_queue_goes_back_to_the_stack_meanwhile() {
     let s = scene();
     let a = attach(&s);
     let tx = view(a.tx.1, PAGES);
-    if tx.cap < 4 {
-        panic!("the transmit ring holds {} slots; the row needs 4", tx.cap);
+    if tx.cap() < 4 {
+        panic!("the transmit ring holds {} slots; the row needs 4", tx.cap());
     }
     let f0 = frame(MAC_B, 64, 1);
     BytesProducer::new(tx).push(0, &tx_item(0, &f0));
@@ -572,7 +574,7 @@ fn count_wake() {
 }
 
 /// eth1's queue attached with `flags`: the program's end of its transmit ring, and the flags granted.
-fn attach_flags(s: &Scene, flags: u64) -> (Attached, BytesProducer, u64) {
+fn attach_flags(s: &Scene, flags: u64) -> (Attached, BytesProducer<'static>, u64) {
     azos_drv_api::net::set_tx_kick(count_wake);
     let q = queue_cap(s, 2, 0, CapPerms::RW);
     let (rx, tx) = (region(s, PAGES), region(s, PAGES));
@@ -703,7 +705,7 @@ fn contained_drain_sends_once() {
 }
 
 /// eth1's queue attached with a capability that carries one caveat: the flags granted.
-fn attach_narrowed(s: &Scene, kind: u8, arg: u64) -> (Attached, BytesProducer, u64) {
+fn attach_narrowed(s: &Scene, kind: u8, arg: u64) -> (Attached, BytesProducer<'static>, u64) {
     let q = super::harness::caveated(s.tid, queue_cap(s, 2, 0, CapPerms::RW), kind, arg);
     let (rx, tx) = (region(s, PAGES), region(s, PAGES));
     let mut out = crate::dispatch::SyscallOut::new();
@@ -817,7 +819,7 @@ fn forged_head_ends_attachment() {
     let (a, _tx, _) = attach_flags(&s, nq::ATTACH_NEED_WAKEUP);
     let ring = view(a.tx.1, PAGES);
     // SAFETY: the head word of the test's own mapped ring.
-    unsafe { (*((ring.base + RING_HEAD) as *const AtomicU32)).store(ring.cap + 1, SeqCst) };
+    unsafe { (*((ring.base() + RING_HEAD) as *const AtomicU32)).store(ring.cap() + 1, SeqCst) };
     let _ = crate::nicq::tx_pass();
     assert!(!azos_net::nic_queue::taken(2));
     assert!(crate::nicq::tx_sleep());

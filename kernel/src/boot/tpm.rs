@@ -3,8 +3,9 @@
 //! The TPM 2.0 at boot (Kconfig `TPM`). The driver (`azos_tpm`) is pure: TIS/FIFO against a register file and a clock it is handed. This file finds the TPM, hands over the registers and the clock, and holds the one device.
 //! [`random`] seeds the pool beside virtio-rng and the CPU instruction (`entropy.rs`, Kconfig `ENTROPY_TPM_SOURCE`). Measured boot (`measure.rs`) extends a PCR per stage through [`extend_stage`], in the order learned: kernel, DMA posture, configuration, topology. One `Rule::MeasuredBoot` record per extend.
 //! Kconfig `OTA_FLOOR_TPM_NV`: an NV index holds the epoch floor beside BOOTMETA's (`azos_ota::floor`). Kconfig `SEC_LOG_SEAL_TPM_NV`: an extend index holds the security-log seal anchor (`boot::seclog`). Those indexes, and the key set's floors, are owner-hierarchy indexes with an empty auth value, written only under a policy session over the TPM root's board PCRs (`KEYSTORE_TPM_NV_PCRS`, `azos_tpm::root::Binding`): the floors only where the loader extended PCR 4, the security log also on a weaker binding, recorded. Kconfig `KEYSTORE_TPM_NV`: a 32-byte NV index holds the secret the `tpm_nv` backend derives from ([`install_keystore_root`]; `azos_syscall::keys`).
-//! x86_64: ACPI `TPM2`. Start method 6 is the PC-client TIS window; 7 is the CRB (`azos_tpm::crb`) at the control area, locality registers 0x40 below, buffers where the control area says; 2 and 8 are the CRB with an ACPI start, driven with `START` alone (`_DSM` needs AML). Windows come from the table and the control area (`_CRS` is AML). riscv64 and aarch64: the first `tcg,tpm-tis-mmio` node, its `reg` the TIS window (Kconfig `TPM_TIS_MMIO_DT`); else the first `tcg,tpm_tis-spi` node. `reg` is the chip select, `spi-max-frequency` the clock, bus is Kconfig `TPM_SPI_BUS`. Bytes go through `Spi` (`azos_devif`).
-//! No TPM, no answer, or not a TPM 2.0: every entry point below is a no-op and the boot is unchanged. A later failure costs that stage (counted and printed), not the boot. The boot measures events only after confirming the SHA-256 bank holds its four PCRs.
+//! Kconfig `STOP_STATE_TPM`: an extend index vouches for the stop state on the medium ([`stop_anchor`]).
+//! x86_64: ACPI `TPM2`. Start method 6 is the PC-client TIS window; 7 is the CRB (`azos_tpm::crb`) at the control area, locality registers 0x40 below, buffers where the control area says; 2 and 8 are the CRB with an ACPI start, driven with `START` alone (`_DSM` needs AML). Windows come from the table and the control area (`_CRS` is AML). riscv64 and aarch64: the first `tcg,tpm_tis-spi` node. `reg` is the chip select, `spi-max-frequency` the clock, bus is Kconfig `TPM_SPI_BUS`. Bytes go through `Spi` (`azos_devif`).
+//! No TPM, no answer, or not a TPM 2.0: every entry point below is a no-op and the boot goes on as Kconfig `TPM_ABSENT` says ([`missing`]). A later failure costs that stage (counted and printed), not the boot. The boot measures events only after confirming the SHA-256 bank holds its four PCRs.
 //! The driver polls, bounded by the PTP timeouts. `pause_us` spins on the timebase, before the scheduler runs. A dead TPM costs its timeouts once, then is dropped. `NV_DefineSpace` can take 30 s, once per device, when the floor index is first provisioned.
 
 use azos_decision::{Guard, Rule, Verdict};
@@ -12,9 +13,10 @@ use azos_tpm::gate;
 use azos_tpm::measurement::KernelSource;
 use azos_tpm::tis::{Clock, Tis};
 use azos_tpm::root::Binding;
-use azos_tpm::tpm::{Bound, Tpm, CHAIN_INDEX, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, FLOOR_INDEX, KEY_FLOOR_INDEX};
+use azos_tpm::tpm::{Bound, Tpm, CHAIN_INDEX, COUNTER_INDEX, FLOOR_ANCHOR_INDEX, FLOOR_INDEX, KEY_FLOOR_INDEX, SSH_KEY_COUNTER_INDEX, STOP_ANCHOR_INDEX};
 use azos_tpm::Error;
-use azos_ota::{floor, floor_anchor, key_floor};
+use azos_ota::floor::{self, OnLoss};
+use azos_ota::{floor_anchor, key_floor};
 use azos_arch_api::entropy::CpuCredit;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -41,6 +43,18 @@ pub(crate) fn credit() -> CpuCredit {
         c => c,
     }
 }
+
+/// Kconfig `TPM_ABSENT`.
+const ON_NO_TPM: OnLoss = if azos_limits::TPM_ABSENT_REFUSE {
+    OnLoss::RefuseUpdates
+} else if azos_limits::TPM_ABSENT_RECORD {
+    OnLoss::Record
+} else {
+    OnLoss::GoOn
+};
+
+/// Kconfig `OTA_FLOOR_UNREADABLE`.
+const ON_NO_FLOOR: OnLoss = if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE { OnLoss::RefuseUpdates } else { OnLoss::Record };
 
 const KERNEL_SOURCES: [KernelSource; 3] = [KernelSource::BuildId, KernelSource::LiveText, KernelSource::ImageId];
 
@@ -179,6 +193,8 @@ fn tis_mmio(base: u64) -> Option<Iface> {
 
 /// The TPM, once [`init`] found and started it. A sleeping lock: a command is milliseconds, and the floor's raise runs from the watchdog task, so nothing that must not wait takes it.
 static TPM: Mutex<Option<Tpm<Iface>>> = Mutex::new(None);
+/// The firmware names a TPM, also when [`TPM`] is empty because it does not work or cannot be driven.
+static FOUND: AtomicBool = AtomicBool::new(false);
 
 /// Cleared when the boot cannot confirm SHA-256 covers its PCRs.
 static MEASURE: AtomicBool = AtomicBool::new(true);
@@ -200,6 +216,7 @@ fn probe(_dtb_ptr: usize) -> Option<Probed> {
     use azos_tpm::acpi::{Interface, Tpm2Table};
     let p = azos_arch::firmware::platform::platform();
     let &(_, pa, len) = p.acpi.tables().iter().find(|t| &t.0 == b"TPM2")?;
+    FOUND.store(true, Ordering::Relaxed);
     // ACPI memory is not in the direct map (the PMM keeps the firmware's reserved ranges out). The table is read through an identity alias.
     if !super::map_mmio_region(pa as usize, len as usize) {
         return None;
@@ -275,6 +292,9 @@ fn probe(dtb_ptr: usize) -> Option<Probed> {
                 }
             })
         };
+        if found != DtNode::Other {
+            FOUND.store(true, Ordering::Relaxed);
+        }
         match found {
             DtNode::Window(base) => return Some((tis_mmio(base)?, "device tree tcg,tpm-tis-mmio", None)),
             DtNode::Unusable => {
@@ -293,6 +313,7 @@ fn probe_spi(blob: *const u8) -> Option<Probed> {
     use azos_devif::Spi as _;
     // SAFETY: the pointer is the one the firmware handed the kernel; `dtb_spi_slave` bounds every read by the blob's own header.
     let node = unsafe { azos_dtb::dtb_spi_slave(blob, b"tcg,tpm_tis-spi") }?;
+    FOUND.store(true, Ordering::Relaxed);
     let (bus, cs) = (azos_limits::TPM_SPI_BUS as u8, node.cs as u8);
     let cs_exists = || node.cs <= u32::from(u8::MAX) && azos_drv_bus::spi::spi_detect(bus, cs);
     match azos_tpm::spi::may_probe(azos_drv_bus::spi::SPI_CONTROLLER_DRIVEN, cs_exists) {
@@ -444,10 +465,79 @@ fn firmware_log(tpm: &mut Tpm<Iface>, base: u64, len: u32) {
     }
 }
 
-/// The rollback floors and the security log's anchor and counter, after the entropy step has mixed every boot source: their session salt and keys come from the pool, so earlier they would be read by password.
-pub(crate) fn install_nv() {
-    install_floor();
-    install_seclog();
+/// This image declares a measured boot chain and keeps a floor in the TPM, so the machine it is for has one.
+const EXPECTS_FLOOR: bool = azos_limits::OTA_FLOOR_TPM_NV && azos_limits::KEYSTORE_TPM_CHAIN;
+
+/// [`init`] found no TPM to use. One that is unplugged or held in reset is not a way around what it holds: its floor is as
+/// unreadable as a broken one's, and the stop state is not vouched for.
+fn missing() {
+    if ON_NO_TPM.without_tpm(EXPECTS_FLOOR.then_some(ON_NO_FLOOR)).apply() {
+        let receipt = azos_decision::record_fallback(Guard::TpmMissing, Verdict::Refuse, [super::isa::ISA_CODE, u64::from(EXPECTS_FLOOR), 0]);
+        kprintln!("[TPM] none answers: the boot is not measured{}{}, receipt {}",
+            if EXPECTS_FLOOR { ", this image expects one" } else { "" }, updates_note(), receipt);
+    }
+    install_stop_anchor();
+}
+
+fn updates_note() -> &'static str {
+    if floor::updates_refused() { " and takes no update" } else { "" }
+}
+
+/// A floor of this build is in an index that cannot be read.
+fn floor_unreadable(index: u32, why: Error) {
+    let _ = ON_NO_FLOOR.apply();
+    let receipt = azos_decision::record_fallback(Guard::FloorUnreadable, Verdict::Refuse,
+        [super::isa::ISA_CODE, u64::from(index), error_code(why)]);
+    azos_records::kerr!("[TPM] floor index {:#010x} is lost to this boot ({:?}): the volume's floor holds alone{}, receipt {}",
+        index, why, updates_note(), receipt);
+}
+
+/// The stop state's index and the security log's anchor and counter, after the entropy step has mixed every boot source: their session salt and keys come from the pool, so earlier they would be read by password. `started`: what [`init`] returned. The SSH key's step runs also without a TPM that works.
+pub(crate) fn install_nv(started: bool) {
+    if started {
+        install_stop_anchor();
+        install_seclog();
+    } else {
+        missing();
+    }
+    install_ssh_key_counter(started);
+}
+
+fn next_ssh_key_change() -> Option<u64> {
+    match with(|t| sealed(t, "SSH key", |s| s.open_counter_increment(SSH_KEY_COUNTER_INDEX)))? {
+        Ok(n) => Some(n),
+        Err(e) => {
+            azos_records::kerr!("[TPM] SSH key: its change could not be counted ({:?})", e);
+            None
+        }
+    }
+}
+
+/// Count the changes of the first user's SSH key, so that no old copy of the disk brings a removed one back. The first
+/// count is made here: 0 is the number of a key set on a machine with no TPM, and opens on no other. While the TPM does not
+/// answer no key is good and none can be set.
+fn install_ssh_key_counter(started: bool) {
+    use azos_syscall::first_user::{changes, install_changes, Changes};
+    if !azos_limits::CONSOLE_FIRST_USER {
+        return;
+    }
+    let answer = with(|t| {
+        t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[])?;
+        sealed(t, "SSH key", |s| match s.counter_read(SSH_KEY_COUNTER_INDEX)? {
+            0 => s.open_counter_increment(SSH_KEY_COUNTER_INDEX),
+            n => Ok(n),
+        })
+    });
+    if let Some(Err(e)) = &answer {
+        azos_records::kerr!("[TPM] SSH key: NV index {:#010x} cannot be defined or read ({:?})", SSH_KEY_COUNTER_INDEX, e);
+    }
+    let said = changes(FOUND.load(Ordering::Relaxed), started, answer.and_then(Result::ok));
+    match said {
+        Changes::Counted(n) => kprintln!("[TPM] SSH key: NV index {:#010x} counts its changes, at {}", SSH_KEY_COUNTER_INDEX, n),
+        Changes::Silent => azos_records::kerr!("[TPM] SSH key: the TPM does not say which key is the last: the first user's logs nobody in"),
+        Changes::NoTpm => {}
+    }
+    install_changes(said, next_ssh_key_change);
 }
 
 /// Orderly power-off or reboot (`azos_syscall::handlers::orderly_storage_down`, devices hook): `TPM2_Shutdown(STATE)`, so the next `Startup(CLEAR)` does not count an unorderly shutdown toward dictionary-attack lockout. The TPM leaves [`TPM`] first. Bounded by the command timeouts; power-off continues either way.
@@ -832,48 +922,103 @@ fn install_key_floors(binding: &Binding) {
                 KEY_FLOOR_INDEX[0], now[0], now[1], now[2],
                 if undeletable { " (undeletable)" } else { ", ADVISORY: owner-hierarchy indexes" });
         }
-        Some(Err(e)) => azos_records::kerr!(
-            "[TPM] key set floors: the NV indexes cannot be provisioned or read ({:?}): BOOTMETA's floors hold alone", e),
+        Some(Err(e)) => floor_unreadable(KEY_FLOOR_INDEX[0], e),
         None => {}
     }
 }
 
+/// The anchor's value is still in an index bound to the PCR values of an earlier loader or kernel.
+static ANCHOR_MOVED: AtomicBool = AtomicBool::new(false);
+
 static ANCHOR: floor_anchor::Backend = floor_anchor::Backend {
-    read: || chain_value(FLOOR_ANCHOR_INDEX, "floor anchor"),
+    read: anchor_value,
     extend: |data| chain_extend(FLOOR_ANCHOR_INDEX, "floor anchor", data),
+    moved: || ANCHOR_MOVED.load(Ordering::Acquire),
+    renew: anchor_renew,
 };
 
-/// The extend index that vouches for the floors in `FLOORS.A`/`.B`; any failure leaves BOOTMETA's alone.
-fn install_floor_anchor(binding: &Binding) {
+fn anchor_value() -> Option<[u8; 32]> {
     let r = with(|t| {
-        binding.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain)?;
-        sealed(t, "floor anchor", |s| s.chain_read_adopted(FLOOR_ANCHOR_INDEX, binding))
+        if !ANCHOR_MOVED.load(Ordering::Acquire) {
+            return sealed(t, "floor anchor", |s| s.chain_read(FLOOR_ANCHOR_INDEX));
+        }
+        let binding = read_binding(t)?;
+        let now = sealed(t, "floor anchor", |s| s.chain_carried(FLOOR_ANCHOR_INDEX, &binding))?.ok_or(Error::Integrity)?;
+        ANCHOR_MOVED.store(now.moved, Ordering::Release);
+        Ok(now.value)
+    });
+    match r? {
+        Ok(value) => Some(value),
+        Err(e) => {
+            floor_unreadable(FLOOR_ANCHOR_INDEX, e);
+            None
+        }
+    }
+}
+
+/// Bind the anchor to this boot. Only for floors that its old value vouched for, or a repair by hand.
+fn anchor_renew(data: &[u8; 32]) -> bool {
+    let r = with(|t| {
+        let binding = read_binding(t)?;
+        sealed(t, "floor anchor", |s| s.chain_rebind(FLOOR_ANCHOR_INDEX, &binding, data))
     });
     match r {
-        Some(Ok((_, kind))) => {
-            floor_anchor::install(&ANCHOR);
-            kprintln!("[TPM] OTA floor anchor: NV index {:#010x}{}", FLOOR_ANCHOR_INDEX,
-                if kind == azos_tpm::tpm::Adopted::Undeletable { " (undeletable)" } else { ", ADVISORY: an owner-hierarchy index" });
+        Some(Ok(())) => {
+            ANCHOR_MOVED.store(false, Ordering::Release);
+            kprintln!("[TPM] OTA floor anchor: NV index {:#010x}: the bound PCRs changed, defined again over the same floors", FLOOR_ANCHOR_INDEX);
+            true
         }
-        Some(Err(e)) => azos_records::kerr!(
-            "[TPM] OTA floor anchor: NV index {:#010x} cannot be provisioned or read ({:?}): BOOTMETA's version, \
-             issue and module floors hold alone", FLOOR_ANCHOR_INDEX, e),
+        Some(Err(e)) => {
+            anchor_frozen(e);
+            false
+        }
+        None => false,
+    }
+}
+
+/// The anchor stays with an earlier loader or kernel. Nothing is lost, so the boot still takes updates.
+fn anchor_frozen(why: Error) {
+    let receipt = azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 2, u64::from(FLOOR_ANCHOR_INDEX)]);
+    azos_records::kwarn!("[TPM] OTA floor anchor: NV index {:#010x}: the bound PCRs changed and it cannot be defined again ({:?}), receipt {}",
+        FLOOR_ANCHOR_INDEX, why, receipt);
+}
+
+/// The extend index that vouches for the floors in `FLOORS.A`/`.B`. After an update of the loader or the kernel its value is
+/// still read here; the volume's files are checked against it, and it is defined again, once `/fat` is mounted
+/// (`azos_ota::ota_load_held_floors`).
+fn install_floor_anchor(binding: &Binding) {
+    use azos_tpm::tpm::Adopted;
+    let r = with(|t| {
+        let found = sealed(t, "floor anchor", |s| s.chain_carried(FLOOR_ANCHOR_INDEX, binding))?;
+        if let Some(c) = found.filter(|c| c.moved) {
+            return Ok((true, if c.fixed { Adopted::Undeletable } else { Adopted::Owner }));
+        }
+        binding.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain)?;
+        sealed(t, "floor anchor", |s| s.chain_read_adopted(FLOOR_ANCHOR_INDEX, binding)).map(|(_, kind)| (false, kind))
+    });
+    match r {
+        Some(Ok((moved, kind))) => {
+            ANCHOR_MOVED.store(moved, Ordering::Release);
+            floor_anchor::install(&ANCHOR);
+            kprintln!("[TPM] OTA floor anchor: NV index {:#010x}{}{}", FLOOR_ANCHOR_INDEX,
+                if kind == Adopted::Undeletable { " (undeletable)" } else { ", ADVISORY: an owner-hierarchy index" },
+                if moved { ", of an earlier loader or kernel" } else { "" });
+        }
+        Some(Err(e)) => floor_unreadable(FLOOR_ANCHOR_INDEX, e),
         None => {}
     }
 }
 
 /// Define the floor's NV index (once), read it, and install it as the OTA floor's second home. The indexes are bound to the board PCRs; with no loader measurement in them nothing defines an index, and BOOTMETA's floor holds alone, as it does after any failure.
-fn install_floor() {
-    use azos_records::{kerr, kwarn};
+/// With no TPM in use it does nothing: [`missing`] has spoken.
+pub(crate) fn install_floor() {
+    use azos_records::kwarn;
     if !azos_limits::OTA_FLOOR_TPM_NV {
         return;
     }
     let binding = match with(read_binding) {
         Some(Ok(b)) => b,
-        Some(Err(e)) => {
-            kerr!("[TPM] OTA rollback floor: the PCR binding cannot be read ({:?}): not used, the volume's floor holds alone", e);
-            return;
-        }
+        Some(Err(e)) => return floor_unreadable(FLOOR_INDEX, e),
         None => return,
     };
     let g = gate::floor_gate(&binding, azos_limits::KEYSTORE_TPM_CHAIN);
@@ -882,6 +1027,10 @@ fn install_floor() {
             [super::isa::ISA_CODE, u64::from(FLOOR_INDEX), u64::from(bound_mask())]);
         kwarn!("[TPM] OTA rollback floor: PCR mask {:#08x} has {}: no NV index is defined, the volume's floor holds alone, \
                 receipt {}", bound_mask(), vacuous_why(&binding, g), receipt);
+        // The image declares a measured chain and this boot has none, so an index may hold a floor nobody can use now.
+        if g == gate::Gate::Unmeasured {
+            floor_unreadable(FLOOR_INDEX, Error::BadApproval);
+        }
         return;
     }
     if cfg!(feature = "key-rotation") {
@@ -905,17 +1054,8 @@ fn install_floor() {
                 azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
             }
         }
-        Some(Err(Error::NvMismatch)) => kerr!(
-            "[TPM] OTA rollback floor: NV index {:#010x} exists and is not ours (attributes, size or \
-             policy differ: a password index of an earlier build, or other PCRs): not used, the volume's floor holds alone",
-            FLOOR_INDEX),
-        Some(Err(Error::Integrity)) => {
-            let receipt = azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 1, u64::from(FLOOR_INDEX)]);
-            kerr!("[TPM] OTA rollback floor: the answers about its index are not the TPM's: not used, the volume's floor holds alone, receipt {}", receipt);
-        }
-        Some(Err(e)) => kerr!(
-            "[TPM] OTA rollback floor: the NV index cannot be provisioned or read ({:?}): not used, \
-             the volume's floor holds alone", e),
+        // `NvMismatch`: the index is not ours, such as a password index of an earlier build.
+        Some(Err(e)) => floor_unreadable(FLOOR_INDEX, e),
         None => {}
     }
 }
@@ -950,6 +1090,99 @@ static CHAIN: super::seclog::Hw = super::seclog::Hw {
     extend: |data| chain_extend(CHAIN_INDEX, "security log", data),
     read: || chain_value(CHAIN_INDEX, "security log"),
 };
+
+/// This boot has an index for the stop state, usable or not.
+static STOP_ANCHOR: AtomicBool = AtomicBool::new(false);
+/// The definition [`stop_anchor`] reads is the one this boot's binding makes.
+static STOP_ANCHOR_OURS: AtomicBool = AtomicBool::new(false);
+
+/// Define or adopt the index that vouches for the stop state, under the floors' gate. An image that declares no measured
+/// chain has none. With one declared, whatever keeps the index from being read starts the boot latched.
+fn install_stop_anchor() {
+    if !azos_limits::STOP_STATE_TPM || !azos_limits::KEYSTORE_TPM_CHAIN {
+        return;
+    }
+    STOP_ANCHOR.store(true, Ordering::Release);
+    match stop_anchor_provision(Binding::provision) {
+        Ok(_) => kprintln!("[TPM] stop state: NV index {:#010x} vouches for it", STOP_ANCHOR_INDEX),
+        Err(e) => azos_records::kwarn!("[TPM] stop state: NV index {:#010x} cannot be used ({:?}): the machine starts latched",
+            STOP_ANCHOR_INDEX, e),
+    }
+}
+
+type Provision = fn(&Binding, &mut Tpm<Iface>, u32, Bound) -> Result<azos_tpm::tpm::Adopted, Error>;
+
+fn stop_anchor_provision(how: Provision) -> Result<[u8; 32], Error> {
+    let value = with(|t| {
+        let binding = read_binding(t)?;
+        if gate::floor_gate(&binding, azos_limits::KEYSTORE_TPM_CHAIN) != gate::Gate::Admit {
+            return Err(Error::BadApproval);
+        }
+        how(&binding, t, STOP_ANCHOR_INDEX, Bound::Chain)?;
+        sealed(t, "stop state", |s| s.chain_read_adopted(STOP_ANCHOR_INDEX, &binding)).map(|(value, _)| value)
+    }).unwrap_or(Err(Error::NoDevice))?;
+    STOP_ANCHOR_OURS.store(true, Ordering::Release);
+    Ok(value)
+}
+
+/// What vouches for the recorder's stop state (`azos_actuation::logger::Anchor`).
+pub(crate) fn stop_anchor() -> azos_actuation::logger::Anchor {
+    use azos_actuation::logger::Anchor;
+    if !STOP_ANCHOR.load(Ordering::Acquire) {
+        return Anchor::None;
+    }
+    let ours = STOP_ANCHOR_OURS.load(Ordering::Acquire);
+    ours.then(|| chain_value(STOP_ANCHOR_INDEX, "stop state")).flatten().map_or(Anchor::Lost, Anchor::Value)
+}
+
+pub(crate) fn stop_anchor_extend(data: &[u8; 32]) -> bool {
+    chain_extend(STOP_ANCHOR_INDEX, "stop state", data)
+}
+
+/// The operator released a machine that started latched for a lost index: define it again under this boot's PCRs.
+pub(crate) fn stop_anchor_renew() -> Option<[u8; 32]> {
+    match stop_anchor_provision(Binding::renew) {
+        Ok(value) => Some(value),
+        Err(e) => {
+            static SAID: AtomicBool = AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                azos_records::kwarn!("[TPM] stop state: NV index {:#010x} cannot be defined again ({:?}): each start of this machine \
+                    is latched and takes a release", STOP_ANCHOR_INDEX, e);
+            }
+            None
+        }
+    }
+}
+
+/// The task that brings the stop state's index up to the medium. It alone waits for the TPM: a stop is written, and reported
+/// durable, without it.
+pub(crate) fn create_stop_vouch_task() {
+    if STOP_ANCHOR.load(Ordering::Acquire) {
+        azos_sched::task_create("stop-vouch", stop_vouch_task, 0, azos_limits::LOG_FLUSHER_PRIORITY as u32);
+    }
+}
+
+fn stop_vouch_task(_: usize) {
+    use azos_actuation::logger::{stop_state_vouch, stop_state_vouch_requests, stop_state_vouch_wait, VouchStep};
+    let mut tries = 0u32;
+    loop {
+        let seen = stop_state_vouch_requests();
+        match stop_state_vouch() {
+            VouchStep::Again => {}
+            VouchStep::Idle => {
+                tries = 0;
+                stop_state_vouch_wait(seen);
+            }
+            VouchStep::Retry => {
+                let end = azos_time::now() + (azos_time::TIMER_FREQ << tries);
+                tries = (tries + 1).min(6);
+                while azos_time::now() < end {
+                    azos_sched::task_block(azos_sched::WaitReason::Timer(end));
+                }
+            }
+        }
+    }
+}
 
 /// Define the anchor's extend index and the counter (once), read both, and install them as the security log's seal. Both are bound to the board PCRs: with none measured by anything external the binding is advisory (recorded), and refused where Kconfig `KEYSTORE_TPM_NV_VACUOUS_REFUSE` holds. Any failure leaves the log forward-only, and its anchor record says why.
 fn install_seclog() {

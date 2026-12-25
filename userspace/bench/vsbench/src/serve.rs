@@ -7,6 +7,21 @@ use azos_libsys as sys;
 
 use crate::ipc_proto::{frame, port, ring, v2, IPC_SENTINEL};
 
+/// What `make` finds in the first `bytes` of the client's region, mapped here for good, or the refusal's word.
+fn shared<T>(cap: azos_libsys::HandleWord, bytes: usize, make: fn(sys::SharedMap<'static>) -> Option<T>) -> Result<T, isize> {
+    let base = sys::mem::map(cap).map_err(|e| e.word())?;
+    // SAFETY: the client sized its region by the same constant, and this program's profile has no call that would tell its size.
+    // Nothing here unmaps it, and only the two sides' rings touch it.
+    unsafe { sys::SharedMap::from_mapping(base.as_ptr() as usize, bytes) }.and_then(make).ok_or(-1)
+}
+
+fn answer_of<T>(setup: u64, made: &Result<T, isize>) -> u64 {
+    match made {
+        Ok(_) => setup.wrapping_add(1),
+        Err(e) => *e as u64,
+    }
+}
+
 /// Serve until the sentinel or `bound` exchanges.
 /// `SYS_IPC_REPLY_ACCEPT` answers one request and takes the next in one crossing, so a round trip is two traps. Reply and accept as two calls would add a trap the published numbers do not include.
 pub fn serve_loop(bound: u64) -> ! {
@@ -26,22 +41,15 @@ pub fn serve_loop(bound: u64) -> ! {
         let w = req.words[0];
         // Ring lanes. The page capability arrived moved, in `a5`. Map it, answer, serve until the client stops, then take fast calls again.
         if w == ring::RING_SETUP {
-            let va = sys::call_error::word_of(sys::mem::map(req.moved_cap));
-            let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
-            let _ = sys::ipc::reply(req.handle, [first, 0, 0, 0]);
-            if va > 0 { ring_serve(va as usize); }
+            let rings = shared(req.moved_cap, 2 * ring::RING_RESP_OFFSET, ring::ring_pair);
+            let _ = sys::ipc::reply(req.handle, [answer_of(w, &rings), 0, 0, 0]);
+            if let Ok((req, resp)) = rings { ring_serve(&req, &resp); }
             continue;
         }
         if w == frame::FRAME_SETUP {
-            let va = sys::call_error::word_of(sys::mem::map(req.moved_cap));
-            let mut p = None;
-            if va > 0 {
-                let r = sys::SpscBytes { base: va as usize, cap: frame::FRAME_RING_SLOTS, slot_bytes: frame::FRAME_SLOT_BYTES };
-                p = Some(sys::BytesProducer::new(r));
-            }
-            let first = if va > 0 { w.wrapping_add(1) } else { va as u64 };
-            let _ = sys::ipc::reply(req.handle, [first, 0, 0, 0]);
-            if let Some(p) = p { frame_produce(p, req.words[1]); }
+            let p = shared(req.moved_cap, frame::FRAME_RING_BYTES, frame::frame_ring).map(sys::BytesProducer::new);
+            let _ = sys::ipc::reply(req.handle, [answer_of(w, &p), 0, 0, 0]);
+            if let Ok(p) = p { frame_produce(p, req.words[1]); }
             continue;
         }
         if w == port::PORT_SETUP {
@@ -123,27 +131,25 @@ fn port_serve() {
 }
 
 /// Ring lanes: pop a request and answer as its tag says.
-fn ring_serve(base: usize) {
-    let req = sys::SpscRing { base, cap: ring::RING_CAP };
-    let resp = sys::SpscRing { base: base + ring::RING_RESP_OFFSET, cap: ring::RING_CAP };
+fn ring_serve(req: &sys::SpscRing<'_>, resp: &sys::SpscRing<'_>) {
     let mut st = sys::RingStats::default();
     let (mut items, mut ops0) = (0u64, 0u64);
     loop {
-        let v = sys::ring_pop(&req, &mut st);
+        let v = sys::ring_pop(req, &mut st);
         match v >> 56 {
-            ring::TAG_PING => sys::ring_push(&resp, v.wrapping_add(1), &mut st),
+            ring::TAG_PING => sys::ring_push(resp, v.wrapping_add(1), &mut st),
             ring::TAG_STREAM => {
                 if items == 0 { ops0 = st.waits + st.wakes; }
                 items += 1;
             }
             ring::TAG_STREAM_END => {
                 let ops = (st.waits + st.wakes).saturating_sub(ops0);
-                sys::ring_push(&resp, (items << 32) | (ops & 0xFFFF_FFFF), &mut st);
-                sys::ring_push(&resp, hart(), &mut st);
+                sys::ring_push(resp, (items << 32) | (ops & 0xFFFF_FFFF), &mut st);
+                sys::ring_push(resp, hart(), &mut st);
                 items = 0;
             }
             ring::TAG_STOP => {
-                sys::ring_push(&resp, ring::RING_STOP_ACK, &mut st);
+                sys::ring_push(resp, ring::RING_STOP_ACK, &mut st);
                 return;
             }
             _ => {}
@@ -174,7 +180,7 @@ fn frame_produce(mut p: sys::BytesProducer, n: u64) {
         };
         if r == sys::Publish::Wake {
             st.wakes += 1;
-            let _ = sys::futex::wake(p.ring().base, 1);
+            let _ = sys::futex::wake(p.ring().base(), 1);
         }
         i += 1;
     }

@@ -8,14 +8,15 @@
 //! `ET_DYN` carries only its machine's `R_*_RELATIVE` (RISC-V 3, AArch64
 //! 1027, x86_64 8), as an `Elf64_Rela` or a `DT_RELR` entry, each on a word of a writable segment. The loader may
 //! place it anywhere below `USER_LOW_MAX` ([`elf_bounds::aslr_steps`]) and relocates it
-//! itself ([`elf_bounds::apply_relocs`]). An image that names a system image is not moved.
+//! itself ([`elf_bounds::apply_relocs`]). An image that names a system image is moved in two blocks: its own, and the one
+//! that goes with the system image ([`elf_bounds::Slide`]).
 //! `ET_EXEC` loads where it was linked, is never relocated, and
 //! cannot use a system image. Anything else is refused
 //! ([`elf_bounds::check_native_layout`], [`elf_bounds::check_relocs`]).
 //!
 //! A foreign `ET_DYN` (a static PIE, linked from address 0) is loaded at the
 //! fixed base the Linux personality names, every address of the image shifted
-//! by it ([`elf_bounds::load_bias`]); the program relocates itself.
+//! by it ([`elf_bounds::load_slide`]); the program relocates itself.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -65,7 +66,7 @@ pub fn image_aux(elf: &[u8], pagesz: u64) -> Option<ImageAux> {
 }
 
 /// [`image_aux`] for an image loaded `bias` bytes above where it is linked
-/// ([`elf_bounds::load_bias`]): the program headers and the entry shift by it.
+/// ([`elf_bounds::load_slide`]): the program headers and the entry shift by it.
 pub fn image_aux_at(elf: &[u8], pagesz: u64, bias: u64) -> Option<ImageAux> {
     if elf.len() < 64 || &elf[0..4] != b"\x7fELF" || elf[4] != 2 || elf[5] != 1 {
         return None;

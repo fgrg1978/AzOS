@@ -160,9 +160,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
             // No reset: a robot or drone may be mid-motion, and the running code is fine.
             let last_good = boot_meta.last_good;
             if last_good != active_slot && azos_ota::ota_verify_slot(last_good) {
-                let mut new_meta = boot_meta;
-                new_meta.active_slot = last_good;
-                if azos_ota::ota_commit_slot_choice(&new_meta).is_ok() {
+                if azos_ota::ota_choose_next_slot(last_good).is_ok() {
                     azos_records::kerr!("[OTA] ERROR: switching NEXT boot to slot {} \
                                (last_good, CRC verified) — slot {} keeps \
                                running for the rest of this boot but will \
@@ -173,9 +171,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
             } else if azos_ota::ota_verify_slot(azos_ota::SLOT_R) {
                 // Last candidate is slot R. It verifies only if `image_size_r` and `image_crc_r` are set.
                 // R is factory-flashed; this tree never writes those fields. Steer the next boot, do not reset.
-                let mut new_meta = boot_meta;
-                new_meta.active_slot = azos_ota::SLOT_R;
-                if azos_ota::ota_commit_slot_choice(&new_meta).is_ok() {
+                if azos_ota::ota_choose_next_slot(azos_ota::SLOT_R).is_ok() {
                     azos_records::kerr!("[OTA] ERROR: switching NEXT boot to slot R \
                                (recovery, CRC verified) — slot {} keeps \
                                running for the rest of this boot but will \
@@ -265,30 +261,23 @@ pub(crate) fn boot_validate_and_verify_slots() {
         // Two extra image reads and Ed25519 checks: inside the enforced cfg, after the refusal.
         {
             let others = azos_ota::secure_boot_verify_other_slots(active_slot);
-            let mut meta = azos_ota::ota_read_boot_meta();
-            let before = meta.bad_slots;
             for (i, verdict) in others.iter().enumerate() {
                 let slot = i as u8;
                 if let Some((trust, reason)) = verdict {
                     kprintln!("[SECURE-BOOT] Slot {} (inactive) signature: {} ({})",
                         azos_ota::ota_slot_char(slot),
                         trust.as_str(), reason.as_str());
-                    // Only `Failed` brands a slot. `Unverified` includes a missing `.SIG`, an uninstalled slot.
-                    if *trust == azos_ota::BootTrust::Failed {
-                        meta.mark_slot_bad(slot);
-                    }
                 }
             }
-            if meta.bad_slots != before {
-                if azos_ota::ota_commit_slot_choice(&meta).is_ok() {
-                    kprintln!("[SECURE-BOOT] unfit slot(s) recorded, mask {:#04x} — \
-                               a rollback will not select them",
-                        meta.bad_slots);
-                } else {
-                    azos_records::kerr!("[SECURE-BOOT] FAILED: unfit mask {:#04x} did not \
-                               reach the volume",
-                        meta.bad_slots);
-                }
+            // Only `Failed` brands a slot. `Unverified` includes a missing `.SIG`, an uninstalled slot.
+            let failed = others.iter().zip(0u8..)
+                .filter(|(verdict, _)| matches!(verdict, Some((azos_ota::BootTrust::Failed, _))))
+                .map(|(_, slot)| slot);
+            match azos_ota::ota_mark_slots_bad(failed) {
+                Ok(None) => {}
+                Ok(Some(mask)) => kprintln!("[SECURE-BOOT] unfit slot(s) recorded, mask {:#04x} — \
+                               a rollback will not select them", mask),
+                Err(why) => azos_records::kerr!("[SECURE-BOOT] FAILED: the unfit slot(s) did not reach the volume: {:?}", why),
             }
         }
     }

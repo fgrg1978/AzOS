@@ -21,12 +21,20 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `SYSIMAGE_NOTE_TYPE`: the last word of the descriptor, zero until now, is the length of the program's own copy of the system
+  image's writable data. The loader moves the image and that copy as one block, and the rest of the program apart. The length of
+  the descriptor does not change.
 - `a1` of `SYS_IPC_REPLY` is `*mut MsgDesc` and `a1` of `SYS_SPAWN_EX` is `*mut SpawnReq`. After a failed call, reply or
   spawn the kernel writes the new handle of each capability that came back over its entry, and answers `Fault` when it
   cannot (it closes them). No layout changes.
 
 ### Added
 
+- `invoke::op_shape` and `invoke::Word`: what each word of an op is (a value, a length, the address of what the op reads or writes),
+  from which `op_words` counts. `invoke::MEMOBJ_INFO_BYTES`: the size of what `MEMOBJ_ACQUIRE` writes. No op, number or layout
+  changes.
+- `ABI` 1.4: `keys_ops::op::SSH_KEY` (19), the first user's SSH key, and `DEVICE_ANSWER` (20), an administrator's answer about a
+  USB device, both in `LOGIN_OPS`. An older kernel answers that it does not know the op.
 - `ABI` 1.3: `fs::OpenFlags::DETACHED` and `ushell::STOP_WITHDRAW`. An older kernel answers `Invalid` to both.
 - `STATUS_VERSION` 1.6: `Status::TooDeep` (60) and `CapError::TooDeep`: a chain of capabilities takes no more links; it was
   `TableFull`.
@@ -49,6 +57,9 @@ with its minor raised. The tree-wide changelog is
 - `reserved`: places kept on the frozen surfaces, refused until served (`Documentation/abi.md`, "Places kept"). No version
   changes. `op_class::node::SEND_SEALED` (13) and `UNDO` (14). Also `PLACE_REMOTE`, `CAP_REVOKE_REMOTE` and the reasons a
   shared ring is closed (`CLOSED_*`); a reader takes any revoke answer but 0 as not ended.
+- `reserved`: the outcome of a reply has three bits (`OUTCOME_HELD`, `OUTCOME_RELEASED`, `OUTCOME_DROPPED`), and the place of a
+  server three (`PLACE_GUEST`). `ACTION_RECORD_KIND`, `STEP_RECORD_KIND` and the fields of the two records, `BUDGET_RATE`, and
+  the `keys` op numbers of `secret_op`. All are refused or 0; no version changes.
 - `STATUS_VERSION` 1.5: `call_error::SpawnError::Isa` and the six fault kinds below. `ABI` 1.1: `time::counter_hz`, and the
   numbers below that the syscall table, `SYS_INVOKE` and `cap` gain. A program built against 1.1 is refused by a kernel of 1.0.
 - `call_error::SpawnError::Isa` (`IsaFeature`): the image's `e_flags` ask for something the machine
@@ -89,6 +100,9 @@ with its minor raised. The tree-wide changelog is
 - `SPAWN_REQ_MIN_SIZE`, `STARTUP_MIN_SIZE` (64) and `MSG_MIN_SIZE` (320) are numbers, not the current size of their struct. A
   reader of `SpawnReq` or `StartupBlock` takes the fixed fields of the minor the header declares, so a field added at the
   end refuses no program built before it and is never read from its tail.
+- `MapFlags::GUARDS` (32) on `SYS_MO_MAP`: the first and the last page of the range are held and never mapped, not charged,
+  and go with the unmap of the range. A native task's hint is read when it is the break. The addresses a task unmaps are
+  handed out again after a quarantine (before: never).
 - `TASKINFO_PMM_SNAPSHOT`: `DOMAIN_TASKINFO` names `w2`; that bit asks a `PMM_COUNTERS` kernel for its console snapshot of
   the allocator counters, which no other call prints, and any other bit is `Invalid`.
 - The kind `Net` (11): `ty::NET`, the network authority of a topology row, its constructors `NET_CONNECT`, `NET_LISTEN` and
@@ -167,6 +181,9 @@ with its minor raised. The tree-wide changelog is
   the capability it was made with, not with the thread.
 - `QUEUE_NICQ_FILTER` (`Queue` op 7, class `FILTER_STEER`): the multicast
   groups a taken queue receives.
+- `NODE_MKDIRAT` is 0x6514, of `CLASS_FS_OPEN` beside the open that makes a file; it was 0x6614, of `CLASS_FS_MUTATE`
+  (in `RETIRED_OPS`, not reused). A class mask or a pledge can now leave a program the making of directories and take
+  the removing and renaming away.
 - `NODE_READDIR` fills a buffer with records (`fs::DirItem`) from a cookie
   where it answered one entry by its number. No name is cut.
 - `SYS_MO_CREATE` says whose limit refused it: `Quota` for the Domain's share of objects, page

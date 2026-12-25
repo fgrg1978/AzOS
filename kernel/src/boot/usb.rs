@@ -94,7 +94,7 @@ mod host {
     use azos_usb::class::{Registry, UsbClass, UsbClassDirect};
     #[cfg(any(feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     use azos_usb::class::{Claim, Controllers, DeviceFacts, UsbDevice};
-    use azos_usb::hw::{Clock as _, DmaBuf, Memory};
+    use azos_usb::hw::{Clock as _, DmaBuf, Memory, Quarantine};
     #[cfg(feature = "usb-xhci")]
     use super::irq;
     use super::{kregs, KClock, LISTER};
@@ -132,9 +132,8 @@ mod host {
     /// The memory one controller's DMA reaches. Kept when the controller is gone: a class driver may still hold a buffer of it.
     pub(crate) struct Reach {
         domain: &'static dyn DmaDomain,
-        /// The controller went dead without proof that it stopped ([`Memory::quarantine`]).
-        quarantined: core::sync::atomic::AtomicBool,
-        leaked: core::sync::atomic::AtomicU32,
+        /// What the controller still holds if it never confirmed its stop, class buffers included.
+        kept: Quarantine,
     }
 
     /// The controllers that run, by index, each with the highest bus address it can use. A class driver's memory is one of these ([`Memory::aim`]).
@@ -151,7 +150,11 @@ mod host {
         }
 
         fn alloc_region(&self, len: usize, align: usize, mask: u64) -> Option<DmaBuf> {
-            let domain = self.0?.domain;
+            let r = self.0?;
+            if r.kept.is_on() {
+                return None;
+            }
+            let domain = r.domain;
             // `mask` is the bus reach. The domain maps that onto CPU addresses.
             let pa = azos_dma::alloc_below(&DmaPages, domain.cpu_limit(mask), len).ok()?;
             if pa % align as u64 != 0 {
@@ -179,16 +182,15 @@ mod host {
 
         fn quarantine(&self) {
             if let Some(r) = self.0 {
-                r.quarantined.store(true, core::sync::atomic::Ordering::Release);
+                r.kept.enter();
             }
         }
 
         fn free_region(&self, b: DmaBuf) {
-            use core::sync::atomic::Ordering;
             let Some(r) = self.0 else { return };
-            if r.quarantined.load(Ordering::Acquire) {
-                let n = r.leaked.fetch_add(1, Ordering::Relaxed) + 1;
-                azos_records::kwarn!("[USB] {} bytes kept from the dead controller ({} regions so far)", b.len(), n);
+            if r.kept.keep(&b) {
+                let (regions, pages) = r.kept.kept();
+                azos_records::kwarn!("[USB] {} bytes kept: the controller did not confirm its stop ({} regions, {} pages so far)", b.len(), regions, pages);
                 return;
             }
             let pa = azos_mm::addr::virt_to_phys(b.cpu() as usize) as u64;
@@ -454,8 +456,7 @@ mod host {
         let mut slot = alloc::boxed::Box::<Host>::new_uninit();
         let reach: &'static Reach = alloc::boxed::Box::leak(alloc::boxed::Box::new(Reach {
             domain,
-            quarantined: core::sync::atomic::AtomicBool::new(false),
-            leaked: core::sync::atomic::AtomicU32::new(0),
+            kept: Quarantine::new(),
         }));
         let (regs, mem) = (kregs(base), KMem(Some(reach)));
         // Before the controller starts: its first command already interrupts.
@@ -565,7 +566,7 @@ mod host {
         }
         let rid = (f.bdf.bus as u32) << 8 | (f.bdf.device as u32) << 3 | f.bdf.function as u32;
         let domain = azos_dma::registry::domain_for(Some(rid));
-        let window = f.bars.iter().flatten().find(|b| b.index == 0).map_or(0, |b| usize::try_from(b.size).unwrap_or(usize::MAX));
+        let window = usize::try_from(f.bar_len(0)).unwrap_or(usize::MAX);
         let at = azos_pci::path_to(cfg, f.bdf).map_or(At::new(format_args!("")), |p| At::new(format_args!("pci:{p}")));
         let mut lease = Lease::new(route, R::release_quiesced);
         let message = irq::message(cfg, f, &bars, domain, &mut *lease);
@@ -730,6 +731,7 @@ mod host {
         for (k, st) in STATE.lock().iter_mut().enumerate() {
             if let Some(st) = st {
                 st.usb.set_admission(admission(k, &st.at));
+                st.usb.set_approval(azos_limits::USB_APPROVE);
             }
         }
         if STATE.lock().iter().all(|s| s.is_none()) {
@@ -805,7 +807,6 @@ mod host {
     }
 
     /// Wake the `usb` task. A queued transfer moves to the controller on its next turn.
-    #[cfg(any(feature = "usb-xhci", feature = "usb-storage", feature = "usb-net", feature = "usb-uvc", feature = "usb-ring3"))]
     pub(crate) fn usb_kick() {
         let tid = USB_TID.load(core::sync::atomic::Ordering::Acquire);
         if tid != 0 {
@@ -1044,15 +1045,17 @@ mod host {
                     }
                     DATA.fetch_and(!(1 << i), Ordering::AcqRel);
                 }
+                holder.turn(gone, 0, retire, |_| false);
                 let mut usable = 0;
                 for (i, disk) in disks.iter().enumerate().filter(|(i, _)| ready & 1 << i != 0) {
-                    let Some(disk) = disk.filter(|d| settled(i, d)) else { continue };
+                    // Only now: what is left of the old stick, and its volume's sectors, would reach the new one.
+                    let Some(disk) = disk.filter(|d| settled(i, d) && d.accept()) else { continue };
                     usable |= 1 << i;
                     if data_disks::room() && data_disks::add(Bound::Usb(disk)).is_ok() {
                         DATA.fetch_or(1 << i, Ordering::AcqRel);
                     }
                 }
-                holder.turn(gone, usable, retire, |i| disks.get(i).copied().flatten().is_some_and(|d| mount(i, d)));
+                holder.turn(0, usable, || (), |i| disks.get(i).copied().flatten().is_some_and(|d| mount(i, d)));
                 #[cfg(feature = "usb-storage-volume")]
                 HOLDER.store(holder.disk().unwrap_or(usize::MAX), Ordering::Release);
                 for i in (0..DISKS_MAX).filter(|&i| usable & 1 << i != 0 && !is_data(i) && holder.disk() != Some(i)) {
@@ -1407,6 +1410,70 @@ mod host {
         }
     }
 
+    /// An administrator's answer about a waiting device ([`azos_syscall::device_answer::Answer`]).
+    fn answer(device: u64, by: u32, yes: bool) -> u32 {
+        let claim = azos_usb::class::Claim(device);
+        let r = match STATE.lock().iter_mut().flatten().find(|st| st.usb.drives(claim)) {
+            Some(st) => st.usb.answer(claim, by, yes),
+            None => Err(azos_devif::outcome::GONE),
+        };
+        usb_kick();
+        r.err().unwrap_or(azos_devif::outcome::OK)
+    }
+
+    /// Before the hooks are sealed.
+    pub(crate) fn install_answer() {
+        if azos_limits::USB_APPROVE {
+            azos_syscall::device_answer::install(answer);
+        }
+    }
+
+    /// Whether the machine has a keyboard that is let in, and whether it can show a code to one that is not. After the HID driver's lock.
+    #[cfg(feature = "usb-hid")]
+    fn keyboard() -> (bool, bool) {
+        let has = has_keyboard();
+        (has, !has && super::gate::can_ask())
+    }
+
+    /// No driver takes a USB keyboard, so none is asked.
+    #[cfg(not(feature = "usb-hid"))]
+    fn keyboard() -> (bool, bool) {
+        (true, false)
+    }
+
+    /// A keyboard refused for want of a code that only the serial line showed waits for an administrator.
+    #[cfg(feature = "usb-hid")]
+    fn note_unanswered(states: &mut [Option<State>]) {
+        let Some(claim) = super::gate::GATE.lock().take_unanswered() else { return };
+        if let Some(st) = states.iter_mut().flatten().find(|st| st.usb.drives(claim)) {
+            st.usb.code_unanswered(claim);
+        }
+    }
+
+    #[cfg(feature = "usb-hid")]
+    fn has_keyboard() -> bool {
+        #[cfg(feature = "ps2")]
+        if azos_drv_input::ps2::has_keyboard() {
+            return true;
+        }
+        #[cfg(feature = "virtio-input")]
+        if azos_drv_virtio::virtio::input::has_keyboard() {
+            return true;
+        }
+        super::gate::GATE.lock().has_keyboard()
+    }
+
+    /// Show the devices that wait for an answer, and say each once.
+    fn tell_waiting(k: usize, st: &State) {
+        for d in st.usb.devices() {
+            let began = LISTER.lock_irqsave().tell(st.usb.claim_of(d), d);
+            if began {
+                kprintln!("[USB] {:04x}:{:04x} on root port {}{} waits for an administrator, no [usb.*] row names it: {} (usb/hc{}/dev{})",
+                    d.vid_pid() >> 16, d.vid_pid() & 0xffff, d.root_port, Beyond(k), azos_usb::listing::Functions::of(d), k, d.slot - 1);
+            }
+        }
+    }
+
     fn tell_refusals(st: &mut State) {
         // A refusal is a decision record. The console says one was made.
         let refused = st.usb.stats().refused;
@@ -1572,6 +1639,17 @@ mod host {
                 tell_events(k, st);
             }
         }
+        if azos_limits::USB_APPROVE {
+            #[cfg(feature = "usb-hid")]
+            note_unanswered(&mut g[..]);
+            let (has, can_ask) = keyboard();
+            for (k, st) in g.iter_mut().enumerate() {
+                if let Some(st) = st {
+                    st.usb.set_keyboard(has, can_ask);
+                    tell_waiting(k, st);
+                }
+            }
+        }
         let rest = &mut turn.rest;
         for st in g.iter().flatten() {
             rest.due(st.usb.next_deadline_us());
@@ -1618,7 +1696,7 @@ pub(crate) fn inspect_build(
     b: &mut azos_inspect::Builder<'_, '_>,
     parent: azos_inspect::NodeId,
 ) -> Result<(), azos_inspect::Error> {
-    let ids = azos_usb::listing::build(b, parent, controller_runs)?;
+    let ids = azos_usb::listing::build(b, parent, controller_runs, azos_limits::USB_APPROVE)?;
     *TREE.lock_irqsave() = Some(ids);
     Ok(())
 }

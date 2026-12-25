@@ -10,7 +10,7 @@ pub(crate) fn write_start_seed(user_pt: usize, top: usize) -> Option<u64> {
 
     let mut bytes = [0; START_SEED_BYTES];
     let strong = azos_crypto::entropy::fill_any(&mut bytes);
-    let copied = azos_mm::uaccess::copy_out(user_pt, seed_va(top), bytes.as_ptr(), bytes.len());
+    let copied = azos_mm::uaccess::copy_out(user_pt, seed_va(top), &bytes);
     azos_crypto::ct::secure_zero(&mut bytes);
-    copied.then_some((seed_va(top) | if strong { START_SEED_STRONG } else { 0 }) as u64)
+    copied.ok().map(|()| (seed_va(top) | if strong { START_SEED_STRONG } else { 0 }) as u64)
 }

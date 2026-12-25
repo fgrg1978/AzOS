@@ -11,6 +11,7 @@ azos_crng = { path = "../crypto/crng" }
 azos_abi = { path = "../abi" }
 azos_rt_core = { path = "../rt-core" }
 azos_bytepipe = { path = "../bytepipe" }
+azos_rings = { path = "../rings" }
 azos_ualloc = { path = "../../../userspace/lib/ualloc" }
 
 # What a crate inside the std build graph names core by (the layout of every
@@ -21,7 +22,7 @@ core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core
 # Gate canaries (stdrt-tests `tls`): a stack the registry does not know resolves to the main thread's block (`foreign_stack_has_no_block` goes red); any address inside the slot table is believed as a thread pointer (`thread_pointer_is_a_cell` goes red).
 tls-foreign-main-canary = []
 tls-tp-unchecked-canary = []
-rustc-dep-of-std = ["core", "azos_crng/rustc-dep-of-std", "azos_abi/rustc-dep-of-std", "azos_rt_core/rustc-dep-of-std", "azos_bytepipe/rustc-dep-of-std", "azos_ualloc/rustc-dep-of-std"]
+rustc-dep-of-std = ["core", "azos_crng/rustc-dep-of-std", "azos_abi/rustc-dep-of-std", "azos_rt_core/rustc-dep-of-std", "azos_bytepipe/rustc-dep-of-std", "azos_rings/rustc-dep-of-std", "azos_ualloc/rustc-dep-of-std"]
 
 # Standalone like the other ring-3 crates: its host tests live in
 # tests/host/stdrt-tests, which includes the pure modules by path.

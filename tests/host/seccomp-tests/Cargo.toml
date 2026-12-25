@@ -33,10 +33,9 @@ azos_limits = { path = "../../../crates/core/limits" }
 
 [features]
 # Mirror azos_caps's (the pulled-in seccomp.rs): on; off is the native build.
-default = ["personality-foreign", "personality-linux", "lx-server"]
+default = ["personality-foreign", "personality-linux"]
 personality-foreign = []
 personality-linux = []
-lx-server = []
 # Canary: the forking test images list the foreign calls in a native build too.
 native-profile-foreign-canary = []
 # Gate canary (`image_profiles`): the derivation sees `Cap` only as `sys::Cap` or
