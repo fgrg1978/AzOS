@@ -3,7 +3,7 @@
 //! Per deployment profile: what an unseeded pool blocks and what it leaves open. The posture of each preset is read
 //! from the Kconfig resolver, not restated here.
 
-use azos_crypto::seed_policy::{verdict, Posture, Use, Verdict};
+use azos_crypto::seed_policy::{boot_waits, held_console, restart_helps, verdict, wait_in_steps, FLOOR_SEED_WAIT_MS, Posture, Start, Use, Verdict};
 
 const KEYS_ONLY: [(Use, Verdict); 5] = [
     (Use::Key, Verdict::NotYet),
@@ -21,7 +21,8 @@ const CLOSED: [(Use, Verdict); 5] = [
     (Use::Plain, Verdict::Allowed),
 ];
 
-fn postures() -> Vec<(String, Posture)> {
+/// Per preset: ENTROPY_UNSEEDED_FAIL_CLOSED and SYSIMAGE_PLACE_REQUIRE.
+fn presets() -> Vec<(String, bool, bool)> {
     let out = std::process::Command::new("python3")
         .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
         .args(["-c", r#"
@@ -34,7 +35,7 @@ for arch in ("riscv64", "aarch64", "x86_64"):
         k.load_config("config/fragments/arch/" + arch + ".frag")
         name = preset.name.removeprefix("PRESET_").lower()
         k.load_config(f"config/fragments/presets/{name}.frag", replace=False)
-        value = k.syms["ENTROPY_UNSEEDED_FAIL_CLOSED"].str_value
+        value = " ".join(k.syms[s].str_value for s in ("ENTROPY_UNSEEDED_FAIL_CLOSED", "SYSIMAGE_PLACE_REQUIRE"))
         assert seen.setdefault(name, value) == value, (name, arch)
 for name, value in sorted(seen.items()):
     print(name, value)
@@ -46,10 +47,14 @@ for name, value in sorted(seen.items()):
         .expect("utf-8")
         .lines()
         .map(|l| {
-            let (name, value) = l.split_once(' ').expect("name and value");
-            (name.to_string(), Posture::from_fail_closed(value == "y"))
+            let [name, closed, place] = l.split(' ').collect::<Vec<_>>()[..] else { panic!("name and two values: {l}") };
+            (name.to_string(), closed == "y", place == "y")
         })
         .collect()
+}
+
+fn postures() -> Vec<(String, Posture)> {
+    presets().into_iter().map(|(name, closed, _)| (name, Posture::from_fail_closed(closed))).collect()
 }
 
 fn posture_of(name: &str) -> Posture {
@@ -106,6 +111,78 @@ fn other_presets_block_keys_only() {
             blocks_only(&name, &KEYS_ONLY);
             assert_eq!(posture, Posture::KeysOnly, "{name}");
         }
+    }
+}
+
+#[test]
+fn required_place_waits_for_seed() {
+    let of = |name: &str| presets().into_iter().find(|(n, ..)| n == name).unwrap_or_else(|| panic!("no preset {name}"));
+    for name in ["desktop", "server"] {
+        let (_, closed, place) = of(name);
+        assert_eq!((closed, place), (false, true), "{name}");
+        assert!(boot_waits(closed, place), "{name} refuses its images without a seed");
+    }
+    let (_, closed, place) = of("robot");
+    assert!(boot_waits(closed, place), "robot keeps its network off without a seed");
+    assert!(!boot_waits(false, false), "nothing is refused for the boot");
+}
+
+/// A start that would end for a floor which only the seed reads waits longer for it. Another start does not, nor one whose floor
+/// reads as it is, nor a seeded one.
+/// One that is held without a seed waits as long. **Mutants** `floor-seed-wait-short`, `floor-seed-wait-for-all`,
+/// `floor-seed-wait-unasked`, `seed-hold-at-once`: red.
+#[test]
+fn unread_floor_waits_longer() {
+    let wait = |holds, ends, needs, seeded_at: usize| {
+        let mut waited = Vec::new();
+        let seeded = wait_in_steps(50, holds, ends, || needs, |ms| {
+            waited.push(ms);
+            waited.len() == seeded_at
+        });
+        (seeded, waited)
+    };
+    let run = |ends, needs, seeded_at| wait(false, ends, needs, seeded_at);
+    assert_eq!(wait(true, false, false, 2), (true, vec![50, FLOOR_SEED_WAIT_MS]), "the start is held though its seed was near");
+    assert_eq!(run(true, true, 1), (true, vec![50]));
+    assert_eq!(run(true, true, 2), (true, vec![50, FLOOR_SEED_WAIT_MS]), "the seed came late, and the floor is read");
+    assert_eq!(run(true, true, 0), (false, vec![50, FLOOR_SEED_WAIT_MS]), "the wait has an end");
+    assert_eq!(run(true, false, 0), (false, vec![50]), "the floor reads without a seed");
+    assert_eq!(run(false, true, 0), (false, vec![50]), "the start does not end for it");
+}
+
+/// A start without a seed is held where the build says so, and only a person's yes that no seed overtook opens it.
+/// **Mutants** `seed-hold-never`, `seed-hold-seeded-too`, `seed-hold-opens-seeded`: red.
+#[test]
+fn held_start_needs_a_yes() {
+    for (holds, seeded, start) in [(true, false, Start::Held), (true, true, Start::Free), (false, false, Start::Free), (false, true, Start::Free)] {
+        assert_eq!(Start::at_boot(holds, seeded), start, "{holds} {seeded}");
+    }
+    assert_eq!(Start::Held.opened(true), Start::Opened);
+    assert_eq!(Start::Held.opened(false), Start::Held, "it has a seed, and starts again with it");
+    assert_eq!(Start::Free.opened(true), Start::Free);
+}
+
+/// Whoever opens a held start gets the console where the build says so and a person reads it: on a screen, or on a serial line of a
+/// machine whose safe mode runs something. **Mutants** `held-console-unchosen`, `held-console-screen-unseen`,
+/// `held-console-line-alone`, `held-console-line-unseen`: red.
+#[test]
+fn held_console_needs_a_reader() {
+    for screen in [false, true] {
+        for line in [false, true] {
+            for services in [false, true] {
+                assert!(!held_console(false, screen, line, services), "{screen} {line} {services}: names and logs only");
+                assert_eq!(held_console(true, screen, line, services), screen || (line && services), "{screen} {line} {services}");
+            }
+        }
+    }
+}
+
+/// A start whose seed came late is made again only where the next one finds a seed on the disk, or an update on trial gives way. Else
+/// it stays held. **Mutants** `seed-late-restarts-anyway`, `seed-late-trial-stays`: red.
+#[test]
+fn late_seed_makes_no_loop() {
+    for (kept, gives_way, helps) in [(false, false, false), (true, false, true), (false, true, true), (true, true, true)] {
+        assert_eq!(restart_helps(kept, gives_way), helps, "{kept} {gives_way}");
     }
 }
 

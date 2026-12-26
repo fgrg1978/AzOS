@@ -1045,6 +1045,36 @@ fn a_death_during_a_swap_ends_it() {
     crate::cap_store::reset(THIRD);
 }
 
+/// The rebind came after the dead successor's exit hook. Mutants `swap-lost-keeps-dead-server`, `swap-lost-names-freed`.
+#[test]
+fn lost_flip_answers_waiting_calls() {
+    for restarts in [true, false] {
+        let _g = setup();
+        assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
+        let named = endpoint_ref_by_name(b"svc").unwrap();
+        let client = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
+        let anon = endpoint_create(SERVER).unwrap();
+        assert_eq!(endpoint_swap_open(SERVER), 1);
+        assert!(endpoint_named_cap(HEIR, CapPerms::READ, b"svc").is_some());
+        assert_eq!(endpoint_handover_begin_all(SERVER, HEIR), Ok(2));
+        endpoint_orphan_all(HEIR);
+        assert_eq!(endpoint_rebind_all(SERVER, HEIR), Ok(2));
+        assert_eq!(endpoint_dest_for(CLIENT, client), Ok(HEIR), "precondition: a dead server");
+        let _ = glue::drained();
+
+        endpoint_swap_lost(SERVER, HEIR, restarts);
+
+        let mut ended = glue::drained();
+        ended.sort_unstable();
+        let mut want = [named, anon].map(|r| (LAYOUT.idx(r) as usize, PEER_DIED, HEIR));
+        want.sort_unstable();
+        assert_eq!(ended, want, "restarts: {restarts}");
+        let told = if restarts { EndpointCapError::Unserved } else { EndpointCapError::Cap(CapError::Stale) };
+        assert_eq!(endpoint_dest_for(CLIENT, client), Err(told));
+        assert_eq!(endpoint_owner_ref(anon), Err(EndpointCapError::Cap(CapError::Stale)));
+    }
+}
+
 /// Canary: skip the count-out in `CapTable::clear_all` (the `ipc-no-senders-wipe` feature) and the count stays 3 after the wipe.
 #[test]
 fn a_successor_joining_the_domain_counts_its_replaced_senders_out_once() {
@@ -1448,6 +1478,68 @@ fn a_principal_follows_the_task_through_fork_and_exit() {
     endpoint_release_all(SERVER);
     assert_eq!(label::effective(SERVER), 0, "the task's principal and scope go with it");
     assert_eq!(label::principal_of(HEIR), LABEL_AGENT);
+}
+
+/// A spawned program keeps what its starter works on, whatever its own row names it: the request being served, what was
+/// read before, and an agent as the starter. No accept or reply of its own takes them out, and it is in no request.
+/// Mutants `spawn-label-dropped`, `spawn-keeps-only-kept`, `spawn-label-in-request`, `spawn-agent-lost`, `spawn-system-carried`.
+#[test]
+fn spawned_program_keeps_its_starters_data() {
+    let _g = setup();
+    let told = |child| {
+        label::enter(child, 0);
+        label::leave(child);
+        label::effective(child)
+    };
+    label::absorb(SERVER, LABEL_USER);
+    label::enter(SERVER, LABEL_AGENT | LABEL_SYSTEM);
+    label::descend(SERVER, HEIR);
+    label::leave(SERVER);
+    assert!(label::set_principal(HEIR, SERVICE_KIND), "its row names it");
+    assert_eq!(told(HEIR), LABEL_AGENT | LABEL_USER | LABEL_SERVICE, "the program shed what it was started on");
+
+    label::forget(HEIR);
+    assert!(label::set_principal(CLIENT, AGENT_KIND));
+    label::descend(CLIENT, HEIR);
+    assert!(label::set_principal(HEIR, USER_KIND));
+    assert_eq!(told(HEIR), LABEL_AGENT | LABEL_USER, "an agent took another name by starting a program");
+
+    label::forget(HEIR);
+    label::descend(THIRD, HEIR);
+    assert_eq!(told(HEIR), 0, "a starter with no labels gives none");
+    label::enter(HEIR, LABEL_AGENT);
+    label::leave(HEIR);
+    assert_eq!(label::effective(HEIR), 0, "what it serves itself is still a request");
+}
+
+/// A program the kernel starts gets a slot whose last task may have been told of a label after its end.
+/// Mutants `started-on-dead-labels`, `started-on-dead-principal`.
+#[test]
+fn started_program_begins_clean() {
+    let _g = setup();
+    assert!(label::set_principal(SERVER, USER_KIND));
+    label::set_apart(SERVER, true);
+    label::forget(SERVER);
+    label::absorb(SERVER, LABEL_AGENT);
+    assert!(label::set_principal(SERVER, SERVICE_KIND));
+    label::begin(SERVER);
+    assert_eq!(label::effective(SERVER), 0, "a new program works on a dead one's data");
+}
+
+/// The session a login starts is the person's: nothing the login service was working on stays with it, and its row still says
+/// who it is. Mutant `session-keeps-labels`.
+#[test]
+fn login_session_starts_clean() {
+    let _g = setup();
+    label::absorb(SERVER, LABEL_AGENT);
+    label::descend(SERVER, HEIR);
+    label::set_apart(HEIR, true);
+    assert!(label::set_principal(HEIR, USER_KIND));
+    assert_eq!(label::effective(HEIR), LABEL_AGENT | LABEL_USER);
+    label::begin_session(HEIR);
+    assert_eq!(label::effective(HEIR), LABEL_USER);
+    assert!(label::apart(HEIR), "the session lost what its row says");
+    assert_eq!(label::effective(SERVER), LABEL_AGENT, "the login service sheds nothing");
 }
 
 /// **A refused grant's rollback destroys the endpoint it created and no other.** The creator's

@@ -1590,6 +1590,9 @@ const _: () = {
 pub mod senders;
 #[path = "serving.rs"]
 pub mod serving;
+#[cfg(feature = "driver-swap")]
+#[path = "told.rs"]
+pub mod told;
 
 /// Per-task cap table.
 ///
@@ -4452,7 +4455,7 @@ mod tests {
         use core::sync::atomic::Ordering::Relaxed;
         let t = CapTable::empty();
         assert!(t.first.slots.iter().all(|c| c.0.load(Relaxed) == 0));
-        assert!(t.far.iter().all(|p| p.load(Relaxed).is_null()) && t.far_made.load(Relaxed) == 0);
+        assert!(t.far.iter().all(chunk::Link::is_empty) && t.far_made.load(Relaxed) == 0);
         assert!(t.cache.iter().all(|c| c.load(Relaxed) == 0));
         assert!(t.first.ext.iter().all(|c| c.load(Relaxed) == 0));
         assert!(t.first.warrant.iter().all(|w| w.parent.load(Relaxed) == 0 && w.expiry.load(Relaxed) == 0 && w.meta.load(Relaxed) == 0));

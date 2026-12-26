@@ -25,7 +25,7 @@ import subprocess
 import sys
 import time
 
-CHECKS = ("backend", "cap-refusal", "attach", "matmul", "conv1d", "share-refusal", "latency", "done")
+CHECKS = ("backend", "cap-refusal", "attach", "detach-refusal", "matmul", "conv1d", "share-refusal", "latency", "done")
 
 # name: (ACCEL_FEATURES of the program, checks that must be red)
 SCENARIOS = {
@@ -69,6 +69,7 @@ def judge(console):
     need("cap-refusal", number(L, "refused over the Domain cap", "reason") == 7 and number(L, "refused over the Domain cap", "record_reason") == 7,
          "no refusal of an attach over the Domain's cap, or its record does not carry the reason")
     need("attach", has(L, "attached"), "no `attached` line")
+    need("detach-refusal", has(L, "detach refusal counted"), "no count of a refusal with a full completion ring")
     need("matmul", has(L, "matmul ok") and number(L, "matmul ok", "code") == 0, "the matrix multiply did not complete right")
     need("conv1d", has(L, "conv1d ok") and number(L, "conv1d ok", "code") == 0, "the convolution did not complete right")
     need("share-refusal", number(L, "refused over the time share", "code") == 8, "a job over the time share was not refused")
@@ -146,6 +147,7 @@ def run(isa, scenario):
 GOOD = """[ACCEL] backend soft id=1 device_kib=4096
 [ACCEL] refused over the Domain cap reason=7 need=1049600 free=1048576 record_reason=7
 [ACCEL] attached mem=8192 slice_us=4000
+[ACCEL] detach refusal counted
 [ACCEL] matmul ok code=0 latency_us=40
 [ACCEL] conv1d ok code=0
 [ACCEL] refused over the time share code=8
@@ -167,6 +169,7 @@ def self_test():
     expect("good", GOOD, ())
     expect("no refusal", GOOD.replace("refused over the Domain cap", "x"), ("cap-refusal",))
     expect("wrong record reason", GOOD.replace("record_reason=7", "record_reason=2"), ("cap-refusal",))
+    expect("lost detach refusal", GOOD.replace("detach refusal counted", "x"), ("detach-refusal",))
     expect("wrong answer", GOOD.replace("matmul ok", "matmul FAIL"), ("matmul",))
     expect("share not refused", GOOD.replace("code=8", "code=0"), ("share-refusal",))
     expect("no measurement", GOOD.replace("jobs=64", "jobs=0"), ("latency",))

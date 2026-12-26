@@ -5,7 +5,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 32;
+pub const API_LEVEL: u16 = 34;
 
 pub use azos_idl::{Cap, IdlError, Lent, MsgDesc, Reader, Result as IdlResult, Transport, Wire, Writer};
 

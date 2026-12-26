@@ -171,7 +171,7 @@ fn call_sites_feed_the_log() {
 #[test]
 fn chain_finishes_after_stages() {
     const SCHED_INIT: &str = include_str!("../../../../kernel/src/boot/sched_init.rs");
-    let topology = SCHED_INIT.find("    let installed = install_topology(num_cpus);").expect("topology installed here");
+    let topology = SCHED_INIT.find("    let installed = install_topology(num_cpus, dtb_ptr);").expect("topology installed here");
     let keys = SCHED_INIT.find("boot::keys::install_keystore_roots()").expect("keys installed here");
     assert!(topology < keys);
 }

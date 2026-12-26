@@ -4,22 +4,27 @@
 //! No owner TID on a kernel task, so this ring cannot use `Cap<File>`. With no disk the test completes the stand-in flush.
 //! `[IORING-K1]` ns are the timebase: instructions under `-icount shift=0`, plus time the CPU idled on the disk.
 
+use super::ring_page::RingPage;
 use crate::kprintln;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::SeqCst};
 use azos_ipc::io_ring::{
-    self as ring, IoRing, IoRingOps, OpResult, OpResult64, SharedWindow, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED,
-    OP_FILE_WRITE, OP_FSYNC, RING_CQ_SIZE, RING_SQ_SIZE, SQE_F_LINK,
+    self as ring, IoRingOps, OpResult, OpResult64, SharedWindow, SqEntry, CQE_F_DURABLE, CQE_F_QUEUED,
+    OP_FILE_WRITE, OP_FSYNC, RING_SQ_SIZE, SQE_F_LINK,
 };
+use azos_rings::region::SharedMap;
 
 /// One slot left for the fsync.
 const N_WRITES: usize = RING_SQ_SIZE - 1;
 /// The file the disk path writes (8.3).
 const NAME: &[u8] = b"IORINGK1.BIN";
 const FSYNC_UD: u64 = 0xF5;
+/// Bytes of each write, all of them from the start of the data buffer.
+const WRITE_LEN: usize = 64;
 /// Where in the data buffer the writes' place word is, past the bytes they write: zero, the start of the file.
 const PLACE_AT: u16 = 1024;
 
-static RING_PHYS: AtomicU64 = AtomicU64::new(0);
+/// The probe's ring, while the probe waits for [`RELEASE`].
+static RING: azos_sync::SpinLock<Option<RingPage<'static>>> = azos_sync::SpinLock::new(None);
 static SUBMIT_N: AtomicI32 = AtomicI32::new(i32::MIN);
 static T_SUBMIT0: AtomicU64 = AtomicU64::new(0);
 static T_SUBMIT1: AtomicU64 = AtomicU64::new(0);
@@ -101,62 +106,62 @@ static K1_OPS: IoRingOps = IoRingOps {
     ..azos_syscall::ioring_ops::KERNEL_IORING_OPS_TABLE
 };
 
+/// A ring of the running task, by its packed reference, and its page. Both end with that task: another one looks at the page
+/// only while the owner waits for it.
+pub(super) fn own_ring() -> Option<(u32, RingPage<'static>)> {
+    let (r, phys) = ring::io_ring_create_ref(azos_sched::current_task_tid() as usize)?;
+    // SAFETY: the page of a ring made here, mapped until the running task exits, and no look is later than that (above). The
+    // kernel's passes reach it through raw copies and atomics, never a reference to its plain bytes.
+    let map = unsafe { SharedMap::from_mapping(azos_mm::addr::phys_to_virt(phys), RingPage::BYTES) }?;
+    Some((r, RingPage::over(map)?))
+}
+
 /// Stays until the test releases the ring, which dies with its owner.
 /// Not `ktest::probe`: that trampoline's done mark would land in the next test.
 fn k1_probe(_: usize) {
-    let tid = azos_sched::current_task_tid();
-    if let Some((id, phys)) = ring::io_ring_create(tid as usize) {
-        RING_PHYS.store(phys as u64, SeqCst);
-        let r = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
-        // SAFETY: a fresh ring this task owns; nothing else submits to it.
-        unsafe {
-            for i in 0..N_WRITES {
-                (*r).data_buf[i] = b'a' + (i % 26) as u8;
-                (*r).sq_entries[i] = SqEntry {
-                    opcode: OP_FILE_WRITE,
-                    flags: if i + 1 == N_WRITES { SQE_F_LINK } else { 0 },
-                    param0: 0, param1: 0, param2: 64, addr: PLACE_AT, reg: 0,
-                    param3: 0,
-                    user_data: i as u64,
-                };
-            }
-            (*r).sq_entries[N_WRITES] = SqEntry {
-                opcode: OP_FSYNC, flags: 0, param0: 0, param1: 0, param2: 0, addr: 0, reg: 0,
-                param3: 0,
-                user_data: FSYNC_UD,
-            };
-            (*r).sq_tail.store((N_WRITES + 1) as u32, SeqCst);
+    if let Some((r, page)) = own_ring() {
+        for (i, w) in page.data[..WRITE_LEN / 8].iter().enumerate() {
+            w.store(u64::from_ne_bytes(core::array::from_fn(|k| b'a' + ((i * 8 + k) % 26) as u8)), SeqCst);
         }
+        for i in 0..N_WRITES {
+            page.publish(SqEntry {
+                opcode: OP_FILE_WRITE,
+                flags: if i + 1 == N_WRITES { SQE_F_LINK } else { 0 },
+                param2: WRITE_LEN as u32,
+                addr: PLACE_AT,
+                user_data: i as u64,
+                ..SqEntry::default()
+            });
+        }
+        page.publish(SqEntry { opcode: OP_FSYNC, user_data: FSYNC_UD, ..SqEntry::default() });
+        *RING.lock() = Some(page);
         T_SUBMIT0.store(azos_time::now(), SeqCst);
-        let n = ring::io_ring_submit(id);
+        let n = ring::io_ring_submit_ref(azos_sched::current_task_tid(), r);
         T_SUBMIT1.store(azos_time::now(), SeqCst);
-        SUBMIT_N.store(n, SeqCst);
+        SUBMIT_N.store(n.map_or(-1, |n| n as i32), SeqCst);
     }
     SUBMITTED.store(true, SeqCst);
     while !RELEASE.load(SeqCst) {
         azos_syscall::sleep::sleep_ms(10);
     }
+    *RING.lock() = None;
     EXITED.store(true, SeqCst);
 }
 
 /// Completions on the ring so far: `(writes QUEUED, fsync's (result, flags))`.
 fn cqes() -> (u32, Option<(i32, u32)>) {
-    let r = azos_mm::addr::phys_to_virt(RING_PHYS.load(SeqCst) as usize) as *mut IoRing;
-    // SAFETY: the ring outlives every look (its owner waits for RELEASE).
-    unsafe {
-        let tail = ((*r).cq_tail.load(SeqCst) as usize).min(RING_CQ_SIZE);
-        let mut queued = 0;
-        let mut fsync = None;
-        for i in 0..tail {
-            let c = (*r).cq_entries[i];
-            if c.user_data == FSYNC_UD {
-                fsync = Some((c.result, c.flags));
-            } else if c.result == 64 && c.flags == CQE_F_QUEUED {
-                queued += 1;
-            }
+    let ring = RING.lock();
+    let Some(page) = ring.as_ref() else { return (0, None) };
+    let mut queued = 0;
+    let mut fsync = None;
+    for c in (0..page.completed()).filter_map(|i| page.completion(i)) {
+        if c.user_data == FSYNC_UD {
+            fsync = Some((c.result, c.flags));
+        } else if c.result == WRITE_LEN as i32 && c.flags == CQE_F_QUEUED {
+            queued += 1;
         }
-        (queued, fsync)
     }
+    (queued, fsync)
 }
 
 struct Round {
@@ -173,16 +178,16 @@ fn round(prio: u32) -> Result<Round, &'static str> {
     for f in [&SUBMITTED, &RELEASE, &EXITED] {
         f.store(false, SeqCst);
     }
-    for v in [&T_SUBMIT0, &T_SUBMIT1, &T_POSTED, &RING_PHYS] {
+    for v in [&T_SUBMIT0, &T_SUBMIT1, &T_POSTED] {
         v.store(0, SeqCst);
     }
     SUBMIT_N.store(i32::MIN, SeqCst);
     azos_sched::task_create_affinity("ioring-k1", k1_probe, 0, prio, -1);
     crate::ktest::wait("the submitter did not finish its submit", || SUBMITTED.load(SeqCst))?;
     let mut r = Round { n: SUBMIT_N.load(SeqCst), submit_ns: 0, posted_ns: 0, early: false, queued: 0, fsync: None };
-    if RING_PHYS.load(SeqCst) == 0 {
+    if RING.lock().is_none() {
         RELEASE.store(true, SeqCst);
-        return Err("io_ring_create failed");
+        return Err("the submitter got no ring");
     }
     let waited = (|| {
         crate::ktest::wait("the writes never completed", || cqes().0 == N_WRITES as u32)?;

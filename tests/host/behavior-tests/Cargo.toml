@@ -13,6 +13,7 @@ description = "Host-side tests for the companion wire protocol in crates/domains
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [features]
+thermal = []
 # estop.rs: a stop on a held latch neither arms it again nor records.
 estop-restop-no-bump-canary = []
 # estop.rs: a stop source whose condition holds stops again on every pass

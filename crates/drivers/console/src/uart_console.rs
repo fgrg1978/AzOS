@@ -168,7 +168,7 @@ pub fn can_read() -> bool {
     if IRQ_MODE.load(Ordering::Relaxed) {
         RX.len() != 0
     } else {
-        hw::can_read_hw()
+        !LINE_OFF.load(Ordering::Acquire) && hw::can_read_hw()
     }
 }
 
@@ -420,7 +420,8 @@ impl fmt::Write for Sink<'_> {
 /// interrupts on, holding [`CONSOLE_LINE_LOCK`] the way a ring-3 owner does.
 /// The line lock is tried, never waited for. Every other caller helps with
 /// at most one chunk and defers. Under bypass (halt, panic, reboot) the line
-/// goes straight to the wire under the UART lock, and ownership is ignored.
+/// goes straight to the wire under the UART lock, or without it when a panic
+/// left it busy, and ownership is ignored.
 fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
     // Sampled before any lock. `acquire` masks interrupts, and the line
     // lock's state lock raises the preemption depth.
@@ -435,24 +436,13 @@ fn kernel_emit(emit: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) {
         // Waiting inside the lock, at the device, makes the reporting CPU's
         // lock tries fail, including its TX-ring flush and its trace dump.
         wait_panic_owner();
-        if panic_owner_is_me() {
-            // A halt path that claimed the console (`[FATAL]`, an unhandled
-            // trap via `panic::halt_begin`) prints its report with `kerr!`.
-            // A CPU that did not park may hold the UART lock while it waits
-            // at the device for this report ([`hw_write`]). Do not wait for
-            // the lock here. Every other CPU's write is held at the device,
-            // so the line goes out whole without it.
-            match try_acquire() {
-                Some(mut guard) => {
-                    guard.state().tx.flush_sync();
-                    emit(&mut |b: &[u8]| write_str_translated(b));
-                }
-                None => emit(&mut |b: &[u8]| write_str_translated(b)),
-            }
-            return;
+        // After a panic a busy lock is not waited for: the holder may be the
+        // code the panic interrupted, or a CPU held at the device until the
+        // report is out. The line then goes straight to the device.
+        let mut guard = acquire_unless_panicked();
+        if let Some(guard) = guard.as_mut() {
+            guard.state().tx.flush_sync();
         }
-        let mut guard = acquire();
-        guard.state().tx.flush_sync();
         emit(&mut |b: &[u8]| write_str_translated(b));
         return;
     }
@@ -799,21 +789,13 @@ pub fn console_write_ring3(bytes: &[u8]) {
     ring3_probe::end_call(t_call);
 }
 
-/// Whether [`trusted_write`] would write.
-pub fn trusted_ready() -> bool {
-    HW_INIT_DONE.load(Ordering::Acquire) && !BYPASS.load(Ordering::Relaxed)
-}
+#[path = "uart_trusted.rs"]
+mod trusted;
+pub use trusted::{trusted_ready, trusted_untold, trusted_wanted, trusted_wired, trusted_write};
 
-/// Put `bytes` on the board's UART and nowhere else: not on the screen mirror, the USB console tap, the kernel log or a
-/// registered console. For what only a person at the board may read. One piece on the wire, kernel lines wait behind it.
-/// `false`, with nothing written, before the UART is programmed or once a halt or panic owns it. Task context only.
-pub fn trusted_write(bytes: &[u8]) -> bool {
-    if !trusted_ready() {
-        return false;
-    }
+fn write_trusted_line(bytes: &[u8]) {
     let _line = CONSOLE_LINE_LOCK.lock();
     crate::console_defer::owner_alone(&KernelDeferLock::<true>, &mut |b: &[u8]| tx_write_wait(b, true), |wire| wire(bytes));
-    true
 }
 
 /// Hold the console the way a ring-3 writer does between two of its lines

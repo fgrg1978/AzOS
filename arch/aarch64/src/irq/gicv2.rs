@@ -25,7 +25,7 @@ const GICC_EOIR: usize = 0x10;
 
 /// Priorities below this are signalled. `0xF0` leaves the lowest few out; the distributor default is `0xA0`.
 const GICC_PMR_ALL: u32 = 0xF0;
-const DEFAULT_PRIORITY_WORD: u32 = 0xA0A0_A0A0;
+const DEFAULT_PRIORITY_WORD: u32 = u32::from_ne_bytes([super::gic::LINE_PRIORITY; 4]);
 
 /// Eight CPU interfaces, one target-mask bit each.
 pub const MAX_INTERFACES: usize = 8;
@@ -257,6 +257,12 @@ pub fn program_route(intid: u32, mpidr: u64, edge: bool) {
         write32(cfg, super::gic::icfgr_with_trigger(read32(cfg), intid, edge));
         azos_arch_api::mmio::write8(d + itargetsr_offset(intid), mask);
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn set_priority(intid: u32, priority: u8) {
+    // SAFETY: the mapped distributor; `GICD_IPRIORITYR` is byte-accessible.
+    unsafe { azos_arch_api::mmio::write8(gicd() + GICD_IPRIORITYR0 + intid as usize, priority) };
 }
 
 /// `(interface mask, edge, enabled)`.

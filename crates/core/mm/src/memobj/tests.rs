@@ -23,6 +23,8 @@ mod purge;
 mod spaces;
 #[path = "tests/guards.rs"]
 mod guards;
+#[path = "tests/holds.rs"]
+mod holds;
 #[path = "tests/page_map.rs"]
 mod page_map;
 #[path = "tests/table.rs"]

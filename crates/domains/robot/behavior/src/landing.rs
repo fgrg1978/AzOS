@@ -17,7 +17,7 @@ use azos_flight_math::trig::cos1000;
 pub enum LandCause {
     /// `detail`: metres beyond the fence.
     Geofence = safety::ESTOP_ACTION_GEOFENCE,
-    /// A degrade order or a semantic level above full. `detail`: the level.
+    /// A thermal or operator degrade level. `detail`: the level.
     Degrade = 32,
     /// The companion that flies the drone doubts its own command.
     LowConfidence = 33,
@@ -71,7 +71,7 @@ impl LandCause {
     pub const fn why(self) -> &'static str {
         match self {
             LandCause::Geofence => "outside the geofence",
-            LandCause::Degrade => "degraded mode or a semantic level holds until the operator clears it",
+            LandCause::Degrade => "a thermal or operator degrade level restricts flight",
             LandCause::LowConfidence => "the companion marked its command low-confidence",
             LandCause::LowBattery | LandCause::CriticalBattery => "the battery is low",
             LandCause::Spinning | LandCause::Tilt | LandCause::Overturned => "the vehicle is not level and still",
@@ -193,7 +193,6 @@ pub fn landing_pass(flight: Flight, state: &SensorState, verdict: SafetyResult) 
     if !is_drone() {
         return None;
     }
-    let level = safety::standing_degrade_level();
     let sensed = sensed(flight, state, verdict);
     let overturned = lies_overturned(state).then_some((LandCause::Overturned, 0));
     if !flight.armed || estop::estop_is_active() {
@@ -207,7 +206,7 @@ pub fn landing_pass(flight: Flight, state: &SensorState, verdict: SafetyResult) 
         return overturned;
     }
     let ordered = [
-        degrade_lands(level, flight.server_driven).then_some((LandCause::Degrade, level as u32)),
+        (degrade_lands(safety::ordered_degrade_level(), flight.server_driven) || safety::heat_lasts()).then(|| (LandCause::Degrade, safety::standing_degrade_level() as u32)),
         (safety::cmd_low_confidence() && flight.server_driven).then_some((LandCause::LowConfidence, 0)),
     ];
     let mut causes = ordered.into_iter().chain(sensed).flatten().peekable();

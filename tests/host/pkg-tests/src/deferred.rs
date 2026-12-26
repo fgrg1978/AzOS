@@ -112,6 +112,30 @@ fn filled_row_meets_the_ceiling() {
     assert_eq!(install(&build(&s, &author()), &d), Err(Refusal::OutsideWarrants { row: 0, grant: 0 }));
 }
 
+/// A program of a package reads the entropy pool only when the signer's warrants cover the endpoint, and gets no more than `r` of it.
+/// Mutant `pkg-entropy-any-warrant`.
+#[test]
+fn entropy_grant_needs_its_warrant() {
+    let grant = "{ kind = \"endpoint\", target = \"entropy\", perm = \"r\" }";
+    let mut s = Spec::acme();
+    s.rows = row("ACME.ELF", "best_effort", 20, grant);
+    let bytes = build(&s, &author());
+    for (warrant, covered) in [("endpoint:entropy", true), ("endpoint:endpoint.names", false), ("memobj:entropy", false)] {
+        let ceiling = format!("mem_pages_max = 64\nwarrants = [\"{warrant}\"]\n");
+        let slot = row("ACME.ELF", "best_effort", 20, grant).replace("caps = [", &format!("{}caps = [", deferred("signer = \"acme\"")));
+        let d = Device0::with_signers(&format!("{}{slot}", signer_text("acme", &author(), &ceiling)));
+        let mut topo = d.topology();
+        let v = verify(&bytes, &topo).unwrap();
+        let got = admit(&v, v.pkg.rows, &mut topo, &device()).map(|a| a.filled);
+        assert_eq!(got, if covered { Ok(1) } else { Err(Refusal::OutsideWarrants { row: 0, grant: 0 }) }, "{warrant}");
+        if covered {
+            let task = topo.tasks().iter().find(|t| t.name.as_bytes() == b"ACME.ELF").unwrap();
+            let caps: Vec<_> = topo.caps_of(task).iter().map(|c| (c.target.as_bytes().to_vec(), c.perms)).collect();
+            assert_eq!(caps, [(b"entropy".to_vec(), azos_abi::cap::CapPerms::READ)]);
+        }
+    }
+}
+
 /// A refused filler leaves the deferred row as it was: the same device then takes a package that fits.
 #[test]
 fn refused_fill_leaves_the_row() {

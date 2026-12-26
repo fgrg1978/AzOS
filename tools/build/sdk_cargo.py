@@ -117,13 +117,18 @@ def user_isa_flags(isa, kconfig):
                *(["--skip-base"] if isa == "riscv64" else []), kconfig)
 
 
+def config_inputs(isa, kconfig, shared=False):
+    """What the SDK takes from its configuration, one item a line."""
+    return [target_of(isa, kconfig), user_isa_flags(isa, kconfig), *sdk_env(kconfig), *(["shared"] if shared else [])]
+
+
 def sdk_key(isa, kconfig, shared=False):
     """What the SDK's bytes follow: the toolchain, the port and its assembly, the target,
     the Kconfig values std is built with (the ISA baseline, the runtime knobs) and whether
     its programs share it."""
-    h = hashlib.sha256(b"shared\0" if shared else b"")
-    for part in (out("rustc", "-vV"), isa, user_isa_flags(isa, kconfig), "\n".join(sdk_env(kconfig)),
-                 wrapper_tag(), port_digest(), file_digest(os.path.join(ROOT, "third_party", "VENDOR_PIN"))):
+    h = hashlib.sha256()
+    for part in (out("rustc", "-vV"), isa, "\n".join(config_inputs(isa, kconfig, shared)), wrapper_tag(),
+                 port_digest(), file_digest(os.path.join(ROOT, "third_party", "VENDOR_PIN"))):
         h.update(part.encode() + b"\0")
     tree_digest(h, ["sdk/std", f"sdk/targets/{target_of(isa, kconfig)}.json", "sdk/driver", "tools/build/sdk_std.py", "tools/build/sdk_cargo.py"])
     return h.hexdigest()
@@ -150,16 +155,20 @@ def main():
     ap.add_argument("--shared", action="store_true", help="the programs share the SDK's libraries (Kconfig SHARED_SYSIMAGE)")
     ap.add_argument("--vendored", action="store_true",
                     help="resolve crates.io through third_party/vendor, offline and locked (the programs with registry dependencies)")
+    ap.add_argument("--inputs", action="store_true", help="print what the SDK takes from the configuration, and stop")
     ap.add_argument("cargo", nargs=argparse.REMAINDER, help="-- <cargo subcommand and arguments>")
     a = ap.parse_args()
     cargo_args = a.cargo[1:] if a.cargo[:1] == ["--"] else a.cargo
-    if not cargo_args:
+    if not cargo_args and not a.inputs:
         ap.error("no cargo command")
     kconfig = os.path.realpath(os.path.join(ROOT, a.kconfig))
     if not os.path.isfile(kconfig):
         sys.exit(f"sdk_cargo: {a.kconfig}: no such file (make creates it)")
     if config_isa(kconfig) != a.isa:
         sys.exit(f"sdk_cargo: --isa {a.isa} but {a.kconfig} selects {config_isa(kconfig)}: its codegen flags are not {a.isa}'s")
+    if a.inputs:
+        print("\n".join(config_inputs(a.isa, kconfig, a.shared)))
+        return
     target = target_of(a.isa, kconfig)
     spec = os.path.join(ROOT, "sdk", "targets", target + ".json")
 

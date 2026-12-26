@@ -223,7 +223,7 @@ refuses it. A path one kernel offers by neither route (`getcpu` on AzOS) is prin
 |---|---|
 | `switch-loaded` | At `-smp 4` Linux's `sched_yield` re-elects the caller when nothing else is runnable on its CPU and AzOS switches every time; at `-smp 1` one operation holds four competitor yields on AzOS and about one on Linux. `ctxsw-loaded`, the same window divided by the context switches in it, is the lane that compares. |
 | `sleep-until0`, `ioring-tmr xN` | A deadline already past: AzOS completes it inside the call, Linux arms an expired timer and completes it from the timer interrupt, so its side is interrupt-to-wake latency. |
-| `ioring-rfix xN` | A registered-buffer receive (Kconfig `IORING_REGBUFS`, off by default; the lane says so and is not run without it), which Linux has for no socket receive; `recv-call` and `ioring-recv xN` are the pair. |
+| `ioring-rfix xN` | A registered-buffer receive (Kconfig `IORING_REGBUFS`, enabled by default on the server preset; the lane says so and is not run without it), which Linux has for no socket receive; `recv-call` and `ioring-recv xN` are the pair. |
 
 **AzOS lanes with no Linux object** (`justified_azos_only`): `sensor-read-call` (Linux has no sensor system
 call), `sensor-read-vdso` and `taskinfo [vdso]` (Linux's vDSO publishes neither sensor data nor per-task

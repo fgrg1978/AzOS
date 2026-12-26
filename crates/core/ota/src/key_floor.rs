@@ -11,7 +11,6 @@ pub type KeyFloors = [u32; 3];
 pub struct KeyBackend {
     /// Raise floor `i` to `to` if that is higher; the value in force afterwards, `None` when the hardware failed.
     pub raise: fn(i: usize, to: u32) -> Option<u32>,
-    /// The highest value the backend can hold.
     pub max: u32,
 }
 
@@ -19,6 +18,7 @@ azos_common::ro_hook! {
     static KEY_BACKEND: &'static KeyBackend;
 }
 static KEYS_KNOWN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
+static KEYS_PROVEN: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
 /// A hardware backend holds the key set's floors; otherwise BOOTMETA alone does.
 #[must_use]
@@ -34,15 +34,13 @@ pub fn install_keys(backend: &'static KeyBackend, current: KeyFloors) {
     KEY_BACKEND.set(backend);
 }
 
-/// What the backend holds; zeros with no backend. A replay takes the higher of these and BOOTMETA's, so a volume
-/// written back with lower floors does not lower them.
+/// What the backend holds, zeros with none. A replay takes the higher of these and BOOTMETA's.
 #[must_use]
 pub fn keys() -> KeyFloors {
     KEYS_KNOWN.each_ref().map(|k| k.load(Ordering::Acquire))
 }
 
-/// Can the backend hold `floors`? A record that would leave them above it is refused, so a revocation never
-/// rests on BOOTMETA alone.
+/// Can the backend hold `floors`? Else the record is refused: a revocation never rests on BOOTMETA alone.
 #[must_use]
 pub fn keys_fit(floors: KeyFloors) -> bool {
     KEY_BACKEND.get().is_none_or(|b| floors.iter().all(|&f| f <= b.max))
@@ -51,9 +49,17 @@ pub fn keys_fit(floors: KeyFloors) -> bool {
 /// Raise the backend to `proven`: floors the chain and the backend vouch for (`trust::replay_held`), never
 /// BOOTMETA's own, so a forged volume cannot ratchet a floor that only goes up.
 pub fn commit_keys(proven: KeyFloors) {
+    for (kept, to) in KEYS_PROVEN.iter().zip(proven) {
+        kept.fetch_max(to, Ordering::AcqRel);
+    }
     if let Some(b) = KEY_BACKEND.get() {
         for (i, (known, to)) in KEYS_KNOWN.iter().zip(proven).enumerate() {
             crate::floor::raise(known, to, |to| (b.raise)(i, to));
         }
     }
+}
+
+/// Raise a backend that was put back to what this boot proved before.
+pub fn commit_keys_again() {
+    commit_keys(KEYS_PROVEN.each_ref().map(|k| k.load(Ordering::Acquire)));
 }

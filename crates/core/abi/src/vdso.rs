@@ -44,37 +44,45 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 /// Where this kernel maps the vDSO page when it does not move it (Kconfig
 /// `USER_ASLR` off, no seed, a foreign image). See the module doc above for
-/// why `0x2000_0000` and not `0x5000_0000`. A program takes the base from its
-/// startup block ([`user_base`]); a process with no block has the page here.
+/// why `0x2000_0000` and not `0x5000_0000`. A program reads the base with
+/// [`user_base`]; a process started with no block has the page here.
 pub const VDSO_USER_BASE: usize = 0x2000_0000;
 
-/// Where this process has the vDSO ([`adopt_base`]). One per program image; the kernel has no use for it.
-static BASE: AtomicUsize = AtomicUsize::new(VDSO_USER_BASE);
+/// The word a program calls through, one for each copy of this crate in it. The kernel finds it by its mark and writes the base in
+/// it before it seals the page, so nothing in the program can move its calls. An image with the ABI note and no such word is refused.
+#[repr(C, align(32))]
+struct BaseWord {
+    mark: [u8; BASE_AT],
+    base: AtomicUsize,
+}
+/// What stands before the word in an image's sealed pages, and nowhere else in them.
+pub const BASE_MARK: [u8; BASE_AT] = *b"\xA7AzOS vDSO base\x5C";
+/// The word's place behind the start of its mark.
+pub const BASE_AT: usize = 16;
+/// A mark starts at a multiple of this.
+pub const BASE_STEP: usize = 32;
+const _: () = assert!(core::mem::offset_of!(BaseWord, base) == BASE_AT && core::mem::align_of::<BaseWord>() == BASE_STEP);
 
-/// The base the startup block that begins with `prefix` names
-/// (`StartupBlock::vdso_base`). `None` when it is not a block of a version this
-/// program reads.
-pub fn startup_base(prefix: &[u8]) -> Option<usize> {
-    use crate::ushell::{StartupBlock, STARTUP_MAGIC, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE};
-    let b = StartupBlock::from_bytes(prefix)?;
-    let reads = b.magic == STARTUP_MAGIC
-        && crate::version::check(b.version, STARTUP_MAJOR, STARTUP_MIN_MINOR, STARTUP_MIN_SIZE).is_ok();
-    usize::try_from(b.vdso_base).ok().filter(|&base| reads && base != 0)
+// `used`: the value here is not the one the program runs with, so no load of it may be folded.
+#[cfg_attr(target_os = "azos", allow(unsafe_code, reason = "the section names pages the loader seals; it holds plain data"))]
+#[cfg_attr(target_os = "azos", used, link_section = ".data.rel.ro.azos_vdso")]
+static BASE: BaseWord = BaseWord { mark: BASE_MARK, base: AtomicUsize::new(VDSO_USER_BASE) };
+
+/// The kernel's part, for a host test.
+#[cfg(not(any(target_os = "azos", target_os = "none")))]
+pub fn set_base(base: usize) {
+    BASE.base.store(base, Ordering::Relaxed);
 }
 
-/// Take the vDSO base from the first bytes of the startup block. An image does it
-/// at its entry, before its first system call and before it has a thread. Bytes
-/// that are no block leave [`VDSO_USER_BASE`], where a refused start can still try to exit.
-pub fn adopt_base(prefix: &[u8]) {
-    if let Some(base) = startup_base(prefix) {
-        BASE.store(base, Ordering::Relaxed);
-    }
+/// Where this program keeps the base.
+pub fn base_word() -> usize {
+    core::ptr::from_ref(&BASE.base) as usize
 }
 
 /// Where this process has the vDSO data page.
 #[inline(always)]
 pub fn user_base() -> usize {
-    BASE.load(Ordering::Relaxed)
+    BASE.base.load(Ordering::Relaxed)
 }
 
 /// The vDSO's extent: the data page and the code page, each up to the

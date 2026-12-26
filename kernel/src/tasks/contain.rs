@@ -11,6 +11,9 @@ fn contain_task(_: usize) {
         azos_mm::contain::contain_serve(&mut applied, azos_caps::cap::degraded_active);
         // Transmit rings the network poller drains wait for the end of containment.
         azos_drv_api::net::kick_worker();
+        // A keyboard that waits for an administrator is asked for a code instead.
+        #[cfg(feature = "usb-hc")]
+        crate::boot::usb::usb_kick();
     }
 }
 

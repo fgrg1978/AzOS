@@ -736,9 +736,7 @@ config WAIT_SLICE_US
 
 config SCHED_BALANCE
     bool "Fair class: balance load between CPUs"
-    default n if NR_CPUS = 1
-    default n if PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
-    default y
+    default y if USE_BY_DEMAND && NR_CPUS != 1
     help
       Moves queued fair tasks between CPUs so that none idles while another
       has fair work waiting (crates/core/sched/src/scheduler/balance.rs is the

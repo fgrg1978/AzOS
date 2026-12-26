@@ -244,15 +244,16 @@ fn volume_check(n: u32, scrub: bool) -> Result<azos_devif::VolumeReport, u32> {
 /// A volume it made read-only or refused is a warning with its record.
 pub(crate) fn fat32_check_report(r: &azos_fs::MountReport) {
     if r.replay_unfinished {
-        kwarn!("[FAT32] a journal record could not be finished: the boot volume is READ-ONLY for this boot, the next mount replays it");
+        let then = if r.replay_limited { "the record stays" } else { "the next mount replays it" };
+        kwarn!("[FAT32] a journal record could not be finished: the boot volume is READ-ONLY for this boot, {}", then);
     }
     if !r.checked {
         return;
     }
     kprintln!(
-        "[FAT32] check: unclean={} hard_error={} complete={} fat_mismatch={} lost={} reclaimed={} cross_linked={} broken={}",
+        "[FAT32] check: unclean={} hard_error={} complete={} fat_mismatch={} lost={} reclaimed={} cross_linked={} broken={} unseen={}",
         r.unclean, r.hard_error, r.complete, r.fat_mismatch, r.lost_clusters, r.reclaimed, r.cross_linked,
-        r.broken_chains,
+        r.broken_chains, r.unseen_clusters,
     );
     if r.refused || (r.read_only && (r.failed() || !r.replay_unfinished)) {
         let receipt = record_check_failed(0, r.refused);

@@ -17,8 +17,8 @@ class CompilePciTests(unittest.TestCase):
         crate = "crates/drivers/hwbus"
         cells, _, _ = compile_plan.plan([f"{crate}/src/lib.rs"], closure={crate}, graph={})
         backends = {
-            "riscv64": {"iommu-riscv"},
-            "aarch64": {"iommu-smmuv3"},
+            "riscv64": {"iommu-riscv", "iommu-virtio"},
+            "aarch64": {"iommu-smmuv3", "iommu-virtio"},
             "x86_64": {"iommu-vtd", "iommu-amdvi"},
         }
         with tempfile.TemporaryDirectory() as out_root:

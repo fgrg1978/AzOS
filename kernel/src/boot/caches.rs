@@ -2,14 +2,13 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Boot object caches. `MM_PRELOAD_CACHES` fills and seals them.
 
-use azos_common::zeroed::Zeroed;
 use azos_memory_api::BootCache;
 use azos_mm::cache::{reserve_boot_bytes, run_boot_caches, Failed};
 use azos_net::tcp::{self, TcpConn};
 
 const _: () = assert!(core::mem::align_of::<TcpConn>() <= azos_arch::PAGE_SIZE);
 
-fn tcp_conns(len: usize) -> Option<Zeroed> {
+fn tcp_conns(len: usize) -> Option<&'static mut [u8]> {
     if canary!("tcp-table-alloc-fail") { return None; }
     reserve_boot_bytes(tcp::conn_table_bytes(len))
 }

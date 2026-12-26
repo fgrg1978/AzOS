@@ -45,7 +45,7 @@ config DMA_MAP_ENTRIES
       buffers) plus its ring, virtio-net 3 plus 2 rings, rng and input about
       2 each. An NVMe controller maps its queues and lists as two runs, one
       staging run per command slot (NVME_INFLIGHT) and a doorbell per vector:
-      11 at the defaults, and up to 20 when memory is in pieces and each queue
+      11 at the defaults, and up to 21 when memory is in pieces and each queue
       is a run. The build counts the larger, for NVME_CONTROLLERS of them. AHCI
       maps the command list and tables as two runs, or a page each at worst, one
       staging run per slot (AHCI_NCQ_DEPTH) and the MSI doorbell: 37 at most
@@ -100,7 +100,7 @@ config DEVICE_FAIL_CLOSED
 
 config DMA_MASTER_NEEDS_IOMMU
     bool "No PCI bus master without an IOMMU unit"
-    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED
+    default y if (USE_DESKTOP || USE_SERVER) && !HWCLASS_EMBEDDED && !BOARD_RPI5 && !BOARD_VF2
     depends on DRV_PCI
     help
       y: where the boot drives no IOMMU unit, no kernel driver of a PCI
@@ -110,8 +110,10 @@ config DMA_MASTER_NEEDS_IOMMU
       disks and NICs rather than with devices that reach all of RAM. Behind
       a unit nothing changes (IOMMU_BYPASS included: the unit is driven, in
       pass-through, by that explicit choice). On by default in the desktop, laptop, server
-      and ia presets; a board whose SoC has no IOMMU (the Raspberry Pi 5, the
-      VisionFive 2) keeps it off.
+      and ia presets, in every security posture; off on a board whose SoC has
+      no IOMMU for PCIe (the Raspberry Pi 5, the VisionFive 2), which would
+      otherwise never see its NVMe disk. The board decides, not a set of
+      drivers: SOC_STARFIVE alone changes nothing here.
       n: DEVICE_FAIL_CLOSED alone decides for a machine with no unit.
 
 config DMA_NONCOHERENT

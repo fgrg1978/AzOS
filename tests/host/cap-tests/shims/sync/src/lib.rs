@@ -164,9 +164,21 @@ pub mod kmutex {
 pub mod spinlock {
     pub use super::{Guard, IrqSaveGuard, SpinLock, SpinLockGuard};
 
-    /// No interrupts on the host.
+    std::thread_local! {
+        static MASKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// No interrupts on the host: this thread only remembers that it is inside.
     pub fn irqs_masked<R>(f: impl FnOnce() -> R) -> R {
-        f()
+        let was = MASKED.replace(true);
+        let r = f();
+        MASKED.set(was);
+        r
+    }
+
+    /// Host tests only: this thread is inside [`irqs_masked`].
+    pub fn masked() -> bool {
+        MASKED.get()
     }
 }
 

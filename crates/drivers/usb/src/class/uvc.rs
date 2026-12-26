@@ -17,7 +17,7 @@ use crate::usbcore::desc::{
 use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer};
 use crate::PIPE_DEPTH;
 
-pub const CLASS_VIDEO: u8 = 0x0e;
+pub use super::CLASS_VIDEO;
 pub const SC_CONTROL: u8 = 1;
 pub const SC_STREAMING: u8 = 2;
 

@@ -26,6 +26,7 @@ pub(super) const BLOCKS: usize = if SLOTS / 8 == 0 { 1 } else { SLOTS / 8 };
 const _: () = assert!(BLOCKS <= 255, "a block index is 8 bits of the meta word");
 
 const EXTS: usize = if SLOT_EXT { SLOTS } else { 0 };
+const TOLD: usize = if cfg!(feature = "driver-swap") { SLOTS } else { 0 };
 
 /// What a Domain is charged for a chunk beside the first.
 pub(crate) const FAR_BYTES: u64 = core::mem::size_of::<Far>() as u64;
@@ -38,6 +39,8 @@ pub(super) struct Chunk {
     pub(super) warrant: [WarrantCell; SLOTS],
     /// The caveats of this chunk's slots whose warrant carries any.
     pub(super) caveats: [CaveatBlock; BLOCKS],
+    /// Kconfig DRIVER_SWAP: who was told each slot's handle (`told.rs`), beside the generation it was said of.
+    told: [AtomicU64; TOLD],
 }
 
 impl Chunk {
@@ -46,6 +49,7 @@ impl Chunk {
         ext: [const { AtomicU64::new(0) }; EXTS],
         warrant: [WarrantCell::EMPTY; SLOTS],
         caveats: [CaveatBlock::EMPTY; BLOCKS],
+        told: [const { AtomicU64::new(0) }; TOLD],
     };
 }
 
@@ -60,6 +64,43 @@ pub struct Far {
 /// by a caller that found or made its chunk.
 static VOID: Chunk = Chunk::EMPTY;
 
+/// A chunk's place in the directory: null, or a chunk [`glue::make`] gave, until [`Link::take`].
+pub(super) struct Link(AtomicPtr<Far>);
+
+impl Link {
+    const EMPTY: Self = Link(AtomicPtr::new(core::ptr::null_mut()));
+
+    #[inline(always)]
+    fn get(&self) -> Option<&Far> {
+        // SAFETY: a linked chunk is freed after it is unlinked and every reader that could have loaded this pointer left its read
+        // section; a caller with the table's lock, or whose Domain owns the table, sees none unlinked.
+        unsafe { self.0.load(Ordering::Acquire).as_ref() }
+    }
+
+    /// Put a new chunk here. `false`: memory is refused. The caller holds the table's lock and found no chunk here.
+    fn fill(&self) -> bool {
+        let p = glue::make();
+        if !p.is_null() {
+            self.0.store(p, Ordering::Release);
+        }
+        !p.is_null()
+    }
+
+    /// Take the chunk out of the directory: one caller gets it.
+    fn take(&self) -> Option<Unlinked> {
+        let p = self.0.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        (!p.is_null()).then_some(Unlinked(p))
+    }
+
+    #[cfg(not(target_os = "none"))]
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.load(Ordering::Relaxed).is_null()
+    }
+}
+
+/// A chunk no table links any more, which some readers may still be in. Only [`Link::take`] makes one.
+struct Unlinked(*mut Far);
+
 /// The memory of the chunks and the grace period before it is reused.
 #[cfg(target_os = "none")]
 mod glue {
@@ -68,7 +109,7 @@ mod glue {
     use azos_mm::cache::Cache;
     use azos_sync::qsbr::{self, RcuHead};
 
-    use super::Far;
+    use super::{Far, Unlinked};
 
     pub type Head = UnsafeCell<RcuHead>;
     static CACHE: Cache<Far> = Cache::new();
@@ -84,41 +125,47 @@ mod glue {
         CACHE.alloc_zeroed()
     }
 
-    /// # Safety
-    /// `p` came from [`make`] and no table links it any more.
-    pub unsafe fn retire(p: *mut Far) {
-        // SAFETY: the head is the first field, and a chunk is retired once.
-        unsafe { qsbr::call_rcu(p.cast(), free) };
-    }
-
-    unsafe fn free(head: *mut RcuHead) {
-        // SAFETY: a retired chunk after its grace period: no reader is left in it.
-        unsafe { CACHE.free(head.cast()) };
+    /// Free the chunk when no reader is left in it.
+    pub fn cut(far: Unlinked) {
+        // SAFETY: a chunk of `CACHE` with its head first. It was taken out of its table once, and the callback runs after the grace
+        // period, with no reader left in it.
+        unsafe { qsbr::call_rcu(far.0.cast(), |head| CACHE.free(head.cast())) };
     }
 }
 
-/// The host's grace period: a retired chunk is filled with words of a live slot and freed when no reader is in a section.
+/// The host's grace period: a retired chunk is filled with words of a live slot when no reader is in a section, and never used again.
 #[cfg(not(target_os = "none"))]
 mod glue {
     extern crate std;
 
+    use std::boxed::Box;
     use std::sync::Mutex;
     use std::vec::Vec;
 
-    use super::Far;
+    use super::{Chunk, Far, Ordering, Unlinked, POISON};
 
     pub type Head = [u64; 0];
 
     struct Grace {
         readers: usize,
-        retired: Vec<usize>,
+        linked: Vec<&'static Far>,
+        retired: Vec<&'static Far>,
         freed: usize,
     }
 
-    static GRACE: Mutex<Grace> = Mutex::new(Grace { readers: 0, retired: Vec::new(), freed: 0 });
+    static GRACE: Mutex<Grace> = Mutex::new(Grace { readers: 0, linked: Vec::new(), retired: Vec::new(), freed: 0 });
 
     fn grace() -> std::sync::MutexGuard<'static, Grace> {
         GRACE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn poison(c: &Chunk) {
+        let slots = c.slots.iter().map(|s| &s.0).chain(&c.ext);
+        let warrants = c.warrant.iter().flat_map(|w| [&w.parent, &w.expiry, &w.meta]);
+        let caveats = c.caveats.iter().flat_map(|b| [&b.owner, &b.meta].into_iter().chain(&b.arg));
+        for word in slots.chain(warrants).chain(caveats) {
+            word.store(POISON, Ordering::Relaxed);
+        }
     }
 
     impl Grace {
@@ -126,12 +173,8 @@ mod glue {
             if self.readers != 0 {
                 return;
             }
-            for p in self.retired.drain(..) {
-                let words = core::mem::size_of::<Far>() / 8;
-                for i in 0..words {
-                    // SAFETY: a leaked allocation of `make`, of words; every access to it is of whole words.
-                    unsafe { (*(p as *const core::sync::atomic::AtomicU64).add(i)).store(super::POISON, core::sync::atomic::Ordering::Relaxed) };
-                }
+            for far in self.retired.drain(..) {
+                poison(&far.chunk);
                 self.freed += 1;
             }
         }
@@ -162,14 +205,16 @@ mod glue {
             return core::ptr::null_mut();
         }
         ROOM.set(ROOM.get().saturating_sub(1));
-        let layout = std::alloc::Layout::new::<Far>();
-        // SAFETY: `Far` has a size.
-        unsafe { std::alloc::alloc_zeroed(layout).cast() }
+        let far: &'static Far = Box::leak(Box::new(Far { head: [], chunk: Chunk::EMPTY }));
+        grace().linked.push(far);
+        core::ptr::from_ref(far).cast_mut()
     }
 
-    pub unsafe fn retire(p: *mut Far) {
+    pub fn cut(far: Unlinked) {
         let mut g = grace();
-        g.retired.push(p as usize);
+        let i = g.linked.iter().position(|f| core::ptr::eq(*f, far.0));
+        let far = g.linked.swap_remove(i.expect("a chunk that is not linked was taken out of a table"));
+        g.retired.push(far);
         g.run();
     }
 
@@ -205,6 +250,13 @@ pub fn room_for_tests(chunks: usize) {
     glue::ROOM.set(chunks);
 }
 
+/// How many chunks the directory of `t` still names.
+#[cfg(not(target_os = "none"))]
+#[doc(hidden)]
+pub fn linked_for_tests(t: &CapTable) -> usize {
+    t.far.iter().filter(|l| !l.is_empty()).count()
+}
+
 /// Has nobody written the chunk that stands for the ones a table does not have?
 #[cfg(not(target_os = "none"))]
 #[doc(hidden)]
@@ -237,10 +289,7 @@ impl CapTable {
     fn chunk(&self, n: usize) -> Option<&Chunk> {
         let Some(far) = n.checked_sub(1) else { return Some(&self.first) };
         // The entry is a pointer: the index is masked, so a mispredicted check follows no word past the directory.
-        let p = azos_limits::nospec::get(&self.far, far)?.load(Ordering::Acquire);
-        // SAFETY: a linked chunk is freed after it is unlinked and every reader that could have loaded this pointer left its read
-        // section; a caller with the table's lock, or whose Domain owns the table, sees none unlinked.
-        unsafe { p.as_ref() }.map(|f| &f.chunk)
+        azos_limits::nospec::get(&self.far, far)?.get().map(|f| &f.chunk)
     }
 
     /// Slot `i`, `None` past the table or in a chunk it does not have.
@@ -277,6 +326,12 @@ impl CapTable {
     #[inline(always)]
     pub(super) fn ext(&self, i: usize) -> Option<&AtomicU64> {
         self.chunk_of(i).ext.get(within(i))
+    }
+
+    /// Who was told the handle of slot `i`; `None` without Kconfig DRIVER_SWAP.
+    #[cfg(feature = "driver-swap")]
+    pub(super) fn told(&self, i: usize) -> Option<&AtomicU64> {
+        self.chunk_of(i).told.get(within(i))
     }
 
     /// Caveat block `block` (index + 1, as the meta word of slot `i` names it) of slot `i`'s chunk.
@@ -321,17 +376,15 @@ impl CapTable {
     /// memory manager refuses. The caller holds the table's lock.
     fn grow(&self) -> Option<usize> {
         let n = self.far_made.load(Ordering::Relaxed);
-        let entry = self.far.get(n as usize)?;
+        let link = self.far.get(n as usize)?;
         let owner = self.owner.load(Ordering::Relaxed);
         if owner != 0 && !kmem_charge_atomic(owner, KMEM_CAP_TABLE, FAR_BYTES) {
             return None;
         }
-        let p = glue::make();
-        if p.is_null() {
+        if !link.fill() {
             kmem_discharge(owner, KMEM_CAP_TABLE, FAR_BYTES);
             return None;
         }
-        entry.store(p, Ordering::Release);
         self.far_made.store(n + 1, Ordering::Relaxed);
         Some((n as usize + 1) * SLOTS)
     }
@@ -349,11 +402,7 @@ impl CapTable {
     /// Give back every chunk but the first, and its charge to `owner`. The caller holds the table's lock and has cleared the slots.
     pub(super) fn drop_far(&self, owner: u32) {
         let n = self.far_made.swap(0, Ordering::Relaxed);
-        for entry in &self.far[..n as usize] {
-            let p = entry.swap(core::ptr::null_mut(), Ordering::AcqRel);
-            // SAFETY: the table linked it, and does not any more.
-            unsafe { glue::retire(p) };
-        }
+        self.far[..n as usize].iter().filter_map(Link::take).for_each(glue::cut);
         if n != 0 && owner != 0 {
             kmem_discharge(owner, KMEM_CAP_TABLE, u64::from(n) * FAR_BYTES);
         }
@@ -378,6 +427,7 @@ impl CapTable {
         core::sync::atomic::fence(Ordering::Release);
         for c in chunks() {
             c.caveats.iter().for_each(CaveatBlock::wipe);
+            c.told.iter().for_each(|t| t.store(0, Ordering::Relaxed));
         }
     }
 
@@ -460,5 +510,5 @@ impl Drop for CapTable {
     }
 }
 
-pub(super) type Directory = [AtomicPtr<Far>; FAR];
-pub(super) const NO_FAR: Directory = [const { AtomicPtr::new(core::ptr::null_mut()) }; FAR];
+pub(super) type Directory = [Link; FAR];
+pub(super) const NO_FAR: Directory = [Link::EMPTY; FAR];

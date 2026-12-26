@@ -97,8 +97,9 @@ crates/core/sched/src/row_gate.rs	ROW_LIVE	stays	-	not indexed by the task slot:
 crates/core/sched/src/row_gate.rs	ROW_SINCE	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/rt.rs	CALL_METER	stays	-	tagged with the key of the call it meters
 crates/core/sched/src/rt.rs	EXEMPT	stays	-	kernel tasks only
-crates/core/sched/src/rt.rs	SHARES	stays	-	the leader's own booking; the thread's ends with the thread
 crates/core/sched/src/rt/declare.rs	LATCH	stays	-	the leader's own overrun
+crates/core/sched/src/rt/row.rs	SHARES	stays	-	the leader's own booking; the thread's ends with the thread
+crates/core/sched/src/rt/payer.rs	LENDS	stays	-	who waits on the leader: the wait graph writes it, and its payer's CPU ends it
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/scheduler/budget.rs	ROW_ARENA_BYTES	stays	-	not indexed by the task slot: by topology row
 crates/core/sched/src/scheduler/held.rs	CREATOR	stays	-	read only while the slot's task is Held, and one that execs is not
@@ -224,4 +225,6 @@ kernel/src/boot/inspect.rs	ROW_BUSY	stays	-	the slot's row of the task list, dra
 kernel/src/boot/inspect.rs	ROW_OF	stays	-	the slot's row of the task list, drawn again by TaskHooks::view
 kernel/src/boot/inspect_metrics.rs	SWITCHES	stays	-	counts by slot, summed over all of them
 kernel/src/boot/inspect_metrics.rs	State::switches	stays	-	counts by slot, summed over all of them
+kernel/src/boot/launch.rs	UNNEEDED	stays	-	not indexed by the task slot: by topology row
 kernel/src/boot/launch.rs	UNSTARTABLE	stays	-	not indexed by the task slot: by topology row
+kernel/src/entry/x86_64/ext/shstk.rs	LINES	cleared	kernel/src/entry/x86_64/ext/shstk.rs::forget	the shadow stack the leader had in the old address space; the new image takes its own as it enters ring 3

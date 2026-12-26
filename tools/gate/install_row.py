@@ -28,6 +28,9 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+from debug_row import free_port  # noqa: E402
+
 REPO = os.path.normpath(os.path.join(HERE, "../.."))
 SECTOR = 512
 SERIAL = "AZINST0001"
@@ -190,7 +193,7 @@ def make(env, *goal):
 
 def qemu(env, isa, volume, extra):
     """The command line of `make qemu` with `volume` for its disk."""
-    args = ["-s", "print-QEMU_SYSTEM_" + isa, "QEMU_VOLUME=" + volume, "QEMU_ACCEL=tcg"]
+    args = ["-s", "print-QEMU_SYSTEM_" + isa, "QEMU_SSH_PORT=%d" % free_port(), "QEMU_VOLUME=" + volume, "QEMU_ACCEL=tcg"]
     if isa == "x86_64":
         vars_fd = volume + ".vars.fd"
         with open(make(env, "-s", "print-OVMF_VARS"), "rb") as src, open(vars_fd, "wb") as dst:

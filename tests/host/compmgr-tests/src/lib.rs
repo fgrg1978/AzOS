@@ -296,7 +296,7 @@ mod tests {
         let lazy = f.last() == Some(&"lazy");
         let f = if lazy { &f[..f.len() - 1] } else { f };
         if f.len() < 4 || f.len() > 5 {
-            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false };
+            return Row { image: f.first().copied().unwrap_or("").as_bytes(), restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false, unneeded: false };
         }
         Row {
             image: f[0].as_bytes(),
@@ -307,6 +307,7 @@ mod tests {
             path: b"",
             lazy,
             deferred: false,
+            unneeded: false,
         }
     }
 
@@ -339,7 +340,7 @@ mod tests {
         assert_eq!(t.settled(), None);
         t.start_all(&mut w);
         assert_eq!(t.live_children(), 1);
-        assert_eq!(t.settled(), Some(Settled { started: 1, dormant: 1, blocked: 2, unstartable: 2, pending: 0, of: 6 }));
+        assert_eq!(t.settled(), Some(Settled { started: 1, dormant: 1, blocked: 2, unstartable: 2, pending: 0, unneeded: 0, of: 6 }));
         assert!(t.exit(w.tid_of("APP"), 0, &mut w));
         assert_eq!(t.live_children(), 0);
         assert_eq!(t.settled().unwrap().started, 1);
@@ -933,6 +934,87 @@ mod tests {
         assert_eq!(t.state_of(b"B.ELF"), Some(State::Running));
     }
 
+    /// Asked for again at growing distances, and started as soon as there is room. Mutants `compmgr-share-wait-charged`,
+    /// `compmgr-share-waits-for-ever`, `compmgr-share-wait-kept`.
+    #[test]
+    fn share_wait_is_no_failure() {
+        const AGAIN: i32 = -(azos_abi::error::Status::Again as i32);
+        let mut w = World::new();
+        let mut t = load("RT.ELF on-failure - -\n", 1, &mut w);
+        t.start_all(&mut w);
+        let died = w.now;
+        w.refuse.insert("RT.ELF", AGAIN);
+        t.exit(w.tid_of("RT.ELF"), 1, &mut w);
+        let mut asked = 1;
+        while w.now < died + SEC / 10 {
+            w.now = t.wake_at().expect("nobody asks again");
+            t.tick(&mut w);
+            asked += 1;
+        }
+        assert!(asked < 10, "{asked} questions in a tenth of a second");
+        w.refuse.clear();
+        w.now = t.wake_at().unwrap();
+        t.tick(&mut w);
+        assert!(w.now < died + SEC / 2, "a cooldown was waited for");
+        assert_eq!((t.state_of(b"RT.ELF"), w.count(EventKind::SpawnRefused, "RT.ELF")), (Some(State::Running), 0));
+        assert_eq!(w.kinds(EventKind::Restart)[0].4, 1, "the death is the one restart spent");
+
+        // Room that never comes is a refusal: this one is past the burst.
+        w.now += 1000 * SEC;
+        let died = w.now;
+        w.refuse.insert("RT.ELF", AGAIN);
+        t.exit(w.tid_of("RT.ELF"), 1, &mut w);
+        while let Some(at) = t.wake_at().filter(|&at| at < died + 10 * SEC) {
+            w.now = at;
+            t.tick(&mut w);
+        }
+        assert_eq!((t.state_of(b"RT.ELF"), w.now), (Some(State::Down), died + SEC));
+        assert_eq!(w.count(EventKind::SpawnRefused, "RT.ELF"), 1);
+
+        // A refusal for another reason ends the wait: a later one has its own cooldown.
+        let mut w = World::new();
+        let mut t = load("RT.ELF on-failure - -\n", 3, &mut w);
+        t.start_all(&mut w);
+        let died = w.now;
+        for (rc, at, next) in [
+            (AGAIN, died, died + SEC / 200),
+            (-13, died + SEC / 200, died + SEC),
+            (AGAIN, died + SEC, died + SEC + SEC / 200),
+        ] {
+            w.refuse.insert("RT.ELF", rc);
+            w.now = at;
+            if at == died {
+                t.exit(w.tid_of("RT.ELF"), 1, &mut w);
+            } else {
+                t.tick(&mut w);
+            }
+            assert_eq!(t.wake_at(), Some(next), "after {rc} at {at}");
+        }
+        assert_eq!(w.count(EventKind::SpawnRefused, "RT.ELF"), 1, "the second wait was a failure at once");
+    }
+
+    /// While a server it needs is away nobody asks for its share: the wait starts again once the server is back.
+    /// Mutant `compmgr-share-wait-over-gap`.
+    #[test]
+    fn share_wait_ends_without_server() {
+        const AGAIN: i32 = -(azos_abi::error::Status::Again as i32);
+        let mut w = World::new();
+        let mut t = load("RT.ELF on-failure - es\nSRV.ELF on-failure es -\n", 3, &mut w);
+        t.start_all(&mut w);
+        let died = w.now;
+        w.refuse.insert("RT.ELF", AGAIN);
+        t.exit(w.tid_of("RT.ELF"), 1, &mut w);
+        assert_eq!(t.wake_at(), Some(died + SEC / 200));
+        w.refuse.insert("SRV.ELF", -13);
+        t.exit(w.tid_of("SRV.ELF"), 1, &mut w);
+        assert_eq!(t.wake_at(), Some(died + SEC), "the server waits out its cooldown");
+        w.refuse.remove("SRV.ELF");
+        w.now = died + SEC;
+        t.tick(&mut w);
+        assert_eq!((t.state_of(b"SRV.ELF"), t.state_of(b"RT.ELF")), (Some(State::Running), Some(State::Wanted)));
+        assert_eq!((t.wake_at(), w.count(EventKind::SpawnRefused, "RT.ELF")), (Some(w.now + SEC / 200), 0));
+    }
+
     #[test]
     fn a_refused_spawn_counts_like_a_failure_and_ends_in_a_give_up() {
         let mut w = World::new();
@@ -1255,6 +1337,7 @@ mod tests {
 
     use crate::plan::{self, Plan};
     use crate::scratch::List;
+    use azos_inspect::components::RowStart;
     use azos_inspect::{Builder, Class, NodeId, Reader, Region, Writer};
     use std::sync::atomic::AtomicU64;
 
@@ -1344,6 +1427,7 @@ mod tests {
             path: p.path.as_bytes(),
             lazy: p.lazy,
             deferred: p.deferred,
+            unneeded: p.unneeded,
         }
     }
 
@@ -1401,6 +1485,33 @@ mod tests {
         assert_eq!(t.state_of(b"USER.ELF"), Some(State::Blocked));
         let s = t.settled().unwrap();
         assert_eq!((s.pending, s.unstartable, s.started, s.blocked, s.of), (1, 1, 1, 1, 4));
+    }
+
+    #[test]
+    fn unneeded_row_is_no_fault() {
+        let mut idle = view_row("IDLE.ELF", "idle", "-", RowStart::Unneeded.word());
+        idle.deferred = true;
+        let rows = [
+            idle,
+            view_row("FREE.ELF", "-", "-", RowStart::Yes.word()),
+            view_row("USER.ELF", "-", "idle", RowStart::Yes.word()),
+            view_row("GONE.ELF", "-", "-", RowStart::No.word()),
+            view_row("ODD.ELF", "-", "-", 3),
+        ];
+        let v = write_view(&rows, 5, &[]);
+        let r = read_view(&v);
+        assert!(r.plan.whole);
+        let mut w = World::new();
+        let mut t = Tree::new(intensity(3));
+        let (rows, left_out) = rows_of(&r.plan);
+        t.load_with(&rows, &left_out, r.plan.whole, &mut w);
+        t.start_all(&mut w);
+        assert_eq!(w.spawned_names(), ["FREE.ELF"]);
+        assert_eq!(w.kinds(EventKind::Unneeded).len(), 1);
+        assert_eq!(w.count(EventKind::Unneeded, "IDLE.ELF"), 1);
+        assert_eq!((w.count(EventKind::Unstartable, "GONE.ELF"), w.count(EventKind::Unstartable, "ODD.ELF")), (1, 1));
+        assert_eq!(w.blocked_code("USER.ELF"), Some(0), "nobody will serve it on this boot");
+        assert_eq!(t.settled(), Some(Settled { started: 1, dormant: 0, blocked: 1, unstartable: 2, pending: 0, unneeded: 1, of: 5 }));
     }
 
     /// A row that needs a refused row and a pending one is blocked for the refusal, not for the wait.
@@ -1700,7 +1811,7 @@ mod tests {
         assert_eq!(l.fresh(b"R0.ELF"), Ok(()));
     }
     fn path_row<'a>(image: &'a [u8], path: &'a [u8]) -> Row<'a> {
-        Row { image, restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path, lazy: false, deferred: false }
+        Row { image, restart: b"on-failure", serves: b"-", needs: b"-", dir: b"", path, lazy: false, deferred: false, unneeded: false }
     }
 
     #[test]

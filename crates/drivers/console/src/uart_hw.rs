@@ -197,7 +197,7 @@ pub(super) mod ns16550a {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::RX.push(c);
+            super::rx_line(c);
         }
         any
     }
@@ -205,13 +205,14 @@ pub(super) mod ns16550a {
     /// One FIFO load from `src`, never waiting. THRE with the FIFOs on means
     /// the whole TX FIFO is empty, so up to [`TX_FIFO_DEPTH`] bytes fit.
     /// Otherwise nothing is written. How many bytes went.
-    pub fn tx_fill(src: &[u8]) -> usize {
+    pub fn tx_fill<F: FnMut() -> bool>(src: &[u8], share: &mut crate::tx_ring::Share<F>) -> usize {
         if read_reg(REG_LSR) & LSR_THR_EMPTY == 0 {
             return 0;
         }
-        let n = src.len().min(TX_FIFO_DEPTH);
-        for &b in &src[..n] {
-            send(b);
+        let mut n = 0;
+        while n < src.len().min(TX_FIFO_DEPTH) && share.more() {
+            send(src[n]);
+            n += 1;
         }
         n
     }
@@ -342,16 +343,16 @@ pub(super) mod pl011 {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::RX.push(c);
+            super::rx_line(c);
         }
         write_reg(REG_ICR, INT_RX | INT_RT);
         any
     }
 
     /// One `!TXFF` test per byte, never waiting.
-    pub fn tx_fill(src: &[u8]) -> usize {
+    pub fn tx_fill<F: FnMut() -> bool>(src: &[u8], share: &mut crate::tx_ring::Share<F>) -> usize {
         let mut n = 0;
-        while n < src.len() && n < TX_FIFO_DEPTH && read_reg(REG_FR) & FR_TXFF == 0 {
+        while n < src.len() && n < TX_FIFO_DEPTH && read_reg(REG_FR) & FR_TXFF == 0 && share.more() {
             write_reg(REG_DR, src[n] as u32);
             n += 1;
         }
@@ -461,15 +462,15 @@ pub(super) mod bcm2835_aux {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::RX.push(c);
+            super::rx_line(c);
         }
         any
     }
 
     /// Up to [`TX_FIFO_DEPTH`] bytes from `src`, never waiting.
-    pub fn tx_fill(src: &[u8]) -> usize {
+    pub fn tx_fill<F: FnMut() -> bool>(src: &[u8], share: &mut crate::tx_ring::Share<F>) -> usize {
         let mut n = 0;
-        while n < src.len() && n < TX_FIFO_DEPTH && read_reg(REG_LSR) & LSR_TXE != 0 {
+        while n < src.len() && n < TX_FIFO_DEPTH && read_reg(REG_LSR) & LSR_TXE != 0 && share.more() {
             write_reg(REG_IO, src[n] as u32);
             n += 1;
         }
@@ -518,7 +519,7 @@ pub(super) mod arm_uart {
     pub fn getc_raw() -> u8 { if aux() { aux::getc_raw() } else { pl011::getc_raw() } }
     pub fn enable_irq() { if aux() { aux::enable_irq() } else { pl011::enable_irq() } }
     pub fn irq_handler() -> bool { if aux() { aux::irq_handler() } else { pl011::irq_handler() } }
-    pub fn tx_fill(src: &[u8]) -> usize { if aux() { aux::tx_fill(src) } else { pl011::tx_fill(src) } }
+    pub fn tx_fill<F: FnMut() -> bool>(src: &[u8], share: &mut crate::tx_ring::Share<F>) -> usize { if aux() { aux::tx_fill(src, share) } else { pl011::tx_fill(src, share) } }
     pub fn tx_irq_set(on: bool) { if aux() { aux::tx_irq_set(on) } else { pl011::tx_irq_set(on) } }
     pub fn tx_wait_idle() { if aux() { aux::tx_wait_idle() } else { pl011::tx_wait_idle() } }
 
@@ -548,6 +549,7 @@ pub enum ConsoleUart {
 pub fn select_no_console() {
     select_console(core::ptr::addr_of!(arm_uart::SINK) as usize, ConsoleUart::Pl011);
     NO_CONSOLE.store(true, Ordering::Relaxed);
+    NO_OUTPUT.store(true, Ordering::Relaxed);
 }
 
 /// Make the UART at `base` (a physical address the boot identity-maps as
@@ -594,6 +596,7 @@ pub fn select_no_console() {
     DW.store(false, Ordering::Relaxed);
     set_console_irq(0);
     NO_CONSOLE.store(true, Ordering::Relaxed);
+    NO_OUTPUT.store(true, Ordering::Relaxed);
 }
 
 /// The firmware's console, output only: [`select_no_console`], and each byte goes to `put`. Boot CPU only, before [`init`].
@@ -601,11 +604,15 @@ pub fn select_no_console() {
 pub fn select_firmware_console(put: fn(u8)) {
     select_no_console();
     ns16550a::FIRMWARE.set(put);
+    NO_OUTPUT.store(false, Ordering::Relaxed);
 }
 
 /// The registers are the kernel's own memory.
 #[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
 static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
+
+/// Nothing takes what is written: no UART answers, and no firmware prints it.
+pub(super) static NO_OUTPUT: AtomicBool = AtomicBool::new(false);
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console. Register `n` lives at `base + (n << reg_shift)`,
@@ -651,6 +658,7 @@ pub(super) mod com16550_pio {
     const REG_LCR: u16 = 3;
     const REG_MCR: u16 = 4;
     const REG_LSR: u16 = 5;
+    const LINE_8N1: u8 = 0x03;
     const LSR_DR: u8 = 0x01;
     const LSR_THRE: u8 = 0x20;
     const LSR_TEMT: u8 = 0x40;
@@ -673,7 +681,9 @@ pub(super) mod com16550_pio {
         outb(REG_LCR, 0x80);
         outb(REG_THR, 0x01);
         outb(REG_IER, 0x00);
-        outb(REG_LCR, 0x03);
+        outb(REG_LCR, LINE_8N1);
+        // A port nothing answers at reads as all ones.
+        super::NO_OUTPUT.store(inb(REG_LCR) != LINE_8N1, core::sync::atomic::Ordering::Relaxed);
         outb(REG_FCR, 0xC7);
         outb(REG_MCR, 0x0B);
     }
@@ -718,18 +728,19 @@ pub(super) mod com16550_pio {
             if super::rx_intercept(c) {
                 continue;
             }
-            super::RX.push(c);
+            super::rx_line(c);
         }
         any
     }
     /// Writes into free FIFO room only. THRE means the whole FIFO is empty.
-    pub fn tx_fill(src: &[u8]) -> usize {
+    pub fn tx_fill<F: FnMut() -> bool>(src: &[u8], share: &mut crate::tx_ring::Share<F>) -> usize {
         if !can_write() {
             return 0;
         }
-        let n = src.len().min(TX_FIFO_DEPTH);
-        for &b in &src[..n] {
-            outb(REG_THR, b);
+        let mut n = 0;
+        while n < src.len().min(TX_FIFO_DEPTH) && share.more() {
+            outb(REG_THR, src[n]);
+            n += 1;
         }
         n
     }

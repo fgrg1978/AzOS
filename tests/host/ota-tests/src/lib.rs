@@ -410,6 +410,7 @@ mod tests {
             packages: 3,
             pkg_log: 11,
             pkg_out: true,
+            undone: Some(Undone::Seed),
             last_good:    SLOT_A,
             fw_version_a: 0x0100_0001,
             fw_version_b: 0x0100_0002,
@@ -541,6 +542,7 @@ mod tests {
                 packages: 2,
                 pkg_log: 9,
                 pkg_out: true,
+                undone: Some(Undone::Floor),
                 last_good: SLOT_A,
                 fw_version_a: 1, fw_version_b: 2, fw_version_r: 3,
                 image_size_a: 100, image_size_b: 200, image_size_r: 300,
@@ -820,7 +822,7 @@ mod tests {
     #[test]
     fn bootmeta_worst_length_holds() {
         let mut meta = BootMeta {
-            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX, good: u32::MAX, packages: u32::MAX, pkg_log: u32::MAX, pkg_out: true,
+            active_slot: SLOT_R, last_good: SLOT_R, boot_count: u32::MAX, good: u32::MAX, packages: u32::MAX, pkg_log: u32::MAX, pkg_out: true, undone: Some(Undone::Seed),
             fw_version_a: u32::MAX, fw_version_b: u32::MAX, fw_version_r: u32::MAX,
             image_size_a: u32::MAX, image_size_b: u32::MAX, image_size_r: u32::MAX,
             image_crc_a: u32::MAX, image_crc_b: u32::MAX, image_crc_r: u32::MAX,

@@ -45,6 +45,10 @@ pub const fn console_seed_ifaces(lockdown: bool) -> &'static [u16] {
     }
 }
 
+/// What the console of a held start gets, under the lockdown too: a person at the machine opened it. Its orders are fewer
+/// (`azos_recovery`'s `held_orders`), and no setting is among them.
+pub const HELD_SEED_IFACES: &[u16] = &[key::POWER, key::OTA];
+
 /// `holds` is `WRITE` on the row's endpoint. A command the table does not name is refused.
 pub fn may_proceed(cmd: &str, lockdown: bool, holds: bool) -> bool {
     match row(cmd) {

@@ -15,7 +15,7 @@ use azos_caps::cap_store::net_scope;
 const SLOT: usize = 54;
 const BASE: usize = 0x0900_0000;
 
-struct Scene {
+pub(super) struct Scene {
     tid: u32,
 }
 
@@ -29,7 +29,7 @@ impl Drop for Scene {
 }
 
 /// A ring-3 caller with one mapped page.
-fn caller(tid: u32) -> Scene {
+pub(super) fn caller(tid: u32) -> Scene {
     ipc_task_pool::shim_bind(tid, SLOT);
     azos_caps::cap_store::reset(tid);
     azos_net::socket::socket_release_all(tid);
@@ -47,19 +47,19 @@ fn err(e: Status) -> i64 {
 
 impl Scene {
     /// The authority a row with `target` holds.
-    fn authority(&self, target: &str) -> u64 {
+    pub(super) fn authority(&self, target: &str) -> u64 {
         let (makes, scope) = grant::parse(target.as_bytes()).expect("a target");
         let number = (scope != grant::Scope::ANY).then(|| net_scope::number_of(&scope).expect("room for a scope"));
         azos_caps::cap_store::grant_network(self.tid, makes | 1 << CLASS_READ, number).expect("minted").raw().user_word(self.tid)
     }
 
-    fn call(&self, on: u64, op: u16, w: [u64; 3]) -> i64 {
+    pub(super) fn call(&self, on: u64, op: u16, w: [u64; 3]) -> i64 {
         let mut out = crate::dispatch::SyscallOut::new();
         crate::invoke::sys_invoke(on, INVOKE_REGS | u64::from(op), w[0], w[1], w[2], 0, &mut out)
     }
 
     /// `op` with the address `ip:port` in the caller's memory, `w2` as given.
-    fn at(&self, on: u64, op: u16, ip: [u8; 4], port: u16, w2: u64) -> i64 {
+    pub(super) fn at(&self, on: u64, op: u16, ip: [u8; 4], port: u16, w2: u64) -> i64 {
         azos_sched::UserSlice::new(BASE as u64, SOCKADDR_LEN).write_from(&SockAddr::v4(ip, port).to_bytes()).expect("user page");
         self.call(on, op, [BASE as u64, SOCKADDR_LEN as u64, w2])
     }
@@ -146,6 +146,63 @@ fn accepted_is_a_stream() {
     };
     assert_eq!(from(NET_ACCEPT), ty::NET_STREAM.raw());
     assert_eq!(from(NODE_ACCEPT), ty::SOCKET.raw());
+}
+
+/// An accept tells one network from another, so a server can share its places among those who dial, and does not tell the address. One host
+/// may have all of the last 64 bits of an IPv6 address. Two programs get two tags, and all of one program the same.
+/// Mutants `net-accept-peer-untold`, `net-tag-of-nothing`, `net-tag-unkeyed`, `net-tag-whole-address`, `net-tag-of-any-program`,
+/// `net-tag-of-one-domain`.
+#[test]
+fn accept_tells_the_network() {
+    use azos_net::socket::{self, network_tag, SockAddr6, WireAddr};
+    use azos_sched::domain;
+    const ME: [u8; 4] = [10, 0, 2, 15];
+    let _g = serial();
+    let s = caller(6913);
+    azos_net::shim_fwd::arm(azos_net::shim_fwd::Fwd { ip: ME, mask: [255, 255, 255, 0], ..Default::default() });
+    azos_net::shim_tcp_init([2, 0, 0, 0, 0, 1], ME);
+    let listener = s.at(s.authority("listen"), NET_LISTEN, [0; 4], 7615, 0) as u64;
+    let accept = || {
+        let mut out = crate::dispatch::SyscallOut::new();
+        let r = crate::invoke::sys_invoke(listener, INVOKE_REGS | u64::from(NET_ACCEPT), 0, 0, 0, 0, &mut out);
+        (r, out.regs[0])
+    };
+    assert_eq!(accept(), (err(Status::Again), 0), "nobody dialled");
+    let programs = [(); 2].map(|()| domain::create().expect("a free Domain slot"));
+    let child = domain::create_child(programs[1]).expect("a free Domain slot");
+    let accept_in = |dom| {
+        azos_sched::shim_bind_domain(s.tid, dom);
+        let dialler = azos_net::socket_create_owned(SocketKind::TCP4, s.tid);
+        assert!(socket::socket_connect_start(dialler, &WireAddr::V4(socket::SockAddr::v4(ME, 7615))) >= 0);
+        let (stream, network) = accept();
+        assert_eq!(s.type_of(stream), ty::NET_STREAM);
+        network
+    };
+    let tag_v4 = |program, addr| network_tag(program, &WireAddr::V4(socket::SockAddr::v4(addr, 22)));
+    let v4 = |addr| tag_v4(programs[0], addr);
+    let network = accept_in(programs[0]);
+    let theirs = accept_in(child);
+    assert_ne!(theirs, network, "two programs can compare their clients");
+    assert_eq!(theirs, tag_v4(programs[1], ME), "a child is of its parent's program");
+    assert_ne!(network, 0, "nothing told");
+    assert_eq!(network, v4(ME), "the port is not the network's");
+    assert_ne!(network, v4([10, 0, 2, 16]), "another network has the same tag");
+    // A new start of the stack draws a new secret, as a boot does.
+    azos_net::shim_tcp_init([0; 6], [0; 4]);
+    assert_ne!(network, v4(ME), "the tag follows from the address alone");
+
+    let v6 = |net: u8, low: u8| {
+        let mut addr = [0; 16];
+        addr[..8].copy_from_slice(&[0x20, 1, 0x0d, 0xb8, 0, 1, 0, net]);
+        addr[15] = low;
+        network_tag(programs[0], &WireAddr::V6(SockAddr6 { port: 22, addr }))
+    };
+    assert_eq!(v6(2, 1), v6(2, 9), "two addresses of one network");
+    assert_ne!(v6(2, 1), v6(3, 1));
+    azos_sched::shim_unbind_domain(s.tid);
+    for dom in [child, programs[0], programs[1]] {
+        domain::leave(dom);
+    }
 }
 
 /// The node's address needs the read of the authority, and with the option on nothing but the row opens the network.
@@ -301,7 +358,7 @@ fn listener_takes_its_peers() {
     };
     // A socket nobody connected has the unspecified peer.
     let conn = azos_net::socket_create_owned(SocketKind::TCP4, s.tid);
-    assert!(crate::net_cap::accepts(conn, &under("listen")));
-    assert!(crate::net_cap::accepts(conn, &under("listen:22>0.0.0.0/8")));
-    assert!(!crate::net_cap::accepts(conn, &under("listen:22>10.0.0.0/8")));
+    assert!(crate::net_cap::accepts(s.tid, conn, &under("listen")));
+    assert!(crate::net_cap::accepts(s.tid, conn, &under("listen:22>0.0.0.0/8")));
+    assert!(!crate::net_cap::accepts(s.tid, conn, &under("listen:22>10.0.0.0/8")));
 }

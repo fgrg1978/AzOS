@@ -88,6 +88,12 @@ pub fn tail(buf: &mut [u8], pos: usize, loc: Option<&Location<'_>>, msg: &impl M
     n + 1
 }
 
+/// The whole crash-log entry of a halt that takes no panic handler (a fatal kernel trap, a refused boot). Returns its length.
+pub fn halt_entry(buf: &mut [u8], ts: u64, hart: usize, task: &str, bad_frees: (usize, Option<u64>)) -> usize {
+    let pos = head(buf, ts, hart, task, false, bad_frees);
+    pos + tail(buf, pos, None, &format_args!("fatal kernel halt, not a switch-off; its report went to the console only"), false)
+}
+
 /// What the reset path's report cannot print from a panic message with arguments: where a kernel stack ran out. The overflow trap stores it
 /// (lock-free, one CPU wins), its panic carries a literal, and the report prints [`OverflowNote::line`] after the message.
 pub struct OverflowNote {

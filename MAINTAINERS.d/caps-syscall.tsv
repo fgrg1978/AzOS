@@ -16,3 +16,4 @@ kernel/src/tasks/capsweep.rs	caps-syscall
 tools/gate/rows/caps-syscall.{sh,tsv,d/**}	caps-syscall
 tools/gate/ci/area/caps-syscall.sh	caps-syscall
 tools/lint/areas/caps-syscall/**	caps-syscall
+tools/lint/tid_domain_lint*	caps-syscall

@@ -513,6 +513,8 @@ struct SlotGens {
 struct PortSlot {
     port: SpinLock<Port>,
     hints: AtomicU32,
+    /// `Port::kmem_key`, the Domain it was made for.
+    key: AtomicU32,
     owner: AtomicUsize,
 }
 
@@ -525,7 +527,16 @@ const HINT_BELLS: u32 = 4;
 
 impl PortSlot {
     const fn new() -> Self {
-        Self { port: SpinLock::new(Port::empty()), hints: AtomicU32::new(0), owner: AtomicUsize::new(usize::MAX) }
+        Self {
+            port: SpinLock::new(Port::empty()),
+            hints: AtomicU32::new(0),
+            key: AtomicU32::new(0),
+            owner: AtomicUsize::new(usize::MAX),
+        }
+    }
+
+    fn is_live(&self) -> bool {
+        self.hints.load(Ordering::Acquire) & HINT_LIVE != 0
     }
 }
 
@@ -566,6 +577,7 @@ impl Held<'_> {
             | if p.source_count != 0 { HINT_SOURCES } else { 0 }
             | if p.bells != 0 { HINT_BELLS } else { 0 };
         self.slot.owner.store(if p.active { p.owner_task } else { usize::MAX }, Ordering::Relaxed);
+        self.slot.key.store(p.kmem_key, Ordering::Relaxed);
         self.slot.hints.store(hints, Ordering::Release);
     }
 
@@ -735,6 +747,21 @@ static CANARY_ALL: SpinLock<()> = SpinLock::new(());
 /// the machine out.
 pub const MAX_PORTS_PER_TASK: usize = MAX_PORTS / 2;
 
+/// Places of the port table only a program that owns no port may take, and the kernel (Kconfig `PORT_RESERVED_SLOTS`).
+pub const PORTS_RESERVED: usize = azos_limits::PORT_RESERVED_SLOTS;
+
+/// May task `owner` of the Domain `key` take one of the `free` places of a table that keeps the last `kept` for a program with none
+/// in it? `held`: the task and the Domain of each entry. The copies a program's forks made count as it (`domain::objects_of`), and
+/// the kernel, which has no Domain, is not held back. Asked under the lock that claims the place.
+pub(crate) fn may_take(owner: usize, key: u32, free: usize, kept: usize, mut held: impl Iterator<Item = (usize, u32)>) -> bool {
+    use azos_sched::domain::{objects_of, NONE};
+    if free > kept || key == NONE {
+        return true;
+    }
+    let share = objects_of(key);
+    !held.any(|(o, k)| o == owner || k == key || (k != NONE && objects_of(k) == share))
+}
+
 pub fn port_create(owner_task: usize) -> Option<u32> {
     create_core(owner_task).map(|(r, _)| LAYOUT.idx(r))
 }
@@ -801,16 +828,19 @@ fn create_slot(owner_task: usize, kmem_key: u32, ack_on_wait: bool) -> Option<(u
         // check and both allocate, which is the bug one level down. Same rule
         // and same reasoning as `socket_create`'s quota. A destroy racing the
         // count only ever lowers it.
-        let held = SLOTS
-            .iter()
-            .filter(|s| s.hints.load(Ordering::Acquire) & HINT_LIVE != 0 && s.owner.load(Ordering::Relaxed) == owner_task)
-            .count();
-        if held >= MAX_PORTS_PER_TASK {
+        let held = || {
+            let ports = SLOTS.iter().filter(|s| s.is_live());
+            ports.map(|s| (s.owner.load(Ordering::Relaxed), s.key.load(Ordering::Relaxed)))
+        };
+        if held().filter(|&(owner, _)| owner == owner_task).count() >= MAX_PORTS_PER_TASK {
             return None;
         }
         // `next_gen[i] != 0` excludes a slot this call has marked mid-sweep.
-        let slot = (0..MAX_PORTS)
-            .find(|&i| SLOTS[i].hints.load(Ordering::Acquire) & HINT_LIVE == 0 && gens.next_gen[i] != 0)?;
+        let mut free = (0..MAX_PORTS).filter(|&i| !SLOTS[i].is_live() && gens.next_gen[i] != 0);
+        if !may_take(owner_task, kmem_key, free.clone().count(), PORTS_RESERVED, held()) {
+            return None;
+        }
+        let slot = free.next()?;
         // Taken once a free slot is known, so a full table or a quota
         // refusal consumes none.
         let gen = match objref::take_slot_gen(gens.next_gen[slot], LAYOUT) {

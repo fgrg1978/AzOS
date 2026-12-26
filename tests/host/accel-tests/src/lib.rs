@@ -389,7 +389,7 @@ mod serve_tests {
         assert_eq!((d.tag, d.code), (7, code::OK));
         assert_eq!(out_i32(&bytes(c.arena), &j, 4), vec![1 * 5 + 2 * 7, 1 * 6 + 2 * 8, 3 * 5 + 4 * 7, 3 * 6 + 4 * 8]);
         assert!(reap(&c).is_none());
-        s.detach(i, |_| {});
+        assert_eq!(s.detach(i, |_| {}), 0);
     }
 
     #[test]
@@ -493,10 +493,40 @@ mod serve_tests {
         let c = client(1, 32 * 1024, 600);
         let i = s.attach(c.at, |_| {}).unwrap();
         submit(&c, &matmul_job(2, 2, 2));
-        s.detach(i, |_| {});
+        assert_eq!(s.detach(i, |_| {}), 0);
         assert_eq!(reap(&c).map(|d| d.code), Some(code::REFUSED));
         let again = client(1, 32 * 1024, 600);
         assert!(s.attach(again.at, |_| {}).is_ok());
+    }
+
+    #[test]
+    fn detach_counts_full_ring() {
+        for room in [0, 1] {
+            let mut s = server();
+            let c = client(1, 4096, 600);
+            let i = s.attach(c.at, |_| {}).unwrap();
+            let j = Job { wcet_us: 1, ..matmul_job(1, 1, 1) };
+            for tag in 0..u64::from(SLOTS) {
+                submit(&c, &Job { tag, ..j });
+            }
+            assert_eq!(s.poll(clock(1000), |_| {}), SLOTS as usize);
+            for tag in u64::from(SLOTS)..2 * u64::from(SLOTS) {
+                submit(&c, &Job { tag, ..j });
+            }
+            for _ in 0..room {
+                reap(&c).unwrap();
+            }
+            assert_eq!(s.detach(i, |_| {}), (SLOTS - room) as usize);
+            assert_eq!(c.cmds.len(), 0);
+            let completions: Vec<_> = std::iter::from_fn(|| reap(&c)).collect();
+            assert_eq!(completions.iter().map(|d| d.tag).collect::<Vec<_>>(),
+                (u64::from(room)..u64::from(SLOTS + room)).collect::<Vec<_>>());
+            if room != 0 {
+                assert_eq!(completions.last().unwrap().code, code::REFUSED);
+            }
+            assert_eq!(s.detach(i, |_| {}), 0);
+            assert!(s.attach(c.at, |_| {}).is_ok());
+        }
     }
 
     #[test]

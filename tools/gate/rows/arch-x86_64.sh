@@ -121,6 +121,10 @@ gate_rows_x86_64_boots_to_the_shell() {
         "XCR0 $xcr0_sse,|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" CONFIG_X86_AVX_NEVER=y
     X86_TCG="the row wants XCR0 without AVX-512, which KVM passes on from the host" par "x86_64: AVX probe canary" x86_boot_row "x86_64: AVX probe canary" 2 max \
         "XCR0 $xcr0_avx,|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" CONFIG_X86_AVX_PROBE=y
+    par "x86_64: thermal watch only" x86_boot_row "x86_64: thermal watch only" 2 max \
+        "[THERMAL] watch PASS|[THERMAL] done" "\[THERMAL\] done|KERNEL PANIC" "qemu,thermal-watch-smoke,CONFIG_ENERGY=n"
+    par "x86_64: thermal watch canary" x86_boot_row "x86_64: thermal watch canary" 2 max \
+        "[THERMAL] watch FAIL|[THERMAL] done" "\[THERMAL\] done|KERNEL PANIC" "qemu,thermal-watch-smoke,CONFIG_ENERGY=n" "" thermal-class
     # The boot CPU passes for a Gracemont on old microcode, and every CPU follows it.
     par "x86_64: PCID off for the INVLPG erratum" x86_boot_row "x86_64: PCID off for the INVLPG erratum" 2 max \
         "[MM] PCID stays off: microcode |PCIDE=false|[SMP] CPU 1 online: APIC ID 1|$X86_SHELL" "AzOS shell|KERNEL PANIC" "" "" x86-pcid-erratum
@@ -443,7 +447,8 @@ gate_rows_x86_pci_row() {
                 [ -n "$sel" ] && stop='IOMMU\] fault: |KERNEL PANIC' ;;
             *)
                 { cat "$base"; echo "$GATE_KCONFIG_EXTRA"; } >"$def"
-                [ "$expect" = LOST ] && sel=azos_drv_base/one-vector-any-canary
+                # The driver's word comes `IrqWatch::LOST_S` after the first lost interrupt: the boot goes on past the self-test.
+                [ "$expect" = LOST ] && sel=azos_drv_base/one-vector-any-canary && local X86_LINGER=15
                 [ "$expect" = NOTRIM ] && hd="$hd,discard_granularity=0" ;;
         esac
         logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$kcfg" \
@@ -809,8 +814,8 @@ gate_rows_x86_tsc_watchdog_row() {
         fi
         { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; echo "CONFIG_IGC_RX_QUEUES=$n"; } >"$def"
         rm -f "$kimg" "$kimg.features" "$log"
-        make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-igb-${tag}.config" \
-            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-igb-queues-$n" X86_64_IMG="$kimg" >/dev/null 2>&1 \
+        logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-igb-${tag}.config" \
+            X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-igb-queues-$n" X86_64_IMG="$kimg" \
             && builtin printf '\n' >"$kimg.features" \
             || { bad; echo "      make x86_64 (IGC_RX_QUEUES=$n) did not build"; return; }
         grep -qx "CONFIG_IGC_RX_QUEUES=$n" "$AZOS_OUT/build/x86_64-igb-${tag}.config" \
@@ -935,7 +940,7 @@ gate_rows_x86_pc_haswell() {
 
     # Keep the direct and explicit EFI cells independent of the menu's default
     # boot protocol so that this comparison continues to run after it changes.
-    x86_efi_preset_row() { # x86_efi_preset_row <label> <preset> [corrupt-map|silent-function] [nvme|virtio]
+    x86_efi_preset_row() { # x86_efi_preset_row <label> <preset> [corrupt-map|silent-function] [nvme|virtio|usb]
         local label="$1" preset="$2" canary="${3:-}" disk="${4:-nvme}" name cfg="$ROW_DIR/preset.config"
         # The storage controller the firmware boots from, and the line of its driver.
         local ctrl='[NVME] controller' nvme='nvme,serial=azos-efi,drive=efi-nvme'
@@ -945,6 +950,8 @@ gate_rows_x86_pc_haswell() {
         local argv=() modes=(pvh efi)
         [ -z "$canary" ] && [ "$disk" = nvme ] || modes=(efi)
         [ "$disk" = nvme ] || ctrl='[VIRTIO-BLK] Found block device'
+        # A USB disk is never asked for the boot partition: the start has no volume, and has to say what to do.
+        local usb_says='[SAFETY] ESTOP restored: no system volume. It started from a USB stick,'
         # The driver does not say which PCI function its disk is behind.
         [ "$canary" != silent-function ] || mk+=(X86_64_SELECT=boot-part-silent-function-canary)
         printf '  %-26s' "$label..."
@@ -983,16 +990,18 @@ gate_rows_x86_pc_haswell() {
             if [ "$mode" = efi ]; then
                 esp="$("${mk[@]}" -s print-X86_EFI_ESP)" && test -s "$esp/EFI/BOOT/BOOTX64.EFI" &&
                     cp "$vars" "$ROW_DIR/OVMF_VARS.fd" || { bad; echo '      EFI ESP or vars copy missing'; return; }
-                args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_VOLUME="$copy" \
+                args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_SSH_PORT="$(free_tcp_port)" QEMU_VOLUME="$copy" \
                     OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/OVMF_VARS.fd")" \
                     || { bad; echo '      could not expand EFI arguments'; return; }
-                if [ "$disk" = virtio ]; then
+                if [ "$disk" != nvme ]; then
+                    local instead='virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=efi-nvme'
+                    [ "$disk" = virtio ] || instead='qemu-xhci,id=efi-xhci -device usb-storage,bus=efi-xhci.0,drive=efi-nvme'
                     case "$args" in *"$nvme"*) ;; *) bad; echo "      no '$nvme' to replace in the EFI arguments"; return ;; esac
-                    args="${args/"$nvme"/virtio-blk-pci,disable-legacy=on,iommu_platform=on,drive=efi-nvme}"
+                    args="${args/"$nvme"/$instead}"
                 fi
                 read -r -a argv <<< "qemu-system-x86_64 $args -device intel-iommu,intremap=off"
             else
-                args="$("${mk[@]}" -s print-QEMU_SYSTEM_x86_64 QEMU_VOLUME="$copy")" \
+                args="$("${mk[@]}" -s print-QEMU_SYSTEM_x86_64 QEMU_SSH_PORT="$(free_tcp_port)" QEMU_VOLUME="$copy")" \
                     || { bad; echo '      could not expand PVH arguments'; return; }
                 read -r -a argv <<< "$args"
             fi
@@ -1008,7 +1017,9 @@ gate_rows_x86_pc_haswell() {
                 if grep -aqE 'KERNEL PANIC|\[FATAL\]|\[IR\] FATAL|\[X86-TRAP\]|\[EFI\] refusing' "$log"; then
                     verdict=refused; break
                 fi
-                if grep -aqE '\[DISK\] boot partition .* is on no disk' "$log"; then verdict='no boot disk'; break; fi
+                if [ "$disk" = usb ]; then
+                    if grep -aqF "$usb_says" "$log"; then verdict='said why'; break; fi
+                elif grep -aqE '\[DISK\] boot partition .* is on no disk' "$log"; then verdict='no boot disk'; break; fi
                 if grep -aqF 'azos$ ' "$log"; then
                     elapsed=$((SECONDS - started))
                     verdict='shell did not answer'
@@ -1034,6 +1045,14 @@ gate_rows_x86_pc_haswell() {
                     ok
                 else
                     bad; echo "      the unnamed function was taken for the boot disk, or never came up: $verdict ($log)"
+                fi
+                return
+            fi
+            if [ "$disk" = usb ]; then
+                if [ "$verdict" = 'said why' ] && ! grep -aqF '[FS] FAT32 mounted at /fat' "$log"; then
+                    ok
+                else
+                    bad; echo "      a start from a USB stick did not say so: $verdict ($log)"
                 fi
                 return
             fi
@@ -1081,6 +1100,7 @@ gate_rows_x86_pc_haswell() {
     par -s "x86_64: server cell boots on q35 under OVMF (own EFI)" x86_efi_preset_row "x86_64: server cell boots on q35 under OVMF (own EFI)" server
     par -s "x86_64: EFI corrupt memory map canary" x86_efi_preset_row "x86_64: EFI corrupt memory map canary" desktop corrupt-map
     par -s "x86_64: EFI boots from virtio-blk-pci" x86_efi_preset_row "x86_64: EFI boots from virtio-blk-pci" server "" virtio
+    par -s "x86_64: EFI loader on a USB stick says why it is stopped" x86_efi_preset_row "x86_64: EFI loader on a USB stick says why it is stopped" server "" usb
     par -s "x86_64: EFI unnamed boot function canary" x86_efi_preset_row "x86_64: EFI unnamed boot function canary" server silent-function virtio
 } # gate rows
 
@@ -1587,7 +1607,7 @@ gate_rows_x86_sdktest_row() {
     x86_sdktest_row() { # x86_sdktest_row <label> <PASS|CANARY|PROCESS>
         local label="$1" expect="$2" feats=""
         [ "$expect" = CANARY ] && feats=mem-quota-canary
-        [ "$expect" = PROCESS ] && feats=ipc-endpoint-canary
+        [ "$expect" = PROCESS ] && feats=qemu-demo-grants
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"

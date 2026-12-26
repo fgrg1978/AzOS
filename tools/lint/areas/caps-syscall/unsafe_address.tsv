@@ -5,5 +5,3 @@
 # python3 tools/lint/unsafe_address.py --update
 # path	fns	structs
 crates/core/syscall/src/vm.rs	2	0
-userspace/tests/hello/src/main.rs	1	0
-userspace/tests/syscall_test/src/main.rs	1	0

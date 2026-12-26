@@ -191,7 +191,7 @@ impl Spare {
             // Canary `slot-chunk-refused-canary`: past the limit the touch is refused.
             let take = if cfg!(feature = "slot-chunk-refused-canary") { TableCharge::Take } else { TableCharge::Promised };
             if !vmm::table_charge(s.root, take) {
-                return Err(KernelError::OutOfMemory);
+                return Err(KernelError::Quota);
             }
             match WordPage::zeroed() {
                 Ok(p) => {

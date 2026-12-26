@@ -86,6 +86,9 @@ fn current(edid: Option<&Edid>) -> Option<(crate::FbInfo, (u32, u32, u32))> {
 
 impl Scanout for FbScanout {
     fn connector(&self) -> Option<ConnectorInfo> {
+        if crate::screen_kept() {
+            return None;
+        }
         let e = EDID.get();
         let (fb, cur) = current(e.as_ref())?;
         let (width_mm, height_mm) = e.map_or((0, 0), |e| (e.width_mm, e.height_mm));

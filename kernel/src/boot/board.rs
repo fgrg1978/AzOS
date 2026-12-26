@@ -49,7 +49,7 @@ pub(crate) fn install_board_hw() {
     super::hwbus::bind(&["k1-tsensor"]);
     // VideoCore mailbox: thermal reads temperature and, with ENERGY, moves the ARM clock.
     // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
-    #[cfg(all(feature = "energy", target_arch = "aarch64"))]
+    #[cfg(all(any(feature = "energy", feature = "thermal"), target_arch = "aarch64"))]
     super::hwbus::bind(&["rpi-mbox"]);
     #[cfg(feature = "gpio-power-key")]
     super::hwbus::bind(&["gpio-pl061"]);
@@ -126,15 +126,38 @@ pub(crate) fn publish_partitions() {
     }
 }
 
-/// The boot has no volume to replay the recorder from. `disk`: there is a disk and its volume did not mount, or the loader
-/// named its partition and no one disk could be told to hold it.
-pub(crate) fn start_without_recorder(disk: bool) {
+/// Why this start has no volume, and whether it is latched for that.
+static NO_VOLUME: azos_sync::SpinLock<Option<(azos_actuation::logger::NoVolume, bool)>> = azos_sync::SpinLock::new(None);
+
+/// The boot has no volume to replay the recorder from.
+pub(crate) fn start_without_recorder(why: azos_actuation::logger::NoVolume) {
     #[cfg(feature = "tpm")]
     let anchor = super::tpm::stop_anchor();
     #[cfg(not(feature = "tpm"))]
     let anchor = azos_actuation::logger::Anchor::None;
-    if let Some(replay) = azos_actuation::logger::replay_no_volume(disk, anchor) {
+    let replay = azos_actuation::logger::replay_no_volume(why, anchor);
+    *NO_VOLUME.lock() = Some((why, replay.is_some()));
+    if let Some(replay) = replay {
         azos_actuation::boot_latch::apply(replay);
+    }
+}
+
+/// What the screen says for as long as the latch of a start with no volume stands.
+pub(super) fn standing_notice() -> Option<[&'static str; 5]> {
+    let (why, latched) = (*NO_VOLUME.lock())?;
+    (latched && azos_actuation::estop::estop_is_active()).then(|| why.screen(false))
+}
+
+/// Tell whoever stands at the machine what [`start_without_recorder`] found: that ran before there was a screen. `ended`: the start goes no further.
+pub(super) fn show_no_volume(ended: bool) {
+    let lines = if ended { (*NO_VOLUME.lock()).map(|(why, _)| why.screen(true)) } else { standing_notice() };
+    let Some(lines) = lines else { return };
+    let shown = super::trusted_screen::notice(&lines.map(str::as_bytes), ended);
+    // Every console line reaches the text console on the screen, if there is one.
+    if ended || (!shown && cfg!(feature = "fb-console")) {
+        for line in lines.iter().filter(|l| !l.is_empty()) {
+            azos_records::kwarn!("[SAFETY] {}", line);
+        }
     }
 }
 
@@ -383,10 +406,27 @@ pub(crate) fn install_flight_recorder() {
 
     use azos_actuation::logger::BootReplay;
     let boot_replay = match azos_fs::fat32_mount_volume() {
-        Ok(vol) => azos_actuation::logger::replay_boot(
-            &mut FatReplay { vol, file: None }),
+        Ok(vol) => {
+            use azos_actuation::logger::{logger_seed_key_changes, open_key_changes};
+            let mut files = FatReplay { vol, file: None };
+            let replay = azos_actuation::logger::replay_boot(&mut files);
+            if replay.may_hold_key_change {
+                match open_key_changes(&mut files) {
+                    Ok(open) => logger_seed_key_changes(open),
+                    Err(e) => azos_records::kwarn!("[KEYS] the recorder's last file cannot be read ({:?}): a change of a key that was \
+                                                    cut short would not be told", e),
+                }
+            }
+            replay
+        }
         // Mounted a moment ago and no volume now: the medium is there and cannot be read, which fails safe.
         Err(_) => BootReplay::UNREAD,
+    };
+    let boot_replay = if super::boot_part::names_differ() {
+        azos_records::kwarn!("[SAFETY] a stop may be kept on the partition that was not read");
+        boot_replay.beside_another()
+    } else {
+        boot_replay
     };
     azos_actuation::boot_latch::apply(boot_replay);
 

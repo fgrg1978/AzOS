@@ -11,7 +11,8 @@ use super::vfs::{FileSystem as _, InodeKey};
 use fat32::FAT32_FS as FAT;
 use fs_test_drivers::{
     disk_bad_sector, disk_discard, disk_discard_calls, disk_flush_fail_nth, disk_flush_mode, disk_image, disk_lossy, disk_peek, disk_poke, disk_refuse,
-    disk_write_during_read_of, disk_write_fail_after, disk_write_fail_clear, disk_write_fail_next, disk_write_fail_nth, disk_write_fail_sector, FlushMode,
+    disk_write_during_read_of, disk_write_fail_after, disk_write_fail_clear, disk_write_fail_next, disk_write_fail_nth, disk_write_fail_sector,
+    disk_write_fail_sectors, disk_writeback, FlushMode,
 };
 
 const EOC: u32 = 0x0FFF_FFFF;
@@ -22,7 +23,7 @@ const OP_OVERWRITE: u8 = 5;
 const OP_RENAME: u8 = 6;
 const FAT_CLEAN: u32 = 0x0800_0000;
 
-fn raw_dirent(img: &mut [u8], sector: usize, slot: usize, name83: &[u8; 11], cluster: u32, size: u32) {
+pub(super) fn raw_dirent(img: &mut [u8], sector: usize, slot: usize, name83: &[u8; 11], cluster: u32, size: u32) {
     let off = sector * SECTOR + slot * 32;
     img[off..off + 32].fill(0);
     img[off..off + 11].copy_from_slice(name83);
@@ -34,7 +35,7 @@ fn raw_dirent(img: &mut [u8], sector: usize, slot: usize, name83: &[u8; 11], clu
 
 /// A PENDING record: `(op, new chain, old chain, dirent sector, dirent offset, size)`, and `extra` at the reserved bytes. The name the
 /// record keeps is the one its slot has now.
-fn raw_record(img: &mut [u8], op: u8, (cluster, old): (u32, u32), (sector, off): (usize, u16), size: u32, extra: &[u8]) {
+pub(super) fn raw_record(img: &mut [u8], op: u8, (cluster, old): (u32, u32), (sector, off): (usize, u16), size: u32, extra: &[u8]) {
     let j = fat32::JOURNAL_SECTOR as usize * SECTOR;
     img[j..j + SECTOR].fill(0);
     img[j..j + 4].copy_from_slice(b"JRNL");
@@ -296,8 +297,9 @@ fn damaged_old_chain_still_mounts() {
     assert!(marked_clean(&g));
 }
 
-/// **Mutants** `fat-recover-overwrite-unreadable`, `fat-recover-rename-unreadable`: an entry that does not read passes for another
-/// one, and the record goes.
+/// The entry of an overwrite, the FAT of its new chain, or the source of a rename does not read: that says nothing, and the record stays.
+///
+/// **Mutants** `fat-recover-slot-unreadable`, `fat-recover-overwrite-unreadable`, `fat-recover-rename-unreadable`.
 #[test]
 fn unread_entry_keeps_the_record() {
     let _g = serial();
@@ -305,13 +307,18 @@ fn unread_entry_keeps_the_record() {
     let (g, mut over) = volume(&[(b"A       DAT", 3)], &[(3, EOC), (4, EOC)]);
     let (root, dir) = (cluster_sector(&g, 2), cluster_sector(&g, 5));
     raw_record(&mut over, OP_OVERWRITE, (4, 3), (root, 0), 9, &[]);
+    // The entry of the new chain is in the second sector of the FAT. The rest of the tree is in the first.
+    let (_, mut far) = volume(&[(b"A       DAT", 3)], &[(3, EOC), (150, EOC)]);
+    raw_record(&mut far, OP_OVERWRITE, (150, 3), (root, 0), 9, &[]);
+    let second = g.rsvd as usize + 1;
     // The source of the rename is in a directory of its own.
     let (_, mut ren) = volume(&[(b"D          ", 5), (b"B       DAT", 4)], &[(3, EOC), (4, EOC), (5, EOC)]);
     ren[root * SECTOR + 11] = 0x10;
     ren[root * SECTOR + 28..root * SECTOR + 32].fill(0);
     raw_dirent(&mut ren, dir, 0, b"A       DAT", 3, 1);
     rename_record(&mut ren, root, (dir, 0));
-    for (img, bad, name, after) in [(over, root, b"A       DAT", (4, 9)), (ren, dir, b"B       DAT", (3, 1))] {
+    let cases = [(over, root, b"A       DAT", (4, 9)), (far, second, b"A       DAT", (150, 9)), (ren, dir, b"B       DAT", (3, 1))];
+    for (img, bad, name, after) in cases {
         super::swap_medium(img);
         disk_bad_sector(bad as u64);
         mount_read_only();
@@ -549,6 +556,92 @@ fn replay_takes_chain_with_tail() {
     assert!(fat32::fat32_lookup_root(b"A       DAT").is_err());
     assert_eq!(fat32::fat32_lookup_root(b"B       DAT"), Ok((3, 1)));
     assert_eq!((fat_entry(&g, 4), journal_state()), (0, 0), "the check gives the old chain back");
+}
+
+/// Another computer wrote to the file between the cut and this mount: the replay hides none of its bytes, and gives back none it cut off. The
+/// record says 600 bytes. A rename whose two names both reach the file, and disagree about its size in a way the record does not explain, is
+/// left for a person.
+///
+/// **Mutants** `fat-replay-overwrite-writes-the-old-size`, `fat-replay-rename-writes-the-old-size`, `fat-replay-shortened-file-does-not-fit`,
+/// `fat-replay-ends-a-later-source`.
+#[test]
+fn replay_keeps_a_later_size() {
+    let _g = serial();
+    let _wt = crate::write_through();
+    let long: &[(u32, u32)] = &[(3, 5), (5, 6), (6, EOC), (4, EOC)];
+    let short: &[(u32, u32)] = &[(3, EOC), (4, EOC)];
+    // The chains, A's size, B's first cluster and size, what they are afterwards, and whether the volume is read-only.
+    let renames = [
+        ("longer target", long, 600, (3, 1100), None, (3, 1100), false),
+        ("shorter target", short, 600, (3, 10), None, (3, 10), false),
+        ("longer source", long, 1100, (4, 1), Some((3, 1100)), (4, 1), false),
+        ("longer source, both names", long, 1100, (3, 600), Some((3, 1100)), (3, 600), true),
+    ];
+    for (what, chains, a, (first, b), a_after, b_after, read_only) in renames {
+        let (g, mut img) = volume(&[], chains);
+        let root = cluster_sector(&g, 2);
+        raw_dirent(&mut img, root, 0, b"A       DAT", 3, a);
+        raw_dirent(&mut img, root, 1, b"B       DAT", first, b);
+        rename_record(&mut img, root, (root, 0));
+        let size = fat32::JOURNAL_SECTOR as usize * SECTOR + 22;
+        img[size..size + 4].copy_from_slice(&600u32.to_le_bytes());
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()), "{what}");
+        assert_eq!(fat32::fat32_lookup_root(b"A       DAT").ok(), a_after, "{what}");
+        assert_eq!(fat32::fat32_lookup_root(b"B       DAT"), Ok(b_after), "{what}");
+        assert_eq!((fat32::fat32_read_only(), journal_state()), (read_only, 0), "{what}: {:?}", fat32::fat32_mount_report());
+    }
+    for (chains, size) in [(long, 1100), (short, 10)] {
+        let (g, mut img) = volume(&[], chains);
+        let root = cluster_sector(&g, 2);
+        raw_dirent(&mut img, root, 0, b"A       DAT", 3, size);
+        raw_record(&mut img, OP_OVERWRITE, (3, 4), (root, 0), 600, &[]);
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()), "{size}");
+        assert_eq!(fat32::fat32_lookup_root(b"A       DAT"), Ok((3, size)));
+        assert_eq!((fat32::fat32_read_only(), journal_state()), (false, 0), "{size}: {:?}", fat32::fat32_mount_report());
+    }
+}
+
+/// A rename of `A` over `B`, a save over `B` and one that empties it are cut with the record written and no entry changed. Another computer then
+/// writes to `B`, longer or in place: what it wrote stays, and so does `A`. With `B` left alone the record is finished.
+///
+/// **Mutants** `fat-replay-over-an-edited-file`, `fat-record-has-no-stamp`, `fat-rename-over-an-edited-file`.
+#[test]
+fn replay_spares_edited_old_file() {
+    let _g = serial();
+    let _wt = crate::write_through();
+    let cut: [(&str, fn() -> bool, Option<(u32, u32)>); 2] = [
+        ("rename", || crate::root_io::rename(b"A       DAT", b"B       DAT").is_err(), None),
+        ("save", || crate::root_io::write_file(b"B       DAT", b"new").is_err(), Some((3, 1))),
+    ];
+    for (what, cut, a_when_finished) in cut {
+        // The bytes of the entry of `B` that the other computer changes, and its size afterwards.
+        for (at, value, size) in [(28, 2u8, 2u32), (24, 0x21, 1), (11, FILE, 1)] {
+            let left_alone = at == 11;
+            let (g, img) = volume(&[(b"A       DAT", 3), (b"B       DAT", 4)], &[(3, EOC), (4, EOC)]);
+            let root = cluster_sector(&g, 2);
+            super::swap_medium(img);
+            assert_eq!(fat32::fat32_mount(), Ok(()));
+            disk_write_fail_sector(root as u64, 0);
+            assert!(cut(), "{what}: precondition: the entry was refused");
+            disk_write_fail_clear();
+            assert_eq!(journal_state(), PENDING, "{what}: precondition");
+            let mut img = disk_image();
+            img[root * SECTOR + 32 + at] = value;
+            super::swap_medium(img);
+            assert_eq!(fat32::fat32_mount(), Ok(()));
+            let (a, b) = (fat32::fat32_lookup_root(b"A       DAT").ok(), fat32::fat32_lookup_root(b"B       DAT"));
+            if left_alone {
+                assert_eq!(a, a_when_finished, "{what}");
+                assert_ne!(b, Ok((4, 1)), "{what}: the record was not finished");
+            } else {
+                assert_eq!((a, b), (Some((3, 1)), Ok((4, size))), "{what}, byte {at}");
+                assert_eq!((fat_entry(&g, 3), fat_entry(&g, 4)), (EOC, EOC), "{what}, byte {at}");
+            }
+            assert_eq!((journal_state(), fat32::fat32_read_only()), (0, false), "{what}, byte {at}");
+        }
+    }
 }
 
 /// More truncates than there are places to hold a chain, with no flush: on the medium every name still has its chain.
@@ -1009,6 +1102,507 @@ fn unmoved_sector_keeps_good_clusters() {
             assert_eq!(back, [7; SECTOR], "cluster {c}: a good sector's bytes");
         }
     }
+}
+
+/// A file of three clusters on a full volume, and its middle sector: the device keeps its old bytes there, and the sync says so.
+fn sector_not_saved(prepare: impl FnOnce(&mut Vec<u8>)) -> usize {
+    sector_not_saved_on(prepare, |_| {})
+}
+
+/// `mounted` gets the sector once the volume is mounted.
+fn sector_not_saved_on(prepare: impl FnOnce(&mut Vec<u8>), mounted: impl FnOnce(u64)) -> usize {
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let used: Vec<_> = (6..last as u32).map(|c| (c, EOC)).chain([(3, 4), (4, 5), (5, EOC)]).collect();
+    let (_, mut img) = volume(&[(b"A       DAT", 3)], &used);
+    let bad = cluster_sector(&g, 4);
+    img[bad * SECTOR..(bad + 1) * SECTOR].fill(b'S');
+    prepare(&mut img);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    mounted(bad as u64);
+    disk_write_fail_sector(bad as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 3 * SECTOR]), Ok(3 * SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the lost bytes are told");
+    disk_write_fail_clear();
+    bad
+}
+
+fn unsaved() -> Vec<(String, u64)> {
+    let mut got = Vec::new();
+    fat32::fat32_unsaved(|path, sector| got.push((path.unwrap_or("?").to_string(), sector)));
+    got
+}
+
+/// The mount after a cut, or after an unmount, names the file with the sector that was not saved, and the sector fails instead of
+/// showing the old bytes. The loss was told, so the unmount passes, and the next mount still knows. A write there ends it, also one
+/// of the very bytes the device held.
+///
+/// **Mutants** `fat-unsaved-not-listed`, `fat-unsaved-not-read`, `fat-unsaved-listed-for-good`.
+#[test]
+fn unsaved_sector_told_after_remount() {
+    let _g = serial();
+    for cut in [true, false] {
+        let bad = sector_not_saved(|_| {});
+        if !cut { assert_ne!(unmount(), Ok(())); }
+        super::swap_medium(disk_image());
+        for _ in 0..2 {
+            assert_eq!(fat32::fat32_mount(), Ok(()));
+            assert_eq!(unsaved(), vec![("/A.DAT".to_string(), bad as u64)], "cut {cut}");
+            let mut back = [0u8; SECTOR];
+            assert_eq!(FAT.read_at(&key(b"A.DAT"), SECTOR as u64, &mut back), Err(super::vfs::FsErr::Io), "cut {cut}: the old bytes are shown");
+            for at in [0, 2 * SECTOR] {
+                assert_eq!(FAT.read_at(&key(b"A.DAT"), at as u64, &mut back), Ok(SECTOR), "cut {cut}: from {at}");
+                assert_eq!(back, [7; SECTOR], "cut {cut}: from {at}");
+            }
+            assert_eq!(unmount(), Ok(()), "cut {cut}: told already");
+        }
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(FAT.write_at(&key(b"A.DAT"), SECTOR as u64, &[b'S'; SECTOR]), Ok(SECTOR));
+        assert_eq!(fat32::fat32_sync(), Ok(()));
+        assert!(unsaved().is_empty(), "cut {cut}: written again");
+        assert_eq!(unmount(), Ok(()));
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert!(unsaved().is_empty(), "cut {cut}: written again, a mount ago");
+        let mut back = [0u8; SECTOR];
+        assert_eq!((FAT.read_at(&key(b"A.DAT"), SECTOR as u64, &mut back), back), (Ok(SECTOR), [b'S'; SECTOR]), "cut {cut}");
+    }
+}
+
+/// Another system wrote the sector between the two mounts: it reads, and nothing is told.
+///
+/// **Mutant** `fat-unsaved-kept-over-a-write`.
+#[test]
+fn unsaved_sector_written_elsewhere_reads() {
+    let _g = serial();
+    let bad = sector_not_saved(|_| {});
+    let mut img = disk_image();
+    img[bad * SECTOR..(bad + 1) * SECTOR].fill(5);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert!(unsaved().is_empty());
+    let mut back = [0u8; SECTOR];
+    assert_eq!((FAT.read_at(&key(b"A.DAT"), SECTOR as u64, &mut back), back), (Ok(SECTOR), [5; SECTOR]));
+}
+
+/// The lost sector does not read once, when the list is written or at the next mount. It reads again later, with the old bytes, and
+/// every mount still tells the loss.
+///
+/// **Mutants** `fat-unread-loss-unlisted`, `fat-unread-loss-is-a-write`, `fat-unknown-print-is-a-write`.
+#[test]
+fn unread_loss_stays_listed() {
+    let _g = serial();
+    for listing in [true, false] {
+        let bad = sector_not_saved_on(|_| {}, |s| if listing { disk_bad_sector(s) }) as u64;
+        super::swap_medium(disk_image());
+        if !listing { disk_bad_sector(bad); }
+        for mount in 0..3 {
+            assert_eq!(fat32::fat32_mount(), Ok(()));
+            assert_eq!(unsaved(), vec![("/A.DAT".to_string(), bad)], "listing {listing}, mount {mount}");
+            let mut back = [0u8; SECTOR];
+            assert_eq!(FAT.read_at(&key(b"A.DAT"), SECTOR as u64, &mut back), Err(super::vfs::FsErr::Io), "listing {listing}, mount {mount}");
+            assert_eq!(unmount(), Ok(()), "listing {listing}, mount {mount}: told already");
+            super::swap_medium(disk_image());
+        }
+    }
+}
+
+/// The sectors the medium's list names in `img`.
+pub(super) fn listed(img: &[u8]) -> Vec<u64> {
+    let list = &img[10 * SECTOR..11 * SECTOR];
+    if list[..4] != *b"UNSV" { return Vec::new(); }
+    list[8..SECTOR - 8].chunks_exact(16).map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())).filter(|&s| s != 0).collect()
+}
+
+/// The list as a mount leaves it on the medium: each of `sectors`, with the bytes it has in `img`.
+pub(super) fn plant_unsaved(img: &mut [u8], sectors: &[usize]) {
+    const LIST: usize = 10 * SECTOR;
+    const VOL_ID: usize = 67;
+    let print = |b: &[u8]| b.iter().fold(0xCBF2_9CE4_8422_2325u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01B3));
+    let mut list = [0u8; SECTOR];
+    list[..4].copy_from_slice(b"UNSV");
+    list[4..8].copy_from_slice(&img[VOL_ID..VOL_ID + 4]);
+    for (slot, &s) in list[8..].chunks_exact_mut(16).zip(sectors) {
+        slot[..8].copy_from_slice(&(s as u64).to_le_bytes());
+        slot[8..].copy_from_slice(&print(&img[s * SECTOR..][..SECTOR]).to_le_bytes());
+    }
+    let check = print(&list[..SECTOR - 8]);
+    list[SECTOR - 8..].copy_from_slice(&check.to_le_bytes());
+    img[LIST..LIST + SECTOR].copy_from_slice(&list);
+}
+
+/// Sectors looked up in the cache and read off the device so far: what a walk costs, whatever is cached.
+fn steps() -> u32 {
+    let (hits, misses) = fat32::fat32_cache_stats();
+    hits + misses + fs_test_drivers::disk_stats().0
+}
+
+const DIR: u8 = 0x10;
+
+fn raw_dir(img: &mut [u8], sector: usize, slot: usize, name83: &[u8; 11], cluster: u32) {
+    raw_dirent(img, sector, slot, name83, cluster, 0);
+    img[sector * SECTOR + slot * 32 + 11] = DIR;
+}
+
+/// 1000 clusters. The root, clusters 2 to 21, names `first` 320 times. Clusters 30 to 929 are one chain of deleted entries. The last eight
+/// clusters are in use and nothing names them; the list has the sector of the last one.
+fn crafted(first: u32, attr: u8) -> (Geom, Vec<u8>) {
+    let g = Geom { total_sectors: 1048, ..Geom::default() };
+    let mut img = build(&g);
+    for (from, to) in [(2, 21), (30, 929)] {
+        for c in from..=to { set_fat(&mut img, &g, c, if c == to { EOC } else { c + 1 }); }
+    }
+    for c in 994..=1001 { set_fat(&mut img, &g, c, EOC); }
+    for i in 0..320usize {
+        let name: [u8; 11] = format!("F{i:<10}").into_bytes().try_into().unwrap();
+        let sector = cluster_sector(&g, 2 + i as u32 / 16);
+        raw_dirent(&mut img, sector, i % 16, &name, first, 1);
+        img[sector * SECTOR + i % 16 * 32 + 11] = attr;
+    }
+    for c in 30..=929 {
+        let s = cluster_sector(&g, c) * SECTOR;
+        for e in 0..16 { img[s + e * 32] = 0xE5; }
+    }
+    plant_unsaved(&mut img, &[cluster_sector(&g, 1001)]);
+    (g, img)
+}
+
+/// Three hundred files on one chain, three hundred directories on one chain, or a directory that names itself: a clean volume whose tree
+/// is far longer than its clusters. The mount gives it a walk as long as a sound tree's, tells the sector without a name, and serves.
+///
+/// **Mutants** `fat-tree-walk-has-no-end`, `fat-tree-directories-have-no-end`.
+#[test]
+fn crafted_tree_ends_the_naming() {
+    let _g = serial();
+    for (first, attr) in [(30, FILE), (30, DIR), (2, DIR)] {
+        let (g, img) = crafted(first, attr);
+        super::swap_medium(img);
+        let before = steps();
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        let took = steps() - before;
+        assert!(took < 40_000, "{first}, {attr:#x}: the mount looked at {took} sectors of a volume of 1048");
+        assert_eq!(unsaved(), vec![("?".to_string(), cluster_sector(&g, 1001) as u64)], "{first}, {attr:#x}");
+        assert!(!fat32::fat32_read_only());
+    }
+}
+
+/// `D` has one entry, itself. No path is that deep, so the walk ends long before its budget.
+///
+/// **Mutant** `fat-tree-has-no-depth`.
+#[test]
+fn self_named_directory_ends_soon() {
+    let _g = serial();
+    let (g, mut img) = volume(&[], &[(3, EOC), (10, EOC)]);
+    for dir in [2, 3] { raw_dir(&mut img, cluster_sector(&g, dir), 0, b"D          ", 3); }
+    plant_unsaved(&mut img, &[cluster_sector(&g, 10)]);
+    super::swap_medium(img);
+    let before = steps();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let took = steps() - before;
+    assert!(took < 2000, "the mount looked at {took} sectors");
+    assert_eq!(unsaved(), vec![("?".to_string(), cluster_sector(&g, 10) as u64)]);
+}
+
+/// Every directory looked in names 320 more: what waits for its turn stays within its share of the heap.
+///
+/// **Mutant** `fat-tree-waits-without-end`.
+#[test]
+fn waiting_directories_are_bounded() {
+    let _g = serial();
+    // The sector cache is made by the first mount.
+    super::swap_medium(volume(&[], &[]).1);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    super::swap_medium(crafted(2, DIR).1);
+    crate::alloc_peak::reset();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let peak = crate::alloc_peak::largest();
+    assert!(peak < 512 * 1024, "the mount took {peak} bytes in one piece");
+}
+
+/// An unclean volume of 1000 clusters. Sixty directories have a first cluster each, and all run into one chain of 900 full ones: it is
+/// looked in once, for the first of them. The one after them is still looked in: of the eight clusters `crafted` leaves without a name, it has
+/// one and its file another. The other six may be files of the directories that were not looked in, so they are not called lost.
+///
+/// **Mutants** `fat-check-looks-again-each-time`, `fat-check-queues-the-joined`, `fat-check-calls-unseen-files-lost`.
+#[test]
+fn joined_directories_are_seen_once() {
+    let _g = serial();
+    let (g, mut img) = crafted(30, DIR);
+    img[10 * SECTOR..11 * SECTOR].fill(0);
+    set_fat(&mut img, &g, 1, EOC & !FAT_CLEAN);
+    for i in 0..320usize {
+        let sector = cluster_sector(&g, 2 + i as u32 / 16);
+        if i > 60 {
+            img[sector * SECTOR + i % 16 * 32] = 0xE5;
+            continue;
+        }
+        if i == 60 {
+            raw_dir(&mut img, sector, i % 16, b"LAST       ", 995);
+            raw_dirent(&mut img, cluster_sector(&g, 995), 0, b"F          ", 996, 1);
+            continue;
+        }
+        let own = 930 + i as u32;
+        let name: [u8; 11] = format!("D{i:<10}").into_bytes().try_into().unwrap();
+        raw_dir(&mut img, sector, i % 16, &name, own);
+        set_fat(&mut img, &g, own, 30);
+        let s = cluster_sector(&g, own) * SECTOR;
+        for e in 0..16 { img[s + e * 32] = 0xE5; }
+    }
+    super::swap_medium(img);
+    let before = steps();
+    mount_read_only();
+    let took = steps() - before;
+    assert!(took < 6 * 1048, "the check looked at {took} sectors of a volume of 1048");
+    let r = fat32::fat32_mount_report();
+    assert!(r.checked && !r.limited && !r.complete && r.reclaimed == 0, "{r:?}");
+    assert_eq!((r.cross_linked, r.unseen_clusters, r.lost_clusters), (59, 6, 0), "{r:?}");
+}
+
+/// Sixty-six thousand directories in the root of an unclean volume, each sound: all wait for their turn at once, in little memory, and each
+/// is looked in. The last one has a file.
+///
+/// **Mutant** `fat-check-forgets-directories`.
+#[test]
+fn every_waiting_directory_is_checked() {
+    const DIRS: u32 = 66_000;
+    let _g = serial();
+    // The sector cache is made by the first mount.
+    super::swap_medium(volume(&[], &[]).1);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let root = DIRS / 16;
+    let fat_sz32 = (3 + root + DIRS).div_ceil(128);
+    let g = Geom { fat_sz32, total_sectors: (33 + 2 * fat_sz32 + root + DIRS) as usize, ..Geom::default() };
+    let mut img = build(&g);
+    set_fat(&mut img, &g, 1, EOC & !FAT_CLEAN);
+    for c in 2..2 + root { set_fat(&mut img, &g, c, if c == 1 + root { EOC } else { c + 1 }); }
+    for i in 0..DIRS {
+        let name: [u8; 11] = format!("D{i:<10}").into_bytes().try_into().unwrap();
+        raw_dir(&mut img, cluster_sector(&g, 2 + i / 16), i as usize % 16, &name, 2 + root + i);
+        set_fat(&mut img, &g, 2 + root + i, EOC);
+    }
+    let file = 2 + root + DIRS;
+    raw_dirent(&mut img, cluster_sector(&g, file - 1), 0, b"F          ", file, 1);
+    set_fat(&mut img, &g, file, EOC);
+    super::swap_medium(img);
+    crate::alloc_peak::reset();
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let peak = crate::alloc_peak::largest();
+    assert!(peak < 512 * 1024, "the check took {peak} bytes in one piece");
+    let r = fat32::fat32_mount_report();
+    assert!(r.complete && !r.limited && !r.read_only, "{r:?}");
+    assert_eq!((r.cross_linked, r.broken_chains, r.lost_clusters), (0, 0, 0), "{r:?}");
+}
+
+/// Two sectors of one file and one of a file in a directory, with another directory looked in between.
+///
+/// **Mutants** `fat-unsaved-names-the-first`, `fat-unsaved-path-of-the-last`.
+#[test]
+fn one_walk_names_every_file() {
+    let _g = serial();
+    let (g, mut img) = volume(&[(b"A       DAT", 5)], &[(3, EOC), (4, EOC), (5, 6), (6, EOC), (7, EOC), (8, EOC)]);
+    let root = cluster_sector(&g, 2);
+    raw_dir(&mut img, root, 1, b"D          ", 3);
+    raw_dir(&mut img, root, 2, b"E          ", 4);
+    raw_dirent(&mut img, cluster_sector(&g, 3), 0, b"B       DAT", 7, 1);
+    raw_dirent(&mut img, cluster_sector(&g, 4), 0, b"C       DAT", 8, 1);
+    let lost = [5, 6, 7].map(|c| cluster_sector(&g, c));
+    plant_unsaved(&mut img, &lost);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let want: Vec<_> = ["/A.DAT", "/A.DAT", "/D/B.DAT"].iter().zip(lost).map(|(path, s)| (path.to_string(), s as u64)).collect();
+    assert_eq!(unsaved(), want);
+}
+
+/// The first sync of a mount stops every writer to look at the listed sectors. One in a cluster in use costs no walk, and eight in free
+/// clusters of a crafted tree share one.
+///
+/// **Mutants** `fat-told-sector-walks-the-tree`, `fat-told-sectors-walk-each`.
+#[test]
+fn told_sector_sync_is_bounded() {
+    let _g = serial();
+    for (free, most) in [(false, 500), (true, 40_000)] {
+        let (g, mut img) = crafted(30, DIR);
+        if free {
+            for c in 994..=1001 { set_fat(&mut img, &g, c, 0); }
+            plant_unsaved(&mut img, &[994, 995, 996, 997, 998, 999, 1000, 1001].map(|c| cluster_sector(&g, c)));
+        }
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(unsaved().len(), if free { 8 } else { 1 });
+        let before = steps();
+        assert_eq!(fat32::fat32_sync(), Ok(()));
+        let took = steps() - before;
+        assert!(took < most, "free {free}: the sync looked at {took} sectors");
+        assert_eq!(fat_entry(&g, 1001), if free { 0 } else { EOC }, "free {free}: what names it is not known");
+    }
+}
+
+/// To find what names a cluster the whole FAT is read, 126 sectors here, in runs: every writer waits for it.
+///
+/// **Mutant** `fat-predecessor-sector-by-sector`.
+#[test]
+fn fat_is_searched_in_runs() {
+    let _g = serial();
+    let g = Geom { fat_sz32: 126, total_sectors: 32 + 2 * 126 + 126 * 128 - 2, ..Geom::default() };
+    let mut img = build(&g);
+    set_fat(&mut img, &g, 2, EOC);
+    plant_unsaved(&mut img, &[cluster_sector(&g, 1001)]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert_eq!(unsaved(), [], "no file has it");
+    for s in 0..126 { fat32::fat32_cache_invalidate(g.rsvd as u32 + s); }
+    let before = fs_test_drivers::disk_stats().0;
+    assert_eq!(fat32::fat32_sync(), Ok(()));
+    let took = fs_test_drivers::disk_stats().0 - before;
+    assert_eq!(fat_entry(&g, 1001), BAD, "nothing names the cluster");
+    assert!(took < 60, "the sync read the device {took} times");
+}
+
+/// Eight sectors lost in earlier mounts, and one more goes bad: the volume still takes writes, the new bytes move, and none of the eight
+/// is forgotten.
+///
+/// **Mutant** `fat-old-losses-take-the-room`.
+#[test]
+fn old_losses_leave_room() {
+    let _g = serial();
+    let chain: Vec<_> = (3..10).map(|c| (c, c + 1)).chain([(10, EOC), (11, EOC)]).collect();
+    let (g, mut img) = volume(&[(b"A       DAT", 3), (b"B       DAT", 11)], &chain);
+    let lost: Vec<usize> = (3..=10).map(|c| cluster_sector(&g, c)).collect();
+    for &s in &lost { img[s * SECTOR..(s + 1) * SECTOR].fill(b'S'); }
+    raw_dirent(&mut img, cluster_sector(&g, 2), 0, b"A       DAT", 3, 8 * SECTOR as u32);
+    plant_unsaved(&mut img, &lost);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let want: Vec<_> = lost.iter().map(|&s| ("/A.DAT".to_string(), s as u64)).collect();
+    assert_eq!(unsaved(), want, "precondition: eight are told");
+    disk_write_fail_sector(cluster_sector(&g, 11) as u64, 0);
+    assert_eq!(FAT.write_at(&key(b"B.DAT"), 0, &[7; SECTOR]), Ok(SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    assert!(!fat32::fat32_read_only(), "one bad sector ended the writes");
+    assert_eq!(fat_entry(&g, 11), BAD, "the new bytes moved");
+    disk_write_fail_clear();
+    assert_eq!(unmount(), Ok(()));
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    let mut back = [0u8; SECTOR];
+    assert_eq!((FAT.read_at(&key(b"B.DAT"), 0, &mut back), back), (Ok(SECTOR), [7; SECTOR]));
+    assert_eq!(unsaved(), want);
+    for i in 0..8 {
+        assert_eq!(FAT.read_at(&key(b"A.DAT"), i * SECTOR as u64, &mut back), Err(super::vfs::FsErr::Io), "sector {i}: the old bytes are shown");
+    }
+}
+
+/// The ninth sector a mount would keep the bytes of, or the thirty-second in all, ends the volume's writes. Those given up before it are
+/// on the medium's list all the same, also when the power goes right after, and so is the ninth, which has a place there. None listed shows
+/// what the device still holds.
+///
+/// **Mutants** `fat-strand-before-the-list`, `fat-strand-list-unflushed`, `fat-ninth-loss-unlisted`.
+#[test]
+fn full_table_is_listed_first() {
+    let _g = serial();
+    for (old, new, kept) in [(0, 9, 9), (24, 8, 7)] {
+        let link = |first: u32, n: u32| (first..first + n).map(move |c| (c, if c + 1 == first + n { EOC } else { c + 1 }));
+        let chains: Vec<_> = link(3, new).chain(link(40, old.max(1))).collect();
+        let (g, mut img) = volume(&[], &chains);
+        let root = cluster_sector(&g, 2);
+        raw_dirent(&mut img, root, 0, b"A       DAT", 3, new * SECTOR as u32);
+        raw_dirent(&mut img, root, 1, b"B       DAT", 40, old.max(1) * SECTOR as u32);
+        for c in 3..3 + new {
+            let s = cluster_sector(&g, c) * SECTOR;
+            img[s..s + SECTOR].fill(b'S');
+        }
+        let lost: Vec<_> = (40..40 + old).map(|c| cluster_sector(&g, c)).collect();
+        plant_unsaved(&mut img, &lost);
+        super::swap_medium(img);
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(unsaved().len(), old as usize, "precondition: the earlier losses");
+        disk_writeback();
+        let first = cluster_sector(&g, 3) as u64;
+        disk_write_fail_sectors(first..first + u64::from(new));
+        let len = new as usize * SECTOR;
+        assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &vec![7; len]), Ok(len));
+        assert!(fat32::fat32_sync().is_err(), "{old} and {new}: the losses are told");
+        assert!(fat32::fat32_read_only(), "{old} and {new}: precondition: one had no room");
+        super::swap_medium(fs_test_drivers::disk_durable_image());
+        assert_eq!(fat32::fat32_mount(), Ok(()));
+        assert_eq!(unsaved().len(), (old + kept) as usize, "{old} and {new}");
+        let mut back = [0u8; SECTOR];
+        let hidden = (0..new).filter(|&i| FAT.read_at(&key(b"A.DAT"), u64::from(i) * SECTOR as u64, &mut back).is_err()).count();
+        assert_eq!(hidden, kept as usize, "{old} and {new}: the old bytes are shown");
+    }
+}
+
+/// The sectors on the medium's list, lowest first.
+fn on_the_list() -> Vec<u64> {
+    let list = disk_peek(10).expect("the list");
+    let mut on: Vec<_> = list[8..504].chunks_exact(16).map(|e| u64::from_le_bytes(e[..8].try_into().unwrap())).filter(|&s| s != 0).collect();
+    on.sort_unstable();
+    on
+}
+
+/// Eight sectors of a file have nowhere to go, and then the root's own sector does not store: that is no file's bytes, so it is not listed,
+/// and the next mount reads it.
+///
+/// **Mutant** `fat-directory-on-the-list`.
+#[test]
+fn directory_sector_is_never_listed() {
+    let _g = serial();
+    let g = Geom::default();
+    let last = 2 + (g.total_sectors as usize - cluster_sector(&g, 2)) / g.spc as usize;
+    let chain = (3..11u32).map(|c| (c, if c == 10 { EOC } else { c + 1 }));
+    let used: Vec<_> = chain.chain((11..last as u32).map(|c| (c, EOC))).collect();
+    let (_, mut img) = volume(&[(b"A       DAT", 3), (b"B       DAT", 11), (b"C       DAT", 12)], &used);
+    let root = cluster_sector(&g, 2);
+    raw_dirent(&mut img, root, 0, b"A       DAT", 3, 8 * SECTOR as u32);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    disk_write_fail_sectors(root as u64 + 1..root as u64 + 9);
+    assert_eq!(FAT.write_at(&key(b"A.DAT"), 0, &[7; 8 * SECTOR]), Ok(8 * SECTOR));
+    assert!(fat32::fat32_sync().is_err());
+    // The medium lists what is not stored, and `unsaved` tells those of them whose bytes are not here.
+    let of_the_file: Vec<_> = (root as u64 + 1..root as u64 + 9).collect();
+    assert_eq!((on_the_list(), unsaved().len(), fat32::fat32_read_only()), (of_the_file.clone(), 0, false), "precondition: every place for bytes is taken");
+    disk_write_fail_sectors(root as u64..root as u64 + 9);
+    let _ = crate::root_io::unlink_root(b"B       DAT");
+    let _ = fat32::fat32_sync();
+    assert!(fat32::fat32_read_only(), "precondition: the root's sector was not stored");
+    assert_eq!(on_the_list(), of_the_file, "the root's sector is on the list");
+    super::swap_medium(disk_image());
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert_eq!(unsaved().len(), 8);
+    // The mount read the root before the list, and still has it.
+    fat32::fat32_cache_invalidate(root as u32);
+    let mut back = [0u8; 1];
+    assert_eq!(FAT.read_at(&key(b"C.DAT"), 0, &mut back), Ok(1), "the root reads");
+}
+
+/// The file of a listed sector is deleted: its cluster is marked bad, and the list has room again.
+///
+/// **Mutant** `fat-told-sector-kept-when-gone`.
+#[test]
+fn deleted_file_leaves_the_list() {
+    let _g = serial();
+    let (g, mut img) = volume(&[(b"A       DAT", 3)], &[(3, EOC)]);
+    plant_unsaved(&mut img, &[cluster_sector(&g, 3)]);
+    super::swap_medium(img);
+    assert_eq!(fat32::fat32_mount(), Ok(()));
+    assert_eq!(unsaved().len(), 1);
+    assert!(FAT.unlink(&key(b"A.DAT")).is_ok());
+    assert_eq!(fat32::fat32_sync(), Ok(()));
+    assert_eq!(unmount(), Ok(()));
+    assert_eq!(fat_entry(&g, 3), BAD);
+    assert_eq!(disk_peek(10).unwrap()[8..24], [0; 16], "the list still has the sector");
+}
+
+/// The list's sector holds something else, a boot loader's code: it stays.
+///
+/// **Mutant** `fat-unsaved-list-over-code`.
+#[test]
+fn unsaved_list_spares_foreign_sector() {
+    const LIST: usize = 10;
+    let _g = serial();
+    sector_not_saved(|img| img[LIST * SECTOR..(LIST + 1) * SECTOR].fill(0xEB));
+    let _ = unmount();
+    assert_eq!(disk_peek(LIST as u64).unwrap(), vec![0xEB; SECTOR]);
 }
 
 /// Neither move nor cut: the FAT sector that names the bad cluster does not read. The unmount leaves the volume dirty, so the next

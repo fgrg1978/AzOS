@@ -34,7 +34,7 @@
 //!
 //! Rights stated away do not come back.
 //!
-//! ```compile_fail,E0277
+//! ```compile_fail,E0308
 //! use azos_abi::cap::{rights::{Read, ReadWrite}, targets::File, Cap};
 //! fn uses(one: Cap<File, Read>) -> Cap<File, ReadWrite> {
 //!     one.limit()
@@ -845,8 +845,8 @@ mod abi_version_tests {
     /// and the note's type tells an image built before the freeze apart.
     #[test]
     fn the_abi_is_v1() {
-        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 5)));
-        assert_eq!(ABI_VERSION, 0x5_0001);
+        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 7)));
+        assert_eq!(ABI_VERSION, 0x7_0001);
         assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
         assert_eq!(azos_abi::error::STATUS_VERSION, Version::new(1, 6));
         assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 4), Version::new(1, 6)));

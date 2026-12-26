@@ -92,7 +92,7 @@ fn taken(win: SharedWindow<'_>) -> Vec<u8> {
 
 /// `(owner, cap, len)` of every send that reached the socket.
 static NET_SEEN: Mutex<Vec<(u32, u64, usize)>> = Mutex::new(Vec::new());
-fn hook_net_send(owner: u32, cap: u64, d: SharedWindow<'_>, _label: u32) -> OpResult {
+fn hook_net_send(owner: u32, cap: u64, d: SharedWindow<'_>, _label: &dyn Fn() -> u32) -> OpResult {
     if CONTAINED.load(AOrd::SeqCst) {
         return Err(IO_ERR_CONTAINED);
     }
@@ -108,11 +108,17 @@ fn hook_net_send(owner: u32, cap: u64, d: SharedWindow<'_>, _label: u32) -> OpRe
 static RECV_SEEN: Mutex<Vec<(u32, u64, usize, usize)>> = Mutex::new(Vec::new());
 /// What a receive on the test socket delivers.
 const RECV_BYTES: &[u8; 4] = b"RECV";
-fn hook_net_recv(owner: u32, cap: u64, buf: SharedWindow<'_>) -> OpResult {
+/// The label of them.
+static RECV_LABEL: AtomicU32 = AtomicU32::new(0);
+/// What another CPU does once a receive has told its label, before the bytes are in the window.
+static RECV_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
+fn hook_net_recv(owner: u32, cap: u64, buf: SharedWindow<'_>, arrived: &dyn Fn(u32)) -> OpResult {
     if cap == BAD_CAP as u64 {
         return Err(E_STALE);
     }
     RECV_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((owner, cap, buf.len(), buf.addr()));
+    arrived(RECV_LABEL.load(AOrd::SeqCst));
+    RECV_GAP.run(true);
     Ok(buf.copy_in(RECV_BYTES) as i32)
 }
 
@@ -363,6 +369,10 @@ static BLOCK_FAILS: AtomicBool = AtomicBool::new(false);
 static BLOCK_LATE: AtomicBool = AtomicBool::new(false);
 /// The device holds every request: `block_service` completes none.
 static BLOCK_HOLD: AtomicBool = AtomicBool::new(false);
+/// With the device held, the sleeps for a slot that end in "look again" before the pass may end.
+static BLOCK_LOOKS: AtomicU32 = AtomicU32::new(0);
+/// Requests the layer holds before it answers [`BlockStart::Full`].
+static BLOCK_ROOM: AtomicUsize = AtomicUsize::new(usize::MAX);
 static BLOCK_NEXT: AtomicU32 = AtomicU32::new(1);
 static BLOCK_SERVICED: AtomicU32 = AtomicU32::new(0);
 /// One queued request: its token, whether it writes, its length, its state
@@ -395,6 +405,9 @@ fn hook_block_start(_owner: u32, badge: u32, write: bool, sector: u64, buf: Shar
         2 => return BlockStart::Refused(IO_ERR_PERM),
         3 if !write => return BlockStart::Dirty,
         _ => {}
+    }
+    if block_reqs().len() >= BLOCK_ROOM.load(AOrd::SeqCst) {
+        return BlockStart::Full;
     }
     BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).push((badge, write, sector, len));
     let token = BLOCK_NEXT.fetch_add(1, AOrd::SeqCst);
@@ -431,20 +444,20 @@ fn hook_block_orphan(token: u32) {
 }
 /// The worker's turn: the oldest queued request ends (or none, with the
 /// device held), and what orphaned requests held is freed.
-fn hook_block_service() -> bool {
+fn hook_block_service(held: bool) -> bool {
     BLOCK_SERVICED.fetch_add(1, AOrd::SeqCst);
     let mut q = BLOCK_REQS.lock().unwrap_or_else(|e| e.into_inner());
     q.retain(|r| r.state != GONE);
     // The real service sleeps until one request ends, so "more" always
-    // follows progress; a held device is the test's way to have none, and
-    // answers "nothing to wait for" so the pass returns.
+    // follows progress; a held device is the test's way to have none. An
+    // entry that waits looks again `BLOCK_LOOKS` times; then the pass returns.
     if BLOCK_HOLD.load(AOrd::SeqCst) {
-        return false;
+        return held && BLOCK_LOOKS.fetch_update(AOrd::SeqCst, AOrd::SeqCst, |n| n.checked_sub(1)).is_ok();
     }
-    if let Some(r) = q.iter_mut().find(|r| r.state == Q) {
+    let ended = q.iter_mut().find(|r| r.state == Q).map(|r| {
         r.state = if BLOCK_FAILS.load(AOrd::SeqCst) { BAD } else { OK };
-    }
-    q.iter().any(|r| r.state == Q)
+    });
+    q.iter().any(|r| r.state == Q) || held && ended.is_some()
 }
 fn block_seen() -> Vec<(u32, bool, u64, usize)> {
     BLOCK_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -568,11 +581,14 @@ fn hook_child_note(_owner: u32, cap: u64) -> Option<OpResult> {
 fn reset_hooks() {
     CLAIM_GAP.set(None);
     VACATE_GAP.set(None);
+    FREE_GAP.set(None);
     HANDOFF_GAP.set(None);
     UNLEND_GAP.set(None);
     RELEND_GAP.set(None);
     PARKED_GAP.set(None);
     OWNER_PASS_GAP.set(None);
+    RECV_GAP.set(None);
+    RECV_LABEL.store(0, AOrd::SeqCst);
     CALLS.store(0, AOrd::SeqCst);
     CONNECT_ATTEMPT.store(1, AOrd::SeqCst);
     SOCK_REVOKED.store(0, AOrd::SeqCst);
@@ -583,6 +599,8 @@ fn reset_hooks() {
     BLOCK_MODE.store(0, AOrd::SeqCst);
     BLOCK_FAILS.store(false, AOrd::SeqCst);
     BLOCK_HOLD.store(false, AOrd::SeqCst);
+    BLOCK_LOOKS.store(0, AOrd::SeqCst);
+    BLOCK_ROOM.store(usize::MAX, AOrd::SeqCst);
     BLOCK_LATE.store(false, AOrd::SeqCst);
     BLOCK_DUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     BLOCK_NEXT.store(1, AOrd::SeqCst);
@@ -615,6 +633,8 @@ fn reset_hooks() {
     CHILD_NOTES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     for f in HANDOFF.iter() { f.store(false, AOrd::SeqCst); }
     for t in HANDOFF_TAIL.iter() { t.store(0, AOrd::SeqCst); }
+    for w in WAITED.iter() { w.store(0, AOrd::SeqCst); }
+    LAYER_WAITED.store(false, AOrd::SeqCst);
     MAY_BLOCK.store(true, AOrd::SeqCst);
     RT_OWNER.store(false, AOrd::SeqCst);
     GATE_ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -676,7 +696,7 @@ fn an_unimplemented_opcode_refuses_instead_of_reporting_success() {
     }
     // Positive control: the dispatch still works.
     assert_eq!(
-        match dispatch_entry(&sqe_for(OP_NOP), over(&mut buf), &mut bufs, &TEST_OPS, 1, true, true, false, true, 0, &Limits::of(0)) {
+        match dispatch_entry(&sqe_for(OP_NOP), over(&mut buf), &mut bufs, &TEST_OPS, 1, true, true, false, 0, 0, &Limits::of(0)) {
             Step::Done(r) => r,
             _ => Err(IO_ERR_INVALID_OP),
         },
@@ -972,23 +992,56 @@ fn exhausting_the_table_then_killing_an_owner_restores_capacity() {
     // quota landed with the rule that minting without one is
     // exhaustion. The property under test is unchanged — reclaiming a dead
     // task's rings returns both the slots and the PAGES.
-    const THIRD: u32 = 4242;
     for i in 0..MAX_IO_RINGS_PER_TASK {
         assert!(io_ring_create(OWNER as usize).is_some(), "owner, slot {i}");
     }
-    for i in 0..MAX_IO_RINGS_PER_TASK {
+    for i in 0..MAX_IO_RINGS - MAX_IO_RINGS_PER_TASK - IO_RINGS_RESERVED {
         assert!(io_ring_create(OTHER as usize).is_some(), "other, slot {i}");
+    }
+    // Each of the last places goes to a task that has none.
+    let mut later = OTHER as usize + 1..;
+    for i in 0..IO_RINGS_RESERVED {
+        assert!(io_ring_create(later.next().unwrap()).is_some(), "reserved place {i}");
     }
     // The permanent-failure state before IPC-3: enough dead tasks and
     // SYS_IO_SETUP never succeeds again, with every page gone for good.
-    assert!(io_ring_create(THIRD as usize).is_none(), "the table is full");
+    let last = later.next().unwrap();
+    assert!(io_ring_create(last).is_none(), "the table is full");
 
     io_ring_release_all(OWNER);
 
     // Only the dead owner's pages come back; the other owner still holds
     // its own, so this is no longer 0 — asserting 0 here would be
     // asserting that a live task's memory was freed underneath it.
-    assert!(io_ring_create(THIRD as usize).is_some());
+    assert!(io_ring_create(last).is_some());
+}
+
+/// Two programs take what they can, and the table still has a ring for a third that has none: one, not a second, and none for a
+/// copy its fork made. One refused is told the table has no place, and its page goes back.
+///
+/// **Canary (mutants `ring-reserve-for-all`, `ring-reserve-for-none`, `ring-reserve-uncharged`, `ring-full-as-no-memory`).**
+#[test]
+fn third_program_gets_a_ring() {
+    let _g = setup();
+    const THIRD: u32 = 3;
+    const COPY: u32 = 4;
+    const FOURTH: u32 = 5;
+    let key = crate::cap_store::domain_key_of;
+    let make = |tid: u32| io_ring_create_unnamed(tid, &RING_GEOMETRY).map(|_| ());
+    let most = |tid: u32| core::iter::from_fn(|| make(tid).ok()).count();
+    assert_eq!(most(OWNER) + most(OTHER), MAX_IO_RINGS - IO_RINGS_RESERVED, "two programs");
+    assert_eq!(make(OWNER), Err(IoRingCapError::Full));
+    assert_eq!(make(THIRD), Ok(()), "nothing was kept for a program that has none");
+    assert_eq!(make(THIRD), Err(IoRingCapError::Full), "its second ring took the place of another program");
+    assert_eq!(azos_mm::shim_pages_in_use(), MAX_IO_RINGS - IO_RINGS_RESERVED + 1, "a refusal kept its page");
+    if IO_RINGS_RESERVED > 1 {
+        azos_sched::shim_copy_domain(key(COPY), key(THIRD));
+        let copy = make(COPY);
+        azos_sched::shim_copy_domain(key(COPY), 0);
+        assert_eq!(copy, Err(IoRingCapError::Full), "a program's copy counts as another program");
+        assert_eq!(make(FOURTH), Ok(()), "a fourth program");
+    }
+    (OWNER..=FOURTH).for_each(io_ring_release_all);
 }
 
 #[test]
@@ -1880,7 +1933,7 @@ fn one_admission_per_opcode() {
         let mut buf = [0u8; RING_DATA_BUF_SIZE];
         let mut bufs = RegBufSet::EMPTY;
         ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        match dispatch_entry(&sqe(op, 0, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0)) {
+        match dispatch_entry(&sqe(op, 0, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, 0, 0, &Limits::of(0)) {
             Step::Done(r) => Some(r),
             _ => None,
         }
@@ -1890,7 +1943,7 @@ fn one_admission_per_opcode() {
             ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
             let mut buf = [0u8; RING_DATA_BUF_SIZE];
             let mut bufs = RegBufSet::EMPTY;
-            let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0));
+            let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut buf), &mut bufs, &TEST_OPS, OWNER, true, true, false, 0, 0, &Limits::of(0));
             assert!(matches!(step, Step::Cancel(7)), "a cancel is the pass's own, not an admitted op");
             assert!(asked().is_empty(), "a cancel asks nothing: it only withdraws the ring's own parked entries");
             continue;
@@ -1898,7 +1951,7 @@ fn one_admission_per_opcode() {
         let Some(mask) = mask_of(op) else {
             if op == OP_CANCEL {
                 ASKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut [0u8; RING_DATA_BUF_SIZE]), &mut RegBufSet::EMPTY, &TEST_OPS, OWNER, true, true, false, true, 0, &Limits::of(0));
+                let step = dispatch_entry(&sqe(op, 7, 0, 0, 0, 0), over(&mut [0u8; RING_DATA_BUF_SIZE]), &mut RegBufSet::EMPTY, &TEST_OPS, OWNER, true, true, false, 0, 0, &Limits::of(0));
                 assert!(matches!(step, Step::Cancel(7)), "a cancel is answered by the pass, with no row");
                 assert!(asked().is_empty(), "a cancel needs no authority and asked {:?}", asked());
                 continue;
@@ -2704,3 +2757,6 @@ mod debt_tests;
 
 #[path = "tests/generation.rs"]
 mod generation_tests;
+
+#[path = "tests/unread.rs"]
+mod unread_tests;

@@ -11,7 +11,7 @@ pub(crate) mod power_key;
 pub(crate) mod pv;
 pub(crate) mod shstk;
 pub(crate) mod ucode;
-#[cfg(all(feature = "energy", not(feature = "thermal-smoke")))]
+#[cfg(all(any(feature = "energy", feature = "thermal"), not(feature = "thermal-watch-smoke")))]
 pub(crate) mod thermal_hw;
 #[cfg(feature = "x86-limine")]
 pub(crate) mod limine;

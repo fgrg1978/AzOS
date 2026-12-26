@@ -127,6 +127,34 @@ config CONTROL_DOMAIN
       presets is refused by tools/lint/domain_scope_lint.py unless
       tools/lint/domain_scope_safety.tsv gives its reason.
 
+# Three facts several defaults share. Each names the domains it holds for, so a new preset has none of those options until
+# somebody adds it here (tools/lint/domain_scope_defaults.py).
+config USE_MACHINE
+    def_bool PRESET_GENERIC || CONTROL_DOMAIN || PRESET_FIRMWARE || PRESET_IOT_HMI || PRESET_WEARABLE || PRESET_GATEWAY || \
+             USE_DESKTOP || PRESET_SERVER
+    help
+      The image owns the machine it runs on: it boots from slots of its own
+      disk and drives the board's watchdog, TPM and USB ports. Not the guest
+      of a host that does this for it (microvm).
+
+config USE_ATTENDED
+    def_bool PRESET_GENERIC || PRESET_FIRMWARE || PRESET_IOT_HMI || PRESET_WEARABLE || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER
+    help
+      A person may sit at the machine, if only to repair it, with a keyboard
+      or a mouse of a PC: the input drivers start on. Not the control domains
+      (a robot, a controller or a vehicle has no keyboard, and one plugged in
+      is not an operator) or a microvm. A small board (HWCLASS_EMBEDDED)
+      starts none of them whatever its use.
+
+config USE_BY_DEMAND
+    bool
+    default y if PRESET_GENERIC || PRESET_ROBOT || PRESET_FIRMWARE || PRESET_IOT_HMI || PRESET_WEARABLE || PRESET_GATEWAY || \
+                 USE_DESKTOP || PRESET_SERVER || PRESET_MICROVM
+    help
+      Memory and CPUs outside the real-time classes are given out by demand: a
+      page when it is touched, a CPU where one is idle. Not industrial and
+      automotive, where each row's memory and CPU are fixed when it starts.
+
 config USE_DESKTOP
     def_bool PRESET_DESKTOP || PRESET_LAPTOP || PRESET_IA
     help

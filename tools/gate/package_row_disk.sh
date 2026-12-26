@@ -3,12 +3,14 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # A volume whose signed topology carries ROWPROBE.ELF as a deferred row, and a signed package that brings that image.
 # package_row_disk.sh ELF FAT OUTPUT MODE: ELF is the program packaged; FAT already holds its bound CAPS.TOM (`make topo-volume`)
-# and is changed in place. MODE `fill`: the row names the package's signer; `bad-filler`: it names a digest no package has.
+# and is changed in place. MODE `fill`: the row names the package's signer; `bad-filler`: it names a digest no package has;
+# `unwarranted`: as `fill`, but the signer's warrants do not cover the row's grant.
 set -euo pipefail
-elf=$1 fat=$2 output=$3 mode=$4
+elf=$1 fat=$2 output=$3 mode=$4 warrant=endpoint:entropy
 part=40e71ca6-7360-5493-8fa9-468140fbf1b4
 case "$mode" in
     fill) filler='{ signer = "rowprobe" }' ;;
+    unwarranted) filler='{ signer = "rowprobe" }' warrant=endpoint:endpoint.names ;;
     bad-filler) filler="{ image_sha256 = \"$(printf '0%.0s' $(seq 64))\" }" ;;
     *) echo "package_row_disk.sh: unknown mode $mode" >&2; exit 2 ;;
 esac
@@ -64,7 +66,7 @@ mount = "/pkg"
 [signer.rowprobe]
 key_id = "$signer"
 mem_pages_max = 512
-warrants = ["endpoint:entropy"]
+warrants = ["$warrant"]
 EOF
 python3 tools/sign/gen_config_sig.py "$work/caps" --priv tools/keys/test_priv.bin --out "$work/caps.sig"
 mcopy -o -i "$fat" "$work/caps" ::CAPS.TOM

@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1210. Domains: 13.
+Options and choices: 1225. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1173 | 310 | 37 | 0 |
-| robot | 1205 | 364 | 5 | 32 |
-| industrial | 1173 | 336 | 37 | 0 |
-| automotive | 1172 | 336 | 38 | 0 |
-| firmware | 1125 | 254 | 85 | 0 |
-| iot-hmi | 1173 | 354 | 37 | 0 |
-| wearable | 1125 | 271 | 85 | 0 |
-| gateway | 1173 | 335 | 37 | 0 |
-| desktop | 1173 | 374 | 37 | 0 |
-| laptop | 1173 | 374 | 37 | 0 |
-| server | 1173 | 374 | 37 | 0 |
-| ia | 1173 | 376 | 37 | 0 |
-| microvm | 1173 | 292 | 37 | 0 |
+| generic | 1187 | 311 | 38 | 0 |
+| robot | 1219 | 364 | 6 | 32 |
+| industrial | 1187 | 338 | 38 | 0 |
+| automotive | 1186 | 338 | 39 | 0 |
+| firmware | 1137 | 254 | 88 | 0 |
+| iot-hmi | 1187 | 354 | 38 | 0 |
+| wearable | 1137 | 271 | 88 | 0 |
+| gateway | 1187 | 335 | 38 | 0 |
+| desktop | 1188 | 375 | 37 | 0 |
+| laptop | 1188 | 375 | 37 | 0 |
+| server | 1187 | 379 | 38 | 0 |
+| ia | 1188 | 377 | 37 | 0 |
+| microvm | 1187 | 292 | 38 | 0 |
 
 ### Domain-specific features
 
@@ -101,12 +101,12 @@ Available in exactly one domain:
 
 On by default in exactly one domain, available in others:
 
-- generic (8): `BOOT_RAM_FALLBACK`, `IRQ_INTX_SHARE`, `KASLR_PROBE`, `KERNEL_CMDLINE_INIT`, `NET_NICQ_ETH_NAMES`, `RV_DBCN_FALLBACK`, `SECURITY_GENERAL`, `TOPOLOGY_FIRMWARE_DTB`
+- generic (10): `BOOT_RAM_FALLBACK`, `IRQ_INTX_SHARE`, `KASLR_PROBE`, `KERNEL_CMDLINE_INIT`, `NET_NICQ_ETH_NAMES`, `OTA_FLOOR_UNREADABLE_VOLUME`, `RV_DBCN_FALLBACK`, `SECURITY_GENERAL`, `TOPOLOGY_FIRMWARE_DTB`, `USB_HID_TRUST_NAMED`
 - robot (8): `CAMERA_PIPELINE`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `FRAME_POOL_OVERWRITE_OLDEST`, `I2C_SIM`, `KILL_SWITCH`, `USB_UVC`, choice FRAME_POOL_POLICY
 - iot-hmi (3): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`, `HMI_TRUSTED_PLANE`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
-- server (9): `MM_SWAP_BACKEND_PARTITION`, `PCIE_ERRORS`, `RAS_USER_COPY`, `SSHD`, `SSHD_LOG_RETRY`, `SSHD_REQUIRE_STRICT_KEX`, `SSHD_SEALED_REFUSALS`, `SSHD_USER_SESSION`, `USERSPACE_SSHD`
+- server (14): `IORING_REGBUFS`, `MM_SWAP_BACKEND_PARTITION`, `PCIE_ERRORS`, `RAS_USER_COPY`, `SSHD`, `SSHD_ADMIN_PASSPHRASE`, `SSHD_ADMIN_PKG_REMOVE`, `SSHD_ADMIN_TOOLS`, `SSHD_LOG_RETRY`, `SSHD_REQUIRE_STRICT_KEX`, `SSHD_SEALED_REFUSALS`, `SSHD_USB_APPROVE`, `SSHD_USER_SESSION`, `USERSPACE_SSHD`
 - ia (2): `ACCEL`, `ACCEL_BACKEND_SOFT`
 - microvm (2): `IMAGE_TRUST_LOADER`, `SEC_LOG_SEAL_FORWARD`
 
@@ -188,8 +188,9 @@ does not reach it yet.
 | `INFSRV_WORK_KIB` | machine | 16 | 16 | 16 | 16 | 4 | 16 | 4 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `INTERRUPT_STACK_SIZE_KB` | machine | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 | 8/8/28 |
 | `IORING_MAX_PARKED` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
-| `IORING_MAX_REGBUFS` | machine |  |  |  |  |  |  |  |  |  |  |  |  |  |
+| `IORING_MAX_REGBUFS` | machine |  |  |  |  |  |  |  |  |  |  | 4 |  |  |
 | `IORING_MAX_SLOTS` | machine | 8 | 8 | 8 | 8 | 4 | 8 | 4 | 8 | 8 | 8 | 16 | 8 | 8 |
+| `IORING_RESERVED_SLOTS` | machine | 2 | 2 | 2 | 2 | 1 | 2 | 1 | 2 | 4 | 4 | 4 | 4 | 2 |
 | `IORING_SQ_MAX` | machine | 256 | 256 | 256 | 256 | 32 | 256 | 32 | 256 | 1024 | 1024 | 1024 | 1024 | 256 |
 | `IO_CALL_MAX_KIB` | machine | 1024 | 1024 | 1024 | 1024 | 64 | 1024 | 64 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 |
 | `IPC_CALL_WAKE_RETRIES` | timing | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
@@ -234,6 +235,7 @@ does not reach it yet.
 | `MAX_PORT_SOURCES` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `MAX_SOCKETS` | machine | 16 | 16 | 16 | 16 | 8 | 16 | 8 | 128 | 1024 | 1024 | 2048 | 1024 | 16 |
 | `MAX_TASKS` | machine | 64 | 64 | 64 | 64 | 32 | 64 | 32 | 64 | 1024 | 1024 | 4096 | 1024 | 64 |
+| `MEMOBJ_RESERVED_SLOTS` | machine | 8 | 8 | 8 | 8 | 1 | 8 | 1 | 8 | 16 | 16 | 64 | 16 | 8 |
 | `MEMOBJ_RESOLVE_WAYS` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `MEM_KERNEL_RESERVE_KB` | machine | 2048 | 2048 | 2048 | 2048 | 256 | 2048 | 256 | 2048 | 8192 | 8192 | 16384 | 8192 | 2048 |
 | `MM_AGING_CHUNKS` | machine | 16384 | 16384 | 16384 | 16384 | 256 | 16384 | 256 | 16384 | 131072 | 131072 | 524288 | 131072 | 16384 |
@@ -267,6 +269,7 @@ does not reach it yet.
 | `PMM_ZONE_PAGE_TABLE_PCT` | machine | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 |
 | `PMM_ZONE_RING_PCT` | machine | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 |
 | `PORT_DOMAIN_CHUNKS` | machine | 8 | 8 | 8 | 8 | 1 | 8 | 1 | 8 | 64 | 64 | 256 | 64 | 8 |
+| `PORT_RESERVED_SLOTS` | machine | 4 | 4 | 4 | 4 | 1 | 4 | 1 | 4 | 4 | 4 | 64 | 4 | 4 |
 | `PORT_SOURCES_MAX` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 1024 | 1024 | 4096 | 1024 | 64 |
 | `PORT_SOURCE_CHUNKS` | machine | 32 | 32 | 32 | 32 | 0 | 32 | 0 | 32 | 256 | 256 | 1024 | 256 | 32 |
 | `PORT_TIMER_MIN_INTERVAL_US` | machine | 100 | 100 | 100 | 100 | 250 | 100 | 250 | 100 | 50 | 50 | 50 | 50 | 100 |
@@ -1375,13 +1378,14 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `DOMAIN_DEATH_NOTICE` | A Domain's end is a port source (PORT_SRC_DOMAIN) | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● |
 | `IDL_UNSTABLE_OPS` | IDL: serve the ops an interface marks #\[unstable\] | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IORING_BLOCK_OWN_DEADLINE` | io_ring: a ring's own deadline orders its block requests | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `IORING_REGBUFS` | io_ring: buffers registered once and named by index | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `IORING_REGBUFS` | io_ring: buffers registered once and named by index | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `IORING_SQPOLL` | io_ring: a kernel task may poll the submission queue | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IPC_CALL_BUDGET_ENFORCE` | IPC: a server's budget per call bounds the reservation it runs on | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● |
 | `IPC_DEADLINE_CHAIN` | IPC: a call made while serving a call with a deadline is held to that deadline | ● | ● | ● | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● |
 | `IPC_FASTPATH` | IPC fast path: a call or reply to a parked peer skips the dispatch | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_FASTPATH_RESUME` | IPC fast path: finish a parked peer's syscall and start it at its exit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_LABELS` | IPC: provenance labels, and the effect gate's meet over them | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
+| `IPC_LABELS_PER_THREAD` | IPC: a label marks only the thread that read the data, not its program | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `IPC_PORT_NOTICES` | Endpoint no-senders and source-gone notices on event ports | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `IPC_RESOLVE_CACHE` | IPC: per-task cache of the last endpoint a fast call resolved | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `LAZY_START` | Lazy start: a row with start = "lazy" is started by its first call | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
@@ -1439,16 +1443,19 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `BOOT_SLOTS` | A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | `IMAGE_TRUST_LOADER` | The loader vouches for the kernel image (no slot image check) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● |
+| `KEY_RETIRE_JUDGED_EACH_BOOT` | Judge at each boot again whether an update key may stay retired | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `KEY_RETIRE_NEEDS_RECOVERY` | Retire no update key while the recovery system does not start | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `KEY_ROTATION` | Update key rotation and revocation (a key set with a key epoch) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | `OTA_BLANK_BOOT_RECORD` | Development: a volume with no boot record is a new one | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_FLOOR_BOOTMETA` | BOOTMETA: the FAT volume's boot record only | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ | ● |
 | `OTA_FLOOR_TPM_NV` | TPM NV: BOOTMETA and a TPM NV index, the higher wins | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
-| `OTA_FLOOR_UNREADABLE_REFUSE` | take no update in that boot | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `OTA_FLOOR_UNREADABLE_VOLUME` | BOOTMETA's floor holds alone | ● | ● | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `OTA_FLOOR_UNREADABLE_HALT` | do not start: only the recovery system does | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `OTA_FLOOR_UNREADABLE_REFUSE` | start, and take no update until a person at the machine says yes | ○ | ● | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
+| `OTA_FLOOR_UNREADABLE_VOLUME` | start, and go by BOOTMETA's floor alone | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_LOADER_ATTESTS_SLOT` | The loader always names the slot it loaded (azos.slot=) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `OTA_SIG_MANDATORY` | OTA images must be signed (refuse unsigned updates) | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ○ |
 | choice | OTA anti-rollback floor (min_sec_epoch) backend | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● BOOTMETA | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● TPM_NV | ● BOOTMETA |
-| choice `OTA_FLOOR_UNREADABLE` | A TPM floor that cannot be read | ● VOLUME | ● VOLUME | ● REFUSE | ● REFUSE | ○ | ● VOLUME | ○ | ● VOLUME | ● VOLUME | ● VOLUME | ● VOLUME | ● VOLUME | ○ |
+| choice `OTA_FLOOR_UNREADABLE` | A TPM floor that cannot be read | ● VOLUME | ● REFUSE | ● HALT | ● HALT | ○ | ● REFUSE | ○ | ● REFUSE | ● REFUSE | ● REFUSE | ● REFUSE | ● REFUSE | ○ |
 
 ## crates/core/pkg/Kconfig.packages
 
@@ -1741,6 +1748,14 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `KERNEL_CMDLINE_INIT` | Honour init=/fat/NAME.ELF on the kernel command line (development, secure boot off) | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RECOVERY_CONSOLE` | Recovery console: a kernel console task for when ring 3 cannot start | ○ | ○ | ○ | ○ | ● | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ |
 
+## crates/drivers/console/Kconfig.uart
+
+### Drivers
+
+| Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `UART_CONSOLE_WIRED` | Console: the board wires the console's UART to another device | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+
 ## crates/drivers/gpio/Kconfig.gpio
 
 ### Drivers
@@ -1867,6 +1882,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `USB_HID_ADMIT` | USB HID: devices may bind without a signed row | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_HID_CONFIRM` | USB: a keyboard or serial console plugged in after boot must type a code | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_HID_REFUSE_COMPOSITE` | USB HID: refuse a keyboard that is also storage or a serial/network port | ● | ○ | ○ | ○ | — | ● | — | ● | ● | ● | ● | ● | ○ |
+| `USB_HID_TRUST_NAMED` | USB: a device a signed row names types without a code after boot too | ● | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
 | `USB_HOST` | USB host stack (core, hubs, class-driver interface) | ● | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_MSC_MEDIUM_CHANGE` | USB mass storage: a medium change retires the mount and re-identifies the unit | ○ | ● | ● | ● | — | ● | — | ● | ● | ● | ● | ● | ○ |
 | `USB_SMSC95XX` | USB Ethernet: SMSC LAN95xx (the Raspberry Pi 3 B's on-board Ethernet) as a NIC | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -1955,6 +1971,8 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ENTROPY_EFI_SEED_CREDIT` | Mix and credit the loader's seed | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_EFI_SEED_MIX` | Mix without credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_EFI_SEED_OFF` | Wipe without mixing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_HOLD_CONSOLE` | Whoever opens a held start gets the recovery console | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_HOLD_SCREEN` | The console of a held start is on the screen too | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_JITTER_ASSESSED` | Board has an SP 800-90B assessment for execution-time jitter | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_JITTER_SOURCE_CREDIT` | Mix and credit healthy batches | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_JITTER_SOURCE_MIX` | Mix without credit | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
@@ -1969,6 +1987,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `ENTROPY_TPM_SOURCE_MIX` | mix-only: mix, never credit | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_TPM_SOURCE_OFF` | off: never ask the TPM for random bytes | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `ENTROPY_UNSEEDED_FAIL_CLOSED` | Require seeded entropy for boot networking and Linux processes (default on for robot and static separation) | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `ENTROPY_UNSEEDED_HOLD` | A start without a seed waits for one or for a person (default on for static separation) | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `RNGDRV_PCI` | virtio-rng ring-3 driver: the device is a PCI function | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `TPM` | TPM 2.0 (entropy, measured boot, OTA rollback floor) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
 | `TPM_ABSENT_GO_ON` | go on | ● | ● | ○ | ○ | ○ | ● | ○ | ● | ● | ● | ● | ● | ○ |
@@ -2080,6 +2099,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `AUDIOD` | Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream | ● | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ | ● | ○ |
 | `AUDIO_CAPTURE` | Audio server: capture streams (the microphone) | ● | ● | ● | ● | ○ | ● | ○ | ● | ● | ● | ● | ● | ● |
+| `CONSOLE_LOGIN_SOUND` | Console login: a person who logged in may play sound | — | — | — | — | — | — | — | — | ● | ● | — | ● | — |
 
 ## userspace/services/audref/Kconfig.audit
 
@@ -2147,10 +2167,15 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `SSHD` | SSH server (SSHD.ELF): remote commands over SSH-2, public-key login only | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_ADMIN_PASSPHRASE` | SSH server: an order that changes what the machine runs asks for the administrator's passphrase besides the key | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_ADMIN_PKG_ADMIT` | SSH server: an administrator also asks the installer to admit a package | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `SSHD_ADMIN_PKG_REMOVE` | SSH server: an administrator also removes packages | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_ADMIN_TOOLS` | SSH server: an administrator who came in with their key turns the machine off, restarts it, updates it and installs packages | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `SSHD_COREUTIL_EXEC` | SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `SSHD_LOG_RETRY` | SSH server: try the decision log again at the next connection after a failed write | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `SSHD_REQUIRE_STRICT_KEX` | SSH server: refuse a client that does not offer strict key exchange | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `SSHD_SEALED_REFUSALS` | SSH server: key exchange and session refusals go to the kernel's sealed log | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
+| `SSHD_USB_APPROVE` | SSH server: an administrator who came in with their key answers about a USB device that waits | ○ | ○ | ○ | ○ | — | ○ | — | ○ | ○ | ○ | ● | ○ | ○ |
 | `SSHD_USER_SESSION` | SSH server: a command runs as the user who logged in (a session of that user's Domain) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 
 ## userspace/services/zenohd/Kconfig.zenoh

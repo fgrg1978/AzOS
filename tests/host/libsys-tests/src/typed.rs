@@ -70,11 +70,16 @@ pub mod thread;
 #[path = "../../../../crates/core/libsys/src/swap.rs"]
 pub mod swap;
 
+#[allow(dead_code, reason = "cfg(test) exercises the futex calls through a fake syscall")]
+#[path = "../../../../crates/core/libsys/src/pi_word.rs"]
+mod pi_word;
+use super::status_of;
+
 /// The safe forms of the trap, over this file's `invoke`.
 #[allow(dead_code, reason = "the fixture exercises selected forms through a fake syscall")]
 #[path = "../../../../crates/core/rt-core/src/checked.rs"]
 mod checked;
-pub(crate) use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+pub(crate) use checked::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 
 pub type ThreadEntry = extern "C" fn(u64, u64, u64) -> !;
 
@@ -156,6 +161,11 @@ pub(crate) unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
     trap(nr, [a0, a1, 0, 0, 0, 0])
 }
 pub(crate) unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
+    if nr == SYS_INVOKE {
+        // SAFETY: the descriptor form passes its own descriptor. Its first words are recorded, as the register form's are.
+        let w = unsafe { &(*(a2 as *const MsgDesc)).words };
+        return trap(nr, [a0, a1, w[0], w[1], w[2], w[3]]);
+    }
     trap(nr, [a0, a1, a2, 0, 0, 0])
 }
 pub(crate) unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> isize {
@@ -231,10 +241,6 @@ pub(crate) unsafe fn invoke(handle: azos_abi::cap::HandleWord, op: u16, w: [u64;
 pub(crate) fn syscall_replies(nr: u64, a: [u64; 6]) -> (isize, [u64; 4]) {
     let r = trap(nr, a);
     (r, K.with(|k| k.borrow_mut().reply.take()).unwrap_or([0; 4]))
-}
-
-pub(crate) unsafe fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut MsgDesc) -> isize {
-    trap(SYS_INVOKE, [handle as u64, op as u64, desc.words[0], desc.words[1], desc.words[2], desc.words[3]])
 }
 
 // What `libsys` defines on the target: here it records the word.
@@ -696,6 +702,7 @@ mod tests {
         assert!(plain.is_ok() && taking.is_ok());
         let words = |c: &(u64, [u64; 6])| c.1[2];
         let c = calls();
+        assert!(c.iter().all(|c| c.0 == SYS_INVOKE && c.1[1] == azos_abi::invoke::ENDPOINT_DERIVE as u64));
         assert_eq!(words(&c[0]), rights.bits() as u64 | 7 << 32, "a plain derive carries no files word");
         assert_eq!(words(&c[1]), rights.bits() as u64 | 7 << 32 | azos_abi::invoke::ENDPOINT_DERIVE_FILES);
         drop((plain, taking, ep));
@@ -906,6 +913,19 @@ mod tests {
         assert_eq!(closed(), vec![port_word, stream_word, listener_word]);
     }
 
+    /// The accept hands on the tag of the peer's network that the kernel replies.
+    #[test]
+    fn accept_hands_the_network() {
+        use azos_abi::call_error::NetError;
+        let stream_word = word::<targets::NetStream>(3);
+        let listener = CapRef::<targets::NetListener>::from_raw(word::<targets::NetListener>(4)).expect("a handle");
+        kernel(&[stream_word as isize, -(Status::Again as isize)]);
+        set(|k| k.reply = Some([0x0a00_020f, 0, 0, 0]));
+        let (stream, network) = net::accept_from(listener).expect("a stream");
+        assert_eq!((stream.raw(), network), (stream_word, 0x0a00_020f));
+        assert_eq!(net::accept_from(listener).err(), Some(NetError::WouldBlock));
+    }
+
     /// A region that cannot be mapped is given back with its handle, once, and the caller learns why.
     /// **Canary.** Drop the `release` in `create_mapped`: the unmap is not recorded.
     #[test]
@@ -939,23 +959,24 @@ mod tests {
     }
 
     /// What frees memory or runs a function takes it on its caller's word, and a region goes back with its owner only.
-    /// Mutants `stdrt-free-safe`, `stdrt-spawn-safe`, `map-whole-takes-any-view`.
+    /// Mutants `stdrt-free-safe`, `stdrt-spawn-safe`, `tls-registry-safe`, `map-whole-takes-any-view`.
     #[test]
     fn freeing_needs_owner_or_unsafe() {
         let heap = include_str!("../../../../crates/core/stdrt/src/alloc.rs");
         assert!(heap.contains("pub unsafe fn free(") && heap.contains("pub unsafe fn free_shared("));
         assert!(include_str!("../../../../crates/core/stdrt/src/thread.rs").contains("pub unsafe fn spawn("));
+        assert!(include_str!("../../../../crates/core/stdrt/src/tls.rs").contains("pub const unsafe fn new("));
         let mem = include_str!("../../../../crates/core/libsys/src/mem.rs");
         assert!(mem.contains("pub fn release<R: Rights>(shm: Cap<Shm, R>)") && mem.contains("pub fn map_whole(shm: CapRef<'static, Shm>)"));
     }
 
-    /// Mutants `raw-invoke-safe`, `map-x-safe`, `thread-pointer-safe`, `adopt-vdso-safe`, `startup-word-made-by-anyone`.
+    /// Mutants `raw-invoke-safe`, `map-x-safe`, `thread-pointer-safe`, `startup-word-made-by-anyone`.
     #[test]
     fn raw_invoke_requires_unsafe() {
         let trap = include_str!("../../../../crates/core/rt-core/src/trap.rs");
-        assert!(trap.contains("pub unsafe fn invoke(") && trap.contains("pub unsafe fn invoke_desc("));
+        assert!(trap.contains("pub unsafe fn invoke("));
         let lib = include_str!("../../../../crates/core/libsys/src/lib.rs");
-        assert!(lib.contains("pub unsafe fn set_thread_pointer(") && lib.contains("pub unsafe fn adopt_vdso("));
+        assert!(lib.contains("pub unsafe fn set_thread_pointer("));
         assert!(lib.contains("pub struct StartupWord(usize);"), "only the entry has one");
         assert!(include_str!("../../../../crates/core/libsys/src/module.rs").contains("pub unsafe fn map_x("));
     }
@@ -977,6 +998,30 @@ mod tests {
         assert!(fits(NODE_RENAMEAT, &[&[Name], &[Name]]), "values left out are 0");
         assert!(!fits(DOMAIN_MPROTECT, &[]) && !fits(DOMAIN_MPROTECT, &[&[Value], &[Len], &[Value]]));
         assert!(!fits(0xFFFF, &[]), "an op the ABI does not list");
+    }
+
+    /// Each futex call names its words where the kernel looks for them. Mutant `futex-requeue-words-swapped`.
+    #[test]
+    fn futex_words_in_their_places() {
+        use core::sync::atomic::AtomicU32;
+        let (from, to) = (AtomicU32::new(0), AtomicU32::new(0));
+        let (a, b) = (from.as_ptr() as u64, to.as_ptr() as u64);
+        kernel(&[0, 3, 2 << 32 | 1, 0, -(Status::Busy as isize), 0]);
+        assert_eq!(pi_word::futex_wait_requeue_pi(&from, 7, 90, &to), Ok(true));
+        assert_eq!(pi_word::futex_cmp_requeue_pi(&from, 5, &to, 7), Ok(3));
+        assert_eq!(pi_word::futex_requeue(&from, 1, &to, 5, 7), Ok((1, 2)));
+        assert_eq!(pi_word::futex_lock_pi(&from, 90), Ok(()));
+        assert_eq!(pi_word::futex_trylock_pi(&from), Err(Status::Busy));
+        assert_eq!(pi_word::futex_unlock_pi(&from), Ok(()));
+        let want = [
+            (SYS_FUTEX_WAIT, [a, futex_a1(FUTEX_OP_PI_WAIT_REQUEUE, 7), 90, b, 0, 0]),
+            (SYS_FUTEX_WAKE, [a, futex_a1(FUTEX_OP_PI_REQUEUE, 5), b, 7, 0, 0]),
+            (SYS_FUTEX_WAKE, [a, futex_a1(FUTEX_OP_REQUEUE, 1), b, 5, 7, 0]),
+            (SYS_FUTEX_WAIT, [a, futex_a1(FUTEX_OP_PI_LOCK, 0), 90, 0, 0, 0]),
+            (SYS_FUTEX_WAIT, [a, futex_a1(FUTEX_OP_PI_TRYLOCK, 0), 0, 0, 0, 0]),
+            (SYS_FUTEX_WAKE, [a, futex_a1(FUTEX_OP_PI_UNLOCK, 0), 0, 0, 0, 0]),
+        ];
+        assert_eq!(calls(), want);
     }
 
     /// Mutant `absent-address-is-dangling`.
@@ -1961,7 +2006,7 @@ mod rings_ports_calls {
     #[test]
     fn a_port_binds_its_sources_by_type_handle_and_key() {
         let pw = word::<targets::Port>(5);
-        kernel(&[pw as isize, 0, 0, 0, -1, -(Status::NotFound as isize), 0]);
+        kernel(&[pw as isize, 0, 0, 0, -1, -(Status::NotFound as isize), 0, 0]);
         let port = port::create().expect("created");
         let ep = CapRef::<targets::Endpoint>::from_raw(word::<targets::Endpoint>(6)).unwrap();
         let dom = CapRef::<targets::Domain>::from_raw(word::<targets::Domain>(7)).unwrap();
@@ -1971,7 +2016,9 @@ mod rings_ports_calls {
         assert_eq!(port::bind(port.as_ref(), port::Source::Calls(ep), 14), Err(PortError::NotServer));
         assert_eq!(port::unbind(port.as_ref(), port::Kind::Timer, 12), Err(PortError::NoSource));
         assert_eq!(port::destroy(port.as_ref()), Ok(()));
+        assert_eq!(port::bind(port.as_ref(), port::Source::Senders(ep), 15), Ok(()));
         let c = calls();
+        assert_eq!(c[7].1, [pw as u64, PORT_BIND as u64, PORT_SRC_ENDPOINT, ep.raw() as u64, 15, 0]);
         assert_eq!(c[0].1[1], DOMAIN_CREATE_PORT as u64);
         assert_eq!(c[1].1, [pw as u64, PORT_BIND as u64, PORT_SRC_CALLS, ep.raw() as u64, 11, 0]);
         assert_eq!(c[2].1, [pw as u64, PORT_BIND as u64, PORT_SRC_TIMER, 99, 12, 0]);

@@ -6,15 +6,13 @@
 # path	sites
 kernel/src/smokes/aarch64_sched.rs	3
 kernel/src/smokes/asid_rollover.rs	3
-kernel/src/smokes/ioring_k1.rs	3
-kernel/src/smokes/ipc_chain.rs	1
+kernel/src/smokes/ioring_k1.rs	1
 kernel/src/smokes/ipc_fastpath.rs	9
 kernel/src/smokes/irq_order_probe.rs	2
 kernel/src/smokes/memobj_map_flight.rs	1
 kernel/src/smokes/panic_splice_smoke.rs	1
 kernel/src/smokes/rcu.rs	7
 kernel/src/smokes/sched_hooks_smoke.rs	2
-kernel/src/smokes/tail_smoke.rs	2
 kernel/src/smokes/tlb_probe.rs	19
 kernel/src/smokes/trace_cost.rs	1
 kernel/src/smokes/x86_64_ring3.rs	5

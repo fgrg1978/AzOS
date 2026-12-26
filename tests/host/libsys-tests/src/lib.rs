@@ -23,14 +23,6 @@
 //! azos_rt_core::invoke(DOMAIN_SELF.to_word(), DOMAIN_MPROTECT, [0x1000, 4096, 3, 0]);
 //! ```
 //!
-//! ```compile_fail,E0133
-//! #![forbid(unsafe_code)]
-//! use azos_abi::{invoke::ENDPOINT_DERIVE, ipc_msg::MsgDesc};
-//! fn derive(d: &mut MsgDesc) -> isize {
-//!     azos_rt_core::invoke_desc(1, ENDPOINT_DERIVE, d)
-//! }
-//! ```
-//!
 //! and a safe form refuses to build with an op whose words mean something else to it:
 //!
 //! ```compile_fail,E0080
@@ -48,6 +40,12 @@
 //! let _ = azos_rt_core::invoke_args::<{ azos_abi::invoke::NODE_STAT }, _>(1, (&mut [0u8; 8],));
 //! ```
 //!
+//! ```compile_fail,E0080
+//! #![forbid(unsafe_code)]
+//! use azos_abi::{invoke::QUEUE_RING_RESTRICT, ipc_msg::MsgDesc};
+//! let _ = azos_rt_core::invoke_desc_values::<QUEUE_RING_RESTRICT>(1, &mut MsgDesc::default());
+//! ```
+//!
 //! The control: the same crate reads a file and its record, and asks the time.
 //!
 //! ```no_run
@@ -56,6 +54,31 @@
 //! let _ = azos_rt_core::invoke_values::<DOMAIN_UPTIME>(DOMAIN_SELF.to_word(), [0; 4]);
 //! let _ = azos_rt_core::invoke_writes::<NODE_READ>(1, &mut [0; 16], 0, 0);
 //! let _ = azos_rt_core::invoke_args::<NODE_STAT, _>(1, (&mut [0u8; azos_abi::syscall_nr::STAT_BYTES],));
+//! ```
+//!
+//! Nor can it make a module's text executable:
+//!
+//! ```compile_fail,E0133
+//! #![forbid(unsafe_code)]
+//! let _ = azos_libsys_tests::map_x(1, 0x1000, 4096);
+//! ```
+//!
+//! and a region is mapped for good only through a handle nobody can give back:
+//!
+//! ```compile_fail,E0597
+//! use azos_abi::cap::{targets::Shm, Cap};
+//! fn keep(shm: Cap<Shm>) {
+//!     let _ = azos_libsys_tests::map_whole(shm.as_ref());
+//! }
+//! ```
+//!
+//! ```
+//! #![forbid(unsafe_code)]
+//! use azos_abi::cap::{targets::Shm, Cap};
+//! fn keep(shm: Cap<Shm>) {
+//!     let _ = azos_libsys_tests::map_whole(shm.leak());
+//! }
+//! let _ = keep;
 //! ```
 
 // The real file, pulled in. The full `lib.rs` cannot be `#[path]`-pulled --
@@ -524,6 +547,9 @@ mod task_page_tests;
 
 // The typed calls, as shipped, over a fake kernel.
 mod typed;
+/// Named by the examples above.
+#[doc(hidden)]
+pub use typed::{mem::map_whole, module::map_x};
 
 #[cfg(test)]
 mod clock {

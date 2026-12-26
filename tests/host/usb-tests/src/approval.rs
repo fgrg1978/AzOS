@@ -3,7 +3,7 @@
 //! A device no signed row names waits for an administrator (Kconfig `USB_APPROVE`): what is read of it before the answer, and whom an answer reaches.
 
 use azos_devif::outcome::{GONE, NO_RESOURCE};
-use azos_usb::admit::{Admission, On, Row, MAX_ROWS};
+use azos_usb::admit::{Admission, On, Reason, Row, MAX_ROWS};
 use azos_usb::class::{Claim, Match};
 use azos_usb::usbcore::Standing;
 
@@ -173,6 +173,80 @@ fn full_table_keeps_waiting_devices() {
     assert_eq!(standing(&rig, &devs[1]), Standing::Waiting);
 }
 
+/// A stick that is a keyboard too.
+fn stick_that_types() -> DevRef {
+    let dev = stick();
+    let disk = iface(0, 8, 6, 0x50, vec![ep(0x81, 2, 512, 0), ep(0x02, 2, 512, 0)]);
+    dev.borrow_mut().config = config_desc(1, &[disk, iface(1, 3, 1, 1, vec![ep(0x83, 3, 8, 4)])]);
+    dev
+}
+
+/// The rows admit everything here. What works when the containment begins goes on, also over a reset of the controller. Mutants
+/// `usb-contained-named-works`, `usb-contained-keyboard-refused`, `usb-contained-working-dropped`, `usb-contained-refused-returns`.
+#[test]
+fn contained_machine_admits_only_keyboards() {
+    let (working, late, typing) = (stick(), stick(), stick_that_types());
+    let mut rig = plugged(&[row(None, true)], &working);
+    rig.usb.set_contained(true);
+    rig.settle();
+    assert_eq!((bound(&rig), rig.driver(0).detached.len()), ([1, 1, 0], 0));
+    rig.hw.attach_root(2, late.clone());
+    rig.settle();
+    assert_eq!((bound(&rig), rig.usb.last_refusal().map(|r| r.reason)), ([1, 1, 0], Some(Reason::Contained)));
+    rig.hw.attach_root(3, typing.clone());
+    rig.settle();
+    assert_eq!(bound(&rig), [1, 1, 1], "its keyboard alone");
+    rig.hw.raise_hse();
+    rig.settle();
+    assert_eq!((rig.hw.hc_resets(), bound(&rig)), (2, [2, 2, 2]), "each is what it was");
+    rig.usb.set_contained(false);
+    rig.hw.detach_root(2);
+    rig.settle();
+    rig.hw.attach_root(2, late);
+    rig.settle();
+    assert_eq!(bound(&rig), [3, 3, 2]);
+}
+
+/// Mutant `usb-contained-changed-stays`.
+#[test]
+fn changed_device_has_not_stayed() {
+    let dev = stick();
+    let mut rig = plugged(&[row(None, true)], &dev);
+    rig.usb.set_contained(true);
+    let other = stick_that_types().borrow().config.clone();
+    dev.borrow_mut().config = other;
+    rig.hw.raise_hse();
+    rig.settle();
+    assert_eq!(bound(&rig), [1, 1, 1], "a keyboard now, and its disk is not the one that worked");
+}
+
+/// Nobody can say yes, so the code decides, also beside the machine's keyboard. Mutants `usb-contained-keyboard-waits`,
+/// `usb-contained-row-ignored`.
+#[test]
+fn contained_machine_asks_waiting_keyboards() {
+    let (dev, disk) = (stick_that_types(), stick());
+    let mut rig = plugged(&[], &dev);
+    rig.hw.attach_root(2, disk.clone());
+    rig.settle();
+    assert_eq!((standing(&rig, &dev), bound(&rig)), (Standing::Waiting, [0, 0, 0]));
+    rig.usb.set_contained(true);
+    assert!(!rig.usb.at_rest());
+    rig.settle();
+    assert_eq!((standing(&rig, &dev), bound(&rig)), (Standing::OnlyKeyboard, [0, 0, 1]), "its disk stays out");
+    assert_eq!(standing(&rig, &disk), Standing::Waiting);
+    // No code can be shown.
+    let mut rig = plugged(&[], &dev);
+    rig.usb.set_keyboard(true, false);
+    rig.usb.set_contained(true);
+    rig.settle();
+    assert_eq!((standing(&rig, &dev), bound(&rig)), (Standing::Waiting, [0, 0, 0]));
+    // A row refuses its keyboard, and it waits for what else it does.
+    let mut rig = plugged(&[row(Some(3), false)], &dev);
+    rig.usb.set_contained(true);
+    rig.settle();
+    assert_eq!((standing(&rig, &dev), bound(&rig)), (Standing::Waiting, [0, 0, 0]));
+}
+
 /// A row that refuses is the machine's word, and so may be one that did not fit.
 #[test]
 fn refusing_rows_are_not_asked() {
@@ -238,9 +312,7 @@ fn hidden_keyboard_is_shown_first() {
     let dev = stick();
     let mut rig = plugged(&[], &dev);
     assert_eq!(functions(&mut rig, &dev), "storage, other");
-    let dev = stick();
-    let disk = iface(0, 8, 6, 0x50, vec![ep(0x81, 2, 512, 0), ep(0x02, 2, 512, 0)]);
-    dev.borrow_mut().config = config_desc(1, &[disk, iface(1, 3, 1, 1, vec![ep(0x83, 3, 8, 4)])]);
+    let dev = stick_that_types();
     let mut rig = plugged(&[], &dev);
     assert_eq!(standing(&rig, &dev), Standing::Waiting);
     assert_eq!(functions(&mut rig, &dev), "keyboard, storage");

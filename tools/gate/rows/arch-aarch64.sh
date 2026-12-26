@@ -324,7 +324,7 @@ par "aarch64: no ITS in the tree" aarch64_kernel_row "aarch64: no ITS in the tre
 par "aarch64 pac: per-process keys" aarch64_kernel_row "aarch64 pac: per-process keys" "" 1 4 "max,pauth=on" "[CFI] aarch64 pac-ret=true proc-keys=true"
 # The same Image as BOOTAA64.EFI (Kconfig A64_EFI_ENTRY, arch/uefi), from an ESP under edk2. `tree`: acpi=off, so the
 # firmware publishes its device tree. `acpi`: the firmware gives ACPI tables only and the application makes the tree.
-# Either way the kernel must reach the scheduler; from ACPI, with both CPUs and the host bridge the tree describes.
+# Either way the kernel must know that its loader came from a disk (the ESP is an MBR partition) and reach the scheduler; from ACPI, with both CPUs and the host bridge the tree describes.
 # `moves`: the application built with KASLR_PHYSICAL draws the frames; two of at most four boots must differ in where
 # the kernel says its image lies.
 A64_EFI_SMP=2
@@ -342,6 +342,7 @@ a64_efi_boot() { # a64_efi_boot <machine> <firmware> <log>
 }
 a64_efi_started() { # a64_efi_started <EL> <log>
     grep -aqF '[EFI] AzOS: leaving the firmware' "$2" && grep -aqF "[BOOT] Entered at: EL$1" "$2" \
+        && grep -aqF "[DISK] boot partition: the loader's has no GPT GUID" "$2" \
         && grep -aqF 'Starting scheduler on boot CPU' "$2" && ! grep -aqE 'FAILED:|KERNEL PANIC|\[FATAL\]' "$2"
 }
 a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
@@ -381,7 +382,7 @@ a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
         bad; echo "      the tree made from ACPI lacks the CPUs or the host bridge; log kept: $log"
     elif a64_efi_started "$el" "$log"; then
         ok; rm -f "$log"
-    else bad; echo "      the kernel did not reach the scheduler from UEFI; log kept: $log"; fi
+    else bad; echo "      the kernel did not reach the scheduler from UEFI, or was not told that its loader came from a disk; log kept: $log"; fi
 }
 par "aarch64: UEFI boot (EL1)" a64_efi_row "aarch64: UEFI boot (EL1)" 1 tree
 par "aarch64: UEFI boot (EL2)" a64_efi_row "aarch64: UEFI boot (EL2)" 2 tree
@@ -962,7 +963,7 @@ gate_rows_aarch64_sdktest_row() {
 aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY|PROCESS>
     local label="$1" expect="$2" feats=qemu
     [ "$expect" = CANARY ] && feats="qemu,mem-quota-canary"
-    [ "$expect" = PROCESS ] && feats="qemu,ipc-endpoint-canary"
+    [ "$expect" = PROCESS ] && feats="qemu,qemu-demo-grants"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"

@@ -328,7 +328,7 @@ fn shutdown_keeps_the_state() {
 
 #[test]
 fn a_copy_round_trips() {
-    let state = StopState { latch: Some(5), nonce: u64::MAX - 3, pin: Some(pin(4)), next_serial: 77 };
+    let state = StopState { latch: Some(5), nonce: u64::MAX - 3, pin: Some(pin(4)), next_serial: 77, no_key_change: true };
     let mut raw = [0u8; STOP_STATE_BYTES];
     state.encode(12, &[0; 32], &mut raw);
     assert_eq!(StopState::decode(&raw), Some((12, state)));
@@ -337,7 +337,7 @@ fn a_copy_round_trips() {
 /// **Mutant** `stop-state-crc-unchecked`: the checksum not compared, red.
 #[test]
 fn a_flipped_byte_is_refused() {
-    let state = StopState { latch: None, nonce: 9, pin: None, next_serial: 1 };
+    let state = StopState { latch: None, nonce: 9, pin: None, next_serial: 1, no_key_change: false };
     let mut raw = [0u8; STOP_STATE_BYTES];
     state.encode(3, &[0; 32], &mut raw);
     for at in 0..STOP_STATE_BYTES {
@@ -423,6 +423,89 @@ fn anchored_state_decides_boot() {
     assert_eq!(restart(), r);
     assert_eq!((vouch(), with(|m| m.extends)), (VouchStep::Idle, extends));
     assert_eq!((boot().latch, boot().distrust), (BootLatch::Armed(STOP), false), "the serial that moved is vouched for too");
+}
+
+const CHANGE: KeyChange = KeyChange { act: azos_decision::numbers::KeyAct::SshKeySet, subject: 7, key: 9 };
+
+/// **From before the intent is in the log until its end is there, every boot is sent to the log, whatever write is half done. The stop
+/// is what it was, and an intent whose mark is not on the medium is not kept.**
+///
+/// Mutants `key-mark-unwritten`, `key-mark-late`, `key-mark-not-closed`, `key-mark-lost-in-copy`.
+#[test]
+fn open_key_change_marks_state() {
+    let _g = begin();
+    restart();
+    assert!(!boot().may_hold_key_change, "nothing is open");
+    with(|m| {
+        m.events.clear();
+        m.cuts.clear();
+    });
+    assert!(key_change_begin(&CHANGE));
+    let events = with(|m| m.events.clone());
+    assert_eq!(events[..2], ["state", "write"], "the mark is there before the intent");
+    let (marked, cuts) = with(|m| (m.copies.clone(), std::mem::take(&mut m.cuts)));
+    assert_eq!(cuts.len(), 2, "one write, half done and whole");
+    for cut in cuts {
+        with(|m| m.copies = cut.copies);
+        let r = boot();
+        assert_eq!((r.may_hold_key_change, r.latch), (true, BootLatch::Released), "a torn mark holds no machine");
+    }
+    with(|m| m.copies = marked);
+    let r = boot();
+    assert_eq!((r.may_hold_key_change, r.latch, r.distrust), (true, BootLatch::Released, false));
+    key_change_end(&CHANGE, true);
+    assert!(boot().may_hold_key_change, "the end is in the log and the state does not say so yet");
+    logger_flusher_pass();
+    let r = boot();
+    assert_eq!((r.may_hold_key_change, r.latch, r.distrust), (false, BootLatch::Released, false));
+
+    with(|m| m.fail_state = true);
+    assert!(!key_change_begin(&CHANGE));
+    with(|m| m.fail_state = false);
+    key_change_end(&CHANGE, false);
+}
+
+/// **Beside an index a torn copy latches the machine, so a change of a key writes no stop state there and every boot reads the log.**
+///
+/// Mutants `key-mark-beside-index`, `key-mark-vouched-skips`.
+#[test]
+fn vouched_state_takes_no_mark() {
+    let _g = begin_anchored();
+    restart();
+    assert!(boot().may_hold_key_change);
+    with(|m| m.events.clear());
+    assert!(key_change_begin(&CHANGE));
+    key_change_end(&CHANGE, true);
+    logger_flusher_pass();
+    let events = with(|m| m.events.clone());
+    assert!(events.contains(&"write") && !events.contains(&"state"), "{events:?}");
+    let r = boot();
+    assert_eq!((r.may_hold_key_change, r.latch, r.distrust), (true, BootLatch::Released, false));
+}
+
+/// **A stop state that is lost, damaged in either copy or without the mark sends the boot to the log.**
+///
+/// Mutants `key-mark-damaged-trusted`, `key-mark-lost-skips`.
+#[test]
+fn damaged_state_reads_the_log() {
+    let damages: [fn(&mut Vec<u8>); 3] = [|c| c[60] ^= 1, |c| c.truncate(50), |c| c.clear()];
+    for anchored in [false, true] {
+        let _g = if anchored { begin_anchored() } else { begin() };
+        restart();
+        let good = with(|m| m.copies.clone());
+        assert_eq!(boot().may_hold_key_change, anchored);
+        for copy in 0..2 {
+            for damage in damages {
+                with(|m| {
+                    m.copies = good.clone();
+                    damage(&mut m.copies[copy]);
+                });
+                assert!(boot().may_hold_key_change, "copy {copy}, anchored {anchored}");
+            }
+        }
+        with(|m| m.copies = [Vec::new(), Vec::new()]);
+        assert!(boot().may_hold_key_change, "both lost");
+    }
 }
 
 /// The stop is durable before the TPM is asked: the storage panics when any flush asks it ([`Medium::asked`]), and one
@@ -661,7 +744,7 @@ mod warrants {
         assert_eq!(note(estop::release_by_warrant(1, None, 50, &recorded)), Ok(Release::Cleared));
         vouch();
         let mut raw = [0u8; STOP_STATE_BYTES];
-        StopState { latch: None, nonce: 0, pin: None, next_serial: 1 }.encode(1, &[0; 32], &mut raw);
+        StopState { latch: None, nonce: 0, pin: None, next_serial: 1, no_key_change: true }.encode(1, &[0; 32], &mut raw);
         with(|m| m.copies = [raw.to_vec(), raw.to_vec()]);
         for _ in 0..2 {
             let r = start(drawn);
@@ -714,12 +797,15 @@ mod warrants {
         let recorded = signed(ReleaseTarget::Latch { arming: 1 }, 50);
         let held = with(|m| m.anchor);
         logger_shutdown();
-        for (disk, anchor) in [(true, Anchor::None), (true, held), (false, held), (false, Anchor::Lost)] {
-            let r = start_on(replay_no_volume(disk, anchor).expect("there may be a stop"), drawn);
-            assert!(r.latch.latches() && estop::estop_is_active(), "disk {disk}, {anchor:?}");
-            assert_eq!(estop::estop_arming() >> 61, 1, "disk {disk}, {anchor:?}: a number that a recorded release names");
+        let unread = [NoVolume::Damaged, NoVolume::Missing, NoVolume::OnUsb, NoVolume::TwoCopies, NoVolume::Unasked, NoVolume::BadName];
+        let cases = unread.map(|why| (why, Anchor::None)).into_iter();
+        for (why, anchor) in cases.chain([(NoVolume::Damaged, held), (NoVolume::NoDisk, held), (NoVolume::NoDisk, Anchor::Lost)]) {
+            let r = start_on(replay_no_volume(why, anchor).expect("there may be a stop"), drawn);
+            assert_eq!((r.latch, r.distrust), (BootLatch::NoVolume(why), true));
+            assert!(r.latch.latches() && estop::estop_is_active(), "{why:?}, {anchor:?}");
+            assert_eq!(estop::estop_arming() >> 61, 1, "{why:?}, {anchor:?}: a number that a recorded release names");
             let _ = estop::release_by_warrant(1, None, 50, &recorded);
-            assert!(estop::estop_is_active(), "disk {disk}, {anchor:?}: a recorded release was taken");
+            assert!(estop::estop_is_active(), "{why:?}, {anchor:?}: a recorded release was taken");
         }
         let r = start(drawn);
         assert_eq!((r.latch, r.distrust), (BootLatch::Armed(STOP), false), "the volume is back, with its stop");
@@ -729,11 +815,126 @@ mod warrants {
     }
 }
 
+/// The volume read may not be the one that keeps the stop: the start is latched and distrusts its floor, unless the TPM vouches for what was read.
+/// **Mutants** `stop-other-partition-released`, `stop-other-partition-trusted`, `stop-other-partition-vouched`, `stop-other-partition-kernel`: red.
+#[test]
+fn another_partition_may_keep_the_stop() {
+    for (read, latch) in [(BootLatch::Released, BootLatch::Unreadable), (BootLatch::NoRecord, BootLatch::Unreadable), (BootLatch::Armed(2), BootLatch::Armed(2))] {
+        let r = BootReplay { next_serial: 7, ..BootReplay::blank(read) }.beside_another();
+        assert_eq!((r.latch, r.distrust, r.next_serial), (latch, true, 7), "{read:?}");
+    }
+    let _g = begin_anchored();
+    vouch();
+    logger_shutdown();
+    let read = boot();
+    assert!(read.vouch.is_some() && !read.distrust && !read.latch.latches(), "{read:?}");
+    assert_eq!(read.beside_another(), read, "the TPM vouches for the volume that was read");
+    with(|m| m.anchor = Anchor::Lost);
+    let lost = boot();
+    assert!(lost.distrust && lost.beside_another() == lost, "{lost:?}");
+    let board = include_str!("../../../../kernel/src/boot/board.rs");
+    assert!(board.contains("    let boot_replay = if super::boot_part::names_differ() {\n") && board.contains("        boot_replay.beside_another()\n"));
+    assert!(board.find("boot_replay.beside_another()").unwrap() < board.find("boot_latch::apply(boot_replay);").unwrap());
+}
+
 /// A machine with no disk, whose TPM vouches for nothing, never kept a stop.
 /// **Mutant** `stop-no-disk-latched`: red.
 #[test]
 fn no_disk_by_design_runs() {
-    assert_eq!(replay_no_volume(false, Anchor::None), None);
+    assert_eq!(replay_no_volume(NoVolume::NoDisk, Anchor::None), None);
+}
+
+/// Each cause has words of its own, they fit the trusted screen, and they say to restart, not to release.
+/// **Mutants** `no-volume-usb-as-missing`, `no-volume-ended-held`, `no-volume-http-untold`: red.
+#[test]
+fn no_volume_says_why() {
+    use NoVolume::*;
+    let plane = include_str!("../../../../crates/drivers/fb/src/plane.rs");
+    assert!(plane.contains("pub const LINES: usize = 5;") && plane.contains("pub const COLS: usize = 40;"));
+    let mut told = std::collections::BTreeSet::new();
+    for (why, act) in [
+        (NoDisk, "Put the system disk back"),
+        (Damaged, "Repair it"),
+        (Missing, "Put it back"),
+        (OnUsb, "Remove the stick"),
+        (TwoCopies, "Remove one of the two copies"),
+        (Unasked, "Remove the disks that are not the system's"),
+        (BadName, "take azos.part= out"),
+    ] {
+        for ended in [false, true] {
+            let lines = why.screen(ended);
+            assert!(lines.iter().all(|l| l.len() <= 40 && l.is_ascii()), "{why:?}: {lines:?}");
+            let text = lines.join(" ");
+            assert!(text.contains(act) && text.contains("restart"), "{why:?}: {text}");
+            assert!(!text.to_lowercase().contains("release"), "{why:?} speaks of a release: {text}");
+            assert_eq!(text.contains("Started over HTTP? Use PXE instead."), why == Missing, "{why:?}");
+            assert_eq!(text.contains("Only outputs that move things are held."), !ended, "{why:?}");
+            assert_eq!(text.starts_with("START ENDED"), ended, "{why:?}");
+            assert!(told.insert(text), "{why:?} says what another cause says");
+        }
+    }
+}
+
+/// The start says it on the console when it latches, and again once there is a screen. A halt for want of a topology brings the
+/// screen up first: the boot would only do so after it.
+/// **Mutants** `no-volume-screen-silent`, `no-volume-halt-dark`, `no-volume-halt-silent`, `no-volume-key-promised`: red.
+#[test]
+fn no_volume_reaches_the_screen() {
+    let latch = include_str!("../../../../crates/core/actuation/src/boot_latch.rs");
+    assert!(latch.contains("ESTOP restored: no system volume. {} {} {} {}\", what, then, last, holds)"));
+    assert!(latch.contains("if !matches!(replay.latch, BootLatch::NoVolume(_)) {\n            azos_records::kwarn!(\"[SAFETY] only a release signed"),
+        "a start that takes no release says how to sign one");
+    let order = |src: &str, steps: &[&str]| {
+        let at: Vec<usize> = steps.iter().map(|s| src.find(s).unwrap_or_else(|| panic!("{s} is gone"))).collect();
+        assert!(at.is_sorted(), "{steps:?}");
+    };
+    order(include_str!("../../../../kernel/src/boot/sched_init.rs"),
+        &["install_topology(num_cpus, dtb_ptr);", "boot::fb::init(dtb_ptr);", "boot::show_no_volume(false);", "azos_sched::init();"]);
+    let topology = include_str!("../../../../kernel/src/boot/topology.rs");
+    let halt = topology.split("fn halt_without_topology(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    order(halt, &["super::fb::init(dtb_ptr);", "super::show_no_volume(true);", "[TOPO] HALTED", "loop {"]);
+    let board = include_str!("../../../../kernel/src/boot/board.rs");
+    let start = board.split("pub(crate) fn start_without_recorder(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(start.contains("*NO_VOLUME.lock() = Some((why, replay.is_some()));"));
+    let show = board.split("pub(super) fn show_no_volume(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(show.contains("trusted_screen::notice(&lines.map(str::as_bytes), ended)"));
+    assert!(show.contains("if ended || (!shown && cfg!(feature = \"fb-console\")) {"));
+}
+
+/// A question on the trusted screen takes the place of the notice, and its end brings the notice back while the latch stands.
+/// Every question ends in the one `clear`.
+/// **Mutants** `no-volume-notice-lost`, `no-volume-notice-outlives-latch`, `usb-code-number-lost`, `first-user-code-number-lost`: red.
+#[test]
+fn no_volume_notice_outlasts_a_question() {
+    let body = |src: &'static str, name: &str| src.split(name).nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    let board = include_str!("../../../../kernel/src/boot/board.rs");
+    let standing = body(board, "pub(super) fn standing_notice(");
+    assert!(standing.contains("(latched && azos_actuation::estop::estop_is_active()).then(|| why.screen(false))"));
+    assert!(body(board, "pub(super) fn show_no_volume(").contains("else { standing_notice() };"));
+    let screen = include_str!("../../../../kernel/src/boot/trusted_screen.rs");
+    let clear = body(screen, "pub(super) fn clear(shown: Shown)");
+    assert!(clear.contains("let notice = super::board::standing_notice().map("), "the notice does not come back");
+    assert!(clear.contains("azos_fb::trusted::clear(number, notice.as_ref()."), "what another put there is taken down");
+    let ends = |src: &str, end: &str| src.contains(end) && src.matches("trusted_screen::clear(").count() == 1 && !src.contains("azos_fb::trusted");
+    let usb = include_str!("../../../../kernel/src/boot/usb/gate.rs");
+    assert!(ends(usb, "ASKED.lock().take();\n        if let Some(shown) = shown {\n            trusted_screen::clear(shown);"));
+    assert!(usb.contains("        self.withdraw();\n        let shown = ask(&code, at, left_ms)?;\n        *ASKED.lock() = Some(shown);"));
+    let installer = include_str!("../../../../kernel/src/boot/install_target.rs");
+    assert!(ends(installer, "trusted_screen::clear(shown);") && installer.contains("(u.about, u.until, u.shown, "));
+    let identity = include_str!("../../../../kernel/src/boot/identity.rs");
+    assert!(ends(identity, "SHOWN.lock().take();\n    if let Some(shown) = shown {\n        trusted_screen::clear(shown);"));
+    assert!(identity.contains("        *SHOWN.lock() = shown;"));
+}
+
+/// The first user's code is shown once there is a screen, after the notice, which would cover it.
+/// **Mutant** `first-user-code-under-notice`: red.
+#[test]
+fn first_users_code_reaches_the_screen() {
+    let init = include_str!("../../../../kernel/src/boot/sched_init.rs");
+    let steps = ["boot::keys::install_keystore_roots();", "boot::fb::init(dtb_ptr);", "boot::show_no_volume(false);", "boot::identity::show_code();", "azos_sched::init();"];
+    let at: Vec<usize> = steps.iter().map(|s| init.find(s).unwrap_or_else(|| panic!("{s} is gone"))).collect();
+    assert!(at.is_sorted(), "{steps:?}");
+    assert!(!include_str!("../../../../kernel/src/boot/keys.rs").contains("show_code"));
 }
 
 /// A boot that mounted no volume starts on [`replay_no_volume`], whatever the reason, and with the TPM's word.
@@ -746,12 +947,12 @@ fn kernel_latches_with_no_volume() {
     let (ok, err) = mount.split_once("\n        Err(()) => {").expect("one arm for each mount that failed");
     assert!(ok.contains("install_flight_recorder();") && ok.ends_with("            true\n        }"));
     assert!(err.ends_with("            false\n        }") && !err.contains("true\n"));
-    assert!(after.contains("    if !mounted {\n        start_without_recorder(disk || azos_drv_block::boot_part::absent());\n    }\n"),
+    assert!(after.contains("    if !mounted {\n        start_without_recorder(boot::boot_part::no_volume(disk));\n    }\n"),
         "a boot partition that no disk, or more than one, holds starts released");
     let board = include_str!("../../../../kernel/src/boot/board.rs");
     let start = board.split("pub(crate) fn start_without_recorder(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
     assert!(start.contains("#[cfg(feature = \"tpm\")]\n    let anchor = super::tpm::stop_anchor();"));
-    assert!(start.contains("replay_no_volume(disk, anchor)") && start.contains("boot_latch::apply(replay);"));
+    assert!(start.contains("replay_no_volume(why, anchor)") && start.contains("boot_latch::apply(replay);"));
 }
 
 /// The kernel's storage and its boot reader ask the TPM for the same index; one it cannot read, or a machine without the TPM

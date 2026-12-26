@@ -704,6 +704,43 @@ fn the_kernels_drive_to_a_safe_state_leaves_the_motor_table_saying_coast() {
     assert!(!azos_robot::motor_release(3) && !crate::motor_host::release_safe(2));
 }
 
+/// No command, look or stop holds the motor table with interrupts on: a stop in an interrupt of that CPU would find it held.
+///
+/// Mutants `motor-write-open`, `motor-look-open`, `motor-stop-open`.
+#[test]
+fn motor_table_masks_interrupts() {
+    use crate::motor_host::{drive_safe, OP_COAST};
+    let _g = serial();
+    let _s = scene();
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, 0);
+    assert_eq!(azos_robot::motor_state(0), Some((MotorDir::Forward, 50)));
+    azos_robot::motor::motor_recap();
+    assert_eq!(azos_robot::motor_real::pwm_channel_motor_id(WHEELS[0].0), Some(0));
+    assert_eq!(azos_robot::motor_real::gpio_pin_motor_id(WHEELS[0].1), Some(0));
+    ESTOP.store(true, SeqCst);
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Forward, 50).0, azos_robot::MOTOR_REFUSED_HALTED);
+    assert!(drive_safe(0, OP_COAST));
+    assert_eq!(azos_robot::motor_set_reporting(0, MotorDir::Brake, 0).0, 0);
+    assert_eq!(azos_robot::shim_open_holds(), 0, "the motor table was taken with interrupts on");
+}
+
+/// A stop that finds the table held writes the outputs at once and leaves the table to the holder. Waiting panics in the stand-in lock.
+///
+/// Mutant `motor-stop-waits`.
+#[test]
+fn stop_never_waits_for_table() {
+    let _g = serial();
+    let _s = scene();
+    for wheel in [0, 1] {
+        assert_eq!(azos_robot::motor_set_reporting(wheel, MotorDir::Forward, 50).0, 0);
+    }
+    azos_robot::with_motor_table_held_for_test(|| {
+        assert!(azos_robot::motor_safe_state(0) && azos_robot::motor_safe_brake(1));
+        assert_eq!((held_pins(0), held_pins(1)), ((Some(0), Some(0), Some(0)), (Some(1), Some(1), Some(0))), "the outputs waited");
+    });
+    assert_eq!([0, 1].map(azos_robot::motor_state), [Some((MotorDir::Coast, 0)), Some((MotorDir::Brake, 0))]);
+}
+
 fn held_pins(wheel: usize) -> (Option<u32>, Option<u32>, Option<u32>) {
     let (ch, a, b) = WHEELS[wheel];
     (azos_drv_gpio::gpio::gpio_held(a), azos_drv_gpio::gpio::gpio_held(b), azos_drv_actuator::pwm::pwm_held(ch))

@@ -107,6 +107,12 @@ ioring-block-rt-allowed-canary = []
 sqpoll-rt-owner-banded-canary = []
 # Gate canary (syscall-tests `ioring_rt_sqpoll`): the poller keeps the priority its owner had at the start, and a real-time owner keeps its poller.
 sqpoll-owner-unfollowed-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): a poller whose next entry waits does not sleep.
+sqpoll-spins-behind-held-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): it sleeps a whole slice, whatever timer its entries are linked to.
+sqpoll-linked-timer-late-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): it sleeps until a timer that is due already.
+sqpoll-due-timer-spins-canary = []
 # Gate canary (syscall-tests `ioring_block_due`): the deadline of a ring's page orders its block requests whatever Kconfig says.
 ioring-own-deadline-always-canary = []
 # Gate canaries: `SYS_INVOKE`'s descriptor form serves a descriptor with

@@ -281,9 +281,7 @@ fn wire_speculative_effects() {
     use azos_syscall::motor_host::{self as host, Ended, HoldReply, MotorEffect, MotorTiming, Receipt, Replayed};
 
     fn domain_of(tid: u32) -> u32 {
-        let key = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, |i| {
-            azos_sched::domain::root_of(azos_sched::task_domain(i))
-        });
+        let key = azos_sched::domain::root_of(azos_sched::domain_of_tid(tid));
         if key == azos_sched::domain::NONE { 0x8000_0000 | tid } else { key }
     }
     fn dry(e: &MotorEffect, halted: bool) -> Receipt {

@@ -21,7 +21,7 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     boot::qos::discover(dtb_ptr);
 
     // Before the scheduler, so a spawn can take its caps and class from the rows.
-    let installed = install_topology(num_cpus);
+    let installed = install_topology(num_cpus, dtb_ptr);
     azos_syscall::clock::topology_installed(installed.0);
     install_safety_authority(installed);
     #[cfg(feature = "sysimage")]
@@ -60,6 +60,8 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     crate::console_mode::read_cmdline(dtb_ptr);
     #[cfg(feature = "fb-generic")]
     boot::fb::init(dtb_ptr);
+    boot::show_no_volume(false);
+    boot::identity::show_code();
     boot::klog_region::install();
     #[cfg(feature = "mm-reclaim")]
     crate::tasks::install_pressure_victim_minter();
@@ -68,7 +70,7 @@ pub(crate) fn init_scheduler(num_cpus: usize, dtb_ptr: usize) {
     boot::term_regions::install();
     #[cfg(feature = "energy")]
     install_energy(num_cpus, dtb_ptr);
-    #[cfg(feature = "energy")]
+    #[cfg(any(feature = "energy", feature = "thermal"))]
     boot::thermal::install(dtb_ptr);
 
     azos_sched::init();

@@ -40,7 +40,9 @@ use crate::*;
 /// does not have is refused here, once the board's real hart count is
 /// known, before anything is spawned. Halts the board on either failure —
 /// callers do not return past this on an error path.
-pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, azos_topology::signed::SourceAction) {
+///
+/// `dtb_ptr` may name the screen a halt speaks on.
+pub(crate) fn install_topology(num_cpus: usize, dtb_ptr: usize) -> (azos_topology::Installed, azos_topology::signed::SourceAction) {
     use azos_topology::signed::{SourceAction, SourcePolicy};
     let t0 = azos_time::now();
     let policy = SourcePolicy::KCONFIG;
@@ -60,7 +62,7 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
             // already measured; the PCR says which topology source ran.
             super::measure::topology(None);
         }
-        SourceAction::HaltMissing | SourceAction::HaltInvalid(_) => halt_without_topology(),
+        SourceAction::HaltMissing | SourceAction::HaltInvalid(_) => halt_without_topology(dtb_ptr),
     }
     // The cost of the whole choice, file reads and verification included:
     // under `-icount shift=0` a nanosecond is one instruction.
@@ -99,7 +101,7 @@ pub(crate) fn install_topology(num_cpus: usize) -> (azos_topology::Installed, az
         azos_records::kerr!("[TOPO] {}:{} read the topology before it was installed: that step found none and did not apply \
                    what the topology says", e.file(), e.line);
     }
-    (azos_topology::installed().unwrap_or_else(|| halt_without_topology()), action)
+    (azos_topology::installed().unwrap_or_else(|| halt_without_topology(dtb_ptr)), action)
 }
 
 /// Whose packages this device admits, said once at boot: a development image says that it trusts the TEST key.
@@ -210,7 +212,13 @@ fn record_undeclared_row(e: &azos_topology::AdmissionError, num_cpus: usize) {
 /// Halt the boot hart with no topology installed: nothing the topology admits
 /// (no ring-3 row, no kernel task it places) has been created, and nothing is
 /// ever created. The `SAFETY_TOPO_SOURCE` record was written before this.
-fn halt_without_topology() -> ! {
+fn halt_without_topology(dtb_ptr: usize) -> ! {
+    // The boot brings the screen up after this point, and whoever stands at the board may have nothing else to read.
+    #[cfg(feature = "fb-generic")]
+    super::fb::init(dtb_ptr);
+    #[cfg(not(feature = "fb-generic"))]
+    let _ = dtb_ptr;
+    super::show_no_volume(true);
     azos_records::kerr!("[TOPO] HALTED: no capability topology installed — the boot stops here");
     loop { azos_arch::ARCH.wait_for_interrupt(); }
 }
@@ -226,17 +234,13 @@ const SCHED_MAX: usize = azos_limits::TOPOLOGY_SCHED_MAX_KB * 1024;
 /// truncated signature.
 const SIG_READ: usize = azos_crypto::sig::DSIG_FILE_MAX + 1;
 
-/// The file texts. They live as long as the kernel: every name and grant
-/// target of an installed signed topology borrows from them.
-static mut CAPS_BUF: [u8; CAPS_MAX] = [0; CAPS_MAX];
-static mut SCHED_BUF: [u8; SCHED_MAX] = [0; SCHED_MAX];
-static mut CAPS_SIG_BUF: [u8; SIG_READ] = [0; SIG_READ];
-
 pub(super) use azos_fs::WholeFile as FileRead;
 
-/// Read all of `path` into `buf`.
-pub(super) fn read_whole(path: &[u8], buf: &mut [u8]) -> FileRead {
-    azos_fs::vfs_read_whole(path, buf, usize::MAX, &mut |_| {})
+/// The text of `path`, of up to `max` bytes. It lives as long as the kernel: every name and grant target of an
+/// installed signed topology borrows from it. The buffer keeps its size: a smaller one would need the heap again.
+fn read_kept(path: &[u8], max: usize) -> (FileRead, &'static [u8]) {
+    let (read, text) = azos_fs::vfs_read_owned(path, max);
+    (read, text.leak())
 }
 
 /// Read, verify, parse and admit the signed set, install it if it passes,
@@ -252,7 +256,7 @@ fn signed_source(
     let stored = stored_floor();
     let floor = stored.judged_by(azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE);
     let ctx = azos_topology::signed::DeviceContext::bound(device.map(|r| r.device_id), floor);
-    let (candidate, caps_len, sched_len, counter) = signed_candidate(num_cpus, &ctx);
+    let (candidate, caps, sched_len, counter) = signed_candidate(num_cpus, &ctx);
     let ticks = azos_time::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
     // A set judged by a floor nothing could read, a store that reads and holds a damaged floor, set or not, or a provisioned
@@ -272,12 +276,9 @@ fn signed_source(
             kprintln!(
                 "[TOPO] source: signed /fat/CAPS.TOM ({} B) + /fat/SCHED.TOM ({} B), verified, bound \
                  (counter {}, floor {}), parsed and admitted in {} ticks ({} ns)",
-                caps_len, sched_len, counter.unwrap_or(0), floor, ticks, ns,
+                caps.len(), sched_len, counter.unwrap_or(0), floor, ticks, ns,
             );
             // Measured boot: CAPS.TOM as verified (it binds SCHED.TOM's hash).
-            // SAFETY: `signed_candidate` read it into this buffer on the boot
-            // hart, and nothing writes it after.
-            let caps = unsafe { &(&*(&raw const CAPS_BUF))[..caps_len] };
             super::measure::topology(Some(caps));
             if let Some(c) = counter {
                 super::floors::admit_topology(c, azos_topology::signed::floor_mark(caps));
@@ -371,60 +372,43 @@ fn floor_unreadable() {
 
 /// Hand `take` the volume's CAPS.TOM if its signature verifies. For the first boot of an installed disk, before any topology.
 pub(super) fn with_medium_caps<R>(take: impl FnOnce(Option<&[u8]>) -> R) -> R {
-    let (mut caps, mut sig) = (alloc::vec![0u8; CAPS_MAX], alloc::vec![0u8; SIG_READ]);
-    let (FileRead::Read(n), FileRead::Read(m)) =
-        (read_whole(azos_topology::CAPS_TOML_PATH, &mut caps), read_whole(azos_topology::CAPS_SIG_PATH, &mut sig)) else { return take(None) };
-    let (caps, sig) = (&caps[..n], &sig[..m]);
-    take(azos_topology::verify_signature(caps, sig, &azos_topology::TRUSTED_PUBKEY).is_ok().then_some(caps))
+    let ((FileRead::Read(_), caps), (FileRead::Read(_), sig)) =
+        (azos_fs::vfs_read_owned(azos_topology::CAPS_TOML_PATH, CAPS_MAX), azos_fs::vfs_read_owned(azos_topology::CAPS_SIG_PATH, SIG_READ)) else { return take(None) };
+    take(azos_topology::verify_signature(&caps, &sig, &azos_topology::TRUSTED_PUBKEY).is_ok().then_some(&caps[..]))
 }
 
 /// What the volume holds, installed into the topology slot if it passes:
-/// `(candidate, CAPS.TOM bytes, SCHED.TOM bytes, its counter)`. A SCHED.SIG
+/// `(candidate, CAPS.TOM, SCHED.TOM bytes, its counter)`. A SCHED.SIG
 /// left on the volume is not read (retired: CAPS.TOM's `sched_sha256` binds
 /// SCHED.TOM under CAPS.SIG).
 fn signed_candidate(
     num_cpus: usize,
     ctx: &azos_topology::signed::DeviceContext,
-) -> (azos_topology::signed::Candidate, usize, usize, Option<u64>) {
+) -> (azos_topology::signed::Candidate, &'static [u8], usize, Option<u64>) {
     use azos_topology::signed::{Candidate, SignedFile, SignedFiles, SignedRefusal};
     use azos_topology::TryInitError;
-    // SAFETY: the boot hart runs this once, before any other task exists;
-    // nothing else names these buffers. After this block they are only read.
-    let (caps, caps_sig, sched) = unsafe {
-        (
-            read_whole(azos_topology::CAPS_TOML_PATH, &mut *(&raw mut CAPS_BUF)),
-            read_whole(azos_topology::CAPS_SIG_PATH, &mut *(&raw mut CAPS_SIG_BUF)),
-            read_whole(azos_topology::SCHED_TOML_PATH, &mut *(&raw mut SCHED_BUF)),
-        )
-    };
+    let (caps, caps_text) = read_kept(azos_topology::CAPS_TOML_PATH, CAPS_MAX);
+    let (caps_sig, sig_text) = read_kept(azos_topology::CAPS_SIG_PATH, SIG_READ);
+    let (sched, sched_text) = read_kept(azos_topology::SCHED_TOML_PATH, SCHED_MAX);
     let reads = [caps, caps_sig, sched];
     let present = reads.iter().enumerate()
         .fold(0u8, |m, (i, r)| if *r == FileRead::Absent { m } else { m | 1 << i });
-    let len = |r: FileRead| if let FileRead::Read(n) = r { n } else { 0 };
-    let (caps_len, sched_len) = (len(caps), len(sched));
+    let sched_len = sched_text.len();
     if present == 0 {
-        return (Candidate::Absent, 0, 0, None);
+        return (Candidate::Absent, &[], 0, None);
     }
     if present != 0b111 {
-        return (Candidate::Refused(SignedRefusal::Incomplete { present }), caps_len, sched_len, None);
+        return (Candidate::Refused(SignedRefusal::Incomplete { present }), caps_text, sched_len, None);
     }
     if caps == FileRead::TooLarge {
-        return (Candidate::Refused(SignedRefusal::TooLarge(SignedFile::Caps)), 0, sched_len, None);
+        return (Candidate::Refused(SignedRefusal::TooLarge(SignedFile::Caps)), &[], sched_len, None);
     }
     if sched == FileRead::TooLarge {
-        return (Candidate::Refused(SignedRefusal::TooLarge(SignedFile::Sched)), caps_len, 0, None);
+        return (Candidate::Refused(SignedRefusal::TooLarge(SignedFile::Sched)), caps_text, 0, None);
     }
-    // A sidecar longer than SIG_READ was read as SIG_READ bytes and fails
+    // A sidecar that is too large was read as SIG_READ bytes and fails
     // the length check of the `DSIG` in `verify_signature`.
-    let sig_len = |r: FileRead| if let FileRead::Read(n) = r { n } else { SIG_READ };
-    // SAFETY: as above; the reads are done and these are never written again.
-    let files: SignedFiles<'static> = unsafe {
-        SignedFiles {
-            caps: &(&*(&raw const CAPS_BUF))[..caps_len],
-            caps_sig: &(&*(&raw const CAPS_SIG_BUF))[..sig_len(caps_sig)],
-            sched: &(&*(&raw const SCHED_BUF))[..sched_len],
-        }
-    };
+    let files = SignedFiles { caps: caps_text, caps_sig: sig_text, sched: sched_text };
     // A set this machine took over from its medium names the medium's device.
     let medium = super::identity::adopted().filter(|a| a.is_caps(files.caps));
     let named = medium.and_then(|_| azos_topology::parse_binding(files.caps).ok()?.device);
@@ -499,7 +483,7 @@ fn signed_candidate(
             loop { azos_arch::ARCH.wait_for_interrupt(); }
         }
     };
-    (candidate, caps_len, sched_len, counter)
+    (candidate, caps_text, sched_len, counter)
 }
 
 /// `[storage] root`: the volume these files were read from is the partition they were signed for.

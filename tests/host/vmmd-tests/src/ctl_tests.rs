@@ -451,8 +451,8 @@ impl Wake for Spin {
 fn the_service_thread_posts_the_loop_runs_it_and_the_answer_comes_back() {
     static BOX: Mailbox = Mailbox::new();
     let w = Arc::new(Spin { monitor_woken: AtomicBool::new(false) });
-    let (mut caller, mut answerer) = BOX.ends().unwrap();
-    assert!(BOX.ends().is_none(), "each end exists once");
+    let (mut caller, mut answerer) = (BOX.caller().unwrap(), BOX.answerer().unwrap());
+    assert!(BOX.caller().is_none() && BOX.answerer().is_none(), "each end exists once");
     assert!(!answerer.serve(&*w, |_| unreachable!("nothing is pending at first")));
     let svc = {
         let w = w.clone();

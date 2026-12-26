@@ -922,8 +922,12 @@ config SEC_LOG_URGENT_PER_DAY
       SEC_LOG_SEAL_WAITING_S + SEC_LOG_URGENT_PER_DAY seals a day, each
       two NV writes on a TPM; the seals that cover a declared loss have a
       budget of their own (SEC_LOG_DECLARATION_SEALS_PER_DAY, which says the
-      wear of all three). Past the budget a high-value record waits
-      SEC_LOG_SEAL_WAITING_S at most.
+      wear of all three). Refusals take a quarter at most, so a program
+      refused in a loop leaves the rest, and another quarter is kept for
+      safety records, half of it at most for those a program can repeat (a
+      refusal, an output it lets go stale). Each part is
+      rounded down: below 4 nothing is kept and no refusal gets one. Past
+      the budget a high-value record waits SEC_LOG_SEAL_WAITING_S at most.
 
 config SEC_LOG_DECLARATION_SEALS_PER_DAY
     int "Sealed security log: seals a day that cover a declared loss" if SEC_LOG

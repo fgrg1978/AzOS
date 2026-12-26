@@ -5,9 +5,7 @@
 config DRV_VIRTIO_INPUT
     # cargo-feature: virtio-input
     bool "virtio-input keyboards and mice (QEMU)"
-    default n if PRESET_MICROVM
-    default n if HWCLASS_EMBEDDED
-    default y
+    default y if USE_MACHINE && !HWCLASS_EMBEDDED
     help
       Kernel feature `virtio-input` (crates/drivers/virtio/src/virtio/
       input.rs, wired by kernel/src/boot/input_irq.rs): finds virtio-input
@@ -33,9 +31,7 @@ config DRV_VIRTIO_INPUT
 config DRV_VIRTIO_SND
     # cargo-feature: virtio-snd
     bool "virtio-sound audio device (QEMU)"
-    default n if PRESET_MICROVM
-    default n if HWCLASS_EMBEDDED
-    default y
+    default y if USE_MACHINE && !HWCLASS_EMBEDDED
     help
       Kernel feature `virtio-snd` (crates/drivers/virtio/src/virtio/snd.rs,
       virtio spec 1.2 section 5.14, wired by kernel/src/boot/snd_irq.rs and

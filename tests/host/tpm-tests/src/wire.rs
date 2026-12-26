@@ -237,7 +237,7 @@ fn floors_need_loader_binding() {
 /// Every way a floor of this build can be missing goes through the policy for it, and an index that only has to be bound
 /// to a new loader or kernel is not missing.
 /// **Mutants** `tpm-missing-unsaid`, `tpm-floor-loss-unsaid`, `tpm-loss-policy-ignored`, `tpm-anchor-loss-unsaid`,
-/// `tpm-anchor-update-refused`, `tpm-anchor-fixed-dropped`: red.
+/// `tpm-anchor-update-refused`, `tpm-anchor-fixed-dropped`, `tpm-anchor-refusal-unasked`, `tpm-no-seed-is-loss`, `tpm-floor-read-once`: red.
 #[test]
 fn lost_floors_reach_the_policy() {
     let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
@@ -245,20 +245,143 @@ fn lost_floors_reach_the_policy() {
     assert!(entropy.contains("crate::boot::tpm::install_nv(up);") && tpm.contains("    } else {\n        missing();\n    }"),
         "a boot with no TPM does not ask TPM_ABSENT");
     assert!(tpm.contains("if azos_limits::TPM_ABSENT_REFUSE {\n    OnLoss::RefuseUpdates") && tpm.contains("if ON_NO_TPM.without_tpm(EXPECTS_FLOOR.then_some(ON_NO_FLOOR)).apply() {"));
-    assert!(tpm.contains("if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE { OnLoss::RefuseUpdates }"));
+    assert!(tpm.contains("if azos_limits::OTA_FLOOR_UNREADABLE_HALT {\n    OnLoss::Halt\n} else if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE {\n    OnLoss::AskPerson\n} else {\n    OnLoss::Record"));
     let lost = &tpm[tpm.find("fn floor_unreadable(").unwrap()..tpm.find("pub(crate) fn install_nv(").unwrap()];
-    assert!(lost.contains("ON_NO_FLOOR.apply()"));
+    assert!(lost.contains("ON_NO_FLOOR.apply()") && lost.contains("FLOOR_LOST.fetch_max(if why == Error::NoEntropy { NO_SEED } else { LOST }, "),
+        "the loss is not told to the person, or a boot with no seed counts as one");
+    let missing = &tpm[tpm.find("fn missing(").unwrap()..tpm.find("fn updates_note(").unwrap()];
+    assert!(missing.contains("if EXPECTS_FLOOR {\n        FLOOR_LOST.fetch_max(LOST, ") && missing.contains("let _ = ON_NO_TPM.apply();"),
+        "a TPM taken out says less than a broken one, or its own answer is lost in recovery");
     let installs = &tpm[tpm.find("fn install_key_floors(").unwrap()..tpm.find("fn chain_increment(").unwrap()];
     let errors = installs.matches("Some(Err(e)) =>").count();
     let renew = &installs[installs.find("fn anchor_renew(").unwrap()..installs.find("fn install_floor_anchor(").unwrap()];
     assert!(renew.contains("anchor_frozen(e);") && !renew.contains("floor_unreadable("), "an update of the kernel ends updates");
+    assert!(tpm.contains("    renewable: anchor_renewable,\n") && renew.contains("s.chain_rebindable(FLOOR_ANCHOR_INDEX, binding)"),
+        "a file is written for an index that takes nothing");
     assert_eq!((errors, installs.matches("floor_unreadable(").count()), (5, 6),
         "each other error, an anchor that stops answering, and a declared chain that is not there");
     let anchor = &installs[installs.find("fn install_floor_anchor(").unwrap()..installs.find("fn install_floor(").unwrap()];
     assert!(anchor.contains("Some(Err(e)) => floor_unreadable(FLOOR_ANCHOR_INDEX, e),"));
     assert_eq!((anchor.matches("Some(Ok(").count(), anchor.matches("floor_anchor::install(&ANCHOR);").count()), (1, 1),
         "an index that reads vouches for its floors, one that cannot be deleted too");
+    assert!(!anchor.contains("anchor_frozen(") && !anchor.contains("return "), "an index that cannot be deleted is dropped");
     assert_eq!(installs.matches("Some(Err(").count(), errors, "no error is told apart and dropped");
+    assert_eq!(installs.matches("tried_again(|| with(").count(), 5, "one failed read is a loss");
+}
+
+/// An index the TPM does not have is made without a word on a new volume alone. Elsewhere it is a loss, as a floor with a
+/// part of it undefined is, and only a person's yes puts either back where the build waits for one.
+/// **Mutants** `floor-gone-made-again`, `floor-gone-unsettled`, `floor-gone-costs-nothing`, `floor-gone-made-unasked`,
+/// `floor-broken-reopened-unasked`, `floor-gone-raised`, `floor-gone-begun-unasked`, `floor-gone-cost-unsaid`: red.
+#[test]
+fn gone_floor_is_a_loss() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let body = |name: &str| tpm.split(name).nth(1).and_then(|b| b.split("\n}\n").next()).unwrap_or_else(|| panic!("no {name}"));
+    let before = |text: &str, first: &str, then: &str| {
+        let at = |what: &str| text.find(what).unwrap_or_else(|| panic!("no {what}"));
+        assert!(at(first) < at(then), "{then} comes before {first}");
+    };
+    before(body("fn read_floor("), "        None => {\n            ABSENT.fetch_or(place_of(index), ", "binding.provision(t, index, Bound::Floor)?;");
+    let anchor = body("fn install_floor_anchor(");
+    assert!(anchor.contains("ABSENT.fetch_or(place_of(FLOOR_ANCHOR_INDEX), ") && !anchor.contains("provision("));
+    let settle = body("fn settle_floors(");
+    before(settle, "    if !new {\n        for index in members(absent) {\n            let receipt = floor_gone(index, 3);", "    if new || !floor::updates_refused() {\n        define_floors();");
+    let gone = body("fn floor_gone(");
+    assert!(gone.contains("FLOOR_LOST.fetch_max(LOST, ") && gone.contains("ON_NO_FLOOR.apply();"));
+    assert!(body("fn floor_broken(").contains("floor_gone(index, 1)"), "a floor with a part undefined costs less");
+    let raise = body("fn floor_raise(");
+    before(raise, "ABSENT.load(Ordering::Acquire) & place_of(index) != 0 {", "with(|t| {");
+    before(raise, "Err(Error::Integrity) if !floor::updates_refused() => {", "s.floor_reopen(index, &binding)?;");
+    assert_eq!((tpm.matches("floor_reopen(").count(), tpm.matches("define_floors()").count()), (2, 3), "another way to begin a floor");
+
+    let ota = include_str!("../../../../kernel/src/boot/ota.rs");
+    before(ota, "super::tpm::settle_floors(azos_ota::ota_new_volume);", "azos_ota::ota_load_held_floors();");
+    let loss = include_str!("../../../../kernel/src/boot/floor_loss.rs");
+    assert_eq!(loss.matches("tpm::repair_floors()").count(), 1);
+    assert_eq!(loss.matches("Older signed versions may pass until it").count(), 2, "the screen and the serial line say what the yes costs");
+    assert!(loss.contains("if BEGIN_NOW.swap(false, Ordering::AcqRel) {\n            begin_again();"));
+    assert!(loss.contains("        if yes {\n            BEGIN_NOW.store(true, Ordering::Release);") && loss.matches("BEGIN_NOW.store(").count() == 1);
+}
+
+/// The start ends before the network and the first task, and only the kernel's own question carries a person's yes.
+/// **Mutants** `floor-loss-seed-not-awaited`, `floor-loss-halt-uncalled`, `floor-loss-no-counts-as-yes`, `floor-loss-notice-unsaid`,
+/// `floor-loss-halt-is-crash`, `floor-loss-names-recovery-alone`, `recovery-role-unasked`,
+/// `floor-seed-wait-uncalled`, `floor-seed-tpm-unasked`, `floor-seed-tpm-any-bus`, `floor-seed-anchor-forgotten`, `floor-seed-stays-down`,
+/// `update-undone-unsaid`: red.
+#[test]
+fn lost_floor_stops_or_asks() {
+    let main = include_str!("../../../../kernel/src/main.rs");
+    let at = |what: &str| main.find(what).unwrap_or_else(|| panic!("no {what}"));
+    let stop = at("    boot::floor_loss::stop_without_floor(dtb_ptr);");
+    assert!(at("    boot::recover_persistent_state();") < stop, "the running slot is not known yet");
+    assert!(stop < at("boot::network_allowed() && install_net()") && stop < at("    boot::init_scheduler("), "the start goes on first");
+    let loss = include_str!("../../../../kernel/src/boot/floor_loss.rs");
+    assert!(loss.contains("azos_ota::ota_leave_without_floor(no_seed)") && loss.contains("let no_seed = tpm::floor_waits_for_seed();"));
+    let entropy = include_str!("../../../../kernel/src/boot/entropy.rs");
+    assert!(entropy.contains("if (WAITS || azos_limits::OTA_FLOOR_UNREADABLE_HALT) && !azos_crypto::rng::seeded() {"),
+        "the start ends before a slow source could seed the pool");
+    assert!(entropy.contains("azos_limits::OTA_FLOOR_UNREADABLE_HALT, floor_needs_seed, wait_for_seed) {"), "the floor's own wait is gone");
+    let wait = entropy.split("fn wait_for_seed(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(wait.contains("mix_tpm();") && wait.contains("mix_cpu();"), "a source that was late is not asked again");
+    let ask = entropy.split("fn mix_tpm(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(ask.contains("if super::tpm::credit() == azos_arch_api::entropy::CpuCredit::Credit && super::tpm::random("), "a TPM on a board bus seeds the pool");
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let needs = tpm.split("fn floor_needs_seed(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(needs.contains("matches!(read, Some(Err(Error::NoEntropy)))") && needs.contains("s.chain_carried(") && needs.contains("s.floor_carry_banks("));
+    assert_eq!(loss.matches("secure_boot_steer_to_recovery(").count(), 1, "recovery is one of the ways out, not the first");
+    let body = |name: &str| loss.split(name).nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    assert!(body("fn in_recovery(").contains("return azos_ota::ota_runs_recovery();"), "the slot's name alone gives recovery's rules");
+    let gate = include_str!("../../../../kernel/src/boot/ota.rs");
+    let judged = gate.find("azos_ota::ota_note_judged(boot_trust.is_bootable());").expect("nobody says what the gate found");
+    assert!(gate.find("BootTrustReason::LoaderSlot;").unwrap() < judged && judged < gate.find("#[cfg(feature = \"secure-boot-enforced\")]\n    {").unwrap());
+    for ended in ["const ENDED: ", "const WAITS_FOR_SEED: "] {
+        let screen = loss.split(ended).nth(1).and_then(|c| c.split(';').nth(1)).unwrap();
+        assert!(screen.contains("reinstall") && screen.contains(" if "), "{ended}: not every machine has a recovery system");
+    }
+    let end = body("fn stop_without_floor(");
+    let order = ["if leaves(no_seed) {", "Boot::reboot(", "\n    if azos_ota::ota_void_unconfirmed_boot() == azos_ota::VoidOutcome::Storage {\n        azos_records::kerr!(", "    loop {\n        azos_arch::Cpu::wait_for_interrupt("];
+    let waits = end.find("    if no_seed {\n").expect("a missing seed ends like a lost floor");
+    assert!(end[waits..].find("restart_with_seed();").unwrap() < end[waits..].find("[OTA] HALTED: ").unwrap(), "the machine stays down though nothing is lost");
+    assert!(end[waits..].find("restart_with_seed();").unwrap() < end[waits..].find("trusted_screen::notice(&SEED_LATE").unwrap(), "a late seed that no start can keep is told");
+    let again = body("fn restart_with_seed(");
+    assert!(again.find("wait_for_seed(").unwrap() < again.find("start_again_with_seed()").unwrap());
+    let places = order.map(|step| end.find(step).unwrap_or_else(|| panic!("no {step}")));
+    assert!(places.is_sorted(), "a start that ended on purpose counts as a crash, or a restart does not count");
+    assert!(body("fn create_task(").contains("if tpm::floor_lost() {"));
+    assert!(body("fn create_task(").contains("if let Some(why) = azos_ota::ota_undone() {\n        azos_sched::task_create(\"update-undone\", undone_task, "));
+    let undone = body("fn undone_task(");
+    assert!(undone.find("trusted_screen::show(").unwrap() < undone.find("ota_undone_told();").unwrap(), "it counts as told before it is shown");
+    assert!(body("fn answered(").contains("if yes && floor::person_agrees_to(&update) {"));
+    assert_eq!(loss.matches("person_agrees_to(").count(), 1);
+    assert!(body("fn ask(").contains(r#"format_args!("Install the {what} {version}?")"#), "the person does not see which version");
+    let create = include_str!("../../../../kernel/src/tasks/create.rs");
+    assert!(create.contains("crate::boot::floor_loss::create_task();"), "nobody hears that the floor is lost");
+    assert!(include_str!("../../../../kernel/src/boot/seams.rs").contains("super::floor_loss::install();"));
+    let question = include_str!("../../../../kernel/src/boot/install_target.rs");
+    assert_eq!(question.matches("super::floor_loss::answered(asked, yes)").count(), 1);
+    assert!(question.contains("!about.pause().lock().over(now)") && question.contains("about.pause().lock().answered(yes, now);"));
+    assert!(question.contains("About::Floor(asked) => asked.pause(),"), "an update that is refused makes an installer wait");
+}
+
+/// Nobody is asked about bytes that no signature covers yet: each way in verifies the update, then asks, then writes.
+/// **Mutants** `floor-loss-keys-ask-early`, `floor-loss-recv-asks-early`: red.
+#[test]
+fn only_signed_updates_ask() {
+    let after = |src: &str, steps: &[&str]| {
+        let mut from = 0;
+        for step in steps {
+            from += src[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();
+        }
+    };
+    let keys = include_str!("../../../../crates/core/ota/src/keyset_dev.rs");
+    let apply = &keys[keys.find("pub fn key_set_apply(").unwrap()..];
+    after(apply, &["trust::apply(&mut set, rec, rule)", "if o.result.is_ok() && floor::refuses_update(&update) {", "trust::persist_told(", "floor::taken(&update);"]);
+    assert_eq!(keys.matches("refuses_update(").count(), 1);
+    let recv = include_str!("../../../../crates/core/recovery/src/ota.rs");
+    after(recv, &["azos_ota::ota_recv_guard()", "secure_boot_verify_staged_with_sidecar(", "azos_ota::ota_install_guard(authenticated, ", "receive::promote("]);
+    let slots = include_str!("../../../../crates/core/ota/src/slots.rs");
+    let guard = &slots[slots.find("pub fn ota_recv_guard()").unwrap()..slots.find("pub fn ota_install_guard(").unwrap()];
+    assert!(!guard.contains("refuses_update("), "an image is asked about before it is here");
 }
 
 #[test]

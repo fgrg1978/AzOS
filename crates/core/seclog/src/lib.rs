@@ -340,6 +340,33 @@ pub const EVENT_HIGH_VALUE: u8 = 1;
 
 /// [`Event::verdict`] of a request that was admitted (the decision layer's `Verdict::Admit`).
 pub const VERDICT_ADMIT: u8 = 0;
+/// One that was given a place (`Verdict::Place`). Every other verdict is a refusal.
+pub const VERDICT_PLACE: u8 = 2;
+
+/// [`Event::rule`] of a device and its safe state (the decision layer's `Rule::SafeState`), and two causes, in the low byte of the third
+/// number: an operation past its deadline, and an output nobody refreshed.
+pub const RULE_SAFE_STATE: u8 = 16;
+pub const CAUSE_DEADLINE: u8 = 1;
+pub const CAUSE_STALE: u8 = 6;
+
+/// What a record draws an urgent seal from (`pass`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Draw {
+    /// What was admitted, and a missing defence.
+    Common,
+    /// A refusal. A program makes as many as it likes.
+    Refused,
+    /// A safety record that a program can bring about again and again: a refusal, such as of a drive of a held device, and an output
+    /// it lets go stale, whether the stop then worked or not.
+    RepeatedSafety,
+    /// The other safety records: what the operator did, and a device that missed its deadline.
+    Safety,
+}
+
+impl Draw {
+    pub const ALL: [Draw; 4] = [Draw::Common, Draw::Refused, Draw::RepeatedSafety, Draw::Safety];
+}
 
 /// One security event. It copies a decision, and the subject's lineage when that subject is a task.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -382,6 +409,24 @@ impl Event {
     /// as often as they like.
     pub const fn urgent(&self) -> bool {
         self.high_value() && !(matches!(self.class, EventClass::Known(Class::Login)) && self.verdict != VERDICT_ADMIT)
+    }
+
+    const fn safe_state_by(&self, cause: u8) -> bool {
+        self.rule == RULE_SAFE_STATE && self.n[2] as u8 == cause
+    }
+
+    pub const fn draw(&self) -> Draw {
+        let refused = self.verdict != VERDICT_ADMIT && self.verdict != VERDICT_PLACE;
+        match self.class {
+            // A write makes an output fresh, so it can go stale again at once.
+            EventClass::Known(Class::Safety) if self.safe_state_by(CAUSE_STALE) => Draw::RepeatedSafety,
+            // Only the operator lifts the hold that a missed deadline leaves.
+            EventClass::Known(Class::Safety) if !refused || self.safe_state_by(CAUSE_DEADLINE) => Draw::Safety,
+            EventClass::Known(Class::Safety) => Draw::RepeatedSafety,
+            EventClass::Known(Class::Hardening) => Draw::Common,
+            _ if refused => Draw::Refused,
+            _ => Draw::Common,
+        }
     }
 
     pub fn encode(&self) -> [u8; Self::LEN] {

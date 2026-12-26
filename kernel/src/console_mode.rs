@@ -7,7 +7,7 @@
 //! The kernel shell tries at once in safe mode, with `CONSOLE_PROGRAM_NONE`, when the topology does not start the program, or when the volume does not carry it. The program is `CONSOLE_PROGRAM` (`SH.ELF` by default), or `init=` with secure boot off.
 //! It tries again after an exit [`restart_expected`] does not restart (`restart = no`, or `on-failure` and exit 0), and when input is not taken within `SH_START_TIMEOUT_S` of boot or of the last death. The manager's budget is its own. The kernel only waits.
 //! A program that cannot be read is a required one that is missing: no recovery console, a record, and the boot is not confirmed.
-//! `CONSOLE_LOCKDOWN`, or `RECOVERY_CONSOLE=n`, does not create the kernel shell (`kernel_main`).
+//! `CONSOLE_LOCKDOWN`, or `RECOVERY_CONSOLE=n`, does not create the kernel shell (`kernel_main`). A start held for want of a seed has its own, which only a person's yes gives (`boot::seed_hold`).
 
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
@@ -281,6 +281,21 @@ pub(crate) fn user_shell_exited(tid: u32, restarting: bool) {
     } else {
         MODE.store(RECOVERY, Ordering::Release);
         gave_up(format_args!("tid={} ended and its row does not restart it", tid));
+    }
+}
+
+/// Take input for the console of a held start, while no program runs that could. No line gives it orders, only the keyboards that a
+/// person needs to open it. `false`: input is taken.
+pub(crate) fn take_for_held_start() -> bool {
+    azos_console::uart::rx_line_off();
+    MODE.store(RECOVERY, Ordering::Release);
+    !matches!(CONSOLE_RX.claim(RX_OWNER_KERNEL), Claim::Busy(_))
+}
+
+/// What was typed before the yes is no order.
+pub(crate) fn forget_typed() {
+    while azos_console::uart::can_read() {
+        azos_console::uart::getc();
     }
 }
 

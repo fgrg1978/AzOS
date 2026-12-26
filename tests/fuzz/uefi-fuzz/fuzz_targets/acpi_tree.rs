@@ -10,6 +10,7 @@
 use azos_fdt_write::Fdt;
 use azos_uefi::acpi::{parse_mcfg, table, McfgEntry, PhysMem, Root};
 use azos_uefi::describe::{chosen, root, Banks, Gaps, Machine};
+use azos_uefi::disk::BootPath;
 use azos_uefi::pci::{Bridge, MAX_BRIDGES};
 use azos_uefi::screen::GopInfo;
 use azos_uefi::{arm, fdt, map, riscv};
@@ -71,11 +72,13 @@ fn read_back(m: &[u8], tree: &[u8]) {
 fn hand_over(tree: &[u8]) {
     let mut out = vec![0u8; tree.len() + fdt::HANDOFF_ROOM];
     let screen = GopInfo { base: 1 << 32, width: 8, height: 8, pitch: 32, red_shift: 16, red_size: 8, green_shift: 8, green_size: 8, blue_shift: 0, blue_size: 8 };
-    let Some(n) = fdt::with_handoff(tree, &[7; 32], true, Some(&screen), &mut out) else { return };
+    let disk = BootPath { partition: [3; 16], named: true, ..BootPath::default() };
+    let Some(n) = fdt::with_handoff(tree, &[7; 32], Some(&disk), true, Some(&screen), &mut out) else { return };
     fdt::fill_seeds(&mut out[..n], &[9; 40]).expect("the tree just written");
     // SAFETY: `out` holds the whole tree.
-    let digest = unsafe { azos_dtb::dtb_root_child_prop(out.as_ptr(), b"chosen", b"azos,image-sha256") };
-    assert_eq!(digest, Some(&[7u8; 32][..]));
+    let chosen = |name: &[u8]| unsafe { azos_dtb::dtb_root_child_prop(out.as_ptr(), b"chosen", name) };
+    assert_eq!(chosen(b"azos,image-sha256"), Some(&[7u8; 32][..]));
+    assert_eq!(chosen(b"azos,boot-disk"), Some(&disk.handed()[..]));
 }
 
 fn walk(ram: &[u8]) {

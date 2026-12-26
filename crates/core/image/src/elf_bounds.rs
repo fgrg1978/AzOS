@@ -24,6 +24,9 @@ use azos_abi::version::{Version, VersionError};
 #[path = "image_place.rs"]
 mod image_place;
 pub use image_place::*;
+#[path = "image_head.rs"]
+mod image_head;
+pub use image_head::*;
 
 /// Address limits the loader enforces. Passed in so this module owns none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,9 +182,8 @@ pub const PT_NOTE: u32 = 4;
 /// example `userspace/services/toolbox/build.rs`). No such header, or
 /// `p_memsz == 0`, means the default. A Linux image may carry a toolchain
 /// default (zig writes 16 MiB into every binary); see [`foreign_stack_bytes`].
-/// The header lives in the program header table, so the first
-/// `STREAM_HDR_BYTES` of a streamed image include it. A note in the middle
-/// of the file would not.
+/// The header lives in the program header table, inside the first
+/// [`HEAD_BYTES`] of a streamed image.
 pub const PT_GNU_STACK: u32 = 0x6474_e551;
 
 /// Why a stack request was refused.
@@ -372,6 +374,8 @@ pub enum SysImageRefusal {
     AfterLoad,
     /// Some segment overlaps the window, or the program's own group the image's.
     Overlap,
+    /// The addresses the image calls the program at are not in whole pages of their own, which the loader could seal.
+    Calls,
 }
 
 impl core::fmt::Display for SysImageRefusal {
@@ -384,6 +388,7 @@ impl core::fmt::Display for SysImageRefusal {
             SysImageRefusal::Foreign => "it names a system image and carries no ABI note",
             SysImageRefusal::AfterLoad => "its system-image note follows a loaded segment",
             SysImageRefusal::Overlap => "a segment overlaps the system-image window",
+            SysImageRefusal::Calls => "the addresses its system image calls it at have no pages of their own",
         })
     }
 }
@@ -432,6 +437,8 @@ pub struct SysImageFile {
     /// Bytes of the group: the window and each client's data after it.
     pub span: usize,
     pub window: usize,
+    /// Its text was built with landing pads ([`landing_pads`]).
+    pub pads: bool,
 }
 
 /// Why boot refused a system image's file. The kernel then does not map that
@@ -445,7 +452,7 @@ pub enum SysImageFileRefusal {
     /// SHA-256 is not the digest the build compiled in.
     Digest,
     /// Not exactly one read-only segment and one read-execute segment,
-    /// page for page from offset `page`, and one relocation table, inside the user range.
+    /// page for page from offset `page`, and one relocation table, inside the user range; or its GNU properties do not read.
     Layout,
     /// A relocation names a word outside the read-only part, or an address outside the image.
     Reloc,
@@ -526,7 +533,8 @@ pub fn sysimage_file(
     if !ok {
         return Err(bad);
     }
-    let at = SysImageFile { base, text, len: end - base, span, window: page };
+    let pads = landing_pads(file, hdr).ok_or(bad)?;
+    let at = SysImageFile { base, text, len: end - base, span, window: page, pads };
     sysimage_words(file, &at, &mut |_, _| {})?;
     Ok(at)
 }
@@ -793,10 +801,13 @@ pub struct Segment {
 /// Why the header walk refused an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalkReject {
-    /// A program header or a note falls outside the blob, or `e_phoff + i * e_phentsize`
+    /// A program header falls outside the blob, or `e_phoff + i * e_phentsize`
     /// overflows. The image is refused whole. Loading only the headers that
     /// happened to fit would leave a half-built address space.
     ProgramTable,
+    /// A note ends at byte `end` of the file and the image is judged by its first `read` bytes. It may name a system image or
+    /// carry a critical type, so it is never skipped.
+    Note { end: u64, read: usize },
     /// Compiled for something this machine lacks. Said before any segment.
     Isa(IsaRefusal),
     /// The ABI note names a version this build does not serve.
@@ -826,6 +837,8 @@ pub struct WalkEnd {
     /// The system image the note names, where this kernel maps it. The loader
     /// maps that window.
     pub sysimage: Option<PlacedImage>,
+    /// The loaded pages of the addresses that image calls the program at, sealed once they are relocated. Empty without one.
+    pub calls: (usize, usize),
     /// The image carries [`azos_abi::WIDE_VA_NOTE_TYPE`]: it takes addresses past [`azos_abi::USER_VA_BITS`].
     pub wide_va: bool,
     /// Where the segments were loaded ([`load_slide`]).
@@ -857,6 +870,7 @@ pub struct SegWalk<'a> {
     stack_req: usize,
     native: bool,
     sysimage: Option<PlacedImage>,
+    calls: (usize, usize),
     wide_va: bool,
     slide: Slide,
     own_end: usize,
@@ -891,6 +905,7 @@ impl<'a> SegWalk<'a> {
             stack_req: 0,
             native: false,
             sysimage: None,
+            calls: (0, 0),
             wide_va: false,
             slide,
             own_end: 0,
@@ -905,6 +920,7 @@ impl<'a> SegWalk<'a> {
             stack_req: self.stack_req,
             native: self.native,
             sysimage: self.sysimage,
+            calls: self.calls,
             wide_va: self.wide_va,
             slide: self.slide,
             own_end: self.own_end,
@@ -988,10 +1004,9 @@ impl<'a> SegWalk<'a> {
             // by name: its calls would mean something else. No note is fine.
             // A Linux program or a hand-assembled test has none.
             if p_type == PT_NOTE {
-                // A note past the bytes at hand may name a system image or a critical type: it is never skipped.
-                let (at, len) = (rd64(elf, ph + 8), rd64(elf, ph + 32));
-                if at.checked_add(len).is_none_or(|end| end > elf.len() as u64) {
-                    return Err(WalkReject::ProgramTable);
+                let end = rd64(elf, ph + 8).checked_add(rd64(elf, ph + 32));
+                if end.is_none_or(|end| end > elf.len() as u64) {
+                    return Err(WalkReject::Note { end: end.unwrap_or(u64::MAX), read: elf.len() });
                 }
                 let note = abi_note(elf, ph, self.p.abi_note_type, self.p.abi_note_type_pre_v1);
                 if let Some(n) = note {
@@ -1049,8 +1064,14 @@ impl<'a> SegWalk<'a> {
             }
             return Ok(Some(Segment { flags, offset, vaddr, filesz, range }));
         }
-        if self.sysimage.is_some() && !self.native {
-            return Err(WalkReject::SysImage(SysImageRefusal::Foreign));
+        if let Some(placed) = self.sysimage {
+            if !self.native {
+                return Err(WalkReject::SysImage(SysImageRefusal::Foreign));
+            }
+            let (start, end) = client_calls(elf, self.hdr, &placed.image, self.p.limits.page_size)
+                .ok_or(WalkReject::SysImage(SysImageRefusal::Calls))?;
+            let at = self.slide.of(start);
+            self.calls = (at, at + (end - start));
         }
         Ok(None)
     }
@@ -1488,6 +1509,18 @@ fn in_file_backed(elf: &[u8], hdr: ElfHeader, va: usize, len: usize) -> bool {
         rd32(elf, ph) == PT_LOAD
             && va >= seg_va
             && va.checked_add(len).is_some_and(|end| end <= seg_va.saturating_add(filesz))
+    })
+}
+
+/// `[at, at + len)` sits in the file bytes of one writable `PT_LOAD` the walk maps: a header it would skip or refuse counts for nothing.
+fn in_filled_writable(elf: &[u8], hdr: ElfHeader, at: usize, len: usize) -> bool {
+    (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).any(|ph| {
+        let (va, filesz, memsz) = (rd64(elf, ph + 16) as usize, rd64(elf, ph + 32) as usize, rd64(elf, ph + 40) as usize);
+        rd32(elf, ph) == PT_LOAD
+            && rd32(elf, ph + 4) & PF_W != 0
+            && filesz <= memsz
+            && at >= va
+            && at.checked_add(len).is_some_and(|end| end <= va.saturating_add(filesz))
     })
 }
 

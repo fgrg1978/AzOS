@@ -79,7 +79,8 @@ config USB_ADMIT_WITHOUT_ROWS
 
 config USB_APPROVE
     bool "USB: a device no signed row names waits for an administrator's answer"
-    default y if SECURITY_HARDENED
+    default y if SECURITY_HARDENED && (PRESET_GENERIC || CONTROL_DOMAIN || PRESET_IOT_HMI || PRESET_WEARABLE || PRESET_GATEWAY || \
+                                       USE_DESKTOP || PRESET_SERVER || PRESET_MICROVM)
     default n
     depends on USB_HOST && (!USB_HID || USB_HID_CONFIRM)
     help
@@ -91,9 +92,12 @@ config USB_APPROVE
       tree name what it can do, a keyboard first. An administrator
       (`admin = true` in `[login.NAME]`, or the user the device made while
       no row lists one) gives the passphrase again and answers at the
-      login prompt, after the secure-attention key (`keys.device_answer`). A yes holds until the device leaves its port
+      login prompt, after the secure-attention key (`keys.device_answer`),
+      or over SSH with SSHD_USB_APPROVE. A yes holds until the device leaves its port
       or is reset; the device is read again first, and one that reads
-      otherwise is refused. A row that refuses a device is not asked about.
+      otherwise is refused. On a contained machine no yes is taken: only a
+      keyboard is let in, by the code of USB_HID_CONFIRM typed on it. A row that
+      refuses a device is not asked about.
       The boot protocol keyboard of a machine with no accepted keyboard is
       not asked about either, unless no code can be shown: it types the code
       of USB_HID_CONFIRM, also when it was present at boot. On a machine
@@ -102,8 +106,9 @@ config USB_APPROVE
       approved keyboard still types it. Each
       step is a record of the rule `usb-authorize`. For many machines,
       sign `[usb.NAME]` rows and set this to n. n: a device no row admits
-      is refused. Default y in the Hardened posture; the ones above bind
-      only what the signed topology names. Only with USB_HOST, and with
+      is refused. Default y in the Hardened posture, but for the firmware
+      preset, whose signed topology names every device; the postures above
+      bind only what it names. Only with USB_HOST, and with
       USB_HID only when USB_HID_CONFIRM is on.
 
 config USB_FAULT_BAN
@@ -177,7 +182,9 @@ config USB_HID_BOOT_MS
       present at boot and needs no code, unless USB_APPROVE is on and no
       signed row admits it. It covers a keyboard behind a hub, whose ports power up after
       the host starts; a longer time lets a device plugged in just after boot
-      pass for the machine's own. 0 asks every keyboard for a code.
+      pass for the machine's own, with the ids of a device a signed row
+      admits; the boot says so where there is such a row and
+      USB_HID_TRUST_NAMED is off. 0 asks every keyboard for a code.
       Only with USB_HID_CONFIRM.
 
 config USB_HID_CONFIRM_S
@@ -188,7 +195,8 @@ config USB_HID_CONFIRM_S
       crates/drivers/usb/src/confirm.rs. How long the code of a device
       plugged in after boot stays on the trusted screen. When it runs out the
       device is refused until it is plugged in again. A wrong code brings a
-      new one and does not extend the time. Only with USB_HID_CONFIRM.
+      new one and does not extend the time. With USB_HID_CONFIRM, and on a
+      contained machine without it.
 
 config USB_HID_REPEAT_DELAY_MS
     int "USB keyboard: milliseconds a key is held before it repeats"
@@ -306,9 +314,7 @@ config USB_VOLUME_REPAIR
 config USB_HOST
     # cargo-feature: usb-host
     bool "USB host stack (core, hubs, class-driver interface)"
-    default n if PRESET_MICROVM
-    default y if !HWCLASS_EMBEDDED
-    default n
+    default y if USE_MACHINE
     depends on !HWCLASS_EMBEDDED
     help
       Kernel feature `usb-host` (crates/drivers/usb, kernel/src/boot/usb.rs).
@@ -424,8 +430,7 @@ config USB_HC
 config USB_HID
     # cargo-feature: usb-hid
     bool "USB HID class driver (keyboards and mice)"
-    default n if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE
-    default y
+    default y if USE_ATTENDED
     depends on USB_XHCI || USB_DWC2
     help
       Kernel feature `usb-hid` (crates/drivers/usb-hid, wired by
@@ -446,9 +451,8 @@ config USB_HID
       isochronous or output reports. The device is authorized before a
       driver binds to it (USB_HID_ADMIT, USB_BIND_MAX_TIER,
       USB_HID_REFUSE_COMPOSITE) and the decision is a record of the rule
-      `usb-authorize`. Native: no Linux driver is involved. Default y except
-      for the Robot and Industrial presets, which are not machines with a
-      keyboard. n: HID interfaces are left unbound.
+      `usb-authorize`. Native: no Linux driver is involved. Default y where
+      a person may sit at the machine (USE_ATTENDED). n: HID interfaces are left unbound.
 
 config USB_HID_ADMIT
     bool "USB HID: devices may bind without a signed row"
@@ -482,6 +486,7 @@ config USB_HID_REFUSE_COMPOSITE
 
 config USB_HID_CONFIRM
     bool "USB: a keyboard or serial console plugged in after boot must type a code"
+    default y if !SECURITY_GENERAL
     default y if USE_GENERIC || USE_DESKTOP || USE_SERVER || USE_GATEWAY || USE_IOT_HMI || USE_WEARABLE
     default n
     depends on USB_HID || USB_CDC_CONSOLE
@@ -505,7 +510,8 @@ config USB_HID_CONFIRM
       first, and the screen names the port. A USB hub shares its port's
       turn and attempts. A device that has keys and
       cannot type digits (a presenter, a security key that types) is let in
-      by a signed `[usb.*]` row with its vid, its pid and class 3, or for as
+      by a signed `[usb.*]` row with its vid, its pid and class 3 when it is
+      present at boot or USB_HID_TRUST_NAMED is on, or for as
       long as it stays plugged in by typing the code on an accepted
       keyboard (USB, PS/2 or virtio) with Ctrl and Alt held. The code
       typed there without them has reached a program and is replaced.
@@ -514,8 +520,27 @@ config USB_HID_CONFIRM
       the screen (HMI_TRUSTED_PLANE) or, without one, on the board's UART;
       where neither can show it, the device is refused. Both placements of the driver
       (DRV_USB_HID_PLACEMENT) pass the same check in the kernel. n: a
-      keyboard types as soon as it is plugged in. Default n for the Robot,
-      Industrial and Automotive presets.
+      keyboard types as soon as it is plugged in. Whatever this says, one
+      that comes while the machine is contained types the code first, and
+      is refused where none can be shown. Default y for every preset
+      above General; under General n for the Robot, Industrial and Automotive
+      presets.
+
+config USB_HID_TRUST_NAMED
+    bool "USB: a device a signed row names types without a code after boot too"
+    default y if SECURITY_GENERAL
+    default n
+    depends on USB_HID_CONFIRM
+    help
+      crates/drivers/usb/src/confirm.rs. y: an input device whose vid, pid
+      and class 3 a signed `[usb.NAME]` row names types whenever it is
+      plugged in. n: only when it is found within USB_HID_BOOT_MS; one that
+      is plugged in again, or comes up later behind a slow hub, types the
+      code. Set y on a machine with nobody to read a code, whose scanner or
+      card reader must come back by itself. The price: any device can copy
+      those ids, so whoever reaches a port can type at any time; a row with
+      its `port` leaves that one port. Default y under General and n above
+      it, where a y is named at each boot among the options below the level.
 
 choice DRV_USB_HID_PLACEMENT
     prompt "USB HID class driver: placement"
@@ -616,14 +641,17 @@ config USB_STORAGE_UAS
       port with a USB Attached SCSI setting (protocol 0x62) and bulk streams,
       behind an xHCI that has them too, takes USB_STORAGE_UAS_TAGS commands
       at once and in any order; Bulk-Only makes each wait for the one before
-      it. Many bridges get it wrong: the first transport error or command
-      that times out ends its use for that device, which goes on as Bulk-Only
-      with the commands it held (the console says so), or is reset when it
-      has no such setting. A bridge known to be bad is kept off it by a
-      signed row, `[usb.NAME]` with its vid, its pid and
-      transport = "bulk-only". On a high-speed port, behind a DWC2 or without
-      streams a drive with both is Bulk-Only, and one with USB Attached SCSI
-      alone is left without a driver. QEMU: `-device qemu-xhci
+      it. A drive whose medium can be changed (a card reader, many sticks)
+      takes one at a time here too: it tells a single command of the change
+      and would run the others on the new medium. Many bridges get it
+      wrong: the first transport error or command that times out ends its
+      use for that device, which goes on as Bulk-Only with the commands it
+      held (the console says so), or is reset when it has no such setting.
+      A bridge known to be bad is kept off it by a signed row,
+      `[usb.NAME]` with its vid, its pid and transport = "bulk-only". On a
+      high-speed port, behind a DWC2 or without streams a drive with both is
+      Bulk-Only, and one with USB Attached SCSI alone is left without a
+      driver. QEMU: `-device qemu-xhci
       -device usb-uas,id=u -device scsi-hd,bus=u.0,drive=d`.
       n: every drive is Bulk-Only.
 

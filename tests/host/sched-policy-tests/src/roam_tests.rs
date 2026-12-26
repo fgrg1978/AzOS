@@ -20,12 +20,14 @@ struct Machine {
     unreachable: u64,
     /// Another request takes this CPU between the look and the booking, once.
     thief: Option<usize>,
+    /// The task is in another Domain than the one that was asked.
+    moved: bool,
     booked: Vec<usize>,
     asked: Vec<usize>,
 }
 
 fn machine(free: &[u32], ask: u32, on: usize) -> RefCell<Machine> {
-    RefCell::new(Machine { free: free.to_vec(), ask, on, pinned: None, unreachable: 0, thief: None, booked: vec![], asked: vec![] })
+    RefCell::new(Machine { free: free.to_vec(), ask, on, pinned: None, unreachable: 0, thief: None, moved: false, booked: vec![], asked: vec![] })
 }
 
 struct Task<'a>(&'a RefCell<Machine>);
@@ -49,6 +51,9 @@ impl Caller for Task<'_> {
     fn unpin(&mut self) {
         self.0.borrow_mut().pinned = None;
     }
+    fn has_moved(&self) -> bool {
+        self.0.borrow().moved
+    }
 }
 
 /// Admission as the kernel makes it: on the CPU the task runs on, or not at all.
@@ -59,6 +64,9 @@ fn book(m: &RefCell<Machine>) -> Result<usize, Refusal> {
     if m.thief == Some(on) {
         m.thief = None;
         m.free[on] = 0;
+    }
+    if m.moved {
+        return Err(Refusal::Busy);
     }
     if m.free[on] < m.ask {
         return Err(Refusal::NoRoom);
@@ -109,6 +117,16 @@ fn lost_room_tries_next_cpu() {
     assert_eq!(m.borrow().pinned, None);
 }
 
+/// No CPU books the request of a task that changed Domain, so one refusal ends the walk. Mutant `rt-moved-task-walks`.
+#[test]
+fn moved_task_ends_the_walk() {
+    let m = machine(&[900; 4], 600, 1);
+    m.borrow_mut().moved = true;
+    assert_eq!(ask(&m, 0b1111), Err(Refusal::Busy));
+    let m = m.borrow();
+    assert_eq!((m.on, m.pinned, m.asked.as_slice()), (1, None, &[1][..]));
+}
+
 /// Mutant `rt-admit-books-unmoved`.
 #[test]
 fn unreached_cpu_is_never_booked() {
@@ -139,12 +157,34 @@ fn other_refusals_end_the_walk() {
     }
 }
 
+/// The row of a Domain answers the same on every CPU: the request is asked for once, before the walk, and one it holds is refused where
+/// the task runs. Mutant `rt-row-refusal-roams`.
+#[test]
+fn held_request_moves_nobody() {
+    let declare = strip(include_str!("../../../../crates/core/sched/src/rt/declare.rs"));
+    let stays = &declare[declare.find("let stays = ").expect("nothing keeps a task where it is")..];
+    let stays = &stays[..stays.find(';').unwrap()];
+    assert!(stays.contains("|| asked.was_booked") && stays.contains("|| asked.held.is_some()"), "{stays}");
+    for f in ["pub fn reserve_where_room(", "pub fn declare_and_enter("] {
+        let b = super::tid_lookup::body(&declare, f);
+        assert_eq!(b.matches("Asked::new(").count(), 1, "{f}");
+        assert!(b.find("Asked::new(") < b.find("Roamer::new("), "{f} asks on every CPU");
+    }
+    let m = machine(&[900; 4], 600, 1);
+    let mut calls = 0;
+    let r: Result<usize, Refusal> = admit(&mut Task(&m), 0, || {
+        calls += 1;
+        Err(Refusal::RunAhead)
+    });
+    assert_eq!((r, calls, m.borrow().on), (Err(Refusal::RunAhead), 1, 1));
+}
+
 /// The kernel's side: both classes of `SYS_SCHEDCTL` go through the walk, and it leaves out what a program may not be sent to.
 #[test]
 fn schedctl_goes_through_the_walk() {
     let declare = strip(include_str!("../../../../crates/core/sched/src/rt/declare.rs"));
-    assert!(declare.contains("roam::admit(&mut who, harts, || declare_booked(idx, level, runtime_us, period_us, true))?;"));
-    assert!(declare.contains("roam::admit(&mut who, harts, || reserve(idx, r))"));
+    assert!(declare.contains("roam::admit(&mut who, harts, || declare_booked(idx, level, runtime_us, period_us, true, &asked))?;"));
+    assert!(declare.contains("roam::admit(&mut who, harts, || reserve_asked(idx, r, &asked))"));
     assert!(declare.contains("fairq::isolated_cpus()") && declare.contains("class_mask(crate::topo::class(me))"));
     let schedctl = include_str!("../../../../crates/core/syscall/src/schedctl.rs");
     assert!(schedctl.contains("rt::reserve_where_room(idx, r)") && !schedctl.contains("rt::reserve("));

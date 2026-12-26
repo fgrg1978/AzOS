@@ -2373,9 +2373,9 @@ fn clone_thread(
         azos_sched::process::resume_pc_after(sepc), newsp, tls, clear, regs, None,
         &mut |child| {
             let id = (child as i32).to_le_bytes();
+            azos_ipc::endpoint::label::descend(azos_sched::current_task_tid(), child);
             // Its signal words: the creating thread's mask, the process's dispositions, nothing pending (Linux's thread clone).
-            let ign = with_me(|p| ignored_of(&p.act)).unwrap_or(0);
-            sigst::attach(child, sigst::current_blocked().unwrap_or(0), ign);
+            sigst::attach(child, sigst::current_blocked().unwrap_or(0), with_me(|p| ignored_of(&p.act)).unwrap_or(0));
             (flags & CLONE_PARENT_SETTID == 0 || ptid == 0 || put_user(ptid, &id))
                 && (flags & CLONE_CHILD_SETTID == 0 || ctid == 0 || put_user(ctid, &id))
         },

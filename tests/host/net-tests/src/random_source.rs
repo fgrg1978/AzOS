@@ -220,3 +220,20 @@ fn isn_probes_then_rekeys_once() {
     assert_eq!(dial_isn(), strong);
     assert!(draws().is_empty(), "a seeded key needs no probe");
 }
+
+/// The tag of a network is made under the boot secret, and one that can be guessed does not hide the address. Mutants `net-tag-unseeded`,
+/// `net-tag-for-nobody`.
+#[test]
+fn network_tag_needs_a_seed() {
+    use super::socket::{network_tag, SockAddr, WireAddr};
+    let _g = serial();
+    let tag = |program| network_tag(program, &WireAddr::V4(SockAddr::v4(PEER_IP, 22)));
+    tcp::reset_isn_secret();
+    {
+        let _s = install(unseeded_source, SEED_A);
+        assert_eq!(tag(1), 0);
+    }
+    let _s = install(seeded_source, SEED_B);
+    assert_ne!(tag(1), 0);
+    assert_eq!(tag(0), 0, "a tag for nobody could be shared by two");
+}

@@ -37,7 +37,6 @@ host_job mutant_row "abi: raw network right unnamed canary" abi-net-right-unname
 host_job mutant_row "abi: network scope number cut canary" abi-net-scope-cut
 host_job mutant_row "abi: created object keeps the op mask canary" abi-object-keeps-op-mask
 host_job mutant_row "vdso: call entry at a fixed base canary" vdso-entry-fixed-base
-host_job mutant_row "vdso: base from any bytes canary" vdso-base-any-bytes
 host_job mutant_row "vdso: unmap pins the fixed base canary" munmap-pins-the-fixed-vdso
 host_job mutant_row "abi: an earlier minor loses its tail canary" fixed-fields-take-the-tail
 host_job mutant_row "vdso: clock rate word moved canary" vdso-clock-rate-moved

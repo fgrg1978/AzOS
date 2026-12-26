@@ -17,8 +17,8 @@ struct Disk {
     /// Fail only the write whose ordinal (`writes` before it) is this, then let later writes through.
     write_fail_nth: Option<u32>,
     write_fail_until: u32,
-    /// `(sector, n)`: the next `n` writes covering `sector` land, every later one fails.
-    write_fail_sector: Option<(u64, u32)>,
+    /// `(sectors, n)`: the next `n` writes covering one of `sectors` land, every later one fails.
+    write_fail_sector: Option<(std::ops::Range<u64>, u32)>,
     /// `Some` while the write cache is volatile: what survives a power cut.
     durable: Option<Vec<u8>>,
     flush_mode: FlushMode,
@@ -210,7 +210,12 @@ pub fn disk_write_fail_next(n: u32) {
 
 /// Let the next `n` writes covering `sector` through, then fail every one. The device is not touched by a failed write.
 pub fn disk_write_fail_sector(sector: u64, n: u32) {
-    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_sector = Some((sector, n)); }
+    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_sector = Some((sector..sector + 1, n)); }
+}
+
+/// Every write covering one of `sectors` fails.
+pub fn disk_write_fail_sectors(sectors: std::ops::Range<u64>) {
+    if let Some(d) = DISK.lock().unwrap().as_mut() { d.write_fail_sector = Some((sectors, 0)); }
 }
 
 /// A one-shot failure of [`disk_write_fail_nth`] or [`disk_flush_fail_nth`] nothing has met yet.
@@ -368,10 +373,10 @@ pub mod blkdev {
             d.writes += 1;
             return Err(());
         }
-        if let Some((s, n)) = d.write_fail_sector {
-            if (sector..sector + count as u64).contains(&s) {
-                if n == 0 { d.writes += 1; return Err(()); }
-                d.write_fail_sector = Some((s, n - 1));
+        if let Some((bad, n)) = d.write_fail_sector.as_mut() {
+            if sector < bad.end && bad.start < sector + count as u64 {
+                if *n == 0 { d.writes += 1; return Err(()); }
+                *n -= 1;
             }
         }
         let len = (count as usize) * SHIM_SECTOR;

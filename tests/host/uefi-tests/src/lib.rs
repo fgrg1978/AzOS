@@ -8,6 +8,7 @@ use azos_uefi::fdt;
 
 mod acpi;
 mod arm;
+mod disk;
 mod handoff;
 mod iort;
 mod pci;
@@ -192,7 +193,7 @@ fn seed_of(kaslr: u64) -> fdt::Seed {
 /// `tree` with a `kaslr-seed`, as the application writes it: room first, and the seed after the reservations.
 fn seeded(tree: &[u8], seed: u64) -> Vec<u8> {
     let mut roomy = vec![0xAA; tree.len() + fdt::HANDOFF_ROOM];
-    let n = fdt::with_handoff(tree, &[0x5a; 32], true, None, &mut roomy).unwrap();
+    let n = fdt::with_handoff(tree, &[0x5a; 32], None, true, None, &mut roomy).unwrap();
     let mut out = vec![0xAA; n + fdt::room(1)];
     let n = fdt::with_reservations(&roomy[..n], &[(0x100_0000, 0x1000)], &mut out).unwrap();
     fdt::fill_seeds(&mut out, &seed_of(seed)).unwrap();
@@ -251,7 +252,7 @@ fn kernel_takes_boot_seed() {
 #[test]
 fn damaged_tree_takes_no_seed() {
     let whole = seeded(&small_tree(&[], b""), 1);
-    let handed = |tree: &[u8], out: &mut [u8]| fdt::with_handoff(tree, &[0x5a; 32], true, None, out);
+    let handed = |tree: &[u8], out: &mut [u8]| fdt::with_handoff(tree, &[0x5a; 32], None, true, None, out);
     let n = handed(TREE, &mut vec![0; TREE.len() + 4096]).unwrap();
     assert_eq!(handed(TREE, &mut vec![0; n - 1]), None, "no room for the property");
     for word in [1, 2, 3, 8, 9] {

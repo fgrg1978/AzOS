@@ -8,7 +8,7 @@
 
 use super::harness::{serial, table_handle, UserHandle};
 use crate::exec_grant::{
-    admit_execve, decide, floor_check, held_grant, launch_grant, record, take_session_root, Basis, OtherRow, Refused, RowAsks, RowRefusal, Site, SKIP_CHECK,
+    admit_execve, decide, floor_check, held_grant, launch_grant, record, take_session, Basis, OtherRow, Refused, RowAsks, RowRefusal, Site, SKIP_CHECK,
 };
 use azos_abi::error::Status;
 use azos_caps::cap::targets;
@@ -350,15 +350,60 @@ fn a_caller_records_its_own_refusals() {
 /// **A user-session spawn without a login grant is a sealed-log refusal**:
 /// one `exec-grant` Refuse naming the caller, nothing loaded yet.
 ///
-/// **Canary.** Drop the `record` call in `take_session_root`: zero records.
+/// **Canary.** Drop the `record` call in `take_session`: zero records.
 #[test]
 fn ungranted_session_spawn_is_recorded() {
     let _g = serial();
     let tid = caller();
     let since = azos_decision::total();
-    let refused = take_session_root(tid).expect_err("no login grant was armed");
+    let refused = take_session(tid).expect_err("no login grant was armed");
     assert_eq!(refused.basis, Basis::NoGrant);
     assert_eq!(records(since), vec![(Verdict::Refuse as u8, tid, [0, Basis::NoGrant as u64, Site::SpawnEx as u64])]);
+}
+
+/// A person who logs in at the console gets a session clean of what the login service had read. No other grant does, and no
+/// program whose row does not name the user. Mutants `session-any-origin`, `session-labels-any-tool`.
+#[test]
+fn only_a_console_login_starts_clean() {
+    use azos_abi::ipc_msg::LABEL_REMOTE;
+    use azos_ipc::endpoint::label;
+    use azos_sched::domain::LoginOrigin::{Console, Ssh, SshConfirmed, Unproven};
+    if !label::ENABLED {
+        return;
+    }
+    let _g = serial();
+    label::__reset_for_tests();
+    let mut topo = Box::new(azos_topology::Topology::empty());
+    let sched = b"[class.person]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\nprincipal = \"user\"\n\
+        [class.plain]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
+    let caps = b"format = 1\n[task.OWNROW.ELF]\nprincipal = \"user\"\ncaps = []\n\
+        [task.CLASSROW.ELF]\nclass = \"person\"\ncaps = []\n\
+        [task.NOBODY.ELF]\nclass = \"plain\"\ncaps = []\n";
+    azos_topology::parse_sched(sched, &mut topo).expect("SCHED");
+    azos_topology::parse_caps(caps, &mut topo).expect("CAPS");
+    let (service, child) = (caller_in(48), caller_in(49));
+    label::absorb(service, LABEL_REMOTE);
+    let keeps = |image: &str, origin| {
+        let row = topo.tasks().iter().position(|t| t.name.as_str() == image).expect("the row");
+        azos_sched::seed_row::shim_unbind_row(child);
+        azos_sched::seed_row::shim_bind_row(child, row);
+        label::descend(service, child);
+        assert_eq!(label::effective(child), LABEL_REMOTE, "a child starts with its starter's");
+        crate::exec_grant::begin_session(Some(&topo), child, origin);
+        label::effective(child) != 0
+    };
+    for image in ["OWNROW.ELF", "CLASSROW.ELF"] {
+        assert_eq!([Console, Ssh, SshConfirmed([0; 2]), Unproven].map(|o| keeps(image, o)), [false, true, true, true], "{image}");
+    }
+    assert_eq!([Console, Ssh, Unproven].map(|o| keeps("NOBODY.ELF", o)), [true; 3], "a tool is nobody's session");
+    label::descend(service, child);
+    crate::exec_grant::begin_session(None, child, Console);
+    assert_eq!(label::effective(child), LABEL_REMOTE, "no rows, no session");
+    azos_sched::seed_row::shim_unbind_row(child);
+    label::__reset_for_tests();
+    for t in [service, child] {
+        ipc_task_pool::shim_kill(t);
+    }
 }
 
 /// **The canary switch finds a grant on every image** (what the runtime

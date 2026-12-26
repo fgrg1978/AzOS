@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Registry row, op table (`OP_MASK` and the register budget) and policy wire form of `Keys`.
 
-use azos_devif::keys::{self, op, Policy, KEYS_ID, LOGIN_OPS, SIGNER_OPS};
+use azos_devif::keys::{self, op, Credential, Policy, KEYS_ID, LOGIN_OPS, SIGNER_OPS};
 use azos_devif::{by_key, by_name, key, parse_target, KeysIdl};
 use azos_idl::{MsgDesc, Reader, Wire, Writer, MSG_VERSION};
 
@@ -43,6 +43,7 @@ fn the_op_constants_are_the_traits_order() {
         ("first_user", op::FIRST_USER),
         ("ssh_key", op::SSH_KEY),
         ("device_answer", op::DEVICE_ANSWER),
+        ("login_confirm", op::LOGIN_CONFIRM),
     ];
     assert_eq!(KeysIdl::OPS.len(), want.len());
     for (name, n) in want {
@@ -139,6 +140,33 @@ fn a_policy_round_trips() {
         assert_eq!(Policy::get(&mut Reader::new(&d)), q);
         assert_ne!(d.words[..2], encode(&Policy::default()).words[..2]);
     }
+}
+
+#[test]
+fn credential_round_trips_as_its_words() {
+    let mut d = MsgDesc { version: MSG_VERSION, ..MsgDesc::default() };
+    let mut w = Writer::new(&mut d);
+    Credential::take(&mut [1, 2, 3, 4]).put(&mut w);
+    w.finish();
+    assert_eq!((d.n_words, &d.words[..5]), (4, &[1, 2, 3, 4, 0][..]));
+    assert_eq!(Credential::get(&mut Reader::new(&d)).words(), &[1, 2, 3, 4]);
+}
+
+/// Reads the bytes of a dropped value, which Miri rightly refuses: host runs only.
+///
+/// Mutants `credential-source-kept`, `credential-kept-on-drop`.
+#[cfg(not(miri))]
+#[test]
+fn credential_leaves_no_copy() {
+    let mut words = [0xa5a5; keys::BLOCK_WORDS];
+    let mut c = std::mem::ManuallyDrop::new(Credential::take(&mut words));
+    assert_eq!((words, c.words()), ([0; keys::BLOCK_WORDS], &[0xa5a5; keys::BLOCK_WORDS]));
+    // SAFETY: dropped once; the bytes stay allocated in `c`, and every one of them is initialised.
+    let left = unsafe {
+        std::mem::ManuallyDrop::drop(&mut c);
+        std::slice::from_raw_parts(&*c as *const Credential as *const u8, std::mem::size_of::<Credential>())
+    };
+    assert_eq!(left, [0; 8 * keys::BLOCK_WORDS]);
 }
 
 /// A reserved bit is malformed, not a policy the server would read as something else.

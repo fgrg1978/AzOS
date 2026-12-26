@@ -38,7 +38,7 @@ impl RekeyBill {
 
 #[cfg(feature = "driver-swap")]
 fn bill_row(r: &MemObj, from: u32) -> RekeyBill {
-    let loans = u32::from(r.giver == from) + r.holders.iter().map(|h| u32::from(h.borrows && h.key == from)).sum::<u32>();
+    let loans = u32::from(r.giver == from) + r.holders.iter().map(|h| u32::from(h.loan != Loan::None && h.key == from)).sum::<u32>();
     RekeyBill { meta: if r.meta_key == from { meta_bytes(r.page_count) } else { 0 }, borrowed: loans * payer::cost(r.page_count) }
 }
 
@@ -405,10 +405,13 @@ fn commit_move(regions: &mut MemObjTable, plan: MovePlan, from: u32, to: u32) {
     regions[i].holders[fi].gift = false;
     if sender.stays() != 0 {
         regions[i].holders[fi].refs = sender.stays();
+        if sender.loan != Loan::None {
+            regions[i].holders[fi].loan = Loan::Given;
+        }
         return;
     }
     regions[i].holders[fi] = MemHolder::empty();
-    if sender.borrows {
+    if sender.loan != Loan::None {
         payer::give_loan_locked(&mut regions[i], from);
     }
 }

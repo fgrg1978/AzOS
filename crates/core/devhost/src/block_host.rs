@@ -47,9 +47,9 @@ pub fn set_install_hooks(show: fn(&Blank) -> Result<(), u32>, look: fn(), erased
     OPENED.set(opened);
 }
 
-fn blank_disk(b: Blank) -> BlankDisk {
+fn blank_disk(b: Blank, name: u64) -> BlankDisk {
     BlankDisk {
-        name: b.name.digest(),
+        name,
         id: *b.name.id.padded(),
         id_kind: match b.name.id.kind() {
             IdKind::Serial => wire::BLANK_ID_SERIAL,
@@ -93,8 +93,10 @@ impl BlockServer {
     }
 }
 
+/// `NOT_READY`: there is one, and no seed yet to number it with.
 fn offered(n: u32, used: bool) -> Out<BlankDisk> {
-    install::offered(n as usize, used).map_or(Out::err(outcome::NO_RESOURCE), |b| Out::ok(blank_disk(b)))
+    let Some(b) = install::offered(n as usize, used) else { return Out::err(outcome::NO_RESOURCE) };
+    install::number(&b.name).map_or(Out::err(outcome::NOT_READY), |name| Out::ok(blank_disk(b, name)))
 }
 
 /// Task `tid` ended, in its own context: its question comes off the screen, and the disk it was given is closed.
@@ -149,10 +151,11 @@ impl azos_devif::Block for BlockServer {
             look();
         }
         // Here, and not where the answer was heard: this task can wait for any disk.
-        if let (Some((name, how)), Some(erased)) = (install::erase_due(self.0.tid, azos_time::now_ms()), ERASED.get()) {
+        let now = azos_time::now_ms();
+        if let (Some((name, how)), Some(erased)) = (install::erase_due(self.0.tid, now), ERASED.get()) {
             erased(&name, how);
         }
-        if let (Some((name, open)), Some(opened)) = (install::open_due(self.0.tid), OPENED.get()) {
+        if let (Some((name, open)), Some(opened)) = (install::open_due(self.0.tid, now), OPENED.get()) {
             opened(&name, open);
         }
         Out::ok(match install::answered() {

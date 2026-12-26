@@ -44,5 +44,6 @@ pub fn wdt_kick() { KICKS.fetch_add(1, SeqCst); }
 pub fn wdt_init(_ms: u32) {}
 pub fn wdt_has_hardware() -> bool { true }
 pub fn wdt_counter() -> u32 { 0 }
+pub fn watchdog() -> super::watchdog::Armed { super::watchdog::Armed::Hardware(CFG_WATCHDOG_MS.load(SeqCst)) }
 
 pub static CFG_WATCHDOG_MS: AtomicU32 = AtomicU32::new(1000);

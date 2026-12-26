@@ -19,7 +19,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("ipctest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
 
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use azos_abi::cap::CapError;
 use sys::call_error::PortError;
@@ -307,32 +307,18 @@ const TAG_K_BASE: u8 = 35;
 /// Heartbeat posts use the mailbox path. Filed like any other post, never awaited.
 const TAG_HEARTBEAT: u8 = 2;
 
-static mut MBOX: [u32; MBOX_LEN] = [0; MBOX_LEN];
-static mut MSEEN: [u8; MBOX_LEN] = [0; MBOX_LEN];
+static MBOX: [AtomicU32; MBOX_LEN] = [const { AtomicU32::new(0) }; MBOX_LEN];
+static MSEEN: [AtomicBool; MBOX_LEN] = [const { AtomicBool::new(false) }; MBOX_LEN];
 
-// `addr_of!`, not indexing. A reference to `static mut` fails the CI warning
-// gate. This task is the only writer.
 fn mbox_set(tag: usize, v: u32) {
-    if tag >= MBOX_LEN {
-        return;
-    }
-    unsafe {
-        core::ptr::addr_of_mut!(MBOX).cast::<u32>().add(tag).write(v);
-        core::ptr::addr_of_mut!(MSEEN).cast::<u8>().add(tag).write(1);
+    if let (Some(word), Some(seen)) = (MBOX.get(tag), MSEEN.get(tag)) {
+        word.store(v, Ordering::Relaxed);
+        seen.store(true, Ordering::Relaxed);
     }
 }
 
 fn mbox_get(tag: usize) -> Option<u32> {
-    if tag >= MBOX_LEN {
-        return None;
-    }
-    unsafe {
-        if core::ptr::addr_of!(MSEEN).cast::<u8>().add(tag).read() == 0 {
-            None
-        } else {
-            Some(core::ptr::addr_of!(MBOX).cast::<u32>().add(tag).read())
-        }
-    }
+    MSEEN.get(tag)?.load(Ordering::Relaxed).then(|| MBOX[tag].load(Ordering::Relaxed))
 }
 
 /// File `word0` when it is a mailbox post, and the capability `moved` with it. Shared by `pump` and phase A's

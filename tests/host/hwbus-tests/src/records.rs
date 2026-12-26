@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A line is held by one device at a time, so a rebind after a leaked unbind is refused.
 
-use super::{rules, virtio, Recorder, NATIVE_FIX};
+use super::{checked_bus, rules, virtio, Recorder, NATIVE_FIX};
 use azos_hwbus::pattern::first_overlap;
 use azos_hwbus::*;
 use std::collections::BTreeMap;
@@ -155,7 +155,7 @@ fn net_pci(irq: u32) -> Device {
 
 /// Disk on line 5, NIC on 6, PCI NIC on 7, console on 10, bound in that order.
 fn bound(recs: &[Record<Fake>], env: &mut FakeEnv) -> (Bus, Vec<Handle>) {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut sink = Recorder::default();
     let hs = vec![
         bus.add(dev_at(2, 0x1000_1000, 5), &mut sink).unwrap(),
@@ -303,7 +303,7 @@ fn a_pinned_record_keeps_its_device() {
 fn a_driver_without_a_record_is_not_probed() {
     let mut env = FakeEnv::default();
     let recs = [Record { ids: &BLK, ops: &CLEAN }];
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut sink = Recorder::default();
     let h = bus.add(dev_at(1, 0x1000_2000, 6), &mut sink).unwrap();
     bus.bind_all(&rules(&[], Policy::Auto), &mut Records { records: &recs, env: &mut env }, &mut sink);
@@ -313,7 +313,7 @@ fn a_driver_without_a_record_is_not_probed() {
 
 /// Bind order is not slot order: PCI NIC, then the disk, then the NIC. The console was bound at boot.
 fn staged(recs: &[Record<Fake>], env: &mut FakeEnv) -> (Bus, Vec<Handle>) {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut sink = Recorder::default();
     let hs = vec![
         bus.add(dev_at(2, 0x1000_1000, 5), &mut sink).unwrap(),

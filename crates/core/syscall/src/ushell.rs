@@ -279,12 +279,12 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
 
     let flags = req.flags;
     // Console login: a session spawn spends the one-shot grant the `keys`
-    // interface's `login` op armed for the caller's Domain, before anything is
+    // interface's `login` op armed for the caller, before anything is
     // loaded. A spawn that fails later has still spent it: a credential starts
     // at most one attempt at a session.
-    let session_root = if flags & SPAWN_F_USER != 0 {
-        match crate::exec_grant::take_session_root(me) {
-            Ok(root) => Some(root),
+    let session = if flags & SPAWN_F_USER != 0 {
+        match crate::exec_grant::take_session(me) {
+            Ok(grant) => Some(grant),
             Err(_) => {
                 azos_records::kwarn!("[SPAWN] REFUSED: tid={} asked for a user session and holds no login grant", me);
                 return err(Status::Denied);
@@ -303,7 +303,8 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             // image the BYTES are, not the path typed.
             // The refusal is the `exec-grant` record (under the console
             // lockdown this is how a privileged tool is refused).
-            let refused = match crate::exec_grant::decide(me, crate::exec_grant::Site::SpawnEx, Some(grant), image, digest) {
+            let asked = crate::exec_grant::Asked { image, digest, argv, argc: req.argc, flags };
+            let refused = match crate::exec_grant::admit_spawn(me, grant, session, &asked) {
                 Ok(_) => return true,
                 Err(r) => r,
             };
@@ -318,12 +319,13 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
             let ctid = child.tid();
             // The session's Domain is the user's before it runs one
             // instruction; every Domain beneath it inherits the root.
-            if let Some(root) = session_root {
-                let dom = azos_sched::idx_for_tid(ctid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-                if !azos_sched::domain::set_owner_root(dom, root) {
+            if let Some(login) = session {
+                let dom = azos_sched::domain_of_tid(ctid);
+                if !azos_sched::domain::begin_login(dom, login.root, login.origin) {
                     refusal.set(err(Status::Denied));
                     return false;
                 }
+                crate::exec_grant::begin_session(azos_topology::get(), ctid, login.origin);
             }
             let child_row = crate::seed_row::row_of(ctid);
             let handed = match crate::domain_cap::handed(lend, crate::seed_row::row_of(me), child_row, || crate::exec_grant::launch_lends(me, launch)) {

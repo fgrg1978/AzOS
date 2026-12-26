@@ -57,6 +57,13 @@ pub fn set_nap_hook(f: fn(u64)) {
     NAP_HOOK.set(f);
 }
 
+/// Sleep one [`NAP_MS`] for a page another step holds. A boot without the hook tries again at once.
+pub fn nap() {
+    if let Some(f) = NAP_HOOK.get() {
+        f(NAP_MS);
+    }
+}
+
 /// `mm` cannot name the scheduler or the page cache. Boot, once. Without both hooks no allocation waits.
 pub fn set_assist_hooks(caller: fn() -> Caller, drop_clean: fn(usize) -> usize) {
     CALLER_HOOK.set(caller);

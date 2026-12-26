@@ -1084,6 +1084,7 @@ host_job host_canary_row "ext4: a key's floor in an open of a link canary" fs-te
 gate_rows_fs_blk_fua_off_a_commit_ends_with_a_flush() {
 host_job host_feature_row "fs: BLK_FUA off, a commit ends with a flush" fs-tests blk-fua-off a_commit_on_a_fua_device_follows_blk_fua
 host_job host_feature_row "fs: BLK_FUA off, azvol commits with a flush" fs-tests blk-fua-off an_azvol_commit_on_a_fua_device_follows_blk_fua
+host_job host_feature_row "fs: FS_CHECK_FAILED_REFUSE, a damaged stick is refused" fs-tests check-failed-refuse damaged_stick_is_refused
 host_job host_canary_row "disk: a 4 KiB disk's table read in sectors canary" fs-tests gpt-512-on-4kn-canary a_4kn_disk_has_the_partitions_of_its_own_table
 host_job host_canary_row "fs: a sync on a device without FUA ends without a flush canary" fs-tests sync-without-flush-canary sync_without_fua_ends_with_a_flush
 host_job host_canary_row "fs: the durability table drops a native FUA canary" fs-tests fua-silently-dropped-canary meta_commit_with_fua_is_one_fua_write
@@ -2836,21 +2837,22 @@ gate_rows_console_init_canary_check_compiled_out_rv() {
 # gate-slot: usb_mount_row 80
 gate_rows_release_back_after_a_power_cut_desktop() {
 # The desktop preset comes back after the machine stopped without warning (tools/gate/preset_release.tsv),
-# on the preset's own machine. Boot 1 writes a file and the row ends QEMU under it: the power is cut with
-# the volume mounted and written. Boot 2, on that volume, finds it was not shut down cleanly, checks it at
-# mount, logs the user in, and `fsck 0` finds the boot volume clean. Canary: boot 1 powers off from the
-# shell instead, so boot 2 finds a clean volume and the mount-time check never says unclean.
+# on the preset's own machine. Its console is locked: a person there writes only to /tmp, which is memory, and may not
+# ask for a check of the volume. What the person leaves on the volume is their account. Boot 1 makes it and the row ends
+# QEMU: the power is cut with the volume mounted and written. Boot 2, on that volume, finds it was not shut down cleanly,
+# its check at mount finds nothing lost and nothing broken, and the account logs in (a volume without it asks for a new
+# user, and the row never reaches the shell). A program's own file across a cut is `ntest: power cut`'s. Canary: boot 1
+# powers off from the shell instead, so boot 2 finds a clean volume and the check never says unclean.
 release_cut_row() { # release_cut_row <label> <rv|arm|x86> <PASS|FAIL>
-    local s1="echo cut > /fat/CUT.TXT
-echo boot1-ok" m1="re:^boot1-ok"
+    local s1="echo boot1-ok" m1="re:^boot1-ok"
     if [ "$3" = FAIL ]; then
-        s1="echo cut > /fat/CUT.TXT
-!power shutdown
+        s1="!power shutdown
 #wait \[POWER\] shutdown by"
         m1="[POWER] shutdown by tid"
     fi
     USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" release_two_boots "$1" desktop "$2" "$3" kept \
-        "$s1" "$m1" "fsck 0" "re:\[FAT32\] check: unclean=true" "re:^volume 0: clean"
+        "$s1" "$m1" "echo boot2-ok" "re:^boot2-ok" \
+        "re:\[FAT32\] check: unclean=true .*complete=true .*lost=0 .*broken=0([^0-9]|$)"
 }
 # A person logged in at the desktop's locked console turns the machine off with a command; the tool refuses its other
 # orders there. Canary: the machine is never turned off.

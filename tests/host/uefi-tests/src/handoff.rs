@@ -16,14 +16,14 @@ fn seed() -> [u8; 40] {
     core::array::from_fn(|i| i as u8 + 1)
 }
 
-fn chosen<'a>(t: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
+pub(super) fn chosen<'a>(t: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     // SAFETY: the tree is whole.
     unsafe { dtb_root_child_prop(t.as_ptr(), b"chosen", name) }
 }
 
 fn handed(dt: &[u8], seeds: bool, screen: Option<&GopInfo>) -> Vec<u8> {
     let mut out = vec![0xAA; dt.len() + HANDOFF_ROOM];
-    let n = with_handoff(dt, &DIGEST, seeds, screen, &mut out).expect("a sound tree");
+    let n = with_handoff(dt, &DIGEST, None, seeds, screen, &mut out).expect("a sound tree");
     out.truncate(n);
     out
 }
@@ -99,7 +99,7 @@ fn tree_without_chosen_gets_one() {
 #[test]
 fn damaged_tree_gets_nothing() {
     let mut out = vec![0; TREE.len() + HANDOFF_ROOM];
-    let mut with = |dt: &[u8], room: usize| with_handoff(dt, &DIGEST, true, None, &mut out[..room]).is_some();
+    let mut with = |dt: &[u8], room: usize| with_handoff(dt, &DIGEST, None, true, None, &mut out[..room]).is_some();
     assert!(with(TREE, TREE.len() + HANDOFF_ROOM));
     assert!(!with(TREE, 4096), "no room");
     assert!(!with(&TREE[..TREE.len() - 4], TREE.len() + HANDOFF_ROOM), "cut");

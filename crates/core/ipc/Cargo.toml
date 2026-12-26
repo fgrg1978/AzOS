@@ -47,7 +47,7 @@ ring-reserved-op-honoured-canary = []
 # A vacated ring leaves its handoff and flush hints behind.
 ioring-vacate-keeps-handoff-canary = []
 # Kconfig DRIVER_SWAP: the object table's half of the live update (`azos_mm::memobj`).
-driver-swap = ["azos_mm/driver-swap"]
+driver-swap = ["azos_mm/driver-swap", "azos_caps/driver-swap"]
 # Host canary (tests/host/topology-tests): a writable window is granted on a
 # device that masters the bus whatever the kernel's policy says.
 writable-master-canary = []

@@ -40,7 +40,13 @@ gate	row_paths.tsv	placed	-
 gate	gen_driver.py	placed	-
 gate	driver_equiv.py	placed	-
 gate	row_layout.py	placed	-
+gate	serial_rows.py	placed	-
+gate	serial_rows.tsv	placed	-
 gate	row_kernels.py	placed	-
+gate	kernel_variants.py	placed	-
+gate	row_builds.sh	placed	-
+gate	tool_tests.py	placed	-
+gate	dhcp_capture.py	placed	-
 gate	split_rows.py	placed	-
 gate	split_equiv.py	placed	-
 gate	rows/	placed	-
@@ -52,6 +58,7 @@ gate	image_header.py	placed	-
 gate	kaslr_boot_row.sh	placed	-
 gate	land_bisect.sh	placed	-
 gate	layers.tsv	placed	-
+gate	neverallow_pins.py	placed	-
 gate	nvme_dma_mask_row.sh	placed	-
 gate	preset_boot_green.tsv	placed	-
 gate	preset_release.tsv	placed	-
@@ -76,6 +83,7 @@ gate	ok_anchor_lint.py	placed	-
 gate	skip_allow.py	placed	-
 gate	zkr_optout.tsv	placed	-
 gate	zkr_optout_lint.py	placed	-
+gate	locked_console_lint.py	placed	-
 gate	skip_allow.tsv	placed	-
 gate	text_equiv.py	manual	compares two kernels' .text: an A/B a person picks the two builds for
 gate	triage.py	placed	-

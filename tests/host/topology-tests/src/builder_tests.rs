@@ -274,22 +274,21 @@ fn board_service_registry_declares_the_three_real_board_images() {
         let task = t
             .find_task(&MaybeStr::from_bytes(name))
             .unwrap_or_else(|| panic!("board service row missing: {:?}", core::str::from_utf8(name)));
-        // `COMPCLI.ELF` reads `CONFIG.INI` beneath the read-only root
-        // directory and holds nothing else; `GPIODRV.ELF` serves its
+        // `COMPCLI.ELF` reads `CONFIG.INI` beneath `/fat` and holds nothing else; `GPIODRV.ELF` serves its
         // `DevicePower` endpoint (`pm_endpoint_tests`).
         let want = usize::from(name == b"COMPCLI.ELF" || name == b"GPIODRV.ELF");
         let caps = t.caps_of(task);
         assert_eq!(
             caps.len(),
             want,
-            "board service rows carry no caps but the read-only root — authority still flows through `autorun`"
+            "board service rows carry no caps but `/fat` to read — authority still flows through `autorun`"
         );
         for c in caps {
             use azos_abi::cap::{CapKind, CapPerms};
             if name == b"GPIODRV.ELF" {
                 assert_eq!((c.kind, c.perms, c.target), (CapKind::Endpoint, CapPerms::READ, MaybeStr::from_bytes(b"endpoint.pm-io-gpio")));
             } else {
-                assert_eq!((c.kind, c.perms, c.target), (CapKind::Node, CapPerms::READ, MaybeStr::from_bytes(b"/")));
+                assert_eq!((c.kind, c.dir_rights(), c.target), (CapKind::Node, Some(azos_abi::cap::DirRights::READ), MaybeStr::from_bytes(b"/fat")));
             }
         }
     }

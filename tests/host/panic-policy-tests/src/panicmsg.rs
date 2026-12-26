@@ -8,7 +8,7 @@ mod pm;
 use core::cell::Cell;
 use core::fmt;
 use core::panic::Location;
-use pm::{head, reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
+use pm::{halt_entry, head, reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
 
 /// Counts its Display calls: a Display that waits on a lock a parked CPU holds would hang the reset path there.
 struct Recorder<'a>(&'a Cell<u32>);
@@ -206,6 +206,50 @@ fn halt_skipping_claim_is_caught() {
     assert!(!claims_before_quiesce(&without, "halt_begin"));
     let late = PANIC_RS.replacen("    claim_console();\n    if let Some(stop)", "    let s = quiesce(hart);\n    claim_console();\n    if let Some(stop)", 1);
     assert!(!claims_before_quiesce(&late, "halt_begin"));
+}
+
+const HALT_LINE: &str = "fatal kernel halt, not a switch-off; its report went to the console only";
+
+#[test]
+fn halt_entry_names_the_halt() {
+    let mut buf = [0u8; 512];
+    let n = halt_entry(&mut buf, 7, 2, "init", (1, Some(0x10)));
+    assert_eq!(written(&buf, 0, n), format!("{} {HALT_LINE}\n", head_of(512, false, (1, Some(0x10)))));
+}
+
+#[test]
+fn halt_entry_cut_keeps_newline() {
+    let mut buf = [0u8; 40];
+    assert_eq!(halt_entry(&mut buf, 7, 2, "init", (0, None)), 40);
+    assert_eq!(buf[39], b'\n');
+}
+
+/// `halt_begin` stores the record once it owns the console and every caller prints after `halt_begin`.
+fn halt_records(src: &str) -> bool {
+    let (b, r) = (body(src, "halt_begin"), body(src, "halt_record"));
+    matches!((b.find("claim_console();"), b.find("halt_record(hart);")), (Some(c), Some(h)) if c < h)
+        && r.contains("panicmsg::halt_entry(&mut buf,") && r.contains("pstore::panic_record(&buf[..n])")
+}
+
+#[test]
+fn halt_begin_leaves_a_record() {
+    assert!(halt_records(PANIC_RS));
+    let silent = PANIC_RS.replacen("    halt_record(hart);\n", "", 1);
+    assert_ne!(silent, PANIC_RS);
+    assert!(!halt_records(&silent));
+}
+
+/// Mutants `halt-not-counted`, `crash-counted-twice`.
+#[test]
+fn halt_counts_as_a_crash() {
+    for path in ["halt_report", "panic"] {
+        assert_eq!(body(PANIC_RS, path).matches("count_crash();").count(), 1, "{path}");
+    }
+    assert!(!body(PANIC_RS, "contain").contains("count_crash("), "a contained panic ends no boot");
+    let count = body(PANIC_RS, "count_crash");
+    let once = count.find("if COUNTED.swap(true, Ordering::AcqRel) {\n        return;").expect("once per boot");
+    assert!(once < count.find("crash_counter_increment()").unwrap());
+    assert_eq!(PANIC_RS.matches("crash_counter_increment()").count(), 1);
 }
 
 /// The reset path withholds a message with arguments, so the overflow's panic message is a bare literal.

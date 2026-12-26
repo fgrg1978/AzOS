@@ -11,6 +11,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 mod start;
 
+// The log tells what the kernel says of a device by these causes, and has no other way to know them.
+const _: () = assert!(azos_seclog::CAUSE_STALE as u64 == azos_devhost::bus_stale::CAUSE_STALE);
+#[cfg(feature = "effect-gate")]
+const _: () = assert!(azos_seclog::CAUSE_DEADLINE as u64 == azos_actuation::safe_state::CAUSE_DEADLINE);
+
 pub(crate) struct Hw {
     /// Counter value after the increment, or `None` when not taken.
     pub increment: fn() -> Option<u64>,
@@ -197,7 +202,7 @@ fn seclog_task(_: usize) {
     if hw.is_none() {
         kprintln!("[SECLOG] forward-only because: {}", reason.name());
     }
-    *STATE.lock() = Some(Pass::new(sealer, flags & FLAG_UNDELETABLE, azos_time::now()));
+    *STATE.lock() = Some(Pass::new(sealer, flags & FLAG_UNDELETABLE, &KHost));
     loop {
         if let Some(st) = STATE.lock().as_mut() {
             run(st, false, None);
@@ -210,7 +215,7 @@ fn seclog_task(_: usize) {
 }
 
 /// A thermal critical trip is powering off. The seal and the wait for logd are skipped.
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 pub(crate) fn critical() {
     CRITICAL.store(true, Ordering::Relaxed);
 }

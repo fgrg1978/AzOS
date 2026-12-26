@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Why a `par -s` row runs alone, by the function it calls: function, TAB, reason, TAB, why (tools/gate/serial_rows.py says
+# what each reason means and checks this file). Not sure that a row is free of time: write clock, which keeps it alone.
+accel_row	clock	it checks a time share and a latency
+behave_engine_row	clock	not shown to be free of time: the engine's choice is waited for within a bound
+behavior_arp_sleep_row	clock	it bounds how long a wait held the CPU, in microseconds
+bench_alarm_row	clock	a measured lane against its base
+boot_held_row	clock	what must not happen is watched for past the confirm delay
+companion_estop_tcp_scenario	clock	the peer drives and stops for a number of seconds
+companion_lies_record_scenario	clock	the peer talks for a number of seconds
+companion_lies_scenario	clock	the peer talks for a number of seconds
+compmgr_up_row	clock	it counts the manager's wakeups over a time
+contained_clear_scenario	clock	the peer's silence must outlast the engine's cycles
+debug_row	dir	the system it debugs is built in the gate's directory; its debugger port is a free one
+drvcontain_row	clock	it bounds the time from the fault to the stop
+estop_release_authority_enforced_link_boot	clock	the peer drives and stops for a number of seconds
+estop_release_authority_scenario	clock	the peer drives and stops for a number of seconds
+fat_lat_canary_row	clock	a wake-up latency against its bound
+fleet_boot_scenario	clock	a fault is watched for over a number of seconds
+host_job_run	host	the one board on the desk
+hv_guest_enter_rv	dir	the host and guest kernels are built in the gate's directory
+hyp_vsbench_split_row	clock	measured lanes, one image against the other
+install_row	dir	the medium is built in the gate's directory; the machine's ssh port is a free one
+irq_order_row	dir	it reads the disassembly of a kernel it builds in the gate's directory
+killswitch_gpio_scenario	clock	it bounds the time from the edge to the latch
+lat_wake_row	clock	a wake-up latency against its bound
+latch_survives_reboot_scenario	clock	it counts what the peer asks in a number of seconds; it boots the disk the kill switch row left
+link_peer_scenario	clock	the link must take new keys after a number of seconds
+loopback_preempt_row	clock	a preemption must land inside a delivery, and the lanes are measured
+masked_window_row	clock	the longest masked window against its bound
+net_lane_row	clock	measured lanes against their base
+net_pair_row	host	two QEMUs at once
+netpoll_irq_idle_row	clock	an idle loop's wakeups over a time, read through a debugger port
+nrcpus_row	host	a guest with up to 16 CPUs, each a thread of the host
+pci_net_rx_wake_riscv64	port 47123	datagrams reach the guest through this port
+preset_boot_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+preset_disk_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+preset_lines_row	dir	the same machine as preset_boot_row, which it calls
+receipts_cost_canary_row	clock	a measured cost against its bound
+receipts_cost_row	clock	a measured cost against its bound
+reclaim_row	clock	memory pressure is told from the time tasks stall
+release_cut_row	dir	the preset's cell is built and its volume read in the gate's directory
+release_dns_row	dir	the preset's cell is built and its volume read in the gate's directory; its peer's ports are free ones
+release_durable_rows	dir	the preset's cell is built and its volume read in the gate's directory
+release_limit_row	dir	the preset's cell is built and its volume read in the gate's directory
+release_off_row	dir	the preset's cell is built and its volume read in the gate's directory
+release_sound_row	clock	the guest plays into a device that keeps time
+release_usb_row	dir	the preset's cell is built and its volume read in the gate's directory
+repro_row	host	two full builds that compete for CPU and disk with anything beside them
+ring3_actuation_scenario	clock	the peer drives for a number of seconds
+ring3_encrypted_link_scenario	clock	the link must take new keys after a number of seconds
+ring3_entropy_refused_scenario	clock	that no session starts is watched for over a number of seconds
+ring3_estop_scenario	clock	the peer drives and stops for a number of seconds
+ring3_ml_fail_closed_scenario	clock	the peer drives for a number of seconds
+ring3_reconnect_scenario	clock	the peer leaves and returns after a number of seconds
+ring3_session_loss_scenario	clock	the stop must follow the loss within a time
+safe_mode_row	port 18093	the update is sent through this port
+sbom_row	host	it runs beside the reproducible build's two full builds
+scale_hold_canary_row	clock	a lock's hold time against its bound
+selftests_off_row	dir	its kernel is built in the gate's directory
+soak_row	host	it loads every CPU of the host
+stress_row	clock	it races on four CPUs for a number of seconds
+sup_row	clock	restarts are counted within a window of time
+test_host	clock	host suites with ceilings on measured times
+theap_row	clock	a sleeper is stuck past a number of seconds
+tickless_idle_wakeups_row	clock	wakeups per second, read through a debugger port
+tickless_idle_wakeups_row_aarch64	clock	wakeups per second, read through a debugger port
+user_lto_bench_row	clock	build times and measured lanes
+vsbench_row	clock	measured lanes beside Linux's
+vsbench_x86_row	clock	measured lanes
+x86_efi_preset_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_floor_anchor_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_floor_update_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_tpm_approval_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

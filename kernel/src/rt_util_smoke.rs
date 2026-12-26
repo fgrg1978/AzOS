@@ -197,12 +197,14 @@ fn isa() -> &'static str {
     crate::boot_hooks::ISA
 }
 
-/// The tasks of a phase leave, and what they ran ahead of their budgets no longer counts against the next phase's.
-fn settle() {
+/// Many times the longest period booked here, which is as long as a booking that ended may still count.
+const DRAIN_MS: u64 = 1_000;
+
+/// The tasks of a phase leave, and what they ran ahead of their budgets no longer counts against the next phase's. Whether it ended in
+/// time: the phase fails if not.
+fn settle() -> bool {
     block_until(now() + ms(20));
-    while rt::draining() {
-        block_until(now() + ms(1));
-    }
+    rt::drained_within(ms(DRAIN_MS), || block_until(now() + ms(1)))
 }
 
 fn block_until(deadline: u64) {
@@ -363,12 +365,12 @@ fn phase_set(name: &str, set: &[(u64, u64, u64); 4], first: usize, harts: usize,
     // Every counted job of a full phase: PHASE_MS / period per task.
     let expect: u64 = set.iter().map(|&(_, t, _)| PHASE_MS * 1_000 / t).sum::<u64>() * harts as u64;
     let over = watch.map_or(0, |w| STATS[w].overruns.load(Ordering::Relaxed));
-    let pass = ok && misses == 0 && jobs as u64 >= expect && (watch.is_none() || over >= 50);
+    let settled = settle();
+    let pass = settled && ok && misses == 0 && jobs as u64 >= expect && (watch.is_none() || over >= 50);
     kprintln!(
-        "[RTUTIL] {} {} {} harts={} first_hart={} density_pct_per_hart={} hart_load_ppm={} band_load_ppm={} jobs={} expected_jobs={} misses={} overrunner_overruns={} demotions={} cbs_exhausted={} admitted={}",
+        "[RTUTIL] {} {} {} harts={} first_hart={} density_pct_per_hart={} hart_load_ppm={} band_load_ppm={} jobs={} expected_jobs={} misses={} overrunner_overruns={} demotions={} cbs_exhausted={} admitted={} settled={}",
         name, if pass { "PASS" } else { "FAIL" }, isa(), harts, first, density, base.total_ppm, base.band_ppm,
-        jobs, expect, misses, over, band1 - band0, cbs1 - cbs0, ok);
-    settle();
+        jobs, expect, misses, over, band1 - band0, cbs1 - cbs0, ok, settled);
 }
 
 /// The self-suspending server of the `suspend` phase: computes
@@ -411,11 +413,11 @@ fn phase_suspend() {
     STOP.store(true, Ordering::Release);
     // The server's own run time: its bursts, each SUSPEND_RUN_US.
     let ran_ppm = STATS[1].jobs.load(Ordering::Relaxed) as u64 * SUSPEND_RUN_US * 1_000 / PHASE_MS;
-    let pass = ok && misses == 0 && jobs as u64 >= PHASE_MS * 1_000 / 10_000;
-    kprintln!("[RTUTIL] suspend {} {} density_pct={} hart_load_ppm={} band_load_ppm={} a_q_us={} jobs={} misses={} suspender_density_ppm={} suspender_ran_ppm={} admitted={}",
+    let settled = settle();
+    let pass = settled && ok && misses == 0 && jobs as u64 >= PHASE_MS * 1_000 / 10_000;
+    kprintln!("[RTUTIL] suspend {} {} density_pct={} hart_load_ppm={} band_load_ppm={} a_q_us={} jobs={} misses={} suspender_density_ppm={} suspender_ran_ppm={} admitted={} settled={}",
         if pass { "PASS" } else { "FAIL" }, isa(), (a_us * 100 / 10_000) + b_ppm as u64 / 10_000,
-        base.total_ppm, base.band_ppm, a_us, jobs, misses, b_ppm, ran_ppm, ok);
-    settle();
+        base.total_ppm, base.band_ppm, a_us, jobs, misses, b_ppm, ran_ppm, ok, settled);
 }
 
 /// Two reservations at different levels (see the module doc).
@@ -441,11 +443,11 @@ fn phase_mixed() {
     let admitted_l = lr.is_ok();
     let (jobs, misses) = collect("mixed", 2, |s| s == 0 || admitted_l, end);
     STOP.store(true, Ordering::Release);
-    let pass = h && admitted_l && misses == 0 && jobs as u64 >= 2 * PHASE_MS * 1_000 / 20_000;
-    kprintln!("[RTUTIL] mixed {} {} density_pct=75 hart_load_ppm={} band_load_ppm={} high={:?} low={:?} counted_jobs={} counted_misses={} low_misses={}",
+    let settled = settle();
+    let pass = settled && h && admitted_l && misses == 0 && jobs as u64 >= 2 * PHASE_MS * 1_000 / 20_000;
+    kprintln!("[RTUTIL] mixed {} {} density_pct=75 hart_load_ppm={} band_load_ppm={} high={:?} low={:?} counted_jobs={} counted_misses={} low_misses={} settled={}",
         if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, base.band_ppm, if h { "ok" } else { "refused" },
-        lr.map(|_| "ok").map_err(|e| e.name()), jobs, misses, STATS[1].misses.load(Ordering::Relaxed));
-    settle();
+        lr.map(|_| "ok").map_err(|e| e.name()), jobs, misses, STATS[1].misses.load(Ordering::Relaxed), settled);
 }
 
 static HOG_RAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -536,12 +538,12 @@ fn phase_fp10() {
     let band_work: u64 = (0..11).map(|i| STATS[i].jobs.load(Ordering::Relaxed) as u64 * spec(i).map_or(0, |s| s.work)).sum();
     let band_ppm = band_work * 1_000_000 / span.max(1);
     let fair_ppm = hog_ppm(span);
-    let pass = ok && dl && refused && misses == 0 && late_bound == 0 && jobs >= 1_000
+    let settled = settle();
+    let pass = settled && ok && dl && refused && misses == 0 && late_bound == 0 && jobs >= 1_000
         && fair_ppm >= 20_000 && fair_ppm <= 1_000_000u64.saturating_sub(band_ppm) + BOUND_SLACK_PPM as u64;
-    kprintln!("[RTUTIL] fp10 {} {} hart_load_ppm={} declared_ok={} reservation_ok={} eleventh={:?} jobs={} misses={} over_bound={} band_ppm={} fair_ppm={}",
+    kprintln!("[RTUTIL] fp10 {} {} hart_load_ppm={} declared_ok={} reservation_ok={} eleventh={:?} jobs={} misses={} over_bound={} band_ppm={} fair_ppm={} settled={}",
         if pass { "PASS" } else { "FAIL" }, isa(), base.total_ppm, ok, dl,
-        eleventh.map(|_| "admitted").map_err(|e| e.name()), jobs, misses, late_bound, band_ppm, fair_ppm);
-    settle();
+        eleventh.map(|_| "admitted").map_err(|e| e.name()), jobs, misses, late_bound, band_ppm, fair_ppm, settled);
 }
 
 /// One declared task never stops: it alone is demoted.
@@ -570,10 +572,10 @@ fn phase_fp_overrun() {
     let (jobs, misses) = collect("fp-overrun", 4, |s| s < 3, end);
     STOP.store(true, Ordering::Release);
     let demotions = demoted1 - demoted0;
-    let pass = ok && demotions == 1 && !still[3] && runaway_fair && still[..3].iter().all(|&d| d) && misses == 0 && jobs >= 290;
-    kprintln!("[RTUTIL] fp-overrun {} {} declared_ok={} demotions={} runaway_declared={} runaway_fair={} others_declared={:?} jobs={} misses={}",
-        if pass { "PASS" } else { "FAIL" }, isa(), ok, demotions, still[3], runaway_fair, &still[..3], jobs, misses);
-    settle();
+    let settled = settle();
+    let pass = settled && ok && demotions == 1 && !still[3] && runaway_fair && still[..3].iter().all(|&d| d) && misses == 0 && jobs >= 290;
+    kprintln!("[RTUTIL] fp-overrun {} {} declared_ok={} demotions={} runaway_declared={} runaway_fair={} others_declared={:?} jobs={} misses={} settled={}",
+        if pass { "PASS" } else { "FAIL" }, isa(), ok, demotions, still[3], runaway_fair, &still[..3], jobs, misses, settled);
 }
 
 fn ctl_task(_: usize) {

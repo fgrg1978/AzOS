@@ -256,7 +256,7 @@ pub enum Rule {
     MsiDrop,
     /// The kernel's own lines stay unbudgeted in the handler. Beside real-time rows, with `IRQ_INLINE_REFUSES_RT`, the boot stops.
     IrqInline,
-    /// A wait would pass `PI_MAX_DEPTH`. Refused with `Deadlock` on a PI futex or an IPC call. A kernel mutex cannot fail, so its wait goes on (Admit) and inheritance stops at the bound.
+    /// A wait would pass `PI_MAX_DEPTH`. Refused with `Deadlock` on a PI futex or an IPC call. A kernel mutex cannot fail, so its wait goes on (Admit) and inheritance stops at the bound. A declared caller's call past `LEND_DEPTH` goes on too (Admit), once per caller.
     WaitDepth,
     /// A refused BOOTMETA was rewritten from the signed recovery image, or refused (`azos_ota::ota_repair_boot_meta`).
     BootMetaRepair,
@@ -293,6 +293,8 @@ pub enum Rule {
     PcieError,
     /// A system image was placed at boot for all its clients (Kconfig `USER_ASLR`), or stayed at its linked address for want of a seed.
     SysimagePlace,
+    /// A key that says who is trusted changed or was refused, or a boot found such a change cut short.
+    KeyChange,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -366,10 +368,17 @@ impl Rule {
 pub enum MemKillReason {
     /// The page allocator was empty when the task broke copy-on-write.
     CowOom = 1,
-    /// Reserved: the Domain's limit refused the first touch of a reserved page. No fault is refused so.
+    /// The Domain's own limit refused the page table an access needs. The machine may have had memory free.
     Quota = 2,
     /// The page allocator was empty at the first touch of a page the task may use.
     DemandOom = 3,
+    /// The Domain was the furthest past its base while a program found no frame. The subject is its first task.
+    OverPromise = 4,
+    /// Nobody was past its base while a program found no frame, and the Domain is the first of the topology's pressure list that ran.
+    /// The subject is its first task.
+    Listed = 5,
+    /// A real-time task found no frame. It ends if its next try finds none.
+    RtNoFrame = 6,
 }
 
 /// The subject of a [`Rule::HardeningFallback`]: which defence the boot goes on without. One list, so no two share a number.
@@ -415,6 +424,8 @@ pub enum Guard {
     FloorUnreadable = 25,
     /// What the boot CPU lacks above the General level: a mask of `azos_arch_api::isa::PROTECTIONS`, then its open core defects.
     CpuGaps = 26,
+    /// The start is held for want of a seed: the seed bytes credited so far. Admitted: a person opened safe mode in it.
+    SeedMissing = 27,
 }
 
 /// Write a [`Rule::HardeningFallback`]. Nothing else writes one: a number that is not a [`Guard`] has no owner.
@@ -531,7 +542,7 @@ pub const RULES: &[RuleInfo] = &[
     RuleInfo {
         // Subject is the bus handle. `bus` 0 PCI, 1 device tree, 2 virtio-mmio, 3 platform. `id` is vendor<<16|device, the virtio id, or FNV-1a of the first `compatible`. `why` 1 no row, 2 a row refuses it.
         // Bus 4 is a `[volume.NAME]` row (subject and `id` are its place in the topology, from 1, and 0 the FAT32 boot volume). `why` is [`numbers::VolumeWhy`].
-        // Bus 5 is the blank disk an installer asked for: `id` is the digest of its path and serial number, and the subject its low half. `why` is [`numbers::InstallWhy`].
+        // Bus 5 is the blank disk an installer asked for: `id` is made of its path and serial number, the same at every boot and not the number an installer asks for it by, and the subject its low half. `why` is [`numbers::InstallWhy`].
         name: "device-admission",
         subject: "device",
         fields: ["bus", "id", "why"],
@@ -765,7 +776,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the value: the Domain's config row (or the provenance of its data) does not allow a key that can do this much",
     },
     RuleInfo {
-        // Subject is the task (`ota_apply`). `step` 1 stage the set in the inactive slot, 2 switch the boot record (`azos_common::envelope::OtaOp`). `slot` is 255 when the caller does not know it. `level` 1 cautious, 2 slow, 3 contained.
+        // Subject is the task (`ota_apply`). `step` 1 stage the set in the inactive slot, 2 switch the boot record, 3 roll it back to the last good slot (`azos_common::envelope::OtaOp`). `slot` is 255 when the caller does not know it. `level` 1 cautious, 2 slow, 3 contained.
         name: "envelope-ota",
         subject: "tid",
         fields: ["step", "slot", "level"],
@@ -885,7 +896,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "give no quote: a quote of a state that does not match, or to a caller without the right, would vouch for a machine it should not",
     },
     RuleInfo {
-        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout, 5 a bad relocation, 6 no random place and Kconfig `SYSIMAGE_PLACE_REQUIRE`. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many. Stage `BootPartition`: `version` and `floor` are the halves of the partition's GPT GUID as on the medium, `reason` 0 the loader named it, 1 the loader named none, 2 it named something that is no GUID (1 and 2: the first disk was searched), 3 no disk has it.
+        // Subject is a [`numbers::BootStage`]. `version` is the stage's version, `floor` the rollback floor. `reason` 0 verified, 1 bad signature, 2 version below the floor, 3 digest differs from the one the previous stage signed. Stage 6: `version` is the revision after, `floor` the one before. `reason` bits 0..8 are 0 applied, 1 bad signature, 4 no patch for the CPU, 5 written and not taken, 6 malformed container, 7 a hypervisor owns the microcode, 8 up to date, 9 a secondary unlike the boot CPU. The logical CPU is above those bits. Stage `SystemImage`: the file's digest prefix, the sealed one, and 1 not built, 2 missing, 3 another digest, 4 a bad layout, 5 a bad relocation, 6 no random place and Kconfig `SYSIMAGE_PLACE_REQUIRE`. Stage `PageTables`: 1 W^X, 2 NX, 3 the read-only alias, 4 the data alias; the first bad page and how many. Stage `BootPartition`: `version` and `floor` are the halves of the partition's GPT GUID as on the medium, `reason` 0 the loader named it, 1 the loader named none, 2 it named something that is no GUID (1 and 2: the first disk was searched), 3 no disk has it, 4 two disks have it, 5 one has it and a controller could not be asked, 6 the command line names another partition than the firmware's, whose GUID this is (the first disk was searched).
         name: "boot-chain",
         subject: "stage",
         fields: ["version", "floor", "reason"],
@@ -925,7 +936,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the focus: a task that grabs the input could read what is typed for another",
     },
     RuleInfo {
-        // Subject is the port. `vid_pid` is `vendor << 16 | product`. `class` is the device's class code. `reason` is [`numbers::UsbWhy`].
+        // Subject is the port. `vid_pid` is `vendor << 16 | product`. `class` is the device's class code; bit 32 is set when an administrator answered over SSH. `reason` is [`numbers::UsbWhy`].
         name: "usb-authorize",
         subject: "port",
         fields: ["vid_pid", "class", "reason"],
@@ -1115,7 +1126,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "-",
     },
     RuleInfo {
-        // `basis` is [`numbers::ExecBasis`], which says what `digest_prefix` is, and `site` [`numbers::ExecSite`].
+        // `basis` is [`numbers::ExecBasis`], which says what `digest_prefix` is, and `site` [`numbers::exec_site`].
         name: "exec-grant",
         subject: "tid",
         fields: ["digest_prefix", "basis", "site"],
@@ -1139,6 +1150,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the index the signer last published: the one offered is older than the one the device recorded, or its body differs at the same serial",
     },
     RuleInfo {
+        // An admit with a high half in `pages`: a grant within the limit past the base, that half the pages in the pool or on swap.
         name: "budget-grow",
         subject: "domain",
         fields: ["pages", "limit", "ceiling"],
@@ -1186,7 +1198,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "refuse the reader: a camera must not be read without the grant, and every read must have a record",
     },
     RuleInfo {
-        // Subject is the victim. `reason` 1 the allocator was empty breaking copy-on-write, 2 no kernel memory for a first touch. `charge` is the frames the victim's Domain held. `step` is the pressure level when the task died (0 normal, 1 warning: reclaim was due, 2 critical).
+        // Subject is the victim, `reason` a `MemKillReason`. `charge` is the frames the victim's Domain held. `step` is the pressure level when the task died (0 normal, 1 warning: reclaim was due, 2 critical).
         name: "mem-kill",
         subject: "tid",
         fields: ["reason", "charge", "step"],
@@ -1250,7 +1262,7 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "keep the arming: a release signed before this stop would still clear the latch",
     },
     RuleInfo {
-        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), plus 0x100 when it retires a key and was admitted with no recovery signature (secure boot is not enforced) and 0x200 when one mirror of the chain only holds it (with `op` 0: a boot found it so). `key` is the first eight bytes of the key id. `result` is the epoch floor after it, or `azos_crypto::keyset::Refusal`.
+        // `op` 1 add, 2 rotate, 3 revoke, 4 raise (0: the record did not parse that far), plus 0x100 when it retires a key and was admitted with no proven recovery image (secure boot is not enforced) and 0x200 when one mirror of the chain only holds it (with `op` 0: a boot found it so). `key` is the first eight bytes of the key id. `result` is the epoch floor after it, or `azos_crypto::keyset::Refusal`.
         name: "key-rotation",
         subject: "seq",
         fields: ["op", "key", "result"],
@@ -1274,11 +1286,11 @@ pub const RULES: &[RuleInfo] = &[
         rejected_if_no: "run the kernel's lines unbudgeted in the interrupt handler: the real-time rows were admitted on a CPU whose load does not count that time",
     },
     RuleInfo {
-        // Subject is the waiter's task slot. `kind` is the `azos_sync::waitgraph::EdgeKind`, `owner` the first slot past the bound, `links` the bound.
+        // Subject is the waiter's task slot. `kind` is the `azos_sync::waitgraph::EdgeKind`, `owner` the first slot past the bound, `links` the bound. An admitted IPC call names the declared caller, and `links` is `LEND_DEPTH`.
         name: "wait-depth",
         subject: "task",
         fields: ["kind", "owner", "links"],
-        rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on",
+        rejected_if_yes: "refuse the wait: a kernel mutex cannot fail, so its caller would have no answer to act on; a call past its caller's budget is slower, not wrong",
         rejected_if_no: "let the task sleep behind the chain: its priority would stop at the bound, an inversion nobody is told of",
     },
     RuleInfo {
@@ -1424,6 +1436,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["place", "places", "image"],
         rejected_if_yes: "-",
         rejected_if_no: "place the image from a seeded draw: without it the code all programs share sits at a known address",
+    },
+    RuleInfo {
+        // Subject is the user of an SSH key, or the number of a record of the update key chain. The numbers are `numbers::{KeyAct, KeyWhy}`; `key` is a fingerprint, never the key.
+        name: "key-change",
+        subject: "user|seq",
+        fields: ["act", "key", "why"],
+        rejected_if_yes: "leave the key as it was",
+        rejected_if_no: "change it: an unrecorded change would say nothing of who is trusted now",
     },
 ];
 
@@ -1595,21 +1615,23 @@ fn scale_ns(t: u64, hz: u64) -> u64 {
 }
 
 azos_common::ro_hook! {
-    /// TAI-minus-monotonic offset in nanoseconds at a monotonic instant (0: none yet): the vDSO's `ClockOffsets::tai_offset`.
-    static TAI_OFFSET: fn(u64) -> u64;
+    /// TAI-minus-monotonic offset in nanoseconds at a monotonic instant. `None` while the leap seconds are not known.
+    static TAI_OFFSET: fn(u64) -> Option<u64>;
 }
 
-/// Install the TAI source at boot: TAI-minus-monotonic nanoseconds at a monotonic instant (`azos_abi::time::ClockOffsets::tai_offset`), 0 until PTP or NTP sets it.
-/// A stamp is the timebase plus that offset at the stamp's own instant, applied when the record is widened, so one written before the first sync reads on TAI like one written after.
-pub fn set_tai_offset(offset: fn(u64) -> u64) {
+/// Install the TAI source at boot: TAI-minus-monotonic nanoseconds at a monotonic instant (`azos_abi::time::ClockOffsets::tai_offset`), `Some(0)` until
+/// something sets the wall clock, `None` while it is set and the topology's leap seconds are not in.
+/// Ring and journal records keep the timebase and get the offset at the stamp's own instant when read, so one written before the first sync reads on TAI
+/// like one written after. A receipt leaves with what is known when it is written.
+pub fn set_tai_offset(offset: fn(u64) -> Option<u64>) {
     TAI_OFFSET.set(offset);
 }
 
-/// Timebase ticks to TAI nanoseconds (0 without a clock): [`ticks_to_ns`] plus the installed offset.
+/// Timebase ticks to TAI nanoseconds (0 without a clock or while the offset is not known): [`ticks_to_ns`] plus the installed offset.
 pub fn ticks_to_tai_ns(t: u64) -> u64 {
     let ns = ticks_to_ns(t);
     match TAI_OFFSET.get() {
-        Some(f) if ns != 0 => ns.saturating_add(f(ns)),
+        Some(f) if ns != 0 => f(ns).map_or(0, |offset| ns.saturating_add(offset)),
         _ => ns,
     }
 }
@@ -1886,7 +1908,7 @@ impl Receipt {
 #[inline(always)]
 fn record_full(r: Receipt) -> u64 {
     let Receipt { rule, verdict, subject, bucket, mut n, .. } = r;
-    // A `Refuse` is a receipt. A caller-paced rule goes through the per-Domain bucket. A driver's move and every login are receipts too: the wake path would lose them from the ring.
+    // A `Refuse` is a receipt. A caller-paced rule goes through the per-Domain bucket. A driver's move, every login and every change of a key are receipts too: the wake path would lose them from the ring.
     // The first refusal of a pledge bit is a `Refuse` and is never held back by
     // the bucket a `Deny` flood emptied (canary `pledge-refuse-paced-canary`).
     let paced = DURABLE
@@ -1897,7 +1919,7 @@ fn record_full(r: Receipt) -> u64 {
     let mut to_sink = DURABLE
         && !paced
         && (matches!(verdict, Verdict::Refuse)
-            || matches!(rule, Rule::Login | Rule::DmaGate)
+            || matches!(rule, Rule::Login | Rule::DmaGate | Rule::KeyChange)
             || (matches!(verdict, Verdict::Place) && matches!(rule, Rule::Placement)));
     // Held back: counted in the next `RefusalLimited` report. A rate of 0 writes no report, so the security ring still takes it.
     let mut held = false;
@@ -1976,8 +1998,9 @@ fn durable(r: &Receipt, n: [u64; 3], seq: u64, launch: u64) {
     }
     // Stored before the sink. `lookup` and `query` read the journal when the ring is not built, and it does not wait for the recorder.
     if seq != 0 {
-        p.set_clock(ticks_to_tai_ns(clock_now()));
-        journal::store(&p);
+        let ts = clock_now();
+        journal::store(p, ts);
+        p.set_clock(ticks_to_tai_ns(ts));
     }
     if let Some(f) = SINK.get() {
         f(&p);

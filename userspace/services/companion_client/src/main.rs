@@ -1161,7 +1161,9 @@ fn rekey_interval_from_config() -> u64 {
 
 /// Bytes read from `/fat/CONFIG.INI`, or 0 when it does not open.
 fn read_config(buf: &mut [u8]) -> usize {
-    let Ok(file) = sys::fs::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ) else { return 0 };
+    // Its own row holds /fat; the autorun row, which it runs under when the kernel starts it, holds /.
+    let own = sys::fs::open_own(sys::cstr!(b"CONFIG.INI"), sys::OpenFlags::READ);
+    let Ok(file) = own.or_else(|_| sys::fs::open_root(sys::cstr!(b"/fat/CONFIG.INI"), sys::OpenFlags::READ)) else { return 0 };
     sys::fs::read_at(file.as_ref(), 0, buf).unwrap_or(0)
 }
 

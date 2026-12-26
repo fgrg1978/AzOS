@@ -115,6 +115,8 @@ pub mod pager;
 pub mod aspace;
 #[path = "../../../../../../crates/core/mm/src/va_reuse.rs"]
 pub mod va_reuse;
+#[path = "../../../../../../crates/core/mm/src/space_bill.rs"]
+pub mod space_bill;
 
 // The object table: the pager reaches it, and the ipc shim's capability face sits over it.
 #[path = "../../../../../../crates/core/mm/src/memobj.rs"]

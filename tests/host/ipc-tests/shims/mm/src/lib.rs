@@ -93,9 +93,30 @@ pub mod zone {
     pub enum Zone { PageTable, Ring }
 }
 
+pub mod frame {
+    pub const F_FILE: u32 = 1 << 5;
+}
+
 pub mod pmm {
     use super::*;
     pub use crate::addr::PhysAddr;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static FILED: [AtomicBool; SHIM_PAGES] = [const { AtomicBool::new(false) }; SHIM_PAGES];
+
+    pub(crate) fn shim_unmark_all() {
+        FILED.iter().for_each(|f| f.store(false, Relaxed));
+    }
+
+    /// The page-cache mark, on a frame in use, as the real one.
+    pub fn set_frame_modifier(phys: usize, bit: u32, on: bool) -> bool {
+        let Some(i) = index_of(phys) else { return false };
+        if bit != crate::frame::F_FILE || !state().used[i] {
+            return false;
+        }
+        FILED[i].store(on, Relaxed);
+        true
+    }
 
     /// A zoned page is a page here: the shim pool has no types to keep apart, it only counts ring-zone pages.
     pub fn alloc_page_zone(z: crate::zone::Zone) -> Result<PhysAddr, ()> { alloc_run_zone(z, 1) }
@@ -165,6 +186,8 @@ pub mod pmm {
         let Some(i) = index_of(a.as_usize()) else {
             return;
         };
+        // The real allocator refuses the frame, which is then lost.
+        assert!(!FILED[i].load(Relaxed), "a page-cache frame is freed with its mark on");
         let mut s = state();
         // SAFETY: the aligned pool frame is returned by its last user under the allocator lock.
         unsafe { std::ptr::write_bytes(a.as_usize() as *mut u8, 0xa5, PAGE_SIZE) };
@@ -351,6 +374,7 @@ pub fn shim_reset() {
     cow::shim_clear();
     let mut s = state();
     s.used = [false; SHIM_PAGES];
+    pmm::shim_unmark_all();
     s.frees = [0; SHIM_PAGES];
 }
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `argv[1]` names the mode. A fault exits as `128 + signal`.
+//! `argv[1]` names the mode; with none, as a package's row starts it, it reads the entropy pool. A fault exits as `128 + signal`.
 //! An adopted orphan waits until its adopter starts a sentinel. No capability carries that release. A Domain handle comes only from a spawn.
 
 #![no_std]
@@ -35,6 +35,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
     let arg = |i: usize| sys::arg(i).unwrap_or(b"");
     let num = |i: usize| parse_dec(arg(i)).unwrap_or(0);
     match mode {
+        _ if sys::arg(1).is_none() => entropy_probe(),
         b"exit" => sys::exit(num(2) as i32),
         b"fault-udf" => fault_udf(),
         b"fault-regs" => fault_regs(),
@@ -63,6 +64,12 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
             spawn_thread(t_spin, 0);
             sys::sleep(5);
             sys::exit(7)
+        }
+        b"sqpoll" => {
+            let Ok(ring) = sys::ring::setup() else { sys::exit(1) };
+            let ok = ring.sqpoll_start(1) && sys::ring::enter(&ring).is_ok()
+                && ring.pop().is_some_and(|c| c.tag() == 1 && c.result() == Ok(0)) && ring.polled();
+            sys::exit(i32::from(!ok))
         }
         b"thread-refused" => thread_refused(),
         b"store-code" => {
@@ -119,6 +126,27 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         b"vzero" => vzero(),
         _ => sys::exit(99),
     }
+}
+
+/// Two draws of the kernel's pool through the `entropy` endpoint of this program's row.
+fn entropy_probe() -> ! {
+    let Some(ep) = sys::dev::lookup(sys::dev::key::ENTROPY, 0) else {
+        sys::println(b"[abichild] entropy: no endpoint in this row");
+        sys::exit(1)
+    };
+    let (mut one, mut two) = ([0u8; 32], [0u8; 32]);
+    for _ in 0..200 {
+        match sys::dev::entropy_read(ep, &mut one).and_then(|()| sys::dev::entropy_read(ep, &mut two)) {
+            Ok(()) if one != two && one != [0; 32] => {
+                sys::println(b"[abichild] entropy: two draws read, and they differ");
+                sys::exit(0)
+            }
+            Err(sys::dev::outcome::NOT_READY) => sys::sleep(100),
+            _ => break,
+        }
+    }
+    sys::println(b"[abichild] entropy: FAILED");
+    sys::exit(1)
 }
 
 /// The first vector instruction of a new process is the CSR read in `dump`: it traps, and the kernel hands over a
@@ -647,7 +675,8 @@ const FOREIGN_R11: u64 = 0x5a5a_0002;
 static FOREIGN_STEP: AtomicU32 = AtomicU32::new(0);
 
 // Foreign program, and the runtime's trap entry. The entry is reached with the
-// frame address in the first argument register and in the stack pointer.
+// frame address in the first argument register and in the stack pointer. Both start with a landing pad (`bti c`,
+// `endbr64`): the program holds their addresses.
 #[cfg(target_arch = "riscv64")]
 core::arch::global_asm!(
     ".globl foreign_probe_prog",
@@ -670,6 +699,7 @@ core::arch::global_asm!(
 core::arch::global_asm!(
     ".globl foreign_probe_prog",
     "foreign_probe_prog:",
+    "    hint #34",
     "    mov x19, #0x1234",
     "    mov x0, #20",
     "    mov x8, #0x7001",
@@ -682,12 +712,14 @@ core::arch::global_asm!(
     "1:  b 1b",
     ".globl foreign_probe_entry",
     "foreign_probe_entry:",
+    "    hint #34",
     "    bl foreign_probe_handler",
 );
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".globl foreign_probe_prog",
     "foreign_probe_prog:",
+    "    endbr64",
     "    mov ebx, 0x1234",
     "    mov edi, 20",
     "    mov eax, 0x7001",
@@ -702,6 +734,7 @@ core::arch::global_asm!(
     "1:  jmp 1b",
     ".globl foreign_probe_entry",
     "foreign_probe_entry:",
+    "    endbr64",
     "    call foreign_probe_handler",
 );
 

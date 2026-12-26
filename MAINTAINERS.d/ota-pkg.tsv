@@ -16,7 +16,7 @@ tools/dev/ota_send.py	ota-pkg
 tools/image/azpkg*	ota-pkg
 tools/sign/{sign_ota,gen_config_sig,corrupt_sig}.py	ota-pkg
 tools/sign/{test_sign_ota_epoch,test_sign_topology_size}.py	ota-pkg
-tools/sign/tpm_approval.py	ota-pkg
+tools/sign/{tpm_approval,recovery_slot}.py	ota-pkg
 tools/image/mk_ucode.py	ota-pkg
 tools/gate/rows/ota-pkg.{sh,tsv,d/**}	ota-pkg
 tools/gate/ci/area/ota-pkg.sh	ota-pkg

@@ -23,6 +23,9 @@ const _: () = {
     assert!(Reason::EffectLive.code() == SUSPEND_REFUSED_EFFECT_LIVE);
     assert!(Reason::WakePending.code() == SUSPEND_REFUSED_WAKE_PENDING);
     assert!(Reason::DriverBusy.code() == SUSPEND_REFUSED_DRIVER_BUSY);
+    assert!(Reason::GuestRuns.code() == SUSPEND_REFUSED_GUEST_RUNS);
+    // The endpoint's own answer: no suspend was asked for.
+    assert!(Reason::of(SUSPEND_REFUSED_PROVENANCE as u8).is_none());
 };
 
 const _: () = {

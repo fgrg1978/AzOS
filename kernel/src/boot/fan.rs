@@ -4,7 +4,7 @@
 //! A claimed channel or pin is exclusive. A duty with no channel, or a supply cut with no switch, is refused, and a fan with no counted tachometer is never read as stalled.
 
 // The QEMU gate row wires its fan by hand (`BoardFans::with`). This path is unused there.
-#![cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke supplies its fan wiring directly"))]
+#![cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke supplies its fan wiring directly"))]
 
 use azos_records::kprintln;
 use azos_energy::fan::{FanOut, DUTY_FULL, MAX_FANS};
@@ -44,7 +44,7 @@ impl BoardFans {
     pub(crate) const NONE: Self = Self { fans: [None; MAX_FANS] };
 
     /// Hand-wired fans (the QEMU row), claimed the same way as the tree's.
-    #[cfg_attr(not(feature = "thermal-smoke"), expect(dead_code, reason = "only the thermal smoke constructs fans from explicit wiring"))]
+    #[cfg_attr(not(feature = "thermal-watch-smoke"), expect(dead_code, reason = "only the thermal smoke constructs fans from explicit wiring"))]
     pub(crate) fn with(wired: &[Wired]) -> Self {
         let mut b = Self::NONE;
         for (slot, w) in b.fans.iter_mut().zip(wired) {

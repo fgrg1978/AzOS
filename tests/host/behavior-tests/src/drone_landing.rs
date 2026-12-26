@@ -92,6 +92,7 @@ fn clean() {
     geofence_test_reset();
     cmd_set_low_confidence(false);
     azos_caps::shim_set_level(0);
+    set_thermal_level(0, false);
     esc_init(4);
     esc_disarm();
     clint::clear_test_time();
@@ -208,6 +209,26 @@ fn degrade_order_lands_a_drone() {
         for level in levels {
             let _s = flying(server_driven);
             azos_caps::shim_set_level(level);
+            lands_with_motors_on(LandCause::Degrade, level as u32);
+        }
+    }
+}
+
+/// Heat lands a drone in the air once it lasts, whoever flies it. One read of a hot trip, or the passive heat of a busy board, does not: it bars the next arm.
+///
+/// Mutants `thermal-drone-ignore`, `thermal-one-read-lands`.
+#[test]
+fn lasting_heat_lands_a_drone() {
+    for server_driven in [false, true] {
+        for level in 1..=2 {
+            let _s = flying(server_driven);
+            set_thermal_level(level, false);
+            assert_eq!(passes(&level_flight(), 100), NONE, "level {level} landed it with no heat that lasts");
+            assert!(!take_land_request() && arm_refusal(false).is_some());
+        }
+        for level in 2..=3 {
+            let _s = flying(server_driven);
+            set_thermal_level(level, true);
             lands_with_motors_on(LandCause::Degrade, level as u32);
         }
     }

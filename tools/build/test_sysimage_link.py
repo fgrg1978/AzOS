@@ -64,7 +64,7 @@ def bindings(data):
 
 
 STATE = ("azos_startup_state_1", WEAK, OBJECT, 48, True)
-HOOK = ("azos_program_adopt_vdso", WEAK, FUNC, 4, True)
+HOOK = ("program_hook", WEAK, FUNC, 4, True)
 IMAGE = obj([STATE, HOOK, ("std_only", GLOBAL, FUNC, 8, True), ("main", GLOBAL, 0, 0, False)], [(0, 2), (4, 3), (8, 4)])
 
 
@@ -119,12 +119,26 @@ class SysimageLink(unittest.TestCase):
     def test_image_follows_the_program(self):
         """The program's segments start at the image base and the image at its own place, whatever either holds."""
         script = link.layout(0x100_0000, ["_start"], 0x20_0000)
-        order = [script.index(f"  {s} :") for s in (".note.azos.abi", ".rodata", ".text", ".data.rel.ro", ".data", ".bss",
-                                                    ".sysimg.rodata", ".sysimg.text", ".sysimg.data", ".sysimg.bss")]
+        order = [script.index(f"  {s} :") for s in (".note.azos.abi", link.pk.NOTE_ROOM, ".rodata", ".text", ".data.rel.ro", ".data", ".bss",
+                                                    ".sysimg.rodata", ".sysimg.text", ".sysimg.calls", ".sysimg.data", ".sysimg.bss")]
         self.assertEqual(order, sorted(order))
         self.assertEqual(re.findall(r"^  \. = (0x\w+)", script, re.M), ["0x200000", "0x1000000"])
         self.assertIn(".sysimg.rodata : AT(0x1000000) {", script)
         self.assertIn("ASSERT(__sysimg_own_end < 0x1000000", script)
+
+    def test_upcall_slots_have_their_own_pages(self):
+        """The kernel seals the pages of the slots and of the image's vDSO word, so the image's writable data starts on another one."""
+        script = link.layout(0x100_0000, ["_start"], 0x20_0000)
+        page = r"  \. = ALIGN\(CONSTANT\(MAXPAGESIZE\)\);\n"
+        self.assertRegex(script, page + r"  \.sysimg\.calls : \{ KEEP\(\*sysimage-up\.o\(\.data\.\*\)\) \}\n"
+                         r"  \.sysimg\.vdso : \{ KEEP\(\*sysimage\.o\(\.sysimg\.vdso\)\) BYTE\(0\) \}\n" + page + r"  \.sysimg\.data : \{ KEEP\(\*sysimage\.o\(")
+
+    def test_note_room_comes_before_what_grows(self):
+        script = link.layout(0x100_0000, ["_start"], 0x20_0000)
+        room = script.index(f"  {link.pk.NOTE_ROOM} : ")
+        self.assertEqual(script[room:script.index("\n", room)].count("QUAD(0)") * 8, link.pk.NOTE_ROOM_LEN)
+        for grows in (".dynsym", ".gnu.hash", ".dynstr", ".rela.dyn", ".relr.dyn", ".rodata", ".eh_frame"):
+            self.assertLess(room, script.index(f"  {grows} :"), grows)
 
     def test_table_starts_the_window(self):
         body = link.layout(0x100_0000, ["main"], 0x20_0000)

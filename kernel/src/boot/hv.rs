@@ -8,7 +8,7 @@ use core::fmt::Write;
 use azos_arch::HvImpl;
 use azos_arch_api::{HvStatus, Hypervisor};
 use azos_records::kprintln;
-use azos_hv::admit::{admit, HostFacts, VirtRole};
+use azos_hv::admit::{admit, monitor_row, HostFacts, MonitorRow, VirtRole};
 
 static HV: HvImpl = HvImpl;
 
@@ -51,15 +51,22 @@ fn max_guest_mib() -> u64 {
     (objects * azos_ipc::MAX_MEMOBJ_PAGES as u64 * azos_arch_api::PAGE_SIZE as u64) >> 20
 }
 
-/// Admit guest rows and install the monitor. With none, leave `VMMD.ELF` unstarted: it would exit, restart until its budget gave up, and stall every `vmctl` importer.
+/// Admit guest rows and install the monitor. `VMMD.ELF` is left out of the manager's plan when it has no guest to serve.
 pub(crate) fn install_hv(num_cpus: usize) {
-    if install_monitor(num_cpus) {
-        return;
-    }
+    let hosted = install_monitor(num_cpus);
     let Some(topo) = azos_topology::get() else { return };
-    if let Some(i) = topo.tasks().iter().position(|r| r.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE) {
-        super::launch::mark_unstartable(i);
-        kprintln!("[HV] {} not started: no monitor on this boot", azos_topology::builder::TASK_VMMD_IMAGE.escape_ascii());
+    let image = azos_topology::builder::TASK_VMMD_IMAGE;
+    let Some(i) = topo.tasks().iter().position(|r| r.name.as_bytes() == image) else { return };
+    match monitor_row(topo.guests(), hosted) {
+        MonitorRow::Start => {}
+        MonitorRow::Unneeded => {
+            super::launch::mark_unneeded(i);
+            kprintln!("[HV] {} not needed: no guest is declared", image.escape_ascii());
+        }
+        MonitorRow::NoHost => {
+            super::launch::mark_unstartable(i);
+            azos_records::kwarn!("[HV] {} not started: this boot hosts none of the declared guests", image.escape_ascii());
+        }
     }
 }
 

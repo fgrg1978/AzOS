@@ -177,6 +177,21 @@ fn a_vcpu_is_held_only_while_a_thread_runs_it_and_a_hold_is_asked_once() {
     assert!(!c.pause_requested());
 }
 
+/// Mutant `held-vcpu-uncounted`.
+#[test]
+fn held_vcpu_still_counts() {
+    let mut vms = table("full", 0);
+    ready(&mut vms);
+    assert_eq!(vms.running(), 0);
+    vms.start(0, 0, true, 0b1111, 0, 0).unwrap();
+    assert_eq!(vms.running(), 1);
+    vms.vcpu_mut(0, 0).unwrap().request_pause().unwrap();
+    vms.freeze(0, 0, 100);
+    assert_eq!(vms.running(), 1, "the thread of a held vCPU still wakes");
+    vms.ended(0, 0, None, 200);
+    assert_eq!(vms.running(), 0);
+}
+
 #[test]
 fn a_vcpu_that_ends_or_restarts_keeps_no_hold_and_the_clock_stays_the_vms() {
     let mut vms = table("full", 0);

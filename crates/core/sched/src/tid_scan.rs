@@ -41,6 +41,34 @@ pub fn read_held<T>(s: &impl Slots, idx: usize, tid: u32, read: impl FnOnce(usiz
     holds(s, idx, tid).then_some(found)
 }
 
+/// [`read_held`] of the slot `find` has `tid` in. The `running` task keeps its own slot, so for it nothing is looked up and nothing confirmed.
+#[inline(always)]
+pub fn read_of<T>(
+    s: &impl Slots, running: Option<(usize, u32)>, tid: u32, find: impl FnOnce(u32) -> Option<usize>, read: impl FnOnce(usize) -> T,
+) -> Option<T> {
+    match running {
+        Some((idx, me)) if me == tid && tid != 0 => Some(read(idx)),
+        _ => read_held(s, find(tid)?, tid, read),
+    }
+}
+
+/// `write` on the slot `find` has `tid` in, while what `hold` answers lives: from then on no slot changes hands, and the TID is asked again under it.
+/// `None`, with nothing written, when the slot is no longer `tid`'s. The `running` task keeps its own slot, so for it nothing is held.
+#[inline(always)]
+pub fn write_held<T, G>(
+    s: &impl Slots, running: Option<(usize, u32)>, tid: u32, find: impl FnOnce(u32) -> Option<usize>, hold: impl FnOnce() -> G,
+    write: impl FnOnce(usize) -> T,
+) -> Option<T> {
+    match running {
+        Some((idx, me)) if me == tid && tid != 0 => Some(write(idx)),
+        _ => {
+            let idx = find(tid)?;
+            let _held = hold();
+            holds(s, idx, tid).then(|| write(idx))
+        }
+    }
+}
+
 /// `tid` (never 0) in the first `len` slots. A wrong `hint` only costs the scan.
 /// A miss is final: a TID stays in one slot from its task's creation to its end.
 #[inline(always)]

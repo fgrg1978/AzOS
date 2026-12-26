@@ -320,6 +320,26 @@ fn an_ota_row_stops_a_domain_at_the_step_its_level_reaches() {
     assert_eq!(records_of(Rule::EnvelopeOta, base), 3);
 }
 
+/// A rollback is held where the switch is, by the row and by the data the caller works on. A person's is not recorded.
+/// **Mutant** `rollback-under-cautious`.
+#[test]
+fn rollback_held_as_a_switch() {
+    let _g = fresh();
+    effect_gate::set_envelope_probe(probe);
+    effect_gate::set_provenance_probe(|tid| if tid == KERNEL { (1 << 3, 1) } else { (0, 0) });
+    let ran = AtomicU32::new(0);
+    let back = |tid| run(&ota(tid, OtaOp::Rollback, 0), &ran).map_err(|r| {
+        let rec = azos_decision::lookup(r.receipt).expect("receipt");
+        (r.why, rec.rule, rec.n)
+    });
+    let refused = |level| Err((Why::Envelope, Rule::EnvelopeOta as u8, [OtaOp::Rollback as u64, 0, level]));
+    let answers = [CAUTIOUS, SLOW, SANDBOX, KERNEL].map(back);
+    let (person, queued) = (back(DEV), logger_ring_len());
+    effect_gate::set_provenance_probe(|_| (0, 0));
+    assert_eq!(answers, [refused(1), refused(2), refused(3), Err((Why::Provenance, Rule::ProvenanceMeet as u8, [1, 1 << 3, 1]))]);
+    assert_eq!((person, queued, ran.load(Ordering::SeqCst)), (Ok(()), 0, 1));
+}
+
 /// `Rule::EnvelopeRtTime` `[asked_ppm, ceiling_ppm, level]`. **Canary.**
 /// `envelope-row-canary`: red.
 #[test]
@@ -371,8 +391,12 @@ fn the_ask_hook_carries_a_write_a_step_and_a_reservation_to_the_gate() {
                 kind: KIND_CONFIG_WRITE, class: class_of(KIND_CONFIG_WRITE, op as u16), subject: op as u16, tid, a0: key as u32, a1: (key >> 32) as u32,
             },
             Ask::Ota { op, slot } => ota(tid, op, slot),
-            Ask::RtTime { tid, density_ppm } => rt(tid, density_ppm),
+            Ask::RtTime { tid, density_ppm } | Ask::RtTimeDry { tid, density_ppm } => rt(tid, density_ppm),
+            Ask::Power { .. } => return false,
         };
+        if matches!(ask, Ask::RtTimeDry { .. }) {
+            return effect_gate::dry_run(&e, &Timing::NONE).why.is_none();
+        }
         effect_gate::record(&e).is_ok()
     }
     envelope::clear_ask_gate_for_test();
@@ -385,6 +409,13 @@ fn the_ask_hook_carries_a_write_a_step_and_a_reservation_to_the_gate() {
     assert!(!envelope::asked(Ask::Ota { op: OtaOp::Switch, slot: 1 }));
     assert!(!envelope::asked(Ask::RtTime { tid: SANDBOX, density_ppm: 1 }));
     assert!(envelope::asked(Ask::RtTime { tid: DEV, density_ppm: RT_PPM }));
+    let (base, queued) = (azos_decision::total(), logger_ring_len());
+    assert!(envelope::asked(Ask::RtTimeDry { tid: CAUTIOUS, density_ppm: RT_PPM / 2 }));
+    assert!(!envelope::asked(Ask::RtTimeDry { tid: CAUTIOUS, density_ppm: RT_PPM / 2 + 1 }));
+    assert_eq!((azos_decision::total(), logger_ring_len()), (base, queued), "a dry question wrote something");
+    // The kernel's gate, which this suite cannot install. Mutant `rt-dry-question-recorded`.
+    let kernel = include_str!("../../../../crates/core/actuation/src/envelope.rs");
+    assert!(kernel.contains("if matches!(ask, Ask::RtTimeDry { .. }) {\n        return effect_gate::dry_run(&e, "));
     envelope::clear_ask_gate_for_test();
 }
 
@@ -406,6 +437,19 @@ fn the_config_store_and_the_updater_ask_the_gate_at_their_one_site() {
     assert_eq!(upd.matches("gate_open(store,").count(), 2, "one question in stage, one in switch");
 }
 
+/// Asked when it is sure that there is something to roll back to, and before the boot record changes.
+/// **Mutants** `rollback-unasked`, `rollback-held-untold`.
+#[test]
+fn rollback_asks_before_it_writes() {
+    let fam = include_str!("../../../../crates/core/recovery/src/families.rs");
+    let body = &fam[fam.find("pub fn ota_rollback(").expect("ota_rollback")..];
+    let body = &body[..body.find("\n}\n").expect("end of ota_rollback")];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("no {s}"));
+    let ask = at("if !envelope::asked(envelope::Ask::Ota { op: envelope::OtaOp::Rollback, slot: back }) {\n        return Rollback::Held;");
+    assert!(at("Rollback::BelowFloor(") < ask && ask < at("meta.active_slot = back;"));
+    assert!(fam.contains("Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) | Rollback::Held => refused(Status::Denied)"));
+}
+
 /// The source is read with its whitespace removed.
 /// **Canary.** Move the `record_row_named` call after the reservation, or delete it (`seed_caps` records it later, which is too late): red.
 #[test]
@@ -422,6 +466,7 @@ fn a_spawn_records_the_childs_row_before_it_reserves() {
 mod ladders {
     use super::*;
 
+    /// Mutant `rollback-step-unknown`.
     #[test]
     fn config_ota_and_rt_ladders() {
         let want: [[bool; 3]; 4] = [[true, true, true], [true, true, false], [true, false, false], [false, false, false]];
@@ -431,15 +476,15 @@ mod ladders {
             }
         }
         assert!(!ConfigOp::Tune.permitted(200));
-        let ota: [[bool; 2]; 4] = [[true, true], [true, false], [false, false], [false, false]];
+        let ota: [[bool; 3]; 4] = [[true; 3], [true, false, false], [false; 3], [false; 3]];
         for (level, row) in ota.iter().enumerate() {
-            for (op, &ok) in [OtaOp::Stage, OtaOp::Switch].iter().zip(row) {
+            for (op, &ok) in [OtaOp::Stage, OtaOp::Switch, OtaOp::Rollback].iter().zip(row) {
                 assert_eq!(op.permitted(level as u8), ok, "level {level} op {op:?}");
             }
         }
         for n in 0..6u8 {
             assert_eq!(ConfigOp::from_u8(n).is_some(), (1..=3).contains(&n));
-            assert_eq!(OtaOp::from_u8(n).is_some(), (1..=2).contains(&n));
+            assert_eq!(OtaOp::from_u8(n).is_some(), (1..=3).contains(&n));
         }
         assert_eq!(
             [0u8, 1, 2, 3, 200].map(envelope::rt_ceiling_ppm),

@@ -57,6 +57,7 @@ fn machine() -> &'static Machine {
         hwbus::with(|b| {
             let mut q = Quiet;
             b.set_user_pages(azos_arch::PAGE_SIZE as u64, false);
+            b.set_memory_check(|_, _, _| None);
             let rtc = b.add(hwbus::Device::dt("rtc@101000", b"google,goldfish-rtc\0", 0x0010_1000, 0x1000, 11), &mut q).unwrap();
             let bus = b.add(hwbus::Device::dt("page@4000000", b"vendor,page\0", 0x0400_0000, 0x1000, 0), &mut q).unwrap();
             let slot = b.add(hwbus::Device::dt("slot@a003c00", b"vendor,slot\0", 0x0a00_3c00, 0x200, 0), &mut q).unwrap();

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Disks that are not the boot disk. Each has a request queue of its own, so one that stops answering holds up nobody else, and its partitions are named in [`crate::registry`].
 
-use crate::install::{self, Blank, Erase, Why};
+use crate::install::{self, Blank, Erase, Shown, Why};
 use crate::own_erase::{self, Own};
 use crate::queue::{Bound, ReqQueue};
 pub use crate::registry::Life;
@@ -39,7 +39,7 @@ static QUEUES: [ReqQueue; DATA_DISKS] = [const { ReqQueue::new() }; DATA_DISKS];
 static USERS: [AtomicU32; DATA_DISKS] = [const { AtomicU32::new(0) }; DATA_DISKS];
 
 /// The queue of place `n`. Canary `data-disk-shared-queue-canary`: one for all.
-fn queue(n: usize) -> &'static ReqQueue {
+pub(crate) fn queue(n: usize) -> &'static ReqQueue {
     &QUEUES[if cfg!(feature = "data-disk-shared-queue-canary") { 0 } else { n }]
 }
 
@@ -51,9 +51,22 @@ fn free(p: &Place, n: usize) -> bool {
 pub enum AddError {
     /// Every place is taken.
     Full,
+    /// Every place is taken, one by a disk that is gone: it is free once the last request to that disk is collected.
+    Held,
     Table(PartError),
     /// No partition with a GUID: nobody could be granted anything on it.
     Nameless,
+}
+
+impl core::fmt::Display for AddError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            AddError::Full => f.write_str("every place for a data disk is taken"),
+            AddError::Held => f.write_str("a request to a disk that is gone was never collected"),
+            AddError::Table(e) => write!(f, "its partition table cannot be used ({e:?})"),
+            AddError::Nameless => f.write_str("no partition has a name"),
+        }
+    }
 }
 
 /// The device and the queue of a data disk. While it is held no other disk gets the place, so what is asked here after the disk is gone meets a closed queue.
@@ -123,7 +136,8 @@ pub fn room() -> bool {
 pub fn add(dev: Bound) -> Result<(), AddError> {
     let (n, l) = {
         let mut places = PLACES.lock();
-        let n = (0..DATA_DISKS).find(|&n| free(&places[n], n)).ok_or(AddError::Full)?;
+        let n = (0..DATA_DISKS).find(|&n| free(&places[n], n));
+        let n = n.ok_or_else(|| if places.iter().any(|p| p.gone) { AddError::Held } else { AddError::Full })?;
         places[n] = Place { dev: Some(dev), lives: places[n].lives.wrapping_add(1), ..EMPTY };
         (n, Life { n: n as u8, life: places[n].lives })
     };
@@ -154,6 +168,17 @@ pub fn add(dev: Bound) -> Result<(), AddError> {
     }
     PLACES.lock()[n].dev = None;
     Err(table.map_or_else(AddError::Table, |_| AddError::Nameless))
+}
+
+/// [`add`], and on [`AddError::Held`] up to `looks` times more, each after a `nap`.
+pub fn add_waiting(dev: Bound, looks: u32, mut nap: impl FnMut()) -> Result<(), AddError> {
+    for _ in 0..looks {
+        match add(dev) {
+            Err(AddError::Held) => nap(),
+            r => return r,
+        }
+    }
+    add(dev)
 }
 
 fn table_of(hw: &dyn HwQueue, q: &ReqQueue) -> Result<Table, PartError> {
@@ -213,14 +238,35 @@ fn in_place(l: Life, change: impl FnOnce(&mut Place)) {
     }
 }
 
-/// Is the disk of `l` there, and the one `name` of `sectors` a person was asked about?
+/// Is the disk of `l` there, and the one a person was `shown`?
 /// A USB device keeps its place and its object for the stick put in after this one, so the life alone does not say.
-pub(crate) fn is(l: Life, name: &DiskName, sectors: u64) -> bool {
-    of(l).is_some_and(|d| same_disk(d.hw, name, sectors))
+pub(crate) fn is(l: Life, shown: &Shown) -> bool {
+    of(l).is_some_and(|d| same_disk(d.hw, shown))
 }
 
-fn same_disk(hw: &dyn HwQueue, name: &DiskName, sectors: u64) -> bool {
-    hw.still(name) && hw.caps().sectors == sectors
+fn same_disk(hw: &dyn HwQueue, shown: &Shown) -> bool {
+    hw.still(&shown.name) && hw.caps().sectors == shown.sectors && hw.arrivals() == shown.arrivals
+}
+
+pub(crate) fn arrivals(l: Life) -> u32 {
+    of(l).map_or(0, |d| d.hw.arrivals())
+}
+
+/// Have the disk take a command, which counts a disk that came before now: it is not counted as one with the next
+/// ([`HwQueue::arrivals`]). A disk that erases itself answers it with an error, and that serves too.
+pub(crate) fn meet(l: Life) {
+    if let Some(d) = of(l) {
+        let _ = d.q.read(d.hw, OWNER_KERNEL, 0, 1, &mut [0; SECTOR]);
+    }
+}
+
+/// The arrivals a write to `q` is for alone: those of the disk a person said yes to, while it is open or being erased.
+pub(crate) fn meant(q: &ReqQueue) -> Option<u32> {
+    if !install::ON {
+        return None;
+    }
+    let (l, arrivals) = install::writing()?;
+    of(l).is_some_and(|d| core::ptr::eq(d.q, q)).then_some(arrivals)
 }
 
 pub(crate) enum Step {
@@ -231,15 +277,15 @@ pub(crate) enum Step {
 
 /// One turn of erasing a disk, the `first` or a later one. Its partitions end, and every capability to them. The disk erases itself when it can;
 /// then, and also when that failed, zeros go over where every table and the head of most file systems are, so that nothing is found again by name.
-/// [`Erase::Failed`]: a volume of the kernel is on it, it is not the disk `name` of `sectors` a person was asked about, or it is not blank afterwards.
+/// [`Erase::Failed`]: a volume of the kernel is on it, it is not the disk a person was `shown`, or it is not blank afterwards.
 /// The name is looked at again in each turn and before each write, for the reason [`is`] has.
-pub(crate) fn erase(l: Life, name: &DiskName, sectors: u64, first: bool) -> Step {
+pub(crate) fn erase(l: Life, shown: &Shown, first: bool) -> Step {
     if first && !take_to_erase(l) {
         return Step::Over(Erase::Failed);
     }
     let how = of(l).map_or(Ok(Erase::Failed), |d| {
         let (hw, q) = (d.hw, d.q);
-        let same = || same_disk(hw, name, sectors);
+        let same = || same_disk(hw, shown);
         if !same() {
             return Ok(Erase::Failed);
         }

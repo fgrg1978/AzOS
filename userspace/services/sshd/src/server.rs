@@ -4,6 +4,7 @@
 //! The protocol is the crate `sunset`; here is what this server decides: who logs in, what a session may ask, what is recorded, and the limits.
 
 use crate::auth::{self, AuthKey};
+use crate::session::Typed;
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -33,6 +34,10 @@ pub const MAX_DATA: usize = 1400;
 /// Room a data packet takes besides its data.
 const FRAMING: usize = 64;
 
+/// Why [`Env::admit`] keeps a good login out.
+pub const KERNEL_REFUSED: &str = "the kernel refused the login";
+pub const SESSION_OPEN: &str = "another session is open, or a newer connection took this place";
+
 pub trait Env {
     /// The kernel's cookie for the first server KEXINIT. `None`: no key exchange on this connection.
     fn kex_cookie(&mut self) -> Option<[u8; 16]>;
@@ -42,11 +47,22 @@ pub trait Env {
     /// `None` (here and in [`Env::sign_kex`]) means the keystore refused or is gone, and the exchange fails.
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]>;
     fn decision(&mut self, d: Decision);
-    /// Give the kernel its record of a login we are about to allow. `false`: it refused, so the client stays out. The [`Env::decision`] follows.
-    fn admit(&mut self, d: &Decision) -> bool;
+    /// Give the login we are about to allow its place, and the kernel its record. `Err`: why it stays out. The [`Env::decision`] follows.
+    fn admit(&mut self, d: &Decision) -> Result<(), &'static str>;
+    /// The session is over: drop the kernel's record of whose it was, and the grant of its next command, which is the whole program's.
+    fn end_login(&mut self);
     /// Unsigned query for a key we do not list. That is not a failed login, and anyone can send it again.
     /// With [`Config::aggregate_probes`], count them and write the count once per window, not a [`Decision`] each time.
     fn probe_refused(&mut self, user: &[u8], key: [u8; 32]);
+}
+
+/// What the socket did with the bytes it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    Took(usize),
+    /// None now: the client's window, or the queue, is full.
+    Full,
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -155,7 +171,7 @@ impl Decision {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Event {
     Authenticated { user: Vec<u8>, key: [u8; 32] },
     /// `pty-req`, for a terminal of this size.
@@ -163,13 +179,14 @@ pub enum Event {
     /// `window-change`.
     Resize { cols: u32, rows: u32 },
     Shell,
-    Exec(Vec<u8>),
-    Data(Vec<u8>),
+    Exec(Typed),
+    Data(Typed),
     Eof,
     /// Closed, by us or by the peer.
     Closed,
 }
 
+#[derive(Clone)]
 pub struct Config {
     /// Public half of the host key. Signing goes through [`Env::sign_host`].
     pub host_public: [u8; 32],
@@ -328,6 +345,11 @@ impl<'c> Server<'c> {
         !self.closed && (self.ssh.has_packet() && !self.ssh.is_output_pending() || self.takes_inbox())
     }
 
+    /// Nothing that came from the client waits here. A packet that came in part is not counted.
+    pub fn is_caught_up(&self) -> bool {
+        self.inbox.is_empty() && self.events.is_empty() && !self.ssh.has_packet()
+    }
+
     fn takes_inbox(&mut self) -> bool {
         !self.inbox.is_empty() && self.ssh.is_input_ready() && self.has_room()
     }
@@ -348,6 +370,32 @@ impl<'c> Server<'c> {
             }
         }
         self.end_session();
+    }
+
+    /// Give `send` what is pending until it takes no more. `moved`: it took some. The last answer says whether it [`Sent::Failed`].
+    pub fn flush(&mut self, mut send: impl FnMut(&[u8]) -> Sent) -> (bool, Sent) {
+        let mut moved = false;
+        while !self.pending().is_empty() {
+            match send(self.pending()) {
+                Sent::Took(n) => self.advance(n),
+                stopped => return (moved, stopped),
+            }
+            moved = true;
+        }
+        (moved, Sent::Took(0))
+    }
+
+    /// It takes no input and has nothing to send, so it would not notice that the client is gone.
+    pub fn is_deaf(&mut self) -> bool {
+        !self.wants_input() && self.pending().is_empty()
+    }
+
+    /// Have something to send that asks nothing of the client.
+    pub fn probe(&mut self) {
+        // Strict key exchange allows no such message before the first keys, and a login comes after them.
+        if self.peer.authed && !self.closed {
+            let _ = self.ssh.send_ignore();
+        }
     }
 
     /// The connection is over: we queued DISCONNECT, or the peer sent one. Send what is pending, then close the socket.
@@ -501,13 +549,12 @@ impl<'c> Server<'c> {
     fn channel(&mut self) -> Result<(), Stop> {
         let Some(c) = &mut self.chan else { return Ok(()) };
         if let Some((_, _, n)) = self.ssh.read_channel_ready() {
-            let mut data = alloc::vec![0; n];
-            match self.ssh.read_channel_either(&c.handle, &mut data) {
-                Ok((n, _)) => data.truncate(n),
-                Err(_) => return tell(DISCONNECT_PROTOCOL_ERROR, "bad channel data"),
+            let mut data = Typed::from(alloc::vec![0; n]);
+            if !matches!(self.ssh.read_channel_either(&c.handle, &mut data), Ok((got, _)) if got == n) {
+                return tell(DISCONNECT_PROTOCOL_ERROR, "bad channel data");
             }
             match self.events.back_mut() {
-                Some(Event::Data(last)) => last.extend_from_slice(&data),
+                Some(Event::Data(last)) => last.extend(&data),
                 _ => self.events.push_back(Event::Data(data)),
             }
         }
@@ -634,7 +681,7 @@ impl<E: Env> On<'_, E> {
                 self.events.push_back(Event::Shell);
             }
             ServEvent::SessionExec(ask) => {
-                let command = ask.raw_command()?.0.to_vec();
+                let command = Typed::from(ask.raw_command()?.0.to_vec());
                 ask.succeed()?;
                 self.events.push_back(Event::Exec(command));
             }
@@ -699,14 +746,14 @@ impl<E: Env> On<'_, E> {
             count: 1,
             report: Some(Report { reason: 0, attempt: self.peer.failures, user: user.clone(), proof: Some(Proof { session_id, signature }) }),
         };
-        let admitted = self.env.admit(&d) || cfg!(feature = "sshd-admit-canary");
-        if !admitted {
-            // The kernel has made its own record of this refusal.
-            (d.verdict, d.why, d.report) = (Verdict::Refuse, "the kernel did not record the login", None);
+        let refused = self.env.admit(&d).err().filter(|_| !cfg!(feature = "sshd-admit-canary"));
+        if let Some(why) = refused {
+            // The kernel recorded what it refused. A login that found no place never got to it, and is in our log alone.
+            (d.verdict, d.why, d.report) = (Verdict::Refuse, why, None);
         }
         self.env.decision(d);
-        if !admitted {
-            return Ok(tell(DISCONNECT_NO_MORE_AUTH_METHODS, "login refused by the kernel")?);
+        if let Some(why) = refused {
+            return Ok(tell(DISCONNECT_NO_MORE_AUTH_METHODS, why)?);
         }
         ask.allow()?;
         self.peer.authed = true;

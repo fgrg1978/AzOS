@@ -44,6 +44,7 @@ def configured_build(tmp):
         check(r.returncode == 0, f"{isa}: make build plan" + (f"\n{r.stderr.strip()}" if r.returncode else ""))
         plan = r.stdout
         disk = f"{out}/build/{volume}.img"
+        check(not os.path.exists(disk), f"{isa}: the plan writes no volume")
         kernels = re.findall(r"--no-print-directory kernel-(\w+) (\S+)", plan)
         check(kernels == [(isa, disk)], f"{isa}: configured kernel and system volume (ARCH={other})")
         sdk = re.findall(r"sdk_build\.py --isa (\S+) --kconfig (\S+) --out ", plan)

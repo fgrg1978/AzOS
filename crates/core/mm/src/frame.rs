@@ -29,6 +29,8 @@ pub const F_RESERVED: u32 = 1 << 2;
 /// Set only for a locked row's boot-reserved region. `vmm` uses it to tell that level-1 leaf from a promoted block.
 pub const F_PINNED: u32 = 1 << 3;
 pub const F_COMPRESSED: u32 = 1 << 4;
+/// The page cache names the frame. Every free refuses it until the cache lets go.
+pub const F_FILE: u32 = 1 << 5;
 /// Counted free, not in a buddy list.
 pub const F_CACHED: u32 = 1 << 6;
 /// Out of service for good (`retire::retire`). On a frame its owner still holds, together with `F_ALLOCATED`: the owner's free parks it as `F_RESERVED | F_RETIRED` instead of freeing it. `claim` refuses it, so no free path can hand it out again.

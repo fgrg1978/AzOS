@@ -67,6 +67,8 @@ fn fixture() -> Vec<ProvenanceRecord> {
         rec(Rule::BudgetGrow, Verdict::Admit, 5, [64, 192, 256]),
         rec(Rule::EffectDeadline, Verdict::Refuse, 6, [1 << 8 | 1, 5000, 7000]),
         rec(Rule::CapDenial, Verdict::Deny, 7, [1, 3, 0]),
+        // A grant within the limit that crosses the base with 40 pages stored: the Domain has no ceiling.
+        rec(Rule::BudgetGrow, Verdict::Admit, 5, [40 << 32 | 64, 192, 0]),
     ];
     for (i, p) in v.iter_mut().enumerate() {
         p.seq = i as u64 + 1;
@@ -104,8 +106,8 @@ fn the_recorded_fixture_replays_with_no_mismatch() {
     let s = summarize(&rs);
     assert_eq!(s.mismatched, 0, "{text}");
     // match: kmem x2, expired, mem admit and overcommit, malformed.
-    // consistent: no-room, budget-grow, effect-deadline. not derivable: dma pool, structural, levels, boot admission, cap denial.
-    assert_eq!((s.matched, s.consistent, s.not_derivable, s.records), (6, 3, 5, 14), "{text}");
+    // consistent: no-room, budget-grow x2, effect-deadline. not derivable: dma pool, structural, levels, boot admission, cap denial.
+    assert_eq!((s.matched, s.consistent, s.not_derivable, s.records), (6, 4, 5, 15), "{text}");
     assert!(text.contains("kmem-charge refuse: match [slack 2096B]"), "{text}");
     assert!(text.contains("deadline-expired refuse: match [slack 180000ns]"), "{text}");
 }

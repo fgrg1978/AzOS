@@ -31,7 +31,9 @@ board (`config/axes/Kconfig.build`):
 | `CONSOLE_LOCKDOWN` | `y` unless `DEV_RELAXED_ACCESS`, `MICRO` or `CONSOLE_PROGRAM_NONE` (the kernel shell is then the console by choice) | No recovery console; the user shell is unprivileged |
 | `CONSOLE_LOGIN` | `y` unless `DEV_RELAXED_ACCESS`, where the native shell is the console program | The shell starts only after a secure-attention login once somebody is enrolled |
 | `CONSOLE_FIRST_USER` | `y` in every posture above General, with `CONSOLE_LOGIN` | With nobody enrolled the console takes one thing, the device's first user, made with the code on the device's label; off, the shell opens |
+| `CONSOLE_LOGIN_SOUND` | `y` in the desktop, laptop and ia presets at the General and Hardened levels, else `n` | A person who logged in at a locked console may play sound; nobody else, and nobody records |
 | `SSHD` | `y` in the server preset with `CONSOLE_FIRST_USER`, else `n` | The SSH server; its port stays closed while nobody has a key. Without `CONSOLE_FIRST_USER`, admission refuses a topology that starts its row with no `[login.NAME]` row |
+| `SSHD_ADMIN_PASSPHRASE` | `y` with `SSHD` in every posture above General | An order over SSH that changes what the machine runs asks for the administrator's passphrase besides the key |
 | `MCP_OPERATOR_WARRANT_CONSOLE` | `n`; `y` in the development profile | The MCP operator's warrant printed on the console at boot |
 | `DEV_RELAXED_ACCESS` | `y` on `BUILD_TYPE_DEV` with the general posture; not available otherwise | The development profile of the four rows above, announced by a `[SECURITY] DEVELOPMENT ACCESS` banner at every boot |
 | `TOPOLOGY_SOURCE` | signed required unless `BOARD_QEMU` below Separation, where a missing set boots the built-in topology | Where task grants come from |
@@ -42,10 +44,10 @@ board (`config/axes/Kconfig.build`):
 The `SECURITY` posture sets the default of every trust policy that is an
 option. Above General it decides whatever the build type: a development image
 has the values of a release one, except the bound on a clock step and the TEST
-keys it is signed with; each policy set by hand to a weaker value than the
+keys it is signed with. Under every posture, General included, each policy set by hand to a weaker value than the
 posture's default, a CPU mitigation set to `never` and an option others stand on
 (`BOOT_SLOTS`, `KLOG`, `TPM`) turned off among them, is named at every boot in a
-`[SECURITY] WEAKER THAN ITS LEVEL` line, and one `hardening-fallback` record says how
+`[SECURITY] WEAKER THAN ITS LEVEL` line, a posture below the one the preset starts at too, and one `hardening-fallback` record says how
 many there are (`tools/lint/kconfig_posture.tsv`). An embedded hardware class starts
 without the kernel log and the TPM, so without the sealed log, whatever its posture. The gate's canary
 builds (cargo features named `*-canary`, and on a development build with
@@ -62,7 +64,11 @@ behind a login (`CONSOLE_LOGIN`), has no SSH server outside the server preset
 unless asked, and prints no MCP operator warrant on the console. Where the SSH server is
 on, its port stays closed until somebody has a key: a `[login.NAME]` row of the
 signed topology, or the key that the device's first user sets at the console
-(`CONSOLE_FIRST_USER`). Without `CONSOLE_FIRST_USER` admission also refuses a
+(`CONSOLE_FIRST_USER`). The kernel holds it shut too:
+while nobody has a key it makes no listener for a row whose `keys` grant lets it
+log people in (`login_prove`), and records the refusal. The port closes again when
+the last key is removed, and the sessions of that key end; the server closes it, and
+the kernel opens no other and accepts no connection on the old one until there is a key. Without `CONSOLE_FIRST_USER` admission also refuses a
 signed topology that starts its row and has no `[login.NAME]` row
 (`ssh-row-needs-login`, an `always` rule).
 The development profile (`DEV_RELAXED_ACCESS`) turns the console, login and
@@ -299,6 +305,8 @@ than allow rules:
 | `device-allow-not-on-certifiable` | A `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (off in the separation-static and confidential postures and in a certifiable build): no PCI function there may master the bus unconfined. |
 | `net-grant-stays` | A network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`: the right to dial and to open ports stays in the row it was given to. |
 | `trace-readers` | A trace grant (`kind = "log"`) that reads past the holder's own Domain, held by any row but the tracing tool (`TRACECTL.ELF`): a trace carries the system calls of every task it covers, with their arguments. |
+| `ssh-row-starts-no-shell` | A grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF`: whoever comes in by key would reach what the shell starts, `POWER.ELF` among it, or the console login, with no question of who they are. |
+| `root-directory-named-rows` | A grant on `/` by any row but the ones the table names (the shell, the tools that open the paths a person types, `autorun`): every other program reads its own directories and what it is lent. |
 
 An exception is a row name plus the exact grants it may hold and a reason, in
 the table in the kernel image; a topology file cannot add one. A refusal is
@@ -315,7 +323,8 @@ every build. A command that asks for a check and has no row is refused. The
 console's `crash clear`, `swap` and `dhcp` have no endpoint to be checked
 against yet. Under
 Kconfig `CONSOLE_LOCKDOWN` (default `y` outside the development profile) the
-recovery console is left out entirely.
+recovery console is left out entirely, but for a start held without a seed that a person opened
+(`ENTROPY_HOLD_CONSOLE`).
 
 **Refusals leave records.** A refused typed call is recorded as
 `Rule::CapDenial` (verdict `deny`). It also reaches the durable flight recorder,
@@ -410,7 +419,7 @@ extension when the CPU has it (`probe`) or refuses the CPU (`require`).
 
 | ISA | Forward edge | Backward edge |
 |-----|--------------|---------------|
-| aarch64 | `A64_BTI`: `bti` pads are emitted (`-Z branch-protection=bti,pac-ret`). Enforced on the text of every program whose GNU property note says it was built with them (all of this build's), where the CPU has it: a branch beside a pad ends the program with `Faulted(LandingPad)`. A note that does not read claims nothing, and the program runs unguarded with a warning; `ELF_REFUSE_BAD_PROPERTIES` (`y` on the Hardened posture and above) refuses it. Enforced on the kernel's text with `A64_BTI_ENFORCE` (default `n`; the GP bit of the text leaves after the W^X pass, `SCTLR_EL1.BT1` on every CPU; `tools/lint/bti_pads_lint.py` holds the assembly's indirect-branch targets to a pad, and the context switch resumes through `ret`). | `A64_PAUTH`: `paciasp` / `autiasp` in non-leaf functions, kernel and user images. One key (A) for the kernel, loaded on every CPU; checking is switched on by `_azos_cfi_enable` (sets `SCTLR_EL1.EnIA`, and with `A64_PAUTH_PROC_KEYS` also `EnIB`, `EnDA`, `EnDB`) right before Rust is entered. With `A64_PAUTH_PROC_KEYS` (default) every process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA` keys from the DRBG (`spawn` and `exec` draw, `fork` and threads copy), and the kernel's key is back in `APIAKey_EL1` on every entry from EL0 (`trap_entry.S`), so ring 3 cannot sign under the kernel's key or another process's; with it off, ring 3 shares the key and this is corruption detection inside an image, not a privilege boundary. The kernel key comes from `RNDRRS` when available, mixed with counter values. Both choices default to `n` on `BOARD_RPI5` (the Cortex-A76 has neither). |
+| aarch64 | `A64_BTI`: `bti` pads are emitted (`-Z branch-protection=bti,pac-ret`). Enforced on the text of every program whose GNU property note says it was built with them (all of this build's), where the CPU has it: a branch beside a pad ends the program with `Faulted(LandingPad)`. The text of a shared system image is guarded in the same way. A note that does not read claims nothing, and the program runs unguarded with a warning; `ELF_REFUSE_BAD_PROPERTIES` (`y` on the Hardened posture and above) refuses it. Enforced on the kernel's text with `A64_BTI_ENFORCE` (default `n`; the GP bit of the text leaves after the W^X pass, `SCTLR_EL1.BT1` on every CPU; `tools/lint/bti_pads_lint.py` holds the assembly's indirect-branch targets to a pad, and the context switch resumes through `ret`). | `A64_PAUTH`: `paciasp` / `autiasp` in non-leaf functions, kernel and user images. One key (A) for the kernel, loaded on every CPU; checking is switched on by `_azos_cfi_enable` (sets `SCTLR_EL1.EnIA`, and with `A64_PAUTH_PROC_KEYS` also `EnIB`, `EnDA`, `EnDB`) right before Rust is entered. With `A64_PAUTH_PROC_KEYS` (default) every process has its own `APIA`, `APIB`, `APDA`, `APDB` and `APGA` keys from the DRBG (`spawn` and `exec` draw, `fork` and threads copy), and the kernel's key is back in `APIAKey_EL1` on every entry from EL0 (`trap_entry.S`), so ring 3 cannot sign under the kernel's key or another process's; with it off, ring 3 shares the key and this is corruption detection inside an image, not a privilege boundary. The kernel key comes from `RNDRRS` when available, mixed with counter values. Both choices default to `n` on `BOARD_RPI5` (the Cortex-A76 has neither). |
 | x86_64 | `X86_CET_IBT`: `endbr64` at every function entry (`-Z cf-protection=branch`) and at every hand-written entry point. Enforced in ring 0 by `IA32_S_CET.ENDBR_EN` with `CR4.CET`, on each CPU after `CR0.WP` is set; an indirect branch to a non-`endbr64` target raises #CP. The boot writes `ENDBR_EN` alone (a `NO_TRACK_EN` or shadow-stack bit left by firmware is cleared) and checks the read-back, so a `notrack` prefix skips no check. The kernel and its modules are built without jump tables (`-C jump-tables=no`), and `tools/lint/x86_64_direct_calls_check.sh` refuses any `notrack` indirect branch in the linked kernel. Ring 3 with `X86_CET_USER_IBT` (`n`; it has not run on a CPU with CET yet): a native program whose GNU property note says it was built with the pads is held to them, with its threads and children, and a branch beside a pad ends it with `Faulted(LandingPad)`. The check is per thread (`IA32_U_CET`, which moves with the FP state); `notrack` jumps, the compiler's jump tables, stay allowed. A Linux program is not held to it. | Ring 3 with `X86_CET_USER_SHSTK` (`n`; it has not run on a CPU with CET yet): each thread of a native program whose note has the mark gets a shadow stack, which only calls and returns write, and a return to another address than its call left ends the program with `Faulted(ShadowStack)`. The kernel makes the stacks and grows them a page at a time, charged to the Domain; the SSP moves with the FP state, and WRSS stays off. No leaf but theirs is read only and dirty: the dirty state of any other read-only page is in a software bit. `longjmp` and stacks a program switches itself do not work under it. Ring 0 has none. |
 
 **Stage-1 indirect permissions** (`A64_S1PIE`, `arch/aarch64/src/mmu/pie.rs`).
@@ -457,7 +466,7 @@ windows nest). A stray kernel store into a word of the kernel root's own tables 
 | aarch64 | `A64_POE`: stage-1 permission overlays (index 1 in leaf bits 62:60, `TCR2_EL1.POE`, `POR_EL1`; the window is a `POR_EL1` write and an ISB each way). The boot trampoline grants EL1 `HCRX_EL2.TCR2En` and the `nPOR_EL1` bit of `HFGRTR_EL2`/`HFGWTR_EL2` | built; default `probe` in the Hardened posture where `HV` is off, `n` elsewhere. Not used with the split monitor or the hypervisor. FEAT_S1POE is Armv8.9: a Cortex-A76 (Raspberry Pi 5) has none |
 | riscv64 | none | `PT_PROTECTION_SOFT` (below) |
 
-Where a Hardened image ends with no key (a CPU without it, the hypervisor on aarch64, riscv64) the pool is still built, a kernel page-table write pays one range compare and nothing is protected. The boot records which: a `hardening-fallback` record with subject 9 and a `why` code (Documentation/observability.md), an admit when the protection holds. `Documentation/domain-matrix.md` lists the coverage per domain and ISA, and `tools/lint/domain_constraints.tsv` fixes it so a change of default shows. This is bug hardening, not a boundary: user roots and DMA are not covered.
+Where a Hardened image ends with no key (a CPU without it, the hypervisor on aarch64, riscv64) the pool is still built, a kernel page-table write pays one range compare and nothing is protected. The configuration says it first: the line `MISSING AT THIS LEVEL` under the posture in `make config`, printed too by `make defconfig` and `make olddefconfig`, names the ISA or the option in the way (`PT_PROTECTION_GAP`). The boot records which: a `hardening-fallback` record with subject 9 and a `why` code (Documentation/observability.md), an admit when the protection holds. `Documentation/domain-matrix.md` lists the coverage per domain and ISA, and `tools/lint/domain_constraints.tsv` fixes it so a change of default shows. This is bug hardening, not a boundary: user roots and DMA are not covered.
 
 `PT_PROTECTION_SOFT` (default `n`) is the window for a CPU with no key, on any ISA: the pool is read-only in the direct map and the funnel flips the one page writable for the store, interrupts off, one window at a time. The leaves of the pool's pages are re-homed out of the pool at engage if an earlier split put them there. On aarch64 and riscv64 the close flushes every CPU's translation of the page; on x86_64 the flush is local and the boot line says which CPUs the protection covers. `A64_POE` and the hypervisor (`HV`) exclude each other: the world switch does not save `TCR2_EL1` and `POR_EL1`.
 
@@ -872,19 +881,28 @@ A USB device names its own class, and nothing it says about itself is trusted. B
 
 **A keyboard plugged in after boot types a code first (Kconfig `USB_HID_CONFIRM`).** An allowed vendor and product id proves nothing: a device that types commands copies them. The first keyboard found within `USB_HID_BOOT_MS` of the USB host's start needs no code, unless the machine asks about devices no row names (`USB_APPROVE`, below) and no row names it. Every other one is asked (`azos_usb::confirm`): the trusted screen shows six random digits, and until they and Enter are typed on that device its keys are dropped (`azos_usb_hid::guard`), before the keymap, so it can neither hold a modifier under the user's keys nor press the Secure Attention chord. The check stands in the kernel after the driver, so a driver in ring 3 passes it too: the driver says which interface an event came from, and an event of an interface it did not announce is dropped. A pointer's events are never held. One code serves every interface of the device, and one device is asked at a time. The code is compared by key, so the layout does not matter. A wrong code brings a new one, and so does the code typed on another device that is not let in; the third wrong code in a row typed behind one root port, counted across a replug and over every device of a hub there, refuses the device, and no code is shown for that port for a minute, twice as long after each further refusal. Other ports are still asked: the next device is the one behind the port asked longest ago, and behind one port the one that came first. The screen names the controller and the root port (`USB 0, port 3`). A device that does not answer within `USB_HID_CONFIRM_S` is refused. A CDC-ACM device plugged in after boot that `USB_CDC_CONSOLE` would make the console is asked in the same way: until then it gets no output and its bytes are only the code.
 
-A device that has keys and cannot type digits, such as a presenter, is let in by a signed `[usb.*]` row that names its `vid`, its `pid` and class 3 (a clone of that device passes too; `port` narrows it), or by typing the code with Ctrl and Alt held on an accepted keyboard (USB, PS/2 or virtio-input, `azos_drv_input::vouch`), which lasts until it is unplugged; those digits reach no program. The code typed there without Ctrl and Alt has reached one, so a new code takes its place and no attempt is counted. Typed on another device that is not let in, it costs an attempt. Trust ends when the device leaves its port. A reset of the controller enumerates every device again: one on a root port whose connection never changed, and that comes back within half a second with the same ids, stays trusted; behind a hub nobody can tell, so that device is asked again. A code is drawn only from a seeded generator and is never printed to the console, the kernel log or a record. The kernel shows it (`trusted_screen` in `kernel/src/boot/usb/gate.rs`) on the trusted plane (`azos_fb::trusted`, Kconfig `HMI_TRUSTED_PLANE`): lines the kernel draws over the console or the compositor's picture, which every frame and every console line is drawn around. On a machine with no screen that can show it, it goes to the board's UART alone, past the kernel log, the screen mirror and the USB console, for whoever sits at the serial console or its management controller; `HMI_TRUSTED_SERIAL` sends it there too when there is a screen. With neither the device is refused: an administrator names it in a signed row, approves it (`USB_APPROVE`), or, on a machine without `USB_APPROVE`, restarts it with the device plugged in. Not covered: a pointer can move and click, and without `USB_APPROVE` a device already plugged in at boot can pass for the machine's keyboard.
+A device that has keys and cannot type digits, such as a presenter, is let in by a signed `[usb.*]` row that names its `vid`, its `pid` and class 3 (a clone of that device passes too; `port` narrows it), at boot in every posture and later with `USB_HID_TRUST_NAMED`, or by typing the code with Ctrl and Alt held on an accepted keyboard (USB, PS/2 or virtio-input, `azos_drv_input::vouch`), which lasts until it is unplugged; those digits reach no program. The code typed there without Ctrl and Alt has reached one, so a new code takes its place and no attempt is counted. Typed on another device that is not let in, it costs an attempt. Trust ends when the device leaves its port. A reset of the controller enumerates every device again: one on a root port whose connection never changed, and that comes back within half a second with the same ids, stays trusted; behind a hub nobody can tell, so that device is asked again. A code is drawn only from a seeded generator and is never printed to the console, the kernel log or a record. The kernel shows it (`trusted_screen` in `kernel/src/boot/usb/gate.rs`) on the trusted plane (`azos_fb::trusted`, Kconfig `HMI_TRUSTED_PLANE`): lines the kernel draws over the console or the compositor's picture, which every frame and every console line is drawn around. On a machine with no screen that can show it, it goes to the board's UART alone, past the kernel log, the screen mirror and the USB console, for whoever sits at the serial console or its management controller; `HMI_TRUSTED_SERIAL` sends it there too when there is a screen. With neither the device is refused: an administrator names it in a signed row (above General, for a device present at boot), approves it (`USB_APPROVE`), or, on a machine without `USB_APPROVE`, restarts it with the device plugged in. Not covered: a pointer can move and click, and without `USB_APPROVE` a device already plugged in at boot can pass for the machine's keyboard. With it, so can one plugged in within `USB_HID_BOOT_MS` that copies the ids of a device a signed row admits: the console says so at each boot of a machine with such a row, and `USB_HID_BOOT_MS=0` asks every device for the code, which needs somebody at the machine after each start. `USB_HID_TRUST_NAMED` (on under General, off above it) lets a device a row names type whenever it is plugged in, for a machine with nobody to read a code; whoever reaches a port can then type with copied ids at any time, a row that names its `port` leaves that one port, and above General each boot names the option among those below the level.
 
 A row may name the controller it is about: `hc = "pci:02.0/00.0"`, the device and function of each step from bus 0, or `hc = "mmio:0x1f00200000"`, its registers. The console says each controller's at boot. A bus number is not taken, because one more card changes it. Without `hc`, a row with a `port` means the first controller: on any other it admits nothing, and a refusing one refuses that port there too (`Admission::beyond_first`). A row with neither holds on every controller. Each controller's DMA reaches its own buffers only: a class driver's memory is mapped for the controller its device is on.
 
-**A device no row names waits for an administrator (Kconfig `USB_APPROVE`, the default in the Hardened posture).** Such a device gets its address and is read as far as its name (`azos_usb::usbcore::approval`): its device, BOS and configuration descriptors, its maker and product strings, and a disk's serial number. It is not configured, so none of its functions works, no driver has it, and no command or block of a disk is sent or read. It stays so until an administrator answers or it leaves. The console says that it waits and what it can do, and `usb/hcN/devN` in the inspect tree shows the same (`functions`), its maker, its name and the number (`claim`) the answer names it by; its serial number is not shown. The maker and the name are the device's own words. `functions` comes from the class of each of its interfaces, which is what a driver is chosen by, and what can type stands first: `keyboard`, `input that may type` (any other HID interface, since its report descriptor is not read yet), then `serial port`, `network`, `storage`, `camera`, `audio`, `other`. A device with a function some row admits is not asked about, a function a row refuses stays refused after a yes, and with more rows than the core holds nothing is asked.
+**A device no row names waits for an administrator (Kconfig `USB_APPROVE`, the default in the Hardened posture but for the firmware preset, which refuses such a device).** Such a device gets its address and is read as far as its name (`azos_usb::usbcore::approval`): its device, BOS and configuration descriptors, its maker and product strings, and a disk's serial number. It is not configured, so none of its functions works, no driver has it, and no command or block of a disk is sent or read. It stays so until an administrator answers or it leaves. The console says that it waits and what it can do, and `usb/hcN/devN` in the inspect tree shows the same (`functions`), its maker, its name and the number (`claim`) the answer names it by; its serial number is not shown. The maker and the name are the device's own words. `functions` comes from the class of each of its interfaces, which is what a driver is chosen by, and what can type stands first: `keyboard`, `input that may type` (any other HID interface, since its report descriptor is not read yet), then `serial port`, `network`, `storage`, `camera`, `audio`, `other`. A device with a function some row admits is not asked about, a function a row refuses stays refused after a yes, and with more rows than the core holds nothing is asked.
 
 An administrator answers at the console. Ctrl+Alt+Del (or `^]` on a serial line) ends the open session and then shows the first device that waits: what it can do in the kernel's words, the controller and the port it is on, and what it says it is, in quotes. The terminal is reset and cleared first, so nothing a program left there stands beside the question. The answer is `yes`, `no` or Enter for later, and the next device follows, then the login prompt; a `yes` or a `no` also takes an administrator's name and passphrase. Only the letters of `yes` and `no` show there: at the first other byte, such as in a name and passphrase typed from habit, nothing more is shown and the question is asked again. One prompt asks about up to 15 devices, says so when more wait, and goes on to the login; an answered device makes room for another at the next prompt. After Enter or an answer the devices on other ports come first (controller and root port), so one that leaves and comes back does not keep the others from being asked about. After a `yes` the prompt says that the device is read once more and works if it is still the same: whether it does is on the console and in the records. The terminal server (`TERMD.ELF`) draws it and reads the device's description from `inspect.public`, which its row grants only with `USB_APPROVE`; it cannot answer. The login service passes the answer on and reads nothing of the device.
 
-The answer is `keys.device_answer(device, yes)`, for the login service alone. It spends the one-shot grant of a login made just before it, so the passphrase is given again for each answer and opens no session. The user must be an administrator: a `[login.NAME]` row with `admin = true` whose account the device holds, or the user the device made (`CONSOLE_FIRST_USER`) while no row lists a login. Another user's answer is refused and recorded, and so is one with no login before it. An administrator's answer is recorded when it is given, also when the device leaves before anything comes of it. After a yes the device is read again on the same address, and only one that reads as it did is configured and offered to the drivers; another is refused. The number belongs to one device in one plug, so an answer never reaches a second device with the same ids and names, nor the same one plugged in again. An approval holds until the device leaves its port or is reset, a reset of the controller included: nobody can tell then that it is the same device, and it is asked about again. A refusal holds as long. Nothing is remembered: for a device that must always work, or for many machines, sign `[usb.NAME]` rows, which are followed without a question.
+The answer is `keys.device_answer(device, yes, credential)`, for the login service and, below, the SSH server. It spends the one-shot grant of a login made just before it, so the passphrase is given again for each answer and opens no session. The user must be an administrator: a `[login.NAME]` row with `admin = true` whose account the device holds, or the user the device made (`CONSOLE_FIRST_USER`) while no row lists a login. Another user's answer is refused and recorded, and so is one with no login before it. An administrator's answer is recorded when it is given, also when the device leaves before anything comes of it. After a yes the device is read again on the same address, and only one that reads as it did is configured and offered to the drivers; another is refused. The number belongs to one device in one plug, so an answer never reaches a second device with the same ids and names, nor the same one plugged in again. An approval holds until the device leaves its port or is reset, a reset of the controller included: nobody can tell then that it is the same device, and it is asked about again. A refusal holds as long. On a contained machine the operation takes no yes, at the console or over SSH, and a no as always: only the code lets a keyboard in (below). Nothing is remembered: for a device that must always work, or for many machines, sign `[usb.NAME]` rows, which are followed without a question.
+
+**The answer over SSH (Kconfig `SSHD_USB_APPROVE`, on in the server preset with `USB_APPROVE`).** On a machine with no screen an administrator who came in with their key types `usb` in the interactive session: it lists the devices that wait, with the kernel's words for what each can do and the device's own in quotes. `usb allow N` or `usb refuse N` answers for one of that list and asks for the user's passphrase, which is not shown. The kernel checks the key and the administrator itself; for which device it is, for the answer and for the passphrase it relies on the SSH server to pass on what the person typed. The passphrase it is given must be that user's, checked as the console login checks it. Wrong ones over SSH have their own count: `LOGIN_MAX_FAILURES` in a row lock this answer for `LOGIN_LOCKOUT_S` seconds, the console login still opens, and a good login there does not clear that count. So the key alone answers nothing. The answer cannot arrive with the connection either: a command given to the client, or a session with no terminal, has no `usb`. Typed ahead is what reaches the server after the `usb allow N` line and before it prints the question for the passphrase, and what reaches it after the Enter that ends the passphrase and before it prints the answer: it is dropped, neither shown nor run as a command. The server prints each when it has read all that came; what is still on its way then counts as typed after it. A device that types cannot approve itself: until it is let in, its keys reach no program. The record has the administrator's row and says that it was over SSH. A right passphrase opens no session and is no `login` record here; about a device that left or no longer waits, it leaves a refused `usb-authorize` record. A wrong one is a refused one with method 10. Without the option the SSH server's grant has no such operation, and the never-allow rule `keys-grant-masked` refuses a signed row that adds it.
 
 A keyboard no row names always types the code of `USB_HID_CONFIRM`, also when it was present at boot and also after an administrator approved it, and so does an approved serial console. While no keyboard is let in (USB, PS/2 or virtio-input) and a code can be shown, the boot protocol keyboard function of such a device goes to the HID driver without waiting for an administrator, and the code decides; the device's other functions stay refused. That also holds for a waiting keyboard when the machine's keyboard is unplugged. It never takes the place of a keyboard a row names, which works from boot whichever came first. Where no code can be shown it waits for an administrator like any other device. So does one whose code only the board's UART showed, on a machine with no trusted screen, when nobody types it in `USB_HID_CONFIRM_S`: it is refused with a record, loses its driver and its open endpoints, so nothing more is read from it, and waits in the place it has, with another number (`claim`). On such a machine, and only there, the approval stands in for the code. Where the trusted screen showed the code, and after a wrong code, the keyboard stays refused until it is plugged in again.
 
-Every decision is a record of the rule `usb-authorize` (subject: `controller << 8 | root port`; numbers: vendor/product, the interface's class triple, the reason). Core reasons: 4 a row admits, 5 a row refuses, 6 rows exist and none matches, 7 no rows and the build refuses, 8 no rows and the build admits; reason 9 a port is left alone (below); reasons 0 to 3 are the HID driver's; 10 to 17 are the code's (10 it is on the screen, 11 it was right, 12 no right code, 13 the first at boot, 14 no code can be shown, 15 a row names the device, 16 let in from an accepted keyboard, 17 trusted before a reset of the controller); 18 to 24 are the approval's (18 it waits, 19 approved, 20 refused, 21 it could not be read again, or not as the device that was asked about, 22 the machine's only keyboard, 23 the approval ended, 24 the answer came from a user who is no administrator), whose topology row is who answered: the account's `[login.NAME]` row from 1, or 0 for nobody and for the user the device made.
+**A contained machine lets in a keyboard, by the code, and by nothing else.** The kernel draws the code, shows it on the trusted screen and on the board's UART, and compares it, with no service in between, so it works while calls to services are refused. The boot protocol keyboard function of a device that comes while the machine is contained types the code also when it was there at boot, when a row names it, when an administrator approved it before, and beside another keyboard; one that waits for an administrator when the containment begins is asked then. An accepted keyboard with Ctrl and Alt held types it too. What such a function reports beside keys, a pointer's movement for one, is dropped until the device leaves. Every other function that comes while the machine is contained is refused with a record, also one a signed row names, and stays out until, after the containment, the device is plugged in again or its controller is reset. What worked when it began goes on, also over a reset of the controller if the device stays on its root port with the same functions. All of this holds in every posture and also with `USB_HID_CONFIRM` off, which says only what a machine that is not contained does; where neither a screen nor the UART can show the code, the keyboard is refused and the console says why. A UART the board wires to another device, such as a companion computer (Kconfig `UART_CONSOLE_WIRED`), is no place for a code, contained or not: on a board with that UART alone no keyboard is let in until the containment ends. The prompt at the console and the SSH server's `usb` tell an administrator whose yes is not taken where this build shows the code, or that it shows none (`azos_login::CodePlace`). A keyboard no row names is refused as always on a build without `USB_APPROVE` whose rows admit no such device.
+
+- With the HID driver in ring 3, a driver that starts or restarts while the machine is contained cannot map its region: it says so on the console and waits, and no USB keyboard works until the containment ends.
+- After a reset of the controller on a contained machine, every device behind a hub is refused but a keyboard, which types the code: nobody can tell whether it left its hub.
+- A contained machine asks a keyboard once: if nobody types the code in `USB_HID_CONFIRM_S`, the keyboard is refused, and gets another code when it is plugged in again.
+- The code shows that whoever types can read the screen or the serial line, not that it is a person. A dock or a monitor that carries the picture and is a keyboard too sees the code it is asked for, and so does a management controller, which has the machine's screen or serial line and a USB keyboard of its own.
+
+Every decision is a record of the rule `usb-authorize` (subject: `controller << 8 | root port`; numbers: vendor/product, the interface's class triple, the reason). Core reasons: 4 a row admits, 5 a row refuses, 6 rows exist and none matches, 7 no rows and the build refuses, 8 no rows and the build admits; reason 9 a port is left alone (below); reasons 0 to 3 are the HID driver's; 10 to 17 are the code's (10 it is on the screen, 11 it was right, 12 no right code, 13 the first at boot, 14 no code can be shown, 15 a row names the device, 16 let in from an accepted keyboard, 17 trusted before a reset of the controller); 18 to 26 are the approval's (18 it waits, 19 approved, 20 refused, 21 it could not be read again, or not as the device that was asked about, 22 the machine's only keyboard, 23 the approval ended, 24 the answer came from a user who is no administrator, 25 an administrator over SSH gave a wrong passphrase, or one while that answer was locked, 26 the machine is contained: the function came since and is no keyboard, or a yes was not taken; bit 32 of the second number says that the answer came over SSH), whose topology row is who answered: the account's `[login.NAME]` row from 1, or 0 for nobody and for the user the device made.
 
 Enumeration is a state machine (`usbcore::job`): the host's service turn never waits for a debounce, a port reset or a descriptor, so other devices' transfers go on, and one device is enumerated at a time because each answers at address 0 first. A device that never takes its address is taken off the command ring (xHCI Command Abort) and counts against its port; it does not reset the controller, whose resets are few. A reset of the controller halts it at once and then goes on in steps too. Each physical port (root port plus route string) has a failure budget: a failed bring-up delays the next attempt on that port (1 s, then 2 s), the third failure in a row leaves the port alone for 30 s with a record, and a connection held back this way is tried again when the delay is over. A device that comes up clears its port's count, a hub that does not answer for its ports is dropped when its own budget is used, and the records of the ports below a removed hub go with it. The table holds 16 ports; a full table replaces the entry whose delay ends first, so a port being ignored is not forgotten for a newer one. Other ports are unaffected, and a control transfer that gets no answer is waited for in 1 ms sleeps after the first millisecond of polling.
 
@@ -950,14 +968,15 @@ key, verifies no artefact:
 | Application package | `.azpkg` container `AZPK`, signed message with domain tag `azos-pkg-v1` | `azos_pkg` in `pkgd` and in the kernel's boot-time apply | The signer table of the signed topology |
 
 **Kernel image.** The signature does not cover the raw image. It covers a
-58-byte manifest, the domain tag of the payload's kind (`azos-rsig-kern-1`; a livepatch is `azos-rsig-lpat-1`, an x86 microcode update `azos-rsig-ucod-1`), the algorithm id, then
+58-byte manifest, the domain tag of the payload's kind (`azos-rsig-kern-1`; a kernel for the recovery slot is `azos-rsig-reco-1`, a livepatch `azos-rsig-lpat-1`, an x86 microcode update `azos-rsig-ucod-1`), the algorithm id, then
 `fw_version || payload_size || sha256(image)`, so the version
 is inside the signature (the anti-rollback floor trusts it) and the image is
 hashed in a stream and never needs to be resident. The sidecar's signer id
 (`sha256(algorithm || public key)`) must equal the embedded key's; a mismatch
 is rejected whether or not the signature is mathematically valid. The result is `BootTrust::Verified`,
 `Unverified` (no sidecar, or no trusted key) or `Failed`, with a
-`BootTrustReason`. The comparison uses constant-time equality.
+`BootTrustReason`. The comparison uses constant-time equality. The recovery slot takes only a signature for that
+role, and no other slot, update or transfer takes one: the reason is then `WrongRole` ([update.md](update.md)).
 
 With the compile-time feature `secure-boot-enforced` (Kconfig
 `SECURE_BOOT_ENFORCED`; no runtime flag can relax it), `kernel_main` verifies
@@ -1050,7 +1069,9 @@ which a release image must embed (a release build with the rotation and no root 
 revoked key stays revoked only as long as the floors that hold it: with a TPM they also live in
 NV indexes that only rise (`OTA_FLOOR_TPM_NV`, the default there); with BOOTMETA alone, whoever
 can write the volume can write an older record back, and the boot records `key floor:
-bootmeta-only` (`hardening-fallback`). Three channels stay outside the revocation: microcode is
+bootmeta-only` (`hardening-fallback`). There the notice that a record of the chain is new since the last boot
+is no evidence either: whoever can write the volume can also raise the number the boot compares with, and the
+notice does not come. Three channels stay outside the revocation: microcode is
 applied against the embedded key at every boot, the ring-3 package stager (`pkgd`) verifies with
 its own embedded key, and the topology, package and index keys are separate roles; a retired
 update key is therefore not "revoked" for them. The record parser runs at every boot over the
@@ -1137,14 +1158,50 @@ per-CPU slot when available, with a boot slot and a base-key fallback.
   readiness probe and a seeded draw under every posture.
 
 After the persisted seed check, an unseeded boot with
-`ENTROPY_UNSEEDED_FAIL_CLOSED` waits up to `ENTROPY_UNSEEDED_WAIT_MS`
-(default 2000). Assessed, credit-enabled jitter can seed the pool during this
-wait. At expiry the kernel boots with networking disabled for the rest of the
-boot, including hotplug. The robot preset enables this policy by default.
-With the option off, boot records the degradation and allows networking
-immediately; only secret uses wait (the table below). The console reports the decision on diskless systems
+`ENTROPY_UNSEEDED_FAIL_CLOSED`, `SYSIMAGE_PLACE_REQUIRE` or `OTA_FLOOR_UNREADABLE_HALT` waits up to
+`ENTROPY_UNSEEDED_WAIT_MS` (default 2000). The CPU's entropy instruction is
+asked again during this wait, and so is a TPM whose bytes are credited; assessed, credit-enabled jitter can seed the
+pool. Where the start would end for a rollback floor that only a seed reads, it waits a minute more ([update.md](update.md)). At expiry `SYSIMAGE_PLACE_REQUIRE` refuses the system images and the
+programs on them, and with `ENTROPY_UNSEEDED_FAIL_CLOSED` the kernel boots
+with networking disabled for the rest of the boot, including hotplug. The robot preset enables this policy by default.
+With `ENTROPY_UNSEEDED_FAIL_CLOSED` off, boot records the degradation and allows
+networking; only secret uses wait (the table below). The console reports the decision on diskless systems
 too. With recorder storage the kernel writes `SAFETY_ENTROPY_UNSEEDED_REFUSED`
 action 2, detail 1 for networking disabled or 0 for allowed.
+
+With `ENTROPY_UNSEEDED_HOLD` (on by default under Separation static and Confidential) a start with no seed does not go
+on alone. It waits a minute more, and is then held (`kernel/src/boot/seed_hold.rs`): safe mode with the actuators
+held, no program, no network, and a notice on the trusted screen. The credited sources are asked again and again. Once
+there is a seed the machine starts again, if the disk confirmed a seed that the next start counts or an update on
+trial gives way. Otherwise the next start would wait as long, so the machine stays held and says so, and does not
+start again and again. A person at the machine may open safe mode meanwhile: the screen shows a code, typed with Ctrl
+and Alt held on an accepted keyboard. That yes, and nothing else, opens the recovery console
+(`ENTROPY_HOLD_CONSOLE`, on by default; `CONSOLE_LOCKDOWN` and `RECOVERY_CONSOLE` are not asked), and what `SAFE_MODE_SET`
+leaves in safe mode may start. The console takes fewer orders there than elsewhere
+(`crates/core/recovery/src/held_orders.rs`): the crash log and the decisions, the state of the slots, `ota rollback`,
+`ota bootmeta repair`, `ota install` of a signed kernel from a stick, `shutdown` and `reboot`. None makes, adds or
+changes a key, a user or a setting, none uses the network, and none shows a file. It is on the
+screen (`ENTROPY_HOLD_SCREEN`, on by default where there is a framebuffer; from the yes on, and in no other boot, and no
+display server gets the screen in that start), and on a serial line to a person (`UART_CONSOLE_WIRED=n`) where safe mode
+runs its services (`SAFE_MODE_SET_SIGNED_MINIMAL`), whose lines are on that screen too. Only the trusted plane is the
+kernel's alone. Orders are typed on a keyboard of the machine, as the code was: from the hold on no
+serial line gives any, neither the UART nor one on USB, since the machine cannot know what is at the other end. With `ENTROPY_HOLD_CONSOLE=n` an
+opened start has names and logs only. A machine that can open nothing asks nobody: it waits, and says to start it from
+recovery media. From the yes on no source counts, so that start makes no key
+and its network stays off even when a source answers later. Opened after a seed that came late, it makes keys from
+that seed, and its network is off too. The hold and the yes are recorded (`hardening-fallback` subject 27). A held
+boot is no crash, but for an update no start confirmed yet, which stays counted so that the system before it comes
+back. Set to `n` at those levels the start goes on with its network off, and each boot names the option as weaker than
+the level.
+
+While a start is held that code, and the one a new keyboard is asked for, comes from the unseeded pool, with the
+processor's timing just before mixed in (not with `ENTROPY_JITTER_SOURCE_OFF`). It is no secret of a known strength.
+It says that whoever types reads the screen of this machine: nobody at a distance can answer, because the network is
+off and no program runs, and a device that types gets three codes' worth of digits, then a pause that doubles. Where a
+planted device is to be feared, nothing but control over the ports keeps it out.
+
+The hold begins before any actuator is driven, and is never entered later: it cuts no motor that runs. A vehicle that
+restarts while it moves has lost its motors to the restart, and does not get them back in a held start.
 
 What an unseeded pool blocks, by profile (`azos_crypto::seed_policy`; the
 profile is the preset's `ENTROPY_UNSEEDED_FAIL_CLOSED`):
@@ -1177,7 +1234,10 @@ Sources, mixed at boot by `install_entropy`:
 loader's seed, virtio-rng, the TPM and the record on the medium all pass through the host the
 workload is kept apart from. They are mixed there and none counts toward a seed. The CPU instruction
 is credited in every posture, so a machine that has it and nothing else still seeds; the build
-refuses a kernel that waits for a seed (`ENTROPY_UNSEEDED_FAIL_CLOSED`) with no credited source.
+refuses a kernel that waits for a seed (`ENTROPY_UNSEEDED_FAIL_CLOSED`, `SYSIMAGE_PLACE_REQUIRE`,
+`OTA_FLOOR_UNREADABLE_HALT`) with no source credited before the first program (`ENTROPY_CREDITED_AT_BOOT`):
+a ring-3 driver's feed comes too late, and a CPU instruction its extension choice forbids is none. Whether the
+board has the source it allows is only known at boot.
 
 Consumers: the TCP initial-sequence-number secret, DHCP/DNS/SNTP ids and DNS
 source ports, the firewall and NAT hash keys (from the pool when it is seeded), the link keys and nonces, and the
@@ -1348,10 +1408,16 @@ after a record of a class whose loss hides what spyware does (every class but
 the denials and their reports) or after it declared a loss, and at an orderly
 power-off, when records came since the last seal. The urgent seals are at most
 `SEC_LOG_URGENT_PER_DAY` a day, `SEC_LOG_SEAL_URGENT_S` apart, whatever
-triggers them. A refused login triggers none: whoever reaches the device can make
+triggers them. A quarter of them is kept for safety records and no other record gets it. What a program can bring
+about again and again, a drive of a held device or an output that it lets go stale, gets half of that quarter at most, so
+the other half is there for a device that missed its deadline, which stays held until the operator releases it, and for
+what the operator does. The other refusals (a program that is
+refused egress or the microphone can be refused again at once) trigger at most a quarter of the day's seals, so at least half is
+left for the records of what was admitted. Each part is rounded down: with fewer than four seals a day no refusal triggers
+one and nothing is kept. A refused login triggers none: whoever reaches the device can make
 as many as they like, and would spend the seals the other records need. It is
 sealed within `SEC_LOG_SEAL_WAITING_S`, and so is any high-value record that comes
-once the day's urgent seals are spent. Seal `k` commits `data_k = SHA-256(0x02 || boot anchor || nonce
+once the day's urgent seals, or its share of them, are spent. Seal `k` commits `data_k = SHA-256(0x02 || boot anchor || nonce
 || k || counter || through || sink_lost || sink_start || sink_digest || head)` to the backend,
 whose value becomes
 `anchor_k = SHA-256(anchor_{k-1} || data_k)` (what `TPM2_NV_Extend` computes),
@@ -1628,12 +1694,43 @@ was made `wrappable`).
   a flood of them does not rotate a login out. A reason a key login cannot have is `BAD_ARGUMENT`.
 - **An SSH command runs as the user who logged in** with Kconfig `SSHD_USER_SESSION`:
   an admitted key login also opens the server's key session of that user, and
-  `login_grant` (the thirteenth, `WRITE`) arms the one-shot grant of the server's Domain
+  `login_grant` (the thirteenth, `WRITE`) arms the connection task's one-shot grant
   for that user's root before each command, which `SPAWN_F_USER` spends as the console
   login's does. `login_drop` (the fourteenth, `WRITE` or `EXEC`; the login service holds it
   too) drops the armed grant and the session: at the end of a connection and for a spawn
   that failed. The kernel checks that the user is the one of the session the same task
   reported.
+- **What an administrator runs over SSH** (Kconfig `SSHD_ADMIN_TOOLS`): `POWER.ELF`, `OTA.ELF` and
+  `AZPKG.ELF` (`builder::SSH_ADMIN_IMAGES`). A launch grant is not enough for a task of the SSH
+  server's row: the spawn must also spend a login grant (`SPAWN_F_USER`) whose user is an
+  administrator when it starts, a `[login.NAME]` row with `admin = true` whose account the device holds, or
+  the user the device made while no row lists a login, and the session that user's key opened must still be open
+  (a key that is changed or removed ends it). So a plain user, a second start with one grant, a start
+  with none and a server that names an administrator who did not come in are refused, each with an
+  `exec-grant` record (basis 19, or 4 when a spent grant is asked for again). **Limit:** a server that is taken over while an
+  administrator's session is open can use that session, for the orders below and as often as it likes, and can keep it open after the client
+  has left: the kernel does not see the connection, and the session lasts until the thread that opened it ends or the key
+  is changed or removed at the console. The kernel also judges the order in the
+  request (`azos_abi::ssh_orders::judge`): only `shutdown` and `reboot` of the first, `status`, `rollback` and `switch` of the second and what
+  installs, updates or lists of the third are taken, `remove` with Kconfig `SSHD_ADMIN_PKG_REMOVE` (on with the tools) and `admit`
+  with `SSHD_ADMIN_PKG_ADMIT` (off unless chosen), with no word more, and only for a tool that ends with the task that started it
+  (`SPAWN_F_DIE_WITH_PARENT`); the rest is refused with basis 20. The record of a start, admitted or refused, says which
+  `[login.NAME]` row asked for it (0: the user the device made), never a name. A connection that breaks cuts no install in two: the installer goes
+  on with the package it was given, and a switch is one boot record. Without the option the kernel
+  starts none of the three for it. The console's programs are not asked.
+- **The passphrase besides the key** (Kconfig `SSHD_ADMIN_PASSPHRASE`, on above the General level). `ota rollback` and `switch`
+  and `azpkg install`, `remove`, `update`, `upgrade`, `fetch` and `fetch-update` change what the machine runs, and `azpkg admit` is
+  judged with them, so the key alone starts none of
+  them: without the passphrase the spawn is refused with basis 21. The server asks for it as it does for a USB device
+  (`SSHD_USB_APPROVE`): at the prompt of a session with a terminal, not shown, with what was typed ahead dropped.
+  `login_confirm` (the twenty-fourth, `WRITE`) takes a mark of the order (`keystore::order_mark`: the image and its words) and
+  the credential made from the passphrase, spends the
+  grant `login_grant` just armed and, when the kernel finds the credential right, the user an administrator and the session still
+  open, arms one that starts that order once and no other that needs the passphrase. The tries share the
+  count and the lock of the USB answers over SSH, and the console login still opens. A right one is a `login` record with method 10,
+  also when no order follows, and a wrong one a refused one. So a stolen key changes nothing in what the machine runs. **Limit:** a
+  server that is taken over sees the passphrase an administrator types in it, and can use it for as long as it is that user's.
+  Without the option, or without `SSHD_ADMIN_TOOLS`, `login_confirm` tries no passphrase and answers `UNSUPPORTED`.
 - **The kernel verifies the client's signature itself.** `login_prove` (the fifteenth,
   `WRITE`) takes, in a one-page memory object, the client's ssh-ed25519 key, the SSH
   session id and the signature. The kernel rebuilds the RFC 4252 section 7 message for
@@ -1662,7 +1759,7 @@ was made `wrappable`).
 ## Console login
 
 Source: `crates/core/syscall/src/keys.rs` (`login_in`), `crates/core/crypto/src/keystore.rs`
-(`login_public`), `crates/core/sched/src/domain.rs` (the grant, `set_owner_root`),
+(`login_public`), `crates/core/sched/src/domain.rs` (the grant, `begin_login`),
 `crates/core/syscall/src/ushell.rs` (`SPAWN_F_USER`), `userspace/services/logind`,
 `userspace/services/termd/src/{secure,service}.rs`, `userspace/lib/login`,
 `crates/drivers/console/Kconfig.console` (`CONSOLE_LOGIN`), `crates/core/topology/Kconfig.topology` (`LOGIN_*`).
@@ -1683,6 +1780,14 @@ restarts it).
   alone sees it. The user's session ends first, then the server asks for the name and the
   passphrase itself; the shell never reads them and the passphrase is not echoed. The server
   does not own the console's output: a system service may still print over the prompt.
+- **Sound.** Under `CONSOLE_LOCKDOWN` the shell's tools hold no sound of their own. With Kconfig
+  `CONSOLE_LOGIN_SOUND` the row of `TOOLBOX.ELF` lists the call right on the audio server, and the
+  kernel mints it when the program starts only if its Domain is in the session of a person who
+  logged in at the console (`row_seed::in_session`: the login writes how the user was known, and every
+  Domain beneath inherits it). A program started with nobody logged in, or in a session over SSH, gets
+  none; the right goes with the Domain at the logout, and the audio server drops what that program had
+  still posted. Recording asks
+  for the `mic` effect of the program's class, which no login gives.
 - **Credential and record.** The server makes 32 bytes of the line (PBKDF2-HMAC-SHA256). Nothing derived from the passphrase is stored: the
   `[login.NAME]` row lists the public half of an Ed25519 key made from the board's root, the
   user's id and name and the credential (`login_public`), so a verifier is bound to the board. `login_enroll` (`tests/host/logind-tests`) computes it.
@@ -1692,12 +1797,14 @@ restarts it).
   device sector under an HMAC of the board's root (`crates/core/topology/src/first_user.rs`), on the medium before anyone
   is let in; the session starts and from then on that user logs in like any other. The account joins the record as the
   medium holds it, so an erase the boot has not confirmed yet stays undone; a record that does not read whole makes nobody,
-  and a flush the medium cannot confirm leaves the user to log in from the next boot. The first user and every other change
+  and a flush the medium cannot confirm leaves the user to log in from the next boot: the console says so, apart from a user
+  that was not written, and takes no other first user until then. The first user and every other change
   of the two records (the erase of a confirmed boot, the floors) write one at a time, each from what it read: while another
   holds them the console says "not available now" and the person asks again. A user record that cannot be written puts the
   record and then the accounts from before it back, so no entry is left that no record names. The code is 60 bits derived from the
-  board's root: `tools/sign/companion_pin_provision.py --user-code-out` prints it for the label, and the device never shows
-  it. `LOGIN_MAX_FAILURES` wrong codes in a row lock it for `LOGIN_LOCKOUT_S`. The device makes one user; more come from
+  board's root: `tools/sign/companion_pin_provision.py --user-code-out` prints it for the label, and the device does not show
+  it, but for a machine that made its own identity at its first boot: it has no label, so the code is on the trusted plane from the
+  boot until the first user is made, unless a question takes its place. `LOGIN_MAX_FAILURES` wrong codes in a row lock it for `LOGIN_LOCKOUT_S`. The device makes one user; more come from
   the signed topology, whose rows need an id above this one's. A row with the same name takes its place, and
   `erased = true` with its id and name ends it. A board with no root makes no user and its console stays shut. "No user
   yet" is a record too: `tools/sign/companion_pin_provision.py` seals it with the board's secret, and only with it does the
@@ -1705,7 +1812,8 @@ restarts it).
   keeps the console shut until the tool runs again, and the boot says so; so does an image without the login service. Someone
   who kept a copy of the reserved tail from before the first user can put it back. The first user goes on logging in after
   a signed topology enrols others, until one erases it. A signed topology made
-  before this op existed needs `first_user` in the login service's `keys` mask. The same goes for `device_answer`.
+  before this op existed needs `first_user` in the login service's `keys` mask. The same goes for `device_answer`, and for
+  `login_confirm` in the SSH server's mask.
 - **The first user's SSH key.** `keys.ssh_key` (`EXEC`, the login service's mask alone) gives that user one ssh-ed25519 public
   key, replaces it, or removes it with zeros. It spends the grant `keys.login` just armed for the same user, so the
   passphrase is asked again for every change, under the same lock after wrong ones. The key lies in the device sector under
@@ -1719,15 +1827,27 @@ restarts it).
     TPM on a machine that has one. A removal that the TPM counted holds even when the disk failed.
   - *What a change ends.* The kernel's SSH session of the key before it and any proof made with it end at once, so no new
     command starts. The server looks every second and then closes the connection; a command that already runs goes on until
-    then, and a server that does not look leaves it running. The key goes with the account: after the
+    then, and a server that does not look leaves it running. With no key left the server closes its port at that same look,
+    before the connections are over, and opens it again only for a new key. The key goes with the account: after the
     accounts are cleared, a new first user with the same name and number does not have it.
-  - *Records.* Each change and each refusal is a `login` record, written after the disk's answer: an admission only for a
-    change that was kept, and the reason `NotKept` for one that was not. A write that fails is told from one that is not
+  - *Records.* Each change and each refusal is a `key-change` record, written after the disk's answer: an admission only for a
+    change that was kept, and the reason `NotKept` for one that was not. Before the TPM counts the change and the disk is
+    written, the flight recorder keeps, on the disk, that it is about to come. If it cannot, a new key is refused and the one
+    before stays as it was; a removal goes on, because the key may be stolen. If the power fails before the change has its
+    record, the next boot says whether it was made, and when no key logs in any more. A write that fails is told from one that is not
     confirmed: after the first, and when the TPM did not count a removal, the key before the change may count again at the next boot, and
     the console says so.
   - *An old copy of the disk.* The TPM counts the changes (NV counter `0x01500009`, which never goes back, not even when it
-    is undefined and defined again), before the disk is written. A record with another number is no key, so a removed key
-    stays removed when an old copy of the reserved tail comes back, and a power cut between the two leaves no key. A key set
+    is undefined and defined again). A record with another number is no key, so a removed key
+    stays removed when an old copy of the reserved tail comes back. There is room for two records, and a new key takes two
+    counts: the old key is sealed also for the first, the new one for the second, each before its count, so wherever a power cut
+    comes one of the two logs in, and the next boot says whether it is the new one. A removal counts twice as well, because a
+    change that was cut may have left a record for one count ahead. The next boot ends a cut change. It makes a removal. For a key that
+    was not set it counts twice more with the old key kept, so the key it tells as not set opens on no copy of the disk. An end that
+    is not kept is told and tried again at the boot after. While a change is open, whoever holds a copy of the disk from it can bring
+    its new key.
+    A disk that does not take or confirm a write ends the change with the old key in force, so on a disk that never confirms one the
+    old key is removed first and then the new one is set, and the console says so. A key set
     before the machine had its counter opens no more: it is set again. The
     counter is not bound to a PCR, so a key outlives an update; whoever can raise it only ends the key. On a
     machine whose TPM does not work no key logs in and none can be set, and the boot says so; a removal still clears the
@@ -1763,8 +1883,8 @@ restarts it).
     (`NOT_READY`). `tools/sign/device_provision.py --clear-accounts` starts the record again, and with
     it every user's named keys are gone. Volatile keys and the system's own (`owner_root` 0) do not depend on it.
     Someone who can write the medium's reserved tail can restore old copies of the sector.
-- **The grant.** A verified credential arms a one-shot grant on the caller's Domain
-  (`LOGIN_GRANT_TTL_S`), spent by the next `SPAWN_F_USER` spawn: that Domain, and every Domain
+- **The grant.** A verified credential arms a one-shot grant for the calling task
+  (`LOGIN_GRANT_TTL_S`), spent by its next `SPAWN_F_USER` spawn: the child's Domain, and every Domain
   beneath it, is owned by the user's root (its keystore scope). Spent at the start of the
   spawn; without a live grant the spawn is `Denied`.
 - **Records.** Every call is a `login` decision record (`Rule::Login`, method 4): `Admit`

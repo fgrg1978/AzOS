@@ -278,6 +278,24 @@ fn the_x86_vector_stubs_start_with_a_pad_and_fit_their_slot() {
     assert!(t.contains(".equ STUB_ALIGN,    16"), "STUB_ALIGN changed: re-check that endbr64 + the longest stub still fit");
 }
 
+/// A client of a system image enters by a jump through a register, and the image's text is guarded.
+#[test]
+fn program_entries_start_with_a_pad() {
+    for file in ["crates/core/libsys/src/lib.rs", "crates/core/stdrt/src/start.rs"] {
+        let text = read(file);
+        for (isa, pad) in [("x86_64", "endbr64"), ("aarch64", "hint #34")] {
+            let gate = format!("target_arch = \"{isa}\"");
+            let entry = text
+                .split("core::arch::global_asm!(")
+                .zip(text.split("core::arch::global_asm!(").skip(1))
+                .find(|(before, asm)| before.lines().last().is_some_and(|cfg| cfg.contains(&gate)) && asm.contains("\"_azos_entry:\""))
+                .map(|(_, asm)| asm.split("\"_azos_entry:\",").nth(1).unwrap_or("").trim_start())
+                .unwrap_or_else(|| panic!("{file}: no entry for {isa}"));
+            assert!(entry.starts_with(&format!("\"    {pad}\"")), "{file}: the {isa} entry has no pad");
+        }
+    }
+}
+
 #[test]
 fn the_x86_context_switch_resumes_through_a_return_when_ibt_is_on() {
     // Resume is the instruction after `call`, with no ENDBR64, so an indirect jmp is a #CP.

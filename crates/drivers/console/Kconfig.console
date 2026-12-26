@@ -117,6 +117,7 @@ config RECOVERY_CONSOLE
       commands are recovery and diagnosis only: help, mem, uptime,
       security, estop, ls, cat, crash, ota, config, ifconfig, dhcp, swap
       (DRIVER_SWAP), reboot, shutdown, and the two bench tools wcet and bench.
+      ENTROPY_HOLD_CONSOLE is the console of a start held without a seed.
 
       y (default, development builds especially): the kernel creates the
       "recovery" task at boot; it parks until no user shell has the console.
@@ -206,9 +207,10 @@ config LOGIN_MAX_FAILURES
     help
       The `login` op of `keys` counts the consecutive refusals of each
       `[login.NAME]` row (and, in one more counter, of every name the topology
-      does not list). At this many the account is locked for LOGIN_LOCKOUT_S
-      seconds: the op answers DENIED at once, without looking at the
-      credential, and writes a `login` decision record (reason 2). A good
+      does not list), and apart from them those of the passphrase asked over
+      SSH (SSHD_USB_APPROVE). At this many the account is locked there, and
+      only there, for LOGIN_LOCKOUT_S seconds: the op refuses at once,
+      without looking at the credential, and writes a `login` decision record (reason 2). A good
       credential before the limit clears the count. The counters are kept in
       RAM, so a reboot clears them.
 
@@ -226,8 +228,8 @@ config LOGIN_GRANT_TTL_S
     range 1 600
     default 20
     help
-      A credential that verifies arms a one-shot grant on the caller's Domain
-      (the login service); its next SPAWN_F_USER spawn starts the session and
+      A credential that verifies arms a one-shot grant for the calling task
+      (the login service's); its next SPAWN_F_USER spawn starts the session and
       spends it. A grant not spent in this many seconds lapses, so a login
       service that stalls cannot sit on an admitted credential.
 
@@ -271,8 +273,11 @@ config CONSOLE_DEFER_BYTES
 config CONSOLE_TX_IRQ_BUDGET
     int "Console: most bytes one TX interrupt moves to the UART"
     range 16 4096
-    default 256
+    default 16
     help
-      crates/drivers/console/src/uart.rs, TX_IRQ_BUDGET. On a real UART
-      the 16-byte FIFO fills first, so this never binds; under QEMU,
-      which transmits instantly, it is the bound.
+      crates/drivers/console/src/uart.rs, TX_IRQ_BUDGET. The rest of the
+      queued text goes at the next interrupts. On a real UART the 16-byte
+      FIFO fills first, so more never binds; under QEMU, which transmits
+      instantly, it is the bound, and every byte costs exits to the host
+      while the CPU takes no other interrupt. A larger piece prints faster
+      there and holds the disk's and the network's interrupts back longer.

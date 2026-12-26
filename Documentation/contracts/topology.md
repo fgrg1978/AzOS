@@ -45,11 +45,11 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `msi-slot-one-device` | one `msi.<k>` slot driving two devices |
 | `msi-grant-not-transferable` | DUP or TRANSFER of an MSI slot or of a device register while an MSI slot is held |
 | `endpoint-grant-transfer-server-only` | DUP or TRANSFER on a task-hosted endpoint by a row that does not serve it |
-| `keys-grant-masked` | `keys` with every operation; the session operations belong to the SSH and login rows |
+| `keys-grant-masked` | `keys` with every operation; the session and login operations belong to the SSH and login rows |
 | `safety-read-device-not-ring3` | ring-3 registers or line of a device a safety decision reads |
 | `record-objects-designated-rows` | `klog.ring`, `klog.ack` or `klog.sec` on a row not designated for it |
 | `decision-records-readers` | the decision endpoints on a row that is not a named reader or an auditor |
-| `ssh-row-needs-login` | the SSH row with no `[login.NAME]` row, without `CONSOLE_FIRST_USER` |
+| `ssh-row-needs-login` | the SSH row with no key (no `[login.NAME]` row), unless its port stays closed until an administrator adds one at the console (`CONSOLE_FIRST_USER`) |
 | `linux-row-native-only` | agent, mobility, replay or label attributes on a non-native row |
 | `projection-endpoint-reserved` | any grant on a projection endpoint |
 | `input-regions-designated-rows` | the input regions on a row not designated for them |
@@ -63,6 +63,8 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `device-allow-not-on-certifiable` | a `[device_allow.NAME]` row in a certifiable build or the static separation posture |
 | `net-grant-stays` | a network grant (`kind = "net"`) carrying `DUP` or `TRANSFER` |
 | `trace-readers` | a trace grant (`kind = "log"`) past the holder's own Domain on any row but `TRACECTL.ELF` |
+| `ssh-row-starts-no-shell` | a grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF` |
+| `root-directory-named-rows` | a grant on `/` on any row but the ones the table names |
 
 ## 2. Image identity and what an exec costs
 
@@ -86,6 +88,15 @@ What a native spawn reads and hashes, by case (`spawn_path_ex`, `read_image`, `i
 | Bounce miss | no digest known, image up to `EXEC_BOUNCE_KB` | once | once, in the same pass | one bounce buffer |
 | Stream miss | no digest known, image over `EXEC_BOUNCE_KB` and up to `EXEC_STREAM_MAX_MB` | twice: once to identify, once to load | twice | one bounce buffer |
 
+A streamed image is judged before it is read whole, by the start of its file (`crates/core/image/src/image_head.rs`): its
+headers and its notes. The first 4096 bytes are read, and more when a note ends past them, up to half of `EXEC_BOUNCE_KB`. A
+note that ends past that, or past the end of the file, refuses the image: it may name a system image. The load lays the
+judged bytes over what it reads again, so the digest covers the bytes that were judged and those are the ones that run. The
+build keeps the headers and the notes of its own programs in the first 4096 bytes, which every `EXEC_BOUNCE_KB` reads:
+`tools/image/sysimage_pack.py` places the note that names a system image there, and `tools/lint/elf_relocs.py` refuses a
+program that ends them later. The console says why an image is refused (`[EXEC] image REFUSED: ...`) and which program it was
+(`[SPAWN] REFUSED: NAME -- its image does not load`).
+
 An image over `EXEC_STREAM_MAX_MB` is refused with `NoMemory`. A spawn that finds every bounce buffer taken waits for
 one; the bytes are billed to the spawning Domain while it holds the buffer, and the buffer is zeroed before another
 Domain takes it. With `EXEC_IMAGE_CACHE_KB` at 0, or while `USER_ASLR` moves images, only the digest cache remains and
@@ -104,10 +115,11 @@ program is a row the manager starts from the plan it reads.
   servers to be up to be started, and the manager does not wait for a first accept. If a server exits before its first
   accept, the manager restarts it by the strategy of its row and a call in flight receives the drain code; it does not hang.
 - **`settled`.** Once, when nothing is waiting to start and nothing is stopping, the manager prints
-  `[compmgr] settled started=N dormant=D blocked=B unstartable=U of=T`, and ` pending=P` when deferred rows still wait.
+  `[compmgr] settled started=N dormant=D blocked=B unstartable=U of=T`, and ` pending=P` when deferred rows still wait
+  and ` unneeded=N` when a row has nothing to do on this boot (`VMMD.ELF` with no guest declared).
   `blocked` counts rows whose dependencies are not met, `unstartable` the rows left out of the plan or down (an image missing
   from the volume) and `dormant` the lazy rows that start on their first call. A boot is complete when `blocked` and
-  `unstartable` are 0 and `started + dormant` is `of`.
+  `unstartable` are 0 and `started + dormant + unneeded` is `of`.
 - **`install`.** A row is `required` (its image is on the volume; a missing one is recorded, the row is left out of the
   plan and the build reacts) or `deferred` (it waits for a package whose signer or digest the row names in `filled_by`;
   its dependents are blocked as pending, not failed). The static postures admit no deferred row.

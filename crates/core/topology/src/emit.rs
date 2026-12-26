@@ -242,6 +242,7 @@ pub fn emit_caps<W: Write>(topo: &Topology<'_>, binding: &Binding, out: &mut W) 
         if t.kmem_kib != 0 { writeln!(out, "kmem_kib = {}", t.kmem_kib)?; }
         if let Some(p) = t.principal { writeln!(out, "principal = \"{}\"", p.as_str())?; }
         if t.requests_apart { writeln!(out, "requests_apart = true")?; }
+        if t.threads_apart { writeln!(out, "threads_apart = true")?; }
         if t.security_boundary { writeln!(out, "security_boundary = true")?; }
         if t.partition_id != 0 { writeln!(out, "partition_id = {}", t.partition_id)?; }
         if t.time_protection { writeln!(out, "time_protection = true")?; }
@@ -641,6 +642,7 @@ pub fn first_difference(a: &Topology<'_>, b: &Topology<'_>) -> Option<&'static s
         if x.kmem_kib != y.kmem_kib { return Some("task kmem_kib"); }
         if x.principal != y.principal { return Some("task principal"); }
         if x.requests_apart != y.requests_apart { return Some("task requests_apart"); }
+        if x.threads_apart != y.threads_apart { return Some("task threads_apart"); }
         if x.security_boundary != y.security_boundary { return Some("task security_boundary"); }
         if x.partition_id != y.partition_id { return Some("task partition_id"); }
         if x.time_protection != y.time_protection { return Some("task time_protection"); }

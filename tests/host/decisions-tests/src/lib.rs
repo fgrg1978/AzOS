@@ -393,6 +393,22 @@ mod tests {
         assert_eq!(lookup(ids[1]).map(|p| p.verdict), Some(Verdict::Refuse as u8));
     }
 
+    /// Mutant `key-change-not-durable`.
+    #[test]
+    fn made_key_change_is_held() {
+        use azos_decision::numbers::{record_key_change, KeyAct, KeyWhy};
+        use azos_decision::{lookup, query, total, Filter};
+        let _g = guard();
+        let t0 = total();
+        record_key_change(KeyAct::SshKeySet, 3, 0xA1, KeyWhy::Made);
+        record_key_change(KeyAct::ChainAdd, 4, 0xB2, KeyWhy::FoundNotMade);
+        let mut ids = [0u64; 8];
+        assert_eq!(query(&Filter { after: t0, ..Filter::ANY }, &mut ids), 2);
+        let said = |id| lookup(id).map(|p| (p.rule, p.verdict, p.subject, p.n));
+        assert_eq!(said(ids[0]), Some((Rule::KeyChange as u8, Verdict::Admit as u8, 3, [5, 0xA1, 0])));
+        assert_eq!(said(ids[1]), Some((Rule::KeyChange as u8, Verdict::Refuse as u8, 4, [1, 0xB2, 6])));
+    }
+
     /// `why` explains a refusal the kernel recorded, with no ring and no file in between.
     /// **Canary.** Stop `durable` storing into the journal: the chain is
     /// "not held", red.
@@ -508,7 +524,7 @@ mod tests {
         // 1 kHz timebase, "now" = 5000 ticks = 5 s since boot.
         azos_decision::set_clock(|| 5_000, 1_000);
         assert_eq!(azos_decision::ticks_to_tai_ns(2_000), 2_000_000_000, "no offset yet: since boot");
-        azos_decision::set_tai_offset(|_| TAI_OFFSET_NS);
+        azos_decision::set_tai_offset(|_| Some(TAI_OFFSET_NS));
         assert_eq!(azos_decision::ticks_to_tai_ns(2_000), 2_000_000_000 + TAI_OFFSET_NS);
         assert_eq!(azos_decision::ticks_to_tai_ns(0), 0, "0 stays \"no clock when written\"");
         azos_decision::record(Rule::DeadlineAdmission, Verdict::Refuse, 5151, [1, 2, 3]);
@@ -865,6 +881,7 @@ mod tests {
             (Rule::SensorFault, 121, "sensor-fault"),
             (Rule::PcieError, 122, "pcie-error"),
             (Rule::SysimagePlace, 123, "sysimage-place"),
+            (Rule::KeyChange, 124, "key-change"),
         ];
         assert!(azos_decision::RULES.len() >= all.len(), "a pinned rule lost its entry");
         for &(rule, num, name) in all {
@@ -1233,6 +1250,7 @@ mod login_lines {
             (Rule::EnvelopeOta, C::Update),
             (Rule::PackageInstall, C::Update),
             (Rule::KeyRotation, C::Update),
+            (Rule::KeyChange, C::Update),
             (Rule::BootMetaRepair, C::Update),
             (Rule::Login, C::Login),
             (Rule::UsbAuthorize, C::Usb),

@@ -8,6 +8,7 @@ use super::bootinfo::{
 };
 
 pub use azos_uefi::acpi::GUID_ACPI20;
+pub use azos_uefi::disk::{boot_disk, BootPath};
 pub use azos_uefi::map::*;
 pub use azos_uefi::screen::{gop, gop_range, GopInfo};
 
@@ -106,70 +107,6 @@ pub struct Extras {
     /// SHA-256 of the embedded kernel as the application carries it (`efi_payload.py`), before it ran.
     pub image_sha256: [u8; 32],
     pub boot: BootPath,
-}
-
-/// Steps of a [`BootPath`] kept.
-pub const PCI_STEPS: usize = 4;
-
-/// The partition the application was loaded from.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct BootPath {
-    /// GPT GUID as on the medium. Zero: the firmware names none.
-    pub partition: [u8; 16],
-    /// Device and function of each PCI step from the root bridge to the disk's controller.
-    pub pci: [[u8; 2]; PCI_STEPS],
-    /// 0 when the path has none, has more, or starts at another root bridge than the first.
-    pub steps: u32,
-    /// The disk's port on a SATA HBA, plus one. 0: not a SATA disk, or one behind a port multiplier.
-    pub sata: u32,
-}
-
-/// Nodes of a device path looked at. A partition's path is far shorter.
-const PATH_NODES: usize = 32;
-
-/// What a device path says of a GPT partition. `at` reads one byte of the path. `None` for a path with no partition (a network boot, a bare medium), or one of an MBR disk.
-pub fn path_partition(mut at: impl FnMut(usize) -> u8) -> Option<BootPath> {
-    const END: u8 = 0x7F;
-    // (type, subtype, length): UID at 8; function at 4, device at 5; signature at 24, its type at 41 (2: a GUID).
-    const ACPI: (u8, u8, usize) = (2, 1, 12);
-    const PCI: (u8, u8, usize) = (1, 1, 6);
-    const HARD_DRIVE: (u8, u8, usize) = (4, 1, 42);
-    // HBA port at 4, port multiplier's at 6 (0xFFFF: none).
-    const SATA: (u8, u8, usize) = (3, 0x12, 10);
-    let mut path = BootPath::default();
-    let mut first_root = false;
-    let mut steps = 0;
-    let mut node = 0;
-    for _ in 0..PATH_NODES {
-        let (ty, sub) = (at(node), at(node + 1));
-        let len = u16::from_le_bytes([at(node + 2), at(node + 3)]) as usize;
-        if ty == END || len < 4 {
-            return None;
-        }
-        match (ty, sub, len) {
-            ACPI => first_root = (0..4).all(|i| at(node + 8 + i) == 0),
-            PCI => {
-                if let Some(step) = path.pci.get_mut(steps) {
-                    *step = [at(node + 5), at(node + 4)];
-                }
-                steps += 1;
-            }
-            SATA => {
-                let mut word = |i| u16::from_le_bytes([at(node + i), at(node + i + 1)]);
-                let (port, multiplier) = (word(4), word(6));
-                path.sata = if port != 0xFFFF && multiplier == 0xFFFF { port as u32 + 1 } else { 0 };
-            }
-            HARD_DRIVE => {
-                path.partition = core::array::from_fn(|i| at(node + 24 + i));
-                path.steps = if first_root && steps <= PCI_STEPS { steps as u32 } else { 0 };
-                return (at(node + 41) == 2 && path.partition != [0; 16]).then_some(path);
-            }
-            _ => {}
-        }
-        node += len;
-    }
-    None
 }
 
 /// One reserved loader page, starting with the existing PVH header.

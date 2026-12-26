@@ -74,7 +74,7 @@ fn append() -> bool {
 }
 
 /// What write-back queued goes out, the frees held for a flush too.
-fn settle() {
+pub(super) fn settle() {
     for _ in 0..8 {
         if fat32::fat32_writeback_dirty().0 == 0 { break; }
         let _ = fat32::fat32_writeback_now();
@@ -158,7 +158,7 @@ fn is_new(seen: &mut HashSet<u64>, img: &[u8]) -> bool {
     seen.insert(h.finish())
 }
 
-fn pending(img: &[u8]) -> bool {
+pub(super) fn pending(img: &[u8]) -> bool {
     let j = &img[fat32::JOURNAL_SECTOR as usize * SECTOR..][..SECTOR];
     j[..4] == *b"JRNL" && j[4] == 1
 }

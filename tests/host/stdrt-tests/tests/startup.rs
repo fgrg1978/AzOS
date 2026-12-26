@@ -105,15 +105,3 @@ fn unreadable_block_refused() {
     assert_eq!(refused.map(|b| b.is_some()), Err(azos_abi::exit_note::EXIT_STARTUP_REFUSED));
     assert_eq!(startup::startup_at(0, &mut [], |_, _| &[]).map(|b| b.is_some()), Ok(false));
 }
-
-/// Every call branches through the base the block names.
-#[test]
-fn vdso_base_from_block() {
-    let mut region = Box::new(Region([0; 512]));
-    let base = region.0.as_ptr() as u64;
-    let moved = 0x4000_0000u64;
-    layout_startup(&mut region.0, base, b"", 0, b"", 0, &[], moved, 32).expect("layout");
-    // SAFETY: the block lies in `region`, alive for the whole test.
-    unsafe { startup::adopt_vdso(base as usize) };
-    assert_eq!(azos_abi::vdso::user_base() as u64, moved);
-}

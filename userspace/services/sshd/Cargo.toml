@@ -37,6 +37,7 @@ sshd-unseeded-canary = []
 [dependencies]
 azos_libsys = { path = "../../../crates/core/libsys" }
 azos_inspect_lib = { path = "../../lib/inspect" }
+azos_login = { path = "../../lib/login" }
 azos_abi = { path = "../../../crates/core/abi" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_crypto = { path = "../../../crates/core/crypto" }

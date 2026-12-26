@@ -1109,7 +1109,10 @@ pub const NET_LISTEN: u16 = op(CapKind::Net, CLASS_LISTEN, 2);
 pub const NET_DGRAM: u16 = op(CapKind::Net, CLASS_DGRAM, 3);
 /// The node's IPv4 address, as a big-endian word. Needs `READ` on the authority: an address identifies the node.
 pub const NET_GETIP: u16 = op(CapKind::Net, CLASS_READ, 4);
-/// Take one established connection of a listener (`READ`) as a new stream. `Again`: none waits.
+/// Take one established connection of a listener (`READ`) as a new stream. `Again`: none waits. The reply word is a tag of the
+/// network of the peer (its IPv4 address, or the first 64 bits of its IPv6 one), for a server that shares its places among those who
+/// dial: equal for one network, for one program, until the next boot. It does not tell the address, and another program gets another
+/// tag. 0: the peer is gone already, or the random pool has no seed yet.
 pub const NET_ACCEPT: u16 = op(CapKind::Net, CLASS_NET, 5);
 /// Send `w1` bytes at `w0` on a stream (`WRITE`), as [`NODE_SEND`] does.
 pub const NET_SEND: u16 = op(CapKind::Net, CLASS_NET, 6);

@@ -555,8 +555,9 @@ CARGO_ELF_DEPS_userspace/services/install := $(wildcard \
     crates/core/rings/src/*.rs crates/core/rings/src/lib.rs crates/core/rings/src/region/*.rs crates/core/rt-core/Cargo.toml \
     crates/core/rt-core/src/*.rs crates/core/rt-core/src/lib.rs crates/drivers/api/Cargo.toml crates/drivers/api/src/*.rs \
     crates/drivers/api/src/lib.rs rust-toolchain.toml userspace/.cargo/config.toml userspace/lib/install/Cargo.toml \
-    userspace/lib/install/src/*.rs userspace/lib/install/src/lib.rs userspace/services/install/Cargo.lock userspace/services/install/Cargo.toml \
-    userspace/services/install/src/*.rs userspace/services/install/src/main.rs \
+    userspace/lib/install/src/*.rs userspace/lib/install/src/lib.rs userspace/lib/login/Cargo.toml userspace/lib/login/src/*.rs \
+    userspace/lib/login/src/lib.rs userspace/services/install/Cargo.lock userspace/services/install/Cargo.toml userspace/services/install/src/*.rs \
+    userspace/services/install/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/logd := $(wildcard \
@@ -886,9 +887,10 @@ CARGO_ELF_DEPS_userspace/services/sshd := $(wildcard \
     crates/core/rt-core/src/lib.rs rust-toolchain.toml third_party/patches/sunset/Cargo.toml third_party/patches/sunset/build.rs \
     third_party/patches/sunset/src/*.rs third_party/patches/sunset/src/lib.rs userspace/.cargo/config.toml userspace/lib/coreutils/Cargo.lock \
     userspace/lib/coreutils/Cargo.toml userspace/lib/coreutils/src/*.rs userspace/lib/coreutils/src/lib.rs userspace/lib/inspect/Cargo.lock \
-    userspace/lib/inspect/Cargo.toml userspace/lib/inspect/src/*.rs userspace/lib/inspect/src/lib.rs userspace/lib/random-hook/Cargo.toml \
-    userspace/lib/random-hook/src/*.rs userspace/lib/random-hook/src/lib.rs userspace/services/sshd/Cargo.lock userspace/services/sshd/Cargo.toml \
-    userspace/services/sshd/build.rs userspace/services/sshd/src/*.rs userspace/services/sshd/src/main.rs \
+    userspace/lib/inspect/Cargo.toml userspace/lib/inspect/src/*.rs userspace/lib/inspect/src/lib.rs userspace/lib/login/Cargo.toml \
+    userspace/lib/login/src/*.rs userspace/lib/login/src/lib.rs userspace/lib/random-hook/Cargo.toml userspace/lib/random-hook/src/*.rs \
+    userspace/lib/random-hook/src/lib.rs userspace/services/sshd/Cargo.lock userspace/services/sshd/Cargo.toml userspace/services/sshd/build.rs \
+    userspace/services/sshd/src/*.rs userspace/services/sshd/src/main.rs \
 )
 
 CARGO_ELF_DEPS_userspace/services/termd := $(wildcard \

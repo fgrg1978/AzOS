@@ -6,10 +6,7 @@ config DRV_PS2
     # cargo-feature: ps2
     bool "PS/2 keyboard and mouse (i8042 controller, PC)"
     depends on ARCH_X86_64
-    default n if PRESET_MICROVM
-    default n if HWCLASS_EMBEDDED
-    default n if USE_ROBOT || USE_INDUSTRIAL || USE_AUTOMOTIVE
-    default y
+    default y if USE_ATTENDED && !HWCLASS_EMBEDDED
     help
       Kernel feature `ps2` (crates/drivers/input/src/ps2.rs over the pure
       controller, scancode and packet code beside it, wired by
@@ -28,8 +25,8 @@ config DRV_PS2
       published into the ring shared with virtio-input, which the ring-3
       terminal server drains. IRQ1 and IRQ12 arrive through
       the IOAPIC (the MADT overrides honoured) on the boot CPU. Default y
-      except for the Robot and Industrial domains, which are not machines
-      with a keyboard, and for a small board (HWCLASS_EMBEDDED). A USB keyboard reaches this driver only through
+      where a person may sit at the machine (USE_ATTENDED), but not on a
+      small board (HWCLASS_EMBEDDED). A USB keyboard reaches this driver only through
       the firmware's legacy PS/2 emulation, which the same FADT flag
       announces; the native USB keyboard is the USB_HID driver, which ends
       in the same two rings. n: the boot wiring and the interrupt arm are

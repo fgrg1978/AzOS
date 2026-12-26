@@ -77,6 +77,9 @@ The reset path prints a panic message only when it is a literal. A kernel stack 
 `kernel stack overflow` and the next line carries `pc`, `sp`, the stack slot below which `sp` fell, and the fault address;
 `pc` goes to `addr2line` or gdb's `info symbol`.
 
+After a panic no kernel line waits for the console lock, because the code that panicked may hold it. A line that finds it
+busy goes straight to the device, and output still buffered at that point can be missing from the log.
+
 ## After a hang
 
 Stop the CPUs (`Ctrl-C` in gdb, `process interrupt` in lldb), then in this order:

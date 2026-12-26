@@ -70,7 +70,8 @@ pub trait Pager {
 fn file_err(e: PagedError) -> KernelError {
     match e {
         PagedError::Io(_) => KernelError::IoError,
-        PagedError::Obj(MemObjError::NoMem | MemObjError::Busy) => KernelError::OutOfMemory,
+        PagedError::Obj(MemObjError::NoMem) => KernelError::OutOfMemory,
+        PagedError::Obj(MemObjError::Busy) => KernelError::Busy,
         PagedError::Obj(_) => KernelError::NotMapped,
     }
 }
@@ -144,13 +145,13 @@ static MARKER_WAIT: azos_sync::waitqueue::WaitQueue = azos_sync::waitqueue::Wait
 /// Only that store's end replaces the marker.
 static TICKET: AtomicU32 = AtomicU32::new(1);
 azos_common::ro_hook! {
-    /// What a fault that restored a marked page does for the accounting, once it
-    /// installed the page (see [`set_restore_hook`]).
-    static RESTORE_HOOK: fn(usize);
+    /// Charges the Domain in a slot for the page a fault restored, once it is
+    /// installed. Called with the pool's lock held (see [`set_restore_hook`]).
+    static RESTORE_HOOK: fn(usize) -> bool;
 }
 
-/// `mm` cannot name the scheduler. Unset, a restore charges nothing.
-pub fn set_restore_hook(f: fn(usize)) {
+/// `mm` cannot name the scheduler. Unset, a restore charges nothing. `f` answers whether a Domain was charged.
+pub fn set_restore_hook(f: fn(usize) -> bool) {
     RESTORE_HOOK.set(f);
 }
 
@@ -183,8 +184,8 @@ fn lease_hold(lease: u32, op: LeaseOp) {
 }
 
 azos_common::ro_hook! {
-    /// What a restore of a shared object's page does once its charge is made
-    /// (the object's hold makes it): back off a Domain at its limit.
+    /// What a restore does once its charge is made (for a shared object's page
+    /// the object's hold makes it): back off a Domain at its limit.
     static RESTORE_WAIT_HOOK: fn(usize);
 }
 
@@ -199,10 +200,8 @@ fn restore_wait(owner: usize) {
     }
 }
 
-fn restore_hook(owner: usize) {
-    if let Some(f) = RESTORE_HOOK.get() {
-        f(owner);
-    }
+fn restore_hook(owner: usize) -> bool {
+    RESTORE_HOOK.get().is_some_and(|f| f(owner))
 }
 
 
@@ -226,6 +225,14 @@ pub fn zpool_stats() -> zpool::Stats {
         return empty;
     }
     with_pool(|p| p.stats())
+}
+
+/// Pages of the Domain in table slot `owner` that are in the pool or on swap.
+pub fn stored_pages(owner: usize) -> u32 {
+    if !zpool::ENABLED || ZSTORED.load(Ordering::Relaxed) == 0 {
+        return 0;
+    }
+    with_pool(|p| p.pages_of(owner))
 }
 
 // Full segments go to the swap partition. The sleeping mutex covers seal, open
@@ -687,10 +694,43 @@ fn zpool_restore_once(obj: u64, pg: u64, kind: PageMarker, gen: Option<u32>, las
 /// The restored frame of the page at `va` is installed: drop the compressed
 /// copy `gen` named. Keyed to that copy, not to the address: if the reclaimer
 /// already stored the installed frame again, the new copy is the page's only
-/// one and stays.
-fn zpool_release(space: usize, va: usize, gen: u32) {
-    let (obj, pg) = zkey(space, va);
-    with_pool(|p| p.remove_if(obj, pg, gen));
+/// one and stays. The frame is charged in the same hold of the pool's lock, which
+/// [`payer_joins`] takes too: to the Domain that pays now, not the `owner` the pool named before the install.
+fn zpool_release(space: SpaceRef, va: usize, gen: u32, owner: usize) {
+    let (obj, pg) = zkey(space.key(), va);
+    let (payer, own) = with_pool(|p| {
+        let payer = p.take_back(obj, pg, gen).unwrap_or_else(|| p.payer_now(owner));
+        (payer, restore_hook(payer))
+    });
+    if own {
+        space.bill_restored();
+    }
+    restore_wait(payer);
+}
+
+/// Index entries one hold of the pool's lock looks at in [`take_over_pages`].
+const TAKE_OVER_STEP: usize = 64;
+
+/// The last task of the Domain in slot `from` joins the one in slot `to`: `join` moves it. A page that comes back is charged to
+/// `from` before the move or to `to` after it. [`take_over_pages`] must follow before `from` is another Domain's.
+/// The caller holds no lock of this module, and no storm of `from` runs.
+pub fn payer_joins<R>(from: usize, to: usize, join: impl FnOnce() -> R) -> R {
+    if !zpool::ENABLED {
+        return join();
+    }
+    with_pool(|p| {
+        p.payer_leaves(from, to);
+        join()
+    })
+}
+
+/// The stored pages of the Domain that left ([`payer_joins`]) go into the ledgers of the one it joined, a few in each hold of the
+/// pool's lock. With none stored it is one look.
+pub fn take_over_pages() {
+    let mut at = Some(0).filter(|_| zpool::ENABLED);
+    while let Some(i) = at {
+        at = with_pool(|p| p.take_over(i, TAKE_OVER_STEP));
+    }
 }
 
 /// Host suites only: how many stores and bookings have ended ([`MARKER_SEQ`]).

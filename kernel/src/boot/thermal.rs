@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The board clock and the task that ticks [`Runtime`].
 //!
-//! Clocks are Kconfig `ENERGY` (feature `energy`). Zones are Kconfig `THERMAL` (feature `thermal`): the device tree's `thermal-zones`, or on x86_64 the package zone from `THERMAL_X86_PASSIVE_C` / `THERMAL_X86_HOT_C` / `THERMAL_X86_CRITICAL_C` / `THERMAL_X86_POLL_MS`. No zone is a runtime over [`azos_thermal::runtime::NoSensor`]. Sensors (`sfctemp`, the K1 `TSEN`, the x86 package sensor) need `THERMAL`. Clocks need `ENERGY`. The Pi mailbox is both, bound with `ENERGY` (Kconfig `RPI_FIRMWARE`).
+//! Clocks are Kconfig `ENERGY` (feature `energy`). Zones are Kconfig `THERMAL` (feature `thermal`): the device tree's `thermal-zones`, or on x86_64 the package zone from `THERMAL_X86_PASSIVE_C` / `THERMAL_X86_HOT_C` / `THERMAL_X86_CRITICAL_C` / `THERMAL_X86_POLL_MS`. No zone is a runtime over [`azos_thermal::runtime::NoSensor`]. Sensors (`sfctemp`, the K1 `TSEN`, the x86 package sensor) need `THERMAL`. Clocks need `ENERGY`. The Pi mailbox is both, bound with either option (Kconfig `RPI_FIRMWARE`).
 //! A board with neither (QEMU) builds no runtime and no task (invariant I4). On the K1 the rail moves before the clock going up and the clock before the rail going down (`opp-microvolt`). That I2C must not run under a spin lock (`LOCK_MAX_HOLD_US`), so the tick takes [`STATE`] out (`thermal/status` says `ticking`). Each choice for a domain the board can move is answered within `ENERGY_APPLY_DEADLINE_MS`. The task runs on the lowest CPU outside `RCU_NOCBS_CPUS` and `isolcpus` and never touches a timer a real-time task owns. No channel carries a kernel-originated degrade level to the power service (Kconfig `THERMAL`).
 //! `thermal-smoke` uses [`azos_thermal::fake::FakeBoard`] (`kernel/src/smokes/thermal_smoke.rs`).
 
@@ -13,7 +13,7 @@ compile_error!("THERMAL on the VisionFive 2 needs SOC_FRAMEWORKS: the CPU clock 
 use azos_devif::sensor::instance;
 // arch-only: x86 has a package sensor, while the other ISAs need a board sensor.
 #[cfg(any(
-    feature = "thermal-smoke",
+    feature = "thermal-watch-smoke",
     feature = "rpi-firmware",
     all(feature = "thermal", any(feature = "starfive", feature = "soc-k1", target_arch = "x86_64")),
 ))]
@@ -44,15 +44,15 @@ enum Board {
     // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
     // The gate row builds the fake board instead, and never constructs this one.
     #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
-    #[cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke constructs the fake board"))]
+    #[cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke constructs the fake board"))]
     Rpi { sensors: u32 },
     /// x86_64: `sensed` is false with no `THERMAL` or when the probe finds no package sensor. `pc` is the level request and energy meter.
     // arch-only: MSRs and CPUID are x86; the gate row builds the fake board instead
     // and never constructs this one.
-    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
     X86 { sensed: bool, pc: azos_thermal::x86::X86Pstate },
     /// QEMU gate row: a scripted temperature and a clock that remembers.
-    #[cfg(feature = "thermal-smoke")]
+    #[cfg(feature = "thermal-watch-smoke")]
     Fake(Joined<ClassSensors, azos_thermal::fake::FakeBoard>),
 }
 
@@ -67,9 +67,9 @@ impl Board {
             #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
             Board::Rpi { .. } => "rpi",
             // arch-only: as the variant.
-            #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+            #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
             Board::X86 { .. } => "x86",
-            #[cfg(feature = "thermal-smoke")]
+            #[cfg(feature = "thermal-watch-smoke")]
             Board::Fake(_) => "fake",
             // A build with no board object (QEMU without the row) has no variant to name. The state is never populated.
             #[allow(unreachable_patterns, reason = "the fallback covers builds without a VF2, K1, Pi, x86 or thermal-smoke board")]
@@ -85,7 +85,7 @@ type Fans = super::fan::BoardFans;
 type Fans = ();
 
 #[cfg(feature = "fan")]
-#[cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke supplies its own fan state"))]
+#[cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke supplies its own fan state"))]
 const NO_FANS: Fans = super::fan::BoardFans::NONE;
 #[cfg(not(feature = "fan"))]
 const NO_FANS: Fans = ();
@@ -96,8 +96,8 @@ const NO_FANS: Fans = ();
         all(feature = "starfive", feature = "soc"),
         all(feature = "soc-k1", feature = "spacemit"),
         all(target_arch = "aarch64", feature = "rpi-firmware"),
-        all(target_arch = "x86_64", not(feature = "thermal-smoke")),
-        feature = "thermal-smoke"
+        all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")),
+        feature = "thermal-watch-smoke"
     )),
     expect(dead_code, reason = "a build without a board backend has no runtime to tick")
 )]
@@ -135,7 +135,7 @@ static TICKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool:
 
 // arch-only: x86 has a package sensor, while the other ISAs need a board sensor.
 #[cfg(any(
-    feature = "thermal-smoke",
+    feature = "thermal-watch-smoke",
     feature = "rpi-firmware",
     all(feature = "thermal", any(feature = "starfive", feature = "soc-k1", target_arch = "x86_64")),
 ))]
@@ -186,10 +186,10 @@ mod temperatures {
     }
 }
 
-#[cfg(feature = "thermal-smoke")]
+#[cfg(feature = "thermal-watch-smoke")]
 struct FakeChip;
 
-#[cfg(feature = "thermal-smoke")]
+#[cfg(feature = "thermal-watch-smoke")]
 impl SensorChip for FakeChip {
     fn read(&self) -> Result<Sample, ReadError> {
         reading(azos_thermal::fake::FakeSensor::new(crate::smokes::thermal_smoke::temp).read_mdeg(0))
@@ -199,7 +199,7 @@ impl SensorChip for FakeChip {
     }
 }
 
-#[cfg(feature = "thermal-smoke")]
+#[cfg(feature = "thermal-watch-smoke")]
 static FAKE_SENSOR: Sensor = Sensor::new(&sensor_class::TEMPERATURE_CHANNELS, Source::Chip(&FakeChip));
 
 // The largest board's sensors must fit the class: the K1's five channels after the board's own.
@@ -375,7 +375,7 @@ impl SensorChip for RpiChip {
 
 // arch-only: as the type.
 #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware"))]
-#[cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke registers its scripted sensor instead of the Pi sensor"))]
+#[cfg_attr(feature = "thermal-watch-smoke", expect(dead_code, reason = "the thermal smoke registers its scripted sensor instead of the Pi sensor"))]
 static RPI_SENSOR: Sensor = Sensor::new(&sensor_class::TEMPERATURE_CHANNELS, Source::Chip(&RpiChip));
 
 /// The ARM clock, moved through the firmware one request at a time.
@@ -395,8 +395,8 @@ impl azos_energy::opp::OppActuator for RpiClock {
 
 /// Build the runtime after `install_energy` and the hwbus probes. With `THERMAL`, over the zones at `dtb_ptr` (x86_64: the package zone from Kconfig). Otherwise a runtime with no zone, for the clock alone. Does nothing, and says why, when the board has neither.
 pub(crate) fn install(dtb_ptr: usize) {
-    let model = azos_sched::energy::model();
-    #[cfg(feature = "thermal-smoke")]
+    let model = model();
+    #[cfg(feature = "thermal-watch-smoke")]
     {
         let _ = dtb_ptr;
         // The boot OPP is left unknown, so the governor's first request always reaches the fake clock, whichever OPP it names.
@@ -413,13 +413,16 @@ pub(crate) fn install(dtb_ptr: usize) {
         publish(rt, board, fans, "fixture zone, scripted temperature");
     }
     // arch-only: x86_64 has no device tree; its zone comes from Kconfig.
-    #[cfg(all(not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+    #[cfg(all(not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
     {
         let _ = dtb_ptr;
         install_x86(model);
     }
-    #[cfg(all(not(feature = "thermal-smoke"), not(target_arch = "x86_64")))]
+    #[cfg(all(not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
     {
+        // arch-only: a Pi without ENERGY still needs the validated mailbox for temperature.
+        #[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "energy")))]
+        let _ = crate::entry::aarch64::ext::rpi_mbox::enable_from_tree(dtb_ptr);
         let dt = zones_of(dtb_ptr);
         let Some((rt, r, board)) = board_runtime(dt.as_ref(), model, dtb_ptr) else {
             match &dt {
@@ -443,7 +446,7 @@ pub(crate) fn install(dtb_ptr: usize) {
 }
 
 /// Thermal zones at `dtb_ptr`, CPUs renumbered to the logical ones. `None` (and why, on the console) when there is no tree, it cannot be read, or it declares no zone.
-#[cfg(all(feature = "thermal", not(feature = "thermal-smoke"), not(target_arch = "x86_64")))]
+#[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
 fn zones_of(dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
     if dtb_ptr == 0 {
         kprintln!("[THERMAL] no device tree: no thermal zone");
@@ -474,7 +477,7 @@ fn zones_of(_dtb_ptr: usize) -> Option<azos_dtb::DtThermal> {
 // aarch64 build with the Raspberry Pi firmware, a riscv64 build with the
 // VisionFive 2 or the K1.
 #[cfg(all(
-    not(feature = "thermal-smoke"),
+    not(feature = "thermal-watch-smoke"),
     any(
         target_arch = "x86_64",
         all(target_arch = "aarch64", feature = "rpi-firmware"),
@@ -504,7 +507,7 @@ fn runtime(
 
 /// x86_64: with `THERMAL`, probe the package sensor from CPUID and build its zone from Kconfig. Pair that, or nothing, with the level request and the energy meter.
 // arch-only: MSRs and CPUID are x86.
-#[cfg(all(not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+#[cfg(all(not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
 fn install_x86(model: &azos_energy::EnergyModel) {
     use azos_thermal::x86::{boot_khz, Perf, X86Pstate};
     use crate::entry::x86_64::ext::thermal_hw;
@@ -546,12 +549,12 @@ fn install_x86(model: &azos_energy::EnergyModel) {
 
 /// The package sensor the probe found.
 // arch-only: MSRs and CPUID are x86.
-#[cfg(all(feature = "thermal", not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+#[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
 static X86_KIND: SpinLock<Option<azos_thermal::x86_sensor::Kind>> = SpinLock::new(None);
 
 /// The package sensor as a sensor instance.
 // arch-only: MSRs and CPUID are x86.
-#[cfg(all(feature = "thermal", not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+#[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
 static X86_PACKAGE: Sensor = {
     struct X86PackageChip;
 
@@ -572,12 +575,12 @@ static X86_PACKAGE: Sensor = {
 
 /// The instance of the package sensor.
 // arch-only: as the type.
-#[cfg(all(feature = "thermal", not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+#[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
 static X86_INSTANCE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(NO_INSTANCE);
 
 /// The package sensor and its zone, from `THERMAL_X86_PASSIVE_C` / `THERMAL_X86_HOT_C` / `THERMAL_X86_CRITICAL_C` / `THERMAL_X86_POLL_MS`. `None` (and why) when the probe finds none or the trips are out of order.
 // arch-only: MSRs and CPUID are x86.
-#[cfg(all(feature = "thermal", not(feature = "thermal-smoke"), target_arch = "x86_64"))]
+#[cfg(all(feature = "thermal", not(feature = "thermal-watch-smoke"), target_arch = "x86_64"))]
 fn package_zone(model: &azos_energy::EnergyModel) -> Option<(azos_thermal::x86_sensor::Kind, azos_dtb::DtThermal)> {
     use crate::entry::x86_64::ext::thermal_hw;
     let kind = match thermal_hw::probe() {
@@ -609,6 +612,9 @@ fn publish(mut rt: Runtime, board: Board, fans: Fans, source: &str) {
     {
         rt.fan_stall_ms = azos_limits::FAN_STALL_MS as u32;
     }
+    if !cfg!(feature = "energy") && rt.thermal.zones().is_empty() {
+        return;
+    }
     kprintln!(
         "[THERMAL] board={} zones={} ({}) poll={} ms opps known={}",
         board.name(),
@@ -621,7 +627,7 @@ fn publish(mut rt: Runtime, board: Board, fans: Fans, source: &str) {
 }
 
 /// The runtime for the hardware that is bound. Zones of `dt` when the sensor is bound (`THERMAL`), otherwise no zone when a clock can move. x86_64 builds its runtime in [`install_x86`].
-#[cfg(all(not(feature = "thermal-smoke"), not(target_arch = "x86_64")))]
+#[cfg(all(not(feature = "thermal-watch-smoke"), not(target_arch = "x86_64")))]
 fn board_runtime(
     dt: Option<&azos_dtb::DtThermal>,
     model: &azos_energy::EnergyModel,
@@ -646,7 +652,7 @@ fn board_runtime(
         })
         .flatten();
         let dt = dt.filter(|_| sensed);
-        if dt.is_some() || clock.is_some() {
+        if dt.is_some() || (cfg!(feature = "energy") && clock.is_some()) {
             if clock.is_none() {
                 azos_records::kwarn!("[THERMAL] jh7110: no CPU clock the frameworks can move: caps will be refused");
             }
@@ -662,7 +668,7 @@ fn board_runtime(
         let sensed = false;
         let dt = dt.filter(|_| sensed);
         let planned = k1_plan(dtb_ptr, model).filter(|(p, _)| p.wires.iter().any(Option::is_some));
-        if dt.is_some() || planned.is_some() {
+        if dt.is_some() || (cfg!(feature = "energy") && planned.is_some()) {
             // No frameworks, or a tree the plan cannot be read from. The sensor still guards the critical trip, with no clock to move. Every cap is refused and the level rises.
             let (plan, boot) = planned.unwrap_or_default();
             let boot = |d: usize| boot.get(d).copied().flatten();
@@ -710,7 +716,7 @@ fn board_runtime(
 
 /// The K1's clusters, and the clock each runs at now (kHz per domain, `None` if left alone or unreadable). The console says when a cluster is unwired or an OPP has no tree row.
 /// Only brief register reads run under the frameworks' lock. The P1 buck is not touched (`soc::pin_pmic_always_on` already took its pin).
-#[cfg(all(not(feature = "thermal-smoke"), feature = "soc-k1", feature = "spacemit"))]
+#[cfg(all(not(feature = "thermal-watch-smoke"), feature = "soc-k1", feature = "spacemit"))]
 fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_thermal::k1_soc::K1Plan, [Option<u32>; azos_thermal::k1::MAX_K1_DOMAINS])> {
     // SAFETY: the firmware's blob, parsed before by `early_main`.
     let energy = unsafe { azos_dtb::dtb_energy(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8) }?;
@@ -743,7 +749,7 @@ fn k1_plan(dtb_ptr: usize, model: &azos_energy::EnergyModel) -> Option<(azos_the
     })
 }
 
-#[cfg(not(feature = "thermal-smoke"))]
+#[cfg(not(feature = "thermal-watch-smoke"))]
 fn report_tree(r: &azos_thermal::runtime::Report) {
     #[cfg(feature = "fan")]
     if r.fans != 0 || r.fans_dropped != 0 {
@@ -767,6 +773,19 @@ fn now_ms() -> u64 {
     azos_time::now() / (azos_time::TIMER_FREQ / 1000).max(1)
 }
 
+fn model() -> &'static azos_energy::EnergyModel {
+    #[cfg(feature = "energy")]
+    return azos_sched::energy::model();
+    #[cfg(not(feature = "energy"))]
+    return &azos_energy::EnergyModel::NONE;
+}
+
+#[cfg(not(feature = "energy"))]
+fn inputs(_: &azos_energy::EnergyModel) -> Inputs {
+    Inputs::IDLE
+}
+
+#[cfg(feature = "energy")]
 fn inputs(model: &azos_energy::EnergyModel) -> Inputs {
     use azos_sched::energy::{domain_admitted_ppm, domain_opp, policy_state, OPP_BOOT};
     let mut inp = Inputs::IDLE;
@@ -866,7 +885,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             tick_with(rt, fans, &mut Joined { sensor, actuator: RpiClock }, model, now, inp)
         }
         // arch-only: as the variant.
-        #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
         Board::X86 { sensed, pc } => {
             use crate::entry::x86_64::ext::thermal_hw::KernelPlatform;
             let settled = match *sensed {
@@ -882,7 +901,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
             pc.energy(&mut KernelPlatform, now);
             settled
         }
-        #[cfg(feature = "thermal-smoke")]
+        #[cfg(feature = "thermal-watch-smoke")]
         Board::Fake(fake) => tick_with(rt, fans, fake, model, now, inp),
         // No board object in this build: the state is never populated.
         #[allow(unreachable_patterns, reason = "the fallback covers builds without a VF2, K1, Pi, x86 or thermal-smoke board")]
@@ -896,7 +915,7 @@ fn tick_board(st: &mut State, model: &azos_energy::EnergyModel, now: u64, inp: &
 /// Sleep until the next tick, in milliseconds (`None`: no zone, sleep until a choice changes), and whether a critical trip asked for shutdown. Outer `None`: no runtime.
 /// The state leaves its lock for the tick (`thermal/status` says `ticking`; only this task writes it). No board's tick is short enough to hold a spin lock across it.
 fn tick_once() -> Option<(Option<u32>, bool)> {
-    let model = azos_sched::energy::model();
+    let model = model();
     let inp = inputs(model);
     let now = now_ms();
     // Raised before the take, so a reader that finds no state knows why.
@@ -912,6 +931,9 @@ fn tick_once() -> Option<(Option<u32>, bool)> {
     let st = g.as_mut()?;
     let rt = &mut st.rt;
     let wait = rt.poll_interval_ms();
+    #[cfg(all(feature = "thermal", feature = "use-robot"))]
+    let lasts = rt.thermal.heat_lasts();
+    #[cfg(feature = "energy")]
     let applied = rt.applied;
     // The ring's new records, oldest first, copied out so the lines go out with the lock released.
     let fresh = rt.thermal.logged().wrapping_sub(st.reported).min(LOG_LEN as u32) as usize;
@@ -925,6 +947,7 @@ fn tick_once() -> Option<(Option<u32>, bool)> {
     drop(g);
 
     // The governor's assertion: every choice it made is answered.
+    #[cfg(feature = "energy")]
     for (dom, a) in applied.iter().enumerate() {
         if let (Some((target, a)), Some(choice)) = (a, inp.want[dom]) {
             azos_sched::energy::gov_ack(dom, choice as u8, *target as u8, *a);
@@ -940,6 +963,9 @@ fn tick_once() -> Option<(Option<u32>, bool)> {
     }
     #[cfg(not(all(feature = "soc-k1", feature = "spacemit")))]
     let _ = note;
+
+    #[cfg(all(feature = "thermal", feature = "use-robot"))]
+    azos_behavior::safety::set_thermal_level(settled.level, lasts);
 
     let mut level = before;
     for r in out.iter().flatten() {
@@ -975,7 +1001,9 @@ const CRITICAL_RETRY_MS: u32 = 1_000;
 fn thermal_task(_: usize) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     // The governor wakes this task when a choice changes and asserts an answer, for every domain. A domain the board cannot move still answers.
-    let domains = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
+    #[cfg(feature = "energy")]
+    let domains = model().domains().len().min(MAX_DOMAINS);
+    #[cfg(feature = "energy")]
     azos_sched::energy::apply_install(azos_sched::current_task_tid(), ((1u64 << domains) - 1) as u32);
     let mut critical = false;
     loop {
@@ -993,7 +1021,11 @@ fn thermal_task(_: usize) {
         }
         // With no zone the only reason to tick is a changed choice.
         let end = wait.map_or(u64::MAX, |ms| azos_time::now() + ms as u64 * per_ms);
-        while azos_time::now() < end && !azos_sched::energy::apply_take() {
+        while azos_time::now() < end {
+            #[cfg(feature = "energy")]
+            if azos_sched::energy::apply_take() {
+                break;
+            }
             azos_sched::task_block(azos_sched::WaitReason::Timer(end));
         }
     }
@@ -1062,7 +1094,7 @@ struct TreeIds {
     rail_lagged: azos_inspect::NodeId,
     /// x86: RAPL's package energy and power, when the meter reads.
     // arch-only: RAPL is the PC board's meter; no other board has it.
-    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
     package: (azos_inspect::NodeId, azos_inspect::NodeId),
 }
 
@@ -1088,7 +1120,7 @@ pub(crate) fn inspect_build(
         #[cfg(all(feature = "soc-k1", feature = "spacemit"))]
         rail_lagged: b.u64(t, "rail_lagged", 0)?,
         // arch-only: RAPL is the PC board's meter; no other board has it.
-        #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+        #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
         package: (b.u64(t, "package_energy_uj", 0)?, b.u64(t, "package_power_mw", 0)?),
     };
     let (board, zones) = {
@@ -1109,7 +1141,7 @@ pub(crate) fn inspect_build(
         *slot = Some(b.u64(d, "active", 0)?);
     }
     let dd = b.dir(t, "domains")?;
-    let domains = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
+    let domains = model().domains().len().min(MAX_DOMAINS);
     for (k, slot) in ids.domains.iter_mut().enumerate().take(domains) {
         let d = b.dir(dd, &super::inspect_metrics::Num::name("", k as u64))?;
         *slot = Some((b.u64(d, "cap", 0)?, b.u64(d, "opp", u64::MAX)?));
@@ -1156,7 +1188,7 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     }
     // Irrefutable where the PC is the only board object.
     // arch-only: RAPL is the PC board's meter; no other board has it.
-    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-smoke")))]
+    #[cfg(all(target_arch = "x86_64", not(feature = "thermal-watch-smoke")))]
     #[allow(irrefutable_let_patterns, reason = "a configured board backend alongside x86 makes the package meter match conditional")]
     if let Board::X86 { pc, .. } = &st.board {
         if pc.hw().meter != azos_thermal::x86::Meter::None {
@@ -1169,7 +1201,7 @@ pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
 }
 
 /// The fake board's clocks (kHz per domain, 0 = never set) and the runtime. `None` without a runtime, and while a tick holds the state (the smoke polls again).
-#[cfg(feature = "thermal-smoke")]
+#[cfg(feature = "thermal-watch-smoke")]
 pub(crate) fn smoke_view<R>(f: impl FnOnce(&Runtime, &[u32; MAX_DOMAINS]) -> R) -> Option<R> {
     let g = STATE.lock();
     let st = g.as_ref()?;

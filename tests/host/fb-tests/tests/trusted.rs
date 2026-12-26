@@ -15,6 +15,7 @@ const CLIENT: u32 = 0x00AB_CDEF;
 const PAPER: u32 = 0x0010_3080;
 const INK: u32 = 0x00FF_FFFF;
 const CODE: &[&[u8]] = &[b"A new keyboard was plugged in.", b"Type this code on it, then Enter:", b"", b"1 2 3 4 5 6"];
+const NOTICE: &[&[u8]] = &[b"STOPPED", b"Put the disk back"];
 
 struct Fb(usize);
 
@@ -44,7 +45,7 @@ const ALL: Rect = Rect { x: 0, y: 0, w: W, h: H };
 
 #[test]
 fn nothing_covers_the_plane() {
-    assert!(!trusted::fits() && !trusted::show(CODE), "no screen");
+    assert!(!trusted::fits() && trusted::show(CODE).is_none(), "no screen");
     let mem: &'static mut [u32] = Box::leak(vec![0u32; (W * H) as usize].into_boxed_slice());
     let fb = Fb(mem.as_mut_ptr() as usize);
     assert!(azos_fb::register(FbInfo { phys: 0x8000_0000, width: W, height: H, stride: W * 4, format: PixelFormat::XRGB8888 }, fb.0));
@@ -53,8 +54,8 @@ fn nothing_covers_the_plane() {
 
     // Over the text console, which scrolls under it.
     assert!(trusted::fits());
-    assert!(!trusted::show(&[&[b'x'; trusted::COLS + 1]]), "a line that does not fit is not cut");
-    assert!(trusted::show(CODE));
+    assert!(trusted::show(&[&[b'x'; trusted::COLS + 1]]).is_none(), "a line that does not fit is not cut");
+    let shown = trusted::show(CODE).expect("a plane");
     let rect = trusted::cut().hole.expect("a plane");
     let plane = fb.area(rect);
     assert!(plane.iter().all(is_plane) && plane.contains(&INK) && plane.contains(&PAPER));
@@ -63,15 +64,15 @@ fn nothing_covers_the_plane() {
     }
     assert_eq!(fb.area(rect), plane, "a console line covered the plane");
     let not_asked = |_| -> bool { panic!("the console has the screen") };
-    trusted::clear(not_asked);
+    trusted::clear(shown, None, not_asked);
     assert!(!fb.area(ALL).iter().any(is_plane), "a piece of the plane stayed");
-    trusted::clear(not_asked);
+    trusted::clear(shown, None, not_asked);
 
     // Over a display server's frames.
     assert!(retire_console());
     let image = frame();
     present(&image, ALL);
-    assert!(trusted::show(CODE));
+    let shown = trusted::show(CODE).unwrap();
     assert_eq!(fb.area(rect), plane);
     for r in [ALL, rect, Rect { x: rect.x + 9, y: rect.y + 9, w: 30, h: 30 }, Rect { x: 0, y: rect.y + 5, w: W, h: 3 }] {
         present(&image, r);
@@ -81,7 +82,7 @@ fn nothing_covers_the_plane() {
     assert!((0..H).flat_map(|y| (0..W).map(move |x| (x, y))).filter(outside).all(|(x, y)| fb.px(x, y) == CLIENT), "and is whole around it");
 
     // The code leaves the screen with the plane.
-    trusted::clear(|r| {
+    trusted::clear(shown, None, |r| {
         assert_eq!(r, rect);
         present(&image, r);
         true
@@ -89,13 +90,12 @@ fn nothing_covers_the_plane() {
     assert!(fb.area(rect).iter().all(|&p| p == CLIENT));
 
     // A server with no picture to draw from: nothing it was asked for appears, and neither does the code.
-    assert!(trusted::show(CODE));
-    trusted::clear(|_| false);
+    trusted::clear(trusted::show(CODE).unwrap(), None, |_| false);
     assert!(!fb.area(rect).iter().any(is_plane), "the code stayed on the screen");
     // Its first frame came just as it said so.
-    assert!(trusted::show(CODE));
+    let shown = trusted::show(CODE).unwrap();
     let asked = std::cell::Cell::new(0);
-    trusted::clear(|r| {
+    trusted::clear(shown, None, |r| {
         asked.set(asked.get() + 1);
         present(&image, r);
         asked.get() == 2
@@ -105,7 +105,7 @@ fn nothing_covers_the_plane() {
 
     // A frame begun before the plane was there lands after it.
     let was = trusted::cut();
-    assert!(trusted::show(CODE));
+    let mut shown = trusted::show(CODE).unwrap();
     for (at, y) in (rect.y..rect.y + rect.h).enumerate() {
         // SAFETY: a row of `rect`, inside the buffer.
         unsafe { ((fb.0 + ((y * W + rect.x) * 4) as usize) as *mut u32).write_volatile(at as u32) };
@@ -123,16 +123,35 @@ fn nothing_covers_the_plane() {
             }
         });
         for _ in 0..200 {
-            trusted::clear(|_| true);
-            assert!(trusted::show(CODE));
+            trusted::clear(shown, None, |_| true);
+            shown = trusted::show(CODE).unwrap();
             std::thread::yield_now();
         }
         stop.store(true, Ordering::SeqCst);
     });
     assert_eq!(fb.area(rect), plane, "a frame that raced the plane covered it");
 
+    // A text on the plane is taken down by whoever put it there and by nobody else.
+    let nobody = |_| -> bool { panic!("something was taken down") };
+    let theirs = trusted::show(NOTICE).unwrap();
+    let notice = fb.area(rect);
+    assert!(notice != plane && notice.iter().all(is_plane));
+    trusted::clear(shown, None, nobody);
+    trusted::clear(shown, Some(CODE), nobody);
+    assert_eq!(fb.area(rect), notice, "another's text was taken down");
+
+    // What stood before a question comes back whole in its place, over whoever has the screen.
+    shown = trusted::show(CODE).unwrap();
+    trusted::clear(theirs, None, nobody);
+    assert_eq!(fb.area(rect), plane);
+    trusted::clear(shown, Some(NOTICE), nobody);
+    assert_eq!(fb.area(rect), notice, "a piece of the code stayed");
+    present(&image, ALL);
+    trusted::restamp(ALL);
+    assert_eq!(fb.area(rect), notice, "a frame or the code is over it");
+
     panic::puts("the machine stopped");
     trusted::restamp(ALL);
     assert!(!fb.area(rect).contains(&PAPER), "a panic owns the screen");
-    assert!(!trusted::show(CODE));
+    assert!(trusted::show(CODE).is_none());
 }

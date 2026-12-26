@@ -77,7 +77,8 @@ pub(crate) fn sys_lookup(name_ptr: u64, len: u64, masks: u64) -> i64 {
     }
     let (need, deny) = (CapPerms::from_bits_truncate(masks as u8), CapPerms::from_bits_truncate((masks >> 8) as u8));
     let me = azos_sched::current_task_tid();
-    match lookup(me, crate::seed_row::row_of(me), &name[..len], need, deny) {
+    let row = crate::seed_row::row_of(me);
+    match azos_caps::cap_store::found(me, || lookup(me, row, &name[..len], need, deny)) {
         Ok(h) => crate::caps::seal_ret(me, h),
         Err(e) => e.to_syscall_ret(),
     }

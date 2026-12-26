@@ -342,7 +342,7 @@ pub type MemoryCheck = fn(u64, u64, Option<WindowRefusal>) -> Option<WindowRefus
 
 pub struct Bus {
     slots: [Slot; MAX_DEVICES],
-    /// The kernel's check of a window against memory: [`Bus::set_memory_check`].
+    /// The kernel's check of a window against memory: [`Bus::set_memory_check`]. Until it is set, every window is refused.
     memory: MemoryCheck,
     /// Every frame of every core block of the machine, one that is disabled or in no slot too.
     frames: [Option<(u64, u64, WindowRefusal)>; BLOCK_FRAMES],
@@ -380,7 +380,7 @@ impl Bus {
     pub const fn new() -> Self {
         Bus {
             slots: [FREE; MAX_DEVICES],
-            memory: |_, _, _| None,
+            memory: |_, _, _| Some(WindowRefusal::Unchecked),
             frames: [None; BLOCK_FRAMES],
             links: [None; LINKS],
             refused: 0,

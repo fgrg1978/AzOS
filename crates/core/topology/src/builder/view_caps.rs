@@ -194,7 +194,13 @@ const TOOLBOX_RESOLVE_CAP: CapSpec = CapSpec {
 
 /// Under `CONSOLE_LOCKDOWN`: no task view and no introspection region; the tools
 /// read files, beneath the read-only root, and look a name up.
-pub(super) const TOOLBOX_CAPS_LOCKDOWN: &[CapSpec] = &[TOOLBOX_RESOLVE_CAP, ROOT_RO];
+///
+/// Sound with Kconfig `CONSOLE_LOGIN_SOUND`: the seeding mints it for a person who logged in ([`super::session_sound`]).
+pub(super) const TOOLBOX_CAPS_LOCKDOWN: &[CapSpec] = if azos_limits::CONSOLE_LOGIN_SOUND {
+    &[TOOLBOX_RESOLVE_CAP, ROOT_RO, TOOLBOX_AUDIO_CAP]
+} else {
+    &[TOOLBOX_RESOLVE_CAP, ROOT_RO]
+};
 
 /// A person who logged in at the locked console may turn the machine off or restart it.
 /// `POWER.ELF` started from there takes those two orders and no other.

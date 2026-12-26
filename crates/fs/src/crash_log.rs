@@ -3,6 +3,8 @@
 //! Rotation for `/fat/CRASH.LOG`, capped at [`CRASH_LOG_CAP`].
 //! Past the cap the contents move to `/fat/CRASH.OLD` (best-effort) and the new entry replaces the log, even if that copy fails.
 
+use azos_common::cell::TryCell;
+
 use crate::vfs::{
     self, FdTableN, O_APPEND, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY,
 };
@@ -140,6 +142,11 @@ fn replace_log<const N: usize>(table: &mut FdTableN<N>, entry: &[u8]) -> WriteRe
 
 /// Copy `CRASH_LOG_PATH` to `CRASH_LOG_OLD_PATH` in `COPY_CHUNK` pieces. `false` on any failure. Does not modify `CRASH_LOG_PATH`.
 fn copy_log_to_old<const N: usize>(table: &mut FdTableN<N>) -> bool {
+    static COPY_BUF: TryCell<[u8; COPY_CHUNK]> = TryCell::new([0; COPY_CHUNK]);
+    // Taken by a copy that panicked, or by another CPU: this entry goes in without the old log.
+    let Some(mut buf) = COPY_BUF.try_lock() else {
+        return false;
+    };
     let src = vfs::vfs_open(table, CRASH_LOG_PATH, O_RDONLY);
     if src < 0 {
         return false;
@@ -150,10 +157,6 @@ fn copy_log_to_old<const N: usize>(table: &mut FdTableN<N>) -> bool {
         return false;
     }
 
-    static mut COPY_BUF: [u8; COPY_CHUNK] = [0u8; COPY_CHUNK];
-    // Safety: the panic handler is single-threaded per hart and this function has no re-entrant caller.
-    // Other harts are halted before any panic-path write. Host tests serialise with `serial()`.
-    let buf = unsafe { &mut *(&raw mut COPY_BUF) };
     let mut ok = true;
     loop {
         let n = vfs::vfs_read(table, src, buf.as_mut_ptr(), buf.len());

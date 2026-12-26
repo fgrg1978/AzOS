@@ -27,7 +27,7 @@ azos_ktest::ktest_late! {
             // SAFETY: `BUF` is one sector, owned by this test, and untouched until `wait_raw` returns for the ticket.
             let t = unsafe { blkdev::submit_raw(azos_drv_block::registry::Disk::Boot, azos_devif::block::OWNER_KERNEL, false, 0, 1, buf, 0) };
             let dt = ARCH.now_ticks().wrapping_sub(t0);
-            blkdev::wait_raw(t.map_err(|()| "the submit was refused")?).map_err(|_| "the read failed")?;
+            blkdev::wait_raw(t.map_err(|_| "the submit was refused")?).map_err(|_| "the read failed")?;
             sum += dt;
             min = min.min(dt);
             max = max.max(dt);

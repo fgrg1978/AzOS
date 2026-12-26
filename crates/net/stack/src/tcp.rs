@@ -7,11 +7,12 @@ use azos_sync::SpinLock;
 use crate::seq::{seq_in_window, fin_next_ack, seq_le, seq_lt};
 use super::{ip, ipv6};
 pub use azos_limits::TCP_MAX_CONNS;
-use azos_common::zeroed::Zeroed;
 use wcet_macro::wcet;
 
 #[path = "tcp/cookie.rs"]
 mod cookie;
+#[path = "tcp/peer_tag.rs"]
+pub(crate) mod peer_tag;
 #[path = "tcp/provenance.rs"]
 mod provenance;
 pub(crate) use provenance::{label_sent, recv, recv_labeled};
@@ -23,6 +24,8 @@ pub use backlog::{clamp_backlog, listen_backlog};
 #[path = "tcp/index.rs"]
 pub(crate) mod index;
 use index::{draw_index_key, IX_KEYED};
+#[path = "tcp/slot.rs"]
+mod slot;
 
 /// Slots the demux lookups examined since boot. Public because host tests `#[path]`-include this file.
 pub fn lookup_slot_touches() -> u64 { index::LOOKUP_SLOT_TOUCHES.load(core::sync::atomic::Ordering::Relaxed) }
@@ -1212,7 +1215,7 @@ impl core::ops::DerefMut for ConnTable {
 }
 
 /// `None` is a refusal.
-type ConnSource = fn(usize) -> Option<Zeroed>;
+type ConnSource = fn(usize) -> Option<&'static mut [u8]>;
 static CONN_SOURCE: azos_common::hook::AtomicFn<ConnSource> = azos_common::hook::AtomicFn::new();
 static CONN_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -1222,35 +1225,32 @@ pub fn set_conn_source(f: ConnSource) {
 }
 
 #[cfg(not(target_os = "none"))]
-fn fallback_conns() -> Option<Zeroed> {
+fn fallback_conns() -> Option<&'static mut [u8]> {
     #[repr(C)]
     struct Storage {
         _align: [TcpConn; 0],
         bytes: [u8; conn_table_bytes(TCP_MAX_CONNS)],
     }
     struct Host(core::cell::UnsafeCell<Storage>);
-    // SAFETY: reached only through the `Zeroed` below.
+    // SAFETY: reached only through the slice below.
     unsafe impl Sync for Host {}
     static HOST: Host = Host(core::cell::UnsafeCell::new(Storage {
         _align: [], bytes: [0; conn_table_bytes(TCP_MAX_CONNS)],
     }));
-    let p = core::ptr::NonNull::new(HOST.0.get().cast())?;
-    // SAFETY: all of `HOST`'s zeroed bytes, given to the one `TCP` table and to nobody else.
-    Some(unsafe { Zeroed::new(p, conn_table_bytes(TCP_MAX_CONNS)) })
+    // SAFETY: given to the one `TCP` table and to nobody else.
+    Some(unsafe { &mut (*HOST.0.get()).bytes })
 }
 #[cfg(target_os = "none")]
-fn fallback_conns() -> Option<Zeroed> { None }
+fn fallback_conns() -> Option<&'static mut [u8]> { None }
 
 fn conns_source(len: usize) -> Option<ConnRun> {
-    let run = CONN_SOURCE.get().map_or_else(fallback_conns, |f| f(len))?.into_bytes();
-    assert!(run.len() >= conn_table_bytes(len), "TCP table: short memory");
+    let run = CONN_SOURCE.get().map_or_else(fallback_conns, |f| f(len))?;
+    slot::clear(run, len);
     let p = run.as_mut_ptr().cast::<TcpConn>();
     assert!(p.is_aligned(), "TCP table: misaligned memory");
     CONN_LEN.store(len, core::sync::atomic::Ordering::Relaxed);
-    // SAFETY: `run` holds `len` aligned slots, then the index, and is ours for good. All-zero bytes are a closed slot and an empty index.
-    unsafe {
-        Some(ConnRun { slots: core::slice::from_raw_parts_mut(p, len), index: &mut *p.add(len).cast() })
-    }
+    // SAFETY: `run` holds `len` aligned slots, then the index, and is ours for good. It is zero but for the rings: closed slots and an empty index.
+    Some(unsafe { ConnRun { slots: core::slice::from_raw_parts_mut(p, len), index: &mut *p.add(len).cast() } })
 }
 
 /// The run is made with no lock held. Its length is published with it.
@@ -1296,12 +1296,10 @@ static TCP: TcpCell = TcpCell(SpinLock::new(TcpLayer::new()));
 /// RFC 6528: `ISN = M + F(4-tuple, secret)`. `F` is HMAC-SHA256. Only the low 32 bits are the ISN, so a preimage costs a guess.
 /// The next 32 bits are the Timestamps offset (RFC 7323 §7.1). Neither value says anything about the other.
 fn generate_isn(src_ip: &IpAddr, dst_ip: &IpAddr, src_port: u16, dst_port: u16) -> (u32, u32) {
-    let sp = src_port.to_be_bytes();
-    let dp = dst_port.to_be_bytes();
     let (secret, _) = isn_key();
     let mac = azos_crypto::hkdf::hmac_sha256(
         &secret,
-        &[src_ip.octets(), &sp[..], dst_ip.octets(), &dp[..]],
+        &[src_ip.octets(), &src_port.to_be_bytes(), dst_ip.octets(), &dst_port.to_be_bytes()],
     );
     let h = u32::from_le_bytes([mac[0], mac[1], mac[2], mac[3]]);
     let ts_off = u32::from_le_bytes([mac[4], mac[5], mac[6], mac[7]]);

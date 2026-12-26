@@ -29,6 +29,12 @@ lint "ok anchor lint" && { printf "  %-26s" "ok anchor lint..."; if out="$(pytho
 # gate-slot: facade_bypass 450
 # A riscv64 boot leaves the Zkr hart only with `--no-zkr`, and each such place is listed with its reason.
 lint "zkr opt-out lint" && { printf "  %-26s" "zkr opt-out lint..."; if out="$(python3 tools/gate/zkr_optout_lint.py --self-test 2>&1 && python3 tools/gate/zkr_optout_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A row that types at a preset's locked console types only what a person there may do.
+lint "locked console lint" && { printf "  %-26s" "locked console lint..."; if out="$(python3 -B tests/host/gate-tools-tests/test_locked_console.py 2>&1 && python3 tools/gate/locked_console_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# Each `par -s` row says why it runs alone; the ones that need only a directory or a port join the lanes.
+lint "serial rows lint" && { printf "  %-26s" "serial rows lint..."; if out="$(python3 -B tests/host/gate-tools-tests/test_serial_rows.py 2>&1 && python3 tools/gate/serial_rows.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
+# A ring-3 program with std is built by a rule that runs sdk_cargo.py, which is where its type-check reads how.
+lint "std programs lint" && { printf "  %-26s" "std programs lint..."; if out="$(python3 -B tests/host/gate-tools-tests/test_std_programs.py 2>&1 && python3 tools/build/std_programs.py --list 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # gate-slot: facade_bypass 460
 # The core tier: each topic has its row on each ISA or a reason, and so has each feature a preset turns on by default.
 lint "core tier rows" && { printf "  %-26s" "core tier rows..."; if out="$(python3 tools/gate/core_rows.py --self-test 2>&1 && python3 tools/gate/core_rows.py check 2>&1 && python3 -B tests/host/gate-tools-tests/test_core_tier.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }

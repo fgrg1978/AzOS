@@ -37,4 +37,7 @@ pub const KIND_OS_LAST: u8 = 21;
 /// `a0` the badge, `a1` how far from its rest the op drives it, in percent.
 pub const KIND_OUTPUT: u8 = 22;
 
-const _: () = assert!(KIND_ESC + 1 == KIND_OS_FIRST && KIND_OS_LAST - KIND_OS_FIRST == 7 && KIND_OS_LAST < KIND_OUTPUT);
+/// The machine is switched off, started again or suspended for a caller. `subject` is `azos_common::envelope::PowerOp`.
+pub const KIND_MACHINE_POWER: u8 = 23;
+
+const _: () = assert!(KIND_ESC + 1 == KIND_OS_FIRST && KIND_OS_LAST - KIND_OS_FIRST == 7 && KIND_OS_LAST < KIND_OUTPUT && KIND_OUTPUT + 1 == KIND_MACHINE_POWER);

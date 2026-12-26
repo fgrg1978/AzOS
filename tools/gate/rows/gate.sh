@@ -454,21 +454,32 @@ gate_rows_sysimage_row() {
 # its clients are refused and the programs of the other image run.
 # `places` boots twice: the images have one place for every program of a boot and another in
 # the next one; `fixed` is its canary, where the draw is the same word each time.
+# `writable-calls` is the canary of what `shared` asks of the pages the image calls its clients through: the loader does not seal them.
+# `late-desktop` and `late-server` are Hardened presets whose seed comes after the boot sources were asked; in `unseeded-server`,
+# their canary, it never comes.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed>
-    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out logs append="" want=0
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed|writable-calls|late-desktop|late-server|unseeded-server>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out logs append="" want=0 preset="" system
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
     [ "$mode" = places ] && label="sysimage: image moves each boot ($1)"
     [ "$mode" = fixed ] && { mode=places; append="canary=sysimage-place-fixed"; want=2; label="sysimage: fixed place canary ($1)"; }
+    [ "$mode" = writable-calls ] && { mode=shared; append="canary=sysimage-calls-writable"; want=4; label="sysimage: writable calls canary ($1)"; }
+    case "$mode" in
+        late-*) preset="${mode#late-}"; mode=late-seed; label="sysimage: late seed, $preset ($isa)" ;;
+        unseeded-*) preset="${mode#unseeded-}"; mode=late-seed; append="canary=entropy-cpu-skip"; want=3; label="sysimage: seed that never comes canary ($isa)" ;;
+    esac
+    system="$AZOS_OUT/sysimg-system-$isa${preset:+-$preset}"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     out="$CI_LOG_DIR/sysimage-$isa-$2.out"; logs="$CI_LOG_DIR/sysimage-$isa-$2"
-    if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" 2>"$out.build")"; then
+    if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" "$system" $preset 2>"$out.build")"; then
         bad; echo "      the $isa system did not build: log kept: $out.build"; return
     fi
     par_ready
-    SYSIMG_CLIENTS="$AZOS_OUT/sysimg-system-$isa/build/sysimg/$isa/clients.tsv" \
+    # A preset has more memory than the row's default, and more to start.
+    [ -z "$preset" ] || local -x SYSIMG_WAIT_S=480 SYSIMG_RAM="$(kconf_val "$system/sysimage.config" RAM_SIZE)M"
+    SYSIMG_CLIENTS="$system/build/sysimg/$isa/clients.tsv" \
         SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$logs" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
     local rc=$?
     if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
@@ -477,6 +488,12 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
     fi
     if [ "$want" = 2 ] && [ "$(grep -c 'is at the same place in every boot' "$out")" != 2 ]; then
         bad; echo "      canary did not bite:"; sed 's/^/      /' "$out"; return
+    fi
+    if [ "$want" = 3 ] && ! { [ "$rc" = 1 ] && grep -q 'a client or an image was refused' "$out"; }; then
+        bad; echo "      canary did not bite: with no seed the images were not refused"; sed 's/^/      /' "$out"; return
+    fi
+    if [ "$want" = 4 ] && ! { [ "$(grep -c '^sysimage row' "$out")" = 1 ] && grep -q 'a client can write the addresses its image calls it at: .*WRITABLE' "$out"; }; then
+        bad; echo "      canary did not bite: writable calls passed, or something else failed"; sed 's/^/      /' "$out"; return
     fi
     ok; grep 'pages of its own' "$out" | sed 's/^/      /'
     rm -rf "${logs:?}"
@@ -497,6 +514,14 @@ par "sysimage: image moves each boot (riscv64)" sysimage_row riscv64 places
 par "sysimage: image moves each boot (aarch64)" sysimage_row aarch64 places
 par "sysimage: image moves each boot (x86_64)" sysimage_row x86_64 places
 par "sysimage: fixed place canary (aarch64)" sysimage_row aarch64 fixed
+par "sysimage: writable calls canary (aarch64)" sysimage_row aarch64 writable-calls
+par "sysimage: late seed, desktop (riscv64)" sysimage_row riscv64 late-desktop
+par "sysimage: late seed, desktop (aarch64)" sysimage_row aarch64 late-desktop
+par "sysimage: late seed, desktop (x86_64)" sysimage_row x86_64 late-desktop
+par "sysimage: late seed, server (riscv64)" sysimage_row riscv64 late-server
+par "sysimage: late seed, server (aarch64)" sysimage_row aarch64 late-server
+par "sysimage: late seed, server (x86_64)" sysimage_row x86_64 late-server
+par "sysimage: seed that never comes canary (aarch64)" sysimage_row aarch64 unseeded-server
 } # gate rows
 
 # gate-slot: host_cfg_row 31
@@ -507,6 +532,41 @@ host_job mutant_row "sysimage: other image lent canary" sysimage-other-lent
 host_job mutant_row "sysimage: straddling segment canary" sysimage-straddler-loads
 host_job mutant_row "sysimage: word in the window canary" sysimage-linked-range-unasked
 host_job mutant_row "sysimage: place not required canary" sysimage-require-ignored
+host_job mutant_row "sysimage: client without calls canary" sysimage-calls-optional
+host_job mutant_row "sysimage: calls not in the file canary" sysimage-calls-unfilled
+host_job mutant_row "sysimage: calls at their linked place canary" sysimage-calls-unmoved
+host_job mutant_row "sysimage: calls forgotten by the loader canary" sysimage-calls-dropped
+host_job mutant_row "sysimage: calls in two segments canary" sysimage-calls-two-segments
+host_job mutant_row "sysimage: word names program canary" sysimage-word-names-program
+host_job mutant_row "sysimage: upcall not code canary" sysimage-upcall-anywhere
+host_job mutant_row "sysimage: upcall into image canary" sysimage-upcall-into-image
+host_job mutant_row "sysimage: upcall unmoved canary" sysimage-upcall-unmoved
+host_job mutant_row "sysimage: upcall missing canary" sysimage-upcall-missing
+host_job mutant_row "sysimage: upcall table short canary" sysimage-upcall-table-short
+host_job mutant_row "sysimage: upcalls share page canary" sysimage-upcalls-share-page
+host_job mutant_row "sysimage: upcall table length canary" sysimage-upcall-table-length
+host_job mutant_row "sysimage: data behind upcalls canary" sysimage-data-behind-upcalls
+host_job mutant_row "vdso: base word writable canary" vdso-base-stays-writable
+host_job mutant_row "vdso: base word folded canary" vdso-base-folded
+host_job mutant_row "vdso: base in one range canary" vdso-base-first-range-only
+host_job mutant_row "vdso: base into sealed page canary" vdso-base-into-sealed
+host_job mutant_row "loader: no vDSO word canary" native-without-vdso-word
+host_job mutant_row "loader: vDSO word unasked canary" vdso-word-not-asked
+host_job mutant_row "loader: vDSO word elsewhere canary" vdso-word-of-another-place
+host_job mutant_row "loader: old build as bad image canary" old-build-as-bad-image
+host_job mutant_row "loader: old build refused plain canary" old-build-refused-plain
+host_job mutant_row "loader: old build exec plain canary" old-build-exec-plain
+host_job mutant_row "loader: old build unnamed canary" old-build-unnamed
+host_job mutant_row "loader: old build autorun canary" old-build-autorun-unnamed
+host_job mutant_row "vdso: word against itself canary" vdso-word-against-itself
+host_job mutant_row "sysimage: vDSO word writable canary" sysimage-vdso-word-writable
+host_job mutant_row "sysimage: only RELRO sealed canary" seal-first-range-only
+host_job mutant_row "loader: missing page sealed canary" seal-missing-page-passes
+host_job mutant_row "loader: zeroed pages over a seal canary" zero-run-over-seal
+host_job host_feature_row "sysimage: image without memory keeps nothing" syscall-tests sysimage short_image_keeps_nothing
+host_job mutant_row "sysimage: refused image keeps frames canary" sealed-draft-leaked
+host_job mutant_row "sysimage: slots taken one by one canary" sealed-slots-one-by-one
+host_job mutant_row "sysimage: parts kept apart canary" sysimage-parts-kept-apart
 } # gate rows
 
 # gate-slot: hyp_f11_lanes_split_fgt_arm 20
@@ -705,11 +765,10 @@ ci_row "aarch64 ioring: SQE copied once" ioring_sqe_once_row "aarch64 ioring: SQ
 # gate-slot: vmmd_withhold_row 10
 gate_rows_vmmd_withhold_row() {
     # The desktop preset on QEMU `virt` at EL1: it asks for the hypervisor and
-    # has a VMMD.ELF row, the boot has no EL2 and no guest, so the kernel
-    # installs no monitor. The row is left out of the manager's plan; a monitor
-    # started with nothing to serve was restarted until it was given up on.
+    # has a VMMD.ELF row, but no guest is declared. The row is left out of the
+    # manager's plan as unneeded, and the plan is whole without it.
     # tools/gate/vmmd_withhold_row.sh builds the cell (its own output directory)
-    # and judges the boot. Canary, by hand: `mark_unstartable` out of
+    # and judges the boot. Canary, by hand: `mark_unneeded` out of
     # `boot::hv::install_hv` -> `[compmgr] start VMMD.ELF`.
     vmmd_withhold_row() { # vmmd_withhold_row <defconfig>
         local label="aarch64: desktop boots clean, vmmd withheld" out

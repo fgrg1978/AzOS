@@ -255,6 +255,7 @@ impl Host for Kernel {
             EventKind::Dormant => b"dormant",
             EventKind::Unstartable => b"unstartable",
             EventKind::Pending => b"pending",
+            EventKind::Unneeded => b"unneeded",
         };
         let mut line = Line::new();
         line.put(b"[compmgr] ");
@@ -290,14 +291,17 @@ impl Host for Kernel {
     }
 }
 
+/// Holds the settled line with every count at three digits.
+const LINE_MAX: usize = 112;
+
 struct Line {
-    b: [u8; 96],
+    b: [u8; LINE_MAX],
     n: usize,
 }
 
 impl Line {
     fn new() -> Line {
-        Line { b: [0; 96], n: 0 }
+        Line { b: [0; LINE_MAX], n: 0 }
     }
 
     fn put(&mut self, s: &[u8]) {
@@ -373,7 +377,7 @@ fn main() -> ! {
         sys::exit(NO_VIEW_EXIT);
     }
     // Rows the kernel will start, ahead of the ones it will not.
-    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false }; MAX_COMPONENTS];
+    let mut rows = [Row { image: b"", restart: b"", serves: b"", needs: b"", dir: b"", path: b"", lazy: false, deferred: false, unneeded: false }; MAX_COMPONENTS];
     let listed = || plan.rows[..plan.n].iter().flatten();
     let startable = listed().filter(|p| p.start).count();
     let ordered = listed().filter(|p| p.start).chain(listed().filter(|p| !p.start));
@@ -387,6 +391,7 @@ fn main() -> ! {
             path: p.path.as_bytes(),
             lazy: p.lazy,
             deferred: p.deferred,
+            unneeded: p.unneeded,
         };
     }
     // The one reference, for the life of the program.
@@ -419,6 +424,9 @@ fn main() -> ! {
                     s.started, s.dormant, blocked, s.unstartable, s.of);
                 if s.pending != 0 {
                     let _ = write!(line, " pending={}", s.pending);
+                }
+                if s.unneeded != 0 {
+                    let _ = write!(line, " unneeded={}", s.unneeded);
                 }
                 let _ = writeln!(line);
                 let _ = sys::console_write(sys::STDOUT, line.bytes());

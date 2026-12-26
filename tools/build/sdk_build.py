@@ -17,11 +17,12 @@ dependencies of its own. Run with the same key it builds nothing; with another,
 it rebuilds.
 """
 import argparse
+import contextlib
+import fcntl
 import os
 import shutil
 import subprocess
 import sys
-import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402,F401
@@ -57,20 +58,19 @@ def main():
     if up_to_date(OUT_DIR, key, a.isa):
         return
     os.makedirs(OUT_DIR, exist_ok=True)
-    lock = os.path.join(OUT_DIR, "lock")
     # Two makes of one ISA (the gate's rows) must not assemble one sysroot at once: the second
     # waits for the first and finds the SDK current.
-    while True:
-        try:
-            os.mkdir(lock)
-            break
-        except FileExistsError:
-            time.sleep(1)
-    try:
+    with turn(OUT_DIR):
         if not up_to_date(OUT_DIR, key, a.isa):
             build(a, OUT_DIR, key, target)
-    finally:
-        os.rmdir(lock)
+
+
+@contextlib.contextmanager
+def turn(out_dir):
+    """The one builder of `out_dir`. The system gives the turn back when its holder dies, however it dies."""
+    with open(os.path.join(out_dir, "turn"), "w", encoding="utf-8") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
 
 
 def up_to_date(out_dir, key, isa):

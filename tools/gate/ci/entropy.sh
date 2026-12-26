@@ -9,10 +9,11 @@
 # kernel image the caller has already built and copied. The boot is stopped
 # once `stop` appears, plus a second so the lines printed right after it (the
 # stack canary) are in the log. Never waits by counting yields.
-entseed_boot() { # entseed_boot <riscv64|aarch64> <disk|-> <log> <rng yes|no> <stop-regex> <half-seconds> [net] [dtb]
+entseed_boot() { # entseed_boot <riscv64|aarch64> <disk|-> <log> <rng yes|no> <stop-regex> <half-seconds> [net] [dtb] [ram]
     local isa="$1" disk="$2" log="$3" rng="$4" stop="$5" secs="$6"
-    local -a dtbarg=()
-    [ -n "${8:-}" ] && dtbarg=(-dtb "$8")
+    local -a board_args=()
+    [ -n "${8:-}" ] && board_args+=(-dtb "$8")
+    [ -n "${9:-}" ] && board_args+=(-m "$9")
     local rngarg="" diskarg="" nocpu="" netarg=""
     [ "${7:-}" = net ] && netarg="-netdev user,id=n0 -device virtio-net-device,netdev=n0"
     [ "$rng" = yes ] && rngarg="-device virtio-rng-device"
@@ -27,12 +28,12 @@ entseed_boot() { # entseed_boot <riscv64|aarch64> <disk|-> <log> <rng yes|no> <s
     if [ "$isa" = riscv64 ]; then
         # shellcheck disable=SC2086
         "$QEMU_RV" --no-zkr -machine virt -nographic -bios default -kernel "${ENTSEED_RV_KERNEL}" -smp 2 \
-            -global virtio-mmio.force-legacy=false ${dtbarg[@]+"${dtbarg[@]}"} $diskarg $rngarg $netarg </dev/null >"$log" 2>&1 &
+            -global virtio-mmio.force-legacy=false ${board_args[@]+"${board_args[@]}"} $diskarg $rngarg $netarg </dev/null >"$log" 2>&1 &
     else
         # shellcheck disable=SC2086
         "$QEMU_A64" -M "virt,gic-version=3" -cpu max,pauth=on -smp 2 -nographic \
             -kernel "${ENTSEED_A64_IMG}" -global virtio-mmio.force-legacy=false \
-            ${nocpu:+-append "$nocpu"} ${dtbarg[@]+"${dtbarg[@]}"} $diskarg $rngarg $netarg </dev/null >"$log" 2>&1 &
+            ${nocpu:+-append "$nocpu"} ${board_args[@]+"${board_args[@]}"} $diskarg $rngarg $netarg </dev/null >"$log" 2>&1 &
     fi
     local pid=$! i=0
     while [ "$i" -lt "$secs" ]; do

@@ -321,7 +321,7 @@ fn admission_walks_off_the_lock() {
         }
         panic!("{name} does not end");
     };
-    for f in ["fn declare_booked(", "pub fn reserve(", "pub fn check("] {
+    for f in ["fn declare_booked(", "fn reserve_asked(", "pub fn check("] {
         let b = body(f);
         assert!(b.contains("admit_fit("), "{f} does not admit through admit_fit");
         assert!(!b.contains("rta_ok(") && !b.contains("first_fit_by("), "{f} walks the analysis itself, under its lock");
@@ -347,7 +347,7 @@ fn a_class_change_orders_steps() {
     let declare = include_str!("../../../../crates/core/sched/src/rt/declare.rs");
     let at = declare.find("pub fn declare_and_enter(").expect("declare_and_enter is gone");
     let body = &declare[at..];
-    let d = body.find("|| declare_booked(idx, level, runtime_us, period_us, true))?;").expect("it does not book deferred, or ignores a refusal");
+    let d = body.find("|| declare_booked(idx, level, runtime_us, period_us, true, &asked))?;").expect("it does not book deferred, or ignores a refusal");
     let p = body.find("set_base_priority(idx, level)").expect("the priority is never set");
     let c = body.find("begin_charging(idx, b.here)").expect("the task is never charged");
     let g = body.find("task_declared(idx).is_none()").expect("the declaration is not checked after the priority is set");
@@ -356,11 +356,10 @@ fn a_class_change_orders_steps() {
     let line = declare.find("[SCHED-RT] declared").expect("the declared line is gone");
     assert!(line < at, "the declared line is printed after the task is charged");
     let plain = &declare[declare.find("pub fn declare(").expect("declare is gone")..];
-    assert!(plain[..plain.find("}\n").unwrap()].contains("declare_booked(idx, level, runtime_us, period_us, false)"), "declare defers its charge");
-    let rt = include_str!("../../../../crates/core/sched/src/rt.rs");
-    let sw = &rt[rt.find("unsafe fn on_switch_slow(").expect("on_switch_slow is gone")..];
-    let sw = &sw[..sw.find("\n}\n").unwrap()];
-    assert!(sw.contains(".armed[k].load("), "a booked task is charged before its priority is set");
+    assert!(plain[..plain.find("}\n").unwrap()].contains("declare_booked(idx, level, runtime_us, period_us, false, "), "declare defers its charge");
+    let payer = include_str!("../../../../crates/core/sched/src/rt/payer.rs");
+    assert!(payer.contains("armed[slot].load(") && include_str!("../../../../crates/core/sched/src/rt/lend.rs").contains(".filter(|&(slot, _)| m.armed(slot))"),
+        "a booked task is charged before its priority is set");
     let sc = include_str!("../../../../crates/core/syscall/src/schedctl.rs");
     assert!(sc.contains("azos_sched::rt::declare_and_enter(idx, prio as u32, runtime_us, period_us)"), "SYS_SCHEDCTL RT does not go through it");
 }
@@ -388,7 +387,7 @@ fn a_caller_that_reserves_at_home_is_throttled_without_a_switch() {
 
     let rt = include_str!("../../../../crates/core/sched/src/rt.rs").split_whitespace().collect::<String>();
     let from = |s: &str| &rt[rt.find(s).unwrap_or_else(|| panic!("rt.rs lost `{s}`"))..];
-    let reserve = from("pubfnreserve(");
+    let reserve = from("fnreserve_asked(");
     let at = |s: &str| reserve.find(s).unwrap_or_else(|| panic!("reserve lost `{s}`"));
     let start = at("ifrt_core::starts_here(here,cpu,me){start_reserved(cpu,k,idx);}");
     assert!(at("Ok((cpu,density,load[cpu],prev_affinity,here,k))})();") < start && start < at("drop(admission);"),

@@ -12,7 +12,7 @@ mod tasks;
 #[cfg(test)]
 mod tests {
     use azos_inspect::*;
-    use azos_inspect_lib::{Inspector, RenderError, Source};
+    use azos_inspect_lib::{Inspector, RenderError, Source, WaitingUsb};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::*};
     use std::sync::Arc;
 
@@ -750,18 +750,52 @@ mod tests {
         })
         .unwrap();
         let mut ins = Inspector::new(Region::from_atomics(&v), None).unwrap();
-        let d = ins.waiting_usb(&[], &[]).unwrap();
+        let d = ins.waiting_usb(&[], &[]).unwrap().unwrap();
         assert_eq!((d.claim, d.controller, d.root_port, d.vendor, d.product), (12, 0, 3, 0x0781, 0x5567));
         assert_eq!((d.functions.as_str(), d.maker.as_str(), d.name.as_str()), ("storage", "SanDisk", "stick"));
-        let d = ins.waiting_usb(&[0, 12], &[]).unwrap();
+        let d = ins.waiting_usb(&[0, 12], &[]).unwrap().unwrap();
         assert_eq!((d.claim, d.controller, d.name.as_str()), (13, 1, "other"), "the one after it");
-        assert_eq!(ins.waiting_usb(&[], &[(0, 3)]).unwrap().claim, 13, "one on a port asked about comes last");
-        assert_eq!(ins.waiting_usb(&[], &[(1, 3)]).unwrap().claim, 12, "a port is one controller's");
-        assert_eq!(ins.waiting_usb(&[13], &[(0, 3), (1, 3)]).unwrap().claim, 12, "but it does come: a hub's devices share the port");
-        assert!(ins.waiting_usb(&[13, 12], &[]).is_none(), "none left");
+        assert_eq!(ins.waiting_usb(&[], &[(0, 3)]).unwrap().unwrap().claim, 13, "one on a port asked about comes last");
+        assert_eq!(ins.waiting_usb(&[], &[(1, 3)]).unwrap().unwrap().claim, 12, "a port is one controller's");
+        assert_eq!(ins.waiting_usb(&[13], &[(0, 3), (1, 3)]).unwrap().unwrap().claim, 12, "but it does come: a hub's devices share the port");
+        assert_eq!(ins.waiting_usb(&[13, 12], &[]).map(|d| d.is_none()), Ok(true), "none left");
         let empty = words(1024);
         build_sample(&Writer::init(Region::from_atomics(&empty), Class::Public).unwrap());
-        assert!(Inspector::new(Region::from_atomics(&empty), None).unwrap().waiting_usb(&[], &[]).is_none(), "no USB host");
+        let none = Inspector::new(Region::from_atomics(&empty), None).unwrap().waiting_usb(&[], &[]);
+        assert_eq!(none.map(|d| d.is_none()), Ok(true), "no USB host");
+    }
+
+    /// Mutants `waiting-usb-unread-tree-as-none`, `waiting-usb-unread-device-as-none`.
+    #[test]
+    fn waiting_usb_unread_is_not_none() {
+        let v = words(1024);
+        let w = Writer::init(Region::from_atomics(&v), Class::Public).unwrap();
+        let mut vendor = NodeId::ROOT;
+        w.rebuild(|b| {
+            let usb = b.dir(NodeId::ROOT, "usb")?;
+            let hc = b.dir(usb, "hc0")?;
+            let d = b.dir(hc, "dev0")?;
+            b.u64(d, "claim", 7)?;
+            b.u64(d, "standing", WaitingUsb::STANDING)?;
+            vendor = b.u64(d, "vendor", 0x0781)?;
+            Ok(())
+        })
+        .unwrap();
+        let mut ins = Inspector::new(Region::from_atomics(&v), None).unwrap();
+        assert_eq!(ins.waiting_usb(&[], &[]).unwrap().unwrap().claim, 7);
+        // Its value lies past the end of the area.
+        let metadata = &v[node_word(vendor.0 as usize, 1)];
+        let was = metadata.load(Relaxed);
+        metadata.store((was & 0xffff_ffff) | (v[4].load(Relaxed) >> 32 << 32), Relaxed);
+        assert_eq!(ins.waiting_usb(&[], &[]).err(), Some(Error::Corrupt));
+        metadata.store(was, Relaxed);
+        let mut during = None;
+        w.rebuild(|_| {
+            during = Some(ins.waiting_usb(&[], &[]).err());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(during, Some(Some(Error::Contended)));
     }
 
     #[test]

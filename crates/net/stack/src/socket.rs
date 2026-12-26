@@ -961,6 +961,16 @@ pub fn socket_peer(fd: i32) -> Option<WireAddr> {
     SOCKS.lock().get(fd).map(|s| if s.v6 { WireAddr::V6(s.remote6) } else { WireAddr::V4(s.remote) })
 }
 
+/// A tag of the network `peer` is in, for the program whose root Domain is `program`, which may compare networks and not learn an address: that of its
+/// IPv4 address, or of the first 64 bits of its IPv6 one, which one host may have all of. 0 for no program, and while the pool has no seed.
+pub fn network_tag(program: u32, peer: &WireAddr) -> u64 {
+    match peer {
+        WireAddr::V4(a) => tcp::peer_tag::peer_tag(program, &a.addr),
+        WireAddr::V6(a) => tcp::peer_tag::peer_tag(program, &a.addr[..8]),
+    }
+    .unwrap_or(0)
+}
+
 /// [`connect_install`] for a connection a listener on `port` received.
 fn accept_install(fd: i32, id: u32, h: tcp::TcpHandle, peer: &WireAddr, port: u16) -> bool {
     if !connect_install(fd, id, h, peer) { return false; }

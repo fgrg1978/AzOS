@@ -9,6 +9,7 @@ use core::fmt::{self, Write};
 use core::sync::atomic::AtomicU64;
 
 pub use azos_inspect::{Class, Error, Hist, Kind, Name, NodeId, NodeInfo, Region, Str, Value, FORMAT_VERSION};
+pub use azos_inspect::components::RowStart;
 pub use azos_inspect::Reader;
 
 /// Maximum number of attempts on one region, including the first.
@@ -114,8 +115,8 @@ impl<'a> Inspector<'a> {
 
     /// The first USB device that waits for an administrator (`usb/hcN/devN`), but none that `past` names. One on a port in
     /// `ports` ([`WaitingUsb::port`]) comes after all the others: a device can take a new claim as often as it likes, not a new
-    /// port.
-    pub fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+    /// port. `Err`: the tree could not be read, so nobody knows whether one waits.
+    pub fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Result<Option<WaitingUsb>, Error> {
         self.with(Source::Public, |r| {
             let Some(usb) = r.lookup("usb")? else { return Ok(None) };
             let (mut first, mut later, mut read) = (None, None, Ok(()));
@@ -137,8 +138,6 @@ impl<'a> Inspector<'a> {
             })?;
             read.map(|()| first.or(later))
         })
-        .ok()
-        .flatten()
     }
 
     /// Public nodes, then admin. A rebuild restarts at the root, so the callback can see the old tree first.
@@ -197,6 +196,17 @@ impl WaitingUsb {
     /// The controller and its root port. The devices behind a hub share one.
     pub fn port(&self) -> (u32, u64) {
         (self.controller, self.root_port)
+    }
+
+    /// What it can do, for a person to read.
+    pub fn can_do(&self) -> &str {
+        if self.functions.as_bytes().is_empty() { "not known" } else { self.functions.as_str() }
+    }
+
+    /// Its maker and name to show in double quotes: printable ASCII, and nothing that could end the quotes.
+    pub fn own_words(&self) -> impl Iterator<Item = char> + '_ {
+        let words = [self.maker.as_bytes(), b" ", self.name.as_bytes()];
+        words.into_iter().flatten().map(|&b| if (b == b' ' || b.is_ascii_graphic()) && b != b'"' { b as char } else { '?' })
     }
 
     /// The claim is read first and the kernel writes it last, so the rest is this device's or that of a later one, and then

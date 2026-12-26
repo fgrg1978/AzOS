@@ -39,7 +39,8 @@ static T_COUNT: AtomicU64 = AtomicU64::new(0);
 
 static T_LOCK: AtomicU32 = AtomicU32::new(0);
 
-static mut T_PLAIN: u64 = 0;
+/// Counted by a load and a store, so two threads that count at once lose one.
+static T_PLAIN: AtomicU64 = AtomicU64::new(0);
 
 static T_HANDLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -72,12 +73,12 @@ fn t_unlock() {
 
 const T_ITERS: u64 = 2000;
 
-/// Contend on the lock with a plain (non-atomic) increment under it, and
+/// Contend on the lock with a plain (load, then store) increment under it, and
 /// bump the atomic counter once per iteration.
 extern "C" fn t_contend(_z: u64, _stack: u64, _arg: u64) -> ! {
     for _ in 0..T_ITERS {
         t_lock();
-        unsafe { T_PLAIN = core::ptr::read_volatile(core::ptr::addr_of!(T_PLAIN)) + 1 };
+        T_PLAIN.store(T_PLAIN.load(AO::Relaxed) + 1, AO::Relaxed);
         t_unlock();
         T_COUNT.fetch_add(1, AO::Relaxed);
     }
@@ -221,7 +222,7 @@ pub(crate) fn t_join(i: usize) -> bool {
 pub(crate) fn check_threads() {
     // 1. Contention and join.
     T_COUNT.store(0, AO::Relaxed);
-    unsafe { T_PLAIN = 0 };
+    T_PLAIN.store(0, AO::Relaxed);
     let mut tids = [0isize; 2];
     for i in 0..2 {
         T_CTID[i].store(u32::MAX, AO::Release);
@@ -230,7 +231,7 @@ pub(crate) fn check_threads() {
     expect_true(b"threads: create two threads", tids[0] > 0 && tids[1] > 0);
     for _ in 0..T_ITERS {
         t_lock();
-        unsafe { T_PLAIN = core::ptr::read_volatile(core::ptr::addr_of!(T_PLAIN)) + 1 };
+        T_PLAIN.store(T_PLAIN.load(AO::Relaxed) + 1, AO::Relaxed);
         t_unlock();
     }
     let joined = t_join(0) && t_join(1);
@@ -238,7 +239,7 @@ pub(crate) fn check_threads() {
     expect_eq(b"threads: the atomic count is every thread's", T_COUNT.load(AO::Relaxed) as isize,
               (2 * T_ITERS) as isize);
     expect_eq(b"threads: the futex lock kept the plain count exact",
-              unsafe { core::ptr::read_volatile(core::ptr::addr_of!(T_PLAIN)) } as isize, (3 * T_ITERS) as isize);
+              T_PLAIN.load(AO::Relaxed) as isize, (3 * T_ITERS) as isize);
     // 2. The futex answers.
     let w = AtomicU32::new(5);
     expect_eq(b"threads: futex_wait on a word that differs -> Again", sys::call_error::word_of(sys::futex::wait(&w, 6, 0)), -(sys::Status::Again as isize));

@@ -90,7 +90,7 @@ fn task(_arg: usize) {
         });
         if len != 0 {
             let irq = azos_arch::ARCH.disable_all();
-            let woke = typed[..len].iter().fold(false, |w, &b| azos_console::uart::rx_push(b) | w);
+            let woke = typed[..len].iter().fold(false, |w, &b| azos_console::uart::rx_push_line(b) | w);
             azos_arch::ARCH.restore(irq);
             if woke {
                 crate::boot::console_rx_wake();

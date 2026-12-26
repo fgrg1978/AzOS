@@ -997,6 +997,11 @@ impl CacheMut<'_> {
         self.find_dirty_epoch(blk, run.epoch)
     }
 
+    /// The first block of `run` is a file's.
+    pub fn holds_data(&self, run: &Run) -> bool {
+        self.run_line(run, run.block).is_some_and(|i| self.tags[i].data)
+    }
+
     /// The device cannot store the first block of `run`. A file's bytes are forgotten, unless they were written again since: a read then asks
     /// the device. `false`: it is not a file's, and stays.
     pub fn give_up(&mut self, run: &Run) -> bool {

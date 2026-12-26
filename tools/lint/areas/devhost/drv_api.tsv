@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # drv_api: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 11
+# api_level 13
 block::const BLOCK_SHIFT_MAX	const BLOCK_SHIFT_MAX: u8 = 12
 block::const BOOT_DISK	const BOOT_DISK: u32 = 0
 block::const DiskId::MAX	const MAX: usize = 20
 block::const HW_TAGS_MAX	const HW_TAGS_MAX: usize = 32
+block::const IrqWatch::LOST_S	const LOST_S: u64 = 4
 block::const IrqWatch::ROW	const ROW: u32 = 16
 block::const SECTOR	const SECTOR: usize = 512
 block::const SECTOR_SHIFT	const SECTOR_SHIFT: u8 = 9
@@ -120,12 +121,13 @@ block::fn DiskId::kind	fn kind(&self) -> IdKind
 block::fn DiskId::padded	fn padded(&self) -> &[u8; DiskId::MAX]
 block::fn DiskId::serial	fn serial(text: &[u8; DiskId::MAX]) -> Option<DiskId>
 block::fn DiskId::wwn	fn wwn(name: &[u8]) -> Option<DiskId>
-block::fn DiskName::digest	fn digest(&self) -> u64
-block::fn DiskName::tag	fn tag(&self) -> DiskTag
+block::fn DiskName::digest	fn digest(&self, key: &[u64; 2]) -> u64
+block::fn DiskName::record_id	fn record_id(&self) -> u64
 block::fn Durability::of	fn of(wrote: bool, flush: Result<(), FlushError>) -> Durability
 block::fn HwCmd::blocks	fn blocks(&self, shift: u8) -> Option<(u64, u32)>
+block::fn IrqWatch::late	fn late(&self) -> u32
 block::fn IrqWatch::new	const fn new() -> Self
-block::fn IrqWatch::silent	fn silent(&self, taken: u32, done: impl FnOnce() -> bool) -> bool
+block::fn IrqWatch::silent	fn silent(&self, taken: u32, now: u64, hz: u64, done: impl FnOnce() -> bool) -> bool
 block::fn Part::device	fn device(&self) -> &D
 block::fn Part::new	fn new(inner: D, start: u64, sectors: u64) -> Option<Self>
 block::fn StallClock::credit	fn credit(&self) -> u64
@@ -168,6 +170,7 @@ block::trait BlockDev/fn submit	fn submit(&mut self, req: BlockReq<'_>) -> Resul
 block::trait BlockDev/fn write	fn write(&mut self, sector: u64, buf: &[u8]) -> Result<(), BlockError> @dflt
 block::trait BlockDev/fn write_flagged	fn write_flagged(&mut self, sector: u64, buf: &[u8], flags: u32) -> Result<(), BlockError> @dflt
 block::trait HwQueue	trait HwQueue: Sync
+block::trait HwQueue/fn arrivals	fn arrivals(&self) -> u32 @dflt
 block::trait HwQueue/fn caps	fn caps(&self) -> HwCaps @req
 block::trait HwQueue/fn claim	fn claim(&self) -> Claim @req
 block::trait HwQueue/fn claim_urgent	fn claim_urgent(&self) -> Claim @dflt
@@ -191,7 +194,7 @@ block::trait OwnErase/fn look	fn look(&self) -> Option<EraseStep> @req
 block::use azos_devif::block::{FLAGS_ALL, FLAG_FUA, FLAG_PREFLUSH}	
 console::trait Console	trait Console: Send + Sync
 console::trait Console/fn write_bytes	fn write_bytes(&self, bytes: &[u8]) @req
-crate::const API_LEVEL	const API_LEVEL: u16 = 11
+crate::const API_LEVEL	const API_LEVEL: u16 = 13
 crate::mod block	
 crate::mod console	
 crate::mod net	

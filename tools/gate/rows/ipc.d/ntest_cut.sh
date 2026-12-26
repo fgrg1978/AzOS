@@ -59,14 +59,14 @@ ntest_cut_row() { # ntest_cut_row <label> <isa: rv|arm|x86> [runtime canary: the
 cut_boot() { # cut_boot <log> <stop ERE> [qemu args...]: ntest_cut_row's disk and kernel, killed at the first line that matches
     local log="$1" stop="$2" i=0 pid; shift 2
     : >"$log"
-    while [ $(qemu_count) -ge 4 ]; do sleep 2; done
+    qemu_wait
     set -- -smp 4 -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 "$@"
     case "$isa" in
     rv) "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -global virtio-mmio.force-legacy=false "$@" \
             </dev/null >"$log" 2>&1 & ;;
     arm) "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -nographic -kernel "$kimg" \
             -global virtio-mmio.force-legacy=false "$@" </dev/null >"$log" 2>&1 & ;;
-    x86) "$QEMU_X86" --tcg -M "${X86_MACHINE:-microvm}" -cpu "${X86_CPU:-max}" -m 256M -nographic -no-reboot \
+    x86) "$QEMU_X86" -M "${X86_MACHINE:-microvm}" -cpu "${X86_CPU:-max}" -m 256M -nographic -no-reboot \
             -kernel "$kimg" "$@" </dev/null >"$log" 2>&1 & ;;
     esac
     pid=$!

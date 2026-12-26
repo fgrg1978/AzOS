@@ -16,11 +16,21 @@ struct Fake {
     steps: usize,
     /// The TPM extends and its answer is lost.
     mute: bool,
+    /// It takes nothing.
+    refuses: Refuses,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Refuses {
+    No,
+    /// Known only when it is tried.
+    Untold,
+    Told,
 }
 
 impl Fake {
     fn new() -> Self {
-        Fake { files: [Vec::new(), Vec::new()], nv: [0; 32], moved: false, steps: usize::MAX, mute: false }
+        Fake { files: [Vec::new(), Vec::new()], nv: [0; 32], moved: false, steps: usize::MAX, mute: false, refuses: Refuses::No }
     }
 
     fn step(&mut self) -> bool {
@@ -56,7 +66,7 @@ impl Home for Fake {
         (!self.mute).then_some(self.nv)
     }
     fn extend(&mut self, data: &Digest) -> bool {
-        let on = !self.moved && self.step();
+        let on = !self.moved && self.refuses == Refuses::No && self.step();
         if on {
             self.nv = extended(&self.nv, data);
         }
@@ -65,8 +75,11 @@ impl Home for Fake {
     fn moved(&mut self) -> bool {
         self.moved
     }
+    fn renewable(&mut self) -> bool {
+        self.refuses != Refuses::Told
+    }
     fn renew(&mut self, data: &Digest) -> bool {
-        let on = self.step();
+        let on = self.refuses == Refuses::No && self.step();
         if on {
             (self.nv, self.moved) = (extended(&[0; 32], data), false);
         }
@@ -112,7 +125,7 @@ fn replaced_floor_files_are_lost() {
     let mut bent = home.files.clone();
     bent.iter_mut().for_each(|f| *f.last_mut().unwrap() ^= 1);
     for files in [old, [Vec::new(), Vec::new()], bent] {
-        let mut home = Fake { files, nv: home.nv, moved: false, steps: usize::MAX, mute: false };
+        let mut home = Fake { files, nv: home.nv, moved: false, steps: usize::MAX, mute: false, refuses: Refuses::No };
         assert_eq!(home.floor(FW), Err(Lost));
         assert_eq!(home.floor(FW), Err(Lost), "reading them changed nothing");
         assert_eq!(commit(&mut home, &set(&[(FW, 5)])), Some(true), "a repair starts them again");
@@ -164,6 +177,9 @@ impl Home for Unanswered<'_> {
     }
     fn moved(&mut self) -> bool {
         self.0.moved()
+    }
+    fn renewable(&mut self) -> bool {
+        self.0.renewable()
     }
     fn renew(&mut self, data: &Digest) -> bool {
         self.0.renew(data);
@@ -224,6 +240,46 @@ fn unanswered_renewal_is_found_again() {
             assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true));
         }
         assert_eq!(home.floor(FW), Ok(if next { 4 } else { 6 }));
+    }
+}
+
+/// An index that says it cannot be bound again costs no write, at a start or for a raise, and takes the raise once it can.
+/// **Mutant** `floor-anchor-stuck-written`: red.
+#[test]
+fn stuck_anchor_writes_nothing() {
+    let mut home = holding(4);
+    let files = home.files.clone();
+    (home.moved, home.refuses, home.steps) = (true, Refuses::Told, 100);
+    for start in 0..3 {
+        assert_eq!(load(&mut home).map(|h| h.unwrap().get(FW)), Ok(4), "start {start}");
+        assert_eq!(commit(&mut home, &set(&[(FW, 5)])), None);
+        assert_eq!((home.steps, home.files == files), (100, true), "start {start}");
+    }
+    home.refuses = Refuses::No;
+    assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true));
+    assert_eq!(home.floor(FW), Ok(6));
+}
+
+/// A step the TPM refuses only when it is tried leaves both files vouched for, also when one was lost before.
+/// **Mutant** `floor-anchor-refused-file-kept`: red.
+#[test]
+fn refused_step_keeps_two_files() {
+    for moved in [false, true] {
+        for lost in [None, Some(0), Some(1)] {
+            let mut home = holding(4);
+            let files = home.files.clone();
+            if let Some(i) = lost {
+                home.files[i].clear();
+            }
+            (home.moved, home.refuses) = (moved, Refuses::Untold);
+            assert_eq!(commit(&mut home, &set(&[(FW, 5)])), None);
+            assert!(home.files == files, "moved {moved}, file {lost:?} lost");
+            assert_eq!(home.floor(FW), Ok(4));
+            assert!(home.files == files, "moved {moved}, file {lost:?} lost, after a start");
+            home.refuses = Refuses::No;
+            assert_eq!(commit(&mut home, &set(&[(FW, 6)])), Some(true));
+            assert_eq!(home.floor(FW), Ok(6));
+        }
     }
 }
 

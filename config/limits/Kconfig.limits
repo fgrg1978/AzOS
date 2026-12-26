@@ -326,6 +326,22 @@ config MAX_PORTS
       ceil(log2(MAX_PORTS)) index bits and the rest generation (objref.rs,
       asserted at build); 65,536 ports leave 16 generation bits.
 
+config PORT_RESERVED_SLOTS
+    int "Ports: places kept for a program that owns none"
+    range 1 32768
+    default 1  if HWCLASS_EMBEDDED
+    default 4  if (HWCLASS_SBC || HWCLASS_DESKTOP)
+    default 64 if HWCLASS_SERVER
+    default 4
+    help
+      crates/core/ipc/src/port.rs, PORTS_RESERVED: the last places of the
+      table of MAX_PORTS ports. A program that owns a port is refused
+      (TableFull) when only these are left, however far it is from its
+      share; one that owns none still gets its first, and the kernel its own.
+
+      Each place serves one program, so size it to the programs that may
+      start while the table is crowded. At most half of MAX_PORTS.
+
 config MAX_PORT_SOURCES
     int "Event sources every port carries"
     range 2 64
@@ -1508,6 +1524,19 @@ config MAX_IO_RINGS
       Creating a ring also takes its pages from the page allocator
       (IORING_SQ_MAX).
 
+config IORING_RESERVED_SLOTS
+    int "io_ring: places kept for a program that owns none"
+    range 1 128
+    default 1 if HWCLASS_EMBEDDED
+    default 4 if (HWCLASS_DESKTOP || HWCLASS_SERVER)
+    default 2
+    help
+      crates/core/ipc/src/io_ring/state.rs, IO_RINGS_RESERVED: the last
+      places of the table of MAX_IO_RINGS rings. A program that owns a ring
+      is refused (TableFull) when only these are left; one that owns none
+      still gets its first, and the kernel its own. At most half of
+      MAX_IO_RINGS.
+
 config IORING_SQ_MAX
     int "io_ring: most submission entries one ring may ask for"
     range 32 4096
@@ -1563,6 +1592,27 @@ config MAX_MEMOBJS
       back. MM_PRELOAD_CACHES makes them all at boot. Resident object data uses
       page-allocator frames. MM_REGIONS_PER_SPACE bounds the mapping
       records in each address space.
+
+config MEMOBJ_RESERVED_SLOTS
+    int "MemObj: places kept for a program that owns none"
+    range 1 1024
+    default 1  if HWCLASS_EMBEDDED
+    default 8  if HWCLASS_SBC
+    default 16 if HWCLASS_DESKTOP
+    default 64 if HWCLASS_SERVER
+    default 8
+    help
+      crates/core/mm/src/memobj.rs, MEMOBJ_RESERVED: the last places of the
+      table of MAX_MEMOBJS objects. A program that owns an object or maps a
+      file is refused (TableFull) when only these are left, however far it is
+      from its share; one that has neither still gets its first object, and
+      the kernel its own. The page cache gets none of them.
+
+      Two programs that each take half the table would otherwise leave no
+      place for a third. Each place serves one program, so size it to the
+      programs that may start while the table is crowded. The rest of the
+      table, MAX_MEMOBJS less this, is what the others and the page cache
+      share: under half of the table can be kept.
 
 config MM_MEMOBJ_MAX_PAGES
     int "Pages of the largest memory object"
@@ -1697,7 +1747,8 @@ config IORING_MAX_PARKED
       pass parks here instead of blocking the submitter; each parked entry
       reserves one CQ slot, so a ring never parks more than its CQ holds
       (32 unless it was set up larger, IORING_SQ_MAX). A ring that holds this many refuses the
-      next parking entry with -EBUSY (CQE_F_REFUSED).
+      next parking entry with -EBUSY (CQE_F_REFUSED). With IORING_ASYNC a ring
+      has one slot more, for a block entry only, which waits instead.
 
       Cost: .bss per parked slot per ring (MAX_IO_RINGS x this), the same on
       every ISA; a pass scans the slots only while one is occupied. Raise it
@@ -2599,15 +2650,20 @@ config SYSIMAGE_PLACE_REQUIRE
     help
       crates/core/sched/src/sysimage.rs. The kernel draws the place of each
       system image at boot. There is none to draw without an entropy seed, or
-      when no place has room for the image.
+      when no place has room for the image. With y a boot with no seed yet
+      first waits for one, ENTROPY_UNSEEDED_WAIT_MS at most.
 
       y: the image is refused, and so is every program on it, with a line on
       the console and a boot-chain record (reason 6). The static programs run,
       the component manager among them. n: the image stays at its linked
       address, the same at every boot, and the sysimage-place record is Deny.
 
-      Default y above the General security level, as KASLR_REQUIRE for the
-      kernel's own place. A build that sets it lower says so at boot.
+      y needs a credited entropy source (ENTROPY_CREDITED_AT_BOOT): the
+      kernel does not compile without one. This option is not turned off for want of it.
+
+      Default y in the Hardened and Confidential postures and in a
+      certifiable build, as KASLR_REQUIRE for the kernel's own place. The
+      separation-static posture draws no places. A build that sets it lower says so at boot.
 
 config EXEC_REMOVABLE_REHASH
     bool "Hash every image spawned from a removable volume (no digest or kept-frame cache)"
@@ -2913,13 +2969,14 @@ config INFSRV_CONTEXTS
     default 4 if HWCLASS_EMBEDDED
     default 8
     help
-      userspace/services/infsrv, CONTEXTS: a client context is one endpoint
-      capability, its badge the context. The service keeps for each the
+      userspace/services/infsrv, CONTEXTS: a client context is one calling
+      topology row's badge. The service keeps for each the
       energy it has used in the current window and a latest-verdict log
       object of its own (a client is lent its own, never another's). A call
       from one badge more than this is told BUSY until a context is given
       back or lapses (INFSRV_CONTEXT_IDLE_MS): a table that evicted a live one
       would let one tenant reset another's account by flooding it.
+      Topology admission refuses more calling rows than this limit.
 
 config INFSRV_CONTEXT_IDLE_MS
     int "Inference service: time an unused context is kept (ms)"

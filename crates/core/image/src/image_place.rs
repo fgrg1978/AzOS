@@ -12,6 +12,10 @@ use super::*;
 /// the window holding an address of the group. `p_memsz` is the length of the group.
 pub const PT_SYSIMAGE_RELR: u32 = 0x6000_0001;
 
+/// `p_type` of the header of a client that covers the addresses the image calls it at: whole pages of the client's file, the
+/// first of its data for the image.
+pub const PT_SYSIMAGE_CALLS: u32 = 0x6000_0002;
+
 /// The lowest address an image is placed at: where native programs are linked.
 pub const IMAGE_FLOOR: usize = 0x20_0000;
 
@@ -158,6 +162,16 @@ fn native_slide(span: &Span, p: &ImageParams) -> Result<Slide, SegReject> {
     let fits = span.lo.checked_add(d).is_some_and(|start| start >= p.limits.guard_limit)
         && page_up(span.hi, p.limits.page_size).checked_add(d).is_some_and(|end| end <= p.limits.low_max);
     if aligned && fits { Ok(Slide { own: d, ..slide }) } else { Err(SegReject::Span) }
+}
+
+/// The pages of [`PT_SYSIMAGE_CALLS`] as linked, for a client of `image`. `None`: not one such header, or not whole pages of
+/// one writable segment's file bytes right behind the window.
+pub(super) fn client_calls(elf: &[u8], hdr: ElfHeader, image: &SysImage, page: usize) -> Option<(usize, usize)> {
+    let mut headers = (0..hdr.phnum).filter_map(|i| ph_at(elf, hdr, i)).filter(|&ph| rd32(elf, ph) == PT_SYSIMAGE_CALLS);
+    let (Some(ph), None) = (headers.next(), headers.next()) else { return None };
+    let (at, len) = (usize::try_from(rd64(elf, ph + 16)).ok()?, usize::try_from(rd64(elf, ph + 40)).ok()?);
+    let pages = image.window()?.1 == at && at % page == 0 && len != 0 && len % page == 0;
+    (pages && in_filled_writable(elf, hdr, at, len)).then(|| (at, at + len))
 }
 
 /// The places something can be put at: multiples of `step`, `count` of them, without the `skip` that start at `gap`.

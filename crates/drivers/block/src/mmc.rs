@@ -315,7 +315,7 @@ fn sleep_for_event<R: Mmio>(r: &R, idx: usize, deadline: u64) -> bool {
             slept = (h.block_until)(until);
             if slept {
                 IRQ_SLEPT[idx].fetch_add(1, Ordering::Relaxed);
-                if IRQ_WATCH[idx].silent(IRQ_TAKEN[idx].load(Ordering::Relaxed), answered) {
+                if IRQ_WATCH[idx].silent(IRQ_TAKEN[idx].load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, answered) {
                     azos_records::kwarn!("[MMC] slot {}: {}", idx, SILENT_DISK);
                 }
             }

@@ -7,7 +7,8 @@
 //! ```text
 //!   gates      the build allows it; the platform can sleep and come back; no
 //!              task holds a system power assertion; no row to freeze holds a
-//!              live effect; one CPU is online; the caller holds a wake source
+//!              live effect; no vCPU of a guest runs; one CPU is online (the
+//!              firmware sleep only); the caller holds a wake source
 //!   record     Rule::Suspend, Admit, state ENTER
 //!   freeze     user tasks stop at their next return to user mode; the tasks
 //!              that serve a device, and who they call, run on
@@ -92,6 +93,9 @@ pub enum Reason {
     WakePending = 15,
     /// A ring-3 driver's device stayed up, or its driver did not answer.
     DriverBusy = 16,
+    /// A vCPU of a guest runs, a held one too: its thread is the kernel's, which no freeze stops.
+    /// Blockers are those vCPUs. 17 is the endpoint's own (`SUSPEND_REFUSED_PROVENANCE`).
+    GuestRuns = 18,
 }
 
 impl Reason {
@@ -119,6 +123,7 @@ impl Reason {
             14 => Reason::EffectLive,
             15 => Reason::WakePending,
             16 => Reason::DriverBusy,
+            18 => Reason::GuestRuns,
             _ => return None,
         })
     }
@@ -142,6 +147,7 @@ impl Reason {
             Reason::EffectLive => "a row to freeze holds a live effect",
             Reason::DriverBusy => "a ring-3 driver's device stayed up",
             Reason::WakePending => "a wake source fired",
+            Reason::GuestRuns => "a virtual machine runs",
         }
     }
 }
@@ -171,17 +177,24 @@ pub struct Clocks {
     /// Nanoseconds from a clock that runs through suspend (an RTC, or an
     /// always-on counter). Origin is arbitrary. `None` if the platform has none.
     pub persistent_ns: Option<u64>,
+    /// How far that clock moves at once: a real-time clock counts seconds. 0 for one as fine as the monotonic clock.
+    pub persistent_step_ns: u64,
 }
 
 /// Slept time the monotonic clock missed: persistent advance minus monotonic
 /// advance. If that counter ran through the sleep, both moved together, this
-/// is 0, and `CLOCK_BOOTTIME` already matches `CLOCK_MONOTONIC`. Without a
-/// persistent reading on both sides the length is unknown, and is not invented.
+/// is 0, and `CLOCK_BOOTTIME` already matches `CLOCK_MONOTONIC`: a difference
+/// below the persistent clock's step is its rounding. Without a persistent
+/// reading on both sides the length is unknown, and is not invented.
 pub fn slept_ns(before: Clocks, after: Clocks) -> u64 {
-    match (before.persistent_ns, after.persistent_ns) {
-        (Some(b), Some(a)) => a.saturating_sub(b).saturating_sub(after.mono_ns.saturating_sub(before.mono_ns)),
-        _ => 0,
-    }
+    let (Some(b), Some(a)) = (before.persistent_ns, after.persistent_ns) else { return 0 };
+    let missed = a.saturating_sub(b).saturating_sub(after.mono_ns.saturating_sub(before.mono_ns));
+    if missed < after.persistent_step_ns { 0 } else { missed }
+}
+
+/// What the resume record says: the time the monotonic clock missed, or, when it missed none, the time it counted.
+fn asleep_ns(missed: u64, before: Clocks, after: Clocks) -> u64 {
+    if missed != 0 { missed } else { after.mono_ns.saturating_sub(before.mono_ns) }
 }
 
 /// Admit or refuse. The rest of a `Rule::Suspend` record is `state`,
@@ -262,6 +275,9 @@ pub trait Platform {
     /// CPUs online, including the caller. Asked with the CPUs held.
     fn online_cpus(&self) -> u32;
 
+    /// The sleep needs every other CPU off (the firmware's does). In suspend to idle each CPU goes idle by itself.
+    fn one_cpu(&self) -> bool;
+
     /// Wake sources that can end the sleep: interrupt capabilities `caller`
     /// holds. Topology sources (`thaws`, `wakes`) only thaw their own sets.
     fn wake_sources(&self, caller: u32) -> u32;
@@ -273,6 +289,9 @@ pub trait Platform {
     /// Rows a freeze would stop while a live effect is still held: a non-Safe
     /// effect in flight, or an effect lease to renew.
     fn live_effects(&self) -> u32;
+
+    /// vCPUs of guests that have a thread now.
+    fn running_vcpus(&self) -> u32;
 
     /// A wake source fired since the freeze.
     fn wake_pending(&self) -> bool;
@@ -292,7 +311,8 @@ pub trait Platform {
     fn unnotify(&self) -> u32;
 
     /// User tasks stop at their next return to user mode. The ring-3 drivers [`notify`](Platform::notify) asks, and whoever
-    /// they call, run on; so do the caller, in its call, and kernel tasks.
+    /// they call, run on; so do the caller, in its call, and kernel tasks. It waits until none of the others runs on any CPU:
+    /// what one of them still wrote would miss the storage step. `Err` leaves none frozen.
     fn freeze(&self) -> Result<(), ()>;
 
     /// The drivers stop as well.
@@ -363,8 +383,8 @@ fn refuse<P: Platform + ?Sized>(p: &P, subject: u32, r: Refusal) -> Outcome {
 }
 
 /// Sleep until a full wake. A partial wake is recorded; once its set is idle
-/// the machine sleeps again. A live effect on a row that would stay frozen
-/// turns that wake into a full resume.
+/// the machine sleeps again. A live effect on a row that would stay frozen, or
+/// a guest the set started, turns that wake into a full resume.
 fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
     loop {
         let root = match p.enter()? {
@@ -376,13 +396,12 @@ fn sleep<P: Platform + ?Sized>(p: &P, subject: u32) -> Result<(), i32> {
             Dark::Full => return Ok(()),
             Dark::Idle { up_ms } => up_ms,
         };
-        let effects = p.live_effects();
-        if effects > 0 && !cfg!(feature = "suspend-effect-gate-canary") {
+        if let Some(r) = effect_live(p).or_else(|| guest_runs(p)) {
             p.record(subject, Record {
                 verdict: Verdict::Refuse,
                 state: STATE_REDARK,
-                blockers: effects as u64,
-                reason: Reason::EffectLive.code() as u64,
+                blockers: r.blockers as u64,
+                reason: r.reason.code() as u64,
             });
             return Ok(());
         }
@@ -399,6 +418,11 @@ fn effect_live<P: Platform + ?Sized>(p: &P) -> Option<Refusal> {
     let effects = p.live_effects();
     let skipped = cfg!(feature = "suspend-effect-gate-canary");
     (effects > 0 && !skipped).then_some(Refusal { reason: Reason::EffectLive, blockers: effects, detail: 0 })
+}
+
+fn guest_runs<P: Platform + ?Sized>(p: &P) -> Option<Refusal> {
+    let vcpus = p.running_vcpus();
+    (vcpus > 0).then_some(Refusal { reason: Reason::GuestRuns, blockers: vcpus, detail: 0 })
 }
 
 /// The tasks back, their devices, then the storage writers. How many devices stayed down.
@@ -432,11 +456,11 @@ pub fn run<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
 
 /// The rest of [`run`], with the CPUs held: the count taken here is the one the machine sleeps with.
 fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
-    let others = p.online_cpus().saturating_sub(1);
+    let others = if p.one_cpu() { p.online_cpus().saturating_sub(1) } else { 0 };
     if others > 0 {
         return refuse(p, subject, Refusal { reason: Reason::CpusOnline, blockers: others, detail: 0 });
     }
-    if let Some(r) = effect_live(p) {
+    if let Some(r) = effect_live(p).or_else(|| guest_runs(p)) {
         return refuse(p, subject, r);
     }
     if p.wake_sources(caller) == 0 {
@@ -466,7 +490,7 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     }
     p.freeze_drivers();
     // Programs ran until the freeze, and the drivers until now.
-    if let Some(r) = asserted(p).or_else(|| effect_live(p)) {
+    if let Some(r) = asserted(p).or_else(|| effect_live(p)).or_else(|| guest_runs(p)) {
         thaw(p);
         return refuse(p, subject, r);
     }
@@ -496,13 +520,14 @@ fn run_held<P: Platform + ?Sized>(p: &P, caller: u32, subject: u32) -> Outcome {
     if let Err(code) = entered {
         return refuse(p, subject, Refusal { reason: Reason::EnterFailed, blockers: 0, detail: code });
     }
-    let slept = slept_ns(before, p.clocks());
+    let after = p.clocks();
+    let slept = slept_ns(before, after);
     if slept != 0 {
         p.add_boot_ns(slept);
     }
     p.record(subject, Record {
         verdict: Verdict::Admit,
-        state: STATE_RESUME | (slept / 1_000_000) << 8,
+        state: STATE_RESUME | (asleep_ns(slept, before, after) / 1_000_000) << 8,
         blockers: unresumed as u64,
         reason: 0,
     });

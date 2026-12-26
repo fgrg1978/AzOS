@@ -106,8 +106,7 @@ config DECISION_SLACK
 config RECEIPT_PROVENANCE
     bool "Decision receipts: who held the authority, which row signed, which writer"
     depends on DECISION_REFUSALS_DURABLE
-    default y if !SECURITY_GENERAL
-    default y if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    default y if CONTROL_DOMAIN || !SECURITY_GENERAL
     default n
     help
       A durable decision record (the full form, crates/core/decision `prov`)

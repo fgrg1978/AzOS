@@ -34,12 +34,12 @@ fn current() -> LaunchSet {
 
 /// May `row` run now? Outside safe mode every row may.
 pub(crate) fn admits(row: &TaskSpec<'_>) -> bool {
-    current().admits(row)
+    !super::seed_hold::held() && current().admits(row)
 }
 
 /// May the row named exactly `name` run now? In safe mode a name no row has may not.
 pub(crate) fn admits_row(name: &[u8]) -> bool {
-    !safe_mode_active() || azos_topology::get().is_some_and(|t| current().admits_name(t, name))
+    !safe_mode_active() || (!super::seed_hold::held() && azos_topology::get().is_some_and(|t| current().admits_name(t, name)))
 }
 
 /// Does safe mode leave the boot launcher anything to start?

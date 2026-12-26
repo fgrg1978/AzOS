@@ -27,6 +27,20 @@ fn by_reg(reg: u64) -> Option<usize> {
 #[cfg(test)]
 const BOUNDS: azos_thermal::dt::Bounds = azos_thermal::dt::Bounds { critical_max_mdeg: 115_000, poll_max_ms: 10_000 };
 
+#[test]
+fn watch_features_are_independent() {
+    let manifest = include_str!("../../../../kernel/Cargo.toml");
+    let feature = manifest.lines().find(|line| line.starts_with("thermal = ")).unwrap();
+    assert!(!feature.contains("\"energy\""));
+    assert!(feature.contains("azos_behavior?/thermal"));
+    let config = include_str!("../../../../crates/core/energy/Kconfig.energy");
+    let watch = config.split("config THERMAL\n").nth(1).unwrap().split("config THERMAL_TASK_PRIORITY").next().unwrap();
+    assert!(!watch.contains("depends on ENERGY"));
+    assert!(watch.contains("default y if ARCH_X86_64 || SOC_STARFIVE || SOC_K1 || (RPI_FIRMWARE && !BOARD_QEMU)"));
+    let boot = include_str!("../../../../kernel/src/boot/thermal.rs");
+    assert!(boot.contains("azos_behavior::safety::set_thermal_level(settled.level, lasts);"));
+}
+
 #[cfg(test)]
 mod x86_pc;
 
@@ -64,6 +78,18 @@ mod thermal {
         let mut t = Thermal::new();
         t.push_zone(zone(min, max, &m)).unwrap();
         t
+    }
+
+    #[test]
+    fn unmapped_passive_trip_degrades() {
+        let mut z = Zone::new(b"cpu", 0);
+        z.push_trip(Trip { temp_mdeg: PASSIVE, hyst_mdeg: HYST, kind: TripKind::Passive }).unwrap();
+        let mut t = Thermal::new();
+        t.push_zone(z).unwrap();
+        t.update(0, PASSIVE, 0);
+        assert_eq!(t.settle(0).level, LEVEL_CAUTIOUS);
+        t.update(0, PASSIVE - HYST as i32 - 1, 1);
+        assert_eq!(t.settle(1).level, 0);
     }
 
     #[test]
@@ -300,6 +326,29 @@ mod thermal {
         t.settle(4);
         assert!((0..t.logged().min(LOG_LEN as u32) as usize).filter(|&i| t.record(i).unwrap().event == Event::Shutdown).count() <= 1);
         assert!(t.logged() >= n);
+    }
+
+    /// A hot trip read three times in a row, a lost sensor, or the critical trip at once. One wrong read, passive heat and a trip that ended are no heat that lasts.
+    ///
+    /// Mutants `heat-lasts-at-once`, `heat-lasts-passive`, `heat-lasts-kept`, `heat-lasts-lost-sensor`, `heat-lasts-critical`.
+    #[test]
+    fn heat_lasts_over_three_reads() {
+        let read = |t: &mut Thermal, mdeg| {
+            t.update(0, mdeg, 0);
+            t.settle(0);
+            t.heat_lasts()
+        };
+        let mut t = thermal(0, 3);
+        assert_eq!([HOT, 40_000, HOT, HOT].map(|mdeg| read(&mut t, mdeg)), [false; 4]);
+        assert!(read(&mut t, HOT) && read(&mut t, HOT));
+        assert!(!read(&mut t, 40_000), "the heat ended");
+        assert!((0..10).all(|_| !read(&mut t, PASSIVE)));
+        for lost in [false, false, true] {
+            t.sensor_failed(0, 0);
+            assert_eq!(t.heat_lasts(), lost);
+        }
+        assert!(!read(&mut t, 40_000), "the sensor is back");
+        assert!(read(&mut t, CRIT) && read(&mut t, 40_000), "the shutdown of a critical read stands");
     }
 
     #[test]
@@ -1581,6 +1630,28 @@ mod runtime {
         run(&mut r, &mut hw, &m, &Inputs::IDLE, 300, 2);
         assert_eq!(hw.sets.last(), Some(&2_000_000), "put back where firmware had it");
         assert_eq!(r.last().level, 0);
+    }
+
+    #[test]
+    fn watch_without_energy_model() {
+        let m = &EnergyModel::NONE;
+        use azos_energy::thermal::{Trip, TripKind, Zone};
+        let mut z = Zone::new(b"cpu", 0);
+        z.poll_ms = 1000;
+        for (temp_mdeg, kind) in [(PASSIVE, TripKind::Passive), (HOT, TripKind::Hot), (CRIT, TripKind::Critical)] {
+            z.push_trip(Trip { temp_mdeg, hyst_mdeg: 0, kind }).unwrap();
+        }
+        let mut t = Thermal::new();
+        t.push_zone(z).unwrap();
+        let mut r = Runtime::new(t);
+        let mut hw = Hw::at(PASSIVE);
+        assert_eq!(r.tick(&mut hw, m, 0, &Inputs::IDLE).level, LEVEL_CAUTIOUS);
+        hw.temp = Ok(HOT);
+        assert_eq!(r.tick(&mut hw, m, 1000, &Inputs::IDLE).level, LEVEL_SLOW);
+        hw.temp = Ok(CRIT);
+        assert_eq!(r.tick(&mut hw, m, 2000, &Inputs::IDLE), Settled { level: LEVEL_CONTAINED, shutdown: true });
+        assert_eq!(hw.reads, 3);
+        assert!(hw.sets.is_empty());
     }
 
     #[test]

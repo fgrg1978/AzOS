@@ -5,6 +5,12 @@
 #[path = "../../../../crates/core/sched/src/rt/share.rs"]
 mod share;
 
+mod domain {
+    pub fn index(key: u32) -> usize {
+        key as usize
+    }
+}
+
 use super::tid_lookup::{body, strip};
 use azos_common::envelope::rt_permitted;
 use share::Shares;
@@ -17,7 +23,7 @@ const SLOW: u8 = 2;
 const SIX: u32 = 60_000;
 
 /// What `rt::reserve` and `rt::declare` do around the row: `Denied` is `false`.
-fn ask(s: &S, level: u8, dom: usize, task: usize, ppm: u32) -> bool {
+fn ask(s: &S, level: u8, dom: u32, task: usize, ppm: u32) -> bool {
     let claim = s.claim(dom, ppm);
     if !rt_permitted(level, ppm + claim.beside()) {
         return false;
@@ -80,8 +86,45 @@ fn ended_booking_leaves_once() {
     assert_eq!((sum(1), sum(2)), (0, 30_000), "a thread that changes Domain takes its share along");
     s.end(1);
     assert_eq!(sum(2), 0);
-    assert!(ask(&s, FULL, usize::MAX, 3, SIX), "a task in no Domain is not counted");
-    s.end(3);
+    assert!(ask(&s, FULL, 0, 3, SIX), "a task in no Domain is not counted");
+    assert_eq!(s.end(3), 0);
+}
+
+/// A task that changes Domain is in one sum or the other at any instant, or a request asked meanwhile finds room that is not there.
+/// The Domain is the same one here, so its sum may never look smaller. Mutant `rt-share-dips-in-swap`.
+#[test]
+fn moving_share_never_dips() {
+    let follow = strip(include_str!("../../../../crates/core/sched/src/rt/share.rs"));
+    assert!(!body(&follow, "pub fn follow(").contains(".end("), "it leaves the old sum before it is in the new one");
+    let s = S::new();
+    assert!(ask(&s, SLOW, 1, 0, SIX));
+    let least = std::thread::scope(|t| {
+        let looker = t.spawn(|| (0..200_000).map(|_| s.claim(1, 0).beside()).min().unwrap());
+        while !looker.is_finished() {
+            s.follow(0, 1);
+        }
+        looker.join().unwrap()
+    });
+    assert_eq!((least, s.claim(1, 0).beside(), s.end(0)), (SIX, SIX, 1));
+}
+
+/// One request, tried on one CPU after another: it counts once, for as long as it is asked or booked. Mutant `rt-second-booking-uncounted`.
+#[test]
+fn request_counts_once() {
+    let s = S::new();
+    let sum = || s.claim(1, 0).beside();
+    let asked = s.claim(1, SIX);
+    assert_eq!(sum(), SIX);
+    asked.keep(0);
+    assert_eq!(sum(), SIX);
+    s.end(0);
+    assert_eq!(sum(), 0, "a booking taken back");
+    asked.keep(0);
+    assert_eq!(sum(), SIX);
+    drop(asked);
+    assert_eq!(sum(), SIX, "the booking stands");
+    s.end(0);
+    assert_eq!(sum(), 0);
 }
 
 /// The kernel's side: every booking is kept before it is published and ended where it leaves the ledger, all under the admission lock.
@@ -94,20 +137,25 @@ fn bookings_enter_and_leave() {
     let rt = strip(include_str!("../../../../crates/core/sched/src/rt.rs"));
     let declare = strip(include_str!("../../../../crates/core/sched/src/rt/declare.rs"));
     for (f, publish) in [
-        (body(&rt, "pub fn reserve("), "set_of(cpu)[k].store(idx"),
+        (body(&rt, "fn reserve_asked("), "set_of(cpu)[k].store(idx"),
         (body(&declare, "fn declare_booked("), "fp_set[k].store(idx"),
     ] {
         let at = |s: &str| f.find(s).unwrap_or_else(|| panic!("`{s}` is gone"));
-        assert!(at("claim_share(idx") < at("claim.beside()"));
-        assert_eq!(f.matches("booked_anywhere(").count(), 1);
-        assert!(at("let was_booked = booked_anywhere(idx);") < at("let held = !was_booked && idx < MAX_TASKS"));
-        let busy = at("if was_booked {\n            cause = BUSY_BOOKED;\n            return Err(Refusal::Busy);");
-        assert!(at("if held {") < busy && busy < at("place(idx, me, online"));
-        assert!(at("admit_fit(") < at("claim.keep(idx)") && at("claim.keep(idx)") < at(publish));
+        assert!(!f.contains("booked_anywhere("));
+        let busy = at("if asked.was_booked {\n            cause = BUSY_BOOKED;\n            return Err(Refusal::Busy);");
+        assert!(at("if let Some(why) = asked.held {") < busy && busy < at("place(idx, me, online"));
+        assert!(at("admit_fit(") < at("asked.keep(idx)") && at("asked.keep(idx)") < at(publish));
     }
+    let row = strip(include_str!("../../../../crates/core/sched/src/rt/row.rs"));
+    let new = body(&row, "fn new(");
+    let at = |s: &str| new.find(s).unwrap_or_else(|| panic!("`{s}` is gone"));
+    assert_eq!(new.matches("booked_anywhere(").count(), 1);
+    assert!(at("SHARES.claim(") < at("let was_booked = booked_anywhere(idx);"));
+    assert!(at("booked_anywhere(") < at("let held = if was_booked || idx >= MAX_TASKS {"));
     for f in ["fn unbook_fp(", "fn unbook("] {
         let b = body(&rt, f);
-        let (lock, end) = (b.rfind("ADMIT.lock_irqsave()"), b.find("SHARES.end(idx)"));
+        let (lock, end) = (b.rfind("ADMIT.lock_irqsave()"), b.find("owe(&mut load, cpu, idx, "));
         assert!(lock.is_some() && lock < end, "{f} keeps the share booked, or ends it off the lock");
     }
+    assert!(body(&row, "fn owe(").contains("let key = SHARES.end(idx);"));
 }

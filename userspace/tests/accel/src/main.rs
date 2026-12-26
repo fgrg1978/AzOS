@@ -202,15 +202,35 @@ pub extern "C" fn _start() -> ! {
             _ => fail(b"an attach over the cap was not refused"),
         }
     }
-    if server.attach(at, |_| {}).is_err() {
-        fail(b"attach refused");
-    }
+    let i = server.attach(at, |_| {}).unwrap_or_else(|_| fail(b"attach refused"));
     say(b"attached", &[(b"mem", ARENA_BYTES as u64), (b"slice_us", at.slice_us as u64)]);
+    let mut c = Client { cmds: at.cmds, done: at.done, slept: 0 };
+
+    // Both rings are owned by this thread until the driver starts.
+    let queued = job(op::MATMUL_I8, 1, 1, 1, 0, 2, 1);
+    for tag in 0..u64::from(SLOTS) {
+        c.submit(&Job { tag, ..queued });
+    }
+    if server.poll(|| 0, wake) != SLOTS as usize || at.done.len() != SLOTS {
+        fail(b"completion ring did not fill");
+    }
+    c.submit(&queued);
+    if server.detach(i, wake) != 1 || at.cmds.len() != 0 {
+        fail(b"undelivered refusal was not counted");
+    }
+    for tag in 0..u64::from(SLOTS) {
+        if c.wait().tag != tag {
+            fail(b"detach overwrote a completion");
+        }
+    }
+    if server.attach(at, |_| {}).is_err() {
+        fail(b"detach kept the reservation");
+    }
+    say(b"detach refusal counted", &[]);
 
     if STACK.take().is_none_or(|s| sys::thread::create(driver, s, 0).is_err()) {
         fail(b"no thread for the driver");
     }
-    let mut c = Client { cmds: at.cmds, done: at.done, slept: 0 };
 
     let mj = job(op::MATMUL_I8, 4, 4, 4, 1, 32, 2000);
     for (i, b) in ARENA.0[..32].iter().enumerate() {

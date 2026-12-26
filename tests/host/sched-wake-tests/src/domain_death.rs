@@ -7,6 +7,7 @@
 
 use crate::domain::{self, Key};
 use crate::domain_tests::{note_sweep, serial};
+use std::sync::atomic::AtomicU8;
 use std::sync::{Mutex, Once};
 
 static TOLD: Mutex<Vec<(Key, i32)>> = Mutex::new(Vec::new());
@@ -155,6 +156,45 @@ fn two_members_exiting_at_once_are_one_last_member_and_one_notice() {
     domain::end_member(k, first, 5);
     domain::end_member(k, second, 6);
     assert_eq!(told(), vec![(k, 6)], "the end is told once, by the last");
+    assert!(!domain::leave_departed(k));
+    assert!(domain::leave_departed(k), "and the Domain ends");
+}
+
+/// The old server exits while its successor's join may still be refused: it is the last, whatever comes of the join, and the join is
+/// refused. An exit after the join is not. Mutants `visitor-counts-as-member`, `visitor-stays-alone`.
+#[test]
+fn refused_join_hides_no_member() {
+    let _s = serial();
+    armed();
+    let k = domain::create().unwrap();
+    assert!(domain::visit(k));
+    assert!(exit(k, 7), "told that the visitor remains");
+    assert_eq!(told(), vec![(k, 7)]);
+    assert!(!domain::stay(k), "joined a Domain that was taken down");
+    assert!(!domain::leave_departed(k));
+    assert!(!domain::stay(k), "the visitor is alone");
+    assert!(domain::leave_departed(k), "and the Domain ends");
+
+    let k = domain::create().unwrap();
+    assert!(domain::visit(k) && domain::stay(k));
+    assert!(!exit(k, 7), "the successor remains");
+    assert!(!domain::leave_departed(k));
+    assert!(exit(k, 8));
+    assert_eq!(told(), vec![(k, 8)]);
+    assert!(domain::leave_departed(k));
+}
+
+/// A kernel task that panics in its exit hook exits again: it departs once and is told the same, and the last of the others is
+/// still the last. Mutant `second-exit-departs-again`.
+#[test]
+fn second_exit_departs_once() {
+    let _s = serial();
+    let k = domain::create().unwrap();
+    assert!(domain::join(k), "a peer");
+    let told = [const { AtomicU8::new(domain::DEPART_NONE) }; 2];
+    let exit = |i: usize| domain::depart_once(&told[i], || domain::depart_from(|| k));
+    assert_eq!((exit(0), exit(0)), (false, false), "it was counted twice");
+    assert_eq!((exit(1), exit(1)), (true, true));
     assert!(!domain::leave_departed(k));
     assert!(domain::leave_departed(k), "and the Domain ends");
 }

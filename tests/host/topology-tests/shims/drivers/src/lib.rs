@@ -36,7 +36,7 @@ pub mod install;
 /// No data disk is driven here: a grant is only a right to ask.
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 pub mod data_disks {
-    use crate::install::{Blank, Erase, Why};
+    use crate::install::{Blank, Erase, Shown, Why};
     pub use crate::registry::Life;
 
     pub(crate) fn offered() -> impl Iterator<Item = (Life, Blank)> {
@@ -45,9 +45,13 @@ pub mod data_disks {
     pub(crate) fn of(_: Life) -> Option<()> {
         None
     }
-    pub(crate) fn is(_: Life, _: &azos_drv_api::block::DiskName, _: u64) -> bool {
+    pub(crate) fn is(_: Life, _: &Shown) -> bool {
         false
     }
+    pub(crate) fn arrivals(_: Life) -> u32 {
+        0
+    }
+    pub(crate) fn meet(_: Life) {}
     pub(crate) fn name_again(_: Life) -> Result<usize, Why> {
         Err(Why::Closed)
     }
@@ -62,7 +66,7 @@ pub mod data_disks {
         Running(u16),
         Over(Erase),
     }
-    pub(crate) fn erase(_: Life, _: &azos_drv_api::block::DiskName, _: u64, _first: bool) -> Step {
+    pub(crate) fn erase(_: Life, _: &Shown, _first: bool) -> Step {
         Step::Over(Erase::Failed)
     }
     pub(crate) fn leave(_: Life) {}

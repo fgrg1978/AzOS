@@ -327,9 +327,10 @@ host_job mutant_row "update: refusal step shared canary" update-step-shared
 gate_rows_keyset_persist_cut_canary() {
 # The chain on the volume (ota-tests trust_tests, feature key-rotation): a record is written to the mirror not kept,
 # so a cut at any byte of it leaves a chain that verifies; a partial tail is dropped; a chain shorter than BOOTMETA
-# remembers is cut; the boot holds the floors the chain reaches; a record cannot retire the recovery slot's key, at the
-# console or in a chain copied to the volume, and a record BOOTMETA already remembers is not judged again; without a
-# recovery signature to tell which key to keep, an enforced build refuses a record that retires any key; after a boot
+# remembers is cut; the boot holds the floors the chain reaches; a record cannot retire the recovery slot's key unless a person agreed, at the
+# console or, with KEY_RETIRE_JUDGED_EACH_BOOT, in a chain copied to the volume, and a record BOOTMETA already remembers is not
+# judged again; without a recovery signature to tell which key to keep, an enforced build with KEY_RETIRE_NEEDS_RECOVERY refuses
+# a record that retires any key; after a boot
 # that found the chain claimed, a record is refused as Busy; one admitted unchecked says so in its decision record.
 host_job host_canary_row "keyset: persist cut canary" ota-tests key-rotation,trust-canary-truncating-persist a_cut_at_every_byte_of_a_persist_leaves_a_chain_that_verifies
 host_job host_canary_row "keyset: partial tail canary" ota-tests key-rotation,trust-canary-tail-append a_partial_tail_is_not_built_on
@@ -343,13 +344,18 @@ host_job host_canary_row "ota: switch floor in one copy canary" ota-tests update
 host_job host_canary_row "keyset: cut chain (boot) canary" ota-tests key-rotation,trust-canary-cut-chain a_chain_shorter_than_the_volume_remembers_is_cut
 host_job host_canary_row "keyset: load floors canary" ota-tests key-rotation,trust-canary-load-floors the_floors_a_chain_reaches_are_held
 host_job host_canary_row "keyset: recovery key canary" ota-tests key-rotation,trust-canary-recovery-key a_record_cannot_retire_the_key_the_recovery_slot_is_signed_with
-host_job host_feature_row "ota: copied chain retiring recovery refused" ota-tests key-rotation a_copied_chain_that_retires_the_recovery_signer_is_refused_at_boot
-host_job host_canary_row "keyset: replay recovery canary" ota-tests key-rotation,trust-canary-replay-skips-recovery a_copied_chain_that_retires_the_recovery_signer_is_refused_at_boot
+host_job host_feature_row "ota: copied chain retires a key or stops" ota-tests key-rotation copied_chain_retires_or_stops
+host_job host_canary_row "keyset: replay recovery canary" ota-tests key-rotation,trust-canary-replay-skips-recovery copied_chain_retires_or_stops
 host_job host_canary_row "keyset: recovery rejudged canary" ota-tests key-rotation,trust-canary-recovery-rejudged a_rotation_the_device_already_runs_on_is_not_judged_again
 host_job host_feature_row "ota: no recovery sig, enforced refuses" ota-tests key-rotation without_a_recovery_signature_an_enforced_build_refuses_a_record_that_retires_a_key
 host_job host_canary_row "keyset: unknown recovery sig canary" ota-tests key-rotation,trust-canary-recovery-unknown without_a_recovery_signature_an_enforced_build_refuses_a_record_that_retires_a_key
 host_job host_feature_row "ota: busy boot, apply says Busy" ota-tests key-rotation after_a_busy_boot_a_record_is_refused_as_busy
 host_job host_canary_row "keyset: busy boot canary" ota-tests key-rotation,trust-canary-busy-storage after_a_busy_boot_a_record_is_refused_as_busy
+host_job host_feature_row "ota: key retired beside a recovery role" ota-tests key-rotation retiring_needs_recovery_role
+host_job host_feature_row "ota: recovery signer retired by word" ota-tests key-rotation agreed_loss_retires_signer
+host_job host_feature_row "ota: last update key stays" ota-tests key-rotation last_key_is_never_retired
+host_job host_feature_row "ota: recovery image judged once" ota-tests key-rotation retiring_hashes_recovery_once
+host_job host_feature_row "ota: lost record keeps retirements" ota-tests key-rotation lost_record_keeps_retirements
 host_job host_feature_row "ota: unchecked recovery recorded" ota-tests key-rotation a_record_admitted_without_a_recovery_check_says_so_in_its_decision_record
 host_job host_canary_row "keyset: unchecked unrecorded canary" ota-tests key-rotation,trust-canary-unchecked-unrecorded a_record_admitted_without_a_recovery_check_says_so_in_its_decision_record
 } # gate rows
@@ -644,9 +650,11 @@ gate_rows_x86_floor_anchor_row() {
         mdir -i "$ROW_DIR/factory.img@@1M" ::KERN_A.SIG >/dev/null 2>&1 || { bad; echo "      the volume has no signed slot A"; return 1; }
         rm -rf "${tdir:?}"; mkdir -p "$tdir"
     }
-    efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after>: disk.img of $ROW_DIR, log in boot<n>.log
+    efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after> [no-tpm]: disk.img of $ROW_DIR, log in boot<n>.log
         local n="$1" stop="$2" after="$3" log="$ROW_DIR/boot$1.log" args argv spid pid i=0
-        args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_VOLUME="$ROW_DIR/disk.img" OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/vars.fd")" \
+        local tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0)
+        [ "${4:-}" = no-tpm ] && tpm=()
+        args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_SSH_PORT="$(free_tcp_port)" QEMU_VOLUME="$ROW_DIR/disk.img" OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/vars.fd")" \
             || { bad; echo "      could not expand the EFI arguments"; return 1; }
         read -r -a argv <<< "$args"
         rm -f "$tdir/sock"
@@ -657,8 +665,7 @@ gate_rows_x86_floor_anchor_row() {
             kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; bad; echo "      swtpm did not open its socket"; return 1
         fi
         qemu_wait
-        qemu-system-x86_64 "${argv[@]}" -accel tcg -chardev socket,id=chrtpm,path="$tdir/sock" \
-            -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 </dev/null >"$log" 2>&1 &
+        qemu-system-x86_64 "${argv[@]}" -accel tcg ${tpm[@]+"${tpm[@]}"} </dev/null >"$log" 2>&1 &
         pid=$!; i=0
         while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null && ! grep -aqE "$stop" "$log"; do i=$((i + 1)); sleep 0.5; done
         sleep "$after"
@@ -787,6 +794,70 @@ gate_rows_x86_floor_anchor_row() {
         efi_tpm_verdict
     }
     par -s "x86_64: TPM's floors follow a new kernel" x86_floor_update_row "x86_64: TPM's floors follow a new kernel"
+    # A machine that does not start without its floor (Kconfig OTA_FLOOR_UNREADABLE_HALT, kernel/src/boot/floor_loss.rs), in
+    # three boots of one disk: 1 with its TPM, 2 with the TPM taken out, 3 with it back. The image carries its own kernel, so
+    # no loader could start the recovery slot instead: boot 2 says why and stops there, before the network.
+    # First boot: not run when this was written.
+    x86_floor_lost_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log n
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_OTA_FLOOR_UNREADABLE_HALT=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        par_ready
+        for n in 1 2 3; do
+            log="$ROW_DIR/boot$n.log"
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|\[OTA\] HALTED|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 \
+                "$([ "$n" = 2 ] && echo no-tpm)" || return
+            [ -z "$why" ] || break
+            if [ "$n" = 2 ]; then
+                grep -aqF '[OTA] HALTED: the rollback floor is lost' "$log" || { why="boot 2 started without the TPM's floor"; break; }
+                grep -aqE '\[SCHED\] Created|\[OTA\] Boot marked good' "$log" && { why="boot 2 went on after it said that it stopped"; break; }
+            else
+                grep -aqF '[OTA] HALTED' "$log" && { why="boot $n stopped with its TPM there"; break; }
+                grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
+            fi
+        done
+        efi_tpm_verdict
+    }
+    par -s "x86_64: no start without the TPM's floor" x86_floor_lost_row "x86_64: no start without the TPM's floor"
+    # The TPM's state deleted under a volume that has started (kernel/src/boot/tpm.rs `settle_floors`), where a lost floor
+    # refuses updates, in three boots.
+    #   1: the factory disk and a new TPM: the index is defined, no loss is named, and the boot is confirmed;
+    #   2: the same disk, the TPM's state deleted: the index is named as gone, updates are refused, it is not defined again;
+    #   3: the canary: the state deleted again, under the factory disk. That is a new machine, so the check of boot 2 must
+    #      fail on it, and the index is defined.
+    # By hand, the mutant floor-gone-unsettled (every volume counts as new) must turn boot 2 red.
+    # First boot: not run when this was written.
+    x86_floor_gone_row() {
+        local label="$1" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk index log n
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y CONFIG_OTA_FLOOR_TPM_NV=y \
+            CONFIG_OTA_FLOOR_UNREADABLE_REFUSE=y CONFIG_KEYSTORE_TPM_CHAIN=y CONFIG_KEYSTORE_TPM_NV_PCRS=0x90 || return
+        index="$(sed -n 's/^pub const FLOOR_ANCHOR_INDEX: u32 = \(0x[0-9A-Fa-f_]*\);.*/\1/p' "$REPO_ROOT/crates/drivers/tpm/src/tpm.rs" | tr -d _)"
+        [ -n "$index" ] || { bad; echo "      no FLOOR_ANCHOR_INDEX in crates/drivers/tpm/src/tpm.rs"; return; }
+        floor_gone_seen() { # floor_gone_seen <log>: the loss is named, costs the updates, and nothing defined the index
+            grep -aF "[TPM] floor index $index is gone, and this volume is not a new one" "$1" | grep -qF 'and takes no update' \
+                && ! grep -aqF "[TPM] OTA floor anchor: NV index $index" "$1"
+        }
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        par_ready
+        for n in 1 2 3; do
+            log="$ROW_DIR/boot$n.log"
+            [ "$n" = 1 ] || { rm -rf "${tdir:?}"; mkdir -p "$tdir"; }
+            [ "$n" = 3 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+            efi_tpm_boot "$n" '\[OTA\] Boot marked good|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
+            [ -z "$why" ] || break
+            if [ "$n" = 2 ]; then
+                floor_gone_seen "$log" || { why="boot 2: the deleted TPM state was not taken for a lost floor"; break; }
+                continue
+            fi
+            floor_gone_seen "$log" && { why="boot $n: a new volume passes the check for a lost floor: the row does not discriminate"; break; }
+            grep -aqF 'is gone, and this volume is not a new one' "$log" && { why="boot $n: a loss was named on a new volume"; break; }
+            grep -aqF "[TPM] OTA floor anchor: NV index $index" "$log" || { why="boot $n: the index was not defined on a new volume"; break; }
+            grep -aqF '[OTA] Boot marked good (slot=A)' "$log" || { why="boot $n was not confirmed"; break; }
+        done
+        efi_tpm_verdict
+    }
+    par -s "x86_64: TPM state deleted under a started volume" x86_floor_gone_row "x86_64: TPM state deleted under a started volume"
     # The TPM keystore root under the approval the image build signs with the TEST key (tools/sign/tpm_approval.py), with
     # the signed loader list enforced (KEYSTORE_TPM_BOOT_CODE), in three boots.
     #   1: the TPM is new: the root is made;
@@ -899,6 +970,9 @@ host_job preset_host_row "console: locked desktop powers off" topology-tests des
 host_job mutant_row "console: another net operation canary" locked-net-other-op
 host_job mutant_row "console: locked power tool takes all canary" locked-power-takes-all
 host_job preset_host_row "azpkg: volume alone (server)" topology-tests server-server-riscv64-dev+qemu CONFIG_PKG_VOLUME=y package_volume_is_the_installers_alone
+host_job preset_host_row "azpkg: source alone (SSH admin)" topology-tests server-server-riscv64-dev+qemu CONFIG_SSHD_ADMIN_TOOLS=y package_source_is_installers_alone
+host_job mutant_row "azpkg: file tools hold its folder canary" pkg-source-tools-tree
+host_job mutant_row "azpkg: a tree above changes source canary" pkg-source-tree-above
 host_job opt_host_row "azpkg: installer holds two directories" topology-tests CONFIG_PKG_VOLUME=y narrowed_rows_hold_their_dir
 host_job mutant_row "azpkg: volume has no name canary" pkg-volume-has-no-name
 host_job mutant_row "azpkg: first of two volumes canary" pkg-volume-first-of-two

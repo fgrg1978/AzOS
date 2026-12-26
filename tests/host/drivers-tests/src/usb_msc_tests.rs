@@ -3,8 +3,10 @@
 //! The disk of a USB stick (crates/drivers/usb-msc/src/usb_msc.rs), driven as the `usb` task drives it, over the xHCI mock of tests/host/usb-tests: another
 //! medium with the name and the size of the one before it.
 //!
-//! Mutants: `usb-msc-detach-same-medium`, `usb-msc-any-medium-claimed`, `usb-msc-any-medium-still`, `usb-msc-any-medium-started`, `usb-msc-accepts-unreported`.
+//! Mutants: `usb-msc-detach-same-medium`, `usb-msc-any-medium-claimed`, `usb-msc-any-medium-still`, `usb-msc-any-medium-started`, `usb-msc-accepts-unreported`,
+//! `usb-msc-unused-flushed`, `usb-msc-unused-unanswered`.
 
+use azos_devif::block::OWNER_KERNEL;
 use azos_drv_api::block::{Claim, HwCmd, HwDone, HwOp, HwQueue, HwStatus, HW_TAGS_MAX};
 use azos_scsi::bbb::{Cbw, Csw, CSW_STATUS_FAIL, CSW_STATUS_OK, REQ_BULK_ONLY_RESET, REQ_GET_MAX_LUN};
 use azos_scsi::target::{SCSI_OP_INQUIRY, SCSI_OP_READ_CAPACITY_10, SCSI_OP_REQUEST_SENSE, SCSI_OP_SYNCHRONIZE_CACHE_10, SCSI_OP_TEST_UNIT_READY, SCSI_OP_WRITE_10};
@@ -44,11 +46,14 @@ struct Stick {
     /// The write whose data comes next: its tag, and where it goes unless it is refused.
     writing: Option<(u32, Option<usize>)>,
     seen: usize,
+    /// It answers no command.
+    mute: bool,
+    flushes: usize,
 }
 
 impl Stick {
     fn new() -> Stick {
-        Stick { medium: vec![0; SECTORS * SECTOR], changed: false, sense: (0, 0), writing: None, seen: 0 }
+        Stick { medium: vec![0; SECTORS * SECTOR], changed: false, sense: (0, 0), writing: None, seen: 0, mute: false, flushes: 0 }
     }
 
     fn swap_card(&mut self) {
@@ -58,6 +63,9 @@ impl Stick {
     fn step(&mut self, hw: &Hw, dev: &DevRef) {
         let new: Vec<Vec<u8>> = dev.borrow().out_log[self.seen..].iter().map(|(_, data)| data.clone()).collect();
         self.seen += new.len();
+        if self.mute {
+            return;
+        }
         for data in new {
             match self.writing.take() {
                 Some((tag, Some(at))) => {
@@ -72,6 +80,7 @@ impl Stick {
 
     fn command(&mut self, hw: &Hw, dev: &DevRef, cbw: &Cbw) {
         let op = cbw.cdb[0];
+        self.flushes += (op == SCSI_OP_SYNCHRONIZE_CACHE_10) as usize;
         let refused = !matches!(op, SCSI_OP_INQUIRY | SCSI_OP_REQUEST_SENSE) && std::mem::take(&mut self.changed);
         if refused {
             self.sense = (6, 0x28);
@@ -239,4 +248,48 @@ fn like_stick_is_another_disk() {
     assert!(b.disk.still(&name));
     assert_eq!(b.write(3), Some(HwStatus::Ok));
     assert!(b.holds(3));
+}
+
+/// The power goes off with a stick that nobody took into use: it is not flushed. One in use is.
+#[test]
+fn unused_disk_is_not_flushed() {
+    let mut b = Bench::new();
+    assert!(b.disk.ready());
+    assert!(b.disk.start_flush(OWNER_KERNEL).is_none(), "a flush that can only fail");
+    assert!(b.disk.accept());
+    assert!(matches!(b.disk.start_flush(OWNER_KERNEL), Some(Ok(_))));
+    assert!((0..TURNS).any(|_| {
+        b.turn();
+        b.stick.flushes == 1
+    }));
+}
+
+/// Of two disks that stop answering, only the one in use may have lost writes.
+#[test]
+fn unused_disk_lost_no_writes() {
+    const LONG: u32 = 4 * azos_limits::USB_MSC_TIMEOUT_MS as u32;
+    let mut b = Bench::new();
+    assert!(b.disk.accept());
+    b.stick.swap_card();
+    assert_eq!(b.write(1), Some(HwStatus::Io), "the command that finds the new card");
+    b.stick.mute = true;
+    // Told of it, the driver does not have the device reset.
+    b.disk.last_call();
+    assert!((0..LONG).any(|_| {
+        b.turn();
+        b.disk.rests_until_us() == Some(u64::MAX)
+    }));
+    assert!(!b.disk.ready(), "the premise: the new card was given up");
+    assert!(b.disk.unanswered().is_none(), "writes lost on a card nobody used");
+
+    let mut b = Bench::new();
+    assert!(b.disk.accept());
+    b.stick.mute = true;
+    let Claim::Tag(tag) = b.disk.claim() else { panic!("no command slot") };
+    b.start(tag, 1).unwrap();
+    b.disk.last_call();
+    assert!((0..LONG).any(|_| {
+        b.turn();
+        b.disk.unanswered().is_some()
+    }));
 }

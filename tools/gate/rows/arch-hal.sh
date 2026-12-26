@@ -647,6 +647,7 @@ gate_rows_thermal_row() {
             bad; echo "      no [THERMAL] done line within the timeout — log kept: $log"; return
         fi
         local c checks="governor throttle degrade floor recover"
+        case "$feats" in *thermal-watch-smoke*) checks="watch" ;; esac
         case "$feats" in *fan*) checks="$checks fan" ;; esac
         if [ "$expect" = PASS ]; then
             for c in $checks; do
@@ -682,6 +683,8 @@ gate_rows_thermal_row() {
 # gate-slot: thermal_th_name_throttle_degrade_recover 10
 gate_rows_thermal_th_name_throttle_degrade_recover() {
         par_row thermal_row "thermal: $th_name throttle/degrade/recover" "$th_isa" "qemu,thermal-smoke" PASS
+        par_row thermal_row "thermal: $th_name watch only" "$th_isa" "qemu,thermal-watch-smoke,CONFIG_ENERGY=n" PASS
+        par_row thermal_row "thermal: $th_name watch canary" "$th_isa" "qemu,thermal-watch-smoke,CONFIG_ENERGY=n" watch "canary=thermal-class"
 } # gate rows
 
 # gate-slot: thermal_th_name_throttle_degrade_recover 30
@@ -814,7 +817,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     : >"$log"
     qemu_wait
     par_ready
-    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_ACCEL="$run_accel" ${ram_override[@]+"${ram_override[@]}"}) <"$fifo" >"$log" 2>&1 &
+    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_SSH_PORT="$(free_tcp_port)" QEMU_ACCEL="$run_accel" ${ram_override[@]+"${ram_override[@]}"}) <"$fifo" >"$log" 2>&1 &
     pid=$!
     : >"$GATE_PGROUP_DIR/$pid"
     exec 8>"$fifo"
@@ -857,6 +860,16 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         preset_boot_type "$cmd"
         preset_boot_wait "$want" 30 || true
         tr -d '\r\0' <"$log" | grep -aqE -- "$want" && verdict=pass
+    fi
+    # The shell answers whether or not the services came up. One the kernel refused is a warning of its own (`not-started`).
+    if [ "$verdict" = pass ] && [ -z "$sweep" ] && [ "$unit" = on ] && [ "${4:-}" != canary ]; then
+        local service services=""
+        case "$preset" in desktop) services="PKGD.ELF" ;; server) services="PKGD.ELF SSHD.ELF" ;; esac
+        for service in $services; do
+            preset_boot_wait "\[compmgr\] start $service tid=[1-9]" 60 || { verdict="$service did not start"; break; }
+        done
+        [ -z "$services" ] || [ "$verdict" != pass ] || preset_boot_wait '\[compmgr\] settled ' 60 ||
+            verdict="the component manager did not settle"
     fi
     gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
     rm -f "$GATE_PGROUP_DIR/$pid"

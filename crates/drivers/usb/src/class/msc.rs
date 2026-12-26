@@ -3,6 +3,8 @@
 //! SCSI disks (class 8 / subclass 6): Bulk-Only (protocol 0x50: CBW, optional data, CSW) or, where the device and its controller have streams, USB Attached SCSI ([`uas`]) with several commands at once. One disk per device over Bulk-Only: its first logical unit that is one. Over USB Attached SCSI every unit that is one ([`Unit`]). Logical blocks of 512 to 4096 bytes. The interface counts in 512-byte sectors.
 //! BBB §6.6–§6.7 and Reset Recovery §5.3.4, once per command and once per identification. A second or a failed recovery fails the disk and owes the core a strike ([`Msc::strike_owed`]), which resets the device. Medium change (28h, 3Ah, or a cause the device does not name, `USB_MSC_MEDIUM_CHANGE`) re-identifies. FUA is WRITE(10) plus SYNCHRONIZE CACHE(10).
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 use azos_devif::outcome::{BAD_ARGUMENT, BUSY, FAULT, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_scsi::bbb::{
@@ -160,6 +162,22 @@ pub const fn look(was: u8, now: State, medium_moved: bool) -> Look {
     }
 }
 
+/// All the notes in `pending`, taken together, or `None` and left there if `stay` says so of them. A disk noted as gone and back while they are
+/// looked at is taken with both or with neither: its return alone would be served before it went.
+pub fn take_notes(pending: &AtomicU32, stay: impl Fn(u32) -> bool) -> Option<u32> {
+    let mut what = pending.load(Ordering::SeqCst);
+    while what != 0 {
+        if stay(what) {
+            return None;
+        }
+        match pending.compare_exchange(what, 0, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => break,
+            Err(now) => what = now,
+        }
+    }
+    Some(what)
+}
+
 /// Which of the USB disks holds the mount point: the first one with a volume that becomes ready while nobody holds it.
 /// When the holder goes, no disk that was there already takes over. A program would find another disk under the path it writes to.
 pub struct Holder(Option<usize>);
@@ -173,9 +191,14 @@ impl Holder {
         self.0
     }
 
+    /// `gone`, a bit for each disk, has the holder's.
+    pub fn is_gone(&self, gone: u32) -> bool {
+        self.0.is_some_and(|i| gone & 1 << i != 0)
+    }
+
     /// Bit `i` of `gone` and `ready` is disk `i`. In both, it went first and came back.
     pub fn turn(&mut self, gone: u32, ready: u32, retire: impl FnOnce(), mut mount: impl FnMut(usize) -> bool) {
-        if self.0.is_some_and(|i| gone & 1 << i != 0) {
+        if self.is_gone(gone) {
             retire();
             self.0 = None;
         }
@@ -597,6 +620,11 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
         if self.attached() { self.queue } else { 1 }
     }
 
+    /// Commands unit `unit` takes at once. One where the medium can be changed: the drive tells that to one command alone, and would run the next on the new medium.
+    pub fn unit_queue(&self, unit: u8) -> u8 {
+        if self.unit_identity(unit).is_some_and(|i| i.inquiry.removable) { 1 } else { self.queue() }
+    }
+
     /// Why this device is driven as Bulk-Only though it offered USB Attached SCSI.
     pub fn left_uas(&self) -> Option<Fail> {
         self.left_uas
@@ -813,6 +841,7 @@ impl<'q, M: Memory, C: Clock> Msc<'q, M, C> {
             // Soon it is known whether there is a disk.
             State::Ready if self.rewalk => Take::Busy,
             State::Ready if self.unit(unit).caps.is_none() => Take::Dead,
+            State::Ready if self.unit_queue(unit) == 1 && !self.unit_is_quiet(unit) => Take::Busy,
             State::Ready => {
                 // Without tags of its own, a command waits for the one before it.
                 let lanes = if self.attached() { self.queue as usize } else if self.is_quiet() { 1 } else { 0 };

@@ -213,7 +213,7 @@ pub fn init_distributor() {
             mmio_write32(gicd() + GICD_ICENABLER0 + off, 0xFFFF_FFFF);
         }
         for i in 8..(8 + it_lines * 8) {
-            mmio_write32(gicd() + GICD_IPRIORITYR0 + i * 4, 0xA0A0_A0A0);
+            mmio_write32(gicd() + GICD_IPRIORITYR0 + i * 4, u32::from_ne_bytes([LINE_PRIORITY; 4]));
         }
 
         mmio_write32(
@@ -261,7 +261,7 @@ pub fn init_redistributor_at(rd_base: usize) {
         for i in 0..8 {
             mmio_write32(
                 sgi_base + GICR_IPRIORITYR0 + i * 4,
-                0xA0A0_A0A0,
+                u32::from_ne_bytes([LINE_PRIORITY; 4]),
             );
         }
 
@@ -400,6 +400,19 @@ pub(crate) fn route_spi_raw(intid: u32, mpidr: u64, edge: bool) {
         core::arch::asm!("msr DAIF, {0}", in(reg) daif, options(nostack, preserves_flags));
     }
     enable_spi(intid);
+}
+
+/// The BCM2836 pair has no priorities.
+#[cfg(target_arch = "aarch64")]
+pub fn set_spi_priority(intid: u32, priority: u8) {
+    if super::bcm2836::active() {
+        return;
+    }
+    if super::gicv2::active() {
+        return super::gicv2::set_priority(intid, priority);
+    }
+    // SAFETY: the mapped distributor; `IPRIORITYR` is byte-accessible (§12.9.20), so no other line's field is written.
+    unsafe { azos_arch_api::mmio::write8(gicd() + GICD_IPRIORITYR0 + intid as usize, priority) };
 }
 
 #[cfg(target_arch = "aarch64")]

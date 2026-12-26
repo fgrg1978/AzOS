@@ -16,7 +16,8 @@ $(images) $(SDK_KEY_riscv64) $(SDK_KEY_aarch64) $(SDK_KEY_x86_64):
 
 # The key and configuration stamps keep their prerequisites; no key is chosen here.
 $(foreach e,$(PKGD_ELF) $(PKGD_ELF_AARCH64) $(PKGD_ELF_X86_64) $(PKGD_ELF_BOARD) $(MLSRV_ELF) $(MLSRV_ELF_AARCH64) \
-            $(MLSRV_ELF_X86_64) $(MLSRV_ELF_BOARD),$(e).choice) $(BOARD_KCONFIG):
+            $(MLSRV_ELF_X86_64) $(MLSRV_ELF_BOARD),$(e).choice) $(BOARD_KCONFIG) \
+$(SDK_INPUTS_riscv64) $(SDK_INPUTS_aarch64) $(SDK_INPUTS_x86_64):
 	@mkdir -p $(@D)
 	@[ -f $@ ] || touch $@
 

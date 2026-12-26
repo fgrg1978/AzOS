@@ -7,9 +7,10 @@ use super::*;
 
 pub use azos_seclog::Class as SecClass;
 
-const _: () = assert!(Verdict::Admit as u8 == azos_seclog::VERDICT_ADMIT);
+const _: () = assert!(Verdict::Admit as u8 == azos_seclog::VERDICT_ADMIT && Verdict::Place as u8 == azos_seclog::VERDICT_PLACE);
+const _: () = assert!(Rule::SafeState as u8 == azos_seclog::RULE_SAFE_STATE);
 
-const SECURITY_RULES: [(Rule, SecClass); 30] = [
+const SECURITY_RULES: [(Rule, SecClass); 31] = [
     (Rule::AudioCapture, SecClass::Microphone),
     (Rule::CamCapture, SecClass::Camera),
     (Rule::EnvelopeEgress, SecClass::Egress),
@@ -30,6 +31,7 @@ const SECURITY_RULES: [(Rule, SecClass); 30] = [
     (Rule::EnvelopeOta, SecClass::Update),
     (Rule::PackageInstall, SecClass::Update),
     (Rule::KeyRotation, SecClass::Update),
+    (Rule::KeyChange, SecClass::Update),
     (Rule::BootMetaRepair, SecClass::Update),
     (Rule::Login, SecClass::Login),
     (Rule::UsbAuthorize, SecClass::Usb),

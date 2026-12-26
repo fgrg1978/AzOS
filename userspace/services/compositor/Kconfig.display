@@ -97,7 +97,7 @@ config FB_PANIC_SCREEN
 config HMI_TRUSTED_PLANE
     # cargo-feature: trusted-plane
     bool "Trusted plane: the kernel shows a code over whoever owns the screen"
-    default y if USB_HID_CONFIRM
+    default y if USB_HID || USB_HID_CONFIRM || ENTROPY_UNSEEDED_HOLD
     default n
     depends on FB_GENERIC
     help
@@ -106,7 +106,9 @@ config HMI_TRUSTED_PLANE
       compositor's picture. No program can read them (they are in no
       region, no log and no mirror) or cover them (every frame and every
       console line is drawn around the rectangle). Its user is the code of
-      a keyboard plugged in after boot (USB_HID_CONFIRM). A panic takes the
+      a keyboard plugged in after boot (USB_HID_CONFIRM) or while the
+      machine is contained (any build with USB_HID), and the code that opens
+      a start held without a seed (ENTROPY_UNSEEDED_HOLD). A panic takes the
       screen from it. Cost when set: a small record, and two loads and a
       fence per presented rectangle. n: such a code goes to the board's
       UART, the only trusted output left (HMI_TRUSTED_SERIAL).
@@ -124,7 +126,9 @@ config HMI_TRUSTED_SERIAL
       whose administrator sits at the serial console or its management
       controller while a framebuffer nobody watches exists. Whoever reads
       that line can confirm a keyboard, so leave it n where the UART goes to
-      another device than a console.
+      another device than a console. A contained machine shows it in both
+      places whatever this says. Never on a UART the board wires to
+      another device (UART_CONSOLE_WIRED, UART_BRIDGE_BASE).
 
 config INPUTD
     bool "Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path"

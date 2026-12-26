@@ -119,7 +119,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     };
     // Before `robot_init()`, as the replay above.
     if !mounted {
-        start_without_recorder(disk || azos_drv_block::boot_part::absent());
+        start_without_recorder(boot::boot_part::no_volume(disk));
     }
     kprintln!();
 

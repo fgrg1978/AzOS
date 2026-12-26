@@ -5,7 +5,9 @@
 
 tools/test/mutants.tsv holds one row per edit: id, file, the exact source
 snippet, its replacement, the host suite (tests/host/<name>, or a repo path),
-the test that must fail, and extra `cargo test` arguments (`-` for none).
+the test that must fail, and extra `cargo test` arguments (`-` for none). The
+suite gate-tools-tests has no cargo: its Python test methods run under
+tools/gate/tool_tests.py, and its rows take no arguments.
 Snippets escape a newline as \\n, a tab as \\t and a backslash as \\\\. Rows that
 share an id are one mutant, applied together.
 
@@ -160,6 +162,10 @@ def nightly_job(root):
     return any(NIGHTLY_JOB in ln.split("\t")[1].split() for ln in read_code(root, NIGHTLY_ROWS).split("\n") if ln.count("\t") == 2)
 
 
+def is_python(suite):
+    return suite == "gate-tools-tests"
+
+
 def suite_dir(suite):
     return suite if "/" in suite else "tests/host/" + suite
 
@@ -311,10 +317,13 @@ def judge_unmutated(out, test, rc):
 
 
 def run_test(tree, suite, args, test, key, out_root, timeout=None):
-    """(output, exit code) of `cargo test --release <args> -- <test>` in the scratch tree."""
+    """(output, exit code) of `cargo test --release <args> -- <test>` (a Python suite: tool_tests.py) in the scratch tree."""
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
     env.pop("CARGO_MANIFEST_DIR", None)
     cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
+    if is_python(suite):
+        # The checkout's runner, not the scratch copy's: a mutant of the runner must not judge itself.
+        cmd = [sys.executable, "-B", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../gate/tool_tests.py"), "--root", tree, "--case", test]
     proc = subprocess.Popen(cmd, cwd=os.path.join(tree, suite_dir(suite)), env=env, start_new_session=bool(timeout),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
     try:
@@ -439,7 +448,10 @@ def run_ids(root, ids):
 
 def known_tests(root):
     import test_names
-    return {n for ts in test_names.scan(root).values() for _, n in ts}
+    python = os.path.join(root, suite_dir("gate-tools-tests"))
+    own = {n for f in glob.glob(os.path.join(python, "test_*.py"))
+           for n in re.findall(r"^    def (test_\w+)\(", open(f, encoding="utf-8").read(), re.M)}
+    return own | {n for ts in test_names.scan(root).values() for _, n in ts}
 
 
 def run_by_nothing(root):
@@ -474,7 +486,7 @@ def check(root):
         for r in rs:
             if is_shared(r["file"]):
                 errs.append("%s: %s is not mirrored (third_party is shared)" % (mid, r["file"]))
-            if not os.path.isfile(os.path.join(root, suite_dir(r["suite"]), "Cargo.toml")):
+            if not is_python(r["suite"]) and not os.path.isfile(os.path.join(root, suite_dir(r["suite"]), "Cargo.toml")):
                 errs.append("%s: no suite %s" % (mid, r["suite"]))
             if r["test"] not in tests:
                 errs.append("%s: no test named %s" % (mid, r["test"]))

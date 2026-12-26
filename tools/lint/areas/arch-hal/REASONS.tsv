@@ -35,3 +35,6 @@ arch_api	18	L3 block: devices, power, network queues and presets joined (+112 -7
 arch_api	18	order_root_walks_local: a riscv64 satp write orders no page-table walk (+1 -0 ~0)
 arch_api	19	arch: a store that faults on demand, one per architecture; topology: the adopted-configuration area (+1 -0 ~1)
 arch_api	19	Joined block: command names, key files opened by copy, shared-image placement, protected bus ranges inside the window check (+6 -0 ~0)
+arch_api	20	the boot partition says what the medium named (+1 -0 ~2)
+arch_api	20	a loader names its boot disk in the device tree: BootPartition::handed reads it (+1 -0 ~0)
+arch_api	21	block 22: the RAM map's reach, a real-time caller lends its band, too many inference clients refused (+1 -0 ~1)

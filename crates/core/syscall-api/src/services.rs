@@ -28,7 +28,20 @@ pub enum Demand {
     Resolved,
     /// The task did nothing wrong. The allocator was empty.
     OutOfMemory,
+    /// The page did not stay in the cache long enough to be mapped. No frame is missing.
+    Busy,
+    /// The Domain's own limit refused the page table the access needs.
+    OverLimit,
     No,
+}
+
+/// Why an access that was good has no page yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoPage {
+    /// The allocator was empty.
+    Dry,
+    /// The page did not stay.
+    Moving,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,8 +105,14 @@ pub trait FaultServices<F> {
     fn accessed(space: Self::Space, va: u64) -> bool;
     /// A write fault after COW and demand declined, before [`Self::accessed`]: set the dirty state of the leaf where the CPU keeps none (`Mmu::resolve_dirty_fault`). `false` when no leaf here reads clean, or the CPU keeps the state itself.
     fn dirty(space: Self::Space, va: u64) -> bool;
+    /// The access to `va` was good and has no page, after the wait for reclaim inside the fault. `true`: the task slept one poll and
+    /// the access retries. It does not return if this task's Domain is the one ended. `false`: the task ends. It waited as long as a
+    /// program may, it was the one chosen, or nobody reclaims in this build.
+    fn wait_for_memory(va: u64, why: NoPage) -> bool;
     fn cow_oom(va: u64);
     fn demand_oom(va: u64);
+    /// The task ends because its own Domain's limit refused the access to `va` ([`Demand::OverLimit`]).
+    fn over_limit(va: u64);
     /// A hardware integrity check ends the task: what a supervisor must not restart blindly. `cause` is the frame's `fault_cause`.
     fn integrity_fault(kind: FaultKind, pc: u64, cause: u32);
     fn in_null_guard(va: u64) -> bool;

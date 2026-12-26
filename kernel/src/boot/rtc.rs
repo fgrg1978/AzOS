@@ -248,6 +248,18 @@ azos_ktest::ktest_late! {
         if azos_syscall::clock::tai_owed() {
             return Err("the RTC seeded the clock before the topology, and TAI never got its leap seconds");
         }
+        if azos_syscall::clock::status().state == azos_devif::clock::STATE_UNSET {
+            return azos_ktest::skip!("no RTC set the clock, so TAI has nothing to show");
+        }
+        let mono = azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ);
+        let offsets = azos_mm::vdso::clock_offsets();
+        let (real, tai) = (offsets.real_offset(mono), offsets.tai_offset(mono));
+        let topology = azos_topology::get().ok_or("no topology installed")?;
+        let leaps = topology.clock().leaps().iter().map(|l| (l.utc_secs, l.tai_offset));
+        let table = azos_abi::time::tai_minus_utc(leaps, mono.saturating_add(real) / 1_000_000_000).unwrap_or(0);
+        if tai.checked_sub(real) != Some(u64::from(table) * 1_000_000_000) {
+            return Err("TAI is not UTC plus the topology's leap seconds");
+        }
         Ok(())
     }
 }

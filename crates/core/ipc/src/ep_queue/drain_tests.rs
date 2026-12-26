@@ -102,3 +102,19 @@ fn late_drain_spares_left_server() {
     assert!(ended.contains(&(accepted, HEIR, 0)), "the call in service");
     assert!(ended.contains(&(moving, HEIR, 0x5_0001)), "the capability is looked for in the table it is in");
 }
+
+/// An endpoint has a call while one is queued, and while another task than its server holds the reply. Not once it is answered, though the
+/// caller has not collected. Mutants `ipc-called-queued-unseen`, `ipc-called-held-unseen`.
+#[test]
+fn called_sees_any_holder() {
+    let _e = env();
+    assert!(!called(EP));
+    let h = call_from(0).unwrap();
+    assert!(called(EP) && !called(EP + 1), "queued");
+    assert_eq!(accept(SERVER_IDX, SERVER).map(|a| a.0), Some(h));
+    assert_eq!(delegate(h, SERVER, WORKER, |_| true, |_| {}), Delegated::Moved);
+    assert_eq!((in_service(EP, SERVER), called(EP)), (0, true), "delegated");
+    assert!(matches!(reply_warrant(h, WORKER, RSP), Reply::Woke { .. }));
+    assert!(!called(EP), "answered");
+    assert_eq!(collect(h, client(0).1), Collected::Reply(RSP, NO_DONEE));
+}

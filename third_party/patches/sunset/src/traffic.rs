@@ -21,7 +21,8 @@ use crate::{
     packets::{MessageNumber, Packet},
 };
 
-/// Number of `DeferredPacket`s to queue, past which the connection ends.
+/// Number of `DeferredPacket`s to queue. A full queue is no error; a reply that
+/// finds it full is, and ends the connection.
 ///
 /// Each entry takes around 50 bytes, only while it is there. Input can't stop
 /// instead: the peer's KexInit, which lets the queue go, is behind the
@@ -444,10 +445,12 @@ impl<'a> TrafOut<'a> {
     /// Serializes and and encrypts a packet to send
     ///
     /// If the output buffer is full or a rekey is in progress, the
-    /// packet will be enqueued to be sent later. If the deferred packet queue
-    /// is full, `NoRoom` will be returned.
+    /// packet will be enqueued to be sent later. `BusySend` if that queue
+    /// already holds `DEFER_COUNT`, or never takes this type of packet.
     ///
-    /// `BusySend` error is recoverable, others should be treated as fatal.
+    /// The packet is then lost, so every error ends the connection. The one
+    /// exception is a window adjustment, whose caller keeps the amount and
+    /// tries again later.
     pub(crate) fn send_packet(
         &mut self,
         p: packets::Packet,

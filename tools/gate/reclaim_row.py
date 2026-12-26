@@ -87,6 +87,13 @@ def first(lines, text):
     return next((i for i, line in enumerate(lines) if text in line), None)
 
 
+def first_kill(lines):
+    """The first program killed, by a fault or for the machine's memory."""
+    found = [i for i in (first(lines, "Killing user task"), first(lines, "[RECLAIM] OUT OF MEMORY"), first(lines, "[PAGE FAULT] OUT OF MEMORY"),
+                         first(lines, "[PAGE FAULT] OVER ITS LIMIT")) if i is not None]
+    return min(found, default=None)
+
+
 def number(lines, text, key):
     for line in lines:
         if text in line:
@@ -140,7 +147,7 @@ def judge(console, ram_mib, swap_file):
         r == "purge" and v == "admit" and s != 0 for r, v, s, _ in recs
     ):
         red["purge"] = "no purge round trip, or no Rule::Purge of the program's object"
-    told, kill = first(ls, "[MEMPRESS] event level=1"), first(ls, "Killing user task")
+    told, kill = first(ls, "[MEMPRESS] event level=1"), first_kill(ls)
     if told is None or not has(ls, "pressure told at the limit") or not any(r == "mem-pressure" for r, *_ in recs):
         red["pressure"] = "the program was not told its pressure"
     # The range the program was charged for is its own at the limit: touching it
@@ -180,7 +187,7 @@ def judge_pinned(which, console):
 def judge_kill_order(console):
     """Why the first memory kill was not preceded by its pressure, or None."""
     ls = lines_of(console)
-    told, kill = first(ls, "[MEMPRESS] event level=1"), first(ls, "Killing user task")
+    told, kill = first(ls, "[MEMPRESS] event level=1"), first_kill(ls)
     if kill is None:
         return "no kill: the restores did not outrun the storms"
     if told is None or told > kill:
@@ -329,11 +336,14 @@ def self_test():
     expect("no events", ["pressure"], GOOD.replace("pressure told at the limit", "x"))
     expect("a kill at the limit", ["limit"], GOOD.replace("[MEMPRESS] limit PASS refused=4\n", "") + "[PAGE FAULT] Killing user task\n")
     expect("a kill before the limit", ["limit"], GOOD.replace("[MEMPRESS] pressure told", "[PAGE FAULT] Killing user task\n[MEMPRESS] pressure told"))
+    expect("its own limit ends it", ["limit"], GOOD + "[PAGE FAULT] OVER ITS LIMIT at 0x1000: no room\n")
     expect("no limit", ["limit"], GOOD.replace("limit PASS", "x"))
     if judge_kill_order(GOOD + "[PAGE FAULT] Killing user task\n"):
         fails.append("a kill after the pressure did not pass")
     if not judge_kill_order("[PAGE FAULT] Killing user task\n" + GOOD):
         fails.append("a kill before the pressure passed")
+    if judge_kill_order(GOOD + "[RECLAIM] OUT OF MEMORY: ended tid 9 (1 tasks), 70 pages past its base of 9; largest holder tid 9 with 99 pages\n"):
+        fails.append("the Domain ended for the machine's memory is no kill")
     if not judge_kill_order(GOOD):
         fails.append("no kill passed")
     expect("no file", ["at-rest"], GOOD, None)

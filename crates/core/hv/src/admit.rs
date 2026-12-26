@@ -20,6 +20,27 @@ pub fn guest_capacity_mib(
     Ok(report.headroom / 256 + topo.guests().iter().map(|g| u64::from(g.mem_mib)).sum::<u64>())
 }
 
+/// What the boot does with the monitor's row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonitorRow {
+    Start,
+    /// No guest is declared: the monitor would find nothing to serve.
+    Unneeded,
+    /// Guests are declared and this boot hosts none of them.
+    NoHost,
+}
+
+/// `hosted`: the declared guests were admitted and installed.
+pub const fn monitor_row(guests: &[GuestSpec<'_>], hosted: bool) -> MonitorRow {
+    if guests.is_empty() {
+        MonitorRow::Unneeded
+    } else if hosted {
+        MonitorRow::Start
+    } else {
+        MonitorRow::NoHost
+    }
+}
+
 pub fn is_known_device(name: &[u8]) -> bool {
     Backend::from_name(name).is_some()
 }

@@ -158,16 +158,58 @@ pub enum BootLatch {
     Released,
     /// The last e-stop was never cleared; carries its action code. Boot latched.
     Armed(u8),
-    /// A log file exists and could not be read. Boot latched.
+    /// A log file exists and could not be read, or is on a partition this boot does not read. Boot latched.
     Unreadable,
+    /// No volume is mounted, so nobody can say how the last session ended. Boot latched.
+    NoVolume(NoVolume),
     /// The medium holds a stop state the TPM's index does not vouch for: an older one written back, one made elsewhere, or
     /// an index lost to a loader or kernel update or with the TPM. Boot latched.
     Unvouched,
 }
 
+/// Why a boot mounted no volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoVolume {
+    /// There is no disk, and the loader named none.
+    NoDisk,
+    /// The disk is there and its volume does not mount.
+    Damaged,
+    /// The loader read the kernel from a partition that no disk has.
+    Missing,
+    /// As [`Missing`](Self::Missing), and the firmware says that it is on a USB disk, which is never asked for it.
+    OnUsb,
+    /// More than one disk has the partition.
+    TwoCopies,
+    /// One disk has it, and a controller could not be asked for another.
+    Unasked,
+    /// The command line's `azos.part=` is no GUID, and there is no disk.
+    BadName,
+}
+
+impl NoVolume {
+    /// What happened and what to do about it, for a screen of five lines of 40 columns. `ended`: the start goes no further.
+    /// Such a start takes no release, so none is spoken of.
+    pub const fn screen(self, ended: bool) -> [&'static str; 5] {
+        let [what, then, last] = match self {
+            NoVolume::NoDisk => ["No disk is found.", "Put the system disk back", "and restart."],
+            NoVolume::Damaged => ["The disk's system volume does not mount.", "Repair it or put the right disk in,", "and restart."],
+            NoVolume::Missing => ["Its start disk is not found. Put it back", "or unplug the USB stick, and restart.", "Started over HTTP? Use PXE instead."],
+            NoVolume::OnUsb => ["It started from a USB stick, and that", "cannot be its system disk. Remove the", "stick and restart."],
+            NoVolume::TwoCopies => ["Two disks hold the same system.", "Remove one of the two copies", "and restart."],
+            NoVolume::Unasked => ["A disk controller could not be checked", "for a second copy. Remove the disks that", "are not the system's and restart."],
+            NoVolume::BadName => ["No disk, and azos.part= is not a GUID.", "Put the disk back and restart. If there", "should be none, take azos.part= out."],
+        };
+        if ended {
+            ["START ENDED: no system volume to read", what, then, last, ""]
+        } else {
+            ["STOPPED: no system volume to read", what, then, last, "Only outputs that move things are held."]
+        }
+    }
+}
+
 impl BootLatch {
     pub const fn latches(self) -> bool {
-        matches!(self, BootLatch::Armed(_) | BootLatch::Unreadable | BootLatch::Unvouched)
+        matches!(self, BootLatch::Armed(_) | BootLatch::Unreadable | BootLatch::Unvouched | BootLatch::NoVolume(_))
     }
 }
 
@@ -188,7 +230,15 @@ pub struct BootReplay {
     pub distrust: bool,
     /// Where the index and the copies stand, for the first write.
     pub vouch: Option<Vouch>,
+    /// The log may hold a change of a key that was begun and not ended: [`open_key_changes`] is to be called. False only where both
+    /// copies of the stop state are whole, any index vouches for the newest, and that one says there is none.
+    pub may_hold_key_change: bool,
 }
+
+/// Records a boot reads of one file at most. The recorder rotates at [`LOG_FILE_ROTATE_BYTES`], and the flush that passes it writes
+/// no more than the queues held and what came meanwhile; a longer file is not its own, and would hold the boot for hours.
+pub const REPLAY_FILE_RECORDS: usize = 4 * (LOG_FILE_ROTATE_BYTES as usize / LOG_RECORD_SIZE + LOG_QUEUES * LOG_QUEUE_CAPACITY);
+
 struct FileScan {
     /// The last latch-relevant `SAFETY_ESTOP` action.
     estop: Option<u8>,
@@ -196,6 +246,8 @@ struct FileScan {
     nonce: Option<u64>,
     /// The last `SAFETY_OPERATOR_KEY` fingerprint.
     key_pin: Option<OperatorPin>,
+    /// The changes of keys begun and not ended.
+    keys: OpenKeyChanges,
     /// The serial the header names (version 2).
     serial: Option<u32>,
     /// The file opens with the state it carried forward, and all of it is on the medium. Nothing in an older file can change what this one says.
@@ -204,23 +256,32 @@ struct FileScan {
 
 impl FileScan {
     const EMPTY: FileScan =
-        FileScan { estop: None, nonce: None, key_pin: None, serial: None, snapshot: false };
+        FileScan { estop: None, nonce: None, key_pin: None, keys: [None; 2], serial: None, snapshot: false };
 }
 
 impl BootReplay {
     /// A medium that yielded no file: `latch`, serial 0, no nonce floor, no pinned key.
     pub const fn blank(latch: BootLatch) -> BootReplay {
-        BootReplay { latch, next_serial: 0, release_nonce_floor: 0, operator_key_pin: None, state_seq: 0, distrust: false, vouch: None }
+        BootReplay { latch, next_serial: 0, release_nonce_floor: 0, operator_key_pin: None, state_seq: 0, distrust: false, vouch: None, may_hold_key_change: true }
     }
 
     /// There may be a stop on a medium this boot cannot read, and a floor of release nonces with it.
     pub const UNREAD: BootReplay = BootReplay { distrust: true, ..BootReplay::blank(BootLatch::Unreadable) };
+
+    /// This replay of one volume, where another may be the one that keeps the stop: latched, and its floor may be behind. A TPM that vouches for what was
+    /// read rules the other out.
+    pub fn beside_another(self) -> BootReplay {
+        if self.vouch.is_some() && !self.distrust {
+            return self;
+        }
+        BootReplay { latch: if self.latch.latches() { self.latch } else { BootLatch::Unreadable }, distrust: true, ..self }
+    }
 }
 
-/// What a boot with no volume to replay starts from. A disk (`disk`) whose volume does not mount may hold a stop. With no
-/// disk, an anchor says that this machine keeps its stop state somewhere. `None`: a machine that never kept one.
-pub fn replay_no_volume(disk: bool, anchor: Anchor) -> Option<BootReplay> {
-    (disk || anchor != Anchor::None).then_some(BootReplay::UNREAD)
+/// What a boot with no volume to replay starts from. A disk that is there, or that the loader read the kernel from, may hold
+/// a stop. With no disk, an anchor says that this machine keeps its stop state somewhere. `None`: a machine that never kept one.
+pub fn replay_no_volume(why: NoVolume, anchor: Anchor) -> Option<BootReplay> {
+    (why != NoVolume::NoDisk || anchor != Anchor::None).then_some(BootReplay { latch: BootLatch::NoVolume(why), ..BootReplay::UNREAD })
 }
 
 /// Boot latch, next serial, and operator-release nonce floor, one walk down from the highest existing serial. Newest file first. The walk continues until the latch, the nonce, and the key pin are answered, or a file opens with the state it carried forward ([`FileScan::snapshot`]): that file says what the older ones would, so the walk ends. Every file the recorder writes opens that way. Files without it are read down to [`REPLAY_MAX_FILES`], and a latch that walk has not ruled out is held.
@@ -284,7 +345,26 @@ pub fn replay_boot(src: &mut dyn LogReplaySource) -> BootReplay {
         state_seq: 0,
         distrust: false,
         vouch: None,
+        may_hold_key_change: true,
     }
+}
+
+/// The changes of keys that the last session began and did not end, from the newest file that opens with all it carried. `Err`: a file that may name one cannot be read. Read-only, before [`logger_init`], and only where [`BootReplay::may_hold_key_change`]: the newest file may be long.
+pub fn open_key_changes(src: &mut dyn LogReplaySource) -> Result<OpenKeyChanges, LogStorageError> {
+    let mut next = replay_newest(src)?;
+    for walked in 0..REPLAY_MAX_FILES {
+        let Some(serial) = next else { break };
+        let file = scan_open_log_file_for_boot(src, serial)?;
+        // An older lap of the names, as in `replay_boot`.
+        if walked > 0 && file.serial.is_some_and(|s| s != serial) {
+            break;
+        }
+        if file.snapshot {
+            return Ok(file.keys);
+        }
+        next = serial_below(src, serial)?;
+    }
+    Ok([None; 2])
 }
 
 // REQ: SC-ESTOP-007
@@ -346,7 +426,12 @@ fn scan_open_log_file_body(
                 scan.nonce = Some(scan.nonce.unwrap_or(0).max((hi << 32) | lo));
             } else if rec.payload[0] == SAFETY_OPERATOR_KEY {
                 scan.key_pin = Some(OperatorPin::from_payload(&rec.payload));
+            } else if rec.payload[0] == SAFETY_KEY_CHANGE {
+                KeyChange::replay(&rec.payload, &mut scan.keys);
             }
+        }
+        if seen > REPLAY_FILE_RECORDS {
+            return Err(LogStorageError::Io);
         }
         if got < chunk.len() {
             scan.snapshot = version >= 2 && seen >= carried;
@@ -422,6 +507,7 @@ fn replay_stop_state(src: &mut dyn LogReplaySource) -> Option<BootReplay> {
     let Some((seq, state)) = newest_state(valid(&a), valid(&b)) else {
         return Some(replay_state_lost(src, damaged));
     };
+    let whole = valid(&a).is_some() && valid(&b).is_some();
     let unreadable = matches!(a, CopyRead::Unreadable) || matches!(b, CopyRead::Unreadable);
     let latch = match state.latch {
         Some(action) => BootLatch::Armed(action),
@@ -436,6 +522,7 @@ fn replay_stop_state(src: &mut dyn LogReplaySource) -> Option<BootReplay> {
         state_seq: seq,
         distrust: false,
         vouch: None,
+        may_hold_key_change: !(whole && state.no_key_change),
     })
 }
 
@@ -470,6 +557,7 @@ fn replay_vouched(src: &mut dyn LogReplaySource, copies: &[CopyRead; 2], held: O
             state_seq,
             distrust: false,
             vouch: Some(Vouch::whole(held, over, last as u8, state)),
+            may_hold_key_change: true,
         };
     }
     BootReplay {
@@ -480,6 +568,7 @@ fn replay_vouched(src: &mut dyn LogReplaySource, copies: &[CopyRead; 2], held: O
         state_seq,
         distrust: true,
         vouch: Some(Vouch::partial(held, safe.map(|i| i as u8), Some(last as u8), true)),
+        may_hold_key_change: true,
     }
 }
 
@@ -516,5 +605,6 @@ fn replay_state_lost(src: &mut dyn LogReplaySource, damaged: bool) -> BootReplay
         state_seq: 0,
         distrust: false,
         vouch: None,
+        may_hold_key_change: true,
     }
 }

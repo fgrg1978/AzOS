@@ -3,7 +3,7 @@
 //! Boot admission of the topology's guest rows.
 
 use azos_arch_api::{HvKind, HvStatus};
-use azos_hv::admit::{admit, Admitted, HostFacts, Refusal, VirtRole};
+use azos_hv::admit::{admit, monitor_row, Admitted, HostFacts, MonitorRow, Refusal, VirtRole};
 use azos_hv::vm::{InjectError, VmState, VmTable, MAX_VCPUS, MAX_VMS};
 use azos_topology::{parse_caps, parse_sched, GuestSpec, Topology};
 
@@ -56,6 +56,15 @@ fn no_rows_is_an_empty_plan_whatever_the_machine() {
     f.hv = HvStatus::Absent("no");
     let plan = admit(t.guests(), &f).unwrap();
     assert_eq!((plan.guests, plan.vcpus), (0, 0));
+}
+
+#[test]
+fn monitor_row_follows_its_guests() {
+    let t = topology("");
+    assert_eq!(monitor_row(t.guests(), false), MonitorRow::Unneeded);
+    let t = topology(&row("linux", 1, 64, "contained", ""));
+    assert_eq!(monitor_row(t.guests(), true), MonitorRow::Start);
+    assert_eq!(monitor_row(t.guests(), false), MonitorRow::NoHost, "a declared guest nobody hosts is a fault");
 }
 
 #[test]

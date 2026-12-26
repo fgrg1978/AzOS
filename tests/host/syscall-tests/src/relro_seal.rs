@@ -13,6 +13,9 @@
 // * `relro_layout_calls_refused_below`: the pager refuses on its own (`release_range`, `protect_range`).
 // * `relro_child_holds_the_seal`: a fork's child is sealed as its parent is.
 // * `relro_ends_with_the_space`: a space made over the same root afterwards holds no seal.
+// * `client_calls_are_sealed`: both ranges of a program on a system image are held as one is, and one that does not seal is told.
+// * `vdso_base_handed_before_seal`: the kernel writes the word a program calls through, then seals it.
+// * `unmapped_page_fails_the_seal`: a launch is refused when a page of a range is not mapped.
 // * `relro_seals_are_made_once`: an overlapping range is refused, as is a fifth.
 //
 // Canaries: `seal-ignored-canary` (the range is not held), `fork-seal-dropped-canary` (the child has none).
@@ -224,6 +227,86 @@ fn relro_ends_with_the_space() {
     let again = azos_sched::shim_space(pt);
     assert!(!pager::sealed_overlaps(again, FIRST, END), "a space made over the root holds no seal");
     assert_eq!(pager::sealed_ranges(again, &mut [(0, 0); 4]), 0);
+    done(pt);
+}
+
+/// **The pages a system image calls its program through are held like its RELRO**, and what lies between and behind them is
+/// still the program's to write. A launch hears of a range that did not seal.
+///
+/// Mutant `seal-first-range-only`.
+#[test]
+fn client_calls_are_sealed() {
+    let _g = serial();
+    let pt = space();
+    data(pt, BASE, PAGES + 2, 0xA5);
+    let r = azos_sched::shim_space(pt);
+    let (relro, calls) = ((BASE, FIRST), (FIRST + PAGE_SIZE, FIRST + 2 * PAGE_SIZE));
+    assert!(pager::seal_ranges(r, &[relro, calls]));
+    for va in [relro.0, calls.0] {
+        assert!(azos_mm::vmm::translate_user_writable_nofault(pt, va).is_none(), "{va:#x} stayed writable");
+        assert_eq!(byte(pt, va), Some(0xA5));
+        assert_eq!(sys_mprotect(va as u64, PAGE_SIZE as u64, RW), denied(), "{va:#x}");
+        assert_eq!(sys_munmap(va as u64, PAGE_SIZE as u64), denied(), "{va:#x}");
+    }
+    for va in [relro.1, calls.1] {
+        assert!(azos_mm::vmm::translate_user_writable_nofault(pt, va).is_some(), "{va:#x} is the program's");
+    }
+    assert!(!pager::seal_ranges(r, &[(0, 0), calls]), "a second seal over the same pages");
+    assert!(pager::seal_ranges(r, &[(0, 0), (0, 0)]), "nothing to seal");
+    done(pt);
+}
+
+/// **Each word a program reads its vDSO base from gets it before the pages are held**, in either range. Bytes that only look like
+/// one, off its alignment or outside the ranges, are left, and once the pages are sealed nothing writes the word again.
+///
+/// Mutants `vdso-base-first-range-only`, `vdso-base-into-sealed`.
+#[test]
+fn vdso_base_handed_before_seal() {
+    use azos_abi::vdso::{BASE_AT, BASE_MARK, BASE_STEP};
+    use azos_mm::uaccess::hand_vdso_base;
+    const MOVED: usize = 0x1100_0000;
+    let _g = serial();
+    let pt = space();
+    data(pt, BASE, PAGES, 0xA5);
+    let ranges = [(BASE, FIRST), (FIRST + PAGE_SIZE, FIRST + 2 * PAGE_SIZE)];
+    assert_eq!(hand_vdso_base(pt, &ranges, MOVED), Some(0), "an image with no word");
+    let at = |va: usize| {
+        let frame = azos_mm::vmm::translate_user(pt, va & !(PAGE_SIZE - 1), false).expect("mapped");
+        &mut bytes(frame)[va % PAGE_SIZE..][..BASE_AT + 8]
+    };
+    let words = [BASE + 3 * BASE_STEP, ranges[1].1 - BASE_STEP];
+    let others = [BASE + 5 * BASE_STEP + 8, FIRST];
+    for va in words.into_iter().chain(others) {
+        at(va)[..BASE_AT].copy_from_slice(&BASE_MARK);
+    }
+    assert_eq!(hand_vdso_base(pt, &ranges, MOVED), Some(2));
+    assert!(pager::seal_ranges(azos_sched::shim_space(pt), &ranges));
+    assert_eq!(hand_vdso_base(pt, &ranges, 0), None, "sealed pages");
+    for va in words {
+        assert_eq!(at(va)[BASE_AT..], MOVED.to_le_bytes(), "{va:#x}");
+    }
+    for va in others {
+        assert_eq!(at(va)[BASE_AT..], [0xA5; 8], "{va:#x}");
+    }
+    done(pt);
+}
+
+/// **A launch hears of a page that is not there read-only**: one the loader left out, which a later call could map writable.
+///
+/// Mutant `seal-missing-page-passes`.
+#[test]
+fn unmapped_page_fails_the_seal() {
+    let _g = serial();
+    let pt = space();
+    data(pt, BASE, PAGES + 1, 0xA5);
+    let r = azos_sched::shim_space(pt);
+    azos_mm::vmm::unmap(pt, FIRST + PAGE_SIZE);
+    assert!(!pager::seal_ranges(r, &[(FIRST, FIRST + 3 * PAGE_SIZE)]), "a hole inside the range");
+    assert!(pager::seal_ranges(r, &[(BASE, FIRST)]));
+    // Read-only already, as a kept image's page may be.
+    let last = FIRST + 3 * PAGE_SIZE;
+    assert_eq!(azos_mm::vmm::protect_user_range(pt, last, last + PAGE_SIZE, false), 1);
+    assert!(pager::seal_ranges(r, &[(last, last + PAGE_SIZE)]));
     done(pt);
 }
 

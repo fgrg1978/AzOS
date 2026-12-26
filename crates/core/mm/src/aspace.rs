@@ -13,6 +13,7 @@ use crate::cache::Cache;
 use crate::anon_obj::{self, AnonObj, Owned};
 use crate::mapping::{MapError, MapSet, Mapping, SealSet};
 use crate::pager::MAPPINGS_PER_SPACE;
+use crate::space_bill::SpaceBill;
 
 /// A space has as many ready ranges as it can have mapping records. `PROT_NONE` maps have no record, so holes between those can need more.
 pub type Returned = crate::va_reuse::Returned<{ azos_limits::MM_VA_QUARANTINE_RANGES as usize }, MAPPINGS_PER_SPACE>;
@@ -158,6 +159,7 @@ pub struct AddressSpace {
     /// Written before the space runs and under the thread group's layout lock after.
     high_end: AtomicUsize,
     high_low: AtomicUsize,
+    bill: SpaceBill,
     st: SpinLock<Space>,
 }
 
@@ -258,6 +260,19 @@ impl SpaceRef {
     #[inline(always)]
     pub(crate) fn stale_seen(self) -> &'static AtomicU64 {
         &tag_obj(self.tag).stale_seen
+    }
+
+    /// What the space holds of its Domain's ledgers. The caller runs in the space, holds its lock, or has it before any task runs in it.
+    #[inline]
+    pub fn bill(self) -> &'static SpaceBill {
+        &tag_obj(self.tag).bill
+    }
+
+    /// A page of the space came back from the pool and was charged again. A space that ended meanwhile is told nothing.
+    pub(crate) fn bill_restored(self) {
+        if let Some(_held) = self.lock() {
+            self.bill().add(1);
+        }
     }
 
     /// Give the space a high area up to `end` ([`high_end`]), before its first thread runs.
@@ -428,6 +443,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
             addr_of_mut!((*p).vdso).write(AtomicUsize::new(azos_abi::vdso::VDSO_USER_BASE));
             addr_of_mut!((*p).high_end).write(AtomicUsize::new(0));
             addr_of_mut!((*p).high_low).write(AtomicUsize::new(0));
+            addr_of_mut!((*p).bill).write(SpaceBill::new());
             addr_of_mut!((*p).st).write(SpinLock::new(Space::new()));
             (*p).born.store(true, Ordering::Release);
         }
@@ -440,6 +456,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
         (*p).root.store(root.get(), Ordering::Relaxed);
         (*p).high_end.store(0, Ordering::Relaxed);
         (*p).high_low.store(0, Ordering::Relaxed);
+        (*p).bill.reset();
         (*p).gen.load(Ordering::Relaxed)
     };
     Some(SpaceRef { root, tag: tag_of(p as usize, gen) })

@@ -230,7 +230,7 @@ fn list_binds_every_named_capability() {
         let Some(gate) = opcode_gate(op) else { continue };
         let mut buf = [0u8; RING_DATA_BUF_SIZE];
         let step = dispatch_entry(
-            &sqe(op, 0, 0, 0, 0, 0), over(&mut buf), &mut RegBufSet::EMPTY, &TEST_OPS, OWNER, true, true, false, true, 0,
+            &sqe(op, 0, 0, 0, 0, 0), over(&mut buf), &mut RegBufSet::EMPTY, &TEST_OPS, OWNER, true, true, false, 0, 0,
             &Limits::of(id as usize),
         );
         let refused = matches!(step, Step::Done(Err(IO_ERR_RESTRICTED)));

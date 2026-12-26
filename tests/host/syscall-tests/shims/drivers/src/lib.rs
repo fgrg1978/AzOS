@@ -489,6 +489,19 @@ pub mod clockdisc;
 #[path = "../../../../../../crates/core/time/src/timer_arm.rs"]
 pub mod timer_arm;
 
+#[path = "../../../../../../crates/core/time/src/watchdog.rs"]
+pub mod watchdog;
+
+static WATCHDOG: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_watchdog(armed: watchdog::Armed) {
+    WATCHDOG.store(armed.word(), core::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn watchdog() -> watchdog::Armed {
+    watchdog::Armed::from_word(WATCHDOG.load(core::sync::atomic::Ordering::SeqCst))
+}
+
 static RAMP_END: timer_arm::RampEnd = timer_arm::RampEnd::new();
 
 pub fn clock_ramp_end() -> u64 {
@@ -1017,7 +1030,7 @@ pub mod install;
 /// One blank disk, as a test arms it: [`BLANK_DISK`](data_disks::BLANK_DISK).
 #[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
 pub mod data_disks {
-    use crate::install::{Blank, Erase, Why};
+    use crate::install::{Blank, Erase, Shown, Why};
     pub use crate::registry::Life;
     use std::sync::Mutex;
 
@@ -1038,9 +1051,13 @@ pub mod data_disks {
     pub(crate) fn of(_: Life) -> Option<()> {
         armed().map(|_| ())
     }
-    pub(crate) fn is(_: Life, name: &azos_drv_api::block::DiskName, sectors: u64) -> bool {
-        armed().is_some_and(|(b, _)| b.name == *name && b.sectors == sectors)
+    pub(crate) fn is(_: Life, shown: &Shown) -> bool {
+        armed().is_some_and(|(b, _)| (b.name, b.sectors) == (shown.name, shown.sectors))
     }
+    pub(crate) fn arrivals(_: Life) -> u32 {
+        0
+    }
+    pub(crate) fn meet(_: Life) {}
     pub(crate) fn name_again(_: Life) -> Result<usize, Why> {
         armed().map(|(_, n)| n).filter(|&n| n != 0).ok_or(Why::Table)
     }
@@ -1060,7 +1077,7 @@ pub mod data_disks {
         *TURNS.lock().unwrap_or_else(|e| e.into_inner()) = t.to_vec();
     }
     /// The armed disk is a blank one once it is over.
-    pub(crate) fn erase(_: Life, _: &azos_drv_api::block::DiskName, _: u64, first: bool) -> Step {
+    pub(crate) fn erase(_: Life, _: &Shown, first: bool) -> Step {
         if let Some(part) = TURNS.lock().unwrap_or_else(|e| e.into_inner()).pop() {
             return Step::Running(part);
         }
@@ -1152,6 +1169,13 @@ pub mod blkdev {
     #[derive(Clone, Copy, Debug)]
     pub struct RawTicket(u32);
 
+    /// The kernel's `blkdev::Unqueued`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Unqueued {
+        Full,
+        Never,
+    }
+
     struct RawReq { id: u32, owner: u32, write: bool, sector: u64, count: u32, buf: usize, start_by: u64 }
     struct RawLayer { max: Option<u32>, full: bool, next: u32, q: Vec<RawReq> }
     static RAW: std::sync::Mutex<RawLayer> = std::sync::Mutex::new(RawLayer { max: None, full: false, next: 1, q: Vec::new() });
@@ -1173,18 +1197,45 @@ pub mod blkdev {
     pub fn raw_max_sectors(_disk: Disk) -> Option<u32> {
         RAW.lock().unwrap_or_else(|e| e.into_inner()).max
     }
+    static HINT_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    /// `late`: [`raw_has_room`] still sees the slot another submitter just took.
+    pub fn set_hint_late(late: bool) {
+        HINT_LATE.store(late, std::sync::atomic::Ordering::SeqCst);
+    }
+    pub fn raw_has_room(_disk: Disk) -> bool {
+        HINT_LATE.load(std::sync::atomic::Ordering::SeqCst) || !RAW.lock().unwrap_or_else(|e| e.into_inner()).full
+    }
     /// # Safety
     /// `buf` stays valid until `wait_raw` returns for the ticket.
-    pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by: u64) -> Result<RawTicket, ()> {
+    pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by: u64) -> Result<RawTicket, Unqueued> {
         let mut l = RAW.lock().unwrap_or_else(|e| e.into_inner());
-        if l.max.is_none() || l.full {
-            return Err(());
+        if l.max.is_none() {
+            return Err(Unqueued::Never);
+        }
+        if l.full {
+            return Err(Unqueued::Full);
         }
         to(disk);
         let id = l.next;
         l.next += 1;
         l.q.push(RawReq { id, owner, write, sector, count, buf: buf as usize, start_by });
         Ok(RawTicket(id))
+    }
+    static ROOM_SLEEPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CAN_SLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// Counted, not slept: nobody else has a slot here.
+    pub fn sleep_for_room() -> bool {
+        ROOM_SLEEPS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        CAN_SLEEP.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    /// What [`sleep_for_room`] answers from here on.
+    pub fn set_can_sleep(can: bool) {
+        CAN_SLEEP.store(can, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// The calls of [`sleep_for_room`] since the last look.
+    pub fn take_room_sleeps() -> u32 {
+        ROOM_SLEEPS.swap(0, std::sync::atomic::Ordering::SeqCst)
     }
     /// The device runs the request now: the probe sees the buffer.
     pub fn wait_raw(t: RawTicket) -> Result<(), BlockError> {

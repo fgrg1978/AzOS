@@ -163,6 +163,11 @@ pub(crate) fn init(dtb_ptr: usize) {
         }
         None => kwarn!("[FB] console: the screen holds no 8x16 cell"),
     }
+    // It draws and keeps nothing until a person opens this start (`trusted_screen::start_text_console`). No other boot has it.
+    #[cfg(all(feature = "fb-console-held", not(feature = "fb-console")))]
+    if super::seed_hold::held() {
+        azos_console::uart::set_console_mirror(azos_fb::console::mirror);
+    }
     #[cfg(feature = "fb-panic-screen")]
     kprintln!("[FB] panic screen armed");
 }

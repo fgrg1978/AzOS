@@ -347,8 +347,8 @@ The macro rejects a family of Unix habits at compile time. The rules are
 `crates/core/idl-macros/src/lint.rs` and match on names and types (the macro
 cannot know what a value means); names are matched case-insensitively on their
 `_`-separated segments. The rules are pinned end to end by `compile_fail` doc
-tests in `crates/core/idl/src/lint.rs`, each with a twin that compiles and
-differs only in the offending item.
+tests in `crates/core/idl/src/lint.rs`, each with the error it must give and a
+twin that compiles and differs only in the offending item.
 
 | # | Refused | Why | Use instead |
 |---:|---|---|---|

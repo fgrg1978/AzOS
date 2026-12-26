@@ -75,10 +75,10 @@ Boards
   rpi5                   Raspberry Pi 5: needs TOPOLOGY_PUBKEY_PATH; the build stops at a compile_error naming the console, boot and EL2 pieces the board needs.
 
 Test & gate
-  check0                 Type-check ISA cells and gate smoke selections, run lints and the host tests the diff reaches.
+  check0                 Type-check ISA cells and every kernel of the gate rows, run lints and the host tests the diff reaches.
   check-compile          Fastest front check: cargo check (validate profile) of the kernel cells and host suites the diff reaches.
                          make check0 COMPILE_ONLY=1 is check0 with validate-profile builds. These type-checks share build-std and the dependencies between checkouts in $HOME/azos-out/shared-target (AZOS_SHARED_TARGET=<dir> moves it, =0 turns it off); AZOS_SCCACHE=1 opts in to sccache.
-  check-smokes           Type-check the gate row smoke selections on their ISAs without booting (also in check0).
+  check-variants         Type-check every kernel the gate rows build, without booting (also in check0) [VARIANTS_ISA=riscv64|aarch64|x86_64] [VARIANTS_LANES=<n>].
   check-crate            Cheapest iteration check, never queued: cargo check of what owns CHECK_FOR (paths or crate names) [CHECK_ISA=riscv64|aarch64|x86_64].
   lint                   Every lint of the tree (tools/ layout, Kconfig, docs, unsafe budget, ...); builds nothing.
   regen                  Regenerate the generated files: tools/gate/ci_check.sh, tools/gate/gate_tier.sh and the config, feature and domain documents.
@@ -117,6 +117,7 @@ Release & OTA
   $AZOS_OUT/build/disk-badsig.img  Same, with one bit of the signature flipped.
   $AZOS_OUT/build/disk-sh-signed.img  The shell volume (installer, pkg, ota) with a signed slot A.
   build TPM_APPROVAL=<file>  The image with the release key's TPM approval as KERN_A.TPL (none: without one). TPM_LOADERS=: loaders started before this build's.
+  build|vf2|k1|rpi5|build-fleet RECOVERY_KERNEL=<file>  The image with that kernel and <file>.sig (sign-recovery) in the recovery slot. One that enforces signatures stops without it, unless the TEST key signs.
   topology-files         Write the signed capability topology files for both ISAs.
   sim                    Dry-boot a topology on the host (SIM_DEFCONFIG=, SIM_TOPOLOGY=, SIM_CPUS=).
   ota-send               Send firmware to a robot over TCP (ROBOT=, PORT=, PLATFORM=, FW_VER=).

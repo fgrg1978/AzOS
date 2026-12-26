@@ -29,7 +29,7 @@ mod durability_tests {
 /// What a disk says it is goes before a person: nothing that is not plain text passes, and two disks never share a digest for a field that differs.
 #[cfg(test)]
 mod disk_name_tests {
-    use azos_drv_api::block::{DiskId, DiskName, DiskPath, IdKind};
+    use azos_drv_api::block::{DiskId, DiskName, DiskPath, DiskTag, IdKind};
 
     /// Mutation: drop the printable test in `DiskId::serial` (an escape sequence reaches the trusted screen).
     #[test]
@@ -50,7 +50,7 @@ mod disk_name_tests {
         assert_eq!(DiskId::wwn(&[1; 21]), None);
     }
 
-    /// Mutation: leave the path out of `DiskName::digest`.
+    /// Mutation: leave the path out of `DiskName::digest`. Mutant `disk-digest-without-key`.
     #[test]
     fn every_field_moves_digest() {
         let (a, b) = (DiskId::serial(b"A                   ").unwrap(), DiskId::serial(b"B                   ").unwrap());
@@ -60,18 +60,32 @@ mod disk_name_tests {
         let names = [(pci(0x18, None), a), (pci(0x18, None), b), (pci(0x18, Some(0)), a), (pci(0x18, Some(1)), a), (pci(0x19, None), a), (DiskPath::Mmio(0x18), a),
             (usb(0, 1, 0x18), a), (second, a), (usb(1, 1, 0x18), a), (usb(0, 2, 0x18), a), (usb(0, 1, 0x19), a),
             (pci(0x18, None), DiskId::wwn(b"A").unwrap())];
-        let mut digests: Vec<u64> = names.iter().map(|&(path, id)| DiskName { path, id }.digest()).collect();
+        let mut digests: Vec<u64> = names.iter().map(|&(path, id)| DiskName { path, id }.digest(&[1, 2])).collect();
         digests.sort();
         digests.dedup();
         assert_eq!(digests.len(), names.len());
+        // Two that share one under a key do not share one under the next.
+        assert!(names.iter().all(|&(path, id)| !digests.contains(&DiskName { path, id }.digest(&[1, 3]))));
         // A person tells two disks with one serial number apart by it.
-        let mut tags: Vec<String> = names.iter().map(|&(path, id)| DiskName { path, id }.tag().to_string()).collect();
+        let mut tags: Vec<String> = names.iter().map(|&(path, id)| DiskTag(DiskName { path, id }.digest(&[1, 2])).to_string()).collect();
         tags.sort();
         tags.dedup();
         assert_eq!((tags.len(), tags.iter().all(|t| t.len() == 8)), (names.len(), true));
         assert_eq!(pci(0x0118, Some(2)).to_string(), "pci 01:03.0 port 2");
         assert_eq!((usb(0, 3, 0).to_string(), usb(1, 2, 0x41).to_string()), ("usb 0 port 3".into(), "usb 1 port 2.1.4".into()));
         assert_eq!(second.to_string(), "usb 0 port 1.8.1 unit 1");
+    }
+
+    /// One number for a disk at every boot and in every build, and the one its records hold.
+    #[test]
+    fn records_name_disk_for_good() {
+        let name = |serial: &[u8; 20]| DiskName { path: DiskPath::Pci { function: 0x18, port: None }, id: DiskId::serial(serial).unwrap() };
+        let (a, b) = (name(b"A                   "), name(b"B                   "));
+        assert_eq!(a.record_id(), 0x4384_6593_e041_1205);
+        assert_ne!(a.record_id(), b.record_id());
+        let kernel = include_str!("../../../../kernel/src/boot/install_target.rs");
+        let record = &kernel[kernel.find("fn record(").expect("record")..];
+        assert!(record.contains("let id = name.record_id();"));
     }
 }
 

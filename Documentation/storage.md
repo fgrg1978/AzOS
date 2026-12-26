@@ -138,15 +138,16 @@ says which one that is. The name is the partition's own GPT GUID:
 
 | Boot path | What it hands over |
 |-----------|--------------------|
-| Own EFI application (x86_64) | Nothing to configure: the application asks the firmware for its device path and passes the GUID of the hard-drive node and the PCI steps to the disk's controller, with the port of a SATA disk (`Extras::boot`). |
-| Limine (x86_64) | Nothing to configure: `gpt_part_uuid` and `gpt_disk_uuid` of the kernel's file, from the executable-file request. |
-| OpenSBI and U-Boot, with a device tree | `azos.part=<GUID>` in `/chosen/bootargs`, and `azos.disk=<GUID>`, the disk's own. `tools/image/boot.cmd` sets them with `part uuid` and `gpt guid`. |
+| Own EFI application (the three ISAs) | Nothing to configure: the application asks the firmware for its device path and passes the GUID of the hard-drive node and the PCI steps to the disk's controller, with the port of a SATA disk (`Extras::boot` on x86_64, `/chosen/azos,boot-disk` of the device tree on aarch64 and riscv64, where the steps are left out unless the firmware has exactly one PCI root bridge). The property is always there, empty when the application came from no disk; one that cannot be read counts as a disk with no GUID. A kernel that runs on the device tree of its image (`DTB_FROM_IMAGE`) still takes this property from the firmware's. A device read in blocks whose path cannot be followed is named with no GUID and no steps. A partition of an MBR disk, or a disk with no table, is named as one with no GUID, and a path through a USB device says so. |
+| Limine (x86_64) | Nothing to configure: `gpt_part_uuid` and `gpt_disk_uuid` of the kernel's file, from the executable-file request. A file with no GUID that did not come over TFTP is on an MBR disk or one with no table. |
+| OpenSBI and U-Boot, with a device tree | `azos.part=<GUID>` in `/chosen/bootargs`, and `azos.disk=<GUID>`, the disk's own. `tools/image/boot.cmd` sets them with `part uuid` and `gpt guid`. For an MBR card the first is `<disk signature>-<number>`, and for a card with no table it is empty: both name a partition with no GUID. |
 | Raspberry Pi firmware, with a device tree | Nothing by itself. `make rpi5` builds `kernel8.img` and writes no card, so the `rpi5` configuration does not name its boot partition. Whoever lays out a GPT card adds `azos.part=<GUID>` to its `cmdline.txt`; the firmware copies the line to `/chosen/bootargs`. |
-| A direct kernel boot (QEMU `-kernel`), a network boot, an MBR disk | Nothing. |
+| A direct kernel boot (QEMU `-kernel`), a network boot | Nothing; a card that iPXE gives a block interface is not a disk. The EFI application knows the RAM disk that a boot over HTTP makes; Limine does not say that it read one, so there the image counts as a disk with no GUID, or with its own when the image has a GPT. |
 
 It is a boot contract between a loader and the kernel, not part of the ABI. A
-firmware's own answer (`ArchEntry::boot_partition`) wins over the command line,
-and the last `azos.part=` wins there.
+firmware's own GUID (`ArchEntry::boot_partition`, or `/chosen/azos,boot-disk`) needs
+no command line, and the last `azos.part=` wins there. When both name one, they have
+to agree (below).
 
 * **A partition is named.** Each storage controller is brought up and its table
   read; one whose disk does not hold the partition is stopped, its pages are
@@ -165,8 +166,21 @@ and the last `azos.part=` wins there.
   controllers and one AHCI controller are brought up; when another could not be
   asked, the record says so, and a build that enforces a verified boot
   (`SECURE_BOOT_ENFORCED`) has no boot disk then.
-* **None is named**, or the text is not a GUID. The first disk found is the boot
-  disk and `/fat` its first FAT32 partition, or the bare medium.
+* **None is named**, or the one named has no GUID. The first disk found is the boot
+  disk and `/fat` its first FAT32 partition, or the bare medium. With a partition named
+  and no disk at all, the start records it as refused.
+* **The firmware and `azos.part=` name different partitions**, one with no GUID included.
+  Neither is chosen by name: the first disk is searched as above. The console says both
+  names, the record has the firmware's, and the start is latched, because the stop may be
+  kept on the partition that was not read. A TPM that vouches for the stop state that was
+  read rules that out ([effects.md](effects.md)).
+* **The loader is on a USB stick.** USB disks are not asked for the boot partition, so a
+  stick cannot be the system disk: with a GPT the stick's partition is on no disk, and with
+  an MBR or no table the first other disk is taken, if there is one.
+
+A start that ends with no volume keeps the actuators stopped, unless there is no disk and
+none was named, and says why and what to do on the console and on the screen
+([effects.md](effects.md)).
 
 Either way a `boot-chain` record (stage 9) says which it was. The signed topology
 is read from `/fat`, so it cannot choose it; it can check it: with
@@ -534,10 +548,14 @@ wake in the request layer; a nonzero value is the evidence, and the other
 sites' counters say whether the fault is the layer's or the scheduler's.
 
 **A disk whose interrupts do not come says so.** Such a disk answers right, but
-each wait runs to its timer. When 16 waits in a row end with work already done
-and no interrupt taken, the driver prints one `WARNING` line, once per disk
-(`azos_drv_api::block::IrqWatch`). NVMe, AHCI, virtio-blk and both SD drivers
-do it. A slow command does not count.
+each wait runs to its timer. When at least 16 waits in a row, over at least 4
+seconds, end with work already done and no interrupt taken, the driver prints
+one `WARNING` line, once per disk (`azos_drv_api::block::IrqWatch`). NVMe, AHCI,
+virtio-blk and both SD drivers do it. A slow command does not count. An
+interrupt that comes after all, held back by another handler or by a host that
+did not run the CPU, is late and not lost: it ends the row, and the waits that
+ended before it are only counted (`IrqWatch::late`, the `interrupts late` of the
+boot's `by interrupt` line).
 
 **What the layer guarantees.** The request
 layer's own register-then-check order is sound (a sleeper registers its TID,
@@ -657,16 +675,17 @@ person at the machine gives the word
    its data may be erased (the default); erased and opened on one yes, which the
    question says (`Block::ask` takes a used disk then); or neither, for a build that
    installs on empty disks only (the default of the levels Separation and
-   Confidential). A yes to an erase that has not begun ends with its question's time
-   (`BLK_INSTALL_ASK_S`), and the disk's name and size are looked at again before each write:
+   Confidential). A yes that nobody has acted on ends with its question's time
+   (`BLK_INSTALL_ASK_S`), to open as to erase, and the disk's name and size are looked at again before each write:
    another stick put in the same USB device is not erased, it is asked about. To erase, the kernel ends
    every capability to its partitions, has the disk erase itself (below), and writes zeros
    over both ends. The task that
    asked does it, inside its next `Block::asked`, and not the one that hears the answer:
    that one may serve the disk. One with a volume or the swap of the kernel on it is not
    erased, and none comes to be on it meanwhile.
-2. `Block::ask` takes the disk's number, a digest of its name, so the order of the list says
-   nothing. The kernel, not the program, draws the disk's path, its serial number, its
+2. `Block::ask` takes the disk's number, a digest of its name under a key drawn at each boot: the order of the list says
+   nothing, and nobody can prepare a disk that has the number of another. Without an entropy seed there is no key, and
+   the lists answer `NOT_READY`. The kernel, not the program, draws the disk's path, its serial number, its
    size and a six-digit code on the trusted plane of the screen, or on the board's
    UART when no plane can show it. The heading has the eight hexadecimal digits (`DiskTag`) the
    installer's list calls the disk by: two disks with one serial number differ in them.
@@ -676,7 +695,9 @@ person at the machine gives the word
    next `Block::asked` of the task that asked: its name, its size and that it is still blank are
    looked at again there, and its name and size at each request afterwards. A card changed in a USB
    reader and a stick put in for another are other disks, though both say one serial number: no
-   request reaches them. Another disk put
+   request reaches them. The same disk pulled and put back closes too (USB, and SATA by its Port Connect Change), and
+   on SATA a write that still waits, or that a reset cut, is not started on what came. After a
+   controller reset an NVMe disk has to say the same serial number, identifiers and format, or it is given up. Another disk put
    there meanwhile, or one written since, stays closed: the answer is `ASKED_NOT_DONE`, the console says so and
    a `Changed` record keeps it. When the task that asked ends, the
    question comes off the screen and the disk is closed. After a no the kernel puts no
@@ -719,7 +740,11 @@ security erase, which needs a password on the disk, are not used.
   What it held is not known any more, so that one ends as not proven. A Format that was cut has
   to be asked for again: the disk may look blank at both ends with data further in.
 
-Each step is a `device-admission` record (bus 5, `azos_decision::numbers::InstallWhy`).
+Each step is a `device-admission` record (bus 5, `azos_decision::numbers::InstallWhy`). Its `id` is
+made of the disk's path and serial number (`DiskName::record_id`) and is the same at every
+boot, so a record says later which disk was opened or erased. It is not the number an installer asks for a disk by.
+The kernel log says it beside the path and the serial number; the record holds neither, and a device's
+record is not one a gateway forwards.
 A machine with neither a trusted plane nor a UART, or with no accepted keyboard, cannot
 answer, and nothing is written: a machine with no keyboard cannot install. One question is on the screen at a time: a new input
 device waits for the installer's, and the installer is answered `BUSY` while a device is
@@ -854,7 +879,11 @@ runs a barrier, writes the `OVERWRITE` record, runs a barrier, repoints the
 dirent in place, runs a third barrier, writes `COMMITTED` and clears. The old
 chain is freed after one more barrier: no `PENDING` record may be left on the
 medium once other operations can change what it names. A
-truncating open and a rename over a file go the same way. Unlink journals,
+truncating open and a rename over a file go the same way. A rename has one barrier
+more, between the target's entry and the source's delete, unless both entries are in one
+sector: after a cut some name reaches the file even without the record. That is one
+device flush on a write-through volume (a USB stick), and one epoch more in write-back
+mode, where the rename itself waits for no device. Unlink journals,
 marks the entry deleted, and frees the chain only after the unlink returns, so
 the dirent is gone from the medium before its clusters can be handed out again.
 
@@ -893,8 +922,12 @@ RAM, the rest from the cache or the device) go to a new cluster, the new cluster
 takes the old one's place in the chain or in the directory entry, and the old one
 is marked bad (`0x0FFFFFF7`), which no mount or allocation hands out again. Each
 step goes behind a barrier, so a cut leaves the old chain or the new one whole.
+A sector of it that an earlier mount lost does not hold the others back: the list names
+it at its new place, durably before the file reaches it, and it still does not read.
 A cluster can move when exactly one thing names it: a FAT entry, a directory entry,
-or the handle of a new file whose entry is not written yet. A cluster that cannot move (no
+or the handle of a new file whose entry is not written yet. Every writer waits for the
+search, so it ends after two million links, sectors and runs of the FAT, whatever size the
+volume claims, and the cluster then stays. The largest FAT fits. A cluster that cannot move (no
 free cluster, another of its sectors does not read, or a damaged volume names it
 twice) stays given up while mounted, and is never marked bad while something names
 it. Nor while it is in a chain a delete, truncate or replace still holds for a later
@@ -902,13 +935,31 @@ free: the medium or a journal record may still name it there, and the release th
 frees the chain marks it bad instead of freeing it. The unmount tries again. If it still cannot move and it is the end of its chain
 with nothing in it but given-up sectors, the file ends before it, and a read there
 fails with `Io`. Otherwise the file keeps all its clusters, because a cut would take
-good bytes with it: the next mount reads what the device holds in that sector. In
+good bytes with it, and the sector stays on the list below. In
 both cases the unmount answers `Io` and leaves the volume dirty. Once every given-up
 sector moved, its bytes are on the medium: the old cluster's lines are dropped from the
 cache, so nothing more goes to the bad sector, and later syncs and the unmount answer
-`Ok`. A power cut before
-that unmount keeps no list of such sectors: a file whose `fsync` failed is one to
-write again.
+`Ok`.
+
+**The sectors not saved are listed on the medium**, in the volume's reserved sector
+10, by the `sync` that could not move them and by the unmount: the volume's serial
+number, up to 31 sectors, and for each a fingerprint of what the device holds
+there. A mount keeps the bytes of up to eight new ones beside those of earlier mounts;
+past either number the volume's writes end, as after a failed flush, once those given
+up before are on the list, and with them the one that had no room for its bytes, if
+the list has a place. The next mount, also after a power cut, prints each with the path of its file
+and gives it up again: a read there answers `Io`, never the old bytes, until a whole
+write lands there. One walk of the tree names them all, no longer than a sound volume
+of that size needs (two million links and sectors at most), so a crafted tree does not
+hold the mount: a sector it did not reach is printed without a path. That loss is told already, so later unmounts pass. A sector whose
+fingerprint changed was written by another system and is dropped from the list. If that
+system wrote the very bytes the device held before, nothing tells it from a sector
+nobody wrote, and it still answers `Io` until this system writes it. One the
+device did not read when the list was written is there without a fingerprint, and stays
+until this system writes it. Two
+cases stay unknown to the next mount: a cut before the first `sync` or `fsync` after
+the failed write, which nobody was told was saved, and a volume whose sector 10 is
+missing or holds something else (a boot loader), which is left alone.
 
 A sector that does not read fails its own bytes only. A run the device refuses is
 read again sector by sector, and newer bytes in the cache answer for the bad one.
@@ -951,20 +1002,56 @@ The volume carries the standard "shut down cleanly" state in two places:
 A volume is clean only when the first two agree (`volume_state`); a clear
 hard-error bit asks for the check as well. Mount does, in order:
 
-1. Recover from the journal (`fat32_journal_recover`).
+1. Recover from the journal (`fat32_journal_recover`). On a removable volume a record
+   may take 8192 device requests. Past them the record goes where nothing is lost with
+   it. An overwrite is dropped, and the entry keeps the chain it has. A rename is dropped
+   while the source or the target names the file, and where both do, with the same size,
+   the source is deleted, which ends the rename. Where the source is gone and the target
+   still has its old chain, only the record knows where the data is, and another system may
+   have used those clusters since. A cut rename leaves that only on a device that
+   does not do its flushes. Another system leaves it when it removes or moves the source,
+   and the two look the same. Where the limit ends the search for that, or the walk
+   along the chain, the target keeps its old file: the record stays, the volume
+   is read-only at every mount (`MountReport::replay_limited`), and the console names the
+   limit, both names, the first cluster and the way out: a copy of everything, a disk check
+   on another computer that saves lost data as files, and a new format. Where damage or
+   want of memory ends that search on a removable volume, the target keeps its old file
+   too, and the record waits for a mount that can tell. Another system may have written
+   the file since the cut. An entry that has the new chain keeps its own size, and only
+   the source's delete is left to do. A source whose size is neither the record's nor the
+   target's keeps its name, and the record is dropped. A record has the old file's write
+   time and size: where the target still has its old chain and either is another now, the
+   old file was written since, and an overwrite is dropped, and a rename whose source still
+   has its name too. With the source gone, a removable volume keeps the record.
 2. If the volume is not clean, or a journal record was found, run
    `check_volume`: walk every directory and chain with a one-bit-per-cluster
    reachability bitmap, count FAT copies that differ (copy 0 wins), cross-linked
    chains and broken chains, and reclaim lost clusters, but only if the scan
    completed without a read error or limit and found no broken or
    cross-linked chain (past one, a "lost" cluster may be a live file's tail).
-   A volume whose bitmap would exceed 1 MiB is checked for FAT-copy agreement
-   only. The result is `MountReport`, readable with `fat32_mount_report`.
+   A directory that shares a cluster with something else is counted and not looked
+   in, and what may be its files is counted as unseen, not as lost. So each cluster
+   is looked in once, and the walk is as long as what it marked. It reads the FAT
+   8 KiB at a time, and may ask the device once for each such run and two million
+   times more, which a disk of one-sector clusters can pass. The directories that
+   wait for their turn are a second bitmap. A bitmap comes a page at a time, one for
+   each 32,768 clusters that hold something: 1 MiB for a full 256 GiB of 32 KiB
+   clusters, 4 MiB for 1 TiB, 8 MiB for 2 TiB. The two and their indexes take up to
+   half of `KERNEL_HEAP_SIZE`, and only while a quarter of it stays free. Where memory
+   or requests run out the check stops, calls nothing lost and gives nothing back.
+   An internal volume of more than 8,388,608 clusters is not walked at all, because
+   the boot waits for the check: only its FAT copies are compared. The result is
+   `MountReport`, readable with `fat32_mount_report`.
 3. Judge the check (`check_verdict`): damage (a broken or cross-linked chain,
    a scan stopped by a read error or a damaged directory, not by its own
    limit) serves the volume **read-only** for this mount, or refuses it
    (Kconfig `FS_CHECK_FAILED`); leaked clusters and differing FAT copies are
-   not damage. A read-only mount refuses every write (`write_sector_in`,
+   not damage. A check stopped at its limit vouches for nothing: a removable
+   volume is then read-only as well, and the internal one is served, since
+   refusing its writes would stop the machine. The console says which of these made
+   the volume read-only (`ReadOnlyWhy`), and for a removable one what to do: a copy to
+   another disk before any repair, a disk check on another computer that saves lost data as
+   files, a new format where nothing else takes the record off. A read-only mount refuses every write (`write_sector_in`,
    `write_sector_direct`, the swap file's sector runs) and is never marked
    dirty, so it stays unclean and the next mount checks it again. A journal record
    recovery could not finish gives the same verdict. The kernel
@@ -974,7 +1061,28 @@ hard-error bit asks for the check as well. Mount does, in order:
    `mark_volume_dirty` flushes the cache, writes the state straight to the
    device (`write_sector_direct`), and flushes again so the flag reaches the
    medium ahead of every later write. A device that cannot flush orders
-   nothing; one whose flush fails is served read-only.
+   nothing; one whose flush fails is served read-only. So is a removable volume that
+   refuses the mark: pulled out after a write, it would read clean. The console then
+   names the write-protect switch and the copy.
+
+A USB volume does not wait for steps 2 to 4. An unclean one is mounted after step 1,
+with the listed sectors of an earlier mount (`fat32_unsaved`) already out of reach, so a
+reader never sees a directory whose record is still to be replayed. It is read-only, and
+the `usb-vol` task then runs the check (`usbvol::check`) beside its readers. Repairs
+(`USB_VOLUME_REPAIR`) change nothing a reader can reach: the FAT copies nobody reads, and
+clusters that no name leads to. Before each device request the check looks at what
+happened to the other USB disks and serves it. It ends at once, and judges nothing, when
+the stick is pulled or swapped; an eject answers `Ejected::Unchecked` and leaves the stick
+unclean. When the check ends well the volume is marked dirty and opened to writers. One
+console line says that the check began and one that the volume is writable, or why it
+stays read-only. An open for writing during the check fails, and a file opened then stays
+read-only until it is opened again. With `FS_CHECK_FAILED_REFUSE` the mount waits for the
+check, because a volume that may be refused is not shown before, and a console line says so.
+A refused one gets the same line as a read-only one: why, and what to do, the copy first,
+on another computer, as this one does not show it. While a journal record waits, that line
+names no repair. The mount then answers `Why::Damaged`, not `Why::NoFat32`. A stick pulled
+during its mount fails its reads as a damaged one does: where its first sector does not
+read any more, nothing is judged, no remedy is named, and the mount answers `Why::Gone`.
 
 `fat32_unmount` closes open files, syncs (writing the page cache's dirty pages
 back first), flushes once more if anything is dirty, and only if every step
@@ -982,7 +1090,7 @@ succeeded, no chain is still held for a deferred free, the journal is idle and
 nothing was lost (a chain that leaked, an entry that could not be written, lost
 clusters the check counted and left) does it clear the flag, as the last write,
 followed by a flush. Anything short of that (a cut, a crash, a halt that never
-gets there) leaves the volume dirty and the next mount runs the check. A medium that refuses the flag write
+gets there) leaves the volume dirty and the next mount runs the check. An internal medium that refuses the flag write
 (write-protected) still mounts, and the unmount then has nothing to clear; if
 something is lost later, the flag is written then.
 The clean mark also sets the hard-error bit again: the mount that marked the

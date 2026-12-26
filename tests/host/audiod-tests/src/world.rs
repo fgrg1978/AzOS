@@ -84,6 +84,12 @@ pub struct World {
     pub released: Vec<azos_abi::cap::HandleWord>,
     pub woken: usize,
     pub logs: Vec<String>,
+    /// Endpoints made for streams, those closed again, and the ids the kernel was asked to report each by.
+    pub ends_made: usize,
+    pub ends_closed: Vec<azos_abi::cap::HandleWord>,
+    pub watched: Vec<(azos_abi::cap::HandleWord, u64)>,
+    /// The kernel refuses to report the end of a client.
+    pub watch_fails: bool,
     // The device.
     pub info_calls: u32,
     pub device_fails_open: bool,
@@ -192,6 +198,15 @@ impl Env for Fake {
     fn release(&mut self, cap: azos_abi::cap::HandleWord) {
         self.0.borrow_mut().released.push(cap);
     }
+    fn watch(&mut self, end: azos_abi::cap::HandleWord, id: u64) -> bool {
+        let mut w = self.0.borrow_mut();
+        if w.watch_fails {
+            return false;
+        }
+        assert!(!w.watched.iter().any(|&(e, _)| e == end), "asked once a stream");
+        w.watched.push((end, id));
+        true
+    }
     fn wake(&mut self, _addr: usize) {
         self.0.borrow_mut().woken += 1;
     }
@@ -258,7 +273,7 @@ impl Env for Fake {
         let geo = params.check()?;
         w.lease_active = true;
         w.lease_calls.push("open");
-        Ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0 })
+        Ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0, life: Lent::none() })
     }
     fn lease_start(&mut self) -> Result<(), u32> {
         self.0.borrow_mut().lease_calls.push("start");
@@ -297,7 +312,33 @@ pub fn server_with(l: Limits) -> (Server<Fake>, Rc<RefCell<World>>) {
     let w = Rc::new(RefCell::new(World::default()));
     let mut s = Server::new(Fake(w.clone()), l);
     s.set_playback(true);
+    settle(&mut s);
     (s, w)
+}
+
+/// The first endpoint handle made for a stream; the next one is one more.
+pub const FIRST_END: azos_abi::cap::HandleWord = 9_000;
+
+/// What the main thread does before a call and after a notice: close the endpoints of ended streams, make the next.
+pub fn settle(srv: &mut Server<Fake>) {
+    let w = srv.env.0.clone();
+    while let Some(end) = srv.take_retired() {
+        w.borrow_mut().ends_closed.push(end);
+    }
+    if srv.wants_end() {
+        w.borrow_mut().ends_made += 1;
+        srv.give_end(FIRST_END + w.borrow().ends_made - 1);
+    }
+}
+
+/// The client that was lent `life` is gone: the kernel tells the server, under the id it asked with, if it asked.
+pub fn client_ends(srv: &mut Server<Fake>, life: Lent<snd::Life>) {
+    let end = life.get().expect("the client was lent its half").raw();
+    let asked = srv.env.0.borrow().watched.iter().find(|&&(e, _)| e == end).map(|&(_, id)| id);
+    if let Some(id) = asked {
+        srv.client_gone(id);
+        settle(srv);
+    }
 }
 
 /// The stream a client asks for: the device's rate and channels, 256-frame
@@ -380,6 +421,7 @@ impl Client {
     /// leaves 0. While the call is served the kernel knows its maker.
     pub fn open_naming(&self, srv: &mut Server<Fake>, p: Params, on_behalf: u64) -> azos_devif::Out<Opened> {
         use azos_devif::Sound;
+        settle(srv);
         srv.caller = self.badge;
         srv.call = self.call();
         srv.env.0.borrow_mut().served.insert(srv.call, client_tid(self.badge));
@@ -404,6 +446,7 @@ impl Client {
 
 /// Make a call as `badge`.
 pub fn call<R>(srv: &mut Server<Fake>, badge: u32, f: impl FnOnce(&mut Server<Fake>) -> R) -> R {
+    settle(srv);
     srv.caller = badge;
     srv.prepare();
     let r = f(srv);

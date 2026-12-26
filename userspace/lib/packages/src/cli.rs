@@ -34,6 +34,9 @@ use core::fmt::Write;
 pub const USAGE: &str =
     "usage: azpkg admit FILE | install FILE | fetch | list | remove ID or FILE.AZP | update FILE | fetch-update | outdated | upgrade [NAME | --all]\n";
 
+/// Which argument names the file `admit`, `install` and `update` read: the shell lends it as `Role::Grant` of this number.
+pub const FILE_PLACE: u8 = 2;
+
 /// Staged packages one `list` prints at most.
 #[cfg(feature = "azos_limits")]
 pub const LIST_MAX: u32 = azos_limits::PKG_MAX_STAGED as u32;

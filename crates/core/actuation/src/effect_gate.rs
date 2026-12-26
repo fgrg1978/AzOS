@@ -73,6 +73,11 @@ const fn row_kind(kind: u8) -> bool {
     matches!(kind, KIND_STORAGE_DELETE | KIND_NET_EGRESS | KIND_CONFIG_WRITE | KIND_OTA_APPLY | KIND_RT_TIME)
 }
 
+/// Not recorded and not refusable when nothing restricts it and no agent's data is in it.
+const fn bare_kind(kind: u8) -> bool {
+    row_kind(kind) || kind == KIND_MACHINE_POWER
+}
+
 /// [`ENVELOPE_FULL`] for a kind no row holds, with no probe, or when the row-canary asks the gate to ignore rows.
 /// The level of `e`'s row. `Err`: its task has ended, and the number says how.
 fn row_level(e: &Effect) -> Result<u8, u64> {
@@ -102,6 +107,7 @@ fn within(e: &Effect, meet: u8) -> bool {
         KIND_CONFIG_WRITE => ConfigOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
         KIND_OTA_APPLY => OtaOp::from_u8(e.subject as u8).is_some_and(|op| op.permitted(level as u8)),
         KIND_RT_TIME => rt_permitted(level as u8, e.a0),
+        KIND_MACHINE_POWER => level == ENVELOPE_FULL as usize,
         _ => level < ENVELOPE_DUTY_CAP_PCT.len() - 1,
     }
 }
@@ -513,7 +519,7 @@ pub fn issue_told<R>(e: &Effect, t: &Timing, op: impl FnOnce() -> (R, bool)) -> 
 pub enum Route {
     /// Recorded when there is room, never refused.
     Safe,
-    /// A row-held kind nothing restricts and no agent's data reached. Not recorded, not refusable.
+    /// A row-held kind or a power op nothing restricts and no agent's data reached. Not recorded, not refusable.
     Bare,
     /// Queued first. Watched when it declares a deadline a safe state can serve.
     Recorded { watched: bool },
@@ -536,7 +542,7 @@ fn judge(e: &Effect, t: &Timing) -> Result<Route, (Why, u64)> {
             }
             let irreversible = e.class == Class::Irreversible;
             let agent = label & LABEL_AGENT != 0 && !cfg!(feature = "agent-bare-canary");
-            if row_kind(e.kind)
+            if bare_kind(e.kind)
                 && level == ENVELOPE_FULL
                 && !agent
                 && (!irreversible || cfg!(feature = "irreversible-full-row-canary"))

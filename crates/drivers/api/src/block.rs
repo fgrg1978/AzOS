@@ -513,20 +513,25 @@ pub struct DiskName {
 }
 
 impl DiskName {
-    /// FNV-1a over all of it: what a program says it by.
-    pub fn digest(&self) -> u64 {
+    /// A hash of all of it under `key`. With a key nobody knows, no disk can be made to have the digest of another.
+    pub fn digest(&self, key: &[u64; 2]) -> u64 {
         let (tag, at, port) = match self.path {
             DiskPath::Pci { function, port } => (0u8, function as u64, port.map_or(0, |p| p as u16 + 1)),
             DiskPath::Mmio(base) => (1, base, 0),
             DiskPath::Usb { controller, port, route, unit } => (2, (controller as u64) << 32 | route as u64, port as u16 | (unit as u16) << 8),
         };
         let head = [tag, self.id.kind as u8, self.id.len];
-        let bytes = head.iter().copied().chain(at.to_le_bytes()).chain(port.to_le_bytes()).chain(self.id.bytes);
-        bytes.fold(0xCBF2_9CE4_8422_2325, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01B3))
+        let mut said = head.into_iter().chain(at.to_le_bytes()).chain(port.to_le_bytes()).chain(self.id.bytes);
+        let bytes: [u8; 13 + DiskId::MAX] = core::array::from_fn(|_| said.next().unwrap_or(0));
+        azos_common::siphash::siphash24(key, &bytes)
     }
 
-    pub fn tag(&self) -> DiskTag {
-        DiskTag(self.digest())
+    /// What a decision record calls the disk: the same at every boot, for whoever looks up afterwards which disk it was. Nothing takes
+    /// it for a disk. Its key is no secret, so it tells whoever knows the serial number that this disk was here: for records that
+    /// stay on the machine.
+    pub fn record_id(&self) -> u64 {
+        const KEY: [u64; 2] = [u64::from_le_bytes(*b"azos-dis"), u64::from_le_bytes(*b"k-record")];
+        self.digest(&KEY)
     }
 }
 
@@ -710,6 +715,11 @@ pub trait HwQueue: Sync {
     /// keeps its object for the disk put in after this one says no then.
     fn still(&self, name: &DiskName) -> bool {
         self.name() == Some(*name)
+    }
+    /// How often a disk has come to the device since it is driven. The same one pulled and put back counts: nobody saw what was done to it.
+    /// 0, the default, where another object or [`HwQueue::still`] says so.
+    fn arrivals(&self) -> u32 {
+        0
     }
     /// The machine goes down: what is still asked of the device is a last flush. A device that can hold that up bounds it from now on.
     fn last_call(&self) {}
@@ -942,31 +952,56 @@ impl Default for DeviceWait {
 pub const SILENT_DISK: &str = "WARNING: the disk ends its commands and no interrupt comes: each wait runs to its timer";
 
 /// Whether a disk that was set to interrupt does. A lost interrupt leaves every answer right and every wait long, so nothing else tells.
+/// A late one, behind another handler or on a CPU the host did not run, is counted and not said.
 pub struct IrqWatch {
     taken: AtomicU32,
     missed: AtomicU32,
+    /// When the row began, in timebase ticks. `u64::MAX` while there is none.
+    since: AtomicU64,
+    late: AtomicU32,
     said: AtomicBool,
 }
 
 impl IrqWatch {
-    /// One command can end just as the timer does, before its interrupt. This many in a row cannot.
+    /// One command can end just as the timer does, before its interrupt. The interrupt of a row this long is late or lost.
     pub const ROW: u32 = 16;
 
+    /// Seconds a row lasts before its interrupt counts as lost. The longest late one seen is 1.1 s, on a host running four machines and a
+    /// compiler, and the console's two buffers at their defaults take 1.1 s to leave at 115200 baud.
+    pub const LOST_S: u64 = 4;
+
     pub const fn new() -> Self {
-        IrqWatch { taken: AtomicU32::new(0), missed: AtomicU32::new(0), said: AtomicBool::new(false) }
+        IrqWatch {
+            taken: AtomicU32::new(0),
+            missed: AtomicU32::new(0),
+            since: AtomicU64::new(u64::MAX),
+            late: AtomicU32::new(0),
+            said: AtomicBool::new(false),
+        }
     }
 
-    /// Call after a wait slept, with the interrupts `taken` so far. `done`, whether the disk ended a command nobody told of, is asked only
-    /// when none came since the last call. `true` once in the watch's life: say [`SILENT_DISK`].
-    pub fn silent(&self, taken: u32, done: impl FnOnce() -> bool) -> bool {
+    /// Call after a wait slept, with the interrupts `taken` so far, at `now` of a timebase of `hz`. `done`, whether the disk ended a
+    /// command nobody told of, is asked only when none came since the last call. `true` once in the watch's life: say [`SILENT_DISK`].
+    pub fn silent(&self, taken: u32, now: u64, hz: u64, done: impl FnOnce() -> bool) -> bool {
         if self.said.load(Ordering::Relaxed) {
             return false;
         }
         if self.taken.swap(taken, Ordering::Relaxed) != taken {
-            self.missed.store(0, Ordering::Relaxed);
+            self.since.store(u64::MAX, Ordering::Relaxed);
+            self.late.fetch_add(self.missed.swap(0, Ordering::Relaxed), Ordering::Relaxed);
             return false;
         }
-        done() && self.missed.fetch_add(1, Ordering::Relaxed) + 1 >= Self::ROW && !self.said.swap(true, Ordering::Relaxed)
+        if !done() {
+            return false;
+        }
+        let row = self.missed.fetch_add(1, Ordering::Relaxed) + 1;
+        let since = self.since.fetch_min(now, Ordering::Relaxed).min(now);
+        row >= Self::ROW && now - since >= Self::LOST_S * hz && !self.said.swap(true, Ordering::Relaxed)
+    }
+
+    /// Waits that ran to their timer with the work done, and whose interrupt came afterwards.
+    pub fn late(&self) -> u32 {
+        self.late.load(Ordering::Relaxed)
     }
 }
 

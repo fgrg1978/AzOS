@@ -64,6 +64,7 @@ core	crates/core/actuation/src/liveness.rs	liveness of the safety loop
 core	crates/core/actuation/src/logger.rs	the flight recorder: queues, reserve, flusher
 core	crates/core/actuation/src/logger_replay.rs	the boot replay: what the recorder's files say about the latch and the nonce floor
 core	crates/core/actuation/src/logger_state.rs	the stop state on the medium: latch, nonce floor, pinned key
+core	crates/core/actuation/src/logger_keys.rs	the changes of keys the recorder's files open with
 core	crates/core/actuation/src/power_down.rs	what an orderly power-off or reboot asks of the actuators first
 core	crates/core/actuation/src/providers.rs	effect providers and the stop sequence
 core	crates/core/actuation/src/safe_state.rs	deadline watch, safe-state drive, hold and release

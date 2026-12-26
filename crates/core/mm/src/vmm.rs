@@ -305,11 +305,11 @@ fn table_page_free(page: crate::addr::PhysAddr) {
 }
 
 /// Allocate a page-table frame under `root`, charged through [`TABLE_HOOK`]:
-/// `promised` for the table a reserved page's first touch needs.
+/// `promised` for the table a reserved page's first touch needs. `Quota` when the Domain's limit refuses the charge.
 fn alloc_table(root: usize, promised: bool, level: usize) -> KResult<crate::addr::PhysAddr> {
     let take = if promised { TableCharge::Promised } else { TableCharge::Take };
     if !table_charge(root, take) {
-        return Err(KernelError::OutOfMemory);
+        return Err(KernelError::Quota);
     }
     match table_page(root, level) {
         Ok(p) => Ok(p),

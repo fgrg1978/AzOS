@@ -332,7 +332,8 @@ config BLK_INSTALL_ASK_S
     help
       kernel/src/boot/install_target.rs: how long the disk and its code stay
       on the trusted screen. When it runs out the answer is no, and the
-      installer may ask again. Only with BLK_INSTALL_TARGET.
+      installer may ask again. The question an update puts there when the
+      TPM's floor is lost (OTA_FLOOR_UNREADABLE_REFUSE) stays as long.
 
       Cost: none.
 
@@ -567,9 +568,11 @@ config IORING_ASYNC
       a submit: writing them out first waits for the device, so the submit
       only asks the cache (a probe under its leaf lock) and hands the entry to
       the worker, which writes them back and then reads. A block entry the
-      layer cannot take (a board whose disk is not behind it, a full queue, a
-      run longer than one device command, no free parked slot) takes the
-      synchronous path in a task that may block and the worker's otherwise.
+      layer never takes (a board whose disk is not behind it, a run longer
+      than one device command) goes to the worker, which runs it itself. One
+      that finds the queue full, or no free parked slot, waits at the head of
+      its ring and the worker tries it again as requests end, running the
+      other rings meanwhile.
       n: a task that may block runs its file and block entries inline in
       the submit, as before; only a real-time submitter hands off.
 
@@ -579,7 +582,8 @@ config IORING_ASYNC
       after the submit began; hand-off submit 3 k, durable 19.7 M. The
       hand-off frees the submitter but is ~10% slower end to end.
 
-      A queued block entry counts against IORING_MAX_PARKED and holds a
+      A queued block entry counts against IORING_MAX_PARKED (with one slot
+      per ring more that only a block entry takes) and holds a
       completion slot of the CQ until it completes, like a timer or an fsync.
       A ring destroyed with one parked leaves the request to the worker, which
       collects it. A write's data is copied at the submit and a read's lands
@@ -590,7 +594,7 @@ config IORING_ASYNC
       most RING_DATA_BUF_SIZE bytes, billed to the submitter's Domain as kernel memory
       for as long as the request holds it) and .data per request the block
       layer can hold (NR_CPUS x BLK_QUEUE_DEPTH, at most MAX_IO_RINGS x
-      IORING_MAX_PARKED); a wake-up and a context switch of the worker per
+      (IORING_MAX_PARKED + 1)); a wake-up and a context switch of the worker per
       batch. A real-time submitter's block entry allocates its bounce buffer
       and takes the hart queue's spinlock (a read also the write-back cache's)
       in its own submit; it never sleeps.

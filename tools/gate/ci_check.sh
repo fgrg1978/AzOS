@@ -1193,6 +1193,7 @@ entropy_boot_verdict() { # <log> <mode> <deadline ms>
 gate_rows_entropy_boot_row "$@"
 
 gate_rows_entropy_process_row "$@"
+gate_rows_ring_abitest "$@"
 
 
 
@@ -1413,7 +1414,7 @@ fi
 # only CI_JOBS bounds it); `-n N` is a row that starts N QEMUs at once (it
 # waits for N free slots host-wide; default 1). `-s` runs the row in this shell after every job has finished: rows that bind
 # a fixed host port (the companion/link peers on 9000, OTA, gdb), boot two QEMUs
-# at once, or judge wall-clock time. `-w` runs it as a job that never reaches
+# at once, or judge wall-clock time (which one: serial_rows.tsv). `-w` runs it as a job that never reaches
 # `par_ready`: the gate waits for all of it, as it would serially, while the
 # jobs before it finish their boots. For a group whose boots reuse build/
 # images it edits in between.
@@ -1522,6 +1523,8 @@ par_shared() {
     return 1
 }
 ci_clone() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2" 2>/dev/null; }
+# A port of the host nobody holds now.
+free_tcp_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
 par_ready() { # the row's prep is done: let the gate run on
     [ -n "$PAR_JOB" ] && [ "$PAR_READY" = 0 ] && [ "$PAR_HOLD" = 0 ] || return 0
     # The kernels as the prep left them, for the boots that follow: what a
@@ -2103,7 +2106,9 @@ ci_marker() { # ci_marker <marker>
 # it is the one page fault where the program did nothing wrong — it wrote to
 # its own copy-on-write page and the allocator was empty. It must never happen
 # on a healthy boot, and putting it here makes every scenario in the gate the
-# control: 149 rows that would each catch it firing spuriously.
+# control: 149 rows that would each catch it firing spuriously. Where memory is
+# reclaimed that program waits first, and `[RECLAIM] OUT OF MEMORY` says who was ended for it.
+# `OVER ITS LIMIT` is a program ended because its own Domain's limit refused a page table.
 #
 # Stated plainly: the POSITIVE case has no test. Provoking a real
 # out-of-memory at a COW break needs the arena genuinely empty at the instant
@@ -2115,7 +2120,7 @@ ci_marker() { # ci_marker <marker>
 # wait in while ring 3 owns the console (`uart::console_write_ring3`). A drop
 # can remove exactly the line a row asserts on — `mem quota refused=0` gone
 # would turn the census row falsely green — so any drop fails the row.
-QEMU_FAIL_RE="${QEMU_FAIL_RE:-FAILED:|PAGE FAULT\] OUT OF MEMORY|RFC [0-9/]+ FAIL|\[DHCPSMOKE\] FAIL|\[infsrv\] .*FAILED|loopback FAIL|\[GGUF\] [0-2]/3 tests passed|Pipe create FAILED|\[FATAL\]|\[CONSOLE\] dropped}"
+QEMU_FAIL_RE="${QEMU_FAIL_RE:-FAILED:|PAGE FAULT\] OUT OF MEMORY|\[RECLAIM\] OUT OF MEMORY|PAGE FAULT\] OVER ITS LIMIT|RFC [0-9/]+ FAIL|\[DHCPSMOKE\] FAIL|\[infsrv\] .*FAILED|loopback FAIL|\[GGUF\] [0-2]/3 tests passed|Pipe create FAILED|\[FATAL\]|\[CONSOLE\] dropped}"
 
 # ci_kernel_check: 0 when the riscv64 kernel on disk is the build the rows
 # being run need (`CI_EXPECT_RV`, set by a group around its rows; no
@@ -2239,6 +2244,12 @@ preset_cell_config() {
         key="$(python3 tools/sign/tpm_approval.py pubkey --test)" && [ ${#key} = 128 ] \
             && sed "s/^CONFIG_KEYSTORE_TPM_POLICY_KEY=\"\"\$/CONFIG_KEYSTORE_TPM_POLICY_KEY=\"$key\"/" "$cfg" >"$cfg.key" \
             && mv "$cfg.key" "$cfg" || { PRESET_WHY="no TEST key for the TPM approval"; return 1; }
+    fi
+    # USH_PRESET_SET=<CONFIG_X=n>: one option turned off by hand on the preset.
+    if [ -n "${USH_PRESET_SET:-}" ]; then
+        echo "$USH_PRESET_SET" >>"$cfg"
+        (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) && ! grep -q "^${USH_PRESET_SET%%=*}=" "$cfg" \
+            || { PRESET_WHY="$USH_PRESET_SET did not survive in $cfg"; return 1; }
     fi
     case "$preset" in
         desktop|server|ia|laptop)
@@ -2865,8 +2876,6 @@ OTAE2E_KEY="$REPO_ROOT/tools/keys/test_pub.bin"
 OTAE2E_PRIV="$REPO_ROOT/tools/keys/test_priv.bin"
 OTAE2E_PID=""
 OTAE2E_PORT=""
-otae2e_free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-
 # volume_vm <riscv64|aarch64|x86_64> <kernel> <disk>: VOLUME_VM, the command that boots the volume. -no-reboot: a crash ends QEMU.
 volume_vm() {
     case "$1" in
@@ -2886,7 +2895,7 @@ otae2e_qemu() {
     for try in 1 2 3; do
         netargs=()
         if [ -n "$net" ]; then
-            OTAE2E_PORT="$(otae2e_free_port)"
+            OTAE2E_PORT="$(free_tcp_port)"
             netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
         fi
         volume_vm "$isa" "$kernel" "$disk"
@@ -4137,10 +4146,12 @@ panic_splice_verdict() {
         pass)   [ "$got" = "whole 1/2:2 live" ] || echo "want whole 1/2:2 live, got: $got" ;;
         stop)   [ "$got" = "whole 0/2:1 2 live" ] || echo "want whole 0/2:1 2 live (canary), got: $got" ;;
         splice) case "$got" in "spliced "*" live") ;; *) echo "want spliced live (canary), got: $got" ;; esac ;;
-        fatal)  [ "$got" = "whole 1/2:2 live" ] || echo "want whole 1/2:2 live, got: $got" ;;
-        fatalskip) case "$got" in "whole none live"|"spliced none live") ;; *) echo "want none live (canary), got: $got" ;; esac ;;
+        fatal)  [ "$got" = "whole 1/2:2 live rec" ] || echo "want whole 1/2:2 live rec, got: $got" ;;
+        fatalskip) case "$got" in "whole none live rec"|"spliced none live rec") ;; *) echo "want none live rec (canary), got: $got" ;; esac ;;
+        fatalnorec) [ "$got" = "whole 1/2:2 live norec" ] || echo "want whole 1/2:2 live norec (canary: no RAM record), got: $got" ;;
         nested) [ "$got" = "1 1 0" ] || echo "want 1 1 0 (one banner, the nested line, no crash counter), got: $got" ;;
         rereport) [ "$got" = "2 0 1" ] || echo "want 2 0 1 (canary: the report again), got: $got" ;;
+        hold)   [ "$got" = "report line reboot" ] || echo "want report line reboot, got: $got" ;;
     esac
 }
 # The `[FATAL]` halt paths (a kernel page fault, an
@@ -4150,11 +4161,12 @@ panic_splice_verdict() {
 # by `fatal_splice_judge`: the ISA's `[FATAL] ... kernel page fault` line
 # whole, the `[PANIC] other CPUs parked: 1/2 (not parked: cpu 2; ...)` line
 # only `halt_begin` prints, and the flood live up to the report.
-#   want fatal      whole 1/2:2 live
-#   want fatalskip  with canary panic-quiesce-skip: no parked line (`none`),
-#                   which is also what every halt path printed before GR6.
-fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead>"
-    local log="$1" rep=whole pk n=0 fl=dead b nb
+#   want fatal      whole 1/2:2 live rec
+#   want fatalskip  with canary panic-quiesce-skip: no parked line (`none`)
+#   want fatalnorec with canary halt-record-skip: no line left in the RAM record for the next boot
+fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead> <rec|norec>"
+    local log="$1" rep=whole pk n=0 fl=dead b nb rec=norec
+    grep -aq '^\[PANIC\] pstore record written: [0-9]* bytes' "$log" && rec=rec
     grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \((elr|rip)=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
     local frag='\[FATAL\]\|\[PAGE FAULT\] CPU\|kernel page fault'
     grep -aq "$frag" "$log" || rep=nofatal
@@ -4169,7 +4181,7 @@ fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|
         sed -n "1,$((b - 1))p" "$log" | grep -av '^$' | sed -n "$((nb > 6 ? nb - 6 : 1)),\$p" \
             | qgrep -aq '\[FLOOD\]\|\[PANIC-SPLICE\] culprit faulting' && fl=live
     fi
-    echo "$rep $pk $fl"
+    echo "$rep $pk $fl $rec"
 }
 # A panic inside the panic handler prints one line
 # and reboots or halts (kernel/src/panic.rs `nested`). It used to run the
@@ -4183,11 +4195,19 @@ fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|
 nested_judge() { # nested_judge <log, \r stripped>
     echo "$(grep -acxF '!!! KERNEL PANIC !!!' "$1") $(grep -acxE '\[PANIC\] panic inside the panic handler at kernel/src/smokes/panic_splice_smoke\.rs:[0-9]+: no second report; (halted|rebooting in [0-9]+ ms)' "$1") $(grep -ac 'Crash counter = ' "$1")"
 }
-# splice_judge_for <want> <log>: the judge a want reads with.
+# splice_judge_for <want> <log>: the judge a want reads with. `hold` (a panic inside a UART hold) reads what came out whole, and
+# `nested` if the handler panicked. The reboot may already be printing the next boot's report, so nothing is counted.
 splice_judge_for() {
     case "$1" in
         fatal*) fatal_splice_judge "$2" ;;
         nested|rereport) nested_judge "$2" ;;
+        hold)
+            local got=""
+            grep -aqxF '  panic-splice-smoke: a panic inside a console hold' "$2" && got="report"
+            grep -aqxF '[PANIC-SPLICE] a kernel line after the claim' "$2" && got="$got line"
+            grep -aqxF '[PANIC] Rebooting in 200 ms...' "$2" && got="$got reboot"
+            grep -aqF 'panic inside the panic handler' "$2" && got="$got nested"
+            echo "$got" ;;
         *)      panic_splice_judge "$2" ;;
     esac
 }
@@ -4251,6 +4271,7 @@ fi
 gate_rows_aarch64_watchdog_wired "$@"
 gate_rows_aarch64_console_routed "$@"
 gate_rows_aarch64_process_random_rekey "$@"
+gate_rows_arm_server_ring "$@"
 gate_rows_aarch64_entropy_seeds_pool "$@"
 gate_rows_aarch64_entropy_firmware_alone_seeds_the_pool "$@"
 # Persisted entropy seed (ENTSEED), same three rows as riscv64's.
@@ -4998,7 +5019,7 @@ subdir_host_cfg() { # subdir_host_cfg <file> <y|n>
 }
 # System suspend's freezer and wake sets (Kconfig SUSPEND_FREEZER): a generic
 # QEMU cell of <isa> with suspend to idle on, or as the defconfig has it (off).
-suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64]
+suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64|x86_64]
     cp "${REPO_ROOT}/config/defconfigs/generic-sbc-${3:-riscv64}-dev+qemu+linux+gui.config" "$1"
     [ "$2" = y ] && printf 'CONFIG_ENERGY=y\nCONFIG_SYSTEM_SUSPEND=y\nCONFIG_SUSPEND_FREEZER=y\nCONFIG_SUSPEND_TO_IDLE=y\n' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \
@@ -5546,6 +5567,7 @@ else
     gate_rows_entropy_scenario "$@"
     gate_rows_entropy_policy_row "$@"
     gate_rows_riscv64_process_random_rekey "$@"
+    gate_rows_rv_server_ring "$@"
     gate_rows_riscv64_entropy_deadline_disables_networking "$@"
     gate_rows_riscv64_entropy_firmware_alone_seeds_the_pool "$@"
     kbuild "qemu" || exit 1
@@ -7152,6 +7174,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_resume_row "$@"
     gate_rows_ktest_ipc_direct_canary_rv "$@"
     gate_rows_ktest_resv_balance_rv "$@"
+    gate_rows_ktest_rt_lend_rv "$@"
     gate_rows_ktest_fair_wake_rv "$@"
     gate_rows_ktest_cpu_pressure_rv "$@"
     gate_rows_ktest_domain_runnable_rv "$@"
@@ -7427,6 +7450,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_kstack_overflow_row "$@"
     gate_rows_ktest_kheap_ceiling_canary_x86 "$@"
     gate_rows_ktest_resv_balance_canary_x86 "$@"
+    gate_rows_ktest_rt_lend_x86 "$@"
     gate_rows_ktest_fair_wake_x86 "$@"
     gate_rows_ktest_cpu_pressure_x86 "$@"
     gate_rows_ktest_domain_runnable_x86 "$@"
@@ -7499,6 +7523,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_hardened_x86 "$@"
     gate_rows_x86_ktest_stop_order "$@"
     gate_rows_x86_ktest_ring_poller "$@"
+    gate_rows_x86_ktest_row_suspend "$@"
     for vdso_isa in rv arm x86; do
         gate_rows_vdso_only_raw_trap_refused_vdso_isa "$@"
     done
@@ -7572,6 +7597,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_64_lent_revoke_canary "$@"
     gate_rows_x86_ntest_row "$@"
     gate_rows_ntest_cut_x86 "$@"
+    gate_rows_x86_server_ring "$@"
     gate_rows_x86_64_abitest_foreign_regs_canary "$@"
     gate_rows_x86_64_abitest_udp_empty_canary "$@"
     gate_rows_x86_sdktest_row "$@"
@@ -7716,7 +7742,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
         logged make topo-volume TOPO_IMAGE="$out" TOPO_ISA="$tisa" TOPO_KCONFIG_RISCV64="$PRIMARY_CONFIG" \
             TOPO_KCONFIG_AARCH64="$AARCH64_CONFIG" "$@"
     }
-    topo_boot() { # <isa: rv|arm|x86> <kernel> <image> <log> [marker] [seconds]: boot to the topology install (or to the marker), then read the volume
+    topo_boot() { # <isa: rv|arm|x86> <kernel> <image> <log> [marker] [seconds]: boot to the topology install (or to the marker), then read the volume. The caller's array topo_devices adds devices
         local isa="$1" k="$2" img="$3" pid i marker="${5:-[TOPO] Topology installed:}"
         log="$4"; rm -f "$log"
         if [ "$isa" = rv ]; then
@@ -7724,19 +7750,19 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
             "$QEMU_RV" -machine virt -nographic -bios default -kernel "$k" -smp 2 \
                 -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+                -device virtio-blk-device,drive=hd0 ${topo_devices[@]+"${topo_devices[@]}"} </dev/null >"$log" 2>&1 &
         elif [ "$isa" = x86 ]; then
             par_ready
             "$QEMU_X86" -M microvm -cpu max -m 256M -smp 2 -nographic -no-reboot \
                 -device isa-debug-exit,iobase=0xf4,iosize=0x04 -kernel "$k" \
                 -drive file="$img",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+                -device virtio-blk-device,drive=hd0 ${topo_devices[@]+"${topo_devices[@]}"} </dev/null >"$log" 2>&1 &
         else
             par_ready
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic \
                 -kernel "$k" -global virtio-mmio.force-legacy=false \
                 -drive file="$img",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 </dev/null >"$log" 2>&1 &
+                -device virtio-blk-device,drive=hd0 ${topo_devices[@]+"${topo_devices[@]}"} </dev/null >"$log" 2>&1 &
         fi
         pid=$!; i=0
         while [ "$i" -lt "$((${6:-120} * 2))" ]; do
@@ -8391,6 +8417,7 @@ PYEOF
     gate_rows_net_reset_row "$@"
     gate_rows_usb_reset_row "$@"
     gate_rows_usb_hid3_row "$@"
+    gate_rows_usb_contained_row "$@"
     gate_rows_usb_timeout_resets_once_riscv64 "$@"
     kbuild "qemu"
 
@@ -8835,7 +8862,7 @@ PYEOF
     # A preset the gate does not boot yet (tools/gate/preset_boot_green.tsv) is a skipped row. A console
     # with the login on and no user gets its first user with the code `make qemu` printed for the copy of
     # the volume; a `USH_IMG` that exists already is booted as the earlier boot left it
-    # (QEMU_KEEP_VOLUME), and that user logs in.
+    # (QEMU_KEEP_VOLUME), and that user logs in. `USH_PRESET_SET=<CONFIG_X=n>` turns one option of the preset off.
     # This ISA's `LXTHR.ELF` built (zig) and its volume made.
     lx_threads_ready() { # lx_threads_ready <rv|arm>
         local elf=riscv64 vol=disk-lxthr.img
@@ -8869,7 +8896,7 @@ PYEOF
             local pisa
             case "$isa" in rv) pisa=riscv64 ;; arm) pisa=aarch64 ;; *) pisa=x86_64 ;; esac
             preset_gated "$USH_PRESET" "$pisa" || return
-            pcfg="$AZOS_OUT/build/preset-$USH_PRESET-$pisa.config"
+            pcfg="$AZOS_OUT/build/preset-$USH_PRESET-$pisa${USH_PRESET_SET:+-${USH_PRESET_SET%%=*}}.config"
             preset_cell_build "$USH_PRESET" "$pisa" "$pcfg" "$log.make" || { bad; echo "      $PRESET_WHY"; return; }
             rm -f "$log.make"
             [ ! -f "$img" ] || pkeep=1
@@ -8914,8 +8941,8 @@ PYEOF
         par_ready   # the wait below happens in the job, not in the gate
         qemu_wait
         if [ -n "$pcfg" ]; then
-            local pmk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$pcfg" make -C "$REPO_ROOT" qemu QEMU_VOLUME="$img"
-                QEMU_ACCEL=tcg QEMU_SSH_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+            local pmk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$pcfg" make -C "$REPO_ROOT" qemu QEMU_SSH_PORT="$(free_tcp_port)"
+                QEMU_VOLUME="$img" QEMU_ACCEL=tcg
                 QEMU_EXTRA="-display none ${USH_QEMU_EXTRA:-}${vkbd[@]+ ${vkbd[*]}}")
             [ -z "$pkeep" ] || pmk+=(QEMU_KEEP_VOLUME=1)
             [ -z "${USH_NIC:-}" ] || pmk+=(QEMU_NIC="$USH_NIC")
@@ -9608,11 +9635,10 @@ cat RTOUT.TXT"
     # refusal line is missing). Each kernel is built from the primary
     # column's config plus the lines given, in a target dir of its own (as
     # `sh: lockdown` does).
-    # x86: from the x86_64 QEMU defconfig, built by `make x86_64`.
-    con_kernel() { # con_kernel <rv|arm|x86> <tag> <features> [CONFIG_X=v...] -> prints the image path
+    con_kernel() { # con_kernel <rv|arm> <tag> <features> [CONFIG_X=v...] -> prints the image path
         local isa="$1" tag="$2" feats="$3"; shift 3
         local dir="$AZOS_OUT/target/con-$tag-$isa" base tmp cfg elf img l k
-        case "$isa" in rv) base="$PRIMARY_CONFIG" ;; arm) base="$AARCH64_CONFIG" ;; *) base="$GATE_CELLS/${GATE_DEFC_X86}.config" ;; esac
+        case "$isa" in rv) base="$PRIMARY_CONFIG" ;; arm) base="$AARCH64_CONFIG" ;; esac
         mkdir -p "$dir"; cfg="$dir/con.config"; tmp="$(mktemp -d)"
         cp "$base" "$tmp/c.config"
         for l in "$@"; do
@@ -9628,11 +9654,7 @@ cat RTOUT.TXT"
         for l in "$@"; do grep -qxF -- "$l" "$tmp/c.config" || { rm -rf "$tmp"; return; }; done
         cmp -s "$tmp/c.config" "$cfg" || cp "$tmp/c.config" "$cfg"
         rm -rf "$tmp"
-        if [ "$isa" = x86 ]; then
-            img="$dir/kernel-x86_64.elf"; rm -f "$img"
-            logged make x86_64 X86_64_DEFCONFIG="$cfg" X86_64_KCONFIG="$dir/x86_64.config" X86_64_TARGET_DIR="$dir" \
-                X86_64_IMG="$img" X86_64_SELECT="$feats"
-        elif [ "$isa" = rv ]; then
+        if [ "$isa" = rv ]; then
             elf="$dir/riscv64imac-unknown-none-elf/release/kernel"; rm -f "$elf"
             KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$dir" logged "$CARGO" build --release --select "$feats"
             img="$elf"
@@ -9815,8 +9837,8 @@ cat RTOUT.TXT"
 
     gate_rows_secdef_development_banner "$@"
 
-    # The SSH server is off in every profile; a build that asks for it
-    # (CONFIG_SSHD=y) needs a signed topology that enrols a user. `login`
+    # The SSH server is off in the gate's own cells; one that asks for it
+    # (CONFIG_SSHD=y) with no first user needs a signed topology that enrols a user. `login`
     # enrols alice in the volume's signed topology (a test key made for the
     # volume's own board seed, as login_row does) and the server listens;
     # `nologin` enrols nobody and the admission refuses the topology; `canary`
@@ -9835,6 +9857,7 @@ cat RTOUT.TXT"
         printf '%s\n' "$cfg"
     }
     gate_rows_sshd_row "$@"
+    gate_rows_release_log_in_over_ssh_server "$@"
     for sshd_isa in rv arm; do
         gate_rows_sshd_listens_with_a_login_sshd_isa "$@"
     done

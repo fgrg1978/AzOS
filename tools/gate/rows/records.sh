@@ -589,6 +589,9 @@ gate_rows_ktest_row() {
     par "ktest native image seed (rv)" ktest_row "ktest native image seed (rv)" rv "" "" "" '^ok [0-9]+ - native_spawn_and_exec_seed_slots[[:space:]]*$'
     KTEST_SMP=4 KTEST_QEMU_EXTRA="-device virtio-rng-device" par "ktest rng vDSO (rv)" ktest_row "ktest rng vDSO (rv)" rv "" "" "" '^\[KTEST\] RNG vDSO ready after generation [1-9][0-9]* advanced to [1-9][0-9]*
 ^\[KTEST\] RNG slots live on 4 online CPUs'
+    # A clock nobody set shows nothing about TAI: the test says so and does not pass.
+    KTEST_QEMU_EXTRA="-rtc base=1972-01-01T00:00:00" par "ktest TAI without a seed (rv)" ktest_row "ktest TAI without a seed (rv)" rv "" "" "" '^\[RTC\].*the wall clock stays unset
+^ok [0-9]+ - tai_has_the_topology_table_after_boot # SKIP no RTC set the clock'
     # What a batched flush saves, on the unit of each ISA.
     KTEST_QEMU_EXTRA="-device riscv-iommu-pci -netdev user,id=net1 -device virtio-net-pci,netdev=net1,disable-legacy=on,iommu_platform=on" \
         par "ktest iommu unmap batch (rv)" ktest_row "ktest iommu unmap batch (rv)" rv ",pci" "" "" '^\[KTEST\] iommu riscv-iommu: unmap [0-9]+ ns with a flush each, [0-9]+ ns with one in 16'
@@ -823,6 +826,24 @@ gate_rows_ktest_heap_guard_rv() {
     par "ktest image zeros lazy canary (arm)" ktest_row "ktest image zeros lazy canary (arm)" arm "" "+locked_image_is_taken_whole" "canary=image-zeros-lazy"
     par "ktest image zeros uncharged canary (arm)" ktest_row "ktest image zeros uncharged canary (arm)" arm "" \
         "+untouched_buffer_is_charged" "canary=image-zeros-uncharged"
+    # With reclaim on, a program that finds no frame waits in its fault, then in the trap, and while the machine has frames it is the
+    # one that ends.
+    ktest_reclaim_row() { # <label> <rv|arm>
+        local defc cfg
+        defc="$(gate_defc "$([ "$2" = arm ] && echo a64 || echo rv)" "$KTEST_FEATS")"
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-reclaim-$2.config"
+        cp "${REPO_ROOT}/config/defconfigs/${defc}.config" "$cfg" \
+            && printf 'CONFIG_MM_RECLAIM_COMPRESS=y\n# CONFIG_MM_RECLAIM_OFF is not set\n' >>"$cfg" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+            && grep -q '^CONFIG_MM_RECLAIM_COMPRESS=y$' "$cfg" \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with MM_RECLAIM_COMPRESS on ($cfg)"; return; }
+        local seen=$'^ok [0-9]+ - dry_touch_waits_for_frame$\n^ok [0-9]+ - dry_touch_ends_alone$\n^ok [0-9]+ - asked_caches_come_back$'
+        if [ "$2" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$1" "$2" "" "" "" "$seen"
+        else AARCH64_CONFIG="$cfg" ktest_row "$1" "$2" "" "" "" "$seen"; fi
+    }
+    par "ktest reclaim on, no frame (rv)" ktest_reclaim_row "ktest reclaim on, no frame (rv)" rv
+    par "ktest reclaim on, no frame (arm)" ktest_reclaim_row "ktest reclaim on, no frame (arm)" arm
 } # gate rows
 
 # gate-slot: ktest_row_pie 20
@@ -1213,7 +1234,7 @@ gate_rows_ktest_hardened_posture_off_rv() {
 
 # gate-slot: netboot_riscv64_u_boot_tftpboot 20
 gate_rows_x86_ktest_row() {
-    x86_ktest_row() { # x86_ktest_row <label> <extra features or ""> <expected not-ok names> [kernel command line] [disk image target] [ERE the log must match]
+    x86_ktest_row() { # x86_ktest_row <label> <extra features or ""> <expected not-ok names> [kernel command line] [disk image target] [ERE the log must match]; X86_KTEST_FEATS: the selection without the robot one
         local label="$1" extra="$2" want="$3" why="" k plan got name atleast=""
         case "$want" in +*) atleast=1; want="${want#+}" ;; esac
         local -a app=(); [ -n "${4:-}" ] && app=(-append "$4")
@@ -1222,10 +1243,13 @@ gate_rows_x86_ktest_row() {
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         local log="$CI_LOG_DIR/ktest-${tag}.log" kimg="$CI_LOG_DIR/kernel-ktest-${tag}"
-        x86_kbuild "use-robot,ktest,chaos,decisions$extra" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=use-robot,ktest,chaos,decisions$extra did not build"; return; }
-        local rcfg="$AZOS_OUT/build/x86_64-$(gate_defc x86 "use-robot,ktest,chaos,decisions$extra").config" n_want
+        local feats="use-robot,ktest,chaos,decisions"
+        [ -z "${X86_KTEST_FEATS:-}" ] || feats="$X86_KTEST_FEATS"
+        feats="$feats$extra"
+        x86_kbuild "$feats" "$kimg" || { bad; echo "      make x86_64 X86_64_SELECT=$feats did not build"; return; }
+        local rcfg="$AZOS_OUT/build/x86_64-$(gate_defc x86 "$feats").config" n_want
         case " ${X86_KBUILD_ARGS:-} " in *" X86_64_KCONFIG="*) rcfg="$(printf '%s\n' "$X86_KBUILD_ARGS" | sed 's/.*X86_64_KCONFIG=\([^ ]*\).*/\1/')" ;; esac
-        n_want="$(python3 tools/gate/ktest_registry.py count --isa x86 --select "use-robot,ktest,chaos,decisions$extra" --config "$rcfg" 2>&1)" \
+        n_want="$(python3 tools/gate/ktest_registry.py count --isa x86 --select "$feats" --config "$rcfg" 2>&1)" \
             || { bad; echo "      the source's test list: $n_want"; rm -f "$kimg" "$kimg.features"; return; }
         if [ -n "${5:-}" ]; then
             dimg="$CI_LOG_DIR/disk-ktest-${tag}.img"
@@ -1240,7 +1264,7 @@ gate_rows_x86_ktest_row() {
         want="$(printf '%s\n' $want | grep . | sort | tr '\n' ' ')"
         if [ -z "$plan" ]; then why="no TAP plan line (1..N)"
         elif [ "$plan" != "$n_want" ]; then
-            why="plan 1..$plan, the source registers $n_want tests: $(python3 tools/gate/ktest_registry.py verify --isa x86 --select "use-robot,ktest,chaos,decisions$extra" --config "$rcfg" --log "$log" 2>&1)"
+            why="plan 1..$plan, the source registers $n_want tests: $(python3 tools/gate/ktest_registry.py verify --isa x86 --select "$feats" --config "$rcfg" --log "$log" 2>&1)"
         elif [ -n "$atleast" ]; then
             for name in $want; do
                 case " $got " in *" $name "*) ;; *) why="not ok: [${got% }], expected at least [${want% }]" ;; esac
@@ -1326,9 +1350,9 @@ gate_rows_ktest_ipc_direct_canary_x86() {
     par "ktest bad free count canary (x86)" x86_ktest_row "ktest bad free count canary (x86)" ",pmm-bad-free-uncounted-canary" "mm_reports_bad_free"
     par "ktest crash taint canary (x86)" x86_ktest_row "ktest crash taint canary (x86)" ",crash-report-omits-bad-frees-canary" "mm_reports_bad_free" \
         "" "" 'not ok [0-9]+ - mm_reports_bad_free # a counted refused free is not a taint of the next crash entry'
-    par "ktest page owner (x86)" x86_ktest_row "ktest page owner (x86)" ",page-owner" ""
-    par "ktest page owner canary (x86)" x86_ktest_row "ktest page owner canary (x86)" ",page-owner-unrecorded-canary" "mm_frame_owner_names_site"
-    par "ktest page owner live canary (x86)" x86_ktest_row "ktest page owner live canary (x86)" ",page-owner-live-canary" "mm_frame_owner_names_site"
+    par "ktest page owner (x86)" x86_ktest_row "ktest page owner (x86)" ",page-owner,CONFIG_RT_SOFT=y" ""
+    par "ktest page owner canary (x86)" x86_ktest_row "ktest page owner canary (x86)" ",page-owner-unrecorded-canary,CONFIG_RT_SOFT=y" "mm_frame_owner_names_site"
+    par "ktest page owner live canary (x86)" x86_ktest_row "ktest page owner live canary (x86)" ",page-owner-live-canary,CONFIG_RT_SOFT=y" "mm_frame_owner_names_site"
     par "ktest buddy rotate canary (x86)" x86_ktest_row "ktest buddy rotate canary (x86)" ",buddy-rotate-hot-canary" "pmm_new_seed_walks_no_list_on_alloc"
     par "ktest kstack reuse canary (x86)" x86_ktest_row "ktest kstack reuse canary (x86)" ",kstack-reuse-no-shootdown-canary" "kstack_reused_slot_is_seen_fresh_on_every_cpu"
     # The VM-exit stubs are built without the BHB-clearing loop.

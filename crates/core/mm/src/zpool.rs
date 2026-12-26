@@ -237,7 +237,8 @@ struct Blob {
     refs: u32,
     /// The segment it lies in; `SEGS + slot` for a swapped one.
     seg: u16,
-    /// The Domain it was charged to (every entry that shares it has the same).
+    /// The Domain its bytes are charged to, for every entry that shares it. The entries have the same, but on the way of a
+    /// [`Pool::take_over`].
     owner: u16,
 }
 
@@ -278,6 +279,8 @@ struct Acct {
     used: u32,
     /// 0: the pool's default.
     limit: u32,
+    /// Entries of the Domain, on swap or not. Kept in the pool's ledger only.
+    pages: u32,
 }
 
 /// A swapped-out segment: `live == 0` is a free slot.
@@ -425,6 +428,8 @@ pub struct Pool<
     hand: usize,
     /// The swap ledger, by Domain slot.
     swacct: [Acct; SWOWNERS],
+    /// `(from, to)`: the second pays for what the first had, whose entries are being gone through ([`Pool::payer_leaves`]).
+    leaver: Option<(u16, u16)>,
 }
 
 impl<
@@ -463,7 +468,7 @@ impl<
             segs: [const { Segment::FREE }; SEGS],
             n_segs: 0,
             open: 0,
-            acct: [Acct { used: 0, limit: 0 }; OWNERS],
+            acct: [Acct { used: 0, limit: 0, pages: 0 }; OWNERS],
             gen: 0,
             parked: [Parked { fill: 0, live: 0, gen: 0 }; SW],
             swap_cap: 0,
@@ -473,7 +478,8 @@ impl<
             leaving: 0,
             inbound: false,
             hand: 0,
-            swacct: [Acct { used: 0, limit: 0 }; SWOWNERS],
+            swacct: [Acct { used: 0, limit: 0, pages: 0 }; SWOWNERS],
+            leaver: None,
         }
     }
 
@@ -540,13 +546,20 @@ impl<
         let e = self.entries[i];
         if e.state == BLOB {
             let idx = e.data as usize;
-            self.discharge_blob(idx, e.owner as usize);
+            self.discharge_blob(idx, self.blobs[idx].owner as usize);
             self.release_blob(idx);
         } else if e.state == FILL && !cfg!(feature = "zpool-fill-free-canary") {
             self.discharge(e.owner as usize, HDR as u32);
         }
         self.erase(i);
         self.n_entries -= 1;
+        self.count_page(e.owner as usize, false);
+    }
+
+    fn count_page(&mut self, owner: usize, stored: bool) {
+        if let Some(a) = self.acct.get_mut(owner) {
+            a.pages = if stored { a.pages.saturating_add(1) } else { a.pages.saturating_sub(1) };
+        }
     }
 
     fn charge(&mut self, owner: usize, bytes: u32) -> Result<(), Error> {
@@ -624,6 +637,11 @@ impl<
     /// Bytes charged to the Domain.
     pub fn charged(&self, owner: usize) -> u32 {
         self.acct.get(owner).map_or(0, |a| a.used)
+    }
+
+    /// Pages of the Domain the pool holds, in RAM or on swap: each may come back as a frame.
+    pub fn pages_of(&self, owner: usize) -> u32 {
+        self.acct.get(owner).map_or(0, |a| a.pages)
     }
 
     /// A copy of the 8 bytes at `off` in segment `s`.
@@ -842,6 +860,7 @@ impl<
         self.gen = self.gen.wrapping_add(1);
         self.entries[i] = Entry { obj, page, data, owner: owner as u16, state, gen: self.gen };
         self.n_entries += 1;
+        self.count_page(owner, true);
     }
 
     /// Store a same-filled page. Replaces what was stored under the key.
@@ -942,6 +961,71 @@ impl<
         }
     }
 
+    /// The page of the entry `gen` names is in a frame again: the entry goes ([`remove_if`](Self::remove_if)). The Domain slot
+    /// that pays for the page now, `None` with no entry.
+    pub fn take_back(&mut self, obj: u64, page: u64, gen: u32) -> Option<usize> {
+        let e = self.entries[self.find(obj, page)?];
+        self.remove_if(obj, page, gen);
+        Some(self.payer_now(e.owner as usize))
+    }
+
+    /// Who pays now for what was stored for `owner`.
+    pub fn payer_now(&self, owner: usize) -> usize {
+        self.leaver.filter(|&(from, _)| usize::from(from) == owner).map_or(owner, |(_, to)| usize::from(to))
+    }
+
+    /// The Domain in slot `from` ends, and the one in slot `to` pays for its pages from this moment. The ledgers follow in
+    /// [`take_over`](Self::take_over), before `from` is given out again and before another Domain leaves. `from` stores nothing more.
+    pub fn payer_leaves(&mut self, from: usize, to: usize) {
+        self.leaver = Some((from as u16, to as u16));
+    }
+
+    /// Up to `look` index slots from `at` on: what the Domain that left ([`payer_leaves`](Self::payer_leaves)) had there is the
+    /// other's. Where to go on, `None` once nothing is left. A removal between two calls may move an entry back behind `at`, so it
+    /// ends by the count of pages, not at the end of the index. Never refused: a Domain past its quota stores no more.
+    pub fn take_over(&mut self, at: usize, look: usize) -> Option<usize> {
+        let (from, to) = self.leaver?;
+        for i in at..at + look {
+            if self.pages_of(from.into()) == 0 {
+                self.leaver = None;
+                return None;
+            }
+            self.hand_over(i & (SLOTS - 1), from, to);
+        }
+        Some((at + look) & (SLOTS - 1))
+    }
+
+    fn hand_over(&mut self, i: usize, from: u16, to: u16) {
+        let e = self.entries[i];
+        if e.state == EMPTY || e.owner != from {
+            return;
+        }
+        if e.state == BLOB {
+            let b = &mut self.blobs[e.data as usize];
+            // The first entry that shares it takes the whole of it.
+            if b.owner == from {
+                b.owner = to;
+                let (bytes, out) = ((b.foot() as u32).saturating_mul(b.refs), b.seg as usize >= SEGS);
+                let ledger: &mut [Acct] = if out { &mut self.swacct } else { &mut self.acct };
+                Self::carry(ledger, from, to, bytes);
+            }
+        } else if !cfg!(feature = "zpool-fill-free-canary") {
+            Self::carry(&mut self.acct, from, to, HDR as u32);
+        }
+        self.entries[i].owner = to;
+        self.count_page(from.into(), false);
+        self.count_page(to.into(), true);
+    }
+
+    fn carry(ledger: &mut [Acct], from: u16, to: u16, bytes: u32) {
+        if let Some(a) = ledger.get_mut(usize::from(from)) {
+            a.used = a.used.saturating_sub(bytes);
+        }
+        if let Some(a) = ledger.get_mut(usize::from(to)) {
+            a.used = a.used.saturating_add(bytes);
+        }
+    }
+
     /// Remove the entries of `obj` whose page is in `[lo, hi)`; how many.
     pub fn remove_range(&mut self, obj: u64, lo: u64, hi: u64) -> usize {
         let mut n = 0;
@@ -970,16 +1054,19 @@ impl<
     pub fn disown_obj(&mut self, obj: u64) {
         for e in self.entries.iter_mut().filter(|e| e.state != EMPTY && e.obj == obj) {
             let from = core::mem::replace(&mut e.owner, NOBODY) as usize;
-            let (bytes, out) = if e.state == BLOB {
+            let (paid, bytes, out) = if e.state == BLOB {
                 let b = &mut self.blobs[e.data as usize];
-                b.owner = NOBODY;
-                (b.foot() as u32, b.seg as usize >= SEGS)
+                let paid = core::mem::replace(&mut b.owner, NOBODY) as usize;
+                (paid, b.foot() as u32, b.seg as usize >= SEGS)
             } else {
-                (HDR as u32, false)
+                (from, HDR as u32, false)
             };
             let ledger: &mut [Acct] = if out { &mut self.swacct } else { &mut self.acct };
-            if let Some(a) = ledger.get_mut(from) {
+            if let Some(a) = ledger.get_mut(paid) {
                 a.used = a.used.saturating_sub(bytes);
+            }
+            if let Some(a) = self.acct.get_mut(from) {
+                a.pages = a.pages.saturating_sub(1);
             }
         }
     }
@@ -1022,9 +1109,9 @@ impl<
 
     /// A second entry, `to`, for the blob that `e` points at.
     fn share(&mut self, e: Entry, to: u64) -> Result<(), Error> {
-        let owner = e.owner as usize;
-        self.prepare(owner, to, e.page)?;
         let idx = e.data as usize;
+        let owner = self.blobs[idx].owner as usize;
+        self.prepare(owner, to, e.page)?;
         self.charge_blob(idx, owner)?;
         self.blobs[idx].refs += 1;
         self.put(owner, to, e.page, BLOB, e.data);
@@ -1453,41 +1540,20 @@ pub trait Reclaimee {
     }
 }
 
-/// One reclaim storm of the Domain whose frame budget is `b`. `Err` when it
-/// may not start ([`NoStorm`]). Otherwise it ran until `low`, `max_steps`, the
-/// source ran out, or the pool was full. `locked` and `rt_hart` are the caller's.
-pub fn run_storm<R: Reclaimee>(
-    b: &PageBudget,
-    r: &mut R,
-    locked: bool,
-    rt_hart: bool,
-    max_steps: u32,
-    page_bytes: u32,
-) -> Result<StormRecord, NoStorm> {
-    b.storm_begin(locked, rt_hart)?;
-    drive(b, r, max_steps, u32::MAX, page_bytes)
-}
-
-/// A storm for system-wide pressure: it opens whatever the Domain's own charge, and stops after `quota` pages, at the Domain's
-/// `low` (a Domain with no limit has none), or like [`run_storm`] otherwise.
-pub fn run_global_storm<R: Reclaimee>(
-    b: &PageBudget,
-    r: &mut R,
-    locked: bool,
-    rt_hart: bool,
-    quota: u32,
-    max_steps: u32,
-    page_bytes: u32,
-) -> Result<StormRecord, NoStorm> {
+/// Open a storm for system-wide pressure, whatever the Domain's own charge. [`drive`] must follow; the caller looks for its source in
+/// between, so no page is listed before the storm is known.
+pub fn begin_global_storm(b: &PageBudget, locked: bool, rt_hart: bool, page_bytes: u32) -> Result<(), NoStorm> {
     b.storm_begin_global(locked, rt_hart)?;
     if cfg!(feature = "storm-own-limit-only-canary") && !b.over_high() {
         let _ = b.storm_end(page_bytes);
         return Err(NoStorm::BelowHigh);
     }
-    drive(b, r, max_steps, quota, page_bytes)
+    Ok(())
 }
 
-fn drive<R: Reclaimee>(b: &PageBudget, r: &mut R, max_steps: u32, quota: u32, page_bytes: u32) -> Result<StormRecord, NoStorm> {
+/// Run the open storm of `b` and close it: until `quota` pages, the Domain's `low` (a Domain with no limit has none), `max_steps`, the
+/// source ran out, or the pool was full.
+pub fn drive<R: Reclaimee>(b: &PageBudget, r: &mut R, max_steps: u32, quota: u32, page_bytes: u32) -> Result<StormRecord, NoStorm> {
     let mut steps = 0;
     let mut full = false;
     let mut refused = false;

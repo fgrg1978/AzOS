@@ -13,7 +13,7 @@
 
 config AUDIOD
     bool "Audio server (AUDIOD.ELF): mixes the clients' streams into the one device stream"
-    depends on DRV_VIRTIO_SND
+    depends on DRV_VIRTIO_SND && IPC_PORT_NOTICES
     default y if USE_GENERIC || USE_IOT_HMI || USE_DESKTOP
     default n
     help
@@ -30,8 +30,9 @@ config AUDIOD
       holds `endpoint.audio` and straight to `sound.0` otherwise; with the
       server, the toolbox row holds no `sound.0` (the device has one holder).
 
-      The row is a best-effort service (its main thread serves the calls, a
-      calls-only server on azos_srv);
+      The row is a best-effort service (its main thread serves the calls on
+      one event port, where the kernel also tells it that a client ended
+      (IPC_PORT_NOTICES): the client's stream stops there);
       the mixer thread asks for a deadline reservation of its own at start
       (SYS_SCHEDCTL with the `time` warrant the row grants:
       AUDIOD_PUMP_RUNTIME_US every AUDIOD_PUMP_PERIOD_US at band level
@@ -46,6 +47,31 @@ config AUDIOD
       Cost when set: one task of AUDIOD_MEM_PAGES pages (the topology
       builder), two threads (the pump with its own stack), static state, and 3
       + 3 memory objects open at a time per stream.
+
+config CONSOLE_LOGIN_SOUND
+    bool "Console login: a person who logged in may play sound"
+    depends on AUDIOD && USE_DESKTOP && CONSOLE_LOGIN && CONSOLE_LOCKDOWN
+    default n if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y if USE_DESKTOP
+    default n
+    help
+      Under the console lockdown the tools of the user shell hold no sound.
+      y: TOOLBOX.ELF, started in the session of a person who logged in at
+      the console, gets the call right on the audio server (`beep`). The
+      kernel gives it at the start of the program, by the login the
+      session's Domain began with, and it ends with that Domain, at the logout. The
+      same program started with nobody logged in, or in a session over SSH,
+      gets none.
+
+      It is the right to play. Recording asks for the `mic` effect of the
+      program's class ([envelope.NAME]), which this option gives to nobody.
+
+      n: the built-in rows give no sound to anything started from a locked
+      console.
+
+      On in the desktop, laptop and ia presets at the General and Hardened
+      levels, off at the Separation, static and Confidential ones: turned on
+      there by hand, the boot names it. Cost: one capability in the row.
 
 config AUDIOD_PUMP_RUNTIME_US
     int "Audio server: the mixer's reservation, run time per period (us)"
@@ -115,14 +141,18 @@ config AUDIO_MAX_STREAMS
     int "Audio server: streams open at once"
     range 1 32
     default 2 if HWCLASS_EMBEDDED
-    default 8
+    default 6
     help
       Streams (open `Sound` capabilities, playback and capture together) the
       audio server holds. The next `open` answers BUSY. Each stream is one
       slot of the server's static table; a device that mixes several
       clients' streams into one hardware stream uses one slot per client.
 
-      Cost: one table slot per stream (AUDIOD's stream record).
+      Cost: one table slot per stream (AUDIOD's stream record) and one
+      endpoint of the machine's pool (IPC_ENDPOINTS), by which the server
+      learns that the stream's client ended. AUDIOD owns two more, so
+      AUDIO_MAX_STREAMS + 2 may not pass IPC_ENDPOINTS_PER_TASK: the build of
+      AUDIOD.ELF refuses it.
 
 config AUDIO_MAX_PERIODS
     int "Audio server: most periods in one stream's arena"

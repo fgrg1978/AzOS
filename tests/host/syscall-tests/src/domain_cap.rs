@@ -119,7 +119,7 @@ fn own_info_is_the_callers() {
     domain::set_limit(cd, 100);
     domain::set_security_boundary(cd, true);
     domain::set_partition(cd, 7);
-    assert!(domain::set_owner_root(cd, 0x77));
+    assert!(domain::begin_login(cd, 0x77, domain::LoginOrigin::Console));
     let own = || {
         let mut out = SyscallOut::new();
         let rc = sys_invoke(DOMAIN_SELF.to_wire(), INVOKE_REGS | u64::from(DOMAIN_INFO), 0, 0, 0, 0, &mut out);

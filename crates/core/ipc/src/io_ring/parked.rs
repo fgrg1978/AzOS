@@ -43,11 +43,15 @@ pub(super) struct Parked {
     pub(super) link: bool,
 }
 
+/// The slots of a parked set. The last is a block entry's alone: a ring whose timers and waits hold all the others
+/// still queues one, and a request always ends, so an entry held for a parked slot gets one.
+pub(super) const PARKED_SLOTS: usize = RING_MAX_PARKED + azos_limits::IORING_ASYNC as usize;
+
 /// The entries one ring holds parked, kernel-side (never on the shared page,
 /// which ring 3 can rewrite).
 #[derive(Clone, Copy)]
 pub(super) struct ParkedSet {
-    pub(super) e: [Parked; RING_MAX_PARKED],
+    pub(super) e: [Parked; PARKED_SLOTS],
     /// Occupied entries; each holds one reserved completion slot.
     pub(super) n: u32,
     /// A linked entry is parked: the SQ is not consumed until it completes.
@@ -58,7 +62,7 @@ pub(super) struct ParkedSet {
 
 impl ParkedSet {
     pub(super) const EMPTY: Self = Self {
-        e: [Parked { on: ParkedOn::Free, user_data: 0, attempt: 0, link: false }; RING_MAX_PARKED],
+        e: [Parked { on: ParkedOn::Free, user_data: 0, attempt: 0, link: false }; PARKED_SLOTS],
         n: 0,
         barrier: false,
         cancel_next: false,
@@ -178,9 +182,12 @@ pub(super) fn post_parked(i: usize, wake: ParkedWake<'_>) -> bool {
     true
 }
 
-/// Park an entry in a free slot of `parked`; `false` when every slot is taken.
+/// Park an entry in a free slot of `parked`; `false` when every slot it may take is taken.
 #[inline(never)]
 pub(super) fn park_entry(parked: &mut ParkedSet, on: ParkedOn, attempt: u32, user_data: u64, link: bool) -> bool {
+    if parked.n >= RING_MAX_PARKED as u32 && !matches!(on, ParkedOn::Block(..)) {
+        return false;
+    }
     match parked.e.iter_mut().find(|p| p.on == ParkedOn::Free) {
         Some(slot) => {
             *slot = Parked { on, user_data, attempt, link };

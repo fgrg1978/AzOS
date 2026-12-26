@@ -316,10 +316,7 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
             // Schedule next timer at the nearest deadline (tickless).
             // Falls back to periodic tick if no tasks are sleeping on a timer.
             let hart = azos_arch::Cpu::hart_id(&azos_arch::ARCH);
-            azos_time::set_next_tick_smart(
-                hart as u32,
-                azos_sched::nearest_timer_deadline(),
-            );
+            azos_time::set_next_tick_smart(azos_sched::nearest_timer_deadline());
 
             // F16.1: record timer ISR execution time BEFORE schedule().
             // schedule() may context-switch us out and back later — measuring
@@ -330,7 +327,6 @@ fn handle_interrupt_inner(_frame: &mut TrapFrame, cause: usize) {
                 azos_wcet::WCET_TIMER_ISR, _isr_start);
 
             // Let the scheduler preempt if the current task's time slice expired.
-            // `hart` is this hart's id, read above for set_next_tick_smart.
             irq_stack_probe(hart as usize);
             crate::trap::RESCHED.request(hart as usize);
         }

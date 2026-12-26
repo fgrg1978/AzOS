@@ -11,7 +11,8 @@
 #[cfg(target_os = "azos")]
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
-use azos_abi::cap::SHM_USB_CLASS;
+use azos_abi::call_error::MemError;
+use azos_abi::cap::{CapError, SHM_USB_CLASS};
 use azos_libsys as sys;
 use azos_usb::class::UsbClass;
 use azos_usb::ring3::{DoorSleep, Event, Port, Sys, View, WindowMemory};
@@ -19,6 +20,7 @@ use azos_usb::usbcore::pipe::PipeRings;
 use azos_usb::MAX_PIPES;
 use azos_usb_hid::ring3::{RingSink, POLICY, UPPER_BYTES};
 use azos_usb_hid::HidClass;
+use core::sync::atomic::AtomicU32;
 
 fn log(line: &[u8]) {
     let _ = sys::console_write(sys::STDOUT, line);
@@ -55,16 +57,37 @@ fn now_ms() -> u64 {
     sys::vdso_now_ns() / 1_000_000
 }
 
-#[sys::main(panic_exit = 70)]
-fn main() -> ! {
-    let Ok(region) = sys::shared_region(SHM_USB_CLASS) else {
-        log(b"[HIDDRV] no region granted: nothing to serve\n");
-        sys::exit(0);
+/// Map the region. A contained machine maps none that can be written, so a driver started there waits for the end of that:
+/// if it ended instead, nothing would start it again.
+fn map() -> View {
+    let never = AtomicU32::new(0);
+    let mut told = false;
+    let region = loop {
+        match sys::shared_region(SHM_USB_CLASS) {
+            Ok(region) => break region,
+            Err(MemError::Cap(CapError::Contained)) => {
+                if !told {
+                    log(b"[HIDDRV] the machine is contained: no USB keyboard works until that ends\n");
+                    told = true;
+                }
+                let _ = sys::futex::wait(&never, 0, IDLE_PARK_MS * 1_000_000);
+            }
+            Err(_) => {
+                log(b"[HIDDRV] no region granted: nothing to serve\n");
+                sys::exit(0);
+            }
+        }
     };
     let Some(view) = View::open(region, UPPER_BYTES) else {
         log(b"[HIDDRV] the region is not this driver's layout\n");
         sys::exit(1);
     };
+    view
+}
+
+#[sys::main(panic_exit = 70)]
+fn main() -> ! {
+    let view = map();
     // SAFETY: the window of the region just opened, which nothing else here touches.
     let Some(mem) = (unsafe { WindowMemory::slices(&view) }) else {
         log(b"[HIDDRV] the window is not usable\n");

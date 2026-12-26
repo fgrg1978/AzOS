@@ -431,6 +431,20 @@ host_job host_feature_row "driver swap: spawned only (on)" syscall-tests driver-
     only_a_spawned_image_can_be_swapped
 host_job host_feature_row "driver swap: abort (on)" syscall-tests driver-swap \
     an_aborted_swap_keeps_the_old_task_and_a_death_ends_the_swap
+host_job host_feature_row "driver swap: one limit (on)" syscall-tests driver-swap \
+    swap_waits_share_one_limit
+host_job host_feature_row "driver swap: successor dies (on)" syscall-tests driver-swap \
+    dead_successor_never_serves
+host_job host_feature_row "driver swap: old server dies (on)" syscall-tests driver-swap \
+    old_server_dead_restarts_too
+host_job host_feature_row "driver swap: both die (on)" syscall-tests driver-swap \
+    both_dead_keep_the_names
+host_job host_feature_row "driver swap: dies at each swap (on)" syscall-tests driver-swap \
+    dying_at_each_swap_ends
+host_job host_feature_row "driver swap: supervisor dies before the flip (on)" syscall-tests driver-swap \
+    broken_swap_is_given_up
+host_job host_feature_row "driver swap: supervisor dies at the flip (on)" syscall-tests driver-swap \
+    broken_flip_is_one_death
 } # gate rows
 
 # gate-slot: usb_limits_row 170
@@ -1465,6 +1479,12 @@ host_job host_canary_row "io_ring: rt block entry allowed canary" syscall-tests 
     rt_block_entries_refused
 host_job opt_canary_row "io_ring: rt sqpoll banded canary" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y sqpoll-rt-owner-banded-canary \
     sqpoll_never_in_the_band
+host_job opt_canary_row "io_ring: poller spins canary" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y sqpoll-spins-behind-held-canary \
+    poller_sleeps_behind_held_entry
+host_job opt_canary_row "io_ring: linked timer late canary" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y sqpoll-linked-timer-late-canary \
+    poller_wakes_for_linked_timer
+host_job opt_canary_row "io_ring: due timer spins canary" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y sqpoll-due-timer-spins-canary \
+    due_timer_never_spins_poller
 host_job host_canary_row "io_ring: poller unfollowed canary" syscall-tests sqpoll-owner-unfollowed-canary \
     poller_follows_its_owner
 host_job host_canary_row "io_ring: own deadline orders canary" syscall-tests ioring-own-deadline-always-canary \
@@ -1708,7 +1728,6 @@ host_job mutant_row "launch grant: row freed under a late grant canary" launch-l
 host_job mutant_row "expired record: derive keeps the user word canary" late-derive-user-word
 host_job mutant_row "records: fallback written by number canary" fallback-written-by-number
 host_job mutant_row "mmio: write window with a read right canary" mmio-map-any-access
-host_job mutant_row "nic queue: sibling thread refused canary" nicq-thread-owner
 } # gate rows
 
 # gate-slot: host_cfg_row 463

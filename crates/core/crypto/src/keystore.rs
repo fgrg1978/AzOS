@@ -7,6 +7,7 @@ use crate::chachapoly;
 use crate::ct::{ct_eq, secure_zero};
 use crate::ed25519;
 use crate::hkdf;
+use crate::sha256::Sha256;
 
 /// Bytes of every secret: an Ed25519 seed or a 256-bit symmetric key.
 pub const KEY_LEN: usize = 32;
@@ -614,6 +615,19 @@ pub fn siv_open(key: &[u8; KEY_LEN], aad: u8, sealed: &[u8; SEALED_LEN]) -> Opti
         secure_zero(&mut body);
         None
     }
+}
+
+/// What names one order between the passphrase given for it and its start: `image`, and the `words` after the tool's own name.
+pub fn order_mark(image: &[u8], words: &[&[u8]]) -> [u64; 2] {
+    let mut h = Sha256::new();
+    let mut take = |part: &[u8]| {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
+    };
+    take(image);
+    words.iter().for_each(|&word| take(word));
+    let d = h.finalize();
+    [0, 8].map(|at| d[at..at + 8].iter().rev().fold(0u64, |word, b| word << 8 | u64::from(*b)))
 }
 
 /// The `aad` of the sealed form of data sealed by a [`purpose::SEAL`] key.

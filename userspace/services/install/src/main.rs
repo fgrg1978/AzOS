@@ -17,9 +17,10 @@
 const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow checks");
 
 use azos_devif::block::{asked_part, asked_state, badge_of_guid, guid_from_text, BlankDisk, ASKED_ERASED, ASKED_ERASING, ASKED_NOTHING, ASKED_WAITING, ASKED_WHOLE, INSTALL_TARGET, SECTOR_BYTES};
-use azos_devif::BlockCall;
+use azos_devif::{outcome, BlockCall};
 use azos_install::{install, Machine, Said, Source, Step, CHUNK};
 use azos_libsys as sys;
+use azos_login::CodePlace;
 use sys::dev::{BlockClient, Ep};
 use sys::roles::Role;
 
@@ -182,7 +183,7 @@ impl Machine for Kernel {
     }
 
     fn tell(&mut self, step: Step) {
-        const CODE: &str = "The kernel shows the disk, with the same eight letters and digits as here, and a code on the screen or the serial line of this machine. To say yes, type that code on its keyboard with Ctrl and Alt held.";
+        const CODE: &str = CodePlace { screen: azos_limits::HMI_TRUSTED_PLANE, wired: azos_limits::UART_CONSOLE_WIRED }.disk_code();
         match step {
             Step::Erase => say(format_args!("install: there is data on this disk. May ALL of it be erased? {CODE}\n")),
             Step::Install { erases: true } => say(format_args!("install: there is data on this disk. May ALL of it be erased, and the system be installed? {CODE}\n")),
@@ -225,6 +226,12 @@ fn run() -> i32 {
         say(format_args!("install: this program was given no right to ask for a disk\n"));
         return 1;
     };
+    // The kernel numbers the disks with a key it cannot draw yet.
+    let block = BlockClient::new(Ep(target));
+    if [block.blank(0), block.used(0)].map(|a| sys::dev::value(a).err()).contains(&Some(outcome::NOT_READY)) {
+        say(format_args!("install: this machine has not gathered enough randomness yet. Try again in a moment\n"));
+        return 1;
+    }
     let Some(n) = wanted else {
         if disks(target).zip(1..).map(|((d, used), n)| show(n, &d, used)).count() == 0 {
             say(format_args!("install: this machine has no other disk that says which it is\n"));

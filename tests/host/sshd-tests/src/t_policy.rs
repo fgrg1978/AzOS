@@ -3,9 +3,12 @@
 //! How often a refused connection is recorded, and when the Domain counts as short of memory.
 
 use crate::harness::*;
-use crate::policy::{may_listen, Clock, Logs, Pressure, Records, Refusals, SeedStep, SeedWait, Stage, Trail, Volume, WINDOW_MAX_MS};
-use crate::server::{Decision, Report, Rule, Verdict, MAX_FAILURES};
+use crate::policy::{first_read, may_listen, sent, Clock, Line, Logs, Port, Pressure, Records, Refusals, LISTEN_TRIES, READ_TRIES, SeedStep, SeedWait, Stage, Trail, Turn, Volume, WINDOW_MAX_MS};
+use crate::server::{Decision, Report, Rule, Sent, Verdict, MAX_EVENTS, MAX_FAILURES};
 use crate::t_auth::at_service;
+use crate::wire::*;
+use azos_abi::call_error::NetError;
+use core::cell::Cell;
 
 #[test]
 fn a_flood_of_refusals_is_one_record_per_window() {
@@ -23,6 +26,92 @@ fn a_flood_of_refusals_is_one_record_per_window() {
     assert_eq!(r.flush_due(30_999), None);
     assert_eq!(r.flush_due(31_000), Some(1));
     assert_eq!(r.flush_due(100_000), None);
+}
+
+/// A full window can last as long as the client likes. A send that fails may pass, and one that goes on failing is the end.
+#[test]
+fn failed_sends_end_the_connection() {
+    for full in [Ok(0), Err(NetError::WouldBlock), Err(NetError::NoMemory)] {
+        assert_eq!(sent(full), Sent::Full);
+    }
+    assert_eq!(sent(Ok(7)), Sent::Took(7));
+    for lost in [NetError::Refused, NetError::Reset, NetError::Denied] {
+        assert_eq!(sent(Err(lost)), Sent::Failed);
+    }
+    let mut line = Line::default();
+    assert!((0..100).all(|s| !line.is_gone(s * 1000, false)));
+    assert!(!line.is_gone(100_000, true));
+    assert!(!line.is_gone(100_000 + Line::FAILING_MS, true));
+    assert!(!line.is_gone(100_001 + Line::FAILING_MS, false), "it passed");
+    assert!(!line.is_gone(200_000, true), "an earlier failure counts no more");
+    assert!(line.is_gone(200_001 + Line::FAILING_MS, true));
+}
+
+/// What the socket took is gone from the queue, and the answer that stopped it comes out.
+#[test]
+fn flush_tells_why_it_stopped() {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
+    assert_eq!(srv.write(b"hello"), 5);
+    let all = srv.pending().to_vec();
+    for stop in [Sent::Full, Sent::Failed] {
+        assert_eq!(srv.flush(|_| stop), (false, stop));
+    }
+    let mut answers = [Sent::Took(3), Sent::Failed].into_iter();
+    assert_eq!(srv.flush(|_| answers.next().unwrap()), (true, Sent::Failed));
+    assert_eq!(srv.pending(), &all[3..]);
+    cl.feed(&all[..3]);
+    let mut rest = Vec::new();
+    let (moved, last) = srv.flush(|p| {
+        rest.push(p[0]);
+        Sent::Took(1)
+    });
+    assert!(moved && last != Sent::Failed && srv.pending().is_empty());
+    cl.feed(&rest);
+    cl.take_type(MSG_CHANNEL_DATA);
+}
+
+/// Events wait behind data the command never reads. In the end the server does not read the client either, and only a send can fail.
+#[test]
+fn unread_client_is_probed() {
+    let mut line = Line::default();
+    assert!(!line.is_probe_due(1_000, true));
+    assert!(!line.is_probe_due(999 + Line::PROBE_MS, true));
+    assert!(line.is_probe_due(1_000 + Line::PROBE_MS, true));
+    assert!(!line.is_probe_due(1_001 + Line::PROBE_MS, true), "one, and the wait starts again");
+    assert!(!line.is_probe_due(1_002 + Line::PROBE_MS, false));
+    assert!(!line.is_probe_due(1_001 + 2 * Line::PROBE_MS, true), "it read since");
+
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
+    srv.pop_event();
+    assert!(!srv.is_deaf());
+    cl.data(0, b"never read");
+    let mut size = Writer::default();
+    size.u32(80).u32(24).u32(0).u32(0);
+    for _ in 0..MAX_EVENTS {
+        cl.channel_request(0, b"window-change", false, &size.buf);
+        srv.feed(&mut env, &std::mem::take(&mut cl.out));
+    }
+    assert!(srv.is_deaf());
+    srv.probe();
+    let probe = srv.pending().to_vec();
+    assert!(!probe.is_empty(), "nothing to send, so nothing can fail");
+    srv.advance(probe.len());
+    cl.feed(&probe);
+    assert!(cl.got.is_empty() && cl.disconnected.is_none(), "the client has nothing to answer");
+    while srv.pop_event().is_some() {}
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(!srv.is_closed());
+    assert_eq!(srv.write(b"on"), 2);
+    exchange(&mut cl, &mut srv, &mut env);
+    assert!(cl.got.iter().any(|p| p[0] == MSG_CHANNEL_DATA));
+
+    let (mut srv, _cl) = connected(&cfg, &mut env, true);
+    srv.probe();
+    assert!(srv.pending().is_empty(), "before the login the grace time is enough");
 }
 
 /// **Canary.** Leave the window as it is after the quiet hour.
@@ -325,6 +414,72 @@ fn only_a_session_may_last() {
 fn port_opens_only_with_login() {
     assert!(!may_listen(0), "a port with nobody to log in");
     assert!(may_listen(1));
+}
+
+/// A listening socket: how many are open is counted outside.
+struct Listening<'a>(&'a Cell<u32>);
+
+impl Drop for Listening<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() - 1);
+    }
+}
+
+#[test]
+fn port_follows_the_keys() {
+    let open = Cell::new(0);
+    let listen = || {
+        open.set(open.get() + 1);
+        Some(Listening(&open))
+    };
+    let mut port = Port::new();
+    for _ in 0..3 {
+        assert_eq!((port.follow(0, listen), open.get()), (Turn::Same, 0), "nobody has a key yet");
+    }
+    assert_eq!((port.follow(1, listen), open.get()), (Turn::Opened, 1));
+    assert_eq!((port.follow(2, listen), open.get()), (Turn::Same, 1), "a second key opens nothing more");
+    assert_eq!((port.follow(0, listen), open.get()), (Turn::Closed, 0), "the last key is gone");
+    assert_eq!((port.follow(0, listen), open.get()), (Turn::Same, 0));
+    for _ in 0..2 {
+        for _ in 1..LISTEN_TRIES {
+            assert_eq!(port.follow(1, || None), Turn::Again);
+        }
+        assert_eq!(port.follow(0, listen), Turn::Same, "with no key left the refusals are over");
+    }
+    for _ in 1..LISTEN_TRIES {
+        assert_eq!(port.follow(1, || None), Turn::Again);
+    }
+    assert_eq!(port.follow(1, || None), Turn::Failed);
+    assert!(port.listener().is_none());
+    assert_eq!((port.follow(1, listen), open.get()), (Turn::Opened, 1), "a key again");
+}
+
+/// Mutant `sshd-first-read-not-repeated`.
+#[test]
+fn unread_keys_are_read_again() {
+    let after = |unread: u32| {
+        let (reads, pauses) = (Cell::new(0), Cell::new(0));
+        let read = || {
+            reads.set(reads.get() + 1);
+            (reads.get() > unread).then_some(7u32)
+        };
+        (first_read(read, || pauses.set(pauses.get() + 1)), reads.get(), pauses.get())
+    };
+    assert_eq!(after(0), (7, 1, 0));
+    assert_eq!(after(READ_TRIES - 1), (7, READ_TRIES, READ_TRIES - 1));
+    assert_eq!(after(u32::MAX), (0, READ_TRIES, READ_TRIES - 1), "it stays unread, and nobody logs in");
+}
+
+/// A look that failed says nothing about the keys: the sessions, the port and the next connection keep the ones there were.
+///
+/// Mutants `sshd-unread-view-no-keys`, `sshd-unread-view-ends-session`, `sshd-moved-row-skipped`.
+#[test]
+fn failed_look_changes_no_key() {
+    let server = include_str!("../../../../userspace/services/sshd/src/main.rs");
+    assert!(server.contains("if let Some(read) = load_keys() {\n        cfg.authorized = read.keys;"));
+    assert!(server.contains("load_keys().is_some_and(|read| !read.keys.contains(k))"));
+    assert!(server.contains("        })?;\n        moved\n"));
+    assert_eq!(server.matches("read_again(").count(), 4);
 }
 
 /// **Canary.** `sshd-unseeded-canary`: it goes on at once with an unseeded pool.

@@ -21,6 +21,7 @@ pub fn sys_thread_create(
     let (mut asked, mut minted) = (false, None);
     let r = azos_sched::process::thread_create_impl(entry, stack, tls, ctid, regs, Some(arg), &mut |child| {
         asked = true;
+        azos_ipc::endpoint::label::descend(me, child);
         minted = crate::thread_cap::mint(me, child);
         minted.is_some()
     });

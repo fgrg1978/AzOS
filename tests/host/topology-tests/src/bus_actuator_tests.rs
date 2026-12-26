@@ -6,7 +6,7 @@
 use azos_abi::cap::{CapKind, CapPerms};
 use azos_topology::neverallow::{self, Env, RULES};
 use azos_topology::parser::{ACTUATOR_ROW_MINOR, CAPS_FORMAT_MINOR};
-use azos_topology::{AdmissionError, CapSpec, MaybeStr, ParseError, PeriodicSpec, RowKind, Topology};
+use azos_topology::{AdmissionError, BusDevice, CapSpec, MaybeStr, ParseError, PeriodicSpec, RowKind, Topology};
 
 use crate::topo_rows::{parse_with, round_trip, SCHED};
 
@@ -63,7 +63,7 @@ fn bus_actuator_needs_actuation_row() {
 
 /// The class names a bus device and nothing else; a handed-on grant of one is refused.
 ///
-/// **Canary.** Drop the `is_bus_device` check of `cap_spec_from_inline`: the motor and the file tree are accepted.
+/// **Canary.** Drop the `actuator` answer of `one_bus_device`: the motor and the file tree are accepted.
 #[test]
 fn actuator_class_is_bus_only() {
     let moved = CapSpec { transfer: true, ..grant(CapPerms::WRITE, b"i2c.1.0x40", true) };
@@ -105,6 +105,39 @@ fn actuator_class_is_bus_only() {
     let (_, r) = parse_with(SCHED, Box::leak(older.into_boxed_str()));
     assert_eq!(r, Err(ParseError::UnknownField), "a file of an older minor that carries the key is refused, never dropped");
     assert!(CAPS_FORMAT_MINOR >= ACTUATOR_ROW_MINOR);
+}
+
+/// A bus device has one spelling in a grant, marked or not, and the refusal of another shows it: the rules compare targets as
+/// text, the servers as devices. **Mutants** `bus-spelling-any`, `bus-spelling-prefix`, `bus-unreadable-kept`.
+#[test]
+fn bus_target_has_one_spelling() {
+    let parse = |target: &str, mark: &str| {
+        let row = format!("format = \"1.{CAPS_FORMAT_MINOR}\"\n[task.FLIGHT.ELF]\ncaps = [\n  {{ kind = \"endpoint\", target = \"{target}\", perm = \"w\"{mark} }},\n]\n");
+        parse_with(SCHED, Box::leak(row.into_boxed_str())).1
+    };
+    for mark in ["", ", class = \"actuator\""] {
+        for (target, own) in [
+            ("i2c.1.80", "i2c.1.0x50"), ("i2c.0x1.0x50", "i2c.1.0x50"), ("i2c.01.0x50", "i2c.1.0x50"), ("i2c.1.0x050", "i2c.1.0x50"),
+            ("i2c.1.0x4A", "i2c.1.0x4a"), ("i2c.1.0x8", "i2c.1.0x08"), ("spi.0.0x2", "spi.0.2"), ("spi.0.02", "spi.0.2"),
+        ] {
+            let device = BusDevice::read(own).expect("a device");
+            assert_eq!(parse(target, mark), Err(ParseError::BusSpelling(device)), "{target}");
+            assert_eq!(format!("{:?}", ParseError::BusSpelling(device)), format!("BusSpelling({own})"), "the refusal shows it");
+            assert_eq!(azos_devif::parse_target(target).map(|t| t.1), azos_devif::parse_target(own).map(|t| t.1), "one device");
+            assert_eq!(parse(own, mark), Ok(()), "{own}");
+        }
+        for none in ["i2c.1.x", "i2c.256.0x40", "spi.0.256", "i2c.1.0x"] {
+            assert_eq!(parse(none, mark), Err(ParseError::BadValue), "{none}");
+        }
+    }
+    for (bus, at) in (0..=255u8).flat_map(|b| [0, 9, 10, 0x4a, 255].map(|a| (b, a))) {
+        for target in [format!("i2c.{bus}.0x{at:02x}"), format!("spi.{bus}.{at}")] {
+            let device = BusDevice::read(&target).expect("a device");
+            assert!(device.is_spelled(&target) && device.to_string() == target, "{target}");
+            assert_eq!(Some(device.code()), azos_devif::parse_target(&target).map(|t| t.1), "{target}: the server's device");
+        }
+    }
+    assert_eq!(ParseError::BusSpelling(BusDevice::read("i2c.1.0x50").unwrap()).code(), 30 << 16 | 0x150);
 }
 
 /// A row that runs on a period declares when its output is stale and the operation that makes it safe: all three

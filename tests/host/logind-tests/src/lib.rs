@@ -46,6 +46,73 @@ mod credential {
 }
 
 #[cfg(test)]
+mod code_place {
+    use azos_login::CodePlace;
+
+    fn contained(screen: bool, wired: bool) -> &'static str {
+        CodePlace { screen, wired }.contained_usb()
+    }
+
+    /// Mutants `code-place-serial-forgotten`, `code-place-screen-promised`.
+    #[test]
+    fn contained_text_names_code_place() {
+        assert!(contained(true, false).contains("the code that the screen or the serial line shows"));
+        assert!(contained(false, false).contains("the code that the serial line shows") && !contained(false, false).contains("screen"));
+        for screen in [false, true] {
+            assert!(contained(screen, false).contains("plug the keyboard in again"));
+        }
+    }
+
+    /// Mutants `code-place-wired-screen-unread`, `code-place-wired-none-unread`.
+    #[test]
+    fn wired_line_shows_no_code() {
+        for screen in [false, true] {
+            let text = contained(screen, true);
+            assert!(text.contains("serial line leads to another device") && !text.contains("serial line shows"), "{text}");
+            assert!(text.contains("the operator"), "what to do without a code: {text}");
+        }
+        assert!(contained(true, true).contains("the code that the screen shows"));
+        let none = contained(false, true);
+        assert!(none.contains("takes no new keyboard") && !none.contains("types"), "nobody is sent to look for a code: {none}");
+    }
+
+    /// Mutants `code-place-disk-serial-forgotten`, `code-place-disk-screen-promised`, `code-place-disk-wired-screen-unread`,
+    /// `code-place-disk-wired-none-unread`.
+    #[test]
+    fn installer_names_code_place() {
+        let told = |screen, wired| CodePlace { screen, wired }.disk_code();
+        assert!(told(true, false).contains("a code on the screen or the serial line of this machine."));
+        assert!(told(false, false).contains("a code on the serial line of this machine."));
+        assert!(told(true, true).contains("a code on the screen of this machine, never on its serial line"));
+        let none = told(false, true);
+        assert!(none.contains("cannot take a yes") && none.contains("Install from a medium") && !none.contains("type that code"), "{none}");
+    }
+
+    /// Mutant `code-place-allowed-without-screen`.
+    #[test]
+    fn yes_code_needs_a_screen() {
+        for (screen, told) in [(false, false), (true, true)] {
+            assert_eq!(CodePlace { screen, wired: false }.allowed_usb().contains("the code shown there"), told);
+        }
+    }
+
+    /// Mutants `termd-code-place-unread`, `sshd-code-place-unread`, `install-code-place-unread`,
+    /// `sshd-usb-contained-own-words`.
+    #[test]
+    fn programs_read_the_board() {
+        let place = "CodePlace { screen: azos_limits::HMI_TRUSTED_PLANE, wired: azos_limits::UART_CONSOLE_WIRED }";
+        let sshd = include_str!("../../../../userspace/services/sshd/src/main.rs");
+        let install = include_str!("../../../../userspace/services/install/src/main.rs");
+        for source in [include_str!("../../../../userspace/services/termd/src/main.rs"), sshd, install] {
+            assert!(source.contains(place));
+        }
+        assert!(install.contains(&format!("const CODE: &str = {place}.disk_code();")));
+        assert!(sshd.contains("Ok(()) if yes => CODE_PLACE.allowed_usb(),"));
+        assert!(sshd.contains("Err(outcome::NOT_READY) => CODE_PLACE.contained_usb(),"));
+    }
+}
+
+#[cfg(test)]
 mod enrolment {
     use crate::enroll::*;
 
@@ -119,6 +186,36 @@ mod key_line {
         for bad in [&LINE[..60], &LINE[12..], &LINE.replace("ssh-ed25519", "ssh-rsa"), &LINE.replace("AAAA", "AAA*"), &ecdsa_inside, "ssh-ed25519", ""] {
             assert_eq!(parse_key_line(bad.as_bytes()), None, "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod reap_wait {
+    use crate::daemon::{now_ns, ReapWait};
+    use std::cell::Cell;
+
+    /// Mutant `logind-reap-wait-page-clock`.
+    #[test]
+    fn stop_wait_ends_without_a_page_clock() {
+        for page_has_clock in [true, false] {
+            let t = Cell::new(1_000);
+            let clock = || now_ns(if page_has_clock { t.get() } else { 0 }, || t.get());
+            let wait = ReapWait::from(clock());
+            t.set(5_000_000_999);
+            assert!(!wait.is_over(clock()), "a shell has five seconds to stop");
+            t.set(5_000_001_000);
+            assert!(wait.is_over(clock()), "page clock: {page_has_clock}");
+        }
+        assert_eq!(now_ns(7, || unreachable!("a page with a clock costs no call")), 7);
+    }
+
+    /// Mutant `logind-reap-wait-no-call`.
+    #[test]
+    fn stop_wait_has_the_call_behind_the_page() {
+        let main: String = include_str!("../../../../userspace/services/logind/src/main.rs").split_whitespace().collect();
+        assert!(main.contains("letclock=||now_ns(sys::vdso_now_ns(),sys::uptime_ecall);"));
+        assert_eq!(main.matches("vdso_now_ns").count(), 1);
+        assert!(main.contains("ReapWait::from(clock())") && main.contains("wait.is_over(clock())"));
     }
 }
 
@@ -284,13 +381,13 @@ mod service {
         assert_eq!(c.login(alice(), cred()).unwrap(), status::STARTED);
     }
 
-    /// A busy record store is "not now", never a wrong code.
+    /// A busy record store is "not now", never a wrong code. A user the disk did not confirm is told as such, and no other is made.
     ///
-    /// Mutant `logind-busy-is-refused`.
+    /// Mutants `logind-busy-is-refused`, `logind-unconfirmed-is-refused`, `logind-unconfirmed-asks-again`.
     #[test]
     fn refused_first_user_asks_again() {
         let answers = [(1, status::REFUSED, state::FIRST_USER), (3, status::NOT_READY, state::FIRST_USER), (6, status::NOT_NOW, state::FIRST_USER),
-                       (7, status::REFUSED, state::LOCKED)];
+                       (7, status::REFUSED, state::LOCKED), (4, status::UNCONFIRMED, state::LOCKED)];
         for (code, want, then) in answers {
             let d = first(Err(code));
             let mut c = LoginClient::new(Loop(&d));
@@ -310,7 +407,7 @@ mod service {
     /// **Canary.** `logind-keep-credential-canary`: the words stay.
     #[test]
     fn first_users_credential_is_wiped() {
-        for d in [first(Ok(1)), first(Err(1))] {
+        for d in [first(Ok(1)), first(Err(1)), first(Err(outcome::FAULT))] {
             let mut c = cred();
             d.borrow_mut().first_from(alice(), &mut c, 7);
             assert_eq!(c, [0; CREDENTIAL_WORDS]);
@@ -322,7 +419,7 @@ mod service {
 
     /// The answer reaches the kernel only after the passphrase, starts no session and leaves no grant.
     ///
-    /// Mutants `logind-usb-answer-unverified`, `logind-act-keeps-grant`, `logind-act-in-session`.
+    /// Mutants `logind-usb-answer-unverified`, `logind-act-keeps-grant`, `logind-act-in-session`, `logind-usb-containment-not-said`.
     #[test]
     fn usb_answer_needs_the_passphrase() {
         let d = RefCell::new(Daemon::new(Stand::new(true)));
@@ -334,7 +431,7 @@ mod service {
         assert_eq!(c.state().unwrap(), state::LOCKED);
         assert_eq!(d.borrow().k.dropped, 2);
         assert!(d.borrow().k.started.is_empty());
-        for (code, want) in [(1, status::NOT_ALLOWED), (11, status::GONE), (7, status::GONE), (5, status::NOT_NOW), (9, status::NOT_NOW)] {
+        for (code, want) in [(1, status::NOT_ALLOWED), (11, status::GONE), (7, status::GONE), (3, status::CONTAINED), (5, status::NOT_NOW), (9, status::NOT_NOW)] {
             d.borrow_mut().k.act = Err(code);
             assert_eq!(c.allow_usb(alice(), cred(), 7).unwrap(), want, "outcome {code}");
         }

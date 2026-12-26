@@ -935,9 +935,11 @@ pub(super) fn expected(image: &str) -> BTreeSet<u16> {
 /// A plain `mcopy -i $@ $(VAR) ::NAME` is unconditional; the form
 /// `$(call image_if,SYM,mcopy -i $@ $(VAR) ::NAME)` copies only when the
 /// configuration enables `USERSPACE_<SYM>` (the condition is `SYM`).
+/// `image_if_x86_64` asks the configuration of the x86_64 kernel instead.
 pub(super) fn copy_line(l: &str) -> Option<(Option<&str>, &str, &str)> {
     let t = l.trim();
-    let (cond, copy) = match t.strip_prefix("$(call image_if,") {
+    let guarded = t.strip_prefix("$(call image_if,").or_else(|| t.strip_prefix("$(call image_if_x86_64,"));
+    let (cond, copy) = match guarded {
         Some(rest) => {
             let (sym, copy) = rest.strip_suffix(')')?.split_once(',')?;
             (Some(sym), copy)

@@ -12,6 +12,15 @@ $(USER_ON_STAMP): FORCE
 	@printf '%s\n' "$(foreach e,$(IMAGE_ELFS_ON),$(firstword $(subst =, ,$(e))))" "$(foreach e,$(IMAGE_ELFS_BOUND),$(firstword $(subst =, ,$(e))))" > $@.tmp \
 	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
 
+$(USER_ON_STAMP_X86_64): FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' "$(foreach e,$(IMAGE_ELFS_X86_64_BOUND),$(firstword $(subst =, ,$(e))))" > $@.tmp \
+	  && { cmp -s $@.tmp $@ && rm -f $@.tmp || mv -f $@.tmp $@; }
+
+$(VOLUME_ON_STAMP_X86_64): $(X86_64_KCONFIG) FORCE
+	@mkdir -p $(@D)
+	@printf '%s\n' '$(x86_64_volume_on)' > $@.tmp; cmp -s $@.tmp $@ || mv -f $@.tmp $@
+
 # Kconfig SYSIMAGE_STATIC: those programs keep the static, LTO link.
 # COMPMGR.ELF always (tools/build/sysimage_link.py ALWAYS_STATIC): recovery runs without the image.
 SYSIMG_STATIC_NAMES := COMPMGR.ELF $(subst $(comma), ,$(subst ",,$(shell sed -n 's/^CONFIG_SYSIMAGE_STATIC=//p' '$(KCONFIG_CONFIG)' 2>/dev/null)))
@@ -34,9 +43,12 @@ $(SYSIMG_MODE): FORCE
 # whatever the selection, as the kernel's behavior task looks for them.
 # SYS_KIB is the FAT32 volume's size; the TAIL_SECTORS (mk/vars.mk) after it are the reserved tail.
 SYS_KIB := 32768
-define system_volume_recipe
+# A recipe line of its own: make runs every line of a define that has a `+` line, under `make -n` too.
+define system_board_models
 	$(if $(system_on_qemu),,$(call require_board_priv,DISK))
 	$(if $(system_on_qemu),,+@$(MAKE) --no-print-directory $(BOARD_DIR)/behavior.mbl $(BOARD_DIR)/policy.sig)
+endef
+define system_volume_recipe
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1024 count=$(SYS_KIB)
 	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=$$((2 * $(SYS_KIB))) conv=notrunc
@@ -94,6 +106,7 @@ $(SYSTEM_VOLUME_BASE_riscv64): SYS_INI := $(DISK_INI_riscv64)
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ELFS = $(IMAGE_ELFS_ON)
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF))
 $(SYSTEM_VOLUME_BASE_riscv64): $(IMAGE_ELF_PATHS_ON) $(SYSTEM_DATA) $(call system_topo_deps,riscv64) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
+	$(system_board_models)
 	$(system_volume_recipe)
 
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ISA := aarch64
@@ -101,10 +114,12 @@ $(SYSTEM_VOLUME_BASE_aarch64): SYS_INI := $(DISK_INI_aarch64)
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_ELFS = $(IMAGE_ELFS_AARCH64_ON)
 $(SYSTEM_VOLUME_BASE_aarch64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
 $(SYSTEM_VOLUME_BASE_aarch64): $(IMAGE_ELF_PATHS_AARCH64_ON) $(SYSTEM_DATA) $(call system_topo_deps,aarch64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
+	$(system_board_models)
 	$(system_volume_recipe)
 
-# With X86_BOOT_EFI the volume is the EFI system partition too, and carries the kernel twice (BOOTX64.EFI and slot A).
-X86_SYS_KIB = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),65536,32768)
+# With X86_BOOT_EFI the volume is the EFI system partition too, and carries the kernel twice (BOOTX64.EFI and slot A), and
+# once more in the recovery slot where signatures are enforced.
+X86_SYS_KIB = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(if $(filter y,$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),98304,65536),32768)
 X86_SYS_KIB_STAMP := $(OUT_BUILD)/disk-x86_64-system.kib
 $(X86_SYS_KIB_STAMP): FORCE
 	@mkdir -p $(OUT_BUILD)
@@ -114,7 +129,8 @@ $(SYSTEM_VOLUME_BASE_x86_64): $(X86_SYS_KIB_STAMP)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_KIB = $(X86_SYS_KIB)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_ISA := x86_64
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_INI := $(DISK_INI_x86_64)
-$(SYSTEM_VOLUME_BASE_x86_64): SYS_ELFS = $(IMAGE_ELFS_X86_64_ON)
+$(SYSTEM_VOLUME_BASE_x86_64): SYS_ELFS = $(IMAGE_ELFS_X86_64_VOLUME)
 $(SYSTEM_VOLUME_BASE_x86_64): SYS_SYSIMG = $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
-$(SYSTEM_VOLUME_BASE_x86_64): $(IMAGE_ELF_PATHS_X86_64_ON) $(SYSTEM_DATA) $(call system_topo_deps,x86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
+$(SYSTEM_VOLUME_BASE_x86_64): $(call elf_paths,$(IMAGE_ELFS_X86_64_VOLUME)) $(VOLUME_ON_STAMP_X86_64) $(SYSTEM_DATA) $(call system_topo_deps,x86_64) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
+	$(system_board_models)
 	$(system_volume_recipe)

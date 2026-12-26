@@ -11,7 +11,7 @@ use azos_caps::cap_store;
 #[cfg(any(test, feature = "personality-linux"))]
 use azos_caps::file_cap;
 use azos_ipc::cap_seed::{self, SeedOutcome, Seeding};
-use azos_topology::{builder::login_call_withheld, signed::launch_grant_withheld, CapSpec, EffectKind, TaskSpec, Topology};
+use azos_topology::{builder::{login_call_withheld, session_sound}, signed::launch_grant_withheld, CapSpec, EffectKind, TaskSpec, Topology};
 
 /// A row that grants nothing and a missing row are different answers.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -85,9 +85,23 @@ fn withheld_by_profile(spec: &CapSpec, ifaces: &[u16]) -> bool {
     }
 }
 
-/// Is `cap` left out of every seed: a login right with no gated console, a launch right this boot withholds?
-pub(crate) fn grant_withheld(topo: &Topology<'_>, cap: &CapSpec<'_>) -> bool {
-    login_call_withheld(cap, topo.logins().len()) || launch_grant_withheld(topo, cap)
+/// Does `tid` run in the session of a person who logged in at the console? A login by a key over SSH is no such session, for its
+/// first program or any that one starts.
+pub(crate) fn in_session(tid: u32) -> bool {
+    azos_sched::domain::info(azos_sched::domain_of_tid(tid)).is_some_and(|d| d.console_login)
+}
+
+/// Is `cap`, a grant of `task`, sound that a locked console gives to nobody but who logged in?
+pub(crate) fn sound_withheld(locked: bool, task: &TaskSpec<'_>, cap: &CapSpec<'_>, in_session: impl FnOnce() -> bool) -> bool {
+    locked && session_sound(task, cap) && !in_session()
+}
+
+/// Is `cap`, a grant of `task`, left out of the seed: a login right with no gated console, a launch right this boot withholds,
+/// the sound of a locked console with nobody logged in?
+pub(crate) fn grant_withheld(topo: &Topology<'_>, task: &TaskSpec<'_>, cap: &CapSpec<'_>, in_session: impl FnOnce() -> bool) -> bool {
+    login_call_withheld(cap, topo.logins().len())
+        || launch_grant_withheld(topo, cap)
+        || sound_withheld(azos_limits::CONSOLE_LOCKDOWN, task, cap, in_session)
 }
 
 /// Mint one grant of `task`, the topology's row `row`, with the badge the row carries to that server.
@@ -119,13 +133,17 @@ pub fn seed(
         return Seeded::NoRoom { minted: 0 };
     }
     let mut walk = Walk { tid, minted: 0, skipped: 0, note };
-    let whole = topo.caps_of(task).iter().filter(|c| !grant_withheld(topo, c)).all(|cap| {
+    let whole = topo.caps_of(task).iter().filter(|c| !grant_withheld(topo, task, c, || in_session(tid))).all(|cap| {
         let withheld = ifaces.is_some_and(|l| withheld_by_profile(cap, l));
         walk.mint(Grant::Row(cap), withheld, || mint_row_grant(topo, task, tid, row, cap))
     }) && (topo.imports_of(task).is_empty() || walk.mint(Grant::Names, false, || cap_seed::seed_names_import(tid, cap_seed::row_badge(row))))
         && walk.mint(Grant::Console, false, || cap_seed::seed_console(tid).map_or(SeedOutcome::Refused, SeedOutcome::Minted));
     let Walk { minted, skipped, .. } = walk;
-    if whole { Seeded::Caps { minted, skipped } } else { Seeded::NoRoom { minted } }
+    if !whole {
+        return Seeded::NoRoom { minted };
+    }
+    crate::ioring_sqpoll::apply_permit(tid, task.sqpoll_idle_ms);
+    Seeded::Caps { minted, skipped }
 }
 
 struct Walk<N> {
@@ -159,7 +177,7 @@ impl<N: FnMut(Grant<'_>, Option<SeedOutcome>)> Walk<N> {
 #[cfg(any(test, feature = "personality-linux"))]
 pub fn fits(topo: &Topology<'_>, tid: u32, row: usize, kept: &Kept<'_>) -> bool {
     let Some(task) = topo.tasks().get(row) else { return false };
-    let grants = topo.caps_of(task).iter().filter(|c| !grant_withheld(topo, c)).count();
+    let grants = topo.caps_of(task).iter().filter(|c| !grant_withheld(topo, task, c, || in_session(tid))).count();
     let wanted = grants + usize::from(!topo.imports_of(task).is_empty()) + 1;
     cap_store::with_table(tid, |t| t.free_slots() + t.count_where(|kind, res| !kept.holds(kind, res))).is_some_and(|room| room >= wanted)
 }

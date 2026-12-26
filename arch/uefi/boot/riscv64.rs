@@ -19,6 +19,8 @@ mod app {
     use azos_uefi::{fdt, map, riscv, seed, tables::*};
     use core::ptr;
 
+    include!("halt.rs");
+
     /// Copied eight bytes at a time; the padding makes the last word whole.
     #[repr(C, align(4096))]
     struct Aligned<T: ?Sized>(T);
@@ -71,13 +73,6 @@ mod app {
         halt()
     }
 
-    fn halt() -> ! {
-        loop {
-            // SAFETY: stops this CPU.
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
-        }
-    }
-
     // SAFETY: the image handle and system table are supplied by UEFI StartImage.
     #[unsafe(no_mangle)]
     unsafe extern "efiapi" fn efi_main(image: Handle, system: *const SystemTable) -> Status {
@@ -105,7 +100,7 @@ mod app {
 
         let mut seed: fdt::Seed = [0; fdt::KASLR_SEED + fdt::RNG_SEED];
         let _ = seed::draw(bs, tree, &mut seed);
-        let tree = app::hand_over(system, bs, (&buf[..map_at.0], map_at.1), tree, PAYLOAD_SHA256, &seed).map_err(Stay::Refused)?;
+        let tree = app::hand_over(system, bs, image, (&buf[..map_at.0], map_at.1), tree, PAYLOAD_SHA256, &seed).map_err(Stay::Refused)?;
         let pages = (tree.len() + fdt::room(app::MAX_KEPT)).div_ceil(PAGE);
         let tree_out = bs.pages(None, pages).ok_or(Stay::Refused("device tree allocation"))?;
         let at = tree_out.as_ptr() as u64;

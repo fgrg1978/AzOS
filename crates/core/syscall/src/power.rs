@@ -5,9 +5,9 @@
 //! On a refusal nothing of the operation happens, a `SAFETY_CAP_DENIED_TYPED`
 //! record is made (bounded per task, as every typed denial), and `[AUTHORITY] <cmd> REFUSED` prints only when that record was handed to the recorder.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use azos_common::envelope::{setting_held, StopSetting};
+use azos_common::envelope::{asked, setting_held, Ask, PowerOp, StopSetting};
 use azos_abi::cap::CapPerms;
 use azos_abi::power::*;
 use azos_devif::{outcome, Out};
@@ -19,6 +19,12 @@ pub struct Server(pub Caller);
 const NO_KEY: u64 = u64::MAX;
 /// Presses of the power key. [`NO_KEY`] until a source is armed.
 static POWER_KEY: AtomicU64 = AtomicU64::new(NO_KEY);
+/// When the key was last pressed and no power-off has answered it, in ms. 0: no such press.
+static PRESSED_MS: AtomicU64 = AtomicU64::new(0);
+/// How long a press asks for a power-off. The power service looks at the key every 2 s and may be held up by a driver.
+const PRESS_LIFE_MS: u64 = 60_000;
+/// The [power service](is_power_service), once it has read the key: the one task that answers a press. 0: none yet.
+static KEY_SERVICE: AtomicU32 = AtomicU32::new(0);
 
 /// Once, before the key's line is unmasked.
 pub fn power_key_armed() {
@@ -34,13 +40,54 @@ pub fn power_key_pressed() {
     if azos_sched::scheduler::freezer::request_full() {
         return;
     }
-    POWER_KEY.fetch_add(1, Ordering::Relaxed);
+    PRESSED_MS.store(azos_time::now_ms().max(1), Ordering::Relaxed);
+    // With the count goes the time: who reads this press finds it.
+    POWER_KEY.fetch_add(1, Ordering::Release);
 }
 
-fn power_key() -> Out<u64> {
+/// A person at the machine asked for a power-off with the key, and no one has answered yet. The answer is this one, if `tid`
+/// is the service that reads the key: a tool run from a shell neither uses the press nor spends it.
+fn take_press(tid: u32) -> bool {
+    if KEY_SERVICE.load(Ordering::Acquire) != tid {
+        return false;
+    }
+    still_asks(PRESSED_MS.swap(0, Ordering::AcqRel))
+}
+
+/// Does the press of [`PRESSED_MS`] `at` still ask for a power-off?
+fn still_asks(at: u64) -> bool {
+    at != 0 && azos_time::now_ms().saturating_sub(at) <= PRESS_LIFE_MS
+}
+
+/// No key and no press, as at boot.
+#[cfg(test)]
+pub(crate) fn no_key_for_test() {
+    POWER_KEY.store(NO_KEY, Ordering::SeqCst);
+    PRESSED_MS.store(0, Ordering::SeqCst);
+    KEY_SERVICE.store(0, Ordering::SeqCst);
+}
+
+/// Did the component manager start `tid`, from a row that lets it turn the machine off?
+fn is_power_service(tid: u32) -> bool {
+    azos_sched::scheduler::is_managed(tid)
+        && crate::named_cap::row_grants(crate::seed_row::row_of(tid), b"power", CapPerms::WRITE, CapPerms::NONE)
+}
+
+/// The presses so far, for `tid`. The first answer to the service leaves out a press that still asks, so a press from before
+/// its start is new to it at the next look, and one that another run of it answered is not.
+fn power_key(tid: u32) -> Out<u64> {
     match POWER_KEY.load(Ordering::Acquire) {
         NO_KEY => Out::err(outcome::UNSUPPORTED),
-        n => Out::ok(n),
+        n => {
+            if is_power_service(tid) {
+                let is_first_look = KEY_SERVICE.swap(tid, Ordering::AcqRel) != tid;
+                // The count was read before the press: one that came in between is in the next count.
+                if is_first_look && still_asks(PRESSED_MS.load(Ordering::Acquire)) {
+                    return Out::ok(n.saturating_sub(1));
+                }
+            }
+            Out::ok(n)
+        }
     }
 }
 
@@ -52,6 +99,15 @@ impl Server {
         }
         self.0.deny_cmd(class, cmd);
         Err(Out::err(outcome::DENIED))
+    }
+
+    /// Do the caller's data let it take the machine down? A refusal is the gate's record. Before anything of the op starts.
+    fn may_power(&self, op: PowerOp, cmd: &'static str) -> bool {
+        let ok = asked(Ask::Power { op, tid: self.0.tid });
+        if !ok {
+            azos_records::kwarn!("[POWER] {} REFUSED: the envelope of the caller's data (tid {}, recorded)", cmd, self.0.tid);
+        }
+        ok
     }
 
     fn armed_for_flight(&self, cmd: &'static str) -> Out<()> {
@@ -81,6 +137,12 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::WRITE, "shutdown") {
             return o;
         }
+        // The key is the person's own act, whatever the data of the service that carries it out.
+        if take_press(self.0.tid) {
+            azos_records::kprintln!("[POWER] the power key asks for the power-off");
+        } else if !self.may_power(PowerOp::Off, "shutdown") {
+            return Out::err(outcome::REFUSED);
+        }
         azos_records::kprintln!("[POWER] shutdown by tid {} (ring 3)", self.0.tid);
         let crate::handlers::ArmedForFlight = crate::handlers::power_off_orderly();
         self.armed_for_flight("shutdown")
@@ -90,6 +152,9 @@ impl azos_devif::Power for Server {
         if let Err(o) = self.gate(CapPerms::WRITE, "reboot") {
             return o;
         }
+        if !self.may_power(PowerOp::Reboot, "reboot") {
+            return Out::err(outcome::REFUSED);
+        }
         azos_records::kprintln!("[POWER] reboot by tid {} (ring 3)", self.0.tid);
         let crate::handlers::ArmedForFlight = crate::handlers::reboot_orderly();
         self.armed_for_flight("reboot")
@@ -98,6 +163,9 @@ impl azos_devif::Power for Server {
     fn suspend(&mut self) -> Out<u32> {
         if let Err(o) = self.gate(CapPerms::WRITE, "pm suspend") {
             return o;
+        }
+        if !self.may_power(PowerOp::Suspend, "suspend") {
+            return Out::new(outcome::REFUSED, SUSPEND_REFUSED_PROVENANCE);
         }
         azos_records::kprintln!("[PM] Entering suspend... (tid {}, ring 3)", self.0.tid);
         let domain = azos_caps::cap_store::domain_key_of(self.0.tid);
@@ -345,7 +413,10 @@ impl azos_devif::EnergyPolicy for Server {
             return o;
         }
         if u64::from(sel) == POLICY_STATE_POWER_KEY {
-            return power_key();
+            return power_key(self.0.tid);
+        }
+        if u64::from(sel) == POLICY_STATE_WATCHDOG {
+            return Out::ok(azos_time::watchdog().word());
         }
         #[cfg(feature = "energy")]
         {

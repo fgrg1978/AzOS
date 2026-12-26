@@ -13,17 +13,24 @@ note included. `--pie` also refuses a fixed-address image: the programs of
 the build are system programs, which a system image needs relocatable. The
 Linux images (lxhello, the Linux runtime) are not given to it.
 
+The loader judges a large image by the start of its file (`elf_bounds::head_len`).
+The headers and the notes of every image must end in the first `HEAD_BYTES`,
+which it reads whatever the configuration.
+
   elf_relocs.py [--pie] [--dump] ELF...  exit 1 and name each finding; --dump
                                          prints each image's relocation types
   elf_relocs.py --self-test              each check finds its crafted image
 """
+import os
+import re
 import struct
 import sys
 
+HEAD_RS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../crates/core/image/src/image_head.rs")
 EM_RISCV, EM_AARCH64, EM_X86_64 = 0xF3, 0xB7, 0x3E
 RELATIVE = {EM_RISCV: 3, EM_AARCH64: 1027, EM_X86_64: 8}
 NAMES = {EM_RISCV: "R_RISCV", EM_AARCH64: "R_AARCH64", EM_X86_64: "R_X86_64"}
-ET_EXEC, ET_DYN, PT_LOAD, PT_DYNAMIC, PT_INTERP = 2, 3, 1, 2, 3
+ET_EXEC, ET_DYN, PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE, PT_GNU_PROPERTY = 2, 3, 1, 2, 3, 4, 0x6474E553
 DT_RELA, DT_RELASZ, DT_RELAENT, DT_FLAGS, DF_TEXTREL = 7, 8, 9, 30, 4
 DT_RELRSZ, DT_RELR, DT_RELRENT = 35, 36, 37
 # Key of the `DT_RELR` entries in the counts `scan` returns: they all are relative.
@@ -31,6 +38,22 @@ RELR = -1
 # DT_NEEDED, DT_PLTRELSZ, DT_REL, DT_RELSZ, DT_TEXTREL, DT_JMPREL.
 OTHER_FORMS = {1: "DT_NEEDED", 2: "DT_PLTRELSZ", 17: "DT_REL", 18: "DT_RELSZ", 22: "DT_TEXTREL",
                23: "DT_JMPREL"}
+
+
+def head_bytes():
+    """`elf_bounds::HEAD_BYTES`."""
+    with open(HEAD_RS, encoding="utf-8") as f:
+        return int(re.search(r"^pub const HEAD_BYTES: usize = (\d+);", f.read(), re.M).group(1))
+
+
+def late_heads(data, phs, limit):
+    """What the loader reads before it judges an image and that ends past the first `limit` bytes of the file."""
+    phoff, = struct.unpack_from("<Q", data, 32)
+    phentsize, phnum = struct.unpack_from("<HH", data, 54)
+    ends = [("the program headers", phoff + phentsize * phnum)]
+    ends += [("a note", off + fs) for t, _f, off, _va, fs, _ms in phs if t in (PT_NOTE, PT_GNU_PROPERTY)]
+    return [f"{what} ends at byte {end:#x} of the file: the loader judges the image by the first {limit:#x}"
+            for what, end in ends if end > min(limit, len(data))]
 
 
 def headers(data):
@@ -63,7 +86,7 @@ def scan(data, pie=False):
     if h is None:
         return None
     e_type, machine, phs = h
-    out, types = [], {}
+    out, types = late_heads(data, phs, head_bytes()), {}
     if e_type not in (ET_DYN, ET_EXEC):
         out.append(f"e_type {e_type}: not an executable")
     elif e_type == ET_EXEC and pie:
@@ -135,15 +158,17 @@ def dump_line(types, machine):
                      for ty, n in sorted(types.items()))
 
 
-def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False, relr=()):
+def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False, relr=(), note=None):
     """A static PIE: rela in an R segment at 0x200000, text RX at 0x201000,
     data RW at 0x202000 with the dynamic table at its start; `relocs`:
     [(r_offset, type)], `tags`: extra (tag, value) dynamic entries, `relr`: the
-    words of a `DT_RELR` table at 0x200200."""
+    words of a `DT_RELR` table at 0x200200, `note`: (type, offset, length) of a note's header."""
     phs = [(PT_LOAD, 4, 0x1000, 0x200000, 0x400, 0x400), (PT_LOAD, 5, 0x2000, 0x201000, 0x100, 0x100),
            (PT_LOAD, 6, 0x3000, 0x202000, 0x200, 0x200), (PT_DYNAMIC, 6, 0x3000, 0x202000, 0x100, 0x100)]
     if interp:
         phs.append((PT_INTERP, 4, 0x3900, 0, 8, 8))
+    if note:
+        phs.append((note[0], 4, note[1], 0, note[2], note[2]))
     img = bytearray(0x4000)
     img[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<HHIQQ", img, 16, e_type, machine, 1, 0x201000, 64)
@@ -164,7 +189,7 @@ def crafted(machine, relocs, e_type=ET_DYN, tags=(), interp=False, relr=()):
 
 
 def self_test():
-    word = 0x202100
+    word, limit = 0x202100, head_bytes()
     for m, rel in RELATIVE.items():
         absolute = {EM_RISCV: 2, EM_AARCH64: 257, EM_X86_64: 1}[m]
         found, types, _ = scan(crafted(m, [(word, rel), (word + 8, rel)]))
@@ -181,12 +206,18 @@ def self_test():
             (crafted(m, [], relr=[word, 1 | 1 << 1 | 1 << 62]), "outside a writable segment"),
             (crafted(m, [], relr=[word], tags=[(DT_RELRENT, 16)]), "does not read"),
             (crafted(m, [], tags=[(DT_FLAGS, DF_TEXTREL)]), "DF_TEXTREL"),
+            (crafted(m, [], note=(PT_NOTE, limit - 0x1f, 0x20)), "a note ends at"),
+            (crafted(m, [], note=(PT_GNU_PROPERTY, limit, 0x20)), "a note ends at"),
+            (crafted(m, [], note=(PT_NOTE, 0x7fff_ffff_ffff_0000, 0x20)), "a note ends at"),
         ]
         for img, want in cases:
             found = scan(img)[0]
             if not any(want in f for f in found):
                 print(f"self-test: machine {m:#x}, the image with {want!r} read {found}")
                 return 1
+        if scan(crafted(m, [], note=(PT_NOTE, limit - 0x20, 0x20)))[0]:
+            print(f"self-test: machine {m:#x}, a note that ends with the first {limit:#x} bytes was refused")
+            return 1
         found, types, _ = scan(crafted(m, [(word, rel)], relr=[word + 0x10, 1 | 1 << 1 | 1 << 3]))
         if found or types != {rel: 1, RELR: 3}:
             print(f"self-test: machine {m:#x}, an image with a RELR table read {found} {types}")

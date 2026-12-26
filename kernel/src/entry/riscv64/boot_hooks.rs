@@ -746,7 +746,7 @@ pub fn arch_enter_scheduler(hart_id: usize) -> ! {
     // Before STIE. An IPI can already arrive, and `trap_resched` returns while this is false.
     crate::trap::RESCHED.set_live();
 
-    azos_time::set_next_tick(hart_id as u32);
+    azos_time::set_next_tick();
     cpu::write_sie(cpu::read_sie() | cpu::SIE_STIE);
 
     // From here `context_switch` keeps `tp`: it saves `context.tp` as bookkeeping and never loads it.

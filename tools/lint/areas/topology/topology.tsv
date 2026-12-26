@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 46
+# api_level 53
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -138,7 +138,7 @@ builder::const INADRV_RT	const INADRV_RT: crate::deadline::SchedProfile = crate:
 builder::const INPUTD_ROW	const INPUTD_ROW: bool = azos_limits::INPUTD && TERM_INPUT_RING
 builder::const INSPECT_VIEW_PAGES_MAX	const INSPECT_VIEW_PAGES_MAX: usize = 16
 builder::const KEYS_LOGIN_OPS	const KEYS_LOGIN_OPS: u64 = azos_abi::keys_ops::LOGIN_OPS
-builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS
+builder::const KEYS_SSH_OPS	const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS | (SSH_ASKS_USB as u64) <<azos_abi::keys_ops::op::DEVICE_ANSWER
 builder::const KIBI_CAPS	const KIBI_CAPS: &[CapSpec] = if azos_limits::CONSOLE_LOCKDOWN { &[KIBI_SCRATCH, ROOT_RO, WHY_ENTROP...#e5f4122525
 builder::const KIBI_RECEIVES	const KIBI_RECEIVES: &[MaybeStr<'static>] = &[MaybeStr::from_bytes(b"term")]
 builder::const LINK_KEY_NODE_DH_OPS	const LINK_KEY_NODE_DH_OPS: u64 = 1 <<5
@@ -164,6 +164,8 @@ builder::const SH_LAUNCHES	const SH_LAUNCHES: &[(&[u8], bool)] = &[(TASK_TOOLBOX
 builder::const SH_LAUNCHES_DROPPED	const SH_LAUNCHES_DROPPED: usize = SH_LAUNCHES.len() - SH_LAUNCHES_KEPT
 builder::const SH_PRIORITY	const SH_PRIORITY: u8 = 26
 builder::const SSHD_ROW	const SSHD_ROW: bool = azos_limits::SSHD
+builder::const SSH_ADMIN_IMAGES	const SSH_ADMIN_IMAGES: &[(&[u8], bool)] = &[(TASK_POWER_IMAGE, azos_limits::USERSPACE_POWER), (TASK...#5127ac45b2
+builder::const SSH_ASKS_USB	const SSH_ASKS_USB: bool = SSHD_ROW && azos_limits::SSHD_USB_APPROVE
 builder::const STRESS_ROW	const STRESS_ROW: bool = azos_limits::USERSPACE_STRESS && azos_limits::STRESS_RUN
 builder::const TASK_ACCEL_IMAGE	const TASK_ACCEL_IMAGE: &[u8] = b"ACCEL.ELF"
 builder::const TASK_ACPID_IMAGE	const TASK_ACPID_IMAGE: &[u8] = b"ACPID.ELF"
@@ -257,8 +259,9 @@ builder::fn moves_at_run_time	fn moves_at_run_time(r: &crate::types::TaskSpec<'_
 builder::fn proxy_server_deadline_us	const fn proxy_server_deadline_us(period_us: u32, reply_ms: u64) -> u32
 builder::fn scratch_of	fn scratch_of<'a>(topo: &crate::types::Topology<'a>, row: &crate::types::TaskSpec<'a>) -> Option<&'a [u8]>
 builder::fn scratches_for	fn scratches_for<'t, 'a>(topo: &'t crate::types::Topology<'a>, row: &'t crate::types::TaskSpec<'a>) -> impl Iterator<Item = &'a [u8]> + 't
+builder::fn session_sound	fn session_sound(row: &crate::types::TaskSpec<'_>, spec: &CapSpec<'_>) -> bool
 builder::fn sh_launch_kept	const fn sh_launch_kept(image: &[u8], carried: &[(&[u8], bool)]) -> bool
-builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>]
+builder::fn sshd_caps	const fn sshd_caps(coreutil_exec: bool, admin_tools: bool) -> &'static [CapSpec<'static>]
 builder::fn term_input_ring	const fn term_input_ring(virtio_input: bool, ps2: bool, usb_hid: bool) -> bool
 builder::fn up_seconds	fn up_seconds(since: Option<u64>, now: u64, hz: u64) -> Option<u64>
 builder::fn vmmd_pages	#[cfg(feature = "builtin-images")] fn vmmd_pages(guests: &[crate::types::GuestSpec<'_>]) -> u64
@@ -328,7 +331,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 46
+crate::const API_LEVEL	const API_LEVEL: u16 = 53
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -358,6 +361,7 @@ crate::enum AdmissionError/TooManyClasses
 crate::enum AdmissionError/TooManyComponents	
 crate::enum AdmissionError/TooManyExports	
 crate::enum AdmissionError/TooManyImports	
+crate::enum AdmissionError/TooManyInferClients { clients: usize, limit: usize}	
 crate::enum AdmissionError/TooManyMsiSlots	
 crate::enum AdmissionError/TooManySigners	
 crate::enum AdmissionError/TooManyTasks	
@@ -444,6 +448,7 @@ crate::use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUT
 crate::use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError}	
 crate::use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH}	
 crate::use state::{early_read, get, init, init_with, installed, is_ready, peek, try_init_with, EarlyRead, InitError, Installed, TryInitError}	
+crate::use types::BusDevice	
 crate::use types::{ CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold, PipelineSpec, PeriodicSpec, TaskSpec, Topology, MAX_CAPS_TOTAL, MAX_CLASSES, MAX_DEVICE_ROWS, MAX_PIPELINES, MAX_SIGNERS, DEFAULT_CLASS, PackageKey, PACKAGE_CPU_WEIGHT_MAX, SIGNER_WARRANTS_TOTAL, MAX_TASKS, MAX_TASK_NAME_LEN, MAX_IMPORTS, IMPORTS_TOTAL, NAMES_ENDPOINT, ExportSpec, PeerSpec, EXPORTS_TOTAL, MAX_PEERS, PEER_NODES, PROXY_PREFIX, RPC_IMAGE, MAX_POLICIES, PolicyScope, PolicySpec, BuildId, LivepatchSpec, PatchIsa, MAX_LIVEPATCHES, DegradeSpec, MAX_DEGRADE_ROWS, ClockSpec, LeapEntry, LEAP_ENTRIES, PTP_DOMAIN_MAX, SwapSpec, VolumeFormat, VolumeSpec, LoginSpec, ErasedLogin, LOGIN_ID_MAX, LOGIN_NAME_MAX, MAX_LOGINS, LOGIN_KEYS, MAX_SWAPS, MAX_VOLUMES, GuestSpec, MAX_GUESTS, GUEST_DEVICES, FirewallSpec, FwAction, FwDir, FwProto, IpAddr, IpPrefix, RouteSpec, MAX_FIREWALL_ROWS, MAX_ROUTES, ClockIdentity, CLOCK_IDENTITIES}	
 crate::use types::{ dev_name_ok, usb_controller_ok, USB_CONTROLLER_MAX, ActivitySpec, ActivityTrigger, AudioDir, AudioSpec, BootChainSpec, DisplaySpec, EffectKind, EnvelopeSpec, LeaseFallback, LeaseRefusal, Axis, lease_fallback_ok, FieldbusKind, FieldbusSpec, GeofenceSpec, IslandSpec, KeyPurpose, KeySource, KeySpec, MissionSpec, ModelSpec, DeviceAllowSpec, DEVICE_ALLOW_REASON_MAX, DEVICE_ALLOW_ROUTE_MAX, IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS, PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX, NicSpec, NumaSpec, GEOFENCE_SOURCE_NAMES, RtcSpec, TsnSpec, UsbAuthorize, UsbSpec, UserSpec, USB_VOLUME_PATH, AUDIO_CHANNELS_MAX, AUDIO_RATE_HZ, GUEST_PASSTHROUGH, GUEST_STATIC_ALIGN, ISLAND_WAKE, MAX_ACTIVITIES, MAX_AUDIO, MAX_DEVICE_ALLOW, MAX_BOOT_STAGES, MAX_DISPLAYS, MAX_ENVELOPES, MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS, NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX}	
 crate::use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS}	
@@ -726,7 +731,7 @@ minors::fn Minor::needs	const fn needs(self) -> &'static str
 minors::fn Minor::number	const fn number(self) -> u16
 minors::fn Minor::read_by	const fn read_by(self, file_minor: u16) -> bool
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP, certifiable: !azos_limits::TOPOLOGY_DEVICE_ALLOW}
-neverallow::const RULES	const RULES: [Rule; 27] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#8346f95ad3
+neverallow::const RULES	const RULES: [Rule; 29] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#b3c5e68fb1
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -753,6 +758,7 @@ neverallow::fn Role::name	const fn name(self) -> &'static str
 neverallow::fn check	fn check(t: &Topology<'_>, env: &Env) -> Result<(), NeverallowRefusal>
 neverallow::fn check_always	fn check_always(t: &Topology<'_>, env: &Env) -> Result<(), NeverallowRefusal>
 neverallow::fn is_actuation_row	fn is_actuation_row(row: &TaskSpec<'_>) -> bool
+neverallow::fn keys_ops_fit	fn keys_ops_fit(image: &[u8], ops: u64, ssh_answers: bool) -> bool
 neverallow::struct Env	struct Env
 neverallow::struct Exception	struct Exception
 neverallow::struct NeverallowRefusal	struct NeverallowRefusal
@@ -827,6 +833,7 @@ parser::enum DtbSource/Image
 parser::enum ParseError	enum ParseError
 parser::enum ParseError/Admission(AdmissionError)	
 parser::enum ParseError/BadValue	
+parser::enum ParseError/BusSpelling(crate::BusDevice)	
 parser::enum ParseError/DtbPosture	
 parser::enum ParseError/EffectLowered	
 parser::enum ParseError/FillRefused(crate::install::FillWhy)	
@@ -1008,17 +1015,21 @@ signed::struct Generation	struct Generation
 signed::struct LaunchSet	struct LaunchSet @opaque
 signed::struct SignedFiles	struct SignedFiles<'a>
 ssh_key::const AT	const AT: usize = adopted::AT + adopted::LEN
-ssh_key::const LEN	const LEN: usize = BODY + 32
+ssh_key::const LEN	const LEN: usize = 2 * ONE
 ssh_key::const NONE	const NONE: [u8; LEN] = [0; LEN]
+ssh_key::const ONE	const ONE: usize = BODY + 32
 ssh_key::field SshKey.id	u32
 ssh_key::fn SshKey::key	fn key(&self) -> &[u8; 32]
 ssh_key::fn SshKey::of	fn of(id: u32, key: &[u8; 32]) -> Option<Self>
-ssh_key::fn SshKey::open	fn open(rec: &[u8; LEN], change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> Option<Self>
-ssh_key::fn SshKey::seal	fn seal(&self, change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> [u8; LEN]
-ssh_key::fn into_sector	fn into_sector(sector: &mut [u8; 512], rec: &[u8; LEN])
+ssh_key::fn SshKey::open	fn open(rec: &[u8; ONE], change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> Option<Self>
+ssh_key::fn SshKey::open_either	fn open_either(recs: &[u8; LEN], change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> Option<Self>
+ssh_key::fn SshKey::seal	fn seal(&self, change: u64, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32]) -> [u8; ONE]
+ssh_key::fn both	fn both(first: Option<[u8; ONE]>, second: Option<[u8; ONE]>) -> [u8; LEN]
+ssh_key::fn into_sector	fn into_sector(sector: &mut [u8; 512], recs: &[u8; LEN])
 ssh_key::fn of_sector	fn of_sector(sector: &[u8; 512]) -> [u8; LEN]
-ssh_key::fn write	fn write(device: &impl Medium, claim: &Claim, make: &mut dyn FnMut() -> Option<[u8; LEN]>) -> Option<Flush>
+ssh_key::fn write	fn write(device: &impl Medium, claim: &Claim, change: &mut dyn FnMut(Put<'_>) -> Flush) -> Option<Flush>
 ssh_key::struct SshKey	struct SshKey @opaque
+ssh_key::type Put	type Put<'a> = &'a mut dyn FnMut(&[u8; LEN]) -> Flush
 state::enum InitError	enum InitError
 state::enum InitError/Admission(crate::AdmissionError)	
 state::enum InitError/AlreadyInit	
@@ -1395,6 +1406,7 @@ types::field TaskSpec.sees_origin	bool
 types::field TaskSpec.shadow	bool
 types::field TaskSpec.sqpoll_idle_ms	u32
 types::field TaskSpec.start	bool
+types::field TaskSpec.threads_apart	bool
 types::field TaskSpec.time_protection	bool
 types::field TaskSpec.timer_slack	bool
 types::field TaskSpec.trust_class	u8
@@ -1626,6 +1638,7 @@ types::fn Topology::row_level	fn row_level(&self, ti: usize) -> u32
 types::fn Topology::row_place	fn row_place(&self, name: &[u8]) -> Option<PlaceSpec>
 types::fn Topology::row_principal	fn row_principal(&self, name: &[u8]) -> Option<PrincipalKind>
 types::fn Topology::row_requests_apart	fn row_requests_apart(&self, name: &[u8]) -> bool
+types::fn Topology::row_threads_apart	fn row_threads_apart(&self, name: &[u8]) -> bool
 types::fn Topology::row_timer_slack	fn row_timer_slack(&self, name: &[u8]) -> bool
 types::fn Topology::rtc	fn rtc(&self) -> Option<&RtcSpec<'a>>
 types::fn Topology::sched_config	fn sched_config(&self) -> SchedConfig
@@ -1670,6 +1683,7 @@ types::fn Topology::set_last_task_sees_origin	fn set_last_task_sees_origin(&mut 
 types::fn Topology::set_last_task_shadow	fn set_last_task_shadow(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_sqpoll_idle_ms	fn set_last_task_sqpoll_idle_ms(&mut self, ms: u32) -> bool
 types::fn Topology::set_last_task_start	fn set_last_task_start(&mut self, start: bool) -> bool
+types::fn Topology::set_last_task_threads_apart	fn set_last_task_threads_apart(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_time_protection	fn set_last_task_time_protection(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_timer_slack	fn set_last_task_timer_slack(&mut self, on: bool) -> bool
 types::fn Topology::set_last_task_trust_class	fn set_last_task_trust_class(&mut self, class: u8) -> bool
@@ -1780,14 +1794,21 @@ types::type WakeSet	type WakeSet = [u64; WAKE_SET_WORDS]
 types::use azos_abi::personality::PersonalityId	
 types::use azos_limits::{MAX_TASKS, MAX_CAPS_TOTAL}	
 types::use crate::install::{deferred_allowed, FilledBy, InstallMode}	
+types::use grant_target::BusDevice	
 types::use irq_thread::{IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS}	
 types::use package::{PackageKey, PACKAGE_CPU_WEIGHT_MAX}	
 types::use pressure::{PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX}	
 types::use sensor::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, SHUNT_DROP_UV}	
+types::~grant_target::fn BusDevice::code	const fn code(&self) -> u32
+types::~grant_target::fn BusDevice::is_spelled	fn is_spelled(&self, target: &str) -> bool
+types::~grant_target::fn BusDevice::read	fn read(target: &str) -> Option<Self>
 types::~grant_target::fn CapSpec::dir_rights	fn dir_rights(&self) -> Option<DirRights>
 types::~grant_target::fn CapSpec::folder	const fn folder(target: &'a [u8], rights: DirRights) -> Self
 types::~grant_target::fn CapSpec::is_bus_device	fn is_bus_device(&self) -> bool
 types::~grant_target::fn CapSpec::is_folder	fn is_folder(&self) -> bool
+types::~grant_target::impl impl fmt::Debug for BusDevice	
+types::~grant_target::impl impl fmt::Display for BusDevice	
+types::~grant_target::struct BusDevice	struct BusDevice @opaque
 types::~irq_thread::const IRQ_THREAD_PERIOD_RANGE_US	const IRQ_THREAD_PERIOD_RANGE_US: (u32, u32) = (200, 100_000)
 types::~irq_thread::const IrqLineClass::ALL	const ALL: [IrqLineClass; 6] = [IrqLineClass::Console, IrqLineClass::Disk, IrqLineClass::Net, IrqLin...#3e9b6ff643
 types::~irq_thread::const MAX_IRQ_THREADS	const MAX_IRQ_THREADS: usize = azos_limits::IRQ_THREADS_MAX - 1

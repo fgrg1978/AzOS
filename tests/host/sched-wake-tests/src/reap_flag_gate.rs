@@ -107,7 +107,7 @@ fn the_rt_set_is_empty_exactly_when_the_flag_is_clear() {
     let it = code(body_of(RT, "fn set_iter("));
     assert!(it.contains("& F_RESV != 0"), "set_iter must test F_RESV");
     // reserve: slot first, flag second (a reader seeing the flag sees the slot).
-    let res = code(body_of(RT, "pub fn reserve("));
+    let res = code(body_of(RT, "fn reserve_asked("));
     let slot = res.find("set_of(cpu)[k].store(idx").expect("the slot store");
     let flag = res.find("fetch_or(F_RESV").expect("the flag set");
     assert!(slot < flag, "F_RESV is set before the slot it announces");

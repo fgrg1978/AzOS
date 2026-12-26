@@ -98,8 +98,18 @@ A program on an image is two blocks that move apart:
   read-only part, or a word that names an address outside the group, refuses the image. The text holds no address.
 - **Calls from the program.** Each image function a program uses has one short jump in the program's text and one word in its
   read-only relocated data. The kernel fills the word at launch with the program's other relocations. A static of the image is
-  reached through such a word too, and so are the functions the image calls in the program. Cost: a load and an indirect
-  jump per call, 24 bytes per function used, no table built at launch and no page of the image copied.
+  reached through such a word too. Cost: a load and an indirect jump per call, 24 bytes per function used, no table built at
+  launch and no page of the image copied.
+- **Calls into the program.** The image calls a few functions of the program (its entry, `main`, the panic handler, the
+  allocator's names, the hooks a program may define over the library's), each through one word at the start of the program's
+  data for the image. The words have pages of their own, named by the program header `PT_SYSIMAGE_CALLS`. The kernel fills them with the other relocations and seals them as it seals
+  RELRO (`image-relro.md`), before the program's first instruction, so no thread, no fork child and no `mprotect` can change them.
+  They are never set later: a program that wants another function called keeps that choice in its own data. A program
+  whose header is missing, or covers anything but whole pages of its file right behind the window, does not load
+  (`SysImageRefusal::Calls`). The build fails if another word of that data holds an address of the program, or if one of these
+  holds anything but an address of the program's code, or zero for an allocator function the program lacks (`check_calls`).
+  The image's own word for the vDSO address lies in the same pages.
+  Cost: one page per program and one page-table change per launch.
 - **Which distance a word takes.** An address in the image group, its end included, takes the image's; every other takes the
   program's. The build links each program a second time with the blocks elsewhere, and fails if anything but the relocated words
   differs (`tools/build/sysimage_link.py`).
@@ -107,7 +117,13 @@ A program on an image is two blocks that move apart:
   at its linked and at its loaded addresses. The kernel stores a relocation only in a page the program may write, so never in a
   frame of an image (`uaccess::copy_to_unpublished`). The bytes of a segment also go into its text, but not into a frame
   that programs share (`uaccess::fill_segment`).
-- **No seed, no room.** Kconfig `SYSIMAGE_PLACE_REQUIRE` decides, y above the General security level. y: the image is refused
+- **Landing pads.** The image's file and each program carry the GNU property note of their objects. Where the CPU checks
+  landing pads (`Mmu::guards_user_text`), the image's text is mapped guarded, as a marked program's own text is. The build fails if
+  a program loses the mark its static build has, or if a relocated word points to code without a pad
+  (`tools/image/sysimage_pack.py`, `check_pads`). rustc gives `main` no pad on aarch64, so there the image reaches it through a
+  pad and a direct branch in the program (`tools/build/sysimage_jump.py`, `LANDINGS`).
+- **No seed, no room.** Kconfig `SYSIMAGE_PLACE_REQUIRE` decides, y in the Hardened and Confidential postures and in a
+  certifiable build. y: a boot with no seed waits for one, `ENTROPY_UNSEEDED_WAIT_MS` at most; with none the image is refused
   (boot-chain record, reason 6), and so are the programs on it. n: it stays at its linked address, and a build above General
   says at boot that this value is weaker. Both ways the `sysimage-place` record is Deny with the reason. With `USER_ASLR` = n
   there is no draw and no record. The files do not change with the policy.
@@ -146,5 +162,7 @@ children for each of the image, the stack, the mmap area and the vDSO and count 
 of a bad table. Its canaries are `sysimage-place-taken-canary` (a program may land on the image) and
 `sysimage-reloc-unchecked-canary` (a word may name any address). Mutants of `tools/test/mutants.tsv` load a segment that
 reaches into the window and ignore `SYSIMAGE_PLACE_REQUIRE`. `sealed_page_refuses_the_loader` in `tests/host/syscall-tests`
-tries both stores of the loader on a sealed page. The gate rows `sysimage: image moves each boot (...)` boot twice
-and compare; the runtime canary `sysimage-place-fixed` puts the images at one place every time.
+tries both stores of the loader on a sealed page, and `client_calls_are_sealed` the program's calls on the pages the image calls
+it through. The gate rows `sysimage: shared boot (...)` read those pages back from two programs' page tables; with the runtime
+canary `sysimage-calls-writable` the kernel leaves them writable and the row fails. The gate rows
+`sysimage: image moves each boot (...)` boot twice and compare; the runtime canary `sysimage-place-fixed` puts the images at one place every time.

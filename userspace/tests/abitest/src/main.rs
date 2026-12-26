@@ -5,6 +5,7 @@
 
 #![no_std]
 #![no_main]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks))]
 
 #[cfg(target_os = "azos")]
@@ -15,6 +16,8 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 // a check.
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("abitest: no syscall instruction for this ISA (riscv64, aarch64, x86_64)");
+
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use azos_libsys as sys;
 use sys::dev::{MotorCall, MotorClient, Regs};
@@ -36,6 +39,7 @@ mod io;
 mod lent_wait;
 mod memory;
 mod net;
+mod ring_checks;
 mod process;
 mod syscall_entry;
 mod threads;
@@ -67,8 +71,8 @@ use syscall_entry::*;
 use threads::*;
 use vdso::*;
 
-static mut FAILURES: u32 = 0;
-static mut CHECKS: u32 = 0;
+static FAILURES: AtomicU32 = AtomicU32::new(0);
+static CHECKS: AtomicU32 = AtomicU32::new(0);
 
 fn report(name: &[u8], ok: bool, rc: isize) {
     out(if ok { b"[ABITEST]   ok   " } else { b"[ABITEST]  FAIL  " });
@@ -76,13 +80,9 @@ fn report(name: &[u8], ok: bool, rc: isize) {
     out(b" rc=");
     print_i(rc);
     out(b"\n");
-    // `overflow-checks = true` and `panic = "abort"`: a wrapping increment
-    // here would reset the board. Saturating cannot.
-    unsafe {
-        CHECKS = CHECKS.saturating_add(1);
-        if !ok {
-            FAILURES = FAILURES.saturating_add(1);
-        }
+    CHECKS.fetch_add(1, Ordering::Relaxed);
+    if !ok {
+        FAILURES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -236,12 +236,22 @@ fn expect_true(name: &[u8], ok: bool) {
 }
 
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
-    abitest_main()
+pub unsafe extern "C" fn _start(_a0: usize, startup: usize) -> ! {
+    abitest_main(startup)
 }
 
-fn abitest_main() -> ! {
+/// `startup`: the address of the startup block, 0 for a program started without one.
+fn abitest_main(startup: usize) -> ! {
     outln(b"[ABITEST] Starting - libsys/kernel ABI conformance");
+    if ring_checks::run() {
+        finish();
+    }
+    let tai = open_root(b"/fat/TAI.TST\0", sys::OpenFlags::READ);
+    if tai >= 0 {
+        let _ = sys::caps::close(tai as azos_abi::cap::HandleWord);
+        check_boot_tai();
+        finish();
+    }
     let entropy = open_root(b"/fat/ENTROPY.TST\0", sys::OpenFlags::READ);
     if entropy >= 0 {
         let mut mode = [0];
@@ -294,6 +304,8 @@ fn abitest_main() -> ! {
     check_landing_pads();
     check_rodata_not_executable();
     check_relro_sealed();
+    // SAFETY: 0, or the address of the whole block that the kernel entered this program with.
+    check_vdso_word_sealed(unsafe { (startup as *const azos_abi::ushell::StartupBlock).as_ref() });
     check_mmap_prot();
     check_address_reuse();
     check_aslr_places();
@@ -370,8 +382,8 @@ fn tcp_ring_mode() -> bool {
 
 /// Print the summary line the gate rows wait for and exit with the verdict.
 fn finish() -> ! {
-    let failed = unsafe { FAILURES };
-    let total = unsafe { CHECKS };
+    let failed = FAILURES.load(Ordering::Relaxed);
+    let total = CHECKS.load(Ordering::Relaxed);
     out(b"[ABITEST] ");
     print_i(total as isize);
     outln(b" check(s) run");

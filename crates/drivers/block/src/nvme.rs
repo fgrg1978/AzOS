@@ -68,8 +68,8 @@ const LISTS_PER_PAGE: usize = PAGE / LIST_BYTES;
 const LIST_PAGES: usize = SLOTS.div_ceil(LISTS_PER_PAGE);
 
 /// Runs a controller owns at most, each one mapping: a staging run per slot, and the queues and lists, which are two runs
-/// unless memory is in pieces, when they are a page each; with them the page of an erase's log.
-const MAX_RUNS: usize = 2 + crate::own_erase::ON as usize + 2 * MAXQ + LIST_PAGES + SLOTS;
+/// unless memory is in pieces, when they are a page each; with them the page of Identify after a reset, and the one of an erase's log.
+const MAX_RUNS: usize = 3 + crate::own_erase::ON as usize + 2 * MAXQ + LIST_PAGES + SLOTS;
 
 /// Kconfig `BLK_CMD_BUDGET_MS` and `BLK_FLUSH_BUDGET_MS`. `reap` enforces them at least once per slice.
 const IO_TIMEOUT_US: u64 = azos_limits::BLK_CMD_BUDGET_MS as u64 * 1000;
@@ -135,6 +135,10 @@ struct Dev {
     flbas: u8,
     /// The page a log is read into: CPU and bus address.
     log: (usize, u64),
+    /// The page Identify is read into after a reset.
+    again: (usize, u64),
+    /// The disk that was brought up.
+    identity: proto::Identity,
     /// RTD3 Entry Latency from Identify, microseconds (0: not reported): shutdown's wait for `CSTS.SHST`.
     rtd3e_us: u32,
     /// Sectors one command carries: slot size, MDTS, 65536 (NLB is 16 bits).
@@ -178,6 +182,8 @@ const DEV_ZERO: Dev = Dev {
     own_erase: None,
     flbas: 0,
     log: (0, 0),
+    again: (0, 0),
+    identity: proto::Identity::NONE,
     rtd3e_us: 0,
     max_sectors: 0,
     asq: 0,
@@ -498,14 +504,26 @@ impl Dev {
         if self.weighted && self.urgent != Some(q) { proto::QueuePriority::Medium } else { proto::QueuePriority::Urgent }
     }
 
-    /// Identify `cns` of `nsid` into `out`, by the page at `(va, pa)`. Bring-up only: no command uses it.
-    fn identify(&mut self, (va, pa): (usize, u64), nsid: u32, cns: u8, what: &'static str, out: &mut [u8; PAGE]) -> Result<(), NvmeError> {
+    /// Identify `cns` of `nsid`, by the page at `(va, pa)`, which no other command uses: at bring-up, and after a reset. `out` gets
+    /// the first `N` bytes, copied once: the controller may still write the page.
+    fn identify<const N: usize>(&mut self, (va, pa): (usize, u64), nsid: u32, cns: u8, what: &'static str, out: &mut [u8; N]) -> Result<(), NvmeError> {
+        const { assert!(N <= PAGE) };
         for_device(self.dma, va, PAGE, Direction::FromDevice);
         self.admin(|cid| proto::identify(cid, nsid, cns, pa), what)?;
         for_cpu(self.dma, va, PAGE, Direction::FromDevice);
-        // SAFETY: `va` is a whole page the controller just filled.
-        unsafe { core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), PAGE) };
+        // SAFETY: `va` is a whole page of ours the controller filled, `N` is no more than it, and `out` is not in it.
+        unsafe { core::ptr::copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), N) };
         Ok(())
+    }
+
+    /// After a reset: is this the disk that was brought up?
+    fn same_disk(&mut self) -> Result<bool, NvmeError> {
+        let (page, nsid, was) = (self.again, self.nsid, self.identity);
+        let mut id = [0u8; proto::IDENTITY_BYTES];
+        self.identify(page, 0, proto::CNS_CONTROLLER, "identify controller", &mut id)?;
+        let serial = proto::serial_number(&id);
+        self.identify(page, nsid, proto::CNS_NAMESPACE, "identify namespace", &mut id)?;
+        Ok(proto::Identity::of(serial, proto::namespace_ids(&id), proto::decode_namespace(&id)) == was)
     }
 
     /// Hand the controller its power transition table, by the page at `(va, pa)`. Bring-up only. A controller that refuses it runs without.
@@ -662,6 +680,11 @@ pub fn irq_mode() -> bool {
 /// `(interrupts taken, waits that slept)` of the boot disk.
 pub fn irq_counts() -> (u32, u32) {
     boot().map_or((0, 0), |c| (c.irq_taken.load(Ordering::Relaxed), c.irq_slept.load(Ordering::Relaxed)))
+}
+
+/// Waits that ended before their interrupt ([`IrqWatch::late`]).
+pub fn irq_late() -> u32 {
+    boot().map_or(0, |c| c.irq_watch.late())
 }
 
 fn boot() -> Option<&'static Nvme> {
@@ -936,9 +959,11 @@ impl Nvme {
             }
         })?;
         let log_pages = crate::own_erase::ON as usize;
-        self.take_pages(dma, dma_mask, 1 + queues + log_pages, Direction::FromDevice, |i, va, pa| {
+        self.take_pages(dma, dma_mask, 2 + queues + log_pages, Direction::FromDevice, |i, va, pa| {
             if i == 0 {
                 (dev.acq, dev.acq_pa) = (va, pa);
+            } else if i == queues + 1 {
+                dev.again = (va, pa);
             } else if i > queues {
                 dev.log = (va, pa);
             } else {
@@ -975,9 +1000,9 @@ impl Nvme {
         wr32(bar, proto::REG_CC, dev.cc());
         wait_ready(bar, true, cap.ready_timeout_ms)?;
 
-        let mut id = [0u8; 4096];
         // SAFETY: written above; no command uses slot 0 yet.
         let first = unsafe { ((*self.pages.get()).slot_va[0], (*self.pages.get()).slot_pa[0]) };
+        let mut id = [0u8; PAGE];
         dev.identify(first, 0, proto::CNS_CONTROLLER, "identify controller", &mut id)?;
         let ctrl = proto::decode_controller(&id);
         let serial = proto::serial_number(&id);
@@ -1028,6 +1053,7 @@ impl Nvme {
 
         let asleep = sleep.is_some_and(|table| dev.let_sleep(first, &table));
         dev.nsid = nsid;
+        dev.identity = proto::Identity::of(serial, (nguid, eui64), ns);
         dev.lba_shift = ns.lba_shift;
         dev.flbas = ns.flbas;
         dev.capacity = capacity;
@@ -1326,7 +1352,7 @@ impl Nvme {
         }
     }
 
-    /// `CSTS.RDY` is 0. Rebuild on the same pages and skip Identify, so a finished
+    /// `CSTS.RDY` is 0. Rebuild on the same pages, for the same disk alone. Identify has a page of its own, so a finished
     /// read stays in the staging page. Late commands end `Timeout`; the others `Reset`.
     fn bring_up_again(&self, dev: &Dev, late: &Late<SLOTS>) -> Result<(), NvmeError> {
         // This copy owns the admin cursors: nothing else issues admin commands after bring-up.
@@ -1348,6 +1374,10 @@ impl Nvme {
         azos_dma::order::io_wmb();
         wr32(a.bar, proto::REG_CC, a.cc());
         wait_ready(a.bar, true, a.ready_ms)?;
+        if !a.same_disk()? {
+            azos_records::kerr!("[NVME] a different disk after the reset");
+            return Err(NvmeError::Format);
+        }
         let queues = dev.queues;
         let e = a.admin(|cid| proto::set_number_of_queues(cid, queues as u16, queues as u16), "set number of queues")?;
         let (nsq, ncq) = proto::granted_queues(e.dw0);
@@ -1777,7 +1807,7 @@ impl HwQueue for Nvme {
                 let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     self.irq_slept.fetch_add(1, Ordering::Relaxed);
-                    if self.irq_watch.silent(self.irq_taken.load(Ordering::Relaxed), || self.recovery.live() && answered()) {
+                    if self.irq_watch.silent(self.irq_taken.load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, || self.recovery.live() && answered()) {
                         azos_records::kwarn!("[NVME] {}", SILENT_DISK);
                     }
                 }

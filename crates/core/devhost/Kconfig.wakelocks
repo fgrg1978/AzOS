@@ -43,3 +43,5 @@ config POWER_DEVICE_ANSWER_MS
       answer in this time refuses the suspend (DriverBusy). The kernel refuses a call its server's
       reservation cannot meet, so the value must be above the longest relative
       deadline of a driver's reservation (1 second, RNGDRV.ELF).
+      POWER.ELF waits as long for a driver it asks, but never over 10 s, and
+      looks at the power key before each one.

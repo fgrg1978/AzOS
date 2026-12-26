@@ -5,7 +5,8 @@
 # `@break`: a major a frozen surface took for a security fix, and why.
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
 syscall	@status	provisional
-syscall	const ABI	version::Version=version::Version::new(1,5)
+syscall	const ABI	version::Version=version::Version::new(1,7)
+syscall	const ABI_NOTE	AbiNote=AbiNote{namesz:ABI_NOTE_NAME.len()as u32,descsz:4,ty:ABI_NOTE_TYPE,name:*b"AZOS\0\0\0\0",desc:ABI_VERSION}
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=2
 syscall	const ABI_NOTE_TYPE_PRE_V1	u32=1
@@ -1574,6 +1575,9 @@ ipc_msg	struct MsgDesc	repr(C) fields=16
 ipc_msg	variant CapDescError::Invalid	#0
 ipc_msg	variant CapDescError::Stale	#1
 vdso	@status	provisional
+vdso	const BASE_AT	usize=16
+vdso	const BASE_MARK	[u8;BASE_AT]=*b"\xA7AzOS vDSO base\x5C"
+vdso	const BASE_STEP	usize=32
 vdso	const HWCAP_A64_AES	u64=1<<1
 vdso	const HWCAP_A64_ALL	u64=union(&A64_BITS)
 vdso	const HWCAP_A64_ATOMICS	u64=1<<4
@@ -1765,13 +1769,13 @@ vdso	fn VdsoSlots::new	pub const fn new()->Self
 vdso	fn VdsoSlots::pick	pub fn pick(&self,word:u64)->Option<usize>
 vdso	fn VdsoSlots::place	pub fn place(&mut self,i:usize)
 vdso	fn VdsoSlots::refuse	pub fn refuse(&mut self,i:usize)
-vdso	fn adopt_base	pub fn adopt_base(prefix:&[u8])
+vdso	fn base_word	pub fn base_word()->usize
 vdso	fn is_syscall_entry_trap	pub const fn is_syscall_entry_trap(base:u64,pc:u64,nr:u64,trap_pc:u64)->bool
 vdso	fn is_vdso_base	pub const fn is_vdso_base(base:usize)->bool
 vdso	fn online_mask	pub fn online_mask(u32_at:impl Fn(usize)->u32,out:&mut[u64])->usize
 vdso	fn page_word_ok	pub const fn page_word_ok(word:u32)->bool
 vdso	fn ranges_share_a_2mib_slot	pub const fn ranges_share_a_2mib_slot(a_base:usize,a_size:usize,b_base:usize,b_size:usize,)->bool
-vdso	fn startup_base	pub fn startup_base(prefix:&[u8])->Option<usize>
+vdso	fn set_base	pub fn set_base(base:usize)
 vdso	fn syscall_entry	pub fn syscall_entry(nr:u64)->usize
 vdso	fn syscall_entry_at	pub const fn syscall_entry_at(base:usize,nr:u64)->usize
 vdso	fn user_base	pub fn user_base()->usize
@@ -1779,6 +1783,7 @@ vdso	fn vdso_is_below_ram	pub const fn vdso_is_below_ram(ram_base:usize)->bool
 vdso	fn vdso_shares_a_2mib_slot_with	pub const fn vdso_shares_a_2mib_slot_with(device_base:usize,device_size:usize)->bool
 vdso	fn window_slot_base	pub const fn window_slot_base(i:usize)->usize
 vdso	fn window_slots_of	pub const fn window_slots_of(base:usize,size:usize)->u128
+vdso	offset BaseWord.base	BASE_AT&&core::mem::align_of::<BaseWord>()==BASE_STEP
 vdso	offset VdsoData._pad	azos_abi::vdso::VDSO_ONLINE_MASK_LEN_OFFSET+4
 vdso	offset VdsoData.abi_version	azos_abi::vdso::VDSO_ABI_VERSION_OFFSET
 vdso	offset VdsoData.clock	azos_abi::vdso::VDSO_CLOCK_WORDS_OFFSET
@@ -1910,7 +1915,7 @@ abi_types	const Prot::READ_WRITE	Self=Self(1|2)
 abi_types	const Prot::WRITE	Self=Self(2)
 abi_types	const RECOMPUTABLE_MEMORY	u8=6
 abi_types	const SIGNER_OPS	u64=1<<op::GENERATE|1<<op::PUBLIC|1<<op::SIGN
-abi_types	const SSH_OPS	u64=SIGNER_OPS|1<<op::LOGIN_REPORT|1<<op::LOGIN_GRANT|1<<op::LOGIN_DROP|1<<op::LOGIN_PROVE|1<<op::KEX_COOKIE|1<<op::SIGN_KEX
+abi_types	const SSH_OPS	u64=SIGNER_OPS|1<<op::LOGIN_REPORT|1<<op::LOGIN_GRANT|1<<op::LOGIN_DROP|1<<op::LOGIN_PROVE|1<<op::KEX_COOKIE|1<<op::SIGN_KEX|1<<op::LOGIN_CONFIRM
 abi_types	const STOP_WITHDRAW	u64=2
 abi_types	const StopReason::DEADLINE	Self=Self(5)
 abi_types	const StopReason::LAST	u16=7
@@ -1957,6 +1962,7 @@ abi_types	const op::GENERATE	u64=1
 abi_types	const op::IMPORT	u64=2
 abi_types	const op::KEX_COOKIE	u64=16
 abi_types	const op::LOGIN	u64=11
+abi_types	const op::LOGIN_CONFIRM	u64=24
 abi_types	const op::LOGIN_DROP	u64=14
 abi_types	const op::LOGIN_GRANT	u64=13
 abi_types	const op::LOGIN_PROVE	u64=15
@@ -2241,6 +2247,7 @@ abi_power	const POLICY_STATE_IDLE_DEPTH	u64=5
 abi_power	const POLICY_STATE_MODE	u64=0
 abi_power	const POLICY_STATE_POWER_KEY	u64=8
 abi_power	const POLICY_STATE_RATE_LIMIT	u64=4
+abi_power	const POLICY_STATE_WATCHDOG	u64=9
 abi_power	const POLICY_STATS_APPLIED	u64=2
 abi_power	const POLICY_STATS_BY_REASON_BASE	u64=0x20
 abi_power	const POLICY_STATS_CHANGES	u64=1
@@ -2267,14 +2274,19 @@ abi_power	const SUSPEND_REFUSED_DRIVER_BUSY	u32=16
 abi_power	const SUSPEND_REFUSED_EFFECT_LIVE	u32=14
 abi_power	const SUSPEND_REFUSED_ENTER_FAILED	u32=10
 abi_power	const SUSPEND_REFUSED_FREEZE_FAILED	u32=7
+abi_power	const SUSPEND_REFUSED_GUEST_RUNS	u32=18
 abi_power	const SUSPEND_REFUSED_IN_PROGRESS	u32=12
 abi_power	const SUSPEND_REFUSED_NO_ACPI_S3	u32=4
 abi_power	const SUSPEND_REFUSED_NO_FIRMWARE	u32=2
 abi_power	const SUSPEND_REFUSED_NO_FREEZER	u32=11
 abi_power	const SUSPEND_REFUSED_NO_RESUME_ENTRY	u32=3
 abi_power	const SUSPEND_REFUSED_NO_WAKE_SOURCE	u32=6
+abi_power	const SUSPEND_REFUSED_PROVENANCE	u32=17
 abi_power	const SUSPEND_REFUSED_SAVE_FAILED	u32=9
 abi_power	const SUSPEND_REFUSED_WAKE_PENDING	u32=15
+abi_power	const WATCHDOG_HARDWARE	u64=1
+abi_power	const WATCHDOG_NONE	u64=0
+abi_power	const WATCHDOG_SIMULATED	u64=2
 abi_power	fn policy_sel	pub const fn policy_sel(kind:u32,unit:u32,index:u32)->u32
 abi_power	fn policy_sel_parts	pub const fn policy_sel_parts(sel:u32)->(u32,u32,u32)
 abi_sensor	@status	report
@@ -2771,6 +2783,7 @@ libsys	fn TaskPage::sensor	pub fn sensor(&self,instance:u32,out:&mut[u8])->Optio
 libsys	fn TaskPage::user_va_top	pub fn user_va_top(&self)->Option<u64>
 libsys	fn abi_matches	pub fn abi_matches()->bool
 libsys	fn accept	pub fn accept()->Option<Request> | pub fn accept(listener:impl Names<NetListener>)->Result<Cap<NetStream>,NetError>
+libsys	fn accept_from	pub fn accept_from(listener:impl Names<NetListener>)->Result<(Cap<NetStream>,u64),NetError>
 libsys	fn accept_msg	pub fn accept_msg(msg:&mut MsgDesc)->Result<Option<u64>,IpcError>
 libsys	fn accept_msg_poll	pub fn accept_msg_poll(msg:&mut MsgDesc)->Result<Option<u64>,IpcError>
 libsys	fn accept_msg_poll_taking	pub fn accept_msg_poll_taking(msg:&mut MsgDesc,caps:u8)->Result<Option<u64>,IpcError>
@@ -2779,7 +2792,6 @@ libsys	fn acquire	pub fn acquire(shm:impl Names<Shm>)->Result<Region,MemError>
 libsys	fn address	pub fn address()->Result<u32,NetError>
 libsys	fn adopt	pub fn adopt(handle:azos_abi::cap::HandleWord,end:End)->Option<PipeEnd>
 libsys	fn adopt_role	pub fn adopt_role(handle:azos_abi::cap::HandleWord,role:azos_abi::ushell::Role)->Option<PipeEnd>
-libsys	fn adopt_vdso	pub unsafe fn adopt_vdso(a1:usize)
 libsys	fn append	pub fn append(file:CapRef<'_,File,impl Has<Write>>,buf:&[u8])->Result<usize,IoError>
 libsys	fn authority	pub fn authority()->Option<CapRef<'static,Net>>
 libsys	fn azos_cap_close	pub extern "Rust" fn azos_cap_close(raw:azos_abi::cap::HandleWord)
@@ -2842,12 +2854,12 @@ libsys	fn frame_buffer_bytes	pub fn frame_buffer_bytes(ep:azos_abi::cap::HandleW
 libsys	fn frame_close	pub fn frame_close(ep:azos_abi::cap::HandleWord)->Result<(),u32>
 libsys	fn frame_next	pub fn frame_next(ep:azos_abi::cap::HandleWord,buf:&mut FrameBuffer)->Result<frame::Meta,u32>
 libsys	fn fsync	pub fn fsync(file:CapRef<'_,File,impl Rights>)->Result<(),IoError>
-libsys	fn futex_cmp_requeue_pi	pub fn futex_cmp_requeue_pi(cond:&AtomicU32,nr_requeue:u32,pi:&AtomicU32,expected:u32)->Result<u32,azos_abi::error::Status>
+libsys	fn futex_cmp_requeue_pi	pub fn futex_cmp_requeue_pi(cond:&AtomicU32,nr_requeue:u32,pi:&AtomicU32,expected:u32)->Result<u32,Status>
 libsys	fn futex_lock_pi	pub fn futex_lock_pi(word:&AtomicU32,timeout_ns:u64)->Result<(),Status>
-libsys	fn futex_requeue	pub fn futex_requeue(from:&AtomicU32,nr_wake:u32,to:&AtomicU32,nr_requeue:u32,expected:u32)->Result<(u32,u32),azos_abi::error::Status>
+libsys	fn futex_requeue	pub fn futex_requeue(from:&AtomicU32,nr_wake:u32,to:&AtomicU32,nr_requeue:u32,expected:u32)->Result<(u32,u32),Status>
 libsys	fn futex_trylock_pi	pub fn futex_trylock_pi(word:&AtomicU32)->Result<(),Status>
 libsys	fn futex_unlock_pi	pub fn futex_unlock_pi(word:&AtomicU32)->Result<(),Status>
-libsys	fn futex_wait_requeue_pi	pub fn futex_wait_requeue_pi(cond:&AtomicU32,expected:u32,timeout_ns:u64,pi:&AtomicU32)->Result<bool,azos_abi::error::Status>
+libsys	fn futex_wait_requeue_pi	pub fn futex_wait_requeue_pi(cond:&AtomicU32,expected:u32,timeout_ns:u64,pi:&AtomicU32)->Result<bool,Status>
 libsys	fn has_nul	pub fn has_nul(s:&[u8])->bool
 libsys	fn header	pub fn header(id:u32,level:u16,op:u16)->u64
 libsys	fn here	pub fn here()->Result<Here,FsError>
@@ -2865,7 +2877,9 @@ libsys	fn irq_bind	pub fn irq_bind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>,key:
 libsys	fn irq_unbind	pub fn irq_unbind(line:CapRef<'_,Irq>,port:CapRef<'_,Port>)->Result<(),DeviceError>
 libsys	fn join	pub fn join(ep:CapRef<'_,Endpoint>)->Result<usize,IpcError> | pub fn join(port:impl Names<NetDatagram>,group:[u8;4])->Result<(),NetError>
 libsys	fn kernel_serves	pub fn kernel_serves(kernel:azos_abi::version::Version)->bool
+libsys	fn keys_device_answer	pub fn keys_device_answer(ep:azos_abi::cap::HandleWord,user:&[u8],credential:&mut[u64;keys::BLOCK_WORDS],claim:u64,yes:bool)->Result<(),u32>
 libsys	fn keys_kex_cookie	pub fn keys_kex_cookie(ep:azos_abi::cap::HandleWord)->Result<[u8;keys::COOKIE_BYTES],u32>
+libsys	fn keys_login_confirm	pub fn keys_login_confirm(ep:azos_abi::cap::HandleWord,user:&[u8],order:[u64;2],credential:&mut[u64;keys::BLOCK_WORDS])->Result<(),u32>
 libsys	fn keys_login_drop	pub fn keys_login_drop(ep:azos_abi::cap::HandleWord,end_session:bool)->Result<(),u32>
 libsys	fn keys_login_grant	pub fn keys_login_grant(ep:azos_abi::cap::HandleWord,user:&[u8])->Result<u64,u32>
 libsys	fn keys_login_prove	pub fn keys_login_prove(ep:azos_abi::cap::HandleWord,user:&[u8],key:&[u8;32],session_id:&[u8;32],signature:&[u8;64])->Result<(),u32>
@@ -3291,7 +3305,7 @@ libsys	use azos_rt_core::Name	re-export
 libsys	use azos_rt_core::futex	re-export
 libsys	use azos_rt_core::invoke	re-export
 libsys	use azos_rt_core::invoke_args	re-export
-libsys	use azos_rt_core::invoke_desc	re-export
+libsys	use azos_rt_core::invoke_desc_values	re-export
 libsys	use azos_rt_core::invoke_name	re-export
 libsys	use azos_rt_core::invoke_reads	re-export
 libsys	use azos_rt_core::invoke_values	re-export
@@ -3310,6 +3324,7 @@ libsys	use azos_rt_core::startup::startup_at	re-export
 libsys	use caps::CapInfo	re-export
 libsys	use checked::Name	re-export
 libsys	use checked::invoke_args	re-export
+libsys	use checked::invoke_desc_values	re-export
 libsys	use checked::invoke_name	re-export
 libsys	use checked::invoke_reads	re-export
 libsys	use checked::invoke_values	re-export
@@ -3324,6 +3339,12 @@ libsys	use net::SOCKADDR_LEN	re-export
 libsys	use net::SOCK_RECV_MAX	re-export
 libsys	use net::SockAddr	re-export
 libsys	use net::SocketKind	re-export
+libsys	use pi_word::futex_cmp_requeue_pi	re-export
+libsys	use pi_word::futex_lock_pi	re-export
+libsys	use pi_word::futex_requeue	re-export
+libsys	use pi_word::futex_trylock_pi	re-export
+libsys	use pi_word::futex_unlock_pi	re-export
+libsys	use pi_word::futex_wait_requeue_pi	re-export
 libsys	use pure::*	re-export
 libsys	use rv32::*	re-export
 libsys	use task_page::TaskPage	re-export
@@ -3351,15 +3372,16 @@ libsys	variant Revoked::Pending	#1
 libsys	variant Sleep::Overrun	#1
 libsys	variant Sleep::Slept	#0
 libsys	variant Source::Calls	#0 (CapRef<'a,Endpoint>)
-libsys	variant Source::Domain	#6 (CapRef<'a,Domain>)
-libsys	variant Source::Doorbell	#4 {region:CapRef<'a,Shm>,offset:u32}
-libsys	variant Source::Lazy	#9
-libsys	variant Source::Object	#5 (CapRef<'a,Shm>)
-libsys	variant Source::Observe	#8 (CapRef<'a,Domain>)
-libsys	variant Source::Pressure	#7
-libsys	variant Source::Ring	#1 (CapRef<'a,IoRing>)
-libsys	variant Source::Timer	#2 {deadline_ns:u64}
-libsys	variant Source::TimerOn	#3 {deadline_ns:u64,interval_ns:u64,clock:ClockId,cancel_on_step:bool}
+libsys	variant Source::Domain	#7 (CapRef<'a,Domain>)
+libsys	variant Source::Doorbell	#5 {region:CapRef<'a,Shm>,offset:u32}
+libsys	variant Source::Lazy	#10
+libsys	variant Source::Object	#6 (CapRef<'a,Shm>)
+libsys	variant Source::Observe	#9 (CapRef<'a,Domain>)
+libsys	variant Source::Pressure	#8
+libsys	variant Source::Ring	#2 (CapRef<'a,IoRing>)
+libsys	variant Source::Senders	#1 (CapRef<'a,Endpoint>)
+libsys	variant Source::Timer	#3 {deadline_ns:u64}
+libsys	variant Source::TimerOn	#4 {deadline_ns:u64,interval_ns:u64,clock:ClockId,cancel_on_step:bool}
 libsys	variant Stream::Console	#1 (u64)
 libsys	variant Stream::Handle	#2 (azos_abi::cap::HandleWord)
 libsys	variant Stream::Unlent	#0
@@ -3684,12 +3706,13 @@ idl	method Input.take_focus	#[op=1]fn take_focus(&mut self)->Out<FocusLease>
 idl	method Input.trusted	#[op=3]#[idempotent]fn trusted(&mut self)->Out<TrustedLease>
 idl	method Keys.derive	#[op=3]fn derive(&mut self,parent:u32,label:[u64;NAME_WORDS],policy:Policy)->Out<u32>
 idl	method Keys.destroy	#[op=10]fn destroy(&mut self,key:u32)->Out<()>
-idl	method Keys.device_answer	#[op=20]fn device_answer(&mut self,device:u64,yes:u32)->Out<()>
-idl	method Keys.first_user	#[op=18]fn first_user(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS],code:u64)->Out<u64>
+idl	method Keys.device_answer	#[op=20]fn device_answer(&mut self,device:u64,yes:u32,credential:Credential)->Out<()>
+idl	method Keys.first_user	#[op=18]fn first_user(&mut self,user:[u64;NAME_WORDS],credential:Credential,code:u64)->Out<u64>
 idl	method Keys.generate	#[op=1]fn generate(&mut self,name:[u64;NAME_WORDS],policy:Policy)->Out<u32>
 idl	method Keys.import	#[op=2]fn import(&mut self,policy:Policy,secret:[u64;BLOCK_WORDS])->Out<u32>
 idl	method Keys.kex_cookie	#[op=16]fn kex_cookie(&mut self)->Out<[u64;2]>
-idl	method Keys.login	#[op=11]fn login(&mut self,user:[u64;NAME_WORDS],credential:[u64;BLOCK_WORDS])->Out<u64>
+idl	method Keys.login	#[op=11]fn login(&mut self,user:[u64;NAME_WORDS],credential:Credential)->Out<u64>
+idl	method Keys.login_confirm	#[op=24]fn login_confirm(&mut self,order:[u64;2],credential:Credential)->Out<()>
 idl	method Keys.login_drop	#[op=14]fn login_drop(&mut self,end_session:u32)->Out<()>
 idl	method Keys.login_grant	#[op=13]fn login_grant(&mut self,user:[u64;NAME_WORDS])->Out<u64>
 idl	method Keys.login_prove	#[op=15]fn login_prove(&mut self,buf:Cap<KeyBuf>,user:[u64;NAME_WORDS])->Out<()>
@@ -3878,7 +3901,10 @@ seclog	@status	report
 seclog	body canon	d05535043b89c5c6
 seclog	const Anchor::LEN	usize=56
 seclog	const CANON_MAX	usize=CANON_HDR+PAYLOAD
+seclog	const CAUSE_DEADLINE	u8=1
+seclog	const CAUSE_STALE	u8=6
 seclog	const CLASSES	usize=32
+seclog	const Draw::ALL	[Draw;4]=[Draw::Common,Draw::Refused,Draw::RepeatedSafety,Draw::Safety]
 seclog	const EVENT_HIGH_VALUE	u8=1
 seclog	const Event::LEN	usize=60
 seclog	const FLAGS_KNOWN	u8=FLAG_HARDWARE|FLAG_DIVERGED|FLAG_UNDELETABLE
@@ -3892,9 +3918,11 @@ seclog	const Image::LEN	usize=69
 seclog	const Loss::LEN	usize=16+4*CLASSES+1
 seclog	const MSG_MAX	usize=3+6*21+2*PAYLOAD+1+64
 seclog	const PAYLOAD	usize=208
+seclog	const RULE_SAFE_STATE	u8=16
 seclog	const SURFACE	&str="seclog"
 seclog	const Seal::LEN	usize=208
 seclog	const VERDICT_ADMIT	u8=0
+seclog	const VERDICT_PLACE	u8=2
 seclog	const VERSION	u8=1
 seclog	const VERSION_OF	Version=Version::new(VERSION as u16,0)
 seclog	const kind::ANCHOR	u16=2
@@ -3919,6 +3947,7 @@ seclog	const reserved_class::OS_CONTROL	u8=20
 seclog	const reserved_class::PROCESS	u8=14
 seclog	enum Backend	repr(u8)
 seclog	enum Class	repr(u8)
+seclog	enum Draw	repr(u8)
 seclog	enum EventClass	repr(Rust)
 seclog	enum Reason	repr(u8)
 seclog	field Anchor.backend	#0 Backend
@@ -3978,6 +4007,10 @@ seclog	variant Class::Microphone	=1
 seclog	variant Class::Safety	=13
 seclog	variant Class::Update	=7
 seclog	variant Class::Usb	=10
+seclog	variant Draw::Common	#0
+seclog	variant Draw::Refused	#1
+seclog	variant Draw::RepeatedSafety	#2
+seclog	variant Draw::Safety	#3
 seclog	variant EventClass::Known	#0 (Class)
 seclog	variant EventClass::Other	#1 (u8)
 seclog	variant Reason::BindingChanged	=6
@@ -4382,8 +4415,8 @@ image	const KEY_LEN	usize=SigAlg::CONFIGURED.key_len()
 image	const KEY_LEN_MAX	usize=4096
 image	const MANIFEST_MESSAGE_LEN	usize=RSIG_DOMAIN_LEN+2+4+4+32
 image	const META_KEPT_MAX	usize=256
-image	const META_RECORD_MAX_BYTES	usize=640+MOD_FLOORS_MAX*("azfloor.=4294967295\n".len()+MOD_FLOOR_NAME_MAX)+META_KEPT_MAX
-image	const META_RECORD_WORST_LEN	usize={const ONE_CHAR:[&str;5]=["format=","active_slot=","last_good=","bad_slots=","pkg_out="];const NUMBERS:[&str;23]=["seq=","boot_count=","good=","fw_version_a=","fw_version_b=","fw_version_r=","image_size_a=","image_size_b=","image_size_r=","image_crc_a=","image_crc_b=","image_crc_r=","min_fw_version=","auth_fw_version_a=","auth_fw_version_b=","sec_epoch_a=","sec_epoch_b=","min_sec_epoch=","min_key_epoch=","min_key_seq=","min_issued=","packages=","pkg_log=",];let mut n="min_mod_key_epoch=".len()+11+"crc=0x00000000\n".len();let mut i=0;while i<ONE_CHAR.len(){n+=ONE_CHAR[i].len()+2;i+=1;}i=0;while i<NUMBERS.len(){n+=NUMBERS[i].len()+11;i+=1;}n+MOD_FLOORS_MAX*("azfloor.=4294967295\n".len()+MOD_FLOOR_NAME_MAX)+META_KEPT_MAX}
+image	const META_RECORD_MAX_BYTES	usize=656+MOD_FLOORS_MAX*("azfloor.=4294967295\n".len()+MOD_FLOOR_NAME_MAX)+META_KEPT_MAX
+image	const META_RECORD_WORST_LEN	usize={const ONE_CHAR:[&str;6]=["format=","active_slot=","last_good=","bad_slots=","pkg_out=","undone="];const NUMBERS:[&str;23]=["seq=","boot_count=","good=","fw_version_a=","fw_version_b=","fw_version_r=","image_size_a=","image_size_b=","image_size_r=","image_crc_a=","image_crc_b=","image_crc_r=","min_fw_version=","auth_fw_version_a=","auth_fw_version_b=","sec_epoch_a=","sec_epoch_b=","min_sec_epoch=","min_key_epoch=","min_key_seq=","min_issued=","packages=","pkg_log=",];let mut n="min_mod_key_epoch=".len()+11+"crc=0x00000000\n".len();let mut i=0;while i<ONE_CHAR.len(){n+=ONE_CHAR[i].len()+2;i+=1;}i=0;while i<NUMBERS.len(){n+=NUMBERS[i].len()+11;i+=1;}n+MOD_FLOORS_MAX*("azfloor.=4294967295\n".len()+MOD_FLOOR_NAME_MAX)+META_KEPT_MAX}
 image	const MOD_FLOORS_MAX	usize=8
 image	const MOD_FLOOR_NAME_MAX	usize=8
 image	const ModFloor::FREE	ModFloor=ModFloor{name:[0;MOD_FLOOR_NAME_MAX],epoch:0}
@@ -4435,6 +4468,7 @@ image	const at::UID	u64=11
 image	tag azos-rsig-amod-1	domain
 image	tag azos-rsig-kern-1	domain
 image	tag azos-rsig-lpat-1	domain
+image	tag azos-rsig-reco-1	domain
 image	tag azos-rsig-ucod-1	domain
 image	tag azos.slot=	domain
 topology	@status	report
@@ -4658,6 +4692,7 @@ topology	kw target	key
 topology	kw task	key
 topology	kw telemetry	key
 topology	kw thaws	key
+topology	kw threads_apart	key
 topology	kw time_protection	key
 topology	kw time_slice_ms	key
 topology	kw timer_slack	key
@@ -4699,6 +4734,7 @@ topology	reservation personality	name
 topology	reservation place	name
 topology	reservation sec_epoch	name
 topology	reservation stop_bound_ms	name
+topology	reservation threads_apart	name
 topology	reservation tpm_anchor	name
 topology	tag AZOS-CFG-SIG-v02	domain
 topology	variant Candidate::Absent	#0
@@ -5239,10 +5275,11 @@ kconfig	CONSOLE_DEFER_BYTES	int
 kconfig	CONSOLE_FIRST_USER	bool
 kconfig	CONSOLE_LOCKDOWN	bool
 kconfig	CONSOLE_LOGIN	bool
+kconfig	CONSOLE_LOGIN_SOUND	bool
 kconfig	CONSOLE_RT_APPEND_ONLY	bool
 kconfig	CONSOLE_TX_IRQ_BUDGET	int
 kconfig	CONSOLE_TX_RING_BYTES	int
-kconfig	CONTROL_DOMAIN	?
+kconfig	CONTROL_DOMAIN	bool
 kconfig	CONTROL_TXN_TICKS	bool
 kconfig	COREUTIL_INSTANCES	int
 kconfig	CPU_HOTPLUG	bool
@@ -5363,12 +5400,15 @@ kconfig	ENTROPY_CPU_SOURCE_CREDIT	bool
 kconfig	ENTROPY_CPU_SOURCE_MIX	bool
 kconfig	ENTROPY_CPU_SOURCE_OFF	bool
 kconfig	ENTROPY_CREDITED	bool
+kconfig	ENTROPY_CREDITED_AT_BOOT	bool
 kconfig	ENTROPY_DT_SEED_CREDIT	bool
 kconfig	ENTROPY_DT_SEED_MIX	bool
 kconfig	ENTROPY_DT_SEED_OFF	bool
 kconfig	ENTROPY_EFI_SEED_CREDIT	bool
 kconfig	ENTROPY_EFI_SEED_MIX	bool
 kconfig	ENTROPY_EFI_SEED_OFF	bool
+kconfig	ENTROPY_HOLD_CONSOLE	bool
+kconfig	ENTROPY_HOLD_SCREEN	bool
 kconfig	ENTROPY_JITTER_ASSESSED	bool
 kconfig	ENTROPY_JITTER_SOURCE_CREDIT	bool
 kconfig	ENTROPY_JITTER_SOURCE_MIX	bool
@@ -5383,6 +5423,7 @@ kconfig	ENTROPY_TPM_SOURCE_CREDIT	bool
 kconfig	ENTROPY_TPM_SOURCE_MIX	bool
 kconfig	ENTROPY_TPM_SOURCE_OFF	bool
 kconfig	ENTROPY_UNSEEDED_FAIL_CLOSED	bool
+kconfig	ENTROPY_UNSEEDED_HOLD	bool
 kconfig	ENTROPY_UNSEEDED_WAIT_MS	int
 kconfig	ESTOP_DEADMAN_CHALLENGE_MS	int
 kconfig	ESTOP_DEADMAN_CONTAIN	bool
@@ -5575,6 +5616,7 @@ kconfig	IORING_MAX_PARKED	int
 kconfig	IORING_MAX_REGBUFS	int
 kconfig	IORING_MAX_SLOTS	int
 kconfig	IORING_REGBUFS	bool
+kconfig	IORING_RESERVED_SLOTS	int
 kconfig	IORING_SQPOLL	bool
 kconfig	IORING_SQ_MAX	int
 kconfig	IORING_WORKER	bool
@@ -5589,6 +5631,7 @@ kconfig	IPC_FASTPATH	bool
 kconfig	IPC_FASTPATH_RESUME	bool
 kconfig	IPC_GROUP_MAX	int
 kconfig	IPC_LABELS	bool
+kconfig	IPC_LABELS_PER_THREAD	bool
 kconfig	IPC_MSG_INLINE_WORDS	int
 kconfig	IPC_MSG_MAX_CAPS	int
 kconfig	IPC_PORT_NOTICES	bool
@@ -5641,6 +5684,8 @@ kconfig	KEYSTORE_TPM_NV_PCRS	hex
 kconfig	KEYSTORE_TPM_NV_VACUOUS_REFUSE	bool
 kconfig	KEYSTORE_TPM_POLICY_KEY	string
 kconfig	KEYSTORE_VOLUME_ROOT_PATH	string
+kconfig	KEY_RETIRE_JUDGED_EACH_BOOT	bool
+kconfig	KEY_RETIRE_NEEDS_RECOVERY	bool
 kconfig	KEY_ROTATION	bool
 kconfig	KEY_SET_MAX	int
 kconfig	KHEAP_GUARD_KTEST	bool
@@ -5787,6 +5832,7 @@ kconfig	MCP_PORT	int
 kconfig	MCP_PROPOSAL_TTL_MS	int
 kconfig	MCP_WARRANT_MAX_MS	int
 kconfig	MEASURE_LOG_MAX	int
+kconfig	MEMOBJ_RESERVED_SLOTS	int
 kconfig	MEMOBJ_RESOLVE_WAYS	int
 kconfig	MEM_KERNEL_RESERVE_KB	int
 kconfig	MICRO	bool
@@ -5826,6 +5872,7 @@ kconfig	MM_FILE_CACHE_PCT	int
 kconfig	MM_HW_DIRTY	bool
 kconfig	MM_IMMUTABLE_MAX	int
 kconfig	MM_MEMOBJ_MAX_PAGES	int
+kconfig	MM_OOM_WAIT_MS	int
 kconfig	MM_PATH_RESERVE_UNITS	int
 kconfig	MM_PRECOMMIT_RT	bool
 kconfig	MM_PRELOAD_CACHES	bool
@@ -5937,6 +5984,7 @@ kconfig	OTA_BOOT_GOOD_DELAY_S	int
 kconfig	OTA_BOOT_GOOD_STEADY_S	int
 kconfig	OTA_FLOOR_BOOTMETA	bool
 kconfig	OTA_FLOOR_TPM_NV	bool
+kconfig	OTA_FLOOR_UNREADABLE_HALT	bool
 kconfig	OTA_FLOOR_UNREADABLE_REFUSE	bool
 kconfig	OTA_FLOOR_UNREADABLE_VOLUME	bool
 kconfig	OTA_LOADER_ATTESTS_SLOT	bool
@@ -5998,6 +6046,7 @@ kconfig	PMM_ZONE_RING_PCT	int
 kconfig	PMP_REGIONS_RESERVED	int
 kconfig	PMU_USER	bool
 kconfig	PORT_DOMAIN_CHUNKS	int
+kconfig	PORT_RESERVED_SLOTS	int
 kconfig	PORT_SOURCES_MAX	int
 kconfig	PORT_SOURCE_CHUNKS	int
 kconfig	PORT_TIMER_MIN_INTERVAL_US	int
@@ -6047,6 +6096,7 @@ kconfig	PT_POOL_MARGIN	int
 kconfig	PT_POOL_PAGES	int
 kconfig	PT_PROTECTION	bool
 kconfig	PT_PROTECTION_ASKED	bool
+kconfig	PT_PROTECTION_GAP	string
 kconfig	PT_PROTECTION_SOFT	bool
 kconfig	QEMU_DEMO_GRANTS	bool
 kconfig	QEMU_DEV_KEYS	bool
@@ -6282,6 +6332,9 @@ kconfig	SECURE_BOOT_ENFORCED	bool
 kconfig	SECURITY_CONFIDENTIAL	bool
 kconfig	SECURITY_GENERAL	bool
 kconfig	SECURITY_HARDENED	bool
+kconfig	SECURITY_LEVEL_SAVED	string
+kconfig	SECURITY_PRESET_HARDENED	bool
+kconfig	SECURITY_PRESET_STATIC	bool
 kconfig	SECURITY_SEPARATION_STATIC	bool
 kconfig	SECURITY_WEAKER_A64_BTI_NEVER	bool
 kconfig	SECURITY_WEAKER_A64_E0PD_NEVER	bool
@@ -6306,22 +6359,31 @@ kconfig	SECURITY_WEAKER_CLOCK_FIRST_STEP_MAX_S	bool
 kconfig	SECURITY_WEAKER_CONSOLE_FIRST_USER	bool
 kconfig	SECURITY_WEAKER_CONSOLE_LOCKDOWN	bool
 kconfig	SECURITY_WEAKER_CONSOLE_LOGIN	bool
+kconfig	SECURITY_WEAKER_CONSOLE_LOGIN_SOUND	bool
 kconfig	SECURITY_WEAKER_CRASHDUMP	bool
 kconfig	SECURITY_WEAKER_DECISION_REFUSALS_DURABLE	bool
 kconfig	SECURITY_WEAKER_DEVICE_FAIL_CLOSED	bool
+kconfig	SECURITY_WEAKER_DMA_MASTER_NEEDS_IOMMU	bool
 kconfig	SECURITY_WEAKER_DRIVER_RESTART_PER_BOOT	bool
 kconfig	SECURITY_WEAKER_DTB_FROM_IMAGE	bool
+kconfig	SECURITY_WEAKER_EFFECT_IRREVERSIBLE_DURABLE	bool
 kconfig	SECURITY_WEAKER_ELF_REFUSE_BAD_PROPERTIES	bool
+kconfig	SECURITY_WEAKER_ELF_REFUSE_EXEC_HEADERS	bool
 kconfig	SECURITY_WEAKER_ENTROPY_OUTSIDE_CREDIT	bool
 kconfig	SECURITY_WEAKER_ENTROPY_UNSEEDED_FAIL_CLOSED	bool
+kconfig	SECURITY_WEAKER_ENTROPY_UNSEEDED_HOLD	bool
 kconfig	SECURITY_WEAKER_ESTOP_DEV_RELEASE	bool
 kconfig	SECURITY_WEAKER_EXEC_REMOVABLE_REHASH	bool
+kconfig	SECURITY_WEAKER_FIREWALL_INBOUND_DROP	bool
 kconfig	SECURITY_WEAKER_FS_PKG_DIR_RESERVED	bool
 kconfig	SECURITY_WEAKER_FW_MEM_VET	bool
 kconfig	SECURITY_WEAKER_HWBUS_AUTOBIND_TOPOLOGY	bool
 kconfig	SECURITY_WEAKER_IOMMU_IOVA_ALLOC	bool
 kconfig	SECURITY_WEAKER_IORING_BLOCK_OWN_DEADLINE	bool
 kconfig	SECURITY_WEAKER_IRQ_INTX_SHARE	bool
+kconfig	SECURITY_WEAKER_KASLR_KSTACK	bool
+kconfig	SECURITY_WEAKER_KASLR_NEVER	bool
+kconfig	SECURITY_WEAKER_KASLR_PHYSICAL	bool
 kconfig	SECURITY_WEAKER_KASLR_PRINT_SLIDE	bool
 kconfig	SECURITY_WEAKER_KASLR_REQUIRE	bool
 kconfig	SECURITY_WEAKER_KERNEL_CMDLINE_INIT	bool
@@ -6329,6 +6391,8 @@ kconfig	SECURITY_WEAKER_KEYSTORE_TPM_BOOT_CODE	bool
 kconfig	SECURITY_WEAKER_KEYSTORE_TPM_NV	bool
 kconfig	SECURITY_WEAKER_KEYSTORE_TPM_NV_AUTHORIZE	bool
 kconfig	SECURITY_WEAKER_KEYSTORE_TPM_NV_VACUOUS_REFUSE	bool
+kconfig	SECURITY_WEAKER_KEY_RETIRE_JUDGED_EACH_BOOT	bool
+kconfig	SECURITY_WEAKER_KEY_RETIRE_NEEDS_RECOVERY	bool
 kconfig	SECURITY_WEAKER_KEY_ROTATION	bool
 kconfig	SECURITY_WEAKER_KHEAP_MTE_SYNC	bool
 kconfig	SECURITY_WEAKER_KLOG	bool
@@ -6341,7 +6405,8 @@ kconfig	SECURITY_WEAKER_NET_NICQ_ETH_NAMES	bool
 kconfig	SECURITY_WEAKER_NTPD_MIN_SOURCES	bool
 kconfig	SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD	bool
 kconfig	SECURITY_WEAKER_OTA_FLOOR_TPM_NV	bool
-kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_REFUSE	bool
+kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_HALT	bool
+kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_VOLUME	bool
 kconfig	SECURITY_WEAKER_OTA_SIG_MANDATORY	bool
 kconfig	SECURITY_WEAKER_PKG_FETCH_TFTP	bool
 kconfig	SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE	bool
@@ -6350,10 +6415,12 @@ kconfig	SECURITY_WEAKER_PMM_BAD_FREE_END_DOMAIN	bool
 kconfig	SECURITY_WEAKER_PMM_BAD_FREE_HALT	bool
 kconfig	SECURITY_WEAKER_PMM_TYPE_ZONES	bool
 kconfig	SECURITY_WEAKER_PMU_USER	bool
+kconfig	SECURITY_WEAKER_PRESET_LEVEL	bool
 kconfig	SECURITY_WEAKER_QEMU_DEMO_GRANTS	bool
 kconfig	SECURITY_WEAKER_QEMU_DEV_SCENARIOS	bool
 kconfig	SECURITY_WEAKER_QOS_PARTITION_REFUSE	bool
 kconfig	SECURITY_WEAKER_RECEIPT_PROVENANCE	bool
+kconfig	SECURITY_WEAKER_RPC_HELLO_MAC1	bool
 kconfig	SECURITY_WEAKER_RV_DBCN_NEVER	bool
 kconfig	SECURITY_WEAKER_RV_MISALIGNED_KILL	bool
 kconfig	SECURITY_WEAKER_RV_ZICFILP_NEVER	bool
@@ -6361,6 +6428,9 @@ kconfig	SECURITY_WEAKER_RV_ZICFISS_NEVER	bool
 kconfig	SECURITY_WEAKER_SECURE_BOOT_ENFORCED	bool
 kconfig	SECURITY_WEAKER_SEC_LOG	bool
 kconfig	SECURITY_WEAKER_SEC_LOG_IMAGE	bool
+kconfig	SECURITY_WEAKER_SSHD_ADMIN_PASSPHRASE	bool
+kconfig	SECURITY_WEAKER_SSHD_ADMIN_PKG_ADMIT	bool
+kconfig	SECURITY_WEAKER_SSHD_ADMIN_TOOLS	bool
 kconfig	SECURITY_WEAKER_SSHD_REQUIRE_STRICT_KEX	bool
 kconfig	SECURITY_WEAKER_SSHD_SEALED_REFUSALS	bool
 kconfig	SECURITY_WEAKER_STOP_STATE_TPM	bool
@@ -6381,7 +6451,9 @@ kconfig	SECURITY_WEAKER_USB_ADMIT_WITHOUT_ROWS	bool
 kconfig	SECURITY_WEAKER_USB_APPROVE	bool
 kconfig	SECURITY_WEAKER_USB_FAULT_BAN	bool
 kconfig	SECURITY_WEAKER_USB_HID_ADMIT	bool
+kconfig	SECURITY_WEAKER_USB_HID_CONFIRM	bool
 kconfig	SECURITY_WEAKER_USB_HID_REFUSE_COMPOSITE	bool
+kconfig	SECURITY_WEAKER_USB_HID_TRUST_NAMED	bool
 kconfig	SECURITY_WEAKER_USB_MSC_MEDIUM_CHANGE	bool
 kconfig	SECURITY_WEAKER_USER_ALLOC_POISON_FREED	bool
 kconfig	SECURITY_WEAKER_USER_ALLOC_QUARANTINE_KB	bool
@@ -6409,6 +6481,7 @@ kconfig	SECURITY_WEAKER_X86_MIT_ZENBLEED_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_PKS_NEVER	bool
 kconfig	SECURITY_WEAKER_X86_SMAP_REQUIRE	bool
 kconfig	SECURITY_WEAKER_X86_SMEP_REQUIRE	bool
+kconfig	SECURITY_WEAKER_X86_UCODE_LOAD	bool
 kconfig	SECURITY_WEAKER_X86_UMIP_REQUIRE	bool
 kconfig	SEC_LOG	bool
 kconfig	SEC_LOG_DECLARATION_SEALS_PER_DAY	int
@@ -6470,12 +6543,17 @@ kconfig	SPI_MIN_SCLK_HZ	int
 kconfig	SPI_PL022	bool
 kconfig	SRV_CALL_BATCH	int
 kconfig	SSHD	bool
+kconfig	SSHD_ADMIN_PASSPHRASE	bool
+kconfig	SSHD_ADMIN_PKG_ADMIT	bool
+kconfig	SSHD_ADMIN_PKG_REMOVE	bool
+kconfig	SSHD_ADMIN_TOOLS	bool
 kconfig	SSHD_COREUTIL_EXEC	bool
 kconfig	SSHD_LOG_RETRY	bool
 kconfig	SSHD_PORT	int
 kconfig	SSHD_PROBE_WINDOW_MS	int
 kconfig	SSHD_REQUIRE_STRICT_KEX	bool
 kconfig	SSHD_SEALED_REFUSALS	bool
+kconfig	SSHD_USB_APPROVE	bool
 kconfig	SSHD_USER_SESSION	bool
 kconfig	SSHD_WORK_PAGES	int
 kconfig	STOP_STATE_TPM	bool
@@ -6489,6 +6567,7 @@ kconfig	STRUCTURE_RING3_DRIVERS	bool
 kconfig	SUP_RESTART_BURST	int
 kconfig	SUP_RESTART_INTERVAL_S	int
 kconfig	SUSPEND_FREEZER	bool
+kconfig	SUSPEND_FREEZE_MS	int
 kconfig	SUSPEND_TO_IDLE	bool
 kconfig	SUSPEND_WAKE_CLOSURE	int
 kconfig	SUSPEND_WAKE_SOURCES	int
@@ -6626,6 +6705,7 @@ kconfig	UACCESS_HOLD_BYTES	int
 kconfig	UART_16550_TX_FIFO_DEPTH	int
 kconfig	UART_BRIDGE_BASE	hex
 kconfig	UART_CONSOLE_DIVISOR	int
+kconfig	UART_CONSOLE_WIRED	bool
 kconfig	UDP_MAX_SOCKETS	int
 kconfig	UDP_RX_SLOTS	int
 kconfig	USB_ADMIT_WITHOUT_ROWS	bool
@@ -6655,6 +6735,7 @@ kconfig	USB_HID_REFUSE_COMPOSITE	bool
 kconfig	USB_HID_REPEAT_DELAY_MS	int
 kconfig	USB_HID_REPEAT_PERIOD_MS	int
 kconfig	USB_HID_RING3_WINDOW_KB	int
+kconfig	USB_HID_TRUST_NAMED	bool
 kconfig	USB_HOST	bool
 kconfig	USB_MAX_DEVICES	int
 kconfig	USB_MAX_PIPES	int
@@ -6715,13 +6796,16 @@ kconfig	USER_LTO_OTHER_OFF	bool
 kconfig	USER_LTO_OTHER_THIN	bool
 kconfig	USER_STACK_MAX_KB	int
 kconfig	USER_STACK_SIZE_KB	int
-kconfig	USE_AUTOMOTIVE	?
+kconfig	USE_ATTENDED	bool
+kconfig	USE_AUTOMOTIVE	bool
+kconfig	USE_BY_DEMAND	bool
 kconfig	USE_DESKTOP	?
-kconfig	USE_GATEWAY	?
-kconfig	USE_GENERIC	?
-kconfig	USE_INDUSTRIAL	?
-kconfig	USE_IOT_HMI	?
-kconfig	USE_ROBOT	?
+kconfig	USE_GATEWAY	bool
+kconfig	USE_GENERIC	bool
+kconfig	USE_INDUSTRIAL	bool
+kconfig	USE_IOT_HMI	bool
+kconfig	USE_MACHINE	bool
+kconfig	USE_ROBOT	bool
 kconfig	USE_SERVER	?
 kconfig	USE_WEARABLE	?
 kconfig	UUTILS_EACH	bool

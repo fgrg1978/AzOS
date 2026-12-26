@@ -15,10 +15,10 @@ pub fn row_enforced(row: &policy::AuthorityRow) -> bool {
     policy::enforced(row, LOCKDOWN)
 }
 
-/// Seed the console's capability table once, before the command loop. Lockdown mints nothing, so every checked command is refused, `reboot` and `shutdown` included. No task view: no command lists tasks.
-pub fn seed_console_authority() {
+/// Seed the console's capability table once, before the command loop. Lockdown mints nothing, so every checked command is refused, `reboot` and `shutdown` included; a `held` start that a person opened is no part of it. No task view: no command lists tasks.
+pub fn seed_console_authority(held: bool) {
     let tid = azos_sched::current_task_tid();
-    let ifaces = policy::console_seed_ifaces(LOCKDOWN);
+    let ifaces = if held { policy::HELD_SEED_IFACES } else { policy::console_seed_ifaces(LOCKDOWN) };
     if ifaces.is_empty() {
         azos_records::kwarn!(
             "[AUTHORITY] console lockdown: the power, config and ota endpoints \

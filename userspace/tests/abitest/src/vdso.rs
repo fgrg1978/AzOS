@@ -4,6 +4,16 @@
 
 use crate::*;
 
+/// The volume of a boot with `TAI.TST` signs a leap table that ends at 37 s, and the machine has a real-time clock.
+pub(crate) fn check_boot_tai() {
+    use azos_abi::time::ClockId;
+    const LEAP_NS: u64 = 37_000_000_000;
+    let read = |id| sys::clock_now(id).unwrap_or(0);
+    let (before, tai, after) = (read(ClockId::REAL), read(ClockId::TAI), read(ClockId::REAL));
+    expect_true(b"the wall clock is set", before > 1_483_228_800_000_000_000);
+    expect_true(b"TAI is UTC and 37 seconds", tai >= before + LEAP_NS && tai <= after + LEAP_NS);
+}
+
 pub(crate) fn check_vdso() {
     // Monotonicity does not catch a read of the seqlock at offset 8 instead of `uptime_ticks` at offset 16. `seq` advances by 2 per publish.
     // `uptime_ticks` (offset 16) is TICK_COUNT, one per timer interrupt. `uptime_ms` (offset 24) is one unit per millisecond. The two rates are not ordered.

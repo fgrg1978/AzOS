@@ -20,13 +20,23 @@ pub(super) static COUNTED: Step = SpinLock::new(None);
 /// Between a clone's share and its slot.
 #[cfg(test)]
 pub(super) static SHARED: Step = SpinLock::new(None);
+/// Between two holds of a walk over an object's pages.
+#[cfg(test)]
+pub(super) static LET_GO: Step = SpinLock::new(None);
 
 #[cfg(test)]
-fn step(at: &Step) {
+pub(super) fn step(at: &Step) {
     let hook = at.lock().take();
     if let Some(hook) = hook {
         hook();
     }
+}
+
+/// The table goes to whoever waits for it: a walk over an object's pages does [`RUN`] of them in one hold.
+pub(super) fn let_go(regions: SpinLockGuard<'_, MemObjTable>) {
+    drop(regions);
+    #[cfg(test)]
+    step(&LET_GO);
 }
 
 /// Page `page`, marked shared, is the object's alone again: the count of its frame goes back to "one holder", and the mark goes.
@@ -43,18 +53,57 @@ fn take_back(o: &mut MemObj, page: usize) -> bool {
     true
 }
 
-/// [`take_back`] for every page marked shared.
-pub(super) fn reclaim_sole_frames(region: &mut MemObj) {
-    #[cfg(test)]
-    SOLE_FRAME_SCANS.fetch_add(1, Ordering::Relaxed);
-    if !region.pages.any(Mark::Cow) {
-        return;
+/// The walk that takes back the pages of an object which nobody shares any more ([`take_back`]). It ends at the first one still
+/// shared: the object is shared then, whatever the marks after it say.
+pub(super) struct Settle {
+    ident: u32,
+    from: usize,
+}
+
+impl Settle {
+    pub(super) const fn new() -> Self {
+        Settle { ident: 0, from: 0 }
     }
-    for page in 0..region.page_count {
-        if region.pages.has(Mark::Cow, page) {
-            take_back(region, page);
+
+    /// Pages of `o` were taken back and more may be: let the table go and ask again. `false`: a page that is marked now is shared.
+    #[must_use = "a walk not at its end has not said whether the object is shared"]
+    pub(super) fn more(&mut self, o: &mut MemObj) -> bool {
+        #[cfg(test)]
+        SOLE_FRAME_SCANS.fetch_add(1, Ordering::Relaxed);
+        if self.ident != o.ident {
+            *self = Settle { ident: o.ident, from: 0 };
         }
+        let mut taken = 0;
+        while let Some(page) = o.pages.next(Mark::Cow, self.from).filter(|_| taken < RUN) {
+            if !take_back(o, page) {
+                break;
+            }
+            self.from = page + 1;
+            taken += 1;
+        }
+        taken != 0
     }
+}
+
+/// The table locked, and the slot of `r`, whose marks are of shared pages when `asks` says the caller needs to know.
+#[track_caller]
+pub(super) fn lock_settled(
+    r: u32, asks: impl Fn(&MemObj) -> bool,
+) -> Result<(SpinLockGuard<'static, MemObjTable>, usize), MemObjError> {
+    let mut settle = Settle::new();
+    loop {
+        let mut regions = MEMOBJS.lock();
+        let i = live_index(&regions, r)?;
+        if !asks(&regions[i]) || !settle.more(&mut regions[i]) {
+            return Ok((regions, i));
+        }
+        let_go(regions);
+    }
+}
+
+/// Every page keeps its frame for now: a mapping or the kernel names it, or a clone has counted some of them and not yet all.
+fn frames_stay(o: &MemObj) -> bool {
+    o.sharing != 0 || o.holders.iter().any(MemHolder::fixes_frames)
 }
 
 /// Break page `page` of the object `r` names out of a COW share: it gets a
@@ -62,7 +111,7 @@ pub(super) fn reclaim_sole_frames(region: &mut MemObj) {
 /// holder. `Ok(())` for a page that is not shared, which another break of it may
 /// have seen to while this one copied. `Busy` while any holder has
 /// the object mapped: the PTEs of a mapping name the old frame and a break
-/// would leave them reading it. Alloc and copy happen outside the table lock.
+/// would leave them reading it. `Busy` too while a clone of a large object is half way. Alloc and copy happen outside the table lock.
 pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     let (old, key, _held) = {
         let mut regions = MEMOBJS.lock();
@@ -74,7 +123,7 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
         if !o.pages.has(Mark::Cow, page) {
             return Ok(());
         }
-        if o.holders.iter().any(MemHolder::fixes_frames) {
+        if frames_stay(o) {
             return Err(MemObjError::Busy);
         }
         let old = o.frame(page).unwrap_or(0);
@@ -97,7 +146,7 @@ pub fn memobj_cow_break(r: u32, page: usize) -> Result<(), MemObjError> {
     let live = live_index(&regions, r).ok().filter(|&i| regions[i].generation == key);
     let still = live.filter(|&i| {
         let o = &regions[i];
-        o.frame(page) == Some(old) && o.pages.has(Mark::Cow, page) && !o.holders.iter().any(MemHolder::fixes_frames)
+        o.frame(page) == Some(old) && o.pages.has(Mark::Cow, page) && !frames_stay(o)
     });
     let Some(i) = still else {
         // Mutant `memobj-lost-break-busy`: a page another break made private is refused.
@@ -171,13 +220,7 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
         step(&SHARED);
         let claimed = claim_slot(owner_key, n, &mut pages, &spec, key, None);
         if claimed.is_err() {
-            // The source may have broken its page meanwhile: then this was the frame's last holder.
-            // Mutant `memobj-refused-clone-leaks`: the frame is nobody's.
-            pages.each_frame(&mut |g| {
-                if crate::cow::page_decref(g.pa) {
-                    crate::pmm::free_page(crate::addr::PhysAddr::new(g.pa));
-                }
-            });
+            drop_shares(&pages);
         }
         claimed
     } else {
@@ -190,9 +233,13 @@ pub fn memobj_clone(tid: u32, src: u32, owner_task: u32, perms: MemPerms) -> Res
     result
 }
 
-/// Take `tid`'s temporary reference and snapshot the frames of `src` into
+/// Take a reference that is kept for the clone in the row of `holder` and snapshot the frames of `src` into
 /// `pages`. `true`: they are shared copy-on-write. `false`: the caller copies, and
 /// the kernel's reference keeps the frames in place until [`clone_end`].
+///
+/// The table goes between two runs of pages. The first run is marked in the hold that looked at the holders, and a marked page
+/// keeps its mark until the last one has it ([`MemObj::sharing`]): nobody begins to write the object meanwhile, so the clone is
+/// the source as the last hold finds it.
 pub(super) fn clone_begin(src: u32, holder: u32, n: usize, pages: &mut PageMap) -> Result<bool, MemObjError> {
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, src)?;
@@ -209,61 +256,92 @@ pub(super) fn clone_begin(src: u32, holder: u32, n: usize, pages: &mut PageMap) 
     }
     let o = &mut regions[i];
     acquire_locked(o, holder).ok_or(MemObjError::Closed)?;
-    let writable_somewhere = o.holders.iter().any(MemHolder::may_write_frames);
-    for k in 0..n {
-        if let Some(p) = o.frame(k) {
-            pages.set_frame(k, p);
-        }
+    if let Some(hi) = holder_index(o, holder) {
+        o.holders[hi].kept += 1;
     }
-    let is_pipe = pipe_header(o).is_some();
-    if !writable_somewhere && !is_pipe && o.kind == MemKind::Anon && share_frames(o, pages, n) {
-        return Ok(true);
+    let written = o.holders.iter().any(MemHolder::may_write_frames) || pipe_header(o).is_some();
+    if !written && o.kind == MemKind::Anon {
+        o.sharing += 1;
+        let shared = each_run(regions, src, n, |o, page| {
+            // Every frame of an Anon object has a count.
+            let Some(p) = o.frame(page).filter(|&p| crate::cow::page_addref(p).is_ok()) else {
+                o.sharing -= 1;
+                return Err(MemObjError::Busy);
+            };
+            pages.set_frame(page, p);
+            o.pages.put(Mark::Cow, page, true);
+            pages.put(Mark::Cow, page, true);
+            Ok(())
+        });
+        return match shared {
+            Ok(mut regions) => {
+                regions[i].sharing -= 1;
+                Ok(true)
+            }
+            // The object ends between two holds with the Domain that clones it, or with the one that pays if nobody took it.
+            Err(e) => {
+                drop_shares(pages);
+                clone_end(src, holder, false, true);
+                Err(e)
+            }
+        };
     }
-    // Purge and swap leave an object the kernel holds.
+    // Purge, swap and a break leave the frames of an object the kernel holds.
     if acquire_locked(o, MEMOBJ_KERNEL_OWNER).is_none() {
-        let freed = holder_index(o, holder).map(|idx| drop_refs_locked(o, idx, 1));
+        let freed = drop_kept_locked(o, holder);
         drop(regions);
         if let Some(f) = freed {
             f.free();
         }
         return Err(MemObjError::Busy);
     }
+    let regions = each_run(regions, src, n, |o, page| {
+        if let Some(p) = o.frame(page) {
+            pages.set_frame(page, p);
+        }
+        Ok(())
+    })?;
+    drop(regions);
     Ok(false)
 }
 
-/// One more sharer on each of the `n` frames of `pages`, all or none; the object's pages and the clone's are then copy-on-write.
-fn share_frames(o: &mut MemObj, pages: &mut PageMap, n: usize) -> bool {
-    let shared = (0..n).take_while(|&k| pages.frame(k).is_some_and(|p| crate::cow::page_addref(p).is_ok())).count();
-    if shared == n {
-        for (k, mask) in runs(0, n) {
-            o.pages.add(Mark::Cow, k, mask);
-            pages.add(Mark::Cow, k, mask);
+/// `f` on each of the `n` pages of `src`, [`RUN`] of them in one hold of the table, the first in the caller's. The last hold is the
+/// caller's again. `Stale`: the object ended between two holds.
+fn each_run(
+    mut regions: SpinLockGuard<'static, MemObjTable>, src: u32, n: usize, mut f: impl FnMut(&mut MemObj, usize) -> Result<(), MemObjError>,
+) -> Result<SpinLockGuard<'static, MemObjTable>, MemObjError> {
+    for first in (0..n).step_by(RUN) {
+        if first != 0 {
+            let_go(regions);
+            regions = MEMOBJS.lock();
         }
-        return true;
+        let i = live_index(&regions, src)?;
+        (first..n.min(first + RUN)).try_for_each(|page| f(&mut regions[i], page))?;
     }
-    // The object holds each of them, and the table is locked.
-    (0..shared).filter_map(|k| pages.frame(k)).for_each(crate::cow::page_decref_kept);
-    false
+    Ok(regions)
 }
 
-/// Give back what [`clone_begin`] took, whichever way the clone ended. `tid` may
-/// have had no reference before (then its holder entry goes with it) or others.
+/// Give back the count a clone took on each frame of `pages`. The source may have ended or broken a page meanwhile: then this was the
+/// frame's last holder.
+/// Mutant `memobj-refused-clone-leaks`: the frame is nobody's.
+fn drop_shares(pages: &PageMap) {
+    pages.each_frame(&mut |g| {
+        if crate::cow::page_decref(g.pa) {
+            crate::pmm::free_page(crate::addr::PhysAddr::new(g.pa));
+        }
+    });
+}
+
+/// Give back what [`clone_begin`] took, whichever way the clone ended. The Domain may
+/// have let go of its other references meanwhile (then its holder entry goes with this one) or taken more.
 /// `reclaim`: a failed share left the pages marked shared with nobody.
 pub(super) fn clone_end(src: u32, holder: u32, pinned: bool, reclaim: bool) {
-    let mut regions = MEMOBJS.lock();
-    let freed = live_index(&regions, src).ok().and_then(|i| {
-        if reclaim {
-            reclaim_sole_frames(&mut regions[i]);
-        }
-        let idx = holder_index(&regions[i], holder)?;
-        Some(drop_refs_locked(&mut regions[i], idx, 1))
-    });
-    drop(regions);
-    if let Some(f) = freed {
-        f.free();
-    }
     if pinned {
         memobj_frames_unpin(src);
+    }
+    let freed = lock_settled(src, |_| reclaim).ok().and_then(|(mut regions, i)| drop_kept_locked(&mut regions[i], holder));
+    if let Some(f) = freed {
+        f.free();
     }
 }
 
@@ -272,14 +350,7 @@ pub(super) fn clone_end(src: u32, holder: u32, pinned: bool, reclaim: bool) {
 fn copy_into_new(src: &PageMap, n: usize, owner_key: u32, spec: &MemSpec, key: u32) -> Result<u32, MemObjError> {
     let mut fresh = fill(MemKind::Anon, n)?;
     for (from, to) in (0..n).filter_map(|k| Some((src.frame(k)?, fresh.frame(k)?))) {
-        // SAFETY: `from` is held live by the caller's reference, `to` is ours; one granule each.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                crate::addr::phys_to_virt(from) as *const u8,
-                crate::addr::phys_to_virt(to) as *mut u8,
-                azos_arch::PAGE_SIZE,
-            );
-        }
+        crate::pmm::copy_frame(crate::addr::PhysAddr::new(from), crate::addr::PhysAddr::new(to));
     }
     let claimed = claim_slot(owner_key, n, &mut fresh, spec, key, None);
     if claimed.is_err() {

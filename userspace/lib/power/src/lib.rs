@@ -106,6 +106,8 @@ pub const fn suspend_refusal_name(code: u32) -> &'static str {
         SUSPEND_REFUSED_EFFECT_LIVE => "effect-live",
         SUSPEND_REFUSED_WAKE_PENDING => "wake-pending",
         SUSPEND_REFUSED_DRIVER_BUSY => "driver-busy",
+        SUSPEND_REFUSED_PROVENANCE => "provenance",
+        SUSPEND_REFUSED_GUEST_RUNS => "guest-runs",
         _ => "unknown",
     }
 }

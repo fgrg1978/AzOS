@@ -309,17 +309,18 @@ fn a_twin_gets_new_names() {
 /// Mutant `install-list-without-tag`.
 #[test]
 fn list_says_the_kernels_name() {
-    use azos_drv_api::block::{DiskId, DiskName, DiskPath, IdKind};
+    use azos_drv_api::block::{DiskId, DiskName, DiskPath, DiskTag, IdKind};
+    const KEY: [u64; 2] = [3, 4];
     let sent = |name: DiskName| {
         let id_kind = if name.id.kind() == IdKind::Serial { BLANK_ID_SERIAL } else { BLANK_ID_WWN };
-        BlankDisk { name: name.digest(), id: *name.id.padded(), id_kind, id_len: name.id.as_bytes().len() as u8, ..BlankDisk::default() }
+        BlankDisk { name: name.digest(&KEY), id: *name.id.padded(), id_kind, id_len: name.id.as_bytes().len() as u8, ..BlankDisk::default() }
     };
     let serial = DiskId::serial(b"WD-1234             ").unwrap();
     let port = |port| DiskName { path: DiskPath::Pci { function: 0x118, port: Some(port) }, id: serial };
     let virtio = DiskName { path: DiskPath::Mmio(0x1000_8000), id: DiskId::wwn(&[0xAB; 8]).unwrap() };
     let said = |name: DiskName| Said(&sent(name)).to_string();
     for (name, id) in [(port(2), "serial WD-1234"), (virtio, "wwn abababababababab")] {
-        assert_eq!(said(name), format!("disk {}, {id}", name.tag()));
+        assert_eq!(said(name), format!("disk {}, {id}", DiskTag(name.digest(&KEY))));
     }
     assert_ne!(said(port(2)), said(port(3)));
     assert_eq!(Said(&BlankDisk { name: 0x1_0000_0002, ..BlankDisk::default() }).to_string(), "disk 00000003", "one that says nothing of itself");

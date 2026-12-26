@@ -161,3 +161,38 @@ azos_ktest::ktest_late! {
         Ok(())
     }
 }
+
+/// This ABI's note, one segment of code and no word for the vDSO base: what an older toolchain leaves.
+fn wordless_image() -> [u8; 208] {
+    const AT: usize = 0x20_0000 + 200;
+    let mut b = [0u8; 208];
+    b[..64].copy_from_slice(&note_image(false)[..64]);
+    b[16..18].copy_from_slice(&2u16.to_le_bytes());
+    b[24..32].copy_from_slice(&(AT as u64).to_le_bytes());
+    b[56..58].copy_from_slice(&2u16.to_le_bytes());
+    b[64..120].copy_from_slice(&note_image(false)[64..120]);
+    b[72..80].copy_from_slice(&176u64.to_le_bytes());
+    b[176..200].copy_from_slice(&note_image(false)[128..]);
+    b[120..124].copy_from_slice(&1u32.to_le_bytes());
+    b[124..128].copy_from_slice(&5u32.to_le_bytes());
+    for (word, v) in [(128, 200), (136, AT), (152, 8), (160, 8), (168, azos_arch::PAGE_SIZE)] {
+        b[word..word + 8].copy_from_slice(&(v as u64).to_le_bytes());
+    }
+    b
+}
+
+azos_ktest::ktest_late! {
+    fn an_image_without_the_vdso_word_is_told_apart() {
+        let too_old = azos_abi::error::Status::AbiVersion.to_syscall_ret();
+        let img = wordless_image();
+        match spawn_refusal(&img) {
+            Some(e @ azos_sched::spawn::SpawnError::OldBuild) if azos_syscall::spawn::refusal(e) == too_old => {}
+            Some(_) => return Err("an image without the word was refused for another reason"),
+            None => return Err("an image without the word was prepared"),
+        }
+        if azos_sched::process::exec_user(&img) != too_old {
+            return Err("an exec of an image without the word did not answer AbiVersion");
+        }
+        Ok(())
+    }
+}

@@ -155,6 +155,22 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("resv-out-of-balance") {
         azos_sched::rt::canary_resv_out_of_balance();
     }
+    // Runtime canary: a real-time booking that ends is free at once, however far its task ran ahead of its rate.
+    if canary!("rt-ended-owes-nothing") {
+        azos_sched::rt::canary_ended_owes_nothing();
+    }
+    // Runtime canary: a declared caller lends its band level to no ring-3 server.
+    if canary!("rt-lend-off") {
+        azos_sched::rt::canary_lend_off();
+    }
+    // Runtime canary: what a ring-3 server runs at a lent level is charged to nobody.
+    if canary!("rt-lend-unpaid") {
+        azos_sched::rt::canary_lend_unpaid();
+    }
+    // Runtime canary: a declared caller that wakes waits behind the ring-3 server it pays for.
+    if canary!("rt-lend-caller-queues") {
+        azos_sched::rt::canary_lend_caller_queues();
+    }
     // Runtime canary: a fair wake never takes the CPU from the running fair task.
     if canary!("fair-wake-preempt") {
         azos_sched::scheduler::fairq::canary_fair_wake_preempt();

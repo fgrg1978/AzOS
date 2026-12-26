@@ -238,13 +238,3 @@ pub(crate) unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
 pub(crate) unsafe fn syscall1(nr: u64, a0: u64) -> isize {
     syscall6(nr, a0, 0, 0, 0, 0, 0)
 }
-
-/// Descriptor-form invoke: `*desc` carries the words in and the reply out.
-///
-/// # Safety
-/// As [`invoke`], for the words `desc` carries.
-pub(crate) unsafe fn invoke_desc(handle: azos_abi::cap::HandleWord, op: u16, desc: &mut azos_abi::ipc_msg::MsgDesc) -> isize {
-    let d = desc as *mut azos_abi::ipc_msg::MsgDesc as usize;
-    // SAFETY: the caller's contract, and the descriptor is this call's for its whole length.
-    unsafe { syscall(SYS_INVOKE, [handle as usize, op as usize, d, 0, 0, 0]) }
-}

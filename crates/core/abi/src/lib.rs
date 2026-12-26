@@ -83,6 +83,7 @@ pub mod rt_levels;
 pub mod families;
 pub mod fault;
 pub mod sensor_sample;
+pub mod ssh_orders;
 pub mod syscall_nr;
 pub mod time;
 /// The kernel tracer's control call (632), classes and event ids.
@@ -101,7 +102,7 @@ pub mod version;
 /// mismatch is refused at each:
 ///
 ///  * **The loader.** `libsys` and `stdrt` carry an ELF note
-///    (`.note.azos.abi`, name `AZOS`, type [`ABI_NOTE_TYPE`], [`ABI_VERSION`]
+///    ([`ABI_NOTE`] in `.note.azos.abi`, name `AZOS`, type [`ABI_NOTE_TYPE`], [`ABI_VERSION`]
 ///    as its 4-byte descriptor). The kernel's ELF loader refuses an image of
 ///    another major, or of a newer minor than its own (`Version::serves`), and
 ///    an image built before the freeze, whose note has the type
@@ -111,7 +112,7 @@ pub mod version;
 ///  * **The vDSO.** The kernel publishes [`ABI_VERSION`] at
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
-pub const ABI: version::Version = version::Version::new(1, 5);
+pub const ABI: version::Version = version::Version::new(1, 7);
 /// [`ABI`] as the word the ELF note, the vDSO page and a
 /// package's `abi` carry ([`version::Version::to_word`]).
 pub const ABI_VERSION: u32 = ABI.to_word();
@@ -123,6 +124,18 @@ pub const ABI_NOTE_TYPE: u32 = 2;
 pub const ABI_NOTE_TYPE_PRE_V1: u32 = 1;
 /// The name of that note, with its terminating NUL.
 pub const ABI_NOTE_NAME: &[u8; 5] = b"AZOS\0";
+/// The whole note, for a static in section `.note.azos.abi`.
+#[repr(C, align(4))]
+pub struct AbiNote {
+    namesz: u32,
+    descsz: u32,
+    ty: u32,
+    name: [u8; 8],
+    desc: u32,
+}
+/// The note of a program built against this [`ABI`].
+pub const ABI_NOTE: AbiNote =
+    AbiNote { namesz: ABI_NOTE_NAME.len() as u32, descsz: 4, ty: ABI_NOTE_TYPE, name: *b"AZOS\0\0\0\0", desc: ABI_VERSION };
 /// The note type that binds a native image to a sealed system image: its
 /// descriptor is [`SYSIMAGE_NOTE_DESC_LEN`] bytes, `sha256 [u8; 32]`, `base
 /// u64`, `len u32`, `data u32`, all little-endian. The loader runs such an

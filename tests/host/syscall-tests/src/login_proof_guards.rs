@@ -143,6 +143,31 @@ fn unproved_key_login_is_refused() {
     tidy();
 }
 
+/// **With every slot taken, a proof becomes the session in the slot it is in, and the record says what the call answered.**
+///
+/// Mutant `login-admitted-without-session`.
+#[test]
+fn proof_becomes_the_session() {
+    use azos_devif::keys::report_kind::KEY;
+    let _g = serial();
+    reset();
+    let rows = table();
+    let ssh = Holder::new(0, IMAGE_X, 44, CapPerms::READ.union(CapPerms::WRITE), wire::SSH_OPS);
+    assert_eq!(prove(&rows, ssh.tid, b"alice", &ssh_proof(b"alice", b"alice", 1)), Out::ok(()));
+    assert!((0..7u32).all(|t| crate::login_proof::issue_cookie(200 + t).is_ok()));
+    let report = |tid: u32| {
+        let mark = azos_decision::total();
+        let answer = crate::keys::report_in(Some(&rows), tid, KEY, true, 0, 0, &name(b"alice"));
+        (answer, login_records(mark).iter().map(|r| r.0).collect::<Vec<_>>())
+    };
+    assert_eq!(report(207), (Out::err(outcome::DENIED), vec![REFUSE]), "a ninth task");
+    assert_eq!(report(ssh.tid), (Out::ok(()), vec![ADMIT]));
+    assert!(crate::login_proof::session(ssh.tid).is_some());
+    assert_eq!(crate::login_proof::issue_cookie(207), Err(outcome::BUSY), "the session keeps the slot");
+    drop(ssh);
+    tidy();
+}
+
 /// **A login proof names the exchange hash the kernel signed itself, over an
 /// input with the cookie it handed out, once: a client signature captured on an
 /// earlier connection is refused, shown again, its exchange signed again, its id

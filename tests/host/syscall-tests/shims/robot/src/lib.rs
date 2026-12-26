@@ -13,6 +13,9 @@ pub mod pid;
 #[path = "../../../../../../crates/domains/robot/robot/src/motor.rs"]
 pub mod motor_real;
 
+/// How often the motor table was taken with interrupts left on.
+pub use azos_sync::shim_open_holds;
+
 #[cfg(any(test, feature = "test-util"))]
 pub use motor_real::{with_motor_table_held_for_test, with_wheel_unwired_for_test};
 

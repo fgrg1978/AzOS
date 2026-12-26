@@ -66,6 +66,7 @@ fn plan_rows(view: &str) -> Vec<Row<'_>> {
                 path: b"",
                 lazy: false,
                 deferred: false,
+                unneeded: false,
             }
         })
         .collect()

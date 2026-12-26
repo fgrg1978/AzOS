@@ -5,9 +5,11 @@
 use azos_abi::cap::HandleWord;
 use azos_abi::error::Status;
 use azos_abi::invoke::{op_shape, DomainMemory, Word, INVOKE_REG_WORDS};
+use azos_abi::ipc_msg::MsgDesc;
 use azos_abi::net::{SockAddr, SOCKADDR_LEN};
+use azos_abi::syscall_nr::SYS_INVOKE;
 
-use super::invoke;
+use super::{invoke, syscall3};
 
 /// What an `invoke` answers: its value and four reply words.
 pub type Reply = (isize, [u64; 4]);
@@ -52,6 +54,14 @@ pub fn invoke_values<const OP: u16>(handle: HandleWord, w: [u64; 4]) -> Reply {
     const { assert!(fits(OP, &[]), "a word of this op names memory") };
     // SAFETY: no word of the op names memory.
     unsafe { invoke(handle, OP, w) }
+}
+
+/// The descriptor form of [`invoke_values`]: `*desc` carries the words in, more than the registers take, and the reply out.
+#[inline(always)]
+pub fn invoke_desc_values<const OP: u16>(handle: HandleWord, desc: &mut MsgDesc) -> isize {
+    const { assert!(fits(OP, &[]), "a word of this op names memory") };
+    // SAFETY: no word of the op names memory, and the descriptor is this call's for its whole length.
+    unsafe { syscall3(SYS_INVOKE, handle as u64, OP as u64, desc as *mut MsgDesc as u64) }
 }
 
 /// `invoke` of an op that reads `bytes`; `w2` and `w3` are its other words.

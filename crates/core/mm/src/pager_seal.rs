@@ -5,17 +5,26 @@ use super::*;
 /// The loader's last step on an image's pages, once their bytes are in place: `[s, e)` goes read-only and no later call unmaps, remaps or makes it writable. A fork's child inherits the seal, an exec starts a space without one.
 /// Canary `seal-ignored-canary`: the pages are protected and the range is not held.
 pub fn seal_range(r: SpaceRef, s: usize, e: usize) -> Result<(), MapError> {
+    hold_range(r, s, e).map(|_| ())
+}
+
+/// How many pages of the range are mapped, and read-only from here on.
+fn hold_range(r: SpaceRef, s: usize, e: usize) -> Result<usize, MapError> {
     {
         let mut sp = r.lock().ok_or(MapError::Full)?;
         sp.open();
-        let res = sp.seals.add(s, e);
-        if res.is_err() {
+        if let Err(why) = sp.seals.add(s, e) {
             sp.close_unused();
-            return res;
+            return Err(why);
         }
     }
-    vmm::protect_user_range(r.root(), s, e, false);
-    Ok(())
+    Ok(vmm::protect_memobj_mapping(r.root(), s, (e - s) / PAGE_SIZE, false, false))
+}
+
+/// [`seal_range`] over each range that is not empty, whose pages the loader has all mapped. False: one could not be sealed or a
+/// page of it is not there read-only, and the space must not run.
+pub fn seal_ranges(r: SpaceRef, ranges: &[(usize, usize)]) -> bool {
+    ranges.iter().all(|&(s, e)| s == e || hold_range(r, s, e) == Ok((e.wrapping_sub(s)) / PAGE_SIZE))
 }
 
 /// Does `[s, e)` touch a sealed range?

@@ -70,7 +70,7 @@ def main():
         for suite in ("gate-tools-tests", "tests/host/gate-tools-tests"):
             r = run(f"SUITE={suite}")
             check(r.returncode == 0 and r.stdout.splitlines() ==
-                  ["tools/build/gen_userspace_kconfig.py", "-B -m unittest discover -s tests/host/gate-tools-tests one"],
+                  ["tools/build/gen_userspace_kconfig.py", "tools/gate/tool_tests.py one"],
                   f"SUITE={suite} runs the Python gate-tool tests")
         for suite in ("no-such-suite", "tests/host/no-such-suite"):
             r = run(f"SUITE={suite}")

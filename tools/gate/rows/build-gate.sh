@@ -244,11 +244,12 @@ sysimage_pack_row() { # <label> <canary: 0|1>
 ci_row "sysimage: pack compare" sysimage_pack_row "sysimage: pack compare" 0
 ci_row "sysimage: pack nocompare canary" sysimage_pack_row "sysimage: pack nocompare canary" 1
 # The linker's side (tools/build/sysimage_link.py): which image a program is a client of, what a
-# program defines over the image, the two layouts.
+# program defines over the image, the two layouts, and one real link of two programs.
 sysimage_link_row() { # <label>
     local out
     printf "  %-26s" "${1}..."
-    if out="$(python3 "${REPO_ROOT}/tools/build/test_sysimage_link.py" 2>&1)"; then ok
+    if out="$(python3 "${REPO_ROOT}/tools/build/test_sysimage_link.py" 2>&1 \
+        && python3 "${REPO_ROOT}/tests/host/gate-tools-tests/test_sysimage_main.py" 2>&1)"; then ok
     else bad; printf '%s\n' "$out" | grep -E '^(FAIL|ERROR)' | sed -n '1,6p' | sed 's/^/      /'; fi
 }
 ci_row "sysimage: std client link" sysimage_link_row "sysimage: std client link"

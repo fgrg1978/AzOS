@@ -528,10 +528,8 @@ pub fn wdt_init(timeout_ms: u32) {
     let starfive_ms = hw_wdt_init(timeout_ms);
     let armed_ms = found().map(|w| (w.arm)(timeout_ms));
     #[cfg(feature = "starfive")]
-    let armed_ms = armed_ms.into_iter().chain(starfive_ms).min();
-    if let Some(ms) = armed_ms.or_else(|| cfg!(feature = "wdt-sim").then_some(timeout_ms)) {
-        azos_time::set_watchdog_armed_ms(ms);
-    }
+    let armed_ms = armed_ms.into_iter().chain(starfive_ms).filter(|&ms| ms != 0).min();
+    azos_time::set_watchdog(azos_time::watchdog::Armed::decide(armed_ms, cfg!(feature = "wdt-sim"), timeout_ms));
 }
 
 /// Armed timeout in ms. Zero while nothing is armed: QEMU, K1, before
@@ -583,7 +581,7 @@ fn wdt_disable() {
     if let Some(w) = found() {
         (w.disarm)();
     }
-    azos_time::set_watchdog_armed_ms(0);
+    azos_time::set_watchdog(azos_time::watchdog::Armed::None);
 }
 
 /// A real watchdog can be armed when a `starfive,jh7110-wdt` window is bound
@@ -668,7 +666,7 @@ pub fn wdt_counter() -> u32 { 0 }
 // `crash_counter_set`. After `OTA_BOOT_GOOD_DELAY_S` of uptime,
 // `ota_mark_boot_good` writes 0 and calls `crash_counter_reset`. A panic,
 // hang, or power loss before that leaves the incremented value for the next
-// boot. The panic handler bumps only this memory copy, for its log line,
+// boot. A panic or a fatal halt bumps only this memory copy, for its log line,
 // and writes nothing.
 //
 // No FAT32 volume means no durable copy, so the count starts at 0 each boot.
@@ -676,13 +674,13 @@ pub fn wdt_counter() -> u32 { 0 }
 use core::sync::atomic::{AtomicU32, Ordering};
 
 /// Unconfirmed-boot count in memory. Loaded from BOOTMETA `boot_count`,
-/// bumped on panic, cleared when OTA marks the boot good.
+/// bumped by a panic or a fatal halt, cleared when OTA marks the boot good.
 pub static CRASH_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Unconfirmed boots in a row that mean safe mode.
 const CRASH_BOOT_LOOP_THRESHOLD: u32 = 3;
 
-/// Bump the in-memory count. The panic handler calls this.
+/// Bump the in-memory count. A panic and a fatal halt call this, once per boot.
 ///
 /// Returns the count after the bump. At or above `CRASH_BOOT_LOOP_THRESHOLD`,
 /// the caller should enter safe mode.

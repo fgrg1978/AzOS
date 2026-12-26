@@ -611,14 +611,37 @@ pub fn power_transitions(id: &[u8; 4096], ceiling_us: u32) -> Option<[u64; POWER
     (target != 0).then_some(table)
 }
 
+/// The bytes of an Identify answer, controller or namespace, that say which disk it is: up to the end of the last `LBAF`.
+pub const IDENTITY_BYTES: usize = 384;
+
 /// `SN` of Identify Controller: ASCII, spaces after it.
-pub fn serial_number(id: &[u8; 4096]) -> [u8; 20] {
+pub fn serial_number<const N: usize>(id: &[u8; N]) -> [u8; 20] {
+    const { assert!(N >= IDENTITY_BYTES) };
     core::array::from_fn(|i| id[4 + i])
 }
 
 /// `NGUID` of Identify Namespace, bytes 104 to 119, and `EUI64`, bytes 120 to 127: zero when the namespace has none.
-pub fn namespace_ids(id: &[u8; 4096]) -> ([u8; 16], [u8; 8]) {
+pub fn namespace_ids<const N: usize>(id: &[u8; N]) -> ([u8; 16], [u8; 8]) {
+    const { assert!(N >= IDENTITY_BYTES) };
     (core::array::from_fn(|i| id[104 + i]), core::array::from_fn(|i| id[120 + i]))
+}
+
+/// Which disk a controller and its namespace say they are, and how it is formatted: what has to be the same after a reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Identity {
+    serial: [u8; 20],
+    ids: ([u8; 16], [u8; 8]),
+    format: Namespace,
+}
+
+impl Identity {
+    pub const NONE: Identity =
+        Identity { serial: [0; 20], ids: ([0; 16], [0; 8]), format: Namespace { blocks: 0, lba_shift: 0, flbas: 0, metadata_bytes: 0 } };
+
+    /// From [`serial_number`], [`namespace_ids`] and [`decode_namespace`].
+    pub const fn of(serial: [u8; 20], ids: ([u8; 16], [u8; 8]), format: Namespace) -> Identity {
+        Identity { serial, ids, format }
+    }
 }
 
 /// In 512-byte sectors, with 4 KiB pages.
@@ -636,7 +659,8 @@ pub struct Namespace {
     pub metadata_bytes: u16,
 }
 
-pub fn decode_namespace(id: &[u8; 4096]) -> Namespace {
+pub fn decode_namespace<const N: usize>(id: &[u8; N]) -> Namespace {
+    const { assert!(N >= IDENTITY_BYTES) };
     let mut sz = [0u8; 8];
     sz.copy_from_slice(&id[0..8]);
     let flbas = id[26];

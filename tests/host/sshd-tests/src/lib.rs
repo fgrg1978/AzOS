@@ -31,6 +31,8 @@ mod t_auth;
 #[cfg(test)]
 mod t_conn;
 #[cfg(test)]
+mod t_door;
+#[cfg(test)]
 mod t_faults;
 #[cfg(test)]
 mod t_kex;
@@ -40,5 +42,7 @@ mod t_packet;
 mod t_policy;
 #[cfg(test)]
 mod t_session;
+#[cfg(test)]
+mod t_wiped;
 #[cfg(test)]
 mod t_wire;

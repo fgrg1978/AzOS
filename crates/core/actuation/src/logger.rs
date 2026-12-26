@@ -132,6 +132,9 @@ pub const SAFETY_LOG_OPEN_RECOVERED: u8 = 0x24;
 /// The timer interrupt found a control loop that stood still and held the outputs for it. `action_code` is the loop in bits 0 and 1 (0 wheel, 1 enforcement, 2 flight), bit 2 the e-stop latched, bit 3 the loop's CPU took no timer interrupt either, bit 4 the CPU that judged it. `detail` is the loop's CPU in the high byte and the milliseconds it had stood below. The latch has its own `SAFETY_ESTOP` record.
 pub const SAFETY_LOOP_STALL: u8 = 0x25;
 
+/// A change of a key begins or is over ([`KeyChange`]). `action_code` is the act (`azos_decision::numbers::KeyAct`) in the low four bits and the step above them (0 begun, 1 over and made, 2 over and not made). `detail` is the user or the number of the chain's record, `payload[8..16]` the first eight bytes of a SHA-256, little-endian. A file opens with the ones not over.
+pub const SAFETY_KEY_CHANGE: u8 = 0x26;
+
 /// Graded degrade level changed. `action_code` is the new level (0 = FULL … 3 = CONTAINED). `detail` is the level replaced. Every change is recorded, CAUTIOUS and SLOW included.
 /// `SAFETY_DEGRADE` already records the one-bit arm and clear. Recording only CONTAINED would hide a slow move.
 pub const SAFETY_SEMANTIC_LEVEL: u8 = 0x06;
@@ -1157,8 +1160,8 @@ pub const LOG_DIR_PATH: &[u8] = b"/LOG";
 pub const LOG_FILE_MAGIC: &[u8; 4] = b"RBL1";
 pub const LOG_FILE_VERSION: u16 = 2;
 const _: () = assert!(LOG_FILE_VERSION < azos_abi::permit::EFFECT_RECORD_RESERVED_PERMIT);
-/// State records a file opens with, at most: the latch, the nonce floor, and the key pin ([`write_file_header`]).
-const SNAPSHOT_MAX: usize = 3;
+/// State records a file opens with, at most: the latch, the nonce floor, the key pin, and an open change of each key store ([`write_file_header`]).
+const SNAPSHOT_MAX: usize = 5;
 /// Files a boot replay reads at most. Version 2 opens with the latch, nonce floor, and key pin, so the walk ends at the first such file. Spending this bound without a snapshot cannot rule a latch out.
 pub const REPLAY_MAX_FILES: u32 = 64;
 pub const LOG_FILE_HEADER_BYTES: usize = 16;
@@ -1177,7 +1180,7 @@ pub fn logger_seed_boot_state(r: &BootReplay) {
     seed_vouch(r.vouch);
     let carried = match r.latch {
         BootLatch::Armed(action) => LATCH_SET | action as u32,
-        BootLatch::Unreadable | BootLatch::Unvouched => LATCH_SET | ESTOP_ACTION_RESTORED as u32,
+        BootLatch::Unreadable | BootLatch::Unvouched | BootLatch::NoVolume(_) => LATCH_SET | ESTOP_ACTION_RESTORED as u32,
         BootLatch::NoRecord | BootLatch::Released => 0,
     };
     LATCH_CARRY.store(carried, Ordering::Relaxed);
@@ -1213,6 +1216,7 @@ pub fn logger_shutdown() {
     STATE_OFF.store(true, Ordering::Release);
     LOG_OPEN_FAILS.store(0, Ordering::Relaxed);
     *KEY_PIN_CARRY.lock() = None;
+    logger_seed_key_changes([None; 2]);
     LATCH_CARRY.store(0, Ordering::Relaxed);
     NONCE_CARRY.store(0, Ordering::Relaxed);
     let _ = logger_flush();
@@ -2287,6 +2291,10 @@ pub use replay::*;
 mod state;
 pub use state::*;
 
+#[path = "logger_keys.rs"]
+mod keys;
+pub use keys::*;
+
 fn open_log_file(serial: u32) -> Result<(), LogStorageError> {
     let storage = current_storage()?;
     let mut guard = LOG_FILE.acquire();
@@ -2327,7 +2335,7 @@ fn open_file(serial: u32, notice_already_written: bool) -> Result<OpenLogFile, L
     Ok(OpenLogFile { handle, bytes_written: len as u32, serial, snap })
 }
 
-/// Header of session `serial`, and in the same write the state a boot must not look further back for: the latch, the nonce floor, and the key pin, one record each when set. Written whole before anything else, so [`FileScan::snapshot`] holds only when the header's count is on the medium. Returns the bytes and the push number the state was read at.
+/// Header of session `serial`, and in the same write the state a boot must not look further back for: the latch, the nonce floor, the key pin, and the open changes of keys, one record each when set. Written whole before anything else, so [`FileScan::snapshot`] holds only when the header's count is on the medium. Returns the bytes and the push number the state was read at.
 fn write_file_header(serial: u32, buf: &mut [u8; LOG_FILE_HEADER_BYTES + SNAPSHOT_MAX * LOG_RECORD_SIZE]) -> (usize, u64) {
     // Read before the carries: a push numbered below it noted its latch before it took the number, so the state below is at least that new.
     let snap = NEXT_SEQ.0.load(Ordering::SeqCst);
@@ -2358,6 +2366,9 @@ fn write_file_header(serial: u32, buf: &mut [u8; LOG_FILE_HEADER_BYTES + SNAPSHO
     }
     if let Some(pin) = *KEY_PIN_CARRY.lock() {
         put(pin.payload());
+    }
+    for change in key_changes_open().iter().flatten() {
+        put(change.payload(BEGUN));
     }
     buf[..LOG_FILE_HEADER_BYTES].fill(0);
     buf[0..4].copy_from_slice(LOG_FILE_MAGIC);

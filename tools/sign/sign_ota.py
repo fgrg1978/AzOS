@@ -25,6 +25,7 @@ The signature does NOT cover the raw image bytes. It covers a fixed manifest
     "azos-rsig-kern-1" || alg(2, LE) || fw_version(4, LE) || payload_size(4, LE)
         || sha256(image)(32)
 
+("azos-rsig-reco-1" with `--recovery`: the recovery slot takes that role alone, and no other slot takes it),
 binding the algorithm and the firmware version into the signed material. The
 OTA anti-rollback floor compares `min_fw_version` against the version inside
 the signature, never the one in the UNSIGNED 24-byte wire header
@@ -33,7 +34,7 @@ anything for a genuinely-signed old image.
 
 Usage:
     python3 tools/sign/sign_ota.py path/to/kernel.bin --fw-version 42 \\
-        [--priv tools/keys/dev_priv.bin]
+        [--recovery] [--priv tools/keys/dev_priv.bin]
 
 Outputs:
     path/to/kernel.sig  (same basename, .sig extension)
@@ -72,9 +73,9 @@ def load_key(path: Path) -> sigalg.Signer:
     return sigalg.signer(path)
 
 
-def kernel_sig(priv: sigalg.Signer, image: bytes, fw_version: int) -> bytes:
+def kernel_sig(priv: sigalg.Signer, image: bytes, fw_version: int, kind: str = "kernel") -> bytes:
     """The `.sig` file of a kernel image: the `RSIG` container."""
-    return sigalg.rsig(priv, image, fw_version)
+    return sigalg.rsig(priv, image, fw_version, kind)
 
 
 # ── Whole-system update bundle (crates/core/ota/src/update.rs) ───────────────
@@ -212,6 +213,7 @@ def main() -> int:
              "version that can never raise the anti-rollback floor, rather "
              "than an accidentally-high one).",
     )
+    p.add_argument("--recovery", action="store_true", help="sign it for the recovery slot (KERN_R.BIN), the only slot that takes it")
     p.add_argument(
         "--priv",
         type=Path,
@@ -232,7 +234,7 @@ def main() -> int:
 
     priv = load_key(args.priv)
     image = args.image.read_bytes()
-    header = kernel_sig(priv, image, args.fw_version)
+    header = kernel_sig(priv, image, args.fw_version, "recovery" if args.recovery else "kernel")
     digest = hashlib.sha256(image).digest()
 
     out = args.out
@@ -240,7 +242,7 @@ def main() -> int:
         out = args.image.with_suffix(".sig")
     out.write_bytes(bytes(header))
 
-    print(f"✓ signed {args.image} ({len(image)} bytes, fw_version={args.fw_version})")
+    print(f"✓ signed {args.image}{' for the recovery slot' if args.recovery else ''} ({len(image)} bytes, fw_version={args.fw_version})")
     print(f"  sha256 : {digest.hex()}")
     print(f"  sig out: {out} ({len(header)} bytes)")
     return 0

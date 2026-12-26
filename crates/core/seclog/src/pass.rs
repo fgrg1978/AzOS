@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The sealer's pass over the security ring. Pure, so the kernel `seclog` task and the host tests share one copy.
 //! A seal runs on the first pass, every `seal_s`, `urgent_s` after an urgent record, after a loss, and when forced.
-//! An off-period seal is urgent and draws on its own daily budget, separate from declarations. A high-value record that is not urgent, or whose budget
-//! is spent, waits `waiting_s` at most. A TPM takes at most `86400 / min(seal_s, waiting_s) + urgent_per_day + declaration_per_day` seals in a day.
+//! An off-period seal is urgent and draws on its own daily budget, separate from declarations. `Pass::left` says how much of it each kind
+//! of record gets. A high-value record that is not urgent, or whose budget is spent, waits `waiting_s` at most. A TPM takes at most `86400 / min(seal_s, waiting_s) + urgent_per_day + declaration_per_day` seals in a day.
 
 use crate::ack::{Page, CLAIMS};
 use crate::chain::Sealer;
-use crate::{kind, Event, Hash, Held, Loss, Seal, CLASSES, FLAG_DIVERGED, PAYLOAD};
+use crate::{kind, Draw, Event, Hash, Held, Loss, Seal, CLASSES, FLAG_DIVERGED, PAYLOAD};
 use azos_rings::region::record::{Envelope, Read, Ring};
 
 /// TPM indexes a boot seals to.
@@ -20,9 +20,11 @@ pub trait Hw {
     fn read(&mut self) -> Option<Hash>;
 }
 
+/// Two clocks, and a value of one is never compared with the other's.
 pub trait Host {
+    /// Runs on through a sleep: the periods, the waits and the day are time that passed for whoever reads the log.
     fn now(&self) -> u64;
-    /// [`now`](Host::now) without the time the machine was suspended.
+    /// [`now`](Host::now) without the time the machine was suspended: only for the sink's silence, since nobody beats in a sleep.
     fn awake_now(&self) -> u64;
     /// Copies, and what the cap held back, both by class, plus the subjects held most often as `(subject, count)`.
     fn tally(&self) -> ([u32; CLASSES], [u32; CLASSES], [(u32, u32); Held::SUBJECTS]);
@@ -79,10 +81,16 @@ const HW_BACKOFF_S: u64 = 1;
 /// How many passes a record may sit pending before the sealer calls it lost.
 const PENDING_PASSES: u32 = 3;
 
+/// Refusals take one in this many of the day's urgent seals at most, and as many are kept for safety records. Rounded down, so that no
+/// budget, however small, leaves less than half to the rest.
+const PART: u32 = 4;
+
 struct Candidate {
     state: Sealer,
     counter: u64,
     declaration: bool,
+    /// What its seal is charged to. `None`: a seal of the period, or a declaration's.
+    draw: Option<Draw>,
 }
 
 impl Candidate {
@@ -115,12 +123,14 @@ pub struct Pass<const LOG: usize> {
     claims: [(u64, u64); CLAIMS],
     nclaims: usize,
     last_seal: u64,
-    urgent_since: Option<u64>,
+    /// The oldest urgent record that no seal covers, by [`Draw`].
+    urgent_since: [Option<u64>; Draw::ALL.len()],
     /// A high-value record is waiting that no seal covers yet, urgent or not.
     waiting: bool,
     /// Start of the day the urgent budget is counting.
     day: u64,
-    urgent_used: u32,
+    /// The day's urgent seals so far, by [`Draw`].
+    urgent_used: [u32; Draw::ALL.len()],
     declaration_used: u32,
     sealed: bool,
     /// A declaration is waiting that no seal covers yet.
@@ -137,8 +147,9 @@ pub struct Pass<const LOG: usize> {
 }
 
 impl<const LOG: usize> Pass<LOG> {
-    /// Open a boot's pass. `flags` are copied onto each seal (`FLAG_UNDELETABLE`). `now` is the start time.
-    pub fn new(s: Sealer, flags: u8, now: u64) -> Self {
+    /// Open a boot's pass. `flags` are copied onto each seal (`FLAG_UNDELETABLE`). The periods and the sink's silence count from here, each on its own clock of `host`.
+    pub fn new(s: Sealer, flags: u8, host: &dyn Host) -> Self {
+        let now = host.now();
         Pass {
             s,
             cursor: 0,
@@ -152,10 +163,10 @@ impl<const LOG: usize> Pass<LOG> {
             claims: [(0, 0); CLAIMS],
             nclaims: 0,
             last_seal: now,
-            urgent_since: None,
+            urgent_since: [None; Draw::ALL.len()],
             waiting: false,
             day: now,
-            urgent_used: 0,
+            urgent_used: [0; Draw::ALL.len()],
             declaration_used: 0,
             sealed: false,
             uncovered: false,
@@ -165,7 +176,7 @@ impl<const LOG: usize> Pass<LOG> {
             candidate: None,
             flags,
             beat: 0,
-            beat_at: now,
+            beat_at: host.awake_now(),
         }
     }
 
@@ -175,6 +186,22 @@ impl<const LOG: usize> Pass<LOG> {
 
     pub fn sink_alive_at(&self) -> u64 {
         self.beat_at
+    }
+
+    /// May `draw` take one more of the day's `budget` of urgent seals? What is kept for safety no other record gets, and those a
+    /// program can repeat get half of it: the other half is there when a device misses its deadline.
+    fn left(&self, draw: Draw, budget: u32) -> bool {
+        let part = budget / PART;
+        let used = |d: Draw| self.urgent_used[d as usize];
+        let rest = used(Draw::Common) + used(Draw::Refused);
+        let total = rest + used(Draw::RepeatedSafety) + used(Draw::Safety);
+        total < budget
+            && match draw {
+                Draw::Common => rest < budget - part,
+                Draw::Refused => rest < budget - part && used(draw) < part,
+                Draw::RepeatedSafety => used(draw) < part / 2,
+                Draw::Safety => true,
+            }
     }
 
     /// Fold, declare, and seal when one is due or `force`d. Returns the seal record's sequence when a seal was taken.
@@ -194,10 +221,16 @@ impl<const LOG: usize> Pass<LOG> {
         if self.s.unsealed() == 0 {
             return None;
         }
+        if now.wrapping_sub(self.day) >= 86_400 * cfg.hz {
+            (self.day, self.urgent_used, self.declaration_used) = (now, [0; Draw::ALL.len()], 0);
+        }
         let since = now.wrapping_sub(self.last_seal);
         let owed = self.waiting || self.uncovered || self.candidate.is_some();
         let period = !self.sealed || since >= cfg.seal_s * cfg.hz || (owed && since >= cfg.waiting_s * cfg.hz);
-        let wanted = self.candidate.is_some() || self.uncovered || self.urgent_since.is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz);
+        let due = Draw::ALL.map(|d| self.urgent_since[d as usize].is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz));
+        // A refusal past its part wants no seal: it waits with the others that are owed one.
+        let draw = Draw::ALL.into_iter().find(|&d| due[d as usize] && self.left(d, cfg.urgent_per_day));
+        let wanted = self.candidate.is_some() || self.uncovered || draw.is_some() || due[Draw::Common as usize] || due[Draw::Safety as usize];
         if !(force || period || wanted) {
             return None;
         }
@@ -206,32 +239,40 @@ impl<const LOG: usize> Pass<LOG> {
         }
         let mut spent = None;
         if !(force || period) {
-            if now.wrapping_sub(self.day) >= 86_400 * cfg.hz {
-                (self.day, self.urgent_used, self.declaration_used) = (now, 0, 0);
-            }
             if since < cfg.urgent_s * cfg.hz {
                 return None;
             }
-            let declaration = self.candidate.as_ref().map_or(self.uncovered, |c| c.declaration);
-            let (used, budget) = if declaration {
-                (&mut self.declaration_used, cfg.declaration_per_day)
-            } else {
-                (&mut self.urgent_used, cfg.urgent_per_day)
+            // A retry is charged as its first try was.
+            let draw = match &self.candidate {
+                // One of the period or of a forced pass, tried again off its period, is charged like what was admitted.
+                Some(c) if !c.declaration => Some(c.draw.unwrap_or(Draw::Common)).filter(|&d| self.left(d, cfg.urgent_per_day)),
+                Some(_) => None,
+                // An urgent record pays for itself where the declarations have nothing left.
+                None => draw.filter(|_| !self.uncovered || self.declaration_used >= cfg.declaration_per_day),
             };
-            if *used >= budget {
-                host.note(Note::UrgentBudget);
-                return None;
-            }
+            let declaration = self.candidate.as_ref().map_or(self.uncovered && draw.is_none(), |c| c.declaration);
+            let used = match draw {
+                Some(d) => &mut self.urgent_used[d as usize],
+                None if declaration && self.declaration_used < cfg.declaration_per_day => &mut self.declaration_used,
+                None => {
+                    host.note(Note::UrgentBudget);
+                    return None;
+                }
+            };
             *used += 1;
-            spent = Some(declaration);
+            spent = Some(draw);
         }
         let seq = self.seal(hw, host, now, cfg.hz, force);
         if seq.is_none() {
             // Nothing was sealed, so this try does not spend the day's budget.
-            match spent {
-                Some(true) => self.declaration_used -= 1,
-                Some(false) => self.urgent_used -= 1,
-                None => {}
+            if let Some(draw) = spent {
+                match draw {
+                    Some(d) => self.urgent_used[d as usize] -= 1,
+                    None => self.declaration_used -= 1,
+                }
+                if let Some(c) = self.candidate.as_mut() {
+                    (c.declaration, c.draw) = (draw.is_none(), draw);
+                }
             }
         }
         seq
@@ -254,8 +295,8 @@ impl<const LOG: usize> Pass<LOG> {
                         if let Some(c) = class {
                             self.folded[c as usize] += 1;
                             self.waiting |= c.high_value();
-                            if self.urgent_since.is_none() && event.is_some_and(|e| e.urgent()) {
-                                self.urgent_since = Some(now);
+                            if let Some(e) = event.filter(Event::urgent) {
+                                self.urgent_since[e.draw() as usize].get_or_insert(now);
                             }
                         }
                     }
@@ -396,7 +437,7 @@ impl<const LOG: usize> Pass<LOG> {
 
     /// The seal being taken covers every record folded so far.
     fn covered_from_here(&mut self) {
-        (self.urgent_since, self.waiting, self.uncovered) = (None, false, false);
+        (self.urgent_since, self.waiting, self.uncovered) = ([None; Draw::ALL.len()], false, false);
     }
 
     /// Take a seal. Returns the record's sequence, or `None` while a retry is still due: nothing is published, and the failed extend keeps its counter.
@@ -408,7 +449,7 @@ impl<const LOG: usize> Pass<LOG> {
         let held = hw.and_then(|h| {
             if self.candidate.is_none() {
                 let counter = h.increment()?;
-                self.candidate = Some(Candidate { state: self.s, counter, declaration: self.uncovered });
+                self.candidate = Some(Candidate { state: self.s, counter, declaration: self.uncovered, draw: None });
                 self.covered_from_here();
             }
             self.candidate.as_ref()?.extend(h, retry)

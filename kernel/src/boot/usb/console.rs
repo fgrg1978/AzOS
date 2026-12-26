@@ -108,7 +108,7 @@ impl PortClient for Console {
         let irq = azos_arch::ARCH.disable_all();
         let mut woke = false;
         for &b in chunk.bytes() {
-            woke |= azos_console::uart::rx_push(b);
+            woke |= azos_console::uart::rx_push_line(b);
         }
         azos_arch::ARCH.restore(irq);
         if woke {

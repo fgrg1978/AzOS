@@ -38,5 +38,8 @@ fn the_default_topology_permits_no_sq_poller() {
     assert_eq!(autorun.sqpoll_idle_ms, 0);
     #[cfg(feature = "sqpoll-bench")]
     assert_eq!(autorun.sqpoll_idle_ms, 20);
-    assert!(topo.tasks().iter().filter(|t| t.name != MaybeStr::from_bytes(b"autorun")).all(|t| t.sqpoll_idle_ms == 0));
+    for row in topo.tasks().iter().filter(|t| t.name != autorun.name) {
+        let child = cfg!(all(feature = "sqpoll-bench", feature = "ipc-endpoint-canary")) && row.name.as_bytes() == b"ABICHILD.ELF";
+        assert_eq!(row.sqpoll_idle_ms, if child { 7 } else { 0 });
+    }
 }

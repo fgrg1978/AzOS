@@ -4,7 +4,7 @@
 // the tests of the far chunks have nothing to look at.
 
 use super::*;
-use crate::cap::chunk::{freed_for_tests, room_for_tests, void_is_empty_for_tests, FAR, FAR_BYTES, SLOTS};
+use crate::cap::chunk::{freed_for_tests, linked_for_tests, room_for_tests, void_is_empty_for_tests, FAR, FAR_BYTES, SLOTS};
 use crate::cap::{between_loads, caveat, Caveat, CapHandle, Caveats, Warrant, MAX_CAPS_PER_TASK};
 use crate::cap_store::{kmem_fake, KMEM_CAP_TABLE};
 
@@ -18,8 +18,8 @@ fn far(t: &Task) -> usize {
 }
 
 /// A task that kept to one chunk has one. The slots of three chunks each answer their own resource, the free ones are used again
-/// before the table grows, and each chunk is charged to the Domain and given back with it. Mutants `cap-chunk-no-charge`,
-/// `cap-chunk-no-uncharge`.
+/// before the table grows, and each chunk is charged to the Domain and given back with it: the directory names none of them then.
+/// Mutants `cap-chunk-no-charge`, `cap-chunk-no-uncharge`, `cap-chunk-still-linked`.
 #[test]
 fn table_grows_and_shrinks() {
     let _g = wguard();
@@ -43,9 +43,12 @@ fn table_grows_and_shrinks() {
         assert_eq!(far(&t), 2, "a free slot is granted before the table grows");
     }
     let (freed, _) = freed_for_tests();
+    let linked = || cap_store::with_table(t.tid, linked_for_tests);
+    assert_eq!(linked(), Some(2));
     cap_store::reset(t.tid);
     assert_eq!(charged(), 0, "the ledger of a Domain that lives on");
     assert_eq!(freed_for_tests(), (freed + 2, 0));
+    assert_eq!(linked(), Some(0));
     kmem_fake::forget(k);
     assert!(void_is_empty_for_tests());
 }
@@ -201,6 +204,7 @@ fn late_readers_find_no_heir() {
 fn directory_index_is_masked() {
     let src = include_str!("../../../../crates/core/caps/src/cap_chunk.rs");
     let body = src.split("fn chunk(&self, n: usize)").nth(1).and_then(|s| s.split("\n    }\n").next()).expect("the one reader of the directory");
-    assert!(body.contains("azos_limits::nospec::get(&self.far, far)?.load(Ordering::Acquire)"));
-    assert_eq!(src.matches(".load(Ordering::Acquire)").count() - src.matches("used.load(Ordering::Acquire)").count(), 1, "a second reader of the directory");
+    assert!(body.contains("azos_limits::nospec::get(&self.far, far)?.get()"));
+    assert_eq!(src.matches(".load(Ordering::Acquire)").count() - src.matches("used.load(Ordering::Acquire)").count(), 1, "a second load of a link");
+    assert_eq!(src.matches("self.far").count() - src.matches("self.far_made").count(), 3, "the directory is read here, grown and dropped");
 }

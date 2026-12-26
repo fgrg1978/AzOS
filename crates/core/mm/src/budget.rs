@@ -66,7 +66,7 @@ pub struct PageBudget {
     /// A reclaim storm stops at this charge.
     low: AtomicU32,
     /// `STORM_IDLE`, `STORM_OPEN` ([`PageBudget::storm_begin`]) or
-    /// `STORM_CLOSING` ([`PageBudget::storm_end`] is draining the counters).
+    /// `STORM_CLOSING` ([`PageBudget::storm_end`] is draining the counters, or a [`StormHold`] lives).
     storm: AtomicU8,
     storm_pages: AtomicU32,
     storm_out: AtomicU64,
@@ -91,6 +91,8 @@ pub struct PageBudget {
     /// Charge and high mark (`charge << 32 | high`) and aging stamp when a pass last took nothing ([`PageBudget::note_dry`]).
     dry_use: AtomicU64,
     dry_aged: AtomicU64,
+    /// Pages of the Domain in the pool or on swap while the machine has no room to store another; 0 otherwise ([`PageBudget::note_short`]).
+    short_out: AtomicU32,
     /// Time the Domain's tasks wait for memory.
     pub stall: crate::stall::Stall,
 }
@@ -149,7 +151,12 @@ pub enum RequestRefused {
     /// The growth pool cannot hold the growth: it would take frames an
     /// admitted base was promised.
     Pool,
+    /// Memory is short, and with its pages in the pool and on swap the Domain would hold more than its limit.
+    Short,
 }
+
+/// Fewer pages than this past the base are nobody's fault ([`PageBudget::over_base`]).
+pub const OVER_MARGIN: u32 = 16;
 
 const STORM_IDLE: u8 = 0;
 const STORM_OPEN: u8 = 1;
@@ -167,6 +174,16 @@ pub enum NoStorm {
     BelowHigh,
     /// A storm of this Domain is already running.
     Busy,
+}
+
+/// [`PageBudget::hold_storms`].
+#[must_use = "storms open again once it is dropped"]
+pub struct StormHold<'a>(&'a PageBudget);
+
+impl Drop for StormHold<'_> {
+    fn drop(&mut self) {
+        self.0.storm.store(STORM_IDLE, Ordering::Release);
+    }
 }
 
 /// What one reclaim storm did: the fields of its single `Rule::Compress`
@@ -242,6 +259,7 @@ impl PageBudget {
             base: AtomicU32::new(0),
             dry_use: AtomicU64::new(0),
             dry_aged: AtomicU64::new(0),
+            short_out: AtomicU32::new(0),
             stall: crate::stall::Stall::new(),
         }
     }
@@ -279,6 +297,7 @@ impl PageBudget {
     /// before given back to the pool.
     fn declare(&self, limit: u32) {
         self.dry_use.store(0, Ordering::Relaxed);
+        self.short_out.store(0, Ordering::Relaxed);
         self.limit.store(limit, Ordering::Relaxed);
         self.base.store(limit, Ordering::Relaxed);
         self.ceiling.store(0, Ordering::Relaxed);
@@ -329,6 +348,41 @@ impl PageBudget {
     pub fn note_dry(&self) {
         self.dry_aged.store(self.aged.load(Ordering::Relaxed), Ordering::Relaxed);
         self.dry_use.store(self.use_mark(), Ordering::Relaxed);
+    }
+
+    /// Pages the Domain holds past its declared base: by its charge alone, and with its `stored` pages (in the pool or on swap: each
+    /// may come back, and a restore is never refused). `tables` of the charge are page tables, which a promised page brings with it. A
+    /// Domain with no limit was promised nothing. 0 within a margin of [`OVER_MARGIN`] pages or 1/64 of the base, the larger:
+    /// a few pages are on their way at any time. The charge is read before `stored` is asked for, so a page that comes back in
+    /// between does not count twice.
+    #[must_use]
+    pub fn over_base(&self, stored: impl FnOnce() -> u32, tables: u32) -> [u32; 2] {
+        let used = self.used();
+        let base = self.base();
+        let promised = if base == 0 { 0 } else { base.saturating_add(tables) };
+        let least = OVER_MARGIN.max(base / 64);
+        [used, used.saturating_add(stored())].map(|held| match held.saturating_sub(promised) {
+            over if over < least => 0,
+            over => over,
+        })
+    }
+
+    /// Did a grant of `pages` that left the charge at `used` take the Domain past its base, its `stored` pages counted?
+    #[must_use]
+    pub fn crossed_base(&self, used: u32, pages: u32, stored: u32) -> bool {
+        let (base, held) = (self.base(), used.saturating_add(stored));
+        base != 0 && stored != 0 && held > base && held.saturating_sub(pages) <= base
+    }
+
+    /// The machine is short of frames and the last pass could store nothing: until this is told 0, a request that would take the
+    /// Domain past its limit with its `stored` pages counted is refused, while there is still a call to refuse.
+    pub fn note_short(&self, stored: u32) {
+        self.short_out.store(stored, Ordering::Relaxed);
+    }
+
+    fn refused_while_short(&self, pages: u32) -> bool {
+        let (out, limit) = (self.short_out.load(Ordering::Relaxed), self.limit());
+        out != 0 && limit != 0 && self.used().saturating_add(out).saturating_add(pages) > limit
     }
 
     fn use_mark(&self) -> u64 {
@@ -432,6 +486,11 @@ impl PageBudget {
             .map_err(|_| NoStorm::Busy)
     }
 
+    /// No storm of this Domain opens while the answer lives. `None` while one is open: ask again.
+    pub fn hold_storms(&self) -> Option<StormHold<'_>> {
+        self.storm.compare_exchange(STORM_IDLE, STORM_CLOSING, Ordering::AcqRel, Ordering::Relaxed).ok().map(|_| StormHold(self))
+    }
+
     /// Pages the open storm still has to free: the charge above `low`. `0`
     /// with no storm open, and once the charge is at or below `low`; the
     /// storm's loop runs while this is nonzero and a victim exists.
@@ -493,6 +552,10 @@ impl PageBudget {
         let prev = self.used.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |u| Some(u.saturating_add(pages)));
         let next = prev.unwrap_or(u32::MAX).saturating_add(pages);
         self.peak.fetch_max(next, Ordering::Relaxed);
+        // What came back is in the charge now. A table charged this way only makes the count lenient until the next pass.
+        if self.short_out.load(Ordering::Relaxed) != 0 {
+            let _ = self.short_out.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |out| Some(out.saturating_sub(pages)));
+        }
     }
 
     /// Charge `pages`, all or nothing. `false` and nothing charged past a nonzero limit.
@@ -527,10 +590,14 @@ impl PageBudget {
 
     /// Charge one request (`mmap`, `brk`), all or nothing. Past the limit the
     /// limit grows to hold it, up to the ceiling, when `may_grow` (a real-time
-    /// or locked Domain never grows). The growth is taken from the growth pool
+    /// or locked Domain never grows). While memory is short, what the Domain has stored counts too
+    /// ([`note_short`](Self::note_short)). The growth is taken from the growth pool
     /// and is never a page more than the request. Other charges stay within
     /// the limit as it stands.
     pub fn charge_request(&self, pages: u32, may_grow: bool) -> Result<Granted, RequestRefused> {
+        if self.refused_while_short(pages) {
+            return Err(RequestRefused::Short);
+        }
         if self.charge(pages) {
             return Ok(Granted::Within);
         }

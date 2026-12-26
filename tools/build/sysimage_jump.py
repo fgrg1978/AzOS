@@ -7,11 +7,14 @@ The kernel moves the image and the program apart, so no instruction of one may h
 jump is a stub of a few instructions beside its caller and a slot, one 8-byte word that holds the address it goes to. The
 slot is an ordinary absolute relocation, so the link leaves a relative relocation for it and the kernel adds how far
 the target moved. A stub may be a function's address in the program, so it starts with the ISA's landing pad.
+A slot may only hold the address of a landing pad. A function without one is reached through a landing: a pad and a direct
+branch, in the same part as the function.
 
-    jump_object(isa, machine_flags, jumps, code, slots, properties) -> bytes of an ELF64 relocatable object
+    jump_object(isa, machine_flags, jumps, code, slots, properties, landings) -> bytes of an ELF64 relocatable object
 
 `jumps` is a list of `(name, target, name_weak, target_weak)`. Stub `i` is alone in the section `<code>.<i>` and its slot
-in `<slots>.<i>`, so `--gc-sections` drops the ones nothing uses.
+in `<slots>.<i>`, so `--gc-sections` drops the ones nothing uses. `landings` is a list of `(name, target)`, each alone in
+`<code>.land.<i>`, for an ISA of `LANDINGS`.
 """
 import struct
 
@@ -33,9 +36,15 @@ ISAS = {
     "x86_64": (0x3E, 1, bytes.fromhex("f30f1efa" "ff2500000000") + b"\xcc" * 6, ((6, 2, -4, None),)),
 }
 STUB = 16
+# The landing and its relocation against the target `(offset, type, addend)`, for an ISA whose compiler gives the C entry
+# `main` of a Rust program no pad. LLVM puts `endbr64` in every global function of x86_64; riscv64 text is not guarded.
+LANDINGS = {
+    # bti c; b target
+    "aarch64": (struct.pack("<II", 0xD503245F, 0x14000000), (4, 282, 0)),
+}
 
 
-def jump_object(isa, flags, jumps, code, slots, properties=b""):
+def jump_object(isa, flags, jumps, code, slots, properties=b"", landings=()):
     machine, abs64, body, relocs = ISAS[isa]
     names, strings = bytearray(b"\0"), bytearray(b"\0")
     sections, blobs = [[0] * 10], [b""]
@@ -55,6 +64,13 @@ def jump_object(isa, flags, jumps, code, slots, properties=b""):
     first = 1 + 2 * len(jumps)
     relas = []
     label = {}
+
+    def symbol_of(target, weak=False):
+        if target not in label:
+            label[target] = first + len(outer)
+            outer.append(struct.pack("<IBBHQQ", text(strings, target), WEAK if weak else GLOBAL, 0, 0, 0, 0))
+        return label[target]
+
     for i, (name, target, name_weak, target_weak) in enumerate(jumps):
         c = section(f"{code}.{i}", SHT_PROGBITS, ALLOC | EXEC, body, align=STUB)
         s = section(f"{slots}.{i}", SHT_PROGBITS, ALLOC | WRITE, bytes(8))
@@ -62,13 +78,15 @@ def jump_object(isa, flags, jumps, code, slots, properties=b""):
         symbols.append(struct.pack("<IBBHQQ", text(strings, f".Ljump{i}"), LOCAL, 0, c, 4, 0))
         slot = len(symbols) - 2
         outer.append(struct.pack("<IBBHQQ", text(strings, name), (WEAK if name_weak else GLOBAL) | FUNC, 0, c, 0, STUB))
-        t = label.get(target)
-        if t is None:
-            t = label[target] = first + len(outer)
-            outer.append(struct.pack("<IBBHQQ", text(strings, target), WEAK if target_weak else GLOBAL, 0, 0, 0, 0))
+        t = symbol_of(target, target_weak)
         relas.append((c, f".rela{code}.{i}", b"".join(
             struct.pack("<QQq", at, (slot + 1 if near is not None else slot) << 32 | kind, add) for at, kind, add, near in relocs)))
         relas.append((s, f".rela{slots}.{i}", struct.pack("<QQq", 0, t << 32 | abs64, 0)))
+    for i, (name, target) in enumerate(landings):
+        body, (at, kind, add) = LANDINGS[isa]
+        c = section(f"{code}.land.{i}", SHT_PROGBITS, ALLOC | EXEC, body)
+        outer.append(struct.pack("<IBBHQQ", text(strings, name), GLOBAL | FUNC, 0, c, 0, len(body)))
+        relas.append((c, f".rela{code}.land.{i}", struct.pack("<QQq", at, symbol_of(target) << 32 | kind, add)))
     if properties:
         section(".note.gnu.property", SHT_NOTE, ALLOC, properties)
     strtab_at = len(sections) + len(relas) + 1

@@ -38,3 +38,22 @@ fn infer_rows_have_own_badges() {
     assert!(a != 0 && b != 0 && a != b, "a {a}, b {b}");
     assert_eq!((started(&topo, 1), started(&topo, 2)), (a, b), "a restart is the same client");
 }
+
+#[test]
+fn infer_plan_context_limit() {
+    use azos_topology::{parse_caps, parse_sched, AdmissionError};
+    let limit = azos_limits::INFSRV_CONTEXTS;
+    let sched = b"[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fair\"\n";
+    let call = "{ kind = \"endpoint\", target = \"endpoint.infer\", perm = \"w\" }";
+    for clients in [limit, limit + 1] {
+        let mut plan = String::from("format = 1\n[task.SRV.ELF]\ncaps = [ { kind = \"endpoint\", target = \"endpoint.infer\", perm = \"r\" } ]\n");
+        for i in 0..clients {
+            plan.push_str(&format!("[task.C{i}.ELF]\ncaps = [ {call}, {call} ]\n"));
+        }
+        let mut topo = Topology::empty();
+        parse_sched(sched, &mut topo).unwrap();
+        parse_caps(plan.as_bytes(), &mut topo).unwrap();
+        let expected = if clients == limit { Ok(()) } else { Err(AdmissionError::TooManyInferClients { clients, limit }) };
+        assert_eq!(topo.admission_check(), expected);
+    }
+}

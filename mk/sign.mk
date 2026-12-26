@@ -8,6 +8,7 @@
 #   make sign-pkg PKG=<dir>/package.toml [SIGN_KEY=..]  build, sign and check one package: $(AZOS_OUT)/pkg/<dir>.azpkg
 #   make sign-index PKGS="a.azpkg ..." SERIAL=<n>       the signed index of a package source: $(AZOS_OUT)/pkg/INDEX.AZX
 #   make sign-kernel KERNEL=<file> VERSION=<n>          <file>.sig
+#   make sign-recovery KERNEL=<file> VERSION=<n>        the same for the recovery slot, the only slot that takes it
 #   make sign-update FROM=<dir> VERSION=<n> EPOCH=<n>   the update of a whole system: $(AZOS_OUT)/pkg/UPDATE.AZU
 #
 # SIGN_KEY is outside the tree by default. A device takes a package only from a key that its signed topology names.
@@ -18,7 +19,7 @@ UPDATE_KEY ?= tools/keys/dev_priv.bin
 AZPKG    := python3 tools/image/azpkg.py
 PKG_FILE  = $(PKG_OUT)/$(notdir $(patsubst %/,%,$(dir $(abspath $(PKG))))).azpkg
 
-.PHONY: keys sign-key sign-pkg sign-index sign-kernel sign-update
+.PHONY: keys sign-key sign-pkg sign-index sign-kernel sign-recovery sign-update
 keys:
 	python3 tools/sign/gen_test_key.py
 	python3 tools/sign/gen_dev_key.py
@@ -43,10 +44,12 @@ sign-index:
 	@mkdir -p $(PKG_OUT)
 	$(AZPKG) index --key $(SIGN_KEY).priv --serial $(SERIAL) -o $(PKG_OUT)/INDEX.AZX $(PKGS)
 
-sign-kernel:
-	@test -n "$(KERNEL)" && test -n "$(VERSION)" || { echo "usage: make sign-kernel KERNEL=<file> VERSION=<n> [UPDATE_KEY=<file>]"; exit 2; }
+sign-kernel: SIGN_ROLE =
+sign-recovery: SIGN_ROLE = --recovery
+sign-kernel sign-recovery:
+	@test -n "$(KERNEL)" && test -n "$(VERSION)" || { echo "usage: make $@ KERNEL=<file> VERSION=<n> [UPDATE_KEY=<file>]"; exit 2; }
 	@test -f "$(UPDATE_KEY)" || { echo "no key $(UPDATE_KEY): make keys makes the development one"; exit 2; }
-	python3 tools/sign/sign_ota.py $(KERNEL) --fw-version $(VERSION) --priv $(UPDATE_KEY) --out $(KERNEL).sig
+	python3 tools/sign/sign_ota.py $(KERNEL) $(SIGN_ROLE) --fw-version $(VERSION) --priv $(UPDATE_KEY) --out $(KERNEL).sig
 
 # FROM has KERN.BIN, CAPS.TOM, CAPS.SIG, SCHED.TOM and CONFIG.INI, and CONFIG.SIG and the programs (*.ELF) when they change.
 sign-update:

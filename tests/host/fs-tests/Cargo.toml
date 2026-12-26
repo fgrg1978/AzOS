@@ -23,6 +23,8 @@ sync-without-flush-canary = ["azos_drv_api/sync-without-flush-canary"]
 # a flush (`durability_table`'s `*_follows_blk_fua` rows, gate row
 # "fs: BLK_FUA off").
 blk-fua-off = ["azos_limits/blk-fua-off"]
+# Kconfig FS_CHECK_FAILED_REFUSE on (`damaged_stick_is_refused`).
+check-failed-refuse = ["azos_limits/check-failed-refuse"]
 fua-silently-dropped-canary = ["azos_drv_api/fua-silently-dropped-canary"]
 # A partition table on a disk of 4 KiB logical blocks is read in 512-byte units
 # (`a_4kn_disk_has_the_partitions_of_its_own_table` goes red).

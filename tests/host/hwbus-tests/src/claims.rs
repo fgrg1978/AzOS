@@ -3,13 +3,13 @@
 //! Who holds a device's ring-3 claims: one DMA owner per device, the tasks that mapped its registers, and what the other
 //! members of an isolation group must show before one task binds the group.
 
-use super::{pci, rules, virtio, Fake, Recorder, ALL};
+use super::{checked_bus, pci, rules, virtio, Fake, Recorder, ALL};
 use azos_hwbus::*;
 
 const A: u64 = 0x1000_2000;
 
 fn three(policy: Policy) -> (Bus, [Handle; 3]) {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let hs = [A, 0x1000_3000, 0x1000_4000].map(|base| bus.add(virtio(2, base), &mut rec).unwrap());
     bus.bind_all(&rules(&[], policy), &mut Fake::with(ALL), &mut rec);
@@ -91,7 +91,7 @@ fn unclaimed_registers_clear_holder() {
 /// **Mutation.** Not calling `hold` in `claim_user_ports` lets a peer whose ports a task opened pass.
 #[test]
 fn peer_with_ports_open_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let a = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 4), &mut rec).unwrap();
     bus.add(pci(0x1af4, 0x1041, 0x02_0000, 5).with_io_bar(0x300, 0x20), &mut rec).unwrap();
@@ -162,7 +162,7 @@ fn restarted_driver_binds_again() {
 /// **Mutation.** Skipping the group test in `claim_user_ports` lets task 8 open the ports of a peer task 7 holds.
 #[test]
 fn group_ports_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let a = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 4).with_window(0x2000_0000, 0x1000), &mut rec).unwrap();
     bus.add(pci(0x1af4, 0x1041, 0x02_0000, 5).with_window(0x2000_1000, 0x1000).with_io_bar(0x300, 0x20), &mut rec).unwrap();
@@ -176,7 +176,7 @@ fn group_ports_refused() {
 /// **Mutation.** Ports that name no task would leave a device that task 7 opened out of its own DMA binding.
 #[test]
 fn ports_holder_binds_dma() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let a = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 5).with_window(0x2000_0000, 0x1000).with_io_bar(0x300, 0x20), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut Fake::with(ALL), &mut rec);
@@ -191,7 +191,7 @@ fn ports_holder_binds_dma() {
 /// **Mutation.** Dropping the `user_window` test shows it before the device is ring 3's; dropping `dma_open_to`, to task 8.
 #[test]
 fn config_page_follows_the_registers() {
-    let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+    let (mut bus, mut rec) = (checked_bus(), Recorder::default());
     let page = Some(0x9000_0000);
     let shown = bus.add(pci(0x1af4, 0x1044, 0, 1).with_window(0x4000_0000, 0x4000), &mut rec).unwrap();
     let hidden = bus.add(pci(0x1af4, 0x1044, 0, 2).with_window(0x4100_0000, 0x4000), &mut rec).unwrap();
@@ -296,7 +296,7 @@ fn each_holder_is_counted() {
 /// there. **Canary.** `add-under-map-canary`: it is, and the program reaches its registers through the old map.
 #[test]
 fn no_device_under_a_map() {
-    let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+    let (mut bus, mut rec) = (checked_bus(), Recorder::default());
     bus.set_user_pages(0x1000, true);
     let nic = |n, base| pci(0x1af4, 0x1041, 0x02_0000, n).with_window(base, 0x100);
     let a = bus.add(nic(1, 0x4000_0000), &mut rec).unwrap();
@@ -314,7 +314,7 @@ fn no_device_under_a_map() {
 /// the others. **Mutation.** End it whoever bound it.
 #[test]
 fn shared_line_outlives_one_device() {
-    let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+    let (mut bus, mut rec) = (checked_bus(), Recorder::default());
     let node = |base, irq| Device::dt("n@1", b"vendor,thing\0", base, 0x1000, irq);
     let [a, b, alone] = [(A, 11), (0x1000_3000, 11), (0x1000_4000, 12)].map(|(base, irq)| bus.add(node(base, irq), &mut rec).unwrap());
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut Fake::with(ALL), &mut rec);

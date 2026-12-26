@@ -84,7 +84,7 @@ fn the_staged_image_is_judged_by_the_signature_that_came_with_it() {
     let good = sidecar(&key(), RsigKind::Kernel, 9, &img, img.len());
     assert_eq!(good.len(), RSIG_FILE_MAX);
     let pk = pubkey();
-    let judge = |sig: &[u8], staged: &[u8]| ota_sidecar_verdict(sig, &pk, || digest_of(staged));
+    let judge = |sig: &[u8], staged: &[u8]| ota_sidecar_verdict(SLOT_B, sig, &pk, || digest_of(staged));
 
     assert_eq!(judge(&good, &img), SidecarVerdict::Verified(9));
 
@@ -102,12 +102,78 @@ fn the_staged_image_is_judged_by_the_signature_that_came_with_it() {
     assert_eq!(judge(&[0u8; RSIG_FILE_MAX], &img), SidecarVerdict::Malformed);
 
     let mut read = false;
-    let v = ota_sidecar_verdict(&sidecar(&other, RsigKind::Kernel, 9, &img, img.len()), &pk, || {
+    let v = ota_sidecar_verdict(SLOT_B, &sidecar(&other, RsigKind::Kernel, 9, &img, img.len()), &pk, || {
         read = true;
         digest_of(&img)
     });
     assert_eq!((v, read), (SidecarVerdict::KeyMismatch, false), "a stranger's signature costs no hash of the image");
-    assert_eq!(ota_sidecar_verdict(&good, &pk, || None), SidecarVerdict::ImageUnreadable);
+    assert_eq!(ota_sidecar_verdict(SLOT_B, &good, &pk, || None), SidecarVerdict::ImageUnreadable);
+}
+
+/// The signature names the role. The recovery slot takes no ordinary kernel, however old, and an ordinary slot, staged or
+/// running, takes no recovery one. **Mutants** `recovery-role-ordinary-taken`, `recovery-role-anywhere`, `recovery-role-unnamed`: red.
+#[test]
+fn recovery_slot_takes_own_role() {
+    let img = image(2048);
+    let judge = |slot, kind, fw| ota_sidecar_verdict(slot, &sidecar(&key(), kind, fw, &img, img.len()), &pubkey(), || digest_of(&img));
+    for fw in [0, 1, 9] {
+        assert_eq!(judge(SLOT_R, RsigKind::Recovery, fw), SidecarVerdict::Verified(fw));
+        assert_eq!(judge(SLOT_R, RsigKind::Kernel, fw), SidecarVerdict::OtherRole, "version {fw}");
+        for slot in [SLOT_A, SLOT_B] {
+            assert_eq!(judge(slot, RsigKind::Kernel, fw), SidecarVerdict::Verified(fw));
+            assert_eq!(judge(slot, RsigKind::Recovery, fw), SidecarVerdict::OtherRole, "slot {slot}");
+        }
+    }
+    for slot in [SLOT_A, SLOT_R] {
+        assert_eq!(judge(slot, RsigKind::Module, 1), SidecarVerdict::Invalid, "no role at all");
+    }
+}
+
+/// The role comes from the slot the caller asks about, at the boot gate, for a staged image and for the way to recovery.
+/// **Mutants** `recovery-role-slot-dropped`, `recovery-role-gate-as-ordinary`, `recovery-role-staged-as-recovery`,
+/// `key-retire-other-slot`: red.
+#[test]
+fn every_gate_judges_by_slot() {
+    let gate = include_str!("../../../../crates/core/ota/src/secure_boot.rs");
+    assert_eq!(gate.matches("ota_sidecar_verdict(").count(), 1, "a second verifier");
+    for call in [
+        "match ota_sidecar_verdict(slot, sig, ",
+        "SidecarFile::Bytes(n) => verify_sidecar(slot, &sig_buf[..n], image)",
+        "verify_sidecar(slot, sig, || hash_image_file(secure_boot_tmp_path(slot)))",
+        "let (t, r, fw) = verify_signed_image(slot, || {",
+        "verify_signed_image(slot, || hash_image_file(bin_path))",
+        "let (trust, reason) = secure_boot_verify_slot_detailed(crate::SLOT_R);",
+    ] {
+        assert_eq!(gate.matches(call).count(), 1, "{call}");
+    }
+    let keys = include_str!("../../../../crates/core/ota/src/keyset_dev.rs");
+    assert!(keys.contains("    crate::secure_boot::hash_slot_image(crate::SLOT_R)\n") && keys.matches("image: &hash_recovery }").count() == 2, "a key is retired by another slot's image");
+}
+
+/// `sign_ota.py --recovery` signs for the recovery slot, and without it for an ordinary one. Skipped, and says so, where
+/// python3 or its `cryptography` package is missing. **Mutant** `recovery-role-unsigned`: red.
+#[test]
+fn signing_step_names_the_role() {
+    let img = image(300);
+    let dir = std::env::temp_dir().join(format!("azos-sign-role-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("key.bin"), [0x42; 32]).unwrap();
+    std::fs::write(dir.join("kern.bin"), &img).unwrap();
+    let tool = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tools/sign/sign_ota.py");
+    let runs = std::process::Command::new("python3").args(["-c", "import cryptography"]).output().is_ok_and(|o| o.status.success());
+    for (role, slot, other) in [(None, SLOT_A, SLOT_R), (Some("--recovery"), SLOT_R, SLOT_A)] {
+        if !runs {
+            eprintln!("skipped: python3 + cryptography not available");
+            break;
+        }
+        let out = std::process::Command::new("python3").arg(&tool).args(role)
+            .args(["kern.bin", "--fw-version", "4", "--priv", "key.bin", "--out", "kern.sig"]).current_dir(&dir).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let sig = std::fs::read(dir.join("kern.sig")).unwrap();
+        let judge = |slot| ota_sidecar_verdict(slot, &sig, &pubkey(), || digest_of(&img));
+        assert_eq!((judge(slot), judge(other)), (SidecarVerdict::Verified(4), SidecarVerdict::OtherRole), "{role:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A slot whose sidecar cannot be read is not an unsigned slot: its verdict is a failure, not `Unverified`.

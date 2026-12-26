@@ -5,13 +5,23 @@
 
 POSTURE_FILE names each option whose default depends on SECURITY_* with the value it has under each
 posture.  What is checked:
-  values    each ISA is expanded with each posture forced, as a development and as a release build, and
-            with each preset; a value that differs from the table is an error.  SECURITY_CONFIDENTIAL
-            needs a resident monitor no ISA has, so it is expanded with ARCH_HAS_HYP_MONITOR forced;
+  values    each ISA is expanded with each posture forced, as a development and as a release build, alone
+            and with each preset, and with each preset at its own posture; a value that differs from the
+            table is an error, and so is a preset that differs by design and never does.  An option whose
+            dependencies a preset lacks is not held there.  SECURITY_CONFIDENTIAL needs a resident monitor
+            no ISA has, so it is expanded with ARCH_HAS_HYP_MONITOR forced;
+  certified a certifiable image, which no emulated board offers, is expanded on BOARD_GENERIC with each preset and
+            posture: nothing is named as weaker, and a value is a release build's or the one of BY_CERTIFICATION;
+  moves     a posture set by hand on the full .config of a preset, followed by tools/build/kconfig_level.py,
+            gives every option of the tree the value of that posture from the start (owner 22-12);
+  by use    an option of BY_USE has its value in the presets it names and the other value elsewhere, whatever
+            the posture;
   complete  an option whose default, prompt, dependency or `imply` names SECURITY_* is in the table or
             in NOT_A_POLICY with its reason;
-  weaker    no preset or posture starts with a SECURITY_WEAKER_<option> on, and each row's weaker value turns
-            that row's on wherever the row applies, or is not taken above General;
+  weaker    no preset or posture starts with a SECURITY_WEAKER_<option> on, but for SECURITY_WEAKER_PRESET_LEVEL
+            where the posture itself is below the preset's own, and each row's weaker value turns
+            that row's on wherever the row applies, or is not taken above General.  A protection a posture
+            starts with is named under that posture, General included: `applies` never names General;
   derived   the SECURITY_WEAKER_<option> symbols of WEAKER_FILE and the list of WEAKER_RUST the boot walks are
             the ones this table gives (--write);
   level     above General a development build has the values of a release build (owner 22-12): a row whose
@@ -23,10 +33,10 @@ posture.  What is checked:
 
 Table columns, tab separated: symbol, value under general, hardened, separation_static, confidential,
 presets that differ by design (`-` none), options the row needs to exist (`-` none; NAME=value, comma
-separated, `isa:X86_64` for one ISA), the weaker assignment (`-` none; `!NAME=value` when only General
+separated, `isa:X86_64` for one ISA), the weaker assignment (never empty; `!NAME=value` when only General
 offers it), the four values of a release build, slash separated, when they differ (`-` the same), and
-the Kconfig condition under which a weaker value means something (`-` always; `!SECURITY_GENERAL` for a
-protection every posture starts with and only the ones above General must keep).
+the Kconfig condition under which a weaker value means something (`-` always). A protection the use of the
+machine brings, at every posture, is a row that needs its preset.
 
   lint         (called by kconfig_lint.py) the differences, one error per symbol, ISA and expansion
   --write      write WEAKER_FILE's symbols and WEAKER_RUST from the table
@@ -39,7 +49,9 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../build"))
 import azos_tools  # noqa: E402
+import kconfig_level  # noqa: E402
 
 POSTURE_FILE = "tools/lint/kconfig_posture.tsv"
 WEAKER_FILE = "config/axes/Kconfig.security"
@@ -51,6 +63,11 @@ BUILDS = ("DEV", "RELEASE")
 MONITOR = "ARCH_HAS_HYP_MONITOR"
 WEAKER = "SECURITY_WEAKER_"
 WEAKER_RUST = "kernel/src/boot/weaker.rs"
+# The posture set below the one the preset starts at: a row of the boot's list and no option of the table.
+PRESET_LEVEL = "PRESET_LEVEL"
+PRESET_LEVEL_COND = ("SECURITY_PRESET_STATIC && (SECURITY_GENERAL || SECURITY_HARDENED) || "
+                     "SECURITY_PRESET_HARDENED && SECURITY_GENERAL")
+PRESET_LEVEL_NAME = "SECURITY (this preset starts at a stronger level)"
 RUST_HEAD = '''// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Generated from tools/lint/kconfig_posture.tsv: python3 tools/lint/kconfig_posture.py --write
@@ -66,17 +83,18 @@ LEVEL_RE = re.compile(r"\bSECURITY_(?:GENERAL|HARDENED|SEPARATION_STATIC|CONFIDE
 NOT_A_POLICY = {
     "DEV_RELAXED_ACCESS": "the development profile itself; CONSOLE_LOCKDOWN and CONSOLE_LOGIN are the policies",
     "PMM_PAGE_OWNER": "a diagnostic of a refused free",
+    "X86_PV_TLB_FLUSH": "a speed option; a confidential guest shares no such record with its host",
     "PMM_BAD_FREE_RECORD_OFFSET": "a development record field, offered with KASLR off only",
     "PT_PROTECTION_ASKED": "derived: whether the boot records the page-table key",
     "DTB_FIRMWARE_TRUST_TOLD": "derived: whether the boot warns that the firmware's device tree is trusted; DTB_SOURCE is the policy",
     "BLK_INSTALL_USED_WEAKER": "derived: the two rows of BLK_INSTALL_USED",
+    "SECURITY_LEVEL_SAVED": "the level itself, written for tools/build/kconfig_level.py",
 }
 # A protection or a permission no level moves: the reason. The option must exist.
 WITHOUT_LEVEL = {
-    "FIREWALL_INBOUND_DROP": "drops every port no signed row names: on by itself it cuts the services of a set with no such rows",
     "A64_BTI_ENFORCE": "refuses programs built without BTI, a property of what is installed",
-    "EFFECT_IRREVERSIBLE_DURABLE": "a robot's trade between the record and the act; its preset sets it",
     "TOPOLOGY_INVALID_FALLBACK": "a refused set boots what a deleted one would; TOPOLOGY_SOURCE_SIGNED_REQUIRED is the policy",
+    "KASLR_MODULE": "moves a pool only General has (AZ_MODULES_KERNEL)",
     "HYP_ALLOW_DEGRADED": "a development build only, on an ISA with a resident monitor",
 }
 # A default that follows the build type and decides no trust, or that is kept on purpose: the reason.
@@ -95,8 +113,23 @@ BY_BUILD_TYPE = {
     "CRASHDUMP_CORE": "core files of kernel test runs only", "EFFECT_SPECULATION": "asks the same gate earlier",
     "HUNG_ACTION": "availability: a slow host is not a hung task", "OTA_BOOT_GOOD_STEADY_S": "a time under emulation",
     "PANIC_STOP_WAIT_US": "a time under emulation",
-    "SECURITY": "the robot preset is Hardened in a release build and General in its QEMU development cells (owner 22-12): "
+    "SECURITY_PRESET_HARDENED": "the robot preset is Hardened in a release build and General in its QEMU development cells (owner 22-12): "
                 "tools/lint/check_presets.py SECURITY_DECISION",
+}
+# A row a certifiable image holds at another value than a release one: (the value, the reason).
+BY_CERTIFICATION = {
+    "DRIVER_RESTART_PER_BOOT": ("y", "a driver's restarts are counted over the whole boot"),
+    "KASLR_REQUIRE": ("y", "the kernel is slid or does not boot"),
+    "TOPOLOGY_DEVICE_ALLOW": ("n", "no function masters the bus by exception"),
+}
+# An option the use of the machine decides and no posture moves: (value in the presets named, value elsewhere, the presets,
+# the reason).
+PC = ("PRESET_DESKTOP", "PRESET_LAPTOP", "PRESET_IA", "PRESET_SERVER")
+SMALL = ("PRESET_FIRMWARE", "PRESET_WEARABLE")
+BY_USE = {
+    "SEC_LOG_SEAL_S": ("900", "60", PC, "a machine whose records never stop wears its TPM index out at 60 s"),
+    "CRASHDUMP": ("n", "y", SMALL, "a small board has no volume to keep a dump on"),
+    "PKG_VOLUME": ("y", "n", PC, "packages are installed on a machine a person keeps; elsewhere the user turns it on"),
 }
 # A source that must know the build type itself: the reason.
 READS_THE_BUILD = {
@@ -198,11 +231,12 @@ def weaker_rows(table):
 
 
 def weaker_lines(table):
-    return "".join(f"config {WEAKER}{sym}\n    def_bool {cond}\n\n" for sym, cond in weaker_rows(table))
+    return "".join(f"config {WEAKER}{sym}\n    def_bool {cond}\n\n" for sym, cond in [(PRESET_LEVEL, PRESET_LEVEL_COND)] + weaker_rows(table))
 
 
 def weaker_rust(table):
-    return RUST_HEAD + "".join(f'    (azos_limits::{WEAKER}{sym}, "{sym}"),\n' for sym, _ in weaker_rows(table)) + "];\n"
+    names = [(PRESET_LEVEL, PRESET_LEVEL_NAME)] + [(sym, sym) for sym, _ in weaker_rows(table)]
+    return RUST_HEAD + "".join(f'    (azos_limits::{WEAKER}{sym}, "{name}"),\n' for sym, name in names) + "];\n"
 
 
 def split_weaker(text):
@@ -233,7 +267,11 @@ def write(root):
         fh.write(weaker_rust(read_table(root)))
 
 
-def weaker_errors(named, where):
+def weaker_errors(named, where, lowered=False):
+    """`lowered`: the posture is below the preset's own, and that alone is named."""
+    if lowered and PRESET_LEVEL not in named:
+        return [f"posture: a posture below the preset's own is not named {where}"]
+    named = [n for n in named if not (lowered and n == PRESET_LEVEL)]
     return [f"posture: {', '.join(named)} is named as weaker {where}, where nothing was set by hand"] if named else []
 
 
@@ -252,6 +290,16 @@ def readers(sources, wanted_re, listed, what):
 
 def level_readers(sources):
     return readers(sources, LEVEL_RE, READS_THE_POSTURE, "posture")
+
+
+def silent_under(table):
+    return [f"posture: {sym} is silent under General ({row['applies']}): the values of the table say where it is weaker"
+            for sym, row in sorted(table.items()) if "SECURITY_GENERAL" in (row["applies"] or "")]
+
+
+def nameless(table):
+    return [f"posture: {sym} has no weaker value in {POSTURE_FILE}: the boot would not say that it is off"
+            for sym, row in sorted(table.items()) if not row["weaker"]]
 
 
 def level_wins(table):
@@ -364,6 +412,16 @@ class Expander:
 
         return expr_value(self.kconf.syms[name].direct_dep)
 
+    def text(self):
+        """The full .config of what is loaded."""
+        self.kconf.write_config(self.cfg, save_old=False)
+        with open(self.cfg, encoding="utf-8") as fh:
+            return fh.read()
+
+    def has_machine(self, row):
+        """The board or the preset the row is about, if it names one, is the loaded one."""
+        return all(self.value(n.split("=")[0]) == n.split("=")[1] for n in row["needs"] if n.startswith(("BOARD_", "PRESET_")))
+
     def posture(self):
         return next((p for p in POSTURES if self.value("SECURITY_" + p.upper()) == "y"), None)
 
@@ -373,7 +431,7 @@ def on_isa(table, isa):
 
 
 def check_values(plain, monitor, table):
-    errors = []
+    errors, met = [], set()
     groups = sorted({tuple(r["needs"]) for r in table.values()})
     for isa in ISAS:
         for posture in POSTURES:
@@ -381,6 +439,8 @@ def check_values(plain, monitor, table):
             for build in BUILDS:
                 base = [f"ARCH_{isa}=y", f"SECURITY_{posture.upper()}=y", f"BUILD_TYPE_{build}=y"]
                 for needs in groups:
+                    ex.load(base[0], base[2], *needs)
+                    own = ex.posture()
                     ex.load(*base, *needs)
                     where = f"on {isa} with {posture} forced ({build.lower()}) {' '.join(needs)}".rstrip()
                     if ex.posture() != posture:
@@ -390,15 +450,89 @@ def check_values(plain, monitor, table):
                     errors += [f"posture: {s} does not exist {where}: its `needs` column is short"
                                for s in sorted(rows) if not rows[s]["refused"] and wanted(rows[s], posture, build) != "n" and not ex.exists(s)]
                     errors += differences(rows, {s: ex.value(s) for s in rows}, posture, where, None, build)
-                    errors += weaker_errors(ex.weaker(), where)
-        for preset in (s.name for s in plain.kconf.syms["PRESET_GENERIC"].choice.syms):
+                    errors += weaker_errors(ex.weaker(), where, POSTURES.index(posture) < POSTURES.index(own))
+        for preset in presets(plain.kconf):
             for build in BUILDS:
-                plain.load(f"ARCH_{isa}=y", f"{preset}=y", f"BUILD_TYPE_{build}=y")
-                boards = lambda r: all(plain.value(n.split("=")[0]) == n.split("=")[1] for n in r["needs"] if n.startswith("BOARD_"))  # noqa: E731
-                rows = {s: r for s, r in on_isa(table, isa).items() if (not r["needs"] or plain.exists(s)) and boards(r)}
-                where = f"on {isa} for {preset} ({build.lower()})"
-                errors += differences(rows, {s: plain.value(s) for s in rows}, plain.posture(), where, preset, build)
-                errors += weaker_errors(plain.weaker(), where)
+                base, own = [f"ARCH_{isa}=y", f"{preset}=y", f"BUILD_TYPE_{build}=y"], None
+                for posture in (None, *POSTURES):
+                    ex = monitor if posture == "confidential" else plain
+                    ex.load(*base, *([f"SECURITY_{posture.upper()}=y"] if posture else []))
+                    own = own or ex.posture()
+                    where = f"on {isa} for {preset}{f' with {posture} set by hand' if posture else ''} ({build.lower()})"
+                    if posture and ex.posture() != posture:
+                        errors.append(f"posture: {posture} was not reached {where}")
+                        continue
+                    rows = {s: r for s, r in on_isa(table, isa).items() if ex.exists(s) and ex.has_machine(r)}
+                    got = {s: ex.value(s) for s in rows}
+                    errors += differences(rows, got, ex.posture(), where, preset, build)
+                    met |= {(s, preset) for s, r in rows.items() if got[s] != wanted(r, ex.posture(), build)}
+                    errors += weaker_errors(ex.weaker(), where, POSTURES.index(ex.posture()) < POSTURES.index(own))
+                    if posture != "confidential":
+                        errors += by_use_errors({n: ex.value(n) for n in BY_USE if n in ex.kconf.syms}, preset, where)
+    return errors + [f"posture: {p} differs from {s} by design in {POSTURE_FILE} and never does"
+                     for s, r in sorted(table.items()) for p in sorted(r["by_design"]) if (s, p) not in met]
+
+
+def check_certifiable(ex, table):
+    errors, met = [], set()
+    for isa in ISAS:
+        for preset in presets(ex.kconf):
+            own = None
+            for posture in (None, *POSTURES[:3]):
+                ex.load(f"ARCH_{isa}=y", f"{preset}=y", "BOARD_GENERIC=y", "BUILD_TYPE_CERTIFIABLE=y",
+                        *([f"SECURITY_{posture.upper()}=y"] if posture else []))
+                got_posture = ex.posture()
+                own = own or got_posture
+                where = f"on {isa} for {preset}{f' with {posture} set by hand' if posture else ''} (certifiable)"
+                if ex.value("BUILD_TYPE_CERTIFIABLE") != "y" or posture not in (None, got_posture):
+                    errors.append(f"posture: a certifiable build was not reached {where}")
+                    continue
+                rows = {s: r for s, r in on_isa(table, isa).items() if ex.exists(s) and ex.has_machine(r) and ex.applies(r)}
+                got = {s: ex.value(s) for s in rows}
+                own_value = {s for s in rows if s in BY_CERTIFICATION and got[s] == BY_CERTIFICATION[s][0]}
+                met |= {s for s in own_value if got[s] != wanted(rows[s], got_posture, "RELEASE")}
+                errors += differences({s: r for s, r in rows.items() if s not in own_value}, got, got_posture, where, preset, "RELEASE")
+                errors += weaker_errors(ex.weaker(), where, POSTURES.index(got_posture) < POSTURES.index(own))
+    return errors + [f"posture: {s} of BY_CERTIFICATION never differs from a release build" for s in sorted(set(BY_CERTIFICATION) - met)]
+
+
+def presets(kconf):
+    return [s.name for s in kconf.syms["PRESET_GENERIC"].choice.syms]
+
+
+def by_use_errors(got, preset, where):
+    """got: {symbol of BY_USE this tree has: value}."""
+    out = []
+    for sym, value in sorted(got.items()):
+        on, off, named, _ = BY_USE[sym]
+        want = on if preset in named else off
+        if value != want:
+            out.append(f"posture: {sym} is {value} {where}: the use of the machine decides it, and it is {want} there")
+    return out
+
+
+def moved_errors(scratch, moved, where):
+    return [f"posture: {n} is {moved.get(n)} {where}, and {v} with that posture from the start"
+            for n, v in sorted(scratch.items()) if moved.get(n) != v]
+
+
+def check_moves(plain, monitor):
+    """A posture set by hand on a preset's full .config against that posture from the start, every option of the tree."""
+    errors = []
+    for isa in ISAS:
+        for preset in presets(plain.kconf):
+            for build in BUILDS:
+                base = [f"ARCH_{isa}=y", f"{preset}=y", f"BUILD_TYPE_{build}=y"]
+                for posture in POSTURES:
+                    ex = monitor if posture == "confidential" else plain
+                    ex.load(*base)
+                    own, full = ex.posture(), ex.text()
+                    if posture == own:
+                        continue
+                    ex.load(*base, f"SECURITY_{posture.upper()}=y")
+                    scratch = kconfig_level.values(ex.kconf)
+                    kconfig_level.follow(ex.kconf, f"{full}CONFIG_SECURITY_{posture.upper()}=y\n")
+                    errors += moved_errors(scratch, kconfig_level.values(ex.kconf), f"on {isa} for {preset} ({build.lower()}) moved from {own} to {posture}")
     return errors
 
 
@@ -442,12 +576,15 @@ def lint(root, notes=None):
     table = read_table(root)
     with tempfile.TemporaryDirectory() as td:
         plain, monitor = Expander(root, td), Expander(root, td, monitor=True)
-        errors = check_values(plain, monitor, table) + check_weaker(plain, monitor, table)
+        errors = check_values(plain, monitor, table) + check_weaker(plain, monitor, table) + check_moves(plain, monitor)
+        errors += check_certifiable(plain, table)
         errors += incomplete(follows_the_posture(plain.kconf), table) + underived(root, table)
         errors += [f"posture: {n} of WITHOUT_LEVEL does not exist or has a row" for n in sorted(WITHOUT_LEVEL)
                    if n in table or n not in plain.kconf.syms or not plain.kconf.syms[n].nodes]
+        errors += [f"posture: {n} of BY_USE does not exist" for n in sorted(BY_USE)
+                   if n not in plain.kconf.syms or not plain.kconf.syms[n].nodes]
         by_build = follows_the_build(plain.kconf)
-        errors += level_wins(table) + by_build_alone(by_build, table)
+        errors += level_wins(table) + silent_under(table) + nameless(table) + by_build_alone(by_build, table)
         errors += [f"posture: {n} is in BY_BUILD_TYPE and no default of it names the build type"
                    for n in sorted(set(BY_BUILD_TYPE) - set().union(*by_build))]
     if notes is not None:
@@ -476,6 +613,14 @@ def self_test():
         fails.append("an option outside the table was not named")
     if weaker_errors([], "x") or len(weaker_errors(["A", "B"], "x")) != 1:
         fails.append("a preset that starts weaker passed")
+    if weaker_errors([PRESET_LEVEL], "x", True) or not weaker_errors([PRESET_LEVEL], "x") or not weaker_errors([], "x", True) \
+            or not weaker_errors([PRESET_LEVEL, "A"], "x", True):
+        fails.append("a posture below the preset's own is not told from a policy set weaker")
+    if moved_errors({"A": "y"}, {"A": "y"}, "x") or len(moved_errors({"A": "y", "B": "n"}, {"A": "n", "B": "n"}, "x")) != 1:
+        fails.append("an option that did not follow the posture passed")
+    seal = {"SEC_LOG_SEAL_S": "900"}
+    if by_use_errors(seal, "PRESET_SERVER", "x") or len(by_use_errors(seal, "PRESET_ROBOT", "x")) != 1:
+        fails.append("an option the use decides passed with another machine's value")
     listed = {p: "if SECURITY_HARDENED {}" for p in READS_THE_POSTURE}
     if level_readers(listed) or level_readers(dict(listed, **{"a.rs": "// SECURITY_HARDENED\nSECURITY_WEAKER"})):
         fails.append("a comment or a listed source was flagged")
@@ -495,11 +640,15 @@ def self_test():
                                                           separation_static="99", confidential="99", release=row("9999")))):
         if weaker_condition("A", case) != want:
             fails.append(f"the condition is `{weaker_condition('A', case)}`, not `{want}`")
+    if silent_under({"A": row("yyyy", **base)}) or len(silent_under({"A": row("yyyy", **dict(base, applies="X && !SECURITY_GENERAL"))})) != 1:
+        fails.append("a protection named above General only passed")
+    if nameless({"A": row("yyyy", **base)}) or len(nameless({"A": row("yyyy", **dict(base, weaker=[]))})) != 1:
+        fails.append("a policy whose weaker value has no name passed")
     three = {"A": row("nyyy", **base), "B": row("nnnn", **dict(base, weaker=["B=y"], refused=True)),
-             "C": row("yyyy", **dict(base, weaker=["C=n"], applies="!SECURITY_GENERAL"))}
-    if weaker_rows(three) != [("A", "!A && !SECURITY_GENERAL"), ("C", "!C && !SECURITY_GENERAL")]:
+             "C": row("yyyy", **dict(base, weaker=["C=n"]))}
+    if weaker_rows(three) != [("A", "!A && !SECURITY_GENERAL"), ("C", "!C")]:
         fails.append(f"the weaker rows are {weaker_rows(three)}")
-    if weaker_lines(three).count("def_bool") != 2 or weaker_rust(three).count(f"azos_limits::{WEAKER}") != 2:
+    if weaker_lines(three).count("def_bool") != 3 or weaker_rust(three).count(f"azos_limits::{WEAKER}") != 3:
         fails.append("the Kconfig symbols and the boot's list do not hold every row a build can weaken")
     print("kconfig_posture self-test " + ("FAILED: " + "; ".join(fails) if fails else "ok"))
     return 1 if fails else 0

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device names its own class. Class is not a reason to hand that device a driver.
 
+use crate::class::cdc::{CLASS_COMM, CLASS_DATA};
 use azos_decision::numbers::UsbWhy;
 use azos_decision::Verdict;
 
@@ -69,6 +70,8 @@ pub enum Reason {
     OnlyKeyboard = UsbWhy::OnlyKeyboard as u8,
     /// An approved device left or was reset, perhaps before it was let in.
     ApprovalEnded = UsbWhy::ApprovalEnded as u8,
+    /// It came while the machine was contained, and is no keyboard.
+    Contained = UsbWhy::Contained as u8,
 }
 
 impl Reason {
@@ -94,6 +97,7 @@ impl Reason {
             Reason::Changed => UsbWhy::Changed,
             Reason::OnlyKeyboard => UsbWhy::OnlyKeyboard,
             Reason::ApprovalEnded => UsbWhy::ApprovalEnded,
+            Reason::Contained => UsbWhy::Contained,
         }
     }
 
@@ -169,6 +173,12 @@ impl Admission {
     /// The row that admits this interface names its vendor, its product and its class: the administrator's word for that device.
     pub fn names(&self, port: u8, vid: u16, pid: u16, class: u8) -> bool {
         !self.overflow && self.matching(port, vid, pid, class).is_some_and(|r| r.allow && r.vid.is_some() && r.pid.is_some() && r.class.is_some())
+    }
+
+    /// A row lets in a device that can type: an input device or, with `serial`, one that becomes the console.
+    pub fn admits_typing(&self, serial: bool) -> bool {
+        let types = |class: u8| class == 3 || serial && matches!(class, CLASS_COMM | CLASS_DATA);
+        !self.overflow && self.rows().iter().any(|r| r.allow && r.on != On::Other && r.class.is_none_or(types))
     }
 
     /// [`Row::bulk_only`] of the row that admits this interface.

@@ -37,6 +37,64 @@ impl Posture {
     }
 }
 
+/// Whether a boot with no seed yet waits for one, for `ENTROPY_UNSEEDED_WAIT_MS` at most: it does when it would otherwise refuse,
+/// until the next boot, its network (`fail_closed`) or a system image and every program on it (`SYSIMAGE_PLACE_REQUIRE`).
+pub const fn boot_waits(fail_closed: bool, image_place_required: bool) -> bool {
+    fail_closed || image_place_required
+}
+
+/// How far a start may go with the seed it has or lacks (Kconfig `ENTROPY_UNSEEDED_HOLD`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    /// It goes on by the rules of [`verdict`].
+    Free,
+    /// No program runs and no network comes up. Once there is a seed the machine starts again.
+    Held,
+    /// A person at the machine opened safe mode. The pool stays unseeded, so this start makes no key, or its seed came late and no
+    /// restart would help.
+    Opened,
+}
+
+impl Start {
+    pub const fn at_boot(holds: bool, seeded: bool) -> Self {
+        if holds && !seeded { Start::Held } else { Start::Free }
+    }
+
+    /// After a person's yes. `stays`: no source counts any more, or no restart would help ([`restart_helps`]). Else the machine
+    /// starts again instead.
+    #[must_use]
+    pub const fn opened(self, stays: bool) -> Self {
+        match self {
+            Start::Held if stays => Start::Opened,
+            as_it_was => as_it_was,
+        }
+    }
+}
+
+/// Does whoever opens a held start get the recovery console (`chosen`: Kconfig `ENTROPY_HOLD_CONSOLE`)? Only where a person reads
+/// it: on a `screen`, or on a serial `line` that leads to no other device. With no screen, a build whose safe mode runs no
+/// `services` has no person to repair it by hand: it only waits.
+pub const fn held_console(chosen: bool, screen: bool, line: bool, services: bool) -> bool {
+    chosen && (screen || (line && services))
+}
+
+/// Does starting again end the wait of a start whose seed came late? `kept`: the disk holds a seed that the next start counts.
+/// `gives_way`: the start counts against an update on trial, so the system before it comes back. Else each start would wait as long
+/// and start again for ever.
+pub const fn restart_helps(kept: bool, gives_way: bool) -> bool {
+    kept || gives_way
+}
+
+/// What a start waits beyond `ENTROPY_UNSEEDED_WAIT_MS` for the seed without which it is held, or that alone reads its rollback
+/// floor, before it ends.
+pub const FLOOR_SEED_WAIT_MS: u64 = 60_000;
+
+/// Wait `ms` for the seed. Where the start is held without one, or `ends` for a floor it cannot read and `floor_needs_seed`, go
+/// on for [`FLOOR_SEED_WAIT_MS`]. `wait` answers whether the pool is seeded, and so does this.
+pub fn wait_in_steps(ms: u64, holds: bool, ends: bool, floor_needs_seed: impl FnOnce() -> bool, mut wait: impl FnMut(u64) -> bool) -> bool {
+    wait(ms) || ((holds || (ends && floor_needs_seed())) && wait(FLOOR_SEED_WAIT_MS))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     Allowed,

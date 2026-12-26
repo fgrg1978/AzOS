@@ -249,6 +249,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_image"
+version = "0.1.0"
+dependencies = [
+ "azos_abi",
+]
+
+[[package]]
 name = "azos_input_wire"
 version = "0.1.0"
 
@@ -352,6 +359,7 @@ dependencies = [
  "azos_fb",
  "azos_fuzz_replay",
  "azos_idl",
+ "azos_image",
  "azos_limits",
  "azos_percpu",
  "azos_rings",

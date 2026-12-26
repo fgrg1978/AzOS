@@ -107,8 +107,26 @@ pub enum LoadError {
     Interp,
     /// A foreign image asks for a dynamic linker.
     ForeignInterp,
-    /// Any other refusal of its headers, or no memory for its address space.
+    /// It carries the ABI note and no word for the base of its vDSO ([`OLD_BUILD`]).
+    OldBuild,
+    /// Any other refusal: of its headers, or of the memory it asks for.
     Image,
+}
+
+/// What a launch says of an image refused as [`LoadError::OldBuild`], after the program's name.
+pub const OLD_BUILD: &str = "built for an older AzOS, build or install it again";
+
+impl LoadError {
+    /// The answer of an exec the image is refused for.
+    fn status(self) -> i64 {
+        use azos_abi::error::Status;
+        match self {
+            LoadError::Abi(_) | LoadError::OldBuild => Status::AbiVersion,
+            LoadError::Isa(_) => Status::IsaFeature,
+            LoadError::Interp | LoadError::ForeignInterp | LoadError::Image => Status::Refused,
+        }
+        .to_syscall_ret()
+    }
 }
 
 azos_common::ro_hook! {
@@ -137,14 +155,17 @@ pub struct ExecContext {
     pub brk:     u64, // initial brk (= end of last loaded segment, page-aligned)
     /// Frames charged on hand-off, including the root and page tables.
     pub frames:  u32,
-    /// Whole pages to seal read-only after loading. An empty range disables the seal.
-    pub relro:   (usize, usize),
+    /// Whole pages to seal read-only after loading. An empty range has nothing to seal.
+    pub relro:   azos_mm::image_frames::SealedPages,
     /// The image's whole pages with no file byte, which the loader leaves unmapped: [`back_zero_run`].
     pub zero:    (usize, usize),
     /// How far the image sits from its linked address (Kconfig `USER_ASLR`); 0 when it was not moved.
     pub aslr_delta: usize,
     /// The image carries `azos_abi::WIDE_VA_NOTE_TYPE`.
     pub wide_va: bool,
+    /// It calls through a word the kernel writes ([`seal_relro`]). Not so for an image without the ABI note, nor for one from kept
+    /// frames: they hold the word as its first launch had it, and frames are kept only where every vDSO is at the fixed base.
+    pub vdso_word: bool,
 }
 
 /// Open `space`'s high area as the build, the machine, the image and the row allow (`aspace::high_end`).
@@ -155,10 +176,28 @@ pub(crate) fn open_high_area(space: aspace::SpaceRef, ctx: &ExecContext, row_wid
 }
 const _: () = assert!(USER_STACK_TOP <= aspace::HIGH_FLOOR || !azos_limits::X86_USER_HIGH_AREA);
 
-/// Seal the image's RELRO pages for the lifetime of the mapping.
-pub(crate) fn seal_relro(space: azos_mm::aspace::SpaceRef, ctx: &ExecContext) -> bool {
-    let (start, end) = ctx.relro;
-    start == end || azos_mm::pager::seal_range(space, start, end).is_ok()
+/// Tell the program where its vDSO goes, then seal the image's RELRO pages, and those its system image calls it through, for the
+/// lifetime of the mapping. A native program without a word for the base in those pages is refused as [`LoadError::OldBuild`], and
+/// the launch names it: it would call through an address it can change, or through the wrong one.
+/// Canary `relro-writable-canary`: the image's own range is left as it was loaded.
+pub(crate) fn seal_relro(space: azos_mm::aspace::SpaceRef, ctx: &ExecContext, vdso: usize) -> Result<(), LoadError> {
+    if ctx.vdso_word {
+        match uaccess::hand_vdso_base(space.root(), &ctx.relro, vdso) {
+            Some(0) => return Err(LoadError::OldBuild),
+            None => return Err(LoadError::Image),
+            Some(_) => {}
+        }
+    }
+    let mut sealed = ctx.relro;
+    if cfg!(feature = "relro-writable-canary") {
+        sealed[0] = (0, 0);
+    }
+    if crate::sysimage::CANARY_CALLS_WRITABLE.load(core::sync::atomic::Ordering::Relaxed) {
+        sealed[1] = (0, 0);
+    }
+    let done = azos_mm::pager::seal_ranges(space, &sealed);
+    crate::sysimage::log_calls(ctx.user_pt as usize, ctx.relro[1]);
+    if done { Ok(()) } else { Err(LoadError::Image) }
 }
 
 /// Back [`ExecContext::zero`] in `space` and charge all of it with the image, so no first touch is refused for the row's
@@ -167,6 +206,10 @@ pub(crate) fn back_zero_run(space: aspace::SpaceRef, ctx: &mut ExecContext, whol
     let (lo, hi) = ctx.zero;
     if lo >= hi {
         return true;
+    }
+    if azos_mm::pager::sealed_overlaps(space, lo, hi) {
+        azos_records::kwarn!("[EXEC] image REFUSED: its zeroed pages reach a sealed one");
+        return false;
     }
     let canary = ZERO_RUN_CANARY.load(core::sync::atomic::Ordering::Relaxed);
     if canary != ZERO_RUN_UNCHARGED {
@@ -247,7 +290,7 @@ pub struct ExecHandoff {
     pub seed_word: u64,
 }
 
-/// Replace the current image, preserving its syscall filter. Returns zero on success or -1 on refusal.
+/// Replace the current image, preserving its syscall filter. Returns zero, or the status of the refusal.
 /// The caller consumes the register hand-off with [`take_current_task_exec_ctx`].
 pub fn exec_user(elf: &[u8]) -> i64 {
     exec_user_mem(elf, None)
@@ -255,7 +298,7 @@ pub fn exec_user(elf: &[u8]) -> i64 {
 
 /// Charge the new image before replacing the old one. An absent budget keeps the current policy.
 pub fn exec_user_mem(elf: &[u8], mem: Option<MemSpec>) -> i64 {
-    exec_install(load_elf(elf).ok(), mem, None)
+    exec_install(load_elf(elf), mem, None)
 }
 
 /// Install the image and its caller-built initial stack. Failure preserves the current image.
@@ -265,7 +308,7 @@ pub fn exec_user_image(
     stack: &mut dyn FnMut(usize, &azos_image::ImageAux) -> Option<u64>,
 ) -> i64 {
     let (ctx, aux) = load_image(img);
-    exec_install(ctx, mem, Some((&aux, stack)))
+    exec_install(ctx.ok_or(LoadError::Image), mem, Some((&aux, stack)))
 }
 
 fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_image::ImageAux) {
@@ -300,13 +343,13 @@ fn load_image(img: crate::spawn::ElfImage<'_>) -> (Option<ExecContext>, azos_ima
 
 #[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_install(
-    ctx: Option<ExecContext>,
+    ctx: Result<ExecContext, LoadError>,
     mem: Option<MemSpec>,
     stack: Option<(&azos_image::ImageAux, &mut dyn FnMut(usize, &azos_image::ImageAux) -> Option<u64>)>,
 ) -> i64 {
     match exec_admit(ctx, mem, false, stack) {
-        Some(p) => exec_commit(p),
-        None => -1,
+        Ok(p) => exec_commit(p),
+        Err(why) => why.status(),
     }
 }
 
@@ -324,8 +367,8 @@ pub struct PreparedExec {
 }
 
 /// Prepare an image without replacing the caller's address space. `realtime`: the class its row gives it after the exec is one.
-pub fn exec_prepare_mem(elf: &[u8], mem: Option<MemSpec>, realtime: bool) -> Option<PreparedExec> {
-    exec_admit(load_elf(elf).ok(), mem, realtime, None)
+pub fn exec_prepare_mem(elf: &[u8], mem: Option<MemSpec>, realtime: bool) -> Result<PreparedExec, LoadError> {
+    exec_admit(load_elf(elf), mem, realtime, None)
 }
 
 /// [`exec_user_image`] up to the commit.
@@ -346,17 +389,17 @@ pub fn exec_prepare_image(
         return None;
     };
     image.frames += pages as u32 + tables;
-    exec_admit(ctx, mem, realtime, Some((&aux, stack)))
+    exec_admit(ctx.ok_or(LoadError::Image), mem, realtime, Some((&aux, stack))).ok()
 }
 
 /// Check the process leader's policy before replacing any image shared by its threads.
 #[allow(clippy::type_complexity, reason = "the optional stack-setup pair reads better inline than behind an alias")]
 fn exec_admit(
-    ctx: Option<ExecContext>,
+    ctx: Result<ExecContext, LoadError>,
     mem: Option<MemSpec>,
     realtime: bool,
     stack: Option<(&azos_image::ImageAux, &mut dyn FnMut(usize, &azos_image::ImageAux) -> Option<u64>)>,
-) -> Option<PreparedExec> {
+) -> Result<PreparedExec, LoadError> {
     let mut ctx = ctx?;
     let (cur_limit, cur_locked) = crate::scheduler::current_mem_policy();
     let cur_row = crate::scheduler::current_proc_mem_row();
@@ -370,24 +413,26 @@ fn exec_admit(
     let Some(space) = aspace::create(ctx.user_pt as usize) else {
         azos_records::kwarn!("[MEM] exec REFUSED: no memory for its address space object");
         vmm::destroy_user_pagetable(ctx.user_pt as usize);
-        return None;
+        return Err(LoadError::Image);
     };
-    if !seal_relro(space, &ctx) {
-        azos_records::kwarn!("[EXEC] image REFUSED: its RELRO range could not be sealed");
+    // An exec hands the image no startup block, so its vDSO stays at the fixed base.
+    if let Err(why) = seal_relro(space, &ctx, vdso::VDSO_USER_BASE) {
+        if why != LoadError::OldBuild {
+            azos_records::kwarn!("[EXEC] image REFUSED: its read-only data could not be sealed");
+        }
         azos_mm::aspace::destroy(space);
-        return None;
+        return Err(why);
     }
     open_high_area(space, &ctx, spec.wide_va);
-    // An exec hands the image no startup block, so its vDSO stays at the fixed base.
     let Some(built) = map_vdso(space, vdso::VDSO_USER_BASE) else {
         azos_mm::aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     };
     ctx.frames = ctx.frames.saturating_add(built);
     let realtime = realtime || crate::class::SchedClass::raw_is_realtime(crate::scheduler::current_sched_params().1);
     if !back_zero_run(space, &mut ctx, azos_mm::pager::taken_whole(spec.locked, realtime)) {
         aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     }
     // Only the Linux execve passes a stack builder: the tag of the Linux vDSO goes with its auxiliary vector.
     let stack = stack.map(|(aux, fill)| {
@@ -406,7 +451,7 @@ fn exec_admit(
                 let _ = crate::scheduler::take_current_pt_build();
                 azos_records::kwarn!("[MEM] exec REFUSED: the row's 2 MiB-leaf region: {}", why);
                 aspace::destroy(space);
-                return None;
+                return Err(LoadError::Image);
             }
         }
     }
@@ -423,7 +468,7 @@ fn exec_admit(
         );
         crate::scheduler::note_mm_quota_refusal();
         aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     }
     let lazy_stack = cfg!(feature = "mem-locked-canary") && ctx.stack > PAGE_SIZE;
     // Canary: the task starts below the eager top page, so its first push faults on a reserved page.
@@ -435,7 +480,7 @@ fn exec_admit(
     };
     let Some((sp, seed_word)) = entry_stack else {
         aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     };
     ctx.user_sp = sp;
     // The lazy part of the stack (`finish_user_space`), charged with the image. Reserved before any claim, so a refusal only drops the space.
@@ -444,7 +489,7 @@ fn exec_admit(
             azos_records::kwarn!("[MEM] exec REFUSED: its stack could not be reserved: {:?}", why);
             crate::scheduler::note_mm_quota_refusal();
             aspace::destroy(space);
-            return None;
+            return Err(LoadError::Image);
         }
     }
     let row_change = spec.row != cur_row;
@@ -456,7 +501,7 @@ fn exec_admit(
             live, spec.instances, n,
         );
         aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     }
     let locked_domain = spec.locked && !cur_locked;
     if locked_domain && !admit_domain_lock() {
@@ -465,9 +510,9 @@ fn exec_admit(
             crate::scheduler::row_release(spec.row);
         }
         aspace::destroy(space);
-        return None;
+        return Err(LoadError::Image);
     }
-    Some(PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, locked_domain })
+    Ok(PreparedExec { ctx, seed_word, space, spec, cur_row, row_change, locked_domain })
 }
 
 /// Lock the Domain before restoring its swapped pages. A failed restore releases the lock.
@@ -545,13 +590,19 @@ fn take_current_task_exec_ctx_slow() -> Option<ExecHandoff> {
     let satp = crate::asid::install_exec_root(satp as usize) as u64;
     if let Some(old) = old {
         // The Domain lives on in the new image: a frame its old one did not have is its fault.
-        destroy_user_address_space(old, azos_mm::pmm::Books::of(crate::scheduler::current_domain()));
+        let refused = destroy_user_address_space(old, azos_mm::pmm::Books::of(crate::scheduler::current_domain()));
+        if let Some(held) = refused {
+            crate::scheduler::exec_space_kept(held);
+        }
     }
     Some(ExecHandoff { entry, user_sp, sstatus, satp, seed_word })
 }
 
-/// Release a space a program of `books` ran in. Destruction refuses a root still active on a hart.
-pub fn destroy_user_address_space(space: aspace::SpaceRef, books: azos_mm::pmm::Books) {
+/// Release a space a program of `books` ran in. Destruction refuses a root still active on a hart: `Some`, what its bill held, as its
+/// frames stay.
+pub fn destroy_user_address_space(space: aspace::SpaceRef, books: azos_mm::pmm::Books) -> Option<azos_mm::space_bill::Left> {
+    // The bill goes with the space object, refused or not.
+    let held = space.bill().held();
     let holders = aspace::destroy_of(space, books);
     if !holders.is_empty() {
         let mut first = [0usize; 16];
@@ -562,6 +613,12 @@ pub fn destroy_user_address_space(space: aspace::SpaceRef, books: azos_mm::pmm::
             vmm::LIVE_ROOT_REFUSALS.load(core::sync::atomic::Ordering::Relaxed),
         );
     }
+    (!holders.is_empty()).then_some(held)
+}
+
+/// How much of the start of a file of `file_len` bytes to judge it by, `most` at the most ([`elf_bounds::head_len`]).
+pub fn image_head_len(head: &[u8], file_len: usize, most: usize) -> usize {
+    elf_bounds::head_len(head, EXPECTED_MACHINE, file_len, most)
 }
 
 /// Fill the mapped segments and hash the same stream, including bytes outside the segments.
@@ -651,7 +708,7 @@ pub(crate) fn load_elf_cached(
     entry: u64,
     brk: u64,
     stack: usize,
-    relro: (usize, usize),
+    relro: azos_mm::image_frames::SealedPages,
     zero: (usize, usize),
     wide_va: bool,
 ) -> Option<ExecContext> {
@@ -708,7 +765,10 @@ fn clean_image_text(user_pt: usize, lo: usize, hi: usize) {
 }
 
 fn load_elf_impl(elf: &[u8], file_len: usize, stream_digest: Option<&[u8; 32]>) -> Result<ExecContext, LoadError> {
-    let hdr = elf_bounds::parse_header(elf, EXPECTED_MACHINE).ok_or(LoadError::Image)?;
+    let Some(hdr) = elf_bounds::parse_header(elf, EXPECTED_MACHINE) else {
+        azos_records::kwarn!("[EXEC] image REFUSED: no ELF header of a program for this machine");
+        return Err(LoadError::Image);
+    };
 
     let _ = crate::scheduler::take_current_pt_build();
     let user_pt = vmm::create_pagetable().map_err(|_| LoadError::Image)?;
@@ -780,19 +840,14 @@ fn load_elf_into(
                 *why = Some(LoadError::Abi(r));
                 return None;
             }
-            Err(elf_bounds::WalkReject::SysImage(r)) => {
-                azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
-                return None;
-            }
-            Err(elf_bounds::WalkReject::UnknownNote(t)) => {
-                azos_records::kwarn!("[EXEC] image REFUSED: a critical AZOS note of unknown type {:#x}", t);
-                return None;
-            }
             Err(elf_bounds::WalkReject::Segment(elf_bounds::SegReject::UnderAligned)) => {
                 azos_records::kwarn!("[EXEC] image REFUSED: linked for a page below this kernel's {} bytes", PAGE_SIZE);
                 return None;
             }
-            Err(_) => return None,
+            Err(r) => {
+                azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
+                return None;
+            }
         };
         let (va_start, va_end) = (range.va_start, range.va_end);
 
@@ -862,6 +917,7 @@ fn load_elf_into(
 
     let end = walk.finish();
     if !end.entry_ok {
+        azos_records::kwarn!("[EXEC] image REFUSED: its entry is not in the code it loads");
         return None;
     }
     // The system image the note named and the walk matched: its frames, shared.
@@ -872,7 +928,7 @@ fn load_elf_into(
     let relro = match elf_bounds::relro_range(elf, hdr, PAGE_SIZE, native)
         .and_then(|r| r.map_or(Ok((0, 0)), |r| r.placed(end.slide)))
     {
-        Ok(range) => range,
+        Ok(range) => [range, end.calls],
         Err(r) => {
             azos_records::kwarn!("[EXEC] image REFUSED: {}", r);
             return None;
@@ -924,7 +980,7 @@ fn load_elf_into(
     };
     let areas = if native { crate::aslr_draw::areas_for(stack) } else { Areas::FIXED };
     let ctx = finish_user_space(user_pt, end.entry, end.own_end, frames, stack, relro, areas, wide_va)?;
-    Some(ExecContext { zero, ..ctx })
+    Some(ExecContext { zero, vdso_word: native, ..ctx })
 }
 
 /// Whether a fault falls where a user stack may be, moved or not.
@@ -939,7 +995,7 @@ fn finish_user_space(
     brk_va: usize,
     mut frames: u32,
     stack: usize,
-    relro: (usize, usize),
+    relro: azos_mm::image_frames::SealedPages,
     areas: Areas,
     wide_va: bool,
 ) -> Option<ExecContext> {
@@ -984,6 +1040,7 @@ fn finish_user_space(
         zero: (0, 0),
         aslr_delta: 0,
         wide_va,
+        vdso_word: false,
     })
 }
 

@@ -365,13 +365,15 @@ fn offline_sees_late_admission() {
     let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("offline_here lost `{s}`"));
     let looked = at("ifcrate::rt::hart_load(cpu).total_ppm!=0{returnErr(Why::RealTime);}");
     assert!(at("publish_prefix(after);") < looked && looked < at("migrate_off_cpu(cpu)"));
+    let admit = squeezed(include_str!("../../../../crates/core/sched/src/rt/admit.rs"));
+    assert!(admit.contains("fnovertaken(asked:&Asked,idx:usize,cpu:usize)->Option<&'staticstr>{ifcpu_left(cpu){Some(BUSY_CPU_LEFT)}"));
     for (name, src, booked) in [
-        ("pubfnreserve(", include_str!("../../../../crates/core/sched/src/rt.rs"), "set_of(cpu)[k].store(idx"),
+        ("fnreserve_asked(", include_str!("../../../../crates/core/sched/src/rt.rs"), "set_of(cpu)[k].store(idx"),
         ("fndeclare_booked(", include_str!("../../../../crates/core/sched/src/rt/declare.rs"), "rt_cpu(cpu).fp_set[k].store(idx"),
     ] {
         let code = squeezed(src);
         let f = &code[code.find(name).expect(name)..];
-        let (fit, asked) = (f.find("admit_fit(").expect("no admission"), f.find("ifcpu_left(cpu){").unwrap_or_else(|| panic!("{name} books any CPU")));
+        let (fit, asked) = (f.find("admit_fit(").expect("no admission"), f.find("ifletSome(why)=overtaken(asked,idx,cpu){").unwrap_or_else(|| panic!("{name} books any CPU")));
         assert!(fit < asked && asked < f.find(booked).expect("no booking"));
     }
 }

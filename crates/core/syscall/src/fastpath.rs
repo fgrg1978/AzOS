@@ -238,6 +238,10 @@ impl<R: IpcRegs, const HAND: bool> Parked<R, HAND> {
 impl<R: IpcRegs, const HAND: bool> fastcall::Claim for &mut Parked<R, HAND> {
     #[inline(always)]
     fn claim(&mut self, slot: usize) -> bool {
+        // Once a process and kind of label: its other threads are told of this answer first, and not under this lock.
+        if matches!(self.carry, Carry::Absorb(l) if azos_ipc::endpoint::label::untold(slot, l)) {
+            return false;
+        }
         if !ipc_fast_claim(slot, self.reason) {
             return false;
         }

@@ -13,7 +13,9 @@ Which lane a row goes to:
   * a row and the rows it needs (gate_needs.tsv) stay together;
   * the rows of one kernel configuration stay together: the lane builds that kernel once;
   * a row no `par` call names (a lint, a build row) goes to the first lane: the gate runs those one after another;
-  * a `par -s` row (a fixed host port, a wall clock) runs after every lane has ended, alone, in the first directory.
+  * a `par -s` row whose function needs only the output directory or a port (serial_rows.tsv) goes to a lane like any
+    other, and the rows of one port to one lane: a gate runs its `-s` rows one after another;
+  * any other `par -s` row (a wall clock, the whole host) runs after every lane has ended, alone, in the first directory.
 The lanes share out GATE_JOBS and the host's build threads, so together they start no more QEMUs than one gate.
 
 The records of the lanes become one set in CI_LOG_DIR (ledger, times, skips, lanes.tsv), judged by the same ledger
@@ -34,6 +36,7 @@ sys.path.insert(0, HERE)
 import gate_rows  # noqa: E402
 import ledger_check  # noqa: E402
 import ledger_expect  # noqa: E402
+import serial_rows  # noqa: E402
 
 RESULT = re.compile(r"^\[4/4\] Results: (\d+) passed, (\d+) failed(?:, (\d+) skipped)?\b", re.M)
 TIER_SKIP = re.compile(r"^  (\S.*?)\.\.\. *skipped \(CI_TIER=rows\)$", re.M)
@@ -83,9 +86,15 @@ def configuration(r):
     return (gate_rows.isa_of(r), "+".join(built)), True
 
 
-def plan(keys, rows, needs, lanes):
-    """[Lane] for the keys (closed over `needs`): the parallel ones first, the one that runs alone last."""
-    keys = list(dict.fromkeys(keys))
+def runs_alone(r, reasons):
+    why = reasons.get(r["fn"])
+    return "-s" in r["flags"] and (why is None or why.kind not in serial_rows.JOINS)
+
+
+def plan(keys, rows, needs, lanes, reasons=()):
+    """[Lane] for the keys (closed over `needs`): the parallel ones first, the one that runs alone last.
+    `reasons`: serial_rows.read(); a serial row with none runs alone."""
+    keys, reasons = list(dict.fromkeys(keys)), dict(reasons)
     calls = {}
     for r in rows:
         calls.setdefault(r["key"], []).append(r)
@@ -96,7 +105,7 @@ def plan(keys, rows, needs, lanes):
                 groups.join(k, n)
     alone, first, free = [], [], []
     for part in groups.members(keys):
-        if any("-s" in r["flags"] for k in part for r in calls.get(k, ())):
+        if any(runs_alone(r, reasons) for k in part for r in calls.get(k, ())):
             alone += part
         elif any(k not in calls for k in part):
             first += part
@@ -111,7 +120,10 @@ def plan(keys, rows, needs, lanes):
             for r in calls[k]:
                 what, known = configuration(r)
                 by.join(named.setdefault(what, k), k)
-                if known:
+                ports = reasons[r["fn"]].ports if "-s" in r["flags"] else ()
+                for port in ports:
+                    by.join(named.setdefault(("port", port), k), k)
+                if known or ports:
                     whole.add(k)
     # A group nobody named a configuration for may be cut: at worst each lane builds its common part once.
     share = max(1, (len(first) + len(by.at)) // lanes // 2)
@@ -300,7 +312,7 @@ def main(env):
         return 2
     tools = os.path.dirname(HERE)
     text, _ = ledger_expect.gate_text(src, tools)
-    lanes = plan(keys, gate_rows.rows(text), gate_rows.read_needs(), int(env["GATE_BUILD_JOBS"]))
+    lanes = plan(keys, gate_rows.rows(text), gate_rows.read_needs(), int(env["GATE_BUILD_JOBS"]), serial_rows.read())
     shutil.rmtree(os.path.join(log_dir, "lanes"), ignore_errors=True)
     os.makedirs(os.path.join(log_dir, "lanes"))
     run = Run(src, tools, env, log_dir)

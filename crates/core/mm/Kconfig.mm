@@ -183,8 +183,7 @@ config TLB_FLUSH_CEILING_PAGES
 
 config MM_DEMAND_PAGING
     bool "Demand-paged anonymous mmap"
-    default n if USE_INDUSTRIAL || USE_AUTOMOTIVE
-    default y
+    default y if USE_BY_DEMAND
     help
       An anonymous mmap (native SYS_MO_MAP and the
       Linux personality's) reserves its range and commits each page on
@@ -650,12 +649,33 @@ config MM_ALLOC_WAIT_MS
     help
       Read only with MM_RECLAIM_COMPRESS. A fault that finds no frame gives
       back clean page-cache frames, raises the reclaim kick and sleeps until
-      the reclaim task ends a pass, for at most this long in all, then fails
-      as before. A real-time task and a task asked to stop never wait. 0:
-      never wait. The wait is bounded sleeps of WAIT_SLICE_US: a lost wake
-      costs a slice.
+      the reclaim task ends a pass, for at most this long in all, then fails:
+      a kernel copy answers an error, and a program sleeps one
+      MM_RECLAIM_POLL_MS and touches the page again, for MM_OOM_WAIT_MS. A
+      real-time task and a task asked to stop skip this wait. 0: nobody has
+      it. The wait is bounded sleeps of WAIT_SLICE_US: a lost wake costs a
+      slice.
 
       Cost: one word and a wait queue; nothing on a path that finds a frame.
+
+config MM_OOM_WAIT_MS
+    int "Longest a program waits for a frame before something is ended (ms)"
+    range 500 60000
+    default 2000
+    help
+      Read only with MM_RECLAIM_COMPRESS. A program whose access finds no
+      frame sleeps and tries again. When one has done so for this long and
+      the machine has no frame to give, the kernel ends one thing at a time:
+      the Domain furthest past its declared base, then the first of the
+      topology's [pressure_service] list that runs, then the program that has
+      waited longest (its supervisor starts it again). While the machine has
+      frames nobody else pays: the program that waits is the one that ends.
+      Also the longest the kernel waits for a Domain told to end before it
+      ends another. A real-time task has one more try and no wait. At least
+      one MM_ALLOC_WAIT_MS and one MM_RECLAIM_POLL_MS are waited.
+
+      Cost: a short record for each task slot (MAX_TASKS); one load per
+      resolved fault.
 
 config PMM_MAX_NODES
     int "Memory nodes the page allocator keeps free lists for"

@@ -170,6 +170,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "azos_login"
+version = "0.1.0"
+dependencies = [
+ "azos_crypto",
+ "azos_idl",
+]
+
+[[package]]
 name = "azos_random_hook"
 version = "0.1.0"
 dependencies = [
@@ -736,6 +744,7 @@ dependencies = [
  "azos_inspect_lib",
  "azos_libsys",
  "azos_limits",
+ "azos_login",
  "azos_random_hook",
  "sunset",
 ]

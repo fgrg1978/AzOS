@@ -85,6 +85,7 @@ impl Left {
 
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+/// Always taken with interrupts off, so a stop in an interrupt never finds this CPU holding it. That stop only tries: another CPU may hold it.
 static MOTORS: SpinLock<[Motor; MAX_MOTORS]> = SpinLock::new([Motor::new(); MAX_MOTORS]);
 
 /// Bit 63 initialised, then the PWM channel, direction pin A and pin B in 16 bits each. One word, so a reader never pairs a channel of one `motor_init` with a pin of another.
@@ -115,7 +116,7 @@ fn refuse_wiring(id: u32, pwm_ch: u32, dir_a: u32, dir_b: u32) -> i32 {
     azos_drv_gpio::claim::claim(dir_b);
     azos_drv_actuator::pwm_claim::claim(pwm_ch);
     if pwm_set_duty_pct(pwm_ch, 0) == 0 || pwm_set_duty_pct_panic(pwm_ch, 0) == 0 {
-        let mut motors = MOTORS.lock();
+        let mut motors = MOTORS.lock_irqsave();
         let m = &mut motors[id as usize];
         if m.initialized && m.pwm_ch == pwm_ch { m.speed_pct = 0; }
     } else {
@@ -146,7 +147,7 @@ pub fn motor_init(id: u32, pwm_ch: u32, dir_a: u32, dir_b: u32) -> i32 {
     #[cfg(feature = "motor-init-ignores-setup-canary")]
     let _ = (pins, period, enable, duty);
 
-    let mut motors = MOTORS.lock();
+    let mut motors = MOTORS.lock_irqsave();
     let m = &mut motors[id as usize];
     // Re-init makes the wheel a new device for capabilities granted on the old one. The first init bumps nothing. A full table refuses the re-init, so old capabilities cannot stay valid for a rewired wheel.
     if m.initialized && azos_common::devgen::bump(azos_common::devgen::KEY_MOTOR, id).is_none() {
@@ -275,7 +276,7 @@ pub const MOTOR_REFUSED_HALTED: i32 = -2;
 /// Recorded direction and speed for `id`, or `None` if the id is bad or the motor is uninitialised. A refused command clears the speed and leaves the direction.
 pub fn motor_state(id: u32) -> Option<(MotorDir, u32)> {
     if id as usize >= MAX_MOTORS { return None; }
-    let mut m = MOTORS.lock();
+    let mut m = MOTORS.lock_irqsave();
     settle(&mut m[id as usize], id);
     let r = &m[id as usize];
     if r.initialized { Some((r.direction, r.speed_pct)) } else { None }
@@ -284,7 +285,7 @@ pub fn motor_state(id: u32) -> Option<(MotorDir, u32)> {
 /// The motor whose H-bridge direction pin is `pin`, or `None`.
 /// Both pins high brake, flipping one reverses a wheel already turning, and Input floats the bridge. None of that passes through `gate_speed`.
 pub fn gpio_pin_motor_id(pin: u32) -> Option<u32> {
-    let m = MOTORS.lock();
+    let m = MOTORS.lock_irqsave();
     for i in 0..MAX_MOTORS {
         if m[i].initialized && (m[i].dir_pin_a == pin || m[i].dir_pin_b == pin) {
             return Some(m[i].id);
@@ -302,7 +303,7 @@ pub fn pwm_channel_is_wheel(ch: u32) -> bool {
 }
 
 pub fn pwm_channel_motor_id(ch: u32) -> Option<u32> {
-    let m = MOTORS.lock();
+    let m = MOTORS.lock_irqsave();
     for i in 0..MAX_MOTORS {
         if m[i].initialized && m[i].pwm_ch == ch {
             return Some(m[i].id);
@@ -327,7 +328,7 @@ pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: 
     if azos_common::is_panicked() { return (-1, None); }
     if id as usize >= MAX_MOTORS { return (-1, None); }
     let (pwm_ch, dir_a, dir_b) = {
-        let mut m = MOTORS.lock();
+        let mut m = MOTORS.lock_irqsave();
         settle(&mut m[id as usize], id);
         if !m[id as usize].initialized { return (-1, None); }
         (m[id as usize].pwm_ch, m[id as usize].dir_pin_a, m[id as usize].dir_pin_b)
@@ -339,7 +340,7 @@ pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: 
         let applied = write_duty(pwm_ch, 0);
         // The pins stay as they were. Record the last applied direction, not the refused one. The duty falling to 0 is the effect, and a refused 0 is none.
         let (changed, last_dir, speed) = {
-            let mut motors = MOTORS.lock();
+            let mut motors = MOTORS.lock_irqsave();
             let m = &mut motors[id as usize];
             settle(m, id);
             let was = m.speed_pct;
@@ -366,7 +367,7 @@ pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: 
             if hold_owned(id) { hold_at(wheel, 0, 0).over(left) } else { left }
         };
         let (changed, now) = {
-            let mut motors = MOTORS.lock();
+            let mut motors = MOTORS.lock_irqsave();
             let m = &mut motors[id as usize];
             settle(m, id);
             let was = (m.direction, m.speed_pct);
@@ -409,7 +410,7 @@ pub fn motor_set_reporting_at(permit: azos_common::order::Permit, id: u32, dir: 
     let refused = !cfg!(feature = "motor-write-failure-ignored-canary") && (!pins || applied.is_none());
 
     let changed = {
-        let mut motors = MOTORS.lock();
+        let mut motors = MOTORS.lock_irqsave();
         let m = &mut motors[id as usize];
         settle(m, id);
         // `motor_safe_state` or `motor_stop_panic` may have landed after the table was read, while this command was still on its way to the pins. The drivers hold their level, so those writes were refused or written back, and the table records it. Looked at with the table held: a stop that lands later finds it held and leaves its mark in `SAFED`.
@@ -564,7 +565,7 @@ fn safe_state_at(id: u32, rest: MotorDir) -> bool {
     if !left.whole() {
         left = hold_at(wheel, level_a, level_b).over(left);
     }
-    match MOTORS.try_lock() {
+    match MOTORS.try_lock_irqsave() {
         Some(mut m) => {
             let m = &mut m[id as usize];
             settle(m, id);
@@ -600,7 +601,7 @@ pub fn motor_brake(id: u32) -> i32 {
 /// Hold the motor table across `f`, so [`motor_safe_state`] defers the table update instead of waiting.
 #[cfg(any(test, feature = "test-util"))]
 pub fn with_motor_table_held_for_test<R>(f: impl FnOnce() -> R) -> R {
-    let _held = MOTORS.lock();
+    let _held = MOTORS.lock_irqsave();
     f()
 }
 
@@ -608,9 +609,9 @@ pub fn with_motor_table_held_for_test<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(any(test, feature = "test-util"))]
 pub fn with_wheel_unwired_for_test<R>(id: u32, f: impl FnOnce() -> R) -> R {
     let was = WIRING[id as usize].swap(0, Ordering::AcqRel);
-    MOTORS.lock()[id as usize].initialized = false;
+    MOTORS.lock_irqsave()[id as usize].initialized = false;
     let r = f();
-    MOTORS.lock()[id as usize].initialized = was & WIRED != 0;
+    MOTORS.lock_irqsave()[id as usize].initialized = was & WIRED != 0;
     WIRING[id as usize].store(was, Ordering::Release);
     r
 }

@@ -21,6 +21,12 @@ const RESEED_MS: u64 = 60_000;
 
 const STALE_RESEED_MS: u64 = 1_000;
 
+/// A last reseed later than any clock: the next draw is due one.
+const DUE_NOW: u64 = u64::MAX;
+
+/// The input one hold of the pool takes. The lock masks interrupts, so longer input goes in over several holds.
+const MIX_BYTES: usize = 64;
+
 pub struct Env {
     pub cpu: fn() -> usize,
     /// Monotonic milliseconds. A stalled tick delays scheduled reseeds.
@@ -118,24 +124,37 @@ impl Rng {
         }
     }
 
+    /// The first key from a seeded pool is made in a hold of its own: a mix and a reseed in one are too long.
     fn with<R>(&self, env: Option<&Env>, mut f: impl FnMut(&mut PoolState) -> R) -> R {
-        let mut update = |inner: &mut PoolState| {
-            let result = f(inner);
-            if inner.pool.seeded() && !self.seeded.load(Ordering::Relaxed) {
-                // Publish the generation before a strict draw can see the seeded flag.
-                self.reseed(env, inner, true);
-                self.seeded.store(true, Ordering::Release);
-            }
-            result
-        };
+        let (result, unkeyed) = self.hold(|inner| (f(inner), self.unkeyed(inner)));
+        if unkeyed {
+            self.hold(|inner| self.first_key(env, inner));
+        }
+        result
+    }
+
+    fn unkeyed(&self, inner: &PoolState) -> bool {
+        inner.pool.seeded() && !self.seeded.load(Ordering::Relaxed)
+    }
+
+    fn first_key(&self, env: Option<&Env>, inner: &mut PoolState) {
+        // Another CPU may have made it between the holds.
+        if self.unkeyed(inner) {
+            // Publish the generation before a strict draw can see the seeded flag.
+            self.reseed(env, inner, true);
+            self.seeded.store(true, Ordering::Release);
+        }
+    }
+
+    fn hold<R>(&self, mut op: impl FnMut(&mut PoolState) -> R) -> R {
         match &self.storage {
             Storage::Kernel(with_pool) => {
                 let mut result = None;
-                with_pool(&mut |inner| result = Some(update(inner)));
+                with_pool(&mut |inner| result = Some(op(inner)));
                 result.expect("pool lock skipped the operation")
             }
             #[cfg(any(unix, windows))]
-            Storage::Hosted(pool) => update(&mut pool.lock().unwrap()),
+            Storage::Hosted(pool) => op(&mut pool.lock().unwrap()),
         }
     }
 
@@ -184,9 +203,24 @@ impl Rng {
     }
 
     pub fn mix(&self, env: Option<&Env>, input: &[u8], credit: usize) {
+        self.absorb(env, input, credit, false);
+    }
+
+    /// `rekey`: from the hold that mixes the last of `input`, every draw on every CPU finds the reseed due.
+    fn absorb(&self, env: Option<&Env>, input: &[u8], credit: usize, rekey: bool) {
+        // An empty input is one empty mix.
+        let (head, last) = input.split_at(input.len().saturating_sub(1) / MIX_BYTES * MIX_BYTES);
+        for part in head.chunks(MIX_BYTES) {
+            self.with(env, |inner| inner.pool.mix(part, 0));
+        }
         self.with(env, |inner| {
-            inner.pool.mix(input, credit);
+            inner.pool.mix(last, 0);
+            // All of it at once: a strict draw between two holds must not find a pool that has only a part.
+            inner.pool.credit(credit.min(input.len()));
             self.dirty.store(true, Ordering::Relaxed);
+            if rekey {
+                self.last_ms.store(DUE_NOW, Ordering::Relaxed);
+            }
         })
     }
 
@@ -196,6 +230,11 @@ impl Rng {
 
     pub fn credited(&self, env: Option<&Env>) -> usize {
         self.with(env, |inner| inner.pool.credited())
+    }
+
+    /// Let no input count toward the first seed any more. `false`: the pool is seeded, and stays so.
+    pub fn stay_unseeded(&self, env: Option<&Env>) -> bool {
+        self.with(env, |inner| inner.pool.stay_unseeded())
     }
 
     pub fn generation(&self) -> u64 {
@@ -236,11 +275,13 @@ impl Rng {
     }
 
     /// A hypervisor said this machine was cloned or restored: mix what it gave and start a new generation.
+    /// Two short holds. A draw on another CPU between them makes the new generation itself, with `id` in it.
+    ///
+    /// From a task or an interrupt handler, as [`mix`](Self::mix): the pool lock masks interrupts. Not from [`Env::publish`] or an
+    /// NMI, which may hold that lock already. A driver that hears the notice in an interrupt calls it there, not from later work.
     pub fn vm_generation_changed(&self, env: Option<&Env>, id: &[u8]) {
-        self.with(env, |inner| {
-            inner.pool.mix(id, 0);
-            self.reseed(env, inner, self.seeded.load(Ordering::Relaxed));
-        });
+        self.absorb(env, id, 0, true);
+        self.with(env, |inner| self.reseed_if_due(env, inner));
     }
 
     /// Wipes the key of the slot a CPU without its own would use; the next draw on it re-keys from the base key.
@@ -251,7 +292,8 @@ impl Rng {
     pub fn apply_persisted_seed(
         &self, env: Option<&Env>, sector: &[u8], allow_credit: bool, write: impl FnOnce(&[u8]) -> Result<bool, ()>,
     ) -> SeedRotation {
-        let rotation = self.with(env, |inner| inner.pool.prepare_seed(sector, allow_credit));
+        let load = self.with(env, |inner| inner.pool.stir_record(sector));
+        let rotation = self.with(env, |inner| inner.pool.replace_record(load, allow_credit));
         rotation.store(write, || self.with(env, |inner| inner.pool.credit(SEED_FILE_SEED_BYTES)))
     }
 
@@ -272,6 +314,11 @@ pub fn seeded() -> bool {
 /// Bytes credited toward the first seed; what an unseeded boot fell short by is `SEED_BYTES` minus this.
 pub fn credited() -> usize {
     GLOBAL.credited(ENV.get())
+}
+
+/// For a start that goes on without a seed: it makes no key, also when a source answers later. `false`: there is a seed.
+pub fn stay_unseeded() -> bool {
+    GLOBAL.stay_unseeded(ENV.get())
 }
 
 /// The reseed counter the vDSO page publishes.

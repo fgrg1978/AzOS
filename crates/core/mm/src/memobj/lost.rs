@@ -45,6 +45,7 @@ fn holds(i: usize, page: usize) -> Option<u32> {
         if to == o.page_count {
             return None;
         }
+        share::let_go(regions);
         from = to;
     }
 }

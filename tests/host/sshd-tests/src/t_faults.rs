@@ -300,6 +300,32 @@ fn waiting_events_are_bounded() {
     assert!(srv.wants_input());
 }
 
+/// Mutants `ssh-caught-up-inbox`, `ssh-caught-up-events`.
+#[test]
+fn caught_up_is_with_nothing_left_to_take() {
+    let cfg = config();
+    let mut env = TestEnv::default();
+    let (mut srv, mut cl) = with_channel(&cfg, &mut env, true);
+    while srv.pop_event().is_some() {}
+    assert!(srv.is_caught_up());
+    let mut size = Writer::default();
+    size.u32(80).u32(24).u32(0).u32(0);
+    for _ in 0..2 * MAX_EVENTS {
+        cl.channel_request(0, b"window-change", false, &size.buf);
+    }
+    srv.feed(&mut env, &std::mem::take(&mut cl.out));
+    while srv.pop_event().is_some() {}
+    assert!(!srv.is_caught_up(), "the packets past the limit of events");
+    while srv.has_input() {
+        srv.feed(&mut env, &[]);
+        while srv.pop_event().is_some() {}
+    }
+    assert!(srv.is_caught_up());
+    cl.data(0, b"x");
+    srv.feed(&mut env, &std::mem::take(&mut cl.out));
+    assert!(!srv.is_caught_up(), "data nobody took");
+}
+
 /// Data the command never read does not hide the close from the host.
 #[test]
 fn close_passes_unread_data() {

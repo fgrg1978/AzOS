@@ -227,13 +227,13 @@ pub fn io_ring_sqpoll_retire(r: u32) -> bool {
     }
 }
 
-/// Where ring 3 has published up to, and the completions it has not read. `st` is a live slot of the locked table: its page is freed only under that lock.
-pub(super) fn published(st: &IoRingState) -> (u32, u32) {
+/// Where ring 3 has published up to, the completions it has not read, and where it reads. `st` is a live slot of the locked table: its page is freed only after the slot is emptied under that lock.
+pub(super) fn published(st: &IoRingState) -> (u32, u32, u32) {
     let ring = azos_mm::addr::phys_to_virt(st.phys_addr) as *const IoRing;
     // SAFETY: the page is live, as above, and the words are atomics.
     unsafe {
         let read = (*ring).cq_head.load(Ordering::Acquire);
-        ((*ring).sq_tail.load(Ordering::SeqCst), (*ring).cq_tail.load(Ordering::Acquire).wrapping_sub(read))
+        ((*ring).sq_tail.load(Ordering::SeqCst), (*ring).cq_tail.load(Ordering::Acquire).wrapping_sub(read), read)
     }
 }
 

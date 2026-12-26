@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::first_user::Changes;
+use azos_decision::numbers::KeyAct;
 use azos_topology::first_user::{nobody, FirstUser, Made, Record, LEN};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
@@ -90,7 +91,8 @@ fn code_makes_one_first_user() {
     let n = azos_decision::total();
     assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::ok(1));
     assert_eq!(login_records(n), vec![(ADMIT, 1, [4, 1, 0])], "recorded with the refusal before it");
-    assert_eq!(crate::keys::take_login_grant(h.tid), Some(1));
+    let grant = crate::keys::take_grant(h.tid).map(|g| (g.root, g.origin));
+    assert_eq!(grant, Some((1, azos_sched::domain::LoginOrigin::Console)), "a session at the console");
     assert_eq!(first(true, h.tid, b"bob", &credential(0xB2), code()), Out::err(outcome::NO_RESOURCE), "the code makes one user");
     assert_eq!(first(true, h.tid, b"", &credential(0), 0), Out::err(outcome::NO_RESOURCE));
     assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::ok(1));
@@ -200,14 +202,14 @@ fn first_user_needs_a_root() {
 /// **A first user written with a flush the medium cannot confirm logs in from the next boot, not at this one, and no second
 /// user is made meanwhile.**
 ///
-/// Mutant `first-user-unconfirmed-used`.
+/// Mutants `first-user-unconfirmed-used`, `first-user-unconfirmed-as-unwritten`.
 #[test]
 fn unconfirmed_first_user_waits() {
     let _g = serial();
     let h = fresh();
     at_second(100);
     UNSURE.store(true, Ordering::SeqCst);
-    assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::err(outcome::NOT_READY));
+    assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::err(outcome::FAULT), "written: not the answer of one that was not");
     assert_eq!(crate::keys::take_login_grant(h.tid), None);
     assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::err(outcome::DENIED), "keyed before it is durable");
     assert_eq!(first(true, h.tid, b"bob", &credential(0xB2), code()), Out::err(outcome::NOT_READY), "a second user");
@@ -275,27 +277,73 @@ use azos_topology::paired::Flush;
 use azos_topology::ssh_key;
 
 const DEVICE: [u8; 16] = [9; 16];
-/// The SSH key record that reached the medium, and what is listed.
+/// The SSH key records that reached the medium, and what is listed.
 static SSH_KEPT: Mutex<[u8; ssh_key::LEN]> = Mutex::new(ssh_key::NONE);
 static LISTED: Mutex<(String, [u8; 32])> = Mutex::new((String::new(), [0; 32]));
 /// What a TPM would count; `u64::MAX`: it fails.
 static COUNT: AtomicU64 = AtomicU64::new(0);
 
-fn keep_ssh(make: &mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush> {
+/// What the recorder was told, whether it keeps it, and the medium's record and the TPM's count when a change was about to come.
+static TOLD: Mutex<Vec<(KeyAct, u32, u64, Option<bool>)>> = Mutex::new(Vec::new());
+static DEAF: AtomicBool = AtomicBool::new(false);
+static BEFORE: Mutex<([u8; ssh_key::LEN], u64)> = Mutex::new((ssh_key::NONE, 0));
+
+fn tell(act: KeyAct, user: u32, key: u64, end: Option<bool>) -> bool {
+    if end.is_none() {
+        *BEFORE.lock().unwrap() = (*SSH_KEPT.lock().unwrap(), COUNT.load(Ordering::SeqCst));
+    }
+    TOLD.lock().unwrap().push((act, user, key, end));
+    !DEAF.load(Ordering::SeqCst)
+}
+
+fn told() -> Vec<(KeyAct, u32, u64, Option<bool>)> {
+    core::mem::take(&mut *TOLD.lock().unwrap())
+}
+
+/// The `key-change` records past `mark`, as [`login_records`] gives the others.
+fn key_records(mark: u64) -> Vec<(u8, u32, [u64; 3])> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.rule == Rule::KeyChange as u8 && r.seq > mark {
+            v.push((r.verdict, r.subject, r.n));
+        }
+    });
+    v
+}
+
+fn id_of(seed: u8) -> u64 {
+    u64::from_be_bytes(azos_crypto::sha256::sha256(&key_of(seed))[..8].try_into().unwrap())
+}
+
+/// Writes the medium takes before it fails.
+static PUTS_LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+/// The medium and the TPM's count after each write and each count.
+static STATES: Mutex<Vec<State>> = Mutex::new(Vec::new());
+
+fn keep_ssh(change: &mut dyn FnMut(ssh_key::Put<'_>) -> Flush) -> Option<Flush> {
     if HELD.load(Ordering::SeqCst) {
         return None;
     }
-    let Some(record) = make() else { return Some(Flush::Failed) };
-    if FAILS.load(Ordering::SeqCst) {
-        return Some(Flush::Failed);
-    }
-    *SSH_KEPT.lock().unwrap() = record;
-    Some(if UNSURE.load(Ordering::SeqCst) { Flush::Unconfirmed } else { Flush::Durable })
+    Some(change(&mut |records| {
+        let left = PUTS_LEFT.load(Ordering::SeqCst);
+        if FAILS.load(Ordering::SeqCst) || left == 0 {
+            return Flush::Failed;
+        }
+        PUTS_LEFT.store(if left == u64::MAX { left } else { left - 1 }, Ordering::SeqCst);
+        *SSH_KEPT.lock().unwrap() = *records;
+        STATES.lock().unwrap().push(state());
+        if UNSURE.load(Ordering::SeqCst) { Flush::Unconfirmed } else { Flush::Durable }
+    }))
 }
 
 fn count() -> Option<u64> {
     let n = COUNT.load(Ordering::SeqCst);
-    (n != u64::MAX).then(|| COUNT.fetch_add(1, Ordering::SeqCst) + 1)
+    if n == u64::MAX {
+        return None;
+    }
+    COUNT.store(n + 1, Ordering::SeqCst);
+    STATES.lock().unwrap().push(state());
+    Some(n + 1)
 }
 
 fn list(user: &str, key: &[u8; 32]) {
@@ -311,11 +359,15 @@ fn nobody_listed() -> (String, [u8; 32]) {
 }
 
 /// A device whose first user is alice, with no SSH key and no grant left.
-fn with_alice() -> Holder {
+pub(super) fn with_alice() -> Holder {
     super::super::subtree_policy::topology();
     let h = fresh();
     at_second(100);
     *SSH_KEPT.lock().unwrap() = ssh_key::NONE;
+    DEAF.store(false, Ordering::SeqCst);
+    PUTS_LEFT.store(u64::MAX, Ordering::SeqCst);
+    told();
+    crate::first_user::install_ssh_change(tell);
     crate::first_user::install_ssh(ssh_key::NONE, DEVICE, keep_ssh);
     crate::first_user::install_ssh_show(list);
     assert_eq!(first(true, h.tid, b"alice", &credential(0xA1), code()), Out::ok(1));
@@ -329,32 +381,33 @@ fn set_key(tid: u32, key: &[u8; 32]) -> Out<()> {
 }
 
 /// The passphrase, then the key.
-fn give(h: &Holder, key: &[u8; 32]) -> Out<()> {
+pub(super) fn give(h: &Holder, key: &[u8; 32]) -> Out<()> {
     assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::ok(1));
     set_key(h.tid, key)
 }
 
-fn key_of(seed: u8) -> [u8; 32] {
+pub(super) fn key_of(seed: u8) -> [u8; 32] {
     azos_crypto::ed25519::public_from_seed(&[seed; 32])
 }
 
 /// **A key is taken only right after the passphrase: with none, or a wrong one, nothing is written; one passphrase is good for
-/// one change. Each answer is a `login` record.**
+/// one change. Each answer is a `key-change` record, and none a `login` one.**
 ///
-/// Mutants `ssh-key-any-passphrase`, `ssh-key-not-shown`.
+/// Mutants `ssh-key-any-passphrase`, `ssh-key-not-shown`, `key-change-as-login`.
 #[test]
 fn key_needs_fresh_passphrase() {
     let _g = serial();
     let h = with_alice();
     let n = azos_decision::total();
     assert_eq!(set_key(h.tid, &key_of(1)), Out::err(outcome::DENIED), "no passphrase");
-    assert_eq!(login_records(n), vec![(REFUSE, 0, [8, 0, 1])]);
+    assert_eq!((login_records(n), key_records(n)), (vec![], vec![(REFUSE, 0, [5, id_of(1), 1])]));
     assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA2)), Out::err(outcome::DENIED));
     assert_eq!(set_key(h.tid, &key_of(1)), Out::err(outcome::DENIED), "a wrong one");
     assert_eq!((*SSH_KEPT.lock().unwrap(), listed()), (ssh_key::NONE, nobody_listed()));
     let n = azos_decision::total();
     assert_eq!(give(&h, &key_of(1)), Out::ok(()));
-    assert_eq!(login_records(n).last(), Some(&(ADMIT, 1, [8, 0, 0])));
+    assert_eq!(login_records(n), vec![(ADMIT, 1, [4, 1, 0])], "the passphrase's own");
+    assert_eq!(key_records(n), vec![(ADMIT, 1, [5, id_of(1), 0])]);
     assert_eq!(listed(), ("alice".into(), key_of(1)));
     assert_eq!(set_key(h.tid, &key_of(2)), Out::err(outcome::DENIED), "the same passphrase again");
     assert_eq!(listed().1, key_of(1));
@@ -369,7 +422,7 @@ fn key_needs_fresh_passphrase() {
 fn other_user_sets_no_key() {
     let _g = serial();
     let h = with_alice();
-    assert!(azos_sched::domain::arm_login_grant(h.doms[0], 2, 200));
+    assert!(crate::keys::arm(h.doms[0], h.tid, 2, azos_sched::domain::LoginOrigin::Console, 100));
     assert_eq!(set_key(h.tid, &key_of(1)), Out::err(outcome::DENIED));
     assert_eq!((*SSH_KEPT.lock().unwrap(), listed()), (ssh_key::NONE, nobody_listed()));
     assert_eq!(crate::keys::take_login_grant(h.tid), None, "a refusal leaves no grant");
@@ -425,7 +478,7 @@ fn next_owner_has_no_old_key() {
     assert!(crate::keys::bind_to_account(1, &mut mine));
     for (id, is_held) in [(1, true), (2, false)] {
         let record = ssh_key::SshKey::of(id, &key_of(1)).unwrap().seal(0, &DEVICE, &mine);
-        crate::first_user::install_ssh(record, DEVICE, keep_ssh);
+        crate::first_user::install_ssh(ssh_key::both(Some(record), None), DEVICE, keep_ssh);
         assert_eq!(crate::first_user::held_ssh_key(Some(&[])).is_some(), is_held, "the key of user {id}");
     }
     at_second(0);
@@ -456,7 +509,7 @@ fn old_disk_brings_no_key_back() {
     let (old, number) = (*SSH_KEPT.lock().unwrap(), COUNT.swap(u64::MAX, Ordering::SeqCst));
     let n = azos_decision::total();
     assert_eq!(give(&h, &[0; 32]), Out::err(outcome::FAULT), "the TPM did not count the removal");
-    assert_eq!(login_records(n).last(), Some(&(REFUSE, 1, [9, 0, 6])));
+    assert_eq!(key_records(n), vec![(REFUSE, 1, [6, id_of(2), 3])]);
     assert_eq!((*SSH_KEPT.lock().unwrap(), listed()), (ssh_key::NONE, nobody_listed()));
     crate::first_user::install_changes(Changes::Counted(number), count);
     crate::first_user::install_ssh(old, DEVICE, keep_ssh);
@@ -631,36 +684,294 @@ fn unconfirmed_key_is_not_listed() {
     assert_eq!(give(&h, &key_of(1)), Out::ok(()));
     let one = core::array::from_fn(|i| u8::from(i == 0));
     assert_eq!(give(&h, &one), Out::err(outcome::BAD_ARGUMENT), "a point of small order");
-    // The passphrase's own record, then the change's.
-    let only = |n: u64, method: u64| {
-        let mut r = login_records(n);
-        assert_eq!(r.remove(0).0, ADMIT);
-        assert_eq!(r, vec![(REFUSE, 1, [method, 0, 6])]);
+    // Beside the passphrase's own record.
+    let only = |n: u64, act: u64, key: u64| {
+        assert_eq!((login_records(n).len(), key_records(n)), (1, vec![(REFUSE, 1, [act, key, 3])]));
     };
     let n = azos_decision::total();
     HELD.store(true, Ordering::SeqCst);
     assert_eq!(give(&h, &key_of(2)), Out::err(outcome::BUSY));
     HELD.store(false, Ordering::SeqCst);
-    only(n, 8);
+    only(n, 5, id_of(2));
     assert_eq!(listed().1, key_of(1));
     let n = azos_decision::total();
     UNSURE.store(true, Ordering::SeqCst);
     assert_eq!(give(&h, &key_of(2)), Out::err(outcome::NOT_READY));
     UNSURE.store(false, Ordering::SeqCst);
-    only(n, 8);
+    only(n, 5, id_of(2));
     assert_eq!(listed(), nobody_listed());
     assert_eq!(give(&h, &key_of(3)), Out::ok(()));
     let n = azos_decision::total();
     FAILS.store(true, Ordering::SeqCst);
     assert_eq!(give(&h, &[0; 32]), Out::err(outcome::FAULT), "it may be back at the next boot");
     FAILS.store(false, Ordering::SeqCst);
-    only(n, 9);
+    only(n, 6, id_of(3));
     let n = azos_decision::total();
     assert_eq!(give(&h, &[0; 32]), Out::ok(()));
-    assert_eq!(login_records(n).last(), Some(&(ADMIT, 1, [9, 0, 0])));
+    assert_eq!(key_records(n), vec![(ADMIT, 1, [6, 0, 0])]);
     assert_eq!((*SSH_KEPT.lock().unwrap(), listed()), (ssh_key::NONE, nobody_listed()));
     assert_eq!(login_asked(&[], h.tid, b"alice", &credential(0xA1)), Out::ok(1));
     assert_eq!(crate::first_user::set_ssh_key(false, Some(&[]), h.tid, &key_of(1)), Out::err(outcome::UNSUPPORTED));
+    at_second(0);
+    tidy();
+}
+
+/// **The recorder hears of a change before the TPM counts it and before the medium is written, and that it is over only once it is
+/// known to be made. One that failed stays open.**
+///
+/// Mutants `key-change-ssh-told-late`, `key-change-ssh-closed-unsure`.
+#[test]
+fn key_change_told_before_made() {
+    let _g = serial();
+    let h = with_alice();
+    COUNT.store(5, Ordering::SeqCst);
+    crate::first_user::install_changes(Changes::Counted(5), count);
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    assert_eq!(*BEFORE.lock().unwrap(), (ssh_key::NONE, 5), "nothing had changed yet");
+    assert_eq!(told(), vec![(KeyAct::SshKeySet, 1, id_of(1), None), (KeyAct::SshKeySet, 1, id_of(1), Some(true))]);
+    FAILS.store(true, Ordering::SeqCst);
+    assert_eq!(give(&h, &key_of(2)), Out::err(outcome::FAULT));
+    FAILS.store(false, Ordering::SeqCst);
+    assert_eq!(told(), vec![(KeyAct::SshKeySet, 1, id_of(2), None)]);
+    HELD.store(true, Ordering::SeqCst);
+    assert_eq!(give(&h, &key_of(2)), Out::err(outcome::BUSY));
+    HELD.store(false, Ordering::SeqCst);
+    assert_eq!(told(), vec![], "nothing was about to change");
+    at_second(0);
+    tidy();
+}
+
+/// **A change the recorder cannot keep sets no key and leaves the one before as it was; a removal goes on, because the key may be
+/// stolen.**
+///
+/// Mutants `key-change-ssh-untold-set`, `key-change-ssh-untold-removal`.
+#[test]
+fn unkept_intent_sets_no_key() {
+    let _g = serial();
+    let h = with_alice();
+    COUNT.store(5, Ordering::SeqCst);
+    crate::first_user::install_changes(Changes::Counted(5), count);
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    let (kept, counted) = (*SSH_KEPT.lock().unwrap(), COUNT.load(Ordering::SeqCst));
+    told();
+    DEAF.store(true, Ordering::SeqCst);
+    let n = azos_decision::total();
+    assert_eq!(give(&h, &key_of(2)), Out::err(outcome::BUSY));
+    assert_eq!(key_records(n), vec![(REFUSE, 1, [5, id_of(2), 4])]);
+    assert_eq!((*SSH_KEPT.lock().unwrap(), COUNT.load(Ordering::SeqCst), listed().1), (kept, counted, key_of(1)));
+    assert_eq!(told().last(), Some(&(KeyAct::SshKeySet, 1, id_of(2), Some(false))));
+    assert_eq!(give(&h, &[0; 32]), Out::ok(()));
+    assert_eq!((*SSH_KEPT.lock().unwrap(), listed()), (ssh_key::NONE, nobody_listed()));
+    DEAF.store(false, Ordering::SeqCst);
+    at_second(0);
+    tidy();
+}
+
+type State = ([u8; ssh_key::LEN], u64);
+
+/// A boot on that disk and that count.
+fn boot_on((records, counted): State) {
+    COUNT.store(counted, Ordering::SeqCst);
+    crate::first_user::install_changes(Changes::Counted(counted), count);
+    crate::first_user::install_ssh(records, DEVICE, keep_ssh);
+}
+
+fn key_held() -> Option<[u8; 32]> {
+    crate::first_user::held_ssh_key(Some(&[])).map(|(_, k)| *k.key())
+}
+
+fn state() -> State {
+    (*SSH_KEPT.lock().unwrap(), COUNT.load(Ordering::SeqCst))
+}
+
+/// Alice's key 1, then what a power cut leaves after each step of its change to key 2.
+fn cut_swap() -> (Holder, Vec<State>) {
+    let h = with_alice();
+    boot_on((ssh_key::NONE, 5));
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    let mut cuts = vec![state()];
+    STATES.lock().unwrap().clear();
+    assert_eq!(give(&h, &key_of(2)), Out::ok(()));
+    cuts.append(&mut STATES.lock().unwrap());
+    (h, cuts)
+}
+
+/// **Whatever the step of a change the power goes at, the old key or the new one logs in, and the next boot says rightly which. While
+/// the TPM does not answer, nobody can say.**
+///
+/// Mutants `ssh-key-old-not-ahead`, `ssh-key-new-not-ahead`, `key-change-ssh-any-key`, `key-change-ssh-silent-tpm`,
+/// `key-change-none-left-unseen`.
+#[test]
+fn cut_key_change_told_right() {
+    let _g = serial();
+    let (_h, cuts) = cut_swap();
+    let mut held = vec![];
+    for &cut in &cuts {
+        boot_on(cut);
+        assert!(crate::first_user::has_ssh_key(), "no key at count {}", cut.1);
+        let is_new = key_held() == Some(key_of(2));
+        assert!(is_new || key_held() == Some(key_of(1)));
+        assert_eq!(crate::first_user::end_ssh_change(KeyAct::SshKeySet, 1, id_of(2)), Some(is_new));
+        assert_eq!(key_held(), Some(key_of(1 + u8::from(is_new))), "what was told");
+        held.push(is_new);
+    }
+    assert_eq!(held, [false, false, false, false, true, true], "before, then written, counted, written, counted, written");
+    boot_on((cuts[0].0, cuts[5].1));
+    assert!(!crate::first_user::has_ssh_key(), "an old disk");
+    crate::first_user::install_changes(Changes::Silent, count);
+    assert_eq!(crate::first_user::end_ssh_change(KeyAct::SshKeyRemoved, 1, id_of(2)), None);
+    at_second(0);
+    tidy();
+}
+
+/// **After a change was cut anywhere, a removal, one that was itself cut and that the next boot ends, or another key leaves nothing to
+/// put back: no disk the machine had until then brings a key it no longer has.**
+///
+/// Mutants `ssh-key-removal-counts-once`, `ssh-key-set-counts-once`, `key-change-removal-half-counted`.
+#[test]
+fn cut_change_leaves_nothing_back() {
+    let _g = serial();
+    let (h, cuts) = cut_swap();
+    let no_way_back = |last: usize, what: &str| {
+        let now = COUNT.load(Ordering::SeqCst);
+        for (at, old) in cuts[..=last].iter().enumerate() {
+            boot_on((old.0, now));
+            assert_eq!(key_held(), None, "{what}: the disk of step {at}");
+        }
+    };
+    for (at, &cut) in cuts.iter().enumerate() {
+        boot_on(cut);
+        assert_eq!(give(&h, &[0; 32]), Out::ok(()));
+        no_way_back(at, "removed");
+        boot_on((ssh_key::NONE, cut.1 + 1));
+        assert_eq!(crate::first_user::end_ssh_change(KeyAct::SshKeyRemoved, 1, id_of(1)), Some(true));
+        no_way_back(at, "a removal cut between its counts");
+        for disk in [cut.0, ssh_key::NONE] {
+            boot_on((disk, cut.1));
+            assert_eq!(give(&h, &key_of(3)), Out::ok(()));
+            assert_eq!(key_held(), Some(key_of(3)));
+            no_way_back(at, "another key");
+        }
+    }
+    at_second(0);
+    tidy();
+}
+
+/// Ends that change and gives what a power cut leaves after each step of the end.
+fn end_cut(act: KeyAct, id: u64) -> (Option<bool>, Vec<State>) {
+    STATES.lock().unwrap().clear();
+    let said = crate::first_user::end_ssh_change(act, 1, id);
+    (said, core::mem::take(&mut *STATES.lock().unwrap()))
+}
+
+/// **A key told as not set, or removed, opens at no later count on any disk the machine had, and the boot that ends the change may be
+/// cut as well: the old key stays, or the removal is made by the next one. An end that is not kept is not told while the disk holds
+/// the refused key.**
+///
+/// Mutants `key-change-left-ahead`, `key-change-removal-not-ended`, `key-change-unkept-end-told`.
+#[test]
+fn refused_key_never_comes() {
+    let _g = serial();
+    let (h, cuts) = cut_swap();
+    let left = cuts[3];
+    boot_on((left.0, left.1 + 1));
+    assert_eq!(key_held(), Some(key_of(2)), "what a cut change leaves for the next count");
+    let gone = |disks: &[State], what: &str| {
+        let now = COUNT.load(Ordering::SeqCst);
+        for (at, disk) in disks.iter().enumerate() {
+            for count in now..now + 3 {
+                boot_on((disk.0, count));
+                assert_ne!(key_held(), Some(key_of(2)), "{what}: the disk of step {at}, count {count}");
+            }
+        }
+        COUNT.store(now, Ordering::SeqCst);
+    };
+    for (at, &cut) in cuts[..4].iter().enumerate() {
+        boot_on(cut);
+        let (said, steps) = end_cut(KeyAct::SshKeySet, id_of(2));
+        assert_eq!((said, key_held()), (Some(false), Some(key_of(1))));
+        for &step in &steps {
+            boot_on(step);
+            assert_eq!(key_held(), Some(key_of(1)), "the end was cut");
+            assert_eq!(end_cut(KeyAct::SshKeySet, id_of(2)).0, Some(false));
+            gone(&cuts[..=at], "ended at the second try");
+        }
+        boot_on(cut);
+        end_cut(KeyAct::SshKeySet, id_of(2));
+        gone(&cuts[..=at], "not set");
+    }
+    for counted in 0..2 {
+        boot_on((left.0, left.1 + counted));
+        assert_eq!(end_cut(KeyAct::SshKeyRemoved, id_of(1)).0, Some(true));
+        assert_eq!((key_held(), listed(), *SSH_KEPT.lock().unwrap()), (None, nobody_listed(), ssh_key::NONE));
+        gone(&cuts[..=3], "a removal cut after that change");
+    }
+    FAILS.store(true, Ordering::SeqCst);
+    boot_on(left);
+    assert_eq!(end_cut(KeyAct::SshKeySet, id_of(2)).0, None, "its record is there");
+    boot_on(cuts[2]);
+    assert_eq!(end_cut(KeyAct::SshKeySet, id_of(2)).0, Some(false), "it never was");
+    FAILS.store(false, Ordering::SeqCst);
+
+    boot_on((ssh_key::NONE, 5));
+    STATES.lock().unwrap().clear();
+    assert_eq!(give(&h, &key_of(2)), Out::ok(()));
+    let first = core::mem::take(&mut *STATES.lock().unwrap());
+    boot_on(first[1]);
+    assert_eq!(key_held(), None, "the first key, written and not counted");
+    assert_eq!(end_cut(KeyAct::SshKeySet, id_of(2)).0, Some(false));
+    gone(&first, "a first key");
+    at_second(0);
+    tidy();
+}
+
+/// **With no TPM the boot makes a removal that was cut, and touches nothing for a key that was not set. The change of an account that is
+/// gone takes nothing from the one that is there.**
+///
+/// Mutants `key-change-uncounted-removal-left`, `key-change-other-user-ended`.
+#[test]
+fn uncounted_removal_is_made() {
+    let _g = serial();
+    let h = with_alice();
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    assert_eq!(end_cut(KeyAct::SshKeySet, id_of(2)), (Some(false), vec![]));
+    assert_eq!(end_cut(KeyAct::SshKeyRemoved, id_of(1)).0, Some(true));
+    assert_eq!((key_held(), *SSH_KEPT.lock().unwrap()), (None, ssh_key::NONE));
+    assert_eq!(end_cut(KeyAct::SshKeyRemoved, id_of(1)), (Some(true), vec![]), "nothing left to remove");
+
+    boot_on((ssh_key::NONE, 5));
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    assert_eq!(crate::first_user::end_ssh_change(KeyAct::SshKeyRemoved, 2, id_of(2)), Some(true));
+    assert_eq!(key_held(), Some(key_of(1)));
+    at_second(0);
+    tidy();
+}
+
+/// **A new key the disk does not take, or does not confirm, leaves the old one logging in, now and at the next boot; one that is
+/// there and counted stands when the last write fails.**
+///
+/// Mutants `ssh-key-counted-unconfirmed`, `ssh-key-last-write-decides`.
+#[test]
+fn failed_swap_keeps_old_key() {
+    let _g = serial();
+    let h = with_alice();
+    boot_on((ssh_key::NONE, 5));
+    assert_eq!(give(&h, &key_of(1)), Out::ok(()));
+    for fault in [&FAILS, &UNSURE] {
+        fault.store(true, Ordering::SeqCst);
+        let counted = COUNT.load(Ordering::SeqCst);
+        assert_eq!(give(&h, &key_of(2)), Out::err(outcome::FAULT));
+        fault.store(false, Ordering::SeqCst);
+        assert_eq!((COUNT.load(Ordering::SeqCst), listed().1), (counted, key_of(1)));
+        boot_on(state());
+        assert_eq!(key_held(), Some(key_of(1)), "the next boot");
+    }
+    PUTS_LEFT.store(2, Ordering::SeqCst);
+    assert_eq!(give(&h, &key_of(2)), Out::ok(()), "only the write that takes the old one off failed");
+    PUTS_LEFT.store(u64::MAX, Ordering::SeqCst);
+    assert_eq!(listed().1, key_of(2));
+    boot_on(state());
+    assert_eq!(key_held(), Some(key_of(2)));
     at_second(0);
     tidy();
 }

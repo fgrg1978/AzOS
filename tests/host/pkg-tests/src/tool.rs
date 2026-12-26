@@ -70,6 +70,18 @@ fn the_command_line_is_read_exactly() {
     }
 }
 
+/// The shell lends the file under its place in the command line, so the orders that read one all name it there.
+///
+/// Mutant `azpkg-file-place-moved`.
+#[test]
+fn package_file_has_one_place() {
+    for order in ["admit", "install", "update"] {
+        let words = args(&["azpkg", order, "/usb/A.PKG"]);
+        let Ok(Cmd::Admit(file) | Cmd::Install(file) | Cmd::Update(file)) = cli::parse(&words[1..]) else { panic!("{order} reads no file") };
+        assert_eq!(file, words[cli::FILE_PLACE as usize], "{order}");
+    }
+}
+
 /// A package that only fills a deferred row of the signed topology says which row it fills, not "0 row(s)".
 ///
 /// Mutants `pkg-reply-filled-dropped`, `pkg-cli-filled-silent`.

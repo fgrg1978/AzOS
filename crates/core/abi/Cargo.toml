@@ -113,3 +113,7 @@ unused-args-ignored-canary = []
 unused-words-ignored-canary = []
 # Canary of the 32-bit register pairs (`abi-tests`): the high half goes first.
 pair-high-first-canary = []
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

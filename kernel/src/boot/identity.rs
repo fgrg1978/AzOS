@@ -4,8 +4,6 @@
 //! The installer copies none from its medium and leaves a mark ([`LinkKeyFault::Waiting`]). A board provisioned by the host
 //! tool has no mark, and a record that was taken away is not one either: nothing is made for those.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
 use azos_crypto::board_seed::{self, Use, SEED_LEN};
 use azos_crypto::ct::secure_zero;
 use azos_crypto::keystore as ks;
@@ -104,17 +102,18 @@ fn write(seed: &[u8; SEED_LEN], device_id: [u8; DEVICE_ID_LEN], medium: &Adopted
     done
 }
 
-static SHOWN: AtomicBool = AtomicBool::new(false);
+static SHOWN: SpinLock<Option<trusted_screen::Shown>> = SpinLock::new(None);
 
 /// The first user is made: the code is worth nothing now.
 pub(super) fn user_made() {
-    if SHOWN.swap(false, Ordering::AcqRel) {
-        trusted_screen::clear();
+    let shown = SHOWN.lock().take();
+    if let Some(shown) = shown {
+        trusted_screen::clear(shown);
     }
 }
 
 /// Whoever installed the machine has no label to read its code from. While nobody is its user, the code is on the trusted
-/// screen. A board provisioned by the host tool never shows it.
+/// screen, so the boot asks once it has brought one up. A board provisioned by the host tool never shows it.
 pub(super) fn show_code() {
     let own = seed_record().is_some_and(|mut r| {
         let own = is_link_key_made_here(&r);
@@ -131,8 +130,8 @@ pub(super) fn show_code() {
         &[b"This machine has no user yet", b"Its code, to make the first one:", &text, b"Log in with it now"],
         line.bytes(),
     );
-    if shown {
-        SHOWN.store(true, Ordering::Release);
+    if shown.is_some() {
+        *SHOWN.lock() = shown;
         kprintln!("[IDENTITY] the code for the first user is on the trusted screen");
     } else {
         azos_records::kerr!("[IDENTITY] no trusted screen to show the first user's code on: nobody can be made here");

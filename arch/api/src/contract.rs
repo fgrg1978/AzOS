@@ -142,6 +142,8 @@ pub trait ArchPlatform: Send + Sync + crate::lazy_fp::UserFp {
 
     /// First physical address with no identity mapping: a device window is dereferenced at its own number.
     const DEVICE_REACH: usize;
+    /// The first physical address `KERNEL_PHYS_TO_VIRT_OFFSET` does not take to an address of the RAM map.
+    const RAM_MAP_REACH: usize;
 
     /// One past the last user address, where the user half holds nothing of the kernel's above the board's user ceiling.
     /// 0 on riscv64 and aarch64: device windows (and on riscv64 RAM) sit there at their physical addresses.
@@ -267,9 +269,12 @@ pub struct FirmwareMemory {
 }
 
 /// Where a firmware loaded the kernel from. The GUIDs are as on the medium.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootPartition {
-    pub partition: [u8; 16],
+    /// `None`: a partition that has none, on an MBR disk, or a disk with no partition table.
+    pub partition: Option<[u8; 16]>,
+    /// It is on a USB disk.
+    pub usb: bool,
     /// The disk's own GUID, where the boot protocol gives it.
     pub disk: Option<[u8; 16]>,
     /// The disk's controller as `(device, function)` from PCI bus 0 down, and how many of them count. 0: not said.
@@ -277,6 +282,31 @@ pub struct BootPartition {
     pub steps: usize,
     /// The disk's port on that controller, for a disk on a SATA HBA and not behind a port multiplier.
     pub sata_port: Option<u16>,
+}
+
+impl BootPartition {
+    /// What a loader wrote of the disk it was read from. Empty: `None`, it was on none. Bytes in no form known here: a disk of which nothing more is known. An
+    /// EFI application writes them, in `/chosen/azos,boot-disk` of the device tree where it hands one on: the GUID (zero: none), four `(device, function)`, how many of them count, 1 for a USB disk, and the SATA port plus one,
+    /// big endian (0: none).
+    pub fn handed(bytes: &[u8]) -> Option<Self> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let unread = Self { partition: None, usb: false, disk: None, path: [(0, 0); 4], steps: 0, sata_port: None };
+        let Ok(bytes) = <&[u8; 28]>::try_from(bytes) else { return Some(unread) };
+        let steps = bytes[24] as usize;
+        if steps > 4 || bytes[25] > 1 {
+            return Some(unread);
+        }
+        Some(Self {
+            partition: bytes.first_chunk::<16>().copied().filter(|guid| *guid != [0; 16]),
+            usb: bytes[25] == 1,
+            disk: None,
+            path: core::array::from_fn(|i| (bytes[16 + 2 * i], bytes[17 + 2 * i])),
+            steps,
+            sata_port: u16::from_be_bytes([bytes[26], bytes[27]]).checked_sub(1),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -327,7 +357,7 @@ pub trait ArchEntry {
     /// Byte count written, or `None`. Called before paging, with the firmware's physical pointer.
     fn kernel_cmdline(&self, fw_table: usize, out: &mut [u8]) -> Option<usize>;
 
-    /// The partition the firmware loaded this image from. After [`firmware_table`](Self::firmware_table). `None` where the boot protocol does not say: the loader may name it on the command line.
+    /// The partition the firmware loaded this image from. After [`firmware_table`](Self::firmware_table). `None` where it was on no disk or the boot protocol does not say: the device tree may, in the form of [`BootPartition::handed`], or the command line.
     fn boot_partition(&self) -> Option<BootPartition> {
         None
     }

@@ -37,6 +37,11 @@ pub struct ReadyQueue;
 pub struct DoneQueue;
 /// A `Lent<Arena>`: the memory object periods live in. Server needs `READ` for playback and `WRITE` for capture.
 pub struct Arena;
+/// A `Lent<Life>`: the client's half of the stream's life, an endpoint only it can send to. It calls nothing with it: it holds it. When its Domain ends, or it closes the handle, the server ends the stream with what is still posted.
+pub struct Life;
+
+/// Rights lent on the [`Life`]: `WRITE` alone, so the client can neither copy it nor give it away, and it cannot outlast the client.
+pub const LIFE_RIGHTS: u16 = CapPerms::WRITE.bits() as u16;
 
 /// Rights lent on each queue: `READ|WRITE|MAP`. Both ends write the ring, so a queue lent without `WRITE` is `BAD_ARGUMENT` rather than a fault at map time.
 pub const QUEUE_RIGHTS: u16 = CapPerms::RW.union(CapPerms::MAP).bits() as u16;
@@ -324,24 +329,34 @@ pub const fn capture_reason(mic_effect: bool, indicator: bool) -> u32 {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Opened {
     /// Bytes of one period, as the server computed them. A client that disagrees has the wrong format.
     pub period_bytes: u32,
     /// Frames from arena to converter (playback), or converter to arena (capture), at open. 0 if the device cannot say.
     pub latency_frames: u32,
+    /// None from the kernel's own device, which sees its caller end.
+    pub life: Lent<Life>,
+}
+
+impl Default for Opened {
+    fn default() -> Self {
+        Opened { period_bytes: 0, latency_frames: 0, life: Lent::none() }
+    }
 }
 
 impl Wire for Opened {
-    const WORDS: usize = 2;
-    const CAPS: usize = 0;
+    const WORDS: usize = 2 + <Lent<Life> as Wire>::WORDS;
+    const CAPS: usize = <Lent<Life> as Wire>::CAPS;
     fn put(&self, w: &mut Writer<'_>) {
         self.period_bytes.put(w);
         self.latency_frames.put(w);
+        self.life.put(w);
     }
     fn get(r: &mut Reader<'_>) -> Self {
         let period_bytes = u32::get(r);
-        Opened { period_bytes, latency_frames: u32::get(r) }
+        let latency_frames = u32::get(r);
+        Opened { period_bytes, latency_frames, life: <Lent<Life> as Wire>::get(r) }
     }
 }
 

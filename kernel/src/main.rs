@@ -379,6 +379,10 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
 
     // Phase G2: CONFIG.INI, the OTA slots, the link and operator keys, the config applied.
     boot::recover_persistent_state();
+    #[cfg(feature = "tpm")]
+    boot::floor_loss::stop_without_floor(dtb_ptr);
+    // With no seed, where this build does not start alone: safe mode, and nothing runs in it before a person opens it.
+    boot::seed_hold::begin();
 
     // ── Network init (uses IP/mask/gw set above) ─────────────────────────────
     // Init transport drivers first, then the IP/TCP/UDP stack. See

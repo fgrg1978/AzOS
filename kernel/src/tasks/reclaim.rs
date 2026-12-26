@@ -6,11 +6,12 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::SeqCst};
 
-use azos_decision::{record, Rule, Verdict};
+use azos_decision::{record, MemKillReason, Rule, Verdict};
 use azos_abi::syscall_nr::{PORT_EVENT_PRESSURE, PORT_EVENT_PRESSURE_FULL};
 use azos_caps_ipc_api::{BoundPortEvents, PortEvent};
 use azos_mm::budget::{NoStorm, Pressure, StormOutcome};
 use azos_mm::last_resort::{self, Step, Victim, Watch};
+use azos_mm::shortage::{self, Holder, Holders, Lack, Relief, Rules, Shortage, Turn, Waits, Who};
 use azos_mm::aspace::SpaceRef;
 use azos_mm::pager::{self, Ages, DomainReclaim};
 use azos_mm::zpool::{self, Round, Stages};
@@ -221,8 +222,6 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
         }
     }
     let pinned = pins_memory(key) || canary!("reclaim-pin-storm");
-    let mut spaces = [None; ROOTS_PER_DOMAIN];
-    let n = domain_spaces(key, &mut spaces);
     let owner = domain::index(key);
     // The storm already stops at the low watermark or its quota. This only caps a source
     // that keeps offering pages which do not come off: twice what it still has to free.
@@ -233,15 +232,19 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
     let max_steps = still.saturating_mul(2).max(1);
     let r = {
         let mut ages = AGES.lock();
-        let mut source = DomainReclaim::new(&spaces[..n], key, owner, &mut ages);
         let page = azos_arch::PAGE_SIZE as u32;
-        match quota {
-            None => zpool::run_storm(b, &mut source, pinned, rt_hart, max_steps, page),
-            Some(q) => {
-                let q = u32::try_from(q).unwrap_or(u32::MAX);
-                zpool::run_global_storm(b, &mut source, pinned, rt_hart, q, max_steps, page)
-            }
-        }
+        let (begun, most) = match quota {
+            None => (b.storm_begin(pinned, rt_hart), u32::MAX),
+            Some(q) => (zpool::begin_global_storm(b, pinned, rt_hart, page), u32::try_from(q).unwrap_or(u32::MAX)),
+        };
+        begun.and_then(|()| {
+            // Listed once the storm is open: a task that a live update moved before is not found, and none moves while it is
+            // (`hold_storms`).
+            let mut spaces = [None; ROOTS_PER_DOMAIN];
+            let n = domain_spaces(key, &mut spaces);
+            let mut source = DomainReclaim::new(&spaces[..n], key, owner, &mut ages);
+            zpool::drive(b, &mut source, max_steps, most, page)
+        })
     };
     let locked = canary!("storm-record-locked");
     let _ages = locked.then(|| AGES.lock());
@@ -279,6 +282,13 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
         // storm, and nothing to record.
         Err(_) => none,
     }
+}
+
+/// No storm of a Domain while its last task joins another one: a storm stores and gives back in the name of the Domain it began for.
+/// `None` while a storm of `key` runs, or for a Domain that ended.
+#[cfg(feature = "driver-swap")]
+pub(crate) fn hold_storms(key: domain::Key) -> Option<budget::StormHold<'static>> {
+    domain::budget(key)?.hold_storms()
 }
 
 fn note_pinned_domains() {
@@ -368,14 +378,18 @@ fn nap_ms(ms: u64) {
     }
 }
 
-/// Charge the Domain slot the pool entry was stored for, the one whose storm
-/// handed the charge back. Not whichever task is running: a kernel fault has
-/// no task. The charge is not refused. The page is already back in memory.
-fn charge_restore(owner: usize) {
-    if let Some(b) = domain::slot_budget(owner) {
+/// Charge the Domain slot that pays for the pool entry (`pager::payer_joins`).
+/// Not whichever task is running: a kernel fault has no task. The charge is not
+/// refused. The page is already back in memory. No sleep: the pool is locked.
+/// `true`: the running task's own Domain paid, so the page is in the bill of its space. A fork's
+/// child has pages its parent's Domain pays for.
+fn charge_restore(owner: usize) -> bool {
+    let b = domain::slot_budget(owner);
+    if let Some(b) = b {
         b.charge_restore(1);
     }
-    restore_wait(owner);
+    let own = azos_sched::scheduler::current_domain().map(domain::index);
+    b.is_some() && own == Some(owner)
 }
 
 /// A Domain at its limit waits one poll after a restore. The charge is already
@@ -383,11 +397,106 @@ fn charge_restore(owner: usize) {
 fn restore_wait(owner: usize) {
     if let Some(b) = domain::slot_budget(owner) {
         if b.limit() != 0 && b.used() >= b.limit() && !canary!("reclaim-restore-no-wait") {
-            let key = domain::key_at(owner);
-            let seat = b.stall.enter(stall_ticks(), others_of(key));
-            restore_backoff();
-            b.stall.leave(stall_ticks(), azos_sched::domain_runnable(key), seat);
+            backoff_stalled(domain::key_at(owner), b);
         }
+    }
+}
+
+/// [`restore_backoff`], counted as time the Domain waits for memory.
+fn backoff_stalled(key: domain::Key, b: &budget::PageBudget) {
+    let seat = b.stall.enter(stall_ticks(), others_of(key));
+    restore_backoff();
+    b.stall.leave(stall_ticks(), azos_sched::domain_runnable(key), seat);
+}
+
+/// The longest a program goes between two failures: its wait for reclaim inside the fault, and its sleep in the trap.
+const TRY_MS: u64 = azos_limits::MM_ALLOC_WAIT_MS as u64 + azos_limits::MM_RECLAIM_POLL_MS as u64;
+
+/// How long a program may go without the frame it needs before something is ended for it.
+const OOM_WAIT_MS: u64 = azos_limits::MM_OOM_WAIT_MS as u64;
+
+static WAITS: SpinLock<Waits<{ azos_sched::MAX_TASKS }>> = SpinLock::new(Waits::new());
+
+/// [`Waits::waiting`], for the fault path: nothing to do there while nobody waits.
+static WAITING: AtomicU32 = AtomicU32::new(0);
+
+fn ticks_per_ms() -> u64 {
+    (azos_time::TIMER_FREQ / 1000).max(1)
+}
+
+fn wait_rules() -> Rules {
+    Rules {
+        tries: shortage::tries_in(OOM_WAIT_MS, azos_limits::MM_RECLAIM_POLL_MS as u64, TRY_MS),
+        fresh: OOM_WAIT_MS.max(2 * TRY_MS) * ticks_per_ms(),
+    }
+}
+
+/// The running program's access to `va` found no page after its wait inside the fault (`FaultServices::wait_for_memory`): it
+/// sleeps one poll and tries again. `false`: it ends. `dry`: a frame was missing. From the trap of an access in user mode only,
+/// where the task holds no lock.
+pub(crate) fn wait_for_memory(va: u64, dry: bool) -> bool {
+    if RECLAIM_TID.load(SeqCst) == 0 {
+        return false;
+    }
+    azos_sched::scheduler::exit_if_forced();
+    let Some((slot, tid)) = azos_sched::current_task_slot() else { return false };
+    if dry {
+        shortage::note_starved();
+    }
+    let lack = if dry && pmm::at_floor() { Lack::Machine } else { Lack::Own };
+    let rt = azos_sched::thread_is_realtime(tid);
+    let own = azos_sched::task_domain(slot);
+    let manager = manager_domain() == Some(own);
+    let page = va & !(azos_arch::PAGE_SIZE as u64 - 1);
+    let turn = {
+        let mut waits = WAITS.lock();
+        let turn = waits.failed(Who { slot, tid, rt, manager }, page, lack, azos_time::now(), &wait_rules());
+        WAITING.store(waits.waiting(), SeqCst);
+        turn
+    };
+    let mine = azos_sched::scheduler::current_domain().and_then(|key| Some((key, domain::budget(key)?)));
+    match turn {
+        Turn::End => {
+            // Its frames come back: nobody else is ended meanwhile.
+            if lack == Lack::Machine {
+                last_resort::note_ended(own, azos_time::now(), false);
+            }
+            return false;
+        }
+        // Its supervisor acts on the end one poll from now. The record says why the deadline was lost already.
+        Turn::First if rt => {
+            let (used, level) = mine.map_or((0, 0), |(_, b)| (b.used(), b.pressure() as u8));
+            azos_decision::record_mem_kill(tid, MemKillReason::RtNoFrame, used, level);
+        }
+        Turn::First | Turn::Again => {}
+    }
+    match mine {
+        Some((key, b)) => backoff_stalled(key, b),
+        None => restore_backoff(),
+    }
+    azos_sched::scheduler::exit_if_forced();
+    true
+}
+
+/// The running task has its page: a wait it had is over.
+#[inline(always)]
+pub(crate) fn memory_settled() {
+    if WAITING.load(SeqCst) != 0 {
+        settle_current();
+    }
+}
+
+#[cold]
+fn settle_current() {
+    let Some((slot, _)) = azos_sched::current_task_slot() else { return };
+    let told = {
+        let mut waits = WAITS.lock();
+        let told = waits.settled(slot);
+        WAITING.store(waits.waiting(), SeqCst);
+        told
+    };
+    if told {
+        last_resort::forget_ended(azos_sched::task_domain(slot));
     }
 }
 
@@ -476,13 +585,16 @@ fn last_resort_look(per_ms: u64) {
         LAST_RESORT.lock().hold();
         return;
     }
+    if last_resort::ended_busy(azos_time::now(), OOM_WAIT_MS * per_ms, |key| first_tid_of(key) != 0) {
+        return;
+    }
     let mut names = [azos_topology::MaybeStr::from_bytes(&[]); PRESSURE_TERMINATES_MAX];
     let n = topo.pressure_victims(&mut names);
     let mut victims = [Victim::default(); PRESSURE_TERMINATES_MAX];
     let mut found = [(domain::NONE, 0usize); PRESSURE_TERMINATES_MAX];
     let mut m = 0;
     for (place, name) in names[..n].iter().enumerate() {
-        let Some(key) = super::pressure_observer::live_domain_of(name.as_str(), None) else { continue };
+        let Some(key) = super::pressure_observer::live_domain_of(name.as_str(), None).filter(|&k| !last_resort::was_ended(k)) else { continue };
         let Some(b) = domain::budget(key) else { continue };
         victims[m] = Victim { critical: b.pressure() == Pressure::Critical, stall: b.stall.share().some };
         found[m] = (key, place);
@@ -493,6 +605,7 @@ fn last_resort_look(per_ms: u64) {
     let Step::End(i) = step else { return };
     let (key, place) = found[i];
     let tasks = azos_sched::scheduler::domain_stop(key, false, true, azos_abi::ushell::StopReason::RESOURCE);
+    last_resort::note_ended(key, azos_time::now(), true);
     azos_decision::record(Rule::LastResort, Verdict::Deny, key, [u64::from(victims[i].stall), place as u64, tasks as u64]);
     azos_records::kwarn!(
         "[RECLAIM] pressure service silent for {} ms while its list stayed critical: ended {} ({} tasks, stall {} per mille)",
@@ -501,6 +614,130 @@ fn last_resort_look(per_ms: u64) {
         tasks,
         victims[i].stall
     );
+}
+
+/// While the last pass left memory low and gave nothing back, a Domain with pages stored gets no more than its promise: its
+/// request is refused with an error (`PageBudget::note_short`).
+fn tell_short(short: bool) {
+    static TOLD: AtomicBool = AtomicBool::new(false);
+    if TOLD.swap(short, SeqCst) || short {
+        each_domain(|key| {
+            if let Some(b) = domain::budget(key) {
+                b.note_short(if short { pager::stored_pages(domain::index(key)) } else { 0 });
+            }
+        });
+    }
+}
+
+/// Every service goes with the component manager.
+fn manager_domain() -> Option<domain::Key> {
+    let (_, manager) = azos_sched::supervisor::sup_find_image(b"/fat/COMPMGR.ELF")?;
+    azos_sched::scheduler::tid_domain(manager.tid)
+}
+
+/// The Domain's first live task.
+fn first_tid_of(key: domain::Key) -> u32 {
+    (0..azos_sched::MAX_TASKS).find(|&i| domain_of(i) == Some(key)).and_then(azos_sched::tid_for_idx).unwrap_or(0)
+}
+
+/// Who holds most, for the log: also one that is never ended.
+struct Largest(Holders);
+
+impl core::fmt::Display for Largest {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Holder { key, pages } = self.0.largest;
+        write!(f, "largest holder tid {} with {} pages{}", first_tid_of(key), pages, if self.0.spared { ", never ended" } else { "" })
+    }
+}
+
+/// The first Domain of the pressure list that runs and may be ended.
+fn first_listed(manager: Option<domain::Key>) -> Option<domain::Key> {
+    use azos_topology::types::PRESSURE_TERMINATES_MAX;
+    let mut names = [azos_topology::MaybeStr::from_bytes(&[]); PRESSURE_TERMINATES_MAX];
+    let n = azos_topology::get()?.pressure_victims(&mut names);
+    names[..n]
+        .iter()
+        .filter_map(|name| super::pressure_observer::live_domain_of(name.as_str(), None))
+        .find(|&key| Some(key) != manager && !pins_memory(key) && !last_resort::was_ended(key))
+}
+
+/// Stop every task of `key` for the programs that wait. Its first task, and how many were told.
+fn end_domain(key: domain::Key, why: MemKillReason) -> (u32, usize) {
+    let tid = first_tid_of(key);
+    let (used, level) = domain::budget(key).map_or((0, 0), |b| (b.used(), b.pressure() as u8));
+    azos_decision::record_mem_kill(tid, why, used, level);
+    let tasks = azos_sched::scheduler::domain_stop(key, false, true, azos_abi::ushell::StopReason::RESOURCE);
+    last_resort::note_ended(key, azos_time::now(), true);
+    (tid, tasks)
+}
+
+/// Every CPU gives the free frames of its cache back, where a program on another CPU can have them. Not a real-time CPU: it is
+/// not interrupted, and keeps what it has.
+pub(crate) fn take_caches_back() {
+    use azos_arch::Interrupts;
+    let rt = RT_CPUS.load(SeqCst);
+    for cpu in (0..azos_percpu::nr_cpu_ids()).filter(|&c| !cpu_in_mask(rt, c) && azos_percpu::cpu_online(c)) {
+        pmm::want_cache(cpu);
+        azos_arch::ARCH.send_ipi(cpu);
+    }
+}
+
+/// What the kernel ends when programs find no frame and the machine has none to give (`azos_mm::shortage::Shortage`).
+fn shortage_look(watch: &mut Shortage, per_ms: u64) {
+    if WAITING.load(SeqCst) == 0 || azos_sched::scheduler::freezer::pending() {
+        watch.hold();
+        return;
+    }
+    let (now, manager) = (azos_time::now(), manager_domain());
+    let call = {
+        let mut waits = WAITS.lock();
+        let call = waits.look(now, &wait_rules(), |slot, tid| azos_sched::tid_for_idx(slot) == Some(tid));
+        WAITING.store(waits.waiting(), SeqCst);
+        call
+    };
+    let Some(call) = call.filter(|_| pmm::at_floor()) else {
+        watch.hold();
+        return;
+    };
+    let mut holders = Holders::default();
+    each_domain(|key| {
+        let Some(b) = domain::budget(key) else { return };
+        let stored = || pager::stored_pages(domain::index(key));
+        let (_, _, tables) = domain::kmem_used_limit(key, budget::KmemClass::PageTable);
+        let over = b.over_base(stored, (tables / azos_arch::PAGE_SIZE as u64) as u32);
+        let spared = Some(key) == manager || pins_memory(key);
+        holders.offer(key, b.used().saturating_add(stored()), over, spared, last_resort::was_ended(key));
+    });
+    let busy = last_resort::ended_busy(now, OOM_WAIT_MS * per_ms, |key| first_tid_of(key) != 0);
+    let largest = Largest(holders);
+    match watch.look(now, 2 * TRY_MS * per_ms, &call, busy, holders.worst, || first_listed(manager)) {
+        Relief::Nothing => {}
+        Relief::Caches => take_caches_back(),
+        Relief::Over(Holder { key, pages }) => {
+            let base = domain::budget(key).map_or(0, |b| b.base());
+            let (tid, tasks) = end_domain(key, MemKillReason::OverPromise);
+            azos_records::kwarn!("[RECLAIM] OUT OF MEMORY: ended tid {} ({} tasks), {} pages past its base of {}; {}", tid, tasks, pages, base, largest);
+        }
+        Relief::Listed(key) => {
+            let (tid, tasks) = end_domain(key, MemKillReason::Listed);
+            azos_records::kwarn!("[RECLAIM] OUT OF MEMORY: ended tid {} ({} tasks), first of the pressure list; {}", tid, tasks, largest);
+        }
+        Relief::Waiter(who) => {
+            let key = azos_sched::domain_of_tid(who.tid);
+            if key == domain::NONE {
+                return; // It ended, and gives its memory back.
+            }
+            // The note first: a program that finds a frame once it is picked takes the note back.
+            last_resort::forget_ended(key);
+            last_resort::note_ended(key, now, false);
+            if !WAITS.lock().pick(who) {
+                last_resort::forget_ended(key);
+                return;
+            }
+            let what = if call.manager { "the component manager is the only one that waits: it" } else { "the program that has waited longest" };
+            azos_records::kwarn!("[RECLAIM] OUT OF MEMORY: {} ends, tid {}; {}", what, who.tid, largest);
+        }
+    }
 }
 
 fn reclaim_task(_: usize) {
@@ -520,9 +757,13 @@ fn reclaim_task(_: usize) {
     }
     // A kick that found nothing to free holds the next ones off for a poll: a pass per tick would only burn the CPU.
     let mut hold = 0;
+    let mut shortage = Shortage::new();
     loop {
         let kicked = nap(azos_time::now() + poll, hold);
         announce_all();
+        // Before the pass can be refused: a program that waits has a bound on every CPU this task finds itself on.
+        shortage_look(&mut shortage, per_ms);
+        last_resort_look(per_ms);
         // Real-time CPU. Placement forbids the task here, and the pass will not run.
         if on_rt_cpu() {
             continue;
@@ -556,7 +797,7 @@ fn reclaim_task(_: usize) {
         if assist::hold_off(kicked, freed, before, pmm::free_pages(), assist::waiting()) {
             hold = azos_time::now() + poll;
         }
-        last_resort_look(per_ms);
+        tell_short(low && freed == 0);
         assist::progress();
     }
 }

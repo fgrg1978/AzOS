@@ -7,8 +7,8 @@ use crate::disc::{Discipline, Event as DEvent};
 use crate::input::Input;
 use crate::mouse::Sink;
 use crate::secure::{wipe, Echo, Prompt, Step};
-use azos_inspect_lib::WaitingUsb;
-use azos_login::{fingerprint, key_act, pack_credential, pack_key, pack_name, parse_code, parse_key_line, state, status, unpack_key, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, KEY_BYTES, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
+use azos_inspect_lib::{Error as TreeError, WaitingUsb};
+use azos_login::{fingerprint, key_act, pack_credential, pack_key, pack_name, parse_code, parse_key_line, state, status, unpack_key, CodePlace, CREDENTIAL_WORDS, FIRST_PASSPHRASE_MIN, KEY_BYTES, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
 use core::fmt::Write;
 use crate::EventRing;
 use azos_term::{
@@ -43,8 +43,10 @@ pub trait Gate {
     /// A shell that survived, or a service that cannot be asked, returns `false`. The prompt is not drawn while anything of the last user may still be running.
     fn end(&mut self) -> bool;
     /// `Inspector::waiting_usb`: the first device that waits and that `past` does not name, those on `ports` last.
-    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb>;
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Result<Option<WaitingUsb>, TreeError>;
     fn answer_usb(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32;
+    /// Where this build shows the code a new keyboard types.
+    fn code_place(&self) -> CodePlace;
     /// `Login::ssh_key` with `act`, after `Login::offer_key` of `key`.
     fn ssh_key(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], act: u32, key: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS];
 }
@@ -58,11 +60,6 @@ enum Task {
     Usb { dev: Asked, yes: bool },
     AskKey,
     Key { act: u32, key: [u64; KEY_WORDS] },
-}
-
-/// Printable ASCII, and nothing that could end the quotes around it.
-fn quoted(text: &[u8]) -> impl Iterator<Item = char> + '_ {
-    text.iter().map(|&b| if (b == b' ' || b.is_ascii_graphic()) && b != b'"' { b as char } else { '?' })
 }
 
 /// USB devices one prompt asks about before the login.
@@ -166,11 +163,14 @@ impl Gate for NoGate {
     fn end(&mut self) -> bool {
         true
     }
-    fn waiting_usb(&mut self, _: &[u64], _: &[(u32, u64)]) -> Option<WaitingUsb> {
-        None
+    fn waiting_usb(&mut self, _: &[u64], _: &[(u32, u64)]) -> Result<Option<WaitingUsb>, TreeError> {
+        Ok(None)
     }
     fn answer_usb(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS], _: u64, _: bool) -> u32 {
         status::NOT_NOW
+    }
+    fn code_place(&self) -> CodePlace {
+        CodePlace::default()
     }
     fn ssh_key(&mut self, _: [u64; NAME_WORDS], _: [u64; CREDENTIAL_WORDS], _: u32, _: [u64; KEY_WORDS]) -> [u64; KEY_REPLY_WORDS] {
         [status::NOT_NOW.into(), 0, 0, 0, 0]
@@ -632,13 +632,17 @@ impl<C: Console, G: Gate> Service<C, G> {
             self.say(b"\nAzOS has no user yet. The code is on the device's label.\ndevice code: ");
             return Task::First;
         }
-        if let Some(d) = self.gate.waiting_usb(&self.past.claims, &self.past.ports[..self.past.len]) {
-            if !self.past.is_full() {
+        match self.gate.waiting_usb(&self.past.claims, &self.past.ports[..self.past.len]) {
+            Ok(Some(d)) if !self.past.is_full() => {
                 self.prompt.ask_answer();
                 self.show_usb(&d);
                 return Task::AskUsb(Asked { claim: d.claim, port: d.port() });
             }
-            self.say(b"\nMore USB devices wait than one prompt asks about. Answer some with yes or no to get to the rest.\n");
+            Ok(Some(_)) => {
+                self.say(b"\nMore USB devices wait than one prompt asks about. Answer some with yes or no to get to the rest.\n");
+            }
+            Ok(None) => {}
+            Err(_) => self.say(b"\nThe list of USB devices could not be read, so one may wait for an administrator.\n"),
         }
         self.say(b"\nAzOS login");
         if self.ssh_keys {
@@ -650,12 +654,10 @@ impl<C: Console, G: Gate> Service<C, G> {
 
     fn show_usb(&mut self, d: &WaitingUsb) {
         let mut s = Screen(&mut self.con);
-        let functions = if d.functions.as_bytes().is_empty() { "not known" } else { d.functions.as_str() };
+        let functions = d.can_do();
         let _ = write!(s, "\nA USB device waits for an administrator. It does nothing until you answer.\n  what it can do: {functions}\n  where it is: USB {}, port {}\n  what it says it is: \"", d.controller, d.root_port);
-        for text in [d.maker.as_bytes(), b" ", d.name.as_bytes()] {
-            for c in quoted(text) {
-                let _ = s.write_char(c);
-            }
+        for c in d.own_words() {
+            let _ = s.write_char(c);
         }
         let _ = write!(s, "\" ({:04x}:{:04x})\n  These are the device's own words, and they can be false.\nAllow it until it is unplugged? yes, no, or Enter to decide later: ", d.vendor, d.product);
     }
@@ -709,15 +711,22 @@ impl<C: Console, G: Gate> Service<C, G> {
         });
     }
 
+    fn say_sentence(&mut self, text: &str) {
+        self.say(b"\n");
+        self.say(text.as_bytes());
+        self.say(b".\n");
+    }
+
     fn told_usb(&mut self, rc: u32, dev: Asked, yes: bool) {
         if matches!(rc, status::DONE | status::GONE) {
             self.past.answered(dev);
         }
         match rc {
-            status::DONE if yes => self.say(b"\nYour yes is taken. The device is read once more: if it is still the same it works until it is unplugged.\nA keyboard also types the code this screen shows.\n"),
+            status::DONE if yes => self.say_sentence(self.gate.code_place().allowed_usb()),
             status::DONE => self.say(b"\nRefused until it is unplugged.\n"),
             status::GONE => self.say(b"\nThat device left or was answered already. Nothing changed.\n"),
             status::NOT_ALLOWED => self.say(b"\nThat user is not an administrator. Nothing changed.\n"),
+            status::CONTAINED => self.say_sentence(self.gate.code_place().contained_usb()),
             _ => self.told_failure(rc),
         }
     }
@@ -736,7 +745,8 @@ impl<C: Console, G: Gate> Service<C, G> {
             status::NOT_ALLOWED => self.say(b"\nOnly the user this device made sets a key here. Others have theirs in the signed configuration. Nothing changed.\n"),
             status::CONTAINED => self.say(b"\nThis machine is contained after an attack or a fault, so it takes no new key. You can still remove one. Nothing changed.\n"),
             status::UNCONFIRMED => self.say(b"\nNOT DONE: the disk did not confirm it. No key logs you in now. After a restart look at it again.\n"),
-            status::NOT_KEPT => self.say(b"\nNOT DONE: the disk or the TPM failed. The key before may count again after a restart, so do it again.\n"),
+            status::NOT_KEPT if act != key_act::REMOVE => self.say(b"\nNOT DONE: the disk or the TPM failed. The key before may still log you in, now or after a restart, so do it again. If it fails again, remove the key first and then set the new one.\n"),
+            status::NOT_KEPT => self.say(b"\nNOT DONE: the disk or the TPM failed. The key before may still log you in, now or after a restart, so do it again.\n"),
             _ => self.told_failure(rc),
         }
     }
@@ -795,7 +805,11 @@ impl<C: Console, G: Gate> Service<C, G> {
                 false
             }
             status::NOT_READY => {
-                self.say(if first { b"\nThis device has no code or could not keep the user\n" } else { b"\nlogin: this board cannot verify a login\n" });
+                self.say(if first { b"\nThis device has no code or could not write the user\n" } else { b"\nlogin: this board cannot verify a login\n" });
+                false
+            }
+            status::UNCONFIRMED if first => {
+                self.say(b"\nThe user is written, but the disk did not confirm it. Restart and log in; if a new user is asked for then, make it again\n");
                 false
             }
             status::NO_SESSION => {

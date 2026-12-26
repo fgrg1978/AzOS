@@ -13,9 +13,9 @@ abitest	x86_64	x86_64 abitest	-
 ntest	aarch64	ntest: native system from ring 3 (arm)	-
 ntest	riscv64	ntest: native system from ring 3 (rv)	-
 ntest	x86_64	ntest: native system from ring 3 (x86)	-
-package	aarch64	aarch64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
-package	riscv64	riscv64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
-package	x86_64	x86_64: pkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+package	aarch64	aarch64: azpkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+package	riscv64	riscv64: azpkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
+package	x86_64	x86_64: azpkg outdated and upgrade	fetched over the network, installed, upgraded and started at the next boot
 file	aarch64	sh: power-off keeps a written file (arm)	the file is read back by a second boot
 file	riscv64	sh: power-off keeps a written file (rv)	the file is read back by a second boot
 file	x86_64	sh: power-off keeps a written file (x86)	the file is read back by a second boot

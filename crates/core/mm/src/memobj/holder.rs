@@ -10,7 +10,7 @@ pub(super) fn note_mapping_locked(region: &mut MemObj, key: u32, space: SpaceRef
         return false;
     }
     // None: the Domain maps the object already (memobj_has_mapping), or holds no reference.
-    let Some(h) = region.holders.iter_mut().find(|h| h.refs > 0 && h.key == key && h.map_va == 0) else { return false };
+    let Some(h) = region.holders.iter_mut().find(|h| h.has_own() && h.key == key && h.map_va == 0) else { return false };
     h.map_va = va;
     h.map_pages = pages;
     h.map_off = off;
@@ -68,7 +68,7 @@ pub(super) fn take_mapping_root_locked(region: &mut MemObj, key: u32) -> Option<
 /// Mark dirty every resident page of a writable holder's window, before its record goes: a flush in flight copied the page earlier, and a store after that copy would otherwise reach neither the flusher nor the reclaim.
 /// Sound only when no store through the holder can follow: its unmap and shootdown run in this same `MEMOBJS` section,
 /// the shootdown of its cleared leaves has returned, the leaves are already gone (munmap), or its space has ended.
-pub(super) fn end_write_mapping_locked(region: &mut MemObj, hi: usize) {
+fn end_write_mapping_locked(region: &mut MemObj, hi: usize) {
     let h = &region.holders[hi];
     if !h.map_write || h.map_va == 0 || cfg!(feature = "file-holder-end-no-dirty-canary") {
         return;

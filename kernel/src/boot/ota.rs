@@ -11,6 +11,8 @@ static BOOT_SET_REFUSED: core::sync::atomic::AtomicBool = core::sync::atomic::At
 /// A promised set the volume lacks is unconfirmable and counts toward rollback to the last good slot.
 pub(crate) fn install_boot_set() {
     use azos_ota::BootSetOutcome;
+    #[cfg(feature = "tpm")]
+    super::tpm::settle_floors(azos_ota::ota_new_volume);
     azos_ota::ota_load_held_floors();
     #[cfg(feature = "key-rotation")]
     load_key_set();
@@ -29,10 +31,21 @@ pub(crate) fn install_boot_set() {
     }
 }
 
+/// A record that no boot and no console of this machine counted before. One the console applied when the power went is told again as a
+/// change that was cut ([`super::keys`]).
+#[cfg(feature = "key-rotation")]
+fn tell_new_record(op: u8, seq: u32, id: u64) {
+    use azos_decision::numbers::{record_key_change, KeyAct, KeyWhy};
+    let Some(act) = KeyAct::from_code(op) else { return };
+    record_key_change(act, seq, id, KeyWhy::FoundNew);
+    azos_records::kwarn!("[KEYS] record {} of the chain ({:?}, {:016x}) is new since the last boot: it is signed and in force. If nobody \
+                          applied it here, somebody put it on the disk", seq, act, id);
+}
+
 /// Replay the key-set chain (`KEY_ROTATION`) before the system set, slots, or livepatches are verified.
 #[cfg(feature = "key-rotation")]
 fn load_key_set() {
-    let s = azos_ota::key_set_load(&mut |o| azos_recovery::key_rotation_record(o));
+    let s = azos_ota::key_set_load(&mut |o| azos_recovery::key_rotation_record(o), &mut tell_new_record);
     kprintln!("[KEYS] update key set: {} record(s) applied, key epoch floor {}, {} verifying key(s), genesis {:016x}",
         s.applied, s.floor, s.verifying, s.genesis8);
     if let Some((at, why)) = s.stopped {
@@ -44,6 +57,14 @@ fn load_key_set() {
     // arch-only: microcode is loaded on x86_64 alone.
     #[cfg(target_arch = "x86_64")]
     crate::entry::x86_64::ext::ucode::recheck_against_set();
+}
+
+/// Say at each boot after a key was retired that no recovery system starts. The image is hashed, so after the boot and not in it.
+#[cfg(feature = "key-rotation")]
+pub(crate) fn recovery_check_task(_: usize) {
+    if let Some(found) = azos_ota::key_set_without_recovery() {
+        azos_recovery::key_rotation_record(&found);
+    }
 }
 
 /// Copy `azos.slot=` into OTA state. U-Boot sets it; a `-kernel` boot has none, so the record stands alone.
@@ -118,7 +139,7 @@ fn boot_count_loaded(v: &azos_ota::BootValidation) {
 }
 
 /// Validate A/B, CRC the running slot, then the signature. Enforced refusal does not return.
-/// `/fat` is mounted and CONFIG.INI applied; no secondary hart or task runs yet (`IMG_BUF` has no lock).
+/// `/fat` is mounted and CONFIG.INI applied; no secondary hart or task runs yet.
 pub(crate) fn boot_validate_and_verify_slots() {
     // `Boot` in scope so `reboot` resolves.
     use azos_arch::Boot;
@@ -199,7 +220,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
     }
 
     // `secure-boot-enforced` is compile-time only. Verify always runs; only the halt is cfg-gated.
-    // `IMG_BUF` is a 2 MiB unlocked static mut: one hart, before SMP and any task. Do not move this call later.
+    // One hart, before SMP and any task. Do not move this call later.
     let slot_char = azos_ota::ota_slot_char(active_slot);
     let (mut boot_trust, mut boot_trust_reason, floor_refusal) =
         azos_ota::secure_boot_verify_slot_floored(active_slot, &boot_meta);
@@ -214,6 +235,7 @@ pub(crate) fn boot_validate_and_verify_slots() {
     if let Some(why) = floor_refusal {
         azos_records::kerr!("[SECURE-BOOT] slot {} is signed but refused: {:?}", slot_char, why);
     }
+    azos_ota::ota_note_judged(boot_trust.is_bootable());
     if boot_trust == azos_ota::BootTrust::Verified {
         azos_ota::ota_retain_verified_epoch(active_slot, boot_meta.slot_sec_epoch(active_slot));
     }

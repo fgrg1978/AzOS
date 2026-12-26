@@ -120,6 +120,15 @@ pub fn key_pressed(seen: u64, now: u64) -> bool {
     seen != WORD_ERR && now != WORD_ERR && now != seen
 }
 
+/// What guards the machine against a hang, from the kernel's `POLICY_STATE_WATCHDOG` word.
+pub fn watchdog_name(word: u64) -> &'static str {
+    match word >> 32 {
+        WATCHDOG_HARDWARE => "watchdog hardware ",
+        WATCHDOG_SIMULATED => "watchdog simulated ",
+        _ => "watchdog none ",
+    }
+}
+
 /// Answers in a row that say this row may not use the `energypolicy` endpoint. A kernel without a key, or without `energy`, is no such answer.
 #[derive(Default)]
 pub struct Denials(u32);

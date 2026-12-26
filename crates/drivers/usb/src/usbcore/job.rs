@@ -472,10 +472,13 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             serial: Text::EMPTY,
             hub: None,
             owner: [0; desc::MAX_IFACES],
+            undriven: 0,
             watchers: [0; 4],
             before: None,
             standing: Standing::ByRow,
             unanswered: false,
+            contained: false,
+            stayed: false,
             renew: false,
             idle: 0,
             power: Power::On { since_us: self.hc.clock().now_us() },
@@ -610,7 +613,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         }
         let r = r.and_then(|()| {
             if j.parent.is_none() {
-                dev.before = self.take_stay(j.root_port, dev.vid_pid());
+                let stay = self.take_stay(j.root_port, &dev);
+                dev.before = stay.map(|s| s.claim);
+                dev.stayed = stay.is_some_and(|s| s.worked);
             }
             self.devices[slot as usize - 1] = Some(dev);
             if dev.is_hub() { self.hub_arm(slot) } else { Ok(()) }

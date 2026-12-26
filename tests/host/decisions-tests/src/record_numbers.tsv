@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # The coded numbers of the decision records. They are part of the record format: a line is added, never changed.
-# `= Enum Variant number`: an enum of azos_decision::numbers, written from more than one file.
+# `= Enum Variant number`: an enum of azos_decision::numbers, written from more than one file; `retired` as below.
 # `@ family file first-line marker`: a family one file owns, then `name number` for each of its lines there: those of the
 # block that opens with first-line (`*`: the whole file) that hold marker. The numbers are compared, not the text. `-` is a
 # line that gives none. Two `@` of one family share its numbers. `retired`: no line gives it any more, and none may take it.
@@ -140,6 +140,9 @@
 =	UsbWhy	OnlyKeyboard	22
 =	UsbWhy	ApprovalEnded	23
 =	UsbWhy	NotAdministrator	24
+=	UsbWhy	NoPassphrase	25
+=	UsbWhy	Contained	26
+=	UsbWhy	NotWaiting	27
 =	LoginMethod	Password	1
 =	LoginMethod	Key	2
 =	LoginMethod	Token	3
@@ -147,15 +150,31 @@
 =	LoginMethod	CompanionLink	5
 =	LoginMethod	SshKex	6
 =	LoginMethod	SshRequest	7
-=	LoginMethod	SshKeySet	8
-=	LoginMethod	SshKeyRemoved	9
+=	LoginMethod	SshKeySet	8	retired
+=	LoginMethod	SshKeyRemoved	9	retired
+=	LoginMethod	PassphraseAgain	10
 =	LoginWhy	Admitted	0
 =	LoginWhy	WrongSecret	1
 =	LoginWhy	LockedOut	2
 =	LoginWhy	NotAllowed	3
 =	LoginWhy	NoSecretToVerify	4
 =	LoginWhy	NoTopology	5
-=	LoginWhy	NotKept	6
+=	LoginWhy	NotKept	6	retired
+=	KeyAct	ChainAdd	1
+=	KeyAct	ChainRotate	2
+=	KeyAct	ChainRevoke	3
+=	KeyAct	ChainRaise	4
+=	KeyAct	SshKeySet	5
+=	KeyAct	SshKeyRemoved	6
+=	KeyWhy	Made	0
+=	KeyWhy	WrongSecret	1
+=	KeyWhy	NotAllowed	2
+=	KeyWhy	NotKept	3
+=	KeyWhy	NotAnnounced	4
+=	KeyWhy	FoundMade	5
+=	KeyWhy	FoundNotMade	6
+=	KeyWhy	FoundUnknown	7
+=	KeyWhy	FoundNew	8
 =	AccelWhy	Admitted	0
 =	AccelWhy	NoBackend	1
 =	AccelWhy	DeviceMemory	2
@@ -184,6 +203,9 @@
 =	ExecBasis	OtherPrincipal	16
 =	ExecBasis	ModuleUnconfirmed	17
 =	ExecBasis	RowRefused	18
+=	ExecBasis	NotAdministrator	19
+=	ExecBasis	OrderRefused	20
+=	ExecBasis	NoPassphrase	21
 =	ExecSite	SpawnEx	0
 =	ExecSite	Execve	1
 =	ExecSite	Module	2
@@ -381,6 +403,9 @@
 	CowOom	1
 	Quota	2
 	DemandOom	3
+	OverPromise	4
+	Listed	5
+	RtNoFrame	6
 @	clocksource reason	kernel/src/entry/x86_64/ext/tsc_watchdog.rs	*	: u64 =
 	NOT_INVARIANT	1
 	RAN_FAST	2
@@ -453,6 +478,7 @@
 	EffectLive	14
 	WakePending	15
 	DriverBusy	16
+	GuestRuns	18
 @	nic-queue why	crates/net/stack/src/nic_queue.rs	pub const fn code(self) -> u64 {	=>
 	Primary	1
 	LinkPath	2
@@ -495,6 +521,7 @@
 	Cut	15
 	RecoverySlot	16
 	Prev	17
+	RecoveryRole	18
 @	opp-apply outcome	crates/core/energy/src/opp.rs	pub const fn code(self) -> u32 {	=>
 	Applied	0
 	Capped	1
@@ -678,6 +705,7 @@
 	DtbPosture	27
 	FormatWriteAsString	28
 	FillRefused	29
+	BusSpelling	30
 @	package-install step 22 detail	crates/core/pkg/src/index.rs	pub enum IndexWhy {	,
 	Short	1
 	Magic	2

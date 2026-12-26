@@ -12,9 +12,9 @@
 //! kernel calls behind [`Env`], and the two threads.
 //!
 //! A call can land while a period is due, so there are two threads. The main
-//! thread only serves calls. Its `READ` on the endpoint is stamped on that
-//! thread, it sleeps in `accept`, and the caller's priority arrives with the
-//! IPC fast path. The pump calls [`Server::tick`] every few milliseconds while a
+//! thread serves the calls and hears that a client is gone, asleep on one event
+//! port. Its `READ` on the endpoint is stamped on that thread, and so are the
+//! endpoints whose send rights the clients hold: it makes and closes them. The pump calls [`Server::tick`] every few milliseconds while a
 //! stream runs, and parks on a futex when none does.
 //!
 //! One priority-inheritance futex guards the state. A spin would be wrong
@@ -54,8 +54,8 @@ use azos_devif::{Lent, MsgDesc, SoundIdl};
 use azos_libsys as sys;
 use azos_rings::region::SpscSlots;
 use server::{DevMem, Env, Limits, Mapped, Server};
-use azos_srv::sys::Calls;
-use azos_srv::{Handler, Server as Loop};
+use azos_srv::sys::Port;
+use azos_srv::{Event, Handler, Server as Loop};
 use sys::dev::{Ep, SoundCall, SoundClient};
 use sys::pi::{PiLock, PiSelf};
 
@@ -72,8 +72,13 @@ fn make_arena(pages: usize) -> Option<Region> {
     Some(Region { cap: cap.into_raw(), va: va.as_ptr() as usize })
 }
 
+/// The endpoints this Domain has at once: the one it serves, and one for each stream and the capture lease.
+const _: () = assert!(azos_limits::AUDIO_MAX_STREAMS as usize + 2 <= azos_limits::IPC_ENDPOINTS_PER_TASK as usize, "AUDIO_MAX_STREAMS + 2 is past IPC_ENDPOINTS_PER_TASK");
+
 struct Kernel {
     snd: SoundClient<Ep>,
+    /// The main thread's event port, which is never closed.
+    events: sys::CapRef<'static, sys::targets::Port>,
     /// The arena while device playback is open.
     dev: Option<Region>,
     /// Ready and done queue, a page each: made for the first device playback and kept for good.
@@ -121,6 +126,10 @@ impl Env for Kernel {
 
     fn release(&mut self, cap: azos_abi::cap::HandleWord) {
         let _ = sys::caps::close(cap);
+    }
+
+    fn watch(&mut self, end: azos_abi::cap::HandleWord, id: u64) -> bool {
+        sys::CapRef::from_raw(end).is_some_and(|ep| sys::port::bind(self.events, sys::port::Source::Senders(ep), id).is_ok())
     }
 
     fn wake(&mut self, addr: usize) {
@@ -369,9 +378,18 @@ pub extern "C" fn _start() -> ! {
         arena_bytes_max: azos_limits::AUDIO_ARENA_KB_MAX as u64 * 1024,
         capture: azos_limits::AUDIO_CAPTURE,
     };
+    let Some((port, events)) = Port::create().ok().and_then(|p| sys::CapRef::from_raw(p.cap.raw()).map(|events| (p, events))) else {
+        sys::println(b"[audiod] FAILED: no event port");
+        sys::exit(1);
+    };
+    // Before this thread makes any other endpoint: the calls it answers come through the one its row names.
+    if port.bind_served(CALLS).is_err() {
+        sys::println(b"[audiod] FAILED: the calls on endpoint.audio reach no port");
+        sys::exit(1);
+    }
     // SAFETY: no other thread exists yet.
     unsafe {
-        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), dev: None, queues: None }, limits);
+        Server::init_in(&mut *SHARED.state.get(), Kernel { snd: SoundClient::new(Ep(ep)), events, dev: None, queues: None }, limits);
         *SHARED.up.get() = true;
     }
     if PUMP_STACK.take().is_none_or(|s| sys::thread::create(pump_thread, s, 0).is_err()) {
@@ -384,18 +402,47 @@ pub extern "C" fn _start() -> ! {
     }
     sys::println(b"[audiod] AzOS audio server (Sound on endpoint.audio, mixing into sound.0)");
 
-    Loop::calls_only(Calls).run(&mut Audio { me: pi_self() })
+    let mut audio = Audio { me: pi_self() };
+    audio.settle();
+    Loop::new(port).run(&mut audio)
 }
 
-/// Calls on `endpoint.audio`. Served on the main thread.
+/// The key the calls on `endpoint.audio` are bound under.
+const CALLS: u64 = 0;
+
+/// Calls on `endpoint.audio`, and the end of the clients that made them. Served on the main thread.
 struct Audio {
     me: PiSelf,
 }
 
-impl Handler<Calls> for Audio {
+impl Audio {
+    /// Close the endpoints of the streams that ended and have one ready for the next `open`. Not under the lock: a new endpoint
+    /// may wait for the place of an old one, and the mixer would wait with it.
+    fn settle(&mut self) {
+        while let Some(end) = with(self.me, |s| s.take_retired()) {
+            let _ = sys::caps::close(end);
+        }
+        if with(self.me, |s| s.wants_end()) {
+            if let Ok(end) = sys::ipc::create_endpoint() {
+                with(self.me, |s| s.give_end(end.into_raw()));
+            }
+        }
+    }
+}
+
+impl Handler<Port> for Audio {
     const TAKES: u8 = SoundIdl::REQ_CAPS_MAX;
 
-    fn call(&mut self, _k: &mut Calls, handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
+    /// The kernel says a client is gone, under the id its stream was watched with ([`Env::watch`]).
+    fn other(&mut self, _k: &mut Port, ev: &Event) {
+        if ev.source_type == azos_abi::syscall_nr::PORT_EVENT_NO_SENDERS {
+            with(self.me, |s| s.client_gone(ev.key));
+            self.settle();
+        }
+    }
+
+    fn call(&mut self, _k: &mut Port, handle: u64, req: &MsgDesc, rep: &mut MsgDesc) {
+        self.settle();
         // Badge of the cap the call arrived on. Unbadged is 0, and that caller is refused.
         let badge = if req.flags & azos_abi::ipc_msg::MSG_BADGED != 0 { req.badge as u32 } else { 0 };
         with(self.me, |s| {

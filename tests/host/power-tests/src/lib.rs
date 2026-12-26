@@ -22,13 +22,53 @@ fn locked_console_power_orders() {
     assert!(all.iter().all(|o| taken(false, o)) && !taken(true, b""));
 }
 
-/// A press before the service started is not one it answers, and no key is no press.
+/// A press is a count that differs from the last one, the first included; no key is no press.
 #[test]
 fn power_key_counts_from_start() {
     use azos_power::WORD_ERR;
     use policy::key_pressed;
     assert!(!key_pressed(3, 3) && key_pressed(3, 4));
     assert!(!key_pressed(WORD_ERR, WORD_ERR) && !key_pressed(3, WORD_ERR) && !key_pressed(WORD_ERR, 3));
+}
+
+/// `power state` names the kind of the word, and a word it does not know promises nothing. Mutant `watchdog-shown-as-hardware`.
+#[test]
+fn watchdog_kind_is_named() {
+    use azos_power::{WATCHDOG_HARDWARE, WATCHDOG_NONE, WATCHDOG_SIMULATED};
+    let name = |kind: u64| policy::watchdog_name(kind << 32 | 500);
+    assert_eq!(name(WATCHDOG_HARDWARE), "watchdog hardware ");
+    assert_eq!(name(WATCHDOG_SIMULATED), "watchdog simulated ");
+    assert_eq!((name(WATCHDOG_NONE), name(7)), ("watchdog none ", "watchdog none "));
+    let source = include_str!("../../../../userspace/services/power/src/main.rs");
+    let shown = source.find("policy::watchdog_name(watchdog_word)").expect("the command prints it");
+    assert!(shown < source.find("if !line(\"mode\"").unwrap(), "a kernel without an energy policy says it too");
+}
+
+/// The count to compare with is read before any driver is asked, so a press while the devices are set up is answered too.
+/// Mutant `power-key-read-late`.
+#[test]
+fn power_key_is_read_before_the_devices() {
+    let source = include_str!("../../../../userspace/services/power/src/main.rs");
+    let serve = source.split_once("fn apply_cmd(").unwrap().1.split_once("\n}").unwrap().0;
+    let at = |needle: &str| serve.find(needle).unwrap_or_else(|| panic!("the service misses {needle}"));
+    assert_eq!(serve.matches("k.state(POLICY_STATE_POWER_KEY as u32)").count(), 1);
+    let key = at("let mut key = Key { seen: k.state(POLICY_STATE_POWER_KEY as u32) };");
+    assert!(key < at("apply_plan(") && key < at("open_devices()") && key < at("poll_devices("));
+}
+
+/// Every call to a driver ends: the ones on a device at the time its turn set, the battery's at one of its own. The key is
+/// looked at before each. Mutants `power-clock-page-alone`, `power-driver-waits-for-ever`, `power-battery-waits-for-ever`, `power-key-after-the-drivers`.
+#[test]
+fn hung_driver_does_not_hold_the_key() {
+    let source = include_str!("../../../../userspace/services/power/src/main.rs");
+    let code: String = source.lines().map(|l| l.split("//").next().unwrap()).collect::<String>().split_whitespace().collect();
+    assert_eq!(code.matches("Client::new(self.ep)").count(), 1);
+    assert!(code.contains("Client::new(self.ep).with_deadline(self.until)"));
+    assert!(code.contains("SensorClient::new(sys::dev::Ep(ep)).with_deadline(answer_by()).read()") && !code.contains("sensor_read("));
+    assert!(code.contains("letmutbefore=|dev:&mutDevice|{key.look(k);dev.until=answer_by();};devices::poll_all(devs,tracked,&mutbefore,"));
+    assert!(code.contains("fnanswer_by()->u64{devices::answer_by(now_ns())}"));
+    assert!(code.contains("fnnow_ns()->u64{devices::now_ns(sys::vdso_now_ns(),sys::uptime_ecall)}"));
+    assert_eq!(code.matches("vdso_now_ns").count(), 1, "every time has the call behind it");
 }
 
 /// A row that may not use the endpoint stops after three refusals. A machine with no key is asked for ever.
@@ -539,7 +579,7 @@ mod wire {
         for code in 1..POLICY_REFUSED_COUNT as u32 {
             assert_ne!(refusal_name(code), "unknown", "{code}");
         }
-        for code in 1..=SUSPEND_REFUSED_DRIVER_BUSY {
+        for code in 1..=SUSPEND_REFUSED_GUEST_RUNS {
             assert_ne!(suspend_refusal_name(code), "unknown", "{code}");
         }
         for code in 1..=HOTPLUG_REFUSED_NEVER_STOPPED {

@@ -304,9 +304,13 @@ pub mod lend;
 #[path = "../../../../crates/core/ipc/src/endpoint.rs"]
 pub mod endpoint;
 
-/// `endpoint::label` tells the rings of a task what its scope sheds. No ring here.
+/// `endpoint::label` tells the rings of a task what its scope sheds, and asks what they hold. No ring here.
 pub mod io_ring {
     pub(crate) fn shed(_slot: usize, _labels: u32) {}
+    pub(crate) fn let_go(_slot: usize) {}
+    pub(crate) fn unread(_slot: usize) -> u32 {
+        0
+    }
 }
 
 /// The serial lock `endpoint.rs`'s embedded suite takes.
@@ -375,6 +379,13 @@ mod irq_bind {
 }
 #[path = "../../../../crates/core/ipc/src/cap_seed.rs"]
 pub mod cap_seed;
+mod ioring_sqpoll {
+    std::thread_local!(pub(super) static PERMIT: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) });
+
+    pub(crate) fn apply_permit(tid: u32, idle_ms: u32) {
+        PERMIT.with(|p| p.set(Some((tid, idle_ms))));
+    }
+}
 #[path = "../../../../crates/core/syscall/src/row_seed.rs"]
 pub mod row_seed;
 #[cfg(test)]
@@ -382,6 +393,8 @@ mod row_seed_tests;
 
 #[cfg(test)]
 mod sched_tests;
+#[cfg(test)]
+mod slot_write_tests;
 
 #[cfg(test)]
 mod caps_tests;
@@ -415,6 +428,9 @@ mod compmgr_view;
 /// manager records as refused on every boot.
 #[cfg(test)]
 mod manager_authority;
+
+#[cfg(test)]
+mod image_table_tests;
 
 #[cfg(test)]
 mod stand_in;
@@ -542,6 +558,7 @@ pub(crate) mod host_machine {
         ONCE.call_once(|| {
             hwbus::with(|b| {
                 let mut q = Quiet;
+                b.set_memory_check(|_, _, _| None);
                 b.add(hwbus::Device::dt("rtc@101000", b"google,goldfish-rtc\0", 0x10_1000, 0x1000, 11), &mut q).unwrap();
                 b.add(hwbus::Device::dt("test@100000", b"sifive,test1\0sifive,test0\0syscon\0", 0x10_0000, 0x1000, 0), &mut q).unwrap();
                 b.add(hwbus::Device::dt("gpio@9030000", b"arm,pl061\0arm,primecell\0", 0x903_0000, 0x1000, 39), &mut q).unwrap();
@@ -751,11 +768,9 @@ mod infer_badge_tests;
 /// `admission_check` is where a violation is refused.
 ///
 /// **Canary** (`--features neverallow-canary`, `neverallow::check` finds
-/// nothing): `each_rule_refuses_its_grant`,
-/// `an_exception_covers_its_rule_its_row_and_its_grants_only`,
-/// `the_listed_rows_hold_only_their_own_actuators`,
-/// `admission_check_refuses_a_row_a_rule_forbids` and
-/// `a_desktop_image_grants_no_motor` go red, and nothing else does.
+/// nothing): for each rule a test that expects its refusal, naming its id,
+/// goes red, here or in another module, and no test on another matter does
+/// (`tools/gate/neverallow_pins.py`).
 #[cfg(test)]
 mod neverallow_tests;
 
@@ -953,9 +968,9 @@ mod nodump_tests;
 mod auditor_tests;
 
 // The contract levels this suite was reviewed against (tools/lint/api_surface.py).
-const _: () = assert!(azos_arch_api::API_LEVEL == 19);
-const _: () = assert!(azos_drv_api::API_LEVEL == 11);
-const _: () = assert!(azos_devif::API_LEVEL == 32);
+const _: () = assert!(azos_arch_api::API_LEVEL == 21);
+const _: () = assert!(azos_drv_api::API_LEVEL == 13);
+const _: () = assert!(azos_devif::API_LEVEL == 34);
 const _: () = assert!(azos_hwbus::API_LEVEL == 18);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 46);
+const _: () = assert!(azos_topology::API_LEVEL == 53);

@@ -74,14 +74,14 @@ pub(super) unsafe fn wake_enqueue_preempting(cpu: usize, idx: usize, check: bool
     appended
 }
 
-/// The facts of task `idx` for [`preempt::must_preempt`]. A DL task's deadline is the one its hart last published; `cpu` is that hart (a reservation is pinned to its admitting hart). The running task competes as the pick sees it (`classes::level_class`), the woken one by its label.
+/// The facts of task `idx` for [`preempt::must_preempt`]. A DL task's deadline is the one its hart last published; `cpu` is that hart (a reservation is pinned to its admitting hart). The running task competes as the pick sees it (`classes::level_class`), and so does a woken one lent a band level; another woken one by its label.
 #[inline]
 unsafe fn preempt_facts(cpu: usize, idx: usize, running: bool) -> preempt::Running {
     use crate::sc::Class;
     let p = task_ref(idx).priority.load(Ordering::Relaxed);
     let class = match classes::class_of(idx) {
         Some(c @ (Class::Dl | Class::Stop)) => c,
-        _ if running => classes::level_class(p),
+        _ if running || rt::lent_level(idx) == p => classes::level_class(p),
         c => c.unwrap_or(Class::Fair),
     };
     preempt::Running {
@@ -113,7 +113,7 @@ unsafe fn wake_preempt_check(cpu: usize, idx: usize) {
             cand.fair_wins = fairq::wake_preempts(cpu, cur_idx, idx);
         }
     }
-    if preempt::local_resched(cur, cand) {
+    if preempt::local_resched(cur, cand) || (cur.is_some() && rt::gives_way(cpu, cur_idx)) {
         azos_sync::preempt::set_need_resched();
     }
 }
@@ -265,6 +265,9 @@ unsafe fn wake_target_cpu(idx: usize, task: &Task) -> usize {
     match azos_energy::seams::PLACEMENT {
         azos_energy::Placement::Legacy => if let Some(p) = task.pinned() {
             p.min(ncpu() - 1)
+        } else if let Some(payer) = rt::lend_cpu(idx) {
+            // It runs in the band on a budget of that CPU, and nowhere else.
+            payer
         } else {
             // "Emptiest hart" is not "hart that will dispatch this task": a woken task parked behind permanently higher-priority work is lost, not slow. Approximate and unlocked, like the metric it replaces: a stale sample costs one suboptimal placement, never correctness.
             let prio = task.priority.load(Ordering::Relaxed);
@@ -342,7 +345,7 @@ fn note_wake_move(task: &Task, cpu: usize, prio: u32) {
 pub(super) unsafe fn ipc_wake_target_cpu(idx: usize, task: &Task) -> usize {
     let azos_energy::Placement::Legacy = azos_energy::seams::PLACEMENT;
     #[cfg(feature = "sched-ipc-affinity")]
-    if task.affinity() < 0 {
+    if task.affinity() < 0 && rt::lend_cpu(idx).is_none() {
         let num_online = NUM_ONLINE_CPUS.load(Ordering::Acquire).min(MAX_CPUS);
         if num_online > 1 {
             let here = current_cpu_id();

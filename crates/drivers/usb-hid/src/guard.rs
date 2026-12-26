@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel's sink behind [`azos_usb::confirm`]: keys of a device that is not trusted are its code, and nothing else sees them.
-//! It stands after the driver, so the kernel placement and the ring-3 one pass the same check. A pointer's events are never held.
+//! It stands after the driver, so the kernel placement and the ring-3 one pass the same check. A pointer's events are not held, and those of a device that came while the machine was contained are dropped.
 
 use azos_input_wire::event::*;
 use azos_usb::class::Claim;
@@ -23,8 +23,18 @@ const WORDS: usize = (BTN_MOUSE as usize).div_ceil(64);
 #[derive(Clone, Copy)]
 struct Dev {
     claim: Claim,
+    /// Set once it left the machine.
+    parted: Option<Parted>,
     /// Keys whose press was swallowed: their repeats and their release are too.
     swallowed: [u64; WORDS],
+}
+
+/// What a device might do when it left. The gate has forgotten it, and a driver in ring 3 may still owe its last events: the
+/// release of a key, or whatever a device that was not let in sent.
+#[derive(Clone, Copy)]
+struct Parted {
+    types: bool,
+    moves: bool,
 }
 
 impl Dev {
@@ -78,7 +88,7 @@ impl Sink for Guarded<'_> {
 
     fn bound(&mut self, dev: u8, claim: Claim, keys: bool) {
         if let Some(d) = self.devs.get_mut(dev as usize) {
-            *d = Some(Dev { claim, swallowed: [0; WORDS] });
+            *d = Some(Dev { claim, parted: None, swallowed: [0; WORDS] });
             if keys {
                 self.gate.meet(claim, Kind::Keyboard);
             }
@@ -89,9 +99,12 @@ impl Sink for Guarded<'_> {
         // An interface nobody announced has no device to answer for it.
         let Some(d) = self.devs.get_mut(dev as usize).and_then(Option::as_mut) else { return };
         if ty != EV_KEY || code >= BTN_MOUSE {
+            if ty != EV_SYN && self.gate.keys_only(d.claim) && !d.parted.is_some_and(|p| p.moves) {
+                return;
+            }
             return self.sink.event(dev, ty, code, value);
         }
-        let trusted = self.gate.meet(d.claim, Kind::Keyboard) == Standing::Trusted;
+        let trusted = self.gate.meet(d.claim, Kind::Keyboard) == Standing::Trusted || d.parted.is_some_and(|p| p.types);
         if d.is_swallowed(code, value) {
             return;
         }
@@ -120,6 +133,11 @@ impl Sink for Guarded<'_> {
     }
 
     fn left(&mut self, claim: Claim) {
+        // The first of its interfaces to leave speaks for all: after it the gate knows none.
+        let parted = Parted { types: self.gate.lets_type(claim), moves: !self.gate.keys_only(claim) };
+        for d in self.devs.iter_mut().flatten().filter(|d| d.parted.is_none() && d.claim.same_device(claim)) {
+            d.parted = Some(parted);
+        }
         self.gate.forget(claim);
     }
 }

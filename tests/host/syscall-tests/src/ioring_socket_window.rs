@@ -63,7 +63,7 @@ fn ring_entry_asks_ring_owner() {
     // The owner points its socket elsewhere: the next send is news to the ring's owner.
     assert_eq!(azos_net::socket::socket_connect(fd, &azos_net::SockAddr::v4([10, 0, 2, 8], 9000), 0), 0);
     ASKED.lock().unwrap().clear();
-    let _ = (KERNEL_IORING_OPS.net_send)(s.tid, h.into(), [b'x'].as_mut_slice().into(), 0);
+    let _ = (KERNEL_IORING_OPS.net_send)(s.tid, h.into(), [b'x'].as_mut_slice().into(), &|| 0);
     assert_eq!(*ASKED.lock().unwrap(), [s.tid], "send");
     azos_sched::set_current_task_tid(s.tid);
 }
@@ -125,6 +125,72 @@ fn polled_send_keeps_published_label() {
     publish();
     poll();
     assert_eq!(read(), (4, 0), "the queue ran empty, and the label stayed");
+}
+
+/// A poller receives an agent's datagram for a program that keeps its requests apart, whose other thread is `thread`. What the
+/// program's leader, which owns the ring, and that thread hold a request later, and once the leader has read the completion.
+fn held_after_poll(thread: u32) -> [(u32, u32); 2] {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    use azos_ipc::endpoint::label;
+    use azos_net::socket::{self, SockAddr};
+    let _w = Window::open();
+    let (_s, _p, _f, owner, ring, r) = polled_ring();
+    azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
+    if thread != 0 {
+        azos_sched::group::shim_join_group(thread, owner);
+    }
+    label::__reset_for_tests();
+    label::set_apart(owner, true);
+    let at = SockAddr::v4([127, 0, 0, 1], 7845);
+    let server = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
+    assert_eq!(azos_net::socket_bind(server, &at), 0);
+    let client = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, owner);
+    assert_eq!(socket::socket_connect(client, &at, 0), 0);
+    let to = grant::<azos_caps::cap::targets::Socket>(owner, CapPerms::RW, client as u32);
+    let from = grant::<azos_caps::cap::targets::Socket>(owner, CapPerms::RW, server as u32);
+    let mut data = *b"ring";
+    assert_eq!((KERNEL_IORING_OPS.net_send)(owner, to, data.as_mut_slice().into(), &|| LABEL_AGENT), Ok(4));
+    assert_eq!(label::effective(owner), 0, "nothing received yet");
+    unsafe {
+        let tail = (*ring).sq_tail.load(Ordering::Acquire);
+        (*ring).sq_entries[tail as usize % RING_SQ_SIZE] = sqe(OP_NET_RECV, from, 0, 4);
+        (*ring).sq_tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+    azos_sched::set_current_task_tid(POLLER_TID);
+    let _ = azos_ipc::io_ring::io_ring_sqpoll_pass(r);
+    azos_sched::set_current_task_tid(owner);
+    let held = || (label::effective(owner), label::effective(thread));
+    label::enter(owner, 0);
+    label::leave(owner);
+    let seen = held();
+    unsafe { (*ring).cq_head.store((*ring).cq_tail.load(Ordering::Acquire), Ordering::Release) };
+    label::leave(owner);
+    let after = held();
+    label::__reset_for_tests();
+    azos_sched::group::shim_join_group(thread, 0);
+    [seen, after]
+}
+
+/// The other way: what a poller receives for a program that keeps its requests apart is on the program through the
+/// requests that follow, until it has read the completion. Mutant `ring-receive-unlabelled`.
+#[test]
+fn polled_receive_labelled_until_read() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    if !azos_limits::IORING_SQPOLL || !azos_ipc::endpoint::label::ENABLED { return; }
+    let _g = serial();
+    assert_eq!(held_after_poll(0), [(LABEL_AGENT, 0), (0, 0)], "held until read, and no longer");
+}
+
+/// Any thread of the program may read the window: each holds the label, and keeps it when the ring's owner lets go.
+/// Mutant `ring-receive-marks-owner-alone`.
+#[test]
+fn polled_receive_marks_every_thread() {
+    use azos_abi::ipc_msg::LABEL_AGENT;
+    if !azos_limits::IORING_SQPOLL || !azos_ipc::endpoint::label::ENABLED || azos_limits::IPC_LABELS_PER_THREAD { return; }
+    const THREAD: u32 = 0x7c1f_0004;
+    let _g = serial();
+    let _thread = call_label::bound(THREAD, SLOT + 2);
+    assert_eq!(held_after_poll(THREAD), [(LABEL_AGENT, LABEL_AGENT), (0, LABEL_AGENT)]);
 }
 
 /// `(label, level)` the egress gate finds behind each destination it is asked about.

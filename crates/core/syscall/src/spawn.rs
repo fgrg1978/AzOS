@@ -12,6 +12,7 @@ use crate::row_seed::Kept;
 use crate::row_seed::{self, Grant, Seeded};
 use azos_ipc::cap_seed::SeedOutcome;
 use azos_records::kwarn;
+use azos_sched::process::elf_bounds::{lay_head, HEAD_BYTES};
 use azos_sched::spawn::SpawnError;
 use azos_topology::{BandEntry, MaybeStr};
 
@@ -54,8 +55,14 @@ pub(crate) struct ImageRead {
     /// The content stamp, when it held across the read. A kept image is keyed by it.
     pub stamp: Option<crate::file_ops::ContentStamp>,
     streamed: bool,
+    /// The bytes from the start of the file it is judged by, at the start of the buffer. All of them when it is not streamed.
+    head: usize,
     file: ImageFile,
 }
+
+/// The most of a streamed image that is judged before the rest is read. What is left of the buffer streams it.
+const HEAD_MAX_BYTES: usize = EXEC_MAX_BYTES / 2;
+const _: () = assert!(HEAD_BYTES <= HEAD_MAX_BYTES, "EXEC_BOUNCE_KB holds the head of an image and a run of the rest");
 
 /// A streamed image whose digest is cached is not hashed here: the load hashes every byte it copies and refuses a mismatch.
 pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: &mut ExecBuf) -> Result<ImageRead, i64> {
@@ -66,7 +73,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: 
     let mut file = ImageFile { fd: -1 };
     if size <= buf.len() {
         let v = crate::image_cache::read_verified(ops, path, buf)?;
-        return Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: false, file });
+        return Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: false, head: v.total, file });
     }
     if size > STREAM_MAX_BYTES {
         kwarn!("[SPAWN] REFUSED: image of {} bytes exceeds {}", size, STREAM_MAX_BYTES);
@@ -75,14 +82,16 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: 
     let stamp = ops.content_stamp(path).filter(|s| s.size == size as u64);
     file.fd = ops.open_at(crate::file_ops::ROOT_DIR, path, azos_abi::fs::OpenFlags::READ) as i32;
     if file.fd < 0 { return Err(-1); }
-    let (hdr, chunk) = buf.split_at_mut(STREAM_HDR_BYTES);
+    let first = file.read_full(ops, 0, &mut buf[..HEAD_BYTES]);
+    let head = azos_sched::process::image_head_len(&buf[..first], size, HEAD_MAX_BYTES).max(HEAD_BYTES);
+    let (hdr, chunk) = buf.split_at_mut(head);
     let mut at = 0;
     let v = crate::image_cache::read_verified_stream(ops, path, stamp, size, hdr, chunk, |dst| {
         let n = file.read_full(ops, at, dst);
         at += n;
         n
     })?;
-    Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: true, file })
+    Ok(ImageRead { total: v.total, digest: v.digest, hit: v.hit, stamp: v.stamp, streamed: true, head, file })
 }
 
 /// The bytes in `buf`, or the header and a filler that streams the segments again and checks the digest.
@@ -96,10 +105,15 @@ pub(crate) fn with_elf<R>(
     if !img.streamed {
         return f(azos_sched::spawn::ElfImage::Bytes(&buf[..img.total]));
     }
-    let (hdr, chunk) = buf.split_at_mut(STREAM_HDR_BYTES);
+    let (hdr, chunk) = buf.split_at_mut(img.head);
+    let hdr = &*hdr;
     let mut fill = |user_pt: usize, delta: usize| -> bool {
         let mut h = azos_caps::seccomp::ImageHasher::new();
-        let mut rd = |off: usize, dst: &mut [u8]| img.file.read_full(ops, off, dst);
+        let mut rd = |off: usize, dst: &mut [u8]| {
+            let n = img.file.read_full(ops, off, dst);
+            lay_head(hdr, off, &mut dst[..n]);
+            n
+        };
         if !azos_sched::process::fill_elf_segments(user_pt, delta, hdr, img.total, chunk, &mut rd, &mut h) {
             return false;
         }
@@ -118,9 +132,6 @@ pub(crate) fn with_elf<R>(
     };
     f(azos_sched::spawn::ElfImage::Streamed { hdr: &hdr[..], len: img.total, digest: &img.digest, fill: &mut fill })
 }
-
-/// The program header table must lie inside them.
-const STREAM_HDR_BYTES: usize = 4096;
 
 /// Closed on every exit.
 struct ImageFile {
@@ -255,11 +266,12 @@ pub fn spawn_path_ex(
                     why.name(), why.status().code(),
                 );
                 crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_RT, 0);
-                return SpawnEx::Failed(if why.status() == azos_abi::error::Status::Invalid {
-                    azos_abi::error::Status::Invalid.to_syscall_ret()
-                } else {
-                    azos_abi::error::Status::Busy.to_syscall_ret()
-                });
+                return SpawnEx::Failed(match (why, why.status()) {
+                    // Over within a period: a supervisor asks again and counts no failure.
+                    (azos_sched::rt_core::Refusal::RunAhead, _) => azos_abi::error::Status::Again,
+                    (_, azos_abi::error::Status::Invalid) => azos_abi::error::Status::Invalid,
+                    _ => azos_abi::error::Status::Busy,
+                }.to_syscall_ret());
             }
         }
         let params = match sched {
@@ -316,13 +328,16 @@ pub fn spawn_path_ex(
                 if e == SpawnError::Interp {
                     crate::handlers::record_interp_refused(&digest);
                 }
+                if matches!(e, SpawnError::BadImage | SpawnError::Abi | SpawnError::Isa | SpawnError::Interp | SpawnError::ForeignInterp) {
+                    kwarn!("[SPAWN] REFUSED: {} -- its image does not load ({:?})", plan.profile.image, e);
+                }
                 return SpawnEx::Failed(refusal(e));
             }
         };
         // Before anything writes into the child.
         if let Source::Read(img, buf) = &src {
             if let Some(st) = img.stamp.filter(|_| crate::image_cache::FRAME_BUDGET != 0) {
-                let hdr = &buf[..if img.streamed { STREAM_HDR_BYTES } else { img.total }];
+                let hdr = &buf[..img.head];
                 if let Some((pages, kept)) =
                     azos_sched::spawn::capture_image(&child, hdr, crate::image_cache::FRAME_BUDGET)
                 {
@@ -336,6 +351,9 @@ pub fn spawn_path_ex(
     let t_post = census::now();
     let mut child = child;
     let tid = child.tid();
+    let me = azos_sched::current_task_tid();
+    // Before the reservation: the gate judges it on the child's labels.
+    azos_ipc::endpoint::label::descend(me, tid);
     crate::families::install_image(tid, plan.topology_key, &digest);
     // Remembered before the reservation. Recorded after, `rt::reserve` finds no row and every reservation goes.
     crate::seed_row::record_row_named(tid, plan.topology_key.as_bytes());
@@ -360,11 +378,11 @@ pub fn spawn_path_ex(
         }
         other => other,
     };
+    crate::topo_sched::apply_principal(tid, plan.topology_key, Some(me));
     match sched {
         crate::topo_sched::TopoSched::Apply { priority, class, declared, floored, .. } => {
             crate::topo_sched::apply_timer_slack(tid, plan.topology_key);
             crate::topo_sched::apply_call_budget(tid, plan.topology_key);
-            crate::topo_sched::apply_principal(tid, plan.topology_key, Some(azos_sched::current_task_tid()));
             if floored {
                 crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_FLOOR, tid);
             }
@@ -569,7 +587,7 @@ pub fn names_badge(row: usize) -> u32 {
 pub fn refusal(e: SpawnError) -> i64 {
     match e {
         SpawnError::OverBudget => azos_abi::error::Status::Quota.to_syscall_ret(),
-        SpawnError::Abi => azos_abi::error::Status::AbiVersion.to_syscall_ret(),
+        SpawnError::Abi | SpawnError::OldBuild => azos_abi::error::Status::AbiVersion.to_syscall_ret(),
         SpawnError::Isa => azos_abi::error::Status::IsaFeature.to_syscall_ret(),
         _ => -1,
     }

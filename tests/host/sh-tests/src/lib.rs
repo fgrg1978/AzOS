@@ -55,7 +55,7 @@ pub mod messages;
 #[cfg(test)]
 mod commands {
     use crate::messages::lookup;
-    use crate::path::{applet_image, asks_where, command_image, folder_rights, COMMANDS, COREUTIL, TOOLBOX, UUTILS};
+    use crate::path::{applet_image, asks_where, command_image, file_operand, folder_rights, AZPKG, COMMANDS, COREUTIL, TOOLBOX, UUTILS};
     use azos_abi::cap::DirRights;
 
     const SIX: [&[u8]; 6] = [b"basename", b"cat", b"dirname", b"false", b"pwd", b"true"];
@@ -96,6 +96,23 @@ mod commands {
         assert_eq!(folder_rights(COREUTIL, b"cp"), Some(DirRights::WORK));
         assert_eq!(folder_rights(TOOLBOX, b"ls"), Some(DirRights::VIEW));
         assert_eq!(folder_rights(b"/fat/TREE.ELF", b"true"), Some(DirRights::VIEW), "a name counts only in the image of all six");
+    }
+
+    /// The package tool gets the file a person names and no folder, so it starts from any of them.
+    ///
+    /// Mutants `sh-package-file-unlent`, `sh-package-tool-folder-lent`.
+    #[test]
+    fn package_tool_gets_its_file() {
+        for order in [&b"admit"[..], b"install", b"update"] {
+            assert_eq!(file_operand(AZPKG, &[b"azpkg", order, b"../A.PKG"]), Some(2));
+            assert_eq!(file_operand(COREUTIL, &[b"cp", order, b"../A.PKG"]), None, "only that image");
+            assert_eq!(file_operand(AZPKG, &[b"azpkg", order]), None);
+            assert_eq!(file_operand(AZPKG, &[b"azpkg", order, b"A.PKG", b"B.PKG"]), None);
+        }
+        for words in [&[&b"azpkg"[..], b"list"][..], &[b"azpkg", b"remove", b"0A0B0C0D.AZP"], &[b"azpkg", b"upgrade", b"--all"], &[]] {
+            assert_eq!(file_operand(AZPKG, words), None, "{words:?}");
+        }
+        assert_eq!(folder_rights(AZPKG, b"azpkg"), None);
     }
 
     /// **Canary.** Compare with `pwd` alone again: `pwd -P | cat` runs the program, which says `/`.
@@ -517,6 +534,15 @@ mod request_block {
         assert_eq!(r.check_shape(&moves, &argv, &[], 32, 256 * 1024), Ok(()));
         assert_eq!(raw.len(), r.version.size as usize);
         (r, moves, argv)
+    }
+
+    #[test]
+    fn dropped_arguments_are_wiped() {
+        let mut b = core::mem::ManuallyDrop::new(ReqBuilder::new());
+        assert!(b.arg(b"hunter2"));
+        // SAFETY: dropped once, and it owns nothing, so what is left may be read.
+        unsafe { core::mem::ManuallyDrop::drop(&mut b) };
+        assert_eq!(b.argv_blob(), [0; 8]);
     }
 
     #[test]

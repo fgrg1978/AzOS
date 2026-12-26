@@ -205,15 +205,14 @@ fn kept_frames_keep_their_seal() {
     let _g = start();
     let (pt, _) = loaded();
     let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
-    let range = (DATA_VA, END_VA);
+    let range = [(DATA_VA, END_VA), (0, 0)];
     image_cache::keep_frames(&stamp(5, 3), &[7u8; 32], pages, KeptImage { relro: range, ..KeptImage::default() });
     let pin = image_cache::frames_for(&stamp(5, 3)).expect("the same bytes");
     assert_eq!(pin.kept.relro, range, "the sealed range is kept with the frames");
     let pt2 = root();
     assert_eq!(image_frames::map_into(&pin.pages, pt2), Some(4));
     assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_some(), "writable before the seal");
-    let (start, end) = pin.kept.relro;
-    assert!(start != end && azos_mm::pager::seal_range(azos_sched::shim_space(pt2), start, end).is_ok());
+    assert!(azos_mm::pager::seal_ranges(azos_sched::shim_space(pt2), &pin.kept.relro));
     assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, DATA_VA).is_none(), "read-only after it");
     assert!(azos_mm::vmm::translate_user_writable_nofault(pt2, CODE_VA).is_none());
 }
@@ -288,6 +287,49 @@ fn kept_image_names_its_window() {
     image_frames::release(client);
     image_frames::release(plain);
     azos_mm::vmm::destroy_user_pagetable(pt);
+}
+
+/// **A run that is not sealed in the end gives its frames back**: the other part of its image did not fit, or its own bytes did not.
+///
+/// Mutant `sealed-draft-leaked`.
+#[cfg(feature = "sealed")]
+#[test]
+fn unsealed_run_returns_its_frames() {
+    let _g = start();
+    let before = azos_mm::shim_pages_in_use();
+    let written = azos_mm::sealed::draft(2, false, |run| {
+        run.fill(7);
+        true
+    });
+    assert!(written.is_some() && azos_mm::shim_pages_in_use() == before + 2);
+    drop(written);
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+    assert!(azos_mm::sealed::draft(2, true, |_| false).is_none());
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+}
+
+/// **The parts of an image are kept together or not at all**: with a slot short, the first ones do not stay.
+///
+/// Mutant `sealed-slots-one-by-one`.
+#[cfg(feature = "sealed")]
+#[test]
+fn short_slots_keep_no_part() {
+    use azos_mm::sealed::{draft, seal_all, MAX_RUNS};
+    let _g = start();
+    let before = azos_mm::shim_pages_in_use();
+    let parts: [_; MAX_RUNS + 1] = core::array::from_fn(|_| draft(1, false, |_| true).expect("a frame"));
+    assert_eq!(azos_mm::shim_pages_in_use(), before + MAX_RUNS + 1);
+    assert!(seal_all(parts).is_none());
+    assert_eq!(azos_mm::shim_pages_in_use(), before);
+}
+
+/// **The text of a sealed run is guarded when its image asks for it, and its data never is.** Nothing else of the page changes.
+#[test]
+fn sealed_text_takes_the_guard() {
+    use azos_mm::sealed::{perms, Run};
+    let run = |exec| Run { pa: 0, pages: 1, exec };
+    assert_eq!((perms(&run(true), false), perms(&run(true), true)), (rx(), PagePerms { guarded: true, ..rx() }));
+    assert_eq!((perms(&run(false), false), perms(&run(false), true)), (ro(), ro()));
 }
 
 /// **The loader stores nothing in a sealed page, whatever address it computed.** A relocation needs a page the program can write;

@@ -34,7 +34,7 @@ const BUSY_DEMOTED: &str = "demoted-latch";
 /// ([`Refusal::Unschedulable`] when density fits but the analysis does not). A declared task that runs over its budget in a period is
 /// recorded and demoted to its previous fair priority, alone ([`flush_demote`]). The priority is set once this returns ([`declare_and_enter`]).
 pub fn declare(idx: usize, level: u32, runtime_us: u64, period_us: u64) -> Result<usize, Refusal> {
-    declare_booked(idx, level, runtime_us, period_us, false).map(|b| b.cpu)
+    declare_booked(idx, level, runtime_us, period_us, false, &Asked::new(idx, runtime_us, period_us, 0)).map(|b| b.cpu)
 }
 
 /// A booked declaration: the hart, the priority to go back to, and whether the caller declared itself and runs there.
@@ -45,13 +45,9 @@ struct Booked {
 }
 
 /// [`declare`]. `defer`: a caller that declared itself is not charged yet; [`begin_charging`] starts it once its priority is set.
-fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer: bool) -> Result<Booked, Refusal> {
+fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer: bool, asked: &Asked) -> Result<Booked, Refusal> {
     drain_notes();
     let tid = tid_of(idx);
-    let claim = claim_share(idx, rt_core::density_ppm(runtime_us, period_us, 0).unwrap_or(0));
-    let was_booked = booked_anywhere(idx);
-    let held = !was_booked && idx < MAX_TASKS && crate::rt_receipt::held_by_row(tid, runtime_us, period_us, 0, claim.beside());
-    let ahead = !was_booked && !held && idx < MAX_TASKS && held_by_debt(idx, runtime_us, period_us, 0, claim.beside());
     let mut quiet = false;
     let admission = azos_sync::preempt::critical_section();
     let me = crate::smp::current_cpu_id();
@@ -59,15 +55,12 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
     let mut asked_mask = 0u64;
     let mut cause = "-";
     let res_ = (|| {
-        if held {
-            return Err(Refusal::Envelope);
+        if let Some(why) = asked.held {
+            return Err(why);
         }
-        if was_booked {
+        if asked.was_booked {
             cause = BUSY_BOOKED;
             return Err(Refusal::Busy);
-        }
-        if ahead {
-            return Err(Refusal::RunAhead);
         }
         if !azos_limits::SCHED_CLASS_RT {
             return Err(Refusal::ClassOff);
@@ -96,16 +89,8 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         };
         let (mut load, cpu) = admit_fit(Cand { fp: Some(cand), dl: None }, online, mask, density, true, |_| true)
             .map_err(|e| raced(e, &mut cause))?;
-        if cpu_left(cpu) {
-            cause = BUSY_CPU_LEFT;
-            return Err(Refusal::Busy);
-        }
-        if (0..ncpu()).any(|c| slot_of(c, idx).is_some() || fp_slot_of(c, idx).is_some()) {
-            cause = BUSY_BOOKED;
-            return Err(Refusal::Busy);
-        }
-        if running_elsewhere(idx, cpu).is_some() {
-            cause = BUSY_RUNNING_ELSEWHERE;
+        if let Some(why) = overtaken(asked, idx, cpu) {
+            cause = why;
             return Err(Refusal::Busy);
         }
         let k = rt_cpu(cpu).fp_set.iter().position(|s| s.load(Ordering::Relaxed) == usize::MAX)
@@ -124,7 +109,7 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_add(density);
         load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
-        claim.keep(idx);
+        asked.keep(idx);
         rt_cpu(cpu).fp_set[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_FP, Ordering::Release);
         admit_changed(cpu);
@@ -173,8 +158,9 @@ fn declare_booked(idx: usize, level: u32, runtime_us: u64, period_us: u64, defer
 }
 
 /// The running task as [`roam::admit`] takes it from hart to hart.
-struct Roamer {
+struct Roamer<'a> {
     idx: usize,
+    asked: &'a Asked,
     cand: Cand,
     booked: Option<rt_core::Booked>,
     density: u32,
@@ -184,17 +170,18 @@ struct Roamer {
 /// Sleeps that take the task to the hart it is pinned to; one does, unless a wake finds it before its context is saved.
 const MOVE_TRIES: usize = 8;
 
-impl Roamer {
+impl<'a> Roamer<'a> {
     /// The task in slot `idx` with its request, and the harts it may go to. None when it is not the caller, has a pin, holds an
-    /// admission or waits out a demotion: the request is then answered where the task is. Where CPUs differ only those of the class it
+    /// admission, waits out a demotion or is held by its Domain's row: the request is then answered where the task is. Where CPUs differ only those of the class it
     /// runs on, which its budget is for, and never one of `isolcpus`.
-    fn new(idx: usize, cand: Cand, booked: Option<rt_core::Booked>, density: Result<u32, Refusal>) -> (Self, u64) {
-        let who = Self { idx, cand, booked, density: density.unwrap_or(0), pinned: false };
+    fn new(idx: usize, cand: Cand, booked: Option<rt_core::Booked>, density: Result<u32, Refusal>, asked: &'a Asked) -> (Self, u64) {
+        let who = Self { idx, asked, cand, booked, density: density.unwrap_or(0), pinned: false };
         let stays = density.is_err()
             || idx != super::super::my_idx()
             || idx >= MAX_TASKS
             || task_ref(idx).pinned().is_some()
-            || booked_anywhere(idx)
+            || asked.was_booked
+            || asked.held.is_some()
             || LATCH[idx].load(Ordering::Relaxed) >> 2 > now();
         if stays || cfg!(feature = "rt-admit-own-cpu-canary") {
             return (who, 0);
@@ -220,7 +207,7 @@ fn online_harts() -> usize {
     crate::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire).clamp(1, MAX_CPUS)
 }
 
-impl roam::Caller for Roamer {
+impl roam::Caller for Roamer<'_> {
     fn cpu(&self) -> usize {
         // percpu-hint: a stale hart costs a move: `go` pins the task before it looks again
         crate::smp::current_cpu_id()
@@ -260,6 +247,10 @@ impl roam::Caller for Roamer {
             self.pinned = false;
         }
     }
+
+    fn has_moved(&self) -> bool {
+        self.asked.has_moved(self.idx)
+    }
 }
 
 /// [`reserve`] for the running task and a request that names no hart, in the band: on its own hart if that has room, else on another one
@@ -267,8 +258,9 @@ impl roam::Caller for Roamer {
 pub fn reserve_where_room(idx: usize, r: Reservation) -> Result<usize, Refusal> {
     let density = rt_core::density_ppm(r.runtime_us, r.period_us, r.deadline_us);
     let cand = Cand { fp: None, dl: Some(interf(&r)) };
-    let (mut who, harts) = Roamer::new(idx, cand, Some(booked(&r, density.unwrap_or(0))), density);
-    roam::admit(&mut who, harts, || reserve(idx, r))
+    let asked = Asked::new(idx, r.runtime_us, r.period_us, r.deadline_us);
+    let (mut who, harts) = Roamer::new(idx, cand, Some(booked(&r, density.unwrap_or(0))), density, &asked);
+    roam::admit(&mut who, harts, || reserve_asked(idx, r, &asked))
 }
 
 /// [`declare`], then the task's base priority becomes `level`, then it is charged: the one call a class change makes. A caller whose hart
@@ -283,8 +275,9 @@ pub fn declare_and_enter(idx: usize, level: u32, runtime_us: u64, period_us: u64
         t: rt_core::us_to_ticks(period_us, f),
     };
     let density = rt_core::density_ppm(runtime_us, period_us, 0);
-    let (mut who, harts) = Roamer::new(idx, Cand { fp: Some(cand), dl: None }, None, density);
-    let b = roam::admit(&mut who, harts, || declare_booked(idx, level, runtime_us, period_us, true))?;
+    let asked = Asked::new(idx, runtime_us, period_us, 0);
+    let (mut who, harts) = Roamer::new(idx, Cand { fp: Some(cand), dl: None }, None, density, &asked);
+    let b = roam::admit(&mut who, harts, || declare_booked(idx, level, runtime_us, period_us, true, &asked))?;
     super::set_base_priority(idx, level);
     begin_charging(idx, b.here);
     if task_declared(idx).is_none() {

@@ -47,6 +47,7 @@ pub mod swap_extents;
 pub mod swap_hold;
 pub mod pager;
 pub mod aspace;
+pub mod space_bill;
 pub mod va_reuse;
 pub mod memobj;
 pub mod contain;
@@ -71,6 +72,7 @@ pub mod path_reserve;
 pub mod assist;
 pub mod compact;
 pub mod last_resort;
+pub mod shortage;
 pub mod cache;
 pub mod boot_cache;
 #[cfg(feature = "kheap-census")]

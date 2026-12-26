@@ -4,7 +4,7 @@
 //! a streamed write, a proxy close, or a flush independently.
 
 use azos_fs_tests::tmpfs::TmpFs;
-use azos_ota_tests::{floor, floor_anchor, pure, update};
+use azos_ota_tests::{floor, floor_anchor, key_floor, pure, update};
 use pure::*;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -163,11 +163,14 @@ static NV: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 /// The loader and kernel that run, and the ones the index is bound to.
 static KERNEL: AtomicU32 = AtomicU32::new(0);
 static BOUND: AtomicU32 = AtomicU32::new(0);
+/// Writes of `FLOORS.A` and `.B`.
+static FLOOR_WRITES: AtomicU32 = AtomicU32::new(0);
 /// The TPM defines no index: its owner has a password.
 static OWNED: AtomicBool = AtomicBool::new(false);
 static ANCHOR: floor_anchor::Backend = floor_anchor::Backend {
     read: || *NV.lock().unwrap(),
     moved: || BOUND.load(SeqCst) != KERNEL.load(SeqCst),
+    renewable: || !OWNED.load(SeqCst),
     renew: |data| {
         let mut nv = NV.lock().unwrap();
         let on = nv.is_some() && !OWNED.load(SeqCst);
@@ -248,6 +251,7 @@ impl FileSystem for Volume {
     }
     fn write_all(&self, k: &InodeKey, bytes: &[u8]) -> Result<(), FsErr> {
         let plain = k.bytes.starts_with(b"BOOTMETA\0");
+        FLOOR_WRITES.fetch_add(u32::from(k.bytes.starts_with(b"FLOORS.")), SeqCst);
         if fails(Fault::Close) || (plain && fails(Fault::PlainClose)) {
             return Err(FsErr::Io);
         }
@@ -265,9 +269,9 @@ fn reset() -> MutexGuard<'static, ()> {
     INIT.call_once(|| {
         vfs::init();
         vfs_mount_fs(b"/fat", &Volume).unwrap();
-        floor::install(&BACKEND, HELD.load(SeqCst));
         floor_anchor::install(&ANCHOR);
     });
+    floor::install(&BACKEND, HELD.load(SeqCst));
     FAULT.store(Fault::None as u8, SeqCst);
     UNREADABLE.store(0, SeqCst);
     for path in META_FILES.into_iter().chain(OTA_FLOOR_PATHS) {
@@ -754,22 +758,26 @@ fn lost_records_fail_closed() {
     }
 }
 
-/// Each value of `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE`: whether the loss is recorded, and whether a receive, an install
-/// and a system switch are taken. A record already on the volume and its confirmation are left alone.
-/// **Mutants** `floor-loss-open`, `floor-loss-recv-open`, `floor-loss-switch-open`: red.
+/// Each value of `TPM_ABSENT` and `OTA_FLOOR_UNREADABLE`: whether the loss is recorded, whether an install is taken before
+/// anyone says yes, and whether a receive or a system switch even begins. A record already on the volume and its
+/// confirmation are left alone.
+/// **Mutants** `floor-loss-open`, `floor-loss-recv-open`, `floor-loss-switch-open`, `floor-loss-commit-open`: red.
 #[test]
 fn floor_loss_follows_the_policy() {
     use floor::OnLoss;
-    for (on, recorded, refused) in [(OnLoss::GoOn, false, false), (OnLoss::Record, true, false), (OnLoss::RefuseUpdates, true, true)] {
+    for (on, recorded, refused) in [(OnLoss::GoOn, false, false), (OnLoss::Record, true, false), (OnLoss::AskPerson, true, true), (OnLoss::RefuseUpdates, true, true), (OnLoss::Halt, true, true)] {
         let _guard = reset();
         assert_eq!(slots::ota_recv_guard(), Ok(()), "{on:?}: taken before the loss");
         assert_eq!(on.apply(), recorded, "{on:?}");
-        let recv = if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(()) };
-        assert_eq!(slots::ota_recv_guard(), recv, "{on:?}");
+        let when = |refused: bool| if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(()) };
+        let none = refused && on != OnLoss::AskPerson;
+        assert_eq!(slots::ota_recv_guard(), when(none), "{on:?}");
         let switch = slots::ota_update_switch(0).err();
-        assert_eq!(switch == Some(slots::UpdateError::FloorUnknown), refused, "{on:?}: {switch:?}");
+        assert_eq!(switch == Some(slots::UpdateError::FloorUnknown), none, "{on:?}: {switch:?}");
         let before = slots::ota_read_boot_meta().active_slot;
-        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), recv, "{on:?}");
+        assert_eq!(slots::ota_install_guard(Some(9), 10, 20), when(refused), "{on:?}");
+        assert_eq!(slots::ota_install_guard(None, 10, 20), when(refused), "{on:?}: nobody signed it");
+        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), when(refused), "{on:?}");
         assert_eq!(slots::ota_read_boot_meta().active_slot, if refused { before } else { SLOT_B }, "{on:?}");
     }
 }
@@ -778,8 +786,11 @@ fn floor_loss_follows_the_policy() {
 /// **Mutant** `floor-loss-unplugged-weaker`: the answer for no TPM stands alone, red.
 #[test]
 fn unplugged_tpm_is_no_weaker() {
-    use floor::OnLoss::{GoOn, Record, RefuseUpdates};
-    for (absent, unreadable, both) in [(GoOn, Record, Record), (Record, RefuseUpdates, RefuseUpdates), (RefuseUpdates, Record, RefuseUpdates)] {
+    use floor::OnLoss::{AskPerson, GoOn, Halt, Record, RefuseUpdates};
+    for (absent, unreadable, both) in [
+        (GoOn, Record, Record), (GoOn, AskPerson, AskPerson), (Record, Halt, Halt), (RefuseUpdates, Record, RefuseUpdates),
+        (RefuseUpdates, AskPerson, RefuseUpdates), (RefuseUpdates, Halt, Halt),
+    ] {
         assert_eq!(absent.without_tpm(None), absent, "no floor was ever in it");
         assert_eq!(absent.without_tpm(Some(unreadable)), both);
     }
@@ -787,6 +798,279 @@ fn unplugged_tpm_is_no_weaker() {
     assert!(Record.without_tpm(Some(RefuseUpdates)).apply(), "said");
     assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::FloorUnknown));
     assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::FloorUnknown));
+}
+
+/// The updates a person was asked about.
+static ASKED: Mutex<Vec<floor::Update>> = Mutex::new(Vec::new());
+
+/// A signed update that is refused is put before the person at the machine, and their yes is for that one alone, once. An
+/// image nobody signed asks nobody, and no yes lifts a refusal that is not theirs to lift.
+/// **Mutants** `floor-loss-unasked`, `floor-loss-install-unasked`, `floor-loss-yes-for-any`, `floor-loss-yes-kept`,
+/// `floor-loss-yes-outlives-loss`, `floor-loss-yes-lifts-all`: red.
+#[test]
+fn one_yes_takes_one_update() {
+    use floor::OnLoss::{AskPerson, Halt, Record, RefuseUpdates};
+    let asks = |want: &[floor::Update], what: &str| assert_eq!(std::mem::take(&mut *ASKED.lock().unwrap()), want, "{what}");
+    let refused = Err(RecvRefusal::FloorUnknown);
+    let guard = |version: u32, crc: u32| slots::ota_install_guard(Some(version), 10, crc);
+    let _guard = reset();
+    ASKED.lock().unwrap().clear();
+    floor::set_ask(|update| ASKED.lock().unwrap().push(*update));
+    let nine = floor::Update::kernel(9, 10, 20);
+    assert!(Record.apply() && guard(9, 20).is_ok() && !floor::person_agrees_to(&nine));
+    assert!(AskPerson.apply());
+    assert_eq!((slots::ota_recv_guard(), slots::ota_install_guard(None, 10, 20)), (Ok(()), refused));
+    asks(&[], "no signed update is there yet");
+    assert_eq!(guard(9, 20), refused);
+    asks(&[nine], "the version is what the signature says");
+
+    assert!(floor::person_agrees_to(&nine));
+    for (version, crc) in [(8, 20), (9, 21)] {
+        assert_eq!(guard(version, crc), refused, "another update");
+        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(version), 10, crc), refused);
+        asks(&[floor::Update::kernel(version, 10, crc)], "it asks for itself");
+    }
+    let system = floor::Update { kind: floor::Kind::System, ..nine };
+    assert!(floor::refuses(&system), "a system is no kernel");
+    assert_eq!(guard(9, 20), Ok(()), "the yes stands until it is used");
+    asks(&[], "it was answered");
+    assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), Ok(()));
+    assert!(floor::refuses(&nine), "the same update a second time");
+
+    assert!(floor::person_agrees_to(&nine) && AskPerson.apply());
+    assert!(floor::refuses(&nine), "another floor was lost since");
+    for stronger in [RefuseUpdates, Halt] {
+        assert!(floor::person_agrees_to(&nine) && stronger.apply());
+        assert!(!floor::person_agrees_to(&nine) && floor::refuses_update(&nine), "{stronger:?}");
+        asks(&[], "nobody there can allow it");
+        floor::allow_updates_for_test();
+        assert!(AskPerson.apply());
+    }
+}
+
+/// `OTA_FLOOR_UNREADABLE_HALT` ends the start of every system but recovery, which takes an update after a yes, and none where
+/// `TPM_ABSENT` refuses them.
+/// **Mutants** `floor-loss-halt-starts`, `floor-loss-recovery-open`: red.
+#[test]
+fn only_recovery_starts_without_floor() {
+    use floor::OnLoss::{AskPerson, GoOn, Halt, Record, RefuseUpdates};
+    for on in [GoOn, Record, AskPerson, RefuseUpdates] {
+        let _guard = reset();
+        let _ = on.apply();
+        assert!(!floor::ends_boot(false) && !floor::ends_boot(true), "{on:?}");
+    }
+    let _guard = reset();
+    assert!(Halt.apply() && floor::ends_boot(false) && floor::ends_boot(false));
+    assert!(!floor::ends_boot(true), "the repair is made from there");
+    let update = floor::Update::kernel(9, 10, 20);
+    assert_eq!(slots::ota_install_guard(Some(9), 10, 20), Err(RecvRefusal::FloorUnknown), "not before a yes");
+    assert!(floor::person_agrees_to(&update));
+    assert_eq!(slots::ota_install_guard(Some(9), 10, 20), Ok(()));
+    floor::allow_updates_for_test();
+    assert!(RefuseUpdates.apply() && Halt.apply() && !floor::ends_boot(true));
+    assert!(!floor::person_agrees_to(&update), "a machine whose TPM is gone");
+    assert!(floor::updates_refused());
+}
+
+/// The recovery slot's name gives nothing: its image must have been taken for that role by the boot gate, and no other slot has it.
+/// **Mutants** `recovery-role-by-slot-name`, `recovery-role-any-slot`: red.
+#[test]
+fn recovery_rules_need_judged_role() {
+    let _guard = reset();
+    let start = |slot| {
+        let mut meta = slots::ota_read_boot_meta();
+        meta.active_slot = slot;
+        slots::ota_write_boot_meta(&meta).unwrap();
+        slots::ota_set_loader_slot(Some(slot));
+        assert_eq!(slots::ota_boot_validate().running_slot, slot);
+    };
+    start(SLOT_R);
+    for judged in [false, true, false] {
+        slots::ota_note_judged(judged);
+        assert_eq!((slots::running_slot(), slots::ota_runs_recovery()), (Some(SLOT_R), judged));
+    }
+    start(SLOT_A);
+    slots::ota_note_judged(true);
+    assert!(!slots::ota_runs_recovery());
+    slots::ota_note_judged(false);
+}
+
+/// A start that ends for its floor is made once more. Then a slot on trial goes back to the last confirmed one, and only a
+/// confirmed slot leaves for recovery. With no seed there is nothing recovery could read better.
+/// **Mutants** `floor-loss-no-second-start`, `floor-loss-trial-to-recovery`, `floor-loss-no-seed-to-recovery`,
+/// `floor-loss-back-unrecorded`: red.
+#[test]
+fn lost_floor_goes_back_first() {
+    for unseeded in [false, true] {
+        let _guard = reset();
+        slots::fs_replace_file(OTA_SLOT_A_PATH, b"a").unwrap();
+        assert!(trial_on_b().recorded);
+        let before = slots::ota_read_boot_meta();
+        assert_eq!(slots::ota_leave_without_floor(unseeded), Leave::Again);
+        assert_eq!(slots::ota_read_boot_meta(), before, "the count stands, so there is no third start of it");
+        assert!(slots::ota_boot_validate().recorded);
+        assert_eq!(slots::ota_leave_without_floor(unseeded), Leave::Back(SLOT_A));
+        let named = slots::ota_read_boot_meta();
+        assert_eq!((named.active_slot, named.last_good, named.boot_count), (SLOT_A, SLOT_A, 0));
+        slots::ota_set_loader_slot(Some(SLOT_A));
+        assert!(slots::ota_boot_validate().recorded);
+        assert_eq!(slots::ota_leave_without_floor(unseeded), Leave::Again);
+        assert!(slots::ota_boot_validate().recorded);
+        let end = if unseeded { Leave::Stay } else { Leave::Recovery(SLOT_A) };
+        assert_eq!(slots::ota_leave_without_floor(unseeded), end);
+    }
+    let _guard = reset();
+    slots::ota_set_loader_slot(None);
+    assert!(slots::ota_boot_validate().recorded);
+    assert_eq!(slots::ota_leave_without_floor(false), Leave::Stay, "no loader reads the record");
+}
+
+/// A start that ends for its floor is no crash. However many there were, the first one with the TPM back is confirmed, also
+/// where the machine has no other slot to start. **Mutant** `floor-loss-halt-kept-counted`: red.
+#[test]
+fn halted_starts_are_no_crashes() {
+    for own in [true, false] {
+        let _guard = reset();
+        if own {
+            own_kernel(EMBEDDED, b"an older kernel");
+        }
+        for n in 0..4 {
+            let start = slots::ota_boot_validate();
+            assert_eq!((start.recorded, start.outcome), (true, BootValidateOutcome::Normal), "{own} {n}");
+            let mut leave = slots::ota_leave_without_floor(false);
+            if leave == Leave::Again {
+                assert_eq!((own, n), (false, 0), "one restart, not one for each start");
+                assert!(slots::ota_boot_validate().recorded);
+                leave = slots::ota_leave_without_floor(false);
+            }
+            assert_eq!(leave, if own { Leave::Stay } else { Leave::Recovery(SLOT_A) });
+            assert!(matches!(slots::ota_void_unconfirmed_boot(), slots::VoidOutcome::Voided { .. }), "{own} {n}");
+        }
+        assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Normal);
+        assert!(slots::ota_mark_boot_good(None).confirmed(), "{own}");
+    }
+}
+
+/// On trial is an update no start confirmed: its starts stay counted when they are held, so that the one before it comes back.
+/// **Mutant** `on-trial-confirmed-too`: red.
+#[test]
+fn unconfirmed_update_is_on_trial() {
+    let _guard = reset();
+    assert!(!slots::ota_on_trial(), "no loader named a slot");
+    trial_on_b();
+    assert!(slots::ota_on_trial());
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert!(!slots::ota_on_trial());
+    assert!(slots::ota_boot_validate().recorded);
+    assert!(!slots::ota_on_trial(), "a later start of a confirmed system");
+}
+
+/// The system an update was undone for says so once, with the reason. The update's own start does not, nor does a later one that
+/// stands. **Mutants** `update-undone-unrecorded`, `update-undone-told-again`, `update-undone-told-late`, `update-undone-told-by-trial`: red.
+#[test]
+fn undone_update_is_told_once() {
+    for (unseeded, why) in [(false, Undone::Floor), (true, Undone::Seed)] {
+        let _guard = reset();
+        slots::fs_replace_file(OTA_SLOT_A_PATH, b"a").unwrap();
+        assert_eq!(slots::ota_undone(), None);
+        let undo = || {
+            trial_on_b();
+            assert_eq!(slots::ota_leave_without_floor(unseeded), Leave::Again);
+            assert!(slots::ota_boot_validate().recorded);
+            assert_eq!(slots::ota_leave_without_floor(unseeded), Leave::Back(SLOT_A));
+            slots::ota_set_loader_slot(Some(SLOT_A));
+            assert!(slots::ota_boot_validate().recorded);
+        };
+        undo();
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+        assert_eq!(slots::ota_undone(), Some(why), "it stays until a person was told");
+        slots::ota_undone_told();
+        assert!(slots::ota_boot_validate().recorded);
+        assert_eq!(slots::ota_undone(), None);
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+
+        undo();
+        trial_on_b();
+        assert_eq!(slots::ota_undone(), None, "the next update is on trial");
+        assert!(slots::ota_mark_boot_good(None).confirmed());
+        assert!(slots::ota_boot_validate().recorded);
+        assert_eq!(slots::ota_undone(), None, "and it stands");
+    }
+}
+
+/// What the way out depends on: a slot to go back to that a start would accept, and a count on the volume.
+/// **Mutants** `floor-loss-back-unfit`, `floor-loss-uncounted-again`: red.
+#[test]
+fn lost_floor_way_out() {
+    let trial = BootMeta { active_slot: SLOT_B, last_good: SLOT_A, authenticated_fw_version_a: 3, min_fw_version: 3, ..BootMeta::default() };
+    let leave = |m: &BootMeta, usable| ota_leave_pure(m, SLOT_B, Some(2), false, usable);
+    assert_eq!(leave(&trial, true), Leave::Back(SLOT_A));
+    assert_eq!(leave(&trial, false), Leave::Recovery(SLOT_B), "no image there");
+    let mut bad = trial;
+    bad.mark_slot_bad(SLOT_A);
+    let old = BootMeta { min_fw_version: 4, ..trial };
+    let from_recovery = BootMeta { last_good: SLOT_R, ..trial };
+    for (m, why) in [(&bad, "unsigned"), (&old, "below the floor"), (&from_recovery, "recovery installed it")] {
+        assert_eq!(leave(m, true), Leave::Recovery(SLOT_B), "{why}");
+    }
+    assert_eq!(ota_leave_pure(&from_recovery, SLOT_B, Some(2), true, true), Leave::Recovery(SLOT_B));
+    assert_eq!(ota_leave_pure(&bad, SLOT_B, Some(2), true, true), Leave::Stay);
+    assert_eq!(ota_leave_pure(&trial, SLOT_B, None, false, true), Leave::Back(SLOT_A), "a start nobody counted is not repeated");
+    let rolled_back = BootMeta { active_slot: SLOT_A, ..trial };
+    assert_eq!(ota_leave_pure(&rolled_back, SLOT_B, None, false, true), Leave::Again, "the record names another slot already");
+    let lost = BootMeta { refused: true, ..trial };
+    assert_eq!(ota_leave_pure(&lost, SLOT_B, Some(1), false, true), Leave::Recovery(SLOT_B));
+}
+
+/// A confirmed recovery system is its own last good slot. `ota rollback` there names an installed system all the same: one
+/// whose signature holds, that no start marked and that clears the floors, and of two the one that was confirmed last.
+/// **Mutants** `rollback-recovery-stuck`, `rollback-recovery-newest`, `rollback-recovery-unverified`: red.
+#[test]
+fn recovery_rolls_back_to_installed() {
+    use NoWayBack::{Already, Bad, BelowFloor};
+    let r = BootMeta {
+        active_slot: SLOT_R, last_good: SLOT_R, min_fw_version: 5,
+        authenticated_fw_version_a: 6, authenticated_fw_version_b: 5, ..BootMeta::default()
+    };
+    assert_eq!(ota_way_back_pure(&r, [true; 2]), Ok(SLOT_B), "6 never raised the floor: it was not confirmed");
+    assert_eq!(ota_way_back_pure(&r, [true, false]), Ok(SLOT_A));
+    assert_eq!(ota_way_back_pure(&r, [false; 2]), Err(Already(SLOT_R)));
+    let mut bad = r;
+    bad.mark_slot_bad(SLOT_B);
+    assert_eq!(ota_way_back_pure(&bad, [true; 2]), Ok(SLOT_A));
+    let above = BootMeta { min_fw_version: 7, ..r };
+    assert_eq!(ota_way_back_pure(&above, [true; 2]), Err(Already(SLOT_R)), "each would be refused at its start");
+    // Everywhere else the last good slot is the only one.
+    let a = BootMeta { active_slot: SLOT_A, last_good: SLOT_A, ..r };
+    assert_eq!(ota_way_back_pure(&a, [true; 2]), Err(Already(SLOT_A)));
+    let unconfirmed = BootMeta { last_good: SLOT_A, ..r };
+    assert_eq!(ota_way_back_pure(&unconfirmed, [false; 2]), Ok(SLOT_A), "its signature is checked at its start");
+    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, ..bad }, [true; 2]), Err(Bad(SLOT_B)));
+    assert_eq!(ota_way_back_pure(&BootMeta { last_good: SLOT_B, min_fw_version: 6, ..r }, [true; 2]), Err(BelowFloor(SLOT_B)));
+}
+
+/// A start that must end leaves for recovery only from the slot its loader named, and once.
+/// **Mutant** `floor-loss-steer-loops`: red.
+#[test]
+fn halted_start_steers_once() {
+    for loader in [SLOT_A, SLOT_B, SLOT_R] {
+        let _guard = reset();
+        let mut meta = slots::ota_read_boot_meta();
+        meta.active_slot = loader;
+        slots::ota_write_boot_meta(&meta).unwrap();
+        slots::ota_set_loader_slot(Some(loader));
+        assert!(slots::ota_boot_validate().recorded);
+        assert_eq!(slots::ota_slot_to_leave(), (loader != SLOT_R).then_some(loader), "{loader}");
+    }
+    let _guard = reset();
+    slots::ota_set_loader_slot(None);
+    assert!(slots::ota_boot_validate().recorded);
+    assert!(slots::running_slot().is_some());
+    assert_eq!(slots::ota_slot_to_leave(), None, "no loader reads the record");
+    slots::ota_set_loader_slot(Some(SLOT_A));
+    assert!(slots::persist_recovery_steer());
+    assert!(slots::ota_boot_validate().recorded);
+    assert_eq!(slots::ota_slot_to_leave(), None, "the loader started slot A again: a reset would not end");
 }
 
 #[test]
@@ -837,6 +1121,7 @@ fn lost_record_needs_a_loader() {
     }
 }
 
+/// **Mutant** `floor-gone-repaired-is-new`: red.
 #[cfg(not(feature = "key-rotation"))]
 #[test]
 fn recovery_repairs_lost_records() {
@@ -851,6 +1136,7 @@ fn recovery_repairs_lost_records() {
     let repaired = slots::ota_repair_boot_meta().unwrap();
     assert_eq!((repaired.min_fw_version, repaired.active_slot), (3, SLOT_R));
     assert!(!slots::ota_read_boot_meta().refused);
+    assert!(repaired.good != 0 && !slots::ota_new_volume(), "a repaired volume was in use, whatever its floors");
 }
 
 const EMBEDDED: &[u8] = b"the kernel BOOTX64.EFI carries";
@@ -977,6 +1263,113 @@ fn confirm_commits_the_verified_epoch() {
     assert!(slots::ota_mark_boot_good(None).confirmed());
     assert_eq!(HELD.load(SeqCst), verified, "the hardware took the epoch the boot verified");
     assert_eq!(raises(), before + 1);
+}
+
+/// A hardware floor that was gone and is there again rises to what this boot verified: at the confirmation, or at once in a
+/// boot that is confirmed already. The anchor's files are written from the next raise on.
+/// **Mutants** `floor-back-unraised`, `floor-back-before-good`, `floor-back-anchor-unread`: red.
+#[test]
+fn floor_back_rises_to_verified() {
+    let _guard = reset();
+    let held = HELD.load(SeqCst);
+    assert!(floor::OnLoss::AskPerson.apply());
+    assert!(slots::ota_boot_validate().recorded);
+    slots::ota_retain_verified_epoch(SLOT_A, held + 1);
+    slots::ota_floors_back();
+    assert_eq!(HELD.load(SeqCst), held, "this boot is not confirmed");
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    anchored(6);
+    assert_eq!(HELD.load(SeqCst), held + 1);
+
+    *NV.lock().unwrap() = Some([0; 32]);
+    slots::ota_retain_verified_epoch(SLOT_A, held + 2);
+    slots::ota_floors_back();
+    assert_eq!(HELD.load(SeqCst), held + 2, "nothing else raises it in this boot");
+    let anchor = NV.lock().unwrap().unwrap();
+    let kept = read(OTA_FLOOR_PATHS[0], |b| floor_anchor::vouched(b, &anchor).map(|(_, set)| set.get(b"min_fw_version")));
+    assert_eq!(kept, Some(Some(6)));
+    assert!(floor::updates_refused() && floor::put_back() && !floor::updates_refused());
+    assert!(!floor::put_back(), "nothing waited for a person");
+    assert!(floor::OnLoss::RefuseUpdates.apply() && !floor::put_back() && floor::updates_refused());
+}
+
+/// The volume as its recipe makes it, in a machine whose TPM gives no floor.
+fn factory_volume() {
+    for path in META_FILES {
+        let _ = vfs_unlink(path);
+    }
+    slots::fs_replace_file(OTA_META_PATH, b"format=1\nfactory=1\nactive_slot=a\nboot_count=0\nlast_good=a\n").unwrap();
+    floor::install(&BACKEND, 0);
+}
+
+/// A slot nobody names is never confirmed: there a floor in the record says that the volume was used.
+/// **Mutant** `floor-gone-unnamed-stays-new`: red.
+#[test]
+fn kept_floor_ends_new_volume() {
+    let raised: [fn(&mut BootMeta); 5] = [
+        |m| m.min_fw_version = 1,
+        |m| m.min_sec_epoch = 1,
+        |m| m.min_key_epoch = 1,
+        |m| m.min_mod_key_epoch = 1,
+        |m| assert!(m.raise_mod_floor(b"ADC", 1).is_ok()),
+    ];
+    for raise in raised {
+        let _guard = reset();
+        factory_volume();
+        own_kernel(b"an older kernel", b"the update");
+        slots::ota_set_boot_entry(slots::BootEntry::OwnKernel(None));
+        assert_eq!(slots::ota_boot_validate().attested, RunningSlot::Unnamed(SLOT_A));
+        assert_eq!(slots::ota_mark_boot_good(None), slots::BootMark::Refused);
+        assert!(slots::ota_new_volume(), "it proved nothing yet");
+        let mut meta = slots::ota_read_boot_meta();
+        raise(&mut meta);
+        slots::ota_write_boot_meta(&meta).unwrap();
+        assert_eq!(slots::ota_read_boot_meta().good, 0);
+        assert!(!slots::ota_new_volume());
+    }
+}
+
+/// A key chain an image is shipped with does not make a volume used by a start that ends for its floor.
+/// **Mutants** `floor-gone-shipped-keys-ask`, `floor-gone-halt-forgets-keys`: red.
+#[cfg(feature = "key-rotation")]
+#[test]
+fn ended_start_keeps_volume_new() {
+    let _guard = reset();
+    factory_volume();
+    let raise = |epoch| {
+        assert!(slots::ota_raise_key_floors(epoch, 0, epoch).is_ok());
+        slots::ota_read_boot_meta().min_key_epoch
+    };
+    assert!(floor::OnLoss::Halt.apply());
+    assert_eq!((raise(4), slots::ota_new_volume()), (0, true));
+    floor::allow_updates_for_test();
+    assert_eq!((raise(4), slots::ota_new_volume()), (4, false), "the next start holds them");
+    assert!(floor::OnLoss::Halt.apply());
+    assert_eq!(raise(5), 5, "a used volume holds them in any start");
+}
+
+/// Only a volume of which no boot was confirmed counts as a new one, so only there an index the TPM lacks is made without a
+/// word. A first start whose TPM did not answer leaves it new.
+/// **Mutants** `floor-gone-any-volume-new`, `floor-gone-first-start-spent`, `floor-gone-any-record-new`: red.
+#[test]
+fn started_volume_is_not_new() {
+    let _guard = reset();
+    assert!(!slots::ota_new_volume(), "this one was started");
+    for path in META_FILES {
+        let _ = vfs_unlink(path);
+    }
+    slots::fs_replace_file(OTA_META_PATH, b"format=1\nactive_slot=a\nboot_count=0\nlast_good=a\n").unwrap();
+    assert!(!slots::ota_new_volume(), "its records were deleted");
+    factory_volume();
+    assert!(slots::ota_new_volume(), "as its recipe made it");
+    for _ in 0..2 {
+        assert!(slots::ota_boot_validate().recorded);
+        assert!(slots::ota_new_volume(), "a start that nothing confirmed");
+    }
+    assert!(slots::ota_mark_boot_good(None).confirmed());
+    assert!(!slots::ota_new_volume());
+    assert!(slots::ota_boot_validate().recorded);
+    assert!(!slots::ota_new_volume(), "confirmed once is enough");
 }
 
 // REQ-014
@@ -1138,6 +1531,29 @@ fn frozen_anchor_takes_updates() {
     put_back(&old[..3]);
     slots::ota_load_held_floors();
     assert_eq!(slots::ota_read_boot_meta().min_fw_version, 9);
+}
+
+/// Under such an index every start leaves both floor files as they were, and writes neither.
+/// **Mutant** `floor-anchor-stuck-unasked`: red.
+#[test]
+fn frozen_anchor_keeps_two_files() {
+    let _guard = reset();
+    with_anchor();
+    let before = FLOOR_WRITES.load(SeqCst);
+    anchored(3);
+    anchored(5);
+    let written = FLOOR_WRITES.load(SeqCst);
+    assert!(written > before, "the writes are counted");
+    OWNED.store(true, SeqCst);
+    let anchor = NV.lock().unwrap().unwrap();
+    for start in 0..3 {
+        updated();
+        assert_eq!(slots::ota_read_boot_meta().min_fw_version, 5);
+        for file in OTA_FLOOR_PATHS {
+            assert!(read(file, |b| floor_anchor::vouched(b, &anchor).is_some()).unwrap(), "start {start}: {}", String::from_utf8_lossy(file));
+        }
+    }
+    assert_eq!(FLOOR_WRITES.load(SeqCst), written);
 }
 
 /// An index that never binds to the new kernel still tells an older volume from the last one, at every start.

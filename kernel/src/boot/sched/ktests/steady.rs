@@ -83,6 +83,40 @@ impl Overtime {
     }
 }
 
+/// How a call came back whose server ran on the budget of its caller, on the caller's CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct LentCall {
+    /// The server took the call before it came back.
+    pub served: bool,
+    /// The server ran to its own end first.
+    pub ended: bool,
+    /// The caller is not declared any more.
+    pub demoted: bool,
+    /// The call ended by its deadline or by the order to stop, whichever was set.
+    pub as_told: bool,
+    pub wake: Wake,
+}
+
+impl LentCall {
+    /// `Ok(true)`: the caller had its CPU back when it was due. `Ok(false)`: this call says nothing, for the host stopped the CPU. A budget
+    /// and the end of a run are wall time, so they accuse the scheduler only when the server was seen to run on.
+    pub fn says(self) -> Result<bool, &'static str> {
+        if self.wake == Wake::Late {
+            return Err(if self.ended {
+                "the call returned only after its server had ended"
+            } else if self.demoted {
+                "the caller lost its declaration to a server it had stopped waiting for"
+            } else {
+                "the server ran on for ticks after its caller was due"
+            });
+        }
+        if self.served && !self.ended && !self.as_told {
+            return Err("the call did not end by its deadline or by the order to stop");
+        }
+        Ok(self.served && !self.ended && !self.demoted && self.wake == Wake::OnTime)
+    }
+}
+
 /// The turns tasks of one CPU take, timed by the reads all of them make. A turn the CPU was stopped in is not counted, nor the one after it:
 /// a stop at the switch comes after the next tick was set, so it leaves the next turn short. All reads come from that CPU with interrupts off, so they do not interleave.
 pub struct Turns {

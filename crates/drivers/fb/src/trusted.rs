@@ -40,6 +40,7 @@
 //!
 //! The console and [`crate::blit`] race the owner on pixels by design: whole aligned words or bytes, never read back.
 
+use crate::pixel::Surface;
 use crate::plane::{Plane, Screen, Uncover};
 use crate::Rect;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::SeqCst};
@@ -115,10 +116,12 @@ pub fn restamp(clip: Rect) {
     }
 }
 
-fn publish(rect: u64) {
+/// The new [`GEN`].
+fn publish(rect: u64) -> u32 {
     RECT.store(rect, SeqCst);
-    GEN.fetch_add(1, SeqCst);
+    let number = GEN.fetch_add(1, SeqCst).wrapping_add(1);
     fence();
+    number
 }
 
 fn write_text(text: &[[u8; COLS]; LINES]) {
@@ -132,31 +135,38 @@ pub fn fits() -> bool {
     ENABLED && !crate::panic_active() && crate::surface().is_some_and(|s| Plane::new(s.width as u32, s.height as u32, &[]).is_some())
 }
 
-/// Show `lines` (at most [`LINES`] of [`COLS`]), centred, in place of what the plane showed. `false`: this build has no
-/// plane, the screen is missing, too small or a panic's, or another call is at it. The caller then shows nothing.
-pub fn show(lines: &[&[u8]]) -> bool {
-    if !ENABLED || crate::panic_active() {
-        return false;
-    }
-    let Some(surf) = crate::surface() else { return false };
-    let Some(plane) = Plane::new(surf.width as u32, surf.height as u32, lines) else { return false };
+fn lay_out(lines: &[&[u8]]) -> Option<(Surface, Plane)> {
+    let surf = crate::surface().filter(|_| ENABLED && !crate::panic_active())?;
+    let plane = Plane::new(surf.width as u32, surf.height as u32, lines)?;
+    Some((surf, plane))
+}
+
+/// Show `lines` (at most [`LINES`] of [`COLS`]), centred, in place of what the plane showed. The number is what [`clear`] takes them down by.
+/// `None`: this build has no plane, the screen is missing, too small or a panic's, or another call is at it. The caller then shows nothing.
+pub fn show(lines: &[&[u8]]) -> Option<u32> {
+    let (surf, plane) = lay_out(lines)?;
     if WRITER.swap(true, SeqCst) {
-        return false;
+        return None;
     }
+    draw(&surf, &plane)
+}
+
+/// The caller holds [`WRITER`], which this gives back.
+fn draw(surf: &Surface, plane: &Plane) -> Option<u32> {
     publish(0);
     write_text(&plane.text);
     SCALE.store(plane.scale, SeqCst);
-    publish(pack(plane.rect));
+    let number = publish(pack(plane.rect));
     // Asked again: a panic since the first look has drawn its report, and this would go over it.
     let up = !crate::panic_active();
     if up {
-        plane.paint(&surf, plane.rect);
+        plane.paint(surf, plane.rect);
     }
     WRITER.store(false, SeqCst);
     if up {
         crate::flip(plane.rect);
     }
-    up
+    up.then_some(number)
 }
 
 /// Black, or the console's background.
@@ -166,15 +176,25 @@ fn blank(r: Rect) {
     crate::flip(r);
 }
 
-/// Take the plane down, forget its text, and have whoever has the screen draw what was under it. `server` draws a
+/// Take down what [`show`] numbered `shown`, if the plane still shows it: another text on it is somebody else's. `instead` takes its place in the
+/// same step. Without one, forget the text and have whoever has the screen draw what was under it: `server` draws a
 /// rectangle from the display server's surface, or answers `false` when there is none to draw from.
 /// No piece of the plane stays, whoever has the screen.
-pub fn clear(server: impl Fn(Rect) -> bool) {
+pub fn clear(shown: u32, instead: Option<&[&[u8]]>, server: impl Fn(Rect) -> bool) {
     if !ENABLED {
         return;
     }
+    let instead = instead.and_then(lay_out);
     while WRITER.swap(true, SeqCst) {
         core::hint::spin_loop();
+    }
+    if GEN.load(SeqCst) != shown {
+        WRITER.store(false, SeqCst);
+        return;
+    }
+    if let Some((surf, plane)) = instead {
+        draw(&surf, &plane);
+        return;
     }
     let was = unpack(RECT.load(SeqCst));
     if was.is_some() {

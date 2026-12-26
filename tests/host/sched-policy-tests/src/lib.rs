@@ -52,6 +52,8 @@ pub mod psi;
 
 #[cfg(test)]
 mod psi_tests;
+#[cfg(test)]
+mod pressure_rows;
 
 #[path = "../../../../crates/core/sched/src/runnable_count.rs"]
 pub mod runnable_count;
@@ -94,6 +96,8 @@ mod rt_exactness;
 #[cfg(test)]
 mod rt_declared;
 #[cfg(test)]
+mod rt_lend;
+#[cfg(test)]
 mod steady_tests;
 #[cfg(test)]
 mod roam_tests;
@@ -101,6 +105,8 @@ mod roam_tests;
 mod hung_chain_tests;
 #[cfg(test)]
 mod domain_share_rt;
+#[cfg(test)]
+mod domain_share_swap;
 
 pub use azos_sched_core::rt_core;
 #[path = "../../../../crates/core/sched/src/rt_receipt.rs"]
@@ -660,7 +666,7 @@ mod running_class {
         let classes = code(include_str!("../../../../crates/core/sched/src/classes.rs"));
         let wake = code(include_str!("../../../../crates/core/sched/src/scheduler/wake.rs"));
         assert!(body(&classes, "unsafe fn prev_class(").contains("level_class("), "the pick no longer uses level_class");
-        assert!(body(&wake, "unsafe fn preempt_facts(").contains("_ if running => classes::level_class(p)"),
+        assert!(body(&wake, "unsafe fn preempt_facts(").contains("_ if running || rt::lent_level(idx) == p => classes::level_class(p)"),
                 "the wake reads the running task's class from somewhere else than the pick");
         let check = body(&wake, "unsafe fn wake_preempt_check(");
         assert!(check.contains("preempt_facts(cpu, cur_idx, true)") && check.contains("preempt_facts(cpu, idx, false)"));
@@ -1933,6 +1939,7 @@ mod refusal_receipts {
         use azos_common::envelope::Ask as A;
         ASKED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match a {
+            A::RtTimeDry { tid, density_ppm } => tid != HELD_TID || density_ppm <= ROW_CAP_PPM,
             A::RtTime { tid, density_ppm } if tid == HELD_TID && density_ppm > ROW_CAP_PPM => {
                 azos_decision::record(
                     azos_decision::Rule::EnvelopeRtTime,
@@ -1946,13 +1953,13 @@ mod refusal_receipts {
         }
     }
 
-    /// Ask the row first and refuse with `Refusal::Envelope` if it holds, else admit. On a refusal, one `record_refusal`.
-    fn reserve_with_row(tid: u32, ask: Ask, loads: &[HartLoad]) -> (Result<usize, Refusal>, Vec<(u8, u8, u32, [u64; 3])>, u64) {
+    /// Ask the row first and refuse as it says if it holds, else admit. On a refusal, one `record_refusal`.
+    fn reserve_with_row(tid: u32, ask: Ask, loads: &[HartLoad], beside: u32, owes: u32) -> (Result<usize, Refusal>, Vec<(u8, u8, u32, [u64; 3])>, u64) {
         azos_decision::set_durable_sink(sink);
         GOT.lock().unwrap().clear();
         let before = azos_decision::total();
-        let res = if held_by_row(tid, ask.runtime_us, ask.period_us, ask.deadline_us, 0) {
-            Err(Refusal::Envelope)
+        let res = if let Some(why) = held_by_row(tid, ask.runtime_us, ask.period_us, ask.deadline_us, beside, owes) {
+            Err(why)
         } else {
             density_ppm(ask.runtime_us, ask.period_us, ask.deadline_us)
                 .and_then(|d| first_fit(loads, 0b1, d, ask.band, LIMIT))
@@ -1972,7 +1979,7 @@ mod refusal_receipts {
         azos_common::envelope::set_ask_gate(row_gate);
         let loads = [HartLoad { total_ppm: 0, band_ppm: 0 }];
         ASKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let (res, got, ring) = reserve_with_row(HELD_TID, ASK, &loads);
+        let (res, got, ring) = reserve_with_row(HELD_TID, ASK, &loads, 0, 0);
         azos_common::envelope::clear_ask_gate_for_test();
         let Err(why) = res else { panic!("a reservation of 300000 ppm went through a row that caps one at {ROW_CAP_PPM}") };
         assert_eq!(why, Refusal::Envelope);
@@ -1987,11 +1994,47 @@ mod refusal_receipts {
         // The same shape for a Domain of a `full` row is admitted, and asks once.
         azos_common::envelope::set_ask_gate(row_gate);
         ASKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        let (res, got, ring) = reserve_with_row(FREE_TID, ASK, &loads);
+        let (res, got, ring) = reserve_with_row(FREE_TID, ASK, &loads, 0, 0);
         azos_common::envelope::clear_ask_gate_for_test();
         assert_eq!(res, Ok(0));
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!((got.is_empty(), ring) == (true, 0), "an admitted reservation left a record: {got:?}");
+    }
+
+    /// What the Domain owes for threads that are gone is `RunAhead` only if the request fits without it, and either way one record is left.
+    /// Mutants `rt-row-debt-is-denied`, `rt-row-debt-any-refusal`.
+    #[test]
+    fn debt_refusal_leaves_one_record() {
+        use azos_decision::Rule::{DeadlineAdmission, EnvelopeRtTime};
+        let _g = GUARD.lock().unwrap();
+        let ask = Ask { runtime_us: 150_000, ..ASK };
+        let mut seen = Vec::new();
+        for (beside, owes) in [(0, 50_000), (0, 50_001), (50_001, 1), (100_000, 0)] {
+            azos_common::envelope::set_ask_gate(row_gate);
+            let (res, got, ring) = reserve_with_row(HELD_TID, ask, &[HartLoad::default()], beside, owes);
+            azos_common::envelope::clear_ask_gate_for_test();
+            assert_eq!(ring as usize, got.len());
+            seen.push((res, got.iter().map(|r| (r.0, r.3[0])).collect::<Vec<_>>()));
+        }
+        assert_eq!(seen, [
+            (Ok(0), vec![]),
+            (Err(Refusal::RunAhead), vec![(DeadlineAdmission as u8, 150_000)]),
+            (Err(Refusal::Envelope), vec![(EnvelopeRtTime as u8, 200_002)]),
+            (Err(Refusal::Envelope), vec![(EnvelopeRtTime as u8, 250_000)]),
+        ]);
+    }
+
+    /// A gate that refuses for a reason of its own (its queue is full) is no debt.
+    #[test]
+    fn full_queue_is_no_debt() {
+        fn full(a: azos_common::envelope::Ask) -> bool {
+            matches!(a, azos_common::envelope::Ask::RtTimeDry { .. })
+        }
+        let _g = GUARD.lock().unwrap();
+        azos_common::envelope::set_ask_gate(full);
+        let r = held_by_row(HELD_TID, 1, 1_000_000, 0, 0, 1);
+        azos_common::envelope::clear_ask_gate_for_test();
+        assert_eq!(r, Some(Refusal::Envelope));
     }
 
     /// A shape with no density is not asked. A build with no gate holds nothing. A reservation at the row's cap is let through.
@@ -2000,13 +2043,13 @@ mod refusal_receipts {
         let _g = GUARD.lock().unwrap();
         azos_common::envelope::set_ask_gate(row_gate);
         ASKED.store(0, std::sync::atomic::Ordering::SeqCst);
-        assert!(!held_by_row(HELD_TID, 0, 1_000_000, 0, 0), "a zero runtime");
-        assert!(!held_by_row(HELD_TID, 2_000_000, 1_000_000, 0, 0), "a runtime above the period");
+        assert_eq!(held_by_row(HELD_TID, 0, 1_000_000, 0, 0, 0), None, "a zero runtime");
+        assert_eq!(held_by_row(HELD_TID, 2_000_000, 1_000_000, 0, 0, 0), None, "a runtime above the period");
         assert_eq!(ASKED.load(std::sync::atomic::Ordering::SeqCst), 0, "asked about a malformed shape");
-        assert!(!held_by_row(HELD_TID, 200_000, 1_000_000, 0, 0), "exactly the cap");
-        assert!(held_by_row(HELD_TID, 200_001, 1_000_000, 0, 0), "one ppm past the cap");
+        assert_eq!(held_by_row(HELD_TID, 200_000, 1_000_000, 0, 0, 0), None, "exactly the cap");
+        assert_eq!(held_by_row(HELD_TID, 200_001, 1_000_000, 0, 0, 0), Some(Refusal::Envelope), "one ppm past the cap");
         azos_common::envelope::clear_ask_gate_for_test();
-        assert!(!held_by_row(HELD_TID, 900_000, 1_000_000, 0, 0), "no gate installed");
+        assert_eq!(held_by_row(HELD_TID, 900_000, 1_000_000, 0, 0, 0), None, "no gate installed");
     }
 
     /// `record_refusal` for `Refusal::Envelope` writes none. The same call for another reason still writes the admission's.
@@ -2023,39 +2066,32 @@ mod refusal_receipts {
         assert_eq!(GOT.lock().unwrap().len(), 1);
     }
 
-    /// A declaration asks the same row, once, before it takes the admission lock.
+    /// Both classes ask the row once, in `Asked::new`, before the critical section and the admission lock, and its refusal is the first step
+    /// of the admission. Whitespace stripped so a reformat does not move the match.
     #[test]
-    fn declare_asks_the_row_first() {
-        let src: String = include_str!("../../../../crates/core/sched/src/rt/declare.rs").split_whitespace().collect();
-        let body = &src[src.find("pubfndeclare(").expect("declare")..];
-        assert_eq!(body.matches("held_by_row(").count(), 1, "one question per declaration");
-        assert!(body.find("held_by_row(").unwrap() < body.find("admit_fit(").unwrap());
-        assert!(body.contains("ifheld{returnErr(Refusal::Envelope);}"));
-    }
-
-    /// Whitespace stripped so a reformat does not move the match: `reserve` asks `held_by_row` once, before the critical section and the admission lock.
-    #[test]
-    fn reserve_asks_the_rt_time_row_once_before_it_takes_any_lock() {
-        let src: String = include_str!("../../../../crates/core/sched/src/rt.rs").split_whitespace().collect();
-        let body = &src[src.find("pubfnreserve(").expect("reserve")..];
-        // The next item after `reserve` is `interf`.
-        let body = &body[..body.find("fninterf(").expect("end of reserve")];
-        assert_eq!(body.matches("held_by_row(").count(), 1, "one question per reservation");
-        let ask = body.find("held_by_row(").unwrap();
-        let section = body.find("critical_section()").expect("the admission section");
-        let closure = body.find("letres_=(||{").expect("the admission closure");
-        let refuse = body.find("ifheld{returnErr(Refusal::Envelope);}").expect("the row's refusal is the closure's first step");
-        let lock = body.find("ADMIT.lock_irqsave()").expect("the admission lock");
-        assert!(ask < section && section < closure && closure < refuse && refuse < lock, "out of order");
-        assert_eq!(&body[closure + "letres_=(||{".len()..][..refuse - closure - "letres_=(||{".len()], "", "something runs before the row's refusal");
-        assert!(body.contains("idx<MAX_TASKS&&crate::rt_receipt::held_by_row("), "a bad slot is asked about");
+    fn row_asked_once_before_locks() {
+        let src = |s: &str| -> String { s.split_whitespace().collect() };
+        let rt = src(include_str!("../../../../crates/core/sched/src/rt.rs"));
+        let declare = src(include_str!("../../../../crates/core/sched/src/rt/declare.rs"));
+        let row = src(include_str!("../../../../crates/core/sched/src/rt/row.rs"));
+        assert_eq!(row.matches("held_by_row(").count(), 1, "one question per request");
+        assert!(!rt.contains("held_by_row(") && !declare.contains("held_by_row("), "a request is asked for twice");
+        assert!(row.contains("ifwas_booked||idx>=MAX_TASKS{None}"), "a bad slot is asked about");
+        assert!(rt.contains("{reserve_asked(idx,r,&Asked::new(idx,r.runtime_us,r.period_us,r.deadline_us))}"));
+        assert!(declare.contains("declare_booked(idx,level,runtime_us,period_us,false,&Asked::new(idx,runtime_us,period_us,0))"));
+        for (s, open) in [(&rt, "fnreserve_asked("), (&declare, "fndeclare_booked(")] {
+            let body = &s[s.find(open).expect(open)..];
+            let at = |t: &str| body.find(t).unwrap_or_else(|| panic!("{open} lost `{t}`"));
+            assert!(at("critical_section()") < at("letres_=(||{"));
+            assert!(at("letres_=(||{ifletSome(why)=asked.held{returnErr(why);}") < at("admit_fit("), "something runs before the row's refusal");
+        }
     }
 
     /// `reserve` calls `record_refusal` once, in the refusal arm, after the `ADMIT` lock is released.
     #[test]
     fn reserve_calls_record_refusal_once_from_its_refusal_arm() {
         let src = include_str!("../../../../crates/core/sched/src/rt.rs");
-        let body = &src[src.find("pub fn reserve(").expect("reserve")..];
+        let body = &src[src.find("fn reserve_asked(").expect("reserve")..];
         let body = &body[..body.find("\n}\n").expect("end of reserve")];
         assert_eq!(body.matches("record_refusal(").count(), 1, "reserve must record each refusal once");
         let call = body.find("record_refusal(").unwrap();

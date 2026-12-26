@@ -1878,6 +1878,21 @@ fn task_row_keeps_requests_apart() {
     assert_eq!(refused("[task.A.ELF]\nrequests_apart = yes\ncaps = []\n"), ParseError::BadValue);
 }
 
+/// `threads_apart` is per row and off by default, the emitter writes it back, and a package cannot bring it to a slot without it.
+#[test]
+fn task_row_keeps_threads_apart() {
+    let t = ok("[task.A.ELF]\nthreads_apart = true\ncaps = []\n[task.B.ELF]\ncaps = []\n");
+    assert!(t.row_threads_apart(b"A.ELF") && !t.row_requests_apart(b"A.ELF"));
+    assert!(!t.row_threads_apart(b"B.ELF"), "the next row inherits it");
+    assert!(!t.row_threads_apart(b"C.ELF"), "a name no row has");
+    assert_eq!(round_trip(&t), None);
+    let u = ok("[task.A.ELF]\ncaps = []\n[task.B.ELF]\ncaps = []\n");
+    assert_eq!(first_difference(&t, &u), Some("task threads_apart"));
+    assert_eq!(refused("[task.A.ELF]\nthreads_apart = yes\ncaps = []\n"), ParseError::BadValue);
+    let fits = |slot: usize, row: usize| azos_topology::install::within_slot(&t, &t.tasks()[slot], &t.tasks()[row]);
+    assert_eq!((fits(1, 0), fits(1, 1)), (false, true));
+}
+
 #[test]
 fn a_malformed_task_principal_is_refused() {
     for (line, want) in [

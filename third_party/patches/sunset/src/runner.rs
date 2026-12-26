@@ -234,6 +234,15 @@ impl<'a> Runner<'a, server::Server> {
         Ok(())
     }
 
+    /// Send an Ignore, for a socket that only tells that the peer is gone when it
+    /// is written to. Not during a strict first key exchange.
+    pub fn send_ignore(&mut self) -> Result<()> {
+        let p = packets::Ignore { data: crate::sshwire::BinString(&[]) }.into();
+        self.traf_out.send_packet_inner(&p, &mut self.keys)?;
+        self.wake();
+        Ok(())
+    }
+
     pub(crate) fn resume_servhostkeys(
         &mut self,
         keys: &[&SignKey],

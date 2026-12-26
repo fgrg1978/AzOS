@@ -21,6 +21,11 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `ABI` 1.6: an image with the ABI note holds its vDSO base in a marked word of its RELRO pages (`vdso::BASE_MARK`), which the
+  kernel writes before it seals them. One without the word is refused with `AbiVersion`, and so is a 1.6 image on an older kernel,
+  which would not write the word. `vdso::adopt_base`, `startup_base` and libsys's `adopt_vdso` are gone:
+  no program takes the base itself. `StartupBlock::vdso_base` still names it, for an image without the note. `ABI_NOTE` is the
+  note's bytes. No layout or other number changes.
 - `SYSIMAGE_NOTE_TYPE`: the last word of the descriptor, zero until now, is the length of the program's own copy of the system
   image's writable data. The loader moves the image and that copy as one block, and the rest of the program apart. The length of
   the descriptor does not change.
@@ -30,11 +35,16 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- `NET_ACCEPT` answers a reply word: a tag of the network the peer is in (its IPv4 address, or the first 64 bits of its IPv6
+  address), equal for one network, for one program, until the next boot: two accepts can be compared, the address is not told, and
+  two programs cannot compare theirs. An older kernel leaves the register as the caller passed it, 0 from libsys.
 - `invoke::op_shape` and `invoke::Word`: what each word of an op is (a value, a length, the address of what the op reads or writes),
   from which `op_words` counts. `invoke::MEMOBJ_INFO_BYTES`: the size of what `MEMOBJ_ACQUIRE` writes. No op, number or layout
   changes.
+- `ABI` 1.7: `keys_ops::op::LOGIN_CONFIRM` (24, in `SSH_OPS`), an administrator's passphrase for the one order over SSH that its first two words name, and
+  `ssh_orders`, the list of those orders. An older kernel answers that it does not know the op.
 - `ABI` 1.4: `keys_ops::op::SSH_KEY` (19), the first user's SSH key, and `DEVICE_ANSWER` (20), an administrator's answer about a
-  USB device, both in `LOGIN_OPS`. An older kernel answers that it does not know the op.
+  USB device with the credential that proves an SSH user, both in `LOGIN_OPS`. An older kernel answers that it does not know the op.
 - `ABI` 1.3: `fs::OpenFlags::DETACHED` and `ushell::STOP_WITHDRAW`. An older kernel answers `Invalid` to both.
 - `STATUS_VERSION` 1.6: `Status::TooDeep` (60) and `CapError::TooDeep`: a chain of capabilities takes no more links; it was
   `TableFull`.
@@ -83,6 +93,8 @@ with its minor raised. The tree-wide changelog is
 - Sets of CPUs and of domains go by word (`POWER_CPU_WORDS`), and a numbered state word has a selector made by `policy_sel`
   (before: flat bases, one over the other from 16 domains on). `POLICY_STATS_LOG_REST_BASE` replaces `POLICY_STATS_LOG_HI_BASE`.
 - `SUSPEND_REFUSED_*` and `HOTPLUG_REFUSED_*`: why `Power::suspend` and `Power::cpu_online` refuse.
+- `SUSPEND_REFUSED_PROVENANCE` (17): the envelope of the data the caller works on does not allow a suspend.
+- `SUSPEND_REFUSED_GUEST_RUNS` (18): a vCPU of a guest runs.
 - `guid::from_text`: the text of a GPT GUID to its bytes on the medium. A helper, no layout.
 - `PORT_SRC_OBJECT` is served, for a memory object: `PORT_EVENT_OBJECT` says that
   a hardware error took contents of it.
@@ -92,7 +104,10 @@ with its minor raised. The tree-wide changelog is
   ACPI service.
 - `SHM_ACPI_ANSWERS` (`0x5354_001D`): the key of `MemObj acpi.answers`, where that service says what
   the firmware answered the kernel.
-- `POLICY_STATE_POWER_KEY` (8): presses of the machine's power key, `UNSUPPORTED` with none.
+- `POLICY_STATE_POWER_KEY` (8): presses of the machine's power key, `UNSUPPORTED` with none. The first answer to the power
+  service leaves out a press of the last 60 s that nobody has answered.
+- `POLICY_STATE_WATCHDOG` (9): the watchdog in force and its armed timeout, with the kinds `WATCHDOG_NONE`, `WATCHDOG_HARDWARE`
+  and `WATCHDOG_SIMULATED`.
 - io_ring 1.8 (`IO_RING_MINOR_RESTRICT`): `QUEUE_RING_RESTRICT` is served. It narrows a ring for good to a mask of
   opcodes and, with `RING_RESTRICT_F_SLOTS`, to the list of handles at `w2` (`w3` of them), which entries name by index
   with `SQE_F_SLOT`. `RingRestrict` carries the list's address and count. `OP_DOMAIN_WAIT` is served: it completes with

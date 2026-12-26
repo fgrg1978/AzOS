@@ -247,7 +247,7 @@ fn restore_each(next: impl Fn(usize) -> Option<(usize, u32, usize)>) -> KResult<
 /// A loan whose lender took the object back reads its own zeroed page: the holder did nothing wrong and does not die.
 /// So does a page whose copy in the pool or swap is lost: that page of the loan reads zeros until the reclaimer next
 /// takes the object's page, and the object's other holders fault as before. A page with no frame to come back to now is
-/// not lost: the access faults again until there is one.
+/// not lost: the fault answers `OutOfMemory`, and who asked decides how long to wait.
 /// Canary `loan-lost-kills-canary`: it is a bad address, as for a mapping that is no loan.
 /// Canary `loan-restore-kills-canary`: a page that cannot come back is.
 fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, (obj, scratch): (u32, usize), seq: u32) -> KResult<Step> {
@@ -274,7 +274,7 @@ fn resolve_obj_fault(space: SpaceRef, page: usize, m: &Mapping, (obj, scratch): 
         }
         ObjLook::Restore => match restore_claimed(obj, idx) {
             Ok(()) => Ok(Step::Again),
-            Err(KernelError::OutOfMemory) if scratch != 0 => Ok(Step::Again),
+            Err(e @ (KernelError::OutOfMemory | KernelError::Quota | KernelError::Busy)) => Err(e),
             Err(_) if scratch != 0 && !cfg!(feature = "loan-restore-kills-canary") => from_scratch(),
             Err(e) => Err(e),
         },
@@ -290,6 +290,11 @@ pub fn resolve_fault(r: SpaceRef, va: usize) -> KResult<()> {
     while tries < FAULT_TRIES {
         let step = match fault_once(r, page) {
             Err(KernelError::OutOfMemory) if patience.retry(1) => continue,
+            Err(KernelError::Busy) if tries + 1 < FAULT_TRIES => {
+                tries += 1;
+                crate::assist::nap();
+                continue;
+            }
             other => other?,
         };
         if matches!(step, Step::Mapped) && first {
@@ -628,8 +633,7 @@ fn fault_once(space: SpaceRef, page: usize) -> KResult<Step> {
     leaf_published();
     ARCH.flush_tlb_page(page);
     if let Some((gen, owner)) = restored {
-        zpool_release(space.key(), page, gen);
-        restore_hook(owner);
+        zpool_release(space, page, gen, owner);
     }
     if let Source::Run { run, idx, .. } = src {
         after_install(space, block, run, idx, m.write);

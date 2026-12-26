@@ -3,7 +3,7 @@
 //! Wake lateness of a periodic task against ping-pong load: an RT-CBS reservation, then best-effort at equal priority.
 //! Measured under `-smp 1 -icount shift=0,sleep=off`: one virtual nanosecond per guest instruction.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alloc::vec::Vec;
 use azos_records::kprintln;
@@ -75,7 +75,7 @@ fn pingpong(i: usize) {
     wake(PEER[i ^ 1].load(Ordering::Acquire));
 }
 
-static mut SAMPLES: [u64; N] = [0; N];
+static SAMPLES: [AtomicU64; N] = [const { AtomicU64::new(0) }; N];
 
 fn measure() -> (usize, u32) {
     let period = us(PERIOD_US);
@@ -90,7 +90,7 @@ fn measure() -> (usize, u32) {
             let _ = azos_sched::task_block_outcome(WaitReason::Timer(d));
         }
         let late = now() - d;
-        unsafe { (*core::ptr::addr_of_mut!(SAMPLES))[k] = late };
+        SAMPLES[k].store(late, Ordering::Relaxed);
         if late > max {
             max = late;
             worst = k;
@@ -108,7 +108,7 @@ fn waker(_: usize) {
     #[cfg(feature = "lat-trace")]
     azos_arch::lat_hook::lat::reset();
     let (worst, overruns) = measure();
-    let mut v: Vec<u64> = unsafe { (*core::ptr::addr_of!(SAMPLES)).to_vec() };
+    let mut v: Vec<u64> = SAMPLES.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     v.sort_unstable();
     let pct = |p: usize, of: usize| v[(v.len() * p).div_ceil(of).saturating_sub(1)];
     let mean = v.iter().sum::<u64>() / v.len() as u64;

@@ -188,6 +188,49 @@ fn first_touch_without_frames_named() {
     });
 }
 
+/// A program whose own page finds no frame waits and tries again, a first touch and a copy-on-write break alike: it did nothing wrong.
+/// Mutants `dry-touch-not-waited`, `dry-cow-not-waited`.
+#[test]
+fn dry_access_waits_for_memory() {
+    on_each_isa!(true, true, 0xA000, |f| {
+        with(|s| (s.cow, s.reclaims) = (vec![Cow::OutOfMemory], true));
+        assert!(matches!(pf(&mut f), Ended::Returned), "{:?}", logged());
+        assert!(saw("wait_for_memory 0xa000 Dry") && !saw("cow_oom") && !saw("kill"), "{:?}", logged());
+    });
+    on_each_isa!(true, false, 0xC000, |f| {
+        with(|s| (s.demand_oom, s.reclaims) = (true, true));
+        assert!(matches!(pf(&mut f), Ended::Returned), "{:?}", logged());
+        assert!(saw("wait_for_memory 0xc000 Dry") && !saw("demand_oom") && !saw("kill"), "{:?}", logged());
+    });
+}
+
+/// A page that does not stay long enough is no shortage: the wait says so, and it has an end too.
+/// Mutant `moving-page-not-waited`.
+#[test]
+fn moving_page_is_tried_again() {
+    on_each_isa!(true, false, 0xC000, |f| {
+        with(|s| (s.demand_busy, s.reclaims) = (true, true));
+        assert!(matches!(pf(&mut f), Ended::Returned), "{:?}", logged());
+        assert!(saw("wait_for_memory 0xc000 Moving") && !saw("demand_oom") && !saw("kill"), "{:?}", logged());
+    });
+    on_each_isa!(true, false, 0xC000, |f| {
+        with(|s| s.demand_busy = true);
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::LIMIT_PAGES));
+        assert!(saw("demand_oom 0xc000"), "{:?}", logged());
+    });
+}
+
+/// The task's own limit refused the page table: it ends by its limit at once, and no wait makes others pay for it.
+/// Mutant `own-limit-waited-for`.
+#[test]
+fn own_limit_ends_unwaited() {
+    on_each_isa!(true, false, 0xC000, |f| {
+        with(|s| (s.demand_limit, s.reclaims) = (true, true));
+        assert!(matches!(pf(&mut f), Ended::Killed(s) if s == es::LIMIT_PAGES));
+        assert!(saw("over_limit 0xc000") && !saw("wait_for_memory") && !saw("demand_oom"), "{:?}", logged());
+    });
+}
+
 #[test]
 fn a_task_with_no_page_table_is_killed_without_a_resolution_attempt() {
     on_each_isa!(true, true, 0xB000, |f| {

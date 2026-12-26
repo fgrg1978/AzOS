@@ -267,6 +267,8 @@ fn smbios64_can_be_above_4gib() {
 }
 
 /// Mutations: drop the signature-type check (an MBR disk's signature is then taken for a GUID), or the root bridge's UID.
+/// Mutants `efi-mbr-unnamed`, `efi-usb-unseen`, `efi-bare-disk-unnamed`, `efi-ram-disk-named`, `efi-blocks-unasked`, `efi-network-named`,
+/// `efi-lost-path-unnamed`, `efi-no-path-unasked`.
 #[test]
 fn device_path_names_the_partition() {
     let node = |ty: u8, sub: u8, body: &[u8]| {
@@ -290,10 +292,11 @@ fn device_path_names_the_partition() {
     // One PCI step, function 1 of device 3, before the rest.
     let pci = |function: u8, device: u8| node(1, 1, &[function, device]);
     let path = |nodes: &[Vec<u8>]| from(0, &[vec![pci(1, 3)], nodes.to_vec()].concat());
-    let named = |p: Vec<u8>| efi::path_partition(|i| p[i]);
+    // A partition's path names it by itself.
+    let named = |p: Vec<u8>| efi::boot_disk(false, |i| p[i]);
     let guid = [7u8; 16];
     let at = |steps: &[[u8; 2]]| {
-        let mut b = efi::BootPath { partition: guid, steps: steps.len() as u32, ..Default::default() };
+        let mut b = efi::BootPath { partition: guid, steps: steps.len() as u32, named: true, ..Default::default() };
         b.pci[..steps.len()].copy_from_slice(steps);
         Some(b)
     };
@@ -311,14 +314,54 @@ fn device_path_names_the_partition() {
     assert_eq!(steps(from(0, &[disk(guid, 2)])), Some((guid, 0)), "no PCI step");
     assert_eq!(steps(path(&[pci(0, 0), pci(0, 0), pci(0, 0), pci(0, 0), disk(guid, 2)])), Some((guid, 0)), "a path cut short would lead elsewhere");
     assert_eq!(named(path(&[disk(guid, 2), node(4, 4, &[0; 6])])), at(&[[3, 1]]), "a file after it");
-    assert_eq!(named(path(&[disk(guid, 1)])), None, "an MBR signature");
-    assert_eq!(named(path(&[disk([0; 16], 2)])), None);
+    // A partition with no GUID is named all the same: the disk it is on may be gone.
+    let unnamed = |b: Option<efi::BootPath>| b.map(|b| (b.named, b.partition));
+    for (signature, kind) in [(guid, 1), (guid, 0), ([0; 16], 2)] {
+        assert_eq!(unnamed(named(path(&[disk(signature, kind)]))), Some((true, [0; 16])), "signature type {kind}");
+    }
+    assert!(!efi::BootPath::default().named);
+    let on_usb = |nodes: &[Vec<u8>]| named(path(nodes)).map(|b| b.usb);
+    for (sub, body) in [(5, vec![1, 0]), (0x0F, vec![0; 7]), (0x10, vec![0; 6])] {
+        assert_eq!(on_usb(&[node(3, sub, &body), disk(guid, 2)]), Some(true), "messaging node {sub:#x}");
+    }
+    assert_eq!(on_usb(&[node(3, 5, &[1, 0]), disk(guid, 1)]), Some(true), "an MBR stick");
+    assert_eq!(on_usb(&[sata(4, 0xFFFF), disk(guid, 2)]), Some(false));
     assert_eq!(named(path(&[node(3, 11, &[0; 33])])), None, "a network boot");
     assert_eq!(named(vec![4, 1, 0, 0]), None, "a node with no length does not loop");
     // The end is the end: nothing behind it is read.
     let mut p = path(&[]);
     p.extend(disk(guid, 2));
     assert_eq!(named(p), None);
+    // A disk with no table has no partition in its path: what the firmware can do with the device tells it from a network card.
+    let bare = |nodes: &[Vec<u8>]| {
+        let p = path(nodes);
+        efi::boot_disk(true, |i| p[i]).map(|b| (b.named, b.usb, b.partition))
+    };
+    assert_eq!(bare(&[node(3, 5, &[1, 0])]), Some((true, true, [0; 16])), "a USB stick");
+    assert_eq!(bare(&[sata(4, 0xFFFF)]), Some((true, false, [0; 16])));
+    assert_eq!(bare(&[]), Some((true, false, [0; 16])), "a virtio disk is its PCI function");
+    let ram = node(4, 9, &[0; 34]);
+    assert_eq!(bare(&[node(3, 11, &[0; 33]), node(3, 24, b"http://a/b.img"), ram.clone()]), None, "the image of an HTTP boot");
+    assert_eq!(named(path(&[ram, disk(guid, 2)])).map(|b| b.partition), Some(guid));
+    // iPXE gives a network card a block interface. The last node tells: a disk over the network has one of its own.
+    let (mac, ip) = (node(3, 11, &[0; 33]), node(3, 12, &[0; 23]));
+    for last in [mac.clone(), ip.clone(), node(3, 13, &[0; 56]), node(3, 20, &[1, 0]), node(3, 24, b"http://a/b.efi")] {
+        let sub = last[1];
+        assert_eq!(bare(&[mac.clone(), last]), None, "messaging node {sub:#x} is no disk");
+    }
+    assert_eq!(bare(&[mac.clone(), ip.clone(), node(3, 0x13, &[0; 16])]), Some((true, false, [0; 16])), "iSCSI");
+    assert_eq!(named(path(&[mac, ip, node(3, 0x13, &[0; 16]), disk(guid, 2)])).map(|b| b.partition), Some(guid));
+    // A path that cannot be followed: the firmware's word on the device is what is left, and no way to its controller.
+    let lost = Some(efi::BootPath { named: true, ..Default::default() });
+    let long = path(&vec![pci(0, 0); 40]);
+    assert_eq!(efi::boot_disk(true, |i| [4, 1, 0, 0][i]), lost, "a node with no length");
+    assert_eq!(efi::boot_disk(true, |i| long[i]), lost, "too many nodes");
+    assert_eq!(efi::boot_disk(false, |i| long[i]), None);
+    assert_eq!(efi::boot_disk(true, |_| 0), lost, "no path at all");
+    let app = include_str!("../../../../arch/x86_64/boot/efi_main.rs");
+    assert!(app.contains("boot: boot.boot_disk(image).unwrap_or_default(),"), "the application does not ask");
+    let hooks = include_str!("../../../../kernel/src/entry/x86_64/boot_hooks.rs");
+    assert!(hooks.contains("    if boot.named { BootPartition::handed(&boot.handed()) } else { None }"), "the kernel is not told");
 }
 
 #[test]

@@ -70,17 +70,23 @@ impl<B: Backend, const N: usize> Server<B, N> {
         Ok(i)
     }
 
-    pub fn detach(&mut self, i: usize, wake: impl FnMut(usize)) {
-        let Some(c) = self.ctx.get_mut(i).and_then(Option::take) else { return };
+    /// Releases the context and returns the number of refusals that could not be posted.
+    #[must_use]
+    pub fn detach(&mut self, i: usize, wake: impl FnMut(usize)) -> usize {
+        let Some(c) = self.ctx.get_mut(i).and_then(Option::take) else { return 0 };
         let mut wake = wake;
+        let mut lost = 0usize;
         let mut slot = [0u64; SLOT_WORDS];
         while c.at.cmds.try_pop(&mut slot) != RingStep::Blocked {
             let done = Completion { tag: slot[0], code: code::REFUSED, latency_us: 0, charged_us: 0 };
-            if let RingStep::DoneWake { addr } = c.at.done.try_push(&done.to_slot()) {
-                wake(addr);
+            match c.at.done.try_push(&done.to_slot()) {
+                RingStep::DoneWake { addr } => wake(addr),
+                RingStep::Done => {},
+                RingStep::Blocked => lost = lost.saturating_add(1),
             }
         }
         self.ledger.release(c.lease);
+        lost
     }
 
     /// A context whose completion ring is full is not served until its client drains

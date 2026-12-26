@@ -410,7 +410,7 @@ fn build_public(b: &mut Builder<'_, 'static>, cpus: usize) -> Result<Ids, Error>
     if let Err(e) = super::soc::inspect_build(b, root) {
         azos_records::kwarn!("[INSPECT] the soc subtree does not fit ({:?})", e);
     }
-    #[cfg(feature = "energy")]
+    #[cfg(any(feature = "energy", feature = "thermal"))]
     if let Err(e) = super::thermal::inspect_build(b, root) {
         azos_records::kwarn!("[INSPECT] the thermal subtree does not fit ({:?})", e);
     }
@@ -495,7 +495,7 @@ impl State {
         {
             bad += super::soc::inspect_refresh(w);
         }
-        #[cfg(feature = "energy")]
+        #[cfg(any(feature = "energy", feature = "thermal"))]
         {
             bad += super::thermal::inspect_refresh(w);
         }

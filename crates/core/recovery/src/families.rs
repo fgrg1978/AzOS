@@ -48,9 +48,19 @@ pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
     if write_config(|| azos_config::cfg_set(key, val)) {
         azos_config::cfg_apply();
         crate::apply_config_to_subsystems();
+        say_unknown_key(key);
         0
     } else {
         refused(Status::NoSpace)
+    }
+}
+
+/// The key is stored all the same: a kernel or a program newer than this one may read it.
+fn say_unknown_key(key: &[u8]) {
+    let Some(k) = azos_config::cfg_unknown_key(key) else { return };
+    match k.closest {
+        Some(known) => azos_records::kwarn!("[CFG] WARNING: set, but nothing reads the key {}; the closest one is {}", k.shown(), known),
+        None => azos_records::kwarn!("[CFG] WARNING: set, but nothing reads the key {}", k.shown()),
     }
 }
 
@@ -59,37 +69,42 @@ pub fn config_set(key: &[u8], val: &[u8]) -> i64 {
 pub enum Rollback {
     /// Rolled back from the first slot to the second (applies at the next boot).
     Done(u8, u8),
-    /// Already running from the last good slot: nothing done.
+    /// The last good slot is the active one, and from recovery no installed system can be started: nothing done.
     Already(u8),
     /// The last good slot failed secure-boot verification: refused.
     BadSlot(u8, u8),
     /// The last good slot is below an anti-rollback floor: refused.
     BelowFloor(u8),
+    /// The caller's row or the data it works on does not let it: refused and recorded.
+    Held,
     /// BOOTMETA did not take the slot choice.
     WriteFailed(azos_ota::MetaWriteErr),
 }
 
-/// Same refusal as boot-loop rollback: `last_good` is a pointer, not proof the bytes are still signed.
+/// Same refusal as boot-loop rollback: `last_good` is a pointer, not proof the bytes are still signed. From recovery, once it is
+/// its own last good slot, back to an installed system ([`azos_ota::ota_way_back_pure`]).
 #[cfg(feature = "boot-slots")]
 pub fn ota_rollback() -> Rollback {
+    use azos_ota::NoWayBack;
+    // Read before the record is owned: it takes as long as two images. Each one's own start checks it again.
+    let recovery = azos_ota::ota_read_boot_meta().active_slot == azos_ota::SLOT_R;
+    let verified = [azos_ota::SLOT_A, azos_ota::SLOT_B]
+        .map(|slot| recovery && azos_ota::secure_boot_verify_slot(slot) == azos_ota::BootTrust::Verified);
     // A confirmation or an install in between would be written over.
     let _own = azos_ota::ota_own_boot_meta();
     let mut meta = azos_ota::ota_read_boot_meta();
-    if meta.active_slot == meta.last_good {
-        return Rollback::Already(meta.active_slot);
-    }
-    if meta.slot_is_bad(meta.last_good) {
-        return Rollback::BadSlot(meta.last_good, meta.bad_slots);
-    }
-    // Floors the next boot will apply. Moving the record first would strand a slot the boot then refuses.
-    if azos_ota::ota_boot_floor_pure(
-        meta.last_good, meta.slot_auth_version(meta.last_good), meta.slot_sec_epoch(meta.last_good),
-        meta.min_fw_version, meta.min_sec_epoch,
-    ).is_err() {
-        return Rollback::BelowFloor(meta.last_good);
+    // Moving the record first would strand a slot the boot then refuses.
+    let back = match azos_ota::ota_way_back_pure(&meta, verified) {
+        Ok(slot) => slot,
+        Err(NoWayBack::Already(slot)) => return Rollback::Already(slot),
+        Err(NoWayBack::Bad(slot)) => return Rollback::BadSlot(slot, meta.bad_slots),
+        Err(NoWayBack::BelowFloor(slot)) => return Rollback::BelowFloor(slot),
+    };
+    if !envelope::asked(envelope::Ask::Ota { op: envelope::OtaOp::Rollback, slot: back }) {
+        return Rollback::Held;
     }
     let old = meta.active_slot;
-    meta.active_slot = meta.last_good;
+    meta.active_slot = back;
     meta.boot_count = 0;
     if let Err(e) = azos_ota::ota_commit_slot_choice(&meta) {
         return Rollback::WriteFailed(e);
@@ -142,7 +157,7 @@ pub fn ota(op: u64) -> i64 {
                 0
             }
             Rollback::Already(_) => 1,
-            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) => refused(Status::Denied),
+            Rollback::BadSlot(_, _) | Rollback::BelowFloor(_) | Rollback::Held => refused(Status::Denied),
             Rollback::WriteFailed(e) => {
                 azos_records::kwarn!("[OTA] Rollback failed to commit BOOTMETA: {:?}", e);
                 refused(Status::Io)

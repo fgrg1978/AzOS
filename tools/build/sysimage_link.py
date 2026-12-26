@@ -31,12 +31,15 @@ build of `core`. For each image:
    and each program, by a distance of its own, so no instruction of one may hold its distance
    to the other: a function of the image has a stub in the program that jumps through a read-only
    slot, an upcall one at the end of the image's text that jumps through a slot at the start of the
-   image's data block, and a static of the image is reached through the program's GOT.
+   image's data block, and a static of the image is reached through the program's GOT. The upcall slots
+   have pages of their own, with the word the image reads its client's vDSO base from, which the kernel seals before the program starts. On aarch64 the
+   slot of `main` holds a landing in the program, since rustc gives `main` no pad.
 4. Each client is linked again with these and a generated layout: its own segments from the image
    base, and `OWN_SPAN` higher the image's read-only data, its text and the program's copy of its data. A
    section `.azos.table` of the image is the first thing in its window. It is linked twice, the
    second time with the image one page higher, and what differs between the two must be what the kernel's
-   relocations change (`sysimage_pack.check_apart`): a distance that slipped into an instruction fails the build.
+   relocations change (`sysimage_pack.check_apart`): a distance that slipped into an instruction fails the build. So does a
+   client that lost the landing-pad mark of its static build, or an address of code with no pad (`sysimage_pack.check_pads`).
 5. tools/image/sysimage_pack.py compares the window across the clients,
    writes the image, and packs each client in place (the linked ELF stays
    in `--work` as its symbol file).
@@ -63,7 +66,7 @@ import azos_tools  # noqa: E402
 _spec = importlib.util.spec_from_file_location("sysimage_pack", os.path.join(azos_tools.ROOT, "tools/image/sysimage_pack.py"))
 pk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(pk)
-from sysimage_jump import jump_object  # noqa: E402
+from sysimage_jump import LANDINGS, jump_object  # noqa: E402
 
 # Default image crates (by crate name): the leaf crates every program links.
 CRATES = ("core,alloc,compiler_builtins,azos_abi,azos_libsys,azos_rings,azos_bytepipe,azos_idl,azos_devif,"
@@ -75,9 +78,15 @@ CRYPTO = ("azos_crypto,sha2,curve25519_dalek,ed25519_dalek,ed25519,chacha20poly1
 # Always static, whatever --static says: the component manager starts the
 # system and must run when SYSIMG.ELF is missing or refused.
 ALWAYS_STATIC = ("COMPMGR.ELF",)
-UPCALL_SUFFIXES = ("___rust_alloc", "___rust_dealloc", "___rust_realloc", "___rust_alloc_zeroed",
-                   "___rust_alloc_error_handler", "___rust_no_alloc_shim_is_unstable_v2", "rust_begin_unwind")
+# What only a program with an allocator defines.
+OPTIONAL_SUFFIXES = ("___rust_alloc", "___rust_dealloc", "___rust_realloc", "___rust_alloc_zeroed",
+                     "___rust_alloc_error_handler", "___rust_no_alloc_shim_is_unstable_v2")
+UPCALL_SUFFIXES = OPTIONAL_SUFFIXES + ("rust_begin_unwind",)
 UPCALL_NAMES = ("_start", "main")
+# Where a program keeps the address of its vDSO (crates/core/abi/src/vdso.rs). The image's own word is one of each client's.
+VDSO_WORD = ".data.rel.ro.azos_vdso"
+# The upcalls the compiler makes without a landing pad: the image reaches them through a landing in the program.
+UNPADDED = ("main",)
 # What an image and its data block may span (kernel/src/boot/sysimage.rs `MAX_FILE`).
 SPAN = 0x20_0000
 # Where an image is linked, from the image base, and so the most a client's own segments may span. It is half of the
@@ -309,7 +318,8 @@ def got_rewrite(data):
 
 def layout(base, upcalls, image_base):
     """The linker script of a client: its own segments from the image base, then the image's window and data block at
-    `base`. Nothing of one is placed by the size of the other: the kernel moves the two apart."""
+    `base`. Nothing of one is placed by the size of the other: the kernel moves the two apart. The room of the note that
+    names the image comes before every section that grows with the program (`pk.judged_end`)."""
     X = lambda *pats: "*(" + " ".join(f"EXCLUDE_FILE(*sysimage.o *sysimage-up.o) {q}" for q in pats) + ")"
     P = "CONSTANT(MAXPAGESIZE)"
     wanted = "".join(f"EXTERN({u})\nPROVIDE({u} = 0);\n" for u in upcalls)
@@ -318,6 +328,7 @@ def layout(base, upcalls, image_base):
   . = {image_base:#x} + SIZEOF_HEADERS;
   .note.azos.abi : {{ KEEP(*sysimage-note.o(.note.azos.abi)) {X(".note.azos.abi")} }}
   .note.gnu.property : {{ *(.note.gnu.property) }}
+  {pk.NOTE_ROOM} : ALIGN(8) {{ {"QUAD(0) " * (pk.NOTE_ROOM_LEN // 8)}}}
   .dynsym : {{ *(.dynsym) }}
   .gnu.hash : {{ *(.gnu.hash) }}
   .hash : {{ *(.hash) }}
@@ -344,7 +355,10 @@ def layout(base, upcalls, image_base):
   . = ALIGN({P});
   .sysimg.text : {{ KEEP(*sysimage.o(.text .text.*)) KEEP(*sysimage-up.o(.text.*)) }}
   . = ALIGN({P});
-  .sysimg.data : {{ KEEP(*sysimage-up.o(.data.*)) KEEP(*sysimage.o(.data .data.* .sdata .sdata.*)) }}
+  .sysimg.calls : {{ KEEP(*sysimage-up.o(.data.*)) }}
+  .sysimg.vdso : {{ KEEP(*sysimage.o(.sysimg.vdso)) BYTE(0) }}
+  . = ALIGN({P});
+  .sysimg.data : {{ KEEP(*sysimage.o(.data .data.* .sdata .sdata.*)) BYTE(0) }}
   .sysimg.bss : {{ KEEP(*sysimage.o(.bss .bss.* .sbss .sbss.* COMMON)) BYTE(0) }}
   .comment 0 : {{ *(.comment) }}
   .riscv.attributes 0 : {{ *(.riscv.attributes) }}
@@ -398,8 +412,9 @@ def one_build_each(tools, clients, allow, report):
 
 
 def image_object(isa, tools, clients, inputs, deny, std, work):
-    """The image's objects in `work`: `(their paths, its upcalls, the statics programs may not define)`. The paths are
-    `sysimage.o`, the jumps out of the image, the jumps into it, and the ABI note of a client."""
+    """The image's objects in `work`: `(their paths, its upcalls, the statics programs may not define, its property note)`. The paths are
+    `sysimage.o`, the jumps out of the image, the jumps into it, and the ABI note of a client. Each carries the landing-pad
+    property of the image's code: the linker keeps it for a client only when every object of the link has it."""
     every = sorted({r for _, _, args in clients.values() for r in args if r.endswith(".rlib")})
     defs = {}
     # The image's own definition first: a program's copy of a crate may name the same symbol.
@@ -473,28 +488,31 @@ def image_object(isa, tools, clients, inputs, deny, std, work):
         f.write("".join(f"{s} {s}{SUFFIX}\n" for s in called))
     obj = os.path.join(work, "sysimage.o")
     # The SDK's objects carry their bitcode for the programs that take LTO.
-    tools("llvm-objcopy", "--remove-section=.llvmbc", "--remove-section=.llvmcmd", f"--redefine-syms={names}", raw, obj)
+    tools("llvm-objcopy", "--remove-section=.llvmbc", "--remove-section=.llvmcmd", f"--redefine-syms={names}",
+          f"--rename-section={VDSO_WORD}=.sysimg.vdso", raw, obj)
     out = {f + SUFFIX: f"__sysimg_up_{len(upcalls) + i}" for i, f in enumerate(functions)}
     data = call_out(read(obj), out)
     write(obj, got_rewrite(data))
-    upcalls = upcalls + functions
+    landings = [(f"__sysimg_land_{u}", u) for u in upcalls if u in UNPADDED and isa in LANDINGS]
+    landed = {u: name for name, u in landings}
+    upcalls = [landed.get(u, u) for u in upcalls + functions]
 
     note = os.path.join(work, "sysimage-note.o")
-    tools("llvm-objcopy", "--only-section=.note.azos.abi", "--strip-all", raw, note)
+    tools("llvm-objcopy", "--only-section=.note.azos.abi", "--only-section=.note.gnu.property", "--strip-all", raw, note)
     flags, = struct.unpack_from("<I", data, 48)
     marks = section_body(data, ".note.gnu.property")
     up, calls = os.path.join(work, "sysimage-up.o"), os.path.join(work, "sysimage-calls.o")
     write(up, jump_object(isa, flags, [(f"__sysimg_up_{i}", u, False, True) for i, u in enumerate(upcalls)],
                           ".text.sysimg.up", ".data.sysimg.up", marks))
     write(calls, jump_object(isa, flags, [("__sysimg_entry", "_azos_entry" + SUFFIX, False, False)] + [
-        (s, s + SUFFIX, s in functions, False) for s in called], ".text.sysimg.call", ".data.rel.ro.sysimg.call", marks))
-    return [obj, up, calls, note], upcalls, statics
+        (s, s + SUFFIX, s in functions, False) for s in called], ".text.sysimg.call", ".data.rel.ro.sysimg.call", marks, landings))
+    return [obj, up, calls, note], upcalls, statics, marks
 
 
 def link_image(a, tools, clients, report, work, out, inputs, deny, std):
     """One image, its clients packed: `(its bytes, its clients, its rows of clients.tsv)`."""
     os.makedirs(work, exist_ok=True)
-    objs, upcalls, statics = image_object(a.isa, tools, clients, inputs, deny, std, work)
+    objs, upcalls, statics, marks = image_object(a.isa, tools, clients, inputs, deny, std, work)
     first_args = next(iter(clients.values()))[2]
     image_base = next((int(x.split("=", 1)[1], 0) for x in first_args if x.startswith("--image-base=")), None)
     if image_base is None:
@@ -546,15 +564,17 @@ def link_image(a, tools, clients, report, work, out, inputs, deny, std):
         os.remove(elf)
         try:
             pk.check_apart(name, *links)
+            pk.check_calls(name, links[0], [(u, u.endswith(OPTIONAL_SUFFIXES)) for u in upcalls])
+            pk.check_pads(name, links[0], pk.Elf(read(os.path.join(clients[name][1], "static.elf"))))
         except pk.PackError as e:
             fail(str(e))
         linked[name] = links[0]
     if len(linked) < 2:
         fail("fewer than two clients linked")
     try:
-        pk.compare(linked, 8 * len(upcalls))
+        pk.compare(linked)
         one = next(iter(linked.values()))
-        img, base, length = pk.sysimage_bytes(one, a.page)
+        img, base, length = pk.sysimage_bytes(one, a.page, marks)
         span = pk.group_of(one)[1] - base
         if span > SPAN:
             fail(f"{os.path.basename(out)} and its data block span {span} bytes, the kernel places {SPAN} at most")
@@ -563,11 +583,6 @@ def link_image(a, tools, clients, report, work, out, inputs, deny, std):
         dig = pk.digest(img)
         rows = []
         for name, elf in linked.items():
-            for i, u in enumerate(upcalls):
-                if u in UPCALL_NAMES or u.endswith("rust_begin_unwind"):
-                    slot = elf.read_va(elf.section(".sysimg.data")[0] + 8 * i, 8)
-                    if slot == bytes(8):
-                        fail(f"{name}: its {u} upcall resolves to nothing")
             packed = pk.pack(elf, dig, a.page)
             write(clients[name][0], packed)
             with open(os.path.join(clients[name][1], "packed.sha256"), "w") as f:

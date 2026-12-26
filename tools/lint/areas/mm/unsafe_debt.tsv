@@ -8,12 +8,11 @@ crates/core/mm/src/anon_obj.rs	4
 crates/core/mm/src/aspace.rs	10
 crates/core/mm/src/kheap_guard.rs	3
 crates/core/mm/src/kheap_leaks.rs	4
-crates/core/mm/src/memobj/share.rs	1
 crates/core/mm/src/pager.rs	3
 crates/core/mm/src/pager_fault.rs	1
 crates/core/mm/src/pager_ops.rs	3
 crates/core/mm/src/vdso.rs	1
 crates/core/mm/src/vmm_kmod.rs	1
 kernel/src/boot/stacks.rs	3
-userspace/lib/ualloc/src/native.rs	7
+userspace/lib/ualloc/src/native.rs	6
 userspace/tests/mempress/src/main.rs	4

@@ -40,3 +40,19 @@ fn opcodes_off_are_unknown() {
     assert_eq!(fixed, (IO_ERR_INVALID_PARAM, CQE_F_REFUSED), "no buffer to name");
     assert!(RECV_SEEN.lock().unwrap().is_empty());
 }
+
+#[test]
+fn server_enables_registered_buffers() {
+    // Ask Kconfig for the shipped cells, independently of this suite's build.
+    let check = r#"import kconfiglib
+for isa in ("riscv64", "aarch64", "x86_64"):
+    k = kconfiglib.Kconfig(warn=False)
+    k.load_config("config/defconfigs/server-server-" + isa + "-dev+qemu.config")
+    assert k.syms["IORING_REGBUFS"].str_value == "y", isa
+"#;
+    let status = std::process::Command::new("python3").args(["-B", "-c", check])
+        .env("PYTHONPATH", "third_party/kconfiglib")
+        .current_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../.."))
+        .status().unwrap();
+    assert!(status.success());
+}

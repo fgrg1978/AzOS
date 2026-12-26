@@ -637,16 +637,28 @@ pub struct Pcp {
     count: AtomicU32,
     /// The hart is stopping: the cache takes no frame until it is started again.
     off: AtomicBool,
+    /// Another hart wants the frames back.
+    wanted: AtomicBool,
 }
 
 impl Pcp {
-    pub const fn new() -> Pcp { Pcp { head: AtomicU32::new(NIL), count: AtomicU32::new(0), off: AtomicBool::new(false) } }
+    pub const fn new() -> Pcp { Pcp { head: AtomicU32::new(NIL), count: AtomicU32::new(0), off: AtomicBool::new(false), wanted: AtomicBool::new(false) } }
 
     /// This hart's cache is out of use: it neither hands out nor takes a frame.
     #[inline(always)]
     pub fn is_off(&self) -> bool { self.off.load(Ordering::Relaxed) }
 
     pub fn set_off(&self, off: bool) { self.off.store(off, Ordering::Relaxed); }
+
+    /// Ask this hart, from any other, to give its frames back.
+    pub fn want(&self) { self.wanted.store(true, Ordering::Release); }
+
+    #[inline(always)]
+    pub fn is_wanted(&self) -> bool { self.wanted.load(Ordering::Acquire) }
+
+    /// The request, taken by the hart that serves it.
+    #[inline(always)]
+    pub fn take_wanted(&self) -> bool { self.is_wanted() && self.wanted.swap(false, Ordering::AcqRel) }
 
     /// Frames held.
     #[inline(always)]
@@ -657,6 +669,7 @@ impl Pcp {
         self.head.store(NIL, Ordering::Relaxed);
         self.count.store(0, Ordering::Relaxed);
         self.off.store(false, Ordering::Relaxed);
+        self.wanted.store(false, Ordering::Relaxed);
     }
 
     /// Take the newest frame: it comes back `F_ALLOCATED`, unshared.

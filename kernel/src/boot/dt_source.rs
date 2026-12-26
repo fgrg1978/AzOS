@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Whose device tree this boot runs on (Kconfig `DTB_SOURCE`): the firmware's, or the image's with the firmware's bounded facts.
 
+use azos_arch_api::BootPartition;
 use azos_records::{kprintln, kwarn};
 use azos_topology::parser::DtbSource;
 use core::sync::atomic::{AtomicU8, Ordering};
@@ -22,7 +23,8 @@ pub(crate) fn in_use() -> Option<DtbSource> {
 
 #[cfg(feature = "dtb-from-image")]
 mod image {
-    use azos_dtb::dt_image::{merge, MergeFault, Merged, MERGE_ROOM};
+    use super::BootPartition;
+    use azos_dtb::dt_image::{boot_disk, merge, MergeFault, Merged, MERGE_ROOM};
     use core::cell::UnsafeCell;
 
     static TREE: &[u8] = include_bytes!(env!("AZOS_IMAGE_DTB"));
@@ -38,41 +40,44 @@ mod image {
         azos_mm::addr::virt_to_phys(TREE.as_ptr() as usize)
     }
 
-    /// The physical address of the joined tree.
-    pub(super) fn join(fw_table: usize) -> Result<(usize, Merged), MergeFault> {
+    /// The physical address of the joined tree, and the disk the firmware's names.
+    pub(super) fn join(fw_table: usize) -> Result<(usize, Merged, Option<BootPartition>), MergeFault> {
         // SAFETY: the firmware's pointer, which nothing else reads or writes this early; the header bounds the rest.
         let firmware = unsafe { azos_dtb::dtb_blob_mut(fw_table as *mut u8) }.ok_or(MergeFault::Firmware)?;
+        let disk = boot_disk(firmware).and_then(BootPartition::handed);
         // SAFETY: called once, by the boot CPU.
         let out = unsafe { &mut *JOINED.0.get() };
         let done = merge(TREE, firmware, azos_arch::PAGE_SIZE as u64, out)?;
-        Ok((azos_mm::addr::virt_to_phys(JOINED.0.get() as usize), done))
+        Ok((azos_mm::addr::virt_to_phys(JOINED.0.get() as usize), done, disk))
     }
 }
 
 #[cfg(feature = "dtb-from-image")]
 static OUTCOME: azos_sync::SpinLock<Option<Result<azos_dtb::dt_image::Merged, azos_dtb::dt_image::MergeFault>>> = azos_sync::SpinLock::new(None);
 
-/// The table the boot reads from here on. First thing of the boot CPU, before the console: [`report`] says what happened.
+/// The table the boot reads from here on, and the disk the loader was read from, if the firmware's table names one. First thing of the boot CPU, before the console: [`report`] says what happened.
 /// When the firmware's facts do not go with the image's tree, that tree alone: enough to find the console, on which [`report`]
 /// stops the boot.
-pub(super) fn select(fw_table: usize) -> usize {
+pub(super) fn select(fw_table: usize) -> (usize, Option<BootPartition>) {
     if !cfg!(feature = "fw-device-tree") {
-        return fw_table;
+        return (fw_table, None);
     }
     #[cfg(feature = "dtb-from-image")]
     {
         let joined = image::join(fw_table);
-        *OUTCOME.lock() = Some(joined.map(|(_, done)| done));
+        *OUTCOME.lock() = Some(joined.map(|(_, done, _)| done));
         SOURCE.store(IMAGE, Ordering::Relaxed);
-        joined.map_or_else(|_| image::alone(), |(pa, _)| pa)
+        joined.map_or_else(|_| (image::alone(), None), |(pa, _, disk)| (pa, disk))
     }
     #[cfg(not(feature = "dtb-from-image"))]
     {
+        let p = fw_table as *const u8;
         // SAFETY: a null or foreign table is refused by its magic.
-        if unsafe { azos_dtb::dtb_probe(fw_table as *const u8) }.is_some() {
+        let (tree, disk) = unsafe { (azos_dtb::dtb_probe(p), azos_dtb::dtb_root_child_prop(p, b"chosen", b"azos,boot-disk")) };
+        if tree.is_some() {
             SOURCE.store(FIRMWARE, Ordering::Relaxed);
         }
-        fw_table
+        (fw_table, disk.and_then(BootPartition::handed))
     }
 }
 

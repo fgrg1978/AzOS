@@ -460,6 +460,9 @@ par_shared() {
 
 ci_clone() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2" 2>/dev/null; }
 
+# A port of the host nobody holds now.
+free_tcp_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+
 par_ready() { # the row's prep is done: let the gate run on
     [ -n "$PAR_JOB" ] && [ "$PAR_READY" = 0 ] && [ "$PAR_HOLD" = 0 ] || return 0
     # The kernels as the prep left them, for the boots that follow: what a

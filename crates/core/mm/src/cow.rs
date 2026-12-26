@@ -422,14 +422,18 @@ fn leaf_vaddr(vpn2: usize, vpn1: usize, vpn0: usize) -> usize {
 }
 
 /// Break the COW page at `fault_addr`. `NotMapped` if the leaf is not COW.
-/// A copy that finds the space held by a fork waits and tries again.
+/// A copy that finds the space held by a fork waits and tries again. One that finds no frame waits for reclaim, as a first touch does.
 pub fn handle_cow_fault(pt: usize, fault_addr: usize) -> KResult<()> {
     // A break that meets a parked word waits for the CPU that parked it.
     azos_sync::lockdep::PARK.wait();
-    while !cow_break_once(pt, fault_addr)? {
-        core::hint::spin_loop();
+    let mut patience = crate::assist::Patience::new();
+    loop {
+        match cow_break_once(pt, fault_addr) {
+            Err(KernelError::OutOfMemory) if patience.retry(1) => {}
+            Ok(false) => core::hint::spin_loop(),
+            done => return done.map(|_| ()),
+        }
     }
-    Ok(())
 }
 
 enum InPlace {

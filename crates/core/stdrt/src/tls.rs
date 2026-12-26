@@ -92,7 +92,10 @@ fn split(k: usize) -> Option<(usize, u32)> {
 
 impl Registry {
     /// An empty registry. Blocks come from `alloc(size, align)` and go back through `free(ptr, size)`.
-    pub const fn new(alloc: fn(usize, usize) -> *mut u8, free: unsafe fn(*mut u8, usize)) -> Registry {
+    ///
+    /// # Safety
+    /// `alloc` answers null, or a block of that size and alignment that nothing else uses until `free` takes it back.
+    pub const unsafe fn new(alloc: fn(usize, usize) -> *mut u8, free: unsafe fn(*mut u8, usize)) -> Registry {
         Registry {
             slots: [EMPTY_SLOT; MAX_THREADS],
             main: AtomicPtr::new(ptr::null_mut()),

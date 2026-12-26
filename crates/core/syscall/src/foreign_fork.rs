@@ -407,9 +407,11 @@ fn template_put(row: usize, n: usize, ents: &[RowEntry; TMAX]) {
 }
 
 /// Is `cap` left out of the child: a grant no seed of the row mints, or a kernel-hosted endpoint whose interface the
-/// parent's filter does not list?
-fn withheld(topo: &azos_topology::Topology<'_>, cap: &azos_topology::CapSpec<'_>, f: &azos_sched::filter::SyscallFilter) -> bool {
-    if row_seed::grant_withheld(topo, cap) {
+/// parent's filter does not list? A foreign process is no tool of the console, logged in or not.
+fn withheld(
+    topo: &azos_topology::Topology<'_>, task: &azos_topology::TaskSpec<'_>, cap: &azos_topology::CapSpec<'_>, f: &azos_sched::filter::SyscallFilter,
+) -> bool {
+    if row_seed::grant_withheld(topo, task, cap, || false) {
         return true;
     }
     if cap.kind != azos_abi::cap::CapKind::Endpoint {
@@ -446,7 +448,7 @@ fn seed_child_row(
         // One hold of the child's table for every entry the template answers.
         let all = azos_caps::cap_store::with_table(child, |t| {
             for (i, cap) in specs.iter().enumerate() {
-                if withheld(topo, cap, filter) {
+                if withheld(topo, task, cap, filter) {
                     continue;
                 }
                 match tpl.ents[i] {
@@ -475,7 +477,7 @@ fn seed_child_row(
     // No template: every minter, recording what each pure kind produced.
     let mut ents = [RowEntry::Unknown; TMAX];
     for (i, cap) in specs.iter().enumerate() {
-        if withheld(topo, cap, filter) {
+        if withheld(topo, task, cap, filter) {
             continue;
         }
         let got = mint_one(child, &mut al, || row_seed::mint_row_grant(topo, task, child, row, cap))?;

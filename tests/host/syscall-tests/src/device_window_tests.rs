@@ -100,6 +100,33 @@ fn task_window_shows_no_memory() {
     assert_eq!(seen(&t, WindowKind::Registers), [Some(R::KernelImage), None, None, None]);
 }
 
+/// A range of the kernel's that has no entry is still off every register window, and the boot can name it. **Mutants**
+/// `device-window-lost-forgotten`, `device-window-lost-any-kind`, `device-window-lost-last-only`.
+#[test]
+fn lost_kernel_range_stays_shut() {
+    let (first, second) = (0xa000_0000, 0xa000_4000);
+    let mut t = SpanTable::<1>::new();
+    assert!(t.note(SpanKind::Kernel, IMAGE, IMAGE + P));
+    assert!(!t.note(SpanKind::Memory, 0x4000_0000, 0x5000_0000));
+    assert_eq!(t.lost(), None, "memory that is not the kernel's keeps none of its windows out");
+    assert!(!t.note(SpanKind::Kernel, first, first + P));
+    let regs = |t: &SpanTable<1>, at| t.refusal(WindowKind::Registers, at, at + P);
+    assert_eq!(t.lost(), Some((first, first + P)));
+    assert_eq!([first - P, first, first + P].map(|at| regs(&t, at)), [None, Some(R::KernelImage), None]);
+    assert!(!t.note(SpanKind::Kernel, second, second + P));
+    assert_eq!(t.lost(), Some((first, second + P)), "one range spans what was lost");
+    assert_eq!([first, second, second + P].map(|at| regs(&t, at)), [Some(R::KernelImage), Some(R::KernelImage), None]);
+    assert_eq!(t.refusal(WindowKind::Task(None), 0x1000, 0x2000), Some(R::Unchecked));
+}
+
+/// **Mutant** `device-window-lost-unsaid`.
+#[test]
+fn boot_names_lost_kernel_range() {
+    let boot = include_str!("../../../../kernel/src/boot/hwbus.rs");
+    let body = boot.split("fn protect_memory_windows(").nth(1).and_then(|b| b.split("\n}\n").next()).expect("the function");
+    assert!(body.contains("if let Some((lo, hi)) = azos_mm::vmm::lost_kernel_span() {\n        azos_records::kerr!("));
+}
+
 /// Ranges of one kind that touch or overlap share an entry, one that joins two others too; a range of another kind inside them, and an
 /// empty one, take none of it.
 #[test]
@@ -192,6 +219,21 @@ fn wrapping_window_maps_nothing() {
     assert_eq!(azos_mm::vmm::map_mmio_region(usize::MAX - 0x800, 0x1000), Err(KernelError::InvalidArg));
     assert_eq!(azos_mm::vmm::map_mmio_region(0x1000_0000, 0), Err(KernelError::InvalidArg));
     assert_eq!(azos_mm::vmm::map_framebuffer(WindowKind::Pixels, usize::MAX - 0x800, 0x1000, MemType::WC), Err(KernelError::InvalidArg));
+}
+
+/// A framebuffer goes in the RAM map. Past its end the leaf lands on another address: on Sv39 a low one.
+#[test]
+fn far_framebuffer_maps_nothing() {
+    const REACH: usize = <azos_arch::ArchImpl as azos_arch::ArchPlatform>::RAM_MAP_REACH;
+    let _g = serial();
+    let kpt = kernel_root();
+    let low = 0x34_0000_0000;
+    for at in [REACH - PAGE_SIZE, REACH, 2 * REACH + low] {
+        let fb = azos_mm::vmm::map_framebuffer(WindowKind::Registers, at, 2 * PAGE_SIZE, MemType::WC);
+        assert_eq!(fb, Err(KernelError::InvalidArg), "{at:#x}");
+    }
+    assert_eq!(azos_mm::vmm::translate(kpt, low), None, "a low address got the leaf");
+    assert!(azos_mm::vmm::map_framebuffer(WindowKind::Registers, REACH - PAGE_SIZE, PAGE_SIZE, MemType::WC).is_ok(), "the last page");
 }
 
 #[test]

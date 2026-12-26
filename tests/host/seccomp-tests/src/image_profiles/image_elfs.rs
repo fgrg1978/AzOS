@@ -326,7 +326,10 @@ fn a_volume_copies_a_ported_program_only_when_its_symbol_is_on() {
         }
         let sym = name.trim_end_matches(".ELF");
         assert_eq!(cond, Some(sym), "the copy of {name} must be `image_if,{sym},...`: {}", l.trim());
-        let guarded = format!("$(call image_if,{sym},{var})");
+        // An x86_64 volume follows the configuration of its own kernel, the others the current one.
+        let image_if = if var.ends_with("_X86_64)") { "image_if_x86_64" } else { "image_if" };
+        assert!(l.contains(&format!("$(call {image_if},")), "the copy of {name} must be `{image_if},{sym},...`: {}", l.trim());
+        let guarded = format!("$(call {image_if},{sym},{var})");
         assert!(!header.replace(&guarded, "").contains(var), "a prerequisite names {var} outside its image_if: {header}");
         conditional += 1;
     }

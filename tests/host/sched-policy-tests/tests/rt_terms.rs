@@ -358,7 +358,7 @@ fn budgets_have_one_door() {
     for src in admission() {
         assert!(!src.contains("Held::take") && !src.contains("unsafe"), "admission reaches a budget");
     }
-    for f in ["pub fn reserve(", "fn unbook(", "fn unbook_fp(", "pub fn task_reservation(", "pub fn irq_attach(", "fn dl_deadline("] {
+    for f in ["fn reserve_asked(", "fn unbook(", "fn unbook_fp(", "pub fn task_reservation(", "pub fn irq_attach(", "fn dl_deadline("] {
         assert!(!item(&rt, f).contains("Held::take"), "{f} reaches a budget from any CPU");
     }
 }
@@ -370,7 +370,7 @@ fn owner_hears_every_change() {
     assert!(item(&admit, "fn admit_changed(cpu: usize)").contains("rt_cpu(cpu).changes.fetch_add(1, Ordering::Release);"));
     ordered(item(&rt, "unsafe fn take(cpu: usize)"), &["changes.load(Ordering::Acquire)", "h.o.seen != changes", "h.follow(changes)"]);
     for (src, f, store) in [
-        (&rt, "pub fn reserve(", "set_of(cpu)[k].store(idx"),
+        (&rt, "fn reserve_asked(", "set_of(cpu)[k].store(idx"),
         (&declare, "fn declare_booked(", "fp_set[k].store(idx"),
         (&rt, "fn unbook(", "set_of(cpu)[k].store(usize::MAX"),
         (&rt, "fn unbook_fp(", "fp_set[k].store(usize::MAX"),
@@ -401,12 +401,14 @@ fn leavers_keep_their_share() {
     let rt = rt();
     let [admit, declare] = admission();
     ordered(item(&rt, "fn lead_here("), &["charge_cur(h, now, false);", "h.fp[h.o.fp_slot].charge(", "h.res[k].lead()", "h.fp[k].lead(now)"]);
-    ordered(item(&rt, "fn unbook_fp("), &["if used { lead_here(idx) }", "ADMIT.lock_irqsave()", "SHARES.end(idx);", "load.leave(cpu, super::task_domain(idx), Debt::new(lead"]);
-    ordered(item(&rt, "fn unbook("), &["if used { lead_here(idx) }", "ADMIT.lock_irqsave()", "SHARES.end(idx);", "load.leave(cpu, super::task_domain(idx), Debt::new(lead"]);
+    ordered(item(&rt, "fn unbook_fp("), &["if used { lead_here(idx) }", "ADMIT.lock_irqsave()", "owe(&mut load, cpu, idx, Debt::new(lead"]);
+    ordered(item(&rt, "fn unbook("), &["if used { lead_here(idx) }", "ADMIT.lock_irqsave()", "owe(&mut load, cpu, idx, Debt::new(lead"]);
     assert!(item(&rt, "fn flush_demote(").contains("unbook_fp(cpu, k, idx, true)"));
     assert!(item(&rt, "fn move_ready_task(").contains("unbook(idx, false)"));
-    for f in [item(&rt, "pub fn reserve("), item(&declare, "fn declare_booked(")] {
-        ordered(f, &["claim_share(idx", "held_by_debt(idx", "if held {", "if ahead {\n            return Err(Refusal::RunAhead);", "admit_fit("]);
+    let row = code(include_str!("../../../../crates/core/sched/src/rt/row.rs"));
+    ordered(item(&row, "fn new("), &["SHARES.claim(", "ADMIT.lock_irqsave().owes(key, now())", "claim.beside(), owes)"]);
+    for f in [item(&rt, "fn reserve_asked("), item(&declare, "fn declare_booked(")] {
+        ordered(f, &["if let Some(why) = asked.held {\n            return Err(why);", "admit_fit("]);
     }
     ordered(item(&admit, "fn admit_fit("), &["first_fit_by(&load.booked(at)[..online]", "load.ran(h, at)", "let fits = meets(&a.after(ran));"]);
 }

@@ -53,16 +53,16 @@ pub struct IoRingOps {
     /// in `owner_tid`'s table (`WRITE`, with containment) as the typed call
     /// does, record a refusal as it does, and queue the bytes of `data` on the
     /// socket WITHOUT waiting (no ARP or window wait): `Ok(bytes queued)`,
-    /// `Ok(0)` for a closed window, `Err` for a refusal. `label` is the provenance of the bytes: what the
-    /// owner had read when it published the entry.
-    pub net_send:      fn(owner_tid: u32, cap: u64, data: SharedWindow<'_>, label: u32) -> OpResult,
+    /// `Ok(0)` for a closed window, `Err` for a refusal. `label` answers the provenance of the bytes, what the
+    /// owner had read when it published the entry or since. It is asked once they are copied out of `data`.
+    pub net_send:      fn(owner_tid: u32, cap: u64, data: SharedWindow<'_>, label: &dyn Fn() -> u32) -> OpResult,
     /// `NODE_RECV` below the trap: resolve the `Cap<Socket>` handle `cap` in
     /// `owner_tid`'s table (`READ`) as the typed call does, record a refusal as
     /// it does, and take at most `buf.len()` bytes off the socket into `buf` WITHOUT
     /// waiting: `Ok(bytes)`, `Ok(0)` for nothing queued, `Ok(-1)` for a socket
     /// that cannot receive, `Ok(Eof)` once a stream has ended, `Err` for a
-    /// refusal.
-    pub net_recv:      fn(owner_tid: u32, cap: u64, buf: SharedWindow<'_>) -> OpResult,
+    /// refusal. `arrived` is told the label of the bytes before any of them is in `buf`.
+    pub net_recv:      fn(owner_tid: u32, cap: u64, buf: SharedWindow<'_>, arrived: &dyn Fn(u32)) -> OpResult,
     /// Record a device-capability refusal of the ring's owner (`kind`, reason
     /// `MissingPerms`) the way a typed call records its own refusals
     /// (`handlers::note_typed_denial`), charged to `owner_tid`'s bound. Called
@@ -93,9 +93,10 @@ pub struct IoRingOps {
     /// the device and a ring destroyed meanwhile cannot hand it a freed frame.
     /// `deadline` is the pass's own (absolute, monotonic, 0 for none), not yet reached: what
     /// ring 3 asks for. The time the device orders by is the kernel's to decide.
-    /// [`BlockStart::Unqueueable`] when the layer cannot take it now (no
-    /// queue on this board, the queue is full, a run longer than one device
-    /// command): the entry then takes `block_io`'s synchronous path.
+    /// [`BlockStart::Full`] when the layer has no slot for it now: the entry
+    /// waits for one. [`BlockStart::Unqueueable`] when the layer never takes it
+    /// (no queue on this board, a run longer than one device command): the
+    /// worker's pass then runs `block_io`.
     /// [`BlockStart::Dirty`] for a READ whose range the filesystem's
     /// write-back cache holds unwritten: queueing it would start a read of
     /// stale sectors, and writing them first waits for the device, so a pass
@@ -116,10 +117,12 @@ pub struct IoRingOps {
     pub block_orphan:  fn(token: u32),
     /// The io_ring worker's turn at the queued block requests, a task that may
     /// sleep: start what is queued, sleep until the oldest request is over and
-    /// collect it. Frees what orphaned requests held. Answers whether any
-    /// request is still queued or in the device. With nothing queued it is a
-    /// load and returns `false`.
-    pub block_service: fn() -> bool,
+    /// collect it. Frees what orphaned requests held. `held`: an entry waits for
+    /// a slot, so with no request to wait for (the slots are other submitters')
+    /// it sleeps until one is given back, or a moment. Answers whether to look again: a request is
+    /// still queued or in the device, or `held` after a sleep. With nothing
+    /// queued and nothing held it is a load and returns `false`.
+    pub block_service: fn(held: bool) -> bool,
     /// Has the time counter reached `deadline_ns`, rounded up to a tick as
     /// `SYS_SLEEP_UNTIL` rounds it? [`OP_TIMER`]'s clock.
     pub deadline_reached: fn(deadline_ns: u64) -> bool,
@@ -144,8 +147,7 @@ pub struct IoRingOps {
     /// task (RT only enqueues). Asked once per submit or poller
     /// pass; with Kconfig `IORING_ASYNC` the file entries of a task that may
     /// block still go to the worker ([`IoRingOps::file_inline`]) and its block
-    /// entries are queued, so this decides only the entries the queue cannot
-    /// take.
+    /// entries are queued or go there too, so this decides nothing for them.
     pub may_block:     fn() -> bool,
     /// May the running task, which [`IoRingOps::may_block`] allows, run a FILE
     /// entry (`OP_FILE_READ` / `OP_FILE_WRITE`) in its own pass? `false` sends
@@ -239,7 +241,9 @@ pub enum BlockStart {
     /// Refused before anything was queued: the negative errno the entry
     /// completes with, [`CQE_F_REFUSED`].
     Refused(i32),
-    /// The request layer cannot take it now.
+    /// Every slot of the request layer it could take is held: one frees as a request ends.
+    Full,
+    /// The request layer never takes this run.
     Unqueueable,
     /// A read of sectors a write-back cache still holds: the worker's.
     Dirty,

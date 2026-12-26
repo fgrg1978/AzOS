@@ -12,13 +12,9 @@ pub(crate) fn run() {
         return;
     }
     report(b"net: this row grants no network", sys::net::authority().is_none(), 0);
+    let own = DOMAIN_SELF.to_word();
+    let refused = |name: &[u8], rc: isize| report(name, rc == -(sys::Status::Topology as isize), rc);
     let udp = sys::SocketKind::UDP4.word();
-    for (name, op, kind) in [
-        (&b"net: a socket without a grant is refused [topology]"[..], DOMAIN_SOCKET, udp),
-        (&b"net: the node's address is not told without a grant [topology]"[..], DOMAIN_NET_GETIP, 0),
-    ] {
-        // SAFETY: neither op is given an address.
-        let rc = unsafe { sys::invoke(DOMAIN_SELF.to_word(), op, [kind, 0, 0, 0]) }.0;
-        report(name, rc == -(sys::Status::Topology as isize), rc);
-    }
+    refused(b"net: a socket without a grant is refused [topology]", sys::invoke_args::<DOMAIN_SOCKET, _>(own, (udp, &b""[..])).0);
+    refused(b"net: the node's address is not told without a grant [topology]", sys::invoke_values::<DOMAIN_NET_GETIP>(own, [0; 4]).0);
 }

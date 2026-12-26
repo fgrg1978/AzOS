@@ -271,6 +271,38 @@ fn a_cut_keeps_the_floor() {
     assert!(cuts >= 3 * 6, "{cuts} cuts");
 }
 
+/// A move cut at any command and then a start with no seed: the floor is its level or an error, never a lower number, and
+/// the next seeded start has it whole.
+/// **Mutants** `tpm-unseeded-spare-unread`, `tpm-unseeded-cut-is-new`: red.
+#[test]
+fn unseeded_start_sees_a_cut() {
+    let (mut refused, mut cut) = (0, 0);
+    loop {
+        let Some(mut sw) = Swtpm::start("nv-carry-unseeded") else { return };
+        let b = binding(&mut sw.tpm);
+        provision(&mut sw.tpm, &b);
+        operate(&mut sw.tpm, &b).unwrap();
+        let moved = updated(&mut sw.tpm);
+        sw.tpm.transport().fault = Some(Fault::CutAfter(cut));
+        let _ = carry(&mut sw.tpm, FLOOR_INDEX, &moved);
+        let whole = sw.tpm.transport().fault.take() != Some(Fault::Cut);
+        sw.reboot();
+        let t = &mut sw.tpm;
+        binding(t);
+        let now = updated(t);
+        let unseeded = t.with_nv(&mut |_| false, |s| s.floor_carry_banks(FLOOR_INDEX, &now)).map(|(c, _)| c.map(|c| c.level));
+        assert!(matches!(unseeded, Ok(Some(5)) | Err(Error::NoEntropy)), "cut after {cut}: {unseeded:?}");
+        refused += u32::from(unseeded.is_err());
+        assert_eq!(carry(t, FLOOR_INDEX, &now).unwrap().map(|(level, ..)| level), Some(5), "cut after {cut}");
+        if whole {
+            assert_eq!(unseeded, Ok(Some(5)), "nothing was left behind");
+            break;
+        }
+        cut += 1;
+    }
+    assert!(refused >= 4, "{refused} of {cut} cuts");
+}
+
 /// An index the platform made undeletable, and one whose owner has a password, still say their level: it holds, nothing
 /// raises it, and nothing is lost trying.
 /// **Mutant** `tpm-carry-fixed-lost`: red.
@@ -445,6 +477,10 @@ fn carried(t: &mut Tpm<Socket>, b: &Binding) -> Result<Option<CarriedChain>, Err
     t.with_nv(&mut seeded(), |s| s.chain_carried(FLOOR_ANCHOR_INDEX, b)).map(|(c, _)| c)
 }
 
+fn rebindable(t: &mut Tpm<Socket>, b: &Binding) -> Result<(), Error> {
+    t.with_nv(&mut seeded(), |s| s.chain_rebindable(FLOOR_ANCHOR_INDEX, b)).map(|(v, _)| v)
+}
+
 fn rebind(t: &mut Tpm<Socket>, b: &Binding, data: &Digest) -> Result<(), Error> {
     t.with_nv(&mut seeded(), |s| s.chain_rebind(FLOOR_ANCHOR_INDEX, b, data)).map(|(v, _)| v)
 }
@@ -471,6 +507,7 @@ fn moved_chain_reads_until_rebound() {
     let unseeded = t.with_nv(&mut |_| false, |s| s.chain_carried(FLOOR_ANCHOR_INDEX, &now));
     assert_eq!(unseeded.map(|(c, _)| c), Err(Error::NoEntropy), "what the bus says without a session is not believed");
     assert!(t.with_nv(&mut seeded(), |s| s.chain_extend(FLOOR_ANCHOR_INDEX, MASK, &[0x22; 32])).is_err());
+    assert_eq!(rebindable(t, &now), Ok(()));
     assert_eq!(carried(t, &now), Ok(Some(before)), "asking changes nothing");
     assert_eq!(rebind(t, &now, &[0x22; 32]), Ok(()));
     let after = CarriedChain { value: sha(&[&[0; 32], &[0x22; 32]]), moved: false, fixed: false };
@@ -516,8 +553,8 @@ fn a_cut_keeps_the_chain() {
     assert_eq!(cuts, 3 * 6, "each command was cut");
 }
 
-/// An index that cannot be deleted, or whose owner has a password, keeps its value, and nothing is lost trying to bind it.
-/// **Mutant** `tpm-chain-fixed-tried`: red.
+/// An index that cannot be deleted, or whose owner has a password, keeps its value, says so when asked, and nothing is lost
+/// trying to bind it. **Mutants** `tpm-chain-fixed-tried`, `tpm-chain-fixed-unsaid`, `tpm-chain-password-unsaid`: red.
 #[test]
 fn fixed_chain_keeps_its_value() {
     for password in [false, true] {
@@ -539,7 +576,9 @@ fn fixed_chain_keeps_its_value() {
         for _ in 0..2 {
             let kept = CarriedChain { value: sha(&[&[0; 32], &[0x11; 32]]), moved: true, fixed: !password };
             assert_eq!(carried(t, &now), Ok(Some(kept)), "password {password}");
-            assert!(rebind(t, &now, &[0x33; 32]).is_err(), "password {password}");
+            let refusal = if password { Error::Tpm(azos_tpm::wire::RC_BAD_AUTH_1) } else { Error::NvMismatch };
+            assert_eq!(rebindable(t, &now), Err(refusal), "password {password}");
+            assert_eq!(rebind(t, &now, &[0x33; 32]), Err(refusal), "password {password}: the refusal foretold");
             assert!(t.nv_read_public(floor_spare(FLOOR_ANCHOR_INDEX)).is_err(), "password {password}: no spare index is left");
         }
     }

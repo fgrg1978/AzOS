@@ -62,6 +62,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     const KERNEL_HALF_IN_USER_ROOT: bool = false;
     const KERNEL_ROOT_SEPARATE: bool = false;
     const DEVICE_REACH: usize = 1 << 38;
+    const RAM_MAP_REACH: usize = 1 << 38;
     const ELF_MACHINE: u16 = 0xf3;
     fn store_then_fault(_: u32) -> [u32; 6] { [0; 6] }
     /// Compressed instructions only, as a hart without F and D.

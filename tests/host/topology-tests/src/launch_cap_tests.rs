@@ -222,6 +222,35 @@ fn package_volume_is_the_installers_alone() {
     assert_eq!(writers, if on { &["PKGD.ELF"][..] } else { &[] });
 }
 
+/// **The installer alone changes where packages come from.** The source file names the server and pins its keys, so whoever may
+/// write it, or put another directory in its place, picks the server. The kernel's own rule for a change is asked about every
+/// tree a row holds, the ones on `/fat` included. Without an installer nothing reads the file.
+#[test]
+fn package_source_is_installers_alone() {
+    use azos_topology::builder::{PKGD_ROW, PKG_MOUNT};
+    let service = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../userspace/lib/packages/src/service.rs")).unwrap();
+    assert!(service.contains("pub const SOURCE: &[u8] = b\"/fat/PKG/SOURCE.CFG\";"), "the source file has moved");
+    let topo = default_minimal();
+    if crate::optional_row(&topo, b"PKGD.ELF", PKGD_ROW).is_none() {
+        return;
+    }
+    let writers = |path: &[u8]| -> Vec<&str> {
+        topo.tasks().iter()
+            .filter(|r| trees_of(&topo, r).iter().any(|&(root, changes)| {
+                let tree = crate::file_cap::tree_resource(root).expect("a tree of a shipped row has a place");
+                changes && crate::file_cap::covers(tree, path, false, true).is_some()
+            }))
+            .map(|r| r.name.as_str()).collect()
+    };
+    assert_eq!(writers(b"/fat/PKG"), ["PKGD.ELF"]);
+    assert_eq!(writers(b"/fat/PKG/SOURCE.CFG"), ["PKGD.ELF"]);
+    // Another spelling of the same file, which the installer does not use.
+    assert_eq!(writers(b"/fat/pkg./source.cfg"), [""; 0]);
+    if azos_limits::PKG_VOLUME {
+        assert_eq!(writers(&[PKG_MOUNT, b"/SOURCE.CFG"].concat()), ["PKGD.ELF"]);
+    }
+}
+
 #[test]
 fn coreutil_holds_files_and_nothing_else() {
     let topo = default_minimal();
@@ -650,6 +679,9 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
         } else if azos_limits::INSPECT && (t.name.as_bytes() == b"autorun"
             || [b"RNGDRV.ELF".as_slice(), b"RTCDRV.ELF", b"MEMPRESS.ELF"].contains(&t.name.as_bytes())) {
             assert_eq!((held(public), held(admin)), (1, 0), "row {i} public region");
+        } else if (t.name.as_bytes() == b"TERMD.ELF" && azos_topology::builder::TERM_ASKS_USB)
+            || (t.name.as_bytes() == b"SSHD.ELF" && azos_topology::builder::SSH_ASKS_USB) {
+            assert_eq!((held(public), held(admin)), (1, 0), "row {i} lists the USB devices that wait");
         } else {
             assert_eq!(held(public) + held(admin), 0, "row {i} holds an introspection region");
         }
@@ -700,7 +732,8 @@ fn locked_console_only_resolves() {
     assert_eq!(net.iter().map(|c| c.ops).collect::<Vec<_>>(), [want]);
     assert_eq!(azos_topology::builder::NET_RESOLVE_OPS, 1 << azos_devif::NetIdl::OP_RESOLVE);
     if azos_limits::CONSOLE_LOCKDOWN {
-        assert_eq!(topo.caps_of(tb).len(), 2, "the name lookup and the read-only root");
+        let sound = usize::from(azos_limits::CONSOLE_LOGIN_SOUND);
+        assert_eq!(topo.caps_of(tb).len(), 2 + sound, "the name lookup, the read-only root, and a person's sound");
     }
 }
 
@@ -971,6 +1004,8 @@ fn narrowed_rows_hold_their_dir() {
         (b"PKGD.ELF", b::PKGD_ROW, FAT_TREE, "userspace/services/pkgd/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
         (b"STRESS.ELF", b::STRESS_ROW, FAT_TREE, "userspace/tests/stress/src/filed.rs", "sys::fs::open_own(NAME,"),
         (b"WHY.ELF", azos_limits::USERSPACE_WHY, FAT_TREE, "userspace/services/why/src/main.rs", "const OWN: &str = \"fat\";"),
+        (b"AZPKG.ELF", b::PKGD_ROW, FAT_TREE, "userspace/services/azpkg/src/main.rs", "const OWN: &[u8] = b\"/fat\";"),
+        (b"COMPCLI.ELF", b::COMPCLI_ROW, FAT_TREE, "userspace/services/companion_client/src/main.rs", "sys::fs::open_own(sys::cstr!(b\"CONFIG.INI\"),"),
     ];
     let topo = default_minimal();
     for &(image, ships, dir, file, needle) in rows {

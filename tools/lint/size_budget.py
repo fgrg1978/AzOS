@@ -261,7 +261,6 @@ NOT_LOADED = re.compile(r"^\.(debug|riscv\.attributes|comment|symtab|strtab|shst
 LLVM_SUFFIX = re.compile(r" \(\.llvm\.[0-9]+\)$")
 # Named buffers the budget discussion refers to: absent means not linked.
 NAMED_BUFFERS = (
-    ("secure_boot_verify_image_detailed::IMG_BUF", "secure boot image buffer (IMG_BUF)"),
     ("azos_net::tcp::TCP", "TCP connection table (TCP)"),
     ("scheduler::TASK_STACKS", "task kernel stacks (TASK_STACKS)"),
     ("scheduler::TASKS", "task slots (TASKS)"),
@@ -838,9 +837,9 @@ def self_test():
     eq("crate table, top 1", crate_lines(nm, 1)[1].split()[:2], ["(2", "more)"])
     eq("big objects", big_lines(nm, 8192), ["  %-68s %11d %11.1f" % ("azos_net::tcp::TCP", 8192, 8.0)])
     eq("big objects floor", big_lines(nm, 8193), [])
-    eq("named TCP", named_lines(nm)[1].split()[-2:], ["8192", "8.0"])
-    eq("named absent", named_lines(nm)[0].endswith("absent (not linked)"), True)
-    eq("named by suffix", named_lines(nm_rows("1 0000000000001000 b azos_sched::scheduler::TASK_STACKS\n"))[2].split()[-2:],
+    eq("named TCP", named_lines(nm)[0].split()[-2:], ["8192", "8.0"])
+    eq("named absent", named_lines(nm)[1].endswith("absent (not linked)"), True)
+    eq("named by suffix", named_lines(nm_rows("1 0000000000001000 b azos_sched::scheduler::TASK_STACKS\n"))[1].split()[-2:],
        ["4096", "4.0"])
     self_test_programs(eq)
     eq("gen const", gen_const("pub const RAM_SIZE: usize = 256;\n", "RAM_SIZE"), "256")

@@ -28,6 +28,7 @@ mark and a plain value; the version written as a number is refused.
 | `dtb` | `image` or `firmware`. |
 | `floor_now` | `true` in the signed binding: raise the counter floor when the file is admitted instead of at boot-good, where the build honours it (`TOPOLOGY_EARLY_FLOOR`). |
 | `tpm_anchor` | Per-device TPM anchor public key in the device-bound signed configuration. |
+| `threads_apart` | Task key: `true` says that no thread of the row hands to another what it read, so the label of what one reads stays on it. Without it, every thread of the program has the label (see [effects](effects.md#provenance-labels-and-the-envelope-meet)). A package's row has the value of the slot it fills. |
 | `closed`, `rehearse` | Task keys: the row is launched so that it can receive no new way out, or with its writes and effects held. Refused. |
 | `stop_bound_ms` | Task key: the longest the row may take to stop. Refused. |
 | `has_exit` | Task key: what the row sends can leave the machine. Refused. |
@@ -56,6 +57,7 @@ DTB parser's 4 MiB total-size limit:
   must correspond to the signed description.
 - MAC addresses: at most one six-byte address per signed network device;
   only valid unicast addresses, with no device discovery from firmware.
+- Boot disk: `azos,boot-disk` of `/chosen`, 28 bytes read by one decoder; it names a partition and grants nothing.
 - Seeds: `rng-seed` and `kaslr-seed` only, bounded by 64 bytes and eight bytes respectively; copied once, then erased.
 
 Kconfig `DTB_SOURCE` is what the kernel does. With `DTB_FROM_IMAGE` it runs on the tree of `DTB_IMAGE_FILE`, which is part of

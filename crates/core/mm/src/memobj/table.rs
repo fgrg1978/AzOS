@@ -49,6 +49,7 @@ impl Objects {
         self.segments.iter().flatten().flat_map(|s| s.iter()).take(self.len())
     }
 
+    #[cfg(any(test, feature = "driver-swap"))]
     pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut MemObj> {
         let n = self.len();
         self.segments.iter_mut().flatten().flat_map(|s| s.iter_mut()).take(n)
@@ -134,6 +135,16 @@ pub(super) fn disown(ident: u32) {
 #[inline]
 pub(super) fn taken(i: usize) -> bool {
     OWNERS[i].load(Ordering::Relaxed) != 0
+}
+
+/// Can more than `n` slots be taken, headers made or not? `next_gen` says which are mid-sweep. Table lock held.
+pub(super) fn more_free_than(next_gen: &[u32; MAX_MEMOBJS], n: usize) -> bool {
+    (0..MAX_MEMOBJS).filter(|&i| !taken(i) && next_gen[i] != 0).nth(n).is_some()
+}
+
+/// Does Domain `key` own an object, whatever share it counts in? Table lock held.
+pub(super) fn owns_any(key: u32) -> bool {
+    OWNERS.iter().any(|o| o.load(Ordering::Relaxed) == key)
 }
 
 /// Objects that count in `share`. Table lock held.

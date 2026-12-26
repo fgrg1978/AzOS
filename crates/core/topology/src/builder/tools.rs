@@ -192,8 +192,8 @@ pub(super) const COREUTIL_CAPS_LOCKDOWN: &[CapSpec] = &[COREUTIL_SCRATCH, ROOT_R
 /// of the optional rows ([`SH_CAPS_ROWS`]): [`SH_CAPS_BASE`], and with
 /// Kconfig `USB_STORAGE_VOLUME` the stick's volume read-write ([`USB_RW`]),
 /// so a redirection writes the crash log out to it (`cat /fat/CRASH.LOG >
-/// /usb/CRASH.LOG`). No other row may change the stick; every row reads it
-/// through [`ROOT_RO`] (the package tool opens a package there).
+/// /usb/CRASH.LOG`). No other row may change the stick; a row with [`ROOT_RO`]
+/// reads it, and the package tool gets a package there from the shell.
 pub(super) const SH_CAPS: &[CapSpec] = if azos_limits::USB_STORAGE_VOLUME { &SH_CAPS_WITH_USB } else { SH_CAPS_BASE };
 
 pub(super) const SH_CAPS_WITH_USB: [CapSpec<'static>; SH_CAPS_BASE.len() + 1] = caps_concat(SH_CAPS_BASE, &[USB_RW]);

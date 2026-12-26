@@ -444,6 +444,10 @@ pub fn map_mmio_region(base: usize, size: usize) -> KResult<()> {
 /// `kind`: [`WindowKind::Pixels`] for a buffer of the kernel's own, [`WindowKind::Registers`] for an address the firmware gave.
 pub fn map_framebuffer(kind: WindowKind, pa: usize, len: usize, mem: MemType) -> KResult<(usize, MemType)> {
     let (start, end) = check_device_window(kind, pa, len, PAGE_SIZE)?;
+    // Past it the leaf would land on an address of the kernel's own, on riscv64 on a low one.
+    if end > <azos_arch::ArchImpl as ArchPlatform>::RAM_MAP_REACH {
+        return Err(KernelError::InvalidArg);
+    }
     let kpt = *KERNEL_PT.lock();
     let want = PagePerms { mem, ..PagePerms::KERNEL_RW };
     // A type with no encoding of its own leaves the pages as they are.

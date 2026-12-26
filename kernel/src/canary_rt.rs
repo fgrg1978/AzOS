@@ -169,6 +169,8 @@ pub(crate) const NAMES: &[&str] = &[
     "preempt-isr-leak",
     "spin-ext-claim",
     "entropy-cpu-skip",
+    // Not breakage: the CPU source first answers while the boot waits for a seed (gate rows `sysimage: late seed ...`).
+    "entropy-cpu-late",
     // The device tree probe passes over a `tcg,tpm-tis-mmio` node, so the TPM is not found (gate rows `... TPM over TIS MMIO canary`).
     "tpm-tis-mmio-skip",
     // `tpm::credit`: a TPM on a board bus is credited as if TPM_BUS_TRUSTED were set (gate rows `... TPM on a bus not credited canary`).
@@ -221,12 +223,17 @@ pub(crate) const NAMES: &[&str] = &[
     "irq-move-skip",
     "panic-stop-skip",
     "panic-quiesce-skip",
+    // `panic::halt_begin` leaves no RAM record (rows `fatal: no RAM record, record canary`).
+    "halt-record-skip",
     // Not a canary: a mode of the `panic-splice-smoke` kernel, read before paging. The culprit takes a kernel page fault instead of panicking, so `[FATAL]` (`panic::halt_begin`) is judged. With `panic-quiesce-skip` that report must splice.
     "panic-splice-fatal",
     // Not a canary either: the handler panics once more inside its report (`panic_splice_smoke::panic_in_report`), so `panic::nested` is the path judged.
     "panic-nested",
     // `panic`: a panic inside the handler runs the whole report again, instead of `nested`'s one line (rows `panic: ... second report canary` must see a second banner).
     "panic-nested-report",
+    // Not canaries: the culprit panics holding the UART lock (`panic_splice_smoke::panic_in_hold`), on the boot CPU before the lock is shared, or in a task after.
+    "panic-in-boot-hold",
+    "panic-in-hold",
     "ipc-no-peer-died",
     "ipc-force-slow",
     "ipc-typed-fast-skip-canary",
@@ -234,6 +241,10 @@ pub(crate) const NAMES: &[&str] = &[
     "ipc-resume-stale",
     "ipc-direct-resv",
     "resv-out-of-balance",
+    "rt-ended-owes-nothing",
+    "rt-lend-off",
+    "rt-lend-unpaid",
+    "rt-lend-caller-queues",
     "fair-wake-preempt",
     "runnable-lost-leave",
     "psi-lost-unready",
@@ -379,6 +390,8 @@ pub(crate) const NAMES: &[&str] = &[
     "sysimage-unrecorded",
     // Each system image has the same place at every boot (gate rows `sysimage: fixed place canary`).
     "sysimage-place-fixed",
+    // The pages an image calls its clients through stay writable (gate row `sysimage: writable calls canary`).
+    "sysimage-calls-writable",
     // `create_contain_task`: the degrade edge hook is not registered, the worker is never woken (gate rows `ktest contain canary (rv|arm)`).
     "contain-hook-unset",
     // `mm_refused_free_halts`: a refused frame free must halt the kernel (gate rows `ktest hardened bad free halts` and `ktest hardened bad free canary, posture off`).
@@ -397,6 +410,10 @@ pub(crate) const NAMES: &[&str] = &[
     "az-floor-unkept",
     // What a program writes to the console is taken and not shown, the terminal server's prompt and echo apart (gate rows `sh: ... answers lost canary`).
     "console-answer-lost",
+    // No breakage: contains the machine once it is up (gate rows `usb-hid: contained machine asks a late keyboard ...`).
+    "usb-contained-run",
+    // The USB core is not told that the machine is contained (gate row `usb-hid: contained machine asks a late keyboard canary (riscv64)`).
+    "usb-contained-unsaid",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

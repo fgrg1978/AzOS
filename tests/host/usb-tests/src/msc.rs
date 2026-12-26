@@ -818,9 +818,30 @@ fn second_disk_takes_nothing_over() {
     assert_eq!((h.disk(), retired), (None, true));
     // Pulled and back between two looks.
     h.turn(0, 0b100, || panic!("nothing is mounted"), |_| true);
+    assert!(h.is_gone(0b110) && !h.is_gone(0b011));
     let order = std::cell::RefCell::new(Vec::new());
     h.turn(0b100, 0b100, || order.borrow_mut().push("retire"), |_| { order.borrow_mut().push("mount"); true });
     assert_eq!(order.into_inner(), ["retire", "mount"]);
+}
+
+/// Disk 2 is ready, and goes and comes back while that note is looked at: it is taken as gone and back. Notes left alone stay whole.
+///
+/// **Mutant** `usb-note-split-from-its-pull`.
+#[test]
+fn swap_between_looks_stays_whole() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    const READY: u32 = 1 << 2;
+    const GONE: u32 = READY << 16;
+    let pending = AtomicU32::new(READY);
+    let looks = std::cell::Cell::new(0);
+    let took = azos_usb::class::msc::take_notes(&pending, |_| {
+        if looks.replace(looks.get() + 1) == 0 { pending.fetch_or(GONE | READY, Ordering::SeqCst); }
+        false
+    });
+    assert_eq!((took, pending.load(Ordering::SeqCst), looks.get()), (Some(GONE | READY), 0, 2));
+    pending.store(GONE | READY, Ordering::SeqCst);
+    assert_eq!(azos_usb::class::msc::take_notes(&pending, |what| what & GONE != 0), None);
+    assert_eq!(pending.load(Ordering::SeqCst), GONE | READY);
 }
 
 /// The end of a long serial number is what differs. A keyboard is not asked for its own.

@@ -8,7 +8,7 @@ use azos_sched_core::rt_core::{self, density_ppm, first_fit_by, Budget, Cbs, Har
 #[path = "../../../../crates/core/sched/src/rt/owed.rs"]
 mod owed;
 
-use owed::{Debt, Ledger, Owed, DEBTS, OWERS};
+use owed::{drained_by, Debt, Ledger, Owed, DEBTS, OWERS};
 
 const CPUS: usize = 2;
 const C: u64 = 60;
@@ -208,4 +208,31 @@ fn past_run_counts_once() {
     let past = |ran| [rt_core::Interf { q: ran, t: u64::MAX }];
     assert_eq!(rt_core::rta_response(&me, 0, &past(60), 0), Some(90));
     assert!(!rt_core::rta_ok(&me, &past(71), 0));
+}
+
+/// The wait for the debts ends with them, and at its bound if they do not. Mutants `rt-drain-unbounded`, `rt-drain-always-over`.
+#[test]
+fn drain_wait_has_a_bound() {
+    let wait = |over_at: u64, end: u64| {
+        let clock = std::cell::Cell::new(0);
+        let nap = || {
+            clock.set(clock.get() + 1);
+            assert!(clock.get() <= 1_000, "no end to the wait");
+        };
+        (drained_by(end, || clock.get(), || clock.get() < over_at, nap), clock.get())
+    };
+    assert_eq!(wait(0, 100), (true, 0), "nothing to wait for");
+    assert_eq!(wait(40, 100), (true, 40));
+    assert_eq!(wait(500, 100), (false, 100), "still counted at the bound");
+}
+
+/// A phase whose wait came to its bound fails. Mutants `rt-smoke-drain-ignored`, `rt-util-drain-ignored`.
+#[test]
+fn smokes_fail_undrained() {
+    let smoke = include_str!("../../../../kernel/src/rt_smoke.rs");
+    assert!(smoke.contains("let drained = rt::drained_within("));
+    assert!(smoke.contains("verdict(\"admit\",\n        drained && "));
+    let util = include_str!("../../../../kernel/src/rt_util_smoke.rs");
+    assert_eq!(util.matches("let settled = settle();\n    let pass = settled && ").count(), 5);
+    assert_eq!(util.matches("settle()").count(), 6, "one that no phase judges");
 }

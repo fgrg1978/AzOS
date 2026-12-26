@@ -8,13 +8,18 @@
 //! Canary `thermal-tick-canary`: recover FAIL.
 //! Runtime canary `fan-spin` (every tachometer reads as turning): FAIL.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use core::sync::atomic::{AtomicI32, Ordering};
+#[cfg(feature = "energy")]
+use core::sync::atomic::AtomicBool;
 
 use azos_records::kprintln;
 use azos_time::{now, TIMER_FREQ};
+#[cfg(feature = "energy")]
 use azos_energy::governor::{deadline_floor_opp, safety_floor_opp};
 use azos_energy::model::MAX_DOMAINS;
-use azos_energy::thermal::{Event, LEVEL_CAUTIOUS, LEVEL_SLOW, LOG_LEN};
+use azos_energy::thermal::{LEVEL_CAUTIOUS, LEVEL_SLOW};
+#[cfg(any(feature = "energy", feature = "fan-tach"))]
+use azos_energy::thermal::{Event, LOG_LEN};
 use azos_sched::{task_block_outcome, BlockOutcome, WaitReason};
 use azos_thermal::runtime::Runtime;
 
@@ -38,6 +43,7 @@ pub(crate) const FAN_TACH_PIN: u32 = 61;
 const FAN_WARM_MDEG: i32 = 60_000;
 
 static TEMP: AtomicI32 = AtomicI32::new(COOL_MDEG);
+#[cfg(feature = "energy")]
 static FLOOR_HELD: AtomicBool = AtomicBool::new(true);
 
 /// The scripted temperature, milli-degrees Celsius: the fake sensor's reading.
@@ -72,6 +78,7 @@ fn busy_task(_: usize) {
     }
 }
 
+#[cfg(feature = "energy")]
 fn clocks() -> ([u32; MAX_DOMAINS], [u32; MAX_DOMAINS]) {
     let (mut top, mut floor) = ([0; MAX_DOMAINS], [0; MAX_DOMAINS]);
     for (i, d) in azos_sched::energy::model().domains().iter().enumerate().take(MAX_DOMAINS) {
@@ -82,10 +89,12 @@ fn clocks() -> ([u32; MAX_DOMAINS], [u32; MAX_DOMAINS]) {
     (top, floor)
 }
 
+#[cfg(any(feature = "energy", feature = "fan-tach"))]
 fn has(rt: &Runtime, ev: Event, arg: u8) -> bool {
     (0..LOG_LEN).filter_map(|i| rt.thermal.record(i)).any(|r| r.event == ev && r.arg == arg)
 }
 
+#[cfg(feature = "energy")]
 fn sample_floor(floor: &[u32; MAX_DOMAINS]) {
     let n = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
     let below = crate::boot::thermal::smoke_view(|_, khz| (0..n).any(|d| khz[d] != 0 && khz[d] < floor[d]));
@@ -97,7 +106,10 @@ fn sample_floor(floor: &[u32; MAX_DOMAINS]) {
 fn wait_for(floor: &[u32; MAX_DOMAINS], mut f: impl FnMut(&Runtime, &[u32; MAX_DOMAINS]) -> bool) -> bool {
     let end = now() + ms(PHASE_MS);
     loop {
+        #[cfg(feature = "energy")]
         sample_floor(floor);
+        #[cfg(not(feature = "energy"))]
+        let _ = floor;
         if crate::boot::thermal::smoke_view(|rt, khz| f(rt, khz)) == Some(true) {
             return true;
         }
@@ -164,7 +176,8 @@ fn fan_phase(floor: &[u32; MAX_DOMAINS]) {
     verdict("fan", claimed && off && on && stalled && spun && cut, "the fan follows the trip, stalls without pulses and is cut cool");
 }
 
-fn ctl_task(_: usize) {
+#[cfg(feature = "energy")]
+fn run_phases() {
     let n = azos_sched::energy::model().domains().len().min(MAX_DOMAINS);
     let (top, floor) = clocks();
     let at = |want: &[u32; MAX_DOMAINS], khz: &[u32; MAX_DOMAINS]| (0..n).all(|d| khz[d] == want[d]);
@@ -192,7 +205,22 @@ fn ctl_task(_: usize) {
 
     #[cfg(feature = "fan-tach")]
     fan_phase(&floor);
+}
 
+#[cfg(not(feature = "energy"))]
+fn run_phases() {
+    let floor = [0; MAX_DOMAINS];
+    let watch = |level, temp| {
+        TEMP.store(temp, Ordering::Relaxed);
+        wait_for(&floor, |rt, khz| rt.last().level == level && *khz == floor && rt.ticks > 0)
+    };
+    verdict("watch", watch(LEVEL_CAUTIOUS, WARM_MDEG) && watch(LEVEL_SLOW, HOT_MDEG) && watch(0, COOL_MDEG), "trips run without clock requests");
+    #[cfg(feature = "fan-tach")]
+    fan_phase(&floor);
+}
+
+fn ctl_task(_: usize) {
+    run_phases();
     kprintln!("[THERMAL] done");
     loop {
         block_until(now() + ms(10_000));

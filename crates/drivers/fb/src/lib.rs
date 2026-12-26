@@ -202,6 +202,14 @@ fn has_console() -> bool {
     false
 }
 
+/// The text console keeps the screen from every display server.
+pub(crate) fn screen_kept() -> bool {
+    #[cfg(feature = "console")]
+    return console::kept();
+    #[cfg(not(feature = "console"))]
+    false
+}
+
 /// The text console draws its whole grid now, or with its next line if it is busy.
 fn repaint_console() {
     #[cfg(feature = "console")]

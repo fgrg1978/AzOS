@@ -4,7 +4,7 @@
 use super::desc;
 use super::{Device, Refusal, Standing, Usb};
 use crate::admit;
-use crate::class::{Registry, Scope, WHOLE_DEVICE};
+use crate::class::{Registry, Scope, CLASS_VIDEO, WHOLE_DEVICE};
 use crate::event::EventKind;
 use crate::hw::{Clock, Memory, Regs};
 use crate::MAX_DEVICES;
@@ -41,13 +41,13 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     pub(crate) fn renew_devices(&mut self, reg: &mut Registry<'_>) {
         for slot in 1..=MAX_DEVICES as u8 {
             let Some(d) = self.device(slot).filter(|d| d.renew) else { continue };
-            let (root_port, hub, port, vid_pid) = (d.root_port, d.parent, d.port, d.vid_pid());
-            let was = self.claim_on(slot, WHOLE_DEVICE, d.generation);
+            let (root_port, hub, port) = (d.root_port, d.parent, d.port);
+            let stay = d.stay(self.claim_on(slot, WHOLE_DEVICE, d.generation));
             self.remove_device(reg, slot);
             if hub == 0 {
                 // What was trusted before the reset is the same device after it, if its port saw no other come.
                 if self.hc.port_status(root_port).changes() & hwregs::PORTSC_CSC == 0 {
-                    self.remember(root_port, was, vid_pid);
+                    self.remember(stay);
                 }
                 self.mark_connect(root_port, true);
             } else {
@@ -90,18 +90,23 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
 
     pub(crate) fn offer_interfaces(&mut self, reg: &mut Registry<'_>, slot: u8) {
         let Some(d) = self.device(slot).copied() else { return };
+        let contained = self.contained && !d.stayed;
         let speed_port = d.speed.psiv() << 8 | d.root_port as u32;
         let mut owner = [0u8; desc::MAX_IFACES];
+        let mut undriven = 0u8;
         if !d.is_hub() {
             for (ix, i) in d.config.interfaces().iter().enumerate() {
                 let triple = i.triple();
                 let rows = self.admission.decide(d.root_port, (d.vid_pid() >> 16) as u16, d.vid_pid() as u16, i.class);
-                let reason = Self::with_answer(&d, i, rows);
+                let mut reason = Self::with_answer(&d, i, rows);
+                if contained && reason.admitted() && !super::approval::is_keyboard(i) {
+                    reason = admit::Reason::Contained;
+                }
                 // The answer left its record when it was given.
                 let receipt = if reason == admit::Reason::Approved { 0 } else { admit::record(self.index, d.root_port, d.vid_pid(), triple, reason) };
                 if !reason.admitted() {
                     self.stats.refused = self.stats.refused.saturating_add(1);
-                    self.stats.last_refusal = Some(Refusal { root_port: d.root_port, vid_pid: d.vid_pid(), triple, receipt });
+                    self.stats.last_refusal = Some(Refusal { root_port: d.root_port, vid_pid: d.vid_pid(), triple, reason, receipt });
                     continue;
                 }
                 for e in reg.iter_mut() {
@@ -113,10 +118,20 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
                         }
                     }
                 }
+                if owner[ix] == 0 {
+                    undriven |= 1 << ix;
+                }
+            }
+            // The camera driver takes the streams, and drives the control interface through them.
+            let ifaces = || d.config.interfaces().iter().enumerate();
+            if ifaces().any(|(ix, i)| i.class == CLASS_VIDEO && owner[ix] != 0) {
+                undriven &= !ifaces().filter(|(_, i)| i.class == CLASS_VIDEO).fold(0u8, |m, (ix, _)| m | 1 << ix);
             }
         }
         if let Some(dev) = self.devices[slot as usize - 1].as_mut() {
             dev.owner = owner;
+            dev.contained = contained;
+            dev.undriven = undriven;
         }
     }
 

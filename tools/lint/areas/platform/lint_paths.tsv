@@ -3,6 +3,6 @@
 # Paths of the lints of this area (tools/lint/lint_select.py): label, TAB, globs.
 gate scripts parse	-
 board manifest	tools/image/** tools/sign/**
-presets	@kconfig tools/build/** @k2c
+presets	@kconfig tools/build/** @k2c tests/host/gate-tools-tests/test_preset_decisions.py tools/lint/kconfig_posture.py tools/lint/kconfig_posture.tsv
 defconfigs from fragments	@kconfig
 defconfig menu, prompt	@kconfig crates/core/limits/** tools/gate/ci_check.sh @defconfigs @gaterows tools/gate/preset_boot_green.tsv tools/gate/preset_release.tsv README.md ROADMAP.md

@@ -586,6 +586,10 @@ mod glue {
     pub fn in_service(i: usize, old: u32) -> usize {
         crate::ep_queue::in_service(i, old)
     }
+    #[cfg(feature = "driver-swap")]
+    pub fn called(i: usize) -> bool {
+        crate::ep_queue::called(i)
+    }
     use crate::port_link::{LinkSet, PortLink};
     pub fn set_call_link(
         i: usize, gen: u32, tid: u32, link: PortLink, replace: PortLink,
@@ -729,6 +733,15 @@ mod glue {
     pub fn complete_refused(_i: usize, _server: u32) {}
     pub fn represent(_i: usize, _gen: u32, _old: u32) -> Result<(usize, usize), HandoverError> { Ok((0, 0)) }
     pub fn in_service(_i: usize, _old: u32) -> usize { 0 }
+    /// The slot a test says has a call; `usize::MAX`: none.
+    #[cfg(all(test, feature = "driver-swap"))]
+    pub static CALLED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+    #[cfg(all(test, feature = "driver-swap"))]
+    pub fn called(i: usize) -> bool {
+        CALLED.load(core::sync::atomic::Ordering::SeqCst) == i
+    }
+    #[cfg(all(not(test), feature = "driver-swap"))]
+    pub fn called(_i: usize) -> bool { false }
     use crate::port_link::{LinkSet, PortLink};
     pub fn set_call_link(
         _i: usize, _gen: u32, _tid: u32, _link: PortLink, _replace: PortLink,
@@ -1990,6 +2003,25 @@ pub fn endpoint_orphan_ref(r: u32, tid: u32) -> bool {
     true
 }
 
+/// May the anonymous endpoint `r`, which no capability but its server's names, end? Not while a send capability is counted, nor while a call
+/// is queued or in service: its caller may have closed the capability it called through, and still gets its answer. A stale `r` has ended.
+///
+/// Mutants `swap-name-ended`, `swap-called-ended`.
+#[cfg(feature = "driver-swap")]
+pub fn endpoint_idle(r: u32) -> bool {
+    let eps = ENDPOINTS.lock_irqsave();
+    let Ok(i) = live_index(&eps, r) else { return true };
+    eps[i].name_len == 0 && senders_of(r).unwrap_or(0) == 0 && !glue::called(i)
+}
+
+/// End the anonymous endpoint `r`, whoever serves it now, once [`endpoint_idle`] says so: no call is left in it, and none can be made.
+#[cfg(feature = "driver-swap")]
+pub fn endpoint_end_unreached(r: u32) {
+    if let Ok(server) = endpoint_owner_ref(r) {
+        let _ = endpoint_orphan_ref(r, server);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum HandoverError {
     /// The reference is stale, or the slot's queue is of another generation.
@@ -2190,6 +2222,20 @@ pub fn endpoint_swap_cancel(old: u32) -> usize {
     n
 }
 
+/// One of a swap's two tasks died with the flip begun, and neither serves on. A rebind may have come after the dead one's exit hook, so
+/// what each of them serves is let go here too: for the restart that is due (`restarts`), or for good. Calls end `PEER_DIED`.
+///
+/// Mutants `swap-lost-keeps-dead-server`, `swap-lost-names-freed`.
+pub fn endpoint_swap_lost(old: u32, new: u32, restarts: bool) {
+    for tid in [new, old] {
+        if restarts {
+            let _ = endpoint_orphan_all(tid);
+        } else {
+            endpoint_release_all(tid);
+        }
+    }
+}
+
 /// `canary=ipc-handover-abort-no-wake`: an aborted handover leaves its server asleep.
 static CANARY_ABORT_NO_WAKE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -2263,6 +2309,13 @@ pub fn __endpoint_reset_for_tests() {
     #[cfg(test)]
     glue::group_reset();
     label::__reset_for_tests();
+}
+
+/// The endpoint `r` has a call, for [`endpoint_idle`]; `None`: no endpoint has.
+#[cfg(all(test, feature = "driver-swap"))]
+#[doc(hidden)]
+pub fn __set_called_for_tests(r: Option<u32>) {
+    glue::CALLED.store(r.map_or(usize::MAX, |r| LAYOUT.idx(r) as usize), Ordering::SeqCst);
 }
 
 /// The in-service calls a group step completed since the last call, as `(slot, code, server)`.

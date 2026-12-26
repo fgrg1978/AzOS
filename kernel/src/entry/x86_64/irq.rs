@@ -34,7 +34,7 @@ pub fn arm_periodic_timer() {
     use azos_arch::{Cpu, ARCH};
     TICK_ARMED.store(true, Ordering::Relaxed);
     let now = ARCH.now_ticks();
-    azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
+    azos_time::set_next_tick_from(now);
 }
 
 /// Out of line so the syscall path's frame does not grow with the guard's registers.
@@ -113,7 +113,7 @@ pub fn dispatch(vector: u8) -> bool {
             false
         }
         encode::CALL_VECTOR => {
-            #[cfg(all(feature = "energy", not(feature = "thermal-smoke")))]
+            #[cfg(all(any(feature = "energy", feature = "thermal"), not(feature = "thermal-watch-smoke")))]
             super::ext::thermal_hw::call_ipi();
             apic::eoi();
             false
@@ -199,7 +199,7 @@ fn timer_tick() {
     let armed = TICK_ARMED.load(Ordering::Relaxed);
     let now = ARCH.now_ticks();
     if armed {
-        azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
+        azos_time::set_next_tick_from(now);
     }
     let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
     if let Some(slot) = TICK_PER_HART.get(azos_sched::smp::current_cpu_id()) {

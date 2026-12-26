@@ -22,8 +22,8 @@ pub(crate) fn live_domain_of(row: &str, except: Option<domain::Key>) -> Option<d
     (0..azos_sched::MAX_TASKS).find_map(|i| {
         let r = azos_sched::task_row_at(i)?;
         let live = r.state != b'Z' && r.name.split(|b| *b == 0).next() == Some(row.as_bytes());
-        let key = azos_sched::task_domain(i);
-        (live && key != domain::NONE && Some(key) != except && domain::held(key)).then_some(key)
+        let key = azos_sched::tid_domain(r.tid).filter(|_| live)?;
+        (Some(key) != except && domain::held(key)).then_some(key)
     })
 }
 
@@ -31,7 +31,7 @@ pub(crate) fn live_domain_of(row: &str, except: Option<domain::Key>) -> Option<d
 /// Handles on Domains that ended are closed first. The caller's own Domain: none.
 pub(crate) fn mint_victim(tid: u32, row: &str) -> Option<azos_abi::cap::CapHandle> {
     use azos_abi::cap::{ty, CapPerms};
-    let own = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain);
+    let own = azos_sched::tid_domain(tid);
     let key = live_domain_of(row, own)?;
     let perms = CapPerms::RW;
     let mut mine = [None; 8];

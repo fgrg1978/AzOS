@@ -59,7 +59,8 @@ What the code does today, so that each later section can say what changes.
   object is a file, filled sparsely.
 - **The table grows by segments** (section 4). `MAX_MEMOBJS`, a Kconfig value
   from 4 to 4096, is its ceiling. A Domain may own `MAX_MEMOBJS / 2`; the
-  kernel owner has no quota.
+  kernel owner has no quota. The last `MEMOBJ_RESERVED_SLOTS` places are for a
+  Domain that owns none, so Domains that fill their halves leave room for it.
 - **A `Cap<Shm>` packs an index and a generation.** `azos_common::slot_ref::SHM`
   is `Layout::fixed(12)`: 12 index bits, the rest generation. That is why
   `MAX_MEMOBJS` stops at 4096, and `memobj.rs` asserts it.

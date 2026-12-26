@@ -29,7 +29,7 @@ BAD = (
 )
 SETTLED = re.compile(
     r"^\[compmgr\] settled started=([0-9]+) dormant=([0-9]+) "
-    r"blocked=([0-9]+) unstartable=([0-9]+) of=([0-9]+)(?: pending=[0-9]+)?\n", re.M
+    r"blocked=([0-9]+) unstartable=([0-9]+) of=([0-9]+)(?: pending=[0-9]+)?(?: unneeded=([0-9]+))?\n", re.M
 )
 STARTED = re.compile(r"\[compmgr\] (?:re)?start (\S+) tid=[0-9]+")
 DIED = re.compile(
@@ -65,8 +65,8 @@ def judge(console):
     summary = SETTLED.search(text, text.index(banner) + len(banner))
     if not summary:
         return "the manager did not report a settled plan"
-    started, dormant, blocked, unstartable, total = map(int, summary.groups())
-    if blocked or unstartable or started + dormant != total:
+    started, dormant, blocked, unstartable, total, unneeded = map(int, summary.groups("0"))
+    if blocked or unstartable or started + dormant + unneeded != total:
         return "incomplete plan: %s" % summary.group().strip()
     died = program_died(text)
     return "a program of the plan died: `%s`" % died if died else None
@@ -122,8 +122,8 @@ def verdict(text, scenario):
     if scenario == "settled-lie-canary":
         summary = SETTLED.search(text)
         if why and why.startswith("incomplete plan:") and summary and int(summary[3]) == 1:
-            started, dormant, _, unstartable, total = map(int, summary.groups())
-            if unstartable == 0 and started + dormant == total:
+            started, dormant, _, unstartable, total, unneeded = map(int, summary.groups("0"))
+            if unstartable == 0 and started + dormant + unneeded == total:
                 return None
         return why or "the judge accepted the false summary"
     if why or scenario not in IDLE:
@@ -240,6 +240,9 @@ def self_test():
         ("one of twenty", BANNER + START + "[compmgr] settled started=1 dormant=0 blocked=0 unstartable=0 of=20\n", True),
         ("blocked row", GOOD.replace("blocked=0", "blocked=1"), True),
         ("unstartable row", GOOD.replace("unstartable=0", "unstartable=1"), True),
+        ("a row with nothing to do", GOOD.replace("of=20", "of=21 unneeded=1"), False),
+        ("a row with nothing to do, not counted", GOOD.replace("of=20", "of=20 unneeded=1"), True),
+        ("a pending row beside it", GOOD.replace("of=20", "of=22 pending=1 unneeded=1"), True),
         ("truncated summary", GOOD.rstrip("\n"), True),
         ("the plan does not map", "[compmgr] AzOS component manager\n[compmgr] cannot map the plan rc=-5\n", True),
         ("the plan does not read", "[compmgr] AzOS component manager\n[compmgr] cannot read the plan: Corrupt\n", True),

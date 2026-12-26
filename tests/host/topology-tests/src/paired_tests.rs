@@ -452,19 +452,19 @@ fn key_record_decodes_or_refuses() {
 /// Mutants `ssh-key-one-copy`, `ssh-key-kept-for-next`.
 #[test]
 fn removed_ssh_key_leaves_nothing() {
-    use azos_topology::ssh_key::{into_sector, write, SshKey, NONE};
+    use azos_topology::ssh_key::{both, into_sector, write, SshKey, NONE};
     let of = |seed: u8| SshKey::of(6, &azos_crypto::ed25519::public_from_seed(&[seed; 32])).unwrap();
-    let rec = |k: SshKey| k.seal(1, &[9; 16], &[5; 32]);
+    let rec = |k: SshKey| both(None, Some(k.seal(1, &[9; 16], &[5; 32])));
     let (device, claim) = (Disk::holding(b""), Claim::new());
-    assert_eq!(write(&device, &claim, &mut || Some(rec(of(1)))), Some(Flush::Durable));
-    assert_eq!(write(&device, &claim, &mut || Some(rec(of(2)))), Some(Flush::Durable));
+    assert_eq!(write(&device, &claim, &mut |put| put(&rec(of(1)))), Some(Flush::Durable));
+    assert_eq!(write(&device, &claim, &mut |put| put(&rec(of(2)))), Some(Flush::Durable));
     assert!(device.has(of(2).key()) && !device.has(of(1).key()), "the replaced key");
     let writing = claim.try_take().unwrap();
-    assert_eq!(write(&device, &claim, &mut || panic!("counted beside another writer")), None, "beside another writer");
+    assert_eq!(write(&device, &claim, &mut |_| panic!("counted beside another writer")), None, "beside another writer");
     drop(writing);
-    assert_eq!(write(&device, &claim, &mut || None), Some(Flush::Failed), "a change that was not counted");
+    assert_eq!(write(&device, &claim, &mut |_| Flush::Failed), Some(Flush::Failed), "a change that was not counted");
     assert!(device.has(of(2).key()));
-    assert_eq!(write(&device, &claim, &mut || Some(NONE)), Some(Flush::Durable));
+    assert_eq!(write(&device, &claim, &mut |put| put(&NONE)), Some(Flush::Durable));
     assert!(!device.has(of(2).key()), "the removed key");
 
     let (floor, device) = (Disk::new(), Disk::holding(b""));

@@ -173,6 +173,7 @@ class NewRows(unittest.TestCase):
                     "[NVME] by interrupt: 12 taken, 9 waits slept (read ok, flush Ok(()), sig 55aa)\n[NVME] prp selftest PASS: 64\n",
             "sata": "[FS] FAT32 mounted at /fat\n[AHCI] port 0 QEMU: 65544 sectors mode=irq fua=y\n"
                     "[AHCI] by interrupt: 12 taken, 9 waits slept (read ok, flush Ok(()), sig 55aa)\n"
+                    "[AHCI] controller 00:1f.2 not used: Taken\n[AHCI] by interrupt, busy: 40 taken\n"
                     "[AHCI] queue: 32 slot(s); scratch file write ok remove ok\n"}
 
     def why(self, disk, text):
@@ -194,7 +195,8 @@ class NewRows(unittest.TestCase):
             self.assertNotEqual(self.why(disk, text.replace("mode=irq", "mode=poll")), "")
 
     def test_the_boots_of_the_update_and_package_rows_start_their_isa(self):
-        lib = "".join(function("tools/gate/ci/area/gate-rows.sh", n) for n in ("otae2e_free_port", "volume_vm", "otae2e_qemu", "otabun_qemu"))
+        lib = function("tools/gate/ci/area/gate-core.sh", "free_tcp_port") + "".join(
+            function("tools/gate/ci/area/gate-rows.sh", n) for n in ("volume_vm", "otae2e_qemu", "otabun_qemu"))
         with tempfile.TemporaryDirectory() as d:
             stub = Path(d, "qemu")
             stub.write_text('#!/bin/sh\necho "ran $0 $*"\nsleep 2\n')

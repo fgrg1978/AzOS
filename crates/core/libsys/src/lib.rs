@@ -22,11 +22,11 @@ mod rv32;
 #[path = "../../rt-core/src/checked.rs"]
 mod checked;
 #[cfg(target_arch = "riscv32")]
-pub use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+pub use checked::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 #[cfg(target_arch = "riscv32")]
 pub use rv32::*;
 #[cfg(target_arch = "riscv32")]
-use rv32::{invoke_desc, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
+use rv32::{syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 #[cfg(not(target_arch = "riscv32"))]
 use azos_rt_core::{syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies};
 
@@ -35,7 +35,7 @@ macro_rules! word64 {
 }
 
 // The process entry the target spec names (`-e _azos_entry`). `std` programs take it from
-// stdrt (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `entry_init` takes the startup block in the second and the tagged seed slot in the third.
+// stdrt (`--cfg azos_std`); here it reaches `_start` with the kernel's first two argument registers intact; before `_start`, `entry_init` takes the tagged seed slot in the third.
 #[cfg(all(target_arch = "riscv64", target_os = "azos", not(azos_std)))]
 core::arch::global_asm!(
     ".globl _azos_entry",
@@ -58,6 +58,7 @@ core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, %function",
     "_azos_entry:",
+    "    hint #34", // bti c: a system image's client jumps here
     "    stp x0, x1, [sp, #-16]!",
     "    mov x0, x2",
     "    bl {keep}",
@@ -72,6 +73,7 @@ core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, @function",
     "_azos_entry:",
+    "    endbr64",
     "    xor ebp, ebp",
     "    and rsp, -16",
     "    push rdi",
@@ -86,16 +88,13 @@ core::arch::global_asm!(
     keep = sym entry_init,
 );
 
-/// What `_azos_entry` runs before `_start`: the vDSO base first, which every call and the seed's generation read.
+/// What `_azos_entry` runs before `_start`.
 /// # Safety
 /// As [`rand::init`]: once, by the entry, with the registers the kernel started the image with.
 #[cfg(all(target_os = "azos", not(azos_std), not(target_arch = "riscv32")))]
-unsafe extern "C" fn entry_init(seed: usize, startup: usize) {
+unsafe extern "C" fn entry_init(seed: usize) {
     // SAFETY: the caller's contract.
-    unsafe {
-        adopt_vdso(startup);
-        rand::init(seed)
-    }
+    unsafe { rand::init(seed) }
 }
 
 #[cfg(not(target_arch = "riscv32"))]
@@ -137,6 +136,8 @@ pub mod module;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod pi;
 #[cfg(not(target_arch = "riscv32"))]
+mod pi_word;
+#[cfg(not(target_arch = "riscv32"))]
 pub mod port;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod ring;
@@ -165,13 +166,11 @@ pub use azos_libsys_macros::{main, test};
 // The shm rings (`azos_rings::region`), at this crate's root.
 pub use azos_rings::region::*;
 
-use core::sync::atomic::AtomicU32;
-
 use azos_abi::syscall_nr::CAP_INFO_LOOKUP;
 use azos_abi::syscall_nr::{
     SYS_EXIT,
     SYS_YIELD,
-    SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+    SYS_THREAD_EXIT,
     SYS_CAP_INFO, SYS_CAP_CLOSE,
     SYS_IPC_CALL, SYS_IPC_ACCEPT,
     SYS_IPC_REPLY_ACCEPT,
@@ -374,24 +373,9 @@ pub fn abi_matches() -> bool {
 }
 
 /// The ELF note naming the ABI this program was built against; the loader refuses a mismatch.
-#[repr(C, align(4))]
-struct AbiNote {
-    namesz: u32,
-    descsz: u32,
-    ty: u32,
-    name: [u8; 8],
-    desc: u32,
-}
-
 #[used]
 #[link_section = ".note.azos.abi"]
-static ABI_NOTE: AbiNote = AbiNote {
-    namesz: 5,
-    descsz: 4,
-    ty: azos_abi::ABI_NOTE_TYPE,
-    name: *b"AZOS\0\0\0\0",
-    desc: azos_abi::ABI_VERSION,
-};
+static ABI_NOTE: azos_abi::AbiNote = azos_abi::ABI_NOTE;
 
 /// The second capability word (the AT_HWCAP2 analogue); no ISA defines a bit in it yet. 0 on a page of another layout major.
 pub fn vdso_hwcap2() -> u64 {
@@ -478,66 +462,7 @@ pub fn vdso_task_map() -> Result<TaskPage, call_error::DomainError> {
 
 pub use azos_rt_core::futex;
 
-/// A futex call `nr` on `word`; `a1` is the operation word, the rest are its arguments.
-/// # Safety
-/// An argument that is an address names an atomic word that lives as long as the call.
-unsafe fn futex_trap(nr: u64, word: &AtomicU32, a1: u64, a2: u64, a3: u64, a4: u64) -> isize {
-    // SAFETY: the caller's contract; the call reads and writes `word` as the atomic it is.
-    unsafe { syscall5(nr, word.as_ptr() as u64, a1, a2, a3, a4) }
-}
-
-/// A PI futex call `nr` on `word`; `timeout_ns` 0 for a call that takes none.
-fn pi_trap(nr: u64, word: &AtomicU32, op: u64, timeout_ns: u64) -> isize {
-    // SAFETY: `word` is the only address of these calls.
-    unsafe { futex_trap(nr, word, azos_abi::syscall_nr::futex_a1(op, 0), timeout_ns, 0, 0) }
-}
-
-/// Wait on the condition word `cond` while it holds `expected`, to wake owning the PI word `pi`
-/// (`FUTEX_OP_PI_WAIT_REQUEUE`, see [`pi::PiCondvar`]). `Ok(true)` means the caller owns `pi`; `Ok(false)` or an error, it owns nothing.
-pub fn futex_wait_requeue_pi(cond: &AtomicU32, expected: u32, timeout_ns: u64, pi: &AtomicU32) -> Result<bool, azos_abi::error::Status> {
-    use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_PI_WAIT_REQUEUE};
-    // SAFETY: `pi` is borrowed for the call.
-    let r = unsafe { futex_trap(SYS_FUTEX_WAIT, cond, futex_a1(FUTEX_OP_PI_WAIT_REQUEUE, expected), timeout_ns, pi.as_ptr() as u64, 0) };
-    status_of(r)?;
-    Ok(r == 0)
-}
-
-/// Signal the condition word `cond`, which holds `expected`, to the PI word `pi` its caller holds
-/// (`FUTEX_OP_PI_REQUEUE`): the top waiter wakes owning `pi` if it was free, up to `nr_requeue` others wait for it.
-/// Answers how many woke or moved.
-pub fn futex_cmp_requeue_pi(cond: &AtomicU32, nr_requeue: u32, pi: &AtomicU32, expected: u32) -> Result<u32, azos_abi::error::Status> {
-    use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_PI_REQUEUE};
-    // SAFETY: `pi` is borrowed for the call.
-    let r = unsafe { futex_trap(SYS_FUTEX_WAKE, cond, futex_a1(FUTEX_OP_PI_REQUEUE, nr_requeue), pi.as_ptr() as u64, expected as u64, 0) };
-    status_of(r)?;
-    Ok(r as u32)
-}
-
-/// Wake up to `nr_wake` waiters on `from` and move up to `nr_requeue` of the rest to `to`, when `from` holds `expected`
-/// (`FUTEX_OP_REQUEUE`). Answers `(woken, moved)`.
-pub fn futex_requeue(from: &AtomicU32, nr_wake: u32, to: &AtomicU32, nr_requeue: u32, expected: u32) -> Result<(u32, u32), azos_abi::error::Status> {
-    use azos_abi::syscall_nr::{futex_a1, FUTEX_OP_REQUEUE};
-    // SAFETY: `to` is borrowed for the call.
-    let r = unsafe { futex_trap(SYS_FUTEX_WAKE, from, futex_a1(FUTEX_OP_REQUEUE, nr_wake), to.as_ptr() as u64, nr_requeue as u64, expected as u64) };
-    status_of(r)?;
-    Ok((r as u32, (r as u64 >> 32) as u32))
-}
-
-/// Take the PI word `word` (`FUTEX_OP_PI_LOCK`, see [`pi::PiLock`]); its owner runs at least at
-/// this thread's attribute meanwhile. `timeout_ns` relative, [`WAIT_FOREVER`]: none.
-pub fn futex_lock_pi(word: &AtomicU32, timeout_ns: u64) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAIT, word, azos_abi::syscall_nr::FUTEX_OP_PI_LOCK, timeout_ns))
-}
-
-/// Take the PI word `word` if it is free (`FUTEX_OP_PI_TRYLOCK`).
-pub fn futex_trylock_pi(word: &AtomicU32) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAIT, word, azos_abi::syscall_nr::FUTEX_OP_PI_TRYLOCK, 0))
-}
-
-/// Release the PI word `word` to its top waiter (`FUTEX_OP_PI_UNLOCK`).
-pub fn futex_unlock_pi(word: &AtomicU32) -> Result<(), Status> {
-    status_of(pi_trap(SYS_FUTEX_WAKE, word, azos_abi::syscall_nr::FUTEX_OP_PI_UNLOCK, 0))
-}
+pub use pi_word::{futex_cmp_requeue_pi, futex_lock_pi, futex_requeue, futex_trylock_pi, futex_unlock_pi, futex_wait_requeue_pi};
 
 /// The answer of a call that answers 0 or a status.
 pub(crate) fn status_of(r: isize) -> Result<(), azos_abi::error::Status> {
@@ -876,8 +801,8 @@ pub use azos_abi::cap::{ty, CapKind, CapType};
 /// The ops of every handle type, and the self handles.
 pub use azos_abi::invoke as invoke_abi;
 
-pub use azos_rt_core::{invoke, invoke_desc};
-pub use azos_rt_core::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+pub use azos_rt_core::invoke;
+pub use azos_rt_core::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
 
 static CONSOLE_CAP: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
@@ -1159,15 +1084,6 @@ pub fn startup_init(a1: StartupWord) -> bool {
         Ok(taken) => taken,
         Err(code) => exit(i32::from(code)),
     }
-}
-
-/// Take the vDSO base from the startup block at `a1` (0: none), before the first call. `_azos_entry`
-/// does it; an image with an entry of its own calls it first.
-/// # Safety
-/// `a1` is the entry register the kernel passed, or 0.
-pub unsafe fn adopt_vdso(a1: usize) {
-    // SAFETY: the caller's contract.
-    unsafe { azos_rt_core::startup::adopt_vdso(a1) }
 }
 
 pub use azos_rt_core::startup::{arg, argc, argv_blob, personality_blob};

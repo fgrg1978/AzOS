@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! AzOS port of Rust `std`, on the native capability ABI. The platform overlay lives in `sdk/std`.
 #![no_std]
+#![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(target_os = "azos", feature(linkage))]
 
 #[path = "../../libsys/src/pure.rs"]

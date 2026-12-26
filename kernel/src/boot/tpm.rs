@@ -19,7 +19,7 @@ use azos_ota::floor::{self, OnLoss};
 use azos_ota::{floor_anchor, key_floor};
 use azos_arch_api::entropy::CpuCredit;
 use azos_sync::kmutex::Mutex;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::*;
 use super::measure;
@@ -54,7 +54,51 @@ const ON_NO_TPM: OnLoss = if azos_limits::TPM_ABSENT_REFUSE {
 };
 
 /// Kconfig `OTA_FLOOR_UNREADABLE`.
-const ON_NO_FLOOR: OnLoss = if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE { OnLoss::RefuseUpdates } else { OnLoss::Record };
+const ON_NO_FLOOR: OnLoss = if azos_limits::OTA_FLOOR_UNREADABLE_HALT {
+    OnLoss::Halt
+} else if azos_limits::OTA_FLOOR_UNREADABLE_REFUSE {
+    OnLoss::AskPerson
+} else {
+    OnLoss::Record
+};
+
+/// What this boot lacks of a floor this image keeps in the TPM: the most that was seen.
+static FLOOR_LOST: AtomicU8 = AtomicU8::new(0);
+/// The pool had no seed for the session that reads it. The TPM still holds it.
+const NO_SEED: u8 = 1;
+const LOST: u8 = 2;
+
+pub(super) fn floor_lost() -> bool {
+    FLOOR_LOST.load(Ordering::Acquire) != 0
+}
+
+/// The floor is not lost: this boot had no random numbers to read it with.
+pub(super) fn floor_waits_for_seed() -> bool {
+    FLOOR_LOST.load(Ordering::Acquire) == NO_SEED
+}
+
+/// Every index that holds a floor of this build. A set of them is a mask of their places here.
+const FLOOR_INDEXES: [u32; 5] = [FLOOR_INDEX, KEY_FLOOR_INDEX[0], KEY_FLOOR_INDEX[1], KEY_FLOOR_INDEX[2], FLOOR_ANCHOR_INDEX];
+/// The TPM has no such index. On a new volume nobody made it yet; on another it is lost ([`settle_floors`]).
+static ABSENT: AtomicU8 = AtomicU8::new(0);
+/// A part of the floor was undefined, and the rest contradicts what is left.
+static BROKEN: AtomicU8 = AtomicU8::new(0);
+/// An index did not answer, or is not ours: no repair here brings its floor back.
+static UNREAD: AtomicBool = AtomicBool::new(false);
+
+fn place_of(index: u32) -> u8 {
+    FLOOR_INDEXES.iter().position(|&i| i == index).map_or(0, |place| 1 << place)
+}
+
+fn members(set: u8) -> impl Iterator<Item = u32> {
+    FLOOR_INDEXES.into_iter().filter(move |&index| set & place_of(index) != 0)
+}
+
+/// `read`, and again after a pause where the TPM or its bus may do better.
+fn tried_again<R>(read: impl FnMut() -> Option<Result<R, Error>>) -> Option<Result<R, Error>> {
+    const PAUSE_US: u32 = 100_000;
+    gate::tried_again(read, || KClock.pause_us(PAUSE_US))
+}
 
 const KERNEL_SOURCES: [KernelSource; 3] = [KernelSource::BuildId, KernelSource::LiveText, KernelSource::ImageId];
 
@@ -471,6 +515,11 @@ const EXPECTS_FLOOR: bool = azos_limits::OTA_FLOOR_TPM_NV && azos_limits::KEYSTO
 /// [`init`] found no TPM to use. One that is unplugged or held in reset is not a way around what it holds: its floor is as
 /// unreadable as a broken one's, and the stop state is not vouched for.
 fn missing() {
+    if EXPECTS_FLOOR {
+        FLOOR_LOST.fetch_max(LOST, Ordering::AcqRel);
+    }
+    // On its own too: it stands in a recovery system, which the other answer may let start.
+    let _ = ON_NO_TPM.apply();
     if ON_NO_TPM.without_tpm(EXPECTS_FLOOR.then_some(ON_NO_FLOOR)).apply() {
         let receipt = azos_decision::record_fallback(Guard::TpmMissing, Verdict::Refuse, [super::isa::ISA_CODE, u64::from(EXPECTS_FLOOR), 0]);
         kprintln!("[TPM] none answers: the boot is not measured{}{}, receipt {}",
@@ -485,6 +534,8 @@ fn updates_note() -> &'static str {
 
 /// A floor of this build is in an index that cannot be read.
 fn floor_unreadable(index: u32, why: Error) {
+    FLOOR_LOST.fetch_max(if why == Error::NoEntropy { NO_SEED } else { LOST }, Ordering::AcqRel);
+    UNREAD.store(true, Ordering::Release);
     let _ = ON_NO_FLOOR.apply();
     let receipt = azos_decision::record_fallback(Guard::FloorUnreadable, Verdict::Refuse,
         [super::isa::ISA_CODE, u64::from(index), error_code(why)]);
@@ -705,7 +756,7 @@ fn release(t: &mut Tpm<Iface>) -> Result<Option<azos_tpm::root::Release>, Error>
     #[cfg(feature = "boot-slots")]
     {
         use azos_ota::{running_slot, SLOT_A, SLOT_B, SLOT_R};
-        use super::topology::{read_whole, FileRead};
+        use super::topology::FileRead;
         use azos_tpm::approval::{Approval, MAX_BYTES};
         use azos_tpm::root::{BootCode, Release};
         let path: &[u8] = match running_slot() {
@@ -715,7 +766,7 @@ fn release(t: &mut Tpm<Iface>) -> Result<Option<azos_tpm::root::Release>, Error>
             _ => return Err(Error::BadApproval),
         };
         let mut bytes = [0; MAX_BYTES + 1];
-        let FileRead::Read(n @ ..=MAX_BYTES) = read_whole(path, &mut bytes) else {
+        let FileRead::Read(n @ ..=MAX_BYTES) = azos_fs::vfs_read_whole(path, &mut bytes, usize::MAX, &mut |_| {}) else {
             return Err(Error::BadApproval);
         };
         let ap = Approval::parse(&bytes[..n])?;
@@ -836,12 +887,18 @@ fn sealed<R>(t: &mut Tpm<Iface>, what: &str, op: impl FnOnce(&mut azos_tpm::salt
 }
 
 fn floor_raise(index: u32, to: u32) -> Option<u32> {
+    if ABSENT.load(Ordering::Acquire) & place_of(index) != 0 {
+        azos_records::kwarn!("[TPM] floor index {:#010x} is gone and not defined again: the volume's floor of {} holds alone", index, to);
+        return None;
+    }
     let r = with(|t| {
         let binding = read_binding(t)?;
         sealed(t, "floor", |s| match s.floor_raise(index, &binding, to) {
-            // Every value asked for here was verified: the epoch of a confirmed boot, or a floor the key chain proves.
-            Err(Error::Integrity) => {
+            // Every value asked for here was verified: the epoch of a confirmed boot, or a floor the key chain proves. Where the
+            // loss waits for a person, only their yes puts the floor back ([`repair_floors`]).
+            Err(Error::Integrity) if !floor::updates_refused() => {
                 let kept = s.floor_reopen(index, &binding)?;
+                BROKEN.fetch_and(!place_of(index), Ordering::AcqRel);
                 kprintln!("[TPM] floor index {:#010x}: its indexes are whole again at {}", index, kept);
                 s.floor_raise(index, &binding, to)
             }
@@ -865,12 +922,120 @@ static KEY_FLOORS: key_floor::KeyBackend = key_floor::KeyBackend {
     max: azos_tpm::tpm::FLOOR_MAX,
 };
 
+/// The TPM answers, and the floor `index` or a part of it is not there any more. What that costs is what one that cannot be
+/// read does.
+fn floor_gone(index: u32, how: u64) -> u64 {
+    FLOOR_LOST.fetch_max(LOST, Ordering::AcqRel);
+    let _ = ON_NO_FLOOR.apply();
+    azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, how, u64::from(index)])
+}
+
 /// Somebody with owner authority undefined an index of the floor `index`. What the others prove still holds beside the
-/// volume's floor, and the first raise puts them back in order.
+/// volume's floor.
 fn floor_broken(index: u32, proven: u32) {
-    let receipt = azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 1, u64::from(index)]);
-    azos_records::kerr!("[TPM] floor index {:#010x}: an index of it was undefined: at least {} holds, and it may have been higher, receipt {}",
-        index, proven, receipt);
+    BROKEN.fetch_or(place_of(index), Ordering::AcqRel);
+    let receipt = floor_gone(index, 1);
+    azos_records::kerr!("[TPM] floor index {:#010x}: an index of it was undefined: at least {} holds, and it may have been higher{}, receipt {}",
+        index, proven, updates_note(), receipt);
+}
+
+/// Decide about the indexes the TPM does not have, once the volume says whether it is a new one and before its first record
+/// is written: a new one has them defined. On any other the TPM was cleared or exchanged, or somebody undefined them: an
+/// index made without a word would read as a floor of zero.
+#[cfg(feature = "boot-slots")]
+pub(super) fn settle_floors(new_volume: impl FnOnce() -> bool) {
+    let absent = ABSENT.load(Ordering::Acquire);
+    if absent == 0 {
+        return;
+    }
+    let new = new_volume();
+    if !new {
+        for index in members(absent) {
+            let receipt = floor_gone(index, 3);
+            azos_records::kerr!("[TPM] floor index {:#010x} is gone, and this volume is not a new one: the TPM was cleared or exchanged, or \
+                somebody undefined it. The volume's floor holds alone{}, receipt {}", index, updates_note(), receipt);
+        }
+    }
+    if new || !floor::updates_refused() {
+        define_floors();
+    }
+}
+
+/// Define what [`ABSENT`] names, empty. `false` when the TPM did not take one.
+fn define_floors() -> bool {
+    use azos_tpm::tpm::Adopted;
+    for index in members(ABSENT.load(Ordering::Acquire)) {
+        let kind = if index == FLOOR_ANCHOR_INDEX { Bound::Chain } else { Bound::Floor };
+        let made = with(|t| {
+            let binding = read_binding(t)?;
+            binding.provision(t, index, kind)
+        });
+        let undeletable = match made {
+            Some(Ok(adopted)) => adopted == Adopted::Undeletable,
+            Some(Err(e)) => {
+                floor_unreadable(index, e);
+                return false;
+            }
+            None => return false,
+        };
+        ABSENT.fetch_and(!place_of(index), Ordering::AcqRel);
+        match index {
+            FLOOR_INDEX => floor_here(&FloorNow { level: 0, undeletable, frozen: false, whole: true }),
+            FLOOR_ANCHOR_INDEX => anchor_here(undeletable, false),
+            _ => kprintln!("[TPM] key set floor: NV index {:#010x} defined", index),
+        }
+    }
+    true
+}
+
+/// Is a floor of this build still bound to an earlier loader or kernel? Only a session with a key from the seeded pool reads it
+/// then. It changes nothing in the TPM.
+pub(super) fn floor_needs_seed() -> bool {
+    if !azos_limits::OTA_FLOOR_TPM_NV {
+        return false;
+    }
+    let waits = FLOOR_INDEXES.into_iter().any(|index| {
+        let read = with(|t| {
+            let binding = read_binding(t)?;
+            sealed(t, "floor", |s| match index {
+                FLOOR_ANCHOR_INDEX => s.chain_carried(index, &binding).map(drop),
+                _ => s.floor_carry_banks(index, &binding).map(drop),
+            })
+        });
+        matches!(read, Some(Err(Error::NoEntropy)))
+    });
+    if waits {
+        azos_records::kwarn!("[TPM] the rollback floor is read with random numbers, and there are none yet: waiting for them");
+    }
+    waits
+}
+
+/// Is there a floor that a person may have put back ([`repair_floors`])?
+pub(super) fn floors_gone() -> bool {
+    (ABSENT.load(Ordering::Acquire) | BROKEN.load(Ordering::Acquire)) != 0
+}
+
+/// Put back what is gone. Only after a person's yes: an index that is absent starts empty, and one that is broken holds what
+/// the rest of it proves. `true` when the TPM holds every floor again.
+pub(super) fn repair_floors() -> bool {
+    for index in members(BROKEN.load(Ordering::Acquire)) {
+        let whole = with(|t| {
+            let binding = read_binding(t)?;
+            sealed(t, "floor", |s| s.floor_reopen(index, &binding))
+        });
+        match whole {
+            Some(Ok(kept)) => {
+                BROKEN.fetch_and(!place_of(index), Ordering::AcqRel);
+                kprintln!("[TPM] floor index {:#010x}: its indexes are whole again at {}", index, kept);
+            }
+            Some(Err(e)) => {
+                azos_records::kerr!("[TPM] floor index {:#010x}: it could not be put back ({:?})", index, e);
+                return false;
+            }
+            None => return false,
+        }
+    }
+    define_floors() && !UNREAD.load(Ordering::Acquire)
 }
 
 /// A floor as this boot goes by it.
@@ -882,14 +1047,21 @@ struct FloorNow {
     whole: bool,
 }
 
-/// Define a floor's first index, adopt what there is of it, or take it over from the PCR values of an earlier loader or
-/// kernel, and read it.
+/// Adopt what there is of a floor, or take it over from the PCR values of an earlier loader or kernel, and read it. One with
+/// no index at all reads as 0 and is [`ABSENT`].
 fn read_floor(t: &mut Tpm<Iface>, index: u32, binding: &Binding) -> Result<FloorNow, Error> {
     match sealed(t, "floor", |s| s.floor_carry_banks(index, binding))? {
+        None => {
+            ABSENT.fetch_or(place_of(index), Ordering::AcqRel);
+            return Ok(FloorNow { level: 0, undeletable: false, frozen: false, whole: false });
+        }
         Some(c) if c.frozen => {
             let receipt = azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 2, u64::from(index)]);
             azos_records::kwarn!("[TPM] floor index {:#010x}: the bound PCRs changed and it cannot be defined again: it holds {} and rises \
                 no more, receipt {}", index, c.level, receipt);
+            if !c.whole {
+                floor_broken(index, c.level);
+            }
             return Ok(FloorNow { level: c.level, undeletable: true, frozen: true, whole: c.whole });
         }
         Some(c) if c.moved => kprintln!("[TPM] floor index {:#010x}: the bound PCRs changed, defined again at {}", index, c.level),
@@ -905,7 +1077,7 @@ fn read_floor(t: &mut Tpm<Iface>, index: u32, binding: &Binding) -> Result<Floor
 
 /// The key set's floors beside BOOTMETA's, read before the key set replays; any failure leaves BOOTMETA's alone.
 fn install_key_floors(binding: &Binding) {
-    let r = with(|t| {
+    let r = tried_again(|| with(|t| {
         let mut now = [0; 3];
         let mut undeletable = true;
         for (n, index) in now.iter_mut().zip(KEY_FLOOR_INDEX) {
@@ -914,7 +1086,7 @@ fn install_key_floors(binding: &Binding) {
             undeletable &= f.undeletable;
         }
         Ok::<_, Error>((now, undeletable))
-    });
+    }));
     match r {
         Some(Ok((now, undeletable))) => {
             key_floor::install_keys(&KEY_FLOORS, now);
@@ -934,11 +1106,15 @@ static ANCHOR: floor_anchor::Backend = floor_anchor::Backend {
     read: anchor_value,
     extend: |data| chain_extend(FLOOR_ANCHOR_INDEX, "floor anchor", data),
     moved: || ANCHOR_MOVED.load(Ordering::Acquire),
+    renewable: anchor_renewable,
     renew: anchor_renew,
 };
 
 fn anchor_value() -> Option<[u8; 32]> {
-    let r = with(|t| {
+    if ABSENT.load(Ordering::Acquire) & place_of(FLOOR_ANCHOR_INDEX) != 0 {
+        return None;
+    }
+    let r = tried_again(|| with(|t| {
         if !ANCHOR_MOVED.load(Ordering::Acquire) {
             return sealed(t, "floor anchor", |s| s.chain_read(FLOOR_ANCHOR_INDEX));
         }
@@ -946,7 +1122,7 @@ fn anchor_value() -> Option<[u8; 32]> {
         let now = sealed(t, "floor anchor", |s| s.chain_carried(FLOOR_ANCHOR_INDEX, &binding))?.ok_or(Error::Integrity)?;
         ANCHOR_MOVED.store(now.moved, Ordering::Release);
         Ok(now.value)
-    });
+    }));
     match r? {
         Ok(value) => Some(value),
         Err(e) => {
@@ -958,16 +1134,26 @@ fn anchor_value() -> Option<[u8; 32]> {
 
 /// Bind the anchor to this boot. Only for floors that its old value vouched for, or a repair by hand.
 fn anchor_renew(data: &[u8; 32]) -> bool {
+    let bound = anchor_rebinding(|s, binding| s.chain_rebind(FLOOR_ANCHOR_INDEX, binding, data));
+    if bound {
+        ANCHOR_MOVED.store(false, Ordering::Release);
+        kprintln!("[TPM] OTA floor anchor: NV index {:#010x}: the bound PCRs changed, defined again over the same floors", FLOOR_ANCHOR_INDEX);
+    }
+    bound
+}
+
+fn anchor_renewable() -> bool {
+    anchor_rebinding(|s, binding| s.chain_rebindable(FLOOR_ANCHOR_INDEX, binding))
+}
+
+/// A step of the move to this boot's PCR values. `false`, and recorded, when the TPM refuses it.
+fn anchor_rebinding(step: impl FnOnce(&mut azos_tpm::salted::Sealed<Iface>, &Binding) -> Result<(), Error>) -> bool {
     let r = with(|t| {
         let binding = read_binding(t)?;
-        sealed(t, "floor anchor", |s| s.chain_rebind(FLOOR_ANCHOR_INDEX, &binding, data))
+        sealed(t, "floor anchor", |s| step(s, &binding))
     });
     match r {
-        Some(Ok(())) => {
-            ANCHOR_MOVED.store(false, Ordering::Release);
-            kprintln!("[TPM] OTA floor anchor: NV index {:#010x}: the bound PCRs changed, defined again over the same floors", FLOOR_ANCHOR_INDEX);
-            true
-        }
+        Some(Ok(())) => true,
         Some(Err(e)) => {
             anchor_frozen(e);
             false
@@ -985,38 +1171,64 @@ fn anchor_frozen(why: Error) {
 
 /// The extend index that vouches for the floors in `FLOORS.A`/`.B`. After an update of the loader or the kernel its value is
 /// still read here; the volume's files are checked against it, and it is defined again, once `/fat` is mounted
-/// (`azos_ota::ota_load_held_floors`).
+/// (`azos_ota::ota_load_held_floors`). With no index the volume's floors hold alone.
 fn install_floor_anchor(binding: &Binding) {
     use azos_tpm::tpm::Adopted;
-    let r = with(|t| {
+    let r = tried_again(|| with(|t| {
         let found = sealed(t, "floor anchor", |s| s.chain_carried(FLOOR_ANCHOR_INDEX, binding))?;
-        if let Some(c) = found.filter(|c| c.moved) {
-            return Ok((true, if c.fixed { Adopted::Undeletable } else { Adopted::Owner }));
+        match found {
+            None => Ok(None),
+            Some(c) if c.moved => Ok(Some((true, c.fixed))),
+            Some(_) => sealed(t, "floor anchor", |s| s.chain_read_adopted(FLOOR_ANCHOR_INDEX, binding))
+                .map(|(_, kind)| Some((false, kind == Adopted::Undeletable))),
         }
-        binding.provision(t, FLOOR_ANCHOR_INDEX, Bound::Chain)?;
-        sealed(t, "floor anchor", |s| s.chain_read_adopted(FLOOR_ANCHOR_INDEX, binding)).map(|(_, kind)| (false, kind))
-    });
+    }));
     match r {
-        Some(Ok((moved, kind))) => {
-            ANCHOR_MOVED.store(moved, Ordering::Release);
+        Some(Ok(found)) => {
+            match found {
+                Some((moved, undeletable)) => {
+                    ANCHOR_MOVED.store(moved, Ordering::Release);
+                    anchor_here(undeletable, moved);
+                }
+                None => {
+                    ABSENT.fetch_or(place_of(FLOOR_ANCHOR_INDEX), Ordering::AcqRel);
+                }
+            }
             floor_anchor::install(&ANCHOR);
-            kprintln!("[TPM] OTA floor anchor: NV index {:#010x}{}{}", FLOOR_ANCHOR_INDEX,
-                if kind == Adopted::Undeletable { " (undeletable)" } else { ", ADVISORY: an owner-hierarchy index" },
-                if moved { ", of an earlier loader or kernel" } else { "" });
         }
         Some(Err(e)) => floor_unreadable(FLOOR_ANCHOR_INDEX, e),
         None => {}
     }
 }
 
-/// Define the floor's NV index (once), read it, and install it as the OTA floor's second home. The indexes are bound to the board PCRs; with no loader measurement in them nothing defines an index, and BOOTMETA's floor holds alone, as it does after any failure.
+fn anchor_here(undeletable: bool, moved: bool) {
+    kprintln!("[TPM] OTA floor anchor: NV index {:#010x}{}{}", FLOOR_ANCHOR_INDEX,
+        if undeletable { " (undeletable)" } else { ", ADVISORY: an owner-hierarchy index" },
+        if moved { ", of an earlier loader or kernel" } else { "" });
+}
+
+fn floor_here(f: &FloorNow) {
+    if f.undeletable {
+        kprintln!("[TPM] OTA rollback floor: NV index {:#010x} ({}), holds epoch {}", FLOOR_INDEX,
+            if f.frozen { "frozen" } else { "undeletable" }, f.level);
+    } else if f.whole {
+        azos_records::kwarn!(
+            "[TPM] OTA rollback floor: NV index {:#010x} holds epoch {}, ADVISORY: an owner-hierarchy index, \
+             which whoever can send TPM owner commands can undefine and define again at zero",
+            FLOOR_INDEX, f.level
+        );
+        azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
+    }
+}
+
+/// Read the floor's NV index and install it as the OTA floor's second home. The indexes are bound to the board PCRs; with no loader measurement in them there is no index, and BOOTMETA's floor holds alone, as it does after any failure. One the TPM does not have is defined, or lost, when the volume is there ([`settle_floors`]).
 /// With no TPM in use it does nothing: [`missing`] has spoken.
 pub(crate) fn install_floor() {
     use azos_records::kwarn;
     if !azos_limits::OTA_FLOOR_TPM_NV {
         return;
     }
-    let binding = match with(read_binding) {
+    let binding = match tried_again(|| with(read_binding)) {
         Some(Ok(b)) => b,
         Some(Err(e)) => return floor_unreadable(FLOOR_INDEX, e),
         None => return,
@@ -1039,20 +1251,10 @@ pub(crate) fn install_floor() {
     if cfg!(feature = "boot-slots") {
         install_floor_anchor(&binding);
     }
-    match with(|t| read_floor(t, FLOOR_INDEX, &binding)) {
-        Some(Ok(FloorNow { level: now, undeletable, frozen, whole })) => {
-            floor::install(&FLOOR, now);
-            if undeletable {
-                kprintln!("[TPM] OTA rollback floor: NV index {:#010x} ({}), holds epoch {}", FLOOR_INDEX,
-                    if frozen { "frozen" } else { "undeletable" }, now);
-            } else if whole {
-                kwarn!(
-                    "[TPM] OTA rollback floor: NV index {:#010x} holds epoch {}, ADVISORY: an owner-hierarchy index, \
-                     which whoever can send TPM owner commands can undefine and define again at zero",
-                    FLOOR_INDEX, now
-                );
-                azos_decision::record_fallback(Guard::FloorAdvisory, Verdict::Refuse, [super::isa::ISA_CODE, 0, 0]);
-            }
+    match tried_again(|| with(|t| read_floor(t, FLOOR_INDEX, &binding))) {
+        Some(Ok(f)) => {
+            floor::install(&FLOOR, f.level);
+            floor_here(&f);
         }
         // `NvMismatch`: the index is not ours, such as a password index of an earlier build.
         Some(Err(e)) => floor_unreadable(FLOOR_INDEX, e),

@@ -35,8 +35,10 @@ fn the_macro_crates_own_tests_pass() {
     cargo_test(crate_dir("idl-macros"), &[], &[]);
 }
 
-/// `azos_idl` is `no_std`, so the workspace's bare-metal target is replaced by the host's.
+/// `azos_idl` is `no_std`, so the workspace's bare-metal target is replaced by the host's. Its examples name their error
+/// codes, which this rustdoc compares.
 #[test]
 fn the_runtime_round_trips_pass() {
-    cargo_test(crate_dir("idl"), &["+stable"], &["--target", &host()]);
+    let rustdoc = format!("build.rustdoc=\"{}/../../../tools/test/rustdoc_codes.sh\"", env!("CARGO_MANIFEST_DIR"));
+    cargo_test(crate_dir("idl"), &["+stable"], &["--target", &host(), "--config", &rustdoc]);
 }

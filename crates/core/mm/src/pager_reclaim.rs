@@ -59,7 +59,7 @@ pub struct DomainReclaim<'a> {
     /// The last objects a pinned mapper kept this storm from, so each is recorded once ([`Rule::ReclaimSkip`]).
     skipped: [u32; SKIPPED_MEMORY],
     skipped_at: usize,
-    /// The object the last page stored is of stopped being the Domain's to pay for during the store.
+    /// Who paid for the last page stored stopped during the store: its object left the Domain, or its space ended.
     settled: bool,
 }
 
@@ -299,16 +299,19 @@ impl DomainReclaim<'_> {
                 return Err(e);
             }
         };
+        let mut paid = true;
         let published = f.space.lock().is_some_and(|mut sp| match Self::slot_of(&sp, f) {
             // `release_range` drops the mapping before the pool's pages, so a publish that finds the mapping is followed by the slot's clear.
             Some(slot) if zpool::publish(&SlotWords, slot, f.ticket, PageMarker::Compressed, gen) => {
                 sp.committed = sp.committed.saturating_sub(1);
+                paid = f.space.bill().sub(1);
                 true
             }
             _ => false,
         });
         if published {
             f.state = FlightState::Published;
+            self.settled = !paid;
             return Ok(bytes as u32);
         }
         // The range was unmapped (or the space ended) while the page was being stored: nobody can ask for this copy.

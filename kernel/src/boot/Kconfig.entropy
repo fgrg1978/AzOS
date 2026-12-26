@@ -17,14 +17,24 @@ config ENTROPY_OUTSIDE_CREDIT
       pool, so the CPU's is credited at every level: a CPU that lies there
       could read the keys as well. Mixing never lowers what the pool holds.
 
-config ENTROPY_CREDITED
-    def_bool ENTROPY_CPU_SOURCE_CREDIT || ENTROPY_JITTER_SOURCE_CREDIT || ENTROPY_SEED_SOURCE_CREDIT || \
-             ENTROPY_DT_SEED_CREDIT || ENTROPY_EFI_SEED_CREDIT || ENTROPY_TPM_SOURCE_CREDIT || ENTROPY_RING3_FEED_CREDIT || \
+config ENTROPY_CREDITED_AT_BOOT
+    def_bool (ENTROPY_CPU_SOURCE_CREDIT && !RV_ZKR_NEVER && !A64_RNG_NEVER && !X86_RDSEED_NEVER) || \
+             ENTROPY_JITTER_SOURCE_CREDIT || ENTROPY_SEED_SOURCE_CREDIT || ENTROPY_DT_SEED_CREDIT || \
+             ENTROPY_EFI_SEED_CREDIT || ENTROPY_TPM_SOURCE_CREDIT || \
              (DRV_VIRTIO_RNG_PLACEMENT_KERNEL && ENTROPY_OUTSIDE_CREDIT)
     help
-      Hidden: some source of this build can seed the pool. A build with
-      ENTROPY_UNSEEDED_FAIL_CLOSED and none is refused: its network would
-      never start.
+      Hidden: some source of this build can seed the pool before the first
+      program. A ring-3 driver's feed comes later. A build with none
+      is refused under ENTROPY_UNSEEDED_FAIL_CLOSED, whose network would never
+      start, under SYSIMAGE_PLACE_REQUIRE, whose programs would never run, and
+      under OTA_FLOOR_UNREADABLE_HALT, which would wait for ever for the seed
+      that reads the TPM's floor. It says what the build allows, not what the
+      board has: a CPU without the instruction needs another source.
+
+config ENTROPY_CREDITED
+    def_bool ENTROPY_CREDITED_AT_BOOT || ENTROPY_CPU_SOURCE_CREDIT || ENTROPY_RING3_FEED_CREDIT
+    help
+      Hidden: some source of this build can seed the pool, at boot or later.
 
 choice DRV_VIRTIO_RNG_PLACEMENT
     prompt "virtio entropy device (virtio-rng): placement"
@@ -250,14 +260,94 @@ config ENTROPY_UNSEEDED_FAIL_CLOSED
 
       Either way a strict entropy request requires a seeded pool.
 
+config ENTROPY_UNSEEDED_HOLD
+    bool "A start without a seed waits for one or for a person (default on for static separation)"
+    depends on ENTROPY_UNSEEDED_FAIL_CLOSED
+    default y if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    help
+      What a start does that still has no seed after ENTROPY_UNSEEDED_WAIT_MS
+      and a minute more (kernel/src/boot/seed_hold.rs).
+
+      y: it is held. The machine is in safe mode with its actuators held, no
+      program runs, no network comes up, and the screen says why. The sources
+      are asked again and again, and once there is a seed the machine starts
+      again where the disk keeps it for the next start (ENTROPY_SEED_SOURCE)
+      or an update on trial gives way. Else the next start would wait as long,
+      so it stays held: a board whose source is that slow needs a longer
+      ENTROPY_UNSEEDED_WAIT_MS. A person at the machine may open safe mode
+      meanwhile, with a code typed on an accepted keyboard with Ctrl and Alt
+      held. What then opens is the recovery console (ENTROPY_HOLD_CONSOLE) and
+      the services of safe mode (SAFE_MODE_SET); a machine with neither asks
+      nobody and says to use recovery media.
+      Opened without a seed, such a start makes no key, also when a source
+      answers later: start the machine again.
+
+      n: the start goes on by itself with its network off, and what needs a
+      key waits. Under static separation or confidential that is weaker than
+      the level, and each boot says so.
+
+config ENTROPY_HOLD_CONSOLE
+    bool "Whoever opens a held start gets the recovery console"
+    depends on ENTROPY_UNSEEDED_HOLD
+    default y
+    help
+      What a person at the machine finds who opened a start that is held
+      without a seed (ENTROPY_UNSEEDED_HOLD). The code they typed is what
+      gives it: neither RECOVERY_CONSOLE nor CONSOLE_LOCKDOWN is asked.
+
+      y: the recovery console of the kernel, with the orders that repair a
+      machine and no other (crates/core/recovery/src/held_orders.rs): read
+      the crash log and the decisions, look at the slots, go back to the last
+      good system, repair the boot record, install a signed kernel from a
+      stick, power off and start again. None makes, adds or changes a key, a
+      user or a setting, reads another file or uses the network. It needs a
+      screen (ENTROPY_HOLD_SCREEN, or FB_CONSOLE) or, where safe mode runs its
+      services (SAFE_MODE_SET_SIGNED_MINIMAL), a serial line to a person
+      (UART_CONSOLE_WIRED=n) that shows it. Its orders are typed on a keyboard
+      of the machine, as the code was: no serial line gives any, whatever is
+      at its other end. Without either the machine only waits.
+
+      n: names and logs only, the services that SAFE_MODE_SET leaves in safe
+      mode; without them the machine asks nobody and only waits.
+      Cost: none before a start is held.
+
+config ENTROPY_HOLD_SCREEN
+    # cargo-feature: fb-console-held
+    bool "The console of a held start is on the screen too"
+    depends on ENTROPY_HOLD_CONSOLE && FB_GENERIC && !FB_CONSOLE
+    default y
+    help
+      Kernel feature `fb-console-held`. A machine with a screen and a keyboard
+      and no serial cable has nowhere else to show the recovery console of a
+      start that a person opened (ENTROPY_HOLD_CONSOLE).
+
+      y: from that person's yes on, and in no other boot, what the console is
+      given is on the screen: the answers of the recovery console, the
+      kernel's lines and what the services of safe mode print. No display
+      server gets the screen in that start. FB_CONSOLE is the same text in
+      every boot, the log before a login included, with a region the terminal
+      server reads; this option turns none of that on.
+      n: the recovery console is on the serial line alone, and the screen says
+      so.
+
+      Cost: the text grid (FB_CONSOLE_COLS_MAX x FB_CONSOLE_ROWS_MAX bytes)
+      and its drawing code in the image. In a boot that is not held: one test
+      for a hook that is not there on each console line.
+
 config ENTROPY_UNSEEDED_WAIT_MS
     int "Deadline for an unseeded boot (ms)"
     range 0 60000
     default 2000
     help
-      Maximum wait before a fail-closed boot continues with networking off.
-      During the wait only assessed, credit-enabled jitter can earn credit.
-      Zero makes the decision immediately.
+      Maximum wait for a seed after the boot sources, in a build with
+      ENTROPY_UNSEEDED_FAIL_CLOSED (it then goes on with networking off, or
+      with ENTROPY_UNSEEDED_HOLD waits a minute more and is held),
+      SYSIMAGE_PLACE_REQUIRE (it then refuses the system images) or
+      OTA_FLOOR_UNREADABLE_HALT (a start whose TPM floor needs a seed to be
+      read then waits a minute more before it ends). During the
+      wait the CPU's entropy instruction is asked again, and a TPM whose
+      bytes are credited, and assessed, credit-enabled jitter can earn
+      credit. Zero makes the decision after one question to the TPM.
 
 config ENTROPY_JITTER_ASSESSED
     bool "Board has an SP 800-90B assessment for execution-time jitter"
@@ -303,9 +393,7 @@ endchoice
 config TPM
     # cargo-feature: tpm
     bool "TPM 2.0 (entropy, measured boot, OTA rollback floor)"
-    default n if PRESET_MICROVM
-    default y if !HWCLASS_EMBEDDED
-    default n
+    default y if USE_MACHINE && !HWCLASS_EMBEDDED
     help
       Kernel feature `tpm`. At the entropy step of the boot the kernel
       looks for a TPM 2.0 (x86_64: the ACPI TPM2 table, the TIS/FIFO
@@ -337,11 +425,12 @@ choice TPM_ABSENT
       What the boot does when the kernel looks for a TPM and finds none, or
       one that does not start. The boot is then not measured, the TPM root of
       the keystore does not exist (what is sealed under it stays shut) and
-      the rollback floors are the volume's alone. Every value boots. An image
+      the rollback floors are the volume's alone. Every value here boots. An image
       that keeps a floor in the TPM of a measured machine (OTA_FLOOR_TPM_NV
       with KEYSTORE_TPM_CHAIN) knows it had one: OTA_FLOOR_UNREADABLE then
       counts as well, the stronger of the two answers, so a TPM taken out
-      costs no less than a broken one.
+      costs no less than a broken one, and ends the start where that does
+      (OTA_FLOOR_UNREADABLE_HALT).
 
     config TPM_ABSENT_GO_ON
         bool "go on"

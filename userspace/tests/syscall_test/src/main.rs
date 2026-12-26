@@ -50,6 +50,11 @@ core::arch::global_asm!(
     ".size _azos_entry, . - _azos_entry",
 );
 
+/// The kernel gives an image with this note its vDSO base, which `azos_abi` calls through.
+#[used]
+#[link_section = ".note.azos.abi"]
+static ABI_NOTE: azos_abi::AbiNote = azos_abi::ABI_NOTE;
+
 use azos_abi::cap::ty;
 use azos_abi::invoke::{INVOKE_REGS, LOG_CONSOLE_WRITE};
 use azos_abi::syscall_nr::{CAP_INFO_LOOKUP, SYS_CAP_INFO, SYS_EXIT, SYS_GETPID, SYS_INVOKE, SYS_MO_MAP};
@@ -123,12 +128,7 @@ fn fail() -> ! {
 
 /// The program, called by `_azos_entry` above.
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(_arg: usize, startup: usize) -> ! {
-    if startup != 0 {
-        // SAFETY: the kernel mapped the startup block it names in the second register.
-        let block = unsafe { core::slice::from_raw_parts(startup as *const u8, azos_abi::ushell::STARTUP_BLOCK_SIZE) };
-        azos_abi::vdso::adopt_base(block);
-    }
+pub extern "C" fn _start() -> ! {
     unsafe {
         // Test 1: a native program has no process id to ask for.
         if syscall0(SYS_GETPID) != -(azos_abi::error::Status::Unsupported as i64) {

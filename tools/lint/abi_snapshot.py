@@ -104,7 +104,8 @@ class Src:
 
 A = "crates/core/abi/src/"
 # azos_abi modules deliberately in no surface, each with why.
-OUTSIDE_V1 = {A + "fixed.rs": "how a reader of ushell.rs cuts the fixed fields from the tails: no number and no layout"}
+OUTSIDE_V1 = {A + "fixed.rs": "how a reader of ushell.rs cuts the fixed fields from the tails: no number and no layout",
+              A + "ssh_orders.rs": "which orders the kernel takes over SSH, which its server reads ahead: no number and no layout"}
 ABI = "syscall:const ABI"
 # The kernel's own packing of a table slot, declared beside the handle word it is not part of.
 INTERNAL_CAP = re.compile(r"\w+ (?:slot_word::\w+|CapHandle::MAX_CAPS_PER_TASK_MIRROR)$")

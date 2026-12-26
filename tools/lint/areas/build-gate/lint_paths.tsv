@@ -41,7 +41,7 @@ vendor bump	tools/build/vendor.py
 zig repro	tools/build/zig_repro.sh tools/build/zig_cc.sh tools/build/third_party_fetch.sh
 qemu machine	Makefile mk/vars.mk mk/qemu.mk config/arch/Kconfig.platform tools/build/test_qemu_machine.py tools/gate/rows/arch-x86_64.sh tools/gate/skip_allow.tsv @kconfig
 volume contents	mk/*.mk Makefile tools/lint/volume_contents.py tools/lint/test_volume_contents.py LICENSES/** NOTICE
-host-test suite	Makefile mk/lints.mk mk/vars.mk tests/host/libsys-tests/** tests/host/gate-tools-tests/** tools/test/host_env.sh tools/build/gen_userspace_kconfig.py tools/build/test_host_test_suite.py tools/gate/check_compile.sh tools/gate/ci/gate_tier.sh.in
+host-test suite	Makefile mk/lints.mk mk/vars.mk tests/host/libsys-tests/** tests/host/gate-tools-tests/** tools/gate/tool_tests.py tools/test/host_env.sh tools/build/gen_userspace_kconfig.py tools/build/test_host_test_suite.py tools/gate/check_compile.sh tools/gate/ci/gate_tier.sh.in
 kconfig_to_cargo golden	@kconfig @cargo tools/build/** @k2c @sigalg
 doc lint	*
 table shape lint	*.md tools/lint/doc_lint.py tools/lint/public_docs_lint.py tools/lint/public_docs_lint.baseline tools/lint/public_docs_lint.tsv
@@ -59,10 +59,10 @@ test names	*.rs @mutate @areas @maint
 mutants apply	tools/test/** @src @mutate @areas @maint tools/gate/rows/** tools/gate/ci/**
 area tables, ELF deps	tools/lint/areas/** tools/lint/*.py mk/** Makefile @cargo MAINTAINERS.d/** tools/build/** tests/host/gate-tools-tests/** @areas @maint
 tools layout lint	*
-buildq, compile plan	@gaterows @k2c @areas @maint tools/build/build_slot.sh tools/build/build_slot.py tools/build/test_build_slot.py tools/build/sdk_build.py tools/build/sdk_cargo.py tools/build/userspace_check.sh tools/build/userspace_elfs.py tools/build/optional_programs.py
+buildq, compile plan	@gaterows @k2c @areas @maint tools/build/build_slot.sh tools/build/build_slot.py tools/build/test_build_slot.py tools/build/sdk_build.py tools/build/sdk_cargo.py tools/build/userspace_check.sh tools/build/userspace_elfs.py tools/build/optional_programs.py tools/build/std_programs.py
 config index	@kconfig Documentation/config.md tools/build/** tools/dev/config_doc_hint.py MAINTAINERS.d/** MAINTAINERS.tsv tools/lint/maintainers_lint.py third_party/known_cves.tsv third_party/models/MODELS.tsv
 claims scanner	-
-kconfig lint	@kconfig @cargo Makefile tools/** @areas @maint
+kconfig lint	@kconfig @cargo Makefile tools/** tests/host/gate-tools-tests/test_kconfig_level.py @areas @maint
 conflict markers	*
 feature matrix	@kconfig Documentation/**
 make help targets	Makefile mk/fetch.mk tools/build/make_help.txt @defconfigs

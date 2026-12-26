@@ -210,6 +210,11 @@ pub fn vcpus_of(vmid: u16) -> Option<u8> {
     with(|m| m.table.vm((vmid as usize).checked_sub(1)?).map(|v| v.vcpus)).flatten()
 }
 
+/// vCPUs of every VM that have a thread now.
+pub fn running_vcpus() -> u32 {
+    with(|m| m.table.running()).unwrap_or(0)
+}
+
 /// Run `f` on the monitor; `None` when none is installed.
 fn with<R>(f: impl FnOnce(&mut Monitor) -> R) -> Option<R> {
     MONITOR.lock().as_mut().map(f)

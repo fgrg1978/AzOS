@@ -14,6 +14,7 @@ use azos_decision::numbers::{LoginMethod, LoginWhy};
 use azos_decision::{Rule, Verdict};
 use azos_devif::keys::{self as wire, KeyBuf, BLOCK_WORDS, NAME_WORDS, SEALED_WORDS, SIGN_BUF_MIN, SIGN_MSG_MAX, SIG_BYTES};
 use azos_devif::{outcome, Cap as WireCap, Out};
+use azos_sched::domain::{LoginGrant, LoginOrigin};
 use azos_sync::SpinLock;
 use azos_topology::accounts::Accounts;
 
@@ -289,7 +290,7 @@ fn write_file(ops: &dyn crate::file_ops::FileOps, path: &[u8], data: &[u8]) -> b
 
 /// The owner and image of task `tid`; `None` for a task in no Domain.
 fn principal(tid: u32) -> Option<Principal> {
-    let key = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)?;
+    let key = azos_sched::tid_domain(tid)?;
     let info = azos_sched::domain::info(key)?;
     Some(Principal { owner_root: info.owner_root, measurement: info.measurement })
 }
@@ -341,7 +342,7 @@ pub(crate) fn name_account(rows: LoginRows<'_>, user: &[u64; NAME_WORDS]) -> Opt
     }))
 }
 
-/// Refusals for one account. The last two counters are every name nobody has, together, and the user the device made.
+/// Refusals for one account by one way in. The last two counters are every name nobody has, together, and the user the device made.
 #[derive(Clone, Copy)]
 struct Tries {
     fails: u32,
@@ -352,7 +353,8 @@ struct Tries {
 const NO_TRIES: Tries = Tries { fails: 0, locked_until_s: 0 };
 const UNKNOWN: usize = azos_topology::MAX_LOGINS;
 const FIRST_USER: usize = UNKNOWN + 1;
-static TRIES: SpinLock<[Tries; FIRST_USER + 1]> = SpinLock::new([NO_TRIES; FIRST_USER + 1]);
+/// At the console, then over SSH: who guesses at one locks nobody out of the other.
+static TRIES: SpinLock<[[Tries; FIRST_USER + 1]; 2]> = SpinLock::new([[NO_TRIES; FIRST_USER + 1]; 2]);
 
 pub(crate) const LOGIN_NAME_MAX: usize = ks::NAME_LEN;
 
@@ -360,15 +362,30 @@ pub(crate) fn login_name_ok(n: &[u8]) -> bool {
     n.len() <= LOGIN_NAME_MAX && (n.is_empty() || azos_topology::types::import_name_ok(n))
 }
 
-/// Consume the one-shot Domain grant for `SPAWN_F_USER`. Root zero denotes the unenrolled system console.
-pub fn take_login_grant(tid: u32) -> Option<u64> {
-    let key = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain)?;
-    azos_sched::domain::take_login_grant(key, now_s())
+/// Consume the one-shot grant `tid` armed, for `SPAWN_F_USER`.
+pub fn take_grant(tid: u32) -> Option<LoginGrant> {
+    let key = azos_sched::tid_domain(tid)?;
+    azos_sched::domain::take_login_grant(key, tid, now_s())
 }
 
-/// The `login` decision for an attempt: the session's root (0 before one exists), how many refusals preceded it, and why.
+/// [`take_grant`], for who asks only whose it is. Root zero denotes the unenrolled system console.
+pub fn take_login_grant(tid: u32) -> Option<u64> {
+    take_grant(tid).map(|g| g.root)
+}
+
+/// `tid`, a task of the Domain `dom`, may start one session of `root` from second `now`. `false`: another task's grant stands there.
+pub(crate) fn arm(dom: azos_sched::domain::Key, tid: u32, root: u64, origin: LoginOrigin, now: u64) -> bool {
+    let until_s = now + azos_limits::LOGIN_GRANT_TTL_S as u64;
+    azos_sched::domain::arm_login_grant(dom, LoginGrant { task: tid, root, origin, until_s }, now)
+}
+
+/// The `login` decision for an attempt at the console: the session's root (0 before one exists), how many refusals preceded it, and why.
 pub(crate) fn record_login(verdict: Verdict, session: u32, attempt: u32, reason: LoginWhy) {
-    azos_decision::record(Rule::Login, verdict, session, [LoginMethod::Console.code(), u64::from(attempt), reason.code()]);
+    record_attempt(LoginMethod::Console, verdict, session, attempt, reason);
+}
+
+fn record_attempt(method: LoginMethod, verdict: Verdict, session: u32, attempt: u32, reason: LoginWhy) {
+    azos_decision::record(Rule::Login, verdict, session, [method.code(), u64::from(attempt), reason.code()]);
 }
 
 fn record(tid: u32, handle: u32, op: Op, reason: Reason) {
@@ -395,6 +412,14 @@ pub(crate) fn bytes_of<const W: usize, const B: usize>(w: &[u64; W]) -> [u8; B] 
         c.copy_from_slice(&w.to_le_bytes());
     }
     out
+}
+
+/// The bytes `f` reads are wiped after it.
+fn with_credential<T>(credential: &wire::Credential, f: impl FnOnce(&[u8; ks::KEY_LEN]) -> T) -> T {
+    let mut cred: [u8; ks::KEY_LEN] = bytes_of(credential.words());
+    let r = f(&cred);
+    secure_zero(&mut cred);
+    r
 }
 
 fn words_of<const W: usize>(b: &[u8]) -> [u64; W] {
@@ -740,32 +765,21 @@ impl azos_devif::Keys for Server {
 
     /// Check the credential against the signed topology's row. Containment does not apply: letting a person in is not a new secret.
     /// The verifier always runs, including for an unlisted name, and the key comparison is constant time. A success arms the caller's Domain grant.
-    fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64> {
+    fn login(&mut self, user: [u64; NAME_WORDS], credential: wire::Credential) -> Out<u64> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
             return Out::err(outcome::DENIED);
         }
-        let mut words = credential;
-        let mut cred: [u8; ks::KEY_LEN] = bytes_of(&words);
-        secure_zero(&mut words);
-        let rows = login_rows();
-        let r = login_in(rows, self.0.tid, &user, &cred);
-        secure_zero(&mut cred);
-        r
+        with_credential(&credential, |cred| login_in(login_rows(), self.0.tid, &user, cred))
     }
 
     /// Make the first user. Containment does not apply, as for a login.
-    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64> {
+    fn first_user(&mut self, user: [u64; NAME_WORDS], credential: wire::Credential, code: u64) -> Out<u64> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
             return Out::err(outcome::DENIED);
         }
-        let mut words = credential;
-        let mut cred: [u8; ks::KEY_LEN] = bytes_of(&words);
-        secure_zero(&mut words);
-        let r = crate::first_user::first_in(azos_limits::CONSOLE_FIRST_USER, login_rows(), self.0.tid, &user, &cred, code);
-        secure_zero(&mut cred);
-        r
+        with_credential(&credential, |cred| crate::first_user::first_in(azos_limits::CONSOLE_FIRST_USER, login_rows(), self.0.tid, &user, cred, code))
     }
 
     fn ssh_key(&mut self, key: [u64; BLOCK_WORDS]) -> Out<()> {
@@ -776,12 +790,12 @@ impl azos_devif::Keys for Server {
         crate::first_user::set_ssh_key(azos_limits::CONSOLE_FIRST_USER, login_rows(), self.0.tid, &bytes_of(&key))
     }
 
-    fn device_answer(&mut self, device: u64, yes: u32) -> Out<()> {
+    fn device_answer(&mut self, device: u64, yes: u32, credential: wire::Credential) -> Out<()> {
         if !self.0.holds(CapPerms::EXEC) {
             self.0.deny(CapPerms::EXEC);
             return Out::err(outcome::DENIED);
         }
-        crate::device_answer::answer_in(login_rows(), self.0.tid, device, yes)
+        with_credential(&credential, |cred| crate::device_answer::answer_in(azos_limits::SSHD_USB_APPROVE, login_rows(), self.0.tid, device, yes, cred))
     }
 
     /// Record a key login, or a refused key exchange or request. The record names the user's row. An admitted login opens the key session.
@@ -802,6 +816,15 @@ impl azos_devif::Keys for Server {
         }
         let rows = login_rows();
         grant_in(rows, self.0.tid, &user)
+    }
+
+    /// The passphrase of the user the grant names, for the one `order`.
+    fn login_confirm(&mut self, order: [u64; 2], credential: wire::Credential) -> Out<()> {
+        if !self.0.holds(CapPerms::WRITE) {
+            self.0.deny(CapPerms::WRITE);
+            return Out::err(outcome::DENIED);
+        }
+        with_credential(&credential, |cred| confirm_in(crate::exec_grant::ASKS_PASSPHRASE, login_rows(), self.0.tid, order, cred))
     }
 
     /// Copy the proof out of the buffer, then check it against the signed login rows.
@@ -891,13 +914,10 @@ pub(crate) fn report_in(
     let account = name_account(rows, user).flatten();
     let verdict = if admitted { Verdict::Admit } else { Verdict::Refuse };
     // The server's word is not enough: an admission needs the kernel's own check of the client's signature, for a user the current signed table lists.
-    let mut no_slot = false;
+    // The verdict is chosen once the session is open.
+    let dom = azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE);
     let opened = account.filter(|_| admitted).is_some_and(|a| {
-        let Some(key) = crate::login_proof::take(tid, a.id) else { return cfg!(feature = "login-proof-skip-canary") };
-        if !cfg!(feature = "login-session-canary") {
-            let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
-            no_slot = !crate::login_proof::open_session(tid, (dom, a.id, key));
-        }
+        let Some(key) = crate::login_proof::admit(tid, a.id, dom) else { return cfg!(feature = "login-proof-skip-canary") };
         let listed = crate::login_proof::is_listed(rows, a, &key);
         if !listed {
             crate::login_proof::close_session(tid);
@@ -907,13 +927,9 @@ pub(crate) fn report_in(
     let unlisted = admitted && !opened;
     let (verdict, reason) = if unlisted { (Verdict::Refuse, LoginWhy::WrongSecret.code()) } else { (verdict, reason) };
     // The rate cap's share is the caller's root Domain (`NONE` for a task already gone, which no live Domain is).
-    let domain = azos_sched::idx_for_tid(tid)
-        .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
+    let domain = azos_sched::domain::root_of(dom);
     azos_decision::record_keyed_with(Rule::Login, verdict, tid, domain, [method.code(), u64::from(attempt), reason], account.and_then(|a| a.at).map_or(0, |at| at as u32 + 1));
-    if unlisted {
-        return Out::err(outcome::DENIED);
-    }
-    if no_slot { Out::err(outcome::BUSY) } else { Out::ok(()) }
+    if unlisted { Out::err(outcome::DENIED) } else { Out::ok(()) }
 }
 
 /// The caller checks the grant right before looking up the session.
@@ -921,7 +937,7 @@ pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) 
     let Some(account) = name_account(rows, user) else { return Out::err(outcome::BAD_ARGUMENT) };
     let Some(account @ Account { id: owner, .. }) = account else { return Out::err(outcome::DENIED) };
     let open = crate::login_proof::session(tid);
-    let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
+    let Some(dom) = azos_sched::tid_domain(tid) else {
         return Out::err(outcome::NOT_READY);
     };
     let session_ok = matches!(open, Some((d, o, _)) if d == dom && o == owner)
@@ -929,8 +945,7 @@ pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) 
     if !session_ok {
         return Out::err(outcome::DENIED);
     }
-    let until = now_s() + azos_limits::LOGIN_GRANT_TTL_S as u64;
-    if !azos_sched::domain::arm_login_grant(dom, owner.into(), until) {
+    if !arm(dom, tid, owner.into(), LoginOrigin::Ssh, now_s()) {
         return Out::err(outcome::NOT_READY);
     }
     if open.is_some_and(|(_, _, key)| !crate::login_proof::is_listed(rows, account, &key)) {
@@ -940,7 +955,37 @@ pub(crate) fn grant_in(rows: LoginRows<'_>, tid: u32, user: &[u64; NAME_WORDS]) 
     Out::ok(owner.into())
 }
 
-/// [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant of `tid`'s Domain, and with `end_session` the key session if it is `tid`'s.
+/// [`Keys::login_confirm`](azos_devif::Keys::login_confirm). The caller checks the right and wipes `cred`. `on` is
+/// [`ASKS_PASSPHRASE`](crate::exec_grant::ASKS_PASSPHRASE): without it nobody tries a passphrase here.
+pub(crate) fn confirm_in(on: bool, rows: LoginRows<'_>, tid: u32, order: [u64; 2], cred: &[u8; ks::KEY_LEN]) -> Out<()> {
+    let grant = take_grant(tid);
+    if !on {
+        return Out::err(outcome::UNSUPPORTED);
+    }
+    let (Some(grant), Some(dom)) = (grant.filter(|g| g.origin == LoginOrigin::Ssh), azos_sched::tid_domain(tid)) else {
+        return Out::err(outcome::DENIED);
+    };
+    if let Err(by) = crate::device_answer::administrator(rows, grant.root) {
+        crate::exec_grant::refuse_unread(tid, by);
+        return Out::err(outcome::DENIED);
+    }
+    if !proves_owner(rows, grant.root, cred) {
+        return Out::err(outcome::REFUSED);
+    }
+    // The order may never come, and a right passphrase is not tried unseen.
+    record_attempt(LoginMethod::PassphraseAgain, Verdict::Admit, grant.root as u32, 0, LoginWhy::Admitted);
+    if !arm(dom, tid, grant.root, LoginOrigin::SshConfirmed(order), now_s()) {
+        return Out::err(outcome::NOT_READY);
+    }
+    // The check takes long. A key that changed meanwhile ended the session, and nothing of it is armed again.
+    if crate::login_proof::session(tid).is_none_or(|(_, owner, _)| u64::from(owner) != grant.root) {
+        drop_in(tid, false);
+        return Out::err(outcome::DENIED);
+    }
+    Out::ok(())
+}
+
+/// [`Keys::login_drop`](azos_devif::Keys::login_drop): the grant `tid` armed, and with `end_session` its key session.
 pub(crate) fn drop_in(tid: u32, end_session: bool) {
     let _ = take_login_grant(tid);
     if !end_session {
@@ -949,9 +994,9 @@ pub(crate) fn drop_in(tid: u32, end_session: bool) {
     crate::login_proof::end_task(tid);
 }
 
-/// The task is gone: its exchange, proof and key session go with it.
+/// The task is gone: its grant, exchange, proof and key session go with it.
 pub fn login_task_exit(tid: u32) {
-    crate::login_proof::end_task(tid);
+    drop_in(tid, true);
 }
 
 /// [`login_under`] with this build's Kconfig `CONSOLE_FIRST_USER`.
@@ -968,7 +1013,7 @@ pub(crate) fn login_under(
     user: &[u64; NAME_WORDS],
     cred: &[u8; ks::KEY_LEN],
 ) -> Out<u64> {
-    let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
+    let Some(dom) = azos_sched::tid_domain(tid) else {
         return Out::err(outcome::NOT_READY);
     };
     let name: [u8; ks::NAME_LEN] = bytes_of(user);
@@ -988,31 +1033,61 @@ pub(crate) fn login_under(
             return Out::err(outcome::DENIED);
         }
         // Nobody is enrolled: the console session is the system's own.
-        let ok = azos_sched::domain::arm_login_grant(dom, 0, now + azos_limits::LOGIN_GRANT_TTL_S as u64);
+        let ok = arm(dom, tid, 0, LoginOrigin::Unproven, now);
         record_login(Verdict::Admit, 0, 0, LoginWhy::Admitted);
         return if ok { Out::ok(0) } else { Out::err(outcome::NOT_READY) };
     }
+    match prove(rows, &name, cred, LoginMethod::Console, now) {
+        Ok((owner, fails)) => {
+            let armed = arm(dom, tid, owner.into(), LoginOrigin::Console, now);
+            record_login(Verdict::Admit, owner, fails, LoginWhy::Admitted);
+            if armed { Out::ok(owner.into()) } else { Out::err(outcome::NOT_READY) }
+        }
+        Err(code) => Out::err(code),
+    }
+}
+
+/// Is `cred` the credential of the user `owner`? The tries have their own count, apart from the console's, and a wrong one is a `login` refusal. A right one opens no session, arms nothing and leaves its record to the act it is for.
+pub(crate) fn proves_owner(rows: LoginRows<'_>, owner: u64, cred: &[u8; ks::KEY_LEN]) -> bool {
+    let Some(rows) = rows else { return false };
+    let listed = rows.iter().find(|r| u64::from(r.id) == owner && account_held(r)).map(|r| r.padded_name());
+    let made = || root_for(Backend::Boot).as_ref().and_then(crate::first_user::held).filter(|u| u64::from(u.id) == owner).map(|u| u.name);
+    let Some(name) = listed.or_else(made) else { return false };
+    matches!(prove(rows, &name, cred, LoginMethod::PassphraseAgain, now_s()), Ok((id, _)) if u64::from(id) == owner)
+}
+
+/// The account whose name and credential these are, and how many tries failed before. A refusal is recorded here, as one by `method`.
+fn prove(
+    rows: &[azos_topology::LoginSpec<'_>],
+    name: &[u8; ks::NAME_LEN],
+    cred: &[u8; ks::KEY_LEN],
+    method: LoginMethod,
+    now: u64,
+) -> Result<(u32, u32), u32> {
+    let len = name.iter().position(|&b| b == 0).unwrap_or(LOGIN_NAME_MAX);
+    let refuse = |fails, why| record_attempt(method, Verdict::Refuse, 0, fails, why);
     let found = account_of(rows, &name[..len]);
     let root = root_for(Backend::Boot);
     // The user the device made, for a name the topology does not list.
-    let made = root.as_ref().filter(|_| found.is_none()).and_then(crate::first_user::held).filter(|u| u.name == name);
+    let made = root.as_ref().filter(|_| found.is_none()).and_then(crate::first_user::held).filter(|u| u.name == *name);
     let slot = found.and_then(|a| a.at).unwrap_or(if made.is_some() { FIRST_USER } else { UNKNOWN });
+    let way = usize::from(!matches!(method, LoginMethod::Console));
     let (root, fails) = {
         let mut t = TRIES.lock();
-        let e = &mut t[slot];
+        let e = &mut t[way][slot];
         if e.locked_until_s != 0 && now >= e.locked_until_s {
             *e = NO_TRIES;
         }
         if e.locked_until_s != 0 {
             let fails = e.fails;
             drop(t);
-            record_login(Verdict::Refuse, 0, fails, LoginWhy::LockedOut);
-            return Out::err(outcome::DENIED);
+            refuse(fails, LoginWhy::LockedOut);
+            return Err(outcome::DENIED);
         }
         let Some(root) = root else {
             drop(t);
-            record_login(Verdict::Refuse, 0, 0, LoginWhy::NoSecretToVerify);
-            return Out::err(outcome::NOT_READY);
+            refuse(0, LoginWhy::NoSecretToVerify);
+            return Err(outcome::NOT_READY);
         };
         e.fails = e.fails.saturating_add(1);
         if e.fails as usize >= azos_limits::LOGIN_MAX_FAILURES {
@@ -1028,7 +1103,7 @@ pub(crate) fn login_under(
         (None, Some(u)) => core::slice::from_ref(&u.public),
         (None, None) => none,
     };
-    let public = ks::login_public(&root, owner.into(), &name, cred);
+    let public = ks::login_public(&root, owner.into(), name, cred);
     drop(root);
     let mut good = false;
     if let Some(p) = &public {
@@ -1037,13 +1112,11 @@ pub(crate) fn login_under(
         }
     }
     if good && (found.is_some() || made.is_some()) {
-        TRIES.lock()[slot] = NO_TRIES;
-        let armed = azos_sched::domain::arm_login_grant(dom, owner.into(), now + azos_limits::LOGIN_GRANT_TTL_S as u64);
-        record_login(Verdict::Admit, owner, fails - 1, LoginWhy::Admitted);
-        return if armed { Out::ok(owner.into()) } else { Out::err(outcome::NOT_READY) };
+        TRIES.lock()[way][slot] = NO_TRIES;
+        return Ok((owner, fails - 1));
     }
-    record_login(Verdict::Refuse, 0, fails, LoginWhy::WrongSecret);
-    Out::err(outcome::DENIED)
+    refuse(fails, LoginWhy::WrongSecret);
+    Err(outcome::DENIED)
 }
 
 #[cfg(test)]
@@ -1062,7 +1135,7 @@ pub fn __keys_clear_for_tests() {
     VAULT_KDF.clear_for_tests();
     WINDOW_S.store(u64::MAX, Ordering::Relaxed);
     WINDOW_N.store(0, Ordering::Relaxed);
-    *TRIES.lock() = [NO_TRIES; FIRST_USER + 1];
+    *TRIES.lock() = [[NO_TRIES; FIRST_USER + 1]; 2];
     crate::first_user::clear_for_tests();
     crate::device_answer::clear_for_tests();
     *ACCOUNTS.lock() = None;

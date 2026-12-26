@@ -89,7 +89,7 @@ impl Door {
                 let word = view.kernel_door_word();
                 let look = || Some((Key::Shared { obj, offset: off }, word.load(Ordering::Acquire)));
                 let deadline = azos_time::now().saturating_add(azos_syscall::sleep::ms_to_ticks(DOOR_PERIOD_MS));
-                let _ = azos_sched::futex::wait(&look, &|| true, expected, Some(deadline));
+                let _ = azos_sched::futex::wait(&look, &|| Ok(()), expected, Some(deadline));
             }
             view.woke_kernel();
             wake();

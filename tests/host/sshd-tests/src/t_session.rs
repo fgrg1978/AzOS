@@ -31,16 +31,30 @@ struct World {
     running: bool,
     /// An endless writer, for back-pressure.
     flood: bool,
+    /// The claims of the USB devices that wait. `None`: a server that answers for none.
+    usb: Option<Vec<u64>>,
+    /// The list of them cannot be read.
+    usb_unread: bool,
+    /// The answers given: the user, the passphrase, the claim and the yes.
+    answers: Vec<(Vec<u8>, Vec<u8>, u64, bool)>,
+    /// The command that starts only with a passphrase, and those given to commands.
+    asks: Option<&'static [u8]>,
+    passphrases: Vec<Option<Vec<u8>>>,
 }
 
 #[derive(Clone, Default)]
 struct Fake(Rc<RefCell<World>>);
 
 impl Runner for Fake {
-    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Typed], user: &[u8], passphrase: Option<&[u8]>) -> Result<(), &'static str> {
+        let argv: Vec<Vec<u8>> = argv.iter().map(|a| a.to_vec()).collect();
         let mut w = self.0.borrow_mut();
-        w.spawned.push(argv.to_vec());
+        w.spawned.push(argv.clone());
         w.users.push(user.to_vec());
+        w.passphrases.push(passphrase.map(<[u8]>::to_vec));
+        if passphrase == Some(&b"wrong"[..]) {
+            return Err("wrong passphrase");
+        }
         let name = argv[0].clone();
         w.stdin.clear();
         w.stdin_closed = false;
@@ -72,6 +86,10 @@ impl Runner for Fake {
         }
         w.running = true;
         Ok(())
+    }
+
+    fn asks_passphrase(&self, argv: &[Typed]) -> bool {
+        self.0.borrow().asks.is_some_and(|name| argv[0][..] == *name)
     }
 
     fn write_stdin(&mut self, data: &[u8]) -> usize {
@@ -133,6 +151,17 @@ impl Runner for Fake {
             w.exit = Some(130);
         }
     }
+
+    fn waiting_usb(&mut self) -> Option<Result<Vec<Waiting>, Unread>> {
+        let w = self.0.borrow();
+        let all = w.usb.as_ref()?;
+        Some(if w.usb_unread { Err(Unread) } else { Ok(all.iter().map(|&claim| Waiting { claim, text: format!("storage {claim}") }).collect()) })
+    }
+
+    fn answer_usb(&mut self, user: &[u8], passphrase: &[u8], claim: u64, yes: bool) -> &'static str {
+        self.0.borrow_mut().answers.push((user.to_vec(), passphrase.to_vec(), claim, yes));
+        "answered"
+    }
 }
 
 fn session() -> (Session<Fake>, Fake) {
@@ -140,11 +169,11 @@ fn session() -> (Session<Fake>, Fake) {
     (Session::new(f.clone(), b"root".to_vec()), f)
 }
 
-/// Run the session until it stops moving; everything it wants to send.
+/// Run the session, whose client sends no more, until it stops moving; everything it wants to send.
 fn settle(s: &mut Session<Fake>, now: u64) -> Vec<u8> {
     let mut out = Vec::new();
     for _ in 0..20 {
-        let moved = s.pump(now);
+        let moved = s.pump(now) | s.on_quiet();
         out.extend_from_slice(s.output());
         let n = s.output().len();
         s.consumed(n);
@@ -287,6 +316,248 @@ fn the_prompt_edits_the_line_like_the_console_does() {
     settle(&mut s, 0);
     assert_eq!(f.0.borrow().spawned.len(), 2, "up-arrow recalls the line");
     assert_eq!(f.0.borrow().spawned[1][1], b"ab");
+}
+
+/// A session on a terminal that has listed the devices 41 and 42.
+fn with_usb() -> (Session<Fake>, Fake) {
+    let (mut s, f) = session();
+    f.0.borrow_mut().usb = Some(vec![41, 42]);
+    s.on_pty(80, 24);
+    s.on_shell();
+    settle(&mut s, 0);
+    s.on_data(b"usb\r", 0);
+    let out = text(&settle(&mut s, 0));
+    assert!(out.contains("1  storage 41\r\n2  storage 42\r\n") && out.ends_with("azos-ssh$ "), "{out}");
+    (s, f)
+}
+
+/// The user of the session answers for the device they were shown under that number, and the passphrase is not shown.
+///
+/// Mutants `ssh-usb-other-device`, `ssh-usb-passphrase-shown`.
+#[test]
+fn usb_answer_takes_the_passphrase() {
+    let (mut s, f) = with_usb();
+    // Another device came first since: the number is still the one shown.
+    f.0.borrow_mut().usb = Some(vec![40, 41, 42]);
+    s.on_data(b"usb allow 2\r", 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("your passphrase: "));
+    s.on_data("corr\u{e9}\x7fect\x15hoXrse\x7f\x7f\x7f\x7frse".as_bytes(), 0);
+    assert_eq!(settle(&mut s, 0), b"");
+    assert!(f.0.borrow().answers.is_empty(), "before Enter nothing is answered");
+    s.on_data(b"\r", 0);
+    assert_eq!(text(&settle(&mut s, 0)), "\r\nanswered\r\nazos-ssh$ ");
+    s.on_data(b"usb refuse 1\r", 0);
+    settle(&mut s, 0);
+    s.on_data(b"pass\r", 0);
+    settle(&mut s, 0);
+    let answer = |pass: &[u8], claim, yes| (b"root".to_vec(), pass.to_vec(), claim, yes);
+    assert_eq!(f.0.borrow().answers, vec![answer(b"horse", 42, true), answer(b"pass", 41, false)]);
+    assert!(f.0.borrow().spawned.is_empty());
+}
+
+/// Bytes that came before the question was printed are no answer: a pasted or scripted answer stops at the passphrase.
+///
+/// Mutant `ssh-usb-typed-ahead`.
+#[test]
+fn usb_answer_sent_ahead_is_dropped() {
+    let (mut s, f) = with_usb();
+    s.on_data(b"usb allow 1\rhorse\recho hi\r", 0);
+    s.on_data(b"horse\r", 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("your passphrase: "));
+    assert!(f.0.borrow().answers.is_empty() && f.0.borrow().spawned.is_empty());
+    s.on_data(&[3], 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("Nothing changed\r\nazos-ssh$ "));
+    // Nor is the end of the connection an Enter, nor more than a passphrase holds.
+    s.on_data(b"usb allow 1\r", 0);
+    settle(&mut s, 0);
+    s.on_data(&[b'a'; 200], 0);
+    s.on_data(b"\r", 0);
+    assert!(text(&settle(&mut s, 0)).contains("too long"));
+    s.on_data(b"usb allow 1\r", 0);
+    settle(&mut s, 0);
+    s.on_data(b"horse", 0);
+    s.on_eof(0);
+    settle(&mut s, 0);
+    assert_eq!((s.finished(), f.0.borrow().answers.len()), (Some(0), 0));
+}
+
+/// The passphrase typed a second time while the first is checked is neither shown nor run, and the answer waits for it.
+///
+/// Mutants `ssh-usb-told-at-once`, `ssh-usb-told-lost-at-eof`.
+#[test]
+fn usb_input_between_enter_and_the_answer_is_dropped() {
+    let (mut s, f) = with_usb();
+    s.on_data(b"usb allow 1\r", 0);
+    settle(&mut s, 0);
+    s.on_data(b"horse\r", 0);
+    s.on_data(b"horse\r", 0);
+    s.on_data(b"echo hi\r", 0);
+    s.pump(0);
+    assert_eq!(s.output(), b"");
+    assert_eq!(text(&settle(&mut s, 0)), "\r\nanswered\r\nazos-ssh$ ");
+    assert_eq!(f.0.borrow().answers.len(), 1);
+    assert!(f.0.borrow().spawned.is_empty());
+    s.on_data(b"echo hi\r", 0);
+    settle(&mut s, 0);
+    assert_eq!(f.0.borrow().spawned.len(), 1, "what comes after the answer is a line again");
+    // The end of the client's input does not take the answer away.
+    s.on_data(b"usb allow 1\r", 0);
+    settle(&mut s, 0);
+    s.on_data(b"horse\r", 0);
+    s.on_eof(0);
+    assert_eq!(text(&settle(&mut s, 0)), "\r\nanswered\r\n");
+    assert_eq!(s.finished(), Some(0));
+}
+
+/// The client's command line, a session with no terminal, a running command's input and a number nobody was shown answer nothing.
+///
+/// Mutants `ssh-usb-without-terminal`, `ssh-usb-unlisted`.
+#[test]
+fn usb_is_asked_at_a_terminal_only() {
+    let usb = || {
+        let (s, f) = session();
+        f.0.borrow_mut().usb = Some(vec![41]);
+        (s, f)
+    };
+    for pty in [true, false] {
+        let (mut s, f) = usb();
+        if pty {
+            s.on_pty(80, 24);
+        }
+        s.on_exec(b"usb allow 1", 0);
+        s.on_data(b"horse\r", 0);
+        settle(&mut s, 0);
+        assert!(f.0.borrow().answers.is_empty(), "exec, pty: {pty}");
+        assert_eq!(f.0.borrow().spawned.len(), 1, "it names a command like any other");
+    }
+    let (mut s, f) = usb();
+    s.on_shell();
+    for line in ["usb\n", "usb allow 1\n", "horse\n"] {
+        s.on_data(line.as_bytes(), 0);
+        let out = text(&settle(&mut s, 0));
+        assert!(!out.contains("passphrase") && !out.contains("storage"), "{out}");
+    }
+    assert!(f.0.borrow().answers.is_empty());
+
+    let (mut s, f) = with_usb();
+    for line in ["usb allow 3", "usb allow 0", "usb allow", "usb allow 1 2", "usb yes 1"] {
+        s.on_data(format!("{line}\r").as_bytes(), 0);
+        assert!(text(&settle(&mut s, 0)).ends_with("from that list\r\nazos-ssh$ "), "{line}");
+    }
+    s.on_data(b"cat\rusb allow 1\rhorse\r", 0);
+    settle(&mut s, 0);
+    assert!(f.0.borrow().answers.is_empty(), "a command's input");
+}
+
+/// Nothing of a list that cannot be read is taken for an answer, nor the numbers of the one before it.
+///
+/// Mutants `ssh-usb-unread-as-none`, `ssh-usb-unread-keeps-numbers`.
+#[test]
+fn usb_says_when_the_list_cannot_be_read() {
+    let (mut s, f) = with_usb();
+    f.0.borrow_mut().usb_unread = true;
+    s.on_data(b"usb\r", 0);
+    let out = text(&settle(&mut s, 0));
+    assert!(out.contains("could not be read") && !out.contains("no USB device waits"), "{out}");
+    s.on_data(b"usb allow 1\r", 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("from that list\r\nazos-ssh$ "));
+}
+
+/// A server built without the answer lists nothing and asks for no passphrase.
+#[test]
+fn usb_says_when_the_server_answers_for_none() {
+    let (mut s, f) = session();
+    s.on_pty(80, 24);
+    s.on_shell();
+    settle(&mut s, 0);
+    s.on_data(b"usb\r", 0);
+    assert!(text(&settle(&mut s, 0)).contains("do it at the console"));
+    s.on_data(b"usb allow 1\r", 0);
+    assert!(!text(&settle(&mut s, 0)).contains("passphrase"));
+    assert!(f.0.borrow().answers.is_empty());
+}
+
+/// A session on a terminal where `cat` starts only with a passphrase.
+fn with_order() -> (Session<Fake>, Fake) {
+    let (mut s, f) = session();
+    f.0.borrow_mut().asks = Some(b"cat");
+    s.on_pty(80, 24);
+    s.on_shell();
+    settle(&mut s, 0);
+    (s, f)
+}
+
+/// Give the order, and type `passphrase` and Enter at the question.
+fn order(s: &mut Session<Fake>, passphrase: &[u8]) {
+    s.on_data(b"cat 'a b'\r", 0);
+    assert!(text(&settle(s, 0)).ends_with("your passphrase: "));
+    s.on_data(&[passphrase, b"\r"].concat(), 0);
+}
+
+/// An order that asks starts with its own words and the passphrase, which is not shown. A wrong one starts nothing, and the next
+/// order is asked again. The other commands are not asked.
+///
+/// Mutants `ssh-order-not-held`, `ssh-order-passphrase-lost`.
+#[test]
+fn order_starts_with_the_passphrase() {
+    let (mut s, f) = with_order();
+    order(&mut s, b"wrong");
+    assert_eq!(text(&settle(&mut s, 0)), "\r\nwrong passphrase\r\nazos-ssh$ ");
+    order(&mut s, b"horse");
+    assert!(!text(&settle(&mut s, 0)).contains("horse"));
+    s.on_data(&[4], 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("azos-ssh$ "));
+    s.on_data(b"echo hi\r", 0);
+    settle(&mut s, 0);
+    let w = f.0.borrow();
+    let cat = vec![b"cat".to_vec(), b"a b".to_vec()];
+    assert_eq!(w.spawned, [cat.clone(), cat, vec![b"echo".to_vec(), b"hi".to_vec()]]);
+    assert_eq!(w.passphrases, [Some(b"wrong".to_vec()), Some(b"horse".to_vec()), None]);
+}
+
+/// What was typed before the question, or before the order was seen to start, is no passphrase, no input of the order and no line.
+///
+/// Mutant `ssh-order-hears-too-early`.
+#[test]
+fn early_input_of_order_dropped() {
+    let (mut s, f) = with_order();
+    s.on_data(b"cat\rhorse\recho hi\r", 0);
+    s.on_data(b"horse\r", 0);
+    assert!(text(&settle(&mut s, 0)).ends_with("your passphrase: "));
+    assert!(f.0.borrow().spawned.is_empty());
+    s.on_data(b"horse\r", 0);
+    s.on_data(b"horse\r", 0);
+    s.pump(0);
+    assert!(f.0.borrow().stdin.is_empty() && !text(s.output()).contains("horse"));
+    settle(&mut s, 0);
+    s.on_data(b"line\r", 0);
+    settle(&mut s, 0);
+    assert_eq!(f.0.borrow().stdin, b"line\n");
+    assert_eq!(f.0.borrow().spawned.len(), 1);
+}
+
+/// Without a terminal, and on the client's command line, such an order says how to give it and starts nothing.
+///
+/// Mutants `ssh-order-asked-without-terminal`, `ssh-order-exec-not-asked`.
+#[test]
+fn order_asked_at_terminal_only() {
+    for pty in [true, false] {
+        let (mut s, f) = session();
+        f.0.borrow_mut().asks = Some(b"cat");
+        if pty {
+            s.on_pty(80, 24);
+        }
+        s.on_exec(b"cat", 0);
+        s.on_data(b"horse\r", 0);
+        assert!(text(&settle(&mut s, 0)).contains("log in with a terminal"), "exec, pty: {pty}");
+        assert_eq!((s.finished(), f.0.borrow().spawned.len()), (Some(126), 0));
+    }
+    let (mut s, f) = session();
+    f.0.borrow_mut().asks = Some(b"cat");
+    s.on_shell();
+    s.on_data(b"cat\nhorse\n", 0);
+    assert!(text(&settle(&mut s, 0)).contains("log in with a terminal"));
+    assert!(f.0.borrow().spawned.iter().all(|argv| argv[0] != b"cat"));
 }
 
 #[test]
@@ -544,6 +815,57 @@ fn kept_input_is_wiped() {
     g.wipe();
     assert_eq!(g.ring, [0; 8]);
     assert_eq!(g.last(99).count(), 0);
+}
+
+/// Taken in parts, grown and wiped: the bytes come out in order, and none of them stays.
+#[test]
+fn typed_bytes_are_wiped() {
+    let mut t = Typed::default();
+    t.extend(b"pass");
+    t.take(2);
+    assert_eq!(&t[..], b"ss");
+    assert!(!t.buf.contains(&b'p') && !t.buf.contains(&b'a'), "taken, and still there: {:?}", t.buf);
+    t.extend(b"word, and more than there was room for");
+    assert_eq!(&t[..], b"ssword, and more than there was room for");
+    // Room is made without growing: what moved to the front stays nowhere else.
+    t.take(40);
+    t.extend(&[b'.'; 80]);
+    t.take(40);
+    t.extend(b"!");
+    assert_eq!((t.len(), t.buf.len()), (41, 80));
+    assert!(t.starts_with(b"....") && t.ends_with(b"..!"));
+    assert!(t.buf[41..].iter().all(|&b| b == 0), "moved, and still there: {:?}", t.buf);
+    // More than half is not moved for one byte.
+    t.extend(&[b'-'; 39]);
+    t.take(39);
+    t.extend(b"?");
+    assert_eq!((t.len(), t.buf.len()), (42, 84));
+    assert!(t.starts_with(b".!-") && t.ends_with(b"-?"));
+    t.take(t.len() + 1);
+    assert!(t.is_empty() && t.buf.iter().all(|&b| b == 0));
+    t.extend(b"again");
+    t.wipe();
+    assert!(t.is_empty() && !t.buf.is_empty() && t.buf.iter().all(|&b| b == 0));
+}
+
+/// The client leaves in the middle of a command: a line in the history, one the command has not taken, one nobody looked at.
+#[test]
+fn ended_session_is_wiped() {
+    let (mut s, _f) = session();
+    s.on_pty(80, 24);
+    s.on_shell();
+    s.on_data(b"spin one\r", 0);
+    s.on_data(b"for the command\r", 0);
+    s.typed.extend(b"for nobody");
+    assert!(!s.output().is_empty());
+    assert!(s.disc.history(0).is_some());
+    assert!(!s.stdin.is_empty() && !s.typed.is_empty());
+    s.wipe();
+    assert_eq!(s.disc.history(0), None);
+    assert!(s.output().is_empty());
+    for left in [&s.stdin, &s.typed] {
+        assert!(left.is_empty() && left.buf.iter().all(|&b| b == 0));
+    }
 }
 
 /// On a pty the user has not seen that the command broke. A script goes on, as under any shell.

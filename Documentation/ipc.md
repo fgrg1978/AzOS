@@ -844,6 +844,11 @@ a wait that acknowledges the interrupt lines the port delivered to that thread, 
 the one served, and any other bit is `Invalid`); `PORT_BIND` adds a source; `SYS_PORT_WAIT` or `PORT_POLL`
 takes an event; `PORT_DESTROY` frees the port.
 
+One task may own half of the `MAX_PORTS` ports. The last `PORT_RESERVED_SLOTS`
+places are for a program that owns none: when only these are free, one that has a
+port is refused (`TableFull`). The processes of a Domain and the copies its forks
+made count as one program, and the kernel's own ports may take them.
+
 `DOMAIN_CREATE_PORT` takes the port's flags in `w1`; `PORT_CREATE_F_ACK_ON_WAIT`
 is the one served, any other bit is `Invalid`. On such a port a thread's next
 `SYS_PORT_WAIT` acknowledges the wired interrupt lines whose events that thread
@@ -1141,7 +1146,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | `OP_DOMAIN_WAIT` | 25 | reap a child when it ends: `param0` the child's `Cap<Domain>` (`READ`, class `WAIT`), as `DOMAIN_WAIT` on that handle. Completes with the child's `ExitNote::code()`, at once if it has ended, else when it does; the exit wakes the io_ring worker, which posts it with no further `SYS_RING_ENTER` (without the worker, Kconfig `IORING_WORKER`, the next pass does). One entry per child, so one enter waits for many. The handle is resolved at every look: revoked meanwhile, the entry completes `CapStale` and the child's notice stays for its parent. `NotChild` when the Domain holds no child of the owner or it was reaped. |
 | `OP_BUF_PROVIDE` | 26 | reserved: hand the kernel a group of buffers that completions pick from, named by index (`CQE_F_BUFFER`), never by address. Refused as an unknown opcode until served; opcodes 27 to 31 are refused alike. |
 
-**Registered buffers** (Kconfig `IORING_REGBUFS`, off by default). The data buffer of the ring page is 2 KiB, and every
+**Registered buffers** (Kconfig `IORING_REGBUFS`, enabled by default on the server preset). The data buffer of the ring page is 2 KiB, and every
 entry that moves bytes through a user pointer pays to validate that range and
 to bounce through a kernel buffer. `OP_BUF_REGISTER` does that once: the kernel
 takes a reference on a `MemObj` the task already maps (it does not take an
@@ -1231,7 +1236,9 @@ the CQ fills and at a linked entry that waits, and the kernel does not come back
 the rest: after reading completions the owner enters again while `sq_head` is behind
 `sq_tail`. Without a poller a pass is a submit; a
 parked timer completes on the owner's next `SYS_RING_ENTER`. The number of rings
-is bounded by Kconfig `MAX_IO_RINGS`.
+is bounded by Kconfig `MAX_IO_RINGS`; one task may own half of them, and the last
+`IORING_RESERVED_SLOTS` are for a program that owns none, as with ports. Both
+refusals are `TableFull`.
 
 **Restricting a ring.** Whoever can write the ring page can queue any entry, and
 the kernel runs it with the owner's capabilities. `QUEUE_RING_RESTRICT` on the
@@ -1266,17 +1273,28 @@ handle's index by themselves.
 **Data entries are queued (Kconfig `IORING_ASYNC`, default on).** A submit does
 no file system or device work. A block entry becomes a request of the block
 request layer (`crates/drivers/block/src/queue.rs`) and parks on the ring like a
-timer or an fsync, counting against `IORING_MAX_PARKED`; a file entry is run, in
+timer or an fsync, counting against `IORING_MAX_PARKED` (one slot more than that is a
+block entry's alone, so waits that never end do not keep a ring from its disk); a file entry is run, in
 SQ order, by the io_ring worker (`ioring-wk`). The worker starts the queued
 requests, sleeps for the oldest, and posts the completion through the CQ and the
 ring's port, so a completion does not wait for the owner's next
 `SYS_RING_ENTER`. The kernel owns the request's buffer: a write's bytes are
 copied out of the data window at the submit and a read's are copied in when the
 completion is posted, so the device never sees the shared page and a ring
-destroyed with requests in flight leaves them to the worker. A block entry the
-request layer cannot take (a board whose disk is not behind it, a full queue, a
-run longer than one device command, no free parked slot) runs on the synchronous
-path in a task that may block, and on the worker's otherwise. A network send is
+destroyed with requests in flight leaves them to the worker.
+
+A block entry that finds the queue full, or no free parked slot, waits its turn:
+the submit hands it, and what is behind it, to the worker. The worker does not
+wait for the device on its account. It leaves the entry at the head of its ring,
+runs the other rings, and tries it again each time a request ends, or another
+submitter to a disk that was full gives its slot back; rings that
+wait for the same queue take turns, and until the last of them has its slot a
+submit hands its block entries over too, so none is overtaken. The entry's
+capability, the containment and the pass's `DEADLINE` are asked at every try, and
+a ring that is closed takes its waiting entries with it. The worker runs an entry
+itself, waiting for the device, only when the layer never takes the run (a board
+whose disk is not behind it, a run longer than one device command) or when the
+write-back cache still holds what a read asks for. A network send is
 unchanged: it already queues on the socket and the NIC and never waits.
 
 **A revoke and a parked entry.** An entry is admitted when it is taken from the
@@ -1315,6 +1333,9 @@ The SQ poller takes its owner's base priority anew at each pass. When the owner
 becomes real-time the poller runs what is already published, clears
 `SQ_F_SQPOLL`, leaves `SQ_F_NEED_WAKEUP` set and ends (one record, as for a
 refused start); ring 3 enters after each publish from then on.
+
+Closing a ring retires its handle and unmaps the owner's pages. A worker
+already serving a batch retains the pages and buffer pins until its pass ends.
 
 An io_ring can be bound to an event port (`PORT_SRC_RING`) so that a completion
 wakes a waiter.

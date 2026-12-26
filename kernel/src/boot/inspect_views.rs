@@ -55,8 +55,8 @@
 //! then, and never rebuilt. What a reader acts on is written where it changes,
 //! before the change's caller goes on: an endpoint's index and server from
 //! the endpoint pool, under its lock (`azos_ipc::endpoint::set_view_hook`), a
-//! component's `start` when the boot launcher finds its image missing
-//! ([`component_unstartable`]), the SSH key of the user the device made, which
+//! component's `start` when the boot leaves its row out
+//! ([`component_left_out`]), the SSH key of the user the device made, which
 //! no signed row names ([`list_ssh_key`]), a decision record where it is recorded
 //! (`azos_decision::set_view_sink`). A reader never waits for a refresh. The
 //! counters (the file system's, the registry's, chaos's) are rewritten at
@@ -65,6 +65,7 @@
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use azos_inspect::components::RowStart;
 use azos_inspect::{Builder, Class, Error, NodeId, Region, Writer};
 use azos_ipc::inspect_region::ViewKind;
 use azos_ipc::memobj::{self, MemPerms, MemSpec};
@@ -446,7 +447,7 @@ fn build_components(
             let dir_s = "";
             text(b, d, "dir", dir_s)?;
             text(b, d, "path", if dir_s.is_empty() { row.image.as_str() } else { "" })?;
-            ids.starts.push((b.u64(d, "start", super::row_startable(i) as u64)?, i));
+            ids.starts.push((b.u64(d, "start", row_start(i).word())?, i));
             b.u64(d, "lazy", row.lazy as u64)?;
             b.u64(d, "row", i as u64)?;
             n += 1;
@@ -575,13 +576,23 @@ fn endpoint_changed(name: &[u8], index: Option<u32>, owner: u32) {
     }
 }
 
-/// The boot launcher found the image of topology row `row` missing: the
-/// component manager's plan says `start` 0 for it from now on.
-pub(crate) fn component_unstartable(row: usize) {
+/// The `start` word of topology row `row`.
+fn row_start(row: usize) -> RowStart {
+    if !super::row_startable(row) {
+        RowStart::No
+    } else if super::row_unneeded(row) {
+        RowStart::Unneeded
+    } else {
+        RowStart::Yes
+    }
+}
+
+/// The boot left topology row `row` out: the component manager's plan says so from now on.
+pub(crate) fn component_left_out(row: usize) {
     let Some(all) = views() else { return };
     let Some((w, ids)) = &all.0[ViewKind::Components as usize] else { return };
     for (id, _) in ids.starts.iter().filter(|(_, r)| *r == row) {
-        let _ = w.set_u64(*id, 0);
+        let _ = w.set_u64(*id, row_start(row).word());
     }
 }
 
@@ -756,13 +767,7 @@ fn decision_stored(seq: u64, durable: bool, words: Option<&[u64; azos_decision::
 /// device, a CPU, a row) never does.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
 fn exportable(p: &azos_decision::ProvenanceRecord) -> bool {
-    use azos_decision::owned::{subject_of, Subject};
-    let dom = match subject_of(p.rule, p.subject) {
-        Subject::Task(tid) => azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain),
-        Subject::Domain(key) => key,
-        Subject::None => return false,
-    };
-    azos_sched::domain::exports_decisions(dom)
+    azos_decision::owned::domain_of(p.rule, p.subject, azos_sched::tid_domain).is_some_and(azos_sched::domain::exports_decisions)
 }
 
 /// Slot `k` of the ids handed to ring 3 changed: write it. The table's own

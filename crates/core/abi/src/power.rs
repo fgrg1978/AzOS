@@ -104,8 +104,18 @@ pub const POLICY_STATE_IDLE_DEPTH: u64 = 5;
 /// the reserve (Kconfig `ENERGY_BATTERY_RESERVE_PCT`).
 pub const POLICY_STATE_BATTERY: u64 = 7;
 /// State selector: presses of the machine's power key since the kernel took it.
+/// The first answer to the power service leaves out a press of the last 60 s that nobody has answered.
 /// `UNSUPPORTED` when it serves none. Served with or without `energy`.
 pub const POLICY_STATE_POWER_KEY: u64 = 8;
+/// State selector: the watchdog in force, packed `timeout_ms | kind << 32`, kind one of `WATCHDOG_*`. The timeout is
+/// the armed one, 0 with [`WATCHDOG_NONE`]. Served with or without `energy`.
+pub const POLICY_STATE_WATCHDOG: u64 = 9;
+/// [`POLICY_STATE_WATCHDOG`] kind: nothing resets a hung machine, only the software watchdog runs.
+pub const WATCHDOG_NONE: u64 = 0;
+/// [`POLICY_STATE_WATCHDOG`] kind: a hardware watchdog is armed.
+pub const WATCHDOG_HARDWARE: u64 = 1;
+/// [`POLICY_STATE_WATCHDOG`] kind: no hardware; a build that simulates one for its keepalive.
+pub const WATCHDOG_SIMULATED: u64 = 2;
 
 /// Kinds of [`policy_sel`]: domain `unit`, packed `n_opps | cur_opp << 8 | min << 16 | max << 24 | safety_floor << 32 |
 /// n_idle << 40` (`cur_opp` = 255 before the governor's first decision, `max` = 255 for no cap).
@@ -226,6 +236,10 @@ pub const SUSPEND_REFUSED_EFFECT_LIVE: u32 = 14;
 pub const SUSPEND_REFUSED_WAKE_PENDING: u32 = 15;
 /// A ring-3 driver's device stayed up, or its driver did not answer.
 pub const SUSPEND_REFUSED_DRIVER_BUSY: u32 = 16;
+/// The envelope of the data the caller works on is tighter than `full`. The record is the effect gate's.
+pub const SUSPEND_REFUSED_PROVENANCE: u32 = 17;
+/// A vCPU of a guest runs.
+pub const SUSPEND_REFUSED_GUEST_RUNS: u32 = 18;
 
 // `Power::cpu_online` answers `REFUSED` with one of these. The number is also the record's.
 /// No such CPU.

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel supervises the component manager, the ML service, and kernel-hosted drivers. The identity that survives a restart is the image path.
-//! No syscall reaches this table. A refused spawn counts like a crash. The first restart in a window is immediate. Later ones wait [`DRIVER_RESTART_COOLDOWN_MS`].
+//! No syscall reaches this table. A refused spawn counts like a crash, unless its reservation only waits for the last life's share. The first restart in a window is immediate. Later ones wait [`DRIVER_RESTART_COOLDOWN_MS`].
 //! [`SupTable`] takes every time as an argument, in the caller's clock units.
 
 use azos_sync::SpinLock;
@@ -84,6 +84,8 @@ pub struct SupEntry {
     pub died_at: u64,
     pub respawned_at: u64,
     pub not_before: u64,
+    /// Since when its successor waits for a share of the CPU ([`SupTable::respawn_waits`]).
+    pub waits_since: Option<u64>,
     /// Until the exit hook finishes, a successor would claim an endpoint its predecessor still serves.
     pub held: bool,
     pub recorded: bool,
@@ -92,8 +94,16 @@ pub struct SupEntry {
     /// 0 is none. Not the entry's task until [`SupTable::swap_commit`], and a swap spends none of the restart budget.
     #[cfg(feature = "driver-swap")]
     pub successor: u32,
+    /// The endpoints may be the successor's from here to the commit, so its death is the entry's ([`SupTable::swap_flip`]).
+    #[cfg(feature = "driver-swap")]
+    pub flipping: bool,
+    /// The other task of a flip that a death ended, until the restart. 0 is none.
+    #[cfg(feature = "driver-swap")]
+    pub partner: u32,
     /// May go below 0 when a child's hook runs before the count is added. No successor is due while any remain.
     pub children: i16,
+    /// The supervisor task is at its restart or its swap ([`SupTable::work_broken`]).
+    pub at_work: bool,
 }
 
 impl SupEntry {
@@ -112,18 +122,35 @@ impl SupEntry {
             died_at: 0,
             respawned_at: 0,
             not_before: 0,
+            waits_since: None,
             held: false,
             recorded: false,
             #[cfg(feature = "driver-swap")]
             swap_pending: false,
             #[cfg(feature = "driver-swap")]
             successor: 0,
+            #[cfg(feature = "driver-swap")]
+            flipping: false,
+            #[cfg(feature = "driver-swap")]
+            partner: 0,
             children: 0,
+            at_work: false,
         }
     }
 
     pub fn image(&self) -> &[u8] {
         &self.image[..self.image_len as usize]
+    }
+
+    /// `tid` is a task this entry's restart comes after.
+    #[cfg(feature = "driver-swap")]
+    fn follows(&self, tid: u32) -> bool {
+        self.dead_tid == tid || self.partner == tid
+    }
+
+    #[cfg(not(feature = "driver-swap"))]
+    fn follows(&self, tid: u32) -> bool {
+        self.dead_tid == tid
     }
 }
 
@@ -218,9 +245,57 @@ impl SupTable {
         }
     }
 
+    #[cfg(not(feature = "driver-swap"))]
+    fn successor_ended(&mut self, _tid: u32, _now: u64) -> Option<usize> {
+        None
+    }
+
+    /// `tid` was the successor of a swap under way. Before the flip the swap is over and the old task stays the entry's (`None`). Once it
+    /// has begun the successor may serve already: it is the entry's task, and dies as one.
+    ///
+    /// Mutants `swap-flip-death-unseen`, `swap-early-death-kept`.
+    #[cfg(feature = "driver-swap")]
+    fn successor_ended(&mut self, tid: u32, now: u64) -> Option<usize> {
+        if tid == 0 {
+            return None;
+        }
+        let i = self.entries.iter().position(|e| e.state == SupState::Serving && e.successor == tid)?;
+        let e = &mut self.entries[i];
+        e.successor = 0;
+        if !core::mem::take(&mut e.flipping) {
+            return None;
+        }
+        e.partner = e.tid;
+        e.tid = tid;
+        e.respawned_at = now;
+        Some(i)
+    }
+
+    #[cfg(not(feature = "driver-swap"))]
+    fn partner_ended(&mut self, _tid: u32) -> Option<ExitVerdict> {
+        None
+    }
+
+    /// Both tasks of a flip ended. The first was charged. This one may serve the endpoints, so it holds them for the same restart.
+    ///
+    /// Mutant `swap-second-death-frees-names`.
+    #[cfg(feature = "driver-swap")]
+    fn partner_ended(&mut self, tid: u32) -> Option<ExitVerdict> {
+        if tid == 0 {
+            return None;
+        }
+        let slot = self.entries.iter().position(|e| e.state == SupState::Restarting && e.tid == 0 && e.partner == tid)?;
+        let e = &mut self.entries[slot];
+        e.held = false;
+        Some(ExitVerdict::Restart { slot, attempt: e.window_n, not_before: e.not_before })
+    }
+
     /// `code` 0 is a clean exit. Anything else is a failure (`128 + signal` for a kill).
     pub fn on_exit(&mut self, tid: u32, now: u64, code: i32, policy: SupPolicy) -> ExitVerdict {
-        let Some(i) = self.slot_of_tid(tid) else {
+        if let Some(v) = self.partner_ended(tid) {
+            return v;
+        }
+        let Some(i) = self.slot_of_tid(tid).or_else(|| self.successor_ended(tid, now)) else {
             return ExitVerdict::NotSupervised;
         };
         let e = &mut self.entries[i];
@@ -230,6 +305,9 @@ impl SupTable {
                 #[cfg(feature = "driver-swap")]
                 {
                     e.swap_pending = false;
+                    if core::mem::take(&mut e.flipping) {
+                        e.partner = e.successor;
+                    }
                     e.successor = 0;
                 }
                 e.dead_tid = tid;
@@ -237,6 +315,7 @@ impl SupTable {
                 e.died_at = now;
                 e.recorded = false;
                 e.children = 0;
+                e.at_work = false;
                 if e.restart == SupRestart::No {
                     // Left unrecorded so the flight recorder sees a driver that is gone for good.
                     e.state = SupState::Exited;
@@ -256,6 +335,7 @@ impl SupTable {
     }
 
     fn failed(e: &mut SupEntry, i: usize, now: u64, policy: SupPolicy) -> ExitVerdict {
+        e.waits_since = None;
         if let Some(attempt) = policy.charge_restart(&mut e.window, &mut e.window_n, now) {
             e.restarts = e.restarts.saturating_add(1);
             e.state = SupState::Restarting;
@@ -270,6 +350,19 @@ impl SupTable {
             e.recorded = false;
             ExitVerdict::GiveUp { slot: i, restarts: e.restarts }
         }
+    }
+
+    /// The successor's reservation is refused only for what threads that are gone ran ahead of their rate. That is over within their
+    /// period, so it spends no restart and no cooldown. When to ask again: after as long as it has waited already. `None` once it has
+    /// waited for a cooldown: it is a refusal like another then ([`Self::respawn_refused`]).
+    pub fn respawn_waits(&mut self, slot: usize, now: u64, policy: SupPolicy) -> Option<u64> {
+        let e = self.entries.get_mut(slot).filter(|e| e.state == SupState::Restarting && e.tid == 0)?;
+        let waited = now.saturating_sub(*e.waits_since.get_or_insert(now));
+        if waited >= policy.cooldown {
+            return None;
+        }
+        e.not_before = now + waited.max(policy.cooldown / 200).max(1).min(policy.cooldown - waited);
+        Some(e.not_before)
     }
 
     /// `held` and `dead_tid` stay. `respawned_at` becomes `now`, so the next attempt keeps the cooldown.
@@ -307,7 +400,7 @@ impl SupTable {
         if parent == 0 {
             return None;
         }
-        let i = self.entries.iter().position(|e| e.state == SupState::Restarting && e.tid == 0 && e.dead_tid == parent)?;
+        let i = self.entries.iter().position(|e| e.state == SupState::Restarting && e.tid == 0 && e.follows(parent))?;
         self.entries[i].children = self.entries[i].children.saturating_sub(1);
         Some(i)
     }
@@ -332,6 +425,12 @@ impl SupTable {
                 e.state = SupState::Serving;
                 e.tid = heir;
                 e.respawned_at = now;
+                e.waits_since = None;
+                e.at_work = false;
+                #[cfg(feature = "driver-swap")]
+                {
+                    e.partner = 0;
+                }
                 true
             }
             _ => false,
@@ -366,6 +465,100 @@ impl SupTable {
 
     pub fn entry(&self, slot: usize) -> Option<SupEntry> {
         self.entries.get(slot).copied().filter(|e| e.state != SupState::Free)
+    }
+}
+
+/// What the supervisor task was at when it died ([`SupTable::work_broken`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Broken {
+    /// A restart. It counts as one refused.
+    Restart(ExitVerdict),
+    /// A swap that had given nothing away. It is over: the old task serves on, `successor` (0 is none) is to be stopped.
+    #[cfg(feature = "driver-swap")]
+    Swap { old: u32, successor: u32 },
+    /// A swap at its flip. Either task may serve: both are to be stopped, and their end is one death of the entry.
+    #[cfg(feature = "driver-swap")]
+    Flip { old: u32, successor: u32 },
+}
+
+impl SupTable {
+    /// The supervisor task turns to `slot`, whose restart is due or whose swap was asked for.
+    pub fn work_began(&mut self, slot: usize) {
+        if let Some(e) = self.entries.get_mut(slot) {
+            e.at_work = true;
+        }
+    }
+
+    pub fn work_over(&mut self, slot: usize) {
+        if let Some(e) = self.entries.get_mut(slot) {
+            e.at_work = false;
+        }
+    }
+
+    /// The supervisor task died, and the one made after it asks what the dead one left half done, until `None`. The rest of the table is
+    /// as good as before. What ended it is not simply tried again: such a restart spends its own entry's budget, which is over before the
+    /// supervisor's, and a swap is given up.
+    ///
+    /// Mutants `broken-restart-uncharged`, `broken-swap-tried-again`, `broken-flip-called-off`.
+    pub fn work_broken(&mut self, now: u64, policy: SupPolicy) -> Option<Broken> {
+        while let Some(slot) = self.entries.iter().position(|e| e.at_work) {
+            let e = &mut self.entries[slot];
+            e.at_work = false;
+            if e.state == SupState::Restarting && e.tid == 0 {
+                return Some(Broken::Restart(self.respawn_refused(slot, now, policy)));
+            }
+            #[cfg(feature = "driver-swap")]
+            if e.state == SupState::Serving && (e.swap_pending || e.successor != 0) {
+                let old = e.tid;
+                if e.flipping {
+                    return Some(Broken::Flip { old, successor: e.successor });
+                }
+                return Some(Broken::Swap { old, successor: self.swap_abort(slot) });
+            }
+        }
+        None
+    }
+}
+
+/// What follows the end of the supervisor task itself ([`OwnRestarts::ended`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnEnd {
+    /// Another one goes on with the table.
+    Again,
+    /// Its restarts are spent. One more, which touches no driver and only ends the machine's work.
+    Last,
+    /// That one ended too.
+    Over,
+}
+
+/// The restarts of the supervisor task itself, under the policy of what it supervises.
+pub struct OwnRestarts {
+    window: [u64; SUP_BURST_MAX],
+    window_n: u8,
+    last: bool,
+}
+
+impl OwnRestarts {
+    pub const fn new() -> Self {
+        OwnRestarts { window: [0; SUP_BURST_MAX], window_n: 0, last: false }
+    }
+
+    /// Mutant `supervisor-last-for-ever`.
+    pub fn ended(&mut self, now: u64, policy: SupPolicy) -> OwnEnd {
+        if self.last {
+            return OwnEnd::Over;
+        }
+        if policy.charge_restart(&mut self.window, &mut self.window_n, now).is_some() {
+            return OwnEnd::Again;
+        }
+        self.last = true;
+        OwnEnd::Last
+    }
+}
+
+impl Default for OwnRestarts {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -436,10 +629,21 @@ impl SupTable {
         }
     }
 
+    /// The endpoints go to the successor next. `false` when either task of the swap has ended.
+    pub fn swap_flip(&mut self, slot: usize) -> bool {
+        match self.entries.get_mut(slot) {
+            Some(e) if e.state == SupState::Serving && e.tid != 0 && e.successor != 0 => {
+                e.flipping = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// The old task is no longer supervised, so its end starts no restart. The budget stays.
     pub fn swap_commit(&mut self, slot: usize, now: u64) -> Option<(u32, u32)> {
         let e = self.entries.get_mut(slot)?;
-        if e.state != SupState::Serving || e.successor == 0 || e.tid == 0 {
+        if e.state != SupState::Serving || e.successor == 0 || e.tid == 0 || !core::mem::take(&mut e.flipping) {
             return None;
         }
         let (old, new) = (e.tid, e.successor);
@@ -454,9 +658,45 @@ impl SupTable {
         match self.entries.get_mut(slot) {
             Some(e) => {
                 e.swap_pending = false;
+                e.flipping = false;
                 core::mem::take(&mut e.successor)
             }
             None => 0,
+        }
+    }
+}
+
+/// The one time limit of a swap, from its start: whatever it waits for waits against the same one, as other drivers' restarts wait
+/// behind it.
+///
+/// Mutant `swap-waits-on`.
+#[cfg(feature = "driver-swap")]
+#[derive(Clone, Copy)]
+pub struct SwapLimit {
+    began: u64,
+    limit: u64,
+}
+
+#[cfg(feature = "driver-swap")]
+impl SwapLimit {
+    pub const fn begin(now: u64, limit: u64) -> Self {
+        Self { began: now, limit }
+    }
+
+    pub const fn half_gone(&self, now: u64) -> bool {
+        now.saturating_sub(self.began) > self.limit / 2
+    }
+
+    /// Look until `look` answers, with a `nap` between looks. One look at least; `None` once the time is over.
+    pub fn wait<T>(&self, now: impl Fn() -> u64, nap: impl Fn(), mut look: impl FnMut() -> Option<T>) -> Option<T> {
+        loop {
+            if let Some(found) = look() {
+                return Some(found);
+            }
+            if now().saturating_sub(self.began) >= self.limit {
+                return None;
+            }
+            nap();
         }
     }
 }
@@ -468,6 +708,25 @@ impl Default for SupTable {
 }
 
 static SUPERVISOR: SpinLock<SupTable> = SpinLock::new(SupTable::new());
+
+static OWN_RESTARTS: SpinLock<OwnRestarts> = SpinLock::new(OwnRestarts::new());
+
+/// The supervisor task has ended.
+pub fn sup_own_end(now: u64, policy: SupPolicy) -> OwnEnd {
+    OWN_RESTARTS.lock().ended(now, policy)
+}
+
+pub fn sup_work_began(slot: usize) {
+    SUPERVISOR.lock().work_began(slot)
+}
+
+pub fn sup_work_over(slot: usize) {
+    SUPERVISOR.lock().work_over(slot)
+}
+
+pub fn sup_work_broken(now: u64, policy: SupPolicy) -> Option<Broken> {
+    SUPERVISOR.lock().work_broken(now, policy)
+}
 
 pub fn sup_note_started(tid: u32, image: &[u8]) -> Option<usize> {
     SUPERVISOR.lock().note_started(tid, image)
@@ -483,6 +742,10 @@ pub fn sup_retire(tid: u32) -> bool {
 
 pub fn sup_respawn_refused(slot: usize, now: u64, policy: SupPolicy) -> ExitVerdict {
     SUPERVISOR.lock().respawn_refused(slot, now, policy)
+}
+
+pub fn sup_respawn_waits(slot: usize, now: u64, policy: SupPolicy) -> Option<u64> {
+    SUPERVISOR.lock().respawn_waits(slot, now, policy)
 }
 
 pub fn sup_set_restart(slot: usize, restart: SupRestart) -> bool {
@@ -569,9 +832,46 @@ pub fn sup_swap_begin(slot: usize, successor: u32) -> bool {
     SUPERVISOR.lock().swap_begin(slot, successor)
 }
 
+/// How the flip of a swap ended ([`sup_swap_flip`]).
 #[cfg(feature = "driver-swap")]
-pub fn sup_swap_commit(slot: usize, now: u64) -> Option<(u32, u32)> {
-    SUPERVISOR.lock().swap_commit(slot, now)
+#[derive(Debug, PartialEq, Eq)]
+pub enum Flip<E> {
+    /// The successor is the entry's task and serves this many endpoints.
+    Done(usize),
+    /// The old task is still the entry's and serves on: `rebind` refused, or the successor had ended before it (`None`).
+    Back(Option<E>),
+    /// The entry's task ended and was charged as after any death. What the other one still serves has nobody behind it.
+    Lost { restarts: bool },
+}
+
+/// The flip: `rebind` gives the successor the endpoints, then it is the entry's task. A death at any moment is seen here or by
+/// [`SupTable::on_exit`], as both hold the table.
+///
+/// Mutant `swap-flip-unmarked`.
+#[cfg(feature = "driver-swap")]
+pub fn sup_swap_flip<E>(slot: usize, now: impl Fn() -> u64, rebind: impl FnOnce() -> Result<usize, E>) -> Flip<E> {
+    let begun = SUPERVISOR.lock().swap_flip(slot);
+    let back = if begun {
+        match rebind() {
+            Ok(n) => {
+                let done = SUPERVISOR.lock().swap_commit(slot, now());
+                if done.is_some() {
+                    return Flip::Done(n);
+                }
+                None
+            }
+            Err(e) => {
+                let stays = SUPERVISOR.lock().swap_abort(slot) != 0;
+                stays.then_some(Flip::Back(Some(e)))
+            }
+        }
+    } else {
+        let serves = SUPERVISOR.lock().entry(slot).is_some_and(|e| e.state == SupState::Serving);
+        serves.then_some(Flip::Back(None))
+    };
+    back.unwrap_or_else(|| Flip::Lost {
+        restarts: SUPERVISOR.lock().entry(slot).is_some_and(|e| e.state == SupState::Restarting),
+    })
 }
 
 #[cfg(feature = "driver-swap")]

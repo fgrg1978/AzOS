@@ -1564,10 +1564,16 @@ $(MALLOCBENCH_ELF_X86_64): $(call cargo_elf_deps,$(MALLOCBENCH_DIR)) userspace/r
 .PHONY: sdk sdk-check
 sdk: $(SDK_KEY_$(KCONFIG_ISA))
 
-# The SDK of an ISA is built when its sources or its configuration are newer than its key; the
-# builder compares the content key and builds nothing when it is the one it holds.
+# The SDK of an ISA is built when its sources are newer than its key, or when what it takes from the configuration
+# changes: another configuration may be an older file. The builder compares the content key and builds nothing when
+# it is the one it holds.
 define sdk_rule
-$(SDK_KEY_$(1)): $(SDK_SRC) $(SDK_KCONFIG_$(1)) $(SYSIMG_MODE)
+$(SDK_INPUTS_$(1)): $(SDK_KCONFIG_$(1)) FORCE
+	@mkdir -p $(SDK_DIR_$(1))
+	@$$(PYTHON) tools/build/sdk_cargo.py --isa $(1) --kconfig $(SDK_KCONFIG_$(1)) $(SDK_SHARED) --inputs > $$@.tmp \
+	  && { cmp -s $$@.tmp $$@ && rm -f $$@.tmp || mv -f $$@.tmp $$@; }
+
+$(SDK_KEY_$(1)): $(SDK_SRC) $(SDK_INPUTS_$(1)) $(SYSIMG_MODE)
 	@mkdir -p $(SDK_DIR_$(1))
 	$$(PYTHON) tools/build/sdk_build.py --isa $(1) --kconfig $(SDK_KCONFIG_$(1)) --out $(SDK_DIR_$(1)) $(SDK_SHARED)
 endef

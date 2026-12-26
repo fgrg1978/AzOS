@@ -24,7 +24,7 @@ mod service;
 use azos_abi::cap::CapPerms;
 use azos_libsys as sys;
 use sys::input_map::EventRing;
-use azos_inspect_lib::{Inspector, WaitingUsb};
+use azos_inspect_lib::{Error as TreeError, Inspector, WaitingUsb};
 use azos_login::{ended, status, LoginClient, LoginCall};
 use azos_term::MsgDesc;
 use input::Input;
@@ -93,6 +93,10 @@ impl azos_login::Transport for Ep {
 const GATE_TRIES: u32 = 20_000;
 
 impl Gate for LoginGate {
+    fn code_place(&self) -> azos_login::CodePlace {
+        azos_login::CodePlace { screen: azos_limits::HMI_TRUSTED_PLANE, wired: azos_limits::UART_CONSOLE_WIRED }
+    }
+
     fn state(&mut self) -> u32 {
         service::gate_state(self.right, |ep| {
             for _ in 0..GATE_TRIES {
@@ -121,21 +125,25 @@ impl Gate for LoginGate {
         matches!(LoginClient::new(Ep(ep)).end(), Ok(ended::OK))
     }
 
-    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Result<Option<WaitingUsb>, TreeError> {
         if !azos_limits::USB_APPROVE {
-            return None;
+            return Ok(None);
         }
         if self.tree.is_none() {
             self.tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok().and_then(|m| Inspector::from_words(m, None).ok());
         }
-        self.tree.as_mut()?.waiting_usb(past, ports)
+        self.tree.as_mut().ok_or(TreeError::BadRegion)?.waiting_usb(past, ports)
     }
 
     fn answer_usb(&mut self, user: [u64; azos_login::NAME_WORDS], credential: [u64; azos_login::CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32 {
         let LoginRight::Held(ep) = self.right else { return status::NOT_READY };
         let mut c = LoginClient::new(Ep(ep));
         let said = if yes { c.allow_usb(user, credential, claim) } else { c.refuse_usb(user, credential, claim) };
-        said.unwrap_or(status::NOT_NOW)
+        said.unwrap_or_else(|e| match e {
+            // The call itself is refused then.
+            azos_idl::IdlError::Transport(why) if why == -(azos_abi::error::Status::Contained as isize) => status::CONTAINED,
+            _ => status::NOT_NOW,
+        })
     }
 
     fn ssh_key(&mut self, user: [u64; azos_login::NAME_WORDS], credential: [u64; azos_login::CREDENTIAL_WORDS], act: u32, key: [u64; azos_login::KEY_WORDS]) -> [u64; azos_login::KEY_REPLY_WORDS] {

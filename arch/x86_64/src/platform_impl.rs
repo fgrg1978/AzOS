@@ -26,6 +26,7 @@ impl ArchPlatform for X86_64 {
     const KERNEL_ROOT_SEPARATE: bool = false;
     /// The lower half of a 48-bit address.
     const DEVICE_REACH: usize = 1 << 47;
+    const RAM_MAP_REACH: usize = mmu::DIRECT_MAP_BYTES as usize;
     const ELF_MACHINE: u16 = 0x3e;
 
     // mov dword [at], 0; mov dword [0], 0

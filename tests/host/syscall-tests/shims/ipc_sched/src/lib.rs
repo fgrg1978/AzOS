@@ -9,6 +9,10 @@ pub fn wake_irq_leave() {}
 
 /// `irq_bind.rs` tells the freezer an interrupt reached a row: never frozen here.
 pub mod scheduler {
+    /// No task the endpoint layer knows has begun to exit.
+    pub fn slot_is_exiting(_idx: usize) -> bool {
+        false
+    }
     pub mod freezer {
         pub fn pending() -> bool {
             false
@@ -162,7 +166,12 @@ static PORT_TIMED_WAKES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec:
 pub mod group {
     pub fn lead_of_idx(idx: usize) -> u32 { syscall_test_sched::group::shim_leader_of(cap_test_sched::tid_at_slot(idx)).unwrap_or(0) }
     pub fn any_groups() -> bool { syscall_test_sched::group::any_groups() }
-    pub fn proc_of(_idx: usize, tid: u32) -> u32 { tid }
+    pub fn proc_of(idx: usize, tid: u32) -> u32 {
+        match lead_of_idx(idx) {
+            0 => proc_tid(tid),
+            lead => lead,
+        }
+    }
     pub fn proc_tid(tid: u32) -> u32 { syscall_test_sched::group::proc_tid(tid) }
     pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool { syscall_test_sched::group::any_member(leader, f) }
     pub fn live_members(_leader: u32) -> u32 { 1 }
@@ -187,6 +196,11 @@ pub fn task_domain(idx: usize) -> u32 {
 
 pub fn domain_shared(_tid: u32) -> bool {
     false
+}
+
+/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here.
+pub fn domain_of_tid(tid: u32) -> u32 {
+    idx_for_tid(tid).map_or(domain::NONE, task_domain)
 }
 
 /// A TID no slot holds is keyed by the TID itself. Tests name tasks they never register.

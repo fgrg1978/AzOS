@@ -9,6 +9,22 @@ pub mod pager {
     pub use crate::page_backing::*;
 }
 
+/// What the kernel heap says is free: no limit, until the thread's test sets one.
+pub mod kheap {
+    use std::cell::Cell;
+
+    std::thread_local!(static FREE: Cell<(usize, usize)> = const { Cell::new((usize::MAX, 0)) });
+
+    pub fn free() -> usize {
+        let (free, falls) = FREE.get();
+        FREE.set((free - falls, falls));
+        free
+    }
+
+    /// `falls`: bytes less at each question, as when somebody else takes them.
+    pub fn set_free(bytes: usize, falls: usize) { FREE.set((bytes, falls)); }
+}
+
 pub mod cache {
     use core::marker::PhantomData;
     use core::sync::atomic::{AtomicBool, Ordering};

@@ -17,7 +17,7 @@
 //! | `endpoint-grant-transfer-server-only` | a ring-3 row that does not serve a task-hosted endpoint holding a grant on it with `DUP` or `TRANSFER`: whoever holds `DUP` on an unbadged endpoint capability can mint any badge, so only the server may hold the unbadged right |
 //! | `decision-records-readers` | a grant on the decision server's endpoint (`endpoint.decisions`) or its proxy (`endpoint.rpc-decisions`) by any row but the server, the readers named here and the rows of the auditor role: whoever may call it reads every Domain's decisions |
 //! | `record-objects-designated-rows` | a grant on one of the kernel's record objects (`MemObj klog.ring`, `klog.ack`, `klog.sec`) by any row but the one designated for it: the log sink (`LOGD.ELF`) for the record region and its page, the decision server (`DECISD.ELF`) and the rows of the auditor role for the security ring alone |
-//! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session ops outside the SSH server and the login service |
+//! | `keys-grant-masked` | a `keys` grant with no op mask, or with the session and console login ops outside the SSH server and the login service |
 //! | `safety-read-device-not-ring3` | a ring-3 row holding the registers or the line (`mmio.<selector>`, `irq.<selector>`, `irqs.<selector>`) of a device whose driver a safety decision reads ([`placement::safety_read_device`](crate::placement::safety_read_device)) |
 //! | `linux-row-native-only` | a row of a non-native class (a personality process) that acts as an agent |
 //! | `projection-endpoint-reserved` | a grant on a projection endpoint (`endpoint.proj-*`) |
@@ -32,6 +32,8 @@
 //! | `device-allow-not-on-certifiable` | a `[device_allow.NAME]` row in a build without Kconfig `TOPOLOGY_DEVICE_ALLOW` (certifiable, separation static, confidential): no function there may master the bus unconfined |
 //! | `net-grant-stays` | a network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`: the authority stays in the row it was given to |
 //! | `trace-readers` | a trace grant (`kind = "log"`) that reads past the holder's own Domain, the whole machine's (`trace`) or another row's (`trace.<ROW>`), by any row but the tracing tool: a reader of a trace sees each task's syscalls with their arguments |
+//! | `ssh-row-starts-no-shell` | a grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF`: those images hold rights the server's users do not have, and the kernel asks who came in only of what the server starts itself |
+//! | `root-directory-named-rows` | a grant on `/` by any row but the ones named here, each with its reason: every other program reads its own directories and what it is lent |
 //!
 //! An exception lives in this table, in the kernel image. A topology file cannot add one. It excuses those grants of that holder from that rule only.
 //! A role (`auditor = true`) is the topology's word. A package row takes it only under a signer the owner certified, before this table. A row cannot vouch for itself.
@@ -245,10 +247,12 @@ fn bus_actuator_outside_actuation_row(_: &Env, t: &Topology<'_>, row: &TaskSpec<
 
 /// `login_report` and `login_grant` (ops 12 and 13 of `keys`, bit n = op n:
 /// `azos_devif::keys::op`, held to these by `tests/host/topology-tests`), and
-/// `login_drop` (op 14). `first_user`, `ssh_key` and `device_answer` (ops 18 to 20) are the login service's alone.
-const KEYS_SESSION_OPS: u64 = 1 << 12 | 1 << 13;
+/// `login_drop` (op 14). `login_confirm` (op 24) is the SSH server's too. `login`, `first_user`, `ssh_key` and `device_answer` (ops 11 and 18 to 20) are the login service's alone, but
+/// for `device_answer` in a build whose SSH server takes it (Kconfig `SSHD_USB_APPROVE`).
+const KEYS_SESSION_OPS: u64 = 1 << 12 | 1 << 13 | 1 << 24;
 const KEYS_DROP_OP: u64 = 1 << 14;
-const KEYS_CONSOLE_OPS: u64 = 1 << 18 | 1 << 19 | 1 << 20;
+const KEYS_CONSOLE_OPS: u64 = 1 << 11 | 1 << 18 | 1 << 19 | 1 << 20;
+const KEYS_DEVICE_OP: u64 = 1 << 20;
 
 /// A `keys` grant with no op mask is every op, the ones that start a session as
 /// a user among them; the session ops are held by the images that run one.
@@ -256,11 +260,18 @@ fn keys_grant_masked(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec
     if c.kind != CapKind::Endpoint || c.target.as_str() != "keys" {
         return false;
     }
-    let name = row.name.as_bytes();
-    let sshd = name == crate::builder::TASK_SSHD_IMAGE;
-    let logind = name == crate::builder::TASK_LOGIND_IMAGE;
-    c.ops == 0 || (c.ops & KEYS_SESSION_OPS != 0 && !sshd) || (c.ops & KEYS_DROP_OP != 0 && !sshd && !logind)
-        || (c.ops & KEYS_CONSOLE_OPS != 0 && !logind)
+    !keys_ops_fit(row.name.as_bytes(), c.ops, azos_limits::SSHD_USB_APPROVE)
+}
+
+/// May the row of `image` hold `keys` with these ops? `ssh_answers`: the SSH server takes an administrator's answer about a USB device.
+pub fn keys_ops_fit(image: &[u8], ops: u64, ssh_answers: bool) -> bool {
+    let sshd = image == crate::builder::TASK_SSHD_IMAGE;
+    let logind = image == crate::builder::TASK_LOGIND_IMAGE;
+    let console = ops & KEYS_CONSOLE_OPS;
+    ops != 0
+        && (ops & KEYS_SESSION_OPS == 0 || sshd)
+        && (ops & KEYS_DROP_OP == 0 || sshd || logind)
+        && (console == 0 || logind || sshd && ssh_answers && console == KEYS_DEVICE_OP)
 }
 
 /// A row of a non-native class: a personality process (`abi` other than
@@ -496,9 +507,9 @@ fn safety_read_device_not_ring3(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, 
         && !cfg!(feature = "safety-read-neverallow-canary")
 }
 
-/// The SSH server listens only where a login can be authenticated: a signed
-/// topology starts its row only when it enrols a user (`[login.NAME]`), or in a
-/// build whose own first user sets a key at the console (`CONSOLE_FIRST_USER`).
+/// The SSH server may ship with no key only where its port stays closed until an
+/// administrator adds one: at the console (`CONSOLE_FIRST_USER`). In any other
+/// build a signed topology that starts its row enrols a user (`[login.NAME]`).
 /// The built-in topology enrols nobody and is not refused; the server itself
 /// leaves its port closed while nobody has a key.
 fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _: &CapSpec<'_>) -> bool {
@@ -509,6 +520,44 @@ fn ssh_row_starts_without_login(_: &Env, t: &Topology<'_>, row: &TaskSpec<'_>, _
         && !azos_limits::CONSOLE_FIRST_USER
         && !cfg!(feature = "sshd-open-canary")
 }
+
+/// What the SSH server never starts: the shell's own grants start the power tool, and the login service's open a session at the
+/// console, so a user let in by key would reach either past [`builder::SSH_ADMIN_IMAGES`](crate::builder::SSH_ADMIN_IMAGES).
+const NOT_OVER_SSH: [&[u8]; 2] = [crate::builder::TASK_SH_IMAGE, crate::builder::TASK_LOGIND_IMAGE];
+
+fn ssh_row_starts_a_shell(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    row.name.as_bytes() == crate::builder::TASK_SSHD_IMAGE && c.kind == CapKind::Node && NOT_OVER_SSH.contains(&c.target.as_bytes())
+}
+
+/// The root directory, however many slashes spell it.
+fn root_directory_held(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    let path = c.target.as_bytes();
+    c.kind == CapKind::Node && !path.is_empty() && path.iter().all(|&b| b == b'/')
+}
+
+const fn holds_the_root(row: &'static str, reason: &'static str) -> Exception {
+    Exception { holder: Holder::Row(row), permits: &[Permit { kind: CapKind::Node, target: "/" }], reason }
+}
+
+/// The rows that read from `/` down. A row leaves this list when its program gets the files and folders a person names from
+/// whoever starts it.
+const ROOT_ROWS: &[Exception] = &[
+    holds_the_root("SH.ELF", "the shell opens every path a person types, and lends from it"),
+    holds_the_root("COREUTIL.ELF", "its commands take folders of two volumes, and / itself, by name"),
+    holds_the_root("TOOLBOX.ELF", "ls lists any folder a person names, / among them"),
+    holds_the_root("CAT.ELF", "it opens the files its arguments name"),
+    holds_the_root("UUTILS.ELF", "its cat opens the files its arguments name"),
+    holds_the_root("RG.ELF", "it searches beneath any folder a person names"),
+    holds_the_root("FD.ELF", "it searches beneath any folder a person names"),
+    holds_the_root("KIBI.ELF", "the editor opens the file its argument names"),
+    holds_the_root("autorun", "it hosts the program CONFIG.INI names, whose files are not known here"),
+    #[cfg(feature = "ipc-endpoint-canary")]
+    holds_the_root("ABICHILD.ELF", "a child of the conformance tests opens the files they made"),
+    #[cfg(feature = "linux-abi-test")]
+    holds_the_root("LXHELLO.ELF", "a POSIX test program resolves its paths from /"),
+    #[cfg(feature = "linux-threads-test")]
+    holds_the_root("LXTHR.ELF", "a POSIX test program resolves its paths from /"),
+];
 
 /// The rows that actuate: the holders the rule on actuation grants excuses. What an "actuation row" is, for every rule that
 /// says so.
@@ -550,7 +599,7 @@ const ACTUATION_ROWS: &[Exception] = &[
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 27] = [
+pub const RULES: [Rule; 29] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -670,7 +719,7 @@ pub const RULES: [Rule; 27] = [
     },
     Rule {
         id: "keys-grant-masked",
-        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, login_drop the SSH server's and the login service's, and first_user, ssh_key and device_answer the login service's alone",
+        text: "no row holds `keys` with every op (no ops mask); login_report and login_grant, which start a session as any listed user, are the SSH server's alone, login_drop the SSH server's and the login service's, and login, first_user, ssh_key and device_answer the login service's alone, but for device_answer of the SSH server with SSHD_USB_APPROVE",
         always: false,
         exceptions: &[],
         breaks: keys_grant_masked,
@@ -779,7 +828,7 @@ pub const RULES: [Rule; 27] = [
     },
     Rule {
         id: "ssh-row-needs-login",
-        text: "a signed topology starts the row of SSHD.ELF only with at least one [login.NAME] row, unless the device's own first user can set a key (CONSOLE_FIRST_USER): an open port with nobody to authenticate is not a door",
+        text: "a signed topology starts the row of SSHD.ELF with no key (no [login.NAME] row) only in a build whose SSH port stays closed until an administrator adds a public key at the console (CONSOLE_FIRST_USER)",
         always: true,
         exceptions: &[],
         breaks: ssh_row_starts_without_login,
@@ -947,6 +996,24 @@ pub const RULES: [Rule; 27] = [
             reason: "the tracing tool is the one reader of the machine's rings and sets what they record",
         }],
         breaks: trace_past_own_domain,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "ssh-row-starts-no-shell",
+        text: "the row of SSHD.ELF holds no grant on SH.ELF or LOGIND.ELF: what the shell and the login service may start or open is not for whoever comes in by key",
+        always: true,
+        exceptions: &[],
+        breaks: ssh_row_starts_a_shell,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "root-directory-named-rows",
+        text: "no row but the ones this table names holds the root directory: a program reads its own directories and what it is lent",
+        always: true,
+        exceptions: ROOT_ROWS,
+        breaks: root_directory_held,
         table_breaks: None,
         row_breaks: None,
     },

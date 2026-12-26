@@ -157,6 +157,7 @@ crate::use azos_hwbus_match::pattern
 crate::use bus::PeerRefusal	
 crate::use bus::{ Access, AddError, Binding, Bus, Drivers, Event, Handle, MemoryCheck, Part, PartRefusal, ProbeError, Rules, Sink, Slot, State, UnbindError, WindowRefusal, MAX_DEVICES}	
 crate::use bus::{BLOCK_FRAMES, HOLDERS, LINKS}	
+crate::use device::ClassCode	
 crate::use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, MESSAGE_RANGES, NAME_LEN, WINDOWS}	
 crate::use masters::{dt_role, DtRole}	
 crate::use pattern::{Pattern, ANY}	
@@ -175,6 +176,7 @@ device::enum BusKind/Acpi
 device::enum BusKind/Dt	
 device::enum BusKind/Pci	
 device::enum BusKind/VirtioMmio	
+device::field ClassCode.0	&'a Device
 device::field Device.base	u64
 device::field Device.config	Option<u64>
 device::field Device.dma_coherent	bool
@@ -228,6 +230,8 @@ device::fn Device::with_window	fn with_window(mut self, base: u64, size: u64) ->
 device::fn Name::as_str	fn as_str(&self) -> &str
 device::fn Name::new	fn new(s: &str) -> Self
 device::impl impl core::fmt::Debug for Name	
+device::impl impl core::fmt::Display for ClassCode<'_>	
+device::struct ClassCode	struct ClassCode<'a>
 device::struct Device	struct Device @opaque
 device::struct Name	struct Name @opaque
 device::struct PciId	struct PciId

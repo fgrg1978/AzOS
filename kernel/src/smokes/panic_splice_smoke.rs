@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `canary=panic-splice-fatal` is a mode, not a canary: the culprit reads its own slot's unmapped stack guard page, so the `[FATAL]` halt is judged. Same quiesce (`panic::halt_begin`) on every ISA.
 //! `canary=panic-nested` is a mode too: the handler panics once more inside its report, after the hart/task line ([`panic_in_report`]). One line, no second report. `panic-nested-report` runs the report again.
+//! `canary=panic-in-boot-hold` and `canary=panic-in-hold` are modes: a panic inside a UART hold, alone on the console ([`panic_in_hold`]).
 
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -25,12 +26,19 @@ static MASKED: AtomicU32 = AtomicU32::new(0);
 
 /// Create the flooder and the culprit.
 pub fn spawn() {
+    if canary!("panic-in-boot-hold") {
+        panic_in_hold(0);
+    }
+    let alone = canary!("panic-in-hold");
+    azos_sched::task_create_affinity("splice-panic", if alone { panic_in_hold } else { culprit_task }, 0,
+        azos_sched::DEFAULT_PRIORITY, CULPRIT_HART);
+    if alone {
+        return;
+    }
     azos_sched::task_create_affinity("splice-flood", flood_task, 0,
         azos_sched::DEFAULT_PRIORITY, FLOOD_HART);
     azos_sched::task_create_affinity("splice-masked", masked_task, 0,
         azos_sched::DEFAULT_PRIORITY, MASKED_HART);
-    azos_sched::task_create_affinity("splice-panic", culprit_task, 0,
-        azos_sched::DEFAULT_PRIORITY, CULPRIT_HART);
     kprintln!("[PANIC-SPLICE] flooder on cpu {}, masked flooder on cpu {}, culprit on cpu {}",
         FLOOD_HART, MASKED_HART, CULPRIT_HART);
 }
@@ -113,6 +121,19 @@ fn culprit_task(_: usize) {
     }
     if *g == 0 {
         panic!("panic-splice-smoke: deliberate panic while another CPU floods the console");
+    }
+}
+
+fn panic_in_hold(_: usize) {
+    azos_config::CFG_PANIC_REBOOT_DELAY_MS.store(200, Ordering::Release);
+    let _held = azos_console::uart::acquire();
+    panic!("panic-splice-smoke: a panic inside a console hold");
+}
+
+/// A kernel line once the console claim is released, as the crash log's file system prints. Only in the two hold modes.
+pub fn line_after_claim() {
+    if canary!("panic-in-boot-hold") || canary!("panic-in-hold") {
+        kprintln!("[PANIC-SPLICE] a kernel line after the claim");
     }
 }
 

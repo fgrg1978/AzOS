@@ -20,11 +20,11 @@ use super::*;
 pub enum IoRingCapError {
     /// Capability dereference failed (stale / wrong kind / missing perms).
     Cap(crate::cap::CapError),
-    /// Out of memory or no free ring slot.
+    /// No pages for the ring, or its Domain may be charged no more.
     NoMem,
     /// Ring doesn't exist or has been destroyed.
     Closed,
-    /// Cap-table slot table is full — the ring was rolled back.
+    /// The ring table has no place for the owner, or its cap table is full and the ring was rolled back.
     Full,
     /// Underlying `io_ring_submit` returned a negative status; see
     /// [`IO_ERR_INVALID_PARAM`] / [`IO_ERR_NO_OPS`].
@@ -60,7 +60,7 @@ pub fn io_ring_create_cap(
 /// [`io_ring_name`] nobody else can find it, so the caller maps and records it ([`io_ring_record_user_va`]) with no destroy under it.
 /// [`io_ring_destroy_mapped_created`] undoes it.
 pub fn io_ring_create_unnamed(tid: u32, geo: &Geometry) -> Result<(u32, u64, u32), IoRingCapError> {
-    create_core(tid as usize, geo).map(|(r, phys, epoch)| (r, phys as u64, epoch)).ok_or(IoRingCapError::NoMem)
+    create_core(tid as usize, geo).map(|(r, phys, epoch)| (r, phys as u64, epoch))
 }
 
 /// Mint the `Cap<IoRing>` of ring `r` into `tid`'s table: from here any thread of its process can destroy the ring.

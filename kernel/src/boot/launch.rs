@@ -50,13 +50,28 @@ static UNSTARTABLE: [AtomicU64; WORDS] = {
     [NONE; WORDS]
 };
 
-pub(crate) fn mark_unstartable(row: usize) {
-    if let Some(w) = UNSTARTABLE.get(row / 64) {
+/// Rows with nothing to do on this boot: left out of the plan, and no fault.
+static UNNEEDED: [AtomicU64; WORDS] = {
+    const NONE: AtomicU64 = AtomicU64::new(0);
+    [NONE; WORDS]
+};
+
+fn leave_out(marks: &[AtomicU64; WORDS], row: usize) {
+    if let Some(w) = marks.get(row / 64) {
         w.fetch_or(1 << (row % 64), Ordering::Release);
     }
     // The plan the manager reads says so before it runs.
     #[cfg(feature = "inspect")]
-    super::inspect_views::component_unstartable(row);
+    super::inspect_views::component_left_out(row);
+}
+
+pub(crate) fn mark_unstartable(row: usize) {
+    leave_out(&UNSTARTABLE, row);
+}
+
+#[cfg(feature = "hv")]
+pub(crate) fn mark_unneeded(row: usize) {
+    leave_out(&UNNEEDED, row);
 }
 
 /// The image of a row the manager would start is not on the volume. The row is left out of the plan and the miss is recorded.
@@ -103,6 +118,10 @@ fn image_missing(i: usize, row: &azos_topology::TaskSpec<'_>) {
 
 pub(crate) fn row_startable(row: usize) -> bool {
     UNSTARTABLE.get(row / 64).is_none_or(|w| w.load(Ordering::Acquire) & (1 << (row % 64)) == 0)
+}
+
+pub(crate) fn row_unneeded(row: usize) -> bool {
+    UNNEEDED.get(row / 64).is_some_and(|w| w.load(Ordering::Acquire) & (1 << (row % 64)) != 0)
 }
 
 pub(crate) fn is_component_manager(r: &azos_topology::TaskSpec) -> bool {
@@ -245,6 +264,7 @@ fn start_manager(row: &azos_topology::TaskSpec) -> FirstStart {
 }
 
 pub(crate) fn boot_launch_task(_: usize) {
+    super::seed_hold::wait();
     if !azos_actuation::gate::gate_installed() {
         azos_records::kwarn!("[DRVLAUNCH] REFUSED: actuation gate is not installed -- \
                    refusing to start any ring-3 driver");
@@ -266,7 +286,7 @@ pub(crate) fn boot_launch_task(_: usize) {
     let mut manager = false;
     for_each_launch_row(topo, &mut |i, row| {
         manager |= is_component_manager(row);
-        if !azos_topology::builder::manager_starts(row) {
+        if !azos_topology::builder::manager_starts(row) || row_unneeded(i) {
             return;
         }
         // A packaged row runs from the staging volume, not from a same-named file on /fat.

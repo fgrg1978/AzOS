@@ -142,7 +142,7 @@ pub struct Snapshot {
     pub fb_count: u64,
     pub smp: Option<SmpInfo>,
     pub efi_seed: Option<EfiSeed>,
-    /// GPT GUIDs of the disk and the partition the kernel's file is on, as on the medium.
+    /// GPT GUIDs of the disk and the partition the kernel's file is on, as on the medium. Zero where the disk has none. `None`: it is on no disk.
     pub boot_part: Option<([u8; 16], [u8; 16])>,
     /// `(physical address, bytes)`, in the loader's order.
     pub modules: [(u64, u64); super::bootinfo::MAX_MODULES],
@@ -431,12 +431,17 @@ fn parse_modules<M: VirtMem>(m: &M, resp: u64, hhdm: u64, snap: &mut Snapshot) -
     Ok(())
 }
 
+/// `LIMINE_MEDIA_TYPE_TFTP`.
+const MEDIA_TYPE_TFTP: u32 = 2;
+
 /// `gpt_disk_uuid` and `gpt_part_uuid` of the kernel's file: response pointer at 8, then the fields at 64 and 80 of `limine_file`. Zero on a medium without a GPT.
+/// `None` for a file that came over the network (`media_type`, at 40). The loader does not tell a RAM disk from a disk.
 fn parse_boot_part<M: VirtMem>(m: &M, resp: u64) -> Option<([u8; 16], [u8; 16])> {
     let file = u64_at(m, resp.checked_add(8)?).filter(|&p| p != 0)?;
     let guid = |at: u64| -> Option<[u8; 16]> { m.read(file.checked_add(at)?, 16)?.try_into().ok() };
     let (disk, part) = (guid(64)?, guid(80)?);
-    (part != [0; 16]).then_some((disk, part))
+    let media_type = u32_at(m, file.checked_add(40)?)?;
+    (media_type != MEDIA_TYPE_TFTP).then_some((disk, part))
 }
 
 /// `len` bytes at physical `pa` through the loader's HHDM, only where the loader maps it.

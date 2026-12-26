@@ -172,6 +172,7 @@ pub fn within_slot<'a>(topo: &Topology<'a>, slot: &TaskSpec<'a>, row: &TaskSpec<
         && row.kmem_kib == slot.kmem_kib
         && row.principal == slot.principal
         && row.requests_apart == slot.requests_apart
+        && row.threads_apart == slot.threads_apart
         && row.security_boundary == slot.security_boundary
         && row.partition_id == slot.partition_id
         && row.time_protection == slot.time_protection

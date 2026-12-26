@@ -643,10 +643,24 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
+    for (table, kept) in [("MAX_PORTS", "PORT_RESERVED_SLOTS"), ("MAX_IO_RINGS", "IORING_RESERVED_SLOTS")] {
+        if let Some(places) = get_u64(cfg, table) {
+            let n = get_u64(cfg, kept).unwrap_or(1);
+            if n < 1 || 2 * n > places {
+                panic!("validation FAIL: {kept} ({n}) must be 1 or more and at most half of {table} ({places}).");
+            }
+        }
+    }
+
     if let Some(objs) = get_u64(cfg, "MAX_MEMOBJS") {
         if !(4..=4096).contains(&objs) {
             panic!("validation FAIL: MAX_MEMOBJS ({objs}) outside 4..=4096 \
                     (one task may own half; a Cap<Shm> packs the index in 12 bits).");
+        }
+        let kept = get_u64(cfg, "MEMOBJ_RESERVED_SLOTS").unwrap_or(1);
+        if kept < 1 || 2 * kept >= objs {
+            panic!("validation FAIL: MEMOBJ_RESERVED_SLOTS ({kept}) must be 1 or more and under half of MAX_MEMOBJS ({objs}): \
+                    the rest of the table is what programs share.");
         }
     }
 

@@ -517,6 +517,11 @@ impl VmTable {
     pub fn vcpus_used(&self) -> usize {
         self.vcpus_used
     }
+
+    /// vCPUs with a thread. A held one counts: its thread still looks for the end of the hold.
+    pub fn running(&self) -> u32 {
+        self.vcpus.iter().filter(|c| c.run_state() == RunState::Running).count() as u32
+    }
 }
 
 /// Just the `n`-th set bit of `mask`, counting from 0. Zero if `n` runs past the last.

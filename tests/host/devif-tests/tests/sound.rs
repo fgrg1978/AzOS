@@ -7,7 +7,7 @@ use azos_devif::outcome;
 use azos_devif::sound::{
     self, arena_rights, capture_reason, format_bit, sample_bytes, Arena, DoneQueue, Geometry, Info, Opened, Params, Period, Posted,
     ReadyQueue, Status, ARENA_BYTES_MAX, CHANNELS_MAX, DIR_CAPTURE, DIR_PLAYBACK, ENDPOINT, ENDPOINT_NAME, FMT_F32,
-    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, MIC_ADMITTED, MIC_ENDED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, MIC_OPEN_FAILED, NO_PERIOD,
+    FMT_S16, FMT_S24, FMT_S32, FORMATS_ALL, LIFE_RIGHTS, MIC_ADMITTED, MIC_ENDED, MIC_NO_GRANT, MIC_NO_INDICATOR, MIC_NO_REQUEST, MIC_OPEN_FAILED, NO_PERIOD,
     PERIODS_MAX, PERIODS_MIN, PERIOD_CANCELLED, PERIOD_END, PERIOD_FRAMES_MAX, PERIOD_FRAMES_MIN, PERIOD_XRUN,
     QUEUE_RIGHTS, RATE_HZ_MAX, RATE_HZ_MIN, SLOT_WORDS, STATE_OPEN, STATE_RUNNING,
 };
@@ -48,7 +48,7 @@ impl Sound for Dev {
         };
         self.open = Some((params, geo, ready.raw(), done.raw(), arena.raw()));
         self.state = STATE_OPEN;
-        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: 96 })
+        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: 96, life: Lent::dup(13, LIFE_RIGHTS) })
     }
     fn start(&mut self) -> Out<()> {
         self.log.push("start");
@@ -125,7 +125,7 @@ fn the_op_table_is_the_trait_and_only_open_is_once_only() {
         }
     }
     let open = SoundIdl::OPS[1];
-    assert_eq!((open.req_words, open.req_caps, open.rep_words, open.rep_caps), (8, 3, 4, 0));
+    assert_eq!((open.req_words, open.req_caps, open.rep_words, open.rep_caps), (8, 3, 5, 1));
     assert_eq!(SoundIdl::OPS[0].rep_words, 8, "info is the widest reply the message holds");
     assert!(SoundIdl::OPS[3].deadline_ns > 0, "a stop declares how fast it must be");
 }
@@ -143,7 +143,9 @@ fn open_lends_three_objects_and_answers_the_geometry() {
         Lent::<Arena>::dup(12, arena_rights(DIR_PLAYBACK)),
     );
     let got = c.open(stereo(), q, d, a, 0).unwrap();
-    assert_eq!(got, Out::ok(Opened { period_bytes: 480 * 4, latency_frames: 96 }));
+    assert_eq!((got.code, got.value.period_bytes, got.value.latency_frames), (outcome::OK, 480 * 4, 96));
+    assert_eq!(got.value.life.get().map(|c| c.raw()), Some(13), "the client's half of the stream's life");
+    assert_eq!(LIFE_RIGHTS, CapPerms::WRITE.bits() as u16, "nothing it can copy or give away");
     let r = *l.last.borrow();
     assert_eq!((r.n_words, r.n_caps), (8, 3));
     assert_eq!(r.words[0], header(SOUND_ID, 1, SoundIdl::OP_OPEN));
@@ -394,7 +396,7 @@ fn the_answers_have_the_words_they_declare() {
         assert_eq!(T::get(&mut r), v);
     }
     trip(stereo());
-    trip(Opened { period_bytes: 1_920, latency_frames: 7 });
+    trip(Opened { period_bytes: 1_920, latency_frames: 7, life: Lent::none() });
     trip(Status { state: STATE_RUNNING, xruns: u32::MAX, frames: u64::MAX });
     trip(Info { dirs: 3, formats: FORMATS_ALL, rate_hz: 96_000, channels: 8, period_frames_min: 16, period_frames_max: 16_384 });
 }

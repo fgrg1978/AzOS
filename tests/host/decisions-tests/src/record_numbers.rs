@@ -124,12 +124,22 @@ fn owned() -> Vec<Owned> {
 #[test]
 fn shared_numbers_are_pinned() {
     let mut pinned: BTreeMap<&str, Vec<(&str, u64)>> = BTreeMap::new();
+    let mut retired: Vec<(&str, u64)> = Vec::new();
     for l in TABLE.lines().filter(|l| l.starts_with('=')) {
         let f: Vec<&str> = l.split('\t').collect();
-        pinned.entry(f[1]).or_default().push((f[2], f[3].parse().unwrap()));
+        let n = f[3].parse().unwrap();
+        match f.get(4) {
+            None => pinned.entry(f[1]).or_default().push((f[2], n)),
+            Some(&"retired") => retired.push((f[1], n)),
+            Some(what) => panic!("{what}: {l}"),
+        }
     }
     let built: BTreeMap<&str, Vec<(&str, u64)>> = FAMILIES.iter().map(|&(name, all)| (name, all.to_vec())).collect();
     assert_eq!(built, pinned);
+    assert!(!retired.is_empty());
+    for (family, n) in retired {
+        assert!(built[family].iter().all(|&(_, used)| used != n), "{family}: {n} is given again");
+    }
 }
 
 #[test]
@@ -198,5 +208,5 @@ fn exec_row_names_every_number() {
 fn only_grants_admit() {
     use ExecBasis::*;
     assert!([Image, Package, OwnRow].iter().all(|b| b.admitted()));
-    assert!([NoGrant, Unbound, NotLinuxRow, NoRow, BelowSecFloor, ModuleUnlisted, ModuleFloor, ModuleUnconfirmed, OtherPrincipal, RowRefused].iter().all(|b| !b.admitted()));
+    assert!([NoGrant, Unbound, NotLinuxRow, NoRow, BelowSecFloor, ModuleUnlisted, ModuleFloor, ModuleUnconfirmed, OtherPrincipal, RowRefused, NotAdministrator, OrderRefused, NoPassphrase].iter().all(|b| !b.admitted()));
 }

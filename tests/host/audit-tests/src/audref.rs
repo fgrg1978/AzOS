@@ -189,7 +189,7 @@ impl Boot {
             value: tpm.anchor,
         };
         publish(&ring, 0, kind::ANCHOR, &a.encode());
-        let pass = Some(Pass::new(Sealer::new(Backend::TpmNv, tpm.anchor, nonce), 0, 0));
+        let pass = Some(Pass::new(Sealer::new(Backend::TpmNv, tpm.anchor, nonce), 0, &Kernel(&ring, 0, [0; CLASSES])));
         Boot { ring, now: 0, copied: [0; CLASSES], pass }
     }
 

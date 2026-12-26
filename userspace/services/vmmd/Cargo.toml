@@ -60,7 +60,7 @@ panic = "abort"
 # (tools/build/gen_userspace_kconfig.py -> make config, "Userspace programs").
 [package.metadata.azos]
 # On wherever the hypervisor core is built (`VMMD_ROW`,
-# crates/core/topology/src/builder.rs), and started there: with no
-# `[guest.NAME]` row it finds no `vm.0` and exits at once.
+# crates/core/topology/src/builder.rs), and started there when
+# a `[guest.NAME]` row is declared.
 default = "HV"
 start = "HV"

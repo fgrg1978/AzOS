@@ -78,6 +78,9 @@ static STAT_A2: JobStats = JobStats::new();
 static STAT_C: JobStats = JobStats::new();
 static X_IDX: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Many times the longest period booked here, which is as long as a booking that ended may still count.
+const DRAIN_MS: u64 = 1_000;
+
 fn us(us: u64) -> u64 {
     TIMER_FREQ.saturating_mul(us) / 1_000_000
 }
@@ -340,9 +343,7 @@ fn ctl_task(_: usize) {
         ns(STAT_C.resp.load(Ordering::Relaxed)), x_over, exhausted, shut, others));
     STOP.store(true, Ordering::Release);
     block_until(now() + ms(20));
-    while rt::draining() {
-        block_until(now() + ms(1));
-    }
+    let drained = rt::drained_within(ms(DRAIN_MS), || block_until(now() + ms(1)));
 
     // ── admit ──
     let mk = |prio| azos_sched::task_create_affinity("rt-adm", idle_holder, 0, prio, HART);
@@ -368,13 +369,13 @@ fn ctl_task(_: usize) {
     let r5 = rt::reserve(h5, r(1_000, 10_000, false));
     let (_, _, admitted, refused, arm_calls, arm_writes) = rt::stats();
     verdict("admit",
-        r1.is_ok() && probe && r2 == Err(Refusal::BandCap) && r3.is_ok() && r4 == Err(Refusal::NoRoom)
+        drained && r1.is_ok() && probe && r2 == Err(Refusal::BandCap) && r3.is_ok() && r4 == Err(Refusal::NoRoom)
             && r5.is_ok(),
         format_args!("hart_load_ppm={} band_load_ppm={} band60={:?} bandfill_us={}={:?} status={} \
-            nonband10of100ms={:?} nonband35of100ms={:?} nonband10of10ms={:?} admitted={} refused={}",
+            nonband10of100ms={:?} nonband35of100ms={:?} nonband10of10ms={:?} admitted={} refused={} drained={}",
             base.total_ppm, base.band_ppm, r1.map(|_| "ok"), fill_us, r2.map(|_| "ok"),
             r2.err().map_or(0, |e| -(e.status().code() as i32)), r3.map(|_| "ok"), r4.map(|_| "ok"), r5.map(|_| "ok"),
-            admitted, refused));
+            admitted, refused, drained));
     HOLD.store(false, Ordering::Release);
 
     ring3_check();

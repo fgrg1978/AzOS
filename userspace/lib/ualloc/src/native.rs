@@ -166,12 +166,4 @@ unsafe impl GlobalAlloc for UserAlloc {
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         self.with(|h| h.free(ptr, Some(layout.size())))
     }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = self.malloc(layout.size(), layout.align());
-        if !p.is_null() {
-            core::ptr::write_bytes(p, 0, layout.size());
-        }
-        p
-    }
 }

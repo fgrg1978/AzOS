@@ -36,7 +36,6 @@
 11	crates/core/abi/src/foreign.rs
 17	crates/core/caps/src/seccomp.rs
 3	crates/core/common/src/order.rs
-3	crates/core/common/src/wcet.rs
 5	crates/core/crypto/src/sha256.rs
 11	crates/core/crypto/src/sha256_blocks.rs
 4	crates/core/ipc/src/irq_bind.rs

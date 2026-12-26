@@ -140,6 +140,37 @@ impl Tracked {
     }
 }
 
+/// Longest wait for one driver, ms: a hung one holds the service, and the power key, no longer. As long as a system suspend
+/// waits for it, and well inside the time a press is good for.
+pub const ANSWER_MS: u64 = {
+    let ms = azos_limits::POWER_DEVICE_ANSWER_MS as u64;
+    if ms < 10_000 { ms } else { 10_000 }
+};
+
+/// The monotonic time, ns: `page_ns`, or `call`'s on a machine whose shared page gives no clock (0).
+pub fn now_ns(page_ns: u64, call: impl FnOnce() -> u64) -> u64 {
+    if page_ns != 0 { page_ns } else { call() }
+}
+
+/// When a driver asked at `now_ns` must have answered. Never 0, which is no end.
+pub fn answer_by(now_ns: u64) -> u64 {
+    now_ns.saturating_add(ANSWER_MS * 1_000_000)
+}
+
+/// One pass over the devices. `before` runs before each is asked: whatever cannot wait for all of them goes there.
+pub fn poll_all<L: DeviceLink>(
+    devs: &mut [Option<L>],
+    tracked: &mut [Tracked],
+    before: &mut dyn FnMut(&mut L),
+    mut each: impl FnMut(usize, &mut L, &mut Tracked),
+) {
+    for (i, (dev, t)) in devs.iter_mut().zip(tracked).enumerate() {
+        let Some(dev) = dev else { continue };
+        before(dev);
+        each(i, dev, t);
+    }
+}
+
 pub const fn event_name(e: Event) -> &'static str {
     match e {
         Event::Suspend => "suspend",

@@ -9,6 +9,9 @@ pub mod task {
     pub use azos_limits::MAX_TASKS;
 }
 
+#[path = "../../../../../../crates/core/sched/src/tid_scan.rs"]
+pub mod tid_scan;
+
 #[derive(Default)]
 struct FakePool {
     // A `Vec`: two TIDs may share one slot.
@@ -49,8 +52,47 @@ pub fn shim_join(member: u32, leader: u32) {
     with(|p| p.members.push((member, leader)));
 }
 
+/// What another CPU does as soon as the next lookup of a TID has its slot.
+static AFTER_LOOKUP: Mutex<Option<(u32, Box<dyn FnOnce() + Send>)>> = Mutex::new(None);
+
+/// `f` runs once, between the next lookup of `tid` and whatever its caller reads of the slot.
+pub fn shim_after_lookup(tid: u32, f: impl FnOnce() + Send + 'static) {
+    *AFTER_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()) = Some((tid, Box::new(f)));
+}
+
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
-    with(|p| p.live.iter().find(|(t, _)| *t == tid).map(|(_, s)| *s))
+    let idx = with(|p| p.live.iter().find(|(t, _)| *t == tid).map(|(_, s)| *s))?;
+    let next = AFTER_LOOKUP.lock().unwrap_or_else(|e| e.into_inner()).take_if(|(t, _)| *t == tid);
+    if let Some((_, f)) = next {
+        f();
+    }
+    Some(idx)
+}
+
+struct Slots;
+
+impl tid_scan::Slots for Slots {
+    fn live(&self, idx: usize) -> bool {
+        tid_at_slot(idx) != 0
+    }
+    fn tid(&self, idx: usize) -> u32 {
+        tid_at_slot(idx)
+    }
+}
+
+/// As `azos_sched::domain_of_tid`, on the real read and confirmation.
+pub fn domain_of_tid(tid: u32) -> u32 {
+    read_slot_of(tid, task_domain).unwrap_or(domain::NONE)
+}
+
+/// As `azos_sched::read_slot_of`, on the real confirmation.
+pub fn read_slot_of<T>(tid: u32, read: impl FnOnce(usize) -> T) -> Option<T> {
+    tid_scan::read_of(&Slots, current_task_slot(), tid, idx_for_tid, read)
+}
+
+/// As `azos_sched::in_slot_of`, on the real confirmation. A test's slot changes hands only in [`shim_after_lookup`].
+pub fn in_slot_of<T>(tid: u32, write: impl FnOnce(usize) -> T) -> Option<T> {
+    tid_scan::write_held(&Slots, current_task_slot(), tid, idx_for_tid, || (), write)
 }
 
 /// No thread groups: every task is its own process.

@@ -47,14 +47,17 @@ fn decode(f: u64) -> PagePerms {
     }
 }
 
+/// `(start, end)` of an image's relocated data, and of the addresses its system image calls it at. An empty range: none.
+pub type SealedPages = [(usize, usize); 2];
+
 /// Entry, break, stack bytes, and the five auxiliary-vector values the frames do not hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeptImage {
     pub entry: u64,
     pub brk: u64,
     pub stack: usize,
-    /// The pages the loader sealed (`start`, `end`): captured read-only, sealed again at the next spawn.
-    pub relro: (usize, usize),
+    /// The pages the loader sealed: captured read-only, sealed again at the next spawn.
+    pub relro: SealedPages,
     /// The whole pages with no file byte: no frame is kept for them, the spawn backs them again.
     pub zero: (usize, usize),
     /// Whether the verified image requested wide user addresses.

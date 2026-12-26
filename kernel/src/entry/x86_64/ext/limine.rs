@@ -401,7 +401,7 @@ pub fn framebuffer() -> Option<FbInfo> {
     handoff().snap.fb
 }
 
-/// GPT GUIDs of the disk and the partition Limine read the kernel from.
+/// GPT GUIDs of the disk and the partition Limine read the kernel from, zero on a disk without them. `None`: from no disk.
 pub fn boot_partition() -> Option<([u8; 16], [u8; 16])> {
     handoff().snap.boot_part
 }

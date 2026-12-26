@@ -146,3 +146,29 @@ fn calls_outlive_folds_not_exits() {
     domain::leave(k);
     domain::leave(other);
 }
+
+/// **A Domain's row never carries the counts of the one that took its slot under the read.**
+///
+/// **Canary (mutant `domain-row-not-confirmed`).**
+#[test]
+fn reused_domain_slot_unlisted() {
+    static KEY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    let _d = domains();
+    let k = domain::create().unwrap();
+    KEY.store(k, Relaxed);
+    fn slot_goes_to_the_next() {
+        domain::set_mid_read(None);
+        let old = KEY.load(Relaxed);
+        domain::leave(old);
+        let next = domain::create().unwrap();
+        assert_eq!(domain::index(next), domain::index(old), "precondition: the slot is taken again");
+        KEY.store(next, Relaxed);
+    }
+    domain::set_mid_read(Some(slot_goes_to_the_next));
+    assert_eq!(domain::slot_entries(domain::index(k)), None, "the next Domain's counts under the old one's key");
+    let next = KEY.load(Relaxed);
+    assert_ne!(next, k);
+    assert_eq!(domain::slot_entries(domain::index(next)).map(|r| r.0), Some(next));
+    domain::leave(next);
+}

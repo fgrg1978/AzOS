@@ -6,7 +6,7 @@
 use super::harness::serial;
 use azos_arch_api::PagePerms;
 use azos_sched::supervisor::{
-    manager_child_holds, ExitVerdict, ManagerRows, SupFall, SupOrigin, SupPolicy, SupRestart, SupState, SupTable,
+    manager_child_holds, Broken, ExitVerdict, ManagerRows, OwnEnd, OwnRestarts, SupFall, SupOrigin, SupPolicy, SupRestart, SupState, SupTable,
     DRIVER_MAX_RESTARTS, MAX_SUPERVISED,
 };
 
@@ -434,6 +434,38 @@ fn a_refused_respawn_spends_budget_and_keeps_what_is_held() {
     assert_eq!(t.respawn_refused(s2, now, POLICY), ExitVerdict::NotSupervised);
 }
 
+/// A successor whose reservation only waits for its predecessor's share is asked for again within the cooldown and spends nothing; one that
+/// waits for a whole cooldown is refused like any other. Mutants `sup-share-wait-charged`, `sup-share-waits-for-ever`, `spawn-debt-is-busy`.
+#[test]
+fn share_wait_spends_nothing() {
+    let mut t = SupTable::new();
+    let slot = t.note_started(2600, b"/fat/RTDRV.ELF").unwrap();
+    let _ = t.on_exit(2600, 10, FAILED, POLICY);
+    assert!(t.held(slot));
+    let (mut now, mut asked) = (10, 0);
+    while let Some(at) = t.respawn_waits(slot, now, POLICY) {
+        assert!(at > now && at <= 10 + COOLDOWN, "asked at {now}, then at {at}");
+        assert_eq!((t.next_due(at - 1), t.next_due(at)), ((None, Some(at)), (Some(slot), None)));
+        (now, asked) = (at, asked + 1);
+    }
+    assert!(now == 10 + COOLDOWN && asked < 12, "gave up at {now} after {asked} questions");
+    let e = t.entry(slot).unwrap();
+    assert_eq!((e.window_n, e.restarts, e.held, e.dead_tid), (1, 1, true, 2600), "waiting was charged");
+    assert!(matches!(t.respawn_refused(slot, now, POLICY), ExitVerdict::Restart { attempt: 2, .. }));
+    assert!(t.respawn_waits(slot, now + COOLDOWN, POLICY).is_some(), "the next attempt waits anew");
+    assert!(t.respawned(slot, 2601, now + COOLDOWN));
+    assert_eq!((t.entry(slot).unwrap().waits_since, t.respawn_waits(slot, now + COOLDOWN, POLICY)), (None, None));
+
+    let sup = include_str!("../../../../kernel/src/drv_supervisor.rs");
+    let body = &sup[sup.find("fn respawn_spawned(").expect("respawn_spawned")..];
+    let at = |s: &str| body.find(s).unwrap_or_else(|| panic!("respawn_spawned lost `{s}`"));
+    assert!(at("rc == azos_abi::error::Status::Again.to_syscall_ret()") < at("if is_debt && sup_respawn_waits(slot, now(), policy()).is_some() {\n        return;"));
+    assert!(at("if is_debt") < at("SUP_ACTION_RESPAWN_FAILED") && at("if is_debt") < at("sup_respawn_refused("));
+    let spawn = include_str!("../../../../crates/core/syscall/src/spawn.rs");
+    let check = &spawn[spawn.find("azos_sched::rt::check(&r)").expect("the reservation is not checked first")..];
+    assert!(check.find("Refusal::RunAhead, _) => azos_abi::error::Status::Again,").is_some_and(|at| at < 1_000));
+}
+
 /// `Restart=on-failure` for a spawned image too: a one-shot that exits 0 is
 /// finished, not restarted, and nothing is recorded.
 #[test]
@@ -624,6 +656,8 @@ fn a_swap_replaces_the_task_and_spends_no_restart() {
     assert!(!t.request_swap(slot), "one swap at a time");
     let e = t.entry(slot).unwrap();
     assert_eq!((e.tid, e.successor, e.restarts, e.state), (100, 101, 0, SupState::Serving));
+    assert_eq!(t.swap_commit(slot, 2_000), None, "the flip has not begun");
+    assert!(t.swap_flip(slot));
     assert_eq!(t.swap_commit(slot, 2_000), Some((100, 101)));
     let e = t.entry(slot).unwrap();
     assert_eq!((e.tid, e.successor, e.restarts, e.window_n), (101, 0, 0, 0));
@@ -671,6 +705,435 @@ fn an_aborted_swap_keeps_the_old_task_and_a_death_ends_the_swap() {
     assert!(matches!(t.on_exit(100, 10, FAILED, POLICY), ExitVerdict::Restart { .. }));
     let e = t.entry(slot).unwrap();
     assert_eq!((e.tid, e.successor), (0, 0), "the death ended the swap");
+}
+
+/// All the waits of a swap end by one limit, and each looks once even when it is over.
+/// Mutant `swap-waits-on`.
+#[cfg(feature = "driver-swap")]
+#[test]
+fn swap_waits_share_one_limit() {
+    use std::cell::Cell;
+    let (clock, naps) = (Cell::new(500u64), Cell::new(0));
+    let nap = || {
+        naps.set(naps.get() + 1);
+        assert!(naps.get() <= 20, "it waits on at {}", clock.get());
+        clock.set(clock.get() + 100);
+    };
+    let limit = azos_sched::supervisor::SwapLimit::begin(clock.get(), 2_000);
+    assert!(!limit.half_gone(1_500) && limit.half_gone(1_501));
+    let calls = limit.wait(|| clock.get(), nap, || (clock.get() >= 2_000).then_some("no call left"));
+    assert_eq!((calls, clock.get()), (Some("no call left"), 2_000));
+    assert_eq!(limit.wait(|| clock.get(), nap, || None::<()>), None);
+    assert_eq!(clock.get(), 2_500, "the second wait had what the first left");
+    assert_eq!(limit.wait(|| clock.get(), nap, || Some(1)), Some(1), "nothing to wait for");
+    assert_eq!(limit.wait(|| clock.get(), nap, || None::<()>), None);
+    assert_eq!(clock.get(), 2_500);
+}
+
+/// The body of the function of the kernel's supervisor that begins with `head`.
+fn kernel_body(head: &str) -> &'static str {
+    let sup = include_str!("../../../../kernel/src/drv_supervisor.rs");
+    let rest = &sup[sup.find(head).unwrap_or_else(|| panic!("no `{head}`"))..];
+    &rest[..rest.find("\n}\n").expect("its end")]
+}
+
+fn ordered(b: &str, steps: &[&str]) {
+    let at: Vec<_> = steps.iter().map(|s| b.find(s).unwrap_or_else(|| panic!("no `{s}`"))).collect();
+    assert!(at.is_sorted(), "{steps:?} at {at:?}");
+}
+
+/// The kernel's side, from its source: the limit begins before the successor is made, both waits are against it, and a restart that is
+/// due goes before the next swap. Mutants `swap-limit-starts-late`, `swap-storm-wait-anew`, `swap-before-due-restart`.
+#[test]
+fn restart_waits_for_one_swap() {
+    let swap = kernel_body("\nfn swap(");
+    ordered(swap, &["SwapLimit::begin(", "join_domain(tid, old, &limit, nap)", "spawn_path_hooked(", "limit.wait(now, nap, || {"]);
+    let join = kernel_body("\nfn join_domain(");
+    assert!(join.contains("limit.wait(now, nap, || crate::tasks::hold_storms(own))"));
+    let own_waits = |b: &str| (b.matches("SwapLimit::begin(").count(), b.matches("loop {").count());
+    assert_eq!((own_waits(swap), own_waits(join)), ((1, 0), (0, 0)), "a wait of its own");
+    ordered(kernel_body("\nfn supervisor_task("), &["sup_next_due(now())", "respawn(slot);", "sup_next_swap()", "task_block("]);
+}
+
+/// The kernel's side, from its source: what both servers name is found while each has its table. Mutant `swap-names-unasked`.
+#[test]
+fn swap_asks_names_before_join() {
+    ordered(kernel_body("\nfn join_domain("), &["told::keep_for_successor(old, new);", "cap_store::reset(new);", "task_adopt_domain(new, old)"]);
+}
+
+/// The kernel's side, from its source: the successor is in the old server's Domain before it is released, so what it makes on its way in
+/// has a handle of the table it keeps. A join that is refused gives the swap up. Mutants `swap-joins-after-start`, `swap-refusal-unheard`.
+#[test]
+fn successor_joins_before_start() {
+    let swap = kernel_body("\nfn swap(");
+    ordered(swap, &["let mut hook = |tid: u32| {", "sup_swap_begin(slot, tid)", "join_domain(tid, old, &limit, nap)",
+        "endpoint_handover_begin_all(old, tid)", "spawn_path_hooked(e.image(), &mut hook)", "|| refused.is_some() {", "give_up(refused",
+        "sup_swap_flip(", "task_stop(old, true,"]);
+}
+
+/// The kernel's side, from its source: whoever dies in the flip, both tasks let go of the endpoints, both are stopped, and the restart
+/// is not begun beside them. Mutants `swap-lost-old-serves-on`, `swap-lost-endpoints-kept`.
+#[test]
+fn lost_flip_leaves_neither_task() {
+    let swap = kernel_body("\nfn swap(");
+    ordered(swap, &["sup_swap_flip(slot, now, || endpoint_rebind_all(old, new))", "Flip::Lost { restarts } =>"]);
+    let lost = &swap[swap.find("Flip::Lost { restarts } =>").unwrap()..];
+    ordered(lost, &["endpoint_swap_lost(old, new, restarts);", "for tid in [old, new]", "task_stop(tid, true,", "[old, new].iter().all(", "limit.wait("]);
+}
+
+// ── The end of the supervisor task itself ────────────────────────────────────
+
+/// The supervisor task is made again within the budget of what it supervises, whose window moves with the clock. With the budget spent
+/// there is one last one, and none after it. Mutant `supervisor-last-for-ever`.
+#[test]
+fn supervisor_remade_within_budget() {
+    let window = SupPolicy { interval: 1_000, ..POLICY };
+    let mut own = OwnRestarts::new();
+    for n in 0..20 {
+        assert_eq!(own.ended(n * 1_000, window), OwnEnd::Again, "one in each window, end {n}");
+    }
+    let mut own = OwnRestarts::new();
+    let ends: Vec<_> = (0..6).map(|n| own.ended(n, window)).collect();
+    assert_eq!(ends, [OwnEnd::Again, OwnEnd::Again, OwnEnd::Again, OwnEnd::Last, OwnEnd::Over, OwnEnd::Over]);
+    assert_eq!(own.ended(1_000_000, window), OwnEnd::Over);
+}
+
+/// The supervisor task dies again and again at the restart of one driver. Each time the driver is due as after a refusal, its budget is
+/// spent first, and another driver's restart waits for the next supervisor. Mutant `broken-restart-uncharged`.
+#[test]
+fn broken_restart_spends_its_budget() {
+    let (mut t, mut own, mut now) = (SupTable::new(), OwnRestarts::new(), 10_000);
+    let bad = serving(&mut t, 100);
+    let good = t.note_started(200, b"/fat/OTHER.ELF").expect("table full");
+    for (tid, slot) in [(100, bad), (200, good)] {
+        assert!(matches!(t.on_exit(tid, now, FAILED, POLICY), ExitVerdict::Restart { attempt: 1, .. }));
+        assert!(t.held(slot));
+    }
+    for attempt in 2..=DRIVER_MAX_RESTARTS {
+        t.work_began(bad);
+        assert_eq!(own.ended(now, POLICY), OwnEnd::Again);
+        assert_eq!(t.work_broken(now, POLICY), Some(Broken::Restart(ExitVerdict::Restart { slot: bad, attempt, not_before: now + COOLDOWN })));
+        assert_eq!(t.work_broken(now, POLICY), None, "settled once");
+        assert_eq!(t.next_due(now), (Some(good), None), "the other one's restart does not wait");
+        now += COOLDOWN;
+    }
+    t.work_began(bad);
+    assert_eq!(own.ended(now, POLICY), OwnEnd::Again);
+    assert_eq!(t.work_broken(now, POLICY), Some(Broken::Restart(ExitVerdict::GiveUp { slot: bad, restarts: DRIVER_MAX_RESTARTS })));
+    assert_eq!(t.next_unrecorded(), Some(bad));
+    assert_eq!(t.next_due(now), (Some(good), None));
+}
+
+/// Work that is over, or that a death ended first, is not settled again: the exit hook charged it.
+#[test]
+fn settled_work_is_left_alone() {
+    let mut t = SupTable::new();
+    let slot = serving(&mut t, 100);
+    t.on_exit(100, 1, FAILED, POLICY);
+    assert!(t.held(slot));
+    t.work_began(slot);
+    assert!(t.respawned(slot, 101, 2));
+    assert_eq!(t.work_broken(3, POLICY), None, "it serves");
+    t.work_began(slot);
+    t.on_exit(101, 4, FAILED, POLICY);
+    assert_eq!(t.work_broken(5, POLICY), None, "its death is charged already");
+    assert_eq!(t.entry(slot).unwrap().window_n, 2);
+    t.work_began(slot);
+    t.work_over(slot);
+    assert_eq!(t.work_broken(6, POLICY), None);
+    t.work_began(MAX_SUPERVISED);
+}
+
+/// A swap the supervisor task died at, before it gave anything away: the old task serves on, the successor is to be stopped, and the
+/// same swap is not begun again. Another one that was asked for waits. Mutant `broken-swap-tried-again`.
+#[cfg(feature = "driver-swap")]
+#[test]
+fn broken_swap_is_given_up() {
+    let mut t = SupTable::new();
+    let slot = spawned(&mut t, 100);
+    let other = t.note_started(200, b"/fat/OTHER.ELF").expect("table full");
+    for successor in [0, 101] {
+        assert!(t.request_swap(slot));
+        t.work_began(slot);
+        if successor != 0 {
+            assert!(t.swap_begin(slot, successor));
+        }
+        let _ = t.request_swap(other);
+        assert_eq!(t.work_broken(5, POLICY), Some(Broken::Swap { old: 100, successor }));
+        assert_eq!(t.work_broken(5, POLICY), None);
+        assert_eq!(t.next_swap(), Some(other));
+        let e = t.entry(slot).unwrap();
+        assert_eq!((e.tid, e.successor, e.window_n, e.state), (100, 0, 0, SupState::Serving));
+    }
+}
+
+/// The supervisor task died at the flip, so either task may serve. Both are to be stopped, and whichever ends first, the two ends are
+/// one death, with the names kept for its restart. Mutant `broken-flip-called-off`.
+#[cfg(feature = "driver-swap")]
+#[test]
+fn broken_flip_is_one_death() {
+    for ends in [[100, 101], [101, 100]] {
+        let mut t = SupTable::new();
+        let slot = spawned(&mut t, 100);
+        assert!(t.request_swap(slot));
+        t.work_began(slot);
+        assert!(t.swap_begin(slot, 101) && t.swap_flip(slot));
+        assert_eq!(t.work_broken(5, POLICY), Some(Broken::Flip { old: 100, successor: 101 }));
+        for tid in ends {
+            assert!(matches!(t.on_exit(tid, 6, FAILED, POLICY), ExitVerdict::Restart { attempt: 1, .. }), "{tid} of {ends:?}");
+            assert!(t.held(slot));
+        }
+        assert_eq!(t.next_due(6), (Some(slot), None));
+    }
+}
+
+/// The kernel's side, from its source: the end of the supervisor task makes another one, which says who it is, settles and then looks at
+/// the table; it is at a restart and a swap for as long as they last. The last one touches no driver. Mutants `supervisor-not-remade`,
+/// `broken-work-unsettled`, `restart-unmarked`, `last-supervisor-goes-on`, `supervisor-refused-dies`.
+#[test]
+fn supervisor_makes_the_next_one() {
+    ordered(kernel_body("\npub(crate) fn exit_after_teardown("), &["if tid == SUP_TID.load(", "supervisor_ended();", "WAKE_AFTER_TEARDOWN"]);
+    let ended = kernel_body("\nfn supervisor_ended(");
+    ordered(ended, &["OwnEnd::Again => supervisor_task", "OwnEnd::Last => last_supervisor", "while azos_sched::task_create_if_room(TASK_NAME, entry"]);
+    assert!(!ended.contains("SUP_TID"), "the next one may have ended already");
+    let task = kernel_body("\nfn supervisor_task(");
+    ordered(task, &["SUP_TID.store(me", "settle_broken();", "loop {", "sup_work_began(slot);\n                respawn(slot);\n                sup_work_over(slot);",
+                    "sup_work_began(slot);\n            swap(slot);\n            sup_work_over(slot);"]);
+    let last = kernel_body("\nfn last_supervisor(");
+    ordered(last, &["SUP_TID.store(", "crate::boot::manager_lost();", "manager_lost_in_the_air()", "task_block("]);
+    assert!(["respawn", "swap", "sup_next", "settle"].iter().all(|w| !last.contains(w)), "a driver may be what ended the others");
+}
+
+#[cfg(feature = "driver-swap")]
+mod swap_deaths {
+    use super::*;
+    use azos_abi::cap::CapPerms;
+    use azos_caps::cap::{targets::Endpoint, Cap};
+    use azos_ipc::endpoint::{
+        endpoint_dest_for, endpoint_handover_begin_all, endpoint_named_cap, endpoint_orphan_all, endpoint_rebind_all,
+        endpoint_release_all, endpoint_swap_cancel, endpoint_swap_lost, endpoint_swap_open, EndpointCapError, HandoverError,
+    };
+    use azos_sched::supervisor::{
+        sup_child_gone, sup_children_stopping, sup_entry, sup_held, sup_mark_recorded, sup_next_due, sup_next_unrecorded,
+        sup_note_started, sup_on_exit, sup_request_swap, sup_respawned, sup_retire, sup_swap_abort, sup_swap_begin, sup_swap_flip, Flip,
+    };
+
+    const CLIENT: u32 = 6511;
+    const OLD: u32 = 6512;
+    const NEW: u32 = 6513;
+    const HEIR: u32 = 6514;
+    const RESTART: Flip<HandoverError> = Flip::Lost { restarts: true };
+
+    /// What the kernel's exit hook does with `tid`'s endpoints.
+    fn dies(tid: u32, slot: usize, now: u64) -> ExitVerdict {
+        let v = sup_on_exit(tid, now, FAILED, POLICY);
+        if matches!(v, ExitVerdict::Restart { .. }) {
+            endpoint_orphan_all(tid);
+            assert!(sup_held(slot));
+        } else {
+            endpoint_release_all(tid);
+        }
+        v
+    }
+
+    /// A swap of the server of `name`, ready for the flip.
+    struct Swap {
+        slot: usize,
+        name: String,
+        call: Cap<Endpoint>,
+    }
+
+    impl Swap {
+        fn begun(name: &str) -> Self {
+            for (i, tid) in [CLIENT, OLD, NEW, HEIR].into_iter().enumerate() {
+                ipc_task_pool::shim_bind(tid, 22 + i);
+                azos_caps::cap_store::reset(tid);
+            }
+            let slot = sup_note_started(OLD, format!("/fat/{name}").as_bytes()).expect("table full");
+            endpoint_named_cap(OLD, CapPerms::READ, name.as_bytes()).expect("server grant");
+            let call = endpoint_named_cap(CLIENT, CapPerms::WRITE, name.as_bytes()).expect("client grant");
+            assert!(sup_request_swap(slot));
+            assert_eq!(endpoint_swap_open(OLD), 1);
+            endpoint_named_cap(NEW, CapPerms::READ, name.as_bytes()).expect("successor grant");
+            assert!(sup_swap_begin(slot, NEW));
+            assert_eq!(endpoint_handover_begin_all(OLD, NEW), Ok(1));
+            Swap { slot, name: name.into(), call }
+        }
+
+        fn server(&self) -> Result<u32, EndpointCapError> {
+            endpoint_dest_for(CLIENT, self.call.raw().to_word())
+        }
+
+        /// The restart is due, and the same client reaches the task it makes.
+        fn restarts(self, dead: u32, case: &str) {
+            let e = sup_entry(self.slot).unwrap();
+            assert_eq!((e.state, e.tid, e.dead_tid, e.restarts), (SupState::Restarting, 0, dead, 1), "{case}");
+            assert_eq!(self.server(), Err(EndpointCapError::Unserved), "{case}: the client is told");
+            for tid in [OLD, NEW] {
+                let v = sup_on_exit(tid, 101, FAILED, POLICY);
+                assert!(matches!(v, ExitVerdict::NotSupervised | ExitVerdict::Restart { attempt: 1, .. }), "{case}: {tid} {v:?}");
+            }
+            let _ = sup_held(self.slot);
+            let e = sup_entry(self.slot).unwrap();
+            assert_eq!((e.restarts, e.window_n), (1, 1), "{case}: charged again");
+            assert_eq!(sup_next_due(100), (Some(self.slot), None), "{case}");
+            assert!(sup_respawned(self.slot, HEIR, 100));
+            assert_eq!(sup_entry(self.slot).unwrap().partner, 0, "{case}");
+            endpoint_named_cap(HEIR, CapPerms::READ, self.name.as_bytes()).expect("the restart's grant");
+            assert_eq!(self.server(), Ok(HEIR), "{case}");
+            self.over(HEIR);
+        }
+
+        fn over(self, server: u32) {
+            assert!(sup_retire(server));
+            endpoint_release_all(server);
+            for tid in [CLIENT, OLD, NEW, HEIR] {
+                azos_caps::cap_store::reset(tid);
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum At {
+        Joined,
+        FlipBegun,
+        Rebound,
+        Committed,
+    }
+
+    /// Before the flip the old server serves on. From the flip the driver starts again as after any death, and no client is left with a
+    /// dead server. Mutants `swap-flip-death-unseen`, `swap-early-death-kept`, `swap-flip-unmarked`, `swap-lost-keeps-dead-server`.
+    #[test]
+    fn dead_successor_never_serves() {
+        let _g = serial();
+        for at in [At::Joined, At::FlipBegun, At::Rebound, At::Committed] {
+            let case = format!("{at:?}");
+            let s = Swap::begun(&format!("flip-new-{case}"));
+            let step = |here: At| {
+                if here == at {
+                    dies(NEW, s.slot, 100);
+                }
+            };
+            step(At::Joined);
+            let flip = sup_swap_flip(s.slot, || 100, || {
+                step(At::FlipBegun);
+                let n = endpoint_rebind_all(OLD, NEW);
+                step(At::Rebound);
+                n
+            });
+            step(At::Committed);
+            match at {
+                At::Joined => {
+                    assert_eq!(flip, Flip::Back(None));
+                    assert_eq!(endpoint_swap_cancel(OLD), 1);
+                    assert_eq!(sup_swap_abort(s.slot), 0);
+                    let e = sup_entry(s.slot).unwrap();
+                    assert_eq!((e.state, e.tid, e.restarts), (SupState::Serving, OLD, 0));
+                    assert_eq!(s.server(), Ok(OLD));
+                    s.over(OLD);
+                    continue;
+                }
+                At::FlipBegun | At::Rebound => {
+                    assert_eq!(flip, RESTART, "{case}");
+                    endpoint_swap_lost(OLD, NEW, true);
+                }
+                At::Committed => assert_eq!(flip, Flip::Done(1)),
+            }
+            s.restarts(NEW, &case);
+        }
+    }
+
+    /// The other task of the flip, and a rebind that is refused with either of them dead.
+    #[test]
+    fn old_server_dead_restarts_too() {
+        let _g = serial();
+        for (name, dead, rebound) in [("before", OLD, true), ("refused-old", OLD, false), ("refused-new", NEW, false)] {
+            let s = Swap::begun(&format!("flip-{name}"));
+            let flip = sup_swap_flip(s.slot, || 100, || {
+                dies(dead, s.slot, 100);
+                if rebound { endpoint_rebind_all(OLD, NEW) } else { Err(HandoverError::Stale) }
+            });
+            assert_eq!(flip, RESTART, "{name}");
+            endpoint_swap_lost(OLD, NEW, true);
+            s.restarts(dead, name);
+        }
+        let s = Swap::begun("flip-after");
+        let flip = sup_swap_flip(s.slot, || 100, || {
+            let n = endpoint_rebind_all(OLD, NEW);
+            dies(OLD, s.slot, 100);
+            n
+        });
+        assert_eq!((flip, s.server()), (RESTART, Ok(NEW)));
+        endpoint_swap_lost(OLD, NEW, true);
+        s.restarts(OLD, "after");
+
+        let s = Swap::begun("flip-refused");
+        assert_eq!(sup_swap_flip(s.slot, || 100, || Err(HandoverError::Stale)), Flip::Back(Some(HandoverError::Stale)));
+        let e = sup_entry(s.slot).unwrap();
+        assert_eq!((e.state, e.tid, e.successor, e.flipping), (SupState::Serving, OLD, 0, false));
+        endpoint_swap_cancel(OLD);
+        s.over(OLD);
+    }
+
+    /// Both tasks end by themselves before the supervisor looks: one death is charged, the client's capability survives, and the restart
+    /// waits for the children of either. Mutants `swap-second-death-frees-names`, `swap-second-death-children-lost`, `swap-partner-kept`.
+    #[test]
+    fn both_dead_keep_the_names() {
+        let _g = serial();
+        for (first, second, rebound) in [(OLD, NEW, false), (OLD, NEW, true), (NEW, OLD, false), (NEW, OLD, true)] {
+            let case = format!("both-{first}-{rebound}");
+            let s = Swap::begun(&case);
+            let flip = sup_swap_flip(s.slot, || 100, || {
+                if rebound {
+                    assert_eq!(endpoint_rebind_all(OLD, NEW), Ok(1), "{case}");
+                }
+                let owner = if rebound { NEW } else { OLD };
+                for tid in [first, second] {
+                    let v = dies(tid, s.slot, 100);
+                    assert!(matches!(v, ExitVerdict::Restart { attempt: 1, .. }), "{case}: {tid} {v:?}");
+                    assert_eq!(s.server().is_ok(), tid == first && second == owner, "{case}: {tid}");
+                }
+                assert!(sup_children_stopping(s.slot, 1));
+                assert_eq!(sup_next_due(100).0, None, "{case}: a child still ends");
+                assert_eq!(sup_child_gone(second), Some(s.slot), "{case}");
+                if rebound { Ok(1) } else { endpoint_rebind_all(OLD, NEW) }
+            });
+            assert_eq!(flip, RESTART, "{case}");
+            endpoint_swap_lost(OLD, NEW, true);
+            s.restarts(first, &case);
+        }
+    }
+
+    /// A driver whose every successor dies as it takes over spends the budget of any driver that keeps dying, with its waits, and stays
+    /// down. Mutant `swap-flip-death-free`.
+    #[test]
+    fn dying_at_each_swap_ends() {
+        let _g = serial();
+        let (mut tid, mut now) = (6_600, 100);
+        let slot = sup_note_started(tid, b"/fat/flip-loop").expect("table full");
+        for n in 1..=DRIVER_MAX_RESTARTS + 1 {
+            now += 10;
+            assert!(sup_request_swap(slot) && sup_swap_begin(slot, tid + 1), "swap {n}");
+            let flip = sup_swap_flip(slot, || now, || {
+                dies(tid + 1, slot, now);
+                Ok::<_, HandoverError>(1)
+            });
+            if n > DRIVER_MAX_RESTARTS {
+                assert_eq!(flip, Flip::Lost { restarts: false });
+                break;
+            }
+            assert_eq!(flip, RESTART, "swap {n}");
+            let e = sup_entry(slot).unwrap();
+            assert_eq!((e.window_n, e.not_before), (n, if n == 1 { now } else { now + COOLDOWN }));
+            now = e.not_before;
+            tid += 2;
+            assert!(sup_respawned(slot, tid, now));
+        }
+        assert_eq!(sup_entry(slot).unwrap().state, SupState::Down);
+        assert!(!sup_request_swap(slot), "nothing to swap");
+        assert!(matches!(sup_next_unrecorded(), Some((s, _, SupFall::GaveUp)) if s == slot));
+        sup_mark_recorded(slot);
+    }
 }
 
 // ── The component manager's children ────────────────────────────────────────

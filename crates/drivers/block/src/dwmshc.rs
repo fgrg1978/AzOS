@@ -443,7 +443,7 @@ fn sleep_until<R: Mmio>(r: &R, deadline: u64, ready: impl Fn(&R) -> bool) -> boo
     });
     if blocked {
         IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
-        if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), || ready(r)) {
+        if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, || ready(r)) {
             azos_records::kwarn!("[SDMMC] {}", SILENT_DISK);
         }
     }

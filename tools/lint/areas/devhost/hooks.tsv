@@ -19,6 +19,7 @@ crates/core/devhost/src/motor_host.rs	EFFECT_GATE	-	extension	robot effect provi
 crates/core/devhost/src/motor_host.rs	END_GATE	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/motor_host.rs	ESTOP_HANDLER	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/motor_host.rs	HOLD_GATE	-	extension	robot effect provider through azos_ext_api
+crates/core/devhost/src/motor_host.rs	MANUAL_DRIVE	-	extension	manual override of the robot safety core through azos_ext_api
 crates/core/devhost/src/motor_host.rs	PROVIDER_CHECK	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/motor_host.rs	RECEIPT_GATE	-	extension	robot effect provider through azos_ext_api
 crates/core/devhost/src/volume_host.rs	CHECK_HOOK	-	trait-pending	DeviceHost

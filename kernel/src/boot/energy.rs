@@ -59,17 +59,18 @@ pub(crate) fn install_energy(num_cpus: usize, dtb_ptr: usize) {
 /// Pi firmware clock range (`rpi_mbox::energy_model`). It enables the mailbox and probes the ARM clock, so it runs before the thermal runtime, which reads that probe.
 /// Called on every Pi even when the topology or the DTB already has a model. The probe is needed either way, and `resolve` takes this model only when nothing earlier declared one.
 // arch-only: the Raspberry Pi boards are aarch64; no other ISA has this firmware.
-#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-smoke")))]
+#[cfg(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-watch-smoke")))]
 fn firmware_model(
     dtb_ptr: usize,
     num_cpus: usize,
 ) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
-    crate::entry::aarch64::ext::rpi_mbox::energy_model(dtb_ptr, num_cpus)
+    crate::entry::aarch64::ext::rpi_mbox::enable_from_tree(dtb_ptr)?;
+    crate::entry::aarch64::ext::rpi_mbox::energy_model(num_cpus)
 }
 
 /// No other board reports a clock range to build a model from.
 // arch-only: as the aarch64 one.
-#[cfg(not(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-smoke"))))]
+#[cfg(not(all(target_arch = "aarch64", feature = "rpi-firmware", not(feature = "thermal-watch-smoke"))))]
 fn firmware_model(_dtb_ptr: usize, _num_cpus: usize) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
     None
 }
@@ -187,19 +188,21 @@ fn install_model(
 /// FADT), a resume entry and the freezer. Missing any one refuses `suspend`.
 /// Both firmware calls need every other CPU off. The sequence takes none off
 /// itself: with `CPU_HOTPLUG` the caller does that first (`power cpu N
-/// offline`, `Rule::CpuHotplug`). A second CPU still online refuses.
+/// offline`, `Rule::CpuHotplug`). A second CPU still online refuses. In
+/// suspend to idle they stay online: with every user task stopped each has
+/// nothing to run and sleeps with its tick stopped.
 /// `quiesce` takes every kernel-bound device down, newest bind first, all or
 /// nothing. A bound driver without power ops refuses. Ring-3
 /// `DevicePower::suspend` is the power service's, before it asks.
-/// `clocks` is the monotonic clock only (no RTC), so a sleep the counter did
-/// not count is not known and is not invented.
+/// `clocks` reads the real-time clock beside the monotonic one for the
+/// firmware sleep only: in suspend to idle the counter runs on.
 #[cfg(feature = "system-suspend")]
 struct KernelSuspend;
 
 #[cfg(feature = "system-suspend")]
 static KERNEL_SUSPEND: KernelSuspend = KernelSuspend;
 
-/// Interrupt state `save` found, for `restore`. One CPU is online, and one suspend runs at a time.
+/// Interrupt state `save` found, for `restore`: the firmware sleep's, with one CPU online. One suspend runs at a time.
 #[cfg(feature = "system-suspend")]
 static SAVED_IRQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -209,6 +212,14 @@ impl KernelSuspend {
     const HAS_FREEZER: bool = azos_limits::SUSPEND_FREEZER;
     /// The sleep is the deepest idle state, not the firmware call, so no resume entry is needed (Kconfig `SUSPEND_TO_IDLE`).
     const TO_IDLE: bool = azos_limits::SUSPEND_TO_IDLE;
+
+    /// The real-time clock, for a sleep the monotonic counter may stop in. Not one a ring-3 driver holds: the freeze stopped it.
+    fn persistent_secs(&self) -> Option<u64> {
+        if Self::TO_IDLE || cfg!(feature = "rtc-ring3") {
+            return None;
+        }
+        azos_syscall::clock::rtc_seconds()
+    }
 }
 
 /// Domain of the running suspend, so widen records written while the machine is partly up name it.
@@ -285,6 +296,10 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         azos_percpu::online().weight() as u32
     }
 
+    fn one_cpu(&self) -> bool {
+        !Self::TO_IDLE
+    }
+
     fn wake_sources(&self, caller: u32) -> u32 {
         let mut n = 0;
         // The predicate counts and never matches, so the scan visits every interrupt capability.
@@ -308,6 +323,17 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
 
     fn live_effects(&self) -> u32 {
         live_effect_rows()
+    }
+
+    fn running_vcpus(&self) -> u32 {
+        #[cfg(feature = "hv")]
+        {
+            azos_syscall::vm::running_vcpus()
+        }
+        #[cfg(not(feature = "hv"))]
+        {
+            0
+        }
     }
 
     fn wake_pending(&self) -> bool {
@@ -347,7 +373,23 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
         // Before the devices go down. A row still inside a write is caught by the watchdog's pass.
         azos_devhost::bus_stale::apply();
         azos_syscall::suspend_notice::each_server(azos_sched::scheduler::freezer::let_run);
-        Ok(())
+        use azos_sched::scheduler::freezer;
+        let until = azos_time::now() + azos_limits::SUSPEND_FREEZE_MS as u64 * azos_time::TIMER_FREQ / 1000;
+        loop {
+            // Each round: a task that was off its CPU at the last call may have come back to user mode since.
+            freezer::call_in();
+            let left = freezer::still_running();
+            if left == 0 {
+                return Ok(());
+            }
+            let now = azos_time::now();
+            if now >= until {
+                azos_records::kwarn!("[PM] {} user task(s) did not stop within {} ms", left, azos_limits::SUSPEND_FREEZE_MS);
+                freezer::thaw_all();
+                return Err(());
+            }
+            azos_sched::task_block(azos_sched::WaitReason::Timer(now + azos_time::TIMER_FREQ / 1000));
+        }
     }
 
     fn freeze_drivers(&self) {
@@ -446,7 +488,8 @@ impl azos_drv_power::pm::suspend::Platform for KernelSuspend {
     fn clocks(&self) -> azos_drv_power::pm::suspend::Clocks {
         azos_drv_power::pm::suspend::Clocks {
             mono_ns: azos_abi::time::ticks_to_ns(azos_time::now(), azos_time::TIMER_FREQ),
-            persistent_ns: None,
+            persistent_ns: self.persistent_secs().map(|s| s.saturating_mul(1_000_000_000)),
+            persistent_step_ns: 1_000_000_000,
         }
     }
 

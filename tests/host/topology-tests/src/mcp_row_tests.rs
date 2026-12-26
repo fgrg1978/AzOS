@@ -39,12 +39,11 @@ fn the_bridge_row_calls_decisions_and_reads_its_two_secrets() {
 /// the `/fat` tree read-write (wider than it needs: the file layer opens no
 /// file inside a directory, see `SSHD_CAPS`), the right to start the tool image a
 /// command runs
-/// as and nothing else; `/fat` is its own directory. It exports
+/// as, with Kconfig `SSHD_ADMIN_TOOLS` the administrator's tools, and nothing else; `/fat` is its own directory. It exports
 /// nothing and lends nothing. The row exists, and starts, with Kconfig
 /// `SSHD`, and acts as a `User`.
 ///
-/// **Canary.** Add a launch grant for `POWER.ELF` to the row (a login that
-/// can reboot): the count and the launch-list assertion go red.
+/// **Canary.** Add a launch grant for `SH.ELF` to the row: the count and the launch-list assertion go red.
 #[test]
 fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_the_tool_image() {
     let t = default_minimal();
@@ -55,13 +54,16 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
     let caps = t.caps_of(row);
     let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
     let commands: Vec<_> = azos_topology::builder::COMMANDS.iter().filter(|c| c.carried && (c.for_logins || coreutil)).map(|c| c.image).collect();
+    let asks_usb = azos_topology::builder::SSH_ASKS_USB;
     let n = 5 + coreutil as usize + commands.len();
-    assert_eq!(caps.len(), n + 1, "entropy, the keystore, the volume, the tool launch(es), the logins view, the network");
+    let admin = azos_topology::builder::SSH_ADMIN_IMAGES.iter().filter(|(_, carried)| azos_limits::SSHD_ADMIN_TOOLS && *carried).count();
+    assert_eq!(caps.len(), n + 1 + asks_usb as usize + admin, "entropy, the keystore, the volume, the tool launch(es), the logins view, the network, the USB listing, the administrator's tools");
+    let keys_perms = if asks_usb { CapPerms::RW.union(CapPerms::EXEC) } else { CapPerms::RW };
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].target.as_bytes()), (CapKind::Endpoint, CapPerms::READ, &b"entropy"[..]));
     assert_eq!(
         (caps[1].kind, caps[1].perms, caps[1].target.as_bytes(), caps[1].transfer, caps[1].ops),
-        (CapKind::Endpoint, CapPerms::RW, &b"keys"[..], false, azos_devif::keys::SSH_OPS),
-        "the host key is opened, read and signed with, the logins reported, and nothing else of the keystore",
+        (CapKind::Endpoint, keys_perms, &b"keys"[..], false, azos_topology::builder::KEYS_SSH_OPS),
+        "the host key is opened, read and signed with, the logins reported, a USB device answered for with SSHD_USB_APPROVE, and nothing else of the keystore",
     );
     assert!(
         caps.iter().all(|c| c.target.as_bytes() != b"linkkey"),
@@ -78,7 +80,7 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
         (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), &b"inspect.logins"[..])
     );
     let launches: Vec<_> = caps.iter().filter(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC).collect();
-    assert_eq!(launches.len(), 1 + coreutil as usize + commands.len(), "a login starts the read-only tool images, and the write one only by Kconfig");
+    assert_eq!(launches.len(), 1 + coreutil as usize + commands.len() + admin, "a login starts the read-only tool images, and the write one and the administrator's only by Kconfig");
     assert!(commands.iter().all(|i| launches.iter().any(|c| c.target.as_bytes() == *i)), "a command it may start has no grant");
     assert!(caps.iter().all(|c| !c.transfer), "nothing it holds can be passed on");
     assert!(row.start, "the kernel starts it with the row");
@@ -130,14 +132,31 @@ fn the_device_view_goes_to_the_installer_and_the_rpc_server_only() {
 #[test]
 fn the_ssh_row_starts_the_write_tools_only_when_the_option_says_so() {
     let is_exec = |c: &azos_topology::CapSpec<'_>, img: &[u8]| c.kind == CapKind::Node && c.perms == CapPerms::EXEC && c.target.as_bytes() == img;
-    let off = azos_topology::builder::sshd_caps(false);
+    let off = azos_topology::builder::sshd_caps(false, false);
     assert!(off.iter().any(|c| is_exec(c, b"TOOLBOX.ELF")));
     assert!(!off.iter().any(|c| is_exec(c, b"COREUTIL.ELF")), "a login can start the tool whose row writes the volume");
-    let on = azos_topology::builder::sshd_caps(true);
+    let on = azos_topology::builder::sshd_caps(true, false);
     assert!(on.iter().any(|c| is_exec(c, b"COREUTIL.ELF")));
     let more = azos_topology::builder::COMMANDS.iter().filter(|c| c.carried && !c.for_logins).count();
     assert_eq!(on.len(), off.len() + 1 + more, "the option adds launch grants and nothing else");
     assert!(on.iter().filter(|c| !off.iter().any(|o| o.target == c.target)).all(|c| c.kind == CapKind::Node && c.perms == CapPerms::EXEC));
+}
+
+/// The option gives the row the start of the power, update and package tools the volume carries, and nothing that makes a user,
+/// opens a shell or writes the configuration. Mutants `ssh-admin-row-always`, `ssh-admin-image-more`.
+#[test]
+fn ssh_row_tools_need_option() {
+    use azos_topology::builder as b;
+    let carried = [(&b"POWER.ELF"[..], azos_limits::USERSPACE_POWER), (b"OTA.ELF", azos_limits::USERSPACE_OTA), (b"AZPKG.ELF", b::PKGD_ROW)];
+    assert_eq!(b::SSH_ADMIN_IMAGES, carried);
+    for coreutil in [false, true] {
+        let (off, on) = (b::sshd_caps(coreutil, false), b::sshd_caps(coreutil, true));
+        assert!(off.iter().all(|c| carried.iter().all(|(image, _)| c.target.as_bytes() != *image)), "the option is off");
+        let (same, more) = on.split_at(off.len());
+        assert!(same.iter().zip(off).all(|(a, b)| (a.kind, a.perms, a.target, a.ops) == (b.kind, b.perms, b.target, b.ops)));
+        assert!(more.iter().map(|c| c.target.as_bytes()).eq(carried.iter().filter(|(_, carried)| *carried).map(|(image, _)| *image)));
+        assert!(more.iter().all(|c| (c.kind, c.perms, c.transfer) == (CapKind::Node, CapPerms::EXEC, false)));
+    }
 }
 
 #[test]
@@ -177,10 +196,11 @@ fn builder_mask_is_node_dh() {
 fn the_builders_signer_mask_is_the_interfaces() {
     let bit = |name: &str| azos_devif::KeysIdl::OPS.iter().find(|o| o.name == name).map(|o| 1u64 << o.op).expect("an op of that name");
     assert_eq!(azos_devif::keys::SIGNER_OPS, bit("generate") | bit("public") | bit("sign"));
-    assert_eq!(azos_topology::builder::KEYS_SSH_OPS, azos_devif::keys::SSH_OPS);
+    let answer = if azos_topology::builder::SSH_ASKS_USB { bit("device_answer") } else { 0 };
+    assert_eq!(azos_topology::builder::KEYS_SSH_OPS, azos_devif::keys::SSH_OPS | answer);
     assert_eq!(
         azos_devif::keys::SSH_OPS,
-        azos_devif::keys::SIGNER_OPS | bit("login_report") | bit("login_grant") | bit("login_drop") | bit("login_prove") | bit("kex_cookie") | bit("sign_kex")
+        azos_devif::keys::SIGNER_OPS | bit("login_report") | bit("login_grant") | bit("login_drop") | bit("login_prove") | bit("kex_cookie") | bit("sign_kex") | bit("login_confirm")
     );
 }
 

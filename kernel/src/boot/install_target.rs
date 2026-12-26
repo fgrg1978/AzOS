@@ -5,7 +5,7 @@
 
 use azos_decision::numbers::{DeviceBus, InstallWhy};
 use azos_devif::outcome;
-use azos_drv_api::block::DiskName;
+use azos_drv_api::block::{DiskName, DiskTag};
 use azos_drv_block::install::{self, Answer, Blank, Erase};
 use azos_drv_input::vouch::{Pause, Question, Verdict, KEYS};
 use azos_records::kprintln;
@@ -18,21 +18,45 @@ use super::trusted_screen;
 /// How long the question stays up.
 const ASK_MS: u64 = azos_limits::BLK_INSTALL_ASK_S as u64 * 1000;
 
-struct Up {
+/// What a person is asked about.
+#[derive(Clone, Copy)]
+pub(super) enum About {
+    Disk(Blank),
+    #[cfg(feature = "tpm")]
+    Floor(super::floor_loss::Asked),
+    /// Open safe mode in a start that is held for want of a seed?
+    SafeMode,
+}
+
+impl About {
+    /// Whoever can raise one kind of question makes nobody wait for another.
+    fn pause(&self) -> &'static SpinLock<Pause> {
+        static DISK: SpinLock<Pause> = SpinLock::new(Pause::new());
+        static SAFE_MODE: SpinLock<Pause> = SpinLock::new(Pause::new());
+        match self {
+            About::Disk(_) => &DISK,
+            #[cfg(feature = "tpm")]
+            About::Floor(asked) => asked.pause(),
+            About::SafeMode => &SAFE_MODE,
+        }
+    }
+}
+
+pub(super) struct Up {
     question: Question,
-    blank: Blank,
+    about: About,
     /// When it comes down, ms.
     until: u64,
+    shown: trusted_screen::Shown,
 }
 
 /// Taken after the USB gate's lock, never before it.
 static UP: Mutex<Option<Up>> = Mutex::new(None);
-/// So that a program cannot keep the screen from a new keyboard by asking again and again.
-static PAUSE: SpinLock<Pause> = SpinLock::new(Pause::new());
 
 /// Before the hooks are sealed.
 pub(super) fn install() {
     if install::ON {
+        install::set_draw(azos_crypto::rng::fill);
         azos_syscall::block_host::set_install_hooks(show, look, erased, opened);
         if azos_limits::BLK_INSTALL_USED_WEAKER {
             kprintln!("[DISK] an installer may do more to a disk with data than this security level has by default");
@@ -69,51 +93,69 @@ impl<const N: usize> Write for Text<N> {
     }
 }
 
-/// Put `blank` before the person. `Err`: the outcome its caller gets.
-fn show(blank: &Blank) -> Result<(), u32> {
-    // A new input device is asked first, and waits for this question from here on.
+/// `f` on the place of the question, or `None` while a new input device is being asked: it waits for the question from here on.
+pub(super) fn unless_asking<R>(f: impl FnOnce(&mut Option<Up>) -> R) -> Option<R> {
     #[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
     let gate = super::usb::gate::GATE.lock();
     #[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
     if gate.asking() {
-        return Err(outcome::BUSY);
+        return None;
     }
-    let now = azos_time::now_ms();
-    if !PAUSE.lock().over(now) {
-        return Err(outcome::BUSY);
-    }
-    let mut up = UP.lock();
-    let mut random = [0u8; 8];
-    // A code from an unseeded pool could be guessed.
-    if !azos_crypto::rng::fill(&mut random) {
-        return Err(outcome::NOT_READY);
-    }
-    let code = azos_drv_input::vouch::digits(u64::from_le_bytes(random));
-    let (path, id, tag, mb) = (blank.name.path, blank.name.id, blank.name.tag(), blank.sectors / 2048);
+    Some(f(&mut UP.lock()))
+}
+
+/// Put a question before the person: `draw` shows it with the code that says yes. `Err`: the outcome its caller gets. After a
+/// no the next one of its kind waits, so that a program cannot keep the screen from a new keyboard by asking again and again.
+pub(super) fn ask(about: About, draw: impl FnOnce(&[u8; 6]) -> Option<trusted_screen::Shown>) -> Result<(), u32> {
+    unless_asking(|up| {
+        let now = azos_time::now_ms();
+        // An installer's next question takes the place of its last one, and of no other's.
+        let disk = |a: &About| matches!(a, About::Disk(_));
+        let others = up.as_ref().is_some_and(|u| !disk(&u.about) || !disk(&about));
+        if others || !about.pause().lock().over(now) {
+            return Err(outcome::BUSY);
+        }
+        let mut random = [0u8; 8];
+        if !super::seed_hold::code_bytes(&mut random) {
+            return Err(outcome::NOT_READY);
+        }
+        let code = azos_drv_input::vouch::digits(u64::from_le_bytes(random));
+        let shown = draw(&code).ok_or(outcome::NOT_READY)?;
+        KEYS.watch(true);
+        let until = now.saturating_add(ASK_MS);
+        *up = Some(Up { question: Question::new(code, until), about, until, shown });
+        Ok(())
+    })
+    .unwrap_or(Err(outcome::BUSY))
+}
+
+/// Put `blank` before the person. `Err`: the outcome its caller gets.
+fn show(blank: &Blank) -> Result<(), u32> {
+    let Some(number) = install::number(&blank.name) else { return Err(outcome::NOT_READY) };
+    let (path, id, tag, mb) = (blank.name.path, blank.name.id, DiskTag(number), blank.sectors / 2048);
     let place = Text::<40>::of(format_args!("{path}, {mb} MB"));
     let which = Text::<40>::of(format_args!("{id}"));
     // The tag is what the installer's list calls the disk.
-    let (heading, ask) = match (blank.used, blank.opens) {
+    let (heading, ask_for) = match (blank.used, blank.opens) {
         (false, _) => (Text::<40>::of(format_args!("Install on the blank disk {tag}?")), "Install the system on"),
         (true, false) => (Text::of(format_args!("ERASE ALL DATA on the disk {tag}?")), "ERASE ALL DATA on"),
         (true, true) => (Text::of(format_args!("ERASE ALL DATA of {tag} and install?")), "ERASE ALL DATA and install the system on"),
     };
-    let line = Text::<288>::of(format_args!(
-        "\n[TRUSTED] {ask} the disk {path}, {id}, {mb} MB, listed as {tag}{}? To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
-        if blank.used { "" } else { ", which is blank" },
-        core::str::from_utf8(&code).unwrap_or("?"),
-    ));
-    let shown = trusted_screen::show(
-        &[heading.bytes(), place.bytes(), which.bytes(), b"Yes: type this with Ctrl+Alt held", &trusted_screen::spaced(&code)],
-        line.bytes(),
-    );
-    if !shown {
-        record(&blank.name, InstallWhy::CannotAsk);
-        return Err(outcome::NOT_READY);
-    }
-    KEYS.watch(true);
-    let until = now.saturating_add(ASK_MS);
-    *up = Some(Up { question: Question::new(code, until), blank: *blank, until });
+    ask(About::Disk(*blank), |code| {
+        let line = Text::<288>::of(format_args!(
+            "\n[TRUSTED] {ask_for} the disk {path}, {id}, {mb} MB, listed as {tag}{}? To say yes, type {} on an accepted keyboard with Ctrl and Alt held.\n",
+            if blank.used { "" } else { ", which is blank" },
+            core::str::from_utf8(code).unwrap_or("?"),
+        ));
+        let shown = trusted_screen::show(
+            &[heading.bytes(), place.bytes(), which.bytes(), b"Yes: type this with Ctrl+Alt held", &trusted_screen::spaced(code)],
+            line.bytes(),
+        );
+        if shown.is_none() {
+            record(&blank.name, InstallWhy::CannotAsk);
+        }
+        shown
+    })?;
     record(&blank.name, if blank.used { InstallWhy::EraseAsked } else { InstallWhy::Asked });
     Ok(())
 }
@@ -126,17 +168,31 @@ fn look() {
         u.question.heard(digit, on_purpose);
     }
     let now = azos_time::now_ms();
-    let asked = install::waiting(u.blank.question);
+    let asked = match u.about {
+        About::Disk(b) => install::waiting(b.question),
+        #[cfg(feature = "tpm")]
+        About::Floor(_) => true,
+        About::SafeMode => true,
+    };
     let yes = match u.question.verdict(now) {
         Verdict::Waiting if asked => return,
         verdict => asked && verdict == Verdict::Yes,
     };
-    let (blank, until) = (u.blank, u.until);
+    let (about, until, shown, tried) = (u.about, u.until, u.shown, u.question.tried());
     *up = None;
     KEYS.watch(false);
-    trusted_screen::clear();
+    trusted_screen::clear(shown);
     drop(up);
-    PAUSE.lock().answered(yes, now);
+    // Only the kernel asks for safe mode, and nobody may be there for hours: silence costs no longer pause.
+    if tried || !matches!(about, About::SafeMode) {
+        about.pause().lock().answered(yes, now);
+    }
+    let blank = match about {
+        About::Disk(blank) => blank,
+        #[cfg(feature = "tpm")]
+        About::Floor(asked) => return super::floor_loss::answered(asked, yes),
+        About::SafeMode => return super::seed_hold::answered(yes),
+    };
     // The task that asked looks at the disk again, or erases it, and `opened` or `erased` hears how that ended.
     if install::answer(blank.question, yes, until) {
         return;
@@ -146,8 +202,7 @@ fn look() {
         false => (InstallWhy::Refused, "left alone, nobody said yes"),
         true => (InstallWhy::Changed, "gone"),
     };
-    record(&blank.name, why);
-    kprintln!("[DISK] {}, {}: {}", blank.name.path, blank.name.id, what);
+    ended(&blank.name, why, what);
 }
 
 const OPENED: &str = "opened for the installer, a person said yes";
@@ -155,10 +210,9 @@ const OPENED: &str = "opened for the installer, a person said yes";
 fn opened(name: &DiskName, open: bool) {
     let (why, what) = match open {
         true => (InstallWhy::Opened, OPENED),
-        false => (InstallWhy::Changed, "NOT opened, though a person said yes: another disk is in its place, or something is written on it by now"),
+        false => (InstallWhy::Changed, "NOT opened, though a person said yes: the yes was too old, the disk was pulled out or is another one, or something is written on it by now"),
     };
-    record(name, why);
-    kprintln!("[DISK] {}, {}: {}", name.path, name.id, what);
+    ended(name, why, what);
 }
 
 fn erased(name: &DiskName, how: Erase) {
@@ -166,25 +220,29 @@ fn erased(name: &DiskName, how: Erase) {
         Erase::Whole => (InstallWhy::ErasedWhole, "erased, a person said yes: all of it, by the disk itself, and what it held is gone"),
         Erase::Edges => (InstallWhy::Erased, "erased, a person said yes: its tables alone, the disk has no command that erases it and nothing else"),
         Erase::EdgesOnly => (InstallWhy::ErasedEdgesOnly, "erased, a person said yes: its tables ALONE. The disk's own erase failed, or what it held may still be there"),
-        Erase::Failed => (InstallWhy::EraseFailed, "not erased: the yes was too old, it is another disk, it did not take the zeros, or the kernel uses it"),
+        Erase::Failed => (InstallWhy::EraseFailed, "not erased: the yes was too old, the disk was pulled out or is another one, it did not take the zeros, or the kernel uses it"),
     };
-    record(name, why);
-    kprintln!("[DISK] {}, {}: {}", name.path, name.id, what);
+    ended(name, why, what);
     // One yes was for both.
     if how != Erase::Failed && install::answered() == Answer::Open {
         opened(name, true);
     }
 }
 
-/// A turn of whoever else reads the keyboards. Is a question of the installer still up?
-#[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+/// A turn of whoever else reads the keyboards. Is a question still up?
 pub(super) fn turn() -> bool {
     look();
     UP.lock().is_some()
 }
 
+/// The record says which disk by its number alone. The kernel log, which holds the serial number, says whose number that is.
+fn ended(name: &DiskName, why: InstallWhy, what: &str) {
+    record(name, why);
+    kprintln!("[DISK] {}, {}, in the records {}: {}", name.path, name.id, name.record_id(), what);
+}
+
 fn record(name: &DiskName, why: InstallWhy) {
     let verdict = if matches!(why, InstallWhy::Asked | InstallWhy::Opened | InstallWhy::EraseAsked | InstallWhy::Erased | InstallWhy::ErasedWhole | InstallWhy::ErasedEdgesOnly) { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
-    let id = name.digest();
+    let id = name.record_id();
     azos_decision::record(azos_decision::Rule::DeviceAdmission, verdict, id as u32, [DeviceBus::InstallTarget.code(), id, why.code()]);
 }

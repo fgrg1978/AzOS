@@ -97,11 +97,53 @@ pub fn idx_for_tid(tid: u32) -> Option<usize> {
     })
 }
 
+#[path = "../../../../../../crates/core/sched/src/tid_scan.rs"]
+pub mod tid_scan;
+#[path = "../../../../../../crates/core/sched/src/seed_row.rs"]
+pub mod seed_row;
+
+struct Slots;
+
+impl tid_scan::Slots for Slots {
+    fn live(&self, idx: usize) -> bool {
+        self.tid(idx) != 0
+    }
+    fn tid(&self, idx: usize) -> u32 {
+        with(|p| p.live.iter().rev().find(|(_, s)| *s == idx).map_or(0, |(t, _)| *t))
+    }
+}
+
+/// As `azos_sched::in_slot_of`, on the real confirmation: a lookup that [`shim_stale_once`] made old names the next task's slot.
+pub fn in_slot_of<T>(tid: u32, write: impl FnOnce(usize) -> T) -> Option<T> {
+    tid_scan::write_held(&Slots, current_task_slot(), tid, idx_for_tid, || (), write)
+}
+
+/// As `azos_sched::read_slot_of`, on the real confirmation.
+pub fn read_slot_of<T>(tid: u32, read: impl FnOnce(usize) -> T) -> Option<T> {
+    tid_scan::read_of(&Slots, current_task_slot(), tid, idx_for_tid, read)
+}
+
+pub mod scheduler {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static EXITING: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    /// The task in `slot` has begun to exit; `None`: none has.
+    pub fn shim_set_exiting(slot: Option<usize>) {
+        EXITING.store(slot.unwrap_or(usize::MAX), Ordering::SeqCst);
+    }
+
+    pub fn slot_is_exiting(idx: usize) -> bool {
+        EXITING.load(Ordering::SeqCst) == idx
+    }
+}
+
 /// `azos_sched::group` as host tests see it: a world
 /// with no thread groups, every task its own process.
 pub mod group {
     pub fn lead_of_idx(_idx: usize) -> u32 { 0 }
     pub fn any_groups() -> bool { false }
+    pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool { f(leader) }
     pub fn proc_of(_idx: usize, tid: u32) -> u32 { tid }
     pub fn proc_tid(tid: u32) -> u32 { tid }
     pub fn live_members(_leader: u32) -> u32 { 1 }
@@ -139,15 +181,43 @@ pub fn task_domain(idx: usize) -> u32 {
     ((lead & 0xFFFF).max(1) << 16) | slot as u32
 }
 
+/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here.
+pub fn domain_of_tid(tid: u32) -> u32 {
+    idx_for_tid(tid).map_or(domain::NONE, task_domain)
+}
+
 /// D2: does the Domain of `tid` have another member?
 pub fn domain_shared(tid: u32) -> bool {
     let lead = leader_of(tid);
     JOINED.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(_, l)| l == lead)
 }
 
-/// The slice of `azos_sched::domain` the capability store reads.
+/// The slice of `azos_sched::domain` the capability store and the row seeding read.
 pub mod domain {
     pub const NONE: u32 = 0;
+
+    /// Of `azos_sched::domain::Info`: whose session it is.
+    pub struct Info {
+        pub owner_root: u64,
+        pub console_login: bool,
+    }
+
+    /// Of `azos_sched::domain::LoginOrigin`.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LoginOrigin { Console, Ssh, Unproven }
+
+    static OWNERS: std::sync::Mutex<Vec<(u32, u64, LoginOrigin)>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn info(key: u32) -> Option<Info> {
+        let owners = OWNERS.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, owner_root, origin) = owners.iter().rev().find(|o| o.0 == key).copied().unwrap_or((key, 0, LoginOrigin::Unproven));
+        (live(key) != 0).then_some(Info { owner_root, console_login: origin == LoginOrigin::Console })
+    }
+
+    pub fn begin_login(key: u32, owner_root: u64, origin: LoginOrigin) -> bool {
+        OWNERS.lock().unwrap_or_else(|e| e.into_inner()).push((key, owner_root, origin));
+        live(key) != 0
+    }
     pub const fn index(key: u32) -> usize {
         (key & 0xFFFF) as usize
     }

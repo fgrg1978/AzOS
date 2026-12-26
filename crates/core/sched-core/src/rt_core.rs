@@ -700,6 +700,41 @@ pub fn proxy_chain(
     None
 }
 
+/// Does the chain of calls of `from` reach `server`: `server_of` names the server a task waits on, for at most `depth` hops? A chain
+/// that comes back to `from` reaches nothing more.
+pub fn waits_on(from: usize, server: usize, depth: usize, server_of: impl Fn(usize) -> Option<usize>) -> bool {
+    let mut t = from;
+    for _ in 0..depth {
+        match server_of(t) {
+            Some(s) if s == from => return false,
+            Some(s) if s == server => return true,
+            Some(s) => t = s,
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Bandwidth inheritance for declared callers: of `donors` (slot, task, level) the most urgent that waits on `server` ([`waits_on`]).
+/// Its budget pays for what `server` runs in the band, at its level. A more urgent waiter with no budget is no donor and changes
+/// nothing here. `None`: nobody pays. Of two at one level the first. The chain of a donor that could not win is not walked: this runs
+/// under the graph lock.
+/// Mutants `band-lender-least-urgent` and `band-lender-no-chain` (any declared task pays).
+pub fn band_lender(
+    server: usize,
+    depth: usize,
+    donors: impl Iterator<Item = (usize, usize, u32)>,
+    server_of: impl Fn(usize) -> Option<usize>,
+) -> Option<(usize, usize, u32)> {
+    let mut best: Option<(usize, usize, u32)> = None;
+    for (slot, d, level) in donors {
+        if best.is_none_or(|(_, _, b)| level < b) && waits_on(d, server, depth, &server_of) {
+            best = Some((slot, d, level));
+        }
+    }
+    best
+}
+
 /// Canary `ipc-budget-canary`: a server's per-call budget is never over (the donation is never stopped).
 const CALL_BUDGET_ON: bool = !cfg!(feature = "ipc-budget-canary");
 

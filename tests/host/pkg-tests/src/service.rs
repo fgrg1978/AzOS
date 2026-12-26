@@ -941,10 +941,10 @@ fn the_installers_row_budgets_its_working_set() {
     let file_ceiling = azos_limits::PKG_MAX_KB as u64 * 1024;
     assert!(tool.mem_pages as u64 * 4096 > file_ceiling, "the running tool must also hold the package");
     let tool_caps = topo.caps_of(tool);
-    assert_eq!(tool_caps.len(), 2, "the call right and the read-only root directory, nothing else");
+    assert_eq!(tool_caps.len(), 2, "the call right and /fat to read, nothing else");
     assert!(tool_caps[0].perms.contains(azos_abi::cap::CapPerms::WRITE) && !tool_caps[0].perms.contains(azos_abi::cap::CapPerms::READ));
-    assert!(tool_caps[1].kind == azos_abi::cap::CapKind::Node && tool_caps[1].target.as_bytes() == b"/"
-        && tool_caps[1].perms == azos_abi::cap::CapPerms::READ, "the package file is opened beneath the read-only root");
+    assert!(tool_caps[1].kind == azos_abi::cap::CapKind::Node && tool_caps[1].target.as_bytes() == b"/fat"
+        && tool_caps[1].dir_rights() == Some(azos_abi::cap::DirRights::READ), "a file from elsewhere is lent to it");
     // The built-in topology is judged by the same rules: it is admitted.
     assert_eq!(topo.admission_check(), Ok(()));
 }

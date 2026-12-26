@@ -18,6 +18,9 @@ pub mod smsc95xx;
 #[cfg(feature = "uvc")]
 pub mod uvc;
 
+/// The interface class of a camera (USB Video Class).
+pub const CLASS_VIDEO: u8 = 0x0e;
+
 /// [`UsbClass`] id, ASCII "USBC".
 pub const USB_CLASS_ID: u32 = 0x5553_4243;
 /// [`UsbDevice`] id, ASCII "USBD".
@@ -104,7 +107,7 @@ pub struct DeviceFacts {
     pub tier: u8,
     /// Another interface has a class the caller listed as conflicting.
     pub composite_conflict: bool,
-    /// What the device was before a reset, its own or the controller's, when it never left its root port. Behind a hub nobody can tell, so never there.
+    /// What the device was before a reset, its own or the controller's, when it never left its root port and has the same functions. Behind a hub nobody can tell, so never there.
     pub before: Option<Claim>,
     /// The hub ports between the root port and the device, four bits each, the first lowest.
     pub route: u32,
@@ -116,6 +119,8 @@ pub struct DeviceFacts {
     pub unlisted: bool,
     /// An administrator approved it.
     pub approved: bool,
+    /// It came while the machine was contained.
+    pub contained: bool,
 }
 
 /// Session, DMA memory, and admission, aside from the pipes. `Usb` hosts a kernel driver. `ring3::Port` hosts a ring-3 one.

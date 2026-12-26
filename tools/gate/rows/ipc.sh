@@ -995,12 +995,13 @@ gate_rows_console_tx_row() {
 # BLOCKING FIFO writer (spins on THRE/TXFE: on a real board ≈ 1.4 ms per
 # 16 B past the first FIFO load at 115200 baud), and `max_masked_fill_bytes`,
 # the most one hold moved with the NON-blocking fill (only into free FIFO
-# slots; under QEMU, which transmits instantly, bounded by TX_IRQ_BUDGET).
+# slots; under QEMU, which transmits instantly, bounded by TX_IRQ_BUDGET and
+# TX_KICK_BUDGET, one 16-byte FIFO each).
 # The row wants tx_async=1, no blocking byte in any hold, the fill bound, and
 # the splice count clean. The canary row builds `console-tx-sync` (the old
 # synchronous path) and wants the blocking bytes back above one FIFO load.
 # Measured: base e8d673e max_masked_wire_bytes 86..128 on both
-# ISAs; TX ring 0 (fill 16..256); console-tx-sync 86+.
+# ISAs; TX ring 0; console-tx-sync 86+.
 console_tx_row() { # <label> <isa: rv|arm> <smp> <async|sync>
     local label="$1" isa="$2" smp="$3" mode="$4"
     printf "  %-26s" "${label}..."
@@ -1048,10 +1049,10 @@ console_tx_row() { # <label> <isa: rv|arm> <smp> <async|sync>
         if ! verdict="$(bash tools/gate/console_splice_count.sh "$log")"; then
             bad; echo "      $verdict"; echo "      log kept: $log"; return
         fi
-        if [ "$tx_async" = "1" ] && [ "$wire" -eq 0 ] && [ "$fill" -le 256 ]; then
+        if [ "$tx_async" = "1" ] && [ "$wire" -eq 0 ] && [ "$fill" -le 16 ]; then
             ok; echo "      tx_async=1 max_masked_wire_bytes=0 max_masked_fill_bytes=$fill"; rm -f "$log"; return 0
         fi
-        bad; echo "      want tx_async=1 max_masked_wire_bytes=0 fill<=256, got tx_async=$tx_async wire=$wire fill=$fill"
+        bad; echo "      want tx_async=1 max_masked_wire_bytes=0 fill<=16, got tx_async=$tx_async wire=$wire fill=$fill"
     else
         if [ "$tx_async" = "0" ] && [ "$wire" -gt 16 ]; then
             ok; echo "      canary: tx_async=0 max_masked_wire_bytes=$wire (> one 16-byte FIFO load)"; rm -f "$log"; return 0
@@ -1149,6 +1150,13 @@ host_job mutant_row "io_ring: child of any parent canary" ring-child-any-parent
 host_job mutant_row "io_ring: child ends while parking canary" ring-child-no-second-look
 host_job mutant_row "io_ring: child waiter outlives its ring canary" ring-child-waiter-outlives
 host_job mutant_row "io_ring: child wait of any class canary" ring-child-any-class
+host_job mutant_row "io_ring: close refuses pass canary" ring-close-refuses-pass
+host_job mutant_row "io_ring: close skips unmap hold canary" ring-close-skips-unmap-hold
+host_job mutant_row "io_ring: closing ring escapes quota canary" ring-close-escapes-quota
+host_job mutant_row "io_ring: exec forgets closing ring canary" ring-close-forgets-charge
+host_job mutant_row "io_ring: exit skips closing ring canary" ring-close-skips-exit-charge
+host_job mutant_row "io_ring: spawn omits poller canary" spawn-omits-poller-permit
+host_job mutant_row "io_ring: server omits buffers canary" server-omits-registered-buffers
 host_job mutant_row "io_ring: submit lost to a pass canary" ring-submit-lost-to-a-pass
 host_job mutant_row "io_ring: owed pass unkicked canary" ring-owed-pass-unkicked
 host_job mutant_row "io_ring: pass owed with no worker canary" ring-owed-without-worker
@@ -1406,6 +1414,30 @@ host_job host_feature_row "driver swap: bounded top-ups" ipc-tests driver-swap r
 host_job host_feature_row "driver swap: late shared object" ipc-tests driver-swap late_shared_object_refuses_swap
 host_job host_feature_row "driver swap: adoption refusal" ipc-tests driver-swap adoption_refusal_releases_meta
 host_job host_feature_row "driver swap: shared source refused" ipc-tests driver-swap shared_source_adoption_refused
+# The server that leaves gives its address space's part of the ledgers back; the Domain lives on.
+host_job host_feature_row "driver swap: bill after 100 swaps" ipc-tests driver-swap hundred_swaps_keep_used
+host_job host_feature_row "driver swap: bill after a failure" ipc-tests driver-swap failed_swap_keeps_used
+host_job host_feature_row "driver swap: bill of a killed pair" ipc-tests driver-swap killed_pair_gives_bill_once
+host_job host_feature_row "driver swap: late charges carried" ipc-tests driver-swap move_carries_late_charges
+host_job host_feature_row "driver swap: charge after the move" ipc-tests driver-swap late_charge_never_overpays
+host_job host_feature_row "driver swap: exec beside a peer" ipc-tests driver-swap exec_keeps_peer_pages
+host_job host_feature_row "driver swap: left slot waits" ipc-tests driver-swap left_slot_waits_for_pages
+host_job host_feature_row "driver swap: ring made while joining" ipc-tests driver-swap joining_ring_pays_there
+host_job host_feature_row "driver swap: refused teardown stays charged" ipc-tests driver-swap refused_teardown_keeps_bill
+host_job host_feature_row "driver swap: exiting successor stays" ipc-tests driver-swap exiting_successor_stays
+host_job host_feature_row "driver swap: left Domain is closed" ipc-tests driver-swap left_domain_takes_nobody
+host_job host_feature_row "driver swap: exit during the move" ipc-tests driver-swap exit_waits_for_move
+host_job mutant_row "driver swap: exit keeps bill mutant" bill-frames-kept
+host_job host_feature_row "driver swap: handles after 100 swaps" ipc-tests driver-swap hundred_swaps_keep_handles
+host_job host_feature_row "driver swap: a name both have" ipc-tests driver-swap shared_name_ends_last
+host_job host_feature_row "driver swap: handles after a failure" ipc-tests driver-swap failed_swap_keeps_old_handles
+host_job host_feature_row "driver swap: served endpoint stays" ipc-tests driver-swap served_endpoint_stays
+host_job host_feature_row "driver swap: one handle, two objects" ipc-tests driver-swap other_object_is_not_shared
+host_job host_feature_row "driver swap: a handle found late" ipc-tests driver-swap found_handle_outlives_old
+host_job host_feature_row "driver swap: close asks under the lock" ipc-tests driver-swap close_asks_under_the_lock
+host_job host_feature_row "driver swap: a lost find" ipc-tests driver-swap lost_find_looks_again
+host_job host_feature_row "driver swap: unreached endpoint ends" ipc-tests driver-swap unreached_endpoint_ends
+host_job host_feature_row "driver swap: exit asks for unreached" ipc-tests driver-swap exit_asks_for_unreached
 host_job host_canary_row "memobj: rekey meta charge skipped canary" ipc-tests memobj-rekey-skipped-canary \
     rekey_gives_back_meta_charge
 } # gate rows
@@ -2691,7 +2723,7 @@ gate_rows_ntest_rv() {
 # line, which states how many checks passed: a check added, gone or no longer reached changes the count, and the count
 # changes in the rv, arm and x86 rows in the same commit as the check.
 make_disk "$AZOS_OUT/build/disk-ntest.img"
-par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 161 ok, 0 failed" 420 \
+par_row qemu_run "ntest: native system from ring 3 (rv)" "NTEST] done: 162 ok, 0 failed" 420 \
     -smp 4 -global virtio-mmio.force-legacy=false \
     -drive file=$AZOS_OUT/build/disk-ntest.img,if=none,format=raw,id=hd0 \
     -device virtio-blk-device,drive=hd0
@@ -2709,6 +2741,8 @@ gate_rows_aarch64_ntest_row() {
 #                                                     its own CPU alone, so some are refused with others free
 #   ntest: schedctl move canary (arm)                 feature `schedctl-no-move-canary`: SYS_SCHEDCTL answers 0 and moves
 #                                                     nothing; the real-time checks fail
+#   ntest: ended rt thread owes nothing canary (arm)  `canary=rt-ended-owes-nothing`: the share of a thread that ended is
+#                                                     free at once, so the next one runs beside what is left of it
 # A canary that turns several checks red states the count and that at least one failed, with the one named.
 aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, or + for at least one> [runtime canary] [failing check]
     local label="$1" feats="$2" checks="$3" want_fail="$4" canary="${5:-}" failing="${6:-}"
@@ -2761,22 +2795,24 @@ aarch64_ntest_row() { # aarch64_ntest_row <label> <features> <checks> <failed, o
     fi
     ok; rm -f "${log:?}"
 }
-par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 161 0
-par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 161 1 \
+par "ntest: native system from ring 3 (arm)" aarch64_ntest_row "ntest: native system from ring 3 (arm)" qemu 162 0
+par "ntest: native system from ring 3 canary (arm)" aarch64_ntest_row "ntest: native system from ring 3 canary (arm)" qemu 162 1 \
     call-timeout-strands-caps "ipc: the capability it moved is back in the caller"
-par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 161 + \
+par "ntest: cow break canary (arm)" aarch64_ntest_row "ntest: cow break canary (arm)" qemu,memobj-cow-no-break-canary 162 + \
     "" "memory: a clone and its source never see each other's stores"
-par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 161 + \
+par "ntest: schedctl move canary (arm)" aarch64_ntest_row "ntest: schedctl move canary (arm)" qemu,schedctl-no-move-canary 162 + \
     "" "sched: an admitted rt thread reads back as rt (fair is Busy)"
-par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 161 + \
+par "ntest: rt own cpu canary (arm)" aarch64_ntest_row "ntest: rt own cpu canary (arm)" qemu,rt-admit-own-cpu-canary 162 + \
     "" "sched: rt threads fill every cpu at the first call"
+par "ntest: ended rt thread owes nothing canary (arm)" aarch64_ntest_row "ntest: ended rt thread owes nothing canary (arm)" qemu 162 + \
+    rt-ended-owes-nothing "sched: the share of an rt thread that spent its budget and ended is Busy, and free within a period"
 } # gate rows
 
 # gate-slot: x86_user_shell_row 64
 gate_rows_x86_ntest_row() {
 # ntest on x86_64: the verdict of the arm row.
 x86_ntest_row() {
-    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 161 ok, 0 failed"
+    local label="ntest: native system from ring 3 (x86)" want="[NTEST] done: 162 ok, 0 failed"
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
     local log="$CI_LOG_DIR/x86-ntest.log" kimg="$CI_LOG_DIR/kernel-x86-ntest" disk="$CI_LOG_DIR/disk-x86-ntest.img"
@@ -2796,4 +2832,59 @@ x86_ntest_row() {
     ok; rm -f "${log:?}"
 }
 par "ntest: native system from ring 3 (x86)" x86_ntest_row
+} # gate rows
+
+# gate-slot: entropy_process_row 20
+gate_rows_ring_abitest() {
+ring_abitest() { # <label> <ISA>
+    local isa="$2" base="$ROW_DIR/ring-$2" cfg="$ROW_DIR/server.config" src sel ram
+    local ENTSEED_RV_KERNEL="$base.kernel" ENTSEED_A64_IMG="$base.kernel"
+    local stop='\[ABITEST\] (ALL PASSED|FAILED:)'
+    printf "  %-26s" "${1}..."
+    gate_config "server-server-${isa}-dev+qemu" "$cfg" CONFIG_IORING_REGBUFS=y || { bad; return; }
+    ram="$(kconf_val "$cfg" RAM_SIZE)M"
+    sel="sqpoll-bench,ipc-endpoint-canary,CONFIG_IORING_SQPOLL=y"
+    case "$isa" in
+        riscv64) src="$AZOS_OUT/build/disk-abitest.img"
+            KCONFIG_CONFIG="$cfg" kbuild "qemu,$sel" && cp "$KERNEL" "$base.kernel" ;;
+        aarch64) src="$AZOS_OUT/build/disk-aarch64-abitest.img"
+            AARCH64_CONFIG="$cfg" a64_kbuild "qemu,$sel" && cp "$A64_IMG" "$base.kernel" ;;
+        x86_64) src="$AZOS_OUT/build/disk-x86_64-abitest.img"
+            X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$base.expanded" x86_kbuild "$sel" "$base.kernel" ;;
+    esac || { bad; return; }
+    make_disk "$src" && cp "$src" "$base.img" && printf B | mcopy -o -i "$base.img" - ::RING.TST || { bad; return; }
+    par_ready
+    if [ "$isa" = x86_64 ]; then
+        x86_qemu "$base.kernel" "$base.log" 150 "$stop|KERNEL PANIC" -smp 2 -m "$ram" \
+            -global virtio-mmio.force-legacy=false -drive "file=$base.img,if=none,format=raw,id=d0" \
+            -device virtio-blk-device,drive=d0 -device virtio-rng-device || return
+    else
+        entseed_boot "$isa" "$base.img" "$base.log" yes "$stop" 300 "" "" "$ram"
+    fi
+    rm -f "$base.img" "$base.kernel" "$base.kernel.features"
+    local check
+    for check in "worker releases closed ring" "spawned row starts poller" "registered buffer reads marker"; do
+        grep -aqF "[ABITEST]   ok   $check" "$base.log" || { bad; echo "      missing '$check' in $base.log"; return; }
+    done
+    if grep -aqF '[ABITEST] ALL PASSED' "$base.log" && ! grep -aqE 'KERNEL PANIC|\[FATAL\]|\[ABITEST\]  FAIL' "$base.log"; then
+        ok; rm -f "$base.log"
+    else
+        bad; echo "      ring checks failed: $base.log"
+    fi
+}
+} # gate rows
+
+# gate-slot: irq_handlers_on_their_own_stack 41
+gate_rows_rv_server_ring() {
+    par_row ring_abitest "riscv64: server ring ABI" riscv64
+} # gate rows
+
+# gate-slot: aarch64_watchdog_wired 31
+gate_rows_arm_server_ring() {
+    par_row ring_abitest "aarch64: server ring ABI" aarch64
+} # gate rows
+
+# gate-slot: x86_user_shell_row 66
+gate_rows_x86_server_ring() {
+    par_row ring_abitest "x86_64: server ring ABI" x86_64
 } # gate rows

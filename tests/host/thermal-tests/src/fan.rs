@@ -203,6 +203,44 @@ fn a_refused_fan_command_is_recorded_and_holds_the_level_cautious() {
     assert!(records(&r.thermal).contains(&(Event::FanAccepted, 0)));
 }
 
+/// One passive trip, answered only by `fan` from off to `max`.
+fn fan_alone(fan: FanSpec, max: u8) -> Runtime {
+    let mut t = Thermal::new();
+    let fan = t.push_fan(fan).unwrap();
+    let mut z = Zone::new(b"board-thermal", 0);
+    z.poll_ms = 100;
+    z.poll_passive_ms = 100;
+    let trip = z.push_trip(Trip { temp_mdeg: HIGH, hyst_mdeg: HYST, kind: TripKind::Passive }).unwrap();
+    z.push_fan_map(FanMap { trip, fan, min_state: 0, max_state: max }, t.fans()).unwrap();
+    t.push_zone(z).unwrap();
+    Runtime::new(t)
+}
+
+/// A fan that turns answers passive heat without a clock; one that refuses its command, or that can never turn, does not.
+///
+/// Mutants `thermal-fan-uncooled`, `thermal-still-fan-cools`, `thermal-refused-fan-cools`.
+#[test]
+fn a_working_fan_cools_a_passive_trip() {
+    let m = model(0);
+    let mut hw = Hw { temp: HIGH + 1_000 };
+    let mut r = fan_alone(case_fan(), 3);
+    let mut fans = Fans { pulses: Some(5), ..Fans::default() };
+    for k in 0..10 {
+        assert_eq!(tick(&mut r, &mut hw, &mut fans, &m, k * 100).level, 0, "the fan cools the trip");
+    }
+    assert_eq!(duty(&r.thermal), DUTY_FULL);
+
+    let mut refused = Fans { refuse: true, ..Fans::default() };
+    let mut r = fan_alone(case_fan(), 3);
+    assert_eq!(tick(&mut r, &mut hw, &mut refused, &m, 0).level, LEVEL_CAUTIOUS, "the fan refused its command");
+
+    for (still, max) in [(case_fan(), 0), (FanSpec::new(&[0, 0], 0, false).unwrap(), 1)] {
+        let mut r = fan_alone(still, max);
+        let s = tick(&mut r, &mut hw, &mut Fans::default(), &m, 0);
+        assert_eq!(s.level, LEVEL_CAUTIOUS, "a fan that never turns cools nothing");
+    }
+}
+
 /// Without a tachometer a driven fan cannot be detected as stalled.
 #[cfg(not(feature = "fan-tach"))]
 #[test]

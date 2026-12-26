@@ -4,7 +4,7 @@
 
 use azos_input_wire::event::*;
 use azos_usb::admit::{Admission, Reason, Row};
-use azos_usb::confirm::{Code, Gate, Kind, RootPort, Standing, Subject, DIGITS, LOCK_MS, TRIES};
+use azos_usb::confirm::{boot_limit, BootLimit, Code, Gate, Kind, RootPort, Standing, Subject, DIGITS, LOCK_MS, NOTICE_MS, TRIES};
 use azos_usb::usbcore::Standing as Admitted;
 use azos_usb::Claim;
 use azos_usb_tests::devices::*;
@@ -118,13 +118,16 @@ fn enter_does_not_repeat<P: Place>() {
     assert!(b.events().is_empty(), "{:?}", b.events());
 }
 
-fn no_screen<P: Place>() {
-    let mut b: P = after_boot();
+fn no_screen<P: Place>(pid: u16) {
+    let mut b = P::gated();
     b.with_desk(|d| d.screen.works = false);
-    let kb = plug(&mut b, 1, 0x06);
+    let first = plug(&mut b, 1, 0x50);
+    b.run(BOOT_MS);
+    let kb = plug(&mut b, 2, pid);
+    assert!(types(&mut b, &first));
     assert!(!types(&mut b, &kb));
     assert_eq!(b.with_desk(|d| d.gate.refused), 1);
-    assert!(reasons(0x7777_0006).iter().all(|&r| r == Reason::CannotAsk as u64));
+    assert_eq!(reasons(0x7777_0000 | pid as u32), [Reason::CannotAsk as u64], "refused once, and recorded");
 }
 
 fn another_keyboard<P: Place>() {
@@ -277,6 +280,24 @@ fn over_a_reset<P: Place>() {
     assert_eq!(b.with_desk(|d| d.screen.challenges), 1);
 }
 
+/// It stayed in its port, and what trusted it was another function.
+fn turned_keyboard<P: Place>() {
+    let mut b: P = after_boot();
+    let dev = device(0x7777, 0x7f, &[iface(0, 3, 0, 0, vec![ep(0x81, 3, 8, 10)])]);
+    dev.borrow_mut().report_descs.push((0, BOOT_KEYBOARD.to_vec()));
+    b.hw().attach_root(1, dev.clone());
+    b.run(600);
+    let code = shown(&mut b).unwrap();
+    type_code(&mut b, &dev, code);
+    assert!(types(&mut b, &dev));
+    let keyboard = keyboard_with_descriptor(0x7777, 0x7f).borrow().config.clone();
+    dev.borrow_mut().config = keyboard;
+    b.hw().raise_hse();
+    b.run(600);
+    assert!(!types(&mut b, &dev));
+    assert!(shown(&mut b).is_some());
+}
+
 fn swapped_before<P: Place>() {
     let mut b = P::gated();
     plug(&mut b, 1, 0x25);
@@ -315,15 +336,27 @@ fn behind_a_hub<P: Place>() {
     assert!(shown(&mut b).is_some());
 }
 
-fn naming_row<P: Place>() {
-    let mut b: P = after_boot();
+/// A device a row names comes at boot, leaves, and is plugged in again.
+fn naming_row<P: Place>(trust_named: bool) {
+    let mut b = P::gated();
+    b.with_desk(|d| d.gate = Gate::with_policy(true, trust_named));
     let mut rows = Admission::with_default(false);
     rows.push(Row { port: None, vid: Some(0x7777), pid: Some(0x28), class: Some(3), allow: true, on: azos_usb::admit::On::Any, bulk_only: false });
     rows.push(Row { port: None, vid: None, pid: None, class: Some(3), allow: true, on: azos_usb::admit::On::Any, bulk_only: false });
     b.with_usb(|u| u.set_admission(rows));
-    let presenter = plug(&mut b, 1, 0x28);
-    assert!(types(&mut b, &presenter));
-    let other = plug(&mut b, 2, 0x29);
+    let first = plug(&mut b, 1, 0x53);
+    let at_boot = plug(&mut b, 2, 0x28);
+    assert!(types(&mut b, &first) && types(&mut b, &at_boot));
+    b.hw().detach_root(2);
+    b.run(BOOT_MS);
+    let presenter = plug(&mut b, 2, 0x28);
+    assert_eq!(types(&mut b, &presenter), trust_named);
+    if !trust_named {
+        let code = shown(&mut b).expect("a code is on the screen");
+        type_code(&mut b, &presenter, code);
+        assert!(types(&mut b, &presenter));
+    }
+    let other = plug(&mut b, 3, 0x29);
     assert!(!types(&mut b, &other));
     assert!(shown(&mut b).is_some());
 }
@@ -460,6 +493,109 @@ fn approved_types_code<P: Place>() {
     assert!(types(&mut b, &kb));
 }
 
+/// Its ids are in a signed row, it is there at boot, and rows are enough after boot too: on a contained machine it types the code all
+/// the same, and so does one no row names beside it.
+fn contained_named<P: Place>(pid: u16) {
+    let mut b: P = asking(pid);
+    b.with_desk(|d| d.gate = Gate::with_policy(true, true));
+    b.with_usb(|u| u.set_contained(true));
+    for (port, pid) in [(1, pid), (2, pid + 1)] {
+        let kb = plug(&mut b, port, pid);
+        assert!(!types(&mut b, &kb), "{pid:#x}");
+        let code = shown(&mut b).expect("a code is on the screen");
+        type_code(&mut b, &kb, code);
+        assert!(types(&mut b, &kb), "{pid:#x}");
+        assert_eq!(count(0x7777_0000 | pid as u32, Reason::Confirmed), 1, "{pid:#x}");
+    }
+}
+
+/// `USB_HID_CONFIRM` is off: a keyboard types at once, until the machine is contained.
+fn contained_without_option<P: Place>(pid: u16) {
+    let mut b = P::gated();
+    b.with_desk(|d| d.gate = Gate::with_policy(false, true));
+    let first = plug(&mut b, 1, pid);
+    assert!(types(&mut b, &first));
+    b.with_usb(|u| u.set_contained(true));
+    let second = plug(&mut b, 2, pid + 1);
+    assert!(!types(&mut b, &second));
+    let code = shown(&mut b).expect("a code is on the screen");
+    type_code(&mut b, &second, code);
+    assert!(types(&mut b, &second) && types(&mut b, &first));
+    assert_eq!(b.with_desk(|d| (d.gate.let_in, d.gate.refused)), (1, 0), "what the console says");
+    // Neither a screen nor a serial line.
+    b.with_desk(|d| d.screen.works = false);
+    let third = plug(&mut b, 3, pid + 2);
+    assert!(!types(&mut b, &third));
+    assert_eq!(count(0x7777_0000 | (pid + 2) as u32, Reason::CannotAsk), 1);
+}
+
+/// `USB_HID_CONFIRM` is off and the machine is contained. A device that was not let in reports and is pulled out, so the
+/// kernel may hear of its leaving before it reads the driver's last events.
+fn last_words<P: Place>(pid: u16) {
+    for (n, (descriptor, report)) in [(BOOT_KEYBOARD, &[0u8, 0, USAGE_A, 0, 0, 0, 0, 0][..]), (BOOT_MOUSE, &[1, 5, 0][..])].into_iter().enumerate() {
+        for turns in 0..8 {
+            let mut b = P::gated();
+            b.with_desk(|d| d.gate = Gate::with_policy(false, true));
+            b.with_usb(|u| u.set_contained(true));
+            let dev = device(0x7777, pid + n as u16, &[iface(0, 3, 1, 1, vec![ep(0x81, 3, 8, 10)])]);
+            dev.borrow_mut().report_descs.push((0, descriptor.to_vec()));
+            b.hw().attach_root(1, dev.clone());
+            b.run(600);
+            assert_eq!(b.running(), 1);
+            b.hw().inject_in(&dev, 1, report);
+            b.run(turns);
+            b.hw().detach_root(1);
+            b.run(300);
+            assert!(b.events().iter().all(|e| e.1 == EV_SYN), "after {turns} turns: {:?}", b.events());
+        }
+    }
+}
+
+fn leaves_with_a_key_down<P: Place>() {
+    let mut b = P::gated();
+    let kb = plug(&mut b, 1, 0x7e);
+    b.hw().inject_in(&kb, 1, &[0, 0, USAGE_A, 0, 0, 0, 0, 0]);
+    b.run(30);
+    b.hw().detach_root(1);
+    b.run(300);
+    assert_eq!(b.events().iter().map(|e| (e.2, e.3)).collect::<Vec<_>>(), [(KEY_A, 1), (KEY_A, 0)]);
+}
+
+/// A machine with a serial line and no trusted screen. A yes from before the containment is no code.
+fn contained_serial<P: Place>(pid: u16) {
+    let mut b: P = asking(pid);
+    b.with_desk(|d| d.screen.serial = true);
+    plug(&mut b, 1, pid);
+    let kb = plug(&mut b, 2, pid + 1);
+    let (standing, claim) = found(&mut b, pid + 1);
+    assert_eq!(standing, Admitted::Waiting);
+    b.with_usb(|u| {
+        u.answer(claim, 1, true).unwrap();
+        u.set_contained(true);
+    });
+    b.run(600);
+    assert!(!types(&mut b, &kb));
+    let code = shown(&mut b).expect("the serial line shows a code");
+    type_code(&mut b, &kb, code);
+    assert!(types(&mut b, &kb));
+}
+
+/// A device that says it is a boot protocol keyboard and reports a pointer.
+fn contained_pointer<P: Place>(pid: u16) {
+    for contained in [false, true] {
+        let mut b: P = after_boot();
+        b.with_usb(|u| u.set_contained(contained));
+        let mouse = device(0x7777, pid + contained as u16, &[iface(0, 3, 1, 1, vec![ep(0x81, 3, 8, 10)])]);
+        mouse.borrow_mut().report_descs.push((0, BOOT_MOUSE.to_vec()));
+        b.hw().attach_root(1, mouse.clone());
+        b.run(600);
+        assert_eq!(b.running(), 1);
+        b.hw().inject_in(&mouse, 1, &[1, 5, 0]);
+        b.run(30);
+        assert_eq!(b.events().iter().any(|e| e.1 == EV_REL || e.2 == BTN_LEFT), !contained);
+    }
+}
+
 /// How many records of `reason` the device has.
 fn count(vid_pid: u32, reason: Reason) -> usize {
     reasons(vid_pid).iter().filter(|&&r| r == reason as u64).count()
@@ -486,6 +622,48 @@ fn answer_recorded_once() {
     plug(&mut b, 2, 0x3e);
     approve(&mut b, 0x3e);
     assert_eq!((b.running(), count(0x7777_003e, Reason::Approved)), (2, 1));
+}
+
+/// Mutants `usb-contained-first-trusted`, `usb-contained-name-trusted`.
+#[test]
+fn contained_named_keyboard_types_code() {
+    contained_named::<Direct>(0x60);
+    contained_named::<Ring3>(0x64);
+}
+
+/// Mutant `usb-contained-code-optional`.
+#[test]
+fn contained_code_is_no_option() {
+    contained_without_option::<Direct>(0x74);
+    contained_without_option::<Ring3>(0x77);
+}
+
+/// Mutants `usb-parted-device-trusted`, `usb-parted-device-moves`.
+#[test]
+fn refused_device_last_words_dropped() {
+    last_words::<Direct>(0x7a);
+    last_words::<Ring3>(0x7c);
+}
+
+/// Mutant `usb-parted-keys-held`.
+#[test]
+fn parting_keyboard_releases_keys() {
+    leaves_with_a_key_down::<Direct>();
+    leaves_with_a_key_down::<Ring3>();
+}
+
+/// Mutant `usb-contained-approval-is-code`.
+#[test]
+fn contained_serial_machine_shows_code() {
+    contained_serial::<Direct>(0x68);
+    contained_serial::<Ring3>(0x6c);
+}
+
+/// Mutant `usb-contained-pointer-heard`.
+#[test]
+fn contained_keyboard_moves_no_pointer() {
+    contained_pointer::<Direct>(0x70);
+    contained_pointer::<Ring3>(0x72);
 }
 
 #[test]
@@ -568,8 +746,8 @@ fn entering_code_does_not_repeat() {
 
 #[test]
 fn no_screen_refuses_late_keyboard() {
-    no_screen::<Direct>();
-    no_screen::<Ring3>();
+    no_screen::<Direct>(0x51);
+    no_screen::<Ring3>(0x52);
 }
 
 #[test]
@@ -626,6 +804,13 @@ fn accepted_keyboard_survives_a_reset() {
     over_a_reset::<Ring3>();
 }
 
+/// Mutant `usb-changed-device-kept`.
+#[test]
+fn changed_after_reset_is_asked() {
+    turned_keyboard::<Direct>();
+    turned_keyboard::<Ring3>();
+}
+
 #[test]
 fn swapped_before_reset_is_asked() {
     swapped_before::<Direct>();
@@ -646,8 +831,48 @@ fn hub_keyboard_asked_after_reset() {
 
 #[test]
 fn naming_row_skips_the_code() {
-    naming_row::<Direct>();
-    naming_row::<Ring3>();
+    naming_row::<Direct>(true);
+    naming_row::<Ring3>(true);
+}
+
+#[test]
+fn named_keyboard_needs_code() {
+    naming_row::<Direct>(false);
+    naming_row::<Ring3>(false);
+}
+
+/// The boot tells what `named_keyboard_needs_code` shows of the time it names. Mutants `usb-boot-limit-untold`, `usb-boot-limit-any-row`,
+/// `usb-boot-limit-other-controller`, `usb-boot-limit-no-serial`.
+#[test]
+fn boot_tells_the_ids_limit() {
+    let rows = |all: &[Row]| {
+        let mut a = Admission::with_default(false);
+        all.iter().for_each(|r| a.push(*r));
+        a
+    };
+    let named = row(0x63);
+    let told = boot_limit(true, false, 3000, false, &rows(&[named]));
+    assert_eq!(told, Some(BootLimit(3000)));
+    let text = told.unwrap().to_string();
+    assert!(text.contains("3000 ms") && text.contains("copied") && text.contains("USB_HID_BOOT_MS=0"), "{text}");
+    for (on, trust_named, boot_ms) in [(false, false, 3000), (true, true, 3000), (true, false, 0)] {
+        assert_eq!(boot_limit(on, trust_named, boot_ms, false, &rows(&[named])), None, "{on} {trust_named} {boot_ms}");
+    }
+    let of = |class, serial| boot_limit(true, false, 3000, serial, &rows(&[Row { class, ..named }])).is_some();
+    assert!(of(None, false), "a row that names no class admits a keyboard too");
+    assert!(!of(Some(8), true), "a disk types nothing");
+    assert_eq!((of(Some(2), false), of(Some(2), true)), (false, true), "a serial console types");
+    let elsewhere = Row { on: azos_usb::admit::On::Other, ..named };
+    let refused = Row { allow: false, ..named };
+    assert_eq!(boot_limit(true, false, 3000, false, &rows(&[elsewhere, refused])), None);
+}
+
+/// Which presets and postures ask, expanded from the Kconfig tree.
+#[test]
+fn keyboard_confirmation_defaults() {
+    let suite = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let status = std::process::Command::new("python3").arg(suite.join("confirm_defaults.py")).current_dir(suite.join("../../..")).status();
+    assert!(status.expect("python3").success());
 }
 
 #[test]
@@ -660,7 +885,7 @@ fn code_digits_follow_random_number() {
 /// The console over a serial device has no keyboard to share a turn with.
 #[test]
 fn late_serial_console_is_asked() {
-    let who = |n: u32| Subject { claim: Claim::new(1, 1, n), root_port: 1, vid_pid: 0x7778_0000 | n, triple: 0x0a_0000, before: None, named: false, unlisted: false, approved: false };
+    let who = |n: u32| Subject { claim: Claim::new(1, 1, n), root_port: 1, vid_pid: 0x7778_0000 | n, triple: 0x0a_0000, before: None, named: false, unlisted: false, approved: false, contained: false };
     let (mut g, mut screen) = (Gate::new(true), Screen { works: true, ..Screen::default() });
     g.seen(&who(1), 0);
     assert_eq!(g.meet(who(1).claim, Kind::Serial), Standing::Trusted);
@@ -698,7 +923,7 @@ impl Bare {
 
     fn come(&mut self, n: u32, root_port: u8) -> Claim {
         let claim = Claim::new(1, 1, n);
-        self.gate.seen(&Subject { claim, root_port, vid_pid: 0x7779_0000 | n, triple: 0x03_0101, before: None, named: false, unlisted: false, approved: false }, self.now_ms);
+        self.gate.seen(&Subject { claim, root_port, vid_pid: 0x7779_0000 | n, triple: 0x03_0101, before: None, named: false, unlisted: false, approved: false, contained: false }, self.now_ms);
         self.gate.meet(claim, Kind::Keyboard);
         self.pass(1);
         claim
@@ -788,4 +1013,68 @@ fn many_ports_clear_no_lock() {
 #[test]
 fn prompt_names_the_port() {
     assert_eq!(RootPort { controller: 1, port: 12 }.to_string(), "USB 1, port 12");
+}
+
+/// Mutants `usb-lock-untold`, `usb-lock-notice-stays`.
+#[test]
+fn lock_names_port_and_time() {
+    let mut b = Bare::new();
+    let port = |port| RootPort { controller: 0, port };
+    let hostile = b.come(1, 1);
+    for _ in 0..TRIES {
+        assert_eq!(b.screen.locked, None);
+        b.enter(hostile, wrong(b.screen.shown.unwrap()));
+    }
+    let (at, left) = b.screen.locked.expect("the screen says so");
+    assert!(at == port(1) && left > LOCK_MS - 10 && left <= LOCK_MS, "{left}");
+    assert!(!b.gate.at_rest(), "it has to go by itself");
+    b.pass(NOTICE_MS);
+    assert!(b.screen.locked.is_none() && b.gate.at_rest());
+}
+
+/// Mutant `usb-locked-port-untold`.
+#[test]
+fn locked_port_says_so_again() {
+    let mut b = Bare::new();
+    let hostile = b.come(1, 1);
+    for _ in 0..TRIES {
+        b.enter(hostile, wrong(b.screen.shown.unwrap()));
+    }
+    b.leave(hostile);
+    b.pass(NOTICE_MS);
+    b.come(2, 1);
+    let left = b.screen.locked.expect("why it gets no code").1;
+    assert!(left > 0 && left <= LOCK_MS - NOTICE_MS, "{left}");
+    b.come(3, 2);
+    assert_eq!((b.asked(), b.screen.locked), (2, None), "a code takes its place");
+    b.pass(NOTICE_MS);
+    assert_eq!(b.asked(), 2, "the code stays when the notice would have gone");
+}
+
+/// Mutant `usb-prompt-time-restarts`.
+#[test]
+fn prompt_says_its_time() {
+    let mut b = Bare::new();
+    let slow = b.come(1, 1);
+    assert_eq!(b.screen.left_ms, CONFIRM_MS);
+    b.pass(5_000);
+    b.enter(slow, wrong(b.screen.shown.unwrap()));
+    let left = b.screen.left_ms;
+    assert!(left <= CONFIRM_MS - 5_000 && left > CONFIRM_MS - 5_100, "{left}");
+}
+
+/// A machine with no trusted screen was contained after an approved device came and before its approval was looked at.
+/// Mutant `usb-containing-approval-is-code`.
+#[test]
+fn containment_overtakes_an_approval() {
+    for contained in [false, true] {
+        let mut b = Bare::new();
+        (b.screen.serial, b.screen.contained) = (true, contained);
+        let claim = Claim::new(1, 1, 1);
+        let who = Subject { claim, root_port: 1, vid_pid: 0x7779_0001, triple: 0x03_0101, before: None, named: false, unlisted: true, approved: true, contained: false };
+        b.gate.seen(&who, b.now_ms);
+        b.gate.meet(claim, Kind::Keyboard);
+        b.pass(1);
+        assert_eq!((b.standing(claim) == Standing::Trusted, b.asked() == 1), (!contained, contained));
+    }
 }

@@ -27,6 +27,8 @@ pub(crate) mod measure;
 pub(crate) use entropy::*;
 #[cfg(feature = "tpm")]
 pub(crate) mod tpm;
+#[cfg(feature = "tpm")]
+pub(crate) mod floor_loss;
 #[cfg(feature = "rtc")]
 pub(crate) mod rtc;
 #[cfg(feature = "can-mcp2515")]
@@ -51,7 +53,7 @@ pub(crate) use sysimage::install_sysimage;
 mod refusal_codes;
 #[cfg(feature = "energy")]
 mod energy;
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 pub(crate) mod thermal;
 #[cfg(feature = "fan")]
 pub(crate) mod fan;
@@ -102,6 +104,7 @@ pub(crate) use manager_lost::{manager_lost, manager_lost_in_the_air};
 mod launch;
 pub(crate) use launch::*;
 pub(crate) mod safe_set;
+pub(crate) mod seed_hold;
 pub(crate) mod pagecache;
 mod blk_irq;
 pub(crate) use blk_irq::*;
@@ -203,6 +206,8 @@ mod asym_ktests;
 mod pt_ktests;
 #[cfg(feature = "ktest")]
 mod freezer_ktests;
+#[cfg(all(feature = "ktest", feature = "system-suspend"))]
+mod suspend_ktests;
 #[cfg(feature = "ktest")]
 mod sched_ktests;
 #[cfg(feature = "ktest")]

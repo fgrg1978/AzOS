@@ -73,36 +73,24 @@ static UNTYPED_CELLS: azos_mm::cache::Cache<[u64; core::mem::size_of::<TableCell
     azos_mm::cache::Cache::retained();
 
 #[cfg(all(target_os = "none", not(feature = "cap-table-cross-type-canary")))]
-fn cell_source() -> *mut TableCell { CELL_CACHE.alloc_zeroed() }
-
+use CELL_CACHE as CELLS;
 #[cfg(all(target_os = "none", feature = "cap-table-cross-type-canary"))]
-fn cell_source() -> *mut TableCell { UNTYPED_CELLS.alloc_zeroed().cast() }
+use UNTYPED_CELLS as CELLS;
 
-/// Host pool, plus room for the cells that lose a race to install.
+#[cfg(target_os = "none")]
+fn cell_source() -> *mut TableCell { CELLS.alloc_zeroed().cast() }
+
+/// A cell that loses the race to install stays allocated.
 #[cfg(not(target_os = "none"))]
 fn cell_source() -> *mut TableCell {
-    use core::cell::UnsafeCell;
-    use core::mem::MaybeUninit;
-    use core::sync::atomic::AtomicUsize;
-    const POOL: usize = MAX_TASKS + 64;
-    struct Host([UnsafeCell<MaybeUninit<TableCell>>; POOL]);
-    // SAFETY: each cell is handed out once.
-    unsafe impl Sync for Host {}
-    static HOST: Host = Host([const { UnsafeCell::new(MaybeUninit::zeroed()) }; POOL]);
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let i = NEXT.fetch_add(1, Ordering::Relaxed);
-    if i >= POOL { return core::ptr::null_mut(); }
-    HOST.0[i].get().cast()
+    extern crate std;
+    std::boxed::Box::into_raw(std::boxed::Box::<TableCell>::new_zeroed()).cast()
 }
 
 #[cfg(target_os = "none")]
 fn cell_return(c: *mut TableCell) {
-    #[cfg(not(feature = "cap-table-cross-type-canary"))]
     // SAFETY: `c` came from `cell_source` and was never published.
-    unsafe { CELL_CACHE.free(c) };
-    #[cfg(feature = "cap-table-cross-type-canary")]
-    // SAFETY: as above.
-    unsafe { UNTYPED_CELLS.free(c.cast()) };
+    unsafe { CELLS.free(c.cast()) };
 }
 
 #[cfg(not(target_os = "none"))]
@@ -267,7 +255,7 @@ pub fn kmem_discharge(key: u32, class: u8, bytes: u64) {
 /// Domain key of `tid`. `0` (nothing billed) when no live task.
 #[inline]
 pub fn domain_key_of(tid: u32) -> u32 {
-    azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain)
+    azos_sched::domain_of_tid(tid)
 }
 
 #[path = "net_scope.rs"]
@@ -277,7 +265,7 @@ pub mod net_scope;
 mod handle_mask;
 #[cfg(target_os = "none")]
 pub use handle_mask::set_isa_code;
-pub use handle_mask::{forget_handle_mask, inherit_handle_mask, mask_of, open_handle, seal_handle};
+pub use handle_mask::{forget_handle_mask, found, inherit_handle_mask, mask_of, open_handle, seal_handle};
 use handle_mask::forget_mask_of;
 
 /// Host ledger: bytes per `(key, class)`, a limit per key. Nothing is
@@ -676,8 +664,9 @@ pub fn table_slot(tid: u32) -> Option<usize> {
 /// Index of `tid`'s domain table, wiping it first if a previous domain still
 /// owns it. `None` for a TID with no live task, including 0.
 ///
-/// `idx_for_tid` takes no `PoolGuard`: a slot being allocated or freed reads
-/// as TID 0 and never matches (`azos_sched::tid_scan`).
+/// The key is confirmed to be `tid`'s (`azos_sched::domain_of_tid`): the checks
+/// after it ask whose the table is, and a table of the next task in the slot
+/// passes them.
 fn slot_for(tid: u32) -> Option<usize> {
     slot_owner(tid).map(|(table, _)| table)
 }
@@ -710,8 +699,7 @@ fn slot_owner_at(tid: u32, at: &mut impl FnMut(TableStep)) -> Option<(usize, u32
     if tid == NO_OWNER {
         return None;
     }
-    let idx = azos_sched::idx_for_tid(tid)?;
-    let key = azos_sched::task_domain(idx);
+    let key = azos_sched::domain_of_tid(tid);
     let table = azos_sched::domain::index(key);
     if key == azos_sched::domain::NONE || table >= MAX_TASKS {
         return None;
@@ -1070,7 +1058,7 @@ pub fn read_table<R>(tid: u32, f: impl FnOnce(&CapTable) -> R) -> Option<R> {
 pub fn read_own_table<R>(f: impl FnOnce(&CapTable) -> R) -> Option<R> {
     let (idx, tid) = azos_sched::current_task_slot()?;
     if azos_limits::RCU_QSBR {
-        if let Some((table, _)) = owned_now(idx) {
+        if let Some((table, _)) = owned_now(azos_sched::task_domain(idx)) {
             return Some(f(&CAP_TABLES[table].table));
         }
     }
@@ -1125,18 +1113,17 @@ fn read_slot(tid: u32) -> Option<((usize, u32), bool)> {
         return None;
     }
     // The caller's own TID names the slot the scheduler already knows.
-    let (idx, own) = match azos_sched::current_task_slot() {
-        Some((i, t)) if t == tid => (i, true),
-        _ => (azos_sched::idx_for_tid(tid)?, false),
+    let (key, own) = match azos_sched::current_task_slot() {
+        Some((i, t)) if t == tid => (azos_sched::task_domain(i), true),
+        _ => (azos_sched::domain_of_tid(tid), false),
     };
-    owned_now(idx).map(|owned| (owned, own))
+    owned_now(key).map(|owned| (owned, own))
 }
 
-/// The table the domain of the task in pool slot `idx` owns and that domain's
-/// key, if it is claimed for it. Two loads, and no write to a shared line.
+/// The table domain `key` owns and the key, if it is claimed for it. No write
+/// to a shared line.
 #[inline(always)]
-fn owned_now(idx: usize) -> Option<(usize, u32)> {
-    let key = azos_sched::task_domain(idx);
+fn owned_now(key: u32) -> Option<(usize, u32)> {
     let table = azos_sched::domain::index(key);
     (key != azos_sched::domain::NONE && table < MAX_TASKS && OWNER[table].load(Ordering::Acquire) == key)
         .then_some((table, key))
@@ -1614,9 +1601,15 @@ pub fn copy_lease(from: u32, to: u32, group: u32, file: Option<CapHandle>) -> Re
 
 /// Free the lease `handle` names, which the caller is giving up: no hook, no sweep.
 pub fn close_lease(tid: u32, handle: CapHandle) {
+    close_lease_when(tid, handle, |_| true);
+}
+
+/// [`close_lease`], if `still` says so of the table under its lock.
+pub(crate) fn close_lease_when(tid: u32, handle: CapHandle, still: impl Fn(&CapTable) -> bool) {
     let Some((idx, owner)) = slot_owner(tid) else { return };
     let table = CAP_TABLES[idx].lock();
-    if still_owned(idx, owner) && table.peek_stored(handle).is_some_and(|(k, _, _)| k == crate::cap::ty::FILE_MAP) {
+    let lease = table.peek_stored(handle).is_some_and(|(k, _, _)| k == crate::cap::ty::FILE_MAP);
+    if still_owned(idx, owner) && lease && still(&table) {
         table.close_lease_raw(handle);
     }
 }
@@ -1630,6 +1623,8 @@ pub fn reset(tid: u32) {
     // A domain's table is wiped when its last member exits, never by a
     // thread's exit.
     if azos_sched::domain_shared(tid) {
+        #[cfg(feature = "driver-swap")]
+        crate::cap::told::close_own(tid);
         return;
     }
     let idx = match slot_for(tid) {
@@ -1959,6 +1954,11 @@ pub struct Closed {
 /// capabilities, owes nothing for a closed one.
 /// Canary `cap-close-mapping-kept-canary`: the hook is not told, and the mapping stays where no revoke finds it.
 pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<Closed> {
+    close_when(tid, handle, kind, |_| true)
+}
+
+/// [`close`], if `still` says so of the table under its lock.
+pub(crate) fn close_when(tid: u32, handle: CapHandle, kind: crate::cap::CapType, still: impl Fn(&CapTable) -> bool) -> Option<Closed> {
     let (idx, owner, table) = loop {
         let (idx, owner) = slot_owner(tid)?;
         let table = CAP_TABLES[idx].lock();
@@ -1970,7 +1970,7 @@ pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<C
     #[cfg(feature = "cap-close-no-gen-canary")]
     let handle = table.at_current_generation(handle);
     let (k, perms, resource) = table.peek_stored(handle)?;
-    if k != kind {
+    if k != kind || !still(&table) {
         return None;
     }
     let object = kind == crate::cap::ty::SHM && !cfg!(feature = "cap-close-mapping-kept-canary");
@@ -1994,6 +1994,14 @@ pub fn close(tid: u32, handle: CapHandle, kind: crate::cap::CapType) -> Option<C
     drop(swept);
     notices();
     Some(Closed { perms, resource, last_read })
+}
+
+/// Does `names` say so of any table? It is told which one is `tid`'s. One table lock at a time, and the tables are gone through twice: a
+/// capability that moves meanwhile to one already asked is met there.
+#[cfg(feature = "driver-swap")]
+pub(crate) fn named_besides(tid: u32, names: impl Fn(&CapTable, bool) -> bool) -> bool {
+    let own = slot_owner(tid).map(|(idx, _)| idx);
+    (0..2).any(|_| CAP_TABLES.made().any(|(i, table)| names(&table.lock(), own == Some(i))))
 }
 
 /// Revoke every capability of `kind` naming index `idx`, by table index.

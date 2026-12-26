@@ -11,6 +11,10 @@ pub mod source;
 pub mod timer_arm;
 #[path = "../../../../crates/core/time/src/awake.rs"]
 pub mod awake;
+#[path = "../../../../crates/core/time/src/watchdog.rs"]
+pub mod watchdog;
+#[cfg(test)]
+mod watchdog_tests;
 
 #[cfg(test)]
 #[path = "../../../../crates/core/time/src/nohz.rs"]

@@ -5,7 +5,7 @@
 
 use azos_firmware::{BusWindow, DmaHooks, Mailbox, MailboxError, MmioPort};
 use azos_sync::SpinLock;
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 use azos_thermal::rpi::RpiFirmware;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
@@ -28,25 +28,25 @@ impl DmaHooks for Hooks {
 type Port = MmioPort<azos_drvkit::Window, Hooks>;
 
 /// One object, so power and thermal never share the channel from two buffers.
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 type Board = RpiFirmware<Port>;
-#[cfg(not(feature = "energy"))]
+#[cfg(not(any(feature = "energy", feature = "thermal")))]
 type Board = Mailbox<Port>;
 
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 fn board(m: Mailbox<Port>) -> Board {
     RpiFirmware::new(m)
 }
-#[cfg(not(feature = "energy"))]
+#[cfg(not(any(feature = "energy", feature = "thermal")))]
 fn board(m: Mailbox<Port>) -> Board {
     m
 }
 
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 fn mailbox(b: &mut Board) -> &mut Mailbox<Port> {
     &mut b.mbox
 }
-#[cfg(not(feature = "energy"))]
+#[cfg(not(any(feature = "energy", feature = "thermal")))]
 fn mailbox(b: &mut Board) -> &mut Mailbox<Port> {
     b
 }
@@ -62,7 +62,7 @@ pub(crate) fn attach(base: usize) {
     BASE.store(base, Ordering::Release);
 }
 
-#[cfg(feature = "energy")]
+#[cfg(all(any(feature = "energy", feature = "thermal"), not(feature = "thermal-watch-smoke")))]
 pub(crate) fn attached() -> bool {
     BASE.load(Ordering::Acquire) != 0
 }
@@ -93,18 +93,14 @@ pub(crate) fn power_on(root: &[u8], device: u32) -> Result<(), Option<MailboxErr
 }
 
 /// `None` when the mailbox is not enabled.
-#[cfg(feature = "energy")]
+#[cfg(any(feature = "energy", feature = "thermal"))]
 pub(crate) fn with<R>(f: impl FnOnce(&mut RpiFirmware<Port>) -> R) -> Option<R> {
     RPI.lock().as_mut().map(f)
 }
 
-/// Once, before the model is resolved. `None`: no node, unknown bus map, or no clock range that can move (QEMU `raspi`). Power in the model is a placeholder.
-#[cfg(feature = "energy")]
-#[cfg_attr(feature = "thermal-smoke", expect(dead_code, reason = "the thermal smoke supplies its own energy model"))]
-pub(crate) fn energy_model(
-    dtb_ptr: usize,
-    num_cpus: usize,
-) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
+/// Enable the board mailbox from the validated firmware tree.
+#[cfg(all(any(feature = "energy", feature = "thermal"), not(feature = "thermal-watch-smoke")))]
+pub(crate) fn enable_from_tree(dtb_ptr: usize) -> Option<()> {
     if !attached() || dtb_ptr == 0 {
         return None;
     }
@@ -114,6 +110,12 @@ pub(crate) fn energy_model(
         crate::kprintln!("[ENERGY] rpi: a mailbox on a SoC whose VideoCore bus map is unverified: the firmware stays off");
         return None;
     }
+    Some(())
+}
+
+/// Resolve the clock range before installing the energy model. The mailbox is enabled before (`enable_from_tree`).
+#[cfg(all(feature = "energy", not(feature = "thermal-watch-smoke")))]
+pub(crate) fn energy_model(num_cpus: usize) -> Option<Result<azos_energy::EnergyModel, azos_energy::ModelFault>> {
     with(|fw| {
         match fw.probe_clock() {
             Ok(c) => crate::kprintln!("[ENERGY] rpi: ARM clock {}..{} kHz from the firmware", c.min_hz / 1000, c.max_hz / 1000),

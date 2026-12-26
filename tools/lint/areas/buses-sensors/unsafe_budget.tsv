@@ -11,8 +11,8 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/drivers/actuator	2	0	0	0	0	43
-crates/drivers/bus	8	1	1	0	0	38
+crates/drivers/bus	6	1	1	0	0	37
 crates/drivers/buzzer	0	0	0	0	1	0
-crates/drivers/gpio	2	0	0	0	0	62
+crates/drivers/gpio	2	0	0	0	0	58
 crates/drivers/pcspk	0	0	0	0	1	-
 crates/drivers/tpm	0	0	0	0	1	0

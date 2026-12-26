@@ -3,6 +3,7 @@
 # Tools of this area: role, TAB, entry, TAB, state, TAB, why (tools/lint/tools_layout.py).
 build	fetch.py	placed	-
 build	optional_programs.py	placed	-
+build	std_programs.py	placed	-
 build	pick_python.sh	placed	-
 build	python_ok.py	placed	-
 build	requirements-build.txt	placed	-
@@ -14,6 +15,7 @@ build	gen_config_index.py	placed	-
 build	gen_feature_matrix.py	placed	-
 build	gen_elf_deps.py	placed	-
 build	kconfig_dropped.py	placed	-
+build	kconfig_level.py	placed	-
 build	kconfig_to_cargo.py	placed	-
 build	limits_split.py	placed	-
 build	move_paths.py	manual	a person runs it for a move of files, which is always a change of its own
@@ -144,6 +146,7 @@ dev	merge_generated.py	placed	-
 dev	migrate_area_tables.py	manual	replays the lint and ELF dependency layout under the landing lock
 dev	qemu.sh	manual	interactive QEMU launcher (console, gdb): a person at the terminal
 dev	qemu_hvf.sh	placed	-
+dev	removal_names.py	manual	run by hand on the commit of a removal: only its author knows which paths it is about
 dev	rename_tests.py	placed	-
 dev	rr_qemu.py	placed	-
 dev	rr_replay.sh	placed	-

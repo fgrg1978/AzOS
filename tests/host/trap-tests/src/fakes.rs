@@ -6,7 +6,7 @@ use std::cell::RefCell;
 
 use azos_arch_api::ras::{BadAddr, Context, HwError, Severity};
 use azos_arch_api::{FaultKind, Frame, SyscallFrame, TrapClass};
-use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
+use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, NoPage, SyscallServices};
 use azos_abi::error::Status;
 
 /// What the fake personality of a word-0 task answers a refused call with:
@@ -42,6 +42,12 @@ pub struct St {
     pub cow: Vec<Cow>,
     pub demand_ok: bool,
     pub demand_oom: bool,
+    /// The page moves on before it is mapped.
+    pub demand_busy: bool,
+    /// The task's own limit refuses the page table.
+    pub demand_limit: bool,
+    /// Somebody reclaims: a task with no frame waits.
+    pub reclaims: bool,
     pub accessed_ok: bool,
     pub dirty_ok: bool,
     pub report: bool,
@@ -79,6 +85,9 @@ impl St {
             cow: Vec::new(),
             demand_ok: false,
             demand_oom: false,
+            demand_busy: false,
+            demand_limit: false,
+            reclaims: false,
             accessed_ok: false,
             dirty_ok: false,
             report: true,
@@ -314,7 +323,13 @@ impl<F: Frame> FaultServices<F> for Fake {
     }
     fn demand(pt: usize, va: u64, _access: azos_mm::access::Access) -> Demand {
         log(format!("demand {pt:#x} {va:#x}"));
-        with(|s| if s.demand_oom { Demand::OutOfMemory } else if s.demand_ok { Demand::Resolved } else { Demand::No })
+        with(|s| match () {
+            () if s.demand_oom => Demand::OutOfMemory,
+            () if s.demand_busy => Demand::Busy,
+            () if s.demand_limit => Demand::OverLimit,
+            () if s.demand_ok => Demand::Resolved,
+            () => Demand::No,
+        })
     }
     fn accessed(pt: usize, va: u64) -> bool {
         log(format!("accessed {pt:#x} {va:#x}"));
@@ -324,6 +339,10 @@ impl<F: Frame> FaultServices<F> for Fake {
         log(format!("dirty {pt:#x} {va:#x}"));
         with(|s| s.dirty_ok)
     }
+    fn wait_for_memory(va: u64, why: NoPage) -> bool {
+        log(format!("wait_for_memory {va:#x} {why:?}"));
+        with(|s| s.reclaims)
+    }
     fn cow_oom(va: u64) {
         log(format!("cow_oom {va:#x}"));
     }
@@ -332,6 +351,9 @@ impl<F: Frame> FaultServices<F> for Fake {
     }
     fn demand_oom(va: u64) {
         log(format!("demand_oom {va:#x}"));
+    }
+    fn over_limit(va: u64) {
+        log(format!("over_limit {va:#x}"));
     }
     fn in_null_guard(va: u64) -> bool {
         va < 0x1000

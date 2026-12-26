@@ -50,9 +50,16 @@
 //! An endpoint opened toward a less trusted row needs kernel-stamped badges
 //! (the input server's trusted badge works that way) and a quota per row.
 //!
-//! A dead client shows up as silence. A running stream that feeds the mixer
-//! nothing for [`STALL_NS`] is closed. So is a stream that is not running and
-//! has not been called for [`IDLE_NS`].
+//! A stream lasts as long as its client. `open` lends the client the only send
+//! right to an endpoint made for the stream (`Opened::life`), and a stream
+//! runs only once the kernel was asked to say when nobody holds it
+//! ([`Env::watch`]). The client's Domain ending takes the right with it, and
+//! the stream ends there with everything still posted
+//! ([`Server::client_gone`]): the device plays out the [`DEV_AHEAD`] periods it
+//! was given and no more. A client that lives and feeds nothing shows up as
+//! silence. A running stream that feeds the mixer nothing for [`STALL_NS`] is
+//! closed. So is a stream that is not running and has not been called for
+//! [`IDLE_NS`].
 //!
 //! # Capture is lent, never mixed
 //!
@@ -90,8 +97,8 @@
 //!
 //! # Who holds what time
 //!
-//! The row gives the process no profile. The main thread sleeps in `accept`
-//! and is best-effort. The pump asks for its own deadline reservation at
+//! The row gives the process no profile. The main thread sleeps on its event
+//! port and is best-effort. The pump asks for its own deadline reservation at
 //! start (`main.rs`), on the row's `time` warrant. Until that exists, no
 //! playback stream is served ([`Server::set_playback`]). If admission
 //! refuses for good, no playback stream is ever served. Real-time mixing needs the
@@ -112,10 +119,9 @@
 //! * The client's class is the topology row its calling thread was seeded
 //!   from. A client thread other than the image's main thread has no row, so
 //!   no grant.
-//! * A lease whose client stopped posting room (device xruns grow by
+//! * A lease whose client lives and stopped posting room (device xruns grow by
 //!   [`LEASE_STALL_XRUNS`] between looks [`LEASE_POLL_NS`] apart) is closed
-//!   only when a call next arrives. The main thread sleeps in `accept`. The
-//!   kernel ends a stream when its thread exits, not when the client does.
+//!   only when a call next arrives.
 
 use crate::mixer::{self, ACC_MAX};
 use azos_devif::outcome;
@@ -123,6 +129,7 @@ use azos_devif::sound::{
     self as snd, Info, Opened, Params, Period, Posted, Status, DIR_CAPTURE, DIR_PLAYBACK, FMT_S16, NO_PERIOD,
     PERIOD_CANCELLED, PERIOD_END, PERIOD_XRUN, SLOT_WORDS, STATE_DRAINING, STATE_OPEN, STATE_RUNNING,
 };
+use azos_abi::cap::HandleWord;
 use azos_devif::{Lent, Out};
 use azos_rings::region::{RingCap, RingStep, SharedMap, SpscSlots};
 
@@ -176,6 +183,9 @@ pub trait Env {
     fn unmap(&mut self, m: &Mapped);
     /// Close the handle `cap`. Another stream may map the same object through its own handle: that stays.
     fn release(&mut self, cap: azos_abi::cap::HandleWord);
+    /// Have [`Server::client_gone`] called with `id` once no client holds a send right to the endpoint `end`, at once if none
+    /// does. `false` when the kernel will not say.
+    fn watch(&mut self, end: HandleWord, id: u64) -> bool;
     /// Wake the sleeper on the ring index word at `addr`.
     fn wake(&mut self, addr: usize);
     /// Write one console line.
@@ -224,8 +234,28 @@ struct Cur {
     pos: u32,
 }
 
+/// The server's half of a stream's life: the endpoint whose send right the client holds (`Opened::life`).
+struct Life {
+    end: HandleWord,
+    /// Never used twice: a notice that comes after the stream's close names no other.
+    id: u64,
+    watched: bool,
+}
+
+impl Life {
+    /// Ask the kernel, once, to say when the client is gone.
+    fn watch<E: Env>(&mut self, env: &mut E) -> Result<(), u32> {
+        if !self.watched && !env.watch(self.end, self.id) {
+            return Err(outcome::NO_RESOURCE);
+        }
+        self.watched = true;
+        Ok(())
+    }
+}
+
 struct Stream {
     badge: u32,
+    life: Life,
     geo: snd::Geometry,
     caps: [azos_abi::cap::HandleWord; 3],
     maps: [Mapped; 3],
@@ -349,6 +379,7 @@ impl Stream {
 /// Capture stream lent through to one client.
 struct Lease {
     badge: u32,
+    life: Life,
     caps: [azos_abi::cap::HandleWord; 3],
     xruns_seen: u32,
     polled_ns: u64,
@@ -372,6 +403,9 @@ struct Dev {
     peak: u32,
 }
 
+/// Every stream's endpoint, the lease's too, and the one kept ready.
+const ENDS_MAX: usize = STREAMS_MAX + 2;
+
 /// Playback streams, the capture lease, and the device stream.
 pub struct Server<E: Env> {
     pub env: E,
@@ -385,6 +419,11 @@ pub struct Server<E: Env> {
     streams: [Option<Stream>; STREAMS_MAX],
     lease: Option<Lease>,
     lease_cache: Option<Status>,
+    /// The endpoint the next stream takes. None: no stream opens.
+    spare: Option<HandleWord>,
+    /// Endpoints of streams that ended, for the thread that made them to close.
+    retired: [Option<HandleWord>; ENDS_MAX],
+    last_id: u64,
     dev: Option<Dev>,
     info: Option<Info>,
     retry_at: u64,
@@ -431,6 +470,9 @@ impl<E: Env> Server<E> {
             }
             (&raw mut (*p).lease).write(None);
             (&raw mut (*p).lease_cache).write(None);
+            (&raw mut (*p).spare).write(None);
+            (&raw mut (*p).retired).write([None; ENDS_MAX]);
+            (&raw mut (*p).last_id).write(0);
             (&raw mut (*p).dev).write(None);
             (&raw mut (*p).info).write(None);
             (&raw mut (*p).retry_at).write(0);
@@ -489,6 +531,52 @@ impl<E: Env> Server<E> {
 
     fn slot_of(&self, badge: u32) -> Option<usize> {
         self.streams.iter().position(|s| s.as_ref().is_some_and(|s| s.badge == badge))
+    }
+
+    fn free_slot(&self) -> Option<usize> {
+        let table = if cfg!(feature = "canary-audiod-no-slot-limit") { STREAMS_MAX } else { self.limits.max_streams.min(STREAMS_MAX) };
+        self.streams.iter().take(table).position(Option::is_none)
+    }
+
+    /// Whether a stream could open but for its endpoint ([`Server::give_end`]).
+    pub fn wants_end(&self) -> bool {
+        self.spare.is_none() && (self.lease.is_none() || self.free_slot().is_some())
+    }
+
+    /// The endpoint for the next stream, made by the thread that serves the calls. No client holds a right to it yet.
+    pub fn give_end(&mut self, end: HandleWord) {
+        self.spare = Some(end);
+    }
+
+    /// An endpoint no stream uses any more. The thread that made it closes it: closed by another, it stays the kernel's.
+    pub fn take_retired(&mut self) -> Option<HandleWord> {
+        self.retired.iter_mut().find_map(Option::take)
+    }
+
+    fn retire(&mut self, life: Life) {
+        if let Some(place) = self.retired.iter_mut().find(|e| e.is_none()) {
+            *place = Some(life.end);
+        }
+    }
+
+    /// The life of a stream that opens now, on the endpoint `end`, which was the spare.
+    fn begin_life(&mut self, end: HandleWord) -> Life {
+        self.spare = None;
+        self.last_id += 1;
+        Life { end, id: self.last_id, watched: false }
+    }
+
+    /// The client of the stream [`Env::watch`] was given `id` for is gone, and its stream goes with all it had posted. No
+    /// stream has the id when it was closed first. Runs on the main thread, which owns the capture stream.
+    pub fn client_gone(&mut self, id: u64) {
+        if self.lease.as_ref().is_some_and(|l| l.life.id == id) {
+            self.env.log(b"[audiod] closed the capture stream: its client ended\n");
+            self.end_lease();
+        }
+        if let Some(i) = self.streams.iter().position(|s| s.as_ref().is_some_and(|s| s.life.id == id)) {
+            self.env.log(b"[audiod] closed a stream: its client ended\n");
+            self.drop_stream(i);
+        }
     }
 
     fn lease_of_caller(&self) -> bool {
@@ -727,6 +815,7 @@ impl<E: Env> Server<E> {
         if let Some(s) = self.streams[slot].take() {
             self.release_all(s.caps);
             self.unmap_all(&s.maps);
+            self.retire(s.life);
         }
     }
 
@@ -756,6 +845,7 @@ impl<E: Env> Server<E> {
         if let Some(l) = self.lease.take() {
             let _ = self.env.lease_close();
             self.release_all(l.caps);
+            self.retire(l.life);
         }
     }
 }
@@ -803,12 +893,17 @@ impl<E: Env> snd::Sound for Server<E> {
         if self.caller == 0 {
             return out_err(outcome::DENIED);
         }
-        if self.lease_of_caller() {
-            return into_out(self.env.lease_start());
+        if let Some(l) = self.lease.as_mut().filter(|l| l.badge == self.caller) {
+            let watched = l.life.watch(&mut self.env);
+            return into_out(watched.and_then(|()| self.env.lease_start()));
         }
         let Some(i) = self.slot_of(self.caller) else { return out_err(outcome::NOT_READY) };
         let now = self.env.now_ns();
-        let s = self.streams[i].as_mut().expect("slot_of found it");
+        let Server { env, streams, .. } = self;
+        let s = streams[i].as_mut().expect("slot_of found it");
+        if let Err(c) = s.life.watch(env) {
+            return out_err(c);
+        }
         s.active_ns = now;
         match s.state {
             STATE_OPEN => s.state = STATE_RUNNING,
@@ -849,7 +944,11 @@ impl<E: Env> snd::Sound for Server<E> {
         }
         let Some(i) = self.slot_of(self.caller) else { return out_err(outcome::NOT_READY) };
         let now = self.env.now_ns();
-        let s = self.streams[i].as_mut().expect("slot_of found it");
+        let Server { env, streams, .. } = self;
+        let s = streams[i].as_mut().expect("slot_of found it");
+        if let Err(c) = s.life.watch(env) {
+            return out_err(c);
+        }
         s.active_ns = now;
         s.state = STATE_DRAINING;
         Out::ok(())
@@ -945,10 +1044,8 @@ impl<E: Env> Server<E> {
         if self.slot_of(self.caller).is_some() || self.lease_of_caller() {
             return out_err(outcome::BUSY);
         }
-        let table = if cfg!(feature = "canary-audiod-no-slot-limit") { STREAMS_MAX } else { self.limits.max_streams.min(STREAMS_MAX) };
-        let Some(slot) = self.streams.iter().take(table).position(Option::is_none) else {
-            return out_err(outcome::BUSY);
-        };
+        let Some(slot) = self.free_slot() else { return out_err(outcome::BUSY) };
+        let Some(end) = self.spare else { return out_err(outcome::NO_RESOURCE) };
         let Some(maps @ [r, d, a]) = self.map_all(caps) else { return out_err(outcome::BAD_ARGUMENT) };
         // Too small for two slots is too small for the periods.
         let Some((ready, done)) = queue_in(r.map).zip(queue_in(d.map)) else {
@@ -972,8 +1069,10 @@ impl<E: Env> Server<E> {
             return out_err(outcome::BAD_ARGUMENT);
         }
         let now = self.env.now_ns();
+        let life = self.begin_life(end);
         self.streams[slot] = Some(Stream {
             badge: self.caller,
+            life,
             geo,
             caps,
             maps,
@@ -989,7 +1088,7 @@ impl<E: Env> Server<E> {
             end_owed: false,
             active_ns: now,
         });
-        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: DEV_AHEAD * DEV_PERIOD_FRAMES })
+        Out::ok(Opened { period_bytes: geo.period_bytes, latency_frames: DEV_AHEAD * DEV_PERIOD_FRAMES, life: Lent::dup(end, snd::LIFE_RIGHTS) })
     }
 
     /// Capture. The kernel's gate decides, on the client's own objects.
@@ -1009,6 +1108,7 @@ impl<E: Env> Server<E> {
         if self.call == 0 {
             return out_err(outcome::DENIED);
         }
+        let Some(end) = self.spare else { return out_err(outcome::NO_RESOURCE) };
         // Ask even when a lease is already held. The kernel refuses a task that
         // lacks the effect before it says the device is busy, and it records
         // every refusal under the client's name.
@@ -1017,8 +1117,9 @@ impl<E: Env> Server<E> {
         match r {
             Ok(o) => {
                 let now = self.env.now_ns();
-                self.lease = Some(Lease { badge: self.caller, caps, xruns_seen: 0, polled_ns: now });
-                Out::ok(o)
+                let life = self.begin_life(end);
+                self.lease = Some(Lease { badge: self.caller, life, caps, xruns_seen: 0, polled_ns: now });
+                Out::ok(Opened { life: Lent::dup(end, snd::LIFE_RIGHTS), ..o })
             }
             Err(c) => out_err(c),
         }

@@ -391,7 +391,7 @@ gate_rows_tpm_tis_rows() {
         else
             qemu_wait
             if [ "$isa" = rv ]; then
-                "$QEMU" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 "${tpm[@]}" \
+                "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 2 "${tpm[@]}" \
                     -device tpm-tis-device,tpmdev=tpm0 ${can:+-append "canary=$can"} </dev/null >"$log" 2>&1 &
             else
                 "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" "${tpm[@]}" \

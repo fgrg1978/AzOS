@@ -99,6 +99,76 @@ fn teardowns_name_their_books() {
     }
 }
 
+/// The space's bill is taken while the space is one and given back once its frames are free, and an exec looks at what its old space
+/// held before the new one is in the slot. A ring is charged by Domain: it is in no space's bill.
+#[test]
+fn leaving_space_gives_bill_back() {
+    let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+    let exit = body(&l, "unsafe fn release_address_space_at_exit(");
+    let at = |s: &str| exit.find(s).unwrap_or_else(|| panic!("an exit without `{s}`"));
+    assert!(at("space.map(|s| s.bill().take())") < at("reclaim_stale_spaces(space"));
+    assert!(at("reclaim_stale_spaces(space") < at("space_bill::torn_down(task.domain(), left, refused.is_some())"));
+    let m = strip(include_str!("../../../../crates/core/sched/src/scheduler/mod.rs"));
+    let exec = body(&m, "pub fn set_current_user_info(");
+    let taken = exec.find("aspace.get().map(|s| s.bill().take())").expect("an exec forgets the old bill");
+    assert!(taken < exec.find("aspace.set(aspace)").unwrap());
+    assert!(exec.contains("space_bill::image_left(TASKS[idx].domain(), left)"));
+    let ring = strip(include_str!("../../../../crates/core/ipc/src/io_ring/state.rs"));
+    let ring = body(&ring, "fn charge_rings(");
+    assert!(ring.contains("mm_charge_domain(key, pages)") && ring.contains("mm_discharge_domain(key, pages)"));
+}
+
+/// Frames of a space whose teardown was refused stay charged: at the exit, and after an exec, which gave the bill back before.
+/// Mutants `refused-exec-uncharged`, `refused-old-image-uncharged`.
+#[test]
+fn refused_teardown_is_charged() {
+    let p = process();
+    let handoff = body(&p, "fn take_current_task_exec_ctx_slow(");
+    let refused = handoff.find("let refused = destroy_user_address_space(old").expect("an exec ignores the refusal");
+    assert!(refused < handoff.find("exec_space_kept(held)").expect("the old image's frames stay uncharged"));
+    let destroy = body(&p, "pub fn destroy_user_address_space(");
+    assert!(destroy.find("space.bill().held()").unwrap() < destroy.find("aspace::destroy_of(space, books)").unwrap());
+    assert!(destroy.contains("(!holders.is_empty()).then_some(held)"));
+    let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+    assert!(body(&l, "unsafe fn release_address_space_at_exit(").contains("space_bill::charge_again(|| task.domain(), held)"));
+}
+
+/// Every charge and discharge of the running task's pages is in the bill of its space too.
+#[test]
+fn space_charges_are_billed() {
+    let b = strip(include_str!("../../../../crates/core/sched/src/scheduler/budget.rs"));
+    for charge in ["pub fn mm_charge_request(", "pub fn mm_charge(", "pub fn mm_charge_request_tid(", "fn install_domain_mem("] {
+        assert!(body(&b, charge).contains("bill_space(idx, "), "{charge} leaves the bill as it was");
+    }
+    for back in ["pub fn mm_discharge(", "pub fn mm_discharge_tid("] {
+        assert!(body(&b, back).contains("b.sub(pages)"), "{back} leaves the bill as it was");
+    }
+    let tables = body(&b, "fn table_hook(");
+    assert_eq!(tables.matches("space_bill::add_tables(bill, d, || task.domain(), page)").count(), 2);
+    assert!(tables.contains("space_bill::add_pages(bill, d, || task.domain(), 1)") && tables.contains("PageTable, bill.sub_tables(page))"));
+}
+
+/// Only a live update moves a task that runs: without one a charge has no fence to pay for and no Domain to read again.
+/// Mutant `charge-always-fenced`.
+#[test]
+fn only_live_update_fences_charge() {
+    let s = strip(include_str!("../../../../crates/core/sched/src/scheduler/space_bill.rs"));
+    let moved = body(&s, "fn moved(");
+    let off = moved.find("if !cfg!(feature = \"driver-swap\") {\n        return None;").expect("every kernel pays for the fence");
+    assert!(off < moved.find("fence(Ordering::SeqCst)").unwrap() && off < moved.find("now()").unwrap());
+    assert_eq!(s.matches("fence(Ordering::SeqCst)").count(), 1, "a charge fences past `moved`");
+}
+
+/// An exit reads its Domain where a live update cannot move it meanwhile, and waits only in a kernel that has them.
+/// Mutants `exit-reads-domain-early`, `exit-waits-without-swap`.
+#[test]
+fn exit_departs_where_it_ends() {
+    let l = strip(include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs"));
+    let b = body(&l, "fn depart_domain(");
+    assert!(b.contains("domain::depart_once(&DOMAIN_DEPART[idx], ||"));
+    assert!(b.contains("if cfg!(feature = \"driver-swap\") {\n            crate::domain::depart_from(|| task_domain(idx))\n"));
+}
+
 /// The objects of a program go with it when it execs another, after its share is a new one.
 #[test]
 fn exec_moves_its_share() {
@@ -116,7 +186,7 @@ fn exec_without_stack_is_refused() {
     let reserve = f.find("if let Err(why) = azos_mm::pager::reserve(space").expect("the stack reservation is not checked");
     let refused = &f[reserve..];
     let destroy = refused.find("aspace::destroy(space)").expect("a refused stack keeps its space");
-    assert!(destroy < refused.find("return None").unwrap());
+    assert!(destroy < refused.find("return Err(").unwrap());
     assert!(reserve < f.find("row_claim(spec.row").unwrap(), "the row is claimed before the stack: a refusal would keep it");
 }
 
@@ -131,15 +201,29 @@ fn overcharged_spawn_returns_row() {
     assert!(refused.find("return Err(").unwrap() < refused.find("set_task_mem_row(idx").unwrap(), "the row is on the slot before the charge");
 }
 
+/// A TID keeps its slot until its task ends, and the slot is another's after that: the Domains moved are those of the TIDs.
+/// Mutant `adoption-moves-the-slot`.
+#[test]
+fn adoption_names_tasks_by_tid() {
+    let b = strip(include_str!("../../../../crates/core/sched/src/scheduler/adopt.rs"));
+    let f = body(&b, "pub fn task_adopt_domain(");
+    let read = f.find("(tid_domain(tid), tid_domain(of))").expect("the slot's Domain is read, whoever has the slot");
+    assert!(f.find("idx_for_tid(tid)").unwrap() < read && read < f.find("domain::close_alone(old)").unwrap());
+}
+
+/// The join is refused until both charges are in. Mutants `refused-join-is-member`, `join-with-the-dead`.
 #[test]
 fn adoption_charge_precedes_swap() {
     let b = strip(include_str!("../../../../crates/core/sched/src/scheduler/adopt.rs"));
-    let f = body(&b, "pub fn task_adopt_domain(");
+    let f = body(&b, "fn move_task(");
     let charge = f.find("domain::charge(key, used).is_none()").expect("a refused adoption charge is ignored");
     let refused = &f[charge..];
-    let leave = refused.find("domain::leave(key)").expect("a refused charge keeps the joined domain");
+    let leave = refused.find("domain::leave_departed(key)").expect("a refused charge keeps the joined domain");
     assert!(leave < refused.find("return None").unwrap());
     assert!(charge < f.find(".domain.swap(key").unwrap(), "the task moves before its pages are charged");
+    let at = |s: &str| f.find(s).unwrap_or_else(|| panic!("no `{s}`"));
+    assert!(at("if !domain::visit(key) {") < charge, "a refused join counts as a member");
+    assert!(at("kmem_charge_atomic(") < at("if !domain::stay(key) {") && at("if !domain::stay(key) {") < at(".domain.swap(key"));
 }
 
 /// A guard of `mm_lock` stands for a held lock, so the one with the mutex goes last or the machine stops: the look comes

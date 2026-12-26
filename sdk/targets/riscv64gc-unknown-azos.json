@@ -31,6 +31,7 @@
       "-zmax-page-size=4096",
       "-zcommon-page-size=4096",
       "--apply-dynamic-relocs",
+      "--pack-dyn-relocs=relr",
       "-e",
       "_azos_entry"
     ]

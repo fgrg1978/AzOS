@@ -291,6 +291,12 @@ static IRQ_SLEPT: AtomicU32 = AtomicU32::new(0);
 /// The task asleep in [`HwQueue::wait`], or 0. The layer admits one task at a time.
 static WAITER: DeviceWait = DeviceWait::new();
 static IRQ_WATCH: IrqWatch = IrqWatch::new();
+
+/// Waits that ended before their interrupt ([`IrqWatch::late`]).
+pub fn blk_irq_late() -> u32 {
+    IRQ_WATCH.late()
+}
+
 azos_common::ro_hook! {
     /// Block until woken or `deadline` (timebase ticks). `false` when the caller cannot block.
     static BLOCK_FN: fn(u64) -> bool;
@@ -1399,7 +1405,7 @@ impl HwQueue for VirtioBlk {
                 if s {
                     IRQ_SLEPT.fetch_add(1, Ordering::Relaxed);
                     let done = || RECOVERY.live() && completions_pending(canary.is_some());
-                    if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), done) {
+                    if IRQ_WATCH.silent(IRQ_TAKEN.load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, done) {
                         azos_records::kwarn!("[VIRTIO-BLK] {}", SILENT_DISK);
                     }
                 }

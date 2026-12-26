@@ -133,6 +133,93 @@ fn a_compressed_page_comes_back_from_its_slot() {
     azos_sched::set_current_user_pt(0);
 }
 
+/// The Domain slot charged for the last page restored.
+static PAID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_payers() {
+    static HOOK: std::sync::Once = std::sync::Once::new();
+    HOOK.call_once(|| {
+        azos_mm::pager::set_restore_hook(|slot| {
+            PAID.store(slot, std::sync::atomic::Ordering::Relaxed);
+            true
+        });
+    });
+}
+
+/// Pages stored for the Domain in slot 1, whose last task joins the one in slot 2: they are charged to that one when they come
+/// back, before the pool's ledgers followed and after, and slot 1 has none left for its next Domain.
+/// Mutant `restore-names-old-payer`.
+#[test]
+fn stored_pages_follow_join() {
+    if !azos_mm::zpool::ENABLED {
+        return;
+    }
+    let _g = serial();
+    note_payers();
+    azos_crypto::entropy::mix(&[0x3c; 64], 512);
+    let pt = space();
+    let base = map(3);
+    let space = azos_sched::shim_space(pt);
+    let roots = [Some(space)];
+    let mut ages = Ages::new();
+    let mut reclaim = DomainReclaim::new(&roots, 0, 1, &mut ages);
+    for i in 0..2 {
+        write(pt, base + i * PAGE_SIZE, 0x51 + i as u8);
+        let victim = Victim::Anon { space: pt, va: base + i * PAGE_SIZE };
+        assert!(reclaim.unmap(victim) && reclaim.store(victim).is_ok());
+        reclaim.free(victim);
+    }
+    let stored = || (azos_mm::pager::stored_pages(1), azos_mm::pager::stored_pages(2));
+    let back = |i: usize| {
+        PAID.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert!(azos_mm::vmm::handle_demand_fault(space, base + i * PAGE_SIZE).is_ok());
+        let f = azos_mm::vmm::translate(pt, base + i * PAGE_SIZE).expect("restored");
+        assert!(bytes(f).iter().all(|&b| b == 0x51 + i as u8));
+        PAID.load(std::sync::atomic::Ordering::Relaxed)
+    };
+    assert_eq!(stored(), (2, 0));
+    assert_eq!(azos_mm::pager::payer_joins(1, 2, || 5), 5);
+    assert_eq!(back(0), 2);
+    azos_mm::pager::take_over_pages();
+    assert_eq!(stored(), (0, 1));
+    assert_eq!(back(1), 2);
+    assert_eq!(stored(), (0, 0));
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(0);
+}
+
+/// A stored page leaves the bill of its space and comes back to it when restored. Once an exit took the bill, the page is in what the
+/// exit gives back, so the storm gives nothing.
+#[test]
+fn storm_and_exit_share_bill() {
+    if !azos_mm::zpool::ENABLED {
+        return;
+    }
+    let _g = serial();
+    note_payers();
+    azos_crypto::entropy::mix(&[0x3c; 64], 512);
+    let pt = space();
+    let base = map(2);
+    write(pt, base, 0x5C);
+    let space = azos_sched::shim_space(pt);
+    space.bill().reset();
+    space.bill().add(2);
+    let roots = [Some(space)];
+    let mut ages = Ages::new();
+    let mut reclaim = DomainReclaim::new(&roots, 0, 0, &mut ages);
+    let victim = Victim::Anon { space: pt, va: base };
+    assert!(reclaim.unmap(victim) && reclaim.store(victim).is_ok());
+    reclaim.free(victim);
+    assert!(!reclaim.settled(), "the storm gives the page back");
+    assert!(azos_mm::vmm::handle_demand_fault(space, base).is_ok());
+    assert_eq!(space.bill().take().pages, 2, "one page left the bill and came back");
+    assert!(reclaim.unmap(victim) && reclaim.store(victim).is_ok());
+    reclaim.free(victim);
+    assert!(reclaim.settled(), "the exit gives the page back, the storm does not");
+    azos_sched::shim_forget_space(pt);
+    azos_sched::set_current_user_pt(0);
+}
+
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_copy_on_write_break_moves_the_slot_with_the_leaf() {

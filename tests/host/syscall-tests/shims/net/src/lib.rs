@@ -224,8 +224,20 @@ pub fn shim_pin_clock(t: Option<u64>) {
     }
 }
 
-/// Test-only: the stack's TCP takes this node's addresses, as `net_init` gives them.
+/// Test-only: the stack's TCP takes this node's addresses, as `net_init` gives them, with no connection left over. The table
+/// is one for the whole suite and small: what an earlier test left open would refuse a later one its connect.
 pub fn shim_tcp_init(mac: [u8; 6], ip: [u8; 4]) {
+    use tcp::TcpState::*;
+    for port in (1..=u16::MAX).filter(|&p| tcp::port_in_use(p)) {
+        while let Some(h) = tcp::TcpHandle::find(port, Listen) {
+            h.close();
+        }
+        for state in [SynSent, SynRcvd, Established, FinWait1, FinWait2, CloseWait, LastAck, TimeWait] {
+            while let Some(h) = tcp::TcpHandle::find(port, state) {
+                h.abort();
+            }
+        }
+    }
     tcp::init(mac, ip);
 }
 

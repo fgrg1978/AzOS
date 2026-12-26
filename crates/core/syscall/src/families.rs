@@ -87,7 +87,7 @@ pub fn creation_gate(what: Create) -> Result<(), i64> {
     if cfg!(feature = "subtree-gate-canary") {
         return Ok(());
     }
-    let key = azos_sched::idx_for_tid(azos_sched::current_task_tid()).map_or(domain::NONE, azos_sched::task_domain);
+    let key = azos_sched::domain_of_tid(azos_sched::current_task_tid());
     domain::check_create(key, what).map_err(|_| refused(Status::Denied))
 }
 

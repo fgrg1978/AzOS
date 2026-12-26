@@ -346,7 +346,7 @@ fn a_task_holds_one_stream_and_the_arena_stays_pinned() {
     let _g = serial();
     let c = client();
     let o = c.open(params(DIR_PLAYBACK));
-    assert_eq!((o.code, o.value), (outcome::OK, snd::Opened { period_bytes: PERIOD_BYTES, latency_frames: 0 }));
+    assert_eq!((o.code, o.value), (outcome::OK, snd::Opened { period_bytes: PERIOD_BYTES, latency_frames: 0, life: Lent::none() }));
     assert_eq!(calls(), vec!["open play".to_string()]);
     assert_eq!(fake().s[0].arena_phys, c.arena_phys(), "the device is given the arena's frames");
     assert_eq!(c.open(params(DIR_PLAYBACK)).code, outcome::BUSY, "a second stream on the capability");

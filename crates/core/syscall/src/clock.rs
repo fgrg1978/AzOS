@@ -70,6 +70,11 @@ fn rtc() -> Option<&'static dyn RtcHost> {
     *RTC.lock_irqsave()
 }
 
+/// The RTC's time, UTC seconds. `None`: no chip, or it does not answer.
+pub fn rtc_seconds() -> Option<u64> {
+    rtc()?.read().ok()
+}
+
 /// Back to a clock nobody set. Test-only, as `entropy.rs::__entropy_clear_for_tests`.
 #[cfg(test)]
 pub fn __clock_reset_for_tests() {
@@ -119,15 +124,20 @@ fn leaps<'a>(topology: Option<&'a Topology<'_>>) -> impl Iterator<Item = (u64, u
 /// and the rate do not move. Boot, once, before any task.
 pub fn topology_installed(topology: Installed) {
     let d = DISC.lock_irqsave();
-    if TAI_OWED.swap(false, Ordering::Relaxed) {
+    if tai_owed() {
         azos_mm::vdso::vdso_step_wall(mono_ns, 0, d.rate_ppb(), leaps(Some(&*topology)));
+        TAI_OWED.store(false, Ordering::Release);
     }
 }
 
 /// Does TAI still wait for the topology's table?
-#[cfg(feature = "ktest")]
 pub fn tai_owed() -> bool {
-    TAI_OWED.load(Ordering::Relaxed)
+    TAI_OWED.load(Ordering::Acquire)
+}
+
+/// TAI minus monotonic at `mono_ns`, for the stamp of a record. `None` while TAI reads as UTC for want of the table.
+pub fn record_tai_offset(mono_ns: u64) -> Option<u64> {
+    (!tai_owed()).then(|| azos_mm::vdso::clock_offsets().tai_offset(mono_ns))
 }
 
 /// What [`tick`] reads without the lock, after every change of the
@@ -230,8 +240,8 @@ pub(crate) fn seed_wall_with(unix_secs: u64, topology: Option<&Topology<'_>>) ->
         publish_state(&d);
         let wall = now.saturating_add(azos_mm::vdso::clock_offsets().real_offset(now));
         let delta = target.saturating_sub(i64::try_from(wall).unwrap_or(i64::MAX));
-        azos_mm::vdso::vdso_step_wall(|| now, delta, d.rate_ppb(), leaps(topology));
         TAI_OWED.store(topology.is_none(), Ordering::Relaxed);
+        azos_mm::vdso::vdso_step_wall(|| now, delta, d.rate_ppb(), leaps(topology));
         delta
     };
     let stepped = Verdict::Stepped { delta_ns: delta, limit_ns: 0 };

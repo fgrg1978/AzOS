@@ -672,9 +672,6 @@ unsafe extern "C" {
 /// address of the spawn request's startup block, or 0.
 #[unsafe(no_mangle)]
 unsafe extern "C" fn lxrt_start(sp: *const u64, startup: u64) -> ! {
-    // The runtime is entered at `_start`, not through libsys's entry.
-    // SAFETY: the caller's contract.
-    unsafe { sys::adopt_vdso(startup as usize) };
     // SAFETY: the kernel laid the stack out; argc, argv, envp and the
     // auxiliary vector are walked up to their terminators.
     let (entry, execfn) = unsafe {

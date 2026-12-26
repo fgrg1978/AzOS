@@ -131,7 +131,24 @@ pub fn seal_handle(tid: u32, h: CapHandle) -> u64 {
     if h.is_null() {
         return 0;
     }
+    #[cfg(feature = "driver-swap")]
+    let _ = crate::cap::told::note(tid, h);
     h.seal(mask_for_tid(tid))
+}
+
+/// The capability `find` finds in the table of `tid`, for a handle it is about to be told: with Kconfig `DRIVER_SWAP` the other server of
+/// a live update does not take it along meanwhile.
+#[inline]
+pub fn found<E>(tid: u32, find: impl Fn() -> Result<CapHandle, E>) -> Result<CapHandle, E> {
+    #[cfg(feature = "driver-swap")]
+    {
+        crate::cap::told::found(tid, find)
+    }
+    #[cfg(not(feature = "driver-swap"))]
+    {
+        let _ = tid;
+        find()
+    }
 }
 
 /// A nonzero mask from `seed` and `n`. SplitMix64's finalizer spreads neighbouring numbers over the layout.

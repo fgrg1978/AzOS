@@ -65,17 +65,25 @@ pub struct Blank {
     pub question: u32,
 }
 
+/// A disk as it was shown to a person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Shown {
+    pub name: DiskName,
+    pub sectors: u64,
+    /// `HwQueue::arrivals` then. One that was pulled since is asked about again, though it is the same.
+    pub arrivals: u32,
+}
+
 /// What a question is about, and the task that asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Asked {
     disk: Life,
-    name: DiskName,
-    sectors: u64,
+    shown: Shown,
     by: u32,
     question: u32,
     /// Once erased it is open: the person said yes to both.
     opens: bool,
-    /// When the question's time is over, in ms of the clock its caller reads. A yes to an erase that has not begun ends then too.
+    /// When the question's time is over, in ms of the clock its caller reads. A yes nobody has acted on ends then too.
     until: u64,
 }
 
@@ -91,7 +99,7 @@ enum Phase {
     /// They said yes. It waits for [`erase_due`].
     EraseDue(Asked),
     /// [`open_due`] or a turn of [`erase_due`] is at it.
-    Working,
+    Working(Asked),
     /// The disk erases itself, and is looked at in each turn of [`erase_due`]: parts of 65536.
     OwnErase(Asked, u16),
     Erased(Erase),
@@ -148,16 +156,44 @@ pub enum Why {
 
 static PHASE: SpinLock<Phase> = SpinLock::new(Phase::Idle);
 static QUESTIONS: AtomicU32 = AtomicU32::new(0);
+/// Of the numbers of this boot ([`number`]).
+static KEY: SpinLock<Option<[u64; 2]>> = SpinLock::new(None);
 
-/// The `n`-th disk with nothing on it, or with something. The order says nothing: a disk is asked for by the digest of its name.
+azos_common::ro_hook! {
+    /// Fill it with secret random bytes. `false`: there is no seed for them yet.
+    static DRAW: fn(&mut [u8]) -> bool;
+}
+
+pub fn set_draw(draw: fn(&mut [u8]) -> bool) {
+    DRAW.set(draw);
+}
+
+/// What a program says a disk by, and a person tells it by in its short form. Its key is drawn once per boot, so nobody can prepare a disk that has the number of another. `None`: there is no seed yet.
+pub fn number(name: &DiskName) -> Option<u64> {
+    let key = *KEY.lock();
+    let key = match key {
+        Some(key) => key,
+        None => {
+            let mut b = [[0u8; 8]; 2];
+            if !DRAW.get()?(b.as_flattened_mut()) {
+                return None;
+            }
+            // The first one stays, whoever drew it.
+            *KEY.lock().get_or_insert(b.map(u64::from_le_bytes))
+        }
+    };
+    Some(name.digest(&key))
+}
+
+/// The `n`-th disk with nothing on it, or with something. The order says nothing: a disk is asked for by its [`number`].
 pub fn offered(n: usize, used: bool) -> Option<Blank> {
     data_disks::offered().filter(|(_, b)| b.used == used).nth(n).map(|(_, b)| b)
 }
 
-/// Put the disk whose name has `digest` before the person, for task `by`: to write it, or with `erase` to erase one that is used. The caller shows it, and [`answer`]s.
+/// Put the disk with [`number`] `called` before the person, for task `by`: to write it, or with `erase` to erase one that is used. The caller shows it, and [`answer`]s.
 /// Canary `install-open-unasked-canary`: it is open at once.
-pub fn ask(digest: u64, erase: bool, by: u32) -> Result<Blank, Why> {
-    let mut with = data_disks::offered().filter(|(_, b)| b.name.digest() == digest);
+pub fn ask(called: u64, erase: bool, by: u32) -> Result<Blank, Why> {
+    let mut with = data_disks::offered().filter(|(_, b)| number(&b.name) == Some(called));
     let (disk, blank) = with.next().ok_or(Why::NoDisk)?;
     if with.next().is_some() || (erase && !blank.used) {
         return Err(Why::NoDisk);
@@ -173,16 +209,22 @@ pub fn ask(digest: u64, erase: bool, by: u32) -> Result<Blank, Why> {
     if blank.used && data_disks::held(disk) {
         return Err(Why::Busy);
     }
+    // Before it is looked at: what is read is then the disk of this count, or of a later one that `is` tells from it.
+    let arrivals = data_disks::arrivals(disk);
+    if blank.used {
+        data_disks::meet(disk);
+    }
     // Nobody holds a capability to a blank disk, but it was looked at a while ago.
     if !blank.used && !data_disks::still_blank(disk) {
         return Err(Why::Used);
     }
     let mut phase = PHASE.lock();
-    if matches!(*phase, Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working | Phase::OwnErase(..)) {
+    if matches!(*phase, Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working(_) | Phase::OwnErase(..)) {
         return Err(Why::Busy);
     }
     let question = QUESTIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
-    let asked = Asked { disk, name: blank.name, sectors: blank.sectors, by, question, opens: !erase, until: 0 };
+    let shown = Shown { name: blank.name, sectors: blank.sectors, arrivals };
+    let asked = Asked { disk, shown, by, question, opens: !erase, until: 0 };
     *phase = match blank.used {
         true => Phase::AskedErase(asked),
         false if cfg!(feature = "install-open-unasked-canary") => Phase::Open(asked),
@@ -211,27 +253,27 @@ pub fn answer(question: u32, yes: bool, until: u64) -> bool {
         false if yes => Phase::NotDone,
         false => Phase::Refused,
         true if erase => Phase::EraseDue(Asked { until, ..asked }),
-        true => Phase::OpenDue(asked),
+        true => Phase::OpenDue(Asked { until, ..asked }),
     };
     due
 }
 
-/// Open the blank disk a person said yes to, when task `by` is the one that asked. `true`: it is open. `false`: it is not the disk they were shown, or something is written on it by now.
+/// Open the blank disk a person said yes to, when task `by` is the one that asked. `true`: it is open. `false`: their question was over at `now`, it is not the disk they were shown, or something is written on it by now.
 /// It reads the disk, so `by` calls it itself, with nothing held.
-pub fn open_due(by: u32) -> Option<(DiskName, bool)> {
+pub fn open_due(by: u32, now: u64) -> Option<(DiskName, bool)> {
     let asked = {
         let mut phase = PHASE.lock();
         let Phase::OpenDue(a) = *phase else { return None };
         if a.by != by {
             return None;
         }
-        *phase = Phase::Working;
+        *phase = Phase::Working(a);
         a
     };
     // In this order: what was read as blank is then the disk that was asked about.
-    let open = data_disks::still_blank(asked.disk) && data_disks::is(asked.disk, &asked.name, asked.sectors);
+    let open = now < asked.until && data_disks::still_blank(asked.disk) && data_disks::is(asked.disk, &asked.shown);
     *PHASE.lock() = if open { Phase::Open(asked) } else { Phase::NotDone };
-    Some((asked.name, open))
+    Some((asked.shown.name, open))
 }
 
 /// A turn of erasing the disk a person said yes to, when task `by` is the one that asked. Once it is over: which it was, and what it came to.
@@ -248,13 +290,13 @@ pub fn erase_due(by: u32, now: u64) -> Option<(DiskName, Erase)> {
         if a.by != by {
             return None;
         }
-        *phase = Phase::Working;
+        *phase = Phase::Working(a);
         (a, first)
     };
     let how = if first && now >= asked.until {
         Erase::Failed
     } else {
-        match data_disks::erase(asked.disk, &asked.name, asked.sectors, first) {
+        match data_disks::erase(asked.disk, &asked.shown, first) {
             Step::Running(part) => {
                 *PHASE.lock() = Phase::OwnErase(asked, part);
                 return None;
@@ -267,7 +309,7 @@ pub fn erase_due(by: u32, now: u64) -> Option<(DiskName, Erase)> {
         _ if asked.opens => Phase::Open(asked),
         how => Phase::Erased(how),
     };
-    Some((asked.name, how))
+    Some((asked.shown.name, how))
 }
 
 pub fn answered() -> Answer {
@@ -275,11 +317,11 @@ pub fn answered() -> Answer {
     let phase = *PHASE.lock();
     match phase {
         Phase::Idle => Answer::None,
-        Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working => Answer::Waiting,
+        Phase::Asked(_) | Phase::AskedErase(_) | Phase::OpenDue(_) | Phase::EraseDue(_) | Phase::Working(_) => Answer::Waiting,
         Phase::OwnErase(_, part) => Answer::Erasing(part),
         Phase::Refused => Answer::Refused,
         Phase::Erased(how) => Answer::Erased(how),
-        Phase::Open(a) if data_disks::is(a.disk, &a.name, a.sectors) => Answer::Open,
+        Phase::Open(a) if data_disks::is(a.disk, &a.shown) => Answer::Open,
         Phase::NotDone | Phase::Open(_) => Answer::NotDone,
     }
 }
@@ -298,16 +340,27 @@ pub fn holder_gone(by: u32) -> bool {
     theirs
 }
 
-/// `(disk, start, sectors)` of the open disk: all of it. Asked for each request, which carries the disk itself: none reaches one put in after it, at whatever moment.
+/// `(disk, start, sectors)` of the open disk: all of it. Asked for each request, and it says what is there now. A disk put in after
+/// this is the queue's to notice, by [`writing`]: a write submitted while the window is open is not started, for the first time or
+/// again after a reset, once [`HwQueue::arrivals`](azos_drv_api::block::HwQueue::arrivals) is not the person's any more.
+/// That holds for a driver that counts arrivals. It does not hold for a read, nor for a write the device has already, which is the driver's to end.
 pub(crate) fn window() -> Result<(Disk, u64, u64), Miss> {
     let Phase::Open(a) = *PHASE.lock() else { return Err(Miss::Closed) };
-    if data_disks::is(a.disk, &a.name, a.sectors) { Ok((Disk::Data(a.disk), 0, a.sectors)) } else { Err(Miss::Gone) }
+    if data_disks::is(a.disk, &a.shown) { Ok((Disk::Data(a.disk), 0, a.shown.sectors)) } else { Err(Miss::Gone) }
+}
+
+/// The disk that is open or being erased, and its arrivals when the person was asked.
+pub fn writing() -> Option<(Life, u32)> {
+    match *PHASE.lock() {
+        Phase::Open(a) | Phase::Working(a) => Some((a.disk, a.shown.arrivals)),
+        _ => None,
+    }
 }
 
 /// The installer is done: make what it wrote durable, read the table again and name the partitions. The disk is closed, and is a data disk like any other from here on. Returns how many partitions have a name.
 pub fn named() -> Result<usize, Why> {
     let Phase::Open(a) = *PHASE.lock() else { return Err(Why::Closed) };
-    if !data_disks::is(a.disk, &a.name, a.sectors) {
+    if !data_disks::is(a.disk, &a.shown) {
         return Err(Why::Closed);
     }
     let n = data_disks::name_again(a.disk)?;
@@ -315,8 +368,15 @@ pub fn named() -> Result<usize, Why> {
     Ok(n)
 }
 
+/// Forget the key of the numbers, as at a boot.
+#[cfg(not(target_os = "none"))]
+pub fn forget_key_for_tests() {
+    *KEY.lock() = None;
+}
+
 #[cfg(not(target_os = "none"))]
 pub fn reset_for_tests() {
     *PHASE.lock() = Phase::Idle;
+    *KEY.lock() = Some([1, 2]);
     set_used_rule_for_tests(UsedRule::Separate);
 }

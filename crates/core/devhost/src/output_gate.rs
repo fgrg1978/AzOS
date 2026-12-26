@@ -323,12 +323,20 @@ pub fn bus<T: Default>(who: &Caller, iface: u16, op_nr: u16, marked: bool, sent:
     if !marked {
         return op();
     }
-    issue(who, iface, op_nr, sent_to(who, iface, sent), || {
+    let ask = sent_to(who, iface, sent);
+    let moved = ask.as_ref().filter(|a| a.pct != 0).map(|a| a.lines.base - BUS_AT);
+    issue(who, iface, op_nr, ask, || {
         // Once admitted: a refused write renews no output.
-        if let Some(r) = azos_sched::seed_row::row_of(who.tid) {
-            bus_stale::note_write(r);
+        let Some(row) = azos_sched::seed_row::row_of(who.tid) else { return op() };
+        if let Some(nth) = moved {
+            bus_stale::begin_move(row, nth);
         }
-        op()
+        bus_stale::note_write(row);
+        let out = op();
+        if let Some(nth) = moved {
+            bus_stale::end_move(row, nth, out.is_ok());
+        }
+        out
     })
 }
 
@@ -346,7 +354,8 @@ pub fn bad_mark(name: &str, rest: &str) -> Option<&'static str> {
     }
 }
 
-/// Boot, once the gate and the topology are in: say each [`bad_mark`], and marks this build does not hold to an envelope.
+/// Boot, once the gate and the topology are in: say each [`bad_mark`], each marked bus device no registered stop
+/// serves, and marks this build does not hold to an envelope.
 pub fn say_bad_marks() {
     let marked = |t: &azos_topology::Topology<'_>| {
         t.actuator_devices().next().is_some() || marks(key::GPIO).chain(marks(key::PWM)).next().is_some()
@@ -358,5 +367,10 @@ pub fn say_bad_marks() {
         if let Some(why) = bad_mark(d.name.as_str(), d.safe_state.as_str()) {
             azos_records::kerr!("[SAFETY] device row {}: {}", d.name.as_str(), why);
         }
+    }
+    if let Some(t) = azos_topology::get() {
+        bus_stale::each_unknown_stop(t, |row, device| {
+            azos_records::kerr!("[SAFETY] {} may move {} and no registered stop serves it: nothing drives it safe, and the e-stop latch refuses it no write", row, device);
+        });
     }
 }

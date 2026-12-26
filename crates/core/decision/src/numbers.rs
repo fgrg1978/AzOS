@@ -286,6 +286,13 @@ numbers! {
         ApprovalEnded = 23,
         /// The answer about a device came from an account that is no administrator's, or with no login before it. No port, device or class.
         NotAdministrator = 24,
+        /// An administrator answered over SSH without the right passphrase. No port, device or class.
+        NoPassphrase = 25,
+        /// The machine is contained: the interface came since and is no keyboard, or an administrator said yes, which counts for nothing
+        /// then. The second has no port, device or class.
+        Contained = 26,
+        /// An administrator answered, with the right passphrase, about a device that left or does not wait. No port, device or class.
+        NotWaiting = 27,
     }
     /// `login` `method`.
     LoginMethod {
@@ -297,9 +304,9 @@ numbers! {
         CompanionLink = 5,
         SshKex = 6,
         SshRequest = 7,
-        /// The first user's SSH key, set or replaced on the console.
-        SshKeySet = 8,
-        SshKeyRemoved = 9,
+        /// The passphrase of somebody already logged in over SSH, asked again for one act. No session starts. A right one
+        /// is a `login` record only for an order: the answer about a device has its own.
+        PassphraseAgain = 10,
     }
     /// `login` `reason`.
     LoginWhy {
@@ -312,8 +319,36 @@ numbers! {
         NoSecretToVerify = 4,
         /// No signed topology, so no table of accounts.
         NoTopology = 5,
-        /// A change of an SSH key the medium did not take, or is not known to have taken.
-        NotKept = 6,
+    }
+    /// `key-change` `act`. The first four are the operations of a record of the update key chain.
+    KeyAct {
+        ChainAdd = 1,
+        ChainRotate = 2,
+        ChainRevoke = 3,
+        ChainRaise = 4,
+        /// The first user's SSH key, set or replaced on the console.
+        SshKeySet = 5,
+        SshKeyRemoved = 6,
+    }
+    /// `key-change` `why`.
+    KeyWhy {
+        Made = 0,
+        /// No login right before it, or somebody else's.
+        WrongSecret = 1,
+        /// The machine is contained, nobody can have such a key, or the key is unusable.
+        NotAllowed = 2,
+        /// The medium did not take it, or is not known to have taken it.
+        NotKept = 3,
+        /// The recorder could not keep that the change was about to be made, so it was not.
+        NotAnnounced = 4,
+        /// A boot found a change that nobody closed, and the medium holds it.
+        FoundMade = 5,
+        /// As before, and the medium does not hold it.
+        FoundNotMade = 6,
+        /// As before, and what the medium holds cannot be told.
+        FoundUnknown = 7,
+        /// A boot found a signed record in the chain that the boot before it did not know. It is in force.
+        FoundNew = 8,
     }
     /// `accel-admission` third number, bits 32 on.
     AccelWhy {
@@ -369,6 +404,13 @@ numbers! {
         ModuleUnconfirmed = 17,
         /// An `execve` into a row that only a spawn starts, or whose capabilities the process has no room for.
         RowRefused = 18,
+        /// The SSH server asked for a program it starts for an administrator alone, and the login grant it spent is of no
+        /// administrator, or it spent none, or the build has no such programs (Kconfig `SSHD_ADMIN_TOOLS`).
+        NotAdministrator = 19,
+        /// An administrator asked for one over SSH with an order it does not take from there, or to outlive the connection.
+        OrderRefused = 20,
+        /// An administrator asked over SSH for an order that needs their passphrase, and gave none (Kconfig `SSHD_ADMIN_PASSPHRASE`).
+        NoPassphrase = 21,
     }
     /// `exec-grant` `site`.
     ExecSite {
@@ -452,6 +494,31 @@ pub fn record_purge(domain: u32, what: Purged, bytes: u64, why: PurgeWhy) {
     record_receipt(Rule::Purge, Verdict::Admit, domain, [what.code(), bytes, why.code()]);
 }
 
+impl KeyAct {
+    pub const fn from_code(code: u8) -> Option<Self> {
+        Some(match code {
+            1 => Self::ChainAdd,
+            2 => Self::ChainRotate,
+            3 => Self::ChainRevoke,
+            4 => Self::ChainRaise,
+            5 => Self::SshKeySet,
+            6 => Self::SshKeyRemoved,
+            _ => return None,
+        })
+    }
+
+    pub const fn is_ssh(self) -> bool {
+        matches!(self, Self::SshKeySet | Self::SshKeyRemoved)
+    }
+}
+
+/// `subject`: the user, or the sequence number in the chain. `key`: the first eight bytes of the SHA-256 of the SSH key or of the
+/// chain's record.
+pub fn record_key_change(act: KeyAct, subject: u32, key: u64, why: KeyWhy) {
+    let verdict = if matches!(why, KeyWhy::Made | KeyWhy::FoundMade | KeyWhy::FoundNew) { Verdict::Admit } else { Verdict::Refuse };
+    record_receipt(Rule::KeyChange, verdict, subject, [act.code(), key, why.code()]);
+}
+
 pub fn record_boot_stage(verdict: Verdict, stage: BootStage, n: [u64; 3]) -> u64 {
     record_receipt(Rule::BootChain, verdict, stage as u32, n)
 }
@@ -460,7 +527,21 @@ pub fn record_cpu_refused(verdict: Verdict, cpu: u32, fact: CpuFact, boot: u64, 
     record_receipt(Rule::CpuRefused, verdict, cpu, [fact.code(), boot, here]);
 }
 
-/// `by` is the `[login.NAME]` row, from 1, of the account that answered for the device, and 0 without one.
+/// The third number of an `exec-grant` record. `by`: the `[login.NAME]` row, from 1, of who came in over SSH and asked for one of the
+/// administrator's tools, or 0 for the user the device made. It is kept one higher in the upper half, where 0 says that nobody is named.
+/// It is no topology row of the receipt: an admission stays in the ring, which holds the three numbers alone.
+pub const fn exec_site(site: ExecSite, by: Option<u32>) -> u64 {
+    match by {
+        Some(row) => (row as u64 + 1) << 32 | site.code(),
+        None => site.code(),
+    }
+}
+
+/// In [`record_usb`]'s `by`: the answer came over SSH, not from the console.
+pub const OVER_SSH: u32 = 1 << 31;
+
+/// `by` is the `[login.NAME]` row, from 1, of the account that answered for the device, and 0 without one. With [`OVER_SSH`]
+/// in it, bit 32 of the record's second number is set.
 pub fn record_usb(verdict: Verdict, port: u32, vid_pid: u32, class: u32, why: UsbWhy, by: u32) -> u64 {
-    record_keyed_with(Rule::UsbAuthorize, verdict, port, port, [u64::from(vid_pid), u64::from(class), why.code()], by)
+    record_keyed_with(Rule::UsbAuthorize, verdict, port, port, [u64::from(vid_pid), u64::from(class) | u64::from(by & OVER_SSH != 0) << 32, why.code()], by & !OVER_SSH)
 }

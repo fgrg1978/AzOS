@@ -30,6 +30,13 @@ pub(crate) const NATIVE_FIX: &[NativeEntry] = &[
     NativeEntry { pattern: Pattern::Dt("ns16550a"), driver: "uart", boot: true },
 ];
 
+/// A bus whose memory check is set, and finds nothing.
+pub(crate) fn checked_bus() -> Bus {
+    let mut bus = Bus::new();
+    bus.set_memory_check(|_, _, _| None);
+    bus
+}
+
 fn pci(vendor: u16, device: u16, class: u32, slot: u8) -> Device {
     Device::pci(PciId { bus: 0, device: slot, function: 0, vendor, device_id: device, class })
 }
@@ -433,7 +440,7 @@ fn what_the_kernel_booted_on_is_bound_whatever_the_policy_or_a_row_says() {
         }
     }
     // And through the bus: the UART is bound, hence not mappable by ring 3.
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let h = bus.add(uart, &mut rec).unwrap();
     bus.bind_all(&rules(&refuse, Policy::TopologyOnly), &mut Fake::with(ALL), &mut rec);
@@ -491,7 +498,7 @@ fn the_first_matching_row_wins() {
 // ── The bus ─────────────────────────────────────────────────────────────
 
 fn populated() -> (Bus, Recorder, Vec<Handle>) {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let hs = vec![
         bus.add(dt(b"ns16550a\0", "uart@10000000"), &mut rec).unwrap(),
@@ -550,7 +557,7 @@ fn an_unknown_or_failing_driver_is_a_probe_failure_not_a_bind() {
 
 #[test]
 fn a_single_device_driver_bound_twice_leaves_the_second_device_unbound() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let a = bus.add(virtio(2, 0x1000_2000), &mut rec).unwrap();
     let b = bus.add(virtio(2, 0x1000_4000), &mut rec).unwrap();
@@ -676,7 +683,7 @@ fn reconcile_binds_a_device_a_later_topology_admits() {
 
 #[test]
 fn the_bus_refuses_a_device_when_full_and_counts_it() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     for i in 0..MAX_DEVICES {
         bus.add(virtio(4, 0x1000_0000 + i as u64 * 0x1000), &mut rec).unwrap();
@@ -758,7 +765,7 @@ fn one_bank(base: u64, len: u64, _: Option<WindowRefusal>) -> Option<WindowRefus
 /// **Canary.** `window-overlap-canary`: the overlap is not checked.
 #[test]
 fn a_window_over_ram_the_kernel_or_a_core_block_is_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_memory_check(one_bank);
     let mut add = |name: &str, compat: &[u8], base: u64, size: u64| {
@@ -792,7 +799,7 @@ fn a_window_over_ram_the_kernel_or_a_core_block_is_refused() {
 /// **Canary.** `window-unchecked-canary`: the refusal is ignored.
 #[test]
 fn unread_machine_refuses_every_window() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let dt = bus.add(Device::dt("ok@1", b"vendor,thing\0", 0x1000_0000, 0x1000, 1), &mut rec).unwrap();
     let mmio = bus.add(Device::virtio_mmio(0x0a00_1000, 0x200, 40, 4), &mut rec).unwrap();
@@ -806,6 +813,18 @@ fn unread_machine_refuses_every_window() {
     }
 }
 
+/// Until the kernel says how a window is checked against memory, ring 3 gets none. **Mutant** `bus-starts-unchecked`.
+#[test]
+fn new_bus_refuses_until_checked() {
+    let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+    let h = bus.add(Device::dt("ok@1", b"vendor,thing\0", 0x1000_0000, 0x1000, 1), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(&[]), &mut rec);
+    assert_eq!((bus.window_refusal(h), bus.user_window(h)), (Some(WindowRefusal::Unchecked), None));
+    assert_eq!(bus.claim_user_window_by(h, 1, Part::FIRST), Err(PartRefusal::NotRing3));
+    bus.set_memory_check(|_, _, _| None);
+    assert_eq!((bus.window_refusal(h), bus.user_window(h)), (None, Some((0x1000_0000, 0x1000))));
+}
+
 /// The kernel's memory check is asked about the whole pages ring 3 would map, and its reason is the bus's.
 #[test]
 fn memory_check_sees_whole_pages() {
@@ -813,7 +832,7 @@ fn memory_check_sees_whole_pages() {
         assert_eq!((base % 0x1000, len % 0x1000), (0, 0), "{base:#x}+{len:#x}");
         (base <= 0x1000_1000 && 0x1000_1000 < base + len).then_some(WindowRefusal::KernelImage)
     }
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     bus.set_memory_check(second_page);
@@ -831,7 +850,7 @@ fn memory_check_sees_whole_pages() {
 #[test]
 fn lying_function_gets_no_window() {
     use WindowRefusal::*;
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     for (role, at) in [(InterruptController, 0xfee0_0000), (Iommu, 0xfed9_0000), (PciHost, 0xb000_0000u64)] {
@@ -882,7 +901,7 @@ fn supplier_binds_first_suspends_last() {
             Ok(())
         }
     }
-    let (mut bus, mut rec, mut drv) = (Bus::new(), Recorder::default(), Order::default());
+    let (mut bus, mut rec, mut drv) = (checked_bus(), Recorder::default(), Order::default());
     let mut uart = |bus: &mut Bus, i: u64| bus.add(Device::dt("uart", b"ns16550a\0", 0x1000_0000 + i * 0x1000, 0x1000, 0), &mut rec).unwrap();
     let (dev, i2c, clk) = (uart(&mut bus, 0), uart(&mut bus, 1), uart(&mut bus, 2));
     assert!(bus.link(dev, i2c) && bus.link(i2c, clk) && bus.link(dev, clk) && bus.link(dev, i2c) && bus.link(dev, dev));
@@ -902,7 +921,7 @@ fn supplier_binds_first_suspends_last() {
 /// binds holds nobody. **Mutation.** Drop the loop test of `waits` (nothing of the loop binds), or ask `coming` of the whole boot.
 #[test]
 fn links_never_hold_for_ever() {
-    let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+    let (mut bus, mut rec) = (checked_bus(), Recorder::default());
     let mut add = |bus: &mut Bus, d: Device| bus.add(d, &mut rec).unwrap();
     let uart = |i: u64| Device::dt("uart", b"ns16550a\0", 0x1000_0000 + i * 0x1000, 0x1000, 0);
     let l = [add(&mut bus, uart(0)), add(&mut bus, uart(1)), add(&mut bus, uart(2))];
@@ -927,7 +946,7 @@ fn links_never_hold_for_ever() {
 /// `sound_window`.
 #[test]
 fn messages_are_the_drivers() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let table = (0x4100_0000, 0x1000);
     let bars = || [(0, (0x4000_0000, 0x4000)), (1, table)].into_iter();
@@ -958,7 +977,7 @@ fn messages_are_the_drivers() {
 #[test]
 fn node_over_driven_child() {
     let build = |child: &'static [u8]| {
-        let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+        let (mut bus, mut rec) = (checked_bus(), Recorder::default());
         let parent = bus.add(Device::dt("bus@1", b"vendor,bus\0", 0x1000_0000, 0x10_0000, 0), &mut rec).unwrap();
         bus.add(Device::dt("child@1", child, 0x1000_1000, 0x1000, 1), &mut rec).unwrap();
         bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(ALL), &mut rec);
@@ -979,7 +998,7 @@ fn node_over_driven_child() {
 /// **Canary.** `window-bus-canary`: only device-tree windows are compared.
 #[test]
 fn every_bus_refuses_ram() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_memory_check(one_bank);
     let ok = bus.add(pci(0x1b36, 0x0005, 0xff_0000, 1).with_window(0x4000_0000, 0x1000), &mut rec).unwrap();
@@ -997,7 +1016,7 @@ fn every_bus_refuses_ram() {
 /// **Canary.** `window-messages-canary`: the whole BAR is shown.
 #[test]
 fn windows_end_before_the_messages() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     let mut add = |slot: u8, base: u64, size: u64, messages: &[(u64, u64)]| {
@@ -1056,7 +1075,7 @@ fn part(window: usize, offset: u64, len: u64) -> Part {
 fn parts_go_around_the_messages() {
     const NO: Result<(u64, u64), PartRefusal> = Err(PartRefusal::NotRing3);
     const BAD: Result<(u64, u64), PartRefusal> = Err(PartRefusal::BadPart);
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     let bars = [(0, (0x4000_0000, 0x5000)), (2, (0x5000_0000, 0x4000))];
@@ -1088,7 +1107,7 @@ fn parts_go_around_the_messages() {
 /// A node's second `reg` entry is window 1, judged as the first is: the pages of another's second window count too.
 #[test]
 fn a_second_reg_is_judged() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, false);
     let mut add = |name: &str, compat: &[u8], base: u64, second: (u64, u64)| {
@@ -1113,7 +1132,7 @@ fn a_second_reg_is_judged() {
 /// **Canary.** `window-messages-canary`: the bridge is a device like another.
 #[test]
 fn a_pci_host_is_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let mut add = |name: &str, compat: &[u8], base: u64| bus.add(Device::dt(name, compat, base, 0x1000, 1), &mut rec).unwrap();
     let ecam = add("pcie@1", b"pci-host-ecam-generic\0", 0x3000_0000);
@@ -1133,7 +1152,7 @@ fn a_pci_host_is_refused() {
 /// **Canary.** `window-frames-canary`: only the first frame is looked at.
 #[test]
 fn every_core_frame_is_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, false);
     let frames: [(u64, u64); WINDOWS] = core::array::from_fn(|i| (0x0800_0000 + i as u64 * 0x1_0000, 0x800));
@@ -1155,7 +1174,7 @@ fn every_core_frame_is_refused() {
 /// **Canary.** `window-blocks-canary`: only listed devices count.
 #[test]
 fn unlisted_core_blocks_are_refused() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     bus.protect_block(b"vendor,irqsteer\0", Some(WindowRefusal::InterruptController), &[(0x2000_0000, 0x100), (0, 0), (0x2001_0000, 0x100)], true);
@@ -1178,7 +1197,7 @@ fn unlisted_core_blocks_are_refused() {
 #[test]
 fn cut_core_block_refuses_all() {
     let fresh = || {
-        let (mut bus, mut rec) = (Bus::new(), Recorder::default());
+        let (mut bus, mut rec) = (checked_bus(), Recorder::default());
         let ok = bus.add(Device::dt("ok@1", b"vendor,thing\0", 0x1000_0000, 0x1000, 1), &mut rec).unwrap();
         let many = Device::dt("many@1", b"vendor,many\0", 0x1100_0000, 0x1000, 1).with_regs(&[(0x1100_0000, 0x1000)], false);
         let many = bus.add(many, &mut rec).unwrap();
@@ -1207,7 +1226,7 @@ fn cut_core_block_refuses_all() {
 /// kernel-trust anyway; a core block in the page is refused even then.**
 #[test]
 fn a_window_sharing_a_page_with_another_device_is_refused_unless_kernel_trust() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let rng = bus.add(Device::virtio_mmio(0x0a00_3c00, 0x200, 78, 4), &mut rec).unwrap();
     let blk = bus.add(Device::virtio_mmio(0x0a00_3e00, 0x200, 79, 2), &mut rec).unwrap();
@@ -1243,7 +1262,7 @@ fn a_window_sharing_a_page_with_another_device_is_refused_unless_kernel_trust() 
 /// The firmware's memory maps window by window; its events have ports and a line and no memory, and are offered all the same.
 #[test]
 fn firmware_names_what_it_offers() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let nvs = bus.add(Device::acpi("nvs", &[(0x7f00_0000, 0x1000), (0x7f10_0000, 0x3000)], 0), &mut rec).unwrap();
     let gpe = bus.add(Device::acpi("gpe0", &[], 255).with_io_bar(0x620, 16), &mut rec).unwrap();
@@ -1268,7 +1287,7 @@ fn firmware_names_what_it_offers() {
 /// The firmware's map is not believed about memory either: a window over the kernel's image or over any page of another device is nobody's.
 #[test]
 fn firmware_memory_is_nobody_elses() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     bus.set_user_pages(0x1000, true);
     const KEPT: Kept = &[(0x20_0000, 0x10_0000, WindowRefusal::KernelImage), (0x10_0000, 0x7f00_0000, WindowRefusal::Ram)];
@@ -1286,7 +1305,7 @@ fn firmware_memory_is_nobody_elses() {
 /// function that names a page of it gets nothing, nor does a page that is memory.
 #[test]
 fn config_page_is_offered() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let isa = bus.add(Device::acpi_config("pci1f0", (0xe00f_8000, 0x1000)), &mut rec).unwrap();
     let ram = bus.add(Device::acpi_config("pci000", (0x10_0000, 0x1000)), &mut rec).unwrap();
@@ -1304,10 +1323,39 @@ fn config_page_is_offered() {
     assert_eq!(bus.window_refusal(isa), Some(WindowRefusal::Iommu));
 }
 
+/// The boot lists each PCI function no driver names, by its ids and class. **Mutants** `unmatched-listed-by-name`,
+/// `unmatched-class-of-any-bus`, `unmatched-class-unsaid`.
+#[test]
+fn unmatched_functions_are_listed() {
+    struct Listed(Vec<(PciId, String)>);
+    impl Sink for Listed {
+        fn event(&mut self, ev: &Event<'_>) {
+            if let Event::Unmatched { dev, .. } = ev {
+                self.0.push((dev.pci, ClassCode(dev).to_string()));
+            }
+        }
+    }
+    let mut bus = checked_bus();
+    let mut told = Listed(Vec::new());
+    let strangers = [(0x1000, 0x0012, 0x01_00_00), (0x8086, 0x9d2f, 0x0c_03_30), (0x1000, 0x0012, 0x01_00_00)];
+    for (slot, &(vendor, device, class)) in (4..).zip(&strangers) {
+        bus.add(pci(vendor, device, class, slot), &mut told).unwrap();
+    }
+    bus.add(virtio(2, 0x1000_2000), &mut told).unwrap();
+    bus.add(dt(b"vendor,thing\0", "thing@1"), &mut told).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(ALL), &mut told);
+    let ids: Vec<_> = told.0.iter().filter(|t| !t.1.is_empty()).map(|t| (t.0.vendor, t.0.device_id, t.0.class)).collect();
+    assert_eq!(ids, strangers, "each function, two of one make as well");
+    let classes: Vec<_> = told.0.iter().map(|t| t.1.as_str()).collect();
+    assert_eq!(classes, ["class 01:00:00 ", "class 0c:03:30 ", "class 01:00:00 ", ""]);
+    let boot = include_str!("../../../../kernel/src/boot/hwbus.rs");
+    assert!(boot.contains("irq={} {}unmatched (no driver names it)\",\n                dev.name.as_str(), Ident(dev), dev.base, dev.irq, hwbus::ClassCode(dev)),"));
+}
+
 /// A PCI function's ports are not the firmware's to hand out by name.
 #[test]
 fn pci_ports_need_their_numbers() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let h = bus.add(pci(0x1af4, 0x1041, 0x020000, 3).with_io_bar(0xc000, 32), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut Fake::with(&[]), &mut rec);
@@ -1316,7 +1364,7 @@ fn pci_ports_need_their_numbers() {
 
 #[test]
 fn a_device_a_task_mapped_is_never_given_to_a_kernel_driver() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let h = bus.add(virtio(2, 0x1000_2000), &mut rec).unwrap();
     // Not admitted under topology-only: ring 3 may map it.
@@ -1332,7 +1380,7 @@ fn a_device_a_task_mapped_is_never_given_to_a_kernel_driver() {
     assert!(drv.probed.is_empty(), "the driver never saw the device");
     assert!(rec.lines.contains(&"probe-failed virtio@10002000 virtio-blk Busy".to_string()));
     // A booking given back (the mapping failed) leaves the device free to bind.
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let h = bus.add(virtio(2, 0x1000_2000), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut drv, &mut rec);
     bus.claim_user_window_by(h, 1, Part::FIRST).unwrap();
@@ -1350,7 +1398,7 @@ fn a_device_a_task_mapped_is_never_given_to_a_kernel_driver() {
 /// binds the function the task holds.
 #[test]
 fn a_master_whose_ports_are_open_is_never_given_to_a_kernel_driver() {
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let mut rec = Recorder::default();
     let h = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 4).with_io_bar(0x300, 0x20), &mut rec).unwrap();
     let mut drv = Fake::with(ALL);
@@ -1361,7 +1409,7 @@ fn a_master_whose_ports_are_open_is_never_given_to_a_kernel_driver() {
     bus.reconcile(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(bus.get(h).unwrap().state, State::ProbeFailed, "a kernel driver took a function whose ports are open");
     // A booking given back leaves the function free to bind.
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let h = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 4).with_io_bar(0x300, 0x20), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(bus.claim_user_ports(0x300, 0x31f, 1), Ok(()));
@@ -1369,7 +1417,7 @@ fn a_master_whose_ports_are_open_is_never_given_to_a_kernel_driver() {
     bus.reconcile(&rules(&rows, Policy::TopologyOnly), &mut drv, &mut rec);
     assert_eq!(bus.get(h).unwrap().state, State::Bound);
     // A function a kernel driver owns is not opened.
-    let mut bus = Bus::new();
+    let mut bus = checked_bus();
     let k = bus.add(pci(0x1af4, 0x1041, 0x02_0000, 5).with_io_bar(0x400, 0x20), &mut rec).unwrap();
     bus.bind_all(&rules(&[], Policy::Auto), &mut drv, &mut rec);
     assert_eq!(bus.get(k).unwrap().state, State::Bound);
@@ -1391,7 +1439,7 @@ struct Shared {
 
 impl Shared {
     fn new() -> Self {
-        Shared { bus: Rc::new(RefCell::new(Bus::new())), held: Rc::new(Cell::new(false)) }
+        Shared { bus: Rc::new(RefCell::new(checked_bus())), held: Rc::new(Cell::new(false)) }
     }
 }
 

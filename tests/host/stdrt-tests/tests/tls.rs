@@ -47,7 +47,8 @@ fn calls() -> Vec<(u8, usize)> {
 }
 
 fn reg() -> &'static Registry {
-    let r: &'static Registry = Box::leak(Box::new(Registry::new(host_alloc, host_free)));
+    // SAFETY: the host's allocator and its other end.
+    let r: &'static Registry = Box::leak(Box::new(unsafe { Registry::new(host_alloc, host_free) }));
     r.set_main(MAIN_SP - 0x1_0000, MAIN_SP + 0x1000);
     r
 }
@@ -124,7 +125,8 @@ fn foreign_stack_has_no_block() {
     assert!(calls().is_empty(), "a foreign stack ran the main thread's destructor");
     assert_eq!(r.key_get(MAIN_SP, k), v(0x11));
     assert!(r.knows(MAIN_SP) && r.knows(MAIN_SP - 0x1_0000) && r.knows(A.0 + 8));
-    let none: &'static Registry = Box::leak(Box::new(Registry::new(host_alloc, host_free)));
+    // SAFETY: as in `reg`.
+    let none: &'static Registry = Box::leak(Box::new(unsafe { Registry::new(host_alloc, host_free) }));
     assert!(!none.knows(MAIN_SP));
 }
 

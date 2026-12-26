@@ -168,6 +168,17 @@ impl<const C: usize> Ledger<C> {
     }
 }
 
+/// Looks at `draining` after each `nap` until it says no, or the clock is at `end`. Whether it said no.
+pub fn drained_by(end: u64, now: impl Fn() -> u64, draining: impl Fn() -> bool, nap: impl Fn()) -> bool {
+    while draining() {
+        if now() >= end {
+            return false;
+        }
+        nap();
+    }
+    true
+}
+
 impl<const C: usize> core::ops::Index<usize> for Ledger<C> {
     type Output = HartLoad;
     fn index(&self, cpu: usize) -> &HartLoad {

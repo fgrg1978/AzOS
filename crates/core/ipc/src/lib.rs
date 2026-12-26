@@ -53,14 +53,12 @@ pub mod launch_cap;
 // `crates/core/topology` or `kernel/src/`.
 pub mod cap_seed;
 
-/// Pages the Domain `key` holds in objects that outlive an exec (MemObj frames,
-/// io_ring pages), handed to `sink` with the MemObj table locked: what
-/// `azos_sched::domain::reset_budget` keeps. The rings are counted first, on
-/// their own lock: they are created and released by the Domain's own (single)
-/// thread at exec; the MemObj side is the one other Domains' threads charge.
+/// Pages retained across exec. Both tables stay locked through the budget
+/// store. Ring teardown releases MemObj pins only after dropping its lock.
 pub fn exec_retained_pages(key: u32, sink: &mut dyn FnMut(u32)) {
-    let rings = io_ring::io_ring_charged_pages(key);
-    memobj_core::memobj_with_charged_pages(key, &mut |m| sink(m.saturating_add(rings)));
+    memobj_core::memobj_with_charged_pages(key, &mut |m| {
+        io_ring::io_ring_with_charged_pages(key, &mut |r| sink(m.saturating_add(r)));
+    });
 }
 
 pub use io_ring::{
@@ -93,7 +91,7 @@ pub use irq_bind::{
 
 pub use memobj::{
     MemObj, MemPerms, MemHolder,
-    memobj_create, memobj_release, memobj_info,
+    memobj_create, memobj_info,
     memobj_owner, memobj_has_mapping, memobj_take_mapping,
     memobj_release_all,
     MAX_MEMOBJS, MAX_MEMOBJ_PAGES, MAX_MEMOBJ_HOLDERS, MEMOBJ_RUN_PAGES,
@@ -169,6 +167,9 @@ fn release_all<C: azos_irq::IrqChip>(chip: &C, tid: u32, keep_named_endpoints: b
     }
     // Typed Cap<T> table for this task's pool slot.
     cap_store::reset(tid);
+    // A replaced server's endpoints went on to its successor. One nobody can call ends here.
+    #[cfg(feature = "driver-swap")]
+    cap::told::close_unreached(tid, endpoint::endpoint_idle, endpoint::endpoint_end_unreached);
     // Shared-memory references booked against this task's Domain: given back
     // by its last member only.
     memobj::memobj_release_all(tid);

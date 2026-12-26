@@ -40,8 +40,16 @@ fn install_boot_seed() {
 
 // A boot that waits for a seed needs a source that can give one.
 const _: () = assert!(
-    azos_limits::ENTROPY_CREDITED || !azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED,
-    "ENTROPY_UNSEEDED_FAIL_CLOSED with no credited entropy source: this image would never seed its pool"
+    azos_limits::ENTROPY_CREDITED_AT_BOOT || !WAITS,
+    "no entropy source is credited before the first program, and ENTROPY_UNSEEDED_FAIL_CLOSED or SYSIMAGE_PLACE_REQUIRE \
+     refuses until there is a seed: this image would never have its network, or its programs. Credit a source \
+     (ENTROPY_CPU_SOURCE), or turn the option off"
+);
+const _: () = assert!(
+    azos_limits::ENTROPY_CREDITED_AT_BOOT || !azos_limits::OTA_FLOOR_UNREADABLE_HALT,
+    "OTA_FLOOR_UNREADABLE_HALT waits for a seed to read the TPM's floor, and no entropy source is credited before the first program: \
+     after an update this image could wait for ever. Enable one: ENTROPY_CPU_SOURCE_CREDIT with RV_ZKR, A64_RNG or X86_RDSEED \
+     allowed, or, with ENTROPY_OUTSIDE_CREDIT, ENTROPY_TPM_SOURCE_CREDIT or ENTROPY_SEED_SOURCE_CREDIT"
 );
 
 const CREDIT_JITTER: bool = azos_limits::ENTROPY_JITTER_ASSESSED && azos_limits::ENTROPY_JITTER_SOURCE_CREDIT;
@@ -72,23 +80,39 @@ pub(super) fn install_jitter() {
     }
 }
 
+/// Draw the CPU's instruction into the pool: what it gave, and the bytes of it that were credited.
+/// The draw is twice the seed (`DRAW_PER_CREDIT`), so Zkr alone seeds the pool.
+fn mix_cpu() -> (azos_arch_api::entropy::CpuSeed, usize) {
+    use azos_arch_api::entropy::{CpuCredit, CpuSeed, DRAW_PER_CREDIT};
+    if CpuCredit::CONFIG == CpuCredit::Off || canary!("entropy-cpu-skip") {
+        return (CpuSeed::NONE, 0);
+    }
+    let mut seed = [0u8; super::entropy_pool::POOL_SEED_BYTES * DRAW_PER_CREDIT];
+    let got = azos_arch_api::ArchPlatform::cpu_seed(&azos_arch::ARCH, &mut seed);
+    let credited = if CpuCredit::CONFIG == CpuCredit::Credit { got.credit() } else { 0 };
+    if got.bytes != 0 {
+        super::entropy_pool::pool_mix(&seed[..got.bytes], credited);
+    }
+    azos_crypto::ct::secure_zero(&mut seed);
+    (got, credited)
+}
+
 /// Seed the kernel entropy pool from virtio-rng, then the CPU entropy instruction.
 /// Unseeded, the TCP ISN secret, DHCP/DNS/NTP ids and link keys stay on their runtime-counter paths, and the stack canary stays fixed.
 /// Must run before every draw, and before [`install_entropy_seed`] (the persisted seed, once the block device is up): the TCP ISN secret (`net_init`), the DHCP/DNS/NTP ids, the ephemeral link keys, and the stack canary, which must be set before the first task exists.
 /// riscv64 calls this right before `blkdev::init()`. aarch64 calls it after `map_mmio_region()`, because the VirtIO-MMIO window is not live until then. A device that answers the probe and then does not deliver is a failure.
 /// No real board has virtio-rng. The instruction chosen in `cpu_features` (`ArchPlatform::cpu_seed`: Zkr `seed`, FEAT_RNG `RNDRRS`, `RDSEED`/`RDRAND`) is drawn whether or not virtio-rng was there.
 /// Mixed as Kconfig `ENTROPY_CPU_SOURCE` says: `credit` (the default: each instruction at its own rate, `azos_arch_api::entropy::Source::credit`, RDSEED and RNDRRS 1:1, Zkr ES16 1:2, RDRAND 0), `mix-only`, or `off` (never read).
-/// The draw is twice the seed (`DRAW_PER_CREDIT`), so Zkr alone seeds the pool. A CPU with no such instruction, or one its extension choice leaves at `n`, reads nothing.
-/// Canary `entropy-cpu-skip`: the CPU source is not drawn.
+/// A CPU with no such instruction, or one its extension choice leaves at `n`, reads nothing.
+/// Canary `entropy-cpu-skip`: the CPU source is not drawn. `entropy-cpu-late`: it first answers in the wait of [`finish_entropy_boot`].
 /// Kconfig `TPM`. A TPM 2.0 found by `boot/tpm.rs` is asked for 48 random bytes (`ENTROPY_TPM_SOURCE`, the same three policies as the CPU's; credit only from an on-die TPM or `TPM_BUS_TRUSTED`, `tpm::credit`). The same step starts it, extends the kernel image into its PCR and brings up the stop state's and the security log's NV indexes; the floors' wait for [`install_floors`].
 pub(crate) fn install_entropy(dtb_ptr: usize) {
     azos_caps::cap_store::set_isa_code(super::isa::ISA_CODE);
     use azos_arch_api::entropy::CpuCredit;
     use azos_drv_virtio::virtio::rng::{read_seed, SeedRead};
-    use azos_arch_api::entropy::DRAW_PER_CREDIT;
-    let mut seed = [0u8; crate::boot::entropy_pool::POOL_SEED_BYTES * DRAW_PER_CREDIT];
+    let mut seed = [0u8; crate::boot::entropy_pool::POOL_SEED_BYTES];
     install_boot_seed();
-    let virtio = read_seed(&mut seed[..crate::boot::entropy_pool::POOL_SEED_BYTES]);
+    let virtio = read_seed(&mut seed);
     match virtio {
         SeedRead::Read(n) => {
             let credited = if azos_limits::ENTROPY_OUTSIDE_CREDIT { n } else { 0 };
@@ -103,25 +127,20 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
         SeedRead::Failed(why) => azos_records::kerr!(
             "[ENTROPY] FAILED: virtio-rng read ({})", why),
     }
-    let credit = CpuCredit::CONFIG;
-    if credit != CpuCredit::Off && !canary!("entropy-cpu-skip") {
-        let got = azos_arch_api::ArchPlatform::cpu_seed(&azos_arch::ARCH, &mut seed);
-        if got.bytes != 0 {
-            let name = got.source.name();
-            let credited = if credit == CpuCredit::Credit { got.credit() } else { 0 };
-            crate::boot::entropy_pool::pool_mix(&seed[..got.bytes], credited);
-            if credited != 0 && azos_crypto::entropy::seeded() {
-                kprintln!("[ENTROPY] pool seeded: {} bytes from {} (credited {})", got.bytes, name, credited);
-            } else if credited != 0 {
-                azos_records::kwarn!("[ENTROPY] cpu source: only {} bytes from {} before it stopped \
-                                      delivering (credited {}, short of a seed)", got.bytes, name, credited);
-            } else if credit == CpuCredit::Credit {
-                kprintln!("[ENTROPY] cpu source: {} bytes from {} mixed, not credited \
-                           (DRBG output, never counted toward a seed)", got.bytes, name);
-            } else {
-                kprintln!("[ENTROPY] cpu source: {} bytes from {} mixed, not credited \
-                           (ENTROPY_CPU_SOURCE=mix-only)", got.bytes, name);
-            }
+    if !canary!("entropy-cpu-late") {
+        let (got, credited) = mix_cpu();
+        let name = got.source.name();
+        if credited != 0 && azos_crypto::entropy::seeded() {
+            kprintln!("[ENTROPY] pool seeded: {} bytes from {} (credited {})", got.bytes, name, credited);
+        } else if credited != 0 {
+            azos_records::kwarn!("[ENTROPY] cpu source: only {} bytes from {} before it stopped \
+                                  delivering (credited {}, short of a seed)", got.bytes, name, credited);
+        } else if got.bytes != 0 {
+            let why = match CpuCredit::CONFIG {
+                CpuCredit::Credit => "DRBG output, never counted toward a seed",
+                _ => "ENTROPY_CPU_SOURCE=mix-only",
+            };
+            kprintln!("[ENTROPY] cpu source: {} bytes from {} mixed, not credited ({})", got.bytes, name, why);
         }
     }
     #[cfg(feature = "tpm")]
@@ -129,7 +148,7 @@ pub(crate) fn install_entropy(dtb_ptr: usize) {
         let up = crate::boot::tpm::init(dtb_ptr);
         let credit = crate::boot::tpm::credit();
         if up && credit != CpuCredit::Off {
-            let tpm = &mut seed[..crate::boot::entropy_pool::POOL_SEED_BYTES];
+            let tpm = &mut seed[..];
             if crate::boot::tpm::random(tpm) {
                 let credited = credit == CpuCredit::Credit;
                 crate::boot::entropy_pool::pool_mix(tpm, if credited { tpm.len() } else { 0 });
@@ -183,17 +202,51 @@ pub(crate) fn boot_unseeded() -> bool {
     BOOT_UNSEEDED.load(Ordering::Acquire)
 }
 
-/// All boot sources, including the rotated seed, have had a chance to credit.
+/// Whether this build refuses something for the whole boot without a seed, and so waits for one first.
+const WAITS: bool =
+    azos_crypto::seed_policy::boot_waits(azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED, azos_limits::SYSIMAGE_PLACE_REQUIRE);
+
+/// Ask a TPM whose bytes count once more: it may have been busy when [`install_entropy`] asked.
+#[cfg(feature = "tpm")]
+fn mix_tpm() {
+    let mut seed = [0u8; super::entropy_pool::POOL_SEED_BYTES];
+    if super::tpm::credit() == azos_arch_api::entropy::CpuCredit::Credit && super::tpm::random(&mut seed) {
+        super::entropy_pool::pool_mix(&seed, seed.len());
+    }
+    azos_crypto::ct::secure_zero(&mut seed);
+}
+
+/// Ask every source that may credit, for `ms` at most. Is the pool seeded?
+pub(super) fn wait_for_seed(ms: u64) -> bool {
+    let end = azos_time::deadline_after_ms(ms);
+    #[cfg(feature = "tpm")]
+    mix_tpm();
+    while azos_time::now() < end && !azos_crypto::rng::seeded() {
+        mix_cpu();
+        if CREDIT_JITTER && !azos_crypto::rng::seeded() {
+            mix_jitter(Some(end));
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+    azos_crypto::rng::seeded()
+}
+
+fn floor_needs_seed() -> bool {
+    #[cfg(feature = "tpm")]
+    return super::tpm::floor_needs_seed();
+    #[cfg(not(feature = "tpm"))]
+    false
+}
+
+/// All boot sources, including the rotated seed, have had a chance to credit. A source that was not ready is asked again.
 pub(crate) fn finish_entropy_boot() {
     let start = azos_time::now_ms();
-    if azos_limits::ENTROPY_UNSEEDED_FAIL_CLOSED && !azos_crypto::rng::seeded() {
-        let end = azos_time::deadline_after_ms(azos_limits::ENTROPY_UNSEEDED_WAIT_MS as u64);
-        while azos_time::now() < end && !azos_crypto::rng::seeded() {
-            if CREDIT_JITTER {
-                mix_jitter(Some(end));
-            } else {
-                core::hint::spin_loop();
-            }
+    // A floor behind another loader or kernel is read with random numbers, and a build may not start without it.
+    if (WAITS || azos_limits::OTA_FLOOR_UNREADABLE_HALT) && !azos_crypto::rng::seeded() {
+        if azos_crypto::seed_policy::wait_in_steps(azos_limits::ENTROPY_UNSEEDED_WAIT_MS as u64, azos_limits::ENTROPY_UNSEEDED_HOLD,
+            azos_limits::OTA_FLOOR_UNREADABLE_HALT, floor_needs_seed, wait_for_seed) {
+            kprintln!("[ENTROPY] pool seeded after {} ms of waiting", azos_time::now_ms().saturating_sub(start));
         }
     }
 
@@ -218,6 +271,36 @@ pub(crate) fn finish_entropy_boot() {
         azos_records::kerr!("[SEC] Stack canary FAILED: the canary was refused");
     }
     azos_crypto::ct::secure_zero(&mut c);
+}
+
+/// Timing of the processor into the pool, for a code that is drawn before a seed.
+pub(super) fn stir_timing() {
+    const MS: u64 = 5;
+    if !azos_limits::ENTROPY_JITTER_SOURCE_OFF {
+        mix_jitter(Some(azos_time::deadline_after_ms(MS)));
+    }
+}
+
+/// Does this start count against an update that no start confirmed yet?
+fn trial_counted() -> bool {
+    #[cfg(feature = "boot-slots")]
+    return azos_ota::ota_on_trial() && azos_ota::ota_boot_unconfirmed();
+    #[cfg(not(feature = "boot-slots"))]
+    false
+}
+
+/// A source gave the seed that a start waited for: start again where that ends the wait
+/// ([`azos_crypto::seed_policy::restart_helps`]). It returns where it does not.
+pub(super) fn start_again_with_seed() {
+    let kept = entropy_seed_refresh_at_power_off() && azos_limits::ENTROPY_SEED_SOURCE_CREDIT;
+    if !azos_crypto::seed_policy::restart_helps(kept, trial_counted()) {
+        azos_records::kerr!("[ENTROPY] the pool is seeded, too late for this start, and no seed can be kept for the next one, which would wait as \
+                             long: NOT starting again. Look at the TPM, the processor and the disk, or build with a longer ENTROPY_UNSEEDED_WAIT_MS");
+        return;
+    }
+    azos_records::kwarn!("[ENTROPY] the pool is seeded: starting again");
+    azos_console::uart::console_flush_for_reboot();
+    azos_arch::Boot::reboot(&azos_arch::ARCH)
 }
 
 /// The rollback floors the TPM holds. After [`finish_entropy_boot`]: an index that an earlier loader or kernel defined is
@@ -304,14 +387,19 @@ pub(crate) fn install_entropy_seed() {
 
 /// Orderly power-off or reboot: replace the seed with fresh pool output so the next boot starts from this boot. Best-effort, and only when this boot found the tail usable and the pool is seeded.
 /// Never called on a crash path (that boot's seed was already replaced at boot).
-pub(crate) fn entropy_seed_refresh_at_power_off() {
+/// `true`: the disk confirmed the new record.
+pub(crate) fn entropy_seed_refresh_at_power_off() -> bool {
     if !ENTROPY_SEED_STORE_USABLE.load(core::sync::atomic::Ordering::Acquire) {
-        return;
+        return false;
     }
     match crate::boot::entropy_pool::pool_next_seed_record() {
-        None => kprintln!("[ENTROPY] persisted seed: pool unseeded at power-off — not refreshed"),
+        None => {
+            kprintln!("[ENTROPY] persisted seed: pool unseeded at power-off — not refreshed");
+            false
+        }
         Some(mut rec) => {
-            match entropy_seed_store(&rec) {
+            let stored = entropy_seed_store(&rec);
+            match stored {
                 Ok(true) => kprintln!(
                     "[ENTROPY] persisted seed: refreshed and flushed at orderly power-off"),
                 Ok(false) => kprintln!(
@@ -322,6 +410,7 @@ pub(crate) fn entropy_seed_refresh_at_power_off() {
                      boot stays"),
             }
             for b in rec.iter_mut() { *b = 0; }
+            stored == Ok(true)
         }
     }
 }

@@ -13,6 +13,8 @@ pub const STOP_STATE_COPIES: u8 = 2;
 
 const STATE_MAGIC: &[u8; 4] = b"AZSS";
 const STATE_VERSION: u16 = 2;
+/// 1: [`StopState::no_key_change`]. No byte here makes a copy invalid.
+const NO_KEY_CHANGE_AT: usize = 25;
 const PIN_AT: usize = 26;
 /// The sequence of the change that brought the pinned key, 24 bits.
 const PIN_SEQ_AT: usize = PIN_AT + OPERATOR_KEY_FP_BYTES;
@@ -41,6 +43,9 @@ pub struct StopState {
     pub pin: Option<OperatorPin>,
     /// One past the highest serial the recorder opened or is about to open.
     pub next_serial: u32,
+    /// No change of a key was begun and not ended ([`key_changes_open`]). It says whether a boot reads the log for one and nothing of
+    /// a stop, so the index does not vouch for it. Never set beside an index: there every boot reads the log.
+    pub no_key_change: bool,
 }
 
 impl StopState {
@@ -61,6 +66,7 @@ impl StopState {
             out[PIN_AT..PIN_SEQ_AT].copy_from_slice(&pin.fp);
             out[PIN_SEQ_AT..PIN_SEQ_AT + 3].copy_from_slice(&pin.sequence.to_le_bytes()[..3]);
         }
+        out[NO_KEY_CHANGE_AT] = u8::from(self.no_key_change);
         out[OVER_AT..OVER_AT + 32].copy_from_slice(over);
         let crc = azos_common::crc32c::crc32c(&out[..CRC_AT]);
         out[CRC_AT..].copy_from_slice(&crc.to_le_bytes());
@@ -94,6 +100,7 @@ impl StopState {
             nonce: u64::from_le_bytes(raw[16..24].try_into().ok()?),
             pin,
             next_serial: u32::from_le_bytes(raw[12..16].try_into().ok()?),
+            no_key_change: raw[NO_KEY_CHANGE_AT] == 1,
         };
         Some((u32::from_le_bytes(raw[8..12].try_into().ok()?), state))
     }
@@ -118,7 +125,7 @@ impl StopState {
         h.finalize()
     }
 
-    /// The facts a boot must not lose, without the serial.
+    /// The facts a boot must not lose, without the serial and the mark of the keys.
     fn same_stop_facts(&self, other: &StopState) -> bool {
         self.latch.is_some() == other.latch.is_some() && self.nonce == other.nonce && self.pin == other.pin
     }
@@ -147,7 +154,8 @@ pub(super) fn current_stop_state(last: Option<&StopState>, next_serial: u32) -> 
     };
     let floor = NONCE_CARRY.load(Ordering::Relaxed).max(last.map_or(0, |l| l.nonce));
     let pin = (*KEY_PIN_CARRY.lock()).or(last.and_then(|l| l.pin));
-    StopState { latch, nonce: floor, pin, next_serial: next_serial.max(last.map_or(0, |l| l.next_serial)) }
+    let no_key_change = key_changes_open().iter().all(Option::is_none);
+    StopState { latch, nonce: floor, pin, next_serial: next_serial.max(last.map_or(0, |l| l.next_serial)), no_key_change }
 }
 
 /// Counts every change of what the state holds, bumped after the carry it follows.
@@ -326,7 +334,7 @@ pub(super) fn state_retry_due(pass: u32) -> bool {
     fails < 2 || pass % (1u32 << (fails - 1).min(6)) == 0
 }
 
-/// Write the state when it differs from the last write. A change of the latch, the floor or the pin goes to both copies, one after the other, each synced: the older copy then never says less than the newer. A change of the serial alone goes to one, the one that is not the newest. With an anchor every change goes to one copy, the one the index does not vouch for, and [`stop_state_vouch`] extends the index afterwards: the change is on the medium, and reported so, before the TPM is asked anything. Called with the flush claim held, before anything depends on a file being open. `next_serial` is on the medium before the file it names is created.
+/// Write the state when it differs from the last write. A change of the latch, the floor or the pin goes to both copies, one after the other, each synced: the older copy then never says less than the newer. A change of the serial or of the mark of the keys alone goes to one, the one that is not the newest. With an anchor every change goes to one copy, the one the index does not vouch for, and [`stop_state_vouch`] extends the index afterwards: the change is on the medium, and reported so, before the TPM is asked anything. Called with the flush claim held, before anything depends on a file being open. `next_serial` is on the medium before the file it names is created.
 pub(super) fn commit_stop_state(storage: &'static dyn LogStorage, st: &mut Flush, next_serial: u32) -> Result<(), LogStorageError> {
     if STATE_OFF.load(Ordering::Acquire) {
         return Ok(());
@@ -337,9 +345,11 @@ pub(super) fn commit_stop_state(storage: &'static dyn LogStorage, st: &mut Flush
     }
     // Read before the carries: a change after the read leaves the count ahead of what this write covers.
     let gen = STATE_GEN.load(Ordering::Acquire);
-    let now = current_stop_state(st.stop_state.as_ref(), next_serial);
+    let mut now = current_stop_state(st.stop_state.as_ref(), next_serial);
+    // Beside an index a copy cut in the middle of its write starts the machine latched, which a change of a key is not worth.
+    now.no_key_change &= st.vouch.is_none();
     let facts = st.stop_state.as_ref().is_none_or(|l| !l.same_stop_facts(&now));
-    if !facts && st.stop_state.as_ref().is_some_and(|l| l.next_serial == now.next_serial) {
+    if !facts && st.stop_state.as_ref().is_some_and(|l| (l.next_serial, l.no_key_change) == (now.next_serial, now.no_key_change)) {
         STATE_WRITTEN.store(gen, Ordering::Release);
         return Ok(());
     }

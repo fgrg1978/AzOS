@@ -38,7 +38,7 @@ pub fn arm_periodic_timer() {
     let now = ARCH.now_ticks();
     // Through `timebase`, which records what this core programmed: a task
     // blocking on a timer deadline compares against that record.
-    azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
+    azos_time::set_next_tick_from(now);
 }
 
 /// Keep the pattern live in v8 across local timer interrupts. A single asm
@@ -247,7 +247,7 @@ fn handle_irq(_frame: &mut TrapFrame) {
         if armed {
             use azos_arch::{Cpu, ARCH};
             now = ARCH.now_ticks();
-            azos_time::program_at(0, now.wrapping_add(azos_time::tick_period()));
+            azos_time::set_next_tick_from(now);
         }
         let ticks = TICK_COUNT.fetch_add(1, Ordering::Release) + 1;
         if let Some(slot) = TICK_PER_HART.get(cpu) {

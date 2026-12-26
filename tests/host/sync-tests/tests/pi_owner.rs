@@ -136,6 +136,8 @@ fn release_wakes_waiter() {
     let o = owned();
     let h = task(WAITER, move || o.own(ms(2_000), true, &|| clock()));
     spin_until("the waiter queued behind the owner", || o.has_waiters());
+    // A release before the sleep hands it over with no wake to count.
+    spin_until("the waiter asleep", || SLEEPS.load(Ordering::SeqCst) == 1);
     o.disown();
     assert_eq!(h.join().unwrap(), Ok(()));
     assert_eq!(o.owner(), WAITER);

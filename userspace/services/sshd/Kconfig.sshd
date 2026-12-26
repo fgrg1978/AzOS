@@ -18,7 +18,8 @@ config SSHD
       admission of a 16 MiB embedded board.
 
       A door needs a lock. The server keeps its port closed while nobody has
-      a key, and closes it when the last key goes. A key comes from a
+      a key. When the last key is removed it closes the port within a second
+      and ends the sessions opened with it. A key comes from a
       `[login.NAME]` row of the signed topology, or, with CONSOLE_FIRST_USER,
       from the user the device made, who sets it at the console with the
       passphrase (`?` at the login prompt). Without CONSOLE_FIRST_USER
@@ -60,10 +61,14 @@ config SSHD
       login is a line on the console and in /fat/SSHLOGIN.LOG; refused key
       exchanges, logins and sessions are on the console and in
       /fat/SSHAUTH.LOG, one line of each kind per window (10 s, up to an hour
-      under a flood) with their count. One connection is served at a time.
+      under a flood) with their count. Three connections may be on their way to
+      a login, and one session is open after it. When every place is taken, a new
+      connection takes the oldest one of the network that has the most, so one
+      machine that keeps dialling does not keep another out.
 
-      Cost: one task (SSHD_MEM_PAGES in the topology builder), four small files
-      at the root of the volume and two sockets while a client is connected.
+      Cost: a task and one more for each connection (SSHD_MEM_PAGES in the
+      topology builder), four small files at the root of the volume and up to
+      four sockets.
 
 config SSHD_REQUIRE_STRICT_KEX
     bool "SSH server: refuse a client that does not offer strict key exchange" if SSHD
@@ -158,6 +163,121 @@ config SSHD_USER_SESSION
       grant lapses with LOGIN_GRANT_TTL_S.
 
       On wherever the server is built.
+
+config SSHD_USB_APPROVE
+    bool "SSH server: an administrator who came in with their key answers about a USB device that waits" if SSHD
+    depends on SSHD && SSHD_USER_SESSION && USB_APPROVE && INSPECT
+    default y if PRESET_SERVER
+    default n
+    help
+      For a machine with no screen. In an interactive session `usb` lists the
+      devices that wait for an answer (USB_APPROVE), and `usb allow N` or
+      `usb refuse N` answers for one after the user's passphrase, the one of
+      the console login. The kernel checks the key login, that the user is an
+      administrator and the passphrase, each time. Wrong ones over SSH
+      have their own count: after LOGIN_MAX_FAILURES in a row this answer is
+      locked for LOGIN_LOCKOUT_S and the console login still opens, and a
+      good console login does not clear that count. The key alone answers
+      nothing, and neither a command given on the client's command line nor a
+      session without a terminal can answer. Typed ahead is what reaches the server
+      after `usb allow N` or `usb refuse N` and before it prints the question
+      for the passphrase, and what reaches it after the Enter that ends the
+      passphrase and before it prints the answer: that is dropped, not shown
+      and not run. Each is printed when the server has read all that came.
+      What is still on its way then counts as typed after it. The record says
+      who answered and that it was over SSH.
+
+      With this option the server's row holds `device_answer` of the
+      keystore interface and reads the public introspection region.
+
+      On in the server preset where USB_APPROVE is on, which by default is
+      the Hardened posture; off elsewhere. Off: a device is answered for at
+      the console only.
+
+config SSHD_ADMIN_TOOLS
+    bool "SSH server: an administrator who came in with their key turns the machine off, restarts it, updates it and installs packages"
+    depends on SSHD && SSHD_USER_SESSION
+    default n if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y if PRESET_SERVER
+    default n
+    help
+      The server's row gets the right to start POWER.ELF (`power shutdown`
+      and `power reboot`), OTA.ELF (`status`, `rollback`, `switch`) and
+      AZPKG.ELF (what installs, updates and lists, and with
+      SSHD_ADMIN_PKG_REMOVE what removes), those of them the volume carries. Any other order is refused
+      by the kernel (basis 20). The kernel decides who runs them, not the
+      server: it starts one only when the start spends a login grant, which
+      it arms after it has checked the client's signature itself, when the
+      session that signature opened is still open, and when the user of that
+      grant is an administrator (`admin = true` in `[login.NAME]`, or the user
+      the device made while no row lists one). Any other user, a second start
+      with the same grant and a start with none are refused with an
+      `exec-grant` record (basis 19). SSHD_ADMIN_PASSPHRASE says whether
+      the key is enough.
+
+      Limit: a server that is itself taken over can start these tools too,
+      with these orders, while an administrator's session is open, and can
+      keep that session open after the client has left: it lasts until the
+      thread that opened it ends or the key is changed or removed.
+
+      Users, their keys and the permissions of a program are never changed
+      over SSH.
+
+      On in the server preset, and off there at the Separation, static and
+      Confidential levels: nobody changes from the network what such a
+      machine runs. It can still be turned on by hand, and the boot then
+      names it as weaker than the level. Off: the kernel starts none of the
+      three for the SSH server, even where a signed topology gives its row
+      the right.
+
+config SSHD_ADMIN_PASSPHRASE
+    bool "SSH server: an order that changes what the machine runs asks for the administrator's passphrase besides the key" if SSHD
+    depends on SSHD && SSHD_USER_SESSION
+    default y if !SECURITY_GENERAL
+    default n
+    help
+      With SSHD_ADMIN_TOOLS: `ota rollback` and `switch`, and `azpkg`
+      `install`, `remove`, `update`, `upgrade`, `fetch` and `fetch-update` start only
+      after the passphrase of the administrator who came in with their key,
+      the one of the console login. It is asked for each order, at the prompt
+      of a session with a terminal and in the way `usb allow N` asks
+      (SSHD_USB_APPROVE), and is not shown. An order on the client's command
+      line, or in a session without a terminal, is refused with a word on how
+      to give it. What turns the machine off, restarts it or only lists asks
+      for the key alone.
+
+      The kernel checks the passphrase and refuses such an order without it
+      (`exec-grant` basis 21), whatever the server says. A passphrase given
+      for one order starts that one, with those words, once. Wrong ones
+      share the count of the answers about a USB device over SSH: after
+      LOGIN_MAX_FAILURES in a row both are locked for LOGIN_LOCKOUT_S and
+      the console login still opens. A stolen key is then not enough to
+      change what the machine runs. A server that is itself taken over sees
+      what is typed in it, and this does not protect against that.
+
+      On above the General level, where a build without it is named at boot
+      as weaker than the level. Off at the General level: the key is enough.
+
+config SSHD_ADMIN_PKG_ADMIT
+    bool "SSH server: an administrator also asks the installer to admit a package" if SSHD
+    depends on SSHD && SSHD_USER_SESSION
+    default n
+    help
+      With SSHD_ADMIN_TOOLS: `azpkg admit FILE` over SSH, with the passphrase
+      where SSHD_ADMIN_PASSPHRASE asks for it, and with an `exec-grant`
+      record that names the administrator. Off, the default at every level:
+      the kernel refuses the order (basis 20), and a person gives it at the
+      console. On, the boot names it as weaker than the level.
+
+config SSHD_ADMIN_PKG_REMOVE
+    bool "SSH server: an administrator also removes packages"
+    depends on SSHD_ADMIN_TOOLS
+    default y
+    help
+      `azpkg remove ID` and `azpkg remove FILE.AZP` over SSH, for whoever the
+      other orders of SSHD_ADMIN_TOOLS are for, and with the passphrase
+      where SSHD_ADMIN_PASSPHRASE asks for it. Off: the kernel refuses the
+      order (`exec-grant` basis 20), and a package is removed at the console.
 
 config SSHD_COREUTIL_EXEC
     bool "SSH server: a login may run COREUTIL.ELF (cp mv rm mkdir ...)" if SSHD

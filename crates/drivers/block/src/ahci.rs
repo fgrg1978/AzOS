@@ -838,6 +838,8 @@ pub struct Ahci<R: Mmio> {
     events: AtomicU32,
     /// Port restart without `st` held: nothing is issued and nobody reads outcomes.
     restarting: AtomicBool,
+    /// [`Ahci::count_arrival`].
+    arrived: AtomicU32,
     stall: StallClock,
     waiter: DeviceWait,
     irq_watch: IrqWatch,
@@ -1051,6 +1053,7 @@ impl<R: Mmio> Ahci<R> {
             recovery: Recovery::with_latch(Class::Block, "ahci", b.latch),
             events: AtomicU32::new(0),
             restarting: AtomicBool::new(false),
+            arrived: AtomicU32::new(0),
             stall: StallClock::new(),
             waiter: DeviceWait::new(),
             irq_watch: IrqWatch::new(),
@@ -1393,6 +1396,11 @@ impl<R: Mmio> Ahci<R> {
         (self.taken.load(Ordering::Relaxed), self.slept.load(Ordering::Relaxed))
     }
 
+    /// Waits that ended before their interrupt ([`IrqWatch::late`]).
+    pub fn irq_late(&self) -> u32 {
+        self.irq_watch.late()
+    }
+
     /// `(slots in use, most commands in the device at once, FUA writes, TRIMs)`.
     pub fn queue_counts(&self) -> (usize, u32, u32, u32) {
         let r = |a: &AtomicU32| a.load(Ordering::Relaxed);
@@ -1488,6 +1496,13 @@ impl<R: Mmio> Ahci<R> {
         self.same_disk_started()
     }
 
+    /// Before a reset of ours, after which the port looks the same: has a disk come to it, or gone from it?
+    fn count_arrival(&self) {
+        if self.port_regs().rd(P_SERR) & SERR_DIAG_X != 0 || self.port_regs().rd(P_SSTS) & SSTS_DET_MASK != SSTS_DET_PRESENT {
+            self.arrived.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
     /// Start the port after a link or HBA reset, and look which disk is on it: another one does not get this one's commands.
     fn same_disk_started(&self) -> bool {
         match self.start_port() {
@@ -1508,7 +1523,10 @@ impl<R: Mmio> Ahci<R> {
     /// Under `st` the policy only decides. `reap` resets after it drops `st`, and until then nobody issues or reads outcomes. Resets spent: late commands end `Timeout`, the others `Io`.
     fn on_timeout(&self, st: &mut Slots, late: u32, lba: u64, waited_ms: u64) -> After {
         match self.recovery.timed_out(lba, waited_ms, (now() / azos_time::TIMER_FREQ.max(1)) as u32) {
-            Verdict::Reset => After::Reset { late, lba, waited_ms },
+            Verdict::Reset => {
+                self.count_arrival();
+                After::Reset { late, lba, waited_ms }
+            }
             Verdict::Latch => {
                 st.end(late, HwStatus::Timeout);
                 st.queued &= !late;
@@ -1686,6 +1704,9 @@ impl<R: Mmio> Ahci<R> {
             st.end(single, if aborted { HwStatus::Unsupported } else { failed });
             st.queued = 0;
             st.single = 0;
+            if link {
+                self.count_arrival();
+            }
             if cfg!(feature = "ahci-restart-locked-canary") {
                 let ok = if link { self.relink() } else { self.restart_port() };
                 if !ok {
@@ -1893,6 +1914,13 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
         Some(DiskName { path: DiskPath::Pci { function: self.function?, port: Some(self.port) }, id })
     }
 
+    /// One no command has met yet counts too. The COMINIT of a reset of ours does not.
+    fn arrivals(&self) -> u32 {
+        let ours = self.recovery.resetting() || self.restarting.load(Ordering::Acquire);
+        let unmet = !ours && self.port_regs().rd(P_SERR) & SERR_DIAG_X != 0;
+        self.arrived.load(Ordering::Acquire).wrapping_add(unmet as u32)
+    }
+
     fn own_erase(&self) -> Option<&dyn OwnErase> {
         self.ident.sanitize.map(|_| self as &dyn OwnErase)
     }
@@ -2087,7 +2115,7 @@ impl<R: Mmio + Sync> HwQueue for Ahci<R> {
                 let s = azos_sync::wait_seam::block_until(ns_to_ticks(until_ns));
                 if s {
                     self.slept.fetch_add(1, Ordering::Relaxed);
-                    if self.irq_watch.silent(self.taken.load(Ordering::Relaxed), || self.recovery.live() && answered()) {
+                    if self.irq_watch.silent(self.taken.load(Ordering::Relaxed), azos_time::now(), azos_time::TIMER_FREQ, || self.recovery.live() && answered()) {
                         azos_records::kwarn!("[AHCI] {}", SILENT_DISK);
                     }
                 }
@@ -2300,6 +2328,12 @@ pub fn irq_mode() -> bool {
 #[cfg(feature = "ahci")]
 pub fn irq_counts() -> (u32, u32) {
     controller().map_or((0, 0), |c| c.irq_counts())
+}
+
+/// Waits that ended before their interrupt ([`IrqWatch::late`]).
+#[cfg(feature = "ahci")]
+pub fn irq_late() -> u32 {
+    controller().map_or(0, |c| c.irq_late())
 }
 
 /// [`Ahci::queue_counts`]. Zeros without a controller.

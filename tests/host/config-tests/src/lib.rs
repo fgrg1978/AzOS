@@ -13,6 +13,8 @@
 #[cfg(test)]
 mod signed_tests;
 #[cfg(test)]
+mod known_tests;
+#[cfg(test)]
 mod sizing_tests;
 
 // `pub(crate)` on the module and on `TEST_LOCK` only (no test body

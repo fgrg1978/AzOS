@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One kernel task per polled ring, at the owner's base priority as it is at each pass and never for a real-time owner (one that becomes real-time gets its ring back), only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it.
+//! One kernel task per polled ring, at the owner's base priority as it is at each pass and never for a real-time owner (one that becomes real-time gets its ring back), only when the topology row declares `sqpoll_idle_ms`. It passes while entries arrive. After `idle_ms` of an empty queue it parks until a submit, the earliest parked timer, or one millisecond while a notify wait is parked. The notify wake does not reach it. While its next entry waits for the worker, a linked timer or room in the CQ it passes once a wait slice, and at the earliest timer.
 //! When the ring is destroyed or the owner exits, the pass reads `Gone`. Every entry is decided by `run_pass`, the same as a submitted one.
 
 use azos_records::{kprintln, kwarn};
 use azos_time::{now, TIMER_FREQ};
 use azos_ipc::io_ring::{self, SqpollHooks, SqpollPark, SqpollPass};
+
+/// A successfully seeded row replaces any previous permission for this TID.
+pub(crate) fn apply_permit(tid: u32, idle_ms: u32) {
+    let ok = io_ring::io_ring_permit_sqpoll(tid, idle_ms);
+    if idle_ms != 0 {
+        if ok {
+            kprintln!("[SQPOLL] permitted tid={} idle {} ms", tid, idle_ms);
+        } else {
+            kwarn!("[SQPOLL] refused tid={} idle {} ms: disabled or permit table full", tid, idle_ms);
+        }
+    }
+}
 
 /// The hooks `install` registers.
 static HOOKS: SqpollHooks = SqpollHooks { spawn, wake };
@@ -84,6 +96,15 @@ fn ms_to_ticks(ms: u32) -> u64 {
     azos_abi::time::ns_to_ticks_ceil(ms as u64 * 1_000_000, TIMER_FREQ)
 }
 
+/// When a poller whose next entry waits passes again: in a slice, or at the earliest parked timer.
+fn next_look(pass_start: u64, next_deadline_ns: u64) -> u64 {
+    let slice = now().saturating_add(azos_abi::time::ns_to_ticks_ceil(azos_sync::waitstat::SLICE_NS, TIMER_FREQ));
+    let due = azos_abi::time::ns_to_ticks_ceil(next_deadline_ns, TIMER_FREQ);
+    // A timer already due at that pass waits for room in the CQ: its time would end every sleep at once.
+    let ahead = due > pass_start || cfg!(feature = "sqpoll-due-timer-spins-canary");
+    if ahead && !cfg!(feature = "sqpoll-linked-timer-late-canary") { slice.min(due) } else { slice }
+}
+
 /// The poller's body. `arg` is the ring's packed reference.
 fn poller(arg: usize) {
     let r = arg as u32;
@@ -91,6 +112,7 @@ fn poller(arg: usize) {
     let first_hart = azos_sched::current_task_hart();
     let (mut passes, mut empty, mut parks, mut ran, mut busy) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut last_work = now();
+    let mut stuck = false;
     loop {
         let t0 = now();
         let p = io_ring::io_ring_sqpoll_pass(r);
@@ -109,6 +131,7 @@ fn poller(arg: usize) {
                 if n != 0 {
                     ran += n as u64;
                     last_work = now();
+                    stuck = false;
                     azos_sched::task_yield();
                     continue;
                 }
@@ -119,9 +142,15 @@ fn poller(arg: usize) {
                 }
                 match io_ring::io_ring_sqpoll_prepare_park(r) {
                     SqpollPark::Gone => break,
-                    SqpollPark::Busy | SqpollPark::NotIdle => continue,
+                    SqpollPark::Busy | SqpollPark::NotIdle => {
+                        // An entry that came this moment runs in the next pass. One that pass left waits for the worker or the CQ's reader.
+                        if core::mem::replace(&mut stuck, true) && !cfg!(feature = "sqpoll-spins-behind-held-canary") {
+                            azos_sched::wait::task_block(azos_sched::WaitReason::Timer(next_look(t0, next_deadline_ns)));
+                        }
+                    }
                     SqpollPark::Parked => {
                         parks += 1;
+                        stuck = false;
                         let until = if words {
                             now().saturating_add(ms_to_ticks(1))
                         } else if next_deadline_ns != u64::MAX {

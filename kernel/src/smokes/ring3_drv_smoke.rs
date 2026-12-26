@@ -250,7 +250,7 @@ fn ring3_idle() -> Result<Option<Idle>, &'static str> {
     const GONE: &str = "idle, the ring-3 host's Domain is gone";
     const ENDED: &str = "idle, the ring-3 host ended during the quiet window";
     let Some(tid) = crate::powermon::ring3_host_tid() else { return Ok(None) };
-    let key = azos_sched::task_domain(azos_sched::idx_for_tid(tid).ok_or(GONE)?);
+    let key = azos_sched::tid_domain(tid).ok_or(GONE)?;
     let entries = || azos_sched::domain::entries(key).iter().sum::<u64>();
     let (w0, e0) = (azos_sched::domain::wakes(key).ok_or(GONE)?, entries());
     let t0 = now();

@@ -366,7 +366,7 @@ fn timebase_program_masks_before_it_reads_the_hart() {
 #[test]
 fn timer_interrupt_always_arms() {
     let s = read("crates/core/time/src/lib.rs");
-    for f in ["pub fn program_at(", "pub fn set_next_tick_smart("] {
+    for f in ["pub fn set_next_tick_from(", "pub fn set_next_tick_smart("] {
         assert_eq!(body(&s, f).matches(", true);").count(), 2, "{f}");
     }
 }
@@ -381,7 +381,7 @@ fn classes_current_masks_across_the_hart_and_its_slot() {
 fn reserve_keeps_the_caller_on_its_hart_until_it_is_pinned() {
     let s = read("crates/core/sched/src/rt.rs");
     in_order(
-        &body(&s, "pub fn reserve("),
+        &body(&s, "fn reserve_asked("),
         &["critical_section()", "current_cpu_id()", "set_affinity(cpu as i8)", "drop(admission)"],
     );
 }

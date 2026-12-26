@@ -13,7 +13,7 @@ use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
 use azos_abi::cap::HandleWord;
 use azos_abi::syscall_nr::{CAP_INFO_ENDPOINT, CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, CAP_INFO_SWAP, CAP_INFO_VICTIM, SYS_CAP_CLOSE, SYS_CAP_DERIVE, SYS_CAP_REVOKE, SYS_CAP_INFO};
 
-use super::{invoke_desc, syscall1, syscall4, syscall5, syscall_replies};
+use super::{invoke_desc_values, syscall1, syscall4, syscall5, syscall_replies};
 
 word64! {
 use azos_abi::cap::DirRights;
@@ -135,14 +135,21 @@ fn cap_info_word(a0: u64, query: u64, a2: u64, a3: u64) -> isize {
 /// A copy of the unbadged endpoint `ep` with `rights` and `badge`, lapsing at `expiry_ns` (absolute ns on the MONO clock; 0: never).
 #[inline(always)]
 pub fn derive(ep: impl Names<Endpoint>, rights: CapPerms, badge: u32, expiry_ns: u64) -> Result<Cap<Endpoint>, TableError> {
-    handle(unsafe { syscall4(SYS_CAP_DERIVE, ep.name() as u64, rights.bits() as u64, badge as u64, expiry_ns) })
+    cap_derive(ep.name(), rights, badge, expiry_ns, 0)
+}
+
+/// A copy of `of`; `classes` 0 keeps the op classes of the source.
+#[inline(always)]
+fn cap_derive<T: CapTarget>(of: HandleWord, rights: CapPerms, badge: u32, expiry_ns: u64, classes: u16) -> Result<Cap<T>, TableError> {
+    // SAFETY: a handle word, which the kernel checks, and numbers.
+    handle(unsafe { syscall5(SYS_CAP_DERIVE, of as u64, rights.bits() as u64, badge as u64, expiry_ns, classes as u64) })
 }
 
 /// A copy of `cap` with `rights` and only the op classes of `classes` (`1 << CLASS_*`), lapsing at `expiry_ns` (0: never). It is never wider than `cap`, and a revoke of `cap` takes it. `Cap(WrongKind)` for a kind that is shared by message alone.
 /// Lending a child's Domain without `CLASS_WAIT` lets the holder describe or stop it and not wait on it.
 #[inline(always)]
 pub fn narrow<T: CapTarget>(cap: CapRef<'_, T>, rights: CapPerms, classes: u16, expiry_ns: u64) -> Result<Cap<T>, TableError> {
-    handle(unsafe { syscall5(SYS_CAP_DERIVE, cap.raw() as u64, rights.bits() as u64, 0, expiry_ns, classes as u64) })
+    cap_derive(cap.raw(), rights, 0, expiry_ns, classes)
 }
 
 /// The types whose handle the kernel copies. Any other reaches another process in a message.
@@ -154,7 +161,7 @@ impl Copied for Domain {}
 /// endpoint has to be its server's own, without a badge (`Cap(MissingPerms)`).
 #[inline]
 pub fn restrict<T: Copied, R: Has<N>, N: Rights>(cap: CapRef<'_, T, R>) -> Result<Cap<T, N>, TableError> {
-    copy(cap.raw(), N::STATED.unwrap_or(CapPerms::ALL)).map(Cap::limit)
+    cap_derive(cap.raw(), N::STATED.unwrap_or(CapPerms::ALL), 0, 0, 0).map(Cap::limit)
 }
 
 word64! {
@@ -165,12 +172,8 @@ pub fn duplicate<T: Copied, R: Rights>(cap: CapRef<'_, T, R>) -> Result<Cap<T, R
         Some(stated) => stated,
         None => CapPerms::from_bits_truncate(info(cap)?.rights),
     };
-    copy(cap.raw(), rights).map(Cap::limit)
+    cap_derive(cap.raw(), rights, 0, 0, 0).map(Cap::limit)
 }
-}
-
-fn copy<T: CapTarget>(of: HandleWord, rights: CapPerms) -> Result<Cap<T>, TableError> {
-    handle(unsafe { syscall4(SYS_CAP_DERIVE, of as u64, rights.bits() as u64, 0, 0) })
 }
 
 /// [`derive`] with `caveats` (`(kind, argument)`, at most `ENDPOINT_DERIVE_CAVEATS_MAX`; `azos_caps::cap::caveat` names the kinds) after the source's.
@@ -229,8 +232,7 @@ fn derive_words(
         d.words[2] |= (kind as u64) << (8 * i);
         d.words[3 + i] = arg;
     }
-    // SAFETY: the words are rights, times and caveats; none is an address.
-    let copy = handle(unsafe { invoke_desc(ep, ENDPOINT_DERIVE, &mut d) })?;
+    let copy = handle(invoke_desc_values::<ENDPOINT_DERIVE>(ep, &mut d))?;
     Ok((copy, if d.n_words == 1 { d.words[0] } else { 0 }))
 }
 

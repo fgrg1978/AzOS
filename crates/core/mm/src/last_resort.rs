@@ -5,8 +5,12 @@
 //! deadline and the service has neither asked a Domain to shrink nor ended one for as long, the kernel ends
 //! the listed Domain with the largest stalled share, the most expendable first on a tie, and then waits a
 //! whole deadline again. A Domain off the list is never a candidate: the caller passes listed ones only.
+//!
+//! [`Ended`] is shared with the other rule, a program that finds no frame (`shortage.rs`), and with the service.
 
 use core::sync::atomic::{AtomicU64, Ordering};
+
+use azos_sync::SpinLock;
 
 /// One live Domain of the list, in the list's order (most expendable first).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,4 +94,99 @@ impl Watch {
         self.ended_at = now;
         Step::End(pick)
     }
+}
+
+/// How many Domains told to end are remembered.
+const ENDED_MAX: usize = 8;
+
+/// Key 0: a free place.
+#[derive(Clone, Copy, Debug, Default)]
+struct Told {
+    key: u32,
+    at: u64,
+    whole: bool,
+}
+
+/// The Domains told to end for memory, by either rule of the kernel or by the pressure service. One holds its memory until its
+/// tasks are gone: nobody else is ended meanwhile, for a grace at most.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Ended {
+    who: [Told; ENDED_MAX],
+}
+
+impl Ended {
+    pub const fn new() -> Self {
+        Self { who: [Told { key: 0, at: 0, whole: false }; ENDED_MAX] }
+    }
+
+    /// `key` was told to end at `now`. Told again, it keeps its first time, unless it is by force for the first time now. `whole`: every task of it, with no say in it. Such a
+    /// one is not chosen again however long it takes. One that was asked, or that loses one program, may be after the grace.
+    pub fn note(&mut self, key: u32, now: u64, whole: bool) {
+        if key == 0 {
+            return;
+        }
+        if let Some(i) = self.who.iter().position(|e| e.key == key) {
+            if whole && !self.who[i].whole {
+                self.who[i] = Told { key, at: now, whole };
+            }
+            return;
+        }
+        if let Some(e) = self.who.iter_mut().min_by_key(|e| (e.key != 0, e.at)) {
+            *e = Told { key, at: now, whole };
+        }
+    }
+
+    pub fn has(&self, key: u32) -> bool {
+        self.who.iter().any(|e| e.whole && e.key == key)
+    }
+
+    pub fn forget(&mut self, key: u32) {
+        for e in self.who.iter_mut().filter(|e| e.key == key) {
+            *e = Told::default();
+        }
+    }
+
+    /// Is one of them still there, told less than `grace` ago? Those `gone` are forgotten. So is one that was only asked, a grace
+    /// after its own is over: asked again and again, it does not hold the kernel back for ever.
+    pub fn busy(&mut self, now: u64, grace: u64, gone: &[u32]) -> bool {
+        let mut busy = false;
+        for e in self.who.iter_mut().filter(|e| e.key != 0) {
+            let age = now.saturating_sub(e.at);
+            let fresh = age < grace;
+            if gone.contains(&e.key) || !(e.whole || age < grace.saturating_mul(2)) {
+                *e = Told::default();
+            } else {
+                busy |= fresh;
+            }
+        }
+        busy
+    }
+
+    fn keys(&self) -> [u32; ENDED_MAX] {
+        self.who.map(|e| e.key)
+    }
+}
+
+static ENDED: SpinLock<Ended> = SpinLock::new(Ended::new());
+
+/// [`Ended::note`] of the kernel's one list.
+pub fn note_ended(key: u32, now: u64, whole: bool) {
+    ENDED.lock().note(key, now, whole);
+}
+
+/// The program of `key` told to end found its page first.
+pub fn forget_ended(key: u32) {
+    ENDED.lock().forget(key);
+}
+
+/// Was all of `key` told to end, and it still lives?
+pub fn was_ended(key: u32) -> bool {
+    ENDED.lock().has(key)
+}
+
+/// Does the kernel wait for a Domain told to end ([`Ended::busy`])? `live` runs with no lock held.
+pub fn ended_busy(now: u64, grace: u64, live: impl Fn(u32) -> bool) -> bool {
+    let told = ENDED.lock().keys();
+    let gone = told.map(|key| if key == 0 || live(key) { 0 } else { key });
+    ENDED.lock().busy(now, grace, &gone)
 }

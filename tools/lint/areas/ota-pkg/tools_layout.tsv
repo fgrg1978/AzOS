@@ -8,6 +8,7 @@ image	azpkg_licences.txt	placed	-
 image	ota_delta.py	placed	-
 sign	corrupt_sig.py	placed	-
 sign	gen_config_sig.py	placed	-
+sign	recovery_slot.py	placed	-
 sign	sign_ota.py	placed	-
 sign	test_sign_ota_epoch.py	placed	-
 sign	test_sign_topology_size.py	placed	-

@@ -54,6 +54,12 @@ pub fn accept(listener: impl Names<NetListener>) -> Result<Cap<NetStream>, NetEr
     minted(invoke_values::<NET_ACCEPT>(listener.name(), [0; 4]).0)
 }
 
+/// [`accept`], with the tag of the peer's network that [`NET_ACCEPT`] replies.
+pub fn accept_from(listener: impl Names<NetListener>) -> Result<(Cap<NetStream>, u64), NetError> {
+    let (r, [network, ..]) = invoke_values::<NET_ACCEPT>(listener.name(), [0; 4]);
+    minted(r).map(|stream| (stream, network))
+}
+
 /// Send on a stream: the bytes taken, 0 while its window is closed. `Contained` while the system is contained.
 pub fn send(stream: impl Names<NetStream>, buf: &[u8]) -> Result<usize, NetError> {
     count(invoke_reads::<NET_SEND>(stream.name(), buf, 0, 0).0)

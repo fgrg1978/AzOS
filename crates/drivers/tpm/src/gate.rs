@@ -34,6 +34,27 @@ pub fn floor_gate(binding: &Binding, chain: bool) -> Gate {
     root_gate(binding, true, chain)
 }
 
+/// How often a floor is read before it counts as lost.
+pub const FLOOR_TRIES: u32 = 3;
+
+/// `read`, [`FLOOR_TRIES`] times at most while it fails for a cause that may pass, with a `pause` between two. A device that is
+/// gone by then leaves the error it had.
+pub fn tried_again<R>(mut read: impl FnMut() -> Option<Result<R, Error>>, mut pause: impl FnMut()) -> Option<Result<R, Error>> {
+    let mut last = read();
+    for _ in 1..FLOOR_TRIES {
+        if !matches!(&last, Some(Err(e)) if e.may_pass()) {
+            break;
+        }
+        pause();
+        let again = read();
+        if again.is_none() {
+            break;
+        }
+        last = again;
+    }
+    last
+}
+
 /// Why the security log's NV seal is not used this boot; the kernel maps each to a `seclog::Reason` of the same name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Why {

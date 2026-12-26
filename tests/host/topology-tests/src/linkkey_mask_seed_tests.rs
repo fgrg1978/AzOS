@@ -96,7 +96,7 @@ fn the_ssh_row_is_seeded_with_the_signer_mask() {
         Some(t.hosted_op_mask(h))
     })
     .flatten();
-    assert_eq!(mask, Some(azos_devif::keys::SSH_OPS));
+    assert_eq!(mask, Some(azos_topology::builder::KEYS_SSH_OPS));
 }
 
 /// An `ops` mask names ops of a kernel-hosted interface, or op classes of a

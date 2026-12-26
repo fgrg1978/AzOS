@@ -221,11 +221,11 @@ Source: `userspace/services/vmmd/src/main.rs`, `userspace/services/vmmd/src/mode
 
 `VMMD.ELF` does the following, in order:
 
-1. Finds `vm.0` and its `vcpu.0.k` endpoints and reads `Vm::config`. A VM left created by a
-   monitor that ended is stopped and given back first. It then starts the machine's thread and
-   serves `VmCtl` (below) on the thread the program started as, the only one the kernel delivers
-   the calls of its endpoint to; everything after this step runs on the machine's thread, when a
-   guest is asked for (`vm start`, or the start-up request of step 5), from
+1. Makes the event port, starts the machine's thread and serves `VmCtl` (below) on the thread the
+   program started as, the only one the kernel delivers the calls of its endpoint to. The machine's
+   thread finds `vm.0` and its `vcpu.0.k` endpoints and reads `Vm::config`; a VM left created by a
+   monitor that ended is stopped and given back first. The steps after this one run on that thread
+   when a guest is asked for (`vm start`, or the start-up request of step 5), from
    `ctl::Control::create`.
 2. Calls `Vm::create`, then makes the guest's RAM (one memory object where the kernel makes one that
    large, `MM_MEMOBJ_MAX_PAGES`; else objects of half the size, and so on), maps each into its own task and attaches it with
@@ -235,7 +235,7 @@ Source: `userspace/services/vmmd/src/main.rs`, `userspace/services/vmmd/src/mode
    `USER_WINDOW_RANGES` (16) mappings, its other regions included, so the monitor maps less than
    4 MiB of guest RAM (16 objects of 256 KiB); past that the RAM is partial, the monitor logs
    "guest RAM is partial" and no device model works.
-3. Makes the trap page and an event port and attaches both with `Vm::traps`.
+3. Makes the trap page and attaches it and the event port with `Vm::traps`.
 4. Registers one MMIO window per backend it has a model for (`Vm::window`) and attaches the
    NIC's ring region (`Vm::net`).
 5. Loads a kernel when asked (below): an ELF64 executable of the host's ISA read beneath
@@ -373,7 +373,9 @@ counted twice because it may fork, except the monitor's, whose budget holds the 
 (`admit::guest_capacity_mib`). When those rows alone do not fit, no guest is admitted and the boot
 line carries the memory admission's refusal.
 
-No rows at all is always an empty plan. In the plan, hosted guests may run on
+No rows at all is always an empty plan: the monitor has nothing to serve, so the boot leaves `VMMD.ELF` out
+of the component manager's plan as `unneeded`, on a CPU with or without the extension. With rows declared
+and none hosted, `VMMD.ELF` is `unstartable`. In the plan, hosted guests may run on
 every non-real-time online hart; a static guest takes the next free harts, lowest first, and
 each of its vCPUs is pinned to one.
 

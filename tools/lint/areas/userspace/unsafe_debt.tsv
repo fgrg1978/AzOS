@@ -11,9 +11,10 @@ crates/core/libsys/src/device.rs	6
 crates/core/libsys/src/domain.rs	5
 crates/core/libsys/src/fs.rs	2
 crates/core/libsys/src/ipc.rs	7
-crates/core/libsys/src/lib.rs	36
+crates/core/libsys/src/lib.rs	35
 crates/core/libsys/src/lock.rs	4
 crates/core/libsys/src/mem.rs	8
+crates/core/libsys/src/pi_word.rs	1
 crates/core/libsys/src/pipe.rs	2
 crates/core/libsys/src/port.rs	2
 crates/core/libsys/src/ring.rs	10

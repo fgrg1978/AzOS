@@ -123,6 +123,7 @@ fn zone_exhaustion_is_a_refusal_and_frees_make_room() {
     for p in held.drain(..) { pmm::try_free_page(p).unwrap(); }
     assert_eq!(pmm::zone_pages(Zone::PageTable), (own, own));
     assert_eq!(pmm::free_pages(), own, "the zone's free frames are free, not leaked");
+    assert!(own >= azos_limits::PMM_PCP_BATCH as usize && pmm::at_floor(), "and the machine has none to give");
     assert_eq!(pmm::alloc_page(), Err(KernelError::OutOfMemory), "yet general allocation cannot take them");
     assert!(pmm::alloc_page_zone(Zone::PageTable).is_ok(), "the zone can");
 }

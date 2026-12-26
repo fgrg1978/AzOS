@@ -59,11 +59,15 @@
 //!
 //! # Why a task, and not a restart from the exit hook
 //!
-//! A new task inherits its creator's page-table root
-//! (`try_task_create_init` stamps `task_satp` from the current `satp`). The
-//! exit hook runs on the dying ring-3 task's root, which is freed when its
-//! slot is reused. The supervisor task is created by `kernel_main`, on the
-//! kernel root, and so is every successor it creates.
+//! A restart reads an image, waits for memory and writes a record: none of it is for the last moments of another task.
+//!
+//! # The end of the supervisor task
+//!
+//! Where a panic of a kernel task is contained (`PANIC_POLICY_CONTAIN`) it may be this task's. Its last act is to make another one
+//! ([`supervisor_ended`]), which goes on with the same table: a panic with the table's lock held is never contained, so the lock is
+//! free and the table whole. It first settles what the dead one was at ([`settle_broken`]). It is no safety task: a reset in the air
+//! drops the vehicle, whose landing needs its drivers started again. After `SUP_RESTART_BURST` of them within
+//! `SUP_RESTART_INTERVAL_S` the machine ends as without its component manager ([`last_supervisor`]).
 
 use core::sync::atomic::{AtomicBool, AtomicI8, AtomicU32, Ordering};
 
@@ -76,14 +80,16 @@ use azos_time::{freq, now};
 use azos_sched::supervisor::{
     sup_entry, sup_held, sup_mark_recorded, sup_next_due,
     sup_next_unrecorded, sup_note_started, sup_on_exit, sup_respawn_failed,
-    sup_respawn_refused, sup_respawned, sup_set_restart, ExitVerdict, SupEntry, SupFall, SupOrigin, SupPolicy, SupRestart,
-    DRIVER_RESTART_COOLDOWN_MS, MAX_SUPERVISED,
+    sup_respawn_refused, sup_respawn_waits, sup_respawned, sup_set_restart, ExitVerdict, SupEntry, SupFall, SupOrigin, SupPolicy, SupRestart,
+    sup_own_end, sup_work_began, sup_work_broken, sup_work_over, Broken, OwnEnd, SupState, DRIVER_RESTART_COOLDOWN_MS, MAX_SUPERVISED,
 };
 #[cfg(feature = "driver-swap")]
 use azos_sched::supervisor::{
-    sup_next_swap, sup_swap_abort, sup_swap_begin, sup_swap_commit, sup_swap_refused,
+    sup_next_swap, sup_swap_abort, sup_swap_begin, sup_swap_flip, sup_swap_refused, Flip, SwapLimit,
 };
 use azos_sched::WaitReason;
+
+const TASK_NAME: &str = "drv-supervisor";
 
 /// The supervisor task's TID, 0 until it runs.
 static SUP_TID: AtomicU32 = AtomicU32::new(0);
@@ -142,10 +148,11 @@ pub(crate) fn start() {
     if STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let idx = azos_sched::task_create("drv-supervisor", supervisor_task, 0,
+    let idx = azos_sched::task_create(TASK_NAME, supervisor_task, 0,
                                           azos_sched::DEFAULT_PRIORITY);
     if let Some(tid) = azos_sched::tid_for_idx(idx) {
-        SUP_TID.store(tid, Ordering::Release);
+        // Not over the word of one that ran, or was made again, meanwhile.
+        let _ = SUP_TID.compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -383,6 +390,10 @@ pub(crate) fn exit_after_teardown(tid: u32) {
     if tid == 0 {
         return;
     }
+    if tid == SUP_TID.load(Ordering::Acquire) {
+        supervisor_ended();
+        return;
+    }
     for w in WAKE_AFTER_TEARDOWN.iter() {
         if w.compare_exchange(tid, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             wake_supervisor(tid);
@@ -407,11 +418,83 @@ pub(crate) fn poke() {
     }
 }
 
+/// The last act of the supervisor task: another one. The new one says who it is itself, since it may end before this returns. A wake
+/// between the two is not missed: it looks at the whole table before it blocks.
+///
+/// Mutants `supervisor-not-remade`, `supervisor-refused-dies`, `last-supervisor-goes-on`.
+fn supervisor_ended() {
+    let entry: fn(usize) = match sup_own_end(now(), policy()) {
+        OwnEnd::Again => supervisor_task,
+        OwnEnd::Last => last_supervisor,
+        OwnEnd::Over => {
+            azos_records::kerr!("[SUP] the supervisor task ended for good");
+            return;
+        }
+    };
+    azos_records::kerr!("[SUP] the supervisor task ended: another one is made, the table stays");
+    while azos_sched::task_create_if_room(TASK_NAME, entry, 0, azos_sched::DEFAULT_PRIORITY, -1).is_none() {
+        azos_syscall::sleep::sleep_ms(DRIVER_RESTART_COOLDOWN_MS);
+    }
+}
+
+/// Its restarts are spent, so nothing would start the component manager or a driver again: the machine ends as when the manager stays
+/// down. Touches no driver, since that is what may have ended the others.
+fn last_supervisor(_: usize) {
+    SUP_TID.store(azos_sched::current_task_tid(), Ordering::Release);
+    azos_records::kerr!("[SUP] the supervisor task ended {} times within {} s: no driver is started again",
+              RESTART_BURST + 1, RESTART_INTERVAL_S);
+    crate::boot::manager_lost();
+    while let Some(ask_again) = crate::boot::manager_lost_in_the_air() {
+        azos_sched::task_block(WaitReason::Timer(ask_again));
+    }
+    loop {
+        azos_sched::task_block(WaitReason::Timer(u64::MAX));
+    }
+}
+
+/// What a supervisor task that died left half done. Nothing on a boot's first one.
+fn settle_broken() {
+    while let Some(b) = sup_work_broken(now(), policy()) {
+        match b {
+            // A budget it spent is recorded by the loop.
+            Broken::Restart(v) => azos_records::kerr!("[SUP] the supervisor task died at a restart, which counts as refused: {:?}", v),
+            #[cfg(feature = "driver-swap")]
+            Broken::Swap { old, successor } => {
+                let _ = azos_ipc::endpoint::endpoint_swap_cancel(old);
+                stop_all(&[successor]);
+                azos_records::kerr!("[SUP] the supervisor task died at the swap of tid={}: given up; the old server serves on", old);
+            }
+            // The first of them to end is charged and both hold the endpoints they serve: the exit hook's work, as after any death.
+            #[cfg(feature = "driver-swap")]
+            Broken::Flip { old, successor } => {
+                stop_all(&[old, successor]);
+                azos_records::kerr!("[SUP] the supervisor task died as tid={} took over from tid={}: both are stopped", successor, old);
+            }
+        }
+    }
+    // A give-up is on record before the machine's end is asked for: the dead one may have come between.
+    if (0..MAX_SUPERVISED).filter_map(sup_entry).any(|e| e.state == SupState::Down && e.recorded && is_manager(e.image())) {
+        crate::boot::manager_lost();
+    }
+}
+
+/// Stop the tasks of a swap that failed and wait, for as long as a swap may, until none is there: no restart begins beside them.
+#[cfg(feature = "driver-swap")]
+fn stop_all(tids: &[u32]) {
+    for &tid in tids.iter().filter(|&&t| t != 0) {
+        azos_sched::scheduler::task_stop(tid, true, azos_abi::ushell::StopReason::SUPERVISOR);
+    }
+    let gone = || tids.iter().all(|&tid| azos_sched::idx_for_tid(tid).is_none());
+    let patience = SwapLimit::begin(now(), azos_syscall::sleep::ms_to_ticks(SWAP_LIMIT_MS));
+    let _ = patience.wait(now, || azos_syscall::sleep::sleep_ms(1), || gone().then_some(()));
+}
+
 fn supervisor_task(_: usize) {
     let me = azos_sched::current_task_tid();
     SUP_TID.store(me, Ordering::Release);
     #[cfg(feature = "driver-swap")]
     azos_sched::supervisor::sup_set_task(me);
+    settle_broken();
     loop {
         // Every `Spawned` successor is this task's child, and its death leaves
         // an exit notice addressed here. Nothing waits for them: take them, so
@@ -448,22 +531,29 @@ fn supervisor_task(_: usize) {
             crate::buzzer::run_work();
             continue;
         }
-        // A live update asked for: a swap is not a restart and does not
-        // wait for a due time.
+        let ask_again = crate::boot::manager_lost_in_the_air().unwrap_or(u64::MAX);
+        let due = match sup_next_due(now()) {
+            (Some(slot), _) => {
+                sup_work_began(slot);
+                respawn(slot);
+                sup_work_over(slot);
+                continue;
+            }
+            (None, due) => due,
+        };
+        // Behind the restarts that are due: one waits for one swap at most, however many are asked for.
         #[cfg(feature = "driver-swap")]
         if let Some(slot) = sup_next_swap() {
+            sup_work_began(slot);
             swap(slot);
+            sup_work_over(slot);
             continue;
         }
-        let ask_again = crate::boot::manager_lost_in_the_air().unwrap_or(u64::MAX);
-        match sup_next_due(now()) {
-            (Some(slot), _) => respawn(slot),
-            // The timer sweep ends the wait at the earliest due restart; an
-            // exit hook's wake ends it earlier. A wake that lands before the
-            // block is stamped and the block returns at once, so the
-            // re-test above never misses one.
-            (None, due) => azos_sched::task_block(WaitReason::Timer(due.unwrap_or(u64::MAX).min(ask_again))),
-        }
+        // The timer sweep ends the wait at the earliest due restart; an
+        // exit hook's wake ends it earlier. A wake that lands before the
+        // block is stamped and the block returns at once, so the
+        // re-test above never misses one.
+        azos_sched::task_block(WaitReason::Timer(due.unwrap_or(u64::MAX).min(ask_again)));
     }
 }
 
@@ -513,7 +603,9 @@ fn respawn_kernel_host(slot: usize, e: &SupEntry) {
 /// spawn, before it is released. A spawn that is refused before any task
 /// exists (image gone, digest mismatch, no instance left, actuation gate
 /// absent, safe mode) is a failure like a death: it spends budget, the next
-/// attempt keeps the cooldown, and the attempt after the burst gives up.
+/// attempt keeps the cooldown, and the attempt after the burst gives up. One
+/// refused only because the last life's share of a CPU is still booked is
+/// asked for again soon and is no failure ([`sup_respawn_waits`]).
 fn respawn_spawned(slot: usize, e: &SupEntry) {
     let dead = e.dead_tid;
     let refusal = if !azos_actuation::gate::gate_installed() {
@@ -543,6 +635,10 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
         record(SUP_ACTION_RESTART, e, e.restarts);
         return;
     }
+    let is_debt = refusal.is_none() && rc == azos_abi::error::Status::Again.to_syscall_ret();
+    if is_debt && sup_respawn_waits(slot, now(), policy()).is_some() {
+        return;
+    }
     record(SUP_ACTION_RESPAWN_FAILED, e, e.restarts);
     match sup_respawn_refused(slot, now(), policy()) {
         ExitVerdict::Restart { attempt, not_before, .. } => {
@@ -563,22 +659,83 @@ fn respawn_spawned(slot: usize, e: &SupEntry) {
 
 // ── Live update, Level 1 hooks: swap a server without draining its endpoints ──
 
-/// How long a swap waits for the old server's calls in service to finish
-/// (half of it, then they are re-presented to the successor where they
-/// can be) before it is given up and the old server stays.
+/// How long a swap may wait in all, from its start: for the old server's calls
+/// in service (after half of it they are re-presented to the successor where
+/// they can be), then for a reclaim storm of the successor's Domain. Past it the
+/// swap is given up and the old server stays.
 #[cfg(feature = "driver-swap")]
-const SWAP_QUIESCE_MS: u64 = 2_000;
+const SWAP_LIMIT_MS: u64 = 2_000;
+
+/// The successor `new`, not yet released, joins the Domain of `old`: from its first instruction it has the old server's table, so a
+/// handle it is told for what it makes on its way in names the same thing after the flip. Two tables cannot become one later: each server
+/// makes its first objects at the same slots, and one handle would name two of them. What its seed gave it goes with its own table; the
+/// same row gave the old server the same handles. A refusal leaves the old server as it was.
+///
+/// Mutants `swap-joins-after-start`, `swap-names-unasked`.
+#[cfg(feature = "driver-swap")]
+fn join_domain(new: u32, old: u32, limit: &SwapLimit, nap: fn()) -> Result<(), &'static str> {
+    let (Some(oi), Some(ni)) = (azos_sched::idx_for_tid(old), azos_sched::idx_for_tid(new)) else {
+        return Err("a task of the swap ended");
+    };
+    let (Some(own), Some(joined)) = (azos_sched::tid_domain(new), azos_sched::tid_domain(old)) else {
+        return Err("a task of the swap ended");
+    };
+    // An object both already hold cannot become one row.
+    if azos_ipc::memobj::memobj_domains_share(own, joined) {
+        return Err("the successor holds a memory object the old server holds");
+    }
+    // A storm of the successor's Domain would go on in the name of a Domain that ended.
+    #[cfg(feature = "mm-reclaim")]
+    let storms = limit.wait(now, nap, || crate::tasks::hold_storms(own));
+    #[cfg(feature = "mm-reclaim")]
+    if storms.is_none() {
+        return Err("the successor's memory is still being reclaimed");
+    }
+    #[cfg(not(feature = "mm-reclaim"))]
+    let _ = (limit, nap);
+    // What both servers name stays when the old one exits, and what is the old one's own is closed then.
+    azos_caps::cap::told::keep_for_successor(old, new);
+    azos_caps::cap_store::reset(new);
+    let Some(rings) = azos_ipc::io_ring::io_ring_rekey(new, own, joined) else {
+        return Err("the old server's domain cannot take the successor's rings");
+    };
+    let Some(held) = azos_ipc::memobj::memobj_rekey_reserve(own, joined) else {
+        return Err("the old server's domain cannot take the successor's memory");
+    };
+    let mut adopted = None;
+    let joined_now = azos_ipc::memobj::memobj_rekey(own, joined, held, || {
+        adopted = azos_sched::task_adopt_domain(new, old);
+        adopted.is_some()
+    });
+    drop(rings);
+    #[cfg(feature = "mm-reclaim")]
+    drop(storms);
+    if !joined_now {
+        return Err("the successor's memory does not fit the old server's domain or the join was refused");
+    }
+    #[cfg(feature = "az-modules")]
+    azos_syscall::module_ops::module_host_moved(new);
+    // The successor's own Domain ended with the join: told with the MemObj lock released.
+    if let Some(a) = adopted {
+        a.tell();
+    }
+    azos_ipc::endpoint::resolve_cache::clear(oi);
+    azos_ipc::endpoint::resolve_cache::clear(ni);
+    Ok(())
+}
 
 /// The swap verb, for `slot` (its entry asked for it): 1) open the old
 /// server's named endpoints to a successor's grant; 2) create the successor
 /// from the same signed row, its endpoint grants seeded without claiming
-/// anything, and begin the handover (new calls queue, nothing is delivered);
-/// 3) let the old server finish its calls in service, re-presenting them to
-/// the successor halfway; 4) move the capability table to the successor, flip
-/// every endpoint to it ([`azos_ipc::endpoint::endpoint_rebind_all`]: no
-/// drain, no new generation) and make the successor the entry's task; 5) stop the old server, which is
+/// anything; before its first instruction it joins the old server's Domain
+/// ([`join_domain`]) and the handover begins (new calls queue, nothing is
+/// delivered); 3) let the old server finish its calls in service,
+/// re-presenting them to the successor halfway; 4) flip every endpoint to it
+/// ([`azos_ipc::endpoint::endpoint_rebind_all`]: no drain, no new generation)
+/// and make the successor the entry's task; 5) stop the old server, which is
 /// no longer supervised. Any step that fails before 4 cancels: the old server
-/// serves on, its queued calls delivered, the successor stopped.
+/// serves on, its queued calls delivered, the successor stopped. A death of
+/// either during 4 is the entry's, charged and restarted like any other.
 ///
 /// The successor runs from its release and must not take calls before the
 /// flip: its accept finds nothing until then (the queue delivers to no one
@@ -590,6 +747,8 @@ fn swap(slot: usize) {
         endpoint_rebind_all, endpoint_swap_cancel, endpoint_swap_open,
     };
     let Some(e) = sup_entry(slot) else { return };
+    let limit = SwapLimit::begin(now(), azos_syscall::sleep::ms_to_ticks(SWAP_LIMIT_MS));
+    let nap = || azos_syscall::sleep::sleep_ms(1);
     let old = e.tid;
     let refusal = if old == 0 || e.origin != SupOrigin::Spawned {
         Some("not a serving spawned image")
@@ -605,7 +764,7 @@ fn swap(slot: usize) {
         azos_records::kwarn!("[SUP] swap of {} REFUSED: {}", image_str(e.image()), why);
         return;
     }
-    let (mut new, mut begun, mut begin_err) = (0u32, false, None);
+    let (mut new, mut begun, mut refused) = (0u32, false, None);
     endpoint_swap_open(old);
     let rc = {
         let mut hook = |tid: u32| {
@@ -614,7 +773,10 @@ fn swap(slot: usize) {
             azos_caps::cap_store::inherit_handle_mask(old, tid);
             begun = sup_swap_begin(slot, tid);
             if begun {
-                begin_err = endpoint_handover_begin_all(old, tid).err();
+                refused = join_domain(tid, old, &limit, nap).err();
+            }
+            if begun && refused.is_none() && endpoint_handover_begin_all(old, tid).is_err() {
+                refused = Some("the handover was refused");
             }
         };
         azos_syscall::spawn::spawn_path_hooked(e.image(), &mut hook)
@@ -628,98 +790,64 @@ fn swap(slot: usize) {
         azos_records::kerr!("[SUP] swap of {} (tid={}) given up: {}; the old server serves on",
                   image_str(e.image()), old, why);
     };
-    if rc <= 0 || new == 0 || rc as u32 != new || !begun || begin_err.is_some() {
-        give_up(if begin_err.is_some() { "the handover was refused" } else { "the successor was not created" }, new);
+    if rc <= 0 || new == 0 || rc as u32 != new || !begun || refused.is_some() {
+        give_up(refused.unwrap_or("the successor was not created"), new);
         return;
     }
     // 3) Quiesce.
-    let t0 = now();
-    let limit = azos_syscall::sleep::ms_to_ticks(SWAP_QUIESCE_MS);
     let mut represented = false;
-    loop {
+    let quiet = limit.wait(now, nap, || {
         let still = matches!(sup_entry(slot), Some(x) if x.tid == old && x.successor == new);
         if !still || azos_sched::idx_for_tid(new).is_none() || azos_sched::idx_for_tid(old).is_none() {
-            give_up("a task of the swap ended", new);
-            return;
+            return Some(Err("a task of the swap ended"));
         }
         if endpoint_handover_in_service(old) == 0 {
-            break;
+            return Some(Ok(()));
         }
-        let waited = now().saturating_sub(t0);
-        if !represented && waited > limit / 2 {
+        if !represented && limit.half_gone(now()) {
             represented = true;
             let (moved, kept) = endpoint_handover_represent_all(old);
             kprintln!("[SUP] swap: {} call(s) re-presented to the successor, {} left with the old server",
                       moved, kept);
         }
-        if waited > limit {
-            give_up("the old server's calls did not finish", new);
-            return;
-        }
-        azos_syscall::sleep::sleep_ms(1);
+        None
+    });
+    if let Err(why) = quiet.unwrap_or(Err("the old server's calls did not finish")) {
+        give_up(why, new);
+        return;
     }
     // 4) The flip. Nothing in service, nothing delivered: the queued calls'
-    // capabilities are in the old server's table, which is its domain's. The
-    // successor's own seeded table is wiped (its senders counted out once),
-    // then it joins that domain: the same table, the same handles, nothing
-    // moved. The old server's exit leaves the domain, not the table.
-    let (Some(oi), Some(ni)) = (azos_sched::idx_for_tid(old), azos_sched::idx_for_tid(new)) else {
-        give_up("a task of the swap ended", new);
-        return;
-    };
-    // What the successor made or took since its start (its init's shared
-    // memory, a pipe) is its own Domain's, which ends with the flip: it becomes
-    // the joined Domain's. An object both already hold cannot become one row.
-    let (Some(own), Some(joined)) = (azos_sched::tid_domain(new), azos_sched::tid_domain(old)) else {
-        give_up("a task of the swap ended", new);
-        return;
-    };
-    if azos_ipc::memobj::memobj_domains_share(own, joined) {
-        give_up("the successor holds a memory object the old server holds", new);
-        return;
-    }
-    azos_caps::cap_store::reset(new);
-    let Some(held) = azos_ipc::memobj::memobj_rekey_reserve(own, joined) else {
-        give_up("the old server's domain cannot take the successor's memory", new);
-        return;
-    };
-    let mut adopted = None;
-    let joined_now = azos_ipc::memobj::memobj_rekey(own, joined, held, || {
-        adopted = azos_sched::task_adopt_domain(new, old);
-        adopted.is_some()
-    });
-    if !joined_now {
-        give_up("the successor's memory does not fit the old server's domain or the join was refused", new);
-        return;
-    }
-    #[cfg(feature = "az-modules")]
-    azos_syscall::module_ops::module_host_moved(new);
-    // The successor's own Domain ended with the join: told with the MemObj lock released.
-    if let Some(a) = adopted {
-        a.tell();
-    }
-    azos_ipc::endpoint::resolve_cache::clear(oi);
-    azos_ipc::endpoint::resolve_cache::clear(ni);
-    match endpoint_rebind_all(old, new) {
-        Ok(n) => {
+    // capabilities are in the table both servers have.
+    match sup_swap_flip(slot, now, || endpoint_rebind_all(old, new)) {
+        Flip::Done(n) => {
             // Calls queued during the handover wait for a server blocked in its
             // accept: the queue's wake went to the old one.
             azos_sched::wake_fast_ipc_server(new);
-            if let Some((o, n2)) = sup_swap_commit(slot, now()) {
-                kprintln!("[SUP] swap of {}: tid={} replaced by tid={} ({} endpoint(s) rebound)",
-                          image_str(e.image()), o, n2, n);
-            }
+            kprintln!("[SUP] swap of {}: tid={} replaced by tid={} ({} endpoint(s) rebound)",
+                      image_str(e.image()), old, new, n);
             // 5) The old server is nobody's: its end is not a death.
             azos_sched::scheduler::task_stop(old, true, azos_abi::ushell::StopReason::SUPERVISOR);
         }
-        Err(err) => {
+        Flip::Back(None) => give_up("the successor ended", new),
+        Flip::Back(Some(err)) => {
             azos_records::kerr!("[SUP] FAIL swap of {}: the rebind was refused after the successor joined the domain ({:?})",
                       image_str(e.image()), err);
-            // The successor holds the old server's table now: stopped like
-            // every other failure's, or it lives on, unsupervised, with the
-            // server's whole authority. Its exit leaves the shared domain,
-            // not the table.
+            // Stopped like every other failure's, or it lives on,
+            // unsupervised, with the server's whole authority.
             give_up("the rebind was refused", new);
+        }
+        // The death is charged by its exit hook. The other task goes too, and
+        // the restart begins once neither is there, or with the limit.
+        Flip::Lost { restarts } => {
+            azos_ipc::endpoint::endpoint_swap_lost(old, new, restarts);
+            for tid in [old, new] {
+                azos_sched::scheduler::task_stop(tid, true, azos_abi::ushell::StopReason::SUPERVISOR);
+            }
+            let gone = || [old, new].iter().all(|&tid| azos_sched::idx_for_tid(tid).is_none());
+            let _ = limit.wait(now, nap, || gone().then_some(()));
+            azos_records::kerr!("[SUP] swap of {} FAILED: tid={} or its successor tid={} died as it took over; {}",
+                      image_str(e.image()), old, new,
+                      if restarts { "a restart is due" } else { "it stays down" });
         }
     }
 }

@@ -32,11 +32,13 @@ REPLIES = {"echo after-press $?": "after-press 0\n"}
 class PowerButtonRows(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        fns = {}
-        for src in ("ci/ci_check.sh.in", "ci/area/gate-rows.sh", "rows/arch-x86_64.d/power_button.sh"):
-            fns.update(gate_rows.functions((REPO / "tools/gate" / src).read_text()))
-        cls.lib = STUBS + "\n".join(fns[f][2] for f in ("qemu_mon_open", "qemu_mon", "x86_qemu", "ushell_row",
-                                                        "x86_power_button_row", "x86_power_unanswered_row"))
+        fns, one_line = {}, []
+        for src in ("ci/ci_check.sh.in", "ci/area/gate-core.sh", "ci/area/gate-rows.sh", "rows/arch-x86_64.d/power_button.sh"):
+            text = (REPO / "tools/gate" / src).read_text()
+            fns.update(gate_rows.functions(text))
+            one_line += re.findall(r"^(?:log_lines|qgrep)\(\) \{.*\}$", text, re.M)
+        rows = ("qemu_mon_open", "qemu_mon", "x86_qemu", "ushell_row", "x86_power_button_row", "x86_power_unanswered_row")
+        cls.lib = STUBS + "\n".join(one_line + [fns[f][2] for f in rows])
 
     def verdict(self, call, guest, want):
         """The row's output, the machine's arguments and the configuration, with `guest` in QEMU's place."""

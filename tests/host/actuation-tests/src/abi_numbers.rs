@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Frozen effect-record numbers: kinds a later minor reserves, and the permit id a reader refuses.
 
-use crate::effect_gate::{Class, Effect, KIND_ESC, KIND_OS_FIRST, KIND_OS_LAST, KIND_OUTPUT};
+use crate::effect_gate::{Class, Effect, KIND_ESC, KIND_MACHINE_POWER, KIND_OS_FIRST, KIND_OS_LAST, KIND_OUTPUT};
 
 fn effect() -> Effect {
     Effect { kind: 5, class: Class::Reversible, subject: 0x0102, tid: 7, a0: 0x1111, a1: 0x2222 }
@@ -15,7 +15,7 @@ fn effect_kinds_14_to_21() {
 
 #[test]
 fn output_kind_is_22() {
-    assert_eq!(KIND_OUTPUT, 22);
+    assert_eq!((KIND_OUTPUT, KIND_MACHINE_POWER), (22, 23));
 }
 
 /// A record that carries a permit id is refused, whatever the id, and the same record without it decodes. The

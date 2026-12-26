@@ -52,6 +52,18 @@ pub(super) fn settle(i: usize) -> Debt {
     Debt::Paid
 }
 
+/// Turns in a row in which slot `i`'s next block entry found no slot, 0 while none waits. The worker writes it, and the
+/// ring's end; it counts only while the ring is handed off.
+pub(super) static WAITED: [AtomicU8; MAX_IO_RINGS] = [const { AtomicU8::new(0) }; MAX_IO_RINGS];
+/// The worker's last sweep left an entry that waits for a slot of the request layer. A submit then hands its block entries
+/// over instead of taking that slot. Relaxed: a submit that reads the word before is one that came first.
+pub(super) static LAYER_WAITED: AtomicBool = AtomicBool::new(false);
+
+/// Does a handed-off ring's block entry wait for a slot?
+fn any_held() -> bool {
+    WAITED.iter().zip(&HANDOFF).any(|(w, h)| w.load(Ordering::Relaxed) != 0 && h.load(Ordering::SeqCst))
+}
+
 /// Has the worker nothing left to do for slot `i`, so that what it was lent for it ends?
 pub(super) fn worker_done_with(i: usize) -> bool {
     [&HANDOFF, &BLOCK_PARKED, &CHILD_ENDED].iter().all(|hints| !hints[i].load(Ordering::SeqCst))
@@ -136,8 +148,8 @@ pub(super) fn kick_worker(ops: &IoRingOps) {
 /// the same pass (the owner's seccomp profile, capabilities, containment and
 /// SQ order) from the entry the hand-off stopped at up to the `sq_tail` it saw,
 /// with the block layer allowed: the file entries of every submitter under
-/// Kconfig `IORING_ASYNC`, an RT task's block and fsync entries, a block entry
-/// the request layer could not take. Completions go through the CQ and the
+/// Kconfig `IORING_ASYNC` and their block entries the request layer does not
+/// take, an RT task's block and fsync entries. Completions go through the CQ and the
 /// ring's port as any pass's do. A ring a pass holds is marked, and that
 /// claim's release wakes the worker again. The ring of the most urgent owner goes
 /// first, and its pass runs at that owner's urgency, held back by the scheduler as
@@ -151,6 +163,9 @@ pub(super) fn kick_worker(ops: &IoRingOps) {
 /// not wait for the ring's next submit. Hand-offs that arrive meanwhile run
 /// between two requests.
 ///
+/// **A block entry with no slot** is not waited for: it stays at the head of its ring, still owed, while the other
+/// rings run, and is tried again after each request that ends. Among equals the ring that waited longest goes first.
+///
 /// It also posts the waits of [`OP_DOMAIN_WAIT`] whose child ended ([`io_ring_child_ended`]).
 ///
 /// Answers the rings it ran or posted.
@@ -160,7 +175,7 @@ pub fn io_ring_worker_pass() -> u32 {
     let mut ran = 0;
     loop {
         ran += handoff_sweep(ops);
-        let more = (ops.block_service)();
+        let more = (ops.block_service)(any_held());
         ran += sweep(&BLOCK_PARKED) + sweep(&CHILD_ENDED);
         if !more {
             end_lends(azos_sched::current_task_tid());
@@ -178,7 +193,8 @@ pub(super) const TURN: u32 = RING_SQ_SIZE as u32;
 type Turns = [u8; MAX_IO_RINGS];
 const DONE: u8 = u8::MAX;
 
-/// The handed-off ring to run next: the most urgent owner's; among equals the one with fewer turns, then the lowest slot.
+/// The handed-off ring to run next: the most urgent owner's; among equals the one with fewer turns, then the
+/// one held longer, then the lowest slot.
 fn next_handoff(turns: &Turns) -> Option<usize> {
     const UNMARKED: u32 = u32::MAX;
     let mut owners = [UNMARKED; MAX_IO_RINGS];
@@ -196,7 +212,7 @@ fn next_handoff(turns: &Turns) -> Option<usize> {
         lend::NONE => Urge::MAX,
         u => u,
     };
-    owners.iter().enumerate().filter(|e| *e.1 != UNMARKED).min_by_key(|&(i, &tid)| (rank(tid), turns[i])).map(|e| e.0)
+    owners.iter().enumerate().filter(|e| *e.1 != UNMARKED).min_by_key(|&(i, &tid)| (rank(tid), turns[i], u8::MAX - WAITED[i].load(Ordering::Relaxed))).map(|e| e.0)
 }
 
 /// The hand-off half of [`io_ring_worker_pass`]. A ring that owes more than [`TURN`] entries is run turn by turn, up to where its debt
@@ -206,6 +222,7 @@ pub(super) fn handoff_sweep(ops: &IoRingOps) -> u32 {
     let mut ran = 0;
     let mut turns: Turns = [0; MAX_IO_RINGS];
     let mut goal = [0u32; MAX_IO_RINGS];
+    let mut layer_full = false;
     while let Some(i) = next_handoff(&turns) {
         let turn = core::mem::replace(&mut turns[i], DONE);
         #[cfg(test)]
@@ -239,6 +256,17 @@ pub(super) fn handoff_sweep(ops: &IoRingOps) -> u32 {
             lend::lend_ring(me, i, urge);
         }
         let out = run_pass(&mut claim, None, ops, false, true, Some(upto));
+        let turns_held = match out.held {
+            None => 0,
+            Some(_) if SQ_HEAD[i].load(Ordering::SeqCst) != head => 1,
+            Some(_) => WAITED[i].load(Ordering::Relaxed).saturating_add(1),
+        };
+        WAITED[i].store(turns_held, Ordering::Relaxed);
+        layer_full |= out.held == Some(Lacks::Layer);
+        if out.held.is_some() {
+            let _rings = IO_RINGS.lock_irqsave();
+            owe_pass(i, owed);
+        }
         // A pass that stopped short of its turn waits for its owner, as any pass does. The rest is owed still.
         if entries_to(owed, upto) > 0 && SQ_HEAD[i].load(Ordering::SeqCst) == upto {
             let _rings = IO_RINGS.lock_irqsave();
@@ -253,6 +281,7 @@ pub(super) fn handoff_sweep(ops: &IoRingOps) -> u32 {
         }
         ran += u32::from(turn == 0);
     }
+    LAYER_WAITED.store(layer_full, Ordering::Relaxed);
     ran
 }
 

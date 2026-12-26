@@ -5,7 +5,7 @@
 use azos_common::cell::TryCell;
 use azos_sync_tests::once_obj::OnceObj;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// **Canary** `once-obj-two-makers`: a caller that finds another making the object makes its own.
 #[test]
@@ -85,7 +85,7 @@ fn taken_object_is_not_remade() {
     assert_eq!(obj.take(), None);
 }
 
-/// **Canary** `try-cell-two-holders`: taking the cell leaves it free.
+/// **Canary** `try-cell-kept`: the cell is not given back.
 #[test]
 fn held_cell_turns_away() {
     let cell = TryCell::new(1);
@@ -96,9 +96,11 @@ fn held_cell_turns_away() {
     assert_eq!(cell.try_lock().map(|g| *g), Some(2));
 }
 
+/// **Canary** `try-cell-two-holders`: taking the cell leaves it free for another thread.
 #[test]
 fn holders_lose_no_update() {
     const EACH: usize = 20_000;
+    let until = Instant::now() + Duration::from_secs(20);
     let cell = TryCell::new(0usize);
     std::thread::scope(|s| {
         for _ in 0..4 {
@@ -108,6 +110,8 @@ fn holders_lose_no_update() {
                     if let Some(mut n) = cell.try_lock() {
                         *n += 1;
                         left -= 1;
+                    } else {
+                        assert!(Instant::now() < until, "nobody gives the cell back");
                     }
                 }
             });

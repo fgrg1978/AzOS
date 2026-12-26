@@ -195,7 +195,7 @@ fn the_optional_responses_are_optional() {
     assert_eq!((s.rsdp, s.smbios32, s.smbios64), (0, 0, 0));
 }
 
-/// `limine_file.gpt_disk_uuid` and `gpt_part_uuid`, at 64 and 80. Mutation: swap them.
+/// `limine_file.media_type` at 40, `gpt_disk_uuid` and `gpt_part_uuid` at 64 and 80. Mutation: swap them. Mutants `limine-no-guid-unnamed`, `limine-network-named`.
 #[test]
 fn the_partition_of_the_kernels_file_is_kept() {
     let (mut m, r) = good();
@@ -204,9 +204,16 @@ fn the_partition_of_the_kernels_file_is_kept() {
     let r = Responses { executable_file: resp, ..r };
     assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "a null file");
     m.u64(resp + 8, file);
-    m.put(file + 64, &[0xD1; 16]);
     m.put(file + 96, &[0xF5; 16]);
-    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, None, "no GPT");
+    for (media, on_disk) in [(0, true), (1, true), (2, false)] {
+        m.u32(file + 40, media);
+        let want = on_disk.then_some(([0; 16], [0; 16]));
+        assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, want, "media type {media}, no table");
+    }
+    m.u32(file + 40, 0);
+    m.u32(file + 56, 1);
+    assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, Some(([0; 16], [0; 16])), "a partition of an MBR disk");
+    m.put(file + 64, &[0xD1; 16]);
     m.put(file + 80, &[0xAB; 16]);
     assert_eq!(parse(&m, &r, LINK_VIRT).unwrap().boot_part, Some(([0xD1; 16], [0xAB; 16])));
     m.u64(resp + 8, B + 0x10_0000);

@@ -9,8 +9,8 @@ use crate::secure::{Echo, Prompt, Stage, Step};
 use crate::service::{Console, Gate, Mode, Service};
 use azos_input_wire::event::*;
 use azos_inspect::{Class, NodeId, Region, Writer};
-use azos_inspect_lib::{Inspector, WaitingUsb};
-use azos_login::{credential, key_act, pack_credential, pack_key, pack_name, state, status, CREDENTIAL_WORDS, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
+use azos_inspect_lib::{Error as TreeError, Inspector, WaitingUsb};
+use azos_login::{credential, key_act, pack_credential, pack_key, pack_name, state, status, CodePlace, CREDENTIAL_WORDS, KEY_REPLY_WORDS, KEY_WORDS, NAME_WORDS};
 use azos_rings::region::{RingStep, SharedMap, SpscRing};
 use azos_term::{unpack_event, Kind, Terminal, WAIT_FOREVER};
 use std::collections::VecDeque;
@@ -162,12 +162,18 @@ struct Stand {
     usb: Vec<WaitingUsb>,
     /// The first of them leaves and comes back, with a new claim, each time it was asked about.
     restless: bool,
+    /// The tree cannot be read.
+    unread: bool,
     answers: Vec<(([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS]), u64, bool)>,
     acts: Vec<(([u64; NAME_WORDS], [u64; CREDENTIAL_WORDS]), u32, [u64; KEY_WORDS])>,
     held: [u64; KEY_WORDS],
+    code: CodePlace,
 }
 
 impl Gate for Stand {
+    fn code_place(&self) -> CodePlace {
+        self.code
+    }
     fn state(&mut self) -> u32 {
         self.state
     }
@@ -187,12 +193,15 @@ impl Gate for Stand {
         }
         true
     }
-    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Option<WaitingUsb> {
+    fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Result<Option<WaitingUsb>, TreeError> {
+        if self.unread {
+            return Err(TreeError::Contended);
+        }
         if self.restless && past.contains(&self.usb[0].claim) {
             self.usb[0].claim += 100;
         }
         let mut left = self.usb.iter().filter(|d| !past.contains(&d.claim));
-        left.clone().find(|d| !ports.contains(&d.port())).or_else(|| left.next()).copied()
+        Ok(left.clone().find(|d| !ports.contains(&d.port())).or_else(|| left.next()).copied())
     }
     fn answer_usb(&mut self, user: [u64; NAME_WORDS], credential: [u64; CREDENTIAL_WORDS], claim: u64, yes: bool) -> u32 {
         self.answers.push(((user, credential), claim, yes));
@@ -224,7 +233,7 @@ fn waiting(claim: u64, functions: &str, name: &str) -> WaitingUsb {
         Ok(())
     })
     .unwrap();
-    Inspector::new(Region::from_atomics(&words), None).unwrap().waiting_usb(&[], &[]).unwrap()
+    Inspector::new(Region::from_atomics(&words), None).unwrap().waiting_usb(&[], &[]).unwrap().unwrap()
 }
 
 /// `n` devices, each on its own port from 1, with its port for a claim.
@@ -312,6 +321,16 @@ fn devices_past_the_limit_are_told() {
     }
 }
 
+/// Mutant `termd-usb-unread-not-told`.
+#[test]
+fn unread_usb_list_is_told_and_the_login_comes() {
+    let mut s = gated(typed(&[&[SAK], b"bob\rpw\r"]), state::LOCKED, &[status::STARTED]);
+    (s.gate.usb, s.gate.unread) = (vec![waiting(7, "storage", "a")], true);
+    s.locked_loop();
+    assert_eq!(shown(&s).matches("The list of USB devices could not be read").count(), 1);
+    assert_eq!(s.gate.logins, [asked(b"bob", b"pw")]);
+}
+
 /// **Who types a name and a passphrase from habit, not reading the question, does not see them.**
 ///
 /// Mutants `termd-usb-echoes-anything`, `termd-usb-stray-is-later`, `termd-usb-echoes-after-stray`, `termd-usb-erases-after-stray`.
@@ -346,10 +365,10 @@ fn prompt_starts_on_a_clean_screen() {
     assert_eq!(out.matches(&format!("{clean}\nA USB device waits")).count(), 2, "{out:?}");
 }
 
-/// Mutant `termd-usb-refusal-forgets`.
+/// Mutants `termd-usb-refusal-forgets`, `termd-usb-containment-not-said`.
 #[test]
 fn unanswered_device_is_asked_about_again() {
-    for (rc, text) in [(status::REFUSED, "Wrong name or passphrase"), (status::NOT_ALLOWED, "not an administrator"), (status::NOT_NOW, "Not possible now")] {
+    for (rc, text) in [(status::REFUSED, "Wrong name or passphrase"), (status::NOT_ALLOWED, "not an administrator"), (status::CONTAINED, "no yes counts"), (status::NOT_NOW, "Not possible now")] {
         let s = with_usb(&[&[SAK], b"yes\rroot\rbad\r"], vec![waiting(7, "storage", "a")], &[rc]);
         let out = shown(&s);
         assert!(out.contains(text), "{rc}: {out}");
@@ -359,6 +378,22 @@ fn unanswered_device_is_asked_about_again() {
     let s = with_usb(&[&[SAK], b"yes\rroot\rpw\r"], vec![waiting(7, "storage", "a")], &[status::GONE]);
     assert!(shown(&s).contains("That device left"));
     assert_eq!(shown(&s).matches("A USB device waits").count(), 1);
+}
+
+/// The terminal says where the code is on this board, in the words the SSH server uses.
+///
+/// Mutants `termd-usb-contained-place-fixed`, `termd-usb-allowed-place-fixed`.
+#[test]
+fn terminal_tells_code_place() {
+    for (screen, wired) in [(false, false), (false, true), (true, false), (true, true)] {
+        let code = CodePlace { screen, wired };
+        for (rc, text) in [(status::CONTAINED, code.contained_usb()), (status::DONE, code.allowed_usb())] {
+            let mut s = gated(typed(&[&[SAK], b"yes\rroot\rpw\r"]), state::LOCKED, &[rc]);
+            (s.gate.usb, s.gate.code) = (vec![waiting(7, "keyboard", "a")], code);
+            s.locked_loop();
+            assert!(shown(&s).contains(&format!("\n{text}.\n")), "{code:?} {rc}: {}", shown(&s));
+        }
+    }
 }
 
 const KEY_LINE: &[u8] = b"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f alice@laptop";
@@ -399,6 +434,16 @@ fn removal_is_told_only_when_done() {
         assert!(out.contains(text), "{rc}: {out}");
         assert!(!out.contains("Removed."), "{rc}: {out}");
     }
+}
+
+/// **A disk that never confirms a write takes no new key beside an old one, and the person hears the way out.**
+///
+/// Mutant `termd-key-set-only-again`.
+#[test]
+fn unkept_key_says_remove_first() {
+    let way = "remove the key first and then set the new one";
+    assert!(shown(&with_keys(KEY_LINE, [0; 32], &[status::NOT_KEPT])).contains(way));
+    assert!(!shown(&with_keys(b"remove", [0; 32], &[status::NOT_KEPT])).contains(way));
 }
 
 #[test]
@@ -507,6 +552,20 @@ fn short_code_makes_no_user() {
     s.locked_loop();
     assert!(shown(&s).contains("Wrong device code"));
     assert_eq!(s.mode, Mode::Locked);
+}
+
+/// A first user the disk did not confirm is not told as one that was not written.
+///
+/// Mutant `termd-unconfirmed-user-not-told`.
+#[test]
+fn unconfirmed_first_user_is_told() {
+    let asked = || typed(&[&[SAK], b"NKQ4-088T-KD0B\ralice\rlong enough\rlong enough\r"]);
+    for (rc, text, not) in [(status::UNCONFIRMED, "did not confirm it", "could not write the user"), (status::NOT_READY, "could not write the user", "did not confirm it")] {
+        let mut s = gated(asked(), state::FIRST_USER, &[rc]);
+        s.locked_loop();
+        assert!(shown(&s).contains(text) && !shown(&s).contains(not), "{rc}: {}", shown(&s));
+        assert_eq!(s.mode, Mode::Locked);
+    }
 }
 
 /// **Canary.** Treat any reply as success: the first attempt starts a session.

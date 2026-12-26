@@ -3,9 +3,10 @@
 //! Which interfaces of a plugged device reach a class driver: the signed topology's `[usb.*]` rows, and what a build does with none.
 
 use azos_usb::admit::{Admission, Reason, Row};
-use azos_usb::class::Match;
+use azos_usb::class::{Match, CLASS_VIDEO};
+use azos_usb::usbcore::Undriven;
 
-use crate::devices::{keyboard, stick};
+use crate::devices::{config_desc, device_desc, iface, keyboard, stick, MockDev};
 use crate::harness::Rig;
 
 fn row(vid: Option<u16>, pid: Option<u16>, class: Option<u8>, allow: bool) -> Row {
@@ -34,6 +35,54 @@ fn plugged(a: Admission, dev: crate::devices::DevRef) -> Rig {
 
 fn bound(rig: &Rig) -> [usize; 3] {
     [0, 1, 2].map(|i| rig.driver(i).attached.len())
+}
+
+/// The interfaces the console names as nobody's.
+fn undriven(rig: &mut Rig) -> Vec<Undriven> {
+    std::iter::from_fn(|| rig.usb.take_undriven()).collect()
+}
+
+/// An admitted interface no driver takes is told once, by ids and class. A refused one has its refusal, and a hub is the core's.
+/// **Mutants** `usb-undriven-silent`, `usb-undriven-owned`, `usb-undriven-again`.
+#[test]
+fn undriven_interface_is_told_once() {
+    let drivers = |accept: bool, a: Admission| {
+        let mut rig = Rig::new();
+        rig.usb.set_admission(a);
+        rig.add_driver(Match::interface_class(8), true);
+        rig.add_driver(Match::interface_class(0xff), accept);
+        rig.hw.attach_root(1, stick());
+        rig.settle();
+        rig
+    };
+    let vendor = Undriven { root_port: 1, vid_pid: 0x0781_5567, triple: 0xff_01_01 };
+    let mut rig = drivers(false, admission(true, &[]));
+    assert_eq!(undriven(&mut rig), [vendor], "its driver would not have it");
+    rig.settle();
+    assert!(undriven(&mut rig).is_empty(), "told once");
+    assert!(undriven(&mut drivers(true, admission(true, &[]))).is_empty());
+    let only_storage = admission(false, &[row(Some(0x0781), Some(0x5567), Some(8), true)]);
+    assert!(undriven(&mut drivers(false, only_storage)).is_empty(), "the rows refused it");
+    let boot = include_str!("../../../../kernel/src/boot/usb.rs");
+    assert!(boot.contains("                tell_events(k, st);\n                tell_undriven(k, st);\n"));
+}
+
+/// A camera's control interface goes with its streams, and with them it is nobody's. **Mutant** `usb-undriven-camera-control`.
+#[test]
+fn camera_control_is_not_undriven() {
+    let told = |streams: bool| {
+        let mut rig = Rig::new();
+        rig.usb.set_admission(admission(true, &[]));
+        if streams {
+            rig.add_driver(Match { subclass: Some(2), ..Match::interface_class(CLASS_VIDEO) }, true);
+        }
+        let config = config_desc(1, &[iface(0, CLASS_VIDEO, 1, 0, vec![]), iface(1, CLASS_VIDEO, 2, 0, vec![])]);
+        rig.hw.attach_root(1, MockDev::new(3, device_desc(0x0200, 0xef, 2, 1, 64, 0x046d, 0x0825, 0, 0), config).into_ref());
+        rig.settle();
+        undriven(&mut rig).iter().map(|u| u.triple).collect::<Vec<_>>()
+    };
+    assert!(told(true).is_empty());
+    assert_eq!(told(false), [0x0e_01_00, 0x0e_02_00]);
 }
 
 #[test]

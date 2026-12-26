@@ -34,3 +34,8 @@ release: back after a power cut (desktop aarch64)	2	the first boot writes to the
 release: back after a power cut (desktop aarch64) canary	2	the first boot writes to the volume and the second boots what it left
 release: sound played to the host (desktop x86_64)	2	the guest counts the periods played, then the host reads the tone
 release: sound played to the host (desktop x86_64) canary	2	the guest counts the periods played, then the host reads the tone
+release: sound played to the host (desktop aarch64)	2	the guest counts the periods played, then the host reads the tone
+release: sound played to the host (desktop aarch64) canary	2	the guest counts the periods played, then the host reads the tone
+release: sound played to the host (desktop riscv64)	2	the guest counts the periods played, then the host reads the tone
+release: sound played to the host (desktop riscv64) canary	2	the guest counts the periods played, then the host reads the tone
+release: no sound with its option off (desktop x86_64)	2	the guest is refused the sound, then the host reads no tone

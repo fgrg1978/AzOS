@@ -4,6 +4,12 @@
 
 pub const LPI_INTID_BASE: u32 = 8192;
 
+/// Priority of every line the kernel does not rank. Lower values are signalled first.
+pub const LINE_PRIORITY: u8 = 0xA0;
+/// The console's line. A UART that sends at once holds it for as long as there is text, and of two pending lines with one priority a GIC
+/// may signal the lower INTID every time: the disk and the network would wait for the text to end.
+pub const CONSOLE_PRIORITY: u8 = 0xB0;
+
 /// `GICR_PROPBASER.IDbits`. 13 is the floor the LPI range needs.
 pub const LPI_ID_BITS: u8 = 13;
 

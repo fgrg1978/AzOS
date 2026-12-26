@@ -1048,6 +1048,7 @@ pub fn console_irq(_hart_id: usize, dtb_ptr: usize) {
                 azos_console::uart::set_console_irq(p.intid);
                 crate::entry::aarch64::PL011_RX_INTID.store(p.intid, AOrdering::Release);
                 let mpidr = azos_arch::cpu::read_mpidr().raw;
+                gic::set_spi_priority(p.intid, gic::CONSOLE_PRIORITY);
                 gic::route_spi(p.intid, mpidr, p.edge);
                 let (router, edge, enabled) = gic::spi_state(p.intid);
                 kprintln!("[IRQ] PL011 {:#x}: DTB INTID {} ({}), \

@@ -5,3 +5,4 @@ crates/core/ota/src/floor.rs	BACKEND	-	trait-pending	FileSystem trait object
 crates/core/ota/src/key_floor.rs	KEY_BACKEND	-	trait-pending	FileSystem trait object
 crates/core/ota/src/floor_anchor.rs	ANCHOR	-	trait-pending	FileSystem trait object
 kernel/src/boot/ota.rs	install_ota_boot_good_hook	kernel/src/tasks/create.rs	const	the kernel's own installer: the one composition point, not a seam
+crates/core/ota/src/floor.rs	ASK	kernel/src/boot/floor_loss.rs	const	the question for the person at the machine: ota is below the screen and the keyboard

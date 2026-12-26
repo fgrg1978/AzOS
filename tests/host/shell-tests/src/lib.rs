@@ -92,6 +92,16 @@ mod tests {
         assert_eq!(open.len(), named.len(), "the console is seeded with an endpoint no row names");
     }
 
+    /// The console of a held start switches the power and the installed systems, under the lockdown too, and changes no setting.
+    /// Mutants `held-seed-settings`, `held-seed-no-power`.
+    #[test]
+    fn held_console_changes_no_setting() {
+        for r in AUTHORITY_TABLE {
+            let proceeds = may_proceed(r.cmd, true, HELD_SEED_IFACES.contains(&r.iface));
+            assert_eq!(proceeds, r.cmd != CMD_CONFIG_SET, "{}", r.cmd);
+        }
+    }
+
     /// **Canary.** `console-unlisted-proceeds-canary`: a command with no row proceeds.
     #[test]
     fn unlisted_command_is_refused() {

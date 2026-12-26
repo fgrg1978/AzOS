@@ -6,6 +6,7 @@ crates/drivers/base/src/platform.rs	platform
 crates/drivers/{thermal,power}/**	platform
 crates/core/energy/**	platform
 kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dt_ram,dt_source,dtb_placement,refusal_codes}.rs	platform
+kernel/src/boot/suspend_ktests.rs	platform
 config/defconfigs/**	platform
 config/axes/Kconfig.hwclass	platform
 config/fragments/**	platform

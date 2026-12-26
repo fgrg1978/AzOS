@@ -202,6 +202,12 @@ class SplitRows(GateCase):
         self.assertIn("loop rv", (self.parts / "alpha.tsv").read_text())
         self.assertEqual(gate_rows.check_areas(self.root), 0)
 
+    def test_other_tree_read_first(self):
+        gate_rows.locate(1)
+        self.move_loop_to_alpha("kernel/b.rs kernel/a.rs")
+        self.write_tables()
+        self.assertEqual(gate_rows.check_areas(self.root), 0)
+
     def test_row_leaves_a_non_owner(self):
         self.move_loop_to_alpha("kernel/b.rs")
         self.write_tables()

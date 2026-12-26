@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device tree the signed image carries, with the few facts only the firmware knows: which RAM the machine has and what of it
-//! is kept, which CPUs are there, the MAC of a device the image names, and a seed. Nothing else of the firmware's tree is read,
+//! is kept, which CPUs are there, the MAC of a device the image names, a seed, and the disk the loader was read from
+//! ([`boot_disk`], which the kernel takes beside the joined tree). Nothing else of the firmware's tree is read,
 //! so it can add no device, line, voltage or command line. A fact out of its bound refuses the tree; it is never trimmed to fit.
 
 use super::*;
@@ -123,6 +124,11 @@ impl Out<'_> {
         }
         self.prop(b"reg", &v[..n])
     }
+}
+
+/// What the loader wrote of the disk it was read from, as it stands in the firmware's tree: the reader bounds it.
+pub fn boot_disk(firmware: &[u8]) -> Option<&[u8]> {
+    root_child_prop(firmware, b"chosen", b"azos,boot-disk")
 }
 
 /// `reg` of every enabled CPU of `blob`.

@@ -17,6 +17,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(feature, values("personality-linux", "personality-foreign"))',
     # The shared slot bitmap exposes its inspection method to kernel tests.
     'cfg(feature, values("ktest"))',
+    # What a task booked follows it to another Domain (rt/row.rs, rt/share.rs).
+    'cfg(feature, values("driver-swap"))',
 ] }
 
 [features]

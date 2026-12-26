@@ -112,6 +112,30 @@ fn stopped_cpu_keeps_no_frame() {
     assert!(pmm::cached_frames() > 0, "started again, it caches");
 }
 
+/// A CPU gives its cached frames back when another asks for them, once, and goes on caching.
+/// Mutant `asked-cache-kept`.
+#[cfg(feature = "pmm-counters")]
+#[test]
+fn asked_cpu_gives_frames_back() {
+    let _g = serial();
+    init(0);
+    pmm::enable_cpu_caches();
+    let fill = || pmm::free_page(pmm::alloc_page().unwrap());
+    fill();
+    pmm::serve_cache_want();
+    assert!(pmm::cached_frames() > 0, "nobody asked");
+    let free = pmm::free_pages();
+    pmm::want_cache(0);
+    assert!(pmm::cache_wanted(0));
+    pmm::serve_cache_want();
+    assert_eq!((pmm::cached_frames(), pmm::free_pages()), (0, free), "every frame is on the lists");
+    assert!(!pmm::cache_wanted(0));
+    fill();
+    pmm::serve_cache_want();
+    assert!(pmm::cached_frames() > 0, "one request, one time");
+    init(0);
+}
+
 #[cfg(feature = "pmm-counters")]
 #[test]
 fn buddy_spins_sum_waits() {

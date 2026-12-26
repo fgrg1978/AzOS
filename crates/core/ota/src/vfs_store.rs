@@ -5,7 +5,7 @@
 
 use azos_fs::vfs::{self, DirEnt, FileSystem, FsErr, ScratchFds};
 
-use crate::update::{self, Apply, FileHandle, IoErr, NAME_BUF};
+use crate::update::{self, Apply, FileHandle, IoErr, Verified, NAME_BUF};
 
 /// [`update::Store`] over the VFS. Writes are synced on `fs`.
 pub struct VfsStore<'a> {
@@ -34,6 +34,10 @@ impl update::Store for VfsStore<'_> {
             Apply::Switch => OtaOp::Switch,
         };
         asked(Ask::Ota { op, slot })
+    }
+
+    fn floor_admits(&mut self, set: &Verified) -> bool {
+        !crate::floor::refuses_update(&crate::floor::Update::system(set.fw_version, set.id))
     }
 
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {

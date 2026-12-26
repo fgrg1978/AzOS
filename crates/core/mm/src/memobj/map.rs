@@ -110,7 +110,7 @@ pub fn memobj_map_begin_ref(tid: u32, r: u32, write: bool, pages: &mut [usize]) 
     for (k, slot) in pages.iter_mut().enumerate() {
         *slot = o.frame(k).unwrap_or(0);
     }
-    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.key == key).ok_or(MemObjError::Closed)?;
+    let h = o.holders.iter_mut().find(|h| h.has_own() && h.key == key).ok_or(MemObjError::Closed)?;
     if h.map_va != 0 || h.building {
         return Err(MemObjError::Busy);
     }
@@ -251,7 +251,7 @@ fn inherit_begin(parent: Mapper, child: u32, r: u32, va: usize, pages: usize) ->
     if !o.holders.iter().any(|h| parent.maps(h) && h.map_va == va && h.map_pages == pages) {
         return Err(MemObjError::Closed);
     }
-    let h = o.holders.iter_mut().find(|h| h.refs > 0 && h.key == child).ok_or(MemObjError::Closed)?;
+    let h = o.holders.iter_mut().find(|h| h.has_own() && h.key == child).ok_or(MemObjError::Closed)?;
     if h.map_va != 0 || h.building {
         return Err(MemObjError::Busy);
     }
@@ -355,7 +355,7 @@ impl MapAccess {
 }
 
 /// Clear and return `tid`'s recorded mapping of `shm_id` as `(va, pages)`.
-/// Call this before `memobj_release` and unmap the range: a reference dropped
+/// Call this before [`memobj_release_ref`] and unmap the range: a reference dropped
 /// while the dropper still has PTEs would return pages to the PMM under a live mapping.
 pub fn memobj_take_mapping(tid: u32, shm_id: u32) -> Option<(usize, usize)> {
     let m = Mapper::of(tid)?;
@@ -440,10 +440,8 @@ pub struct MapGrant {
 /// `Closed` when `tid` has no mapping.
 pub fn memobj_protect_ref(tid: u32, r: u32, write: bool) -> Result<(), MemObjError> {
     let m = Mapper::of(tid).ok_or(MemObjError::Closed)?;
-    let mut regions = MEMOBJS.lock();
-    let i = live_index(&regions, r)?;
+    let (mut regions, i) = lock_settled(r, |_| true)?;
     let region = &mut regions[i];
-    reclaim_sole_frames(region);
     let shared = region.pages.any(Mark::Cow);
     // A file's mapping is written or not by its record alone: containment owns the difference between `map_write` and `map_max_write`.
     if region.paged.is_some() && !cfg!(feature = "file-protect-reaches-canary") {

@@ -28,7 +28,7 @@ fn libsys_traps_through_rt_core() {
     assert!(!defines_trap(LIBSYS));
     assert!(code(LIBSYS).any(|l| l.contains("use azos_rt_core::{syscall0, ")));
     assert!(code(LIBSYS).any(|l| l.contains("syscall_replies};")));
-    assert!(code(LIBSYS).any(|l| l.contains("pub use azos_rt_core::{invoke, invoke_desc};")));
+    assert!(code(LIBSYS).any(|l| l.contains("pub use azos_rt_core::invoke;")));
 }
 
 /// **Canary.** The check discriminates: a copied `syscall6` or `invoke` is noticed.
@@ -36,7 +36,7 @@ fn libsys_traps_through_rt_core() {
 fn a_copied_trap_is_noticed() {
     assert!(defines_trap("pub unsafe fn syscall6(nr: u64) -> isize {"));
     assert!(defines_trap("pub fn invoke(handle: u32) {"));
-    assert!(!defines_trap("pub fn invoke_desc(handle: u32) {"));
+    assert!(!defines_trap("pub fn invoke_values(handle: u32) {"));
 }
 
 /// Every program that traps through its own `asm!`, with the runtime core and libsys's typed IPC calls.

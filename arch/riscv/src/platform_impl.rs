@@ -30,6 +30,8 @@ impl ArchPlatform for Riscv64 {
     const KERNEL_ROOT_SEPARATE: bool = false;
     /// The lower half of Sv39.
     const DEVICE_REACH: usize = 1 << 38;
+    /// The RAM map is the identity.
+    const RAM_MAP_REACH: usize = Self::DEVICE_REACH;
     const ELF_MACHINE: u16 = 0xf3;
 
     // lui t0, at; sd zero, 0(t0); sd zero, 0(zero)

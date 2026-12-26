@@ -154,8 +154,28 @@ pub fn current_aspace() -> Option<azos_mm::aspace::SpaceRef> {
 }
 
 /// The Domain of `tid`, never that of a task that took its slot meanwhile. `None` when it is gone or in no Domain. No lock is taken.
+#[inline]
 pub fn tid_domain(tid: u32) -> Option<crate::domain::Key> {
-    crate::tid_scan::read_held(&lifecycle::Pool, idx_for_tid(tid)?, tid, task_domain).filter(|&k| k != crate::domain::NONE)
+    Some(domain_of_tid(tid)).filter(|&k| k != crate::domain::NONE)
+}
+
+/// [`tid_domain`], with [`domain::NONE`](crate::domain::NONE) for none.
+#[inline]
+pub fn domain_of_tid(tid: u32) -> crate::domain::Key {
+    read_slot_of(tid, task_domain).unwrap_or(crate::domain::NONE)
+}
+
+/// What `read` finds in what is kept by slot for `tid`, given its slot. `None` when `tid` is gone, or went before `read` was over.
+/// Takes no lock. The running task is not looked up.
+#[inline(always)]
+pub fn read_slot_of<T>(tid: u32, read: impl FnOnce(usize) -> T) -> Option<T> {
+    crate::tid_scan::read_of(&lifecycle::Pool, current_task_slot(), tid, idx_for_tid, read)
+}
+
+/// `write` what is kept by slot for `tid`, given its slot, which goes to no other task before `write` returns. `None`, with nothing
+/// written, when `tid` is gone. For a task that is not the running one this takes the pool's lock: `write` is a store or two and takes no lock.
+pub fn in_slot_of<T>(tid: u32, write: impl FnOnce(usize) -> T) -> Option<T> {
+    crate::tid_scan::write_held(&lifecycle::Pool, current_task_slot(), tid, idx_for_tid, PoolGuard::acquire, write)
 }
 
 pub fn task_space_root(tid: u32) -> usize {
@@ -184,6 +204,8 @@ pub(crate) fn proc_slot(idx: usize) -> usize {
     idx_for_tid(l).unwrap_or(idx)
 }
 
+/// The Domain of whoever holds slot `idx` now: for the running task's own slot and for a walk of the table. The Domain of a TID is
+/// [`domain_of_tid`] (tools/lint/tid_domain_lint.py).
 #[inline(always)]
 pub fn task_domain(idx: usize) -> crate::domain::Key {
     if idx < MAX_TASKS {
@@ -237,13 +259,45 @@ pub fn current_proc_tid() -> u32 {
     }
 }
 
+fn note_granted(key: crate::domain::Key, pages: u32, granted: azos_mm::budget::Granted, used: u32) {
+    match granted {
+        azos_mm::budget::Granted::Grew(_) => {
+            MM_BUDGET_GROWTHS.fetch_add(1, Ordering::Relaxed);
+        }
+        azos_mm::budget::Granted::Within => {
+            crate::domain::note_grant(key, pages, used, azos_mm::pager::stored_pages(crate::domain::index(key)));
+        }
+    }
+}
+
+/// The bill of the address space slot `idx` runs in; none for a kernel task. Every page charged for a space is in it too.
+fn bill_of(idx: usize) -> Option<&'static azos_mm::space_bill::SpaceBill> {
+    TASKS[idx].aspace.get().map(|s| s.bill())
+}
+
+/// `d`: the Domain that was charged.
+fn bill_space(idx: usize, d: crate::domain::Key, pages: u32) {
+    if let Some(b) = bill_of(idx) {
+        space_bill::add_pages(b, d, || TASKS[idx].domain(), pages);
+    }
+}
+
+/// The space the running task's exec left could not be torn down, and it `held` this ([`space_bill::charge_again`]).
+pub(crate) fn exec_space_kept(held: azos_mm::space_bill::Left) {
+    let idx = my_idx();
+    if idx != usize::MAX {
+        space_bill::charge_again(|| TASKS[idx].domain(), held);
+    }
+}
+
 /// `sys_brk` stops at a VA ceiling, not a frame budget. One ring-3 task could empty the allocator.
 /// All or nothing. Past its limit a Domain that `may_grow` grows by the request, up to its ceiling.
 pub fn mm_charge_request(pages: u32, may_grow: bool) -> bool {
     if pages == 0 { return true; }
     let idx = my_idx();
     if idx == usize::MAX { return true; }
-    match crate::domain::charge_request(TASKS[idx].domain(), pages, may_grow) {
+    let d = TASKS[idx].domain();
+    match crate::domain::charge_request(d, pages, may_grow) {
         // A key that names no Domain is refused.
         None => {
             MM_QUOTA_REFUSALS.fetch_add(1, Ordering::Relaxed);
@@ -251,9 +305,8 @@ pub fn mm_charge_request(pages: u32, may_grow: bool) -> bool {
         }
         Some(Ok((granted, used))) => {
             MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
-            if let azos_mm::budget::Granted::Grew(_) = granted {
-                MM_BUDGET_GROWTHS.fetch_add(1, Ordering::Relaxed);
-            }
+            note_granted(d, pages, granted, used);
+            bill_space(idx, d, pages);
             true
         }
         Some(Err(_)) => {
@@ -270,9 +323,11 @@ pub fn mm_charge(pages: u32) -> bool {
     {
         if idx == usize::MAX { return true; }
         // The domain's budget, saturating (`overflow-checks = true` makes a plain `+` a board reset). Over the limit charges nothing.
-        if let Some(used) = crate::domain::charge(TASKS[idx].domain(), pages) {
+        let d = TASKS[idx].domain();
+        if let Some(used) = crate::domain::charge(d, pages) {
             // Outlives the task: the per-task peak dies with the slot, before anything reads it.
             MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
+            bill_space(idx, d, pages);
             true
         } else {
             MM_QUOTA_REFUSALS.fetch_add(1, Ordering::Relaxed);
@@ -288,6 +343,9 @@ pub fn mm_discharge(pages: u32) {
     {
         if idx == usize::MAX { return; }
         crate::domain::discharge(TASKS[idx].domain(), pages);
+        if let Some(b) = bill_of(idx) {
+            b.sub(pages);
+        }
     }
 }
 
@@ -298,10 +356,13 @@ pub fn mm_discharge_tid(tid: u32, pages: u32) {
     let slot = TaskDonation::new(idx, tid);
     crate::donation::DonationCell::lock(&slot);
     // SAFETY: `idx` comes from `idx_for_tid`; the domain word is atomic.
-    let dom = crate::donation::DonationCell::holds(&slot).then(|| TASKS[idx].domain());
+    let dom = crate::donation::DonationCell::holds(&slot).then(|| (TASKS[idx].domain(), bill_of(idx)));
     crate::donation::DonationCell::unlock(&slot);
-    if let Some(d) = dom {
+    if let Some((d, bill)) = dom {
         crate::domain::discharge(d, pages);
+        if let Some(b) = bill {
+            b.sub(pages);
+        }
     }
 }
 
@@ -317,10 +378,10 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     let idx = my_idx();
     if idx >= MAX_TASKS { return true; }
     let task = &TASKS[idx];
-    if !task.aspace.get().is_some_and(|a| a.root() == root) {
+    let Some(bill) = task.aspace.get().filter(|a| a.root() == root).map(|a| a.bill()) else {
         task.mem.account_pt_frame(what == TableCharge::Return);
         return true;
-    }
+    };
     // A frame and kernel memory (`kmem_kib`). Either refusal fails the mapping. A frame charged first goes back. The ledger records a refusal without the durable sink: the path may hold a spinlock.
     let page = azos_arch_api::PAGE_SIZE as u64;
     let d = task.domain();
@@ -332,6 +393,8 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
             }
             // The touch has nowhere to report a refusal (`pager.rs`).
             crate::domain::kmem_charge_unrefused(d, crate::domain::KmemClass::PageTable, page);
+            space_bill::add_pages(bill, d, || task.domain(), 1);
+            space_bill::add_tables(bill, d, || task.domain(), page);
             return true;
         }
         if !mm_charge(1) {
@@ -341,10 +404,11 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
             mm_discharge(1);
             return false;
         }
+        space_bill::add_tables(bill, d, || task.domain(), page);
         return true;
     }
     mm_discharge(1);
-    crate::domain::kmem_discharge(d, crate::domain::KmemClass::PageTable, page);
+    crate::domain::kmem_discharge(d, crate::domain::KmemClass::PageTable, bill.sub_tables(page));
     true
 }
 
@@ -407,12 +471,13 @@ pub fn mm_install_frames(limit: u32, ceiling: u32, locked: bool, frames: u32) {
     let idx = my_idx();
     {
         if idx >= MAX_TASKS { return; }
-        install_domain_mem(TASKS[idx].domain(), limit, ceiling, locked, frames, true);
+        install_domain_mem(idx, limit, ceiling, locked, frames, true);
     }
 }
 
 /// `promised` frames were already admitted, so a refusal here would drop them silently.
-fn install_domain_mem(d: crate::domain::Key, limit: u32, ceiling: u32, locked: bool, frames: u32, promised: bool) {
+fn install_domain_mem(idx: usize, limit: u32, ceiling: u32, locked: bool, frames: u32, promised: bool) {
+    let d = TASKS[idx].domain();
     crate::domain::set_limit(d, limit);
     crate::domain::set_ceiling(d, ceiling);
     crate::domain::set_mem_locked(d, locked);
@@ -423,6 +488,7 @@ fn install_domain_mem(d: crate::domain::Key, limit: u32, ceiling: u32, locked: b
     };
     if let Some(used) = used {
         MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
+        bill_space(idx, d, frames);
     }
 }
 
@@ -498,7 +564,7 @@ pub fn set_task_mem(idx: usize, limit: u32, ceiling: u32, locked: bool, frames: 
         return Err(MemRefusal::OverBudget);
     }
     if !TASKS.valid(idx, Ordering::Relaxed) { return Err(MemRefusal::NoTask); }
-    install_domain_mem(TASKS[idx].domain(), limit, ceiling, locked, frames, false);
+    install_domain_mem(idx, limit, ceiling, locked, frames, false);
     Ok(())
 }
 
@@ -616,12 +682,12 @@ pub fn mm_reset_charge() {
 pub fn mm_charge_request_tid(tid: u32, pages: u32, may_grow: bool) -> bool {
     if pages == 0 { return true; }
     let Some(idx) = idx_for_tid(tid) else { return false };
-    match crate::domain::charge_request(TASKS[idx].domain(), pages, may_grow) {
+    let d = TASKS[idx].domain();
+    match crate::domain::charge_request(d, pages, may_grow) {
         Some(Ok((granted, used))) => {
             MM_PEAK_GLOBAL.fetch_max(used, Ordering::Relaxed);
-            if let azos_mm::budget::Granted::Grew(_) = granted {
-                MM_BUDGET_GROWTHS.fetch_add(1, Ordering::Relaxed);
-            }
+            note_granted(d, pages, granted, used);
+            bill_space(idx, d, pages);
             true
         }
         _ => {
@@ -714,23 +780,23 @@ pub fn blocked_fastipc_ids(out: &mut [(u32, bool, u32, u32, bool)]) -> usize {
     let mut n = 0usize;
     for i in 0..MAX_TASKS {
         if n >= out.len() { break; }
-        if let Some(t) = TASKS.get(i, Ordering::Relaxed) {
+        let row = task_at(i, |tid, t| {
             // Acquire: seeing Blocked must make the published `wait_reason` visible.
-            if t.state_acquire() != TaskState::Blocked { continue; }
+            if t.state_acquire() != TaskState::Blocked {
+                return None;
+            }
             let word = t.state_word.load(Ordering::Acquire);
             let saving = t.context_saving.load(Ordering::Acquire);
             match t.wait_reason.load() {
                 // Low 6 bits of the handle are the caller's call record (`ep_queue.rs`), on a board of at most 64 tasks.
-                WaitReason::FastIpcClient(handle) => {
-                    out[n] = (t.tid(), true, (handle & 0x3F) as u32, word, saving);
-                    n += 1;
-                }
-                WaitReason::FastIpcServer(tid)  => {
-                    out[n] = (t.tid(), false, tid, word, saving);
-                    n += 1;
-                }
-                _ => {}
+                WaitReason::FastIpcClient(handle) => Some((tid, true, (handle & 0x3F) as u32, word, saving)),
+                WaitReason::FastIpcServer(server) => Some((tid, false, server, word, saving)),
+                _ => None,
             }
+        });
+        if let Some(row) = row.flatten() {
+            out[n] = row;
+            n += 1;
         }
     }
     n
@@ -747,21 +813,23 @@ pub struct BlockedRow {
 }
 
 pub fn blocked_task_at(idx: usize) -> Option<BlockedRow> {
-    let t = TASKS.get(idx, Ordering::Relaxed)?;
-    if t.state_acquire() != TaskState::Blocked {
-        return None;
-    }
-    let edge = {
-        use azos_sync::waitgraph::SchedPi;
-        classes::PI.blocked_on(idx as azos_sync::waitgraph::TaskId).map(|o| o.peek())
-    };
-    Some(BlockedRow {
-        tid: t.tid(),
-        switches: t.switches_voluntary.load(Ordering::Relaxed)
-            .wrapping_add(t.switches_preempted.load(Ordering::Relaxed)),
-        reason: t.wait_reason.load(),
-        edge,
+    task_at(idx, |tid, t| {
+        if t.state_acquire() != TaskState::Blocked {
+            return None;
+        }
+        let edge = {
+            use azos_sync::waitgraph::SchedPi;
+            classes::PI.blocked_on(idx as azos_sync::waitgraph::TaskId).map(|o| o.peek())
+        };
+        Some(BlockedRow {
+            tid,
+            switches: t.switches_voluntary.load(Ordering::Relaxed)
+                .wrapping_add(t.switches_preempted.load(Ordering::Relaxed)),
+            reason: t.wait_reason.load(),
+            edge,
+        })
     })
+    .flatten()
 }
 
 #[derive(Clone, Copy)]
@@ -776,18 +844,21 @@ pub struct TaskRow {
 }
 
 pub fn task_row(tid: u32) -> Option<TaskRow> {
-    let r = task_row_at(idx_for_tid(tid)?)?;
-    if r.tid == tid { Some(r) } else { None }
+    task_row_at(idx_for_tid(tid)?).filter(|r| r.tid == tid)
+}
+
+/// What `read` finds of the one task slot `i` holds, with its TID: `None` when the slot is another's by the end of the read.
+fn task_at<T>(i: usize, read: impl FnOnce(u32, &Task) -> T) -> Option<T> {
+    let t = TASKS.get(i, Ordering::Acquire)?;
+    let tid = t.tid();
+    // Pairs with `publish_tid`: a new TID comes with what was written before it.
+    core::sync::atomic::fence(Ordering::Acquire);
+    crate::tid_scan::read_held(&lifecycle::Pool, i, tid, |_| read(tid, t))
 }
 
 /// The counters sum each slot's growth, so a task's counts need not outlive it.
 pub fn task_switches_at(i: usize) -> Option<(u32, u64, u64)> {
-    let t = TASKS.get(i, Ordering::Acquire)?;
-    Some((
-        t.tid(),
-        t.switches_voluntary.load(Ordering::Relaxed),
-        t.switches_preempted.load(Ordering::Relaxed),
-    ))
+    task_at(i, |tid, t| (tid, t.switches_voluntary.load(Ordering::Relaxed), t.switches_preempted.load(Ordering::Relaxed)))
 }
 
 /// The task of slot `i` is past its teardown: only its kernel stack is left, and its exit may be reaped at any moment.
@@ -796,7 +867,7 @@ pub fn task_ended_at(i: usize) -> bool {
 }
 
 pub fn task_row_at(i: usize) -> Option<TaskRow> {
-    TASKS.get(i, Ordering::Acquire).and_then(|t| {
+    task_at(i, |tid, t| {
         let state = match t.state_acquire() {
             TaskState::Ready | TaskState::Running => b'R',
             TaskState::Held => b'H',
@@ -808,7 +879,7 @@ pub fn task_row_at(i: usize) -> Option<TaskRow> {
         let len = t.name.iter().position(|&b| b == 0).unwrap_or(t.name.len()).min(16);
         name[..len].copy_from_slice(&t.name[..len]);
         Some(TaskRow {
-            tid: t.tid(),
+            tid,
             // A thread's parent is its process's (the leader's).
             parent: PARENT_TID[proc_slot(i)].load(Ordering::Relaxed),
             priority: t.priority.load(Ordering::Relaxed),
@@ -816,6 +887,7 @@ pub fn task_row_at(i: usize) -> Option<TaskRow> {
             name,
         })
     })
+    .flatten()
 }
 
 pub fn task_census() -> (u32, u32, u32, [u32; MAX_CPUS], u32, u32, [u32; 5]) {

@@ -195,6 +195,9 @@ Tables are indexed by Domain slot, not by task id. The table records which
 Domain key (slot plus generation) owns it, and every accessor wipes a table it
 finds owned by a different key, so a new Domain cannot inherit the previous
 one's capabilities. A table is also wiped when its Domain's last member exits.
+The server a live update replaced is not the last: its exit closes the handles
+that are its own and leaves the rest to its successor
+([update.md](update.md#service-update-by-endpoint-handover)).
 
 An object generation of a packed kind wraps per pool slot. The wrap sweep
 (`cap_store::revoke_index_in_every_table`) takes one table lock at a time, so
@@ -973,7 +976,8 @@ signed topology, and the grant is as narrow as the action.
   `watchdog_ms` and `ota rollback` on the config and OTA endpoints. The ring-3
   tools are checked per op by the kernel-hosted interface they call, over the
   caller's own capability. Under `CONSOLE_LOCKDOWN` the console is seeded with
-  none of these capabilities, so every row is refused and recorded. A command that
+  none of these capabilities, so every row is refused and recorded. The console of a held start that a person opened
+  gets `WRITE` on the power and OTA endpoints (`HELD_SEED_IFACES`), and no config. A command that
   asks for a check and has no row is refused too (`may_proceed`); a host test
   reads every `check_power_row` call of the recovery console and fails when its
   command has no row.
@@ -992,15 +996,24 @@ signed topology, and the grant is as narrow as the action.
   opaque account id: the `id` of the user's `[login.NAME]` row) is
   inherited from the Domain that created it and changes only at a spawn with
   `SPAWN_F_USER`, which spends the one-shot login grant
-  the `keys` interface's `login` op arms for the caller's Domain when a
+  the `keys` interface's `login` op arms for the calling task when a
   credential matches a `[login.NAME]` row of the signed topology. The grant
-  lapses after Kconfig `LOGIN_GRANT_TTL_S` (default 20 s); without it the
-  spawn is refused with `Denied` and one `exec-grant` refusal record (basis 4,
-  digest prefix 0).
+  lapses after Kconfig `LOGIN_GRANT_TTL_S` (default 20 s) and ends with its
+  task; without it the spawn is refused with `Denied` and one `exec-grant`
+  refusal record (basis 4, digest prefix 0). A Domain holds one grant at a
+  time. Another of its tasks can neither spend nor drop it, and may arm its own
+  only when it is gone (`NOT_READY` until then).
+- **Whose session it is.** The grant says how the person was known: a
+  credential at the console (`login`, `first_user`), a key over SSH
+  (`login_grant`), or nobody, on a console with no user. Only the first starts
+  a session clean of the data labels its starter had read, and only for a
+  program whose row or class names the principal `user`. Every other session
+  keeps them.
 
 Source: `crates/core/topology/src/builder.rs` (`TASK_VIEW_CAP`,
 `INSPECT_ADMIN_CAP`), `crates/core/ipc/src/inspect_region.rs` (`seed_mint`),
-`crates/core/syscall/src/keys.rs` (`take_login_grant`),
+`crates/core/syscall/src/keys.rs` (`take_grant`),
+`crates/core/syscall/src/exec_grant.rs` (`begin_session`),
 `crates/core/sched/src/domain.rs` (`login_grant`),
 `crates/core/caps/src/authority_policy.rs` (`AUTHORITY_TABLE`,
 `console_seed_ifaces`, `may_proceed`),

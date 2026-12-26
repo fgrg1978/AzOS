@@ -227,10 +227,18 @@ pub fn hw_init() {
     crate::estop::set_boot_done(true);
     let wdt_ms = armed_timeout_ms(azos_config::CFG_WATCHDOG_MS.load(Ordering::Relaxed));
     azos_wdt::wdt_init(wdt_ms);
-    if azos_wdt::wdt_has_hardware() {
-        kprintln!("[WDT] Hardware watchdog initialized ({} ms timeout)", wdt_ms);
-        kprintln!("[WDT] Counter = {}", azos_wdt::wdt_counter());
-    } else {
-        kprintln!("[WDT] No hardware WDT (QEMU) — software watchdog active");
+    use azos_time::watchdog::Armed;
+    match azos_time::watchdog() {
+        Armed::Hardware(ms) => {
+            kprintln!("[WDT] Hardware watchdog initialized ({} ms timeout, {} ms asked)", ms, wdt_ms);
+            kprintln!("[WDT] Counter = {}", azos_wdt::wdt_counter());
+        }
+        Armed::Simulated(ms) => {
+            azos_records::kwarn!("[WDT] No hardware WDT armed: simulated {} ms (wdt-sim), nothing resets a hung machine", ms);
+        }
+        Armed::None => {
+            azos_records::kwarn!("[WDT] No hardware WDT armed{}: only the software watchdog runs, nothing resets a hung machine",
+                if azos_wdt::wdt_has_hardware() { " (the block took no timeout)" } else { "" });
+        }
     }
 }

@@ -58,11 +58,16 @@ pub(crate) struct Screen {
     pub shown: Option<[u8; 6]>,
     /// The port named with the last code.
     pub at: Option<RootPort>,
+    /// The time told with it, ms.
+    pub left_ms: u64,
+    /// The port the screen says is locked, and for how long, ms.
+    pub locked: Option<(RootPort, u64)>,
+    pub contained: bool,
     pub challenges: u64,
 }
 
 impl Prompt for Screen {
-    fn challenge(&mut self, at: RootPort) -> Option<Code> {
+    fn challenge(&mut self, at: RootPort, left_ms: u64) -> Option<Code> {
         if !self.works {
             return None;
         }
@@ -70,13 +75,20 @@ impl Prompt for Screen {
         let code = Code::from_random(self.challenges * 7_919);
         self.shown = Some(*code.ascii());
         self.at = Some(at);
+        (self.left_ms, self.locked) = (left_ms, None);
         Some(code)
+    }
+    fn locked(&mut self, at: RootPort, left_ms: u64) {
+        (self.shown, self.locked) = (None, Some((at, left_ms)));
+    }
+    fn contained(&self) -> bool {
+        self.contained
     }
     fn on_screen(&self) -> bool {
         self.works && !self.serial
     }
     fn withdraw(&mut self) {
-        self.shown = None;
+        (self.shown, self.locked) = (None, None);
     }
 }
 

@@ -13,7 +13,7 @@ lint "board manifest" && { printf "  %-26s" "board manifest..."; if out="$(pytho
 # Every preset expands on every ISA (tools/lint/check_presets.py, about 3 s).
 if lint "presets"; then
     printf "  %-26s" "presets..."
-    if out="$(python3 tools/lint/check_presets.py 2>&1)"; then
+    if out="$(python3 tools/lint/check_presets.py 2>&1 && python3 tests/host/gate-tools-tests/test_preset_decisions.py 2>&1)"; then
         echo ok
     else
         echo FAIL; fail=1

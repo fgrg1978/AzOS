@@ -4,8 +4,7 @@
 
 use super::*;
 
-/// Is `opcode` in this build? The SQ poller and the registered buffers are Kconfig options, off by
-/// default: without them their opcodes are unknown ones.
+/// The SQ poller and registered buffers have opcodes only in builds that enable them.
 const fn built(opcode: u16) -> bool {
     match opcode {
         OP_SQPOLL_START => azos_limits::IORING_SQPOLL,

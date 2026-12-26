@@ -457,7 +457,7 @@ impl Shell {
         self.status = self.run_pipeline();
     }
 
-    /// Open a redirection, or a file `cat` reads, under the root directory.
+    /// Open a redirection, a file `cat` reads or one a program is lent, under the root directory.
     /// `p` is resolved against the working directory, then `NODE_OPENAT` uses
     /// that path with the leading `/` removed.
     fn open_redirect(&self, p: &[u8], write: bool, append: bool) -> Result<sys::Cap<sys::targets::File>, FsError> {
@@ -914,6 +914,11 @@ impl Shell {
             // The utility's directory is a strict subtree. A write grant
             // is requested only for the file-mutating image, or explicit -w.
             let folder = path::folder_rights(&image[..il], name);
+            if jailed.is_some() && image[..il] == *path::AZPKG {
+                err_line(name, b"reads the file it is given and takes no folder");
+                failure = 2;
+                break;
+            }
             if folder.is_none() {
                 jailed = None;
             }
@@ -961,6 +966,21 @@ impl Shell {
             }
             if let Some(d) = &jailed {
                 rb.role(Role::Dir, Lend::Directory(d.raw(), jail_rights));
+            }
+            let mut named = None;
+            if let Some(place) = path::file_operand(&image[..il], &words[skip..nwords]) {
+                let w = words[skip + place as usize];
+                match self.open_redirect(w, false, false) {
+                    Ok(file) => {
+                        rb.role(Role::Grant(place), Lend::Handle(file.raw()));
+                        named = Some(file);
+                    }
+                    Err(_) => {
+                        err_line(w, b"cannot open for reading");
+                        failure = 1;
+                        break;
+                    }
+                }
             }
             let mut opened: [Option<azos_abi::cap::HandleWord>; 3] = [None; 3];
             // Pipe ends this stage shares. They are not moved. The kernel counts
@@ -1118,6 +1138,9 @@ impl Shell {
             let tid = started.as_ref().map_or_else(|e| e.word(), |child| child.id as isize);
             // The child has a terminal of its own beneath ours, which closes. The folder's stays, to take the child's back (`take`).
             let folder = jailed.take().map_or(0, |d| if tid > 0 { d.into_raw() } else { 0 });
+            if let (Some(file), true) = (named.take(), tid > 0) {
+                let _ = file.into_raw();
+            }
             if let Some(t) = terminal {
                 let _ = sys::caps::close(t);
             }

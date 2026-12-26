@@ -19,6 +19,10 @@ pub enum UserFault {
     Spurious,
     /// The access is good and there is no free frame for it.
     OutOfMemory,
+    /// The access is good and its page did not stay in the cache long enough to be mapped. No frame is missing.
+    Busy,
+    /// The access is good and the Domain's own limit refused the page table it needs. The machine may have memory free.
+    OverLimit,
     No,
 }
 
@@ -32,6 +36,8 @@ pub fn handle_user_fault(space: crate::aspace::SpaceRef, fault_addr: usize, acce
             UserFault::Spurious
         }
         Err(KernelError::OutOfMemory) => UserFault::OutOfMemory,
+        Err(KernelError::Busy) => UserFault::Busy,
+        Err(KernelError::Quota) => UserFault::OverLimit,
         Err(_) => UserFault::No,
     }
 }

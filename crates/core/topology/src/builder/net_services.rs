@@ -214,9 +214,12 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 /// neither the raw board seed nor the node key reaches the one task that faces
 /// the network), the `/fat` tree to read and to keep its log in ([`FAT_KEPT`]: it lists nothing there and removes nothing),
 /// the right to start the tool image a command runs as (`TOOLBOX.ELF`; with
-/// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, see [`sshd_caps`]) and
+/// Kconfig `SSHD_COREUTIL_EXEC` also `COREUTIL.ELF`, and with `SSHD_ADMIN_TOOLS`
+/// [`SSH_ADMIN_IMAGES`], see [`sshd_caps`]) and
 /// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]) and
-/// the right to listen ([`NET_SERVE`]): it dials nobody.
+/// the right to listen ([`NET_SERVE`]): it dials nobody. Where an administrator
+/// may answer for a USB device over SSH ([`SSH_ASKS_USB`]) it also reads the public
+/// introspection region, which lists the devices that wait.
 /// `/fat` is its own directory: its log and the images it checks before a
 /// start are files there.
 ///
@@ -238,6 +241,8 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 /// the host key is not on it either. An image it
 /// rewrites still has to match the table of digests the kernel spawns by. A
 /// signed topology adds the launch grants of the images a login may run.
+///
+/// The launches of [`SSH_ADMIN_IMAGES`] come last: [`sshd_caps`] leaves them out.
 pub(super) const SSHD_CAPS: &[CapSpec] = &sshd_row::<{ SSHD_FIXED + SSHD_STARTS.len() }>(&SSHD_STARTS);
 
 /// [`SSHD_CAPS`] with the right to start `COREUTIL.ELF` and the commands no login gets without it (Kconfig `SSHD_COREUTIL_EXEC`).
@@ -245,8 +250,34 @@ pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] =
     &sshd_row::<{ SSHD_FIXED + SSHD_STARTS_COREUTIL.len() }>(&SSHD_STARTS_COREUTIL);
 
 const SSHD_FIRST: [CapSpec; 3] = [ENTROPY_READ, KEYS_SIGNER, FAT_KEPT];
-const SSHD_LAST: [CapSpec; 2] = [INSPECT_LOGINS_CAP, NET_SERVE];
-const SSHD_FIXED: usize = SSHD_FIRST.len() + SSHD_LAST.len();
+const SSHD_LAST: [CapSpec; 2 + SSH_ASKS_USB as usize] = {
+    let mut last = [INSPECT_PUBLIC_CAP; 2 + SSH_ASKS_USB as usize];
+    last[0] = INSPECT_LOGINS_CAP;
+    last[1] = NET_SERVE;
+    last
+};
+const SSHD_FIXED: usize = SSHD_FIRST.len() + SSHD_LAST.len() + SSH_ADMIN_COUNT;
+/// How many of [`SSH_ADMIN_IMAGES`] the volume carries.
+pub(super) const SSH_ADMIN_COUNT: usize = {
+    let (mut i, mut n) = (0, 0);
+    while i < SSH_ADMIN_IMAGES.len() {
+        n += SSH_ADMIN_IMAGES[i].1 as usize;
+        i += 1;
+    }
+    n
+};
+const SSH_ADMIN_LAUNCHES: [CapSpec; SSH_ADMIN_COUNT] = {
+    let mut out = [ENTROPY_READ; SSH_ADMIN_COUNT];
+    let (mut i, mut n) = (0, 0);
+    while i < SSH_ADMIN_IMAGES.len() {
+        if SSH_ADMIN_IMAGES[i].1 {
+            out[n] = launch(SSH_ADMIN_IMAGES[i].0);
+            n += 1;
+        }
+        i += 1;
+    }
+    out
+};
 const SSHD_STARTS: [CapSpec; 1 + command_count(true)] =
     caps_concat(&[launch(TASK_TOOLBOX_IMAGE)], &command_launches::<{ command_count(true) }>(true));
 const SSHD_STARTS_COREUTIL: [CapSpec; 2 + command_count(false)] = caps_concat(
@@ -255,7 +286,7 @@ const SSHD_STARTS_COREUTIL: [CapSpec; 2 + command_count(false)] = caps_concat(
 );
 
 const fn sshd_row<const N: usize>(starts: &[CapSpec<'static>]) -> [CapSpec<'static>; N] {
-    let lists: [&[CapSpec]; 3] = [&SSHD_FIRST, starts, &SSHD_LAST];
+    let lists: [&[CapSpec]; 4] = [&SSHD_FIRST, starts, &SSHD_LAST, &SSH_ADMIN_LAUNCHES];
     let mut out = [ENTROPY_READ; N];
     let (mut l, mut n) = (0, 0);
     while l < lists.len() {

@@ -210,6 +210,7 @@ impl<'q> Proxy<'q> {
                     named: d.named,
                     unlisted: d.unlisted,
                     approved: d.approved,
+                    contained: d.contained,
                 });
             }
             e.stage = if reason == Reason::Authorized && self.bridge.offer(e.claim, e.vid_pid, e.triple, e.speed_port) {

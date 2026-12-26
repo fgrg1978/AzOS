@@ -4,6 +4,7 @@
 
 use core::mem;
 
+use crate::disk::{boot_disk, BootPath};
 use crate::screen::{gop, GopInfo};
 
 pub type Status = usize;
@@ -145,6 +146,23 @@ static RNG_GUID: Guid = Guid([
     0xa5, 0xbc, 0x52, 0x31, 0xde, 0xea, 0x3d, 0x43, 0x86, 0x2e, 0xc0, 0x1c, 0xdc, 0x29, 0x1f, 0x44,
 ]);
 
+/// `EFI_LOADED_IMAGE_PROTOCOL`, up to the device the image came from.
+#[repr(C)]
+struct LoadedImage {
+    revision: u32,
+    parent: Handle,
+    system: *const SystemTable,
+    device: Handle,
+}
+
+/// `EFI_DEVICE_PATH_PROTOCOL`: the first of a run of nodes that each give their length, up to an end node.
+#[repr(C)]
+struct DevicePath([u8; 4]);
+
+/// `EFI_BLOCK_IO_PROTOCOL`. Only asked for: a device that has it is read in blocks.
+#[repr(C)]
+struct BlockIo(u64);
+
 /// The layout the firmware gives for a GUID. Private: what [`BootServices::each`] reads through it rests on the ones here.
 trait Protocol {
     const GUID: &'static Guid;
@@ -158,7 +176,21 @@ impl Protocol for PciRootBridge {
 impl Protocol for RngProtocol {
     const GUID: &'static Guid = &RNG_GUID;
 }
-
+impl Protocol for LoadedImage {
+    const GUID: &'static Guid = &Guid([
+        0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0x11, 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
+    ]);
+}
+impl Protocol for DevicePath {
+    const GUID: &'static Guid = &Guid([
+        0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
+    ]);
+}
+impl Protocol for BlockIo {
+    const GUID: &'static Guid = &Guid([
+        0x21, 0x5b, 0x4e, 0x96, 0x59, 0x64, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b,
+    ]);
+}
 impl Protocol for GraphicsOutput {
     const GUID: &'static Guid = &GRAPHICS_GUID;
 }
@@ -190,6 +222,30 @@ impl BootServices {
         }
     }
 
+    /// The interface of a protocol on `handle`, which the firmware looks up among its own, and its address, for what follows `P` in memory.
+    fn on<P: Protocol>(&self, handle: Handle) -> Option<(&P, Handle)> {
+        let mut found: Handle = core::ptr::null_mut();
+        // SAFETY: an aligned GUID and a live out-pointer; `Protocol` ties the layout to the GUID.
+        unsafe {
+            let status = (self.handle_protocol)(handle, P::GUID.0.as_ptr(), &mut found);
+            let p = found.cast::<P>();
+            if status == SUCCESS && p.is_aligned() { Some((p.as_ref()?, found)) } else { None }
+        }
+    }
+
+    /// The disk the firmware loaded `image`, this application, from. `None`: it came from no disk, or the firmware does not say.
+    pub fn boot_disk(&self, image: Handle) -> Option<BootPath> {
+        let device = self.on::<LoadedImage>(image)?.0.device;
+        if device.is_null() {
+            return None;
+        }
+        // No path reads as a node with no length, which cannot be followed.
+        let path = self.on::<DevicePath>(device).map_or(core::ptr::null_mut(), |(_, p)| p.cast::<u8>());
+        // SAFETY: the firmware's nodes, of which `boot_disk` reads none past the end node.
+        let at = |i| if path.is_null() { 0 } else { unsafe { path.add(i).read() } };
+        boot_disk(self.on::<BlockIo>(device).is_some(), at)
+    }
+
     /// `f` on every instance of a protocol, up to the first error; more than [`MAX_HANDLES`] of them is one.
     fn each<P: Protocol>(&self, mut f: impl FnMut(&P) -> Result<(), &'static str>) -> Result<(), &'static str> {
         let guid = P::GUID.0.as_ptr();
@@ -202,14 +258,7 @@ impl BootServices {
             _ => return Err("LocateHandle: an error, or more instances than this application holds"),
         }
         for &handle in handles.iter().take(size / mem::size_of::<Handle>()) {
-            let mut found: Handle = core::ptr::null_mut();
-            // SAFETY: a handle the firmware just gave and a live out-pointer; `Protocol` ties the layout to the GUID.
-            let protocol = unsafe {
-                let status = (self.handle_protocol)(handle, guid, &mut found);
-                let p = found.cast::<P>();
-                if status == SUCCESS && p.is_aligned() { p.as_ref() } else { None }
-            };
-            f(protocol.ok_or("HandleProtocol")?)?;
+            f(self.on(handle).ok_or("HandleProtocol")?.0)?;
         }
         Ok(())
     }
@@ -260,15 +309,13 @@ impl BootServices {
         true
     }
 
-    /// The segment of each PCI root bridge and the address of its resource list. One that gives none is passed over.
+    /// The segment of each PCI root bridge and the address of its resource list, 0 for one that gives none.
     pub fn root_bridges(&self, mut f: impl FnMut(u32, u64) -> Result<(), &'static str>) -> Result<(), &'static str> {
         self.each(|p: &PciRootBridge| {
             let mut resources = core::ptr::null();
             // SAFETY: the firmware's protocol, and a live out-pointer.
-            match unsafe { (p.configuration)(p, &mut resources) } {
-                SUCCESS => f(p.segment, resources as u64),
-                _ => Ok(()),
-            }
+            let answered = unsafe { (p.configuration)(p, &mut resources) } == SUCCESS;
+            f(p.segment, if answered { resources as u64 } else { 0 })
         })
     }
 }
@@ -286,6 +333,7 @@ const _: () = {
     assert!(mem::offset_of!(BootServices, locate_protocol) == 320);
     assert!(mem::offset_of!(PciRootBridge, configuration) == 136);
     assert!(mem::offset_of!(PciRootBridge, segment) == 144);
+    assert!(mem::offset_of!(LoadedImage, device) == 24);
 };
 
 /// `Err` names what is wrong.

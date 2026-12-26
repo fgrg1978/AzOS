@@ -180,6 +180,28 @@ fn late_break_keeps_write() {
     assert_eq!(late, Err(MemObjError::Busy), "the page is shared again");
 }
 
+/// A source a program maps for write is copied at once: the clone has its bytes in frames of its own.
+/// Mutant `memobj-eager-clone-blank`: the clone's frames keep the zeros they came with.
+#[test]
+fn mapped_source_is_copied() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let src = memobj_create_ref(A, 2, MemPerms::ReadWrite).expect("create");
+    let byte = |r, page| crate::addr::phys_to_virt(memobj_page_phys_ref(r, page).unwrap().unwrap()) as *mut u8;
+    for (page, fill) in [(0, 0x11), (1, 0x22)] {
+        // SAFETY: a frame of the object, which only this test reaches.
+        unsafe { core::ptr::write_bytes(byte(src, page), fill, azos_arch::PAGE_SIZE) };
+    }
+    assert_eq!(memobj_note_mapping_ref(A, src, sp(ROOT_A), VA, 2, MapAccess::RW), Ok(true));
+    let clone = memobj_clone(A, src, A, MemPerms::ReadOnly).expect("clone");
+    assert_eq!(memobj_describe_ref(clone).unwrap().cow_shared, 0, "the frames are shared with a source that is written");
+    for (page, fill) in [(0, 0x11), (1, 0x22)] {
+        assert_ne!(byte(src, page), byte(clone, page));
+        // SAFETY: the last byte of a frame of the clone.
+        assert_eq!(unsafe { *byte(clone, page).add(azos_arch::PAGE_SIZE - 1) }, fill, "page {page}");
+    }
+}
+
 /// A break that another thread's overtook answers success: the page is the object's alone, in the frame the other gave it.
 /// Mutant `memobj-lost-break-busy`: a writer is told to try again for a page it may write.
 #[test]
@@ -684,4 +706,22 @@ fn bad_frame_finds_every_holder() {
     expected.sort_unstable();
     assert_eq!(both, expected, "the object and its view");
     assert!(holders(base + 130 * page).is_empty(), "the frame after the object");
+}
+
+static LET_IN: AtomicU32 = AtomicU32::new(0);
+
+/// A walk for a bad frame looks at 64 pages in one hold of the table's lock, and between two holds others get it.
+/// Mutant `memobj-bad-frame-one-hold`: an object is looked at whole in one hold.
+#[test]
+fn bad_frame_walk_lets_go() {
+    let _g = setup();
+    azos_sched::shim_set_current(A, 0x1000);
+    let (obj, base) = memobj_create_kernel(65, &MemSpec::contig(MemPerms::ReadOnly, false)).expect("kernel object");
+    for (page, let_in) in [(63, 0), (64, 1)] {
+        LET_IN.store(0, Ordering::Relaxed);
+        *super::super::share::LET_GO.lock() = Some(|| LET_IN.store(MEMOBJS.try_lock().is_some().into(), Ordering::Relaxed));
+        let (found, n) = memobj_holding_frame(base + page * azos_arch::PAGE_SIZE);
+        *super::super::share::LET_GO.lock() = None;
+        assert_eq!((&found[..n], LET_IN.load(Ordering::Relaxed)), (&[obj][..], let_in), "page {page}");
+    }
 }

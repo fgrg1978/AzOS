@@ -16,6 +16,10 @@ use azos_devif::outcome::{GONE, NO_RESOURCE};
 /// Class, subclass and protocol of a keyboard that works without its report descriptor.
 const BOOT_KEYBOARD: (u8, u8, u8) = (3, 1, 1);
 
+pub(super) fn is_keyboard(i: &InterfaceDesc) -> bool {
+    (i.class, i.subclass, i.protocol) == BOOT_KEYBOARD
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Standing {
     /// The signed rows decide.
@@ -28,7 +32,7 @@ pub enum Standing {
     /// Until it leaves its port or is reset.
     Approved { by: u32 },
     Refused,
-    /// The machine has no other keyboard and can show a code: its keyboard goes to the gate that asks for it ([`crate::confirm`]).
+    /// The machine has no other keyboard, or is contained, and can show a code: its keyboard goes to the gate that asks for it ([`crate::confirm`]).
     OnlyKeyboard,
 }
 
@@ -74,6 +78,11 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.can_ask = can_ask;
     }
 
+    /// Whether the machine is contained. Said before each [`Usb::service`]. No administrator can answer then, so a keyboard that waits is asked for the code, also beside another keyboard.
+    pub fn set_contained(&mut self, contained: bool) {
+        self.contained = contained;
+    }
+
     /// The name of `d` in [`Usb::answer`].
     pub fn claim_of(&self, d: &Device) -> Claim {
         self.claim_on(d.slot, WHOLE_DEVICE, d.generation)
@@ -116,7 +125,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             self.tell_gone(reg, &d);
             self.reap_pipes(slot);
             let generation = self.next_generation(slot);
-            self.devices[slot as usize - 1] = Some(Device { generation, standing: Standing::Waiting, owner: Default::default(), watchers: Default::default(), before: None, idle: 0, ..d });
+            self.devices[slot as usize - 1] = Some(Device { generation, standing: Standing::Waiting, owner: Default::default(), watchers: Default::default(), undriven: 0, before: None, stayed: false, idle: 0, ..d });
             self.bind_classes(reg, slot);
         }
     }
@@ -125,9 +134,9 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.admission.asks(d.root_port, d.desc.vendor, d.desc.product, i.class)
     }
 
-    /// Whether `d` is the keyboard of a machine that has none and can ask it for a code. Where it cannot, or did in vain, `d` waits like any other device.
+    /// Whether `d` is the keyboard of a machine that has none, or is contained, and can ask it for a code. Where it cannot, or did in vain, `d` waits like any other device.
     fn only_keyboard(&self, d: &Device) -> bool {
-        !self.keyboard && self.can_ask && !d.unanswered && d.config.interfaces().iter().any(|i| (i.class, i.subclass, i.protocol) == BOOT_KEYBOARD && self.asks_about(d, i))
+        (!self.keyboard || self.contained) && self.can_ask && !d.unanswered && d.config.interfaces().iter().any(|i| is_keyboard(i) && self.asks_about(d, i))
     }
 
     fn must_wait(&self, d: &Device) -> bool {
@@ -186,7 +195,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         match d.standing {
             _ if !matches!(rows, Reason::NoRow | Reason::NoRows) => rows,
             Standing::Approved { .. } => Reason::Approved,
-            Standing::OnlyKeyboard if (i.class, i.subclass, i.protocol) == BOOT_KEYBOARD => Reason::OnlyKeyboard,
+            Standing::OnlyKeyboard if is_keyboard(i) => Reason::OnlyKeyboard,
             _ => rows,
         }
     }

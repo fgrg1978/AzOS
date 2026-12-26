@@ -10,11 +10,11 @@
 # the same commit (python3 tools/lint/unsafe_budget.py --update); a growth needs
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
-crates/core/caps	5	0	1	0	0	43
-crates/core/syscall	21	1	1	0	0	36
+crates/core/caps	5	0	0	0	0	24
+crates/core/syscall	15	1	1	0	0	24
 userspace/tests/abichild	22	1	2	2	0	-
 userspace/tests/abitest	33	0	0	1	0	-
-userspace/tests/captest	20	1	1	1	0	-
-userspace/tests/hello	5	0	0	1	0	-
-userspace/tests/syscall_test	10	5	0	1	0	-
+userspace/tests/captest	14	1	1	1	0	-
+userspace/tests/hello	4	0	0	2	0	-
+userspace/tests/syscall_test	9	5	0	2	0	-
 userspace/tests/uhello	1	0	0	1	0	-

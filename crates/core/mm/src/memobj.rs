@@ -14,7 +14,7 @@ use crate::pager::{PageBacking, PageIoError, PageKey, NO_LEASE};
 #[path = "memobj/holder.rs"]
 mod holder;
 pub use holder::{memobj_paged_frame_mapped_ref, memobj_publish_leaf_ref, memobj_publish_shared_leaf_ref};
-use holder::{end_write_mapping_locked, mark_ended_locked, note_mapping_locked, take_ended_locked, take_mapping_locked, take_mapping_root_locked, take_mapping_written_locked};
+use holder::{mark_ended_locked, note_mapping_locked, take_ended_locked, take_mapping_locked, take_mapping_root_locked, take_mapping_written_locked};
 #[path = "memobj/containment.rs"]
 mod containment;
 #[path = "memobj/lost.rs"]
@@ -26,7 +26,7 @@ mod dirty;
 pub use dirty::{set_dirty_hook, DirtyHook};
 #[path = "memobj/table.rs"]
 mod table;
-use table::{disown, grow, owned_in, set_owner, taken, Objects};
+use table::{disown, grow, more_free_than, owned_in, set_owner, taken, Objects};
 #[path = "memobj/page_map.rs"]
 mod page_map;
 use page_map::{heap_bytes, runs, Mark, PageMap, Spare, Tail, RUN};
@@ -81,6 +81,9 @@ const _: () = assert!(
 
 /// Most MemObjs system-wide (Kconfig `MAX_MEMOBJS`). The headers are made as they are needed.
 pub const MAX_MEMOBJS: usize = azos_limits::MAX_MEMOBJS as usize;
+
+/// Places of the table only a Domain that owns no object may take, and the kernel for itself (Kconfig `MEMOBJ_RESERVED_SLOTS`).
+pub const MEMOBJ_RESERVED: usize = azos_limits::MEMOBJ_RESERVED_SLOTS as usize;
 
 /// Most pages of one object (Kconfig `MM_MEMOBJ_MAX_PAGES`).
 pub const MAX_MEMOBJ_PAGES: usize = azos_limits::MM_MEMOBJ_MAX_PAGES as usize;
@@ -164,6 +167,15 @@ impl MemSpec {
     }
 }
 
+/// How an object counts in a Domain's account of borrowed memory ([`payer`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Loan {
+    None,
+    Held,
+    /// Held for the references the Domain keeps or took again. It gave others away, and the loan follows them with its last one.
+    Given,
+}
+
 /// Who holds references to one region. A release can return only what this
 /// holder took: a bare count let any caller free frames under live PTEs.
 #[derive(Clone, Copy)]
@@ -204,18 +216,17 @@ pub struct MemHolder {
     pub building: bool,
     /// The leaves in flight are writable.
     pub build_write: bool,
-    /// The object counts in this Domain's account of borrowed memory ([`payer`]).
-    pub borrows: bool,
+    pub loan: Loan,
     /// The reference came by a MOVE from the owner: the Domain owns the object once it takes it.
     pub gift: bool,
-    /// References of the buffers this Domain registered with a ring ([`memobj_buffer_pin`]). They stay when it unmaps, releases or
-    /// moves the object, and what it pays or borrows stays with them.
+    /// References of the buffers this Domain registered with a ring ([`memobj_buffer_pin`]) and of the clones it is making. They stay
+    /// when it unmaps, releases or moves the object, what it pays or borrows stays with them, and nothing is mapped by them.
     pub kept: u32,
 }
 
 impl MemHolder {
     pub const fn empty() -> Self {
-        Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, map_lease: NO_LEASE, ends: 0, building: false, build_write: false, borrows: false, gift: false, kept: 0 }
+        Self { key: 0, refs: 0, map_va: 0, map_pages: 0, map_off: 0, pinned: false, map_space: None, map_write: false, map_max_write: false, map_lease: NO_LEASE, ends: 0, building: false, build_write: false, loan: Loan::None, gift: false, kept: 0 }
     }
 
     /// Does this holder have more than `kept` allows: a reference without `READ`,
@@ -272,7 +283,13 @@ impl MemHolder {
         }
     }
 
-    /// References that go only with the Domain, or with the ring they are for.
+    /// A reference a thread of the Domain may map by, or give back.
+    #[inline]
+    fn has_own(&self) -> bool {
+        self.refs > self.kept
+    }
+
+    /// References that go only with the Domain, or with the ring or the clone they are for.
     #[inline]
     fn stays(&self) -> u32 {
         u32::from(self.pinned) + self.kept
@@ -367,9 +384,13 @@ pub struct MemObj {
     paged: Option<PagedState>,
     /// [`ATTR_VOLATILE`] only: whether reclaim may take the frames. `Held` otherwise.
     purge: PurgeState,
+    /// Clones that have counted some of the frames and not yet all ([`share::clone_begin`]).
+    sharing: u32,
     /// A fault was told to wait for a booking ([`ObjLook::Wait`]); only then does
     /// the end of the booking wake ([`booking_ended`]).
     booking_waited: bool,
+    /// It took one of the [`MEMOBJ_RESERVED`] places.
+    reserved: bool,
 }
 
 /// Where a volatile object stands. Always `Held` without [`ATTR_VOLATILE`].
@@ -448,7 +469,9 @@ impl MemObj {
             ident: 0,
             paged: None,
             purge: PurgeState::Held,
+            sharing: 0,
             booking_waited: false,
+            reserved: false,
         }
     }
 }
@@ -989,13 +1012,31 @@ pub fn memobj_create_kernel_view(r: u32, first: usize, count: usize, perms: MemP
     view
 }
 
-/// A free slot that is not mid-sweep: `Quota` when the Domain has its share, else
-/// `Full` when there is none. Counted under the lock that claims: a check before
-/// the lock would let two threads both pass.
-fn room(regions: &MemObjTable, owner_key: u32) -> Result<usize, MemObjError> {
+/// May Domain `owner_key` have one more object: `Quota` when it has its share, `Full` when only the [`MEMOBJ_RESERVED`] places are
+/// left and it has something already. A page-cache window (`cached`) gets none of those, or the cache would fill them.
+///
+/// Mutants `memobj-reserve-for-all`, `memobj-reserve-for-the-cache`.
+fn admitted(regions: &MemObjTable, owner_key: u32, cached: bool) -> Result<(), MemObjError> {
     if !has_owner_capacity(regions, owner_key, 0) {
-        return Err(refused(MemObjError::Quota));
+        return Err(MemObjError::Quota);
     }
+    let kernels = owner_key == MEMOBJ_KERNEL_OWNER;
+    let first = || if kernels { !cached } else { owns_nothing(regions, owner_key) };
+    if more_free_than(&regions.next_gen, MEMOBJ_RESERVED) || first() { Ok(()) } else { Err(MemObjError::Full) }
+}
+
+/// Domain `key` owns no object and maps no file window, nor does a copy its forks made. What it owned before an exec counts too.
+///
+/// Mutant `memobj-reserve-per-exec`.
+fn owns_nothing(regions: &MemObjTable, key: u32) -> bool {
+    let share = share_of(key);
+    owned_in(share) + windows_in(regions, share) == 0 && !table::owns_any(key)
+}
+
+/// A free slot that is not mid-sweep, for a Domain that is [`admitted`]; else `Full` when there is none. Counted under the lock
+/// that claims: a check before the lock would let two threads both pass.
+fn room(regions: &MemObjTable, owner_key: u32, cached: bool) -> Result<usize, MemObjError> {
+    admitted(regions, owner_key, cached).map_err(refused)?;
     free_slot(regions).ok_or(refused(MemObjError::Full))
 }
 
@@ -1004,18 +1045,22 @@ fn free_slot(regions: &MemObjTable) -> Option<usize> {
     (0..regions.len()).find(|&i| !taken(i) && regions.next_gen[i] != 0)
 }
 
-/// [`room`], making headers while the table can grow, then ending idle page-cache windows while it is full. A Domain past its
-/// share gets neither, and a kernel owner may be where it cannot wait. No lock held.
+/// [`room`], making headers while the table can grow, then ending idle page-cache windows while there is no place for the Domain.
+/// One past its share gets neither, and a kernel owner may be where it cannot wait. No lock held.
 fn make_room(owner_key: u32) -> Result<(), MemObjError> {
     for _ in 0..2 * MAX_MEMOBJS {
-        {
+        let may = {
             let regions = MEMOBJS.lock();
-            if free_slot(&regions).is_some() || !has_owner_capacity(&regions, owner_key, 0) {
-                return room(&regions, owner_key).map(|_| ());
+            let may = admitted(&regions, owner_key, false);
+            if may.is_ok() && free_slot(&regions).is_some() {
+                return Ok(());
             }
-        }
-        if grow() {
-            continue;
+            may
+        };
+        match may {
+            Ok(()) if grow() => continue,
+            Err(MemObjError::Quota) => return Err(refused(MemObjError::Quota)),
+            _ => {}
         }
         // Canary `memobj-create-no-reap-canary`: the idle windows stay and the create is refused.
         if owner_key == MEMOBJ_KERNEL_OWNER
@@ -1100,16 +1145,17 @@ fn claim_slot(
     charge_key: u32,
     paged: Option<PagedState>,
 ) -> Result<u32, MemObjError> {
+    let cached = paged.is_some();
     // A pass more after this call's own wrap sweep, and after the table grew.
     for _ in 0..3 {
         let mut regions = MEMOBJS.lock();
 
         // `active` is set before the lock drops, so two creates cannot claim one slot.
         // A slot this call marked mid-sweep is not one of them.
-        let slot = match room(&regions, owner_key) {
+        let slot = match room(&regions, owner_key, cached) {
             Ok(slot) => slot,
             Err(e) => {
-                let grows = has_owner_capacity(&regions, owner_key, 0);
+                let grows = admitted(&regions, owner_key, cached).is_ok();
                 drop(regions);
                 if grows && grow() {
                     continue;
@@ -1130,6 +1176,7 @@ fn claim_slot(
             }
         };
         regions.next_gen[slot] = gen + 1;
+        regions[slot].reserved = !more_free_than(&regions.next_gen, MEMOBJ_RESERVED);
         regions[slot].active = true;
         regions[slot].generation = gen;
 

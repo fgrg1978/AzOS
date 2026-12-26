@@ -20,7 +20,7 @@ mod policy;
 
 use azos_libsys as sys;
 use sys::roles::Role;
-use sys::dev::{EnergyPolicyCall, PowerCall};
+use sys::dev::{EnergyPolicyCall, PowerCall, SensorCall};
 use azos_devif::powermon::Record;
 use azos_power::*;
 use devices::{Change, Class, DeviceLink, Grant, Tracked, MAX_DEVICES};
@@ -99,13 +99,24 @@ impl PowerPolicy for Kernel {
 struct Device {
     ep: sys::dev::Ep,
     class: Class,
+    /// When its driver must have answered, ns ([`answer_by`]).
+    until: u64,
+}
+
+fn now_ns() -> u64 {
+    devices::now_ns(sys::vdso_now_ns(), sys::uptime_ecall)
+}
+
+/// The end of a wait for a driver that starts now.
+fn answer_by() -> u64 {
+    devices::answer_by(now_ns())
 }
 
 type Client = sys::dev::power::DevicePowerClient<sys::dev::Ep>;
 
 impl Device {
     fn client(&self) -> Client {
-        Client::new(self.ep)
+        Client::new(self.ep).with_deadline(self.until)
     }
 }
 
@@ -120,7 +131,7 @@ fn open_devices() -> [Option<Device>; MAX_DEVICES] {
         put_num(Role::Log, false, excess as u64);
         put(Role::Log, b" device(s) past POWER_DEVICES are not managed\n");
     }
-    held.map(|g| g.map(|Grant { handle, class }| Device { ep: sys::dev::Ep(handle), class }))
+    held.map(|g| g.map(|Grant { handle, class }| Device { ep: sys::dev::Ep(handle), class, until: 0 }))
 }
 
 /// The name its driver gives, or the class and the slot while no driver answers.
@@ -291,12 +302,43 @@ fn apply_plan(k: &mut Kernel, base: Preset, level: u8, levels: &Levels, machine:
     o
 }
 
-fn poll_devices(tracked: &mut [Tracked; MAX_DEVICES], devs: &mut [Option<Device>; MAX_DEVICES], preset: Preset, level: u8) {
-    for (i, (dev, t)) in devs.iter_mut().zip(tracked.iter_mut()).enumerate() {
-        let Some(dev) = dev else { continue };
+/// The machine's power key, as the service last read it.
+struct Key {
+    seen: u64,
+}
+
+impl Key {
+    /// Answer a press since the last look. The outcome of the reading.
+    fn look(&mut self, k: &mut Kernel) -> u32 {
+        let answer = k.policy.state(POLICY_STATE_POWER_KEY as u32);
+        let code = answer.as_ref().map_or(sys::dev::outcome::NO_SERVER, |o| o.code);
+        let presses = word(answer);
+        if policy::key_pressed(self.seen, presses) {
+            put(Role::Out, b"[power] power key: powering off\n");
+            let _ = k.c.shutdown();
+            put(Role::Out, b"[power] the power-off was refused\n");
+        }
+        self.seen = presses;
+        code
+    }
+}
+
+fn poll_devices(
+    k: &mut Kernel,
+    key: &mut Key,
+    tracked: &mut [Tracked; MAX_DEVICES],
+    devs: &mut [Option<Device>; MAX_DEVICES],
+    preset: Preset,
+    level: u8,
+) {
+    let mut before = |dev: &mut Device| {
+        key.look(k);
+        dev.until = answer_by();
+    };
+    devices::poll_all(devs, tracked, &mut before, |i, dev, t| {
         let who = *dev;
         t.poll(dev, devices::idle_ms_at(preset, who.class, level), &mut |c| log_change(i, &who, c));
-    }
+    });
 }
 
 const SENSOR_POWER: u32 = sys::SENSOR_INSTANCE_POWER as u32;
@@ -304,8 +346,8 @@ const SENSOR_POWER: u32 = sys::SENSOR_INSTANCE_POWER as u32;
 /// The monitor's record, if it is one to act on now.
 fn read_sample() -> Option<Record> {
     let ep = sys::dev::lookup(sys::dev::key::SENSOR, SENSOR_POWER)?;
-    let s = sys::dev::sensor_read(ep, &mut []).ok()?;
-    Record::current(&s, sys::vdso_now_ns(), battery::MAX_AGE_NS)
+    let s = sys::dev::value(sys::dev::SensorClient::new(sys::dev::Ep(ep)).with_deadline(answer_by()).read()).ok()?;
+    Record::current(&s, now_ns(), battery::MAX_AGE_NS)
 }
 
 fn log_change(index: usize, dev: &Device, c: Change) {
@@ -394,6 +436,8 @@ fn apply_cmd(serve: bool) -> i32 {
         return usage();
     }
     let mut k = Kernel::new();
+    // Before any driver is asked: a press while the devices are set up counts too.
+    let mut key = Key { seen: k.state(POLICY_STATE_POWER_KEY as u32) };
     let preset = match preset_from(&k, sys::arg(2), serve) {
         Ok(p) => p,
         Err(code) => return code,
@@ -413,28 +457,19 @@ fn apply_cmd(serve: bool) -> i32 {
     let mut reserve = false;
     let mut tracked = [Tracked::new(); MAX_DEVICES];
     let mut devs = open_devices();
-    poll_devices(&mut tracked, &mut devs, policy::preset_at(preset, level), level);
+    poll_devices(&mut k, &mut key, &mut tracked, &mut devs, policy::preset_at(preset, level), level);
     // Re-apply when another client changes the policy. The period alone does not.
     let signatures = |k: &Kernel| (policy::signature(k), machine.as_ref().map(|m| policy::budget_signature(k, m)));
     let mut sig = signatures(&k);
-    let mut key = k.state(POLICY_STATE_POWER_KEY as u32);
     let mut denials = policy::Denials::default();
     // Background QoS, so a row that enables timer slack may wake us late.
     let _ = sys::sched::qos(sys::sched::Qos::Background);
     loop {
         sys::sleep(SERVE_PERIOD_MS);
-        let answer = k.policy.state(POLICY_STATE_POWER_KEY as u32);
-        if denials.enough(answer.as_ref().map_or(sys::dev::outcome::NO_SERVER, |o| o.code)) {
+        if denials.enough(key.look(&mut k)) {
             put(Role::Log, b"power: this row may not use the energypolicy endpoint, stopping\n");
             return 0;
         }
-        let presses = word(answer);
-        if policy::key_pressed(key, presses) {
-            put(Role::Out, b"[power] power key: powering off\n");
-            let _ = k.c.shutdown();
-            put(Role::Out, b"[power] the power-off was refused\n");
-        }
-        key = presses;
         // Battery first. The level from this report has to cover the rest of the pass.
         let next = watch_battery(&mut k, &rows, &mut est, level, &mut reserve);
         if next != level {
@@ -447,7 +482,7 @@ fn apply_cmd(serve: bool) -> i32 {
                 sig = signatures(&k);
             }
         }
-        poll_devices(&mut tracked, &mut devs, policy::preset_at(preset, level), level);
+        poll_devices(&mut k, &mut key, &mut tracked, &mut devs, policy::preset_at(preset, level), level);
         if o.no_model {
             continue;
         }
@@ -480,6 +515,12 @@ fn state_cmd() -> i32 {
         }
         w != WORD_ERR
     };
+    let watchdog_word = k.state(POLICY_STATE_WATCHDOG as u32);
+    if watchdog_word != WORD_ERR {
+        put_str(Role::Out, policy::watchdog_name(watchdog_word));
+        put_num(Role::Out, false, watchdog_word & 0xFFFF_FFFF);
+        put(Role::Out, b"\n");
+    }
     if !line("mode", POLICY_STATE_MODE, false) {
         put(Role::Log, b"power: the kernel refused or has no energy policy\n");
         return 1;
@@ -529,9 +570,10 @@ fn devices_cmd() -> i32 {
         return usage();
     }
     let mut any = false;
-    for (i, dev) in open_devices().iter().enumerate() {
+    for (i, dev) in open_devices().iter_mut().enumerate() {
         let Some(dev) = dev else { continue };
         any = true;
+        dev.until = answer_by();
         let state = sys::dev::value(sys::dev::power::DevicePowerCall::state(&dev.client()));
         put_device(Role::Out, i, dev);
         put(Role::Out, match state {

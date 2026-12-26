@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What accepted keyboards type while a code is on the trusted screen (`crates/drivers/input/src/vouch.rs`).
 
-use super::vouch::{digits, Pause, PAUSE_MS, Question, Verdict, Vouch};
+use super::vouch::{digits, Pause, PAUSE_MS, Question, Verdict, Vouch, TRIED_DIGITS};
 use azos_input_wire::event::{BTN_LEFT, BTN_RIGHT, EV_KEY, EV_REL, KEY_A, KEY_LEFTALT, KEY_RIGHTCTRL};
 
 const KEY_4: u16 = 5;
@@ -86,6 +86,26 @@ fn chorded_code_answers_yes() {
         q.heard(*d, i % 2 == 0);
     }
     assert_eq!(q.verdict(0), Verdict::Waiting, "half of it each way");
+}
+
+/// A device that types does not get to try the codes: after three of them the question is over, and it says that somebody tried.
+/// **Mutants** `question-tries-unlimited`, `question-try-untold`: red.
+#[test]
+fn wrong_codes_end_question() {
+    let mut q = Question::new(*b"407177", 1000);
+    (0..100).for_each(|_| q.heard(b'1', false));
+    assert!(!q.tried() && q.verdict(0) == Verdict::Waiting, "what programs get is no answer");
+    for n in 1..TRIED_DIGITS {
+        q.heard(b'1', true);
+        assert!(q.tried() && q.verdict(0) == Verdict::Waiting, "{n}");
+    }
+    q.heard(b'1', true);
+    assert_eq!(q.verdict(0), Verdict::No);
+    let mut q = Question::new(*b"407177", 1000);
+    b"111111222222407177".iter().for_each(|&d| q.heard(d, true));
+    assert_eq!(q.verdict(0), Verdict::Yes, "the third one is right");
+    let kernel = include_str!("../../../../kernel/src/boot/install_target.rs");
+    assert!(kernel.contains("u.question.tried());") && kernel.contains("    if tried || !matches!(about, About::SafeMode) {\n        about.pause().lock().answered(yes, now);"));
 }
 
 /// Mutation: drop the doubling, or the reset after a yes.

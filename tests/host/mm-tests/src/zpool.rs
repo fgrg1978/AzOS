@@ -571,16 +571,43 @@ fn a_replaced_entry_has_a_new_generation_and_a_fork_keeps_its_sources() {
     assert!(pool.gen_of(1, 0).is_some());
 }
 
+/// A removal between two steps moves entries back in the index, some to where the walk has been: it goes on until the Domain that
+/// left has no page. Mutant `pool-one-pass`.
+#[test]
+fn takeover_finds_moved_entries() {
+    for obj in 1..=64 {
+        let mut pool = Dense::new(Heap::new());
+        for pg in 0..16 {
+            pool.insert_fill(1, obj, pg, 7).unwrap();
+            pool.insert_fill(0, obj + 1000, pg, 7).unwrap();
+        }
+        pool.payer_leaves(1, 0);
+        let (mut at, mut n) = (Some(0), 0u64);
+        while let Some(i) = at {
+            at = pool.take_over(i, 1);
+            if n % 4 == 3 && n < 64 {
+                pool.remove(obj + 1000, n / 4);
+            }
+            n += 1;
+            assert!(n < 1000, "object {obj}: it never ends");
+        }
+        assert_eq!((pool.pages_of(1), pool.charged(1)), (0, 0), "object {obj}");
+        pool.remove_obj(obj);
+        pool.remove_obj(obj + 1000);
+        assert_eq!((pool.pages_of(0), pool.charged(0)), (0, 0), "object {obj}");
+    }
+}
+
 #[test]
 fn the_kconfig_cost_lines_are_the_size_of_the_tables() {
     // MM_ZPOOL_ENTRIES says 88 B per entry (a 32 B entry in twice as many
     // slots, a 24 B blob record), MM_ZPOOL_SEGMENTS 24 B per segment and
-    // MM_ZPOOL_DOMAIN_KIB 8 B per Domain slot; what is left is a few counters.
+    // MM_ZPOOL_DOMAIN_KIB 12 B per Domain slot; what is left is a few counters.
     type Edge = Pool<Heap, 2048, 4096, 64, 64, SEG, 0>;
-    let fixed = std::mem::size_of::<Edge>() - (88 * 2048 + 24 * 64 + 8 * 64);
+    let fixed = std::mem::size_of::<Edge>() - (88 * 2048 + 24 * 64 + 12 * 64);
     assert!(fixed < 128, "{fixed} bytes of fixed state");
     type Embedded = Pool<Heap, 256, 512, 16, 32, SEG, 0>;
-    assert_eq!(std::mem::size_of::<Embedded>() - fixed, 88 * 256 + 24 * 16 + 8 * 32);
+    assert_eq!(std::mem::size_of::<Embedded>() - fixed, 88 * 256 + 24 * 16 + 12 * 32);
 }
 
 /// **Same-filled pages cost quota.** One owner storing zero pages is stopped by
@@ -608,6 +635,7 @@ fn same_page_charged_owner_limited() {
     pool.set_quota(0, 0);
     assert_eq!(store(&mut pool, 0, 1, 0, &zero), Ok(0));
     assert_eq!(pool.charged(0), 40, "a replaced key is not charged twice");
+    assert_eq!((pool.pages_of(0), pool.pages_of(1)), (5, 11), "nor counted twice");
     assert!(pool.remove(1, 0));
     assert_eq!(pool.charged(0), 32);
     assert_eq!(pool.remove_obj(1), 4);

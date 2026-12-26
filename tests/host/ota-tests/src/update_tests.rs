@@ -173,6 +173,10 @@ struct Mem {
     corrupt: Option<Vec<u8>>,
     /// The steps the requester's Domain is held from (`Store::may_apply`).
     held: Vec<Apply>,
+    /// The hardware floor is lost, and nobody allowed an update.
+    floorless: bool,
+    /// The sets `floor_admits` was asked about.
+    judged: Vec<crate::floor::Update>,
     /// The entry of any directory from which its listing fails.
     unlisted_from: Option<usize>,
     /// Every question `may_apply` was asked, in order.
@@ -212,6 +216,11 @@ impl Store for Mem {
     fn may_apply(&mut self, step: Apply, slot: u8) -> bool {
         self.asked.push((step, slot));
         !self.held.contains(&step)
+    }
+
+    fn floor_admits(&mut self, set: &Verified) -> bool {
+        self.judged.push(crate::floor::Update::system(set.fw_version, set.id));
+        !self.floorless
     }
 
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
@@ -643,6 +652,7 @@ fn a_kernel_signature_that_does_not_verify_is_refused_at_staging_and_switch() {
     let rows = [
         ("another key, naming its own id", sidecar(&other, RsigKind::Kernel, 2, &k, k.len())),
         ("the trusted key over other bytes of the same size", sidecar(&signer(), RsigKind::Kernel, 2, &elsewhere, k.len())),
+        ("the trusted key for the recovery slot", sidecar(&signer(), RsigKind::Recovery, 2, &k, k.len())),
         ("the trusted key for a livepatch", sidecar(&signer(), RsigKind::Livepatch, 2, &k, k.len())),
     ];
     for (what, bytes) in rows {
@@ -977,6 +987,25 @@ fn a_crash_at_any_point_of_the_switch_leaves_the_boot_record_alone() {
         let v = do_switch(&mut st, meta).unwrap_or_else(|e| panic!("switch again after crash at {k}: {e:?}"));
         assert_eq!(v.sec_epoch, 4);
     }
+}
+
+/// With the hardware floor lost a set is put before a person once it is verified and admitted, under its own version, and
+/// before any byte of it goes where the boot looks. A set that is refused anyway asks nobody.
+/// **Mutants** `floor-loss-switch-unasked`, `floor-loss-switch-asks-late`: red.
+#[test]
+fn verified_set_waits_for_yes() {
+    let mut st = Mem { floorless: true, ..Mem::default() };
+    do_stage(&mut st, &spec(4, 7), BootMeta::default()).expect("stage");
+    let before = st.file("/fat/KERN_B.BIN").cloned();
+    assert_eq!(do_switch(&mut st, BootMeta::default()).unwrap_err(), SwitchError::FloorUnknown);
+    assert_eq!(st.file("/fat/KERN_B.BIN").cloned(), before, "nothing was promoted");
+    st.floorless = false;
+    let v = do_switch(&mut st, BootMeta::default()).expect("after the yes");
+    let asked = std::mem::take(&mut st.judged);
+    assert_eq!(asked, [crate::floor::Update::system(v.fw_version, v.id); 2]);
+    assert_eq!((asked[0].kind, asked[0].version), (crate::floor::Kind::System, v.fw_version));
+    let floor = BootMeta { min_sec_epoch: v.sec_epoch + 1, ..BootMeta::default() };
+    assert!(do_switch(&mut st, floor).is_err() && st.judged.is_empty(), "below the volume's floor");
 }
 
 #[test]

@@ -10,3 +10,4 @@ sched_core	3	declared-task budget per period, due set, unbook check, analysis in
 sched_core	4	L2: module and device contracts, IRQ time and removal of take_row, topology floor and launch changes (+24 -1 ~1)
 sched_core	4	starts_here: a task that books for itself is charged from the booking on (+1 -0 ~0)
 sched_core	5	block L: hwbus and topology lose the Linux driver classes and the C library's image; devif drops the blank disk's place; sched_core says what a leaving booking still owes; drv_api names a disk by a tag (+7 -0 ~1)
+sched_core	5	block 22: the RAM map's reach, a real-time caller lends its band, too many inference clients refused (+2 -0 ~0)

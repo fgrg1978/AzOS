@@ -5,19 +5,19 @@
 
 use crate::effect_gate::{
     self, Class, Effect, Refusal, Standing, Timing, Why, ENDED_GONE, ENDED_REISSUED, KIND_CLOCK, KIND_CONFIG_WRITE,
-    KIND_ESC, KIND_MOTOR, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_OUTPUT, KIND_PAYLOAD, KIND_RT_TIME,
+    KIND_ESC, KIND_MACHINE_POWER, KIND_MOTOR, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_OUTPUT, KIND_PAYLOAD, KIND_RT_TIME,
     KIND_STORAGE_DELETE,
 };
 use crate::logger::logger_ring_len;
 use crate::standing::{standing, Tasks};
 use crate::tests::fresh;
-use azos_common::envelope::{ConfigOp, DeleteOp, DestClass, OtaOp};
+use azos_common::envelope::{ConfigOp, DeleteOp, DestClass, OtaOp, PowerOp};
 use azos_decision::{Rule, Verdict};
 use std::cell::Cell;
 use std::sync::{Mutex, MutexGuard};
 
 /// The mildest effect of each kind. A level of `slow` lets every one of the row kinds but the update through.
-const KINDS: [(u8, u16, u32); 10] = [
+const KINDS: [(u8, u16, u32); 11] = [
     (KIND_CONFIG_WRITE, ConfigOp::Tune as u16, 0),
     (KIND_OTA_APPLY, OtaOp::Stage as u16, 0),
     (KIND_NET_EGRESS, 53, DestClass::Link as u32),
@@ -28,6 +28,7 @@ const KINDS: [(u8, u16, u32); 10] = [
     (KIND_ESC, 0, 1),
     (KIND_CLOCK, 0, 0),
     (KIND_OUTPUT, 0, 1),
+    (KIND_MACHINE_POWER, PowerOp::Suspend as u16, 0),
 ];
 
 const PROGRAM: u32 = 41;

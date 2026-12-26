@@ -1027,9 +1027,10 @@ _REPO = {}
 
 
 def _cached(name, build):
-    if name not in _REPO:
-        _REPO[name] = build()
-    return _REPO[name]
+    key = ROOT, name
+    if key not in _REPO:
+        _REPO[key] = build()
+    return _REPO[key]
 
 
 def locate(line):
@@ -2119,8 +2120,8 @@ def self_test():
         "kernel/marker.sh": "printf '%s\\n' 'shell # marker' # \"shell comment marker\"\n",
     }
     with patch.dict(_REPO), patch(__name__ + "._read", side_effect=sources.__getitem__):
-        _REPO.pop("src", None)
-        _REPO["files"] = (list(sources), set(sources), set(), set())
+        _REPO.pop((ROOT, "src"), None)
+        _REPO[ROOT, "files"] = (list(sources), set(sources), set(), set())
         for marker, path in [
             ("doc comment marker", None),
             ("nested comment marker", None),

@@ -12,7 +12,11 @@ pub mod console_defer;
 
 pub mod console_rx;
 
+mod hold;
+
 mod rx_queue;
+
+mod tx_ring;
 
 pub mod ratelimit;
 

@@ -31,7 +31,7 @@ pub struct SpawnPrepared {
     stack: usize,
     /// Where the stack ends: the seed slot is just below it.
     stack_top: usize,
-    relro: (usize, usize),
+    relro: azos_mm::image_frames::SealedPages,
     zero: (usize, usize),
     wide_va: bool,
     startup_pages: usize,
@@ -196,6 +196,8 @@ pub enum SpawnError {
     BadImage,
     /// Built for an ABI this kernel does not serve.
     Abi,
+    /// Built for this ABI before a program held the word for its vDSO: the launch says so by its name.
+    OldBuild,
     /// Compiled for ISA features this machine does not give ring 3.
     Isa,
     /// A native image asks for a dynamic linker.
@@ -212,6 +214,7 @@ impl From<crate::process::LoadError> for SpawnError {
     fn from(e: crate::process::LoadError) -> Self {
         match e {
             crate::process::LoadError::Abi(_) => SpawnError::Abi,
+            crate::process::LoadError::OldBuild => SpawnError::OldBuild,
             crate::process::LoadError::Isa(_) => SpawnError::Isa,
             crate::process::LoadError::Interp => SpawnError::Interp,
             crate::process::LoadError::ForeignInterp => SpawnError::ForeignInterp,
@@ -323,18 +326,19 @@ pub fn spawn_prepare(
         vmm::destroy_user_pagetable(user_pt);
         return Err(SpawnError::NoMemory);
     };
-    if !crate::process::seal_relro(space, &ctx) {
-        azos_records::kwarn!("[SPAWN] REFUSED: {} -- its RELRO range could not be sealed", name);
-        azos_mm::aspace::destroy(space);
-        return Err(SpawnError::BadImage);
-    }
-    crate::process::open_high_area(space, &ctx, mem.wide_va);
-    // A native child finds its vDSO through its startup block, so it moves only when the caller writes one.
+    // An image without the ABI note finds its vDSO through its startup block, so it moves only when the caller writes one.
     let vdso_base = if startup_block && !linux {
         crate::aslr_draw::vdso_base_for(user_pt)
     } else {
         azos_abi::vdso::VDSO_USER_BASE
     };
+    if let Err(why) = crate::process::seal_relro(space, &ctx, vdso_base) {
+        let said = if why == crate::process::LoadError::OldBuild { crate::process::OLD_BUILD } else { "its read-only data could not be sealed" };
+        azos_records::kwarn!("[SPAWN] REFUSED: {} -- {}", name, said);
+        azos_mm::aspace::destroy(space);
+        return Err(why.into());
+    }
+    crate::process::open_high_area(space, &ctx, mem.wide_va);
     let Some(built) = crate::process::map_vdso(space, vdso_base) else {
         azos_mm::aspace::destroy(space);
         return Err(SpawnError::BadImage);

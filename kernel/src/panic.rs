@@ -197,21 +197,16 @@ fn panic(info: &PanicInfo) -> ! {
     }
     let in_pstore = crate::pstore::panic_record(entry());
 
-    let crashes = azos_wdt::crash_counter_increment();
-    azos_console::uart::puts("[PANIC] Crash counter = ");
-    let mut cbuf = [0u8; 10];
-    azos_console::uart::puts(fmt_u32(crashes, &mut cbuf));
-    if azos_wdt::crash_counter_is_boot_loop() {
-        azos_console::uart::puts(" [BOOT LOOP DETECTED — safe mode on next boot]\n");
-    } else {
-        azos_console::uart::puts("\n");
-    }
+    count_crash();
 
     // Call chain when `PROFILER` is on, on the raw console like the lines above.
     crate::prof::backtrace();
 
     // Release the console before the crash log. That write blocks on FAT32/VFS locks a CPU that did not park may hold while it waits for the console. What follows is best-effort.
     azos_console::uart::console_release_panic_owner();
+
+    #[cfg(feature = "panic-splice-smoke")]
+    crate::smokes::panic_splice_smoke::line_after_claim();
 
     write_crash_log(in_pstore);
 
@@ -251,6 +246,25 @@ fn finish(delay_ms: u32) -> ! {
 
     loop {
         azos_arch::ARCH.wait_for_interrupt();
+    }
+}
+
+/// This boot is in the crash counter: a halt after a panic is the same crash.
+static COUNTED: AtomicBool = AtomicBool::new(false);
+
+/// Raise the crash counter once per boot and print it.
+fn count_crash() {
+    if COUNTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let crashes = azos_wdt::crash_counter_increment();
+    azos_console::uart::puts("[PANIC] Crash counter = ");
+    let mut cbuf = [0u8; 10];
+    azos_console::uart::puts(fmt_u32(crashes, &mut cbuf));
+    if azos_wdt::crash_counter_is_boot_loop() {
+        azos_console::uart::puts(" [BOOT LOOP DETECTED — safe mode on next boot]\n");
+    } else {
+        azos_console::uart::puts("\n");
     }
 }
 
@@ -325,12 +339,25 @@ pub(crate) fn halt_begin() {
     azos_console::uart::console_bypass_for_halt();
     // A fresh line: a parked CPU may have left a partial one on the wire.
     azos_console::uart::puts("\n");
+    halt_record(hart);
+}
+
+/// A halt's line in the RAM record, for the next boot's `/fat/CRASH.LOG`. Before the report, so a fault inside the report still leaves it.
+/// Its own buffer: after a panic released the console, [`CRASH_BUF`] may still be on its way to the file.
+#[inline(never)]
+fn halt_record(hart: usize) {
+    if canary!("halt-record-skip") {
+        return;
+    }
+    let mut buf = [0u8; CRASH_ENTRY_MAX];
+    let n = azos_recovery::panicmsg::halt_entry(&mut buf, azos_time::now(), hart, azos_sched::current_task_name(), refused_frees());
+    crate::pstore::panic_record(&buf[..n]);
 }
 
 /// [`halt_begin`]'s [`Stopped`]: `want`, `parked`, and 1 once set. Only the CPU that owns the console writes it. Every other halting CPU parks.
 static HALT_STOP: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// `[PANIC] other CPUs parked: <n>/<m>` after a halt's report, the same line as a panic report, so one reader serves both. Nothing when quiesce was off.
+/// `[PANIC] other CPUs parked: <n>/<m>` after a halt's report, the same line as a panic report, so one reader serves both, and none when quiesce was off. Then the crash counter.
 #[inline(never)]
 pub(crate) fn halt_report() {
     // The call chain of the fatal trap (Kconfig `PROFILER`; nothing otherwise).
@@ -342,6 +369,8 @@ pub(crate) fn halt_report() {
         }
         .report();
     }
+    // Last: a reader of the log takes this line for the end of a report.
+    count_crash();
 }
 
 /// Other online CPUs [`quiesce`] asked to stop, and which parked within `PANIC_STOP_WAIT_US`. Bit = CPU id.
@@ -410,7 +439,7 @@ fn quiesce(hart: usize) -> Option<Stopped> {
 }
 
 /// Park the culprit and keep the machine running, in its own task context. The predicate proved it holds no `SpinLock` or `Mutex`, with interrupts on and outside any interrupt handler, so this may print through the ordinary console and block on the filesystem.
-/// Not done here, on purpose: the global panic flag, the actuator stop, `console_enter_bypass` (global and permanent), the crash counter (boot-loop detection counts resets only), and the trace dump.
+/// Not done here, on purpose: the global panic flag, the actuator stop, `console_enter_bypass` (global and permanent), the crash counter (boot-loop detection counts what ends a boot), and the trace dump.
 fn contain(info: &PanicInfo, hart: usize, tid: u32) -> ! {
     let task_name = azos_sched::current_task_name();
     azos_records::kconsoleln!("[PANIC] policy=contain verdict=contain task={} tid={} hart={}",

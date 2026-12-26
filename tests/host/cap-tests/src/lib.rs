@@ -147,6 +147,10 @@ mod cap_store_tests {
         include!("sweep_kept.rs");
     }
 
+    mod reuse {
+        include!("reuse.rs");
+    }
+
     mod message_handle {
         include!("message_handle.rs");
     }

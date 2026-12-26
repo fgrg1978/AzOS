@@ -80,14 +80,17 @@ pub struct SpanTable<const N: usize> {
     spans: [Option<(usize, usize, SpanKind)>; N],
     /// A range had no entry: no task's window can be checked against it.
     cut: bool,
+    /// The kernel's ranges that had no entry, as the one that spans them all.
+    lost: Option<(usize, usize, SpanKind)>,
 }
 
 impl<const N: usize> SpanTable<N> {
     pub const fn new() -> Self {
-        SpanTable { spans: [None; N], cut: false }
+        SpanTable { spans: [None; N], cut: false, lost: None }
     }
 
-    /// Record `[start, end)`. Ranges of one kind that touch share an entry. `false` when the table is full.
+    /// Record `[start, end)`. Ranges of one kind that touch share an entry. `false` when the table is full: a range of the
+    /// kernel's is kept clear of every register window all the same ([`Self::lost()`]).
     pub fn note(&mut self, kind: SpanKind, start: usize, end: usize) -> bool {
         if start >= end {
             return true;
@@ -104,12 +107,21 @@ impl<const N: usize> SpanTable<N> {
             *s = Some((lo, hi, kind));
         }
         self.cut |= !kept;
+        if !kept && kind == SpanKind::Kernel {
+            let (a, b, _) = self.lost.unwrap_or((lo, hi, kind));
+            self.lost = Some((lo.min(a), hi.max(b), kind));
+        }
         kept
+    }
+
+    /// What spans the kernel's ranges that had no entry.
+    pub fn lost(&self) -> Option<(usize, usize)> {
+        self.lost.map(|(a, b, _)| (a, b))
     }
 
     /// Why the ranges refuse a window of `kind` over `[lo, hi)`.
     pub fn refusal(&self, kind: WindowKind, lo: usize, hi: usize) -> Option<DeviceWindowRefusal> {
-        let over = |want: SpanKind| self.spans.iter().flatten().any(|&(a, b, k)| k == want && a < hi && lo < b);
+        let over = |want: SpanKind| self.spans.iter().chain([&self.lost]).flatten().any(|&(a, b, k)| k == want && a < hi && lo < b);
         match kind {
             WindowKind::Pixels => None,
             _ if over(SpanKind::Kernel) => Some(DeviceWindowRefusal::KernelImage),
@@ -181,7 +193,13 @@ pub fn noted_memory() -> impl Iterator<Item = (u64, u64)> {
     spans.into_iter().flatten().filter(|s| s.2 == SpanKind::Memory).map(|(a, b, _)| (a as u64, (b - a) as u64))
 }
 
-/// `[start, end)` is memory the kernel keeps for itself outside the allocator.
+/// [`SpanTable::lost()`] of the recorded ranges.
+pub fn lost_kernel_span() -> Option<(usize, usize)> {
+    SPANS.lock().lost()
+}
+
+/// `[start, end)` is memory the kernel keeps for itself outside the allocator. The boot says which had no entry
+/// ([`lost_kernel_span`]).
 pub fn note_kernel_span(start: usize, end: usize) {
     note_span(SpanKind::Kernel, start, end);
 }

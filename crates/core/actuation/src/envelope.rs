@@ -8,8 +8,8 @@ use azos_topology::EffectKind;
 use azos_common::envelope::Ask;
 
 use crate::effect_gate::{
-    self, Class, Effect, Standing, ENVELOPE_FULL, KIND_CONFIG_WRITE, KIND_NET_EGRESS, KIND_OTA_APPLY, KIND_RT_TIME,
-    KIND_STORAGE_DELETE,
+    self, Class, Effect, Standing, ENVELOPE_FULL, KIND_CONFIG_WRITE, KIND_MACHINE_POWER, KIND_NET_EGRESS, KIND_OTA_APPLY,
+    KIND_RT_TIME, KIND_STORAGE_DELETE,
 };
 use crate::standing::{self, Tasks};
 
@@ -85,8 +85,7 @@ fn egress_gate(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
     let ok = effect_gate::record(&e).is_ok();
     if ok && azos_records::SECURITY {
         // Rate-cap share is the owner's root Domain. A gone task is `NONE`.
-        let domain = azos_sched::idx_for_tid(owner)
-            .map_or(azos_sched::domain::NONE, |i| azos_sched::domain::root_of(azos_sched::task_domain(i)));
+        let domain = azos_sched::domain::root_of(azos_sched::domain_of_tid(owner));
         azos_decision::record_keyed(
             azos_decision::Rule::EnvelopeEgress,
             azos_decision::Verdict::Admit,
@@ -117,10 +116,14 @@ fn ask_gate(ask: Ask) -> bool {
             a0: slot as u32,
             a1: 0,
         },
-        Ask::RtTime { tid, density_ppm } => {
+        Ask::RtTime { tid, density_ppm } | Ask::RtTimeDry { tid, density_ppm } => {
             Effect { kind: KIND_RT_TIME, class: Class::Reversible, subject: 0, tid, a0: density_ppm, a1: 0 }
         }
+        Ask::Power { op, tid } => Effect { kind: KIND_MACHINE_POWER, class: Class::Reversible, subject: op as u16, tid, a0: 0, a1: 0 },
     };
+    if matches!(ask, Ask::RtTimeDry { .. }) {
+        return effect_gate::dry_run(&e, &effect_gate::Timing::NONE).why.is_none();
+    }
     effect_gate::record(&e).is_ok()
 }
 

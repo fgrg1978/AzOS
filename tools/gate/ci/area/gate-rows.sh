@@ -327,6 +327,12 @@ preset_cell_config() {
             && sed "s/^CONFIG_KEYSTORE_TPM_POLICY_KEY=\"\"\$/CONFIG_KEYSTORE_TPM_POLICY_KEY=\"$key\"/" "$cfg" >"$cfg.key" \
             && mv "$cfg.key" "$cfg" || { PRESET_WHY="no TEST key for the TPM approval"; return 1; }
     fi
+    # USH_PRESET_SET=<CONFIG_X=n>: one option turned off by hand on the preset.
+    if [ -n "${USH_PRESET_SET:-}" ]; then
+        echo "$USH_PRESET_SET" >>"$cfg"
+        (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) && ! grep -q "^${USH_PRESET_SET%%=*}=" "$cfg" \
+            || { PRESET_WHY="$USH_PRESET_SET did not survive in $cfg"; return 1; }
+    fi
     case "$preset" in
         desktop|server|ia|laptop)
             if ! grep -qx 'CONFIG_USERLAND_NATIVE=y' "$cfg" || ! grep -qx 'CONFIG_CONSOLE_PROGRAM_SH=y' "$cfg" ||
@@ -419,8 +425,6 @@ hyp_mon_blob() { # hyp_mon_blob <variant-feature|""> [extra-feature]  -> builds 
     AZOS_OUT="$AZOS_OUT" logged bash "$REPO_ROOT/tools/build/hyp_mon.sh" aarch64 "$out" "$feat"
 }
 
-otae2e_free_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-
 # volume_vm <riscv64|aarch64|x86_64> <kernel> <disk>: VOLUME_VM, the command that boots the volume. -no-reboot: a crash ends QEMU.
 volume_vm() {
     case "$1" in
@@ -441,7 +445,7 @@ otae2e_qemu() {
     for try in 1 2 3; do
         netargs=()
         if [ -n "$net" ]; then
-            OTAE2E_PORT="$(otae2e_free_port)"
+            OTAE2E_PORT="$(free_tcp_port)"
             netargs=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${OTAE2E_PORT}-:8080" -device virtio-net-device,netdev=net0)
         fi
         volume_vm "$isa" "$kernel" "$disk"
@@ -864,7 +868,7 @@ host_canary_row() { # <label> <suite: tests/host/<suite>, or a repo path> <featu
 
 # System suspend's freezer and wake sets (Kconfig SUSPEND_FREEZER): a generic
 # QEMU cell of <isa> with suspend to idle on, or as the defconfig has it (off).
-suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64]
+suspend_host_cfg() { # suspend_host_cfg <file> <y|n> [isa: riscv64|aarch64|x86_64]
     cp "${REPO_ROOT}/config/defconfigs/generic-sbc-${3:-riscv64}-dev+qemu+linux+gui.config" "$1"
     [ "$2" = y ] && printf 'CONFIG_ENERGY=y\nCONFIG_SYSTEM_SUSPEND=y\nCONFIG_SUSPEND_FREEZER=y\nCONFIG_SUSPEND_TO_IDLE=y\n' >>"$1"
     (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) \

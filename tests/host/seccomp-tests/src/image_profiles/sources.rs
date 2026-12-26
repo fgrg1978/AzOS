@@ -21,6 +21,7 @@ pub(super) const LIBSYS: &[&str] = &[
     include_str!("../../../../../crates/core/rt-core/src/trap.rs"),
     include_str!("../../../../../crates/core/rt-core/src/checked.rs"),
     include_str!("../../../../../crates/core/libsys/src/task_page.rs"),
+    include_str!("../../../../../crates/core/libsys/src/pi_word.rs"),
     // The foreign-ABI calls (`azos_lx_sys::NAME(..)`), followed as libsys's own.
     include_str!("../../../../../userspace/lib/lx-sys/src/lib.rs"),
 ];
@@ -51,10 +52,10 @@ pub(super) const LIBSYS_MODULES: &[(&str, &str)] = &[
     ("time", include_str!("../../../../../crates/core/libsys/src/time.rs")),
 ];
 /// Modules with issuing code. Most are followed through LIBSYS_MODULES;
-/// dev, pipe, rand and utest have explicit reach. The private lock and
-/// rv32 modules expose their API at the root.
+/// dev, pipe, rand and utest have explicit reach. The private lock,
+/// pi_word and rv32 modules expose their API at the root.
 pub(super) const TYPED_MODULES: &[&str] = &[
-    "caps", "dev", "device", "domain", "fs", "futex", "input_map", "ipc", "lock", "mem", "module", "net", "pi", "pipe",
+    "caps", "dev", "device", "domain", "fs", "futex", "input_map", "ipc", "lock", "mem", "module", "net", "pi", "pi_word", "pipe",
     "port", "posix", "rand", "ring", "roles", "rv32", "sched", "swap", "thread", "time", "utest",
 ];
 pub(super) const NON_ISSUING_MODULES: &[&str] = &[
@@ -183,6 +184,10 @@ pub(super) const DEV_REACH: &[(&str, &[&str])] = &[
     ("i2c_transfer", &["SYS_IPC_CALL", "SYS_MO_CREATE", "SYS_MO_MAP", "SYS_MO_UNMAP"]),
     ("keys_login_grant", &["SYS_IPC_CALL"]),
     ("keys_login_drop", &["SYS_IPC_CALL"]),
+    // An administrator's answer about a USB device: the grant and the answer.
+    ("keys_device_answer", &["SYS_IPC_CALL"]),
+    // The grant, and the passphrase of an administrator for one order.
+    ("keys_login_confirm", &["SYS_IPC_CALL"]),
     // A sensor reading and the vDSO bind go over the v2 call too (the
     // reply is a five-word sample, past the register form).
     ("sensor_read", &["SYS_IPC_CALL"]),
@@ -625,6 +630,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/tests/abitest/src/memory.rs"),
         src!("userspace/tests/abitest/src/net.rs"),
         src!("userspace/tests/abitest/src/process.rs"),
+        src!("userspace/tests/abitest/src/ring_checks.rs"),
         src!("userspace/tests/abitest/src/syscall_entry.rs"),
         src!("userspace/tests/abitest/src/sysret.rs"),
         src!("userspace/tests/abitest/src/threads.rs"),
@@ -811,7 +817,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/audiod/src/server.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
         src!("userspace/lib/srv/src/sys/mod.rs"),
-        src!("userspace/lib/srv/src/sys/calls.rs"),
+        src!("userspace/lib/srv/src/sys/port.rs"),
     ]),
     // The PTP daemon: its loop, its NIC queue (the rings, the attach, the
     // kick, the wait), and the engine, codec and helpers beside it (which

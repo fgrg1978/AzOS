@@ -198,7 +198,7 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
 
     /// What became of unit `unit` of `m` since the last turn, said on the console.
     fn report(&self, usb: &mut dyn Controllers, m: &Msc<'q, M, C>, unit: u8) -> Event {
-        let (state, id, caps, medium_gen, claim, queue) = (m.unit_state(unit), m.unit_identity(unit), m.unit_caps(unit), m.unit_medium_gen(unit), m.claim(), m.queue());
+        let (state, id, caps, medium_gen, claim, queue) = (m.unit_state(unit), m.unit_identity(unit), m.unit_caps(unit), m.unit_medium_gen(unit), m.claim(), m.unit_queue(unit));
         let medium_moved = self.medium_gen.swap(medium_gen, Ordering::AcqRel) != medium_gen;
         let code = state_code(state);
         let was = self.shown.swap(code, Ordering::AcqRel);
@@ -251,10 +251,14 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
         self.rq.flush(self, owner)
     }
 
-    /// Queue a flush, and leave the wait to [`UsbDisk::flushed`]: several disks flush side by side.
-    pub fn start_flush(&self, owner: u32) -> Result<Ticket, Failure> {
+    /// Queue a flush, and leave the wait to [`UsbDisk::flushed`]: several disks flush side by side. `None`: nothing was written to the medium there,
+    /// which was never taken into use ([`UsbDisk::accept`]), or there is none.
+    pub fn start_flush(&self, owner: u32) -> Option<Result<Ticket, Failure>> {
+        if !(self.ready() && self.on(|m, unit| self.serves(m, unit))) {
+            return None;
+        }
         // SAFETY: a flush has no buffer.
-        unsafe { self.rq.submit(self, &BlockRequest::flush(owner), core::ptr::null_mut()) }
+        Some(unsafe { self.rq.submit(self, &BlockRequest::flush(owner), core::ptr::null_mut()) })
     }
 
     pub fn flushed(&self, t: Ticket) -> Result<(), Failure> {
@@ -269,9 +273,9 @@ impl<'q, M: Memory + Send, C: Clock + Send> UsbDisk<'q, M, C> {
         self.on(|m, unit| m.unit_is_quiet(unit))
     }
 
-    /// The disk stopped answering, and which one it is.
+    /// The disk in use stopped answering, and which one it is.
     pub fn unanswered(&self) -> Option<Identity> {
-        self.on(|m, unit| if m.unit_state(unit) == State::Failed(Fail::Timeout) { m.unit_identity(unit) } else { None })
+        self.on(|m, unit| if self.serves(m, unit) && m.unit_state(unit) == State::Failed(Fail::Timeout) { m.unit_identity(unit) } else { None })
     }
 }
 

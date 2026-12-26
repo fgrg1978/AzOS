@@ -33,7 +33,8 @@ pub fn available_parallelism() -> usize {
 /// Default thread stack, in bytes.
 pub const DEFAULT_STACK: usize = config::SDK_THREAD_STACK_KB * 1024;
 
-static REG: Registry = Registry::new(alloc::malloc_shared, alloc::free_shared);
+// SAFETY: the two ends of the shared heap.
+static REG: Registry = unsafe { Registry::new(alloc::malloc_shared, alloc::free_shared) };
 
 /// An address on the calling thread's stack.
 #[inline(always)]
@@ -119,7 +120,7 @@ pub fn adopt_main(sp0: usize) {
 /// A started thread: its stack, exit word, function, and the `Cap<Thread>` from create.
 /// Drop closes that handle.
 pub struct Thread {
-    ctl: *mut Ctl,
+    body: Body,
     handle: azos_abi::cap::HandleWord,
 }
 
@@ -134,10 +135,39 @@ struct Ctl {
     /// The kernel clears this and wakes the futex when the thread is gone.
     ctid: AtomicU32,
     slot: usize,
-    stack: usize,
-    stack_len: usize,
     f: unsafe extern "C" fn(usize),
     arg: usize,
+}
+
+/// The stack `mem::map` gave a thread, and its control block: null until `spawn` has written it.
+struct Body {
+    stack: usize,
+    len: usize,
+    ctl: *mut Ctl,
+}
+
+impl Body {
+    /// The exit word. Not 0 while a thread may stand on the stack.
+    fn ctid(&self) -> Option<&AtomicU32> {
+        // SAFETY: null, or the block `spawn` wrote, which lives until the drop.
+        unsafe { self.ctl.as_ref() }.map(|ctl| &ctl.ctid)
+    }
+}
+
+impl Drop for Body {
+    /// A finished thread returns its stack. One still running keeps it, because it
+    /// stands on that stack. That is what a detach costs.
+    fn drop(&mut self) {
+        if self.ctid().is_some_and(|word| word.load(Ordering::Acquire) != 0) {
+            return;
+        }
+        // SAFETY: its thread has ended, or none was started on it.
+        unsafe { mem::unmap(self.stack, self.len) };
+        if !self.ctl.is_null() {
+            // SAFETY: `spawn` made the block with this size, and its thread no longer reads it.
+            unsafe { alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>()) };
+        }
+    }
 }
 
 extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
@@ -161,23 +191,16 @@ extern "C" fn trampoline(_zero: u64, _sp: u64, arg: u64) -> ! {
 pub unsafe fn spawn(stack: usize, f: unsafe extern "C" fn(usize), arg: usize) -> Result<Thread, Status> {
     let Some(len) = mem::page_up(if stack == 0 { DEFAULT_STACK } else { stack }) else { return Err(Status::NoMemory) };
     let Some(base) = mem::map(len) else { return Err(Status::NoMemory) };
+    let mut body = Body { stack: base, len, ctl: ptr::null_mut() };
+    let Some(slot) = REG.claim(base, len) else { return Err(Status::Again) };
     let ctl = alloc::malloc_shared(core::mem::size_of::<Ctl>(), core::mem::align_of::<Ctl>()) as *mut Ctl;
     if ctl.is_null() {
-        // SAFETY: the new stack has no running thread.
-        unsafe { mem::unmap(base, len) };
+        REG.release(slot);
         return Err(Status::NoMemory);
     }
-    let Some(slot) = REG.claim(base, len) else {
-        // SAFETY: the block made above; no thread was given it.
-        unsafe { alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>()) };
-        // SAFETY: the new stack has no running thread.
-        unsafe { mem::unmap(base, len) };
-        return Err(Status::Again);
-    };
     // SAFETY: fresh memory of the right size and alignment.
-    unsafe {
-        ctl.write(Ctl { ctid: AtomicU32::new(1), slot, stack: base, stack_len: len, f, arg });
-    }
+    unsafe { ctl.write(Ctl { ctid: AtomicU32::new(1), slot, f, arg }) };
+    body.ctl = ctl;
     let top = (base + len) & !15;
     // SAFETY: a plain call; the entry is `trampoline`, which never returns.
     let r = unsafe {
@@ -193,13 +216,13 @@ pub unsafe fn spawn(stack: usize, f: unsafe extern "C" fn(usize), arg: usize) ->
         )
     };
     match sys::answer(r).and_then(|h| if h == 0 { Err(Status::Refused) } else { Ok(h) }) {
-        Ok(handle) => Ok(Thread { ctl, handle }),
+        Ok(handle) => Ok(Thread { body, handle }),
         Err(e) => {
+            // No thread was started: the slot goes back before the stack it names.
             REG.release(slot);
-            // SAFETY: the block made above; the thread that was to have it did not start.
-            unsafe { alloc::free_shared(ctl as *mut u8, core::mem::size_of::<Ctl>()) };
-            // SAFETY: the new stack has no running thread.
-            unsafe { mem::unmap(base, len) };
+            if let Some(word) = body.ctid() {
+                word.store(0, Ordering::Release);
+            }
             Err(e)
         }
     }
@@ -208,8 +231,7 @@ pub unsafe fn spawn(stack: usize, f: unsafe extern "C" fn(usize), arg: usize) ->
 impl Thread {
     /// Wait until the thread ends, then unmap its stack.
     pub fn join(self) {
-        // SAFETY: `ctl` is valid until `release` frees it.
-        let ctid = unsafe { &(*self.ctl).ctid };
+        let Some(ctid) = self.body.ctid() else { return };
         loop {
             let v = ctid.load(Ordering::Acquire);
             if v == 0 {
@@ -222,20 +244,8 @@ impl Thread {
 }
 
 impl Drop for Thread {
-    /// A finished thread returns its stack. One still running keeps it, because it
-    /// stands on that stack. That is what a detach costs.
     fn drop(&mut self) {
         // SAFETY: a plain call; closing the handle does not stop the thread.
         unsafe { sys::syscall6(SYS_CAP_CLOSE, self.handle as u64, 0, 0, 0, 0, 0) };
-        // SAFETY: `ctl` is valid until freed here.
-        if unsafe { (*self.ctl).ctid.load(Ordering::Acquire) } != 0 {
-            return;
-        }
-        // SAFETY: the thread is gone; nothing else points at the block.
-        let (stack, len) = unsafe { ((*self.ctl).stack, (*self.ctl).stack_len) };
-        // SAFETY: its thread has ended.
-        unsafe { mem::unmap(stack, len) };
-        // SAFETY: `spawn` made the block with this size, and its thread has ended.
-        unsafe { alloc::free_shared(self.ctl as *mut u8, core::mem::size_of::<Ctl>()) };
     }
 }

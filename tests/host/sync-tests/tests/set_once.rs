@@ -17,7 +17,7 @@ impl Hook for Seven {
 static SEVEN: Seven = Seven;
 static OTHER: Seven = Seven;
 
-/// **Canary.** Reading before the put answers nothing; after it, the object put. Dropping the READY store makes the second assert fail.
+/// **Canary** `set-once-never-open`. Reading before the put answers nothing; after it, the object put. A put that does not open the cell fails the second assert.
 #[test]
 fn reads_none_until_put() {
     let cell: SetOnce<&'static dyn Hook> = SetOnce::new();

@@ -135,6 +135,44 @@ fn submitted_drive_keeps_its_label() {
     }
 }
 
+/// An exec by a thread gives the leader the thread's scope. What the leader had read, in a request or off a socket, holds
+/// for what it had published.
+/// **Mutants** `exec-sheds-silently`, `exec-sheds-request-only`.
+#[test]
+fn exec_keeps_published_label() {
+    if !label::ENABLED { return; }
+    const OWNER: u32 = 49;
+    const THREAD: u32 = 0x7c1f_0003;
+    let _g = serial();
+    let (_s, pt) = ring3_as(OWNER);
+    azos_sched::shim_bind_domain(OWNER, 7);
+    let _thread = bound(THREAD, SLOT + 1);
+    let _scene = agent_scene();
+    let ep = grant_ep(OWNER, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
+    let (cap, _va, ring) = create(pt);
+    let had: [(&str, fn()); 2] = [
+        ("a request", || label::enter(OWNER, LABEL_AGENT)),
+        ("a socket", || label::read(OWNER, LABEL_AGENT)),
+    ];
+
+    for (what, then) in had {
+        unsafe {
+            then();
+            queue_speed(ring, ep, 0, 30);
+            label::carry(SLOT + 1, SLOT);
+            assert_eq!(label::outgoing(OWNER, 0), 0, "the new image holds the old one's scope");
+            assert_eq!(submit_queued(cap, ring).len(), 1);
+            assert_eq!(outcome(ring, 0), REFUSED, "a drive ordered on the data of {what} ran clean after an exec");
+            assert_eq!(labels_seen(), vec![LABEL_AGENT]);
+
+            queue_speed(ring, ep, 0, 30);
+            assert_eq!(submit_queued(cap, ring).len(), 1);
+            assert_eq!(outcome(ring, 0), OK, "the queue ran empty, and the label stayed");
+            assert_eq!(labels_seen(), vec![0]);
+        }
+    }
+}
+
 /// The ring is the process's and the scope the thread's: what any thread works on, went on from or ended with holds for
 /// what it may have published.
 /// **Mutants** `ring-threads-unread`, `ring-thread-shed-lost`, `ending-thread-sheds-nothing`,
@@ -157,6 +195,8 @@ fn thread_drive_keeps_agent_label() {
     let _joined = Joined;
     azos_sched::group::shim_join_group(THREAD, owner);
     let _scene = agent_scene();
+    // What the thread reads is its own, so that nothing but the thread marks the entry.
+    label::set_threads_apart(owner, true);
     let ep = grant_ep(owner, azos_devif::key::MOTOR, 0, CapPerms::RW, 0);
     let ends: [(&str, fn()); 3] = [
         ("still serves the agent", || {}),

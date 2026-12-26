@@ -55,9 +55,14 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
 
 Rights in the table: `R` read, `W` write, `X` exec, `RW`, and `+transfer` for a grant
 that may be lent; on a directory, the letters of its classes ([storage.md](storage.md#directory-capabilities-and-capdir-namespaces)). `ROOT_RO` is a directory capability on `/` with `lr`, the root beneath
-which a program opens its files; it names files and changes none. Only a row whose
-program opens the paths a user types or a POSIX program names holds it, and the row
-gives that reason. Every other row holds the one directory its program reads, its own
+which a program opens its files; it names files and changes none. Only the rows the
+rule `root-directory-named-rows` lists hold it, each with its reason
+([static-topology.md](design/static-topology.md)): `SH.ELF`, `COREUTIL.ELF`,
+`TOOLBOX.ELF`, `CAT.ELF`, `UUTILS.ELF`, `RG.ELF`, `FD.ELF` and `KIBI.ELF`, which open
+the paths a person types, and `autorun`. A topology that grants `/` to another row is
+refused. A program can get one file instead: the shell opens the file a command names
+and lends it under its place in the command line (`Role::Grant`), as it does with the
+package of `azpkg install FILE`. Every other row holds the one directory its program reads, its own
 directory (`libsys::fs::own_dir`: the only tree it holds, or the only one that
 changes nothing, with the trees it changes beneath it), and opens its files beneath that;
 nothing above it is reachable. A row's scratch, `/tmp/<IMAGE>`, is
@@ -82,7 +87,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `NAMESD.ELF` | `userspace/services/namesd` | with the native shell session | `endpoint.names` (`Names`) | | R `endpoint.names`, W+transfer `endpoint.term`, W+transfer `endpoint.vmctl` (with Kconfig `HV`), R+M `MemObj inspect.names` |
 | `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`), RM `MemObj inspect.public` (with `LOGIND.ELF`'s row and `USB_APPROVE`) |
 | `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, `/fat` and `/tmp/SH` (its scratch) `lracwdt`, `tasks` view, `/` `lrt` (it resolves every path the user types); imports `term` |
-| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, R `sensor.9` and `sensor.11` to `sensor.15` (`sensors`), RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
+| `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, R `sensor.9` and `sensor.11` to `sensor.15` (`sensors`), RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`; under `CONSOLE_LOCKDOWN` only that one, with `CONSOLE_LOGIN_SOUND`, for a person who logged in), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
 | `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | `/fat` and `/tmp/COREUTIL` `lracwd` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
 | `EXT4D.ELF` | `userspace/services/ext4d` | by its row (`start`), with Kconfig `FS_EXT4_RING3` | `Dir` and `Node` on `endpoint.ext4` | | `READ` on its partition (`block.gpt.<GUID>`), `READ` and `WRITE` with transfer on `endpoint.ext4`, RW `MemObj fs.share`; see [storage.md](storage.md#ext4-served-from-ring-3) |
 | `POWER.ELF` | `userspace/services/power` | by the shell; as `power serve` with Kconfig `POWER_SERVICE_START` | nothing | `power`, `energypolicy` | RW `power`, RW `energypolicy`, R `sensor.9`, X `endpoint.pm-io-gpio`, and `endpoint.pm-monitor-ina` and `endpoint.pm-io-rng` where the INA219 and the virtio-rng drivers have a ring-3 row (the drivers' `DevicePower`) |
@@ -96,19 +101,19 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `COMPSRV.ELF` | `userspace/services/compositor` | with Kconfig `COMPOSITOR` | `endpoint.compositor` (`Compositor`) | `display.0`, `endpoint.input` (trusted), `endpoint.decisions` | R+W+transfer `endpoint.compositor` (R serves it; W+transfer is the source of its windows' rights), RWX `display.0`, WX `endpoint.input` (the kernel badges it as the trusted surface's), W `endpoint.decisions` (where `DECISD.ELF` runs) |
 | `WHY.ELF` | `userspace/services/why` | by the shell | nothing | `endpoint.decisions`, `endpoint.rpc-decisions` | W both, R `entropy`, `/fat` `r` (its own directory: the crash dumps on the volume), R+M `MemObj inspect.public` (Kconfig `INSPECT`, not under `CONSOLE_LOCKDOWN`) |
 | `PKGD.ELF` | `userspace/services/pkgd` | every hardware class but embedded, with Kconfig `BOOT_SLOTS` | `endpoint.packages` (`Packages`) | `ota`, a pinned HTTPS source (a TCP socket, by its seccomp profile) | R `endpoint.packages`, `/fat/PKG` `racwd`, R `ota`, R `entropy`, `/fat` `lr` (its own directory: the signed topology it judges a package against; `/fat/PKG` beneath it is the one it changes there), and with Kconfig `PKG_VOLUME` `/pkg` `lracwd`, the package volume |
-| `AZPKG.ELF` | `userspace/services/azpkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `ROOT_RO` (it opens the package file the user names) |
+| `AZPKG.ELF` | `userspace/services/azpkg` | by the shell | nothing | `endpoint.packages` | W `endpoint.packages`, `/fat` `r` (its own directory); the shell lends it the package file the user names, from any folder or volume, and over SSH, where nobody lends it one, the file has to be in `/fat` |
 | `RPCSRV.ELF` | `userspace/services/rpcsrv` | with Kconfig `RPC_PEER_NODE` set | `endpoint.rpc-*` proxies | the real endpoints it exports | R `endpoint.rpc-decisions`, W+transfer `endpoint.decisions` (export-only: the kernel's sticky badge), R `entropy`, R `linkkey` (`node_dh` only), R+M `MemObj inspect.rpc` |
 | `RPCQUIC.ELF` | `userspace/services/rpcquic` | with Kconfig `RPC_QUIC` | nothing | UDP to `rpcsrv`, QUIC to the peer | R `entropy` |
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, W `clock.ptp.pinned`, R+M `MemObj inspect.clock`; with `PTPD_NIC_QUEUE`: RW `nicq.eth<N>.0` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y in the server preset, n elsewhere); without `CONSOLE_FIRST_USER`, admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in), `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, R+M `MemObj inspect.logins`; principal `user` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y in the server preset, n elsewhere); without `CONSOLE_FIRST_USER`, admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in) and `login_confirm` (an administrator's passphrase for one order), with Kconfig `SSHD_USB_APPROVE` also X and `device_answer` (an administrator's answer about a USB device) and R+M `MemObj inspect.public`, `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, with Kconfig `SSHD_ADMIN_TOOLS` also X `POWER.ELF`, `OTA.ELF` and `AZPKG.ELF` (started for an administrator alone), R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user`, `device_answer` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, `/fat/VM` `rw` (its own directory: the disk, the guest kernels, the command line) |
 | `MLSRV.ELF` | `userspace/services/infsrv` | by its row (`start`), where Kconfig `USERSPACE_MLSRV` is on; its client is `COMPCLI.ELF` | `Infer`, `Decisions` (its receipts) and the verdict-log lease on `endpoint.infer` | | READ `endpoint.infer`, `WRITE` `memctl`, `/fat` `lr` (its own directory: the policy and the bundles) |
 | lxrt | `userspace/services/lxrt` | mapped into each Linux process | the Linux system-call surface | | no row |
-| `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `ROOT_RO` only; `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's, which holds `ROOT_RO` for the conformance and benchmark programs it also hosts |
+| `COMPCLI.ELF`, `REFLEX.ELF` (robot domain only) | `userspace/services/companion_client`, `userspace/services/reflex` | the `autorun` choice | | | `COMPCLI.ELF` `/fat` `r` only (`CONFIG.INI`); `REFLEX.ELF` none; the grant a running one gets is the `autorun` row's, which holds `ROOT_RO` for the conformance and benchmark programs it also hosts |
 
 The interfaces the services share, from `userspace/lib/`:
 
@@ -133,7 +138,10 @@ build whose volume carries it (Kconfig `USERSPACE_COMPMGR`, default y; without i
 kernel starts no ring-3 row). It reads the signed topology's startable rows from its view region
 (`MemObj inspect.components`, granted only to its row; a row whose image is not on the
 volume is listed with `start` 0), starts each with `SYS_SPAWN_EX` in dependency order, supervises them, and
-writes one console line for every start, restart, clean end, give-up and refusal. Its row
+writes one console line for every start, restart, clean end, give-up and refusal. A start the
+kernel answers with `Again` (the row's reservation waits for what its last life ran ahead of its
+rate, [scheduler.md](scheduler.md)) is asked for again after 5 ms, then after as long as it has
+waited, and spends no restart; after one cooldown it is a refusal like another. Its row
 holds `EXEC` on each image it starts and names that grant by handle (`domain::launch_for` on the
 row's image), because `SYS_SPAWN_EX` takes a launch grant on the image whoever the caller is (for a row an applied package brought, the boot adds that grant
 to the manager's row once the package is admitted, and records it as a decision); a child holds what its own row grants: the manager lends it
@@ -287,7 +295,7 @@ manager does not start `SH.ELF`: the shell is the login service's to start.
   boot root and compares it in constant time with every key of the named row (a name no row
   lists is checked against no key). `LOGIN_MAX_FAILURES` (5) wrong credentials in a row lock
   the account for `LOGIN_LOCKOUT_S` (30 s); each verdict is a `login` decision record. An
-  admitted credential arms a one-shot grant on the service's Domain for
+  admitted credential arms a one-shot grant for the service's task, good for
   `LOGIN_GRANT_TTL_S` (20 s).
 * **What an administrator does at the prompt.** With a USB device waiting (`USB_APPROVE`) the prompt first asks about it, and
   `?` in place of a name sets, shows or removes the SSH key of the device's own user (`CONSOLE_FIRST_USER`). The answer goes
@@ -322,7 +330,7 @@ unless one is named.
 |---|---|
 | `power serve [PRESET]` | apply the profile, stay resident, re-apply it when another client moved the policy |
 | `power apply [PRESET]` | apply once |
-| `power state` | policy state, battery and statistics |
+| `power state` | the watchdog in force, policy state, battery and statistics |
 | `power devices` | runtime power of each tracked device |
 | `power suspend`, `reboot`, `shutdown`, `sched_hz [HZ]` | the recovery console's commands as a client of the same capability |
 
@@ -678,7 +686,7 @@ so without it an install is refused rather than staged on the boot volume (`stag
 a consumer verifies the package again. It holds no authority over the boot record; `ota switch` and the
 kernel own the switch. `AZPKG.ELF` is its client (`azpkg admit FILE`, `azpkg install FILE`,
 `azpkg fetch`, `azpkg update FILE`, `azpkg fetch-update`, `azpkg list`, `azpkg remove ID`, `azpkg remove FILE.AZP`,
-`azpkg outdated`, `azpkg upgrade [NAME | --all]`): it reads the file into a memory object, hands the installer
+`azpkg outdated`, `azpkg upgrade [NAME | --all]`): it reads the file, which the shell lends it, into a memory object, hands the installer
 that capability and the length, and prints the answer; `azpkg fetch`, `azpkg fetch-update`,
 `azpkg outdated` and `azpkg upgrade` hand it nothing, the installer dials the source itself.
 `azpkg list` prints each staged package's name and version as its signed metadata says
@@ -963,7 +971,8 @@ our patch (`third_party/patches/sunset`). The server is a `std` program (the SDK
 
 The SSH-2 server (Kconfig `SSHD`, on in the server preset only), listening on TCP `SSHD_PORT` (22) only
 while somebody has a key: a `[login.NAME]` row of the signed topology, or the key the device's own
-user set at the console (`CONSOLE_FIRST_USER`). It looks once a second for a key that came or went.
+user set at the console (`CONSOLE_FIRST_USER`). It looks once a second for a key that came or went: when the last one is
+removed the port closes, the sessions opened with it end (`the key was removed`), and nothing answers until there is a key again.
 Without `CONSOLE_FIRST_USER` a signed topology that starts its row with no login is refused at
 admission (`ssh-row-needs-login`), and the server exits without binding when it finds none. Its row is its whole authority (see the table);
 its network is one listening port (`net`, `listen`). The row's principal is `user`, inherited by the images
@@ -973,9 +982,9 @@ it starts, so a login is held to a human session's envelope.
   exchange, host key `ssh-ed25519`, cipher `chacha20-poly1305@openssh.com`, compression
   `none`; a client that offers none of them is refused.
 * **Login** is `publickey` only, `ssh-ed25519`: a signature over the session id and the
-  request by a key a `[login.NAME]` row of the signed topology lists for that user name
-  (read from `MemObj inspect.logins` at every connection). There is no password or
-  keyboard-interactive method and no key file on the volume. With no `[login.NAME]` row
+  request by a key a `[login.NAME]` row of the signed topology lists for that user name, or
+  the one the device's own user set at the console (read from `MemObj inspect.logins` at every connection). There is no password or
+  keyboard-interactive method and no key file on the volume. While nobody has a key
   the port is not opened. Six failed attempts or 24 requests end the connection, and so does
   a request that changes the user name or sends one over 31 bytes.
 * **The host key** is the keystore's `sshd.host`, derived by the kernel from the board seed
@@ -983,24 +992,46 @@ it starts, so a login is held to a human session's envelope.
   part and has the kernel sign each exchange hash (`keys` masked to `generate`, `public`,
   `sign`; no `linkkey` grant). On a board with no key sector, or for an image the loader did
   not measure, it is a random key of this boot. The fingerprint is printed at every start.
-* **Sessions.** One connection at a time: a second is accepted and closed. One that has not
-  logged in within 10 s, asks for nothing within 10 s of its login, or stays 10 s after its session
-  is over, is closed. A command that does not read its input stops the client, and no byte is lost;
+* **Connections.** Three may be on their way to a login, and one session is open after it, each in
+  a thread of its own: the kernel keeps one key exchange and one login for each task. When the
+  three places are taken, a new connection takes the oldest one of the network that has the most
+  (an IPv4 address, or the first 64 bits of an IPv6 one; the server gets a tag of it from the
+  kernel, not the address; without one it gets no place). If its own network has as many as any, it
+  can only replace one of its own, and only after that one had 3 s; if the three are of three
+  networks, the oldest goes, after 3 s too. So one machine that keeps dialling does not keep another
+  out; many machines at once can. The login that opens the session closes the others, and until the
+  session is over every new connection is closed. One that has not logged in within 10 s, asks for
+  nothing within 10 s of its login, or stays 10 s after its session is over, is closed. A session
+  ends with its client: the stack ends a silent connection after 2 min of unanswered probes, and
+  the server ends one whose sends fail for 5 s. While a command leaves so much unread that the
+  server reads nothing from the client, it sends an SSH_MSG_IGNORE every 30 s to find out.
+* **Sessions.** A command that does not read its input stops the client, and no byte is lost;
   on a pty the client is still read, for its `^C`, and lines past 32 KiB that the command has not
   read are dropped. The prompt and its commands read one input, as with any shell: in
   `ssh host < script` a command may read the lines after its own, and those it leaves run next.
   They come from the server's own copy, not from the pipe, which the command can write. A `^C`
-  drops what was typed ahead, and so does a command on a pty that does not end by itself. The
+  drops what was typed ahead, and so does a command on a pty that does not end by itself. What a
+  client typed may be a password, so every copy the server makes on its heap (the data, the line, its echo,
+  the arguments, the history) is wiped once used, and with the session. The
   channel is `session` only (no forwarding); `exec` or `shell`, with or without `pty-req`, runs one image per command, an applet of
-  `TOOLBOX.ELF` or another image the row may launch (the built-in row: `TOOLBOX.ELF` alone),
+  `TOOLBOX.ELF` or another image the row may launch (the built-in row: `TOOLBOX.ELF`, the read-only commands and the administrator's tools below),
   with the channel as its stdio through two pipes. The line editing is `termd`'s discipline;
   pipelines, redirections and jobs are the shell's and are refused here.
+* **The administrator's tools** (Kconfig `SSHD_ADMIN_TOOLS`, on in the server preset, off at the Separation, static and Confidential levels). `power shutdown`,
+  `power reboot`, `ota status`, `ota rollback`, `ota switch` and `azpkg install`, `fetch`, `update`, `fetch-update`, `upgrade`, `list`
+  and `outdated`, and `azpkg remove` with `SSHD_ADMIN_PKG_REMOVE` (on with the tools) and `azpkg admit` with
+  `SSHD_ADMIN_PKG_ADMIT` (off unless chosen), run for a user who is an administrator and came in with their key.
+  With `SSHD_ADMIN_PASSPHRASE` (on above the General level) `rollback`, `switch`, `install`, `remove`, `admit`, `fetch`, `update`,
+  `fetch-update` and `upgrade` also ask for that user's passphrase, for each order and at the prompt of a session with a terminal.
+  The kernel decides (`exec_grant::administrator_check`), and the server's word is not asked: see
+  `Documentation/security.md`. Any other order of the three (`power suspend`) and any word more is refused, and is for
+  the console, as users and permissions are.
 * **Records.** Every login is a console line and a line of `/fat/SSHLOGIN.LOG`; every refusal
   goes to the console and `/fat/SSHAUTH.LOG`, so no refusal can push a login out. A login the
   kernel does not record is refused and written as a refusal. The log of refusals opens with a
   line that says where the logins are. Each file is
-  rotated to its `.OLD` at 32 KiB. Refused key exchanges, logins, session requests and extra
-  connections have one line of each kind per window: the first at once, the rest as a count
+  rotated to its `.OLD` at 32 KiB. Refused key exchanges, logins, session requests and connections
+  without a place have one line of each kind per window: the first at once, the rest as a count
   (`count=`) on the line of the last one. The window is 10 s, doubles with each line up to an
   hour, and is 10 s again after an hour without a refusal. Queries for unlisted keys are counted
   the same way, from `SSHD_PROBE_WINDOW_MS`. The kernel's `login` records of refusals go with
@@ -1054,6 +1085,14 @@ the **one** playback stream it holds on the device and returns each period on `d
   The badge is the holder's choice, which is enough to tell cooperating clients apart and
   not hostile ones. A running stream that gives the mixer nothing for 3 s is closed, and
   one nobody called for 60 s.
+* **A stream ends with its client.** `open` lends the client the only send right to an endpoint
+  the server made for that stream (`Opened::life`: `W`, so it can be neither copied nor given
+  away). `start` and `drain` bind the endpoint to the server's event port, and a stream whose bind
+  is refused does not run. When the client's Domain ends, at a logout as in a crash, the kernel
+  reports that the endpoint has no sender and the server drops the stream with everything still
+  posted; the device plays the two periods it already has (43 ms at 48 kHz). A capture stream ends
+  the same way. One endpoint a stream is why `AUDIO_MAX_STREAMS + 2` may not pass
+  `IPC_ENDPOINTS_PER_TASK`.
 * **Capture is lent, never mixed, and the client's to ask.** The client's three objects are
   handed to the kernel's `sound.0` as they are; the kernel's gate (the `mic` effect of **the
   client's** scheduler class, Kconfig `AUDIO_CAPTURE`, the microphone indicator) decides, and
@@ -1075,9 +1114,9 @@ the **one** playback stream it holds on the device and returns each period on `d
   server that went wrong from calling `sound.0` with `on_behalf` 0, which is decided on the
   server's own class (default-deny: the effect only through a `mic` row that does not contain it): a deployment that
   must rule that out gives the audio server's row a class with no `mic` row or a contained one.
-* **Two threads.** The main thread accepts calls (the endpoint's `READ` grant is stamped
-  with it) and makes every capture call, because the kernel binds a stream to the thread
-  that opened it, and the warrant of the call is held by the thread that accepted it; the pump
+* **Two threads.** The main thread sleeps on one event port, accepts calls (the endpoint's `READ` grant is stamped
+  with it), makes and closes the streams' endpoints, which only their maker can free, and
+  makes every capture call, because the kernel binds a stream to the thread that opened it, and the warrant of the call is held by the thread that accepted it; the pump
   thread mixes.
 * **Who holds what time.** The row is a best-effort service with no profile: the main
   thread, which accepts calls, has no budget and needs none. The pump thread asks for its
@@ -1091,7 +1130,7 @@ the **one** playback stream it holds on the device and returns each period on `d
   playback `open` `UNSUPPORTED` rather than mix at a real-time level with no budget (capture
   is unaffected). Neither thread ever spins: the lock they share is a futex word the one
   that finds it held sleeps on, the pump sleeps on the clock or a futex word between bounded
-  passes, and an accept that returns no call sleeps.
+  passes, and the main thread sleeps on its port.
 
 `toolbox beep` goes through the server when its row holds `endpoint.audio` and straight to
 `sound.0` otherwise; with the server the toolbox row holds no `sound.0`, since the device
@@ -1171,6 +1210,8 @@ The badge is the client's own: the kernel stamps each topology row's call right 
 (`azos_ipc::cap_seed::seed_row_cap_ops`), the client cannot choose or change it, a restart of the row
 keeps it, and a call right that names no row is not minted. Two rows that call a model never share a
 quota, a verdict log or receipts; the instances of one row do.
+Topology admission refuses a plan with more calling rows than `INFSRV_CONTEXTS`,
+counting each row once and excluding the serving grant.
 
 A context is given out at a badge's first call and kept while its client calls. When every
 context is held, a new badge is told `BUSY` until one is free: a context whose client has made no
@@ -1295,7 +1336,7 @@ that is missing, short or past its age limit ends a manoeuvre at once, and more 
 a robot that was only being watched. The wheels are held at zero until both streams answer again. The
 topology holds a row for each (with `GPIODRV.ELF`, the GPIO driver of `userspace/drivers/gpio_drv`).
 The rows carry no capabilities of their own beyond
-`ROOT_RO` on `COMPCLI.ELF` and, on `GPIODRV.ELF`, `READ` on `endpoint.pm-io-gpio` (it serves
+`/fat` `r` on `COMPCLI.ELF` and, on `GPIODRV.ELF`, `READ` on `endpoint.pm-io-gpio` (it serves
 `DevicePower` for `power`): the `autorun` key of `CONFIG.INI` picks one of the three to
 run, and the grant a running one gets comes from the generic `autorun` row
 (`find_task(b"autorun")`). One autorun program runs at a time, so REFLEX and the engine are

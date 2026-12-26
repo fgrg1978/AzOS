@@ -4,7 +4,6 @@
 # tools/lint/unsafe_core.tsv and their sites. Rows only shrink or go:
 # python3 tools/lint/unsafe_location.py --update-debt
 # path	sites
-crates/fs/src/crash_log.rs	1
 crates/fs/src/tmpfs.rs	11
 crates/fs/src/vfs.rs	5
 crates/fs/src/vfs_fdio.rs	5

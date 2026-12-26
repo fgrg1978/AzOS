@@ -31,6 +31,8 @@ struct Drive {
     /// Its further units: number, INQUIRY device type, medium. Unit 0 is `stick`, of type `first_type`.
     more: Vec<(u8, u8, Vec<u8>)>,
     first_type: u8,
+    /// INQUIRY says that the medium of every unit can be changed.
+    removable: bool,
     /// Commands not answered yet: stream, unit, CDB. They are answered newest first.
     held: Vec<(u16, u8, [u8; 16])>,
     /// Nothing is answered while fewer are held.
@@ -45,7 +47,7 @@ struct Drive {
 
 impl Drive {
     fn new() -> Drive {
-        Drive { stick: Stick::new(), more: Vec::new(), first_type: 0, held: Vec::new(), gather: 1, ops: Vec::new(), refuse: Vec::new(), mute: false, names: None }
+        Drive { stick: Stick::new(), more: Vec::new(), first_type: 0, removable: false, held: Vec::new(), gather: 1, ops: Vec::new(), refuse: Vec::new(), mute: false, names: None }
     }
 
     fn step(&mut self, hw: &crate::mock::Hw, dev: &DevRef) {
@@ -106,7 +108,7 @@ impl Drive {
             }
             SCSI_OP_INQUIRY => {
                 let mut d = vec![0u8; INQUIRY_LEN];
-                d[0] = kind;
+                (d[0], d[1]) = (kind, if self.removable { 0x80 } else { 0 });
                 d[8..32].copy_from_slice(b"ATTACHEDDisk            ");
                 d
             }
@@ -362,8 +364,12 @@ fn signed_row_keeps_a_bridge_off_it() {
 
 /// Unit 0 is a CD-ROM with the maker's programs, units 1 and 3 are disks of another size each.
 fn two_disks() -> Bench {
+    two_disks_of(Drive::new())
+}
+
+fn two_disks_of(drive: Drive) -> Bench {
     let disk = |sectors: usize, fill: u8| (0..sectors * SECTOR).map(|i| fill ^ (i / SECTOR) as u8).collect::<Vec<u8>>();
-    let drive = Drive { more: vec![(1, 0, disk(32, 0x40)), (3, 0, disk(48, 0x80))], first_type: 5, ..Drive::new() };
+    let drive = Drive { more: vec![(1, 0, disk(32, 0x40)), (3, 0, disk(48, 0x80))], first_type: 5, ..drive };
     Bench::of(Rig::new(), uas_drive(true, 4), true, drive)
 }
 
@@ -415,6 +421,41 @@ fn changed_unit_leaves_the_others() {
     let m = &b.msc.0;
     assert_eq!([0, 1].map(|u| (m.unit_caps(u).unwrap().sectors, m.unit_medium_gen(u))), [(32, 0), (16, 1)]);
     assert_eq!((b.msc.0.left_uas(), b.rig.hw.fault()), (None, None));
+}
+
+/// A reader tells the first command that the card was changed, and runs whatever else it holds on the new one.
+#[test]
+fn changed_card_gets_no_queued_write() {
+    let mut b = Bench::of(Rig::new(), uas_drive(true, 4), true, Drive { removable: true, ..Drive::new() });
+    b.msc.0.set_medium_change(true);
+    assert_eq!((b.msc.0.left_uas(), b.msc.0.queue(), b.msc.0.unit_queue(0)), (None, TAGS, 1));
+    b.drive.refuse = vec![(SCSI_OP_WRITE_10, 2, Some(Sense { key: 6, asc: 0x28, ascq: 0 }))];
+    let card = b.drive.stick.store.clone();
+    let mut held = Vec::new();
+    while let Take::Granted(slot) = b.msc.0.take() {
+        b.msc.0.start_write(slot, 5 + slot as u64, 1, false, &[&[0xEE; SECTOR]]).unwrap();
+        held.push(slot);
+    }
+    let got = b.finish(held.len(), 200);
+    assert!(b.drive.stick.store == card, "the new card was written");
+    assert_eq!(got, [(0, IoStatus::Io)]);
+    assert_eq!(b.msc.0.medium_gen(), 1);
+    b.msc.0.release(0);
+    b.until(|b| b.msc.0.unit_state(0) == State::Ready, 500);
+    // The next one goes when the one before it is collected.
+    for lba in [7, 8] {
+        b.start(&[lba]);
+        assert_eq!(b.msc.0.take(), Take::Busy);
+        assert_eq!(b.finish(1, 100), [(0, IoStatus::Ok)]);
+        assert!(b.holds(0, lba as usize));
+    }
+    assert_eq!((b.msc.0.left_uas(), b.rig.hw.fault()), (None, None));
+}
+
+#[test]
+fn cards_do_not_wait_for_each_other() {
+    let mut b = two_disks_of(Drive { removable: true, ..Drive::new() });
+    assert_eq!([0, 0, 1, 1].map(|u| b.msc.0.take_on(u)), [Take::Granted(0), Take::Busy, Take::Granted(1), Take::Busy]);
 }
 
 #[test]

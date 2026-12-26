@@ -166,6 +166,67 @@ fn promotion_refuses_failed_flush() {
     store.remove(bin).unwrap();
 }
 
+/// An install from a volume copies the whole image or none. Mutants `stage-empty-taken`, `stage-too-large-taken`, `stage-crc-of-nothing`,
+/// `stage-other-processor-taken`.
+#[test]
+fn staging_copies_whole_image() {
+    let _g = mounted();
+    let vol = volume(false);
+    let (source, tmp) = (b"/fat/STICK.BIN", b"/fat/STAGED.TMP");
+    let image = b"a kernel on a stick";
+    let stage = |max: usize| super::receive::stage(source, tmp, max, &mut [0; 8], |head| head == &image[..8]);
+    assert_eq!(stage(64), None, "no image there");
+    replace_file(&vol, source, b"").unwrap();
+    assert_eq!(stage(64), None, "an empty image");
+    replace_file(&vol, source, image).unwrap();
+    assert_eq!(stage(image.len() - 1), None, "one byte too large");
+    assert_eq!(super::receive::stage(source, tmp, 64, &mut [0; 8], |_| false), None, "for another processor");
+    assert_eq!(stage(image.len()), Some((image.len() as u32, super::pure::crc32(image))));
+    let mut store = VfsStore::new(&vol);
+    assert_eq!(read_back(&mut store, tmp).unwrap(), image);
+    store.remove(source).unwrap();
+    store.remove(tmp).unwrap();
+}
+
+/// An image from a stick goes through the receiver's guards, and without a valid signature it goes nowhere. Mutants
+/// `stick-unsigned-taken`, `stick-floor-unasked`, `stick-guard-unasked`, `stick-processor-unasked`.
+#[test]
+fn stick_image_needs_signature() {
+    let ota = include_str!("../../../../crates/core/recovery/src/ota.rs");
+    let install = ota.split("fn cmd_ota_install(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let mut from = 0;
+    for step in ["if let Err(why) = azos_ota::ota_recv_guard() {", "        return;", "receive::stage(source, staged, azos_ota::OTA_MAX_IMAGE_SIZE, chunk, for_this_processor)",
+        "secure_boot_verify_staged_with_sidecar(target_slot, sidecar)", "if trust != azos_ota::BootTrust::Verified {", "        return;",
+        "if !azos_ota::ota_check_rollback_pure(fw_version, floor) {", "        return;", "put_in_slot(target_slot, &image, Some(fw_version), chunk)"] {
+        from += install[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();
+    }
+    assert!(ota.contains("ota_image_machine(head).is_none_or(|m| m == <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE)"));
+}
+
+/// An image says for which processor it is in its ELF, Image or PE header, and a short or damaged one says nothing. Mutants
+/// `image-machine-arm-unknown`, `image-machine-pe-unknown`.
+#[test]
+fn image_names_its_processor() {
+    let machine = super::pure::ota_image_machine;
+    let with = |parts: &[(usize, &[u8])]| {
+        let mut head = [0u8; 512];
+        for (at, bytes) in parts {
+            head[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        head
+    };
+    assert_eq!(machine(&with(&[(0, b"\x7fELF"), (18, &[0x3e, 0])])), Some(0x3e));
+    assert_eq!(machine(&with(&[(0x38, b"ARM\x64")])), Some(0xb7));
+    assert_eq!(machine(&with(&[(0, b"MZ"), (0x38, b"RSC\x05")])), Some(0xf3), "an Image that is a PE too");
+    for (pe, elf) in [(0x8664u16, 0x3e), (0xaa64, 0xb7), (0x5064, 0xf3)] {
+        let image = with(&[(0, b"MZ"), (0x3c, &[0x80]), (0x80, b"PE\0\0"), (0x84, &pe.to_le_bytes())]);
+        assert_eq!(machine(&image), Some(elf));
+        assert_eq!(machine(&image[..0x85]), None, "cut short");
+    }
+    assert_eq!(machine(&with(&[(0, b"MZ"), (0x3c, &[0xff, 0xff])])), None, "its header is nowhere");
+    assert_eq!((machine(b""), machine(b"\x7fELF"), machine(&[0; 512])), (None, None, None));
+}
+
 #[test]
 fn promotion_rechecks_size_and_crc() {
     let _g = mounted();

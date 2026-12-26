@@ -35,8 +35,8 @@ def check_config(goal, python_arg, env, expected):
         ["make", "-s", goal, python_arg], cwd=azos_tools.ROOT, env=env,
         text=True, stdout=subprocess.PIPE, check=True,
     ).stdout.split("\0")
-    if out[1:] != ["-m", "menuconfig", ""]:
-        raise SystemExit(f"{goal}: expected Python arguments ['-m', 'menuconfig'], got {out[1:-1]!r}")
+    if out[1:] != ["tools/build/kconfig_level.py", "--menu", ""]:
+        raise SystemExit(f"{goal}: expected Python arguments ['tools/build/kconfig_level.py', '--menu'], got {out[1:-1]!r}")
     # Kconfiglib copies the referenced style at the point of assignment.
     if out[0].split() != expected:
         raise SystemExit(f"{goal}: expected MENUCONFIG_STYLE {expected!r}, got {out[0]!r}")

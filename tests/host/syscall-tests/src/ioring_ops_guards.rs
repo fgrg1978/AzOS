@@ -1439,7 +1439,7 @@ fn an_op_mask_gates_the_ring_ops_and_its_entries() {
 mod queued_blocks {
     use super::*;
     use azos_drv_api::block::BlockError;
-    use azos_drv_block::blkdev::{raw_queued, raw_start_by, set_blk_probe, set_raw_layer};
+    use azos_drv_block::blkdev::{raw_queued, raw_start_by, set_blk_probe, set_can_sleep, set_hint_late, set_raw_layer, take_room_sleeps};
     use super::super::block_guards::{part, publish_two};
     use azos_drv_block::{partition, registry};
     use azos_ipc::io_ring::{BlockStart, SharedWindow, OP_BLOCK_READ, OP_BLOCK_WRITE};
@@ -1480,12 +1480,16 @@ mod queued_blocks {
         *FAILS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         set_blk_probe(Some(probe));
         set_raw_layer(Some(8), false);
+        set_can_sleep(false);
+        set_hint_late(false);
+        take_room_sleeps();
         azos_drv_block::write_observer::set(observer);
+        azos_sched::shim_bind_domain(OWNER, OWNER_DOMAIN);
     }
 
 
     pub(super) fn drain_layer() {
-        while (KERNEL_IORING_OPS.block_service)() {}
+        while (KERNEL_IORING_OPS.block_service)(false) {}
     }
 
     pub(super) fn done() {
@@ -1495,9 +1499,12 @@ mod queued_blocks {
         azos_drv_block::write_observer::clear();
         partition::reset_for_tests();
         registry::reset_for_tests();
+        azos_sched::shim_unbind_domains();
     }
 
-    const OWNER: u32 = 0x7c20_0001;
+    pub(super) const OWNER: u32 = 0x7c20_0001;
+    /// The Domain a scene's ring owner is in.
+    pub(super) const OWNER_DOMAIN: u32 = 0x7c21_0007;
     /// The answer for a token that names no request.
     const GONE: i32 = Status::Invalid.to_syscall_ret() as i32;
 
@@ -1538,7 +1545,7 @@ mod queued_blocks {
         assert_eq!(poll(t, &mut window[..1024]), None, "answered before the device ran");
         assert!(OBSERVED.lock().unwrap().is_empty());
 
-        assert!(!(KERNEL_IORING_OPS.block_service)(), "nothing else was queued");
+        assert!(!(KERNEL_IORING_OPS.block_service)(false), "nothing else was queued");
         let d = device();
         assert_eq!(d.len(), 1);
         assert_eq!((d[0].0, d[0].1, d[0].2), (true, 2055, 2));
@@ -1574,7 +1581,6 @@ mod queued_blocks {
         const DUE: u64 = 77_000_000;
         let _g = serial();
         scene();
-        azos_sched::shim_bind_domain(OWNER, 0);
         azos_ipc::fastcall::shim_unhold_all();
         azos_ipc::fastcall::shim_hold(OWNER as usize, OWNER, DUE);
         let mut buf = vec![0u8; 512];
@@ -1585,7 +1591,6 @@ mod queued_blocks {
             assert_eq!(poll(t, &mut buf), Some(512));
         }
         azos_ipc::fastcall::shim_unhold_all();
-        azos_sched::shim_unbind_domain(OWNER);
         done();
         assert_eq!(queued, [DUE, DUE]);
     }
@@ -1638,7 +1643,7 @@ mod queued_blocks {
         let nine = vec![0u8; 9 * 512];
         assert_eq!(start(true, 0, &nine), BlockStart::Unqueueable, "longer than one command");
         set_raw_layer(Some(8), true);
-        assert_eq!(start(true, 0, &buf), BlockStart::Unqueueable, "a queue that takes nothing");
+        assert_eq!(start(true, 0, &buf), BlockStart::Full, "a queue with no slot");
         set_raw_layer(None, false);
         assert_eq!(start(true, 0, &buf), BlockStart::Unqueueable, "a disk not behind the request layer");
         set_raw_layer(Some(8), false);
@@ -1659,23 +1664,60 @@ mod queued_blocks {
     }
 
 
+    /// A service with nothing to wait for sleeps for a slot when an entry waits for one, and only then; whether to
+    /// look again is what the sleep answers.
+    fn sleeps_only_when_held() {
+        for can in [true, false] {
+            set_can_sleep(can);
+            assert_eq!((KERNEL_IORING_OPS.block_service)(true), can);
+            assert_eq!(take_room_sleeps(), 1);
+            assert!(!(KERNEL_IORING_OPS.block_service)(false));
+            assert_eq!(take_room_sleeps(), 0, "slept with no entry waiting");
+        }
+    }
+
     #[test]
-    fn a_full_table_leaves_the_next_request_to_the_synchronous_path() {
+    fn held_entry_sleeps_without_requests() {
+        if !azos_limits::IORING_ASYNC { return; }
+        let _g = serial();
+        scene();
+        sleeps_only_when_held();
+        done();
+    }
+
+    /// The requests are over and only their rings have not looked yet: the slots are still other submitters'.
+    #[test]
+    fn held_entry_sleeps_past_answers() {
+        if !azos_limits::IORING_ASYNC { return; }
+        let _g = serial();
+        scene();
+        let mut buf = vec![0u8; 512];
+        let t = token(start(false, 0, &buf));
+        assert!((KERNEL_IORING_OPS.block_service)(true), "a request ended and an entry waits: look again");
+        assert_eq!(take_room_sleeps(), 0, "slept with a request to wait for");
+        sleeps_only_when_held();
+        assert!(poll(t, &mut buf).is_some());
+        done();
+    }
+
+    #[test]
+    fn full_table_keeps_request_waiting() {
         if !azos_limits::IORING_ASYNC { return; }
         let _g = serial();
         scene();
         let buf = vec![0u8; 512];
-        let slots = azos_limits::MAX_IO_RINGS * azos_limits::IORING_MAX_PARKED;
+        let slots = azos_limits::MAX_IO_RINGS * (azos_limits::IORING_MAX_PARKED + 1);
         let slots = slots.min(azos_limits::NR_CPUS * azos_limits::BLK_QUEUE_DEPTH as usize);
         let mut tokens = Vec::new();
         for _ in 0..slots {
             tokens.push(token(start(false, 0, &buf)));
         }
-        assert_eq!(start(false, 0, &buf), BlockStart::Unqueueable);
+        assert_eq!(start(false, 0, &buf), BlockStart::Full);
         drain_layer();
         let mut b = vec![0u8; 512];
         assert!(poll(tokens[0], &mut b[..512]).is_some());
         tokens.push(token(start(false, 0, &buf)));
+        assert!((KERNEL_IORING_OPS.block_service)(true), "a request ended and an entry waits: look again");
         drain_layer();
         for t in &tokens[1..] {
             assert!(poll(*t, &mut b[..512]).is_some());
@@ -1697,7 +1739,7 @@ mod queued_blocks {
         assert_eq!(device().len(), 1, "an accepted write was dropped with its ring");
         assert_eq!(poll(t, &mut [0u8; 512]), Some(GONE), "the slot was left held");
 
-        assert!(!(KERNEL_IORING_OPS.block_service)());
+        assert!(!(KERNEL_IORING_OPS.block_service)(false));
         done();
     }
 
@@ -1711,26 +1753,26 @@ mod queued_blocks {
         probe(write, sector, count, buf)
     }
 
-    fn bill(_key: u32, class: u8, bytes: u64) -> bool {
+    pub(super) fn bill(_key: u32, class: u8, bytes: u64) -> bool {
         if class == azos_caps::cap_store::KMEM_BOUNCE {
             *BILLED.lock().unwrap_or_else(|e| e.into_inner()) += bytes;
         }
         true
     }
 
-    fn unbill(_key: u32, class: u8, bytes: u64) {
+    pub(super) fn unbill(_key: u32, class: u8, bytes: u64) {
         if class == azos_caps::cap_store::KMEM_BOUNCE {
             let mut b = BILLED.lock().unwrap_or_else(|e| e.into_inner());
             *b = b.saturating_sub(bytes);
         }
     }
 
-    fn billed() -> u64 {
+    pub(super) fn billed() -> u64 {
         *BILLED.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The hooks are process-wide: dropped, they charge nothing.
-    struct Ledger;
+    pub(super) struct Ledger;
     impl Drop for Ledger {
         fn drop(&mut self) {
             azos_caps::cap_store::set_kmem_hooks(|_, _, _| true, |_, _, _| {});
@@ -1763,6 +1805,39 @@ mod queued_blocks {
         done();
     }
 
+    /// An entry that has to wait is told so before a buffer is made for it: here every charge would be refused.
+    #[test]
+    fn full_queue_makes_no_buffer() {
+        if !azos_limits::IORING_ASYNC { return; }
+        let _g = serial();
+        scene();
+        ipc_task_pool::shim_bind(OWNER, 59);
+        let _l = Ledger;
+        let buf = vec![0u8; 512];
+        let no_memory = BlockStart::Refused(Status::NoMemory.to_syscall_ret() as i32);
+
+        azos_caps::cap_store::set_kmem_atomic_hook(|_, _, _| false);
+        assert_eq!(start(false, 0, &buf), no_memory, "the premise: a buffer is refused");
+        set_raw_layer(Some(8), true);
+        assert_eq!(start(false, 0, &buf), BlockStart::Full, "a full disk queue");
+        azos_caps::cap_store::set_kmem_atomic_hook(|_, _, _| true);
+        set_hint_late(true);
+        assert_eq!(start(false, 0, &buf), BlockStart::Full, "the last slot went between the look and the submit");
+        set_hint_late(false);
+
+        set_raw_layer(Some(8), false);
+        let mut tokens = Vec::new();
+        while let BlockStart::Queued(t) = start(false, 0, &buf) {
+            tokens.push(t);
+        }
+        azos_caps::cap_store::set_kmem_atomic_hook(|_, _, _| false);
+        assert_eq!(start(false, 0, &buf), BlockStart::Full, "a full table");
+        drain_layer();
+        for t in tokens {
+            assert!(poll(t, &mut [0u8; 512]).is_some());
+        }
+        done();
+    }
 
     static DIRTY: Mutex<Option<(u64, u32)>> = Mutex::new(None);
 
@@ -1827,6 +1902,7 @@ mod queued_blocks {
         scene();
         dirty_scene(Some((2057, 1)));
         let (s, pt) = ring3();
+        azos_sched::shim_bind_domain(s.tid, OWNER_DOMAIN);
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
         let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };
@@ -1869,6 +1945,7 @@ mod queued_blocks {
         let _g = serial();
         scene();
         let (s, pt) = ring3();
+        azos_sched::shim_bind_domain(s.tid, OWNER_DOMAIN);
         let (cap, _va, ring) = create(pt);
         grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
         let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };

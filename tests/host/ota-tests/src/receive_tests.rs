@@ -2,18 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 use core::cell::Cell;
-use core::sync::atomic::AtomicBool;
 
-use super::receive::{receive_header, HeaderError, RecvClaim};
-
-#[test]
-fn receiver_claim_rejects_until_drop() {
-    let busy = AtomicBool::new(false);
-    let claim = RecvClaim::take(&busy).unwrap();
-    assert!(RecvClaim::take(&busy).is_none());
-    drop(claim);
-    assert!(RecvClaim::take(&busy).is_some());
-}
+use super::receive::{receive_header, HeaderError};
 
 #[test]
 fn incomplete_header_times_out() {

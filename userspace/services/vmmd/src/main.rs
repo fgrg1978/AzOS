@@ -36,9 +36,8 @@ use azos_libsys as sys;
 use azos_rings::region::{SharedMap, SpscStream};
 use blk::{Blk, IoError};
 use console::{Console, Guarded, Term};
-use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use ctl::{Answerer, Caller, Control, Fail, Host, Limited, Mailbox, Retired, Row, Sink, Wake};
+use ctl::{Caller, Control, Fail, Host, Limited, Mailbox, Retired, Row, Sink, Wake};
 use guest::{GuestMem, SegRam};
 use life::{Boot, Cpu, Entry, Setup, Watch, VCPUS};
 use model::{Kind, Machine};
@@ -54,7 +53,7 @@ use trap::Rings;
 const DISK: &[u8] = b"DISK.IMG\0";
 const CMDLINE: &[u8] = b"CMDLINE\0";
 /// Loader scratch and the machine description. In the image, not on the 16 KiB stack.
-static SCRATCH: Single<[u8; life::SCRATCH_BYTES]> = Single::new([0; life::SCRATCH_BYTES]);
+static SCRATCH: sys::Claim<[u8; life::SCRATCH_BYTES]> = sys::Claim::new([0; life::SCRATCH_BYTES]);
 const CMDLINE_MAX: usize = 256;
 /// Any event on this port means the trap ring has an entry.
 const EVENT_KEY: u64 = 0x564D_4D44;
@@ -85,25 +84,6 @@ const _: () = assert!(life::RUN_RUNNING == sys::dev::vm::RUN_RUNNING && life::RU
 const _: () = assert!(
     SpscStream::bytes(vmctl::CONSOLE_RING_CAP) <= vmctl::CONSOLE_RING_PAGES as usize * azos_abi::vdso::VDSO_PAGE_SIZE_MIN
 );
-
-/// Loop-thread state, in the image because it does not fit the task stack.
-struct Single<T>(UnsafeCell<T>);
-
-// SAFETY: every use is on the loop's thread, or before that thread exists (see `Single::get`). The accepting thread then touches only `MAILBOX` and `PORT`.
-unsafe impl<T: Send> Sync for Single<T> {}
-
-impl<T> Single<T> {
-    const fn new(v: T) -> Single<T> {
-        Single(UnsafeCell::new(v))
-    }
-
-    /// # Safety
-    /// The caller is the monitor's loop thread, or `main` before it starts that thread, and holds no other reference to the value.
-    #[expect(clippy::mut_from_ref, reason = "The monitor loop thread exclusively owns the cell contents")]
-    unsafe fn get(&self) -> &mut T {
-        unsafe { &mut *self.0.get() }
-    }
-}
 
 struct Out;
 
@@ -211,7 +191,7 @@ struct Held {
     n: usize,
 }
 
-static HELD: Single<Held> = Single::new(Held { caps: [0; HELD_MAX], n: 0 });
+static HELD: sys::Claim<Held> = sys::Claim::new(Held { caps: [0; HELD_MAX], n: 0 });
 
 /// Revoke the holder's copy before release, or a tool that keeps it charges this Domain forever.
 fn revoke_lent(cap: azos_abi::cap::HandleWord) {
@@ -357,9 +337,9 @@ struct Guest {
     mem_bytes: u64,
 }
 
-/// Models' view of guest RAM, and the guest (`None` while the row is free). Off the task stack. `main` lends the one reference.
-static RAM: Single<SegRam> = Single::new(SegRam::new());
-static GUEST: Single<Option<Guest>> = Single::new(None);
+/// Models' view of guest RAM, and the guest (`None` while the row is free). The loop's thread claims both; neither fits its stack.
+static RAM: sys::Claim<SegRam> = sys::Claim::new(SegRam::new());
+static GUEST: sys::Claim<Option<Guest>> = sys::Claim::new(None);
 
 /// The loop and the accepting thread meet here.
 static MAILBOX: Mailbox = Mailbox::new();
@@ -394,19 +374,15 @@ impl Wake for Doorbell {
 
 static LOOP_STACK: sys::Claim<sys::thread::Stack<LOOP_STACK_BYTES>> = sys::Claim::new(sys::thread::Stack::new());
 
-/// What `main` hands to the loop's thread.
-struct Start {
+/// The row's guest: its endpoints and what it declares.
+struct Found {
     vm: VmClient<Ep>,
     vcpus: [Option<VcpuClient<Ep>>; VCPUS],
-    port: azos_abi::cap::HandleWord,
     cpus: usize,
     mem_mib: u64,
     ram_base: u64,
     kinds: [Option<Kind>; model::MAX_DEVICES],
-    calls: Answerer<'static>,
 }
-
-static START: Single<Option<Start>> = Single::new(None);
 
 /// Accept on `endpoint.vmctl`, hand the call to the loop, reply with its answer.
 fn serve(mut calls: Caller<'_>) -> ! {
@@ -669,6 +645,24 @@ impl Host for Monitor<'_> {
 #[sys::main(panic_exit = 70)]
 fn main() -> ! {
     log(b"[vmmd] AzOS virtual-machine monitor (device models for vm.0)\n");
+    // The only thing to sleep on. Without it the kernel cannot wake this monitor.
+    let Ok(port) = sys::port::create() else {
+        log(b"[vmmd] no event port: the kernel cannot tell this monitor of a guest access\n");
+        sys::exit(1);
+    };
+    // Kept for the program's life: the threads name it by its word. Set before the loop's thread exists.
+    PORT.store(port.into_raw(), Ordering::Release);
+    let (Some(caller), Some(stack)) = (MAILBOX.caller(), LOOP_STACK.take()) else { sys::exit(1) };
+    if sys::thread::create(machine_thread, stack, 0).is_err() {
+        log(b"[vmmd] no thread for the machine: nothing can be served\n");
+        sys::exit(1);
+    }
+    serve(caller)
+}
+
+/// The guest of `vm.0`, given back first if an earlier monitor left it created. Ends the program when there is none.
+#[inline(never)]
+fn find_guest(port: azos_abi::cap::HandleWord) -> Found {
     let Some(vm_ep) = sys::dev::lookup(sys::dev::key::VM, sys::dev::vm::vm_badge(0)) else {
         log(b"[vmmd] no vm.0 endpoint in this row: nothing to serve\n");
         sys::exit(0);
@@ -701,15 +695,6 @@ fn main() -> ! {
             .map(|h| VcpuClient::new(Ep(h)));
     }
 
-    // The only thing to sleep on. Without it the kernel cannot wake this monitor.
-    let Ok(port) = sys::port::create() else {
-        log(b"[vmmd] no event port: the kernel cannot tell this monitor of a guest access\n");
-        sys::exit(1);
-    };
-    // Kept for the program's life: the threads name it by its word.
-    let port = port.into_raw();
-    PORT.store(port, Ordering::Release);
-
     // Left created by a monitor that ended. Its vCPUs end once its port is gone. Give it back before making another.
     if state == Ok(1) {
         log(b"[vmmd] vm.0 was left created by an earlier monitor: giving it back\n");
@@ -718,23 +703,18 @@ fn main() -> ! {
             sys::exit(1);
         }
     }
-
-    let Some((caller, calls)) = MAILBOX.ends() else { sys::exit(1) };
-    // SAFETY: the loop's thread does not exist yet.
-    unsafe { *START.get() = Some(Start { vm, vcpus, port, cpus, mem_mib: cfg[1], ram_base: cfg[4], kinds, calls }) };
-    if LOOP_STACK.take().is_none_or(|s| sys::thread::create(machine_thread, s, 0).is_err()) {
-        log(b"[vmmd] no thread for the machine: nothing can be served\n");
-        sys::exit(1);
-    }
-    serve(caller)
+    Found { vm, vcpus, cpus, mem_mib: cfg[1], ram_base: cfg[4], kinds }
 }
 
 /// Owns the machine. `sys::exit` here ends the whole program.
 extern "C" fn machine_thread(_: u64, _: u64, _: u64) -> ! {
-    // One reference each, the loop's alone, lent to the monitor.
-    // SAFETY: this is the loop's thread, `main` is done with `START`, and these are the only references ever made to the other four.
-    let (start, ram, guest, held, scratch) = unsafe { (START.get(), RAM.get(), GUEST.get(), HELD.get(), SCRATCH.get()) };
-    let Some(Start { vm, vcpus, port, cpus, mem_mib, ram_base, kinds, mut calls }) = start.take() else { sys::exit(1) };
+    let port = PORT.load(Ordering::Acquire);
+    let Found { vm, vcpus, cpus, mem_mib, ram_base, kinds } = find_guest(port);
+    let (Some(mut calls), Some(ram), Some(guest), Some(held), Some(scratch)) =
+        (MAILBOX.answerer(), RAM.take(), GUEST.take(), HELD.take(), SCRATCH.take())
+    else {
+        sys::exit(1)
+    };
     let mut mon = Monitor {
         vm,
         vcpus,

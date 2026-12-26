@@ -248,7 +248,7 @@ lint "claims scanner" && { printf "  %-26s" "claims scanner..."; if out="$(bash 
 # tags against kernel/Cargo.toml, no `select` of a visible symbol.
 if lint "kconfig lint"; then
     printf "  %-26s" "kconfig lint..."
-    if out="$(python3 tools/lint/kconfig_lint.py --self-test 2>&1)" \
+    if out="$(python3 tools/lint/kconfig_lint.py --self-test 2>&1 && python3 tests/host/gate-tools-tests/test_kconfig_level.py 2>&1)" \
        && out="$(python3 tools/lint/kconfig_lint.py 2>&1 | grep -v '^REPORT')" \
        && ! printf '%s\n' "$out" | grep -q '^ERROR'; then
         echo ok

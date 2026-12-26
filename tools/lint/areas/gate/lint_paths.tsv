@@ -8,6 +8,9 @@ console judge lint	tools/gate/** @kconfig @defconfigs @gaterows
 skip allowlist lint	tools/gate/**
 ok anchor lint	tools/gate/** tools/lib/azos_tools.py
 zkr opt-out lint	tools/gate/** tools/lib/azos_tools.py
+std programs lint	mk/** userspace/** third_party/ports/** tools/build/** tools/lib/azos_tools.py tests/host/gate-tools-tests/test_std_programs.py
+serial rows lint	tools/gate/** tools/lib/azos_tools.py tests/host/gate-tools-tests/test_serial_rows.py
+locked console lint	tools/gate/** tools/build/** tools/lib/** config/** userspace/** crates/core/topology/** @kconfig @defconfigs tests/host/gate-tools-tests/test_locked_console.py
 executed-rows ledger lint	tools/gate/** tools/lib/azos_tools.py @gaterows @k2c
 ci split	tools/gate/ci_split.py tools/gate/ci_shell.py tools/gate/ci/SPLIT.md tests/host/gate-tools-tests/test_ci_split.py tools/gate/gen_driver.py tools/gate/ci/ci_check.sh.in tools/gate/ci/*.sh tools/gate/ci/area/*.sh tools/gate/rows/*.sh tools/gate/rows/*.d/*.sh @gaterows
 randconfig nightly	tools/gate/randconfig_nightly.* tools/gate/test_randconfig_nightly.py tools/build/randconfig.py tools/build/gen_userspace_kconfig.py tools/lint/maintainers_lint.py MAINTAINERS.tsv third_party/known_cves.tsv third_party/models/MODELS.tsv @kconfig

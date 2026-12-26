@@ -3,7 +3,20 @@
 //! `mmu` is the real Sv39 arithmetic. `firmware` is `todo!()`.
 
 #[path = "../../../../../../arch/riscv/src/mmu.rs"]
-pub mod mmu;
+mod sv39;
+pub mod mmu {
+    pub use crate::sv39::*;
+
+    /// `arch/x86_64/src/mmu.rs`'s form of a shadow-stack page, as an Sv39 word can say it: ring 3's data, read only and dirty.
+    pub fn is_shadow(word: u64) -> bool {
+        let f = Pte(word).flags();
+        f.contains(PteFlags::USER | PteFlags::DIRTY) && !f.intersects(PteFlags::WRITE | PteFlags::EXEC)
+    }
+}
+
+/// The real places of x86_64's shadow stacks.
+#[path = "../../../../../../arch/x86_64/src/cpu/shstk.rs"]
+pub mod x86_shstk;
 
 /// The real Svnapot encoding, so a run's words are the ones riscv64 writes.
 #[path = "../../../../../../arch/riscv/src/ext/napot.rs"]
@@ -38,6 +51,21 @@ pub mod cache {
 /// fails loudly instead of silently observing a fabricated CSR.
 pub mod cpu {
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub use crate::x86_shstk as shstk;
+
+    /// The two words of a ring-3 thread's control-flow checks on x86_64, which a test sets.
+    pub mod cfi {
+        pub const U_CET_SHSTK: u64 = 1 << 0;
+        static USER_WORDS: std::sync::Mutex<[u64; 2]> = std::sync::Mutex::new([0; 2]);
+
+        pub fn user_words() -> [u64; 2] {
+            *USER_WORDS.lock().unwrap_or_else(|e| e.into_inner())
+        }
+        pub fn shim_set_user_words(words: [u64; 2]) {
+            *USER_WORDS.lock().unwrap_or_else(|e| e.into_inner()) = words;
+        }
+    }
 
     static SATP: AtomicUsize = AtomicUsize::new(0);
 
@@ -435,6 +463,7 @@ impl azos_arch_api::ArchPlatform for Arch {
     const KERNEL_ROOT_SEPARATE: bool = false;
     // The arena is the host heap, which starts past 256 GiB.
     const DEVICE_REACH: usize = 1 << 47;
+    const RAM_MAP_REACH: usize = 1 << 47;
     const ELF_MACHINE: u16 = 0xf3;
     fn store_then_fault(_: u32) -> [u32; 6] { [0; 6] }
     /// Compressed instructions only, as a hart without F and D.

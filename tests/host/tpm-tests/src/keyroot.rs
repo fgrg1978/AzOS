@@ -491,6 +491,30 @@ fn strict_root_gate_verdicts() {
     rig.assert_clean();
 }
 
+/// An answer that was cut, or that says "not now", is asked for again, three times in all; what the TPM says of an index, and a
+/// boot with no seed, at once.
+/// **Mutants** `tpm-lost-answer-final`, `tpm-floor-tried-twice`: red.
+#[test]
+fn lost_answer_is_read_again() {
+    use azos_tpm::gate::tried_again;
+    use azos_tpm::wire::{RC_BAD_AUTH_1, RC_HANDLE_1, RC_NV_LOCKED, RC_RETRY, RC_TESTING};
+    let read = |answers: &[Option<Result<u32, Error>>]| {
+        let (mut asked, mut pauses) = (0, 0);
+        let last = tried_again(|| { asked += 1; answers[(asked - 1).min(answers.len() - 1)] }, || pauses += 1);
+        assert_eq!(pauses + 1, asked, "a pause between two tries");
+        (last, asked)
+    };
+    for lost in [Error::Bus, Error::Timeout(azos_tpm::Wait::DataAvail), Error::Truncated, Error::Integrity, Error::Tpm(RC_RETRY), Error::Tpm(RC_TESTING)] {
+        assert_eq!(read(&[Some(Err(lost)), Some(Ok(7))]), (Some(Ok(7)), 2), "{lost:?}");
+        assert_eq!(read(&[Some(Err(lost))]), (Some(Err(lost)), 3), "{lost:?}");
+        assert_eq!(read(&[Some(Err(lost)), None]), (Some(Err(lost)), 2), "{lost:?}: the device went away");
+    }
+    for told in [Error::NvMismatch, Error::NoEntropy, Error::BadApproval, Error::Fatal, Error::Tpm(RC_BAD_AUTH_1), Error::Tpm(RC_HANDLE_1), Error::Tpm(RC_NV_LOCKED)] {
+        assert_eq!(read(&[Some(Err(told)), Some(Ok(7))]), (Some(Err(told)), 1), "{told:?}");
+    }
+    assert_eq!((read(&[Some(Ok(7))]), read(&[None])), ((Some(Ok(7)), 1), (None, 1)));
+}
+
 #[test]
 fn floor_gate_verdicts() {
     use azos_tpm::gate::{floor_gate, Gate};

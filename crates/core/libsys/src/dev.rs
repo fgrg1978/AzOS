@@ -241,10 +241,29 @@ pub fn keys_login_report(ep: azos_abi::cap::HandleWord, kind: u32, admitted: boo
     value(KeysClient::new(Ep(ep)).login_report(kind, admitted as u32, attempt, reason, user))
 }
 
-/// Arm this Domain's one-shot grant for `user`, admitted by this task. The next `SPAWN_F_USER` spawn is that user's session.
+/// Arm this task's one-shot grant for `user`, whom it admitted. Its next `SPAWN_F_USER` spawn is that user's session.
 pub fn keys_login_grant(ep: azos_abi::cap::HandleWord, user: &[u8]) -> Result<u64, u32> {
     let user = name_words(user).ok_or(outcome::BAD_ARGUMENT)?;
     value(KeysClient::new(Ep(ep)).login_grant(user))
+}
+
+/// Answer for the USB device `claim` that waits, as `user`, who came in over SSH and is an administrator. `credential` is made from their passphrase; it is wiped, whatever the answer.
+/// The message had its words: out of line, so a caller's `scrub_stack` covers this frame.
+#[inline(never)]
+pub fn keys_device_answer(ep: azos_abi::cap::HandleWord, user: &[u8], credential: &mut [u64; keys::BLOCK_WORDS], claim: u64, yes: bool) -> Result<(), u32> {
+    let credential = keys::Credential::take(credential);
+    // `NOT_READY` is then the device's answer alone.
+    keys_login_grant(ep, user).map_err(|e| if e == outcome::NOT_READY { outcome::BUSY } else { e })?;
+    // Whatever the answer, the kernel took the grant.
+    value(KeysClient::new(Ep(ep)).device_answer(claim, yes as u32, credential))
+}
+
+/// [`keys_login_grant`], and `credential`, made from the user's passphrase, for the one `order` that needs it. It is wiped, whatever the answer.
+#[inline(never)]
+pub fn keys_login_confirm(ep: azos_abi::cap::HandleWord, user: &[u8], order: [u64; 2], credential: &mut [u64; keys::BLOCK_WORDS]) -> Result<(), u32> {
+    let credential = keys::Credential::take(credential);
+    keys_login_grant(ep, user)?;
+    value(KeysClient::new(Ep(ep)).login_confirm(order, credential))
 }
 
 /// Drop this task's armed grant, and with `end_session` its open key session.

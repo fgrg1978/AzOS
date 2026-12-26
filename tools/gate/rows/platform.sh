@@ -351,6 +351,7 @@ host_job host_feature_row "thermal: fan hysteresis" thermal-tests fan the_fan_ho
 host_job host_feature_row "thermal: fan supply cut" thermal-tests fan a_switched_fan_has_its_supply_cut_at_duty_zero
 host_job host_feature_row "thermal: fan supply records" thermal-tests fan the_runtime_records_the_supply_cut_and_its_restore
 host_job host_feature_row "thermal: fan refused" thermal-tests fan a_refused_fan_command_is_recorded_and_holds_the_level_cautious
+host_job host_feature_row "thermal: fan cools a passive trip" thermal-tests fan a_working_fan_cools_a_passive_trip
 host_job host_feature_row "thermal: fan tree" thermal-tests fan the_fixture_builds_its_fans_and_fan_maps
 host_job host_feature_row "thermal: fan without tach" thermal-tests fan without_the_tachometer_no_stall_is_ever_recorded
 host_job host_feature_row "thermal: fan tach rpm" thermal-tests fan-tach rpm_is_pulses_over_the_window_per_revolution
@@ -400,6 +401,12 @@ host_job mutant_row "power: masked line of another task canary" unacked-any-owne
 host_job mutant_row "power: armed line named as masked canary" unacked-idle-line
 host_job mutant_row "platform: suspend counts cpus unheld canary" suspend-counts-cpus-unheld
 host_job mutant_row "platform: suspend keeps the cpus canary" suspend-keeps-the-cpus
+host_job mutant_row "power: suspend to idle on one CPU canary" s2idle-needs-one-cpu
+host_job mutant_row "power: RTC rounding counted as sleep canary" rtc-rounding-slept
+host_job mutant_row "power: resume record without the time canary" resume-record-without-time
+host_job mutant_row "power: freeze waits for none canary" freeze-waits-for-none
+host_job mutant_row "power: freeze not awaited canary" suspend-freeze-unawaited
+host_job mutant_row "power: refused suspend stays frozen canary" suspend-refused-stays-frozen
 host_job host_canary_row "power: suspend storage late canary" power-tests suspend-storage-late-canary storage_held_before_drivers_stop
 } # gate rows
 

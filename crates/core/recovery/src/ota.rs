@@ -2,19 +2,18 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Console `ota` command and the `ota-recv` task (Kconfig `BOOT_SLOTS`): slot status, verify, rollback, and image receive.
 
-use core::sync::atomic::AtomicBool;
-
 use azos_ota::{Crc32State, SLOT_A};
 
 use super::*;
 
 mod receive;
-use receive::{HeaderError, RecvClaim};
+use receive::HeaderError;
 
 pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
     if argc < 2 {
-        azos_records::kconsoleln!("Usage: ota <recv|status|verify|rollback>");
+        azos_records::kconsoleln!("Usage: ota <recv|install|status|verify|rollback>");
         azos_records::kconsoleln!("  recv <port>  — receive firmware over TCP");
+        azos_records::kconsoleln!("  install <image> <signature> — a signed kernel from a mounted volume (a stick: /usb)");
         azos_records::kconsoleln!("  status       — show OTA slot info");
         azos_records::kconsoleln!("  verify       — CRC-32 check firmware slots");
         azos_records::kconsoleln!("  rollback     — revert to last good slot");
@@ -36,22 +35,28 @@ pub(super) fn cmd_ota(args: &[&[u8]; MAX_ARGS], argc: usize) {
         crate::keys::cmd_ota_keys(args, argc);
         #[cfg(not(feature = "key-rotation"))]
         azos_records::kconsoleln!("[OTA] 'ota keys' needs key rotation (KEY_ROTATION); this image was built without it");
-    } else if args[1] == b"recv" {
-        if argc < 3 {
-            azos_records::kconsoleln!("Usage: ota recv <port>");
+    } else if args[1] == b"recv" || args[1] == b"install" {
+        let install = args[1] == b"install";
+        if argc < if install { 4 } else { 3 } {
+            azos_records::kconsoleln!("Usage: ota recv <port> | ota install <image> <signature>");
             return;
         }
         let port = parse_u16(args[2]);
-        if port == 0 {
+        if !install && port == 0 {
             azos_records::kconsoleln!("[OTA] Invalid port");
             return;
         }
+        // One right: both put a kernel in the other slot.
         if !authority::check_power_row(authority_policy::CMD_OTA_RECV) {
             return;
         }
-        cmd_ota_recv(port);
+        if install {
+            cmd_ota_install(args[2], args[3]);
+        } else {
+            cmd_ota_recv(port);
+        }
     } else {
-        azos_records::kconsoleln!("[OTA] Unknown subcommand. Use: recv, status, verify, rollback");
+        azos_records::kconsoleln!("[OTA] Unknown subcommand. Use: recv, install, status, verify, rollback");
     }
 }
 
@@ -123,6 +128,10 @@ fn cmd_ota_rollback() {
         return;
     }
     match families::ota_rollback() {
+        families::Rollback::Already(slot) if slot == azos_ota::SLOT_R => {
+            azos_records::kconsoleln!("[OTA] No installed system to go back to: none is signed, fit and above the anti-rollback floors. \
+                                       Install one from here.");
+        }
         families::Rollback::Already(slot) => {
             azos_records::kconsoleln!("[OTA] Already on last good slot ({})",
                 azos_ota::ota_slot_char(slot));
@@ -137,6 +146,9 @@ fn cmd_ota_rollback() {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: slot {} is below an anti-rollback floor and would be refused at boot.",
                 azos_ota::ota_slot_char(slot));
+        }
+        families::Rollback::Held => {
+            azos_records::kconsoleln!("[OTA] REFUSED: the caller's envelope does not allow a rollback.");
         }
         families::Rollback::WriteFailed(e) => {
             azos_records::kconsoleln!("[OTA] Rollback failed to commit BOOTMETA: {:?}", e);
@@ -158,13 +170,15 @@ fn remove_staged(path: &[u8]) {
 /// Time allowed for the whole header or for silence during the payload, in seconds.
 const OTA_PAYLOAD_IDLE_TIMEOUT_S: u64 = 30;
 
-static RECV_BUSY: AtomicBool = AtomicBool::new(false);
+/// The header and one chunk of the image. Holding them is what makes a receiver the only one.
+static RECEIVER: TryCell<([u8; azos_ota::OTA_HEADER_SIZE], [u8; 4096])> = TryCell::new(([0; azos_ota::OTA_HEADER_SIZE], [0; 4096]));
 
 fn cmd_ota_recv(port: u16) {
-    let Some(_claim) = RecvClaim::take(&RECV_BUSY) else {
+    let Some(mut receiver) = RECEIVER.try_lock() else {
         azos_records::kconsoleln!("[OTA] receiver already running");
         return;
     };
+    let (hdr_buf, chunk) = &mut *receiver;
     let platform = azos_ota::ota_current_platform();
 
     let listen_fd = azos_net::socket_create(azos_abi::net::SocketKind::TCP4);
@@ -185,14 +199,9 @@ fn cmd_ota_recv(port: u16) {
     // After bind+listen: a test that matches this line requires the socket to accept.
     azos_records::kconsoleln!("[OTA] Listening on port {}", port);
 
-    static mut OTA_HDR_BUF: [u8; azos_ota::OTA_HEADER_SIZE] = [0; azos_ota::OTA_HEADER_SIZE];
-    // SAFETY: The receiver claim is held for the lifetime of this borrow.
-    let hdr_buf = unsafe { &mut *(&raw mut OTA_HDR_BUF) };
-
     // Payload failures continue on this listener. Only the setup failures above return.
     'session: loop {
     let target_slot = azos_ota::ota_inactive_slot();
-    let final_path  = azos_ota::ota_slot_path(target_slot);
     // Stage as .TMP; promote only after the payload checks out.
     let target_path = if target_slot == SLOT_A {
         azos_ota::OTA_SLOT_A_TMP_PATH
@@ -295,9 +304,6 @@ fn cmd_ota_recv(port: u16) {
     }
 
     // Raw image bytes, no header on disk: U-Boot boots the .BIN directly.
-    static mut OTA_CHUNK: [u8; 4096] = [0u8; 4096];
-    // SAFETY: The receiver claim is held for the lifetime of this borrow.
-    let chunk = unsafe { &mut *(&raw mut OTA_CHUNK) };
     let mut crc_state = Crc32State::new();
     // The image, then (header flag SIGNED) its signature file.
     let mut remaining = azos_ota::ota_stream_len(&header, azos_ota::OTA_SIDECAR_LEN);
@@ -451,37 +457,63 @@ fn cmd_ota_recv(port: u16) {
             if target_slot == SLOT_A { 'A' } else { 'B' }, auth_fw_version);
     }
 
-    // On copy failure the TMP stays. `O_TRUNC` can still empty `.BIN` mid-copy. Closing that needs a FAT32 rename.
-    if let Err(why) = azos_ota::ota_recv_guard() {
-        azos_records::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
-        let _ = azos_fs::vfs_unlink(target_path);
+    let image = Staged {
+        staged: target_path, fw_version: header.fw_version, size: header.image_size, crc: header.image_crc32,
+        sidecar: signed_stream.then_some(&sidecar[..sidecar_got]),
+    };
+    let authenticated = (trust == azos_ota::BootTrust::Verified).then_some(auth_fw_version);
+    if !put_in_slot(target_slot, &image, authenticated, chunk) {
         continue 'session;
     }
+
+    // Stay up for another push (the other slot, or a retry) before the reboot.
+    } // 'session: loop
+}
+
+/// An image staged beside its slot, its checks passed.
+struct Staged<'a> {
+    staged: &'a [u8],
+    fw_version: u32,
+    size: u32,
+    crc: u32,
+    /// The signature file that came with it.
+    sidecar: Option<&'a [u8]>,
+}
+
+/// Put `image` in `target_slot` and make it the next start's. `authenticated`: the version its signature covers. `false`, and the
+/// console says why: the slot is not selected.
+fn put_in_slot(target_slot: u8, image: &Staged<'_>, authenticated: Option<u32>, chunk: &mut [u8]) -> bool {
+    // On copy failure the TMP stays. `O_TRUNC` can still empty `.BIN` mid-copy. Closing that needs a FAT32 rename.
+    if let Err(why) = azos_ota::ota_install_guard(authenticated, image.size, image.crc) {
+        azos_records::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
+        remove_staged(image.staged);
+        return false;
+    }
     if !receive::promote(
-        target_path, final_path, header.image_size, header.image_crc32, chunk,
+        image.staged, azos_ota::ota_slot_path(target_slot), image.size, image.crc, chunk,
         || azos_fs::fat32::fat32_sync_checked().is_ok(),
     ) {
         azos_records::kconsoleln!(
             "[OTA] Promote {:?} → final failed — leaving .TMP in place for a retry",
-            target_path);
-        continue 'session;
+            image.staged);
+        return false;
     }
 
-    remove_staged(target_path);
+    remove_staged(image.staged);
 
     // The live sidecar is replaced only with the image it describes. A cut between promotion and this write mismatches the slot until the push is repeated.
-    if signed_stream && trust == azos_ota::BootTrust::Verified {
-        if let Err(step) = azos_ota::ota_write_sidecar(target_slot, &sidecar[..sidecar_got]) {
+    if let Some(sidecar) = image.sidecar.filter(|_| authenticated.is_some()) {
+        if let Err(step) = azos_ota::ota_write_sidecar(target_slot, sidecar) {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: the signature file of slot {} was not written ({}) — the slot stays \
                  mismatched until the push is repeated; the record is not moved",
                 if target_slot == SLOT_A { 'A' } else { 'B' }, step);
-            continue 'session;
+            return false;
         }
     }
 
     azos_records::kconsoleln!("[OTA] CRC OK — {} bytes written to slot {}",
-        total_written, if target_slot == SLOT_A { 'A' } else { 'B' });
+        image.size, if target_slot == SLOT_A { 'A' } else { 'B' });
 
     // `active_slot` moves only after verify, or an explicit unenforced install.
     // Withdraw the slot's previous set first. A cut leaves a slot nobody boots, and the record zeroes its epoch so boot does not take the old set for this kernel.
@@ -492,20 +524,64 @@ fn cmd_ota_recv(port: u16) {
     }
     // Only a `Verified` install records `auth_fw_version`. An unverified install must not pin the anti-rollback floor from the sender's `fw_version`.
     if let Err(why) = azos_ota::ota_commit_kernel_install(
-        target_slot, header.fw_version,
-        (trust == azos_ota::BootTrust::Verified).then_some(auth_fw_version),
-        header.image_size, header.image_crc32)
+        target_slot, image.fw_version, authenticated, image.size, image.crc)
     {
         azos_records::kconsoleln!("[OTA] REFUSED: {:?} — BOOTMETA left as it was", why);
-        continue 'session;
+        return false;
     }
 
     azos_records::kconsoleln!("[OTA] Active slot → {} (fw={}). Reboot to apply.",
         if target_slot == SLOT_A { 'A' } else { 'B' },
-        header.fw_version);
+        image.fw_version);
+    true
+}
 
-    // Stay up for another push (the other slot, or a retry) before the reboot.
-    } // 'session: loop
+/// The signature does not say which processor a kernel is for, and one for another would never count its own failed starts.
+fn for_this_processor(head: &[u8]) -> bool {
+    azos_ota::ota_image_machine(head).is_none_or(|m| m == <azos_arch::ArchImpl as azos_arch::ArchPlatform>::ELF_MACHINE)
+}
+
+/// `ota install <image> <signature file>`: a signed kernel from a mounted volume, a stick's under `/usb`, into the slot that does not
+/// run. The guards are the receiver's, and an image without a valid signature is refused in every build.
+fn cmd_ota_install(source: &[u8], signature: &[u8]) {
+    let Some(mut receiver) = RECEIVER.try_lock() else {
+        azos_records::kconsoleln!("[OTA] busy: a receiver is running");
+        return;
+    };
+    let (_, chunk) = &mut *receiver;
+    if let Err(why) = azos_ota::ota_recv_guard() {
+        azos_records::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
+        return;
+    }
+    let mut sidecar = [0u8; azos_ota::OTA_SIDECAR_LEN];
+    let azos_fs::WholeFile::Read(sig_len) = azos_fs::vfs_read_whole(signature, &mut sidecar, usize::MAX, &mut |_| {}) else {
+        azos_records::kconsoleln!("[OTA] cannot read the signature file — nothing written");
+        return;
+    };
+    let sidecar = &sidecar[..sig_len];
+    let target_slot = azos_ota::ota_inactive_slot();
+    let staged = if target_slot == SLOT_A { azos_ota::OTA_SLOT_A_TMP_PATH } else { azos_ota::OTA_SLOT_B_TMP_PATH };
+    let Some((size, crc)) = receive::stage(source, staged, azos_ota::OTA_MAX_IMAGE_SIZE, chunk, for_this_processor) else {
+        azos_records::kconsoleln!("[OTA] cannot read the image, it is empty, too large or for another processor, or its copy failed — live slot left untouched");
+        remove_staged(staged);
+        return;
+    };
+    // The verifier reads the volume, not the cache.
+    let _ = azos_fs::fat32_sync();
+    let (trust, why, fw_version) = azos_ota::secure_boot_verify_staged_with_sidecar(target_slot, sidecar);
+    if trust != azos_ota::BootTrust::Verified {
+        azos_records::kconsoleln!("[OTA] REFUSED: the image is {} ({}) — live slot left untouched", trust.as_str(), why.as_str());
+        remove_staged(staged);
+        return;
+    }
+    let floor = azos_ota::ota_read_boot_meta().min_fw_version;
+    if !azos_ota::ota_check_rollback_pure(fw_version, floor) {
+        azos_records::kconsoleln!("[OTA] REFUSED: the image is version {}, below the anti-rollback floor of {}", fw_version, floor);
+        remove_staged(staged);
+        return;
+    }
+    let image = Staged { staged, fw_version, size, crc, sidecar: Some(sidecar) };
+    let _ = put_in_slot(target_slot, &image, Some(fw_version), chunk);
 }
 
 /// Kernel task entry for CONFIG.INI `ota_auto_recv_port`. `port_arg` is that port, spawned when the key is non-zero.

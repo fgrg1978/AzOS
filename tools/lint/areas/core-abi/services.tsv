@@ -198,6 +198,7 @@ root	kernel/src/boot/line_handlers.rs	driver glue: binds arch,diagnostics,io,irq
 root	kernel/src/boot/azvol.rs	driver glue: binds boot-security,irq-time,memory,scheduler,syscall
 root	kernel/src/boot/boot_part.rs	boot disk by the partition the loader names: binds arch,diagnostics,io
 root	kernel/src/boot/install_target.rs	a person's word for an installer's disk: binds boot-security,diagnostics,io,irq-time,syscall
+root	kernel/src/boot/floor_loss.rs	a start without the TPM's rollback floor: binds arch,boot-security,diagnostics,io,irq-time,scheduler
 root	kernel/src/boot/trusted_screen.rs	the screen only a person reads: binds io,syscall
 root	kernel/src/boot/caches.rs	boot cache registration: binds caps-ipc,io,memory,scheduler,syscall
 root	kernel/src/boot/can.rs	driver glue: binds irq-time,scheduler

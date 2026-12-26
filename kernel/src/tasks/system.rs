@@ -97,6 +97,11 @@ pub(crate) fn idle_task(_arg: usize) {
 /// Kernel console on the UART. Runs once `console_mode` says no user shell
 /// holds the console, and owns `uart::CONSOLE_RX` from then on.
 pub(crate) fn recovery_task(_arg: usize) {
+    crate::boot::seed_hold::wait();
+    // An opened start has the console that its person was given, or none.
+    if crate::boot::seed_hold::opened() {
+        return;
+    }
     crate::console_mode::wait_for_recovery();
     azos_recovery::recovery_run()
 }

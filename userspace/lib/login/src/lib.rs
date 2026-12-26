@@ -63,12 +63,64 @@ pub mod status {
     pub const GONE: u32 = 7;
     /// No key a login may use.
     pub const BAD_KEY: u32 = 8;
-    /// The disk did not confirm the change: no key counts until the next boot.
+    /// Written, and the disk did not confirm it: the first user, or the key, does not count until the next boot.
     pub const UNCONFIRMED: u32 = 9;
     /// The write failed, or the TPM did not count it: the key before the change may count again from the next boot.
     pub const NOT_KEPT: u32 = 10;
-    /// The system is contained and takes no new key.
+    /// The system is contained: it takes no new key and no yes about a USB device.
     pub const CONTAINED: u32 = 11;
+}
+
+/// Where the kernel can show a code that only the person at the machine may read, by the build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CodePlace {
+    /// On the screen, if the machine has one (Kconfig `HMI_TRUSTED_PLANE`).
+    pub screen: bool,
+    /// Not on the serial line, which leads to another device (Kconfig `UART_CONSOLE_WIRED`).
+    pub wired: bool,
+}
+
+macro_rules! contained_usb {
+    ($keyboard:literal) => {
+        concat!("This machine is contained after an attack or a fault, so no yes counts. ", $keyboard, " You can still refuse the device. Nothing changed")
+    };
+}
+
+macro_rules! disk_code {
+    ($place:literal) => {
+        concat!("The kernel shows the disk, with the same eight letters and digits as here, and a code ", $place, ". To say yes, type that code on its keyboard with Ctrl and Alt held.")
+    };
+}
+
+impl CodePlace {
+    /// What an administrator is told whose yes about a USB device is taken. With no trusted screen the yes stands in for the code.
+    pub const fn allowed_usb(self) -> &'static str {
+        if self.screen {
+            "Your yes is taken. The device is read once more: if it is still the same it works until it is unplugged. On a machine with a screen a keyboard also types the code shown there"
+        } else {
+            "Your yes is taken. The device is read once more: if it is still the same it works until it is unplugged"
+        }
+    }
+
+    /// What the person is told who must say yes to an installation on a disk.
+    pub const fn disk_code(self) -> &'static str {
+        match (self.screen, self.wired) {
+            (true, false) => disk_code!("on the screen or the serial line of this machine"),
+            (false, false) => disk_code!("on the serial line of this machine"),
+            (true, true) => disk_code!("on the screen of this machine, never on its serial line, which leads to another device"),
+            (false, true) => "This machine cannot take a yes: this system shows the kernel's code on no screen, and the serial line leads to another device. Install from a medium built with the trusted plane (HMI_TRUSTED_PLANE).",
+        }
+    }
+
+    /// What an administrator is told whose yes a contained machine does not take.
+    pub const fn contained_usb(self) -> &'static str {
+        match (self.screen, self.wired) {
+            (true, false) => contained_usb!("It takes only a keyboard: somebody at the machine types on it the code that the screen or the serial line shows. If neither shows one, plug the keyboard in again."),
+            (false, false) => contained_usb!("It takes only a keyboard: somebody at the machine types on it the code that the serial line shows. If it shows none, plug the keyboard in again."),
+            (true, true) => contained_usb!("It takes only a keyboard: somebody at the machine types on it the code that the screen shows. The serial line leads to another device and never shows it: without a screen no new keyboard works until the operator ends the containment."),
+            (false, true) => contained_usb!("It takes no new keyboard either: it has no screen for the code, and its serial line leads to another device. When the operator has ended the containment, plug the device in again and answer again."),
+        }
+    }
 }
 
 /// What [`Login::ssh_key`] does with the key of the user the device made.

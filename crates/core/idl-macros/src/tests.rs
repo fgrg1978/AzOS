@@ -467,3 +467,29 @@ fn every_interface_checks_its_requests() {
     }
     assert!(seen >= 50, "only {seen} interfaces read");
 }
+
+/// The fenced examples of a module's documentation: the words after the fence, and the code.
+fn examples(src: &str) -> Vec<(String, String)> {
+    let text: String = src.lines().filter_map(|l| l.strip_prefix("//!")).map(|l| format!("{}\n", l.strip_prefix(' ').unwrap_or(l))).collect();
+    text.split("```").skip(1).step_by(2).filter_map(|b| b.split_once('\n')).map(|(kind, code)| (kind.into(), code.into())).collect()
+}
+
+/// rustdoc takes any error for a refusal without a code, a mistyped path included. So each one says its text, and imports
+/// what an example that builds does.
+/// Mutant `idl-example-other-error`.
+#[test]
+fn documented_refusals_name_their_error() {
+    let examples = examples(include_str!("../../idl/src/lint.rs"));
+    let imports = |code: &str| code.lines().filter(|l| l.starts_with("use ")).map(str::to_owned).collect::<Vec<_>>();
+    let built: Vec<_> = examples.iter().filter(|(kind, _)| kind.is_empty()).map(|(_, code)| imports(code)).collect();
+    let refusals: Vec<_> = examples.iter().filter(|(kind, _)| kind == "compile_fail").map(|(_, code)| code).collect();
+    assert_eq!(refusals.len(), 9);
+    for code in refusals {
+        assert!(built.contains(&imports(code)), "no example that builds imports this:\n{code}");
+        let (_, rest) = code.split_once("#[azos_interface(").expect(code);
+        let (attr, item) = rest.split_once(")]\n").expect(code);
+        let why = item.lines().find_map(|l| l.strip_prefix("// error: ")).expect(code);
+        let e = refused(attr, item);
+        assert!(e.contains(why), "wanted `{why}` in `{e}`");
+    }
+}

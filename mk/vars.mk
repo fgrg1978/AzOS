@@ -680,6 +680,10 @@ SDK_DIR_x86_64      = $(AZOS_OUT)/sdk/x86_64
 SDK_KEY_riscv64     = $(SDK_DIR_riscv64)/key
 SDK_KEY_aarch64     = $(SDK_DIR_aarch64)/key
 SDK_KEY_x86_64      = $(SDK_DIR_x86_64)/key
+# What the SDK takes from its configuration (tools/build/sdk_cargo.py --inputs), as last asked for.
+SDK_INPUTS_riscv64  = $(SDK_DIR_riscv64)/config.inputs
+SDK_INPUTS_aarch64  = $(SDK_DIR_aarch64)/config.inputs
+SDK_INPUTS_x86_64   = $(SDK_DIR_x86_64)/config.inputs
 SDK_KCONFIG_riscv64 = $(RV_USER_KCONFIG)
 SDK_KCONFIG_aarch64 = $(AARCH64_USER_KCONFIG)
 SDK_KCONFIG_x86_64  = $(X86_64_KCONFIG)
@@ -1196,13 +1200,20 @@ IMAGE_HASHES_X86_64 := $(OUT_BUILD)/image_hashes_x86_64.rs
 # programs' metadata) decides which of the programs above the build makes, the
 # digest tables bind and the system volume carries. The IMAGE_ELFS lists stay
 # the catalogue of everything this tree can build: the board manifest and the
-# scenario volumes read them whole. One selection for every ISA, read from
-# $(KCONFIG_CONFIG): which programs a system has does not depend on its ISA.
+# scenario volumes read them whole. The selection is read from $(KCONFIG_CONFIG)
+# on every ISA; the x86_64 table adds its kernel's own (X86_64_ON), and the x86_64 volumes carry that one's.
 USER_ON := $(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' '$(KCONFIG_CONFIG)' 2>/dev/null)
 # The kernels built in one out dir include the same digest tables. An out dir that builds kernels of two configurations
 # (the gate: generic and robot) names itself in TABLE_KCONFIG_OUT and every such .config in TABLE_KCONFIG_ALSO:
 # its tables bind the programs of all, whichever one a make has. A volume still carries what $(KCONFIG_CONFIG) enables.
 TABLE_ON := $(USER_ON) $(if $(TABLE_KCONFIG_OUT),$(if $(filter $(TABLE_KCONFIG_OUT),$(AZOS_OUT)),$(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' $(foreach c,$(TABLE_KCONFIG_ALSO),'$(c)'))))
+# An x86_64 kernel is built from X86_64_KCONFIG, whichever ISA $(KCONFIG_CONFIG) selects, and refuses a table without a
+# program that configuration starts. X86_64_ON is what it held when make read this file, $(x86_64_on) what it holds now.
+x86_64_on = $(shell sed -n -E 's/^CONFIG_USERSPACE_([A-Z0-9_]+)=y$$/\1/p' '$(X86_64_KCONFIG)' 2>/dev/null)
+X86_64_ON := $(x86_64_on)
+# What an x86_64 volume carries: the programs of the configuration its kernel is built from. An x86_64 $(KCONFIG_CONFIG) is
+# that one, and newer than its expansion after an edit; any other is read when the recipe runs, once it is expanded.
+x86_64_volume_on = $(if $(filter $(QEMU_DEV_KCONFIG),$(X86_64_DEFCONFIG)),$(USER_ON),$(x86_64_on))
 # $(call image_sel,<NAME=path ...>,<names>): the pairs whose image is one of the names.
 # ALL_USER_IMAGES=1 is for a bench or row that boots a program outside the configured system.
 image_sel = $(if $(ALL_USER_IMAGES),$(1),$(foreach e,$(1),$(if $(filter $(basename $(firstword $(subst =, ,$(e)))),$(2)),$(e))))
@@ -1211,25 +1222,31 @@ image_on = $(call image_sel,$(1),$(USER_ON))
 # $(call image_if,<NAME>,<text>): the text when the configuration enables NAME (a volume's
 # copy of an image whose build is itself conditional); ALL_USER_IMAGES=1 as above.
 image_if = $(if $(ALL_USER_IMAGES)$(filter $(1),$(USER_ON)),$(2))
+image_if_x86_64 = $(if $(ALL_USER_IMAGES)$(filter $(1),$(x86_64_volume_on)),$(2))
 elf_paths = $(foreach e,$(1),$(lastword $(subst =, ,$(e))))
 IMAGE_ELFS_ON         := $(call image_on,$(IMAGE_ELFS))
 IMAGE_ELFS_AARCH64_ON := $(call image_on,$(IMAGE_ELFS_AARCH64))
 IMAGE_ELFS_X86_64_ON  := $(call image_on,$(IMAGE_ELFS_X86_64))
+# Of a configuration not expanded yet nothing is known: the system volume then has the programs of $(KCONFIG_CONFIG).
+IMAGE_ELFS_X86_64_VOLUME := $(call image_sel,$(IMAGE_ELFS_X86_64),$(or $(x86_64_volume_on),$(USER_ON)))
 IMAGE_ELF_PATHS_ON         := $(call elf_paths,$(IMAGE_ELFS_ON))
 IMAGE_ELF_PATHS_AARCH64_ON := $(call elf_paths,$(IMAGE_ELFS_AARCH64_ON))
 IMAGE_ELF_PATHS_X86_64_ON  := $(call elf_paths,$(IMAGE_ELFS_X86_64_ON))
 # What the digest tables bind.
 IMAGE_ELFS_BOUND         := $(call image_sel,$(IMAGE_ELFS),$(TABLE_ON))
 IMAGE_ELFS_AARCH64_BOUND := $(call image_sel,$(IMAGE_ELFS_AARCH64),$(TABLE_ON))
-IMAGE_ELFS_X86_64_BOUND  := $(call image_sel,$(IMAGE_ELFS_X86_64),$(TABLE_ON))
+IMAGE_ELFS_X86_64_BOUND  := $(call image_sel,$(IMAGE_ELFS_X86_64),$(TABLE_ON) $(X86_64_ON))
 IMAGE_ELF_PATHS_BOUND         := $(call elf_paths,$(IMAGE_ELFS_BOUND))
 IMAGE_ELF_PATHS_AARCH64_BOUND := $(call elf_paths,$(IMAGE_ELFS_AARCH64_BOUND))
 IMAGE_ELF_PATHS_X86_64_BOUND  := $(call elf_paths,$(IMAGE_ELFS_X86_64_BOUND))
 # What the selection was when the tables and volumes were last made: they
 # depend on it, so a changed selection remakes them though no ELF moved.
 USER_ON_STAMP := $(OUT_BUILD)/user-images.on
+# The x86_64 table's own and the x86_64 volumes' own, so another X86_64_KCONFIG remakes nothing of another ISA.
+USER_ON_STAMP_X86_64 := $(X86_64_DIR)/user-images.on
+VOLUME_ON_STAMP_X86_64 := $(X86_64_DIR)/volume-images.on
 # CONFIG.INI of the volumes, up to its autorun line (which each recipe adds).
-DISK_INI_riscv64 := \# AzOS Configuration\nlog_level=1\nmotor_max_speed=100\nwatchdog_ms=500\nnet_ip=10.0.2.15\nnet_gateway=10.0.2.2\nnet_mask=255.255.255.0\nbehavior_server_ip=10.0.2.2\nbehavior_server_port=9000\nbehavior_l1_enabled=1\nbehavior_l2_enabled=1\nbehavior_l3_enabled=1\n
+DISK_INI_riscv64 := \# AzOS Configuration\nmotor_max_speed=100\nwatchdog_ms=500\nnet_ip=10.0.2.15\nnet_gateway=10.0.2.2\nnet_mask=255.255.255.0\nbehavior_server_ip=10.0.2.2\nbehavior_server_port=9000\nbehavior_l1_enabled=1\nbehavior_l2_enabled=1\nbehavior_l3_enabled=1\n
 DISK_INI_aarch64 := net_ip=10.0.2.15\nnet_gateway=10.0.2.2\nnet_mask=255.255.255.0\nbehavior_server_ip=10.0.2.2\nbehavior_server_port=9000\n
 DISK_INI_x86_64  := net_ip=10.0.2.15\nnet_gateway=10.0.2.2\nnet_mask=255.255.255.0\n
 

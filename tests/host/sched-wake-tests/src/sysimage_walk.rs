@@ -6,9 +6,9 @@
 //! `sysimage-boot-unverified-canary`, `sysimage-place-taken-canary`, `sysimage-reloc-unchecked-canary`.
 
 use super::elf_bounds::{
-    apply_relocs, aslr_steps, image_place, parse_header, read_loaded, relative_type, sysimage_file, sysimage_note, sysimage_rodata,
+    apply_relocs, aslr_steps, head_len, lay_head, HEAD_BYTES, image_place, parse_header, read_loaded, relative_type, sysimage_file, sysimage_note, sysimage_rodata,
     ImageParams, PlacedImage, SegWalk, SysImage, SysImageFile, SysImageFileRefusal, SysImageRefusal, SysImages, WalkEnd, WalkReject,
-    EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, IMAGE_FLOOR, PT_DYNAMIC, PT_LOAD, PT_NOTE, PT_SYSIMAGE_RELR,
+    EM_AARCH64, EM_RISCV, EM_X86_64, ET_DYN, ET_EXEC, IMAGE_FLOOR, PT_DYNAMIC, PT_GNU_PROPERTY, PT_LOAD, PT_NOTE, PT_SYSIMAGE_CALLS, PT_SYSIMAGE_RELR,
 };
 use super::aslr::{place_image, ImagePlace};
 use super::elf_walk::{image, params, Ph};
@@ -40,7 +40,7 @@ fn naming(s: SysImage) -> [(u32, Vec<u8>); 2] {
 /// `notes` as `AZOS` notes at `NOTE_AT`, behind the program headers `phs`
 /// (the note header is the one whose `p_offset` is `NOTE_AT`).
 fn client(m: u16, phs: &[Ph], notes: &[(u32, Vec<u8>)]) -> Vec<u8> {
-    let mut b = image(m, TEXT.3, phs, 0x3000);
+    let mut b = image(m, TEXT.3, phs, 0x5000);
     b[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
     let mut at = NOTE_AT;
     for (ty, d) in notes {
@@ -61,7 +61,13 @@ fn note_ph(notes: &[(u32, Vec<u8>)]) -> Ph {
 
 const TEXT: Ph = (PT_LOAD, 5, 0x1000, 0x20_1000, 0x100, 0x100);
 /// The client's copy of the data of [`IMG`], right after its window.
-const DATA: Ph = (PT_LOAD, 6, 0x2000, 0x34_0000, 0x100, 0x100);
+const DATA: Ph = (PT_LOAD, 6, 0x3000, 0x34_0000, 0x1000, 0x1000);
+/// Where the image calls the client: all of [`DATA`].
+const CALLS: Ph = calls_over(DATA);
+
+const fn calls_over(data: Ph) -> Ph {
+    (PT_SYSIMAGE_CALLS, 4, data.2, data.3, data.4, data.5)
+}
 
 fn run(m: u16, img: &[u8], loaded: Option<SysImage>) -> Result<WalkEnd, WalkReject> {
     run_on(m, img, [loaded.and_then(linked), None])
@@ -88,7 +94,7 @@ fn walk(img: &[u8], p: ImageParams) -> Result<(Vec<usize>, WalkEnd), WalkReject>
 
 fn bound(m: u16, s: SysImage) -> Vec<u8> {
     let notes = naming(s);
-    client(m, &[note_ph(&notes), TEXT, DATA], &notes)
+    client(m, &[note_ph(&notes), TEXT, DATA, CALLS], &notes)
 }
 
 #[test]
@@ -129,7 +135,65 @@ const STD: SysImage = SysImage { digest: [0xa5; 32], base: 0x34_0000, len: 0x3_0
 
 fn std_client(m: u16) -> Vec<u8> {
     let notes = naming(STD);
-    client(m, &[note_ph(&notes), TEXT, (PT_LOAD, 6, 0x2000, 0x37_0000, 0x100, 0x100)], &notes)
+    let data = (PT_LOAD, 6, 0x3000, 0x37_0000, 0x1000, 0x1000);
+    client(m, &[note_ph(&notes), TEXT, data, calls_over(data)], &notes)
+}
+
+/// **The loader is told where the pages are that the image calls the program through**, wherever the image is: it seals them. A
+/// program on no image has none.
+///
+/// Mutant `sysimage-calls-unmoved`: they are told where they were linked.
+#[test]
+fn calls_follow_the_image() {
+    for m in MACHINES {
+        for at in [PLACES[0], PLACES[1], IMG.base as usize] {
+            for delta in [0, OWN_DELTA] {
+                let (_, end) = walk(&bound(m, IMG), on(m, [Some(PlacedImage { image: IMG, at }), None], delta)).expect("it loads");
+                let start = at + IMG.len as usize;
+                assert_eq!(end.calls, (start, start + PAGE), "image at {at:#x}, program moved {delta:#x}");
+            }
+        }
+        let alone = [(ABI_TYPE, Version::new(1, 3).to_word().to_le_bytes().to_vec())];
+        assert_eq!(run(m, &client(m, &[note_ph(&alone), TEXT, CALLS], &alone), Some(IMG)).map(|e| e.calls), Ok((0, 0)));
+    }
+}
+
+/// **A client whose calls the loader could not seal does not run**: no header or two, pages that are not the first behind the
+/// window, a part of a page, bytes the file does not hold, whatever a header that is not loaded says, and a segment the kernel does
+/// not relocate.
+///
+/// Mutants `sysimage-calls-optional`, `sysimage-calls-unfilled`, `sysimage-calls-two-segments`.
+#[test]
+fn unsealable_calls_are_refused() {
+    let two = SysImage { data: 0x2000, ..IMG };
+    let notes = naming(two);
+    let data = (PT_LOAD, 6, 0x3000, DATA.3, 0x2000, 0x2000);
+    let calls = |at: u64, len: u64| (PT_SYSIMAGE_CALLS, 4, 0x3000, at, len, len);
+    let refused = Err(WalkReject::SysImage(SysImageRefusal::Calls));
+    for m in MACHINES {
+        let run = |phs: &[Ph]| run(m, &client(m, &[&[note_ph(&notes), TEXT][..], phs].concat(), &notes), Some(two)).map(|e| e.calls);
+        let start = DATA.3 as usize;
+        assert_eq!(run(&[data, calls(DATA.3, 0x1000)]), Ok((start, start + PAGE)));
+        assert_eq!(run(&[data, calls(DATA.3, 0x2000)]), Ok((start, start + 2 * PAGE)));
+        for phs in [
+            &[data][..],
+            &[data, calls(DATA.3, 0x1000), calls(DATA.3 + 0x1000, 0x1000)],
+            &[data, calls(DATA.3 + 0x1000, 0x1000)],
+            &[data, calls(TEXT.3, 0x1000)],
+            &[data, calls(DATA.3, 0x800)],
+            &[data, calls(DATA.3, 0)],
+            &[data, calls(DATA.3, 0x3000)],
+            &[data, calls(DATA.3, u64::MAX - 0xfff)],
+            &[(PT_LOAD, 6, 0x3000, DATA.3, 0x800, 0x2000), calls(DATA.3, 0x1000)],
+            &[(PT_LOAD, 4, 0x3000, DATA.3, 0x2000, 0x2000), calls(DATA.3, 0x1000)],
+            &[calls(DATA.3, 0x1000)],
+            // The writable segment has no file byte; a header that maps nothing names them, before it or after it.
+            &[(PT_LOAD, 6, 0x3000, DATA.3, 0, 0x2000), (PT_LOAD, 6, 0x3000, DATA.3, 0x2000, 0), calls(DATA.3, 0x1000)],
+            &[(PT_LOAD, 4, 0x3000, DATA.3, 0x2000, 0), (PT_LOAD, 6, 0x3000, DATA.3, 0, 0x2000), calls(DATA.3, 0x1000)],
+        ] {
+            assert_eq!(run(phs), refused, "{phs:x?}");
+        }
+    }
 }
 
 /// Each client gets the image it names, in either order.
@@ -300,8 +364,7 @@ fn client_words_are_relocated() {
     for m in MACHINES {
         let notes = naming(IMG);
         let own = (PT_LOAD, 6, 0x2000, TABLE, 0x810, 0x810);
-        let data = (PT_LOAD, 6, 0x2900, DATA.3 + 0x900, 0x100, 0x100);
-        let mut img = client(m, &[note_ph(&notes), TEXT, own, data, (PT_DYNAMIC, 6, 0x2400, TABLE + 0x400, 0x40, 0x40)], &notes);
+        let mut img = client(m, &[note_ph(&notes), TEXT, own, DATA, CALLS, (PT_DYNAMIC, 6, 0x2400, TABLE + 0x400, 0x40, 0x40)], &notes);
         for (i, (at, to)) in relocs.iter().enumerate() {
             let words = [*at, u64::from(relative_type(m)), *to];
             img[0x2000 + 24 * i..][..24].copy_from_slice(&words.map(u64::to_le_bytes).concat());
@@ -365,7 +428,6 @@ fn client_slides_clear_of_image() {
     }
 }
 
-// Canary `note-unknown-ignored-canary`: the critical one loads.
 /// The kernel judges a streamed image from the first bytes of its file.
 #[test]
 fn unread_note_is_refused() {
@@ -375,11 +437,65 @@ fn unread_note_is_refused() {
         let mut p = params(m, true);
         p.sysimage_note_type = SYSIMAGE_TYPE;
         p.sysimages = [linked(IMG), None];
-        let refused = SegWalk::new(&img[..NOTE_AT], img.len(), hdr, p).any(|s| s == Err(WalkReject::ProgramTable));
+        let refused = SegWalk::new(&img[..NOTE_AT], img.len(), hdr, p).any(|s| matches!(s, Err(WalkReject::Note { .. })));
         assert!(refused, "a client whose note was not read ran as a static program");
     }
 }
 
+/// A streamed image is judged by as much of its file as its notes take.
+#[test]
+fn far_note_runs_its_client() {
+    for m in MACHINES {
+        let img = bound(m, IMG);
+        let hdr = parse_header(&img, m).expect("the header parses");
+        let end = NOTE_AT + note_ph(&naming(IMG)).4 as usize;
+        let judged = |head: usize| {
+            let mut w = SegWalk::new(&img[..head], img.len(), hdr, on(m, [linked(IMG), None], 0));
+            (&mut w).collect::<Result<Vec<_>, _>>().map(|_| w.finish())
+        };
+        assert_eq!(judged(HEAD_BYTES).err(), Some(WalkReject::Note { end: end as u64, read: HEAD_BYTES }));
+        let head = head_len(&img[..HEAD_BYTES], m, img.len(), img.len());
+        assert_eq!(head, end);
+        assert_eq!(judged(head).expect("the client loads").sysimage, linked(IMG));
+        assert_eq!(head_len(&img[..HEAD_BYTES], m, img.len(), end), end, "the bound itself");
+        assert_eq!(head_len(&img[..HEAD_BYTES], m, img.len(), end - 1), HEAD_BYTES, "over the bound");
+    }
+}
+
+/// No more is read for a note outside the file, and the refusal names it.
+#[test]
+fn note_past_the_file_is_refused() {
+    for m in MACHINES {
+        let good = bound(m, IMG);
+        for at in [good.len() as u64, good.len() as u64 - 8, u64::MAX - 8, u64::MAX] {
+            let mut img = good.clone();
+            img[64 + 8..64 + 16].copy_from_slice(&at.to_le_bytes());
+            assert_eq!(head_len(&img[..HEAD_BYTES], m, img.len(), usize::MAX), HEAD_BYTES, "a note at {at:#x}");
+            let end = at.checked_add(note_ph(&naming(IMG)).4).unwrap_or(u64::MAX);
+            let why = run(m, &img, Some(IMG)).err();
+            assert_eq!(why, Some(WalkReject::Note { end, read: img.len() }), "a note at {at:#x}");
+            let said = why.unwrap().to_string();
+            assert!(said.contains(&format!("{end:#x}")) && said.contains(&format!("{:#x}", img.len())), "{said}");
+        }
+    }
+}
+
+/// What the digest is taken over, and what is loaded, starts with the bytes that were judged.
+#[test]
+fn judged_bytes_are_the_loaded_ones() {
+    let (head, file) = ([1u8; 10], [2u8; 25]);
+    for run in [1, 4, 10, 25] {
+        let mut out = Vec::new();
+        for (i, part) in file.chunks(run).enumerate() {
+            let mut part = part.to_vec();
+            lay_head(&head, i * run, &mut part);
+            out.extend(part);
+        }
+        assert_eq!(out, [&[1u8; 10][..], &[2u8; 15][..]].concat(), "in runs of {run}");
+    }
+}
+
+// Canary `note-unknown-ignored-canary`: the critical one loads.
 #[test]
 fn unknown_critical_note_is_refused() {
     for m in MACHINES {
@@ -426,12 +542,34 @@ fn boot(file: &[u8], digest: [u8; 32], expected: Option<[u8; 32]>, m: u16) -> Re
 }
 
 const FILE: SysImageFile =
-    SysImageFile { base: IMG.base as usize, text: IMG.base as usize + PAGE, len: 2 * PAGE, span: SPAN, window: PAGE };
+    SysImageFile { base: IMG.base as usize, text: IMG.base as usize + PAGE, len: 2 * PAGE, span: SPAN, window: PAGE, pads: false };
 
 #[test]
 fn boot_takes_the_sealed_image() {
     for m in MACHINES {
         assert_eq!(boot(&sysimage(m, 4, 5), [7; 32], Some([7; 32]), m), Ok(FILE));
+    }
+}
+
+/// **The image says by its own properties that its text has landing pads**, and properties that do not read refuse it.
+#[test]
+fn image_text_names_its_pads() {
+    for m in MACHINES {
+        let ty: u32 = if m == EM_X86_64 { 0xc000_0002 } else { 0xc000_0000 };
+        let marked = |note: u32, bits: u32| {
+            let mut file = sysimage(m, 4, 5);
+            let words = [4, 16, note, u32::from_le_bytes(*b"GNU\0"), ty, 4, bits, 0];
+            file[0x800..0x820].copy_from_slice(&words.map(u32::to_le_bytes).concat());
+            let header = 64 + 3 * 56;
+            file[header..header + 4].copy_from_slice(&PT_GNU_PROPERTY.to_le_bytes());
+            file[header + 8..header + 16].copy_from_slice(&0x800u64.to_le_bytes());
+            file[header + 32..header + 40].copy_from_slice(&32u64.to_le_bytes());
+            file[56..58].copy_from_slice(&4u16.to_le_bytes());
+            boot(&file, [7; 32], Some([7; 32]), m)
+        };
+        assert_eq!(marked(5, 1), Ok(SysImageFile { pads: true, ..FILE }), "machine {m:#x}");
+        assert_eq!(marked(5, 2), Ok(FILE), "machine {m:#x}: another bit");
+        assert_eq!(marked(1, 1), Err(SysImageFileRefusal::Layout), "machine {m:#x}: another note");
     }
 }
 

@@ -86,21 +86,16 @@ pub fn kernel_cmdline(fw_table: usize, out: &mut [u8]) -> Option<usize> {
     Some(n)
 }
 
-/// The partition the EFI application, or Limine, was loaded from (`ArchEntry::boot_partition`).
+/// The disk the EFI application, or Limine, was loaded from, and the partition (`ArchEntry::boot_partition`).
 pub fn boot_partition() -> Option<azos_arch_api::BootPartition> {
     use azos_arch_api::BootPartition;
     #[cfg(feature = "x86-limine")]
     if let Some((disk, partition)) = crate::entry::x86_64::ext::limine::boot_partition() {
-        return Some(BootPartition { partition, disk: Some(disk).filter(|d| *d != [0; 16]), path: [(0, 0); 4], steps: 0, sata_port: None });
+        let guid = |g: [u8; 16]| Some(g).filter(|g| *g != [0; 16]);
+        return Some(BootPartition { partition: guid(partition), usb: false, disk: guid(disk), path: [(0, 0); 4], steps: 0, sata_port: None });
     }
     let boot = platform().efi?.boot;
-    (boot.partition != [0; 16]).then(|| BootPartition {
-        partition: boot.partition,
-        disk: None,
-        path: boot.pci.map(|[device, function]| (device, function)),
-        steps: boot.steps as usize,
-        sata_port: boot.sata.checked_sub(1).map(|p| p as u16),
-    })
+    if boot.named { BootPartition::handed(&boot.handed()) } else { None }
 }
 
 /// The PVH `hvm_start_info` (memory map, command line, RSDP) and the ACPI

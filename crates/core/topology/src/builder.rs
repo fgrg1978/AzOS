@@ -382,7 +382,7 @@ const RESOURCE_MEMCTL: &[u8] = b"memctl";
 /// are the rows of a deployment that call a model (`WRITE`, added by its
 /// signed topology): a call carries the badge of the row that made it, and
 /// that badge is the context the broker admits, accounts and answers.
-const RESOURCE_ENDPOINT_INFER: &[u8] = b"endpoint.infer";
+pub(crate) const RESOURCE_ENDPOINT_INFER: &[u8] = b"endpoint.infer";
 
 // Matches the legacy `HandleKind::Motor(0)`/`Motor(1)` RW grant the autorun
 // seed already makes (`kernel/src/tasks/loader.rs`) — dual-mode migration, both
@@ -483,20 +483,22 @@ const LINK_KEY_IDENTITY: CapSpec = CapSpec {
 // The kernel-hosted `keys` interface (`azos_devif::keys`): the bare interface
 // name, no resource (the keystore is per owner, and the owner is the caller's).
 const RESOURCE_KEYS:       &[u8] = b"keys";
-/// The SSH server's ops on `keys` (`azos_abi::keys_ops`, which `azos_devif` shares).
-pub const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS;
+/// The SSH server's ops on `keys` (`azos_abi::keys_ops`, which `azos_devif` shares), with the answer about a USB device where
+/// it asks an administrator for one ([`SSH_ASKS_USB`]).
+pub const KEYS_SSH_OPS: u64 = azos_abi::keys_ops::SSH_OPS | (SSH_ASKS_USB as u64) << azos_abi::keys_ops::op::DEVICE_ANSWER;
 /// The grant of a task that signs with a key the kernel keeps (`SSHD.ELF`: its
 /// host key): `READ` (the public part, the signature) and `WRITE` (to open the
 /// key) on `keys`, with the signing, key exchange and login operations in
 /// [`KEYS_SSH_OPS`]. The task cannot bring
 /// a key of its own in, derive from one, wrap one so that it leaves, or
 /// destroy one: the kernel holds every call through the capability to the mask
-/// before the interface runs. `EXEC` (wrapping) is not granted at all. A
+/// before the interface runs. `EXEC` is granted only with the answer about a USB
+/// device, which needs it; the mask keeps the wrapping ops out. A
 /// signed topology's grant of `keys` with `WRITE` and no mask (every op) can
 /// write login records too, naming its holder.
 const KEYS_SIGNER: CapSpec = CapSpec {
     kind: CapKind::Endpoint,
-    perms: CapPerms::RW,
+    perms: if SSH_ASKS_USB { CapPerms::RW.union(CapPerms::EXEC) } else { CapPerms::RW },
     target: MaybeStr::from_bytes(RESOURCE_KEYS), transfer: false, actuator: false, ops: KEYS_SSH_OPS,
 };
 /// The login service's ops on `keys` (`azos_abi::keys_ops`).
@@ -1405,7 +1407,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.set_last_task_mem_pages(REFLEX_MEM_PAGES);
     }
     if COMPCLI_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_COMPCLI_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &[ROOT_RO])
+        topo.push_task(MaybeStr::from_bytes(TASK_COMPCLI_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), SERVICE_PRIORITY, &[FAT_RO])
             .expect("default_minimal_topology: COMPCLI.ELF push failed");
         topo.set_last_task_mem_pages(COMPCLI_MEM_PAGES);
     }
@@ -1847,6 +1849,9 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
         topo.push_task(MaybeStr::from_bytes(TASK_TERMD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), CLIENT_SERVICE_PRIORITY, TERMD_CAPS)
             .expect("default_minimal_topology: TERMD.ELF push failed");
         topo.set_last_task_mem_pages(TERMD_MEM_PAGES);
+        // Every program that draws or reads here is one request, and the shell's calls follow it: what one of them had read
+        // must not stay with the server and reach the person's shell in its next answer.
+        topo.set_last_task_requests_apart(true);
         topo.set_last_task_restart(crate::types::RestartPolicy::OnFailure);
     }
     // The name server: the signed rows' `imports` are answered here. Its row
@@ -1967,7 +1972,7 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // signed topology). Neither row exists on a small board ([`PKGD_ROW`]),
     // where no package is expected and the buffers (Kconfig `PKG_MAX_KB`) and
     // two images are a cost. `AZPKG.ELF` holds `WRITE` on the same name and
-    // nothing else; the shell holds the right to start it (not under
+    // reads `/fat`; the shell lends it the package file and holds the right to start it (not under
     // `CONSOLE_LOCKDOWN`). With Kconfig `PKG_VOLUME` the volume packages are
     // installed on is declared beside them, and the installer alone writes it.
     if PKGD_ROW {
@@ -2012,9 +2017,8 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // Hypervisor H1 (Kconfig HV, `userspace/services/vmmd`): the ring-3 device
     // models of a guest. The guest holds no warrant; this row does, so the
     // guest's effects (its disk file, its console bytes, its frames) pass the
-    // same envelope and leave the same record as a native task's. Started
-    // wherever the hypervisor core is built: with no `[guest.NAME]` row there
-    // is no `vm.0` and it exits at once. The built-in topology declares no
+    // same envelope and leave the same record as a native task's. With no
+    // `[guest.NAME]` row the boot leaves it out of the manager's plan. The built-in topology declares no
     // guest, so the row carries only `VMMD.ELF`'s own frames
     // (`VMMD_MEM_PAGES`); a signed `CAPS.TOML` that declares one writes this
     // row with `mem_pages` of at least `vmmd_pages(guests)` (the guest's RAM is
@@ -2167,13 +2171,13 @@ pub fn fill_default_minimal(topo: &mut Topology<'static>) {
     // sign (the host key lives in the kernel's keystore and never reaches the
     // task), `/fat` read-write (it keeps its logs there; see `SSHD_CAPS` for
     // why not narrower), the right to
-    // start `TOOLBOX.ELF` and nothing else (a login is not the console: the
-    // privileged tools are not on this list), the read-only root directory it
-    // opens those beneath, and the kernel's view of the signed topology's logins.
+    // start `TOOLBOX.ELF` and, with Kconfig SSHD_ADMIN_TOOLS, the tools the
+    // kernel starts for an administrator alone (`SSH_ADMIN_IMAGES`), and the
+    // kernel's view of the signed topology's logins.
     // Its network is one listening port. Pushed after the MCP bridge, so no
     // index another test pins moves.
     if SSHD_ROW {
-        topo.push_task(MaybeStr::from_bytes(TASK_SSHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, sshd_caps(azos_limits::SSHD_COREUTIL_EXEC))
+        topo.push_task(MaybeStr::from_bytes(TASK_SSHD_IMAGE), MaybeStr::from_bytes(NAME_BEST_EFFORT), TOOL_PRIORITY, sshd_caps(azos_limits::SSHD_COREUTIL_EXEC, azos_limits::SSHD_ADMIN_TOOLS))
             .expect("default_minimal_topology: SSHD.ELF push failed");
         topo.set_last_task_mem_pages(SSHD_MEM_PAGES);
         // A login is a human's session: the server and, by inheritance at the
@@ -2798,6 +2802,13 @@ pub fn login_call_withheld(spec: &CapSpec<'_>, logins: usize) -> bool {
         && !spec.perms.contains(CapPerms::READ)
         && !console_gated(logins)
 }
+/// Is `spec`, a grant of the row `row`, the shell tools' sound? On a locked console it is minted only for a
+/// program started in the session of a person who logged in.
+pub fn session_sound(row: &crate::types::TaskSpec<'_>, spec: &CapSpec<'_>) -> bool {
+    row.name.as_bytes() == TASK_TOOLBOX_IMAGE
+        && spec.kind == CapKind::Endpoint
+        && [RESOURCE_ENDPOINT_AUDIO, RESOURCE_SOUND].contains(&spec.target.as_bytes())
+}
 /// The component manager's image (`userspace/services/compmgr`).
 pub const TASK_COMPMGR_IMAGE: &[u8] = b"COMPMGR.ELF";
 /// Does the built-in topology carry the component manager's row? Only when
@@ -3063,10 +3074,21 @@ pub const TASK_SSHD_IMAGE: &[u8] = b"SSHD.ELF";
 /// Does the built-in topology carry the SSH server's row (Kconfig `SSHD`: on
 /// in the server preset)? It starts at boot with the row.
 pub const SSHD_ROW: bool = azos_limits::SSHD;
+/// Does the SSH server take an administrator's answer about a USB device that waits (Kconfig `SSHD_USB_APPROVE`)?
+pub const SSH_ASKS_USB: bool = SSHD_ROW && azos_limits::SSHD_USB_APPROVE;
 
-/// The row of `SSHD.ELF`, with or without the right to start `COREUTIL.ELF`.
-pub const fn sshd_caps(coreutil_exec: bool) -> &'static [CapSpec<'static>] {
-    if coreutil_exec || cfg!(feature = "sshd-coreutil-canary") { SSHD_CAPS_COREUTIL } else { SSHD_CAPS }
+/// What the SSH server starts for an administrator alone (Kconfig `SSHD_ADMIN_TOOLS`), each with whether the volume carries it:
+/// power, the system's update, packages. Nothing here makes a user or gives a permission: that is for the console.
+pub const SSH_ADMIN_IMAGES: &[(&[u8], bool)] = &[
+    (TASK_POWER_IMAGE, azos_limits::USERSPACE_POWER),
+    (TASK_OTA_IMAGE, azos_limits::USERSPACE_OTA),
+    (TASK_PKG_IMAGE, PKGD_ROW),
+];
+
+/// The row of `SSHD.ELF`, with or without the right to start `COREUTIL.ELF` and [`SSH_ADMIN_IMAGES`].
+pub const fn sshd_caps(coreutil_exec: bool, admin_tools: bool) -> &'static [CapSpec<'static>] {
+    let all = if coreutil_exec || cfg!(feature = "sshd-coreutil-canary") { SSHD_CAPS_COREUTIL } else { SSHD_CAPS };
+    if admin_tools { all } else { all.split_at(all.len() - SSH_ADMIN_COUNT).0 }
 }
 
 /// A development build trusts the TEST key as a package signer (`crate::test_signer`): with no warrant, the frames of a

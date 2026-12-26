@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! One connection at a time. Logins are keys the signed topology lists, or the one the device's own user has. The host secret never reaches this program.
+//! A few connections before the login and one session after it, each in a thread of its own. Logins are keys the signed topology lists, or the one the device's own user has. The host secret never reaches this program.
 
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "azos", feature(cfg_overflow_checks, azos_ext))]
@@ -32,13 +32,27 @@ mod session;
 
 use auth::AuthKey;
 use core::sync::atomic::Ordering;
-use azos_inspect_lib::{str_in, Inspector, Source};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
+use azos_abi::ssh_orders;
+use azos_crypto::ct::{scrub_stack, secure_zero};
+use azos_crypto::keystore::order_mark;
+use azos_inspect_lib::{str_in, Error, Inspector, Source};
 use azos_libsys as sys;
 use azos_libsys::spawn;
 use sys::call_error::FsError;
 use req::{Lend, ReqBuilder};
-use server::{Config, Decision, Env, Event, Rule, Server, Verdict};
-use session::{Exit, Read, Runner, Session};
+use server::{Config, Decision, Env, Event, Rule, Sent, Server, Verdict};
+use session::{Exit, Read, Runner, Session, Typed, Unread, Waiting};
+
+const _: () = assert!(session::PASSPHRASE_MAX == azos_login::PASSPHRASE_MAX);
+/// The kernel's own judgement has these too.
+const ORDERS: ssh_orders::Options = ssh_orders::Options {
+    passphrase: azos_limits::SSHD_ADMIN_PASSPHRASE,
+    remove: azos_limits::SSHD_ADMIN_PKG_REMOVE,
+    admit: azos_limits::SSHD_ADMIN_PKG_ADMIT,
+};
+const CODE_PLACE: azos_login::CodePlace = azos_login::CodePlace { screen: azos_limits::HMI_TRUSTED_PLANE, wired: azos_limits::UART_CONSOLE_WIRED };
 
 /// Kernel port for this Domain's memory pressure. 0 means there is none.
 static PRESSURE_PORT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
@@ -81,15 +95,19 @@ const LOGINS_ARE: &[u8] = b"logins are in /fat/SSHLOGIN.LOG\n";
 const REFUSAL_LOG: FatLog = FatLog { log: b"/fat/SSHAUTH.LOG\0", old: b"/fat/SSHAUTH.OLD\0" };
 /// A log is rotated once it reaches this many bytes.
 const LOG_MAX: usize = 32 * 1024;
-/// First window, in ms. Refusals of one kind, and extra connections during a session, are written once per window, so a flood cannot wear the flash.
+/// First window, in ms. Refusals of one kind, and connections that got or kept no place, are written once per window, so a flood cannot wear the flash.
 const REFUSAL_WINDOW_MS: u64 = 10_000;
 /// Milliseconds a closing connection gets to send what it still has.
 const FLUSH_MS: u64 = 2_000;
 /// Loop sleep, in ms, while the connection is busy. `IDLE_MS` is the sleep after it has been quiet.
 const BUSY_MS: u64 = 1;
 const IDLE_MS: u64 = 5;
-/// Pause between accept attempts while nobody is connected.
+/// Pause between accept attempts.
 const LISTEN_MS: u64 = 20;
+/// Connections looked at before the rest of the turn.
+const ACCEPT_BURST: usize = 16;
+/// The stack of a connection, as large as the one the image asks for.
+const STACK: usize = 64 * 1024;
 /// How often the keys are looked at for one that came or went, in ms.
 const KEYS_MS: u64 = 1000;
 /// Poll period of the wait for the entropy seed.
@@ -141,13 +159,32 @@ fn write_file(path: &[u8], flags: sys::OpenFlags, data: &[u8]) -> Result<(), ()>
     Ok(())
 }
 
+/// What the connections share.
 struct Host {
     /// Kernel `keys` endpoint. `host_key` is this host key's handle on it.
     keys: azos_abi::cap::HandleWord,
     host_key: u32,
+    door: Mutex<policy::Door>,
+    books: Mutex<Books>,
+}
+
+/// A panic ends the program, so no lock is ever left poisoned.
+fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One connection, for the server that decides about it.
+struct Caller<'h> {
+    host: &'h Host,
+    id: u32,
+}
+
+/// What is written about the connections.
+struct Books {
+    keys: azos_abi::cap::HandleWord,
     logs: policy::Logs<FatLog>,
     records: policy::Records,
-    /// Connections closed because one was being served, counted per window.
+    /// Connections that got no place or lost it, counted per window.
     extra: policy::Refusals,
     /// Unsigned probes for keys we do not list, counted per window.
     probes: policy::Refusals,
@@ -176,7 +213,7 @@ impl policy::Volume for FatLog {
     }
 }
 
-impl Host {
+impl Books {
     /// `verdict`: of the login that `line` is about, or of the refusal it is.
     fn log(&mut self, verdict: Verdict, line: &[u8]) {
         let mut rec = line.to_vec();
@@ -187,10 +224,8 @@ impl Host {
         // This file is the only copy. `Trail` will not cut it unless the old bytes were saved.
         self.logs.record(verdict, &rec);
     }
-}
 
-impl Host {
-    /// Count a refused connection. The window writes one record.
+    /// Count a connection with no place. The window writes one record.
     fn connection_refused(&mut self, now: u64) {
         if let Some(n) = self.extra.refused(now) {
             self.refusals_record(n);
@@ -213,24 +248,9 @@ impl Host {
     /// A refusal that carries a report is also the kernel's record, in the sealed log. The kernel has that of a login since [`Env::admit`].
     fn write(&mut self, d: &Decision) {
         if d.verdict == Verdict::Refuse {
-            let _ = self.report(d);
+            let _ = report(self.keys, d);
         }
         self.log(d.verdict, &d.line());
-    }
-
-    /// Pass `d` to the kernel when it carries a report. `false` only if the kernel refused.
-    fn report(&self, d: &Decision) -> bool {
-        let Some(r) = &d.report else { return true };
-        let kind = match d.rule {
-            Rule::Login => sys::dev::keys::report_kind::KEY,
-            Rule::Kex => sys::dev::keys::report_kind::KEX,
-            Rule::Session => sys::dev::keys::report_kind::REQUEST,
-        };
-        if let (Some(p), Some(key)) = (&r.proof, d.key) {
-            // A refused proof is not the end of it: the report that follows is refused by the kernel and recorded.
-            let _ = sys::dev::keys_login_prove(self.keys, &r.user, &key, &p.session_id, &p.signature);
-        }
-        sys::dev::keys_login_report(self.keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user).is_ok()
     }
 
     fn probes_record(&mut self, n: u32) {
@@ -251,40 +271,64 @@ impl Host {
             verdict: Verdict::Refuse,
             subject: b"(connection)".to_vec(),
             key: None,
-            why: "one connection at a time",
+            why: "every place before the login is taken, a session is open, or its network is not known",
             count: n,
             report: None,
         });
     }
 }
 
-impl Env for Host {
+/// Pass `d` to the kernel when it carries a report. `false` only if the kernel refused.
+fn report(keys: azos_abi::cap::HandleWord, d: &Decision) -> bool {
+    let Some(r) = &d.report else { return true };
+    let kind = match d.rule {
+        Rule::Login => sys::dev::keys::report_kind::KEY,
+        Rule::Kex => sys::dev::keys::report_kind::KEX,
+        Rule::Session => sys::dev::keys::report_kind::REQUEST,
+    };
+    if let (Some(p), Some(key)) = (&r.proof, d.key) {
+        // A refused proof is not the end of it: the report that follows is refused by the kernel and recorded.
+        let _ = sys::dev::keys_login_prove(keys, &r.user, &key, &p.session_id, &p.signature);
+    }
+    sys::dev::keys_login_report(keys, kind, d.verdict == Verdict::Admit, r.attempt, r.reason, &r.user).is_ok()
+}
+
+impl Env for Caller<'_> {
     fn probe_refused(&mut self, _user: &[u8], _key: [u8; 32]) {
-        if let Some(n) = self.probes.refused(sys::vdso_uptime_ms()) {
-            self.probes_record(n);
+        let mut books = locked(&self.host.books);
+        if let Some(n) = books.probes.refused(sys::vdso_uptime_ms()) {
+            books.probes_record(n);
         }
     }
 
     fn kex_cookie(&mut self) -> Option<[u8; 16]> {
-        sys::dev::keys_kex_cookie(self.keys).ok()
+        sys::dev::keys_kex_cookie(self.host.keys).ok()
     }
 
     fn sign_kex(&mut self, input: &[u8]) -> Option<[u8; 64]> {
-        sys::dev::keys_sign_kex(self.keys, self.host_key, input).ok()
+        sys::dev::keys_sign_kex(self.host.keys, self.host.host_key, input).ok()
     }
 
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {
-        sys::dev::keys_sign(self.keys, self.host_key, msg).ok()
+        sys::dev::keys_sign(self.host.keys, self.host.host_key, msg).ok()
     }
 
     fn decision(&mut self, d: Decision) {
-        if let Some(d) = self.records.record(d, sys::vdso_uptime_ms()) {
-            self.write(&d);
+        let mut books = locked(&self.host.books);
+        if let Some(d) = books.records.record(d, sys::vdso_uptime_ms()) {
+            books.write(&d);
         }
     }
 
-    fn admit(&mut self, d: &Decision) -> bool {
-        self.report(d)
+    fn admit(&mut self, d: &Decision) -> Result<(), &'static str> {
+        if !locked(&self.host.door).enter(self.id) {
+            return Err(server::SESSION_OPEN);
+        }
+        if report(self.host.keys, d) { Ok(()) } else { Err(server::KERNEL_REFUSED) }
+    }
+
+    fn end_login(&mut self) {
+        let _ = sys::dev::keys_login_drop(self.host.keys, true);
     }
 }
 
@@ -342,8 +386,8 @@ fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
 static LOGINS_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
 
 /// Keys from the signed topology, `inspect.logins` at `logins/<n>/{user, key}`, and the one the device's own user set at the
-/// console, `first/{user, key}`. Read again on every connection.
-fn load_keys() -> auth::Parsed {
+/// console, `first/{user, key}`. Read again on every connection. `None`: the view could not be read, which says nothing about the keys.
+fn load_keys() -> Option<auth::Parsed> {
     let mut out = auth::Parsed::default();
     let mut cell = LOGINS_VIEW.lock();
     if cell.is_none() {
@@ -353,13 +397,12 @@ fn load_keys() -> auth::Parsed {
         match tree {
             Ok(t) => *cell = Some(t),
             Err(rc) => {
-                put(&format!("[sshd] cannot read the logins view (rc {rc}): no key can log in\n"));
-                return out;
+                put(&format!("[sshd] cannot read the logins view (rc {rc}): the keys stay as they were\n"));
+                return None;
             }
         }
     }
-    let Some(tree) = cell.as_mut() else { return out };
-    let _ = tree.with(Source::Public, |r| {
+    let read = cell.as_mut()?.with(Source::Public, |r| {
         out = auth::Parsed::default();
         if let Some(first) = r.lookup("first")? {
             if let (Some(u), Some(k)) = (str_in(r, first, "user")?, str_in(r, first, "key")?) {
@@ -370,12 +413,38 @@ fn load_keys() -> auth::Parsed {
             }
         }
         let Some(dir) = r.lookup("logins")? else { return Ok(()) };
+        let mut moved = Ok(());
         r.children(dir, &mut |info, _| match (str_in(r, info.id, "user"), str_in(r, info.id, "key")) {
             (Ok(Some(u)), Ok(Some(k))) => out.add(u.as_bytes(), k.as_bytes()),
+            (Err(e @ (Error::Restructured | Error::Contended)), _) | (_, Err(e @ (Error::Restructured | Error::Contended))) => moved = Err(e),
             _ => out.skipped += 1,
-        })
+        })?;
+        moved
     });
-    out
+    read.ok().map(|()| out)
+}
+
+/// The public view, mapped by the first `usb`.
+static PUBLIC_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
+/// The most devices one `usb` lists.
+const USB_LISTED: usize = 32;
+
+fn waiting_usb() -> Result<Vec<Waiting>, Unread> {
+    let mut all: Vec<Waiting> = Vec::new();
+    let mut past = Vec::new();
+    let mut view = PUBLIC_VIEW.lock();
+    if view.is_none() {
+        *view = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok().and_then(|m| Inspector::from_words(m, None).ok());
+    }
+    let tree = view.as_mut().ok_or(Unread)?;
+    while past.len() < USB_LISTED {
+        let Some(d) = tree.waiting_usb(&past, &[]).map_err(|_| Unread)? else { break };
+        let words: String = d.own_words().collect();
+        let text = format!("{} on USB {}, port {}: \"{words}\" ({:04x}:{:04x})", d.can_do(), d.controller, d.root_port, d.vendor, d.product);
+        past.push(d.claim);
+        all.push(Waiting { claim: d.claim, text });
+    }
+    Ok(all)
 }
 
 struct Spawner {
@@ -449,7 +518,7 @@ impl Spawner {
 }
 
 impl Runner for Spawner {
-    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Typed], user: &[u8], passphrase: Option<&[u8]>) -> Result<(), &'static str> {
         let mut image = [0u8; path::PATH_MAX + 1];
         let il = Self::image(&argv[0], &mut image)?;
         let mut rb = ReqBuilder::new();
@@ -483,13 +552,21 @@ impl Runner for Spawner {
         let user_session = azos_limits::SSHD_USER_SESSION;
         let mut flags = sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP;
         if user_session {
-            if sys::dev::keys_login_grant(self.keys, user).is_err() {
+            let armed = match passphrase {
+                Some(passphrase) => as_order(argv, order_mark)
+                    .ok_or(sys::dev::outcome::BAD_ARGUMENT)
+                    .and_then(|order| with_credential(user, passphrase, |words| sys::dev::keys_login_confirm(self.keys, user, order, words)))
+                    .map_err(not_confirmed),
+                None => sys::dev::keys_login_grant(self.keys, user).map(|_| ()).map_err(|_| "the kernel would not start a session for this user"),
+            };
+            if let Err(why) = armed {
                 close_all();
-                return Err("the kernel would not start a session for this user");
+                return Err(why);
             }
             flags |= azos_abi::ushell::SPAWN_F_USER;
         }
-        let mut storage = alloc::vec![0; req::REQUEST_CAPACITY];
+        // The arguments are in it.
+        let mut storage = Typed::from(alloc::vec![0; req::REQUEST_CAPACITY]);
         let r = rb.finish(flags, &mut storage);
         let started = match r {
             Some(req) => sys::domain::launch_for(&image[..il]).and_then(|launch| sys::domain::spawn(launch, &image[..il + 1], Some(req))),
@@ -503,7 +580,7 @@ impl Runner for Spawner {
             }
             close_all();
             return Err(match tid {
-                r if r == -(sys::Status::Denied as isize) => "not permitted (no launch grant for this image)",
+                r if r == -(sys::Status::Denied as isize) => "not permitted over ssh, for this user or with these words",
                 r if r == -(sys::Status::Quota as isize) => "image exceeds its topology memory budget",
                 _ => "could not start",
             });
@@ -518,6 +595,11 @@ impl Runner for Spawner {
         self.unread = 0;
         self.status = None;
         Ok(())
+    }
+
+    fn asks_passphrase(&self, argv: &[Typed]) -> bool {
+        azos_limits::SSHD_ADMIN_TOOLS
+            && as_order(argv, |file, words| ssh_orders::judge(ORDERS, file, words)) == Some(ssh_orders::Judged::WithPassphrase)
     }
 
     fn write_stdin(&mut self, data: &[u8]) -> usize {
@@ -584,6 +666,49 @@ impl Runner for Spawner {
             let _ = sys::domain::stop(self.domain, how);
         }
     }
+
+    fn waiting_usb(&mut self) -> Option<Result<Vec<Waiting>, Unread>> {
+        azos_limits::SSHD_USB_APPROVE.then(waiting_usb)
+    }
+
+    fn answer_usb(&mut self, user: &[u8], passphrase: &[u8], claim: u64, yes: bool) -> &'static str {
+        use sys::dev::outcome;
+        match with_credential(user, passphrase, |words| sys::dev::keys_device_answer(self.keys, user, words, claim, yes)) {
+            Ok(()) if yes => CODE_PLACE.allowed_usb(),
+            Ok(()) => "Refused until it is unplugged",
+            Err(outcome::NOT_READY) => CODE_PLACE.contained_usb(),
+            Err(outcome::GONE | outcome::NO_RESOURCE) => "That device left or was answered already. Nothing changed",
+            Err(e) => not_confirmed(e),
+        }
+    }
+}
+
+/// `f` on `argv` as the kernel judges an order: the file its first word names, and the other words. `None`: an applet, or no name of a file.
+fn as_order<T>(argv: &[Typed], f: impl FnOnce(&[u8], &[&[u8]]) -> T) -> Option<T> {
+    let mut file = [0u8; 12];
+    let (name, words) = argv.split_first().filter(|(name, _)| path::applet_image(name).is_none())?;
+    let n = path::elf_name(name, &mut file).ok()?;
+    let words: Vec<&[u8]> = words.iter().map(|w| &w[..]).collect();
+    Some(f(&file[..n], &words))
+}
+
+/// `f` on the credential of `user` that `passphrase` makes. `f` wipes it, and no copy of it stays on the stack.
+fn with_credential<T>(user: &[u8], passphrase: &[u8], f: impl FnOnce(&mut [u64; azos_login::CREDENTIAL_WORDS]) -> T) -> T {
+    let mut credential = azos_login::credential(user, passphrase);
+    let mut words = azos_login::pack_credential(&credential);
+    secure_zero(&mut credential);
+    let r = f(&mut words);
+    scrub_stack();
+    r
+}
+
+/// Why the kernel did not take a passphrase, for the client.
+fn not_confirmed(outcome: u32) -> &'static str {
+    match outcome {
+        sys::dev::outcome::REFUSED => "Wrong passphrase, or locked for a while after too many. Nothing changed",
+        sys::dev::outcome::DENIED => "You are not an administrator of this machine. Nothing changed",
+        _ => "Not possible now. Nothing changed",
+    }
 }
 
 impl Drop for Spawner {
@@ -596,27 +721,16 @@ fn listen(port: u16) -> Option<sys::Cap<sys::targets::NetListener>> {
     sys::net::listen(&sys::SockAddr::v4([0, 0, 0, 0], port), 0).ok()
 }
 
-fn flush(sock: azos_abi::cap::HandleWord, srv: &mut Server) -> bool {
-    let mut moved = false;
-    loop {
-        let p = srv.pending();
-        if p.is_empty() {
-            return moved;
-        }
-        let Ok(n @ 1..) = sys::net::send(sock, p) else { return moved };
-        srv.advance(n);
-        moved = true;
-    }
-}
-
-fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::cap::HandleWord, cfg: &Config) {
-    host.logs.begin_connection();
-    let mut srv = alloc::boxed::Box::new(Server::new(cfg, host));
+fn serve(host: &Host, id: u32, sock: azos_abi::cap::HandleWord, cfg: &Config) {
+    locked(&host.books).logs.begin_connection();
+    let mut caller = Caller { host, id };
+    let mut srv = alloc::boxed::Box::new(Server::new(cfg, &mut caller));
     let mut sess: Option<alloc::boxed::Box<Session<Spawner>>> = None;
     let mut mine: Option<AuthKey> = None;
     let started = sys::vdso_uptime_ms();
     let mut looked = started;
     let mut clock = policy::Clock::new(started);
+    let mut line = policy::Line::default();
     let mut closing_since: Option<u64> = None;
     let mut finishing = false;
     let mut buf = alloc::vec![0u8; 2048];
@@ -625,11 +739,20 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
         let now = sys::vdso_uptime_ms();
         let mut moved = false;
 
+        // Someone else has the place now, and waits for this end.
+        if !locked(&host.door).holds(id) {
+            locked(&host.books).connection_refused(now);
+            srv.disconnect(server::DISCONNECT_BY_APPLICATION, server::SESSION_OPEN);
+            let _ = srv.flush(|p| policy::sent(sys::net::send(sock, p)));
+            break;
+        }
+
         if closing_since.is_none() {
             let mut got = 0;
+            let mut quiet = false;
             if srv.wants_input() {
                 match sys::net::recv(sock, &mut buf) {
-                    Ok(n) => got = n,
+                    Ok(n) => (got, quiet) = (n, n == 0 && srv.is_caught_up()),
                     Err(_) => {
                         if let Some(s) = &mut sess {
                             s.on_close();
@@ -639,8 +762,12 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
                 }
             }
             if got != 0 || srv.has_input() {
-                srv.feed(host, &buf[..got]);
+                srv.feed(&mut caller, &buf[..got]);
                 moved = true;
+            }
+            // Before this pass's events: one of them may take long, and what comes meanwhile is still in the socket.
+            if let Some(s) = sess.as_mut().filter(|_| quiet) {
+                moved |= s.on_quiet();
             }
         }
 
@@ -721,14 +848,19 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
             }
         }
 
-        if flush(sock, &mut srv) {
-            moved = true;
+        let (sent, last) = srv.flush(|p| policy::sent(sys::net::send(sock, p)));
+        moved |= sent;
+        if line.is_gone(now, last == Sent::Failed) {
+            break;
+        }
+        if line.is_probe_due(now, srv.is_deaf()) {
+            srv.probe();
         }
 
         if let Some(stage) = clock.overdue(now).filter(|_| !srv.is_closed()) {
             let why = match stage {
                 policy::Stage::Login => {
-                    host.decision(Decision {
+                    caller.decision(Decision {
                         rule: Rule::Login,
                         verdict: Verdict::Refuse,
                         subject: Vec::new(),
@@ -746,8 +878,8 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
         }
         if now.saturating_sub(looked) >= KEYS_MS {
             looked = now;
-            if mine.as_ref().is_some_and(|k| !load_keys().keys.contains(k)) && !srv.is_closed() {
-                host.log(Verdict::Admit, b"session end why=the key was removed");
+            if mine.as_ref().is_some_and(|k| load_keys().is_some_and(|read| !read.keys.contains(k))) && !srv.is_closed() {
+                locked(&host.books).log(Verdict::Admit, b"session end why=the key was removed");
                 srv.disconnect(server::DISCONNECT_BY_APPLICATION, "the key was removed");
             }
         }
@@ -763,12 +895,6 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
             }
         }
 
-        if let Ok(extra) = sys::net::accept(listener) {
-            host.connection_refused(now);
-            drop(extra);
-            moved = true;
-        }
-
         if moved {
             idle = 0;
             sys::sleep(BUSY_MS);
@@ -777,12 +903,10 @@ fn serve(host: &mut Host, listener: azos_abi::cap::HandleWord, sock: azos_abi::c
             sys::sleep(if idle > 50 { IDLE_MS } else { BUSY_MS });
         }
     }
-    // Whatever the session started dies with the connection, and so does the kernel's record of whose session it was.
+    // Whatever the session started dies with the connection.
     if let Some(s) = &mut sess {
         s.on_close();
     }
-    let _ = sys::dev::keys_login_drop(host.keys, true);
-    host.refusals_flush(sys::vdso_uptime_ms());
 }
 
 fn lossy(b: &[u8]) -> alloc::string::String {
@@ -832,17 +956,17 @@ fn main() -> ! {
         put("[sshd] no host key from the keystore: refusing to run\n");
         sys::exit(2);
     };
-    let mut host = Host {
+    let mut books = Books {
         keys: keys_ep,
-        host_key,
         logs: policy::Logs::new(LOG_MAX, azos_limits::SSHD_LOG_RETRY, LOGIN_LOG, REFUSAL_LOG, LOGINS_ARE),
         records: policy::Records::new(REFUSAL_WINDOW_MS),
         extra: policy::Refusals::new(REFUSAL_WINDOW_MS),
         probes: policy::Refusals::new(azos_limits::SSHD_PROBE_WINDOW_MS as u64),
     };
     // Size of each log as it stands. It is cut once it grows past the limit.
-    host.logs.set_len(file_len(LOGIN_LOG.log, LOG_MAX), file_len(REFUSAL_LOG.log, LOG_MAX));
-    let keys = load_keys();
+    books.logs.set_len(file_len(LOGIN_LOG.log, LOG_MAX), file_len(REFUSAL_LOG.log, LOG_MAX));
+    let host = Arc::new(Host { keys: keys_ep, host_key, door: Mutex::new(policy::Door::new()), books: Mutex::new(books) });
+    let keys = policy::first_read(load_keys, || sys::sleep(KEYS_MS));
     if keys.skipped != 0 {
         put(&format!("[sshd] {} login(s) of the view skipped (not a user and a 32-byte key)\n", keys.skipped));
     }
@@ -854,46 +978,102 @@ fn main() -> ! {
         "[sshd] host key {}\n",
         lossy(&auth::fingerprint(&cfg.host_public))
     ));
-    let port = azos_limits::SSHD_PORT as u16;
+    let number = azos_limits::SSHD_PORT as u16;
+    let mut port = policy::Port::new();
+    let mut serving = Serving::new();
+    if !policy::may_listen(cfg.authorized.len()) {
+        nobody_has_a_key();
+    }
+    let mut looked = sys::vdso_uptime_ms();
     loop {
-        if policy::may_listen(cfg.authorized.len()) {
-            let Some(listener) = listen(port) else {
+        match port.follow(cfg.authorized.len(), || listen(number)) {
+            policy::Turn::Opened => put(&format!("[sshd] listening on port {number}, {} authorized key(s)\n", cfg.authorized.len())),
+            policy::Turn::Closed => {
+                nobody_has_a_key();
+                // Each of them finds its key gone, or its time to log in over.
+                for (_, t) in serving.drain(..) {
+                    let _ = t.join();
+                }
+            }
+            // The kernel makes no listener once the last key is gone, and it knows that before the view says it.
+            policy::Turn::Again => read_again(&mut cfg),
+            policy::Turn::Failed => {
                 // No stack, or the port is taken. Nothing to serve. Exit 0: the supervisor restarts a failure, not this.
-                put(&format!("[sshd] cannot listen on port {port}: exiting\n"));
+                put(&format!("[sshd] cannot listen on port {number}: exiting\n"));
                 sys::exit(0);
-            };
-            put(&format!("[sshd] listening on port {port}, {} authorized key(s)\n", cfg.authorized.len()));
-            while_listed(&mut host, listener.raw(), &mut cfg);
+            }
+            policy::Turn::Same => {}
         }
-        if !azos_limits::CONSOLE_FIRST_USER {
-            put("[sshd] no [login.NAME] row in the signed topology: the port stays closed\n");
-            sys::exit(0);
+        if let Some(listener) = port.listener() {
+            for _ in 0..ACCEPT_BURST {
+                let Ok((stream, from)) = sys::net::accept_from(listener.raw()) else { break };
+                arrive(&host, &mut serving, stream, from, &mut cfg);
+            }
         }
-        put("[sshd] no key is enrolled: the port stays closed until the console sets one\n");
-        while !policy::may_listen(cfg.authorized.len()) {
-            sys::sleep(KEYS_MS);
-            host.refusals_flush(sys::vdso_uptime_ms());
-            cfg.authorized = load_keys().keys;
+        reap(&host, &mut serving);
+        let now = sys::vdso_uptime_ms();
+        locked(&host.books).refusals_flush(now);
+        if now.saturating_sub(looked) >= KEYS_MS {
+            looked = now;
+            read_again(&mut cfg);
+        }
+        sys::sleep(if port.listener().is_some() { LISTEN_MS } else { KEYS_MS });
+    }
+}
+
+/// The keys as they are now, or as they were when the view cannot be read.
+fn read_again(cfg: &mut Config) {
+    if let Some(read) = load_keys() {
+        cfg.authorized = read.keys;
+    }
+}
+
+/// Say why the port is closed. Where no one can set a key at the console none will come, and the server ends.
+fn nobody_has_a_key() {
+    if !azos_limits::CONSOLE_FIRST_USER {
+        put("[sshd] no [login.NAME] row in the signed topology: the port stays closed\n");
+        sys::exit(0);
+    }
+    put("[sshd] no key is enrolled: the port stays closed until the console sets one\n");
+}
+
+type Serving = Vec<(u32, JoinHandle<()>)>;
+
+/// Wait for the threads of the connections that have no place any more. They end at their next turn.
+fn reap(host: &Host, serving: &mut Serving) {
+    let mut at = 0;
+    while at < serving.len() {
+        if locked(&host.door).holds(serving[at].0) {
+            at += 1;
+        } else {
+            let _ = serving.swap_remove(at).1.join();
         }
     }
 }
 
-/// Serve one connection after another until nobody has a key.
-fn while_listed(host: &mut Host, listener: azos_abi::cap::HandleWord, cfg: &mut Config) {
-    let mut looked = sys::vdso_uptime_ms();
-    while policy::may_listen(cfg.authorized.len()) {
-        if let Ok(c) = sys::net::accept(listener) {
-            // Read the keys again. A change applies on the next connection.
-            cfg.authorized = load_keys().keys;
-            serve(host, listener, c.raw(), cfg);
-            continue;
+/// Serve one that just came in a thread of its own, if there is a place: the kernel keeps one key exchange and one login for each task.
+fn arrive(host: &Arc<Host>, serving: &mut Serving, stream: sys::Cap<sys::targets::NetStream>, from: u64, cfg: &mut Config) {
+    let now = sys::vdso_uptime_ms();
+    let arrival = locked(&host.door).arrive(from, now);
+    let policy::Arrival::In(id) = arrival else {
+        locked(&host.books).connection_refused(now);
+        return;
+    };
+    // The one that lost its place first: the memory of the row is for as many as there are places.
+    reap(host, serving);
+    // Read the keys again. A change applies on the next connection.
+    read_again(cfg);
+    let (theirs, cfg) = (host.clone(), cfg.clone());
+    let thread = thread::Builder::new().stack_size(STACK).spawn(move || {
+        serve(&theirs, id, stream.raw(), &cfg);
+        drop(stream);
+        locked(&theirs.door).leave(id, &mut Caller { host: &theirs, id });
+    });
+    match thread {
+        Ok(t) => serving.push((id, t)),
+        Err(_) => {
+            locked(&host.door).leave(id, &mut Caller { host, id });
+            locked(&host.books).connection_refused(now);
         }
-        let now = sys::vdso_uptime_ms();
-        host.refusals_flush(now);
-        if now.saturating_sub(looked) >= KEYS_MS {
-            looked = now;
-            cfg.authorized = load_keys().keys;
-        }
-        sys::sleep(LISTEN_MS);
     }
 }

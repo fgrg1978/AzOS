@@ -15,7 +15,7 @@ use azos_syscall::SyscallOut;
 const PRIO: u32 = 12;
 const NOT_YET: i64 = i64::MIN;
 
-fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
+pub(crate) fn dispatch(num: u64, a: [u64; 6], out: &mut SyscallOut) -> i64 {
     let regs = azos_sched::UserRegs::default();
     azos_syscall::syscall_dispatch_out(num, a[0], a[1], a[2], a[3], a[4], a[5], 0, 0, &regs, out)
 }
@@ -32,18 +32,18 @@ pub(crate) fn object_to_send(me: u32) -> Option<(azos_caps::cap::Cap<Shm>, u32)>
     Some((cap, azos_caps::cap_store::get(me, cap, CapPerms::READ).ok()?))
 }
 
-fn sleep_ms(ms: u64) {
+pub(crate) fn sleep_ms(ms: u64) {
     let per_ms = (azos_time::TIMER_FREQ / 1000).max(1);
     let due = azos_time::now() + ms * per_ms;
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
-fn client_cap(name: &[u8]) -> Option<u64> {
+pub(crate) fn client_cap(name: &[u8]) -> Option<u64> {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::WRITE, name).map(|c| azos_syscall::caps::seal_handle(azos_sched::current_task_tid(), c.raw()))
 }
 
-fn serve(name: &[u8]) -> bool {
+pub(crate) fn serve(name: &[u8]) -> bool {
     let me = azos_sched::current_task_tid();
     azos_ipc::endpoint::endpoint_named_cap(me, CapPerms::READ, name).is_some()
 }

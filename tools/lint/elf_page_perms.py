@@ -125,10 +125,13 @@ def exec_data_sections(data):
 PT_NOTE = 4
 PT_GNU_RELRO = 0x6474E552
 ABI_NOTE_NAME = b"AZOS\0"
+# `azos_abi::ABI_NOTE_TYPE`. The kernel runs no image whose ABI note has the type from before ABI 1.0.
+ABI_NOTE_TYPE = 2
 
 
-def is_native(data):
-    """The image carries the AZOS ABI note: a native image (a Linux program has none)."""
+def azos_notes(data):
+    """The types of the image's AZOS notes."""
+    out = set()
     phoff, = struct.unpack_from("<Q", data, 32)
     phentsize, phnum = struct.unpack_from("<HH", data, 54)
     for i in range(phnum):
@@ -138,12 +141,17 @@ def is_native(data):
             continue
         at, end = off, off + filesz
         while at + 12 <= end:
-            namesz, descsz, _ty = struct.unpack_from("<III", data, at)
+            namesz, descsz, ty = struct.unpack_from("<III", data, at)
             name = data[at + 12:at + 12 + namesz]
             if name == ABI_NOTE_NAME:
-                return True
+                out.add(ty)
             at += 12 + ((namesz + 3) & ~3) + ((descsz + 3) & ~3)
-    return False
+    return out
+
+
+def is_native(data):
+    """The image carries the AZOS ABI note: a native image (a Linux program has none)."""
+    return ABI_NOTE_TYPE in azos_notes(data)
 
 
 def relro_gaps(data, page=PAGE):

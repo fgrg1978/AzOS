@@ -143,8 +143,8 @@ impl ArchEntry for Entry {
     }
 
     #[inline(always)]
-    fn secondary_timer_init(&self, cpu: usize) {
-        azos_time::set_next_tick(cpu as u32);
+    fn secondary_timer_init(&self, _cpu: usize) {
+        azos_time::set_next_tick();
     }
 
     /// `hart_start`'s return is the readback. There is no per-hart online flag.

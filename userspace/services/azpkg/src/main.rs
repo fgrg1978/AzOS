@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `AZPKG.ELF`: install signed application packages. Its authority is a `WRITE` call capability on `endpoint.packages` (`PKGD.ELF`, `userspace/lib/packages`). It reads the named file into a memory object, hands the installer that capability and the length, and prints the answer.
+//! `AZPKG.ELF`: install signed application packages. Its authority is a `WRITE` call capability on `endpoint.packages` (`PKGD.ELF`, `userspace/lib/packages`). It reads the named file, which the shell opens and lends it, into a memory object, hands the installer that capability and the length, and prints the answer.
 //!
 //! ```text
 //! azpkg admit FILE     would the device take the package in FILE? changes nothing
@@ -25,6 +25,8 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 use azos_libsys as sys;
 use azos_packages::cli::{self, Fail, Opener};
 use azos_packages::{Cap, MsgDesc, PackagesClient, PkgMem, Transport};
+use sys::roles::Role;
+use sys::targets::File;
 
 /// The transport: the v2 call on the endpoint capability. The package object is this call's alone, so a call that fails
 /// before the installer took it closes it.
@@ -45,6 +47,18 @@ impl Transport for Ep {
     }
 }
 
+/// The row's own directory. A program started without the file (over SSH) opens it there, and nowhere else.
+const OWN: &[u8] = b"/fat";
+
+/// The file lent under its place in the command line, or else the one called `path` in [`OWN`].
+fn package_file(path: &[u8]) -> Option<sys::CapRef<'static, File>> {
+    if let Ok(lent) = sys::roles::cap::<File>(Role::Grant(cli::FILE_PLACE)) {
+        return Some(lent);
+    }
+    let name = if path.first() == Some(&b'/') { sys::name_beneath(OWN, path)? } else { path };
+    sys::fs::open_own(name, sys::OpenFlags::READ).ok().map(sys::Cap::leak)
+}
+
 /// Reads the file into a new memory object. The call moves that capability to the installer. This program keeps the mapping and no handle. The installer releases it.
 struct Files;
 
@@ -56,15 +70,14 @@ impl Opener for Files {
         }
         p[..path.len()].copy_from_slice(path);
         let cpath = &p[..path.len() + 1];
-        let (root, name) = sys::fs::beneath_root(cpath).ok()?;
-        let len = u32::try_from(sys::fs::stat_at(root, name).ok()?.size).ok().filter(|&n| n != 0)?;
-        let file = sys::fs::open_to_read(root, name).ok()?;
+        let file = package_file(cpath)?;
+        let len = u32::try_from(sys::fs::stat(file).ok()?.size).ok().filter(|&n| n != 0)?;
         let (obj, va) = sys::mem::create_mapped((len as u64).div_ceil(sys::page_size() as u64), sys::SHM_RW).ok()?;
         // SAFETY: the kernel mapped `len` bytes, rounded up to pages, at `va`, read-write, for this task. The slice ends before the call that hands the object on.
         let dst = unsafe { core::slice::from_raw_parts_mut(va.as_ptr(), len as usize) };
         let mut at = 0;
         while at < dst.len() {
-            match sys::fs::read_at(file.as_ref(), at as u64, &mut dst[at..]) {
+            match sys::fs::read_at(file, at as u64, &mut dst[at..]) {
                 Ok(r @ 1..) => at += r,
                 _ => {
                     let _ = sys::mem::release(obj);
@@ -141,7 +154,7 @@ fn run() -> i32 {
             3
         }
         Err(Fail::Open) => {
-            let _ = write!(err, "azpkg: cannot open the package file\n");
+            let _ = write!(err, "azpkg: cannot open the package file (over SSH it has to be in /fat)\n");
             2
         }
         Err(Fail::Out) => 3,

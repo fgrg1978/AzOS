@@ -73,6 +73,45 @@ fn credit_seeds_and_moves_generation() {
     assert_eq!(PUBLISHED.with(|p| p.borrow().last().copied()), Some((rng.generation(), true)));
 }
 
+/// Input of several holds counts once, whole, and a strict draw between them gets nothing: the credit comes with the last part.
+#[test]
+fn long_input_credited_once() {
+    let (rng, e) = (Rng::new(), env(1));
+    rng.mix(Some(e), &[1; 200], 40);
+    assert_eq!((rng.credited(Some(e)), rng.seeded()), (40, false));
+    rng.mix(Some(e), &[2; 65], usize::MAX);
+    assert_eq!((rng.credited(Some(e)), rng.seeded()), (0, true));
+    let run = |first: u8| {
+        let (rng, e) = (Rng::new(), env(1));
+        let mut input = [3; 129];
+        input[0] = first;
+        rng.mix(Some(e), &input, input.len());
+        draw(&rng, e, true).0
+    };
+    assert_ne!(run(3), run(4), "the first part reached the pool");
+}
+
+/// A pool that is to stay unseeded gives no key whatever comes later. One that has a seed says so and keeps it.
+/// **Mutants** `rng-closed-pool-seeds`, `rng-seeded-pool-closes`: red.
+#[test]
+fn closed_pool_makes_no_key() {
+    let (rng, e) = (Rng::new(), env(1));
+    rng.mix(Some(e), &[1; 40], 40);
+    assert!(rng.stay_unseeded(Some(e)));
+    for b in 2..5 {
+        seed(&rng, e, b);
+    }
+    assert!(!rng.seeded() && !draw(&rng, e, true).1);
+    assert_eq!(draw(&rng, e, true).0, [0; 32], "a key came out of an unseeded pool");
+    assert_ne!(draw(&rng, e, false).0, [0; 32], "an id is served as before");
+
+    let (rng, e) = (Rng::new(), env(1));
+    seed(&rng, e, 1);
+    assert!(!rng.stay_unseeded(Some(e)) && draw(&rng, e, true).1);
+    rng.mix(Some(e), &[2; 16], 16);
+    assert_eq!(rng.credited(Some(e)), 16, "a seeded pool takes no reseed any more");
+}
+
 /// The shortfall an unseeded boot reports: only credited bytes count, and a completed seed starts the count over.
 #[test]
 fn credited_counts_the_shortfall() {
@@ -138,7 +177,7 @@ fn boot_locked_current_slot_lockfree() {
         op(&mut pool);
     });
     rng.mix(None, &[8; SEED_BYTES], SEED_BYTES);
-    assert_eq!(ENTRIES.load(Ordering::Relaxed), 1, "mix before install bypassed the pool lock");
+    assert_eq!(ENTRIES.load(Ordering::Relaxed), 2, "one hold mixes and one makes the first key, both of this lock");
     assert!(rng.draw(None, &mut [0; 32], true));
     assert!(ENTRIES.load(Ordering::Relaxed) > 1, "keying the boot slot bypassed the pool lock");
 
@@ -192,6 +231,41 @@ fn vm_generation_change_rekeys() {
     rng.vm_generation_changed(Some(e), &[0x55; 16]);
     assert!(rng.generation() > g);
     assert_ne!(draw(&rng, e, true).0, a);
+}
+
+thread_local! {
+    /// Whether the next hold is followed by a draw on CPU 1, and the generation that draw came from.
+    static CPU1_NEXT: Cell<Option<&'static Env>> = const { Cell::new(None) };
+    static CPU1_GEN: Cell<u64> = const { Cell::new(0) };
+}
+
+static TWO_CPUS: Rng = Rng::with_pool(then_cpu1_draws);
+
+fn then_cpu1_draws(op: &mut dyn FnMut(&mut PoolState)) {
+    static POOL: std::sync::Mutex<PoolState> = std::sync::Mutex::new(PoolState::new());
+    op(&mut POOL.lock().unwrap());
+    if let Some(e) = CPU1_NEXT.take() {
+        CPU.set(1);
+        assert!(draw(&TWO_CPUS, e, true).1);
+        CPU.set(0);
+        CPU1_GEN.set(TWO_CPUS.generation());
+    }
+}
+
+/// The notice lets go of the pool between its mix and its reseed: a CPU that draws there does not use the key the clone has too.
+#[test]
+fn clone_notice_spares_no_cpu() {
+    let e = env(2);
+    seed(&TWO_CPUS, e, 4);
+    for cpu in [1, 0] {
+        CPU.set(cpu);
+        draw(&TWO_CPUS, e, true);
+    }
+    let before = TWO_CPUS.generation();
+    CPU1_NEXT.set(Some(e));
+    TWO_CPUS.vm_generation_changed(Some(e), &[0x55; 16]);
+    assert_eq!(CPU1_GEN.get(), before + 1, "the draw between the holds");
+    assert_eq!(TWO_CPUS.generation(), before + 1, "one new generation is enough");
 }
 
 /// Two generators fed the same seed give the same stream until something else is mixed in (the draw is a

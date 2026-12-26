@@ -92,7 +92,9 @@ update.
   after boot) is not a sheet: the kernel draws it on the trusted plane (`crates/drivers/fb/src/trusted.rs`), over the
   compositor too. The compositor is not told, cannot read it back and cannot cover it; its frames are copied around the
   rectangle, and the kernel draws its last surface there again when the plane goes. A panic takes the screen. With no screen
-  the code goes to the board's UART alone. A keyboard already
+  the code goes to the board's UART alone. A contained machine shows it in both places: its person may have a serial line
+  and no monitor. A UART the board wires to another device (Kconfig `UART_CONSOLE_WIRED`, or the one of `UART_BRIDGE_BASE`)
+  never gets it: without a screen no code is drawn, and what needed one is refused. A keyboard already
   let in (USB, PS/2 or virtio) admits the new one by typing the code with Ctrl and Alt held; the lines say so. Typed there
   without them, the code is replaced.
 
@@ -149,7 +151,7 @@ default on only there. The following exist and are read:
 | `DISPLAY_BEAT_MS` | the kernel's display host | 1000; 0: a display under a still picture is never asked |
 | `INPUTD_FOCUS_HOLD_MS` | `inputd` (`azos_limits`) | 10000 on `PRESET_IOT_HMI` and `PRESET_WEARABLE`, 2000 with `COMPOSITOR`, else 0 |
 | `COMPOSITOR_FRAME_MS`, `COMPOSITOR_BANNER_MS` | the compositor | see `Kconfig.display` |
-| `HMI_TRUSTED_PLANE` | `azos_fb`, `kernel/src/boot/usb/gate.rs` | with `USB_HID_CONFIRM` |
+| `HMI_TRUSTED_PLANE` | `azos_fb`, `kernel/src/boot/usb/gate.rs` | with `USB_HID`, `USB_HID_CONFIRM` or `ENTROPY_UNSEEDED_HOLD` |
 | `HMI_TRUSTED_SERIAL` | `kernel/src/boot/usb/gate.rs` | server and gateway |
 
 ## 6. Who builds what

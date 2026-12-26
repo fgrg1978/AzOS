@@ -7,12 +7,13 @@
 //! An accepted file whose value for the stop pin, the watchdog, the tick rate or, with a network stop in the build, the address cannot be taken starts the machine latched too (`ESTOP_ACTION_STOP_SETTING`).
 
 use azos_config::{ConfigDecision, ConfigSigCheck, DeviceFloor};
+use azos_fs::vfs_read_owned;
 use azos_records::kprintln;
 use azos_topology::device_record::DeviceRecord;
 
 use azos_topology::floors::FloorKind;
 
-use super::topology::{read_whole, FileRead};
+use super::topology::FileRead;
 use super::record_pair::{read_pair, rewrite_pair, Paired};
 
 /// `BOOT_INI_MAX_KB` bounds the whole file; a longer file is `TooLarge` before verification.
@@ -125,6 +126,17 @@ pub(crate) fn latch_for_lost_protection(detail: u32) {
     record_boot_stop("lost-protection", azos_actuation::estop::ESTOP_ACTION_STOP_SETTING, detail);
 }
 
+/// A setting nothing reads does nothing, and a slip of the keyboard is the usual reason. The value is never shown: it may be a secret.
+fn say_unknown_keys(ini: &[u8]) {
+    azos_config::cfg_unknown_keys(ini, |k| {
+        let name = k.shown();
+        match k.closest {
+            Some(known) => azos_records::kwarn!("[CFG] WARNING: CONFIG.INI line {}: nothing reads the key {}; the closest one is {}", k.line, name, known),
+            None => azos_records::kwarn!("[CFG] WARNING: CONFIG.INI line {}: nothing reads the key {}", k.line, name),
+        }
+    });
+}
+
 /// Before anything else reads the settings: a value that is there and cannot be taken is not the same as none.
 fn latch_for_refused_settings() {
     let refused = azos_config::cfg_protections_refused();
@@ -155,25 +167,18 @@ fn check_of(r: Result<u64, azos_topology::ConfigSigError>) -> ConfigSigCheck {
 
 /// Hand `take` the volume's CONFIG.INI if its signature verifies for the device it names, whichever that is.
 pub(super) fn with_medium_config<R>(take: impl FnOnce(Option<&[u8]>) -> R) -> R {
-    // SAFETY: Phase G2, on the boot hart, before `load_signed_config` reads the same files into the same buffers.
-    let (ini, sig) = unsafe { (&mut *(&raw mut CFG_BUF), &mut *(&raw mut CFG_SIG_BUF)) };
-    let (FileRead::Read(n @ 1..), FileRead::Read(m)) = (read_whole(b"/fat/CONFIG.INI", ini), read_whole(b"/fat/CONFIG.SIG", sig)) else {
+    let ((FileRead::Read(1..), ini), (FileRead::Read(_), sig)) =
+        (vfs_read_owned(b"/fat/CONFIG.INI", CFG_READ_MAX), vfs_read_owned(b"/fat/CONFIG.SIG", SIG_READ_MAX)) else {
         return take(None);
     };
-    let (ini, sig) = (&ini[..n], &sig[..m]);
+    let (ini, sig) = (&ini[..], &sig[..]);
     let good = azos_topology::config_sig_device(sig)
         .is_some_and(|id| azos_topology::verify_config_sig(ini, sig, &id, &azos_topology::TRUSTED_PUBKEY).is_ok());
     take(good.then_some(ini))
 }
 
-static mut CFG_BUF: [u8; CFG_READ_MAX] = [0u8; CFG_READ_MAX];
-static mut CFG_SIG_BUF: [u8; SIG_READ_MAX] = [0u8; SIG_READ_MAX];
-
 /// Load verified CONFIG.INI or factory defaults and report the kill switch.
 pub(crate) fn load_signed_config() {
-    // SAFETY: Phase G2 runs once, on the boot hart, before any other task.
-    let buf = unsafe { &mut *(&raw mut CFG_BUF) };
-    let sig_buf = unsafe { &mut *(&raw mut CFG_SIG_BUF) };
     let rec = read_device_record();
     let floor = match rec {
         Some(r) => {
@@ -189,7 +194,7 @@ pub(crate) fn load_signed_config() {
     };
 
     // One read may be short; obtain the whole file or report `TooLarge` before checking its signature.
-    let ini_read = read_whole(b"/fat/CONFIG.INI", buf);
+    let (ini_read, mut buf) = vfs_read_owned(b"/fat/CONFIG.INI", CFG_READ_MAX);
     let n = if let FileRead::Read(n) = ini_read { n } else { 0 };
     let ini = &buf[..n];
 
@@ -202,18 +207,18 @@ pub(crate) fn load_signed_config() {
     } else if n == 0 {
         ConfigSigCheck::NoIni
     } else {
-        match read_whole(b"/fat/CONFIG.SIG", sig_buf) {
+        let (sig_read, sig) = vfs_read_owned(b"/fat/CONFIG.SIG", SIG_READ_MAX);
+        match sig_read {
             FileRead::Absent => ConfigSigCheck::NoSig,
             FileRead::Failed => ConfigSigCheck::Unreadable,
             // Longer than any sidecar: the wrong length.
             FileRead::TooLarge => ConfigSigCheck::BadFormat,
-            FileRead::Read(sn) => match rec {
+            FileRead::Read(_) => match rec {
                 None => ConfigSigCheck::NoDeviceId,
                 Some(r) => {
-                    let sig = &sig_buf[..sn];
                     let medium = super::identity::adopted().filter(|a| a.is_config(ini));
-                    let id = medium.and_then(|_| azos_topology::config_sig_device(sig)).unwrap_or(r.device_id);
-                    check_of(azos_topology::verify_config_sig(ini, sig, &id, &azos_topology::TRUSTED_PUBKEY))
+                    let id = medium.and_then(|_| azos_topology::config_sig_device(&sig)).unwrap_or(r.device_id);
+                    check_of(azos_topology::verify_config_sig(ini, &sig, &id, &azos_topology::TRUSTED_PUBKEY))
                 }
             },
         }
@@ -230,6 +235,7 @@ pub(crate) fn load_signed_config() {
                     if raise_floor && rec.is_some() {
                         super::floors::admit(FloorKind::Config, counter);
                     }
+                    say_unknown_keys(ini);
                     measured = Some(ini);
                 }
                 azos_config::ConfigTrust::Rejected(e) => {
@@ -290,7 +296,9 @@ pub(crate) fn load_signed_config() {
     if ini_read == FileRead::Absent {
         // Defaults have no signature: the kernel has no signing key.
         // A later boot re-derives defaults or latches if signed authority was accepted.
-        let w = azos_config::cfg_serialize(buf);
+        // The buffer of the read, which has the room already.
+        buf.resize(CFG_READ_MAX, 0);
+        let w = azos_config::cfg_serialize(&mut buf);
         if w > 0 {
             let mut fd_table = azos_fs::ScratchFds::new();
             let wfd = azos_fs::vfs_open(&mut fd_table, b"/fat/CONFIG.INI",

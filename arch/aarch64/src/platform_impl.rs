@@ -34,6 +34,7 @@ impl ArchPlatform for Aarch64 {
     const KERNEL_ROOT_SEPARATE: bool = true;
     /// The `TTBR0_EL1` range of the granule: 39 bits at 4 and 16 KiB (48 and 47 with `A64_VA_48`), 48 at 64 KiB.
     const DEVICE_REACH: usize = 1 << crate::mmu::GRANULE.va_bits;
+    const RAM_MAP_REACH: usize = crate::mmu::kaslr::LINEAR_MAP_BYTES as usize;
     const ELF_MACHINE: u16 = 0xb7;
 
     // movz x0, at[15:0]; movk x0, at[31:16], lsl 16; str xzr, [x0]; movz x0, 0; str xzr, [x0]

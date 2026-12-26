@@ -375,8 +375,8 @@ aarch64_watchdog_row() {
         grep -a "AARCH64-TRAP" "$log" | tr -d '\r' | sed 's|^|        |'
         echo "      log kept: $log"; return
     fi
-    # 1. hw_init() reached this ISA.
-    if ! grep -aq "WDT\] No hardware WDT" "$log" 2>/dev/null; then
+    # 1. hw_init() reached this ISA, and said that nothing is armed (QEMU virt has no watchdog).
+    if ! grep -aq "WDT\] No hardware WDT armed.*nothing resets a hung machine" "$log" 2>/dev/null; then
         bad; echo "      watchdog::hw_init() did not run on aarch64 — no [WDT] line:"
         grep -a "\[WDT\]" "$log" | tr -d '\r' | sed 's|^|        |'
         echo "      log kept: $log"; return

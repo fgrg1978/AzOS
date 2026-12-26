@@ -326,15 +326,18 @@ fn early_seed_tai_at_install() {
     at(SEC);
     crate::clock::topology_installed(topology);
     assert_eq!(words(), azos_abi::time::ClockOffsets::ZERO, "nobody set the clock");
+    assert_eq!(crate::clock::record_tai_offset(SEC), Some(0), "a record says the time since boot");
 
     assert!(crate::clock::seed_wall_with(SECS_2026, None));
     let early = words();
     assert_eq!((real(), early.tai), (SECS_2026 * SEC, early.real), "no table yet: TAI is UTC");
+    assert_eq!(crate::clock::record_tai_offset(SEC), None, "a record does not call that TAI");
     at(3 * SEC);
     let before = real();
     crate::clock::topology_installed(topology);
     let o = words();
     assert_eq!((real(), o.tai - o.real, o.step_gen), (before, 37 * SEC, early.step_gen + 1));
+    assert_eq!(crate::clock::record_tai_offset(SEC), Some(o.tai_offset(SEC)));
     at(4 * SEC);
     crate::clock::topology_installed(topology);
     assert_eq!(words(), o, "the table is owed once");

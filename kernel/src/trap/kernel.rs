@@ -13,7 +13,7 @@ pub(crate) trait ForeignRegs {}
 #[cfg(not(feature = "personality-foreign"))]
 impl<T> ForeignRegs for T {}
 use azos_arch_api::{FaultKind, Frame};
-use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, SyscallServices};
+use azos_syscall_api::services::{Cow, Demand, Disposition, EntryKind, FaultServices, IrqServices, KernelFault, NoPage, SyscallServices};
 use azos_syscall::trap::irq::Resched;
 
 pub(crate) trait ArchFrame: Frame + ForeignRegs + Sized {
@@ -279,6 +279,13 @@ pub fn user_fault_report() -> bool {
     }
 }
 
+/// The running task has the page it may have waited for.
+#[inline(always)]
+fn memory_settled() {
+    #[cfg(feature = "mm-reclaim")]
+    crate::tasks::memory_settled();
+}
+
 /// The running task is about to be killed for want of memory: a decision record
 /// with its Domain's charge and pressure level.
 fn record_memory_kill(reason: azos_decision::MemKillReason) {
@@ -307,6 +314,7 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         match azos_mm::vmm::handle_cow_fault(space.root(), va as usize) {
             Ok(()) => {
                 azos_mm::vmm::note_cow_resolved();
+                memory_settled();
                 Cow::Resolved
             }
             Err(azos_common::error::KernelError::OutOfMemory) => Cow::OutOfMemory,
@@ -318,10 +326,16 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         match azos_mm::vmm::handle_user_fault(space, va as usize, access) {
             azos_mm::vmm::UserFault::Resolved => {
                 azos_mm::vmm::note_demand_resolved();
+                memory_settled();
                 Demand::Resolved
             }
-            azos_mm::vmm::UserFault::Spurious => Demand::Resolved,
+            azos_mm::vmm::UserFault::Spurious => {
+                memory_settled();
+                Demand::Resolved
+            }
             azos_mm::vmm::UserFault::OutOfMemory => Demand::OutOfMemory,
+            azos_mm::vmm::UserFault::Busy => Demand::Busy,
+            azos_mm::vmm::UserFault::OverLimit => Demand::OverLimit,
             azos_mm::vmm::UserFault::No => Demand::No,
         }
     }
@@ -332,6 +346,16 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
 
     fn dirty(space: Self::Space, va: u64) -> bool {
         azos_mm::vmm::handle_dirty_fault(space.root(), va as usize)
+    }
+
+    fn wait_for_memory(va: u64, why: NoPage) -> bool {
+        #[cfg(feature = "mm-reclaim")]
+        return crate::tasks::wait_for_memory(va, why == NoPage::Dry);
+        #[cfg(not(feature = "mm-reclaim"))]
+        {
+            let _ = (va, why);
+            false
+        }
     }
 
     fn cow_oom(va: u64) {
@@ -366,6 +390,13 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
             1,
             va as u32,
         );
+    }
+
+    fn over_limit(va: u64) {
+        record_memory_kill(azos_decision::MemKillReason::Quota);
+        azos_records::kerr!();
+        azos_records::kerr!("[PAGE FAULT] OVER ITS LIMIT at {:#x}: the task's own limit has no room for the page table the access needs", va);
+        azos_records::kerr!("  task: {} (tid {})", azos_sched::current_task_name(), azos_sched::current_task_tid());
     }
 
     fn in_null_guard(va: u64) -> bool {
@@ -589,13 +620,15 @@ impl Kernel {
     /// Then the running thread's I/O ports, which a revocation on another CPU
     /// may have closed (`azos_sched::ioport::revoke`): nothing off x86_64.
     /// Then the interrupt controller's work another CPU asked of this one
-    /// (`azos_irq::ipi_work`): nothing off riscv64.
+    /// (`azos_irq::ipi_work`): nothing off riscv64. Then this CPU's cached free
+    /// frames, if a CPU that is short of memory asked for them.
     #[inline]
     pub fn ipi_work() {
         azos_actuation::watchdog::halt_if_panicked();
         azos_sched::scheduler::drain_remote_wakes();
         azos_sched::ioport::refresh();
         azos_irq::ipi_work();
+        azos_mm::pmm::serve_cache_want();
     }
 
     /// The console UART's interrupt: empty the FIFO into the ring the readers

@@ -236,6 +236,8 @@ pub(crate) mod ipc_user_deadline;
 #[cfg(feature = "ktest")]
 pub(crate) mod irqoff_bounds;
 #[cfg(feature = "ktest")]
+mod hand_offs;
+#[cfg(feature = "ktest")]
 pub(crate) mod ipc_fastpath;
 // A descriptor-form call goes to a parked server as a register-form call does, and meets the same checks.
 #[cfg(feature = "ktest")]
@@ -286,7 +288,7 @@ mod memobj_map_flight;
 pub(crate) mod tail_smoke;
 #[cfg(feature = "energy-smoke")]
 pub(crate) mod energy_smoke;
-#[cfg(feature = "thermal-smoke")]
+#[cfg(feature = "thermal-watch-smoke")]
 pub(crate) mod thermal_smoke;
 #[cfg(feature = "ktest")]
 pub(crate) mod rt_console;
@@ -296,6 +298,8 @@ pub(crate) mod irq_budget;
 // A task-context kernel line waits for a held, full console and is never dropped.
 #[cfg(feature = "ktest")]
 pub(crate) mod console_wait;
+#[cfg(feature = "ktest")]
+mod ring_page;
 // An io_ring fsync completes after the flush, posted by the flush path.
 #[cfg(feature = "ktest")]
 pub(crate) mod ioring_k1;
@@ -340,7 +344,7 @@ pub(crate) fn spawn_sched_smokes(num_cpus: usize) {
     smokes::tail_smoke::spawn();
     #[cfg(feature = "energy-smoke")]
     smokes::energy_smoke::spawn();
-    #[cfg(feature = "thermal-smoke")]
+    #[cfg(feature = "thermal-watch-smoke")]
     smokes::thermal_smoke::spawn();
 }
 
@@ -349,6 +353,11 @@ fn power_off_once_armed_task(_: usize) {
         azos_syscall::sleep::sleep_ms(100);
     }
     let _ = azos_syscall::handlers::power_off_orderly();
+}
+
+fn contained_run_task(_: usize) {
+    azos_caps::cap::degraded_set(true);
+    crate::kprintln!("[USB] contained, for the gate");
 }
 
 /// `kernel_main`'s ring-3 driver, safety and refusal smokes, in its order. Inlined, as every boot phase.
@@ -365,6 +374,9 @@ pub(crate) fn spawn_system_smokes() {
                                          azos_sched::DEFAULT_PRIORITY, 1);
     if canary!("power-off-once-armed") {
         azos_sched::task_create("wdt-off-smoke", power_off_once_armed_task, 0, azos_sched::DEFAULT_PRIORITY);
+    }
+    if canary!("usb-contained-run") {
+        azos_sched::task_create("contained-run", contained_run_task, 0, azos_sched::DEFAULT_PRIORITY);
     }
     #[cfg(feature = "orderly-drain-smoke")]
     azos_sched::task_create("drain-smoke", orderly_drain_smoke_task, 0, azos_sched::DEFAULT_PRIORITY);

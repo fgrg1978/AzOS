@@ -28,7 +28,7 @@ Faults
 - A request to change a password is refused like any other login, not a broken packet that ends the connection.
 - Every login request is wiped from the packet buffer when it is done with, refused or not.
 - Up to 512 replies wait on the heap for the end of a key exchange, not 10: those to what the
-  client sent before it saw our KexInit. One more ends the connection.
+  client sent before it saw our KexInit. One more reply ends the connection; a window adjustment waits.
 - The packet buffers are made on the heap, not built on the stack.
 
 What our server needs
@@ -42,6 +42,6 @@ What our server needs
 - `has_packet()`: a packet is still in hand, so `progress()` has more to do.
 - `client_version()`, `ServHostkeys::is_strict()`, `ServPtyRequest::request()` and the
   `WindowChange` event.
-- `end_session()` and `disconnect()`, and `Defunct` when the peer disconnects.
+- `end_session()`, `disconnect()` and `send_ignore()`, and `Defunct` when the peer disconnects.
 - One cipher, `chacha20-poly1305@openssh.com`, a window of 64 KiB and the version line
   `SSH-2.0-AzOS_1`.

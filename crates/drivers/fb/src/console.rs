@@ -14,6 +14,8 @@ const ROWS: usize = azos_limits::FB_CONSOLE_ROWS_MAX;
 static GRID: TryCell<Grid<COLS, ROWS>> = TryCell::new(Grid::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static DROPPED: AtomicU32 = AtomicU32::new(0);
+/// See [`keep_screen`].
+static KEPT: AtomicBool = AtomicBool::new(false);
 /// A screen region for the next holder of the grid, touched only by [`attach_screen`] and whoever cleared `SCREEN_LEFT`.
 static SCREEN: TryCell<Option<Publisher>> = TryCell::new(None);
 static SCREEN_LEFT: AtomicBool = AtomicBool::new(false);
@@ -65,14 +67,28 @@ pub(crate) fn repaint() {
     }
 }
 
-/// Size the grid for the framebuffer and start mirroring. `None` without a framebuffer. Once, at boot: nobody has the grid before.
+/// No display server gets the screen in this boot: it is the text console's. Before any program runs.
+pub fn keep_screen() {
+    KEPT.store(true, Ordering::Release);
+}
+
+pub(crate) fn kept() -> bool {
+    KEPT.load(Ordering::Acquire)
+}
+
+/// Size the grid for the framebuffer and start mirroring, around the trusted plane. `None` without a framebuffer. Once: nobody has the grid before.
 pub fn init() -> Option<(usize, usize)> {
-    let surf = crate::surface()?;
+    let mut surf = crate::surface()?;
     let mut grid = GRID.try_lock()?;
     let ok = grid.resize(surf.width, surf.height);
     let (fg, bg) = crate::colours(&surf.fmt);
+    let cut = trusted::cut();
+    surf.hole = cut.hole;
     surf.fill_rect(0, 0, surf.width, surf.height, bg);
     grid.flush(&surf, fg, bg);
+    if trusted::moved(cut) {
+        trusted::restamp(crate::Rect { x: 0, y: 0, w: surf.width as u32, h: surf.height as u32 });
+    }
     let out = (grid.cols, grid.rows);
     drop(grid);
     crate::flip_all();

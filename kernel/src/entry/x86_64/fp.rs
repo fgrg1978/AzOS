@@ -74,6 +74,9 @@ pub fn discard_current() {
 /// The current task enters a fresh image at `entry` of the space `root` (a CR3 word), with no state of the last one.
 pub fn start_image(root: u64, entry: u64) {
     discard_current();
+    if azos_limits::X86_CET_USER_SHSTK {
+        super::ext::shstk::forget();
+    }
     hold_to_marks(root, entry);
 }
 

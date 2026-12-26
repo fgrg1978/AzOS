@@ -3,11 +3,6 @@
 //! HMAC_DRBG over SHA-256 (NIST SP 800-90A §10.1.2) seeds the generators in [`crate::rng`].
 //! Each generate updates the state to protect past output. After compromise,
 //! future output remains predictable until a reseed with fresh entropy.
-//!
-//! Once tasks can run, callers must hold `azos_sync::critical_section()` while
-//! accessing the global pool, for a reason: the pool's spin lock does not
-//! disable preemption, so a higher-priority caller on the same hart could
-//! preempt the holder and spin forever.
 
 use crate::ct::secure_zero;
 use crate::hkdf::hmac_sha256;
@@ -31,6 +26,8 @@ pub struct Pool {
     v: [u8; OUT_BYTES],
     credited: usize,
     ever_seeded: bool,
+    /// Nothing counts toward the first seed any more.
+    closed: bool,
     /// Generate requests since the last (re)seed, starting at 1 (§10.1.2.3).
     reseed_counter: u64,
 }
@@ -42,6 +39,7 @@ impl Pool {
             v: [0x01; OUT_BYTES],
             credited: 0,
             ever_seeded: false,
+            closed: false,
             reseed_counter: 1,
         }
     }
@@ -66,7 +64,7 @@ impl Pool {
     }
 
     pub(crate) fn credit(&mut self, credit: usize) {
-        if credit == 0 {
+        if credit == 0 || self.closed {
             return;
         }
         self.credited = self.credited.saturating_add(credit);
@@ -80,6 +78,12 @@ impl Pool {
 
     pub fn seeded(&self) -> bool {
         self.ever_seeded && self.reseed_counter <= RESEED_INTERVAL
+    }
+
+    /// From here on no input counts, so a pool without a seed never gets one. `false`: it has one, and nothing changes.
+    pub(crate) fn stay_unseeded(&mut self) -> bool {
+        self.closed = !self.ever_seeded;
+        self.closed
     }
 
     /// Bytes credited toward the next seed; zero once a seed completed.
@@ -225,15 +229,18 @@ impl SeedApply {
 }
 
 impl Pool {
-    pub(crate) fn prepare_seed(&mut self, sector: &[u8], allow_credit: bool) -> SeedApply {
-        let load = match seed_file_decode(sector) {
+    pub(crate) fn stir_record(&mut self, sector: &[u8]) -> SeedLoad {
+        match seed_file_decode(sector) {
             None => SeedLoad::Absent,
             Some(mut seed) => {
                 self.mix(&seed, 0);
                 secure_zero(&mut seed);
                 SeedLoad::Stirred
             }
-        };
+        }
+    }
+
+    pub(crate) fn replace_record(&mut self, load: SeedLoad, allow_credit: bool) -> SeedApply {
         let pending_credit = allow_credit && load == SeedLoad::Stirred && !self.seeded();
         let fresh = (self.seeded() || pending_credit).then(|| self.seed_record());
         SeedApply { load, pending_credit, fresh }
@@ -242,7 +249,8 @@ impl Pool {
     pub fn apply_persisted_seed(
         &mut self, sector: &[u8], allow_credit: bool, write: impl FnOnce(&[u8]) -> Result<bool, ()>,
     ) -> SeedRotation {
-        self.prepare_seed(sector, allow_credit).store(write, || self.credit(SEED_FILE_SEED_BYTES))
+        let load = self.stir_record(sector);
+        self.replace_record(load, allow_credit).store(write, || self.credit(SEED_FILE_SEED_BYTES))
     }
 
     fn seed_record(&mut self) -> [u8; SEED_FILE_BYTES] {

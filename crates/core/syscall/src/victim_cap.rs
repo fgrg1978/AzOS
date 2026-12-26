@@ -27,11 +27,16 @@ pub fn lookup_in(topo: &azos_topology::Topology<'_>, tid: u32, row: Option<usize
     mint(tid, name.as_str()).ok_or(Status::NotFound)
 }
 
-/// A trim or a stop by the pressure service's row: the kernel's last resort counts its deadline from it.
-pub(crate) fn note_if_service(tid: u32) {
+/// A trim or a stop by the pressure service's row: the kernel's last resort counts its deadline from it. `stopped`: the Domain a
+/// stop reached, and whether by force. The kernel ends nobody else while that one goes.
+pub(crate) fn note_if_service(tid: u32, stopped: Option<(azos_sched::domain::Key, bool)>) {
     let row = crate::seed_row::row_of(tid);
     if azos_topology::get().is_some_and(|t| t.pressure_wait_ms(row).is_ok()) {
-        azos_mm::last_resort::note_service_act(azos_time::now());
+        let now = azos_time::now();
+        azos_mm::last_resort::note_service_act(now);
+        if let Some((key, force)) = stopped {
+            azos_mm::last_resort::note_ended(key, now, force);
+        }
     }
 }
 

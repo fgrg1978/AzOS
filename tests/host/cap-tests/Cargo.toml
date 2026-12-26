@@ -37,6 +37,8 @@ azos_sched = { path = "shims/sched", package = "cap_test_sched" }
 # Mirrors azos_caps's (the pulled-in cap_store.rs).
 personality-linux = []
 personality-foreign = []
+# Mirrors azos_caps's; its tests are in ipc-tests, over the real Domain table.
+driver-swap = []
 # Declared for the pulled file_cap.rs (`covers`); its canary runs in syscall-tests.
 reserved-subtree-canary = []
 reserved-domain-class-live-canary = ["azos_abi/reserved-domain-class-live-canary"]

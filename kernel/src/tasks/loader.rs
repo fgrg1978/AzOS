@@ -12,7 +12,7 @@ use crate::*;
 #[cfg(feature = "autorun")]
 pub(crate) fn autorun_task(arg: usize) {
     let path_len = arg;
-    let path = unsafe { &*(&raw const AUTORUN_PATH) };
+    let Some(path) = AUTORUN_PATH.get() else { return };
     load_and_exec_image(&path[..path_len]);
 }
 
@@ -322,15 +322,6 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
                         }
                     }
                 }
-                // The frame budget is applied later, from the image's row, along
-                // with class and priority (`azos_sched::exec_user_mem`).
-                // Here the row only decides the io_ring SQ poller. Off,
-                // unless the row names an idle time.
-                if task.sqpoll_idle_ms != 0 {
-                    let ok = azos_ipc::io_ring::io_ring_permit_sqpoll(tid, task.sqpoll_idle_ms);
-                    kprintln!("[AUTORUN][SQPOLL] tid={} may start io_ring SQ pollers, idle {} ms{}",
-                        tid, task.sqpoll_idle_ms, if ok { "" } else { " (REFUSED: no poller in this kernel, or the permit table is full)" });
-                }
                 let seeded = azos_syscall::row_seed::seed(topo, tid, row, weak, Some(profile.ifaces), |grant, outcome| {
                     report_grant(tid, profile.image, grant, outcome)
                 });
@@ -411,9 +402,16 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
 
     kprintln!("[AUTORUN] Read {} bytes, exec'ing...", n);
     let realtime = azos_syscall::topo_sched::image_is_realtime(profile.image, Some("autorun"));
-    let Some(prepared) = azos_sched::process::exec_prepare_mem(&buf[..n], Some(mem), realtime) else {
-        azos_records::kerr!("[AUTORUN] exec_user failed");
-        return;
+    let prepared = match azos_sched::process::exec_prepare_mem(&buf[..n], Some(mem), realtime) {
+        Ok(prepared) => prepared,
+        Err(azos_sched::process::LoadError::OldBuild) => {
+            azos_records::kerr!("[AUTORUN] REFUSED: {} -- {}", profile.image, azos_sched::process::OLD_BUILD);
+            return;
+        }
+        Err(_) => {
+            azos_records::kerr!("[AUTORUN] exec_user failed");
+            return;
+        }
     };
     // The image has been copied into its own address space. Free the staging
     // frames before the switch, so the program does not run beside a second copy.
@@ -451,6 +449,7 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     {
         use azos_syscall::topo_sched::{self, TopoSched};
         let tid = azos_sched::current_task_tid();
+        azos_ipc::endpoint::label::begin(tid);
         match topo_sched::resolve_image(profile.image, Some("autorun")) {
             (TopoSched::Apply { priority, class, declared, floored, rt }, row) => {
                 // A band row that reserved memory but still demand-pages never
@@ -546,7 +545,7 @@ const _: () = assert!(
 
 /// Autorun path. Boot fills it. `autorun_task` reads it.
 #[cfg(feature = "autorun")]
-pub(crate) static mut AUTORUN_PATH: [u8; AUTORUN_PATH_MAX] = [0u8; AUTORUN_PATH_MAX];
+pub(crate) static AUTORUN_PATH: azos_common::cell::SetOnce<[u8; AUTORUN_PATH_MAX]> = azos_common::cell::SetOnce::new();
 
 #[cfg(feature = "ktest")]
 static FILTER_REFUSALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);

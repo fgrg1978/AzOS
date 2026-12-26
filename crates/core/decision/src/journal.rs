@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The last [`JOURNAL_ENTRIES`] durable [`ProvenanceRecord`]s, kept whole.
+//! The last [`JOURNAL_ENTRIES`] durable [`ProvenanceRecord`]s, kept whole, with the timebase ticks of their stamp: TAI is added when one is read.
 //! Linked only with the durable sink (`DECISION_REFUSALS_DURABLE`). The sink writes a 20-byte receipt and drops the record.
 //! Lock-free, newest over oldest. A writer stores sequence 0, writes the words, and publishes the id with Release.
 //! A reader takes the slot only when the sequence matches before and after the words.
@@ -18,8 +18,9 @@ const SLOT: Slot = Slot { seq: AtomicU64::new(0), w: [const { AtomicU64::new(0) 
 static JOURNAL: [Slot; JOURNAL_ENTRIES] = [SLOT; JOURNAL_ENTRIES];
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
-/// `seq` is the id and is never 0.
-pub(crate) fn store(p: &ProvenanceRecord) {
+/// `seq` is the id and is never 0. `ts` is the stamp in timebase ticks.
+pub(crate) fn store(mut p: ProvenanceRecord, ts: u64) {
+    p.clock_ns = ts;
     let s = &JOURNAL[(NEXT.fetch_add(1, Ordering::Relaxed) % JOURNAL_ENTRIES as u64) as usize];
     s.seq.store(0, Ordering::Relaxed);
     fence(Ordering::Release);
@@ -41,7 +42,9 @@ fn read(s: &Slot, id: u64) -> Option<ProvenanceRecord> {
     if s.seq.load(Ordering::Relaxed) != id {
         return None;
     }
-    Some(ProvenanceRecord::from_words(&w))
+    let mut p = ProvenanceRecord::from_words(&w);
+    p.set_clock(crate::ticks_to_tai_ns(p.clock_ns));
+    Some(p)
 }
 
 pub(crate) fn get(id: u64) -> Option<ProvenanceRecord> {

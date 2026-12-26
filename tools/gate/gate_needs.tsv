@@ -18,6 +18,8 @@ generic: aarch64 boots, abitest	generic: aarch64 builds, no robot crate
 vf2: no B extension	vf2 (+linker)
 net-tests fleet config	net-tests (fleet ring)
 image: foreign PT_INTERP refused	elf: foreign interpreter refused (host); elf: foreign interpreter canary (host); image: foreign refusal count
+# It boots the disk the kill switch row leaves, and reads that row's log.
+safety: latch survives reboot	safety: kill switch (gpio)
 # One build directory per kernel: the rows of an ISA read it one after another.
 foreign on: the family without Linux (rv)	foreign off: Linux without the family (rv)
 foreign off: canary, the default kernel is flagged (rv)	foreign on: the family without Linux (rv)

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The device tree with what the application adds: reservations for what the UEFI memory map keeps, and in `/chosen` the
-//! kernel image's digest, random seeds, and the firmware's framebuffer.
+//! kernel image's digest, the disk it came from and random seeds, and the firmware's framebuffer.
 
 use core::ops::Range;
 
+use crate::disk::BootPath;
 use crate::screen::GopInfo;
 
 pub const GUID: [u8; 16] = [
@@ -77,7 +78,7 @@ const LAST: usize = 9;
 pub const HANDOFF_ROOM: usize = 1024;
 
 /// The property names it adds, in one piece at the end of the strings block.
-const NAMES: &[u8] = b"azos,image-sha256\0kaslr-seed\0rng-seed\0#address-cells\0#size-cells\0ranges\0compatible\0reg\0width\0height\0stride\0format\0";
+const NAMES: &[u8] = b"azos,image-sha256\0azos,boot-disk\0kaslr-seed\0rng-seed\0#address-cells\0#size-cells\0ranges\0compatible\0reg\0width\0height\0stride\0format\0";
 pub const KASLR_SEED: usize = 8;
 pub const RNG_SEED: usize = 32;
 /// The bytes of a `kaslr-seed`, then those of an `rng-seed`. All zero: none.
@@ -192,9 +193,9 @@ impl Out<'_> {
     }
 }
 
-/// `dt` with the image's digest in `/chosen`, zeros for the seeds a firmware tree lacks when `seeds` (filled by
+/// `dt` with the image's digest and its disk, empty if it came from none, in `/chosen`, zeros for the seeds a firmware tree lacks when `seeds` (filled by
 /// [`fill_seeds`], so that no copy of the tree but the kernel's holds them), and the framebuffer as a node.
-pub fn with_handoff(dt: &[u8], digest: &[u8; 32], seeds: bool, screen: Option<&GopInfo>, out: &mut [u8]) -> Option<usize> {
+pub fn with_handoff(dt: &[u8], digest: &[u8; 32], disk: Option<&BootPath>, seeds: bool, screen: Option<&GopInfo>, out: &mut [u8]) -> Option<usize> {
     let dt = dt.get(..total_size(dt)?)?;
     let block = |off: usize, len: usize| dt.get(be32(dt, off)?..)?.get(..be32(dt, len)?);
     if be32(dt, 20)? < 17 {
@@ -210,6 +211,9 @@ pub fn with_handoff(dt: &[u8], digest: &[u8; 32], seeds: bool, screen: Option<&G
     o.put(kept)?;
     let chosen = |o: &mut Out<'_>| {
         o.prop(strings.len(), b"azos,image-sha256", digest)?;
+        // Empty: it came from no disk. Always there, so one that the firmware's tree has is never the first.
+        let disk = disk.map(BootPath::handed);
+        o.prop(strings.len(), b"azos,boot-disk", disk.as_ref().map_or(&[][..], |d| &d[..]))?;
         if seeds && at.kaslr.is_none() {
             o.prop(strings.len(), b"kaslr-seed", &[0; KASLR_SEED])?;
         }

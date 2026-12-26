@@ -138,7 +138,10 @@ names are beneath it. A child lent none holds none and keeps its row's root.
 The shell's `jail [-w] DIR command` mints `DIR` with `READ` (and `WRITE` with
 `-w`) and lends it. A selected non-root directory becomes the command’s
 root, so operands are named relative to that directory. A program whose
-row does not accept a directory must be launched from the shell root. The shell
+row does not accept a directory must be launched from the shell root. `azpkg` is
+lent no folder: the shell opens the file that `admit`, `install` or `update` names,
+relative to its own folder, and lends it that file, so it starts from anywhere and
+reads nothing else outside `/fat`. The shell
 lends write on `/fat` and on its scratch only. It keeps its own handle while the
 job runs, and `take %JOB` revokes it: the job goes on without the folder and
 without the files it opened there.
@@ -205,7 +208,7 @@ is lent: `roles::write` takes `Out` and `Log` to it in `libsys` and in `stdrt`
 
 - `SPAWN_F_USER`: the child is the session of the user the caller just logged
   in (console login, section 13). The caller must hold the one-shot login grant
-  that the `keys` interface's `login` op armed for its Domain when it admitted a
+  that the `keys` interface's `login` op armed for it when it admitted a
   credential; the spawn spends it, and the child's Domain (and every Domain
   beneath it) is owned by the user's root (`owner_root`, the opaque account id of
   the user's `[login.NAME]` row). Without a live grant
@@ -615,6 +618,8 @@ directory (and so does `TOOLBOX.ELF`, which can also look a name up: its `net` g
 Behind a login (`CONSOLE_LOGIN`) the shell may also start `POWER.ELF`, which takes `power shutdown`
 and `power reboot` from a locked console and refuses its other orders. There is no launch grant on
 the other privileged tools, so they are refused at `SYS_SPAWN_EX` and recorded.
+With Kconfig `CONSOLE_LOGIN_SOUND` a `TOOLBOX.ELF` started in the session of a person who logged in may play
+sound (`beep`); started any other way it gets no sound.
 The kernel console task is not created at all (section 10). A privileged
 service shell exists only if the *signed topology* gives an image's row those
 capabilities; nothing on the console can grant them.
@@ -698,7 +703,8 @@ shell's, so the two are never confused.
 **Configuration.** `RECOVERY_CONSOLE=n` creates no kernel console at all
 (allowed in a release image, at the cost of a board that cannot be repaired from
 the console if ring 3 fails). `CONSOLE_LOCKDOWN` forces it off, in safe mode
-too. The per-command authority table that the recovery console and the typed
+too. Neither is asked in a start that is held without a seed: whoever opens it at
+the machine gets a console with fewer orders (`ENTROPY_HOLD_CONSOLE`). The per-command authority table that the recovery console and the typed
 calls of the privileged tools share is `AUTHORITY_TABLE`.
 
 Source: `kernel/src/console_mode.rs`, `kernel/src/boot/launch.rs`

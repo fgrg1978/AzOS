@@ -606,7 +606,7 @@ pub mod mmio {
     }
 
     /// Panic and safe-state path. Does not take `GPIO_MMIO_LOCK`: a stuck holder, or a panic on another hart, would spin forever.
-    /// The pin stays until [`gpio_release`].
+    /// [`Outputs::stop`] keeps this CPU's interrupts off meanwhile. The pin stays until [`gpio_release`].
     pub fn gpio_write_panic(pin: u32, val: u32) -> i32 {
         if pin as usize >= GPIO_MAX_PINS { return -1; }
         let Some(r) = regs() else { return -1 };

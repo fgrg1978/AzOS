@@ -9,12 +9,13 @@ crates/core/mm/src/held_frame.rs	shared	1	share	the hold of a break; its callers
 crates/core/mm/src/image_frames.rs	capture	1	share	code pages of an image kept for its next start
 crates/core/mm/src/image_frames.rs	map_into	1	share	code pages of an image kept for its next start
 crates/core/mm/src/memobj/share.rs	memobj_cow_break	1	share	the frame a break copies, until the copy is installed
-crates/core/mm/src/memobj/share.rs	share_frames	1	share	a clone of a memory object; one the kernel holds is copied instead
+crates/core/mm/src/memobj/share.rs	clone_begin	1	share	a clone of a memory object; one the kernel holds is copied instead
 crates/core/mm/src/pager_ops.rs	read_batch	1	share	the fork itself
 crates/core/mm/src/scrub.rs	check_immutable	1	share	a page nobody writes, while it is hashed
 crates/core/mm/src/sealed.rs	map	1	share	a sealed run of the kernel, never writable
 crates/core/mm/src/uaccess.rs	copy_to_unpublished	1	private	the image being loaded
 crates/core/mm/src/uaccess.rs	fill_segment	1	private	the image being loaded; a frame the kernel shares is refused
+crates/core/mm/src/uaccess.rs	hand_vdso_base	1	private	the image being loaded
 crates/core/mm/src/uaccess.rs	fetch_insn_resident	1	copy	reads one instruction in a section
 crates/core/mm/src/uaccess.rs	resident	2	copy	inside the section of the copy, which a fork's shootdown waits for
 crates/core/sched/src/process.rs	clean_image_text	1	copy	cleans the data cache of the page

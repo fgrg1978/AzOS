@@ -6,16 +6,17 @@
 
 use azos_crypto::ct::{ct_eq, secure_zero};
 use azos_crypto::keystore::{self as ks, Backend};
-use azos_decision::numbers::{LoginMethod, LoginWhy};
-use azos_decision::{Rule, Verdict};
+use azos_decision::numbers::{record_key_change, KeyAct, KeyWhy, LoginWhy};
+use azos_decision::Verdict;
 use azos_devif::keys::NAME_WORDS;
 use azos_devif::{outcome, Out};
+use azos_sched::domain::LoginOrigin;
 use azos_sync::SpinLock;
 use azos_topology::accounts::Accounts;
 use azos_topology::device_record::DEVICE_ID_LEN;
 use azos_topology::first_user::{FirstUser, Made, Record, LEN};
 use azos_topology::paired::Flush;
-use azos_topology::ssh_key::{self, SshKey};
+use azos_topology::ssh_key::{self, Put, SshKey};
 use azos_topology::types::{LoginSpec, LOGIN_ID_MAX};
 use azos_topology::MaybeStr;
 
@@ -36,11 +37,11 @@ azos_common::ro_hook! {
     static STORE: Store;
 }
 
-/// The SSH key's record as the medium holds it, and the device it is bound to. Opened at each use, as [`RECORD`] is.
+/// The SSH key's records as the medium holds them, and the device it is bound to. Opened at each use, as [`RECORD`] is.
 static SSH: SpinLock<Option<([u8; ssh_key::LEN], [u8; DEVICE_ID_LEN])>> = SpinLock::new(None);
 
-/// Writes on the medium the record the closure gives ([`azos_topology::ssh_key::write`]).
-pub type SshStore = fn(&mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush>;
+/// Lets the closure write the records on the medium ([`azos_topology::ssh_key::write`]).
+pub type SshStore = fn(&mut dyn FnMut(Put<'_>) -> Flush) -> Option<Flush>;
 /// Lists the user and its key for whoever serves SSH; an empty name and zeros: none.
 pub type SshShow = fn(&str, &[u8; 32]);
 
@@ -49,6 +50,74 @@ azos_common::ro_hook! {
 }
 azos_common::ro_hook! {
     static SSH_SHOW: SshShow;
+}
+
+/// Hears that the key of a user is about to change (`None`), before anything of it does, and then whether it did. The third
+/// argument is [`key_id`]. False for a change that is about to come: the medium does not hold it.
+pub type SshChange = fn(KeyAct, u32, u64, Option<bool>) -> bool;
+
+azos_common::ro_hook! {
+    static SSH_CHANGE: SshChange;
+}
+
+/// Called once by the boot, before [`install_ssh`]. Without it no key is set.
+pub fn install_ssh_change(tell: SshChange) {
+    SSH_CHANGE.set(tell);
+}
+
+fn tell_change(act: KeyAct, user: u32, key: u64, end: Option<bool>) -> bool {
+    SSH_CHANGE.get().is_some_and(|tell| tell(act, user, key, end))
+}
+
+/// A key as the records name it: the first eight bytes of its fingerprint, big endian.
+fn key_id(key: &[u8; 32]) -> u64 {
+    azos_crypto::key_handover::fingerprint(key).iter().take(8).fold(0, |id, b| id << 8 | u64::from(*b))
+}
+
+/// Ends a change that was begun and not ended, and says whether it was made. A removal is made, whatever step it was cut at. A key that
+/// was not set is ended with every copy of its record, and the one in force stays. `None`: the board's root, the topology, the record or
+/// the TPM does not say, or the medium or the TPM did not take the end. After [`install_ssh`].
+pub fn end_ssh_change(act: KeyAct, user: u32, key: u64) -> Option<bool> {
+    let rows = login_rows();
+    if rows.is_none() || SSH.lock().is_none() || change_now() == UNKNOWN_CHANGE || root_for(Backend::Boot).is_none() {
+        return None;
+    }
+    let removed = act == KeyAct::SshKeyRemoved;
+    let (records, device) = (*SSH.lock())?;
+    let root = root_for(Backend::Boot)?;
+    let owner = held(&root);
+    // The account of the change is gone, and its records with it.
+    if owner.as_ref().is_some_and(|u| u.id != user) {
+        return Some(removed);
+    }
+    let mut seal = owner.and_then(|u| ssh_seal(&root, &u));
+    let opens = |change| seal.as_ref().and_then(|s| SshKey::open_either(&records, change, &device, s)).filter(|k| k.id == user);
+    let (now, ahead) = (opens(change_now()), opens(change_now() + 1));
+    let made = if !removed && now.as_ref().is_some_and(|k| key_id(k.key()) == key) {
+        Some(true)
+    } else if counts_changes() || (removed && now.is_some()) {
+        let is_left = ahead.is_some_and(|a| now.as_ref().is_none_or(|n| n.key() != a.key()));
+        let stays = now.as_ref().filter(|_| !removed);
+        let sealed = seal.as_ref().unwrap_or(&[0; 32]);
+        let ended = SSH_STORE.get().and_then(|store| store(&mut |put| make_change(stays, stays, &device, sealed, put)));
+        show_ssh_key();
+        match ended {
+            Some(Flush::Durable) => Some(removed),
+            _ if removed || is_left => None,
+            _ => Some(false),
+        }
+    } else {
+        Some(removed)
+    };
+    if let Some(seal) = &mut seal {
+        secure_zero(seal);
+    }
+    made
+}
+
+/// Whether an SSH key logs the first user in now. After [`install_ssh`].
+pub fn has_ssh_key() -> bool {
+    held_ssh_key(login_rows()).is_some()
 }
 
 /// Counts one more change of the SSH key, in a TPM, and gives its number. `None`: the TPM did not say it did.
@@ -108,9 +177,14 @@ fn count_change() -> Option<u64> {
     now
 }
 
-/// Called once by the boot with the record's bytes and the device's id. A device with no id keeps no key.
-pub fn install_ssh(record: [u8; ssh_key::LEN], device: [u8; DEVICE_ID_LEN], store: SshStore) {
-    *SSH.lock() = Some((record, device));
+/// Ends every record sealed so far, also one a cut change left for the count to come. As [`count_change`].
+fn count_past_all() -> Option<u64> {
+    count_change().and_then(|_| count_change())
+}
+
+/// Called once by the boot with the records' bytes and the device's id. A device with no id keeps no key.
+pub fn install_ssh(records: [u8; ssh_key::LEN], device: [u8; DEVICE_ID_LEN], store: SshStore) {
+    *SSH.lock() = Some((records, device));
     SSH_STORE.set(store);
 }
 
@@ -149,11 +223,11 @@ pub(crate) fn held(root: &Root) -> Option<FirstUser> {
 
 /// The SSH key of the user this device made. None once the account is erased or a signed row has the name.
 pub(crate) fn held_ssh_key(rows: LoginRows<'_>) -> Option<(FirstUser, SshKey)> {
-    let (record, device) = (*SSH.lock())?;
+    let (records, device) = (*SSH.lock())?;
     let root = root_for(Backend::Boot)?;
     let user = held(&root).filter(|u| is_unlisted(rows, u))?;
     let mut seal = ssh_seal(&root, &user)?;
-    let key = SshKey::open(&record, change_now(), &device, &seal);
+    let key = SshKey::open_either(&records, change_now(), &device, &seal);
     secure_zero(&mut seal);
     key.filter(|k| k.id == user.id).map(|k| (user, k))
 }
@@ -180,6 +254,64 @@ fn show_ssh_key() {
     }
 }
 
+/// Put `new` in the place of `old`, and give what the medium holds. The number of a record is that of the count it opens after. So
+/// `old` is sealed for the next count before that one is made, and `new` for the one after it: whatever the step the power goes at, one
+/// of the two opens. While `old` still opens, a medium that does not confirm a write ends the change there. With no `old`
+/// the two counts are made as well: a copy of the disk may hold a record for the first.
+fn replace_key(new: &SshKey, old: Option<&SshKey>, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32], put: Put<'_>) -> ([u8; ssh_key::LEN], Flush) {
+    let sealed = |key: &SshKey, change: u64| Some(key.seal(change, device, seal));
+    if !counts_changes() {
+        let only = ssh_key::both(sealed(new, 0), None);
+        let flushed = put(&only);
+        return (if flushed == Flush::Durable { only } else { ssh_key::NONE }, flushed);
+    }
+    let is_kept = |f: Flush| f == Flush::Durable || (f == Flush::Unconfirmed && old.is_none());
+    let mut held = SSH.lock().map_or(ssh_key::NONE, |(records, _)| records);
+    if let Some(old) = old {
+        let now = change_now();
+        let next = ssh_key::both(sealed(old, now), sealed(old, now + 1));
+        if !is_kept(put(&next)) {
+            return (held, Flush::Failed);
+        }
+        held = next;
+    }
+    let Some(first) = count_change() else { return (held, Flush::Failed) };
+    let next = ssh_key::both(old.and_then(|k| sealed(k, first)), sealed(new, first + 1));
+    let flushed = put(&next);
+    if !is_kept(flushed) {
+        return (held, Flush::Failed);
+    }
+    let Some(second) = count_change() else { return (next, Flush::Failed) };
+    // It takes the ended key off the disk. The new one is there already.
+    let last = ssh_key::both(sealed(new, second), None);
+    match put(&last) {
+        _ if flushed == Flush::Durable && second == first + 1 => (last, Flush::Durable),
+        Flush::Durable => (last, Flush::Durable),
+        other => (ssh_key::NONE, other),
+    }
+}
+
+/// Take the key away. Counted, it is gone whatever the medium still holds; not counted, the TPM may still hold its number and a copy
+/// of the disk the key.
+fn remove_key(put: Put<'_>) -> Flush {
+    let counted = count_past_all();
+    match (counted, put(&ssh_key::NONE)) {
+        (None, _) => Flush::Failed,
+        (Some(0), flushed) => flushed,
+        (Some(_), _) => Flush::Durable,
+    }
+}
+
+/// Put `new` in the place of `old`, or no key, and hold what the medium is known to hold.
+fn make_change(new: Option<&SshKey>, old: Option<&SshKey>, device: &[u8; DEVICE_ID_LEN], seal: &[u8; 32], put: Put<'_>) -> Flush {
+    let (records, flushed) = match new {
+        Some(new) => replace_key(new, old, device, seal, put),
+        None => (ssh_key::NONE, remove_key(put)),
+    };
+    *SSH.lock() = Some((records, *device));
+    flushed
+}
+
 /// [`Keys::ssh_key`](azos_devif::Keys::ssh_key) under `asked`, Kconfig `CONSOLE_FIRST_USER`. The caller checks the right.
 pub(crate) fn set_ssh_key(asked: bool, rows: LoginRows<'_>, tid: u32, key: &[u8; 32]) -> Out<()> {
     let by = take_login_grant(tid);
@@ -187,63 +319,66 @@ pub(crate) fn set_ssh_key(asked: bool, rows: LoginRows<'_>, tid: u32, key: &[u8;
         return Out::err(outcome::UNSUPPORTED);
     }
     let removed = *key == [0; 32];
-    let method = if removed { LoginMethod::SshKeyRemoved } else { LoginMethod::SshKeySet };
-    let said = |verdict, session: u32, why: LoginWhy| {
-        azos_decision::record(Rule::Login, verdict, session, [method.code(), 0, why.code()]);
-    };
+    let act = if removed { KeyAct::SshKeyRemoved } else { KeyAct::SshKeySet };
+    // Of a removal, the key that goes.
+    let id = if removed { held_ssh_key(rows).map_or(0, |(_, k)| key_id(k.key())) } else { key_id(key) };
+    let said = |user: u32, why| record_key_change(act, user, id, why);
     // Containment gives nobody a lasting way in. Taking one away is always safe.
     if !removed && azos_caps::cap::degraded_active() {
-        said(Verdict::Refuse, 0, LoginWhy::NotAllowed);
+        said(0, KeyWhy::NotAllowed);
         return Out::err(outcome::REFUSED);
     }
     let root = root_for(Backend::Boot);
     let user = root.as_ref().and_then(held).filter(|u| is_unlisted(rows, u));
     let (Some(root), Some(user)) = (root, user) else {
-        said(Verdict::Refuse, 0, LoginWhy::NotAllowed);
+        said(0, KeyWhy::NotAllowed);
         return Out::err(outcome::NO_RESOURCE);
     };
     if by != Some(u64::from(user.id)) {
-        said(Verdict::Refuse, 0, LoginWhy::WrongSecret);
+        said(0, KeyWhy::WrongSecret);
         return Out::err(outcome::DENIED);
     }
     let new = SshKey::of(user.id, key);
     if new.is_none() && !removed {
-        said(Verdict::Refuse, user.id, LoginWhy::NotAllowed);
+        said(user.id, KeyWhy::NotAllowed);
         return Out::err(outcome::BAD_ARGUMENT);
     }
     let device = SSH.lock().map(|(_, device)| device);
     let (Some(device), Some(store), Some(mut seal)) = (device, SSH_STORE.get(), ssh_seal(&root, &user)) else {
-        said(Verdict::Refuse, user.id, LoginWhy::NotKept);
+        said(user.id, KeyWhy::NotKept);
         return Out::err(outcome::NOT_READY);
     };
-    // Counted while nobody else writes the records and before the write: a cut between the two leaves no key.
-    let (mut record, mut change) = (ssh_key::NONE, None);
-    let kept = store(&mut || {
-        change = count_change();
-        if let Some(k) = &new {
-            record = k.seal(change?, &device, &seal);
+    let mut told = true;
+    let kept = store(&mut |put| {
+        told = tell_change(act, user.id, id, None);
+        // Refused, a removal would leave a stolen key good.
+        if !told && !removed {
+            return Flush::Failed;
         }
-        Some(record)
+        make_change(new.as_ref(), held_ssh_key(rows).map(|(_, k)| k).as_ref(), &device, &seal, put)
     });
     secure_zero(&mut seal);
+    if !told && !removed {
+        said(user.id, KeyWhy::NotAnnounced);
+        tell_change(act, user.id, id, Some(false));
+        return Out::err(outcome::BUSY);
+    }
     let out = match kept {
         None => {
-            said(Verdict::Refuse, user.id, LoginWhy::NotKept);
+            said(user.id, KeyWhy::NotKept);
             return Out::err(outcome::BUSY);
         }
-        // The count alone ended the old key, whatever the medium still holds.
-        _ if removed && change.is_some_and(|n| n != 0) => Out::ok(()),
-        // The TPM may still hold the number of the old key, and a copy of the disk that key.
-        _ if removed && change.is_none() => Out::err(outcome::FAULT),
         Some(Flush::Durable) => Out::ok(()),
         Some(Flush::Unconfirmed) => Out::err(outcome::NOT_READY),
         Some(Flush::Failed) => Out::err(outcome::FAULT),
     };
-    *SSH.lock() = Some((if out.is_ok() { record } else { ssh_key::NONE }, device));
     crate::login_proof::end_user(user.id);
     show_ssh_key();
-    let (verdict, why) = if out.is_ok() { (Verdict::Admit, LoginWhy::Admitted) } else { (Verdict::Refuse, LoginWhy::NotKept) };
-    said(verdict, user.id, why);
+    said(user.id, if out.is_ok() { KeyWhy::Made } else { KeyWhy::NotKept });
+    // One that failed or was not confirmed stays open: the next boot says what the medium holds.
+    if out.is_ok() {
+        tell_change(act, user.id, id, Some(true));
+    }
     out
 }
 
@@ -291,7 +426,7 @@ pub(crate) fn first_in(
     if !asked {
         return Out::err(outcome::UNSUPPORTED);
     }
-    let Some(dom) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else { return Out::err(outcome::NOT_READY) };
+    let Some(dom) = azos_sched::tid_domain(tid) else { return Out::err(outcome::NOT_READY) };
     let Some(rows) = rows else { return Out::err(outcome::NOT_READY) };
     if !rows.is_empty() {
         return Out::err(outcome::NO_RESOURCE);
@@ -329,13 +464,13 @@ pub(crate) fn first_in(
         Ok(id) => id,
         Err(why) => return Out::err(why),
     };
-    let armed = azos_sched::domain::arm_login_grant(dom, id.into(), now + azos_limits::LOGIN_GRANT_TTL_S as u64);
+    let armed = crate::keys::arm(dom, tid, id.into(), LoginOrigin::Console, now);
     record_login(Verdict::Admit, id, fails, LoginWhy::Admitted);
     if armed { Out::ok(id.into()) } else { Out::err(outcome::NOT_READY) }
 }
 
 /// Give `name` an account and its record, on the medium first. `BUSY` while another writer holds the records (nothing made, the
-/// person asks again), `NOT_READY` when it cannot log in at this boot.
+/// person asks again), `NOT_READY` when nobody was made, `FAULT` when the medium has not confirmed the user, who waits for the next boot.
 fn make(root: &Root, name: &[u8; ks::NAME_LEN], len: usize, cred: &[u8; ks::KEY_LEN]) -> Result<u32, u32> {
     let store = STORE.get().ok_or(outcome::NOT_READY)?;
     let mut made = None;
@@ -369,7 +504,7 @@ fn make(root: &Root, name: &[u8; ks::NAME_LEN], len: usize, cred: &[u8; ks::KEY_
     };
     // Also when it waits for the next boot: another first user made meanwhile would orphan this one's entry.
     *RECORD.lock() = Some(record);
-    if now { Ok(id) } else { Err(outcome::NOT_READY) }
+    if now { Ok(id) } else { Err(outcome::FAULT) }
 }
 
 #[cfg(test)]
@@ -379,6 +514,7 @@ pub fn clear_for_tests() {
     *SSH.lock() = None;
     SSH_STORE.clear_for_tests();
     SSH_SHOW.clear_for_tests();
+    SSH_CHANGE.clear_for_tests();
     *CHANGES.lock() = None;
     forget();
 }

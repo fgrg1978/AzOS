@@ -401,8 +401,10 @@ gate_rows_blk_pci_row() {
     # translates, completes by MSI-X, and nothing faults. Canary
     # `blk-poll-canary`: the driver is never told to sleep for its vector.
     blk_pci_row() { # blk_pci_row <riscv64|aarch64|x86_64> <PASS|CANARY>
-        local isa="$1" expect="$2" label="storage: virtio-blk-pci root disk ($1)" feats="" why="" stop='VIRTIO-BLK\] completions by MSI-X|AzOS shell'
+        local isa="$1" expect="$2" label="storage: virtio-blk-pci root disk ($1)" feats="" why="" amdvi="" stop='VIRTIO-BLK\] completions by MSI-X|AzOS shell'
         [ "$expect" = CANARY ] && label="storage: virtio-blk-pci polled canary ($isa)" feats=",blk-poll-canary" stop='AzOS shell'
+        [ "$isa" = x86_64 ] && amdvi=amd-iommu,dma-remap=on
+        amd_vi_missing "$label" "$amdvi" && return
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag="blk-pci-$isa-$expect"
@@ -418,9 +420,9 @@ gate_rows_blk_pci_row() {
             x86_64)
                 unit=amd-vi dsrc=$AZOS_OUT/build/disk-x86_64.img
                 rm -f "$kcopy" "$kcopy.features"
-                make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
+                logged make x86_64 X86_64_DEFCONFIG=config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config \
                     X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-blk-pci" \
-                    X86_64_IMG="$kcopy" X86_64_SELECT="${feats#,}" >/dev/null 2>&1 \
+                    X86_64_IMG="$kcopy" X86_64_SELECT="${feats#,}" \
                     && builtin printf '%s\n' "${feats#,}" >"$kcopy.features" \
                     || { bad; echo "      make x86_64 did not build"; return; } ;;
         esac
@@ -429,10 +431,10 @@ gate_rows_blk_pci_row() {
         par_ready
         if [ "$isa" = x86_64 ]; then
             X86_TCG="unverified: the IOMMU model beside the interrupt chip of KVM" X86_MACHINE=q35 x86_qemu "$kcopy" "$log" 90 "$stop|KERNEL PANIC|\[X86-TRAP\]" -smp 1 -nic none \
-                -device amd-iommu,dma-remap=on "${dev[@]}" || { rm -f "$kcopy" "$kcopy.features" "$disk"; return; }
+                -device "$amdvi" "${dev[@]}" || { rm -f "$kcopy" "$kcopy.features" "$disk"; return; }
         else
             if [ "$isa" = riscv64 ]; then
-                "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" \
+                "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" \
                     -device riscv-iommu-pci "${dev[@]}" </dev/null >"$log" 2>&1 &
             else
                 "$QEMU_A64" -M virt,gic-version=3,iommu=smmuv3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" \

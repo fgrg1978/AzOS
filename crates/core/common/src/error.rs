@@ -3,6 +3,10 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KernelError {
     OutOfMemory,
+    /// The Domain's own limit refused the charge. The machine may have memory free.
+    Quota,
+    /// Another step holds what was asked for. It can be had soon.
+    Busy,
     InvalidArg,
     NotAligned,
     AlreadyMapped,

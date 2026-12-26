@@ -5,7 +5,7 @@
 //! One writer is a property of the type. This must not compile, because
 //! `Writer` is not `Clone`:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use azos_rings::Log;
 //! let log = Log::<u32, 2>::new(0);
 //! let w = log.writer().unwrap();
@@ -14,7 +14,7 @@
 //!
 //! Neither is the producer or the consumer of a queue:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0599
 //! use azos_rings::{Full, Queue};
 //! let q = Queue::<u32, 4>::new(Full::Backpressure);
 //! let p = q.producer().unwrap();
@@ -23,7 +23,7 @@
 //!
 //! A handle is not `Copy` either: using it after a move is an error.
 //!
-//! ```compile_fail
+//! ```compile_fail,E0382
 //! use azos_rings::Log;
 //! let log = Log::<u32, 2>::new(0);
 //! let mut w = log.writer().unwrap();
@@ -34,7 +34,7 @@
 //!
 //! A log of one slot is not published without a `NoPreempt` guard:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! use azos_rings::Log;
 //! let log = Log::<u32, 1>::new(0);
 //! let mut w = log.writer().unwrap();
@@ -82,10 +82,10 @@
 //!
 //! nor can a crate without unsafe code call the constructor:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0133
 //! #![forbid(unsafe_code)]
 //! use azos_rings::region::SharedMap;
-//! let map: Option<SharedMap<'static>> = unsafe { SharedMap::from_mapping(0x1000, 4096) };
+//! let map: Option<SharedMap<'static>> = SharedMap::from_mapping(0x1000, 4096);
 //! ```
 //!
 //! The control: such a crate uses a mapping it was given.

@@ -259,7 +259,7 @@ fn a_flush_ending_mid_pass_is_posted_at_the_release() {
 fn parked_slot_and_ring_state_sizes_match_the_kconfig_help() {
     assert_eq!(core::mem::size_of::<Parked>(), 40);
     if RING_MAX_PARKED == 8 {
-        assert_eq!(core::mem::size_of::<ParkedSet>(), 328);
+        assert_eq!(core::mem::size_of::<ParkedSet>(), 328 + 40 * azos_limits::IORING_ASYNC as usize);
     }
 }
 
@@ -560,33 +560,162 @@ fn a_refused_block_run_completes_refused_and_parks_nothing() {
     assert!(io_ring_destroy(id));
 }
 
-/// When the layer cannot take a run, a task that may block runs it on the
-/// synchronous path in its submit; one that may not hands it to the worker,
-/// which runs it there. (A board whose disk is not behind the layer, a full
-/// queue, a run longer than one command.)
+/// A run the layer never takes (a board whose disk is not behind the layer, a
+/// run longer than one command) waits its turn: no submit runs
+/// it, whoever submits, and the worker does. Without Kconfig `IORING_ASYNC` a
+/// task that may block runs it in its submit.
 #[test]
-fn an_unqueueable_block_run_takes_the_synchronous_path() {
+fn unqueued_block_run_waits_for_worker() {
+    for may_block in [true, false] {
+        let (_g, id, phys) = block_ring();
+        MAY_BLOCK.store(may_block, AOrd::SeqCst);
+        BLOCK_MODE.store(1, AOrd::SeqCst);
+        // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
+        let n = unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 5, 0, 1)]) };
+        let inline = u32::from(may_block && !azos_limits::IORING_ASYNC);
+        assert_eq!(n, inline as i32, "may_block {may_block}");
+        assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), inline, "the submit waited for the device (may_block {may_block})");
+        assert_eq!(KICKS.load(AOrd::SeqCst), 1 - inline, "the worker was not woken (may_block {may_block})");
+        io_ring_worker_pass();
+        // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
+        assert_eq!(unsafe { drain(phys) }, vec![(1, 512, 0)]);
+        assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 1);
+        assert!(io_ring_destroy(id));
+    }
+}
+
+/// The queue has room again when the worker reaches the entry: it is queued
+/// then, and completes as any queued write.
+#[test]
+fn unqueued_block_run_queues_once_there_is_room() {
+    if !azos_limits::IORING_ASYNC { return; }
     let (_g, id, phys) = block_ring();
-    BLOCK_MODE.store(1, AOrd::SeqCst);
-    let ws = if azos_limits::IORING_ASYNC { CQE_F_QUEUED } else { 0 };
-    let _ = ws;
+    BLOCK_ROOM.store(0, AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
-    assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 5, 0, 1)]) }, 1);
+    assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 5, 0, 1)]) }, 0);
+    BLOCK_ROOM.store(1, AOrd::SeqCst);
+    io_ring_worker_pass();
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
-    assert_eq!(unsafe { drain(phys) }, vec![(1, 512, 0)]);
-    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 1);
-    assert_eq!(KICKS.load(AOrd::SeqCst), 0);
-    // An RT submitter: the worker runs it.
-    MAY_BLOCK.store(false, AOrd::SeqCst);
-    // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
-    assert_eq!(unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 6, 0, 2)]) }, 0);
-    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 1, "an RT submit waited for the device");
-    assert_eq!(KICKS.load(AOrd::SeqCst), 1);
-    assert!(io_ring_worker_pass() >= 1);
-    // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
-    assert_eq!(unsafe { drain(phys) }, vec![(2, 512, 0)]);
-    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 2);
+    assert_eq!(unsafe { drain(phys) }, vec![(1, 512, CQE_F_QUEUED)]);
+    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0);
     assert!(io_ring_destroy(id));
+}
+
+/// Block writes at `sectors`, each tagged with its sector.
+fn writes(sectors: &[u16]) -> Vec<SqEntry> {
+    sectors.iter().map(|&s| blk(OP_BLOCK_WRITE, 0, 512, s, 0, s as u64)).collect()
+}
+
+/// The sectors whose requests were queued, in order.
+fn queued_sectors() -> Vec<u64> {
+    block_seen().iter().map(|r| r.2).collect()
+}
+
+/// The ring of [`block_ring`] and another owner's.
+fn two_rings() -> (std::sync::MutexGuard<'static, ()>, (u32, usize), (u32, usize)) {
+    let (g, id, phys) = block_ring();
+    (g, (id, phys), io_ring_create(OTHER as usize).unwrap())
+}
+
+/// **A ring that fills the request queue holds up no other ring.** While the device keeps the queue full, the worker
+/// runs the other ring's file entry and does not wait for the disk itself. The entry with no slot stays where it is,
+/// and what is behind it too; once a request ends it is queued, once, and the ring completes in full.
+#[test]
+fn full_queue_spares_other_rings() {
+    if !azos_limits::IORING_ASYNC { return; }
+    let (_g, (full, full_phys), (other, other_phys)) = two_rings();
+    BLOCK_ROOM.store(1, AOrd::SeqCst);
+    BLOCK_HOLD.store(true, AOrd::SeqCst);
+    let mut batch = writes(&[1, 2]);
+    batch.push(ent(OP_NOP, 0, 0, 3));
+    // SAFETY: both pages are this test's live rings, with no other user (see `push_all_unsettled`, `drain`).
+    unsafe {
+        assert_eq!(push_all_unsettled(full, full_phys, &batch), 0);
+        assert_eq!(push_all_unsettled(other, other_phys, &[ent(OP_FILE_WRITE, FILE, 0, 9)]), 0);
+        for turn in 0..2 {
+            BLOCK_LOOKS.store(3, AOrd::SeqCst);
+            io_ring_worker_pass();
+            assert_eq!(BLOCK_LOOKS.load(AOrd::SeqCst), 0, "turn {turn}: the worker stopped looking for a slot");
+            assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0, "turn {turn}: the worker waited for the disk");
+            assert!(drain(full_phys).is_empty(), "turn {turn}: an entry behind the one that waits ran");
+        }
+        assert_eq!(drain(other_phys), vec![(9, 8, CQE_F_QUEUED)], "the other ring's file entry waited");
+        assert_eq!(queued_sectors(), vec![1]);
+
+        BLOCK_HOLD.store(false, AOrd::SeqCst);
+        io_ring_worker_pass();
+        assert_eq!(queued_sectors(), vec![1, 2], "lost, or run twice");
+        let mut done = drain(full_phys);
+        assert_eq!(done[0].0, 1);
+        done.sort();
+        assert_eq!(done, vec![(1, 512, CQE_F_QUEUED), (2, 512, CQE_F_QUEUED), (3, 0, 0)]);
+    }
+    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0);
+    assert!(worker_done_with(slot_of(full)));
+    assert!(io_ring_destroy(full) && io_ring_destroy(other));
+}
+
+/// Two rings that wait for the same queue get its slots by turns, not the lower slot all of them.
+#[test]
+fn held_rings_take_turns() {
+    if !azos_limits::IORING_ASYNC { return; }
+    let (_g, (a, a_phys), (b, b_phys)) = two_rings();
+    BLOCK_ROOM.store(1, AOrd::SeqCst);
+    // SAFETY: both pages are this test's live rings, with no other user (see `push_all_unsettled`).
+    unsafe {
+        assert_eq!(push_all_unsettled(a, a_phys, &writes(&[1, 2, 3])), 0);
+        assert_eq!(push_all_unsettled(b, b_phys, &writes(&[11, 12])), 0);
+    }
+    io_ring_worker_pass();
+    assert_eq!(queued_sectors(), vec![1, 2, 11, 3, 12]);
+    assert!(io_ring_destroy(a) && io_ring_destroy(b));
+}
+
+/// A slot that frees goes to the entry that waits for it, not to a submit that comes later.
+#[test]
+fn submit_never_overtakes_held_entry() {
+    if !azos_limits::IORING_ASYNC { return; }
+    let (_g, (a, a_phys), (b, b_phys)) = two_rings();
+    BLOCK_ROOM.store(1, AOrd::SeqCst);
+    BLOCK_HOLD.store(true, AOrd::SeqCst);
+    // SAFETY: both pages are this test's live rings, with no other user (see `push_all_unsettled`).
+    unsafe {
+        assert_eq!(push_all_unsettled(a, a_phys, &writes(&[1, 2])), 0);
+        io_ring_worker_pass();
+        BLOCK_ROOM.store(2, AOrd::SeqCst);
+        assert_eq!(push_all_unsettled(b, b_phys, &writes(&[11])), 0);
+        assert_eq!(queued_sectors(), vec![1], "the submit took the slot");
+        BLOCK_HOLD.store(false, AOrd::SeqCst);
+        io_ring_worker_pass();
+        assert_eq!(queued_sectors(), vec![1, 2, 11]);
+        // Nothing waits any more: a submit queues its own.
+        assert_eq!(push_all_unsettled(b, b_phys, &writes(&[12])), 0);
+        assert_eq!(queued_sectors(), vec![1, 2, 11, 12]);
+    }
+    assert!(io_ring_destroy(a) && io_ring_destroy(b));
+}
+
+/// A ring that ends while its entry waits takes the entry with it: the worker runs nothing of it, waits for nothing on
+/// its account, and the next ring in the slot owes nothing.
+#[test]
+fn held_entry_dies_with_ring() {
+    if !azos_limits::IORING_ASYNC { return; }
+    for exits in [false, true] {
+        let (_g, id, phys) = block_ring();
+        BLOCK_ROOM.store(1, AOrd::SeqCst);
+        BLOCK_HOLD.store(true, AOrd::SeqCst);
+        // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
+        assert_eq!(unsafe { push_all_unsettled(id, phys, &writes(&[1, 2])) }, 0);
+        io_ring_worker_pass();
+        assert!(WAITED[slot_of(id)].load(AOrd::SeqCst) != 0);
+        if exits { io_ring_release_all(OWNER) } else { assert!(io_ring_destroy(id)) }
+        assert_eq!(WAITED[slot_of(id)].load(AOrd::SeqCst), 0);
+        BLOCK_HOLD.store(false, AOrd::SeqCst);
+        let (next, _) = io_ring_create(OWNER as usize).unwrap();
+        assert_eq!((next, io_ring_worker_pass()), (id, 0));
+        assert_eq!(queued_sectors(), vec![1], "an entry of a ring that ended ran");
+        assert!(io_ring_destroy(next));
+    }
 }
 
 /// A real-time owner's block entries are refused at the submit, whoever
@@ -645,10 +774,8 @@ fn fair_owner_queues_block_entries() {
 /// writes the cache back first) and posts the answer. A write beside it is
 /// queued as usual.
 ///
-/// **Canaries.** Treat `Dirty` as `Unqueueable` in `dispatch_block`: the
-/// submit of a task that may block runs `block_io` itself (`BLOCK_INLINE`
-/// is 1 and the submit returns 1). Hand it off in the worker's own pass
-/// too: the worker never runs it.
+/// **Canary.** Hand it off in the worker's own pass too: the worker never
+/// runs it.
 #[test]
 fn a_block_read_the_write_back_cache_holds_goes_to_the_worker_not_the_submit() {
     if !azos_limits::IORING_ASYNC { return; }
@@ -675,30 +802,49 @@ fn a_block_read_the_write_back_cache_holds_goes_to_the_worker_not_the_submit() {
     }
 }
 
-/// A ring that cannot park another entry runs the block entry on the
-/// synchronous path instead of refusing it: `RING_MAX_PARKED` are queued,
-/// the next one is run in the submit.
+/// A ring that cannot park another entry does not refuse the block entry, nor
+/// run it in the submit: it waits in its place for one of the ring's own
+/// requests to end, and the worker does not wait for the device on its account.
 #[test]
-fn a_ring_with_every_parked_slot_taken_runs_the_next_block_entry_synchronously() {
-    // The fallback entry needs room in both queues after the parked set is full.
-    if !azos_limits::IORING_ASYNC || RING_MAX_PARKED >= RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
+fn block_entry_past_the_parked_slots_waits_for_worker() {
+    // The last entry needs room in both queues after the parked set is full.
+    if !azos_limits::IORING_ASYNC || PARKED_SLOTS >= RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
     let (_g, id, phys) = block_ring();
     let mut batch = Vec::new();
-    for i in 0..=RING_MAX_PARKED as u64 {
+    for i in 0..=PARKED_SLOTS as u64 {
         batch.push(blk(OP_BLOCK_WRITE, 0, 512, i as u16, 0, i));
     }
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
-    assert_eq!(unsafe { push_all_unsettled(id, phys, &batch) }, 1);
-    // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
-    assert_eq!(unsafe { drain(phys) }, vec![(RING_MAX_PARKED as u64, 512, 0)]);
-    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 1);
-    assert_eq!(__io_ring_parked_for_tests(slot_of(id)), RING_MAX_PARKED as u32);
-    assert_eq!(block_reqs().len(), RING_MAX_PARKED);
-    // The worker completes them all, one request per wait.
+    assert_eq!(unsafe { push_all_unsettled(id, phys, &batch) }, 0);
+    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0, "the submit waited for the device");
+    assert_eq!(__io_ring_parked_for_tests(slot_of(id)), PARKED_SLOTS as u32);
+    assert_eq!(block_reqs().len(), PARKED_SLOTS);
     io_ring_worker_pass();
+    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0, "the worker waited for the device");
     // SAFETY: `phys` is this test's live ring page, no other user (see `drain`).
-    assert_eq!(unsafe { drain(phys) }.len(), RING_MAX_PARKED);
+    let mut got: Vec<u64> = unsafe { drain(phys) }.iter().map(|c| c.0).collect();
+    got.sort();
+    assert_eq!(got, (0..=PARKED_SLOTS as u64).collect::<Vec<_>>());
     assert_eq!(__io_ring_parked_for_tests(slot_of(id)), 0);
+    assert!(io_ring_destroy(id));
+}
+
+/// Timers that never end keep every parked slot but a block entry's own: its writes go through that one, one by one.
+#[test]
+fn timers_leave_a_block_slot() {
+    if !azos_limits::IORING_ASYNC || PARKED_SLOTS + 2 > RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
+    let (_g, id, phys) = block_ring();
+    let mut batch: Vec<_> = (0..RING_MAX_PARKED).map(|_| tagged(sqe(OP_TIMER, 10, 0, 0, 0, 0), 90)).collect();
+    batch.extend(writes(&[1, 2]));
+    // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`, `drain`).
+    unsafe {
+        assert_eq!(push_all_unsettled(id, phys, &batch), 0);
+        assert_eq!(queued_sectors(), vec![1]);
+        io_ring_worker_pass();
+        assert_eq!(drain(phys), vec![(1, 512, CQE_F_QUEUED), (2, 512, CQE_F_QUEUED)]);
+    }
+    assert_eq!(BLOCK_INLINE.load(AOrd::SeqCst), 0, "the worker waited for the device");
+    assert_eq!(__io_ring_parked_for_tests(slot_of(id)), RING_MAX_PARKED as u32);
     assert!(io_ring_destroy(id));
 }
 

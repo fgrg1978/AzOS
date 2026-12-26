@@ -883,6 +883,38 @@ host_job host_canary_row "fast call: late wake canary" sync-tests ipc-reply-late
     reply_keeps_cpu_until_wake --test=reply_wake
 host_job mutant_row "fast call: reply wake preemptible canary" ipc-reply-wake-preemptible
 host_job mutant_row "fast call: reply-accept wake preemptible canary" ipc-reply-accept-wake-preemptible
+# A declared caller lends the band to the server it waits on and pays for it (sched-policy-tests rt_lend).
+host_job mutant_row "declared RT: least urgent payer canary" band-lender-least-urgent
+host_job mutant_row "declared RT: lend with no call canary" band-lender-no-chain
+host_job mutant_row "declared RT: no lend canary" rt-lend-never
+host_job mutant_row "declared RT: switch charges nobody canary" rt-lend-switch-uncharged
+host_job mutant_row "declared RT: wake leaves the payer canary" rt-lend-wakes-anywhere
+host_job mutant_row "declared RT: lend kept on another CPU canary" rt-lend-stray-kept
+host_job mutant_row "declared RT: running server uncharged canary" rt-lend-look-uncharged
+host_job mutant_row "declared RT: running server lent nothing canary" rt-lend-running-never
+host_job mutant_row "declared RT: lend outlives the wait canary" rt-lend-outlives-wait
+host_job mutant_row "declared RT: look gives up on a new lend canary" rt-lend-look-gives-up
+host_job mutant_row "declared RT: old look ends a new lend canary" rt-lend-turn-lost
+host_job mutant_row "declared RT: late booking takes the run canary" rt-lend-late-booking-takes
+host_job mutant_row "declared RT: switch not wired canary" rt-lend-switch-unwired
+host_job mutant_row "declared RT: tick not wired canary" rt-lend-tick-unwired
+host_job mutant_row "declared RT: wake not wired canary" rt-lend-wake-unwired
+host_job mutant_row "declared RT: level not read canary" rt-lend-level-unread
+host_job mutant_row "declared RT: woken caller waits canary" rt-lend-caller-queues
+host_job mutant_row "declared RT: lend ends at a wake canary" rt-lend-ends-at-wake
+host_job mutant_row "declared RT: switch keeps the caller waiting canary" rt-lend-switch-keeps-caller-waiting
+host_job mutant_row "declared RT: any caller preempts canary" rt-lend-any-caller-preempts
+host_job mutant_row "declared RT: server in the middle waits canary" rt-lend-middle-queues
+host_job mutant_row "declared RT: woken caller not wired canary" rt-lend-woken-caller-unwired
+host_job mutant_row "declared RT: slots read for nobody canary" rt-lend-slots-of-nobody
+host_job mutant_row "declared RT: one CPU asked twice canary" rt-lend-cpu-asked-twice
+host_job mutant_row "declared RT: second CPU walked in full canary" rt-lend-second-cpu-walks-all
+host_job mutant_row "declared RT: losing callers walked canary" band-lender-walks-losers
+host_job mutant_row "declared RT: walk writes over a clear canary" rt-lend-written-over
+host_job mutant_row "declared RT: ended task lent to canary" rt-lend-made-for-the-dead
+host_job mutant_row "declared RT: reused slot lent nothing canary" rt-lend-slot-stays-closed
+host_job mutant_row "declared RT: count of writes closes a slot canary" rt-lend-count-closes-slot
+host_job mutant_row "declared RT: payers not told canary" waitgraph-payers-untold
 # A block refused after its first half: a boost another waiter's walk gave in between goes too (sync-tests tests/block_refused.rs).
 host_job mutant_row "wait graph: refused cycle keeps its boost canary" waitgraph-refused-boost-stays
 host_job mutant_row "wait graph: refused depth keeps its boost canary" waitgraph-refused-depth-stays
@@ -1538,6 +1570,9 @@ gate_rows_mem_huge_row_option_off() {
 
 # gate-slot: suspend_ktest_row 10
 gate_rows_suspend_ktest_row() {
+    # The sleep, and before it the suspend a program that does not stop refuses.
+    SUSPEND_KTEST_RE='^\[KTEST\] suspend: [2-9] CPU\(s\) online through [1-9]
+^\[KTEST\] suspend: undone after [1-9][0-9]* ms, a program did not stop'
     suspend_ktest_row() { # <label> <rv|arm> <extra features> <expected not-ok> [ERE]
         local KTEST_FEATS="qemu,ktest" cfg
         mkdir -p "$CI_LOG_DIR"
@@ -1548,6 +1583,7 @@ gate_rows_suspend_ktest_row() {
         else AARCH64_CONFIG="$cfg" ktest_row "$1" "$2" "$3" "$4" "" "${5:-}"; fi
     }
     par "ktest freezer timer row (rv)" suspend_ktest_row "ktest freezer timer row (rv)" rv "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest suspend to idle on every CPU (rv)" suspend_ktest_row "ktest suspend to idle on every CPU (rv)" rv "" "$SUSPEND_KTEST_KNOWN" "$SUSPEND_KTEST_RE"
     par "ktest freezer park canary (rv)" suspend_ktest_row "ktest freezer park canary (rv)" rv ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
     par "ktest freezer interrupt canary (rv)" suspend_ktest_row "ktest freezer interrupt canary (rv)" rv ",freezer-irq-ignored-canary" "+freezer_thaws_only_the_timer_row"
 } # gate rows
@@ -1555,7 +1591,22 @@ gate_rows_suspend_ktest_row() {
 # gate-slot: suspend_ktest_row 30
 gate_rows_ktest_freezer_timer_row_arm() {
     par "ktest freezer timer row (arm)" suspend_ktest_row "ktest freezer timer row (arm)" arm "" "$SUSPEND_KTEST_KNOWN" '^\[KTEST\] freezer: timer row ran [1-9][0-9]* time\(s\) frozen'
+    par "ktest suspend to idle on every CPU (arm)" suspend_ktest_row "ktest suspend to idle on every CPU (arm)" arm "" "$SUSPEND_KTEST_KNOWN" "$SUSPEND_KTEST_RE"
     par "ktest freezer park canary (arm)" suspend_ktest_row "ktest freezer park canary (arm)" arm ",freezer-no-park-canary" "+freezer_thaws_only_the_timer_row"
+} # gate rows
+
+# gate-slot: x86_ktest_row_guardoff 190
+gate_rows_x86_ktest_row_suspend() {
+    x86_ktest_row_suspend() { # the generic cell: a robot image has no system suspend
+        local def X86_KTEST_FEATS="ktest,chaos,decisions" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-suspend.elf X86_KBUILD_ARGS
+        mkdir -p "$CI_LOG_DIR"
+        def="$(cd "$CI_LOG_DIR" && pwd)/x86-ktest-suspend.defconfig"
+        suspend_host_cfg "$def" y x86_64 \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with SUSPEND_FREEZER on ($def)"; return; }
+        X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-suspend.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-suspend X86_64_IMG=$X86_KBUILD_OUT"
+        x86_ktest_row "$@"
+    }
+    par "ktest suspend to idle on every CPU (x86)" x86_ktest_row_suspend "ktest suspend to idle on every CPU (x86)" "" "$SUSPEND_KTEST_KNOWN" "" "" "$SUSPEND_KTEST_RE"
 } # gate rows
 
 # gate-slot: ktest_cap_generation_canary_rv 20
@@ -2886,17 +2937,20 @@ gate_rows_ktest_domain_runnable_x86() {
 
 # gate-slot: ktest_ipc_timing_icount_rv 65
 gate_rows_ktest_cpu_pressure_rv() {
+    # CPU pressure (Kconfig SCHED_PSI) is a default of a desktop and a server alone: these rows build it into the gate's cell.
+    ktest_row_psi() { KCFG_TAG=psi KCFG_LINE="CONFIG_SCHED_PSI=y" KCFG_GREP="CONFIG_SCHED_PSI=y" ktest_row_cfgline "$@"; }
     # `canary=psi-lost-unready`: a task off a ready queue stays in its Domain's ready count.
-    par "ktest cpu pressure (rv)" ktest_row "ktest cpu pressure (rv)" rv "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
-    par "ktest cpu pressure canary (rv)" ktest_row "ktest cpu pressure canary (rv)" rv "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
-    par "ktest cpu pressure (arm)" ktest_row "ktest cpu pressure (arm)" arm "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
-    par "ktest cpu pressure canary (arm)" ktest_row "ktest cpu pressure canary (arm)" arm "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+    par "ktest cpu pressure (rv)" ktest_row_psi "ktest cpu pressure (rv)" rv "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (rv)" ktest_row_psi "ktest cpu pressure canary (rv)" rv "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+    par "ktest cpu pressure (arm)" ktest_row_psi "ktest cpu pressure (arm)" arm "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (arm)" ktest_row_psi "ktest cpu pressure canary (arm)" arm "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
 } # gate rows
 
 # gate-slot: ktest_x86 65
 gate_rows_ktest_cpu_pressure_x86() {
-    par "ktest cpu pressure (x86)" x86_ktest_row "ktest cpu pressure (x86)" "" "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
-    par "ktest cpu pressure canary (x86)" x86_ktest_row "ktest cpu pressure canary (x86)" "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
+    x86_ktest_row_psi() { KCFG_TAG=psi KCFG_LINE="CONFIG_SCHED_PSI=y" x86_ktest_row_cfgline "$@"; }
+    par "ktest cpu pressure (x86)" x86_ktest_row_psi "ktest cpu pressure (x86)" "" "" "" "" '^ok [0-9]+ - cpu_pressure_counts_a_stall_once$'
+    par "ktest cpu pressure canary (x86)" x86_ktest_row_psi "ktest cpu pressure canary (x86)" "" "cpu_pressure_counts_a_stall_once" "canary=psi-lost-unready"
 } # gate rows
 
 # gate-slot: ktest_x86 60
@@ -3119,4 +3173,30 @@ par_row aslr_places_row "aarch64 aslr: fixed vDSO canary"           qemu,vdso-fi
 # gate-slot: orphan_row 40
 gate_rows_rv_refused_stop_stale_canary() {
 host_job mutant_row "rv: refused stop keeps a stale entry canary" rv-refused-stop-stale
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 59
+gate_rows_ktest_rt_lend_rv() {
+    # A less urgent real-time task spins while a declared caller waits on a ring-3 server that sleeps inside the call, and on one that
+    # never stops. `canary=rt-lend-off`: no lend. `canary=rt-lend-unpaid`: a lend is charged to nobody.
+    par "ktest rt lend (rv)" ktest_row "ktest rt lend (rv)" rv "" "" "" '^ok [0-9]+ - declared_caller_pays_for_its_server$'
+    par "ktest rt lend off canary (rv)" ktest_row "ktest rt lend off canary (rv)" rv "" "declared_caller_pays_for_its_server" "canary=rt-lend-off"
+    par "ktest rt lend unpaid canary (rv)" ktest_row "ktest rt lend unpaid canary (rv)" rv "" "declared_caller_pays_for_its_server" "canary=rt-lend-unpaid"
+    # Its call ends at the deadline, or it is told to stop, while the server still runs. `canary=rt-lend-caller-queues`: it waits its turn.
+    par "ktest rt lend caller wakes (rv)" ktest_row "ktest rt lend caller wakes (rv)" rv "" "" "" '^ok [0-9]+ - declared_caller_takes_the_cpu_from_its_server$'
+    par "ktest rt lend caller wakes canary (rv)" ktest_row "ktest rt lend caller wakes canary (rv)" rv "" "declared_caller_takes_the_cpu_from_its_server" "canary=rt-lend-caller-queues"
+    par "ktest rt lend caller wakes (arm)" ktest_row "ktest rt lend caller wakes (arm)" arm "" "" "" '^ok [0-9]+ - declared_caller_takes_the_cpu_from_its_server$'
+    par "ktest rt lend caller wakes canary (arm)" ktest_row "ktest rt lend caller wakes canary (arm)" arm "" "declared_caller_takes_the_cpu_from_its_server" "canary=rt-lend-caller-queues"
+    par "ktest rt lend (arm)" ktest_row "ktest rt lend (arm)" arm "" "" "" '^ok [0-9]+ - declared_caller_pays_for_its_server$'
+    par "ktest rt lend off canary (arm)" ktest_row "ktest rt lend off canary (arm)" arm "" "declared_caller_pays_for_its_server" "canary=rt-lend-off"
+    par "ktest rt lend unpaid canary (arm)" ktest_row "ktest rt lend unpaid canary (arm)" arm "" "declared_caller_pays_for_its_server" "canary=rt-lend-unpaid"
+} # gate rows
+
+# gate-slot: ktest_x86 59
+gate_rows_ktest_rt_lend_x86() {
+    par "ktest rt lend (x86)" x86_ktest_row "ktest rt lend (x86)" "" "" "" "" '^ok [0-9]+ - declared_caller_pays_for_its_server$'
+    par "ktest rt lend off canary (x86)" x86_ktest_row "ktest rt lend off canary (x86)" "" "declared_caller_pays_for_its_server" "canary=rt-lend-off"
+    par "ktest rt lend unpaid canary (x86)" x86_ktest_row "ktest rt lend unpaid canary (x86)" "" "declared_caller_pays_for_its_server" "canary=rt-lend-unpaid"
+    par "ktest rt lend caller wakes (x86)" x86_ktest_row "ktest rt lend caller wakes (x86)" "" "" "" "" '^ok [0-9]+ - declared_caller_takes_the_cpu_from_its_server$'
+    par "ktest rt lend caller wakes canary (x86)" x86_ktest_row "ktest rt lend caller wakes canary (x86)" "" "declared_caller_takes_the_cpu_from_its_server" "canary=rt-lend-caller-queues"
 } # gate rows

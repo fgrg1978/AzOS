@@ -56,7 +56,10 @@ fn flush_store_survives_revoke() {
 
 #[test]
 fn flush_store_survives_exec() {
-    the_store_after_the_copy_survives(|_| memobj_exec(A, ROOT_A));
+    the_store_after_the_copy_survives(|_| {
+        memobj_exec(A, ROOT_A);
+        assert_eq!(unmaps(), vec![(ROOT_A, VA, 3)], "the leaves went with the record");
+    });
 }
 
 #[test]
@@ -337,5 +340,6 @@ fn protect_not_reaching_file_map() {
 fn flush_store_survives_space_exit() {
     the_store_after_the_copy_survives(|_| {
         in_space(A, ROOT_A, || memobj_release_all(A));
+        assert_eq!(unmaps(), vec![(ROOT_A, VA, 3)], "the leaves went with the record");
     });
 }

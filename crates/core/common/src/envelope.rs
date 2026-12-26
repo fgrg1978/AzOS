@@ -208,6 +208,8 @@ pub enum OtaOp {
     Stage = 1,
     /// The boot record names the staged slot.
     Switch = 2,
+    /// The boot record names the last good slot again.
+    Rollback = 3,
 }
 
 impl OtaOp {
@@ -215,14 +217,15 @@ impl OtaOp {
         match n {
             1 => Some(OtaOp::Stage),
             2 => Some(OtaOp::Switch),
+            3 => Some(OtaOp::Rollback),
             _ => None,
         }
     }
 
-    /// `cautious` stages only, so one Domain can prepare an update another switches. Higher levels match `contained`.
+    /// `cautious` stages only, so one Domain can prepare an update another switches or rolls back. Higher levels match `contained`.
     pub const fn permitted(self, level: u8) -> bool {
         let ceiling = match level {
-            0 => OtaOp::Switch as u8,
+            0 => OtaOp::Rollback as u8,
             1 => OtaOp::Stage as u8,
             _ => 0,
         };
@@ -269,15 +272,27 @@ pub const fn rt_permitted(level: u8, density_ppm: u32) -> bool {
     level == 0 || density_ppm <= rt_ceiling_ppm(level)
 }
 
-/// Config and OTA are the calling task's. The hook finds that task. A reservation names the task it admits.
+/// Takes the whole machine down. Nothing tighter than `full` lets one through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum PowerOp {
+    Off = 1,
+    Reboot = 2,
+    Suspend = 3,
+}
+
+/// Config and OTA are the calling task's. The hook finds that task. A reservation names the task it admits, a power op its caller.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Ask {
     Config { op: ConfigOp, key: u64 },
     Ota { op: OtaOp, slot: u8 },
     RtTime { tid: u32, density_ppm: u32 },
+    /// What [`Self::RtTime`] would answer now. Nothing is written.
+    RtTimeDry { tid: u32, density_ppm: u32 },
+    Power { op: PowerOp, tid: u32 },
 }
 
-/// `false` is a refusal the gate has already written down.
+/// `false` is a refusal the gate has already written down, but for [`Ask::RtTimeDry`].
 pub type AskGate = fn(Ask) -> bool;
 
 crate::ro_hook! {

@@ -7,9 +7,18 @@
 use super::*;
 
 impl MemHolder {
-    /// This Domain took the object, reaches its frames, or is the kernel.
-    fn uses(&self) -> bool {
-        self.refs > 0 && (self.key == MEMOBJ_KERNEL_OWNER || self.borrows || self.fixes_frames())
+    /// This Domain took the object, or reaches its frames. The kernel pays for nothing.
+    fn pays(&self) -> bool {
+        self.is_program() && (self.loan != Loan::None || self.fixes_frames())
+    }
+
+    /// This Domain was given a reference and has not taken the object.
+    fn waits(&self) -> bool {
+        self.is_program() && !self.pays()
+    }
+
+    fn is_program(&self) -> bool {
+        self.refs > 0 && self.key != MEMOBJ_KERNEL_OWNER
     }
 }
 
@@ -18,13 +27,15 @@ pub(super) const fn cost(pages: usize) -> u32 {
     (pages as u32).saturating_add(meta_bytes(pages).div_ceil(PAGE_BYTES as u64) as u32)
 }
 
-/// Somebody pays for `o` or keeps it for the kernel. What nobody does goes with the one that did.
+/// Somebody pays for `o`, or it is the kernel's own.
+///
+/// Mutant `memobj-pin-pays-gift`: a reference the kernel holds for a while pays too.
 fn is_paid(o: &MemObj) -> bool {
     o.owner_key == MEMOBJ_KERNEL_OWNER
         || o.charge_key != 0
         || o.meta_key != 0
         || o.giver != 0
-        || o.holders.iter().any(MemHolder::uses)
+        || o.holders.iter().any(MemHolder::pays)
 }
 
 /// The Domain that made `o` stops paying for it. A page being stored left the object and not yet the charge: it is given
@@ -56,7 +67,7 @@ fn counts_for(o: &MemObj, key: u32) -> bool {
     o.charge_key == key
         || o.meta_key == key
         || o.giver == key
-        || holder_index(o, key).is_some_and(|hi| o.holders[hi].borrows)
+        || holder_index(o, key).is_some_and(|hi| o.holders[hi].loan != Loan::None)
 }
 
 /// Domain `key`, which holds object `i`, chose to use it. It borrows the object unless that counts for it already; a reference
@@ -73,14 +84,20 @@ pub(super) fn take_locked(regions: &mut MemObjTable, i: usize, key: u32) -> Resu
 }
 
 /// Room for object `i` in the accounts of Domain `key`: pages charged to what it borrows, 0 when the object counts for it
-/// already. [`accept_locked`] goes after it. `owns`: it becomes the owner, beside `more` other objects.
+/// already. [`accept_locked`] goes after it. `owns`: it becomes the owner, beside `more` other objects. An object in a reserved
+/// place goes to a Domain that has none: with a friend to give them to, one Domain would take every reserved place.
+///
+/// Mutant `memobj-reserve-given-away`.
 pub(super) fn admit_locked(regions: &MemObjTable, i: usize, key: u32, owns: bool, more: usize) -> Result<u32, MemObjError> {
     let o = &regions[i];
     if key == MEMOBJ_KERNEL_OWNER || o.owner_key == MEMOBJ_KERNEL_OWNER {
         return Ok(0);
     }
-    if owns && table::share_tag(o.ident) != share_of(key) && !has_owner_capacity(regions, key, more) {
-        return Err(refused(MemObjError::Quota));
+    if owns && table::share_tag(o.ident) != share_of(key) {
+        let crowded = o.reserved && !more_free_than(&regions.next_gen, MEMOBJ_RESERVED - 1);
+        if !has_owner_capacity(regions, key, more) || (crowded && (more != 0 || !owns_nothing(regions, key))) {
+            return Err(refused(MemObjError::Quota));
+        }
     }
     let pages = if counts_for(o, key) { 0 } else { cost(o.page_count) };
     if pages != 0 && !host().borrow(key, pages) {
@@ -95,9 +112,16 @@ pub(super) fn accept_locked(o: &mut MemObj, key: u32) -> bool {
         return false;
     };
     let owns = o.holders[hi].gift && holder_index(o, o.owner_key).is_none();
-    o.holders[hi].borrows = o.charge_key != key && o.meta_key != key;
+    let borrows = o.charge_key != key && o.meta_key != key;
     // The loan of who gave it away ends, or is the taker's own again.
     let giver = core::mem::take(&mut o.giver);
+    let gave = giver == key || o.holders[hi].loan == Loan::Given;
+    o.holders[hi].loan = if borrows { Loan::Held } else { Loan::None };
+    // Who it gave the object to has not taken it yet: the loan is still theirs to come.
+    // Mutants `memobj-retaken-gift-lost`, `memobj-returned-loan-given`.
+    if borrows && gave && o.holders.iter().any(MemHolder::waits) {
+        o.holders[hi].loan = Loan::Given;
+    }
     if giver != 0 && giver != key {
         host().borrow_end(giver, cost(o.page_count));
     }
@@ -130,7 +154,7 @@ pub fn memobj_loan_pages(tid: u32, r: u32) -> Result<u32, MemObjError> {
     Ok(if o.owner_key == MEMOBJ_KERNEL_OWNER || counts_for(o, key) { 0 } else { cost(o.page_count) })
 }
 
-/// Take `n` references off holder `hi` and end its loan with the last.
+/// Take `n` references off holder `hi`. Its loan ends with the last, or follows the references it gave away.
 fn leave(o: &mut MemObj, hi: usize, n: u32) {
     let h = &mut o.holders[hi];
     // `saturating_sub`: an underflow here would abort the board.
@@ -139,8 +163,10 @@ fn leave(o: &mut MemObj, hi: usize, n: u32) {
         // The generation stays: the region is still live for its other
         // holders, and their capabilities must keep resolving.
         let gone = core::mem::replace(h, MemHolder::empty());
-        if gone.borrows {
-            host().borrow_end(gone.key, cost(o.page_count));
+        match gone.loan {
+            Loan::None => {}
+            Loan::Held => host().borrow_end(gone.key, cost(o.page_count)),
+            Loan::Given => give_loan_locked(o, gone.key),
         }
     }
 }
@@ -152,8 +178,9 @@ pub(super) fn leave_locked(o: &mut MemObj, hi: usize, n: u32) {
     drop_unpaid(o);
 }
 
+/// What nobody pays for goes with the one that did, but not under a reference of the kernel's.
 fn drop_unpaid(o: &mut MemObj) {
-    if is_paid(o) {
+    if is_paid(o) || holder_index(o, MEMOBJ_KERNEL_OWNER).is_some() {
         return;
     }
     for hi in 0..MAX_MEMOBJ_HOLDERS {
@@ -177,7 +204,7 @@ pub(super) fn end_payer_locked(o: &mut MemObj, key: u32) -> bool {
 }
 
 /// The sender's reference is the receiver's: the loan of a sender that is the last to pay stays with it until the receiver
-/// takes the object, or it ends. The sender's row is gone.
+/// takes the object, or it ends, whatever the kernel holds meanwhile. The sender's row is gone.
 ///
 /// Mutant `memobj-gift-unpaid`: the loan ends with the MOVE.
 pub(super) fn give_loan_locked(o: &mut MemObj, from: u32) {

@@ -533,6 +533,25 @@ impl<T: Transport> Tpm<T> {
         wire::session_params(body).map(|_| ())
     }
 
+    /// Has the owner hierarchy a password? Then nothing here defines or deletes an index.
+    pub(crate) fn owner_has_password(&mut self) -> Result<bool, Error> {
+        let mut c = Cmd::new(wire::ST_NO_SESSIONS, wire::CC_GET_CAPABILITY);
+        c.u32(wire::CAP_TPM_PROPERTIES);
+        c.u32(wire::PT_PERMANENT);
+        c.u32(1);
+        let mut out = [0u8; RESP_MAX];
+        let mut r = Reader::new(self.run(c.finish()?, Duration::Short, wire::ST_NO_SESSIONS, &mut out)?);
+        let _more_data = r.u8()?;
+        if (r.u32()?, r.u32()?, r.u32()?) != (wire::CAP_TPM_PROPERTIES, 1, wire::PT_PERMANENT) {
+            return Err(Error::Malformed);
+        }
+        let state = r.u32()?;
+        if r.remaining() != 0 {
+            return Err(Error::Malformed);
+        }
+        Ok(state & wire::OWNER_AUTH_SET != 0)
+    }
+
     /// Delete an owner-hierarchy index. The TPM refuses a platform one.
     pub(crate) fn nv_undefine(&mut self, owner_auth: &[u8], index: u32) -> Result<(), Error> {
         if owner_auth.len() > AUTH_MAX {

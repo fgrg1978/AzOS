@@ -186,10 +186,10 @@ fn the_manifest_message_lays_out_domain_algorithm_version_size_hash() {
 /// cross-kind rows go red.
 #[test]
 fn a_signature_is_good_for_its_own_payload_kind_only() {
-    let payload = b"one payload, four kinds of signature";
+    let payload = b"one payload, five kinds of signature";
     let digest = sha256(payload);
     let key = public();
-    let kinds = [RsigKind::Kernel, RsigKind::Livepatch, RsigKind::Microcode, RsigKind::Module];
+    let kinds = [RsigKind::Kernel, RsigKind::Recovery, RsigKind::Livepatch, RsigKind::Microcode, RsigKind::Module];
     for signed_as in kinds {
         let file = rsig_file_of(signed_as, 1, 64, 7, payload);
         let r = Rsig::parse(&file).unwrap();
@@ -286,6 +286,7 @@ fn tools_sigalg_py_writes_byte_for_byte_what_this_side_builds() {
         d = pathlib.Path(tempfile.mkdtemp()); k = d / 'k'; k.write_bytes(bytes([0x42]) * 32)\n\
         s = sigalg.signer(k)\n\
         print(sigalg.rsig(s, b'kernel image bytes', 5).hex())\n\
+        print(sigalg.rsig(s, b'kernel image bytes', 5, 'recovery').hex())\n\
         print(sigalg.dsig(s, s.sign(b'CAPS.TOM bytes')).hex())\n";
     let out = match std::process::Command::new("python3").args(["-c", script]).arg(&root).output() {
         Ok(o) if o.status.success() => o,
@@ -298,5 +299,6 @@ fn tools_sigalg_py_writes_byte_for_byte_what_this_side_builds() {
     let mut lines = text.lines();
     let hex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<u8>>();
     assert_eq!(hex(lines.next().unwrap()), good_rsig(5, b"kernel image bytes"), "RSIG");
+    assert_eq!(hex(lines.next().unwrap()), rsig_file_of(RsigKind::Recovery, 1, 64, 5, b"kernel image bytes"), "recovery RSIG");
     assert_eq!(hex(lines.next().unwrap()), dsig_file(1, 64, b"CAPS.TOM bytes"), "DSIG");
 }

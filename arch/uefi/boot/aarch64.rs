@@ -16,6 +16,8 @@ mod app {
     use azos_uefi::{arm, fdt, map, seed, tables::*};
     use core::ptr;
 
+    include!("halt.rs");
+
     static PAYLOAD: &[u8] = include_bytes!(env!("AZOS_EFI_PAYLOAD"));
     /// SHA-256 of [`PAYLOAD`], taken when it was packed. The kernel finds the slot that holds this image by it.
     static PAYLOAD_SHA256: &[u8; 32] = include_bytes!(concat!(env!("AZOS_EFI_PAYLOAD"), ".sha256"));
@@ -90,13 +92,6 @@ mod app {
         halt()
     }
 
-    fn halt() -> ! {
-        loop {
-            // SAFETY: stops this CPU.
-            unsafe { core::arch::asm!("wfi", options(nomem, nostack)) };
-        }
-    }
-
     // The PE/COFF linker emits a base relocation for this address: firmware may refuse an image with none.
     #[used]
     static RELOCATION: unsafe extern "efiapi" fn(Handle, *const SystemTable) -> Status = efi_main;
@@ -131,7 +126,7 @@ mod app {
             }
             say(system, &["[EFI] no random number: the kernel goes to the lowest place\r\n"]);
         }
-        let tree = app::hand_over(system, bs, (&buf[..at.0], at.1), tree, PAYLOAD_SHA256, &seed).map_err(Stay::Refused)?;
+        let tree = app::hand_over(system, bs, image, (&buf[..at.0], at.1), tree, PAYLOAD_SHA256, &seed).map_err(Stay::Refused)?;
         let pages = image_pages + (tree.len() + fdt::room(app::MAX_KEPT)).div_ceil(PAGE);
         // A protocol call may allocate: the place comes from a map read after the last one.
         let (len, stride, _) = bs.memory_map(buf).map_err(Stay::Refused)?;

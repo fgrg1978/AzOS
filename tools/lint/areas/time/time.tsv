@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # time: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 4
+# api_level 5
 awake::fn Awake::at	fn at(&self, now: u64) -> u64
 awake::fn Awake::new	const fn new() -> Self
 awake::fn Awake::read	fn read(&self, now: impl Fn() -> u64) -> u64
@@ -80,7 +80,7 @@ clockdisc::source::const PTP_PINNED	const PTP_PINNED: u32 = 3
 clockdisc::struct Discipline	struct Discipline @opaque
 clockdisc::struct Params	struct Params
 clockdisc::struct Snapshot	struct Snapshot
-crate::const API_LEVEL	const API_LEVEL: u16 = 4
+crate::const API_LEVEL	const API_LEVEL: u16 = 5
 crate::const IDLE_POLL_US	const IDLE_POLL_US: u64 = 100_000
 crate::const SOURCE	const SOURCE: ArchTime = ArchTime
 crate::const TIMER_FREQ	const TIMER_FREQ: u64 = azos_limits::TIMER_FREQ as u64
@@ -103,24 +103,25 @@ crate::fn machine_sleeps	fn machine_sleeps()
 crate::fn machine_wakes	fn machine_wakes()
 crate::fn now	fn now() -> u64
 crate::fn now_ms	fn now_ms() -> u64
-crate::fn program_at	fn program_at(_hart: u32, next: u64)
 crate::fn programmed	fn programmed() -> u64
 crate::fn sched_hz_get	fn sched_hz_get() -> u64
 crate::fn sched_hz_set	fn sched_hz_set(hz: u64)
 crate::fn set_clock_ramp_end	fn set_clock_ramp_end(end: u64)
 crate::fn set_console_stranded	fn set_console_stranded(stranded: bool)
 crate::fn set_idle_poll_hook	fn set_idle_poll_hook(f: fn() -> bool)
-crate::fn set_next_tick	fn set_next_tick(_hart: u32)
-crate::fn set_next_tick_smart	fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>)
+crate::fn set_next_tick	fn set_next_tick()
+crate::fn set_next_tick_from	fn set_next_tick_from(from: u64)
+crate::fn set_next_tick_smart	fn set_next_tick_smart(nearest_deadline: Option<u64>)
 crate::fn set_next_tick_tickless	fn set_next_tick_tickless(hart: u32, nearest_deadline: Option<u64>, hart_idle: bool) -> u64
 crate::fn set_tick_stop_hook	fn set_tick_stop_hook(f: fn() -> bool)
-crate::fn set_watchdog_armed_ms	fn set_watchdog_armed_ms(ms: u32)
+crate::fn set_watchdog	fn set_watchdog(armed: watchdog::Armed)
 crate::fn slept_until	fn slept_until() -> u64
 crate::fn tick_period	fn tick_period() -> u64
 crate::fn tick_restart	fn tick_restart()
 crate::fn tick_stopped	fn tick_stopped() -> bool
 crate::fn timer_overdue	fn timer_overdue(cpu: usize, now: u64) -> u64
 crate::fn vdso_ns	const fn vdso_ns(ticks: u64) -> u64
+crate::fn watchdog	fn watchdog() -> watchdog::Armed
 crate::fn watchdog_armed_ms	fn watchdog_armed_ms() -> u32
 crate::impl impl TimeSource for ArchTime	
 crate::impl impl azos_drvkit::Ticks for Timebase	
@@ -129,6 +130,7 @@ crate::mod clockdisc
 crate::mod nohz	
 crate::mod source	
 crate::mod timer_arm	
+crate::mod watchdog	
 crate::struct ArchTime	struct ArchTime
 crate::struct Timebase	struct Timebase
 crate::use source::TimeSource	
@@ -177,3 +179,11 @@ timer_arm::fn next_event	fn next_event(now: u64, nearest: Option<u64>, cap: Cap,
 timer_arm::fn overdue	fn overdue(programmed: u64, now: u64) -> u64
 timer_arm::fn watchdog_floor_ms	const fn watchdog_floor_ms(sched_hz: u64, hard_floor_ms: u32) -> u32
 timer_arm::struct RampEnd	struct RampEnd @opaque
+watchdog::enum Armed	enum Armed
+watchdog::enum Armed/Hardware(u32)	
+watchdog::enum Armed/None	
+watchdog::enum Armed/Simulated(u32)	
+watchdog::fn Armed::decide	fn decide(hardware_ms: Option<u32>, simulated: bool, timeout_ms: u32) -> Armed
+watchdog::fn Armed::from_word	fn from_word(w: u64) -> Armed
+watchdog::fn Armed::ms	fn ms(self) -> u32
+watchdog::fn Armed::word	fn word(self) -> u64

@@ -12,9 +12,9 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/abi	3	2	0	0	0	14
 crates/core/azos-config	0	0	0	0	1	-
-crates/core/bytepipe	4	4	0	0	0	100
+crates/core/bytepipe	1	1	0	0	0	100
 crates/core/caps-ipc-api	0	0	0	0	1	0
-crates/core/common	4	0	0	2	0	31
+crates/core/common	3	0	1	2	0	31
 crates/core/config	0	0	0	0	1	0
 crates/core/idl	0	0	0	0	1	0
 crates/core/idl-macros	0	0	0	0	1	-
@@ -30,7 +30,7 @@ crates/core/limits/robot	0	0	0	0	1	0
 crates/core/limits/storage	0	0	0	0	1	0
 crates/core/limits/sys	0	0	0	0	1	0
 crates/core/memory-api	0	0	0	0	1	0
-crates/core/rings	47	15	10	0	0	91
+crates/core/rings	47	14	10	0	0	82
 crates/core/safety-list	0	0	0	0	1	0
 crates/core/syscall-api	0	0	0	0	1	0
 crates/core/wcet-macro	0	0	0	0	1	-

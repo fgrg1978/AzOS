@@ -225,6 +225,25 @@ fn whole_read_all_or_failed() {
     assert_eq!(vfs::vfs_read_whole(b"/fat/NOPE.BIN", &mut [0u8; 8], 8, &mut |_| {}), WholeFile::Absent);
 }
 
+/// The boot reads its configuration and its topology with this, and judges them as unreadable when it says `Failed`.
+/// Mutants `owned-read-no-heap-absent`, `owned-read-keeps-failed-bytes`, `owned-read-too-large-emptied`.
+#[test]
+fn no_heap_is_a_failed_read() {
+    let _g = serial();
+    let (img, data) = (frag_image(), content());
+    load(&img);
+    // No allocator has this much, so the reservation itself is refused.
+    let none = isize::MAX as usize;
+    assert_eq!(vfs::vfs_read_owned(PATH, none), (WholeFile::Failed, vec![]));
+    assert_eq!(vfs::vfs_read_owned(b"/fat/NOPE.BIN", none), (WholeFile::Failed, vec![]), "not known to be absent");
+    assert_eq!(vfs::vfs_read_owned(PATH, SIZE + 10), (WholeFile::Read(SIZE), data.clone()));
+    assert_eq!(vfs::vfs_read_owned(PATH, SIZE - 1), (WholeFile::TooLarge, data[..SIZE - 1].to_vec()));
+    assert_eq!(vfs::vfs_read_owned(b"/fat/NOPE.BIN", 8), (WholeFile::Absent, vec![]));
+    load(&img);
+    bad_cluster(CHAIN[1]);
+    assert_eq!(vfs::vfs_read_owned(PATH, SIZE + 10), (WholeFile::Failed, vec![]));
+}
+
 #[test]
 fn unreadable_page_not_filled() {
     let _g = serial();

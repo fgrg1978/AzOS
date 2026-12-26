@@ -335,6 +335,81 @@ fn a_mapped_ring_is_freed_only_after_its_unmap_and_only_for_its_owner() {
     assert_eq!(UNMAPS.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
 }
 
+/// **A ring is closed under a pass that holds it.** The page leaves the owner's address space at once; page, slot and
+/// charge go back when the pass ends, or when the unmap does if that is later.
+#[test]
+fn close_finishes_after_both_holds() {
+    static HELD: std::sync::Mutex<Option<Claim>> = std::sync::Mutex::new(None);
+    fn finish_pass(va: usize, phys: usize, pages: usize) {
+        let i = IO_RINGS.lock_irqsave().iter().position(|s| s.phys_addr == phys).unwrap();
+        drop(HELD.lock().unwrap().take());
+        record_unmap(va, phys, pages);
+        assert!(IO_RINGS.lock_irqsave()[i].orphaned, "a mapped slot was reused");
+    }
+    let _g = setup_gen();
+    let key = crate::cap_store::domain_key_of(OWNER);
+    for during_unmap in [false, true] {
+        let (_, r) = create_for(OWNER);
+        let id = LAYOUT.idx(r);
+        let claim = claim_ring(id).unwrap();
+        let phys = claim.phys();
+        *HELD.lock().unwrap() = Some(claim);
+        let frees = azos_mm::shim_free_count(phys);
+        UNMAP_PHYS.store(phys, AOrd::SeqCst);
+        UNMAPS.lock().unwrap().clear();
+        io_ring_record_user_va(r, OWNER, 0x6000_0000).unwrap();
+        let unmap: fn(usize, usize, usize) = if during_unmap { finish_pass } else { record_unmap };
+        assert_eq!(io_ring_destroy_mapped_ref(r, OWNER, unmap), Ok(()));
+        assert_eq!(*UNMAPS.lock().unwrap(), [(0x6000_0000, frees)]);
+        assert!(claim_ring(id).is_none());
+        if !during_unmap {
+            assert_eq!(azos_mm::shim_free_count(phys), frees);
+            io_ring_with_charged_pages(key, &mut |pages| {
+                assert_eq!(pages, 1);
+                assert!(IO_RINGS.try_lock().is_none(), "a discharge could race the budget store");
+            });
+            drop(HELD.lock().unwrap().take());
+        }
+        io_ring_with_charged_pages(key, &mut |pages| assert_eq!(pages, 0));
+        assert_eq!(__io_ring_slot_for_tests(id), (false, false, false, 0));
+        assert_eq!(azos_mm::shim_free_count(phys), frees + 1);
+    }
+}
+
+/// A ring closed under a pass counts against its owner until the pass ends.
+#[test]
+fn closing_ring_keeps_quota() {
+    let _g = setup_gen();
+    let (_, r) = create_for(OWNER);
+    for _ in 1..MAX_IO_RINGS_PER_TASK {
+        assert!(io_ring_create(OWNER as usize).is_some());
+    }
+    let claim = claim_ring(LAYOUT.idx(r)).unwrap();
+    io_ring_destroy_mapped_ref(r, OWNER, record_unmap).unwrap();
+    assert!(io_ring_create(OWNER as usize).is_none(), "a close under a pass made room");
+    drop(claim);
+    assert!(io_ring_create(OWNER as usize).is_some());
+    io_ring_release_all(OWNER);
+}
+
+/// The owner's exit gives back the charge of a ring it closed under a pass that still runs, once.
+#[test]
+fn exit_discharges_closing_ring() {
+    let _g = setup_gen();
+    let before = azos_sched::shim_charged(OWNER);
+    let (_, r) = create_for(OWNER);
+    let claim = claim_ring(LAYOUT.idx(r)).unwrap();
+    let phys = claim.phys();
+    let frees = azos_mm::shim_free_count(phys);
+    io_ring_destroy_mapped_ref(r, OWNER, record_unmap).unwrap();
+    assert_eq!(azos_sched::shim_charged(OWNER), before + 1);
+    io_ring_release_all(OWNER);
+    assert_eq!(azos_sched::shim_charged(OWNER), before);
+    assert_eq!(azos_mm::shim_free_count(phys), frees);
+    drop(claim);
+    assert_eq!(azos_mm::shim_free_count(phys), frees + 1);
+}
+
 /// **A refused grant's rollback destroys the ring it created and no other.** The creator's
 /// reference is `(slot 0, last generation)`. Before the grant resolves, that ring goes, the slot
 /// wraps, and another task draws the same packed reference under the next epoch: the rollback

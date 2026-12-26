@@ -140,6 +140,7 @@ pub(super) fn on_slot_graph_reset(idx: usize) {
         DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
         // Detach only: the new task is not running. An owner-died hook belongs to the exit path.
         waitgraph::task_reset(idx as TaskId);
+        rt::open_lend(idx);
     }
 }
 
@@ -151,6 +152,10 @@ pub fn on_task_exit(idx: usize) {
     waitgraph::task_exit(idx as TaskId);
     PI_PRIO[idx].store(u32::MAX, Ordering::Relaxed);
     DL_BOOST[idx].store(u64::MAX, Ordering::Relaxed);
+    if rt::forget_lend(idx) {
+        // It still runs its exit, which nobody pays for in the band.
+        PI.settle(idx);
+    }
 }
 
 /// The PI futexes the task holds go to their waiters while it lives on: its image ends, or it leads threads that outlive its code. Who calls or waits on it for anything else goes on.
@@ -412,10 +417,10 @@ fn dl_boost_for(idx: usize, to: PiAttr) -> u64 {
     }
 }
 
-/// `u32::MAX` means none. The live priority is `min(base_priority, this)`.
+/// `u32::MAX` means none. The live priority is `min(base_priority, this)`. A ring-3 task is in the band by its lend alone.
 #[inline]
 pub(super) fn pi_floor(idx: usize) -> u32 {
-    PI_PRIO.get(idx).map_or(u32::MAX, |p| p.load(Ordering::Relaxed))
+    PI_PRIO.get(idx).map_or(u32::MAX, |p| p.load(Ordering::Relaxed)).min(rt::lent_level(idx))
 }
 
 /// Base attribute as one integer, so the lock-free quiet test is one load. Written wherever the class is. A live change is reported with [`pi_attr_changed`] after the store.
@@ -508,11 +513,14 @@ impl ClassPi {
             return;
         }
         let floored = graph_floored(idx, p);
+        PI_PRIO[idx].store(floored, Ordering::Relaxed);
         if floored != u32::MAX {
-            super::note_pi_boost(idx, floored != p);
+            super::note_pi_boost(idx, floored != p && rt::lent_level(idx) == u32::MAX);
         }
-        let p = floored;
-        PI_PRIO[idx].store(p, Ordering::Relaxed);
+        self.settle(idx);
+    }
+
+    fn settle(&self, idx: usize) {
         crate::donation::settle_locked(&super::TaskDonation::new(idx, 0));
         fairq::regroup(idx);
     }
@@ -532,7 +540,8 @@ pub(super) fn ktest_floor_raw(idx: usize, p: u32) {
     }
 }
 
-/// A ring-3 owner never goes more urgent than `RT_PRIORITY_THRESHOLD`, so a kmutex or PI futex waiter cannot lift it into the band.
+/// A ring-3 owner never goes more urgent than `RT_PRIORITY_THRESHOLD` for who waits on it. A band level it is lent apart from this floor,
+/// by a declared caller that pays for it (`rt::relend`).
 /// Runtime canary `pi-ring3-unclamped` removes that floor.
 fn graph_floored(idx: usize, p: u32) -> u32 {
     if CANARY_PI_RING3_UNCLAMPED.load(Ordering::Relaxed) {
@@ -597,6 +606,17 @@ impl SchedPi for ClassPi {
         self.apply(t as usize, to);
     }
 
+    fn payer_changed(&self, t: TaskId) {
+        if rt::relend(t as usize) {
+            self.settle(t as usize);
+            rt::told(t as usize);
+        }
+    }
+
+    fn left_out(&self, t: TaskId) -> Option<(TaskId, TaskId)> {
+        rt::left_out(t as usize).map(|(caller, server)| (caller as TaskId, server as TaskId))
+    }
+
     fn set_blocked_on(&self, t: TaskId, on: Option<WaitObj>) {
         if let Some(sc) = sc_of(t as usize) {
             sc.blocked_on.store(on.map_or(0, WaitObj::addr), Ordering::Release);
@@ -653,6 +673,15 @@ impl SchedPi for ClassPiInline {
     #[inline]
     fn unboost(&self, t: TaskId, to: PiAttr) {
         PI.unboost(t, to)
+    }
+
+    #[inline]
+    fn payer_changed(&self, t: TaskId) {
+        PI.payer_changed(t)
+    }
+
+    fn left_out(&self, t: TaskId) -> Option<(TaskId, TaskId)> {
+        PI.left_out(t)
     }
 
     #[inline(always)]

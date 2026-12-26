@@ -33,7 +33,7 @@ pub(crate) fn handed(lend: bool, own_row: Option<usize>, child_row: Option<usize
 /// Canary `spawn-mint-unclaimed-canary`: the Domain is left unmarked.
 /// Canary `spawn-mint-claim-kept-canary`: a refused grant keeps the claim.
 pub(crate) fn mint(me: u32, child: u32, rights: CapPerms) -> Option<CapHandle> {
-    let key = azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain);
+    let key = azos_sched::domain_of_tid(child);
     if key == domain::NONE {
         return None;
     }
@@ -109,7 +109,7 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
 pub(crate) fn give_up(tid: u32, w0: u64) -> i64 {
     let key = if cfg!(feature = "give-up-by-tid-canary") {
         let child = u32::try_from(w0).unwrap_or(0);
-        azos_sched::idx_for_tid(child).map_or(domain::NONE, azos_sched::task_domain)
+        azos_sched::domain_of_tid(child)
     } else {
         match resolve_end(tid, w0, CapPerms::WRITE, class_op(ty::DOMAIN, CLASS_ADMIN)) {
             Ok(k) => k,
@@ -141,8 +141,8 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     }
     let esrch = Status::NoTask.to_syscall_ret();
     let Ok(tid) = u32::try_from(tid) else { return esrch };
-    let own = azos_sched::idx_for_tid(me).map(azos_sched::task_domain);
-    let Some(theirs) = azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) else {
+    let own = azos_sched::tid_domain(me);
+    let Some(theirs) = azos_sched::tid_domain(tid) else {
         if tid == me || cfg!(feature = "child-cap-live-only-canary") {
             return esrch;
         }
@@ -158,7 +158,7 @@ pub(crate) fn child_cap(me: u32, tid: u64) -> i64 {
     } else {
         azos_sched::scheduler::parent_of_tid(tid) == me
     };
-    if tid == me || theirs == domain::NONE || Some(theirs) == own || !related {
+    if tid == me || Some(theirs) == own || !related {
         return esrch;
     }
     if !domain::claim_handle(theirs) && !cfg!(feature = "child-cap-remint-canary") {
@@ -189,7 +189,7 @@ pub(crate) fn resolve_alert(tid: u32, handle: u64) -> Result<Key, i64> {
 }
 
 fn own(tid: u32, key: Key) -> bool {
-    azos_sched::idx_for_tid(tid).map(azos_sched::task_domain) == Some(key)
+    azos_sched::tid_domain(tid) == Some(key)
 }
 
 /// Reason is checked before the handle, and stored on every target. Canary `stop-reason-unrecorded-canary`: every stop is recorded as `OPERATOR`.
@@ -232,7 +232,7 @@ pub fn sys_stop([handle, how, reason, flags, a4]: [u64; 5], out: &mut SyscallOut
         }, 0, 0, 0, 0, 0]);
     }
     if told != 0 {
-        crate::victim_cap::note_if_service(me);
+        crate::victim_cap::note_if_service(me, Some((key, how == KILL_FORCE)));
     }
     told as i64
 }
@@ -380,7 +380,7 @@ fn trim(tid: u32, key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
     let verdict = if refusal.is_none() { Verdict::Admit } else { Verdict::Deny };
     let outcome = refusal.map_or(0, |e| e as u64);
     azos_decision::record_keyed(Rule::TrimRequest, verdict, key, crate::handlers::durable_bucket(tid), [u64::from(pages), wait, outcome]);
-    crate::victim_cap::note_if_service(tid);
+    crate::victim_cap::note_if_service(tid, None);
     match refusal {
         Some(Status::NotFound) if cfg!(feature = "trim-no-listener-ok-canary") => 0,
         Some(e) => e.to_syscall_ret(),

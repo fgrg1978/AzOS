@@ -56,7 +56,7 @@ fn early_files_read_no_topology() {
 #[test]
 fn safety_authority_takes_the_install() {
     const SCHED_INIT: &str = include_str!("../../../../kernel/src/boot/sched_init.rs");
-    let install = SCHED_INIT.find("let installed = install_topology(num_cpus);").expect("the install");
+    let install = SCHED_INIT.find("let installed = install_topology(num_cpus, dtb_ptr);").expect("the install");
     let authority = SCHED_INIT.find("install_safety_authority(installed);").expect("the operator key and the fence's sources");
     let ingress = SCHED_INIT.find("azos_safety_core::estop_in::provision();").expect("the release over the network");
     assert!(install < authority && authority < ingress);

@@ -34,27 +34,9 @@ mod app {
         0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b,
         0x8c,
     ]);
-    static LOADED_IMAGE_GUID: Guid = Guid([
-        0xa1, 0x31, 0x1b, 0x5b, 0x62, 0x95, 0xd2, 0x11, 0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72,
-        0x3b,
-    ]);
-    static DEVICE_PATH_GUID: Guid = Guid([
-        0x91, 0x6e, 0x57, 0x09, 0x3f, 0x6d, 0xd2, 0x11, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72,
-        0x3b,
-    ]);
     static PAYLOAD: &[u8] = include_bytes!(env!("AZOS_EFI_PAYLOAD"));
     /// SHA-256 of [`PAYLOAD`], taken when it was packed. The kernel finds the slot that holds this image by it.
     static PAYLOAD_SHA256: &[u8; 32] = include_bytes!(concat!(env!("AZOS_EFI_PAYLOAD"), ".sha256"));
-
-    #[repr(C)]
-    struct LoadedImage {
-        revision: u32,
-        parent: Handle,
-        system: *const SystemTable,
-        device: Handle,
-    }
-
-    const _: () = assert!(mem::offset_of!(LoadedImage, device) == 24);
 
     #[repr(align(8))]
     struct MapBuffer([u8; efi::MAP_BYTES]);
@@ -109,27 +91,6 @@ mod app {
     #[panic_handler]
     fn panic(_: &core::panic::PanicInfo<'_>) -> ! {
         refuse("stub panic")
-    }
-
-    /// The partition the firmware loaded this application from.
-    // SAFETY: called before ExitBootServices with the live boot services table and this image's handle.
-    unsafe fn boot_path(boot: &BootServices, image: Handle) -> efi::BootPath {
-        let (mut loaded, mut path) = (ptr::null_mut(), ptr::null_mut());
-        // SAFETY: the GUIDs and out pointers are valid. The protocols belong to the firmware, and a device
-        // path is a run of nodes that each give their length, up to an end node.
-        unsafe {
-            if (boot.handle_protocol)(image, LOADED_IMAGE_GUID.0.as_ptr(), &mut loaded) != SUCCESS || loaded.is_null() {
-                return efi::BootPath::default();
-            }
-            let device = (*loaded.cast::<LoadedImage>()).device;
-            if device.is_null()
-                || (boot.handle_protocol)(device, DEVICE_PATH_GUID.0.as_ptr(), &mut path) != SUCCESS
-                || path.is_null()
-            {
-                return efi::BootPath::default();
-            }
-            efi::path_partition(|at| path.cast::<u8>().add(at).read()).unwrap_or_default()
-        }
     }
 
     // SAFETY: called before ExitBootServices with the runtime table supplied by firmware.
@@ -195,7 +156,7 @@ mod app {
                 gop: boot.screen().unwrap_or_default(),
                 secure_boot: secure_boot(system.runtime_services),
                 image_sha256: *PAYLOAD_SHA256,
-                boot: boot_path(boot, image),
+                boot: boot.boot_disk(image).unwrap_or_default(),
             };
 
             // Reserve the entire linked extent of the embedded kernel,

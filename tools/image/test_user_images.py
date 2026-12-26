@@ -21,7 +21,11 @@ metadata, not from the Makefile:
      ELFs' timestamps;
   4. an out dir named in TABLE_KCONFIG_OUT binds the programs of the second
      configuration too (the gate's robot kernels beside its generic ones), on the
-     tables and on no volume; any other out dir binds its own configuration's.
+     tables and on no volume; any other out dir binds its own configuration's;
+  5. the x86_64 table binds the programs of X86_64_KCONFIG too, whichever ISA the
+     configuration is of; no other table does, and it has a stamp of its own;
+  6. the x86_64 system volume carries the programs of X86_64_KCONFIG (the gate's volumes:
+     tests/host/gate-tools-tests/test_x86_volume.py).
 """
 
 import os
@@ -69,9 +73,11 @@ def run(cmd, **kw):
 
 
 def catalogue():
-    """Every program image the tree builds, from the program metadata."""
+    """Every program image the tree builds, from the program metadata and the ports' Kconfig."""
     out = run([sys.executable, "tools/build/gen_userspace_kconfig.py", "--all-on"]).stdout
-    return sorted(re.findall(r"CONFIG_USERSPACE_([A-Z0-9_]+)=y", out))
+    with open(os.path.join(ROOT, "third_party/ports/Kconfig"), encoding="utf-8") as f:
+        ports = re.findall(r"^config USERSPACE_([A-Z0-9_]+)$", f.read(), re.M)
+    return sorted({*re.findall(r"CONFIG_USERSPACE_([A-Z0-9_]+)=y", out), *ports})
 
 
 def write_config(path, on, off):
@@ -165,6 +171,18 @@ def main():
                 got = volume_images(make_n(cfg, out, f"{out}/build/{vol}", **also)[0])
                 check(got == want, f"{isa}: the volume carries the first configuration's images alone")
 
+        # The x86_64 kernel's own configuration, beside the riscv64 one: ACPID exists there alone.
+        cell = os.path.join(tmp, "cell.config")
+        with open(cell, "w", encoding="utf-8") as f:
+            f.write("CONFIG_ARCH_X86_64=y\nCONFIG_USERSPACE_ACPID=y\n")
+        check("ACPID" in images and "ACPID" not in want, "ACPID is a program of the x86_64 configuration alone")
+        for isa, table in TABLES.items():
+            goal = f"{out}/build/{table}"
+            got = table_images(make_n(cfg, out, goal, X86_64_KCONFIG=cell)[0], goal)
+            check(got == (sorted(want + ["ACPID"]) if isa == "x86_64" else want), f"{isa}: the table beside an x86_64 configuration of its own")
+        got = volume_images(make_n(cfg, out, f"{out}/build/{VOLUMES['x86_64']}", X86_64_KCONFIG=cell)[0])
+        check(got == ["ACPID"], f"x86_64: the system volume carries the images of the kernel's configuration alone (got {len(got)})")
+
         # Nothing enabled but what the profile forces: the smallest table, written as it is.
         empty = os.path.join(tmp, "none.config")
         with open(empty, "w", encoding="utf-8") as f:
@@ -182,7 +200,11 @@ def main():
         env = dict(os.environ, KCONFIG_CONFIG=cfg, AZOS_OUT=out)
         env.pop("MAKEFLAGS", None)
         mk = lambda: subprocess.run(["make", "-s", stamp], cwd=ROOT, env=env, capture_output=True, text=True)
+        own = f"{out}/build/x86_64/user-images.on"
+        subprocess.run(["make", "-s", own], cwd=ROOT, env=dict(env, X86_64_KCONFIG=cell), capture_output=True, text=True)
         r1 = mk()
+        check("ACPID.ELF" in open(own, encoding="utf-8").read().split() and "ACPID.ELF" not in open(stamp, encoding="utf-8").read().split(),
+              "the x86_64 table's stamp names its own programs, the shared stamp does not")
         m1 = os.stat(stamp).st_mtime_ns
         time.sleep(0.05)
         r2 = mk()

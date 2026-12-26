@@ -153,24 +153,56 @@ sound volume. The state is an alarm: `[KEYS] DEGRADED` on the console, a line in
 0x200 in the `op` of the `key-rotation` decision record, which a boot that finds one mirror lost also
 writes with `op` 0.
 
+**Told before it is made.** Before the first write the flight recorder keeps, on the disk, the operation, the number and the
+first eight bytes of the record's hash, and after the `key-rotation` record that the change is over. If the recorder cannot
+keep it, an add or a rotation is refused (`Storage`); a revoke or a raise goes on, because refusing it would leave a stolen key
+trusted, and the console says so. A boot that finds a change that is not over compares it with the last record of the chain and
+writes a `key-change` record: made, not made, or that nobody can say (the chain is cut). A write that failed is left for that
+boot too.
+
+**Told when it is new.** A boot tells each record past the number that the machine knew before it (`key-change`, reason 8, and a
+line on the console): a record that somebody with the root key put on the disk while the machine was off is in force and is
+seen. The number is the TPM's floor where it holds one, else BOOTMETA's `min_key_seq`, which whoever writes the disk can raise.
+The first boot of a volume tells none, and with BOOTMETA lost and no such floor nobody can say which are new. A record that the
+console was applying when the power went has both this record and the one of the cut change.
+
 A partial tail of a mirror is dropped and nothing is
 appended to it: the next record goes where the good bytes end. (An earlier version truncated and rewrote
 a single file; a cut in that window after a rotation left no key that verifies.)
 Before a record is written, the set in force must equal what the mirrors replay to
-(else the volume changed under us: `Storage`), and a record that would retire the
-key `KERN_R.SIG` is signed with is refused (`RecoverySlot`): recovery is signed at
-the factory and nothing else verifies it, so re-sign it first. The boot's replay
-applies the same rule, so a chain provisioned by copying the file is judged at its
-first boot: the replay stops at such a record, the set and the floor stay at the
+(else the volume changed under us: `Storage`), and a record that retires a key should leave a
+recovery slot that still starts: `KERN_R.SIG` signs `KERN_R.BIN`, as recovery,
+with a key that stays. A record that would retire the only key it is signed with changes nothing at first
+(`RecoverySlot`): the console says that recovery would not start afterwards and how to sign it again, and, where the system
+that runs is signed by no key that stays either, to install one that is before the next restart. Signed again, the same
+command passes. Where it cannot be, `ota keys apply <path> without-recovery` retires the key: whoever holds a stolen key and
+writes the disk can sign the recovery image with it, and must not keep the key trusted that way. The recovery system then counts as
+unusable and is told as such (below), and the retired key's signature on it is worth nothing. The word is
+for that one record; it does not pass a record that leaves no verifying key (`LastKey`). That is asked when the record is added. A boot's replay does not ask it again: a
+recovery image damaged later brings no retired key back. A boot with a retired key looks at the recovery system in
+the background, and where it does not start with the keys in force it says `[KEYS] DEGRADED`, with what to
+do, and writes a `key-rotation` record with 0x100 and `op` 0. A chain provisioned by copying the file
+is taken as the root key signed it, and its first boot tells its records and the state of the recovery system.
+With Kconfig `KEY_RETIRE_JUDGED_EACH_BOOT`, which the boot names as weaker than its level and the
+separation postures do not offer, the replay applies the same rule, so a copied chain is judged at its first
+boot: the replay stops at such a record, the set and the floor stay at the
 record before it, and the next record is written where it stopped. Records up to
-BOOTMETA's `min_key_seq` were admitted on an earlier boot and are not judged again,
-so a recovery signature damaged since does not undo a rotation the device runs on.
-When `KERN_R.SIG` is missing, does not parse or names a key the set trusts neither
-before nor after the record, the rule cannot tell which key to keep: a record that
-retires no key (an ADD) passes, one that retires any is refused in a build that
-enforces secure boot, and passes with `[KEYS] no recovery signature to protect` in
-one that does not; its `key-rotation` decision record then carries 0x100 in `op`
-(applied unchecked against the recovery slot).
+BOOTMETA's `min_key_seq` were admitted on an earlier boot and are not judged again.
+With BOOTMETA lost and no TPM that holds the key floors, nothing tells which records those were:
+the chain then stands as it is and only a record added is judged, or a key retired long ago would
+be trusted again.
+Where the recovery system did not start before the record either (`KERN_R.SIG` is missing, does not
+parse, names a key the set does not trust, signs the image as an ordinary kernel, or does not match
+it), the record takes nothing from it, and refused it would leave a stolen key trusted for as long as
+somebody damages the slot. The key is retired, `[KEYS] DEGRADED` says that the machine has no recovery
+system that starts and that `KERN_R.BIN` and `KERN_R.SIG` are to be written again from a stick, signed
+as recovery (`sign_ota.py --recovery`) by a key that stays, and the `key-rotation` decision record
+carries 0x100 in `op`.
+With Kconfig `KEY_RETIRE_NEEDS_RECOVERY`, which the boot names as weaker than its level and the
+separation postures do not offer, a build that enforces secure boot refuses it instead:
+`RecoveryRole` when the image is signed as an ordinary kernel, else `RecoverySlot`. With it
+`without-recovery` changes nothing: the key that signs the recovery image is not retired in any build. A record that
+retires no key (an ADD) passes either way.
 
 **Rollback.** What a volume writer can do is truncate or delete the chain.
 BOOTMETA carries two raise-only numbers, written after the chain, at every accepted
@@ -195,9 +227,10 @@ get an old key back.
 ## What the operator must know
 
 * The recovery slot `KERN_R` is signed at the factory by the genesis key.
-  A ROTATE or RAISE that retires that key makes slot R fail verification, so the device refuses it while `KERN_R.SIG` names it,
-  at the console and in a chain copied to the volume.
-  Rotate with ADD, re-sign R with the new key, then RAISE; or re-sign R first.
+  A ROTATE, REVOKE or RAISE that retires that key makes slot R fail verification, so the console says so and changes nothing until
+  R is signed again or the command is repeated with `without-recovery`; a chain copied to the volume is stopped at it only with
+  `KEY_RETIRE_JUDGED_EACH_BOOT`.
+  Rotate with ADD, re-sign R with the new key (`make sign-recovery`), then RAISE; or re-sign R first.
 * The topology key, the package signers and the index key are separate trust
   anchors; they do not use the set. Only the update key is wired: `RSIG` of a
   kernel and of a livepatch, the `AZUM` manifest and the kernel-only
@@ -241,6 +274,10 @@ refusal's code (refuse).
   automotive, gateway, IoT/HMI or wearable, where units sit in a fleet or out
   of reach and a reflash of every unit is the cost it avoids. Depends on
   `BOOT_SLOTS` (the volume and BOOTMETA) and `OTA_SIG_MANDATORY`.
+* `KEY_RETIRE_JUDGED_EACH_BOOT`: default n; y judges the chain's newest records by the
+  recovery system at each boot, not only when they are added.
+* `KEY_RETIRE_NEEDS_RECOVERY`: default n; y refuses to retire a key while the recovery
+  system does not start, or the key that signs it.
 * `KEY_SET_MAX`: entries the set holds, 2 to 8, default 4.
 
 ## Tests
@@ -255,6 +292,6 @@ ignored and a record refused) and on (`--features key-rotation`: the chain leads
 to the set and BOOTMETA's floor holds when it is cut), and the update stager
 takes the set. The kernel with the feature on type-checks on every ISA (a gate
 row each). It boots with it on (`<isa>: key set chain, cut chain refused`,
-riscv64 and aarch64): a two-record chain on the volume is replayed and BOOTMETA
+on the three ISAs): a two-record chain on the volume is replayed and BOOTMETA
 holds `min_key_seq=2`; the chain cut to one record is then said to be shorter than
 BOOTMETA remembers and nothing more is applied.

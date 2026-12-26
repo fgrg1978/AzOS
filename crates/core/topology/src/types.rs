@@ -19,6 +19,7 @@ mod package;
 mod pressure;
 pub use irq_thread::{IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US, MAX_IRQ_THREADS};
 pub use package::{PackageKey, PACKAGE_CPU_WEIGHT_MAX};
+pub use grant_target::BusDevice;
 pub use pressure::{PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX};
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -588,6 +589,10 @@ pub struct TaskSpec<'a> {
     /// socket with no peer, or a new connection, starts its scope again outside an IPC request. Off, socket reads add to
     /// the scope. Consumed by `apply_principal`.
     pub requests_apart: bool,
+    /// `threads_apart = true` in the row: each thread works on data of its own, as a server's do that gives every
+    /// connection a thread. What one reads from a socket, an answer or a ring then marks no other thread. Off, it marks
+    /// them all. Consumed by `apply_principal`.
+    pub threads_apart: bool,
     /// `security_boundary = true` in the row: the row's
     /// Domain is a security boundary, not only a grouping. Its memory and its
     /// authority are isolated from the other Domains by the hardware's
@@ -817,6 +822,7 @@ impl<'a> TaskSpec<'a> {
             kmem_kib: 0,
             principal: None,
             requests_apart: false,
+            threads_apart: false,
             security_boundary: false,
             partition_id: 0,
             time_protection: false,
@@ -5238,6 +5244,7 @@ impl<'a> Topology<'a> {
             // (`set_last_task_principal`).
             principal: None,
             requests_apart: false,
+            threads_apart: false,
             // No imports unless the row declares them
             // (`set_last_task_imports`).
             imports_start: 0,
@@ -5481,6 +5488,21 @@ impl<'a> Topology<'a> {
         self.tasks().iter().any(|t| t.requests_apart && t.name.as_bytes() == name)
     }
 
+    /// Let the threads of the most recently pushed task keep what they read from each other
+    /// ([`TaskSpec::threads_apart`]). `false` when no task has been pushed.
+    pub fn set_last_task_threads_apart(&mut self, on: bool) -> bool {
+        if self.tasks_len == 0 {
+            return false;
+        }
+        self.tasks[self.tasks_len as usize - 1].threads_apart = on;
+        true
+    }
+
+    /// Does the row named `name` say `threads_apart = true` ([`TaskSpec::threads_apart`])? `false` for a name no row has.
+    pub fn row_threads_apart(&self, name: &[u8]) -> bool {
+        self.tasks().iter().any(|t| t.threads_apart && t.name.as_bytes() == name)
+    }
+
     /// The principal the row named `name` declares for itself
     /// ([`TaskSpec::principal`]); `None` for a row that declares none and for a
     /// name no row has.
@@ -5544,7 +5566,8 @@ impl<'a> Topology<'a> {
     }
 
     /// Does any grant of the topology mark the bus device `target` as an actuator? The class belongs to the
-    /// device: a row that lists it without the mark does not make it a sensor.
+    /// device: a row that lists it without the mark does not make it a sensor. Text against text: a device has one
+    /// spelling ([`BusDevice`]).
     pub fn bus_device_is_actuator(&self, target: &[u8]) -> bool {
         self.actuator_devices().any(|c| c.target.as_bytes() == target)
     }
@@ -5933,6 +5956,7 @@ impl<'a> Topology<'a> {
     /// - Every task references a known class.
     /// - No motor is declared WRITE by two tasks.
     /// - Every row imports only what the name server holds.
+    /// - The inference service has a context for every calling row.
     /// - No `neverallow` rule is broken.
     /// - The real-time rows are schedulable, and the band's rows are locked.
     /// - A row holding `WRITE` on the `flight` endpoint also holds `WRITE` on
@@ -5953,6 +5977,16 @@ impl<'a> Topology<'a> {
             if self.find_class(&task.class_name).is_none() {
                 return Err(AdmissionError::UnknownClass);
             }
+        }
+        // A calling row receives one inference badge, even when it declares several grants.
+        let clients = self.tasks().iter().filter(|task| self.caps_of(task).iter().any(|c| {
+            c.kind == CapKind::Endpoint
+                && c.target.as_bytes() == crate::builder::RESOURCE_ENDPOINT_INFER
+                && !c.perms.contains(CapPerms::READ)
+        })).count();
+        let limit = azos_limits::INFSRV_CONTEXTS;
+        if clients > limit {
+            return Err(AdmissionError::TooManyInferClients { clients, limit });
         }
         // A class misspelt in a signer's ceiling would refuse its packages for good.
         for class in self.signers().iter().flat_map(|s| self.classes_of(s)) {

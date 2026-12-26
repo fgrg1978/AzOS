@@ -7,8 +7,10 @@ mod property;
 mod crypto_tests;
 mod host_microbench;
 mod crashdump;
+mod held_orders;
 mod unbuilt;
 mod entry_asm;
+mod static_buffers;
 
 // `#[path]` pulls the shipped parser in without the driver crates.
 

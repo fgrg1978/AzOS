@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-use super::budget::{watermarks_for, NoStorm, PageBudget, StormOutcome};
-use super::zpool::{fill_page, run_global_storm, run_storm, Backing, Codec, Error, Fetched, Packed, Pool, Reclaimee};
+use super::budget::{watermarks_for, NoStorm, PageBudget, StormOutcome, StormRecord};
+use super::zpool::{begin_global_storm, drive, fill_page, Backing, Codec, Error, Fetched, Packed, Pool, Reclaimee};
 use azos_arch_api::PAGE_SIZE;
 
 const HIGH: u32 = 85;
@@ -28,6 +28,22 @@ const KEY: [u8; 16] = *b"reclaim test key";
 const OWN: usize = 1;
 const OBJ: u64 = 0x0100_0007;
 const P: u32 = PAGE_SIZE as u32;
+
+/// A storm for the Domain's own charge, opened and run as the kernel's pager does.
+pub(super) fn run_storm<R: Reclaimee>(
+    b: &PageBudget, r: &mut R, locked: bool, rt_hart: bool, max_steps: u32, page_bytes: u32,
+) -> Result<StormRecord, NoStorm> {
+    b.storm_begin(locked, rt_hart)?;
+    drive(b, r, max_steps, u32::MAX, page_bytes)
+}
+
+/// The same for system-wide pressure.
+fn run_global_storm<R: Reclaimee>(
+    b: &PageBudget, r: &mut R, locked: bool, rt_hart: bool, quota: u32, max_steps: u32, page_bytes: u32,
+) -> Result<StormRecord, NoStorm> {
+    begin_global_storm(b, locked, rt_hart, page_bytes)?;
+    drive(b, r, max_steps, quota, page_bytes)
+}
 
 fn compressible(seed: u32) -> Vec<u8> {
     let mut p = vec![0u8; PAGE_SIZE];
@@ -240,6 +256,20 @@ fn a_locked_domain_and_an_rt_hart_are_never_reclaimed() {
     assert_eq!(run_storm(&b, &mut m, false, false, 1000, P).unwrap().pages, 8);
 }
 
+/// Mutant `storms-not-held`.
+#[test]
+fn held_domain_opens_no_storm() {
+    let b = budget(20, 10, 16, 17);
+    let hold = b.hold_storms().expect("no storm is open");
+    assert_eq!(b.storm_begin(false, false), Err(NoStorm::Busy));
+    assert_eq!(b.storm_begin_global(false, false), Err(NoStorm::Busy));
+    assert!(b.storm_end(P).is_none() && b.hold_storms().is_none());
+    drop(hold);
+    assert_eq!(b.storm_begin(false, false), Ok(()));
+    assert!(b.hold_storms().is_none(), "one is open");
+    assert!(b.storm_end(P).is_some() && b.hold_storms().is_some());
+}
+
 #[test]
 fn a_storm_answers_one_record_and_one_storm_runs_at_a_time() {
     let b = budget(20, 10, 16, 17);
@@ -367,7 +397,7 @@ fn a_storm_with_no_candidate_is_not_a_refusal() {
 
 /// A candidate the pool has no room for is a refusal though nothing compressed
 /// badly: the quota's "no" stays a `Refuse`.
-/// **Canary.** Drop `refused = true` in `run_storm`: this row and
+/// **Canary.** Drop `refused = true` in `drive`: this row and
 /// `incompressible_pages_are_kept_and_the_storm_goes_on` red.
 #[test]
 fn a_pool_with_no_room_is_a_refusal() {

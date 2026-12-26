@@ -126,9 +126,9 @@ impl<const N: usize> Table<N> {
         }
         if n * 2 <= N {
             let (old, old_len) = (self.ext, self.ext_len);
-            // SAFETY: `old` is the live mapping `entries` reads; `n` entries of it are in use.
-            let used = unsafe { core::slice::from_raw_parts(old as *const Map, n) };
-            self.inline[..n].copy_from_slice(used);
+            for i in 0..n {
+                self.inline[i] = self.get(i);
+            }
             self.ext = 0;
             self.ext_len = 0;
             sys.unmap(old, old_len);

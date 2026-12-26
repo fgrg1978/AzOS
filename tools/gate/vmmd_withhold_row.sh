@@ -5,25 +5,22 @@
 # Gate row: the desktop preset boots clean on aarch64 QEMU `virt` at EL1.
 #
 # The preset asks for the hypervisor (Kconfig VIRT_HOSTED, so HV) and so has a
-# `VMMD.ELF` row, but this boot has no EL2 to keep and no `[guest.*]` row: the
-# kernel installs no monitor and `vm.0` answers NOT_READY. `VMMD.ELF` then has
-# nothing to serve, and used to exit with an error, be restarted three times
-# and be given up on by the component manager, with every row that imports its
-# `vmctl` stopped behind it. The row is left out of the manager's plan
-# (`boot::hv::install_hv`) and, were it started, the monitor ends cleanly
-# (NOT_READY is a clean exit in `userspace/services/vmmd`).
+# `VMMD.ELF` row, but it declares no `[guest.*]` row, so the monitor has nothing
+# to serve. The kernel leaves the row out of the manager's plan
+# (`boot::hv::install_hv`), the manager calls it unneeded, and the plan is whole.
 #
 # Judged on one boot of the whole system, built the way a user builds it
 # (`make defconfig-...`, `make build`, in a private output directory so the
 # gate's own cells are untouched):
-#   - `[HV] VMMD.ELF not started: no monitor on this boot` is said once;
+#   - the kernel and the manager both say that VMMD.ELF is not needed;
 #   - the manager never starts, restarts, gives up on or blocks behind VMMD.ELF;
+#   - no program is unstartable, in the manager's lines or in its summary;
 #   - the console program has the console (the boot is not the recovery one);
 #   - no `guest did not run` line (the stall credit is not fed by an idle disk);
 #   - no panic, no unhandled trap.
-# Canaries, by hand (each reverted): `mark_unstartable` left out of
-# `install_hv` -> `[compmgr] start VMMD.ELF` and a clean exit; and also the
-# NOT_READY test left out of vmmd -> start, restart x3, give-up.
+# Canaries, by hand (each reverted): `mark_unneeded` left out of
+# `install_hv` -> `[compmgr] start VMMD.ELF` and a clean exit; `mark_unstartable`
+# in its place -> `[compmgr] unstartable VMMD.ELF`.
 #
 # Usage: tools/gate/vmmd_withhold_row.sh <defconfig name> [qemu seconds]
 # Needs the gate's environment (PATH, CARGO_NET_OFFLINE) and `AZOS_OUT`; builds
@@ -84,9 +81,12 @@ forbid() { # forbid <description> <ere>
         echo "vmmd withhold: $1:"; grep -aE "$2" "$log" | sed -n '1,4p' | sed 's/^/    /'; fail=1
     fi
 }
-need "the row is left out of the plan" "[HV] VMMD.ELF not started: no monitor on this boot"
+need "the kernel leaves the row out" "[HV] VMMD.ELF not needed: no guest is declared"
+need "the manager says so" "[compmgr] unneeded VMMD.ELF "
+grep -aqE "^\[compmgr\] settled started=[0-9]+ dormant=[0-9]+ blocked=0 unstartable=0 of=[0-9]+ unneeded=1$" "$log" \
+    || { echo "vmmd withhold: the plan is not whole:"; grep -aF "[compmgr] settled" "$log" | sed 's/^/    /'; fail=1; }
 forbid "the manager touched VMMD.ELF" "\[compmgr\] (start|restart|exit|stopped|give-up|blocked) VMMD\.ELF"
-forbid "a component was given up on or blocked" "\[compmgr\] (give-up|blocked) "
+forbid "a component was given up on or blocked" "\[compmgr\] (give-up|blocked|unstartable) "
 forbid "the monitor was started with nothing to serve" "\[vmmd\] "
 forbid "the stall credit was fed by an idle disk" "guest did not run for"
 forbid "the kernel panicked or trapped" "!!! KERNEL PANIC !!!|AARCH64-TRAP\] unhandled"

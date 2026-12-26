@@ -2460,13 +2460,20 @@ fn socket_owner_for_caller() -> Option<u32> {
 }
 
 /// The socket `fd` as the current caller uses it: its process's egress envelope and
-/// the calling thread's hold beside the owner's, and what it sends carries the thread's
-/// label. A user task with no TID uses nothing.
+/// the calling thread's hold beside the owner's. What it sends goes through [`labelled`].
+/// A user task with no TID uses nothing.
 fn socket_use(fd: u64) -> Option<azos_net::socket::Use> {
     let caller = socket_owner_for_caller()?;
     let on = socket_use_by(i32::try_from(fd).ok()?, caller);
-    let on = if caller == azos_net::SOCK_OWNER_KERNEL { on } else { on.on_thread(azos_sched::current_task_tid()) };
-    Some(on.carrying(azos_ipc::endpoint::label::outgoing(azos_sched::current_task_tid(), 0)))
+    Some(if caller == azos_net::SOCK_OWNER_KERNEL { on } else { on.on_thread(azos_sched::current_task_tid()) })
+}
+
+/// `on`, to send the bytes just copied from the caller: they carry what the calling thread holds. Asked after the copy: what another
+/// thread or a ring reads while it runs may be among them, and the caller is marked before those bytes land.
+fn labelled(on: azos_net::socket::Use) -> azos_net::socket::Use {
+    // The bytes are loaded before the label is.
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    on.carrying(azos_ipc::endpoint::label::outgoing(azos_sched::current_task_tid(), 0))
 }
 
 /// Socket `fd` as task `caller` uses it. A clearance of its envelope is kept for its
@@ -2851,7 +2858,7 @@ fn send_run(
     if datagram {
         return send_datagram(on, fd, buf_ptr, len as usize, to.as_ref());
     }
-    send_stream(fd, buf_ptr, io_total(len as usize), held, &mut |data, resolve| push_segments(on, data, resolve))
+    send_stream(fd, buf_ptr, io_total(len as usize), held, &mut |data, resolve| push_segments(labelled(on), data, resolve))
 }
 
 /// One datagram of `len` bytes, copied once and handed to the stack whole.
@@ -2864,6 +2871,7 @@ fn send_datagram(on: azos_net::socket::Use, fd: u64, buf_ptr: u64, len: usize, t
     let mut tmp = [0u8; azos_net::socket::DATAGRAM_PAYLOAD_MAX];
     let data = &mut tmp[..len];
     if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, len).read_into(data) { return e.to_syscall_ret(); }
+    let on = labelled(on);
     match to {
         Some(a) => azos_net::socket::socket_sendto(on, data, a) as i64,
         None => azos_net::socket::socket_send(on, data) as i64,
@@ -3188,6 +3196,9 @@ pub fn sys_listen_backlog_typed(cap_raw: u64, backlog: u64) -> i64 {
         if untyped_write_contained() {
             return E_CONTAINED;
         }
+        if crate::login_proof::port_shut(running_tid()) {
+            return crate::net_cap::out_of_scope();
+        }
         azos_net::socket_listen_bound_backlog(fd as i32, backlog as usize) as i64
     })
 }
@@ -3201,17 +3212,18 @@ pub fn sys_listen_backlog_typed(cap_raw: u64, backlog: u64) -> i64 {
 /// full, the connection then closed, or when the caller can hold no more sockets,
 /// the connection then still waiting.
 pub fn sys_accept_typed(cap_raw: u64) -> i64 {
-    accept_typed(cap_raw, azos_abi::invoke::NODE_ACCEPT)
+    accept_typed(cap_raw, azos_abi::invoke::NODE_ACCEPT, |_| ())
 }
 
-/// The accept of op `op`: a listener object gives a stream, a socket a socket.
-pub(crate) fn accept_typed(cap_raw: u64, op: u16) -> i64 {
+/// The accept of op `op`: a listener object gives a stream, a socket a socket. `from` is told the peer, unless it is gone already.
+pub(crate) fn accept_typed(cap_raw: u64, op: u16, from: impl FnOnce(Option<&azos_net::socket::WireAddr>)) -> i64 {
     on_scoped(cap_raw, azos_abi::cap::CapPerms::READ, op, |fd, under| {
         let Some(owner) = socket_owner_for_caller() else { return -1 };
         let tid = running_tid();
         match accept_into(fd as i32, owner, tid, op, under) {
-            Ok(h) => {
+            Ok((h, peer)) => {
                 azos_ipc::endpoint::label::request(tid, 0);
+                from(peer.as_ref());
                 crate::caps::seal_ret(tid, h)
             }
             Err(e) => e,
@@ -3221,12 +3233,12 @@ pub(crate) fn accept_typed(cap_raw: u64, op: u16) -> i64 {
 
 /// Take one established connection from listening socket `fd`, stamp it
 /// `owner`'s and mint its `Cap<Socket>` (`READ | WRITE | DELEGATE`) into the
-/// table of `tid`: the handle word. The listener's capability was
-/// checked by the caller. `Again` when none is waiting, `Contained` while containment
+/// table of `tid`: the handle word, and the peer unless it is gone already.
+/// The listener's capability was checked by the caller. `Again` when none is waiting, `Contained` while containment
 /// is armed (a new connection is a new write capability); -1 when the listener
 /// closed; `TableFull` as [`sys_accept_typed`]. `NODE_ACCEPT` and the ring's
 /// `OP_NET_ACCEPT` (for the ring's owner, whoever runs the pass) share it.
-pub fn accept_into(fd: i32, owner: u32, tid: u32, op: u16, under: &Under) -> Result<azos_abi::cap::CapHandle, i64> {
+pub fn accept_into(fd: i32, owner: u32, tid: u32, op: u16, under: &Under) -> Result<(azos_abi::cap::CapHandle, Option<azos_net::socket::WireAddr>), i64> {
     if untyped_write_contained() {
         return Err(E_CONTAINED);
     }
@@ -3237,12 +3249,13 @@ pub fn accept_into(fd: i32, owner: u32, tid: u32, op: u16, under: &Under) -> Res
     if conn < 0 {
         return Err(accept_failure(conn));
     }
-    if !crate::net_cap::accepts(conn, under) {
+    if !crate::net_cap::accepts(tid, conn, under) {
         socket_close(conn);
         note_typed_denial_for(tid, azos_abi::cap::ty::NET, azos_caps::cap::CapError::MissingPerms);
         return Err(azos_abi::error::Status::CapPerms.to_syscall_ret());
     }
-    crate::net_cap::name_accepted(tid, conn, op, under)
+    let peer = azos_net::socket::socket_peer(conn);
+    crate::net_cap::name_accepted(tid, conn, op, under).map(|h| (h, peer))
 }
 
 /// Send on a `Cap<Socket>` to the sockaddr at `addr_ptr` (0: the connected
@@ -4227,16 +4240,11 @@ fn cap_lookup_kernel_endpoint(key: u16, badge: u32) -> i64 {
     if key == 0 || (key as u64) >= azos_ipc::endpoint::KERNEL_HOST_KEYS as u64 {
         return Status::Invalid.to_syscall_ret();
     }
-    let found = azos_caps::cap_store::read_own_table(|t| {
+    found_in_own_table(|t| {
         t.lookup_where(azos_abi::cap::ty::ENDPOINT, |r, b, _| {
             b == badge && azos_ipc::endpoint::host_key_of_ref(r) == Some(key)
         })
-    });
-    match found {
-        Some(Some(h)) => crate::caps::seal_ret(azos_sched::current_task_tid(), h),
-        Some(None) => Status::NotFound.to_syscall_ret(),
-        None => Status::Invalid.to_syscall_ret(),
-    }
+    })
 }
 
 /// SYS_CAP_INFO of a `Shm`: the key may name a kernel-owned region. Out of
@@ -4249,17 +4257,22 @@ fn cap_lookup_shm(resource: u32) -> i64 {
 
 #[inline(always)]
 pub(crate) fn cap_lookup_in_own_table(kind: azos_abi::cap::CapType, resource: u32) -> i64 {
+    found_in_own_table(|t| t.lookup(kind, resource))
+}
+
+/// The handle of what `find` finds in the caller's table. A miss is no denial and leaves no record: a program that asks what it has does not
+/// reach for what it has not.
+#[inline(always)]
+fn found_in_own_table(find: impl Fn(&azos_caps::cap::CapTable) -> Option<azos_abi::cap::CapHandle>) -> i64 {
     use azos_abi::error::Status;
+    let me = azos_sched::current_task_tid();
     // lock-free with Kconfig RCU_QSBR (`cap_store::read_own_table`).
-    match azos_caps::cap_store::read_own_table(|t| t.lookup(kind, resource)) {
-        Some(Some(h)) => crate::caps::seal_ret(azos_sched::current_task_tid(), h),
-        // Holds no such capability. NOT recorded as a capability denial: a
-        // program asking what it has is not a program reaching for what it
-        // has not, and recording every miss would bury the real events under
-        // ordinary discovery traffic — the same reasoning that keeps
-        // `Contained` out of the recorder.
-        Some(None) => Status::NotFound.to_syscall_ret(),
-        None => Status::Invalid.to_syscall_ret(),
+    let held = azos_caps::cap_store::found(me, || -> Result<_, Status> {
+        azos_caps::cap_store::read_own_table(&find).ok_or(Status::Invalid)?.ok_or(Status::NotFound)
+    });
+    match held {
+        Ok(h) => crate::caps::seal_ret(me, h),
+        Err(e) => e.to_syscall_ret(),
     }
 }
 

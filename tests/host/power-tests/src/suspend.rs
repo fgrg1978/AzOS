@@ -22,6 +22,7 @@ struct Script {
     changing: bool,
     /// Holds of the CPUs not given back.
     held: AtomicU32,
+    one_cpu: bool,
     wake: u32,
     notify: Result<(), u32>,
     unnotify_failed: u32,
@@ -32,6 +33,7 @@ struct Script {
     save: Result<(), ()>,
     enter: Result<(), i32>,
     effects: Mutex<VecDeque<u32>>,
+    vcpus: Mutex<VecDeque<u32>>,
     wake_pending: bool,
     wakes: Mutex<VecDeque<Wake>>,
     darks: Mutex<VecDeque<Dark>>,
@@ -43,7 +45,7 @@ struct Script {
 const MS: u64 = 1_000_000;
 
 fn clocks(mono_ms: u64, persistent_ms: Option<u64>) -> Clocks {
-    Clocks { mono_ns: mono_ms * MS, persistent_ns: persistent_ms.map(|p| p * MS) }
+    Clocks { mono_ns: mono_ms * MS, persistent_ns: persistent_ms.map(|p| p * MS), persistent_step_ns: 0 }
 }
 
 impl Script {
@@ -57,6 +59,7 @@ impl Script {
             cpus: 1,
             changing: false,
             held: AtomicU32::new(0),
+            one_cpu: true,
             wake: 1,
             notify: Ok(()),
             unnotify_failed: 0,
@@ -67,6 +70,7 @@ impl Script {
             save: Ok(()),
             enter: Ok(()),
             effects: Mutex::new(VecDeque::new()),
+            vcpus: Mutex::new(VecDeque::new()),
             wake_pending: false,
             wakes: Mutex::new(VecDeque::new()),
             darks: Mutex::new(VecDeque::new()),
@@ -117,6 +121,9 @@ impl Platform for Script {
         assert_eq!(self.held.load(Ordering::Relaxed), 1, "the CPUs were counted while they could change");
         self.cpus
     }
+    fn one_cpu(&self) -> bool {
+        self.one_cpu
+    }
     fn wake_sources(&self, _caller: u32) -> u32 {
         self.wake
     }
@@ -125,6 +132,9 @@ impl Platform for Script {
     }
     fn live_effects(&self) -> u32 {
         self.effects.lock().unwrap().pop_front().unwrap_or(0)
+    }
+    fn running_vcpus(&self) -> u32 {
+        self.vcpus.lock().unwrap().pop_front().unwrap_or(0)
     }
     fn wake_pending(&self) -> bool {
         self.wake_pending
@@ -225,7 +235,7 @@ mod order {
             "unquiesce",
             "thaw",
             "unnotify", "unstorage",
-            "record admit state=0x2 blockers=0 reason=0x0",
+            "record admit state=0x3e802 blockers=0 reason=0x0",
         ]);
         assert!(s.records().iter().all(|(subject, _)| *subject == DOMAIN), "every record is about the caller's domain");
     }
@@ -314,7 +324,7 @@ mod order {
             "unquiesce",
             "thaw",
             "unnotify", "unstorage",
-            "record admit state=0x2 blockers=1 reason=0x0",
+            "record admit state=0x3e802 blockers=1 reason=0x0",
         ]);
     }
 }
@@ -385,7 +395,7 @@ mod notice {
     }
 
     /// The kernel's storage step is the sync and the hold of write-back and swap; its device step holds no writer of its own. Its freeze leaves the drivers running.
-    /// Mutants `suspend-quiesce-syncs-late`, `suspend-swap-runs-on`, `suspend-swap-stays-held`, `suspend-parks-its-drivers`.
+    /// Mutants `suspend-quiesce-syncs-late`, `suspend-swap-runs-on`, `suspend-swap-stays-held`, `suspend-parks-its-drivers`, `suspend-freeze-unawaited`, `suspend-refused-stays-frozen`.
     #[test]
     fn kernel_storage_step_stands_apart() {
         let energy = flat(include_str!("../../../../kernel/src/boot/energy.rs"));
@@ -404,6 +414,8 @@ mod notice {
         let place = |what: &str| freeze.find(what).unwrap_or_else(|| panic!("no {what} in {freeze}"));
         let (frozen, stale) = (place("azos_sched::scheduler::freezer::freeze();"), place("azos_devhost::bus_stale::apply();"));
         assert!(frozen < stale && stale < place("azos_syscall::suspend_notice::each_server(azos_sched::scheduler::freezer::let_run);"));
+        assert!(energy.contains("freezer::call_in();letleft=freezer::still_running();ifleft==0{returnOk(());}"), "the sync does not wait for a program on another CPU");
+        assert!(energy.contains("freezer::thaw_all();returnErr(());"), "a refused suspend leaves the programs frozen");
         assert!(energy.contains("fnfreeze_drivers(&self){azos_sched::scheduler::freezer::freeze_rest();}"));
         let quiesce = body(&hwbus, "quiesce");
         let quiesce = &quiesce[..quiesce.find("pub(crate)fn").unwrap_or(quiesce.len())];
@@ -497,7 +509,7 @@ mod partial {
             "enter", "record admit state=0x503 blockers=0 reason=0x0", "dark",
             "record admit state=0x2804 blockers=0 reason=0x0",
             "enter", "restore", "unquiesce", "thaw", "unnotify", "unstorage",
-            "record admit state=0x2 blockers=0 reason=0x0",
+            "record admit state=0x3e802 blockers=0 reason=0x0",
         ]);
     }
 
@@ -507,7 +519,7 @@ mod partial {
         let s = Script { wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 1 }])), ..Script::working() };
         assert!(matches!(run_script(&s), Outcome::Resumed { .. }));
         let states: Vec<u64> = s.records().iter().map(|(_, r)| r.state).collect();
-        assert_eq!(states, [STATE_ENTER, STATE_WAKE_PARTIAL | 1 << 8, STATE_RESUME]);
+        assert_eq!(states, [STATE_ENTER, STATE_WAKE_PARTIAL | 1 << 8, STATE_RESUME | 1_000 << 8]);
     }
 
     /// A live effect prevents redark so its row is not left frozen.
@@ -594,6 +606,13 @@ mod gates {
         }
     }
 
+    /// Canary `s2idle-needs-one-cpu`: suspend to idle with the other CPUs online is refused, so no machine of several sleeps.
+    #[test]
+    fn idle_sleep_keeps_cpus() {
+        let s = Script { cpus: 4, one_cpu: false, ..Script::working() };
+        assert_eq!(run_script(&s), Outcome::Resumed { slept_ns: 0, unresumed: 0 });
+    }
+
     /// Without a wake capability, suspend would be a shutdown.
     #[test]
     fn a_caller_without_a_wake_source_is_refused() {
@@ -622,13 +641,13 @@ mod gates {
 
     #[test]
     fn the_reason_codes_are_the_record_format() {
-        for code in 1..=16u8 {
+        for code in (1..=16u8).chain([18]) {
             let r = Reason::of(code).unwrap_or_else(|| panic!("code {code} has no reason"));
             assert_eq!(r.code(), code as u32);
             assert!(!r.name().is_empty());
         }
         assert_eq!(Reason::of(0), None);
-        assert_eq!(Reason::of(17), None);
+        assert_eq!(Reason::of(17), None, "the endpoint's own refusal: no suspend was asked for");
     }
 
     #[test]
@@ -643,6 +662,35 @@ mod gates {
         let s = Script { effects: Mutex::new(VecDeque::from([2])), ..Script::working() };
         refused(&s, Reason::EffectLive, 2);
         assert_eq!(s.log(), ["record refuse state=0x1 blockers=2 reason=0xe"]);
+    }
+
+    /// No freeze stops a vCPU's thread: a guest would compute through the sleep. Asked at the gates, once the programs and the drivers stopped, and before each redark.
+    /// Mutants `suspend-guest-ungated`, `suspend-late-guest-ungated`, `redark-guest-ungated`, `suspend-guests-uncounted`.
+    #[test]
+    fn running_guest_refuses_suspend() {
+        refused(&Script { vcpus: Mutex::new(VecDeque::from([2])), ..Script::working() }, Reason::GuestRuns, 2);
+
+        let late = Script { vcpus: Mutex::new(VecDeque::from([0, 1])), ..Script::working() };
+        assert_eq!(run_script(&late), Outcome::Refused(Refusal { reason: Reason::GuestRuns, blockers: 1, detail: 0 }));
+        assert_eq!(late.log(), [
+            "record admit state=0x1 blockers=0 reason=0x0",
+            "freeze", "storage", "notify", "freeze drivers", "thaw", "unnotify", "unstorage",
+            "record refuse state=0x1 blockers=1 reason=0x12",
+        ]);
+
+        let woken = Script {
+            wakes: Mutex::new(VecDeque::from([Wake::Partial { root: 2 }])),
+            darks: Mutex::new(VecDeque::from([Dark::Idle { up_ms: 9 }])),
+            vcpus: Mutex::new(VecDeque::from([0, 0, 1])),
+            ..Script::working()
+        };
+        assert!(matches!(run_script(&woken), Outcome::Resumed { .. }));
+        assert_eq!(woken.log().iter().filter(|l| *l == "enter").count(), 1, "the machine went down over a guest");
+        let r = woken.records()[2].1;
+        assert_eq!((r.verdict, r.state, r.blockers, r.reason), (Verdict::Refuse, STATE_REDARK, 1, Reason::GuestRuns.code() as u64));
+
+        let energy = include_str!("../../../../kernel/src/boot/energy.rs");
+        assert!(energy.contains("            azos_syscall::vm::running_vcpus()\n"), "the kernel counts no vCPU");
     }
 }
 
@@ -672,6 +720,22 @@ mod boottime {
         assert!(s.boot_added.lock().unwrap().is_empty());
     }
 
+    /// Canary `rtc-rounding-slept`: a real-time clock of seconds moved the boot clock by its rounding.
+    #[test]
+    fn rounding_is_not_sleep() {
+        let rtc = |mono, secs: u64| Clocks { persistent_step_ns: 1_000 * MS, ..clocks(mono, Some(secs * 1_000)) };
+        assert_eq!(slept_ns(rtc(0, 5), rtc(1_100, 7)), 0, "0.9 s apart: the counter ran");
+        assert_eq!(slept_ns(rtc(0, 5), rtc(100, 65)), 59_900 * MS);
+    }
+
+    /// Canary `resume-record-without-time`: a sleep the counter counted is recorded as none.
+    #[test]
+    fn record_says_counted_sleep() {
+        let s = Script::working().with_clocks(clocks(1_000, None), clocks(4_000, None));
+        assert_eq!(run_script(&s), Outcome::Resumed { slept_ns: 0, unresumed: 0 });
+        assert_eq!(s.records().last().unwrap().1.state, STATE_RESUME | 3_000 << 8);
+    }
+
     /// Without a persistent clock, unknown sleep must not be invented.
     #[test]
     fn without_a_persistent_clock_nothing_is_invented() {
@@ -692,7 +756,7 @@ mod boottime {
         // The monotonic clock behind where it started (a counter reset).
         assert_eq!(slept_ns(clocks(500, Some(0)), clocks(10, Some(70))), 70 * MS);
         // No overflow at the top of the range.
-        let big = Clocks { mono_ns: 0, persistent_ns: Some(u64::MAX) };
+        let big = Clocks { mono_ns: 0, persistent_ns: Some(u64::MAX), persistent_step_ns: 0 };
         assert_eq!(slept_ns(Clocks { persistent_ns: Some(0), ..big }, big), u64::MAX);
     }
 }
@@ -725,6 +789,9 @@ mod records {
         fn online_cpus(&self) -> u32 {
             1
         }
+        fn one_cpu(&self) -> bool {
+            true
+        }
         fn wake_sources(&self, _caller: u32) -> u32 {
             1
         }
@@ -732,6 +799,9 @@ mod records {
             None
         }
         fn live_effects(&self) -> u32 {
+            0
+        }
+        fn running_vcpus(&self) -> u32 {
             0
         }
         fn wake_pending(&self) -> bool {

@@ -99,9 +99,9 @@ fn runs_as(owner_tid: u32) -> bool {
     azos_sched::current_proc_tid() == owner_tid
 }
 
-/// The owner's Domain key, `NONE` for a task in none (the poller is one).
+/// The owner's Domain key, `NONE` for one that is gone: every task that is there has a Domain.
 fn owner_domain(owner_tid: u32) -> u32 {
-    azos_sched::idx_for_tid(owner_tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain)
+    azos_sched::domain_of_tid(owner_tid)
 }
 
 /// Always the owner's profile. The poller reads the owner's slot. A dead owner refuses every entry.
@@ -179,7 +179,8 @@ fn op_listed(owner_tid: u32, op: u16) -> bool {
     }
 }
 
-/// The owner's Domain, never the poller's. The poller is a kernel task and is in none.
+/// The owner's Domain, never the poller's. An owner that ended since its profile was asked is held to no mask here, and the table every
+/// entry then looks its capability up in answers nothing for it.
 fn pledge_allowed(owner_tid: u32, nr: u64, bit: u8) -> bool {
     azos_sched::domain::admit(owner_domain(owner_tid), owner_tid, nr, bit)
 }
@@ -269,7 +270,7 @@ fn owner_dest(owner_tid: u32, ep: azos_abi::cap::HandleWord) -> Option<azos_ipc:
 }
 
 /// Queued, never waited. `Ok(0)` is a closed window.
-fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: u32) -> OpResult {
+fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: &dyn Fn() -> u32) -> OpResult {
     use azos_abi::cap::CapPerms;
     let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)?;
@@ -280,12 +281,13 @@ fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: u32) ->
     let mut tmp = bounce();
     let src = crate::handlers::bounce_zeroed(&mut tmp, data.len().min(BOUNCE));
     data.copy_out(src);
+    let label = label();
     let _acting = azos_ipc::endpoint::label::acting(owner_tid, label);
     socket_answer(owner_tid, fd, socket_send(ring_use(owner_tid, fd).carrying(label), src))
 }
 
 /// Straight into the window. It is kernel memory. `0` on a stream is also an empty datagram.
-fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>) -> OpResult {
+fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>, arrived: &dyn Fn(u32)) -> OpResult {
     use azos_abi::cap::CapPerms;
     crate::rt_socket::rt_ring_socket_open(owner_tid)?;
     if buf.is_empty() {
@@ -300,7 +302,7 @@ fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>) -> OpResult {
     let dst = crate::handlers::bounce_zeroed(&mut tmp, buf.len().min(BOUNCE));
     let (n, label) = socket_recv_labeled(fd, dst);
     // Never a request of its own: a pass may take several before the owner looks at the first.
-    azos_ipc::endpoint::label::read(owner_tid, label);
+    arrived(label);
     if n == -1 && socket_stream_ended(fd) {
         return Ok(Status::Eof.to_syscall_ret() as i32);
     }
@@ -367,7 +369,7 @@ fn net_accept(owner_tid: u32, cap_raw: u64) -> Option<Result<u64, i32>> {
         net_poll();
     }
     match crate::handlers::accept_into(fd, owner_tid, owner_tid, op, &under) {
-        Ok(h) => Some(Ok(crate::caps::seal_handle(owner_tid, h))),
+        Ok((h, _)) => Some(Ok(crate::caps::seal_handle(owner_tid, h))),
         Err(e) if e == errno(Status::Again) as i64 => None,
         Err(-1) => Some(Err(socket_answer(owner_tid, fd, -1).unwrap_or_else(|e| e))),
         Err(e) => Some(Err(e as i32)),
@@ -645,7 +647,7 @@ fn buf_usable(owner_tid: u32, r: u32, sink: bool) -> bool {
 
 // The table keeps the bounce buffer. The ring holds a token. Orphan free runs under the ring lock, where nothing may be freed.
 
-use azos_drv_block::blkdev::{self, RawTicket};
+use azos_drv_block::blkdev::{self, RawTicket, Unqueued};
 use azos_drv_block::registry::Disk;
 use azos_sync::SpinLock;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -653,7 +655,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 /// The smaller of the request layer and every ring's park slots. Nothing with `IORING_ASYNC` off.
 const PENDING_SLOTS: usize = if azos_limits::IORING_ASYNC {
     let layer = azos_limits::NR_CPUS * azos_limits::BLK_QUEUE_DEPTH as usize;
-    let rings = azos_limits::MAX_IO_RINGS * azos_limits::IORING_MAX_PARKED;
+    let rings = azos_limits::MAX_IO_RINGS * (azos_limits::IORING_MAX_PARKED + 1);
     if layer < rings { layer } else { rings }
 } else {
     0
@@ -711,13 +713,6 @@ const fn token_of(idx: usize, gen: u16) -> u32 {
     (gen as u32) << 16 | idx as u32
 }
 
-/// The kernel's Domain when the owner has none.
-fn owner_key(owner_tid: u32) -> u32 {
-    let key = owner_domain(owner_tid);
-    if key == azos_sched::domain::NONE { azos_devif::block::OWNER_KERNEL } else { key }
-}
-
-
 /// A real-time owner, or a real-time thread running its process's entry, never reaches the block layer: the worker that would run the entry is fair. Refused with `RtProxy` and recorded as the block layer records a real-time task's own request.
 fn block_gate(owner_tid: u32, write: bool, sector: u64) -> Result<(), i32> {
     let me = crate::denial_record::running_tid();
@@ -767,6 +762,10 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: Shared
     if due != 0 && deadline_reached(due) {
         return BlockStart::Refused(errno(Status::Deadline));
     }
+    // Before a buffer is charged and filled: the worker tries an entry that waits again and again.
+    if LIVE.load(Ordering::Acquire) as usize >= PENDING_SLOTS || !blkdev::raw_has_room(disk) {
+        return BlockStart::Full;
+    }
     // The submit may be a real-time task's own pass, so the charge is atomic.
     let Some(mut kbuf) = crate::block_host::BilledBounce::new(owner_tid, len, true) else {
         return BlockStart::Refused(errno(Status::NoMemory));
@@ -774,17 +773,21 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: Shared
     if write {
         buf.copy_out(&mut kbuf);
     }
-    let owner = owner_key(owner_tid);
+    // After the charge: an owner that is there now was there to be billed. The request of one that ended is nobody's, the kernel's least of all.
+    let owner = owner_domain(owner_tid);
+    if owner == azos_sched::domain::NONE {
+        return BlockStart::Refused(errno(Status::Refused));
+    }
     let queued = {
         let mut t = PENDING.lock_irqsave();
         match t.iter().position(|p| p.state == PState::Free) {
-            None => Err(kbuf),
+            None => Err((kbuf, Unqueued::Full)),
             Some(i) => {
                 // SAFETY: the buffer is `count * 512` bytes and moves into the
                 // slot below, where it stays until the request is collected;
                 // moving a `Vec` does not move its heap block.
                 match unsafe { blkdev::submit_raw(disk, owner, write, lba, count, kbuf.as_mut_ptr(), due) } {
-                    Err(()) => Err(kbuf),
+                    Err(why) => Err((kbuf, why)),
                     Ok(ticket) => {
                         let p = &mut t[i];
                         p.gen = p.gen.wrapping_add(1).max(1);
@@ -810,8 +813,8 @@ fn block_start(owner_tid: u32, badge: u32, write: bool, sector: u64, buf: Shared
     };
     match queued {
         Ok(token) => BlockStart::Queued(token),
-
-        Err(_unused) => BlockStart::Unqueueable,
+        Err((_unused, Unqueued::Full)) => BlockStart::Full,
+        Err((_unused, Unqueued::Never)) => BlockStart::Unqueueable,
     }
 }
 
@@ -850,9 +853,10 @@ fn block_orphan(token: u32) {
 }
 
 
-fn block_service() -> bool {
+fn block_service(held: bool) -> bool {
     if PENDING_SLOTS == 0 || LIVE.load(Ordering::Acquire) == 0 {
-        return false;
+        // No ring's request to wait for: other submitters have the slots.
+        return held && blkdev::sleep_for_room();
     }
     // One buffer per unlock. The lock is not held across the free.
     loop {
@@ -888,7 +892,8 @@ fn block_service() -> bool {
         })
     };
     let Some((idx, gen, ticket, cached, lba, count)) = next else {
-        return PENDING.lock_irqsave().iter().any(|p| matches!(p.state, PState::Queued | PState::Waiting));
+        let more = PENDING.lock_irqsave().iter().any(|p| matches!(p.state, PState::Queued | PState::Waiting));
+        return more || held && blkdev::sleep_for_room();
     };
 
     let r = blkdev::wait_raw(ticket);
@@ -918,7 +923,7 @@ fn block_service() -> bool {
         (garbage, t.iter().any(|p| matches!(p.state, PState::Queued | PState::Waiting)))
     };
     drop(garbage);
-    more
+    more || held
 }
 
 #[cfg(test)]

@@ -1866,6 +1866,22 @@ mod startup_fds {
         assert_eq!(role_of(3 + azos_abi::ushell::ROLE_GRANTS as usize), None);
     }
 
+    /// Mutants `move-list-grows`, `move-list-counts-refused`.
+    #[test]
+    fn move_list_stops_at_capacity() {
+        use azos_abi::error::Status;
+        use azos_abi::ushell::Move;
+        let mut moves = azos_linux_abi::startup::MoveList::<4>::new();
+        assert!(moves.as_slice().is_empty());
+        for handle in 1..=4 {
+            assert_eq!(moves.push(Move::handle(Role::Grant(handle as u8), handle)), Ok(()));
+        }
+        for _ in 0..2 {
+            assert_eq!(moves.push(Move::console()), Err(Status::TableFull));
+            assert_eq!(moves.as_slice().iter().map(|m| m.handle).collect::<Vec<_>>(), [1, 2, 3, 4], "the refused one changed the list");
+        }
+    }
+
     mod lx_spawn_carries_the_cwd_subtree_only {
         use super::*;
 

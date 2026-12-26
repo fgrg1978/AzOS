@@ -122,6 +122,7 @@ rt_core::fn DueSet::take	fn take(&mut self) -> ([usize; N], usize)
 rt_core::fn Refusal::code	const fn code(self) -> u8
 rt_core::fn Refusal::name	const fn name(self) -> &'static str
 rt_core::fn Refusal::status	const fn status(self) -> azos_abi::error::Status
+rt_core::fn band_lender	fn band_lender(server: usize, depth: usize, donors: impl Iterator<Item = (usize, usize, u32)>, serve...#c9b8c1fce1
 rt_core::fn call_over	const fn call_over(m: CallMeter, key: u64, limit: u64) -> bool
 rt_core::fn density_ppm	fn density_ppm(q: u64, t: u64, d: u64) -> Result<u32, Refusal>
 rt_core::fn dl_interferers	fn dl_interferers(resv: &[Interf], extra: Option<Interf>, tick: Interf) -> ([Interf; DL_ROOM], usize)
@@ -152,6 +153,7 @@ rt_core::fn tick_interferer	fn tick_interferer(cost_us: u64, freq: u64, hz: u64)
 rt_core::fn turn_limit	fn turn_limit(call_budget_us: u64, freq: u64) -> u64
 rt_core::fn unbook_once	fn unbook_once(slot_now: usize, idx: usize, load: &mut HartLoad, ppm: u32) -> bool
 rt_core::fn us_to_ticks	fn us_to_ticks(us: u64, freq: u64) -> u64
+rt_core::fn waits_on	fn waits_on(from: usize, server: usize, depth: usize, server_of: impl Fn(usize) -> Option<usize>) -> bool
 rt_core::struct Ask	struct Ask
 rt_core::struct Budget	struct Budget @opaque
 rt_core::struct CallMeter	struct CallMeter

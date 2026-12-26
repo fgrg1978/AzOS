@@ -205,7 +205,8 @@ service.
 `EFI_RNG_PROTOCOL` mixed with the one the firmware's tree has, if any, and
 `rng-seed`, where the tree has none, from other bytes of the same generator. The
 Image's SHA-256 is in `azos,image-sha256`, by which the kernel finds the slot
-that holds the same image. The firmware's framebuffer (GOP) is a
+that holds the same image, and the disk the application was loaded from is in
+`azos,boot-disk` ([storage.md](storage.md), "The boot partition"). The firmware's framebuffer (GOP) is a
 `simple-framebuffer` node. The server and desktop hardware classes build the
 application by default. The riscv64 application does the same.
 
@@ -320,6 +321,11 @@ have; the Limine paths one for a changed kernel byte (`-badkernel`) and one for 
 (`x86-pxe-badconfig`); the U-Boot path one for a changed kernel (`-badkernel`) and one for an image signed
 by a key the device tree does not hold (`-badkey`).
 
+Nothing names a disk to a kernel that came over TFTP, so a machine with none starts released, unless its TPM keeps a stop state. UEFI HTTP Boot with
+Limine is different: the loader does not tell the firmware's RAM disk from a disk, so on a machine with no disk the
+start counts as one whose disk is missing, and its actuators stay stopped ([effects.md](effects.md)). Such a machine
+boots over PXE, or with the own EFI application, which knows the RAM disk of an image with no partition table.
+
 What verifies the fetched image is the loader, because the kernel's own secure-boot gate
 (`[SECURE-BOOT]`, `crates/core/ota`) judges `KERN_A.BIN` on the FAT volume and a machine with no disk
 has none (the diskless console reads `[SECURE-BOOT] Slot A signature: unverified (no trusted signing key
@@ -364,6 +370,10 @@ Both boards run the riscv64 kernel under U-Boot, as the flat image `booti` start
 | `make vf2 BUILD_TYPE=DEV` | `kernel-vf2-dev.bin` and `disk-board-dev.img`: a development image, signed with the test key pair unless the two variables name others |
 | `make k1` | `$AZOS_OUT/build/kernel-k1.bin` and `disk-board-k1.img`, from `config/defconfigs/robot-sbc-riscv64+k1.config`, with the keys of `make vf2` |
 
+The release images, `rpi5` and `build-fleet` among them, also need a signed recovery kernel and stop without
+one: `RECOVERY_KERNEL=<file>`, with its signature in `<file>.sig`
+([update.md](update.md#slots-boot-record-and-rollback), "The recovery slot of an image").
+
 The board volume is FAT32. Its signed `CONFIG.INI` and topology are bound to the device id kept in the
 sectors past the file system (`tools/sign/device_provision.py`), and `tools/image/check_board_disk.py`
 checks that the images on it are exactly those the topology declares.
@@ -380,7 +390,7 @@ recovery slot `KERN_R.BIN` from `mmc 0:1`, tries the others in turn when one doe
 `azos.slot=a|b|r` to the kernel command line. The slots, their signature files and the boot record are in
 [update.md](update.md#slots-boot-record-and-rollback). `make flash-vf2 VF2_SD=<device>` (`make flash-k1
 K1_SD=<device>`) builds the image and, on a Linux host, mounts `<device>1`, copies the image there as
-`kernel.bin` and unmounts it; the slot script loads the image under its slot's name, `KERN_A.BIN` first.
+`kernel.bin`, with the recovery slot of the board volume, and unmounts it; the slot script loads the image under its slot's name, `KERN_A.BIN` first.
 
 **TFTP, for development images.** `tools/dev/farm/boot.cmd` replaces the slot script on a development board:
 it takes a DHCP lease, fetches `kernel.bin` from the server the lease names and boots it, unverified, with no
@@ -406,7 +416,8 @@ make host-test SUITE=<suite> [TEST_ARGS='<test runner arguments>']
 ```
 
 `<suite>` is the name of an immediate subdirectory of `tests/host/` or its path (`tests/host/<suite>`).
-`gate-tools-tests` runs Python unittest discovery and passes `TEST_ARGS` to unittest.
+`gate-tools-tests` runs every Python test file of the tools in parallel (`tools/gate/tool_tests.py`);
+`TEST_ARGS` names single files, and `TEST_ARGS=--builds` adds the one that builds images.
 
 For Rust suites, the target runs `cargo test --release` through `tools/test/host_env.sh`, which expands the gate's
 configuration for the suites (the robot cell) into `$AZOS_OUT/build/host-tests.config` and sets

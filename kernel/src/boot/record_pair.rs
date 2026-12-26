@@ -98,9 +98,9 @@ pub(crate) fn make_first_user(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; 
     first_user::make(&Paired::TopologyFloor, &Paired::Device, &RECORDS, add)
 }
 
-/// Write the first user's SSH key record. `None`: another writer holds the records.
-pub(crate) fn write_ssh_key(make: &mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush> {
-    ssh_key::write(&Paired::Device, &RECORDS, make)
+/// Let `change` write the first user's SSH key records. `None`: another writer holds the sector.
+pub(crate) fn write_ssh_key(change: &mut dyn FnMut(ssh_key::Put<'_>) -> Flush) -> Option<Flush> {
+    ssh_key::write(&Paired::Device, &RECORDS, change)
 }
 
 fn durability(flushed: Flush) -> Durability {

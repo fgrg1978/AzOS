@@ -149,7 +149,7 @@ pub enum MapError {
     Sealed,
 }
 
-/// Ranges sealed per space. The loader seals one (an image's `PT_GNU_RELRO`).
+/// Ranges sealed per space. The loader seals up to two (an image's `PT_GNU_RELRO`, and its `PT_SYSIMAGE_CALLS`).
 pub const SEALS_PER_SPACE: usize = 4;
 
 /// Page ranges no later call may change. Sealed by the loader after the image's bytes are in place, copied to a fork's child, gone with the space.

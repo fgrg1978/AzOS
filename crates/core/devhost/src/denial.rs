@@ -53,12 +53,11 @@ pub fn __clear_for_tests() {
 /// Durable bucket of a task's caller-paced records: its Domain's key, or the TID only when the task is gone.
 #[inline]
 pub fn durable_bucket(tid: u32) -> u32 {
-    let dom = azos_sched::idx_for_tid(tid).map_or(0, azos_sched::task_domain);
-    if dom != 0 { dom } else { tid }
+    azos_sched::tid_domain(tid).unwrap_or(tid)
 }
 
 pub fn receipt(tid: u32, seq: u64) -> u64 {
-    let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+    let dom = azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE);
     azos_sched::domain::hand_out(dom, tid, seq)
 }
 

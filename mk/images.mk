@@ -954,7 +954,7 @@ $(OUT_BUILD)/KERN_R.BIN:
 	@echo "[SECBOOT] recovery payload: $@ ($$(wc -c < $@ | tr -d ' ') bytes)"
 
 $(OUT_BUILD)/KERN_R.SIG: $(OUT_BUILD)/KERN_R.BIN $(TEST_PRIV_KEY)
-	python3 tools/sign/sign_ota.py $(OUT_BUILD)/KERN_R.BIN --fw-version 1 --priv $(TEST_PRIV_KEY) --out $@
+	python3 tools/sign/sign_ota.py $(OUT_BUILD)/KERN_R.BIN --recovery --fw-version 1 --priv $(TEST_PRIV_KEY) --out $@
 
 # UNFIT-SLOT fixture: slot A signed and bootable,
 # slot B present with a mathematically wrong signature.
@@ -990,7 +990,7 @@ $(OUT_BUILD)/disk-recovery.img: $(OUT_BUILD)/disk.img $(OUT_BUILD)/KERN_R.BIN $(
 	mcopy -o -i $@ $(OUT_BUILD)/KERN_R.SIG ::KERN_R.SIG
 	@echo "[DISK] FAT32 image with unsigned slot A and a SIGNED recovery slot: $@"
 
-$(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_BOUND) $(USER_ON_STAMP) \
+$(IMAGE_HASHES_X86_64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_X86_64_BOUND) $(USER_ON_STAMP_X86_64) \
                $(if $(LXRT_NEED_X86_64),$(LXRT_ELF_X86_64)) $(if $(LXVDSO_NEED_X86_64),$(LXVDSO_SO_X86_64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_X86_64))
 	@mkdir -p $(OUT_BUILD)
 	$(if $(or $(SYSIMG_ON),$(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND))),python3 tools/lint/user_entry_lint.py --image $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_X86_64) --sysimage=$(call std_image,$(SYSIMG_ELF_X86_64))) $(filter-out $(LXHELLO_ELF_X86_64),$(IMAGE_ELF_PATHS_X86_64_BOUND)))
@@ -1021,7 +1021,7 @@ $(OUT_BUILD)/disk-x86_64-vsbench.img: AUTORUN_ELF_X86_64 := /fat/VSBENCH.ELF
 $(OUT_BUILD)/disk-x86_64.img $(OUT_BUILD)/disk-x86_64-abitest.img $(OUT_BUILD)/disk-x86_64-ntest.img $(OUT_BUILD)/disk-x86_64-ntcut.img $(OUT_BUILD)/disk-x86_64-ipctest.img $(OUT_BUILD)/disk-x86_64-vsbench.img \
 $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_BUILD)/disk-x86_64-captest.img $(OUT_BUILD)/disk-x86_64-latbench.img $(OUT_BUILD)/disk-x86_64-sdktestbase.img: \
 		$(IMAGE_ELF_PATHS_X86_64) $(OUT_BUILD)/policy.gguf $(OUT_BUILD)/policy.sig $(OUT_BUILD)/behavior.mbl \
-		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(INA219_AZ_X86_64) $(VOLUME_NOTICES)
+		tools/keys/test_priv.bin $(CONFIG_SIG_TOOLS) $(INA219_AZ_X86_64) $(VOLUME_NOTICES) $(VOLUME_ON_STAMP_X86_64)
 	@mkdir -p $(OUT_BUILD)
 	dd if=/dev/zero of=$@ bs=1M count=32
 	dd if=/dev/zero of=$@ bs=512 count=$(TAIL_SECTORS) seek=65536 conv=notrunc
@@ -1068,21 +1068,21 @@ $(OUT_BUILD)/disk-x86_64-uhello.img $(OUT_BUILD)/disk-x86_64-systest.img $(OUT_B
 	mcopy -i $@ $(POWER_ELF_X86_64) ::POWER.ELF
 	mcopy -i $@ $(TRACECTL_ELF_X86_64) ::TRACECTL.ELF
 	mcopy -i $@ $(DECISD_ELF_X86_64) ::DECISD.ELF
-	$(call image_if,ACPID,mcopy -i $@ $(ACPID_ELF_X86_64) ::ACPID.ELF)
+	$(call image_if_x86_64,ACPID,mcopy -i $@ $(ACPID_ELF_X86_64) ::ACPID.ELF)
 	mcopy -i $@ $(INPUTD_ELF_X86_64) ::INPUTD.ELF
 	mcopy -i $@ $(COMPSRV_ELF_X86_64) ::COMPSRV.ELF
 	mcopy -i $@ $(LOGD_ELF_X86_64) ::LOGD.ELF
 	mcopy -i $@ $(WHY_ELF_X86_64) ::WHY.ELF
-	$(call image_if,RG,mcopy -i $@ $(RG_ELF_X86_64) ::RG.ELF)
-	$(call image_if,FD,mcopy -i $@ $(FD_ELF_X86_64) ::FD.ELF)
-	$(call image_if,KIBI,mcopy -i $@ $(KIBI_ELF_X86_64) ::KIBI.ELF)
-	$(call image_if,CAT,mcopy -i $@ $(CAT_ELF_X86_64) ::CAT.ELF)
-	$(call image_if,TRUE,mcopy -i $@ $(TRUE_ELF_X86_64) ::TRUE.ELF)
-	$(call image_if,FALSE,mcopy -i $@ $(FALSE_ELF_X86_64) ::FALSE.ELF)
-	$(call image_if,PWD,mcopy -i $@ $(PWD_ELF_X86_64) ::PWD.ELF)
-	$(call image_if,BASENAME,mcopy -i $@ $(BASENAME_ELF_X86_64) ::BASENAME.ELF)
-	$(call image_if,DIRNAME,mcopy -i $@ $(DIRNAME_ELF_X86_64) ::DIRNAME.ELF)
-	$(call image_if,UUTILS,mcopy -i $@ $(UUTILS_ELF_X86_64) ::UUTILS.ELF)
+	$(call image_if_x86_64,RG,mcopy -i $@ $(RG_ELF_X86_64) ::RG.ELF)
+	$(call image_if_x86_64,FD,mcopy -i $@ $(FD_ELF_X86_64) ::FD.ELF)
+	$(call image_if_x86_64,KIBI,mcopy -i $@ $(KIBI_ELF_X86_64) ::KIBI.ELF)
+	$(call image_if_x86_64,CAT,mcopy -i $@ $(CAT_ELF_X86_64) ::CAT.ELF)
+	$(call image_if_x86_64,TRUE,mcopy -i $@ $(TRUE_ELF_X86_64) ::TRUE.ELF)
+	$(call image_if_x86_64,FALSE,mcopy -i $@ $(FALSE_ELF_X86_64) ::FALSE.ELF)
+	$(call image_if_x86_64,PWD,mcopy -i $@ $(PWD_ELF_X86_64) ::PWD.ELF)
+	$(call image_if_x86_64,BASENAME,mcopy -i $@ $(BASENAME_ELF_X86_64) ::BASENAME.ELF)
+	$(call image_if_x86_64,DIRNAME,mcopy -i $@ $(DIRNAME_ELF_X86_64) ::DIRNAME.ELF)
+	$(call image_if_x86_64,UUTILS,mcopy -i $@ $(UUTILS_ELF_X86_64) ::UUTILS.ELF)
 	mcopy -i $@ $(INSTALL_ELF_X86_64) ::INSTALL.ELF
 	mcopy -i $@ $(PKGD_ELF_X86_64) ::PKGD.ELF
 	mcopy -i $@ $(PKG_ELF_X86_64) ::AZPKG.ELF

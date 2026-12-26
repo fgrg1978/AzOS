@@ -4,10 +4,13 @@
 
 use crate::auth::AuthKey;
 use crate::packet::{Key, Rx, Tx};
-use crate::server::{Config, Decision, Env, Server};
+use crate::policy::Door;
+use crate::server::{Config, Decision, Env, Server, SESSION_OPEN};
 use crate::wire::*;
 use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::rc::Rc;
 
 pub fn host_seed() -> [u8; 32] {
     // RFC 8032 section 7.1, test 1.
@@ -80,8 +83,10 @@ pub struct TestEnv {
     /// User and key from `probe_refused`, for an unauthorized key.
     pub probes: Vec<(Vec<u8>, [u8; 32])>,
     pub no_host_key: bool,
-    /// The kernel refuses the report of an admitted login.
-    pub refuse_admit: bool,
+    /// Why the host keeps a good login out.
+    pub refuse_admit: Option<&'static str>,
+    /// The door this connection came through, and its number there.
+    pub place: Option<(Rc<RefCell<Door>>, u32)>,
     /// The kernel gives no KEXINIT cookie.
     pub no_kex_cookie: bool,
     /// The kernel's unspent cookie, as `sign_kex` checks it.
@@ -89,6 +94,8 @@ pub struct TestEnv {
     /// Hashes the kernel signed through `sign_kex`: the session ids it witnessed.
     pub kex_signed: Vec<[u8; 32]>,
     pub host_signs: u32,
+    /// Times the kernel's login was dropped.
+    pub logins_ended: u32,
 }
 
 impl TestEnv {
@@ -106,8 +113,15 @@ impl Env for TestEnv {
         self.decisions.push(d);
     }
 
-    fn admit(&mut self, _d: &Decision) -> bool {
-        !self.refuse_admit
+    fn admit(&mut self, _d: &Decision) -> Result<(), &'static str> {
+        if self.place.as_ref().is_some_and(|(door, id)| !door.borrow_mut().enter(*id)) {
+            return Err(SESSION_OPEN);
+        }
+        self.refuse_admit.map_or(Ok(()), Err)
+    }
+
+    fn end_login(&mut self) {
+        self.logins_ended += 1;
     }
 
     fn probe_refused(&mut self, user: &[u8], key: [u8; 32]) {

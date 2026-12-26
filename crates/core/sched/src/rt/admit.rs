@@ -83,8 +83,22 @@ const BUSY_RACED: &str = "admission-raced";
 
 /// `cpu` went offline after the request chose among the online harts. Asked with [`ADMIT`] held: a CPU that stops leaves the online
 /// ones first and asks for its load under the same lock after, so one of the two sees the other.
-pub(super) fn cpu_left(cpu: usize) -> bool {
+fn cpu_left(cpu: usize) -> bool {
     cpu >= crate::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire)
+}
+
+/// What happened since the request was asked that keeps task `idx` from being booked on `cpu`: the `cause=` of its refusal. Under
+/// [`ADMIT`], between [`admit_fit`] and the booking.
+pub(super) fn overtaken(asked: &Asked, idx: usize, cpu: usize) -> Option<&'static str> {
+    if cpu_left(cpu) {
+        Some(BUSY_CPU_LEFT)
+    } else if asked.has_moved(idx) {
+        Some(BUSY_DOMAIN_CHANGED)
+    } else if (0..ncpu()).any(|c| slot_of(c, idx).is_some() || fp_slot_of(c, idx).is_some()) {
+        Some(BUSY_BOOKED)
+    } else {
+        running_elsewhere(idx, cpu).map(|_| BUSY_RUNNING_ELSEWHERE)
+    }
 }
 
 pub(super) fn raced(e: Refusal, cause: &mut &'static str) -> Refusal {

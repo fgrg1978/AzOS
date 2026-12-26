@@ -124,20 +124,6 @@ pub unsafe fn init(a1: usize, mut adopt: impl FnMut(HandleWord, Role) -> Option<
     Ok(true)
 }
 
-/// Take the vDSO base from the startup block at `a1` (0: none), before the first call: every call, an exit included, branches through the base. The copy inside `std` gives it to the program's copy too (`program`).
-///
-/// # Safety
-/// As [`init`].
-pub unsafe fn adopt_vdso(a1: usize) {
-    // SAFETY: the caller's contract.
-    azos_abi::vdso::adopt_base(unsafe { blob(a1 as u64, STARTUP_BLOCK_SIZE as u32) });
-    #[cfg(feature = "rustc-dep-of-std")]
-    // SAFETY: the caller's contract.
-    unsafe {
-        crate::program::azos_program_adopt_vdso(a1);
-    }
-}
-
 /// # Safety
 /// `ptr` and `len` name readable memory for the rest of the process, or `len` is zero.
 unsafe fn blob(ptr: u64, len: u32) -> &'static [u8] {

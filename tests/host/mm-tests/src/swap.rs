@@ -28,6 +28,8 @@
 //!   `a_segment_gone_at_the_copy_is_skipped_not_an_io_error` red.
 //! * `swap_out_storm` skipping `abort` after a failure: `a_failed_write_leaves_the_segment_where_it_was` red.
 
+use super::budget::{Granted, PageBudget, RequestRefused};
+use super::shortage_rule::{Call, Holder, Holders, Relief, Shortage, Waiter};
 use super::partition as part;
 use super::swap::{
     slots_for, swap_in, swap_out_storm, Locked, Parkable, Policy, Stop, Swap, SwapDev, SwapError, SwapRecord, SECTOR,
@@ -1028,7 +1030,7 @@ fn second_swapin_preserves_discarding_slot() {
 /// The pages of an object nobody pays for any more leave the ledgers of the Domain that stored them, in the pool and on
 /// swap, so its slot starts clean for whoever is given it. They come back all the same, and a segment that holds one is
 /// written like any other.
-/// Mutants `zpool-disown-keeps-entries`, `zpool-nobody-refuses-swap`, `zpool-nobody-asked-pinned`.
+/// Mutants `zpool-disown-keeps-pages`, `zpool-disown-keeps-entries`, `zpool-nobody-refuses-swap`, `zpool-nobody-asked-pinned`.
 #[test]
 fn disowned_pages_leave_the_dead() {
     let disk = Disk::new(SW);
@@ -1044,6 +1046,7 @@ fn disowned_pages_leave_the_dead() {
     rig.pool.borrow_mut().disown_obj(7);
     let left = books();
     assert!(left.0 != 0 && left.0 < before.0 && left.1 == 0, "only the other object is left: {left:?} of {before:?}");
+    assert_eq!(rig.pool.borrow().pages_of(1), 1, "nor are its pages counted");
     assert_eq!(rig.restore(&swap, 7, a[0]).unwrap(), page(a[0] as u32));
     assert_eq!(books(), left, "a segment that comes back is charged to nobody");
     assert!(rig.pool.borrow_mut().remove_obj(7) > 0);
@@ -1052,4 +1055,104 @@ fn disowned_pages_leave_the_dead() {
     rig.pool.borrow_mut().disown_obj(9);
     assert_eq!(rig.storm(&swap, 1).unwrap().segments, 1, "a segment with pages of nobody goes to swap");
     assert_eq!(rig.restore(&swap, 9, b[0]).unwrap(), page(b[0] as u32));
+}
+
+/// The last task of Domain 1 joined Domain 2: a page that comes back names 2 at once, and the ledgers follow in steps, in the pool
+/// and on swap, a blob two objects share included. Nothing is lost on the way, whatever is removed between two steps.
+/// Mutants `pool-payer-stays`, `pool-shared-bytes-left`, `pool-swap-bytes-left`, `pool-other-payer-discharged`.
+#[test]
+fn joined_domain_takes_pages() {
+    let disk = Disk::new(SW);
+    let rig = Rig::<P>::new(&disk);
+    let swap = rig.swap();
+    let a = rig.fill_one_segment(1, 7, 0);
+    rig.storm(&swap, 1).unwrap();
+    rig.store(1, 7, 900, 900);
+    rig.pool.borrow_mut().insert_fill(1, 7, 901, 0).unwrap();
+    assert_eq!(rig.pool.borrow_mut().dup_obj(7, 70), Ok(a.len() + 2));
+    rig.store(2, 8, 0, 1);
+    let books = |owner| {
+        let p = rig.pool.borrow();
+        (p.charged(owner), p.swap_charged(owner), p.pages_of(owner))
+    };
+    let sum = || {
+        let (l, r) = (books(1), books(2));
+        (l.0 + r.0, l.1 + r.1, l.2 + r.2)
+    };
+    let gen = rig.pool.borrow().gen_of(7, a[0]).unwrap();
+    rig.pool.borrow_mut().payer_leaves(1, 2);
+    assert_eq!(rig.pool.borrow_mut().take_back(7, a[0], gen), Some(2), "a page back before its entry was reached");
+    let (all, mut at, mut steps) = (sum(), Some(0), 0);
+    while let Some(i) = at {
+        at = rig.pool.borrow_mut().take_over(i, 4);
+        assert_eq!(sum(), all, "step {steps}");
+        steps += 1;
+        if steps == 40 {
+            break;
+        }
+    }
+    for pg in &a[1..] {
+        assert!(rig.pool.borrow_mut().remove(70, *pg), "between two steps");
+    }
+    let all = sum();
+    while let Some(i) = at {
+        at = rig.pool.borrow_mut().take_over(i, 4);
+    }
+    assert_eq!((books(1), books(2)), ((0, 0, 0), all), "the slot is as nobody ever had it");
+    assert_eq!(rig.restore(&swap, 7, a[1]).unwrap(), page(a[1] as u32));
+    assert_eq!(rig.pool.borrow().payer_now(1), 1, "the next Domain of the slot pays for itself");
+    for obj in [7, 70, 8] {
+        rig.pool.borrow_mut().remove_obj(obj);
+    }
+    assert_eq!((books(1), books(2)), ((0, 0, 0), (0, 0, 0)));
+}
+
+/// **The pool and the area are both full, and a program finds no frame.** Two Domains hold the pages stored. One asked for as many
+/// again while its own were away, the other for what it was promised. The first is the one ended, and it is refused more before it
+/// comes to that; the second loses nothing.
+/// Mutants `stored-pages-not-counted`, `promise-ignores-stored`, `short-request-accepted`.
+#[test]
+fn over_promise_pays_when_full() {
+    let disk = Disk::new(SW);
+    let rig = Rig::<P>::new(&disk);
+    let swap = rig.swap();
+    let mut stored = [0u32; 3];
+    for i in 0..SW + 3 {
+        let owner = 1 + i % 2;
+        stored[owner] += rig.fill_one_segment(owner, 10 + i as u64, 0).len() as u32;
+        if i < SW {
+            assert_eq!(rig.storm(&swap, 1).unwrap().segments, 1);
+        }
+    }
+    while rig.segments() < 4 {
+        rig.store(1, 99, u64::from(stored[1]), stored[1]);
+        stored[1] += 1;
+    }
+    assert_eq!((rig.segments(), rig.pool.borrow().swap_slots().free), (4, 0), "no room on either side");
+    let out = |owner| rig.pool.borrow().pages_of(owner);
+    assert_eq!([0, out(1), out(2)], stored, "a page on swap is its Domain's as one in the pool is");
+
+    let (greedy, honest) = (PageBudget::new(), PageBudget::new());
+    greedy.set_limit(out(1) + 5);
+    honest.set_limit(out(2) + 5);
+    assert_eq!(greedy.charge_request(out(1), true), Ok(Granted::Within));
+    assert_eq!(honest.charge_request(4, true), Ok(Granted::Within));
+    let mut watch = Shortage::new();
+    let call = Call { due: true, longest: Waiter { slot: 2, tid: 2 }, manager: false };
+    let mut look = |now| {
+        let mut h = Holders::default();
+        for (key, b) in [(2, &honest), (1, &greedy)] {
+            h.offer(key, b.used() + out(key as usize), b.over_base(|| out(key as usize), 0), false, false);
+        }
+        watch.look(now, 100, &call, false, h.worst, || None)
+    };
+    assert_eq!(look(10), Relief::Caches);
+    assert_eq!(look(110), Relief::Over(Holder { key: 1, pages: out(1) - 5 }), "the one that waits is not the one that pays");
+
+    greedy.note_short(out(1));
+    honest.note_short(out(2));
+    assert_eq!(greedy.charge_request(1, true), Err(RequestRefused::Short), "its limit has room only while its pages are away");
+    assert_eq!(honest.charge_request(1, true), Ok(Granted::Within), "the last page of its promise");
+    greedy.note_short(0);
+    assert_eq!(greedy.charge_request(1, true), Ok(Granted::Within), "with memory again nothing is refused");
 }

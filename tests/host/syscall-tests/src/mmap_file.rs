@@ -62,6 +62,11 @@ struct Backing;
 
 impl PageBacking for Backing {
     fn read_page(&self, key: &PageKey, off: u64, dst: &mut [u8]) -> Result<usize, PageIoError> {
+        if let Some(obj) = *RENAMED_BY_READS.lock().unwrap() {
+            let mut next = *key;
+            next.0[1] = next.0[1].wrapping_add(1);
+            azos_mm::memobj::memobj_paged_rekey_ref(obj, next);
+        }
         let f = &FILES[key.0[0] as usize];
         f.reads.lock().unwrap().push((off, dst.len()));
         let d = f.data.lock().unwrap();
@@ -101,6 +106,9 @@ static BACKING: Backing = Backing;
 
 /// The device refuses every write while set.
 static REFUSE_WRITES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// While set, this object's file changes its name under every read: no page of it stays.
+static RENAMED_BY_READS: Mutex<Option<u32>> = Mutex::new(None);
 
 /// What a sibling thread does while the next write waits for the device.
 static AT_WRITE: Mutex<Option<fn()>> = Mutex::new(None);
@@ -306,6 +314,54 @@ fn renamed_file_is_mapped_again() {
     let va = mmap_ok(&a, fa, 2 * PAGE_SIZE, 0, RW, SHARED);
     fault(&a, va + PAGE_SIZE);
     assert_eq!((FILES[0].reads.lock().unwrap().len(), FILES[1].reads.lock().unwrap().len()), (0, 1));
+    drop(a);
+    clean();
+}
+
+/// A page table the Domain's own limit refuses is that Domain's affair: with frames free the fault says so, and does not pass for a
+/// machine without memory. Mutant `table-refusal-is-dry`.
+#[test]
+fn refused_table_is_own_limit() {
+    use azos_mm::vmm::{handle_user_fault, Access, UserFault};
+    let _g = serial();
+    clean();
+    fill_file(0, PAGE_SIZE);
+    let a = task(7104, 54);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
+    azos_sched::shim_charge_tables(true);
+    azos_sched::shim_set_table_kmem_kib(1);
+    let refused = handle_user_fault(azos_sched::shim_space(a.pt), va, Access::Read);
+    let free = azos_mm::pmm::alloc_page().map(azos_mm::pmm::free_page).is_ok();
+    azos_sched::shim_set_table_kmem_kib(0);
+    azos_sched::shim_charge_tables(false);
+    let served = handle_user_fault(azos_sched::shim_space(a.pt), va, Access::Read);
+    assert!(free, "the machine has frames");
+    assert_eq!(refused, UserFault::OverLimit);
+    assert_eq!(served, UserFault::Resolved, "with room for the table the page is there");
+    drop(a);
+    clean();
+}
+
+/// A page that never stays long enough to be mapped is no want of a frame: the fault tries a few times and says which it is.
+/// Mutants `moving-page-is-dry`, `moving-page-tried-once`.
+#[test]
+fn moving_page_is_no_shortage() {
+    use azos_mm::vmm::{handle_user_fault, Access, UserFault};
+    let _g = serial();
+    clean();
+    fill_file(0, PAGE_SIZE);
+    let a = task(7105, 55);
+    let fa = open_as(&a, b'A', READ_WRITE);
+    let va = mmap_ok(&a, fa, PAGE_SIZE, 0, RW, SHARED);
+    *RENAMED_BY_READS.lock().unwrap() = Some(obj_at(&a, va));
+    let moving = handle_user_fault(azos_sched::shim_space(a.pt), va, Access::Read);
+    *RENAMED_BY_READS.lock().unwrap() = None;
+    let reads = FILES[0].reads.lock().unwrap().len();
+    let served = handle_user_fault(azos_sched::shim_space(a.pt), va, Access::Read);
+    assert_eq!(moving, UserFault::Busy);
+    assert!(reads > 4, "the fault gave up after one round of {reads} reads");
+    assert_eq!(served, UserFault::Resolved);
     drop(a);
     clean();
 }
@@ -530,7 +586,7 @@ fn a_mapping_across_windows_is_one_range_of_two_objects() {
 /// under the other mapper (`pager::unmap_shared`).
 ///
 /// Canary `mm-rmap-missing-canary`: the end leaves the leaves and the sweep
-/// frees the cache's frame.
+/// offers the cache's frame.
 #[test]
 fn a_shared_file_mapping_ends_with_its_space() {
     let _g = serial();
@@ -551,9 +607,11 @@ fn a_shared_file_mapping_ends_with_its_space() {
     assert_eq!(azos_ipc::memobj::memobj_page_phys_ref(obj, 3), Ok(Some(fr)), "the mapping starts at the object's page 2");
     assert_eq!(&page_bytes(fr)[..4], &bytes_of(0)[3 * PAGE_SIZE..3 * PAGE_SIZE + 4]);
 
+    let bad = azos_mm::pmm::bad_frees();
     azos_sched::set_current_user_pt(0);
     azos_sched::shim_end_space(a.pt);
     azos_sched::set_current_user_pt(b.pt);
+    assert_eq!(azos_mm::pmm::bad_frees(), bad, "the sweep offered the cache's frame");
     assert_eq!(azos_ipc::memobj::memobj_page_phys_ref(obj, 3), Ok(Some(fr)), "the cache still holds the page");
     assert_eq!(frame(&b, vb + PAGE_SIZE), fr, "the other mapper still maps it");
     assert_eq!(&page_bytes(fr)[..4], &bytes_of(0)[3 * PAGE_SIZE..3 * PAGE_SIZE + 4], "and it was not freed under it");

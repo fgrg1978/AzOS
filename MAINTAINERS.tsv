@@ -179,6 +179,7 @@ kernel/src/tasks/capsweep.rs	caps-syscall
 tools/gate/rows/caps-syscall.{sh,tsv,d/**}	caps-syscall
 tools/gate/ci/area/caps-syscall.sh	caps-syscall
 tools/lint/areas/caps-syscall/**	caps-syscall
+tools/lint/tid_domain_lint*	caps-syscall
 tools/lint/req_trace.py	certification
 tools/lint/areas/certification/**	certification
 tools/lint/test_table*	certification
@@ -200,7 +201,7 @@ tools/lint/handle_cast*	core-abi
 crates/core/{crypto,seclog}/**	crypto-ota
 kernel/src/boot/{entropy,entropy_pool,keys,seal,seclog}.rs	crypto-ota
 kernel/src/boot/seclog/**	crypto-ota
-kernel/src/boot/{measure,accounts,identity,record_pair}.rs	crypto-ota
+kernel/src/boot/{measure,accounts,identity,record_pair,floor_loss,seed_hold}.rs	crypto-ota
 crates/core/syscall/src/{entropy,keys,link_key}.rs	crypto-ota
 userspace/services/{logd,logind}/**	crypto-ota
 tests/host/{crypto,aead-link,seclog,logind}-tests/**	crypto-ota
@@ -287,9 +288,12 @@ tools/image/make_ext4_fixture.py	fs-ext4
 tools/gate/rows/fs-ext4.{sh,tsv,d/**}	fs-ext4
 tools/lint/areas/fs-ext4/**	fs-ext4
 crates/fs/src/fat32.rs	fs-fat
+crates/fs/src/fat32_check.rs	fs-fat
 crates/fs/src/fat32_replay.rs	fs-fat
 crates/fs/src/fat32_writeback.rs	fs-fat
 crates/fs/src/fat32_remap.rs	fs-fat
+crates/fs/src/fat32_unsaved.rs	fs-fat
+crates/fs/src/fat32_verdict.rs	fs-fat
 tools/gate/rows/fs-fat.{sh,tsv,d/**}	fs-fat
 tools/lint/areas/fs-fat/**	fs-fat
 crates/fs/**	fs
@@ -479,11 +483,12 @@ tools/dev/ota_send.py	ota-pkg
 tools/image/azpkg*	ota-pkg
 tools/sign/{sign_ota,gen_config_sig,corrupt_sig}.py	ota-pkg
 tools/sign/{test_sign_ota_epoch,test_sign_topology_size}.py	ota-pkg
-tools/sign/tpm_approval.py	ota-pkg
+tools/sign/{tpm_approval,recovery_slot}.py	ota-pkg
 tools/image/mk_ucode.py	ota-pkg
 tools/gate/rows/ota-pkg.{sh,tsv,d/**}	ota-pkg
 tools/gate/ci/area/ota-pkg.sh	ota-pkg
 tools/lint/areas/ota-pkg/**	ota-pkg
+kernel/src/boot/dma/hw/cost.rs	pci-virtio
 kernel/src/boot/dma/hw/ir.rs	pci-virtio
 crates/drivers/{virtio,virtio-pci,virtio-proto,virtio-rng}/**	pci-virtio
 crates/drivers/{pci,iommu,dma}/**	pci-virtio
@@ -500,6 +505,7 @@ crates/drivers/base/src/platform.rs	platform
 crates/drivers/{thermal,power}/**	platform
 crates/core/energy/**	platform
 kernel/src/boot/{board,soc,thermal,energy,fan,dt_tree,dt_ram,dt_source,dtb_placement,refusal_codes}.rs	platform
+kernel/src/boot/suspend_ktests.rs	platform
 config/defconfigs/**	platform
 config/axes/Kconfig.hwclass	platform
 config/fragments/**	platform

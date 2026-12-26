@@ -116,4 +116,7 @@ lists them). A victim is its place in that list, never an id a task chose.
 
 The kernel's own last resort for a Domain the service did not end is the kernel's (`Documentation/memory.md`,
 "The kernel's last resort"): a trim or a stop the service makes counts as its act, and a service that stays
-silent for `PRESSURE_SERVICE_DEADLINE_MS` while a listed Domain is critical is overruled.
+silent for `PRESSURE_SERVICE_DEADLINE_MS` while a listed Domain is critical is overruled. The service has no part when a
+program finds no frame at all, and the list has: the kernel ends the Domain furthest past its declared base, and when
+nobody is, the first Domain of the list that runs (the same page, "No frame for a page a program may use"). A Domain the
+service stopped is waited for by both rules before they end another.

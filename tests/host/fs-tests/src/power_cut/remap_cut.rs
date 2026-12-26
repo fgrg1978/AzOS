@@ -55,6 +55,67 @@ fn sector_move_cut_keeps_file() {
     }
 }
 
+/// A cluster of two sectors. An earlier mount lost the second, and now a write into the first fails: the cluster moves with the new bytes.
+/// The device and the cache hold a deleted file's bytes in the new place of the lost sector, and no read shows them, while mounted or
+/// after any cut. The first sector reads after every cut, but where the medium's list says that it was not saved.
+///
+/// **Mutants** `fat-lost-neighbour-holds-the-move`, `fat-lost-neighbour-unnoted`, `fat-lost-neighbour-listed-late`,
+/// `fat-new-place-keeps-old-lines`.
+#[test]
+fn lost_neighbour_moves_unread() {
+    const GONE: [u8; 11] = *b"GONE    DAT";
+    let _g = serial();
+    let g = Geom { spc: 2, ..Geom::default() };
+    let mut img = build(&g);
+    set_fat(&mut img, &g, 2, 0x0FFF_FFFF);
+    remount(img);
+    assert_eq!(crate::root_io::write_file(&N83, &[5; 2 * SECTOR]), Ok(()));
+    assert_eq!(fat32::fat32_sync(), Ok(()));
+    let mut img = disk_durable_image();
+    let (was, _) = dirent(&img, &N83).expect("REC is there");
+    crate::fat_losses::plant_unsaved(&mut img, &[cluster_sector(&g, was) + 1]);
+    remount(img);
+
+    assert_eq!(crate::root_io::write_file(&GONE, b"x"), Ok(()));
+    let gone = fat32::FAT32_FS.key_for(b"GONE.DAT").expect("a legal name");
+    assert_eq!(fat32::FAT32_FS.write_at(&gone, 0, &[b'X'; 2 * SECTOR]), Ok(2 * SECTOR));
+    assert_eq!(fat32::fat32_sync(), Ok(()));
+    let (free, _) = dirent(&disk_durable_image(), &GONE).expect("GONE is there");
+    assert!(fat32::FAT32_FS.unlink(&gone).is_ok());
+    for _ in 0..3 { assert_eq!(fat32::fat32_sync(), Ok(())); }
+    let pristine = disk_durable_image();
+    assert_eq!(fat(&pristine, free) & 0x0FFF_FFFF, 0, "precondition: the deleted file's cluster is free");
+    let place = cluster_sector(&g, free) + 1;
+    assert_eq!(pristine[place * SECTOR..][..SECTOR], [b'X'; SECTOR], "precondition: and holds its bytes");
+    let _ = disk_take_log();
+
+    disk_write_fail_sector(cluster_sector(&g, was) as u64, 0);
+    assert_eq!(fat32::FAT32_FS.write_at(&key(), 0, &[7; SECTOR]), Ok(SECTOR));
+    assert!(fat32::fat32_sync().is_err(), "the failed write is told");
+    disk_write_fail_clear();
+    let log = disk_take_log();
+    let read = |at: usize| {
+        let mut back = [0u8; SECTOR];
+        fat32::FAT32_FS.read_at(&key(), at as u64, &mut back).map(|_| back[0])
+    };
+    let last = disk_durable_image();
+    assert_eq!(dirent(&last, &N83), Some((free, 2 * SECTOR as u32)), "the cluster moved");
+    assert_eq!(fat(&last, was), BAD);
+    assert_eq!((read(0), read(SECTOR).is_err()), (Ok(7), true), "the new bytes, and the lost sector");
+    let mut told = Vec::new();
+    fat32::fat32_unsaved(|path, sector| told.push((path.map(String::from), sector)));
+    assert_eq!(told, [(Some("/REC.DAT".to_string()), place as u64)]);
+    assert_eq!(fat32::fat32_unmount(fat32::Volume::assume_mounted()), Ok(()), "every byte of this mount is saved");
+
+    for (k, mask, img) in crash_states(&pristine, &log) {
+        let told = crate::fat_losses::listed(&img).contains(&(cluster_sector(&g, was) as u64));
+        remount(img);
+        assert!(read(SECTOR).is_err(), "cut in epoch {k} subset {mask:#b}: the lost sector reads");
+        let first = read(0);
+        assert!(matches!(first, Ok(5 | 7)) || (told && first.is_err()), "cut in epoch {k} subset {mask:#b}, listed {told}: {first:?}");
+    }
+}
+
 fn delete() -> bool { fat32::FAT32_FS.unlink(&key()).is_ok() }
 fn empty() -> bool { fat32::FAT32_FS.truncate(&key(), 0).is_ok() }
 fn shorten() -> bool { fat32::FAT32_FS.truncate(&key(), SECTOR as u64).is_ok() }

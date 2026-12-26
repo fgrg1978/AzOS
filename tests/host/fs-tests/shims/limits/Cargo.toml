@@ -9,6 +9,8 @@ description = "Host stand-in for the generated `azos_limits` constants that crat
 [features]
 # Kconfig BLK_FUA off (fs-tests' `blk-fua-off` cell).
 blk-fua-off = []
+# Kconfig FS_CHECK_FAILED_REFUSE on (fs-tests' `check-failed-refuse` cell).
+check-failed-refuse = []
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

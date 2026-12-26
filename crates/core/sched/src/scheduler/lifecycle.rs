@@ -362,17 +362,16 @@ pub(super) fn try_task_create_in_state(
                     // The new TID under the slot lock: a priority write for the previous occupant lands before the reset or finds the new TID and does nothing (`TaskDonation::holds`).
                     let dc = TaskDonation::new(idx, 0);
                     crate::donation::DonationCell::lock(&dc);
-                    // Before the TID is published, so whoever resolves it (`idx_for_tid`) finds the domain in place.
+                    // Before the TID is published, so whoever resolves it (`idx_for_tid`) finds the domain and the name in place.
                     task.mem.reset();
                     task.domain.store(dom.unwrap_or(crate::domain::NONE), Ordering::Relaxed);
                     task.syscall_filter.store(&init.syscall_filter.unwrap_or_else(SyscallFilter::disabled));
-                    task.publish_tid(tid);
-                    TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(idx as u16, Ordering::Relaxed);
-
                     let name_bytes = name.as_bytes();
                     let len = name_bytes.len().min(31);
                     task.name[..len].copy_from_slice(&name_bytes[..len]);
                     task.name[len] = 0;
+                    task.publish_tid(tid);
+                    TID_SLOT[tid as usize & (TID_SLOT_LEN - 1)].store(idx as u16, Ordering::Relaxed);
 
                     task.priority.store(priority, Ordering::Relaxed);
                     task.base_priority.store(priority, Ordering::Relaxed);
@@ -530,13 +529,9 @@ pub(super) fn try_task_create_in_state(
 
 /// Destroy address spaces recovered from an exiting task ([`release_address_space_at_exit`]) or a reused slot, only for tables no hart can still hold in satp or TLB. Goes through `process::destroy_user_address_space`, which spares the frames of shared and physical-range mappings (owned by the shm registry or the hardware).
 /// `books`: the exiting task's Domain, or the kernel's for a slot whose last task left none behind.
-fn reclaim_stale_spaces(space: Option<azos_mm::aspace::SpaceRef>, exec_old: Option<azos_mm::aspace::SpaceRef>, books: azos_mm::pmm::Books) {
-    if let Some(r) = space {
-        crate::process::destroy_user_address_space(r, books);
-    }
-    if let Some(r) = exec_old {
-        crate::process::destroy_user_address_space(r, books);
-    }
+/// Of each of the two, what it held if its teardown was refused.
+fn reclaim_stale_spaces(space: Option<azos_mm::aspace::SpaceRef>, exec_old: Option<azos_mm::aspace::SpaceRef>, books: azos_mm::pmm::Books) -> [Option<azos_mm::space_bill::Left>; 2] {
+    [space, exec_old].map(|s| s.and_then(|r| crate::process::destroy_user_address_space(r, books)))
 }
 
 /// Create a kernel task, auto-assigned to the CPU where a task of this priority will get dispatched ([`find_best_cpu`]). Returns the pool index.
@@ -654,7 +649,13 @@ unsafe fn release_address_space_at_exit(idx: usize) {
 
     // Step 3.
     EXIT_TEARDOWNS.fetch_add(1, Ordering::Relaxed);
-    reclaim_stale_spaces(space, exec_old, azos_mm::pmm::Books::of(Some(task.domain())));
+    // Taken while the space is one, given back once its frames are free. An exec already gave back the bill of `exec_old`.
+    let left = space.map(|s| s.bill().take());
+    let [refused, old_refused] = reclaim_stale_spaces(space, exec_old, azos_mm::pmm::Books::of(Some(task.domain())));
+    super::space_bill::torn_down(task.domain(), left, refused.is_some());
+    if let Some(held) = old_refused {
+        super::space_bill::charge_again(|| task.domain(), held);
+    }
 }
 
 /// Address spaces torn down on the exit path ([`release_address_space_at_exit`]).
@@ -1312,15 +1313,18 @@ pub(super) static TASK_EXITING: [core::sync::atomic::AtomicBool; MAX_TASKS] =
 /// What the task's exit was told when it counted itself out of its Domain ([`crate::domain::depart`]): one answer per exit, read by everything that goes with the Domain's last member and given back at its `leave`.
 pub(super) static DOMAIN_DEPART: [core::sync::atomic::AtomicU8; MAX_TASKS] =
     [const { core::sync::atomic::AtomicU8::new(DEPART_NONE) }; MAX_TASKS];
-pub(super) const DEPART_NONE: u8 = 0;
-pub(super) const DEPART_SHARED: u8 = 1;
-pub(super) const DEPART_LAST: u8 = 2;
+pub(super) use crate::domain::{DEPART_NONE, DEPART_SHARED};
 
 /// Count the exiting task in slot `idx` out of its Domain, before its exit hook: `true` when it is the Domain's last member.
 fn depart_domain(idx: usize) -> bool {
-    let last = crate::domain::depart(task_domain(idx));
-    DOMAIN_DEPART[idx].store(if last { DEPART_LAST } else { DEPART_SHARED }, Ordering::Release);
-    last
+    crate::domain::depart_once(&DOMAIN_DEPART[idx], || {
+        // Only a live update moves a task that runs: without one there is nothing to wait for.
+        if cfg!(feature = "driver-swap") {
+            crate::domain::depart_from(|| task_domain(idx))
+        } else {
+            crate::domain::depart(task_domain(idx))
+        }
+    })
 }
 
 /// The exiting task in slot `idx` leaves its Domain (it departed first).
@@ -1705,10 +1709,9 @@ pub fn has_reapable_child(parent: u32) -> bool {
 
 /// The parent of live task `tid`, 0 when it has none or is gone.
 pub fn parent_of_tid(tid: u32) -> u32 {
-    match idx_for_tid(tid) {
-        Some(idx) => PARENT_TID[idx].load(Ordering::Relaxed),
-        None => 0,
-    }
+    idx_for_tid(tid)
+        .and_then(|idx| crate::tid_scan::read_held(&Pool, idx, tid, |i| PARENT_TID[i].load(Ordering::Relaxed)))
+        .unwrap_or(0)
 }
 
 /// Is `caller` an ancestor of live task `target` (at most `stop_policy::MAX_ANCESTRY` steps up)?

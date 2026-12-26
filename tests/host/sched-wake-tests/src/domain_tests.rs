@@ -108,7 +108,7 @@ fn a_new_domain_starts_from_nothing() {
     let a = domain::create().unwrap();
     domain::set_limit(a, 50);
     domain::set_mem_locked(a, true);
-    domain::set_owner_root(a, 7);
+    domain::begin_login(a, 7, domain::LoginOrigin::Console);
     domain::set_partition(a, 3);
     domain::set_measurement(a, [0xAB; 32]);
     assert_eq!(domain::charge(a, 10), Some(10));
@@ -121,8 +121,8 @@ fn a_new_domain_starts_from_nothing() {
     assert!(!domain::mem_locked(b), "no memory policy inherited");
     let i = domain::info(b).unwrap();
     assert_eq!(
-        (i.live, i.owner_root, i.partition_id, i.measurement),
-        (1, 0, 0, [0; 32]),
+        (i.live, i.owner_root, i.console_login, i.partition_id, i.measurement),
+        (1, 0, false, 0, [0; 32]),
         "no identity inherited"
     );
     assert_eq!(domain::charge(b, 1), Some(1), "nothing of the old domain is carried into the new one");
@@ -133,7 +133,7 @@ fn a_new_domain_starts_from_nothing() {
 fn the_hook_fields_are_kept() {
     let _s = serial();
     let k = domain::create().unwrap();
-    domain::set_owner_root(k, 0xD10);
+    domain::begin_login(k, 0xD10, domain::LoginOrigin::Console);
     domain::set_partition(k, 9);
     domain::set_measurement(k, [7; 32]);
     let i = domain::info(k).unwrap();
@@ -340,7 +340,7 @@ fn the_generation_fills_spare_bits() {
 fn the_user_root_is_inherited_down_a_subtree_and_nowhere_else() {
     let _s = serial();
     let session = domain::create().unwrap();
-    assert!(domain::set_owner_root(session, 4242));
+    assert!(domain::begin_login(session, 4242, domain::LoginOrigin::Console));
     let job = domain::create_child(session).unwrap();
     let grandjob = domain::create_child(job).unwrap();
     assert_eq!(domain::info(job).unwrap().owner_root, 4242, "a job of the session is the user's");
@@ -349,21 +349,32 @@ fn the_user_root_is_inherited_down_a_subtree_and_nowhere_else() {
     assert_eq!(domain::info(other).unwrap().owner_root, 0, "a root Domain is the system's");
     assert_eq!(domain::info(session).unwrap().owner_root, 4242);
     // Narrowing the root of a Domain does not reach back to its parent.
-    assert!(domain::set_owner_root(grandjob, 7));
+    assert!(domain::begin_login(grandjob, 7, domain::LoginOrigin::Console));
     assert_eq!(domain::info(job).unwrap().owner_root, 4242);
     free_all(grandjob);
     free_all(job);
     free_all(session);
-    assert!(!domain::set_owner_root(session, 1), "a dead key names no domain");
+    assert!(!domain::begin_login(session, 1, domain::LoginOrigin::Console), "a dead key names no domain");
     let reused = domain::create().unwrap();
     assert_eq!(domain::info(reused).unwrap().owner_root, 0, "a reused slot is not the old user's");
     free_all(reused);
     free_all(other);
 }
 
+const ME: u32 = 11;
+
+/// `task` arms a grant for `root` in `key` at second 0.
+fn arm(key: domain::Key, task: u32, root: u64, until_s: u64) -> bool {
+    domain::arm_login_grant(key, domain::LoginGrant { task, root, origin: domain::LoginOrigin::Console, until_s }, 0)
+}
+
+fn take(key: domain::Key, task: u32, now_s: u64) -> Option<u64> {
+    domain::take_login_grant(key, task, now_s).map(|g| g.root)
+}
+
 /// Console login: the grant `login` arms is spent by one spawn and by nobody
-/// else, lapses with time, is replaced and not stacked, and a reused slot does
-/// not inherit the old Domain's.
+/// else, lapses with time, is replaced by its own task and not stacked, and a
+/// reused slot does not inherit the old Domain's.
 ///
 /// **Canary.** Delete the expiry filter in `take_login_grant`: the lapsed
 /// grant is honoured and the third assertion fails. Delete the `take()`: the
@@ -372,29 +383,31 @@ fn the_user_root_is_inherited_down_a_subtree_and_nowhere_else() {
 fn a_login_grant_is_spent_once_lapses_and_is_not_inherited() {
     let _s = serial();
     let d = domain::create().unwrap();
-    assert_eq!(domain::take_login_grant(d, 0), None, "nothing armed, nothing to spend");
-    assert!(domain::arm_login_grant(d, 7, 100));
-    assert_eq!(domain::take_login_grant(d, 50), Some(7));
-    assert_eq!(domain::take_login_grant(d, 50), None, "one credential, one session");
-    assert!(domain::arm_login_grant(d, 7, 100));
-    assert_eq!(domain::take_login_grant(d, 101), None, "a lapsed grant admits nobody");
-    assert_eq!(domain::take_login_grant(d, 50), None, "and is not kept for a later look");
-    assert!(domain::arm_login_grant(d, 1, 100));
-    assert!(domain::arm_login_grant(d, 2, 100));
-    assert_eq!(domain::take_login_grant(d, 0), Some(2), "the last credential replaces the first");
-    assert_eq!(domain::take_login_grant(d, 0), None);
+    assert_eq!(take(d, ME, 0), None, "nothing armed, nothing to spend");
+    assert!(arm(d, ME, 7, 100));
+    assert_eq!(take(d, ME, 50), Some(7));
+    assert_eq!(take(d, ME, 50), None, "one credential, one session");
+    assert!(arm(d, ME, 7, 100));
+    assert_eq!(take(d, ME, 101), None, "a lapsed grant admits nobody");
+    assert_eq!(take(d, ME, 50), None, "and is not kept for a later look");
+    assert!(arm(d, ME, 1, 100));
+    assert!(arm(d, ME, 2, 100));
+    assert!(!arm(d, ME + 1, 3, 100), "another task's credential does not");
+    assert_eq!(take(d, ME + 1, 0), None, "nor may it spend this one");
+    assert_eq!(take(d, ME, 0), Some(2), "the last credential replaces the first");
+    assert_eq!(take(d, ME, 0), None);
     // The system's own session is root 0 and is a grant like any other.
-    assert!(domain::arm_login_grant(d, 0, 10));
-    assert_eq!(domain::take_login_grant(d, 0), Some(0));
+    assert!(arm(d, ME, 0, 10));
+    assert_eq!(take(d, ME, 0), Some(0));
     // A child Domain starts without the parent's grant.
-    assert!(domain::arm_login_grant(d, 9, 100));
+    assert!(arm(d, ME, 9, 100));
     let child = domain::create_child(d).unwrap();
-    assert_eq!(domain::take_login_grant(child, 0), None);
+    assert_eq!(take(child, ME, 0), None);
     free_all(child);
     free_all(d);
-    assert!(!domain::arm_login_grant(d, 1, 1), "a dead key names no domain");
+    assert!(!arm(d, ME, 1, 1), "a dead key names no domain");
     let reused = domain::create().unwrap();
-    assert_eq!(domain::take_login_grant(reused, 0), None, "a reused slot is not the old Domain's");
+    assert_eq!(take(reused, ME, 0), None, "a reused slot is not the old Domain's");
     free_all(reused);
 }
 
@@ -787,7 +800,7 @@ fn a_login_grant_is_spent_once_under_concurrent_takers() {
         for _ in 0..3 {
             sc.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    if domain::take_login_grant(k, 50) == Some(7) {
+                    if take(k, ME, 50) == Some(7) {
                         sessions.fetch_add(1, Ordering::SeqCst);
                     }
                     std::thread::yield_now();
@@ -796,7 +809,7 @@ fn a_login_grant_is_spent_once_under_concurrent_takers() {
         }
         let t0 = std::time::Instant::now();
         for n in 1..=ARMS {
-            assert!(domain::arm_login_grant(k, 7, 100));
+            assert!(arm(k, ME, 7, 100));
             while sessions.load(Ordering::SeqCst) < n && t0.elapsed().as_secs() < 20 {
                 std::thread::yield_now();
             }
@@ -804,10 +817,10 @@ fn a_login_grant_is_spent_once_under_concurrent_takers() {
         done.store(true, Ordering::Relaxed);
     });
     assert_eq!(sessions.load(Ordering::SeqCst), ARMS, "every grant admits one session, no more");
-    assert_eq!(domain::take_login_grant(k, 50), None, "spent");
-    assert!(domain::arm_login_grant(k, 7, 10));
-    assert_eq!(domain::take_login_grant(k, 11), None, "a lapsed grant admits nobody");
-    assert_eq!(domain::take_login_grant(k, 5), None, "and is gone either way");
+    assert_eq!(take(k, ME, 50), None, "spent");
+    assert!(arm(k, ME, 7, 10));
+    assert_eq!(take(k, ME, 11), None, "a lapsed grant admits nobody");
+    assert_eq!(take(k, ME, 5), None, "and is gone either way");
     free_all(k);
 }
 
@@ -844,6 +857,27 @@ fn a_growth_and_a_refusal_at_the_ceiling_leave_a_record() {
     assert!(matches!(domain::charge_request(k, 4, true), Some(Err(azos_mm::budget::RequestRefused::Ceiling))));
     let (a, r) = (azos_decision::Verdict::Admit as u8, azos_decision::Verdict::Refuse as u8);
     assert_eq!(grow_records(k, before), vec![(a, [2, 10, 12]), (r, [1, 10, 12]), (r, [4, 10, 12])]);
+    free_all(k);
+}
+
+/// A grant within the limit that takes the Domain past its base with its stored pages counted leaves one record, not one a request.
+/// Mutant `stored-crossing-unrecorded`.
+#[test]
+fn crossing_the_base_is_recorded() {
+    let _s = serial();
+    let k = domain::create().expect("a free domain");
+    domain::set_limit(k, 100);
+    let before = azos_decision::total();
+    let grant = |pages: u32, stored: u32| {
+        let Some(Ok((_, used))) = domain::charge_request(k, pages, false) else { panic!("within the limit") };
+        domain::note_grant(k, pages, used, stored);
+    };
+    grant(40, 0);
+    grant(20, 40);
+    assert!(grow_records(k, before).is_empty(), "60 and 40 stored are its base");
+    grant(10, 40);
+    grant(10, 40);
+    assert_eq!(grow_records(k, before), vec![(azos_decision::Verdict::Admit as u8, [40 << 32 | 10, 100, 0])]);
     free_all(k);
 }
 
@@ -958,7 +992,15 @@ fn an_image_that_does_not_fit_beside_the_objects_is_refused_at_admission() {
 
 static OBJECTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// A Domain a live update joins, while it holds the objects' lock, just before the exec's hook gets it.
+static JOINED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn retained(_: Key, sink: &mut dyn FnMut(u32)) {
+    let peer = JOINED.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if peer != 0 {
+        assert!(domain::join(peer) && domain::charge(peer, 5).is_some());
+        assert!(kmem_charge_atomic(peer, KmemClass::PageTable, 4096));
+    }
     sink(OBJECTS.load(std::sync::atomic::Ordering::SeqCst))
 }
 
@@ -966,6 +1008,20 @@ fn retained(_: Key, sink: &mut dyn FnMut(u32)) {
 fn retained_hook_once() {
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| domain::set_retained_hook(retained));
+}
+
+/// An exec that began alone in its Domain finds the successor a live update joined meanwhile, and leaves its charge.
+#[test]
+fn exec_sees_late_peer() {
+    retained_hook_once();
+    let _s = serial();
+    let k = domain::create().expect("a free domain");
+    assert!(domain::charge(k, 4).is_some());
+    assert!(kmem_charge_atomic(k, KmemClass::PageTable, 8192));
+    JOINED.store(k, std::sync::atomic::Ordering::SeqCst);
+    domain::leave_image(k, 4, 8192);
+    assert_eq!((domain::used_limit(k).0, kmem_used_limit(k, KmemClass::PageTable).2), (5, 4096));
+    free_all(k);
 }
 
 /// **A fresh task's reset does not walk the objects.** A fork's or spawn's

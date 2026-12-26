@@ -124,7 +124,7 @@ pub(super) fn claim_ring_ref(caller_tid: u32, r: u32, worker: bool) -> Result<Re
     }
     // The pass in flight may have read `sq_tail` already, and the owner is not told when it ends: often it is the
     // worker's own, posting a completion.
-    let (tail, unread) = published(st);
+    let (tail, unread, _) = published(st);
     if tail != SQ_HEAD[i].load(Ordering::Acquire) && unread >= geometry_of(i).cq_entries {
         return Err(IoRingCapError::CqFull);
     }
@@ -204,13 +204,7 @@ fn release_slot(ring_id: u32, started: Option<(u32, u32)>, completed: bool) {
         waited_for = core::mem::take(&mut state.kick_on_release);
         kick = (waited_for && debt == Debt::Left).then_some(state.owner_task as u32);
         if state.orphaned {
-            let (phys, pages) = (state.phys_addr, state.pages);
-            uncharge_owner(state);
-            drain = Some(vacate_resources(state));
-            // The slot becomes reusable here, so this is where its generation is
-            // cleared (`empty()`), not at the owner's exit.
-            *state = IoRingState::empty();
-            free_ring(phys, pages);
+            drain = finish_orphan(state);
             orphan_poller = started.map_or(0, |(t, _)| t);
         } else {
             if let Some((tid, idle_ms)) = started {

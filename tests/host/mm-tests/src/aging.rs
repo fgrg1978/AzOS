@@ -4,7 +4,8 @@
 
 use super::aging::{chunks_for, AgeTable, Chunk, Cursor, FIRST_IDLE, FLOOR, OLDEST, WINDOW};
 use super::budget::PageBudget;
-use super::zpool::{run_storm, Backing, Codec, Error, Packed, Pool, Reclaimee};
+use super::compress_reclaim::run_storm;
+use super::zpool::{Backing, Codec, Error, Packed, Pool, Reclaimee};
 use azos_arch_api::PAGE_SIZE;
 
 const SP: usize = 0x8000_0000;

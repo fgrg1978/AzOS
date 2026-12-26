@@ -846,6 +846,8 @@ pub(crate) fn install_ring3_seams() {
     }
     azos_syscall::motor_host::set_provider_check(motor_served);
     super::install_target::install();
+    #[cfg(feature = "tpm")]
+    super::floor_loss::install();
     #[cfg(feature = "usb-hc")]
     super::usb::install_answer();
     fn donation_floored(tid: u32) {

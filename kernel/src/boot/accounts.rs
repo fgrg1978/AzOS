@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The account record beside the topology counter floor (`azos_topology::accounts`): read and completed once the topology is in, erased from only when the boot is confirmed.
 
+use azos_decision::numbers::KeyAct;
 use azos_drv_api::block::Durability;
 use azos_topology::accounts::{Accounts, Record, Refused, MAX_HELD};
 use azos_topology::device_record::DeviceRecord;
@@ -46,16 +47,35 @@ fn keep_first_user(add: &mut dyn FnMut(&mut Accounts) -> Option<[u8; first_user:
     made
 }
 
-fn keep_ssh_key(make: &mut dyn FnMut() -> Option<[u8; ssh_key::LEN]>) -> Option<Flush> {
-    let mut what = "written";
-    let kept = write_ssh_key(&mut || {
-        let record = make()?;
-        what = if record == ssh_key::NONE { "removed" } else { "written" };
-        Some(record)
+/// `end`: `None` before the change, then whether it was made.
+fn tell_ssh_change(act: KeyAct, user: u32, key: u64, end: Option<bool>) -> bool {
+    use azos_actuation::logger::{key_change_begin, key_change_end, KeyChange};
+    let change = KeyChange { act, subject: user, key };
+    if let Some(made) = end {
+        key_change_end(&change, made);
+        return true;
+    }
+    let kept = key_change_begin(&change);
+    if !kept {
+        azos_records::kerr!("[ACCOUNTS] the recorder cannot keep that the first user's SSH key is about to change: {}",
+                            if act == KeyAct::SshKeyRemoved { "it is removed all the same" } else { "refused, and nothing changed" });
+    }
+    kept
+}
+
+fn keep_ssh_key(change: &mut dyn FnMut(ssh_key::Put<'_>) -> Flush) -> Option<Flush> {
+    let (mut what, mut asked) = ("written", false);
+    let kept = write_ssh_key(&mut |put| {
+        change(&mut |records| {
+            asked = true;
+            what = if *records == ssh_key::NONE { "removed" } else { "written" };
+            put(records)
+        })
     })?;
     match kept {
+        _ if !asked => azos_records::kerr!("[ACCOUNTS] the first user's SSH key was not written: the disk holds what it held"),
         Flush::Durable => {
-            kprintln!("[ACCOUNTS] the first user's SSH key was {} on the disk", what);
+            kprintln!("[ACCOUNTS] the first user's SSH key was {}", what);
             if what == "written" && !azos_syscall::first_user::counts_changes() {
                 azos_records::kwarn!("[ACCOUNTS] no TPM counts the changes of that key: once removed, an old copy of this disk \
                                       brings it back");
@@ -108,6 +128,7 @@ fn settle_rows() {
         let record = device.as_ref().map_or([0; first_user::LEN], |cur| first_user::of_sector(&cur.sector));
         azos_syscall::first_user::install(record, keep_first_user);
         if let Some((cur, named)) = device.as_ref().and_then(|cur| Some((cur, DeviceRecord::decode(&cur.sector)?))) {
+            azos_syscall::first_user::install_ssh_change(tell_ssh_change);
             azos_syscall::first_user::install_ssh(ssh_key::of_sector(&cur.sector), named.device_id, keep_ssh_key);
         }
     } else if topo.logins().is_empty() && topo.erased_logins().is_empty() {

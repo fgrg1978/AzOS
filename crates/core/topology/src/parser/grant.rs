@@ -8,7 +8,7 @@
 use azos_abi::cap::{CapKind, CapPerms, DirRights};
 
 use super::ParseError;
-use crate::types::{CapSpec, MaybeStr, WakeKind};
+use crate::types::{BusDevice, CapSpec, MaybeStr, WakeKind};
 
 const PERM_LETTERS: [(u8, CapPerms); 6] = [
     (b'r', CapPerms::READ),
@@ -120,4 +120,18 @@ pub fn grant_keys() -> &'static [&'static str] {
 /// [`super::ParseError::Reserved`].
 pub fn grant_reserved_keys() -> &'static [&'static str] {
     &RESERVED_KEYS
+}
+
+/// A bus grant names its device in the one spelling it has. The class `actuator` marks a device the bus proxy can tell
+/// apart: a grant of anything else has none to mark.
+pub(super) fn one_bus_device(spec: &CapSpec<'_>) -> Result<(), ParseError> {
+    if !spec.is_bus_device() {
+        return if spec.actuator { Err(ParseError::BadValue) } else { Ok(()) };
+    }
+    let target = spec.target.as_str();
+    let device = BusDevice::read(target).ok_or(ParseError::BadValue)?;
+    if !device.is_spelled(target) {
+        return Err(ParseError::BusSpelling(device));
+    }
+    Ok(())
 }

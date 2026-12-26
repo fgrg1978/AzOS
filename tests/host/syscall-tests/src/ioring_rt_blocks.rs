@@ -7,7 +7,7 @@
 /// **Mutations.** Delete the call to `block_gate` in `dispatch_block`, or answer `Ok` for a real-time owner (canary `ioring-block-rt-allowed-canary`): the owner row goes red. Ask only the owner, not the running thread: the thread row goes red. Drop the record: the record counts go red.
 #[test]
 fn rt_block_entries_refused() {
-    use super::queued_blocks::{device, done as end_scene, scene};
+    use super::queued_blocks::{device, done as end_scene, scene, OWNER_DOMAIN};
     use super::super::block_guards::part;
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::{OP_BLOCK_READ, OP_BLOCK_WRITE};
@@ -29,6 +29,7 @@ fn rt_block_entries_refused() {
     let _g = serial();
     scene();
     let (s, pt) = ring3();
+    azos_sched::shim_bind_domain(s.tid, OWNER_DOMAIN);
     let (cap, _va, ring) = create(pt);
     grant_dev(s.tid, azos_devif::key::BLOCK, part(0), CapPerms::RW);
     let entry = |op, off, len, sector: u16, ud| SqEntry { opcode: op, flags: 0, param0: part(0), param1: off, param2: len, addr: sector, reg: 0, param3: 0, user_data: ud };

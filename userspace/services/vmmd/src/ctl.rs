@@ -496,7 +496,8 @@ pub trait Wake {
 
 /// One request at a time, between the thread that accepts the calls ([`Caller`]) and the loop ([`Answerer`]).
 pub struct Mailbox {
-    split: AtomicBool,
+    called: AtomicBool,
+    answered: AtomicBool,
     state: AtomicU32,
     req: UnsafeCell<MaybeUninit<MsgDesc>>,
     rep: UnsafeCell<MaybeUninit<MsgDesc>>,
@@ -512,16 +513,22 @@ pub struct Answerer<'a>(&'a Mailbox);
 impl Mailbox {
     pub const fn new() -> Mailbox {
         Mailbox {
-            split: AtomicBool::new(false),
+            called: AtomicBool::new(false),
+            answered: AtomicBool::new(false),
             state: AtomicU32::new(IDLE),
             req: UnsafeCell::new(MaybeUninit::uninit()),
             rep: UnsafeCell::new(MaybeUninit::uninit()),
         }
     }
 
-    /// The two ends, once.
-    pub fn ends(&self) -> Option<(Caller<'_>, Answerer<'_>)> {
-        (!self.split.swap(true, Ordering::Relaxed)).then_some((Caller(self), Answerer(self)))
+    /// The accepting thread's end, once.
+    pub fn caller(&self) -> Option<Caller<'_>> {
+        (!self.called.swap(true, Ordering::Relaxed)).then_some(Caller(self))
+    }
+
+    /// The loop's end, once.
+    pub fn answerer(&self) -> Option<Answerer<'_>> {
+        (!self.answered.swap(true, Ordering::Relaxed)).then_some(Answerer(self))
     }
 }
 

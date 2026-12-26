@@ -12,6 +12,16 @@ pub mod swap;
 
 /// `irq_bind.rs` tells the freezer an interrupt reached a row: never frozen here.
 pub mod scheduler {
+    static EXITING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(usize::MAX);
+
+    /// Test-only: the task in `slot` has begun to exit; `None`: none has.
+    pub fn shim_set_exiting(slot: Option<usize>) {
+        EXITING.store(slot.unwrap_or(usize::MAX), core::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn slot_is_exiting(idx: usize) -> bool {
+        EXITING.load(core::sync::atomic::Ordering::SeqCst) == idx
+    }
     pub mod irq_time {
         pub fn note(_owner: u32) {} // No interrupt is entered on the host.
     }
@@ -130,6 +140,21 @@ pub fn shim_copy_domain(child: u32, parent: u32) {
 /// A task of the Domain `key` that pins its memory ([`shim_pin_domain`]).
 pub fn domain_pinning_task(key: u32) -> Option<u32> {
     PINNING.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(k, _)| k == key).map(|&(_, t)| t)
+}
+
+/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here.
+pub fn domain_of_tid(tid: u32) -> u32 {
+    idx_for_tid(tid).map_or(domain::NONE, task_domain)
+}
+
+/// Mirrors `azos_sched::in_slot_of`. No slot is reused here.
+pub fn in_slot_of<T>(tid: u32, write: impl FnOnce(usize) -> T) -> Option<T> {
+    idx_for_tid(tid).map(write)
+}
+
+/// Mirrors `azos_sched::read_slot_of`. No slot is reused here.
+pub fn read_slot_of<T>(tid: u32, read: impl FnOnce(usize) -> T) -> Option<T> {
+    idx_for_tid(tid).map(read)
 }
 
 /// The Domain of live task `tid`, `None` for a TID that names no task.

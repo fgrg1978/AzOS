@@ -5,6 +5,8 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+pub use azos_limits::MAX_TASKS;
+
 /// Who `handlers.rs` thinks is calling. `user_pt` of 0 is kernel context, the bypass.
 static CURRENT_USER_PT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_TASK_TID: AtomicU32 = AtomicU32::new(0);
@@ -15,6 +17,7 @@ static USER_BRK: AtomicU64 = AtomicU64::new(0);
 type OnceHook = std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>;
 static AFTER_SHM_MAP: OnceHook = std::sync::Mutex::new(None);
 static AT_MM_LOCK: OnceHook = std::sync::Mutex::new(None);
+static AT_TABLE_TAKE: OnceHook = std::sync::Mutex::new(None);
 
 fn shim_run_once(hook: &OnceHook) {
     let f = hook.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -27,6 +30,11 @@ fn shim_run_once(hook: &OnceHook) {
 /// installed its leaves, before it returns to the map call. Runs once.
 pub fn shim_after_shm_map(f: Box<dyn FnOnce() + Send>) {
     *AFTER_SHM_MAP.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
+/// Test-only: what another thread does between the caller's look at an empty table slot and its charge for a table. Runs once.
+pub fn shim_at_table_take(f: Box<dyn FnOnce() + Send>) {
+    *AT_TABLE_TAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
 /// Test-only: what another thread does while the caller waits for the address-space lock. Runs once.
@@ -218,6 +226,7 @@ fn table_hook(root: usize, what: azos_mm::vmm::TableCharge) -> bool {
     let bytes = azos_arch::mmu::PAGE_SIZE as u64;
     match what {
         TableCharge::Take => {
+            shim_run_once(&AT_TABLE_TAKE);
             if !mm_charge(1) { return false; }
             if TABLE_KMEM.charge(class, bytes).is_err() {
                 mm_discharge(1);
@@ -642,6 +651,11 @@ pub mod seed_row {
         Some(bound.iter().find(|(t, _)| *t == tid).map_or(0, |(_, row)| *row))
     }
 
+    /// `tid` is seeded from row 0 again.
+    pub fn shim_unbind_row(tid: u32) {
+        BOUND.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _)| *t != tid);
+    }
+
     /// Seed `tid` from `row` instead of row 0.
     pub fn shim_bind_row(tid: u32, row: usize) {
         BOUND.lock().unwrap_or_else(|e| e.into_inner()).push((tid, row));
@@ -723,6 +737,11 @@ pub fn domain_untouched(key: u32) -> u32 {
     members.into_iter().filter_map(task_aspace).map(azos_mm::pager::untouched_pages).sum::<usize>() as u32
 }
 
+/// Mirrors `azos_sched::domain_of_tid`. No slot is reused under a read here.
+pub fn domain_of_tid(tid: u32) -> u32 {
+    idx_for_tid(tid).map_or(domain::NONE, task_domain)
+}
+
 /// Mirrors `azos_sched::tid_domain`: `None` for a task in no domain.
 pub fn tid_domain(tid: u32) -> Option<u32> {
     idx_for_tid(tid).map(task_domain).filter(|&k| k != domain::NONE)
@@ -754,14 +773,15 @@ static WAKES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
 /// position. `None` while a test armed a refusal ([`shim_refuse_spawns`]).
 pub fn try_task_create_affinity(
     name: &str,
-    _entry_fn: fn(usize),
-    _arg: usize,
+    entry_fn: fn(usize),
+    arg: usize,
     priority: u32,
     _affinity: i8,
 ) -> Option<usize> {
     if SPAWN_REFUSED.load(Ordering::SeqCst) {
         return None;
     }
+    *LAST_SPAWN_BODY.lock().unwrap_or_else(|e| e.into_inner()) = Some((entry_fn, arg));
     LAST_SPAWN_PRIORITY.store(priority, Ordering::SeqCst);
     let mut v = SPAWNED.lock().unwrap_or_else(|e| e.into_inner());
     v.push(name.to_string());
@@ -783,6 +803,13 @@ pub fn tid_for_idx(idx: usize) -> Option<u32> {
 /// Test-only: the names of the tasks created since the last call, in order.
 pub fn shim_take_spawned() -> Vec<String> {
     std::mem::take(&mut *SPAWNED.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+static LAST_SPAWN_BODY: std::sync::Mutex<Option<(fn(usize), usize)>> = std::sync::Mutex::new(None);
+
+/// Test-only: the body and argument of the last task `try_task_create_affinity` created, for a test to run.
+pub fn shim_last_spawn_body() -> Option<(fn(usize), usize)> {
+    *LAST_SPAWN_BODY.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Test-only: task creation fails (the pool is full) while `refused`.
@@ -895,6 +922,17 @@ pub fn task_yield() {
         Some(n) => *n += 1,
         None => todo!("not reached by any test in this crate"),
     }
+    if let Some(f) = *YIELD_HOOK.lock().unwrap_or_else(|e| e.into_inner()) {
+        f();
+    }
+}
+
+static YIELD_HOOK: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+
+/// Test-only control surface: what happens while an armed [`task_yield`] is off the CPU, until [`shim_disarm_yield`].
+pub fn shim_set_yield_hook(f: fn()) {
+    shim_assert_serial("shim_set_yield_hook");
+    *YIELD_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
 }
 
 static YIELDS: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
@@ -907,6 +945,7 @@ pub fn shim_arm_yield() {
 
 /// Test-only control surface: back to `todo!()`.
 pub fn shim_disarm_yield() {
+    *YIELD_HOOK.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *YIELDS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
@@ -1205,6 +1244,18 @@ pub mod scheduler {
     }
 
     static PARENTS: std::sync::Mutex<Vec<(u32, u32)>> = std::sync::Mutex::new(Vec::new());
+
+    static MANAGED: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+
+    /// Test-only: the component manager started `tid`.
+    pub fn shim_set_managed(tid: u32) {
+        MANAGED.lock().unwrap_or_else(|e| e.into_inner()).push(tid);
+    }
+
+    /// Mirrors `scheduler::is_managed` over the tasks of [`shim_set_managed`].
+    pub fn is_managed(tid: u32) -> bool {
+        MANAGED.lock().unwrap_or_else(|e| e.into_inner()).contains(&tid)
+    }
 
     /// Mirrors `scheduler::parent_of_tid` over the parents a test set with
     /// [`shim_set_parent`]: 0 when none was set.
@@ -1626,6 +1677,9 @@ pub mod process {
     /// value that was never wrong before this fix either.
     pub const USER_STACK_TOP: usize = 0x0000_0000_8000_0000; // 2 GiB
 
+    /// `process::LOCKED_ARENA_VA`, restated: under the stack's 64 places of 2 MiB and twice the largest locked region.
+    pub const LOCKED_ARENA_VA: usize = USER_STACK_TOP - 64 * 0x20_0000 - 2 * azos_limits::LOCKED_HUGE_MAX_MIB as usize * 1024 * 1024;
+
     /// Pages `shm_map_at` maps before it fails (`usize::MAX`: it does not).
     static SHM_MAP_FAIL_AFTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
 
@@ -1717,13 +1771,15 @@ pub mod group {
             v.push((tid, leader));
         }
     }
-    /// The process a thread [`shim_join_group`] joined belongs to.
+    /// The leader of the process a thread [`shim_join_group`] joined belongs to, itself for the leader.
     pub fn shim_leader_of(tid: u32) -> Option<u32> {
-        THREADS.lock().unwrap().iter().find(|&&(t, _)| t == tid).map(|&(_, l)| l)
+        THREADS.lock().unwrap().iter().find(|&&(t, l)| t == tid || l == tid).map(|&(_, l)| l)
     }
     /// `f` of the process itself, or of any thread joined to it.
     pub fn any_member(leader: u32, f: impl Fn(u32) -> bool) -> bool {
-        f(leader) || THREADS.lock().unwrap().iter().any(|&(t, l)| l == leader && f(t))
+        // Copied first, as the kernel does: `f` may ask for the group of a thread.
+        let threads = THREADS.lock().unwrap().clone();
+        f(leader) || threads.iter().any(|&(t, l)| l == leader && f(t))
     }
     pub fn proc_of(_idx: usize, tid: u32) -> u32 { tid }
     /// The member set with [`shim_set_member`] answers its leader.

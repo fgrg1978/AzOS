@@ -8,7 +8,7 @@ use azos_abi::cap::{Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_CREATE_PORT, DOMAIN_SELF, PORT_BIND, PORT_DESTROY, PORT_POLL};
 use azos_abi::syscall_nr::{
     port_event_decode, PortEventInfo, PORT_BIND_F_REMOVE, PORT_WAIT_EVENT_BYTES, PORT_EVENT_OVERFLOW, PORT_EVENT_PRESSURE, PORT_EVENT_TRIM, PORT_SRC_CALLS, PORT_SRC_DOMAIN,
-    PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, PORT_TIMER_CLOCK_SHIFT,
+    PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, PORT_TIMER_CLOCK_SHIFT,
     PORT_TIMER_F_CANCEL_ON_STEP, SYS_PORT_WAIT,
 };
 use azos_abi::time::ClockId;
@@ -20,6 +20,8 @@ pub type Event = PortEventInfo;
 #[derive(Clone, Copy, Debug)]
 pub enum Source<'a> {
     Calls(CapRef<'a, Endpoint>),
+    /// `PORT_EVENT_NO_SENDERS` when nobody is left who holds `WRITE` without `READ` on the endpoint this task serves; at once when nobody is.
+    Senders(CapRef<'a, Endpoint>),
     Ring(CapRef<'a, IoRing>),
     /// One-shot `PORT_EVENT_TIMER` at absolute `deadline_ns`. Binding the key again re-arms it.
     Timer { deadline_ns: u64 },
@@ -73,6 +75,7 @@ fn create_with(flags: u64) -> Result<Cap<Port>, PortError> {
 pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), PortError> {
     let w = match source {
         Source::Calls(ep) => [PORT_SRC_CALLS, ep.raw() as u64, key, 0],
+        Source::Senders(ep) => [PORT_SRC_ENDPOINT, ep.raw() as u64, key, 0],
         Source::Ring(ring) => [PORT_SRC_RING, ring.raw() as u64, key, 0],
         Source::Timer { deadline_ns } => [PORT_SRC_TIMER, deadline_ns, key, 0],
         Source::TimerOn { deadline_ns, interval_ns, clock, cancel_on_step } => {

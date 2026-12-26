@@ -115,9 +115,11 @@ fn authority(word: u64, need: CapPerms, op: u16) -> Result<Under, i64> {
     }
 }
 
-/// May the holder of a listener `under` a capability take connection `conn`? One whose peer is gone already has no address to judge.
-pub(crate) fn accepts(conn: i32, under: &Under) -> bool {
-    under.reaches_all() || azos_net::socket::socket_peer(conn).is_some_and(|peer| under.accepts(&native(&peer)))
+/// May `tid`, the holder of a listener `under` a capability, take connection `conn`? One whose peer is gone already has no address to
+/// judge. A listener made while somebody had a key takes nobody in once the last one is gone.
+pub(crate) fn accepts(tid: u32, conn: i32, under: &Under) -> bool {
+    let in_scope = under.reaches_all() || azos_net::socket::socket_peer(conn).is_some_and(|peer| under.accepts(&native(&peer)));
+    in_scope && !crate::login_proof::port_shut(tid)
 }
 
 /// `CapPerms`, recorded, for an address or a port the capability's scope does not reach.
@@ -232,7 +234,7 @@ fn listen(word: u64, w: &[u64]) -> i64 {
         Ok(_) => return Status::Invalid.to_syscall_ret(),
         Err(e) => return e,
     };
-    if !under.listens(port_of(&at)) {
+    if !under.listens(port_of(&at)) || crate::login_proof::port_shut(running_tid()) {
         return out_of_scope();
     }
     let backlog = usize::try_from(w[2]).unwrap_or(usize::MAX);
@@ -274,7 +276,11 @@ pub(crate) fn net_op(c: &mut Call) -> i64 {
             Ok(_) => h::sys_net_getip(),
             Err(e) => e,
         },
-        NET_ACCEPT => h::accept_typed(word, NET_ACCEPT),
+        NET_ACCEPT => h::accept_typed(word, NET_ACCEPT, |peer| {
+            let program = azos_sched::tid_domain(running_tid()).map_or(azos_sched::domain::NONE, azos_sched::domain::root_of);
+            c.rep[0] = peer.filter(|p| !unspecified(p)).map_or(0, |p| azos_net::socket::network_tag(program, p));
+            c.nrep = 1;
+        }),
         NET_SEND => h::send_typed(word, w[0], w[1], 0, NET_SEND),
         // The peer is not optional: a datagram object has none of its own.
         NET_SENDTO if w[2] == 0 => Status::Invalid.to_syscall_ret(),

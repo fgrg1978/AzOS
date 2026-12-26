@@ -10,7 +10,8 @@
 //! Canary `canary=ipc-force-slow`: the fast path is off for the boot, answers stay right,
 //! and the counters do not move: `not ok`.
 //! `ipc_fastpath_switches_directly_beside_a_reservation`: the same exchange beside a blocked
-//! task holding a reservation on that hart switches directly. Canary `canary=ipc-direct-resv` refuses it.
+//! task holding a reservation on that hart switches directly, once no other task waits for the hart.
+//! Canary `canary=ipc-direct-resv` refuses it.
 //! `ipc_fastpath_not_taken_when_calls_queued`: two callers call a server that is asleep, not
 //! in its accept, so the calls queue and a fast reply would jump the second call.
 //! Answers stay right and no counter moves. With `IPC_FASTPATH` compiled out, both are Ok at once.
@@ -32,9 +33,15 @@ use azos_caps::cap::CapPerms;
 use azos_syscall::fastpath::{self, FastResume, IpcRegs};
 use azos_syscall::SyscallOut;
 
+use super::hand_offs::HandOffs;
+
 const PRIO: u32 = 12;
-/// Number of client round trips in `hit_rounds`.
+/// Client round trips of one exchange in `hit_rounds`.
 const ROUNDS: u64 = 16;
+/// Exchanges after which a hart another task always waits for is a failure.
+const EXCHANGES: u64 = 50;
+/// The client's last call.
+const LAST: u64 = u64::MAX - 1;
 
 /// Arguments `a0` through `a6` for a kernel task's call, plus whether the call leaves a resume point.
 #[repr(C)]
@@ -136,9 +143,12 @@ struct Hit {
     calls: AtomicU32,
     replies: AtomicU32,
     served: AtomicBool,
-    /// Hart 0's direct switches and `Deadline` refusals over the client's calls.
+    /// Round trips the client made, but the last.
+    sent: AtomicU32,
+    /// Hart 0's hand-offs over them ([`HandOffs`]).
     switched: AtomicU32,
-    deadline: AtomicU32,
+    reserved: AtomicU32,
+    queued: AtomicU32,
 }
 
 impl Hit {
@@ -152,10 +162,27 @@ impl Hit {
             calls: AtomicU32::new(0),
             replies: AtomicU32::new(0),
             served: AtomicBool::new(false),
+            sent: AtomicU32::new(0),
             switched: AtomicU32::new(0),
-            deadline: AtomicU32::new(0),
+            reserved: AtomicU32::new(0),
+            queued: AtomicU32::new(0),
         }
     }
+
+    fn hand_offs(&self) -> HandOffs {
+        HandOffs {
+            switched: self.switched.load(Ordering::Acquire),
+            reserved: self.reserved.load(Ordering::Acquire),
+            queued: self.queued.load(Ordering::Acquire),
+        }
+    }
+}
+
+/// Hart 0's hand-offs since boot.
+fn hart0_hand_offs() -> HandOffs {
+    use azos_sched::scheduler::ipc_direct::Refusal;
+    let (switched, refused) = azos_sched::scheduler::ktest_direct_census(0);
+    HandOffs { switched, reserved: refused[Refusal::Deadline as usize], queued: refused[Refusal::Queued as usize] }
 }
 
 const PARKED: usize = 0;
@@ -173,10 +200,7 @@ fn hit_server(n: usize) {
     s.ready.store(true, Ordering::Release);
     // The server parks in ordinary accept, then uses reply-and-accept until its final reply.
     let (mut h, mut r) = call(SYS_IPC_ACCEPT, [0; 6]);
-    for _ in 1..ROUNDS {
-        if h < 0 {
-            break;
-        }
+    while h >= 0 && r[2] != LAST {
         (h, r) = call(SYS_IPC_REPLY_ACCEPT, [h as u64, 0, r[2] + 1, 0, 0, 0]);
     }
     if h >= 0 {
@@ -194,23 +218,31 @@ fn hit_client(n: usize) {
     };
     let before = fastpath::hits_of(my_slot()).0;
     until_parked(s.srv_tid.load(Ordering::Acquire));
-    let census = || azos_sched::scheduler::ktest_direct_census(0);
-    let deadline = azos_sched::scheduler::ipc_direct::Refusal::Deadline as usize;
-    let c0 = census();
-    for k in 0..ROUNDS {
-        let w = 0x500 + k;
-        if call_word(cap, w) == (w + 1) as i64 {
-            s.right.fetch_add(1, Ordering::AcqRel);
+    let c0 = hart0_hand_offs();
+    for turn in 1..=EXCHANGES {
+        for k in 0..ROUNDS {
+            let w = 0x500 + k;
+            if call_word(cap, w) == (w + 1) as i64 {
+                s.right.fetch_add(1, Ordering::AcqRel);
+            }
         }
+        let c1 = hart0_hand_offs();
+        s.sent.store((turn * ROUNDS) as u32, Ordering::Release);
+        s.switched.store(c1.switched.wrapping_sub(c0.switched), Ordering::Release);
+        s.reserved.store(c1.reserved.wrapping_sub(c0.reserved), Ordering::Release);
+        s.queued.store(c1.queued.wrapping_sub(c0.queued), Ordering::Release);
+        if n != BESIDE || s.hand_offs().verdict((turn * ROUNDS) as u32).is_some() {
+            break;
+        }
+        // Another task waited for the hart all along: let it run.
+        azos_syscall::sleep::sleep_ms(10);
     }
-    let c1 = census();
-    s.switched.store(c1.0.wrapping_sub(c0.0), Ordering::Release);
-    s.deadline.store(c1.1[deadline].wrapping_sub(c0.1[deadline]), Ordering::Release);
+    call_word(cap, LAST);
     s.calls.store(fastpath::hits_of(my_slot()).0.wrapping_sub(before), Ordering::Release);
     s.done.store(true, Ordering::Release);
 }
 
-/// `ROUNDS` exchanges between a server and a client of `HIT[n]` on hart 0.
+/// Exchanges of `ROUNDS` round trips between a server and a client of `HIT[n]` on hart 0.
 fn hit_rounds(n: usize) -> Result<&'static Hit, &'static str> {
     let s = &HIT[n];
     // One hart: each side is parked when the other reaches it.
@@ -219,13 +251,14 @@ fn hit_rounds(n: usize) -> Result<&'static Hit, &'static str> {
     azos_sched::task_create_affinity("fp-hit-cli", hit_client, n, PRIO, 0);
     crate::ktest::wait("the client did not finish its calls",
         || s.done.load(Ordering::Acquire) && s.served.load(Ordering::Acquire))?;
-    if s.right.load(Ordering::Acquire) as u64 != ROUNDS {
+    let sent = s.sent.load(Ordering::Acquire);
+    if sent == 0 || s.right.load(Ordering::Acquire) != sent {
         return Err("a call came back with a wrong answer");
     }
-    if (s.calls.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
+    if s.calls.load(Ordering::Acquire) < sent / 2 {
         return Err("the calls to a parked server did not take the fast path");
     }
-    if (s.replies.load(Ordering::Acquire) as u64) < ROUNDS / 2 {
+    if s.replies.load(Ordering::Acquire) < sent / 2 {
         return Err("the replies to a parked client did not take the fast path");
     }
     Ok(s)
@@ -304,12 +337,12 @@ static RESV_DONE: AtomicBool = AtomicBool::new(false);
 static RESV_GONE: AtomicBool = AtomicBool::new(false);
 static RESV_TID: AtomicU32 = AtomicU32::new(0);
 
-/// Stays blocked beside the pair. A runnable task would refuse the hand-off as `Queued`, legitimately.
+/// Stays blocked beside the pair until it is woken. A runnable task would refuse the hand-off as `Queued`, legitimately.
 fn resv_holder(_: usize) {
     RESV_TID.store(azos_sched::current_task_tid(), Ordering::Release);
     RESV_READY.store(true, Ordering::Release);
     while !RESV_DONE.load(Ordering::Acquire) {
-        azos_syscall::sleep::sleep_ms(200);
+        azos_sched::wq_block_current();
     }
     if RESV_ADMITTED.load(Ordering::Acquire) {
         azos_sched::rt::withdraw(my_slot(), PRIO);
@@ -338,13 +371,12 @@ fn beside_a_reservation() -> Result<(), &'static str> {
         return Err("the holder's reservation was not admitted on hart 0");
     }
     let s = hit_rounds(BESIDE)?;
-    if s.deadline.load(Ordering::Acquire) != 0 {
-        return Err("the hand-off was refused beside a reservation it does not touch");
+    let (sent, seen) = (s.sent.load(Ordering::Acquire), s.hand_offs());
+    let verdict = seen.verdict(sent).unwrap_or(Err("another task waited for the hart at every hand-off"));
+    if verdict.is_err() {
+        azos_records::kprintln!("# beside a reservation: {} round trips, {:?}", sent, seen);
     }
-    if (s.switched.load(Ordering::Acquire) as u64) < ROUNDS {
-        return Err("the round trips beside a reservation fell back to the scheduler");
-    }
-    Ok(())
+    verdict
 }
 
 azos_ktest::ktest_late! {
@@ -358,6 +390,7 @@ azos_ktest::ktest_late! {
         let verdict = beside_a_reservation();
         RESV_DONE.store(true, Ordering::Release);
         let tid = RESV_TID.load(Ordering::Acquire);
+        azos_sched::wq_wake_by_tid(tid);
         crate::ktest::wait("the reservation holder did not exit",
             || RESV_GONE.load(Ordering::Acquire) && azos_sched::idx_for_tid(tid).is_none())?;
         verdict

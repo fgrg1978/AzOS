@@ -108,11 +108,6 @@ pub(crate) fn session(tid: u32) -> Option<Session> {
     PROOFS.lock().get(tid).and_then(|s| s.session)
 }
 
-/// Open `tid`'s key session, replacing its own; `false` when no slot is free.
-pub(crate) fn open_session(tid: u32, session: Session) -> bool {
-    PROOFS.lock().slot(tid).map(|s| s.session = Some(session)).is_some()
-}
-
 pub(crate) fn close_session(tid: u32) {
     if let Some(s) = PROOFS.lock().get(tid) {
         s.session = None;
@@ -249,9 +244,16 @@ pub(crate) fn prove_in(
     Out::ok(())
 }
 
-/// Spend the proof of `tid`: the key that proved the user whose root is `owner`.
-pub(crate) fn take(tid: u32, owner: u32) -> Option<[u8; 32]> {
-    PROOFS.lock().get(tid)?.proved.take().filter(|(o, _)| *o == owner).map(|(_, key)| key)
+/// Spend the proof of `tid`, by the user whose root is `owner`, and open the key session of its Domain `dom`, replacing its own. The key, or `None`:
+/// no such proof, and nothing opened. One step: a slot whose proof is spent and has no session yet is free for any task.
+pub(crate) fn admit(tid: u32, owner: u32, dom: Key) -> Option<[u8; 32]> {
+    let mut p = PROOFS.lock();
+    let slot = p.get(tid)?;
+    let (_, key) = slot.proved.take().filter(|(o, _)| *o == owner)?;
+    if !cfg!(feature = "login-session-canary") {
+        slot.session = Some((dom, owner, key));
+    }
+    Some(key)
 }
 
 /// RFC 4252 section 7: what the client signs for a public-key request.
@@ -281,4 +283,21 @@ fn userauth_message(sid: &[u8; 32], user: &[u8], key: &[u8; 32], out: &mut [u8; 
 #[cfg(test)]
 pub(crate) fn clear() {
     *PROOFS.lock() = NO_PROOFS;
+}
+
+/// Is the port of `tid`'s row shut: does the row log people in by key while nobody has one? With nobody to let in, a listener is
+/// only a parser open to the network, so the kernel makes none, whatever the program thinks.
+pub(crate) fn port_shut(tid: u32) -> bool {
+    azos_topology::get().is_some_and(|topo| shut_in(topo, tid, crate::first_user::has_ssh_key))
+}
+
+/// [`port_shut`] in `topo`. `first`: does the user this device made have a key?
+pub(crate) fn shut_in(topo: &azos_topology::Topology<'_>, tid: u32, first: impl FnOnce() -> bool) -> bool {
+    use azos_abi::{cap::CapKind, keys_ops::op::LOGIN_PROVE};
+    let row = crate::seed_row::row_of(azos_sched::group::proc_tid(tid)).and_then(|at| topo.tasks().get(at));
+    let by_key = row.is_some_and(|row| {
+        // No mask is every op.
+        topo.caps_of(row).iter().any(|c| c.kind == CapKind::Endpoint && c.target.as_bytes() == b"keys" && (c.ops == 0 || c.ops >> LOGIN_PROVE & 1 != 0))
+    });
+    by_key && topo.logins().iter().all(|l| l.keys().is_empty()) && !first()
 }

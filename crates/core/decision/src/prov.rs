@@ -116,7 +116,7 @@ pub struct ProvenanceRecord {
     pub subject: u32,
     /// Sequence claimed at write time. 0 means the record was never stored.
     pub seq: u64,
-    /// TAI monotonic nanoseconds (`set_clock` plus `set_tai_offset`), or time since boot until that offset is set. 0
+    /// TAI monotonic nanoseconds (`set_clock` plus `set_tai_offset`), or time since boot until the wall clock is set. 0
     /// means no clock.
     pub clock_ns: u64,
     pub n: [u64; 3],

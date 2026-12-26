@@ -45,23 +45,47 @@ fn a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers() {
     assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_REPORT), Some(rule_id));
     assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
     assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_DROP), Some(rule_id));
+    assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN_CONFIRM), Some(rule_id));
+    assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_CONFIRM), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", SSH_OPS), None);
     assert_eq!(refused(b"LOGIND.ELF", LOGIN_OPS), None);
     assert_eq!(refused(b"LOGIND.ELF", 1 << op::LOGIN_GRANT), Some(rule_id));
+    assert_eq!(refused(b"SSHD.ELF", 1 << op::LOGIN), Some(rule_id), "a credential is typed at the console");
+    assert_eq!(refused(b"SSHD.ELF", SSH_OPS | 1 << op::LOGIN), Some(rule_id));
+    assert_eq!(refused(b"OTHER.ELF", 1 << op::LOGIN), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", 1 << op::FIRST_USER), Some(rule_id), "the first user is made at the console");
     assert_eq!(refused(b"OTHER.ELF", 1 << op::FIRST_USER), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", 1 << op::SSH_KEY), Some(rule_id), "the SSH server gives nobody a key");
     assert_eq!(refused(b"OTHER.ELF", 1 << op::SSH_KEY), Some(rule_id));
-    assert_eq!(refused(b"SSHD.ELF", 1 << op::DEVICE_ANSWER), Some(rule_id), "a network server lets no device in");
+    let answers = azos_limits::SSHD_USB_APPROVE;
+    assert_eq!(refused(b"SSHD.ELF", 1 << op::DEVICE_ANSWER), (!answers).then_some(rule_id));
+    assert_eq!(refused(b"OTHER.ELF", 1 << op::DEVICE_ANSWER), Some(rule_id));
     assert_eq!(refused(b"SSHD.ELF", 0), Some(rule_id), "the server's grant is masked too");
     assert_ne!(neverallow::check(&default_minimal(), &Env::BUILD).err().map(|r| r.rule), Some(rule_id));
+}
+
+/// The SSH server holds the answer about a USB device only in a build that takes it over SSH, and then nothing else of the
+/// console's; no other row but the login service's ever does.
+///
+/// Mutants `device-answer-ssh-always`, `device-answer-brings-login`.
+#[test]
+fn ssh_server_answers_about_a_device_only_with_the_option() {
+    use azos_devif::keys::{op, LOGIN_OPS, SSH_OPS};
+    let fit = neverallow::keys_ops_fit;
+    let answer = 1 << op::DEVICE_ANSWER;
+    assert!(fit(b"SSHD.ELF", SSH_OPS | answer, true) && !fit(b"SSHD.ELF", SSH_OPS | answer, false));
+    for console in [op::LOGIN, op::FIRST_USER, op::SSH_KEY] {
+        assert!(!fit(b"SSHD.ELF", SSH_OPS | answer | 1 << console, true), "op {console}");
+    }
+    assert!(!fit(b"SSHD.ELF", 0, true) && !fit(b"OTHER.ELF", answer, true));
+    assert!([true, false].iter().all(|&on| fit(b"LOGIND.ELF", LOGIN_OPS, on) && fit(b"SSHD.ELF", SSH_OPS, on)));
 }
 
 /// A signed topology starts the SSH server's row only with a login row:
 /// without one the refusal is at admission (an always-on rule), with one
 /// the row is admitted, and a row that does not start is
-/// not a door. Where the device's own first user sets a key at the console,
-/// the server waits for it with its port closed and its row is admitted.
+/// not a door. Where an administrator adds a key at the console, the server
+/// waits for it with its port closed and its row is admitted.
 /// The built-in topology enrols nobody and is not refused.
 ///
 /// **Canary.** `sshd-open-canary`: the rule finds nothing.
@@ -540,6 +564,74 @@ fn trace_grants_are_named() {
     let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::Log.denial_code(), grant: 0 }));
     assert_eq!(t.admission_check(), err);
     assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
+}
+
+/// **Only the rows the table names hold the root directory:** another row that asks for it is refused, by admission and by the
+/// always-on rules alone, however many slashes spell it. A folder below it is no matter of this rule.
+///
+/// Mutants `root-rule-not-always`, `root-rule-one-spelling`.
+#[test]
+fn only_named_rows_hold_root() {
+    let want = Some(NeverallowRefusal { rule: rule("root-directory-named-rows"), row: 0, kind: CapKind::Node.denial_code(), grant: 1 });
+    let held = |row: &'static [u8], perms, target: &'static [u8]| {
+        let t = one_row(row, &[cap(CapKind::Node, CapPerms::READ, b"/fat"), cap(CapKind::Node, perms, target)]);
+        (refusal(&t, &SERVER), neverallow::check_always(&t, &SERVER).err())
+    };
+    for row in [&b"APP.PKG"[..], b"AZPKG.ELF", b"COMPCLI.ELF", b"SSHD.ELF"] {
+        for perms in [CapPerms::READ, CapPerms::RW] {
+            for target in [&b"/"[..], b"//"] {
+                assert_eq!(held(row, perms, target), (want, want), "{perms:?}");
+            }
+        }
+        assert_eq!(held(row, CapPerms::READ, b"/usb"), (None, None));
+    }
+    assert_eq!(held(b"SH.ELF", CapPerms::READ, b"/"), (None, None));
+    assert_eq!(held(b"SH.ELF", CapPerms::READ, b"//"), (want, want), "the exception is one grant");
+}
+
+/// The table excuses the rows of the built-in topology that hold the root directory, and no row that no longer does.
+///
+/// Mutants `azpkg-row-reads-everything`, `root-exception-misplaced`.
+#[test]
+fn excused_rows_hold_the_root() {
+    let named: Vec<&str> = RULES[rule("root-directory-named-rows") as usize].exceptions.iter().map(|e| e.holder.name()).collect();
+    let topo = default_minimal();
+    for row in topo.tasks() {
+        let holds = topo.caps_of(row).iter().any(|c| c.kind == CapKind::Node && c.target.as_bytes() == b"/");
+        assert_eq!(holds, named.contains(&row.name.as_str()), "{}", row.name.as_str());
+    }
+}
+
+/// **The SSH server starts neither the shell nor the login service:** a signed topology that grants its row either is refused at
+/// admission, also by the always-on rules alone. Another row may hold them, and the server's row what else it is given.
+///
+/// Mutants `ssh-row-starts-a-shell`, `ssh-row-starts-the-login-service`.
+#[test]
+fn ssh_row_starts_no_shell() {
+    use azos_topology::{parse_caps, parser::CAPS_FORMAT_MINOR};
+    let r = rule("ssh-row-starts-no-shell");
+    let signed = |row: &str, image: &str| {
+        let text = format!(
+            "format = \"1.{CAPS_FORMAT_MINOR}\"\n[task.{row}]\ncaps = [ {{ kind = \"node\", target = \"TOOLBOX.ELF\", perm = \"x\" }}, {{ kind = \"node\", target = \"{image}\", perm = \"x\" }} ]\n"
+        );
+        let mut t = Box::new(Topology::empty());
+        parse_caps(text.as_bytes(), &mut t).unwrap();
+        assert!(t.parsed() && t.tasks_len() == 1 && t.caps_of(&t.tasks()[0]).len() == 2);
+        (refusal(&t, &SERVER), neverallow::check_always(&t, &SERVER).err())
+    };
+    let want = Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::Node.denial_code(), grant: 1 });
+    for image in ["SH.ELF", "LOGIND.ELF"] {
+        assert_eq!(signed("SSHD.ELF", image), (want, want), "{image}");
+        assert_eq!(signed("OTHER.ELF", image), (None, None), "{image} in another row");
+    }
+    for image in ["CAT.ELF", "POWER.ELF"] {
+        assert_eq!(signed("SSHD.ELF", image), (None, None), "{image}");
+    }
+
+    let mut t = Box::new(Topology::empty());
+    t.push_task(MaybeStr::from_bytes(b"SSHD.ELF"), MaybeStr::from_bytes(b"best_effort"), 0, &[cap(CapKind::Node, CapPerms::EXEC, b"SH.ELF")]).unwrap();
+    let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row: 0, kind: CapKind::Node.denial_code(), grant: 0 }));
+    assert_eq!((t.neverallow_admission(&SERVER, true), t.neverallow_admission(&SERVER, false)), (err, err));
 }
 
 /// `admission_check` is where a topology is refused, with the refusal the

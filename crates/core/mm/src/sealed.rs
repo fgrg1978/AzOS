@@ -27,23 +27,58 @@ pub fn seal(bytes: &[u8], exec: bool) -> Option<Run> {
 
 /// `fill` runs before the run is published.
 pub fn seal_with(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8])) -> Option<Run> {
+    draft(pages, exec, |run| {
+        fill(run);
+        true
+    })?
+    .seal()
+}
+
+/// Seal every draft of one image, or none: [`MAX_RUNS`] leaves room for all of them before the first is kept.
+pub fn seal_all<const N: usize>(drafts: [Draft; N]) -> Option<[Run; N]> {
+    let mut slot = NEXT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n + N <= MAX_RUNS).then_some(n + N)).ok()?;
+    Some(drafts.map(|draft| {
+        slot += 1;
+        draft.keep(slot - 1)
+    }))
+}
+
+/// A run that is written and not sealed yet. Dropped, its frames are free again.
+pub struct Draft {
+    frames: pmm::NewFrames,
+    pages: usize,
+    exec: bool,
+}
+
+/// `None`: no memory for it, or `fill` refused.
+pub fn draft(pages: usize, exec: bool, fill: impl FnOnce(&mut [u8]) -> bool) -> Option<Draft> {
     if pages == 0 || !cfg!(feature = "sealed") {
         return None;
     }
-    let slot = NEXT.fetch_add(1, Ordering::AcqRel);
-    if slot >= MAX_RUNS {
+    let mut frames = pmm::NewFrames::zeroed(pages).ok()?;
+    if !fill(frames.bytes()) {
         return None;
     }
-    let mut run = pmm::NewFrames::zeroed(pages).ok()?;
-    fill(run.bytes());
-    if exec {
-        run.clean_code();
-        crate::shoot::code();
+    Some(Draft { frames, pages, exec })
+}
+
+impl Draft {
+    /// The kernel keeps the frames for good. `None`: [`MAX_RUNS`] are sealed.
+    pub fn seal(self) -> Option<Run> {
+        seal_all([self]).map(|[run]| run)
     }
-    let pa = run.hand_over().as_usize();
-    PAGES[slot].store(pages, Ordering::Relaxed);
-    BASE[slot].store(pa, Ordering::Release);
-    Some(Run { pa, pages, exec })
+
+    /// In the slot [`seal_all`] took for it.
+    fn keep(self, slot: usize) -> Run {
+        if self.exec {
+            self.frames.clean_code();
+            crate::shoot::code();
+        }
+        let pa = self.frames.hand_over().as_usize();
+        PAGES[slot].store(self.pages, Ordering::Relaxed);
+        BASE[slot].store(pa, Ordering::Release);
+        Run { pa, pages: self.pages, exec: self.exec }
+    }
 }
 
 pub fn contains(phys: usize) -> bool {
@@ -56,13 +91,23 @@ pub fn contains(phys: usize) -> bool {
     })
 }
 
-/// On `None` the pages mapped so far stay. Teardown releases them.
-pub fn map(run: Run, user_pt: usize, va: usize) -> Option<()> {
-    let perms = if run.exec {
-        PagePerms { accessed: true, ..PagePerms::USER_RX }
+/// What a page of `run` grants. `guarded`: its text has landing pads and the CPU holds branches to them (`Mmu::guards_user_text`).
+pub fn perms(run: &Run, guarded: bool) -> PagePerms {
+    if run.exec {
+        PagePerms { accessed: true, guarded, ..PagePerms::USER_RX }
     } else {
         PagePerms { accessed: true, ..PagePerms::USER_RO }
-    };
+    }
+}
+
+/// On `None` the pages mapped so far stay. Teardown releases them.
+pub fn map(run: Run, user_pt: usize, va: usize) -> Option<()> {
+    map_with(run, user_pt, va, false)
+}
+
+/// [`map`], its text guarded as [`perms`] says.
+pub fn map_with(run: Run, user_pt: usize, va: usize, guarded: bool) -> Option<()> {
+    let perms = perms(&run, guarded);
     for i in 0..run.pages {
         let pa = run.pa + i * PAGE_SIZE;
         cow_table::page_addref(pa).ok()?;

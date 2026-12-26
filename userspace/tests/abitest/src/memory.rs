@@ -203,6 +203,20 @@ pub(crate) fn check_relro_sealed() {
     expect_true(b"relro: a store to the RELRO page faults (fault segv)", got == pid && st == azos_abi::exit_note::code::FAULT_ACCESS);
 }
 
+/// The word every system call of this program branches through is the kernel's, in a sealed page. `startup`: its
+/// startup block. Without one the page is at its fixed place.
+pub(crate) fn check_vdso_word_sealed(startup: Option<&azos_abi::ushell::StartupBlock>) {
+    let bytes = sys::page_size();
+    let word = azos_abi::vdso::base_word();
+    let Some(page) = core::ptr::NonNull::new((word & !(bytes - 1)) as *mut u8) else { return };
+    // SAFETY: the page is sealed against a change of access.
+    let refused = unsafe { sys::mem::protect(page, bytes, sys::Prot::READ_WRITE) } == Err(azos_abi::call_error::MemError::Denied);
+    expect_true(b"vdso: the page of the base refuses mprotect", refused);
+    let placed = startup.map_or(azos_abi::vdso::VDSO_USER_BASE, |block| block.vdso_base as usize);
+    // SAFETY: the word of this program.
+    expect_true(b"vdso: the base is the kernel's", unsafe { core::ptr::read_volatile(word as *const usize) } == placed);
+}
+
 /// Where six spawns of the same native image land: the image, the stack, the mmap area and the vDSO, each asked of six
 /// children of its own. Measured, not asserted: the number of distinct places and how many images stayed at the link
 /// address depend on `USER_ASLR` and on the boot's seed, and the gate row that booted the build knows which it wants (a

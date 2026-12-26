@@ -24,6 +24,7 @@ pub use bus::{BLOCK_FRAMES, HOLDERS, LINKS};
 pub use record::{Env, Held, Host, Op, Ops, Power, Record, Records, Unbind};
 pub use masters::{dt_role, DtRole};
 pub use device::{BusKind, Device, Name, PciId, COMPAT_LEN, IO_BARS, MESSAGE_RANGES, NAME_LEN, WINDOWS};
+pub use device::ClassCode;
 pub use azos_hwbus_match::pattern;
 pub use pattern::{Pattern, ANY};
 pub use policy::{decide, natural, Choice, Policy, Refusal, Row, Verdict};

@@ -2155,6 +2155,7 @@ def _run_all_tests() -> int:
         test_kernel_lto_choice_reaches_cargo,
         test_camera_needs_no_robot,
         test_camera_feature_chain,
+        test_thermal_without_energy,
         test_kernel_features_parseable,
         test_no_phantom_features,
         test_all_emitted_features_are_valid,
@@ -2255,6 +2256,25 @@ def _expanded(defconfig: str, tmp: Path, extra: str = "") -> Path:
                        capture_output=True, text=True)
     assert r.returncode == 0, r.stderr[:300]
     return out
+
+
+def test_thermal_without_energy() -> None:
+    """The board watch defaults on independently of energy scheduling and can be disabled."""
+    import tempfile
+
+    boards = ("robot-sbc-riscv64+vf2", "robot-sbc-riscv64+k1", "robot-sbc-aarch64+rpi5",
+              "generic-sbc-x86_64-dev+qemu")
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        for board in boards:
+            for enabled in (True, False):
+                extra = "\n# CONFIG_ENERGY is not set\n"
+                if not enabled:
+                    extra += "# CONFIG_THERMAL is not set\n"
+                cfg = _expanded(board, tmp, extra)
+                features = set(parse_output(run_bridge(cfg))[1])
+                assert "energy" not in features, (board, features)
+                assert ("thermal" in features) == enabled, (board, enabled, features)
 
 
 def test_camera_needs_no_robot() -> None:

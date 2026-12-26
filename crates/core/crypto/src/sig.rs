@@ -159,6 +159,8 @@ pub const MANIFEST_MESSAGE_LEN: usize = RSIG_DOMAIN_LEN + 2 + 4 + 4 + 32;
 pub enum RsigKind {
     /// A kernel image. `fw_version` is the firmware version.
     Kernel,
+    /// A kernel image that may start as the recovery system, and only as that.
+    Recovery,
     /// A livepatch blob; `fw_version` is its `sec_epoch`.
     Livepatch,
     /// An x86 microcode update; `fw_version` is unused (zero).
@@ -172,6 +174,7 @@ impl RsigKind {
     pub const fn domain(self) -> &'static [u8; RSIG_DOMAIN_LEN] {
         match self {
             RsigKind::Kernel => b"azos-rsig-kern-1",
+            RsigKind::Recovery => b"azos-rsig-reco-1",
             RsigKind::Livepatch => b"azos-rsig-lpat-1",
             RsigKind::Microcode => b"azos-rsig-ucod-1",
             RsigKind::Module => b"azos-rsig-amod-1",

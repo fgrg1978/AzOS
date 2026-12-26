@@ -102,3 +102,8 @@ hwbus	17	Joined block: command names, key files opened by copy, shared-image pla
 devif	32	block L: hwbus and topology lose the Linux driver classes and the C library's image; devif drops the blank disk's place; sched_core says what a leaving booking still owes; drv_api names a disk by a tag (+1 -3 ~1)
 drv_api	11	block L: hwbus and topology lose the Linux driver classes and the C library's image; devif drops the blank disk's place; sched_core says what a leaving booking still owes; drv_api names a disk by a tag (+4 -0 ~0)
 hwbus	18	block L: hwbus and topology lose the Linux driver classes and the C library's image; devif drops the blank disk's place; sched_core says what a leaving booking still owes; drv_api names a disk by a tag (+0 -18 ~1)
+hwbus	18	the class of a PCI function, for the boot's listing (+4 -0 ~0)
+drv_api	12	block 20: the login grant rule of the keys interface; a disk's record id and its tag (+2 -1 ~2)
+devif	34	keys.login_confirm: the passphrase of an administrator for one order over SSH (+1 -0 ~0)
+devif	34	a passphrase confirms one order over SSH; a stream ends with its client (+5 -0 ~1)
+drv_api	13	a disk's interrupt is told late or lost by the time its row lasted (+2 -0 ~2)

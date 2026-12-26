@@ -6,7 +6,7 @@
 use libfuzzer_sys::fuzz_target;
 use azos_config::{
     cfg_count, cfg_dropped_count, cfg_get, cfg_get_i32, cfg_get_u32, cfg_iter, cfg_load,
-    cfg_load_verified, cfg_serialize, cfg_set, cfg_truncated_count, MAX_ENTRIES, MAX_KEY,
+    cfg_load_verified, cfg_serialize, cfg_set, cfg_truncated_count, cfg_unknown_keys, MAX_ENTRIES, MAX_KEY,
     MAX_VAL,
 };
 
@@ -22,6 +22,7 @@ fuzz_target!(|data: &[u8]| {
     // A refused file (a repeated key) is a valid outcome.
     let _ = cfg_load(ini);
     assert!(cfg_count() <= MAX_ENTRIES);
+    cfg_unknown_keys(ini, |k| assert!(k.name.is_none_or(|n| n.len() <= 32)));
     let before = snapshot();
     for (k, v) in &before {
         assert!(!k.is_empty() && k.len() <= MAX_KEY && v.len() <= MAX_VAL);

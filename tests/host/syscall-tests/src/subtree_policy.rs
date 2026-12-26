@@ -49,6 +49,7 @@ const SCHED: &str = "[class.best_effort]\ncpu_budget_min_pct = 5\npolicy = \"fai
 /// `SECRET.ELF` is `nodump` and of trust class 7, for the exec tests below, and `autorun` is what the autorun loader joins to an
 /// image's own row.
 /// Pins 50 and 52 and PWM channel 3 are marked as actuators (`device_guards`).
+/// `POWER.ELF` may turn the machine off, and `BATTD.ELF` may only look (`power_guards`).
 /// And the clock's TAI-UTC table (`clock_guards`).
 const CAPS: &str = "format = 1\n\
 [peer.gateway]\nnodes = [23]\nnoise_pk = [\"1717171717171717171717171717171717171717171717171717171717171717\"]\n\
@@ -72,6 +73,9 @@ const CAPS: &str = "format = 1\n\
 [device.gpio.52]\nmatch = \"dt:azos,brake\"\nsafe_state = \"high\"\n\
 [device.pwm.3]\nmatch = \"dt:azos,servo\"\nsafe_state = \"low\"\n\
 [task.autorun]\nnodump = true\nsecurity_boundary = true\ntime_protection = true\ncaps = []\n\
+[task.POWER.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"power\", perm = \"rw\" },\n  { kind = \"endpoint\", target = \"energypolicy\", perm = \"rw\" },\n]\n\
+[task.BATTD.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"power\", perm = \"r\" },\n  { kind = \"endpoint\", target = \"energypolicy\", perm = \"rw\" },\n]\n\
+[task.KEYIN.ELF]\ncaps = [\n  { kind = \"endpoint\", target = \"keys\", perm = \"rw\", ops = 32768 },\n]\n\
 [policy.autorunself]\ndomain = \"autorun\"\ncreate_ports = false\n\
 [policy.jobsself]\ndomain = \"JOBS.ELF\"\ncreate_ports = false\n\
 [policy.jobstree]\ndomain = \"JOBS.ELF\"\nscope = \"subtree\"\ncreate_endpoints = false\n\

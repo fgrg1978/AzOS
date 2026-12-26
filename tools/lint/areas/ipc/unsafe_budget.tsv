@@ -11,6 +11,6 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/channel	0	0	0	0	1	0
-crates/core/ipc	32	9	5	0	0	60
+crates/core/ipc	26	11	4	0	0	43
 userspace/tests/epsrv	0	0	0	1	0	-
-userspace/tests/ipctest	29	0	0	1	0	-
+userspace/tests/ipctest	11	0	0	1	0	-

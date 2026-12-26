@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 46;
+pub const API_LEVEL: u16 = 53;
 
 pub mod accounts;
 pub mod adopted;
@@ -111,6 +111,7 @@ pub use types::{
     MAX_FIELDBUS, MAX_ISLANDS, MAX_KEYS, MAX_MODELS, MAX_NICS, MAX_NUMA, MAX_TSN, MAX_USB_RULES, MAX_USERS,
     NIC_MTU_DEFAULT, NIC_MTU_RANGE, NUMA_NODE_MAX, TSN_LINK_BUDGET_MAX, TSN_WINDOW_US_MAX,
 };
+pub use types::BusDevice;
 pub use types::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, MAX_SENSORS, SHUNT_DROP_UV};
 pub use types::{ClosureSpec, WakeKind, WakeSet, WakeSpec, MAX_WAKE_SOURCES, WAKE_CLOSURE_MAX, WAKE_SET_WORDS};
 pub use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD};
@@ -244,6 +245,13 @@ pub enum AdmissionError {
     /// The component manager starts more rows than its table holds
     /// (`builder::MANAGER_CAPS_MAX`).
     TooManyComponents,
+    /// More calling rows than the inference service has client contexts.
+    TooManyInferClients {
+        /// Rows that may ask the inference server.
+        clients: usize,
+        /// Places of its client table.
+        limit: usize,
+    },
 }
 
 impl AdmissionError {
@@ -287,6 +295,7 @@ impl AdmissionError {
             Self::TooManyTasks => 36,
             Self::TooManyCaps => 37,
             Self::TooManyComponents => 38,
+            Self::TooManyInferClients { .. } => 39,
         }
     }
 }

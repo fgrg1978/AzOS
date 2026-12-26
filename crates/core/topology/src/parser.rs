@@ -125,6 +125,8 @@ pub enum ParseError {
     FormatWriteAsString,
     /// A package's row named a deferred row and may not take its place.
     FillRefused(crate::install::FillWhy),
+    /// A grant names a bus device in another spelling than its own, which is the one shown.
+    BusSpelling(crate::BusDevice),
 }
 
 impl ParseError {
@@ -160,6 +162,7 @@ impl ParseError {
             ParseError::DtbPosture => (27, 0),
             ParseError::FormatWriteAsString => (28, 0),
             ParseError::FillRefused(why) => (29, why as u32),
+            ParseError::BusSpelling(device) => (30, device.code()),
         };
         error << 16 | value
     }
@@ -1082,10 +1085,7 @@ fn cap_spec_from_inline<'a>(
         reserved()?;
     }
     let spec = CapSpec { kind, perms, target, transfer, actuator, ops };
-    // The class names a device the bus proxy can tell apart: a grant of anything else has none to mark.
-    if actuator && !spec.is_bus_device() {
-        return Err(ParseError::BadValue);
-    }
+    grant::one_bus_device(&spec)?;
     Ok((spec, wake))
 }
 
@@ -1156,6 +1156,7 @@ struct TaskExt<'a> {
     kmem_kib: u32,
     principal: Option<PrincipalKind>,
     requests_apart: bool,
+    threads_apart: bool,
     security_boundary: bool,
     partition_id: u16,
     time_protection: bool,
@@ -1200,6 +1201,7 @@ impl Default for TaskExt<'_> {
             kmem_kib: 0,
             principal: None,
             requests_apart: false,
+            threads_apart: false,
             security_boundary: false,
             partition_id: 0,
             time_protection: false,
@@ -1261,6 +1263,7 @@ impl<'a> TaskExt<'a> {
         topology.set_last_task_kmem_kib(self.kmem_kib);
         topology.set_last_task_principal(self.principal);
         topology.set_last_task_requests_apart(self.requests_apart);
+        topology.set_last_task_threads_apart(self.threads_apart);
         topology.set_last_task_mem_pages_max(self.mem_pages_max);
         topology.set_last_task_auditor(self.auditor);
         topology.set_last_task_required(self.required);
@@ -2141,12 +2144,14 @@ fn handle_task_kv<'a>(
         // and the profile) and a kernel-memory ceiling in KiB
         // (`TaskSpec::kmem_kib`, a `u32`, refused rather than truncated), and
         // the principal the row acts as over its class's (`TaskSpec::principal`),
-        // and whether it keeps its socket requests apart (`TaskSpec::requests_apart`).
-        "shadow" | "isolated" | "kmem_kib" | "principal" | "requests_apart" => {
+        // whether it keeps its socket requests apart (`TaskSpec::requests_apart`),
+        // and whether its threads keep apart what they read (`TaskSpec::threads_apart`).
+        "shadow" | "isolated" | "kmem_kib" | "principal" | "requests_apart" | "threads_apart" => {
             match key_str {
                 "shadow" => ext.shadow = bool_only(after)?,
                 "isolated" => ext.isolated = bool_only(after)?,
                 "requests_apart" => ext.requests_apart = bool_only(after)?,
+                "threads_apart" => ext.threads_apart = bool_only(after)?,
                 "principal" => {
                     if ext.principal.is_some() {
                         return Err(ParseError::BadValue);

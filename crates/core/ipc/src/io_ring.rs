@@ -6,7 +6,7 @@
 use crate::cap::ty;
 use azos_abi::io_ring::{CQE_F_MORE, TIMER_CLOCK_MASK, TIMER_F_CANCEL_ON_STEP};
 use azos_abi::time::ClockId;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use azos_sync::SpinLock;
 
 use crate::cap::objref;
@@ -35,7 +35,7 @@ mod admit;
 mod restrict;
 #[path = "io_ring/left.rs"]
 mod left;
-pub(crate) use left::shed;
+pub(crate) use left::{let_go, shed, unread};
 #[path = "io_ring/dispatch.rs"]
 mod dispatch;
 #[path = "io_ring/pass.rs"]
@@ -219,6 +219,7 @@ pub const SQ_F_NEED_WAKEUP: u32 = 1 << 1;
 /// (Kconfig `IORING_MAX_PARKED`, default 8). Each parked
 /// entry holds one reserved completion slot, so a parked entry can always
 /// complete; the reservation counts against the CQ's back-pressure.
+/// With `IORING_ASYNC` a block entry has one slot more, its own.
 pub const RING_MAX_PARKED: usize = azos_limits::IORING_MAX_PARKED;
 /// One ring parks no more than its own CQ holds: each parked entry keeps a slot of it (`run_pass`).
 const _: () = assert!(RING_MAX_PARKED >= 1);

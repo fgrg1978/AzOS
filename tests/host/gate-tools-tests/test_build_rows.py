@@ -56,26 +56,6 @@ class BuildRows(unittest.TestCase):
                         self.assertEqual(cfg["CONFIG_BOARD_QEMU"], "y")
                         self.assertEqual(cfg.get("CONFIG_USERSPACE_MLSRV", "n"), "n")
 
-    def test_smoke_compile_checks_the_whole_selection_on_each_isa(self):
-        feats = gate.k2c.cargo_features(gate.k2c.KERNEL_CARGO_TOML)
-        plan = gate.smoke_plan('par_row thermal_row "thermal: riscv64 fan" rv "qemu,thermal-smoke,fan,fan-tach" PASS\n'
-                               'par_row thermal_row "thermal: aarch64 fan" arm "qemu,thermal-smoke,fan,fan-tach" PASS\n', feats)
-        expected = [("aarch64", "fan,fan-tach,thermal-smoke"), ("riscv64", "fan,fan-tach,thermal-smoke")]
-        self.assertEqual(plan, expected)
-        cells = [(arch, "generic", b"config", sel, "/stub.config") for arch, sel in expected]
-        with mock.patch.object(gate, "smoke_cells", return_value=(cells, [])), \
-                mock.patch.object(gate.subprocess, "run") as run, redirect_stdout(StringIO()):
-            run.side_effect = [subprocess.CompletedProcess([], 0, stdout=""), subprocess.CompletedProcess([], 1, stdout="error")]
-            self.assertEqual(gate.compile_smokes(plan, "/tmp", [], feats), 1)
-        self.assertEqual(run.call_count, 2)
-        for (arch, sel), call in zip(expected, run.call_args_list):
-            cmd = call.args[0]
-            self.assertIn(f"ARCH={arch}", cmd)
-            self.assertIn(f"CHECK_SELECT={sel}", cmd)
-            self.assertIn("KCONFIG_CONFIG=/stub.config", cmd)
-            self.assertEqual(cmd[-1], "check")
-        self.assertIn("--compile-smokes", (ROOT / "tools/gate/ci/gate_tier.sh.in").read_text())
-
     def test_build_prints_selector_error(self):
         output = self.shell(self.function("build") + """
 ci_tier_skips() { return 1; }
@@ -108,7 +88,8 @@ CI_KPEND_A64=qemu
 CI_KB_ENV0_SH=
 FAIL=0
 """])
-            row = self.function("gate_rows_aarch64_kernel_build", (ROOT / "tools/gate/rows/gate.sh").read_text())
+            sources = (p.read_text() for p in (ROOT / "tools/gate/rows").glob("*.sh"))
+            row = self.function("gate_rows_aarch64_kernel_build", next(t for t in sources if "\ngate_rows_aarch64_kernel_build() {" in t))
             for call in ("ci_kflush a64", row + "\ngate_rows_aarch64_kernel_build"):
                 with self.subTest(call=call.splitlines()[-1]):
                     output = self.shell(common + "\n" + call + '\necho "failures=$FAIL"',

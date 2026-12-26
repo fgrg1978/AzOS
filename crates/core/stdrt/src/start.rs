@@ -18,6 +18,7 @@ core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, @function",
     "_azos_entry:",
+    "    endbr64",
     "    xor ebp, ebp",
     "    and rsp, -16",
     "    call {start}",
@@ -39,30 +40,16 @@ core::arch::global_asm!(
     ".globl _azos_entry",
     ".type _azos_entry, %function",
     "_azos_entry:",
+    "    hint #34", // bti c: a system image's client jumps here
     "    b {start}",
     ".size _azos_entry, . - _azos_entry",
     start = sym azos_start,
 );
 
 /// The loader rejects an image whose ABI note names another version.
-#[repr(C, align(4))]
-struct AbiNote {
-    namesz: u32,
-    descsz: u32,
-    ty: u32,
-    name: [u8; 8],
-    desc: u32,
-}
-
 #[used]
 #[link_section = ".note.azos.abi"]
-static ABI_NOTE: AbiNote = AbiNote {
-    namesz: 5,
-    descsz: 4,
-    ty: azos_abi::ABI_NOTE_TYPE,
-    name: *b"AZOS\0\0\0\0",
-    desc: azos_abi::ABI_VERSION,
-};
+static ABI_NOTE: azos_abi::AbiNote = azos_abi::ABI_NOTE;
 
 unsafe extern "C" {
     /// rustc's C entry for a Rust `fn main`.
@@ -72,10 +59,8 @@ unsafe extern "C" {
 extern "C" fn azos_start(_a0: usize, a1: usize, seed: usize) -> ! {
     // Touching the note from the entry keeps the linker from dropping it.
     core::hint::black_box(&ABI_NOTE);
-    // SAFETY: the entry register the kernel passed, before any thread exists. First: every call, an exit included, branches through the base.
-    unsafe { azos_rt_core::startup::adopt_vdso(a1) };
     azos_rt_core::page::size();
-    // SAFETY: as above.
+    // SAFETY: the entry register the kernel passed, before any thread exists.
     if let Err(code) = unsafe { azos_rt_core::startup::init(a1, crate::native::pipe::adopt_role) } {
         exit(i32::from(code));
     }

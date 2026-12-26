@@ -14,4 +14,4 @@ userspace/lib/coreutils	0	0	0	0	1	-
 userspace/services/coreutil	1	0	0	0	0	-
 userspace/services/famtools	0	0	0	4	0	-
 userspace/services/sh	0	0	0	0	1	-
-userspace/services/toolbox	3	0	0	0	0	-
+userspace/services/toolbox	2	0	0	0	0	-

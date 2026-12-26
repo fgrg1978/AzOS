@@ -337,7 +337,7 @@ gate_rows_riscv64_sdktest_row() {
     riscv64_sdktest_row() { # riscv64_sdktest_row <label> <PASS|CANARY|PROCESS>
         local label="$1" expect="$2" feats=qemu
         [ "$expect" = CANARY ] && feats="qemu,mem-quota-canary"
-        [ "$expect" = PROCESS ] && feats="qemu,ipc-endpoint-canary"
+        [ "$expect" = PROCESS ] && feats="qemu,qemu-demo-grants"
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -411,7 +411,7 @@ gate_rows_riscv64_clock_unscaled_canary() {
 gate_rows_riscv64_uefi_boot() {
     # The qemu kernel as BOOTRISCV64.EFI (Kconfig RV_EFI_ENTRY, arch/uefi), from an ESP under edk2. `tree`: acpi=off,
     # so the firmware publishes its device tree. `acpi`: ACPI tables only and the application makes the tree. Either way
-    # the kernel must reach the scheduler; from ACPI, with both harts, the PLIC and the host bridge the tree describes.
+    # the kernel must know that its loader came from a disk (the ESP is an MBR partition) and reach the scheduler; from ACPI, with both harts, the PLIC and the host bridge the tree describes.
     rv_efi_row() { # rv_efi_row <label> <tree|acpi>
         local label="$1" mode="$2" mach="virt" smp=2 log pid i=0 code out
         printf "  %-26s" "${label}..."
@@ -427,7 +427,7 @@ gate_rows_riscv64_uefi_boot() {
         [ "$mode" = tree ] && mach="$mach,acpi=off"
         par_ready
         qemu_wait
-        "$QEMU" -M "$mach" -smp "$smp" -m 1G -nographic -net none \
+        "$QEMU_RV" -M "$mach" -smp "$smp" -m 1G -nographic -net none \
             -drive "if=pflash,unit=0,format=raw,readonly=on,file=$code" -drive "if=pflash,unit=1,format=raw,file=$ROW_DIR/vars.fd" \
             -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp </dev/null >"$log" 2>&1 &
         pid=$!
@@ -440,10 +440,11 @@ gate_rows_riscv64_uefi_boot() {
                 || ! grep -aqE "\[DTB\] Parsed FDT.* $smp CPUs," "$log" || ! grep -aqE '\[DTB\] UART=0x[0-9a-f]+, PLIC=0x' "$log" \
                 || ! grep -aqE '\[PCI\] host bridge: ECAM 0x[0-9a-f]+ \(dtb\)' "$log"; }; then
             bad; echo "      the tree made from ACPI lacks the harts, the PLIC or the host bridge; log kept: $log"
-        elif grep -aqF '[EFI] AzOS: leaving the firmware' "$log" && grep -aqF 'Starting scheduler on boot CPU' "$log" \
+        elif grep -aqF '[EFI] AzOS: leaving the firmware' "$log" && grep -aqF "[DISK] boot partition: the loader's has no GPT GUID" "$log" \
+                && grep -aqF 'Starting scheduler on boot CPU' "$log" \
                 && ! grep -aqE 'FAILED:|KERNEL PANIC|\[FATAL\]|\[EFI\] refusing' "$log"; then
             ok; rm -f "$log"
-        else bad; echo "      the kernel did not reach the scheduler from UEFI; log kept: $log"; fi
+        else bad; echo "      the kernel did not reach the scheduler from UEFI, or was not told that its loader came from a disk; log kept: $log"; fi
     }
     par "riscv64: UEFI boot" rv_efi_row "riscv64: UEFI boot" tree
     par "riscv64: UEFI boot (ACPI)" rv_efi_row "riscv64: UEFI boot (ACPI)" acpi
@@ -920,7 +921,7 @@ gate_rows_rv_vector_abitest() {
         cp "$KERNEL" "$kcopy"
         row_disk $AZOS_OUT/build/disk-abitest.img "$dcopy" || { bad; echo "      the volume did not build"; return; }
         par_ready
-        "$QEMU" -machine virt -nographic -bios default -kernel "$kcopy" -smp 1 \
+        "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kcopy" -smp 1 \
             -cpu rv64,v=true,vlen=256,elen=64 -global virtio-mmio.force-legacy=false \
             -drive file="$dcopy",if=none,format=raw,id=hd0 \
             -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &

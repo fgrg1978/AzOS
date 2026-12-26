@@ -1112,8 +1112,6 @@ host_job host_canary_row "stdrt: foreign stack is not main canary" stdrt-tests t
 host_job host_canary_row "stdrt: thread pointer checked canary" stdrt-tests tls-tp-unchecked-canary thread_pointer_is_a_cell
 host_job mutant_row "stdrt: weak seed taken canary" process-hash-weak-seed
 host_job mutant_row "stdrt: seed wait without end canary" process-hash-wait-unbounded
-host_job mutant_row "std: a program's copy keeps the fixed vDSO canary" program-copy-keeps-fixed-vdso
-host_job mutant_row "std: the entry forgets the program's copy canary" std-entry-forgets-program
 host_job mutant_row "userspace: startup-state-per-copy canary" startup-state-per-copy
 host_job mutant_row "userspace: startup-pipes-per-copy canary" startup-pipes-per-copy
 host_job mutant_row "userspace: startup-state-unpublished canary" startup-state-unpublished
@@ -2998,16 +2996,17 @@ host_job mutant_row "libsys: accept keeps the last count canary" libsys-accept-s
 # gate-slot: usb_mount_row 50
 gate_rows_release_power_off_keeps_a_written_file_desktop_x86_64() {
 # What a person does with the desktop and the server presets (tools/gate/preset_release.tsv), on the
-# preset's own machine. A file written, the machine powered off from the shell, and the next boot reads
-# the file back; the reboot row asks for a reboot instead (QEMU ends at the reset: the machine boots again
-# on the same volume). Their canaries boot the second time from a fresh copy of the volume: the file is
-# not there.
+# preset's own machine. Its console is locked: a person there writes only to /tmp, which is memory. The file
+# they leave on the volume is their account: the first boot makes it and the machine is powered off from the
+# shell; the next boot finds a volume that needs no check, asks for a login and the account logs in. The reboot
+# row asks for a reboot instead (QEMU ends at the reset: the machine boots again on the same volume). Their
+# canaries boot the second time from a fresh copy of the volume, which asks for a first user and not a login.
 release_durable_rows() { # release_durable_rows <label> <preset> <power verb> <PASS|FAIL> <kept|fresh>
-    USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]" release_two_boots "$1" "$2" x86 "$4" "$5" \
-        "echo durable-ok > /fat/DUR.TXT
-!power $3
-#wait \[POWER\] $3 by" "[POWER] $3 by tid" \
-        "wc < /fat/DUR.TXT" "1 1 11"
+    USH_FORBID="$RECOVERY_PROMPT_RE|\[AUTHORITY\]|\[FAT32\] check:" release_two_boots "$1" "$2" x86 "$4" "$5" \
+        "!power $3
+#wait \[POWER\] $3 by
+#wait \[ORDERLY\] boot volume:" "[POWER] $3 by tid" \
+        "echo boot2-ok" "re:^login: " "re:^boot2-ok"
 }
 par -s "release: power-off keeps a written file (desktop x86_64)" release_durable_rows \
     "release: power-off keeps a written file (desktop x86_64)" desktop shutdown PASS kept

@@ -119,6 +119,23 @@ pub fn vfs_read_whole(path: &[u8], dst: &mut [u8], run: usize, sink: &mut dyn Fn
     found
 }
 
+/// [`vfs_read_whole`] of at most `max` bytes into a buffer of its own, which then holds the file, or the first `max` bytes of
+/// one that is too large, or nothing. A heap with no room for the buffer is a failed read.
+pub fn vfs_read_owned(path: &[u8], max: usize) -> (WholeFile, alloc::vec::Vec<u8>) {
+    let mut buf = alloc::vec::Vec::new();
+    if buf.try_reserve_exact(max).is_err() {
+        return (WholeFile::Failed, buf);
+    }
+    buf.resize(max, 0);
+    let found = vfs_read_whole(path, &mut buf, usize::MAX, &mut |_| {});
+    buf.truncate(match found {
+        WholeFile::Read(n) => n,
+        WholeFile::TooLarge => max,
+        WholeFile::Absent | WholeFile::Failed => 0,
+    });
+    (found, buf)
+}
+
 /// `Invalid` for a mount point, `NotFound` when no mount serves `path`.
 fn backend_or_not_found(path: &[u8]) -> Result<(&'static dyn FileSystem, &[u8]), FsErr> {
     match backend_for_path(path) {

@@ -32,7 +32,7 @@ fn clone_copy_pins_its_source() {
     assert!(memobj_swap_put_back(sw, 0, f));
 }
 
-/// **Canaries (by hand).** Dropping `is_pipe` from `clone_begin`: the frames
+/// **Canaries (by hand).** Dropping the `pipe_header` test from `clone_begin`: the frames
 /// of the pipe are shared. Dropping the `cow_shared` test in `pipe_header`: the
 /// count of the shared page changes.
 #[test]
@@ -169,8 +169,8 @@ fn scans_skip_ineligible_objects() {
     assert_eq!(SOLE_FRAME_SCANS.load(Ordering::Relaxed), before);
 }
 
-/// **Canary (by hand).** Dropping the `reclaim_sole_frames` calls in
-/// `swap_eligible` and `purgeable`: the sections after the clone's release go red.
+/// **Canary (by hand).** Dropping the `lock_settled` of
+/// `memobj_swap_take` and the `Settle` of `memobj_purge_volatile`: the sections after the clone's release go red.
 #[test]
 fn freed_clone_unpins_source() {
     let _g = setup();

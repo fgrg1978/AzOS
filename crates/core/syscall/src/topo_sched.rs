@@ -292,11 +292,12 @@ pub fn apply_call_budget(tid: u32, row: &str) {
 /// `[task.NAME]`, CAPS.TOML); the one its class declares (SCHED.TOML) when that
 /// is not `System`; the one of `spawner` (a task started by an agent, a user's
 /// session or a service stays that, unless its own row says otherwise: it
-/// cannot leave its spawner's provenance by being spawned); `System`. The send path then reads a
+/// cannot leave its spawner's provenance by being spawned); `System`. What the
+/// spawner had read goes to the child by `label::descend`. The send path then reads a
 /// bit, never a name (`azos_ipc::endpoint::label`). No topology, no row or no
 /// such class: the task has no principal and the table is left as it was.
 ///
-/// The row's `requests_apart` is published beside the principal (`label::request`).
+/// The row's `requests_apart` (`label::request`) and `threads_apart` (`label::read`) are published beside the principal.
 ///
 /// The envelope of a kind is the meet over every class that declares it: the
 /// table only ever tightens, so applying it again for each spawn is harmless.
@@ -319,6 +320,7 @@ pub fn apply_principal(tid: u32, row: &str, spawner: Option<u32>) {
         label::set_envelope(c.principal as u8, c.envelope as u8);
     }
     label::set_apart(tid, topo.row_requests_apart(row.as_bytes()));
+    label::set_threads_apart(tid, topo.row_threads_apart(row.as_bytes()));
     let class = topo.row_class(row.as_bytes());
     let named = topo.named_principal(row.as_bytes()).map(|k| k as u8);
     let inherited = || spawner.and_then(|p| azos_abi::ipc_msg::inherited_principal(label::principal_of(p)));

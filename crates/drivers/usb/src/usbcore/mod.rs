@@ -137,6 +137,8 @@ pub struct Device {
     pub hub: Option<Hub>,
     /// Registry id + 1 of the driver that holds interface `i`; 0: none.
     pub(crate) owner: [u8; MAX_IFACES],
+    /// Interfaces the rows admit and no driver took, by index, until [`Usb::take_undriven`] gives them out.
+    pub(crate) undriven: u8,
     /// Registry ids + 1 of the watchers attached to the device.
     pub(crate) watchers: [u8; 4],
     /// [`DeviceFacts::before`].
@@ -144,6 +146,10 @@ pub struct Device {
     pub(crate) standing: Standing,
     /// Nobody typed the code of this keyboard, and no trusted screen showed it: an administrator is asked ([`Usb::code_unanswered`]).
     pub(crate) unanswered: bool,
+    /// [`DeviceFacts::contained`].
+    pub(crate) contained: bool,
+    /// It worked before a reset that it stayed plugged in over, with the functions it has now, and had not come under containment.
+    pub(crate) stayed: bool,
     /// Its driver gave up on it, and the next pass resets it.
     pub(crate) renew: bool,
     /// Interfaces whose driver said it waits for nothing but the device's next word, by index.
@@ -162,6 +168,17 @@ impl Device {
     }
     pub fn is_hub(&self) -> bool {
         self.hub.is_some()
+    }
+    /// Class, subclass and protocol of each interface.
+    fn functions(&self) -> [u32; MAX_IFACES] {
+        let mut all = [0; MAX_IFACES];
+        all.iter_mut().zip(self.config.interfaces()).for_each(|(f, i)| *f = i.triple());
+        all
+    }
+    /// What is remembered of it over a reset. `claim` names all of it.
+    fn stay(&self, claim: Claim) -> Stay {
+        let worked = !self.contained && self.owner != [0; MAX_IFACES];
+        Stay { port: self.root_port, claim, vid_pid: self.vid_pid(), functions: self.functions(), worked, back: false }
     }
     /// [`DeviceFacts::before`].
     pub fn was(&self) -> Option<Claim> {
@@ -240,14 +257,23 @@ pub struct Stats {
     pub resumed: u32,
 }
 
-/// The newest interface the admission rows refused.
+/// The newest interface that was not let in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Refusal {
     pub root_port: u8,
     pub vid_pid: u32,
     pub triple: u32,
+    pub reason: admit::Reason,
     /// Id of the admission record, or 0 if nothing stored it.
     pub receipt: u64,
+}
+
+/// An interface the rows admit and no class driver took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Undriven {
+    pub root_port: u8,
+    pub vid_pid: u32,
+    pub triple: u32,
 }
 
 const NO_EVENT: Option<UsbEvent> = None;
@@ -258,6 +284,10 @@ pub(crate) struct Stay {
     port: u8,
     claim: Claim,
     vid_pid: u32,
+    /// [`Device::functions`]. One that comes back with others is another device.
+    functions: [u32; MAX_IFACES],
+    /// A driver had one of them, and it had not come under containment.
+    worked: bool,
     /// Its port was connected again after the reset.
     back: bool,
 }
@@ -303,6 +333,8 @@ pub struct Usb<'q, R: Regs, M: Memory, C: Clock> {
     /// [`Usb::set_keyboard`].
     keyboard: bool,
     can_ask: bool,
+    /// [`Usb::set_contained`].
+    contained: bool,
     budget: budget::PortBudget,
     /// `USB_AUTOSUSPEND_MS`. 0: never.
     autosuspend_us: u64,
@@ -412,6 +444,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
             core::ptr::addr_of_mut!((*p).approval).write(false);
             core::ptr::addr_of_mut!((*p).keyboard).write(false);
             core::ptr::addr_of_mut!((*p).can_ask).write(false);
+            core::ptr::addr_of_mut!((*p).contained).write(false);
             core::ptr::addr_of_mut!((*p).budget).write(budget::PortBudget::new());
             core::ptr::addr_of_mut!((*p).autosuspend_us).write(azos_limits::USB_AUTOSUSPEND_MS as u64 * 1000);
             &mut *p
@@ -558,6 +591,15 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.devices.iter().flatten()
     }
 
+    /// The next interface no driver took. Each is given once for each time its device is enumerated or approved.
+    pub fn take_undriven(&mut self) -> Option<Undriven> {
+        let d = self.devices.iter_mut().flatten().find(|d| d.undriven != 0)?;
+        let ix = d.undriven.trailing_zeros() as usize;
+        d.undriven &= d.undriven - 1;
+        let triple = d.config.interfaces().get(ix)?.triple();
+        Some(Undriven { root_port: d.root_port, vid_pid: d.vid_pid(), triple })
+    }
+
     pub(crate) fn mark_root(&mut self, port: u8) {
         if port >= 1 {
             let i = port as usize - 1;
@@ -680,7 +722,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
     fn note_stays(&mut self) {
         let mut stays = [None; MAX_DEVICES];
         let present = self.devices.iter().flatten().filter(|d| d.parent == 0 && !d.is_hub());
-        let present = present.map(|d| Stay { port: d.root_port, claim: self.claim_on(d.slot, WHOLE_DEVICE, d.generation), vid_pid: d.vid_pid(), back: false });
+        let present = present.map(|d| d.stay(self.claim_on(d.slot, WHOLE_DEVICE, d.generation)));
         // One that a reset caught before it was enumerated again is still in the old list.
         let all = present.chain(self.stays.into_iter().flatten()).filter(|s| self.hc.steady_before_reset(s.port));
         for (slot, s) in stays.iter_mut().zip(all) {
@@ -725,18 +767,18 @@ impl<'q, R: Regs, M: Memory, C: Clock> Usb<'q, R, M, C> {
         self.hc.port_ack(port, changes);
     }
 
-    /// The device on root port `port` is about to be reset. See [`Stay`].
-    pub(crate) fn remember(&mut self, port: u8, claim: Claim, vid_pid: u32) {
-        let at = self.stays.iter().position(|s| s.is_none_or(|s| s.port == port));
+    /// The device of `stay` is about to be reset.
+    pub(crate) fn remember(&mut self, stay: Stay) {
+        let at = self.stays.iter().position(|s| s.is_none_or(|s| s.port == stay.port));
         if let Some(i) = at {
-            self.stays[i] = Some(Stay { port, claim, vid_pid, back: true });
+            self.stays[i] = Some(Stay { back: true, ..stay });
         }
     }
 
     /// What the device just enumerated on root port `port` was before the reset.
-    pub(crate) fn take_stay(&mut self, port: u8, vid_pid: u32) -> Option<Claim> {
+    fn take_stay(&mut self, port: u8, dev: &Device) -> Option<Stay> {
         let s = self.stays.iter_mut().find(|s| s.is_some_and(|s| s.port == port))?.take()?;
-        (s.vid_pid == vid_pid).then_some(s.claim)
+        (s.vid_pid == dev.vid_pid() && s.functions == dev.functions()).then_some(s)
     }
 
 
@@ -1206,6 +1248,7 @@ impl<'q, R: Regs, M: Memory, C: Clock> Host<'q> for Usb<'q, R, M, C> {
             before: d.before,
             unlisted: d.standing.unlisted(),
             approved: matches!(d.standing, Standing::Approved { .. }),
+            contained: d.contained,
             route: d.route,
             serial: d.serial,
             named: d.config.interfaces().iter().any(|i| {

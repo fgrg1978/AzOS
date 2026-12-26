@@ -13,4 +13,4 @@ crates/core/syscall/src/fastpath.rs	2
 crates/core/syscall/src/ioring_ops.rs	5
 kernel/src/call_task.rs	1
 userspace/tests/epsrv/src/main.rs	1
-userspace/tests/ipctest/src/main.rs	30
+userspace/tests/ipctest/src/main.rs	10

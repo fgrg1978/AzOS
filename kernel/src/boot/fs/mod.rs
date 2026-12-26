@@ -76,7 +76,7 @@ fn fs_writeback_task(_: usize) {
         let mut s0 = [0u8; 512];
         let _ = read_until_a_wait_sleeps(&mut s0, azos_drv_virtio::virtio::blk::blk_irq_counts);
         let (taken, slept) = azos_drv_virtio::virtio::blk::blk_irq_counts();
-        kprintln!("[VIRTIO-BLK] by interrupt: {} taken, {} waits slept", taken, slept);
+        kprintln!("[VIRTIO-BLK] by interrupt: {} taken, {} waits slept, {} interrupts late", taken, slept, azos_drv_virtio::virtio::blk::blk_irq_late());
     }
     // Same check for an NVMe boot disk: a read of sector 0, a flush, then the MSI counts.
     #[cfg(feature = "nvme")]
@@ -85,8 +85,8 @@ fn fs_writeback_task(_: usize) {
         let rd = read_until_a_wait_sleeps(&mut s0, azos_drv_block::nvme::irq_counts);
         let fl = azos_drv_block::blkdev::flush();
         let (taken, slept) = azos_drv_block::nvme::irq_counts();
-        kprintln!("[NVME] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x})",
-            taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511]);
+        kprintln!("[NVME] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x}), {} interrupts late",
+            taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511], azos_drv_block::nvme::irq_late());
         azos_drv_block::nvme_boot::nvme_prp_selftest();
     }
     // Same check for a SATA boot disk.
@@ -96,8 +96,8 @@ fn fs_writeback_task(_: usize) {
         let rd = read_until_a_wait_sleeps(&mut s0, azos_drv_block::ahci::irq_counts);
         let fl = azos_drv_block::blkdev::flush();
         let (taken, slept) = azos_drv_block::ahci::irq_counts();
-        kprintln!("[AHCI] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x})",
-            taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511]);
+        kprintln!("[AHCI] by interrupt: {} taken, {} waits slept (read {}, flush {:?}, sig {:02x}{:02x}), {} interrupts late",
+            taken, slept, if rd { "ok" } else { "FAILED" }, fl, s0[510], s0[511], azos_drv_block::ahci::irq_late());
         #[cfg(feature = "boot-selftests")]
         ahci_queue_selftest();
     }

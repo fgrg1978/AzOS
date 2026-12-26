@@ -28,8 +28,11 @@ fi
 setenv base_bootargs "${bootargs}"
 
 # The partition all of this is read from (`azos.part=`): the kernel takes the disk
-# that has it and mounts it, instead of searching. An MBR disk has no GUID to give,
-# and a U-Boot without `part uuid` says nothing: the kernel then searches.
+# that has it and mounts it, instead of searching. `part uuid` answers
+# `<disk signature>-<number>` for an MBR disk and nothing for a card with no table.
+# Neither is a GUID, so the kernel takes the first disk it finds; if it finds none, it
+# knows that a card was here and is gone. A U-Boot without `part uuid` says nothing:
+# the kernel then only searches.
 if part uuid mmc 0:1 boot_part; then
     setenv base_bootargs "${base_bootargs} azos.part=${boot_part}"
     # The disk's own GUID tells it from another disk with a copy of the partition.

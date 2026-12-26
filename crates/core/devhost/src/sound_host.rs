@@ -359,7 +359,7 @@ impl Server {
             close_locked(&mut HOST.lock(), d);
             return Err(outcome::NO_RESOURCE);
         }
-        Ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0 })
+        Ok(Opened { period_bytes: geo.period_bytes, latency_frames: 0, life: Lent::none() })
     }
 
     fn dir(&self) -> Option<usize> {

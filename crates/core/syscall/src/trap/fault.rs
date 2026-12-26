@@ -10,7 +10,7 @@ use azos_abi::exit_note::{fault_class, ExitNote, FaultClass, FaultKind, LimitKin
 
 use super::Frame;
 use azos_arch_api::ras::{Action, HwError};
-use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault};
+use azos_syscall_api::services::{Cow, Demand, Disposition, FaultServices, KernelFault, NoPage};
 
 /// Armed, the first kernel fault in the `SPAN` bytes before `resume` steps there. Anywhere else stays fatal.
 #[cfg(feature = "ktest")]
@@ -142,7 +142,9 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             if write {
                 match S::cow(space, va) {
                     Cow::Resolved => return,
-                    // Its own page after its own fork, and an empty allocator. The task still dies. A trap has nothing to hand back to ring 3. The log does not blame a pointer.
+                    // Its own page after its own fork, and an empty allocator. The access retries: a program inside its promise does not pay for the shortage.
+                    Cow::OutOfMemory if S::wait_for_memory(va, NoPage::Dry) => return,
+                    // The wait is over. A trap has nothing to hand back to ring 3. The log does not blame a pointer.
                     Cow::OutOfMemory => {
                         S::cow_oom(va);
                         kill_user::<S, F>(frame, ExitNote::Limit(LimitKind::Pages));
@@ -159,12 +161,19 @@ pub fn page_fault<S: FaultServices<F>, F: Frame>(frame: &mut F) {
             };
             match S::demand(space, va, access) {
                 Demand::Resolved => return,
+                Demand::OutOfMemory if S::wait_for_memory(va, NoPage::Dry) => return,
+                Demand::Busy if S::wait_for_memory(va, NoPage::Moving) => return,
+                // Not a shortage: nobody waits, and nobody else pays.
+                Demand::OverLimit => {
+                    S::over_limit(va);
+                    kill_user::<S, F>(frame, ExitNote::Limit(LimitKind::Pages));
+                }
                 // Canary `demand-oom-as-segv-canary`: a `Faulted(Access)` death, as if the pointer were bad.
-                Demand::OutOfMemory if !cfg!(feature = "demand-oom-as-segv-canary") => {
+                Demand::OutOfMemory | Demand::Busy if !cfg!(feature = "demand-oom-as-segv-canary") => {
                     S::demand_oom(va);
                     kill_user::<S, F>(frame, ExitNote::Limit(LimitKind::Pages));
                 }
-                Demand::OutOfMemory | Demand::No => {}
+                Demand::OutOfMemory | Demand::Busy | Demand::No => {}
             }
             // A write to a leaf the write-back cleaned, where the CPU keeps no dirty state: set it and retry.
             if write && S::dirty(space, va) {

@@ -940,7 +940,12 @@ fn drive_safe(iface: u16, badge: u32) -> bool {
     badge != i2c::badge(2, 0x52)
 }
 
-static SAFE: crate::bus_stale::SafeOp = crate::bus_stale::SafeOp { name: "Safe", apply: drive_safe, is_safe: |_, _, sent| sent == [0] };
+static SAFE: crate::bus_stale::SafeOp = crate::bus_stale::SafeOp {
+    name: "Safe",
+    serves: |iface, badge| iface == key::I2C && badge != i2c::badge(1, 0x54),
+    apply: drive_safe,
+    is_safe: |_, _, sent| sent == [0],
+};
 static ASLEEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CLOCK: crate::bus_stale::Clock =
     crate::bus_stale::Clock { now: || 0, asleep: || ASLEEP.load(std::sync::atomic::Ordering::SeqCst), ticks_per_second: 1_000_000 };
@@ -967,10 +972,18 @@ fn stale_row_is_driven_safe() {
     crate::bus_stale::set_clock(&CLOCK);
     crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
     SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::bus_stale::forget_writes_for_test();
     let (first, second) = (i2c::badge(1, 0x50), i2c::badge(2, 0x52));
+    let wrote = |now| {
+        for badge in [first, second] {
+            let nth = crate::bus_actuator::position(key::I2C, badge).expect("a marked device");
+            crate::bus_stale::end_move(flight, nth, true);
+            crate::bus_stale::note_write_at(flight, now);
+        }
+    };
 
     assert!(!crate::bus_stale::due(1_000_000), "a row that never wrote has no output to go stale");
-    crate::bus_stale::note_write_at(flight, 1_000);
+    wrote(1_000);
     assert!(!crate::bus_stale::due(51_000), "at the bound the output still holds");
     assert!(crate::bus_stale::due(51_001), "one tick later it is stale");
     crate::bus_stale::apply_at(topo, 51_001);
@@ -984,7 +997,7 @@ fn stale_row_is_driven_safe() {
     assert_eq!(records.iter().map(|r| r.0).collect::<Vec<_>>(), vec![azos_decision::Verdict::Admit as u8, azos_decision::Verdict::Refuse as u8]);
     assert!(records.iter().all(|r| r.1 & 0xff == cause), "the cause byte says stale");
 
-    crate::bus_stale::note_write_at(flight, 1_000_000);
+    wrote(1_000_000);
     assert!(!crate::bus_stale::due(1_000_001), "a write renews the output");
     assert!(crate::bus_stale::due(1_050_001));
 
@@ -997,6 +1010,8 @@ fn stale_row_is_driven_safe() {
     ASLEEP.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(!crate::bus_stale::due(1_050_001), "the wake finds nothing stale");
 
+    crate::bus_stale::forget_writes_for_test();
+    SAFE_CALLS.lock().unwrap().clear();
     let s = scene(0);
     azos_sched::seed_row::shim_bind_row(s.tid, flight);
     let mut d = I2cServer(caller(&s, first, CapPerms::RW));
@@ -1010,6 +1025,93 @@ fn stale_row_is_driven_safe() {
     assert!(!crate::bus_stale::due(50_002), "a driver that only polls renewed the output");
     assert!(d.write(Bytes::from_slice(&[1])).is_ok());
     assert!(crate::bus_stale::due(50_002), "an admitted write stamps the row at the clock's tick");
+    crate::bus_stale::apply_at(topo, 50_002);
+    assert_eq!(*SAFE_CALLS.lock().unwrap(), vec![(key_i2c, first)], "the row never wrote its other device");
+}
+
+/// A row's silence stops the devices it moved last and no other: the one that took a device over goes on driving it.
+/// **Mutants** `stale-stops-anothers`, `stale-mover-forgotten`, `stale-late-move-kept`.
+#[test]
+fn stale_row_stops_own_devices() {
+    let _g = serial();
+    crate::bus_stale::set_clock(&CLOCK);
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    let row = |name: &str| format!(
+        "[task.{name}]\nperiod_us = 10000\nstale_after_us = 30000\nsafe_op = \"Safe\"\ncaps = [\n\
+         {{ kind = \"endpoint\", target = \"i2c.1.0x50\", perm = \"w\", class = \"actuator\" }},\n]\n");
+    let text = format!("format = \"1.{}\"\n{}{}", azos_topology::parser::CAPS_FORMAT_MINOR, row("FIRST.ELF"), row("SECOND.ELF"));
+    let mut topo = Box::new(azos_topology::Topology::empty());
+    azos_topology::parse_caps(text.as_bytes(), &mut topo).expect("the rows parse");
+    let nth = crate::bus_actuator::position_in(&topo, key::I2C, DEVICE).expect("a marked device");
+    let (first, second) = (0, 1);
+    let calls = || SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).len();
+    // Each entry: the row that writes, whether it moves the device, and the tick. Then the ticks the watchdog looks at.
+    let stops = |writes: &[(usize, bool, u64)], looks: &[u64]| {
+        crate::bus_stale::forget_writes_for_test();
+        SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for &(row, moves, now) in writes {
+            crate::bus_stale::note_write_at(row, now);
+            if moves {
+                crate::bus_stale::end_move(row, nth, true);
+            }
+        }
+        looks.iter().map(|&now| {
+            crate::bus_stale::apply_at(&topo, now);
+            calls()
+        }).collect::<Vec<_>>()
+    };
+    let taken_over = [(first, true, 1_000), (second, true, 20_000)];
+    assert_eq!(stops(&taken_over, &[40_000, 60_000, 90_000]), [0, 1, 1], "the first is silent, then the second");
+    let stopped_by_other = [(first, true, 1_000), (second, false, 2_000)];
+    assert_eq!(stops(&stopped_by_other, &[31_500]), [1], "a stop takes the device from nobody");
+
+    // The row is found silent while its bytes are on the bus.
+    assert_eq!(stops(&[(second, true, 1_000), (first, false, 1_000)], &[2_000]), [0]);
+    crate::bus_stale::apply_at(&topo, 31_500);
+    let before = calls();
+    crate::bus_stale::end_move(first, nth, true);
+    crate::bus_stale::apply_at(&topo, 31_600);
+    assert_eq!(calls(), before + 1, "a move that landed late is stopped as well");
+    crate::bus_stale::forget_writes_for_test();
+}
+
+/// A move that fails on the bus takes the device from nobody, and one nobody drove is its own: some row's silence stops
+/// it either way. **Mutants** `stale-failed-move-takes-device`, `stale-failed-move-is-nobodys`, `stale-stop-takes-device`.
+#[test]
+fn failed_move_keeps_mover() {
+    let _g = serial();
+    super::subtree_policy::topology();
+    let topo = azos_topology::get().expect("the test topology");
+    let row = |name: &[u8]| topo.tasks().iter().position(|r| r.name.as_bytes() == name).expect("a row");
+    // Both may move the device, and only the flight row has a period.
+    let (flight, other) = (row(b"FLIGHT.ELF"), row(b"autorun"));
+    crate::bus_stale::set_clock(&CLOCK);
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    // A task keeps the row it was first bound to, so each row has its own.
+    let task = |row: usize| {
+        let tid = fresh_tid();
+        azos_sched::seed_row::shim_bind_row(tid, row);
+        assert_eq!(azos_sched::seed_row::row_of(tid), Some(row));
+        tid
+    };
+    let (flight, other) = (task(flight), task(other));
+    let stops = |writes: &[(u32, u8, bool)]| {
+        crate::bus_stale::forget_writes_for_test();
+        SAFE_CALLS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        for &(tid, byte, lands) in writes {
+            let who = Caller { tid, badge: DEVICE, rights: CapPerms::RW, ep: 0 };
+            let out = if lands { Out::ok(()) } else { Out::err(outcome::FAULT) };
+            assert_eq!(crate::output_gate::bus(&who, key::I2C, 1, true, &[byte], || out), out);
+        }
+        crate::bus_stale::apply_at(topo, 50_002);
+        SAFE_CALLS.lock().unwrap().clone()
+    };
+    let stopped = vec![(key::I2C, DEVICE)];
+    assert_eq!(stops(&[(flight, 1, true), (other, 1, false)]), stopped, "the row that drove it went silent");
+    assert_eq!(stops(&[(flight, 1, false)]), stopped, "its bytes may have arrived in part");
+    assert_eq!(stops(&[(flight, 1, true), (other, 1, true)]), vec![], "the other row drives it now");
+    assert_eq!(stops(&[(other, 1, true), (flight, 0, true)]), vec![], "a stop takes the device from nobody");
+    crate::bus_stale::forget_writes_for_test();
 }
 
 // ── Marked outputs ────────────────────────────────────────────────────────
@@ -1355,6 +1457,34 @@ fn range_judged_by_farthest_line() {
         let seen: Vec<_> = asked().into_iter().map(|a| (a.0.badge, a.0.pct)).collect();
         assert_eq!(seen, vec![(badge, pct)], "levels {level:#06b}");
     }
+}
+
+/// The boot names each marked bus device a row may write no registered stop serves, and no other device: a mark is the
+/// device's, whichever grant carries it. **Mutants**
+/// `unknown-stop-of-another-device`, `bus-mark-own-grant-only`, `unknown-stop-unnamed-row`, `unknown-stop-known-row`, `unknown-stop-readers`, `unknown-stop-unsaid`.
+#[test]
+fn unknown_bus_stop_is_named() {
+    let _g = serial();
+    crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");
+    let period = "period_us = 10000\nstale_after_us = 30000\nsafe_op";
+    let grant = |target: &str, perm: &str, mark: &str| format!("  {{ kind = \"endpoint\", target = \"{target}\", perm = \"{perm}\"{mark} }},\n");
+    let marked = ", class = \"actuator\"";
+    let text = format!(
+        "format = \"1.{}\"\n[task.KNOWN.ELF]\n{period} = \"Safe\"\ncaps = [\n{}{}]\n[task.TYPO.ELF]\n{period} = \"Saef\"\ncaps = [\n{}{}]\n\
+         [task.NONE.ELF]\ncaps = [\n{}{}{}]\n",
+        azos_topology::parser::CAPS_FORMAT_MINOR,
+        grant("i2c.1.0x50", "w", marked), grant("i2c.1.0x54", "w", marked),
+        grant("i2c.1.0x51", "w", marked), grant("i2c.1.0x40", "rw", ""),
+        grant("spi.0.2", "rw", marked), grant("i2c.1.0x53", "r", marked), grant("i2c.1.0x50", "w", ""),
+    );
+    let mut topo = Box::new(azos_topology::Topology::empty());
+    azos_topology::parse_caps(text.as_bytes(), &mut topo).expect("the rows parse");
+    let mut named = Vec::new();
+    crate::bus_stale::each_unknown_stop(&topo, |row, device| named.push(format!("{row} {device}")));
+    assert_eq!(named, ["KNOWN.ELF i2c.1.0x54", "TYPO.ELF i2c.1.0x51", "NONE.ELF spi.0.2", "NONE.ELF i2c.1.0x50"]);
+    let gate = include_str!("../../../../crates/core/devhost/src/output_gate.rs");
+    let said = gate.split("pub fn say_bad_marks()").nth(1).expect("the boot's report");
+    assert!(said.contains("bus_stale::each_unknown_stop(t, |row, device| {\n            azos_records::kerr!("));
 }
 
 /// A row that reads as a mark and is none is named at boot. A wheel's `safe_state` is not this file's.

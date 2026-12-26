@@ -33,7 +33,6 @@ kernel/src/boot/smp.rs	2
 kernel/src/boot/sysimage.rs	1
 kernel/src/lat_trace.rs	1
 kernel/src/prof.rs	5
-kernel/src/tasks/create.rs	1
 micro/src/hw.rs	5
 micro/src/kernel.rs	4
 micro/src/main.rs	7

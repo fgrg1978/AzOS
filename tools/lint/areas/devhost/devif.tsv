@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 32
+# api_level 34
 acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
 acpi::const ARGS	const ARGS: usize = 3
 acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
@@ -301,7 +301,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 32
+crate::const API_LEVEL	const API_LEVEL: u16 = 34
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16
@@ -796,6 +796,11 @@ keys::field Policy.max_uses	u32
 keys::field Policy.purpose	u8
 keys::field Policy.ttl_s	u32
 keys::field Policy.wrappable	bool
+keys::fn Credential::none	const fn none() -> Self
+keys::fn Credential::take	fn take(words: &mut [u64; BLOCK_WORDS]) -> Self
+keys::fn Credential::words	fn words(&self) -> &[u64; BLOCK_WORDS]
+keys::impl impl Drop for Credential	
+keys::impl impl Wire for Credential	
 keys::impl impl Wire for Policy	
 keys::mod backend	
 keys::mod envelope	
@@ -808,17 +813,19 @@ keys::purpose::const WRAP	const WRAP: u8 = 8
 keys::report_kind::const KEX	const KEX: u32 = 1
 keys::report_kind::const KEY	const KEY: u32 = 0
 keys::report_kind::const REQUEST	const REQUEST: u32 = 2
+keys::struct Credential	struct Credential @opaque
 keys::struct KeyBuf	struct KeyBuf
 keys::struct Policy	struct Policy
 keys::trait Keys	trait Keys
 keys::trait Keys/fn derive	fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn destroy	fn destroy(&mut self, key: u32) -> Out<()> @req
-keys::trait Keys/fn device_answer	fn device_answer(&mut self, device: u64, yes: u32) -> Out<()> @req
-keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS], code: u64) -> Out<u64> @req
+keys::trait Keys/fn device_answer	fn device_answer(&mut self, device: u64, yes: u32, credential: Credential) -> Out<()> @req
+keys::trait Keys/fn first_user	fn first_user(&mut self, user: [u64; NAME_WORDS], credential: Credential, code: u64) -> Out<u64> @req
 keys::trait Keys/fn generate	fn generate(&mut self, name: [u64; NAME_WORDS], policy: Policy) -> Out<u32> @req
 keys::trait Keys/fn import	fn import(&mut self, policy: Policy, secret: [u64; BLOCK_WORDS]) -> Out<u32> @req
 keys::trait Keys/fn kex_cookie	fn kex_cookie(&mut self) -> Out<[u64; 2]> @req
-keys::trait Keys/fn login	fn login(&mut self, user: [u64; NAME_WORDS], credential: [u64; BLOCK_WORDS]) -> Out<u64> @req
+keys::trait Keys/fn login	fn login(&mut self, user: [u64; NAME_WORDS], credential: Credential) -> Out<u64> @req
+keys::trait Keys/fn login_confirm	fn login_confirm(&mut self, order: [u64; 2], credential: Credential) -> Out<()> @req
 keys::trait Keys/fn login_drop	fn login_drop(&mut self, end_session: u32) -> Out<()> @req
 keys::trait Keys/fn login_grant	fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64> @req
 keys::trait Keys/fn login_prove	fn login_prove(&mut self, buf: Cap<KeyBuf>, user: [u64; NAME_WORDS]) -> Out<()> @req
@@ -1164,6 +1171,7 @@ sound::const FMT_S16	const FMT_S16: u32 = 1
 sound::const FMT_S24	const FMT_S24: u32 = 2
 sound::const FMT_S32	const FMT_S32: u32 = 3
 sound::const FORMATS_ALL	const FORMATS_ALL: u32 = format_bit(FMT_S16) | format_bit(FMT_S24) | format_bit(FMT_S32) | format_bit(FMT_F32)
+sound::const LIFE_RIGHTS	const LIFE_RIGHTS: u16 = CapPerms::WRITE.bits() as u16
 sound::const MIC_ADMITTED	const MIC_ADMITTED: u32 = 0
 sound::const MIC_ENDED	const MIC_ENDED: u32 = 6
 sound::const MIC_NO_GRANT	const MIC_NO_GRANT: u32 = 1
@@ -1200,6 +1208,7 @@ sound::field Info.period_frames_max	u32
 sound::field Info.period_frames_min	u32
 sound::field Info.rate_hz	u32
 sound::field Opened.latency_frames	u32
+sound::field Opened.life	Lent<Life>
 sound::field Opened.period_bytes	u32
 sound::field Params.channels	u32
 sound::field Params.dir	u32
@@ -1230,6 +1239,7 @@ sound::fn device_badge	const fn device_badge(n: u32) -> u32
 sound::fn format_bit	const fn format_bit(format: u32) -> u32
 sound::fn sample_bytes	const fn sample_bytes(format: u32) -> Option<u32>
 sound::format device_badge	{ n + 1 }
+sound::impl impl Default for Opened	
 sound::impl impl Wire for Info	
 sound::impl impl Wire for Opened	
 sound::impl impl Wire for Params	
@@ -1238,6 +1248,7 @@ sound::struct Arena	struct Arena
 sound::struct DoneQueue	struct DoneQueue
 sound::struct Geometry	struct Geometry
 sound::struct Info	struct Info
+sound::struct Life	struct Life
 sound::struct Opened	struct Opened
 sound::struct Params	struct Params
 sound::struct Period	struct Period

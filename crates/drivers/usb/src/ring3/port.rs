@@ -279,7 +279,7 @@ impl<'q, S: Sys> Host<'q> for Port<'q, S> {
 
     /// The kernel offers only claims it admitted; the facts an admission rule reads are the kernel's and are not repeated here.
     fn facts(&self, _claim: Claim, _conflicting: fn(u8) -> bool) -> Option<DeviceFacts> {
-        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false, before: None, route: 0, serial: Text::EMPTY, named: false, unlisted: false, approved: false })
+        Some(DeviceFacts { root_port: 0, tier: 0, composite_conflict: false, before: None, route: 0, serial: Text::EMPTY, named: false, unlisted: false, approved: false, contained: false })
     }
 }
 

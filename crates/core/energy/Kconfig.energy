@@ -144,21 +144,27 @@ endchoice
 config THERMAL
     # cargo-feature: thermal
     bool "Thermal framework: zones, trips and cooling by OPP capping"
-    depends on ENERGY
     depends on SOC_FRAMEWORKS || !SOC_STARFIVE
     # The Raspberry Pi's sensor and ARM clock are the VideoCore firmware's.
     depends on RPI_FIRMWARE || !ARCH_AARCH64
+    default y if ARCH_X86_64 || SOC_STARFIVE || SOC_K1 || (RPI_FIRMWARE && !BOARD_QEMU)
     default y if ENERGY && !HWCLASS_EMBEDDED && (PRESET_ROBOT || PRESET_IOT_HMI || PRESET_GATEWAY || USE_DESKTOP || PRESET_SERVER)
     help
       Emits the kernel cargo feature `thermal` (tools/build/kconfig_to_cargo.py).
       crates/core/energy (thermal, opp) decides, crates/drivers/thermal
-      reads the sensors and moves the clocks: the DTB's `thermal-zones`
+      reads the sensors and, with ENERGY, moves the clocks: the DTB's `thermal-zones`
       become zones with trips; a hot trip caps the performance domain by OPP
       steps, never below the real-time deadline floor or the WCET safety
       floor; what the clock cannot do (a floor holds it up, the clock will
       not move, the sensor is lost) raises the degrade level, and a critical
-      trip requests an orderly shutdown. A lost sensor caps its domains at
-      the deepest state of the zone's cooling maps.
+      trip requests an orderly shutdown (a flying drone lands first). With
+      ENERGY off, the sensor and trips still run without an OPP model or
+      governor. Passive heat that no clock and no working fan answers
+      raises cautious; hot raises slow. On a robot the stricter of this
+      level and the ordered one stands. In the air a drone lands only on a
+      hot trip that stands over three reads, on a lost sensor or on a
+      critical trip; every level above full bars its arm. A lost sensor caps its domains at the deepest state
+      of the zone's cooling maps.
 
       Board support: Raspberry Pi (temperature and ARM clock through the
       VideoCore mailbox, `brcm,bcm2835-mbox`), StarFive JH7110 (sfctemp,
@@ -211,10 +217,9 @@ config THERMAL
       choices with no zone. A board with no sensor (QEMU, an x86_64 machine
       whose probe finds none) builds no zone; with no clock to move either,
       no task: nothing reads a sensor and no clock is touched (invariant
-      I4). Not wired yet: the level reaches no consumer (the power
-      service has no channel for a level the kernel raised); `thermal/` and
-      the console are where it shows. Not for a small board
-      (HWCLASS_EMBEDDED), which keeps its own native handling.
+      I4). The power service has no channel for a level the kernel raised;
+      `thermal/` and the console expose it. Small boards with no supported
+      sensor keep their native handling.
       n = not linked.
 
 config THERMAL_TASK_PRIORITY
@@ -222,7 +227,7 @@ config THERMAL_TASK_PRIORITY
     range 12 30
     default 20
     help
-      Read only with ENERGY. kernel/src/boot/thermal.rs, `thermal`: the task that reads the zones,
+      Read only with ENERGY or THERMAL. kernel/src/boot/thermal.rs, `thermal`: the task that reads the zones,
       caps the clocks and applies the energy governor's choices (with ENERGY
       alone, on a board with a clock to move, it only applies them). Not real-time (but see
       SCHED_ALL_RT_WATCH when every CPU is), and pinned to a CPU outside

@@ -24,7 +24,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(kani)',
     'cfg(loom)',
     'cfg(feature, values("compmgr-lazy-nowake-canary", "compmgr-lazy-final-canary", "compmgr-lazy-eager-canary", "compmgr-mask32-canary", "compmgr-pending-hard-canary", "compmgr-poll-canary"))',
-    'cfg(feature, values("fork-row-instance-canary", "exec-pin-kept-canary", "personality-linux", "personality-foreign", "row-failure-done-canary"))',
+    'cfg(feature, values("fork-row-instance-canary", "exec-pin-kept-canary", "driver-swap", "personality-linux", "personality-foreign", "row-failure-done-canary"))',
     'cfg(feature, values("personality-state", "az-modules", "sysimage", "board-image", "page-16k", "page-64k"))',
 ] }
 

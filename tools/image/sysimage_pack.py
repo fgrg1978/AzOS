@@ -8,11 +8,12 @@ Every client of one image was linked with the same image prefix at the window
 (tools/build/sysimage_link.py). This module:
 
   * compares that prefix across the clients byte for byte, and the image's data
-    template in each client's data block (its upcall table excepted): any
+    template in each client's data block (what the upcall table holds excepted): any
     difference fails the build, it never ships a wrong image;
   * writes the image: the window's read-only and read-execute bytes as two
     `PT_LOAD` segments at the window, read-only and read-execute whatever the
-    link said, nothing writable; and behind them the `DT_RELR` table of the
+    link said, nothing writable; the GNU property note of its objects, by which
+    the kernel guards the text; and behind them the `DT_RELR` table of the
     window's words, which the kernel adds the image's displacement to before
     it seals the pages (program header `PT_SYSIMAGE_RELR`);
   * packs each client: the two window segments leave the file, the dynamic
@@ -20,11 +21,18 @@ Every client of one image was linked with the same image prefix at the window
     go (the linked ELF stays the symbol file), and an `AZOS` note of type
     `azos_abi::SYSIMAGE_NOTE_TYPE` naming the image (digest, base, length, bytes
     of the data block behind it) goes first among the program headers, before
-    any `PT_LOAD`.
+    any `PT_LOAD`. Its bytes take the room the layout keeps for them at the start
+    of the file (`NOTE_ROOM`): the kernel judges a large image by its first
+    `HEAD_BYTES`, and a client whose notes end past them is not packed. The program
+    header `PT_SYSIMAGE_CALLS` covers the pages of the upcall table and of the image's
+    vDSO word, which the kernel seals once it has written them.
 
 The kernel moves the image with its data block, and the program, by two
 distances. `check_apart` holds two links of one client, the image at another
-place in the second, to what the kernel's own relocation gives.
+place in the second, to what the kernel's own relocation gives. `check_calls`
+refuses a client whose data block names an address of the program outside the
+upcall table, or whose upcall table holds anything but the program's functions. `check_pads` holds every address a program or the image calls
+through to a landing pad.
 
 Canary `SYSIMAGE_PACK_NOCOMPARE=1` (environment): the compare is skipped
 (`test_sysimage_pack.py` must fail).
@@ -33,14 +41,26 @@ import hashlib
 import os
 import struct
 
-PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_PHDR, PT_GNU_STACK = 1, 2, 4, 6, 0x6474E551
+PT_LOAD, PT_DYNAMIC, PT_NOTE, PT_PHDR, PT_GNU_STACK, PT_GNU_PROPERTY = 1, 2, 4, 6, 0x6474E551, 0x6474E553
 PF_X, PF_W, PF_R = 1, 2, 4
 DT_NULL, DT_RELA, DT_RELASZ, DT_RELACOUNT = 0, 7, 8, 0x6FFFFFF9
 DT_RELRSZ, DT_RELR = 35, 36
 SYSIMAGE_NOTE_TYPE = 3
 # `elf_bounds::PT_SYSIMAGE_RELR`.
 PT_SYSIMAGE_RELR = 0x60000001
+# `elf_bounds::PT_SYSIMAGE_CALLS`.
+PT_SYSIMAGE_CALLS = 0x60000002
 NOTE_NAME = b"AZOS\0"
+# `elf_bounds::HEAD_BYTES`: a large image is judged by these first bytes of its file.
+HEAD_BYTES = 4096
+# The section of a client's layout that the packer writes the note over.
+NOTE_ROOM, NOTE_ROOM_LEN = ".azos.sysimage.note", 72
+# By ELF machine: the property that holds the landing-pad bit (bit 0), and the instructions an indirect call may land on:
+# `endbr64`; `bti c`, `bti jc`, `paciasp`, `pacibsp`.
+PADS = {
+    0x3E: (0xC0000002, (bytes.fromhex("f30f1efa"),)),
+    0xB7: (0xC0000000, tuple(struct.pack("<I", w) for w in (0xD503245F, 0xD50324DF, 0xD503233F, 0xD503237F))),
+}
 EHDR, PHDR, SHDR = "<16sHHIQQQIHHHHHH", "<IIQQQQQQ", "<IIQQQQIIQQ"
 
 
@@ -89,11 +109,11 @@ class Elf:
 
 
 def window_of(elf):
-    """(base, data block start, slot table length) of a linked client, from
+    """(base, text start, text end, data block start) of a linked client, from
     the sections the layout script names."""
     base = elf.section(".sysimg.rodata")[0]
     t_at, t_len, _ = elf.section(".sysimg.text")
-    d_at = elf.section(".sysimg.data")[0]
+    d_at = elf.section(".sysimg.calls")[0]
     return base, t_at, t_at + t_len, d_at
 
 
@@ -154,29 +174,77 @@ def check_apart(name, one, other):
             raise PackError(f"{name}: {sec} at {at + i:#x} holds the distance between the program and the image")
 
 
-def compare(clients, slots):
-    """Refuse unless every client carries the same window and data template.
-    `clients` maps a name to its linked `Elf`; `slots` is the upcall table's
-    byte length at the start of `.sysimg.data`."""
+def in_code(elf, at):
+    return any(p[0] == PT_LOAD and p[1] & PF_X and p[3] <= at < p[3] + p[5] for p in elf.ph)
+
+
+def check_calls(name, elf, upcalls):
+    """The image's data block names an address of the program in its upcall table alone: the rest of it stays writable. Each slot
+    of the table is a word the kernel moves that points into the program's code. `upcalls` is `(symbol, optional)` of each: a
+    program may lack an optional one, and its slot is then zero."""
+    group, (at, size, _), words = group_of(elf), elf.section(".sysimg.calls"), relative_words(elf)
+    for w, to in words.items():
+        if at + size <= w < group[1] and not in_group(to, group):
+            raise PackError(f"{name}: the image would reach {to:#x} of the program through the writable word at {w:#x}")
+    if size != 8 * len(upcalls):
+        raise PackError(f"{name}: an upcall table of {size} bytes for {len(upcalls)} upcalls")
+    for w, (symbol, optional) in zip(range(at, at + size, 8), upcalls):
+        to = words.get(w)
+        if to is None and elf.read_va(w, 8) == bytes(8):
+            if not optional:
+                raise PackError(f"{name}: its {symbol} upcall resolves to nothing")
+        elif to is None or in_group(to, group) or not in_code(elf, to):
+            raise PackError(f"{name}: its {symbol} upcall is not code of the program")
+
+
+def marked(elf):
+    """Whether the GNU properties of a linked file say that every object of it was built with landing pads."""
+    kind, _ = PADS.get(elf.machine, (None, ()))
+    for p in elf.ph:
+        if p[0] != PT_GNU_PROPERTY:
+            continue
+        note = elf.d[p[2]:p[2] + p[5]]
+        at, end = 16, 16 + struct.unpack_from("<I", note, 4)[0]
+        while at + 8 <= end:
+            ty, size = struct.unpack_from("<II", note, at)
+            if ty == kind and size == 4:
+                return bool(note[at + 8] & 1)
+            at += 8 + (size + 7 & ~7)
+    return False
+
+
+def check_pads(name, elf, static):
+    """The client `elf` keeps the mark its `static` build has, and each word the kernel relocates that points to code, of the
+    program or of the image, points at a landing pad: the kernel guards both texts by that mark."""
+    if not marked(static):
+        return
+    if not marked(elf):
+        raise PackError(f"{name}: an object of its link carries no landing-pad property, so it would run unguarded")
+    for at, to in relative_words(elf).items():
+        if in_code(elf, to) and elf.read_va(to, 4) not in PADS[elf.machine][1]:
+            raise PackError(f"{name}: the word at {at:#x} points to code at {to:#x} that has no landing pad")
+
+
+def compare(clients):
+    """Refuse unless every client carries the same window and data template, and an upcall table of one length.
+    `clients` maps a name to its linked `Elf`."""
     if os.environ.get("SYSIMAGE_PACK_NOCOMPARE") == "1":
         return
     ref_name, ref = next(iter(clients.items()))
-    want = {n: ref.section(n) for n in (".sysimg.rodata", ".sysimg.text", ".sysimg.data", ".sysimg.bss")}
+    want = {n: ref.section(n) for n in (".sysimg.rodata", ".sysimg.text", ".sysimg.calls", ".sysimg.vdso", ".sysimg.data", ".sysimg.bss")}
     for name, elf in clients.items():
         for sec, (at, size, body) in want.items():
             got = elf.section(sec)
-            if sec == ".sysimg.data":
-                body, gbody = body[slots:], got[2][slots:]
-            else:
-                gbody = got[2]
+            gbody = body if sec == ".sysimg.calls" else got[2]
             if got[0] != at or got[1] != size or gbody != body:
                 diff = next((i for i in range(min(len(body), len(gbody))) if body[i] != gbody[i]), None)
                 where = f" first at {at + diff:#x}" if diff is not None else f" ({got[0]:#x}+{got[1]} vs {at:#x}+{size})"
                 raise PackError(f"{name}: {sec} differs from {ref_name}'s{where}")
 
 
-def sysimage_bytes(elf, page):
-    """The image's file from one linked client: a header page, the window, then the table of the window's words."""
+def sysimage_bytes(elf, page, marks=b""):
+    """The image's file from one linked client: a header page, the window, then the table of the window's words. `marks` is the
+    GNU property note of the image's objects, kept in the header page."""
     base, t_at, t_end, d_at = window_of(elf)
     ro_at, ro_len, ro = elf.section(".sysimg.rodata")
     _, t_len, text = elf.section(".sysimg.text")
@@ -195,11 +263,16 @@ def sysimage_bytes(elf, page):
     phs = [(PT_LOAD, PF_R, page, base, base, ro_len, ro_len, page),
            (PT_LOAD, PF_R | PF_X, page + t_at - base, t_at, t_at, t_len, t_len, page),
            (PT_SYSIMAGE_RELR, PF_R, page + end - base, base, base, len(table), group[1] - base, 8)]
+    if marks:
+        phs.append((PT_GNU_PROPERTY, PF_R, 0, 0, 0, len(marks), len(marks), 8))
     # Section headers in the header page (what tools/lint/size_budget.py and
     # objdump read): .rodata and .text over the two segments.
     names = b"\0.rodata\0.text\0.shstrtab\0"
     sh_at = 64 + 56 * len(phs)
     str_at = sh_at + 64 * 4
+    marks_at = str_at + len(names) + 7 & ~7
+    if marks:
+        phs[-1] = phs[-1][:2] + (marks_at,) + phs[-1][3:]
     shs = [bytes(64),
            struct.pack(SHDR, 1, 1, 2, base, page, ro_len, 0, 0, 16, 0),
            struct.pack(SHDR, 9, 1, 6, t_at, page + t_at - base, t_len, 0, 0, 4, 0),
@@ -212,12 +285,21 @@ def sysimage_bytes(elf, page):
         struct.pack_into(PHDR, head, 64 + 56 * i, *p)
     head[sh_at:sh_at + 64 * len(shs)] = b"".join(shs)
     head[str_at:str_at + len(names)] = names
+    head[marks_at:marks_at + len(marks)] = marks
+    if len(head) != page:
+        raise PackError("the headers of the image outgrow their page")
     return bytes(head) + bytes(win) + table, base, end - base
 
 
 def note_bytes(digest, base, length, data):
     desc = digest + struct.pack("<QII", base, length, data)
     return struct.pack("<III", len(NOTE_NAME), len(desc), SYSIMAGE_NOTE_TYPE) + NOTE_NAME + b"\0" * 3 + desc
+
+
+def judged_end(data):
+    """Where the part of a file ends that the kernel reads before it judges the image: its headers and its notes."""
+    e = Elf(data)
+    return max([e.e[5] + e.e[9] * e.e[10]] + [p[2] + p[5] for p in e.ph if p[0] in (PT_NOTE, PT_GNU_PROPERTY)])
 
 
 def relr_places(table):
@@ -280,7 +362,9 @@ def names_image(elf):
 def pack(elf, digest, page):
     """The shipped file of one linked client."""
     lo, end = group_of(elf)
-    hi = elf.section(".sysimg.data")[0]
+    hi, sealed = (elf.section(s)[0] for s in (".sysimg.calls", ".sysimg.data"))
+    if hi % page or sealed % page or sealed <= hi:
+        raise PackError("the upcall table has no pages of its own")
     d = bytearray(elf.d)
     dyn = next((p for p in elf.ph if p[0] == PT_DYNAMIC), None)
     if dyn:
@@ -312,9 +396,11 @@ def pack(elf, digest, page):
     if any(p[3] < end and p[3] + p[6] > lo and not (hi <= p[3] and p[3] + p[6] <= end) for p in kept):
         raise PackError("a segment holds bytes of the program and of the image's data block")
     note = note_bytes(digest, lo, hi - lo, end - hi)
+    room_at, room, _ = elf.section(NOTE_ROOM)
+    if room < len(note):
+        raise PackError(f"the layout keeps {room} bytes for the note, it takes {len(note)}")
     out = bytearray()
     moved = []
-    note_at = None
     for p in kept:
         off = len(out) if p[2] else 0
         if p[2]:
@@ -326,10 +412,10 @@ def pack(elf, digest, page):
         else:
             out += body
         moved.append((p, off))
-        # Beside the headers: the kernel judges a large image from the start of its file, before it reads the rest.
-        if note_at is None:
-            note_at = (len(out) + 3) & ~3
-            out += bytes(note_at - len(out)) + note
+    note_at = next((off + room_at - p[3] for p, off in moved if p[3] <= room_at and room_at + room <= p[3] + p[5]), None)
+    if note_at is None:
+        raise PackError("the room of the note is in no segment of the program")
+    out[note_at:note_at + len(note)] = note
 
     def delta(p):
         for q, off in moved:
@@ -349,7 +435,11 @@ def pack(elf, digest, page):
             dl = delta(p)
             if dl is not None:
                 phs.append([p[0], p[1], p[2] + dl] + p[3:])
-    phs.insert(0, [PT_NOTE, PF_R, note_at, 0, 0, len(note), len(note), 4])
+    calls_at = next((off + hi - p[3] for p, off in moved if p[3] <= hi and sealed <= p[3] + p[5]), None)
+    if calls_at is None:
+        raise PackError("the upcall table is not in one segment of the client's file")
+    phs.append([PT_SYSIMAGE_CALLS, PF_R, calls_at, hi, hi, sealed - hi, sealed - hi, page])
+    phs.insert(0, [PT_NOTE, PF_R, note_at, room_at, room_at, len(note), len(note), 4])
     phdr = next((p for p in elf.ph if p[0] == PT_PHDR), None)
     if phdr:
         phs.insert(0, [PT_PHDR, phdr[1], phdr[2], phdr[3], phdr[4], 56 * (len(phs) + 1), 56 * (len(phs) + 1), phdr[7]])
@@ -362,6 +452,8 @@ def pack(elf, digest, page):
         struct.pack_into(PHDR, out, 64 + 56 * i, *([0] * 8))
     for i, p in enumerate(phs):
         struct.pack_into(PHDR, out, 64 + 56 * i, *p)
+    if judged_end(out) > HEAD_BYTES:
+        raise PackError(f"its headers and notes end at {judged_end(out):#x}, the kernel judges it by the first {HEAD_BYTES} bytes")
     return bytes(out)
 
 

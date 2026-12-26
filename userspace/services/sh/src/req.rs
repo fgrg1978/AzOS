@@ -66,6 +66,15 @@ impl ReqBuilder {
     }
 }
 
+/// An argument may be a password.
+impl Drop for ReqBuilder {
+    fn drop(&mut self) {
+        self.argv.fill(0);
+        // Nobody reads it again, so without this the compiler may leave the zeros out.
+        core::hint::black_box(&self.argv);
+    }
+}
+
 impl Default for ReqBuilder {
     fn default() -> Self { Self::new() }
 }

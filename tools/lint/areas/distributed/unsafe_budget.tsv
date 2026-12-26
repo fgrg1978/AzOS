@@ -12,4 +12,4 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 userspace/lib/rpc	0	0	0	0	1	-
 userspace/services/rpcquic	0	0	0	0	1	-
-userspace/services/rpcsrv	6	0	3	1	0	-
+userspace/services/rpcsrv	0	0	0	0	1	-

@@ -3022,6 +3022,30 @@ fn relink_finds_another_disk() {
     }
 }
 
+/// The same disk pulled and put back is counted, before a command meets it and only once. A link reset of the driver's own is not.
+/// Mutants `ahci-pulled-unseen`, `ahci-pulled-forgotten`, `ahci-gone-uncounted`, `ahci-own-reset-counted`.
+#[test]
+fn pulled_disk_is_counted() {
+    let m = Mock::new(1, 0, 64);
+    let hw = new_ahci(&m, false);
+    assert_eq!(hw.arrivals(), 0, "the one that was brought up");
+    for pulls in 1..3 {
+        m.with(|m| swap_disk(m, false));
+        assert_eq!(hw.arrivals(), pulls, "no command has met it");
+        assert_eq!((read(&hw, 4, 1).0, hw.arrivals()), (HwStatus::Reset, pulls));
+        assert_eq!((read(&hw, 4, 1).0, hw.arrivals()), (HwStatus::Ok, pulls));
+    }
+    for (gone, arrivals) in [(0, 2), (1, 3)] {
+        let t = start_read(&hw, 4, 1);
+        // The link is down when the driver looks: the disk is out, and is back by the time the reset ends.
+        m.with(|m| m.ports[0].link_left = gone);
+        m.raise(IS_IFS);
+        assert_eq!((finish(&hw, &[t]), hw.arrivals()), (vec![HwStatus::Reset], arrivals));
+        hw.release(t);
+    }
+    expect(&m, 0);
+}
+
 /// If the disk reports a different queue depth after reset, the driver latches dead
 /// even when the reported capacity matches.
 /// Canary: compare only `sectors` and `flush_ext` in `same_disk_started`.
@@ -3273,27 +3297,31 @@ fn with_the_interrupt_on_the_driver_sleeps_and_the_handler_wakes_it() {
     HARNESS.with(|h| *h.borrow_mut() = None);
 }
 
-/// A controller whose interrupts reach nobody answers right and slowly. The driver says so once, and says nothing while they come.
+/// A controller whose interrupts reach nobody answers right and slowly. The driver says so once, when it has lasted, and says nothing
+/// while they come.
 /// Mutant `ahci-silent-disk-unsaid`.
 #[test]
 fn silent_disk_says_so_once() {
     use azos_drv_api::block::{IrqWatch, SILENT_DISK};
+    let _t = crate::clint::VirtualTime::start();
     let m = Mock::new(1, 0, 64);
     let hw = new_ahci(&m, true);
     crate::wait_fake::install();
     hw.enable_sleep();
     HARNESS.with(|h| *h.borrow_mut() = Some((m.clone(), &hw as *const Ahci<Mock> as usize)));
     let heard = crate::warned::count(SILENT_DISK);
-    for (lost, said) in [(false, heard), (true, heard + 1)] {
+    let step = IrqWatch::LOST_S * 1_000_000 / u64::from(IrqWatch::ROW);
+    for (lost, step, said) in [(false, step, heard), (true, 0, heard), (true, step, heard + 1)] {
         LOST.with(|l| l.set(lost));
         let before = hw.irq_counts();
         for _ in 0..3 * IrqWatch::ROW {
+            crate::clint::advance_us(step);
             assert_eq!(read(&hw, 16, 3), (HwStatus::Ok, m.disk(16, 3)));
         }
         let (taken, slept) = hw.irq_counts();
         assert_eq!(taken == before.0, lost);
         assert!(slept - before.1 >= 3 * IrqWatch::ROW, "a read that did not sleep");
-        assert_eq!(crate::warned::count(SILENT_DISK), said, "lost: {lost}");
+        assert_eq!(crate::warned::count(SILENT_DISK), said, "lost: {lost}, step {step} us");
     }
     LOST.with(|l| l.set(false));
     HARNESS.with(|h| *h.borrow_mut() = None);

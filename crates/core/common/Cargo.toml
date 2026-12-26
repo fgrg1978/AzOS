@@ -19,4 +19,5 @@ config-companion-tune-canary = []
 [dependencies]
 
 [lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))', 'cfg(feature, values("config-companion-tune-canary"))'] }

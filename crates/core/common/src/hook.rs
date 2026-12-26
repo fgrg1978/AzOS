@@ -160,7 +160,6 @@ impl<F: Copy> Hook<F> {
         self.slot.get_relaxed()
     }
 
-    /// Host tests reinstall process-wide hooks. Bare metal sets a hook once.
     #[cfg(not(any(target_os = "none", target_os = "azos")))]
     pub fn clear_for_tests(&self) {
         self.slot.set(None);

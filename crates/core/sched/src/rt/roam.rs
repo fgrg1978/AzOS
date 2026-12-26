@@ -16,6 +16,8 @@ pub trait Caller {
     fn go(&mut self, cpu: usize) -> bool;
     /// End the pin of [`Self::go`], if there is one.
     fn unpin(&mut self);
+    /// It changed Domain since the request was asked: every CPU gives the same refusal.
+    fn has_moved(&self) -> bool;
 }
 
 /// Could another CPU answer the request otherwise?
@@ -35,7 +37,7 @@ pub fn admit<T>(c: &mut impl Caller, mask: u64, mut book: impl FnMut() -> Result
             continue;
         }
         match book() {
-            Err(e) if is_about_room(e) && left != 0 => {}
+            Err(e) if is_about_room(e) && left != 0 && !c.has_moved() => {}
             Err(e) => {
                 c.unpin();
                 return Err(e);

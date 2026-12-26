@@ -10,6 +10,8 @@ pub mod outcome {
     pub const BAD_ARGUMENT: u32 = 2;
     /// The kernel cannot verify: it holds no root. Of a key: the disk did not confirm it.
     pub const NOT_READY: u32 = 3;
+    /// Of the first user: written, and the disk did not confirm it.
+    pub const FAULT: u32 = 4;
     /// This build opens a console nobody can log in to, or does not have what was asked for.
     pub const UNSUPPORTED: u32 = 5;
     /// Another writer holds the records the first user is written to: the person asks again.
@@ -19,6 +21,26 @@ pub mod outcome {
     /// Of a new key: the system is contained.
     pub const REFUSED: u32 = 8;
     pub const GONE: u32 = 11;
+}
+
+/// The monotonic time, ns: `page_ns`, or `call`'s on a machine whose shared page gives no clock (0).
+pub fn now_ns(page_ns: u64, call: impl FnOnce() -> u64) -> u64 {
+    if page_ns != 0 { page_ns } else { call() }
+}
+
+/// How long a stopped shell is waited for. A forced stop takes effect when the shell next runs (its next syscall, or its next timer tick), so the wait is in time, not in yields.
+pub struct ReapWait(u64);
+
+impl ReapWait {
+    const NS: u64 = 5_000_000_000;
+
+    pub fn from(now_ns: u64) -> Self {
+        Self(now_ns.saturating_add(Self::NS))
+    }
+
+    pub fn is_over(&self, now_ns: u64) -> bool {
+        now_ns >= self.0
+    }
 }
 
 /// Who the console is for.
@@ -127,9 +149,13 @@ impl<K: Kernel> Daemon<K> {
             return status::NOT_NOW;
         }
         let verdict = self.k.make_first(user, credential, code);
-        // Made now, or made already by a service that ended before it could say so: from here on people log in.
-        if matches!(verdict, Ok(_) | Err(outcome::NO_RESOURCE)) {
+        // Made now, made already by a service that ended before it could say so, or written for the next boot: no other is made.
+        if matches!(verdict, Ok(_) | Err(outcome::NO_RESOURCE | outcome::FAULT)) {
             self.who = Who::Users;
+        }
+        if verdict == Err(outcome::FAULT) {
+            forget(credential);
+            return status::UNCONFIRMED;
         }
         self.settle(user, credential, verdict)
     }
@@ -181,6 +207,7 @@ impl<K: Kernel> Daemon<K> {
             Ok(()) => status::DONE,
             Err(outcome::DENIED) => status::NOT_ALLOWED,
             Err(outcome::GONE | outcome::NO_RESOURCE) => status::GONE,
+            Err(outcome::NOT_READY) => status::CONTAINED,
             Err(_) => status::NOT_NOW,
         })
     }

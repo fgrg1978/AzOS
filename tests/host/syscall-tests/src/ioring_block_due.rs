@@ -11,14 +11,14 @@
 /// (`ioring-own-deadline-always-canary`): the last two rows, with the option off.
 #[test]
 fn block_due_is_the_warrants() {
-    use super::queued_blocks::{done as end_scene, drain_layer, poll, scene, start_by, token};
+    use super::queued_blocks::{done as end_scene, drain_layer, poll, scene, start_by, token, OWNER_DOMAIN};
     use azos_drv_block::blkdev::raw_start_by;
     if !azos_limits::IORING_ASYNC || !azos_limits::IPC_DEADLINE_CHAIN { return; }
     const MS: u64 = 1_000_000;
     let _g = serial();
     scene();
     let owner = 0x7c20_0101u32;
-    azos_sched::shim_bind_domain(owner, 0);
+    azos_sched::shim_bind_domain(owner, OWNER_DOMAIN);
     azos_ipc::fastcall::shim_unhold_all();
     let own = azos_limits::IORING_BLOCK_OWN_DEADLINE;
     let due = |asked: u64| {
@@ -46,7 +46,7 @@ fn block_due_is_the_warrants() {
 /// `deadline_reached(due)` arm of `block_start`: the second is queued.
 #[test]
 fn late_block_entry_says_deadline() {
-    use super::queued_blocks::{done as end_scene, drain_layer, poll, scene, start_by, token, FAILS};
+    use super::queued_blocks::{done as end_scene, drain_layer, poll, scene, start_by, token, FAILS, OWNER_DOMAIN};
     use azos_drv_api::block::BlockError;
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::BlockStart;
@@ -55,7 +55,7 @@ fn late_block_entry_says_deadline() {
     let _g = serial();
     scene();
     let owner = 0x7c20_0102u32;
-    azos_sched::shim_bind_domain(owner, 0);
+    azos_sched::shim_bind_domain(owner, OWNER_DOMAIN);
     azos_ipc::fastcall::shim_unhold_all();
     azos_ipc::fastcall::shim_hold(owner as usize, owner, 50 * MS);
     let late = Status::Deadline.to_syscall_ret() as i32;

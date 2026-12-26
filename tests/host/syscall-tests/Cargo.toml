@@ -68,6 +68,12 @@ sqpoll-rt-owner-banded-canary = []
 ring-call-unlabelled-canary = []
 # Gate canary (syscall-tests `ioring_rt_sqpoll`): the poller keeps the priority its owner had at the start, and a real-time owner keeps its poller.
 sqpoll-owner-unfollowed-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): a poller whose next entry waits does not sleep.
+sqpoll-spins-behind-held-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): it sleeps a whole slice, whatever timer its entries are linked to.
+sqpoll-linked-timer-late-canary = []
+# Gate canary (syscall-tests `ioring_rt_sqpoll`): it sleeps until a timer that is due already.
+sqpoll-due-timer-spins-canary = []
 # Gate canary (syscall-tests `ioring_block_due`): the deadline of a ring's page orders its block requests whatever Kconfig says.
 ioring-own-deadline-always-canary = []
 # Kconfig DRIVER_SWAP: the supervisor table's swap verb (`driver_supervise`).
@@ -415,6 +421,11 @@ image-digest-skip-canary = []
 image-share-all-canary = ["azos_mm/image-share-all-canary"]
 # Mirrors the sealed runs of a kernel with system images. Off: none is sealed.
 sealed = ["azos_mm/sealed"]
+# The real publisher of system images (`sysimage_publish.rs`) over those runs.
+sysimage = ["sealed"]
+# Pulled in by #[path] from crates/core/sched/src/sysimage.rs.
+user-bti-unguarded-canary = []
+spawn-log = []
 mprotect-shared-canary = ["azos_mm/mprotect-shared-canary"]
 protect-mega-single-cas-canary = ["azos_mm/protect-mega-single-cas-canary"]
 rewrite-leaf-store-canary = ["azos_mm/rewrite-leaf-store-canary"]
@@ -750,6 +761,8 @@ azos_devhost_api = { path = "../../../crates/core/devhost-api" }
 azos_decision = { path = "../../../crates/core/decision", features = ["on"] }
 # Real, pure, no_std, host-buildable as-is (crates/core/abi has zero dependencies).
 azos_abi = { path = "../../../crates/core/abi" }
+# The image's file as the pulled-in `sysimage.rs` reads it.
+azos_image = { path = "../../../crates/core/image" }
 # `file_ops.rs` and `handlers.rs` join a name beneath a directory with its
 # `path::join_beneath` (the filesystem's own join). Pure, no_std.
 azos_common = { path = "../../../crates/core/common" }

@@ -16,6 +16,22 @@ config UART_BRIDGE_BASE
       bridge and the companion link runs over TCP alone. The VisionFive 2
       robot wiring is UART1 (`serial@10010000`).
 
+config UART_CONSOLE_WIRED
+    bool "Console: the board wires the console's UART to another device"
+    default n
+    help
+      kernel/src/boot/trusted_screen.rs. The device tree says which UART is
+      the console and not what is at its other end. y: that is another
+      computer, such as a robot's companion, and no person: the kernel never
+      writes there a code that only the person at the machine may read (a new
+      keyboard's, also while the machine is contained, an installer's, the
+      first user's). The console's text still goes there. Where no trusted
+      screen can show the code (HMI_TRUSTED_PLANE) none is drawn: a keyboard
+      that needs one is refused, and the console says why. n: whoever reads
+      the line is taken for a person at the machine. The UART of
+      UART_BRIDGE_BASE is known to be wired and needs no y here; no board
+      of this tree wires its console's.
+
 config UART_CONSOLE_DIVISOR
     int "Console: 16550 baud-rate divisor the boot programs (0: keep the firmware's)"
     depends on ARCH_RISCV64

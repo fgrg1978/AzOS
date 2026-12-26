@@ -13,6 +13,8 @@ pub const TOOLBOX: &[u8] = b"/fat/TOOLBOX.ELF";
 pub const COREUTIL: &[u8] = b"/fat/COREUTIL.ELF";
 /// The image of every command from uutils, where they share one (Kconfig `UUTILS_ONE`).
 pub const UUTILS: &[u8] = b"/fat/UUTILS.ELF";
+/// The package tool's image.
+pub const AZPKG: &[u8] = b"/fat/AZPKG.ELF";
 /// Image search directory of the native shell.
 pub const IMAGE_DIR: &[u8] = b"/fat";
 
@@ -42,8 +44,18 @@ pub fn folder_rights(image: &[u8], name: &[u8]) -> Option<DirRights> {
     let of_name = |c: &&(&[u8], &[u8], bool)| image == UUTILS && c.0 == name;
     match COMMANDS.iter().find(|c| c.1 == image || of_name(c)) {
         Some((_, _, false)) => None,
+        _ if image == AZPKG => None,
         _ if image == COREUTIL => Some(DirRights::WORK),
         _ => Some(DirRights::VIEW),
+    }
+}
+
+/// The place among `words` of the file the program started from `image` is to read: the shell opens it, and the program gets
+/// that file as `Role::Grant` of the same number.
+pub fn file_operand(image: &[u8], words: &[&[u8]]) -> Option<u8> {
+    match words {
+        [_, b"admit" | b"install" | b"update", _] if image == AZPKG => Some(2),
+        _ => None,
     }
 }
 

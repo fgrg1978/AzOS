@@ -542,7 +542,7 @@ fn cpu_64_not_cpu_0() {
 #[test]
 fn selectors_never_meet() {
     let mut seen = std::collections::HashSet::new();
-    for scalar in 0..=POLICY_STATE_POWER_KEY {
+    for scalar in 0..=POLICY_STATE_WATCHDOG {
         assert!(seen.insert(scalar as u32));
     }
     for kind in POLICY_SEL_DOMAIN..=POLICY_SEL_PARKED {

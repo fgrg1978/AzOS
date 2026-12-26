@@ -63,6 +63,12 @@ mod budget;
 mod kmem_charge;
 
 #[cfg(test)]
+#[path = "../../../../crates/core/mm/src/space_bill.rs"]
+mod space_bill;
+#[cfg(test)]
+mod space_bill_tests;
+
+#[cfg(test)]
 mod livepatch;
 
 #[expect(dead_code, reason = "the suite exercises mapping bookkeeping without installing hardware mappings")]
@@ -120,6 +126,11 @@ mod kheap_tags_tests;
 mod last_resort_rule;
 #[cfg(test)]
 mod last_resort;
+#[cfg(test)]
+#[path = "../../../../crates/core/mm/src/shortage.rs"]
+mod shortage_rule;
+#[cfg(test)]
+mod shortage;
 
 #[path = "../../../../crates/core/mm/src/boot_cache.rs"]
 mod boot_cache;
@@ -1429,6 +1440,8 @@ mod pgsz;
 mod marker_pte;
 #[cfg(test)]
 mod reclaim_pin_sources;
+#[cfg(test)]
+mod reclaim_ram;
 
 #[cfg(test)]
 mod ram_sweep;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! `motor_stop_panic` needs `get_mut_unchecked`, which `cap_test_sync` does not provide. No test calls it: that path is compiled, not run.
+//! No `lock` or `try_lock`: a motor table taken with interrupts on does not compile here.
 
 use std::cell::UnsafeCell;
 use std::ops::{Deref, DerefMut};
@@ -41,11 +42,11 @@ impl<T> SpinLock<T> {
     }
 
     /// Poison is recovered, as in `cap_test_sync`: a test that panics while holding the lock fails alone instead of hanging the binary.
-    pub fn lock(&self) -> Guard<'_, T> {
+    pub fn lock_irqsave(&self) -> Guard<'_, T> {
         Guard { _held: self.held.lock().unwrap_or_else(|e| e.into_inner()), data: &self.data }
     }
 
-    pub fn try_lock(&self) -> Option<Guard<'_, T>> {
+    pub fn try_lock_irqsave(&self) -> Option<Guard<'_, T>> {
         use std::sync::TryLockError;
         let held = match self.held.try_lock() {
             Ok(g) => g,

@@ -21,12 +21,29 @@ pub struct Boot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Named {
     Nothing,
-    /// Something that is not a GPT GUID: an MBR disk has none to give.
+    /// A partition with no GPT GUID: an MBR disk has none to give, nor has a disk with no table.
     Unusable,
     Partition(Boot),
 }
 
+impl Named {
+    /// With the firmware's word that it read the loader from a disk: that names a partition, GUID or not, where the command line names nothing.
+    pub fn from_a_partition(self) -> Named {
+        if self == Named::Nothing { Named::Unusable } else { self }
+    }
+
+    /// The command line names another partition than this one of the firmware's. One with no GUID is another.
+    pub fn is_not(self, line: Named) -> bool {
+        match (self, line) {
+            (Named::Partition(own), Named::Partition(other)) => own.partition != other.partition,
+            (Named::Partition(_), Named::Unusable) => true,
+            _ => false,
+        }
+    }
+}
+
 /// `azos.part=<GUID>`, and `azos.disk=<GUID>` with it, on the command line. The last of each wins. A disk that is no GUID is not named.
+/// An empty `azos.part=` names one all the same: U-Boot's `part uuid` gives that for a card with no partition table, and the card may be gone.
 pub fn from_cmdline(line: &[u8]) -> Named {
     let last = |key: &[u8]| line.split(|&b| b == b' ' || b == 0).filter_map(|w| w.strip_prefix(key)).last().map(guid_from_text);
     match last(b"azos.part=") {
@@ -47,6 +64,8 @@ pub struct Found {
 
 struct Search {
     boot: Option<Boot>,
+    /// The loader named something, a GUID or not.
+    named: bool,
     /// A controller that could not be asked leaves no boot disk: the build verifies what it boots.
     all_asked: bool,
     found: Found,
@@ -55,11 +74,12 @@ struct Search {
 }
 
 static SEARCH: SpinLock<Search> =
-    SpinLock::new(Search { boot: None, all_asked: false, found: Found { holders: 0, unasked: 0 }, absent: false });
+    SpinLock::new(Search { boot: None, named: false, all_asked: false, found: Found { holders: 0, unasked: 0 }, absent: false });
 
-/// Before any storage controller attaches. `None`: the first disk found is the boot disk. `all_asked`: a second holder that could be there counts as one that is.
-pub fn expect(boot: Option<Boot>, all_asked: bool) {
-    *SEARCH.lock() = Search { boot, all_asked, found: Found::default(), absent: false };
+/// Before any storage controller attaches. With no partition in `said` the first disk found is the boot disk. `all_asked`: a second holder that could be there counts as one that is.
+pub fn expect(said: Named, all_asked: bool) {
+    let boot = if let Named::Partition(b) = said { Some(b) } else { None };
+    *SEARCH.lock() = Search { boot, named: said != Named::Nothing, all_asked, found: Found::default(), absent: false };
 }
 
 /// The PCI function that drives the loader's disk, once the bus has been walked.
@@ -77,9 +97,31 @@ pub fn found() -> Found {
     SEARCH.lock().found
 }
 
-/// Settled with no boot disk: `blkdev` shows none.
+/// Settled with no boot disk although the loader named one: `blkdev` shows none.
 pub fn absent() -> bool {
     SEARCH.lock().absent
+}
+
+/// Why there is no boot disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absent {
+    Nowhere,
+    TwoCopies,
+    /// One disk has it, and a controller could not be asked for another.
+    Unasked,
+    /// The loader's partition has no GUID, and there is no disk at all.
+    NoGuid,
+}
+
+/// [`absent`], and why.
+pub fn why_absent() -> Option<Absent> {
+    let s = SEARCH.lock();
+    s.absent.then(|| match (s.boot, s.found) {
+        (None, _) => Absent::NoGuid,
+        (_, Found { holders: 2.., .. }) => Absent::TwoCopies,
+        (_, Found { holders: 1, unasked: 1.. }) => Absent::Unasked,
+        _ => Absent::Nowhere,
+    })
 }
 
 /// Every controller has had its turn. `up`: one of them is the block device. `false` when it is not the boot disk after all: the partition is on no disk, on two, or may be.
@@ -89,7 +131,7 @@ pub(crate) fn settle(up: bool) -> bool {
         let mut s = SEARCH.lock();
         let alone = s.found.holders == 1 && !(s.all_asked && s.found.unasked != 0);
         let one = alone || (s.found.holders != 0 && cfg!(feature = "boot-part-first-copy-canary"));
-        s.absent = s.boot.is_some() && !(up && one);
+        s.absent = s.named && !(up && (one || s.boot.is_none()));
         s.absent
     };
     if absent {

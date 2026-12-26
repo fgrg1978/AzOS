@@ -4,7 +4,7 @@
 
 use crate::auth::*;
 use crate::harness::*;
-use crate::server::{Report, Rule, Verdict};
+use crate::server::{KERNEL_REFUSED, Report, Rule, Verdict};
 use crate::wire::*;
 
 #[test]
@@ -391,7 +391,7 @@ fn unsigned_key_queries_are_one_decision_each_when_they_are_not_aggregated() {
 #[test]
 fn a_login_the_kernel_refused_to_record_is_not_let_in() {
     let cfg = config();
-    let mut env = TestEnv { refuse_admit: true, ..TestEnv::default() };
+    let mut env = TestEnv { refuse_admit: Some(KERNEL_REFUSED), ..TestEnv::default() };
     let (mut srv, mut cl) = at_service(&cfg, &mut env);
     cl.auth_publickey(b"root", &user_seed(), true);
     exchange(&mut cl, &mut srv, &mut env);
@@ -401,7 +401,7 @@ fn a_login_the_kernel_refused_to_record_is_not_let_in() {
     assert!(cl.got.iter().all(|p| p[0] != MSG_USERAUTH_SUCCESS), "no success was sent");
     assert!(cl.disconnected.is_some(), "the client was told");
     assert!(env.decisions.iter().all(|d| d.verdict == Verdict::Refuse), "{:?}", env.decisions);
-    assert_eq!(refused(&env).last().unwrap().why, "the kernel did not record the login");
+    assert_eq!(refused(&env).last().unwrap().why, KERNEL_REFUSED);
 }
 
 /// The connection ends, so the record is all there is of it.

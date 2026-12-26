@@ -88,7 +88,6 @@ const PKGD_CAPS_ON_VOLUME: &[CapSpec] = &[
 /// A fetch is one HTTPS connection; a development build that may fetch over TFTP (Kconfig `PKG_FETCH_TFTP`) speaks UDP too.
 pub(super) const PKG_FETCH_NET: CapSpec = net_grant(if azos_limits::PKG_FETCH_TFTP { b"connect+dgram" } else { b"connect" });
 
-/// `AZPKG.ELF`'s authority: the right to ask `endpoint.packages`. It opens the
-/// package file it is told to, beneath the read-only root directory
-/// ([`ROOT_RO`]).
-pub(super) const PKG_CAPS: &[CapSpec] = &[PACKAGES_CALL, ROOT_RO];
+/// `AZPKG.ELF`'s authority: the right to ask `endpoint.packages`. The shell lends it the package file a person names, wherever
+/// that is; started without one (over SSH) it opens a file beneath `/fat`.
+pub(super) const PKG_CAPS: &[CapSpec] = &[PACKAGES_CALL, FAT_RO];

@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! With rotation off, only the embedded key is trusted; records return `Refusal::Disabled`.
 
-use azos_crypto::keyset::{KeySet, Op, Outcome, Refusal, Replay, Role};
+use azos_crypto::keyset::{op_and_seq, wire_len, KeySet, Op, Outcome, Refusal, Replay, Role};
+use azos_crypto::sha256::Digest;
 
 /// Canary `trust-canary-off-applies` forces rotation on so off-build tests fail.
 pub const ROTATION: bool = cfg!(feature = "key-rotation") || cfg!(feature = "trust-canary-off-applies");
@@ -26,7 +27,10 @@ pub fn replay<const N: usize>(
         };
     }
     let admit = |before: &KeySet<N>, after: &KeySet<N>| {
-        if cfg!(feature = "trust-canary-replay-skips-recovery") {
+        if !after.keeps_every_key_of(before) {
+            rule.retires.set(true);
+        }
+        if cfg!(feature = "trust-canary-replay-skips-recovery") || !rule.rules.each_boot {
             return Ok(());
         }
         rule.admit(before, after)
@@ -88,18 +92,25 @@ pub fn unproven<const N: usize>(m: &Mirrors<N>, unreadable: bool, floors_known: 
 /// Replay both mirrors against BOOTMETA's floors `stored` and the hardware's `held` (update key epoch, module key
 /// epoch, sequence): the higher of each holds. Also returns the floors only the chain and `held` vouch for, the
 /// ones the hardware may be raised to, so a forged BOOTMETA cannot ratchet it.
+/// `stored` is `None` when no floor is known. Nothing then tells which records were admitted before, so the chain stands
+/// as it is: judged by a recovery slot that changed since, a retired key would be trusted again. The rule judges what is added.
 pub fn replay_held<'a, const N: usize>(
     start: &KeySet<N>,
     files: [&[u8]; 2],
-    stored: [u32; 3],
+    stored: Option<[u32; 3]>,
     held: [u32; 3],
-    r_sig: &'a [u8],
-    enforced: bool,
+    recovery: RecoveryFiles<'a>,
+    rules: RetireRules,
     each: impl FnMut(&Judged),
 ) -> (Mirrors<N>, RecoveryRule<'a>, [u32; 3]) {
+    let known = stored.is_some();
+    let stored = stored.unwrap_or_default();
     let seq = stored[2].max(held[2]);
-    let rule = RecoveryRule::new(r_sig, seq, enforced);
+    let mut rule = RecoveryRule::new(recovery, if known { seq } else { u32::MAX }, rules);
     let mut m = replay_mirrors(start, files, held[0], seq, &rule, each);
+    if !known {
+        rule.admitted_seq = m.replay.set.seq();
+    }
     let set = &mut m.replay.set;
     set.lift_floor_of(Role::Module, held[1]);
     let proven = [set.floor(), set.floor_of(Role::Module), set.seq()];
@@ -219,6 +230,62 @@ pub fn persist_mirrors<const N: usize>(
     Err(Refusal::Storage)
 }
 
+/// [`persist_mirrors`] after `tell`, which says whether the medium holds that this record is about to be applied. Without that a
+/// record that adds trust is refused, and one that takes trust away goes on: refused, it would leave a stolen key trusted.
+pub fn persist_told<const N: usize>(
+    chain: &mut [[u8; CHAIN_MAX]; 2],
+    m: &Mirrors<N>,
+    rec: &[u8],
+    op: u8,
+    files: &mut impl MirrorFiles,
+    tell: impl FnOnce() -> bool,
+) -> Result<bool, Refusal> {
+    if !tell() && !takes_trust_away(op) {
+        return Err(Refusal::Storage);
+    }
+    persist_mirrors(chain, m, rec, op, files)
+}
+
+/// The first eight bytes of a record's hash, big endian.
+pub fn record_id(hash: &Digest) -> u64 {
+    hash.iter().take(8).fold(0, |id, b| id << 8 | u64::from(*b))
+}
+
+/// Is the last record of the chain in force the one numbered `seq` with this [`record_id`]? `None`: the chain was not read whole,
+/// or it went on.
+pub fn is_last_record<const N: usize>(held: &InForce<N>, seq: u32, id: u64) -> Option<bool> {
+    use core::cmp::Ordering;
+    let InForce::Set(set) = held else { return None };
+    match set.seq().cmp(&seq) {
+        Ordering::Less => Some(false),
+        Ordering::Equal => Some(record_id(set.head()) == id),
+        Ordering::Greater => None,
+    }
+}
+
+/// The number of the last record that an earlier boot or the console knew of, from the floors as they are before this boot raises
+/// them: the hardware's, else BOOTMETA's (`stored`, `None` when it is refused), which whoever writes the disk can raise. `None`: no
+/// earlier boot of this volume, or no floor is known.
+pub fn last_known(stored: Option<u32>, held: u32, new_volume: bool) -> Option<u32> {
+    match (held, stored) {
+        (0, Some(_)) if new_volume => None,
+        (0, stored) => stored,
+        (held, _) => Some(held),
+    }
+}
+
+/// Tell the operation, the number and the [`record_id`] of each record of the chain `m` replayed from `files` that comes after
+/// number `known`.
+pub fn tell_new<const N: usize>(m: &Mirrors<N>, files: [&[u8]; 2], known: u32, tell: &mut dyn FnMut(u8, u32, u64)) {
+    let mut left = &files[m.source][..m.good_len];
+    while let Some((rec, rest)) = wire_len(left).ok().and_then(|len| left.split_at_checked(len)) {
+        left = rest;
+        if let Some((op, seq)) = op_and_seq(rec).filter(|r| r.1 > known) {
+            tell(op as u8, seq, record_id(&azos_crypto::sha256::sha256(rec)));
+        }
+    }
+}
+
 /// Does mirror `i` start with the first `len` bytes both buffers should hold? It is read into `chain[spare]`.
 fn reads_back(files: &mut impl MirrorFiles, i: usize, chain: &mut [[u8; CHAIN_MAX]; 2], spare: usize, len: usize) -> bool {
     let read = files.read(i, &mut chain[spare]);
@@ -241,18 +308,50 @@ pub fn floors_to_hold<const N: usize>(set: &KeySet<N>) -> (u32, u32) {
     if cfg!(feature = "trust-canary-load-floors") { (0, 0) } else { (set.floor(), set.seq()) }
 }
 
-/// Refuse retirement of the `KERN_R.SIG` signer to keep factory recovery verifiable.
-/// If its signature is missing, unreadable or unknown, refuse retirements only under enforcement.
+/// The digest and length of an image, or `None` when it cannot be read.
+type Image = Option<(azos_crypto::sha256::Digest, u32)>;
+
+/// The recovery slot as the volume holds it.
+#[derive(Clone, Copy)]
+pub struct RecoveryFiles<'a> {
+    /// `KERN_R.SIG`, or empty.
+    pub sig: &'a [u8],
+    /// Hashes `KERN_R.BIN`: asked once, by the first record that retires a key.
+    pub image: &'a dyn Fn() -> Image,
+}
+
+/// What the retirement of an update key asks of the recovery system.
+#[derive(Clone, Copy)]
+pub struct RetireRules {
+    /// Secure boot is enforced (`SECURE_BOOT_ENFORCED`).
+    pub enforced: bool,
+    /// Kconfig `KEY_RETIRE_NEEDS_RECOVERY`: refuse it too where recovery did not start before the record either.
+    pub needs_recovery: bool,
+    /// Kconfig `KEY_RETIRE_JUDGED_EACH_BOOT`: a boot's replay judges the records that no floor counts, and stops at one that fails.
+    /// Else recovery is asked when the record is added, and what becomes of it later brings no key back.
+    pub each_boot: bool,
+}
+
+/// No record takes the recovery system away unseen: one that retires the only key its image is signed with waits for a person to
+/// [agree](RecoveryRule::agree), who can sign the image again first. Then it passes, or whoever signs that image with a stolen key
+/// would keep the key trusted. Recovery that did not start before the record either is told and stops no retirement. With
+/// `needs_recovery` it stops every one under enforcement, and that of its signer always, whoever agrees.
 pub struct RecoveryRule<'a> {
-    r_sig: &'a [u8],
+    files: RecoveryFiles<'a>,
+    image: core::cell::OnceCell<Image>,
     admitted_seq: u32,
-    enforced: bool,
+    rules: RetireRules,
+    /// A person agreed to be left without the recovery system.
+    agreed: core::cell::Cell<bool>,
     unprotected: core::cell::Cell<bool>,
+    /// A record of a replayed chain retired an update key.
+    retires: core::cell::Cell<bool>,
     /// Carries an unchecked retirement to its decision record, then clears.
     pending: core::cell::Cell<bool>,
 }
 
-/// Decision-record bit for a key retirement admitted without a recovery signature.
+/// Decision-record bit for a retired key where no recovery system starts with the keys that stay: with `op` 0 as a boot found it, else
+/// after that record.
 pub const RECOVERY_UNCHECKED: u64 = 0x100;
 /// Decision-record bit for a chain that is in one mirror only: with `op` 0 as a boot found it, else after that record.
 pub const ONE_MIRROR: u64 = 0x200;
@@ -260,7 +359,7 @@ pub const ONE_MIRROR: u64 = 0x200;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Judged {
     pub outcome: Outcome,
-    /// The record retired a key and was admitted without a verifiable recovery signature.
+    /// The record retired a key, and no recovery system starts with the keys that stay.
     pub recovery_unchecked: bool,
     /// One mirror of the chain is lost or cannot be written.
     pub one_mirror: bool,
@@ -284,12 +383,48 @@ impl Judged {
     }
 }
 
+impl RetireRules {
+    /// Whether a person may [agree](RecoveryRule::agree) to what this refusal keeps from happening.
+    pub fn may_agree(&self, refused: Result<(), Refusal>) -> bool {
+        !self.needs_recovery && refused == Err(Refusal::RecoverySlot)
+    }
+}
+
+/// Whether the signer that `sig` names is still trusted once `rec` is applied to `set`. A record that does not apply changes nothing.
+pub fn signer_stays<const N: usize>(set: &KeySet<N>, rec: &[u8], sig: &[u8]) -> bool {
+    let mut after = *set;
+    let _ = after.apply(rec);
+    azos_crypto::sig::Rsig::parse(sig).is_some_and(|s| s.names_key(&after))
+}
+
+/// What to record where no recovery system starts with the keys of `set`: `op` 0 with [`RECOVERY_UNCHECKED`]. `None` where one does.
+pub fn without_recovery<const N: usize>(set: &KeySet<N>, files: &RecoveryFiles<'_>) -> Option<Judged> {
+    use crate::pure::{ota_sidecar_verdict, SidecarVerdict, SLOT_R};
+    let starts = matches!(ota_sidecar_verdict(SLOT_R, files.sig, set, files.image), SidecarVerdict::Verified(_));
+    let found = Outcome { op: 0, seq: set.seq(), key8: 0, floor: set.floor(), result: Ok(()) };
+    (!starts).then_some(Judged { recovery_unchecked: true, ..Judged::plain(found) })
+}
+
 impl<'a> RecoveryRule<'a> {
-    /// `r_sig` is `KERN_R.SIG` or empty; `admitted_seq` is BOOTMETA's `min_key_seq`.
+    /// `admitted_seq` is BOOTMETA's `min_key_seq`.
     /// Records through that sequence are not rejudged, so later signature damage cannot undo an admitted rotation (**canary:**
-    /// `trust-canary-recovery-rejudged` judges them again). `enforced` selects secure boot enforcement.
-    pub const fn new(r_sig: &'a [u8], admitted_seq: u32, enforced: bool) -> Self {
-        RecoveryRule { r_sig, admitted_seq, enforced, unprotected: core::cell::Cell::new(false), pending: core::cell::Cell::new(false) }
+    /// `trust-canary-recovery-rejudged` judges them again).
+    pub const fn new(files: RecoveryFiles<'a>, admitted_seq: u32, rules: RetireRules) -> Self {
+        RecoveryRule {
+            files,
+            image: core::cell::OnceCell::new(),
+            admitted_seq,
+            rules,
+            agreed: core::cell::Cell::new(false),
+            unprotected: core::cell::Cell::new(false),
+            retires: core::cell::Cell::new(false),
+            pending: core::cell::Cell::new(false),
+        }
+    }
+
+    /// A person was told that the record leaves no recovery system, and goes on. For the record added now, never for a replay.
+    pub fn agree(&self) {
+        self.agreed.set(true);
     }
 
     /// Pass the outcome of the record this rule just judged.
@@ -299,33 +434,44 @@ impl<'a> RecoveryRule<'a> {
         Judged { outcome: o, recovery_unchecked: unchecked && !cfg!(feature = "trust-canary-unchecked-unrecorded"), one_mirror: false }
     }
 
-    /// True once a retirement was admitted without a verifiable recovery signature.
+    /// True once a replayed chain retired an update key.
+    pub fn retires(&self) -> bool {
+        self.retires.get()
+    }
+
+    /// True once a retirement was admitted without the proof of a recovery image.
     pub fn passed_unprotected(&self) -> bool {
         self.unprotected.get()
     }
 
     /// Admit only records that preserve recovery verification under the configured rule.
     /// **Canaries:** `trust-canary-recovery-key` admits every record, `trust-canary-recovery-unknown`
-    /// admits one that retires a key when there is no signature to tell which.
+    /// admits one that retires a key when no signature proves the recovery image.
     pub fn admit<const N: usize>(&self, before: &KeySet<N>, after: &KeySet<N>) -> Result<(), Refusal> {
-        use azos_crypto::sig::{Rsig, TrustedKeys};
+        use crate::pure::{ota_sidecar_verdict, SidecarVerdict, SLOT_R};
         let admitted = after.seq() <= self.admitted_seq && !cfg!(feature = "trust-canary-recovery-rejudged");
-        if cfg!(feature = "trust-canary-recovery-key") || admitted {
+        if cfg!(feature = "trust-canary-recovery-key") || admitted || after.keeps_every_key_of(before) {
             return Ok(());
         }
-        let signer = Rsig::parse(self.r_sig).map(|s| *s.key_id);
-        if signer.is_some_and(|id| after.key_by_id(&id).is_some()) {
-            return Ok(());
+        let sig = self.files.sig;
+        let verdict = |keys: &KeySet<N>| ota_sidecar_verdict(SLOT_R, sig, keys, || *self.image.get_or_init(self.files.image));
+        let why = match verdict(after) {
+            SidecarVerdict::Verified(_) => return Ok(()),
+            SidecarVerdict::OtherRole => Refusal::RecoveryRole,
+            _ => Refusal::RecoverySlot,
+        };
+        let refused = if self.rules.needs_recovery {
+            let retires_signer = azos_crypto::sig::Rsig::parse(sig).is_some_and(|s| s.names_key(before) && !s.names_key(after));
+            retires_signer || (self.rules.enforced && !cfg!(feature = "trust-canary-recovery-unknown"))
+        } else {
+            matches!(verdict(before), SidecarVerdict::Verified(_))
+                && !self.agreed.get()
+        };
+        if refused {
+            return Err(why);
         }
-        match signer.filter(|id| before.key_by_id(id).is_some()) {
-            Some(_) => Err(Refusal::RecoverySlot),
-            None if after.keeps_every_key_of(before) => Ok(()),
-            None if self.enforced && !cfg!(feature = "trust-canary-recovery-unknown") => Err(Refusal::RecoverySlot),
-            None => {
-                self.unprotected.set(true);
-                self.pending.set(true);
-                Ok(())
-            }
-        }
+        self.unprotected.set(true);
+        self.pending.set(true);
+        Ok(())
     }
 }

@@ -456,7 +456,10 @@ fn test_key_is_qemu_only() {
     assert!(system.contains("system_on_qemu=$(shellgrep-qsx'CONFIG_BOARD_QEMU=y''$(SYSTEM_KCONFIG_$(SYS_ISA))'&&echoy)"));
     assert!(system.contains("system_models=$(if$(system_on_qemu),$(OUT_BUILD),$(BOARD_DIR))"));
     let recipe = system_volume_recipe(&system);
-    assert!(recipe.starts_with("definesystem_volume_recipe$(if$(system_on_qemu),,$(callrequire_board_priv,DISK))"));
+    assert!(system.contains("definesystem_board_models$(if$(system_on_qemu),,$(callrequire_board_priv,DISK))"));
+    let volumes = system.matches("$(system_volume_recipe)").count();
+    assert_eq!(system.matches("$(system_board_models)$(system_volume_recipe)").count(), volumes, "every volume asks for the key first");
+    assert_eq!(volumes, 3);
     assert!(recipe.contains("$(if$(system_on_qemu),$(TOPO_PRIV),$(BOARD_SIGN_PRIV))"), "the set");
     assert!(recipe.contains(".tmp_config.sig,$(if$(system_on_qemu),,$(BOARD_SIGN_PRIV)),$(SYSTEM_KCONFIG_$(SYS_ISA)))"), "CONFIG.INI");
     assert!(recipe.contains("$(system_models)/behavior.mbl::BEHAVIOR.MBL") && recipe.contains("$(system_models)/policy.sig::POLICY.SIG"));

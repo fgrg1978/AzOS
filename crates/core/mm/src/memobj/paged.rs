@@ -156,7 +156,9 @@ pub(super) fn fill(r: u32, idx: usize, end: usize, for_reader: Option<u32>) -> R
                     if o.frame(idx + k).is_some() {
                         continue;
                     }
-                    o.set_frame(idx + k, base + k * PAGE_BYTES);
+                    let pa = base + k * PAGE_BYTES;
+                    o.set_frame(idx + k, pa);
+                    let _ = crate::pmm::set_frame_modifier(pa, crate::frame::F_FILE, true);
                     o.pages.set_payer(idx + k, cache_share::add(payer));
                     o.pages.put(Mark::Ahead, idx + k, ahead || k != 0);
                     kept |= 1 << k;

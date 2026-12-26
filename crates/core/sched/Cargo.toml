@@ -231,8 +231,8 @@ aslr-no-seed-smoke = []
 # `elf_bounds::fill_runs` (the streamed fill): the canary fills every `PT_LOAD`
 # header's file bytes, including a segment the walk skipped for `p_memsz == 0`.
 elf-fill-canary = ["azos_image/elf-fill-canary"]
-# The loader finds no RELRO range, so nothing is sealed (abitest's `relro:` checks).
-relro-writable-canary = ["azos_image/relro-writable-canary"]
+# The loader leaves an image's own RELRO range unsealed (abitest's `relro:` checks).
+relro-writable-canary = []
 # The IPC fast path's claim trusts its `context_saving` read from before its
 # CAS (`task::sched_word::fast_claim`): host row "sched: fast claim stale
 # save canary (host)" must fail.

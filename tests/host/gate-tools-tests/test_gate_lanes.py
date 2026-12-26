@@ -15,6 +15,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "tools/gate"))
 import gate_lanes  # noqa: E402
+import serial_rows  # noqa: E402
 import gate_rows  # noqa: E402
 import row_kernels  # noqa: E402
 
@@ -247,8 +248,8 @@ class Plan(unittest.TestCase):
         return {"key": key, "fn": fn, "flags": list(flags), "args": [key, *args], "body": "", "prior": None, "env": ""}
 
     @staticmethod
-    def lanes(keys, rows, needs=None, n=4):
-        return {lane.name: lane.keys for lane in gate_lanes.plan(keys, rows, needs or {}, n)}
+    def lanes(keys, rows, needs=None, n=4, reasons=()):
+        return {lane.name: lane.keys for lane in gate_lanes.plan(keys, rows, needs or {}, n, reasons)}
 
     def test_needs_stay_together(self):
         rows = [self.row("a", args=["qemu,x-smoke"]), self.row("b", args=["qemu,y-smoke"]), self.row("p", flags=["-s"])]
@@ -259,11 +260,34 @@ class Plan(unittest.TestCase):
     def test_every_row_once(self):
         rows = gate_rows.rows(gate_rows.azos_tools.gate_text())
         keys = gate_rows.needs_closure(list(dict.fromkeys(r["key"] for r in rows)))
-        serial = {r["key"] for r in rows if "-s" in r["flags"]}
+        reasons = serial_rows.read()
+        serial = {r["key"] for r in rows if "-s" in r["flags"] and reasons[r["fn"]].kind in ("clock", "host")}
+        self.assertTrue(serial)
         for n in (2, 16):
-            lanes = self.lanes(keys, rows, gate_rows.read_needs(), n)
+            lanes = self.lanes(keys, rows, gate_rows.read_needs(), n, reasons)
             self.assertEqual(sorted(k for v in lanes.values() for k in v), sorted(keys))
             self.assertEqual({k for name, v in lanes.items() if name != "alone" for k in v} & serial, set())
+
+    def test_the_latch_row_brings_the_row_whose_disk_it_boots(self):
+        self.assertEqual(gate_rows.needs_closure(["safety: latch survives reboot"]),
+                         ["safety: latch survives reboot", "safety: kill switch (gpio)"])
+
+    REASONS = """by_dir\tdir\tw\nby_port\tport 1\tw\nby_port_too\tport 1\tw\nby_clock\tclock\tw\nby_host\thost\tw\n"""
+
+    def test_a_serial_row_runs_alone_only_for_its_reason(self):
+        reasons = serial_rows.parse(self.REASONS)[0]
+        rows = [self.row(fn, fn=fn, flags=["-s"]) for fn in ("by_dir", "by_port", "by_clock", "by_host", "by_nothing")]
+        lanes = self.lanes([r["key"] for r in rows], rows, reasons=reasons)
+        self.assertEqual(lanes.pop("alone"), ["by_clock", "by_host", "by_nothing"])
+        self.assertEqual(sorted(k for v in lanes.values() for k in v), ["by_dir", "by_port"])
+
+    def test_the_rows_of_one_port_share_a_lane(self):
+        reasons = serial_rows.parse(self.REASONS)[0]
+        rows = [self.row(f"p{i}", fn="by_port" if i % 2 else "by_port_too", flags=["-s"]) for i in range(20)]
+        rows += [self.row(f"d{i}", fn="by_dir", flags=["-s"]) for i in range(20)]
+        lanes = self.lanes([r["key"] for r in rows], rows, reasons=reasons)
+        self.assertEqual(sum(any(k[0] == "p" for k in v) for v in lanes.values()), 1)
+        self.assertGreater(sum(any(k[0] == "d" for k in v) for v in lanes.values()), 1)
 
     def test_unread_configuration_is_cut(self):
         rows = [self.row(f"k{i}", fn="ktest_row") for i in range(40)] + [self.row(f"q{i}", args=["qemu,x-smoke"]) for i in range(8)]

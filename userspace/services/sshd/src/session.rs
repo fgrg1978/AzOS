@@ -2,11 +2,15 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One command, or a prompt that runs one command per line. Pipelines, redirections, variables, and jobs are refused: a session does not own the console.
 //! On a pty, `^C` stops the command, `^D` on an empty line ends its input, and `\n` is sent as `\r\n`. Without a pty, bytes pass through.
+//! `usb` at the prompt of a pty is the session's own: it lists the USB devices that wait and asks for the passphrase that answers for one.
+//! An order that needs the passphrase of an administrator asks for it the same way, there and nowhere else.
 
 use crate::disc::{Discipline, Event as DEvent, HELD_MAX};
 use alloc::boxed::Box;
-use alloc::collections::VecDeque;
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
+use core::ops::{Deref, DerefMut};
 use azos_crypto::ct::secure_zero;
 
 pub const PROMPT: &[u8] = b"azos-ssh$ ";
@@ -15,6 +19,8 @@ pub const OUT_HIGH: usize = 32 * 1024;
 /// How long a stop request has before `^C` forces the command, in ms.
 pub const GRACE_MS: u64 = 300;
 pub const MAX_ARGS: usize = 15;
+/// The longest passphrase a user has (`azos_login::PASSPHRASE_MAX`; main.rs holds them equal).
+pub const PASSPHRASE_MAX: usize = 128;
 
 /// Result of one non-blocking read of the command's output.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,10 +40,25 @@ pub enum Exit {
     Broken(i32),
 }
 
+/// A USB device that waits for an administrator.
+pub struct Waiting {
+    /// This device in this plug.
+    pub claim: u64,
+    /// One line about it.
+    pub text: String,
+}
+
+/// The list of the USB devices that wait could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unread;
+
 pub trait Runner {
     /// Start `argv` as `user`, with pipes for stdin and stdout/stderr.
-    /// `Err` is text for the client: not found, not allowed, or no pipe.
-    fn spawn(&mut self, argv: &[Vec<u8>], user: &[u8]) -> Result<(), &'static str>;
+    /// `passphrase`: what they typed for an order that [`Runner::asks_passphrase`].
+    /// `Err` is text for the client: not found, not allowed, a wrong passphrase, or no pipe.
+    fn spawn(&mut self, argv: &[Typed], user: &[u8], passphrase: Option<&[u8]>) -> Result<(), &'static str>;
+    /// Is `argv` an order that starts only with the user's passphrase? The kernel decides that, and refuses one without it.
+    fn asks_passphrase(&self, argv: &[Typed]) -> bool;
     /// Non-blocking write to the command's stdin. Returns how many bytes it took.
     fn write_stdin(&mut self, data: &[u8]) -> usize;
     /// Close the command's stdin. Its next read is EOF.
@@ -52,6 +73,101 @@ pub trait Runner {
     fn unread(&mut self) -> usize;
     /// Ask the command to stop. `force` kills it.
     fn stop(&mut self, force: bool);
+    /// The USB devices that wait. `None`: this server answers for none.
+    fn waiting_usb(&mut self) -> Option<Result<Vec<Waiting>, Unread>>;
+    /// Answer for the device `claim` as `user`, with the passphrase they typed. What came of it, for the client.
+    fn answer_usb(&mut self, user: &[u8], passphrase: &[u8], claim: u64, yes: bool) -> &'static str;
+}
+
+/// What the client typed, or its echo, in order. It may be a password, so it is wiped as it is taken, and with the buffer.
+#[derive(Default)]
+pub struct Typed {
+    pub(crate) buf: Vec<u8>,
+    from: usize,
+    to: usize,
+}
+
+impl Typed {
+    pub fn extend(&mut self, bytes: &[u8]) {
+        if self.buf.len() - self.to < bytes.len() {
+            let n = self.len();
+            // Moving more than half to make a little room would be done again at once, for each few bytes.
+            if 2 * n <= self.buf.len() && n + bytes.len() <= self.buf.len() {
+                self.buf.copy_within(self.from..self.to, 0);
+                secure_zero(&mut self.buf[n..self.to]);
+            } else {
+                let mut next = alloc::vec![0; 2 * (n + bytes.len())];
+                next[..n].copy_from_slice(self);
+                self.wipe();
+                self.buf = next;
+            }
+            (self.from, self.to) = (0, n);
+        }
+        self.buf[self.to..][..bytes.len()].copy_from_slice(bytes);
+        self.to += bytes.len();
+    }
+
+    /// The first `n` bytes are done with.
+    pub fn take(&mut self, n: usize) {
+        let end = self.from + n.min(self.len());
+        secure_zero(&mut self.buf[self.from..end]);
+        self.from = end;
+        if self.from == self.to {
+            (self.from, self.to) = (0, 0);
+        }
+    }
+
+    /// Take the last byte back.
+    pub fn pop(&mut self) -> Option<u8> {
+        let last = *self.last()?;
+        self.to -= 1;
+        secure_zero(&mut self.buf[self.to..=self.to]);
+        Some(last)
+    }
+
+    pub fn wipe(&mut self) {
+        secure_zero(&mut self.buf);
+        (self.from, self.to) = (0, 0);
+    }
+}
+
+impl Deref for Typed {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.from..self.to]
+    }
+}
+
+impl DerefMut for Typed {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.buf[self.from..self.to]
+    }
+}
+
+impl From<Vec<u8>> for Typed {
+    fn from(buf: Vec<u8>) -> Self {
+        let to = buf.len();
+        Self { buf, from: 0, to }
+    }
+}
+
+impl PartialEq for Typed {
+    fn eq(&self, other: &Self) -> bool {
+        self[..] == other[..]
+    }
+}
+
+impl core::fmt::Debug for Typed {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} typed bytes", self.len())
+    }
+}
+
+impl Drop for Typed {
+    fn drop(&mut self) {
+        self.wipe();
+    }
 }
 
 /// The last bytes a command was given, as many as its stdin holds. What it left unread is taken from here, never from the pipe:
@@ -97,12 +213,27 @@ impl Drop for Given {
     }
 }
 
+/// What the passphrase is asked for.
+#[derive(Clone, Copy)]
+enum About {
+    /// The answer about a USB device.
+    Usb { claim: u64, yes: bool },
+    /// The start of [`Session::order`].
+    Order,
+}
+
 enum State {
     /// Waiting for `shell` or `exec`. Nothing is running.
     Idle,
     Prompt,
     /// A command is running. `interactive` returns to the prompt when it exits.
     Running { interactive: bool, stdin_open: bool, stop_at: Option<u64>, forced: bool, status: Option<Exit> },
+    /// Before the question for a passphrase: what comes is dropped until [`Session::on_quiet`] asks.
+    Ask(About),
+    /// Reading that passphrase. Nothing typed here is shown or kept as a line.
+    Secret(About),
+    /// Enter was typed and this is the answer: what comes is dropped until [`Session::on_quiet`] prints it.
+    Told(&'static str),
     /// Finished. The `u32` is the status told to the client.
     Done(u32),
 }
@@ -112,25 +243,33 @@ pub struct Session<R: Runner> {
     /// Login name the client authenticated as, used to authorize its commands.
     user: Vec<u8>,
     /// Heap, not stack. History and type-ahead are about 10 KiB, and ring 3 only has 16 KiB of stack.
-    disc: Box<Discipline>,
+    pub(crate) disc: Box<Discipline>,
     /// Typed, and not given to `disc` yet.
-    typed: VecDeque<u8>,
+    pub(crate) typed: Typed,
     state: State,
     pty: bool,
-    /// Bytes waiting for the channel. Newline translation is already done.
-    out: Vec<u8>,
+    /// Bytes waiting for the channel, the echo among them. Newline translation is already done.
+    out: Typed,
     /// Stdin the command has not accepted yet.
-    stdin: Vec<u8>,
+    pub(crate) stdin: Typed,
     /// What a command of the prompt has accepted.
     given: Given,
     client_eof: bool,
     /// The running command should see EOF. On a pty that is `^D`.
     cmd_eof: bool,
+    /// The devices the last `usb` listed, by their number there.
+    listed: Vec<u64>,
+    /// The passphrase so far.
+    pub(crate) secret: Typed,
+    /// The line that waits for it.
+    order: Typed,
+    /// An order has started: what was typed before its user could see that is dropped until [`Session::on_quiet`].
+    deaf: bool,
 }
 
-fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
-    let mut args: Vec<Vec<u8>> = Vec::new();
-    let mut cur: Vec<u8> = Vec::new();
+fn parse(line: &[u8]) -> Result<Vec<Typed>, &'static str> {
+    let mut args: Vec<Typed> = Vec::new();
+    let mut cur = Typed::default();
     let mut have = false;
     let mut i = 0;
     while i < line.len() {
@@ -149,7 +288,7 @@ fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
                     match line.get(i) {
                         None => return Err("unterminated quote"),
                         Some(b'\'') => break,
-                        Some(&q) => cur.push(q),
+                        Some(&q) => cur.extend(&[q]),
                     }
                     i += 1;
                 }
@@ -163,9 +302,9 @@ fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
                         Some(b'"') => break,
                         Some(b'\\') if matches!(line.get(i + 1), Some(b'"' | b'\\')) => {
                             i += 1;
-                            cur.push(line[i]);
+                            cur.extend(&line[i..=i]);
                         }
-                        Some(&q) => cur.push(q),
+                        Some(&q) => cur.extend(&[q]),
                     }
                     i += 1;
                 }
@@ -177,7 +316,7 @@ fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
             }
             _ => {
                 have = true;
-                cur.push(c);
+                cur.extend(&[c]);
             }
         }
         i += 1;
@@ -191,21 +330,44 @@ fn parse(line: &[u8]) -> Result<Vec<Vec<u8>>, &'static str> {
     Ok(args)
 }
 
+impl<R: Runner> Drop for Session<R> {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl<R: Runner> Session<R> {
     pub fn new(runner: R, user: Vec<u8>) -> Self {
         Self {
             runner,
             user,
             disc: Box::new(const { Discipline::new() }),
-            typed: VecDeque::new(),
+            typed: Typed::default(),
             state: State::Idle,
             pty: false,
-            out: Vec::new(),
-            stdin: Vec::new(),
+            out: Typed::default(),
+            stdin: Typed::default(),
             given: Given::default(),
             client_eof: false,
             cmd_eof: false,
+            listed: Vec::new(),
+            secret: Typed::default(),
+            order: Typed::default(),
+            deaf: false,
         }
+    }
+
+    /// Nothing the client typed stays in memory: not the lines waiting, not their echo, not the history.
+    pub fn wipe(&mut self) {
+        self.typed.wipe();
+        self.stdin.wipe();
+        self.given.wipe();
+        self.out.wipe();
+        self.secret.wipe();
+        self.order.wipe();
+        self.disc.reset();
+        // The box is freed next, so without a reader the compiler may leave the zeros out.
+        core::hint::black_box(&mut *self.disc);
     }
 
     /// `pty-req`.
@@ -234,7 +396,7 @@ impl<R: Runner> Session<R> {
             return;
         }
         self.disc.set_echo(self.pty);
-        match self.start(line, now_ms, false) {
+        match self.start(line, now_ms, false, None) {
             Ok(()) => {}
             Err((msg, status)) => {
                 self.say(msg);
@@ -244,11 +406,18 @@ impl<R: Runner> Session<R> {
     }
 
     pub fn on_data(&mut self, bytes: &[u8], now_ms: u64) {
+        if self.deaf {
+            return;
+        }
         match &self.state {
-            State::Idle | State::Done(_) => {}
+            State::Idle | State::Ask(_) | State::Told(_) | State::Done(_) => {}
             State::Prompt => {
                 self.typed.extend(bytes);
                 self.drain_prompt(now_ms);
+            }
+            State::Secret(_) => {
+                self.typed.extend(bytes);
+                self.drain_secret(now_ms);
             }
             State::Running { .. } => {
                 self.typed.extend(bytes);
@@ -261,17 +430,47 @@ impl<R: Runner> Session<R> {
     /// A command on a pty never makes it wait: a `^C` may be in it.
     pub fn takes_data(&self) -> bool {
         match self.state {
-            State::Prompt => self.typed.is_empty() && self.out.len() < OUT_HIGH,
+            State::Prompt => self.deaf || self.typed.is_empty() && self.out.len() < OUT_HIGH,
             State::Running { .. } => self.pty || self.stdin.len() < OUT_HIGH,
-            State::Idle | State::Done(_) => true,
+            State::Idle | State::Ask(_) | State::Secret(_) | State::Told(_) | State::Done(_) => true,
         }
     }
 
     pub fn on_eof(&mut self, now_ms: u64) {
         self.client_eof = true;
-        if matches!(self.state, State::Prompt) {
-            self.drain_prompt(now_ms);
+        match self.state {
+            State::Prompt => self.drain_prompt(now_ms),
+            // No Enter can come any more.
+            State::Ask(_) | State::Secret(_) => {
+                self.secret.wipe();
+                self.state = State::Done(0);
+            }
+            State::Told(answer) => {
+                self.tell(answer);
+                self.state = State::Done(0);
+            }
+            _ => {}
         }
+    }
+
+    /// All that the client sent has been given to [`Session::on_data`], and nothing more has arrived. `true`: it was waited for.
+    /// So neither the question for a passphrase nor its answer is printed over something typed before it was there to read.
+    pub fn on_quiet(&mut self) -> bool {
+        if core::mem::take(&mut self.deaf) {
+            return true;
+        }
+        match self.state {
+            State::Ask(about) => {
+                self.state = State::Secret(about);
+                self.emit(b"your passphrase: ");
+            }
+            State::Told(answer) => {
+                self.tell(answer);
+                self.prompt();
+            }
+            _ => return false,
+        }
+        true
     }
 
     /// The peer left. Stop the command if one is still running.
@@ -287,7 +486,7 @@ impl<R: Runner> Session<R> {
 
     /// `n` bytes of [`Session::output`] have been sent. Drop them.
     pub fn consumed(&mut self, n: usize) {
-        self.out.drain(..n.min(self.out.len()));
+        self.out.take(n);
     }
 
     /// Status to report once the session is over and [`Session::output`] is empty.
@@ -312,7 +511,7 @@ impl<R: Runner> Session<R> {
                     if interactive {
                         self.given.keep(&self.stdin[..n], self.runner.stdin_capacity());
                     }
-                    self.stdin.drain(..n);
+                    self.stdin.take(n);
                     moved = true;
                 }
             }
@@ -379,11 +578,14 @@ impl<R: Runner> Session<R> {
         // What the command did not read is the prompt's. A `^C` drops it, as a terminal does, and so does a command on a pty that broke: its user has not seen that yet.
         let dropped = stop_at.is_some() || self.pty && broken;
         if interactive && !dropped {
-            self.typed = self.given.last(self.runner.unread()).collect();
+            self.typed.wipe();
+            for b in self.given.last(self.runner.unread()) {
+                self.typed.extend(&[b]);
+            }
             self.typed.extend(&self.stdin);
         }
         self.given.wipe();
-        self.stdin.clear();
+        self.stdin.wipe();
         self.cmd_eof = false;
         if interactive {
             self.prompt();
@@ -396,15 +598,15 @@ impl<R: Runner> Session<R> {
     /// Queue bytes for the channel. On a pty, a bare `\n` becomes `\r\n`.
     fn emit(&mut self, b: &[u8]) {
         if !self.pty {
-            self.out.extend_from_slice(b);
+            self.out.extend(b);
             return;
         }
         let mut prev = 0u8;
         for &c in b {
             if c == b'\n' && prev != b'\r' {
-                self.out.push(b'\r');
+                self.out.extend(b"\r");
             }
-            self.out.push(c);
+            self.out.extend(&[c]);
             prev = c;
         }
     }
@@ -416,7 +618,7 @@ impl<R: Runner> Session<R> {
 
     /// The echo of a client that does not read is dropped, as a terminal's is.
     fn flush_disc(&mut self) {
-        let o = self.disc.take_output().to_vec();
+        let o = Typed::from(self.disc.take_output().to_vec());
         if self.out.len() < 2 * OUT_HIGH {
             self.emit(&o);
         }
@@ -428,9 +630,10 @@ impl<R: Runner> Session<R> {
     fn refill(&mut self) -> bool {
         let end = self.typed.iter().take(HELD_MAX).position(|b| matches!(b, b'\n' | b'\r'));
         let n = end.map_or(self.typed.len().min(HELD_MAX), |i| i + 1);
-        for b in self.typed.drain(..n) {
+        for &b in &self.typed[..n] {
             self.disc.push(&[b]);
         }
+        self.typed.take(n);
         n != 0
     }
 
@@ -439,7 +642,8 @@ impl<R: Runner> Session<R> {
         if self.pty {
             self.drain_running(now_ms);
         } else {
-            self.stdin.extend(core::mem::take(&mut self.typed));
+            self.stdin.extend(&self.typed);
+            self.typed.wipe();
         }
     }
 
@@ -451,15 +655,18 @@ impl<R: Runner> Session<R> {
         self.flush_disc();
     }
 
-    fn start(&mut self, line: &[u8], now_ms: u64, interactive: bool) -> Result<(), (&'static str, u32)> {
+    fn start(&mut self, line: &[u8], now_ms: u64, interactive: bool, passphrase: Option<&[u8]>) -> Result<(), (&'static str, u32)> {
         let _ = now_ms;
         let args = parse(line).map_err(|m| (m, 2))?;
         if args.is_empty() {
             return Err(("", 0));
         }
+        if passphrase.is_none() && self.runner.asks_passphrase(&args) {
+            return Err(("that asks for your passphrase: log in with a terminal and give the order at the prompt", 126));
+        }
         let user: &[u8] = if cfg!(feature = "sshd-user-canary") { b"" } else { &self.user };
-        self.runner.spawn(&args, user).map_err(|m| (m, 127))?;
-        self.stdin.clear();
+        self.runner.spawn(&args, user, passphrase).map_err(|m| (m, 127))?;
+        self.stdin.wipe();
         self.cmd_eof = false;
         if self.pty {
             // The command is the terminal now: keep line editing, drop our prompt.
@@ -487,7 +694,7 @@ impl<R: Runner> Session<R> {
                     return;
                 }
                 Some(DEvent::Line) => {
-                    let line = self.disc.line().to_vec();
+                    let line = Typed::from(self.disc.line().to_vec());
                     if self.line(&line, now_ms) {
                         if matches!(self.state, State::Running { .. }) {
                             self.feed(now_ms);
@@ -519,7 +726,7 @@ impl<R: Runner> Session<R> {
                 return false;
             }
         };
-        match words.first().map(|w| w.as_slice()) {
+        match words.first().map(|w| &w[..]) {
             None => {
                 self.prompt();
                 false
@@ -530,11 +737,21 @@ impl<R: Runner> Session<R> {
                 true
             }
             Some(b"help") => {
+                if self.pty && self.runner.waiting_usb().is_some() {
+                    self.say("usb lists the USB devices that wait for an administrator, and answers for one");
+                }
                 self.say("a command is cat, false or true, an applet of TOOLBOX.ELF (args echo inspect ls ps sleep spin wc yes) or another image the server's row may start (NAME or NAME.ELF); exit leaves");
                 self.prompt();
                 false
             }
-            Some(_) => match self.start(line, now_ms, true) {
+            // Without a terminal nobody is there to be asked.
+            Some(b"usb") if self.pty => self.usb(&words[1..]),
+            Some(_) if self.pty && self.runner.asks_passphrase(&words) => {
+                self.order = Typed::from(line.to_vec());
+                self.ask(About::Order);
+                true
+            }
+            Some(_) => match self.start(line, now_ms, true, None) {
                 Ok(()) => true,
                 Err((m, _)) => {
                     self.say(m);
@@ -543,6 +760,108 @@ impl<R: Runner> Session<R> {
                 }
             },
         }
+    }
+
+    /// `true` when the passphrase is asked for.
+    fn usb(&mut self, words: &[Typed]) -> bool {
+        let yes = match words.first().map(|w| &w[..]) {
+            None => {
+                self.list_usb();
+                self.prompt();
+                return false;
+            }
+            Some(b"allow") => Some(true),
+            Some(b"refuse") => Some(false),
+            Some(_) => None,
+        };
+        let number = words.get(1).and_then(|n| core::str::from_utf8(n).ok()).and_then(|n| n.parse::<usize>().ok());
+        let claim = number.and_then(|n| n.checked_sub(1)).and_then(|n| self.listed.get(n)).copied();
+        let (Some(yes), Some(claim), 2) = (yes, claim, words.len()) else {
+            self.say("usb lists the devices that wait; then usb allow N or usb refuse N, with N from that list");
+            self.prompt();
+            return false;
+        };
+        self.ask(About::Usb { claim, yes });
+        true
+    }
+
+    fn ask(&mut self, about: About) {
+        self.typed.wipe();
+        self.secret.wipe();
+        self.state = State::Ask(about);
+    }
+
+    /// Start the order the passphrase was asked for. `Some`: why it did not start, for the client.
+    fn give_order(&mut self, now_ms: u64) -> Option<&'static str> {
+        let (order, secret) = (core::mem::take(&mut self.order), core::mem::take(&mut self.secret));
+        if let Err((why, _)) = self.start(&order, now_ms, true, Some(&secret[..])) {
+            return Some(why);
+        }
+        // The Enter that ended the passphrase was not shown.
+        self.emit(b"\n");
+        self.deaf = true;
+        None
+    }
+
+    fn list_usb(&mut self) {
+        self.listed.clear();
+        let Some(waiting) = self.runner.waiting_usb() else {
+            return self.say("this server answers for no USB device: do it at the console");
+        };
+        let Ok(waiting) = waiting else {
+            return self.say("the list of USB devices could not be read, so one may wait: try again");
+        };
+        if waiting.is_empty() {
+            return self.say("no USB device waits for an answer");
+        }
+        for (i, w) in waiting.iter().enumerate() {
+            self.listed.push(w.claim);
+            self.say(&format!("{}  {}", i + 1, w.text));
+        }
+        self.say("The words in quotes are the device's own, and they can be false. A device does nothing until an administrator answers: usb allow N or usb refuse N");
+    }
+
+    fn drain_secret(&mut self, now_ms: u64) {
+        let State::Secret(about) = self.state else { return };
+        while let Some(&b) = self.typed.first() {
+            self.typed.take(1);
+            let told = match b {
+                b'\r' | b'\n' if self.secret.len() > PASSPHRASE_MAX => Some("that is too long for a passphrase. Nothing changed"),
+                b'\r' | b'\n' => match about {
+                    About::Usb { claim, yes } => Some(self.runner.answer_usb(&self.user, &self.secret, claim, yes)),
+                    About::Order => self.give_order(now_ms),
+                },
+                // ^C, ^D
+                3 | 4 => Some("Nothing changed"),
+                8 | 0x7f => {
+                    // A character may be several bytes.
+                    while self.secret.pop().is_some_and(|b| b & 0xc0 == 0x80) {}
+                    continue;
+                }
+                // ^U
+                0x15 => {
+                    self.secret.wipe();
+                    continue;
+                }
+                0x20.. if self.secret.len() <= PASSPHRASE_MAX => {
+                    self.secret.extend(&[b]);
+                    continue;
+                }
+                _ => continue,
+            };
+            self.secret.wipe();
+            // It could be the passphrase again, and the prompt shows what it reads.
+            self.typed.wipe();
+            self.order.wipe();
+            let Some(told) = told else { return };
+            self.state = State::Told(told);
+            return;
+        }
+    }
+
+    fn tell(&mut self, answer: &str) {
+        self.emit(b"\n");
+        self.say(answer);
     }
 
     fn drain_running(&mut self, now_ms: u64) {
@@ -554,8 +873,8 @@ impl<R: Runner> Session<R> {
                 None => return,
                 // What a command does not read is lost past the limit, as on a terminal.
                 Some(DEvent::Line) if self.stdin.len() < OUT_HIGH => {
-                    self.stdin.extend_from_slice(self.disc.line());
-                    self.stdin.push(b'\n');
+                    self.stdin.extend(self.disc.line());
+                    self.stdin.extend(b"\n");
                 }
                 Some(DEvent::Line) => {}
                 Some(DEvent::Interrupt(_)) => {

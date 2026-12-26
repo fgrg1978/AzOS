@@ -2225,6 +2225,18 @@ mod rx_queue;
 mod rx_queue_tests;
 
 #[cfg(test)]
+#[path = "../../../../crates/drivers/console/src/tx_ring.rs"]
+mod tx_ring;
+#[cfg(test)]
+mod tx_ring_tests;
+
+#[cfg(test)]
+#[path = "../../../../crates/drivers/console/src/hold.rs"]
+mod console_hold;
+#[cfg(test)]
+mod console_hold_tests;
+
+#[cfg(test)]
 mod console_ownership {
     use super::console_defer::*;
     use std::sync::atomic::{AtomicBool, Ordering};

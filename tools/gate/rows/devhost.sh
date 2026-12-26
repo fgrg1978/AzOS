@@ -1893,7 +1893,7 @@ gate_rows_x86_master_row() {
     # Bus mastering on a kernel that fails closed (`master_verdict`), behind
     # AMD-Vi and with no IOMMU at all: SeaBIOS drives the lsi53c895a, which no
     # kernel driver binds, and leaves it mastering. Under IOMMU_BYPASS the cut
-    # stays and judges as with no unit.
+    # stays and judges as with no unit. The boot lists that function with its ids and class.
     x86_master_row() { # x86_master_row <label> <qemu IOMMU device or ""> <PASS|CANARY> [CONFIG_ line]
         local label="$1" unit="$2" expect="$3" extra="$4" armed="" reason="no driver enabled it" bdf
         amd_vi_missing "$label" "$unit" && return
@@ -1920,6 +1920,9 @@ gate_rows_x86_master_row() {
             ${armed:+-append canary=$armed} \
             || { rm -f "$kimg" "$kimg.features"; return; }
         rm -f "$kimg" "$kimg.features"
+        if ! grep -aqE 'HWBUS\] .* pci:1000:0012 .* class 01:00:00 unmatched' "$log"; then
+            bad; echo "      the boot did not list the function no driver names: $(grep -aF 'pci:1000:0012' "$log" | sed -n 1p) — log kept: $log"; return
+        fi
         bdf="$(grep -aE 'PCI\] pci [0-9a-f:.]+ 1000:0012 ' "$log" | sed -n 's/.*pci \([0-9a-f:.]*\) .*/\1/p' | sed -n 1p)"
         master_verdict "$log" "$bdf" "$reason" "$expect" 'KERNEL PANIC|\[X86-TRAP\]'
     }

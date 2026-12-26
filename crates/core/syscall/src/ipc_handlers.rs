@@ -754,7 +754,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
             // A port destroyed (or its slot reused) after the epoch is read is
             // found stale by the first delivery, which clears the binding.
             let Ok(epoch) = port::port_live_epoch(r) else { return Status::CapStale.to_syscall_ret() };
-            let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+            let dom = azos_sched::domain_of_tid(tid);
             let bind = azos_sched::domain::PressureBind { port: r, epoch, key };
             if azos_sched::domain::set_pressure_port(dom, bind) { 0 } else { Status::CapStale.to_syscall_ret() }
         }
@@ -796,7 +796,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         }
         // A pressure binding has no slot in the port's source table.
         Source::Remove(port::PORT_EVENT_PRESSURE) => {
-            let dom = azos_sched::idx_for_tid(tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+            let dom = azos_sched::domain_of_tid(tid);
             if azos_sched::domain::clear_pressure_port(dom, |b| b.port == r && b.key == key) {
                 0
             } else {
@@ -1770,9 +1770,8 @@ pub(crate) fn ring_restrict(cap_raw: u64, w: &[u64; azos_abi::ipc_msg::MSG_WORDS
 /// `SYS_IORING_DESTROY_TYPED`: a0=cap_handle. Unmaps the ring page from
 /// the caller, frees the ring + its backing page **and revokes the cap**
 /// (W3-F5) — see `io_ring::io_ring_destroy_cap` for why leaving it live let a
-/// stale cap drive the next task that received the recycled ring id. Returns
-/// `BadHandle` if a submit pass is in flight on the ring (retry), or if the page is
-/// mapped and the caller is not the ring's owner.
+/// stale cap drive the next task that received the recycled ring id. The owner
+/// unmaps the page here. A pass still using it finishes the free.
 ///
 /// Resolved without containment, as a release.
 /// Shaped like `SYS_MO_UNMAP`: the capability is resolved in one hold

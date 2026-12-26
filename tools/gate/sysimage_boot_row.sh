@@ -10,8 +10,11 @@
 # shared:   the boot prints `[SYSIMG] /fat/SYSIMG.ELF sealed`, and the first two
 #           clients report their window: each `client window <va> -> PA <pa>,
 #           text <va> -> PA <pa>` read back from its own page table, the two
-#           lines equal (two processes, the same physical frames). No client is
-#           refused, no program faults, and the boot reaches the user shell.
+#           lines equal (two processes, the same physical frames). Both also say, again from their own tables, that the pages
+#           the image calls them through are sealed; a kernel booted with `SYSIMG_APPEND=canary=sysimage-calls-writable`
+#           fails there and nowhere else. No client is
+#           refused, no program faults, and the boot reaches the user shell. On aarch64 the
+#           CPU has BTI, so the text of the window reads back guarded.
 # tampered: one byte of SYSIMG.ELF's text is flipped on a copy of the volume.
 #           The boot must refuse the file by its digest, leave a decision record
 #           of it (`refusal recorded (BootChain stage 7, receipt N)`), refuse a
@@ -31,6 +34,9 @@
 #           boot placed the image; between the boots each image moved, and the clients' own code did
 #           not always move by one distance. A third boot settles a draw that came twice. A kernel booted with
 #           `SYSIMG_APPEND=canary=sysimage-place-fixed` fails: the images stay.
+# late-seed: a Hardened preset (`sysimage_system.sh <isa> <dir> <preset>`) with no virtio-rng, whose CPU source first answers
+#           after the boot sources were asked. The boot waits for it, both images are sealed at a place drawn for them and
+#           the package installer, a client, starts. With `SYSIMG_APPEND=canary=entropy-cpu-skip` it never answers: this fails.
 #
 # Exit status 0 = the judgement holds. SYSIMG_WAIT_S bounds the boot (default
 # 120 s); the log is kept in $SYSIMG_LOG_DIR (default: a fresh directory under
@@ -40,8 +46,8 @@
 set -u
 
 isa="${1:-}"; kernel="${2:-}"; volume="${3:-}"; mode="${4:-}"
-case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places>" >&2; exit 2 ;; esac
-case "$mode" in shared|tampered|std|std-tampered|places) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered|std|std-tampered|places>" >&2; exit 2 ;; esac
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed>" >&2; exit 2 ;; esac
+case "$mode" in shared|tampered|std|std-tampered|places|late-seed) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed>" >&2; exit 2 ;; esac
 image=SYSIMG.ELF
 which=0
 [ "${mode#std}" = "$mode" ] || { image=STDIMG.ELF; which=1; }
@@ -102,12 +108,15 @@ EOF
     mcopy -o -i "$disk" "$logdir/$image" "::$image"
 fi
 
-blk=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0 -device virtio-rng-device)
+blk=(-drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
+if [ "$mode" = late-seed ]; then : "${SYSIMG_APPEND:=canary=entropy-cpu-late}"; else blk+=(-device virtio-rng-device); fi
 case "$isa" in
     riscv64) qemu="$(dirname "$0")/qemu_rv.py"; args=(-machine virt -nographic -bios default -m "${SYSIMG_RAM:-256M}" -smp 4 -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
     aarch64) qemu="$(dirname "$0")/qemu_a64.py"; args=(-M virt,gic-version=3 -cpu max -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -global virtio-mmio.force-legacy=false "${blk[@]}" -kernel "$kernel") ;;
     x86_64) qemu="$(dirname "$0")/qemu_x86.py"; args=(--tcg -M microvm -cpu max -smp 2 -m "${SYSIMG_RAM:-256M}" -nographic -no-reboot -device isa-debug-exit,iobase=0xf4,iosize=0x04 "${blk[@]}" -kernel "$kernel") ;;
 esac
+# HVF gives an arm guest no entropy instruction.
+[ "$mode-$isa" = late-seed-aarch64 ] && args=(--tcg "${args[@]}")
 
 log="$logdir/$isa-$mode.log"
 [ -n "${SYSIMG_APPEND:-}" ] && args+=(-append "$SYSIMG_APPEND")
@@ -131,6 +140,7 @@ while [ "$i" -lt $((wait_s * 2)) ]; do
     case "$mode" in
         shared) [ "$(prompts)" -ge 1 ] && break ;;
         tampered) grep -aqE "$refused_re" "$log" 2>/dev/null && break ;;
+        late-seed) grep -aqE '\[compmgr\] settled |\[SYSIMG\] /fat/[A-Z]+\.ELF REFUSED' "$log" 2>/dev/null && break ;;
         std-tampered) [ "$(prompts)" -ge 1 ] && grep -aqE "$refused_re" "$log" && break ;;
         std)
             if [ "$typed" = 1 ]; then
@@ -153,11 +163,21 @@ wait "$pid" 2>/dev/null
 
 fail=0
 say() { echo "sysimage row ($isa, $mode): $*"; fail=1; }
-if [ "$mode" = shared ] || [ "$mode" = std ]; then
+if [ "$mode" = late-seed ]; then
+    grep -aqE '\[ENTROPY\] pool seeded after [0-9]+ ms of waiting' "$log" || say "the boot did not wait for the seed"
+    grep -aqE "$refused_re|\[SYSIMG\] /fat/[A-Z]+\.ELF REFUSED" "$log" && say "a client or an image was refused"
+    for f in SYSIMG.ELF STDIMG.ELF; do
+        grep -aq "\[SYSIMG\] /fat/$f sealed" "$log" || say "$f was not sealed at boot"
+    done
+    grep -aqE '\[compmgr\] start PKGD\.ELF tid=[1-9]' "$log" || say "the package installer did not start"
+elif [ "$mode" = shared ] || [ "$mode" = std ]; then
     grep -aq "\[SYSIMG\] /fat/$image sealed" "$log" || say "the image was not sealed at boot"
     lines="$(windows)"
     [ "$(printf '%s\n' "$lines" | grep -c .)" -eq 2 ] || say "fewer than two clients mapped the window"
     [ "$(printf '%s\n' "$lines" | sort -u | grep -c .)" -eq 1 ] || say "two clients map different frames: $lines"
+    [ "$isa" != aarch64 ] || [ "$(printf '%s\n' "$lines" | grep -c ", guarded, image $which\$")" -eq 2 ] || say "the image's text is not held to its landing pads: $lines"
+    calls="$(grep -a '\[SYSIMG\] client calls' "$log" | tr -d '\r' | grep ", image $which\$" | sed -n 1,2p)"
+    [ "$(printf '%s\n' "$calls" | grep -c " sealed, image $which\$")" -eq 2 ] || say "a client can write the addresses its image calls it at: ${calls:-no client reports them}"
     printf '%s\n' "$lines" | grep -q 'PA 0x0,' && say "a window page read back unmapped"
     grep -aqE "$refused_re|\[SYSIMG\] /fat/[A-Z]+\.ELF REFUSED" "$log" && say "a client or an image was refused"
     grep -aq 'azos\$ ' "$log" || say "the boot did not reach the user shell"

@@ -6,7 +6,7 @@
 #[path = "../../../../crates/core/sched/src/class.rs"]
 mod class;
 
-use azos_topology::builder::{default_minimal, TASK_SH_IMAGE};
+use azos_topology::builder::{default_minimal, TASK_SH_IMAGE, TASK_TERMD_IMAGE};
 use azos_topology::emit::emit_sched;
 use azos_topology::{parse_sched, MaybeStr, PrincipalKind, RowSched, Topology};
 
@@ -57,6 +57,18 @@ fn only_the_session_class_is_a_user_and_only_the_shell_is_in_it() {
         t.tasks().iter().filter(|r| r.class_name.as_bytes() == SESSION).map(|r| r.name.as_bytes()).collect();
     let shell: &[&[u8]] = if azos_limits::USERSPACE_SH { &[TASK_SH_IMAGE] } else { &[] };
     assert_eq!(rows, shell, "a row other than the shell would act as the human");
+}
+
+/// The console server answers every program, and the shell calls it for each line: what one program had read must not stay with
+/// the server and hold the person's shell. Mutant `termd-row-not-apart`.
+#[test]
+fn console_server_keeps_requests_apart() {
+    let t = default_minimal();
+    if crate::optional_row(&t, TASK_TERMD_IMAGE, azos_limits::USERSPACE_TERMD).is_none() {
+        return;
+    }
+    assert!(t.row_requests_apart(TASK_TERMD_IMAGE));
+    assert!(!t.row_requests_apart(TASK_SH_IMAGE), "the shell keeps what it read");
 }
 
 #[test]

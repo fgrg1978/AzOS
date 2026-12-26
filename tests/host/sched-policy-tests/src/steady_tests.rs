@@ -6,7 +6,7 @@
 mod steady;
 
 use super::tid_lookup::{body, strip};
-use steady::{two_in_a_tick, Overtime, Share, Shares, Stalls, Timed, Turns, Wake};
+use steady::{two_in_a_tick, LentCall, Overtime, Share, Shares, Stalls, Timed, Turns, Wake};
 
 const TICK: u64 = 10_000;
 const SLICES: u64 = 6_000;
@@ -151,6 +151,36 @@ fn time_before_due_not_counted() {
         }
         assert_eq!(o.wake(6_000, BOUND), Wake::Unknown, "sleeper due at {due}");
     }
+}
+
+const IN_TIME: LentCall = LentCall { served: true, ended: false, demoted: false, as_told: true, wake: Wake::OnTime };
+
+/// Mutants `steady-unknown-wake-passes`, `steady-unserved-call-passes` and `steady-demotion-accuses`.
+#[test]
+fn stopped_call_says_nothing() {
+    assert_eq!(IN_TIME.says(), Ok(true));
+    let late = LentCall { wake: Wake::Unknown, ..IN_TIME };
+    for call in [
+        late,
+        LentCall { demoted: true, ..late },
+        LentCall { ended: true, as_told: false, ..late },
+        LentCall { demoted: true, ..IN_TIME },
+        LentCall { ended: true, as_told: false, ..IN_TIME },
+        LentCall { served: false, ..IN_TIME },
+        LentCall { served: false, as_told: false, ..IN_TIME },
+    ] {
+        assert_eq!(call.says(), Ok(false), "{call:?}");
+    }
+}
+
+/// Mutants `steady-overrun-excused` and `steady-wrong-answer-passes`.
+#[test]
+fn overrun_is_never_excused() {
+    let late = LentCall { wake: Wake::Late, ..IN_TIME };
+    for call in [late, LentCall { demoted: true, ..late }, LentCall { ended: true, as_told: false, ..late }] {
+        assert!(call.says().is_err(), "{call:?}");
+    }
+    assert!(LentCall { as_told: false, ..IN_TIME }.says().is_err(), "the server had not answered, and the call ended by neither way");
 }
 
 const WEIGHTS: [u64; 2] = [7, 3];

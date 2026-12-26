@@ -1735,6 +1735,8 @@ pub mod ready_list;
 // the woken server must refuse the switch.
 #[path = "../../../../crates/core/sched/src/ipc_direct.rs"]
 pub mod ipc_direct;
+#[cfg(test)]
+mod hand_offs_tests;
 
 // The slot lock and the one priority write (`donation.rs`). Pure; its `#[cfg(test)]` module runs here.
 #[path = "../../../../crates/core/sched/src/donation.rs"]

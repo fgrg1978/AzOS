@@ -96,16 +96,53 @@ fn exhausting_the_table_then_killing_an_owner_makes_ports_creatable_again() {
     for i in 0..MAX_PORTS_PER_TASK {
         assert!(port_create(1).is_some(), "owner 1, slot {i}");
     }
-    for i in 0..MAX_PORTS_PER_TASK {
+    for i in 0..MAX_PORTS - MAX_PORTS_PER_TASK - PORTS_RESERVED {
         assert!(port_create(2).is_some(), "owner 2, slot {i}");
+    }
+    // Each of the last places goes to a task that has none.
+    let mut later = 3..;
+    for i in 0..PORTS_RESERVED {
+        assert!(port_create(later.next().unwrap()).is_some(), "reserved place {i}");
     }
     // The permanent-failure state before IPC-3: nothing reclaimed ports,
     // so enough driver restarts killed port creation for good.
-    assert!(port_create(3).is_none(), "the table is full");
+    let last = later.next().unwrap();
+    assert!(port_create(last).is_none(), "the table is full");
 
     port_release_all(1);
 
-    assert!(port_create(3).is_some());
+    assert!(port_create(last).is_some());
+}
+
+/// Two programs take what they can, and the table still has a port for a third that has none: one, not a second. A copy its fork
+/// made and another process of its Domain have one already. The kernel may take what is left.
+///
+/// **Canary (mutants `port-reserve-for-all`, `port-reserve-for-none`, `port-reserve-per-copy`, `port-reserve-per-process`).**
+#[test]
+fn third_program_gets_a_port() {
+    let _g = setup();
+    const THIRD: usize = 3;
+    const COPY: usize = 4;
+    const THREAD: usize = 5;
+    const FOURTH: usize = 6;
+    let key = |tid: usize| crate::cap_store::domain_key_of(tid as u32);
+    let most = |tid: usize| core::iter::from_fn(|| port_create(tid)).count();
+    assert_eq!(most(1) + most(2), MAX_PORTS - PORTS_RESERVED, "two programs");
+    assert!(port_create(THIRD).is_some(), "nothing was kept for a program that has none");
+    assert!(port_create(THIRD).is_none(), "its second port took the place of another program");
+    if PORTS_RESERVED > 1 {
+        azos_sched::shim_copy_domain(key(COPY), key(THIRD));
+        azos_sched::shim_join_domain(THREAD as u32, THIRD as u32);
+        let as_third = (port_create(COPY), port_create(THREAD));
+        azos_sched::shim_copy_domain(key(COPY), 0);
+        azos_sched::shim_join_domain(THREAD as u32, 0);
+        assert_eq!(as_third, (None, None), "a program's copy or its other process counts as another program");
+        assert!(port_create(FOURTH).is_some(), "a fourth program");
+        port_release_all(FOURTH as u32);
+    }
+    port_release_all(THIRD as u32);
+    assert!(port_create(0).is_some() && port_create(0).is_some() == (PORTS_RESERVED > 1), "the kernel was held back");
+    (0..=FOURTH as u32).for_each(port_release_all);
 }
 
 #[test]

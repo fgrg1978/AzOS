@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/azmod	0	0	0	0	1	0
-crates/core/devhost	5	0	0	0	0	22
+crates/core/devhost	5	0	0	0	0	16
 crates/core/devhost-api	0	0	0	0	1	0
 crates/core/devif	0	0	0	0	1	0
 crates/core/ext-api	0	0	0	0	1	0
@@ -20,13 +20,13 @@ crates/core/relobj	0	0	0	0	1	0
 crates/drivers/api	0	0	0	0	1	0
 crates/drivers/base	0	0	0	0	1	0
 crates/drivers/hwbus	0	0	0	0	1	0
-crates/drivers/kit	11	8	0	0	0	67
+crates/drivers/kit	11	8	0	0	0	66
 userspace/drivers/buzz_drv	0	0	0	1	0	-
 userspace/drivers/gpio_drv	0	0	0	1	0	-
-userspace/drivers/hid_drv	2	0	0	0	0	-
+userspace/drivers/hid_drv	1	0	0	0	0	-
 userspace/drivers/ina_drv	14	0	1	6	0	-
-userspace/drivers/rng_drv	3	0	0	1	0	-
-userspace/drivers/rtc_drv	2	0	0	1	0	-
+userspace/drivers/rng_drv	2	0	0	1	0	-
+userspace/drivers/rtc_drv	1	0	0	1	0	-
 userspace/lib/power	0	0	0	0	1	-
 userspace/lib/srv	1	1	1	0	0	-
 userspace/services/power	0	0	0	0	1	-

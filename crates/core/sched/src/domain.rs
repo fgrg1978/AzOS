@@ -203,6 +203,8 @@ struct Domain {
     gen: AtomicU32,
     live: AtomicU32,
     departing: AtomicU32,
+    /// Stored pages still name the slot ([`leave_adopted`]): no Domain gets it yet.
+    pays: AtomicBool,
     budget: PageBudget,
     kmem: KmemBudget,
     /// Memory of other Domains it uses.
@@ -231,8 +233,8 @@ struct Domain {
     pressure_port: SpinLock<Option<PressureBind>>,
     /// The Port of the one holder of the Domain's capability that is told its pressure (`PORT_SRC_PRESSURE` on a `Cap<Domain>`). A leaf lock like `pressure_port`.
     pressure_observer: SpinLock<Option<PressureBind>>,
-    /// One-shot `(owner_root, lapse second)`. A reused slot starts without one.
-    login_grant: SpinLock<Option<(u64, u64)>>,
+    /// One-shot. A reused slot starts without one.
+    login_grant: SpinLock<Option<LoginGrant>>,
     /// Any hart's switch path reads this.
     partition: AtomicU16,
     tp_noted: AtomicU16,
@@ -259,11 +261,19 @@ struct Domain {
 }
 
 impl Domain {
+    /// The address spaces are gone, their page tables with them. `keep` pages, and the other classes of kernel memory, belong to the
+    /// Domain's objects: their own release gives them back.
+    fn start_over(&self, keep: u32) {
+        self.budget.reset_keeping(keep);
+        self.kmem.discharge_all(KmemClass::PageTable);
+    }
+
     const fn new() -> Self {
         Self {
             gen: AtomicU32::new(0),
             live: AtomicU32::new(0),
             departing: AtomicU32::new(0),
+            pays: AtomicBool::new(false),
             budget: PageBudget::new(),
             kmem: KmemBudget::new(),
             borrowed: Borrowed::new(),
@@ -355,6 +365,8 @@ const FLAG_EXPORT_DECISIONS: u32 = 16;
 const FLAG_OWN_SHARE: u32 = 32;
 const FLAG_NO_DUMP: u32 = 64;
 const FLAG_SEES_ORIGIN: u32 = 128;
+/// It runs in the session of a person whose credential was typed at the console ([`begin_login`]).
+const FLAG_CONSOLE_LOGIN: u32 = 1 << 16;
 const TRUST_SHIFT: u32 = 8;
 const TRUST_MASK: u32 = 0xFF << TRUST_SHIFT;
 /// The label of no Domain. No set label equals it.
@@ -497,7 +509,7 @@ fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> 
     let all = || DOMAINS.iter().enumerate();
     for (i, d) in all().filter(|e| !asked(e)).chain(all().filter(asked)) {
         let old = d.gen.load(Ordering::Relaxed);
-        if d.live.load(Ordering::Relaxed) != 0 || old == SWEEPING {
+        if d.live.load(Ordering::Relaxed) != 0 || old == SWEEPING || d.pays.load(Ordering::Acquire) {
             continue;
         }
         let gen = match take_slot_gen(old + 1, LAYOUT) {
@@ -509,6 +521,7 @@ fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> 
         };
         // No key names the slot while it is filled ([`objects_of`]).
         d.gen.store(SWEEPING, Ordering::Relaxed);
+        fence(Ordering::Release);
         d.mem_policy.store(0, Ordering::Relaxed);
         // Only login writes a non-zero root.
         d.owner_root.store(p.map_or(0, |p| p.owner_root.load(Ordering::Relaxed)), Ordering::Relaxed);
@@ -537,7 +550,7 @@ fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> 
         *d.pressure_port.lock() = None;
         *d.pressure_observer.lock() = None;
         *d.login_grant.lock() = None;
-        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT } | TRUST_MASK | FLAG_NO_DUMP;
+        let kept = if cfg!(feature = "tp-group-not-inherited-canary") { FLAG_ISOLATED } else { FLAG_ISOLATED | FLAG_TIME_PROTECT } | TRUST_MASK | FLAG_NO_DUMP | FLAG_CONSOLE_LOGIN;
         d.flags.store(p.map_or(0, |p| p.flags.load(Ordering::Relaxed) & kept), Ordering::Relaxed);
         d.tp_noted.store(0, Ordering::Relaxed);
         inherit_share(d, p);
@@ -594,13 +607,41 @@ pub fn seed_wraps(slot: usize, wraps: u32) -> bool {
 /// False when the key is dead, or every member is already exiting.
 pub fn join(key: Key) -> bool {
     let _g = LIFECYCLE.lock();
-    match get(key) {
-        Some(d) if d.departing.load(Ordering::Relaxed) < d.live.load(Ordering::Relaxed) => {
-            d.live.fetch_add(1, Ordering::AcqRel);
-            true
-        }
-        _ => false,
+    count_in(key).is_some()
+}
+
+/// [`join`] under [`LIFECYCLE`].
+fn count_in(key: Key) -> Option<&'static Domain> {
+    let d = get(key).filter(|d| d.departing.load(Ordering::Relaxed) < d.live.load(Ordering::Relaxed))?;
+    d.live.fetch_add(1, Ordering::AcqRel);
+    Some(d)
+}
+
+/// A [`join`] that may still be refused: the Domain lives on, and an exit meanwhile is told what it would be told without this one. A
+/// member told that another remains leaves everything to it, and a join given up would take nothing down. [`stay`] makes it a join,
+/// [`leave_departed`] gives it up.
+///
+/// Mutant `visitor-counts-as-member`.
+pub fn visit(key: Key) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = count_in(key) else { return false };
+    d.departing.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// The visitor of `key` ([`visit`]) is a member from here on. `false`, and it still visits: every member is exiting, and the last was
+/// told so.
+///
+/// Mutant `visitor-stays-alone`.
+pub fn stay(key: Key) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return false };
+    let out = d.departing.load(Ordering::Relaxed);
+    if out >= d.live.load(Ordering::Relaxed) {
+        return false;
     }
+    d.departing.store(out - 1, Ordering::Relaxed);
+    true
 }
 
 /// True when this was the last member and the domain is now free.
@@ -821,6 +862,11 @@ pub fn set_death_hook(f: fn(Key, i32)) {
 /// another remains.
 pub fn depart(key: Key) -> bool {
     let _g = LIFECYCLE.lock();
+    count_out(key)
+}
+
+/// [`depart`] under [`LIFECYCLE`].
+fn count_out(key: Key) -> bool {
     let Some(d) = get(key) else { return true };
     let live = d.live.load(Ordering::Relaxed);
     let out = d.departing.load(Ordering::Relaxed) + 1;
@@ -829,6 +875,67 @@ pub fn depart(key: Key) -> bool {
         return live == 1;
     }
     out >= live
+}
+
+/// [`depart`] for the exit of a task that a live update may be moving; `now` reads the task's Domain. A move that began first
+/// ([`close_alone`]) is waited for, so the answer is of the Domain the task ends in: told it was the last of the one it left, it
+/// would take the capability table of the other with it.
+///
+/// Mutant `exit-departs-moving`.
+pub fn depart_from(now: impl Fn() -> Key) -> bool {
+    loop {
+        {
+            let _g = LIFECYCLE.lock();
+            let key = now();
+            // The caller has not departed: all have only while the Domain is closed.
+            if get(key).is_none_or(|d| d.departing.load(Ordering::Relaxed) < d.live.load(Ordering::Relaxed)) {
+                return count_out(key);
+            }
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// What [`depart_once`] keeps: not departed, others remained, it was the last.
+pub const DEPART_NONE: u8 = 0;
+pub const DEPART_SHARED: u8 = 1;
+pub const DEPART_LAST: u8 = 2;
+
+/// The one departure of an exiting task, its answer kept in `told`. A kernel task that panics in its exit hook exits again: counted
+/// out twice, it would pass for another member, or wait in [`depart_from`] for a move nobody makes.
+///
+/// Mutant `second-exit-departs-again`.
+pub fn depart_once(told: &AtomicU8, depart: impl FnOnce() -> bool) -> bool {
+    let before = told.load(Ordering::Relaxed);
+    if before != DEPART_NONE {
+        return before == DEPART_LAST;
+    }
+    let last = depart();
+    told.store(if last { DEPART_LAST } else { DEPART_SHARED }, Ordering::Release);
+    last
+}
+
+/// The one member of the Domain `key` is about to join another: it is counted out here, and until [`leave_adopted`] or [`reopen`]
+/// nobody joins this one ([`join`]) and its member's exit waits ([`depart_from`]). `false`, and nothing changed: the Domain has
+/// another member, or its one is exiting.
+///
+/// Mutants `exiting-successor-moved`, `left-domain-joinable`.
+pub fn close_alone(key: Key) -> bool {
+    let _g = LIFECYCLE.lock();
+    let Some(d) = get(key) else { return false };
+    if d.live.load(Ordering::Relaxed) != 1 || d.departing.load(Ordering::Relaxed) != 0 {
+        return false;
+    }
+    d.departing.store(1, Ordering::Relaxed);
+    true
+}
+
+/// The move [`close_alone`] began was refused: the member stays.
+pub fn reopen(key: Key) {
+    let _g = LIFECYCLE.lock();
+    if let Some(d) = get(key) {
+        d.departing.store(0, Ordering::Relaxed);
+    }
 }
 
 /// A member of the Domain `key` names is exiting with exit code `code`, in its
@@ -877,16 +984,25 @@ impl Ended {
     }
 }
 
-/// The member of `key` that joins another Domain leaves this one. Its last member ends it as an exit does: the end is kept for
-/// [`exit_code`] with [`ADOPTED_CODE`], a bind from then on is refused (`held`), and the end goes to the [`DEATH_HOOK`] by the
-/// returned [`Ended`]. `None` while another member remains.
+/// The one member of `key` ([`close_alone`]) joined another Domain and leaves this one, which ends as by an exit: the end is kept
+/// for [`exit_code`] with [`ADOPTED_CODE`], a bind from then on is refused (`held`), and the end goes to the [`DEATH_HOOK`] by the
+/// returned [`Ended`]. The slot stays empty until [`slot_unpaid`].
 ///
 /// Mutant `adoption-ends-untold`: the Domain is left as a refused creation leaves it, and nobody is told.
 pub fn leave_adopted(key: Key) -> Option<Ended> {
-    let last = depart(key);
-    let told = record_end(key, last, ADOPTED_CODE);
+    let told = record_end(key, true, ADOPTED_CODE);
+    if let Some(d) = get(key) {
+        d.pays.store(true, Ordering::Release);
+    }
     leave_departed(key);
     told.then_some(Ended(key))
+}
+
+/// No stored page names the slot of `key` any more, which [`leave_adopted`] left: the next Domain may have it.
+pub fn slot_unpaid(key: Key) {
+    if let Some(d) = DOMAINS.get(index(key)) {
+        d.pays.store(false, Ordering::Release);
+    }
 }
 
 const fn end_word(key: Key, code: i32) -> u64 {
@@ -937,7 +1053,7 @@ pub fn charge(key: Key, pages: u32) -> Option<u32> {
 /// Charge the `pages` one request reserves to the domain `key` names
 /// (`PageBudget::charge_request`): `used` after it, and how it was granted.
 /// `None` when the key names no domain. A growth past the base, and a refusal
-/// at the ceiling or for want of growth pool, leave a record
+/// at the ceiling, for want of growth pool or while memory is short, leave a record
 /// (`Rule::BudgetGrow`: the pages asked for, the limit after, the ceiling),
 /// paced per Domain (`Rule::caller_paced`).
 pub fn charge_request(
@@ -950,7 +1066,7 @@ pub fn charge_request(
     let r = d.budget.charge_request(pages, may_grow);
     let verdict = match r {
         Ok(Granted::Grew(_)) => Some(Verdict::Admit),
-        Err(RequestRefused::Ceiling | RequestRefused::Pool) => Some(Verdict::Refuse),
+        Err(RequestRefused::Ceiling | RequestRefused::Pool | RequestRefused::Short) => Some(Verdict::Refuse),
         _ => None,
     };
     if let Some(v) = verdict {
@@ -958,6 +1074,17 @@ pub fn charge_request(
         azos_decision::record(Rule::BudgetGrow, v, key, n);
     }
     Some(r.map(|g| (g, d.budget.used())))
+}
+
+/// A request of `pages` was granted within the limit and left the charge at `used`. If it took the Domain past its base with its
+/// `stored` pages counted (in the pool or on swap: each may come back), it leaves a record: the pages asked for, with the stored
+/// ones in the high half, the limit and the ceiling.
+pub fn note_grant(key: Key, pages: u32, used: u32, stored: u32) {
+    let Some(d) = get(key) else { return };
+    if d.budget.crossed_base(used, pages, stored) {
+        let n = [u64::from(stored) << 32 | u64::from(pages), d.budget.limit() as u64, d.budget.ceiling() as u64];
+        azos_decision::record(Rule::BudgetGrow, Verdict::Admit, key, n);
+    }
 }
 
 /// Charge `pages` to the domain `key` names whatever its limit says
@@ -1057,17 +1184,30 @@ pub fn exec_fits(key: Key, limit: u32, frames: u32) -> bool {
 /// from another hart is never lost between them. The limit stays.
 pub fn reset_budget(key: Key) {
     if let Some(d) = get(key) {
-        // What outlives the address space is charged to the Domain and is given
-        // back by its own release, not by this reset: the MemObj frames and the
-        // io_ring pages the Domain holds stay in the count.
-        match RETAINED_HOOK.get() {
-            Some(f) => f(key, &mut |keep| d.budget.reset_keeping(keep)),
-            None => d.budget.reset_keeping(0),
+        with_retained(key, &mut |keep| d.start_over(keep));
+    }
+}
+
+/// An exec in the Domain `key` left a space that held `pages` and `table_bytes`. Alone there, the count starts over
+/// ([`reset_budget`]). Beside another process, whose pages are in the same count, only that space's part goes. Which of the two is
+/// asked under the objects' lock, the one a live update joins its successor under (`memobj_rekey`).
+pub fn leave_image(key: Key, pages: u32, table_bytes: u64) {
+    let Some(d) = get(key) else { return };
+    with_retained(key, &mut |keep| {
+        if d.live.load(Ordering::Acquire) > 1 {
+            d.budget.discharge(pages);
+            d.kmem.discharge(KmemClass::PageTable, table_bytes);
+        } else {
+            d.start_over(keep);
         }
-        // The page tables grown by the old address space went with it. The
-        // rest of the kernel-memory ledger (capability table, endpoints,
-        // MemObjs) belongs to the Domain and survives an exec.
-        d.kmem.discharge_all(KmemClass::PageTable);
+    });
+}
+
+/// Give `sink` what the objects of the Domain `key` hold, under their lock.
+fn with_retained(key: Key, sink: RetainedSink<'_>) {
+    match RETAINED_HOOK.get() {
+        Some(f) => f(key, sink),
+        None => sink(0),
     }
 }
 
@@ -1794,12 +1934,20 @@ pub fn preset_entries(idx: usize, case: u8, n: u32) {
     ENTRY_LINES[idx].count[case as usize].store(n, Ordering::Relaxed);
 }
 
-/// The Domain in table slot `slot` and its entries, if it is alive. For a
-/// walk of the table rather than a holder of a key (the introspection tree).
-pub fn slot_entries(slot: usize) -> Option<(Key, [u64; ENTRY_SLOTS])> {
+/// What `read` finds of the live Domain in table slot `slot`, with its key: `None` when the slot is another's by the end of the read.
+/// For a walk of the table rather than a holder of a key (the introspection tree).
+fn at_slot<T>(slot: usize, read: impl FnOnce(&Domain, Key) -> T) -> Option<(Key, T)> {
     let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
     let key = key_of(slot, d);
-    Some((key, read_entries(d, key)))
+    let found = read(d, key);
+    // Pairs with the fence of [`take_slot`]: who read a cleared count reads that the generation is gone.
+    fence(Ordering::Acquire);
+    (d.gen.load(Ordering::Relaxed) == gen_of(key)).then_some((key, found))
+}
+
+/// The Domain in table slot `slot` and its entries, if it is alive.
+pub fn slot_entries(slot: usize) -> Option<(Key, [u64; ENTRY_SLOTS])> {
+    at_slot(slot, read_entries)
 }
 
 /// A task of the Domain `key` names was woken (`scheduler::wake`, Kconfig
@@ -1839,9 +1987,7 @@ pub fn wakes(key: Key) -> Option<u64> {
 /// The Domain in table slot `slot` and the wakes of its tasks, if it is alive.
 /// For a walk of the table (the introspection tree), like [`slot_entries`].
 pub fn slot_wakes(slot: usize) -> Option<(Key, [u64; 1])> {
-    let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    let key = key_of(slot, d);
-    Some((key, [WAKES[slot].load(Ordering::Relaxed)]))
+    at_slot(slot, |_, _| [WAKES[slot].load(Ordering::Relaxed)])
 }
 
 /// The device completed a write of `bytes` for the Domain `key` names. A key
@@ -1881,11 +2027,8 @@ pub fn written_totals() -> (u64, u64) {
 /// alive. For a walk of the table (the introspection tree), like
 /// [`slot_entries`].
 pub fn slot_written(slot: usize) -> Option<(Key, [u64; 1])> {
-    let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    let key = key_of(slot, d);
-    Some((key, [d.written.load(Ordering::Relaxed)]))
+    at_slot(slot, |d, _| [d.written.load(Ordering::Relaxed)])
 }
-
 
 /// `ticks` of interrupt work were done for a line a task of the Domain `key` names bound. `false`, nothing counted, when it has ended.
 /// Atomics only, callable in the interrupt path.
@@ -1895,8 +2038,7 @@ pub fn add_irq_ticks(key: Key, ticks: u64) -> bool {
 
 /// The Domain in table slot `slot` and its interrupt ticks, if it is alive, as [`slot_written`].
 pub fn slot_irq_ticks(slot: usize) -> Option<(Key, [u64; 1])> {
-    let d = DOMAINS.get(slot).filter(|d| d.live.load(Ordering::Acquire) != 0)?;
-    Some((key_of(slot, d), [d.irq_ticks.load(Ordering::Relaxed)]))
+    at_slot(slot, |d, _| [d.irq_ticks.load(Ordering::Relaxed)])
 }
 
 /// A copy of a domain's hook fields.
@@ -1908,6 +2050,8 @@ pub struct Info {
     /// Levels below its root, at most [`WALK_MAX`].
     pub depth: u8,
     pub owner_root: u64,
+    /// The login its session began with was typed at the console, not a key over SSH nor a console that asked nobody.
+    pub console_login: bool,
     pub partition_id: u16,
     pub security_boundary: bool,
     pub measurement: [u8; 32],
@@ -1920,6 +2064,7 @@ pub fn info(key: Key) -> Option<Info> {
         parent: d.parent.load(Ordering::Acquire),
         depth: d.depth.load(Ordering::Acquire),
         owner_root: d.owner_root.load(Ordering::Acquire),
+        console_login: d.flags.load(Ordering::Acquire) & FLAG_CONSOLE_LOGIN != 0,
         partition_id: d.partition.load(Ordering::Relaxed),
         security_boundary: d.flags.load(Ordering::Relaxed) & FLAG_SECURITY_BOUNDARY != 0,
         measurement: *d.measurement.lock(),
@@ -1928,29 +2073,61 @@ pub fn info(key: Key) -> Option<Info> {
 
 /// Make the domain `key` names the session of the user whose root is
 /// `owner_root` (D10): its keystore scope, and the root every Domain created
-/// beneath it inherits ([`create_child`]). Called by the spawn that a login
-/// grant admits (`SPAWN_F_USER`), on the child before it runs. `false`, nothing
-/// changed, when `key` names no live domain.
-pub fn set_owner_root(key: Key, owner_root: u64) -> bool {
-    get(key).map(|d| d.owner_root.store(owner_root, Ordering::Release)).is_some()
+/// beneath it inherits ([`create_child`]), as it does how the user was known
+/// (`origin`). Called by the spawn that a login grant admits (`SPAWN_F_USER`),
+/// on the child before it runs. `false`, nothing changed, when `key` names no
+/// live domain.
+pub fn begin_login(key: Key, owner_root: u64, origin: LoginOrigin) -> bool {
+    let Some(d) = get(key) else { return false };
+    d.owner_root.store(owner_root, Ordering::Release);
+    if origin == LoginOrigin::Console {
+        d.flags.fetch_or(FLAG_CONSOLE_LOGIN, Ordering::Release);
+    } else {
+        d.flags.fetch_and(!FLAG_CONSOLE_LOGIN, Ordering::Release);
+    }
+    true
 }
 
-/// Arm the one-shot login grant of the domain `key` names: its next
-/// `SPAWN_F_USER` spawn may start the session of the user whose root is
-/// `owner_root` (0: the system's own session, when nobody is enrolled) until
-/// second `until_s`. A grant already armed is replaced, never stacked: one
-/// credential, one session. `false`, nothing armed, when `key` names no live
-/// domain.
-pub fn arm_login_grant(key: Key, owner_root: u64, until_s: u64) -> bool {
-    get(key).map(|d| *d.login_grant.lock() = Some((owner_root, until_s))).is_some()
+/// How the person a [`LoginGrant`] admits was known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginOrigin {
+    /// Their credential, typed at the console.
+    Console,
+    /// Their key, over an SSH connection.
+    Ssh,
+    /// The same, and their credential for the one order these words name.
+    SshConfirmed([u64; 2]),
+    /// Nobody asked: a console with no user.
+    Unproven,
 }
 
-/// Spend the login grant of the domain `key` names at second `now_s`: the root
-/// it admits, or `None` when none is armed or it has lapsed. The grant is gone
-/// either way (a lapsed one is not kept for a later look).
-pub fn take_login_grant(key: Key, now_s: u64) -> Option<u64> {
-    let grant = get(key).and_then(|d| d.login_grant.lock().take());
-    grant.filter(|&(_, until)| now_s <= until).map(|(root, _)| root)
+/// One session that task `task` may start with `SPAWN_F_USER`, until second `until_s`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoginGrant {
+    pub task: u32,
+    /// The user's root. 0: the system's own session, when nobody is enrolled.
+    pub root: u64,
+    pub origin: LoginOrigin,
+    pub until_s: u64,
+}
+
+/// Arm `grant` in the domain `key` names, at second `now_s`. The task's own earlier grant is replaced, never stacked: one
+/// credential, one session. `false`, nothing armed, when `key` names no live domain or another task's grant still stands.
+pub fn arm_login_grant(key: Key, grant: LoginGrant, now_s: u64) -> bool {
+    let Some(d) = get(key) else { return false };
+    let mut slot = d.login_grant.lock();
+    if slot.is_some_and(|held| held.task != grant.task && now_s <= held.until_s) {
+        return false;
+    }
+    *slot = Some(grant);
+    true
+}
+
+/// Spend the login grant `task` armed in the domain `key` names, at second `now_s`; `None` when it has none or it has lapsed.
+/// It is gone either way. Another task's is left alone.
+pub fn take_login_grant(key: Key, task: u32, now_s: u64) -> Option<LoginGrant> {
+    let grant = get(key)?.login_grant.lock().take_if(|held| held.task == task)?;
+    (now_s <= grant.until_s).then_some(grant)
 }
 
 /// Put the domain `key` names in resource partition `partition` (0: the

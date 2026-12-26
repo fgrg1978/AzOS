@@ -11,29 +11,44 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 mod admit;
 #[path = "rt/declare.rs"]
 mod declare;
+#[path = "rt/lend.rs"]
+mod lend;
 #[path = "rt/owed.rs"]
 mod owed;
+#[path = "rt/payer.rs"]
+mod payer;
 #[path = "rt/roam.rs"]
 mod roam;
+#[path = "rt/row.rs"]
+mod row;
 #[path = "rt/share.rs"]
 mod share;
 #[path = "rt/terms.rs"]
 mod terms;
 
-use admit::{admit_changed, admit_fit, analysis, cpu_left, raced, Cand};
+use admit::{admit_changed, admit_fit, analysis, overtaken, raced, Cand};
 pub use declare::{declare, declare_and_enter, reserve_where_room};
 use declare::{drain_notes, LATCH, LATCH_NOTE};
 use owed::{Debt, Ledger};
+#[cfg(feature = "ktest")]
+pub use payer::{ktest_payer, ktest_worst_hold};
+pub use payer::{canary_lend_caller_queues, canary_lend_off, canary_lend_unpaid};
+pub(super) use payer::{forget_lend, gives_way, left_out, lend_cpu, lent_level, open_lend, relend, told};
+#[cfg(feature = "driver-swap")]
+pub(super) use row::domain_changed;
+use row::{owe, Asked};
 use terms::{Decl, Mine, Resv};
 
+use crate::domain;
 use crate::rt_core::{self, Cbs, FpDecl, HartLoad, Interf, Lead, Refusal};
+use crate::rt_receipt::held_by_row;
 use crate::sc::{Class, Step};
 use crate::task::{TaskState, IDLE_PRIORITY, RT_PRIORITY_THRESHOLD};
 use crate::whole::Whole;
 
 use super::classes::PickCtx;
 use super::{
-    cpu_remove, cpu_remove_at, ncpu, prio_bucket, task_mut, task_ref, CpuLockGuard, MAX_CPUS, MAX_TASKS, PER_CPU,
+    cpu_remove, cpu_remove_at, ncpu, prio_bucket, task_domain, task_mut, task_ref, CpuLockGuard, MAX_CPUS, MAX_TASKS, PER_CPU,
 };
 
 /// Reservations one hart can hold.
@@ -51,7 +66,10 @@ const F_FP_RUN: u32 = 2;
 const F_RESV: u32 = 4;
 /// The owner charges a reservation or holds a timeout, budget stop or demotion not yet delivered.
 const F_CHARGE: u32 = 8;
-const OWNER_BITS: u32 = F_FP_RUN | F_CHARGE;
+/// The pick took a task with a lend, or the running one has a lend that is not good here: the switch and the tick look at it, on a CPU
+/// with no declared task too.
+const F_LENT: u32 = 16;
+const OWNER_BITS: u32 = F_FP_RUN | F_CHARGE | F_LENT;
 
 /// Declared fixed-priority tasks one hart can hold.
 const FP_CAP: usize = SET_CAP;
@@ -126,7 +144,7 @@ unsafe fn rt_cpu_init(p: *mut RtCpu) {
                 o: Owner {
                     seen: 0, fp_cur: usize::MAX, fp_slot: 0, due: rt_core::DueSet::EMPTY,
                     cur: usize::MAX, cur_slot: 0, cur_since: 0, timeout_due: usize::MAX,
-                    budget_due: usize::MAX, budget_spent: 0, budget_limit: 0,
+                    budget_due: usize::MAX, budget_spent: 0, budget_limit: 0, stale_lend: false,
                 },
                 res: Mine::new(Cbs::NONE),
                 fp: Mine::new(rt_core::Budget::NONE),
@@ -272,7 +290,8 @@ fn fp_slot_of(cpu: usize, idx: usize) -> Option<usize> {
 struct Owner {
     /// [`RtCpu::changes`] when the budgets were last brought in line.
     seen: u32,
-    /// The declared task running now (`usize::MAX` = none) and its slot.
+    /// The declared task whose budget is charged now (`usize::MAX` = none) and its slot: the one running, or the caller of the server
+    /// running ([`payer`]).
     fp_cur: usize,
     fp_slot: usize,
     /// Declared tasks that overran, demoted at the next pick ([`flush_demote`]).
@@ -292,35 +311,12 @@ struct Owner {
     budget_due: usize,
     budget_spent: u64,
     budget_limit: u64,
+    /// The task switched in has a lend that is not good here, or one whose caller is awake: the next look sees to it.
+    stale_lend: bool,
 }
 
 /// Per-hart admitted load, and what bookings that ended still count for. Admission and release only.
 static ADMIT: azos_sync::SpinLock<Ledger<MAX_CPUS>> = azos_sync::SpinLock::new(Ledger::new());
-
-/// What each Domain has booked. A booking is kept and ended under [`ADMIT`].
-static SHARES: share::Shares<{ crate::domain::DOMAINS_MAX }, MAX_TASKS> = share::Shares::new();
-
-/// The request of task `idx` for `ppm`, added to its Domain's sum ([`share::Shares::claim`]).
-fn claim_share(idx: usize, ppm: u32) -> share::Claim<'static, { crate::domain::DOMAINS_MAX }, MAX_TASKS> {
-    let key = super::task_domain(idx);
-    SHARES.claim(if key == crate::domain::NONE { usize::MAX } else { crate::domain::index(key) }, ppm)
-}
-
-/// Does the row of task `idx`'s Domain hold `r` only for the time threads of the Domain that are gone ran ahead of their rate? `beside`:
-/// what it has booked, read before, so a booking that ends meanwhile is counted twice and never missed. Asked only while there is such time.
-fn held_by_debt(idx: usize, runtime_us: u64, period_us: u64, deadline_us: u64, beside: u32) -> bool {
-    let owes = ADMIT.lock_irqsave().owes(super::task_domain(idx), now());
-    owes != 0 && crate::rt_receipt::held_by_row(tid_of(idx), runtime_us, period_us, deadline_us, beside.saturating_add(owes))
-}
-
-/// Task `idx` is in the Domain `key` now: what it booked goes with it.
-#[cfg(feature = "driver-swap")]
-pub(super) fn domain_changed(idx: usize, key: crate::domain::Key) {
-    if booked_anywhere(idx) {
-        let _held = ADMIT.lock_irqsave();
-        SHARES.follow(idx, crate::domain::index(key));
-    }
-}
 
 /// A lock-free copy of each hart's admitted density
 /// (`ADMIT[cpu].total_ppm`), written under [`ADMIT`] after every change, read
@@ -461,7 +457,7 @@ pub fn canary_direct_resv() {
 fn sync_flags(cpu: usize, o: &Owner) {
     let charging = o.cur < MAX_TASKS || o.timeout_due != usize::MAX || o.budget_due != usize::MAX
         || !o.due.is_empty();
-    let want = if o.fp_cur < MAX_TASKS { F_FP_RUN } else { 0 } | if charging { F_CHARGE } else { 0 };
+    let want = if o.fp_cur < MAX_TASKS { F_FP_RUN } else { 0 } | if charging { F_CHARGE } else { 0 } | if o.stale_lend { F_LENT } else { 0 };
     let have = FLAGS[cpu].load(Ordering::Relaxed) & OWNER_BITS;
     if have != want {
         FLAGS[cpu].fetch_xor(have ^ want, Ordering::Relaxed);
@@ -1011,15 +1007,13 @@ unsafe fn on_switch_slow(cpu: usize, next_idx: usize, slice_end: u64) {
         h.o.cur = usize::MAX;
     }
     let slot = charged_slot(&h, next_idx);
-    if let Some(k) = h.fp.slot_of(next_idx).filter(|&k| rt_cpu(cpu).armed[k].load(Ordering::Relaxed)) {
-        h.fp[k].start(now);
-        h.o.fp_cur = next_idx;
-        h.o.fp_slot = k;
-    }
+    payer::switch_in(&mut h, next_idx, now);
     if let Some(k) = slot {
         h.run_on(k, next_idx, now);
     }
     sync_flags(cpu, h.o);
+    // A lend that is not good here ends at the tick this asks for, and a server with its caller awake gives way at it.
+    let slice_end = if h.o.stale_lend { now.saturating_add(1) } else { slice_end };
     arm(&h, now, slice_end);
 }
 
@@ -1076,13 +1070,11 @@ pub(super) unsafe fn pick_begin(cpu: usize, prev: usize) {
     let now = now();
     // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
     let mut h = unsafe { Held::take(cpu) };
-    let o = &h.o;
-    let prev_running = (o.fp_cur == prev || (o.cur < MAX_TASKS && o.cur == prev)) && task_ref(prev).state() == TaskState::Running;
-    if prev_running && h.o.fp_cur == prev {
-        charge_fp(&mut h, now, false);
-    }
-    if prev_running && h.o.cur < MAX_TASKS && h.o.cur == prev {
-        charge_cur(&mut h, now, true);
+    if prev < MAX_TASKS && task_ref(prev).state() == TaskState::Running {
+        payer::look(&mut h, prev, now);
+        if h.o.cur == prev {
+            charge_cur(&mut h, now, true);
+        }
     }
     refresh_set(&mut h, now);
     if !h.o.due.is_empty() {
@@ -1276,6 +1268,9 @@ pub(super) unsafe fn step_band(ctx: &mut PickCtx) -> Step {
                 }
                 // Off the ring it was found in, whatever its priority says now.
                 if unsafe { cpu_remove_at(ctx.cpu, idx, l) } {
+                    if lent_level(idx) != u32::MAX {
+                        FLAGS[ctx.cpu].fetch_or(F_LENT, Ordering::Relaxed);
+                    }
                     return Step::Run { idx, force: ctx.force };
                 }
             }
@@ -1309,7 +1304,8 @@ fn charge_late(h: &mut Held, idx: usize, now: u64) {
     }
     let armed = &rt_cpu(h.cpu).armed;
     let late = h.fp.uncharged(idx, (h.o.fp_cur == idx).then_some(h.o.fp_slot)).filter(|&k| armed[k].load(Ordering::Relaxed));
-    if let Some(k) = late.filter(|_| !cfg!(feature = "rt-self-declare-unowned-canary")) {
+    // A caller that pays for the run goes on paying ([`payer::look`]).
+    if let Some(k) = late.filter(|_| h.o.fp_cur >= MAX_TASKS && !cfg!(feature = "rt-self-declare-unowned-canary")) {
         h.fp[k].start(now);
         h.o.fp_cur = idx;
         h.o.fp_slot = k;
@@ -1324,10 +1320,7 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
     // SAFETY: the caller is the owner hart of `cpu` with interrupts off.
     let mut h = unsafe { Held::take(cpu) };
     charge_late(&mut h, cur_idx, now);
-    let mut preempt = false;
-    if h.o.fp_cur == cur_idx && charge_fp(&mut h, now, false) {
-        preempt = true;
-    }
+    let mut preempt = payer::look(&mut h, cur_idx, now);
     let mut cur_res: Option<(u32, u64)> = None;
     if h.o.cur < MAX_TASKS && h.o.cur == cur_idx {
         if charge_cur(&mut h, now, true) || h.o.budget_due != usize::MAX {
@@ -1518,6 +1511,7 @@ const BUSY_BOOKED: &str = "already-booked";
 const BUSY_RUNNING_ELSEWHERE: &str = "running-elsewhere";
 const BUSY_SET_FULL: &str = "set-full";
 const BUSY_CPU_LEFT: &str = "cpu-offline";
+const BUSY_DOMAIN_CHANGED: &str = "domain-changed";
 
 /// Where a request for task `idx` may go: `mask` the harts it may be placed on, `span` the ones it names before the caller's own hart
 /// narrows it, `explicit` whether the request or the task's pin named them, `here` whether the task is the one running on `me`. A
@@ -1560,9 +1554,11 @@ fn start_running(cpu: usize, k: usize, idx: usize) {
     // An interrupt between the start and the booking below would be charged to the task.
     let at = now();
     // SAFETY: `cpu` is this hart, which holds the task (a preempt-off section), with interrupts off: the owner hart between two steps of its dispatch.
-    let h = unsafe { Held::take(cpu) };
+    let mut h = unsafe { Held::take(cpu) };
     // The slot may be another task's since the caller looked, or nobody's.
     if h.fp.task(k) == idx {
+        // Who paid for its run until here, as the caller it serves does, pays for that much.
+        charge_fp(&mut h, at, true);
         h.fp[k].start(at);
         h.o.fp_cur = idx;
         h.o.fp_slot = k;
@@ -1657,16 +1653,12 @@ fn move_ready_task(idx: usize, cpu: usize, prev_affinity: i8, here: bool) -> Res
 /// on: a pinned task is only placed on its pin; an unpinned task that is the
 /// caller is only placed on the calling hart.
 pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
-    // The Domain's `rt_time` envelope row (Documentation/effects.md), asked
-    // once, before admission takes a lock or masks anything (`held_by_row`).
-    // A caller that names no task is not asked: admission refuses it below.
+    reserve_asked(idx, r, &Asked::new(idx, r.runtime_us, r.period_us, r.deadline_us))
+}
+
+/// [`reserve`], once the row of the task's Domain has answered.
+fn reserve_asked(idx: usize, r: Reservation, asked: &Asked) -> Result<usize, Refusal> {
     let tid = tid_of(idx);
-    let claim = claim_share(idx, rt_core::density_ppm(r.runtime_us, r.period_us, r.deadline_us).unwrap_or(0));
-    // Read once: a task that has a booking is `Busy` and its row is not asked, also if the booking ends before the admission below.
-    let was_booked = booked_anywhere(idx);
-    let held = !was_booked && idx < MAX_TASKS
-        && crate::rt_receipt::held_by_row(tid, r.runtime_us, r.period_us, r.deadline_us, claim.beside());
-    let ahead = !was_booked && !held && idx < MAX_TASKS && held_by_debt(idx, r.runtime_us, r.period_us, r.deadline_us, claim.beside());
     // Admission (the hart read, the mask, the pin) runs with preemption off:
     // the caller is the task that may be admitted, and a tick between
     // reading the hart it runs on and pinning it there would move it, so it
@@ -1681,15 +1673,12 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
     let mut asked_mask = 0u64;
     let mut cause = "-";
     let res_ = (|| {
-        if held {
-            return Err(Refusal::Envelope);
+        if let Some(why) = asked.held {
+            return Err(why);
         }
-        if was_booked {
+        if asked.was_booked {
             cause = BUSY_BOOKED;
             return Err(Refusal::Busy);
-        }
-        if ahead {
-            return Err(Refusal::RunAhead);
         }
         // `SCHED_CLASS_DL=n`: nothing is admitted, so no hart ever sets
         // `F_RESV` and the reservation paths are never entered.
@@ -1714,16 +1703,8 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
         } else {
             return Err(Refusal::NoRoom);
         };
-        if cpu_left(cpu) {
-            cause = BUSY_CPU_LEFT;
-            return Err(Refusal::Busy);
-        }
-        if (0..ncpu()).any(|c| slot_of(c, idx).is_some() || fp_slot_of(c, idx).is_some()) {
-            cause = BUSY_BOOKED;
-            return Err(Refusal::Busy);
-        }
-        if running_elsewhere(idx, cpu).is_some() {
-            cause = BUSY_RUNNING_ELSEWHERE;
+        if let Some(why) = overtaken(asked, idx, cpu) {
+            cause = why;
             return Err(Refusal::Busy);
         }
         let k = set_of(cpu).iter().position(|s| s.load(Ordering::Relaxed) == usize::MAX)
@@ -1748,7 +1729,7 @@ pub fn reserve(idx: usize, r: Reservation) -> Result<usize, Refusal> {
             load[cpu].band_ppm = load[cpu].band_ppm.saturating_add(density);
         }
         ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
-        claim.keep(idx);
+        asked.keep(idx);
         set_of(cpu)[k].store(idx, Ordering::Release);
         FLAGS[cpu].fetch_or(F_RESV, Ordering::Release);
         admit_changed(cpu);
@@ -1829,6 +1810,13 @@ pub fn response_bound(idx: usize) -> Option<u64> {
     rt_core::rta_response(&a.fp[..a.nf], i, &a.dl[..a.nd], a.blocking)
 }
 
+static CANARY_ENDED_OWES_NOTHING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `rt-ended-owes-nothing` runtime canary (boot only): a booking that ends is free at once, however far its task ran ahead.
+pub fn canary_ended_owes_nothing() {
+    CANARY_ENDED_OWES_NOTHING.store(true, Ordering::Relaxed);
+}
+
 /// Declared task `idx` in slot `k` of `cpu` is gone (exit, demotion, a request taken back): out of the hart's set and ledger. The
 /// slot is checked again under [`ADMIT`], so a second path to the same slot, or a slot another task has taken since, changes
 /// nothing: the slot's contents if this call freed it. `used`: the task may have run on it, and its share stays booked for as long as it
@@ -1841,10 +1829,9 @@ fn unbook_fp(cpu: usize, k: usize, idx: usize, used: bool) -> Option<Decl> {
         return None;
     }
     rt_cpu(cpu).fp_set[k].store(usize::MAX, Ordering::Release);
-    SHARES.end(idx);
     let at = now();
     let lead = lead.unwrap_or(Lead { until: at.saturating_add(f.t), ran: f.c });
-    load.leave(cpu, super::task_domain(idx), Debt::new(lead, f.density_ppm, true), at);
+    owe(&mut load, cpu, idx, Debt::new(lead, f.density_ppm, true), at);
     admit_changed(cpu);
     ADMITTED_PPM[cpu].store(load[cpu].total_ppm, Ordering::Relaxed);
     if rt_cpu(cpu).fp_set.iter().all(|s| s.load(Ordering::Relaxed) == usize::MAX) {
@@ -1929,7 +1916,6 @@ fn unbook(idx: usize, used: bool) {
     for cpu in 0..ncpu() {
         let Some(k) = slot_of(cpu, idx) else { continue };
         set_of(cpu)[k].store(usize::MAX, Ordering::Release);
-        SHARES.end(idx);
         admit_changed(cpu);
         if used {
             super::classes::on_released(idx);
@@ -1937,7 +1923,7 @@ fn unbook(idx: usize, used: bool) {
         let r = resv(cpu, k);
         // Asked from another hart: until its deadline, as if all of the budget was used. One that never ran has no deadline.
         let lead = lead.unwrap_or(Lead { until: rt_cpu(cpu).shown[k].deadline.load(Ordering::Relaxed), ran: r.q });
-        load.leave(cpu, super::task_domain(idx), Debt::new(lead, r.density_ppm, r.band), now());
+        owe(&mut load, cpu, idx, Debt::new(lead, r.density_ppm, r.band), now());
         load[cpu].total_ppm = load[cpu].total_ppm.saturating_sub(r.density_ppm);
         if r.band {
             load[cpu].band_ppm = load[cpu].band_ppm.saturating_sub(r.density_ppm);
@@ -2021,9 +2007,9 @@ pub fn stats() -> (u32, u32, u32, u32, u32, u32) {
     )
 }
 
-/// Does some hart still count a booking that ended ([`owed`])?
-pub fn draining() -> bool {
-    ADMIT.lock_irqsave().is_draining(now())
+/// Waits, by calls of `nap`, until no hart counts a booking that ended ([`owed`]), for `ticks` at most. Whether it came to that.
+pub fn drained_within(ticks: u64, nap: impl Fn()) -> bool {
+    owed::drained_by(now().saturating_add(ticks), now, || ADMIT.lock_irqsave().is_draining(now()), nap)
 }
 
 /// What hart `cpu` has admitted now, without what bookings that ended still count for (the ledger [`reserve`] tests and

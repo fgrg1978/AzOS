@@ -4,6 +4,7 @@
 #![allow(clippy::indexing_slicing, reason = "SC-1..SC-10: indexing is behind a length check, or into a buffer the caller passed")]
 
 use azos_crypto::sha256::Sha256;
+use azos_crypto::sig::RsigKind;
 
 use crate::update::{
     set_dir, IoErr, Manifest, Refusal, Source, Store, MANIFEST_MAX, MARKER, MAX_PARTS, MSG_MAX, NAME_LEN,
@@ -119,6 +120,34 @@ pub fn ota_validate_header(h: &OtaHeader, platform: u8, max_image_size: usize) -
     true
 }
 
+/// The processor a kernel image says it is for, as an ELF machine number, from its first bytes: an ELF file, the Image header that
+/// the arm64 and riscv64 loaders ask for, or a PE. `None`: it does not say.
+#[must_use]
+pub fn ota_image_machine(head: &[u8]) -> Option<u16> {
+    let two = |at: usize| Some(u16::from_le_bytes([*head.get(at)?, *head.get(at + 1)?]));
+    if head.starts_with(b"\x7fELF") {
+        return two(18);
+    }
+    match head.get(0x38..0x3c) {
+        Some(b"ARM\x64") => return Some(0xb7),
+        Some(b"RSC\x05") => return Some(0xf3),
+        _ => {}
+    }
+    if !head.starts_with(b"MZ") || two(0x3e)? != 0 {
+        return None;
+    }
+    let pe = usize::from(two(0x3c)?);
+    if head.get(pe..pe + 4)? != b"PE\0\0" {
+        return None;
+    }
+    match two(pe + 4)? {
+        0x8664 => Some(0x3e),
+        0xaa64 => Some(0xb7),
+        0x5064 => Some(0xf3),
+        _ => None,
+    }
+}
+
 /// Require the signature in the stream before accepting payload bytes, so the rollback image keeps its sidecar.
 /// **Canary:** `update-canary-recv-sidecar` takes every stream.
 #[must_use]
@@ -158,13 +187,16 @@ pub enum SidecarVerdict {
     ImageUnreadable,
     /// The image's length is not the signed `payload_size`.
     SizeMismatch,
+    /// Signed by the trusted key for the other role: ordinary for recovery, or recovery for an ordinary slot.
+    OtherRole,
     /// The signature does not hold over the image.
     Invalid,
 }
 
-/// Judge `sig_bytes` over the image. Read it only after the shape and signer match, and check length before the
-/// signature.
+/// Judge `sig_bytes` over `slot`'s image, read only after shape and signer match. Length is checked before the signature.
+/// The recovery slot is exempt from the floors: it takes no ordinary signature, and its own is good in no other slot.
 pub fn ota_sidecar_verdict(
+    slot: u8,
     sig_bytes: &[u8],
     key: &impl azos_crypto::sig::TrustedKeys,
     image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
@@ -177,8 +209,11 @@ pub fn ota_sidecar_verdict(
     if sig.payload_size != len {
         return SidecarVerdict::SizeMismatch;
     }
-    if cfg!(feature = "update-canary-sidecar-verify") || sig.verify(key, azos_crypto::sig::RsigKind::Kernel, &digest) {
+    let (role, other) = if slot == SLOT_R { (RsigKind::Recovery, RsigKind::Kernel) } else { (RsigKind::Kernel, RsigKind::Recovery) };
+    if cfg!(feature = "update-canary-sidecar-verify") || sig.verify(key, role, &digest) {
         SidecarVerdict::Verified(sig.fw_version)
+    } else if sig.verify(key, other, &digest) {
+        SidecarVerdict::OtherRole
     } else {
         SidecarVerdict::Invalid
     }
@@ -204,14 +239,14 @@ pub const MOD_FLOORS_MAX: usize = 8;
 pub const MOD_FLOOR_NAME_MAX: usize = 8;
 /// Room for the lines of a record this build does not know: a rewrite keeps them, and a record with more is refused.
 pub const META_KEPT_MAX: usize = 256;
-/// Largest BOOTMETA record: 640 bytes of fields, one line per module floor and the kept lines.
+/// Largest BOOTMETA record: 656 bytes of fields, one line per module floor and the kept lines.
 pub const META_RECORD_MAX_BYTES: usize =
-    640 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX) + META_KEPT_MAX;
+    656 + MOD_FLOORS_MAX * ("azfloor.=4294967295\n".len() + MOD_FLOOR_NAME_MAX) + META_KEPT_MAX;
 
 /// Longest record [`serialize_boot_meta_record`] writes: every number at ten digits, every floor, the kept lines and the
 /// `crc=` line.
 pub const META_RECORD_WORST_LEN: usize = {
-    const ONE_CHAR: [&str; 5] = ["format=", "active_slot=", "last_good=", "bad_slots=", "pkg_out="];
+    const ONE_CHAR: [&str; 6] = ["format=", "active_slot=", "last_good=", "bad_slots=", "pkg_out=", "undone="];
     const NUMBERS: [&str; 23] = [
         "seq=", "boot_count=", "good=", "fw_version_a=", "fw_version_b=", "fw_version_r=", "image_size_a=", "image_size_b=",
         "image_size_r=", "image_crc_a=", "image_crc_b=", "image_crc_r=", "min_fw_version=", "auth_fw_version_a=",
@@ -266,10 +301,8 @@ pub enum ModFloorStep {
     Full,
 }
 
-/// The module floors whose entry returned success this boot. Like the topology and `CONFIG.SIG` floors they rise
-/// when the trusted boot-good path confirms the boot, never before: a module that ran in a boot that never
-/// confirmed leaves its floor where it was, so the slot the device falls back to still loads the module it had.
-///
+/// The module floors whose entry returned success this boot. Like the topology and `CONFIG.SIG` floors they rise only when
+/// the boot is confirmed, so the slot the device falls back to still loads the module it had.
 /// **Canaries:** `mod-floor-early-canary` (a floor is raised at admission), `mod-floor-refused-commit-canary` (a
 /// refused mark releases the held floors).
 #[derive(Clone, Copy, Debug)]
@@ -337,6 +370,24 @@ fn mod_floor_name(name: &[u8]) -> Option<[u8; MOD_FLOOR_NAME_MAX]> {
     Some(n)
 }
 
+/// What an update's start lacked, so that it was undone ([`Leave::Back`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Undone {
+    Floor = 1,
+    Seed,
+}
+
+impl Undone {
+    const fn of(code: u32) -> Option<Undone> {
+        match code {
+            1 => Some(Undone::Floor),
+            2 => Some(Undone::Seed),
+            _ => None,
+        }
+    }
+}
+
 /// `/fat/BOOTMETA`. Slot choice plus the CRC, size, and version of each raw `.BIN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootMeta {
@@ -386,6 +437,8 @@ pub struct BootMeta {
     /// Slots that failed secure boot (`1 << SLOT_x`). Rollback will not select one. The card is writable; the signature
     /// stops a rewritten volume.
     pub bad_slots: u8,
+    /// This slot took over from an update whose start had to end, and no person was told yet.
+    pub undone: Option<Undone>,
     /// Read from a BOOTMETA this build may not trust: every floor reads as `u32::MAX` and nothing is written back.
     pub refused: bool,
 }
@@ -422,6 +475,7 @@ impl BootMeta {
             min_mod_key_epoch: 0,
             mod_floors:   [ModFloor::FREE; MOD_FLOORS_MAX],
             bad_slots:    0,
+            undone:       None,
             refused:      false,
         }
     }
@@ -646,6 +700,58 @@ fn validate_with_fallback(meta: &mut BootMeta, max_attempts: u32, available: imp
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoWayBack {
+    Already(u8),
+    Bad(u8),
+    BelowFloor(u8),
+}
+
+/// The slot a rollback names, if its floors admit it: the last confirmed one. From a confirmed recovery system it is A or B,
+/// where the signature holds (`verified`), and of two the older: a newer one was never confirmed.
+pub fn ota_way_back_pure(meta: &BootMeta, verified: [bool; 2]) -> Result<u8, NoWayBack> {
+    let fit = |slot| {
+        if meta.slot_is_bad(slot) {
+            return Err(NoWayBack::Bad(slot));
+        }
+        ota_boot_floor_pure(slot, meta.slot_auth_version(slot), meta.slot_sec_epoch(slot), meta.min_fw_version, meta.min_sec_epoch)
+            .map(|()| slot)
+            .map_err(|_| NoWayBack::BelowFloor(slot))
+    };
+    if meta.last_good != meta.active_slot {
+        return fit(meta.last_good);
+    }
+    let installed = [SLOT_A, SLOT_B].into_iter().zip(verified).filter(|&(slot, holds)| holds && fit(slot).is_ok());
+    installed
+        .map(|(slot, _)| slot)
+        .filter(|_| meta.active_slot == SLOT_R)
+        .min_by_key(|&slot| (meta.slot_sec_epoch(slot), meta.slot_auth_version(slot)))
+        .ok_or(NoWayBack::Already(meta.active_slot))
+}
+
+/// Where a start goes that must end because its rollback floor is not known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    /// Restart as the record says: the floor is read once more before anything is decided.
+    Again,
+    Back(u8),
+    Recovery(u8),
+    /// No restart would change anything, or it could be asked for ever.
+    Stay,
+}
+
+/// `count`: the number of this start in the record, `None` where nothing counts the next one. `unseeded`: the floor is not
+/// lost, but there is no seed to read it with, in recovery neither. `usable`: the last confirmed slot has an image.
+pub fn ota_leave_pure(meta: &BootMeta, running: u8, count: Option<u32>, unseeded: bool, usable: bool) -> Leave {
+    let on_trial = meta.last_good != running;
+    match ota_way_back_pure(meta, [false; 2]) {
+        _ if !meta.refused && (meta.active_slot != running || count == Some(1)) => Leave::Again,
+        Ok(back) if !meta.refused && on_trial && usable && back != SLOT_R => Leave::Back(back),
+        _ if unseeded && !(on_trial && meta.last_good == SLOT_R) => Leave::Stay,
+        _ => Leave::Recovery(running),
+    }
+}
+
 /// A startup component the boot still waits for: its name and why it does not count yet.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BootHold<'a> {
@@ -784,6 +890,10 @@ pub fn ota_fail_boot_pure(meta: &mut BootMeta, this_slot: u8, this_count: u32) -
 /// `boot_count` to zero and `active_slot` into `last_good`. The floors move to the authenticated values and only go up.
 pub fn ota_mark_boot_good_pure(meta: &mut BootMeta) {
     meta.boot_count = 0;
+    if meta.last_good != meta.active_slot && meta.active_slot != SLOT_R {
+        // This update stands, so the one before it is no news any more.
+        meta.undone = None;
+    }
     meta.last_good = meta.active_slot;
     // Confirmation uses the slot's recorded authenticated version.
     let active_ver = meta.slot_auth_version(meta.active_slot);
@@ -857,7 +967,7 @@ pub enum RecvRefusal {
     Storage,
     /// There is no boot record to go by ([`MetaLoss`]).
     NoRecord,
-    /// The hardware floor is lost and this build then takes no update (`floor::OnLoss`).
+    /// The hardware floor is lost and this build then takes no update (`floor::OnLoss`), or none before a person's yes.
     FloorUnknown,
 }
 
@@ -1029,9 +1139,8 @@ pub const fn ota_repair_meta_pure(known: &KnownFloors) -> BootMeta {
     m
 }
 
-/// May `meta` replace a refused BOOTMETA? Only from the refused state, only on the recovery slot, and
-/// with no floor below what the boot can still read. **Canary:** `update-canary-repair-floor` skips
-/// the floor rule.
+/// May `meta` replace a refused BOOTMETA? Only on the recovery slot, with no floor below what the boot can still read.
+/// **Canary:** `update-canary-repair-floor` skips the floor rule.
 pub fn ota_repair_allowed_pure(refused: bool, running: Option<u8>, meta: &BootMeta, known: &KnownFloors) -> Result<(), RepairRefusal> {
     if !refused {
         return Err(RepairRefusal::NotRefused);
@@ -1080,8 +1189,7 @@ pub fn ota_confirmed_epoch(meta: &BootMeta) -> u32 {
 }
 
 // REQ-006
-/// `incoming_version` is installable at or above `min_fw_version`. Equal is allowed. [`ota_mark_boot_good_pure`]
-/// advances the floor.
+/// `incoming_version` is installable at or above `min_fw_version`, which [`ota_mark_boot_good_pure`] advances.
 #[must_use]
 pub fn ota_check_rollback_pure(incoming_version: u32, min_fw_version: u32) -> bool {
     incoming_version >= min_fw_version
@@ -1365,8 +1473,7 @@ pub enum MetaState {
     /// Neither gave one and one could not be read.
     Unreadable,
     /// A refused file: floors it may hold are unknown, so the state is refused whatever the other file holds.
-    /// **Canary:**
-    /// `update-canary-meta-refused-open` reads a refused file as an unusable one.
+    /// **Canary:** `update-canary-meta-refused-open` reads a refused file as an unusable one.
     Refused,
 }
 
@@ -1517,8 +1624,7 @@ fn line_value<'a>(data: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
 pub const BOOTMETA_FORMAT: u32 = 1;
 
 /// [`BOOTMETA_FORMAT`], with `format=` in canonical decimal (`01` is not `1`). A missing line is ok only when
-/// `absent_ok`. **Canary:**
-/// `update-canary-bootmeta-format` reads every format.
+/// `absent_ok`. **Canary:** `update-canary-bootmeta-format` reads every format.
 #[must_use]
 pub fn boot_meta_format_ok(data: &[u8], absent_ok: bool) -> bool {
     let canonical = |v: &[u8]| !v.is_empty() && v.len() <= 10 && v.iter().all(u8::is_ascii_digit) && (v[0] != b'0' || v.len() == 1);
@@ -1689,6 +1795,7 @@ fn take_meta_line(meta: &mut BootMeta, key: &[u8], val: &[u8]) -> bool {
             const ALL_SLOT_BITS: u32 = (1 << SLOT_A) | (1 << SLOT_B) | (1 << SLOT_R);
             meta.bad_slots = (parse_u32_simple(val) & ALL_SLOT_BITS) as u8;
         }
+        b"undone" => meta.undone = Undone::of(parse_u32_simple(val)),
         // Read elsewhere, and never copied: a second `crc=` breaks the record, and `factory=1` in a projection makes a
         // used volume look new.
         b"format" | b"seq" | b"crc" | b"factory" => {}
@@ -1782,6 +1889,9 @@ fn serialize_boot_meta_fields(meta: &BootMeta, buf: &mut [u8]) -> usize {
         pos += write_kv_u32(buf, pos, &key[..9 + n], f.epoch);
     }
     pos += write_kv_u32(buf, pos, b"bad_slots=", u32::from(meta.bad_slots));
+    if let Some(why) = meta.undone {
+        pos += write_kv_u32(buf, pos, b"undone=", why as u32);
+    }
 
     pos
 }
@@ -1865,8 +1975,7 @@ pub(crate) fn parse_u32_simple(s: &[u8]) -> u32 {
 
 // A delta patches the running slot's bundle. The patch is not signed; the manifest inside the result is.
 // Checks run before anything is written. They save flash writes and are not the trust decision.
-// Little-endian head: magic, format, flags, base length, base SHA-256, result length, result SHA-256, then COPY or
-// INSERT ops.
+// Little-endian head: magic, format, flags, length and SHA-256 of the base, the same of the result, COPY or INSERT ops.
 
 /// "AZDL": AzOS delta.
 pub const DELTA_MAGIC: [u8; 4] = *b"AZDL";

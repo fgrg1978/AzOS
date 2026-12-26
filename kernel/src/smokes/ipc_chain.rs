@@ -1050,30 +1050,25 @@ mod stop_lands {
         SL_STATUS[1].store(st, Ordering::Relaxed);
         SL_RECORDS[1].store(effect_deadline_records(me) - r1, Ordering::Relaxed);
         // 2 and 3: the same two calls through a ring pass whose deadline has passed.
-        if let Some((id, phys)) = azos_ipc::io_ring::io_ring_create(me as usize) {
-            use azos_ipc::io_ring::{IoRing, SqEntry, OP_CALL};
-            let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
+        if let Some((r, ring)) = crate::smokes::ioring_k1::own_ring() {
+            use azos_ipc::io_ring::{io_ring_submit_ref, IoRing, SqEntry, CQE_F_REFUSED, OP_CALL};
+            let deadline = ring.words.word::<AtomicU64, { core::mem::offset_of!(IoRing, deadline) }>();
             let words = [[header(MOTOR_ID, 1, OP_SPEED), 0u64, 0], [header(MOTOR_ID, 1, OP_DRIVE), 0, 30]];
             for (k, w) in words.iter().enumerate() {
                 let before = effect_deadline_records(me);
-                // SAFETY: a fresh ring this task owns; only this task submits.
-                let (res, status) = unsafe {
-                    (*ring).deadline.store(1, Ordering::Release);
-                    for (i, x) in w.iter().enumerate() {
-                        (&mut (*ring).data_buf)[k * 64 + i * 8..k * 64 + i * 8 + 8].copy_from_slice(&x.to_ne_bytes());
-                    }
-                    let tail = (*ring).sq_tail.load(Ordering::Acquire);
-                    (*ring).sq_entries[tail as usize % azos_ipc::io_ring::RING_SQ_SIZE] = SqEntry {
-                        opcode: OP_CALL, flags: 0, param0: ep as u32, param1: (k * 64) as u32,
-                        param2: if k == 0 { 2 } else { 3 }, addr: 0, reg: 0, param3: (ep >> 32) as u32, user_data: k as u64,
-                    };
-                    (*ring).sq_tail.store(tail + 1, Ordering::Release);
-                    let n = azos_ipc::io_ring::io_ring_submit(id);
-                    let c = (*ring).cq_entries[k % azos_ipc::io_ring::RING_CQ_SIZE];
-                    let w0 = u64::from_ne_bytes((&(*ring).data_buf)[k * 64..k * 64 + 8].try_into().unwrap());
-                    (if n == 1 { c.result as i64 } else { -777 }, if c.flags & azos_ipc::io_ring::CQE_F_REFUSED != 0 { u64::MAX - 1 } else { w0 })
-                };
-                SL_RC[2 + k].store(res, Ordering::Relaxed);
+                deadline.store(1, Ordering::Release);
+                let window = &ring.data[k * 8..];
+                for (at, &x) in window.iter().zip(w) {
+                    at.store(x, Ordering::Relaxed);
+                }
+                ring.publish(SqEntry {
+                    opcode: OP_CALL, param0: ep as u32, param1: (k * 64) as u32, param2: if k == 0 { 2 } else { 3 },
+                    param3: (ep >> 32) as u32, user_data: k as u64, ..SqEntry::default()
+                });
+                let ran = matches!(io_ring_submit_ref(me, r), Ok(1));
+                let c = ring.completion(k as u32).unwrap_or_default();
+                let status = if c.flags & CQE_F_REFUSED != 0 { u64::MAX - 1 } else { window[0].load(Ordering::Relaxed) };
+                SL_RC[2 + k].store(if ran { c.result as i64 } else { -777 }, Ordering::Relaxed);
                 SL_STATUS[2 + k].store(status, Ordering::Relaxed);
                 SL_RECORDS[2 + k].store(effect_deadline_records(me) - before, Ordering::Relaxed);
             }

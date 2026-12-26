@@ -35,6 +35,21 @@ fn make(ks: &mut Keystore<8>, who: &Principal, p: Policy) -> u32 {
     ks.insert(who, 0, p, &NO_NAME, &[0x5A; 32]).unwrap()
 }
 
+/// Mutant `ssh-order-mark-runs-together`.
+#[test]
+fn order_mark_tells_words_apart() {
+    let mark = |image: &str, words: &[&str]| order_mark(image.as_bytes(), &words.iter().map(|w| w.as_bytes()).collect::<Vec<_>>());
+    let base = mark("AZPKG.ELF", &["install", "A.AZP"]);
+    assert_eq!(base, mark("AZPKG.ELF", &["install", "A.AZP"]));
+    for (image, words) in [
+        ("AZPKG.ELF", &["install", "B.AZP"][..]), ("AZPKG.ELF", &["update", "A.AZP"]), ("AZPKG.ELF", &["installA", ".AZP"]),
+        ("AZPKG.ELF", &["installA.AZP"]), ("AZPKG.ELFinstall", &["A.AZP"]), ("OTA.ELF", &["install", "A.AZP"]), ("AZPKG.ELF", &["install"]),
+        ("AZPKG.ELF", &["install", "A.AZP", ""]),
+    ] {
+        assert_ne!(base, mark(image, words), "{image} {words:?}");
+    }
+}
+
 #[test]
 fn the_codes_are_the_key_use_records() {
     // `azos_decision::RULES[Rule::KeyUse]`: op 1 sign, 2 decrypt, 3 derive, 4 wrap, 5 export. Reason 0 allowed, 1 the key does not allow the op, 2 not the owner, 3 the uses are used up, 4 expired.

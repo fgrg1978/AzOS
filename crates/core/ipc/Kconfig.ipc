@@ -152,6 +152,7 @@ config IORING_SQPOLL
 
 config IORING_REGBUFS
     bool "io_ring: buffers registered once and named by index"
+    default y if PRESET_SERVER
     default n
     help
       crates/core/ipc/src/io_ring/regbuf.rs. y: OP_BUF_REGISTER pins a range of
@@ -160,8 +161,7 @@ config IORING_REGBUFS
       buffer of the ring page.
       n: both opcodes complete Unsupported and the flag is refused Invalid; the
       data buffer is the only memory an entry can name.
-      Off until a program of the base system needs it. The vsbench lane
-      `ioring-rfix` needs it on.
+      On in the server preset. The vsbench lane `ioring-rfix` uses it.
 
 config IORING_BLOCK_OWN_DEADLINE
     bool "io_ring: a ring's own deadline orders its block requests"
@@ -208,6 +208,25 @@ config IPC_LABELS
       Cost: RAM per task slot (MAX_TASKS: principal and scope), per call
       record (the label beside the words) and per principal kind, and a few
       loads and one OR on the send, accept and reply of an IPC.
+
+config IPC_LABELS_PER_THREAD
+    bool "IPC: a label marks only the thread that read the data, not its program" if SECURITY_GENERAL
+    default n
+    depends on IPC_LABELS
+    help
+      The threads of a program share its memory, so what one of them reads
+      can leave by another.
+      n: the label of what one thread reads (off a socket, in the answer to
+      a call, through a ring) marks every thread of its program, and each
+      keeps it until it ends. A server that gives each connection a thread
+      of its own is let off by its signed row alone (threads_apart = true).
+      y: every program is let off. A label then stays on the thread that
+      read the data, and the boot says so. Only the General posture offers
+      it.
+
+      Cost of n: 4 bytes per task slot; the first answer or receive of each
+      kind of label in a program with several threads writes one word per
+      thread. A send and a call look up their own thread only.
 
 config IDL_UNSTABLE_OPS
     bool "IDL: serve the ops an interface marks #[unstable]"

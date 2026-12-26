@@ -20,6 +20,14 @@ use crate::spinlock::SpinLock;
 /// Longest chain a walk follows. Kconfig `PI_MAX_DEPTH` is 16.
 pub const PI_MAX_DEPTH: usize = azos_limits::PI_MAX_DEPTH;
 
+/// The longest chain of calls along which a caller with a budget pays for a server. Each server on a chain is searched for its payer with
+/// interrupts off, so this is a small number of its own and not [`PI_MAX_DEPTH`].
+pub const LEND_DEPTH: usize = if PI_MAX_DEPTH < 4 { PI_MAX_DEPTH } else { 4 };
+
+/// Servers one walk asks the scheduler about ([`SchedPi::payer_changed`]): where it starts, which may be the caller that pays, and as
+/// many below as its budget reaches. One hold of the lock has two walks at most.
+pub const LEND_ASKS: usize = LEND_DEPTH + 1;
+
 /// Slot index, `< MAX_TASKS`.
 pub type TaskId = u32;
 
@@ -220,6 +228,17 @@ pub trait SchedPi: Sync {
     /// Base, or a smaller remaining boost. Same re-queue duty as `boost`.
     fn unboost(&self, t: TaskId, to: PiAttr);
 
+    /// A wait on `t`, or further up its chain, came, went or changed. Before `boost` or `unboost`, and also when the attribute of `t` stays
+    /// as it was: a caller that pays for band time can stand behind a more urgent one that does not.
+    #[inline(always)]
+    fn payer_changed(&self, _t: TaskId) {}
+
+    /// `t` waits in a call: the caller with a budget at the head of its chain, and the first server on it that budget does not reach
+    /// ([`LEND_DEPTH`]). Asked with no lock held.
+    fn left_out(&self, _t: TaskId) -> Option<(TaskId, TaskId)> {
+        None
+    }
+
     /// `Some` before the waiter sleeps, `None` after it leaves.
     fn set_blocked_on(&self, t: TaskId, on: Option<WaitObj>);
 
@@ -273,6 +292,8 @@ pub struct Graph<const N: usize> {
     lazy: [AtomicBool; N],
     /// Left above its base. Lock-free read: a raised caller takes the locked path.
     raised: [AtomicBool; N],
+    /// The task called past its budget's reach, and that is recorded: once in its life, for it can do so in a loop.
+    cut_told: [AtomicBool; N],
     /// Published before exit scans lazy edges. A quiet CallTask checks it without the graph lock.
     exited: [AtomicBool; N],
     /// Its code has ended and it gave its PI futexes up, but it lives on to wait for its threads: it owns no PI futex any more, or a
@@ -334,6 +355,7 @@ impl<const N: usize> Graph<N> {
             call_nodes: [const { PiWaiters::new(EdgeKind::CallTask) }; N],
             lazy: [const { AtomicBool::new(false) }; N],
             raised: [const { AtomicBool::new(false) }; N],
+            cut_told: [const { AtomicBool::new(false) }; N],
             exited: [const { AtomicBool::new(false) }; N],
             gone: [const { AtomicBool::new(false) }; N],
             lends_live: AtomicU32::new(0),
@@ -396,6 +418,17 @@ impl<const N: usize> Graph<N> {
             Err(WaitError::Deadlock)
         } else {
             Ok(())
+        }
+    }
+
+    /// The call of `waiter` stands. A `wait-depth` admit record when a budget does not reach the end of its chain. Lock already dropped.
+    fn note_left_out(&self, h: &dyn SchedPi, waiter: TaskId, obj: &PiWaiters) {
+        if obj.kind != EdgeKind::IpcCall {
+            return;
+        }
+        let Some((caller, server)) = h.left_out(waiter) else { return };
+        if self.cut_told.get(caller as usize).is_some_and(|told| !told.swap(true, Ordering::Relaxed)) {
+            record(Rule::WaitDepth, Verdict::Admit, caller, [obj.kind() as u64, server as u64, LEND_DEPTH as u64]);
         }
     }
 
@@ -570,7 +603,11 @@ impl<const N: usize> Graph<N> {
         if h.blocked_on(waiter) != Some(WaitObj::of(obj)) {
             return Ok(());
         }
-        let Some(b) = st.chain_of(h, waiter, WaitObj::of(obj)) else { return Ok(()) };
+        let Some(b) = st.chain_of(h, waiter, WaitObj::of(obj)) else {
+            drop(st);
+            self.note_left_out(h, waiter, obj);
+            return Ok(());
+        };
         if matches!(b, Blocked::Cycle(_)) || obj.kind.refuses_deep_chain() {
             self.leave(&mut st, h, waiter, obj);
         }
@@ -699,6 +736,7 @@ impl<const N: usize> Graph<N> {
             self.walk(&mut st, h, owner);
         }
         drop(st);
+        self.note_left_out(h, p.waiter, obj);
         match blocked {
             Some(Blocked::Deep(past)) => self.past_bound(p.waiter, obj, past),
             _ => Ok(()),
@@ -913,6 +951,7 @@ impl<const N: usize> Graph<N> {
         // Not in a list. The dequeue only clears it.
         self.lazy[t as usize].store(false, Ordering::Relaxed);
         self.raised[t as usize].store(false, Ordering::Relaxed);
+        self.cut_told[t as usize].store(false, Ordering::Relaxed);
         // Parked on exit: off the list, `blocked_on` cleared, old owner walked down.
         if let Some(h) = st.hooks {
             if let Some(o) = h.blocked_on(t) {
@@ -954,10 +993,23 @@ impl<const N: usize> Graph<N> {
         }
     }
 
+    /// The attributes end at `t`; who pays for band time may differ for `asks` tasks from here down the chain
+    /// ([`SchedPi::payer_changed`]). Graph lock held.
+    fn tell_payers(&self, h: &dyn SchedPi, mut t: TaskId, asks: usize) {
+        for _ in 0..asks {
+            h.payer_changed(t);
+            match h.blocked_on(t).and_then(|o| o.peek().1) {
+                Some(next) if (next as usize) < N && next != t => t = next,
+                _ => return,
+            }
+        }
+    }
+
     /// Recompute, tell the scheduler, continue at the object's owner. Stops when nothing changes, or at the depth cap (counted). Each step is O(log MAX_TASKS).
     fn walk(&self, st: &mut State<N>, h: &dyn SchedPi, start: TaskId) {
         self.walks.fetch_add(1, Ordering::Relaxed);
         let cap = depth_cap();
+        let mut asks = cap.min(LEND_ASKS);
         let mut t = start;
         for _ in 0..cap {
             self.steps.fetch_add(1, Ordering::Relaxed);
@@ -965,7 +1017,12 @@ impl<const N: usize> Graph<N> {
             let new = st.compute_eff(h, t);
             st.eff[t as usize] = Some(new);
             if new == old {
+                self.tell_payers(h, t, asks);
                 return;
+            }
+            if asks > 0 {
+                h.payer_changed(t);
+                asks -= 1;
             }
             // Above the base is a boost. The base itself may have moved (`attr_changed`).
             let raised = new > h.base_attr(t);

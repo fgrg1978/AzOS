@@ -732,6 +732,49 @@ fn fork_keeps_code_and_rodata_read_only() {
     assert_eq!(azos_mm::vmm::page_getref(rodata), 0);
 }
 
+/// A clean page of the cache, for the wait of a fault that finds no frame. With none, the caller is one that never waits.
+static CLEAN_FRAME: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+fn clean_caller() -> azos_mm::assist::Caller {
+    let stop = CLEAN_FRAME.load(core::sync::atomic::Ordering::SeqCst) == 0;
+    azos_mm::assist::Caller { rt: false, stop, now_ms: 0, budget: None, now_ticks: || 0, runnable: || 0 }
+}
+
+fn drop_clean_frame(_: usize) -> usize {
+    match CLEAN_FRAME.swap(0, core::sync::atomic::Ordering::SeqCst) {
+        0 => 0,
+        frame => {
+            azos_mm::pmm::free_page(azos_mm::addr::PhysAddr::new(frame));
+            1
+        }
+    }
+}
+
+/// A store to a page shared after a fork takes a clean page of the cache back when no frame is free, as a first touch does.
+/// Mutant `cow-break-does-not-wait`.
+#[test]
+fn cow_break_takes_clean_frame() {
+    let _g = serial();
+    azos_mm::assist::set_assist_hooks(clean_caller, drop_clean_frame);
+    let pt = fresh_user_pt();
+    let rw = PagePerms { accessed: true, dirty: true, ..PagePerms::USER_RW };
+    const DATA: usize = 0x2_0000;
+    let data = a_page();
+    azos_mm::vmm::map(pt, DATA, data, rw).unwrap();
+    let child = azos_mm::vmm::fork_cow(pt).expect("fork");
+    let mut held: Vec<_> = core::iter::from_fn(|| azos_mm::pmm::alloc_page().ok()).collect();
+    let dry = azos_mm::vmm::handle_cow_fault(child, DATA);
+    CLEAN_FRAME.store(held.pop().expect("a frame").as_usize(), core::sync::atomic::Ordering::SeqCst);
+    let served = azos_mm::vmm::handle_cow_fault(child, DATA);
+    let own = azos_mm::vmm::translate_user(child, DATA, true);
+    held.into_iter().for_each(azos_mm::pmm::free_page);
+    assert!(matches!(dry, Err(azos_common::error::KernelError::OutOfMemory)), "nothing to give back: {dry:?}");
+    assert!(served.is_ok(), "the clean page was not asked for: {served:?}");
+    assert!(own.is_some_and(|f| f != data), "a copy of its own");
+    azos_mm::vmm::destroy_user_pagetable(child);
+    let _ = azos_mm::vmm::unmap_user_and_free(pt, DATA);
+}
+
 /// `cow-reuse-canary`: the parent's break after the child's exit hands it a new frame.
 #[test]
 fn cow_break_by_the_last_holder_keeps_the_frame() {

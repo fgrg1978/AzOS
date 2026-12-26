@@ -17,6 +17,10 @@ pub fn apply(replay: BootReplay) {
             azos_records::kwarn!("[SAFETY] ESTOP restored: the flight recorder could not be read — failing safe"),
         BootLatch::Unvouched =>
             azos_records::kwarn!("[SAFETY] ESTOP restored: the TPM does not vouch for the stop state on this disk"),
+        BootLatch::NoVolume(why) => {
+            let [_, what, then, last, holds] = why.screen(false);
+            azos_records::kwarn!("[SAFETY] ESTOP restored: no system volume. {} {} {} {}", what, then, last, holds)
+        }
     }
     kprintln!(
         "[SAFETY] flight recorder resuming at serial {} (release nonce floor {})",
@@ -28,7 +32,10 @@ pub fn apply(replay: BootReplay) {
     }
     if replay.distrust {
         crate::estop::distrust_recorded_warrants(azos_crypto::rng::fill);
-        azos_records::kwarn!("[SAFETY] only a release signed for this start's arming number is taken; the status shows it");
+        // With no volume no release can be recorded, so none is taken.
+        if !matches!(replay.latch, BootLatch::NoVolume(_)) {
+            azos_records::kwarn!("[SAFETY] only a release signed for this start's arming number is taken; the status shows it");
+        }
     }
     // Seed before a key can be accepted. The nonce floor is `fetch_max`, so a later seed cannot lower it.
     crate::estop::release_nonce_floor_seed(replay.release_nonce_floor);

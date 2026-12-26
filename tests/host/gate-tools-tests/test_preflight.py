@@ -7,6 +7,7 @@ Run: python3 tests/host/gate-tools-tests/test_preflight.py"""
 from pathlib import Path
 import os
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -43,7 +44,8 @@ class Preflight(unittest.TestCase):
             os.symlink(shutil.which("grep"), Path(bin_dir, "grep"))
             env = {"PATH": f"{tap_dir}:{bin_dir}", "CI_TIER": tier, "CI_ROWS_ISA": isa,
                    "CI_ROWS": "\n".join(line.partition("\t")[2] for line in isa.splitlines()),
-                   "CI_QTAP_DIR": str(tap_dir), "REPO_ROOT": str(REPO), "QEMU": "qemu-system-riscv64", "HOME": d}
+                   "CI_QTAP_DIR": str(tap_dir), "REPO_ROOT": str(REPO), "QEMU": "qemu-system-riscv64", "HOME": d,
+                   "PYTHONUSERBASE": site.getuserbase()}  # the packages of the caller stay in sight of the new HOME
             if not crypto:
                 Path(d, "block/cryptography").mkdir(parents=True)
                 Path(d, "block/cryptography/__init__.py").write_text("raise ImportError('blocked')\n")

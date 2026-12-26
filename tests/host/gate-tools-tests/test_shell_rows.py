@@ -6,9 +6,11 @@ Run: python3 tests/host/gate-tools-tests/test_shell_rows.py"""
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
@@ -63,9 +65,57 @@ class ConsoleLines(unittest.TestCase):
 
 class ImageTable(unittest.TestCase):
     def test_the_robot_cell_joins_the_table_before_the_first_one_is_made(self):
-        export = SCRIPT.index('export TABLE_KCONFIG_OUT="$AZOS_OUT" TABLE_KCONFIG_ALSO="$ROBOT_PRIMARY_CONFIG"')
+        export = SCRIPT.index('export TABLE_KCONFIG_OUT="$AZOS_OUT" TABLE_KCONFIG_ALSO="$PRIMARY_CONFIG $ROBOT_PRIMARY_CONFIG"')
         self.assertLess(SCRIPT.index('gate_config "$GATE_ROBOT_DEFC_RV" "$ROBOT_PRIMARY_CONFIG"'), export)
         self.assertLess(export, SCRIPT.index('"${CI_TABLE_MAKE[@]}" $AZOS_OUT/build/image_hashes.rs'))
+
+
+CHAIN_STUBS = r"""
+AZOS_OUT="$WORK"; CI_LOG_DIR="$WORK/logs"; REPO_ROOT="$PWD"; OTAE2E_KEY=key; boot=0
+par_ready() { :; }
+x86_kbuild() { echo "$1" >"$WORK/selection"; }
+row_disk() { mkdir -p "$2.d"; : >"$2"; }
+python3() { local out="" a; for a; do [ "$out" = next ] && { echo "record $a" >"$a"; return; }; [ "$a" = --out ] && out=next; done; return 0; }
+# The volume is a directory: `mcopy [-o] -i IMAGE FROM TO`, one of the two on the volume.
+mcopy() { [ "$1" = -o ] && shift; if [ "${3#::}" != "$3" ]; then cp "$2.d/${3#::}" "$4"; else cp "$3" "$2.d/${4#::}"; fi; }
+otae2e_field() { echo "$REMEMBERS"; }
+x86_qemu() {
+    boot=$((boot + 1))
+    if [ $boot = 1 ]; then cp "$WORK/logs/keyset-x86_64/disk.img.d/KEYSET.A" "$WORK/logs/keyset-x86_64/disk.img.d/$SECOND"; printf '%b' "$FIRST" >"$2"
+    else cat "$WORK"/logs/keyset-x86_64/disk.img.d/KEYSET.? >"$WORK/cut"; printf '%b' "$CUT" >"$2"; fi
+}
+ok() { echo OK; }
+bad() { echo FAIL; }
+"""
+
+
+class KeyChainRow(unittest.TestCase):
+    """The x86_64 row of the key chain, on boots that are only their console."""
+    FIRST = "[KEYS] update key set: 2 record(s) applied\n"
+    CUT = "[KEYS] update key set: 1 record(s) applied\n"
+    REFUSED = "[KEYS] the record chain is shorter than BOOTMETA remembers\n"
+
+    def row(self, first=FIRST, cut=CUT + REFUSED, remembers="2", second="KEYSET.B"):
+        with tempfile.TemporaryDirectory() as work:
+            r = bash(function("x86_key_set_boot_row") + CHAIN_STUBS + "x86_key_set_boot_row", WORK=work, FIRST=first, CUT=cut,
+                     REMEMBERS=remembers, SECOND=second)
+            self.cut = Path(work, "cut").read_text().splitlines() if Path(work, "cut").exists() else []
+        return ("OK" if r.stdout.rstrip().endswith("OK") else "FAIL"), r.stdout + r.stderr
+
+    def test_a_refused_cut_chain_is_green(self):
+        verdict, text = self.row()
+        self.assertEqual(verdict, "OK", text)
+        self.assertEqual([Path(line).name for line in self.cut], ["r1", "r1"], "both mirrors are cut to the first record")
+
+    def test_a_cut_chain_that_boots_unnoticed_is_red(self):
+        for said in (self.CUT, self.FIRST + self.REFUSED, self.CUT + self.REFUSED + "KERNEL PANIC\n", ""):
+            with self.subTest(said=said):
+                self.assertIn("the cut chain was not refused", self.row(cut=said)[1])
+
+    def test_a_chain_that_is_not_remembered_is_red(self):
+        for one in ({"first": self.CUT}, {"remembers": "0"}, {"second": "OTHER"}):
+            with self.subTest(one=one):
+                self.assertEqual(self.row(**one)[0], "FAIL")
 
 
 PORT_STUBS = r"""
@@ -265,8 +315,8 @@ if goal == "defconfig":
     sys.exit()
 if goal != "qemu":
     sys.exit()
-vol, keep = args["QEMU_VOLUME"], args.get("QEMU_KEEP_VOLUME", "")
-print(f"qemu keep={keep or 0} disk={args.get('QEMU_DISK', '-')} extra={args.get('QEMU_EXTRA', '')}", file=calls, flush=True)
+vol, keep = args.get("QEMU_VOLUME", os.environ["CALLS"] + ".img"), args.get("QEMU_KEEP_VOLUME", "")
+print(f"qemu keep={keep or 0} disk={args.get('QEMU_DISK', '-')} port={args.get('QEMU_SSH_PORT', '-')} extra={args.get('QEMU_EXTRA', '')}", file=calls, flush=True)
 say = lambda t: os.write(1, t.replace("\n", "\n\r").encode())
 if keep:
     if not os.path.exists(vol):
@@ -275,6 +325,11 @@ else:
     open(vol, "w").close()
     say("[QEMU] this device's label, asked of its first user: 0123ABCDWXYZ\n")
 files = dict(l.split(" ", 1) for l in open(vol).read().splitlines())
+guest = os.environ.get("GUEST", "")
+if keep and not files.pop("clean", ""):
+    # What the mount prints of a volume it checked. `clean` is there when the last boot powered off: no check then.
+    say(f"[FAT32] check: unclean=true hard_error=false complete=true fat_mismatch=0 lost={int('lost' in guest)} "
+        f"reclaimed=0 cross_linked=0 broken={int('broken' in guest)}\n")
 
 
 def line():
@@ -289,22 +344,35 @@ def line():
 say("[AzOS] press Ctrl+Alt+Del (or ^] on a serial line) to log in\n")
 while os.read(0, 1) not in (b"\x1d", b""):
     pass
+if keep and "user" not in files:
+    say("\ndevice code: ")
+    sys.exit()
 for question in (("login: ", "passphrase: ") if "user" in files else
                  ("device code: ", "new user: ", "passphrase: ", "passphrase again: ")):
     say("\n" + question)
     print(question + line(), file=calls, flush=True)
-files["user"] = "gate"
+if "no-account" not in guest:
+    files["user"] = "gate"
 while True:
     say("gate@azos$ ")
     cmd = line()
     say(cmd + "\n")
-    if cmd.startswith("echo ") and " > /fat/" in cmd:
+    if "locked" in guest and (" > /fat/" in cmd or cmd.startswith("fsck")):
+        say("sh: this console may not\n")
+    elif cmd.startswith("echo ") and " > /fat/" in cmd:
         text, name = cmd[5:].split(" > /fat/")
         files[name] = text if os.environ.get("GUEST") != "forgets" else ""
     elif cmd.startswith("wc < /fat/"):
         say("1 1 11\n" if files.get(cmd[10:]) or os.environ.get("GUEST") == "liar" else f"{cmd[10:]}: no such file\n")
+    elif cmd.startswith("echo "):
+        say(cmd[5:] + "\n")
     elif cmd.startswith("power "):
         say(f"[POWER] {cmd[6:]} by tid 9\n")
+        if "unmarked" in guest:
+            say("[ORDERLY] boot volume: not unmounted (the next mount checks it)\n")
+        else:
+            files["clean"] = "1"
+            say("[ORDERLY] boot volume: unmounted, marked clean\n")
         break
     open(vol, "w").write("".join(f"{k} {v}\n" for k, v in files.items()))
 open(vol, "w").write("".join(f"{k} {v}\n" for k, v in files.items()))
@@ -328,8 +396,8 @@ class PresetRows(unittest.TestCase):
             (work / "bin/make").write_text(PRESET_MAKE)
             (work / "bin/make").chmod(0o755)
             body = "\n".join([PRESET_STUBS, (REPO / "tools/gate/gate_pgroup.sh").read_text(), *map(function, (
-                "qgrep", "log_lines", "first_user_answers", "user_login_answers", "preset_gated", "preset_cell_config",
-                "preset_cell_build", "release_two_boots", "ushell_row")), call])
+                "qgrep", "log_lines", "free_tcp_port", "first_user_answers", "user_login_answers", "preset_gated",
+                "preset_cell_config", "preset_cell_build", "release_two_boots", "ushell_row")), call])
             run = bash(body, AZOS_OUT=tmp, CI_LOG_DIR=tmp, CALLS=str(work / "calls"), REPO_ROOT=str(REPO),
                        GATE_PGROUP_DIR=str(work / "pgroups"), PATH=f"{work / 'bin'}:{os.environ['PATH']}", GUEST=guest, **env)
             calls = (work / "calls").read_text() if (work / "calls").exists() else ""
@@ -358,6 +426,52 @@ class PresetRows(unittest.TestCase):
         self.assertEqual(re.findall(r"^qemu keep=(\d)", calls, re.M), ["0", "0"])
         self.assertEqual(self.two_boots("FAIL", "fresh", guest="liar")[0], ["PASS", "FAIL"], "a row that does not read the volume")
 
+    def durable(self, verb, expect, disk, guest):
+        return self.run_rows(f'{function("release_durable_rows")}\nrelease_durable_rows "a row" server {verb} {expect} {disk}', guest,
+                             RECOVERY_PROMPT_RE="robot> ")
+
+    def test_the_durable_rows_ask_only_what_the_locked_console_lets(self):
+        for verb in ("shutdown", "reboot"):
+            with self.subTest(verb=verb):
+                verdicts, out, calls = self.durable(verb, "PASS", "kept", "locked")
+                self.assertEqual(verdicts, ["PASS", "PASS"], out)
+                self.assertNotIn("this console may not", out)
+                self.assertTrue(calls.endswith("login: gate\npassphrase: the gate row\n"), "the account boot 1 made logs in: " + calls)
+
+    def test_a_durable_row_whose_account_is_lost_is_red(self):
+        self.assertEqual(self.durable("shutdown", "PASS", "kept", "locked no-account")[0], ["PASS", "FAIL"])
+
+    def test_a_durable_row_whose_volume_needs_a_check_is_red(self):
+        verdicts, out, _ = self.durable("reboot", "PASS", "kept", "locked unmarked")
+        self.assertEqual(verdicts, ["PASS", "FAIL"], out)
+        self.assertIn("forbidden line printed: [FAT32] check: unclean=true", out)
+
+    def test_the_durable_canary_finds_no_account_on_a_fresh_volume(self):
+        verdicts, out, calls = self.durable("shutdown", "FAIL", "fresh", "locked")
+        self.assertEqual(verdicts, ["PASS", "PASS"], out)
+        self.assertIn("canary failed as it must: [^login: ]", out)
+        self.assertEqual(re.findall(r"^qemu keep=(\d)", calls, re.M), ["0", "0"])
+
+    def power_cut(self, expect, guest):
+        return self.run_rows(f'{function("release_cut_row")}\nrelease_cut_row "a row" x86 {expect}', guest,
+                             RECOVERY_PROMPT_RE="robot> ")
+
+    def test_the_power_cut_row_asks_only_what_the_locked_console_lets(self):
+        verdicts, out, calls = self.power_cut("PASS", "locked")
+        self.assertEqual(verdicts, ["PASS", "PASS"], out)
+        self.assertEqual(re.findall(r"^qemu keep=(\d)", calls, re.M), ["0", "1"])
+        self.assertTrue(calls.endswith("login: gate\npassphrase: the gate row\n"), "the account boot 1 made logs in: " + calls)
+
+    def test_the_power_cut_row_reads_the_check_of_the_mount(self):
+        for guest in ("locked lost", "locked broken"):
+            with self.subTest(guest=guest):
+                self.assertEqual(self.power_cut("PASS", guest)[0], ["PASS", "FAIL"])
+
+    def test_the_power_cut_canary_shuts_down_cleanly(self):
+        verdicts, out, _ = self.power_cut("FAIL", "locked")
+        self.assertEqual(verdicts, ["PASS", "PASS"], out)
+        self.assertIn("canary failed as it must: [\\[FAT32\\] check: unclean=true", out)
+
     def test_the_preset_disk_reaches_the_machine(self):
         _, out, calls = self.two_boots("PASS", "kept")
         self.assertEqual(re.findall(r"^qemu keep=\d disk=(\S+)", calls, re.M), ["-", "-"], out)
@@ -365,12 +479,63 @@ class PresetRows(unittest.TestCase):
                                       '"echo x" "x" "echo y" "y"')
         self.assertEqual(re.findall(r"^qemu keep=\d disk=(\S+)", calls, re.M), ["nvme", "nvme"], out)
 
+    def test_each_boot_of_a_preset_takes_a_free_ssh_port(self):
+        boots = {"a shell row": 'USH_PRESET=desktop ushell_row "a row" x86 - PASS "echo x" 60 x',
+                 "a preset boot": function("preset_boot_row") + "\npreset_boot_row generic x86_64"}
+        for name, call in boots.items():
+            with self.subTest(name=name), socket.socket() as taken:
+                verdicts, out, calls = self.run_rows(call, RECOVERY_PROMPT_RE="robot> ", PRESET_BOOT_LIMIT="60")
+                self.assertEqual(verdicts, ["PASS"], out)
+                port = int(re.search(r" port=(\d+) ", calls)[1])
+                self.assertNotEqual(port, 2222)
+                taken.bind(("127.0.0.1", port))
+
     def test_a_preset_the_gate_does_not_boot_is_skipped(self):
-        status = subprocess.run([sys.executable, "tools/build/defconfig_menu.py", "--status", "desktop", "aarch64"],
-                                cwd=REPO, text=True, capture_output=True).stdout.strip()
-        self.assertNotEqual(status, "green", "the test needs a preset that is not green")
-        verdicts, _, calls = self.run_rows('USH_PRESET=desktop ushell_row "a row" arm - PASS "echo x" 20 x')
+        # Any of them: one that earns its green leaves the table's experimental lines.
+        table = [l.split("\t") for l in (REPO / "tools/gate/preset_boot_green.tsv").read_text().splitlines() if l and l[0] != "#"]
+        experimental = [r[:2] for r in table if r[2] == "experimental"]
+        self.assertTrue(experimental, "every preset boots: this check has nothing left to skip")
+        preset, isa = experimental[0]
+        ush_isa = {"riscv64": "rv", "aarch64": "arm", "x86_64": "x86"}[isa]
+        call = f'USH_PRESET={preset} ushell_row "a row" {ush_isa} - PASS "echo x" 20 x'
+        verdicts, _, calls = self.run_rows(call)
         self.assertEqual((verdicts, calls), (["SKIP"], ""))
+        self.assertNotEqual(self.run_rows(call, PRESET_BOOT_ALL="1")[0], ["SKIP"], "the opt-in runs it")
+
+
+class PortRefuses(unittest.TestCase):
+    """The rows that hold the SSH port closed: only a refused connection counts, never silence."""
+
+    def look(self, answer):
+        """`answer` gets each connection QEMU would forward; None leaves it without a word."""
+        held = []
+        with socket.create_server(("127.0.0.1", 0)) as port:
+            def serve():
+                while True:
+                    try:
+                        held.append(port.accept()[0])
+                    except OSError:
+                        return
+                    if answer:
+                        answer(held[-1])
+            threading.Thread(target=serve, daemon=True).start()
+            run = bash(function("port_refuses") + '\nport_refuses "$1" 2', port.getsockname()[1])
+        for s in held:
+            s.close()
+        return run.returncode, run.stdout.strip()
+
+    def test_an_answer_is_an_open_port(self):
+        rc, said = self.look(lambda s: s.sendall(b"SSH-2.0-x\r\n"))
+        self.assertEqual((rc, said[:29]), (1, "the port answers: b'SSH-2.0-x"))
+
+    def test_only_a_closed_connection_is_a_refusal(self):
+        self.assertEqual(self.look(lambda s: s.close()), (0, ""))
+        self.assertEqual(self.look(None), (1, "nobody refused the connection"))
+
+    def test_the_canaries_wait_for_what_the_script_says(self):
+        script, row = function("ssh_keys_script"), function("release_ssh_row")
+        self.assertIn('SK_WHY="with no key, $got"', script)
+        self.assertIn("\"early:no:with no key, the port answers: b'SSH-2.0-\"*) ok", row)
 
 
 if __name__ == "__main__":

@@ -1010,17 +1010,18 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter
 }
 # preset_host_row <label> <suite> <preset cell> <CONFIG_X=val the preset gives by itself> <test>: one host test over the rows and limits of
 # a shipped preset. The row fails when the preset no longer gives the option, so the test never passes on a preset that has it off.
+# With a sixth argument, <CONFIG_X=n>, that line is set by hand on the preset, and <CONFIG_X=val ...> is what must come of it.
 preset_host_row() {
-    local label="$1" suite="$2" cell="$3" want="$4" test="$5" cfg out
+    local label="$1" suite="$2" cell="$3" want="$4" test="$5" set="${6:-}" cfg out
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
-    cfg="$AZOS_OUT/build/preset-host-${suite}-${cell}.config"
-    if ! { python3 "$REPO_ROOT/tools/build/gen_defconfigs.py" --print "$cell" >"$cfg" \
+    cfg="$AZOS_OUT/build/preset-host-${suite}-${cell}${set:+-${set%%=*}}.config"
+    if ! { python3 "$REPO_ROOT/tools/build/gen_defconfigs.py" --print "$cell" >"$cfg" && { [ -z "$set" ] || echo "$set" >>"$cfg"; } \
            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1); }; then
         bad; echo "      no configuration for $cell"; return
     fi
     grep -qxF "$want" "$cfg" || { bad; echo "      $cell does not give $want"; return; }
-    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${cell}" \
+    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${cell}${set:+-${set%%=*}}" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release -- "$test"
     if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
@@ -1341,12 +1342,16 @@ gate_rows_sshd_row_with_the_option_on() {
 # starts only the read-only tool image; with it, the write one too.
 host_job opt_host_row "sshd: row with the option on" topology-tests CONFIG_SSHD=y the_ssh_row
 host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD=y+CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
+host_job opt_host_row "sshd: row that answers for USB devices" topology-tests \
+    CONFIG_SSHD=y+CONFIG_DRV_PCI=y+CONFIG_USB_XHCI=y+CONFIG_USB_APPROVE=y+CONFIG_SSHD_USB_APPROVE=y the_ssh_row
+host_job opt_host_row "sshd: row with the administrator's tools" topology-tests CONFIG_SSHD=y+CONFIG_SSHD_ADMIN_TOOLS=y the_ssh_row
 host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-coreutil-canary \
     the_ssh_row_starts_the_write_tools_only_when_the_option_says_so
 # A door needs a lock: the SSH server's row starts only with a login row (admission),
 # and the server opens its port only with one.
 host_job host_canary_row "sshd: row without login canary" topology-tests sshd-open-canary \
     ssh_starts_only_with_login
+host_job preset_host_row "sshd: row that waits for the console's key" topology-tests server-server-riscv64-dev+qemu CONFIG_SSHD=y ssh_starts_only_with_login
 } # gate rows
 
 # gate-slot: usb_limits_row 360
@@ -1723,22 +1728,21 @@ fi; ci_row_end
 # gate-slot: topology_neverallow_canary 10
 gate_rows_topology_neverallow_canary() {
 # Neverallow, the host suite's canary: `neverallow::check` finds nothing
-# (`neverallow-canary`), so a topology that breaks a rule is admitted, and
-# exactly the tests that expect a refusal must fail. Three buckets: the
-# suite passing means no test pins the rules; a build error is its own FAIL.
+# (`neverallow-canary`), so a topology that breaks a rule is admitted. For
+# each rule in the table a test that expects its refusal must fail, and no
+# test on another matter (neverallow_pins.py reads both from the sources).
+# Three buckets: the suite passing means no test pins the rules; a build
+# error is its own FAIL.
 if ci_row_begin "topology(neverallow-canary)"; then
 printf "  %-26s" "topology(neverallow-canary)..."
 if na_out=$( (cd "${REPO_ROOT}/tests/host/topology-tests" && "$CARGO" test --release --features neverallow-canary 2>&1) ); then
     bad; echo "      the suite passed with the rules disabled: no test pins them"
 elif echo "$na_out" | qgrep -qE "^error(\[E[0-9]+\]|: could not compile)"; then
     bad; echo "      did not compile:"; echo "$na_out" | grep -m3 -E "^error" | sed 's/^/        /'
+elif na_why="$(printf '%s\n' "$na_out" | python3 "$REPO_ROOT/tools/gate/neverallow_pins.py" 2>&1)"; then
+    ok
 else
-    na_failed="$(echo "$na_out" | sed -n 's/^test \([a-z0-9_:]*\) \.\.\. FAILED$/\1/p' | sort | tr '\n' ' ')"
-    if [ "$na_failed" = "auditor_tests::the_auditor_role_holds_the_security_ring_alone exports_tests::a_proxy_endpoint_is_called_by_ordinary_rows_and_served_by_rpcsrv_only msi_slot_tests::a_device_register_grant_is_not_transferable_while_any_row_holds_a_slot msi_slot_tests::admission_with_the_option_off_applies_the_always_rules_only msi_slot_tests::an_msi_slot_cannot_be_handed_on_and_its_rules_hold_with_the_option_off msi_slot_tests::two_rows_of_one_msi_slot_drive_one_device neverallow_tests::a_desktop_image_grants_no_motor neverallow_tests::a_keys_grant_is_masked_and_the_session_ops_are_the_ssh_servers neverallow_tests::admission_check_refuses_a_row_a_rule_forbids neverallow_tests::an_exception_covers_its_rule_its_row_and_its_grants_only neverallow_tests::each_rule_refuses_its_grant neverallow_tests::only_the_server_of_an_endpoint_holds_it_with_delegate neverallow_tests::the_listed_rows_hold_only_their_own_actuators neverallow_tests::the_record_objects_go_to_their_designated_rows_only safety_read_window_tests::a_ring3_row_holds_no_window_of_a_safety_read_device " ]; then
-        ok
-    else
-        bad; echo "      expected exactly the refusal tests to fail, got: ${na_failed:-none}"; ci_debug_dump "topology-neverallow" "$na_out"
-    fi
+    bad; echo "$na_why" | sed 's/^/      /'; ci_debug_dump "topology-neverallow" "$na_out"
 fi
 fi; ci_row_end
 } # gate rows
@@ -2019,7 +2023,7 @@ gate_rows_x86_key_set_boot_row() {
         rm -rf "$work"; mkdir -p "$work"
         local kimg="$work/kernel" dimg="$work/disk.img" log1="$work/boot1.log" log2="$work/boot2.log"
         PROD_PUBKEY_PATH="$OTAE2E_KEY" ROOT_PUBKEY_PATH="$REPO_ROOT/tools/keys/test_root_pub.bin" MODULE_PUBKEY_PATH="$modkey" \
-            x86_kbuild "CONFIG_KEY_ROTATION=y" "$kimg" || { bad; echo "      x86_64 kernel with the key set did not build"; return; }
+            x86_kbuild "CONFIG_KEY_ROTATION=y,CONFIG_OTA_SIG_MANDATORY=y" "$kimg" || { bad; echo "      x86_64 kernel with the key set did not build"; return; }
         row_disk $AZOS_OUT/build/disk-x86_64.img "$dimg" \
             || { bad; echo "      $AZOS_OUT/build/disk-x86_64.img did not build"; return; }
         if ! python3 tools/sign/gen_test_key.py --dir "$work" --stem second >/dev/null 2>&1 \
@@ -2228,6 +2232,35 @@ gate_rows_toposign_row() {
     par_row toposign_row "topology: tampered, verify skipped (canary)"    rv  ",topo-verify-skip-canary" FAIL
     par_row toposign_row "aarch64 topology: signed set, tampered refused" arm ""                         PASS
     par_row toposign_row "aarch64 topology: verify skipped (canary)"      arm ",topo-verify-skip-canary" FAIL
+
+    # The RTC sets the clock before the topology is in; a program then reads TAI with the leap seconds of the signed [clock] row.
+    boot_tai_row() { # <label> <isa: rv|arm|x86>
+        local label="$1" isa="$2" base kimg="$ROW_DIR/kernel" disk="$ROW_DIR/tai.img" caps="$ROW_DIR/CAPS.TOM"
+        local log="" rec floor installed crashed lastlog
+        printf "  %-26s" "$label..."
+        case "$isa" in
+            rv) base="$AZOS_OUT/build/disk-abitest.img" ;;
+            arm) base="$AZOS_OUT/build/disk-aarch64-abitest.img" ;;
+            x86) base="$AZOS_OUT/build/disk-x86_64-abitest.img" ;;
+        esac
+        topo_kernel "$isa" "" "$kimg" || { bad; echo "      $isa kernel did not build"; return; }
+        row_disk "$base" "$disk" && floor_set "$isa" "$disk" TOPO_COUNTER=1 && mcopy -n -i "$disk" ::CAPS.TOM "$caps" \
+            || { bad; echo "      the signed volume did not build"; return; }
+        awk -v row='leaps = ["1483228800:37"]' '/^leaps = /{next} /^\[clock\]$/{print; print row; found=1; next} {print}
+             END{if (!found) print "\n[clock]\n" row}' "$caps" >"$caps.new"
+        : >"$ROW_DIR/TAI.TST"
+        python3 tools/sign/gen_config_sig.py "$caps.new" --priv tools/keys/test_priv.bin --out "$ROW_DIR/CAPS.SIG" >/dev/null \
+            && mcopy -o -i "$disk" "$caps.new" ::CAPS.TOM && mcopy -o -i "$disk" "$ROW_DIR/CAPS.SIG" ::CAPS.SIG \
+            && mcopy -o -i "$disk" "$ROW_DIR/TAI.TST" ::TAI.TST || { bad; echo "      the leap table was not signed"; return; }
+        topo_boot "$isa" "$kimg" "$disk" "$ROW_DIR/boot.log" "[ABITEST] ALL PASSED"
+        if [ -z "$crashed" ] && grep -aqE '\[RTC\].*the wall clock starts there' "$log" \
+            && grep -aqF '[TOPO] source: signed /fat/CAPS.TOM' "$log" \
+            && grep -aqE 'ok +TAI is UTC and 37 seconds' "$log" && grep -aqF '[ABITEST] ALL PASSED' "$log"; then ok; return; fi
+        bad; echo "      no RTC seed, no signed table, or TAI without its seconds; log kept: $log"
+    }
+    par_row boot_tai_row "abitest: TAI after an early seed (rv)"  rv
+    par_row boot_tai_row "abitest: TAI after an early seed (arm)" arm
+    par_row boot_tai_row "abitest: TAI after an early seed (x86)" x86
 
     # ── topology: anti-replay — the binding in the signed CAPS.TOM ──
     #
@@ -2438,16 +2471,19 @@ gate_rows_topology_wrong_device_refused() {
 
     # A deferred row of the signed set that its package fills runs, and the apply counts the row it
     # filled (a package that only fills adds no row); with a filler no package is, the row waits
-    # and the probe never runs. Fixture: tools/gate/package_row_disk.sh; the probe is the native hello.
-    filled_row() { # <label> <isa: rv|arm|x86> <mode: fill|bad-filler>
+    # and the probe never runs. The probe (ABICHILD.ELF with no argument) reads the entropy pool through the grant of
+    # its row; the same package under a signer whose warrants do not cover that grant is refused, and its row waits.
+    # Fixture: tools/gate/package_row_disk.sh.
+    filled_row() { # <label> <isa: rv|arm|x86> <mode: fill|bad-filler|unwarranted>
         local label="$1" isa="$2" mode="$3" log="" why="" rec floor installed crashed lastlog
-        local base="$ROW_DIR/package-row" name src elf stop="Hello from user-space!"
+        local base="$ROW_DIR/package-row" name src elf stop="[abichild] entropy: two draws read, and they differ"
+        local -a topo_devices=(-device virtio-rng-device)
         printf "  %-26s" "${label}..."
         name="$(floor_isa "$isa")"
         case "$isa" in
-            rv) src="$AZOS_OUT/build/disk-drv.img"; elf="$AZOS_OUT/build/hello.elf" ;;
-            arm) src="$AZOS_OUT/build/disk-aarch64-drv.img"; elf="$AZOS_OUT/build/$name/hello.elf" ;;
-            x86) src="$AZOS_OUT/build/disk-x86_64.img"; elf="$AZOS_OUT/build/$name/hello.elf" ;;
+            rv) src="$AZOS_OUT/build/disk-drv.img"; elf="$AZOS_OUT/build/abichild.elf" ;;
+            arm) src="$AZOS_OUT/build/disk-aarch64-drv.img"; elf="$AZOS_OUT/build/$name/abichild.elf" ;;
+            x86) src="$AZOS_OUT/build/disk-x86_64.img"; elf="$AZOS_OUT/build/$name/abichild.elf" ;;
         esac
         [ "$mode" = fill ] || stop="[DRVLAUNCH] ROWPROBE.ELF waits for its image (install = deferred)"
         floor_kernel "$isa" "" "$base.kernel" || { bad; echo "      the $name kernel did not build"; return; }
@@ -2464,16 +2500,19 @@ gate_rows_topology_wrong_device_refused() {
         elif [ "$mode" = fill ]; then
             grep -aqF '[PKG] 1 package(s) applied: 1 row(s) merged into the topology (in deferred rows)' "$log" || why="the apply did not count the row it filled"
             ! grep -aqF 'ROWPROBE.ELF waits for its image' "$log" || why="${why:+$why; }the filled row waited"
-        elif grep -aqE '\[compmgr\] start ROWPROBE\.ELF|Hello from user-space!' "$log"; then why="the row no package fills started"
+        elif grep -aqE '\[compmgr\] start ROWPROBE\.ELF|\[abichild\]' "$log"; then why="the row no package fills started"
         fi
         if [ -z "$why" ]; then ok; rm -f "${log:?}"; else bad; echo "      $why; log kept: $log"; fi
     }
     par_row filled_row "riscv64: filled row runs" rv fill
     par_row filled_row "riscv64: unfilled row waits" rv bad-filler
+    par_row filled_row "riscv64: unwarranted row waits" rv unwarranted
     par_row filled_row "aarch64: filled row runs" arm fill
     par_row filled_row "aarch64: unfilled row waits" arm bad-filler
+    par_row filled_row "aarch64: unwarranted row waits" arm unwarranted
     par_row filled_row "x86_64: filled row runs" x86 fill
     par_row filled_row "x86_64: unfilled row waits" x86 bad-filler
+    par_row filled_row "x86_64: unwarranted row waits" x86 unwarranted
 } # gate rows
 
 # gate-slot: toposign_row 50

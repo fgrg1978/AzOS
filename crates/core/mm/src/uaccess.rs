@@ -51,7 +51,11 @@ impl From<KernelError> for UserError {
     /// Mutant `copy-all-fault`: every refusal is the address's.
     fn from(e: KernelError) -> Self {
         match e {
-            KernelError::OutOfMemory | KernelError::CapacityFull | KernelError::EncodeFailed => UserError::NoMemory,
+            KernelError::OutOfMemory
+            | KernelError::Quota
+            | KernelError::Busy
+            | KernelError::CapacityFull
+            | KernelError::EncodeFailed => UserError::NoMemory,
             KernelError::IoError => UserError::Io,
             _ => UserError::Fault,
         }
@@ -717,6 +721,23 @@ fn unpublished_pages(mut va: usize, mut src: &[u8], frame: impl Fn(usize) -> Opt
         va += n;
     }
     Some(())
+}
+
+/// Write the vDSO base into each word of the whole pages `ranges` that a program reads it from (`azos_abi::vdso::BASE_MARK`), under the
+/// rule of [`copy_to_unpublished`]. How many there are; `None` when a page is not the program's own or not writable.
+pub fn hand_vdso_base(user_pt: usize, ranges: &[(usize, usize)], base: usize) -> Option<usize> {
+    use azos_abi::vdso::{BASE_AT, BASE_MARK, BASE_STEP};
+    let mut words = 0;
+    for va in ranges.iter().flat_map(|&(start, end)| (start..end).step_by(PAGE_SIZE)) {
+        let pa = vmm::translate_user_writable_nofault(user_pt, va)?;
+        pmm::with_frame_bytes(pa, |page| {
+            for word in page.chunks_exact_mut(BASE_STEP).filter(|w| w[..BASE_AT] == BASE_MARK) {
+                word[BASE_AT..][..size_of::<usize>()].copy_from_slice(&base.to_le_bytes());
+                words += 1;
+            }
+        })?;
+    }
+    Some(words)
 }
 
 /// Bytes of an image being loaded, wherever its table maps them: relocations are read in text and read-only pages too.

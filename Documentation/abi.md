@@ -163,7 +163,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 2 | `SYS_CAP_CLOSE` | handles | A | Delete a handle and release what it names, by type. Only the caller's own slot goes: copies made from it stay alive (`SYS_CAP_REVOKE` takes them back). A memory object the caller also holds by another handle stays mapped; with the last handle the access ends, and a loan reads as zeros until it is unmapped. A second close is `CapStale`. |
 | 3 | `SYS_CAP_DERIVE` | handles | A | From a handle with `DUP`: mint a child with a subset of the rights (`a1`), a badge (`a2`: non-zero for an endpoint, 0 for any other kind), an expiry (`a3`) and only the op classes of the mask `a4` (0: the source's). Never wider: `CapPerms`. Served for endpoints a task hosts and for Domains; `CapKind` for a kind whose close ends the object, which is shared by message. |
 | 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. A call that had passed its check is over by then too. When some of it has not ended the revoke stands and the second result, `a1`, is `CAP_REVOKE_PENDING` (1) instead of 0; libsys installs the replacement either way and reports `Revoked::Pending`. |
-| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.1 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. |
+| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.1 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. A row whose real-time reservation does not fit is `Busy`; `Again` when it fits but for what threads that ended ran ahead of their rate, which is over within their period. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). `Again` past the threads a process or the multi-thread processes the machine may have: sizes of the kernel (Kconfig `GROUP_THREADS_MAX`, `GROUPS_MAX`), not of the ABI. `-1` for a stack that is 0 or not aligned to 16 bytes, or a word not aligned to 4. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
@@ -588,7 +588,7 @@ same op numbers are the `Node` and `Dir` IDL interfaces
 | `NET_LISTEN` | 0xBB02 | LISTEN | `NET` | Bind the sockaddr `w0`, `w1` (a port that is not 0) and listen with backlog `w2`, as `NODE_LISTEN`; returns a `NET_LISTENER`. `Refused`: the port is taken. |
 | `NET_DGRAM` | 0xBC03 | DGRAM | `NET` | A UDP port at the sockaddr `w0`, `w1`; port 0 of the unspecified address takes one at its first send. Returns a `NET_DATAGRAM`. |
 | `NET_GETIP` | 0xB004 | READ | `NET` | The node's IPv4 address as a big-endian word. |
-| `NET_ACCEPT` | 0xB805 | NET | `NET_LISTENER` | `NODE_ACCEPT`, whose answer is a `NET_STREAM`. |
+| `NET_ACCEPT` | 0xB805 | NET | `NET_LISTENER` | `NODE_ACCEPT`, whose answer is a `NET_STREAM`; replies a tag of the peer's network (`a1`), equal for one network, for one program, until the next boot, not its address. |
 | `NET_SEND` | 0xB806 | NET | `NET_STREAM` | `NODE_SEND`. |
 | `NET_RECV` | 0xB807 | NET | `NET_STREAM` | `NODE_RECV`. |
 | `NET_SENDTO` | 0xB808 | NET | `NET_DATAGRAM` | `NODE_SENDTO`; the sockaddr is required. |
@@ -642,7 +642,7 @@ image's profile lists.
 
 Source: `crates/core/abi/src/invoke.rs`, `crates/core/abi/src/syscall_nr.rs`
 (sizes and offsets of the stat, statfs and task-info buffers),
-`crates/core/libsys/src/lib.rs` (`invoke`, `invoke_desc`).
+`crates/core/libsys/src/lib.rs` (`invoke`), `crates/core/rt-core/src/checked.rs` (`invoke_desc_values`).
 
 ## The message descriptor
 
@@ -806,7 +806,7 @@ range, with the corresponding known mask extended and `MSG_MINOR` raised,
 is an additive minor. The existing values, field offsets and meanings stay
 fixed. RPC carries the narrow label of a request and of its answer, and the receiver adds `LABEL_REMOTE`; a node built
 without labels refuses the request of an agent, and the other kinds end there. A message with a wide label, an origin or a flag
-the frame has no mark for is refused, never sent without it. A socket receive adds the ingress label to the receiving task’s scope, where it stays until the task ends. Only for a task whose row says `requests_apart = true`, and outside an IPC request, does an unconnected datagram receive or an accept call replace the scope; an io_ring entry never does. The ring owner is the receiving task for io_ring receives. Data that came over a wire has `LABEL_REMOTE`, and so has every IPv6 datagram. A delivery to an IPv4 address of the node itself adds no label of its own and keeps `LABEL_REMOTE` and `LABEL_AGENT` of the sending thread’s scope and principal: a datagram those of its send, a stream every one its sending connection has sent with, and both when that connection is gone. The other labels stop at the socket. A send, a connect or a call of an io_ring entry has the label its owner had when it published the entry, whoever runs the pass: what the owner, or a thread of its process, has shed since the queue last ran empty counts too.
+the frame has no mark for is refused, never sent without it. A socket receive adds the ingress label to the receiving task’s scope, where it stays until the task ends, and to that of every other thread of its program, unless its row says `threads_apart = true`. Only for a task whose row says `requests_apart = true`, and outside an IPC request, does an unconnected datagram receive or an accept call replace the scope; an io_ring entry never does. The ring owner is the receiving task for io_ring receives, and with that row their labels stay until it has read past their completions. Data that came over a wire has `LABEL_REMOTE`, and so has every IPv6 datagram. A delivery to an IPv4 address of the node itself adds no label of its own and keeps `LABEL_REMOTE` and `LABEL_AGENT` of the sending thread’s scope and principal: a datagram those of its send, a stream every one its sending connection has sent with, and both when that connection is gone. The other labels stop at the socket. A send, a connect or a call of an io_ring entry has the label its owner had when it published the entry, whoever runs the pass: what the owner, or a thread of its process, has shed since the queue last ran empty counts too.
 
 Source: `crates/core/abi/src/ipc_msg.rs`, `config/limits/Kconfig.limits`.
 
@@ -992,12 +992,33 @@ Source: `crates/core/abi/src/time.rs`.
 ## The vDSO
 
 One read-only physical page is mapped into every user process. Its address is
-the process's own: the `vdso_base` word of its startup block, and nothing else
-is a contract. The system-call entries follow at `VDSO_CODE_OFFSET` from it. An
-image takes the base at its entry, before its first call
-(`azos_abi::vdso::adopt_base`; the entries of libsys and stdrt do it),
-a `std` program for each copy of the runtime crates it holds,
-and a process started with no block has the page at `VDSO_USER_BASE`.
+the process's own. The system-call entries follow at `VDSO_CODE_OFFSET` from it.
+A program reads the base with `azos_abi::vdso::user_base`, from a word that only
+the kernel writes. The word stands behind a mark (`BASE_MARK`) in the image's
+RELRO pages, one for each copy of `azos_abi` in the program, a system image's
+included. The loader finds the marks, writes the base and then seals the pages
+([`contracts/image-relro.md`](contracts/image-relro.md)), so no store, `mprotect`, thread or fork child moves
+a program's calls. A call costs the load and the branch it always did; a launch
+reads the sealed pages once.
+
+An image that carries the ABI note and no such word does not start: the launch
+answers `AbiVersion`, and the console names the program as built for an older AzOS.
+The build of an image stops at such a program first (`userspace/image_hashes.py`).
+It stops too at a program with an `AZOS` note and none of the ABI note's type.
+An older kernel refuses an image that needs the word by its minor. The kernel
+could leave it the trap instruction instead, but it refuses a trap from outside the
+vDSO (Kconfig `SYSCALL_VDSO_ONLY`), and a program that kept the base where it can
+write it would lose the rule without a word. An image with no ABI note, such as a
+hand-written one, takes the base from the `vdso_base` word of its startup block,
+and one started with no block has the page at `VDSO_USER_BASE`.
+
+The ring-3 Linux runtime (`LXRT.ELF`) is mapped beside the program it serves
+with the permissions of its segments (`azos_sched::foreign::attach_runtime`) and
+has no sealed page, so its word stays in writable data. Its vDSO is always at
+`VDSO_USER_BASE`, the value the word is built with. No boundary rests on that
+word: the runtime and its Linux program share one address space and one
+authority, and the kernel checks a call by the place it traps from and by the
+caller's filter and handles, never by the word.
 
 Where the kernel maps it: with Kconfig `USER_ASLR` on and a seeded boot, a
 native child spawned with a startup block gets a 2 MiB slot of a fixed window
@@ -1029,7 +1050,7 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point; 0: ask the kernel |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
 | 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.4 as its word, major in bits 0..16, minor in 16..32) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.5, as its word) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.7, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 | 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
 | 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
@@ -1334,7 +1355,7 @@ accept grows only by a flag of `a1`, never by a field of the descriptor.
 
 `ABI` (`crates/core/abi/src/lib.rs`) is the version of the native ABI: the
 syscall table, the `SYS_INVOKE` ops, the handle format and the shared
-definitions without a version of their own. It is a `version::Version`, 1.2,
+definitions without a version of their own. It is a `version::Version`, 1.7,
 and `ABI_VERSION` is its word (major in bits 0..16, minor in 16..32: 0x30001
 for 1.3). The statuses have their own `STATUS_VERSION`, and each of the four
 structs its header. A program and a kernel compare it at two places, by one
@@ -1349,7 +1370,7 @@ minor no newer than its own.
   freeze, whose note has type `ABI_NOTE_TYPE_PRE_V1` = 1 whatever number it
   names (`PreFreeze`), and an `AZOS` note of either type whose descriptor is
   not 4 bytes (`Malformed`). `SYS_SPAWN_EX` answers `AbiVersion` (14,
-  `SpawnError::Abi`); an exec answers its usual refusal. An image with no
+  `SpawnError::Abi`), and so does an exec. An image with no
   note (a Linux program, a hand-assembled test) is not refused.
   The image's `e_flags` are checked first (`elf_bounds::isa_served`): a bit
   outside the ones the machine gives ring 3 (`ArchPlatform::user_elf_flags`)
@@ -1437,9 +1458,9 @@ major.
 <!-- abi-gen-slots: freeze -->
 | Surface | Version | Where |
 |---|---|---|
-| syscall table, `SYS_INVOKE` ops | `ABI` 1.5, provisional | `abi::syscall_nr`, `abi::invoke` |
-| shared types | `ABI` 1.5, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
-| `cap` (register-wide handle word, non-negative return) | `ABI` 1.5, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
+| syscall table, `SYS_INVOKE` ops | `ABI` 1.7, provisional | `abi::syscall_nr`, `abi::invoke` |
+| shared types | `ABI` 1.7, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
+| `cap` (register-wide handle word, non-negative return) | `ABI` 1.7, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
 | errors | `STATUS_VERSION` 1.6, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.1, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
@@ -1458,7 +1479,7 @@ major.
 | decision records, full and compact | 1.1, 1.1 | `azos_decision::prov` |
 | node RPC frame | 2.3, provisional | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
-| package syscall and invoke ceiling | `ABI` 1.5, provisional | `abi::package` |
+| package syscall and invoke ceiling | `ABI` 1.7, provisional | `abi::package` |
 | package metadata canonical grammar | 1.5 | `azos_pkg::meta` |
 | package container, index, index body | 1.1, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |

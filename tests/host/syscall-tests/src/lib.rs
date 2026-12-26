@@ -159,6 +159,14 @@ pub use fd_table::{fd_claim_with, FdTable};
 #[cfg(test)]
 #[path = "../../../../kernel/src/boot/fd_claim.rs"]
 mod fd_claim;
+// The ring page the kernel's boot tests write as its owner (`ring_page_tests`).
+#[cfg(test)]
+#[path = "../../../../kernel/src/smokes/ring_page.rs"]
+mod ring_page;
+// The pages of x86_64's user shadow stacks and their charge (`shstk_charge`).
+#[cfg(test)]
+#[path = "../../../../kernel/src/entry/x86_64/ext/shstk.rs"]
+mod shstk;
 // abitest's check of a lent child handle, run here over the handlers (`domain_cap`).
 #[cfg(test)]
 #[path = "../../../../userspace/tests/abitest/src/lent_wait.rs"]
@@ -744,17 +752,24 @@ pub mod foreign_fork;
 #[path = "../../../../crates/core/syscall/src/row_seed.rs"]
 pub mod row_seed;
 
-pub mod seed_row {
-    #[cfg(feature = "personality-foreign")]
-    pub use azos_sched::seed_row::record_row;
-    pub use azos_sched::seed_row::row_of;
-}
+#[path = "../../../../crates/core/syscall/src/seed_row.rs"]
+pub mod seed_row;
 
 #[cfg(any(test, fuzzing))]
 pub use handlers::fuzz_invoke;
 
 #[path = "../../../../crates/core/syscall/src/exec_bounce.rs"]
 mod exec_bounce;
+
+// The publisher of system images, over the real sealed runs. It asks the loader for the limits of an image and the draw for its place.
+#[cfg(all(test, feature = "sysimage"))]
+#[path = "../../../../crates/core/sched/src/sysimage.rs"]
+#[expect(dead_code, reason = "The tests publish images and start no program on them")]
+mod sysimage;
+#[cfg(all(test, feature = "sysimage"))]
+mod sysimage_publish;
+#[cfg(all(test, feature = "sysimage"))]
+use sysimage_publish::{aslr_draw, process};
 
 mod handlers {
     #![expect(dead_code, unused_imports, reason = "The hosted dispatcher retains kernel helpers outside the exercised syscall paths")]
@@ -860,6 +875,11 @@ mod handlers {
     mod table_promised {
         use super::*;
         include!("table_promised.rs");
+    }
+
+    #[cfg(test)]
+    mod shstk_charge {
+        include!("shstk_charge.rs");
     }
 
     #[cfg(test)]
@@ -1025,6 +1045,11 @@ mod handlers {
     mod raw_input_guards {
         use super::*;
         include!("raw_input_guards.rs");
+    }
+
+    #[cfg(test)]
+    mod ring_page_tests {
+        include!("ring_page_tests.rs");
     }
 
     #[cfg(test)]
@@ -1353,6 +1378,12 @@ mod handlers {
     }
 
     #[cfg(test)]
+    mod session_sound {
+        use super::*;
+        include!("session_sound.rs");
+    }
+
+    #[cfg(test)]
     mod stop_reason {
         use super::*;
         include!("stop_reason.rs");
@@ -1411,6 +1442,11 @@ mod handlers {
         mod block_due {
             use super::*;
             include!("ioring_block_due.rs");
+        }
+
+        mod gone_owner {
+            use super::*;
+            include!("ioring_gone_owner.rs");
         }
 
         mod rt_sqpoll {

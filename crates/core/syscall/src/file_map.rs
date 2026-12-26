@@ -166,9 +166,8 @@ fn entry_matches(e: &Entry, backing: usize, key: &PageKey, window: u64) -> bool 
     e.used && !e.closing && e.backing == backing && e.window == window && e.key == *key
 }
 
-/// Keep at least one slot for a non-file MemObj at the smallest table size.
-const MEMOBJ_RESERVE: usize = 1;
-const MMAP_OBJECTS: usize = MAX_MEMOBJS - CACHE_OBJECTS - MEMOBJ_RESERVE;
+/// File windows get none of the places kept for a Domain that owns no object.
+const MMAP_OBJECTS: usize = MAX_MEMOBJS - CACHE_OBJECTS - memobj::MEMOBJ_RESERVED;
 const _: () = assert!(MMAP_OBJECTS > 0);
 
 /// The only way a mapper leaves its entry: the last one of a share gives the window back to it.

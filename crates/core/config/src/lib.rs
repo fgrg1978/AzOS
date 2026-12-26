@@ -22,8 +22,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 // Caller checks `CONFIG.SIG` and passes the verdict in. The signature
 // work stays in `signed`. This crate never holds a key.
+mod known;
 mod signed;
 mod store;
+pub use known::{cfg_unknown_key, cfg_unknown_keys, UnknownKey};
 use store::{read, write};
 pub use store::{cfg_read_gave_up_count, CfgBytes, CfgKey, CfgVal};
 pub use signed::{

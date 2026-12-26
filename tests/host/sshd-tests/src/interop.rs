@@ -4,7 +4,7 @@
 
 use crate::auth::{key_of_blob, AuthKey};
 use crate::server::{Config, Decision, Event, Server};
-use crate::session::{Exit, Read, Runner, Session};
+use crate::session::{Exit, Read, Runner, Session, Typed, Unread, Waiting};
 use crate::harness::{base64_decode, host_seed, pubkey, TestEnv};
 use std::io::{Read as _, Write as _};
 use std::net::{TcpListener, TcpStream};
@@ -24,11 +24,11 @@ struct Cmds {
 }
 
 impl Runner for Cmds {
-    fn spawn(&mut self, argv: &[Vec<u8>], _user: &[u8]) -> Result<(), &'static str> {
+    fn spawn(&mut self, argv: &[Typed], _user: &[u8], _passphrase: Option<&[u8]>) -> Result<(), &'static str> {
         *self = Cmds { started: true, ..Cmds::default() };
         match &argv[0][..] {
             b"echo" => {
-                self.out = argv[1..].join(&b' ');
+                self.out = argv[1..].iter().map(|a| &a[..]).collect::<Vec<_>>().join(&b' ');
                 self.out.push(b'\n');
                 self.exit = Some(0);
             }
@@ -41,6 +41,10 @@ impl Runner for Cmds {
             _ => return Err("command not found"),
         }
         Ok(())
+    }
+
+    fn asks_passphrase(&self, _argv: &[Typed]) -> bool {
+        false
     }
 
     fn write_stdin(&mut self, data: &[u8]) -> usize {
@@ -84,6 +88,14 @@ impl Runner for Cmds {
     fn stop(&mut self, _force: bool) {
         self.exit = Some(130);
     }
+
+    fn waiting_usb(&mut self) -> Option<Result<Vec<Waiting>, Unread>> {
+        None
+    }
+
+    fn answer_usb(&mut self, _user: &[u8], _passphrase: &[u8], _claim: u64, _yes: bool) -> &'static str {
+        unreachable!("it lists no device")
+    }
 }
 
 fn serve_one(listener: &TcpListener, authorized: Vec<AuthKey>) -> Vec<Decision> {
@@ -103,7 +115,11 @@ fn serve_one(listener: &TcpListener, authorized: Vec<AuthKey>) -> Vec<Decision> 
         match sock.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => srv.feed(&mut env, &buf[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if let Some(s) = sess.as_mut().filter(|_| srv.is_caught_up()) {
+                    s.on_quiet();
+                }
+            }
             Err(_) => break,
         }
         while let Some(ev) = srv.pop_event() {

@@ -74,7 +74,7 @@ pub use vfs::{
     vfs_backend,
     FileSystem, InodeKey, InodeBacking, FileStat, StatFs, DirEnt, FsErr,
     NAME_MAX, S_IFREG, S_IFDIR, S_IFCHR,
-    vfs_read_whole, WholeFile,
+    vfs_read_owned, vfs_read_whole, WholeFile,
     vfs_stat, vfs_statfs, vfs_readdir, vfs_mkdir, vfs_rmdir, vfs_rename, vfs_unlink,
     vfs_unmount, vfs_unmount_last,
     vfs_truncate, vfs_fsync,

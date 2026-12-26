@@ -49,7 +49,7 @@ pub const SPAWN_F_DIE_WITH_PARENT: u32 = 1;
 pub const SPAWN_F_CONSOLE_IN: u32 = 4;
 /// `SpawnReq::flags` (console login): the child is the session of the user the
 /// caller just logged in. The caller must hold a login grant, the one-shot
-/// warrant the `keys` interface's `login` op arms for its Domain when a
+/// warrant the `keys` interface's `login` op arms for it when a
 /// credential was admitted (`azos_syscall::keys`); the grant is spent by this
 /// spawn, and the child's Domain (and every Domain beneath it) is owned by the
 /// user's root (`owner_root`). Without a live grant the spawn is refused with
@@ -739,8 +739,8 @@ pub struct StartupBlock {
     pub pers: u64,
     /// Address of the consecutive role entries, zero if empty.
     pub roles: u64,
-    /// User virtual address of the vDSO, always nonzero: the only place a program
-    /// learns it from (`vdso::adopt_base`).
+    /// User virtual address of the vDSO, always nonzero: for an image that has no
+    /// word of its own for it (`vdso::user_base`).
     pub vdso_base: u64,
 }
 

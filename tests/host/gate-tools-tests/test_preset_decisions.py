@@ -13,6 +13,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / "tools/lint"))
 import check_presets as cp  # noqa: E402
+import kconfig_posture as kp  # noqa: E402
 
 ARCHS = ("CONFIG_ARCH_RISCV64", "CONFIG_ARCH_AARCH64", "CONFIG_ARCH_X86_64")
 
@@ -42,10 +43,48 @@ class PresetDecisions(unittest.TestCase):
                     self.assertEqual(cp.pc_disk_violations(self.expand(f"CONFIG_{preset}=y", f"{arch}=y"), preset, arch), [])
             k = self.expand("CONFIG_PRESET_ROBOT=y", f"{arch}=y")
             self.assertEqual(k.syms["DMA_MASTER_NEEDS_IOMMU"].str_value, "n", arch)
+            k = self.expand("CONFIG_PRESET_DESKTOP=y", f"{arch}=y", f"# CONFIG_{cp.PC_UNITS[arch][0]} is not set")
+            self.assertEqual(k.syms["DMA_MASTER_NEEDS_IOMMU"].str_value, "y", "without its unit's driver the refusal stays")
             k = self.expand("CONFIG_PRESET_DESKTOP=y", f"{arch}=y", "# CONFIG_DRV_AHCI is not set")
             self.assertIn("DRV_AHCI is n, a PC preset wants y", cp.pc_disk_violations(k, "PRESET_DESKTOP", arch))
             k = self.expand("CONFIG_PRESET_SERVER=y", f"{arch}=y", "# CONFIG_USB_XHCI is not set")
             self.assertIn("USB_XHCI is n, a PC preset wants y", cp.pc_disk_violations(k, "PRESET_SERVER", arch))
+
+    def test_a_board_with_no_iommu_for_pcie_sees_its_disk(self):
+        for arch, board in (("CONFIG_ARCH_AARCH64", "BOARD_RPI5"), ("CONFIG_ARCH_RISCV64", "BOARD_VF2")):
+            k = self.expand("CONFIG_PRESET_DESKTOP=y", f"{arch}=y", f"CONFIG_{board}=y")
+            self.assertEqual([k.syms[s].str_value for s in (board, "DRV_NVME", "DMA_MASTER_NEEDS_IOMMU")], ["y", "y", "n"])
+
+    def test_the_drivers_of_a_board_alone_keep_the_refusal(self):
+        lines = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_RISCV64=y", "CONFIG_SOC_STARFIVE=y")
+        for hand, want in (((), ["y", "y", "n"]), (("# CONFIG_DMA_MASTER_NEEDS_IOMMU is not set",), ["y", "n", "y"])):
+            k = self.expand(*lines, *hand)
+            names = ("SOC_STARFIVE", "DMA_MASTER_NEEDS_IOMMU", "SECURITY_WEAKER_DMA_MASTER_NEEDS_IOMMU")
+            self.assertEqual([k.syms[s].str_value for s in names], want, "off by hand it is named at boot")
+
+    def test_firmware_refuses_a_usb_device_no_row_names(self):
+        for arch in ARCHS:
+            for preset, want in (("FIRMWARE", "n"), ("GATEWAY", "y")):
+                lines = (f"CONFIG_PRESET_{preset}=y", f"{arch}=y", "CONFIG_HWCLASS_SBC=y", "CONFIG_DRV_PCI=y", "CONFIG_USB_XHCI=y")
+                k = self.expand(*lines)
+                got = [k.syms[s].str_value for s in ("SECURITY_HARDENED", "USB_HOST", "USB_HID_CONFIRM", "USB_APPROVE")]
+                self.assertEqual(got, ["y", "y", "y", want], (arch, preset))
+                self.assertEqual(self.expand(*lines, "CONFIG_USB_APPROVE=y").syms["USB_APPROVE"].str_value, "y", "by hand it is offered")
+
+    def test_a_certifiable_image_is_not_called_weaker(self):
+        for arch in ARCHS:
+            k = self.expand("CONFIG_PRESET_GENERIC=y", f"{arch}=y", "CONFIG_BOARD_GENERIC=y", "CONFIG_BUILD_TYPE_CERTIFIABLE=y")
+            self.assertEqual([k.syms[s].str_value for s in ("BUILD_TYPE_CERTIFIABLE", "ALLOC_RANDOM", "SECURITY_WEAKER_ALLOC_RANDOM")], ["y", "n", "n"], arch)
+            k = self.expand("CONFIG_PRESET_GENERIC=y", f"{arch}=y", "# CONFIG_ALLOC_RANDOM is not set")
+            self.assertEqual(k.syms["SECURITY_WEAKER_ALLOC_RANDOM"].str_value, "y", "off by hand in another build it is named")
+
+    def test_the_posture_lint_expands_the_certifiable_build(self):
+        table = kp.read_table(str(REPO))
+        ex = kp.Expander(str(REPO), self.td.name)
+        self.assertEqual(kp.check_certifiable(ex, table), [])
+        name = kp.WEAKER + "ALLOC_RANDOM"
+        ex.kconf.syms[name].defaults = [(ex.kconf.y, ex.kconf.y)]
+        self.assertTrue(any("ALLOC_RANDOM is named as weaker" in e for e in kp.check_certifiable(ex, table)))
 
     def test_a_released_robot_is_hardened_and_its_qemu_cells_general(self):
         for arch in ARCHS:

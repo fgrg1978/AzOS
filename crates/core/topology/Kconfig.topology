@@ -294,7 +294,7 @@ config BOOT_INI_MAX_KB
       the e-stop as any other loss of config authority does.
       tools/sign/gen_config_sig.py refuses to sign a file over the same limit.
 
-      Cost: this many KiB of .bss. Size it from the store's entries
+      Cost: this many KiB of heap while the boot reads it. Size it from the store's entries
       (crates/core/config), as text without comments.
 
 config TOPOLOGY_CAPS_MAX_KB
@@ -309,8 +309,9 @@ config TOPOLOGY_CAPS_MAX_KB
       name and grant target of the installed topology borrows from it. A
       larger file is refused unread (SignedRefusal::TooLarge).
 
-      Cost: this many KiB of .bss on riscv64 and aarch64 alike, whether or
-      not the volume carries the file (also under TOPOLOGY_SOURCE_BUILTIN).
+      Cost: this many KiB of heap, whether or not the volume carries the
+      file; nothing under TOPOLOGY_SOURCE_BUILTIN. A heap with no room for it
+      is a file that could not be read.
       Size it from your file: each row and each grant takes room in it, and
       each login added to it later. `make topology-files` writes no file
       larger than this.
@@ -325,7 +326,7 @@ config TOPOLOGY_SCHED_MAX_KB
       The buffer SCHED.TOM is read into; kept for the kernel's life (the
       class names borrow from it). A larger file is refused unread.
 
-      Cost: this many KiB of .bss, either ISA. Size it from your file: each
+      Cost: as TOPOLOGY_CAPS_MAX_KB. Size it from your file: each
       class takes room in it.
 
 config TOPOLOGY_DRIVETRAIN
@@ -1109,9 +1110,13 @@ config RPCQUIC_WORK_PAGES
     default 768
 
 config SSHD_WORK_PAGES
-    int "SSHD.ELF session heap, packet buffers and pipe mappings (4 KiB working pages)" if USERSPACE_SSHD
+    int "SSHD.ELF session heap, packet buffers, thread stacks and pipe mappings (4 KiB working pages)" if USERSPACE_SSHD
     range 0 1048576
-    default 160
+    default 288
+    help
+      One session, or the three connections that may be on their way to a
+      login: each has a 64 KiB stack, two packet buffers of 35000 bytes and,
+      while it exchanges keys, up to three copies of what the client sent.
 
 config ZENOHD_WORK_PAGES
     int "ZENOHD.ELF codec heap and link buffers (4 KiB working pages)" if USERSPACE_ZENOHD

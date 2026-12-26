@@ -207,6 +207,7 @@ policy state	5	POLICY_STATE_IDLE_DEPTH	core-abi
 policy state	6	POLICY_STATE_PARKED	core-abi
 policy state	7	POLICY_STATE_BATTERY	core-abi
 policy state	8	POLICY_STATE_POWER_KEY	arch-x86_64
+policy state	9	POLICY_STATE_WATCHDOG	time
 decision rule	0	DeadlineAdmission	records
 decision rule	1	RtBandCap	records
 decision rule	2	MemoryAdmission	records
@@ -331,6 +332,7 @@ decision rule	120	HwIntegrity	records
 decision rule	121	SensorFault	sensors
 decision rule	122	PcieError	pci-virtio
 decision rule	123	SysimagePlace	topology
+decision rule	124	KeyChange	crypto-ota
 KmemClass	0	CapTable	mm
 KmemClass	1	EpQueue	mm
 KmemClass	2	MemObjMeta	mm

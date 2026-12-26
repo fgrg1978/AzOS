@@ -161,7 +161,7 @@ impl Holder {
         let tid = NEXT_TID.fetch_add(1, Ordering::SeqCst);
         let dom = azos_sched::domain::create().expect("a free Domain slot");
         azos_sched::domain::set_measurement(dom, image);
-        azos_sched::domain::set_owner_root(dom, owner.into());
+        azos_sched::domain::begin_login(dom, owner.into(), azos_sched::domain::LoginOrigin::Console);
         azos_sched::shim_bind_domain(tid, dom);
         ipc_task_pool::shim_bind(tid, slot);
         azos_caps::cap_store::reset(tid);
@@ -922,8 +922,8 @@ fn credential(b: u8) -> [u8; 32] {
     [b; 32]
 }
 
-fn cred_words(c: &[u8; 32]) -> [u64; 4] {
-    words(c)
+fn cred_words(c: &[u8; 32]) -> wire::Credential {
+    wire::Credential::take(&mut words(c))
 }
 
 /// The verifier an administrator would list for `who`: the root of `SEED`, the
@@ -961,6 +961,14 @@ mod first_user {
 
 mod device_answer {
     include!("device_answer_guards.rs");
+}
+
+mod ssh_admin {
+    include!("ssh_admin_guards.rs");
+}
+
+mod login_port {
+    include!("login_port_guards.rs");
 }
 
 /// What a sound server does for an admitted key login: show the signature, then report.
@@ -1345,6 +1353,59 @@ fn the_ssh_servers_decisions_are_the_kernels_records() {
     drop(signer);
     let ro = Holder::new(0, IMAGE_X, 44, CapPerms::READ, wire::SSH_OPS);
     assert_eq!(ro.client().login_report(KEY, 1, 0, 0, none).unwrap(), Out::err(outcome::DENIED), "READ is not WRITE");
+    tidy();
+}
+
+/// Two tasks of one Domain, as two connections of one server: a grant is its task's. The other neither spends, drops nor replaces
+/// it while it stands, and may arm its own once it is spent, has lapsed or its task has ended.
+/// Mutants `grant-any-task-spends`, `grant-replaced-by-another`, `grant-outlives-its-task`.
+#[test]
+fn a_login_grant_is_its_tasks_own() {
+    let _g = serial();
+    reset();
+    at_second(100);
+    let rows = table();
+    let a = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
+    let b = Holder::new(0, IMAGE_X, 45, CapPerms::EXEC, 0);
+    azos_sched::shim_bind_domain(b.tid, a.doms[0]);
+    let alice = || login(&rows, a.tid, b"alice", &credential(0xA1));
+    let bob = || login(&rows, b.tid, b"bob", &credential(0xB2));
+    assert_eq!(alice(), Out::ok(1));
+    assert_eq!(bob(), Out::err(outcome::NOT_READY), "alice's still stands");
+    assert_eq!(crate::keys::take_login_grant(b.tid), None, "it is not b's to spend");
+    crate::keys::drop_in(b.tid, true);
+    assert_eq!(crate::keys::take_login_grant(a.tid), Some(1), "nor to drop");
+    assert_eq!(bob(), Out::ok(2), "spent, it is out of the way");
+    assert_eq!(alice(), Out::err(outcome::NOT_READY));
+    at_second(100 + azos_limits::LOGIN_GRANT_TTL_S as u64 + 1);
+    assert_eq!(alice(), Out::ok(1), "a lapsed one is");
+    crate::keys::login_task_exit(a.tid);
+    assert_eq!(bob(), Out::ok(2), "so is that of a task that ended");
+    assert_eq!(crate::keys::take_login_grant(b.tid), Some(2));
+    drop((a, b));
+    at_second(0);
+    tidy();
+}
+
+/// A grant says how its person was known. Mutants `grant-ssh-as-console`, `grant-nobody-as-console`.
+#[test]
+fn a_login_grant_says_where_it_came_from() {
+    use azos_sched::domain::LoginOrigin;
+    let _g = serial();
+    reset();
+    at_second(100);
+    let rows = table();
+    let h = Holder::new(0, IMAGE_X, 44, CapPerms::EXEC, 0);
+    let origin = || crate::keys::take_grant(h.tid).map(|g| (g.root, g.origin));
+    assert_eq!(login(&rows, h.tid, b"bob", &credential(0xB2)), Out::ok(2));
+    assert_eq!(origin(), Some((2, LoginOrigin::Console)));
+    assert_eq!(login(&[], h.tid, b"", &credential(0)), Out::ok(0));
+    assert_eq!(origin(), Some((0, LoginOrigin::Unproven)));
+    assert_eq!(admit_by_key(&rows, h.tid, b"alice", 1), Out::ok(()));
+    assert_eq!(crate::keys::grant_in(Some(&rows), h.tid, &name(b"alice")), Out::ok(1));
+    assert_eq!(origin(), Some((1, LoginOrigin::Ssh)));
+    drop(h);
+    at_second(0);
     tidy();
 }
 

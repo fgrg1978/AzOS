@@ -516,15 +516,6 @@ pub(crate) fn sqpoll_lanes(abi: &impl Abi, floor_ns: u64) {
     put_u(abi, ticks_to_ns(dt));
     abi.write(if woke.is_some_and(|c| c.tag() == 0x77 && c.result() == Ok(0) && !c.refused()) { b" ns\n" } else { b" ns FAIL rc=-1\n" });
 
-    // The poller may hold the ring mid-pass: a destroy then answers `Closed` and hands the ring back.
-    let mut ring = ring;
-    for _ in 0..1000 {
-        match sys::ring::destroy(ring) {
-            Ok(()) => return,
-            Err((_, back)) => ring = back,
-        }
-        let _ = sys::yield_now();
-    }
     match sys::ring::destroy(ring) {
         Ok(()) => {}
         Err((e, _)) => {

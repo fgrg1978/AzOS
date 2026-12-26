@@ -143,6 +143,8 @@ pub(super) struct PassOut {
     /// The pass queued a block request ([`ParkedOn::Block`]): kick the worker,
     /// which starts it and posts its completion.
     pub(super) blocks: bool,
+    /// The worker's pass left a block entry in place for want of this.
+    pub(super) held: Option<Lacks>,
 }
 
 /// The one read of SQ entry `idx` a pass makes (OVSwrap review F4): a relaxed-atomic
@@ -193,6 +195,7 @@ pub(super) fn run_pass(
     let mut started: Option<(u32, u32)> = None;
     let mut handoff = false;
     let mut blocks = false;
+    let mut held = None;
     // Only the io_ring worker's pass is bounded by `upto`: it is the pass the
     // others hand off to, so it runs every entry itself.
     let worker = upto.is_some();
@@ -217,6 +220,7 @@ pub(super) fn run_pass(
                 words: false,
                 handoff: false,
                 blocks: false,
+                held: None,
             };
         }
         if via_poller {
@@ -322,12 +326,15 @@ pub(super) fn run_pass(
 
             let r_entry = match dispatch_entry(
                 &sqe, data_window(ring), bufs, ops, owner_tid, owner_privileged,
-                may_block, worker, parked.n < RING_MAX_PARKED as u32, pass_deadline, &limits,
+                may_block, worker, parked.n, pass_deadline, &limits,
             ) {
                 Step::Done(res) => res,
-                // A block entry the request layer could not take, from a pass
-                // that may not wait for the device.
+                // A block entry the request layer could not take.
                 Step::Handoff => hand_off!(),
+                Step::Held(lacks) => {
+                    held = Some(lacks);
+                    break;
+                }
                 // Rare paths, out of line so they do not weigh on the loop.
                 Step::Durable(res) => {
                     view.push(cq_tail, sqe.user_data, res, if res == 0 { CQE_F_DURABLE } else { 0 });
@@ -418,6 +425,10 @@ pub(super) fn run_pass(
                 Ok(v) => (v, 0),
                 Err(errno) => (errno, CQE_F_REFUSED),
             };
+            // Before the owner can see the completion.
+            if sqe.opcode == OP_NET_RECV {
+                left::placed(ring_id as usize, cq_tail.wrapping_add(1));
+            }
             view.push(cq_tail, sqe.user_data, result, flags);
             completions += 1;
             head = head.wrapping_add(1);
@@ -470,7 +481,7 @@ pub(super) fn run_pass(
             }
         }
     }
-    PassOut { n: completions, started, next_deadline_ns, words, handoff, blocks }
+    PassOut { n: completions, started, next_deadline_ns, words, handoff, blocks, held }
 }
 
 /// The completion word and flags of an [`OP_NET_ACCEPT`]: the handle word it minted goes in the entry's slot of

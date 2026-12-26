@@ -358,6 +358,7 @@ mod envelope {
         safety_set_robot_type(ROBOT_TYPE_WHEELED);
         cmd_set_low_confidence(false);
         azos_caps::shim_set_level(0);
+        set_thermal_level(0, false);
     }
 
     // REQ-008
@@ -429,6 +430,24 @@ mod envelope {
             assert!(l >= 0, "a cap must never be negative");
             prev = l;
         }
+    }
+
+    #[test]
+    fn thermal_level_caps_wheels() {
+        let _g = serial();
+        reset();
+        let full = motor_envelope(100, -100);
+        set_thermal_level(2, false);
+        let slow = motor_envelope(100, -100);
+        assert!(slow.0 < full.0 && slow.0 > 0);
+        azos_caps::shim_set_level(0);
+        assert_eq!(motor_envelope(100, -100), slow);
+        set_thermal_level(3, false);
+        assert_eq!(motor_envelope(100, -100), (0, 0));
+        azos_caps::shim_set_level(2);
+        set_thermal_level(0, false);
+        assert_eq!(motor_envelope(100, -100), slow);
+        reset();
     }
 
     /// An unknown degrade level fails closed to zero, not to the permissive default.

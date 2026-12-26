@@ -77,7 +77,7 @@ fn rt_net_entries_open() {
     azos_sched::set_current_proc_tid(s.tid);
     azos_sched::set_current_task_tid(thread);
     azos_net::shim_arm_net_poll(true);
-    assert_ne!((KERNEL_IORING_OPS.net_recv)(s.tid, rw.into(), buf.as_mut_slice().into()), Err(refusal), "a real-time thread of the owner's process");
+    assert_ne!((KERNEL_IORING_OPS.net_recv)(s.tid, rw.into(), buf.as_mut_slice().into(), &|_| {}), Err(refusal), "a real-time thread of the owner's process");
     azos_net::shim_arm_net_poll(false);
     assert_eq!(records(thread), 0);
     azos_sched::set_current_proc_tid(0);

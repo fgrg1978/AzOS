@@ -4,27 +4,30 @@
 
 use super::{fat32, image::*, serial, usbvol, vfs, vfs_open_close::fresh_volume};
 use azos_drv_api::block::FlushError;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 use usbvol::Ejected;
 use vfs::FileSystem as _;
 
-const AT: &[u8] = b"/usb";
+pub(super) const AT: &[u8] = b"/usb";
 
-struct Stick {
+pub(super) struct Stick {
     img: Mutex<Vec<u8>>,
     block_shift: AtomicU8,
-    pulled: AtomicBool,
+    pub(super) pulled: AtomicBool,
     flushes: AtomicU32,
-    writes: AtomicU32,
+    pub(super) writes: AtomicU32,
+    /// Requests, answered or not.
+    pub(super) reads: AtomicU32,
     /// From this flush on (counted from 1) the stick answers `Unsupported`; 0: never.
     no_flush_from: AtomicU32,
     /// Every write that covers this sector fails; 0: none.
-    bad_write: AtomicU64,
+    pub(super) bad_write: AtomicU64,
 }
 
 impl Stick {
-    fn leak(img: Vec<u8>) -> &'static Stick {
+    pub(super) fn leak(img: Vec<u8>) -> &'static Stick {
         Box::leak(Box::new(Stick {
             img: Mutex::new(img),
             block_shift: AtomicU8::new(azos_drv_api::block::SECTOR_SHIFT),
@@ -32,10 +35,11 @@ impl Stick {
             flushes: AtomicU32::new(0),
             no_flush_from: AtomicU32::new(0),
             writes: AtomicU32::new(0),
+            reads: AtomicU32::new(0),
             bad_write: AtomicU64::new(0),
         }))
     }
-    fn image(&self) -> Vec<u8> {
+    pub(super) fn image(&self) -> Vec<u8> {
         self.img.lock().unwrap().clone()
     }
 }
@@ -48,6 +52,7 @@ impl usbvol::Disk for Stick {
         self.block_shift.load(Ordering::SeqCst)
     }
     fn read(&self, sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if self.pulled.load(Ordering::SeqCst) {
             return Err(());
         }
@@ -92,7 +97,7 @@ fn stick_image() -> Vec<u8> {
 }
 
 /// `vol` in a partition of `sectors` sectors.
-fn partitioned(vol: &[u8], sectors: u32) -> Vec<u8> {
+pub(super) fn partitioned(vol: &[u8], sectors: u32) -> Vec<u8> {
     const BASE: usize = 2048;
     let mut m = vec![0u8; BASE * SECTOR];
     let o = 446;
@@ -105,10 +110,21 @@ fn partitioned(vol: &[u8], sectors: u32) -> Vec<u8> {
     m
 }
 
-/// A disk larger than the bytes the test wrote: the rest reads as zeros, and writes there are dropped.
-struct Vast {
+/// A disk larger than the bytes the test keeps: the rest reads as zeros until it is written.
+pub(super) struct Vast {
     head: Vec<u8>,
     sectors: u64,
+    /// Sectors past the head, or written since.
+    pub(super) far: Mutex<HashMap<u64, [u8; SECTOR]>>,
+    /// What a sector holds from its second read on.
+    later: Mutex<HashMap<u64, [u8; SECTOR]>>,
+    pub(super) reads: AtomicU32,
+}
+
+impl Vast {
+    fn leak(head: Vec<u8>, sectors: u64) -> &'static Vast {
+        Box::leak(Box::new(Vast { head, sectors, far: Mutex::default(), later: Mutex::default(), reads: AtomicU32::new(0) }))
+    }
 }
 
 impl usbvol::Disk for Vast {
@@ -124,9 +140,17 @@ impl usbvol::Disk for Vast {
         let k = held.len().min(n);
         buf[..k].copy_from_slice(&held[..k]);
         buf[k..n].fill(0);
+        let mut far = self.far.lock().unwrap();
+        for (at, out) in (sector..).zip(buf[..n].as_chunks_mut::<SECTOR>().0) {
+            if let Some(held) = far.get(&at) { *out = *held; }
+            if let Some(then) = self.later.lock().unwrap().remove(&at) { far.insert(at, then); }
+        }
+        self.reads.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
-    fn write(&self, _sector: u64, _count: u32, _buf: &[u8], _preflush: bool) -> Result<(), ()> {
+    fn write(&self, sector: u64, count: u32, buf: &[u8], _preflush: bool) -> Result<(), ()> {
+        let sectors = &buf.as_chunks::<SECTOR>().0[..count as usize];
+        self.far.lock().unwrap().extend((sector..).zip(sectors.iter().copied()));
         Ok(())
     }
     fn flush(&self) -> Result<(), FlushError> {
@@ -149,20 +173,251 @@ fn unnumbered_clusters_are_refused() {
         set_fat(&mut vol, &g, 2, 0x0FFF_FFFF);
         vol[OFF_TOT_SEC32..OFF_TOT_SEC32 + 4].copy_from_slice(&total.to_le_bytes());
         vol[OFF_FAT_SZ32..OFF_FAT_SZ32 + 4].copy_from_slice(&FAT_SECTORS.to_le_bytes());
-        let disk = Box::leak(Box::new(Vast { head: partitioned(&vol, total), sectors: 2048 + total as u64 }));
+        let disk = Vast::leak(partitioned(&vol, total), 2048 + total as u64);
         let r = usbvol::mount(disk, AT);
         assert_eq!(r.is_ok(), mounts, "{clusters:#x} clusters: {:?}", r.err());
         no_stick();
     }
 }
 
+pub(super) const EOC: u32 = 0x0FFF_FFFF;
+
+/// Mounted, and the check it owes run to its end.
+pub(super) fn mount_checked(disk: &'static dyn usbvol::Disk) -> fat32::MountReport {
+    assert!(usbvol::mount(disk, AT).is_ok());
+    usbvol::check(&|| true);
+    fat32::fat32_mount_report_on(&usbvol::USB)
+}
+
+/// A disk pulled out while mounted: `clusters` of one sector, one FAT with `links` in it, and in each directory cluster of `names` a file or
+/// a directory of its own at the slot given.
+pub(super) fn pulled_disk(clusters: u32, links: &[(u32, u32)], names: &[(u32, usize, u32, bool)]) -> &'static Vast {
+    let fat_sz32 = (clusters + 2).div_ceil(128);
+    let g = Geom { num_fats: 1, ..Geom::default() };
+    let total = u32::from(g.rsvd) + fat_sz32 + clusters;
+    let mut vol = build(&g);
+    vol[OFF_TOT_SEC32..OFF_TOT_SEC32 + 4].copy_from_slice(&total.to_le_bytes());
+    vol[OFF_FAT_SZ32..OFF_FAT_SZ32 + 4].copy_from_slice(&fat_sz32.to_le_bytes());
+    let mut head = partitioned(&vol, total);
+    // The volume of the default geometry has its FAT where this one's data is.
+    head.truncate((2048 + g.rsvd as usize) * SECTOR);
+    let disk = Vast::leak(head, 2048 + u64::from(total));
+    let g = Geom { fat_sz32, ..g };
+    let mut far = disk.far.lock().unwrap();
+    for &(c, next) in [(0, 0x0FFF_FFF8), (1, 0x07FF_FFFF)].iter().chain(links) {
+        let fat = far.entry(2048 + u64::from(u32::from(g.rsvd) + c / 128)).or_insert([0; SECTOR]);
+        fat[c as usize % 128 * 4..][..4].copy_from_slice(&next.to_le_bytes());
+    }
+    for &(dir, slot, first, is_dir) in names {
+        let entry = &mut far.entry(2048 + cluster_sector(&g, dir) as u64).or_insert([0; SECTOR])[slot * 32..][..32];
+        entry[..11].copy_from_slice(format!("N{first:<10}").as_bytes());
+        entry[11] = if is_dir { 0x10 } else { 0x20 };
+        entry[20..22].copy_from_slice(&((first >> 16) as u16).to_le_bytes());
+        entry[26..28].copy_from_slice(&(first as u16).to_le_bytes());
+        entry[28..32].copy_from_slice(&u32::from(!is_dir).to_le_bytes());
+    }
+    drop(far);
+    disk
+}
+
+/// Nine million clusters, more than a megabyte of bits: the tree is walked to its far end, the cluster nobody names is found there, and the
+/// disk is writable.
+///
+/// **Mutant** `fat-check-stops-at-large`.
+#[test]
+fn big_pulled_disk_is_writable() {
+    const FAR: u32 = 8_999_000;
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let links = [(2, EOC), (FAR, EOC), (FAR + 1, EOC), (FAR + 5, EOC)];
+    let disk = pulled_disk(9_000_000, &links, &[(2, 0, FAR, true), (FAR, 0, FAR + 1, false)]);
+    let rep = mount_checked(disk);
+    assert!(rep.unclean && rep.complete && !rep.limited && !rep.read_only, "{rep:?}");
+    assert_eq!((rep.lost_clusters, rep.cross_linked, rep.broken_chains), (1, 0, 0), "{rep:?}");
+    write_file(b"/usb/NEW.TXT", b"on the big disk");
+    assert_eq!(read_file(b"/usb/NEW.TXT").as_deref(), Some(&b"on the big disk"[..]));
+    no_stick();
+}
+
+/// One file of 100,000 clusters in a row: its 782 sectors of FAT come sixteen to a request.
+///
+/// **Mutant** `fat-check-reads-one-by-one`.
+#[test]
+fn check_reads_fat_in_runs() {
+    const LONG: u32 = 100_000;
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    let mut reads = [0; 2];
+    for (n, long) in reads.iter_mut().zip([1, LONG]) {
+        let chain = (3..3 + long).map(|c| (c, if c == 2 + long { EOC } else { c + 1 }));
+        let links: Vec<_> = chain.chain([(2, EOC)]).collect();
+        let disk = pulled_disk(200_000, &links, &[(2, 0, 3, false)]);
+        let rep = mount_checked(disk);
+        *n = disk.reads.load(Ordering::SeqCst);
+        assert!(rep.complete && (rep.lost_clusters, rep.broken_chains) == (0, 0), "{rep:?}");
+        no_stick();
+    }
+    let more = reads[1] - reads[0];
+    assert!((48..60).contains(&more), "{more} requests more for the longer chain");
+}
+
+/// A pulled disk of `regions` times 32,768 clusters, with a file in each of the first `files`.
+fn spread_disk(regions: u32, files: u32) -> &'static Vast {
+    let first = |k: u32| 1000 + k * 32_768;
+    let root = (2..7).map(|c| (c, if c == 6 { EOC } else { c + 1 }));
+    let links: Vec<_> = root.chain((0..files).map(|k| (first(k), EOC))).collect();
+    let names: Vec<_> = (0..files).map(|k| (2 + k / 16, k as usize % 16, first(k), false)).collect();
+    pulled_disk(regions * 32_768, &links, &names)
+}
+
+/// A file in each of 50 regions of the disk, then of 70, where the check may hold bits for fewer than 62: the second one is read-only, with that reason,
+/// and nothing of it is called lost.
+///
+/// **Mutants** `fat-check-takes-the-heap`, `fat-check-calls-unseen-lost`, `fat-check-short-is-damage`.
+#[test]
+fn short_memory_is_read_only() {
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    for (files, fits) in [(50u32, true), (70, false)] {
+        let rep = mount_checked(spread_disk(70, files));
+        assert_eq!((rep.complete, rep.limited, rep.read_only), (fits, !fits, !fits), "{files}: {rep:?}");
+        assert_eq!(fat32::fat32_read_only_on(&usbvol::USB), !fits, "{files}");
+        assert_eq!((rep.lost_clusters, rep.unseen_clusters, rep.cross_linked, rep.broken_chains), (0, 0, 0, 0), "{files}: {rep:?}");
+        assert!(fits || fat32::ReadOnlyWhy::of(&rep).reason().contains("memory"), "{files}");
+        no_stick();
+    }
+}
+
+/// A file whose 400 clusters lie by turns in two places of the FAT, and a directory of 400 sectors: each needs 400 requests. With room for
+/// 100 the check stops, and nothing is repaired; with room for 1000 it ends, and gives the lost cluster back.
+///
+/// **Mutants** `fat-check-chains-without-end`, `fat-check-directories-without-end`.
+#[test]
+fn check_asks_have_an_end() {
+    const LONG: u32 = 400;
+    let _g = serial();
+    fresh_volume();
+    fat32::set_removable_repair(true);
+    for is_dir in [false, true] {
+        let place = |k: u32| if is_dir { 10 + k } else { 10_000 + k % 2 * 50_000 + k };
+        let chain = (0..LONG).map(|k| (place(k), if k + 1 == LONG { EOC } else { place(k + 1) }));
+        let links: Vec<_> = chain.chain([(2, EOC), (150_000, EOC)]).collect();
+        for (spare, fits) in [(100, false), (1000, true)] {
+            no_stick();
+            let disk = pulled_disk(200_000, &links, &[(2, 0, place(0), is_dir)]);
+            if is_dir {
+                let first = 2048 + 32 + 200_002u64.div_ceil(128) + u64::from(place(0)) - 2;
+                let mut far = disk.far.lock().unwrap();
+                for s in 0..u64::from(LONG) { far.insert(first + s, [0xE5; SECTOR]); }
+            }
+            fat32::set_check_asks(Some(spare));
+            let rep = mount_checked(disk);
+            fat32::set_check_asks(None);
+            assert_eq!((rep.complete, rep.limited, rep.read_only), (fits, !fits, !fits), "{is_dir}, {spare}: {rep:?}");
+            assert_eq!((rep.reclaimed, rep.failed()), (u32::from(fits), false), "{is_dir}, {spare}: {rep:?}");
+        }
+    }
+    fat32::set_removable_repair(azos_limits::USB_VOLUME_REPAIR);
+    no_stick();
+}
+
+/// A disk that answers otherwise the second time: `D` has one cluster when its chain is marked, and 900 when it is looked in. The check
+/// looks at the one, and calls the disk damaged.
+///
+/// **Mutant** `fat-check-trusts-the-second-answer`.
+#[test]
+fn changed_answer_buys_no_walk() {
+    const D: u32 = 3;
+    const MORE: u32 = 20_000;
+    let _g = serial();
+    fresh_volume();
+    no_stick();
+    // Files all over the FAT, so that its sector with `D` is not in the cache any more.
+    let files = (1..16u32).map(|k| 40_000 + k * 4096);
+    let more = (MORE..MORE + 900).map(|c| (c, if c == MORE + 899 { EOC } else { c + 1 }));
+    let links: Vec<_> = files.clone().map(|c| (c, EOC)).chain([(2, EOC), (D, EOC)]).chain(more).collect();
+    let names: Vec<_> = [(2, 0, D, true)].into_iter().chain((1..).zip(files).map(|(slot, c)| (2, slot, c, false))).collect();
+    let disk = pulled_disk(200_000, &links, &names);
+    let data = 2048 + 32 + 200_002u64.div_ceil(128) - 2;
+    {
+        let mut far = disk.far.lock().unwrap();
+        far.insert(data + u64::from(D), [0xE5; SECTOR]);
+        for c in MORE..MORE + 900 { far.insert(data + u64::from(c), [0xE5; SECTOR]); }
+    }
+    mount_checked(disk);
+    // The mount reads the FAT's first sector for its flags too, so the disk changes its answer after a first look.
+    let fat = 2048 + 32;
+    let mut then = disk.far.lock().unwrap()[&fat];
+    then[D as usize * 4..][..4].copy_from_slice(&MORE.to_le_bytes());
+    fat32::fat32_cache_invalidate_all_on(&usbvol::USB);
+    disk.later.lock().unwrap().insert(fat, then);
+    let before = disk.reads.load(Ordering::SeqCst);
+    let rep = fat32::fat32_check_on(&usbvol::USB).expect("mounted");
+    assert!(!rep.complete && !rep.limited && rep.failed(), "{rep:?}");
+    let took = disk.reads.load(Ordering::SeqCst) - before;
+    assert!(took < 400, "{took} requests");
+    no_stick();
+}
+
+/// The heap refuses a page of bits, or says that less than a quarter of it would stay free: the check stops there, with the reason.
+///
+/// **Mutants** `fat-set-refusal-is-a-mark`, `fat-check-takes-the-last-quarter`.
+#[test]
+fn heap_refusal_stops_the_check() {
+    const PAGE: usize = 4096;
+    const QUARTER: usize = 128 * 1024;
+    let _g = serial();
+    fresh_volume();
+    let cases = [
+        (0, (usize::MAX, 0), true),
+        (PAGE, (usize::MAX, 0), false),
+        (0, (QUARTER + 3 * PAGE, 0), true),
+        (0, (QUARTER + 3 * PAGE, PAGE), false),
+        (0, (QUARTER + PAGE, 0), false),
+    ];
+    for (refused, (free, falls), fits) in cases {
+        no_stick();
+        let disk = spread_disk(3, 3);
+        azos_mm::kheap::set_free(free, falls);
+        let rep = crate::alloc_peak::refusing(refused, || mount_checked(disk));
+        azos_mm::kheap::set_free(usize::MAX, 0);
+        assert_eq!((rep.complete, rep.limited, rep.read_only), (fits, !fits, !fits), "{refused}, {free}, {falls}: {rep:?}");
+    }
+    no_stick();
+}
+
+/// A check of a disk with 2048 regions holds no more than half the heap, its indexes counted, and nothing once it ends, whole or not.
+///
+/// **Mutants** `fat-check-forgets-its-indexes`, `fat-check-keeps-its-memory`.
+#[test]
+fn check_stays_in_its_share() {
+    let _g = serial();
+    fresh_volume();
+    for (regions, files) in [(70, 5), (2048, 70)] {
+        no_stick();
+        mount_checked(spread_disk(regions, files));
+        let before = crate::alloc_peak::held();
+        crate::alloc_peak::reset();
+        let rep = fat32::fat32_check_on(&usbvol::USB).expect("mounted");
+        assert_eq!(rep.limited, files == 70, "{rep:?}");
+        let most = crate::alloc_peak::most_held() - before;
+        assert!(most <= 257 * 1024, "{regions}: {most}");
+        // The captured console grows a little.
+        assert!(crate::alloc_peak::held() - before < 4096, "{regions}");
+    }
+    no_stick();
+}
+
 /// The FAT[1] "shut down cleanly" bit of the stick's volume (first FAT copy).
-fn clean_bit(img: &[u8]) -> bool {
+pub(super) fn clean_bit(img: &[u8]) -> bool {
     let fat = (2048 + Geom::default().rsvd as usize) * SECTOR;
     u32::from_le_bytes(img[fat + 4..fat + 8].try_into().unwrap()) & 0x0800_0000 != 0
 }
 
-fn write_file(path: &[u8], data: &[u8]) {
+pub(super) fn write_file(path: &[u8], data: &[u8]) {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, path, vfs::O_WRONLY | vfs::O_CREAT | vfs::O_TRUNC);
     assert!(fd >= 0, "create {:?}", std::str::from_utf8(path));
@@ -170,7 +425,7 @@ fn write_file(path: &[u8], data: &[u8]) {
     assert_eq!(vfs::vfs_close(&mut t, fd), 0);
 }
 
-fn read_file(path: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     let mut t = vfs::ScratchFds::new();
     let fd = vfs::vfs_open(&mut t, path, vfs::O_RDONLY);
     if fd < 0 {
@@ -183,7 +438,7 @@ fn read_file(path: &[u8]) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn no_stick() {
+pub(super) fn no_stick() {
     usbvol::unplugged();
     assert!(!usbvol::mounted());
 }
@@ -419,7 +674,7 @@ fn a_stick_without_a_fat32_volume_is_not_mounted() {
     no_stick();
 }
 
-fn fat_entry(img: &[u8], cluster: usize) -> u32 {
+pub(super) fn fat_entry(img: &[u8], cluster: usize) -> u32 {
     let at = (2048 + Geom::default().rsvd as usize) * SECTOR + cluster * 4;
     u32::from_le_bytes(img[at..at + 4].try_into().unwrap()) & 0x0FFF_FFFF
 }
@@ -446,8 +701,7 @@ fn a_dirty_stick_is_checked_but_repaired_only_when_the_option_is_on() {
     for repair in [false, true] {
         fat32::set_removable_repair(repair);
         let stick = Stick::leak(dirty_stick_with_a_lost_cluster());
-        assert!(usbvol::mount(stick, AT).is_ok());
-        let rep = fat32::fat32_mount_report_on(&usbvol::USB);
+        let rep = mount_checked(stick);
         assert!(rep.checked && rep.unclean, "the dirty stick was checked");
         assert_eq!(rep.lost_clusters, 1);
         let held = fat_entry(&stick.image(), 9) != 0;
@@ -469,8 +723,7 @@ fn unreclaimed_stick_stays_dirty() {
     for repair in [false, true] {
         fat32::set_removable_repair(repair);
         let stick = Stick::leak(dirty_stick_with_a_lost_cluster());
-        assert!(usbvol::mount(stick, AT).is_ok());
-        assert!(!fat32::fat32_read_only_on(&usbvol::USB), "a leak is no damage");
+        assert!(!mount_checked(stick).read_only, "a leak is no damage");
         write_file(b"/usb/KEPT.TXT", b"all of it");
         assert_eq!(usbvol::eject(), Some(Ok(if repair { Ejected::Clean } else { Ejected::Dirty })), "option {repair}");
         assert!(stick.image().windows(9).any(|w| w == b"all of it"));

@@ -4,7 +4,7 @@
 """Licence and pin lint of the third-party trees and of our own files beside them.
 
 The project is "Apache-2.0 OR GPL-2.0-only". The rule this keeps: no source of
-another licence outside `third_party/` (and the relibc patch), so nothing
+another licence outside `third_party/`, so nothing
 GPL-only reaches the kernel or an image by accident.
 
     python3 tools/lint/third_party_lint.py              # the tracked tree
@@ -21,13 +21,7 @@ judged):
       against Linux headers is GPL-2.0-only, bar a user
       program's uapi `<linux/futex.h>`;
   T5  `third_party/linux` is named only by the files allowed to (T5_ALLOWED),
-      none of which compiles it into an image;
-  T6  MIT is accepted in exactly one place: userspace/lib/relibc-azos/patches/,
-      the patch against relibc (Redox's libc, MIT, pinned as
-      third_party/relibc). A patch file carries lines of the MIT tree it
-      patches, so it is MIT (every SPDX line there says exactly `MIT`, and
-      every file has one); an MIT line anywhere else fails T2. The overlay
-      beside it (our own platform code) stays Apache-2.0 OR GPL-2.0-only.
+      none of which compiles it into an image.
 
 Pin rules (`--pin`), over every third-party tree (.gitmodules; the gitlink in
 the index is the pin, tools/build/third_party_fetch.sh checks it out):
@@ -39,9 +33,7 @@ the index is the pin, tools/build/third_party_fetch.sh checks it out):
   P3  a checked-out tree has no local change (zero patches);
   P5  a checked-out tree with a `tag` has that tag, and it peels to the gitlink.
 (No P4: the Linux tag is recorded in .gitmodules alone, with no Kconfig copy.)
-relibc (MIT): its checkout's LICENSE is the MIT text (R2),
-LICENSES/MIT.txt exists (R3) and NOTICE names relibc (R4). lvgl (MIT): its
-checkout's LICENCE.txt is the MIT text (R5).
+  R5  lvgl (MIT): its checkout's LICENCE.txt is the MIT text.
 """
 
 import os
@@ -54,7 +46,6 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 ROOT = azos_tools.ROOT
 
-MIT_DIRS = ("userspace/lib/relibc-azos/patches/",)
 C_EXT = (".c", ".h", ".S", ".s", ".cc", ".cpp")
 # A header line: a comment leader, then the tag. Only the first lines of a
 # file are a header (REUSE convention); a later match is text ABOUT a tag
@@ -104,13 +95,6 @@ def check_tree(root, files):
         ids = [m.group(1).strip().strip('"') for m in SPDX_RE.finditer(head)]
         # The SPDX tool's own template line is not an identifier.
         ids = [i for i in ids if "{" not in i]
-        if rel.startswith(MIT_DIRS):
-            if not ids:
-                errs.append(f"T6 {rel}: no SPDX line (the relibc patch is MIT)")
-            for i in ids:
-                if i != "MIT":
-                    errs.append(f"T6 {rel}: SPDX '{i}' in the relibc patch (must be MIT)")
-            continue
         for i in ids:
             if "Apache-2.0" not in re.split(r"[\s()]+", i):
                 errs.append(f"T2 {rel}: SPDX '{i}' outside third_party/ offers no Apache-2.0")
@@ -180,8 +164,6 @@ def check_pin(root, require_checkout=False):
             if peeled != link:
                 errs.append(f"P5 {name}: tag {tag} is {peeled or 'absent'} in the checkout, gitlink {link}"
                             f" (run tools/build/third_party_fetch.sh {name[len('third_party/'):]})")
-        if name == "third_party/relibc" and not read(sub, "LICENSE").lstrip().startswith(b"MIT License"):
-            errs.append("R2 the relibc checkout's LICENSE is not the MIT text")
         if name == "third_party/lvgl" and not read(sub, "LICENCE.txt").lstrip().startswith(b"MIT licence"):
             errs.append("R5 the lvgl checkout's LICENCE.txt is not the MIT text")
     for path in sorted(set(links) - set(mods)):
@@ -190,11 +172,6 @@ def check_pin(root, require_checkout=False):
         tag = mods["third_party/linux"].get("tag")
         if not tag:
             errs.append("P0 third_party/linux has no tag (the pinned release)")
-    if "third_party/relibc" in mods:
-        if not os.path.isfile(os.path.join(root, "LICENSES", "MIT.txt")):
-            errs.append("R3 LICENSES/MIT.txt is missing (the REUSE licence text for relibc)")
-        if b"relibc" not in read(root, "NOTICE"):
-            errs.append("R4 NOTICE does not name relibc (MIT asks for the notice to travel with the library)")
     return errs, notes
 
 
@@ -209,22 +186,16 @@ def self_test():
             with open(p, "w") as f:
                 f.write(text)
         ok_hdr = "// SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"
-        w("userspace/lib/relibc-azos/patches/0001.patch", "# SPDX-License-Identifier: MIT\n")
-        w("userspace/lib/relibc-azos/src/lib.rs", ok_hdr)
         w("crates/x/src/lib.rs", ok_hdr)
-        clean = ["crates/x/src/lib.rs", "userspace/lib/relibc-azos/patches/0001.patch",
-                 "userspace/lib/relibc-azos/src/lib.rs"]
+        clean = ["crates/x/src/lib.rs"]
         if check_tree(td, clean):
             failures.append(f"clean tree flagged: {check_tree(td, clean)}")
         for rule, rel, text in (
             ("T2", "crates/x/src/gpl.rs", "// SPDX-License-Identifier: GPL-2.0-only\n"),
-            # MIT is accepted in the relibc patch and nowhere else.
             ("T2", "crates/x/src/mit.rs", "// SPDX-License-Identifier: MIT\n"),
-            ("T2", "userspace/lib/relibc-azos/src/mit.rs", "// SPDX-License-Identifier: MIT\n"),
+            ("T2", "userspace/lib/x/patches/0001.patch", "# SPDX-License-Identifier: MIT\n"),
             ("T3", "userspace/tests/x/a.c", ok_hdr + "#include <linux/module.h>\n"),
             ("T5", "Makefile.x", "CFLAGS += -Ithird_party/linux/include\n"),
-            ("T6", "userspace/lib/relibc-azos/patches/0002.patch", "# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only\n"),
-            ("T6", "userspace/lib/relibc-azos/patches/0003.patch", "no header\n"),
         ):
             w(rel, text)
             errs = check_tree(td, clean + [rel])
@@ -235,7 +206,7 @@ def self_test():
 
 def pin_self_test():
     """Canary for the P and R rules: a throwaway superproject with a Linux and
-    a relibc gitlink, both checked out, passes; each mutation (one per rule)
+    an LVGL gitlink, both checked out, passes; each mutation (one per rule)
     must be reported, and the clean tree must pass again after it."""
     failures = []
     with tempfile.TemporaryDirectory() as td:
@@ -248,7 +219,7 @@ def pin_self_test():
             return subprocess.run(["git", "-C", path, "-c", "user.name=t", "-c", "user.email=t@t", *a],
                                   capture_output=True, text=True, check=True).stdout.strip()
         heads = {}
-        for name, lic in (("linux", "GPL-2.0\n"), ("relibc", "MIT License\n"), ("lvgl", "MIT licence\n")):
+        for name, lic in (("linux", "GPL-2.0\n"), ("lvgl", "MIT licence\n")):
             sub = os.path.join(td, "third_party", name)
             os.makedirs(sub)
             git(sub, "init", "-q")
@@ -259,22 +230,19 @@ def pin_self_test():
             heads[name] = git(sub, "rev-parse", "HEAD")
         git(os.path.join(td, "third_party", "linux"), "tag", "v1.0")
         git(td, "init", "-q")
-        def gitmodules(linux_extra="\ttag = v1.0\n", relibc_update="none"):
+        def gitmodules(linux_extra="\ttag = v1.0\n", lvgl_update="none"):
             w(".gitmodules",
               '[submodule "third_party/linux"]\n\tpath = third_party/linux\n\turl = https://x/linux\n'
               f'\tshallow = true\n\tupdate = none\n{linux_extra}'
-              '[submodule "third_party/relibc"]\n\tpath = third_party/relibc\n\turl = https://x/relibc\n'
-              f'\tshallow = true\n\tupdate = {relibc_update}\n'
               '[submodule "third_party/lvgl"]\n\tpath = third_party/lvgl\n\turl = https://x/lvgl\n'
-              '\tshallow = true\n\tupdate = none\n')
+              f'\tshallow = true\n\tupdate = {lvgl_update}\n')
         def links(linux=None):
-            for name in ("linux", "relibc", "lvgl"):
+            for name in ("linux", "lvgl"):
                 git(td, "update-index", "--add", "--cacheinfo",
                     f"160000,{(linux if name == 'linux' and linux else heads[name])},third_party/{name}")
         def reset():
             gitmodules(); links()
-            w("LICENSES/MIT.txt", "MIT License\n"); w("NOTICE", "relibc is MIT\n")
-            w("third_party/relibc/LICENSE", "MIT License\n"); w("third_party/linux/LICENSE", "GPL-2.0\n")
+            w("third_party/linux/LICENSE", "GPL-2.0\n")
             w("third_party/lvgl/LICENCE.txt", "MIT licence\n")
             git(td, "update-index", "--force-remove", "third_party/extra")
         reset()
@@ -283,16 +251,13 @@ def pin_self_test():
             failures.append(f"clean pin tree flagged: {errs} {notes}")
         other = "b" * 40
         for rule, mutate in (
-            ("P0", lambda: gitmodules(relibc_update="checkout")),
+            ("P0", lambda: gitmodules(lvgl_update="checkout")),
             ("P0", lambda: gitmodules(linux_extra="")),
-            ("P1", lambda: git(td, "update-index", "--force-remove", "third_party/relibc")),
+            ("P1", lambda: git(td, "update-index", "--force-remove", "third_party/lvgl")),
             ("P1", lambda: git(td, "update-index", "--add", "--cacheinfo", f"160000,{other},third_party/extra")),
             ("P2", lambda: links(linux=other)),
             ("P3", lambda: w("third_party/linux/LICENSE", "patched\n")),
             ("P5", lambda: gitmodules(linux_extra="\ttag = v9.9\n")),
-            ("R2", lambda: w("third_party/relibc/LICENSE", "GNU GENERAL PUBLIC LICENSE\n")),
-            ("R3", lambda: os.remove(os.path.join(td, "LICENSES/MIT.txt"))),
-            ("R4", lambda: w("NOTICE", "nothing here\n")),
             ("R5", lambda: w("third_party/lvgl/LICENCE.txt", "GNU GENERAL PUBLIC LICENSE\n")),
         ):
             reset()
@@ -316,7 +281,7 @@ def main(argv):
         f = self_test()
         for x in f:
             print("third_party_lint self-test:", x)
-        print("third_party_lint self-test:", "FAIL" if f else "every rule bites (T2, T3, T5, T6, P0-P3, P5, R2-R5)")
+        print("third_party_lint self-test:", "FAIL" if f else "every rule bites (T2, T3, T5, P0-P3, P5, R5)")
         return 1 if f else 0
     if "--pin" in argv:
         errs, notes = check_pin(ROOT, "--require-checkout" in argv)

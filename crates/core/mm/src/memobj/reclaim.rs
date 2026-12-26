@@ -38,25 +38,19 @@ pub fn memobj_set_volatile_ref(tid: u32, r: u32, volatile: bool) -> Result<bool,
     Ok(false)
 }
 
-/// May reclaim take this object's frames now? `mem_locked` answers whether a
-/// Domain key is on a `mem = "locked"` row. Frames a gone clone shared are
-/// sole again first.
-fn purgeable(o: &mut MemObj, mem_locked: fn(u32) -> bool) -> bool {
+/// May reclaim take this object's frames now, if no clone shares them? `mem_locked` answers whether a
+/// Domain key is on a `mem = "locked"` row.
+fn purgeable(o: &MemObj, mem_locked: fn(u32) -> bool) -> bool {
     // Canaries: `memobj-purge-held-canary` takes an object in use too;
     // `memobj-purge-kernel-held-canary`: the kernel's own reference
     // (`memobj_frames_pin`: direct-map addresses of the frames; a guest's RAM)
     // does not stop the purge; `memobj-purge-locked-canary`: a `mem = "locked"`
     // Domain's object is taken like any other. Check the cheap fields before scanning tasks.
-    if !o.active || o.attrs & ATTR_VOLATILE == 0
-        || !(o.purge == PurgeState::Volatile || (cfg!(feature = "memobj-purge-held-canary") && o.purge == PurgeState::Held))
-        || any_pinned(o)
-        || (o.holders.iter().any(|h| h.refs > 0 && h.key == MEMOBJ_KERNEL_OWNER) && !cfg!(feature = "memobj-purge-kernel-held-canary"))
-        || (o.charge_key != 0 && !cfg!(feature = "memobj-purge-locked-canary") && mem_locked(o.charge_key))
-    {
-        return false;
-    }
-    reclaim_sole_frames(o);
-    !o.pages.any(Mark::Cow)
+    o.active && o.attrs & ATTR_VOLATILE != 0
+        && (o.purge == PurgeState::Volatile || (cfg!(feature = "memobj-purge-held-canary") && o.purge == PurgeState::Held))
+        && !any_pinned(o)
+        && (cfg!(feature = "memobj-purge-kernel-held-canary") || !o.holders.iter().any(|h| h.refs > 0 && h.key == MEMOBJ_KERNEL_OWNER))
+        && (o.charge_key == 0 || cfg!(feature = "memobj-purge-locked-canary") || !mem_locked(o.charge_key))
 }
 
 /// Take the frames of volatile object `o`: unmap it from every holder, take the
@@ -94,12 +88,19 @@ fn purge_locked(o: &mut MemObj) -> (u32, usize, Reclaim) {
 /// One `Rule::Purge` record per object, lock not held. An object goes whole, so
 /// the answer may pass `max_pages` by less than one object.
 pub fn memobj_purge_volatile(max_pages: usize, mem_locked: fn(u32) -> bool) -> usize {
-    let mut freed = 0usize;
-    let mut from = 0usize;
+    let (mut freed, mut from, mut settle) = (0, 0, Settle::new());
     while freed < max_pages {
         let mut regions = MEMOBJS.lock();
-        let Some(i) = (from..regions.len()).find(|&i| purgeable(&mut regions[i], mem_locked)) else { break };
+        let Some(i) = (from..regions.len()).find(|&i| purgeable(&regions[i], mem_locked)) else { break };
+        from = i;
+        if settle.more(&mut regions[i]) {
+            let_go(regions);
+            continue;
+        }
         from = i + 1;
+        if regions[i].pages.any(Mark::Cow) {
+            continue;
+        }
         let (key, pages, frames) = purge_locked(&mut regions[i]);
         drop(regions);
         frames.free();
@@ -120,28 +121,23 @@ pub fn container_ident(container: u64) -> Option<u32> {
     (container & 1 == 1).then_some((container >> 1) as u32)
 }
 
-/// Charged to `key`, Anon, opted in, and no holder pins its memory. The stable
-/// half of eligibility; [`swap_ready`] is the half that changes.
+/// Charged to `key`, Anon, opted in, shared with no clone, and no holder pins its memory. The stable
+/// half of eligibility, asked once the marks are settled ([`Settle`]); [`swap_ready`] is the half that changes.
 ///
 /// Canary `swappable-ignored-canary`: the attribute is not read, so a plain
 /// object is taken like an opted-in one. Canary `object-mapper-pin-canary`:
 /// only the object's owner is asked whether its memory is pinned, not each
 /// mapper.
-pub(super) fn swap_candidate(o: &mut MemObj, key: u32) -> bool {
-    swap_eligible(o, key) && pinning_holder(o).is_none()
+pub(super) fn swap_candidate(o: &MemObj, key: u32) -> bool {
+    swap_eligible(o, key) && !o.pages.any(Mark::Cow) && pinning_holder(o).is_none()
 }
 
 /// The object is the storm's by owner, kind and opt-in, whoever maps it.
-fn swap_eligible(o: &mut MemObj, key: u32) -> bool {
+fn swap_eligible(o: &MemObj, key: u32) -> bool {
     let opted = o.attrs & ATTR_SWAPPABLE != 0 || cfg!(feature = "swappable-ignored-canary");
-    if !o.active || key == 0 || o.charge_key != key || o.kind != MemKind::Anon || !opted
-        || o.attrs & ATTR_VOLATILE != 0
-        || (o.attrs & ATTR_NO_KERNEL_MAP != 0 && !cfg!(feature = "swap-opaque-canary"))
-    {
-        return false;
-    }
-    reclaim_sole_frames(o);
-    !o.pages.any(Mark::Cow)
+    o.active && key != 0 && o.charge_key == key && o.kind == MemKind::Anon && opted
+        && o.attrs & ATTR_VOLATILE == 0
+        && (o.attrs & ATTR_NO_KERNEL_MAP == 0 || cfg!(feature = "swap-opaque-canary"))
 }
 
 /// A holder that keeps the object's memory in place: the kernel
@@ -189,13 +185,25 @@ pub struct AgedObject {
 /// pages, and pages mappers used since the last pass. `harvest` runs under the
 /// table lock. `None` when no object is left.
 pub fn memobj_age_next(key: u32, from: usize, harvest: &dyn Fn(usize, usize, usize) -> u64) -> Option<AgedObject> {
-    let mut regions = MEMOBJS.lock();
     // A place in the walk: the slot, and the run in the object there.
     const RUNS: usize = MAX_MEMOBJ_PAGES.div_ceil(RUN);
-    let (i, k) = (from / RUNS..regions.len()).find_map(|i| {
-        let k = if i == from / RUNS { from % RUNS } else { 0 };
-        (k * RUN < regions[i].page_count && swap_candidate(&mut regions[i], key)).then_some((i, k))
-    })?;
+    let (mut from, mut settle) = (from, Settle::new());
+    let (regions, i, k) = loop {
+        let mut regions = MEMOBJS.lock();
+        let (i, k) = (from / RUNS..regions.len()).find_map(|i| {
+            let k = if i == from / RUNS { from % RUNS } else { 0 };
+            (k * RUN < regions[i].page_count && swap_eligible(&regions[i], key)).then_some((i, k))
+        })?;
+        from = i * RUNS + k;
+        if settle.more(&mut regions[i]) {
+            let_go(regions);
+            continue;
+        }
+        if swap_candidate(&regions[i], key) {
+            break (regions, i, k);
+        }
+        from = (i + 1) * RUNS;
+    };
     let o = &regions[i];
     let resident = o.pages.bits(Mark::Resident, k) & !o.pages.bits(Mark::Transit, k);
     let mut accessed = 0u64;
@@ -212,18 +220,16 @@ pub fn memobj_age_next(key: u32, from: usize, harvest: &dyn Fn(usize, usize, usi
 /// ask for pages? For the age table's walk, which keeps Domains apart.
 pub fn memobj_swap_owned(container: u64, key: u32) -> bool {
     let Some(r) = container_ident(container) else { return false };
-    let mut regions = MEMOBJS.lock();
-    live_index(&regions, r).is_ok_and(|i| swap_candidate(&mut regions[i], key))
+    lock_settled(r, |o| swap_eligible(o, key)).is_ok_and(|(regions, i)| swap_candidate(&regions[i], key))
 }
 
 /// Take page `idx` of `ident` out of every mapping for Domain `key`'s storm.
 /// The frame is the caller's and the page is in transit. Otherwise nothing
 /// moves: not the storm's, something in flight ([`swap_ready`]), or not resident.
 pub fn memobj_swap_take(ident: u32, idx: usize, key: u32) -> Take {
-    let mut regions = MEMOBJS.lock();
-    let Ok(i) = live_index(&regions, ident) else { return Take::Not };
+    let Ok((mut regions, i)) = lock_settled(ident, |o| swap_eligible(o, key)) else { return Take::Not };
     let o = &mut regions[i];
-    if idx >= o.page_count || !swap_eligible(o, key) {
+    if idx >= o.page_count || !swap_eligible(o, key) || o.pages.any(Mark::Cow) {
         return Take::Not;
     }
     if let Some(mapper) = pinning_holder(o) {

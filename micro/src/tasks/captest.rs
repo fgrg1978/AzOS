@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The ABI cases are `userspace/tests/captest/src/abi_cases.rs`, compiled against this kernel's `ecall`.
 
-use azos_abi::syscall_nr::{CAP_INFO_LAUNCH, CAP_INFO_LOOKUP, SYS_CAP_CLOSE, SYS_CAP_INFO, SYS_IPC_CALL, SYS_IPC_REPLY, SYS_SPAWN_EX};
+use azos_abi::call_error::word_of;
+use azos_abi::syscall_nr::{SYS_IPC_REPLY, SYS_SPAWN_EX};
 use azos_micro::kernel::{StartInfo, REGION_CONTIG, REGION_PHYS};
 
 use azos_libsys as sys;
@@ -20,22 +21,19 @@ impl abi_cases::Env for Run {
     const NO_EXCHANGE: isize = -(azos_abi::error::Status::Over as isize);
 
     fn close_typed(&mut self, handle: usize) -> isize {
-        // SAFETY: a handle word, which the kernel checks.
-        unsafe { sys::syscall(SYS_CAP_CLOSE, [handle, 0, 0, 0, 0, 0]) }
+        word_of(sys::caps::close(handle))
     }
 
     fn cap_lookup(&mut self, kind: usize, resource: usize) -> isize {
-        // SAFETY: a lookup's words are numbers.
-        unsafe { sys::syscall(SYS_CAP_INFO, [0, CAP_INFO_LOOKUP as usize, kind, resource, 0, 0]) }
+        word_of(sys::caps::lookup_kind(kind as u8, resource as u32))
     }
 
     fn fast_call(&mut self, endpoint: usize, w: [usize; 4]) -> isize {
-        // SAFETY: the register form carries words only.
-        unsafe { sys::syscall(SYS_IPC_CALL, [endpoint, 0, w[0], w[1], w[2], w[3]]) }
+        word_of(sys::fast_ipc_call_ep_status(endpoint, w).map(|_| ()))
     }
 
     fn fast_reply(&mut self, handle: usize, w: [usize; 4]) -> isize {
-        // SAFETY: as `fast_call`.
+        // SAFETY: the register form carries words only.
         unsafe { sys::syscall(SYS_IPC_REPLY, [handle, 0, w[0], w[1], w[2], w[3]]) }
     }
 
@@ -130,8 +128,7 @@ pub extern "C" fn main(_region: usize, info: usize) -> ! {
     // Spawn under the launch capabilities of the row, named by handle: one
     // task that works, one that is refused by the PMP. A row no capability
     // covers has no handle to name, and a spawn naming none is refused.
-    // SAFETY: the call reads `name`, borrowed for it.
-    let launch = |name: &[u8]| unsafe { sys::syscall(SYS_CAP_INFO, [name.as_ptr() as usize, CAP_INFO_LAUNCH as usize, name.len(), 0, 0, 0]) };
+    let launch = |name: &[u8]| word_of(sys::caps::launch(name).map(|l| l.raw()));
     // SAFETY: a spawn with no request block takes a handle word.
     let spawn = |launch: usize| unsafe { sys::syscall(SYS_SPAWN_EX, [launch, 0, 0, 0, 0, 0]) };
     let rc = spawn(launch(b"SPAWNEE.ELF").max(0) as usize);

@@ -36,40 +36,11 @@ pub struct IoRingState {
     /// interrupts off for milliseconds and is a control-loop jitter source in
     /// its own right. So the submit path copies `phys_addr` out and drops the
     /// lock — which reopens `io_ring_destroy` freeing the page under it. This
-    /// flag closes that window: destroy refuses while a pass is in flight.
+    /// flag keeps the backing pages live until the pass releases its claim.
     pub in_flight: bool,
-    /// `true` when the owning task died while a submit pass held an in-flight
-    /// claim: the slot is already `active = false` (so no *new* claim can
-    /// start) but its page is still being dereferenced and must not be freed
-    /// until [`Claim::release`] closes the claim.
-    ///
-    /// **WHY (IPC-3):** the task-exit hook must not spin waiting for the
-    /// submit pass, and it must not free the page under it either — that is
-    /// precisely the use-after-free `in_flight` was introduced to prevent.
-    /// Deferring the free to the claim's own exit point is the only place
-    /// where "the pass is definitely finished" is known, and `Claim::release`
-    /// already holds the table lock there.
-    ///
-    /// **Verified true, not just asserted.** Every
-    /// transition of `active`/`in_flight`/`orphaned` runs under
-    /// `IO_RINGS.lock_irqsave()`, and there are exactly four call sites:
-    /// `claim_ring`'s `if !state.active || state.in_flight { return None; }`
-    /// refuses to hand out `phys_addr` a second time; `io_ring_destroy` and
-    /// `io_ring_release_all` both re-check `state.in_flight` under the same
-    /// lock before touching `phys_addr`, and the latter *defers* — setting
-    /// `orphaned` instead of freeing — exactly when it finds the flag set;
-    /// `Claim::release` is the only place that clears `in_flight` and the only
-    /// place that acts on `orphaned`, and it does both under the lock too.
-    /// `io_ring_create` reads `orphaned` under the same lock and takes a slot
-    /// only when it is neither `active` nor `orphaned`, so an orphan's slot
-    /// and page are not handed to a new ring before `Claim::release` has run.
-    /// Because all four are mutually exclusive on the same lock, "no *new*
-    /// claim can start" and "the page is freed at most once, by whichever
-    /// call observes the pass ending" both hold by construction, not by
-    /// convention. `io_ring_submit` is the only kernel caller of
-    /// `claim_ring`, and it pairs it with `Claim::release` on every exit path
-    /// (the `#[test] a_ring_orphaned_mid_pass_accepts_no_new_claim` test in io_ring/tests.rs
-    /// exercises the deferred-free arm directly).
+    /// Closed to new claims, by its owner or the owner's exit. [`finish_orphan`] gives the page and the slot back once
+    /// the owner's unmap and the pass that holds the claim are both over, whichever ends last. Every change of
+    /// `active`, `in_flight` and `orphaned` is made under the table lock.
     pub orphaned: bool,
     /// Generation of the ring in this slot: stamped by
     /// `io_ring_create`, 0 once the slot is reusable.
@@ -105,8 +76,8 @@ pub struct IoRingState {
     pub sqpoll_idle_ms: u32,
     /// The page was charged to `owner_task`'s budget at create.
     pub charged: bool,
-    /// The Domain the page and the entry were charged to at create (valid with
-    /// `charged`): what is given back, whatever has become of the owner's task
+    /// The Domain the ring was made for, and with `charged` the page and the
+    /// entry charged to: what is given back, whatever has become of the owner's task
     /// slot by then (a ring caught in flight is freed after the owner exited).
     pub charge_key: u32,
     /// Pages of the run at `phys_addr`: what a free gives back and the owner was charged.
@@ -180,6 +151,8 @@ pub(super) struct IoRingTable {
     next_gen: [u32; MAX_IO_RINGS],
     /// Bumped when the slot wraps. With the generation it names one incarnation, which a rollback needs after a wrap.
     pub(super) epoch: [u32; MAX_IO_RINGS],
+    /// `(from, to)` while a [`RingsJoin`] lives: a ring made in the Domain `from` is charged to `to`.
+    joined: (u32, u32),
 }
 
 impl core::ops::Deref for IoRingTable {
@@ -199,26 +172,33 @@ pub(super) static IO_RINGS: SpinLock<IoRingTable> = SpinLock::new(IoRingTable {
     rings: [EMPTY_RING; MAX_IO_RINGS],
     next_gen: [1u32; MAX_IO_RINGS],
     epoch: [0u32; MAX_IO_RINGS],
+    joined: (0, 0),
 });
 
-/// What a vacated slot leaves for after the table lock is dropped: the worker
-/// has block requests to drain, and the objects its registered buffers pinned
-/// to give back. The pins cannot be given back under the table lock: that
+/// What a vacated slot leaves for after the table lock is dropped: its pages,
+/// which a large ring has many of, the worker's block requests to drain, and
+/// the objects its registered buffers pinned to give back. The pins cannot be given back under the table lock: that
 /// takes the object table's lock, whose holders may be waiting on an interrupt
 /// (a revoke that unmaps on every hart) this hart, with interrupts off, would
 /// never take.
+#[must_use = "the ring's pages are freed by `finish`"]
 pub(super) struct Drain {
+    /// Where the ring's pages are and how many; 0 for none.
+    pages: (usize, u32),
     blocks: bool,
     /// The object and the Domain of each ([`PinnedBuf`]).
     pins: [(u32, u32); RING_MAX_REGBUFS],
 }
 
 impl Drain {
-    pub(super) const NONE: Self = Self { blocks: false, pins: [(0, 0); RING_MAX_REGBUFS] };
+    pub(super) const NONE: Self = Self { pages: (0, 0), blocks: false, pins: [(0, 0); RING_MAX_REGBUFS] };
 
-    /// Give the pins back and wake the worker if it has requests to drain.
-    /// No table lock held.
+    /// Free the pages, give the pins back and wake the worker if it has requests
+    /// to drain. No table lock held.
     pub(super) fn finish(self) {
+        if self.pages.1 != 0 {
+            free_ring(self.pages.0, self.pages.1);
+        }
         if let Some(ops) = ops_table() {
             for (r, holder) in self.pins {
                 if r != 0 {
@@ -235,7 +215,7 @@ impl Drain {
 /// Slot `i` is being vacated: the worker's hand-off and flush flags end with it, and its parked block entries will never be asked for
 /// their answer, so the requests they name go to the worker to drain
 /// ([`IoRingOps::block_orphan`]) and the set is emptied; its registered buffers
-/// are emptied too, their pins left in the result for [`Drain::finish`].
+/// are emptied too, their pins and the ring's pages left in the result for [`Drain::finish`].
 ///
 /// A request that is queued or in the device keeps a slot of the block request
 /// layer until somebody collects it; a ring that dies with one would hold it
@@ -252,12 +232,15 @@ pub(super) fn vacate_resources(state: &mut IoRingState) -> Drain {
         VACATE_GAP.run(true);
         HANDOFF[i].store(false, Ordering::SeqCst);
         HANDOFF_TAIL[i].store(0, Ordering::SeqCst);
+        WAITED[i].store(0, Ordering::Relaxed);
         FLUSH_PARKED[i].store(false, Ordering::SeqCst);
         set_child_waiter(i, 0);
         CHILD_ENDED[i].store(false, Ordering::SeqCst);
     }
     let mut out = Drain::NONE;
+    let pages = (state.phys_addr, state.pages);
     let Some((parked, regs)) = idle_sets(state) else { return out };
+    out.pages = pages;
     // Canary `ioring-regbuf-leak-canary`: the pins are forgotten with the slot.
     if !cfg!(feature = "ioring-regbuf-leak-canary") {
         for (pin, b) in out.pins.iter_mut().zip(regs.e.iter()) {
@@ -294,24 +277,32 @@ pub(super) fn vacate_resources(state: &mut IoRingState) -> Drain {
 /// the machine out.
 pub const MAX_IO_RINGS_PER_TASK: usize = MAX_IO_RINGS / 2;
 
+/// Places of the ring table only a program that owns no ring may take, and the kernel (Kconfig `IORING_RESERVED_SLOTS`).
+pub const IO_RINGS_RESERVED: usize = azos_limits::IORING_RESERVED_SLOTS;
+
 /// Allocate a new io_ring. Returns (ring_id, phys_addr) or None.
 ///
 /// A slot that [`io_ring_release_all`] left `orphaned` is not free. A task that
 /// dies with N rings in flight keeps those N slots out of the `MAX_IO_RINGS`
 /// pool until their submit passes end, when [`Claim::release`] frees each slot
-/// and its page. Such slots count against no task's `MAX_IO_RINGS_PER_TASK`.
+/// and its page. A ring its owner closed under a pass counts against the owner until then.
 pub fn io_ring_create(owner_task: usize) -> Option<(u32, usize)> {
-    create_core(owner_task, &RING_GEOMETRY).map(|(r, phys, _)| (LAYOUT.idx(r), phys))
+    create_core(owner_task, &RING_GEOMETRY).ok().map(|(r, phys, _)| (LAYOUT.idx(r), phys))
 }
 
 /// [`io_ring_create`], answering the packed `(index, generation)` reference of
 /// the new ring (the value a `Cap<IoRing>` stores) and its page.
 pub fn io_ring_create_ref(owner_task: usize) -> Option<(u32, usize)> {
-    create_core(owner_task, &RING_GEOMETRY).map(|(r, phys, _)| (r, phys))
+    create_core(owner_task, &RING_GEOMETRY).ok().map(|(r, phys, _)| (r, phys))
 }
 
-/// Give a ring's run back. Nobody holds its claim.
-pub(super) fn free_ring(phys: usize, pages: u32) {
+#[cfg(test)]
+pub(super) static FREE_GAP: crate::port_link::TestHook = crate::port_link::TestHook::new();
+
+/// Give a ring's run back. No slot names it.
+fn free_ring(phys: usize, pages: u32) {
+    #[cfg(test)]
+    FREE_GAP.run(true);
     let at = azos_mm::addr::PhysAddr::new(phys);
     match pages {
         1 => azos_mm::pmm::free_page(at),
@@ -319,7 +310,8 @@ pub(super) fn free_ring(phys: usize, pages: u32) {
     }
 }
 
-/// The create body: `(packed reference, phys, wrap epoch)`.
+/// The create body: `(packed reference, phys, wrap epoch)`. `Full` when the table has no place for the owner, `NoMem` when the
+/// pages or their charge are refused.
 ///
 /// **Per-slot generation, swept only at its own index.**
 /// Each slot's generation is its own
@@ -331,28 +323,19 @@ pub(super) fn free_ring(phys: usize, pages: u32) {
 /// to `1`, and retries; a create during the brief sweep window that lands on
 /// a DIFFERENT free slot is unaffected. Must not be called with a cap-table
 /// lock held.
-pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Option<(u32, usize, u32)> {
+pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Result<(u32, usize, u32), IoRingCapError> {
     let pages = ring_pages(geo) as u32;
     // The ring's pages count against its creator's budget when
     // the creator is the calling process; freeing it gives the charge back
     // (`uncharge_owner`).
     let charged = azos_sched::current_proc_tid() as usize == owner_task;
-    let mut charge_key = 0;
-    if charged {
-        match charge_ring(owner_task, pages) {
-            Some(k) => charge_key = k,
-            None => return None,
-        }
-    }
     // One run, so the kernel reaches the arrays through one address.
     let page = match azos_mm::pmm::alloc_run_zone(azos_mm::zone::Zone::Ring, pages as usize) {
         Ok(p) => p,
-        Err(_) => {
-            if charged { give_back_ring(charge_key, pages); }
-            return None;
-        }
+        Err(_) => return Err(IoRingCapError::NoMem),
     };
     let phys = page.as_usize();
+    let mut refused = IoRingCapError::Full;
 
     // Snapshot the creator's privilege *before* taking the table lock —
     // `current_user_pt()` reads scheduler state and we want the critical
@@ -371,8 +354,15 @@ pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Option<(u32, usi
         //
         // A refusal leaves the loop instead of returning from it, so the page
         // allocated above goes back below, with the no-free-slot case.
-        let held = rings.iter().filter(|r| r.active && r.owner_task == owner_task).count();
+        let held = rings.iter().filter(|r| (r.active || r.orphaned) && r.owner_task == owner_task).count();
         if held >= MAX_IO_RINGS_PER_TASK {
+            break 'pass;
+        }
+        let key = bill_key(&rings, owner_task);
+        let taken = |r: &IoRingState| r.active || r.orphaned;
+        let free = rings.iter().zip(&rings.next_gen).filter(|(r, gen)| !taken(r) && **gen != 0).count();
+        let made_for = rings.iter().filter(|r| taken(r)).map(|r| (r.owner_task, r.charge_key));
+        if !crate::port::may_take(owner_task, key, free, IO_RINGS_RESERVED, made_for) {
             break 'pass;
         }
         for i in 0..MAX_IO_RINGS {
@@ -401,6 +391,11 @@ pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Option<(u32, usi
                         continue 'pass;
                     }
                 };
+                // In the hold that publishes it: [`io_ring_rekey`] finds the ring charged and in the table, or neither.
+                if charged && !charge_rings(key, 1, pages) {
+                    refused = IoRingCapError::NoMem;
+                    break 'pass;
+                }
                 rings.next_gen[i] = gen + 1;
                 rings[i] = IoRingState {
                     phys_addr: phys,
@@ -414,7 +409,7 @@ pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Option<(u32, usi
                     user_va: 0,
                     poller_tid: 0,
                     charged,
-                    charge_key,
+                    charge_key: key,
                     pages,
                     sqpoll_idle_ms: 0,
                     link: PortLink::NONE,
@@ -445,36 +440,22 @@ pub(super) fn create_core(owner_task: usize, geo: &Geometry) -> Option<(u32, usi
                     (*ring).geometry = *geo;
                     (*ring).header.store(azos_abi::io_ring::IO_RING_VERSION.to_word(), Ordering::Release);
                 }
-                return Some((LAYOUT.pack(i as u32, gen), phys, rings.epoch[i]));
+                return Ok((LAYOUT.pack(i as u32, gen), phys, rings.epoch[i]));
             }
         }
         break 'pass;
     }
     // Quota reached, no free slot, or refused during a sweep: the page goes back.
     free_ring(phys, pages);
-    if charged { give_back_ring(charge_key, pages); }
-    None
+    Err(refused)
 }
 
-/// Pages of rings charged to a task of the Domain `key`: those of each active
-/// ring whose creator paid for it. A ring outlives an exec (it is released at
-/// exit), so the exec's budget reset keeps these.
-pub fn io_ring_charged_pages(key: u32) -> u32 {
-    let mut owners = [(0u32, 0u32); MAX_IO_RINGS];
-    let mut n = 0;
-    {
-        let rings = IO_RINGS.lock_irqsave();
-        for st in rings.rings.iter().filter(|st| st.active && st.charged) {
-            owners[n] = (st.owner_task as u32, st.pages);
-            n += 1;
-        }
-    }
-    // The task table is read with the ring table unlocked.
-    owners[..n]
-        .iter()
-        .filter(|e| azos_sched::idx_for_tid(e.0).map(azos_sched::task_domain) == Some(key))
-        .map(|e| e.1)
-        .sum()
+/// Include every ring still charged to the Domain in the exec budget reset.
+/// Hold the table through the store so a worker finishing a close cannot
+/// discharge between the count and the reset.
+pub fn io_ring_with_charged_pages(key: u32, sink: &mut dyn FnMut(u32)) {
+    let rings = IO_RINGS.lock_irqsave();
+    sink(rings.iter().filter(|r| r.charged && r.charge_key == key).map(|r| r.pages).sum());
 }
 
 /// A ring's page was freed; give the charge back to its creator
@@ -482,33 +463,69 @@ pub fn io_ring_charged_pages(key: u32) -> u32 {
 /// creator (`mm_discharge_tid`), which folds it in at its next charge.
 pub(super) fn uncharge_owner(state: &IoRingState) {
     if state.charged {
-        azos_sched::mm_discharge_domain(state.charge_key, state.pages);
-        crate::cap_store::kmem_discharge(state.charge_key, crate::cap_store::KMEM_IO_RING, RING_KMEM_BYTES);
+        give_back_rings(state.charge_key, 1, state.pages);
     }
 }
 
 /// Kernel memory a ring keeps for its creator's Domain: its table entry.
 pub(super) const RING_KMEM_BYTES: u64 = core::mem::size_of::<IoRingState>() as u64;
 
-/// Charge a new ring to the calling process's Domain: its pages to the frame
-/// budget and its entry to the kernel-memory ledger, all or nothing. The key of
-/// the Domain it was charged to, stored in the ring to give back to it.
-fn charge_ring(owner_task: usize, pages: u32) -> Option<u32> {
-    if !azos_sched::mm_charge(pages) {
-        return None;
-    }
-    let key = crate::cap_store::domain_key_of(owner_task as u32);
-    if !crate::cap_store::kmem_charge(key, crate::cap_store::KMEM_IO_RING, RING_KMEM_BYTES) {
-        azos_sched::mm_discharge(pages);
-        return None;
-    }
-    Some(key)
+/// The Domain a new ring is charged to: its owner's, or the one that is joining. Stored in the ring to give back to it.
+fn bill_key(rings: &IoRingTable, owner_task: usize) -> u32 {
+    // By Domain, as it goes back: a ring outlives an exec's address space, so its pages are in no space's bill.
+    let own = crate::cap_store::domain_key_of(owner_task as u32);
+    if own == rings.joined.0 { rings.joined.1 } else { own }
 }
 
-/// What [`charge_ring`] took, for a ring that was never published.
-fn give_back_ring(key: u32, pages: u32) {
+/// Charge `count` rings of `pages` pages in all: the pages to the frame budget and the entries to the kernel-memory ledger, all or
+/// nothing. The table lock may be held.
+fn charge_rings(key: u32, count: u32, pages: u32) -> bool {
+    if !azos_sched::mm_charge_domain(key, pages) {
+        return false;
+    }
+    let charged = crate::cap_store::kmem_charge_atomic(key, crate::cap_store::KMEM_IO_RING, RING_KMEM_BYTES * u64::from(count));
+    if !charged {
+        azos_sched::mm_discharge_domain(key, pages);
+    }
+    charged
+}
+
+fn give_back_rings(key: u32, count: u32, pages: u32) {
     azos_sched::mm_discharge_domain(key, pages);
-    crate::cap_store::kmem_discharge(key, crate::cap_store::KMEM_IO_RING, RING_KMEM_BYTES);
+    crate::cap_store::kmem_discharge(key, crate::cap_store::KMEM_IO_RING, RING_KMEM_BYTES * u64::from(count));
+}
+
+/// The process `tid`, the last one of the Domain `from`, is about to join the Domain `to`: its rings are charged to `to` from here
+/// on, those it makes while the answer lives too, and closing one gives back there. `None`, and nothing changed: `to` has no room
+/// for them. A join that is given up needs no way back when the process ends, which closes them.
+#[cfg(feature = "driver-swap")]
+pub fn io_ring_rekey(tid: u32, from: u32, to: u32) -> Option<RingsJoin> {
+    let mut rings = IO_RINGS.lock_irqsave();
+    let moves = |r: &IoRingState| r.charged && r.owner_task == tid as usize && r.charge_key == from;
+    let (count, pages) = rings.iter().filter(|r| moves(r)).fold((0, 0), |(n, p), r| (n + 1, p + r.pages));
+    if count != 0 && !charge_rings(to, count, pages) {
+        return None;
+    }
+    for r in rings.iter_mut().filter(|r| moves(r)) {
+        r.charge_key = to;
+    }
+    if count != 0 {
+        give_back_rings(from, count, pages);
+    }
+    rings.joined = (from, to);
+    Some(RingsJoin(()))
+}
+
+/// [`io_ring_rekey`]: dropped once the process is in its new Domain.
+#[cfg(feature = "driver-swap")]
+#[must_use = "a ring made before the join would be charged to the Domain that ends"]
+pub struct RingsJoin(());
+
+#[cfg(feature = "driver-swap")]
+impl Drop for RingsJoin {
+    fn drop(&mut self) {
+        IO_RINGS.lock_irqsave().joined = (0, 0);
+    }
 }
 
 /// Table slot of a ring id that has passed `ring_id < MAX_IO_RINGS`, masked
@@ -647,51 +664,21 @@ pub fn io_ring_user_va(r: u32) -> Result<usize, IoRingCapError> {
     Ok(rings[i].user_va)
 }
 
-/// Destroy live ring `r` on behalf of `tid`, unmapping its page first when it
-/// is mapped: `unmap(va)` runs after the slot is vacated and before the page
-/// is freed, with no lock of this module held.
+/// Close live ring `r` on behalf of `tid`: no pass can start on it, and its page leaves the owner's address space
+/// (`unmap`, no lock of this module held). A pass in flight keeps the page and frees it as it ends.
 ///
-/// `Stale` for a reference to another ring; `Closed` while a submit pass is in
-/// flight (retry), or when the page is mapped and `tid` is not the owner — the
-/// PTE is in the owner's address space, which `unmap` cannot reach from
-/// another task, and freeing the page under it is the use-after-free
-/// [`IoRingState::user_va`] exists to prevent.
-///
-/// The slot is emptied under the lock before `unmap` runs, so no new claim can
-/// start on it and the page belongs to this call alone until it is freed.
+/// `Stale` for a reference to another ring; `Closed` when the page is mapped and `tid` is not the owner: the PTE is in
+/// the owner's address space, which `unmap` cannot reach from another task ([`IoRingState::user_va`]).
 pub fn io_ring_destroy_mapped_ref(
     r: u32,
     tid: u32,
     unmap: fn(va: usize, phys: usize, pages: usize),
 ) -> Result<(), IoRingCapError> {
-    let (phys, pages, va, poller, link, drain) = {
-        let mut rings = IO_RINGS.lock_irqsave();
-        let i = live_index(&rings, r)?;
-        let state = &mut rings[i];
-        if state.in_flight || (state.user_va != 0 && state.owner_task != tid as usize) {
-            return Err(IoRingCapError::Closed);
-        }
-        let taken = (state.phys_addr, state.pages, state.user_va, state.poller_tid, state.link);
-        uncharge_owner(state);
-        let drain = vacate_resources(state);
-        *state = IoRingState::empty();
-        (taken.0, taken.1, taken.2, taken.3, taken.4, drain)
-    };
-    drain.finish();
-    if va != 0 {
-        unmap(va, phys, pages as usize);
-    }
-    free_ring(phys, pages);
-    sqpoll_wake(poller);
-    post_gone((link, r), CODE_REVOKED);
-    Ok(())
+    close_mapped(r, None, tid, unmap)
 }
 
 /// Undo the create of ring `r`, which no capability names. Only the incarnation `epoch` names: a ring that reused the
-/// generation after a wrap is another's. The page leaves `tid`'s address space first (`unmap`, no lock held).
-///
-/// Nobody could ask again for a refusal, so a pass that holds the ring (the worker, on a wake meant for the slot's last
-/// ring) does not stop this: that pass frees it as it ends, as at an owner's exit.
+/// generation after a wrap is another's.
 /// Canary `create-rollback-epochless-canary`: the generation alone is compared.
 pub fn io_ring_destroy_mapped_created(
     r: u32,
@@ -699,58 +686,56 @@ pub fn io_ring_destroy_mapped_created(
     tid: u32,
     unmap: fn(va: usize, phys: usize, pages: usize),
 ) -> Result<(), IoRingCapError> {
-    let created = |rings: &IoRingTable| -> Result<usize, IoRingCapError> {
-        let i = live_index(rings, r)?;
-        if epoch != rings.epoch[i] && !cfg!(feature = "create-rollback-epochless-canary") {
-            return Err(IoRingCapError::Cap(CapError::Stale));
-        }
-        Ok(i)
-    };
-    let (va, phys, pages) = {
-        let mut rings = IO_RINGS.lock_irqsave();
-        let i = created(&rings)?;
-        let state = &mut rings[i];
-        if state.user_va != 0 && state.owner_task != tid as usize {
-            return Err(IoRingCapError::Closed);
-        }
-        (core::mem::take(&mut state.user_va), state.phys_addr, state.pages)
-    };
-    if va != 0 {
-        unmap(va, phys, pages as usize);
+    close_mapped(r, Some(epoch), tid, unmap)
+}
+
+fn close_mapped(
+    r: u32,
+    epoch: Option<u32>,
+    tid: u32,
+    unmap: fn(va: usize, phys: usize, pages: usize),
+) -> Result<(), IoRingCapError> {
+    let mut rings = IO_RINGS.lock_irqsave();
+    let i = live_index(&rings, r)?;
+    if epoch.is_some_and(|e| e != rings.epoch[i]) && !cfg!(feature = "create-rollback-epochless-canary") {
+        return Err(IoRingCapError::Cap(CapError::Stale));
     }
-    let (poller, drain) = {
-        let mut rings = IO_RINGS.lock_irqsave();
-        let i = created(&rings)?;
-        give_up_locked(&mut rings[i])
-    };
+    let state = &mut rings[i];
+    if state.user_va != 0 && state.owner_task != tid as usize {
+        return Err(IoRingCapError::Closed);
+    }
+    left::close(state);
+    state.active = false;
+    state.orphaned = true;
+    let (poller, link) = (state.poller_tid, state.link);
+    let (va, phys, pages) = (state.user_va, state.phys_addr, state.pages);
+    if va != 0 {
+        drop(rings);
+        unmap(va, phys, pages as usize);
+        rings = IO_RINGS.lock_irqsave();
+        // Still this ring: a slot with an address recorded is not given back.
+        rings[i].user_va = 0;
+    }
+    let drain = finish_orphan(&mut rings[i]);
+    drop(rings);
     if let Some(d) = drain {
         d.finish();
     }
     sqpoll_wake(poller);
+    post_gone((link, r), CODE_REVOKED);
     Ok(())
 }
 
-/// The owner of live ring `state` lets go of it, table lock held: freed here, or by the pass in flight as it ends
-/// ([`Claim::release`]), which `active = false` makes the last. Answers its SQ poller, to wake, and what to drain.
-fn give_up_locked(state: &mut IoRingState) -> (u32, Option<Drain>) {
-    let poller = state.poller_tid;
-    // The Domain gets the page and the entry back now: it can outlive the owner task (a thread's exec takes the
-    // process over), and the owner's slot may be reused before the pass ends.
-    // Canary `io-ring-exit-keeps-charge-canary`.
-    if !cfg!(feature = "io-ring-exit-keeps-charge-canary") {
-        uncharge_owner(state);
-        state.charged = false;
+/// Give a closed ring's charge and slot back, table lock held; its pages are the result's to free. `None` while its owner's unmap or a pass still
+/// has the page: the one that ends last calls again and finds both gone.
+pub(super) fn finish_orphan(state: &mut IoRingState) -> Option<Drain> {
+    if state.in_flight || state.user_va != 0 {
+        return None;
     }
-    if state.in_flight {
-        state.active = false;
-        state.orphaned = true;
-        return (poller, None);
-    }
-    let (phys, pages) = (state.phys_addr, state.pages);
+    uncharge_owner(state);
     let drain = vacate_resources(state);
     *state = IoRingState::empty();
-    free_ring(phys, pages);
-    (poller, Some(drain))
+    Some(drain)
 }
 
 /// The destroy body, table lock held. `empty()` clears the generation.
@@ -760,7 +745,7 @@ fn give_up_locked(state: &mut IoRingState) -> (u32, Option<Drain>) {
 /// that takes such a ring.
 fn destroy_locked(state: &mut IoRingState, poller: &mut u32, drain: &mut Drain) -> bool {
     if !state.active || state.in_flight || state.user_va != 0 { return false; }
-    free_ring(state.phys_addr, state.pages);
+    left::close(state);
     uncharge_owner(state);
     *poller = state.poller_tid;
     *drain = vacate_resources(state);
@@ -783,8 +768,8 @@ pub fn io_ring_set_link(r: u32, link: PortLink, replace: PortLink) -> Result<Lin
     let cur = st.link;
     if cur.is_none() || cur.port == link.port || cur == replace {
         st.link = link;
-        // SAFETY: an active slot's page stays allocated while the table lock
-        // is held (every free runs under it); the two words are atomics.
+        // SAFETY: a ring's page is freed only after its slot was emptied under
+        // the table lock, held here; the two words are atomics.
         let ready = unsafe {
             let ring = azos_mm::addr::phys_to_virt(st.phys_addr) as *const IoRing;
             (*ring).cq_tail.load(Ordering::Acquire) != (*ring).cq_head.load(Ordering::Acquire)
@@ -875,12 +860,26 @@ pub fn io_ring_release_all(tid: u32) {
             // `owner_task` is a TID widened to `usize` at both create sites
             // (`io_ring_create_cap`). Compare in
             // `usize` so the `usize::MAX` sentinel cannot alias a real TID.
-            if !state.active || state.owner_task != tid as usize {
+            if state.owner_task != tid as usize || !(state.active || state.orphaned) {
                 continue;
             }
-            let (poller, drain) = give_up_locked(state);
-            pollers[i] = poller;
-            drain
+            // The charge goes back now, of a ring still being closed too: the Domain can outlive the owner (a thread's
+            // exec takes the process over), and the owner's slot may be reused before a pass ends.
+            // Canary `io-ring-exit-keeps-charge-canary`.
+            if !cfg!(feature = "io-ring-exit-keeps-charge-canary") {
+                uncharge_owner(state);
+            }
+            state.charged = false;
+            if !state.active {
+                continue;
+            }
+            left::owner_ended(i);
+            pollers[i] = state.poller_tid;
+            state.active = false;
+            state.orphaned = true;
+            // The dead address space needs no unmap.
+            state.user_va = 0;
+            finish_orphan(state)
         };
         if let Some(d) = drain {
             d.finish();

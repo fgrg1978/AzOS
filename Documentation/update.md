@@ -31,7 +31,7 @@ The boot volume has room for two kernel slots and one recovery slot, under these
 |------|---------|
 | `/fat/KERN_A.BIN`, `/fat/KERN_B.BIN` | Raw kernel binaries of slots A and B; no header |
 | `KERN_A.SIG`, `KERN_B.SIG` | Their `RSIG` signature sidecars ([security.md](security.md)) |
-| `KERN_R.BIN`, `KERN_R.SIG` | The recovery slot R. OTA never writes it; `ota_inactive_slot_pure` never returns it. In a `SECURE_BOOT_ENFORCED` build, boot steering selects it when the running slot fails secure-boot verification and R's own signature verifies. |
+| `KERN_R.BIN`, `KERN_R.SIG` | The recovery slot R. OTA never writes it; `ota_inactive_slot_pure` never returns it. In a `SECURE_BOOT_ENFORCED` build, boot steering selects it when the running slot fails secure-boot verification and R's own signature verifies: one made for that role (`make sign-recovery KERNEL=<file> VERSION=<n>`). |
 | `KERN_A.TPL`, `KERN_B.TPL`, `KERN_R.TPL` | With `KEYSTORE_TPM_NV_AUTHORIZE`, the release key's approval of that slot's kernel and of its loaders ("The release's TPM approval" below) |
 | `BOOTMETA.A`, `BOOTMETA.B` | The boot record, two files |
 | `FLOORS.A`, `FLOORS.B` | With `OTA_FLOOR_TPM_NV`, the floors a TPM index vouches for, the same in both |
@@ -40,12 +40,27 @@ The boot volume has room for two kernel slots and one recovery slot, under these
 A new volume does not hold all of them. It starts with the plain `BOOTMETA`, and an x86_64 EFI volume
 built with `BOOT_SLOTS` also with `KERN_A.BIN` (and `KERN_A.SIG` where the build signs it).
 `BOOTMETA.A` and `BOOTMETA.B` appear as the record is written, an update writes the files of the slot
-it installs, and the recovery slot is there only if whoever prepares the device puts it there.
+it installs, and the recovery slot comes from the build; the kernel and updates never write it.
+
+**The recovery slot of an image.** An update key is retired only while the volume holds a recovery kernel
+signed by a key that stays. So every image target (`make build` on the three ISAs, `vf2`, `k1`, `build-fleet`,
+`rpi5`) of a configuration with `SECURE_BOOT_ENFORCED` and `BOOT_SLOTS` writes `KERN_R.BIN` and `KERN_R.SIG`
+on the medium the machine boots from, or stops and says that update keys could not be retired on that machine:
+
+- a development image for QEMU signs the slot with the test key and says so. Where QEMU loads the kernel
+  itself (`-kernel`), the slot holds a stand-in, as `KERN_A.BIN` does; an x86_64 EFI volume holds the kernel;
+- any other image stops, with its kernel left at `$AZOS_OUT/build/recovery-to-sign.bin`. Where the update key is
+  kept, `make sign-recovery KERNEL=<file> VERSION=<n> UPDATE_KEY=<file>` writes `<file>.sig`, and the same build
+  with `RECOVERY_KERNEL=<file>` checks that signature against the update key the kernel embeds and writes both
+  files. Any kernel signed for that role will do, such as one kept from an earlier release.
+
+Source: `tools/sign/recovery_slot.py`, `mk/kernel.mk` (`recovery-slot`).
 
 **The boot record** (`BootMeta`) is INI text: `active_slot` (`a`, `b` or `r`),
 `boot_count`, the confirmed-boot counter `good`, `last_good`, per-slot firmware version, image size and CRC-32,
 `packages` (how many packages the last confirmed boot that had them all ran with), with `pkg_log`
 (records in the installer's journal then) and `pkg_out` (the last confirmed boot ran with none of them),
+`undone` (an update went back by itself and nobody was told yet: 1 for want of the TPM's floor, 2 of a seed to read it),
 `min_fw_version`, the authenticated firmware version of each slot, `sec_epoch_a`,
 `sec_epoch_b`, `min_sec_epoch`, `min_issued` (once a set has been switched to), and a `bad_slots` mask. Each write goes to the
 older of the two files with an incremented sequence number and a CRC; a read
@@ -129,10 +144,27 @@ and only a TPM floor stands against that. A development build also takes a volum
   `last_good`: with no image to return to, the trial protects nothing.
 - An orderly reboot or power-off before confirmation does not count toward the
   limit (`ota_void_boot_pure`), and does not confirm the boot either.
+- What tells a crash from a switch-off is the line in the panic record's RAM
+  ([observability.md](observability.md#panic-record-and-crash-log)): a panic and a fatal kernel halt leave one, and
+  the next boot copies it to `/fat/CRASH.LOG`. Not seen, so read as a switch-off: a crash before that RAM is
+  mapped, early in the boot; a hang a watchdog ends; and any halt after which the RAM loses its power (a fatal
+  halt asks the firmware to switch the machine off) or its firmware clears it. With `PSTORE_SIZE_KB=0` only a panic
+  that could write the file is seen.
 - The console's `ota rollback`, and `OTA.ELF rollback` through the `ota`
   endpoint's `OTA_OP_ROLLBACK` (needs `WRITE`), return to `last_good` at the next
   boot; they answer `Denied` if that slot failed
-  verification or the rollback floor forbids it.
+  verification, the rollback floor forbids it or the caller's `ota` envelope
+  does ([effects.md](effects.md#configuration-update-and-real-time-envelopes)).
+  A recovery system that was confirmed is its own `last_good`. From there they return to
+  the installed system confirmed last: a slot whose signature holds, that is not marked
+  and that clears the floors (`ota_way_back_pure`).
+
+**Install from a stick.** `ota install <image> <signature>` (recovery console) reads a kernel and its `RSIG` file from a
+mounted volume, a USB stick's under `/usb` (`USB_STORAGE_VOLUME`), and puts it in the slot that does not run. The guards
+are those of the kernel-only install below, and an image without a valid signature is refused in every build. So is one
+whose header names another processor. The signature does not name the board: take the kernel that was built for this one. The
+running slot is never written. A power cut on the way leaves it selected, and the other slot without a system until the
+install is repeated.
 
 **Kernel-only install.** `ota recv <port>` (recovery console) listens on the
 given TCP port (`tools/dev/ota_send.py` sends to `OTA_DEFAULT_PORT`, 8080, by default)
@@ -175,7 +207,9 @@ kept in the mirrors `/KEYSET.A` and `/KEYSET.B` and replayed at boot, with a key
 raise-only, in BOOTMETA as `min_key_epoch`, and in the TPM with `OTA_FLOOR_TPM_NV`) and revocation by key id. Each record signs the hash of the one before it, so a chain cannot be spliced or reordered. A signature
 names its key id; a key verifies while it is not revoked and at or above the floor.
 `ota keys` on the recovery console shows the set and `ota keys apply <path>` applies a
-record file; every record accepted or refused is a `key-rotation` decision record.
+record file; every record accepted or refused is a `key-rotation` decision record. Where the record retires the only key that the
+recovery system is signed with, nothing changes until recovery is signed again, or until the command is repeated with
+`without-recovery` after the path: the key is then retired and recovery is to be written again from a stick.
 A record is written to one mirror and, once that one is durable and reads back whole, to the
 other, so losing either loses no record; a power cut between the two leaves one behind, and the
 next boot writes it again from the other. When one mirror cannot be written, a record that takes trust
@@ -188,7 +222,7 @@ trusts no key of the set and no record is applied.
 It covers kernel images, update manifests and livepatches (microcode is
 applied before the volume is mounted, so it keeps the embedded key). The recovery slot
 is signed by the key it was flashed with: re-sign it before raising the floor above
-that key's epoch. The ring-3 package stager (`pkgd`, `azpkg update`) verifies bundles against its own embedded
+that key's epoch, or it does not start any more. The ring-3 package stager (`pkgd`, `azpkg update`) verifies bundles against its own embedded
 key, outside the set, so a rotation neither revokes a retired key there nor accepts the new one;
 microcode likewise keeps the embedded key, so a retired key still signs microcode.
 Off, the embedded key is the only trust. A release build with A/B slots starts it on in every
@@ -211,6 +245,12 @@ A slot that verifies must also clear both floors (`ota_boot_floor_pure`): its
 signed `fw_version` against `min_fw_version`, and, when it holds a signed set,
 the set's epoch against `min_sec_epoch` as the backend lifts it. Below either, it
 is refused as a bad signature is (`BelowFloor`); the recovery slot is exempt.
+
+**The recovery role.** Because of that exemption the signature says which of the two a kernel is. The recovery slot
+takes an image signed as recovery and no ordinary kernel, of whatever version. A, B, an update and `ota recv` take no
+image signed as recovery: outside its slot nothing would know that the floors were not asked. The rules a recovery
+system has when a floor is lost (below) need that verdict as well as the slot's name (`ota_runs_recovery`). A development build that does
+not enforce signatures still starts an unsigned recovery slot. The same source builds both; only the signing step differs.
 
 **The slot that ran.** `boot.cmd` appends `azos.slot=a|b|r` to the kernel command line
 for the slot it loads. The boot compares it with the record's `active_slot`: a
@@ -556,36 +596,60 @@ the image was built without it. The sequence:
    serves accept a `READ` grant for a successor from the signed topology without
    making it the server.
 2. **Create the successor** from the same signed row (`spawn_path_hooked`), its
-   endpoint grants seeded without claiming anything, and **begin the handover**
+   endpoint grants seeded without claiming anything. Before its first
+   instruction it **joins the old server's Domain** (`join_domain`), so both
+   have one capability table from then on, and the handle of whatever it makes on
+   its way in stays good. Then **begin the handover**
    (`endpoint_handover_begin_all`): new calls queue and wait, nothing is
    delivered. A named endpoint must have been granted to the successor
    (`HandoverError::NotGranted` otherwise); the operation is all-or-none.
 3. **Quiesce.** The old server finishes the calls it has in service
-   (`endpoint_handover_in_service`). Halfway through the wait
-   (`SWAP_QUIESCE_MS`) the calls still in service are handed back to the queue
-   for the successor (`endpoint_handover_represent_all`).
-4. **Flip.** The successor's own seeded capability table is wiped, it joins the
-   old server's domain (`task_adopt_domain`), so the same table and handles
-   apply. The successor must be the sole member of its original Domain, which
-   ends with the join as an exit ends it: its port bindings are told (exit code
-   0) and its path reserve is retired, once the object rows have moved. Its
-   resident pages are charged once at adoption. MemObj metadata is separately
-   reserved and checked under the object-table lock, with at most two attempts
-   to extend the reserve before adoption. A refused reserve or adoption returns
-   the reserved bytes and leaves object rows where they were. Then
-   `endpoint_rebind_all(old, new)` makes the successor the server of
+   (`endpoint_handover_in_service`). Halfway through `SWAP_LIMIT_MS` the calls
+   still in service are handed back to the queue for the successor
+   (`endpoint_handover_represent_all`). A reclaim storm of the successor's own
+   Domain is waited for before the join. Both waits end by the same limit, counted from the
+   start of the swap; past it the swap is given up. Restarts that are due go
+   before the next swap, so one waits for one swap at most.
+4. **Flip.** `endpoint_rebind_all(old, new)` makes the successor the server of
    every endpoint, refusing while any call is in service. The kernel-memory
    charge of the endpoints moves to the successor's domain first; the identity
    word changes, so resolve-cache entries miss on their own and a task that
    resolved the old server and calls after the flip is refused like any call to an
    endpoint that changed server, not lost. Driver-server slots are handed over
    (`endpoint_handover_begin_all`, `endpoint_handover_represent_all`), and the queued calls' wake goes to the successor.
-5. **Stop** the old server, which is no longer supervised.
+   The successor is then the supervised task (`sup_swap_flip`).
+5. **Stop** the old server, which is no longer supervised. Its exit closes what
+   is its own in the shared table: every capability whose handle it was told and
+   its successor was not (`crates/core/caps/src/told.rs`). What stays is what
+   both name by the same handle, as the seed of their row and whatever one looked
+   up that the other had been told; the capabilities of calls that wait; and the
+   capability to serve an endpoint, which goes on with the endpoint. An endpoint
+   without a name that no other capability names ends with the old server, so one
+   made once per life does not add up; one that still has clients, or a call
+   queued or in service, is asked about again at the next swap. A successor
+   that joined and is stopped takes only its own.
+
+The join (`task_adopt_domain`) wipes the successor's own seeded table: the same
+row gave the old server the same handles. The successor must be the sole member of
+its original Domain, which ends with the join as an exit ends it: its port
+bindings are told (exit code 0) and its path reserve is retired, once the object
+rows have moved. Its resident pages are charged once at adoption. MemObj metadata
+is separately reserved and checked under the object-table lock, with at most two
+attempts to extend the reserve before adoption. A refused reserve or adoption
+returns the reserved bytes and leaves object rows where they were; the swap is
+given up, with the reason on the console. The budgets of the Domain hold both
+servers until the old one ends, and a pledge the old server made holds for its
+successor from the first instruction.
 
 Any step before the flip cancels: the old server serves on, its queued calls are
-delivered to it, the successor is stopped (`endpoint_swap_cancel`). The successor
-runs from its release but takes no calls before the flip, since the queue
-delivers to no one during a handover.
+delivered to it, the successor is stopped (`endpoint_swap_cancel`). From the
+start of the rebind the death of either task is a death of the driver: both are
+stopped, the calls that wait end `PEER_DIED`, later ones answer `Unserved`
+(`endpoint_swap_lost`), and the driver is restarted under the same limits as
+after any other death, or stays down once they are spent. When both end by
+themselves, only the first is charged and the second's names are kept for the
+same restart. The successor runs from its release but takes no calls before the
+flip, since the queue delivers to no one during a handover.
 
 Refused up front (`sup_swap_refused`): an image that is not a serving spawned
 image, a missing actuation gate, and safe mode. The state
@@ -844,14 +908,71 @@ The policy is in `floor.rs`, all of it pure:
   holds alone; the boot says so. What else happens is an option for each case, and
   its default follows the `SECURITY` posture:
 
-| Case | Kconfig | General, Hardened | Separation static | Confidential |
-|------|---------|-------------------|-------------------|--------------|
-| No TPM answers, in a build that uses one | `TPM_ABSENT` | go on | recorded (`hardening-fallback` subject 24) | recorded, no update taken |
-| A TPM answers and a floor index cannot be read | `OTA_FLOOR_UNREADABLE` | recorded (subject 25) | recorded, no update taken | recorded, no update taken |
+| Case | Kconfig | General | Hardened | Separation static | Confidential |
+|------|---------|---------|----------|-------------------|--------------|
+| No TPM answers, in a build that uses one | `TPM_ABSENT` | go on | go on | recorded (`hardening-fallback` subject 24) | recorded, no update taken |
+| A TPM answers and a floor index cannot be read, or is gone | `OTA_FLOOR_UNREADABLE` | recorded (subject 25) and said on the screen | the same, no update taken before a person says yes | recorded, only the recovery system starts | recorded, only the recovery system starts |
+
+  The lost floor is told for a minute on the trusted screen, or on the board's serial line where there is none
+  (`kernel/src/boot/floor_loss.rs`).
+
+  **A person's yes.** Once the signature of an update is verified, and before it is installed, a question on the trusted
+  screen names it and its version (for a key record, its number in the chain). The yes is a code, typed with Ctrl and Alt
+  held on an accepted keyboard, which no program sees. It is for that update alone, which is then sent again and judged by
+  BOOTMETA's floor, and it ends when the update is installed, at the next question answered with a yes, or with the start. The
+  record of it (subject 25, admitted) says what was allowed (1 a kernel, 2 a system, 3 a key record) and its version. An
+  image without a valid signature is refused and asks nobody. After a no the next such question waits a minute, and longer
+  after each further no; an installer's question for a disk has a wait of its own. A machine without such a
+  screen or keyboard, or whose entropy pool is not seeded, takes no update until a boot reads the floor.
+
+  **A floor that is gone.** An index the TPM does not have is defined without a word only on a new volume, one whose
+  boot record counts no confirmed boot (`good`, `tpm::settle_floors`) and holds no floor above zero: a machine whose slot
+  nobody names never confirms one. A first start whose TPM did not answer leaves it a new one until it is confirmed, and the
+  record that recovery repairs never is. An image shipped with a key chain writes the chain's floors at its first start, so
+  if the TPM did not answer in that one the next start that reads the TPM asks as below, once; a start that ends for its floor
+  writes none and leaves nothing to ask. On any other the TPM was cleared or exchanged, or
+  somebody undefined the index, and so it is when a part of a floor is undefined: it counts as a floor that cannot be read,
+  and is recorded (subject 4, second number 3 or 1). A General build says so, defines the index and goes on. Where the
+  build asks a person, the index stays undefined at every start until one says yes to a question of the kernel's own (subject 25,
+  admitted, number 4), which says that older signed versions may pass until the floor rises. The floor then begins at what is
+  left of it and rises at once to what the running system was verified with; the volume's floor holds beside it. A build that does not start is repaired from the recovery system in the
+  same way, and `ota rollback` goes back from there. A system that first turns `OTA_FLOOR_TPM_NV` on over an
+  older one meets the same question. A Hardened machine that has no trusted screen, no keyboard or no seed has nobody to
+  ask: if its TPM did not answer in the first start and that start was confirmed, it takes no update until it is reinstalled.
+
+  What stays undetected: a TPM that was cleared together with a disk that was wiped or written back as it left the
+  factory. Nothing is left that remembers a floor, and the machine is a new one. An index somebody undefined and defined
+  again with the same policy, at zero, is not told from one that never rose either.
+
+  **No start.** A read that fails for a cause that may pass is made three times. If the floor is still not known the
+  kernel ends the start before the network and the first program (`ota_leave_without_floor`). Where the loader names the
+  slot it loaded:
+
+  1. the machine restarts once, and the floor is read again;
+  2. a slot on trial then goes back to the last confirmed one, under the checks of `ota rollback`. That system says once, on
+     the trusted screen or the serial line, that the update was undone and why, and records it (subject 25, second number 1);
+  3. a confirmed slot leaves for the recovery slot, if that verifies.
+
+  `boot_count` counts the restart, so there is one, and a loader that could not start the slot it was given is
+  not asked again. A start that then stops is no crash, and its count is taken back: however many there were, the machine
+  starts and is confirmed once the TPM answers. A volume that did not take the correction is named in the log. Elsewhere, an EFI application that carries its kernel among them, the machine stops and the screen says
+  what to do: start it again, and if that does not help, reinstall, or start the recovery system where there is one and
+  update from there. The build makes none for an EFI application that carries its kernel: there it is a reinstall. Recovery
+  takes an update after a person's yes, or none where `TPM_ABSENT_REFUSE` is set and the TPM is gone.
+
+  A floor that needs a session, and a boot with no seed for one, is not a lost floor: the first start after an update of
+  the loader or the kernel is such a boot when its sources are slow. It waits for the seed before the floor is read,
+  `ENTROPY_UNSEEDED_WAIT_MS` and then a minute more (`seed_policy::wait_in_steps`). The CPU, credited jitter and a TPM whose
+  bytes count (on the chip, or with `TPM_BUS_TRUSTED`) are asked again meanwhile. The bytes of a TPM on a board bus do not
+  end the wait: who listens there would know the key of the session. With no seed after that the steps above apply except
+  the third, since recovery would read it no better. Where they leave nothing to start, the machine says that it waits,
+  keeps asking, and starts again once it has a seed that the disk keeps for the next start. Without that the next start would
+  wait as long: it stops there and says so. With `ENTROPY_UNSEEDED_HOLD` a person at the machine may open safe mode meanwhile ([security.md](security.md)), which takes no update
+  where the floor could not be read. It never goes on without the floor.
 
   "No update taken" lasts for that boot (`floor::OnLoss`): the system switch answers
-  `Denied`, the kernel-only receive refuses before it writes, and a record of the key
-  set is refused. What is installed keeps running, confirming a boot and
+  `Denied`, the kernel-only receive refuses before it writes (or, where a person may allow it, before it touches the
+  slot), and a record of the key set is refused. What is installed keeps running, confirming a boot and
   `ota rollback` work as before, and packages and live patches are judged by
   BOOTMETA's floor. The second case includes an image that declares a measured
   chain (`KEYSTORE_TPM_CHAIN`) and finds PCR 4 without a measurement; a build that
@@ -883,7 +1004,8 @@ as opened before the one below it fills up. A full index with none after it, one
 that lacks the mark, or one that is not full below another that holds levels, means that
 somebody undefined an index: the boot records it (`hardening-fallback` subject 4, second
 number 1). The highest level the remaining indexes prove is then the TPM's floor, a
-lower bound of what it was, and the boot says so. The way back is the first raise: a
+lower bound of what it was, and the boot says so and does what `OTA_FLOOR_UNREADABLE` says. The way back is a person's
+yes where the build asks for one, and the first raise in a General build: a
 confirmed boot of an image with a higher epoch, or a longer key chain, defines and marks
 what is missing, fills what is below and raises the floor (`Sealed::floor_reopen`). A
 floor that reached 64 in a build with one index continues the same way. A floor of 64
@@ -902,7 +1024,7 @@ What the TPM floor does not cover:
   `PolicyPCR` and can set the floor to `FLOOR_MAX`, which refuses every image
   below it), and, with the default mask `0x80` (firmware PCR only), any OS
   signed under the same Secure Boot authority. That denies updates but is
-  recoverable (undefine the floor's indexes with the owner auth and reboot) and it cannot lower the
+  recoverable (undefine the floor's indexes with the owner auth, reboot, and say yes where the build asks) and it cannot lower the
   floor.
 - The kernel reads the bound PCRs with an unauthenticated `PCR_Read` when it
   defines the indexes, so a device on the bus at that moment chooses the values
@@ -920,7 +1042,8 @@ What the TPM floor does not cover:
   the current values (the index's number plus `0x100`), reads it back, and only then undefines
   the old index, defines it again, sets the same bits and drops the spare one. A power cut at any
   step leaves an index that holds the level, and the next boot, of whichever kernel,
-  goes by the higher of the two and ends the move. An index the kernel cannot undefine,
+  goes by the higher of the two and ends the move. A boot with no seeded entropy pool cannot
+  end it: a spare index it finds makes the floor one that was not read. An index the kernel cannot undefine,
   made undeletable by platform provisioning or behind an owner password, is still
   readable: its level holds for good and nothing raises it further, and the boot records
   that (`hardening-fallback` subject 4, second number 2). Later raises
@@ -964,7 +1087,7 @@ file's.
 
 - **A raise** writes the file that is not in force, reads it back, extends the anchor, then writes
   the other file. A cut before the extend leaves the old floors in force, one after it the new
-  ones; the boot writes a file left behind again. There is one extend for each floor that rises,
+  ones; the boot writes a file left behind again. An extend the TPM refuses puts the first file back. There is one extend for each floor that rises,
   none for a boot that raises nothing.
 - **What is anchored** is what this boot verified: the version the running slot's signature binds,
   at its confirmation; the issue date of a set, at its switch; a module's epoch, when it is loaded.
@@ -982,18 +1105,19 @@ file's.
   the old value does not vouch for are lost floors, as above, and the repair binds the index.
   When the TPM does not let the index be bound again (an owner password, or an index the platform made
   undeletable), it goes on vouching for the floors it held: they hold, an older volume is refused, updates are
-  taken, and the boot records `hardening-fallback` subject 4, second number 2. The next raise or
+  taken, and the boot records `hardening-fallback` subject 4, second number 2. The TPM is asked first
+  (`Sealed::chain_rebindable`), so both files stay as they are and no boot writes one. The next raise or
   boot tries again, and floors raised meanwhile are BOOTMETA's only. If the two files are lost in that state,
   `ota bootmeta repair` cannot start them again: the way back is a copy of either file, a boot of the
   loader and kernel the index is bound to, or whoever holds the password or the platform's authority deleting the index.
 - **An anchor that cannot be read** (an index that is not ours, an error of the TPM, no entropy for the salted
   session after an update, though the floors are read after the persisted seed) is a floor index that cannot be read: it is recorded (`hardening-fallback` subject 25)
-  and `OTA_FLOOR_UNREADABLE` decides whether that boot takes updates.
+  and `OTA_FLOOR_UNREADABLE` decides whether that boot goes on and takes updates.
 - **No anchor.** With no TPM or no measured loader, BOOTMETA's floors hold alone and no floor file is written.
   Floors raised meanwhile are BOOTMETA's only; when the anchor can be read again the higher of the two holds.
 - A name a version does not know is kept in the files by every raise that version makes. An index
-  undefined by whoever holds the owner auth starts at zeros, which vouches for no floor: the limits
-  listed for the epoch index hold for this one too.
+  undefined by whoever holds the owner auth is a floor that is gone, as above; once defined again it is at zeros, which
+  vouches for no floor. The limits listed for the epoch index hold for this one too.
 
 ### Module floors
 

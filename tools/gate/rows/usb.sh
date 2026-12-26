@@ -316,6 +316,10 @@ host_job mutant_row "usb-msc: next medium takes commands canary" usb-msc-any-med
 host_job mutant_row "usb-msc: next medium is the disk asked about canary" usb-msc-any-medium-still
 host_job mutant_row "usb-msc: old command starts on the next medium canary" usb-msc-any-medium-started
 host_job mutant_row "usb-msc: medium in use before it was reported canary" usb-msc-accepts-unreported
+host_job mutant_row "usb-uas: queued write on a changed card canary" usb-uas-card-queue
+host_job mutant_row "usb-uas: one card waits for another canary" usb-uas-cards-wait
+host_job mutant_row "usb-msc: disk nobody used flushed at power-off canary" usb-msc-unused-flushed
+host_job mutant_row "usb-msc: writes lost on a disk nobody used canary" usb-msc-unused-unanswered
 host_job mutant_row "usb: gone disk still holds the mount canary" usbvol-holder-kept
 host_job mutant_row "usb: interrupt flags cleared after the dequeue pointer canary" usb-flags-cleared-after-erdp
 host_job mutant_row "usb: interrupt moderation not programmed canary" usb-no-moderation

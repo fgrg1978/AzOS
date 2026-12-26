@@ -23,6 +23,7 @@ build-configured:
 	@$(MAKE) --no-print-directory $(SYSTEM_KERNEL) $(SYSTEM_VOLUME) $(SDK_TEST_ELFS)
 	@$(if $(and $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(filter y,$(call QEMU_CONFIG,BOOT_SLOTS))),$(MAKE) --no-print-directory efi-slot-a,:)
 	@$(if $(filter y,$(call QEMU_CONFIG,KEYSTORE_TPM_NV_AUTHORIZE)),$(MAKE) --no-print-directory tpm-approval,:)
+	@$(if $(filter y,$(call QEMU_CONFIG,SECURE_BOOT_ENFORCED)),$(MAKE) --no-print-directory recovery-slot,:)
 	@$(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(MAKE) --no-print-directory efi-disk,$(if $(PKG_VOLUME_ON),$(MAKE) --no-print-directory system-disk,:))
 	@$(MAKE) --no-print-directory prune
 	@echo "[BUILD] $(KCONFIG_ISA), from $(KCONFIG_CONFIG) ($(SYSTEM_KCONFIG)):"
@@ -58,6 +59,20 @@ tpm-approval:
 	    --approval '$(TPM_APPROVAL)' --request $(OUT_BUILD)/tpm-approval -o $(OUT_BUILD)/KERN_A.TPL
 	@mdel -i $(SYSTEM_VOLUME) ::KERN_A.TPL 2>/dev/null || :
 	@if [ -f $(OUT_BUILD)/KERN_A.TPL ]; then mcopy -o -i $(SYSTEM_VOLUME) $(OUT_BUILD)/KERN_A.TPL ::KERN_A.TPL; fi
+
+# The recovery slot of the volume (tools/sign/recovery_slot.py): a build that enforces signatures writes it or stops, as
+# no update key could be retired on its machine. RECOVERY_KERNEL=<file> brings a recovery kernel, with <file>.sig from
+# `make sign-recovery`; a development image signs with the TEST key. $(call recovery_slot,<config>,<kernel>,<medium>)
+RECOVERY_KERNEL ?=
+recovery_slot = $(PYTHON) tools/sign/recovery_slot.py --kconfig $(1) --kernel $(2) --medium $(3) \
+	    --pub "$(or $(PROD_PUBKEY_PATH),tools/keys/prod_pub.bin)" --request $(OUT_BUILD)/recovery-to-sign.bin --recovery '$(RECOVERY_KERNEL)'
+# The kernel as a loader reads it from a slot. QEMU's -kernel reads none, so there the slot holds what KERN_A.BIN does: a stand-in.
+RECOVERY_FLAT_riscv64 = $(OUT_BUILD)/kernel-riscv64.bin
+RECOVERY_FLAT = $(if $(filter y,$(call QEMU_CONFIG,X86_BOOT_EFI)),$(X86_EFI_PAYLOAD),$(if $(SECBOOT_SUFFIX),$(OUT_BUILD)/KERN_R.BIN,$(or $(RECOVERY_FLAT_$(KCONFIG_ISA)),$(KERNEL_IMAGE))))
+.PHONY: recovery-slot
+recovery-slot: $(filter %/KERN_R.BIN,$(RECOVERY_FLAT))
+	$(if $(filter $(RECOVERY_FLAT_riscv64),$(RECOVERY_FLAT)),riscv64-unknown-elf-objcopy -O binary $(KERNEL_ELF) $(RECOVERY_FLAT))
+	@$(call recovery_slot,$(SYSTEM_KCONFIG),$(RECOVERY_FLAT),$(SYSTEM_VOLUME))
 
 # The disk a UEFI machine boots: one GPT, whose EFI system partition is the system volume with the application on it.
 # The kernel mounts the partition its loader was read from and no other, so the files it needs have to be there.
@@ -127,6 +142,8 @@ build-fleet: $(IMAGE_HASHES_BOARD) $(OUT_BUILD)/disk-board-fleet.img
 	RUSTFLAGS="$(FLEET_RUSTFLAGS) $$(python3 tools/build/kconfig_to_cargo.py --rustflags .config)" \
 	$(BUILDQ_BIN) $(CARGO) build $(CARGO_FLAGS) -p azos_kernel $$args
 	$(EMBED_IMAGE_ID) $(RISCV64_KERNEL_ELF)
+	riscv64-unknown-elf-objcopy -O binary $(RISCV64_KERNEL_ELF) $(OUT_BUILD)/kernel-fleet.bin
+	@$(call recovery_slot,$(OUT_BUILD)/fleet.config,$(OUT_BUILD)/kernel-fleet.bin,$(OUT_BUILD)/disk-board-fleet.img)
 	@echo "[FLEET] kernel built, volume $(OUT_BUILD)/disk-board-fleet.img (signed topology) — use a gateway board with >= 1 GiB RAM"
 	@$(MAKE) --no-print-directory prune
 
@@ -203,8 +220,12 @@ vf2: $(IMAGE_HASHES_BOARD) $(VF2_KCONFIG) $(VF2_DISK)
 	@mkdir -p $(OUT_BUILD)
 	riscv64-unknown-elf-objcopy -O binary \
 		$(VF2_TARGET_DIR)/$(RISCV64_TARGET)/release/kernel $(VF2_BIN)
+	@$(call recovery_slot,$(VF2_KCONFIG),$(VF2_BIN),$(VF2_DISK))
 	@echo "[VF2] Built $(VF2_BIN) and its volume $(VF2_DISK) (signed topology)"
 	@ls -lh $(VF2_BIN)
+
+# The recovery slot of a board volume, where its build wrote one, on a card mounted at <dir>. $(call card_recovery,<volume>,<dir>)
+card_recovery = { ! mdir -i $(1) ::KERN_R.BIN >/dev/null 2>&1 || mcopy -o -i $(1) ::KERN_R.BIN ::KERN_R.SIG $(2)/; }
 
 # Flash kernel.bin to SD card for VisionFive 2 boot.
 # Boot flow: U-Boot SPL → OpenSBI → U-Boot proper → kernel.bin from SD fat32 /boot/
@@ -215,6 +236,7 @@ flash-vf2: vf2
 		mkdir -p /mnt/vf2boot && \
 		mount $(VF2_SD)1 /mnt/vf2boot && \
 		cp $(VF2_BIN) /mnt/vf2boot/kernel.bin && \
+		$(call card_recovery,$(VF2_DISK),/mnt/vf2boot) && \
 		umount /mnt/vf2boot && \
 		echo "[VF2] kernel.bin written to $(VF2_SD)1:/kernel.bin"; \
 	else \
@@ -281,6 +303,7 @@ k1: $(IMAGE_HASHES_BOARD) $(K1_KCONFIG) $(OUT_BUILD)/disk-board-k1.img
 	@mkdir -p $(OUT_BUILD)
 	riscv64-unknown-elf-objcopy -O binary \
 		$(OUT_TARGET)/$(RISCV64_TARGET)/release/kernel $(K1_BIN)
+	@$(call recovery_slot,$(K1_KCONFIG),$(K1_BIN),$(OUT_BUILD)/disk-board-k1.img)
 	@echo "[K1] Built $(K1_BIN) and its volume $(OUT_BUILD)/disk-board-k1.img (signed topology)"
 	@ls -lh $(K1_BIN)
 
@@ -294,6 +317,7 @@ flash-k1: k1
 		mkdir -p /mnt/k1boot && \
 		mount $(K1_SD)1 /mnt/k1boot && \
 		cp $(K1_BIN) /mnt/k1boot/kernel.bin && \
+		$(call card_recovery,$(OUT_BUILD)/disk-board-k1.img,/mnt/k1boot) && \
 		umount /mnt/k1boot && \
 		echo "[K1] kernel.bin written to $(K1_SD)1:/kernel.bin"; \
 	else \
@@ -335,7 +359,7 @@ MENUCONFIG_STYLE   ?= path=fg:white,bg:black,bold \
 
 .PHONY: menuconfig config nconfig oldconfig olddefconfig
 menuconfig:
-	MENUCONFIG_STYLE='$(MENUCONFIG_STYLE)' $(PYTHON) -m menuconfig
+	MENUCONFIG_STYLE='$(MENUCONFIG_STYLE)' $(PYTHON) tools/build/kconfig_level.py --menu
 
 config: menuconfig
 
@@ -343,11 +367,14 @@ config: menuconfig
 nconfig: menuconfig
 
 oldconfig:
+	@[ ! -f $(KCONFIG_CONFIG) ] || $(PYTHON) tools/build/kconfig_level.py $(KCONFIG_CONFIG)
 	$(PYTHON) -m oldconfig
 
 olddefconfig:
+	@[ ! -f $(KCONFIG_CONFIG) ] || $(PYTHON) tools/build/kconfig_level.py $(KCONFIG_CONFIG)
 	@[ ! -f $(KCONFIG_CONFIG) ] || $(PYTHON) tools/build/kconfig_dropped.py $(KCONFIG_CONFIG)
 	$(PYTHON) -m olddefconfig
+	@$(PYTHON) tools/build/kconfig_level.py --gaps $(KCONFIG_CONFIG)
 
 # A seeded combination of the selected ISA's native gate cell.
 .PHONY: randconfig
@@ -372,6 +399,7 @@ defconfig-%:
 	@$(PYTHON) tools/build/kconfig_dropped.py $(KCONFIG_CONFIG) || { rm -f $(KCONFIG_CONFIG); exit 1; }
 	@KCONFIG_CONFIG=$(KCONFIG_CONFIG) $(PYTHON) -m olddefconfig
 	@echo "[CONFIG] active = $*"
+	@$(PYTHON) tools/build/kconfig_level.py --gaps $(KCONFIG_CONFIG)
 
 # The committed defconfigs, regenerated from their fragments (`make lint`
 # checks them with --check).
@@ -395,6 +423,7 @@ QEMU_LOG_LEVEL ?= debug
 QEMU_LEVEL_LINE = CONFIG_LOG_LEVEL_$(shell printf '%s' '$(QEMU_LOG_LEVEL)' | tr '[:lower:]' '[:upper:]')=y
 $(QEMU_DEV_KCONFIG): $(KCONFIG_CONFIG) FORCE
 	@mkdir -p $(dir $@)
+	@$(PYTHON) tools/build/kconfig_level.py --check $(KCONFIG_CONFIG)
 	@case '$(QEMU_LOG_LEVEL)' in err|warn|info|debug) ;; \
 	  *) echo "QEMU_LOG_LEVEL=$(QEMU_LOG_LEVEL): want err, warn, info or debug" >&2; exit 1 ;; esac
 	@{ grep -v 'LOG_LEVEL' $(KCONFIG_CONFIG) && echo '$(QEMU_LEVEL_LINE)'; } >$@.new
@@ -450,7 +479,9 @@ $(X86_64_KCONFIG): $(X86_64_DEFCONFIG) $(X86_64_KCONFIG).src $(KCONFIG_FILES)
 # Compatibility alias for the gate's kernel-only builds. Remove after one release.
 x86_64: kernel-x86_64
 
+# A configuration this make has just expanded may turn on programs the table was not made with: it is made again.
 kernel-x86_64: $(X86_64_KCONFIG) $(IMAGE_HASHES_X86_64)
+	@[ '$(X86_64_ON)' = '$(x86_64_on)' ] || $(MAKE) --no-print-directory $(IMAGE_HASHES_X86_64)
 	$(call kernel_select,$(X86_64_KCONFIG),$(X86_64_SELECT),$(X86_64_KCONFIG:.config=-sel.config)); \
 	linker='$(X86_64_LINKER)'; \
 	if grep -qsx 'CONFIG_X86_BOOT_EFI=y' $(X86_64_KCONFIG:.config=-sel.config); then linker=arch/x86_64/boot/linker-x86_64-efi.ld; fi; \
@@ -528,7 +559,7 @@ kernel-aarch64: $(AARCH64_KCONFIG) $(IMAGE_HASHES_AARCH64)
 # `make defconfig-robot-sbc-aarch64+rpi5` selects the board in .config. `make rpi5` expands the
 # same profile into build/rpi5.config, builds the aarch64 kernel from it and
 # writes the flat Image the Pi firmware loads, build/rpi5/kernel8.img: copy it
-# to the SD card's FAT boot partition next to config.txt and the BCM2712 DTB.
+# to the SD card's FAT boot partition next to config.txt and the BCM2712 DTB, with the KERN_R.BIN and KERN_R.SIG beside it.
 # The firmware always loads that one file: put the same image there as KERN_A.BIN and `azos.slot=a` in cmdline.txt,
 # or a build that is not a development one does not know its slot (Documentation/update.md, "The slot that ran").
 # Nothing here writes a card, so the boot partition is not named: on a GPT card, `azos.part=<GUID of that partition>` in
@@ -584,6 +615,7 @@ rpi5-image: $(IMAGE_HASHES_AARCH64)
 	$(PYTHON) tools/lint/a53_843419.py $(AARCH64_ELF)
 	$(EMBED_IMAGE_ID) $(AARCH64_ELF)
 	"$(AARCH64_OBJCOPY)" -O binary $(AARCH64_ELF) $(RPI5_IMG)
+	@$(call recovery_slot,$(KCONFIG_CONFIG),$(RPI5_IMG),$(patsubst %/,%,$(dir $(RPI5_IMG))))
 	@echo "[RPI5] Built $(RPI5_IMG)"
 
 # ── AzOS-micro: the MCU kernel (strategic plan, phase 8) ─────────────────────

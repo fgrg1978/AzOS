@@ -6,7 +6,7 @@ use super::*;
 
 /// The sectors of a run that failed, one by one. One that fails while the device takes others is bad for good, and must not hold back what is
 /// written after it: a file's bytes are given up, and told by the next sync. Structure is not, so it ends the volume's writes.
-pub(super) fn write_singly(v: &'static Vol, run: &crate::bcache::Run, bytes: &[u8]) -> Result<(), FsError> {
+pub(super) fn write_singly(v: &'static Vol, claim: &WbClaim, run: &crate::bcache::Run, bytes: &[u8]) -> Result<(), FsError> {
     use core::sync::atomic::Ordering::Relaxed;
     for (k, sector) in bytes.chunks_exact(SECTOR_SIZE).enumerate() {
         let mut one = *run;
@@ -25,8 +25,13 @@ pub(super) fn write_singly(v: &'static Vol, run: &crate::bcache::Run, bytes: &[u
         // Noted before the line goes: a read that misses the line then sees the note.
         let noted = v.given_up.note(one.lba, sector);
         if !noted || !v.sector_cache.lock().give_up(&one) {
-            if noted { v.given_up.written(one.lba, 1); }
-            journal_strand(v);
+            if noted {
+                v.given_up.written(one.lba, 1);
+            } else if v.sector_cache.lock().holds_data(&one) {
+                // No room for its bytes, which stay in RAM. The list may still have a place, so that the next mount does not show the old ones.
+                v.given_up.note_unsaved(one.lba);
+            }
+            strand_listed(v, claim);
             return Err(FsError::Io);
         }
         // Lost and unwritten only if the remap neither moves it nor cuts it off before the unmount.
@@ -36,26 +41,53 @@ pub(super) fn write_singly(v: &'static Vol, run: &crate::bcache::Run, bytes: &[u
     Ok(())
 }
 
+/// The volume's writes end. The sectors given up since the medium's list was written go on it first, as nothing is written after.
+fn strand_listed(v: &'static Vol, claim: &WbClaim) {
+    if unsaved::owed(v) && unsaved::write_list(v, claim) { let _ = flush_quiet(v); }
+    journal_strand(v);
+}
+
 fn stored(v: &'static Vol, one: &crate::bcache::Run) {
     v.given_up.written(one.lba, 1);
     v.sector_cache.lock().checkin(one, true);
 }
 
-/// Past this many, a sector is not given up: it strands the volume, and its bytes stay in RAM.
+/// Sectors one mount keeps the bytes of. Past this many, or past [`NOTED_SLOTS`] in all, a sector is not given up: it strands the
+/// volume, and its bytes stay in RAM.
 const GIVEN_UP_SLOTS: usize = 8;
+/// Sectors noted at once, with those of earlier mounts: what fits on the medium's list.
+pub(super) const NOTED_SLOTS: usize = 31;
 
-/// File sectors whose bytes this mount gave up, with those bytes. Their cluster may already be in a chain and under a size on the
+struct Noted {
+    /// Sector 0 is free: it is never a file's.
+    sectors: [u64; NOTED_SLOTS],
+    /// The bytes of those this mount gave up.
+    bytes: [(u64, [u8; SECTOR_SIZE]); GIVEN_UP_SLOTS],
+}
+
+impl Noted {
+    /// Where `lba` is, or a free place for it.
+    fn place(&self, lba: u64) -> Option<usize> {
+        let at = |lba| self.sectors.iter().position(|&s| s == lba);
+        at(lba).or_else(|| at(0))
+    }
+}
+
+/// File sectors whose bytes this mount gave up, with those bytes, and those an earlier mount did, without. Their cluster may already be in a chain and under a size on the
 /// medium, while the device still holds what was there before, maybe a deleted file's: a read of one fails until a write lands
-/// there or a sync moves its cluster. The medium keeps no list of them: unmount ends the file before
-/// a sector that did not move, if nothing else of the file goes with it.
+/// there or a sync moves its cluster. The unmount ends the file before a sector that did not move, if nothing else of the file goes
+/// with it. The rest are on the medium's list ([`super::unsaved`]).
 pub(super) struct GivenUp {
     count: core::sync::atomic::AtomicUsize,
-    /// Sector 0 is free: it is never a file's.
-    at: SpinLock<[(u64, [u8; SECTOR_SIZE]); GIVEN_UP_SLOTS]>,
-    /// Sectors noted in a free slot so far.
+    at: SpinLock<Noted>,
+    /// Sectors noted so far, each once while its bytes wait.
     noted: core::sync::atomic::AtomicU32,
     /// [`stuck_key`] of a pass that left a sector where it was, `u64::MAX` when none did.
     stuck_at: core::sync::atomic::AtomicU64,
+    /// The sectors the medium's list names.
+    listed: SpinLock<[u64; NOTED_SLOTS]>,
+    /// The list's sector, 0 for none, and the volume's serial number.
+    list_place: SpinLock<(u32, u32)>,
 }
 
 /// `free_gen` `None`: whatever the FAT holds.
@@ -71,10 +103,37 @@ impl GivenUp {
     pub(super) const fn new() -> GivenUp {
         GivenUp {
             count: core::sync::atomic::AtomicUsize::new(0),
-            at: SpinLock::new([(0, [0; SECTOR_SIZE]); GIVEN_UP_SLOTS]),
+            at: SpinLock::new(Noted { sectors: [0; NOTED_SLOTS], bytes: [(0, [0; SECTOR_SIZE]); GIVEN_UP_SLOTS] }),
             noted: core::sync::atomic::AtomicU32::new(0),
             stuck_at: core::sync::atomic::AtomicU64::new(u64::MAX),
+            listed: SpinLock::new([0; NOTED_SLOTS]),
+            list_place: SpinLock::new((0, 0)),
         }
+    }
+
+    pub(super) fn place_list(&self, sector: u32, volume: u32) {
+        *self.list_place.lock() = (sector, volume);
+    }
+
+    pub(super) fn list_place(&self) -> Option<(u32, u32)> {
+        Some(*self.list_place.lock()).filter(|p| p.0 != 0)
+    }
+
+    pub(super) fn listed(&self) -> [u64; NOTED_SLOTS] {
+        *self.listed.lock()
+    }
+
+    pub(super) fn set_listed(&self, sectors: [u64; NOTED_SLOTS]) {
+        *self.listed.lock() = sectors;
+    }
+
+    /// Not saved, and its bytes are not here: an earlier mount gave it up, or there is no room for them. `false`: no room, which the list alone never runs out of.
+    pub(super) fn note_unsaved(&self, lba: u64) -> bool {
+        let mut at = self.at.lock();
+        let Some(i) = at.place(lba) else { return false };
+        if at.sectors[i] == 0 { self.count.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+        at.sectors[i] = lba;
+        true
     }
 
     /// The count [`GivenUp::stuck_since`] takes, read before the pass.
@@ -95,18 +154,14 @@ impl GivenUp {
 
     /// `false`: no room. Noted again, the newer bytes stay.
     fn note(&self, lba: u64, bytes: &[u8]) -> bool {
+        let Some(&bytes) = bytes.first_chunk() else { return false };
         let mut at = self.at.lock();
-        let slot = match at.iter().position(|s| s.0 == lba) {
-            Some(i) => i,
-            None => {
-                let Some(i) = at.iter().position(|s| s.0 == 0) else { return false };
-                self.count.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-                self.noted.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
-                i
-            }
-        };
-        at[slot].0 = lba;
-        at[slot].1.copy_from_slice(bytes);
+        let known = at.bytes.iter().position(|b| b.0 == lba);
+        let (Some(i), Some(k)) = (at.place(lba), known.or_else(|| at.bytes.iter().position(|b| b.0 == 0))) else { return false };
+        if at.sectors[i] == 0 { self.count.fetch_add(1, core::sync::atomic::Ordering::Relaxed); }
+        if known.is_none() { self.noted.fetch_add(1, core::sync::atomic::Ordering::AcqRel); }
+        at.sectors[i] = lba;
+        at.bytes[k] = (lba, bytes);
         true
     }
 
@@ -114,36 +169,48 @@ impl GivenUp {
     pub(super) fn written(&self, first: u64, count: u32) {
         if self.count.load(core::sync::atomic::Ordering::Relaxed) == 0 { return; }
         let end = first.saturating_add(u64::from(count));
-        for slot in self.at.lock().iter_mut().filter(|s| s.0 != 0 && (first..end).contains(&s.0)) {
-            slot.0 = 0;
+        let gone = |lba: u64| lba != 0 && (first..end).contains(&lba);
+        let mut at = self.at.lock();
+        for s in at.sectors.iter_mut().filter(|s| gone(**s)) {
+            *s = 0;
             self.count.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
         }
+        for b in at.bytes.iter_mut().filter(|b| gone(b.0)) { b.0 = 0; }
     }
 
     pub(super) fn covers(&self, first: u64, count: u32) -> bool {
         if self.count.load(core::sync::atomic::Ordering::Relaxed) == 0 { return false; }
         let end = first.saturating_add(u64::from(count));
-        self.at.lock().iter().any(|s| s.0 != 0 && (first..end).contains(&s.0))
+        self.at.lock().sectors.iter().any(|&s| s != 0 && (first..end).contains(&s))
     }
 
     pub(super) fn any(&self) -> bool {
         self.count.load(core::sync::atomic::Ordering::Relaxed) != 0
     }
 
+    /// Bytes written in this mount are not on the medium.
+    pub(super) fn any_bytes(&self) -> bool {
+        self.any() && self.at.lock().bytes.iter().any(|b| b.0 != 0)
+    }
+
     /// The sectors noted now, 0 for a free slot.
-    pub(super) fn sectors(&self) -> [u64; GIVEN_UP_SLOTS] {
-        let mut out = [0; GIVEN_UP_SLOTS];
-        for (o, s) in out.iter_mut().zip(self.at.lock().iter()) { *o = s.0; }
-        out
+    pub(super) fn sectors(&self) -> [u64; NOTED_SLOTS] {
+        self.at.lock().sectors
     }
 
     pub(super) fn bytes_of(&self, lba: u64) -> Option<[u8; SECTOR_SIZE]> {
         if lba == 0 { return None; }
-        self.at.lock().iter().find(|s| s.0 == lba).map(|s| s.1)
+        self.at.lock().bytes.iter().find(|b| b.0 == lba).map(|b| b.1)
     }
 
     pub(super) fn reset(&self) {
-        for s in self.at.lock().iter_mut() { s.0 = 0; }
+        {
+            let mut at = self.at.lock();
+            at.sectors = [0; NOTED_SLOTS];
+            for b in at.bytes.iter_mut() { b.0 = 0; }
+        }
+        self.set_listed([0; NOTED_SLOTS]);
+        self.place_list(0, 0);
         self.count.store(0, core::sync::atomic::Ordering::Relaxed);
         self.stuck_at.store(u64::MAX, core::sync::atomic::Ordering::Release);
     }

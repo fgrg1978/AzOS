@@ -39,7 +39,10 @@ mod keyset_dev;
 #[cfg(feature = "key-rotation")]
 pub use azos_crypto::keyset::RECORD_MAX_LEN as KEY_RECORD_MAX_LEN;
 #[cfg(feature = "key-rotation")]
-pub use keyset_dev::{key_set_apply, key_set_load, key_set_status, KeySetStatus, KEY_SET_N};
+pub use keyset_dev::{
+    key_set_apply, key_set_last_is, key_set_load, key_set_may_agree, key_set_retires_running, key_set_status, key_set_without_recovery,
+    KeySetStatus, KEY_SET_N,
+};
 #[cfg(feature = "key-rotation")]
 pub use trust::Judged as KeySetDecision;
 #[cfg(feature = "boot-slots")]
@@ -62,7 +65,7 @@ use azos_fs::azvol as engine;
 pub mod pkg_apply;
 
 pub use pure::{
-    BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader, PackagesGone, PackagesRun,
+    BootHold, BootMeta, BootMetaRecord, BootValidateOutcome, Crc32State, HoldNote, OtaHeader, PackagesGone, PackagesRun, Leave, NoWayBack, Undone, ota_way_back_pure,
     StagedSet, SwitchRefusal, KnownFloors, RepairRefusal, ota_install_refused_pure, ota_kernel_install_pure, ota_switch_pure, ota_update_allowed_pure,
     OTA_FLAG_COMPRESSED, OTA_FLAG_SIGNED, OTA_HEADER_SIZE, OTA_HEADER_VERSION, OTA_MAGIC,
     OTA_PLATFORM_K1, OTA_PLATFORM_QEMU, OTA_PLATFORM_VF2,
@@ -71,7 +74,7 @@ pub use pure::{
     crc32, ota_packages_gone_pure, ota_boot_exhausted, ota_boot_validate_pure, ota_check_rollback_pure,
     ota_void_boot_pure, ota_confirm_boot_pure, ota_recv_allowed_pure, ota_running_slot_pure,
     ota_loader_slot_pure, ota_boot_floor_pure, ConfirmRefusal, RecvRefusal, RunningSlot, BootFloorRefusal,
-    ota_encode_header, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
+    ota_encode_header, ota_image_machine, ota_inactive_slot_pure, ota_sidecar_verdict, ota_split_stream, ota_stream_len, ota_stream_refused_pure, SidecarVerdict,
     ota_mark_boot_good_pure, ota_next_seq, ota_parse_header, ota_slot_char,
     ota_pick_boot_meta_record, ota_pick_meta_write_slot, ota_validate_header,
     boot_meta_file, boot_meta_format_ok, ota_boot_meta_state, ota_meta_write_target, ota_new_volume_pure, ota_stored_meta_pure,
@@ -115,7 +118,7 @@ pub use boot_trust::{BootTrust, REQUIRE_SIG};
 pub use secure_boot::{
     BootTrustReason, SecureBootInfo,
     secure_boot_verify_slot, secure_boot_verify_slot_detailed, secure_boot_verify_slot_floored,
-    secure_boot_verify_staged_detailed, secure_boot_verify_staged_with_sidecar, secure_boot_verify_image_detailed,
+    secure_boot_verify_staged_detailed, secure_boot_verify_staged_with_sidecar,
     secure_boot_info,
     secure_boot_sig_path, secure_boot_tmp_path,
     secure_boot_verify_other_slots, SECURE_BOOT_PUBKEY,

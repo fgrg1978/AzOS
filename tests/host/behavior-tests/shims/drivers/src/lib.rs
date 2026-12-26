@@ -352,8 +352,10 @@ pub fn machine_wakes() { AWAKE.wake(now()); }
 pub mod timer_arm;
 pub fn sched_hz_get() -> u64 { 100 }
 pub use azos_config::{WATCHDOG_MS_DEFAULT, WATCHDOG_MS_FLOOR};
+#[path = "../../../../../../crates/core/time/src/watchdog.rs"]
+pub mod watchdog;
 pub mod watch;
-pub use watch::{idle_keepalive_us, timer_overdue, wdt_counter, wdt_has_hardware, wdt_init, wdt_kick, Cpu, ARCH, CFG_WATCHDOG_MS};
+pub use watch::{idle_keepalive_us, timer_overdue, watchdog, wdt_counter, wdt_has_hardware, wdt_init, wdt_kick, Cpu, ARCH, CFG_WATCHDOG_MS};
 
 pub use wcet::read_cycles;
 

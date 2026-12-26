@@ -17,11 +17,9 @@ use azos_abi::ushell::{Move, SPAWN_F_DIE_WITH_PARENT, SPAWN_F_DOMAIN_CAP, SPAWN_
 use azos_inspect_lib::{str_in, Inspector, Source};
 use azos_libsys as sys;
 use azos_login::{LoginIdl, MsgDesc, CREDENTIAL_WORDS, KEY_BYTES, KEY_WORDS, NAME_WORDS};
-use daemon::{Daemon, Kernel};
+use daemon::{now_ns, Daemon, Kernel, ReapWait};
 
 const SHELL: &[u8] = b"/fat/SH.ELF\0";
-/// How long a stopped shell is waited for. A forced stop takes effect when the shell next runs (its next syscall, or its next timer tick), so the wait is in time, not in yields.
-const REAP_WAIT_NS: u64 = 5_000_000_000;
 const REAP_STEP_MS: u64 = 2;
 
 struct Sys {
@@ -67,20 +65,15 @@ impl Kernel for Sys {
         // Spelled out, not imported: the seccomp tests' scanner reads a `use` of a `sys::dev` item as a libsys function.
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
-        // The call's message is built from this copy, which is overwritten after.
         let mut copy = *credential;
-        let r = sys::dev::value(c.login(user, copy));
-        azos_crypto::ct::secure_zero(&mut copy);
-        r
+        sys::dev::value(c.login(user, sys::dev::keys::Credential::take(&mut copy)))
     }
 
     fn make_first(&mut self, user: [u64; NAME_WORDS], credential: &[u64; CREDENTIAL_WORDS], code: u64) -> Result<u64, u32> {
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
         let mut copy = *credential;
-        let r = sys::dev::value(c.first_user(user, copy, code));
-        azos_crypto::ct::secure_zero(&mut copy);
-        r
+        sys::dev::value(c.first_user(user, sys::dev::keys::Credential::take(&mut copy), code))
     }
 
     fn start_session(&mut self, name: &[u8]) -> Result<u32, isize> {
@@ -110,7 +103,8 @@ impl Kernel for Sys {
     fn answer_usb(&mut self, claim: u64, yes: bool) -> Result<(), u32> {
         use sys::dev::KeysCall;
         let mut c = sys::dev::KeysClient::new(sys::dev::Ep(self.keys));
-        sys::dev::value(c.device_answer(claim, yes.into()))
+        // The grant is of the passphrase just verified.
+        sys::dev::value(c.device_answer(claim, yes.into(), sys::dev::keys::Credential::none()))
     }
 
     fn set_key(&mut self, key: [u64; KEY_WORDS]) -> Result<(), u32> {
@@ -134,12 +128,13 @@ impl Kernel for Sys {
         if let Some(task) = self.session.as_ref().and_then(|s| s.task.as_ref()) {
             let _ = sys::domain::stop(task, sys::domain::Stop::force(sys::StopReason::SUPERVISOR).subtree());
         }
-        let deadline = sys::vdso_now_ns().saturating_add(REAP_WAIT_NS);
+        let clock = || now_ns(sys::vdso_now_ns(), sys::uptime_ecall);
+        let wait = ReapWait::from(clock());
         loop {
             if self.session_gone(tid) {
                 return true;
             }
-            if sys::vdso_now_ns() >= deadline {
+            if wait.is_over(clock()) {
                 break;
             }
             sys::sleep(REAP_STEP_MS);

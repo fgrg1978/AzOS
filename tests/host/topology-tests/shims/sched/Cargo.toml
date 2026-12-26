@@ -6,5 +6,9 @@ license = "Apache-2.0 OR GPL-2.0-only"
 publish = false
 description = "Host stand-in for azos_sched's task-pool lookup, used only by tests/host/topology-tests' P1 cap-seed bridge suite. NOT part of the kernel."
 
+[features]
+# Declared for the pulled tid_scan.rs; its canary runs in sched-policy-tests.
+tid-noconfirm-canary = []
+
 [dependencies]
 azos_limits = { path = "../../../../../crates/core/limits" }

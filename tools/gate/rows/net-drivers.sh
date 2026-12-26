@@ -24,7 +24,7 @@ nic_msi_row() { # nic_msi_row <label> <riscv64|aarch64> <e1000e|igb> <PASS|CANAR
     if [ "$isa" = riscv64 ]; then
         kbuild "qemu,pci,e1000e,igc" || return; ci_kernel_check || return; cp "$KERNEL" "$kcopy"
         par_ready
-        "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
+        "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
     else
         a64_kbuild "qemu,pci,e1000e,igc" || { bad; echo "      the aarch64 kernel did NOT build (row not run)"; return; }
         a64_kernel_check || return; cp "$A64_IMG" "$kcopy"
@@ -92,8 +92,8 @@ nicq_ptp_row() { # nicq_ptp_row <label> <riscv64|aarch64|x86_64> <PASS|CANARY>
             def="$CI_LOG_DIR/$tag.defconfig"
             { cat config/defconfigs/robot-sbc-x86_64-dev+qemu+linux+pci.config; printf '%s\n' "${want[@]}"; } >"$def"
             rm -f "$kcopy" "$kcopy.features"
-            make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" \
-                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-nicq-ptp" X86_64_IMG="$kcopy" >/dev/null 2>&1 \
+            logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" \
+                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-nicq-ptp" X86_64_IMG="$kcopy" \
                 && builtin printf '\n' >"$kcopy.features" || { bad; echo "      make x86_64 did not build"; return; }
             for l in "${want[@]}"; do
                 grep -qxF "$l" "$AZOS_OUT/build/x86_64-$tag.config" || { bad; echo "      the x86_64 Kconfig lost $l"; return; }
@@ -120,7 +120,7 @@ print(*(x.getsockname()[1] for x in s))')"
             || why="the kernel image was refused"
     else
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" "${mmio[@]}" "${nics[@]}" </dev/null >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -smp 2 -kernel "$kcopy" "${mmio[@]}" "${nics[@]}" </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${mmio[@]}" "${nics[@]}" </dev/null >"$log" 2>&1 &
         fi
@@ -181,8 +181,8 @@ nic_iommu_row() { # nic_iommu_row <label> <riscv64|aarch64|x86_64> <e1000e|igb> 
             a64_kernel_check || return; cp "$A64_IMG" "$kcopy" ;;
         x86_64)
             unit=vt-d def="$(x86_fc_defconfig)"
-            make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" X86_64_SELECT="$feats" \
-                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-$tdir" X86_64_IMG="$kcopy" >/dev/null 2>&1 \
+            logged make x86_64 X86_64_DEFCONFIG="$def" X86_64_KCONFIG="$AZOS_OUT/build/x86_64-$tag.config" X86_64_SELECT="$feats" \
+                X86_64_TARGET_DIR="$AZOS_OUT/target/x86_64-iommu-$tdir" X86_64_IMG="$kcopy" \
                 && builtin printf '%s\n' "$feats" >"$kcopy.features" || { bad; echo "      make x86_64 ($feats) did not build"; return; }
             grep -qx 'CONFIG_DEVICE_FAIL_CLOSED=y' "$AZOS_OUT/build/x86_64-$tag.config" || { bad; echo "      the x86_64 Kconfig lost DEVICE_FAIL_CLOSED=y"; return; } ;;
     esac
@@ -192,7 +192,7 @@ nic_iommu_row() { # nic_iommu_row <label> <riscv64|aarch64|x86_64> <e1000e|igb> 
             || { rm -f "$kcopy" "$kcopy.features"; return; }
     else
         if [ "$isa" = riscv64 ]; then
-            "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -device riscv-iommu-pci "${dev[@]}" </dev/null >"$log" 2>&1 &
+            "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -device riscv-iommu-pci "${dev[@]}" </dev/null >"$log" 2>&1 &
         else
             "$QEMU_A64" -M virt,gic-version=3,iommu=smmuv3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kcopy" "${dev[@]}" </dev/null >"$log" 2>&1 &
         fi

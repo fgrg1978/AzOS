@@ -4,7 +4,7 @@
 
 use crate::pure::has_nul;
 use azos_rt_core::page::size as page_size;
-use azos_rt_core::{invoke, invoke_args, invoke_desc, invoke_values, invoke_writes, syscall1, syscall2, syscall3, syscall4, syscall5, syscall_replies};
+use azos_rt_core::{invoke, invoke_args, invoke_desc_values, invoke_values, invoke_writes, syscall1, syscall2, syscall3, syscall4, syscall5, syscall_replies};
 
 /// `azos_libsys` leaves these items out on riscv32, which std does not build for.
 macro_rules! word64 {

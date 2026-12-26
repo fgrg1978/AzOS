@@ -74,6 +74,7 @@ class AmdViSkip(unittest.TestCase):
         entry = [e for e in skip_allow.load(skip_allow.DEFAULT_ALLOW) if "dma-remap" in e[1]]
         self.assertEqual(len(entry), 1)
         needs = {r["key"] for r in remap_rows() if DEVICE in r["args"] or r["fn"] == "x86_iommu_nvme2_row"
+                 or r["fn"] == "blk_pci_row" and r["args"][0] == "x86_64"
                  or r["fn"] == "x86_ahci_row" and re.fullmatch("IOMMU|IOMMUCANARY|LATE", r["args"][1])}
         allowed = {r["key"] for r in ROWS if entry[0][0].fullmatch(r["key"])}
         self.assertEqual(allowed, needs)

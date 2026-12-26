@@ -130,7 +130,7 @@ fn block_entry_carries_deadline() {
 
 /// The ring page whose next send publishes one more entry, as an owner on another hart would.
 static LATE: AtomicUsize = AtomicUsize::new(0);
-fn hook_send_publishes(_o: u32, _c: u64, d: SharedWindow<'_>, _label: u32) -> OpResult {
+fn hook_send_publishes(_o: u32, _c: u64, d: SharedWindow<'_>, _label: &dyn Fn() -> u32) -> OpResult {
     let phys = LATE.swap(0, AOrd::SeqCst);
     if phys != 0 {
         // SAFETY: the pass that calls this hook only reads the tail and the entries before it.

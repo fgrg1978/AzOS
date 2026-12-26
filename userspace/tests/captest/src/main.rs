@@ -15,6 +15,8 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("captest: no syscall instruction or board table for this ISA (riscv64, aarch64, x86_64)");
 
+use core::sync::atomic::{AtomicU32, Ordering};
+
 #[cfg(not(target_arch = "x86_64"))]
 use azos_abi::cap::CapPerms;
 #[cfg(not(target_arch = "x86_64"))]
@@ -29,7 +31,7 @@ mod verdict;
 
 /// Handlers' permission denial (`NotOwner`), not dispatch's `-1`.
 
-static mut FAILURES: u32 = 0;
+static FAILURES: AtomicU32 = AtomicU32::new(0);
 
 /// Issues the trap directly, skipping libsys and the vDSO page.
 ///
@@ -119,7 +121,7 @@ fn report(name: &[u8], ok: bool, rc: isize) {
         .s(name).s(b" rc=").i(rc)
         .flush();
     if !ok {
-        unsafe { FAILURES += 1; }
+        FAILURES.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -272,7 +274,7 @@ fn stamped_reads() {
         (sys::SENSOR_INSTANCE_ENCODER, 16, azos_limits::SENSOR_ODOM_HZ as u32, b"ENCODER"),
         (sys::SENSOR_INSTANCE_RANGE, 4, azos_limits::SENSOR_SLOW_HZ as u32, b"RANGE"),
     ];
-    let before = unsafe { FAILURES };
+    let before = FAILURES.load(Ordering::Relaxed);
     for &(ty, plen, rate, name) in TYPES.iter() {
         let max_age = max_age_ns(rate, SAMPLE_FLOOR_NS);
         let Some(cap) = sys::dev::lookup(sys::dev::key::SENSOR, ty as u32) else {
@@ -333,7 +335,7 @@ fn stamped_reads() {
     let mut short = [0u8; 23];
     report(b"sensor read(IMU, 23-byte buffer) reports the 24-byte record",
            matches!(imu.map(|e| sys::dev::sensor_read(e, &mut short)), Some(Ok(smp)) if smp.len == 24), 0);
-    if unsafe { FAILURES } == before {
+    if FAILURES.load(Ordering::Relaxed) == before {
         sys::println(b"[CAPTEST] sensorts: IMU and RANGE stamped, ODOM and ENCODER stamped or not ready, samples within bound and monotonic");
     }
 }
@@ -350,7 +352,7 @@ fn stamped_reads() {
 /// it. Canary: the runtime canary `frame-blank` (the capture task commits zeros).
 fn frame_reads() {
     let Some(ep) = sys::dev::lookup(sys::dev::key::FRAME, 0) else { return };
-    let before = unsafe { FAILURES };
+    let before = FAILURES.load(Ordering::Relaxed);
     let bytes = sys::dev::frame_buffer_bytes(ep).unwrap_or(0) as usize;
     let (Some(mut buf), Some(mut small)) = (sys::dev::frame_buffer(bytes).ok(), sys::dev::frame_buffer(1).ok()) else {
         report(b"frame: buffers", false, -1);
@@ -394,7 +396,7 @@ fn frame_reads() {
     }
     report(b"the next frame is a later one", matches!(next, Some(n) if n.seq > m.seq && n.acq_ns >= m.acq_ns), next.map_or(-1, |n| n.seq as isize));
     report(b"frame_close", sys::dev::frame_close(ep) == Ok(()), 0);
-    if unsafe { FAILURES } == before {
+    if FAILURES.load(Ordering::Relaxed) == before {
         sys::println(b"[CAPTEST] frame: a camera frame reached ring 3 in a buffer of its own, a JPEG acquired before the call, the next one later");
     }
 }
@@ -404,7 +406,7 @@ fn stamped_fail(name: &[u8], what: &[u8], rc: isize) {
         .s(b"[CAPTEST]  FAIL  sensor_read_ts(").s(name)
         .s(b"): ").s(what).s(b" rc=").i(rc)
         .flush();
-    unsafe { FAILURES += 1; }
+    FAILURES.fetch_add(1, Ordering::Relaxed);
 }
 
 struct BlockRing {
@@ -1249,7 +1251,7 @@ pub extern "C" fn _start() -> ! {
 
     abi_cases::run(&mut RingThree);
 
-    let failed = unsafe { FAILURES };
+    let failed = FAILURES.load(Ordering::Relaxed);
     if failed == 0 {
         sys::println(b"[CAPTEST] ALL PASSED");
         sys::exit(0);

@@ -427,7 +427,7 @@ par_row udp_empty_canary_row "udp: canary, empty queue answers 0 (arm)" arm
 
 # gate-slot: panic_splice_row 10
 gate_rows_panic_splice_row() {
-panic_splice_row() { # panic_splice_row <label> <isa: rv|arm> <want: pass|stop|splice|fatal|fatalskip|nested|rereport> [kernel command line]
+panic_splice_row() { # panic_splice_row <label> <isa: rv|arm> <want: pass|stop|splice|fatal|fatalskip|fatalnorec|nested|rereport|hold> [kernel command line]
     local label="$1" isa="$2" want="$3" app="${4:-}" why="" try=1 tries=1 pid i v
     printf "  %-26s" "${label}..."
     local tag; tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
@@ -441,7 +441,9 @@ panic_splice_row() { # panic_splice_row <label> <isa: rv|arm> <want: pass|stop|s
         kimg="$CI_LOG_DIR/${tag}-kernel.img"; cp "$A64_IMG" "$kimg"
     fi
     par_ready
-    case "$want" in pass|fatal|nested|rereport) ;; *) tries=$PANIC_SPLICE_TRIES ;; esac
+    case "$want" in pass|fatal|nested|rereport|hold) ;; *) tries=$PANIC_SPLICE_TRIES ;; esac
+    local end='Crash counter = \|\[TRACE\] cpu0\|no second report; '
+    [ "$want" = hold ] && end='Rebooting in \|no second report; '
     while [ "$try" -le "$tries" ]; do
         rm -f "$log"; : >"$log"
         if [ "$isa" = rv ]; then
@@ -453,7 +455,7 @@ panic_splice_row() { # panic_splice_row <label> <isa: rv|arm> <want: pass|stop|s
         fi
         pid=$!; i=0
         while [ "$i" -lt 120 ]; do
-            grep -aq 'Crash counter = \|\[TRACE\] cpu0\|no second report; ' "$log" 2>/dev/null && { sleep 1; break; }
+            grep -aq "$end" "$log" 2>/dev/null && { sleep 1; break; }
             kill -0 "$pid" 2>/dev/null || break
             i=$((i + 1)); sleep 0.5
         done
@@ -483,10 +485,16 @@ par_row panic_splice_row "fatal: report not spliced by a console flood (rv)"  rv
 par_row panic_splice_row "fatal: report not spliced by a console flood (arm)" arm fatal     "canary=panic-splice-fatal"
 par_row panic_splice_row "fatal: no quiesce, quiesce canary (rv)"             rv  fatalskip "canary=panic-splice-fatal,panic-quiesce-skip"
 par_row panic_splice_row "fatal: no quiesce, quiesce canary (arm)"            arm fatalskip "canary=panic-splice-fatal,panic-quiesce-skip"
+par_row panic_splice_row "fatal: no RAM record, record canary (rv)"           rv  fatalnorec "canary=panic-splice-fatal,halt-record-skip"
+par_row panic_splice_row "fatal: no RAM record, record canary (arm)"          arm fatalnorec "canary=panic-splice-fatal,halt-record-skip"
 par_row panic_splice_row "panic: a panic inside the handler prints one line (rv)"  rv  nested   "canary=panic-nested"
 par_row panic_splice_row "panic: a panic inside the handler prints one line (arm)" arm nested   "canary=panic-nested"
 par_row panic_splice_row "panic: nested, second report canary (rv)"               rv  rereport "canary=panic-nested,panic-nested-report"
 par_row panic_splice_row "panic: nested, second report canary (arm)"              arm rereport "canary=panic-nested,panic-nested-report"
+par_row panic_splice_row "panic: in a console hold, one CPU (rv)"             rv  hold "canary=panic-in-boot-hold"
+par_row panic_splice_row "panic: in a console hold, one CPU (arm)"            arm hold "canary=panic-in-boot-hold"
+par_row panic_splice_row "panic: in a console hold, shared lock (rv)"         rv  hold "canary=panic-in-hold"
+par_row panic_splice_row "panic: in a console hold, shared lock (arm)"        arm hold "canary=panic-in-hold"
 } # gate rows
 
 # gate-slot: aarch64_ota_boot_good 20
@@ -1492,7 +1500,7 @@ gate_rows_x86_panic_splice_row() {
     # ── GR5: the panic report is not spliced (see the rv/arm rows,
     # `panic_splice_row`, for the property and the read). Same smoke and
     # canaries on x86_64, -smp 2; judged by `panic_splice_judge`.
-    x86_panic_splice_row() { # x86_panic_splice_row <label> <want: pass|stop|splice|fatal|fatalskip|nested|rereport> [kernel command line]
+    x86_panic_splice_row() { # x86_panic_splice_row <label> <want: pass|stop|splice|fatal|fatalskip|fatalnorec|nested|rereport|hold> [kernel command line]
         local label="$1" want="$2" app="${3:-}" why="" try=1 tries=1 v
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
@@ -1501,9 +1509,11 @@ gate_rows_x86_panic_splice_row() {
         x86_kbuild "use-robot,panic-splice-smoke" "$kimg" || { bad; echo "      make x86_64 (panic-splice-smoke) did not build"; return; }
         par_ready
         local -a ap=(); [ -n "$app" ] && ap=(-append "$app")
-        case "$want" in pass|fatal|nested|rereport) ;; *) tries=$PANIC_SPLICE_TRIES ;; esac
+        case "$want" in pass|fatal|nested|rereport|hold) ;; *) tries=$PANIC_SPLICE_TRIES ;; esac
+        local end='Crash counter = |\[TRACE\] cpu0|no second report; (halted|rebooting in [0-9]+ ms)'
+        [ "$want" = hold ] && end='Rebooting in [0-9]+ ms\.\.\.|no second report; '
         while [ "$try" -le "$tries" ]; do
-            x86_qemu "$kimg" "$log" 60 'Crash counter = |\[TRACE\] cpu0|no second report; (halted|rebooting in [0-9]+ ms)' -smp 3 ${ap[@]+"${ap[@]}"} || { rm -f "$kimg" "$kimg.features"; return; }
+            x86_qemu "$kimg" "$log" 60 "$end" -smp 3 ${ap[@]+"${ap[@]}"} || { rm -f "$kimg" "$kimg.features"; return; }
             v="$(splice_judge_for "$want" "$log")"
             why="$(panic_splice_verdict "$want" "$v")"
             [ -z "$why" ] && break
@@ -1528,10 +1538,16 @@ gate_rows_x86_panic_splice_row() {
         "fatal: report not spliced by a console flood (x86)" fatal "canary=panic-splice-fatal"
     par "fatal: no quiesce, quiesce canary (x86)" x86_panic_splice_row \
         "fatal: no quiesce, quiesce canary (x86)" fatalskip "canary=panic-splice-fatal,panic-quiesce-skip"
+    par "fatal: no RAM record, record canary (x86)" x86_panic_splice_row \
+        "fatal: no RAM record, record canary (x86)" fatalnorec "canary=panic-splice-fatal,halt-record-skip"
     par "panic: a panic inside the handler prints one line (x86)" x86_panic_splice_row \
         "panic: a panic inside the handler prints one line (x86)" nested "canary=panic-nested"
     par "panic: nested, second report canary (x86)" x86_panic_splice_row \
         "panic: nested, second report canary (x86)" rereport "canary=panic-nested,panic-nested-report"
+    par "panic: in a console hold, one CPU (x86)" x86_panic_splice_row \
+        "panic: in a console hold, one CPU (x86)" hold "canary=panic-in-boot-hold"
+    par "panic: in a console hold, shared lock (x86)" x86_panic_splice_row \
+        "panic: in a console hold, shared lock (x86)" hold "canary=panic-in-hold"
 
     # The backtrace a panic prints (Kconfig PROFILER), symbolized, on every ISA:
     # the panic-splice smoke's culprit task panics in a kernel built with frame

@@ -353,7 +353,7 @@ fn each_used_rule_counts() {
             set_used_rule_for_tests(rule);
             *SHOWN.lock().unwrap() = None;
             arm_blank(Some((used, 2)));
-            let code = if erase { rw.erase(name.digest()) } else { rw.ask(name.digest()) }.code;
+            let code = if erase { rw.erase(install::number(&name).unwrap()) } else { rw.ask(install::number(&name).unwrap()) }.code;
             assert_eq!(run(INSTALL_TARGET, true, 0, 1), Err(IO_ERR_PERM), "{rule:?}: written before the answer");
             let shown = *SHOWN.lock().unwrap();
             install::answer(shown.map_or(0, |b| b.question), true, u64::MAX);
@@ -370,7 +370,7 @@ fn each_used_rule_counts() {
         install::reset_for_tests();
         set_used_rule_for_tests(rule);
         arm_blank(Some((Blank { used: false, ..used }, 2)));
-        assert_eq!((rw.erase(name.digest()).code, rw.ask(name.digest()).code), (outcome::NO_RESOURCE, outcome::OK), "{rule:?}");
+        assert_eq!((rw.erase(install::number(&name).unwrap()).code, rw.ask(install::number(&name).unwrap()).code), (outcome::NO_RESOURCE, outcome::OK), "{rule:?}");
     }
     arm_blank(None);
     install::reset_for_tests();
@@ -403,15 +403,17 @@ fn erase_progress_reaches_asker() {
     arm_blank(Some((Blank { name, sectors: 5000, block_shift: 9, used: true, opens: false, question: 0 }, 2)));
 
     let yes = |rw: &mut BlockServer| {
-        assert_eq!(rw.erase(name.digest()).code, outcome::OK);
+        assert_eq!(rw.erase(install::number(&name).unwrap()).code, outcome::OK);
         install::answer(SHOWN.load(Ordering::SeqCst), true, u64::MAX);
     };
+    let by_record = (rw.erase(name.record_id()).code, rw.ask(name.record_id()).code);
+    assert_eq!(by_record, (outcome::NO_RESOURCE, outcome::NO_RESOURCE), "the number in the records asks for no disk");
     arm_turns(&[0x8000, 0]);
     yes(&mut rw);
     for part in [0, 0x8000] {
         let now = rw.asked().value;
         assert_eq!((asked_state(now), asked_part(now)), (ASKED_ERASING, part));
-        assert_eq!((rw.erase(name.digest()).code, run(INSTALL_TARGET, true, 0, 1)), (outcome::BUSY, Err(IO_ERR_PERM)));
+        assert_eq!((rw.erase(install::number(&name).unwrap()).code, run(INSTALL_TARGET, true, 0, 1)), (outcome::BUSY, Err(IO_ERR_PERM)));
     }
     assert!(ENDED.lock().unwrap().is_empty());
     assert_eq!((rw.asked().value, rw.asked().value), (ASKED_ERASED | ASKED_WHOLE, ASKED_ERASED | ASKED_WHOLE));
@@ -455,7 +457,7 @@ fn installer_waits_for_yes() {
     ERASED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     static OPENED: Mutex<Vec<(u64, bool)>> = Mutex::new(Vec::new());
     OPENED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    crate::block_host::set_install_hooks(show, || (), |name, how| ERASED.lock().unwrap().push((name.digest(), how)), |name, open| OPENED.lock().unwrap().push((name.digest(), open)));
+    crate::block_host::set_install_hooks(show, || (), |name, how| ERASED.lock().unwrap().push((install::number(name).unwrap(), how)), |name, open| OPENED.lock().unwrap().push((install::number(name).unwrap(), open)));
     let who = |badge, rights| BlockServer(Caller { tid: azos_sched::current_task_tid(), badge, rights, ep: 0 });
     let mut rw = who(INSTALL_TARGET, CapPerms::RW);
     let disk = Blank {
@@ -469,8 +471,17 @@ fn installer_waits_for_yes() {
     let number = || SHOWN.lock().unwrap().map_or(0, |b| b.question);
     assert_eq!(rw.blank(0).code, outcome::NO_RESOURCE);
     arm_blank(Some((disk, 2)));
+    // No number for it before there is a seed: another would do for a disk made to have it.
+    install::forget_key_for_tests();
+    install::set_draw(|_| false);
+    assert_eq!((rw.blank(0).code, rw.ask(disk.name.digest(&[0; 2])).code), (outcome::NOT_READY, outcome::NO_RESOURCE));
+    install::set_draw(|b| {
+        b.fill(7);
+        true
+    });
     let seen_as = rw.blank(0).value;
-    assert_eq!((seen_as.name, seen_as.id_kind, &seen_as.id[..seen_as.id_len as usize], seen_as.sectors, seen_as.block_shift), (disk.name.digest(), BLANK_ID_SERIAL, &b"WD-1234"[..], 5000, 12));
+    assert_eq!(seen_as.name, disk.name.digest(&[0x0707_0707_0707_0707; 2]), "the key of this boot is not in it");
+    assert_eq!((seen_as.name, seen_as.id_kind, &seen_as.id[..seen_as.id_len as usize], seen_as.sectors, seen_as.block_shift), (install::number(&disk.name).unwrap(), BLANK_ID_SERIAL, &b"WD-1234"[..], 5000, 12));
     assert_eq!((rw.blank(1).code, rw.ask(seen_as.name ^ 1).code), (outcome::NO_RESOURCE, outcome::NO_RESOURCE));
 
     // The right is this badge's, and each half of it is asked for.
@@ -508,6 +519,13 @@ fn installer_waits_for_yes() {
         assert_eq!(*OPENED.lock().unwrap(), [(seen_as.name, false)]);
     }
     arm_blank(Some((disk, 2)));
+
+    // The time of the question is over before the one that asked comes for the yes.
+    OPENED.lock().unwrap().clear();
+    assert_eq!(rw.ask(seen_as.name).code, outcome::OK);
+    install::answer(number(), true, 0);
+    assert_eq!((rw.asked().value, run(INSTALL_TARGET, true, 0, 1)), (ASKED_NOT_DONE, Err(IO_ERR_PERM)));
+    assert_eq!(*OPENED.lock().unwrap(), [(seen_as.name, false)]);
 
     // What was opened, or only asked, ends with the task that asked: whoever has the right after it asks again.
     let me = azos_sched::current_task_tid();

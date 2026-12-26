@@ -116,3 +116,13 @@ pub fn subject_of(rule: u8, subject: u32) -> Subject {
         _ => Subject::None,
     }
 }
+
+/// The Domain a record of rule `rule` about `subject` is of, `None` for a subject of no Domain. `task_domain` answers for a task: its own
+/// Domain, never that of another that has its place by then.
+pub fn domain_of(rule: u8, subject: u32, task_domain: impl FnOnce(u32) -> Option<u32>) -> Option<u32> {
+    match subject_of(rule, subject) {
+        Subject::Task(tid) => task_domain(tid),
+        Subject::Domain(key) => Some(key),
+        Subject::None => None,
+    }
+}

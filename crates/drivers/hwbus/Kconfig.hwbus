@@ -21,7 +21,7 @@ config MMIO_MAP_MAX_MB
 choice HWBUS_AUTOBIND
     prompt "Hardware bus: which detected devices get a driver (HWBUS_AUTOBIND)"
     default HWBUS_AUTOBIND_TOPOLOGY if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
-    default HWBUS_AUTOBIND_TOPOLOGY if PRESET_ROBOT || PRESET_INDUSTRIAL || PRESET_AUTOMOTIVE
+    default HWBUS_AUTOBIND_TOPOLOGY if CONTROL_DOMAIN
     default HWBUS_AUTOBIND_TOPOLOGY if PRESET_FIRMWARE || PRESET_WEARABLE
     default HWBUS_AUTOBIND_AUTO
     help
@@ -32,10 +32,12 @@ choice HWBUS_AUTOBIND
       driver. Either way every device is detected and listed in the
       introspection tree's `devices/`; the choice is only about binding.
 
-      Presets: desktop, server, IoT/HMI, gateway and generic bind
-      automatically; robot, industrial, automotive, firmware and wearable
-      bind only what the signed topology declares, and so does any image
-      with the separation-static or confidential posture.
+      Any image with the separation-static or confidential posture binds
+      only what the signed topology declares. So do, in every posture, the
+      robot, industrial and automotive presets, where a device nobody
+      declared must not reach what moves, and the firmware and wearable
+      ones, whose board topology names every device. The others bind
+      automatically.
 
     config HWBUS_AUTOBIND_AUTO
         bool "Auto: bind every device a driver table matches"

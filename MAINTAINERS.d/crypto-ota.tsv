@@ -4,7 +4,7 @@
 crates/core/{crypto,seclog}/**	crypto-ota
 kernel/src/boot/{entropy,entropy_pool,keys,seal,seclog}.rs	crypto-ota
 kernel/src/boot/seclog/**	crypto-ota
-kernel/src/boot/{measure,accounts,identity,record_pair}.rs	crypto-ota
+kernel/src/boot/{measure,accounts,identity,record_pair,floor_loss,seed_hold}.rs	crypto-ota
 crates/core/syscall/src/{entropy,keys,link_key}.rs	crypto-ota
 userspace/services/{logd,logind}/**	crypto-ota
 tests/host/{crypto,aead-link,seclog,logind}-tests/**	crypto-ota

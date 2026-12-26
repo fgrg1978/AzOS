@@ -104,3 +104,7 @@ hkdf = { version = "0.12", default-features = false }
 # target_os = "none".
 [target.'cfg(target_os = "none")'.dependencies]
 sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("azos"))'] }

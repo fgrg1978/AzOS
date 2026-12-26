@@ -10,7 +10,8 @@
 //! Record format only: functions over a byte slice, with no lock, no allocation and no `cfg(feature)`.
 //! Host tests compile this file with warnings as errors.
 //!
-//! Layout, little-endian:
+//! A region holds two records, one per [`Slot`], so that what ends a boot does not take the place of the fault before it.
+//! Layout of each, little-endian:
 //!
 //! ```text
 //!   0   8  magic        b"KPSTORE1"
@@ -24,6 +25,7 @@
 //! The writer clears the magic before changing the record and restores it after a release fence.
 //! Recovery treats missing magic as empty and rejects records whose length or CRC fails validation.
 
+use core::ops::Range;
 use core::sync::atomic::{fence, Ordering};
 
 /// First eight bytes of a written record.
@@ -34,6 +36,29 @@ pub const PSTORE_VERSION: u32 = 1;
 pub const PSTORE_HEADER_LEN: usize = 24;
 /// Prefix of every line the recovery path appends to `/fat/CRASH.LOG`.
 pub const PSTORE_LOG_PREFIX: &[u8] = b"[pstore] ";
+
+/// One of a region's two records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// A contained panic's, until the file has it.
+    Contained,
+    /// Of what ended the boot: a reset-path panic or a fatal halt.
+    Ended,
+}
+
+impl Slot {
+    /// In the order a boot leaves them.
+    pub const ALL: [Slot; 2] = [Slot::Contained, Slot::Ended];
+
+    /// Its half of a region of `region_len` bytes.
+    pub fn range(self, region_len: usize) -> Range<usize> {
+        let half = region_len / 2;
+        match self {
+            Slot::Contained => 0..half,
+            Slot::Ended => half..2 * half,
+        }
+    }
+}
 
 /// Why a region holding the magic was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

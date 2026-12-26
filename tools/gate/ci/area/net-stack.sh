@@ -48,10 +48,12 @@ panic_splice_verdict() {
         pass)   [ "$got" = "whole 1/2:2 live" ] || echo "want whole 1/2:2 live, got: $got" ;;
         stop)   [ "$got" = "whole 0/2:1 2 live" ] || echo "want whole 0/2:1 2 live (canary), got: $got" ;;
         splice) case "$got" in "spliced "*" live") ;; *) echo "want spliced live (canary), got: $got" ;; esac ;;
-        fatal)  [ "$got" = "whole 1/2:2 live" ] || echo "want whole 1/2:2 live, got: $got" ;;
-        fatalskip) case "$got" in "whole none live"|"spliced none live") ;; *) echo "want none live (canary), got: $got" ;; esac ;;
+        fatal)  [ "$got" = "whole 1/2:2 live rec" ] || echo "want whole 1/2:2 live rec, got: $got" ;;
+        fatalskip) case "$got" in "whole none live rec"|"spliced none live rec") ;; *) echo "want none live rec (canary), got: $got" ;; esac ;;
+        fatalnorec) [ "$got" = "whole 1/2:2 live norec" ] || echo "want whole 1/2:2 live norec (canary: no RAM record), got: $got" ;;
         nested) [ "$got" = "1 1 0" ] || echo "want 1 1 0 (one banner, the nested line, no crash counter), got: $got" ;;
         rereport) [ "$got" = "2 0 1" ] || echo "want 2 0 1 (canary: the report again), got: $got" ;;
+        hold)   [ "$got" = "report line reboot" ] || echo "want report line reboot, got: $got" ;;
     esac
 }
 
@@ -62,11 +64,12 @@ panic_splice_verdict() {
 # by `fatal_splice_judge`: the ISA's `[FATAL] ... kernel page fault` line
 # whole, the `[PANIC] other CPUs parked: 1/2 (not parked: cpu 2; ...)` line
 # only `halt_begin` prints, and the flood live up to the report.
-#   want fatal      whole 1/2:2 live
-#   want fatalskip  with canary panic-quiesce-skip: no parked line (`none`),
-#                   which is also what every halt path printed before GR6.
-fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead>"
-    local log="$1" rep=whole pk n=0 fl=dead b nb
+#   want fatal      whole 1/2:2 live rec
+#   want fatalskip  with canary panic-quiesce-skip: no parked line (`none`)
+#   want fatalnorec with canary halt-record-skip: no line left in the RAM record for the next boot
+fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead> <rec|norec>"
+    local log="$1" rep=whole pk n=0 fl=dead b nb rec=norec
+    grep -aq '^\[PANIC\] pstore record written: [0-9]* bytes' "$log" && rec=rec
     grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \((elr|rip)=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
     local frag='\[FATAL\]\|\[PAGE FAULT\] CPU\|kernel page fault'
     grep -aq "$frag" "$log" || rep=nofatal
@@ -81,7 +84,7 @@ fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|
         sed -n "1,$((b - 1))p" "$log" | grep -av '^$' | sed -n "$((nb > 6 ? nb - 6 : 1)),\$p" \
             | qgrep -aq '\[FLOOD\]\|\[PANIC-SPLICE\] culprit faulting' && fl=live
     fi
-    echo "$rep $pk $fl"
+    echo "$rep $pk $fl $rec"
 }
 
 # A panic inside the panic handler prints one line
@@ -97,11 +100,19 @@ nested_judge() { # nested_judge <log, \r stripped>
     echo "$(grep -acxF '!!! KERNEL PANIC !!!' "$1") $(grep -acxE '\[PANIC\] panic inside the panic handler at kernel/src/smokes/panic_splice_smoke\.rs:[0-9]+: no second report; (halted|rebooting in [0-9]+ ms)' "$1") $(grep -ac 'Crash counter = ' "$1")"
 }
 
-# splice_judge_for <want> <log>: the judge a want reads with.
+# splice_judge_for <want> <log>: the judge a want reads with. `hold` (a panic inside a UART hold) reads what came out whole, and
+# `nested` if the handler panicked. The reboot may already be printing the next boot's report, so nothing is counted.
 splice_judge_for() {
     case "$1" in
         fatal*) fatal_splice_judge "$2" ;;
         nested|rereport) nested_judge "$2" ;;
+        hold)
+            local got=""
+            grep -aqxF '  panic-splice-smoke: a panic inside a console hold' "$2" && got="report"
+            grep -aqxF '[PANIC-SPLICE] a kernel line after the claim' "$2" && got="$got line"
+            grep -aqxF '[PANIC] Rebooting in 200 ms...' "$2" && got="$got reboot"
+            grep -aqF 'panic inside the panic handler' "$2" && got="$got nested"
+            echo "$got" ;;
         *)      panic_splice_judge "$2" ;;
     esac
 }

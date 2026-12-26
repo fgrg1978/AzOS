@@ -259,6 +259,8 @@ host_job mutant_row "block: the next disk is called used canary" install-next-di
 # A request carries the disk it was found for, and keeps its place from the next one until it is over.
 host_job mutant_row "block: a request goes to the next disk canary" data-disk-next-in-place
 host_job mutant_row "block: the place of a disk in use is given away canary" data-disk-place-in-use
+host_job mutant_row "block: a new disk does not wait for a place canary" data-disk-held-is-full
+host_job mutant_row "block: a new disk waits where nobody leaves canary" data-disk-waits-for-nobody
 host_job mutant_row "block: a swapped disk is told as a no canary" install-swap-told-as-no
 host_job mutant_row "block: an opened disk goes unsaid canary" install-opened-unsaid
 host_job mutant_row "install: a swapped disk is said as a no canary" install-swap-said-as-no
@@ -409,7 +411,7 @@ gate_rows_nvme_reset_row() {
             || { bad; echo "      no disk images"; return; }
         rm -f "${boot:?}.volume"
         par_ready
-        "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -smp 2 -m 256M -global virtio-mmio.force-legacy=false \
+        "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -smp 4 -m 256M -global virtio-mmio.force-legacy=false \
             -drive file="$boot",if=none,format=raw,id=nv -device nvme,serial=x,drive=nv \
             -drive file="$data",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
         local qpid=$! i=0
@@ -453,7 +455,7 @@ PY
         python3 -c 'import sys; f = open(sys.argv[1], "wb"); f.truncate(8 << 20); f.seek(700); f.write(b"OLD-DATA")' "$new"
         rm -f "${sock:?}"
         par_ready
-        "$QEMU" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -smp 2 -m 256M -global virtio-mmio.force-legacy=false \
+        "$QEMU_RV" -machine virt,aia=aplic-imsic -nographic -bios default -kernel "$kcopy" -smp 4 -m 256M -global virtio-mmio.force-legacy=false \
             -drive file="$boot",if=none,format=raw,id=nv -device nvme,serial=x,drive=nv \
             -drive file="$new",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0,serial=AZINST0001 \
             -device virtio-rng-device -device virtio-keyboard-device \

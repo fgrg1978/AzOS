@@ -2,15 +2,3 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # Defaults still written as a deny list, read by tools/lint/domain_scope_defaults.py.
 # symbol<TAB>kind (negated: `default y if !USE_x`; bare-after-n: `default n if USE_x` then a `default y` whose condition names no USE_* / PRESET_* symbol)<TAB>why it stays
-BOOT_SLOTS	bare-after-n	on for every domain but the ones that list an exclusion
-DRV_PS2	bare-after-n	PC keyboard port: on for every x86 domain but microvm, robot, industrial and automotive
-DRV_VIRTIO_INPUT	bare-after-n	virtio input: on for every domain but the ones that list an exclusion
-DRV_VIRTIO_SND	bare-after-n	virtio sound: on for every domain but the ones that list an exclusion
-MM_DEMAND_PAGING	bare-after-n	demand paging: on for every domain but industrial and automotive
-RPI_FIRMWARE	bare-after-n	Raspberry Pi firmware mailbox: on for every non-embedded aarch64 domain but microvm
-SCHED_BALANCE	bare-after-n	load balancing: on for every domain but the ones that list an exclusion
-TPM	bare-after-n	TPM: on for every non-embedded domain but microvm
-USB_HID	bare-after-n	USB keyboards and mice: on for every domain but robot, industrial and automotive
-USB_HOST	bare-after-n	USB host: on for every non-embedded domain but microvm
-WDT_BCM2835_PM	bare-after-n	BCM2835 PM watchdog: on for every non-embedded aarch64 domain but microvm
-WDT_SBSA	bare-after-n	SBSA watchdog: on for every aarch64 domain but microvm

@@ -17,6 +17,8 @@ pub const TMPFS_MAX_KB: usize = 2048;
 pub const TMPFS_TOTAL_KB: usize = 4096;
 /// `FS_BLOCK_CACHE_KB`, fat32's sector cache: embedded's 64, the smallest shipped cache that is not the 4 KiB legacy one. It holds the fixture volume's working set, so "served from RAM" is asserted at a size a 16 MiB board ships with.
 pub const FS_BLOCK_CACHE_KB: usize = 64;
+/// Embedded's, the smallest shipped heap: a FAT32 check may hold 64 pages of bits.
+pub const KERNEL_HEAP_SIZE_BYTES: usize = 512 * 1024;
 pub const USB_VOLUME_CACHE_KB: usize = 16;
 pub const FS_WRITEBACK: bool = true;
 pub const FS_WRITEBACK_RUN_KB: usize = 16;
@@ -31,8 +33,8 @@ pub const BLK_DISCARD_BATCHED: bool = true;
 pub const BLK_FUA: bool = !cfg!(feature = "blk-fua-off");
 pub const FS_DISCARD_RUNS: usize = 16;
 pub const FS_MAX_HOLE_KB: usize = 1024;
-pub const FS_CHECK_FAILED_READ_ONLY: bool = true;
-pub const FS_CHECK_FAILED_REFUSE: bool = false;
+pub const FS_CHECK_FAILED_READ_ONLY: bool = !FS_CHECK_FAILED_REFUSE;
+pub const FS_CHECK_FAILED_REFUSE: bool = cfg!(feature = "check-failed-refuse");
 pub const USB_VOLUME_REPAIR: bool = false;
 pub const FAT32_SECTOR_CLAIM_SLOTS: usize = 64;
 pub const FAT_PI_IO_SITES: usize = 8;

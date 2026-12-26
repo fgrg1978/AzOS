@@ -3,7 +3,7 @@
 //! Hardware floor (`OTA_FLOOR_TPM_NV`) beside BOOTMETA: a counter with scripted raise outcomes.
 
 use crate::{floor, key_floor};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 /// `floor` state is static, so one test at a time.
@@ -81,14 +81,21 @@ fn a_backend_that_is_ahead_is_never_lowered_by_a_stale_cache() {
 
 static KEY_HELD: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
 
+/// The backend's indexes are gone.
+static KEY_GONE: AtomicBool = AtomicBool::new(false);
+
 fn key_raise(i: usize, to: u32) -> Option<u32> {
+    if KEY_GONE.load(Ordering::SeqCst) {
+        return None;
+    }
     RAISES.fetch_add(1, Ordering::SeqCst);
     Some(KEY_HELD[i].fetch_max(to, Ordering::SeqCst).max(to))
 }
 
 static KEYS: key_floor::KeyBackend = key_floor::KeyBackend { raise: key_raise, max: 64 };
 
-/// Only an index that rises is sent; a value past the backend max does not fit.
+/// Only an index that rises is sent; a value past the backend max does not fit. What a backend that is gone did not take is
+/// sent once it is back. **Mutant** `key-floor-not-raised-again`: red.
 #[test]
 fn key_floors_rise_within_backend() {
     let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -102,4 +109,10 @@ fn key_floors_rise_within_backend() {
     assert_eq!((key_floor::keys(), RAISES.load(Ordering::SeqCst)), ([3, 4, 2], 1), "only the module floor was sent");
     assert_eq!(KEY_HELD[1].load(Ordering::SeqCst), 4);
     assert!(key_floor::keys_fit([64, 64, 64]) && !key_floor::keys_fit([3, 65, 2]));
+    KEY_GONE.store(true, Ordering::SeqCst);
+    key_floor::commit_keys([5, 4, 6]);
+    assert_eq!(key_floor::keys(), [3, 4, 2]);
+    KEY_GONE.store(false, Ordering::SeqCst);
+    key_floor::commit_keys_again();
+    assert_eq!(key_floor::keys(), [5, 4, 6]);
 }

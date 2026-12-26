@@ -782,6 +782,7 @@ pub(crate) fn accept_waking<const V1: bool>(
             // available, and running out of turns yields -1 exactly as
             // an empty queue would.
             const MAX_SPURIOUS_WAKES: u32 = azos_limits::IPC_CALL_WAKE_RETRIES as u32;
+            azos_ipc::endpoint::label::settle_slot(server_idx);
             for _turn in 0..MAX_SPURIOUS_WAKES {
                 // A member a revoke took out of its group is told by the accept that returns (`sys_ipc_accept_v2`): it must not sleep on a right it lost.
                 if !V1 && azos_ipc::fastcall::serve_lost(server_idx, server_tid) {

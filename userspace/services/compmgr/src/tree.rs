@@ -3,7 +3,8 @@
 //! The plan is whole only when the kernel has written `components/rows` last. A partial plan is [`EventKind::ViewRejected`].
 //! A dependency is an endpoint one row needs and another serves. A cycle is [`EventKind::Blocked`].
 //! A dormant row is not waited on. A clean end makes a lazy row dormant again, whatever its `restart`.
-//! Intensity is per component. The first restart in a window is immediate. Later ones wait `cooldown`.
+//! Intensity is per component. The first restart in a window is immediate. Later ones wait `cooldown`. A start that only waits for the last
+//! life's share of a CPU is none.
 //! A server that declares no failure contract restarts its dependents ([`Strategy::RestForOne`]). `escalate` is not restarted here.
 
 use azos_idl::OnFailure;
@@ -30,6 +31,9 @@ pub fn sleep_deadline(now: u64, wake_at: Option<u64>, unwatched: bool) -> u64 {
 }
 
 const _: () = assert!(MAX_COMPONENTS <= 256);
+
+/// [`Host::spawn`]'s answer when the reservation will fit soon.
+const AGAIN: i32 = -(azos_abi::error::Status::Again as i32);
 
 /// 64-bit words of a [`Set`].
 pub const WORDS: usize = MAX_COMPONENTS.div_ceil(64);
@@ -173,6 +177,8 @@ pub enum EventKind {
     /// A deferred row (`install = deferred`) whose image has not arrived: it is
     /// not a component yet, and only what needs it is blocked ([`BLOCKED_PENDING`]).
     Pending,
+    /// The row has nothing to do on this boot. It is no fault, but what needs it is blocked.
+    Unneeded,
 }
 
 /// The `code` of a [`EventKind::Blocked`] whose cause is a pending row.
@@ -238,6 +244,8 @@ struct Comp {
     window: [u64; BURST_MAX],
     window_n: u8,
     not_before: u64,
+    /// Since when its start waits for a share of the CPU ([`Tree::wait_for_share`]).
+    waits_since: Option<u64>,
     /// The failure that put it in `Wanted`, for the `Restart` record.
     /// `restarting` is set when the next start is a restart.
     last_code: i32,
@@ -264,6 +272,7 @@ impl Comp {
             window: [0; BURST_MAX],
             window_n: 0,
             not_before: 0,
+            waits_since: None,
             last_code: 0,
             restarting: false,
         }
@@ -308,6 +317,8 @@ pub struct Row<'a> {
     pub lazy: bool,
     /// `install = deferred`: when the kernel cannot start it, it waits for its image.
     pub deferred: bool,
+    /// The kernel left it out because it has nothing to do on this boot.
+    pub unneeded: bool,
 }
 
 /// The directory of a row with an empty `dir`.
@@ -347,6 +358,8 @@ pub struct Settled {
     pub unstartable: usize,
     /// Deferred rows still waiting for their image.
     pub pending: usize,
+    /// Rows with nothing to do on this boot.
+    pub unneeded: usize,
     pub of: usize,
 }
 
@@ -357,6 +370,7 @@ pub struct Tree {
     whole: bool,
     listed: usize,
     pending: usize,
+    unneeded: usize,
     /// Start order: indexes into `comps`, dependencies first.
     order: [u8; MAX_COMPONENTS],
     order_n: usize,
@@ -380,6 +394,7 @@ impl Tree {
             whole: false,
             listed: 0,
             pending: 0,
+            unneeded: 0,
             order: [0; MAX_COMPONENTS],
             order_n: 0,
             intensity: Intensity { burst, ..intensity },
@@ -405,8 +420,15 @@ impl Tree {
         for r in unstartable {
             let shown = &r.image[..r.image.len().min(NAME_MAX)];
             let pending = r.deferred && !cfg!(feature = "compmgr-pending-hard-canary");
-            self.pending += usize::from(pending);
-            let kind = if pending { EventKind::Pending } else { EventKind::Unstartable };
+            let kind = if r.unneeded {
+                self.unneeded += 1;
+                EventKind::Unneeded
+            } else if pending {
+                self.pending += 1;
+                EventKind::Pending
+            } else {
+                EventKind::Unstartable
+            };
             host.record(&Event { kind, name: shown, tid: 0, code: 0, attempt: 0 });
         }
         for (k, r) in rows.iter().enumerate() {
@@ -446,7 +468,7 @@ impl Tree {
         let skipped = |k: usize| !kept[..self.n].contains(&k);
         let mut unmet = Set::EMPTY;
         let mut hard = Set::EMPTY;
-        let pending = |r: &Row<'_>| r.deferred && !cfg!(feature = "compmgr-pending-hard-canary");
+        let pending = |r: &Row<'_>| r.deferred && !r.unneeded && !cfg!(feature = "compmgr-pending-hard-canary");
         for i in 0..self.n {
             for need in split_list(rows[kept[i]].needs) {
                 let mut met = false;
@@ -508,8 +530,9 @@ impl Tree {
         }
         let mut s = Settled {
             of: self.listed,
-            unstartable: self.listed - self.n - self.pending,
+            unstartable: self.listed - self.n - self.pending - self.unneeded,
             pending: self.pending,
+            unneeded: self.unneeded,
             ..Settled::default()
         };
         for c in &self.comps[..self.n] {
@@ -587,7 +610,15 @@ impl Tree {
         for oi in 0..self.order_n {
             let i = self.order[oi] as usize;
             let c = self.comps[i];
-            if c.state != State::Wanted || !self.deps_satisfied(&c) || now < c.not_before {
+            if c.state != State::Wanted {
+                continue;
+            }
+            if !self.deps_satisfied(&c) {
+                // Nobody asks for its share meanwhile.
+                self.comps[i].waits_since = None;
+                continue;
+            }
+            if now < c.not_before {
                 continue;
             }
             self.launch(i, host);
@@ -611,13 +642,28 @@ impl Tree {
                 let kind = if c.restarting { EventKind::Restart } else { EventKind::Start };
                 let ev = Event { kind, name, tid, code: c.last_code, attempt: c.window_n };
                 c.restarting = false;
+                c.waits_since = None;
                 host.record(&ev);
             }
+            Err(AGAIN) if self.wait_for_share(i, host.now_ns()) => {}
             Err(rc) => {
                 host.record(&Event { kind: EventKind::SpawnRefused, name, tid: 0, code: rc, attempt: self.comps[i].window_n });
                 self.fail(i, rc, false, host);
             }
         }
+    }
+
+    /// The kernel refuses component `i`'s reservation only for what threads that are gone ran ahead of their rate. That is over within
+    /// their period, so it is no failure: it is asked for again after as long as it has waited already. `false` once it has waited for a
+    /// cooldown: a refusal like another then.
+    fn wait_for_share(&mut self, i: usize, now: u64) -> bool {
+        let (c, cooldown) = (&mut self.comps[i], self.intensity.cooldown_ns);
+        let waited = now.saturating_sub(*c.waits_since.get_or_insert(now));
+        if waited >= cooldown {
+            return false;
+        }
+        c.not_before = now + waited.max(cooldown / 200).max(1).min(cooldown - waited);
+        true
     }
 
     /// A child of the manager ended with `code`. `false` when no component
@@ -676,6 +722,7 @@ impl Tree {
     /// `always` component, so no failure contract applies.
     fn fail(&mut self, i: usize, code: i32, clean: bool, host: &mut impl Host) {
         let now = host.now_ns();
+        self.comps[i].waits_since = None;
         let name = self.comps[i].name;
         let name = &name[..self.comps[i].name_len as usize];
         if !clean {

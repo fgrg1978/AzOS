@@ -351,7 +351,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
             0
         }
         azos_abi::invoke::DOMAIN_LABEL => {
-            let key = azos_sched::idx_for_tid(c.tid).map_or(azos_sched::domain::NONE, azos_sched::task_domain);
+            let key = azos_sched::domain_of_tid(c.tid);
             c.rep[0] = azos_sched::domain::launch_id(key);
             c.nrep = 1;
             0
@@ -401,7 +401,7 @@ fn domain_self_op(c: &mut Call) -> i64 {
 /// every thread of it and every Domain it creates afterwards.
 fn domain_pledge(tid: u32, req: u64) -> i64 {
     use azos_sched::domain::{self, PledgeError};
-    let key = azos_sched::idx_for_tid(tid).map_or(domain::NONE, azos_sched::task_domain);
+    let key = azos_sched::domain_of_tid(tid);
     let Ok(req) = u32::try_from(req) else { return Status::Invalid.to_syscall_ret() };
     match domain::pledge_narrow(key, req) {
         Ok(mask) => i64::from(mask),

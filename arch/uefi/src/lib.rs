@@ -8,6 +8,7 @@ pub mod acpi;
 pub mod app;
 pub mod arm;
 pub mod describe;
+pub mod disk;
 pub mod fdt;
 pub mod iort;
 pub mod map;

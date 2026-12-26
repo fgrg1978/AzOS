@@ -25,6 +25,12 @@ pub fn add(m: &mut RowMask, row: u16) {
     }
 }
 
+/// A task the freeze waits for: it returns to user mode, its row is frozen, and it runs or is about to. One that is blocked stops
+/// by itself when it wakes. `caller`: the suspend's own.
+pub const fn awaited(user: bool, thawed: bool, runnable: bool, caller: bool) -> bool {
+    user && !thawed && runnable && !caller
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceKind {
     /// `irq.<N>` or `msi.<k>` granted to the holder.

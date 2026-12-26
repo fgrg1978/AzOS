@@ -13,8 +13,8 @@ fn a_recreated_index_is_stale_in_every_table_that_named_the_old_region() {
     let in_b = mint(B, old);
     assert_eq!(acquire(B, in_b), Ok(1), "precondition: B's capability resolves");
     let idx = LAYOUT.idx(old);
-    assert!(memobj_release(B, idx), "B's reference");
-    assert!(memobj_release(A, idx), "A's reference: the region is freed");
+    assert_eq!(memobj_release_ref(B, old), Ok(()), "B's reference");
+    assert_eq!(memobj_release_ref(A, old), Ok(()), "A's reference: the region is freed");
 
     let (cap_c, new) = create(C);
     assert_eq!(LAYOUT.idx(new), idx, "precondition: the index was reused");
@@ -36,7 +36,7 @@ fn a_kernel_release_of_the_last_reference_stales_a_holder() {
     let (_cap_a, r) = create(A);
     let in_b = mint(B, r);
     azos_sched::shim_set_current(0, 0);
-    assert!(memobj_release(A, LAYOUT.idx(r)), "the kernel drops A's only reference");
+    assert_eq!(memobj_release_ref(A, r), Ok(()), "the kernel drops A's only reference");
     assert_eq!(__memobj_generation_for_tests(LAYOUT.idx(r)), 0, "the freed slot is vacant");
     assert_eq!(acquire(B, in_b), Err(STALE));
     assert_eq!(refs(LAYOUT.idx(r)), None, "nothing was booked on the freed slot");

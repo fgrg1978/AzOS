@@ -87,7 +87,8 @@ software backend keeps no device state, so its reset does nothing.
 
 Detach takes the context's queued jobs off its command ring, posts a
 `REFUSED` completion for each one the completion ring has room for, and
-returns the reservation to the device.
+returns the reservation to the device. `Server::detach` returns the number
+of refusals it could not post because the completion ring was full.
 
 ## Fairness
 

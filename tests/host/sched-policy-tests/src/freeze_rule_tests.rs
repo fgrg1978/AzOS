@@ -25,6 +25,27 @@ fn sources() -> [Source; 2] {
     ]
 }
 
+/// Canary `freeze-waits-for-none`: the machine is called frozen while a task still computes on another CPU.
+#[test]
+fn freeze_waits_for_runners() {
+    assert!(awaited(true, false, true, false));
+    for (user, thawed, runnable, caller) in [(false, false, true, false), (true, true, true, false), (true, false, false, false), (true, false, true, true)] {
+        assert!(!awaited(user, thawed, runnable, caller), "{user} {thawed} {runnable} {caller}");
+    }
+}
+
+/// An idle task always runs, on the kernel's root: a freeze that waits for it never ends. Mutant `freeze-waits-for-kernel-tasks`.
+#[test]
+fn freeze_waits_for_no_kernel_task() {
+    let f = crate::tid_lookup::strip(include_str!("../../../../crates/core/sched/src/freezer.rs"));
+    let rule = crate::tid_lookup::body(&f, "fn runs_user(");
+    assert!(rule.contains("runs_user_code(super::TASKS[idx].task_satp, crate::kernel_task_satp())"), "{rule}");
+    assert_eq!(f.matches("task_satp").count(), rule.matches("task_satp").count(), "a user task told by another rule");
+    for sig in ["pub fn still_running()", "pub fn would_freeze(", "pub fn set_busy()"] {
+        assert!(crate::tid_lookup::body(&f, sig).contains("runs_user(idx)"), "{sig}");
+    }
+}
+
 #[test]
 fn a_thawed_row_runs() {
     assert_eq!(decide(UI, Cause::None, &sources(), &set(&[UI])), Verdict::Run);
@@ -104,6 +125,17 @@ fn drivers_stop_after_their_answer() {
     let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("`{s}` is gone"));
     assert!(at("redark();") < at("EVENTS.lock_irqsave()"));
     assert!(at("forget_widens();") < at("WOKE.store(events.any(), Ordering::Release);"), "a wake between the freeze and the answers is lost");
+}
+
+/// A task that woke between the look at the set and the redark computes on another CPU: it is called in once no row runs on.
+///
+/// Mutant `redark-lets-run`.
+#[test]
+fn redark_calls_the_others_in() {
+    let f = crate::tid_lookup::strip(include_str!("../../../../crates/core/sched/src/freezer.rs"));
+    let b = crate::tid_lookup::body(&f, "pub fn redark()");
+    let at = |s: &str| b.find(s).unwrap_or_else(|| panic!("`{s}` is gone"));
+    assert!(at("w.store(0, Ordering::SeqCst);") < at("call_in();"), "called in while its row still ran on");
 }
 
 /// The caller's interrupt lands after it is named and before the freeze: its line stays masked until it acknowledges, so no

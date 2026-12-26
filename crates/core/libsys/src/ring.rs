@@ -196,7 +196,7 @@ fn narrow(ring: &Ring, ops: u64, list: Option<&[HandleWord]>) -> Result<(), Ring
 }
 
 /// Free `ring` and learn whether the kernel took the handle (a drop frees it too, and drops the answer). The handle is revoked by the same call.
-/// A refusal hands the ring back: `Closed` while an SQ poller holds it in a pass, so the caller may try again.
+/// A refusal hands the ring back. A successful close unmaps it even while a kernel pass finishes.
 #[inline(always)]
 pub fn destroy(ring: Ring<'_>) -> Result<(), (RingError, Ring<'_>)> {
     let r = unsafe { syscall1(SYS_CAP_CLOSE, ring.cap.raw() as u64) };

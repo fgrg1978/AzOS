@@ -7,6 +7,7 @@ use crate::cpu::{RFLAGS_RF, RFLAGS_TF};
 
 const ASM: &str = include_str!("../../../../kernel/src/entry/x86_64/asm/trap_entry.S");
 const TRAP: &str = include_str!("../../../../kernel/src/entry/x86_64/trap.rs");
+const FP: &str = include_str!("../../../../kernel/src/entry/x86_64/fp.rs");
 const INIT: &str = include_str!("../../../../kernel/src/entry/x86_64/ext/cpu_init.rs");
 
 fn one(addr: u64, len: u8, kind: Kind) -> Result<([u64; 4], u64), WatchError> {
@@ -103,6 +104,15 @@ fn fresh_images_start_marked() {
     let child = body(TRAP, "pub unsafe extern \"C\" fn x86_64_enter_user_forked(entry: u64, cr3: u64, regs: *const azos_sched::UserRegs) -> ! {");
     let adopt = child.iter().position(|l| l == "fp::adopt(&regs.fp);").expect("the child takes its state");
     assert!(child[adopt + 1].starts_with("fp::start_child("), "{child:?}");
+}
+
+/// A fresh image gives up the shadow stack of the one before it, and only then is asked whether it keeps one.
+/// **Mutation.** Drop the call of `forget`: red.
+#[test]
+fn fresh_image_forgets_first() {
+    let start = body(FP, "pub fn start_image(root: u64, entry: u64) {");
+    let at = |what: &str| start.iter().position(|l| l == what).unwrap_or_else(|| panic!("no `{what}` in {start:?}"));
+    assert!(at("super::ext::shstk::forget();") < at("hold_to_marks(root, entry);"), "{start:?}");
 }
 
 /// Every CPU starts with nothing armed, whatever the firmware left.

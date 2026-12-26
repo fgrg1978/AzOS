@@ -73,6 +73,11 @@ is not signed: that boot refuses it unread and falls back to its built-in
 topology. Without `--kconfig` the limit is unknown: a warning says the size
 was not checked.
 
+A key of the CONFIG.INI that nothing reads (the list of
+crates/core/config/src/known.rs) gets a warning with its line and the known key
+closest to it, never its value, and the file is signed: the image it is for may
+be newer than this tree.
+
 The TEST key signs for an emulated board alone: with `--kconfig` naming a
 .config that has no `CONFIG_BOARD_QEMU=y`, the bytes of tools/keys/test_priv.bin
 are refused under any path. `--allow-test` is the development image of a real
@@ -102,6 +107,7 @@ than relying on the `<file>.SIG` default.
 import argparse
 import hashlib
 import os
+import re
 import struct
 import sys
 from pathlib import Path
@@ -197,6 +203,68 @@ def test_key_refusal(priv: Path, kconfig):
     return None
 
 
+# Longest key that is named or compared (`NAME_MAX` of known.rs).
+KEY_NAME_MAX = 32
+
+
+def known_config_keys():
+    """`(protections, the other keys)`, read from the kernel's own lists so that there is one."""
+    src = Path(azos_tools.ROOT) / "crates/core/config/src"
+    block = re.search(r"const KEYS: \[&str; (\d+)\] = \[(.*?)\n\];", (src / "known.rs").read_text(encoding="utf-8"), re.S)
+    keys = re.findall(r'^ *"(\w+)",$', block.group(2), re.M) if block else []
+    protections = re.findall(r'Protection \{ key: "(\w+)"', (src / "lib.rs").read_text(encoding="utf-8"))
+    if not keys or len(keys) != int(block.group(1)) or not protections:
+        raise ValueError(f"{src}: the lists of keys do not read as expected")
+    return [k.encode() for k in protections], [k.encode() for k in keys]
+
+
+def key_edits(a: bytes, b: bytes) -> int:
+    """Letters to add, drop or change to turn `a` into `b`, in either case of letter."""
+    a, b = a.lower(), b.lower()
+    row = list(range(len(a) + 1))
+    for j, y in enumerate(b):
+        diagonal, row[0] = row[0], j + 1
+        for i, x in enumerate(a):
+            changed = diagonal + (x != y)
+            diagonal = row[i + 1]
+            row[i + 1] = min(changed, diagonal + 1, row[i] + 1)
+    return row[-1]
+
+
+def unknown_config_keys(payload: bytes, protections, keys):
+    """What `cfg_unknown_keys` tells of the file: `(line, name or None, closest or None)` of each key nothing reads."""
+    found = []
+    for number, line in enumerate(payload.removeprefix(b"\xef\xbb\xbf").split(b"\n"), 1):
+        line = line.lstrip(b"\r \t")
+        named, equals, _ = line.partition(b"=")
+        named = named.rstrip(b" \t")
+        # A protection with something odd after its name is refused as one, not a stranger.
+        if line.startswith(b"#") or re.match(rb"[0-9A-Za-z_]*", named).group() in protections:
+            continue
+        if not equals or not named or named in keys:
+            continue
+        name = named.decode() if re.fullmatch(rb"[a-z0-9_]{1,%d}" % KEY_NAME_MAX, named) else None
+        closest = None
+        if len(named) <= KEY_NAME_MAX:
+            edits, nearest = min(((key_edits(named, k), k) for k in protections + keys), key=lambda e: e[0])
+            if edits <= len(named) // 3 + 1:
+                closest = nearest.decode()
+        found.append((number, name, closest))
+    return found
+
+
+def warn_unknown_config_keys(path: Path, payload: bytes):
+    try:
+        lists = known_config_keys()
+    except (OSError, ValueError) as e:
+        print(f"warning: {path}: keys not checked: {e}", file=sys.stderr)
+        return
+    for number, name, closest in unknown_config_keys(payload, *lists):
+        shown = name or "(not shown: not letters, digits and _ in lower case)"
+        hint = f"; the closest one is {closest}" if closest else ""
+        print(f"warning: {path}: line {number}: nothing reads the key {shown}{hint}", file=sys.stderr)
+
+
 def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("file", type=Path, help="File to sign (e.g. CONFIG.INI)")
@@ -283,6 +351,7 @@ def main() -> int:
         if len(device_id) != DEVICE_ID_LEN:
             print(f"error: the device id must be {DEVICE_ID_LEN} bytes", file=sys.stderr)
             return 1
+        warn_unknown_config_keys(args.file, payload)
         counter = struct.pack("<Q", args.counter)
         message = CONFIG_SIG_DOMAIN + device_id + counter + hashlib.sha256(payload).digest()
         signature = priv.sign(message)

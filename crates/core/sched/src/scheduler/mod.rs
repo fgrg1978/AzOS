@@ -1862,6 +1862,7 @@ pub fn set_current_user_info(task_satp: u64, aspace: Option<azos_mm::aspace::Spa
     let idx = my_idx();
     unsafe {
         if idx != usize::MAX {
+            let left = TASKS[idx].aspace.get().map(|s| s.bill().take());
             (*TASKS.get_mut(idx)).task_satp = task_satp;
             (*TASKS.get_mut(idx)).aspace.set(aspace);
             (*TASKS.get_mut(idx)).user_brk  = brk;
@@ -1870,7 +1871,7 @@ pub fn set_current_user_info(task_satp: u64, aspace: Option<azos_mm::aspace::Spa
             // `take_current_task_exec_slots` when the hand-off is consumed).
             crate::pac::draw(idx);
             // Both writers mean "this task now has that page table". The caller charges the image, stack and tables through `mm_install_frames`.
-            crate::domain::reset_budget(TASKS[idx].domain());
+            space_bill::image_left(TASKS[idx].domain(), left);
         }
     }
 }
@@ -2487,8 +2488,8 @@ mod lifecycle;
 #[cfg(feature = "personality-linux")]
 mod exec;
 mod budget;
-#[cfg(feature = "driver-swap")]
 use crate::domain;
+mod space_bill;
 #[cfg(feature = "driver-swap")]
 mod adopt;
 #[cfg(feature = "driver-swap")]

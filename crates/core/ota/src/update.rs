@@ -507,6 +507,10 @@ pub trait Store {
     fn may_apply(&mut self, _step: Apply, _slot: u8) -> bool {
         true
     }
+    /// May this set be judged by the floors the volume holds? Switch asks last, before it writes, about a set it verified.
+    fn floor_admits(&mut self, _set: &Verified) -> bool {
+        true
+    }
     /// Open `path` for reading.
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr>;
     /// Read into `buf`; 0 at the end.
@@ -750,9 +754,7 @@ pub fn stage<S: Store, R: Source>(
     }
 }
 
-/// [`Store::may_apply`], unless the canary skips the question (host suites
-/// only: `update-canary-apply-gate`, the step goes ahead whatever the store
-/// says).
+/// [`Store::may_apply`]. The canary `update-canary-apply-gate` (host suites only) goes ahead whatever the store says.
 #[inline]
 fn gate_open<S: Store>(store: &mut S, step: Apply, slot: u8) -> bool {
     cfg!(feature = "update-canary-apply-gate") || store.may_apply(step, slot)
@@ -991,6 +993,8 @@ pub struct BootPaths<'a> {
 pub enum SwitchError {
     /// The staged set is not valid, or not admissible now.
     Refused(Refusal),
+    /// The hardware floor is lost, and nobody allowed this set yet ([`Store::floor_admits`]).
+    FloorUnknown,
     /// Copying the kernel into its boot path failed; BOOTMETA is untouched.
     Promote,
     /// The kernel as copied is not the signed one; BOOTMETA is untouched.
@@ -1019,6 +1023,9 @@ pub fn switch<S: Store>(
     // The Domain's `ota` row, once the set is known good and before any byte is promoted.
     if !gate_open(store, Apply::Switch, slot) {
         return Err(SwitchError::Refused(Refusal::Envelope));
+    }
+    if !store.floor_admits(&v) {
+        return Err(SwitchError::FloorUnknown);
     }
     promote(store, Path::join(dir, KERNEL_NAME).bytes(), boot.kernel, buf).map_err(|_| SwitchError::Promote)?;
     promote(store, Path::join(dir, KERNEL_SIG_NAME).bytes(), boot.kernel_sig, buf).map_err(|_| SwitchError::Promote)?;

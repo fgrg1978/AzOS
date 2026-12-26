@@ -77,6 +77,8 @@ mod output;
 #[cfg(test)]
 mod marked_output;
 #[cfg(test)]
+mod machine_power;
+#[cfg(test)]
 mod envelope;
 #[path = "../../../../crates/core/actuation/src/standing.rs"]
 mod standing;
@@ -104,6 +106,7 @@ mod recorder_rotates;
 #[cfg(test)]
 mod recorder_names;
 mod stop_state;
+mod key_change;
 
 // `logger.rs` calls `crate::estop`, whose latch work goes through `providers`.
 #[allow(dead_code, reason = "operator key pin, relax and ingress-record paths are not driven by the host harness")]

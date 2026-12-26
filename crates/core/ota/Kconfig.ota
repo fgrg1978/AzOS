@@ -10,9 +10,7 @@
 config BOOT_SLOTS
     # cargo-feature: boot-slots
     bool "A/B boot slots: slot validation, boot counter, recovery mode, boot confirmation" if !BUILD_TYPE_CERTIFIABLE
-    default y if BUILD_TYPE_CERTIFIABLE
-    default n if PRESET_MICROVM
-    default y
+    default y if BUILD_TYPE_CERTIFIABLE || USE_MACHINE
     help
       The kernel's part of booting from A/B slots on the FAT volume
       (crates/core/ota slots.rs, kernel/src/boot/ota.rs): BOOTMETA's records
@@ -110,8 +108,13 @@ config KEY_ROTATION
       no verifying key. The chain is kept in two mirrors (/KEYSET.A, /KEYSET.B), a record
       written whole to the one not in use and, once that is durable and reads
       back, to the other. A power cut loses at most that record, and either
-      mirror alone holds every record applied. A record that would retire the key the recovery slot
-      (KERN_R.SIG) is signed with is refused: re-sign recovery first. The
+      mirror alone holds every record applied. A record that would retire the only key the recovery slot
+      (KERN_R.SIG) is signed with changes nothing at first: the console
+      says to sign KERN_R.BIN as recovery (sign_ota.py --recovery) by a key
+      that stays. Where that cannot be done, because the key was stolen, the same
+      command with `without-recovery` retires it and leaves the machine without
+      a recovery system until a stick writes one (KEY_RETIRE_NEEDS_RECOVERY
+      refuses that). The
       floor and the last record's number are also held in BOOTMETA (min_key_epoch, min_key_seq,
       raise-only), so a chain cut from the volume does not bring a retired key
       back; like the BOOTMETA epoch floor it is CRC-only unless the TPM NV
@@ -140,6 +143,54 @@ config KEY_ROTATION
       backend below): where only BOOTMETA holds it, whoever writes the volume
       can put an older record back, and the boot records that.
       Cost off: none. On: the key set (KEY_SET_MAX entries) and its record parser.
+
+config KEY_RETIRE_JUDGED_EACH_BOOT
+    bool "Judge at each boot again whether an update key may stay retired"
+    depends on KEY_ROTATION && !SECURITY_SEPARATION_STATIC && !SECURITY_CONFIDENTIAL
+    default n
+    help
+      A record that retires an update key is judged by the recovery system
+      when it is added (`ota keys apply`). This is about the boots after it.
+
+      n: a retired key stays retired whatever becomes of the recovery
+      system. A boot with a retired key looks at recovery in the background
+      and, where it does not start with the keys in force, says so and writes
+      a `key-rotation` record (0x100 with `op` 0). A chain copied to the
+      volume by hand is taken as the root key signed it.
+
+      y: a boot judges the records that neither BOOTMETA nor the TPM counts
+      yet and stops at one that recovery does not allow, so a chain copied to
+      the volume cannot take the recovery system away. It also gives a retired
+      key its value back where the recovery image is damaged and those counts
+      were lost, or where a person retired the key that signs recovery and the
+      power went before they were written. This is weaker than any level's default: the boot names it.
+      The separation postures do not offer it.
+      Cost: none in either; the background look hashes the recovery image
+      once a boot.
+
+config KEY_RETIRE_NEEDS_RECOVERY
+    bool "Retire no update key while the recovery system does not start"
+    depends on KEY_ROTATION && !SECURITY_SEPARATION_STATIC && !SECURITY_CONFIDENTIAL
+    default n
+    help
+      What becomes of a record that retires an update key on a machine whose
+      recovery system was damaged, or signed by no key of the set, before it,
+      or is signed only by the key that it retires.
+
+      n: the key is retired; where recovery still starts, once a person who
+      was told repeats the command with `without-recovery`. The console, the log and the `key-rotation`
+      record (0x100 in `op`) say that no recovery system starts and that
+      KERN_R.BIN and KERN_R.SIG are to be written again from a stick, signed
+      as recovery by a key that stays. Until then a machine whose own slots
+      fail has no way back but that stick.
+
+      y: with SECURE_BOOT_ENFORCED the record is refused (`RecoverySlot`,
+      `RecoveryRole`) until recovery is repaired, and one that retires the key
+      recovery is signed with in every build, so whoever damages the recovery
+      slot, or signs it with a stolen key, keeps that key trusted. This is weaker than any
+      level's default: the boot names it. The separation postures do not
+      offer it.
+      Cost: none.
 
 config KEY_SET_MAX
     int "Keys the update key set holds (live and revoked)" if KEY_ROTATION
@@ -213,13 +264,17 @@ endchoice
 choice OTA_FLOOR_UNREADABLE
     prompt "A TPM floor that cannot be read"
     depends on OTA_FLOOR_TPM_NV
-    default OTA_FLOOR_UNREADABLE_REFUSE if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default OTA_FLOOR_UNREADABLE_HALT if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default OTA_FLOOR_UNREADABLE_REFUSE if SECURITY_HARDENED
     default OTA_FLOOR_UNREADABLE_VOLUME
     help
       The TPM answers, and a floor index cannot be read: it is not ours, the
-      TPM returns an error, or the image declares a measured boot chain
+      TPM returns an error (three times, where another try may do better), or
+      the image declares a measured boot chain
       (KEYSTORE_TPM_CHAIN) and PCR 4 holds no measurement. Each is recorded
-      (hardening-fallback, subject 25). The index that vouches for
+      (hardening-fallback, subject 25). An index the TPM does not have on a
+      volume that is not a new one, or one with a part undefined, is a lost
+      floor too (subject 4): the TPM was cleared or exchanged. The index that vouches for
       /FLOORS.A and /FLOORS.B counts as one. An index of ours left behind by
       a loader or kernel update is not lost: the boot defines it again at the
       level or over the floors it held, or, where the TPM does not let it,
@@ -229,15 +284,43 @@ choice OTA_FLOOR_UNREADABLE
       nor an earlier source is credited loses them at each boot after an
       update. A build that declares no measured chain has no TPM floor to
       lose. It counts for a machine whose TPM is gone too (TPM_ABSENT).
+      Every value also says it for a minute on the trusted screen, or on the
+      board's serial line where there is none.
 
     config OTA_FLOOR_UNREADABLE_VOLUME
-        bool "BOOTMETA's floor holds alone"
+        bool "start, and go by BOOTMETA's floor alone"
     config OTA_FLOOR_UNREADABLE_REFUSE
-        bool "take no update in that boot"
+        bool "start, and take no update until a person at the machine says yes"
         help
           Whoever wrote an older BOOTMETA back would otherwise choose the
           floor. A system update, a kernel-only install and a record of the
-          key set are refused until a boot reads the floor.
+          key set are refused. One whose signature is valid puts a question
+          with its version on the trusted screen (HMI_TRUSTED_PLANE,
+          HMI_TRUSTED_SERIAL): the code shown, typed with Ctrl and Alt held
+          on an accepted keyboard, lets that update through once, and it is
+          then tried again. A machine with no such screen, no keyboard or no
+          seeded entropy pool takes none until a boot reads the floor.
+    config OTA_FLOOR_UNREADABLE_HALT
+        bool "do not start: only the recovery system does"
+        help
+          The start ends before the network and the first program. Where the
+          loader names the slot it loaded the machine restarts once to read
+          the floor again. If it is still lost, a slot on trial goes back to
+          the last confirmed one, and a confirmed slot leaves for recovery
+          if that is signed. Elsewhere it stops and says on the screen what
+          to do. An EFI application that carries its kernel has no recovery
+          system: there the system is installed again. Recovery starts, and
+          takes an update after a person's yes, as above, or none where the
+          TPM is gone and TPM_ABSENT_REFUSE is set; `ota rollback` there
+          goes back to the installed system. A TPM
+          that fails for good keeps the machine down until somebody repairs
+          it. A floor that could not be read for want of a seed is not lost:
+          the boot waits for one, ENTROPY_UNSEEDED_WAIT_MS and a minute
+          more, and then restarts or goes back as above. It does not leave
+          for recovery. Where there is nothing to go back to it says so on
+          the screen and starts again once a source gave the seed. The
+          kernel does not compile with this value and no source credited
+          before the first program (ENTROPY_CREDITED_AT_BOOT).
 endchoice
 
 config OTA_BLANK_BOOT_RECORD

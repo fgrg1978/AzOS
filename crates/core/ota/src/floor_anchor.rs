@@ -29,6 +29,8 @@ pub struct Backend {
     pub extend: fn(&Digest) -> bool,
     /// It is bound to an earlier loader or kernel: it reads, and only `renew` changes it.
     pub moved: fn() -> bool,
+    /// While `moved`: `false` when `renew` is sure to be refused. It changes nothing.
+    pub renewable: fn() -> bool,
     /// Bind it to this boot and extend it once from zeros. `false` leaves the value it had or the new one, never neither.
     pub renew: fn(&Digest) -> bool,
 }
@@ -53,6 +55,10 @@ pub fn extend(data: &Digest) -> bool {
 
 pub fn moved() -> bool {
     ANCHOR.get().is_some_and(|b| (b.moved)())
+}
+
+pub fn renewable() -> bool {
+    ANCHOR.get().is_some_and(|b| (b.renewable)())
 }
 
 pub fn renew(data: &Digest) -> bool {
@@ -145,6 +151,8 @@ pub trait Home {
     fn extend(&mut self, data: &Digest) -> bool;
     /// As [`Backend::moved`].
     fn moved(&mut self) -> bool;
+    /// As [`Backend::renewable`].
+    fn renewable(&mut self) -> bool;
     /// As [`Backend::renew`].
     fn renew(&mut self, data: &Digest) -> bool;
 
@@ -211,20 +219,30 @@ fn in_force(home: &mut impl Home, anchor: &Digest) -> Result<FloorSet, Lost> {
 /// extended, or bound to this boot over `set` ([`Home::moved`]), then the other file: a cut before the anchor's step
 /// leaves the old floors in force, one after it the new.
 /// `Some(false)` when one file only holds them; `None` when the anchor did not take them, and the next raise tries again
-/// over whatever the anchor then holds. **Canary:** `update-canary-anchor-first` extends before it writes.
+/// over whatever the anchor then holds. An anchor that still holds the old value keeps both files of it: nothing is written
+/// for one that says it takes nothing, and the file written for a refused step is put back.
+/// **Canary:** `update-canary-anchor-first` extends before it writes.
 pub fn commit(home: &mut impl Home, set: &FloorSet) -> Option<bool> {
     let held = home.anchor()?;
     let moved = home.moved();
+    if moved && !home.renewable() {
+        return None;
+    }
     let prev = if moved { [0; 32] } else { held };
     let digest = sha256(set.lines());
-    let first = usize::from(home.vouched(0, &held).is_some());
+    let kept = [0, 1].into_iter().find_map(|i| Some((i, home.vouched(i, &held)?)));
+    let first = kept.as_ref().map_or(0, |(i, _)| 1 - i);
     let early = cfg!(feature = "update-canary-anchor-first");
     let done = if early {
         home.take(moved, &digest) && home.store(first, &prev, set)
     } else {
         home.store(first, &prev, set) && home.take(moved, &digest)
     };
-    if !done || home.anchor() != Some(extended(&prev, &digest)) {
+    let now = home.anchor();
+    if !done || now != Some(extended(&prev, &digest)) {
+        if let Some((_, (prev, set))) = kept.filter(|_| now == Some(held)) {
+            home.store(first, &prev, &set);
+        }
         return None;
     }
     Some(home.store(1 - first, &prev, set))

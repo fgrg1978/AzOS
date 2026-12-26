@@ -11,6 +11,7 @@ azos_libsys = { path = "../../../crates/core/libsys" }
 azos_devif = { path = "../../../crates/core/devif" }
 azos_limits = { path = "../../../crates/core/limits" }
 azos_install = { path = "../../lib/install" }
+azos_login = { path = "../../lib/login" }
 
 [profile.release]
 opt-level = "s"

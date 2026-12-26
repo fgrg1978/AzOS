@@ -940,8 +940,8 @@ impl Sink for Console {
                 );
             }
             Event::Unmatched { dev, .. } => kprintln!(
-                "[HWBUS] {} {} base={:#x} irq={} unmatched (no driver names it)",
-                dev.name.as_str(), Ident(dev), dev.base, dev.irq),
+                "[HWBUS] {} {} base={:#x} irq={} {}unmatched (no driver names it)",
+                dev.name.as_str(), Ident(dev), dev.base, dev.irq, hwbus::ClassCode(dev)),
             Event::Unbound { dev, was, .. } => kprintln!(
                 "[HWBUS] {} {} unbound ({})", dev.name.as_str(), Ident(dev), BindingName(was)),
             Event::UnbindRefused { dev, driver, .. } => kprintln!(
@@ -1142,6 +1142,10 @@ fn protect_memory_windows(dtb_ptr: usize) {
     if !ok {
         azos_records::kerr!("[HWBUS] the machine's memory is not all known (HWBUS_PROTECTED_RANGES {}): every device window is refused to ring 3",
                             azos_limits::HWBUS_PROTECTED_RANGES);
+    }
+    if let Some((lo, hi)) = azos_mm::vmm::lost_kernel_span() {
+        azos_records::kerr!("[HWBUS] no entry left for the kernel's own memory in {:#x}-{:#x} (HWBUS_PROTECTED_RANGES {}): no register window may touch it, and ring 3 gets none",
+                            lo, hi, azos_limits::HWBUS_PROTECTED_RANGES);
     }
     if crate::boot_hooks::FIRMWARE_WINDOWS.is_none() && dtb_ptr != 0 {
         protect_core_blocks(azos_mm::addr::phys_to_virt(dtb_ptr) as *const u8);

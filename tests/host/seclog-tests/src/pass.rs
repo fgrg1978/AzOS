@@ -96,9 +96,13 @@ impl<'a> FakeHost<'a> {
         self.rig.event(self.now, class, subject, azos_seclog::VERDICT_ADMIT)
     }
 
+    fn refused(&mut self, class: Class) -> u64 {
+        self.copied[class as usize] += 1;
+        self.rig.event(self.now, class, 1, azos_seclog::VERDICT_ADMIT + 1)
+    }
+
     fn failed_login(&mut self) -> u64 {
-        self.copied[Class::Login as usize] += 1;
-        self.rig.event(self.now, Class::Login, 1, azos_seclog::VERDICT_ADMIT + 1)
+        self.refused(Class::Login)
     }
 }
 
@@ -184,7 +188,7 @@ fn new_boot(_rig: &Rig, host: &mut FakeHost<'_>, tpm: &FakeTpm) -> Pass<LOG> {
         value: tpm.anchor,
     };
     host.publish(kind::ANCHOR, &a.encode());
-    Pass::new(Sealer::new(Backend::TpmNv, tpm.anchor, 5), 0, 0)
+    Pass::new(Sealer::new(Backend::TpmNv, tpm.anchor, 5), 0, &*host)
 }
 
 #[test]
@@ -327,6 +331,37 @@ fn sleep_does_not_silence_sink() {
     }
 }
 
+/// The log starts after a sleep. A sink that has not beaten yet has `urgent_s` of awake time from there before it counts as
+/// stopped.
+///
+/// **Mutant** `sink-silent-from-start`: red.
+#[test]
+fn start_after_sleep_keeps_clocks() {
+    for (waited, alive) in [(1000, true), (6000, false)] {
+        let rig = Rig::new();
+        let mut host = FakeHost::new(&rig);
+        (host.now, host.slept) = (5_000_000, 4_000_000);
+        let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+        let page: Page = unsafe { core::mem::zeroed() };
+        let mut p = new_boot(&rig, &mut host, &tpm);
+        assert_eq!(p.sink_alive_at(), host.awake_now());
+        let lost = host.event(Class::Camera, 9);
+        assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page)).is_some(), "the first pass seals");
+        for i in 0..(ENTRIES + 8) {
+            host.event(Class::CapDenial, 200 + i);
+            if i % 8 == 0 {
+                pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+            }
+        }
+        host.now += waited;
+        page.claim(lost, 1);
+        pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+        let sl = kinds(&rig.records(), kind::SINK_LOSS);
+        assert_eq!(sl.len(), 1);
+        assert_eq!(Loss::decode(&sl[0].1).unwrap().sink_alive, alive, "{waited} ms after the start");
+    }
+}
+
 /// Read at most one page of claims and report a lap if the sink's count is farther ahead.
 #[test]
 fn pass_a_claim_count_from_the_sink_bounds_nothing() {
@@ -334,7 +369,7 @@ fn pass_a_claim_count_from_the_sink_bounds_nothing() {
     let mut host = FakeHost::new(&rig);
     let page: Page = unsafe { core::mem::zeroed() };
     page.claims.store(1 << 40, core::sync::atomic::Ordering::Relaxed);
-    let mut p = Pass::<LOG>::new(Sealer::new(Backend::Forward, [0; 32], 1), 0, 0);
+    let mut p = Pass::<LOG>::new(Sealer::new(Backend::Forward, [0; 32], 1), 0, &host);
     host.event(Class::Usb, 1);
     let mut calls = 0;
     page.read_claims(0, |_| calls += 1);
@@ -433,6 +468,161 @@ fn failed_logins_never_seal_urgently() {
     assert!(!host.notes.contains(&Note::UrgentBudget), "the urgent budget is whole");
     let wait = longest_wait(&failed, &seals);
     assert!(wait <= LONG.waiting_s, "a failed login waited {wait} s");
+}
+
+/// A program is refused egress and the microphone for 7300 s, one of the two every 5 s. The first refusals are sealed within
+/// `urgent_s`, the later ones within `waiting_s`, and a quarter of the day's urgent seals is all they take: a safety refusal
+/// and a microphone that opens afterwards are sealed within `urgent_s`.
+///
+/// **Mutants** `seclog-refusal-spends-all`, `seclog-refusal-share-endless`, `seclog-safety-shares-refusals`: red.
+#[test]
+fn refusals_leave_urgent_seals() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    let (mut refused, mut seals) = (Vec::new(), Vec::new());
+    let mut step = |host: &mut FakeHost<'_>, tpm: &mut FakeTpm| {
+        let sealed = pass_with(&mut p, &rig, host, tpm, &LONG).is_some();
+        if sealed {
+            seals.push((host.seals.last().unwrap().0.through, host.now));
+        }
+        sealed
+    };
+    let span = 7300;
+    for i in 0..span / 5 {
+        let class = if i % 2 == 0 { Class::Egress } else { Class::Microphone };
+        refused.push((host.refused(class), host.now));
+        step(&mut host, &mut tpm);
+        host.now += 5 * HZ;
+    }
+    let share = u64::from(LONG.urgent_per_day) / 4;
+    assert!(tpm.counter > share && tpm.counter <= 1 + share + span / LONG.waiting_s, "{} seals for refusals", tpm.counter);
+    for (what, late) in [("a safety refusal", Class::Safety), ("an open microphone", Class::Microphone)] {
+        if late == Class::Safety { host.refused(late) } else { host.event(late, 7) };
+        assert!(!step(&mut host, &mut tpm), "{what}: precondition: no seal is due when it comes");
+        host.now += LONG.urgent_s * HZ;
+        assert!(step(&mut host, &mut tpm), "{what} waits longer than urgent_s");
+    }
+    assert!(!host.notes.contains(&Note::UrgentBudget), "the day's budget is not spent");
+    assert!(longest_wait(&refused[..100], &seals) <= LONG.urgent_s, "the first refusals wait");
+    let wait = longest_wait(&refused, &seals);
+    assert!(wait <= LONG.waiting_s, "a refusal waited {wait} s");
+}
+
+/// A seal the TPM did not take costs the refusals' share nothing, and the try that takes it costs one.
+///
+/// **Mutants** `seclog-refusal-retry-free`, `seclog-refusal-failure-charged`: red.
+#[test]
+fn refusal_retry_costs_one_seal() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    // A share of two.
+    let cfg = Config { urgent_per_day: 8, ..LONG };
+    host.event(Class::Login, 1);
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some(), "the first pass seals");
+    let sealed = [true, false, false].map(|fails| {
+        host.now += 10 * HZ;
+        host.refused(Class::Microphone);
+        assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg), None);
+        host.now += cfg.urgent_s * HZ;
+        if fails {
+            tpm.refuse = true;
+            assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg), None);
+            tpm.refuse = false;
+            host.now += HZ;
+        }
+        pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some()
+    });
+    assert_eq!(sealed, [true, true, false], "two seals, and the failed try is none of them");
+}
+
+/// What each record draws on. A placement is no refusal, and a missing defence is what the kernel says of itself. So is a device that
+/// missed its deadline, whatever the verdict. An output that went stale is not: a program can let it go again and again.
+///
+/// **Mutants** `seclog-place-is-refusal`, `seclog-hardening-shares-refusals`, `seclog-own-stop-is-refusal`, `seclog-stale-spends-part`: red.
+#[test]
+fn urgent_draws_by_class() {
+    use azos_seclog::{Draw, CAUSE_DEADLINE, CAUSE_STALE, RULE_SAFE_STATE, VERDICT_ADMIT, VERDICT_PLACE};
+    for verdict in 0..4 {
+        let draw = |class, rule, cause| Event::of(0, 1, rule, verdict, class, [0, 0, 7 << 8 | cause]).draw();
+        let refusal = verdict != VERDICT_ADMIT && verdict != VERDICT_PLACE;
+        for class in [Class::Microphone, Class::Camera, Class::Egress, Class::ImageLoad, Class::Update, Class::Usb] {
+            assert_eq!(draw(class, 1, 1), if refusal { Draw::Refused } else { Draw::Common }, "{class:?} {verdict}");
+        }
+        assert_eq!(draw(Class::Hardening, 1, 1), Draw::Common, "{verdict}");
+        let asked = if refusal { Draw::RepeatedSafety } else { Draw::Safety };
+        assert_eq!((draw(Class::Safety, 1, 1), draw(Class::Safety, RULE_SAFE_STATE, 2)), (asked, asked), "{verdict}");
+        let of = |cause: u8| draw(Class::Safety, RULE_SAFE_STATE, u64::from(cause));
+        assert_eq!((of(CAUSE_DEADLINE), of(CAUSE_STALE)), (Draw::Safety, Draw::RepeatedSafety), "{verdict}");
+        assert_eq!(draw(Class::Safety, 1, u64::from(CAUSE_STALE)), asked, "{verdict}: the cause is of that rule alone");
+    }
+}
+
+/// A program opens the microphone in a loop, and lets an output go stale and drives a held device in a loop, until none triggers a seal.
+/// The kernel then finds a device that missed its deadline: that record is sealed `urgent_s` after it came.
+///
+/// **Mutants** `seclog-safety-part-spent`, `seclog-held-drive-spends-part`, `seclog-stale-spends-part`: red.
+#[test]
+fn safety_keeps_its_seals() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    let cfg = Config { urgent_per_day: 8, ..LONG };
+    host.event(Class::Login, 1);
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some(), "the first pass seals");
+    let mut sealed = |host: &mut FakeHost<'_>, record: &dyn Fn(&mut FakeHost<'_>)| {
+        host.now += cfg.urgent_s * HZ;
+        record(host);
+        assert_eq!(pass_with(&mut p, &rig, host, &mut tpm, &cfg), None, "precondition: no seal is due when it comes");
+        host.now += cfg.urgent_s * HZ;
+        pass_with(&mut p, &rig, host, &mut tpm, &cfg).is_some()
+    };
+    let mut opened = 0;
+    while sealed(&mut host, &|h| { h.event(Class::Microphone, 7); }) {
+        opened += 1;
+        assert!(opened <= 8, "the budget has no end");
+    }
+    assert_eq!(opened, 6, "a quarter is kept");
+    let safe_state = |h: &mut FakeHost<'_>, verdict, cause: u8| {
+        h.copied[Class::Safety as usize] += 1;
+        let e = Event::of(0, 1, azos_seclog::RULE_SAFE_STATE, verdict, Class::Safety, [1, 2, 7 << 8 | u64::from(cause)]);
+        h.rig.publish(h.now, kind::EVENT, &e.encode());
+    };
+    let (admitted, refused) = (azos_seclog::VERDICT_ADMIT, azos_seclog::VERDICT_ADMIT + 1);
+    assert!(sealed(&mut host, &|h| safe_state(h, admitted, azos_seclog::CAUSE_STALE)), "a stale output has a seal of it");
+    assert!(!sealed(&mut host, &|h| safe_state(h, admitted, azos_seclog::CAUSE_STALE)), "and only one");
+    assert!(!sealed(&mut host, &|h| safe_state(h, refused, azos_seclog::CAUSE_STALE)), "whether the stop worked or not");
+    assert!(!sealed(&mut host, &|h| { h.refused(Class::Safety); }), "a refused drive shares it");
+    assert!(sealed(&mut host, &|h| safe_state(h, refused, azos_seclog::CAUSE_DEADLINE)), "a missed deadline waits for the period");
+}
+
+/// With three seals a day a refusal triggers none, and what was admitted has all three. A fourth there is for nobody.
+///
+/// **Mutants** `seclog-part-rounds-up`, `seclog-safety-has-no-end`: red.
+#[test]
+fn small_budgets_skip_refusals() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let mut p = new_boot(&rig, &mut host, &tpm);
+    let cfg = Config { urgent_per_day: 3, ..LONG };
+    host.event(Class::Login, 1);
+    assert!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some(), "the first pass seals");
+    host.refused(Class::Egress);
+    pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg);
+    host.now += 2 * cfg.urgent_s * HZ;
+    assert_eq!(pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg), None, "a refusal takes one of three");
+    let sealed = [Class::Microphone, Class::Microphone, Class::Microphone, Class::Safety].map(|class| {
+        host.event(class, 7);
+        pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg);
+        host.now += 2 * cfg.urgent_s * HZ;
+        pass_with(&mut p, &rig, &mut host, &mut tpm, &cfg).is_some()
+    });
+    assert_eq!(sealed, [true, true, true, false]);
 }
 
 /// The day's urgent seals are spent. A high-value record then waits `waiting_s` at most, not the period.

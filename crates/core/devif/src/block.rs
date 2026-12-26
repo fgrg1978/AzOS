@@ -141,7 +141,7 @@ impl Wire for BlockRequest {
 /// A disk an installer may ask for: which one it says it is, and not where it is or who serves it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BlankDisk {
-    /// What [`Block::ask`] takes: a number to show and to give back, and nothing else. Two disks with the same serial number differ in it. Its short form (`azos_drv_api::block::DiskTag`) is in the kernel's question too, where the person finds the disk of the list again.
+    /// What [`Block::ask`] takes: a number to show and to give back, and nothing else. Two disks with the same serial number differ in it, and a disk has another at each boot. Its short form (`azos_drv_api::block::DiskTag`) is in the kernel's question too, where the person finds the disk of the list again.
     pub name: u64,
     /// Zeros after `id_len` bytes: ASCII for [`BLANK_ID_SERIAL`], most significant byte first for [`BLANK_ID_WWN`].
     pub id: [u8; 20],

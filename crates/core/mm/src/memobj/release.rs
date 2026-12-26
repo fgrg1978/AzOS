@@ -4,24 +4,11 @@
 
 use super::*;
 
-/// Drop one reference `tid` holds. `true` if one was dropped.
+/// Drop one reference `tid` holds, never one that is kept for a ring or a clone ([`MemHolder::kept`]).
+/// `Stale` if `r` does not name the region; `Closed` if no reference was dropped.
 /// A caller that holds none is refused, and so is one that still has a mapping:
 /// either would free frames under live PTEs. Unmap first ([`memobj_take_mapping`]).
 /// Frames go back only with the last reference.
-pub fn memobj_release(tid: u32, shm_id: u32) -> bool {
-    let Some(key) = holder_key(tid) else { return false };
-    let mut regions = MEMOBJS.lock();
-    if regions.get(shm_id as usize).is_none_or(|o| !o.active) {
-        return false;
-    }
-    let region = &mut regions[shm_id as usize];
-    let freed = release_locked(region, key);
-    drop(regions);
-    freed.map(Reclaim::free).is_some()
-}
-
-/// [`memobj_release`] for a packed reference. `Stale` if it does not name the region;
-/// `Closed` if no reference was dropped.
 pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let mut regions = MEMOBJS.lock();
@@ -35,11 +22,34 @@ pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
 /// to free after the lock ([`Reclaim`]).
 pub(super) fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
     // Refuse while this holder still has PTEs into the region.
-    let found = region.holders.iter().position(|h| h.refs > 0 && h.key == key && !h.reaches_frames())?;
+    let found = region.holders.iter().position(|h| h.has_own() && h.key == key && !h.reaches_frames())?;
     Some(drop_refs_locked(region, found, 1))
 }
 
-/// Return every reference `tid` holds, except one a failed map pinned and those of its registered buffers.
+/// Give back one reference of `key` that was kept for a ring or a clone. `None`: its row ended with the Domain, and the reference with it.
+/// Nothing is mapped by a kept reference, so one that is the row's last leaves no PTE behind.
+///
+/// Mutant `memobj-kept-of-another-row`: a reference of the row `key` has now goes.
+pub(super) fn drop_kept_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
+    let hi = holder_index(region, key).filter(|&hi| region.holders[hi].kept != 0)?;
+    region.holders[hi].kept -= 1;
+    Some(drop_refs_locked(region, hi, 1))
+}
+
+/// A row of the ending Domain `key` on object `id` goes with every reference in it, kept or not. `false`: it has none that maps nothing.
+fn end_row(id: usize, key: u32) -> bool {
+    let mut regions = MEMOBJS.lock();
+    let region = &mut regions[id];
+    let row = region.holders.iter().position(|h| h.refs > 0 && h.key == key && !h.reaches_frames());
+    let freed = row.map(|hi| {
+        let all = region.holders[hi].refs;
+        drop_refs_locked(region, hi, all)
+    });
+    drop(regions);
+    freed.map(Reclaim::free).is_some()
+}
+
+/// Return every reference `tid` holds, except one a failed map pinned and those kept for its registered buffers and its clones.
 /// `Stale` if `r` does not name the region; `Closed` if nothing was returned
 /// (no reference, a mapping still recorded, or only those).
 /// One `Cap<Shm>` names every reference on the holder, and the typed release
@@ -175,6 +185,9 @@ impl Reclaim {
         };
         let mut free = |g: page_map::Gone| {
             cache_share::sub(g.payer);
+            if g.payer != cache_share::NONE {
+                let _ = crate::pmm::set_frame_modifier(g.pa, crate::frame::F_FILE, false);
+            }
             if !g.shared || crate::cow::page_decref(g.pa) {
                 crate::pmm::free_page_of(crate::addr::PhysAddr::new(g.pa), books);
             }
@@ -188,8 +201,8 @@ impl Reclaim {
 }
 
 /// Exit of `tid`, while its address space is still whole.
-/// If this exit ends the space, every mapping record in it is forgotten with no
-/// unmap: a record naming the freed root would be walked by a later revoke.
+/// If this exit ends the space, every mapping record in it is forgotten
+/// ([`forget_space`]): a record naming the freed root would be walked by a later revoke.
 /// References go with the Domain's last member; a record they still carry names
 /// another member's live space and is unmapped first.
 pub fn memobj_release_all(tid: u32) {
@@ -213,7 +226,7 @@ pub fn memobj_release_all(tid: u32) {
         loop {
             // The record goes first, or release refuses a holder that still maps.
             drop_last_mapping(id, key, root);
-            if !memobj_release(tid, id as u32) {
+            if !end_row(id, key) {
                 break;
             }
         }
@@ -232,26 +245,36 @@ pub fn memobj_release_all(tid: u32) {
     }
 }
 
-/// Forget `key`'s mapping records in the space at `root`. No unmap: teardown takes the leaves.
+/// Forget `key`'s mapping records in the space at `root`, one in each hold of the table. A mapping still recorded between two holds is whole:
+/// a fault, a revoke or a drop finds it, and its leaves go with it later. No record joins: nobody else runs in this space.
 fn forget_space(key: u32, root: usize) {
+    for id in (0..slots()).filter(|&id| taken(id)) {
+        while forget_mapping(id, key, root) {}
+    }
+}
+
+/// Forget one mapping record of `key` on object `id` in the space at `root`. `false`: it has none. A file's leaves go with their record:
+/// from then on the cache may drop the page, and a CPU in the exit still walks this root. The other leaves are the teardown's (`pager::forget`):
+/// until then nothing reaches a frame through them.
+fn forget_mapping(id: usize, key: u32, root: usize) -> bool {
+    let any_space = cfg!(feature = "memobj-mapping-by-domain-canary");
+    let theirs = |h: &MemHolder| h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root);
     let mut regions = MEMOBJS.lock();
-    for region in regions.iter_mut().filter(|r| r.active) {
-        let any_space = cfg!(feature = "memobj-mapping-by-domain-canary");
-        for hi in 0..MAX_MEMOBJ_HOLDERS {
-            let h = &region.holders[hi];
-            if h.refs > 0 && h.key == key && h.map_va != 0 && (any_space || h.root() == root) {
-                if !cfg!(feature = "file-forget-space-no-dirty-canary") {
-                    end_write_mapping_locked(region, hi);
-                }
-                // A file's row is one mapping, so its reference ends with it. The cache holds one of its own: nothing is freed here.
-                if region.paged.is_some() && !region.holders[hi].pinned {
-                    region.holders[hi] = MemHolder::empty();
-                } else {
-                    region.holders[hi].clear_mapping();
-                }
-            }
+    let region = &mut regions[id];
+    let Some(hi) = region.holders.iter().position(theirs).filter(|_| region.active) else { return false };
+    let e = take_ended_locked(region, hi);
+    if region.paged.is_some() {
+        let written = unmap_range_written(e.root, e.va, e.pages);
+        if !cfg!(feature = "file-forget-space-no-dirty-canary") {
+            mark_ended_locked(region, &e, written);
+        }
+        // A file's row is one mapping, so its reference ends with it. The cache holds one of its own: nothing is freed here.
+        if !region.holders[hi].pinned {
+            region.holders[hi] = MemHolder::empty();
         }
     }
+    let_go(regions);
+    true
 }
 
 /// Last member's release of object `id`: unmap a record that names a space other
@@ -278,7 +301,7 @@ fn drop_last_mapping(id: usize, key: u32, own: usize) {
 }
 
 /// `tid` exec'd: forget every mapping record its Domain has in the space rooted
-/// at `old_root` (no unmap; the task is leaving that root). References stay, but for a file mapping's, which nothing names any more.
+/// at `old_root` ([`forget_space`]; the task is leaving that root). References stay, but for a file mapping's, which nothing names any more.
 /// A record in another space is not this exec's. Must run before the old root is freed.
 ///
 /// Canary `swap-exec-stale-canary`: the records stay, naming a root that is gone.

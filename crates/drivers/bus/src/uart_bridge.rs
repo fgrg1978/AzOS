@@ -45,7 +45,7 @@ pub fn bridge_info() {
 #[cfg(feature = "starfive")]
 mod uart1 {
     use azos_drvkit::Mmio;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
     /// Zero means no bridge UART MMIO window has been attached.
     static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -87,7 +87,7 @@ mod uart1 {
     static INIT_DONE: AtomicBool = AtomicBool::new(false);
 
     const RX_CAP: usize = 512;
-    static mut RX_BUF: [u8; RX_CAP] = [0u8; RX_CAP];
+    static RX_BUF: [AtomicU8; RX_CAP] = [const { AtomicU8::new(0) }; RX_CAP];
     static RX_HEAD: AtomicUsize = AtomicUsize::new(0);
     static RX_TAIL: AtomicUsize = AtomicUsize::new(0);
 
@@ -209,7 +209,7 @@ mod uart1 {
             let head = RX_HEAD.load(Ordering::Relaxed);
             let next = (head + 1) % RX_CAP;
             if next != RX_TAIL.load(Ordering::Acquire) {
-                unsafe { RX_BUF[head] = c; }
+                RX_BUF[head].store(c, Ordering::Relaxed);
                 RX_HEAD.store(next, Ordering::Release);
             } else {
                 RX_DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -251,7 +251,7 @@ mod uart1 {
             if tail == RX_HEAD.load(Ordering::Acquire) {
                 break;
             }
-            buf[count] = unsafe { RX_BUF[tail] };
+            buf[count] = RX_BUF[tail].load(Ordering::Relaxed);
             RX_TAIL.store((tail + 1) % RX_CAP, Ordering::Release);
             count += 1;
         }

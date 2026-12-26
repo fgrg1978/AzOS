@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The TID lookup against a pool whose other CPU writes between the two passes. Canary `tid-noconfirm-canary` (the match is not read again): `a_reallocated_slot_never_matches` goes red.
 
-use crate::tid_scan::{find, live_after, read_held, Slots};
+use crate::tid_scan::{find, live_after, read_held, read_of, write_held, Slots};
 use std::cell::Cell;
 
 const SLOTS: usize = 4;
@@ -100,5 +100,130 @@ fn reused_slot_answers_for_nobody() {
         };
         assert_eq!(read_held(&pool, 2, 7, read), None, "TID {next} is in by the end of the read");
         pool.tid[2].set(7);
+    }
+}
+
+/// **What is read of a TID is of that task or of none**, and the running task, which keeps its slot, is not looked up.
+///
+/// **Canary (mutants `other-task-taken-for-running`, `running-task-looked-up`).**
+#[test]
+fn read_of_tid_is_own() {
+    let pool = Pool::new([5, 6, 7, 8], None);
+    let look = |tid| find(&pool, RACED, tid, SLOTS).map(|f| f.idx);
+    assert_eq!(read_of(&pool, Some((1, 6)), 7, look, |i| i), Some(2), "another task is found by its TID");
+    assert_eq!(read_of(&pool, None, 7, look, |i| i), Some(2));
+    assert_eq!(read_of(&pool, Some((1, 6)), 9, look, |i| i), None, "no such task");
+    assert_eq!(read_of(&pool, Some((1, 0)), 0, look, |i| i), None, "TID 0 is no task");
+    assert_eq!(read_of(&pool, Some((1, 6)), 6, |_| panic!("a lookup"), |i| i), Some(1));
+    let reused = |i: usize| {
+        pool.tid[i].set(9);
+        "the next one's"
+    };
+    assert_eq!(read_of(&pool, Some((1, 6)), 7, look, reused), None);
+}
+
+/// **What is written for a TID lands in that task's slot or nowhere**, and the slot goes to nobody before the write is over.
+///
+/// **Canary (mutants `slot-write-not-confirmed`, `slot-let-go-before-write`, `running-task-held`).**
+#[test]
+fn write_for_tid_is_own() {
+    struct Held<'a>(&'a Cell<bool>);
+    impl Drop for Held<'_> {
+        fn drop(&mut self) {
+            self.0.set(false);
+        }
+    }
+    let held = Cell::new(false);
+    let hold = || {
+        held.set(true);
+        Held(&held)
+    };
+    let pool = Pool::new([5, 6, 7, 8], None);
+    let look = |tid| find(&pool, RACED, tid, SLOTS).map(|f| f.idx);
+    assert_eq!(write_held(&pool, Some((1, 6)), 7, look, hold, |i| (i, held.get())), Some((2, true)), "written while the slot is held");
+    assert!(!held.get(), "the slot stayed held");
+    assert_eq!(write_held(&pool, Some((1, 0)), 0, look, hold, |i| i), None, "TID 0 is no task");
+    assert_eq!(write_held(&pool, Some((1, 6)), 6, |_| panic!("a lookup"), || panic!("a lock"), |i| i), Some(1));
+    for next in [0, 9] {
+        let late = || pool.tid[RACED].set(next);
+        assert_eq!(write_held(&pool, Some((1, 6)), 7, look, late, |_| panic!("wrote on TID {next}")), None::<()>);
+        pool.tid[RACED].set(7);
+    }
+    let budget = include_str!("../../../../crates/core/sched/src/scheduler/budget.rs");
+    assert!(budget.contains("write_held(&lifecycle::Pool, current_task_slot(), tid, idx_for_tid, PoolGuard::acquire, write)"), "held by the pool's lock");
+}
+
+/// **A record of a program that may not let its records leave is not shown because another that may has its place by then.**
+///
+/// **Canary (mutant `record-of-the-next-tasks-domain`).** The next occupant's right answers for the record.
+#[test]
+fn ended_task_exports_nothing() {
+    use azos_decision::{owned::domain_of, Rule};
+    const KEEPS: u32 = 0x0001_0002;
+    const EXPORTS: u32 = 0x0001_0003;
+    let export = |rule: Rule, subject: u32, reused: bool| {
+        let pool = Pool::new([5, 6, 7, 8], None);
+        let domain = |i: usize| {
+            if reused {
+                pool.tid[i].set(9);
+            }
+            if pool.tid[i].get() == 7 { KEEPS } else { EXPORTS }
+        };
+        let of_task = |tid| read_held(&pool, find(&pool, RACED, tid, SLOTS)?.idx, tid, domain);
+        domain_of(rule as u8, subject, of_task).is_some_and(|key| key == EXPORTS)
+    };
+    assert!(export(Rule::EffectDeadline, 8, false), "its own program may");
+    assert!(!export(Rule::EffectDeadline, 7, false));
+    assert!(!export(Rule::EffectDeadline, 7, true), "the right of the program that took the slot was used");
+    assert!(export(Rule::KmemCharge, EXPORTS, false), "a record of a Domain asks no task");
+    assert!(!export(Rule::DeviceAdmission, 8, false), "a device is of no Domain");
+}
+
+/// **No view reads a task's Domain past the confirmed lookup**, nor a row of the task list past the confirmed read of its slot.
+///
+/// **Canary (mutants `view-export-unconfirmed`, `task-row-unconfirmed`).**
+#[test]
+fn views_confirm_the_tid() {
+    for (file, src) in [
+        ("inspect_views.rs", include_str!("../../../../kernel/src/boot/inspect_views.rs")),
+        ("inspect.rs", include_str!("../../../../kernel/src/boot/inspect.rs")),
+        ("early.rs", include_str!("../../../../kernel/src/boot/early.rs")),
+        ("denial.rs", include_str!("../../../../crates/core/devhost/src/denial.rs")),
+    ] {
+        assert!(!src.contains("idx_for_tid"), "{file} looks a slot up and reads it unconfirmed");
+        assert!(!src.contains("azos_sched::task_domain"), "{file} reads the Domain of a slot");
+    }
+    let budget = include_str!("../../../../crates/core/sched/src/scheduler/budget.rs");
+    for sig in ["pub fn task_row_at(", "pub fn task_switches_at(", "pub fn blocked_task_at(", "pub fn blocked_fastipc_ids("] {
+        let body = budget.split_once(sig).unwrap_or_else(|| panic!("`{sig}` moved or was renamed")).1;
+        let body = &body[..body.find("\n}\n").expect("its end")];
+        assert!(body.contains("task_at(") && !body.contains("t.tid()"), "{sig} reads a slot unconfirmed");
+    }
+    let lifecycle = include_str!("../../../../crates/core/sched/src/scheduler/lifecycle.rs");
+    let named = lifecycle.find("task.name[len] = 0;").expect("the name");
+    assert!(named < lifecycle.find("task.publish_tid(tid);").expect("the TID"), "a TID is out before its task's name");
+}
+
+/// **Nothing that decides or bills by TID reads the Domain of the slot itself.** tools/lint/tid_domain_lint.py holds the rest of the tree to it.
+///
+/// **Canary (mutants `child-handle-unconfirmed`, `ring-owner-unconfirmed`, `held-drive-unconfirmed`, `victim-row-unconfirmed`).**
+#[test]
+fn authority_confirms_the_tid() {
+    for (file, src) in [
+        ("domain_cap.rs", include_str!("../../../../crates/core/syscall/src/domain_cap.rs")),
+        ("ioring_ops.rs", include_str!("../../../../crates/core/syscall/src/ioring_ops.rs")),
+        ("keys.rs", include_str!("../../../../crates/core/syscall/src/keys.rs")),
+        ("first_user.rs", include_str!("../../../../crates/core/syscall/src/first_user.rs")),
+        ("invoke.rs", include_str!("../../../../crates/core/syscall/src/invoke.rs")),
+        ("ipc_handlers.rs", include_str!("../../../../crates/core/syscall/src/ipc_handlers.rs")),
+        ("families.rs", include_str!("../../../../crates/core/syscall/src/families.rs")),
+        ("ushell.rs", include_str!("../../../../crates/core/syscall/src/ushell.rs")),
+        ("motor_host.rs", include_str!("../../../../crates/core/devhost/src/motor_host.rs")),
+        ("envelope.rs", include_str!("../../../../crates/core/actuation/src/envelope.rs")),
+        ("actuation.rs", include_str!("../../../../crates/domains/robot/safety-core/src/actuation.rs")),
+        ("pressure_observer.rs", include_str!("../../../../kernel/src/tasks/pressure_observer.rs")),
+    ] {
+        assert!(!src.contains("task_domain"), "{file} reads the Domain of a slot");
+        assert!(src.contains("azos_sched::domain_of_tid(") || src.contains("azos_sched::tid_domain("), "{file} no longer asks: drop it here");
     }
 }

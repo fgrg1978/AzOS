@@ -112,3 +112,17 @@ pub enum Error {
     /// An approval of another image, or with a floor condition this build does not use.
     BadApproval,
 }
+
+impl Error {
+    /// Another try may do better: bytes were lost or changed on the way, or the TPM answers "not now" (a warning code). What it
+    /// says of an index, and what this boot lacks, stays as it is.
+    pub const fn may_pass(self) -> bool {
+        match self {
+            Error::Bus | Error::NoDevice | Error::Timeout(_) | Error::BadLocality | Error::ExpectMismatch | Error::BadResponseSize
+            | Error::Truncated | Error::TrailingData | Error::Malformed | Error::Integrity => true,
+            Error::Tpm(rc) => rc & (wire::RC_WARN | wire::RC_FORMAT_1) == wire::RC_WARN,
+            Error::NotTpm2 | Error::BadCommand | Error::Fatal | Error::BadArgument | Error::NvMismatch | Error::NoEntropy
+            | Error::BadApproval => false,
+        }
+    }
+}

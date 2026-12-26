@@ -17,4 +17,4 @@ crates/drivers/gps	0	0	0	0	1	0
 crates/drivers/imu	0	0	0	0	1	0
 crates/drivers/ina219	0	0	0	0	1	0
 crates/drivers/ina219/az	4	3	1	6	0	-
-crates/drivers/sensor	2	2	0	0	0	15
+crates/drivers/sensor	0	0	0	0	1	0

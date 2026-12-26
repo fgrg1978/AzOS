@@ -47,7 +47,7 @@ Source: `crates/core/time/src/lib.rs`, `arch/api/src/lib.rs` (`Cpu::now_ticks`, 
 
 A task that blocks on a timer deadline moves the comparator only when the deadline is earlier than what the hart already has programmed (`timebase::arm_if_earlier`, `timer_arm::earlier_than_programmed`); otherwise nothing is written. The timer interrupt writes the comparator whatever the record says: on x86_64 the timer is one-shot, and it is off once it fired. There a deadline becomes a TSC value by the inverse of the scale the clock is read with (`Scale::inverse_up`), so it is never early, however long the machine has been up. A CPU that stops its tick under `NOHZ_FULL` uses `IdleKeepalive` with the stop bound as the cap (see [scheduler.md](scheduler.md)).
 
-Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `crates/core/sched/Kconfig.sched` (`SCHED_HZ`).
+Source: `crates/core/time/src/timer_arm.rs`, `crates/core/time/src/lib.rs` (`set_next_tick`, `set_next_tick_from`, `set_next_tick_smart`, `set_next_tick_tickless`, `arm_if_earlier`), `crates/core/sched/Kconfig.sched` (`SCHED_HZ`).
 
 ## The awake clock
 
@@ -122,7 +122,7 @@ Source: `crates/core/mm/src/vdso.rs` (`VdsoData`, `vdso_update`, `clock_offsets`
 
 **REAL.** When a source sets the wall clock to `unix_ns` at monotonic `mono_ns`, `real = unix_ns - mono_ns` (saturating at 0) and `mono_base = mono_ns`. REAL at monotonic `m` is `m + real + floor((m - mono_base) * rate_ppb / 1e9)`: the discipline steers the rate, so a slew never lowers it. A rate change rebases at the instant it is published (`real` becomes the value the old rate gave there), which keeps REAL continuous. Only an explicit step (`vdso_step_wall` with a non-zero delta) can lower REAL, and it bumps `step_gen`; a consumer that keeps a REAL deadline re-reads when `step_gen` changes. The writer limits `rate_ppb` to `CLOCK_RATE_PPB_MAX` and the reader applies the same limit, so a corrupt word cannot run REAL backwards. The reader reads the counter before the words and never earlier than `mono_base`.
 
-**TAI.** `tai = real + leap * 1e9`, where `leap` is `tai_minus_utc(table, unix_secs)`: the offset of the last table entry whose first second is not after the current Unix second. The table is the topology's `[clock]` row, `leaps = ["unix:offset", ...]`, oldest first. Each entry's time is later than the one before and the offset moves by exactly one second per entry; an offset of 0 is refused. With no row, or a time before the first entry, `leap` is 0 and TAI equals UTC (as Linux's `CLOCK_TAI` does with no offset set). Every accepted sample re-derives TAI against the table, so a leap second that has passed since is picked up. The real-time clock in the kernel seeds the wall clock before the topology is installed, when no table is known: from that seed to the install TAI equals UTC, and only the kernel can read it, since no task exists (a decision record written out in between is stamped with that value). At the install `clock::topology_installed` re-derives TAI from the table: REAL does not move, and `step_gen` advances if the TAI-UTC offset changed. A clock nobody has set is left as it was.
+**TAI.** `tai = real + leap * 1e9`, where `leap` is `tai_minus_utc(table, unix_secs)`: the offset of the last table entry whose first second is not after the current Unix second. The table is the topology's `[clock]` row, `leaps = ["unix:offset", ...]`, oldest first. Each entry's time is later than the one before and the offset moves by exactly one second per entry; an offset of 0 is refused. With no row, or a time before the first entry, `leap` is 0 and TAI equals UTC (as Linux's `CLOCK_TAI` does with no offset set). Every accepted sample re-derives TAI against the table, so a leap second that has passed since is picked up. The real-time clock in the kernel seeds the wall clock before the topology is installed, when no table is known: from that seed to the install TAI equals UTC, and only the kernel can read it, since no task exists. A decision record of that time does not call it TAI: it says that its clock is not known, and the journal's copy gets its TAI once the table is in. At the install `clock::topology_installed` re-derives TAI from the table: REAL does not move, and `step_gen` advances if the TAI-UTC offset changed. A clock nobody has set is left as it was.
 
 **BOOT.** `vdso_add_suspended(ns)` adds to `boot`. System suspend calls it with the time the machine slept that the monotonic counter did not count, computed from a persistent clock on both sides (`suspend::slept_ns`). Without a persistent clock the sleep is unknown and `boot` is not changed. A time sync keeps `boot`.
 
@@ -309,6 +309,12 @@ Three places enforce it:
   four ticks (`timer_arm::watchdog_floor_ms`) before every arm, at boot and after
   a runtime `config set`.
 - The default is held at or above the floor by a const assertion in `azos_config`.
+
+What is armed is one decision (`azos_time::watchdog::Armed`): a hardware block with the timeout it
+armed after its own clamp, a simulated one (`wdt-sim`, a keepalive with nothing behind it), or none,
+also when a block was found and armed 0 ms. The boot says it once, as a warning when nothing resets a hung
+machine (`[WDT] No hardware WDT armed ...`), and the `energypolicy` endpoint returns it in
+`POLICY_STATE_WATCHDOG` (`power state` prints `watchdog <kind> <ms>`).
 
 An orderly power-off or reboot brings every actuator to rest first (`azos_actuation::power_down::begin`), then the
 filesystems, the disks and the TPM go down under the watchdog. The last step before the firmware is asked closes it

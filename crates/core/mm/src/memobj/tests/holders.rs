@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The holder is the Domain.
 
+use super::super::share::{LET_GO, SHARED};
 use super::*;
 
 /// **Canary.** `memobj-holder-per-thread-canary`: holders are keyed by the
@@ -414,6 +415,150 @@ fn registered_buffer_keeps_the_loan() {
         memobj_buffer_unpin(r, key);
         assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None), "ends first: {ends_first}");
     }
+}
+
+static GIVEN: AtomicU32 = AtomicU32::new(0);
+
+fn b_gives_to_c() {
+    assert!(memobj_move(B, C, GIVEN.load(Ordering::Relaxed)).expect("move").transferred);
+}
+
+fn b_gives_to_a() {
+    assert!(memobj_move(B, A, GIVEN.load(Ordering::Relaxed)).expect("move").transferred);
+}
+
+/// B, the last that pays for an object, moves it to C while a ring or a clone keeps a reference of B's. B pays with that one, and when it
+/// goes C still has the object: B's to pay until C takes it or B ends.
+/// Mutant `memobj-kept-loan-not-given`.
+#[test]
+fn kept_row_hands_loan_on() {
+    let _g = accounts();
+    let _h = Hooks::install();
+    for (what, n) in [("ring buffer", 2), ("shared clone", 2), ("copied clone", 2 * RUN + 1)] {
+        for taken in [true, false] {
+            let loan = payer::cost(n);
+            let r = ring_of_a(n, &[B]);
+            memobj_release_all(A);
+            GIVEN.store(r, Ordering::Relaxed);
+            if what == "ring buffer" {
+                let key = memobj_buffer_pin(B, r, 0, &mut [0; 1]).expect(what);
+                b_gives_to_c();
+                assert_eq!(paid(), borrowed(loan, 0), "{what}: B pays for what it keeps");
+                memobj_buffer_unpin(r, key);
+            } else {
+                if n > RUN {
+                    assert_eq!(memobj_note_mapping_ref(B, r, sp(ROOT_B), VA_B, n, MapAccess::RW), Ok(true));
+                    *LET_GO.lock() = Some(b_gives_to_c);
+                } else {
+                    *SHARED.lock() = Some(b_gives_to_c);
+                }
+                let clone = memobj_clone(B, r, B, MemPerms::ReadOnly).expect(what);
+                assert_eq!(memobj_release_ref(B, clone), Ok(()));
+            }
+            assert_eq!((paid(), refs(LAYOUT.idx(r))), (borrowed(loan, 0), Some(1)), "{what}: C's reference is there, unpaid by C");
+            if taken {
+                assert!(memobj_acquire_ref(C, r).is_ok());
+                assert_eq!(paid(), borrowed(0, loan), "{what}: C took it");
+            }
+            memobj_release_all(B);
+            let left = if taken { (borrowed(0, loan), Some(2)) } else { (NOBODY, None) };
+            assert_eq!((paid(), refs(LAYOUT.idx(r))), left, "{what}: B ended, taken: {taken}");
+            memobj_release_all(C);
+            assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None), "{what}");
+        }
+    }
+}
+
+/// **B, the last that pays, moves an object the kernel holds**, for a device or for a clone another Domain is making. When the
+/// kernel lets go C still has the object, B's to pay until C takes it or B ends.
+/// Mutant `memobj-pin-pays-gift`.
+#[test]
+fn moved_under_a_kernel_pin() {
+    let _g = accounts();
+    let _h = Hooks::install();
+    let loan = payer::cost(2);
+    for taken in [true, false] {
+        let r = ring_of_a(2, &[B]);
+        memobj_release_all(A);
+        assert!(memobj_frames_pin(r, &mut [0; 2]).is_ok());
+        assert!(memobj_move(B, C, r).expect("move").transferred);
+        assert_eq!(paid(), borrowed(loan, 0), "the kernel pays for nothing");
+        memobj_frames_unpin(r);
+        assert_eq!((paid(), refs(LAYOUT.idx(r))), (borrowed(loan, 0), Some(1)), "C's reference is there");
+        if taken {
+            assert!(memobj_acquire_ref(C, r).is_ok());
+            assert_eq!(paid(), borrowed(0, loan));
+        }
+        memobj_release_all(B);
+        assert_eq!(refs(LAYOUT.idx(r)), taken.then_some(2), "B ended, taken: {taken}");
+        memobj_release_all(C);
+        assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None));
+    }
+
+    // C was given a reference, took nothing, and copies the object B writes. B gives its own away meanwhile.
+    let n = 2 * RUN + 1;
+    let loan = payer::cost(n);
+    let r = ring_of_a(n, &[B]);
+    assert!(memobj_move(A, C, r).expect("move").transferred);
+    memobj_release_all(A);
+    assert_eq!(memobj_note_mapping_ref(B, r, sp(ROOT_B), VA_B, n, MapAccess::RW), Ok(true));
+    GIVEN.store(r, Ordering::Relaxed);
+    *LET_GO.lock() = Some(b_gives_to_a);
+    let clone = memobj_clone(C, r, C, MemPerms::ReadOnly).expect("the frames stay");
+    assert_eq!(memobj_release_ref(C, clone), Ok(()));
+    assert_eq!((paid(), refs(LAYOUT.idx(r))), (borrowed(loan, 0), Some(2)), "A's and C's are there");
+    [B, A, C].map(memobj_release_all);
+    assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None));
+}
+
+/// **B moves an object to C, takes it again by another capability and lets go**, with a buffer of its own in a ring or without:
+/// C still has it, B's to pay until C takes it or B ends.
+/// Mutant `memobj-retaken-gift-lost`.
+#[test]
+fn returned_sender_leaves_the_gift() {
+    let _g = accounts();
+    let loan = payer::cost(2);
+    for (buffer, taken) in [(false, true), (false, false), (true, true), (true, false)] {
+        let what = format!("buffer: {buffer}, taken: {taken}");
+        let r = ring_of_a(2, &[B]);
+        memobj_release_all(A);
+        let key = buffer.then(|| memobj_buffer_pin(B, r, 0, &mut [0; 1]).expect("the first page"));
+        assert!(memobj_move(B, C, r).expect("move").transferred);
+        assert!(memobj_acquire_ref(B, r).is_ok());
+        assert_eq!(paid(), borrowed(loan, 0), "{what}: counted once");
+        assert_eq!(memobj_release_ref(B, r), Ok(()));
+        if let Some(key) = key {
+            memobj_buffer_unpin(r, key);
+        }
+        assert_eq!((paid(), refs(LAYOUT.idx(r))), (borrowed(loan, 0), Some(1)), "{what}: C's reference is there");
+        if taken {
+            assert!(memobj_acquire_ref(C, r).is_ok());
+            assert_eq!(paid(), borrowed(0, loan), "{what}");
+        }
+        memobj_release_all(B);
+        assert_eq!(refs(LAYOUT.idx(r)), taken.then_some(2), "{what}: B ended");
+        memobj_release_all(C);
+        assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None), "{what}");
+    }
+}
+
+/// A loan that came back with nobody waiting for the object is given to nobody: B does not pay for what C gives away later.
+/// Mutant `memobj-returned-loan-given`.
+#[test]
+fn returned_loan_pays_own_only() {
+    let _g = accounts();
+    let loan = payer::cost(2);
+    let r = ring_of_a(2, &[B]);
+    memobj_release_all(A);
+    assert!(memobj_move(B, C, r).expect("move").transferred);
+    assert!(memobj_move(C, B, r).expect("sent back unread").transferred);
+    assert!(memobj_acquire_ref(B, r).is_ok());
+    assert!(memobj_acquire_ref(C, r).is_ok());
+    assert!(memobj_move(C, A, r).expect("move").transferred);
+    assert_eq!(paid(), borrowed(loan, 0), "B pays, so C's loan ended");
+    assert_eq!(memobj_release_holder_ref(B, r), Ok(()));
+    assert_eq!((paid(), refs(LAYOUT.idx(r))), (NOBODY, None), "B let go of all it had");
+    [A, B, C].map(memobj_release_all);
 }
 
 /// A page being stored when its Domain stops paying is given back once: here, and not by the storm, which is told.

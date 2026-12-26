@@ -127,7 +127,7 @@ pub fn is_safety_task(tid: u32) -> bool {
     tid != 0 && SAFETY_TIDS.iter().any(|s| s.load(Ordering::Acquire) == tid)
 }
 
-/// Separate from `wdt::crash_counter_*`, which only the reset path increments.
+/// Separate from `wdt::crash_counter_*`, which only what ends a boot increments.
 static CONTAINED: AtomicU32 = AtomicU32::new(0);
 /// 0 means no task has been parked yet.
 static LAST_CONTAINED_TID: AtomicU32 = AtomicU32::new(0);

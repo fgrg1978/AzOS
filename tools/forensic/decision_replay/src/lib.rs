@@ -187,7 +187,8 @@ fn derive(p: &ProvenanceRecord) -> (Outcome, Option<Slack>) {
     }
     if is(Rule::BudgetGrow) {
         let (limit, ceiling) = (n[1], n[2]);
-        let ok = if admits(p.verdict) { limit <= ceiling } else { ceiling > limit };
+        // With stored pages in the high half the grant was within the limit, whatever the ceiling.
+        let ok = if admits(p.verdict) { limit <= ceiling || n[0] >> 32 != 0 } else { ceiling > limit };
         let o = if ok {
             Outcome::Consistent("limit and ceiling agree with the verdict; the request's `used` and the growth pool are not recorded")
         } else {

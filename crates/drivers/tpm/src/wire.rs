@@ -49,8 +49,13 @@ pub const RC_NV_LOCKED: u32 = 0x0000_0148;
 pub const RC_NV_UNINITIALIZED: u32 = 0x0000_014A;
 /// `TPM_RC_NV_DEFINED`: the index already exists.
 pub const RC_NV_DEFINED: u32 = 0x0000_014C;
+/// A warning: the command did not run now. Set in no code of format one, which says [`RC_FORMAT_1`].
+pub const RC_WARN: u32 = 0x0000_0900;
+pub const RC_FORMAT_1: u32 = 0x0000_0080;
 /// `TPM_RC_TESTING` (`RC_WARN` + 0x00A): the self-test is still running.
 pub const RC_TESTING: u32 = 0x0000_090A;
+/// `TPM_RC_BAD_AUTH` of session 1: a wrong password.
+pub const RC_BAD_AUTH_1: u32 = 0x0000_09A2;
 /// `TPM_RC_RETRY` (`RC_WARN` + 0x022): the TPM could not run the command now.
 pub const RC_RETRY: u32 = 0x0000_0922;
 
@@ -61,6 +66,9 @@ pub const CAP_TPM_PROPERTIES: u32 = 0x0000_0006;
 pub const PT_MAX_COMMAND_SIZE: u32 = 0x0000_011E;
 pub const PT_MAX_RESPONSE_SIZE: u32 = 0x0000_011F;
 pub const PT_NV_BUFFER_MAX: u32 = 0x0000_012C;
+/// `TPM_PT_PERMANENT`, and its `ownerAuthSet`.
+pub const PT_PERMANENT: u32 = 0x0000_0200;
+pub const OWNER_AUTH_SET: u32 = 1;
 
 pub const ALG_SHA1: u16 = 0x0004;
 pub const ALG_SHA256: u16 = 0x000B;

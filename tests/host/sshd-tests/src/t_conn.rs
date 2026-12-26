@@ -32,7 +32,7 @@ fn a_full_handshake_login_and_exec() {
     cl.take_type(MSG_CHANNEL_SUCCESS);
     cl.take_type(MSG_CHANNEL_SUCCESS);
     assert_eq!(srv.pop_event(), Some(Event::Pty { term: b"xterm".to_vec(), cols: 100, rows: 30 }));
-    assert_eq!(srv.pop_event(), Some(Event::Exec(b"echo hi".to_vec())));
+    assert_eq!(srv.pop_event(), Some(Event::Exec(b"echo hi".to_vec().into())));
     assert_eq!(srv.write(b"hi\n"), 3);
     srv.finish(7);
     exchange(&mut cl, &mut srv, &mut env);
@@ -72,7 +72,7 @@ fn typed_bytes_come_out_as_events_and_give_the_window_back() {
     srv.pop_event();
     cl.data(0, b"ls\n");
     exchange(&mut cl, &mut srv, &mut env);
-    assert_eq!(srv.pop_event(), Some(Event::Data(b"ls\n".to_vec())));
+    assert_eq!(srv.pop_event(), Some(Event::Data(b"ls\n".to_vec().into())));
     // Past half of the window consumed, the server tells the client.
     let chunk = vec![b'x'; LOCAL_MAX_PACKET as usize];
     let mut sent = 0u32;
@@ -189,7 +189,7 @@ fn the_client_can_start_a_new_exchange_and_the_session_goes_on() {
         cl.data(0, b"typed");
         exchange(&mut cl, &mut srv, &mut env);
         assert_eq!(chan_msg(&cl.take_type(MSG_CHANNEL_DATA)).2, b"after");
-        assert_eq!(srv.pop_event(), Some(Event::Data(b"typed".to_vec())));
+        assert_eq!(srv.pop_event(), Some(Event::Data(b"typed".to_vec().into())));
         cl.rekey();
         exchange(&mut cl, &mut srv, &mut env);
         assert!(cl.kex.is_none());
@@ -658,7 +658,7 @@ fn stray_channel_data_is_ignored() {
     cl.data(3, b"x");
     cl.data(0, b"y");
     exchange(&mut cl, &mut srv, &mut env);
-    assert_eq!(srv.pop_event(), Some(Event::Data(b"y".to_vec())));
+    assert_eq!(srv.pop_event(), Some(Event::Data(b"y".to_vec().into())));
     assert!(!srv.is_closed());
 }
 

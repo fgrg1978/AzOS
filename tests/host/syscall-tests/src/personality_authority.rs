@@ -114,6 +114,65 @@ fn every_exec_installs_its_image() {
     assert!(at("resolve_mem(profile.image,Some(\"autorun\"))") < commit, "the budget of the row the bytes run under");
 }
 
+/// A spawn, whatever its row says of scheduling, gives the child its starter's labels before anything judges or runs it. Only a
+/// login's grant takes them off again (`only_a_console_login_starts_clean`).
+/// Mutants `spawn-descend-unwired`, `spawn-principal-row-only`, `session-labels-no-grant`.
+#[test]
+fn spawned_child_gets_its_starters_labels() {
+    let spawn = code(&body(include_str!("../../../../crates/core/syscall/src/spawn.rs"), "pub fn spawn_path_ex("));
+    let at = |needle: &str| spawn.find(needle).unwrap_or_else(|| panic!("the spawn misses {needle}"));
+    let descend = at("letme=azos_sched::current_task_tid();azos_ipc::endpoint::label::descend(me,tid);");
+    assert!(descend < at("azos_sched::rt::reserve(") && descend < at("before_release(&mutchild)"));
+    let principal = at("crate::topo_sched::apply_principal(tid,plan.topology_key,Some(me));");
+    assert!(principal < at("matchsched{crate::topo_sched::TopoSched::Apply{priority,class,declared,floored,..}=>"), "for every answer");
+
+    let ushell = code(&body(include_str!("../../../../crates/core/syscall/src/ushell.rs"), "pub fn sys_spawn_ex("));
+    let session = "ifletSome(login)=session{letdom=azos_sched::domain_of_tid(ctid);\
+        if!azos_sched::domain::begin_login(dom,login.root,login.origin){refusal.set(err(Status::Denied));returnfalse;}crate::exec_grant::begin_session(azos_topology::get(),ctid,login.origin);}";
+    assert!(ushell.contains(session), "a session starts clean once it is the user's");
+    assert_eq!(ushell.matches("begin_session(").count(), 1);
+}
+
+/// The spawn asks with the login grant it spent, and has no other way to a yes. Mutant `ssh-admin-unwired`.
+#[test]
+fn spawn_admitted_with_spent_login() {
+    let ushell = code(&body(include_str!("../../../../crates/core/syscall/src/ushell.rs"), "pub fn sys_spawn_ex("));
+    let spent = ushell.find("matchcrate::exec_grant::take_session(me){Ok(grant)=>Some(grant),").expect("the grant is spent");
+    let asked = ushell.find("matchcrate::exec_grant::admit_spawn(me,grant,session,&asked){Ok(_)=>returntrue,").expect("and then asked with");
+    assert!(ushell[..asked].ends_with("letasked=crate::exec_grant::Asked{image,digest,argv,argc:req.argc,flags};letrefused="), "with what the child will read");
+    assert!(spent < asked);
+    assert!(!ushell.contains("exec_grant::decide("));
+}
+
+/// Every way to make a thread gives it its creator's labels before it can run.
+/// Mutants `thread-labels-unwired`, `clone-labels-unwired`.
+#[test]
+fn new_thread_gets_its_creators_labels() {
+    let native = code(&body(include_str!("../../../../crates/core/syscall/src/threads.rs"), "pub fn sys_thread_create("));
+    assert!(native.contains("&mut|child|{asked=true;azos_ipc::endpoint::label::descend(me,child);minted="), "{native}");
+    let clone = code(&body(include_str!("../../../../crates/core/syscall/src/linux.rs"), "fn clone_thread("));
+    let hook = clone.split_once("&mut|child|{").expect("the clone's hook").1;
+    assert!(hook.contains("azos_ipc::endpoint::label::descend(azos_sched::current_task_tid(),child);"), "{clone}");
+}
+
+/// What a thread reads is on the others before they can see the bytes: a receive tells the label before it writes them, and the
+/// fast path does not wake a caller whose other threads are still to be told. The row that lets a server off is published at its start.
+/// Mutants `recv-bytes-before-label`, `recvfrom-bytes-before-label`, `fast-answer-untold`, `threads-apart-unpublished`.
+#[test]
+fn threads_told_before_bytes() {
+    let handlers = include_str!("../../../../crates/core/syscall/src/handlers.rs");
+    for f in ["fn recv_bounced(", "fn recvfrom_bounced("] {
+        let recv = code(&body(handlers, f));
+        let told = recv.find("socket_read_label(").unwrap_or_else(|| panic!("{f} tells no label"));
+        assert!(told < recv.find(".write_from(").expect("the bytes are copied out"), "{f}");
+    }
+    let fast = code(include_str!("../../../../crates/core/syscall/src/fastpath.rs"));
+    let asked = "fnclaim(&mutself,slot:usize)->bool{ifmatches!(self.carry,Carry::Absorb(l)ifazos_ipc::endpoint::label::untold(slot,l)){returnfalse;}if!ipc_fast_claim(";
+    assert!(fast.contains(asked), "the claim wakes a caller first");
+    let row = code(&body(include_str!("../../../../crates/core/syscall/src/topo_sched.rs"), "pub fn apply_principal("));
+    assert!(row.contains("label::set_threads_apart(tid,topo.row_threads_apart(row.as_bytes()));"));
+}
+
 /// An instance an exec starts is noted as a spawn's is (`row_since`).
 #[test]
 fn exec_notes_row_start() {
@@ -127,9 +186,21 @@ fn streamed_image_is_hashed_again() {
     let fill = with.find("fill_elf_segments(").expect("the segments are streamed");
     let same = with.find("ifh.finalize()==img.digest{returntrue;}").expect("the copied bytes are compared with the planned digest");
     let refused = with.find("record_exec_refused_recorded(SPAWN_REFUSED_ACTION_STREAM_DIGEST,").expect("a mismatch is recorded");
-    assert!(fill < same && same < refused, "copy, compare, refuse");
+    let laid = with.find("lay_head(hdr,off,&mutdst[..n]);").expect("the judged bytes are the ones hashed and loaded");
+    assert!(laid < fill && fill < same && same < refused, "copy, compare, refuse");
     assert_eq!(with.matches("returntrue;").count(), 1, "nothing else admits the copy");
     assert!(with[refused..].contains(");false};"), "a mismatch answers false");
+}
+
+/// A streamed image is judged by the bytes its notes need, and loaded by the same ones.
+#[test]
+fn streamed_head_holds_the_notes() {
+    let spawn = include_str!("../../../../crates/core/syscall/src/spawn.rs");
+    let read = code(&body(spawn, "pub(crate) fn read_image("));
+    let sized = read.find("lethead=azos_sched::process::image_head_len(&buf[..first],size,HEAD_MAX_BYTES)").expect("the head is sized");
+    assert!(sized < read.find("buf.split_at_mut(head);").expect("the sized head is read"));
+    assert!(code(&body(spawn, "pub(crate) fn with_elf<R>(")).contains("buf.split_at_mut(img.head);"));
+    assert!(code(spawn).contains("lethdr=&buf[..img.head];"), "what is kept is read by the same head");
 }
 
 /// An `execve` into another row takes the motor capability with the rest: a wheel it left turning is stopped before that, and once

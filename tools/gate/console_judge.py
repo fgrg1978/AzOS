@@ -33,6 +33,7 @@ CLASSES = (
     ("gave-up", r"console program .* gave up"),
     ("did-not-run", r"did not run"),
     ("not-on-volume", r"not on this volume"),
+    ("not-started", r"\[compmgr\] (spawn-refused|unstartable|give-up|escalate|view-rejected) "),
     ("lockdep", r"\blockdep\b"),
     ("warn", r"\bWARN(ING)?\b"),
     ("recovery", r"recovery fallback|falling back"),
@@ -183,6 +184,12 @@ def self_test():
     expect("a help line naming the recovery console", cls("[ROBOT] OTA:  A/B firmware slots (recovery console: ota recv/status/verify)"), [])
     expect("a fallback", cls("[OTA] both slots bad - falling back to the legacy file"), ["recovery"])
     expect("volume", cls("[DRVLAUNCH] SSHD.ELF is not on this volume -- the component manager does not start it"), ["not-on-volume"])
+    refused = "[compmgr] spawn-refused PKGD.ELF tid=0 code=-1 attempt=0"
+    expect("a refused service", cls(refused), ["not-started"])
+    expect("a service the manager gave up", cls("[compmgr] give-up SSHD.ELF tid=0 code=-1 attempt=3"), ["not-started"])
+    expect("a service the boot cannot start", cls("[compmgr] unstartable VMMD.ELF tid=0 code=0 attempt=0"), ["not-started"])
+    expect("a service with nothing to do", cls("[compmgr] unneeded VMMD.ELF tid=0 code=0 attempt=0"), [])
+    expect("a started service", cls("[compmgr] start PKGD.ELF tid=9 code=0 attempt=0"), [])
     expect("warning", cls("[TOPO] WARNING: no signed topology on the volume"), ["warn"])
     expect("W^X WARN", cls("[MM] W^X WARN: 3 megapage(s) unsplit"), ["warn"])
     expect("host stall is not a warning", cls("[VIRTIO-BLK] guest did not run for 812 ms: command budgets extended"), [])
@@ -210,6 +217,9 @@ def self_test():
     expect("a driver's lower-case tag is not a kernel self-test", cls("[inadrv] FAILED: INA219.AZ refused"), [])
     expect("a failed test's TAP line is the test's verdict", cls("not ok 4 - msix_delivery # FAILED"), [])
     shipped = read_allow(DEFAULT_ALLOW)
+    for preset in ("desktop", "server"):
+        expect(f"the {preset} preset starts every service", judge_text(refused, f"preset boot: {preset} riscv64", shipped)[0], [("not-started", refused)])
+    expect("a row that judges the manager itself", judge_text(refused, "compmgr up: riscv64", shipped)[0], [])
     msix = "[PCI] msix 00:01.0 delivery FAILED: used=1 but vec1 lpis=0"
     expect("the msix canary breaks delivery on purpose",
            judge_text(msix, "its: msix canary (no MAPTI)", shipped)[0], [])

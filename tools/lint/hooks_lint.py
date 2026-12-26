@@ -20,6 +20,8 @@ separated; `-` when only its own file does), and what it is meant to become.
   extension      an extension (robot, hypervisor, ...) fills it; NOTE names it
 
 An installer is a file that calls the function or sets the static (`NAME.set(`).
+A file's own `static NAME` outside `ro_hook!` hides a hook of that name from its
+bare `NAME.set(`.
 When two hooks share a name, a call qualified by the defining module (or made
 inside the defining crate) is charged to that hook; a call that cannot be told
 apart is charged to every hook of the name, so no installer goes unseen.
@@ -56,6 +58,7 @@ FN_RE = re.compile(r"^[ \t]*pub(?:\([a-z]+\))?[ \t]+(?:unsafe[ \t]+)?fn[ \t]+"
                    r"((?:set|install|register)_\w*?(?:hook|hooks|sink|sinks)\w*)[ \t]*(?:<[^>]*>)?\(([^)]*)", re.M)
 RO_RE = re.compile(r"ro_hook!\s*\{(.*?)\n\s*\}", re.S)
 STATIC_RE = re.compile(r"static\s+(?:mut\s+)?(\w+)\s*:")
+OWN_STATIC_RE = re.compile(r"^(?:pub(?:\([a-z]+\))?[ \t]+)?static[ \t]+(\w+)[ \t]*:", re.M)
 
 
 def rust_files(root):
@@ -109,10 +112,11 @@ def scan(root, files=None):
                       "|".join(sorted(map(re.escape, by_name), key=len, reverse=True)))
     out = {(p, n): set() for p, n in hooks}
     for q, t in texts.items():
+        own = {s.group(1) for s in OWN_STATIC_RE.finditer(t)} - {n for p, n in hooks if p == q}
         for m in call.finditer(t):
             qual, name, dotset = m.groups()
             defs = by_name[name]
-            if name.isupper() != bool(dotset):
+            if name.isupper() != bool(dotset) or (qual is None and name in own):
                 continue
             if len(defs) > 1:
                 same = [d for d in defs if qual in stems(d)] or [d for d in defs if crate_dir(d) == crate_dir(q)]
@@ -229,6 +233,12 @@ def self_test():
         report("a qualified call is charged to one hook only",
                f3[("crates/core/b/src/lib.rs", "set_tick_hook")] == ["kernel/src/boot/late.rs"]
                and f3[("crates/core/a/src/lib.rs", "set_tick_hook")] == [])
+
+        put(td, "arch/x/src/ipi.rs", "static WAKE_HOOK: Mask = Mask::new();\nfn wake(c: usize) { WAKE_HOOK.set(c); }\n")
+        put(td, "arch/x/src/far.rs", "static WAKE_HOOK: Mask = Mask::new();\nfn wake() { azos_a::WAKE_HOOK.set(g); }\n")
+        subprocess.run(["git", "-C", td, "add", "-A"], check=True)
+        report("a file that sets its own static of the name installs nothing, and a qualified set still counts",
+               scan(td)[("crates/core/a/src/lib.rs", "WAKE_HOOK")] == ["arch/x/src/far.rs"])
 
         put(td, "MAINTAINERS.tsv", "**\tbuild-gate\ncrates/core/b/**\tb\n")
         put(td, "tools/lint/areas/build-gate/hooks.tsv", "crates/core/b/src/lib.rs\tH\t-\tconst\tn\n")

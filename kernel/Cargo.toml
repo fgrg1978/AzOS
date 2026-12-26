@@ -847,13 +847,13 @@ energy = ["azos_sched/energy", "azos_syscall/energy", "azos_topology/energy", "d
 # `suspend` runs on (`kernel/src/boot/energy.rs`, `azos_drv_power::pm`). Without
 # it `suspend` is refused and the refusal recorded.
 system-suspend = ["energy"]
-# Thermal framework (Kconfig THERMAL, needs ENERGY): zones from the DTB, cooling
+# Thermal framework (Kconfig THERMAL, independent of ENERGY): zones from the DTB, cooling
 # by OPP capping through the board's OPP actuator (`azos_thermal`, which ENERGY
 # already brings for the governor). The kernel builds the board's runtime at
 # boot and ticks it from a task of its own (`kernel/src/boot/thermal.rs`); this
 # adds the zones and the sensors they read (sfctemp, the K1's TSEN, the x86
 # package sensor) to it. A board with no sensor builds no zone.
-thermal = ["energy", "dep:azos_drvkit"]
+thermal = ["dep:azos_thermal", "dep:azos_firmware", "dep:azos_drvkit", "azos_behavior?/thermal"]
 # Fans as cooling devices of the zones (Kconfig FAN): the tree's `pwm-fan`
 # nodes, their maps, supply cut and records (`azos_thermal`'s `fan`), driven by
 # `kernel/src/boot/fan.rs` over the PWM (bound with or without BOARD_IO) and
@@ -865,7 +865,8 @@ fan-tach = ["fan", "azos_thermal/fan-tach"]
 # and task over a fake board (a scripted temperature, a clock that remembers)
 # and the balanced fake model, whose WCET reference clocks are the floors the
 # heat may not go under. `-smp 2`. QEMU has no thermal sensor.
-thermal-smoke = ["qemu", "thermal", "azos_topology/energy-fake-balanced", "azos_thermal/fake"]
+thermal-smoke = ["thermal-watch-smoke", "energy", "azos_topology/energy-fake-balanced"]
+thermal-watch-smoke = ["qemu", "thermal", "azos_thermal/fake"]
 # The framework lowers a clock below the deadline and safety floors: floor.
 thermal-floor-canary = ["thermal-smoke", "azos_energy/thermal-floor-canary"]
 # The energy gate row (`kernel/src/smokes/energy_smoke.rs`): the
@@ -1056,7 +1057,7 @@ kstack-overflow-probe = []
 guard-fault-probe-null  = []
 # Kconfig DRIVER_SWAP: the live update of a supervised server (`drv_supervisor.rs`
 # `swap`) and the recovery console's `swap` command.
-driver-swap = ["azos_recovery/driver-swap", "azos_sched/driver-swap", "azos_ipc/driver-swap"]
+driver-swap = ["azos_recovery/driver-swap", "azos_sched/driver-swap", "azos_ipc/driver-swap", "azos_caps/driver-swap"]
 # Shootdown probe (riscv64, -smp >= 3): a stale access after a
 # cross-hart unmap must fault. `tlb-local-only` is its canary: the remote half
 # of the shootdown is compiled out, and the probe must print STALE READ.
@@ -1699,6 +1700,8 @@ fb-generic = ["azos_fb"]
 # Its text console, mirroring the UART console (FB_CONSOLE), and the panic
 # screen (FB_PANIC_SCREEN).
 fb-console = ["fb-generic", "azos_fb/console", "azos_console/console-mirror"]
+# The same text, only in a start held without a seed that a person opened (ENTROPY_HOLD_SCREEN).
+fb-console-held = ["fb-generic", "azos_fb/console", "azos_console/console-mirror"]
 fb-panic-screen = ["fb-generic", "azos_fb/panic-screen"]
 # The kernel's own lines over whoever owns the screen (HMI_TRUSTED_PLANE).
 trusted-plane = ["fb-generic", "azos_fb/trusted-plane"]

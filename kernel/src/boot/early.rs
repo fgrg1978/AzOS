@@ -85,12 +85,8 @@ fn task_lineage(tid: u32) -> (u32, u32) {
 
 /// The launch a record of `rule` about `subject` names, 0 for a subject of no Domain or one that is gone.
 fn record_launch(rule: u8, subject: u32) -> u64 {
-    use azos_decision::owned::{subject_of, Subject};
-    azos_sched::domain::recorded_launch(match subject_of(rule, subject) {
-        Subject::Task(tid) => azos_sched::tid_domain(tid).unwrap_or(azos_sched::domain::NONE),
-        Subject::Domain(key) => key,
-        Subject::None => azos_sched::domain::NONE,
-    })
+    let of = azos_decision::owned::domain_of(rule, subject, azos_sched::tid_domain);
+    azos_sched::domain::recorded_launch(of.unwrap_or(azos_sched::domain::NONE))
 }
 
 /// The `[KASLR]` line (Kconfig `KASLR`, every ISA): whether the image was
@@ -201,7 +197,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     // (`boot_hw_id`: riscv64's `mhartid`, 0 on the other ISAs): the hooks
     // below that name a CPU take the logical id.
     let hart_id = crate::boot::BOOT_CPU;
-    let fw_table = super::dt_source::select(fw_table);
+    let (fw_table, own_disk) = super::dt_source::select(fw_table);
     // The device tree, when the firmware handed one (`dtb_parse` checks the
     // FDT magic first, so a non-FDT table such as x86_64's PVH start_info
     // parses to `None`). Read before the console: it may say which device the
@@ -309,7 +305,7 @@ pub(crate) fn early_main(boot_hw_id: usize, fw_table: usize) -> EarlyBoot {
     }
     let fw = a.firmware_table(boot_hw_id, fw_table, dt);
     // The partition the loader booted from, before any disk is brought up.
-    super::boot_part::note(a.boot_partition(), |out| a.kernel_cmdline(fw_table, out));
+    super::boot_part::note(a.boot_partition().or(own_disk), |out| a.kernel_cmdline(fw_table, out));
     if numa.is_none() {
         numa = super::numa::from_acpi();
     }

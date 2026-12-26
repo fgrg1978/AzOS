@@ -11,16 +11,26 @@ pub(super) enum Step {
     Durable(i32),
     /// Parks; the `u32` is [`Parked::attempt`].
     Park(ParkedOn, u32),
-    /// A block entry this pass may not wait for the device on, and the request
-    /// layer could not take (or, a read, [`BlockStart::Dirty`]): the worker
-    /// runs it ([`io_ring_worker_pass`]).
+    /// A block entry the request layer could not take (or, a read,
+    /// [`BlockStart::Dirty`]): the worker runs it ([`io_ring_worker_pass`]).
     Handoff,
+    /// The worker's: a block entry with no slot now. It stays at the head of its ring and is tried again.
+    Held(Lacks),
     /// [`OP_SQPOLL_START`], admitted by seccomp; the pass decides the rest.
     StartSqpoll,
     /// [`OP_CANCEL`] with the tag it names: the pass owns the parked set.
     Cancel(u64),
     /// An accept that minted this handle word.
     Accepted(u64),
+}
+
+/// The slot a held block entry waits for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Lacks {
+    /// One of the request layer's, which every ring shares.
+    Layer,
+    /// A parked slot of its own ring.
+    Parked,
 }
 
 /// [`OP_NET_CONNECT`]: the request copied out of its window once, then the
@@ -80,7 +90,7 @@ pub(super) fn dispatch_entry(
     owner_priv: bool,
     may_block: bool,
     worker: bool,
-    parked_free: bool,
+    parked: u32,
     deadline: u64,
     limits: &Limits,
 ) -> Step {
@@ -135,7 +145,10 @@ pub(super) fn dispatch_entry(
             Ok(_) => Step::Park(ParkedOn::Word(sqe.handle(), sqe.param1, sqe.param2), 0),
         },
         OP_SQPOLL_START => Step::StartSqpoll,
-        OP_BLOCK_READ | OP_BLOCK_WRITE => dispatch_block(sqe, data, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted),
+        OP_BLOCK_READ | OP_BLOCK_WRITE => {
+            let parked_free = parked < PARKED_SLOTS as u32;
+            dispatch_block(sqe, data, ops, owner_tid, owner_priv, may_block, worker, parked_free, deadline, &admitted)
+        }
         OP_NET_ACCEPT => match (ops.net_accept)(owner_tid, sqe.handle()) {
             Some(Ok(handle)) => Step::Accepted(handle),
             Some(Err(e)) => Step::Done(Err(e)),
@@ -146,6 +159,7 @@ pub(super) fn dispatch_entry(
             None => Step::Park(ParkedOn::Child(sqe.handle()), 0),
         },
         OP_NET_CONNECT => {
+            let parked_free = parked < RING_MAX_PARKED as u32;
             dispatch_connect(sqe, data, ops, owner_tid, left::entry_label(limits.ring, owner_tid), parked_free, &admitted)
         }
         OP_FSYNC => {
@@ -290,12 +304,13 @@ fn sqe_window<'p>(
 /// then a run of a pass whose deadline has passed, as an [`OP_CALL`] is.
 /// The run is then QUEUED ([`IoRingOps::block_start`], Kconfig `IORING_ASYNC`)
 /// and the entry PARKS: no device work and no sleep in this pass, the worker
-/// starts the request and posts the completion. Only an entry the request
-/// layer cannot take (and a ring with no free parked slot) takes the
-/// synchronous [`IoRingOps::block_io`], in a pass that may wait for the device,
-/// else [`Step::Handoff`] to one. A hand-off decided here asks the seccomp
-/// question a second time in the worker, so an audited profile records it
-/// twice; it is the rare path.
+/// starts the request and posts the completion. An entry with no slot, of the
+/// layer or of its ring's parked set, waits: the pass hands it over
+/// ([`Step::Handoff`]) and the worker holds it ([`Step::Held`]) until a request
+/// ends. Behind one the layer held, no submit takes the slot it waits for. The
+/// worker runs [`IoRingOps::block_io`] only for a run the layer never takes and a
+/// read it must write back first. Every try asks the seccomp question again, so an
+/// audited profile records each; it is the rare path.
 fn dispatch_block(
     sqe: &SqEntry,
     data: SharedWindow<'_>,
@@ -334,18 +349,21 @@ fn dispatch_block(
     if deadline != 0 && (ops.deadline_reached)(deadline) {
         return Step::Done(Err(IO_ERR_DEADLINE));
     }
-    if azos_limits::IORING_ASYNC && parked_free {
-        match (ops.block_start)(owner_tid, badge, write, sector, win, deadline) {
+    if azos_limits::IORING_ASYNC {
+        let start = if !parked_free || !worker && LAYER_WAITED.load(Ordering::Relaxed) {
+            BlockStart::Full
+        } else {
+            (ops.block_start)(owner_tid, badge, write, sector, win, deadline)
+        };
+        match start {
             // The window is at most the data buffer, which a `u16` holds.
             BlockStart::Queued(token) => return Step::Park(ParkedOn::Block(token, offset as u16, len as u16, write), 0),
             BlockStart::Refused(e) => return Step::Done(Err(e)),
-            BlockStart::Unqueueable => {}
-            // The write-back it needs waits for the device: not in a submit.
-            BlockStart::Dirty if !worker => return Step::Handoff,
-            BlockStart::Dirty => {}
+            BlockStart::Full if worker => return Step::Held(if parked_free { Lacks::Layer } else { Lacks::Parked }),
+            BlockStart::Full | BlockStart::Unqueueable | BlockStart::Dirty => {}
         }
     }
-    if !may_block {
+    if !may_block || (azos_limits::IORING_ASYNC && !worker) {
         return Step::Handoff;
     }
     Step::Done((ops.block_io)(badge, write, sector, win))
@@ -386,7 +404,7 @@ pub(super) fn dispatch_sqe(
         // (`SQE_F_FIXED`) in a registered buffer.
         OP_NET_SEND => {
             let win = sqe_window(owner_tid, sqe, data, bufs, ops, false)?;
-            (ops.net_send)(owner_tid, cap, win, left::entry_label(limits.ring, owner_tid))
+            (ops.net_send)(owner_tid, cap, win, &|| left::entry_label(limits.ring, owner_tid))
         }
 
         // The receive twin: `READ` on the same kind of handle, the bytes taken
@@ -394,7 +412,7 @@ pub(super) fn dispatch_sqe(
         // registered buffer must still be one the kernel may write).
         OP_NET_RECV => {
             let win = sqe_window(owner_tid, sqe, data, bufs, ops, true)?;
-            (ops.net_recv)(owner_tid, cap, win)
+            (ops.net_recv)(owner_tid, cap, win, &|labels| left::arrived(limits.ring, owner_tid, labels))
         }
 
         OP_BUF_REGISTER => {

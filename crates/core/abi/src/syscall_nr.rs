@@ -404,7 +404,9 @@ pub const CAP_INFO_SWAP: u64 = 6;
 /// `Cap<Launch>` with `EXEC` (checked first, before anything is read),
 /// `Denied` (no profile, no row, a grant on another image, a required
 /// endpoint the row does not receive), `TableFull`, `Quota` (a region of the
-/// list past what the child's row may borrow), `Invalid` (version,
+/// list past what the child's row may borrow), `Again` (the row's reservation
+/// fits but for what threads that ended ran ahead of their rate, over within
+/// their period), `Busy` (it does not fit), `Invalid` (version,
 /// limits, unknown flag, a role twice, an empty path or one that climbs
 /// above `/`), `NameTooLong` for a path with no NUL in [`PATH_MAX_BYTES`],
 /// `Interrupted` or `NoMemory` when a path over 255 bytes gets no buffer,
@@ -1045,7 +1047,8 @@ pub const SYS_IPC_REPLY_DELEGATE: u64 = 24;
 ///
 /// Returns the raw `CapHandle` as `i64` (positive) on success, or
 /// `-Status` (`NoMemory`, also when the page cannot be mapped; `TableFull`,
-/// `Fault`). On cap-table exhaustion the ring is rolled back so callers
+/// also when the caller has its share of the rings or only the places kept
+/// for a program with none are left; `Fault`). On cap-table exhaustion the ring is rolled back so callers
 /// never observe a half-created ring.
 ///
 /// Foundational case 1 (protection: maps the shared ring into the caller and the kernel).

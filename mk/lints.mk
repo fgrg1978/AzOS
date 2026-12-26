@@ -85,11 +85,15 @@ CHECK_SHARED := $(and $(SHARED_TARGET),$(filter validate,$(CHECK_PROFILE)))
 AZOS_WT_TAG ?= $(notdir $(realpath $(CURDIR)))-$(shell printf %s '$(realpath $(CURDIR))' | shasum | cut -c1-8)
 CHECK_TARGET_DIR ?= $(if $(CHECK_SHARED),$(SHARED_TARGET)/check-$(ARCH)-$(CHECK_PRESET),$(OUT_TARGET)/check-$(CHECK_PRESET))
 CHECK_CARGO_CONFIG = $(if $(CHECK_SHARED),-Zprofile-rustflags --config 'profile.validate.rustflags=["--cfg"$(comma)"azos_wt=\"$(AZOS_WT_TAG)\""]' --config 'profile.validate.package."*".rustflags=[]')
-check: | $(filter-out $(wildcard $(CHECK_VDSO_$(ARCH))),$(CHECK_VDSO_$(ARCH)))
+# What a type-check reads that a build makes: the vDSO object and the image tables.
+.PHONY: check-inputs
+check-inputs: | $(filter-out $(wildcard $(CHECK_VDSO_$(ARCH))),$(CHECK_VDSO_$(ARCH)))
 	@test -n "$(filter riscv64 aarch64 x86_64,$(ARCH))" || { echo "[CHECK] unknown ARCH=$(ARCH) (riscv64, aarch64, x86_64)"; exit 1; }
 	@mkdir -p $(OUT_BUILD)
 	@test -f "$(CHECK_TABLE_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --skip-missing "$(CHECK_TABLE_$(ARCH))" $(CHECK_ELFS_$(ARCH))
 	$(if $(CHECK_THIRD_$(ARCH)),@test -f "$(CHECK_THIRD_$(ARCH))" || $(PYTHON) userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing "$(CHECK_THIRD_$(ARCH))" $(CHECK_THIRDELFS_$(ARCH)))
+
+check: check-inputs
 	$(check_seed)
 	@if [ -n "$(CHECK_APPEND)" ]; then printf '%s\n' "$(CHECK_APPEND)" >> "$(CHECK_KCONFIG)"; fi
 	KCONFIG_CONFIG="$(CHECK_KCONFIG)" $(PYTHON) -m olddefconfig
@@ -155,11 +159,22 @@ check0-nocompanion:
 check-compile:
 	@env -u CARGO_TARGET_DIR bash tools/gate/gate_tier.sh compile
 
-# Every distinct gate smoke selection on the ISA its row builds, without booting.
-.PHONY: check-smokes
-check-smokes:
+# A variant with the Linux runtime reads its program too.
+VARIANTS_LXRT_riscv64 = $(LXRT_ELF)
+VARIANTS_LXRT_aarch64 = $(LXRT_ELF_AARCH64)
+VARIANTS_LXRT_x86_64 = $(LXRT_ELF_X86_64)
+.PHONY: variants-inputs
+variants-inputs: check-inputs | $(VARIANTS_LXRT_$(ARCH))
+
+# Every kernel a gate row builds, type-checked on its ISA without a boot (VARIANTS_ISA=<isa> for one ISA,
+# VARIANTS_LANES=<n> for the compilers at once): tools/gate/kernel_variants.py.
+.PHONY: check-variants
+VARIANTS_ISA ?= riscv64 aarch64 x86_64
+check-variants:
 	@$(PYTHON) tools/build/gen_userspace_kconfig.py
-	@$(BUILDQ_BIN) $(PYTHON) tools/lint/gate_select_lint.py --compile-smokes
+	@for isa in $(VARIANTS_ISA); do $(MAKE) --no-print-directory ARCH=$$isa variants-inputs || exit 1; done
+	@for page in $(if $(filter aarch64,$(VARIANTS_ISA)),16384 65536); do $(MAKE) --no-print-directory ARCH=aarch64 AARCH64_PAGE_SIZE=$$page check-inputs || exit 1; done
+	@$(BUILDQ_BIN) $(PYTHON) tools/gate/kernel_variants.py check $(VARIANTS_ISA)
 
 # The iteration check of a batch of edits: `cargo check` of the kernel cells and host suites that own
 # the given paths or crate names (tools/gate/check_compile.sh), not queued.
@@ -434,7 +449,7 @@ host-test:
 	case "$$suite" in ''|.|..|*/*) echo "host-test: invalid suite $$SUITE" >&2; exit 2 ;; esac; \
 	test -d "tests/host/$$suite" || { echo "host-test: no suite tests/host/$$suite" >&2; exit 2; }; \
 	if [ "$$suite" = gate-tools-tests ]; then \
-	    $(PYTHON) tools/build/gen_userspace_kconfig.py && $(PYTHON) -B -m unittest discover -s "tests/host/$$suite" $(TEST_ARGS); \
+	    $(PYTHON) tools/build/gen_userspace_kconfig.py && $(PYTHON) tools/gate/tool_tests.py $(TEST_ARGS); \
 	else \
 	    cd "tests/host/$$suite" && CARGO_TARGET_DIR="$(OUT_TGT)/tests/host/$$suite" bash ../../../tools/test/host_env.sh $(CARGO) test --release $(TEST_ARGS); \
 	fi

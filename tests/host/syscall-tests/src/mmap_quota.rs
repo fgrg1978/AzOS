@@ -7,7 +7,7 @@ fn charged_windows(t: &Task) -> usize {
 
 #[test]
 fn mmap_leaves_shm_room() {
-    use azos_ipc::memobj::MAX_MEMOBJS;
+    use azos_ipc::memobj::{MAX_MEMOBJS, MEMOBJ_RESERVED};
     let _g = serial();
     clean();
     let cache = crate::file_map::CACHE_OBJECTS;
@@ -43,7 +43,7 @@ fn mmap_leaves_shm_room() {
     enter(&fresh);
     let shm = crate::ipc_handlers::sys_shm_create_typed(1, 1, 0);
     assert!(shm > 0, "file mappings consumed the shm reserve: {shm}");
-    assert_eq!(maps.len(), windows - 1);
+    assert_eq!(maps.len(), windows - MEMOBJ_RESERVED);
     assert_eq!(crate::ipc_handlers::sys_shm_release_typed(shm as u64), 0);
     let (t, idle) = maps.pop().expect("last mmap window");
     assert_eq!(munmap_as(t, idle, PAGE_SIZE), 0);
@@ -197,7 +197,7 @@ fn fork_past_half_the_share() {
 /// it is refused, and fills what is left with idle cache windows. Another Domain still gets a region.
 #[test]
 fn one_domain_leaves_room() {
-    use azos_ipc::memobj::{memobj_info, MAX_MEMOBJS, MAX_MEMOBJS_PER_DOMAIN};
+    use azos_ipc::memobj::{memobj_info, MAX_MEMOBJS, MAX_MEMOBJS_PER_DOMAIN, MEMOBJ_RESERVED};
     let _g = serial();
     clean();
     let stride = WINDOW * PAGE_SIZE;
@@ -233,14 +233,15 @@ fn one_domain_leaves_room() {
     assert_eq!(maps.len() + own.len(), MAX_MEMOBJS_PER_DOMAIN, "windows and regions are one share");
     for w in maps.len()..MAX_MEMOBJS {
         let _ = crate::file_map::cache_read(&BACKING, &key_of(0), size as u64, (w * stride) as u64, &mut [0]);
-        if live() == MAX_MEMOBJS {
+        if live() == MAX_MEMOBJS - MEMOBJ_RESERVED {
             break;
         }
     }
-    assert_eq!(live(), MAX_MEMOBJS, "the table is not full");
+    assert_eq!(live(), MAX_MEMOBJS - MEMOBJ_RESERVED, "the places the others share are not full");
 
     let got = regions(&victim, 1);
     assert_eq!(got.len(), 1, "one Domain took the whole table");
+    assert_eq!(live(), MAX_MEMOBJS - MEMOBJ_RESERVED + 1, "it got a reserved place, and no window was ended for it");
 
     for (t, caps) in [(&victim, got), (&a, own), (&system, kernel)] {
         enter(t);

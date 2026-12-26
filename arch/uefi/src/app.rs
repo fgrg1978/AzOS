@@ -10,7 +10,7 @@ use crate::describe::{Gaps, Machine};
 use crate::map::{self, ExitError};
 use crate::pci::{Bridge, MAX_BRIDGES};
 use crate::screen::gop_range;
-use crate::{fdt, tables::*};
+use crate::{disk, fdt, tables::*};
 
 /// Below the kernel's own limit, which also counts the reservations the tree already has.
 pub const MAX_KEPT: usize = 48;
@@ -72,6 +72,7 @@ pub fn map_and_tree<'a>(
         let rsdp = map::config_table(tables, &GUID_ACPI20).ok_or("neither a device tree nor ACPI tables from the firmware")?;
         let (mut found, mut n) = ([Bridge::default(); MAX_BRIDGES], 0);
         bs.root_bridges(|segment, resources| {
+            if resources == 0 { return Ok(()) }
             *found.get_mut(n).ok_or("more PCI root bridges than this application holds")? = Bridge::read(&mem, resources, segment)?;
             n += 1;
             Ok(())
@@ -102,10 +103,10 @@ pub fn image_header(payload: &[u8], magic: &[u8; 4], window: u64) -> Result<(u64
     Ok((offset, span))
 }
 
-/// `tree` with what the application itself knows, in pages of its own, and room for the `seed` that [`exit`] puts in the copy the kernel
+/// `tree` with what the application, `image`, itself knows, in pages of its own, and room for the `seed` that [`exit`] puts in the copy the kernel
 /// gets. `map` is the firmware's, as [`map_and_tree`] left it.
 pub fn hand_over(
-    system: &SystemTable, bs: &BootServices, (map, stride): (&[u8], usize), tree: &[u8], digest: &[u8; 32], seed: &fdt::Seed,
+    system: &SystemTable, bs: &BootServices, image: Handle, (map, stride): (&[u8], usize), tree: &[u8], digest: &[u8; 32], seed: &fdt::Seed,
 ) -> Result<&'static [u8], &'static str> {
     let seeded = seed.iter().any(|&b| b != 0);
     if !seeded {
@@ -113,7 +114,7 @@ pub fn hand_over(
     }
     let screen = bs.screen().filter(|&s| gop_range(map, stride, s));
     let out = bs.pages(None, (tree.len() + fdt::HANDOFF_ROOM).div_ceil(PAGE)).ok_or("device tree allocation")?;
-    let n = fdt::with_handoff(tree, digest, seeded, screen.as_ref(), out).ok_or("device tree")?;
+    let n = fdt::with_handoff(tree, digest, disk::for_tree(bs, image).as_ref(), seeded, screen.as_ref(), out).ok_or("device tree")?;
     Ok(&out[..n])
 }
 

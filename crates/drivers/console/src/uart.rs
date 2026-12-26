@@ -42,6 +42,28 @@ pub fn rx_push(c: u8) -> bool {
     RX.push(c)
 }
 
+/// See [`rx_line_off`].
+static LINE_OFF: AtomicBool = AtomicBool::new(false);
+
+/// From now on only keyboards are console input: nothing that comes in on a line is, the UART's or a USB one's, for nobody can tell
+/// what is at its other end. The ring is read from here on also where the UART has no interrupt.
+pub fn rx_line_off() {
+    LINE_OFF.store(true, Ordering::Release);
+    IRQ_MODE.store(true, Ordering::Release);
+}
+
+/// [`rx_push`] for a line that is no UART: another machine or a serial device on USB.
+pub fn rx_push_line(c: u8) -> bool {
+    !LINE_OFF.load(Ordering::Acquire) && rx_push(c)
+}
+
+/// One byte from the UART into the ring.
+fn rx_line(c: u8) {
+    if !LINE_OFF.load(Ordering::Acquire) {
+        RX.push(c);
+    }
+}
+
 /// UART spinlock. Recorded from the first line on, so a trap inside a hold
 /// finds it taken. Spins only after [`enable_smp_lock`].
 static UART_LOCK: AtomicBool = AtomicBool::new(false);
@@ -59,7 +81,7 @@ struct GuardedCell(core::cell::UnsafeCell<Guarded>);
 unsafe impl Sync for GuardedCell {}
 
 static GUARDED: GuardedCell = GuardedCell(core::cell::UnsafeCell::new(Guarded {
-    tx: TxRing { buf: [0; TX_RING_BYTES], head: 0, len: 0, active: false, hwm: 0, irqs: 0 },
+    tx: TxRing { ring: crate::tx_ring::Ring::new(), active: false, irqs: 0 },
     defer: crate::console_defer::ConsoleDefer::new(),
 }));
 
@@ -110,19 +132,10 @@ impl Drop for UartGuard {
     }
 }
 
-/// Take [`UART_LOCK`] if it is free. Interrupts are masked. Before
-/// [`enable_smp_lock`] one hart runs, so a load and a store are enough, and
-/// an atomic read-modify-write may not work yet with the MMU off (aarch64).
+/// Take [`UART_LOCK`] if it is free. Interrupts are masked.
 #[inline]
 fn take_lock() -> bool {
-    if SMP_ACTIVE.load(Ordering::Relaxed) {
-        return UART_LOCK.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
-    }
-    if UART_LOCK.load(Ordering::Relaxed) {
-        return false;
-    }
-    UART_LOCK.store(true, Ordering::Relaxed);
-    true
+    crate::hold::take(&UART_LOCK, SMP_ACTIVE.load(Ordering::Relaxed))
 }
 
 /// One turn of a wait for [`UART_LOCK`]. With one hart the holder is the
@@ -140,6 +153,16 @@ pub fn acquire() -> UartGuard {
         lock_busy();
     }
     UartGuard::new(prev_sstatus)
+}
+
+/// [`acquire`], or nothing if the lock is busy after a panic ([`crate::hold::wait`]).
+fn acquire_unless_panicked() -> Option<UartGuard> {
+    let prev_sstatus = azos_arch::ARCH.disable_all();
+    if !crate::hold::wait(take_lock, azos_common::is_panicked, lock_busy) {
+        azos_arch::ARCH.restore(prev_sstatus);
+        return None;
+    }
+    Some(UartGuard::new(prev_sstatus))
 }
 
 /// UART lock if it is free. On `None`, interrupts are already restored.
@@ -199,10 +222,10 @@ pub use uart_console::*;
 // lock released) copies one piece per hold and waits for room with the
 // caller's interrupt state. While it waits it pushes one FIFO load itself,
 // so a lost interrupt delays output instead of stranding the task.
-// [`tx_irq`] writes only what the FIFO takes, at most [`TX_IRQ_BUDGET`].
-// On hardware that is one FIFO. QEMU transmits instantly and THRE/TX comes
-// back at once, so an unbounded refill would empty the ring inside one
-// masked handler, then a run of back-to-back interrupts on the boot hart.
+// [`tx_irq`] writes only what the FIFO takes, at most [`TX_IRQ_BUDGET`]
+// bytes and for [`TX_IRQ_US`]. The rest goes at the next interrupt. QEMU
+// transmits instantly, so its FIFO never fills and each byte costs exits:
+// without the two bounds one refill holds back every other line of the CPU.
 //
 // Panic, halt, and reset empty the ring first (older output) and then write
 // the wire directly. Until [`enable_tx_irq`], and for good once [`BYPASS`]
@@ -221,22 +244,20 @@ const TX_OWNER_PIECE: usize = 256;
 /// load while a writer waits for ring room. One 16-byte FIFO.
 const TX_KICK_BUDGET: usize = 16;
 
-/// Bytes one TX interrupt may move. A real UART fills its 16-byte FIFO
-/// first, so the cap never binds there. QEMU transmits instantly; one FIFO
-/// per interrupt left the ring full and stalled the ring-3 writer (aarch64
-/// smoke, about a tenth of the throughput). 256 is that writer's masked
-/// burst, moved into the interrupt, still with no wait between writes.
-/// Kconfig `CONSOLE_TX_IRQ_BUDGET` (default 256).
+/// Bytes one TX interrupt may move: one FIFO, all a real UART takes at
+/// once. Kconfig `CONSOLE_TX_IRQ_BUDGET` (default 16).
 const TX_IRQ_BUDGET: usize = azos_limits::CONSOLE_TX_IRQ_BUDGET;
 
+/// How long one TX interrupt may go on starting bytes. A FIFO load takes a
+/// few us on a board and tens of us under a hypervisor with a free host, so
+/// this cuts a load short only while the host is slow to serve the exits.
+const TX_IRQ_US: u64 = 100;
+
 pub(crate) struct TxRing {
-    buf: [u8; TX_RING_BYTES],
-    head: usize,
-    len: usize,
+    ring: crate::tx_ring::Ring<TX_RING_BYTES>,
     /// The TX interrupt is unmasked at the device. Invariant outside a hold:
-    /// `len > 0` implies `active` while [`tx_async`] holds.
+    /// a ring with bytes in it implies `active` while [`tx_async`] holds.
     active: bool,
-    hwm: usize,
     irqs: u64,
 }
 
@@ -254,92 +275,14 @@ fn translated_len(bytes: &[u8]) -> usize {
 }
 
 impl TxRing {
-    #[inline]
-    fn free(&self) -> usize {
-        TX_RING_BYTES - self.len
-    }
-
-    #[inline]
-    /// `b` fits (`free` was checked). Wraps at most once.
-    fn copy_in(&mut self, b: &[u8]) {
-        let t = (self.head + self.len) % TX_RING_BYTES;
-        let first = (TX_RING_BYTES - t).min(b.len());
-        self.buf[t..t + first].copy_from_slice(&b[..first]);
-        self.buf[..b.len() - first].copy_from_slice(&b[first..]);
-        self.len += b.len();
-    }
-
-    fn push(&mut self, b: u8) {
-        let t = (self.head + self.len) % TX_RING_BYTES;
-        self.buf[t] = b;
-        self.len += 1;
-    }
-
-    fn consume(&mut self, n: usize) {
-        self.head = (self.head + n) % TX_RING_BYTES;
-        self.len -= n;
-        if self.len == 0 {
-            self.head = 0;
-        }
-    }
-
-    /// Longest prefix that fits. A `\n` is stored only with its `\r`.
-    /// Returns how many input bytes were stored.
-    ///
-    /// A run with no `\n` is at most two copies. The UART lock is held and
-    /// interrupts are masked. A byte loop on a 230-byte report was 3.5 us
-    /// under -icount.
-    fn put(&mut self, bytes: &[u8], translate: bool) -> usize {
-        let mut i = 0;
-        while i < bytes.len() {
-            let run_end = if translate {
-                bytes[i..].iter().position(|&b| b == b'\n').map_or(bytes.len(), |p| i + p)
-            } else {
-                bytes.len()
-            };
-            if run_end > i {
-                let n = (run_end - i).min(self.free());
-                if n == 0 {
-                    break;
-                }
-                self.copy_in(&bytes[i..i + n]);
-                i += n;
-                if i < run_end {
-                    break;
-                }
-                continue;
-            }
-            // `\n` and its `\r` are one unit. Leave both out when they do not fit.
-            if self.free() < 2 {
-                break;
-            }
-            self.push(b'\n');
-            self.push(b'\r');
-            i += 1;
-        }
-        if self.len > self.hwm {
-            self.hwm = self.len;
-        }
-        i
-    }
-
-    /// What the FIFO will take right now, at most `budget` bytes, and never
-    /// wait. `hw::tx_fill` writes free slots and stops at the first full one.
-    /// On a real UART the line drains the FIFO at the baud rate, so this is
-    /// one FIFO whatever `budget` says. QEMU transmits instantly, and there
-    /// `budget` is the bound.
-    fn fill(&mut self, budget: usize) -> usize {
-        let mut moved = 0;
-        while self.len > 0 && moved < budget {
-            let end = (self.head + self.len).min(TX_RING_BYTES).min(self.head + (budget - moved));
+    /// What the FIFO will take right now, at most `budget` bytes and while
+    /// `in_time` holds, and never wait: `hw::tx_fill` writes free slots and
+    /// stops at the first full one.
+    fn fill(&mut self, budget: usize, in_time: impl FnMut() -> bool) -> usize {
+        let moved = self.ring.refill(budget, crate::tx_ring::Share::new(in_time), |b, share| {
             // Not the panic owner: leave the ring for that CPU.
-            let n = if panic_foreign() { 0 } else { hw::tx_fill(&self.buf[self.head..end]) };
-            if n == 0 {
-                break;
-            }
-            self.consume(n);
-            moved += n;
-        }
+            if panic_foreign() { 0 } else { hw::tx_fill(b, share) }
+        });
         #[cfg(feature = "console-splice-smoke")]
         lock_probe::fill(moved);
         moved
@@ -352,10 +295,10 @@ impl TxRing {
     /// line arrives in pieces; each piece would otherwise prime again, and
     /// the whole line would hit the wire inside one hold.
     fn kick(&mut self) {
-        if self.active || self.len == 0 {
+        if self.active || self.ring.queued() == 0 {
             return;
         }
-        self.fill(TX_KICK_BUDGET);
+        self.fill(TX_KICK_BUDGET, || true);
         hw::tx_irq_set(true);
         self.active = true;
     }
@@ -363,14 +306,11 @@ impl TxRing {
     /// Everything queued, straight to the wire, spinning on the FIFO.
     /// Halt, panic, and reset only, lock held.
     fn flush_sync(&mut self) {
-        while self.len > 0 {
-            let end = (self.head + self.len).min(TX_RING_BYTES);
-            let n = end - self.head;
-            hw_write(&self.buf[self.head..end]);
+        self.ring.drain(|b| {
+            hw_write(b);
             #[cfg(feature = "console-splice-smoke")]
-            lock_probe::wire(n);
-            self.consume(n);
-        }
+            lock_probe::wire(b.len());
+        });
         if self.active {
             hw::tx_irq_set(false);
             self.active = false;
@@ -389,17 +329,17 @@ impl crate::console_defer::Wire for TxWire<'_> {
             write_str_translated(b);
             return b.len();
         }
-        let n = self.0.put(b, true);
+        let n = self.0.ring.put(b, true);
         self.0.kick();
         n
     }
 
     fn fits(&self, b: &[u8]) -> bool {
-        !tx_async() || self.0.free() >= translated_len(b)
+        !tx_async() || self.0.ring.free() >= translated_len(b)
     }
 
     fn room(&self) -> usize {
-        if tx_async() { self.0.free() } else { usize::MAX }
+        if tx_async() { self.0.ring.free() } else { usize::MAX }
     }
 }
 
@@ -451,10 +391,10 @@ pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
             let mut guard = acquire_spinning_unmasked();
             let tx = &mut guard.state().tx;
             if tx_async() {
-                let n = tx.put(piece, translate);
+                let n = tx.ring.put(piece, translate);
                 if n == 0 {
                     // Ring full: push one FIFO load if the UART has room.
-                    tx.fill(TX_KICK_BUDGET);
+                    tx.fill(TX_KICK_BUDGET, || true);
                 }
                 tx.kick();
                 n
@@ -472,8 +412,9 @@ pub(crate) fn tx_write_wait(bytes: &[u8], translate: bool) {
 }
 
 /// TX half of the UART interrupt. Move what the FIFO takes, at most
-/// [`TX_IRQ_BUDGET`], and never spin on the UART. When the ring is under
-/// half full and a residual is stranded with no owner, pull one
+/// [`TX_IRQ_BUDGET`] and for [`TX_IRQ_US`], and never spin on the UART. The
+/// line stays unmasked, so what is left goes at the next interrupt. When the
+/// ring is under half full and a residual is stranded with no owner, pull one
 /// [`crate::console_defer::DRAIN_CHUNK`] into the ring. Mask the interrupt
 /// once the ring is empty. In bypass it only masks: the halting hart owns
 /// the wire, and its lock may never be released.
@@ -504,12 +445,13 @@ fn tx_irq() {
         return;
     }
     tx.irqs += 1;
-    tx.fill(TX_IRQ_BUDGET);
-    if tx.len < TX_RING_BYTES / 2 && defer.stranded() {
+    let end = azos_time::now().saturating_add(azos_time::TIMER_FREQ * TX_IRQ_US / 1_000_000);
+    tx.fill(TX_IRQ_BUDGET, || azos_time::now() < end);
+    if tx.ring.queued() < TX_RING_BYTES / 2 && defer.stranded() {
         defer.help(&mut TxWire(&mut *tx));
         publish(defer);
     }
-    if tx.len == 0 && tx.active {
+    if tx.ring.queued() == 0 && tx.active {
         hw::tx_irq_set(false);
         tx.active = false;
     }
@@ -526,7 +468,7 @@ pub fn enable_tx_irq() {
 pub fn console_tx_stats() -> (bool, usize, u64) {
     let mut guard = acquire();
     let tx = &guard.state().tx;
-    (TX_ASYNC.load(Ordering::Relaxed), tx.hwm, tx.irqs)
+    (TX_ASYNC.load(Ordering::Relaxed), tx.ring.high_water(), tx.irqs)
 }
 
 /// A piece of kernel output, for a caller that keeps the UART lock for the
@@ -581,7 +523,8 @@ pub fn console_bypass_for_halt() -> bool {
 /// A deliberate reset or power-off (`sys_reboot` / `sys_shutdown`, the
 /// shell's `reboot` / `shutdown`, the secure-boot recovery steer). After
 /// this, kernel output ignores ownership and everything deferred goes to
-/// the wire. Unlike [`console_bypass_for_halt`] this waits for the UART lock.
+/// the wire. Unlike [`console_bypass_for_halt`] this waits for the UART lock,
+/// except after a panic, where a busy lock leaves the buffers behind.
 /// Nothing here is dying. A holder releases within one hold, and a line
 /// printed just before the reset must not sit behind an owner that will
 /// not drain it. The masked window of this last flush, up to one buffer,
@@ -611,12 +554,14 @@ pub fn console_flush_for_reboot() {
         );
     let _line = if may_wait { CONSOLE_LINE_LOCK.lock_checked().ok() } else { None };
     BYPASS.store(true, Ordering::SeqCst);
-    let mut guard = acquire();
-    let Guarded { tx, defer } = guard.state();
-    tx.flush_sync();
-    if defer.has_residual() {
-        defer.flush_residual(&mut |b: &[u8]| write_str_translated(b));
-        publish(defer);
+    let mut guard = acquire_unless_panicked();
+    if let Some(guard) = guard.as_mut() {
+        let Guarded { tx, defer } = guard.state();
+        tx.flush_sync();
+        if defer.has_residual() {
+            defer.flush_residual(&mut |b: &[u8]| write_str_translated(b));
+            publish(defer);
+        }
     }
     hw::tx_wait_idle();
 }
@@ -659,12 +604,6 @@ fn panic_foreign() -> bool {
     // percpu-hint: a task that moves in between finishes one write at most, as one already past the check does
     let o = PANIC_OWNER.load(Ordering::Relaxed);
     o != 0 && o != azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
-}
-
-#[inline(always)]
-fn panic_owner_is_me() -> bool {
-    // percpu-hint: true on the panic path alone, where interrupts are off; no other hart is the owner
-    PANIC_OWNER.load(Ordering::Relaxed) == azos_arch::Cpu::hart_id(&azos_arch::ARCH) + 1
 }
 
 /// Spin while another CPU owns the console for its panic report. The panic
@@ -815,8 +754,8 @@ pub mod lock_probe {
     /// Bytes the TX ring moved into the FIFO inside one hold, and the largest
     /// such count. Unlike [`wire`], a fill never waits. It writes only what
     /// the FIFO takes right then, so on a real UART one hold moves at most
-    /// one FIFO. QEMU transmits instantly, so an interrupt's refill may move
-    /// up to `TX_IRQ_BUDGET`.
+    /// one FIFO. QEMU transmits instantly, and there `TX_IRQ_BUDGET` is the
+    /// bound.
     static HOLD_FILL: AtomicU64 = AtomicU64::new(0);
     static MAX_HOLD_FILL: AtomicU64 = AtomicU64::new(0);
     /// Idle passes that drained a stranded residual.

@@ -681,6 +681,17 @@ pub fn in_service(ep: usize, server: u32) -> usize {
     count_in_service(ep, server)
 }
 
+/// Is a call queued on endpoint `ep`, or in service there, whoever holds its reply: the server, a member or the task it was delegated to?
+/// No lock.
+///
+/// Mutants `ipc-called-queued-unseen`, `ipc-called-held-unseen`.
+pub fn called(ep: usize) -> bool {
+    RECORDS.iter().any(|r| {
+        let t = r.tag.load(Ordering::Acquire);
+        tag_ep(t) == ep && matches!(tag_state(t), S_PENDING | S_ACCEPTED)
+    })
+}
+
 /// Start the handover of endpoint slot `ep` (generation `gen`) from `old`
 /// to `new`: `Handover(old, new)`.
 ///

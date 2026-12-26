@@ -5,12 +5,13 @@
 //! The poller, the motor interface and the effect gate are the kernel's own.
 //! Canary `ring-call-unlabelled-canary`: the poller judges the drive as the owner's own, `not ok`.
 
+use super::ring_page::RingPage;
 use azos_abi::ipc_msg::LABEL_AGENT;
 use azos_devif::{outcome, MotorIdl as M};
 use azos_ipc::endpoint::label;
-use azos_ipc::io_ring::{self, CqEntry, IoRing, SqEntry, OP_CALL, OP_SQPOLL_START, RING_CQ_SIZE, RING_SQ_SIZE, SQ_F_NEED_WAKEUP};
+use azos_ipc::io_ring::{self, IoRing, SqEntry, OP_CALL, OP_SQPOLL_START, SQ_F_NEED_WAKEUP};
 use azos_syscall::motor_commander::commander;
-use core::mem::{offset_of, size_of};
+use core::mem::offset_of;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 const WHEEL: u32 = 0;
@@ -44,8 +45,7 @@ fn as_program<R>(f: impl FnOnce() -> R) -> Result<R, &'static str> {
 struct Polled {
     me: u32,
     r: u32,
-    /// Address of the ring page.
-    page: usize,
+    page: RingPage<'static>,
     ep: u64,
 }
 
@@ -54,50 +54,27 @@ impl Polled {
         let cap = azos_ipc::endpoint::kernel_endpoint_cap(me, azos_caps::cap::CapPerms::RW, azos_devif::key::MOTOR, WHEEL)
             .ok_or("no capability on the motor interface")?;
         let ep = azos_syscall::caps::seal_handle(me, cap.raw());
-        let (r, phys) = as_program(|| io_ring::io_ring_create_ref(me as usize))?.ok_or("no ring")?;
-        let ring = Self { me, r, page: azos_mm::addr::phys_to_virt(phys), ep };
+        let (r, page) = as_program(super::ioring_k1::own_ring)?.ok_or("no ring")?;
+        let ring = Self { me, r, page, ep };
         if !io_ring::io_ring_permit_sqpoll(me, IDLE_MS) {
             return Err("the poller's permit was refused");
         }
-        ring.publish(SqEntry { opcode: OP_SQPOLL_START, ..SqEntry::default() });
+        ring.page.publish(SqEntry { opcode: OP_SQPOLL_START, ..SqEntry::default() });
         ring.enter()?;
         ring.completed(1)?;
-        if ring.completion(0) != (0, 0) {
+        if !ring.page.completion(0).is_some_and(|c| (c.result, c.flags) == (0, 0)) {
             return Err("the ring got no poller");
         }
         Ok(ring)
     }
 
-    /// The word at `at`, which the poller reads or writes too.
-    fn word(&self, at: usize) -> &AtomicU32 {
-        // SAFETY: a u32 of the page, which lives as long as this task and whose index words are atomics on both sides.
-        unsafe { &*((self.page + at) as *const AtomicU32) }
-    }
-
-    /// Only of what the poller has published with the index word read before.
-    fn read<T: Copy>(&self, at: usize) -> T {
-        // SAFETY: inside the page, aligned by the layout of `IoRing`; the poller wrote it before the index word.
-        unsafe { ((self.page + at) as *const T).read_volatile() }
-    }
-
-    /// Only of what no published entry names yet.
-    fn write<T: Copy>(&self, at: usize, v: T) {
-        // SAFETY: as in `read`; this task is the only submitter, and the poller reads it after the tail.
-        unsafe { ((self.page + at) as *mut T).write_volatile(v) }
-    }
-
-    fn publish(&self, e: SqEntry) {
-        let tail = self.word(offset_of!(IoRing, sq_tail));
-        let n = tail.load(Ordering::Relaxed);
-        self.write(offset_of!(IoRing, sq_entries) + n as usize % RING_SQ_SIZE * size_of::<SqEntry>(), e);
-        tail.store(n.wrapping_add(1), Ordering::Release);
-    }
-
     /// Call `n` of this ring: wheel [`WHEEL`] at `pct`, 0 to stop it.
     fn order(&self, n: usize, pct: u64) {
         let header = (M::ID as u64) << 32 | (M::LEVEL as u64) << 16 | M::OP_SPEED as u64;
-        self.write(offset_of!(IoRing, data_buf) + n * WINDOW, [header, pct]);
-        self.publish(SqEntry {
+        for (w, v) in self.page.data[n * WINDOW / 8..].iter().zip([header, pct]) {
+            w.store(v, Ordering::Relaxed);
+        }
+        self.page.publish(SqEntry {
             opcode: OP_CALL,
             param0: self.ep as u32,
             param1: (n * WINDOW) as u32,
@@ -113,7 +90,7 @@ impl Polled {
 
     /// The poller sleeps, so what is published next waits for [`Self::enter`].
     fn parked(&self) -> Result<(), &'static str> {
-        let flags = self.word(offset_of!(IoRing, sq_flags));
+        let flags = self.page.words.word::<AtomicU32, { offset_of!(IoRing, sq_flags) }>();
         crate::ktest::wait("the poller never parked", || flags.load(Ordering::SeqCst) & SQ_F_NEED_WAKEUP != 0)?;
         // The flag goes up a few instructions before the poller's last look at the queue.
         azos_syscall::sleep::sleep_ms(20);
@@ -121,25 +98,17 @@ impl Polled {
     }
 
     fn completed(&self, n: u32) -> Result<(), &'static str> {
-        let tail = self.word(offset_of!(IoRing, cq_tail));
-        crate::ktest::wait("the poller never completed the entries", || tail.load(Ordering::Acquire) >= n)
-    }
-
-    /// `(result, flags)` of completion `i`, which [`Self::completed`] has seen.
-    fn completion(&self, i: usize) -> (i32, u32) {
-        let c: CqEntry = self.read(offset_of!(IoRing, cq_entries) + i % RING_CQ_SIZE * size_of::<CqEntry>());
-        (c.result, c.flags)
+        crate::ktest::wait("the poller never completed the entries", || self.page.completed() >= n)
     }
 
     /// The motor interface's answer to call `n`.
     fn outcome(&self, n: usize) -> Result<u32, &'static str> {
-        let done = self.completion(n + 1);
-        if done != (0, 0) {
-            azos_records::kprintln!("# ring call {}: result {} flags {:#x}", n, done.0, done.1);
+        let done = self.page.completion(n as u32 + 1).ok_or("a call has no completion")?;
+        if (done.result, done.flags) != (0, 0) {
+            azos_records::kprintln!("# ring call {}: result {} flags {:#x}", n, done.result, done.flags);
             return Err("a call was refused before the motor interface saw it");
         }
-        let words: [u64; 2] = self.read(offset_of!(IoRing, data_buf) + n * WINDOW);
-        Ok(words[1] as u32)
+        Ok(self.page.data[n * WINDOW / 8 + 1].load(Ordering::Relaxed) as u32)
     }
 }
 

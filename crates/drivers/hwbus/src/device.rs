@@ -67,6 +67,19 @@ pub struct PciId {
     pub class: u32,
 }
 
+/// `class 01:06:01 ` of a PCI function, and nothing for a device of another bus.
+pub struct ClassCode<'a>(pub &'a Device);
+
+impl core::fmt::Display for ClassCode<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let [_, base, sub, interface] = self.0.pci.class.to_be_bytes();
+        match self.0.kind {
+            BusKind::Pci => write!(f, "class {base:02x}:{sub:02x}:{interface:02x} "),
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Device {
     pub kind: BusKind,

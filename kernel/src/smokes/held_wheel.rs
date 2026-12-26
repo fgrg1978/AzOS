@@ -2,11 +2,12 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Wheel 0 is the commander-exit ktest's, whose canary (`commander-exit-nostop-canary`) leaves it held.
 //! Only wheel 1 is read: a canary turns only its own test red. A free wheel also had duty 0 with 40 % published, so the wheels cannot tell held from free.
-//! **Canaries**, by hand, `not ok`: make `control_command` return its arguments; drop the `braked()` line of `rt_motor_task`.
+//! **Canaries**, by hand, `not ok`: make `control_command` return its arguments; drop the `braked()` line of `rt_motor_task`; take `MOTORS` in `motor_set_reporting_at` with `lock`.
 
 use azos_actuation::effect_gate::{Class, Effect, KIND_MOTOR};
 use azos_actuation::safe_state;
 use azos_robot::MotorDir;
+use azos_sync::lockdep;
 
 const HELD: u32 = 1;
 
@@ -45,6 +46,20 @@ azos_ktest::ktest_late! {
             return Err("a brake row stopped the machine at its first miss");
         }
 
+        Ok(())
+    }
+}
+
+azos_ktest::ktest_late! {
+    // An interrupt that waits for the motor table is reported, and the runner fails this test, if any command since the boot held it with interrupts on.
+    fn motor_table_masks_interrupts() {
+        if !lockdep::ON || !lockdep::IRQ_INFERENCE {
+            return Err("LOCKDEP or LOCKDEP_IRQ_INFERENCE is off in this ktest kernel");
+        }
+        let _ = azos_robot::motor_set(HELD, MotorDir::Coast, 0);
+        if crate::ktest::ld_as_irq(|_| azos_robot::motor_state(HELD)).is_none() {
+            return Err("wheel 1 is not wired");
+        }
         Ok(())
     }
 }

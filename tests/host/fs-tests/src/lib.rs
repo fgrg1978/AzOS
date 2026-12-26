@@ -277,6 +277,9 @@ mod usbvol;
 
 #[cfg(test)]
 mod usb_volume;
+// The check of an unclean stick beside its readers: `usb_check.rs`.
+#[cfg(test)]
+mod usb_check;
 
 // A mount served from ring 3 (Kconfig FS_EXT4_RING3), behind the real VFS.
 #[allow(dead_code, reason = "cfg(test) exercises endpoint operations through transport stubs")]
@@ -4270,7 +4273,7 @@ mod power_cut {
         for s in 0..g.total_sectors as u32 { fat32::fat32_cache_invalidate(s); }
         assert_eq!(fat32::fat32_mount(), Ok(()));
         let r = mount_report();
-        assert!(r.checked && !r.complete && r.reclaimed == 0 && r.lost_clusters > 0, "{r:?}");
+        assert!(r.checked && !r.complete && r.reclaimed == 0 && r.lost_clusters == 0 && r.unseen_clusters > 0, "{r:?}");
         // (b) two entries naming one directory: which tree owns the children?
         let (mut img, _, _) = dirty_volume_with_leaks();
         let root = cluster_sector(&g, g.root_clus) * SECTOR;
@@ -7780,7 +7783,7 @@ mod fuzz_regressions {
 mod pstore_record {
     use super::{crash_log, pstore, serial, vfs};
     use super::vfs_open_close::{fresh_volume, on_disk};
-    use pstore::{Record, Reject};
+    use pstore::{Record, Reject, Slot};
 
     const ENTRY: &[u8] = b"[t=42] hart=0 task=init at kernel/src/x.rs:7 boom\n";
 
@@ -7920,6 +7923,51 @@ mod pstore_record {
             "{}", String::from_utf8_lossy(&log));
         assert!(!log.windows(4).any(|w| w == b"boom"), "the damaged text must not be copied");
     }
+
+    /// A contained fault that never reached the file, then a halt. Mutant `pstore-one-half`.
+    #[test]
+    fn first_fault_survives_halt() {
+        const FIRST: &[u8] = b"[t=40] hart=1 task=camera [CONTAINED] at drivers/x.rs:3 cause\n";
+        let _g = serial();
+        for size in [1024, 4096, 1 << 20] {
+            fresh_volume();
+            let mut t = vfs::ScratchFds::new();
+            let mut region = vec![0xA5u8; size];
+            pstore::encode(&mut region[Slot::Contained.range(size)], FIRST);
+            pstore::encode(&mut region[Slot::Ended.range(size)], ENTRY);
+            for slot in Slot::ALL {
+                let mut line = [0u8; 640];
+                let n = pstore::recovery_line(&pstore::decode(&region[slot.range(size)]), &mut line);
+                assert_eq!(crash_log::record_entry(&mut t, &line[..n]).write, crash_log::WriteResult::Written);
+            }
+            assert_eq!(on_disk(b"crash.log"), [b"[pstore] ".as_slice(), FIRST, b"[pstore] ", ENTRY].concat());
+
+            pstore::clear(&mut region[Slot::Ended.range(size)]);
+            assert_eq!(pstore::decode(&region[Slot::Contained.range(size)]), Record::Valid(FIRST));
+        }
+    }
+
+    /// Mutants `halt-takes-first-fault`, `reset-clears-first-fault`, `boot-tells-the-end-only`.
+    #[test]
+    fn kernel_keeps_both_records() {
+        let src = include_str!("../../../../kernel/src/pstore.rs");
+        let body = |name: &str| {
+            let at = src.find(&format!("fn {name}(")).unwrap_or_else(|| panic!("fn {name} not found"));
+            src[at..].split("\n}\n").next().unwrap()
+        };
+        for (name, slot) in [
+            ("panic_record", "half(Slot::Ended)"),
+            ("panic_record_persisted", "half(Slot::Ended)"),
+            ("contained_record", "half(Slot::Contained)"),
+            ("contained_record_persisted", "half(Slot::Contained)"),
+        ] {
+            let b = body(name);
+            assert!(b.contains(slot) && b.matches("half(").count() == 1, "{name}");
+        }
+        let recover = body("recover");
+        assert!(recover.contains("for which in Slot::ALL {") && recover.contains("recover_half(r)"));
+        assert!(body("recover_half").contains("return true;\n"), "a record the file did not take must stay");
+    }
 }
 
 // The FAT32 sector cache at a real size (Kconfig
@@ -7983,6 +8031,8 @@ mod fatcache {
         let _g = serial();
         warm(1);
         let before = reads();
+        // The counters run from the start of the process, through every test before this one.
+        let (hits, misses) = fat32::fat32_cache_stats();
         for _ in 0..10 {
             assert_eq!(open_read_close(64), body(1)[..64]);
         }
@@ -7991,7 +8041,7 @@ mod fatcache {
         }
         assert_eq!(reads() - before, 0, "a warm image must not touch the device");
         let (h, m) = fat32::fat32_cache_stats();
-        assert!(h > m, "{h} hits, {m} misses");
+        assert!(h > hits && m == misses, "{} hits, {} misses", h - hits, m - misses);
     }
 
     /// **FAT32's own writes update the cached lines (write-through).** The

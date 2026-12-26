@@ -35,6 +35,9 @@ pub(crate) fn install_sysimage() {
     if canary!("sysimage-place-fixed") {
         azos_sched::aslr_draw::CANARY_SYSIMAGE_PLACE_FIXED.store(true, core::sync::atomic::Ordering::Relaxed);
     }
+    if canary!("sysimage-calls-writable") {
+        azos_sched::sysimage::CANARY_CALLS_WRITABLE.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
     let sealed: [Option<[u8; 32]>; SYSIMAGES] = azos_caps::seccomp::sysimage_digests();
     for (which, expected) in sealed.into_iter().enumerate() {
         if let Some(expected) = expected {
@@ -89,7 +92,7 @@ fn load(which: usize, expected: [u8; 32]) -> (Result<(usize, usize), SysImageFil
     // kernel's map of RAM and freed below before anything else sees it.
     let buf = unsafe { core::slice::from_raw_parts_mut(azos_mm::addr::phys_to_virt(pa.as_usize()) as *mut u8, size) };
     let mut digest = [0u8; 32];
-    let res = match super::topology::read_whole(path, buf) {
+    let res = match azos_fs::vfs_read_whole(path, buf, usize::MAX, &mut |_| {}) {
         super::topology::FileRead::Read(n) if n == size => {
             digest = azos_caps::seccomp::image_digest(buf);
             azos_sched::sysimage::admit(which, buf, &digest, Some(expected))

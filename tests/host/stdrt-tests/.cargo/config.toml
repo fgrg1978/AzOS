@@ -1,5 +1,7 @@
 [build]
 target = "host-tuple"
+# Compares the error code of each `compile_fail` example.
+rustdoc = "../../../tools/test/rustdoc_codes.sh"
 
 [unstable]
 build-std = []

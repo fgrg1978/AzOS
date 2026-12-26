@@ -107,7 +107,7 @@ fn connect() -> Result<(SoundClient<Ep>, azos_abi::cap::HandleWord), &'static [u
         return Ok((SoundClient::new(Ep(h)), h));
     }
     let Some(ep) = sys::dev::lookup(sys::dev::key::SOUND, snd::device_badge(0)) else {
-        return Err(b"no sound endpoint: this image's row does not grant it");
+        return Err(b"no sound endpoint: nobody logged in at this console, or this image's row does not grant it");
     };
     Ok((SoundClient::new(Ep(ep)), ep))
 }
@@ -196,6 +196,8 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
         Lent::dup(arena.cap, snd::arena_rights(DIR_PLAYBACK)),
         0,
     ));
+    // Held to the end: the server ends the stream when nobody holds it.
+    let life = opened.as_ref().ok().and_then(|o| o.life.get()).map(|c| c.raw());
     match opened {
         Ok(o) if o.period_bytes == geo.period_bytes => {}
         Ok(_) => {
@@ -262,6 +264,9 @@ fn play(client: SoundClient<Ep>, ms: u32) -> i32 {
     }
     let status = sys::dev::value(s.snd.status()).unwrap_or_default();
     let _ = s.snd.close();
+    if let Some(life) = life {
+        let _ = sys::caps::close(life);
+    }
     if code == 0 && played != wanted {
         fail(b"beep", b"the tone was cut short");
         code = 1;

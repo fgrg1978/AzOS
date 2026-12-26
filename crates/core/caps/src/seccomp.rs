@@ -382,7 +382,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
             SYS_CAP_INFO, SYS_IPC_CALL, SYS_SPAWN_EX, SYS_MO_MAP, SYS_MO_UNMAP, SYS_CAP_CLOSE,
-            SYS_THREAD_CREATE, SYS_THREAD_EXIT,
+            SYS_THREAD_CREATE, SYS_THREAD_EXIT, SYS_RING_SETUP, SYS_RING_ENTER,
             // `relay` copies its input to its output, both of them pipes.
             SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_FOREIGN_ENTRY, SYS_FOREIGN_RESUME,
@@ -545,7 +545,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // `check_threads` and the FP-state checks (THREADS).
             SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             // `check_mmap_prot` (security), `check_vdso_call_site`.
-            SYS_MO_MAP, SYS_MO_UNMAP,
+            SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
             // `check_tcp_accept_via_ring`: a connect and an accept on a ring.
             SYS_RING_SETUP, SYS_RING_ENTER,
         ],
@@ -1567,8 +1567,10 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ifaces: &[azos_devif::key::CLOCK, azos_devif::key::ENTROPY],
     },
     // The audio server (Kconfig AUDIOD): the v2 accept and reply of the `Sound`
-    // interface it serves on `endpoint.audio` (a calls-only server on
-    // `azos_srv`, which yields after an accept that came back empty), the v2 call on the kernel's
+    // interface it serves on `endpoint.audio` (one event port on `azos_srv`:
+    // `DOMAIN_CREATE_PORT`, `PORT_BIND` for the calls and for the end of each
+    // stream's client, `SYS_PORT_WAIT`), the endpoint it makes for each stream,
+    // whose send right only that client holds (`DOMAIN_CREATE_ENDPOINT`), the v2 call on the kernel's
     // `sound.0` (the one device stream it holds: the `sound` interface), the
     // clients' memory objects it maps and lets go of (`SYS_MO_MAP`,
     // `SYS_MO_UNMAP`; `MEMOBJ_ACQUIRE` reads a size) and the three it makes for
@@ -1583,14 +1585,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "AUDIOD.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL,
             SYS_CAP_INFO, SYS_CAP_CLOSE,
-            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL, SYS_PORT_WAIT,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
             SYS_THREAD_CREATE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE, SYS_SCHEDCTL,
         ],
         audit: false,
-        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
+        ops: inv_ops![LOG_CONSOLE_WRITE, DOMAIN_UPTIME, MEMOBJ_ACQUIRE, DOMAIN_CREATE_PORT, DOMAIN_CREATE_ENDPOINT, PORT_BIND],
         // `time` is never called (it serves no op): it is the warrant the
         // pump presents to `SYS_SCHEDCTL`, and a row's grant of an interface
         // the profile does not list is withheld.
@@ -1654,7 +1656,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         ],
         ifaces: LINK_IFACES,
     },
-    // The SSH server (Kconfig SSHD). A std program (the SDK) of one thread. It listens and accepts
+    // The SSH server (Kconfig SSHD). A std program (the SDK) with a thread for each connection. It listens and accepts
     // (`NET_LISTEN`, `NET_ACCEPT`) and moves the connection's bytes with
     // `NET_SEND` and `NET_RECV`; reads and writes its files beneath its tree (`NODE_OPENAT`,
     // `NODE_READ`, `NODE_WRITE`: the log of its decisions) and the console
@@ -2160,11 +2162,7 @@ pub struct PackageImage {
     pub profile: ImageProfile,
 }
 
-/// The registered table: a leaked slice, published once.
-static PACKAGE_IMAGES: core::sync::atomic::AtomicPtr<PackageImage> =
-    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
-static PACKAGE_IMAGES_LEN: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-static PACKAGE_IMAGES_SET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static PACKAGE_IMAGES: azos_common::cell::SetOnce<&'static [PackageImage]> = azos_common::cell::SetOnce::new();
 
 /// Bind the images the boot-time apply admitted to their rows. Once per boot,
 /// before anything is started; `false` (and nothing bound) when a table was
@@ -2172,28 +2170,15 @@ static PACKAGE_IMAGES_SET: core::sync::atomic::AtomicBool = core::sync::atomic::
 /// The table is put in digest order, so an exec asks it in a few compares
 /// whatever the sets hold (`PKG_MAX_STAGED` x `PKG_MAX_IMAGES` entries at most).
 pub fn register_package_images(images: &'static mut [PackageImage]) -> bool {
-    use core::sync::atomic::Ordering;
     images.sort_unstable_by(|a, b| a.digest.cmp(&b.digest));
     if images.windows(2).any(|w| matches!(w, [a, b] if a.digest == b.digest)) {
         return false;
     }
-    if PACKAGE_IMAGES_SET.swap(true, Ordering::AcqRel) {
-        return false;
-    }
-    PACKAGE_IMAGES.store(images.as_ptr().cast_mut(), Ordering::Release);
-    PACKAGE_IMAGES_LEN.store(images.len(), Ordering::Release);
-    true
+    PACKAGE_IMAGES.try_put(images).is_ok()
 }
 
 fn package_entry(digest: &[u8; 32]) -> Option<&'static PackageImage> {
-    use core::sync::atomic::Ordering;
-    let len = PACKAGE_IMAGES_LEN.load(Ordering::Acquire);
-    if len == 0 {
-        return None;
-    }
-    // SAFETY: `len != 0` was stored after the pointer, from a `'static` slice of
-    // that length that is never written again.
-    let all = unsafe { core::slice::from_raw_parts(PACKAGE_IMAGES.load(Ordering::Acquire), len) };
+    let all = PACKAGE_IMAGES.get()?;
     all.binary_search_by(|p| p.digest.cmp(digest)).ok().and_then(|i| all.get(i))
 }
 

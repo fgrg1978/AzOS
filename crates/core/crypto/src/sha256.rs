@@ -25,8 +25,19 @@ const MODE_HOOK: u8 = 3;
 /// A whole-blocks function a platform registers with [`select_hook`]: `(state, blocks)`, `blocks.len()` a multiple of 64.
 pub type BlocksFn = fn(&mut [u32; 8], &[u8]);
 
+// Only a kernel seals the hook's page: a program has none, so no word of its data names a function to call.
+#[cfg(not(target_os = "azos"))]
 azos_common::ro_hook! {
     static HOOK: BlocksFn;
+}
+
+#[cfg(not(target_os = "azos"))]
+fn hook() -> Option<BlocksFn> {
+    HOOK.get_relaxed()
+}
+#[cfg(target_os = "azos")]
+fn hook() -> Option<BlocksFn> {
+    None
 }
 
 pub fn backend() -> &'static str {
@@ -48,7 +59,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[Block]) {
     match mode {
         MODE_HOOK => {
             // `select_hook` stores the function before it publishes MODE_HOOK.
-            match HOOK.get_relaxed() {
+            match hook() {
                 Some(f) => f(state, bytes),
                 None => sha2::compress256(state, blocks),
             }
@@ -150,6 +161,7 @@ fn self_test() -> bool {
 
 /// Install a platform block function (aarch64: the ARMv8 SHA-2 instructions, wrapped by the kernel so the SIMD registers are free). Kept only if it passes the self-test. Returns whether it did.
 /// Boot only, before anything else hashes.
+#[cfg(not(target_os = "azos"))]
 pub fn select_hook(f: BlocksFn) -> bool {
     HOOK.set(f);
     MODE.store(MODE_HOOK, Ordering::Release);

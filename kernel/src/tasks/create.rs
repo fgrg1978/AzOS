@@ -73,6 +73,11 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     crate::boot::seclog::create_task();
     #[cfg(feature = "tpm")]
     crate::boot::tpm::create_stop_vouch_task();
+    crate::boot::seed_hold::create_task();
+    #[cfg(feature = "tpm")]
+    crate::boot::floor_loss::create_task();
+    #[cfg(feature = "key-rotation")]
+    azos_sched::task_create("recovery-check", crate::boot::recovery_check_task, 0, azos_sched::DEFAULT_PRIORITY);
     #[cfg(all(feature = "qemu", feature = "use-robot"))]
     if azos_records::log::LOG_LEVEL >= azos_records::log::level::INFO {
         azos_sched::task_create("bench-boot", bench_boot_task, 0, azos_limits::BOOT_BENCH_PRIORITY as u32);
@@ -87,7 +92,7 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     }
     #[cfg(feature = "decisions-console")]
     create_decision_console_task();
-    #[cfg(feature = "energy")]
+    #[cfg(any(feature = "energy", feature = "thermal"))]
     boot::thermal::create_task();
     wire_virtio_blk_irq();
     #[cfg(any(feature = "starfive", feature = "spacemit", feature = "mmc-flush-smoke"))]
@@ -249,9 +254,9 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
     if let Some(path) = azos_config::cfg_get(b"autorun") {
         if !path.is_empty() {
             let len = path.len().min(AUTORUN_PATH_MAX - 1);
-            let buf = unsafe { &mut *(&raw mut AUTORUN_PATH) };
-            buf[..len].copy_from_slice(&path[..len]);
-            buf[len] = 0;
+            let mut kept = [0u8; AUTORUN_PATH_MAX];
+            kept[..len].copy_from_slice(&path[..len]);
+            AUTORUN_PATH.put(kept);
             // `exec_user` keeps this priority. Inside the RT band the tick will not preempt it, and it starves `net-poll`.
             azos_sched::task_create_affinity("autorun", autorun_task, len,
                                         AUTORUN_PRIORITY, azos_sched::place::pin(azos_sched::place::AUTORUN));

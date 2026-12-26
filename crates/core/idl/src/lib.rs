@@ -56,13 +56,13 @@
 //! kernel's op numbers, and the two forms share one table (`azos_devif::fs`).
 //! Two methods with one number, or op 0, do not compile:
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! use azos_idl::azos_interface;
 //! #[azos_interface(id = 13, level = 1)]
 //! pub trait Twice { #[op = 0x6001] fn a(&mut self); #[op = 0x6001] fn b(&mut self); }
 //! ```
 //!
-//! ```compile_fail
+//! ```compile_fail,E0080
 //! use azos_idl::azos_interface;
 //! #[azos_interface(id = 13, level = 1)]
 //! pub trait Zero { #[op = 0] fn a(&mut self); }

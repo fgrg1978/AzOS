@@ -410,11 +410,11 @@ pub fn memobj_frames_pin(r: u32, out: &mut [usize]) -> Result<usize, MemObjError
 
 /// The pages of `r` that `of` picks from its page count, addressed in `out`, and the kernel's reference on it.
 fn pin_frames(r: u32, of: impl FnOnce(usize) -> Option<core::ops::Range<usize>>, out: &mut [usize]) -> Result<(), MemObjError> {
-    let mut regions = MEMOBJS.lock();
-    let i = live_index(&regions, r)?;
+    let (mut regions, i) = lock_settled(r, |_| true)?;
     pin_frames_locked(&mut regions[i], of, out)
 }
 
+/// [`pin_frames`] in the hold [`lock_settled`] answered.
 fn pin_frames_locked(
     region: &mut MemObj, of: impl FnOnce(usize) -> Option<core::ops::Range<usize>>, out: &mut [usize],
 ) -> Result<(), MemObjError> {
@@ -429,7 +429,6 @@ fn pin_frames_locked(
     if region.purge == PurgeState::Purged {
         return Err(MemObjError::Purged);
     }
-    reclaim_sole_frames(region);
     if region.pages.any(Mark::Cow) {
         return Err(MemObjError::Busy);
     }
@@ -468,8 +467,7 @@ pub fn memobj_dma_pin(r: u32) -> Result<(u64, usize), MemObjError> {
 pub fn memobj_buffer_pin(tid: u32, r: u32, first: usize, out: &mut [usize]) -> Result<u32, MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
     let end = first.checked_add(out.len()).ok_or(MemObjError::BadArg)?;
-    let mut regions = MEMOBJS.lock();
-    let i = live_index(&regions, r)?;
+    let (mut regions, i) = lock_settled(r, |_| true)?;
     let region = &mut regions[i];
     let hi = holder_index(region, key).filter(|&hi| region.holders[hi].refs != u32::MAX).ok_or(MemObjError::Closed)?;
     pin_frames_locked(region, |have| (first < end && end <= have).then_some(first..end), out)?;
@@ -484,12 +482,8 @@ pub fn memobj_buffer_unpin(r: u32, key: u32) {
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, r) else { return };
     let region = &mut regions[i];
-    // The kernel's reference is still there: nothing is freed yet.
-    let own = holder_index(region, key).filter(|&hi| region.holders[hi].kept != 0).map(|hi| {
-        region.holders[hi].kept -= 1;
-        drop_refs_locked(region, hi, 1)
-    });
     let kernels = release_locked(region, MEMOBJ_KERNEL_OWNER);
+    let own = drop_kept_locked(region, key);
     drop(regions);
     own.into_iter().chain(kernels).for_each(Reclaim::free);
 }

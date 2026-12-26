@@ -109,6 +109,8 @@ pub(crate) mod round {
     const LINE: u32 = 40;
     /// The driver feeds once a second, so its device is active at least that often.
     const ACTIVE_WAIT_MS: u64 = 60_000;
+    /// The driver answers nobody while it waits for its device, and an admission refuses a call it could not serve in time.
+    const ANSWER_WAIT_MS: u64 = 20_000;
     const ASLEEP_MS: u64 = 500;
     /// The driver can autosuspend between the look at its device and the round, which then finds it down.
     const ROUNDS: u32 = 5;
@@ -120,29 +122,46 @@ pub(crate) mod round {
         }
     }
 
-    fn wait(ms: u64, ready: impl Fn() -> bool) -> bool {
-        for _ in 0..ms / 10 {
+    /// Look every 10 ms for `ms`; a look that itself waits counts too.
+    fn wait(ms: u64, mut ready: impl FnMut() -> bool) -> bool {
+        let until = azos_time::now() + ms * azos_time::TIMER_FREQ / 1000;
+        loop {
             if ready() {
                 return true;
             }
+            if azos_time::now() >= until {
+                return false;
+            }
             sleep_ms(10);
         }
-        false
     }
 
     fn stat(sel: u32) -> Option<u64> {
         client(DEVICE)?.stats(sel).ok().filter(|o| o.is_ok()).map(|o| o.value)
     }
 
-    /// `(suspends, resumes)` the driver made on request.
+    /// `(suspends, resumes)` the driver made on request, asked until it answers.
     fn asked() -> Option<(u64, u64)> {
-        loop {
-            let (all, auto) = (stat(PM_STAT_SUSPENDS)?, stat(PM_STAT_AUTO_SUSPENDS)?);
-            // One that landed between the two reads counts in neither or both.
-            if stat(PM_STAT_SUSPENDS)? == all {
-                return Some((all.saturating_sub(auto), stat(PM_STAT_RESUMES)?));
-            }
+        let mut counters = None;
+        let answered = wait(ANSWER_WAIT_MS, || {
+            counters = read_counters();
+            counters.is_some()
+        });
+        if !answered {
+            kprintln!("[NOTICE] the driver's last answer: {:?}", last_answer());
         }
+        counters
+    }
+
+    fn last_answer() -> Option<impl core::fmt::Debug> {
+        Some(client(DEVICE)?.stats(PM_STAT_SUSPENDS))
+    }
+
+    /// `None`: a call got no answer, or a suspend landed between the reads.
+    fn read_counters() -> Option<(u64, u64)> {
+        let (all, auto) = (stat(PM_STAT_SUSPENDS)?, stat(PM_STAT_AUTO_SUSPENDS)?);
+        let resumes = stat(PM_STAT_RESUMES)?;
+        (stat(PM_STAT_SUSPENDS)? == all).then_some((all.saturating_sub(auto), resumes))
     }
 
     fn active() -> bool {

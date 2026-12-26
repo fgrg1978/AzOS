@@ -416,6 +416,10 @@ pub(super) fn push(topo: &mut Topology<'static>, slot: Slot) {
         if let Some(n) = row.instances {
             assert!(topo.set_last_task_instances(n), "default_minimal_topology: test row instances");
         }
+        #[cfg(all(feature = "sqpoll-bench", feature = "ipc-endpoint-canary"))]
+        if row.image == TASK_ABICHILD_IMAGE {
+            topo.set_last_task_sqpoll_idle_ms(7);
+        }
         if row.receives_dir {
             assert!(topo.set_last_task_receives_dir(true), "default_minimal_topology: test row directory");
         }

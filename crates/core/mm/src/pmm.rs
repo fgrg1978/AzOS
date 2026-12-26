@@ -18,7 +18,7 @@ use crate::numa::{CpuDomains, NodeMap};
 use crate::zone::{self, tag_frame, Zone, ZoneList, ZONES};
 pub use crate::frame::Pfn;
 use crate::frame::{
-    table_bytes, FrameDesc, FrameTable, F_ALLOCATED, F_CACHED, F_COMPRESSED, F_FREE, F_PINNED,
+    table_bytes, FrameDesc, FrameTable, F_ALLOCATED, F_CACHED, F_COMPRESSED, F_FILE, F_FREE, F_PINNED,
     F_RESERVED, F_RETIRED,
 };
 use azos_common::error::{KResult, KernelError};
@@ -350,9 +350,9 @@ pub fn frame_state(phys: usize) -> Option<u32> {
     desc_of(phys).map(|d| d.state())
 }
 
-/// `false` when not managed, not allocated, or `bit` is not `F_PINNED` or `F_COMPRESSED`. A pinned frame is refused by `free`.
+/// `false` when not managed, not allocated, or `bit` is not a modifier. A pinned frame and one of the page cache are refused by `free`.
 pub fn set_frame_modifier(phys: usize, bit: u32, on: bool) -> bool {
-    if bit == 0 || bit & !(F_PINNED | F_COMPRESSED) != 0 { return false; }
+    if bit == 0 || bit & !(F_PINNED | F_COMPRESSED | F_FILE) != 0 { return false; }
     let Some(d) = desc_of(phys) else { return false };
     let mut cur = d.flags.load(Ordering::Relaxed);
     loop {
@@ -615,12 +615,12 @@ fn claim(pfn: Pfn, order: usize, want: u32) -> KResult<()> {
     for i in i0..i0 + (1 << order) {
         let f = t.at(i).state();
         if f & (F_FREE | F_CACHED) != 0 { return Err(KernelError::DoubleFree); }
-        if f & (F_PINNED | retired) != 0 || f & want == 0 { return Err(KernelError::InvalidArg); }
+        if f & (F_PINNED | F_FILE | retired) != 0 || f & want == 0 { return Err(KernelError::InvalidArg); }
     }
     for i in i0..i0 + (1 << order) {
         let d = t.at(i);
         let f = d.state();
-        let ok = f & (F_FREE | F_CACHED | F_PINNED | retired) == 0 && f & want != 0
+        let ok = f & (F_FREE | F_CACHED | F_PINNED | F_FILE | retired) == 0 && f & want != 0
             && d.flags.compare_exchange(f, F_CACHED, Ordering::AcqRel, Ordering::Relaxed).is_ok();
         if !ok {
             unclaim(i0, i - i0, back);
@@ -770,7 +770,7 @@ fn free_around_retired(pfn: Pfn, order: usize) -> KResult<()> {
     let Some(i) = t.index(pfn) else { return Err(KernelError::InvalidArg) };
     let d = t.at(i);
     let f = d.state();
-    if f & F_PINNED != 0 || f & F_ALLOCATED == 0 { return Err(KernelError::InvalidArg); }
+    if f & (F_PINNED | F_FILE) != 0 || f & F_ALLOCATED == 0 { return Err(KernelError::InvalidArg); }
     d.flags.compare_exchange(f, F_RESERVED | F_RETIRED, Ordering::AcqRel, Ordering::Relaxed)
         .map(|_| ())
         .map_err(|_| KernelError::DoubleFree)
@@ -834,7 +834,7 @@ pub fn last_bad_free_offset() -> Option<u64> {
     }
 }
 
-/// What a free takes: managed, allocated and not pinned.
+/// Managed, allocated and not pinned: a user leaf of it holds a count. A frame of the page cache is one, and its free is refused and recorded.
 pub fn is_freeable(phys: usize) -> bool {
     frame_state(phys).is_some_and(|f| f & (F_ALLOCATED | F_PINNED) == F_ALLOCATED)
 }
@@ -851,7 +851,7 @@ pub fn free_accepted(pfn: Pfn, order: usize) -> bool {
     r.is_ok()
 }
 
-/// `NotAligned` when `pfn` is not a multiple of `2^order`. `InvalidArg` when not managed, pinned, or not allocated. `DoubleFree` when already free.
+/// `NotAligned` when `pfn` is not a multiple of `2^order`. `InvalidArg` when not managed, pinned, the page cache's, or not allocated. `DoubleFree` when already free.
 #[must_use = "a refused free is a corrupt frame: `free` reports it"]
 pub fn try_free(pfn: Pfn, order: usize) -> KResult<()> {
     #[cfg(feature = "pt-pool")]
@@ -1007,11 +1007,7 @@ pub fn cpu_cache_stop() {
     if cfg!(feature = "cpu-cache-kept-canary") { return; }
     let _ = with_cache(|pcp, t| {
         pcp.set_off(true);
-        let n = pcp.len();
-        XFER_OUT.fetch_add(n, Ordering::Relaxed);
-        fence(Ordering::Release);
-        let all = pcp.detach(t, n);
-        BUDDY.release_chain(t, all, &XFER_OUT, n);
+        flush(pcp, t);
     });
 }
 
@@ -1025,14 +1021,40 @@ pub fn cached_frames() -> usize {
     PCP.iter().map(Pcp::len).sum()
 }
 
-/// Boot time only: the lock is taken with interrupts masked.
+/// The whole cache goes to the lists, whose lock is taken with interrupts masked.
+fn flush(pcp: &Pcp, t: &FrameTable) {
+    let n = pcp.len();
+    XFER_OUT.fetch_add(n, Ordering::Relaxed);
+    fence(Ordering::Release);
+    let all = pcp.detach(t, n);
+    BUDDY.release_chain(t, all, &XFER_OUT, n);
+}
+
+/// Boot time only.
 fn flush_local_cache() {
+    let _ = with_cache(flush);
+}
+
+/// Ask `cpu` to give its cache back. It does so in [`serve_cache_want`], which an interrupt from the caller makes it run.
+pub fn want_cache(cpu: usize) {
+    if let Some(pcp) = PCP.get(cpu) {
+        pcp.want();
+    }
+}
+
+/// `cpu` was asked for its cache and has not served the request.
+pub fn cache_wanted(cpu: usize) -> bool {
+    PCP.get(cpu).is_some_and(Pcp::is_wanted)
+}
+
+/// Give the calling CPU's cache back if another CPU asked for it ([`want_cache`]). From an interrupt too.
+/// Mutant `asked-cache-kept`.
+#[inline]
+pub fn serve_cache_want() {
     let _ = with_cache(|pcp, t| {
-        let n = pcp.len();
-        XFER_OUT.fetch_add(n, Ordering::Relaxed);
-        fence(Ordering::Release);
-        let all = pcp.detach(t, n);
-        BUDDY.release_chain(t, all, &XFER_OUT, n);
+        if pcp.take_wanted() {
+            flush(pcp, t);
+        }
     });
 }
 
@@ -1157,7 +1179,7 @@ fn whole_frame(p: PhysAddr) -> bool {
     p.is_page_aligned() && frame_state(p.as_usize()).is_some_and(|f| f & (F_FREE | F_CACHED) == 0)
 }
 
-/// The bytes of one frame in use into another. The caller keeps both, and nobody writes them meanwhile.
+/// The bytes of one frame in use into another. The caller keeps both. What a program stores in `from` meanwhile may be in the copy or not.
 pub(crate) fn copy_frame(from: PhysAddr, to: PhysAddr) {
     assert!(from != to && whole_frame(from) && whole_frame(to), "pmm: a copy between what are not two frames in use");
     // SAFETY: two whole frames of RAM (above), both in the direct map.
@@ -1467,6 +1489,13 @@ pub fn free_pages_hint() -> usize {
         for c in PCP.iter() { n += c.len(); }
     }
     n
+}
+
+/// The machine has no frame to give: the lists hold less than one refill of a CPU's cache. What another CPU's cache or a zone
+/// holds is out of an allocation's reach, and [`free_pages`] counts it.
+/// Mutant `floor-counts-zones`: a zone's free frames hide the shortage.
+pub fn at_floor() -> bool {
+    BUDDY.free_frames() < BATCH
 }
 
 pub fn used_pages() -> usize {

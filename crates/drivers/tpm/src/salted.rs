@@ -137,6 +137,13 @@ struct Place {
     written: bool,
 }
 
+impl Place {
+    /// It holds a value or a binding that nothing here replaces.
+    fn stuck(&self) -> bool {
+        self.fixed && (self.written || !self.current)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Slot {
     bits: u64,
@@ -743,20 +750,21 @@ impl<T: Transport> Sealed<'_, T> {
     /// Take a floor index over when the bound PCRs have changed: the same bits, defined again under `binding`. They are in
     /// the spare index ([`floor_spare`]) before the old one goes, so a cut anywhere leaves one that holds the level, and the
     /// following boot ends the move. `None` when there is neither. Whoever could make an index of a level of their own for
-    /// this to carry could already undefine ours, and a level only rises here.
+    /// this to carry could already undefine ours, and a level only rises here. Without a session nothing is moved, and a move
+    /// that was cut is `NoEntropy`: the index may hold less than the spare one.
     pub fn floor_carry(&mut self, index: u32, binding: &Binding) -> Result<Option<Carried>, Error> {
         let at = self.floor_slot(index, binding)?;
-        if !self.is_salted() {
-            return match at {
-                Some(a) if a.current => Ok(Some(Carried { bits: a.bits, moved: false, frozen: false })),
-                None => Ok(None),
-                _ => Err(Error::NoEntropy),
-            };
-        }
         let spare = match self.floor_slot(floor_spare(index), binding) {
             Err(Error::NvMismatch) => None,
             r => r?,
         };
+        if !self.is_salted() {
+            return match (at, spare) {
+                (Some(a), None) if a.current => Ok(Some(Carried { bits: a.bits, moved: false, frozen: false })),
+                (None, None) => Ok(None),
+                _ => Err(Error::NoEntropy),
+            };
+        }
         if at.is_none() && spare.is_none() {
             return Ok(None);
         }
@@ -862,6 +870,19 @@ impl<T: Transport> Sealed<'_, T> {
         if found.moved && !self.is_salted() { Err(Error::NoEntropy) } else { Ok(Some(found)) }
     }
 
+    /// The refusal [`Self::chain_rebind`] is sure to meet, asked without changing anything: an index that cannot be deleted,
+    /// or an owner with a password.
+    pub fn chain_rebindable(&mut self, index: u32, binding: &Binding) -> Result<(), Error> {
+        if !self.is_salted() {
+            return Err(Error::NoEntropy);
+        }
+        let mut held = [0; CHAIN_BYTES as usize];
+        if self.place(index, binding, Bound::Chain, &mut held)?.is_some_and(|a| a.stuck()) {
+            return Err(Error::NvMismatch);
+        }
+        if self.tpm.owner_has_password()? { Err(Error::Tpm(wire::RC_BAD_AUTH_1)) } else { Ok(()) }
+    }
+
     /// Bind an extend index to the PCR values of this boot, extended once, by `data`. An index that holds a value goes only
     /// after the spare one holds the new value, so a cut anywhere leaves the old value or the new one for
     /// [`Self::chain_carried`]. What the old value vouched for is the caller's to check first.
@@ -874,7 +895,7 @@ impl<T: Transport> Sealed<'_, T> {
         let at = self.place(index, binding, Bound::Chain, &mut held)?;
         let mut spare = self.place(aside, binding, Bound::Chain, &mut held)?.is_some();
         match at {
-            Some(a) if a.fixed && (a.written || !a.current) => return Err(Error::NvMismatch),
+            Some(a) if a.stuck() => return Err(Error::NvMismatch),
             Some(a) if a.written => {
                 if spare {
                     self.tpm.nv_undefine(&[], aside)?;

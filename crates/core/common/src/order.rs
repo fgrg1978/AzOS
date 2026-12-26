@@ -10,25 +10,46 @@ use core::sync::atomic::AtomicU64;
 #[cfg(any(target_has_atomic = "64", not(target_os = "none")))]
 use core::sync::atomic::Ordering;
 
-/// Host suites: how many times [`device_mb`] ran.
 #[cfg(not(target_os = "none"))]
 pub static MB_CALLS: AtomicU32 = AtomicU32::new(0);
+
+/// The instructions [`barrier_insn!`] takes. Another one does not compile.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! barrier_text {
+    ("fence w, o") => { "fence w, o" };
+    ("fence w, w") => { "fence w, w" };
+    ("fence r, r") => { "fence r, r" };
+    ("fence i, r") => { "fence i, r" };
+    ("fence o, rw") => { "fence o, rw" };
+    ("fence iorw, iorw") => { "fence iorw, iorw" };
+    ("dmb oshst") => { "dmb oshst" };
+    ("dmb oshld") => { "dmb oshld" };
+    ("dmb osh") => { "dmb osh" };
+    ("dsb ld") => { "dsb ld" };
+    ("dsb sy") => { "dsb sy" };
+}
+
+#[doc(hidden)]
+#[macro_export]
+macro_rules! barrier_insn {
+    ($text:tt) => {
+        // SAFETY: a barrier; it touches no memory or register the caller sees.
+        unsafe {
+            core::arch::asm!($crate::barrier_text!($text), options(nostack, preserves_flags));
+        }
+    };
+}
 
 /// One ordering instruction by ISA: `$riscv`, `$arm`, or the expression `$other` elsewhere. The device and DMA barriers share it.
 /// Not `nomem`: the compiler may not move an access across it either.
 #[macro_export]
 macro_rules! order_insn {
-    ($riscv:literal, $arm:literal, $other:expr) => {{
+    ($riscv:tt, $arm:tt, $other:expr) => {{
         #[cfg(target_arch = "riscv64")]
-        // SAFETY: a barrier; it touches no memory or register the caller sees.
-        unsafe {
-            core::arch::asm!($riscv, options(nostack, preserves_flags));
-        }
+        $crate::barrier_insn!($riscv);
         #[cfg(target_arch = "aarch64")]
-        // SAFETY: a barrier; it touches no memory or register the caller sees.
-        unsafe {
-            core::arch::asm!($arm, options(nostack, preserves_flags));
-        }
+        $crate::barrier_insn!($arm);
         #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
         {
             $other;
@@ -94,7 +115,6 @@ pub fn moved_since(arming: u64) -> bool {
     MOVED_AT.load(Ordering::Acquire) == arming.saturating_add(1)
 }
 
-/// The mark is process-wide in a host suite.
 #[cfg(all(target_has_atomic = "64", not(any(target_os = "none", target_os = "azos"))))]
 pub fn clear_moving_for_tests() {
     MOVED_AT.store(0, Ordering::Release);
@@ -105,12 +125,10 @@ crate::ro_hook! {
     static CRITICAL: fn(&mut dyn FnMut());
 }
 
-/// The kernel, at boot, once.
 pub fn set_critical(f: fn(&mut dyn FnMut())) {
     CRITICAL.set(f);
 }
 
-/// Host suites reinstall the hook.
 #[cfg(not(any(target_os = "none", target_os = "azos")))]
 pub fn clear_critical_for_tests() {
     CRITICAL.clear_for_tests();

@@ -34,7 +34,7 @@ static DISK: SpinLock<Option<&'static dyn Disk>> = SpinLock::new(None);
 /// Unplugged. Device calls fail without reaching the disk.
 static GONE: AtomicBool = AtomicBool::new(true);
 static TABLE: SpinLock<Option<Table>> = SpinLock::new(None);
-/// Mount path while [`STATE`] is [`MOUNTED`].
+/// Mount path from the end of [`mount`] until [`retire`].
 static AT: SpinLock<Option<MountPath>> = SpinLock::new(None);
 /// Held across [`mount`] and [`retire`]. No lock is held across a device wait.
 static STATE: AtomicU8 = AtomicU8::new(IDLE);
@@ -42,6 +42,12 @@ const IDLE: u8 = 0;
 const MOUNTING: u8 = 1;
 const MOUNTED: u8 = 2;
 const RETIRING: u8 = 3;
+/// Mounted for readers: [`check`] is owed or running.
+const CHECKING: u8 = 4;
+/// An eject came during the check. The task of the check retires the mount.
+const STOPPING: u8 = 5;
+/// [`check`] has not run since the last mount.
+static OWED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 struct MountPath {
@@ -135,6 +141,10 @@ pub enum Why {
     Table(PartError),
     /// No partition and no bare medium holds a FAT32 volume.
     NoFat32,
+    /// A FAT32 volume whose check found damage (Kconfig `FS_CHECK_FAILED_REFUSE`). The console has said what to do.
+    Damaged,
+    /// The stick stopped answering: pulled during the mount.
+    Gone,
     Vfs,
 }
 
@@ -146,7 +156,8 @@ pub struct Mounted {
 }
 
 /// Mount the first FAT32 partition of `disk` at `at`, or the bare medium.
-/// A stick unplugged during the mount is retired here once it is up. The answer is the I/O's, or [`Why::NoFat32`].
+/// The same task then calls [`check`]: until that, an unclean volume is read-only.
+/// A stick unplugged during the mount is retired here once it is up. The answer is the I/O's, or [`Why::Gone`].
 pub fn mount(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     let path = MountPath::of(at).ok_or(Why::Path)?;
     if STATE.compare_exchange(IDLE, MOUNTING, Ordering::AcqRel, Ordering::Acquire).is_err() {
@@ -158,7 +169,8 @@ pub fn mount(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     match r {
         Ok(_) => {
             *AT.lock() = Some(path);
-            STATE.store(MOUNTED, Ordering::Release);
+            OWED.store(true, Ordering::Release);
+            STATE.store(if fat32::fat32_checking_on(&USB) { CHECKING } else { MOUNTED }, Ordering::Release);
             if GONE.load(Ordering::Acquire) {
                 let _ = retire(false);
             }
@@ -186,12 +198,23 @@ pub(crate) fn free_of(mut t: Table, taken: impl Fn(&Guid) -> bool) -> Table {
     t
 }
 
+/// Why the stick has no volume. Its first sector was read for the table.
+fn why_not(disk: &'static dyn Disk) -> Why {
+    if fat32::fat32_check_refused_on(&USB) {
+        Why::Damaged
+    } else if disk.read(0, 1, &mut [0u8; table::SECTOR]).is_err() {
+        Why::Gone
+    } else {
+        Why::NoFat32
+    }
+}
+
 fn attach(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
     let t = table::parse(disk.sectors(), disk.block_shift(), &mut |lba, buf: &mut [u8; table::SECTOR]| disk.read(lba, 1, buf))
         .map_err(Why::Table)?;
     let partitions = t.count as u32;
     *TABLE.lock() = Some(free_of(t, |guid| disk.is_taken(guid)));
-    fat32::fat32_mount_on(&USB).map_err(|()| Why::NoFat32)?;
+    fat32::fat32_mount_on(&USB).map_err(|()| why_not(disk))?;
     if crate::vfs::vfs_mount_fs(at, &USB_FS).is_err() {
         let _ = fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted());
         return Err(Why::Vfs);
@@ -200,7 +223,21 @@ fn attach(disk: &'static dyn Disk, at: &[u8]) -> Result<Mounted, Why> {
 }
 
 pub fn mounted() -> bool {
-    STATE.load(Ordering::Acquire) == MOUNTED
+    matches!(STATE.load(Ordering::Acquire), MOUNTED | CHECKING)
+}
+
+/// What a mount left for later: the check of an unclean volume, which ends with the volume writable or says why not, and the names of files
+/// an earlier mount could not save. Nothing to do after the first call. `pause` is asked before each request to the disk, with no lock held:
+/// it may do other work, but neither [`mount`] nor [`unplugged`]. `false`: the disk went. The check ends there, and the caller retires it.
+pub fn check(pause: fat32::Turn) {
+    if !OWED.swap(false, Ordering::AcqRel) { return; }
+    let turn = || pause() && mounted();
+    // An eject that came first has the volume: writers do not get it any more.
+    let ended = STATE.load(Ordering::Acquire) == MOUNTED
+        || (fat32::fat32_check_late_on(&USB, &turn).is_ok()
+            && STATE.compare_exchange(CHECKING, MOUNTED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+    if ended { fat32::fat32_check_ended_on(&USB, &turn); }
+    if STATE.load(Ordering::Acquire) == STOPPING { let _ = retire(false); }
 }
 
 /// Fail device calls and retire the mount. Does not wait on the device. No-op if nothing is mounted.
@@ -215,10 +252,16 @@ pub enum Ejected {
     Clean,
     /// Clusters nothing names, or a journal record, wait for the next mount's check.
     Dirty,
+    /// Its check had not ended: nobody wrote to it, and the next mount checks it again.
+    Unchecked,
 }
 
 /// Before power-off: write the volume back, flush the stick's cache, retire the mount. `None` if nothing is mounted. `Err`: a write may not be on the stick.
 pub fn eject() -> Option<Result<Ejected, ()>> {
+    // Not unmounted here, under the check. What a repair wrote is flushed.
+    if STATE.compare_exchange(CHECKING, STOPPING, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        return Some(UsbDev.flush().map(|()| Ejected::Unchecked).map_err(|_| ()));
+    }
     let left = retire(true)?;
     // Flush again for the flag the unmount just wrote. `Unsupported` has not confirmed the eject.
     Some(left.and_then(|e| UsbDev.flush().map(|()| e).map_err(|_| ())))
@@ -226,7 +269,8 @@ pub fn eject() -> Option<Result<Ejected, ()>> {
 
 /// `last`: the stick is there and the machine goes down, so dirty pages are sent first. `None` if nothing is mounted. `Err`: the pages or the volume did not reach the stick.
 fn retire(last: bool) -> Option<Result<Ejected, ()>> {
-    STATE.compare_exchange(MOUNTED, RETIRING, Ordering::AcqRel, Ordering::Acquire).ok()?;
+    let from: &[u8] = if last { &[MOUNTED] } else { &[MOUNTED, CHECKING, STOPPING] };
+    from.iter().find(|&&s| STATE.compare_exchange(s, RETIRING, Ordering::AcqRel, Ordering::Acquire).is_ok())?;
     let at = AT.lock().take()?;
     let paged = if last { crate::vfs::vfs_unmount_last(at.get()) } else { crate::vfs::vfs_unmount(at.get(), false) }.is_ok();
     let left = match fat32::fat32_unmount_on(&USB, fat32::Volume::assume_mounted()) {

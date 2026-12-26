@@ -111,10 +111,12 @@ pub enum Refusal {
     Storage = 14,
     /// The chain on the volume is shorter than BOOTMETA remembers: no record is applied until it is restored.
     Cut = 15,
-    /// The recovery slot's signature names a key the record would retire: re-sign it first.
+    /// The record retires a key, and none that stays signs the image of the recovery slot: re-sign it first, or agree to go without.
     RecoverySlot = 16,
     /// Its `prev` is not the hash of the last record (or the genesis): another chain, or another place in this one.
     Prev = 17,
+    /// The record retires a key, and the recovery slot is signed as an ordinary kernel: sign it as recovery first.
+    RecoveryRole = 18,
 }
 
 impl Refusal {
@@ -226,6 +228,11 @@ pub fn wire_len(head: &[u8]) -> Result<usize, Refusal> {
     }
     let op = Op::from_u8(head[44]).ok_or(Refusal::Format)?;
     Ok(RECORD_FIXED_LEN + op.operand_len() + alg.sig_len())
+}
+
+/// The operation and the number a record names. `None`: `rec` is not one whole record. Its signature is not looked at.
+pub fn op_and_seq(rec: &[u8]) -> Option<(Op, u32)> {
+    Record::parse(rec).ok().map(|r| (r.op, r.seq))
 }
 
 /// At most `N` entries (live and revoked) of every role, each role's floor, and the sequence of the last record applied.

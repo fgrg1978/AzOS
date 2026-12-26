@@ -57,16 +57,22 @@ set its duty meanwhile. A channel enabled at its rest is looked at again afterwa
 moved. A range of pins is judged on the marked pin it moves the most. The kernel does not know what bytes on a bus ask
 of a device, so every write to a marked one is a full move but the one the row's `safe_op` recognises
 (`SafeOp::is_safe`), which is a stop. An agent held to an envelope below `Full` therefore moves no marked bus device at
-all. A row with no `safe_op` that a driver registered has no stop the kernel would see: the latch does not refuse its
-writes, since one of them may be the stop, and containment and the envelope do.
+all. A row with no `safe_op` that a driver registered for that device (`SafeOp::serves`) has no stop the kernel would see:
+the latch does not refuse its writes, since one of them may be the stop, and containment and the envelope do.
+
+A periodic row that falls silent for its `stale_after_us` has its `safe_op` applied to the marked bus devices it drives:
+those whose last move was its own. A row that moves a device another row drove takes it over, and the silence of
+the first then stops nothing there. A stop takes a device from nobody. Neither does a move that fails on the bus, unless
+nobody had moved the device: its bytes may have arrived in part, so the device is then that row's.
 
 An output nobody marks (a LED, a sensor register) asks its capability and nothing else. What it pays is the look for a
 mark: each write of a pin or a channel walks the topology's device rows, and each I2C or SPI operation that sends bytes
 walks its grants.
 
 The boot names a device row that reads as a mark and is none (a bus device, a name that is no pin or channel, a
-`safe_state` that is neither word). Without `EFFECT_WRITE_AHEAD` a marked output asks its caller's row and is not held
-to the envelope or the latch, and the boot says so.
+`safe_state` that is neither word), and each marked bus device a row may write that no stop registered by then
+serves: the row declares no `safe_op`, or one no driver knows, or one of another device. Without `EFFECT_WRITE_AHEAD` a
+marked output asks its caller's row and is not held to the envelope or the latch, and the boot says so.
 
 What this does not do: the e-stop refuses the moves that follow it and does not itself drive a marked pin, channel or bus
 device to its rest. An output the stop must cut is a wheel, an ESC or a payload actuator, whose driver the stop calls. The
@@ -79,9 +85,10 @@ interfaces that act on the world, and what each is asked:
 | ESC, payload | by the gate | `KIND_ESC`, `KIND_PAYLOAD`: the kernel issues them, no ring-3 interface drives them |
 | `Buzzer` | no | a sound, on a channel of its own |
 | `Can`, `Uart` | no | the topology has no mark for a frame or a port; the `WRITE` right decides, and containment refuses a CAN frame |
-| `Power`, `Flight`, `Behavior` | no | the `WRITE` right decides; a machine that is armed to fly refuses to power off |
+| `Power` | `shutdown`, `reboot` and `suspend` | `KIND_MACHINE_POWER`; a machine that is armed to fly refuses to power off |
+| `Flight`, `Behavior` | no | the `WRITE` right decides |
 | `Config` | yes | `KIND_CONFIG_WRITE` |
-| `Ota` | staging and the slot switch | `KIND_OTA_APPLY`; a rollback asks the `WRITE` right |
+| `Ota` | staging, the slot switch and a rollback | `KIND_OTA_APPLY` |
 
 **Who may cause an effect.** The caller first resolves a capability. For the
 kernel-hosted `Motor` interface, one wheel is one endpoint (`motor.0`,
@@ -139,11 +146,12 @@ recorder stores: bytes 0..16 hold those words and bytes 16..20 the permit id
 | `KIND_STORAGE_DELETE` | 7  | a delete on a volume (see [Storage and network envelopes](#storage-and-network-envelopes)) |
 | `KIND_NET_EGRESS`  | 8     | a Domain's first packet to a destination off the node |
 | `KIND_CONFIG_WRITE`| 9     | a write of a configuration key (see [Configuration, update and real-time envelopes](#configuration-update-and-real-time-envelopes)) |
-| `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch |
+| `KIND_OTA_APPLY`   | 10    | a step of applying an update: staging, the slot switch, a rollback |
 | `KIND_RT_TIME`     | 11    | a real-time (deadline) reservation |
 | `KIND_PAYLOAD`     | 12    | a payload actuator command (spray pump, gripper, camera shutter) from the companion link; pump off and gripper at rest are `Safe` |
 | `KIND_ESC`         | 13    | one ESC channel written by the flight mixer; a throttle below the last recorded one is `Safe` (0 is the ESC's safe state), a channel a wheel owns is refused, and a move is recorded when it is 5 % or more from the last recorded throttle. A raise that finds no room for its record is not made: the motor gets the part of it that needs none (under 5 %), and a warning counts it. While the recorder stays full a motor that made a large correction comes back only that far, which costs a multirotor balance |
 | `KIND_OUTPUT`      | 22    | a pin, a PWM channel or a bus device the topology marks as an actuator: the subject is the interface, `a0` the badge, `a1` how far from its rest it is driven, in percent; at rest it is `Safe` |
+| `KIND_MACHINE_POWER` | 23  | a power-off, a reboot or a suspend a program asks for: the subject is the op (1, 2, 3); see [Power](#power) |
 
 | `Class`      | Meaning                                                            | Refused when it cannot be recorded |
 |--------------|--------------------------------------------------------------------|------------------------------------|
@@ -245,7 +253,10 @@ shared by every domain with an actuator.
   wheels, the ESC channels and the pump pin with the lock-free hold variants
   (`motor_safe_state`, `esc_disarm_panic`, `payload_emergency_stop_panic`), then
   runs the stops that take driver locks. A writer stalled inside a driver lock
-  therefore cannot keep an output on while the stop waits. The holds are lifted
+  therefore cannot keep an output on while the stop waits. The motor table is
+  held only with interrupts off, so a stop in an interrupt never finds the CPU
+  it interrupted holding it, and it does not wait for another CPU: the next
+  holder writes down what the stop left on the wheel. The holds are lifted
   by the operator's signed release (the provider's stop-release hook), not by a
   later command, and not while a watcher still sees a loop stalled. A hold a
   safe-state deadline took has its own release and is left alone.
@@ -666,6 +677,12 @@ shared by every domain with an actuator.
   latched, the serial follows the highest name, and the floor and the pin are
   what the newest file carries. A source that keeps no stop state decides from
   the log files, newest first.
+- The state also carries a mark: no change of a key was begun and not ended. The boot reads the newest log file for such a
+  change (`open_key_changes`) unless both copies are whole and the newest has the mark.
+  The mark is taken away before the intent of a change is written and set again by the flusher after its end is. It is
+  no fact of the stop: it is written as the serial is, to one copy, and a copy torn in that write only sends the boot to the log.
+  Where an index of the TPM vouches for the state (below), a torn copy starts the machine latched. So there the mark is never set, a
+  change of a key writes no stop state, and every boot reads the log file.
 - The two files have a checksum and no secret, so whoever takes the medium out can
   write an older pair back or make one. With Kconfig `STOP_STATE_TPM` (on above the
   General posture), in an image that declares a measured boot chain
@@ -694,12 +711,25 @@ shared by every domain with an actuator.
   not mount or fails its check (`FS_CHECK_FAILED_REFUSE`) may hold a stop, and so may a disk
   that is missing from a machine whose TPM keeps the index. So does a boot partition that
   the loader named (the firmware's word, or `azos.part=`) and that no disk, or more than one,
-  holds: a full copy of the boot disk plugged in beside it is enough. A machine with no disk,
-  no named partition and no index starts released. The latch holds the actuators and nothing else, so the rest of the
+  holds: a full copy of the boot disk plugged in beside it is enough. A partition with no GUID
+  (an MBR disk's, a disk with no partition table that EFI or Limine read the loader from, or an
+  `azos.part=` that is none, an empty one included) counts as named when there is no
+  disk. A start whose firmware and command line name different partitions is latched and distrusted
+  on whatever volume it reads, unless the TPM vouches for the stop state there; it does take a
+  release signed for its number. A machine with no disk, no named partition and no index starts released. The latch holds the actuators and nothing else, so the rest of the
   system comes up. The operator key is in the signed topology of the volume, and a release
   is recorded before it frees anything, so this start takes no release. Put the volume
   back, or repair it, and restart: that start reads the stop state and, if it is latched,
-  takes the signed release. A volume made new has no stop state: without an index the
+  takes the signed release. The start says which of these it met and what to do (`NoVolume`):
+  no disk, a volume that does not mount, a partition that no disk has, a loader on a USB stick,
+  two copies, a controller that could not be asked, or an `azos.part=` that is no GUID. It says
+  so on the console when it latches, and once there is a screen on the trusted plane
+  (`HMI_TRUSTED_PLANE`), or else on the text console (`FB_CONSOLE`). A question on that plane (a
+  new input device, an installer, the first user's code) takes its place, and when it ends the
+  text is back for as long as the latch stands. An image that needs the
+  signed topology of the volume halts there: it brings the screen up first, and with neither of
+  the two the panic screen (`FB_PANIC_SCREEN`) shows the text. With none of the three, or no
+  framebuffer, only the console has it. A volume made new has no stop state: without an index the
   machine then starts released, and with one that was used the start takes one signed release.
 - Whoever holds the TPM's owner authority can delete the index: the files then start the
   machine latched, and with a blank medium as well it passes for a new machine. In an image that
@@ -1181,8 +1211,8 @@ a build with no topology, nothing is installed and nothing is held.
 
 | level       | `config` lets through                        | `ota` lets through | `rt_time` lets through (the Domain's sum) |
 |-------------|----------------------------------------------|--------------------|------------------------------------------|
-| `full`      | every key                                    | stage and switch   | whatever admission has room for          |
-| `cautious`  | every key but those that open a way in or change what boots | stage, no switch | half a hart                   |
+| `full`      | every key                                    | stage, switch and rollback | whatever admission has room for          |
+| `cautious`  | every key but those that open a way in or change what boots | stage only | half a hart                   |
 | `slow`      | tuning keys only                             | nothing            | a tenth of a hart                        |
 | `contained` | no key                                       | nothing            | no reservation                           |
 
@@ -1202,7 +1232,10 @@ a build with no topology, nothing is installed and nothing is held.
   a refusal changes nothing and a forged bundle is refused for what is wrong with
   it before any row is asked. A refusal is `update::Refusal::Envelope`. The
   switch is asked in the kernel under the calling task (the `Ota` interface's
-  `switch`, the console's `ota switch`).
+  `switch`, the console's `ota switch`). A rollback (`ota_rollback`, of the same
+  interface and the console) is asked the same way, once the last good slot is
+  known to be one the next boot takes and before the boot record changes. It is
+  never `Irreversible`: the way back does not wait for a record on the medium.
 
   **The installer's staging is held by the caller's row.** The whole-system
   stage that `pkgd` (ring 3) writes into the inactive slot asks the `ota`
@@ -1219,13 +1252,14 @@ a build with no topology, nothing is installed and nothing is held.
   `WRITE` on `endpoint.packages` is seeded as a server grant, with no badge. The
   stamped badge does not travel by message (`move_caps` and the spawn handoff both
   refuse it), so `transfer` on the call right does not lend the row's ceiling.
-* **RT time.** `rt::reserve` asks once per reservation (`rt_receipt::held_by_row`),
+* **RT time.** `rt::reserve` and `rt::declare` ask once per request, however many CPUs it is then tried on (`rt/row.rs`, `rt_receipt::held_by_row`),
   before it masks anything or takes the admission lock, with the reservation's density in parts per
   million of a hart (`azos_common::envelope::RT_CEILING_PPM`) and all that the
   Domain has booked already, reservations and declared budgets of all its threads
-  on every hart (`rt/share.rs`): the row caps the sum, so more threads are not more
+  on every hart (`rt/share.rs`), and what threads that are gone still count for ([scheduler.md](scheduler.md)): the row caps the sum, so more threads are not more
   time. A request counts from before the row is asked, so of two at once the second
-  is refused, also when the first then finds no room. The sum is a Domain's, not a
+  is refused, also when the first then finds no room. What a task has booked goes with it when it joins another Domain (a live update), and a
+  request whose task changed Domain since its row was asked is `Busy`. The sum is a Domain's, not a
   row's: a program that may spawn copies of itself has one share for each copy that
   runs, as many as the row's `instances` lets live at once. `full` caps nothing, and the
   scheduler's own admission still decides whether a request fits.
@@ -1236,7 +1270,9 @@ a build with no topology, nothing is installed and nothing is held.
   `Refusal::Envelope` (`Denied`) and is the gate's own record: the
   `Rule::DeadlineAdmission` record that every other refusal of `rt::reserve`
   leaves (budget asked, budget the best hart could still give, reason) is not
-  written for it, so a refusal is one record.
+  written for it, so a refusal is one record. While the Domain still has time booked for threads that are gone, two dry questions
+  (`Ask::RtTimeDry`, `effect_gate::dry_run`) come first: a request the row holds only for that time is `Refusal::RunAhead` (`Busy`), with
+  the `Rule::DeadlineAdmission` record and none of the gate's.
 * A class with no row, a task seeded from no row (the kernel's own tasks, the
   recovery console) and a row that says `full` hold nothing, and cost one probe.
 
@@ -1249,7 +1285,37 @@ Source: `crates/core/common/src/envelope.rs` (`ConfigOp`, `OtaOp`,
 (`KIND_CONFIG_WRITE`, `KIND_OTA_APPLY`, `KIND_RT_TIME`),
 `crates/core/actuation/src/envelope.rs`, `crates/core/recovery/src/families.rs`,
 `crates/core/ota/src/update.rs` (`Store::may_apply`), `crates/core/sched/src/rt_receipt.rs`
-(`held_by_row`), `crates/core/sched/src/rt/share.rs`, `crates/core/sched/src/rt.rs`, `crates/core/syscall/src/spawn.rs`.
+(`held_by_row`), `crates/core/sched/src/rt/row.rs`, `crates/core/sched/src/rt/share.rs`, `crates/core/sched/src/rt.rs`, `crates/core/syscall/src/spawn.rs`.
+
+## Power
+
+A program that holds `WRITE` on `Power` may switch the machine off, start it
+again or suspend it. Each of the three asks the gate
+(`Ask::Power`, `KIND_MACHINE_POWER`) after the right and before anything of it
+begins:
+
+* No topology row holds the kind. The provenance meet does: a caller that works
+  on data held to anything tighter than `full` is refused (`ProvenanceMeet`).
+* An agent's data at `full` lets the op through, and its record is queued first.
+* With no agent's data in it, as when a person asks, the op is neither recorded
+  here nor refused, also when the recorder has no room.
+* The caller gets `REFUSED`; from `suspend` with `SUSPEND_REFUSED_PROVENANCE`.
+* A press of the power key is the act of the person at the machine, whatever the
+  data of the power service that carries it out. For 60 s after a press the next
+  `shutdown` of that service is not asked: the task the component manager
+  started from a row with `WRITE` on `power`, once it has read the key. A `power shutdown` run from a shell is
+  asked as ever and leaves the press to the service. One press answers one call,
+  taken or refused, and only a `shutdown`: a reboot and a suspend are judged as
+  ever. A press from before the service started is answered too while it is
+  within its 60 s, and not a second time by a service that starts again. A press that wakes the machine from suspend asks for nothing, and an
+  armed vehicle still refuses.
+* What the kernel does of its own accord (the thermal critical trip, the
+  recovery console, a panic, the watchdog) does not ask.
+* With `EFFECT_WRITE_AHEAD` off nothing asks, and the right alone decides.
+
+Source: `crates/core/syscall/src/power.rs` (`may_power`, `take_press`),
+`crates/core/common/src/envelope.rs` (`PowerOp`),
+`crates/core/actuation/src/effect_gate.rs` (`bare_kind`).
 
 ## A task that has ended
 
@@ -1328,9 +1394,40 @@ one per kind, all plain atomics with no lock on the send path:
   (`label::absorb`) as much as bytes off a socket (`label::read`), stays in its
   scope through accepts and replies until the task ends, unless its row says
   `requests_apart = true`: then it stays until the task's next request or reply
-  ([network.md](network.md)). A kernel-hosted interface serves a request inside
+  ([network.md](network.md)). What a ring of such a task receives stays through
+  requests and replies until the task has read it (below). A kernel-hosted interface serves a request inside
   the caller's scope. A fork child starts with every label its parent holds,
-  out of any request: its memory is a copy of the parent's.
+  out of any request: its memory is a copy of the parent's. A program that is
+  spawned does too (`label::descend`), since what it is told to do comes from
+  the data its starter works on: every label but `system`, whatever its own row
+  says, and `agent` when the starter is an agent. No accept or reply of the
+  child's takes them out. The one exception is a session that a login at the
+  console starts: the kernel has just checked the credential typed there, and a
+  program whose own row names the user starts without the labels of the login
+  service (`exec_grant::begin_session`). What an SSH login starts keeps them,
+  a shell too, and so does the session of a console with no user.
+  A new thread starts with its creator's labels in the same way, and with what
+  any other thread of its program has read.
+- What one thread **reads**, every thread of its program holds: they share the
+  memory the bytes go to. The read marks them, before it writes the bytes and
+  before the answer wakes its caller, and a send looks its label up after it has
+  copied its bytes, so whatever leaves with them has their label. Each of the
+  others keeps it until it ends, since nothing tells when a thread is done with
+  what another one read. `system` is left out: it marks no data as anybody's. A
+  send and a call look up their own thread only; the first read of each kind of label writes one word per thread.
+  An accepted request is not a read: its label is on the thread that serves it.
+- A server that accepts connections in one thread and serves each in one of its
+  own says `threads_apart = true` in its row, which its signer answers for: no
+  thread hands to another what it read. A label is then on the thread that read
+  the data alone. Accepting reads nothing, so the listener stays clean. Kconfig
+  `IPC_LABELS_PER_THREAD` lets every program off; only the General posture offers
+  it, and the boot says so.
+- `requests_apart = true` frees the thread that read, at its own next request.
+  The other threads were told of the label and not of the request, so they keep
+  it. A server with several threads that wants both says both.
+  The console server's built-in row says `requests_apart = true`: it answers
+  every program, and one program's data must not reach the person's shell with
+  the next answer.
 - The **envelope** of a kind is the most restrictive `envelope` of any class row
   that declares the kind (`label::set_envelope`, which clamps the level and keeps
   the maximum).
@@ -1342,7 +1439,11 @@ from it, so a planner that forwards what an agent said cannot drop the agent's
 label by not copying it. The register fast path has no label word; there the
 label is read from the tasks, the server's scope entered when the call is
 accepted, and the replier's label absorbed by the caller before the reply is
-published, so the two paths agree.
+published, so the two paths agree. A task that is gone, or whose exit has let go
+of its labels, is never answered for by the program that got its slot: what it
+says or orders has every label, and its principal reads as `agent`. Until its
+exit does that, it has its own. An entry of its ring that still runs then has
+those it left with the ring.
 
 **The meet.** An envelope is one of four levels, ordered from no restriction to
 none at all: `Full` (0), `Cautious` (1), `Slow` (2), `Contained` (3). Because the
@@ -1392,11 +1493,28 @@ The kernel does not see an entry published, so the label is what the owner works
 on when the pass runs and every kind with an envelope, `agent` and `remote` it
 went on from since the queue last ran empty. A ring is the process's and a scope
 the thread's: every thread of the process counts. A control loop therefore does
-not share a process's ring with a thread that serves agents: while that thread
-works on an agent's request, or until the queue next runs empty, the loop's
-drives are judged as the agent's too, and its stops still land. The loop makes
-its calls directly (`SYS_IPC_CALL`), which carry its own scope alone, or runs in
-a process of its own, with a ring of its own. Bytes a task places in memory another task maps (a pipe, a shared
+not share a process with a thread that serves agents. What that thread reads of
+an agent's marks the loop until it ends, on a ring or not; while it works on an
+agent's request, or until the queue next runs empty, the loop's drives through
+the ring are judged as the agent's too. Its stops still land. The loop runs in a
+process of its own, with a ring of its own. Where the row says
+`threads_apart = true`, calls the loop makes directly (`SYS_IPC_CALL`) carry its
+own scope alone.
+
+What a ring receives for an owner that keeps its requests apart is on the owner
+from before the bytes are in their window until the first accept, reply or
+socket request after the owner has moved `cq_head` past the last receive that
+brought a label (`io_ring/left.rs`). The program writes that word, so the kernel
+takes it as read only from the end of that completion up to the queue's tail;
+anything else counts as unread, and the label stays. A program that moves it
+before it looks gains what `requests_apart` already trusts it with: it could as
+well read the bytes and keep them past its reply. An owner that closes a ring
+with a labelled receive unread keeps the label until it ends. Any thread may read
+the window, so the owner's other threads hold the label too, until they end.
+Under `threads_apart` a receive marks the owner, the process's first thread,
+which is then the one to read the window.
+
+Bytes a task places in memory another task maps (a pipe, a shared
 region, a mapped file) or in a file another task reads later carry no label: the
 reader's scope is its own. A pipe is read and written without entering the
 kernel, by design, so a label per write would cost the call the pipe exists to
@@ -1407,13 +1525,13 @@ agent's row and the row that issues the effect.
 
 Source: `crates/core/abi/src/ipc_msg.rs` (`LABEL_*`, `LABEL_KNOWN`,
 `principal_bit`, `send_label`, `MsgDesc`), `crates/core/ipc/src/endpoint/label.rs`
-(`outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `envelope_of`,
-`provenance_of`), `crates/net/stack/src/socket.rs` (`Use::carrying`),
+(`outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `share`,
+`envelope_of`, `provenance_of`), `crates/net/stack/src/socket.rs` (`Use::carrying`),
 `crates/net/stack/src/tcp/provenance.rs`, `crates/core/topology/src/types.rs` (`PrincipalKind`,
 `Envelope`), `crates/core/syscall/src/topo_sched.rs`,
 `crates/core/syscall/src/fastpath.rs`, `crates/core/actuation/src/effect_gate.rs`
 (`ProvenanceProbe`, `set_provenance_probe`, `ENVELOPE_DUTY_CAP_PCT`),
-`crates/core/ipc/Kconfig.ipc` (`IPC_LABELS`).
+`crates/core/ipc/Kconfig.ipc` (`IPC_LABELS`, `IPC_LABELS_PER_THREAD`).
 
 ### Declassification
 
@@ -1508,7 +1626,7 @@ The rules this document touches:
 | `EnvelopeDelete`     | gate, `storage_delete` refused by the Domain's `delete` row | task | op (1 cut, 2 rename over, 3 unlink, 4 snapshot drop), volume, level |
 | `EnvelopeEgress`     | gate, `net_egress` refused by the Domain's `egress` row     | task | destination, class (1 link, 2 private, 3 public, 4 special), level |
 | `EnvelopeConfig`     | gate, `config_write` refused by the Domain's `config` row   | task | op (1 tuning key, 2 arms a guard, 3 opens a way in), key (first 8 bytes), level |
-| `EnvelopeOta`        | gate, `ota_apply` refused by the Domain's `ota` row         | task | step (1 stage, 2 switch), slot, level |
+| `EnvelopeOta`        | gate, `ota_apply` refused by the Domain's `ota` row         | task | step (1 stage, 2 switch, 3 rollback), slot, level |
 | `EnvelopeRtTime`     | gate, `rt_time` refused by the Domain's `rt_time` row       | task | asked (ppm of a hart), ceiling (ppm), level |
 | `ReceiptCaveat`      | capability resolve, `RECEIPT` caveat        | Domain  | packed device/kind/cause, age (ms), limit (ms)      |
 | `Declassify`         | `take_declassify`                           | Domain  | from label, to label, handle                        |

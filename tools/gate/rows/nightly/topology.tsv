@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-# Every row of the built-in topology finds room for its capabilities under every defconfig: one build of the suite for each.
+# Every row of the built-in topology finds room for its capabilities, and the installer alone changes where packages come from,
+# under every defconfig and every preset: one build of the suite for each.
 # key	command	report
 topology: rows spawn under every defconfig	nice -n 15 tools/build/build_slot.sh l1 python3 tools/gate/topology_preset_walk.py	-

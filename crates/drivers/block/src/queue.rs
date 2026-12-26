@@ -11,7 +11,7 @@ use crate::sub_block::{split, BlockBuf, BlockClaims};
 use azos_sync::kmutex::Mutex;
 use azos_sync::waitstat::Site;
 use azos_sync::SpinLock;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Bytes per sector.
 pub const SECTOR: usize = 512;
@@ -124,15 +124,22 @@ impl Sleepers {
         Sleepers { tids: [const { AtomicU32::new(0) }; SLEEPERS], site }
     }
 
+    /// Be woken as `tid`, which is a task. `None`: the list is full.
+    fn enter(&self, tid: u32) -> Option<usize> {
+        self.tids.iter().position(|s| s.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok())
+    }
+
+    fn leave(&self, slot: Option<usize>) {
+        if let Some(i) = slot {
+            self.tids[i].store(0, Ordering::SeqCst);
+        }
+    }
+
     /// Sleep at most `slice_ns` unless `changed()` already holds. An expiry that is already changed is a lost wake.
     pub(crate) fn sleep(&self, slice_ns: u64, changed: impl Fn() -> bool) {
         let tid = azos_sync::wait_seam::current();
         let can_block = tid != 0 && azos_sync::wait_seam::installed();
-        let slot = if can_block {
-            self.tids.iter().position(|s| s.compare_exchange(0, tid, Ordering::SeqCst, Ordering::SeqCst).is_ok())
-        } else {
-            None
-        };
+        let slot = if can_block { self.enter(tid) } else { None };
         let blocked = if !can_block {
             false
         } else if changed() {
@@ -145,9 +152,7 @@ impl Sleepers {
             }
             blocked
         };
-        if let Some(i) = slot {
-            self.tids[i].store(0, Ordering::SeqCst);
-        }
+        self.leave(slot);
         if !blocked {
             // No scheduler, or the task cannot block: look again at once.
             core::hint::spin_loop();
@@ -182,7 +187,8 @@ pub enum Outcome {
     Timeout,
     /// The device was already dead when the request's turn came: not started.
     NoDevice,
-    /// Reset abandoned the request. A write may have reached the medium, and it is not retried.
+    /// Reset abandoned the request. A write may have reached the medium, and it is not retried. Or a disk has come to the device
+    /// since, and the write was for the one before it ([`crate::install`]).
     Reset,
     /// The device does not implement it (see [`HwStatus::Unsupported`]).
     Unsupported,
@@ -276,6 +282,8 @@ struct Entry {
     tries: u32,
     /// Timebase tick of its first start.
     since: u64,
+    /// The one count of [`HwQueue::arrivals`] it may be started at.
+    meant: Option<u32>,
     out: Outcome,
     req: BlockRequest,
     buf: BufPtr,
@@ -292,6 +300,7 @@ const EMPTY_ENTRY: Entry = Entry {
     rt: false,
     tries: 0,
     since: 0,
+    meant: None,
     out: Outcome::Ok,
     req: BlockRequest {
         op: 0,
@@ -423,10 +432,12 @@ struct Group {
     urgent: bool,
     /// Timebase tick at which it was handed to the device.
     started: u64,
+    /// As the requests' own.
+    meant: Option<u32>,
 }
 
 const NO_MEMBER: Member = Member { hart: 0, idx: 0, gen: 0 };
-const NO_GROUP: Group = Group { kind: Kind::Read, n: 0, m: [NO_MEMBER; MERGE_MAX], lba: 0, sectors: 0, fua: false, urgent: false, started: 0 };
+const NO_GROUP: Group = Group { kind: Kind::Read, n: 0, m: [NO_MEMBER; MERGE_MAX], lba: 0, sectors: 0, fua: false, urgent: false, started: 0, meant: None };
 
 enum Pick {
     Nothing,
@@ -464,6 +475,9 @@ pub struct ReqQueue {
     /// check and the sleep. A wake that never arrives costs a slice, not the task.
     done_epoch: AtomicU32,
     space_epoch: AtomicU32,
+    /// The oldest refusal of [`enqueue_only`](ReqQueue::enqueue_only) nobody slept on yet ([`sleep_for_room`]):
+    /// `space_epoch` from before it, with [`REFUSED`] set. 0 for none.
+    refused: AtomicU64,
     /// Waiters for `done_epoch` to move, and submitters for `space_epoch`.
     done: Sleepers,
     space: Sleepers,
@@ -520,6 +534,7 @@ impl ReqQueue {
             core::ptr::addr_of_mut!((*p).reaper).write(AtomicBool::new(false));
             core::ptr::addr_of_mut!((*p).done_epoch).write(AtomicU32::new(0));
             core::ptr::addr_of_mut!((*p).space_epoch).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*p).refused).write(AtomicU64::new(0));
             core::ptr::addr_of_mut!((*p).done).write(Sleepers::new(Site::BlockDone));
             core::ptr::addr_of_mut!((*p).space).write(Sleepers::new(Site::BlockSpace));
             core::ptr::addr_of_mut!((*p).claims).write(BlockClaims::new());
@@ -546,6 +561,7 @@ impl ReqQueue {
             reaper: AtomicBool::new(false),
             done_epoch: AtomicU32::new(0),
             space_epoch: AtomicU32::new(0),
+            refused: AtomicU64::new(0),
             done: Sleepers::new(Site::BlockDone),
             space: Sleepers::new(Site::BlockSpace),
             claims: BlockClaims::new(),
@@ -588,12 +604,53 @@ impl ReqQueue {
     /// [`pump`](Self::pump) or [`wait`](Self::wait) starts it, for a submitter
     /// that must not do device work and hands the ticket to a task that does.
     /// It starts before `start_by`, absolute (`u64::MAX`: none), or never.
+    /// After [`Failure::Full`], [`sleep_for_room`] waits for a slot.
     ///
     /// # Safety
     ///
     /// As [`submit`](Self::submit).
     pub unsafe fn enqueue_only<H: HwQueue + ?Sized>(&self, hw: &H, req: &BlockRequest, buf: *mut u8, start_by: u64) -> Result<Ticket, Failure> {
-        self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, start_by, false)
+        let seen = self.space_epoch.load(Ordering::SeqCst);
+        let t = self.enqueue(hw, hw.cpu() % HARTS, req, buf, 0, start_by, false);
+        if matches!(t, Err(Failure::Full)) {
+            self.note_refusal(seen);
+        }
+        t
+    }
+
+    /// Has this hart a slot for [`enqueue_only`](Self::enqueue_only)? Only a hint: another submitter may take it, or
+    /// give one back. `false` is a refusal, which [`sleep_for_room`] waits on.
+    pub(crate) fn has_room<H: HwQueue + ?Sized>(&self, hw: &H) -> bool {
+        let seen = self.space_epoch.load(Ordering::SeqCst);
+        let used = self.used[hw.cpu() % HARTS].load(Ordering::Acquire) as usize;
+        let room = used + self.reserved(self.is_rt()) < DEPTH;
+        if !room {
+            self.note_refusal(seen);
+        }
+        room
+    }
+
+    /// Free slots a request leaves for the real-time class.
+    fn reserved(&self, rt: bool) -> usize {
+        if self.sched == Sched::RtDeadline && !rt { RT_RESERVE } else { 0 }
+    }
+
+    /// `seen`: the `space_epoch` from before the look that found no slot.
+    fn note_refusal(&self, seen: u32) {
+        // An older one stays: the slot freed since may be the one its submitter needs.
+        let _ = self.refused.compare_exchange(0, REFUSED | u64::from(seen), Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// The refusal to sleep on, taken: the `space_epoch` from before it.
+    pub(crate) fn take_refusal(&self) -> Option<u32> {
+        let r = self.refused.swap(0, Ordering::SeqCst);
+        (r != 0).then_some(r as u32)
+    }
+
+    /// The tasks listed for a free slot now.
+    #[cfg(test)]
+    pub(crate) fn asleep_for_room(&self) -> usize {
+        self.space.tids.iter().filter(|t| t.load(Ordering::SeqCst) != 0).count()
     }
 
     /// Hold this task's submissions until the plug drops. Submit through [`Plug::submit`].
@@ -608,8 +665,9 @@ impl ReqQueue {
     /// Put `req` on `hart`'s queue. Sleep for a slot when `block` (no ticket held), or return [`Failure::Full`].
     fn enqueue<H: HwQueue + ?Sized>(&self, hw: &H, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, start_by: u64, block: bool) -> Result<Ticket, Failure> {
         let due_ns = self.admit(&hw.caps(), req, buf)?.min(start_by);
+        let meant = if matches!(req.op, REQ_WRITE | REQ_DISCARD) { crate::data_disks::meant(self) } else { None };
         loop {
-            match self.place(hart, req, buf, plug, due_ns) {
+            match self.place(hart, req, buf, plug, due_ns, meant) {
                 Ok(t) => return Ok(t),
                 // Full: the slots are held by submitters who have not collected.
                 Err(_) if !block => return Err(Failure::Full),
@@ -655,12 +713,11 @@ impl ReqQueue {
 
     /// One try for a slot on `hart`. `Err` is the `space_epoch` from before
     /// the try, so the sleep can wait for a change.
-    fn place(&self, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, due_ns: u64) -> Result<Ticket, u32> {
+    fn place(&self, hart: usize, req: &BlockRequest, buf: *mut u8, plug: u32, due_ns: u64, meant: Option<u32>) -> Result<Ticket, u32> {
         let seen = self.space_epoch.load(Ordering::SeqCst);
         // Asked again after each sleep: a durable record may have started waiting.
         let rt = self.is_rt();
-        // Free slots an ordinary request leaves for the real-time class.
-        let keep = if self.sched == Sched::RtDeadline && !rt { RT_RESERVE } else { 0 };
+        let keep = self.reserved(rt);
         let mut q = self.harts[hart].lock();
         let (mut free, mut first) = (0usize, None);
         for (i, e) in q.iter().enumerate() {
@@ -681,6 +738,7 @@ impl ReqQueue {
             rt,
             tries: 0,
             since: 0,
+            meant,
             out: Outcome::Ok,
             req: *req,
             buf: BufPtr(buf),
@@ -934,6 +992,10 @@ impl ReqQueue {
         let mut died_at = None;
         loop {
             let Pick::Group(mut g) = self.pick(&caps) else { return died_at };
+            if g.meant.is_some_and(|n| n != hw.arrivals()) {
+                self.fail(&g, Outcome::Reset);
+                continue;
+            }
             let seen = self.released.load(Ordering::SeqCst);
             let claim = if self.broken.load(Ordering::SeqCst) { Claim::Dead } else if g.urgent { hw.claim_urgent() } else { hw.claim() };
             let tag = match self.tag_of(&g, claim, &mut died_at) {
@@ -1112,7 +1174,7 @@ impl ReqQueue {
                 REQ_DISCARD => Kind::Discard,
                 _ => Kind::Flush,
             };
-            let mut g = Group { kind, n: 1, lba: e.req.sector, sectors: e.req.count, fua: e.req.flags & FLAG_FUA != 0, urgent: e.rt, ..NO_GROUP };
+            let mut g = Group { kind, n: 1, lba: e.req.sector, sectors: e.req.count, fua: e.req.flags & FLAG_FUA != 0, urgent: e.rt, meant: e.meant, ..NO_GROUP };
             g.m[0] = m;
             break (g, e);
         };
@@ -1138,6 +1200,7 @@ impl ReqQueue {
                     }
                     let r = &e.req;
                     if e.rt != hrt
+                        || e.meant != g.meant
                         || r.op != hreq.op
                         || r.owner != hreq.owner
                         || (r.flags & FLAG_FUA) != (hreq.flags & FLAG_FUA)
@@ -1442,6 +1505,38 @@ impl<H: HwQueue + ?Sized> Drop for Plug<'_, H> {
 }
 
 static GLOBAL: ReqQueue = ReqQueue::new();
+
+/// The boot disk's queue.
+pub(crate) fn boot_queue() -> &'static ReqQueue {
+    &GLOBAL
+}
+
+/// The mark of a refusal in [`ReqQueue`]'s `refused`, above the epoch.
+const REFUSED: u64 = 1 << 32;
+
+/// Sleep until one of `queues` gives a slot back that it lacked when it refused [`ReqQueue::enqueue_only`], at most a
+/// slice. A slot freed since the refusal ends it at once. `false`: the caller cannot sleep.
+pub(crate) fn sleep_for_room<const N: usize>(queues: [&ReqQueue; N]) -> bool {
+    let tid = azos_sync::wait_seam::current();
+    let seen = queues.map(|q| q.take_refusal());
+    // On each list first, then the epochs: a slot freed meanwhile is seen here or wakes.
+    let at: [Option<usize>; N] =
+        core::array::from_fn(|n| if tid != 0 && seen[n].is_some() { queues[n].space.enter(tid) } else { None });
+    let freed = || queues.iter().zip(seen).any(|(q, s)| s.is_some_and(|s| q.space_epoch.load(Ordering::SeqCst) != s));
+    let slept = freed() || {
+        let deadline = azos_time::deadline_after_ns(SLICE_NS);
+        let blocked = azos_sync::wait_seam::block_until(deadline);
+        if blocked && azos_time::now() >= deadline {
+            azos_sync::waitstat::note_expiry(Site::BlockSpace, freed());
+        }
+        blocked
+    };
+    for (q, slot) in queues.iter().zip(at) {
+        q.space.leave(slot);
+    }
+    slept
+}
+
 /// The one boot disk, bound at bring-up: the first PCI controller, else virtio-blk.
 /// A closed set, so `blkdev` calls statically. Any other disk has its own queue ([`crate::data_disks`]).
 #[derive(Clone, Copy)]

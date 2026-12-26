@@ -241,7 +241,7 @@ fn apply(e: &MotorEffect, commander: u32, permit: Permit) -> bool {
 /// `Denied` unless the holder is still in the committer's Domain and `allowed` says `WRITE` now.
 pub fn replay(e: &MotorEffect, committer: u32, allowed: &dyn Fn(u32) -> bool, permit: Permit) -> Replayed {
     fn root(tid: u32) -> Option<u32> {
-        azos_sched::idx_for_tid(tid).map(|i| azos_sched::domain::root_of(azos_sched::task_domain(i)))
+        azos_sched::tid_domain(tid).map(azos_sched::domain::root_of)
     }
     let holder_here = {
         let h = root(e.tid);

@@ -70,6 +70,9 @@ pub unsafe fn syscall1(nr: u64, a0: u64) -> isize {
 pub unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> isize {
     trap(nr, [a0, a1, 0, 0, 0, 0])
 }
+pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> isize {
+    trap(nr, [a0, a1, a2, 0, 0, 0])
+}
 pub unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> isize {
     trap(nr, [a0, a1, a2, a3, a4, 0])
 }

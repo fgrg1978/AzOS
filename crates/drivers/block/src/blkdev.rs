@@ -662,6 +662,15 @@ pub struct RawTicket {
     t: crate::queue::Ticket,
 }
 
+/// Why [`submit_raw`] queued nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unqueued {
+    /// The hart's queue has no free slot now.
+    Full,
+    /// The layer does not take this run on this disk.
+    Never,
+}
+
 /// Sectors one [`submit_raw`] carries at most. `None` when the disk is not behind the request layer, or is gone: a raw transfer is [`read_raw`] / [`write_raw`].
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
@@ -672,31 +681,48 @@ pub fn raw_max_sectors(disk: Disk) -> Option<u32> {
     }
 }
 
+/// Is there a slot for a [`submit_raw`] to `disk` now? A hint, asked before a buffer is made for one. A disk that is gone has: the submit says so.
+#[inline(never)]
+pub fn raw_has_room(disk: Disk) -> bool {
+    match disk {
+        Disk::Boot => crate::queue::bound().map_or(true, |b| on_bound!(b, hw => crate::queue::boot_queue().has_room(hw))),
+        Disk::Data(l) => data_disks::of(l).map_or(true, |d| d.q.has_room(d.hw)),
+    }
+}
+
 /// Queue a raw read (`write` false) or write and return at once: no register is touched and no task sleeps. [`wait_raw`] starts it.
 /// `start_by_ns` is on the monotonic clock, 0 for none: a request not started by then never starts, and its wait answers [`BlockError::Deadline`].
-/// `Err` when the layer cannot take it (no queue, the hart's queue is full, more sectors than one command, or a disk of larger logical blocks and a write or a run that cuts one). The caller falls back to [`read_raw`] / [`write_raw`].
+/// [`Unqueued::Full`] when the hart's queue is full. [`Unqueued::Never`] when the layer does not take it (no queue, more sectors than one command, or a disk of larger logical blocks and a write or a run that cuts one): the caller falls back to [`read_raw`] / [`write_raw`].
 ///
 /// # Safety
 /// `buf` is `count * 512` bytes, valid and for a read untouched until [`wait_raw`] returns. The device never sees it: the queue copies through its own staging memory.
 // Not inlined: each crate would compile the driver's request engine again (x86_64 robot kernel: +28.7k instructions, against +6.5k).
 #[inline(never)]
-pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by_ns: u64) -> Result<RawTicket, ()> {
+pub unsafe fn submit_raw(disk: Disk, owner: u32, write: bool, sector: u64, count: u32, buf: *mut u8, start_by_ns: u64) -> Result<RawTicket, Unqueued> {
     // A write of a larger block takes a claim, and may wait for it.
     let t = match disk {
-        Disk::Boot if write && block_shift() != SECTOR_SHIFT => return Err(()),
+        Disk::Boot if write && block_shift() != SECTOR_SHIFT => return Err(Unqueued::Never),
         Disk::Boot => {
-            let b = crate::queue::bound().ok_or(())?;
+            let b = crate::queue::bound().ok_or(Unqueued::Never)?;
             on_bound!(b, hw => crate::queue::enqueue(hw, owner, write, sector, count, buf, start_by_ns))
         }
         Disk::Data(l) => {
-            let d = data_disks::of(l).ok_or(())?;
+            let d = data_disks::of(l).ok_or(Unqueued::Never)?;
             if write && d.hw.caps().block_shift != SECTOR_SHIFT {
-                return Err(());
+                return Err(Unqueued::Never);
             }
             d.q.enqueue_only(d.hw, &BlockRequest::rw(write, sector, count, owner), buf, if start_by_ns == 0 { u64::MAX } else { start_by_ns })
         }
     };
-    t.map(|t| RawTicket { disk, t }).map_err(|_| ())
+    t.map(|t| RawTicket { disk, t }).map_err(|why| if why == crate::queue::Failure::Full { Unqueued::Full } else { Unqueued::Never })
+}
+
+/// Sleep until a disk that answered [`Unqueued::Full`] has a slot again, whichever it is, at most a wait slice. `false`: the caller cannot sleep.
+#[inline(never)]
+pub fn sleep_for_room() -> bool {
+    const QUEUES: usize = 1 + crate::registry::DATA_DISKS;
+    let queues: [_; QUEUES] = core::array::from_fn(|n| if n == 0 { crate::queue::boot_queue() } else { data_disks::queue(n - 1) });
+    crate::queue::sleep_for_room(queues)
 }
 
 /// Collect `t`, running the device until the request is over, and free its slot.

@@ -159,8 +159,8 @@ mod world;
 
 #[cfg(test)]
 mod streams {
-    use crate::server::{IDLE_NS, RETRY_NS, STALL_NS};
-    use crate::world::{call, params, pump, server, server_with, limits, Client, device_info};
+    use crate::server::{DEV_AHEAD, IDLE_NS, RETRY_NS, STALL_NS};
+    use crate::world::{call, client_ends, lend, params, pump, server, server_with, limits, Client, device_info, FIRST_END};
     use azos_devif::outcome;
     use azos_devif::sound::{
         Params, Period, Sound, DIR_PLAYBACK, FMT_S16, NO_PERIOD, PERIOD_CANCELLED, PERIOD_END, PERIOD_XRUN, SLOT_WORDS, STATE_DRAINING,
@@ -585,6 +585,101 @@ mod streams {
         assert_eq!(std::mem::take(&mut w.borrow_mut().released), [1, 2, 3]);
     }
 
+    /// The client's Domain ended, as at a logout, with four periods posted: the device plays what it had been given and no more,
+    /// the client's objects go back, and the stream beside it plays on. No later notice of that client touches another stream.
+    ///
+    /// Mutants `audiod-dead-client-plays`, `audiod-any-client-ends-it`.
+    #[test]
+    fn dead_client_falls_silent() {
+        let (mut srv, w) = server();
+        let dead = Client::new(&w, 8, [11, 12, 13], &big());
+        let life = ok(dead.open(&mut srv, big())).life;
+        for i in 0..4 {
+            assert!(dead.post(i, 1024, 900));
+        }
+        ok(call(&mut srv, 8, |s| s.start()));
+        srv.tick();
+        client_ends(&mut srv, life);
+        assert_eq!(srv.open_streams(), 0);
+        assert_eq!(std::mem::take(&mut w.borrow_mut().released), [11, 12, 13]);
+        assert!(w.borrow().mapped.is_empty());
+        pump(&mut srv, &w, 6, 21);
+        let heard = w.borrow_mut().take_played().iter().filter(|&&s| s != 0).count();
+        assert_eq!(heard, DEV_AHEAD as usize * 1024 * 2, "what the device had been given, and none of the rest");
+        assert!(!srv.device_open());
+
+        let next = Client::new(&w, 8, [21, 22, 23], &big());
+        ok(next.open(&mut srv, big()));
+        let other = Client::new(&w, 9, [31, 32, 33], &big());
+        let others = ok(other.open(&mut srv, big())).life;
+        ok(call(&mut srv, 8, |s| s.start()));
+        ok(call(&mut srv, 9, |s| s.start()));
+        client_ends(&mut srv, life);
+        assert_eq!(srv.open_streams(), 2, "the badge has a new client");
+        client_ends(&mut srv, others);
+        assert_eq!(std::mem::take(&mut w.borrow_mut().released), [31, 32, 33]);
+        assert_eq!(ok(call(&mut srv, 8, |s| s.status())).state, STATE_RUNNING);
+    }
+
+    /// A stream whose client's end nobody would report does not run, by `start` or by `drain`; and no stream opens without the
+    /// endpoint that tells.
+    ///
+    /// Mutants `audiod-starts-unwatched`, `audiod-drains-unwatched`.
+    #[test]
+    fn unwatched_stream_never_runs() {
+        let (mut srv, w) = server();
+        w.borrow_mut().watch_fails = true;
+        let c = Client::new(&w, 7, [1, 2, 3], &big());
+        ok(c.open(&mut srv, big()));
+        assert!(c.post(0, 1024, 100));
+        assert_eq!(call(&mut srv, 7, |s| s.start()).code, outcome::NO_RESOURCE);
+        assert_eq!(call(&mut srv, 7, |s| s.drain()).code, outcome::NO_RESOURCE);
+        pump(&mut srv, &w, 3, 21);
+        assert_eq!((srv.live_streams(), w.borrow().dev_opens), (0, 0));
+        w.borrow_mut().watch_fails = false;
+        ok(call(&mut srv, 7, |s| s.start()));
+        ok(call(&mut srv, 7, |s| s.stop()));
+        ok(call(&mut srv, 7, |s| s.start()));
+        assert_eq!(w.borrow().watched.len(), 1);
+
+        // One endpoint was ready, and nobody makes the next.
+        for (badge, n, want) in [(8, 11, outcome::OK), (9, 21, outcome::NO_RESOURCE)] {
+            let _objects = Client::new(&w, badge, [n, n + 1, n + 2], &big());
+            srv.caller = badge;
+            assert_eq!(srv.open(big(), lend(n), lend(n + 1), lend(n + 2), 0).code, want, "badge {badge}");
+        }
+        srv.caller = 0;
+    }
+
+    /// Every stream takes an endpoint of its own and gives it back to the main thread however it ends: closed, dead, or gone
+    /// quiet, which the pump sees.
+    ///
+    /// Mutant `audiod-stream-ends-kept`.
+    #[test]
+    fn stream_endpoints_are_given_back() {
+        let (mut srv, w) = server();
+        let lives: Vec<_> = (0..4)
+            .map(|i| {
+                let h = 10 * (i as azos_abi::cap::HandleWord + 1);
+                let c = Client::new(&w, 7 + i, [h, h + 1, h + 2], &big());
+                ok(c.open(&mut srv, big())).life
+            })
+            .collect();
+        let ends: Vec<_> = lives.iter().map(|l| l.get().unwrap().raw()).collect();
+        assert_eq!(ends, [FIRST_END, FIRST_END + 1, FIRST_END + 2, FIRST_END + 3]);
+        assert!(lives.iter().all(|l| l.rights() == azos_devif::sound::LIFE_RIGHTS));
+        ok(call(&mut srv, 7, |s| s.close()));
+        ok(call(&mut srv, 8, |s| s.start()));
+        client_ends(&mut srv, lives[1]);
+        assert_eq!(w.borrow().ends_closed, ends[..2]);
+        w.borrow_mut().now += IDLE_NS + 1;
+        srv.tick();
+        assert_eq!((srv.open_streams(), w.borrow().ends_closed.len()), (0, 2), "the pump closes none itself");
+        call(&mut srv, 7, |_| ());
+        assert_eq!(w.borrow().ends_closed, ends);
+        assert_eq!(w.borrow().ends_made, 5, "one a stream, and the one that waits for the next");
+    }
+
     /// A device that refuses its stream is tried again later, not every pass,
     /// and not never; the clients' stream stays open meanwhile.
     ///
@@ -631,7 +726,7 @@ mod streams {
 #[cfg(test)]
 mod capture {
     use crate::server::{Limits, LEASE_POLL_NS};
-    use crate::world::{call, client_tid, limits, params, server, server_with, Client, SERVER_TID};
+    use crate::world::{call, client_ends, client_tid, limits, params, server, server_with, Client, SERVER_TID};
     use azos_devif::outcome;
     use azos_devif::sound::{self as snd, Params, Sound, Status, DIR_CAPTURE, STATE_RUNNING};
 
@@ -879,6 +974,27 @@ mod capture {
         assert_eq!(p.open(&mut srv, params()).code, outcome::OK);
     }
 
+    /// The microphone goes off when its client ends, not at the next call.
+    ///
+    /// Mutants `audiod-dead-client-records`, `audiod-records-unwatched`.
+    #[test]
+    fn dead_client_frees_the_microphone() {
+        let (mut srv, w) = server();
+        let c = Client::new(&w, 7, [1, 2, 3], &rec());
+        let opened = c.open(&mut srv, rec());
+        assert_eq!(opened.code, outcome::OK);
+        w.borrow_mut().watch_fails = true;
+        assert_eq!(call(&mut srv, 7, |s| s.start()).code, outcome::NO_RESOURCE);
+        assert_eq!(w.borrow().lease_calls, ["open"], "nothing recorded while nobody would say the client ended");
+        w.borrow_mut().watch_fails = false;
+        assert_eq!(call(&mut srv, 7, |s| s.start()).code, outcome::OK);
+        client_ends(&mut srv, opened.value.life);
+        assert_eq!(w.borrow().lease_calls, ["open", "start", "close"]);
+        assert_eq!((srv.open_streams(), w.borrow().lease_active), (0, false));
+        assert_eq!(std::mem::take(&mut w.borrow_mut().released), [1, 2, 3]);
+        assert_eq!(w.borrow().ends_closed, [opened.value.life.get().unwrap().raw()]);
+    }
+
     /// A lease whose client stopped posting room (the device's xruns climb) is
     /// closed at the next call, so a dead client does not leave the
     /// microphone live; one that keeps up is not.
@@ -932,6 +1048,7 @@ mod wire {
             let req = *msg;
             *self.last.borrow_mut() = req;
             let mut s = self.srv.borrow_mut();
+            crate::world::settle(&mut s);
             s.caller = self.badge;
             // The kernel hands the server the call's warrant at accept and
             // knows who made the call.
@@ -966,6 +1083,7 @@ mod wire {
             .open(params(), lend(21), lend(22), lend(23), 0)
             .unwrap();
         assert_eq!((opened.code, opened.value.period_bytes), (outcome::OK, 1024));
+        assert_eq!(opened.value.life.get().map(|c| c.raw()), Some(crate::world::FIRST_END));
         assert_eq!(lp.last.borrow().n_caps, 3);
         assert!(lp.last.borrow().caps[..3].iter().all(|e| e.mode == CAP_MODE_DUP), "lent, never moved");
         assert_eq!(client.start().unwrap().code, outcome::OK);
@@ -1115,7 +1233,9 @@ mod row {
         let caps = t.caps_of(tb);
         let audio: Vec<_> = caps.iter().filter(|c| c.target.as_bytes() == b"endpoint.audio").collect();
         let sound: Vec<_> = caps.iter().filter(|c| c.target.as_bytes() == b"sound.0").collect();
-        if AUDIOD_ROW {
+        if azos_limits::CONSOLE_LOCKDOWN && !azos_limits::CONSOLE_LOGIN_SOUND {
+            assert_eq!((audio.len(), sound.len()), (0, 0), "a locked console with no sound");
+        } else if AUDIOD_ROW {
             assert_eq!((audio.len(), sound.len()), (1, 0));
             assert_eq!(audio[0].perms, CapPerms::WRITE);
             assert!(!audio[0].perms.contains(CapPerms::READ), "READ would claim the service");
@@ -1150,6 +1270,21 @@ mod state_lock {
         let at = src.find("\nfn with<R>").expect("main.rs has `with`");
         let rest = &src[at..];
         rest[..rest.find("\n}\n").expect("`with` ends")].to_string()
+    }
+
+    /// The main thread hears of a client's end on the port it sleeps on, under the id the stream was watched with.
+    ///
+    /// Mutants `audiod-end-unheard`, `audiod-end-unasked`.
+    #[test]
+    fn client_end_reaches_the_server() {
+        let code: String = include_str!("../../../../userspace/services/audiod/src/main.rs").split_whitespace().collect();
+        for wired in [
+            "ifev.source_type==azos_abi::syscall_nr::PORT_EVENT_NO_SENDERS{with(self.me,|s|s.client_gone(ev.key));",
+            "sys::port::bind(self.events,sys::port::Source::Senders(ep),id).is_ok()",
+            "Loop::new(port).run(",
+        ] {
+            assert!(code.contains(wired), "{wired}");
+        }
     }
 
     #[test]

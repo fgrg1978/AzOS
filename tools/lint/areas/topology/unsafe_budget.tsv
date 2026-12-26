@@ -12,4 +12,4 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/image	0	0	0	0	1	0
 crates/core/topology	4	0	1	0	0	1
-userspace/services/compmgr	1	0	0	0	0	-
+userspace/services/compmgr	0	0	0	0	1	-

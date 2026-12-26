@@ -64,7 +64,7 @@ pub trait Ota {
     #[effect(safe)]
     fn status(&self) -> Out<u64>;
     /// Roll back to the last good slot (applies at the next boot): value 0 rolled back, 1 already on it.
-    /// `REFUSED` when that slot failed secure-boot verification. Needs `WRITE`.
+    /// `REFUSED` when that slot failed secure-boot verification, or by the caller's `ota` envelope. Needs `WRITE`.
     fn rollback(&mut self) -> Out<u32>;
     /// Switch to the whole-system set staged in the inactive slot (applies at the next boot): value the set's `sec_epoch`.
     /// `REFUSED` when the set is not valid or admissible, `BUSY` while another switch runs, `NOT_READY` while this boot is not confirmed. Needs `WRITE`.

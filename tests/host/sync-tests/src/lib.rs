@@ -32,6 +32,12 @@
 //! let _ = azos_common::cell::TryCell::new(1).wait();
 //! ```
 //!
+//! A barrier is one of the instructions the kernel orders with, and no other text (`barriers_are_listed`).
+//!
+//! ```
+//! let _: &str = azos_common::barrier_text!("dsb sy");
+//! ```
+//!
 //! A variable with one instance per CPU too: the task that uses an instance is not the one that made it.
 //!
 //! ```
@@ -1128,7 +1134,7 @@ mod kmutex_tests {
 /// incremented — an underflow on one hart and a permanent disable on another.
 /// `PhantomData<*mut ()>` makes that a compile error.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use azos_sync_tests::preempt::critical_section;
 /// fn assert_send<T: Send>(_t: T) {}
 /// assert_send(critical_section());
@@ -1147,7 +1153,7 @@ pub fn preempt_guard_is_not_send() {}
 /// `kmutex::MutexGuard` must be `!Send`: the owner word names the task
 /// that took the mutex, and only that task releases it.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use azos_sync_tests::kmutex::Mutex;
 /// static M: Mutex<u32> = Mutex::new(0);
 /// fn assert_send<T: Send>(_t: T) {}

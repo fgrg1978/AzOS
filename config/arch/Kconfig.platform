@@ -333,12 +333,14 @@ config PSTORE_SIZE_KB
     range 0 1024
     help
       Size of the RAM region at the top of the reported RAM range that
-      holds the last kernel panic's crash-log entry across a warm reboot
+      holds kernel panics' crash-log entries across a warm reboot
       (kernel/src/pstore.rs; the analogue of Linux pstore/ramoops). The
       panic handler writes it without taking a lock, so a panic inside the
       filesystem, which skips the /fat/CRASH.LOG write, is still recorded;
       the next boot checks the record's CRC-32, appends it to
-      /fat/CRASH.LOG and clears it. One entry needs under 1 KiB.
+      /fat/CRASH.LOG and clears it. One half keeps a contained panic
+      that is not in the file yet, the other what ended the boot; an
+      entry needs at most 536 bytes, and 1 KiB cuts a longer one at 488.
 
       The region is taken out of the page allocator. It needs a reset
       that keeps DRAM contents and firmware that leaves the top of RAM
@@ -486,7 +488,7 @@ config SYSTEM_SUSPEND
       Wake sources are capabilities: the caller must hold an interrupt
       capability, or the machine would have nothing to wake it.
 
-      The call needs every other CPU off and a resume entry for the CPU
+      The firmware call needs every other CPU off and a resume entry for the CPU
       state the firmware drops; a build or a board that lacks either (or
       whose firmware lacks the call) refuses with a record saying which.
       Emits the kernel cargo feature `system-suspend`.
@@ -547,9 +549,9 @@ config SUSPEND_TO_IDLE
     default y if USE_DESKTOP || USE_IOT_HMI || USE_WEARABLE
     help
       The sleep of a system suspend without the firmware: freeze, quiesce,
-      then the last CPU in its deepest enterable idle state until a wake
-      source fires. No resume entry and no ACPI are needed, so it is the one
-      suspend all three ISAs can enter. A partial wake goes back down once
+      then every CPU, all of them online, in its deepest enterable idle
+      state until a wake source fires. No resume entry and no ACPI are
+      needed, so it is the one suspend all three ISAs can enter. A partial wake goes back down once
       its set is idle (state 4, `REDARK`) unless a power assertion is live.
 
       On by default with the freezer: it is the sleep the desktop, IoT-HMI
@@ -574,6 +576,16 @@ config SUSPEND_WAKE_CLOSURE
       The longest `wake_closure` a root row of the signed topology may carry:
       the rows a partial wake of that root thaws, computed by the signing
       tool (`topo_emit`) from the call grants. Read only with SUSPEND_FREEZER.
+
+config SUSPEND_FREEZE_MS
+    int "System suspend: longest wait for the user tasks to stop (ms)"
+    range 10 60000
+    default 1000
+    help
+      A user task stops at its next return to user mode, on whatever CPU it
+      runs. A suspend waits this long for the last one, one that is inside a
+      long system call for instance, and is then refused (reason 7,
+      `FreezeFailed`) with every task thawed. Read only with SUSPEND_FREEZER.
 
 config WAKE_REDARK_IDLE_MS
     int "System suspend: idle time before a partial wake goes back down (ms)"

@@ -10,7 +10,7 @@ use azos_abi::syscall_nr::SYS_INVOKE;
 use azos_arch::PAGE_SIZE;
 use azos_arch_api::ArchPlatform;
 use azos_ktest::skip;
-use azos_mm::{access::Access, aspace::SpaceRef, pager, pmm, vmm};
+use azos_mm::{access::Access, aspace::SpaceRef, assist, pager, pmm, shortage, vmm};
 use azos_sched::{idx_for_tid, process, scheduler, spawn};
 use azos_sync::SpinLock;
 
@@ -62,7 +62,11 @@ fn launch(limit: u32, locked: bool) -> Result<spawn::SpawnPrepared, spawn::Spawn
 }
 
 fn launched(locked: bool) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static str> {
-    let child = launch(0, locked).map_err(|_| "the program was not launched")?;
+    launched_with(0, locked)
+}
+
+fn launched_with(limit: usize, locked: bool) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static str> {
+    let child = launch(limit as u32, locked).map_err(|_| "the program was not launched")?;
     match scheduler::task_aspace(child.tid()) {
         Some(space) => Ok((child, space)),
         None => Err("the program has no address space"),
@@ -70,7 +74,7 @@ fn launched(locked: bool) -> Result<(spawn::SpawnPrepared, SpaceRef), &'static s
 }
 
 fn charged(tid: u32) -> usize {
-    idx_for_tid(tid).map_or(0, |i| azos_sched::domain::used_limit(scheduler::task_domain(i)).0 as usize)
+    azos_sched::tid_domain(tid).map_or(0, |key| azos_sched::domain::used_limit(key).0 as usize)
 }
 
 fn gone(tid: u32) -> Verdict {
@@ -85,12 +89,13 @@ fn end(child: spawn::SpawnPrepared) -> Verdict {
     Ok(())
 }
 
-/// Lets the program run and returns how it ended.
-fn run(child: spawn::SpawnPrepared) -> Result<i32, &'static str> {
+/// Lets the program run, `meanwhile`, and returns how it ended.
+fn run(child: spawn::SpawnPrepared, meanwhile: impl FnOnce(u32) -> Verdict) -> Result<i32, &'static str> {
     let tid = child.tid();
     if !spawn::spawn_release(child) {
         return Err("the program was not started");
     }
+    meanwhile(tid)?;
     gone(tid)?;
     scheduler::take_exit_note_for(azos_sched::current_task_tid(), tid).map(|n| n.1).map_err(|_| "the program left no exit note")
 }
@@ -219,6 +224,12 @@ impl NoFrames {
         azos_chaos::arm(azos_chaos::Point::FrameAlloc, 1, 0);
         NoFrames
     }
+
+    /// Not in a build without fault injection, nor where the boot made it inert.
+    fn possible() -> bool {
+        let _none = Self::begin();
+        azos_chaos::stats(azos_chaos::Point::FrameAlloc).0 != 0
+    }
 }
 
 impl Drop for NoFrames {
@@ -228,25 +239,71 @@ impl Drop for NoFrames {
 }
 
 azos_ktest::ktest_late! {
-    fn dry_touch_ends_one_program() {
-        if !DEMAND || !azos_chaos::ON {
+    fn dry_touch_waits_for_frame() {
+        if !DEMAND || !NoFrames::possible() {
             return skip!("needs demand memory and fault injection");
         }
-        let (first, _) = launched(false)?;
-        let (second, space) = launched(false)?;
-        let dry = {
-            let _none = NoFrames::begin();
-            run(first)?
-        };
-        let intact = pager::space_pages(space) == (RECORDED, 0);
-        let after = run(second)?;
-        if dry != ExitNote::Limit(LimitKind::Pages).code() {
-            return Err("a touch with no free frame did not end its program as a memory death");
-        }
-        if !intact || after != ExitNote::Faulted(FaultKind::Access).code() {
-            return Err("a program that touched nothing then paid for it");
+        let (child, _) = launched(false)?;
+        let _none = NoFrames::begin();
+        let (before, slept) = (shortage::starved(), assist::sleeps());
+        let after = run(child, |tid| {
+            if cfg!(feature = "mm-reclaim") {
+                crate::ktest::wait("the touch found a frame", || shortage::starved() != before)?;
+                if assist::sleeps() == slept && azos_limits::MM_ALLOC_WAIT_MS != 0 {
+                    return Err("the trap waited before the fault asked reclaim for a frame");
+                }
+                crate::ktest::wait("the touch was not tried again", || shortage::starved().wrapping_sub(before) >= 2)?;
+                if idx_for_tid(tid).is_none() {
+                    return Err("a program was ended at its first tries for a frame");
+                }
+                azos_chaos::disarm(azos_chaos::Point::FrameAlloc);
+            }
+            Ok(())
+        })?;
+        let expected = if cfg!(feature = "mm-reclaim") { ExitNote::Faulted(FaultKind::Access) } else { ExitNote::Limit(LimitKind::Pages) };
+        if after != expected.code() {
+            return Err("a touch with no free frame ended its program in another way");
         }
         Ok(())
+    }
+}
+
+azos_ktest::ktest_late! {
+    fn dry_touch_ends_alone() {
+        if !DEMAND || !NoFrames::possible() || !cfg!(feature = "mm-reclaim") {
+            return skip!("needs demand memory, reclaim and fault injection");
+        }
+        // Past its base from the start, so it would be the first to pay.
+        let (other, _) = launched(false)?;
+        let (child, _) = launched(false)?;
+        let none = NoFrames::begin();
+        let from = azos_time::now();
+        let after = run(child, |_| Ok(()));
+        let ms = azos_time::now().wrapping_sub(from) / (azos_time::TIMER_FREQ / 1000).max(1);
+        drop(none);
+        let paid = idx_for_tid(other.tid()).is_none();
+        end(other)?;
+        if after? != ExitNote::Limit(LimitKind::Pages).code() {
+            return Err("a program that finds no frame for good ended in another way");
+        }
+        if paid {
+            return Err("another program was ended while the machine has frames");
+        }
+        azos_records::kprintln!("[KTEST] a touch with no frame waited {} ms", ms);
+        if ms < azos_limits::MM_OOM_WAIT_MS as u64 / 2 { Err("the program was ended before its wait was over") } else { Ok(()) }
+    }
+}
+
+azos_ktest::ktest_late! {
+    // An idle CPU too, whose tick is stopped.
+    fn asked_caches_come_back() {
+        #[cfg(not(feature = "mm-reclaim"))]
+        return skip!("needs reclaim");
+        #[cfg(feature = "mm-reclaim")]
+        {
+            crate::tasks::take_caches_back();
+            crate::ktest::wait("a CPU never gave its cached frames back", || (0..azos_percpu::nr_cpu_ids()).all(|c| !pmm::cache_wanted(c)))
+        }
     }
 }
 

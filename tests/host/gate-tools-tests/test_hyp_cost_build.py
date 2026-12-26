@@ -134,11 +134,12 @@ case "${0##*/}" in
         echo '<_hyp_sync_lower>:'
         ;;
     llvm-objcopy) cp "$5" "$6" ;;
+    python3) [ "${1##*/}" = a53_843419.py ] && grep -qx counted "$2" && [ "$2" != "$SHARED_ELF" ] ;;
 esac
 """
         tools = self.work / "lib/rustlib/test/bin"
         tools.mkdir(parents=True)
-        for name in ("cargo", "rustc", "llvm-nm", "llvm-readobj", "llvm-objdump", "llvm-objcopy"):
+        for name in ("cargo", "rustc", "python3", "llvm-nm", "llvm-readobj", "llvm-objdump", "llvm-objcopy"):
             executable = tools / name
             executable.write_text("#!/usr/bin/env bash\n" + fake_tool)
             executable.chmod(0o755)

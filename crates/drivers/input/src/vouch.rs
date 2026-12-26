@@ -106,12 +106,17 @@ pub const fn digits(random: u64) -> [u8; DIGITS] {
     d
 }
 
+/// Digits typed with Ctrl and Alt held that end a question: three codes' worth. A device that types cannot try them all.
+pub const TRIED_DIGITS: u32 = 3 * ENTRIES;
+
 /// One question on the trusted screen, and the code that answers yes. No `Debug`: a code must not reach a log.
 pub struct Question {
     code: [u8; DIGITS],
     /// The last digits typed with Ctrl and Alt held, and otherwise.
     said: [u8; DIGITS],
     open: [u8; DIGITS],
+    /// Digits typed with Ctrl and Alt held.
+    chorded: u32,
     until_ms: u64,
 }
 
@@ -119,14 +124,19 @@ pub struct Question {
 pub enum Verdict {
     Waiting,
     Yes,
-    /// Nobody said it in time, or the code was typed where a program reads it.
+    /// Nobody said it in time, too many other digits were typed, or the code was typed where a program reads it.
     No,
 }
 
 impl Question {
     /// `code` is ASCII digits.
     pub const fn new(code: [u8; DIGITS], until_ms: u64) -> Question {
-        Question { code, said: [0; DIGITS], open: [0; DIGITS], until_ms }
+        Question { code, said: [0; DIGITS], open: [0; DIGITS], chorded: 0, until_ms }
+    }
+
+    /// Did anybody try to answer?
+    pub const fn tried(&self) -> bool {
+        self.chorded != 0
     }
 
     /// One of [`Vouch::take`].
@@ -134,6 +144,7 @@ impl Question {
         let last = if on_purpose { &mut self.said } else { &mut self.open };
         last.rotate_left(1);
         last[DIGITS - 1] = digit;
+        self.chorded = self.chorded.saturating_add(u32::from(on_purpose));
     }
 
     /// Canary `question-open-digits-canary`: a program that types the code answers for the person.
@@ -144,6 +155,8 @@ impl Question {
             Verdict::Yes
         } else if self.open == self.code {
             if cfg!(feature = "question-open-digits-canary") { Verdict::Yes } else { Verdict::No }
+        } else if self.chorded >= TRIED_DIGITS {
+            Verdict::No
         } else {
             Verdict::Waiting
         }

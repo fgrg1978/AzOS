@@ -342,6 +342,7 @@ starting points that E5 measures; they are not claims.
 | Listener stops reading | It loses frames (`overrun_frames`); the device, the other listeners and the indicator are unaffected; the lease still ends at `max_ms` |
 | Ring cannot be allocated | `lease_open` is `NO_RESOURCE` after the gate, recorded `MIC_OPEN_FAILED` |
 | `audiod` dies or is absent | Playback stops; capture is not affected |
+| A client's Domain ends while it plays (a logout, a crash) | `audiod` drops its stream with what is still posted; the device plays the two periods it already has |
 
 ## Not in this contract
 

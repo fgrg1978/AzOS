@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 #![no_std]
+#![forbid(unsafe_code)]
 
 //! Recovery console: a kernel-task UART shell for when ring 3 cannot start, not the user shell.
 //! `wcet` and `bench` are typed by hand and omitted from `help`. `reboot` and `shutdown` need WRITE on `power`.
@@ -8,6 +9,8 @@
 mod authority;
 /// The answers for the commands an image was built without.
 pub mod unbuilt;
+/// What the console of a held start may be told to do.
+pub mod held_orders;
 /// Earlier faults the crash entry names.
 pub mod taint;
 #[cfg(feature = "boot-slots")]
@@ -20,6 +23,7 @@ pub use keys::key_rotation_record;
 pub use ota::ota_recv_task_entry;
 #[cfg(feature = "boot-slots")]
 use ota::cmd_ota;
+use azos_common::cell::TryCell;
 use azos_common::envelope::{setting_held, StopSetting};
 /// The config/OTA bodies, shared with ring 3.
 pub mod families;
@@ -129,12 +133,19 @@ fn cmd_help() {
     azos_records::kconsoleln!("  crash [log|clear] - crash log");
     azos_records::kconsoleln!("  why [id]          - explain a decision: its rule, numbers and provenance (no id: the latest)");
     #[cfg(feature = "boot-slots")]
-    azos_records::kconsoleln!("  ota [status|verify|rollback|recv <port>] - firmware slots");
+    azos_records::kconsoleln!("  ota [status|verify|rollback|recv <port>|install <image> <signature>] - firmware slots");
     azos_records::kconsoleln!("  config [list|get|set|save|defaults] - persistent config");
     azos_records::kconsoleln!("  ifconfig          - network interface info");
     azos_records::kconsoleln!("  dhcp              - DHCP client (acquire IP)");
     azos_records::kconsoleln!("  shutdown          - shutdown system");
     azos_records::kconsoleln!("  reboot            - reboot system");
+    azos_records::kconsoleln!("This console is part of the kernel: ls and cat read every file of every mounted volume.");
+}
+
+fn held_help() {
+    for line in held_orders::HELP {
+        azos_records::kconsoleln!("{}", line);
+    }
 }
 
 /// Live update of the supervised server. Successor from the same signed row; endpoints handed over without a drain.
@@ -286,10 +297,17 @@ fn cmd_security() {
     azos_records::kconsoleln!("[SEC] ========================================");
 }
 
+/// The file text of one command at a time. A command on another console is told so.
+static SCRATCH: TryCell<[u8; 2048]> = TryCell::new([0; 2048]);
+
 fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
     let sub: &[u8] = if argc >= 2 { args[1] } else { b"log" };
 
     if sub == b"log" {
+        let Some(mut buf) = SCRATCH.try_lock() else {
+            azos_records::kconsoleln!("[CRASH] busy: another console command is reading or writing a file");
+            return;
+        };
         let mut fd_table = azos_fs::ScratchFds::new();
         let fd = azos_fs::vfs_open(&mut fd_table, b"/fat/CRASH.LOG",
                                         azos_fs::O_RDONLY);
@@ -297,8 +315,6 @@ fn cmd_crash(args: &[&[u8]; MAX_ARGS], argc: usize) {
             azos_records::kconsoleln!("[CRASH] No crash log found");
             return;
         }
-        static mut CRASH_READ_BUF: [u8; 2048] = [0u8; 2048];
-        let buf = unsafe { &mut *(&raw mut CRASH_READ_BUF) };
         let n = azos_fs::vfs_read(&mut fd_table, fd, buf.as_mut_ptr(), buf.len());
         azos_fs::vfs_close(&mut fd_table, fd);
         if n <= 0 {
@@ -557,9 +573,11 @@ fn cmd_config(args: &[&[u8]; MAX_ARGS], argc: usize) {
     }
 
     if sub == b"save" {
-        static mut SAVE_BUF: [u8; 1024] = [0u8; 1024];
-        let buf = unsafe { &mut *(&raw mut SAVE_BUF) };
-        let n = azos_config::cfg_serialize(buf);
+        let Some(mut buf) = SCRATCH.try_lock() else {
+            azos_records::kconsoleln!("[CFG] busy: another console command is reading or writing a file");
+            return;
+        };
+        let n = azos_config::cfg_serialize(&mut buf[..1024]);
         if n == 0 {
             azos_records::kconsoleln!("[CFG] nothing to save");
             return;
@@ -639,12 +657,21 @@ fn cmd_wcet(args: &[&[u8]; MAX_ARGS], argc: usize) {
 
 /// Recovery console entry. Never returns.
 pub fn recovery_run() -> ! {
+    run(false)
+}
+
+/// The console of a start that was held without a seed, once a person at the machine opened it: the orders of [`held_orders`] alone.
+pub fn recovery_run_held() -> ! {
+    run(true)
+}
+
+fn run(held: bool) -> ! {
     azos_records::kconsoleln!();
     azos_records::kconsoleln!("AzOS shell — type 'help' for commands");
     azos_records::kconsoleln!();
 
     // Before any command. Commenting this out is the RED canary for the `reboot` / `shutdown` authority gate.
-    authority::seed_console_authority();
+    authority::seed_console_authority(held);
 
     let mut line_buf = [0u8; MAX_LINE];
 
@@ -660,10 +687,14 @@ pub fn recovery_run() -> ! {
 
             if argc > 0 {
                 let cmd = args[0];
-                if let Some(why) = unbuilt::answer(cmd) {
+                if held && !held_orders::allows(&args[..argc]) {
+                    azos_records::kconsoleln!("[RECOVERY] not in a start without random numbers. What there is:");
+                    held_help();
+                }
+                else if let Some(why) = unbuilt::answer(cmd) {
                     azos_records::kconsoleln!("[RECOVERY] {}", why);
                 }
-                else if cmd == b"help"     { cmd_help(); }
+                else if cmd == b"help"     { if held { held_help(); } else { cmd_help(); } }
                 else if cmd == b"mem"      { cmd_mem(); }
                 else if cmd == b"uptime"   { cmd_uptime(); }
                 else if cmd == b"swap" {

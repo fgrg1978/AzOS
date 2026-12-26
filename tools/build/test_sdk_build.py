@@ -97,7 +97,11 @@ def main():
               "a program on a shared SDK records its link")
         check(sdk_cargo.shared_env(None, False, record) == sdk_cargo.shared_env("/sdk", True, {}) == ({}, []),
               "a static SDK and a static program build as before")
+        inputs = lambda cfg, *more: subprocess.run([sys.executable, os.path.join(HERE, "sdk_cargo.py"), "--isa", "riscv64", "--kconfig",
+                                                    cfg, *more, "--inputs"], cwd=ROOT, capture_output=True, text=True).stdout
         level = expand(tmp, "riscv64", "level.config", ["CONFIG_LOG_LEVEL_WARN=y"])
+        check(inputs(knob) != inputs(base["riscv64"]) == inputs(level) != "" and "shared" in inputs(level, "--shared").split(),
+              "--inputs names what the SDK takes from its configuration and nothing else")
         check(value(level, "LOG_LEVEL_WARN") == "y" and sdk_cargo.sdk_key("riscv64", level) == keys["riscv64"],
               "the kernel log level leaves the key alone")
         isa = expand(tmp, "riscv64", "isa.config", ["CONFIG_RV_ZBB_REQUIRE=y"])

@@ -2,11 +2,11 @@
 # Columns, tab separated: a regex the row's label must match entirely (.* for every row), a class (or *),
 # a regex the warning line must contain, and why the line is expected there.
 # The first block is every row: what an unprovisioned development image says on each boot, by design.
-# The second is every gate row but the preset boot rows: the gate's volumes carry only the programs a scenario
+# The second is every gate row but the ones that boot a whole preset: the gate's volumes carry only the programs a scenario
 # needs (mk/images.mk: "no other scenario gains their tasks"), so the topology's rows for the others are said
 # not to be on the volume, and a kernel built with the default console program (TERMD.ELF) finds it missing and
-# says once that the recovery console took over. The preset boot rows run the owner's own `make qemu` volume
-# and get no such entry.
+# says once that the recovery console took over. The preset boot, release and EFI cell rows run the volume a user
+# gets and have no such entry.
 # Below that each entry belongs to the rows that provoke the line on purpose; a row that only happens to print
 # one does not get an entry, it is a finding.
 .*	warn	\[TOPO\] WARNING: no signed topology on the volume	a dev image boots a volume without CAPS.TOM/SCHED.TOM signatures and says so
@@ -14,8 +14,9 @@
 .*	warn	\[SECURE-BOOT\] WARNING: slot R not verified	a dev boot with no BOOTMETA to read (no disk) runs as the recovery slot (BootMeta::refused), and a dev image embeds no signing key
 .*	warn	\[SECURITY\] DEVELOPMENT ACCESS	a development image (DEV_RELAXED_ACCESS) says at every boot that its console, login and MCP warrant defaults are open
 .*	warn	\[SECCHAN\] WARNING: companion link has no key	a dev volume has no provisioned link key
-(?!preset boot: ).*	not-on-volume	\[DRVLAUNCH\] \S+ is not on this volume	a gate volume carries only the programs its scenario starts
-(?!preset boot: ).*	*	console program /fat/TERMD\.ELF gave up: recovery console \(it is not on this volume\)	a gate kernel has the default console program and a bare volume: the recovery console is the console there
+(?!(preset boot|release): |x86_64: (desktop|server) cell boots ).*	not-on-volume	\[DRVLAUNCH\] \S+ is not on this volume	a gate volume carries only the programs its scenario starts
+(?!(preset boot|release): |x86_64: (desktop|server) cell boots ).*	not-started	\[compmgr\] \S+ \S+	a gate volume lacks programs, and the rows that provoke a refusal, a give-up or an escalation judge it by name
+(?!(preset boot|release): |x86_64: (desktop|server) cell boots ).*	*	console program /fat/TERMD\.ELF gave up: recovery console \(it is not on this volume\)	a gate kernel has the default console program and a bare volume: the recovery console is the console there
 sh: supervisor gives up, recovery console \((rv|arm)\)	*	console program /fat/TERMD\.ELF gave up: recovery console \(	the row ends the terminal server for good to see the recovery console take over
 sh: exit gives the console back \((rv|arm)\)	gave-up	console program /fat/TERMD\.ELF gave up: recovery console \(	the row exits the shell and asserts that the recovery console takes over
 sh: safe mode( canary)? \((rv|arm)\)	warn	\[WDT\] WARNING: 3 consecutive crashes detected	the row crashes the boots on purpose to reach safe mode
@@ -33,6 +34,11 @@ ktest weaker than its level( canary)? \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER 
 ktest hardened .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a gate volume has no link key and no signed slot, so the row relaxes both by hand
 x86_64( tpm)?: .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a Hardened cell on a gate volume with no signed slot
 boot: x86_64 desktop.*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (CONSOLE_LOGIN|SECURE_BOOT_ENFORCED)	the row types at the shell of a volume with no user and no signed slot
+vdso-only: off, raw trap runs \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: SYSCALL_VDSO_ONLY 	the row turns the call-site check off to see the raw trap run
+ktest why durable-off canary \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: DECISION_REFUSALS_DURABLE 	the row turns the durable refusals off on purpose
+drivers: (INA219 as a \.az module|tampered INA219\.AZ refused|topology-signed \.az refused|\.az text changed refused|\.az below its floor refused|INA219\.AZ in ring 0|tampered \.az refused in ring 0)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: RV_ZICFILP_NEVER 	the module of the row is built without landing pads
+(kaslr: plain \((riscv64|aarch64|x86_64)\)|x86_64: TPM kernel stage canary \(no slide\))	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: KASLR_NEVER 	the canary image does not slide on purpose
+x86_64: isolation left out canary	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: X86_ISOLATE_KERNEL_NEVER 	the row leaves the isolation out on purpose
 ktest rcu canaries \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait under a SpinLock \(WaitQueue::wait_if\); holding RcuRead|violations=1 )	the row sleeps inside an RCU read section on purpose
 ktest masked exit canary \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait with interrupts off|violations=1 )	canary exit-irq-masked-canary leaves the trap's interrupt mask on through the exit hook, which lockdep reports
 ktest fair late unlink canary \((rv|arm|x86)\)	warn	refused a node held elsewhere	the canary provokes the refusal the judge fails every other row on

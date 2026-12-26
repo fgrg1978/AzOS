@@ -9,11 +9,9 @@ use crate::task::MAX_TASKS;
 /// `tid << 32 | (row + 1)`. Zero means none.
 static ROW: [AtomicU64; MAX_TASKS] = [const { AtomicU64::new(0) }; MAX_TASKS];
 
-#[inline]
+/// `tid` was seeded from `row`. Nothing for a task that is gone: the row its slot holds is the next one's.
 pub fn record_row(tid: u32, row: usize) {
-    if let Some(idx) = crate::idx_for_tid(tid) {
-        ROW[idx].store((tid as u64) << 32 | (row as u64 + 1), Ordering::Release);
-    }
+    let _ = crate::in_slot_of(tid, |idx| ROW[idx].store((tid as u64) << 32 | (row as u64 + 1), Ordering::Release));
 }
 
 #[inline]

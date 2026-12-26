@@ -737,6 +737,17 @@ mod host {
         if STATE.lock().iter().all(|s| s.is_none()) {
             return;
         }
+        #[cfg(any(feature = "usb-hid", feature = "usb-cdc-console"))]
+        {
+            use azos_usb::confirm::boot_limit;
+            let limit = STATE.lock().iter().enumerate().find_map(|(k, st)| {
+                let rows = admission(k, &st.as_ref()?.at);
+                boot_limit(azos_limits::USB_HID_CONFIRM, azos_limits::USB_HID_TRUST_NAMED, azos_limits::USB_HID_BOOT_MS, cfg!(feature = "usb-cdc-console"), &rows)
+            });
+            if let Some(limit) = limit {
+                kprintln!("[USB] {}", limit);
+            }
+        }
         #[cfg(feature = "usb-xhci-dbc")]
         super::dbc::start();
         #[cfg(feature = "usb-hid-ring3")]
@@ -854,7 +865,7 @@ mod host {
         rest.nap_ms(KClock.now_us(), azos_limits::USB_POLL_MS as u64, azos_limits::USB_WATCHDOG_MS as u64)
     }
 
-    /// Eject the mounted volume, and SYNCHRONIZE CACHE every other ready disk. All of it takes `USB_MSC_POWEROFF_MS` at most: a disk that does not answer is named and left. Runs on the task that asked, never on the `usb` task.
+    /// Eject the mounted volume, and SYNCHRONIZE CACHE every other disk in use. All of it takes `USB_MSC_POWEROFF_MS` at most: a disk that does not answer is named and left. Runs on the task that asked, never on the `usb` task.
     #[cfg(feature = "usb-storage")]
     pub(crate) fn storage_shutdown() {
         let disks = *DISKS.lock_irqsave();
@@ -868,7 +879,7 @@ mod host {
         // A data disk's flush was the request layer's. Side by side: a disk that says nothing takes no time from the others.
         let mut flushes = [None; DISKS_MAX];
         for (i, disk) in disks.iter().enumerate() {
-            flushes[i] = disk.filter(|d| holder != Some(i) && !stick::is_data(i) && d.ready()).map(|d| d.start_flush(azos_devif::block::OWNER_KERNEL));
+            flushes[i] = disk.filter(|_| holder != Some(i) && !stick::is_data(i)).and_then(|d| d.start_flush(azos_devif::block::OWNER_KERNEL));
         }
         #[cfg(feature = "usb-storage-volume")]
         stick::eject();
@@ -911,6 +922,8 @@ mod host {
         use azos_drv_block::data_disks;
         #[cfg(feature = "usb-storage-volume")]
         use azos_fs::usbvol;
+        #[cfg(feature = "usb-storage-volume")]
+        use azos_usb::class::msc::take_notes;
         use azos_usb::class::msc::Holder;
 
         use super::{Disk, DISKS, DISKS_MAX};
@@ -1016,6 +1029,7 @@ mod host {
             match usbvol::eject() {
                 Some(Ok(usbvol::Ejected::Clean)) => crate::kprintln!("[ORDERLY] usb volume: written back, marked clean, synchronize cache ok"),
                 Some(Ok(usbvol::Ejected::Dirty)) => crate::kprintln!("[ORDERLY] usb volume: written back, left dirty (lost clusters), synchronize cache ok"),
+                Some(Ok(usbvol::Ejected::Unchecked)) => crate::kprintln!("[ORDERLY] usb volume: its check was cut short, left as it was, synchronize cache ok"),
                 Some(Err(())) => azos_records::kwarn!("[ORDERLY] usb volume: eject FAILED (the stick may be left dirty)"),
                 None => {}
             }
@@ -1031,36 +1045,17 @@ mod host {
             }
         }
 
+        type Disks = [Option<&'static Disk>; DISKS_MAX];
+
         fn task(_arg: usize) {
-            let disks = *DISKS.lock_irqsave();
-            let mut holder = Holder::new();
+            let disks: Disks = *DISKS.lock_irqsave();
+            let holder = core::cell::RefCell::new(Holder::new());
             let tid = azos_sync::waitqueue::caller_tid();
             loop {
                 let what = PENDING.swap(0, Ordering::SeqCst);
-                // An unplug and a plug in the same look: the old stick goes first.
-                let (gone, ready) = (what >> 16, what & 0xffff);
-                for (i, disk) in disks.iter().enumerate().filter(|(i, _)| gone & 1 << i != 0 && is_data(*i)) {
-                    if let Some(disk) = disk {
-                        data_disks::device_gone(Bound::Usb(*disk));
-                    }
-                    DATA.fetch_and(!(1 << i), Ordering::AcqRel);
-                }
-                holder.turn(gone, 0, retire, |_| false);
-                let mut usable = 0;
-                for (i, disk) in disks.iter().enumerate().filter(|(i, _)| ready & 1 << i != 0) {
-                    // Only now: what is left of the old stick, and its volume's sectors, would reach the new one.
-                    let Some(disk) = disk.filter(|d| settled(i, d) && d.accept()) else { continue };
-                    usable |= 1 << i;
-                    if data_disks::room() && data_disks::add(Bound::Usb(disk)).is_ok() {
-                        DATA.fetch_or(1 << i, Ordering::AcqRel);
-                    }
-                }
-                holder.turn(0, usable, || (), |i| disks.get(i).copied().flatten().is_some_and(|d| mount(i, d)));
+                look(&disks, &mut holder.borrow_mut(), what);
                 #[cfg(feature = "usb-storage-volume")]
-                HOLDER.store(holder.disk().unwrap_or(usize::MAX), Ordering::Release);
-                for i in (0..DISKS_MAX).filter(|&i| usable & 1 << i != 0 && !is_data(i) && holder.disk() != Some(i)) {
-                    crate::kprintln!("[USB] disk {} is not used: {} is in use or not on it, and no partition has a name", i, at());
-                }
+                usbvol::check(&|| serve_beside(&disks, &holder));
                 if what == 0 {
                     // Until the `usb` task notes something. The re-check after listing keeps a note made just before from being slept through.
                     let until = azos_time::now()
@@ -1070,14 +1065,66 @@ mod host {
             }
         }
 
+        /// Between two requests of the volume's check: what happened to the other disks. `false`: the volume's own went, and all of it waits
+        /// for [`task`], so nothing is retired or mounted under the check.
+        #[cfg(feature = "usb-storage-volume")]
+        fn serve_beside(disks: &Disks, holder: &core::cell::RefCell<Holder>) -> bool {
+            let mut holder = holder.borrow_mut();
+            match take_notes(&PENDING, |what| holder.is_gone(what >> 16)) {
+                None => false,
+                Some(0) => true,
+                Some(what) => {
+                    look(disks, &mut holder, what);
+                    true
+                }
+            }
+        }
+
+        /// Serves `what` the `usb` task noted.
+        fn look(disks: &Disks, holder: &mut Holder, what: u32) {
+            // An unplug and a plug in the same look: the old stick goes first.
+            let (gone, ready) = (what >> 16, what & 0xffff);
+            for (i, disk) in disks.iter().enumerate().filter(|(i, _)| gone & 1 << i != 0 && is_data(*i)) {
+                if let Some(disk) = disk {
+                    data_disks::device_gone(Bound::Usb(*disk));
+                }
+                DATA.fetch_and(!(1 << i), Ordering::AcqRel);
+            }
+            holder.turn(gone, 0, retire, |_| false);
+            let (mut usable, mut unnamed) = (0, [None; DISKS_MAX]);
+            for (i, disk) in disks.iter().enumerate().filter(|(i, _)| ready & 1 << i != 0) {
+                // Only now: what is left of the old stick, and its volume's sectors, would reach the new one.
+                let Some(disk) = disk.filter(|d| settled(i, d) && d.accept()) else { continue };
+                usable |= 1 << i;
+                match data_disks::add_waiting(Bound::Usb(disk), LOOKS, look_later) {
+                    Ok(()) => { DATA.fetch_or(1 << i, Ordering::AcqRel); }
+                    Err(why) => unnamed[i] = Some(why),
+                }
+            }
+            holder.turn(0, usable, || (), |i| disks.get(i).copied().flatten().is_some_and(|d| mount(i, d)));
+            #[cfg(feature = "usb-storage-volume")]
+            HOLDER.store(holder.disk().unwrap_or(usize::MAX), Ordering::Release);
+            for (i, why) in unnamed.iter().enumerate().filter(|(i, _)| holder.disk() != Some(*i)) {
+                if let Some(why) = why {
+                    crate::kprintln!("[USB] disk {} is not used: {} is in use or not on it, and {}", i, at(), why);
+                }
+            }
+        }
+
+        /// Looks at what the stick that was there before still holds, 10 ms apart, before the new one is left alone.
+        const LOOKS: u32 = 200;
+
+        fn look_later() {
+            azos_syscall::sleep::sleep_ms(10);
+        }
+
         /// The commands of the stick that was there before have their answers. Another queue over the disk would take them.
         fn settled(i: usize, disk: &Disk) -> bool {
-            const LOOKS: u32 = 200;
             for _ in 0..LOOKS {
                 if disk.is_quiet() {
                     return true;
                 }
-                azos_syscall::sleep::sleep_ms(10);
+                look_later();
             }
             azos_records::kwarn!("[USB] disk {} is not used: a command of the last one there was never collected", i);
             false
@@ -1432,13 +1479,24 @@ mod host {
     #[cfg(feature = "usb-hid")]
     fn keyboard() -> (bool, bool) {
         let has = has_keyboard();
-        (has, !has && super::gate::can_ask())
+        (has, (!has || azos_caps::cap::degraded_active()) && super::gate::can_ask())
     }
 
     /// No driver takes a USB keyboard, so none is asked.
     #[cfg(not(feature = "usb-hid"))]
     fn keyboard() -> (bool, bool) {
         (true, false)
+    }
+
+    /// Why this machine has no place to show a code.
+    #[cfg(feature = "usb-hid")]
+    fn code_unshown() -> Option<&'static str> {
+        crate::boot::trusted_screen::why_not()
+    }
+
+    #[cfg(not(feature = "usb-hid"))]
+    fn code_unshown() -> Option<&'static str> {
+        None
     }
 
     /// A keyboard refused for want of a code that only the serial line showed waits for an administrator.
@@ -1468,8 +1526,13 @@ mod host {
         for d in st.usb.devices() {
             let began = LISTER.lock_irqsave().tell(st.usb.claim_of(d), d);
             if began {
-                kprintln!("[USB] {:04x}:{:04x} on root port {}{} waits for an administrator, no [usb.*] row names it: {} (usb/hc{}/dev{})",
-                    d.vid_pid() >> 16, d.vid_pid() & 0xffff, d.root_port, Beyond(k), azos_usb::listing::Functions::of(d), k, d.slot - 1);
+                let (note, why) = match (azos_caps::cap::degraded_active(), code_unshown()) {
+                    (false, _) => ("", ""),
+                    (true, None) => ("; the machine is contained, so no yes counts: only a keyboard is let in, by the code typed on it", ""),
+                    (true, Some(why)) => ("; the machine is contained, so no yes counts, and no keyboard is let in for want of a code: ", why),
+                };
+                kprintln!("[USB] {:04x}:{:04x} on root port {}{} waits for an administrator, no [usb.*] row names it: {} (usb/hc{}/dev{}){}{}",
+                    d.vid_pid() >> 16, d.vid_pid() & 0xffff, d.root_port, Beyond(k), azos_usb::listing::Functions::of(d), k, d.slot - 1, note, why);
             }
         }
     }
@@ -1481,17 +1544,25 @@ mod host {
         if refused > seen && seen < REFUSED_LOGGED_MAX {
             match st.usb.last_refusal() {
                 Some(r) => kprintln!(
-                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: no [usb.*] row admits it (decision record usb-authorize{})",
+                    "[USB] admission refused an interface: {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}: {} (decision record usb-authorize{})",
                     r.vid_pid >> 16,
                     r.vid_pid & 0xffff,
                     r.triple >> 16,
                     (r.triple >> 8) & 0xff,
                     r.triple & 0xff,
                     r.root_port,
+                    if r.reason == azos_usb::admit::Reason::Contained { "the machine is contained and takes only a keyboard until that ends" } else { "no [usb.*] row admits it" },
                     if r.receipt == 0 { ", not stored" } else { "" }
                 ),
                 None => kprintln!("[USB] admission refused an interface: no [usb.*] row admits it (decision record usb-authorize)"),
             }
+        }
+    }
+
+    fn tell_undriven(k: usize, st: &mut State) {
+        while let Some(u) = st.usb.take_undriven() {
+            kprintln!("[USB] {:04x}:{:04x} class {:02x}:{:02x}:{:02x} on root port {}{}: no driver takes it",
+                u.vid_pid >> 16, u.vid_pid & 0xffff, u.triple >> 16, (u.triple >> 8) & 0xff, u.triple & 0xff, u.root_port, Beyond(k));
         }
     }
 
@@ -1588,8 +1659,10 @@ mod host {
         if let Some(c) = smsc_class.as_mut() {
             let _ = reg.register(8, Smsc95xx::<'static, KMem, KClock>::rule(), c);
         }
+        let contained = azos_caps::cap::degraded_active() && !canary!("usb-contained-unsaid");
         for (k, st) in g.iter_mut().enumerate() {
             let Some(st) = st else { continue };
+            st.usb.set_contained(contained);
             #[cfg(not(feature = "usb-xhci"))]
             let _ = (k, ran_out);
             #[cfg(feature = "usb-xhci")]
@@ -1637,6 +1710,7 @@ mod host {
         for (k, st) in g.iter_mut().enumerate() {
             if let Some(st) = st {
                 tell_events(k, st);
+                tell_undriven(k, st);
             }
         }
         if azos_limits::USB_APPROVE {

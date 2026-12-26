@@ -103,6 +103,9 @@ pub fn run(t: &mut Tap) {
     shares_back();
     let code = run_child(b"sched", b"dlspin", RT_CHILD_MS);
     t.check(b"a deadline thread that never sleeps is off the cpu once its budget is gone", code == 0, code);
+    shares_back();
+    let code = run_child(b"sched", b"debt", RT_CHILD_MS);
+    t.check(b"the share of an rt thread that spent its budget and ended is Busy, and free within a period", code == 0, code);
     no_warrant(t);
     for order in &ORDERS {
         exit_order(t, order);
@@ -121,6 +124,7 @@ pub fn child(mode: &[u8]) {
         b"rtfill" => sys::exit(rt_fill()),
         b"overrun" => sys::exit(overrun_child()),
         b"dlspin" => sys::exit(dlspin_child()),
+        b"debt" => sys::exit(debt_child()),
         b"norights" => sys::exit(norights()),
         b"leadexit" => lead(true),
         b"leadlast" => lead(false),
@@ -447,6 +451,20 @@ extern "C" fn holder(_: u64, _: u64, i: u64) -> ! {
     sys::thread_exit(0)
 }
 
+/// Asks for the band once: `OVER_IN`, or the refusal word.
+fn ask(budget_ns: u64, period_ns: u64) -> u64 {
+    let warrant = CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord);
+    warrant.map_or(sys::E_INVAL as u64, |w| rt(BAND_LEVEL, budget_ns, period_ns, w).map_or_else(|e| e.word() as u64, |()| OVER_IN))
+}
+
+/// A holder on every CPU but one. How many, or `None` if one is missing.
+fn fill_but_one() -> Option<usize> {
+    let holders = online().min(RT_MAX) - 1;
+    let started = (0..holders).take_while(|&i| start(i, holder, i as u64).is_ok()).count();
+    let booked = || RT_SAID[..holders].iter().all(|s| s.load(O::Acquire) == SAID_RT);
+    (started == holders && until(WAIT_MS, booked)).then_some(holders)
+}
+
 /// Asks once, then spins with no call that sleeps. The second waits awake while the first holds the free CPU, so it runs on
 /// a booked one and its admission moves it.
 extern "C" fn overrunner(_: u64, _: u64, i: u64) -> ! {
@@ -455,8 +473,7 @@ extern "C" fn overrunner(_: u64, _: u64, i: u64) -> ! {
     while i == 1 && OVER[0].load(O::Acquire) <= OVER_IN && !d.expired() {
         core::hint::spin_loop();
     }
-    let warrant = CapRef::<Endpoint>::from_raw(RT_WARRANT.load(O::Acquire) as sys::HandleWord);
-    let asked = warrant.map_or(sys::E_INVAL as u64, |w| rt(BAND_LEVEL, BUDGET_NS, PERIOD_NS, w).map_or_else(|e| e.word() as u64, |()| OVER_IN));
+    let asked = ask(BUDGET_NS, PERIOD_NS);
     OVER[i].store(asked, O::Release);
     if asked == OVER_IN {
         spin_until(now_ns().saturating_add(OVERRUN_NS));
@@ -468,13 +485,8 @@ extern "C" fn overrunner(_: u64, _: u64, i: u64) -> ! {
 /// 0 when both overrunners were admitted at their first call and demoted; else which part failed.
 fn overrun_child() -> i32 {
     let Some(warrant) = time_warrant() else { return 0x51 };
-    let holders = online().min(RT_MAX) - 1;
     RT_WARRANT.store(warrant.raw() as u64, O::Release);
-    let started = (0..holders).take_while(|&i| start(i, holder, i as u64).is_ok()).count();
-    let booked = || RT_SAID[..holders].iter().all(|s| s.load(O::Acquire) == SAID_RT);
-    if started != holders || !until(WAIT_MS, booked) {
-        return 0x52;
-    }
+    let Some(holders) = fill_but_one() else { return 0x52 };
     for i in 0..OVER.len() {
         if start(holders + i, overrunner, i as u64).is_err() || !until(WAIT_MS, || OVER[0].load(O::Acquire) != 0) {
             return 0x53;
@@ -529,6 +541,102 @@ fn dlspin_child() -> i32 {
         OVER_KEPT => 0x63,
         _ => 0x64,
     }
+}
+
+// A thread that spends its budget and ends, and the next one that wants its share.
+
+/// The density of a holder, so the one free CPU has room for one of them. The spender leaves after five sixths of its budget: its share is
+/// free when it would have run as long at its rate, `DEBT_SPIN_NS * 5 / 3` after its admission.
+const DEBT_PERIOD_NS: u64 = 500_000_000;
+const DEBT_BUDGET_NS: u64 = 300_000_000;
+const DEBT_SPIN_NS: u64 = 250_000_000;
+/// From the spender's end the share is still booked for at least this long, if the spender was not held up.
+const DEBT_SURE_NS: u64 = 100_000_000;
+const DEBT_HELD_UP_NS: u64 = DEBT_SPIN_NS + 20_000_000;
+const DEBT_LOOK_NS: u64 = 5_000_000;
+const DEBT_ROUNDS: usize = 4;
+
+static SPENT_FROM: AtomicU64 = AtomicU64::new(0);
+static SPENT_TO: AtomicU64 = AtomicU64::new(0);
+/// When the heir's first answer was in, when it last asked and was refused, when it was admitted: 0 for never.
+static HEIR_FIRST: AtomicU64 = AtomicU64::new(0);
+static HEIR_REFUSED: AtomicU64 = AtomicU64::new(0);
+static HEIR_IN: AtomicU64 = AtomicU64::new(0);
+
+/// What it was told is in `OVER[0]`.
+extern "C" fn spender(_: u64, _: u64, _: u64) -> ! {
+    SPENT_FROM.store(now_ns(), O::Release);
+    let said = ask(DEBT_BUDGET_NS, DEBT_PERIOD_NS);
+    if said == OVER_IN {
+        spin_until(now_ns().saturating_add(DEBT_SPIN_NS));
+    }
+    OVER[0].store(said, O::Release);
+    SPENT_TO.store(now_ns(), O::Release);
+    sys::thread_exit(0)
+}
+
+/// Asks until it is admitted or told anything but `Busy`, which is in `OVER[1]`.
+extern "C" fn heir(_: u64, _: u64, _: u64) -> ! {
+    let d = Deadline::in_ms(WAIT_MS);
+    loop {
+        let from = now_ns();
+        let said = ask(DEBT_BUDGET_NS, DEBT_PERIOD_NS);
+        let to = now_ns();
+        if HEIR_FIRST.load(O::Relaxed) == 0 {
+            HEIR_FIRST.store(to, O::Release);
+        }
+        if said != SchedError::Busy.word() as u64 || d.expired() {
+            HEIR_IN.store(if said == OVER_IN { to } else { 0 }, O::Release);
+            OVER[1].store(said, O::Release);
+            sys::thread_exit(0);
+        }
+        HEIR_REFUSED.store(from, O::Release);
+        let _ = sys::time::sleep_for(DEBT_LOOK_NS);
+    }
+}
+
+/// One spender and its heir on the free CPU, from pool slot `at`. `None` when either came too late to tell: the clock ran on while this
+/// machine did not. 0, or which part failed.
+fn debt_round(at: usize) -> Option<i32> {
+    for w in [&SPENT_FROM, &SPENT_TO, &HEIR_FIRST, &HEIR_REFUSED, &HEIR_IN, &OVER[0], &OVER[1]] {
+        w.store(0, O::Release);
+    }
+    if start(at, spender, 0).is_err() || !join(at, WAIT_MS) || OVER[0].load(O::Acquire) != OVER_IN {
+        return Some(0x73);
+    }
+    if start(at + 1, heir, 0).is_err() || !join(at + 1, 2 * WAIT_MS) {
+        return Some(0x74);
+    }
+    let (from, to) = (SPENT_FROM.load(O::Acquire), SPENT_TO.load(O::Acquire));
+    let (first, refused, admitted) = (HEIR_FIRST.load(O::Acquire), HEIR_REFUSED.load(O::Acquire), HEIR_IN.load(O::Acquire));
+    if admitted == 0 {
+        return Some(0x75);
+    }
+    if refused > to.saturating_add(DEBT_PERIOD_NS + DEBT_SURE_NS) {
+        return Some(0x76);
+    }
+    if to.saturating_sub(from) > DEBT_HELD_UP_NS || first > to.saturating_add(DEBT_SURE_NS) {
+        return None;
+    }
+    Some(if admitted < to.saturating_add(DEBT_SURE_NS) { 0x77 } else { 0 })
+}
+
+/// 0 when the heir was refused while the spender's share was still booked and admitted within a period; else which part failed, `0x78` when
+/// no round could tell.
+fn debt_child() -> i32 {
+    let Some(warrant) = time_warrant() else { return 0x71 };
+    RT_WARRANT.store(warrant.raw() as u64, O::Release);
+    let Some(holders) = fill_but_one() else { return 0x72 };
+    let mut code = 0x78;
+    for _ in 0..DEBT_ROUNDS {
+        if let Some(said) = debt_round(holders) {
+            code = said;
+            break;
+        }
+        let _ = sys::time::sleep_for(2 * DEBT_PERIOD_NS);
+    }
+    RT_GATE.store(1, O::Release);
+    code
 }
 
 // A class change without the warrant.

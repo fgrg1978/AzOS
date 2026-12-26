@@ -204,6 +204,37 @@ fn an_unreachable_device_is_reported_once() {
     assert_eq!(look(&mut t, Class::Monitor, &mut sim, Preset::Endurance), vec![Change::Applied(15_000)]);
 }
 
+/// With every driver hung, what cannot wait still runs between them, before each device is asked.
+/// Mutant `power-key-once-a-pass`.
+#[test]
+fn urgent_work_runs_before_each_device() {
+    let hung = || {
+        let mut s = Sim::new();
+        s.up = false;
+        Some(s)
+    };
+    let mut devs = [hung(), None, hung(), hung()];
+    let mut tracked = [Tracked::new(); 4];
+    let order = RefCell::new(Vec::new());
+    devices::poll_all(&mut devs, &mut tracked, &mut |_| order.borrow_mut().push("key"), |_, dev, t| {
+        t.poll(dev, 5_000, &mut |c| assert_eq!(c, Change::Unreachable));
+        order.borrow_mut().push("driver");
+    });
+    assert_eq!(*order.borrow(), ["key", "driver", "key", "driver", "key", "driver"]);
+}
+
+/// A wait has an end on a machine whose shared page gives no clock too: the call's is asked, and only then.
+/// Mutants `power-clock-no-call`, `power-answer-at-once`.
+#[test]
+fn a_wait_ends_without_the_page_clock() {
+    let limit = ms(devices::ANSWER_MS);
+    assert!(limit > 0);
+    let by = |page, call: fn() -> u64| devices::answer_by(devices::now_ns(page, call));
+    assert_eq!(by(ms(7), || panic!("the page has a clock")), ms(7) + limit);
+    assert_eq!(by(0, || ms(9)), ms(9) + limit);
+    assert_ne!(by(0, || 0), 0, "no clock at all is no wait for ever");
+}
+
 /// A backwards record counter reveals that the driver restarted and its timeout must be applied again.
 /// Canary: keeping `applied_ms` across restart leaves the device at 0.
 #[test]

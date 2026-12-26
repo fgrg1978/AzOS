@@ -90,6 +90,8 @@ pub enum BootTrustReason {
     PayloadSizeMismatch,
     /// Signature does not hold over the image.
     SignatureInvalid,
+    /// An ordinary kernel in the recovery slot, or a recovery one in an ordinary slot.
+    WrongRole,
     /// Signature holds, but the version or epoch is below a floor. An older image was restored.
     BelowFloor,
     /// The loader omitted the required slot, so the boot gate cannot identify the running image.
@@ -110,6 +112,7 @@ impl BootTrustReason {
             BootTrustReason::PayloadSizeMismatch  =>
                 "image size on disk does not match the signed manifest's payload_size",
             BootTrustReason::SignatureInvalid     => "signature invalid for image contents",
+            BootTrustReason::WrongRole            => "signed for the other role (recovery, or an ordinary slot)",
             BootTrustReason::BelowFloor           => "signed version or epoch below the anti-rollback floor",
             BootTrustReason::LoaderSlot           => "the loader did not report the required boot slot",
         }
@@ -173,10 +176,7 @@ pub fn secure_boot_verify_slot(slot: u8) -> BootTrust {
 /// [`secure_boot_verify_slot`] plus the reason for the console.
 #[must_use]
 pub fn secure_boot_verify_slot_detailed(slot: u8) -> (BootTrust, BootTrustReason) {
-    let (t, r, _fw) = secure_boot_verify_image_detailed_ex(
-        secure_boot_bin_path(slot),
-        secure_boot_sig_path(slot),
-    );
+    let (t, r, _fw) = verify_image(slot, secure_boot_bin_path(slot));
     (t, r)
 }
 
@@ -187,7 +187,7 @@ pub fn secure_boot_verify_slot_floored(
     slot: u8,
     meta: &crate::BootMeta,
 ) -> (BootTrust, BootTrustReason, Option<crate::pure::BootFloorRefusal>) {
-    let (t, r, fw) = verify_signed_image(secure_boot_sig_path(slot), || {
+    let (t, r, fw) = verify_signed_image(slot, || {
         #[cfg(feature = "boot-slots")]
         if let Some(image) = crate::slots::take_boot_set_image(slot) {
             return Some(image);
@@ -213,34 +213,18 @@ pub fn secure_boot_verify_slot_floored(
 /// The third value is the manifest `fw_version`. The wire header's version is whatever the sender typed.
 #[must_use]
 pub fn secure_boot_verify_staged_detailed(slot: u8) -> (BootTrust, BootTrustReason, u32) {
-    secure_boot_verify_image_detailed_ex(
-        secure_boot_tmp_path(slot),
-        secure_boot_sig_path(slot),
-    )
+    verify_image(slot, secure_boot_tmp_path(slot))
 }
 
-/// Signature of `bin_path` under `sig_path`, without the authenticated version.
-#[must_use]
-pub fn secure_boot_verify_image_detailed(
-    bin_path: &[u8],
-    sig_path: &[u8],
-) -> (BootTrust, BootTrustReason) {
-    let (t, r, _fw) = secure_boot_verify_image_detailed_ex(bin_path, sig_path);
-    (t, r)
-}
-
-/// Both paths are root-relative. The third value is the manifest `fw_version`, or 0 unless `Verified`.
+/// `bin_path` as `slot`'s image. The third value is the manifest `fw_version`, or 0 unless `Verified`.
 /// Length is measured while hashing and checked against the signed `payload_size`, not a size from BOOTMETA.
 #[must_use]
-fn secure_boot_verify_image_detailed_ex(
-    bin_path: &[u8],
-    sig_path: &[u8],
-) -> (BootTrust, BootTrustReason, u32) {
-    verify_signed_image(sig_path, || hash_image_file(bin_path))
+fn verify_image(slot: u8, bin_path: &[u8]) -> (BootTrust, BootTrustReason, u32) {
+    verify_signed_image(slot, || hash_image_file(bin_path))
 }
 
 fn verify_signed_image(
-    sig_path: &[u8],
+    slot: u8,
     image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
 ) -> (BootTrust, BootTrustReason, u32) {
     // All-zero key: nothing to check against.
@@ -250,8 +234,8 @@ fn verify_signed_image(
 
     let mut sig_buf = [0u8; SECURE_BOOT_SIG_FILE_MAX];
     // Padding may follow the `RSIG`.
-    match crate::pure::ota_sidecar_read(crate::root_file::read_root_file(sig_path, &mut sig_buf)) {
-        SidecarFile::Bytes(n) => verify_sidecar(&sig_buf[..n], image),
+    match crate::pure::ota_sidecar_read(crate::root_file::read_root_file(secure_boot_sig_path(slot), &mut sig_buf)) {
+        SidecarFile::Bytes(n) => verify_sidecar(slot, &sig_buf[..n], image),
         SidecarFile::Absent => (BootTrust::Unverified, BootTrustReason::SignatureAbsent, 0),
         SidecarFile::Unreadable => (BootTrust::Failed, BootTrustReason::SignatureUnreadable, 0),
     }
@@ -259,14 +243,19 @@ fn verify_signed_image(
 
 /// Shape, then signer, then length, then the signature. The signer id is compared in constant time.
 /// A byte-wise compare would leak the trusted key's id.
-fn verify_sidecar(sig: &[u8], image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>) -> (BootTrust, BootTrustReason, u32) {
+fn verify_sidecar(
+    slot: u8,
+    sig: &[u8],
+    image: impl FnOnce() -> Option<(azos_crypto::sha256::Digest, u32)>,
+) -> (BootTrust, BootTrustReason, u32) {
     use crate::pure::{ota_sidecar_verdict, SidecarVerdict};
-    match ota_sidecar_verdict(sig, &crate::trusted_keys(), image) {
+    match ota_sidecar_verdict(slot, sig, &crate::trusted_keys(), image) {
         SidecarVerdict::Verified(fw) => (BootTrust::Verified, BootTrustReason::Verified, fw),
         SidecarVerdict::Malformed => (BootTrust::Failed, BootTrustReason::SignatureMalformed, 0),
         SidecarVerdict::KeyMismatch => (BootTrust::Failed, BootTrustReason::PubkeyMismatch, 0),
         SidecarVerdict::ImageUnreadable => (BootTrust::Failed, BootTrustReason::ImageUnreadable, 0),
         SidecarVerdict::SizeMismatch => (BootTrust::Failed, BootTrustReason::PayloadSizeMismatch, 0),
+        SidecarVerdict::OtherRole => (BootTrust::Failed, BootTrustReason::WrongRole, 0),
         SidecarVerdict::Invalid => (BootTrust::Failed, BootTrustReason::SignatureInvalid, 0),
     }
 }
@@ -277,7 +266,7 @@ pub fn secure_boot_verify_staged_with_sidecar(slot: u8, sig: &[u8]) -> (BootTrus
     if azos_crypto::sig::TrustedKeys::is_empty(&crate::trusted_keys()) {
         return (BootTrust::Unverified, BootTrustReason::NoTrustedKey, 0);
     }
-    verify_sidecar(sig, || hash_image_file(secure_boot_tmp_path(slot)))
+    verify_sidecar(slot, sig, || hash_image_file(secure_boot_tmp_path(slot)))
 }
 
 /// Other slots, so a bad one is not selected. `None` for the active slot and when the key is all zeros.
@@ -295,10 +284,7 @@ pub fn secure_boot_verify_other_slots(
         if slot == active_slot {
             continue;
         }
-        *entry = Some(secure_boot_verify_image_detailed(
-            secure_boot_bin_path(slot),
-            secure_boot_sig_path(slot),
-        ));
+        *entry = Some(secure_boot_verify_slot_detailed(slot));
     }
     out
 }
@@ -327,10 +313,7 @@ pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
         return RecoverySteer::AlreadyRecovery;
     }
 
-    let (trust, reason) = secure_boot_verify_image_detailed(
-        SECURE_BOOT_BIN_PATH_R,
-        SECURE_BOOT_SIG_PATH_R,
-    );
+    let (trust, reason) = secure_boot_verify_slot_detailed(crate::SLOT_R);
     if trust != BootTrust::Verified {
         return RecoverySteer::RecoveryUnverified(reason);
     }
@@ -346,7 +329,7 @@ pub fn secure_boot_steer_to_recovery(active_slot: u8) -> RecoverySteer {
 #[cfg(feature = "boot-slots")]
 #[must_use]
 pub fn secure_boot_recovery_fw_version() -> Option<u32> {
-    let (trust, _, fw) = secure_boot_verify_image_detailed_ex(SECURE_BOOT_BIN_PATH_R, SECURE_BOOT_SIG_PATH_R);
+    let (trust, _, fw) = verify_image(crate::SLOT_R, SECURE_BOOT_BIN_PATH_R);
     (trust == BootTrust::Verified).then_some(fw)
 }
 

@@ -10,9 +10,8 @@ pub mod futex;
 pub mod identity;
 pub mod page;
 pub mod pipe_end;
-mod program;
 pub mod startup;
 pub mod trap;
 
-pub use checked::{invoke_args, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
-pub use trap::{invoke, invoke_desc, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies, trap};
+pub use checked::{invoke_args, invoke_desc_values, invoke_name, invoke_reads, invoke_values, invoke_writes, Name};
+pub use trap::{invoke, syscall0, syscall1, syscall2, syscall3, syscall4, syscall5, syscall6, syscall_replies, trap};

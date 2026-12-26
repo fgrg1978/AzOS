@@ -45,7 +45,8 @@ pub const POWER_ID: u32 = 0x504F_5752;
 #[azos_interface(id = 0x504F_5752, level = 2)]
 pub trait Power {
     /// Orderly power-off. Does not return when served. Needs `WRITE`. `REFUSED`
-    /// while a vehicle is armed for flight: nothing was started, land it first.
+    /// while a vehicle is armed for flight (land it first), or when the envelope of
+    /// the data the caller works on is tighter than `full`: nothing was started.
     ///
     /// `#[once_only]`: a power-off cannot be undone and a lost answer is the
     /// normal case (the machine is gone), so no layer ever sends it twice; the
@@ -55,7 +56,7 @@ pub trait Power {
     #[budget_us = 1_000]
     fn shutdown(&mut self) -> Out<()>;
     /// Orderly reboot. Does not return when served. Needs `WRITE`. `#[once_only]`
-    /// for the reason of `shutdown`, and `REFUSED` for the same one.
+    /// for the reason of `shutdown`, and `REFUSED` for the same two.
     #[once_only]
     #[on_failure(escalate)]
     #[budget_us = 1_000]

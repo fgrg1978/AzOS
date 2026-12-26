@@ -963,6 +963,7 @@ fn plan(t: &Topology<'static>, first_package_row: usize) -> Vec<tree::Row<'stati
             path: b"",
             lazy: r.lazy,
             deferred: r.install == azos_topology::types::InstallMode::Deferred,
+            unneeded: false,
         })
         .collect()
 }

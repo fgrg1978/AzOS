@@ -409,6 +409,57 @@ fn disk_identity_fields() {
     assert_eq!(namespace_ids(&id), ([7; 16], [9; 8]));
 }
 
+/// Mutants `nvme-identity-serial-alone`, `nvme-identity-any-serial`.
+#[test]
+fn identity_is_all_of_it() {
+    let mut page = [0u8; 4096];
+    page[0..8].copy_from_slice(&0x2_0000u64.to_le_bytes());
+    page[128..132].copy_from_slice(&(9u32 << 16).to_le_bytes());
+    page[132..136].copy_from_slice(&(12u32 << 16).to_le_bytes());
+    let of = |serial: &[u8; 20], page: &[u8; 4096]| Identity::of(*serial, namespace_ids(page), decode_namespace(page));
+    let was = of(b"S5XX1234            ", &page);
+    assert_eq!(was, of(b"S5XX1234            ", &page));
+    assert_ne!(was, of(b"S5XX1235            ", &page));
+    // The size, the format, the NGUID and the EUI-64.
+    for at in [0, 26, 104, 120] {
+        let mut other = page;
+        other[at] ^= 1;
+        assert_ne!(was, of(b"S5XX1234            ", &other), "byte {at}");
+    }
+}
+
+/// What a reset reads again is enough for the last of the 64 formats.
+#[test]
+fn identity_fits_its_bytes() {
+    let mut page = [0u8; 4096];
+    page[26] = 0b0110_1111;
+    page[380..384].copy_from_slice(&(12u32 << 16).to_le_bytes());
+    let head: [u8; IDENTITY_BYTES] = core::array::from_fn(|i| page[i]);
+    assert_eq!(decode_namespace(&head), decode_namespace(&page));
+    assert_eq!(decode_namespace(&head).lba_shift, 12);
+}
+
+/// Every field comes from one copy of the page: the controller can write the page again while it is decoded.
+#[test]
+fn identify_answer_is_a_copy() {
+    let src = include_str!("../../../../crates/drivers/block/src/nvme.rs");
+    let identify = &src[src.find("fn identify<").expect("identify")..src.find("fn same_disk(").expect("same_disk")];
+    assert!(identify.contains("copy_nonoverlapping(va as *const u8, out.as_mut_ptr(), N)"));
+    assert!(!identify.contains("&*("));
+    assert_eq!(src.matches("proto::namespace_ids(").count(), 2, "once at bring-up, once after a reset");
+    assert_eq!(src.matches("proto::decode_namespace(").count(), 2);
+}
+
+/// After a reset the disk is looked at before it has a queue for the commands that wait.
+/// Mutant `nvme-reset-any-disk`.
+#[test]
+fn reset_looks_which_disk() {
+    let src = include_str!("../../../../crates/drivers/block/src/nvme.rs");
+    let again = &src[src.find("fn bring_up_again(").expect("the reset")..];
+    let at = |what: &str| again.find(what).unwrap_or_else(|| panic!("no {what}"));
+    assert!(at("wait_ready(a.bar, true,") < at("if !a.same_disk()? {") && at("if !a.same_disk()? {") < at("proto::create_io_cq("));
+}
+
 #[test]
 fn namespace_uses_formatted_lbaf() {
     let mut id = [0u8; 4096];

@@ -42,7 +42,7 @@ pub mod msi_bind;
 pub mod irq_shared;
 
 // `memobj` names `crate::pmm` and `crate::cow`. Those are the shim's.
-pub use azos_mm::{addr, aspace, cow, pager, pmm, slot};
+pub use azos_mm::{addr, aspace, cow, frame, pager, pmm, slot};
 #[path = "../../../../crates/core/mm/src/memobj.rs"]
 pub mod memobj_core;
 #[path = "../../../../crates/core/ipc/src/memobj_cap.rs"]
@@ -58,6 +58,10 @@ mod endpoint_group;
 mod move_undo;
 #[cfg(test)]
 mod refcount_wrap;
+#[cfg(all(test, feature = "driver-swap"))]
+mod swap_bill;
+#[cfg(all(test, feature = "driver-swap"))]
+mod swap_handles;
 
 #[path = "../../../../crates/core/sched/src/futex_table.rs"]
 pub mod futex_table;

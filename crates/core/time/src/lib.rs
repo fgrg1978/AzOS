@@ -8,7 +8,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 4;
+pub const API_LEVEL: u16 = 5;
 
 use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Interrupts};
@@ -18,6 +18,7 @@ pub mod awake;
 pub mod nohz;
 pub mod source;
 pub mod timer_arm;
+pub mod watchdog;
 
 /// PLL/FLL on the wall-clock offset. No hardware.
 pub mod clockdisc;
@@ -303,14 +304,20 @@ pub fn arm_if_earlier(deadline: u64) -> bool {
     wrote
 }
 
-/// From the timer interrupt: program an absolute instant and record it. If the tick may stop, arm
-/// [`stop_bound`] from now instead of `next`.
+/// The one busy-tick instant: the earlier of `nearest` and one period after `from`, saturating.
 #[inline]
-pub fn program_at(_hart: u32, next: u64) {
+fn busy_event(from: u64, nearest: Option<u64>) -> u64 {
+    timer_arm::next_event(from, nearest, timer_arm::Cap::Busy, tick_period(), 0, 0)
+}
+
+/// From the timer interrupt: the next periodic tick, one period after `from`, the instant the interrupt read. If the
+/// tick may stop, arm [`stop_bound`] from now instead.
+#[inline]
+pub fn set_next_tick_from(from: u64) {
     if stop_wanted() {
         program(now().saturating_add(stop_bound()), true, true);
     } else {
-        program(next, false, true);
+        program(busy_event(from, None), false, true);
     }
 }
 
@@ -389,32 +396,28 @@ pub fn tick_restart() {
     // wake can move this task between those steps.
     let prev = ARCH.disable_all();
     if tick_stopped() {
-        let period_end = now().saturating_add(tick_period());
         let held = programmed();
-        program(if held != timer_arm::NOT_ARMED && held < period_end { held } else { period_end }, false, false);
+        program(busy_event(now(), (held != timer_arm::NOT_ARMED).then_some(held)), false, false);
     }
     ARCH.restore(prev);
 }
 
 /// Arm the next periodic tick at [`sched_hz_get`] (default 100 Hz).
-pub fn set_next_tick(_hart: u32) {
-    program(now() + tick_period(), false, false);
+pub fn set_next_tick() {
+    program(busy_event(now(), None), false, false);
 }
 
 /// From the timer interrupt: the earlier of `nearest_deadline` (`azos_sched::nearest_timer_deadline()`,
 /// a `WaitReason::Timer`; `None` is the periodic tick) and one period.
 /// Where the tick may stop, that clamp is [`stop_bound`].
-pub fn set_next_tick_smart(_hart: u32, nearest_deadline: Option<u64>) {
+pub fn set_next_tick_smart(nearest_deadline: Option<u64>) {
     if stop_wanted() {
         program(timer_arm::next_event(
             now(), nearest_deadline, timer_arm::Cap::IdleKeepalive,
             tick_period(), stop_bound(), 0,
         ), true, true);
     } else {
-        program(timer_arm::next_event(
-            now(), nearest_deadline, timer_arm::Cap::Busy,
-            tick_period(), 0, 0,
-        ), false, true);
+        program(busy_event(now(), nearest_deadline), false, true);
     }
 }
 
@@ -427,24 +430,30 @@ fn idle_keepalive_ticks() -> Option<u64> {
         .map(|us| TIMER_FREQ.saturating_mul(us) / 1_000_000)
 }
 
-/// Armed watchdog timeout in ms, 0 if none. The driver publishes it
-/// ([`set_watchdog_armed_ms`]); idle hart 0 sizes its keepalive from it.
-static WATCHDOG_ARMED_MS: AtomicU32 = AtomicU32::new(0);
+/// [`watchdog::Armed::word`] of the watchdog in force. The driver publishes it
+/// ([`set_watchdog`]); idle hart 0 sizes its keepalive from its timeout.
+static WATCHDOG: AtomicU64 = AtomicU64::new(0);
 
 /// A console residual is stranded (a budget-limited release with no later
 /// writer). An idle hart must not sleep out to its ceiling.
 static CONSOLE_STRANDED: AtomicBool = AtomicBool::new(false);
 
-/// Armed watchdog timeout, milliseconds. 0 means disarmed.
+/// The watchdog in force; [`watchdog::Armed::None`] when disarmed.
 #[inline]
-pub fn set_watchdog_armed_ms(ms: u32) {
-    WATCHDOG_ARMED_MS.store(ms, Ordering::Release);
+pub fn set_watchdog(armed: watchdog::Armed) {
+    WATCHDOG.store(armed.word(), Ordering::Release);
+}
+
+/// The watchdog in force, as the boot line and the power view tell it.
+#[inline]
+pub fn watchdog() -> watchdog::Armed {
+    watchdog::Armed::from_word(WATCHDOG.load(Ordering::Acquire))
 }
 
 /// Armed watchdog timeout in ms. 0 means none is armed.
 #[inline]
 pub fn watchdog_armed_ms() -> u32 {
-    WATCHDOG_ARMED_MS.load(Ordering::Acquire)
+    watchdog().ms()
 }
 
 /// Publish whether the console still holds a stranded residual.

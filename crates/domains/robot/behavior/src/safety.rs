@@ -193,9 +193,48 @@ pub fn cmd_low_confidence() -> bool {
     CMD_LOW_CONF.load(Ordering::Acquire)
 }
 
+#[cfg(any(test, feature = "thermal"))]
+static THERMAL_LEVEL: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(any(test, feature = "thermal"))]
+static HEAT_LASTS: AtomicBool = AtomicBool::new(false);
+
+/// The level the board's thermal watch asks for: the stricter of it and the ordered one stands, and neither clears the other. `lasts`: the heat is no single wrong read, and lands a drone.
+#[cfg(any(test, feature = "thermal"))]
+pub fn set_thermal_level(level: u8, lasts: bool) {
+    THERMAL_LEVEL.store(level, Ordering::Release);
+    HEAT_LASTS.store(lasts, Ordering::Release);
+}
+
+/// The one heat that lands a drone in the air. The rest bars the arm and slows a ground robot.
+#[cfg(any(test, feature = "thermal"))]
+pub(crate) fn heat_lasts() -> bool {
+    HEAT_LASTS.load(Ordering::Acquire)
+}
+
+#[cfg(not(any(test, feature = "thermal")))]
+pub(crate) const fn heat_lasts() -> bool {
+    false
+}
+
+#[cfg(any(test, feature = "thermal"))]
+fn thermal_level() -> u8 {
+    THERMAL_LEVEL.load(Ordering::Acquire)
+}
+
+#[cfg(not(any(test, feature = "thermal")))]
+const fn thermal_level() -> u8 {
+    0
+}
+
+/// The level the operator or a program ordered.
+pub(crate) fn ordered_degrade_level() -> u8 {
+    azos_caps::cap::degrade_level()
+}
+
 /// The degrade level that stands now.
 pub fn standing_degrade_level() -> u8 {
-    azos_caps::cap::degrade_level()
+    ordered_degrade_level().max(thermal_level())
 }
 
 // REQ-008

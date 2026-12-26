@@ -3,7 +3,7 @@
 //! Plan the kernel publishes for this manager (`components/` and `scratch/`
 //! of the view its row grants, `MemObj inspect.components`), read into tables.
 
-use azos_inspect_lib::{str_in, u64_in, Error, NodeId, Reader, Str, Value};
+use azos_inspect_lib::{str_in, u64_in, Error, NodeId, Reader, RowStart, Str, Value};
 
 use azos_abi::call_error::FsError;
 
@@ -26,6 +26,8 @@ pub struct PlanRow {
     pub deferred: bool,
     /// The kernel can start it.
     pub start: bool,
+    /// It has nothing to do on this boot.
+    pub unneeded: bool,
 }
 
 /// The plan as read: every listed row, and whether that read was whole.
@@ -82,10 +84,11 @@ fn read_row(r: &Reader<'_>, id: NodeId) -> Result<PlanRow, Error> {
     let s = |p| str_in(r, id, p).map(|v| v.unwrap_or(Str::EMPTY));
     let image = s("image")?;
     let row = u64_in(r, id, "row")?.and_then(|v| u32::try_from(v).ok()).ok_or(Error::Corrupt)?;
-    let start = u64_in(r, id, "start")? == Some(1);
+    let start = RowStart::from_word(u64_in(r, id, "start")?);
+    let (start, unneeded) = (start == RowStart::Yes, start == RowStart::Unneeded);
     let lazy = u64_in(r, id, "lazy")? == Some(1);
     let deferred = s("install")?.as_bytes() == b"deferred";
-    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, path: s("path")?, row, lazy, deferred, start })
+    Ok(PlanRow { image, restart: s("restart")?, serves: s("serves")?, needs: s("needs")?, dir: s("dir")?, path: s("path")?, row, lazy, deferred, start, unneeded })
 }
 
 /// Each listed scratch: the first of every row of `plan` that the kernel

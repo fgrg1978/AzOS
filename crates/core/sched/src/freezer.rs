@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, Ordering};
 
-use azos_sync::SpinLock;
+use azos_sync::{preempt::critical_section, SpinLock};
 
 pub use crate::freeze_rule::Event;
 use crate::freeze_rule::{self, Cause, Events, FullWake, RowMask, Source, Verdict, EMPTY, ROW_WORDS};
@@ -76,6 +76,28 @@ pub fn freeze() {
     azos_time::machine_sleeps();
 }
 
+/// User tasks that have not come to the freeze point yet, on any CPU.
+pub fn still_running() -> u32 {
+    let (now, me) = (thawed(), super::my_idx());
+    let awaited = |&idx: &usize| {
+        super::tid_for_idx(idx).is_some() && {
+            let t = &super::TASKS[idx];
+            let runnable = matches!(t.state(), TaskState::Ready | TaskState::Running);
+            freeze_rule::awaited(runs_user(idx), freeze_rule::has(&now, row_of(idx)), runnable, idx == me)
+        }
+    };
+    (0..MAX_TASKS).filter(awaited).count() as u32
+}
+
+/// Interrupt every other CPU: a task that computes there passes the freeze point on its way back, also where the tick stopped.
+pub fn call_in() {
+    // It stays on this CPU until the last call: moved after the read, it would leave one CPU out.
+    let _here = critical_section();
+    // percpu-hint: preemption is off
+    let me = super::current_cpu_id();
+    azos_percpu::online().iter().filter(|&c| c != me).for_each(super::kick_hart);
+}
+
 pub fn thaw_all() {
     azos_time::machine_wakes();
     FREEZING.store(false, Ordering::SeqCst);
@@ -101,12 +123,13 @@ pub fn freeze_rest() {
     WOKE.store(events.any(), Ordering::Release);
 }
 
-/// The woken set went idle. Every row is frozen again.
+/// Every row is frozen again. A task that woke just now and computes on another CPU stops too.
 pub fn redark() {
     for w in &THAWED {
         w.store(0, Ordering::SeqCst);
     }
     azos_time::machine_sleeps();
+    call_in();
 }
 
 pub fn wake_seen() -> bool {
@@ -144,12 +167,17 @@ pub fn event_ready() -> bool {
     EVENTS.lock_irqsave().any()
 }
 
-/// A user task (`task_satp != 0`) whose row is not thawed.
+/// The task has an address space of its own: it returns to user mode. riscv64 and x86_64 give a kernel task the kernel's root.
+fn runs_user(idx: usize) -> bool {
+    crate::timeprot::runs_user_code(super::TASKS[idx].task_satp, crate::kernel_task_satp())
+}
+
+/// A user task whose row is not thawed.
 pub fn would_freeze(idx: usize) -> bool {
     pending()
         && idx < MAX_TASKS
         && super::tid_for_idx(idx).is_some()
-        && super::TASKS[idx].task_satp != 0
+        && runs_user(idx)
         && !freeze_rule::has(&thawed(), row_of(idx))
 }
 
@@ -287,7 +315,7 @@ pub fn set_busy() -> bool {
     (0..MAX_TASKS).any(|idx| {
         super::tid_for_idx(idx).is_some() && {
             let t = &super::TASKS[idx];
-            t.task_satp != 0 && freeze_rule::has(&m, row_of(idx)) && matches!(t.state(), TaskState::Ready | TaskState::Running)
+            runs_user(idx) && freeze_rule::has(&m, row_of(idx)) && matches!(t.state(), TaskState::Ready | TaskState::Running)
         }
     })
 }

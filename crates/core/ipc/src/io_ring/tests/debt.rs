@@ -348,6 +348,35 @@ fn leave_handoff(id: u32, phys: usize) {
     assert_eq!(HANDOFF_TAIL[id as usize].load(AOrd::SeqCst), 1);
 }
 
+/// A ring's pages are freed with the table lock released, whichever way it ends: destroyed, with its owner, or closed
+/// under a pass. A large one has many, and the lock holds interrupts off.
+#[test]
+fn ring_pages_are_freed_unlocked() {
+    static FREED: AtomicU32 = AtomicU32::new(0);
+    let unlocked = || {
+        assert!(IO_RINGS.try_lock_irqsave().is_some(), "freed under the table lock");
+        FREED.fetch_add(1, AOrd::SeqCst);
+    };
+    let (_g, first, _) = setup_unpriv();
+    let ways: [(&str, fn(u32)); 3] = [
+        ("destroyed", |id| assert!(io_ring_destroy(id))),
+        ("the owner's exit", |_| io_ring_release_all(OWNER)),
+        ("closed under a pass", |id| {
+            let claim = claim_ring(id).expect("a free ring");
+            io_ring_release_all(OWNER);
+            claim.release(None, false);
+        }),
+    ];
+    let mut id = first;
+    for (what, end) in ways {
+        FREED.store(0, AOrd::SeqCst);
+        FREE_GAP.set(Some(unlocked));
+        end(id);
+        assert_eq!(FREED.load(AOrd::SeqCst), 1, "{what}: the pages were not freed");
+        id = io_ring_create(OWNER as usize).unwrap().0;
+    }
+}
+
 #[test]
 fn reused_ring_has_no_handoff() {
     let (_g, id, phys) = setup_unpriv();

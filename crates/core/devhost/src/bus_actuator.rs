@@ -19,7 +19,12 @@ pub fn marked(iface: u16, badge: u32) -> bool {
 
 /// Which of the marked bus devices it is, by the first grant that marks it. Below `MAX_CAPS_TOTAL`.
 pub fn position(iface: u16, badge: u32) -> Option<usize> {
-    azos_topology::get()?.actuator_devices().position(|c| is_device(c, iface, badge))
+    position_in(azos_topology::get()?, iface, badge)
+}
+
+/// [`position`] over `topo`.
+pub fn position_in(topo: &azos_topology::Topology<'_>, iface: u16, badge: u32) -> Option<usize> {
+    topo.actuator_devices().position(|c| is_device(c, iface, badge))
 }
 
 /// May task `tid` move marked output `badge` of `iface` by op `op`? Its row must be an actuation row, and a task with no

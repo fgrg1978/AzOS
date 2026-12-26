@@ -20,3 +20,23 @@ fn foreign_lpi_tables_are_refused() {
     assert!(!tables_are_ours(prop, pend, PROP, PEND + 0x1_0000), "another pending table");
     assert!(!tables_are_ours(prop, pend, PROP + 0x1000, PEND), "another configuration table");
 }
+
+/// Text waiting for the UART does not hold back the other lines: with the console's and a disk's both pending, the disk's is signalled,
+/// though its INTID is higher. The console's stays below both interfaces' masks, or it would never come.
+///
+/// Mutants `gic-console-shares-priority`, `gic-console-priority-unset`.
+#[test]
+fn console_text_never_holds_disk() {
+    use gic_fmt::{CONSOLE_PRIORITY, LINE_PRIORITY};
+    // The lowest priority value, then the lowest INTID.
+    let signalled = |pending: &[(u8, u32)]| pending.iter().min().map(|&(_, intid)| intid);
+    let (console, disk) = ((CONSOLE_PRIORITY, 33), (LINE_PRIORITY, 79));
+    assert_eq!(signalled(&[console, disk]), Some(79));
+    assert_eq!(signalled(&[console]), Some(33));
+    assert!(CONSOLE_PRIORITY < 0xF0, "masked by the GICv2 interface");
+
+    let wiring = include_str!("../../../../kernel/src/entry/aarch64/boot_hooks.rs");
+    let set = wiring.find("gic::set_spi_priority(p.intid, gic::CONSOLE_PRIORITY);").expect("the console's line has the others' priority");
+    let enabled = wiring.find("gic::route_spi(p.intid, mpidr, p.edge);").expect("the console's line is never enabled");
+    assert!(set < enabled, "enabled before it is ranked");
+}

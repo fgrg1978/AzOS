@@ -625,14 +625,19 @@ thread carries the scope of the request it took, which its leader does not. A
 name query asks the process and the thread in the same way.
 
 What a task reads from a socket adds to its scope, and stays there until the
-task ends: no later read, IPC accept or IPC reply takes it out. A service that
+task ends: no later read, IPC accept or IPC reply takes it out. The other threads
+of its program hold it too, since they share the memory it was read into; a
+server that gives each connection a thread of its own says
+`threads_apart = true` in its row and keeps it on that thread. A service that
 keeps its requests apart, so that nothing of one reaches the next, says
 `requests_apart = true` in its row. For its threads a datagram read from a
 socket with no peer, or a connection accepted by a call, starts the scope again
 from that request's label. Bytes of a stream and datagrams of a connected socket
 still add. While the thread serves an IPC request the scope only grows, and the
 reply empties it. An io_ring entry never starts a request: one pass may take
-several before the owner looks at the first. Between two sockets of this node
+several before the owner looks at the first. What it receives stays in the
+owner's scope through the requests that follow until the owner has read its
+completion ([effects.md](effects.md#provenance-labels-and-the-envelope-meet)). Between two sockets of this node
 over IPv4 the reader gets the `remote` and `agent` labels of the thread that
 sent.
 
@@ -777,7 +782,7 @@ that fails leaves no socket behind.
 | `NET_LISTEN(addr, backlog)` | `Net` | 11 | `LISTEN` | Bind and listen; returns a `Listener` |
 | `NET_DGRAM(bind)` | `Net` | 12 | `DGRAM` | Bind; returns a `Datagram` |
 | `NET_GETIP` | `Net` | `CLASS_READ` | the grant | The node's IPv4 address |
-| `NET_ACCEPT` | `Listener` | `CLASS_NET` | the `Listener` capability | Takes one connection the listener received as a `Stream`; what nobody accepted is reset when it closes |
+| `NET_ACCEPT` | `Listener` | `CLASS_NET` | the `Listener` capability | Takes one connection the listener received as a `Stream`, and replies a tag of the network its peer is in (the IPv4 address, or the first 64 bits of the IPv6 one), equal for one network, for one program, until the next boot: a server can tell two networks apart, learns no address, and cannot compare its clients with another program's; 0 when the peer is gone or the pool has no seed; what nobody accepted is reset when it closes |
 | `NET_SEND(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | What the window takes, and the count |
 | `NET_RECV(buf)` | `Stream` | `CLASS_NET` | the `Stream` capability | Up to `buf` bytes; `Eof` at the peer's end |
 | `NET_SENDTO(addr, buf)` | `Datagram` | `CLASS_NET` | the `Datagram` capability | One datagram to `addr` |

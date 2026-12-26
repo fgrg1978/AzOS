@@ -428,7 +428,7 @@ fn fork_clone_twinned(held: &MmHeld<'_>, parent: SpaceRef, child: SpaceRef) -> R
             if matches!(m.backing, Backing::Phys { .. }) {
                 if let Err(e) = crate::cow::fork_share_range(parent.root(), child.root(), m.start, m.pages(), false) {
                     drop_records(child);
-                    return Err(if e == KernelError::OutOfMemory { MapError::Full } else { MapError::Invalid });
+                    return Err(if matches!(e, KernelError::OutOfMemory | KernelError::Quota) { MapError::Full } else { MapError::Invalid });
                 }
             }
         }
