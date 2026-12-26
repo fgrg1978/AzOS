@@ -289,7 +289,7 @@ pub(crate) fn raise() {
 /// QEMU's TCG takes any value in a bank's registers; a processor raises #GP.
 #[cfg(feature = "ktest")]
 mod ktests {
-    use core::sync::atomic::{AtomicBool, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     use azos_arch::cpu::{cli, sti, wrmsr};
     use azos_arch::ext::mce::{self, mcg, st, Bank};
@@ -314,9 +314,12 @@ mod ktests {
     }
 
     static WENT_ON: AtomicBool = AtomicBool::new(false);
+    /// The consuming task's TID, from the task itself: `task_create` answers a pool index, which names no task.
+    static CONSUMER: AtomicU32 = AtomicU32::new(0);
 
     /// A machine check in ring 3, as `off_ist_entry` hands it over: the frame is on this task's stack.
     fn consume(pa: usize) {
+        CONSUMER.store(azos_sched::current_task_tid(), Ordering::Release);
         let mut frame = TrapFrame {
             cr2: 0, gs_saved: 0, regs: [0; gpr::COUNT], vector: idt::MC as u64, error_code: 0,
             rip: 0x1000, cs: gdt::USER_CS as u64, rflags: 0x202, rsp: 0x1000, ss: gdt::USER_DS as u64,
@@ -339,9 +342,12 @@ mod ktests {
             }
             let pa = azos_mm::pmm::alloc_page().map_err(|_| "no page")?;
             WENT_ON.store(false, Ordering::Release);
-            let tid = azos_sched::task_create("mca-consume", consume, pa.0, azos_sched::DEFAULT_PRIORITY);
-            crate::ktest::wait("the task neither ended nor went on",
-                || WENT_ON.load(Ordering::Acquire) || azos_sched::idx_for_tid(tid as u32).is_none())?;
+            CONSUMER.store(0, Ordering::Release);
+            azos_sched::task_create("mca-consume", consume, pa.0, azos_sched::DEFAULT_PRIORITY);
+            crate::ktest::wait("the task neither ended nor went on", || {
+                let tid = CONSUMER.load(Ordering::Acquire);
+                WENT_ON.load(Ordering::Acquire) || (tid != 0 && azos_sched::idx_for_tid(tid).is_none())
+            })?;
             if WENT_ON.load(Ordering::Acquire) {
                 return Err("the task went on after it consumed an error");
             }

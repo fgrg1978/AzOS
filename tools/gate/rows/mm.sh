@@ -667,6 +667,8 @@ host_job host_feature_row "mm: buddy spin accounting" mm-tests pmm-counters budd
 host_job host_feature_row "mm: PCP miss per batch" mm-tests pmm-counters pcp_miss_per_refill_batch
 host_job host_feature_row "mm: stopped CPU cache" mm-tests pmm-counters stopped_cpu_keeps_no_frame
 host_job host_feature_row "mm: cached frame retired" mm-tests pmm-counters cached_frame_retired_later
+host_job opt_host_row "mm: random slab and buddy order" mm-tests CONFIG_ALLOC_RANDOM=y slab_harden::
+host_job opt_host_row "mm: swap-in over a discarding slot" mm-tests CONFIG_BLK_DISCARD_OFF=n second_swapin_preserves_discarding_slot
 host_job host_canary_row "mm: retire busy forgotten canary" mm-tests retire-busy-forgotten-canary cached_frame_retired_later
 host_job host_canary_row "mm: stopped CPU cache kept canary" mm-tests cpu-cache-kept-canary stopped_cpu_keeps_no_frame
 host_job host_canary_row "mm: PCP miss uncounted canary" mm-tests pcp-miss-uncounted-canary pcp_miss_per_refill_batch

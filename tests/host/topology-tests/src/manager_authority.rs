@@ -325,7 +325,7 @@ fn program_ceiling_refuses_by_name() {
 
 #[test]
 fn why_row_covers_shipped_image() {
-    if !azos_limits::USERSPACE_WHY || !azos_limits::ARCH_RISCV64 { return; }
+    host_needs!(azos_limits::USERSPACE_WHY && azos_limits::ARCH_RISCV64, "CONFIG_USERSPACE_WHY=y+CONFIG_ARCH_RISCV64=y");
     let ((lo, hi, stack), _) = azos_topology::builder::built_layout(b"WHY.ELF").expect("WHY.ELF is not in the image table");
     let top = if azos_limits::RISCV_DRAM_BASE == 0 { 0x8000_0000 } else { azos_limits::RISCV_DRAM_BASE as u64 };
     let need = azos_topology::memory::image_frames((lo, hi, stack), top, 12, 3).unwrap();

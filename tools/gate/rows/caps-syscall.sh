@@ -1340,6 +1340,14 @@ host_job host_canary_row "shm: partial map leaves nothing canary" syscall-tests 
 host_job host_canary_row "shm: map without recheck canary" syscall-tests shm-map-no-recheck-canary \
     revoke_between_resolve_and_acquire
 host_job opt_host_row "io_ring: poller and buffers on, syscalls" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y ioring_ops_guards::
+host_job opt_host_row "io_ring: every option a test needs, syscalls" syscall-tests \
+    CONFIG_IORING_ASYNC=y+CONFIG_IPC_DEADLINE_CHAIN=y+CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y+CONFIG_IPC_LABELS=y+CONFIG_IPC_LABELS_PER_THREAD=n ioring_
+host_job opt_host_row "socket: one label per endpoint, syscalls" syscall-tests CONFIG_IPC_LABELS_PER_THREAD=n socket_gate::
+host_job opt_host_row "domain: handles and death notices, syscalls" syscall-tests \
+    CONFIG_DOMAIN_CAP=y+CONFIG_IPC_PORT_NOTICES=y+CONFIG_DOMAIN_DEATH_NOTICE=y domain_
+host_job opt_host_row "futex: shared doorbells, syscalls" syscall-tests CONFIG_FUTEX_SHARED=y a_doorbell_offset_outside_its_region_is_refused
+host_job opt_host_row "handles: masked words, syscalls" syscall-tests CONFIG_CAP_HANDLE_MASK=y foreign_words_in_every_handler
+host_job opt_host_row "caps: slot extension, syscalls" syscall-tests CONFIG_CAP_SLOT_EXT=y creator_derives_its_serve_cap
 host_job opt_canary_row "io_ring: sink over a read mapping canary" syscall-tests CONFIG_IORING_SQPOLL=y+CONFIG_IORING_REGBUFS=y buf-sink-rights-ignored-canary \
     read_remap_is_no_sink
 host_job host_canary_row "shm: release gives the record back canary" syscall-tests shm-release-record-kept-canary \

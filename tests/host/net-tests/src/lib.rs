@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The host harness injects Ethernet frames and records transmissions at the driver boundary.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 extern crate beh_test_drivers as azos_drv_irqchip;
 extern crate beh_test_drivers as azos_records;
 extern crate beh_test_drivers as azos_wcet;
@@ -1552,7 +1557,7 @@ mod tcp_window_sites {
     /// 40 ms (plus the timer's own latency), not at a 100 ms poll tick.
     #[test]
     fn a_held_ack_is_due_within_the_delack_delay() {
-        if azos_limits::TCP_DELACK_MS == 0 { return; }
+        host_needs!(azos_limits::TCP_DELACK_MS != 0, "CONFIG_TCP_DELACK_MS=40");
         if !held_read_fits("a_held_ack_is_due_within_the_delack_delay") { return; }
         let _g = begin();
         let (idx, _ours, _theirs) = established_with_full_buffer(7204, 42400);

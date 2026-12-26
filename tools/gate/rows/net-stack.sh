@@ -1007,6 +1007,7 @@ host_job host_canary_row "net: bind at create skipped canary" net-tests bind-at-
 host_job host_canary_row "net: connect deadline ignored canary" net-tests connect-deadline-ignored-canary an_own_deadline_ends_the_handshake_with_timed_out
 # The UDP tap of the e-stop ingress is compiled only with CONFIG_ESTOP_INGRESS_UDP=y, which the suite's own cell lacks.
 host_job opt_host_row "net: e-stop UDP ingress (host)" net-tests CONFIG_ESTOP_INGRESS=y+CONFIG_ESTOP_INGRESS_UDP=y estop_udp --features=estop-ingress-udp
+host_job opt_host_row "net: delayed ACK at 40 ms (host)" net-tests CONFIG_TCP_DELACK_MS=40 a_held_ack_is_due_within_the_delack_delay
 # Each rejection of the e-stop UDP ingress (net-tests estop_udp.rs) has a canary that puts it back; the named test must be the one that goes red.
 # The feature list is the net-tests crate's own, not a kernel selection (the configuration is expanded and checked below), so it is not quoted.
 estop_udp_canary_row() { # <label> <feature> <test fn>

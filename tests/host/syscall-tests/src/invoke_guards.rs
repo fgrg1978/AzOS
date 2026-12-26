@@ -1142,9 +1142,7 @@ fn serve_cap_joins_and_leaves() {
 fn creator_derives_its_serve_cap() {
     use azos_abi::invoke::{CLASS_SERVE, ENDPOINT_JOIN};
     use azos_caps::cap::caveat::OP_MASK;
-    if !azos_limits::CAP_SLOT_EXT {
-        return;
-    }
+    host_needs!(azos_limits::CAP_SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let _g = serial();
     let (_tid, page) = ring3();
     let made = crate::ipc_handlers::sys_endpoint_create_typed();

@@ -55,6 +55,57 @@ log_lines() { LC_ALL=C tr -d '\r' <"$1" | LC_ALL=C qgrep -aE -- "$2"; }
 # ci_debug_dump <name> <text>: with GATE_DEBUG_DIR set, keep a failed row's whole cargo output.
 ci_debug_dump() { [ -n "${GATE_DEBUG_DIR:-}" ] && printf '%s\n' "$2" >"$GATE_DEBUG_DIR/$1.log"; return 0; }
 
+# ktest_tap_why <log> <plan> <atleast: 1 or empty> <expected not-ok names>: why a ktest log whose plan is right fails,
+# or nothing. With atleast, the names must fail and others may; the run is still checked whole: no bail-out
+# but a named canary's panic, each test 1..plan reported once, and the summary line counting what failed.
+ktest_tap_why() {
+    local log="$1" plan="$2" atleast="$3" want got name k
+    got="$(sed -n 's/^not ok [0-9][0-9]* - \([A-Za-z0-9_]*\)\( #.*\)\{0,1\}$/\1/p' "$log" | grep . | sort | tr '\n' ' ')"
+    want="$(printf '%s\n' $4 | grep . | sort | tr '\n' ' ')"
+    if [ -n "$atleast" ]; then
+        for name in $want; do
+            case " $got " in *" $name "*) ;; *) echo "not ok: [${got% }], expected at least [${want% }]"; return ;; esac
+        done
+    elif [ "$got" != "$want" ]; then echo "not ok: [${got% }], expected [${want% }]"; return
+    fi
+    if grep -aq '^Bail out!' "$log"; then
+        # Only a canary that panics may stop the run, and only in its test.
+        for name in $want; do grep -aq "^Bail out! ktest: $name panicked" "$log" && return; done
+        echo "the run bailed out: $(grep -a '^Bail out!' "$log")"; return
+    fi
+    k=1
+    while [ "$k" -le "$plan" ]; do
+        [ "$(grep -acE "^(not )?ok $k - " "$log")" = 1 ] || { echo "test $k reported $(grep -acE "^(not )?ok $k - " "$log") times"; return; }
+        k=$((k + 1))
+    done
+    grep -aqE "^# ktest: $plan tests, $((plan - $(printf '%s\n' $got | grep -c .))) passed" "$log" || echo "no matching summary line"
+}
+
+# host_skips <cargo output>: the `HOST SKIP <test>: needs <lines>` lines of tests/host/host_skip.rs, one per test.
+host_skips() { printf '%s\n' "$1" | grep -oE 'HOST SKIP [^ ]+: needs [^ ]+' | sort -u; }
+# host_skips_unmet <cargo output> <CONFIG_X=val[+...]>: the skips of a row that sets those lines, less the tests that
+# need one of its symbols at another value (the row with the other value runs them).
+host_skips_unmet() {
+    local line need one other
+    host_skips "$1" | while IFS= read -r line; do
+        other=""
+        need="${line##*: needs }"
+        for one in ${need//+/ }; do
+            case "+$2+" in *"+${one}+"*) ;; *"+${one%%=*}="*) other=1 ;; esac
+        done
+        [ -n "$other" ] || printf '%s\n' "$line"
+    done
+}
+# host_skips_told <cargo output>: a passing suite says how many tests returned early and what they need.
+host_skips_told() {
+    local s n
+    s="$(host_skips "$1")"
+    [ -n "$s" ] || return 0
+    n=$(printf '%s\n' "$s" | grep -c .)
+    echo "      $n tests did not run here (their option rows run them):"
+    printf '%s\n' "$s" | sed -n '1,8s/^HOST SKIP /        /p'
+}
+
 test_host() {
     local label="$1" crate="$2" out rc=0
     shift 2
@@ -78,6 +129,7 @@ test_host() {
        && echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed" \
        && ! echo "$out" | qgrep -qE "^warning: .*generated"; then
         ok
+        host_skips_told "$out"
     else
         bad
         # Every failed test by name (libtest's `---- <name> stdout ----`

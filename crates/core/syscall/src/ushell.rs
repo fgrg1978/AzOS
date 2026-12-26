@@ -315,6 +315,13 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
         },
         &mut |child| {
             let ctid = child.tid();
+            if req.page_limit != 0 {
+                if let Err(e) = crate::domain_cap::limit_spawned(me, ctid, req.page_limit) {
+                    azos_records::kwarn!("[SPAWN] REFUSED: tid={} may not hold tid={} to {} pages", me, ctid, req.page_limit);
+                    refusal.set(err(e));
+                    return false;
+                }
+            }
             // The session's Domain is the user's before it runs one
             // instruction; every Domain beneath it inherits the root.
             if let Some(login) = session {

@@ -1317,7 +1317,10 @@ pub const PORT_EVENT_OVERFLOW: u8 = 15;
 pub const PORT_EVENT_TRIM: u8 = 19;
 
 /// Port source: a memory object's own events ([`PORT_EVENT_OBJECT`]), bound with
-/// a `Cap<Shm>` with `READ`.
+/// a `Cap<Shm>` with `READ`. A revoke that will take the binder's writable
+/// mapping of the object ends the binding first with [`PORT_EVENT_SOURCE_GONE`],
+/// code `Revoked`, and waits a short time (Kconfig `MM_WRITE_REVOKE_NOTICE_MS`)
+/// for the mapping to be unmapped with the capability, which still works then.
 pub const PORT_SRC_OBJECT: u64 = 12;
 
 /// Port source: a message-signalled interrupt of a PCI function (`ty::MMIO` with `WRITE`, by the process that mapped its

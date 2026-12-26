@@ -18,6 +18,7 @@ NOISY = ("a_reservation_pins_memory_at_a_fair_priority", "ipc_fastpath_switches_
 STUBS = r"""
 source tools/gate/rows/arch-x86_64.sh
 source tools/gate/rows/records.sh
+source tools/gate/ci/area/gate-rows.sh
 par() { :; }
 par_ready() { :; }
 ok() { echo VERDICT-OK; }

@@ -851,6 +851,11 @@ a wait that acknowledges the interrupt lines the port delivered to that thread, 
 the one served, and any other bit is `Invalid`); `PORT_BIND` adds a source; `SYS_PORT_WAIT` or `PORT_POLL`
 takes an event; `PORT_DESTROY` frees the port.
 
+A later kernel adds event types by adding numbers, and a program skips a type it does not know and waits again: an
+unknown event is neither an error nor a reason to stop (the server runtime hands it to `Handler::other`). The key is the
+program's own word, except that keys with bit 63 (`azos_abi::reserved::PORT_KEY_LIBRARY`) are the runtime library's:
+libsys refuses a program's bind or unbind of one with `Denied`.
+
 One task may own half of the `MAX_PORTS` ports. The last `PORT_RESERVED_SLOTS`
 places are for a program that owns none: when only these are free, one that has a
 port is refused (`TableFull`). The processes of a Domain and the copies its forks

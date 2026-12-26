@@ -999,9 +999,7 @@ fn a_storm_cannot_write_the_slot_being_discarded() {
 /// clears it, the storm writes the first slot, and this row goes red.
 #[test]
 fn second_swapin_preserves_discarding_slot() {
-    if azos_limits::BLK_DISCARD_OFF {
-        return;
-    }
+    host_needs!(!azos_limits::BLK_DISCARD_OFF, "CONFIG_BLK_DISCARD_OFF=n");
     let disk: &'static Disk = Box::leak(Box::new(Disk::new(SW)));
     let rig = Rig::<P>::new(disk);
     let swap: &'static RefCell<S<'static>> = Box::leak(Box::new(rig.swap()));

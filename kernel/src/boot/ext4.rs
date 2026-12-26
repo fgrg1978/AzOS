@@ -127,9 +127,23 @@ impl Link for KernelLink {
     }
 }
 
+/// The server has nothing to serve on this boot: its row is left out and said once, not started to have its grants refused.
+/// Canary `canary=ext4-absent-starts`: it starts anyway.
+fn server_unneeded(why: core::fmt::Arguments<'_>) {
+    let Some(topo) = azos_topology::get() else { return };
+    let image = azos_topology::builder::TASK_EXT4D_IMAGE;
+    let Some(row) = topo.tasks().iter().position(|r| r.name.as_bytes() == image) else { return };
+    if canary!("ext4-absent-starts") {
+        return;
+    }
+    super::launch::mark_unneeded(row);
+    kprintln!("[EXT4] {} not needed: {}", image.escape_ascii(), why);
+}
+
 /// Create the shared region and publish it before any task is seeded. The server's row is granted it at spawn.
 pub(crate) fn install_region() {
     if !azos_topology::get().is_some_and(|t| t.volumes().iter().any(|v| v.format == VolumeFormat::Ext4)) {
+        server_unneeded(format_args!("no ext4 volume is declared"));
         return;
     }
     let Some((obj, phys)) = memobj_create_kernel(REGION_PAGES, &MemSpec::contig(MemPerms::ReadWrite, false)) else {
@@ -156,7 +170,7 @@ pub(crate) fn install_mounts() {
     }
     let guid = GuidText(&row.partition);
     if azos_drv_block::registry::find(&row.partition).is_none() {
-        kprintln!("[EXT4] volume {}: partition {} is on no disk, or on two, not mounted", row.name.as_str(), guid);
+        server_unneeded(format_args!("volume {}: partition {} is on no disk, or on two, not mounted", row.name.as_str(), guid));
         return;
     }
     if !LINK.put(REGION_LEN - REGION_GUID_BYTES, &row.partition) {

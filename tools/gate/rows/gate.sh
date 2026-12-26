@@ -65,7 +65,7 @@ if grm_out="$(python3 "${REPO_ROOT}/tools/gate/gate_rows.py" --self-test 2>&1)" 
    && grm_out="$(python3 "${REPO_ROOT}/tools/gate/gate_rows.py" --check 2>&1)"; then
     ok
 else
-    bad; printf '%s\n' "$grm_out" | sed -n 1,10p | sed 's/^/      /'
+    bad; printf '%s\n' "$grm_out" | sed 's/^/      /'
 fi
 fi; ci_row_end
 } # gate rows

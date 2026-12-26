@@ -262,6 +262,10 @@ for arch in ARCHES:
         load(arch, level, "FB_GENERIC", "FB_CONSOLE")
         assert on("FB_CONSOLE") and not on("ENTROPY_HOLD_SCREEN"), (arch, level)
     load(arch, "SEPARATION_STATIC", "FB_GENERIC")
+    # Without USB keyboards the held start is the plane's only user.
+    k.syms["USB_HID"].set_value(0)
+    k.syms["USB_HID_CONFIRM"].set_value(0)
+    assert not on("USB_HID") and not on("USB_HID_CONFIRM") and on("HMI_TRUSTED_PLANE"), arch
     k.syms["ENTROPY_HOLD_CONSOLE"].set_value(0)
     assert not on("ENTROPY_HOLD_SCREEN"), arch
 "#));

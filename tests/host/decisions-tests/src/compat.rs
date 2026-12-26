@@ -65,6 +65,25 @@ fn compat_the_bytes_past_the_full_form_are_skipped() {
     assert_eq!(ProvenanceRecord::from_bytes(&b), Ok(p));
 }
 
+/// The seal's reader takes a later minor's receipt that carries the launch part and a part it does not know, and still finds the
+/// sealed event it was written for; an unknown part marked [`PART_CRITICAL`] makes it unreadable there too.
+/// Mutants `seclog-receipt-exact-version`, `seclog-receipt-critical-skipped`.
+#[test]
+fn compat_the_seal_reader_skips_a_later_minor() {
+    use azos_seclog::receipt::{Receipt, Seal};
+    use azos_seclog::{Class, Event};
+    let mut p = rec();
+    (p.launch, p.present) = (0x00AB_CD01_0003_0007, p.present | azos_decision::PRESENT_LAUNCH);
+    let e = Event::of(p.seq, p.subject, p.rule, p.verdict, Class::Safety, p.n);
+    let later = later_compact(&p, 2, 6);
+    assert!(later.iter().any(|b| b[0] == COMPACT_EXT_CODE && b[3] & 0xF == 5), "the launch part is written");
+    let r = Receipt::from_parts(&slices(&later)).expect("a later minor's receipt");
+    assert_eq!((r.id, r.n), (p.seq, p.n));
+    assert_eq!(r.seal(&[e]), Seal::Chained);
+    assert_eq!(r.seal(&[Event { subject: p.subject + 1, ..e }]), Seal::Unverified);
+    assert_eq!(Receipt::from_parts(&slices(&later_compact(&p, 2, PART_CRITICAL | 1))), None);
+}
+
 /// An unknown part marked [`PART_CRITICAL`] refuses the receipt. It would change what the receipt says. **Canary** `canary-decision-critical-skipped`: the part is left out and the receipt reads, red.
 #[test]
 fn compat_an_unknown_critical_part_refuses_the_receipt() {

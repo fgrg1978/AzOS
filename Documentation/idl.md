@@ -271,6 +271,15 @@ the methods without it keep their position number. Checked while compiling: no
 op is 0, no two ops of an interface share a number, and an op is at or above
 `UNSTABLE_OP_BASE` exactly when it is unstable.
 
+A stable op that is removed leaves its number retired: the interface's other
+methods take `#[op = N]` so that none moves, and no later op takes it, so a
+stale caller or an op mask (`OP_MASK`) that names it admits nothing. The
+retired numbers are written beside the interface and here:
+
+| Interface | Retired ops | What they were |
+|---|---|---|
+| `LinkKey` (`0x4C4B_4559`) | 1, 2, 4 | the link's static private key, the node key, and the public key of the retired `Noise_XX` identity |
+
 An unstable op is outside the ABI of its interface's level. Unless the build
 serves it (`SERVE_UNSTABLE`: the `unstable` feature of `azos_idl`, Kconfig
 `IDL_UNSTABLE_OPS`), the dispatcher and the direct stub answer it

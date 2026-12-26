@@ -21,6 +21,8 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `SpawnReq` 3.2 (`SPAWN_REQ_MINOR_PAGE_LIMIT`): `page_limit` at offset 64, the prefix 72 bytes. The child's Domain is held to
+  that many pages before its first instruction; 0 keeps the limit it inherits. A kernel of 3.1 refuses the request by its size.
 - `SYS_CAP_DERIVE` copies memory objects, sockets and open files too, never wider than the source and revoked with it. Closing a
   socket's handle ends the socket when it is the caller's last one on it, and a handle on a socket or a memory object that the
   sender names twice does not move.

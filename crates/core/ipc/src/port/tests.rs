@@ -1561,6 +1561,27 @@ fn lost_page_told_to_watchers() {
     assert_eq!(port_poll_ref(a), Err(PortCapError::Empty), "the capability is gone, and its watch with it");
 }
 
+/// A write revoke tells the Domain it will reach through the watches its table made, and no other.
+#[test]
+fn object_going_told_to_its_table_only() {
+    if !azos_limits::IPC_PORT_NOTICES {
+        return;
+    }
+    let _g = setup();
+    let (a, b) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap());
+    let obj = 0x0056;
+    let watch = |r, h, key, binder| port_bind_object_as(r, PortSourceKind::Object(obj), h, key, binder).unwrap();
+    watch(a, 3, 0xD0, Some(4));
+    watch(b, 5, 0xD1, Some(6));
+    assert!(!port_object_going(obj + 1, 4), "another object");
+    assert!(!port_object_going(obj, 7), "a table with no watch");
+    assert!(port_object_going(obj, 4));
+    let e = port_poll_ref(a).expect("the borrower is told");
+    assert_eq!((e.source_type, e.key, e.source_id, e.code), (PORT_EVENT_SOURCE_GONE, 0xD0, 3, azos_abi::error::Status::Revoked as u16));
+    assert_eq!(port_poll_ref(b), Err(PortCapError::Empty), "another table's watch hears nothing");
+    assert!(!port_object_going(obj, 4), "told once");
+}
+
 /// Every way a doorbell source goes (unbind, the port's destroy, its
 /// capability's revoke) takes its count out of the filter, so a wake of
 /// that region takes no lock again. **Canary** `port-bell-leak-canary`:

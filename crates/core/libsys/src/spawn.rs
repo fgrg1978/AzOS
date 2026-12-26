@@ -31,6 +31,18 @@ pub fn encode<'a>(out: &'a mut [u8], flags: u32, moves: &[Move], argv: &[u8], pe
     Some(out)
 }
 
+/// Hold the child of the request `req`, one [`encode`] wrote, to `pages` frames of the running kernel's size from before
+/// its first instruction. `None`, `req` unchanged, for 0 pages or a request of a minor without the field.
+pub fn set_page_limit(req: &mut [u8], pages: u32) -> Option<()> {
+    let mut prefix = SpawnReq::from_bytes(req)?;
+    if pages == 0 || prefix.fixed_len() < SPAWN_REQ_SIZE {
+        return None;
+    }
+    prefix.page_limit = u64::from(pages);
+    req.get_mut(..SPAWN_REQ_SIZE)?.copy_from_slice(&prefix.to_bytes());
+    Some(())
+}
+
 word64! {
 /// The most entries a kernel can be built to take in a move list (Kconfig `SPAWN_MOVES_MAX`).
 const LENT_MAX: usize = 32;
@@ -38,8 +50,8 @@ const LENT_MAX: usize = 32;
 /// The handle of each entry of the move list of `req`, a request [`encode`] wrote; zeros past them.
 pub(super) fn lent(req: &[u8]) -> [u64; LENT_MAX] {
     let mut words = [0; LENT_MAX];
-    let n = SpawnReq::from_bytes(req).map_or(0, |r| r.nmoves as usize);
-    let list = req.get(SPAWN_REQ_SIZE..).unwrap_or(&[]);
+    let (n, at) = SpawnReq::from_bytes(req).map_or((0, req.len()), |r| (r.nmoves as usize, r.fixed_len()));
+    let list = req.get(at..).unwrap_or(&[]);
     for (w, m) in words.iter_mut().zip(list.chunks_exact(core::mem::size_of::<Move>())).take(n) {
         *w = Move::from_bytes(m).map_or(0, |m| m.handle);
     }

@@ -69,7 +69,7 @@ pub(crate) fn mark_unstartable(row: usize) {
     leave_out(&UNSTARTABLE, row);
 }
 
-#[cfg(feature = "hv")]
+#[cfg(any(feature = "hv", feature = "fs-ext4-ring3"))]
 pub(crate) fn mark_unneeded(row: usize) {
     leave_out(&UNNEEDED, row);
 }

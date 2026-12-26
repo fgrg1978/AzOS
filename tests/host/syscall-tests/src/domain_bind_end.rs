@@ -12,9 +12,7 @@ use azos_sched::domain;
 #[test]
 fn bind_across_end_is_told() {
     let _g = serial();
-    if !azos_limits::DOMAIN_DEATH_NOTICE {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_DEATH_NOTICE, "CONFIG_DOMAIN_DEATH_NOTICE=y");
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     ring3(a, SLOT_A);

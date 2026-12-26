@@ -147,12 +147,11 @@ job runs, and `take %JOB` revokes it: the job goes on without the folder and
 without the files it opened there.
 
 `limit --mem SIZE command` (SIZE in bytes, or with `K`, `M` or `G`) holds the
-command's Domain to SIZE of memory, rounded up to whole pages: the shell narrows
-it (`DOMAIN_NARROW`) through the Domain handle its spawn returned, and a
-request past the limit is refused. The kernel refuses a limit above the one the
-command's row already has; the shell then stops the command. It comes before
-`jail`: `limit --mem 1M jail DIR command`. The limit is set once the spawn has
-returned, so a command's first instructions can run before it.
+command's Domain to SIZE of memory, rounded up to whole pages: the spawn request
+carries it (`SpawnReq::page_limit`), the kernel holds the command's Domain to it
+before its first instruction, and a request past the limit is refused. The
+kernel refuses a limit above the one the command's row already has, and the
+command does not start. It comes before `jail`: `limit --mem 1M jail DIR command`.
 
 A lent directory limits what the names a program is given can reach. The program
 keeps the trees its own row grants and can look for them, so what limits a

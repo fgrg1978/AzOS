@@ -125,6 +125,11 @@
 // about `include!` applies to modules nested inside an already-included
 // module. `file_ops` is a real file at this crate's root, and it opens with
 // `//!` inner docs, which `include!` cannot carry into a `mod` block.
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 // The driver class crates the compiled sources name, all served by the
 // one host stand-in `syscall_test_drivers`.
 extern crate syscall_test_drivers as azos_drv_actuator;

@@ -1003,7 +1003,9 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter
     OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
     KCONFIG_CONFIG="$OPT_CFG" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${opt%%=*}" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    if [ -n "$(host_skips_unmet "$out" "$opt")" ]; then
+        bad; echo "      $opt is set, yet tests returned early:"; host_skips_unmet "$out" "$opt" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
@@ -1023,7 +1025,9 @@ preset_host_row() {
     grep -qxF "$want" "$cfg" || { bad; echo "      $cell does not give $want"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${cell}${set:+-${set%%=*}}" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release -- "$test"
-    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    if [ -n "$(host_skips "$out")" ]; then
+        bad; echo "      $cell gives $want, yet the test returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
@@ -1341,6 +1345,11 @@ gate_rows_sshd_row_with_the_option_on() {
 # The row of SSHD.ELF: without SSHD_COREUTIL_EXEC (the suite's own cell) a login
 # starts only the read-only tool image; with it, the write one too.
 host_job opt_host_row "sshd: row with the option on" topology-tests CONFIG_SSHD=y the_ssh_row
+host_job opt_host_row "why: row covers the shipped image" topology-tests CONFIG_USERSPACE_WHY=y+CONFIG_ARCH_RISCV64=y why_row_covers_shipped_image
+host_job opt_host_row "lazy: rows with the option on" topology-tests CONFIG_INSPECT=y+CONFIG_LAZY_START=y lazy_
+host_job opt_host_row "lazy: rows with the option off" topology-tests CONFIG_LAZY_START=n lazy_
+host_job opt_host_row "fill: CPU share ceilings" topology-tests CONFIG_SCHED_DOMAIN_SHARE=y cpu_
+host_job preset_host_row "fill: wake sources on a desktop" topology-tests desktop-desktop-riscv64-dev+qemu+gui CONFIG_SUSPEND_FREEZER=y fill_restates_wake_sources
 host_job opt_host_row "sshd: row with COREUTIL launch on" topology-tests CONFIG_SSHD=y+CONFIG_SSHD_COREUTIL_EXEC=y the_ssh_row
 host_job opt_host_row "sshd: row that answers for USB devices" topology-tests \
     CONFIG_SSHD=y+CONFIG_DRV_PCI=y+CONFIG_USB_XHCI=y+CONFIG_USB_APPROVE=y+CONFIG_SSHD_USB_APPROVE=y the_ssh_row

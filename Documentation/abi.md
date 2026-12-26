@@ -163,7 +163,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 2 | `SYS_CAP_CLOSE` | handles | A | Delete a handle and release what it names, by type. Only the caller's own slot goes: copies made from it stay alive (`SYS_CAP_REVOKE` takes them back). A memory object the caller also holds by another handle stays mapped; with the last handle the access ends, and a loan reads as zeros until it is unmapped. A second close is `CapStale`. |
 | 3 | `SYS_CAP_DERIVE` | handles | A | From a handle with `DUP`: mint a child with a subset of the rights (`a1`), a badge (`a2`: non-zero for an endpoint, 0 for any other kind), an expiry (`a3`) and only the op classes of the mask `a4` (0: the source's). Never wider: `CapPerms`. Served for endpoints a task hosts and for Domains; `CapKind` for a kind whose close ends the object, which is shared by message. |
 | 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. A call that had passed its check is over by then too. When some of it has not ended the revoke stands and the second result, `a1`, is `CAP_REVOKE_PENDING` (1) instead of 0; libsys installs the replacement either way and reports `Revoked::Pending`. |
-| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.1 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. A row whose real-time reservation does not fit is `Busy`; `Again` when it fits but for what threads that ended ran ahead of their rate, which is over within their period. |
+| 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.2 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv, opaque personality bytes and a page limit (`page_limit`: the child's Domain is held to it before its first instruction; `Denied` above the limit in force). The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. A row whose real-time reservation does not fit is `Busy`; `Again` when it fits but for what threads that ended ran ahead of their rate, which is over within their period. |
 | 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). `Again` past the threads a process or the multi-thread processes the machine may have: sizes of the kernel (Kconfig `GROUP_THREADS_MAX`, `GROUPS_MAX`), not of the ABI. `Invalid` for a stack that is 0 or not aligned to 16 bytes, or a word not aligned to 4. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
@@ -1274,13 +1274,13 @@ next to its struct:
 <!-- abi-gen-slots: version-header -->
 | Surface | Major | Minor | Size | Written by | Read by |
 |---|---:|---:|---:|---|---|
-| `SpawnReq` (`SPAWN_REQ_*`) | 3 | 1 | 64 + tails | the spawner | the kernel (`check_shape`) |
+| `SpawnReq` (`SPAWN_REQ_*`) | 3 | 2 | 72 + tails | the spawner | the kernel (`check_shape`) |
 | `StartupBlock` (`STARTUP_*`) | 3 | 0 | 64 + tails | the kernel | `libsys`, `stdrt` (`StartupBlock::read`) |
 | `MsgDesc` (`MSG_*`) | 1 | 4 | 320 | both | the kernel (`version_ok`), servers |
 | io_ring page (`IO_RING_*`) | 1 | 8 | 3952 | the kernel, as one word at offset 0 | `libsys` (`Ring::adopt`) |
 
-Spawn 3.1 sizes include the counted tails in `Header.size`. The
-64-byte request prefix is followed by `nmoves * 32` bytes of `Move`,
+Spawn 3.2 sizes include the counted tails in `Header.size`. The
+72-byte request prefix (64 bytes in minors 0 and 1, which have no `page_limit`) is followed by `nmoves * 32` bytes of `Move`,
 `argv_bytes` of NUL-terminated arguments, and `pers_bytes` of opaque
 compatibility data. The declared size must equal that sum. The native
 caller sets `pers_bytes` to zero. The kernel applies its configured
@@ -1410,7 +1410,9 @@ changes meaning or goes away; such a change is a new major, which a reader
 refuses. A frozen surface takes a new major only for a security fix, and the
 table keeps its reason (`@break`). The node RPC frame, frozen at 2.2, was opened again once before any
 release for users, by a decision of the project owner: `tools/lint/abi_thaws.tsv` records each such
-reopening in one line, with both versions, the date and the reason, and the lint refuses any other. The smallest size a reader takes
+reopening in one line, with both versions, the date and the reason, and the lint refuses any other. The frame stays
+provisional until it carries the owner's epoch, the instance number, the schema and the machine's security level, and a
+test across two machines of different processors has refused every stale order. The smallest size a reader takes
 (`SPAWN_REQ_MIN_SIZE`, `STARTUP_MIN_SIZE`, `MSG_MIN_SIZE`) is that of the oldest
 minor it takes and stays when a field is added at the end. `SpawnReq` and
 `StartupBlock` have tails after their fields: a reader takes the fields of the
@@ -1462,7 +1464,7 @@ major.
 | shared types | `ABI` 1.8, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
 | `cap` (register-wide handle word, non-negative return) | `ABI` 1.8, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
 | errors | `STATUS_VERSION` 1.7, frozen | `abi::error`, `abi::exit_note` |
-| `SpawnReq`, `StartupBlock` | 3.1, 3.0, frozen | `abi::ushell` |
+| `SpawnReq`, `StartupBlock` | 3.2, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
 | the ring-3 file system methods `Node.read`, `Node.write`, `Node.seek`, `Dir.readdir` | provisional | `azos_devif::fs` |
 | `NODE_SEEK`, `fs::FILE_CURSOR` | foreign ABI, no promise | `abi::invoke`, `abi::fs` |
@@ -1648,7 +1650,8 @@ surface, whose minor rises.
 | a revoke that another machine has not confirmed | `CAP_REVOKE_REMOTE`, bit 1 of the result register `a1` | 0; a reader takes any value but 0 as not ended |
 | why a shared ring was closed | the ring's closed word: 2 the link was cut, 3 taken back, 4 its time ran out | 0 open, 1 closed; a reader takes any value but 0 as closed |
 | the longest a row takes to stop | topology key `stop_bound_ms` | the file is refused |
-| where a server lives | bits 25 to 27 of the answer of `CAP_INFO_QUERY`: 1 inside the kernel, 2 in a program, 3 in another machine (a proxy endpoint, never 2), 4 in a virtual machine; key `place` of a grant to demand it | 0; the file is refused |
+| where a server lives | bits 25 to 27 of the answer of `CAP_INFO_QUERY`: 1 inside the kernel, 2 in a program, 3 in another machine (a proxy endpoint, never 2), 4 in a virtual machine; key `place` of a grant to demand it. A handle that is no endpoint (a file, a socket) answers 0 there, which never means "here" | 0; the file is refused |
+| the runtime library's own port sources | bit 63 of a port key (`PORT_KEY_LIBRARY`) | the kernel takes any key; libsys answers `Denied` to a program's bind or unbind of one |
 | budgets of storage traffic and of bytes that leave | budget kinds 8 and 9 | no kind |
 | a budget that is an amount for each second | bit 7 of the kind byte (`BUDGET_RATE`); the kind has the seven below it. Without the bit the amount is a total | no kind |
 | secrets of one user and one signed program | ops 21 to 23 of `keys` (`secret_op`): save, use, forget; an inode kind of [azvol](storage.md) | `BadOp`; the volume is refused |
@@ -1688,7 +1691,7 @@ ring-3 users share:
 
 | Module | What it defines |
 |---|---|
-| `ushell` | The `SYS_SPAWN_EX` request (`SpawnReq` 3.1, 64-byte prefix and counted tails), the `StartupBlock` 3.0 (64-byte prefix, `KSB3` and counted tails) received in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
+| `ushell` | The `SYS_SPAWN_EX` request (`SpawnReq` 3.2, 72-byte prefix and counted tails), the `StartupBlock` 3.0 (64-byte prefix, `KSB3` and counted tails) received in `a1`, and the flag values of `LOG_CONSOLE_WAIT` and `SYS_STOP` (`KILL_*`, `StopReason`). |
 | `io_ring` | The io_ring page as ring 3 sees it: the version header at 0, offsets, ring sizes, opcodes and flags; the kernel's `IoRing` asserts its layout against them. |
 | `version` | The version header of the four structs that cross the boundary whole, and `check`. |
 | `foreign` | `ForeignFrame`, its alignment and red zone, the user flags mask, and the window the ring-3 runtime is mapped in (`RUNTIME_BASE`..`RUNTIME_LIMIT`, above the vDSO). |

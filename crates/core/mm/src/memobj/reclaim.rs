@@ -88,10 +88,26 @@ fn purge_locked(o: &mut MemObj) -> (u32, usize, Reclaim) {
 /// One `Rule::Purge` record per object, lock not held. An object goes whole, so
 /// the answer may pass `max_pages` by less than one object.
 pub fn memobj_purge_volatile(max_pages: usize, mem_locked: fn(u32) -> bool) -> usize {
+    purge_charged(None, max_pages, mem_locked)
+}
+
+/// [`memobj_purge_volatile`] for the objects charged to Domain `key` alone: what a Domain over its own watermark drops first, before
+/// any of its pages is compressed or written out.
+///
+/// Mutant `purge-of-any-domain`: another Domain's object goes too.
+pub fn memobj_purge_volatile_of(key: u32, max_pages: usize, mem_locked: fn(u32) -> bool) -> usize {
+    if key == 0 {
+        return 0;
+    }
+    purge_charged(Some(key), max_pages, mem_locked)
+}
+
+fn purge_charged(of: Option<u32>, max_pages: usize, mem_locked: fn(u32) -> bool) -> usize {
     let (mut freed, mut from, mut settle) = (0, 0, Settle::new());
     while freed < max_pages {
         let mut regions = MEMOBJS.lock();
-        let Some(i) = (from..regions.len()).find(|&i| purgeable(&regions[i], mem_locked)) else { break };
+        let ours = |o: &MemObj| of.is_none_or(|k| o.charge_key == k);
+        let Some(i) = (from..regions.len()).find(|&i| ours(&regions[i]) && purgeable(&regions[i], mem_locked)) else { break };
         from = i;
         if settle.more(&mut regions[i]) {
             let_go(regions);

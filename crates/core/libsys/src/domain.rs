@@ -145,7 +145,8 @@ fn spawn_with_domain(launch: CapRef<'_, Launch>, path: &[u8], req: Option<&mut [
     if prefix.version.size as usize != req.len() { return Err(SpawnError::Invalid); }
     prefix.flags |= SPAWN_F_DOMAIN_CAP;
     prefix.domain_cap = 0;
-    req[..azos_abi::ushell::SPAWN_REQ_SIZE].copy_from_slice(&prefix.to_bytes());
+    let fixed = prefix.fixed_len();
+    req.get_mut(..fixed).ok_or(SpawnError::Invalid)?.copy_from_slice(&prefix.to_bytes()[..fixed]);
     let r = start_lending(req, |block| unsafe { syscall3(SYS_SPAWN_EX, launch.raw() as u64, block, path.as_ptr() as u64) });
     if r <= 0 {
         return Err(spawn_error(r));

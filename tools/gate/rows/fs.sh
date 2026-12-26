@@ -2702,6 +2702,15 @@ gate_rows_ext4_a_ring_3_volume_through_the_vfs_ush_isa() {
                 "[EXT4] volume ext4 (partition 20dea7a0-c65c-537e-bd98-035a9b51b9ce) mounted read-only at /ext4, served by EXT4D.ELF on endpoint.ext4" \
                 "[EXT4D] serving a read-only ext4 volume on endpoint.ext4" \
                 "lost+found" "hello from ext4" "1000 3000 15000" "the needle is here"
+            # The same kernel on the disk without the ext4 partition: the server is told unneeded once, never started, and no
+            # grant of its row is refused. The canary starts it.
+            local ext4_absent="[EXT4] EXT4D.ELF not needed: volume ext4: partition 20dea7a0-c65c-537e-bd98-035a9b51b9ce is on no disk, or on two, not mounted"
+            USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|CAP-SEED\] REFUSED kind=Endpoint target=block\.gpt\.20dea7a0" par_row ushell_row \
+                "ext4: no partition, the server is not needed ($ush_isa)" "$ush_isa" "$ush_feat,CONFIG_FS_EXT4_RING3=y" PASS \
+                "echo ext4-absent-ok" 150 "$ext4_absent" "ext4-absent-ok"
+            USH_QEMU_EXTRA="-append canary=ext4-absent-starts" USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT" par_row ushell_row \
+                "ext4: no partition, server started canary ($ush_isa)" "$ush_isa" "$ush_feat,CONFIG_FS_EXT4_RING3=y" FAIL \
+                "echo ext4-absent-ok" 150 "$ext4_absent" "ext4-absent-ok"
 } # gate rows
 
 # gate-slot: sh_ps_and_the_inference_service_ush_isa 20

@@ -206,3 +206,48 @@ fn a_cow_clone_shares_frames_until_the_break_and_the_last_release_frees_them() {
     release_all_holders(&[B], clone);
     assert_eq!(azos_mm::shim_pages_in_use(), 0);
 }
+
+/// A write revoke tells the Domains it reaches that hold a writable mapping, no other, and is settled once they unmapped.
+/// Mutants `write-notice-every-holder` (D is told), `write-notice-settled-at-once` (settled while B writes).
+#[test]
+fn a_write_revoke_tells_the_writers_it_reaches_and_settles_when_they_unmap() {
+    const D: u32 = 24;
+    let _g = setup();
+    cap_store::reset(D);
+    let _h = Hooks::install();
+    let (cap_a, r) = created_and_mapped_by_a(2);
+    shared_and_mapped(A, B, cap_a, ROOT_B, VA_B, 2);
+    memobj_acquire_ref(D, r).expect("D takes a reference");
+    assert_eq!(memobj_note_mapping_ref(D, r, sp(0xD000), VA_C + 0x10_0000, 2, MapAccess::RW), Ok(true));
+    let key = cap_store::domain_key_of;
+    let below = |k| cap_store::held_below(A, cap_a.raw(), k, azos_abi::cap::ty::SHM, r);
+    assert!(below(key(B)), "B's copy is below A's");
+    assert!(!below(key(D)) && !below(key(A)), "D holds no capability below it, and A's own is not below itself");
+
+    let told = memobj_write_revoke_tell(r, key(A), false, below, |_| true);
+    if WRITE_REVOKE_NOTICE_MS == 0 {
+        assert!(told.is_empty(), "with the option 0 nobody is told");
+    } else {
+        assert_eq!(told.keys(), &[key(B)], "the writer the revoke reaches, not D, not the revoker");
+        assert!(memobj_write_revoke_tell(r, key(A), true, below, |_| true).is_empty(), "a real-time revoker tells nobody");
+        assert!(memobj_write_revoke_tell(r, key(A), false, below, |_| false).is_empty(), "a Domain with no watch is not waited for");
+        assert!(!memobj_write_revoke_settled(r, &told), "B still maps it writable");
+    }
+    assert_eq!(memobj_unmap_begin_ref(B, r), Ok(Some((VA_B, 2))));
+    memobj_unmap_end_ref(B, r);
+    assert!(memobj_write_revoke_settled(r, &told), "B unmapped");
+
+    cap_store::revoke_derived(A, cap_a.raw()).expect("A revokes");
+    assert_eq!(memobj_has_mapping_ref(D, r), Ok(true), "D is not swept");
+    release_all_holders(&[A, D], r);
+    assert_eq!(azos_mm::shim_pages_in_use(), 0);
+}
+
+/// Who waits: nobody with the option 0, while contained, or for a real-time revoker.
+#[test]
+fn a_write_revoke_waits_only_with_time_set_uncontained_and_not_real_time() {
+    assert!(write_revoke_waits(20, false, false));
+    assert!(!write_revoke_waits(0, false, false));
+    assert!(!write_revoke_waits(20, true, false));
+    assert!(!write_revoke_waits(20, false, true));
+}

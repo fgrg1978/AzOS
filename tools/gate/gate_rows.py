@@ -1677,6 +1677,72 @@ def check_filters(rs=None, sources=suite_sources, quiet=False):
     return bad
 
 
+HOST_NEEDS_RE = re.compile(r'host_needs!\([^;]*?,\s*"([^"]+)"\s*\);')
+EARLY_RETURN_RE = re.compile(r"^[ \t]*if !?azos_limits[^{\n]*\{\s*return;?\s*\}", re.M)
+# Files whose bare early returns another block converts; an entry whose file has none left fails.
+BARE_OWED = {"tests/host/syscall-tests/src/motor_guards.rs": "the motor block"}
+
+
+def host_skip_sites(root=ROOT):
+    """Every host_needs! of tests/host as (suite, file stem, test fn, needed lines), and every bare
+    early return on an option as file:line."""
+    sites, bare, base = [], [], os.path.join(root, "tests/host")
+    for suite in sorted(os.listdir(base)):
+        for d, ds, fs in os.walk(os.path.join(base, suite)):
+            ds[:] = [x for x in ds if x != "target"]
+            for f in sorted(x for x in fs if x.endswith(".rs")):
+                p = os.path.join(d, f)
+                with open(p, encoding="utf-8", errors="replace") as fh:
+                    raw = fh.read()
+                for m in EARLY_RETURN_RE.finditer(raw):
+                    bare.append("%s:%d" % (os.path.relpath(p, root), raw.count("\n", 0, m.start()) + 1))
+                src = RUST_COMMENT_LINE_RE.sub("", raw)
+                for m in HOST_NEEDS_RE.finditer(src):
+                    fns = TEST_FN_RE.findall(src, 0, m.start())
+                    sites.append((suite, f[:-3], fns[-1] if fns else "", m.group(1).split("+")))
+    return sites, bare
+
+
+def option_row_runs(r):
+    """(suite, Kconfig lines set, test filter) of an opt_host_row / preset_host_row; None for another row."""
+    a = r["args"]
+    if r["fn"] == "opt_host_row" and len(a) >= 4:
+        return a[1], set(a[2].split("+")), a[3]
+    if r["fn"] == "preset_host_row" and len(a) >= 5:
+        said = {a[3]} | ({a[5]} if len(a) > 5 else set())
+        return a[1], {"%s=n" % l[2:-len(" is not set")] if l.startswith("# CONFIG_") and l.endswith(" is not set") else l
+                      for l in said}, a[4]
+    return None
+
+
+def check_skips(rs=None, found=None, quiet=False, owed=BARE_OWED):
+    """A host test that returns early on an option (host_needs!, tests/host/host_skip.rs) has a row of its
+    suite that sets every line it needs and whose filter names it; a bare early return passes untold."""
+    rs = rs if rs is not None else rows()
+    sites, bare = found if found is not None else host_skip_sites()
+    runs = [x for x in map(option_row_runs, rs) if x and "$" not in x[0] + x[2]]
+    bad = 0
+    for p in bare:
+        if p.rsplit(":", 1)[0] in owed:
+            continue
+        if not quiet:
+            print("gate_rows: %s returns early on an option without host_needs! (tests/host/host_skip.rs)" % p)
+        bad = 1
+    for f, who in sorted(owed.items()):
+        if not any(p.rsplit(":", 1)[0] == f for p in bare):
+            if not quiet:
+                print("gate_rows: %s has no bare early return left: drop it from BARE_OWED (%s)" % (f, who))
+            bad = 1
+    for suite, stem, fn, need in sites:
+        path = "%s::%s" % (stem, fn)
+        if not any(s == suite and set(need) <= lines and filt and filt in path for s, lines, filt in runs):
+            if not quiet:
+                print("gate_rows: %s %s needs %s: no opt_host_row of the suite sets it and names the test"
+                      % (suite, path, "+".join(need)))
+            bad = 1
+    return bad
+
+
 def read_needs():
     """tools/gate/gate_needs.tsv: row key -> the keys it needs, in file order."""
     out = {}
@@ -2197,8 +2263,33 @@ def self_test():
         expect("canary: a commented-out `mod x;` is not a source", "ghost_test" not in got)
         expect("a file `include!`d into the suite's sources is a source", "included_test" in got)
         expect("a `mod x;` inside an inline module of a non-mod.rs file is a source", "grandchild_test" in got)
+    orow = dict(syn, fn="opt_host_row", args=["syn", "s", "CONFIG_A=y+CONFIG_B=n", "m::"])
+    site = ("s", "m", "t", ["CONFIG_A=y", "CONFIG_B=n"])
+    expect("an option row that sets the lines and names the test runs the skip",
+           check_skips([orow], ([site], []), owed={}) == 0)
+    for what, r in (("lacks a line", dict(orow, args=["syn", "s", "CONFIG_A=y", "m::"])),
+                    ("names another test", dict(orow, args=["syn", "s", "CONFIG_A=y+CONFIG_B=n", "other::"])),
+                    ("is of another suite", dict(orow, args=["syn", "u", "CONFIG_A=y+CONFIG_B=n", "m::"])),
+                    ("is a plain host row", dict(orow, fn="host_feature_row"))):
+        expect("canary: a row that %s runs the skip" % what, check_skips([r], ([site], []), True, {}) == 1)
+    prow = dict(syn, fn="preset_host_row", args=["syn", "s", "cell", "# CONFIG_B is not set", "t", "CONFIG_A=y"])
+    expect("a preset row's lines are the lines it says", check_skips([prow], ([site], []), owed={}) == 0)
+    expect("canary: a bare early return on an option passes", check_skips([orow], ([site], ["x.rs:1"]), True, {}) == 1)
+    expect("an owed file's bare early return is another block's", check_skips([orow], ([site], ["x.rs:1"]), owed={"x.rs": "b"}) == 0)
+    expect("canary: an owed file with no bare early return left passes",
+           check_skips([orow], ([site], []), True, {"x.rs": "b"}) == 1)
+    with tempfile.TemporaryDirectory() as td:
+        os.makedirs(os.path.join(td, "tests/host/s/src"))
+        with open(os.path.join(td, "tests/host/s/src/m.rs"), "w") as f:
+            f.write('#[test]\nfn t() {\n    host_needs!(azos_limits::A && !azos_limits::B, "CONFIG_A=y+CONFIG_B=n");\n}\n'
+                    '// fn ghost() {}\nfn u() {\n    if !azos_limits::A { return; }\n}\n')
+        got = host_skip_sites(td)
+        expect("host_skip_sites: %r" % (got,), got == ([site], ["tests/host/s/src/m.rs:7"]))
     gate_line = next(l for l in tier.splitlines() if 'lint "gate rows manifest"' in l)
     expect("the gate rows manifest lint prints every failure line", "sed -n 1," not in gate_line)
+    gate_sh = _read("tools/gate/rows/gate.sh")
+    manifest_row = gate_sh[gate_sh.index('ci_row_begin "gate rows manifest"'):].split("ci_row_end", 1)[0]
+    expect("the gate rows manifest row prints every failure line", "sed -n 1," not in manifest_row)
     isa_text = ('for i in rv arm; do\n    par "boot ($i)" boot_row "$i"\ndone\n'
                 'par "two" boot_row rv\npar "two" boot_row arm\nhost_job host_row "unit" suite\n')
     got = isa_lines(["boot (rv)", "boot (arm)", "two", "unit", "a lint"], isa_text)
@@ -2248,11 +2339,13 @@ def main(argv):
         return check_filters()
     if "--check-row-paths" in argv:
         return check_row_paths()
+    if "--check-skips" in argv:
+        return check_skips()
     if "--check-linux-native" in argv:
         return check_linux_native()
     if "--check" in argv:
         return (check_manifest() | check_areas() | check_functions() | row_args.check() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
-                | check_filters() | check_row_paths())
+                | check_filters() | check_row_paths() | check_skips())
     if "--robot-features" in argv:
         print("\n".join(robot_features()))
         return 0

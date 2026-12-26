@@ -424,3 +424,18 @@ fn accept_declares_handler_caps() {
     s.turn(&mut Taker);
     assert_eq!(s.kernel.declared, vec![0, 3]);
 }
+
+/// An event type this runtime does not know, a later kernel's, goes to the handler's `other` and the server keeps serving:
+/// it is neither a call nor a reason to stop. Mutant `srv-unknown-event-stops`.
+#[test]
+fn an_unknown_event_type_is_skipped() {
+    const LATER: u8 = 200;
+    let mut s = Scene::new(60);
+    s.srv.kernel.queued.push_back(ev(LATER, 0x5E));
+    let t = s.srv.turn(&mut s.h);
+    assert_eq!((t.event, t.calls, t.error), (Some(LATER), 0, None));
+    assert!(s.h.irqs.is_empty() && s.h.timers.is_empty() && s.h.doorbells.is_empty());
+    let h = s.call(0, 5);
+    assert!(s.turn_until(3, |e| e.calls.len() == 1), "the call after it was not served");
+    assert_eq!(s.answer(0, h), Some(6));
+}

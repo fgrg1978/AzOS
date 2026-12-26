@@ -230,10 +230,34 @@ pub(crate) fn sys_cap_derive(src_raw: u64, rights: u64, badge: u64, expiry_ns: u
     }
 }
 
+/// A revoke of a `Cap<Shm>` with `WRITE` first tells the Domains whose write mappings it will take, and waits until they have
+/// unmapped, the revoker is asked to stop, or `MM_WRITE_REVOKE_NOTICE_MS` passed.
+fn notice_writers(tid: u32, handle: CapHandle) {
+    use azos_ipc::memobj;
+    let Some(Some((kind, perms, resource))) = azos_caps::cap_store::with_table(tid, |t| t.peek_stored(handle)) else { return };
+    if kind != ty::SHM || !perms.contains(CapPerms::WRITE) {
+        return;
+    }
+    let revoker = azos_caps::cap_store::domain_key_of(tid);
+    let told = memobj::memobj_write_revoke_tell(
+        resource,
+        revoker,
+        azos_sched::thread_is_realtime(tid),
+        |key| azos_caps::cap_store::held_below(tid, handle, key, ty::SHM, resource),
+        |key| azos_ipc::port::port_object_going(resource, azos_sched::domain::index(key)),
+    );
+    if !told.is_empty() {
+        crate::sleep::wait_until_ms(memobj::WRITE_REVOKE_NOTICE_MS, 1, || {
+            crate::sleep::stop_requested() || memobj::memobj_write_revoke_settled(resource, &told)
+        });
+    }
+}
+
 /// `SYS_CAP_REVOKE`: see the number's doc.
 pub(crate) fn sys_cap_revoke(h: u64, out: &mut SyscallOut) -> i64 {
     let handle = handle_or_return!(h);
     let tid = azos_sched::current_task_tid();
+    notice_writers(tid, handle);
     match revoke_confirmed(tid, handle) {
         Ok(new) => {
             out.set([0; 6]);

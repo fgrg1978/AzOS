@@ -506,6 +506,7 @@ gate_rows_sshd_row() {
             order|orderwrong) needs=CONFIG_SSHD_ADMIN_PASSPHRASE=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\nCONFIG_SSHD_ADMIN_PASSPHRASE=y\n' ;;
             usb|usbwrong) needs=CONFIG_SSHD_USB_APPROVE=y
                 more='CONFIG_DRV_PCI=y\nCONFIG_USB_HOST=y\nCONFIG_USB_XHCI=y\nCONFIG_USB_STORAGE=y\nCONFIG_USB_STORAGE_VOLUME=y\nCONFIG_USB_ADMIT_WITHOUT_ROWS=n\nCONFIG_USB_APPROVE=y\nCONFIG_SSHD_USB_APPROVE=y\n' ;;
+            oldcopy|oldboth) needs=CONFIG_TPM_TIS_MMIO_DT=y; more='CONFIG_TPM=y\nCONFIG_TPM_TIS_MMIO_DT=y\n' ;;
             *) printf '%s\n' "$cfg"; return ;;
         esac
         out="${cfg%.config}-$2.config"
@@ -549,7 +550,9 @@ sys.exit("nobody refused the connection")
     # the key set before the port is looked at, and `same` is `preset` with the right key in the place of the wrong one.
     # `package` removes a package its machine has: a command line with the key alone does not, a session with the passphrase does.
     # `packagewrong` types another.
-    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|preset|early|same|package|packagewrong>: fd 8 is the console
+    # `oldset` is the first boot of a machine with a TPM: k1 is set and logs in, the caller's sk_snapshot keeps a copy of the
+    # disk, and k1 is removed. `oldback` boots that copy: k1 must not log in, and k2 set then must, so the network lives.
+    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|preset|early|same|package|packagewrong|oldset|oldback>: fd 8 is the console
         local log="$1" pid="$2" port="$3" code="$4" dir="$5" mode="$6" from=1 end=$(( $(date +%s) + 400 )) act=remove told='Removed\.'
         sk_since() { sed -n "$from,\$p" "$log" | LC_ALL=C tr -d '\r'; }
         sk_wait() { # sk_wait <ERE>: until the guest prints it after what was typed last
@@ -806,6 +809,24 @@ for i in range(3):
             sk_drop
             return "$rc"
         fi
+        if [ "$mode" = oldset ]; then
+            sk_wait '\[TPM\] SSH key: NV index 0x01500009 counts its changes' && sk_wait 'press Ctrl\+Alt\+Del' \
+                && sk_wait '\[sshd\] no key is enrolled' && sk_sak && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
+                && sk_add k1 && sk_in k1 && sleep "$(( 10#0$(sed -n 's/^CONFIG_FS_WRITEBACK_MAX_AGE_MS=//p' "$cfg") / 500 + 5 ))" \
+                && { sk_snapshot || { SK_WHY="no copy of the disk"; false; }; } \
+                && sk_key remove 'Removed\.' && sk_wait '\[sshd\] no key is enrolled' && sk_closed
+            return
+        fi
+        if [ "$mode" = oldback ]; then
+            sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] (no key is enrolled|listening on port 22)' || return
+            if sk_since | grep -aq '\[sshd\] listening on port 22'; then
+                SK_WHY="the old copy says k1 is enrolled"
+                sk_ssh k1 in-with-k1 && grep -aq in-with-k1 "$ROW_DIR/ssh.log" && SK_WHY="the old copy brought k1 back: it logs in"
+                return 1
+            fi
+            sk_closed && sk_add k2 && sk_in k2 && sk_out k1 'Permission denied'
+            return
+        fi
         [ "$mode" = keys ] || { act=show; told='logs you in over SSH'; }
         sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_closed && sk_sak \
             && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
@@ -839,16 +860,68 @@ for i in range(3):
         ! grep -aq ' refuse ' "$d/SSHLOGIN.LOG" || return 1
         SK_WHY=""
     }
-    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong>
-        local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN="" SK_SILENT=""
+    sshd_qemu() { # sshd_qemu <rv|arm> <kernel> <disk> <console> <log> [qemu args...]: the guest in the background, its pid in SSHD_QPID
+        local isa="$1" kimg="$2" img="$3" in="$4" log="$5"; shift 5
+        if [ "$isa" = rv ]; then
+            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
+                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device "$@" <"$in" >"$log" 2>&1 &
+        else
+            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
+                -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
+                -device virtio-blk-device,drive=hd0 -device virtio-rng-device "$@" <"$in" >"$log" 2>&1 &
+        fi
+        SSHD_QPID=$!
+    }
+    # The first user's key against an old copy of the disk, on a machine with a TPM (kernel/src/boot/tpm.rs
+    # `install_ssh_key_counter`): boot 1 is ssh_keys_script `oldset`, boot 2 `oldback` on the copy, with the same TPM.
+    # `oldboth` also puts back the TPM's state of the copy's moment, so k1 must log in again: the copy is a working disk,
+    # and only the TPM's count keeps k1 out in `oldcopy`.
+    sshd_old_copy() { # inside sshd_row, after qemu_wait; sets ended and SK_WHY
+        local tdir="$work/swtpm" spid boot i blog step rc
+        local -a tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis-device,tpmdev=tpm0)
+        sk_snapshot() { cp "$img" "$work/old.img" && { [ "$mode" != oldboth ] || cp "$tdir/tpm2-00.permall" "$work/old.permall"; }; }
+        mkdir -p "$tdir"
+        for boot in 1 2; do
+            blog="${log%.log}-boot1.log"; step=oldset
+            if [ "$boot" = 2 ]; then
+                blog="$log"; step=oldback; qemu_wait
+                mv "$work/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
+                [ "$mode" != oldboth ] || cp "$work/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; }
+            fi
+            rm -f "$tdir/sock"
+            swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate >"$work/swtpm$boot.log" 2>&1 &
+            spid=$!; i=0
+            while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+            if [ ! -S "$tdir/sock" ]; then
+                kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; SK_WHY="swtpm did not open its socket (boot $boot)"; return
+            fi
+            sshd_qemu "$isa" "$kimg" "$img" "$in" "$blog" ${nic[@]+"${nic[@]}"} "${tpm[@]}"
+            pid=$SSHD_QPID
+            exec 8>"$in"
+            if ssh_keys_script "$blog" "$pid" "$port" "$code" "$work" "$step"; then rc=0; else rc=1; fi
+            kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+            exec 8>&-
+            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+            [ "$rc" = 0 ] || { [ "$boot" = 2 ] || SK_WHY="boot 1: ${SK_WHY:-it stopped}"; return; }
+        done
+        ended=yes
+    }
+    sshd_row() { # sshd_row <label> <rv|arm> <login|nologin|canary|keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth>
+        local label="$1" isa="$2" mode="$3" code="" port="" in=/dev/null SK_WHY="" SK_OPEN="" SK_SILENT="" SSHD_QPID=""
         local -a nic=()
         printf "  %-26s" "${label}..."
+        case "$mode" in oldcopy|oldboth)
+            command -v swtpm >/dev/null 2>&1 || { skip_row "$label"; echo "SKIP (no swtpm on this host: the row needs a TPM)"; return 0; } ;;
+        esac
         local slug log img kimg cfg work seed pub tisa pid t0 feats=qemu
         slug="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//')"
         log="$CI_LOG_DIR/sshd-${slug}.log"; img="$CI_LOG_DIR/sshd-${slug}.img"; kimg="$CI_LOG_DIR/sshd-${slug}-kernel"; work="$CI_LOG_DIR/sshd-${slug}.d"
         rm -rf "${work:?}"; mkdir -p "$CI_LOG_DIR" "$work"; rm -f "$log" "$img" "$kimg"
         [ "$mode" = canary ] && feats="qemu,azos_topology/sshd-open-canary"
-        case "$mode" in usb|usbwrong) feats="qemu,pci,usb-xhci,usb-storage-volume" ;; esac
+        case "$mode" in
+            usb|usbwrong) feats="qemu,pci,usb-xhci,usb-storage-volume" ;;
+            oldcopy|oldboth) feats="qemu,tpm" ;;
+        esac
         if [ "$isa" = rv ]; then
             tisa=riscv64; cfg="$(sshd_row_cfg rv "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
             KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
@@ -861,7 +934,7 @@ for i in range(3):
             row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
         case "$mode" in
-            keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong)
+            keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth)
                 code="$(python3 tools/sign/companion_pin_provision.py "$img" random --user-code-out -)" \
                     && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C first -f "$work/k1" && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C second -f "$work/k2" \
                     && port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" \
@@ -900,18 +973,23 @@ for i in range(3):
         fi
         par_ready
         qemu_wait
-        if [ "$isa" = rv ]; then
-            "$QEMU_RV" -machine virt -nographic -bios default -kernel "$kimg" -smp 4 -global virtio-mmio.force-legacy=false \
-                -drive file="$img",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 -device virtio-rng-device ${nic[@]+"${nic[@]}"} <"$in" >"$log" 2>&1 &
-        else
-            "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$kimg" \
-                -global virtio-mmio.force-legacy=false -drive file="$img",if=none,format=raw,id=hd0 \
-                -device virtio-blk-device,drive=hd0 -device virtio-rng-device ${nic[@]+"${nic[@]}"} <"$in" >"$log" 2>&1 &
-        fi
-        pid=$!; t0=$(date +%s)
+        local ended=no
+        case "$mode" in oldcopy|oldboth)
+            sshd_old_copy
+            rm -rf "${work:?}/swtpm"
+            rm -f "${img:?}" "${kimg:?}" "${work:?}/old.img" "${work:?}/old.permall" "${work:?}/k1" "${work:?}/k2" "${in:?}"
+            case "$mode:$ended:$SK_WHY" in
+                oldcopy:yes:*) ok; rm -f "${log:?}" "${log%.log}-boot1.log" ;;
+                "oldboth:no:the old copy brought k1 back: it logs in") ok; echo "      canary caught: with the TPM put back too, the old copy logs k1 in"
+                    rm -f "${log:?}" "${log%.log}-boot1.log" ;;
+                *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      logs kept: ${log%.log}-boot1.log $log" ;;
+            esac
+            return ;;
+        esac
+        sshd_qemu "$isa" "$kimg" "$img" "$in" "$log" ${nic[@]+"${nic[@]}"}
+        pid=$SSHD_QPID; t0=$(date +%s)
         if [ -n "$code" ]; then
             exec 8>"$in"
-            local ended=no
             ssh_keys_script "$log" "$pid" "$port" "$code" "$work" "$mode" && ended=yes
             kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
             exec 8>&-
@@ -1047,6 +1125,8 @@ gate_rows_sshd_listens_with_a_login_sshd_isa() {
         par_row sshd_row "sshd: an order with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" orderwrong
         par_row sshd_row "sshd: a USB stick allowed over SSH ($sshd_isa)" "$sshd_isa" usb
         par_row sshd_row "sshd: a USB stick with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" usbwrong
+        par_row sshd_row "sshd: an old disk copy keeps a removed key out ($sshd_isa)" "$sshd_isa" oldcopy
+        par_row sshd_row "sshd: old disk copy with its old TPM canary ($sshd_isa)" "$sshd_isa" oldboth
 } # gate rows
 
 

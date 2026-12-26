@@ -351,7 +351,7 @@ fn drain(f: &Bx, b: &Buddy) -> Vec<usize> {
 
 #[test]
 fn buddy_list_order_follows_the_seed() {
-    if !azos_limits::ALLOC_RANDOM { return; }
+    host_needs!(azos_limits::ALLOC_RANDOM, "CONFIG_ALLOC_RANDOM=y");
     let order = |seed: u64| {
         let (f, b) = comb(128);
         if seed != 0 { b.reseed(&f.t, seed); }
@@ -374,7 +374,7 @@ fn buddy_list_order_follows_the_seed() {
 /// meets a new seed, so this row sees the lists walked.
 #[test]
 fn a_new_seed_on_the_allocation_path_walks_no_list() {
-    if !azos_limits::ALLOC_RANDOM { return; }
+    host_needs!(azos_limits::ALLOC_RANDOM, "CONFIG_ALLOC_RANDOM=y");
     let (f, b) = comb(128);
     b.observe(&f.t, 0x1234_5678_9abc_def1);
     assert_eq!(b.rotation_steps(), 0, "an allocation's seed check rotated the lists");
@@ -387,7 +387,7 @@ fn a_new_seed_on_the_allocation_path_walks_no_list() {
 
 #[test]
 fn buddy_random_placement_loses_nothing_and_merges_back() {
-    if !azos_limits::ALLOC_RANDOM { return; }
+    host_needs!(azos_limits::ALLOC_RANDOM, "CONFIG_ALLOC_RANDOM=y");
     let n = 1usize << MAX_ORDER.min(8);
     let f = bx(n, F_FREE);
     let b = Buddy::new();

@@ -340,10 +340,11 @@ mod ipi_mailbox {
 
 /// The shootdown's scan bound: one past the highest hart ever noted, never
 /// lowered, blind to ids it cannot index. Canary: `--features
-/// tlb-bound-canary` (the note records nothing) fails the first assertion.
+/// tlb-bound-canary` (the armed scan covers nobody) fails the mask assertion;
+/// the bound itself, which the IPIs read, stays whole.
 #[cfg(test)]
 mod tlb_bound {
-    use super::tlb::{hart_bound, note_hart_online, remote_mask, TLB_MAX_HARTS};
+    use super::tlb::{canary_scan_nobody, hart_bound, note_hart_online, remote_mask, scan_bound, TLB_MAX_HARTS};
     use azos_percpu::CpuMask;
 
     #[test]
@@ -361,7 +362,12 @@ mod tlb_bound {
         // cause. Nobody is excluded as self (`usize::MAX`).
         let root = 0x8123_4000usize;
         let published = |h: usize| if h == top { (8usize << 60) | (root >> 12) } else { 0 };
-        let found: CpuMask = remote_mask(published, hart_bound(), usize::MAX, root);
+        canary_scan_nobody(true);
+        let (armed, bound) = (scan_bound(), hart_bound());
+        canary_scan_nobody(false);
+        assert!(bound > top, "the armed canary lowered the bound the IPIs read to {bound}");
+        assert_eq!(scan_bound(), bound, "a disarmed scan covers the bound");
+        let found: CpuMask = remote_mask(published, armed, usize::MAX, root);
         assert_eq!(found.iter().collect::<Vec<_>>(), [top]);
         let cut: CpuMask = remote_mask(published, top, usize::MAX, root);
         assert!(cut.is_empty());

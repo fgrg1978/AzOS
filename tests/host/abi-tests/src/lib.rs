@@ -1410,11 +1410,34 @@ mod ushell_blocks {
         assert_eq!(SpawnReq::read_len(r.version, 0, 0), None);
         let decoded = SpawnReq::from_bytes(&wire).unwrap();
         assert_eq!(decoded, r);
-        let decoded_moves = [Move::from_bytes(&wire[64..96]).unwrap()];
+        let at = SPAWN_REQ_SIZE;
+        let decoded_moves = [Move::from_bytes(&wire[at..at + 32]).unwrap()];
         assert_eq!(decoded_moves, moves);
-        assert_eq!(shape(&decoded, &decoded_moves, &wire[96..104], &wire[104..]), Ok(()));
-        assert!(SpawnReq::from_bytes(&wire[..63]).is_none());
-        assert!(Move::from_bytes(&wire[64..95]).is_none());
+        assert_eq!(shape(&decoded, &decoded_moves, &wire[at + 32..at + 40], &wire[at + 40..]), Ok(()));
+        assert!(SpawnReq::from_bytes(&wire[..at - 1]).is_none());
+        assert!(Move::from_bytes(&wire[at..at + 31]).is_none());
+    }
+
+    /// **The page limit travels at offset 64 of minor 2, and only there.** It round-trips, a limit past 32 bits is refused,
+    /// and a request of minor 1 reads the first bytes of its move list as a move, never as a limit.
+    /// Mutants `spawn-limit-not-encoded`, `spawn-limit-wide-taken`.
+    #[test]
+    fn the_page_limit_is_a_field_of_minor_2() {
+        let r = SpawnReq { page_limit: 0x40, ..req(&[], b"", b"") };
+        let wire = r.to_bytes();
+        assert_eq!(u64::from_le_bytes(wire[64..72].try_into().unwrap()), 0x40);
+        assert_eq!(SpawnReq::from_bytes(&wire).unwrap().page_limit, 0x40);
+        assert!(shape(&r, &[], b"", b"").is_ok());
+        assert!(shape(&SpawnReq { page_limit: u64::from(u32::MAX), ..r }, &[], b"", b"").is_ok());
+        assert!(shape(&SpawnReq { page_limit: u64::from(u32::MAX) + 1, ..r }, &[], b"", b"").is_err());
+
+        let m = Move::handle(Role::In, file());
+        let old = azos_abi::version::Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR_DIR_CLASSES, 64 + size_of::<Move>());
+        let mut wire = SpawnReq { version: old, nmoves: 1, ..SpawnReq::default() }.to_bytes()[..64].to_vec();
+        wire.extend_from_slice(&m.to_bytes());
+        let decoded = SpawnReq::from_bytes(&wire).unwrap();
+        assert_eq!((decoded.page_limit, decoded.fixed_len()), (0, 64));
+        assert_eq!(shape(&decoded, &[m], b"", b""), Ok(()));
     }
 
     #[test]
@@ -1525,7 +1548,8 @@ mod ushell_blocks {
         assert_eq!((offset_of!(Move, handle), offset_of!(Move, role), offset_of!(Move, shape), offset_of!(Move, kind)), (0, 8, 10, 11));
         assert_eq!((offset_of!(Move, perms), offset_of!(Move, mflags), offset_of!(Move, pad), offset_of!(Move, expiry_ns)), (12, 14, 15, 16));
         assert_eq!(size_of::<SpawnReq>(), SPAWN_REQ_SIZE);
-        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, nmoves), offset_of!(SpawnReq, reserved)), (64, 16, 12, 40));
+        assert_eq!((SPAWN_REQ_SIZE, SPAWN_REQ_DOMAIN_CAP_OFFSET, offset_of!(SpawnReq, nmoves), offset_of!(SpawnReq, reserved)), (72, 16, 12, 40));
+        assert_eq!(offset_of!(SpawnReq, page_limit), 64);
         assert_eq!((size_of::<RoleEntry>(), offset_of!(RoleEntry, at)), (24, 16));
         assert_eq!((offset_of!(RoleEntry, handle), offset_of!(RoleEntry, role), offset_of!(RoleEntry, shape), offset_of!(RoleEntry, flags), offset_of!(RoleEntry, pad)), (0, 8, 10, 11, 12));
         assert_eq!(size_of::<StartupBlock>(), STARTUP_BLOCK_SIZE);
@@ -1601,7 +1625,7 @@ mod ushell_blocks {
     #[test]
     fn flag_and_limit_values() {
         assert_eq!((MOVE_KIND_HANDLE, MOVE_KIND_ENDPOINT, MOVE_F_OFFER), (0, 1, 1));
-        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (3, 1, 64));
+        assert_eq!((SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE), (3, 2, 72));
         assert_eq!((KILL_REQUEST, KILL_FORCE, KILL_SUBTREE), (1, 2, 1));
         assert_eq!(KILL_MAX_ANCESTRY, 8);
         assert_eq!((SPAWN_F_DIE_WITH_PARENT, SPAWN_F_USER), (1, 8));
@@ -2701,7 +2725,8 @@ mod version_header {
         assert_eq!(check(Header::new(2, 0, 63), 2, 0, 64), Err(VersionError::Short));
         assert_eq!(check(Header::new(2, 0, 0), 2, 0, 64), Err(VersionError::Short));
         assert!(!desc(Header::new(MSG_MAJOR, MSG_MINOR, MSG_MIN_SIZE - 1)).well_formed());
-        assert!(req(Header::new(SPAWN_REQ_MAJOR, 0, SPAWN_REQ_SIZE - 8)).check_header(32, 256 * 1024).is_err());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, 0, SPAWN_REQ_MIN_SIZE - 8)).check_header(32, 256 * 1024).is_err());
+        assert!(req(Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_MIN_SIZE)).check_header(32, 256 * 1024).is_err(), "minor 2 without its limit word");
         assert!(!startup(Header::new(STARTUP_MAJOR, 0, STARTUP_BLOCK_SIZE - 4), 0));
         assert!(StartupBlock::from_bytes(&[0u8; STARTUP_BLOCK_SIZE - 1]).is_none(), "fewer bytes than its fields");
     }

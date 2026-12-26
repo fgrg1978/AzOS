@@ -75,7 +75,7 @@ unsafe fn poll_queued(ring: *mut IoRing, r: u32, n: u32) {
 /// `acting-label-outlives`.
 #[test]
 fn polled_drive_keeps_agent_label() {
-    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && label::ENABLED, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y");
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
@@ -179,7 +179,7 @@ fn exec_keeps_published_label() {
 /// `ending-thread-principal-lost`.
 #[test]
 fn thread_drive_keeps_agent_label() {
-    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && label::ENABLED, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y");
     const THREAD: u32 = 0x7c1f_0002;
     struct Joined;
     impl Drop for Joined {

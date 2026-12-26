@@ -28,7 +28,8 @@ fn count(which: usize) {
         c.set(n);
         n
     });
-    assert!(n[0] < LIVELOCK, "livelock: the holder never ran");
+    // Said once, by the wait: the guard a failed test leaves is dropped with the thread, and a panic there ends the whole run.
+    assert!(which != 0 || n[0] < LIVELOCK, "livelock: the holder never ran");
 }
 
 /// The hook of this thread, if it set one.

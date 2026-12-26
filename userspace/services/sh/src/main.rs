@@ -1130,7 +1130,10 @@ impl Shell {
             let r = rb.finish(
                 sys::SPAWN_F_DIE_WITH_PARENT | sys::SPAWN_F_DOMAIN_CAP | if console_in { sys::SPAWN_F_CONSOLE_IN } else { 0 },
                 &mut storage,
-            );
+            ).and_then(|req| match held {
+                Some(pages) => spawn::set_page_limit(req, pages).map(|()| req),
+                None => Some(req),
+            });
             let started = match r {
                 Some(req) => sys::domain::launch_for(&image[..il]).and_then(|launch| sys::domain::spawn(launch, &image[..il + 1], Some(req))),
                 None => Err(sys::call_error::SpawnError::Invalid),
@@ -1171,17 +1174,6 @@ impl Shell {
             let dom = started.ok().and_then(|child| child.task).map_or(0, sys::Cap::into_raw);
             job.started(tid as u32, dom, folder);
             prev_read = next_read;
-            if let Some(pages) = held {
-                let set = sys::CapRef::<sys::targets::Domain>::from_raw(dom).map(|d| sys::domain::limit_pages(d, pages));
-                if !matches!(set, Some(Ok(()))) {
-                    err_line(name, match set {
-                        Some(Err(sys::call_error::DomainError::Denied)) => b"the limit is above the memory its row allows; stopped",
-                        _ => b"the memory limit could not be set; stopped",
-                    });
-                    failure = 1;
-                    break;
-                }
-            }
         }
         if let Some(r) = prev_read {
             let _ = sys::pipe::close(r.0);

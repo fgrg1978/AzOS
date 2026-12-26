@@ -4,6 +4,11 @@
 
 extern crate alloc;
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 #[expect(dead_code, reason = "the host allocator tests use only selected address operations")]
 #[path = "../../../../crates/core/mm/src/addr.rs"]
 mod addr;

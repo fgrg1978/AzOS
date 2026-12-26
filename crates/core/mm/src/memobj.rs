@@ -54,6 +54,10 @@ pub use payer::memobj_loan_pages;
 #[path = "memobj/transfer.rs"]
 mod transfer;
 pub use transfer::*;
+
+#[path = "memobj/write_notice.rs"]
+mod write_notice;
+pub use write_notice::*;
 #[path = "memobj/pipe.rs"]
 mod pipe;
 pub use pipe::*;

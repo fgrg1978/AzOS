@@ -512,13 +512,22 @@ azos_ktest::ktest_late! {
         }
         #[cfg(not(target_arch = "aarch64"))]
         {}
-        crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
         // x86_64: a reschedule IPI inside the toucher's window voids the run (`resched_ipis`). Run it again, a bounded number of times.
-        let mut tries = 1;
-        while SECOND_CAUSE.load(Ordering::SeqCst) == VOIDED && tries < VOIDED_RETRIES {
+        let probes = || -> Result<(), &'static str> {
             crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
-            tries += 1;
-        }
+            let mut tries = 1;
+            while SECOND_CAUSE.load(Ordering::SeqCst) == VOIDED && tries < VOIDED_RETRIES {
+                crate::ktest::probe("tlb-probe", runner, TOUCH, PROBE_PRIO, 1)?;
+                tries += 1;
+            }
+            Ok(())
+        };
+        #[cfg(target_arch = "riscv64")]
+        azos_arch::tlb::canary_scan_nobody(true);
+        let ran = probes();
+        #[cfg(target_arch = "riscv64")]
+        azos_arch::tlb::canary_scan_nobody(false);
+        ran?;
         if SECOND_CAUSE.load(Ordering::SeqCst) == VOIDED {
             return Err("every run was voided by a reschedule IPI in the toucher's window");
         }

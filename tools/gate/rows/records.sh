@@ -526,30 +526,12 @@ gate_rows_ktest_row() {
             skip_row; echo "skipped (the CPU model lacks what the row tests: [ISA] ${KTEST_SKIP_ISA})"
             rm -f "$log" "$kimg" "$kimg.elf" "$kimg.features"; return
         fi
-        local plan why="" k name got
+        local plan why=""
         plan="$(sed -n 's/^1\.\.\([0-9][0-9]*\)$/\1/p' "$log" | sed -n '1p')"
-        got="$(sed -n 's/^not ok [0-9][0-9]* - \([A-Za-z0-9_]*\)\( #.*\)\{0,1\}$/\1/p' "$log" | grep . | sort | tr '\n' ' ')"
-        want="$(printf '%s\n' $want | grep . | sort | tr '\n' ' ')"
         if [ -z "$plan" ]; then why="no TAP plan line (1..N)"
         elif [ "$plan" != "$n_want" ]; then
             why="plan 1..$plan, the source registers $n_want tests: $(python3 tools/gate/ktest_registry.py verify --isa "$isa" --select "$KTEST_FEATS$extra" --config "$rcfg" --log "$log" 2>&1)"
-        elif [ -n "$atleast" ]; then
-            for name in $want; do
-                case " $got " in *" $name "*) ;; *) why="not ok: [${got% }], expected at least [${want% }]" ;; esac
-            done
-        elif [ "$got" != "$want" ]; then why="not ok: [${got% }], expected [${want% }]"
-        elif grep -aq '^Bail out!' "$log"; then
-            # Only a canary that panics may stop the run, and only in its test.
-            for name in $want; do grep -aq "^Bail out! ktest: $name panicked" "$log" && why=bail; done
-            [ "$why" = bail ] && why="" || why="the run bailed out: $(grep -a '^Bail out!' "$log")"
-        else
-            k=1
-            while [ "$k" -le "$plan" ]; do
-                [ "$(grep -acE "^(not )?ok $k - " "$log")" = 1 ] || { why="test $k reported $(grep -acE "^(not )?ok $k - " "$log") times"; break; }
-                k=$((k + 1))
-            done
-            [ -z "$why" ] && ! grep -aqE "^# ktest: $plan tests, $((plan - $(printf '%s\n' $want | grep -c .))) passed" "$log" \
-                && why="no matching summary line"
+        else why="$(ktest_tap_why "$log" "$plan" "$atleast" "$want")" || why="the verdict did not run"
         fi
         if [ -z "$why" ] && [ -n "${6:-}" ]; then
             # One pattern per line, all required.
@@ -1264,29 +1246,10 @@ gate_rows_x86_ktest_row() {
         x86_qemu "$kimg" "$log" 300 "" -smp "${KTEST_SMP:-4}" ${KTEST_QEMU_EXTRA:-} ${app[@]+"${app[@]}"} ${drv[@]+"${drv[@]}"} || { rm -f "$kimg" "$kimg.features" ${dimg:+"$dimg"}; return; }
         rm -f ${dimg:+"$dimg"}
         plan="$(sed -n 's/^1\.\.\([0-9][0-9]*\)$/\1/p' "$log" | sed -n '1p')"
-        got="$(sed -n 's/^not ok [0-9][0-9]* - \([A-Za-z0-9_]*\)\( #.*\)\{0,1\}$/\1/p' "$log" | grep . | sort | tr '\n' ' ')"
-        want="$(printf '%s\n' $want | grep . | sort | tr '\n' ' ')"
         if [ -z "$plan" ]; then why="no TAP plan line (1..N)"
         elif [ "$plan" != "$n_want" ]; then
             why="plan 1..$plan, the source registers $n_want tests: $(python3 tools/gate/ktest_registry.py verify --isa x86 --select "$feats" --config "$rcfg" --log "$log" 2>&1)"
-        elif [ -n "$atleast" ]; then
-            for name in $want; do
-                case " $got " in *" $name "*) ;; *) why="not ok: [${got% }], expected at least [${want% }]" ;; esac
-            done
-        elif [ "$got" != "$want" ]; then why="not ok: [${got% }], expected [${want% }]"
-        elif grep -aq '^Bail out!' "$log"; then
-            # Only a canary that panics may stop the run, and only in its test
-            # (the rule `ktest_row` applies; K1's `ioring-rt-inline`).
-            for name in $want; do grep -aq "^Bail out! ktest: $name panicked" "$log" && why=bail; done
-            [ "$why" = bail ] && why="" || why="the run bailed out: $(grep -a '^Bail out!' "$log")"
-        else
-            k=1
-            while [ "$k" -le "$plan" ]; do
-                [ "$(grep -acE "^(not )?ok $k - " "$log")" = 1 ] || { why="test $k reported $(grep -acE "^(not )?ok $k - " "$log") times"; break; }
-                k=$((k + 1))
-            done
-            [ -z "$why" ] && ! grep -aqE "^# ktest: $plan tests, $((plan - $(printf '%s\n' $want | grep -c .))) passed" "$log" \
-                && why="no matching summary line"
+        else why="$(ktest_tap_why "$log" "$plan" "$atleast" "$want")" || why="the verdict did not run"
         fi
         if [ -z "$why" ] && [ -n "${6:-}" ]; then
             # One pattern per line, all required.
@@ -1501,6 +1464,9 @@ gate_rows_ktest_tlb_local_only_canary_x86() {
     # completes in the submit): `ioring_fsync_completes_after_flush`.
     par "ktest fork FP runtime canary (x86)" x86_ktest_row "ktest fork FP runtime canary (x86)" "" \
         "x86_ring3_syscall_fork_fp ioring_fsync_completes_after_flush" "canary=x86-fork-fp-skip,ioring-fsync-inline"
+    # The parent waits on its handle cut to 32 bits: the wait answers CapStale, which must be the verdict BAD, not a retry.
+    par "ktest fork wait handle canary (x86)" x86_ktest_row "ktest fork wait handle canary (x86)" "" \
+        "x86_ring3_syscall_fork_fp" "canary=x86-fork-wait-handle-cut"
     par "ktest chaos-inert canary (x86)" x86_ktest_row "ktest chaos-inert canary (x86)" "" \
         "$KTEST_CHAOS_INERT" "canary=chaos-inert"
     par "ktest low-half alias runtime canary (x86)" x86_ktest_row "ktest low-half alias runtime canary (x86)" "" \

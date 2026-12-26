@@ -434,6 +434,10 @@ export CI_TABLE_CELLS="$AZOS_OUT/build/image_hashes.rs=$PRIMARY_CONFIG;$AZOS_OUT
 #@fn host_cargo
 
 #@fn ci_debug_dump
+#@fn ktest_tap_why
+#@fn host_skips
+#@fn host_skips_unmet
+#@fn host_skips_told
 #@fn test_host
 
 # ── QEMU ────────────────────────────────────────────────────────────────────

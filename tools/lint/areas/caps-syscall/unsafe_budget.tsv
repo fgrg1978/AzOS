@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/caps	5	0	0	0	0	24
-crates/core/syscall	15	1	1	0	0	24
+crates/core/syscall	15	1	1	0	0	23
 userspace/tests/abichild	22	1	2	2	0	-
 userspace/tests/abitest	33	0	0	1	0	-
 userspace/tests/captest	14	1	1	1	0	-

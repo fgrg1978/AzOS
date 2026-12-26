@@ -603,9 +603,7 @@ fn cpu_weight_round_trips() {
 #[test]
 fn cpu_max_round_trips() {
     use azos_topology::parser::CPU_SHARE_ROW_MINOR;
-    if !azos_limits::SCHED_DOMAIN_SHARE {
-        return;
-    }
+    host_needs!(azos_limits::SCHED_DOMAIN_SHARE, "CONFIG_SCHED_DOMAIN_SHARE=y");
     let row = |minor: u16, keys: &str| format!("format = \"1.{minor}\"\n[task.A.ELF]\n{keys}caps = []\n");
     let now = |keys: &str| row(CPU_SHARE_ROW_MINOR, keys);
     let max = |keys: &str| {

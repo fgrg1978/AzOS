@@ -61,8 +61,8 @@ fn older_dir_entry_keeps_meaning() {
     use azos_abi::ushell::*;
     const MINOR_0_FLAGS: u8 = MOVE_F_OFFER | MOVE_F_SAME_RIGHTS;
     let take = |m: Move, minor: u16| {
-        let size = SPAWN_REQ_SIZE + core::mem::size_of::<Move>();
-        let version = azos_abi::version::Header::new(SPAWN_REQ_MAJOR, minor, size);
+        let fixed = SpawnReq { version: azos_abi::version::Header::new(SPAWN_REQ_MAJOR, minor, 0), ..SpawnReq::default() }.fixed_len();
+        let version = azos_abi::version::Header::new(SPAWN_REQ_MAJOR, minor, fixed + core::mem::size_of::<Move>());
         let r = SpawnReq { version, nmoves: 1, ..SpawnReq::default() };
         r.check_shape(&[m], b"", b"", 1, 0).map(|()| m.dir_rights())
     };

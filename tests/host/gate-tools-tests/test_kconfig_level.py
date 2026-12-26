@@ -118,7 +118,8 @@ class LevelMoves(unittest.TestCase):
 
     def test_ssh_admin_passphrase_follows_the_level(self):
         name = "SSHD_ADMIN_PASSPHRASE"
-        server = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_AARCH64=y")
+        # General makes no first user, so its server preset leaves SSH to whoever builds.
+        server = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_AARCH64=y", "CONFIG_SSHD=y")
         general, key_alone = "CONFIG_SECURITY_GENERAL=y", f"CONFIG_{name}=n"
         for lines, want, weaker in (((), "y", "n"), ((general,), "n", "n"), ((general, f"CONFIG_{name}=y"), "y", "n"), ((key_alone,), "n", "y")):
             got = self.scratch(*server, *lines)
@@ -132,7 +133,7 @@ class LevelMoves(unittest.TestCase):
 
     def test_ssh_package_admission_starts_off_and_is_named(self):
         name = "SSHD_ADMIN_PKG_ADMIT"
-        server = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_AARCH64=y")
+        server = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_AARCH64=y", "CONFIG_SSHD=y")
         for level in ("GENERAL", "HARDENED", "SEPARATION_STATIC"):
             lines = (*server, f"CONFIG_SECURITY_{level}=y", "CONFIG_SSHD_ADMIN_TOOLS=y")
             for more, want in (((), "n"), ((f"CONFIG_{name}=y",), "y")):

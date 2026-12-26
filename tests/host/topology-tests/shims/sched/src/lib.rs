@@ -33,7 +33,8 @@ pub fn current_user_pt() -> usize {
 #[derive(Default)]
 struct FakePool {
     live: Vec<(u32, usize)>,
-    stale_once: Option<(u32, usize)>,
+    /// A TID, the slot it had, and how many lookups still answer it.
+    stale: Option<(u32, usize, u32)>,
 }
 
 static POOL: Mutex<Option<FakePool>> = Mutex::new(None);
@@ -64,12 +65,17 @@ pub fn shim_kill(tid: u32) {
 
 /// Answer the *next* lookup of `tid` with `slot`, then go back to the truth.
 pub fn shim_stale_once(tid: u32, slot: usize) {
-    with(|p| p.stale_once = Some((tid, slot)));
+    shim_stale_for(tid, slot, 1);
+}
+
+/// Answer the next `lookups` of `tid` with `slot`.
+pub fn shim_stale_for(tid: u32, slot: usize, lookups: u32) {
+    with(|p| p.stale = Some((tid, slot, lookups)));
 }
 
 /// Drop an unconsumed [`shim_stale_once`].
 pub fn shim_clear_stale() {
-    with(|p| p.stale_once = None);
+    with(|p| p.stale = None);
 }
 
 static SERVER_WAKES: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -87,9 +93,9 @@ pub fn shim_take_server_wakes() -> Vec<u32> {
 /// Translate a TID to a task-pool slot index.
 pub fn idx_for_tid(tid: u32) -> Option<usize> {
     with(|p| {
-        if let Some((t, slot)) = p.stale_once {
+        if let Some((t, slot, left)) = p.stale {
             if t == tid {
-                p.stale_once = None;
+                p.stale = (left > 1).then_some((t, slot, left - 1));
                 return Some(slot);
             }
         }

@@ -789,6 +789,10 @@ def self_test_programs(eq):
         red("a static that is gone", "delete its line")
         red("a program that fell", "record it")
         eq("the lower number is taken", (says("--update", elf)[0], read_programs(table)[0]["aarch64", "svc"][:2]), (0, (8192, 3)))
+        with open(table) as f:
+            kept = [line for line in f if not line.startswith("static\tsvc")]
+        with open(table, "w") as f:
+            f.writelines(kept)
         other = os.path.join(root, "other.elf")
         put(other, small)
         red("a recorded program left out", "not among the programs given", other)
@@ -810,7 +814,7 @@ def self_test_programs(eq):
         eq("the first number of an ISA", says("--config", cfg, "--update", elf, other)[0], 0)
         eq("the preset's number and why, the generic one as it was",
            {k: v for k, v in read_programs(table)[0].items() if k[0] != "x86_64/server"},
-           {("aarch64", "svc"): (8192, 3, "a table"), ("aarch64/server", "svc"): (1056768, 260, "4096 tasks")})
+           {("aarch64", "svc"): (8192, 3, "a table"), ("aarch64/server", "svc"): (1056768, 259, "4096 tasks")})
         eq("only the program with a number is held", [w in says("--config", cfg, elf, other)[1] for w in
                                                      ("aarch64/server, 1 programs", "; 1 without a number of their own")], [True, True])
         red("a held program left out", "not among the programs given", "--config", cfg, other)

@@ -92,7 +92,7 @@ fn polled_send_keeps_published_label() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
     use azos_net::socket::{self, SockAddr};
-    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && label::ENABLED, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y");
     let _g = serial();
     let _w = Window::open();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
@@ -176,7 +176,7 @@ fn held_after_poll(thread: u32) -> [(u32, u32); 2] {
 #[test]
 fn polled_receive_labelled_until_read() {
     use azos_abi::ipc_msg::LABEL_AGENT;
-    if !azos_limits::IORING_SQPOLL || !azos_ipc::endpoint::label::ENABLED { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && azos_ipc::endpoint::label::ENABLED, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y");
     let _g = serial();
     assert_eq!(held_after_poll(0), [(LABEL_AGENT, 0), (0, 0)], "held until read, and no longer");
 }
@@ -186,7 +186,7 @@ fn polled_receive_labelled_until_read() {
 #[test]
 fn polled_receive_marks_every_thread() {
     use azos_abi::ipc_msg::LABEL_AGENT;
-    if !azos_limits::IORING_SQPOLL || !azos_ipc::endpoint::label::ENABLED || azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && azos_ipc::endpoint::label::ENABLED && !azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y+CONFIG_IPC_LABELS_PER_THREAD=n");
     const THREAD: u32 = 0x7c1f_0004;
     let _g = serial();
     let _thread = call_label::bound(THREAD, SLOT + 2);
@@ -223,7 +223,7 @@ impl Drop for LabelGate {
 fn polled_traffic_keeps_agent_envelope() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
-    if !azos_limits::IORING_SQPOLL || !label::ENABLED { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && label::ENABLED, "CONFIG_IORING_SQPOLL=y+CONFIG_IPC_LABELS=y");
     const DENIED: i32 = Status::Denied.to_syscall_ret() as i32;
     let _g = serial();
     let _w = Window::open();

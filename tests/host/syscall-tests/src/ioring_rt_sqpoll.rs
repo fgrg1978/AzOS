@@ -7,7 +7,7 @@
 /// **Mutations.** Delete the real-time check in `spawn` (canary `sqpoll-rt-owner-banded-canary`): the refusal row goes red. Read `task_priority` instead of the base priority (same canary): the priority row goes red. Drop the record: the record row goes red.
 #[test]
 fn sqpoll_never_in_the_band() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_ipc::io_ring::{IO_ERR_SQPOLL_NO_TASK, OP_SQPOLL_START};
     struct Realtime(u32);
     impl Drop for Realtime {
@@ -167,7 +167,7 @@ fn linked_timer() -> (u64, [SqEntry; 2]) {
 /// **Canary** `sqpoll-linked-timer-late-canary`.
 #[test]
 fn poller_wakes_for_linked_timer() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let _g = serial();
     let (due, entries) = linked_timer();
     static DONE: AtomicU32 = AtomicU32::new(0);
@@ -191,7 +191,7 @@ fn poller_wakes_for_linked_timer() {
 /// **Canary** `sqpoll-due-timer-spins-canary`.
 #[test]
 fn due_timer_never_spins_poller() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let _g = serial();
     let (due, entries) = linked_timer();
     let sleeps = poller_sleeps(0x7c1e_0007, &entries, |n, until, ring| {

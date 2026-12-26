@@ -6,6 +6,7 @@ use azos_abi::call_error::PortError;
 use azos_abi::cap::targets::{Domain, Endpoint, IoRing, Port, Shm};
 use azos_abi::cap::{Cap, CapRef};
 use azos_abi::invoke::{DOMAIN_CREATE_PORT, DOMAIN_SELF, PORT_BIND, PORT_DESTROY, PORT_POLL};
+use azos_abi::reserved::PORT_KEY_LIBRARY;
 use azos_abi::syscall_nr::{
     port_event_decode, PortEventInfo, PORT_BIND_F_REMOVE, PORT_WAIT_EVENT_BYTES, PORT_EVENT_OVERFLOW, PORT_EVENT_PRESSURE, PORT_EVENT_TRIM, PORT_SRC_CALLS, PORT_SRC_DOMAIN,
     PORT_EVENT_LAZY, PORT_SRC_DOORBELL, PORT_SRC_ENDPOINT, PORT_SRC_LAZY, PORT_SRC_OBJECT, PORT_SRC_PRESSURE, PORT_SRC_RING, PORT_SRC_TIMER, PORT_TIMER_CLOCK_SHIFT,
@@ -71,8 +72,10 @@ fn create_with(flags: u64) -> Result<Cap<Port>, PortError> {
 }
 
 /// Report `source` on `port` under `key` (`WRITE` on the port, `READ` on the source). `NotServer` if this task does not serve the endpoint, `Busy` if it reports elsewhere, `Cap(NoSpace)` if the source table is full.
+/// `Denied`, with no call, for a key of the runtime library's ([`PORT_KEY_LIBRARY`]).
 #[inline(always)]
 pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), PortError> {
+    own_key(key)?;
     let w = match source {
         Source::Calls(ep) => [PORT_SRC_CALLS, ep.raw() as u64, key, 0],
         Source::Senders(ep) => [PORT_SRC_ENDPOINT, ep.raw() as u64, key, 0],
@@ -96,13 +99,21 @@ pub fn bind(port: CapRef<'_, Port>, source: Source<'_>, key: u64) -> Result<(), 
 /// Drop sources of `kind` bound under `key`. `NoSource` when there were none.
 #[inline(always)]
 pub fn unbind(port: CapRef<'_, Port>, kind: Kind, key: u64) -> Result<(), PortError> {
+    own_key(key)?;
     done(invoke_values::<PORT_BIND>(port.raw(), [kind as u64 | PORT_BIND_F_REMOVE, 0, key, 0]).0)
 }
 
 /// Stop observing the pressure of the Domain `domain` names, bound under `key`. `NoSource` when this port was not its observer.
 #[inline(always)]
 pub fn unobserve(port: CapRef<'_, Port>, domain: CapRef<'_, Domain>, key: u64) -> Result<(), PortError> {
+    own_key(key)?;
     done(invoke_values::<PORT_BIND>(port.raw(), [PORT_SRC_PRESSURE | PORT_BIND_F_REMOVE, domain.raw() as u64, key, 0]).0)
+}
+
+/// A program's keys leave the runtime library's ([`PORT_KEY_LIBRARY`]) alone.
+#[inline(always)]
+fn own_key(key: u64) -> Result<(), PortError> {
+    if key & PORT_KEY_LIBRARY != 0 { Err(PortError::Denied) } else { Ok(()) }
 }
 
 /// Next event, or `None` if none is pending. Does not block.

@@ -1197,9 +1197,7 @@ fn domain_bind_needs_wait_class() {
     use azos_caps::cap::targets::Domain as DomainCap;
     use azos_sched::domain;
     let _g = serial();
-    if !azos_limits::DOMAIN_DEATH_NOTICE {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_DEATH_NOTICE, "CONFIG_DOMAIN_DEATH_NOTICE=y");
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
     ring3(a, SLOT_A);
@@ -2094,9 +2092,7 @@ fn a_map_or_a_release_inside_a_map_is_refused() {
 /// offset binds.
 #[test]
 fn a_doorbell_offset_outside_its_region_is_refused() {
-    if !azos_limits::FUTEX_SHARED {
-        return;
-    }
+    host_needs!(azos_limits::FUTEX_SHARED, "CONFIG_FUTEX_SHARED=y");
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
@@ -4012,9 +4008,7 @@ fn stray_bit_in_every_handler() {
 
 #[test]
 fn foreign_words_in_every_handler() {
-    if !azos_limits::CAP_HANDLE_MASK {
-        return;
-    }
+    host_needs!(azos_limits::CAP_HANDLE_MASK, "CONFIG_CAP_HANDLE_MASK=y");
     let _g = serial();
     let a = fresh_tid();
     let b = fresh_tid();

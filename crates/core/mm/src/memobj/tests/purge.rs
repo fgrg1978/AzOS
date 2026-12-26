@@ -168,3 +168,26 @@ fn dropping_clean_cache_pages_writes_a_purge_record() {
     }
     assert_eq!(memobj_paged_close_ref(r), Ok(()));
 }
+
+/// A Domain over its own watermark drops its own volatile objects and no other Domain's.
+/// Mutant `purge-of-any-domain`: B's object goes too.
+#[test]
+fn a_domain_purge_takes_only_its_own_volatile_objects() {
+    let _g = setup();
+    let _h = Hooks::install();
+    let (cap_a, ra) = create_volatile(A, 2);
+    let (cap_b, rb) = create_volatile(B, 3);
+    assert_eq!(memobj_set_volatile_ref(A, ra, true), Ok(false));
+    assert_eq!(memobj_set_volatile_ref(B, rb, true), Ok(false));
+    let a = cap_store::domain_key_of(A);
+
+    assert_eq!(memobj_purge_volatile_of(0, 8, nobody_is_locked), 0, "no Domain names no objects");
+    assert_eq!(memobj_purge_volatile_of(a, 8, nobody_is_locked), 2, "A's object, whole");
+    assert_eq!(memobj_describe_ref(ra).unwrap().purge, PurgeState::Purged);
+    assert_eq!(memobj_describe_ref(rb).unwrap().purge, PurgeState::Volatile, "B's is not A's to drop");
+    assert_eq!(memobj_purge_volatile_of(a, 8, nobody_is_locked), 0, "nothing of A's is left");
+
+    release(A, cap_a).expect("A lets go");
+    release(B, cap_b).expect("B lets go");
+    assert_eq!(azos_mm::shim_pages_in_use(), 0);
+}

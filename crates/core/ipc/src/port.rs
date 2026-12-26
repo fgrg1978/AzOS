@@ -2023,6 +2023,46 @@ pub fn port_object_lost(obj: u32) {
     }
 }
 
+/// A revoke is about to take the write mapping of the memory object `obj` that the Domain whose capability table is `table` holds: its
+/// bindings of the object end now with `PORT_EVENT_SOURCE_GONE` (`Revoked`), while its capability still unmaps. `true` when one was
+/// marked. Any context that holds no port lock.
+pub fn port_object_going(obj: u32, table: usize) -> bool {
+    if !azos_limits::IPC_PORT_NOTICES {
+        return false;
+    }
+    let tag = (table as u16).wrapping_add(1);
+    let mut told = false;
+    for i in 0..MAX_PORTS {
+        if SLOTS[i].hints.load(Ordering::Acquire) & HINT_SOURCES == 0 {
+            continue;
+        }
+        let (r, woken) = {
+            let mut t = lock_slot(i);
+            if !t.active {
+                continue;
+            }
+            let mut marked = false;
+            let mut from = 0;
+            while let Some(s) = t.sources.next_match(from, |src| src.kind == PortSourceKind::Object(obj) && src.binder == tag && src.gone == 0) {
+                t.sources.edit(s, |x| {
+                    x.gone = azos_abi::error::Status::Revoked as u16;
+                    x.count = 0;
+                });
+                ready_push(&mut t, s);
+                marked = true;
+                from = s + 1;
+            }
+            if !marked {
+                continue;
+            }
+            told = true;
+            (LAYOUT.pack(i as u32, t.generation), detach_waiters_locked(&mut t, WaiterState::Woken))
+        };
+        woken.wake(r);
+    }
+    told
+}
+
 /// The sources [`port_unbind_key`] removed: for each io_ring, its
 /// packed reference and the link it stored, so the caller can clear the
 /// object's side (a timer has no object side).

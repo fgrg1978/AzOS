@@ -10,6 +10,7 @@ import unittest
 ROOT = Path(__file__).resolve().parents[3]
 STUBS = """
 source tools/gate/ci/area/arch-aarch64.sh
+source tools/gate/ci/area/gate-rows.sh
 source tools/gate/rows/arch-aarch64.sh
 source tools/gate/rows/arch-aarch64.d/package_set.sh
 source tools/gate/rows/userspace.sh

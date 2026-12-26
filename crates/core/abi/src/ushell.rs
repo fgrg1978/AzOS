@@ -21,14 +21,16 @@ use crate::version::{check, Header};
 pub const SPAWN_REQ_MAJOR: u16 = 3;
 /// Minor 1: [`MOVE_F_DIR_CLASSES`]. It adds no field.
 pub const SPAWN_REQ_MINOR_DIR_CLASSES: u16 = 1;
+/// Minor 2: [`SpawnReq::page_limit`], 8 bytes after the fields of minor 1.
+pub const SPAWN_REQ_MINOR_PAGE_LIMIT: u16 = 2;
 /// `SpawnReq`'s minor.
-pub const SPAWN_REQ_MINOR: u16 = SPAWN_REQ_MINOR_DIR_CLASSES;
+pub const SPAWN_REQ_MINOR: u16 = SPAWN_REQ_MINOR_PAGE_LIMIT;
 /// The oldest minor the kernel takes.
 pub const SPAWN_REQ_MIN_MINOR: u16 = 0;
 /// The bytes of the fields of [`SPAWN_REQ_MIN_MINOR`]: a number, since [`SPAWN_REQ_SIZE`] grows with a later minor.
 pub const SPAWN_REQ_MIN_SIZE: usize = 64;
 /// The bytes of the fixed fields of each minor: one that adds a field adds its size here.
-const SPAWN_REQ_FIXED: [usize; SPAWN_REQ_MINOR as usize + 1] = [SPAWN_REQ_MIN_SIZE, 64];
+const SPAWN_REQ_FIXED: [usize; SPAWN_REQ_MINOR as usize + 1] = [SPAWN_REQ_MIN_SIZE, 64, 72];
 const _: () = assert!(SPAWN_REQ_FIXED[SPAWN_REQ_MINOR as usize] == SPAWN_REQ_SIZE);
 /// Header of an empty request. A writer sets `size` to include its tails.
 pub const SPAWN_REQ_VERSION: Header = Header::new(SPAWN_REQ_MAJOR, SPAWN_REQ_MINOR, SPAWN_REQ_SIZE);
@@ -421,10 +423,14 @@ pub struct SpawnReq {
     pub reserved32: u32,
     /// Zero.
     pub reserved: [u64; 3],
+    /// The most pages, of the running kernel's size, the child's Domain may be charged, in force before the child runs one
+    /// instruction ([`SPAWN_REQ_MINOR_PAGE_LIMIT`]). 0 keeps the limit it inherits. A limit above the one in force is
+    /// `Denied`, one above `u32::MAX` is `Invalid`; pages its image took already stay charged.
+    pub page_limit: u64,
 }
 
 /// Size of the fixed [`SpawnReq`] prefix in bytes.
-pub const SPAWN_REQ_SIZE: usize = 64;
+pub const SPAWN_REQ_SIZE: usize = 72;
 /// Byte offset of [`SpawnReq::domain_cap`], the word the kernel writes back.
 pub const SPAWN_REQ_DOMAIN_CAP_OFFSET: usize = 16;
 const _: () = assert!(core::mem::size_of::<Move>() == 32);
@@ -446,6 +452,7 @@ const _: () = assert!(core::mem::offset_of!(SpawnReq, pers_bytes) == 28);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, argv_bytes) == 32);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, reserved32) == 36);
 const _: () = assert!(core::mem::offset_of!(SpawnReq, reserved) == 40);
+const _: () = assert!(core::mem::offset_of!(SpawnReq, page_limit) == 64);
 
 /// Why a request is malformed before looking at a capability table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -477,6 +484,7 @@ impl SpawnReq {
             || args_bytes as usize > args_max || self.argc > self.argv_bytes
             || self.argc.checked_mul(8).is_none()
             || self.domain_cap != 0 || self.reserved32 != 0 || self.reserved != [0; 3]
+            || self.page_limit > u64::from(u32::MAX)
             || self.flags & !SPAWN_F_KNOWN != 0
             || self.flags & (SPAWN_F_DOMAIN_CAP | SPAWN_F_DOMAIN_LEND) == SPAWN_F_DOMAIN_LEND
         {
@@ -495,7 +503,14 @@ impl SpawnReq {
             domain_cap: u64_at(16), argc: u32_at(24), pers_bytes: u32_at(28),
             argv_bytes: u32_at(32), reserved32: u32_at(36),
             reserved: [u64_at(40), u64_at(48), u64_at(56)],
+            page_limit: u64_at(64),
         })
+    }
+
+    /// The bytes of the fixed fields of this request's own minor: where its tails start, and how much of
+    /// [`to_bytes`](Self::to_bytes) a writer puts back over it.
+    pub fn fixed_len(&self) -> usize {
+        crate::fixed::len(&SPAWN_REQ_FIXED, self.version.minor)
     }
 
     /// Encode the fixed prefix. The writer appends the three tails.
@@ -513,6 +528,7 @@ impl SpawnReq {
         for (i, word) in self.reserved.iter().enumerate() {
             put(40 + i * 8, &word.to_le_bytes());
         }
+        put(64, &self.page_limit.to_le_bytes());
         b
     }
 

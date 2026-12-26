@@ -26,6 +26,11 @@
 //! specifically (`azos_drv_*`: the hardware bus and the partition table). See `shims/*/src/lib.rs` for what each
 //! stand-in actually provides.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 // The driver class crates the compiled sources name, all served by the
 // one host stand-in `topology_seed_test_drivers`.
 extern crate topology_seed_test_drivers as azos_drv_base;

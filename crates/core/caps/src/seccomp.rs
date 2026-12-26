@@ -898,8 +898,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
         ],
         audit: false,
-        // `DOMAIN_NARROW`: `limit --mem`, on the handle of a child the shell just started.
-        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_SUBDIR, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP, DOMAIN_UPTIME, DOMAIN_NARROW],
+        ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_SUBDIR, NODE_READ, NODE_WRITE, DOMAIN_WAIT, MEMOBJ_END_DROP, DOMAIN_UPTIME],
         ifaces: NO_IFACES,
     },
     // The Terminal object's server. The ONLY profile that lists the console

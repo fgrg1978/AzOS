@@ -434,3 +434,19 @@ fn narrow(key: Key, w: [u64; azos_abi::ipc_msg::MSG_WORDS_MAX]) -> i64 {
         Err(NarrowError::NoDomain) => Status::CapStale.to_syscall_ret(),
     }
 }
+
+/// Hold the fresh Domain of the spawned `child`, which has not run, to `pages` (`SpawnReq::page_limit`, not 0), one way as
+/// [`narrow`]: what its image took already stays, and the next charge past the limit is refused. `Invalid` past 32 bits or for
+/// a child in the spawner's own Domain, `Denied` above the limit in force, `NoTask` for a child in no Domain.
+pub(crate) fn limit_spawned(spawner: u32, child: u32, pages: u64) -> Result<(), Status> {
+    use domain::{Narrow, NarrowError};
+    let pages = u32::try_from(pages).map_err(|_| Status::Invalid)?;
+    let key = azos_sched::tid_domain(child).ok_or(Status::NoTask)?;
+    if azos_sched::tid_domain(spawner) == Some(key) {
+        return Err(Status::Invalid);
+    }
+    domain::narrow(key, Narrow { no_endpoints: false, no_ports: false, memobj_max_pages: 0, pages }).map_err(|e| match e {
+        NarrowError::Widen => Status::Denied,
+        NarrowError::NoDomain => Status::NoTask,
+    })
+}

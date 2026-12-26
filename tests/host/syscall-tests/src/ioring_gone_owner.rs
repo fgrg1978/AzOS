@@ -10,7 +10,7 @@ fn gone_owner_queues_nothing() {
     use super::queued_blocks::{bill, billed, device, done as end_scene, drain_layer, poll, scene, start, token, unbill, Ledger, OWNER, OWNER_DOMAIN};
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::BlockStart;
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let _g = serial();
     scene();
     let buf = [0x5Au8; 512];

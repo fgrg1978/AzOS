@@ -1129,11 +1129,12 @@ spawn_req	const SPAWN_F_KNOWN	u32=SPAWN_F_DIE_WITH_PARENT|SPAWN_F_CONSOLE_IN|SPA
 spawn_req	const SPAWN_F_USER	u32=8
 spawn_req	const SPAWN_REQ_DOMAIN_CAP_OFFSET	usize=16
 spawn_req	const SPAWN_REQ_MAJOR	u16=3
-spawn_req	const SPAWN_REQ_MINOR	u16=SPAWN_REQ_MINOR_DIR_CLASSES
+spawn_req	const SPAWN_REQ_MINOR	u16=SPAWN_REQ_MINOR_PAGE_LIMIT
 spawn_req	const SPAWN_REQ_MINOR_DIR_CLASSES	u16=1
+spawn_req	const SPAWN_REQ_MINOR_PAGE_LIMIT	u16=2
 spawn_req	const SPAWN_REQ_MIN_MINOR	u16=0
 spawn_req	const SPAWN_REQ_MIN_SIZE	usize=64
-spawn_req	const SPAWN_REQ_SIZE	usize=64
+spawn_req	const SPAWN_REQ_SIZE	usize=72
 spawn_req	const SPAWN_REQ_VERSION	Header=Header::new(SPAWN_REQ_MAJOR,SPAWN_REQ_MINOR,SPAWN_REQ_SIZE)
 spawn_req	enum SpawnReqError	repr(Rust)
 spawn_req	field Move.at	#8 u64
@@ -1150,6 +1151,7 @@ spawn_req	field SpawnReq.argv_bytes	#6 u32
 spawn_req	field SpawnReq.domain_cap	#3 u64
 spawn_req	field SpawnReq.flags	#1 u32
 spawn_req	field SpawnReq.nmoves	#2 u32
+spawn_req	field SpawnReq.page_limit	#9 u64
 spawn_req	field SpawnReq.pers_bytes	#5 u32
 spawn_req	field SpawnReq.reserved	#8 [u64;3]
 spawn_req	field SpawnReq.reserved32	#7 u32
@@ -1169,6 +1171,7 @@ spawn_req	fn Move::with_dir_rights	pub const fn with_dir_rights(mut self,rights:
 spawn_req	fn Move::with_perms	pub const fn with_perms(mut self,perms:CapPerms)->Self
 spawn_req	fn SpawnReq::check_header	pub fn check_header(&self,moves_max:usize,args_max:usize)->Result<(),SpawnReqError>
 spawn_req	fn SpawnReq::check_shape	pub fn check_shape(&self,moves:&[Move],argv:&[u8],pers:&[u8],moves_max:usize,args_max:usize)->Result<(),SpawnReqError>
+spawn_req	fn SpawnReq::fixed_len	pub fn fixed_len(&self)->usize
 spawn_req	fn SpawnReq::from_bytes	pub fn from_bytes(b:&[u8])->Option<Self>
 spawn_req	fn SpawnReq::read_len	pub fn read_len(header:Header,moves_max:usize,args_max:usize)->Option<usize>
 spawn_req	fn SpawnReq::to_bytes	pub fn to_bytes(self)->[u8;SPAWN_REQ_SIZE]
@@ -1188,13 +1191,14 @@ spawn_req	offset SpawnReq.argv_bytes	32
 spawn_req	offset SpawnReq.domain_cap	SPAWN_REQ_DOMAIN_CAP_OFFSET
 spawn_req	offset SpawnReq.flags	8
 spawn_req	offset SpawnReq.nmoves	12
+spawn_req	offset SpawnReq.page_limit	64
 spawn_req	offset SpawnReq.pers_bytes	28
 spawn_req	offset SpawnReq.reserved	40
 spawn_req	offset SpawnReq.reserved32	36
 spawn_req	size Move	32
 spawn_req	size SpawnReq	SPAWN_REQ_SIZE
 spawn_req	struct Move	repr(C) fields=9
-spawn_req	struct SpawnReq	repr(C) fields=9
+spawn_req	struct SpawnReq	repr(C) fields=10
 spawn_req	variant SpawnReqError::Invalid	#0
 startup	@status	frozen
 startup	align StartSeedSlot	16
@@ -2420,6 +2424,7 @@ abi_reserved	const PLACE_KERNEL	u8=1
 abi_reserved	const PLACE_REMOTE	u8=3
 abi_reserved	const PLACE_RING3	u8=2
 abi_reserved	const PLACE_UNTOLD	u8=0
+abi_reserved	const PORT_KEY_LIBRARY	u64=1<<63
 abi_reserved	const REVOKE_DEADLINE_ARG	usize=1
 abi_reserved	const REVOKE_RECEIPT_REG	usize=2
 abi_reserved	const SPAWN_F_CLOSED	u32=64
@@ -2986,6 +2991,7 @@ libsys	fn sensor_bind_vdso	pub fn sensor_bind_vdso(ep:azos_abi::cap::HandleWord)
 libsys	fn sensor_describe	pub fn sensor_describe(ep:azos_abi::cap::HandleWord,index:u32)->Result<sensor::Channel,u32>
 libsys	fn sensor_read	pub fn sensor_read(ep:azos_abi::cap::HandleWord,buf:&mut[u8])->Result<Sample,u32>
 libsys	fn served_endpoint	pub fn served_endpoint(name:&[u8])->Option<u64>
+libsys	fn set_page_limit	pub fn set_page_limit(req:&mut[u8],pages:u32)->Option<()>
 libsys	fn set_size	pub fn set_size(file:CapRef<'_,File,impl Has<Write>>,len:u64)->Result<(),IoError>
 libsys	fn set_thread_pointer	pub unsafe fn set_thread_pointer(base:u64)->Result<(),Status>
 libsys	fn set_times_at	pub fn set_times_at(dir:CapRef<'_,Dir>,name:&[u8],atime:Option<u64>,mtime:Option<u64>)->Result<(),FsError>
@@ -5924,6 +5930,7 @@ kconfig	MM_THP_RESV	bool
 kconfig	MM_VA_EARLY_REUSE	bool
 kconfig	MM_VA_QUARANTINE_MIB	int
 kconfig	MM_VA_QUARANTINE_RANGES	int
+kconfig	MM_WRITE_REVOKE_NOTICE_MS	int
 kconfig	MM_ZPOOL_DOMAIN_KIB	int
 kconfig	MM_ZPOOL_ENTRIES	int
 kconfig	MM_ZPOOL_MAX_RATIO_PCT	int
@@ -6414,6 +6421,7 @@ kconfig	SECURITY_WEAKER_MM_BORROW_MIN_KIB	bool
 kconfig	SECURITY_WEAKER_MM_VA_EARLY_REUSE	bool
 kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_MIB	bool
 kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_RANGES	bool
+kconfig	SECURITY_WEAKER_MM_WRITE_REVOKE_NOTICE_MS	bool
 kconfig	SECURITY_WEAKER_NET_NICQ_ETH_NAMES	bool
 kconfig	SECURITY_WEAKER_NTPD_MIN_SOURCES	bool
 kconfig	SECURITY_WEAKER_OTA_BLANK_BOOT_RECORD	bool

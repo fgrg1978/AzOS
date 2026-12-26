@@ -1139,7 +1139,7 @@ mod tests {
         let mut storage = [0u8; azos_abi::ushell::SPAWN_REQ_SIZE + size_of::<Move>()];
         let raw = request::child_request(&mut storage).unwrap();
         let req = azos_abi::ushell::SpawnReq::from_bytes(raw).unwrap();
-        let lent = [Move::from_bytes(&raw[64..]).unwrap()];
+        let lent = [Move::from_bytes(&raw[req.fixed_len()..]).unwrap()];
         assert_eq!(req.check_shape(&lent, &[], &[], 32, 4096), Ok(()));
         assert_eq!(req.flags, SPAWN_F_DIE_WITH_PARENT | SPAWN_F_DOMAIN_CAP, "the child's Domain handle is what a stop uses");
         assert_eq!((req.argv_bytes, req.pers_bytes), (0, 0));

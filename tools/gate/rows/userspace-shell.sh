@@ -46,8 +46,8 @@ host_job mutant_row "sh: a memory limit of 0 canary" size-zero-kept
 # gate-slot: usb_mount_row 90
 gate_rows_release_a_program_held_to_a_memory_limit_server() {
 # A person starts a program under a memory limit at the server preset's shell (tools/gate/preset_release.tsv),
-# on the preset's own machine. `limit --mem 64K hold 1M` holds the toolbox's `hold` to 64 KiB through the
-# handle its spawn gave; `hold` says its limit and asks for 1 MiB at once, and is refused, or the limit ends
+# on the preset's own machine. `limit --mem 64K hold 1M` holds the toolbox's `hold` to 64 KiB from its
+# spawn request, before its first instruction; `hold` says its limit and asks for 1 MiB at once, and is refused, or the limit ends
 # it at a page it needed first (`limit pages`). Canary: `hold 1M` without the limit says the limit of its
 # own row, and is refused for that row, not for 64K.
 release_limit_row() { # release_limit_row <label> <arm|x86> <PASS|FAIL>

@@ -1038,7 +1038,7 @@ fn buf_entry(opcode: u16, shm: u64, offset: u32, len: u32, slot: u16) -> SqEntry
 
 #[test]
 fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     use azos_caps::cap::targets::{File, Shm};
     use azos_caps::cap::CapError;
     let _g = serial();
@@ -1111,7 +1111,7 @@ fn a_registered_buffer_pins_a_range_of_an_object_the_owner_maps() {
 
 #[test]
 fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let _g = serial();
     let (s, pt) = ring3();
     let (cap, _va, ring) = create(pt);
@@ -1138,7 +1138,7 @@ fn a_pin_is_refused_once_the_owner_no_longer_maps_the_object() {
 /// A read-only map can share frames lazily. Once pinned, the kernel may write them, so a clone copies.
 #[test]
 fn a_shared_object_is_not_pinned_and_a_pin_keeps_a_clone_from_sharing() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     use azos_ipc::memobj::{memobj_clone, MemPerms};
     let _g = serial();
     let (s, pt) = ring3();
@@ -1262,7 +1262,7 @@ unsafe fn poll_one_as(poller: u32, ring: *mut IoRing, r: u32, e: SqEntry) -> CqE
 /// The poller is a kernel task, unfiltered. The owner's profile is what refuses the read.
 #[test]
 fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_caps::cap::targets::File;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
@@ -1283,7 +1283,7 @@ fn a_poller_pass_asks_the_owners_profile_not_the_pollers() {
 /// The refusal is charged to the owner's bound of four. The poller's own bound stays untouched.
 #[test]
 fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_caps::cap::CapError;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
@@ -1316,7 +1316,7 @@ fn a_poller_refusal_is_recorded_against_the_owner_as_the_syscall_would_be() {
 
 #[test]
 fn a_poller_motor_entry_under_a_latched_estop_holds_both_wheels_at_duty_zero() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
@@ -1360,7 +1360,7 @@ unsafe fn poll_call(ring: *mut IoRing, r: u32, ep: azos_abi::cap::HandleWord, wo
 /// **Canary.** Have `file_io` drop the reference's generation (`fd & 0xF`): the stale read lands.
 #[test]
 fn poller_refuses_a_closed_file() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_caps::cap::targets::File;
     const REOPENED: u32 = 3 | 1 << 4;
     let _g = serial();
@@ -1528,7 +1528,7 @@ mod queued_blocks {
     /// The layer is lent the table's copy, so a later change to the caller's window does not reach the device.
     #[test]
     fn a_queued_write_is_run_by_the_worker_from_a_copy_taken_at_the_submit() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let mut window = vec![0xC3u8; 1024];
@@ -1556,7 +1556,7 @@ mod queued_blocks {
 
     #[test]
     fn a_queued_read_reaches_its_window_only_when_polled() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let mut window = vec![0x11u8; 1024];
@@ -1572,7 +1572,7 @@ mod queued_blocks {
     /// `ring-block-deadline-dropped-canary` (a gate row): both requests are queued with none.
     #[test]
     fn a_queued_request_carries_the_deadline_of_its_pass() {
-        if !azos_limits::IORING_ASYNC || !azos_limits::IPC_DEADLINE_CHAIN { return; }
+        host_needs!(azos_limits::IORING_ASYNC && azos_limits::IPC_DEADLINE_CHAIN, "CONFIG_IORING_ASYNC=y+CONFIG_IPC_DEADLINE_CHAIN=y");
         const DUE: u64 = 77_000_000;
         let _g = serial();
         scene();
@@ -1594,7 +1594,7 @@ mod queued_blocks {
     /// `blk-status-collapse-canary` (a gate row): every failure is `Io`.
     #[test]
     fn a_failed_request_answers_its_status_and_a_write_still_notifies_the_cache() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         for (why, status) in [
@@ -1622,7 +1622,7 @@ mod queued_blocks {
     /// `block-scope-canary`: `scope` drops the end check, and the first refusal reads `Queued`.
     #[test]
     fn a_run_outside_the_partition_is_refused_and_an_unqueueable_one_falls_back() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let before = crate::block_host::BLOCK_SCOPE_REFUSALS.load(Ordering::SeqCst);
@@ -1673,7 +1673,7 @@ mod queued_blocks {
 
     #[test]
     fn held_entry_sleeps_without_requests() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         sleeps_only_when_held();
@@ -1683,7 +1683,7 @@ mod queued_blocks {
     /// The requests are over and only their rings have not looked yet: the slots are still other submitters'.
     #[test]
     fn held_entry_sleeps_past_answers() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let mut buf = vec![0u8; 512];
@@ -1697,7 +1697,7 @@ mod queued_blocks {
 
     #[test]
     fn full_table_keeps_request_waiting() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let buf = vec![0u8; 512];
@@ -1723,7 +1723,7 @@ mod queued_blocks {
 
     #[test]
     fn an_orphaned_request_is_run_and_freed_by_the_worker() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let buf = vec![0x5Au8; 512];
@@ -1779,7 +1779,7 @@ mod queued_blocks {
 
     #[test]
     fn orphaned_read_returns_bounce_bill() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         // A live owner, so the buffer is billed to its Domain's key, not to none.
@@ -1803,7 +1803,7 @@ mod queued_blocks {
     /// An entry that has to wait is told so before a buffer is made for it: here every charge would be refused.
     #[test]
     fn full_queue_makes_no_buffer() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         ipc_task_pool::shim_bind(OWNER, 59);
@@ -1862,7 +1862,7 @@ mod queued_blocks {
     /// `block_start` answers `Dirty` and queues nothing. The read observer would write the sectors out and wait.
     #[test]
     fn a_read_of_a_dirty_cached_range_is_not_started_by_the_submit() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         // Partition 0 starts at 2048, so sector 3 is absolute 2051.
@@ -1892,7 +1892,7 @@ mod queued_blocks {
 
     #[test]
     fn a_dirty_cached_read_entry_is_written_back_and_run_by_the_worker() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         dirty_scene(Some((2057, 1)));
@@ -1936,7 +1936,7 @@ mod queued_blocks {
 
     #[test]
     fn block_entries_complete_through_the_cq_on_the_kernel_table() {
-        if !azos_limits::IORING_ASYNC { return; }
+        host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
         let _g = serial();
         scene();
         let (s, pt) = ring3();
@@ -2339,7 +2339,7 @@ fn a_device_whose_bus_may_sleep_is_not_served_from_a_pass() {
 /// The poller is unfiltered. The owner's row is what refuses the sensor entry.
 #[test]
 fn a_poller_pass_asks_the_owners_profile_for_the_interface() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     let ep = grant_ep(owner, azos_devif::key::SENSOR, board::ENCODER, CapPerms::READ, 0);
@@ -2357,7 +2357,7 @@ fn a_poller_pass_asks_the_owners_profile_for_the_interface() {
 /// `gpio-safety-guard-canary`: the set_dir is served `OK` and reaches the driver. The `safety-line` record names the owner.
 #[test]
 fn a_poller_set_dir_on_the_kill_switch_line_is_refused_and_recorded_for_the_owner() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     struct Pin(u32);
     impl Drop for Pin {
         fn drop(&mut self) {
@@ -2455,7 +2455,7 @@ fn ring_call_holds_owner_ceiling() {
 /// The poller runs the call for the owner: the owner's warrant binds it, the poller's own does not.
 #[test]
 fn polled_call_uses_owner_ceiling() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     const POLLER: u32 = 42;
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
@@ -2541,7 +2541,7 @@ fn ring_call_spends_declassify_warrant() {
 /// From the poller the owner runs elsewhere: its scope is not swapped and its warrant is not spent.
 #[test]
 fn polled_call_keeps_owner_warrant() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
     use azos_ipc::endpoint::label;
     if !label::ENABLED || !azos_caps::cap::SLOT_EXT {

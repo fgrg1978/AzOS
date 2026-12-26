@@ -141,9 +141,7 @@ fn fill_keeps_restart_and_slack() {
 /// Mutants `fill-wake-free`, `fill-closure-free`.
 #[test]
 fn fill_restates_wake_sources() {
-    if !azos_limits::SUSPEND_FREEZER {
-        return;
-    }
+    host_needs!(azos_limits::SUSPEND_FREEZER, "CONFIG_SUSPEND_FREEZER=y");
     let irq = |thaws: &str| format!("caps = [ {{ kind = \"device\", target = \"irq.33\", perm = \"r\", thaws = \"{thaws}\" }} ]\n");
     let slot = format!("wake_closure = [\"SVC.ELF\"]\n{}", irq("FIRST.ELF"));
     let outside = Err(ParseError::FillRefused(FillWhy::Envelope));
@@ -167,9 +165,7 @@ fn fill_restates_wake_sources() {
 
 #[test]
 fn fill_preserves_cpu_share_ceiling() {
-    if !azos_limits::SCHED_DOMAIN_SHARE {
-        return;
-    }
+    host_needs!(azos_limits::SCHED_DOMAIN_SHARE, "CONFIG_SCHED_DOMAIN_SHARE=y");
     let slot_keys = "cpu_weight = 100\ncpu_max_us = 25000\ncpu_period_us = 100000\n";
     for keys in [
         "",

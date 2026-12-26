@@ -122,7 +122,7 @@ pub const CLOSED_EXPIRED: u32 = 4;
 pub const CAP_INFO_PLACE_SHIFT: u32 = 25;
 /// Width of that field.
 pub const CAP_INFO_PLACE_BITS: u32 = 3;
-/// Not told.
+/// Not told. Always the answer for a handle that is no endpoint (a file, a socket): it never means "here".
 pub const PLACE_UNTOLD: u8 = 0;
 /// Inside the kernel.
 pub const PLACE_KERNEL: u8 = 1;
@@ -132,6 +132,10 @@ pub const PLACE_RING3: u8 = 2;
 pub const PLACE_REMOTE: u8 = 3;
 /// In a virtual machine of this one, over the same interface as a native server of the class.
 pub const PLACE_GUEST: u8 = 4;
+
+/// The port keys with this bit belong to the runtime library's own sources, so a notice of the library never shares a key
+/// with one of the program's. The kernel takes any key; libsys answers `Denied` to a program's bind or unbind of one.
+pub const PORT_KEY_LIBRARY: u64 = 1 << 63;
 
 /// Budget kind: bytes read from and written to storage.
 pub const BUDGET_STORAGE_BYTES: u8 = 8;

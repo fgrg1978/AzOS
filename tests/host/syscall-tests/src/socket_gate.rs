@@ -495,7 +495,7 @@ impl Drop for ReadsMeanwhile {
 fn send_labelled_after_its_copy() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
-    if azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(!azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IPC_LABELS_PER_THREAD=n");
     let _g = serial();
     let _tcp = OwnTcp::up();
     let _s = label_scene();
@@ -557,7 +557,7 @@ fn ring_send_copies_then_asks() {
 fn answer_is_told_once() {
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE, LABEL_SYSTEM};
     use azos_ipc::endpoint::label;
-    if azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(!azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IPC_LABELS_PER_THREAD=n");
     const ALONE: (u32, usize) = (44, 54);
     let _g = serial();
     let _s = label_scene();
@@ -581,7 +581,7 @@ fn answer_is_told_once() {
 fn request_frees_own_thread() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
-    if azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(!azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IPC_LABELS_PER_THREAD=n");
     let _g = serial();
     let _s = label_scene();
     let _t = Threads::join();
@@ -603,7 +603,7 @@ fn request_frees_own_thread() {
 fn read_reaches_new_thread() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
-    if azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(!azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IPC_LABELS_PER_THREAD=n");
     let _g = serial();
     let _s = label_scene();
     let _t = Threads::join();
@@ -620,7 +620,7 @@ fn read_reaches_new_thread() {
 fn threads_apart_never_execs() {
     use azos_abi::ipc_msg::LABEL_AGENT;
     use azos_ipc::endpoint::label;
-    if azos_limits::IPC_LABELS_PER_THREAD { return; }
+    host_needs!(!azos_limits::IPC_LABELS_PER_THREAD, "CONFIG_IPC_LABELS_PER_THREAD=n");
     const PARENT: u32 = 44;
     let _g = serial();
     let _s = label_scene();

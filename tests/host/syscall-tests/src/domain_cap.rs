@@ -146,9 +146,7 @@ fn CapType_of(h: CapHandle) -> azos_abi::cap::CapType {
 /// Domain by guessing the word.
 #[test]
 fn a_handle_does_not_outlive_its_domain_or_name_the_next() {
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
@@ -177,9 +175,7 @@ fn a_handle_does_not_outlive_its_domain_or_name_the_next() {
 #[test]
 fn wrap_sweep_revokes_the_handle() {
     assert_eq!(azos_caps::cap::objref::DOMAIN, domain::LAYOUT, "one packing on both sides");
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
@@ -194,9 +190,7 @@ fn wrap_sweep_revokes_the_handle() {
 /// the Domain, and closing a handle leaves the Domain alone.
 #[test]
 fn describing_a_domain_needs_read_and_closing_the_handle_leaves_it_running() {
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
@@ -453,6 +447,32 @@ fn a_parent_narrows_a_child_and_never_widens_it() {
     assert!(domain::leave(cd));
     assert_eq!(narrow(h, [DOMAIN_NARROW_NO_PORTS, 0, 0]), errno(Status::CapStale), "the Domain ended");
     done(&[me], &[pd]);
+}
+
+/// **A spawn's page limit holds the child's own Domain, one way, before it runs** (`SpawnReq::page_limit`): with no handle
+/// asked for and whatever Kconfig `DOMAIN_CAP` says. A limit above the one in force is `Denied` and changes nothing, a word
+/// past 32 bits is `Invalid`, and a child in the spawner's own Domain is refused rather than narrowing the spawner.
+/// Mutants `spawn-limit-skipped`, `spawn-limit-shared-domain`.
+#[test]
+fn a_spawn_holds_its_child_to_the_limit_it_asked() {
+    let _g = serial();
+    let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
+    let me = task_in(SLOT_PARENT, pd);
+    let child = child_in(cd);
+    let sibling = child_in(pd);
+    domain::set_limit(pd, 200);
+    domain::set_limit(cd, 100);
+    let limit = |tid, pages| crate::domain_cap::limit_spawned(me, tid, pages);
+    assert_eq!(limit(child, 101), Err(Status::Denied), "above the limit in force");
+    assert_eq!(domain::base(cd), 100, "and nothing changed");
+    assert_eq!(limit(child, 1 << 32), Err(Status::Invalid));
+    assert_eq!(limit(child, 40), Ok(()));
+    assert_eq!(domain::base(cd), 40);
+    assert_eq!(limit(child, 41), Err(Status::Denied), "a limit only loses");
+    assert_eq!(limit(sibling, 10), Err(Status::Invalid), "the spawner's own Domain");
+    assert_eq!(domain::base(pd), 200);
+    assert_eq!(limit(0x7fff_fff0, 10), Err(Status::NoTask));
+    done(&[me, child, sibling], &[pd, cd]);
 }
 
 // ── DOMAIN_WAIT on a child's handle, DOMAIN_SUP_GIVE_UP ─────────────────────
@@ -1090,9 +1110,7 @@ fn trim_posts_and_clamps() {
 /// **Canary.** `trim-needs-read-canary`: `READ` is enough.
 #[test]
 fn trim_needs_write() {
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
     let (vic, r) = listener(vd, 1);
@@ -1109,9 +1127,7 @@ fn trim_needs_write() {
 /// **Canary.** `trim-no-listener-ok-canary`: a Domain with no Port is answered 0.
 #[test]
 fn trim_without_listener() {
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = task_in(SLOT_PARENT, pd);
@@ -1135,9 +1151,7 @@ fn trim_without_listener() {
 /// **Canary.** `trim-unused-word-canary`: `w2` and `w3` pass.
 #[test]
 fn trim_refuses_bad_words() {
-    if !azos_limits::DOMAIN_CAP {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_CAP, "CONFIG_DOMAIN_CAP=y");
     let _g = serial();
     let (pd, vd) = (domain::create().unwrap(), domain::create().unwrap());
     let (vic, r) = listener(vd, 1);

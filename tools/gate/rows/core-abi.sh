@@ -14,6 +14,18 @@ host_job host_canary_row "abi: 32-bit pair high half first canary" abi-tests pai
 host_job mutant_row "libsys: accept leaves a register canary" libsys-accept-junk-register
 host_job mutant_row "abi: directory size narrowed canary" readdir-size-narrow
 host_job mutant_row "abi: directory reply words swapped canary" readdir-reply-swapped
+# A spawn's page limit holds the child's Domain before it runs.
+host_job mutant_row "abi: spawn limit not written canary" spawn-limit-not-encoded
+host_job mutant_row "abi: spawn limit past 32 bits canary" spawn-limit-wide-taken
+host_job mutant_row "spawn: limit not applied canary" spawn-limit-skipped
+host_job mutant_row "spawn: limit narrows the spawner canary" spawn-limit-shared-domain
+host_job mutant_row "libsys: spawn limit dropped canary" libsys-spawn-limit-dropped
+# The seal's reader takes a later minor of a receipt and still refuses an unknown critical part.
+host_job mutant_row "receipts: later minor refused canary" seclog-receipt-exact-version
+host_job mutant_row "receipts: critical part skipped canary" seclog-receipt-critical-skipped
+# A program's port keys leave the library's alone, and an unknown event type does not stop a server.
+host_job mutant_row "libsys: library port key taken canary" libsys-port-library-key-taken
+host_job mutant_row "srv: unknown event stops canary" srv-unknown-event-stops
 host_job host_canary_row "trap: unnamed register runs canary" trap-tests unused-args-ignored-canary unnamed_register_refuses_the_call
 host_job host_canary_row "invoke: unnamed word runs canary" syscall-tests unused-words-ignored-canary unnamed_word_refuses_the_op
 host_job mutant_row "handles: kind sealed canary" cap-seal-kind

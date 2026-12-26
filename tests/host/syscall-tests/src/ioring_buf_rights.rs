@@ -8,7 +8,7 @@
 /// **Canary** `buf-sink-rights-ignored-canary`: any mapping is a sink, and the fixed read fills the buffer again.
 #[test]
 fn read_remap_is_no_sink() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     use azos_caps::cap::targets::{File, Shm};
     let _g = serial();
     let (s, pt) = ring3();

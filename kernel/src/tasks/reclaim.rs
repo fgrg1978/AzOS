@@ -220,6 +220,11 @@ fn storm(key: domain::Key, rt_hart: bool, quota: Option<usize>) -> Round {
         if DEFER[domain::index(key)].load(SeqCst) || !b.wants_pass() {
             return none;
         }
+        // What the Domain marked droppable goes before any of its pages is compressed or written out.
+        let over = b.used().saturating_sub(b.low()) as usize;
+        if azos_ipc::memobj::memobj_purge_volatile_of(key, over, pins_memory) != 0 && !b.over_high() {
+            return none;
+        }
     }
     let pinned = pins_memory(key) || canary!("reclaim-pin-storm");
     let owner = domain::index(key);

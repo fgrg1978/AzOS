@@ -81,11 +81,7 @@ pub fn note_hart_online(hart: usize) -> bool {
     if hart >= TLB_MAX_HARTS {
         return false;
     }
-    // Gate canary: no hart is ever noted, the scan covers nobody, and the
-    // cross-hart stale-access probe (`tlb-smoke`) must read stale data.
-    if !cfg!(feature = "tlb-bound-canary") {
-        TLB_HART_BOUND.fetch_max(hart + 1, Ordering::SeqCst);
-    }
+    TLB_HART_BOUND.fetch_max(hart + 1, Ordering::SeqCst);
     true
 }
 
@@ -93,6 +89,20 @@ pub fn note_hart_online(hart: usize) -> bool {
 #[inline]
 pub fn hart_bound() -> usize {
     TLB_HART_BOUND.load(Ordering::Relaxed)
+}
+
+/// Gate canary `tlb-bound-canary`: while the cross-hart probe holds it armed, the shootdown's scan covers nobody and the probe
+/// must read stale data. Only that window: a scan cut for the whole run breaks every later shootdown, not the probe's alone.
+static SCAN_CANARY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn canary_scan_nobody(armed: bool) {
+    SCAN_CANARY.store(armed, Ordering::SeqCst);
+}
+
+/// The harts a shootdown scans: [`hart_bound`], or none while the canary is armed.
+#[inline]
+pub fn scan_bound() -> usize {
+    if cfg!(feature = "tlb-bound-canary") && SCAN_CANARY.load(Ordering::Relaxed) { 0 } else { hart_bound() }
 }
 
 /// Logical harts below `harts` (and the set's `N`), `self_hart` excluded,
@@ -405,7 +415,7 @@ pub fn shootdown(root_phys: usize, va: usize, len: usize) -> usize {
     core::sync::atomic::fence(Ordering::SeqCst);
     let (scoped, full): (azos_percpu::CpuMask, azos_percpu::CpuMask) = scoped_split(
         |h| AZOS_HART_SATP[h].load(Ordering::Relaxed),
-        hart_bound(), me, root_phys, asid,
+        scan_bound(), me, root_phys, asid,
     );
     let signalled = scoped.weight() + full.weight();
     // `tlb-local-only` is the gate canary: it keeps the set computation (so

@@ -11,7 +11,7 @@ fn rt_block_entries_refused() {
     use super::super::block_guards::part;
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::{OP_BLOCK_READ, OP_BLOCK_WRITE};
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     struct Realtime(Vec<u32>);
     impl Drop for Realtime {
         fn drop(&mut self) {

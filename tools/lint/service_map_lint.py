@@ -207,13 +207,16 @@ def check_contracts(root, mp, pkgs):
                 raise ValueError(f"{path}: contract crates must contain declarations only")
 
 
-def measure(root, mp, pkgs, edges):
-    """Return counts by group pair and the set of cross-group member edges."""
+def measure(root, mp, pkgs, edges, stale_out=None):
+    """Return counts by group pair and the set of cross-group member edges. A row for a crate the kernel does not link
+    goes into `stale_out` when it is given, and the ratchet still measures the real edges; a crate without a row stops it."""
     clo = closure(edges)
     missing = sorted(c for c in clo if c != KERNEL and c not in mp["crates"])
     stale = sorted(c for c in mp["crates"] if c not in clo)
-    if missing or stale:
+    if missing or (stale and stale_out is None):
         raise ValueError(f"{MAP}: crates without a row {missing}, rows for crates the kernel does not link {stale}")
+    if stale_out is not None:
+        stale_out.extend(stale)
     idents = {c.replace("-", "_"): c for c in clo}
     pairs = defaultdict(lambda: [set(), 0])
     for a, b in edges:
@@ -334,6 +337,9 @@ def self_test():
         counts, private = measure(td, mp, pkgs, edges)
         check("one edge and two references; comment, string, cfg(test), an out-of-line test module and base do not count",
               counts == {("memory", "io"): (1, 2)} and private == {("azos_a", "azos_b")})
+        stale, with_stale = [], dict(mp, crates=dict(mp["crates"], azos_zz=("io", "member")))
+        check("a row for a crate the kernel does not link is reported and the ratchet still measures",
+              measure(td, with_stale, pkgs, edges, stale) == (counts, private) and stale == ["azos_zz"])
         with open(lib, encoding="utf-8") as h:
             code = h.read()
         with open(lib, "w", encoding="utf-8") as h:
@@ -458,11 +464,13 @@ def cli(name, argv, self_test, compute, baseline, what, hint, *, root=ROOT):
 
 
 def main(argv, *, root=ROOT):
+    stale = []
+
     def compute():
         mp = read_map(os.path.join(root, MAP))
         pkgs, dependencies = graph(root)
         check_contracts(root, mp, pkgs)
-        counts, edges = measure(root, mp, pkgs, dependencies)
+        counts, edges = measure(root, mp, pkgs, dependencies, stale)
         removed = 0
         if not {"--report", "--list"}.intersection(argv):
             removed = check_edges(edges, Path(root) / EDGE_BASELINE, update="--update-baseline" in argv)
@@ -473,8 +481,11 @@ def main(argv, *, root=ROOT):
             summary += f"; {removed} private edges removed, run --update-baseline"
         return counts, lines, summary
 
-    return cli("service_map_lint", argv, self_test, compute, BASELINE, "service_map_lint.py ratchet: from group, to group, edges, references.",
-               "a new edge from a group to another group's crate: use that group's contract crate (services.tsv)", root=root)
+    status = cli("service_map_lint", argv, self_test, compute, BASELINE, "service_map_lint.py ratchet: from group, to group, edges, references.",
+                 "a new edge from a group to another group's crate: use that group's contract crate (services.tsv)", root=root)
+    if stale:
+        print(f"service_map_lint: {MAP}: rows for crates the kernel does not link {stale}: remove them")
+    return status or (1 if stale and not {"--report", "--list"}.intersection(argv) else 0)
 
 
 if __name__ == "__main__":

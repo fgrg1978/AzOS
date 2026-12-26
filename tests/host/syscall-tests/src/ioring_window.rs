@@ -53,7 +53,7 @@ fn file_io_uses_kernel_copy() {
 /// Forget the running offset when copying a later chunk: the second chunk repeats the first.
 #[test]
 fn big_fixed_buffer_moves_whole() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     use azos_caps::cap::targets::File;
     const LEN: usize = 10_000;
     let _g = serial();

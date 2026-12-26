@@ -5,7 +5,7 @@
 use super::cap_seed_bridge_tests::fresh_tid;
 use crate::endpoint::label;
 use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_KNOWN, LABEL_REMOTE, LABEL_SERVICE, LABEL_USER};
-use azos_sched::{idx_for_tid, seed_row, shim_bind, shim_clear_stale, shim_kill, shim_stale_once};
+use azos_sched::{idx_for_tid, seed_row, shim_bind, shim_clear_stale, shim_kill, shim_stale_for, shim_stale_once};
 use azos_topology::PrincipalKind;
 
 /// A task that ended, and the program that has its slot. The next lookup of the first still names the slot.
@@ -57,9 +57,14 @@ fn answer_label_misses_next_task() {
     let _g = crate::harness::serial();
     label::__reset_for_tests();
     let (old, next) = replaced();
-    label::absorb(old, LABEL_REMOTE);
-    assert_eq!(label::effective(next), 0);
-    shim_clear_stale();
+    let slot = idx_for_tid(next).expect("bound");
+    // The task may be replaced at any of the lookups of one read.
+    for lookups in 1..=6 {
+        shim_stale_for(old, slot, lookups);
+        label::absorb(old, LABEL_REMOTE);
+        assert_eq!(label::effective(next), 0, "replaced after {lookups} lookups");
+        shim_clear_stale();
+    }
 
     // To the one that asked it goes, and a second one adds to the first.
     label::absorb(next, LABEL_REMOTE);

@@ -306,7 +306,7 @@ Attributes in `MemSpec::attrs`:
 |-----------|---------|
 | `ATTR_SWAPPABLE` | The object's opt-in for the Domain storm (*Swappable objects* below): its pages may be compressed, swapped and restored by the fault of any mapper. Anon only, never with `ATTR_VOLATILE`. The kernel does not address its frames (its word, span and frame calls answer as for `ATTR_NO_KERNEL_MAP`; a futex word of a mapped page still works; a kernel ring over it is refused, below), and a guest's RAM, a display and a sound buffer refuse it. |
 | `ATTR_NO_KERNEL_MAP` | The kernel never reads the object through the direct map; `memobj_with_word_ref` refuses it, and a reclaimer of MemObj frames would have to leave it alone. |
-| `ATTR_VOLATILE` | Purgeable (Anon only). The owner marks the object droppable with `MemCtl::set_volatile` (kernel-hosted endpoint `memctl`, `WRITE`) and in use again with `set_nonvolatile`, which answers whether the object was purged. While volatile, the first stage of the reclaim pass (`memobj_purge_volatile`) may take its frames whole: every holder's mapping is unmapped, the frames and the charge go back, nothing is written, one `Rule::Purge` record is made. Purged is final: `SYS_MO_MAP` and a clone answer `-EPURGED`, and the holder creates a new object. Stage 0 runs only with `MM_RECLAIM_COMPRESS`: on a `MM_RECLAIM_OFF` image a volatile object is never purged (`set_nonvolatile` always answers `false`). `infsrv` (the inference service) keeps its blob arena in one: droppable between calls, held during a call, rebuilt from the signed bundles when it finds the object purged. Never purged: an object in use, one the kernel holds a reference to (a guest's RAM), one a clone shares frames with, one with a pinned holder, one charged to a `mem = "locked"` Domain. |
+| `ATTR_VOLATILE` | Purgeable (Anon only). The owner marks the object droppable with `MemCtl::set_volatile` (kernel-hosted endpoint `memctl`, `WRITE`) and in use again with `set_nonvolatile`, which answers whether the object was purged. While volatile, the first stage of the reclaim pass (`memobj_purge_volatile`), and a Domain's storm before it compresses or writes out any of its pages (`memobj_purge_volatile_of`, the Domain's own objects only), may take its frames whole: every holder's mapping is unmapped, the frames and the charge go back, nothing is written, one `Rule::Purge` record is made. Purged is final: `SYS_MO_MAP` and a clone answer `-EPURGED`, and the holder creates a new object. Stage 0 runs only with `MM_RECLAIM_COMPRESS`: on a `MM_RECLAIM_OFF` image a volatile object is never purged (`set_nonvolatile` always answers `false`). `infsrv` (the inference service) keeps its blob arena in one: droppable between calls, held during a call, rebuilt from the signed bundles when it finds the object purged. Never purged: an object in use, one the kernel holds a reference to (a guest's RAM), one a clone shares frames with, one with a pinned holder, one charged to a `mem = "locked"` Domain. |
 
 An anonymous mapping used by one task does not need a table slot at all: a
 private `mmap` is a mapping of an *unnamed* anonymous object of the address
@@ -452,6 +452,17 @@ drop stay; a later touch of the hole is the pager's to resolve. A revoke clears
 the record and leaves the window to its task to give back. A `pinned` holder (a
 failed map may have left a PTE no record names) keeps its pinned reference
 through a revoke and refuses a page drop.
+
+A revoke of a `Cap<Shm>` with `WRITE` first looks for the other Domains whose
+writable mapping it will take (`memobj_write_revoke_tell`; only those whose
+capability the revoked one is above, `cap_store::held_below`). Each that
+watches the object (`PORT_SRC_OBJECT`) has that watch ended with a source-gone
+event, code `Revoked`, and the revoker sleeps until all of them unmapped by
+their still working capability, it is asked to stop, or
+`MM_WRITE_REVOKE_NOTICE_MS` passed. Then the revoke runs as before, so its
+answer still means no access left. Nobody waits with the option 0 (the default
+from the Separation level), while the writable shared mappings are contained,
+or when the revoker is real-time; a Domain with no watch is not waited for.
 
 There is no frame-to-object half: no reader needs to go from a frame to the
 object that holds it (the anonymous reclaimer walks page tables, the page

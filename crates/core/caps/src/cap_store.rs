@@ -1558,6 +1558,41 @@ pub fn revoke_within(tid: u32, handle: CapHandle, budget: u32) -> Result<CapHand
     Err(RevokeError::Unconfirmed(new))
 }
 
+/// Does the Domain `key` hold a capability of `kind` over `resource` that `tid`'s `handle` is above, so that its revoke reaches it?
+/// Asked before the revoke, to warn only those it takes from. The chains are walked after the table lock: a copy made meanwhile
+/// may be missed, and its holder is then not warned.
+pub fn held_below(tid: u32, handle: CapHandle, key: u32, kind: crate::cap::CapType, resource: u32) -> bool {
+    let Some((_, owner)) = slot_owner(tid) else { return false };
+    let top = wref(owner, handle);
+    let idx = azos_sched::domain::index(key);
+    if idx >= MAX_TASKS || !still_owned(idx, key) {
+        return false;
+    }
+    let mut held = [0u64; 8];
+    let mut n = 0;
+    {
+        let table = CAP_TABLES[idx].lock();
+        if !still_owned(idx, key) {
+            return false;
+        }
+        for h in table.handles_where(kind, |r, _, _| r == resource).take(held.len()) {
+            held[n] = wref(key, h);
+            n += 1;
+        }
+    }
+    held[..n].iter().any(|&c| {
+        let mut r = c;
+        for _ in 0..=crate::cap::WARRANT_DEPTH_MAX {
+            match warrant_step(r) {
+                Some(p) if p == top => return true,
+                Some(p) if p != 0 => r = p,
+                _ => return false,
+            }
+        }
+        false
+    })
+}
+
 /// Mint, in `tid`'s table, the lease of a shared mapping made from the file capability `handle`
 /// (`CapTable::derive_lease`). Runs no sweep, so it may run under a Domain's `mm_lock`.
 pub fn derive_lease(tid: u32, handle: CapHandle, group: u32) -> Result<CapHandle, CapError> {

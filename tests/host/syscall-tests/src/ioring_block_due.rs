@@ -13,7 +13,7 @@
 fn block_due_is_the_warrants() {
     use super::queued_blocks::{done as end_scene, drain_layer, poll, scene, start_by, token, OWNER_DOMAIN};
     use azos_drv_block::blkdev::raw_start_by;
-    if !azos_limits::IORING_ASYNC || !azos_limits::IPC_DEADLINE_CHAIN { return; }
+    host_needs!(azos_limits::IORING_ASYNC && azos_limits::IPC_DEADLINE_CHAIN, "CONFIG_IORING_ASYNC=y+CONFIG_IPC_DEADLINE_CHAIN=y");
     const MS: u64 = 1_000_000;
     let _g = serial();
     scene();
@@ -50,7 +50,7 @@ fn late_block_entry_says_deadline() {
     use azos_drv_api::block::BlockError;
     use azos_drv_block::blkdev::raw_queued;
     use azos_ipc::io_ring::BlockStart;
-    if !azos_limits::IORING_ASYNC || !azos_limits::IPC_DEADLINE_CHAIN { return; }
+    host_needs!(azos_limits::IORING_ASYNC && azos_limits::IPC_DEADLINE_CHAIN, "CONFIG_IORING_ASYNC=y+CONFIG_IPC_DEADLINE_CHAIN=y");
     const MS: u64 = 1_000_000;
     let _g = serial();
     scene();

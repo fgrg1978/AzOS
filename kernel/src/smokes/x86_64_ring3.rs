@@ -25,6 +25,15 @@ const PATTERN: u64 = 0x5AFE_1DEA;
 const _: () = assert!(NMI_FLOOD % TOUCH_PAGES == 0 && TOUCH_VA < 1 << 31);
 /// First word of the result page the #DB test uses as ring 3's stack.
 const FILL_FROM: usize = 8;
+/// Fork test words: 5 the last wait answer, 6 the handle ring 3 waits on, written by the kernel: a handle is a full word, and a
+/// `movl` keeps only its low half. Everything the code does load with `movl` must fit one.
+const LAST_WAIT: usize = 5;
+const WAIT_HANDLE: usize = 6;
+const _: () = assert!(
+    CODE_VA as u64 <= u32::MAX as u64
+        && (azos_abi::invoke::INVOKE_REGS | azos_abi::invoke::DOMAIN_WAIT as u64) <= u32::MAX as u64
+        && azos_abi::error::Status::TimedOut.to_syscall_ret() >= i32::MIN as i64
+);
 
 core::arch::global_asm!(
     ".pushsection .rodata.x86_ring3_code, \"a\"",
@@ -80,15 +89,18 @@ core::arch::global_asm!(
     "    xorl %r10d, %r10d",
     "    xorl %r8d, %r8d",
     "    xorl %r9d, %r9d",
-    "    movl ${self_}, %edi",
+    "    movq 48(%r15), %rdi",
     "    movl ${wait_op}, %esi",
     "    movl ${invoke}, %eax",
     "    leaq 8f(%rip), %r12",
     "    movabsq ${invoke_e}, %r11",
     "    jmp *%r11",
     "8:",
+    "    movq %rax, 40(%r15)",
     "    cmpq %r14, %rax",
     "    je 2f",
+    "    cmpq ${timed_out}, %rax",
+    "    jne 9f",
     "    x86_ring3_no_args",
     "    movl ${yield_}, %eax",
     "    leaq 8f(%rip), %r12",
@@ -225,7 +237,7 @@ core::arch::global_asm!(
     getpid = const azos_abi::syscall_nr::SYS_GETPID,
     getpid_e = const azos_abi::vdso::syscall_entry_at(azos_abi::vdso::VDSO_USER_BASE, azos_abi::syscall_nr::SYS_GETPID),
     invoke = const azos_abi::syscall_nr::SYS_INVOKE,
-    self_ = const azos_abi::invoke::DOMAIN_SELF.to_word(),
+    timed_out = const azos_abi::error::Status::TimedOut.to_syscall_ret(),
     foreign_entry = const azos_abi::syscall_nr::SYS_FOREIGN_ENTRY,
     foreign_fork = const azos_abi::syscall_nr::SYS_FOREIGN_FORK,
     entry = const CODE_VA,
@@ -314,10 +326,19 @@ fn setup(start: usize, end: usize) -> Result<(), &'static str> {
 azos_ktest::ktest_late! {
     fn x86_ring3_syscall_fork_fp() {
         setup((&raw const x86_ring3_code_start) as usize, (&raw const x86_ring3_code_end) as usize)?;
+        let own = azos_abi::invoke::DOMAIN_SELF.to_wire();
+        tell(WAIT_HANDLE, if canary!("x86-fork-wait-handle-cut") { own as u32 as u64 } else { own });
         azos_sched::task_create("x86-ring3", user_task, 0, azos_sched::DEFAULT_PRIORITY);
-        crate::ktest::wait("the ring-3 process never wrote its verdict", || result(4) != 0)?;
+        let told = crate::ktest::wait("the ring-3 process never wrote its verdict", || result(4) != 0);
+        if told.is_err() || result(4) != DONE {
+            crate::kprintln!(
+                "[KTEST] x86 ring3 fork: yield {:#x} xmm {:#x} child {:#x} status {:#x} verdict {:#x} last wait {}",
+                result(0), result(1), result(2), result(3), result(4), result(LAST_WAIT) as i64
+            );
+        }
+        told?;
         if result(4) == BAD {
-            return Err("ring 3: XMM0 changed across SYS_YIELD, or the fork failed");
+            return Err("ring 3: XMM0 changed across SYS_YIELD, the fork failed, or the wait answered an error");
         }
         if result(4) != DONE {
             return Err("ring 3: the verdict word is neither done nor bad");

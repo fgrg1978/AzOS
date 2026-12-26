@@ -48,9 +48,7 @@ const REFUSED: Result<(), ParseError> = Err(ParseError::Admission(AdmissionError
 /// makes the refusal vanish.
 #[test]
 fn lazy_refused_when_off() {
-    if azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(!azos_limits::LAZY_START, "CONFIG_LAZY_START=n");
     let (_, r) = lazy(SERVES);
     assert_eq!(r, REFUSED);
     let (t, r) = parse(&format!("[task.EAGER.ELF]\nstart = true\n{SERVES}"));
@@ -68,9 +66,7 @@ fn lazy_refused_when_off() {
 /// round trip differs in "task start".
 #[test]
 fn lazy_row_accepted_when_on() {
-    if !azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
     let (t, r) = parse(&format!("[task.LAZY.ELF]\nstart = \"lazy\"\n{SERVES}[task.NEXT.ELF]\nstart = true\n{SERVES}"));
     assert_eq!(r, Ok(()));
     assert!(t.tasks()[0].start && t.tasks()[0].lazy);
@@ -98,9 +94,7 @@ fn lazy_row_accepted_when_on() {
 /// is accepted.
 #[test]
 fn lazy_refusals_when_on() {
-    if !azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
     let profile = "period_us = 10000\nruntime_us = 1000\ndeadline_us = 10000\n";
     let cases: [(&str, String); 8] = [
         ("deadline profile", format!("[task.LAZY.ELF]\nstart = \"lazy\"\n{profile}{SERVES}")),
@@ -125,9 +119,7 @@ fn lazy_refusals_when_on() {
 /// The refusal says why, for each rule (the pure check the commit uses).
 #[test]
 fn lazy_refusal_names_its_rule() {
-    if !azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
     let (mut t, _) = parse(&format!("[task.PLAIN.ELF]\nstart = true\n{SERVES}[task.IDLE.ELF]\nstart = true\ncaps = []\n[task.OFF.ELF]\n{SERVES}[task.AZPKG.ELF]\nstart = true\ncaps = [ {{ kind = \"endpoint\", target = \"endpoint.packages\", perm = \"r\" }} ]\n"));
     let why = |t: &Topology<'_>, i: usize| t.lazy_refusal(&t.tasks()[i]);
     assert_eq!(why(&t, 0), None);
@@ -142,9 +134,7 @@ fn lazy_refusal_names_its_rule() {
 /// With the option off no row is lazy, whatever it declares.
 #[test]
 fn lazy_refusal_off_is_disabled() {
-    if azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(!azos_limits::LAZY_START, "CONFIG_LAZY_START=n");
     let (t, _) = parse(&format!("[task.PLAIN.ELF]\nstart = true\n{SERVES}"));
     assert_eq!(t.lazy_refusal(&t.tasks()[0]), Some(LazyRefusal::Disabled));
 }
@@ -195,9 +185,7 @@ fn lazy_call_needs_a_deadline() {
 /// **Canary.** `lazy-unchecked-canary` skips the check in both places.
 #[test]
 fn lazy_class_checked_in_admission() {
-    if !azos_limits::LAZY_START {
-        return;
-    }
+    host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
     let text = format!("format = 1\n[task.LAZY.ELF]\nclass = \"safety_critical\"\nstart = \"lazy\"\n{SERVES}");
     let text: &'static str = Box::leak(text.into_boxed_str());
     let mut topo = Topology::empty();

@@ -25,6 +25,10 @@ pub(crate) const NAMES: &[&str] = &[
     "fan-spin",
     "stack-guard-skip",
     "x86-fork-fp-skip",
+    // The fork test's parent waits on the low 32 bits of its own handle, as a `movl` load does (gate row `ktest fork wait handle canary (x86)`).
+    "x86-fork-wait-handle-cut",
+    // EXT4D.ELF starts with no ext4 partition to serve, and its grants are refused (gate row `ext4: no partition, the server is not needed`).
+    "ext4-absent-starts",
     "dma-ring3-refusal",
     // A writable window on a device that masters the bus is granted to ring 3 whatever the policy (the `ring-3 virtio-rng, refused` rows' canary).
     "dma-ring3-window-anyway",

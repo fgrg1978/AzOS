@@ -1146,6 +1146,26 @@ config MM_VA_QUARANTINE_RANGES
       for a program that frees small scattered maps this is the bound that
       counts. Each entry is two 32-bit words in every address space.
 
+config MM_WRITE_REVOKE_NOTICE_MS
+    int "Time a program has to unmap a write mapping whose capability is revoked (ms)"
+    range 0 1000
+    default 0 if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default 20
+    help
+      A revoke of a memory object capability with write access that will
+      take a write mapping from another program first ends that program's
+      watch of the object (PORT_SRC_OBJECT) with a source-gone event, code
+      Revoked, and waits until the program has unmapped, the revoker is
+      asked to stop, or this time passed. Then the revoke runs as before:
+      its answer still means that no program it reached has access left.
+      Only a program that watches the object is told and waited for. A
+      real-time revoker never waits, nor does anybody while the writable
+      shared mappings are contained. 0: nobody is told, the mappings go at
+      once; the default from the Separation level on.
+
+      Cost: one look at the object's holders per revoke of such a
+      capability; the revoker sleeps at most this long.
+
 config MM_VA_EARLY_REUSE
     bool "Addresses given back serve early when a program has no others left"
     depends on MM_VA_QUARANTINE_MIB != 0

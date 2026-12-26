@@ -318,6 +318,7 @@ tests/host/fuzz-replay/**	gate
 tests/host/latch-proof/**	gate
 tools/gate/azos_sim/**	gate
 tests/host/regression-tests/**	gate
+tests/host/host_skip.rs	gate
 tools/gate/**	gate
 tools/gate/rows/gate.{sh,tsv,d/**}	gate
 tools/gate/ci/area/gate-{bench,console,core,ledger,rows}.sh	gate

@@ -326,6 +326,27 @@ mod tests {
         assert_eq!(&raw[end + argv.len()..], pers);
     }
 
+    /// The page limit goes into the request the spawn sends, and the wrapper keeps it while it asks for the handle: the kernel
+    /// holds the child to it before the child runs. 0 pages is no limit to set. Mutant `libsys-spawn-limit-dropped`.
+    #[test]
+    fn a_page_limit_travels_in_the_request() {
+        use azos_abi::ushell::{Move, Role, SPAWN_REQ_SIZE};
+        let mut buf = vec![0; SPAWN_REQ_SIZE + size_of::<Move>() + 2];
+        let raw = super::spawn::encode(&mut buf, 0, &[Move::console()], b"a\0", &[]).unwrap();
+        assert_eq!(super::spawn::set_page_limit(raw, 0), None);
+        assert_eq!(SpawnReq::from_bytes(raw).unwrap().page_limit, 0);
+        assert_eq!(super::spawn::set_page_limit(raw, 16), Some(()));
+        let req = SpawnReq::from_bytes(raw).unwrap();
+        assert_eq!(req.page_limit, 16);
+        assert_eq!(Move::from_bytes(&raw[SPAWN_REQ_SIZE..]).unwrap().role(), Some(Role::Console), "the move list is untouched");
+        kernel(&[7]);
+        set(|k| k.domain_cap = word::<targets::Domain>(5) as u64);
+        let child = domain::spawn(grant(), b"/fat/CAT.ELF\0", Some(raw)).expect("spawned");
+        let _ = child.task.map(Cap::into_raw);
+        assert_eq!(SpawnReq::from_bytes(raw).unwrap().page_limit, 16, "the handle's flag did not take it out");
+        let _ = calls();
+    }
+
     /// A spawn that fails after its move closes what came back: its caller only has the stale word. One that moved
     /// nothing closes nothing. Mutant `libsys-spawn-returned-kept`.
     #[test]
@@ -2059,6 +2080,24 @@ mod rings_ports_calls {
         assert_eq!(c[1].1, [pw as u64, PORT_BIND as u64, PORT_SRC_TIMER, 99, 1, 0]);
         assert_eq!(c[2].1, [pw as u64, PORT_BIND as u64, PORT_SRC_TIMER | kind(ClockId::KIND_REAL) | PORT_TIMER_F_CANCEL_ON_STEP, 99, 2, 1_000_000]);
         assert_eq!(c[3].1, [pw as u64, PORT_BIND as u64, PORT_SRC_TIMER | kind(ClockId::KIND_BOOT), 99, 3, 250_000]);
+    }
+
+    /// A key with the runtime library's bit is the library's: a program's bind, unbind or unobserve of one is `Denied` and
+    /// makes no call. The bit below it is the program's. Mutant `libsys-port-library-key-taken`.
+    #[test]
+    fn the_library_keys_are_not_the_programs() {
+        use azos_abi::reserved::PORT_KEY_LIBRARY;
+        let pw = word::<targets::Port>(5);
+        kernel(&[pw as isize, 0]);
+        let port = port::create().expect("created");
+        let dom = CapRef::<targets::Domain>::from_raw(word::<targets::Domain>(7)).unwrap();
+        let timer = port::Source::Timer { deadline_ns: 99 };
+        assert_eq!(port::bind(port.as_ref(), timer, PORT_KEY_LIBRARY | 1), Err(PortError::Denied));
+        assert_eq!(port::unbind(port.as_ref(), port::Kind::Timer, PORT_KEY_LIBRARY), Err(PortError::Denied));
+        assert_eq!(port::unobserve(port.as_ref(), dom, u64::MAX), Err(PortError::Denied));
+        assert_eq!(calls().len(), 1, "only the create reached the kernel");
+        assert_eq!(port::bind(port.as_ref(), timer, PORT_KEY_LIBRARY - 1), Ok(()));
+        let _ = port.into_raw();
     }
 
     #[test]
