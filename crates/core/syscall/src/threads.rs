@@ -12,7 +12,7 @@ pub fn sys_thread_create(
 ) -> i64 {
     // `arg` is written into the third argument register. aarch64 hands this call no snapshot.
     if stack == 0 || stack & 15 != 0 || ctid & 3 != 0 {
-        return -1;
+        return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
     // 0 is a thread with no thread pointer, on every ISA. Gate canary `thread-tls-zero-canary`: 0 keeps the creator's.
     let tls = if cfg!(feature = "thread-tls-zero-canary") { (tls != 0).then_some(tls) } else { Some(tls) };

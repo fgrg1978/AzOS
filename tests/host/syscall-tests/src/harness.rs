@@ -22,6 +22,21 @@ pub fn table_handle(tid: u32, word: u64) -> CapHandle {
     crate::caps::open_handle(tid, word).expect("a handle word")
 }
 
+/// The word of a handle of type `t` that opens in the table of `tid` and that nothing there holds.
+pub fn unheld(tid: u32, t: azos_abi::cap::CapType) -> u64 {
+    azos_abi::cap::CapHandle::pack_checked(t, 5, 7).expect("handle fields fit").user_word(tid)
+}
+
+/// Two words for a request to carry that name nothing `tid` holds: one no handle has, one of a slot that is gone.
+pub fn dead_words(tid: u32, t: azos_abi::cap::CapType) -> [azos_abi::cap::HandleWord; 2] {
+    [unheld(tid, t) ^ 1 << 45, unheld(tid, t)].map(|w| w as usize)
+}
+
+/// What the flight recorder is told of a handle of type `t` that names nothing.
+pub fn stale_record(t: azos_abi::cap::CapType) -> (u8, u32) {
+    (t.denial_code(), azos_caps::cap::CapError::Stale.code())
+}
+
 pub static SERIAL: Mutex<()> = Mutex::new(());
 
 /// The bus device every GPIO expander a test registers stands for: one

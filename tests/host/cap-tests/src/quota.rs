@@ -178,6 +178,36 @@ fn the_first_resolve_of_a_call_leaves_the_quota_to_the_destination() {
     assert_eq!(p.get_call(Cap::<Port>::from_raw(ph), CapPerms::READ), Ok((7, false)), "no caveat, nothing pending");
 }
 
+/// Only a quota is owed: a deadline and the other caveats were judged by the resolve, and cost the call no lock.
+#[test]
+fn only_a_quota_is_owed() {
+    let _g = wguard();
+    let far = (caveat::EXPIRY, u64::MAX);
+    let lowers = (caveat::DECLASSIFY, 1);
+    for (list, owed, warrant) in [
+        (&[far][..], false, false),
+        (&[far, lowers], false, true),
+        (&[far, (caveat::QUOTA, quota::count(1).unwrap())], true, false),
+    ] {
+        let (t, h) = table_with(list);
+        assert_eq!(t.get_call(Cap::<Port>::from_raw(h), CapPerms::READ), Ok((7, owed)));
+        assert_eq!(t.declassifies(h), Some(warrant));
+        t.delete_raw(h);
+        assert_eq!(t.declassifies(h), None);
+    }
+}
+
+/// A capability closed while its caveats are read has none of them to show: it is gone, and not one without a warrant.
+#[test]
+fn caveats_of_a_closed_slot() {
+    let _g = wguard();
+    let (t, h) = table_with(&[(caveat::DECLASSIFY, 1)]);
+    let t: &'static crate::cap::CapTable = Box::leak(t);
+    crate::cap::between_loads::set_late(move || assert!(t.delete_raw(h)));
+    assert_eq!(t.declassifies(h), None);
+    assert!(crate::cap::between_loads::ran_late());
+}
+
 /// Concurrent users never spend more than the quota: eight threads hammer
 /// one slot with a quota of 1000; exactly 1000 uses pass.
 #[test]

@@ -123,6 +123,8 @@ fn a_malformed_body_is_refused_even_when_signed() {
         ("another body format", ok.replacen("format = 1", "format = 2", 1), IndexWhy::BodyFormat),
         ("no serial", ok.replacen("serial = 1\nissued = 1\nexpires = 2\n", "", 1), IndexWhy::Missing),
         ("no expiry", ok.replacen("expires = 2\n", "", 1), IndexWhy::Missing),
+        ("a line that is no pair", format!("{ok}file\n"), IndexWhy::Syntax),
+        ("a section left open", format!("{ok}[pkg.b\n"), IndexWhy::Syntax),
         ("unknown key", ok.replacen("file =", "path =", 1), IndexWhy::Unknown),
         ("repeated key", ok.replacen("file =", "version = \"1.1\"\nfile =", 1), IndexWhy::Repeated),
         ("no id", ok.replacen(&format!("id = \"{id}\"\n"), "", 1), IndexWhy::Missing),
@@ -380,6 +382,8 @@ fn an_upgrade_is_refused_for_a_downgrade_a_floor_a_stranger_or_a_swapped_file() 
     assert_eq!(try_with("1.6.0", None, "1.6.0", &cur, 1), Err(UpgradeWhy::SignerChanged));
     assert_eq!(try_with("1.6.0", None, "1.6.1", &cur, 0), Err(UpgradeWhy::IdMismatch), "another build than the one pinned");
     assert_eq!(try_with("1.6.0", None, "1.6.0", &installed("1.0-rc1", 0), 0), Err(UpgradeWhy::Unordered));
+    let lying = azos_pkg::index::Entry { name: "acme-vision", version: Version([1, 7, 0, 0]), sec_floor: None, id: id6, file: "A.PKG" };
+    assert_eq!(check_upgrade(&cur, &lying, &m6, &id6, 0), Err(UpgradeWhy::VersionMismatch), "the build listed, under a version it does not carry");
 
     // A file with the right id and the wrong name cannot exist; the check still names it.
     let (ibytes, _) = index_for("1.6.0", None);

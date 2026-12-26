@@ -455,7 +455,6 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/compositor/src/trust.rs"),
         src!("userspace/services/compositor/src/bands.rs"),
         src!("userspace/services/compositor/src/panel.rs"),
-        src!("userspace/services/compositor/src/lock.rs"),
         // `main.rs` includes the framebuffer console's font by #[path].
         src!("crates/drivers/fb/src/font.rs"),
     ]),
@@ -815,6 +814,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/audiod/src/budget.rs"),
         src!("userspace/services/audiod/src/mixer.rs"),
         src!("userspace/services/audiod/src/server.rs"),
+        src!("userspace/services/audiod/src/state.rs"),
         src!("userspace/lib/srv/src/lib.rs"),
         src!("userspace/lib/srv/src/sys/mod.rs"),
         src!("userspace/lib/srv/src/sys/port.rs"),

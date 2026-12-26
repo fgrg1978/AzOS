@@ -251,3 +251,27 @@ fn replace_retries_on_found_word() {
     assert_eq!(pt_replace(&w, |_| None), None, "a refusal stores nothing");
     assert_eq!(w.load(Ordering::Acquire), 5 | A_BIT);
 }
+
+/// A word that changes under every try ends in a stop that names it; one that is only busy is replaced.
+/// **Mutants** `pt-retry-unbounded`, `pt-retry-gives-up`.
+#[test]
+fn unsettled_word_stops_by_name() {
+    /// Far past the limit, so that a loop without one ends here.
+    const GIVE_UP: u64 = 1 << 20;
+    let run = |changes: u64| {
+        let w = AtomicU64::new(0);
+        std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+            pt_replace(&w, |x| {
+                assert!(x < GIVE_UP, "the loop has no limit");
+                if x < changes {
+                    w.fetch_add(1, Ordering::AcqRel);
+                }
+                Some(HINT << 40)
+            })
+        }))
+    };
+    assert_eq!(run(100).ok(), Some(Some(100)), "the word found after the last change is the one replaced");
+    let why = run(u64::MAX).expect_err("it stops");
+    let why = why.downcast_ref::<String>().expect("a formatted message");
+    assert!(why.contains("page-table word") && why.contains("never settles"), "{why}");
+}

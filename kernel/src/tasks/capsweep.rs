@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The task that settles the warrant tree after a close, an exit or the rest of a revoke, and closes the files and sockets a revoke took
-//! back, so that no task's call pays for another's.
+//! back, so that no task's call pays for another's. It also ends a server group whose last serve capability reached its deadline.
 
 use crate::kprintln;
 
+use azos_caps::cap::serving;
 use azos_sync::waitstat::Site;
 
 static WORK: azos_sync::WaitQueue = azos_sync::WaitQueue::new();
@@ -19,13 +20,21 @@ fn capsweep_task(_: usize) {
     loop {
         // No wake is lost: the debt is stored before `wake` asks whether anyone waits, which takes the queue's lock, and it is read
         // here under that lock.
-        let nothing = || !azos_caps::cap_store::sweep_ready();
-        if azos_caps::cap_store::withdrawn_waits() {
+        let end = serving::next_end();
+        let nothing = || !azos_caps::cap_store::sweep_ready() && serving::next_end() == end;
+        // The end of a serve capability wakes nobody: the sleep is cut to it.
+        let left = serving::time_left(end);
+        if left == 0 {
+            // Reached.
+        } else if azos_caps::cap_store::withdrawn_waits() {
             // A step of a transfer that ends wakes nobody when no capability was asked for it.
-            WORK.wait_if_for(Site::Claim, nothing);
+            WORK.wait_if_for_ns(Site::Claim, left, nothing);
+        } else if end != serving::NEVER {
+            WORK.wait_if_up_to(left, nothing);
         } else {
             WORK.wait_if(nothing);
         }
+        serving::end_due();
         azos_caps::cap_store::end_withdrawn();
         azos_caps::cap_store::sweep();
     }

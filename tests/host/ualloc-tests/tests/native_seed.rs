@@ -15,6 +15,10 @@ pub use azos_ualloc::{engine, lock};
 mod native;
 #[path = "../../../../crates/core/libsys/src/rand.rs"]
 mod rand;
+#[path = "../../../../crates/core/libsys/src/lock.rs"]
+#[expect(dead_code, reason = "the allocator sleeps as the lock's waiters do and holds no such lock")]
+mod user_lock;
+pub use user_lock::Parked;
 #[path = "../../../../crates/core/libsys/src/pure.rs"]
 #[allow(dead_code, reason = "the test reads part of the shared file")]
 mod pure;
@@ -116,7 +120,12 @@ fn println(line: &[u8]) {
     panic!("{}", String::from_utf8_lossy(line))
 }
 
+fn sleep(_: u64) {
+    panic!("no test asks the program to stop")
+}
+
 mod futex {
+    use azos_abi::error::Status;
     use std::sync::atomic::AtomicU32;
     use std::sync::Mutex;
 
@@ -125,13 +134,13 @@ mod futex {
     /// The timeout of every wait.
     pub static WAITS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
-    pub fn wait(_: &AtomicU32, _: u32, timeout_ns: u64) -> Result<(), ()> {
+    pub fn wait(_: &AtomicU32, _: u32, timeout_ns: u64) -> Result<(), Status> {
         WAITS.lock().unwrap().push(timeout_ns);
         std::thread::yield_now();
         Ok(())
     }
 
-    pub fn wake(_: &AtomicU32, _: u32) -> Result<u32, ()> {
+    pub fn wake(_: &AtomicU32, _: u32) -> Result<u32, Status> {
         Ok(0)
     }
 }

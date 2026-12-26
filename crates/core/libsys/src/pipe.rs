@@ -70,11 +70,11 @@ struct Rec {
 const FREE: Rec = Rec { used: false, cap: 0, base: 0, capacity: 0, open: [false; 2] };
 
 #[cfg_attr(feature = "rustc-dep-of-std", linkage = "weak")]
-#[export_name = "azos_pipe_table_1"]
+#[export_name = "azos_pipe_table_2"]
 static TABLE: Lock<[Rec; MAX_PIPES]> = Lock::new([FREE; MAX_PIPES]);
 
 extern "Rust" {
-    #[link_name = "azos_pipe_table_1"]
+    #[link_name = "azos_pipe_table_2"]
     static SHARED_TABLE: Lock<[Rec; MAX_PIPES]>;
 }
 

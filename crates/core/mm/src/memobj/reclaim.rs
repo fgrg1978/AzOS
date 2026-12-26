@@ -415,7 +415,12 @@ pub fn memobj_claim_restore(r: u32, idx: usize) -> RestoreClaim {
 /// Does reclaim leave the memory of `tid`'s Domain alone ([`Host::pins_memory`])?
 /// What `MEMOBJ_RESTORE` asks before it restores for the caller.
 pub fn memobj_holder_pins(tid: u32) -> bool {
-    holder_key(tid).and_then(|k| host().pins_memory(k)).is_some()
+    holder_key(tid).is_some_and(memobj_key_pins)
+}
+
+/// Does reclaim leave the memory of the Domain `key` alone? 0 names none.
+pub(crate) fn memobj_key_pins(key: u32) -> bool {
+    key != 0 && host().pins_memory(key).is_some()
 }
 
 /// The packed reference and page count of the first swappable object at or after

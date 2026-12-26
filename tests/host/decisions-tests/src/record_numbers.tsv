@@ -285,6 +285,7 @@
 	Boot.Binding	4
 	Boot.NoVolume	5
 	Boot.Fewer	6
+	Boot.NotUndone	7
 @	package-index event	crates/core/pkg/src/index.rs	pub enum MarkEvent {	 =
 	Judged	0
 	NotRemembered	1

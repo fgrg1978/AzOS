@@ -7,8 +7,6 @@
 pub mod font;
 #[path = "../../../../userspace/services/compositor/src/bands.rs"]
 pub mod bands;
-#[path = "../../../../userspace/services/compositor/src/lock.rs"]
-pub mod lock;
 #[path = "../../../../userspace/services/compositor/src/panel.rs"]
 pub mod panel;
 #[path = "../../../../userspace/services/compositor/src/trust.rs"]
@@ -697,24 +695,6 @@ mod server {
         let mut screen = Screen::new(4, 4);
         let sink = screen.sink();
         assert_eq!(Sink::format(&sink), Format::Xrgb8888);
-    }
-}
-
-#[cfg(test)]
-mod lock_tests {
-    use crate::lock::Lock;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
-
-    /// The painter holds the lock while it reads client memory. An unwind must release it, or the next acquire waits and the wait closure fails the test.
-    /// **Canary.** Release by an explicit store after the closure instead of by the guard: the lock stays held and the second acquire goes red.
-    #[test]
-    fn a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others() {
-        let lock = Lock::new();
-        let died = catch_unwind(AssertUnwindSafe(|| lock.with(|| panic!("waited"), || panic!("the painter died"))));
-        assert!(died.is_err());
-        let r = lock.with(|| panic!("the lock is still held after the unwind"), || 7);
-        assert_eq!(r, 7);
-        assert_eq!(lock.with(|| panic!("a normal exit releases it too"), || 8), 8);
     }
 }
 

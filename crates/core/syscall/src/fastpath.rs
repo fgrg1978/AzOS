@@ -315,7 +315,7 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     let (caller_idx, caller_tid) = current()?;
     // The arm's own refusal, answered here so the denial is recorded once.
     let Some((dest, hint)) = crate::dispatch::resolve_endpoint_dest_slot(caller_idx, caller_tid, regs.arg(0)) else {
-        return Some(crate::dispatch::E_PERM);
+        return Some(crate::handlers::REFUSED);
     };
     let words = [regs.arg(2), regs.arg(3), regs.arg(4), regs.arg(5)];
     // An interface the kernel hosts has no server task to hand off to: it is
@@ -323,7 +323,7 @@ fn call<R: IpcRegs>(regs: &mut R) -> Option<i64> {
     if let Some(key) = azos_ipc::endpoint::host_key(dest.owner) {
         let who = match crate::khost::admit_word(key, caller_tid, regs.arg(0), words[0]) {
             Ok(who) => who,
-            Err(e) => return Some(crate::khost::refusal_code(e, crate::dispatch::E_PERM)),
+            Err(e) => return Some(crate::khost::refusal_code(e, crate::handlers::REFUSED)),
         };
         return Some(answer(regs, &crate::khost::serve_regs(key, &who, words)));
     }

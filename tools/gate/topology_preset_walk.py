@@ -6,7 +6,7 @@
     topology_preset_walk.py [--list] [--only SUBSTRING]
 
 The suite's own run knows one configuration. Which rows the built-in topology has, whether each one's
-capabilities find room and which directories it may change follow from the Kconfig values and the
+capabilities find room, which directories it may change and whether a small package still fits follow from the Kconfig values and the
 features of the image, so `TESTS` are built once for each config/defconfigs/*.config, and for each ISA
 of a preset that no defconfig is made from, with the values and the topology features its kernel has
 (as tools/lint/check_neverallow.py works them out). The micro kernel boots a signed topology and not
@@ -22,7 +22,8 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lint"))
 import check_neverallow  # noqa: E402
 
-TESTS = ("shipped_rows_seed_tests::built_in_rows_have_room", "launch_cap_tests::package_source_is_installers_alone")
+TESTS = ("shipped_rows_seed_tests::built_in_rows_have_room", "launch_cap_tests::package_source_is_installers_alone",
+         "test_signer_tests::small_package_fits")
 PASSED = re.compile(rf"^test result: ok\. {len(TESTS)} passed; 0 failed", re.M)
 TARGET_DIR = os.path.join(check_neverallow.out_root(), "target", "host-canary", "topology-tests-preset-walk")
 LIMIT_S = 3600

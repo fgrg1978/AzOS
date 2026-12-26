@@ -352,6 +352,9 @@ fn reserved_words(t: &mut Tap) {
         }
     }
     t.check(b"an anonymous map with an unnamed prot or flag bit is Invalid", mapped == 0, mapped);
+    // SAFETY: as above.
+    let empty = unsafe { azos_rt_core::syscall5(SYS_MO_MAP, 0, 0, 0, 3, 0) };
+    t.check(b"an anonymous map of no length is Invalid", empty == st(sys::Status::Invalid), empty);
     let after = pages_used();
     t.check(b"refused words leave the charge as it was", after == before, after - before);
 }

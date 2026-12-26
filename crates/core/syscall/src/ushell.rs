@@ -103,10 +103,8 @@ pub fn sys_console_wait(buf: u64, len: u64, timeout_ns: u64, a3: u64) -> i64 {
             let mut k = [0u8; CONSOLE_CHUNK];
             let n = uart::rx_read(&mut k[..want]);
             if n > 0 {
-                break match azos_sched::UserSlice::<u8>::new(buf, n).write_from(&k[..n]) {
-                    Ok(()) => n as i64,
-                    Err(e) => e.to_syscall_ret(),
-                };
+                let written = azos_sched::UserSlice::<u8>::new(buf, n).write_from(&k[..n]);
+                break crate::handlers::after_effect(written).map_or_else(|e| e, |()| n as i64);
             }
         }
         // The input event ring has something for the reader (it announced it

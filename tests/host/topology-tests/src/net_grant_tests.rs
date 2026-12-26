@@ -89,7 +89,7 @@ fn net_grant_never_leaves() {
     let (a, b) = (crate::cap_seed_bridge_tests::fresh_tid(), crate::cap_seed_bridge_tests::fresh_tid());
     let h = seed_one_cap(a, CapKind::Net, CapPerms::RW, "connect").expect("minted");
     assert!(cap_store::move_cap(a, b, h, None).is_err(), "moved");
-    assert!(cap_store::derive_copy(a, h, CapPerms::RW, 0, &crate::cap::Caveats::NONE).is_err(), "copied");
+    assert!(cap_store::derive_copy(a, h, CapPerms::RW, 0, &crate::cap::Caveats::NONE, None).is_err(), "copied");
     for more in [CapPerms::DUP, CapPerms::TRANSFER, CapPerms::DELEGATE] {
         assert_eq!(seed_one_cap(a, CapKind::Net, CapPerms::RW.union(more), "connect"), None, "{more:?}");
         let grant = CapSpec { kind: CapKind::Net, perms: CapPerms::RW.union(more), target: MaybeStr::from_bytes(b"connect"), ..CapSpec::empty() };

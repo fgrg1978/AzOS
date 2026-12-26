@@ -11,7 +11,8 @@ network, fault injection, wall-clock judgement, more than one boot).
 
   gate_rows.py --check-areas   verify shell and TSV placement against MAINTAINERS.d/
   gate_rows.py --check-functions
-                         no column-0 function is defined twice across the gate's sources
+                         no column-0 function is defined twice across the gate's sources, and
+                         every call passes the arguments its function reads (row_args.py)
   gate_rows.py --write   regenerate tools/gate/rows/*.tsv (tier + deps per row),
                          keeping the tier and deps of rows already listed and
                          adding the sources each row demonstrably reads
@@ -93,6 +94,7 @@ import tempfile
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
 import ci_split  # noqa: E402
+import row_args  # noqa: E402
 import row_layout  # noqa: E402
 
 ROOT = azos_tools.ROOT
@@ -1976,6 +1978,8 @@ def self_test():
     unique = duplicate_functions({"a.sh": "f() { :; }\n  f() { :; }\ng() { :; }\n"})
     expect("a function defined once, or indented, is reported: %r" % unique, not unique)
     expect("the gate's own sources define a function twice", check_functions() == 0)
+    for wrong in row_args.self_test():
+        expect(wrong, False)
     expect("canary: renumbered result accepted",
            ktap_check([l.replace("ok 2 -", "ok 7 -") for l in lines]) != [])
     expect("canary: a FAIL parsed as ok", sum(r[0] == "fail" for r in res) == 1)
@@ -2239,7 +2243,7 @@ def main(argv):
     if "--check-areas" in argv:
         return check_areas()
     if "--check-functions" in argv:
-        return check_functions()
+        return check_functions() | row_args.check()
     if "--check-filters" in argv:
         return check_filters()
     if "--check-row-paths" in argv:
@@ -2247,7 +2251,7 @@ def main(argv):
     if "--check-linux-native" in argv:
         return check_linux_native()
     if "--check" in argv:
-        return (check_manifest() | check_areas() | check_functions() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
+        return (check_manifest() | check_areas() | check_functions() | row_args.check() | check_needs() | check_linux_native() | check_robot_rows() | check_labels() | check_deps() | check_kernels()
                 | check_filters() | check_row_paths())
     if "--robot-features" in argv:
         print("\n".join(robot_features()))

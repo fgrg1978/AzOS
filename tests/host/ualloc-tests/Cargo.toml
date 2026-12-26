@@ -12,7 +12,7 @@ description = "Host-side tests for the hardened ring-3 allocator (userspace/lib/
 
 [features]
 ualloc-csum-unkeyed-canary = []
-ualloc-spin-only-canary = ["azos_ualloc/lock-spin-only-canary"]
+ualloc-spin-only-canary = ["azos_rt_core/lock-spin-only-canary"]
 ualloc-fixed-maps-canary = ["azos_ualloc/table-fixed-canary"]
 ualloc-tcache-no-check-canary = ["azos_ualloc/tcache-no-check-canary"]
 ualloc-tcache-exit-canary = ["azos_ualloc/tcache-exit-canary"]

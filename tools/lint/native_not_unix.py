@@ -37,7 +37,9 @@ asks for `--update`.
          the personality's names (`personality_word`: an identifier holding
          foreign_, auxv, subreaper, set_clear_tid or getpid, or `fork`), a bare -1 from a
          file-operations seam or an invoke handler (`bare_neg1`: `return -1`, `{ -1 }`,
-         `Err(-1)`, `=> -1` in a file that defines FileOps or an invoke function), an abi
+         `Err(-1)`, `=> -1` in a file that defines FileOps or an invoke function; in the
+         syscall handlers, crates/core/syscall/src, every file, and also a -1 handed on,
+         compared, matched or kept as an i64), an abi
          field that spells a Unix concept (`abi_unix_field`: `pub uid|gid|mode|umask: ..` in
          crates/core/abi), the POSIX compatibility crate (`posix_import`: any mention of
          `azos_posix_compat`, whatever it is renamed to by `use .. as`). Only the
@@ -115,6 +117,10 @@ NATIVE_RULES["wait_any"] = r"\breap_any\b"
 NATIVE_RULES["bare_neg1"] = r"\breturn\s+-1\b|\{\s*-1\s*\}|\bErr\(-1\)|=>\s*-1\b"
 NATIVE_RULES["abi_unix_field"] = r"^\s*pub\s+(?:e?uid|e?gid|mode|umask)\s*:"
 ABI_SRC = "crates/core/abi/src/"
+HANDLERS = "crates/core/syscall/src/"
+# `unwrap_or(-1)` prints a missing CPU number: not a refusal.
+HANDLER_NEG1 = re.compile(r"\breturn\s+-1\b|\{\s*-1\s*\}|(?<!unwrap_or)\(-1\)|=>\s*-1\b|(?<![\w)\]])-1\s+(?:if\b[^=]*)?=>|"
+                          r"[=!]=\s*-1\b|-1i64\b|:\s*i64\s*=\s*-1\b")
 NEG1_SCOPE = re.compile(r"\btrait\s+FileOps\b|\bimpl\b[^{;]*\bFileOps\s+for\b|\bfn\s+\w*invoke\w*\s*[(<]")
 POSIX_IMPORT = re.compile(r"\bazos_posix_compat\b")
 CANARY_LINE = re.compile(r'feature\s*=\s*"[\w-]+-canary"')
@@ -279,11 +285,14 @@ def native_counts(root, roots=NATIVE_ROOTS):
                     code_lines = [strip_comment(line) for line in fh]
                 text = "".join(code_lines)
                 skip = set()
-                if not NEG1_SCOPE.search(text):
+                handler = rel.startswith(HANDLERS)
+                if handler or not NEG1_SCOPE.search(text):
                     skip.add("bare_neg1")
                 if not rel.startswith(ABI_SRC):
                     skip.add("abi_unix_field")
                 for code in code_lines:
+                    if handler and HANDLER_NEG1.search(code):
+                        out[(rel, "bare_neg1")] = out.get((rel, "bare_neg1"), 0) + 1
                     for k, rx in NATIVE_RE.items():
                         if k in skip or (k == "stdio_fd" and CANARY_LINE.search(code)):
                             continue
@@ -500,6 +509,7 @@ def self_test():
             open(os.path.join(t, rel), "w").write(text)
         n = native_counts(t)
         want = {("crates/core/syscall/src/a.rs", "errno"): 1, ("crates/core/syscall/src/a.rs", "status_lit"): 1,
+                ("crates/core/syscall/src/a.rs", "bare_neg1"): 1,
                 ("crates/core/syscall/src/w.rs", "stdio_fd"): 2,
                 ("crates/core/libsys/src/m.rs", "unix_verb"): 2, ("userspace/tests/t/src/main.rs", "status_lit"): 2,
                 ("userspace/services/y/src/main.rs", "posix_import"): 3,
@@ -515,7 +525,10 @@ def self_test():
             "crates/core/syscall/src/p.rs": "fn foreign_fork() {}\nlet a = AT_AUXV_X; let b = set_clear_tid(0);\nlet c = SYS_GETPID; fork();\nlet fine = forked + prefork;\n// subreaper\n",
             "userspace/services/sh/src/w.rs": "while let Ok(_) = sys::domain::reap_any(0) {}\nsys::domain::wait(d, 0);\n",
             "crates/core/syscall/src/fo.rs": "impl FileOps for K {\n  fn a(&self) -> i64 { -1 }\n  fn b(&self) -> i64 { return -1; }\n  fn c(&self) -> Result<u8, i64> { Err(-1) }\n  fn d(&self) -> i64 { -2 }\n}\n",
-            "crates/core/syscall/src/plain.rs": "fn a() -> i64 { -1 }\n",
+            "crates/core/syscall/src/plain.rs": "fn a() -> i64 { -1 }\nreturn SpawnEx::Failed(-1);\n        -1 if gone(fd) => 0,\nif n == -1 && ended() {}\n"
+                                                "let mut r = -1i64;\nconst E: i64 = -1;\nlet pin = cpu.map_or(-1, |c| c);\nlet at = pin.unwrap_or(-1);\n"
+                                                "let file = Open { fd: -1 };\nlet e = REFUSED; // -1\nlet n = len -1;\n",
+            "crates/core/ipc/src/plain.rs": "fn a() -> i64 { -1 }\n",
             "crates/core/abi/src/s.rs": "pub struct S {\n    pub uid: u32,\n    pub mode: u16,\n    pub modes: u16,\n    pub id: u32,\n}\n",
             "kernel/src/s.rs": "pub struct S {\n    pub mode: u16,\n}\n",
             "crates/core/syscall/src/linux_p.rs": "fn foreign_fork() {}\n",
@@ -526,6 +539,7 @@ def self_test():
         want = {("crates/core/syscall/src/p.rs", "personality_word"): 3,
                 ("userspace/services/sh/src/w.rs", "wait_any"): 1,
                 ("crates/core/syscall/src/fo.rs", "bare_neg1"): 3,
+                ("crates/core/syscall/src/plain.rs", "bare_neg1"): 6,
                 ("crates/core/abi/src/s.rs", "abi_unix_field"): 2}
         if n != want:
             bad.append(f"essence lint: {n} != {want}")

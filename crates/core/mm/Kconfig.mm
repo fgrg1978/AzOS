@@ -1124,8 +1124,8 @@ config MM_VA_QUARANTINE_MIB
       for the next one, whatever its size. 0 hands a range out at once.
 
       An address the program names itself (a Linux program's hint or
-      MAP_FIXED_NOREPLACE) is not held back. When a map finds no other room,
-      everything that waits is handed out early.
+      MAP_FIXED_NOREPLACE) is not held back. A map that finds no other room is
+      the case of MM_VA_EARLY_REUSE.
 
       The pages are freed at the unmap. What stays is the page tables of the
       addresses that wait, charged to the program's Domain: one table for
@@ -1145,6 +1145,21 @@ config MM_VA_QUARANTINE_RANGES
       when every entry is taken sends the oldest on, whatever the MiB say, so
       for a program that frees small scattered maps this is the bound that
       counts. Each entry is two 32-bit words in every address space.
+
+config MM_VA_EARLY_REUSE
+    bool "Addresses given back serve early when a program has no others left"
+    depends on MM_VA_QUARANTINE_MIB != 0
+    default n if SECURITY_SEPARATION_STATIC || SECURITY_CONFIDENTIAL
+    default y
+    help
+      A map that finds no room but the addresses its program gave back, which
+      still wait (MM_VA_QUARANTINE_MIB), gets them before their turn: the
+      program goes on, and a stale pointer into them reaches the new mapping
+      instead of a fault. Off, the map is refused and they wait on, so a
+      program that has used its whole address space must give back more, or
+      ask for less, to get any of them. Both leave an `address-reuse` record.
+
+      Default n from the Separation level on, y below it.
 
 config PMM_COUNTERS
     # cargo-feature: pmm-counters

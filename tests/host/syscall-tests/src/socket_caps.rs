@@ -183,11 +183,11 @@ fn send_and_connect_need_write_and_recv_needs_read() {
 
     assert_eq!(super::sys_send_typed(ro, 0, 4), err(Status::CapPerms));
     assert_eq!(super::sys_connect_typed(ro, 0, 24, u64::MAX), err(Status::CapPerms));
-    assert_eq!(super::sys_recv_typed(ro, 0, 4), -1, "READ did not reach the receive handler");
+    assert_eq!(super::sys_recv_typed(ro, 0, 4), Status::Invalid.to_syscall_ret(), "READ did not reach the receive handler");
 
     assert_eq!(super::sys_recv_typed(wo, 0, 4), err(Status::CapPerms));
-    assert_eq!(super::sys_send_typed(wo, 0, 4), -1, "WRITE did not reach the send handler");
-    assert_eq!(super::sys_connect_typed(wo, 0, 24, u64::MAX), -1, "WRITE did not reach the connect handler");
+    assert_eq!(super::sys_send_typed(wo, 0, 4), Status::Invalid.to_syscall_ret(), "WRITE did not reach the send handler");
+    assert_eq!(super::sys_connect_typed(wo, 0, 24, u64::MAX), Status::Invalid.to_syscall_ret(), "WRITE did not reach the connect handler");
 
     assert_eq!(seen(), vec![denial(CapError::MissingPerms); 3]);
 }
@@ -205,7 +205,7 @@ fn containment_refuses_send_and_connect_and_leaves_recv_and_close() {
     azos_caps::cap::degraded_set(true);
     assert_eq!(super::sys_send_typed(raw as u64, 0, 4), err(Status::Contained));
     assert_eq!(super::sys_connect_typed(raw as u64, 0, 24, u64::MAX), err(Status::Contained));
-    assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), -1, "containment reached the receive, which is READ");
+    assert_eq!(super::sys_recv_typed(raw as u64, 0, 4), Status::Invalid.to_syscall_ret(), "containment reached the receive, which is READ");
     assert!(seen().is_empty(), "containment recorded as a denial: {:?}", seen());
     assert_eq!(super::sys_close_typed(raw as u64), 0, "containment blocked the close");
 }
@@ -470,11 +470,11 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
         op_masked(TID, raw as u64, classes(&[CLASS_CTL])),
         op_masked(TID, raw as u64, classes(&[CLASS_READ])),
     );
-    // The handlers' own answers for a call with no buffer (-1, as in
+    // The handlers' own answers for a call with no buffer (`Invalid`, as in
     // `send_and_connect_need_write_and_recv_needs_read`): the op ran.
-    assert_eq!(super::sys_send_typed(net, 0, 4), -1);
-    assert_eq!(super::sys_connect_typed(net, 0, 24, u64::MAX), -1);
-    assert_eq!(super::sys_recv_typed(net, 0, 4), -1);
+    assert_eq!(super::sys_send_typed(net, 0, 4), Status::Invalid.to_syscall_ret());
+    assert_eq!(super::sys_connect_typed(net, 0, 24, u64::MAX), Status::Invalid.to_syscall_ret());
+    assert_eq!(super::sys_recv_typed(net, 0, 4), Status::Invalid.to_syscall_ret());
     for h in [ctl, rd] {
         assert_eq!(super::sys_send_typed(h, 0, 4), denied);
         assert_eq!(super::sys_connect_typed(h, 0, 24, u64::MAX), denied);
@@ -484,13 +484,66 @@ fn an_op_mask_gates_each_socket_op_by_its_class() {
         assert_eq!(super::sys_mcast_leave_typed(h, 0), denied);
     }
     assert_ne!(super::sys_bind_typed(net, 0, 24), denied);
-    // The close: CTL.
-    for h in [net, rd] {
-        assert_eq!(super::sys_close_typed(h), denied);
+    // A close asks no class.
+    for h in [net, rd, ctl] {
+        assert_eq!(super::sys_close_typed(h), 0);
+        assert_eq!(azos_net::socket_owner(fd), Some(TID), "other handles name it");
     }
-    assert_eq!(azos_net::socket_owner(fd), Some(TID), "a refused close freed the socket");
-    assert_eq!(super::sys_close_typed(ctl), 0);
-    assert_eq!(azos_net::socket_owner(fd), None, "the allowed close left the socket held");
+    assert_eq!(super::sys_close_typed(raw as u64), 0);
+    assert_eq!(azos_net::socket_owner(fd), None, "the last handle left the socket held");
+}
+
+/// A copy of a socket that only reads sends nothing, and the socket lives as long as one of the two.
+#[test]
+fn socket_copy_only_reads() {
+    const TID: u32 = 6515;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    let copy = |h: i64| crate::caps::sys_cap_derive(h as u64, u64::from(CapPerms::READ.bits()), 0, 0, 0);
+
+    let raw = udp_typed();
+    let fd = socket_of(TID, raw);
+    let (a, b) = (copy(raw), copy(raw));
+    assert!(a > 0 && b > 0 && socket_of(TID, a) == fd);
+    assert_eq!(super::sys_send_typed(a as u64, 0, 4), err(Status::CapPerms));
+    assert_eq!(super::sys_recv_typed(a as u64, 0, 4), Status::Invalid.to_syscall_ret(), "the receive's own answer for no buffer");
+    assert_eq!(super::sys_close_typed(b as u64), 0);
+    assert_eq!(azos_net::socket_owner(fd), Some(TID), "a copy closed");
+    assert_eq!(super::sys_close_typed(raw as u64), 0);
+    assert_eq!(azos_net::socket_owner(fd), Some(TID), "the copy still names it");
+    assert_eq!(super::sys_close_typed(a as u64), 0);
+    assert_eq!(azos_net::socket_owner(fd), None);
+}
+
+/// **A copy past its deadline closes**, and the socket with it when it is the last handle: a socket nobody can use nor close would take a
+/// place for good. So does the close a drop makes.
+///
+/// **Canary (mutants `lapsed-handle-keeps-the-socket`, `close-asks-a-class`).** The socket stays open.
+#[test]
+fn lapsed_socket_copy_closes() {
+    const TID: u32 = 6523;
+    let _g = serial();
+    let _s = ring3_caller(TID);
+    for dropped in [false, true] {
+        azos_caps::cap::set_clock(|| 1);
+        let raw = udp_typed();
+        let fd = socket_of(TID, raw);
+        let own = table_handle(TID, raw as u64);
+        let copy = azos_caps::cap_store::derive_copy(TID, own, CapPerms::READ, 100, &azos_caps::cap::Caveats::NONE, None);
+        let copy = copy.expect("a copy").user_word(TID);
+        assert_eq!(super::sys_close_typed(raw as u64), 0);
+        assert_eq!(azos_net::socket_owner(fd), Some(TID), "the copy still reads it");
+        azos_caps::cap::set_clock(|| 200);
+        assert_eq!(super::sys_recv_typed(copy, 0, 4), err(Status::CapStale));
+        if dropped {
+            crate::caps::close_unnamed(copy);
+        } else {
+            assert_eq!(super::sys_close_typed(copy), 0);
+        }
+        assert_eq!(azos_net::socket_owner(fd), None);
+        assert_eq!(super::sys_close_typed(copy), err(Status::CapStale));
+    }
+    azos_caps::cap::set_clock(|| 1);
 }
 
 // ── Real-time callers ─────────────────────────────────────────────────────
@@ -568,8 +621,8 @@ fn rt_socket_ops_are_open() {
         for (op, got) in answers {
             assert_ne!(got, refused, "{op}, guaranteed={guaranteed}");
         }
-        assert_eq!(super::sys_send_typed(h, 0, 4), -1, "the send's own answer for no buffer");
-        assert_eq!(super::sys_recv_typed(h, 0, 4), -1, "the receive's own answer for no buffer");
+        assert_eq!(super::sys_send_typed(h, 0, 4), Status::Invalid.to_syscall_ret(), "the send's own answer for no buffer");
+        assert_eq!(super::sys_recv_typed(h, 0, 4), Status::Invalid.to_syscall_ret(), "the receive's own answer for no buffer");
     }
     assert_eq!(rt_socket_records(TID).len(), before, "an op that did not wait left a record");
     let _rt = Realtime::on(TID);

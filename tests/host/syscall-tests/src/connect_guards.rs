@@ -58,11 +58,11 @@ fn connect_refuses_a_null_sockaddr() {
     let fd = udp_socket_for_current_task(pt);
 
     // User context: subsumed by the page walk, asserted for completeness.
-    assert_eq!(sys_connect_syscall(fd as u64, 0, 24, u64::MAX), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, 0, 24, u64::MAX), azos_abi::error::Status::Invalid.to_syscall_ret());
 
     // Kernel context: this is the one the null check exists for.
     azos_sched::set_current_user_pt(0);
-    assert_eq!(sys_connect_syscall(fd as u64, 0, 24, u64::MAX), -1);
+    assert_eq!(sys_connect_syscall(fd as u64, 0, 24, u64::MAX), azos_abi::error::Status::Invalid.to_syscall_ret());
 
     azos_net::socket_close(fd);
 }

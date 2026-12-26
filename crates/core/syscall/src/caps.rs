@@ -143,13 +143,38 @@ pub(crate) fn sys_cap_close(h: u64) -> i64 {
     }
 }
 
-/// Close the capability `w` of the running task, which could not be told of it. A type no call closes is revoked.
+/// Close the capability `w` of the running task, which could not be told of it. A type no call closes is revoked, and one that was taken
+/// back is left to its sweep.
 pub(crate) fn close_unnamed(w: u64) {
     if sys_cap_close(w) < 0 {
         let tid = azos_sched::current_task_tid();
-        if let Some(h) = peek_handle(tid, w) {
+        let swept = |h| azos_caps::cap_store::read_table(tid, |t| t.taken_back(h)).unwrap_or(true);
+        if let Some(h) = peek_handle(tid, w).filter(|&h| !swept(h)) {
             azos_caps::cap_store::delete_moved(tid, h);
         }
+    }
+}
+
+fn note_copy_refused(tid: u32, source: azos_abi::cap::CapHandle, e: azos_caps::cap::CapError) {
+    let kind = azos_abi::cap::CapType::from_raw(source.kind()).unwrap_or(azos_abi::cap::CapType::NULL);
+    crate::handlers::note_typed_denial_for(tid, kind, e);
+}
+
+/// The descriptor a copy of the open file `source` names: a duplicate, the caller's, which closes and moves on its own. `None` for any
+/// other kind. Asked once the caller is known to be one that may copy it.
+fn own_descriptor(tid: u32, source: azos_abi::cap::CapHandle) -> Result<Option<u32>, i64> {
+    use azos_caps::cap::CapError;
+    let (kind, fd) = azos_caps::cap_store::read_table(tid, |t| t.copy_source(source)).unwrap_or(Err(CapError::Stale)).map_err(|e| {
+        note_copy_refused(tid, source, e);
+        errno_cap(e)
+    })?;
+    if kind != ty::FILE {
+        return Ok(None);
+    }
+    let ops = crate::file_ops::file_ops().ok_or(Status::Unsupported.to_syscall_ret())?;
+    match ops.dup(fd as i32) {
+        new if new < 0 => Err(new),
+        new => Ok(Some(new as u32)),
     }
 }
 
@@ -191,9 +216,12 @@ pub(crate) fn sys_cap_derive(src_raw: u64, rights: u64, badge: u64, expiry_ns: u
     let minted = if endpoint {
         crate::handlers::mint_badged_recording(tid, source.to_word(), badge, rights, expiry_ns, &caveats)
     } else {
-        azos_caps::cap_store::derive_copy(tid, source, rights, expiry_ns, &caveats).inspect_err(|&e| {
-            let kind = azos_abi::cap::CapType::from_raw(source.kind()).unwrap_or(azos_abi::cap::CapType::NULL);
-            crate::handlers::note_typed_denial_for(tid, kind, e);
+        let names = match own_descriptor(tid, source) { Ok(n) => n, Err(e) => return e };
+        azos_caps::cap_store::derive_copy(tid, source, rights, expiry_ns, &caveats, names).inspect_err(|&e| {
+            if let (Some(fd), Some(ops)) = (names, crate::file_ops::file_ops()) {
+                let _ = ops.close(fd as i32);
+            }
+            note_copy_refused(tid, source, e);
         })
     };
     match minted {

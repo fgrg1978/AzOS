@@ -141,7 +141,7 @@ config DECISION_DENY_DURABLE_PER_SEC
       `Rule::caller_paced`: `cap-denial`, `deadline-expired`, `call-admission`,
       `wait-cycle`, `exec-grant`, `effect-unserved`, `budget-grow`,
       `safety-line`, `ring3-dma`, `line-grant`, `msi-vector`, `cam-capture`, `pledge`,
-      `sealed-range`, `trim-request`)
+      `sealed-range`, `trim-request`, `address-reuse`)
       also writes a
       flight-recorder record, through a token bucket per Domain and rule: this
       many records per second refill the bucket, DECISION_DENY_DURABLE_BURST

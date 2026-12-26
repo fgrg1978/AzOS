@@ -354,6 +354,14 @@ const EXIT_RETRY_TICKS: u64 = {
     if t == 0 { 1 } else { t }
 };
 
+/// `c` is woken as the owner and answers an error: the waiter behind it is next.
+fn pass_on(key: Key, word: &dyn PiWord, c: PiCaller) {
+    let _whole = critical_section();
+    if let Some(Some(t)) = with_pi_key(key, word, c, |b| azos_sync::pi_futex::heir_declines(b, c.me)) {
+        pi_wake(t);
+    }
+}
+
 /// A word that cannot be read is faulted in with the lock dropped and the task off the graph: the fault-in may sleep on
 /// a kernel mutex, and a task waits on one object at a time. What a handover gave stays in the word and the state.
 fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiWord, c: PiCaller, timed_out: bool) -> Option<i32> {
@@ -361,15 +369,15 @@ fn pi_finish(ops: &dyn azos_sync::pi_futex::PiFutexOps, key: Key, word: &dyn PiW
     let me = c.me;
     loop {
         let r = with_pi_key(key, word, c, |b| ops.lock_pi_finish(b, me, timed_out))?;
+        if r == -pf::NOT_RECOVERABLE {
+            pass_on(key, word, c);
+        }
         if r != -pf::FAULT {
             return Some(r);
         }
         with_pi_key(key, word, c, |b| ops.lock_pi_leave(b, me));
         if let Err(e) = word.fault_in() {
-            let _whole = critical_section();
-            if let Some(Some(t)) = with_pi_key(key, word, c, |b| pf::heir_declines(b, me)) {
-                pi_wake(t);
-            }
+            pass_on(key, word, c);
             return Some(e.to_syscall_ret() as i32);
         }
     }

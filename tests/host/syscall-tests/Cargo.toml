@@ -802,7 +802,7 @@ azos_crypto = { path = "../../../crates/core/crypto" }
 azos_sync = { path = "../cap-tests/shims/sync", package = "cap_test_sync" }
 # The host controller (`azos_irq::fake`) the IRQ rows hand `irq_bind`.
 azos_irq = { path = "shims/irq", package = "syscall_test_irq" }
-azos_sched = { path = "shims/sched", package = "syscall_test_sched" }
+azos_sched = { path = "shims/sched", package = "syscall_test_sched", features = ["ktest"] }
 azos_caps = { path = "shims/caps", package = "syscall_test_caps" }
 azos_ipc = { path = "shims/ipc", package = "syscall_test_ipc" }
 syscall_test_drivers = { path = "shims/drivers" }

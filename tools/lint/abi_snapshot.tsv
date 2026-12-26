@@ -5,7 +5,7 @@
 # `@break`: a major a frozen surface took for a security fix, and why.
 # Regenerate with `python3 tools/lint/abi_snapshot.py --write`; flipping a status is a reviewed edit.
 syscall	@status	provisional
-syscall	const ABI	version::Version=version::Version::new(1,7)
+syscall	const ABI	version::Version=version::Version::new(1,8)
 syscall	const ABI_NOTE	AbiNote=AbiNote{namesz:ABI_NOTE_NAME.len()as u32,descsz:4,ty:ABI_NOTE_TYPE,name:*b"AZOS\0\0\0\0",desc:ABI_VERSION}
 syscall	const ABI_NOTE_NAME	&[u8;5]=b"AZOS\0"
 syscall	const ABI_NOTE_TYPE	u32=2
@@ -417,6 +417,7 @@ invoke	const TIME_KEEP	u64=u64::MAX
 invoke	const TRIM_WAIT_MS_MAX	u64=60_000
 invoke	const UNLINK_DIR	u64=1
 invoke	const WAIT_FOREVER	u64=u64::MAX
+invoke	const WAIT_SUBTREE	u64=1
 invoke	const reserved_op::CLASS_DEBUG	u8=10
 invoke	const reserved_op::DEBUG_ATTACH	u16=op(CapKind::Domain,CLASS_DEBUG,1)
 invoke	const reserved_op::DEBUG_DETACH	u16=op(CapKind::Domain,CLASS_DEBUG,6)
@@ -993,7 +994,7 @@ errors	const NOT_A_STATUS	NonZeroU16=NonZeroU16::MAX
 errors	const OTA_OP_ROLLBACK	u64=2
 errors	const OTA_OP_STATUS	u64=1
 errors	const OTA_OP_SWITCH	u64=3
-errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,6)
+errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,7)
 errors	const Status::LAST	u16=Status::ALL.len()as u16
 errors	const Status::RESERVED_MAX	u16=4095
 errors	const code::FAULT_ACCESS	i32=ExitNote::Faulted(FaultKind::Access).code()
@@ -1093,6 +1094,7 @@ errors	variant Status::NotDir	=25
 errors	variant Status::NotEmpty	=27
 errors	variant Status::NotFound	=23
 errors	variant Status::NotOwner	=22
+errors	variant Status::NotRecoverable	=61
 errors	variant Status::Over	=40
 errors	variant Status::PeerDied	=38
 errors	variant Status::PeerReset	=58
@@ -2599,8 +2601,9 @@ libsys	field Loan.base	#0 NonNull<u8>
 libsys	field Loan.bytes	#1 usize
 libsys	field Loan.writable	#2 bool
 libsys	field Lock.data	#1 UnsafeCell<T>
-libsys	field Lock.held	#0 AtomicBool
-libsys	field LockGuard._t	#1 PhantomData<&'a mut T>
+libsys	field Lock.word	#0 Word<Parked>
+libsys	field LockGuard._held	#1 Guard<'a,Parked>
+libsys	field LockGuard._t	#2 PhantomData<&'a mut T>
 libsys	field LockGuard.lock	#0 &'a Lock<T>
 libsys	field Mapped.cap	#0 CapRef<'static,Shm>
 libsys	field Mapped.map	#1 SharedMap<'static>
@@ -2730,6 +2733,7 @@ libsys	fn PiCondvar::new	pub const fn new()->Self
 libsys	fn PiCondvar::signal	pub fn signal(&self,lock:&PiLock)->Result<(),Status>
 libsys	fn PiCondvar::wait	pub fn wait(&self,lock:&PiLock,me:PiSelf,timeout_ns:u64)->Result<(),Status>
 libsys	fn PiLock::lock	pub fn lock(&self,me:PiSelf)->Result<(),Status>
+libsys	fn PiLock::mark_consistent	pub fn mark_consistent(&self,me:PiSelf)->Result<(),Status>
 libsys	fn PiLock::new	pub const fn new()->Self
 libsys	fn PiLock::owner_died	pub fn owner_died(&self)->bool
 libsys	fn PiLock::try_lock	pub fn try_lock(&self,me:PiSelf)->Result<(),Status>
@@ -3046,6 +3050,7 @@ libsys	fn verify	pub fn verify(file:&[u8],name:&[u8])->Result<u64,Status>
 libsys	fn victim	pub fn victim(index:usize)->Result<CapRef<'static,azos_abi::cap::targets::Domain>,TableError>
 libsys	fn victim_wait_ms	pub fn victim_wait_ms()->Result<u32,TableError>
 libsys	fn wait	pub fn wait(port:CapRef<'_,Port>,deadline_ns:u64)->Result<Option<Event>,PortError> | pub fn wait(task:CapRef<'_,Domain,impl Has<Read>>,timeout_ns:u64)->Result<ExitNote,WaitError>
+libsys	fn wait_subtree	pub fn wait_subtree(task:CapRef<'_,Domain,impl Has<Read>>,timeout_ns:u64)->Result<ExitNote,WaitError>
 libsys	fn write	pub fn write(p:PipeEnd,buf:&[u8])->Result<usize,IoError> | pub fn write(role:Role,buf:&[u8])->Result<usize,IoError>
 libsys	fn write_all	pub fn write_all(role:Role,mut buf:&[u8])->Result<(),IoError>
 libsys	fn write_at	pub fn write_at(file:CapRef<'_,File,impl Has<Write>>,offset:u64,buf:&[u8])->Result<usize,IoError>
@@ -3069,11 +3074,12 @@ libsys	struct KitIrq	repr(Rust) fields=3
 libsys	struct Listing	repr(Rust) fields=6
 libsys	struct Loan	repr(Rust) fields=3
 libsys	struct Lock	repr(C) fields=2
-libsys	struct LockGuard	repr(Rust) fields=2
+libsys	struct LockGuard	repr(Rust) fields=3
 libsys	struct Mapped	repr(Rust) fields=2
 libsys	struct NicRings	repr(Rust) fields=10
 libsys	struct Offer	repr(Rust) fields=2
 libsys	struct Own	repr(Rust) fields=3
+libsys	struct Parked	repr(Rust) tuple()
 libsys	struct PiCondvar	repr(Rust) fields=2
 libsys	struct PiLock	repr(Rust) fields=1
 libsys	struct PiSelf	repr(Rust) tuple(u32)
@@ -3332,6 +3338,7 @@ libsys	use checked::invoke_writes	re-export
 libsys	use lock::Claim	re-export
 libsys	use lock::Lock	re-export
 libsys	use lock::LockGuard	re-export
+libsys	use lock::Parked	re-export
 libsys	use mem::SHM_RO	re-export
 libsys	use mem::SHM_RW	re-export
 libsys	use net::NO_DEADLINE	re-export
@@ -5220,6 +5227,7 @@ kconfig	BLK_LATCH_RESETS_SPENT	bool
 kconfig	BLK_MERGE_MAX	int
 kconfig	BLK_QUEUE_DEPTH	int
 kconfig	BLK_RETRIES	int
+kconfig	BLK_RT_WRITEBACK_KB	int
 kconfig	BOARD_GENERIC	bool
 kconfig	BOARD_IMAGE	bool
 kconfig	BOARD_IO	bool
@@ -5473,6 +5481,9 @@ kconfig	FB_GENERIC	bool
 kconfig	FB_PANIC_SCREEN	bool
 kconfig	FD_WORK_PAGES	int
 kconfig	FILE_CENSUS_EVERY	int
+kconfig	FILE_LEASE_DOMAIN_GROUPS	int
+kconfig	FILE_LEASE_GROUPS	int
+kconfig	FILE_LEASE_RESERVE_PCT	int
 kconfig	FIREWALL_CONNTRACK_MAX	int
 kconfig	FIREWALL_INBOUND_DROP	bool
 kconfig	FIREWALL_TCP_TIMEOUT_S	int
@@ -5910,6 +5921,7 @@ kconfig	MM_SWAP_FULL_PCT	int
 kconfig	MM_SWAP_PARTITION	string
 kconfig	MM_SWAP_SEGMENTS	int
 kconfig	MM_THP_RESV	bool
+kconfig	MM_VA_EARLY_REUSE	bool
 kconfig	MM_VA_QUARANTINE_MIB	int
 kconfig	MM_VA_QUARANTINE_RANGES	int
 kconfig	MM_ZPOOL_DOMAIN_KIB	int
@@ -6399,6 +6411,7 @@ kconfig	SECURITY_WEAKER_KLOG	bool
 kconfig	SECURITY_WEAKER_LINK_PROVISIONING_ENFORCED	bool
 kconfig	SECURITY_WEAKER_MITIGATION_SPECTRE_V1_INDEX	bool
 kconfig	SECURITY_WEAKER_MM_BORROW_MIN_KIB	bool
+kconfig	SECURITY_WEAKER_MM_VA_EARLY_REUSE	bool
 kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_MIB	bool
 kconfig	SECURITY_WEAKER_MM_VA_QUARANTINE_RANGES	bool
 kconfig	SECURITY_WEAKER_NET_NICQ_ETH_NAMES	bool
@@ -6730,6 +6743,7 @@ kconfig	USB_HID_ADMIT	bool
 kconfig	USB_HID_BOOT_MS	int
 kconfig	USB_HID_CONFIRM	bool
 kconfig	USB_HID_CONFIRM_S	int
+kconfig	USB_HID_KEPT_PLACES	int
 kconfig	USB_HID_MAX_IFACES	int
 kconfig	USB_HID_REFUSE_COMPOSITE	bool
 kconfig	USB_HID_REPEAT_DELAY_MS	int

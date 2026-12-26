@@ -110,7 +110,7 @@ mod lock;
 #[cfg(not(target_arch = "riscv32"))]
 pub mod roles;
 #[cfg(not(target_arch = "riscv32"))]
-pub use lock::{Claim, Lock, LockGuard};
+pub use lock::{Claim, Lock, LockGuard, Parked};
 
 #[cfg(not(target_arch = "riscv32"))]
 pub mod dev;

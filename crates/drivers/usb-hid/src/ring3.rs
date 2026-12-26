@@ -7,11 +7,13 @@ use azos_devif::outcome::{NO_RESOURCE, OK, UNSUPPORTED};
 use azos_devif::Out;
 use azos_rings::region::{RingStep, SharedMap, SpscRing};
 use azos_usb::class::{Claim, Controllers, Match, UsbClass};
-use azos_usb::confirm::Subject;
-use azos_usb::ring3::{Bridge, View, Window};
+use azos_usb::confirm::{RootPort, Subject};
+use azos_usb::ring3::{Bridge, View, Window, MAX_HELD};
 
 use crate::authorize::{conflicting_class, decide, record, Facts, Policy, Reason};
-use crate::driver::{HidClass, Sink, MAX_BINDS};
+use crate::driver::{has_place, HidClass, Sink, MAX_BINDS};
+
+const _: () = assert!(MAX_BINDS <= MAX_HELD, "an interface with a place is offered to the driver");
 
 pub const POLICY: Policy = Policy { admit_hid: true, max_tier: u8::MAX, refuse_composite: false };
 
@@ -132,6 +134,12 @@ struct Entry {
     speed_port: u32,
 }
 
+impl Entry {
+    fn port(&self) -> RootPort {
+        RootPort { controller: self.claim.controller(), port: self.speed_port as u8 }
+    }
+}
+
 const FREE: Entry = Entry { stage: Stage::Free, claim: Claim(0), vid_pid: 0, triple: 0, speed_port: 0 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -248,10 +256,13 @@ impl UsbClass for Proxy<'_> {
         if c.is_device_scope() || self.cut {
             return Out::new(UNSUPPORTED, 0);
         }
-        let Some(e) = self.entries.iter_mut().find(|e| e.stage == Stage::Free) else {
+        let new = Entry { stage: Stage::New, claim: c, vid_pid, triple, speed_port };
+        let free = self.entries.iter().filter(|e| e.stage == Stage::Free).count();
+        let holds = self.entries.iter().any(|e| !matches!(e.stage, Stage::Free | Stage::Left) && e.port() == new.port());
+        let Some(e) = self.entries.iter_mut().find(|e| e.stage == Stage::Free && has_place(free, holds)) else {
             return Out::new(NO_RESOURCE, 0);
         };
-        *e = Entry { stage: Stage::New, claim: c, vid_pid, triple, speed_port };
+        *e = new;
         Out::new(OK, 0)
     }
 

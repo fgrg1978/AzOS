@@ -35,7 +35,7 @@ use core::fmt;
 /// the syscall surface). A status is only added, at `LAST + 1`, and so are a
 /// family's member and a fault kind, with the minor raised; a renumbering or a
 /// removal is not allowed.
-pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 6);
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 7);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {
@@ -257,7 +257,14 @@ statuses! {
     /// The capability is already as many links from its root as a chain may
     /// have (Kconfig `WARRANT_DEPTH_MAX`): nothing more is made through it or
     /// lent on from it. No table is full: a handle nearer the root still serves.
+    /// From a [`WAIT_SUBTREE`](crate::invoke::WAIT_SUBTREE) wait: more generations of
+    /// processes than the kernel remembers, so it cannot tell whether all ended.
     TooDeep = 60, "too many links from the root capability";
+    /// The owner of a native PI word ended holding it, and the next owner let
+    /// it go without saying that what the lock guards is whole again. The word
+    /// answers this to every lock for good: the program starts over with a new
+    /// one. `CapStale` is a word that names a thread the process never had.
+    NotRecoverable = 61, "the lock's state was left broken";
 }
 
 impl Status {

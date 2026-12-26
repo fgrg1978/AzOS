@@ -11,7 +11,7 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/percpu	2	4	0	0	0	41
-crates/core/sched	188	125	3	4	0	48
+crates/core/sched	188	125	3	4	0	47
 crates/core/sched-core	0	0	0	0	1	0
 crates/core/sync	45	9	18	2	0	73
 micro	21	4	0	3	0	66

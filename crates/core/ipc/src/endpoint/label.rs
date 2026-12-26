@@ -157,18 +157,21 @@ pub fn of_thread(tid: u32) -> u32 {
     held(tid).map_or(0, |h| sent(tid, &h))
 }
 
-/// The badge and outgoing label of a call resolved through this handle.
+/// The badge and outgoing label of a call resolved through this handle. `None` for one that is closed.
 pub fn call_metadata(tid: u32, h: azos_abi::cap::CapHandle, label: u32) -> Option<(u32, u32)> {
-    crate::cap_store::with_table(tid, |t| {
-        let badge = t.ext_of(h)?.badge;
-        Some((badge, declassified(t, h, label)))
-    })?
+    // `ext_of` reads the slot's word again after the badge, so the badge is of this very capability.
+    let badge = crate::cap_store::read_table(tid, |t| t.ext_of(h)).flatten()?.badge;
+    Some((badge, declassified(tid, h, label)))
 }
 
-/// `label` sent through `h` of `t`, less what a declassify warrant on `h` lowers (spending it).
+/// `label` sent through `h` of `tid`, less what a declassify warrant on `h` lowers (spending it). The table is locked for a label that
+/// meets a warrant, and for nothing else. A handle that closes between the two looks lowers nothing.
 #[inline]
-pub fn declassified(t: &crate::cap::CapTable, h: azos_abi::cap::CapHandle, label: u32) -> u32 {
-    if label == 0 { 0 } else { t.take_declassify(h, label).map_or(label, |lowered| label & !lowered) }
+pub fn declassified(tid: u32, h: azos_abi::cap::CapHandle, label: u32) -> u32 {
+    if label == 0 || !crate::cap_store::read_table(tid, |t| t.declassifies(h)).flatten().unwrap_or(false) {
+        return label;
+    }
+    crate::cap_store::with_table(tid, |t| t.take_declassify(h, label)).flatten().map_or(label, |lowered| label & !lowered)
 }
 
 /// The task in slot `i`, whose scope word is `was`, goes on to work under `new`. The entries it has published on a ring

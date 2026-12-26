@@ -18,6 +18,8 @@ use crate::cap::{objref, ty, CapType};
 /// How the kernel ends an open file ([`ty::FILE`]) or a socket ([`ty::SOCKET`]). Task context, no lock held; neither waits for a step of
 /// a transfer.
 pub struct EndHook {
+    /// Is the socket `resource` the Domain `key`'s? A handle can name one that went to another. Under the table's lock.
+    pub owns: fn(resource: u32, key: u32) -> bool,
     /// Take `resource` from whoever holds it: no step begins from here on. `false` when nothing is left to do, or it was closed before.
     pub take: fn(kind: CapType, resource: u32) -> bool,
     /// Close what was taken at the index `at` of its kind's table, unless a step is under way: `false`.
@@ -79,10 +81,12 @@ fn place(kind: CapType, resource: u32) -> Option<usize> {
     }
 }
 
-/// What a sweep that takes the capability of `resource` has to leave here, if anything.
-pub(crate) fn ends(kind: CapType, resource: u32) -> Option<(CapType, u32)> {
+/// What a sweep that takes the capability of `resource` from the table of the Domain `key` has to leave here, if anything.
+pub(crate) fn ends(kind: CapType, resource: u32, key: u32) -> Option<(CapType, u32)> {
+    let hook = END_HOOK.get()?;
     let one = if kind == ty::FILE { ty::FILE } else { ty::SOCKET };
-    (END_HOOK.get().is_some() && crate::cap::made::is_opened(kind, resource) && place(kind, resource).is_some()).then_some((one, resource))
+    let its = one == ty::FILE || (hook.owns)(resource, key);
+    (crate::cap::made::is_opened(kind, resource) && place(kind, resource).is_some() && its).then_some((one, resource))
 }
 
 /// `resource` lost a capability to a sweep: end it. Under the lock of the list, which its end waits for.

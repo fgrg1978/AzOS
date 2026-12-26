@@ -40,6 +40,27 @@ fn fleet_key_drops_test_signer() {
             "the build script does not ask the rule");
 }
 
+/// A small package (one ordinary program, 32 pages, one endpoint of its signer) fits the built-in topology of this configuration:
+/// the tables have a row left, its class takes one more and the memory admission holds. `tools/gate/topology_preset_walk.py` asks
+/// every configuration; one that declares no package volume installs none.
+#[test]
+fn small_package_fits() {
+    let mut t = Box::new(default_minimal());
+    if voice(&t, true, None) == Voice::NoVolume {
+        return;
+    }
+    let before = t.tasks_len();
+    t.push_signer(MaybeStr::from_bytes(b"small"), OTHER, false, 64, &[MaybeStr::from_bytes(b"endpoint:endpoint.small")]).expect("room for a signer");
+    let row = b"format = 1\n[task.SMALL.ELF]\nclass = \"best_effort\"\npriority = 20\nmem_pages = 32\n\
+                caps = [ { kind = \"endpoint\", target = \"endpoint.small\", perm = \"rw\" } ]\n";
+    azos_topology::parse_caps(row, &mut t).expect("room for its row");
+    assert_eq!(t.tasks_len(), before + 1);
+    let signer = t.signers().len() - 1;
+    t.mark_package_row(before, signer);
+    t.bind_package_row(before).expect("a trust class is left for its signer");
+    t.admission_check().expect("the device with the package is admitted");
+}
+
 /// The id is the one `azpkg.py keyid tools/keys/test_pub.bin` prints for a `[signer.NAME]`.
 #[test]
 fn test_signer_id_is_keys() {

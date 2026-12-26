@@ -21,6 +21,50 @@ impl CapTable {
         CapHandle::pack_checked(CapSlotCell::decode(w).ty, gen.into(), slot.into()).filter(|_| named)
     }
 
+    /// The kind and the resource of `handle`, if its holder may copy it here ([`derive_copy`](Self::derive_copy)): live, with `DUP`, of
+    /// a kind that [`copies`].
+    pub fn copy_source(&self, handle: CapHandle) -> Result<(super::CapType, u32), CapError> {
+        let (kind, perms, resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
+        if !copies(kind, resource) {
+            return Err(CapError::WrongKind);
+        }
+        if self.is_void(handle) {
+            return Err(CapError::Revoked);
+        }
+        if super::objref::being_swept(kind, resource) {
+            return Err(CapError::Stale);
+        }
+        if perms.contains(CapPerms::DUP) { Ok((kind, resource)) } else { Err(CapError::MissingPerms) }
+    }
+
+    /// Does a slot but `i` name `resource` of `kind`? One that was revoked does until it is swept, and is asked then. One past its deadline
+    /// does not: nothing sweeps it, and it would keep the object for a handle nobody can use.
+    pub fn named_beside(&self, i: usize, kind: super::CapType, resource: u32) -> bool {
+        self.others(i, kind, resource).any(|(j, w)| !self.past(j, w))
+    }
+
+    /// [`named_beside`](Self::named_beside), one past its deadline too: it would name here what is another's after a move.
+    pub(crate) fn held_beside(&self, i: usize, kind: super::CapType, resource: u32) -> bool {
+        self.others(i, kind, resource).next().is_some()
+    }
+
+    fn others(&self, i: usize, kind: super::CapType, resource: u32) -> impl Iterator<Item = (usize, u64)> + '_ {
+        let named = move |w| CapSlotCell::w_occupied(w) && CapSlotCell::w_ty_is(w, kind) && CapSlotCell::w_resource(w) == resource;
+        self.live().map(|(j, c)| (j, c.word())).filter(move |&(j, w)| j != i && named(w))
+    }
+
+    /// Was the live capability `handle`, or one it was made from, revoked? A sweep frees its slot. One past its deadline is not.
+    pub fn taken_back(&self, handle: CapHandle) -> bool {
+        let revoking = super::revocation_in_flight();
+        self.peek_word(handle).is_some_and(|w| revoking && !self.chain_alive(handle.slot() as usize, w))
+    }
+
+    /// Is the occupant `w` of slot `i` past its deadline? Under the table's lock.
+    fn past(&self, i: usize, w: u64) -> bool {
+        let end = if CapSlotCell::w_expires(w) { self.warrant(i).expiry.load(Relaxed) } else { 0 };
+        end != 0 && super::now_ns() >= end
+    }
+
     fn is_local(&self, r: u64) -> bool {
         (r >> 32) as u32 == self.owner.load(Relaxed)
     }
@@ -83,7 +127,13 @@ impl CapTable {
         let (kind, resource) = (CapSlotCell::decode(w).ty, CapSlotCell::w_resource(w));
         let Some(link) = self.slot_ref(i, w).filter(|_| lists(kind)) else { return };
         let (up, went) = (self.warrant(i).parent.load(Relaxed), how(mode));
-        let object = if went == Went::Swept { ending::ends(kind, resource) } else { None };
+        // A socket ends with the last handle its Domain has on it: the revoke of a copy leaves the one it was made from, and what is
+        // another Domain's by now.
+        let object = if went == Went::Swept && !(kind.names_socket() && self.named_beside(i, kind, resource)) {
+            ending::ends(kind, resource, self.owner.load(Relaxed))
+        } else {
+            None
+        };
         link_gone(link, went, up, object, || self.heir(up, true));
     }
 
@@ -113,6 +163,12 @@ impl MoveSource<'_> {
 /// Can a call use a capability of this type, or an open file or a socket hang below it?
 pub(crate) fn lists(kind: super::CapType) -> bool {
     kind == ty::FILE || kind == ty::NET || kind.names_socket()
+}
+
+/// Can a holder have two capabilities to one object of this type, the second with fewer rights? A folder has a copy of its own kind
+/// (`CapTable::mint_subtree`); what is not here ends with the first handle that is closed.
+fn copies(kind: super::CapType, resource: u32) -> bool {
+    kind == ty::DOMAIN || kind == ty::SHM || is_opened(kind, resource)
 }
 
 /// Does the hot word `w` name an open file?

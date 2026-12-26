@@ -5,13 +5,14 @@
 # also raises one, and is kept in its line.
 # static	program	symbol	why it is over 64 KiB and static
 # isa	program	zeroed bytes	4 KiB pages[	why it was raised]
+# isa/preset	program	zeroed bytes	4 KiB pages	why the preset has a number of its own
 static	compsrv	compositor::PAINTER_STACK	the painter's stack: the scene with its 16 KiB cursor plane is built on it
 static	compsrv	compositor::PANELS	pixels of the trusted banner and the refusal panel: held from the launch, so low memory cannot keep a notice off the screen
 static	ext4d	ext4d::SLOTS	the journal replay's table (FS_EXT4_RING3_REPLAY_SLOTS), used at the mount
 static	ext4d	ext4d::WINDOWS_MEM	the 16 disk windows every read and write goes through
 static	install	install::BUF	one 64 KiB transfer, the program's only work
 static	ntest	ntest::sched::STACKS	a test program: the stacks of the threads a check starts
-static	pkgd	pkgd::TOPOLOGY	the signed topology as parsed; too large to build on the stack
+static	pkgd	pkgd::TOPOLOGY	the signed topology as parsed; too large to build on the stack; sized by MAX_TASKS and MAX_CAPS_TOTAL
 static	rpcsrv	rpcsrv::SHARED	the engine: every session with the replies it keeps for a repeated call, live as long as the service
 static	tracectl	tracectl::profile::STATE	the stack table and sample log of one profile, in a program that ends with it
 static	vsbench	<vsbench::abi_azos::AzosAbi as vsbench::bench_core::Shell>::spawn_variants::STORAGE	a bench: the launch request of its 100 KiB argument measurement
@@ -69,6 +70,7 @@ aarch64	vsbench	468096	194
 aarch64	vssrv	41024	19
 aarch64	why	39896	72
 aarch64	zenohd	15297	55
+aarch64/server	pkgd	40056	1040	the parsed topology is built for the server class: 4096 tasks and 65536 capabilities (MAX_TASKS, MAX_CAPS_TOTAL), 3 MB of the file; it has the kernel's own limits so that both admit the same topology
 riscv64	abichild	21000	23
 riscv64	abitest	55312	53
 riscv64	accel	29144	15
@@ -122,6 +124,7 @@ riscv64	vsbench	431184	179
 riscv64	vssrv	3880	9
 riscv64	why	4648	60
 riscv64	zenohd	2529	49
+riscv64/server	pkgd	42689	1026	the parsed topology is built for the server class: 4096 tasks and 65536 capabilities (MAX_TASKS, MAX_CAPS_TOTAL), 3 MB of the file; it has the kernel's own limits so that both admit the same topology
 x86_64	abichild	19704	24
 x86_64	abitest	55432	57
 x86_64	accel	26552	16
@@ -174,3 +177,4 @@ x86_64	vsbench	430480	184
 x86_64	vssrv	1104	9
 x86_64	why	5988	62
 x86_64	zenohd	4105	52
+x86_64/server	pkgd	43820	1069	the parsed topology is built for the server class: 4096 tasks and 65536 capabilities (MAX_TASKS, MAX_CAPS_TOTAL), 3 MB of the file; it has the kernel's own limits so that both admit the same topology

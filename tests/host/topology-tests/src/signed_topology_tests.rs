@@ -427,8 +427,8 @@ fn system_volume_recipe(system: &str) -> &str {
 }
 
 /// From Separation up a QEMU image halts without the signed set, so `make build` puts the set on its system volume,
-/// bound to it and signed with TOPO_PRIV; below, QEMU keeps signed-or-built-in and the volume carries no set. The
-/// boots are the rows "aarch64 topology: Separation signed set" and "... altered halts".
+/// bound to it and signed with TOPO_PRIV; below, QEMU keeps signed-or-built-in and the volume carries a set only for its packages
+/// (tests/host/gate-tools-tests/test_package_disk.py). The boots are the rows "aarch64 topology: Separation signed set" and "... altered halts".
 ///
 /// Mutants `qemu-separation-not-required`, `system-volume-unsigned`.
 #[test]
@@ -439,7 +439,7 @@ fn separation_gets_signed_set() {
     ));
     let system = recipe_text(include_str!("../../../../mk/system.mk"));
     let recipe = system_volume_recipe(&system);
-    assert!(recipe.contains("$(if$(calltopo_required,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(calltopo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),"));
+    assert!(recipe.contains("$(if$(calltopo_signed,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(calltopo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),"));
     assert!(recipe.contains(",$@,$(if$(system_on_qemu),$(TOPO_PRIV),"));
     assert!(system.contains("topo_required=$(shellgrep-qsx'CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y''$(1)'&&echoy)"));
 }

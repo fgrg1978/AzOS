@@ -127,6 +127,8 @@ impl ArchEntry for Entry {
     }
 
     fn secondary_publish_online(&self, cpu: usize) {
+        #[cfg(feature = "ktest")]
+        crate::entry::x86_64::smp::note_joined(cpu);
         if let Some(slot) = crate::entry::x86_64::irq::CORE_ONLINE.get(cpu) {
             slot.store(true, core::sync::atomic::Ordering::Release);
         }

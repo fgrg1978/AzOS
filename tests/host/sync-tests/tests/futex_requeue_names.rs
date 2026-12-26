@@ -402,6 +402,42 @@ fn heir_woken_before_switch() {
     s.finish();
 }
 
+/// The heir of a dead owner lets the lock go without repairing what it guards: who sleeps on the lock, who sleeps on a
+/// condition bound for it and who comes later all get `NotRecoverable`, and nobody is left asleep.
+/// Mutants `pi-broken-lock-one-told`, `pi-broken-heir-takes`.
+#[test]
+fn broken_lock_tells_every_waiter() {
+    let broken = Some(Status::NotRecoverable.to_syscall_ret());
+    let Some(s) = setup() else { return };
+    let w = s.w.lock;
+    let ends = || call(OWNER, || { waitgraph::release_owned(OWNER as u32, EdgeKind::FutexPi, true); 0 }).answer();
+    let on_condition = wait(s.w);
+    assert_eq!(lock(OWNER, s.w).answer(), Some(0));
+    assert_eq!(signal(s.w), Some(1));
+    assert_eq!(ends(), Some(0));
+    let (first, second) = (lock(FIRST, s.w), lock(SECOND, s.w));
+    run_woken(TURNS);
+    assert_eq!((on_condition.answer(), first.answer(), second.answer()), (Some(0), None, None));
+    assert!(owns(WAITER, s.w) && w.load(SeqCst) & pf::FUTEX_OWNER_DIED != 0, "the heir is told that the owner died");
+
+    let on_condition = call(NAMED, {
+        let (words, seen) = (s.w, s.w.cond.load(SeqCst));
+        move || futex::wait_requeue_pi_native(&|| look(words), &|| Err(UserError::Fault), addr(words.lock), seen, None)
+    });
+    let now = s.w.cond.fetch_add(1, SeqCst) + 1;
+    let words = s.w;
+    let moved = call(WAITER, move || futex::cmp_requeue_pi_native(&|| look(words), &|| Err(UserError::Fault), addr(words.lock), 0, now));
+    assert_eq!(moved.answer(), Some(1));
+
+    assert_eq!(unlock(WAITER, s.w), Some(0));
+    run_woken(TURNS);
+    assert_eq!((first.answer(), second.answer(), on_condition.answer()), (broken, broken, broken));
+    assert_eq!((lock(SECOND, s.w).answer(), pi(FIRST, s.w, PiCmd::TryLock).answer()), (broken, broken));
+    assert_eq!(w.swap(0, SeqCst), pf::NOT_RECOVERABLE_WORD);
+    waitgraph::back(OWNER as u32);
+    s.finish();
+}
+
 /// A process's first thread ends holding a lock nobody waits for, and waits for its threads. One that locks it AFTER that gets it at
 /// once, with the mark of a dead owner: asleep it would keep the process, which waits for it, for good. In Linux words, whose
 /// lock no list named, the answer is Linux's, `NoTask`. Mutants `pi-gone-unset`, `pi-gone-name-not-ended`.
@@ -416,6 +452,7 @@ fn late_locker_of_ended_leader() {
     assert_eq!(ends(), Some(0));
     assert_eq!(lock(WAITER, s.w).answer(), Some(0), "the thread sleeps behind the leader that waits for it");
     assert!(owns(WAITER, s.w) && w.load(SeqCst) & pf::FUTEX_OWNER_DIED != 0, "it is not told that the owner died");
+    w.fetch_and(!pf::FUTEX_OWNER_DIED, SeqCst);
     assert_eq!(unlock(WAITER, s.w), Some(0));
 
     waitgraph::back(OWNER as u32);

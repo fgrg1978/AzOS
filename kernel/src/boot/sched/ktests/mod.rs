@@ -3,6 +3,7 @@
 // Scheduler tests built with Kconfig `KTEST`.
 
 mod tid_stamp;
+mod ring_owner_ended;
 mod unswitched;
 mod hotplug;
 mod tick_rate;
@@ -39,6 +40,7 @@ mod user_state;
 mod user_window;
 mod sched_class;
 mod class_cover;
+mod class_order;
 #[cfg(feature = "personality-linux")]
 mod sig_stale_slot;
 mod donation_stale_slot;

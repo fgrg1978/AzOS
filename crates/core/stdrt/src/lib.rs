@@ -40,6 +40,7 @@ mod dev {
 }
 
 pub mod fspure;
+pub mod stopped;
 pub mod terminal;
 pub mod netpure;
 pub mod tls;

@@ -81,7 +81,7 @@ fn window_goes_with_every_copy() {
     }).unwrap().unwrap();
     let b1 = dup(&a, &b, h).unwrap();
     let c1 = dup_x(&b, &c, CapXfer { rights: Some(CapPerms::READ), ..CapXfer::new(b1, true) }).unwrap();
-    let own = cap_store::derive_copy(c.tid, dup(&b, &c, b1).unwrap(), CapPerms::RW, 0, &Caveats::NONE).unwrap();
+    let own = cap_store::derive_copy(c.tid, dup(&b, &c, b1).unwrap(), CapPerms::RW, 0, &Caveats::NONE, None).unwrap();
     for (t, h) in [(&a, h), (&b, b1), (&c, c1), (&c, own)] {
         let domain = Cap::<Domain>::from_raw(h);
         r.set(2);

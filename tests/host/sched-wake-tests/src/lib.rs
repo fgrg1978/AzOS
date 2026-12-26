@@ -118,6 +118,9 @@ pub mod wake_attrib;
 #[cfg(test)]
 mod wake_attrib_tests;
 
+// The CPU a task asked for: a field of `task`.
+#[path = "../../../../crates/core/sched/src/pin.rs"]
+mod pin;
 #[cfg_attr(not(test), expect(dead_code, reason = "the module is the real source file; only the tests use all of it"))]
 #[path = "../../../../crates/core/sched/src/task.rs"]
 pub mod task;
@@ -1728,6 +1731,11 @@ pub mod timer_heap;
 
 #[path = "../../../../crates/core/sched/src/ready_list.rs"]
 pub mod ready_list;
+
+#[path = "../../../../crates/core/sched/src/stop_loops.rs"]
+pub mod stop_loops;
+#[cfg(test)]
+mod stop_loops_tests;
 
 // The fast-IPC same-hart direct switch's eligibility rule
 // (`scheduler::ipc_wake_then_block`). Pure; its `#[cfg(test)]` module holds

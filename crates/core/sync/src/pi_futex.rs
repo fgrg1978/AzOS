@@ -61,7 +61,10 @@
 //!   waits.
 //! * Native words need no list: a dead owner is known from its name, and its
 //!   heir or next locker gets `FUTEX_OWNER_DIED` ([`PiBucket::robust`],
-//!   [`PiBucket::owner_ended`]); a name never issued stays `CapStale`.
+//!   [`PiBucket::owner_ended`]); a name never issued stays `CapStale`. An
+//!   owner that unlocks with the bit still set leaves
+//!   [`NOT_RECOVERABLE_WORD`]: every sleeper and every later locker gets
+//!   `NotRecoverable`. User space clears the bit once the state is whole.
 //!
 //! # Locking
 //!
@@ -235,7 +238,9 @@ pub trait PiFutexOps: Sync {
     fn lock_pi_leave(&self, b: &mut dyn PiBucket, me: TaskId);
 
     /// `UNLOCK_PI`, under the lock. Returns the task to wake (the new
-    /// owner), which N9 wakes after dropping the lock, or `-errno`.
+    /// owner), which N9 wakes after dropping the lock, or `-errno`. A [`PiBucket::robust`]
+    /// word with `FUTEX_OWNER_DIED` still set becomes [`NOT_RECOVERABLE_WORD`], and
+    /// the task woken answers `NotRecoverable`.
     fn unlock_pi(&self, b: &mut dyn PiBucket, me: TaskId) -> Result<Option<TaskId>, i32>;
 
     /// `CMP_REQUEUE_PI` with both buckets locked (N9 locks them in address
@@ -280,8 +285,17 @@ pub const INVALID: i32 = Status::Invalid as i32;
 pub const DEADLOCK: i32 = Status::Deadlock as i32;
 pub const UNSUPPORTED: i32 = Status::Unsupported as i32;
 pub const TIMED_OUT: i32 = Status::TimedOut as i32;
+pub const NOT_RECOVERABLE: i32 = Status::NotRecoverable as i32;
 
 // ── The word state machine (pure; host-tested) ───────────────────────────
+
+/// A native word let go with `FUTEX_OWNER_DIED` still set. The name is one no thread is given.
+pub const NOT_RECOVERABLE_WORD: u32 = FUTEX_TID_MASK | FUTEX_OWNER_DIED;
+
+#[inline]
+pub const fn not_recoverable(word: u32) -> bool {
+    word & !FUTEX_WAITERS == NOT_RECOVERABLE_WORD
+}
 
 /// What `LOCK_PI` / `TRYLOCK_PI` does with the word it read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -530,6 +544,9 @@ impl PiFutex {
                 Ok(w) => w,
                 Err(UserFault) => return LockPiStep::Err(-FAULT),
             };
+            if b.robust() && not_recoverable(w) {
+                return LockPiStep::Err(-NOT_RECOVERABLE);
+            }
             // An owner that exited: the state names its heir until the heir
             // writes its TID (`exit_handover`); the word is not trusted.
             let heir = state_of(*b.pi_slot()).filter(|p| p.has_heir()).and_then(|p| p.waiters.owner());
@@ -643,6 +660,16 @@ impl PiFutex {
             retire(b.pi_slot());
         }
         Ok(Some(t))
+    }
+
+    /// The owner lets the marked word `seen` go unrepaired. One sleeper at a time is woken, each by the one before it
+    /// ([`heir_declines`]), so the unlock costs the same with any number of them.
+    fn close(&self, b: &mut dyn PiBucket, seen: u32) -> Result<Option<TaskId>, i32> {
+        match b.cmpxchg_word(seen, NOT_RECOVERABLE_WORD) {
+            Err(UserFault) => Err(-FAULT),
+            Ok(v) if v != seen => Err(RETRY),
+            Ok(_) => Ok(state_of(*b.pi_slot()).and_then(|ps| hand_on(b, ps, HEIR))),
+        }
     }
 }
 
@@ -867,7 +894,8 @@ pub fn owner_died_unreached(b: &mut dyn PiBucket, dead: TaskId) -> Option<TaskId
     hand_on(b, ps, HEIR_MARKS)
 }
 
-/// The heir `me` cannot reach the word to write its name and answers its caller an error: the lock is not its, and goes on.
+/// The heir `me` answers its caller an error, for it cannot reach the word to write its name or the word is
+/// [`not_recoverable`]: the lock is not its, and goes on.
 pub fn heir_declines(b: &mut dyn PiBucket, me: TaskId) -> Option<TaskId> {
     let ps = state_of(*b.pi_slot()).filter(|p| p.has_heir() && p.waiters.owner() == Some(me))?;
     hand_on(b, ps, HEIR)
@@ -910,6 +938,9 @@ impl PiFutexOps for PiFutex {
         // The owner exited and the graph handed the state to this task:
         // it owns the lock whatever woke it; it writes its TID now.
         let heir = state_of(*b.pi_slot()).is_some_and(|p| p.has_heir() && p.waiters.owner() == Some(me));
+        if heir && b.robust() && not_recoverable(w) {
+            return -NOT_RECOVERABLE;
+        }
         if heir {
             let mut w = w;
             loop {
@@ -947,7 +978,8 @@ impl PiFutexOps for PiFutex {
             if !may_unlock(w, mine) {
                 return Err(-NOT_OWNER);
             }
-            match self.give_up(b, me, w, false, 0) {
+            let gone = if b.robust() && w & FUTEX_OWNER_DIED != 0 { self.close(b, w) } else { self.give_up(b, me, w, false, 0) };
+            match gone {
                 Err(RETRY) => continue,
                 r => return r,
             }

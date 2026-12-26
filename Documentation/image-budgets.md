@@ -90,6 +90,10 @@ A row's ceiling says what a program may reach, not what it takes while it does n
 
 `make size-update-programs-<isa>` records lower numbers and new programs. It raises one only with `REASON=".."`, which stays in the program's line.
 
+Kconfig sizes the tables of some programs, so a preset may need a number of its own: a line whose first column is `<isa>/<preset>` (`aarch64/server`), with the reason. Under a configuration of that preset the check holds the programs that have such a line and says how many have none. The plain lines hold the generic preset alone.
+
+`PKGD.ELF` is the one that needs it. It parses the signed topology into one static of the kernel's own limits, because an installer with smaller ones would refuse a topology its kernel boots, or admit a package the kernel then turns away. The server class sets `MAX_TASKS` to 4096 and `MAX_CAPS_TOTAL` to 65536, and that static goes from 73 KB to 3.2 MB on every ISA, some 700 pages more. The value of an empty topology is not all zeros, so those pages are in the file.
+
 ## Refusals and idle input
 
 On riscv64 the emitted WHY row reserves 127 topology pages. The conservative image bound takes 77, its twelve allocator blocks take 48 and mapping the shared view can take two table pages. The local and SSH shells now print “image exceeds its topology memory budget” when spawn returns the quota status.

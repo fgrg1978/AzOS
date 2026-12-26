@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Which class each op demands, which resource the badge names, and that a wheel's pin is refused. The driver probe is the admission.
 
-use super::harness::{serial, table_handle, UserHandle};
+use super::harness::{dead_words, serial, stale_record, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
 use azos_devif::i2c::{self, Bytes};
@@ -672,6 +672,22 @@ fn i2c_transfer_refused_untouched() {
     assert_eq!(contained, outcome::DENIED);
     assert_eq!(calls(), vec![]);
     assert!(ro.transfer(0, 4, page.wire()).is_ok() && d.transfer(1, LONGEST - 1, page.wire()).is_ok());
+}
+
+/// A buffer handle that names nothing is recorded under the type it claims, and the bus does not move.
+#[test]
+fn i2c_transfer_records_dead_buffer() {
+    let _g = serial();
+    let s = scene(0);
+    let _page = Page::new(&s);
+    let mut d = I2cServer(caller(&s, i2c::badge(0, 0x68), CapPerms::RW));
+    let shm = azos_abi::cap::ty::SHM;
+    for dead in dead_words(s.tid, shm) {
+        DENIALS.lock().unwrap().clear();
+        assert_eq!(d.transfer(1, 4, azos_devif::Cap::from_raw(dead)).code, outcome::BAD_ARGUMENT);
+        assert_eq!(denials(), vec![stale_record(shm)], "{dead:#x}");
+    }
+    assert_eq!(calls(), vec![]);
 }
 
 /// A bus that fails half way says how, and the caller's buffer keeps what it had.

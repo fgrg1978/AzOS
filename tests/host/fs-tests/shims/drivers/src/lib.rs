@@ -281,6 +281,13 @@ pub fn disk_before_write(f: Option<fn()>) {
     *BEFORE_WRITE.lock().unwrap() = f;
 }
 
+/// Called at the start of every device flush, one asked for ahead of a write included.
+static BEFORE_FLUSH: Mutex<Option<fn()>> = Mutex::new(None);
+
+pub fn disk_before_flush(f: Option<fn()>) {
+    *BEFORE_FLUSH.lock().unwrap() = f;
+}
+
 pub mod blkdev {
     use super::*;
 
@@ -455,6 +462,8 @@ pub mod blkdev {
     /// writes on a [`disk_lossy`] disk.
     pub fn flush() -> Result<(), FlushError> {
         if refused() { return Err(FlushError::Io); }
+        let hook = *BEFORE_FLUSH.lock().unwrap();
+        if let Some(f) = hook { f(); }
         let mut g = DISK.lock().unwrap();
         let d = g.as_mut().ok_or(FlushError::Io)?;
         match d.flush_mode {

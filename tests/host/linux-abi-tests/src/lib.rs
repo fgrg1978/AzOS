@@ -333,6 +333,7 @@ mod tests {
             (N::PeerReset, 104),
             (N::Unreachable, 113),
             (N::TooDeep, errno::EMFILE),
+            (N::NotRecoverable, 131),
         ] {
             assert_eq!(errno_of_status(s), e, "{s:?}");
         }

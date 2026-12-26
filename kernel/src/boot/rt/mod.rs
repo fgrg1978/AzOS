@@ -65,9 +65,12 @@ fn rt_block_io_refusal(op: u8, sector: u64) -> bool {
     true
 }
 
+/// What a write-back pass may write ahead of every other request for a record that waits, whoever runs it. The rest of its data is ordinary.
+const WRITEBACK_LENT_BYTES: u64 = azos_limits::BLK_RT_WRITEBACK_KB as u64 * 1024;
+
 fn block_request_serves_record() -> bool {
-    azos_actuation::logger::rt_request_class_now()
-        || (azos_fs::fat32_wb_pass_here() && azos_actuation::logger::durable_record_pending())
+    use azos_actuation::logger::{durable_record_pending, rt_request_class_now};
+    azos_fs::fat32_request_serves_record(WRITEBACK_LENT_BYTES, durable_record_pending, rt_request_class_now)
 }
 
 /// 0 is the kernel. The block layer reads it that way.

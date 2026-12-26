@@ -471,9 +471,9 @@ fn table_full_when_all_claimed() {
     let mut c = HidClass::new(rings, ADMIT);
     let claim = |i: u32| azos_usb::Claim::new(i as u8 + 1, 0, 1).0;
     for i in 0..MAX_BINDS as u32 {
-        assert_eq!(c.attach(claim(i), 1, 3 << 16, 0).code, azos_devif::outcome::OK);
+        assert_eq!(c.attach(claim(i), 1, 3 << 16, i + 1).code, azos_devif::outcome::OK);
     }
-    assert_eq!(c.attach(claim(99), 1, 3 << 16, 0).code, azos_devif::outcome::NO_RESOURCE);
+    assert_eq!(c.attach(claim(99), 1, 3 << 16, 99).code, azos_devif::outcome::NO_RESOURCE);
     // A device-scope claim is not an interface's.
     let dev = azos_usb::Claim::new(1, azos_usb::class::WHOLE_DEVICE, 1).0;
     assert_eq!(c.attach(dev, 1, 3 << 16, 0).code, azos_devif::outcome::UNSUPPORTED);
@@ -481,6 +481,46 @@ fn table_full_when_all_claimed() {
     assert_eq!(c.detach(claim(98)).code, azos_devif::outcome::OK);
     assert_eq!(c.detach(claim(0)).code, azos_devif::outcome::OK);
     assert_eq!(c.state(0), State::Gone);
+}
+
+/// The last places go to root ports that have none: one each, whichever controller they are of, and a port whose
+/// device left has none.
+#[test]
+fn one_kept_place_per_port() {
+    use azos_devif::outcome::{NO_RESOURCE, OK};
+    let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
+    let mut c = HidClass::new(rings, ADMIT);
+    let kept = azos_limits::USB_HID_KEPT_PLACES as u32;
+    let claim = |slot: u32, controller: u8| azos_usb::Claim::new(slot as u8, 0, 1).on(controller, 1).0;
+    let attach = |c: &mut HidClass<'static>, claim: u64, speed: u32, port: u32| c.attach(claim, 1, 3 << 16, speed << 8 | port).code;
+    let most = MAX_BINDS as u32 - kept;
+    for i in 0..most {
+        assert_eq!(attach(&mut c, claim(1 + i, 0), 3, 1), OK);
+    }
+    assert_eq!(attach(&mut c, claim(50, 0), 3, 1), NO_RESOURCE);
+    assert_eq!(attach(&mut c, claim(50, 0), 1, 1), NO_RESOURCE, "the speed is no part of the port");
+    assert_eq!(attach(&mut c, claim(50, 1), 3, 1), OK, "the same number on another controller is another port");
+    assert_eq!(attach(&mut c, claim(51, 1), 3, 1), NO_RESOURCE);
+    for port in 2..=kept {
+        assert_eq!(attach(&mut c, claim(60 + port, 0), 3, port), OK);
+        assert_eq!(attach(&mut c, claim(80 + port, 0), 3, port), NO_RESOURCE);
+    }
+    assert_eq!(attach(&mut c, claim(99, 0), 3, 99), NO_RESOURCE, "every place is taken");
+}
+
+#[test]
+fn left_device_keeps_no_place() {
+    use azos_devif::outcome::OK;
+    let rings: &'static [PipeRings; MAX_PIPES] = Box::leak(Box::new(std::array::from_fn(|_| PipeRings::new())));
+    let mut c = HidClass::new(rings, ADMIT);
+    let claim = |slot: u32| azos_usb::Claim::new(slot as u8, 0, 1).0;
+    assert_eq!(c.attach(claim(1), 1, 3 << 16, 2).code, OK);
+    for i in 1..MAX_BINDS as u32 - azos_limits::USB_HID_KEPT_PLACES as u32 {
+        assert_eq!(c.attach(claim(1 + i), 1, 3 << 16, 1).code, OK);
+    }
+    let _ = c.detach(claim(1));
+    assert_eq!(c.state(0), State::Gone);
+    assert_eq!(c.attach(claim(90), 1, 3 << 16, 2).code, OK, "the device that left still counts");
 }
 
 /// Polled with one controller, the driver leaves the interfaces of the others as they are.

@@ -15,4 +15,6 @@ core = { version = "1.0.0", optional = true, package = "rustc-std-workspace-core
 [features]
 # Gate canary (libsys-tests `page_word`): the page size is 4 KiB whatever the kernel publishes.
 page-size-fixed-canary = []
+# Gate canary (ualloc-tests): a waiter of a lock spins instead of sleeping.
+lock-spin-only-canary = []
 rustc-dep-of-std = ["core", "azos_abi/rustc-dep-of-std"]

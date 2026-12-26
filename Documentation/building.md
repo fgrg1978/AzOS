@@ -587,7 +587,8 @@ digest refuse it.
 `CI_TIER=core` with `CI_CORE_ISA=<aarch64|riscv64|x86_64>` boots what people use on one ISA: the console,
 `abitest`, `ntest`, a package installed and upgraded, a file kept over a power-off, a network lease, the
 stop and a lost link, an update and its rollback, memory pressure, races on four CPUs, a SATA and an NVMe
-disk. Its rows are in `tools/gate/core_rows.tsv`, at most 15 for an ISA. A listed row that is skipped,
+disk, and the whole image of the desktop and of the server preset.
+Its rows are in `tools/gate/core_rows.tsv`, at most 15 for an ISA. A listed row that is skipped,
 for whatever reason, fails the run, and an opt-in variable does not keep one out. The run ends with the
 seconds of each row. The lint `core tier rows` (`tools/gate/core_rows.py check`) refuses a topic that has
 neither a row nor a reason on an ISA, and a feature that a preset turns on by default and
@@ -666,7 +667,7 @@ N0 runs each lint after its own self-test, so a lint that went blind fails.
 | Kconfig | `python3 tools/lint/kconfig_lint.py` | Kconfig is the only source of the feature set ([config.md](config.md)) |
 | Unsafe budget | `make unsafe-budget` (`python3 tools/lint/unsafe_budget.py`) | a crate carries no more `unsafe` than `tools/lint/areas/*/unsafe_budget.tsv` says, keeps its `#![forbid(unsafe_code)]`, and a kernel crate's share of code lines in files with `unsafe` (and the kernel's total) does not rise; `--report` prints the shares |
 | Size budget | `make size-check` | the riscv64 QEMU defconfig kernel's `.text`/`.rodata`/`.data`/`.bss` stay within 0.25% of `tools/lint/size_budget.tsv`; `make size-update REASON=".."` moves it in the commit that changes the image; `python3 tools/lint/size_budget.py --memory [LABEL=ELF[,CONFIG]]` prints an ELF's static memory (sections, per crate, large buffers, board fit) |
-| Program memory | `make size-check-programs-<isa>` | each ring-3 program zeroes and covers what its line in `tools/lint/size_programs.tsv` says, and a static over 64 KiB has its reason there ([image-budgets.md](image-budgets.md#memory-at-launch)) |
+| Program memory | `make size-check-programs-<isa>` | each ring-3 program zeroes and covers what its line in `tools/lint/size_programs.tsv` says (a preset may have lines of its own), and a static over 64 KiB has its reason there ([image-budgets.md](image-budgets.md#memory-at-launch)) |
 | Presets | `python3 tools/lint/check_presets.py` | every preset expands on every ISA |
 | Domain matrix | `python3 tools/build/gen_domain_matrix.py --check` | `Documentation/domain-matrix.md` is what the Kconfig tree yields for each domain (the canary moves an option to another domain) |
 | Feature matrix | `python3 tools/build/gen_feature_matrix.py --check` | `Documentation/os-feature-matrix.md` is what the Kconfig tree and the defconfigs yield |

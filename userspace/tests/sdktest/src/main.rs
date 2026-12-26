@@ -220,6 +220,43 @@ fn once_and_rwlock() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The calls this thread has made, as of a timer interrupt after the last one: the page is written there, so this spins until its CPU time moves. It makes no call itself.
+fn calls_made(page: &azos::TaskPage) -> Result<u64, &'static str> {
+    let was = page.counters().cpu_time;
+    (0..1u32 << 26)
+        .map(|_| page.counters())
+        .find(|c| c.cpu_time != was)
+        .map(|c| c.syscalls)
+        .ok_or("no timer interrupt found this thread running")
+}
+
+/// Taking and dropping a lock nobody else wants enters the kernel in neither runtime. The yield shows that the kernel counts.
+#[azos::test]
+fn free_locks_make_no_call() -> Result<(), &'static str> {
+    static NATIVE: azos::Lock<u32> = azos::Lock::new(0);
+    let page = azos::vdso_task_map().map_err(|_| "the task page does not map")?;
+    let (mutex, rw, once) = (Mutex::new(0u32), RwLock::new(0u32), OnceLock::new());
+    let before = calls_made(&page)?;
+    thread::yield_now();
+    let counted = calls_made(&page)?;
+    if counted != before + 1 {
+        return Err("the kernel does not count one call as one (DOMAIN_ENTRY_COUNTERS)");
+    }
+    for i in 0..10_000u32 {
+        *mutex.lock().unwrap() += 1;
+        *rw.write().unwrap() += 1;
+        *NATIVE.lock() += *rw.read().unwrap() - i;
+        once.get_or_init(|| i);
+    }
+    if calls_made(&page)? != counted {
+        return Err("a lock without contention entered the kernel");
+    }
+    if (*mutex.lock().unwrap(), *NATIVE.lock(), once.get()) != (10_000, 10_000, Some(&0)) {
+        return Err("a lock lost an update");
+    }
+    Ok(())
+}
+
 #[azos::test]
 fn a_channel_carries_a_stream() -> Result<(), &'static str> {
     let (tx, rx) = mpsc::channel::<u32>();

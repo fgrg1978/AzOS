@@ -215,3 +215,13 @@ fn ended_task_unlisted_before_notice() {
     assert!(teardown < unlisted, "the row goes only once nothing of the task is left");
     assert!(unlisted < notice, "a reaped child is still on the task list");
 }
+
+/// The end of a Domain is recorded, its parent gets the notice, and then its ports are told: a parent that waits for a subtree and is woken
+/// by the last notice finds that all ended, and does not sleep a whole turn more.
+#[test]
+fn end_recorded_before_notice() {
+    let exit = code(body_of(SCHED, "pub fn task_exit_with_code("));
+    let at = |what: &str| exit.find(what).unwrap_or_else(|| panic!("`{what}` not found"));
+    let (recorded, notice, told) = (at("domain::record_end("), at("note_exit(idx, code)"), at("domain::tell_end("));
+    assert!(recorded < notice && notice < told);
+}

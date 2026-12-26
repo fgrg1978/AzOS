@@ -547,7 +547,9 @@ sys.exit("nobody refused the connection")
     # `preset` is a server from its first boot: the port refuses while there is no user, and while the user has no key; the key
     # logs in and another does not; with the key removed its session ends and the port refuses again. `early` is `preset` with
     # the key set before the port is looked at, and `same` is `preset` with the right key in the place of the wrong one.
-    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|preset|early|same>: fd 8 is the console
+    # `package` removes a package its machine has: a command line with the key alone does not, a session with the passphrase does.
+    # `packagewrong` types another.
+    ssh_keys_script() { # ssh_keys_script <log> <pid> <port> <device code> <dir with k1 and k2> <keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|preset|early|same|package|packagewrong>: fd 8 is the console
         local log="$1" pid="$2" port="$3" code="$4" dir="$5" mode="$6" from=1 end=$(( $(date +%s) + 400 )) act=remove told='Removed\.'
         sk_since() { sed -n "$from,\$p" "$log" | LC_ALL=C tr -d '\r'; }
         sk_wait() { # sk_wait <ERE>: until the guest prints it after what was typed last
@@ -619,9 +621,9 @@ sys.exit("nobody refused the connection")
             fi
             sk_wait '\[POWER\] shutdown by tid'
         }
-        sk_order_alone() { # the command line of a client is asked for no passphrase, and starts no such order
-            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 'ota rollback' </dev/null >"$ROW_DIR/ssh.log" 2>&1
-            grep -aqF 'that asks for your passphrase' "$ROW_DIR/ssh.log" && ! grep -aqE '^ota[: ]' "$ROW_DIR/ssh.log" && return 0
+        sk_order_alone() { # sk_order_alone <order> <ERE of its answer>: a client's command line is asked for no passphrase, and starts no such order
+            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 "$1" </dev/null >"$ROW_DIR/ssh.log" 2>&1
+            grep -aqF 'that asks for your passphrase' "$ROW_DIR/ssh.log" && ! grep -aqE "$2" "$ROW_DIR/ssh.log" && return 0
             SK_WHY="the command line: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
         }
         sk_order() { # sk_order <passphrase>: the open session starts an order that needs it
@@ -630,6 +632,25 @@ sys.exit("nobody refused the connection")
             if grep -aqF -- "$1" "$ROW_DIR/open.log"; then SK_WHY="the session shows the passphrase"; return 1; fi
             tr -d '\r' <"$ROW_DIR/open.log" | grep -aE '^ota[: ]' >/dev/null && return 0
             SK_WHY="wrong passphrase"; return 1
+        }
+        sk_listed() { # sk_listed <word> <package id>: how many times the open session has listed the package, after one list more
+            printf 'azpkg list\r' >&9; sleep 3; printf 'echo %s\r' "$1" >&9
+            sk_shown "^$1" || return
+            SK_LISTED="$(tr -d '\r' <"$ROW_DIR/open.log" | grep -acE "^pkg-hello +1\.0\.0 +$2")" || true
+        }
+        sk_package() { # sk_package <passphrase> <package id>: the open session removes the package
+            sk_listed listed-before "$2" || return
+            [ "$SK_LISTED" = 1 ] || { SK_WHY="azpkg list does not show the package"; return 1; }
+            printf 'azpkg remove %s\r' "$2" >&9; sk_shown '^your passphrase: ' || return
+            printf '%s\r' "$1" >&9; sk_shown '^removed: package |^refused: |Wrong passphrase' || return
+            if grep -aqF -- "$1" "$ROW_DIR/open.log"; then SK_WHY="the session shows the passphrase"; return 1; fi
+            sk_listed listed-after "$2" || return
+            case "$SK_LISTED:$(tr -d '\r' <"$ROW_DIR/open.log" | grep -aoE '^removed: package |^refused: .*|Wrong passphrase' | sed -n 1p)" in
+                "1:removed: package ") return 0 ;;
+                "2:Wrong passphrase") SK_WHY="wrong passphrase" ;;
+                *) SK_WHY="listed $SK_LISTED times: $(tr -d '\r' <"$ROW_DIR/open.log" | tr '\n' ' ')" ;;
+            esac
+            return 1
         }
         sk_ended() { # the server ends the open session, and says why
             local i
@@ -745,7 +766,7 @@ for i in range(3):
             sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
                 && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
                 && sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key' \
-                && sk_in k1 && sleep 3 && sk_order_alone && sleep 3 && sk_open k1 && sk_order "$pass"
+                && sk_in k1 && sleep 3 && sk_order_alone 'ota rollback' '^ota[: ]' && sleep 3 && sk_open k1 && sk_order "$pass"
             local rc=$?
             sk_drop
             return "$rc"
@@ -757,6 +778,17 @@ for i in range(3):
                 && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
                 && sk_key "$(cat "$dir/k1.pub")" 'logs you in over SSH' && sk_wait '\[sshd\] listening on port 22, 1 authorized key' \
                 && sleep 3 && sk_open k1 && sk_usb "$pass"
+            local rc=$?
+            sk_drop
+            return "$rc"
+        fi
+        if [ "$mode" = package ] || [ "$mode" = packagewrong ]; then
+            local pass='the gate row' id SK_LISTED=""
+            [ "$mode" = package ] || pass='another gate row'
+            id="$(cat "$dir/package.id")"
+            sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
+                && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' && sk_add k1 \
+                && sk_in k1 && sleep 3 && sk_order_alone "azpkg remove $id" '^removed: ' && sleep 3 && sk_open k1 && sk_package "$pass" "$id"
             local rc=$?
             sk_drop
             return "$rc"
@@ -916,8 +948,23 @@ for i in range(3):
                      bad; echo "      listening=$listening refused=$refused sshd_ran=$sshd_ran; log kept: $log" ;;
         esac
     }
+    # A disk of the system volume and a package volume where one package is staged as the installer stages it. The TEST key
+    # signs it, which the signed topology of a development image names. `package.id` is what `azpkg remove` takes.
+    staged_package_disk() { # staged_package_disk <system volume> <config> <dir> <seed of the signer>: <dir>/package-disk.img
+        local volume="$1" cfg="$2" d="$3" key="$4" id part mib
+        part="$(sed -n 's/^CONFIG_PKG_VOLUME_PARTITION="\(.*\)"$/\1/p' "$cfg")"; mib="$(sed -n 's/^CONFIG_PKG_VOLUME_MIB=//p' "$cfg")"
+        mkdir -p "$d/staged" && mcopy -n -i "$volume" ::AZPKG.ELF "$d/hello.elf" && printf 'pkg-hello' >>"$d/hello.elf" || return 1
+        printf 'format = 1\n[task.PKGHELLO.ELF]\nclass = "best_effort"\npriority = 20\nmem_pages = 32\nstart = false\ncaps = []\n' >"$d/rows.toml"
+        printf '[package]\nname = "pkg-hello"\nversion = "1.0.0"\nhardware = ["embedded", "sbc", "desktop", "server"]\nlicence = "Apache-2.0"\nrows = "rows.toml"\n[image."PKGHELLO.ELF"]\npath = "hello.elf"\nlicence = "Apache-2.0"\n' >"$d/package.toml"
+        pkgup_tool tools/image/azpkg.py build "$d/package.toml" -o "$d/hello.azpkg" && pkgup_tool tools/image/azpkg.py sign "$d/hello.azpkg" --key "$key" || return 1
+        id="$(pkgup_tool tools/image/azpkg.py inspect "$d/hello.azpkg" | sed -n 's/^id  *\([0-9a-f]\{64\}\)$/\1/p')"
+        [ -n "$id" ] && printf '%s\n' "$id" >"$d/package.id" || return 1
+        cp "$d/hello.azpkg" "$d/staged/$(printf '%s' "${id:0:8}" | tr a-f A-F).AZP" \
+            && pkgup_tool tools/image/mkazvol.py create "$d/packages.img" --size "${mib}M" --label packages --root "$d/staged" \
+            && pkgup_tool tools/image/make_parted_disk.py --gpt --packages "$part" "$d/packages.img" "$volume" "$d/package-disk.img"
+    }
     # The server preset's own machine, logged in to over SSH as its owner does it (tools/gate/preset_release.tsv).
-    release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same>
+    release_ssh_row() { # release_ssh_row <label> <riscv64|aarch64|x86_64> <preset|early|same|package|packagewrong>
         local label="$1" isa="$2" mode="$3" port code="" pid i SK_WHY="" SK_OPEN="" SK_SILENT="" ended=no
         local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img"
         printf "  %-26s" "${label}..."
@@ -926,12 +973,19 @@ for i in range(3):
         grep -qx 'CONFIG_SSHD=y' "$cfg" || { bad; echo "      the server preset has no SSH server on $isa"; return; }
         /usr/bin/ssh-keygen -q -t ed25519 -N "" -C first -f "$ROW_DIR/k1" && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C second -f "$ROW_DIR/k2" \
             && mkfifo "$ROW_DIR/console" || { bad; echo "      no SSH keys or no console for the row"; return; }
+        local -a medium=()
+        case "$mode" in package|packagewrong)
+            local volume; volume="$(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -s -C "$REPO_ROOT" print-SYSTEM_VOLUME)"
+            staged_package_disk "$volume" "$cfg" "$ROW_DIR" "$REPO_ROOT/tools/keys/test_priv.bin" >"$ROW_DIR/package.log" 2>&1 \
+                || { bad; echo "      could not make a disk with a package (log kept: $ROW_DIR/package.log)"; return; }
+            medium=(QEMU_MEDIUM="$ROW_DIR/package-disk.img") ;;
+        esac
         : >"$log"
         qemu_wait
         par_ready
         port="$(free_tcp_port)"
         local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" qemu QEMU_SSH_PORT="$port" QEMU_VOLUME="$vol"
-            QEMU_ACCEL=tcg QEMU_EXTRA="-display none")
+            QEMU_ACCEL=tcg QEMU_EXTRA="-display none" ${medium[@]+"${medium[@]}"})
         (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}") <"$ROW_DIR/console" >"$log" 2>&1 &
         pid=$!
         : >"$GATE_PGROUP_DIR/$pid"
@@ -946,9 +1000,10 @@ for i in range(3):
         gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
         rm -f "${GATE_PGROUP_DIR:?}/$pid"
         exec 8>&-
-        rm -f "${vol:?}" "${ROW_DIR:?}/k1" "${ROW_DIR:?}/k2"
+        rm -f "${vol:?}" "${ROW_DIR:?}/k1" "${ROW_DIR:?}/k2" "${ROW_DIR:?}/packages.img" "${ROW_DIR:?}/package-disk.img"
         case "$mode:$ended:$SK_WHY" in
-            preset:yes:*) ok ;;
+            preset:yes:*|package:yes:*) ok ;;
+            packagewrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase removes nothing" ;;
             "early:no:with no key, the port answers: b'SSH-2.0-"*) ok; echo "      canary caught: a port that is open is seen" ;;
             "same:no:k1 was not refused: "*in-with-k1*) ok; echo "      canary caught: a key that is let in is no refusal" ;;
             *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      log kept: $log" ;;
@@ -967,6 +1022,12 @@ gate_rows_release_log_in_over_ssh_server() {
     par -s "release: SSH right key canary (server riscv64)" release_ssh_row "release: SSH right key canary (server riscv64)" riscv64 same
     par -s "release: SSH right key canary (server aarch64)" release_ssh_row "release: SSH right key canary (server aarch64)" aarch64 same
     par -s "release: SSH right key canary (server x86_64)" release_ssh_row "release: SSH right key canary (server x86_64)" x86_64 same
+    par -s "release: a package removed over SSH (server riscv64)" release_ssh_row "release: a package removed over SSH (server riscv64)" riscv64 package
+    par -s "release: a package removed over SSH (server aarch64)" release_ssh_row "release: a package removed over SSH (server aarch64)" aarch64 package
+    par -s "release: a package removed over SSH (server x86_64)" release_ssh_row "release: a package removed over SSH (server x86_64)" x86_64 package
+    par -s "release: a package over SSH with a wrong passphrase canary (server riscv64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server riscv64)" riscv64 packagewrong
+    par -s "release: a package over SSH with a wrong passphrase canary (server aarch64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server aarch64)" aarch64 packagewrong
+    par -s "release: a package over SSH with a wrong passphrase canary (server x86_64)" release_ssh_row "release: a package over SSH with a wrong passphrase canary (server x86_64)" x86_64 packagewrong
 } # gate rows
 
 # gate-slot: sshd_listens_with_a_login_sshd_isa 10
@@ -988,3 +1049,39 @@ gate_rows_sshd_listens_with_a_login_sshd_isa() {
         par_row sshd_row "sshd: a USB stick with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" usbwrong
 } # gate rows
 
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 50
+gate_rows_held_start() {
+    # What a person at the machine reads and answers (tools/gate/screen_row.py), on the preset's own machine.
+    screen_row() { # screen_row <label> <what> <preset> <riscv64|aarch64|x86_64> ["<CONFIG_X=y>..."]
+        local label="$1" what="$2" preset="$3" isa="$4" lines="${5:-}" cfg out
+        printf "  %-26s" "${label}..."
+        preset_gated "$preset" "$isa" || return
+        cfg="$AZOS_OUT/build/screen-$preset-$isa${lines:+-lines}.config"; out="$CI_LOG_DIR/screen-$what-$isa.out"
+        mkdir -p "$CI_LOG_DIR"
+        { preset_cell_config "$preset" "$isa" "$cfg" "$out" && preset_cell_lines "$cfg" "$out" "$lines"; } \
+            || { bad; echo "      $PRESET_WHY"; return; }
+        if ! env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" build </dev/null >"$out" 2>&1; then
+            bad; echo "      make build failed (log kept: $out)"; return
+        fi
+        par_ready
+        if AZOS_OUT="$AZOS_OUT" CI_LOG_DIR="$CI_LOG_DIR" GATE_PGROUP_DIR="$GATE_PGROUP_DIR" \
+            python3 "$REPO_ROOT/tools/gate/screen_row.py" "$what" "$isa" "$cfg" >"$out" 2>&1; then
+            ok; rm -f "${out:?}"
+        else
+            bad; sed 's/^/      /' "$out"
+        fi
+    }
+    # A desktop of the Separation level, on a machine with no source of random numbers; the canary has one. One kernel for both.
+    local hold="CONFIG_ENTROPY_UNSEEDED_FAIL_CLOSED=y CONFIG_ENTROPY_UNSEEDED_HOLD=y"
+    par -s "entropy: held start, safe mode and its console (riscv64)" screen_row "entropy: held start, safe mode and its console (riscv64)" held desktop riscv64 "$hold"
+    par -s "entropy: held start, safe mode and its console (aarch64)" screen_row "entropy: held start, safe mode and its console (aarch64)" held desktop aarch64 "$hold"
+    par -s "entropy: held start, safe mode and its console (x86_64)" screen_row "entropy: held start, safe mode and its console (x86_64)" held desktop x86_64 "$hold"
+    par -s "entropy: a seeded start is not held canary (riscv64)" screen_row "entropy: a seeded start is not held canary (riscv64)" held-seeded desktop riscv64 "$hold"
+    par -s "entropy: a seeded start is not held canary (aarch64)" screen_row "entropy: a seeded start is not held canary (aarch64)" held-seeded desktop aarch64 "$hold"
+    par -s "entropy: a seeded start is not held canary (x86_64)" screen_row "entropy: a seeded start is not held canary (x86_64)" held-seeded desktop x86_64 "$hold"
+    # The automotive preset as it is: Separation, no screen.
+    par -s "entropy: held start with nothing to open (riscv64)" screen_row "entropy: held start with nothing to open (riscv64)" held-alone automotive riscv64
+    par -s "entropy: held start with nothing to open (aarch64)" screen_row "entropy: held start with nothing to open (aarch64)" held-alone automotive aarch64
+    par -s "entropy: held start with nothing to open (x86_64)" screen_row "entropy: held start with nothing to open (x86_64)" held-alone automotive x86_64
+} # gate rows

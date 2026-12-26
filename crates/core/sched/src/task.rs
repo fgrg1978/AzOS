@@ -792,7 +792,7 @@ pub struct Task {
     /// (`scheduler::set_current_sched_params`, interrupts off). Neither write
     /// has a concurrent writer: the settle only reads this field.
     pub base_priority: core::sync::atomic::AtomicU32,  // the priority the task asked for, under any graph boost
-    cpu_affinity:      core::sync::atomic::AtomicI8,  // -1 = any CPU, 0..NR_CPUS-1 = pinned to that hart; see `affinity`
+    cpu_affinity:      crate::pin::Pin,  // see `affinity`
     pub _pad:          [u8; 3],  // explicit padding for repr(C) alignment
 
     // == name ==
@@ -1214,7 +1214,7 @@ impl Task {
     /// pin twice reads it once, through [`Task::pinned`].
     #[inline(always)]
     pub fn affinity(&self) -> i8 {
-        self.cpu_affinity.load(core::sync::atomic::Ordering::Relaxed)
+        self.cpu_affinity.get()
     }
 
     /// The task's TID. Atomic: `idx_for_tid` reads it with no lock while the slot is allocated or freed; 0 is never a live TID.
@@ -1245,7 +1245,7 @@ impl Task {
 
     #[inline(always)]
     pub fn set_affinity(&self, cpu: i8) {
-        self.cpu_affinity.store(cpu, core::sync::atomic::Ordering::Relaxed)
+        self.cpu_affinity.set(cpu)
     }
 
     /// The task's domain key ([`Task::domain`]).

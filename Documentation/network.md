@@ -264,8 +264,8 @@ purpose: a reassembly buffer is memory an off-path sender can fill and a
 cache a forged fragment can poison, and a fragment parsed without its
 siblings would be read as a fresh transport header. The consequences are the
 contract. A UDP datagram that does not fit the link MTU after the IP and UDP
-headers (1,472 bytes at an MTU of 1,500) is refused at the send (`sendto`
-answers -1), never fragmented. A peer's datagram that arrives in fragments
+headers (1,472 bytes at an MTU of 1,500) is refused at the send
+(`MessageTooLong`), never fragmented. A peer's datagram that arrives in fragments
 is dropped whole, first fragment included, and is not
 counted apart from other dropped packets. A
 service that needs messages larger than the path allows runs over TCP.

@@ -851,6 +851,10 @@ pkgup_row() { # pkgup_row <riscv64|aarch64|x86_64> <upgrade|floor|control|remove
     if ! otae2e_wait "$log1" 'azos\$ ' 150 || ! otae2e_wait "$log1" '\[pkgd\] AzOS package installer' 90; then
         exec 9>&-; otae2e_stop; bad; echo "      boot 1: the shell or the installer never came up (log: $log1)"; return
     fi
+    # Boot 2 applies a new package only if this one was confirmed.
+    if ! otae2e_wait "$log1" '\[OTA\] Boot marked good' 300; then
+        exec 9>&-; otae2e_stop; bad; echo "      boot 1 was not confirmed (log: $log1)"; return
+    fi
     otabun_cmd "azpkg fetch" 'installed: package|refused: ' 60
     if ! grep -aq 'installed: package' "$log1"; then
         exec 9>&-; otae2e_stop; bad; echo "      the old build was not installed: $(grep -a 'refused: ' "$log1" | tr -d '\r' | sed -n '$p') (log: $log1)"; return
@@ -1257,7 +1261,15 @@ gate_rows_a64_ktest_5g_row() {
     # into the top frames; `pmm_floor` widens the alias over the rest. The
     # canary leaves it narrow: the boot must fault in the linear map above the
     # first gigabyte, with no ktest plan.
-    a64_ktest_5g_row() { KTEST_QEMU_EXTRA="-m 5G" ktest_row "$@"; }
+    # Both on the ktest cell with the RAM ceiling over those 5 GiB: the cell's own is the RAM `make qemu` gives.
+    a64_ram_5g_config() { # echoes the configuration
+        mkdir -p "$CI_LOG_DIR"
+        GATE_AARCH64_CONFIG="$ROBOT_AARCH64_CONFIG" gate_config_plus a64 ram-5g-arm CONFIG_FW_MEM_CEILING_MIB=6144
+    }
+    a64_ktest_5g_row() {
+        local cfg; cfg="$(a64_ram_5g_config)" || { printf "  %-26s" "${1}..."; bad; echo "      could not raise the RAM ceiling"; return; }
+        KTEST_QEMU_EXTRA="-m 5G" AARCH64_CONFIG="$cfg" ktest_row "$@"
+    }
     par "ktest above 4 GiB (arm)" a64_ktest_5g_row "ktest above 4 GiB (arm)" arm "" "" "" \
         '^\[MM\] RAM detected via DTB: 0x40000000 - 0x180000000 \(5120 MiB\)$
 ^\[MM\] Boot maps extended over RAM up to 0x180000000 \(8 table pages\)$'
@@ -1268,7 +1280,8 @@ gate_rows_a64_ktest_5g_row() {
         tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         log="$CI_LOG_DIR/ktest-${tag}.log"; kimg="$CI_LOG_DIR/kernel-ktest-${tag}"
         rm -f "$log" "$kimg"
-        a64_kbuild "$KTEST_FEATS" || { bad; echo "      the ktest kernel did not build"; return; }
+        local cfg; cfg="$(a64_ram_5g_config)" || { bad; echo "      could not raise the RAM ceiling"; return; }
+        AARCH64_CONFIG="$cfg" a64_kbuild "$KTEST_FEATS" || { bad; echo "      the ktest kernel did not build"; return; }
         a64_kernel_check || return
         cp "$A64_IMG" "$kimg"
         par_ready

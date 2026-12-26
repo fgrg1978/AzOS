@@ -94,6 +94,7 @@ pub mod errno {
     pub const ELOOP: i64 = 40;
     pub const ECONNRESET: i64 = 104;
     pub const EHOSTUNREACH: i64 = 113;
+    pub const ENOTRECOVERABLE: i64 = 131;
 }
 
 /// Linux errno of every native [`Status::ALL`](azos_abi::error::Status::ALL), in that order. The length matches `ALL`. The assertion below fails the build until a new status has a row.
@@ -162,6 +163,7 @@ pub const STATUS_ERRNO: [(azos_abi::error::Status, i64); azos_abi::error::Status
         (N::PeerReset, ECONNRESET),
         (N::Unreachable, EHOSTUNREACH),
         (N::TooDeep, EMFILE),
+        (N::NotRecoverable, ENOTRECOVERABLE),
     ]
 };
 

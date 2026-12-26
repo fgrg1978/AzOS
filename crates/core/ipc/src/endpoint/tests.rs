@@ -615,6 +615,36 @@ fn closed_handle_refuses_badge_lookup() {
     assert_eq!(label::call_metadata(CLIENT, cap.raw(), 0), None);
 }
 
+/// What a call through `h` gets with its caller's table locked by somebody else; `None` if it waits for the lock.
+fn beside_the_lock(h: azos_abi::cap::CapHandle, label: u32) -> Option<Option<(u32, u32)>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cap_store::with_table(CLIENT, |_| {
+        std::thread::spawn(move || tx.send(label::call_metadata(CLIENT, h, label)));
+        rx.recv_timeout(std::time::Duration::from_secs(2)).ok()
+    })
+    .expect("a table")
+}
+
+/// A call takes its caller's table lock for a label that meets a warrant to lower it, and for nothing else.
+#[test]
+fn call_locks_for_a_warrant() {
+    let _g = setup();
+    endpoint_named_cap(SERVER, CapPerms::READ, b"svc").unwrap();
+    let cap = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw();
+    let agent = azos_abi::ipc_msg::LABEL_AGENT;
+    assert_eq!(beside_the_lock(cap, 0), Some(Some((0, 0))));
+    assert_eq!(beside_the_lock(cap, agent), Some(Some((0, agent))), "a label that nothing lowers");
+    let w = crate::cap::Warrant {
+        caveats: crate::cap::Caveats::NONE.with(crate::cap::Caveat::new(crate::cap::caveat::DECLASSIFY, agent.into())).unwrap(),
+        ..crate::cap::Warrant::ROOT
+    };
+    let (kind, perms, r) = crate::cap_store::with_table(CLIENT, |t| t.peek_raw(cap)).flatten().unwrap();
+    let lowers = crate::cap_store::with_table(CLIENT, |t| t.grant_warranted(kind, perms, r, crate::cap::CapExt::NONE, w)).flatten().unwrap();
+    assert_eq!(beside_the_lock(lowers, 0), Some(Some((0, 0))), "nothing to lower");
+    assert_eq!(label::call_metadata(CLIENT, lowers, agent), Some((0, 0)), "lowered");
+    assert_eq!(label::call_metadata(CLIENT, lowers, agent), Some((0, agent)), "once");
+}
+
 /// A destination carries the badge of the capability it was resolved through: what the
 /// register-form call refuses (`fastcall::call`), and what the cache never keeps.
 ///

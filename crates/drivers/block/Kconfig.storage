@@ -486,6 +486,26 @@ config BLK_IOSCHED_RT_DEADLINE
 
 endchoice
 
+config BLK_RT_WRITEBACK_KB
+    int "Bytes a write-back pass may send ahead of the rest for a waiting record (KiB, 0-65536)"
+    range 0 65536
+    default 128 if HWCLASS_EMBEDDED
+    default 512
+    help
+      kernel/src/boot/rt/mod.rs (`block_request_serves_record`): while a
+      durable record waits, the write-back pass that carries it takes the
+      real-time class, and with it every dirty line older than the record. A
+      program that dirties the whole cache would then hold up the requests of
+      every other. Past this many bytes of one pass its requests are
+      ordinary, the log flusher's own pass included: they still go out in
+      their turn, by their deadline. The flush that closes the pass keeps
+      the class; with BLK_FUA the last run is that flush, and counts as data.
+
+      Larger: the record is on the medium sooner when much is dirty. Smaller:
+      the others wait less. 0: the data of a pass never takes the class. A
+      value below the largest request of a pass (FS_WRITEBACK_RUN_KB) works
+      as 0 for a pass that begins with one so long. Read only with BLK_IOSCHED_RT_DEADLINE.
+
 config BLK_DEVICE_PRIORITY
     bool "Tell the disk which request is urgent"
     depends on BLK_IOSCHED_RT_DEADLINE

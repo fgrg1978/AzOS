@@ -424,7 +424,13 @@ yet covered by an `Ok` fsync). The kernel registers one source
 record is pending, a write-back
 pass of the FAT32 cache (`fat32_wb_pass_here`: the `fs-wb` task, or an fsync
 that runs a pass meanwhile), since a pass writes the dirty lines oldest epoch
-first and the record's lines go out with it. Such a request never sleeps for a
+first and the record's lines go out with it. A pass takes the class for its first
+`BLK_RT_WRITEBACK_KB` KiB only (default 512, 128 embedded), whoever runs it, the log
+flusher included (`fat32_request_serves_record`): the data it writes past that is
+ordinary, and the flush that closes the pass has the class again (with `BLK_FUA`
+the last run is that flush, and counts as data). So a program
+that dirties the whole cache does not put it ahead of every other request each
+time a record waits. Such a request never sleeps for a
 free slot behind bulk traffic, is started before every other, and is not
 merged with ordinary ones; the same task's next request is ordinary once the
 record is durable. Hardware command slots are not reserved, so it waits for at

@@ -304,8 +304,44 @@ fn ended_owner_word_is_marked() {
     n.leave(0, 0);
     assert!(matches!(PI_FUTEX.lock_pi_prepare(w.by(URGENT), URGENT, false), LockPiStep::Acquired));
     assert_eq!(w.word, FIRST.raw() | FUTEX_OWNER_DIED | FUTEX_WAITERS, "the waiters bit is lost");
+    w.word &= !FUTEX_OWNER_DIED;
     assert_eq!(PI_FUTEX.unlock_pi(w.by(URGENT), URGENT), Ok(None));
-    assert_eq!(w.word, 0, "the new owner's unlock does not clear the mark");
+    assert_eq!(w.word, 0, "a repaired lock is free again");
+}
+
+/// An unlock that leaves the mark closes a native word for good: no lock takes it, no task owns it. A Linux word is free
+/// after it, for its user space keeps that state itself.
+///
+/// Mutants `pi-broken-lock-reopens`, `pi-broken-lock-taken`.
+#[test]
+fn unrepaired_lock_is_closed() {
+    if !ON {
+        return;
+    }
+    let _g = setup();
+    let n = two_processes();
+    n.set_foreign(3, PiName::new(502));
+    let mut w = word(&n, Words::Native, n.native_of(3).unwrap().raw() | FUTEX_OWNER_DIED);
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(3), 3), Ok(None));
+    assert_eq!((w.word, w.slot), (NOT_RECOVERABLE_WORD, 0));
+    for (t, try_only) in [(3, false), (2, true), (URGENT, false)] {
+        let step = PI_FUTEX.lock_pi_prepare(w.by(t), t, try_only);
+        assert!(matches!(step, LockPiStep::Err(e) if e == -NOT_RECOVERABLE), "task {t}");
+        assert_eq!(PI_FUTEX.unlock_pi(w.by(t), t), Err(-NOT_OWNER), "task {t}");
+    }
+    assert_eq!((w.word, w.slot), (NOT_RECOVERABLE_WORD, 0));
+
+    let mut w = word(&n, Words::Foreign, 502 | FUTEX_OWNER_DIED);
+    assert_eq!(PI_FUTEX.unlock_pi(w.by(3), 3), Ok(None));
+    assert_eq!(w.word, 0);
+}
+
+/// The generation of a closed word's name is never issued. Mutant `pi-closed-name-issued`.
+#[test]
+fn closed_word_names_nobody() {
+    let top = word_owner(NOT_RECOVERABLE_WORD).unwrap().raw() >> SLOT_BITS;
+    assert_eq!(native_name(1, top), None);
+    assert!(native_name(1, top - 1).is_some());
 }
 
 /// The owner exits while a waiter sleeps on its word: the waiter gets the word

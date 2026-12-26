@@ -43,7 +43,8 @@ ktest rcu canaries \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait und
 ktest masked exit canary \((rv|arm|x86)\)	lockdep	# lockdep: (sleep or device wait with interrupts off|violations=1 )	canary exit-irq-masked-canary leaves the trap's interrupt mask on through the exit hook, which lockdep reports
 ktest fair late unlink canary \((rv|arm|x86)\)	warn	refused a node held elsewhere	the canary provokes the refusal the judge fails every other row on
 ktest RT console (user )?canary \((rv|arm)\)	*	Bail out! ktest: console_rt_lines_only_append panicked	canaries rt-console-own and rt-console-own-user panic in that test on purpose (RT_CONSOLE_WIRE_CHECK)
-asym cpu refused \((rv|arm|x86)\)	*	only 3/4 (harts|CPUs) started	The row refuses the last CPU on purpose.
+(asym cpu refused|cpu lacks a feature refused) \((rv|arm|x86)\)|asym hart lacks ext \(rv\)|x86_64: (require SMAP offlines an AP without it|required protection offlines an AP|an AP without the pool lock is offline)	*	only 3/4 (harts|CPUs) started	The row refuses the last CPU on purpose.
+smp: a missing CPU is seen \((rv|arm|x86)\)	few-cpus	^3 of 4 CPUs online$	the canary hides the last CPU from the kernel, and the row wants this judge to see it
 asym cpu refused \((rv|arm|x86)\)	*	CPU 3 refused: ASID bits differs	The row refuses the last CPU on purpose.
 (aarch64|riscv64): (TCP receive 1 MiB, slow reader|OTA bad update rolls back)	warn	\[OTA\] ##### WARNING: INSTALLING AN UNAUTHENTICATED IMAGE	the row sends an unsigned image to the OTA listener (the dev path) as its TCP sink or as the update that cannot confirm
 aarch64: OTA loader slot mismatch	warn	\[SECURE-BOOT\] WARNING: slot B not verified\b	the row forces slot B on a development volume without a slot B signature

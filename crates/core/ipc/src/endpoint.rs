@@ -333,23 +333,24 @@ pub fn serve_gone(r: u32) -> bool {
     }
 }
 
-/// For each endpoint [`serve_gone`] marked: if the Domain of its server holds no serve capability to it any more, the members leave. No cap-table lock held.
-pub fn flush_serve() {
+/// For each endpoint [`serve_gone`] marked, or for `every` one with a group: if the Domain of its server holds no serve capability to it any more, the members leave; else the end of the last one is watched. No cap-table lock held.
+pub fn flush_serve(every: bool) {
     for (wi, word) in SERVE_NOTICE.iter().enumerate() {
-        let mut bits = word.swap(0, Ordering::AcqRel);
+        let mut bits = word.swap(0, Ordering::AcqRel) | if every { u64::MAX } else { 0 };
         while bits != 0 {
             let i = wi * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
             let target = {
                 let eps = ENDPOINTS.lock_irqsave();
-                let e = &eps[i];
+                let Some(e) = eps.get(i) else { break };
                 (e.active && e.grouped).then(|| (LAYOUT.pack(i as u32, e.generation), e.owner_tid, e.generation))
             };
             let Some((r, owner, gen)) = target else { continue };
             // A server that left the table (its exit) takes its members out itself.
-            let held = crate::cap_store::read_table(owner, |t| t.holds_serve(r)).unwrap_or(true);
-            if !held {
-                group_revoked(i, gen);
+            match crate::cap_store::read_table(owner, |t| t.serves_until(r)) {
+                Some(None) => group_revoked(i, gen),
+                Some(Some(end)) => crate::cap::serving::ends_at(end),
+                None => {}
             }
         }
     }
@@ -1240,10 +1241,11 @@ pub fn endpoint_join(tid: u32, cap_raw: azos_abi::cap::HandleWord, op: u16) -> R
     drop(eps);
     // The capability may have gone between the resolve above and the join, before the group bit was out for [`serve_gone`] to see.
     core::sync::atomic::fence(Ordering::SeqCst);
-    if !crate::cap_store::read_table(tid, |t| t.holds_serve(r)).unwrap_or(false) {
+    let Some(end) = crate::cap_store::read_table(tid, |t| t.serves_until(r)).flatten() else {
         group_revoked(i, gen);
         return Err(GroupError::Cap(CapError::Revoked));
-    }
+    };
+    crate::cap::serving::ends_at(end);
     Ok(n)
 }
 
@@ -1459,7 +1461,7 @@ pub struct Dest {
     pub r: u32,
     /// Serving task.
     pub owner: u32,
-    /// Handle whose `QUOTA` the call still owes. `0` means none. Charged by [`charge_dest`] once the call can no longer be refused, refunded by [`refund_dest`] when no slot is free. The resolve cache never sets it.
+    /// Handle whose `QUOTA` the call still owes. `0` means none: a capability with no such caveat owes nothing, whatever else limits it. Charged by [`charge_dest`] once the call can no longer be refused, refunded by [`refund_dest`] when no slot is free. The resolve cache never sets it.
     pub charge: azos_abi::cap::HandleWord,
     /// The badge of the capability the call goes through, `0` unbadged (always `0` without Kconfig `CAP_SLOT_EXT`). The resolve cache keeps only unbadged ones, so a hit is `0`.
     pub badge: u32,

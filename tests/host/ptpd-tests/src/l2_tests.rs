@@ -50,3 +50,24 @@ fn a_stamp_is_as_far_before_the_wall_clock_as_before_the_monotonic_one() {
     assert_eq!(l2::wall_of(mono - 2_000_000, wall, mono), wall - 2_000_000);
     assert_eq!(l2::wall_of(mono, wall, mono), wall);
 }
+
+#[test]
+fn both_stamps_must_be_nics() {
+    let mut f = [0u8; 80];
+    let mut exchange = |sync: bool, request: bool| {
+        let mut s = l2::Stamps::default();
+        for (kind, by_nic) in [(crate::wire::mt::SYNC, sync), (crate::wire::mt::ANNOUNCE, !sync)] {
+            let n = l2::frame(MAC, &[kind, 2, 0, 44], &mut f).expect("room");
+            s.came(&f[..n], by_nic);
+        }
+        s.asks();
+        // A Sync that comes while the request is out is the next exchange's.
+        let n = l2::frame(MAC, &[crate::wire::mt::SYNC, 2, 0, 44], &mut f).expect("room");
+        s.came(&f[..n], !sync);
+        s.left(request);
+        s.by_nic()
+    };
+    assert!(exchange(true, true));
+    assert!(!exchange(false, true), "the Sync has the kernel's stamp");
+    assert!(!exchange(true, false), "the Delay_Req has the kernel's stamp");
+}

@@ -351,17 +351,17 @@ size-update-microvm: size-kernel-microvm
 	@$(PYTHON) tools/lint/size_budget.py --update --reason "$(REASON)" $(SIZE_MV_LABELS)
 
 # What each ring-3 program takes at launch (`size_budget.py --programs`, numbers in tools/lint/size_programs.tsv):
-# every program $(KCONFIG_CONFIG) enables, one ISA a target. The numbers are of the gate's generic cells
-# (tools/gate/ci_check.sh, PRIMARY_CONFIG): another configuration measures other programs.
+# every program $(KCONFIG_CONFIG) enables, one ISA a target. The plain numbers are of the gate's generic cells
+# (tools/gate/ci_check.sh, PRIMARY_CONFIG); another preset is held to the lines that name it.
 SIZE_PROGRAMS_riscv64 := $(IMAGE_ELF_PATHS_ON)
 SIZE_PROGRAMS_aarch64 := $(IMAGE_ELF_PATHS_AARCH64_ON)
 SIZE_PROGRAMS_x86_64  := $(IMAGE_ELF_PATHS_X86_64_ON)
 define size_programs
 .PHONY: size-check-programs-$(1) size-update-programs-$(1)
 size-check-programs-$(1): $$(SIZE_PROGRAMS_$(1))
-	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) $$(SIZE_PROGRAMS_$(1))
+	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) --config '$$(KCONFIG_CONFIG)' $$(SIZE_PROGRAMS_$(1))
 size-update-programs-$(1): $$(SIZE_PROGRAMS_$(1))
-	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) --update $$(if $$(REASON),--reason "$$(REASON)") $$(SIZE_PROGRAMS_$(1))
+	@$$(PYTHON) tools/lint/size_budget.py --programs $(1) --config '$$(KCONFIG_CONFIG)' --update $$(if $$(REASON),--reason "$$(REASON)") $$(SIZE_PROGRAMS_$(1))
 endef
 $(foreach isa,riscv64 aarch64 x86_64,$(eval $(call size_programs,$(isa))))
 

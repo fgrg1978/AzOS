@@ -1895,7 +1895,7 @@ gate_rows_x86_master_row() {
     # kernel driver binds, and leaves it mastering. Under IOMMU_BYPASS the cut
     # stays and judges as with no unit. The boot lists that function with its ids and class.
     x86_master_row() { # x86_master_row <label> <qemu IOMMU device or ""> <PASS|CANARY> [CONFIG_ line]
-        local label="$1" unit="$2" expect="$3" extra="$4" armed="" reason="no driver enabled it" bdf
+        local label="$1" unit="$2" expect="$3" extra="${4:-}" armed="" reason="no driver enabled it" bdf
         amd_vi_missing "$label" "$unit" && return
         [ "$expect" = CANARY ] && armed=iommu-fail-open
         [ -n "$unit" ] && [ -z "$extra" ] && reason="held by the IOMMU"
@@ -2069,4 +2069,27 @@ par "aarch64: .az strict floor stops the module" drvaz_a64_row "aarch64: .az str
 par "aarch64: .az lenient floor runs on" drvaz_a64_row "aarch64: .az lenient floor runs on" lenient
 par "aarch64: .az text changed refused" drvaz_a64_row "aarch64: .az text changed refused" retext
 par "aarch64: .az writable text refused" drvaz_a64_row "aarch64: .az writable text refused" wx
+} # gate rows
+
+# gate-slot: ktest_ipc_timing_icount_rv 75
+gate_rows_ktest_supervisor_panic_rv() {
+    # The supervisor task panics where a panic is contained (Kconfig PANIC_POLICY_CONTAIN, off in the gate's cells): another one is made
+    # and starts a driver that fails. The canary's supervisor ends unseen. The pattern wants an `ok` that is not a skip.
+    ktest_row_contain() {
+        KCFG_TAG=contain KCFG_LINE=$'# CONFIG_PANIC_POLICY_RESET is not set\nCONFIG_PANIC_POLICY_CONTAIN=y' KCFG_GREP="CONFIG_PANIC_POLICY_CONTAIN=y" \
+            ktest_row_cfgline "$@"
+    }
+    par "ktest supervisor panic (rv)" ktest_row_contain "ktest supervisor panic (rv)" rv "" "" "" '^ok [0-9]+ - supervisor_panic_restarts_driver$'
+    par "ktest supervisor panic canary (rv)" ktest_row_contain "ktest supervisor panic canary (rv)" rv "" "supervisor_panic_restarts_driver" "canary=supervisor-end-unseen" "^not ok [0-9]+ - supervisor_panic_restarts_driver # .*no other supervisor was made"
+    par "ktest supervisor panic (arm)" ktest_row_contain "ktest supervisor panic (arm)" arm "" "" "" '^ok [0-9]+ - supervisor_panic_restarts_driver$'
+    par "ktest supervisor panic canary (arm)" ktest_row_contain "ktest supervisor panic canary (arm)" arm "" "supervisor_panic_restarts_driver" "canary=supervisor-end-unseen" "^not ok [0-9]+ - supervisor_panic_restarts_driver # .*no other supervisor was made"
+} # gate rows
+
+# gate-slot: ktest_x86 67
+gate_rows_ktest_supervisor_panic_x86() {
+    x86_ktest_row_contain() {
+        KCFG_TAG=contain KCFG_LINE=$'# CONFIG_PANIC_POLICY_RESET is not set\nCONFIG_PANIC_POLICY_CONTAIN=y' x86_ktest_row_cfgline "$@"
+    }
+    par "ktest supervisor panic (x86)" x86_ktest_row_contain "ktest supervisor panic (x86)" "" "" "" "" '^ok [0-9]+ - supervisor_panic_restarts_driver$'
+    par "ktest supervisor panic canary (x86)" x86_ktest_row_contain "ktest supervisor panic canary (x86)" "" "supervisor_panic_restarts_driver" "canary=supervisor-end-unseen" "" "^not ok [0-9]+ - supervisor_panic_restarts_driver # .*no other supervisor was made"
 } # gate rows

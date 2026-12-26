@@ -1428,6 +1428,23 @@ one per kind, all plain atomics with no lock on the send path:
   The console server's built-in row says `requests_apart = true`: it answers
   every program, and one program's data must not reach the person's shell with
   the next answer.
+  No other built-in row says either key. A service that reads no socket and
+  takes no answer from another ring-3 server needs neither: an accept already
+  starts its labels again. Each of the others has a reason to keep the union:
+
+  | Service | Why its labels add up |
+  |---|---|
+  | `SSHD.ELF` | A thread per connection, but the records of its refusals are common: a refusal held back, with the name the client gave, is written later by the thread that finds the window over. |
+  | `RPCSRV.ELF` | The thread of the link and the one that serves local callers share one engine: its session, its window of repeated calls and the answers. |
+  | `RPCQUIC.ELF` | One session for as long as it relays, nothing in it belongs to one datagram. |
+  | `MCPD.ELF`, `ZENOHD.ELF` | One stream to one peer, with no requests to tell apart; proposals, receipts and topics outlive a message. |
+  | `NTPD.ELF`, `PTPD.ELF` | One clock estimate out of the datagrams of every server or master. |
+  | `PKGD.ELF` | What a fetch brought is staged and in its journal, and later calls are answered from there. |
+  | `COMPSRV.ELF` | Three threads, one state: refusals and the focus are read in one and drawn by another. |
+  | `NAMESD.ELF` | It lends the endpoints it holds and calls none, so either key would change nothing. |
+
+  `COMPCLI.ELF`, which the `autorun` row hosts, dials one companion over one
+  stream and steers by all of it.
 - The **envelope** of a kind is the most restrictive `envelope` of any class row
   that declares the kind (`label::set_envelope`, which clamps the level and keeps
   the maximum).

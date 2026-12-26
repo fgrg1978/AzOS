@@ -213,12 +213,13 @@ fn every_refusal_prints_the_name_of_its_step() {
         (Refusal::Boot(azos_pkg::apply::BootWhy::Admission), "boot admission"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Unconfirmed), "unconfirmed trial"),
         (Refusal::Boot(azos_pkg::apply::BootWhy::Volume), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::StageLimit), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::StageName), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::Duplicate), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::Binding), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::NoVolume), "volume"),
-        (Refusal::Boot(azos_pkg::apply::BootWhy::Fewer), "volume"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::StageLimit), "volume: more packages than this device takes"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::StageName), "volume: a file not named after its package"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Duplicate), "volume: the package is there twice"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Binding), "volume: its program belongs to another package"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::NoVolume), "volume: the package volume did not open"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::Fewer), "volume: packages are missing since the last confirmed boot"),
+        (Refusal::Boot(azos_pkg::apply::BootWhy::NotUndone), "volume: its trial failed and it could not be taken out"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Signature), "index signature"),
         (Refusal::Index(azos_pkg::index::IndexWhy::Stale), "index older than the stored one"),
         (Refusal::Upgrade(azos_pkg::index::UpgradeWhy::Downgrade), "older than the installed version"),
@@ -235,15 +236,52 @@ fn every_refusal_prints_the_name_of_its_step() {
     assert_eq!(azos_packages::step_name(0), "ok");
 }
 
+/// The installer's own steps say which part failed: no two details of a step print the same words.
+#[test]
+fn failed_volume_names_its_part() {
+    use azos_packages::{io, status, step, step_name};
+    use azos_topology::signed::SignedRefusal;
+    let io_words = [
+        (io::READ_PACKAGE, "the package could not be read from the program that sent it"),
+        (io::NO_STAGE_DIR, "no package volume mounted at /pkg"),
+        (io::WRITE_PACKAGE, "volume: the file could not be written"),
+        (io::JOURNAL, "volume: the journal could not be written"),
+        (io::REMOVE, "volume: the package could not be removed"),
+        (io::INDEX_SLOT, "volume: a stored index could not be read"),
+        (io::SUPERSEDE, "volume: the record of upgrades could not be read or written"),
+        (io::LISTING, "volume: the packages could not be listed"),
+        (io::STAGED, "volume: an installed package could not be read"),
+    ];
+    for (detail, words) in io_words {
+        assert_eq!(step_name(status(step::IO, detail)), words);
+    }
+    let topology = [
+        (SignedRefusal::Incomplete { present: 1 }, "incomplete"),
+        (SignedRefusal::HugeLeaves, "huge pages"),
+        (SignedRefusal::SchedHashMismatch, "its schedule is another's"),
+        (SignedRefusal::WrongDevice, "signed for another device"),
+        (SignedRefusal::Unprovisioned, "this device has no identity"),
+        (SignedRefusal::BootVolume, "boot volume"),
+        (SignedRefusal::DeviceTree, "device tree"),
+        (SignedRefusal::FloorUnreadable, "its counter could not be read"),
+    ];
+    for (why, words) in topology {
+        let word = status(step::NO_TOPOLOGY, why.code() as u64 >> 28);
+        assert_eq!(step_name(word), format!("no signed topology: {words}"), "{why:?}");
+    }
+    assert_eq!(step_name(status(step::NO_TOPOLOGY, 0)), "no signed topology: a file of it is missing");
+    assert_eq!(step_name(status(step::NO_TOPOLOGY, 3)), "no signed topology: its signature does not verify");
+}
+
 /// A boot refusal added without a name would print "?" for the whole step.
 #[test]
 fn every_boot_refusal_has_a_step_name() {
     use azos_pkg::apply::BootWhy::*;
     use azos_pkg::Refusal;
-    let all = [Admission, Unconfirmed, Volume, StageLimit, StageName, Duplicate, Binding, NoVolume, Fewer];
+    let all = [Admission, Unconfirmed, Volume, StageLimit, StageName, Duplicate, Binding, NoVolume, Fewer, NotUndone];
     for why in all {
         match why {
-            Admission | Unconfirmed | Volume | StageLimit | StageName | Duplicate | Binding | NoVolume | Fewer => {}
+            Admission | Unconfirmed | Volume | StageLimit | StageName | Duplicate | Binding | NoVolume | Fewer | NotUndone => {}
         }
         assert_ne!(azos_packages::step_name(Refusal::Boot(why).code()), "?", "{why:?}");
     }

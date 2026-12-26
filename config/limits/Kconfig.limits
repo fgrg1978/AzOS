@@ -1614,6 +1614,45 @@ config MEMOBJ_RESERVED_SLOTS
       table, MAX_MEMOBJS less this, is what the others and the page cache
       share: under half of the table can be kept.
 
+config FILE_LEASE_GROUPS
+    int "File mappings: lease groups of the machine"
+    range 16 4096
+    default 64 if HWCLASS_EMBEDDED
+    default 1024
+    help
+      crates/core/syscall/src/file_lease.rs, MAX_GROUPS: one group for each
+      process and file it maps, shared or private, whatever the number of its
+      mappings. Revoking the file ends what the group lists. With every group
+      taken a map answers NoMemory.
+
+      Static RAM: about 300 bytes per unit. Making a group walks the table
+      with interrupts off, so a value above the default makes the longest map
+      longer.
+
+config FILE_LEASE_DOMAIN_GROUPS
+    int "File mappings: lease groups one Domain may have"
+    range 4 1024
+    default 8   if HWCLASS_EMBEDDED
+    default 256 if HWCLASS_SERVER
+    default 64
+    help
+      The files the processes of one Domain may map at the same time; one
+      more answers NoMemory. Each takes a slot of the capability table of the
+      process that maps, so more than MAX_CAPS_PER_TASK buys nothing and the
+      build refuses it. It also refuses a value over what FILE_LEASE_GROUPS
+      leaves outside the reserve.
+
+config FILE_LEASE_RESERVE_PCT
+    int "File mappings: part of the lease groups kept for Domains with few (%)"
+    range 10 50
+    default 25
+    help
+      A Domain with a quarter of FILE_LEASE_DOMAIN_GROUPS or more gets another
+      group only while more than this part of FILE_LEASE_GROUPS is free. The
+      other Domains take their first ones from it, so the greedy ones cannot
+      leave them without a file mapping. No security level goes without a
+      reserve: 10 is the least.
+
 config MM_MEMOBJ_MAX_PAGES
     int "Pages of the largest memory object"
     range 64 16777216
@@ -2421,6 +2460,20 @@ config USB_HID_MAX_IFACES
       and a management interface takes three). Each entry holds the parsed
       report layout and the decoder state (about 1.5 KiB) and, while the
       interface runs, one 4 KiB DMA page. Only with USB_HID.
+
+config USB_HID_KEPT_PLACES
+    int "USB HID interface places kept for the other root ports"
+    range 0 15
+    default 2
+    help
+      crates/drivers/usb-hid: a root port that already has a place in the
+      table of USB_HID_MAX_IFACES gets another only while more than this many
+      are free, so a device or a hub with many interfaces does not leave a
+      keyboard on another port without one. A device that uses both the USB 2
+      and the USB 3 port of its connector takes one of these places: 2 still
+      leaves one. The driver keeps at most one place fewer than the table has.
+      0: the table is filled in the order devices come, and the last keyboard
+      may find it full. Only with USB_HID.
 
 config USB_MSC_XFER_KB
     int "USB mass storage: data staging buffer per command (KiB, a multiple of 4)"

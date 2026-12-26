@@ -2271,7 +2271,8 @@ impl CapTable {
     /// syscalls the class-only op (`azos_syscall::invoke::class_op`) of the
     /// class they belong to. Releasing a handle is the `CTL` class ("makes or
     /// ends an object"), so a mask without it keeps the handle until the task
-    /// exits.
+    /// exits. The close of an endpoint, a memory object, an open file or a
+    /// socket asks for none.
     #[inline]
     pub fn get_op<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms, op: u16) -> Result<u32, CapError> {
         self.resolve(cap, need, Probe::Use(Some(op)), true)
@@ -2298,14 +2299,41 @@ impl CapTable {
 
     /// The first resolve of a call to an endpoint: [`get`](Self::get), except
     /// that a `QUOTA` is not charged. The second value is `true` when the
-    /// capability's warrant carries caveats, so that a quota may be pending:
-    /// the caller that finds the destination is a task charges it
-    /// ([`charge_call`](Self::charge_call)); a hosted interface charges it in
-    /// `khost::admit`, where the op is known.
+    /// capability carries one: the caller that finds the destination is a task
+    /// charges it ([`charge_call`](Self::charge_call)); a hosted interface
+    /// charges it in `khost::admit`, where the op is known. A call through any
+    /// other capability takes no table lock: a deadline and the other caveats
+    /// are all judged here.
     #[inline]
     pub fn get_call<T: CapTarget>(&self, cap: Cap<T>, need: CapPerms) -> Result<(u32, bool), CapError> {
         let w = self.resolve_word(cap, need, Probe::Call, true)?;
-        Ok((CapSlotCell::w_resource(w), CapSlotCell::w_expires(w)))
+        Ok((CapSlotCell::w_resource(w), self.carries(cap.raw().slot() as usize, w, caveat::QUOTA)?))
+    }
+
+    /// Does the occupant `w` of slot `i` have a caveat of kind `kind`? One test of `w` for a slot with no warrant gate. Needs no lock:
+    /// the kinds of a block are written before its slot's word is stored (Release) and stay until that word is cleared, so with
+    /// this fence after the load of `w`, and `w` found again after the block was read, they are `w`'s own.
+    #[inline(always)]
+    fn carries(&self, i: usize, w: u64, kind: u8) -> Result<bool, CapError> {
+        if CapSlotCell::w_expires(w) { self.gate_carries(i, w, kind) } else { Ok(false) }
+    }
+
+    #[inline(never)]
+    fn gate_carries(&self, i: usize, w: u64, kind: u8) -> Result<bool, CapError> {
+        use core::sync::atomic::{fence, Ordering};
+        fence(Ordering::Acquire);
+        let blk = self.owned_block(i, w)?;
+        #[cfg(test)]
+        between_loads::run_late();
+        let m = blk.map_or(0, |b| b.meta.load(Ordering::Relaxed));
+        let found = (0..CaveatBlock::count(m)).any(|j| CaveatBlock::kind(m, j) == kind);
+        self.stable_after(i, w).map(|()| found)
+    }
+
+    /// Does `handle` carry a declassify warrant, spent or not? `None` for one that is not live.
+    pub fn declassifies(&self, handle: CapHandle) -> Option<bool> {
+        let w = self.peek_word(handle)?;
+        self.carries(handle.slot() as usize, w, caveat::DECLASSIFY).ok()
     }
 
     /// [`get_uncontained`](Self::get_uncontained) for a call to an endpoint the
@@ -3736,9 +3764,10 @@ impl CapTable {
     /// source's, the earlier deadline, and `caveats` after the source's, which is the
     /// copy's warrant parent ([`derive_warrant`]). The source needs `DUP`
     /// (`MissingPerms`), and a mask in `caveats` may not name a class of 10..=15 for a
-    /// source without one. Only a kind whose close ends nothing but the slot
-    /// (`WrongKind`): with any other, closing the copy would end the object the source
-    /// still names. Caller holds the table's lock.
+    /// source without one. Its extension word is the source's. A kind that
+    /// [`copies`](made::copies) names (`WrongKind` for any other). An open file is
+    /// copied through a descriptor of its own, `names`; any other copy names what the
+    /// source does. Caller holds the table's lock.
     pub fn derive_copy(
         &self,
         owner_key: u32,
@@ -3746,16 +3775,17 @@ impl CapTable {
         rights: CapPerms,
         expiry_ns: u64,
         caveats: &Caveats,
+        names: Option<u32>,
     ) -> Result<CapHandle, CapError> {
-        let (kind, perms, resource) = self.peek_raw(handle).ok_or(CapError::Stale)?;
-        if kind != ty::DOMAIN {
+        let (kind, held) = self.copy_source(handle)?;
+        if names.is_some() != (kind == ty::FILE) {
             return Err(CapError::WrongKind);
         }
-        if self.is_void(handle) {
-            return Err(CapError::Revoked);
-        }
+        let resource = names.unwrap_or(held);
+        let (_, perms, _) = self.peek_raw(handle).ok_or(CapError::Stale)?;
         let sw = self.warrant_of(handle).ok_or(CapError::Stale)?;
-        if !perms.contains(CapPerms::DUP) || sw.opens_class(caveats, false) {
+        let ext = self.ext_of(handle).ok_or(CapError::Stale)?;
+        if sw.opens_class(caveats, false) {
             return Err(CapError::MissingPerms);
         }
         let src_ref = azos_decision::warrant_ref(owner_key, u16::try_from(handle.slot()).expect("receipt slot fits"), u16::try_from(handle.generation()).expect("receipt generation fits"));
@@ -3763,7 +3793,7 @@ impl CapTable {
         let (granted, mut w) = derive_warrant(src_ref, perms, &sw, &spec)?;
         let (kept, taken) = self.split_quota_for_copy(handle, w.caveats)?;
         w.caveats = kept;
-        let Some(h) = self.grant_warranted(kind, granted, resource, CapExt::NONE, w) else {
+        let Some(h) = self.grant_warranted(kind, granted, resource, ext, w) else {
             self.refund_quota_copy(handle, &taken);
             return Err(CapError::NoSpace);
         };

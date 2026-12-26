@@ -537,6 +537,8 @@ pub struct Vol {
     wb_busy: core::sync::atomic::AtomicBool,
     wb_owner: core::sync::atomic::AtomicU32,
     wb_gen: core::sync::atomic::AtomicU32,
+    /// Bytes the pass under way has asked the device to write, 0 when none is being written (`PassBytes`). The claim's holder alone writes it.
+    wb_pass_bytes: core::sync::atomic::AtomicU64,
     wb_wq: azos_sync::waitqueue::WaitQueue,
     wb_pi: ClaimPi,
     /// Mode of the next cache configure, until [`fat32_set_writeback`].
@@ -628,6 +630,7 @@ impl Vol {
             wb_busy: core::sync::atomic::AtomicBool::new(false),
             wb_owner: core::sync::atomic::AtomicU32::new(0),
             wb_gen: core::sync::atomic::AtomicU32::new(0),
+            wb_pass_bytes: core::sync::atomic::AtomicU64::new(0),
             wb_wq: azos_sync::waitqueue::WaitQueue::new(),
             wb_pi: ClaimPi::new(),
             wb_on: core::sync::atomic::AtomicBool::new(knobs.writeback),
@@ -1292,18 +1295,6 @@ impl Drop for WbClaim {
     }
 }
 
-/// [`fat32_wb_pass_here_on`] for [`BOOT`].
-#[inline]
-pub fn fat32_wb_pass_here() -> bool {
-    fat32_wb_pass_here_on(&BOOT)
-}
-
-/// The caller holds the write-back claim. A pass writes oldest epoch first, so a record waiting in the cache goes out with it.
-pub fn fat32_wb_pass_here_on(v: &'static Vol) -> bool {
-    use core::sync::atomic::Ordering::SeqCst;
-    v.knobs.writeback && v.wb_busy.load(SeqCst) && v.wb_owner.load(SeqCst) == azos_sync::waitqueue::caller_tid()
-}
-
 /// Run `f` holding the write-back claim, taken the way any flusher takes it.
 #[cfg(feature = "ktest")]
 pub fn fat32_ktest_with_wb_claim(f: impl FnOnce()) {
@@ -1323,6 +1314,7 @@ pub fn fat32_ktest_wb_waiters() -> usize {
 /// A write error keeps the lines dirty for the next pass, unless it is one bad sector ([`write_singly`]). A failed flush ends the volume's writes.
 fn wb_write_back(v: &'static Vol, claim: &WbClaim, upto: u64, commit: bool) -> Result<bool, FsError> {
     let mut committed = false;
+    let asked = PassBytes::of(v);
     // A sync row that is one write's flags lets the last run be the commit.
     let commit_flags = match sync_row(v) {
         azos_drv_api::block::Required::Flags(f) if commit => Some(f),
@@ -1350,6 +1342,7 @@ fn wb_write_back(v: &'static Vol, claim: &WbClaim, upto: u64, commit: bool) -> R
         if stranded(v) { return Err(FsError::Io); }
         pi_io_probe();
         let bytes = run.sectors as usize * SECTOR_SIZE;
+        asked.add(bytes);
         // The run that leaves no other dirty line carries PREFLUSH | FUA. Its own lines still count until checkin.
         let last = commit_flags.filter(|_| v.sector_cache.lock().dirty_count() == run.blocks as usize);
         let f = last.unwrap_or(0);

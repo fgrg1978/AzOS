@@ -711,8 +711,13 @@ pub mod ushell {
     pub fn sys_console_wait(_a: u64, _b: u64, _c: u64, _d: u64) -> i64 { REACHED }
     /// The waits' helpers `handlers::sys_domain_wait` sleeps with.
     pub fn ms_ticks(ms: u64) -> u64 { ms }
-    pub fn park_until(_deadline: u64) {}
-    pub fn stop_requested() -> bool { true }
+    /// What runs while a wait sleeps next. With none the caller is asked to stop.
+    pub static ASLEEP: std::sync::Mutex<Option<fn()>> = std::sync::Mutex::new(None);
+    pub fn park_until(_deadline: u64) {
+        let run = ASLEEP.lock().unwrap_or_else(|e| e.into_inner()).take();
+        run.expect("a wait that nothing ends")();
+    }
+    pub fn stop_requested() -> bool { ASLEEP.lock().unwrap_or_else(|e| e.into_inner()).is_none() }
     /// The console canary, never armed here.
     pub fn answer_lost(_tid: u32) -> bool { false }
     /// The `(caller, Domain)` the last give-up reached the supervisor's hook with.

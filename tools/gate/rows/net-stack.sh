@@ -325,7 +325,7 @@ net_rx_bulk_row() { # net_rx_bulk_row <riscv64|aarch64>
 gate_rows_udp_empty_canary_row() {
 # `udp-recv-zero-canary`: the stack answers 0 again for an empty queue. abitest's
 # `udp empty:` checks send an empty datagram and a non-empty one and read both;
-# the empty-queue check (`-EAGAIN`) must be red, the sends must still pass.
+# the empty-queue check (`Again`) must be red, the sends must still pass.
 udp_empty_canary_row() { # <label> <isa: rv|arm>
     local label="$1" isa="$2" feats="qemu,udp-recv-zero-canary"
     printf "  %-26s" "${label}..."

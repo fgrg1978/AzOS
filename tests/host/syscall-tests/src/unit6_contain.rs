@@ -206,8 +206,8 @@ fn socket_writes_are_contained_and_receive_stays_live() {
     assert_eq!(sys_sendto_syscall(fd, UNMAPPED, 4, UNMAPPED), contained(), "sendto with an address");
     assert_eq!(sys_connect_syscall(fd, UNMAPPED, 24, u64::MAX), contained(), "connect");
     // Receive: the null-buffer guard answers, not containment.
-    assert_eq!(sys_recv_syscall(fd, 0, 4, 0), -1, "receive");
-    assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), -1, "recvfrom");
+    assert_eq!(sys_recv_syscall(fd, 0, 4, 0), Status::Invalid.to_syscall_ret(), "receive");
+    assert_eq!(sys_recvfrom_syscall(fd, 0, 4, 0), Status::Invalid.to_syscall_ret(), "recvfrom");
 
     azos_caps::cap::degraded_set(false);
     assert_eq!(sys_send_syscall(fd, UNMAPPED, 4, 0), fault(), "send did not reach its copy");

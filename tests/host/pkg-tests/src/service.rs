@@ -23,6 +23,7 @@ pub struct MemVol {
     pub caps: HashMap<azos_abi::cap::HandleWord, Vec<u8>>,
     pub fail_append: bool,
     pub fail_write: bool,
+    pub fail_remove: bool,
     pub clock: u64,
     /// The wall clock in UTC seconds.
     pub wall: u32,
@@ -176,7 +177,11 @@ impl Store for Shared<'_> {
         Ok(())
     }
     fn remove(&mut self, path: &[u8]) -> Result<(), IoErr> {
-        self.0.borrow_mut().files.remove(path).map(|_| ()).ok_or(IoErr::Missing)
+        let mut v = self.0.borrow_mut();
+        if v.fail_remove {
+            return Err(IoErr::Io);
+        }
+        v.files.remove(path).map(|_| ()).ok_or(IoErr::Missing)
     }
     fn ensure_dir(&mut self, path: &[u8]) -> Result<(), IoErr> {
         self.0.borrow_mut().dirs.insert(path.to_vec());
@@ -635,6 +640,16 @@ fn a_device_without_a_signed_topology_admits_nothing() {
 }
 
 #[test]
+fn garbage_is_refused_and_recorded() {
+    let mut r = rig();
+    let (cap, len) = r.put(1, b"not a package");
+    let reply = r.service().install(cap, len);
+    assert_eq!(reply[0], Refusal::Container(azos_pkg::container::ParseError::Short).code(), "{}", step_name(reply[0]));
+    assert!(r.vol.borrow().staged().is_empty());
+    assert_eq!(r.vol.borrow().journal().last().map(|p| p.verdict), Some(Verdict::Refuse as u8));
+}
+
+#[test]
 fn a_volume_that_fails_leaves_no_install_behind() {
     let bytes = build(&Spec::acme(), &author());
     let mut r = rig();
@@ -651,6 +666,37 @@ fn a_volume_that_fails_leaves_no_install_behind() {
     // A capability that cannot be read.
     let mut r = rig();
     assert_eq!(r.service().install(Cap::from_raw(5), 10)[0], status(step::IO, azos_packages::io::READ_PACKAGE));
+}
+
+/// A removal the volume refuses leaves the package; one the journal does not take is done, and says it was not recorded.
+#[test]
+fn failed_removal_names_its_part() {
+    let (mut r, _, id) = rig_with_one();
+    let told = r.vol.borrow().journal().len();
+    r.vol.borrow_mut().fail_remove = true;
+    assert_eq!(r.service().remove(id)[0], status(step::IO, azos_packages::io::REMOVE));
+    assert_eq!((r.vol.borrow().staged().len(), r.vol.borrow().journal().len()), (1, told), "still there, and not recorded as gone");
+    r.vol.borrow_mut().fail_remove = false;
+    r.vol.borrow_mut().fail_append = true;
+    assert_eq!(r.service().remove(id)[0], status(step::IO, azos_packages::io::JOURNAL));
+    assert!(r.vol.borrow().staged().is_empty(), "a removal that cannot be recorded is still a removal");
+}
+
+/// The record of upgrades says which installed package is not in use: while it does not read, nothing is decided.
+#[test]
+fn unread_upgrade_record_refuses_changes() {
+    let (mut r, _, id) = rig_with_one();
+    r.vol.borrow_mut().unread = Some(b"/fat/PKG/SUPERSEDE.REQ".to_vec());
+    let failed = status(step::IO, azos_packages::io::SUPERSEDE);
+    let other = build(&spec("OTHER.ELF"), &author());
+    let (cap, len) = r.put(2, &other);
+    assert_eq!(r.service().install(cap, len)[0], failed);
+    let (cap, len) = r.put(3, &other);
+    assert_eq!(r.service().admit(cap, len)[0], failed);
+    assert_eq!(r.service().remove(id)[0], failed);
+    assert_eq!(r.vol.borrow().staged().len(), 1);
+    r.vol.borrow_mut().unread = None;
+    assert_eq!(r.service().remove(id)[0], 0);
 }
 
 /// What is staged decides what may be installed: a listing that fails answers `LISTING`, and nothing is written.

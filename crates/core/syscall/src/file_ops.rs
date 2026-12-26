@@ -116,7 +116,7 @@ pub trait FileOps: Sync {
     /// Equal stamps are the same bytes. `None` means do not cache.
     fn content_stamp(&self, _path: &[u8]) -> Option<ContentStamp> { None }
 
-    fn stat(&self, _path: &[u8]) -> Result<azos_abi::fs::Stat, i64> { Err(-1) }
+    fn stat(&self, _path: &[u8]) -> Result<azos_abi::fs::Stat, i64> { Err(azos_abi::error::Status::Unsupported.to_syscall_ret()) }
 
     fn stat_beneath(&self, root: &[u8], path: &[u8]) -> Result<azos_abi::fs::Stat, i64> {
         if root_dropped(root) {
@@ -127,7 +127,7 @@ pub trait FileOps: Sync {
 
     /// The task whose exit closes the file and whose quota it counts in. Not authority: a reference stays good across it.
     /// Changes under the table lock, or not at all.
-    fn set_owner(&self, _fd: i32, _from: u32, _to: u32) -> i64 { -1 }
+    fn set_owner(&self, _fd: i32, _from: u32, _to: u32) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
     /// [`FileOps::set_owner`] with the reason of a refusal, for a capability that moves: the file is `to`'s, counted in
     /// its quota, or nothing changed. `Stale`: the file closed. `MissingPerms`: it is not `from`'s to give. `NoSpace`: `to` holds as many as it may.
@@ -135,13 +135,13 @@ pub trait FileOps: Sync {
         Err(azos_caps::cap::CapError::MissingPerms)
     }
 
-    fn rmdir(&self, _root: &[u8], _path: &[u8]) -> i64 { -1 }
+    fn rmdir(&self, _root: &[u8], _path: &[u8]) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
     /// Where the volume of `path` takes names that differ in case for one, as FAT does: the length of its mount's own path, which is
     /// compared as it is.
     fn names_fold(&self, _path: &[u8]) -> Option<usize> { None }
 
-    fn rename(&self, _root: &[u8], _from: &[u8], _to: &[u8]) -> i64 { -1 }
+    fn rename(&self, _root: &[u8], _from: &[u8], _to: &[u8]) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
     /// [`Self::rename`] as `mode` says, in one step or not at all.
     fn rename_as(&self, root: &[u8], from: &[u8], to: &[u8], mode: RenameMode) -> i64 {
@@ -153,9 +153,9 @@ pub trait FileOps: Sync {
         azos_abi::error::Status::Unsupported.to_syscall_ret()
     }
 
-    fn truncate(&self, _root: &[u8], _path: &[u8], _len: u64) -> i64 { -1 }
+    fn truncate(&self, _root: &[u8], _path: &[u8], _len: u64) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
-    fn fsync(&self, _fd: i32) -> i64 { -1 }
+    fn fsync(&self, _fd: i32) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
     /// The open file's record, its rights empty.
     fn stat_file(&self, _fd: i32) -> Result<azos_abi::fs::Stat, i64> { Err(azos_abi::error::Status::Unsupported.to_syscall_ret()) }
@@ -179,7 +179,7 @@ pub trait FileOps: Sync {
     /// After [`Self::sync_all`], and only on the orderly path. The volume stays unusable afterwards.
     fn clean_unmount(&self) -> bool { false }
 
-    fn statfs(&self, _path: &[u8]) -> Result<StatFsOut, i64> { Err(-1) }
+    fn statfs(&self, _path: &[u8]) -> Result<StatFsOut, i64> { Err(azos_abi::error::Status::Unsupported.to_syscall_ret()) }
 
     fn statfs_beneath(&self, root: &[u8], path: &[u8]) -> Result<StatFsOut, i64> {
         if root_dropped(root) {

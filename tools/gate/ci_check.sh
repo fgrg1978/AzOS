@@ -346,7 +346,7 @@ ci_console_judge() { # 0 clean or nothing to judge; 1 dirty (CI_CONSOLE_OUT says
     if [ ! -s "$reg" ]; then ci_console_note none; return 0; fi
     snap="$reg.judging"; mv "$reg" "$snap"; : >"$reg"
     if [ -n "${CI_CONSOLE_PLANT:-}" ] && [ "$CI_CONSOLE_PLANT" = "$CI_ROW_LABEL" ]; then
-        builtin printf '[CANARY] WARNING: planted by CI_CONSOLE_PLANT\n' >>"$(sed -n 1p "$snap")"
+        builtin printf '[CANARY] WARNING: planted by CI_CONSOLE_PLANT\n' >>"$(sed -n 1p "$snap" | cut -f1)"
     fi
     CI_CONSOLE_OUT="$(python3 "$CI_CHECK_DIR/gate/console_judge.py" judge --row "$CI_ROW_LABEL" \
         --allow "$CI_CHECK_DIR/gate/console_allow.tsv" --reg "$snap" --keep "$CI_LOG_DIR" 2>&1)"; rc=$?
@@ -974,6 +974,8 @@ env GATE_KCONFIG_EXTRA="$GATE_KCONFIG_EXTRA" python3 "$REPO_ROOT/tools/gate/cell
 export CI_ROBOT_FEATS CI_LX_FEATS
 export CI_ROBOT_KCONFIG="$PRIMARY_CONFIG=$ROBOT_PRIMARY_CONFIG;$AARCH64_CONFIG=$ROBOT_AARCH64_CONFIG;$LX_PRIMARY_CONFIG=$LX_ROBOT_PRIMARY_CONFIG;$LX_AARCH64_CONFIG=$LX_ROBOT_AARCH64_CONFIG"
 export CI_LX_KCONFIG="$PRIMARY_CONFIG=$LX_PRIMARY_CONFIG;$AARCH64_CONFIG=$LX_AARCH64_CONFIG;$ROBOT_PRIMARY_CONFIG=$LX_ROBOT_PRIMARY_CONFIG;$ROBOT_AARCH64_CONFIG=$LX_ROBOT_AARCH64_CONFIG"
+# Whose programs the gate's volumes carry: no kernel is built with the table a preset left (tools/gate/table_cell.py).
+export CI_TABLE_CELLS="$AZOS_OUT/build/image_hashes.rs=$PRIMARY_CONFIG;$AZOS_OUT/build/image_hashes_aarch64.rs=$PRIMARY_CONFIG,$AARCH64_CONFIG"
 gate_rows_aarch64_config_applied "$@"
 
 # The board rows (vf2/k1): each expands ITS OWN defconfig the way
@@ -3301,6 +3303,7 @@ pkgup_volume() { # <isa> <disk> <work>
 }
 gate_rows_pkgup_row "$@"
 gate_rows_pkgset_row "$@"
+gate_rows_pkgtrial_row "$@"
 
 # ── aarch64: file-open / captest / ipctest parity (aarch64 parity program) ──
 #
@@ -4014,7 +4017,7 @@ udp_empty_canary_judge() {
     else
         fails="$(grep -a '\[ABITEST\]  FAIL  udp empty: ' "$log" | tr -d '\r')"
         oks="$(grep -a '\[ABITEST\]   ok   udp empty: ' "$log" | tr -d '\r')"
-        if ! printf '%s\n' "$fails" | qgrep -qF "an empty queue answers -EAGAIN"; then
+        if ! printf '%s\n' "$fails" | qgrep -qF "an empty queue answers Again"; then
             why="the canary did not turn the empty-queue check red"
         else
             for w in "an empty datagram is sent" "a non-empty datagram is sent behind it"; do
@@ -4257,7 +4260,7 @@ a64_kbuild "qemu"
 # NOT RUN YET (arm phase): these rows were written without a QEMU run and need the gate's
 # package fixture (see pkgup_volume). `CI_PKGUP=1` includes them; until they have passed once
 # on arm they are not part of the gate.
-if ci_opt_in CI_PKGUP "aarch64: azpkg outdated and upgrade" "aarch64: package below its floor refused" "aarch64: below-floor control" "exec: package set picks its row (aarch64)" "aarch64: package removed from the shell" "aarch64: package removed from the shell, control"; then
+if ci_opt_in CI_PKGUP "aarch64: azpkg outdated and upgrade" "aarch64: package below its floor refused" "aarch64: below-floor control" "exec: package set picks its row (aarch64)" "aarch64: package removed from the shell" "aarch64: package removed from the shell, control" "aarch64: package upgrade rolls back after bad boots" "aarch64: package survives a power cut"; then
     gate_rows_aarch64_pkg_outdated_and_upgrade "$@"
     gate_rows_aarch64_package_set_picks_its_row "$@"
     a64_kbuild "qemu"
@@ -4266,6 +4269,7 @@ if ci_opt_in CI_PKGUP "aarch64: azpkg outdated and upgrade" "aarch64: package be
     gate_rows_aarch64_below_floor_control "$@"
     a64_kbuild "qemu"
     gate_rows_aarch64_package_removed_from_the_shell "$@"
+    gate_rows_aarch64_package_trial "$@"
     a64_kbuild "qemu"
 fi
 gate_rows_aarch64_watchdog_wired "$@"
@@ -4364,7 +4368,7 @@ kbuild "qemu"
 # NOT RUN YET (arm phase): these rows were written without a QEMU run and need the gate's
 # package fixture (see pkgup_volume). `CI_PKGUP=1` includes them; until they have passed once
 # on arm they are not part of the gate.
-if ci_opt_in CI_PKGUP "riscv64: azpkg outdated and upgrade" "riscv64: package below its floor refused" "riscv64: below-floor control" "exec: package set picks its row (riscv64)" "riscv64: package removed from the shell" "riscv64: package removed from the shell, control"; then
+if ci_opt_in CI_PKGUP "riscv64: azpkg outdated and upgrade" "riscv64: package below its floor refused" "riscv64: below-floor control" "exec: package set picks its row (riscv64)" "riscv64: package removed from the shell" "riscv64: package removed from the shell, control" "riscv64: package upgrade rolls back after bad boots" "riscv64: package survives a power cut"; then
     gate_rows_riscv64_pkg_outdated_and_upgrade "$@"
     gate_rows_riscv64_package_set_picks_its_row "$@"
     kbuild "qemu"
@@ -4373,6 +4377,7 @@ if ci_opt_in CI_PKGUP "riscv64: azpkg outdated and upgrade" "riscv64: package be
     gate_rows_riscv64_below_floor_control "$@"
     kbuild "qemu"
     gate_rows_riscv64_package_removed_from_the_shell "$@"
+    gate_rows_riscv64_package_trial "$@"
     kbuild "qemu"
 fi
 
@@ -7179,6 +7184,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_cpu_pressure_rv "$@"
     gate_rows_ktest_domain_runnable_rv "$@"
     gate_rows_ktest_async_lend_rv "$@"
+    gate_rows_ktest_supervisor_panic_rv "$@"
     gate_rows_ktest_domain_cap_rv "$@"
     gate_rows_ktest_domain_share_rv "$@"
     gate_rows_ktest_doorbell_rv "$@"
@@ -7225,7 +7231,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     KTEST_WG_CANARIED="kmutex_steal_rule_holds_for_top_waiter kmutex_held_back_newcomer_is_in_the_graph kmutex_owner_died_wakes_waiter waitgraph_exit_clears_state futex_pi_boosts_the_owner futex_pi_owner_exit_hands_over futex_requeue_pi_hands_the_mutex_over kmutex_dead_holder_leaves_the_held_table claim_dead_owner_leaves_the_held_table waitgraph_ipc_call_boosts_server ipc_fastpath_boosting_call_is_slow_and_boosts ipc_fastpath_call_edge_is_in_the_graph claim_excludes_across_a_wait_and_wakes_a_contender waitgraph_dl_boost_competes_by_deadline descriptor_lending_rejects_cycles futex_requeue_pi_native_names"
     gate_rows_ktest_wait_graph_canary_rv "$@"
     # N6a + N7, one boot of the pass row's kernel: `canary=sched-class-invert`
-    # (the class walk runs its precedence backwards: sched_class_precedence)
+    # (the class walk runs its precedence backwards: sched_class_precedence, and
+    # on the live pick of one CPU sched_class_order_live)
     # and `pi-depth-1` (the wait graph walks one owner: waitgraph_transitive_chain,
     # waitgraph_dl_donor_and_attr_changed, waitgraph_depth_cap; the cycle test
     # stays ok), N6b's `schedctl-no-warrant` (SYS_SCHEDCTL binds RT
@@ -7241,7 +7248,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # `futex-requeue-pi-tid-name` (requeue-PI reads the waiter's TID as an owner name:
     # futex_requeue_pi_native_names).
     KTEST_SCHED_CANARIES="canary=sched-class-invert,pi-depth-1,schedctl-no-warrant,sig-exit-drop,sigsuspend-shared,claim-no-donate,sched-dl-in-level,reserve-running-elsewhere,futex-requeue-pi-tid-name"
-    KTEST_SCHED_CANARIED="futex_requeue_pi_native_names reserve_refuses_a_task_running_elsewhere sched_class_precedence waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
+    KTEST_SCHED_CANARIED="futex_requeue_pi_native_names reserve_refuses_a_task_running_elsewhere sched_class_precedence sched_class_order_live waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
     gate_rows_ktest_sched_canary_rv "$@"
     gate_rows_ktest_linux_personality_rv "$@"
     gate_rows_ktest_hardened_posture_off_rv "$@"
@@ -7454,6 +7461,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_fair_wake_x86 "$@"
     gate_rows_ktest_cpu_pressure_x86 "$@"
     gate_rows_ktest_domain_runnable_x86 "$@"
+    gate_rows_ktest_supervisor_panic_x86 "$@"
     gate_rows_ktest_async_lend_x86 "$@"
     gate_rows_ktest_domain_cap_x86 "$@"
     gate_rows_ktest_domain_share_x86 "$@"
@@ -7607,6 +7615,9 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_panic_splice_row "$@"
     gate_rows_x86_64_first_lease_at_boot "$@"
     gate_rows_x86_64_pkg_outdated_and_upgrade "$@"
+    if ci_opt_in CI_PKGUP "x86_64: package removed from the shell" "x86_64: package removed from the shell, control" "x86_64: package upgrade rolls back after bad boots" "x86_64: package survives a power cut"; then
+        gate_rows_x86_64_package_trial "$@"
+    fi
 
     gate_rows_irq_order_row "$@"
     gate_rows_irq_order_canary_refused_rv "$@"
@@ -10171,6 +10182,9 @@ gate_rows_preset_boot_generic_aarch64_hvf_canary "$@"
 gate_rows_ram_sweep_aarch64 "$@"
 gate_rows_ram_sweep_riscv64 "$@"
 gate_rows_ram_sweep_x86_64 "$@"
+gate_rows_held_start "$@"
+gate_rows_usb_hid_late_keyboard_code_on_the_screen "$@"
+gate_rows_net_lease_with_no_dhcp_line "$@"
 
 gate_rows_compmgr_up_row "$@"
 for cu_isa in riscv64 aarch64 x86_64; do

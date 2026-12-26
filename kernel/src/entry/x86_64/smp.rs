@@ -242,8 +242,22 @@ pub(crate) fn wake_secondaries(num_cpus: usize) {
     }
 }
 
-// A kernel-only CPU's context switch never writes CR3, so only the online step publishes it. The empty request is always the IPI.
-// Runtime canary `x86-tlb-join-skip`: APs publish nothing when they come online, so a CPU that has not run ring 3 keeps 0 and this test goes not ok before any request is posted.
+/// Which CPUs had a CR3 published as their online step ended, before their first switch.
+#[cfg(feature = "ktest")]
+static JOINED: [core::sync::atomic::AtomicBool; crate::MAX_HARTS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; crate::MAX_HARTS];
+
+#[cfg(feature = "ktest")]
+pub(crate) fn note_joined(cpu: usize) {
+    if let Some(slot) = JOINED.get(cpu) {
+        slot.store(azos_arch::tlb::AZOS_HART_CR3[cpu].load(Ordering::Relaxed) != 0, Ordering::Release);
+    }
+}
+
+// A kernel-only CPU's context switch never writes CR3, so only the online step publishes it. By the time this test runs
+// the earlier ones have put a user root on every CPU, which publishes too: it reads what the online step left (`JOINED`).
+// The empty request is always the IPI.
+// Runtime canary `x86-tlb-join-skip`: the APs publish nothing when they come online, and this test goes not ok before any request is posted.
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     fn tlb_kernel_shootdown_names_every_online_cpu() {
@@ -255,11 +269,12 @@ azos_ktest::ktest_late! {
         let mut want = azos_percpu::online();
         want.clear(me);
         let missing = tlb::unreachable_online(&want, me, tlb::hart_bound(),
-                                              |c| tlb::AZOS_HART_CR3[c].load(Ordering::Relaxed) != 0);
+                                              |c| tlb::AZOS_HART_CR3[c].load(Ordering::Relaxed) != 0
+                                                  && (c == 0 || JOINED[c].load(Ordering::Acquire)));
         if !missing.is_empty() {
-            kprintln!("# tlb: online CPUs {:?} published no CR3 (online mask {:?}, CPU {} runs the test)",
+            kprintln!("# tlb: CPUs {:?} published no CR3 as they came online (online mask {:?}, CPU {} runs the test)",
                       missing.words(), want.words(), me);
-            return Err("an online CPU published no CR3: a kernel-wide shootdown would not name it");
+            return Err("an online CPU published no CR3 as it came online: a kernel-wide shootdown would not name it");
         }
         let named = tlb::shootdown_kernel(0, 0);
         if named != want {

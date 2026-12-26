@@ -224,7 +224,7 @@ crates/drivers/{api,kit,hwbus}/**	devhost
 crates/drivers/bus/src/hwbus*	devhost
 crates/core/hwbus-match/**	devhost
 crates/core/relobj/**	devhost
-kernel/src/{drv_supervisor,az_ring0}.rs	devhost
+kernel/src/{drv_supervisor,drv_supervisor/panic_ktest,az_ring0}.rs	devhost
 kernel/src/boot/{devices,driver_records,hwbus,drv_contain}.rs	devhost
 userspace/lib/srv/**	devhost
 userspace/drivers/**	devhost

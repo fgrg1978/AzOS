@@ -115,9 +115,9 @@ fn describe(tid: u32, st: &State) -> Option<ConnectorInfo> {
     Some(info)
 }
 
-/// Capability `raw` as a `T` with `need`, resolved in place. A missing right is a typed denial; anything else is `BAD_ARGUMENT`. Attaching pins, so `CTL`.
+/// Capability `raw` as a `T` with `need`, resolved in place. Every refusal is recorded; a missing right answers `DENIED`, anything else `BAD_ARGUMENT`. Attaching pins, so `CTL`.
 pub(crate) fn resolve<T: CapTarget>(who: &Caller, raw: azos_abi::cap::HandleWord, need: CapPerms) -> Result<u32, u32> {
-    let cap: Cap<T> = Cap::from_raw(azos_caps::cap_store::open_handle(who.tid, raw as u64).ok_or(outcome::BAD_ARGUMENT)?);
+    let cap: Cap<T> = Cap::from_raw(crate::caller::opened(who.tid, raw).ok_or(outcome::BAD_ARGUMENT)?);
     match azos_caps::cap_store::with_table(who.tid, |t| t.get_op(cap, need, op(T::TYPE.kind(), CLASS_CTL, 0))) {
         Some(Ok(r)) => Ok(r),
         Some(Err(e)) => {

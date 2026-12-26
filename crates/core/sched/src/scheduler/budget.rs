@@ -162,7 +162,14 @@ pub fn tid_domain(tid: u32) -> Option<crate::domain::Key> {
 /// [`tid_domain`], with [`domain::NONE`](crate::domain::NONE) for none.
 #[inline]
 pub fn domain_of_tid(tid: u32) -> crate::domain::Key {
-    read_slot_of(tid, task_domain).unwrap_or(crate::domain::NONE)
+    #[cfg(feature = "ktest")]
+    {
+        crate::read_stall::domain_of(tid)
+    }
+    #[cfg(not(feature = "ktest"))]
+    {
+        read_slot_of(tid, task_domain).unwrap_or(crate::domain::NONE)
+    }
 }
 
 /// What `read` finds in what is kept by slot for `tid`, given its slot. `None` when `tid` is gone, or went before `read` was over.

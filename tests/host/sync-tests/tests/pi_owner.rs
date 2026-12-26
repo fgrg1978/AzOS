@@ -48,6 +48,8 @@ static WOKEN: [AtomicBool; N] = [const { AtomicBool::new(false) }; N];
 /// Sleeps entered, and how many of them a wake ended.
 static SLEEPS: AtomicUsize = AtomicUsize::new(0);
 static WAKE_ENDED: AtomicUsize = AtomicUsize::new(0);
+/// A sleep ends by a wake alone: on a loaded machine a slice can run out before the test looks.
+static NO_EXPIRY: AtomicBool = AtomicBool::new(false);
 /// The owner the next `graph_id` call releases (the race window of the test).
 static RELEASE_IN_WINDOW: Mutex<Option<&'static PiOwner>> = Mutex::new(None);
 
@@ -64,7 +66,7 @@ fn block_for(ns: u64) -> Slept {
             WAKE_ENDED.fetch_add(1, Ordering::SeqCst);
             return Slept::Woken;
         }
-        if Instant::now() >= until {
+        if Instant::now() >= until && !NO_EXPIRY.load(Ordering::Relaxed) {
             return Slept::Expired;
         }
         std::thread::yield_now();
@@ -97,6 +99,7 @@ fn setup() -> (azos_sync_tests::watchdog::Armed, std::sync::MutexGuard<'static, 
     *RELEASE_IN_WINDOW.lock().unwrap() = None;
     SLEEPS.store(0, Ordering::SeqCst);
     WAKE_ENDED.store(0, Ordering::SeqCst);
+    NO_EXPIRY.store(false, Ordering::SeqCst);
     (azos_sync_tests::watchdog::arm(), g)
 }
 
@@ -133,6 +136,7 @@ fn owned() -> &'static PiOwner {
 #[test]
 fn release_wakes_waiter() {
     let _g = setup();
+    NO_EXPIRY.store(true, Ordering::SeqCst);
     let o = owned();
     let h = task(WAITER, move || o.own(ms(2_000), true, &|| clock()));
     spin_until("the waiter queued behind the owner", || o.has_waiters());

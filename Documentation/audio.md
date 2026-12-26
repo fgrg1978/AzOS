@@ -23,6 +23,10 @@ sections say which of their rules they replace.
 | Capture reading | The listener, from a read-only mapping | No copy through any server, no system call per period |
 | Echo-reference tap | The kernel (see below) | Same clock as capture, and not in `audiod`'s trust base |
 
+A thread of `audiod` that ends while it changes the streams leaves them half-changed:
+the next one to take their lock ends the program instead of using them
+(`state.rs`), and its row starts it again with none.
+
 `audiod` is in the trust base of what is played. It is not in the trust base of
 anything a microphone hears.
 

@@ -218,14 +218,18 @@ fn flush_pending_if_due() {
     flush_pending();
 }
 
+/// The slot a ktest parked, 0 for none. Canary `kstack-reuse-no-shootdown-canary`: that slot alone is freed with no invalidation,
+/// so the stale translation is the one the test reads and no task gets a stack another CPU sees wrong.
+static KTEST_SLOT: AtomicUsize = AtomicUsize::new(0);
+
 pub fn flush_pending() {
     let mut batch = [0u32; PENDING_MAX];
     loop {
         let n = LISTS.lock_irqsave().take_pending(&mut batch);
         if n == 0 { return; }
-        // Canary `kstack-reuse-no-shootdown-canary`: slots are freed with no invalidation, so a stale translation on another CPU can reach a new task's stack.
-        if !cfg!(feature = "kstack-reuse-no-shootdown-canary") {
-            for &s in &batch[..n] { invalidate(s); }
+        for &s in &batch[..n] {
+            if cfg!(feature = "kstack-reuse-no-shootdown-canary") && s as usize == KTEST_SLOT.load(Ordering::Relaxed) { continue; }
+            invalidate(s);
         }
         LISTS.lock_irqsave().release(&batch[..n]);
     }
@@ -285,7 +289,15 @@ pub fn ktest_pending() -> usize { LISTS.lock_irqsave().npending }
 pub fn ktest_free_uncached(base: usize) {
     let pages = if GUARD_TOO.load(Ordering::Relaxed) != 0 { STRIDE / PAGE_SIZE } else { PAGES };
     unmap_pages(base, pages);
+    KTEST_SLOT.store(slot_of(base) as usize, Ordering::Relaxed);
     park(slot_of(base));
+}
+
+/// The end of the test that parked `base`: what its canary left stale goes, before the slot can be a task's stack.
+#[cfg(feature = "ktest")]
+pub fn ktest_invalidate(base: usize) {
+    KTEST_SLOT.store(0, Ordering::Relaxed);
+    invalidate(slot_of(base));
 }
 
 #[cfg(feature = "ktest")]

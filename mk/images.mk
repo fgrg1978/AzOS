@@ -68,10 +68,11 @@ $(SYSIMG_ELF_X86_64): $(SYSIMG_TOOLS) $(IMAGE_ELF_PATHS_X86_64_ON) $(USER_ON_STA
 # only (tools/lint/elf_relocs.py --pie; the Linux image is not held to it).
 $(IMAGE_HASHES): userspace/image_hashes.py $(IMAGE_ELF_PATHS_BOUND) $(USER_ON_STAMP) \
                $(if $(LXRT_NEED),$(LXRT_ELF)) $(if $(LXVDSO_NEED),$(LXVDSO_SO)) $(if $(SYSIMG_ON),$(SYSIMG_ELF))
-	@mkdir -p $(OUT_BUILD)
+	@mkdir -p $(OUT_BUILD) && : >$@.of
 	$(if $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF),$(IMAGE_ELF_PATHS_BOUND)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF) --stdimage=$(call std_image,$(SYSIMG_ELF)))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES) $(THIRDPARTY_ELFS_RISCV64)
+	@python3 tools/gate/table_cell.py note $@ $(KCONFIG_CONFIG)
 
 # The image table and uhello.elf the host suites that bind images compile in
 # (tests/host/syscall-tests image_binding, seccomp-tests): the table lists the
@@ -108,10 +109,11 @@ $(OUT_BUILD)/disk-aarch64-lxthr.img: $(OUT_BUILD)/disk-aarch64-lxabi.img $(wildc
 
 $(IMAGE_HASHES_AARCH64): userspace/image_hashes.py $(IMAGE_ELF_PATHS_AARCH64_BOUND) $(USER_ON_STAMP) \
                $(if $(LXRT_NEED),$(LXRT_ELF_AARCH64)) $(if $(LXVDSO_NEED),$(LXVDSO_SO_AARCH64)) $(if $(SYSIMG_ON),$(SYSIMG_ELF_AARCH64))
-	@mkdir -p $(OUT_BUILD)
+	@mkdir -p $(OUT_BUILD) && : >$@.of
 	$(if $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)),python3 tools/lint/elf_relocs.py --pie $(filter-out $(LXHELLO_ELF_AARCH64),$(IMAGE_ELF_PATHS_AARCH64_BOUND)))
 	python3 userspace/image_hashes.py $@ $(IMAGE_ELFS_AARCH64_BOUND) $(if $(LXRT_NEED),--runtime=$(LXRT_ELF_AARCH64)) $(if $(SYSIMG_ON),--sysimage=$(SYSIMG_ELF_AARCH64) --stdimage=$(call std_image,$(SYSIMG_ELF_AARCH64)))
 	python3 userspace/image_hashes.py --const THIRDPARTY_SHA256 --skip-missing $(THIRDPARTY_HASHES_AARCH64) $(THIRDPARTY_ELFS_AARCH64)
+	@python3 tools/gate/table_cell.py note $@ $(KCONFIG_CONFIG)
 
 # Two disk images from one recipe, differing only in which ELF `autorun` starts.
 # disk.img runs COMPCLI, the robot's behaviour engine and companion link, a

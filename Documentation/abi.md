@@ -164,7 +164,7 @@ hart to another task). See [Cases](#cases-entry-counters-and-the-pledge).
 | 3 | `SYS_CAP_DERIVE` | handles | A | From a handle with `DUP`: mint a child with a subset of the rights (`a1`), a badge (`a2`: non-zero for an endpoint, 0 for any other kind), an expiry (`a3`) and only the op classes of the mask `a4` (0: the source's). Never wider: `CapPerms`. Served for endpoints a task hosts and for Domains; `CapKind` for a kind whose close ends the object, which is shared by message. |
 | 4 | `SYS_CAP_REVOKE` | handles | A | Revoke everything derived from a handle and keep it; returns the replacement handle (the old value is stale). It returns after the sweep that frees the subtree has run every hook it owes. A call that had passed its check is over by then too. When some of it has not ended the revoke stands and the second result, `a1`, is `CAP_REVOKE_PENDING` (1) instead of 0; libsys installs the replacement either way and reports `Revoked::Pending`. |
 | 5 | `SYS_SPAWN_EX` | domain | A | Start the bytes at a path (`a2`) under the profile and topology row bound to their digest, by the `Cap<Launch>` handle in `a0` (`EXEC`; found with `CAP_INFO_LAUNCH`): a word that is no such handle is `CapStale`, `CapKind` or `CapPerms`, and the grant must be on the image or on the signed package that carries it; the answer is one `exec-grant` decision record. AzOS-micro starts the row the grant names (`a1 = a2 = 0`). Optional contiguous `SpawnReq` 3.1 block (`crates/core/abi/src/ushell.rs`), with counted moves, NUL-separated argv and opaque personality bytes. The flags include `SPAWN_F_DIE_WITH_PARENT`, `SPAWN_F_CONSOLE_IN` (lend console input to a Linux child), `SPAWN_F_USER` (spend the caller's login grant), `SPAWN_F_DOMAIN_CAP` (return a Domain handle) and `SPAWN_F_DOMAIN_LEND` (with it: the handle also carries `DUP \| TRANSFER`; `Denied` for a child of another topology row unless the row of the launch grant says `transfer = true`). With `SPAWN_F_DOMAIN_CAP`, the kernel writes the 64-bit `ty::DOMAIN` handle (`READ \| WRITE`) to `SpawnReq::domain_cap` at offset 16 before the child runs, so that word must be writable (`Fault` otherwise, nothing created). Returns the child's TID. A row whose real-time reservation does not fit is `Busy`; `Again` when it fits but for what threads that ended ran ahead of their rate, which is over within their period. |
-| 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). `Again` past the threads a process or the multi-thread processes the machine may have: sizes of the kernel (Kconfig `GROUP_THREADS_MAX`, `GROUPS_MAX`), not of the ABI. `-1` for a stack that is 0 or not aligned to 16 bytes, or a word not aligned to 4. |
+| 6 | `SYS_THREAD_CREATE` | domain | A | New thread of the calling process: entry, stack top, argument, clear-tid word address, thread pointer (0 starts the thread with a zero one, on every ISA). Returns its `Cap<Thread>` (no number names a thread; `TableFull` and the thread is not started when no slot is free). `Again` past the threads a process or the multi-thread processes the machine may have: sizes of the kernel (Kconfig `GROUP_THREADS_MAX`, `GROUPS_MAX`), not of the ABI. `Invalid` for a stack that is 0 or not aligned to 16 bytes, or a word not aligned to 4. |
 | 7 | `SYS_THREAD_EXIT` | domain | A | End only the calling thread. Does not return. |
 | 8 | `SYS_EXIT` | domain | A | End the whole process with the code in `a0`, masked to 16 bits: its exit note is `Exited(a0 & 0xffff)` (`exit_note`). Does not return. |
 | 9 | `SYS_STOP` | domain | A | Ask every task of a Domain to stop (`KILL_REQUEST`) or force it (`KILL_FORCE`), for a reason (`a2`, a `StopReason` word: a reason of the native table `OPERATOR 1` `SUPERVISOR 2` `SHUTDOWN 3` `PARENT_ENDED 4` `DEADLINE 5` `RESOURCE 6` `TEST 7` in bits 0..16, the caller's tag in bits 16..24; any other word is `Invalid`) that goes into each target's stop record; `a0` is the `ty::DOMAIN` handle (`WRITE`) a spawn with `SPAWN_F_DOMAIN_CAP` returned, and `KILL_SUBTREE` takes the Domains beneath it too. The handle is the authority; no ancestry is asked. `STOP_WITHDRAW` (`a3`, bit 1) makes the end of each Domain stopped, and of those it starts meanwhile, a revoke of all it lent; the second result (`a1`) then answers as `SYS_CAP_REVOKE`'s does, `CAP_REVOKE_PENDING` while one of them lives or something of it has not ended, 0 when all has, `STOP_LOANS_LEFT` (2) when all has but for what one had closed after lending it on from more lenders than the kernel remembers, and the same call is made again to ask. Returns how many tasks it reached, `NoTask` for none (0 when an earlier call asked the withdrawal). Every build that spawns has it. |
@@ -482,7 +482,7 @@ where the source states them.
 | `DOMAIN_NET_GETIP` | 0x5012 | READ | The interface's IPv4 address. |
 | `DOMAIN_SOCKET` | 0x581C | NET | Create a socket; returns a `ty::SOCKET` handle with `READ\|WRITE\|DUP\|TRANSFER`. |
 | `DOMAIN_UPTIME` | 0x501E | READ | Nanoseconds since boot on the monotonic clock, the scale the vDSO clock reads. `a0` is 0 and the value is the first reply word; on a 32-bit ISA the first two, low half first. |
-| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child: on a child's `ty::DOMAIN` handle (`READ`) that child only, also after its Domain ended; on `DOMAIN_SELF` whichever child ended first (an adopted orphan included). `w0` the time to wait (0: do not block; `WAIT_FOREVER`), `w1..w3` 0. Returns the child's task id (a name only) with its exit note (`exit_note::ExitNote`, the 32-bit word) in the first reply word; `TimedOut` when no child ended within `w0` (at once for 0); `Interrupted` when the waiter is asked to stop; `NotChild` when the handle's Domain holds no child of the caller or it was reaped, or, on `DOMAIN_SELF`, when the caller has no child left; `Invalid` when `w1..w3` are not 0. No task id names a child. |
+| `DOMAIN_WAIT` | 0x521F | WAIT | Reap a finished child: on a child's `ty::DOMAIN` handle (`READ`) that child only, also after its Domain ended; on `DOMAIN_SELF` whichever child ended first (an adopted orphan included). `w0` the time to wait (0: do not block; `WAIT_FOREVER`), `w1` 0 or, on a child's handle, `WAIT_SUBTREE` (1), `w2..w3` 0. With `WAIT_SUBTREE` the wait ends when every Domain ever started beneath the child has ended too, those that outlived the one that started them included, and only then is the child reaped; `TooDeep`, with nothing reaped, when a Domain lives that has more ended ones above it than the kernel remembers. `CapStale` when the handle goes while the caller waits. Returns the child's task id (a name only) with its exit note (`exit_note::ExitNote`, the 32-bit word) in the first reply word; `TimedOut` when no child ended within `w0` (at once for 0); `Interrupted` when the waiter is asked to stop; `NotChild` when the handle's Domain holds no child of the caller or it was reaped, or, on `DOMAIN_SELF`, when the caller has no child left; `Invalid` for any other word. No task id names a child. |
 | `DOMAIN_VDSO_MAP` | 0x5321 | CTL | Map the per-task vDSO page read-only; returns its address. |
 | `DOMAIN_MODULE_VERIFY` | 0x5722 | MODULE | Verify a signed module (at most `MODULE_MAX_BYTES` = 4 MiB) under its 8.3 name (at most `MODULE_NAME_MAX` = 12 bytes); returns an opaque token, good once, bound to the caller's Domain and address space. A process has one at a time: a second verify replaces an unused token, and an exec drops it. `Busy` when `MODULE_TOKENS` other hosts hold one. On `DOMAIN_SELF` only. |
 | `DOMAIN_MODULE_MAP_X` | 0x5723 | MODULE | Map a verified module executable. |
@@ -701,8 +701,8 @@ sender's handle in place. All entries move to the receiver or none does.
 With `MSG_KEEP`, a refused transfer leaves the sender's MOVE entries in place;
 without it they are consumed. `MsgDesc::well_formed()` checks the header,
 the reserved half-word, counts, the pads of the used entries and label bits.
-An open file (`ty::FILE`, not a directory tree) moves with its descriptor's owner label and is never
-copied. A call carries one only through an endpoint capability its server stamped as taking files
+An open file (`ty::FILE`, not a directory tree) moves with its descriptor's owner label, and no
+DUP entry carries it (`SYS_CAP_DERIVE` makes a copy to move). A call carries one only through an endpoint capability its server stamped as taking files
 (`ENDPOINT_DERIVE_FILES`, bit 16 of the first word of `ENDPOINT_DERIVE`; a topology grant with `files = true`).
 `TRANSFER` is the holder's right to lend the capability and says nothing of files, so a client's plain
 capability sends none. The word is not a right a transfer entry can narrow: every copy and every moved
@@ -863,7 +863,7 @@ defined in `crates/core/abi/src/error.rs` (`#[repr(i64)]`, non-exhaustive).
 returns `None` for a non-negative value or a number it does not know.
 
 The numbering is the native ABI's own. `Refused` is 1, the generic refusal
-(`-1`); every other status follows it densely up to `Status::LAST` (59), in
+(`-1`); every other status follows it densely up to `Status::LAST` (61), in
 groups, small enough for the shortest immediate of each ISA. Statuses live in
 `1..=Status::RESERVED_MAX` (4095): a number past `LAST` in that range is
 reserved for a status not named yet, and a negative word outside it is never a
@@ -871,7 +871,7 @@ status. A number is never renumbered or reused; a new status takes `LAST + 1`,
 so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
 errnos and mean other things.
 
-The errors surface is versioned by `error::STATUS_VERSION` alone (1.6); `ABI`
+The errors surface is versioned by `error::STATUS_VERSION` alone (1.7); `ABI`
 versions the syscall surface. An added status, family member or fault kind raises
 the minor, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
 and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
@@ -880,7 +880,7 @@ every (name, number) pair written out.
 | Group | Codes |
 |---|---|
 | Generic | `Refused` 1 |
-| Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14, `IsaFeature` 53 |
+| Call shape and waits | `Invalid` 2, `Fault` 3, `Unsupported` 4, `NoMemory` 5, `Again` 6, `Busy` 7, `Interrupted` 8, `TimedOut` 9, `Canceled` 10, `Deadline` 11, `Deadlock` 12, `Quota` 13, `AbiVersion` 14, `IsaFeature` 53, `NotRecoverable` 61 |
 | Handles and authority | `BadHandle` 15, `CapKind` 16, `CapPerms` 17, `CapStale` 18, `Revoked` 19, `TableFull` 20, `Denied` 21, `NotOwner` 22, `TooDeep` 60 |
 | Names and storage | `NotFound` 23, `Exists` 24, `NotDir` 25, `IsDir` 26, `NotEmpty` 27, `NameTooLong` 28, `NoSpace` 29, `ReadOnly` 30, `Io` 31, `NoDevice` 32 |
 | Streams and memory objects | `BrokenPipe` 33, `Eof` 34, `Purged` 35 |
@@ -1050,7 +1050,7 @@ offsets both sides read; a field moved in one fails the build of the other.
 | 64 | u64 | `counter_mult` | `VDSO_COUNTER_MULT_OFFSET`, 32.32 fixed point; 0: ask the kernel |
 | 72 | u64 | `hwcap2` | `VDSO_HWCAP2_OFFSET`, overflow word; no bit defined |
 | 80 | u32 | `layout_version` | `VDSO_LAYOUT_VERSION` (1.4 as its word, major in bits 0..16, minor in 16..32) |
-| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.7, as its word) |
+| 84 | u32 | `abi_version` | `ABI_VERSION` (`ABI`, 1.8, as its word) |
 | 88 | 32 B | `clock` | `ClockWords`: generation u32, pad u32, `real`, `tai`, `boot` (u64 each) |
 | 120 | u64 | `rng_gen` | Kernel generator generation. A reseed or VM clone notice advances it. |
 | 128 | u32 | `rng_flags` | Bit 0 (`VDSO_RNG_READY`) indicates a seeded pool. Reserved bits read zero. |
@@ -1458,10 +1458,10 @@ major.
 <!-- abi-gen-slots: freeze -->
 | Surface | Version | Where |
 |---|---|---|
-| syscall table, `SYS_INVOKE` ops | `ABI` 1.7, provisional | `abi::syscall_nr`, `abi::invoke` |
-| shared types | `ABI` 1.7, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
-| `cap` (register-wide handle word, non-negative return) | `ABI` 1.7, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
-| errors | `STATUS_VERSION` 1.6, frozen | `abi::error`, `abi::exit_note` |
+| syscall table, `SYS_INVOKE` ops | `ABI` 1.8, provisional | `abi::syscall_nr`, `abi::invoke` |
+| shared types | `ABI` 1.8, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
+| `cap` (register-wide handle word, non-negative return) | `ABI` 1.8, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
+| errors | `STATUS_VERSION` 1.7, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.1, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
 | the ring-3 file system methods `Node.read`, `Node.write`, `Node.seek`, `Dir.readdir` | provisional | `azos_devif::fs` |
@@ -1479,7 +1479,7 @@ major.
 | decision records, full and compact | 1.1, 1.1 | `azos_decision::prov` |
 | node RPC frame | 2.3, provisional | `userspace/lib/rpc` |
 | e-stop frame | 1.0 | `azos_actuation::estop_ingress` |
-| package syscall and invoke ceiling | `ABI` 1.7, provisional | `abi::package` |
+| package syscall and invoke ceiling | `ABI` 1.8, provisional | `abi::package` |
 | package metadata canonical grammar | 1.5 | `azos_pkg::meta` |
 | package container, index, index body | 1.1, 1.0, 1.0 | `azos_pkg` |
 | OTA header, delta | 1.0, 1.0 | `azos_ota` |

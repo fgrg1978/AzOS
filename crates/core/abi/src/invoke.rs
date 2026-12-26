@@ -420,7 +420,8 @@ pub const fn join_words(lo: u64, hi: u64, bits: u32) -> u64 {
 /// (`ty::DOMAIN`, `READ`): that child, and only it, also after its Domain has
 /// ended. On [`DOMAIN_SELF`]: whichever child ended first, an adopted orphan
 /// included. `w0` how long to wait in nanoseconds (0: do not block;
-/// [`WAIT_FOREVER`]: no limit); `w1..w3` 0, else `Invalid`. Returns the
+/// [`WAIT_FOREVER`]: no limit); `w1` 0 or, on a child's handle,
+/// [`WAIT_SUBTREE`]; `w2..w3` 0, else `Invalid`. Returns the
 /// child's task id (a name that opens nothing) with its
 /// exit note in the first reply word (`exit_note::ExitNote`'s word);
 /// `TimedOut` when it (or every child) has not finished in time (with `w0` 0:
@@ -431,6 +432,11 @@ pub const fn join_words(lo: u64, hi: u64, bits: u32) -> u64 {
 pub const DOMAIN_WAIT: u16 = op(CapKind::Domain, CLASS_WAIT, 31);
 /// [`DOMAIN_WAIT`]'s `w0` and [`crate::syscall_nr::SYS_FUTEX_WAIT`]'s `a2`: wait with no time limit.
 pub const WAIT_FOREVER: u64 = u64::MAX;
+/// [`DOMAIN_WAIT`]'s `w1` on a child's handle: wait until the child and every Domain ever started beneath it have ended, those that
+/// outlived the one that started them too, then reap the child. Until then its exit note stays, so a wait that times out takes nothing.
+/// `TooDeep`, and nothing taken, when a Domain lives that has more ended ones above it than the kernel remembers, and the child may be
+/// one of them: a wait without this flag still reaps it. `CapStale` when the handle goes while the caller waits.
+pub const WAIT_SUBTREE: u64 = 1;
 /// Map the caller's per-task vDSO page read-only and return its address.
 pub const DOMAIN_VDSO_MAP: u16 = op(CapKind::Domain, CLASS_CTL, 33);
 /// Verify a signed module: `w0` the buffer, `w1` its length, `w2` the name,

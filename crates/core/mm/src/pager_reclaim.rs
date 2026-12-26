@@ -272,7 +272,11 @@ impl DomainReclaim<'_> {
         let ticket = TICKET.fetch_add(1, Ordering::Relaxed);
         RECLAIMING.fetch_add(1, Ordering::AcqRel);
         let mut split = None;
-        let taken = space.lock().and_then(|mut sp| Self::take_out_locked(&mut sp, root, va, ticket, &mut split));
+        // Asked under the space's lock: a page taken before a task pinned the Domain is out when the pinning task looks here.
+        let taken = space
+            .lock()
+            .filter(|_| !memobj::memobj_key_pins(self.key))
+            .and_then(|mut sp| Self::take_out_locked(&mut sp, root, va, ticket, &mut split));
         // The run the take split is shot down whether the take went through or not; it covers the victim, so one shootdown serves both. Until it returns a hart can still write the frame through a cached translation.
         let (from, len) = split.map_or((va, PAGE_SIZE), |(first, pages)| (first, pages * PAGE_SIZE));
         let Some((frame, original)) = taken else {

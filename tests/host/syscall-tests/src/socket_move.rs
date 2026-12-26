@@ -21,6 +21,7 @@ impl Drop for Scene {
             release_sockets_of(tid);
             cap_store::reset(tid);
             azos_sched::shim_set_exiting(tid, false);
+            azos_sched::shim_unbind_domain(tid);
         }
         azos_sched::set_current_user_pt(0);
     }
@@ -82,14 +83,30 @@ fn moved_socket_serves_its_receiver() {
     assert_eq!(azos_net::socket_owner(fd), None, "the receiver's close left the socket open");
 }
 
+/// A sweep asks whose the socket is: its new holder's Domain, and no longer the sender's.
+///
+/// **Canary (mutant `any-domain-owns-a-socket`).** The sender's sweep closes it.
+#[test]
+fn moved_socket_is_its_receivers() {
+    let _g = serial();
+    let _s = scene();
+    azos_sched::shim_bind_domain(A, 0x6531);
+    azos_sched::shim_bind_domain(B, 0x6532);
+    let (raw, fd) = socket_of(A);
+    let owns = |tid| (crate::ending::END.owns)(fd as u32, azos_sched::domain_of_tid(tid));
+    assert_eq!((owns(A), owns(B)), (true, false));
+    send(A, B, raw, false).expect("move");
+    assert_eq!((owns(A), owns(B)), (false, true));
+}
+
 /// **Canary** `socket-move-no-restamp-canary`: A's exit closes B's socket.
 #[test]
 fn moved_socket_leaves_its_sender() {
     let _g = serial();
     let _s = scene();
     let (raw, fd) = socket_of(A);
-    let leftover = grant(A, CapPerms::RW, fd);
     send(A, B, raw, false).expect("move");
+    let leftover = grant(A, CapPerms::RW, fd);
     as_task(A);
     assert_eq!(super::sys_close_typed(raw as u64), Status::CapStale.to_syscall_ret());
     assert_eq!(super::sys_close_typed(leftover as u64), 0, "the leftover handle is released");

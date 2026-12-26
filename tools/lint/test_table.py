@@ -298,6 +298,17 @@ def self_test():
     expect("no mark is refused", bad == [])
     expect("a typed command counts on the row's ISA only, its message as `bad`", empty.get(("user", "cmd:cp")) == ["good@x86"])
     expect("a command answered with its complaint alone is not shown to work", empty.get(("user", "cmd:mv")) == ["good@arm"])
+
+    def shell(script, answer):
+        return planted(gate=GATE[:4] + ['ushell_row "sh: tools (arm)" arm qemu PASS "%s" 30 "%s"' % (script, answer), ""] + GATE[6:])[0]
+
+    for script, answer in (("mv gone b", "sh: gone: no such file"), ("mv gone b", "sh: /fat/gone: no such file"),
+                           ("mv a >/ro/b", "sh: /ro/b: cannot open for writing")):
+        cell = shell(script, answer).get(("user", "cmd:mv"), [])
+        expect(f"a command answered with the shell's complaint about its file is not shown to work: {answer}",
+               "good@arm" in cell and "bad" not in cell)
+    expect("the shell's complaint about another command's file leaves a use good",
+           "good@arm" not in shell("mv a b; cp gone c", "sh: gone: no such file").get(("user", "cmd:mv"), []))
     expect("a row's mark covers a service", ("user", "svc:logd") not in empty)
 
     def without(old, new=""):

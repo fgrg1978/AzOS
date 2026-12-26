@@ -139,6 +139,15 @@ class Tier(unittest.TestCase):
                 self.assertIn(key, rows)
         self.assertLess(TEMPLATE.index("\npar_drain\nif [ "), TEMPLATE.index("#@slot core_tier_rows_ran"))
 
+    def test_the_whole_desktop_and_server_boot_on_every_isa(self):
+        lines = core_rows.table(core_rows.ROWS, 4)
+        for isa in core_rows.ISAS:
+            for preset in ("desktop", "server"):
+                self.assertIn(f"preset boot: {preset} {isa}", core_rows.rows_of(isa, lines))
+                without = [line for line in lines if line[:2] != [preset, isa]]
+                self.assertTrue(any(p.startswith(f"{preset} on {isa}: no line")
+                                    for p in core_rows.row_problems(without, {line[2] for line in lines})))
+
     def test_a_skipped_row_turns_the_tier_red(self):
         keys = core_rows.rows_of("aarch64", core_rows.table(core_rows.ROWS, 4))
         with tempfile.TemporaryDirectory() as d:

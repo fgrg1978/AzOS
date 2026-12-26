@@ -4,7 +4,7 @@
 use azos_abi::call_error::{is_error_word, TableError};
 use azos_abi::cap::{
     rights::{Has, Rights},
-    targets::{Domain, Endpoint, Launch, Swap},
+    targets::{Endpoint, Launch, Swap},
     Cap, CapPerms, CapRef, CapTarget,
 };
 use azos_abi::error::Status;
@@ -154,8 +154,10 @@ pub fn narrow<T: CapTarget>(cap: CapRef<'_, T>, rights: CapPerms, classes: u16, 
 
 /// The types whose handle the kernel copies. Any other reaches another process in a message.
 pub trait Copied: CapTarget {}
-impl Copied for Endpoint {}
-impl Copied for Domain {}
+macro_rules! copied {
+    ($($t:ident)*) => { $(impl Copied for azos_abi::cap::targets::$t {})* };
+}
+copied!(Endpoint Domain Shm File Socket NetListener NetStream NetDatagram);
 
 /// A copy of `cap` with the rights `N` states and no other. `N` within `R`, or it does not build. The source needs `DUP`, and an
 /// endpoint has to be its server's own, without a badge (`Cap(MissingPerms)`).

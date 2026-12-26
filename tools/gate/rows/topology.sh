@@ -2056,7 +2056,9 @@ gate_rows_x86_key_set_boot_row() {
 
 # gate-slot: asym_y_without_energy_x86 20
 gate_rows_asym_y_with_a_topology_model_x86() {
-    par "asym y with a topology model (x86)" asym_x86_row "asym y with a topology model (x86)" y "" "" "$ASYM_X86_NO_MODEL" "energy-smoke"
+    # A topology's model stands before CPUID's, and the core classes still come from CPUID.
+    par "asym y with a topology model (x86)" asym_x86_row "asym y with a topology model (x86)" y "" "energy-topology-model" "$ASYM_X86_NO_MODEL
+^\[ENERGY\] mode=performance model=topology domains=2 opps=4 "
 } # gate rows
 
 # gate-slot: config_authority_row 10

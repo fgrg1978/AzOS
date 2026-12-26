@@ -14,6 +14,9 @@ clean but a console file was gone (the row removed it before its verdict: not
 judged), 2 on a usage or allowlist error. With --keep the first dirty console is copied there: the
 row removes its own log right after its verdict.
 
+A line of REGFILE is a console file, a tab and the CPUs QEMU gave the machine. A kernel that started its scheduler with
+fewer online, or did not say how many, is a finding too (`few-cpus`): the kernel itself warns only about a CPU it knows of.
+
 The console has no level tag: a warning is a line saying so, in the words the
 kernel uses (CLASSES). The allowlist, tools/gate/console_allow.tsv, has four
 tab-separated columns: a regex the row's label must match entirely (`.*` for
@@ -40,6 +43,7 @@ CLASSES = (
     ("bail-out", r"Bail out!"),
     ("self-test-failed", r"^\[[A-Z][A-Z0-9_-]*\] .*(\bFAILED\b|selftest error)"),
     ("fast", r"\[FAST\] "),
+    ("few-cpus", r"(?!)"),  # no line of its own: `short_of_cpus`
 )
 # `fast`: a kernel that does not check the digests of programs (tools/gate/ci/fast.sh). No allowlist line excuses it, and
 # only a fast repeat may boot it.
@@ -65,6 +69,11 @@ NOT_WARNINGS = (
 )
 CLASS_RE = {n: re.compile(r) for n, r in CLASSES}
 NOT_RE = [(n, re.compile(r)) for n, r in NOT_WARNINGS]
+# Anchored: a guest's console lines follow `[vm0] `.
+ONLINE = re.compile(r"^\[SMP\] (\d+) CPU\(s\) online\r?$", re.M)
+CEILING = re.compile(r"^\[SMP\] CPUs from .*, NR_CPUS (\d+)\)\r?$", re.M)
+SCHEDULER = re.compile(r"^\[SCHED\] Starting scheduler on boot CPU", re.M)
+DEGRADED = re.compile(r"^\[SMP\] WARNING: only \d+/\d+ ", re.M)
 DEFAULT_ALLOW = os.path.join(os.path.dirname(os.path.abspath(__file__)), "console_allow.tsv")
 
 
@@ -114,12 +123,28 @@ def judge_text(text, row, allow):
     return bad, ok, n
 
 
+def short_of_cpus(text, given):
+    """Why the console shows a boot on another count of CPUs than one of `given`, or None. The class `warn` has the boots
+    that said it themselves, and a kernel built for fewer CPUs than the machine has runs on what it was built for."""
+    text = text.replace("\0", "")
+    online = [int(n) for n in ONLINE.findall(text)]
+    if not given or DEGRADED.search(text):
+        return None
+    if not online:
+        return "the scheduler started and no line says how many CPUs are online" if SCHEDULER.search(text) else None
+    ceiling = min([int(n) for n in CEILING.findall(text)] or [max(given)])
+    want = {min(n, ceiling) for n in given}
+    wrong = [n for n in online if n not in want]
+    return f"{wrong[0]} of {max(want)} CPUs online" if wrong else None
+
+
 def judge(reg, row, allow_path, keep=None):
     allow = read_allow(allow_path)
-    paths = []
-    for p in open(reg, encoding="utf-8").read().splitlines():
-        if p and p not in paths:
-            paths.append(p)
+    paths = {}
+    for line in open(reg, encoding="utf-8").read().splitlines():
+        p, _, cpus = line.partition("\t")
+        if p:
+            paths.setdefault(p, set()).update([int(cpus)] if cpus else [])
     dirty = gone = 0
     for p in paths:
         try:
@@ -129,6 +154,9 @@ def judge(reg, row, allow_path, keep=None):
             gone += 1
             continue
         bad, _, n = judge_text(text, row, allow)
+        why = short_of_cpus(text, paths[p])
+        if why and not any(r.fullmatch(row) and c in ("*", "few-cpus") and t.search(why) for r, c, t, _ in allow):
+            bad.append(("few-cpus", why))
         if not bad:
             continue
         dirty += 1

@@ -81,9 +81,18 @@ fn a_package_signed_by_another_author_is_refused() {
     let p = Package::parse(&bytes).unwrap();
     assert!(p.alg().unwrap().verify(p.key, &p.message(), p.sig));
     assert_eq!(install(&bytes, &d), Err(Refusal::UnknownSigner));
-    // An empty signer list admits nobody.
+}
+
+/// A device whose topology names no signer installs nothing, and that is what it says: not that this signer is the wrong one.
+#[test]
+fn device_without_signers_says_so() {
     let none = Device0::with_signers("");
-    assert_eq!(install(&build(&Spec::acme(), &author()), &none), Err(Refusal::UnknownSigner));
+    for signer in [author(), stranger()] {
+        let refused = install(&build(&Spec::acme(), &signer), &none).unwrap_err();
+        assert_eq!(refused, Refusal::NoSigner);
+        assert!(azos_packages::StepName(refused.code()).to_string().starts_with("no signer ("));
+    }
+    assert_eq!(azos_packages::step_name(Refusal::UnknownSigner.code()), "signer");
 }
 
 /// The algorithm id is inside the signed message. Only Ed25519 is accepted, even when ML-DSA-65 or SLH-DSA sizes fit.

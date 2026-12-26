@@ -823,11 +823,11 @@ pub(super) fn derive_files(image: &str, lang: Lang, files: &[(&str, &str)]) -> (
                 }
                 continue;
             }
-            // `sys::Lock<T>` (libsys lock.rs): a type, but its `lock` yields
-            // while another thread holds it, so a program that has one
-            // issues what `yield_now` does.
-            if qualified && id == "Lock" {
-                for s in closure(&fns, "yield_now") {
+            // `sys::Lock<T>` and `sys::Parked` (libsys lock.rs): types, but a
+            // contended lock sleeps on its word, rests when the program is
+            // asked to stop, and wakes who sleeps.
+            if qualified && matches!(id, "Lock" | "Parked") {
+                for s in ["futex::wait", "futex::wake", "sleep"].iter().flat_map(|f| closure(&fns, f)) {
                     out.insert(*nrs.get(&s).unwrap_or_else(|| panic!("libsys issues {s}, which syscall_nr.rs does not define")));
                 }
                 continue;

@@ -25,7 +25,7 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("ipc-resume-stale") {
         azos_sched::scheduler::canary_ipc_resume_stale();
     }
-    // Runtime canary: the precedence test's class walk runs backwards (idle > fair > RT > DL > stop).
+    // Runtime canary: the class walk of the precedence tests runs backwards, the live pick of one CPU among them.
     if canary!("sched-class-invert") {
         azos_sched::scheduler::classes::canary_invert_precedence();
     }

@@ -92,6 +92,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402,F401
 import out_dir  # noqa: E402
 import step_timeout  # noqa: E402
+import table_cell  # noqa: E402
 
 REAL = os.environ.get("CI_REAL_CARGO", "cargo")
 ACC = os.environ.get("CI_BUILD_ACC", "")
@@ -260,6 +261,21 @@ def route_cell(tokens):
             os.environ["KCONFIG_CONFIG"] = pairs[cfg]
 
 
+def table_of_own_cell(argv, asked, routed):
+    """A kernel is built with the table of the programs its row boots (table_cell.py). A row makes them from the
+    configuration it asks for (`asked`), before that or its own shell routes the build to another cell (`routed`)."""
+    if "build" not in argv[:2] or not kernel_call(argv):
+        return
+    table = table_cell.of_kernel(argv, os.path.join(out_dir.out_root(os.getcwd()), "build"))
+    pairs = [p.split("=", 1) for t in ("CI_ROBOT_KCONFIG", "CI_LX_KCONFIG") for p in os.environ.get(t, "").split(";") if "=" in p]
+    t0 = time.time()
+    said = table and table_cell.ensure(table, [asked, routed] + [src for src, cell in pairs if cell in (asked, routed)],
+                                       ["CARGO=" + os.path.abspath(__file__)] if UCACHE else [])
+    if said:
+        sys.stderr.write("  [table] %s\n" % said)
+        log(time.time() - t0, "table", ["make", table])
+
+
 FAST_HOOK = "image-digest-skip-canary"
 
 
@@ -288,7 +304,9 @@ def with_kconfig_features(argv):
             sys.exit(2)
         return argv
     named, argv = take_features(argv)
+    asked = os.environ.get("KCONFIG_CONFIG")
     route_cell(toks)
+    routed = os.environ.get("KCONFIG_CONFIG")
     top = git(["rev-parse", "--show-toplevel"], os.getcwd()).decode().strip()
     cfg = os.environ.get("KCONFIG_CONFIG") or os.path.join(top, ".config")
     # A kernel built without its Kconfig features does not compile (or, worse,
@@ -330,10 +348,10 @@ def with_kconfig_features(argv):
         sys.exit(2)
     if os.environ.get("CI_FAST") == "1":
         feats = ["--features", fast_features(feats[1] if feats else "")]
-    if "--" in argv:
-        at = argv.index("--")
-        return argv[:at] + feats + argv[at:]
-    return argv + feats
+    at = argv.index("--") if "--" in argv else len(argv)
+    argv = argv[:at] + feats + argv[at:]
+    table_of_own_cell(argv, asked, routed)
+    return argv
 
 
 def tree_env_names(top, state):

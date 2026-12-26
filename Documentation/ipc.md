@@ -145,9 +145,11 @@ endpoint is an ordinary one. A member is woken out of its accept, takes no call,
 `SYS_IPC_ACCEPT` answers `Revoked` once, also when it polls. A join whose capability clears while it completes is undone the same
 way. The owner needs no serve capability. The root capability of an endpoint
 (the one its creator holds, `READ` and `DUP`) is the only unmasked capability
-that may derive a copy whose mask names the serve class. A capability that
-expires stops a join at its next use; a member it made stays until a slot
-clears.
+that may derive a copy whose mask names the serve class. A capability that reaches
+its deadline ends the group in the same way, used or not, unless the table holds another
+one that lasts longer. The kernel's capability sweeping task is woken for the first
+deadline and does it, so the end comes as late as that task waits for a CPU
+(it runs outside the real-time set where there is one).
 
 A server can bind an endpoint it serves to an event port with
 `PORT_SRC_ENDPOINT` to be told when no sender capability is left ([Event ports](#event-ports)).
@@ -796,9 +798,14 @@ the waiter that sleeps when its owner exits wakes owning the word with the bit
 set, with no list to register; so is a name of a slot another thread took
 since. A name the process never issued, or one only another process's thread
 holds, answers `CapStale` unless the word carries `FUTEX_OWNER_DIED`; the
-answer never depends on another process. The bit is a mark and the new owner
-repairs the state the lock protects: `PiLock::lock` returns `Ok` on a takeover,
-`PiLock::owner_died` tells, and the owner's unlock clears the bit. Ring 3 never builds a name: the kernel writes the caller's
+answer never depends on another process. `PiLock::lock` returns `Ok` on a
+takeover and `PiLock::owner_died` tells. The new owner repairs the state the
+lock protects and clears the bit with `PiLock::mark_consistent`. If it unlocks
+with the bit set, nobody can trust that state: the word becomes
+`0x7FFF_FFFF`, a name no thread is given with the bit, and every sleeper and
+every later lock answers `NotRecoverable`. The sleepers are woken one by one,
+each by the one before it, so the unlock costs the same with any number of
+them. Ring 3 never builds a name: the kernel writes the caller's
 when it takes a free word for it, so a thread learns its own with one trylock on
 a word of its own (`azos_libsys::pi::PiSelf::learn`). `azos_libsys::pi::PiLock`
 then takes and lets go of a free word with a compare-exchange and enters the
@@ -1127,7 +1134,7 @@ submission), `result` i32 at 8 (bytes, or a negative code), `flags` u32 at 12:
 | Opcode | Value | Meaning |
 |---|---:|---|
 | `OP_NOP` | 0 | completes with 0 |
-| `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` with the bytes taken: a stream takes up to the connection's MSS, a datagram longer than the link carries is refused (`-1`), never cut |
+| `OP_NET_SEND` | 8 | queue a send on a socket handle (`WRITE`); completes `CQE_F_QUEUED` with the bytes taken: a stream takes up to the connection's MSS, a datagram longer than the link carries is refused (`MessageTooLong`), never cut |
 | `OP_NET_RECV` | 9 | receive from a socket handle (`READ`) without waiting: the byte count, `Again` with nothing queued on a datagram socket (`0` there is an empty datagram; on a stream `0` is nothing queued), `-1` for a socket that cannot receive, `Invalid` for a zero-length window, `Eof` once a stream has ended |
 | `OP_BUF_REGISTER` | 10 | (Kconfig `IORING_REGBUFS`, else `Unsupported`) pin a range of a `MemObj` this task maps as registered buffer `reg`: `param0` a `Cap<Shm>` handle (`READ \| WRITE \| MAP`), `param1` the byte offset, `param2` the length |
 | `OP_BUF_UNREGISTER` | 11 | give back the pin of registered buffer `reg` |

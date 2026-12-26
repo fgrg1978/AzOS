@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-// Energy-aware placement on the installed model of an asymmetric DTB (two clusters, an OPP table each).
-// The gate rows `asym eas ...` boot it; elsewhere these skip. Logic only: QEMU's CPUs do not differ in speed or power.
+// Energy-aware placement on the installed model of a machine with two kinds of CPU: an asymmetric DTB's (two clusters, an OPP
+// table each; the gate rows `asym eas ...`), CPUID's or a topology's (`asym y ... (x86)`). Each row names the source its boot
+// must print. Elsewhere these skip. Logic only: QEMU's CPUs do not differ in speed or power.
 // Canary `eas-place-ignores-model`: the placement keeps the CPU the task last ran on.
 
 use azos_ktest::skip;
@@ -30,14 +31,14 @@ fn differing() -> Result<(), &'static str> {
     }
 }
 
-/// The model must be the DTB's, both clusters in it: a machine without one fails, it does not skip.
+/// Both kinds of CPU in the installed model: a machine without a model fails, it does not skip.
 fn model_installed() -> Result<(), &'static str> {
     let m = energy::model();
-    if !m.is_present() || m.source != azos_energy::ModelSource::Dtb {
-        return Err("the DTB's energy model was not installed");
+    if !m.is_present() {
+        return Err("no energy model was installed");
     }
     if m.domains().len() != 2 || !m.is_asymmetric() {
-        return Err("the installed model does not describe two clusters of different capacity");
+        return Err("the installed model does not describe two groups of CPUs of different capacity");
     }
     Ok(())
 }

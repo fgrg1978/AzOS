@@ -13,7 +13,7 @@ compile_error!("stdrt time: no counter read for this ISA: a new ISA names its `c
 use crate::pure::rdtime_is_native;
 use crate::sys::{invoke_values, syscall6};
 use azos_abi::invoke as inv;
-use azos_abi::syscall_nr::{SYS_SLEEP_UNTIL, SYS_YIELD};
+use azos_abi::syscall_nr::{SLEEP_RELATIVE, SYS_SLEEP_UNTIL, SYS_YIELD};
 use azos_abi::time::{counter_ticks, ClockError, ClockId, ClockOffsets, ClockRateWords, ClockWords, CounterWords};
 use azos_abi::vdso::{user_base, VDSO_CLOCK2_OFFSET, VDSO_CLOCK_WORDS_OFFSET, VDSO_COUNTER_BASE_OFFSET, VDSO_LAYOUT_VERSION_OFFSET};
 
@@ -143,9 +143,18 @@ pub fn real_now_ns() -> u64 {
 
 /// Block until the monotonic clock reaches `deadline_ns`. Returns at once if it already has.
 pub fn sleep_until(deadline_ns: u64) {
+    sleep(deadline_ns, 0);
+}
+
+fn sleep(ns: u64, flags: u64) {
     // SAFETY: a plain call; the result (slept, overrun, refused) changes
     // nothing the caller can do.
-    unsafe { syscall6(SYS_SLEEP_UNTIL, deadline_ns, 0, 0, 0, 0, 0) };
+    unsafe { syscall6(SYS_SLEEP_UNTIL, ns, flags, 0, 0, 0, 0) };
+}
+
+/// Sleep `ns` nanoseconds. A request to stop does not cut it short; a forced stop does.
+pub fn rest(ns: u64) {
+    sleep(ns, SLEEP_RELATIVE);
 }
 
 /// Yield the CPU.

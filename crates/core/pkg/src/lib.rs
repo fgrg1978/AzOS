@@ -58,6 +58,8 @@ pub enum Refusal {
     Algorithm(u16),
     /// The author's key is not one of the topology's signers.
     UnknownSigner,
+    /// The topology names no signer: the device installs no package, whoever signed it.
+    NoSigner,
     /// The signature does not verify.
     Signature,
     /// The metadata is malformed.
@@ -174,6 +176,7 @@ impl Refusal {
             Refusal::Container(_) => (Step::Container.number(), 0u64),
             Refusal::Algorithm(a) => (Step::Algorithm.number(), a as u64),
             Refusal::UnknownSigner => (Step::UnknownSigner.number(), 0),
+            Refusal::NoSigner => (Step::UnknownSigner.number(), 1),
             Refusal::Signature => (Step::Signature.number(), 0),
             Refusal::Meta(_) => (Step::Meta.number(), 0),
             Refusal::Images(i) => (Step::Images.number(), i as u64),
@@ -201,6 +204,7 @@ impl Refusal {
             Refusal::Boot(apply::BootWhy::Binding) => (Step::Volume.number(), 4),
             Refusal::Boot(apply::BootWhy::NoVolume) => (Step::Volume.number(), 5),
             Refusal::Boot(apply::BootWhy::Fewer) => (Step::Volume.number(), 6),
+            Refusal::Boot(apply::BootWhy::NotUndone) => (Step::Volume.number(), 7),
             Refusal::Index(w) => (Step::Index.number(), w as u64),
             Refusal::Upgrade(w) => (Step::Upgrade.number(), w as u64),
             Refusal::FloorQuota(q) => (Step::FloorQuota.number(), q as u64),

@@ -664,6 +664,14 @@ fn run_validations(cfg: &ConfigMap) {
         }
     }
 
+    if let (Some(groups), Some(mine)) = (get_u64(cfg, "FILE_LEASE_GROUPS"), get_u64(cfg, "FILE_LEASE_DOMAIN_GROUPS")) {
+        let kept = groups * get_u64_required(cfg, "FILE_LEASE_RESERVE_PCT") / 100;
+        if mine > max_caps_per_task || mine > groups - kept {
+            panic!("validation FAIL: FILE_LEASE_DOMAIN_GROUPS ({mine}) must be at most MAX_CAPS_PER_TASK ({max_caps_per_task}) \
+                    and at most the groups outside the reserve ({} of {groups}).", groups - kept);
+        }
+    }
+
     let sizing = get_bool(cfg, "TCP_SIZING");
     let sizing_key = |k: &str| if sizing { Some(get_u64_required(cfg, k)) } else { get_u64(cfg, k) };
     if let Some(per) = sizing_key("TCP_SIZING_PER_ISQRT") {

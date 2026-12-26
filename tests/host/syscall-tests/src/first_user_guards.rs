@@ -580,6 +580,22 @@ fn failed_tpm_is_not_no_tpm() {
     tidy();
 }
 
+/// Mutants `ssh-key-silent-unrecorded`, `ssh-key-late-count-unrecorded`.
+#[test]
+fn lost_count_is_recorded() {
+    use crate::first_user::count_verdict;
+    use azos_decision::Verdict;
+    for (said, tries, recorded) in [
+        (Changes::Silent, 1, Some(Verdict::Refuse)),
+        (Changes::Silent, 3, Some(Verdict::Refuse)),
+        (Changes::Counted(4), 1, None),
+        (Changes::Counted(4), 2, Some(Verdict::Admit)),
+        (Changes::NoTpm, 1, None),
+    ] {
+        assert_eq!(count_verdict(said, tries), recorded, "{said:?} after {tries}");
+    }
+}
+
 /// **A key that changes while a login is being kept, after [`crate::login_proof::end_user`] looked, leaves no session and no grant.**
 ///
 /// Mutants `ssh-key-session-not-looked-at-again`, `ssh-key-grant-not-looked-at-again`.

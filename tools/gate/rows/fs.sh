@@ -1738,7 +1738,8 @@ gate_rows_vdso_write_window_masked() {
 
 # gate-slot: userspace_syscall_latency 10
 gate_rows_userspace_syscall_latency() {
-    par_row qemu_run "userspace: syscall latency" "LATBENCH] DONE" 180 \
+    # latbench times calls on the wheel and the IMU, which only a robot topology grants.
+    par "userspace: syscall latency" kq "qemu,use-robot" "userspace: syscall latency" "LATBENCH] DONE" 180 \
         -smp 4 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-latbench.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0
@@ -1746,7 +1747,7 @@ gate_rows_userspace_syscall_latency() {
 
 # gate-slot: userspace_1_hart_smp_1 10
 gate_rows_userspace_1_hart_smp_1() {
-    par_row qemu_run "userspace: 1 hart (-smp 1)" "LATBENCH] DONE" 180 \
+    par "userspace: 1 hart (-smp 1)" kq "qemu,use-robot" "userspace: 1 hart (-smp 1)" "LATBENCH] DONE" 180 \
         -smp 1 -global virtio-mmio.force-legacy=false \
         -drive file=$AZOS_OUT/build/disk-latbench.img,if=none,format=raw,id=hd0 \
         -device virtio-blk-device,drive=hd0

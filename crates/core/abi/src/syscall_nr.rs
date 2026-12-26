@@ -301,10 +301,13 @@ pub const SYS_CAP_CLOSE: u64 = 2;
 ///
 /// The copy is never wider: `CapPerms` for a right, or for a class of 10..=15
 /// the source does not hold; `Invalid` for a bit past the classes or a badge on
-/// a kind that has none. A kind whose copies this kernel does not mint is
-/// `CapKind`: it mints them of endpoints and of Domains (`cap::ty::DOMAIN`). The
-/// others end their object when a handle is closed, so a second handle in one
-/// table would end it under the first; they are shared by message.
+/// a kind that has none. It mints copies of endpoints, Domains, memory objects,
+/// sockets and open files; any other kind is `CapKind`, a directory included
+/// (`NODE_SUBDIR` narrows one). A copy of a file has a descriptor of its own
+/// (`TableFull` with none left) on the same open file, so it closes and moves by
+/// itself. A socket and a memory object stay until the caller's last handle on them
+/// is closed, and none of its handles moves while it has another (`CapPerms`): a
+/// memory object is lent by a DUP entry. A copy closes past its deadline too, whatever classes it has.
 ///
 /// Foundational case 1 (authority: a child capability enters the warrant tree).
 pub const SYS_CAP_DERIVE: u64 = 3;
@@ -703,7 +706,8 @@ pub const SYS_MO_CREATE: u64 = 14;
 /// page of the range unmapped, `Invalid` with `EXACT` or under three pages; any
 /// other bit `Invalid`). Returns
 /// the address, `Quota` when the Domain's page budget has no room for the whole
-/// range, or `-1`.
+/// range, `Invalid` for no length, or `NoMemory` for more than one map may take or
+/// when no address or frame is left.
 ///
 /// With `MapFlags::EXACT`: exactly at `a1`, inside the module window of the
 /// caller's kind of module host (set by Kconfig), while the caller's process
@@ -726,11 +730,12 @@ pub const SYS_MO_MAP: u64 = 15;
 /// when no task holds one. Requires `READ`. The cap **is revoked** by the same
 /// call, so the references go with it; one that a failed [`SYS_MO_MAP`] kept
 /// stays until the caller exits. `BadHandle` when the caller holds no reference.
+/// With another usable handle on the region the caller loses this one alone: the mapping stays while the others cover it.
 ///
 /// **Anonymous memory** (`a0` 0): `a1` the address, `a2` the length of the
 /// range to unmap (rounded up to a page, in the user half, at most
 /// `azos_mm::pager::MAX_MAP_BYTES`). `Invalid` for an address that is not
-/// page-aligned, `-1` for another range it refuses. A loan ([`SHM_MAP_LOAN`]) ends here,
+/// page-aligned or another range it refuses. A loan ([`SHM_MAP_LOAN`]) ends here,
 /// whole: its mapping, its page and every reference the caller holds on the object.
 ///
 /// A handle that is not memory is `CapKind`.
@@ -1334,7 +1339,7 @@ pub const PORT_EVENT_OBJECT: u8 = 12;
 /// mille. Queued together with the "some" event when either share moved.
 pub const PORT_EVENT_PRESSURE_FULL: u8 = 13;
 
-/// Like [`PORT_EVENT_PRESSURE`], for the share of the busy time of the window
+/// Like [`PORT_EVENT_PRESSURE`], for the share of the wall-clock time of the window
 /// in which a task of the Domain waited for a CPU ("some"), in per mille. The
 /// level changes with hysteresis; reported with Kconfig `SCHED_PSI`.
 pub const PORT_EVENT_PRESSURE_CPU: u8 = 14;
@@ -1444,7 +1449,8 @@ pub fn port_event_decode(b: &[u8; PORT_WAIT_EVENT_BYTES]) -> PortEventInfo {
 /// 0 means it owns the PI word). Names are looked up in the caller's process
 /// only. PI returns add `CapStale` (a name never issued, unless the word has
 /// `FUTEX_OWNER_DIED`), `Invalid` (a shared word, an unknown operation or
-/// flag), `Deadlock`, `Unsupported` (Kconfig `FUTEX_PI` off).
+/// flag), `Deadlock`, `Unsupported` (Kconfig `FUTEX_PI` off), and
+/// `NotRecoverable` (a native word let go with [`FUTEX_PI_OWNER_DIED`] set).
 ///
 /// Foundational case 2 (block/wake: sleeps on a word).
 pub const SYS_FUTEX_WAIT: u64 = 28;
@@ -1486,7 +1492,8 @@ pub const FUTEX_OP_PI_NAME: u64 = 2;
 pub const FUTEX_PI_FOREIGN: u32 = 1;
 /// The owner's name in a PI word: the low 30 bits.
 pub const FUTEX_PI_OWNER_MASK: u32 = 0x3FFF_FFFF;
-/// A PI word whose last owner ended holding it; the next owner's unlock clears it.
+/// A PI word whose last owner ended holding it. The next owner repairs what the lock guards and clears the bit in the
+/// word itself; a native word it unlocks with the bit set answers `NotRecoverable` from then on.
 pub const FUTEX_PI_OWNER_DIED: u32 = 0x4000_0000;
 /// A thread may sleep on the PI word: the owner's release enters the kernel.
 pub const FUTEX_PI_WAITERS: u32 = 0x8000_0000;

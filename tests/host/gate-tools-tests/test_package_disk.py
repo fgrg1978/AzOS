@@ -6,6 +6,7 @@ Run: python3 tests/host/gate-tools-tests/test_package_disk.py"""
 
 import os
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -88,6 +89,36 @@ class PackageDisk(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             self.assertEqual(self.make(work, "print-QEMU_MEDIUM", on=False), str(work / "system.img"))
+
+
+SYSTEM = (ROOT / "mk/system.mk").read_text()
+DEV = ("PKG_VOLUME", "BUILD_TYPE_DEV", "BOARD_QEMU", "TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN")
+
+
+def signed(*options):
+    """Does the system volume of this configuration carry the signed topology? The rules of mk/system.mk, by themselves."""
+    rules = re.findall(r"^topo_(?:required|packages|signed) = .*$", SYSTEM, re.M)
+    with tempfile.TemporaryDirectory() as d:
+        config = Path(d, "a.config")
+        config.write_text("".join(f"CONFIG_{o}=y\n" for o in options))
+        Path(d, "Makefile").write_text("\n".join(rules) + f"\nall:\n\t@echo '[$(call topo_signed,{config})]'\n")
+        env = {k: v for k, v in os.environ.items() if k not in ("MAKEFLAGS", "MAKELEVEL")}
+        said = subprocess.run(["make", "-s", "-C", d], env=env, capture_output=True, text=True, check=True)
+    return "[y]" in said.stdout.splitlines()
+
+
+class PackageSigner(unittest.TestCase):
+    """Packages are admitted against a signed topology only, so the disk that has their volume needs one."""
+
+    def test_a_development_disk_with_packages_has_the_signed_set(self):
+        self.assertTrue(signed(*DEV))
+        self.assertIn("\t$(if $(call topo_signed,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(call topo_bind,", SYSTEM)
+        self.assertIn("$(if $(call topo_signed,$(SYSTEM_KCONFIG_$(1))),$(call topo_image_hashes,$(1))", SYSTEM)
+
+    def test_no_other_disk_has_one_for_its_packages(self):
+        for without in DEV:
+            self.assertFalse(signed(*(o for o in DEV if o != without)), "without " + without)
+        self.assertTrue(signed("TOPOLOGY_SOURCE_SIGNED_REQUIRED"))
 
 
 if __name__ == "__main__":

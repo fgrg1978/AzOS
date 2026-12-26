@@ -7,7 +7,7 @@ use azos_abi::error::Status;
 use azos_abi::syscall_nr::{CAP_REVOKE_PENDING, STOP_LOANS_LEFT};
 use azos_abi::ushell::{stop_args_ok, StopReason, KILL_FORCE, KILL_SUBTREE, STOP_WITHDRAW};
 use azos_abi::invoke::{
-    CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_LABEL, DOMAIN_WAIT, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
+    CLASS_ADMIN, CLASS_CTL, DOMAIN_INFO, DOMAIN_LABEL, DOMAIN_WAIT, WAIT_SUBTREE, DOMAIN_INFO_F_SECURITY_BOUNDARY, DOMAIN_NARROW, DOMAIN_NARROW_NO_ENDPOINTS,
     DOMAIN_MEMORY, DOMAIN_NARROW_NO_PORTS, DOMAIN_TRIM, TRIM_WAIT_MS_MAX,
 };
 use azos_caps::cap::{targets, Cap, CapError};
@@ -82,9 +82,11 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
     if cfg!(feature = "wait-needs-domain-cap-canary") && !azos_limits::DOMAIN_CAP {
         return Status::Unsupported.to_syscall_ret();
     }
-    if c.w[1..4].iter().any(|&x| x != 0) {
+    if c.w[1] & !WAIT_SUBTREE != 0 || c.w[2..4].iter().any(|&x| x != 0) {
         return Status::Invalid.to_syscall_ret();
     }
+    let subtree = c.w[1] & WAIT_SUBTREE != 0;
+    let mut refused = None;
     let key = match resolve_end(c.tid, c.word, CapPerms::READ, c.op) {
         Ok(k) => k,
         Err(e) => return e,
@@ -93,7 +95,24 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
         if cfg!(feature = "wait-any-domain-canary") {
             return azos_sched::take_exit_note(me).ok_or(azos_sched::WaitpidMiss::NotYet);
         }
-        azos_sched::take_exit_note_of_domain(me, key)
+        // The child's notice stays until all beneath it ended, so a wait that is given up has taken nothing. The last to end has often
+        // been adopted by another process, whose child it then is: the bound of the sleep finds that end, not a wake.
+        let beneath = if subtree { domain::beneath(key) } else { domain::Beneath::Ended };
+        // When the generations of the key's place start over the handles go first and then what the lines keep of it: with the handle
+        // gone, that nothing is found says nothing.
+        if !still_held(c.tid, c.word) {
+            refused = Some(Status::CapStale);
+            return Err(azos_sched::WaitpidMiss::NotOurs);
+        }
+        match beneath {
+            domain::Beneath::Ended => azos_sched::take_exit_note_of_domain(me, key),
+            domain::Beneath::Live if azos_sched::has_child_of_domain(me, key) => Err(azos_sched::WaitpidMiss::NotYet),
+            domain::Beneath::Live => Err(azos_sched::WaitpidMiss::NotOurs),
+            domain::Beneath::Untold => {
+                refused = azos_sched::has_child_of_domain(me, key).then_some(Status::TooDeep);
+                Err(azos_sched::WaitpidMiss::NotOurs)
+            }
+        }
     });
     match taken {
         Ok((child, code)) => {
@@ -101,8 +120,14 @@ pub(crate) fn wait(c: &mut Call) -> i64 {
             c.nrep = 1;
             i64::from(child)
         }
-        Err(e) => e,
+        Err(e) => refused.map_or(e, |s| s.to_syscall_ret()),
     }
+}
+
+/// Is `raw` still a handle of `tid`, and not taken back? One past its deadline is, and none of its quota is charged.
+fn still_held(tid: u32, raw: u64) -> bool {
+    let held = |h| azos_caps::cap_store::read_table(tid, |t| t.peek_raw(h).is_some() && !t.taken_back(h)).unwrap_or(false);
+    crate::caps::peek_handle(tid, raw).is_some_and(held)
 }
 
 /// The supervisor hook checks the caller spawned it. Canary `give-up-by-tid-canary`: the word is the dead child's task id.

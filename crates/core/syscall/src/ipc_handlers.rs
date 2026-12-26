@@ -1254,15 +1254,21 @@ pub fn sys_shm_restore_typed(cap_raw: u64) -> i64 {
 
 /// A task has just become real-time (`SYS_SCHEDCTL` class or priority, already
 /// in force, so a storm finds the process pinned): every swappable object it
-/// holds has its pages brought back, and the change is undone by the caller if
-/// one cannot be (recorded as `pin-restore`).
+/// holds and its private memory have their pages brought back, and the change is
+/// undone by the caller if one cannot be (recorded as `pin-restore`).
 ///
 /// Canary `swap-class-change-no-restore-canary`: nothing is brought back.
 pub(crate) fn restore_before_pinning(tid: u32) -> Result<(), i64> {
     if cfg!(feature = "swap-class-change-no-restore-canary") {
         return Ok(());
     }
-    pager::restore_objects_of(azos_sched::group::proc_tid(tid)).map_err(|e| refused_pin_restore(tid, 0, PinSite::ClassChange, e))
+    bring_pages_back(tid).map_err(|e| refused_pin_restore(tid, 0, PinSite::ClassChange, e))
+}
+
+/// The pages that the running process's objects and its private memory have out.
+pub(crate) fn bring_pages_back(tid: u32) -> azos_common::error::KResult<()> {
+    pager::restore_objects_of(azos_sched::group::proc_tid(tid))?;
+    azos_sched::current_aspace().map_or(Ok(()), pager::restore_private)
 }
 
 fn refused_pin_restore(tid: u32, object: u64, site: PinSite, e: azos_common::error::KernelError) -> i64 {
@@ -1424,6 +1430,9 @@ fn map_acquired(tid: u32, r: u32, page_count: usize, (writable, max_write): (boo
 /// failed 574 pinned, which may guard a partial mapping: it stays until exit.
 /// A task that holds no reference answers `BadHandle`, and loses the capability.
 ///
+/// With another usable handle on the region in the same table this is a close ([`sys_shm_close_typed`]): the mapping, the references
+/// and the pipe ends stay as far as the other handles cover them.
+///
 /// **The mapping goes first**, the order `SYS_IPC_UNSHARE` enforces: a
 /// reference is never dropped while the dropper still has PTEs into the region.
 /// Before handles were generation-stamped this call unmapped nothing, so a task that had mapped
@@ -1444,19 +1453,20 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
     let cap: Cap<Shm> = Cap::from_raw(crate::caps::handle_or_return!(cap_raw));
     // The process owns and holds it, not the thread.
     let tid = azos_sched::current_proc_tid();
-    // Letting go of the region lets go of any pipe end still held on it (its
-    // peers may be woken, so this is outside the table's hold).
-    if let Some(r) = cap_store::with_table(tid, |table| table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).ok()).flatten() {
-        memobj::memobj_pipe_drop_all_ref(tid, r);
-    }
+    // The region, and whether another handle names it: asked in each hold that takes something from it.
+    let named = |table: &azos_caps::cap::CapTable| {
+        let r = table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL))?;
+        Ok::<_, azos_caps::cap::CapError>((r, table.named_beside(cap.raw().slot() as usize, ty::SHM, r)))
+    };
     // Before the booking is cleared: a record without one is any sibling's to reap, and its address any map's to take.
     let mm = azos_sched::group::mm_lock();
-    let mapping = cap_store::with_table(tid, |table| {
-        let r = table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).ok()?;
-        memobj::memobj_unmap_begin_ref(tid, r).ok().flatten().map(|m| (r, m))
+    let looked = cap_store::with_table(tid, |table| {
+        let (r, beside) = named(table).ok()?;
+        let mapping = if beside { None } else { memobj::memobj_unmap_begin_ref(tid, r).ok().flatten() };
+        Some((r, beside, mapping))
     })
     .flatten();
-    if let Some((r, (va, pages))) = mapping {
+    if let Some((r, _, Some((va, pages)))) = looked {
         #[cfg(test)]
         crate::file_lease::__run(&UNMAP_BEGUN);
         // The record goes with its leaves, shot down on every hart; then the
@@ -1470,11 +1480,19 @@ pub fn sys_shm_release_typed(cap_raw: u64) -> i64 {
         crate::handlers::mmap_unmapped(va, end);
     }
     drop(mm);
-    let released = cap_store::with_table(tid, |table| {
-        table.get_op(cap, CapPerms::READ, class_op(ty::SHM, CLASS_CTL)).map(|r| memobj::memobj_release_holder_ref(tid, r))
-    });
+    match looked {
+        Some((_, true, _)) => return close_shm_handle(tid, cap.raw()),
+        // Letting go of the region lets go of any pipe end still held on it (its
+        // peers may be woken, so this is outside the table's hold).
+        Some((r, false, _)) => memobj::memobj_pipe_drop_all_ref(tid, r),
+        None => {}
+    }
+    let released =
+        cap_store::with_table(tid, |table| named(table).map(|(r, beside)| (!beside).then(|| memobj::memobj_release_holder_ref(tid, r))));
     let released = match released {
-        Some(Ok(done)) => done,
+        Some(Ok(Some(done))) => done,
+        // A sibling thread copied the handle since the unmap: the region is the copy's.
+        Some(Ok(None)) => return close_shm_handle(tid, cap.raw()),
         Some(Err(e)) => return errno_for_memobj_err(e.into()),
         None => return Status::Invalid.to_syscall_ret(),
     };
@@ -1499,10 +1517,17 @@ pub fn __set_unmap_begun(f: Option<fn()>) {
 /// Canary `shm-close-unmaps-canary`: every close releases the object.
 pub(crate) fn sys_shm_close_typed(cap_raw: u64) -> i64 {
     let h = crate::caps::handle_or_return!(cap_raw);
+    let tid = azos_sched::current_proc_tid();
     if cfg!(feature = "shm-close-unmaps-canary") {
-        return sys_shm_release_typed(cap_raw);
+        if let Some((_, _, r)) = cap_store::with_table(tid, |t| t.peek_raw(h)).flatten() {
+            memobj::memobj_warrant_swept(r, azos_sched::tid_domain(tid).unwrap_or(tid));
+        }
     }
-    if cap_store::close(azos_sched::current_proc_tid(), h, ty::SHM).is_none() {
+    close_shm_handle(tid, h)
+}
+
+fn close_shm_handle(tid: u32, h: azos_abi::cap::CapHandle) -> i64 {
+    if cap_store::close(tid, h, ty::SHM).is_none() {
         return azos_abi::error::Status::CapStale.to_syscall_ret();
     }
     reap_stale_mappings();

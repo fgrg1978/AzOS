@@ -849,8 +849,8 @@ config SCHED_PSI
     help
       Each Domain counts how long some task of it was ready and not running
       ("some": one or more waited, not the sum of the waits), how long a task
-      of it ran, and how long it was ready or running (what the "some" share
-      is taken of). Each CPU keeps its own counts, in its own memory, and a
+      of it ran, and how long it was ready or running (what a CPU weighs in
+      the "some" share). Each CPU keeps its own counts, in its own memory, and a
       reader adds them up: the enqueue, the pick and the switch touch no line
       that two CPUs running one Domain share. A count changes under the queue
       lock the enqueue, the pick and the removal already hold, with interrupts
@@ -866,7 +866,8 @@ config SCHED_PSI
       Off: no cell, no clock read at the enqueue, the pick or the switch, and
       PORT_SRC_PRESSURE needs MM_RECLAIM_COMPRESS as before.
       Cost: 64 bytes per task slot (MAX_TASKS) on each CPU the machine has,
-      one clock read at an enqueue, a removal and a switch.
+      one clock read at an enqueue, a removal and a switch, and what the
+      kernel task last read of each cell.
 
 config SCHED_PSI_POLL_MS
     int "CPU pressure window (ms)"
@@ -877,15 +878,17 @@ config SCHED_PSI_POLL_MS
       between two looks, and a level changes at most once per window.
 
 config SCHED_PSI_WARN_PERMILLE
-    int "CPU pressure warning mark (per mille of the Domain's busy time)"
+    int "CPU pressure warning mark (per mille of the window)"
     range 1 1000
     default 100
     help
-      The share of the time a Domain was ready or running during which some
-      of its tasks waited for a CPU, from which the level is warning.
+      The share of the wall-clock time between two looks during which some
+      task of a Domain waited for a CPU, from which the level is warning. Over
+      several CPUs it is the mean of the share on each, weighted by the time
+      the Domain used or waited for that CPU, as Linux's "some" is.
 
 config SCHED_PSI_CRIT_PERMILLE
-    int "CPU pressure critical mark (per mille of the Domain's busy time)"
+    int "CPU pressure critical mark (per mille of the window)"
     range 1 1000
     default 400
     help

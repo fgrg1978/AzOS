@@ -18,6 +18,21 @@ def option(args, names):
     return got
 
 
+def cpus(args):
+    """The CPUs a machine starts with: the last `-smp` (`4`, `cpus=4`, or the product of its topology), else the board's."""
+    value = option(args, ("-smp",))
+    if value is None:
+        return 4 if (option(args, ("-M", "-machine")) or "").split(",")[0] == "raspi3b" else 1
+    count, product = 0, 1
+    for prop in value.split(","):
+        name, sep, number = prop.partition("=")
+        if not sep or name == "cpus":
+            count = int(number or name)
+        elif name != "maxcpus":
+            product *= int(number)
+    return count or product
+
+
 def requested(own, launcher):
     """The gate-wide ACCEL as this launcher reads it.
 

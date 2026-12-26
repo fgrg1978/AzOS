@@ -77,6 +77,52 @@ fn no_frame_is_no_fault() {
     done(pt);
 }
 
+/// As the second page comes in the first one goes, and it goes again each time it comes back.
+fn lose_the_first() {
+    if (1..64).contains(&EVICTIONS.fetch_add(1, SeqCst)) {
+        azos_mm::vmm::unmap(azos_sched::current_user_pt(), EVICT.load(SeqCst));
+    }
+}
+
+/// A datagram that was taken off its socket and cannot be copied out is a `Fault`: any answer that asks for the call again would find
+/// nothing to read. The task has a stop pending, which ends the copy. The console's input goes by the same rule.
+#[test]
+fn taken_bytes_answer_fault() {
+    let _g = serial();
+    let _w = super::socket_window::Window::open();
+    let me = [10, 0, 2, 15];
+    let (pt, base) = (space(), reserve(6));
+    let made = |port| {
+        let fd = azos_net::socket_create_owned(azos_abi::net::SocketKind::UDP4, 1);
+        assert_eq!(azos_net::socket_bind(fd, &azos_net::socket::SockAddr::v4([0; 4], port)), 0);
+        fd
+    };
+    let (fd, from) = (made(7831), made(7832));
+    let lost = |first: usize, call: &dyn Fn() -> i64| {
+        assert_eq!(azos_net::socket::socket_sendto(from, b"data", &azos_net::socket::SockAddr::v4(me, 7831)), 4);
+        EVICT.store(first, SeqCst);
+        EVICTIONS.store(0, SeqCst);
+        super::name_lease_tests::stopping(true);
+        azos_mm::pager::shim_set_published_hook(Some(lose_the_first));
+        let r = call();
+        azos_mm::pager::shim_set_published_hook(None);
+        super::name_lease_tests::stopping(false);
+        assert_eq!(EVICTIONS.load(SeqCst), 3, "both pages were ready before the datagram was taken, and the copy lost the first");
+        assert_eq!(azos_net::socket_recv(fd, &mut [0; 8]), -(Status::Again as i32), "it is taken");
+        r
+    };
+    let fault = Status::Fault.to_syscall_ret();
+    let next_page = PAGE_SIZE as u64 + 8;
+    let (a, b) = (base, base + 2 * PAGE_SIZE);
+    assert_eq!(lost(a, &|| super::sys_recv_syscall(fd as u64, a as u64 + PAGE_SIZE as u64 - 8, 16, 0)), fault);
+    assert_eq!(lost(b, &|| super::sys_recvfrom_syscall(fd as u64, b as u64, 8, b as u64 + next_page)), fault);
+    done(pt);
+
+    let console = include_str!("../../../../crates/core/syscall/src/ushell.rs");
+    let taken = console.split_once("uart::rx_read(").expect("the console is read").1;
+    assert!(taken.split_once("break").unwrap().1.starts_with(" crate::handlers::after_effect(written)"));
+}
+
 static EVICT: AtomicUsize = AtomicUsize::new(0);
 static EVICTIONS: AtomicU32 = AtomicU32::new(0);
 

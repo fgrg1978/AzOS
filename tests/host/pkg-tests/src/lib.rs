@@ -36,6 +36,7 @@ mod fuzz_entry;
 mod index;
 mod loader_admit;
 mod python;
+mod refusal_table;
 mod rows_version;
 mod service;
 mod service_owner;

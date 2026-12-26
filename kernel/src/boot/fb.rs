@@ -106,7 +106,7 @@ fn discover(dtb_ptr: usize) -> Option<Found> {
 
 pub(crate) fn init(dtb_ptr: usize) {
     let Some(Found { source, info, over, ram }) = discover(dtb_ptr) else {
-        kprintln!("[FB] no framebuffer");
+        kwarn!("[FB] no framebuffer: this start has no screen");
         return;
     };
     if !info.usable() {

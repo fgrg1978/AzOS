@@ -524,7 +524,7 @@ pub(crate) fn install_ring3_seams() {
                 match self.restamp(file, from, to) {
                     Ok(()) => 0,
                     Err(azos_caps::cap::CapError::Stale) => STALE,
-                    Err(_) => -1,
+                    Err(_) => azos_abi::error::Status::Refused.to_syscall_ret(),
                 }
             }
             fn restamp(&self, file: i32, from: u32, to: u32) -> Result<(), azos_caps::cap::CapError> {
@@ -897,6 +897,27 @@ azos_ktest::ktest! {
         }
         if !azos_devhost::denial::installed() {
             return Err("a device-host denial sink is not installed");
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ktest")]
+azos_ktest::ktest_late! {
+    fn devhost_dead_buffer_handle_recorded() {
+        use azos_abi::cap::{ty, CapHandle, CapPerms};
+        let tid = azos_sched::current_task_tid();
+        let dead = CapHandle::pack_checked(ty::SHM, 5, 7).ok_or("the handle's fields do not fit")?.to_word();
+        let before = azos_decision::total();
+        let who = azos_devhost::caller::Caller { tid, badge: 0, rights: CapPerms::ALL, ep: 0 };
+        if who.copy_from_buffer(dead, 1, 0, &mut [0]) != Err(azos_devif::outcome::BAD_ARGUMENT) {
+            return Err("a buffer handle that names nothing was not refused");
+        }
+        let told = [u64::from(ty::SHM.denial_code()), u64::from(azos_caps::cap::CapError::Stale.code())];
+        let recorded = (before + 1..=azos_decision::total()).filter_map(azos_decision::get)
+            .any(|r| r.rule == azos_decision::Rule::CapDenial as u8 && r.subject == tid && r.n[..2] == told);
+        if azos_decision::ON && !recorded {
+            return Err("a buffer handle that names nothing left no record");
         }
         Ok(())
     }

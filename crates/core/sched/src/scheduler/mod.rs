@@ -72,7 +72,7 @@ pub use runnable::{canary_runnable_lost_leave, domain_runnable};
 pub use runnable::domain_runnable_drift;
 mod psi_hooks;
 use psi_hooks::{psi_ready, psi_reset, psi_switched, psi_unready};
-pub use psi_hooks::{canary_psi_lost_unready, cpu_pressure_at};
+pub use psi_hooks::{canary_psi_lost_unready, cpu_pressure_at, cpu_pressure_parts};
 pub use band::{bound_band_tasks, canary_bound_band_drift};
 #[cfg(any(feature = "ktest", feature = "ipc-census"))]
 pub use band::bound_band_drift;
@@ -568,6 +568,7 @@ pub(crate) struct PerCpuQueues {
     queues: [PrioQueue; NUM_PRIORITIES],
     wakes: WakeCounters,
     psi: psi_hooks::PsiCells,
+    stops: crate::stop_loops::Waiting,
 }
 
 pub(crate) static PER_CPU_QUEUES: azos_percpu::PerCpuRemote<PerCpuQueues> =
@@ -585,6 +586,12 @@ fn cpu_queue_state(cpu: usize) -> &'static PerCpuQueues {
 #[inline(always)]
 pub(crate) fn cpu_queues(cpu: usize) -> &'static [PrioQueue; NUM_PRIORITIES] {
     &cpu_queue_state(cpu).queues
+}
+
+/// The stop-class loops in `cpu`'s band lists.
+#[inline(always)]
+pub(crate) fn stop_waiting(cpu: usize) -> &'static crate::stop_loops::Waiting {
+    &cpu_queue_state(cpu).stops
 }
 
 /// Separate from `PerCpuSched` so that struct stays small. Length is `MAX_CPUS`, same as `PER_CPU`: a literal 4 compiled, then indexed out of bounds when `MAX_CPUS` grew.
@@ -672,6 +679,7 @@ unsafe fn cpu_enqueue_as(cpu: usize, idx: usize, requeue: bool) -> bool {
             let bm = &PER_CPU[cpu].ready_bitmap;
             bm.store(bm.load(Ordering::Relaxed) | (1 << prio), Ordering::Relaxed);
             psi_ready(cpu, idx);
+            rt::stop_joined(cpu, idx, prio);
             true
         }
     }
@@ -741,6 +749,7 @@ unsafe fn cpu_dequeue_as<const WITH_RUNNING: bool>(cpu: usize) -> Option<usize> 
     // The only pop, so the only place `queued` is released. Left set, the task can never be enqueued again.
     if idx < MAX_TASKS {
         psi_unready(cpu, idx);
+        rt::stop_left(cpu, idx, prio);
         task_ref(idx).queued.store(false, Ordering::Release);
     }
     Some(idx)
@@ -2162,6 +2171,7 @@ unsafe fn cpu_remove_at(cpu: usize, idx: usize, prio: usize) -> bool {
             ktest_late_waker_window(cpu, idx);
         }
         psi_unready(cpu, idx);
+        rt::stop_left(cpu, idx, prio);
         // the task no longer occupies a queue slot, so release the
         // invariant — otherwise the re-enqueue at its new priority (the whole
         // point of this call) is refused as a duplicate and the task is lost.

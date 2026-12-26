@@ -53,10 +53,13 @@ config PKG_VOLUME
       carries the row and the grant itself (`make topo-volume` writes them
       when the option is on). A development build (BUILD_TYPE_DEV with the
       TEST topology key) adds the TEST key as `[signer.test]`, with no
-      warrant; any other build refuses a topology that names that key.
+      warrant; any other build refuses a topology that names that key. For
+      QEMU, `make build` puts a development build's topology on the system
+      volume, signed with the TEST key, when this option is on.
 
-      Cost: on, one volume mounted at boot and PKG_VOLUME_MIB of the disk;
-      off, none.
+      Cost: on, one volume mounted at boot, PKG_VOLUME_MIB of the disk and,
+      in a development build for QEMU, the check of a signed topology at
+      boot; off, none.
 
 config PKG_VOLUME_PARTITION
     string "GPT GUID of the package volume's partition"

@@ -34,7 +34,7 @@ pub fn floor_gate(binding: &Binding, chain: bool) -> Gate {
     root_gate(binding, true, chain)
 }
 
-/// How often a floor is read before it counts as lost.
+/// How often a floor, or the count of the SSH key's changes, is read before it counts as lost.
 pub const FLOOR_TRIES: u32 = 3;
 
 /// `read`, [`FLOOR_TRIES`] times at most while it fails for a cause that may pass, with a `pause` between two. A device that is

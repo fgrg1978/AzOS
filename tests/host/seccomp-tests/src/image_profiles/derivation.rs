@@ -556,18 +556,35 @@ fn every_module_a_binary_declares_is_scanned() {
 }
 
 /// **A libsys function named without a call is followed.** Handed to a
-/// helper as `sys::yield_now`, it is issued wherever the helper calls it
-/// (the compositor's lock waits so); skipping it would drop that call from
-/// the derived set and the image's row.
+/// helper as `sys::yield_now`, it is issued wherever the helper calls it;
+/// skipping it would drop that call from the derived set and the image's row.
 ///
 /// **Canary.** Skip a qualified name that is not followed by `(` in
 /// `derive_files` again: red.
 #[test]
 fn a_libsys_fn_handed_over_by_name_is_followed() {
-    let src = "fn f() { LOCK.with(sys::yield_now, || ()); let _ = sys::cstr!(\"x\"); }";
+    let src = "fn f() { wait_with(sys::yield_now, || ()); let _ = sys::cstr!(\"x\"); }";
     let (nrs, _) = derive_files("T", Lang::Rust, &[("t.rs", src)]);
     let n = numbers();
     assert!(nrs.contains(&n["SYS_YIELD"]), "{nrs:?}");
+}
+
+/// A program that names the lock of libsys, or its way to sleep, can sleep on a word, wake who sleeps there and rest once
+/// asked to stop. Mutant `row-lock-cannot-sleep`: the row of a driver that shares one lists no futex wait.
+#[test]
+fn lock_users_can_sleep() {
+    use azos_abi::syscall_nr as nr;
+    let sleeps = BTreeSet::from([nr::SYS_FUTEX_WAIT, nr::SYS_FUTEX_WAKE, nr::SYS_SLEEP_UNTIL].map(|n| n as u16));
+    for src in ["static L: sys::Lock<u8> = sys::Lock::new(0);", "struct Heap { lock: Word<azos_libsys::Parked> }"] {
+        let (calls, _) = derive_files("LOCK.ELF", Lang::Rust, &[("lock.rs", src)]);
+        assert_eq!(calls, sleeps, "{src}");
+    }
+    for &(image, lang, files) in SOURCES {
+        if lang == Lang::Rust && files.iter().any(|(_, src)| lex(src, false).contains("sys::Lock")) {
+            let p = profile_named(image.as_bytes()).unwrap_or_else(|| panic!("{image} has no row"));
+            assert!(sleeps.iter().all(|n| p.syscalls.contains(n)), "{image}: a contended lock would end it");
+        }
+    }
 }
 
 /// **No native program lists the process id call** but the two benchmarks, which time its refusal, and the two images that

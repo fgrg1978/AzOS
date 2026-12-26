@@ -89,6 +89,9 @@ use azos_sched::supervisor::{
 };
 use azos_sched::WaitReason;
 
+#[cfg(all(feature = "ktest", feature = "board-io"))]
+mod panic_ktest;
+
 const TASK_NAME: &str = "drv-supervisor";
 
 /// The supervisor task's TID, 0 until it runs.
@@ -496,6 +499,8 @@ fn supervisor_task(_: usize) {
     azos_sched::supervisor::sup_set_task(me);
     settle_broken();
     loop {
+        #[cfg(all(feature = "ktest", feature = "board-io"))]
+        panic_ktest::panic_if_asked();
         // Every `Spawned` successor is this task's child, and its death leaves
         // an exit notice addressed here. Nothing waits for them: take them, so
         // they never crowd the shared notice table a ring-3 parent's `wait`

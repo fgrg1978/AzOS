@@ -298,18 +298,13 @@ gate_rows_asym_build_row() {
         elif [ -z "$why" ]; then ok; echo "      text y=$ty n=$tn"
         else bad; echo "      $why"; fi
     }
-    # A CPU that differs from what the boot CPU committed to stays offline, on
-    # record, and the machine goes on; the canary lets it up.
-    asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries> [fact, "ASID bits"]
-        local label="$1" isa="$2" expect="$3" can="$4" fact="${5:-ASID bits}" log kimg i=0 pid
-        case "$can" in *asym-cpu-feature-last*) fact="a selected feature" ;; esac
-        printf "  %-26s" "${label}..."
-        mkdir -p "$CI_LOG_DIR"
-        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"; kimg="$log.kernel"; rm -f "$log"
+    canary_boot_4cpu() { # canary_boot_4cpu <rv|arm|x86> <log> <canaries> <ERE it waits for>: 1 when a build failed, said
+        local isa="$1" log="$2" can="$3" stop="$4" kimg="$2.kernel" i=0 pid
+        mkdir -p "$CI_LOG_DIR"; rm -f "${log:?}"
         case "$isa" in
-        rv) kbuild "qemu" || { bad; echo "      riscv64 did not build"; return; }; cp "$KERNEL" "$kimg" ;;
-        arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return; }; cp "$A64_IMG" "$kimg" ;;
-        x86) x86_kbuild "" "$kimg" || { bad; echo "      x86_64 did not build"; return; } ;;
+        rv) kbuild "qemu" || { bad; echo "      riscv64 did not build"; return 1; }; cp "$KERNEL" "$kimg" ;;
+        arm) a64_kbuild "qemu" || { bad; echo "      aarch64 did not build"; return 1; }; cp "$A64_IMG" "$kimg" ;;
+        x86) x86_kbuild "" "$kimg" || { bad; echo "      x86_64 did not build"; return 1; } ;;
         esac
         par_ready
         qemu_wait
@@ -320,12 +315,22 @@ gate_rows_asym_build_row() {
         esac
         pid=$!
         while [ "$i" -lt 360 ] && kill -0 "$pid" 2>/dev/null; do
-            grep -aq "CPU(s) refused for differing" "$log" 2>/dev/null && { sleep 3; break; }
+            grep -aqE "$stop" "$log" 2>/dev/null && { sleep 3; break; }
             i=$((i + 1)); sleep 0.5
         done
         kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
         rm -f "$kimg" "$kimg.features"
         tr -d '\r' <"$log" >"$log.t" && mv "$log.t" "$log"
+        return 0
+    }
+    # A CPU that differs from what the boot CPU committed to stays offline, on
+    # record, and the machine goes on; the canary lets it up.
+    asym_refuse_row() { # asym_refuse_row <label> <rv|arm|x86> <PASS|FAIL> <canaries> [fact, "ASID bits"]
+        local label="$1" isa="$2" expect="$3" can="$4" fact="${5:-ASID bits}" log
+        case "$can" in *asym-cpu-feature-last*) fact="a selected feature" ;; esac
+        printf "  %-26s" "${label}..."
+        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"
+        canary_boot_4cpu "$isa" "$log" "$can" 'CPU\(s\) refused for differing' || return 0
         local refused=0 went_on=1
         grep -aq "\[SMP\] CPU 3 refused: $fact differs" "$log" && grep -aq "\[SMP\] 1 CPU(s) refused" "$log" && refused=1
         grep -aq "CPU(s) refused for differing" "$log" || went_on=0
@@ -338,11 +343,29 @@ gate_rows_asym_build_row() {
             bad; echo "      refused=$refused went_on=$went_on; log kept: $log"
         fi
     }
+    # The last of four CPUs is not listed to the kernel, which boots on three with nothing to warn of: only the count of
+    # QEMU's own CPUs shows it. The console judge must say so to a row that does not expect it.
+    cpus_seen_row() { # cpus_seen_row <label> <rv|arm|x86>
+        local label="$1" isa="$2" log out
+        printf "  %-26s" "${label}..."
+        log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-').log"
+        canary_boot_4cpu "$isa" "$log" smp-last-cpu-unlisted 'Starting scheduler on boot CPU|KERNEL PANIC|\[FATAL\]' || return 0
+        cp "$CI_QTAP_REG" "$log.reg"
+        out="$(python3 tools/gate/console_judge.py judge --row "a boot on four CPUs" --reg "$log.reg")"
+        rm -f "${log:?}.reg"
+        case "$out" in *"[few-cpus] 3 of 4 CPUs online"*) out=seen ;; esac
+        if [ "$out" = seen ] && grep -aq '^\[SMP\] 3 CPU(s) online' "$log" && ! grep -aqF '[SMP] WARNING: only' "$log"; then
+            ok; rm -f "${log:?}"
+        else
+            bad; echo "      a boot on 3 of 4 CPUs was not seen: ${out:-the judge found nothing}"; echo "      log kept: $log"
+        fi
+    }
 } # gate rows
 
 # gate-slot: asym_y_asym_isa 20
 gate_rows_asym_cpu_refused_asym_isa() {
         par "asym cpu refused ($asym_isa)" asym_refuse_row "asym cpu refused ($asym_isa)" "$asym_isa" PASS "asym-cpu-mismatch-last"
+        par "smp: a missing CPU is seen ($asym_isa)" cpus_seen_row "smp: a missing CPU is seen ($asym_isa)" "$asym_isa"
         par "asym cpu refused canary ($asym_isa)" asym_refuse_row "asym cpu refused canary ($asym_isa)" "$asym_isa" FAIL "asym-cpu-mismatch-last,asym-cpu-refusal-off"
         # riscv64 commits to no extension word yet.
         if [ "$asym_isa" != rv ]; then
@@ -721,6 +744,17 @@ preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
     local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}"
     preset_boot_row "$1" "$2"
 }
+preset_cell_lines() { # preset_cell_lines <config> <make log> "<CONFIG_X=y>...": those lines on top of it; PRESET_WHY says why not
+    local cfg="$1" mlog="$2" line
+    [ -n "$3" ] || return 0
+    for line in $3; do printf '%s\n' "$line" >>"$cfg"; done
+    if ! env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" olddefconfig </dev/null >"$mlog" 2>&1; then
+        PRESET_WHY="make olddefconfig after $3 failed (log kept: $mlog)"; return 1
+    fi
+    for line in $3; do
+        grep -qx -- "$line" "$cfg" || { PRESET_WHY="$line did not stay in $cfg"; return 1; }
+    done
+}
 # The preset's cell with config lines on top (`make olddefconfig` after them), e.g. the release posture on a QEMU cell.
 preset_lines_row() { # preset_lines_row <preset> <isa> <tag> <CONFIG_X=y>...
     local preset="$1" isa="$2" PRESET_BOOT_TAG="$3"; shift 3
@@ -752,16 +786,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     mkdir -p "$AZOS_OUT/build" "$CI_LOG_DIR"; rm -f "$log" "$fifo" "$log.make"
     local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
     preset_cell_config "$preset" "$isa" "$cfg" "$log.make" || { bad; echo "      $PRESET_WHY"; return; }
-    if [ -n "$lines" ]; then
-        local line
-        for line in $lines; do printf '%s\n' "$line" >>"$cfg"; done
-        if ! "${mk[@]}" olddefconfig </dev/null >"$log.make" 2>&1; then
-            bad; echo "      make olddefconfig after $lines failed"; echo "      log kept: $log.make"; return
-        fi
-        for line in $lines; do
-            grep -qx -- "$line" "$cfg" || { bad; echo "      $line did not stay in $cfg"; return; }
-        done
-    fi
+    preset_cell_lines "$cfg" "$log.make" "$lines" || { bad; echo "      $PRESET_WHY"; return; }
     if [ -n "$disk" ]; then
         local want_sym; want_sym="$( [ "$disk" = nvme ] && echo DRV_NVME || echo DRV_AHCI )"
         grep -qx "CONFIG_${want_sym}=y" "$cfg" && grep -qx 'CONFIG_DMA_MASTER_NEEDS_IOMMU=y' "$cfg" \

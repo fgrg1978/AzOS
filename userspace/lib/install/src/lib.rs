@@ -24,6 +24,16 @@ impl core::fmt::Display for Said<'_> {
     }
 }
 
+/// What the person is told after an installation from a medium built with (`packages`) or without a package volume: the disk
+/// gets the system, its swap and its records ([`Layout`]) and no volume for packages, which nothing on the machine can make.
+pub const fn afterwards(packages: bool) -> &'static str {
+    if packages {
+        "The disk has no package volume: the system on it installs no packages."
+    } else {
+        ""
+    }
+}
+
 fn id_of(d: &BlankDisk) -> Option<DiskId> {
     if d.id_kind == BLANK_ID_SERIAL { DiskId::serial(&d.id) } else { DiskId::wwn(d.id.get(..d.id_len as usize)?) }
 }

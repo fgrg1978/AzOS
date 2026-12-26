@@ -696,7 +696,11 @@ it with the mapping's exact permissions.
   When the owner's capability table goes with its exit the group is orphaned:
   nothing can revoke it and it ends with its last mapping. An exec empties the
   lists of the process (`image_replaced`) and ends the holder rows of its file
-  mappings: both name addresses of a space that is gone.
+  mappings: both name addresses of a space that is gone. The machine has
+  `FILE_LEASE_GROUPS` groups and a Domain at most `FILE_LEASE_DOMAIN_GROUPS`
+  (Kconfig); a map past either is refused `NoMemory`. A Domain that has a
+  quarter of its share gets no more once only `FILE_LEASE_RESERVE_PCT` percent
+  of the table is free: those are for the Domains with fewer.
 * **An address goes back last.** `mmap_unmapped` runs under `mm_lock`, when no
   leaf, translation, record, booking or lease entry names the range. `munmap`
   ends the booking, the reference and the lease entry of every shared window
@@ -945,7 +949,8 @@ stores.
 A permission change of a user leaf, 4 KiB or promoted (`vmm::protect_user_range`,
 `vmm::set_user_range_write`), is a compare-and-swap that starts again on the word
 the entry holds when it loses: accessed and dirty bits the MMU set, a COW break
-or reclaim in the meantime are kept or judged again, and a call that takes write
+or reclaim in the meantime are kept or judged again (a word that never settles in 4096 tries
+stops the kernel by name, `pt::pt_replace`), and a call that takes write
 away does not return while the leaf can still be written.
 
 `resv.rs` is the bookkeeping only. Each frame of a run is owned by exactly one
@@ -1214,7 +1219,7 @@ if it cannot, and tries again. The futex calls work this way
 A call that consumes something before it writes the answer (a pipe, a datagram, a
 port event) asks for `prepare_write` on the whole destination first. A later write
 can still fail, since another thread may unmap the page. A write-back after the operation has
-taken effect (an IPC answer, a taken call, a `SYS_INVOKE` reply) answers `Fault` for every
+taken effect (an IPC answer, a taken call, a `SYS_INVOKE` reply, bytes taken off a socket or the console) answers `Fault` for every
 reason: `NoMemory` there would ask the caller to run it again.
 
 The Linux personality answers `EFAULT` for every reason, as Linux does
@@ -1270,6 +1275,10 @@ fixed lists.
    both. Addresses a placement skipped in the mmap area are ready at once.
    There are `MM_REGIONS_PER_SPACE` entries; past them the shortest range
    is lost to the space.
+
+When a map finds no room but in ranges that wait, Kconfig `MM_VA_EARLY_REUSE` decides: they
+all become ready at once and the map is placed (`y`, General and Hardened), or the map is refused
+and they wait on (`n`, from Separation). Both write an `address-reuse` decision record.
 
 | Level | MiB | Ranges | Page tables that stay, at most | Lists in each space |
 |---|---|---|---|---|
@@ -1447,7 +1456,7 @@ the runtime's cells is not believed. The `no_std` `UserAlloc` has no thread
 state and always takes the lock.
 
 Source: `userspace/lib/ualloc/src/engine.rs`, `userspace/lib/ualloc/src/tcache.rs`,
-`userspace/lib/ualloc/src/lock.rs`, `config/kernel/Kconfig.hardening`.
+`crates/core/rt-core/src/lock.rs`, `config/kernel/Kconfig.hardening`.
 
 ## Kernel image permissions (W^X)
 
@@ -1691,8 +1700,10 @@ in that set. A Domain is never reclaimed (`PageBudget::storm_begin`, the
 age table, the volatile purge, the swap policy) when its row is `mem = "locked"`
 or one of its tasks has a real-time class or a base priority in the real-time
 band (`boot::swap::pins_memory`, built on `azos_sched::domain_pinning_task`).
-Pages of such a Domain that went out before the class changed come back by
-their first touch; they are not swapped further. The swap policy reads a
+Each page is asked about again as it is taken, so a storm that was open when the class changed takes no more.
+Pages that went out before come back when the class changes, for the process that
+changes it ("Pinning starts with nothing out", below); those of the Domain's other
+processes come back by their first touch and are not swapped further. The swap policy reads a
 per-Domain answer refreshed once per reclaim round, so a class change that lands
 during one swap step is seen by the next. Real-time tasks' frames mapped after the
 change are committed at map time and have no region to take a page from, and
@@ -1857,8 +1868,12 @@ and its number in the object, so one entry serves every mapper.
   so a storm remembers the last sixteen objects it recorded).
 * **Pinning starts with nothing out.** A process is admitted to pinning by a
   `SYS_SCHEDCTL` change to a real-time class or priority (the class lands first,
-  then the pages of every object it holds come back; the change is undone and
-  recorded, `pin-restore` site 3, when one cannot), or by an exec into a
+  then the pages of every object it holds and of its private memory come back
+  (`pager::restore_objects_of`, `pager::restore_private`), so its loop starts with
+  no page to decompress or read; the change is undone and recorded, `pin-restore`
+  site 3, when one cannot; with a swap area on, the same walk also runs before the
+  class lands, because a real-time task is refused block I/O, and the one after it
+  has the last word), or by an exec into a
   `mem = "locked"` row (the Domain is locked first, then every page out of an object
   any of its processes holds comes back; the exec is refused and the Domain unlocked,
   site 4, when one cannot: such an exec may wait on the swap device). A map after
@@ -2033,7 +2048,9 @@ ceiling writes another one out first. When that cannot be done (no free slot in 
 that may leave, no memory), the page alone is read out of its segment (`swap::swap_read`), which stays
 in the area until its last page left. It needs nothing but a buffer of one segment
 (`MM_ZPOOL_SEGMENT_PAGES`) that the area holds from its attach to its detach; without that memory the
-attach fails. The price is the read of a whole segment for each such page, one at a time. A medium
+attach fails. The price is the read of a whole segment for each such page, one at a time. An area is
+detached only when it is empty, so a fault that finds the area gone after it found its segment there looks in the
+pool once more (`pager::swap_bring_in`, `pager::swap_read_page`). A medium
 that fails or a segment that does not verify still ends the task.
 
 The device is the block layer's queue (`SwapDev`, implemented over

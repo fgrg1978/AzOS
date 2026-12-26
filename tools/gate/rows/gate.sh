@@ -631,6 +631,9 @@ host_job tools_test_row "gate: a closed layer skips its rows, an open one runs t
 host_job tools_test_row "gate: a failed build shows its error and its log" test_build_log.py
 host_job tools_test_row "gate: the tiers run the accepted python interpreter" test_gate_tier_python.py
 host_job tools_test_row "gate: a missing host tool stops the gate before its first build" test_preflight.py
+host_job tools_test_row "gate: what a person reads on the screen and answers" test_screen_row.py
+host_job tools_test_row "gate: a package removed over SSH, its disk and its verdict" test_package_over_ssh.py
+host_job tools_test_row "gate: whose stamps a PTP offset has" test_nicq_ptp_row.py
 host_job test_image_bindings_row "gate: test image bindings"
 } # gate rows
 

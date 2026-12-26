@@ -39,7 +39,7 @@ fn dump() {
         if row.iter().all(|&v| v == 0) { continue; }
         azos_records::kprintln!(
             "[KHEAP-TAG] nr={} {} {} {} {} {} {} {} {} {} {} {} {}",
-            if t == c::NT - 1 { -1 } else { t as i64 },
+            (t + 1 < c::NT).then_some(t as i64).unwrap_or(-1),
             row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11],
         );
     }

@@ -671,6 +671,22 @@ mod running_class {
         let check = body(&wake, "unsafe fn wake_preempt_check(");
         assert!(check.contains("preempt_facts(cpu, cur_idx, true)") && check.contains("preempt_facts(cpu, idx, false)"));
     }
+
+    /// The ktest `sched_class_order_live` sees the pick; this is the half a host can judge. Mutant `pick-fair-before-rt`.
+    #[test]
+    fn live_pick_in_class_order() {
+        let classes = code(include_str!("../../../../crates/core/sched/src/classes.rs"));
+        let order = classes.split_once("type Classes = ").expect("the class list").1;
+        let order = order[..order.find(';').unwrap()].split(|c: char| !c.is_alphanumeric()).filter(|s| !s.is_empty());
+        assert!(order.eq(["StopClass", "DlClass", "RtClass", "FairClass", "IdleClass"]));
+        for step in ["Stop", "Dl", "Rt", "Fair", "Idle"] {
+            let of = body(&classes, &format!("impl ClassStep<PickCtx> for {step}Class"));
+            assert!(of.contains(&format!("const CLASS: Class = Class::{step};")), "{step}Class says it is another class");
+        }
+        let pick = body(&classes, "unsafe fn pick(");
+        assert!(pick.trim_end().trim_end_matches('}').trim_end().ends_with("walk::<PickCtx, Classes>(&mut ctx)"));
+        assert!(pick.contains("if azos_limits::CANARY_RUNTIME && INVERTED_PICK"), "a product build could pick backwards");
+    }
 }
 
 /// `from_name` takes the five topology class names plus `session`. An unknown name is `None`, not a nearest match.

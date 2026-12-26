@@ -59,6 +59,7 @@ pub(crate) fn discover_cpus(fw: azos_percpu::FirmwareCpus) -> usize {
     let n = fw.map.len();
     #[cfg(feature = "nr-cpus-clamp-canary")]
     let n = fw.found.max(1);
+    let n = if n > 1 && canary!("smp-last-cpu-unlisted") { n - 1 } else { n };
     azos_percpu::install_map(&fw.map);
     // The firmware's CPUs that did not fit: the map holds the boot CPU even
     // when the table forgot it, so it is not counted as one of the table's.

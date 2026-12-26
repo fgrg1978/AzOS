@@ -119,7 +119,7 @@ fn holder_uses_but_never_closes() {
     let _s = scene();
     let fd = made(OWNER, SocketKind::UDP4);
     let h = hold(fd);
-    assert_eq!(super::sys_bind_typed(h, 0, ADDR_LEN), -1, "the call's own refusal, not the handle's");
+    assert_eq!(super::sys_bind_typed(h, 0, ADDR_LEN), Status::Invalid.to_syscall_ret(), "the call's own refusal, not the handle's");
     assert_eq!(azos_net::socket_bind(fd, &SockAddr::v4([0; 4], 7830)), 0);
     assert_eq!(super::sys_recv_typed(h, DATA, 4), Status::Again.to_syscall_ret(), "nothing queued: the socket was reached");
     assert_eq!(super::sys_close_typed(h), 0);

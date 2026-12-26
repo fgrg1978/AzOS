@@ -210,6 +210,62 @@ fn revoked_cap_removes_members() {
     assert_eq!(endpoint::endpoint_owner_ref(r), Ok(FOUNDER), "the founder still serves");
 }
 
+static NOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn at(ns: u64) {
+    NOW.store(ns, std::sync::atomic::Ordering::SeqCst);
+    crate::cap::serving::end_due();
+}
+
+fn cap_until(tid: u32, r: u32, end: u64) -> usize {
+    let caveats = Caveats::NONE.with(Caveat::new(caveat::OP_MASK, SERVE_MASK)).unwrap();
+    let w = Warrant { caveats, expiry_ns: end, ..Warrant::ROOT };
+    cap_store::with_table(tid, |t| t.grant_warranted(ty::ENDPOINT, CapPerms::READ, r, CapExt::NONE, w)).unwrap().unwrap().to_word()
+}
+
+/// The clock of these tests, before every end; no end of another test is watched.
+fn timed() {
+    crate::cap::set_clock(|| NOW.load(std::sync::atomic::Ordering::SeqCst));
+    at(u64::MAX - 1);
+    NOW.store(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+#[test]
+fn deadline_ends_an_idle_group() {
+    use crate::cap::serving::{next_end, time_left, NEVER};
+    let _g = setup();
+    timed();
+    let r = served();
+    let w = cap_until(WORKER, r, 1000);
+    assert_eq!(endpoint::endpoint_join(WORKER, w, JOIN), Ok(2));
+    assert_eq!((next_end(), time_left(next_end())), (1000, 999), "the sweeping task sleeps no longer");
+    at(999);
+    assert!(grouped(r), "one tick to go");
+    at(1000);
+    assert!(!grouped(r), "nothing used the capability and the member is out");
+    assert_eq!(endpoint::__drained_served_for_tests().iter().map(|d| (d.1, d.2)).collect::<Vec<_>>(), [(REVOKED, WORKER)]);
+    assert_eq!(next_end(), NEVER);
+}
+
+#[test]
+fn longer_cap_moves_the_end() {
+    use crate::cap::serving::next_end;
+    let _g = setup();
+    timed();
+    let r = served();
+    let w = cap_until(WORKER, r, 1000);
+    assert_eq!(endpoint::endpoint_join(WORKER, w, JOIN), Ok(2));
+    let longer = cap_until(WORKER, r, 5000);
+    at(1000);
+    assert!(grouped(r), "the Domain holds one that lasts longer");
+    assert_eq!(next_end(), 5000);
+    let _short = cap_until(WORKER, r, 2000);
+    drop_cap(WORKER, longer);
+    assert_eq!(next_end(), 2000, "what is left ends before");
+    at(2000);
+    assert!(!grouped(r));
+}
+
 #[test]
 fn another_serve_cap_keeps_members() {
     let _g = setup();

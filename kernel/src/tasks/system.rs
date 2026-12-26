@@ -127,7 +127,7 @@ pub(crate) fn bench_boot_task(_arg: usize) {
 pub(crate) fn psi_task(_arg: usize) {
     use azos_caps_ipc_api::{BoundPortEvents, PortEvent};
     use azos_sched::domain;
-    use azos_sched::psi::{Marks, Tracker};
+    use azos_sched::psi::{Marks, Sample, Tracker};
 
     let marks = Marks {
         warn: azos_limits::SCHED_PSI_WARN_PERMILLE as u16,
@@ -135,16 +135,19 @@ pub(crate) fn psi_task(_arg: usize) {
         hyst: azos_limits::SCHED_PSI_HYST_PERMILLE as u16,
     };
     let window = azos_limits::SCHED_PSI_POLL_MS as u64 * (azos_time::TIMER_FREQ / 1000).max(1);
+    let cpus = azos_percpu::nr_cpu_ids().max(1);
+    let mut parts = alloc::vec![Sample::default(); cpus];
+    let mut seen = alloc::vec![Sample::default(); cpus * domain::DOMAINS_MAX];
     let mut tracks = alloc::vec![Tracker::new(); domain::DOMAINS_MAX];
     loop {
         azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + window));
         let now = azos_time::now();
-        for (slot, track) in tracks.iter_mut().enumerate() {
-            let Some((key, sample)) = azos_sched::scheduler::cpu_pressure_at(slot, now) else {
+        for (slot, (track, seen)) in tracks.iter_mut().zip(seen.chunks_exact_mut(cpus)).enumerate() {
+            let Some(key) = azos_sched::scheduler::cpu_pressure_parts(slot, now, &mut parts) else {
                 track.forget();
                 continue;
             };
-            let Some((level, per_mille)) = track.look(key, sample, &marks) else { continue };
+            let Some((level, per_mille)) = track.look(key, now, &parts, seen, &marks) else { continue };
             let Some(bind) = domain::pressure_port(key) else { continue };
             let event = PortEvent {
                 key: bind.key,

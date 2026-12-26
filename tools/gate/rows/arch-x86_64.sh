@@ -1151,6 +1151,7 @@ gate_rows_asym_misfit_real_time_canary_x86() {
 gate_rows_asym_built_in_row_canary_x86() {
     par "asym built-in row canary (x86)" asym_x86_row "asym built-in row canary (x86)" y "asym_builtin_rows_on_the_biggest_class" "asym-row-any-class"
     par "asym cpu refused (x86)" asym_refuse_row "asym cpu refused (x86)" x86 PASS "asym-cpu-mismatch-last"
+    par "smp: a missing CPU is seen (x86)" cpus_seen_row "smp: a missing CPU is seen (x86)" x86
     par "asym cpu refused canary (x86)" asym_refuse_row "asym cpu refused canary (x86)" x86 FAIL "asym-cpu-mismatch-last,asym-cpu-refusal-off"
     par "cpu lacks a feature refused (x86)" asym_refuse_row "cpu lacks a feature refused (x86)" x86 PASS "asym-cpu-feature-last"
     par "cpu lacks a feature canary (x86)" asym_refuse_row "cpu lacks a feature canary (x86)" x86 FAIL "asym-cpu-feature-last,asym-cpu-refusal-off"
@@ -1175,16 +1176,29 @@ gate_rows_x86_ktest_5g_row() {
     # `vmm::init` writes its page-table pages into whatever frame the PMM hands
     # out; `pmm_floor` widens them over the rest. The canary leaves them narrow:
     # the boot must fault in the direct map above 4 GiB, with no ktest plan.
-    x86_ktest_5g_row() { KTEST_QEMU_EXTRA="-m 5G" x86_ktest_row "$@"; }
+    # Both on the ktest cell with the RAM ceiling over those 6 GiB: the cell's own is the RAM `make qemu` gives.
+    x86_ram_6g_cell() { # sets the caller's X86_KBUILD_ARGS and X86_KBUILD_OUT
+        local def="$CI_LOG_DIR/x86-ram-6g.defconfig"
+        mkdir -p "$CI_LOG_DIR"
+        { cat "$GATE_CELLS/$(gate_defc x86 use-robot).config" && printf 'CONFIG_FW_MEM_CEILING_MIB=%s\n' 6144; } >"$def" || return 1
+        X86_KBUILD_OUT="$AZOS_OUT/build/kernel-x86_64-ram-6g.elf"
+        X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-ram-6g.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-ram-6g X86_64_IMG=$X86_KBUILD_OUT"
+    }
+    x86_ktest_5g_row() {
+        local X86_KBUILD_ARGS="" X86_KBUILD_OUT=""
+        x86_ram_6g_cell || { printf "  %-26s" "${1}..."; bad; echo "      could not write the cell with the raised RAM ceiling"; return; }
+        KTEST_QEMU_EXTRA="-m 5G" x86_ktest_row "$@"
+    }
     par "ktest above 4 GiB (x86)" x86_ktest_5g_row "ktest above 4 GiB (x86)" "" "" "" "" \
         '^\[MM\] RAM detected via the firmware memory map: 0x0 - 0x180000000 \(6144 MiB\)$
 ^\[MM\] Boot direct map widened by 2 GiB to 0x180000000$'
     x86_above_4g_canary_row() { # x86_above_4g_canary_row <label>
-        local label="$1" why="" tag log kimg
+        local label="$1" why="" tag log kimg X86_KBUILD_ARGS="" X86_KBUILD_OUT=""
         printf "  %-26s" "${label}..."
         mkdir -p "$CI_LOG_DIR"
         tag="$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-')"
         log="$CI_LOG_DIR/ktest-${tag}.log"; kimg="$CI_LOG_DIR/kernel-ktest-${tag}"
+        x86_ram_6g_cell || { bad; echo "      could not write the cell with the raised RAM ceiling"; return; }
         x86_kbuild "use-robot,ktest,chaos,decisions" "$kimg" || { bad; echo "      the ktest kernel did not build"; return; }
         par_ready
         x86_qemu "$kimg" "$log" 120 'FATAL|KERNEL PANIC' -smp 1 -m 5G -append "canary=x86-boot-map-narrow" || { rm -f "$kimg" "$kimg.features"; return; }
@@ -1471,7 +1485,8 @@ gate_rows_x86_lxrt_row() {
         # The robot kernel without the row: the sensors and motors captest
         # reads are there, the hard reservation is not (the generic kernel
         # failed every robot check, and its bind passed as -ENODEV).
-        [ "$which" = captestcanary ] && kfeat=use-robot
+        # latbench times calls on the wheel and the IMU, which only a robot topology grants.
+        case "$which" in captestcanary | latbench) kfeat=use-robot ;; esac
         x86_disk_prep "$disk_t" "$kimg" "$disk" "$kfeat" || return
         if [ "$which" = canary ]; then
             local elf="$CI_LOG_DIR/x86-${tag}-ABITEST.ELF"

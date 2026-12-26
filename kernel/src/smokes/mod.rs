@@ -283,6 +283,8 @@ mod held_wheel;
 #[cfg(all(feature = "ktest", feature = "use-robot", feature = "effect-gate"))]
 mod ring_call_label;
 #[cfg(feature = "ktest")]
+mod label_threads;
+#[cfg(feature = "ktest")]
 mod memobj_map_flight;
 #[cfg(feature = "tail-smoke")]
 pub(crate) mod tail_smoke;

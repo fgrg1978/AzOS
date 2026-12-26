@@ -1028,6 +1028,14 @@ pub fn take_exit_note_of_domain(parent_tid: u32, domain: u32) -> Result<(u32, i3
     Err(WaitpidMiss::NotOurs)
 }
 
+/// Whether [`take_exit_note_of_domain`] would answer now or later.
+pub fn has_child_of_domain(parent_tid: u32, domain: u32) -> bool {
+    let g = EXIT_TABLE.lock().unwrap_or_else(|e| e.into_inner());
+    g.as_ref().is_some_and(|t| {
+        t.notes.iter().any(|n| n.parent == parent_tid && n.domain == domain) || t.live_domains.contains(&(parent_tid, domain))
+    })
+}
+
 /// The Domain of the ended child `child_tid` of `parent_tid`, while its
 /// notice is programmed.
 pub fn exit_note_domain(parent_tid: u32, child_tid: u32) -> Option<u32> {

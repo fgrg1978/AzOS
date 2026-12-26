@@ -207,7 +207,7 @@ fn multishot_flag_is_not_known() {
 fn too_long_is_a_status() {
     use azos_abi::call_error::IpcError;
     use azos_abi::error::Status;
-    assert_eq!((Status::MessageTooLong as u16, Status::LAST, Status::MessageTooLong.text()), (50, 60, "message too long"));
+    assert_eq!((Status::MessageTooLong as u16, Status::LAST, Status::MessageTooLong.text()), (50, 61, "message too long"));
     assert_eq!(Status::from_code(90), None, "an errno clone");
     assert_eq!(IpcError::from_word(Status::MessageTooLong.to_syscall_ret() as isize), IpcError::TooLong);
     assert_eq!(IpcError::from_word(-90), IpcError::Other(core::num::NonZeroU16::new(90).unwrap()));

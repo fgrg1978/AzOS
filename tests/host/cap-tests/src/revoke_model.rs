@@ -58,6 +58,7 @@ struct Acting {
 static IN_USE: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 static MODEL_HOOK: cap_store::EndHook = cap_store::EndHook {
+    owns: |_, _| true,
     take: |_, _| true,
     close: |kind, at| {
         let over = !IN_USE.lock().unwrap_or_else(|e| e.into_inner()).contains(&at);

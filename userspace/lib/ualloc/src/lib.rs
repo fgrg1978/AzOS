@@ -4,9 +4,10 @@
 
 mod chunk;
 pub mod engine;
-pub mod lock;
 mod table;
 pub mod tcache;
+
+pub use azos_rt_core::lock;
 
 #[cfg(all(target_os = "azos", not(azos_std)))]
 mod native;

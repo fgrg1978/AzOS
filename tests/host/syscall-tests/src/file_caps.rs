@@ -341,13 +341,11 @@ fn an_op_mask_gates_each_file_op_by_its_class() {
     assert_eq!(super::sys_file_write_at(rd, BUF, 4, 0), denied);
     assert_ne!(super::sys_fsync_typed(wr), denied, "the fsync is a WRITE op");
     assert_eq!(super::sys_fsync_typed(rd), denied);
-    // The close: CTL.
-    assert_eq!(super::sys_close_typed(rd), denied);
-    assert_eq!(super::sys_close_typed(wr), denied);
-    assert!(open_fds().contains(&fd), "a refused close closed the file");
-    assert_eq!(super::sys_close_typed(ctl), 0);
-    assert!(!open_fds().contains(&fd), "the allowed close left the file open");
-    assert_eq!(super::sys_close_typed(ctl), err(Status::CapStale), "and revoked the copy that made it");
+    // A close asks no class.
+    assert!(open_fds().contains(&fd));
+    assert_eq!(super::sys_close_typed(rd), 0);
+    assert!(!open_fds().contains(&fd), "the close left the file open");
+    assert_eq!(super::sys_close_typed(rd), err(Status::CapStale), "and the handle that made it");
 
     // NODE_OPENAT through a directory handle: FS_OPEN.
     let dir = DIR.load(std::sync::atomic::Ordering::Relaxed);

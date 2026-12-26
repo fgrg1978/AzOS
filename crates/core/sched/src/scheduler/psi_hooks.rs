@@ -82,6 +82,20 @@ pub fn cpu_pressure_at(slot: usize, now: u64) -> Option<(crate::domain::Key, cra
     REPORTED.answer(slot, || crate::domain::slot_wakes(slot).map(|(key, _)| key), all_cells().map(|c| c.read(slot, now)))
 }
 
+/// As [`cpu_pressure_at`], with what each CPU's cell reads left in `parts`, by CPU number: zero for one the machine has not.
+pub fn cpu_pressure_parts(slot: usize, now: u64, parts: &mut [crate::psi::Sample]) -> Option<crate::domain::Key> {
+    if !azos_limits::SCHED_PSI {
+        return None;
+    }
+    parts.fill(crate::psi::Sample::default());
+    let here = parts.iter_mut().enumerate().take(ncpu()).filter(|(cpu, _)| PER_CPU_QUEUES.attached(*cpu));
+    let each = here.map(|(cpu, p)| {
+        *p = cpu_queue_state(cpu).psi.read(slot, now);
+        *p
+    });
+    REPORTED.answer(slot, || crate::domain::slot_wakes(slot).map(|(key, _)| key), each).map(|(key, _)| key)
+}
+
 /// The Domain slot `slot` is about to hold a new Domain (`domain::create_child_with`): nothing of a former occupant stays in its cells.
 pub(super) fn psi_reset(slot: usize) {
     if azos_limits::SCHED_PSI {

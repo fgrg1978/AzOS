@@ -6,7 +6,8 @@
 The gate (tools/gate/ci_check.sh) links this file as qemu-system-<arch> in a
 directory it puts first on PATH. When CI_QTAP_REG names a file, one line per
 console file is appended to it: the file the process' stdout is (a row writes
-`>"$log"`) and every `-serial file:...` / `-chardev file,path=...` target.
+`>"$log"`) and every `-serial file:...` / `-chardev file,path=...` target, then
+a tab and the CPUs of the machine.
 The row's verdict then judges those files (tools/gate/console_judge.py). Every
 start is seen here with its final arguments, so the accelerator is tagged here
 too, and a row that says X86_TCG=<reason> does not start under anything else.
@@ -69,7 +70,7 @@ def main():
         paths = [p for p in [stdout_path()] + arg_paths(args) if p]
         if paths:
             with open(reg, "a", encoding="utf-8") as f:
-                f.write("".join(p + "\n" for p in paths))
+                f.write("".join(f"{p}\t{qemu_accel.cpus(args)}\n" for p in paths))
     real = real_qemu(name)
     os.execv(real, [real] + args)
 

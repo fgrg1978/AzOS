@@ -780,7 +780,8 @@ Source: `crates/core/mm/src/wx.rs`, `crates/core/mm/src/vmm.rs`,
   another); its guard pages around every block and large allocation are in
   every build. The addresses a program unmaps wait in a quarantine before they
   are handed out again (`MM_VA_QUARANTINE_MIB`, 4 MiB in `general` and 16, 32 and
-  64 above it), so a stale pointer to unmapped memory faults meanwhile
+  64 above it), so a stale pointer to unmapped memory faults meanwhile; with no other
+  address left a map gets them early, or is refused from the Separation level on (`MM_VA_EARLY_REUSE`)
   ([memory.md](memory.md#addresses-given-back)).
 
 ## DMA
@@ -854,7 +855,9 @@ function, a driver bound it; 0 for gate 2).
 The hardware bus refuses to hand ring 3 a device window, of any bus, that
 overlaps memory: the kernel image, every bank of RAM the firmware names, and
 what the firmware keeps for itself (the reserved regions of a device tree, the
-ACPI tables and the RAM a PC's firmware took). If that list cannot be read to
+ACPI tables and the RAM a PC's firmware took). Nor one that shows the screen
+the firmware set up, where the kernel's console and its trusted line are: a
+graphics card whose window holds it is granted to no row. If that list cannot be read to
 its end, or `HWBUS_PROTECTED_RANGES` cannot hold it, ring 3 gets no device
 window, in every posture, said at boot.
 
@@ -1856,6 +1859,16 @@ restarts it).
     counts the changes: someone who kept a copy from before a removal can put the key back if no TPM counted it, and the
     console says that when a key is set. A removal made while the firmware hides the TPM is not counted either, though it is
     told as done: a key the TPM counted before opens again once the TPM is back and an old copy of the disk with it.
+  - *When the TPM does not answer.* The boot asks for the count three times at most, a tenth of a second apart, when the answer is
+    lost or the TPM says "not now". Another error ends it at once. No count is guessed: with no answer the key logs nobody in until a
+    boot that reads the count, or a change at the console that the TPM counts. The boot says so and records it
+    (`hardening-fallback` subject 28).
+  - *Getting back in with no console.* The SSH port is open while somebody has a key, so on a machine with this key alone it
+    closes when the key was removed, the accounts were cleared, a `[login.NAME]` row took the user's name, the board's root or the
+    disk's record cannot be read, or the TPM did not give the count. For the last one, start the machine again, best with the power taken away: the TPM is asked anew, and nothing was
+    lost. If the port stays closed, connect a screen and a keyboard, or the serial line, and set the key again. A TPM that is broken
+    for good takes no key there either. Then the way in is a signed topology with a `[login.NAME]` row: the kernel does not ask the
+    TPM's count for those keys. Give a machine that nobody can reach such a row from the start.
 - **The op.** `keys.login(user, credential)` (`EXEC`; the login service's mask lists this op,
   `first_user`, `ssh_key`, `device_answer` and `login_drop`) compares in constant time with every key of the row. `LOGIN_MAX_FAILURES` refusals in a row lock this op for
   that name `LOGIN_LOCKOUT_S` seconds. A user's `owner_root` is the `id` of the row, never 0 and

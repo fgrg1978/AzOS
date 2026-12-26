@@ -23,9 +23,9 @@ echo "$KCONFIG_CONFIG $*" >>"$CALLS"
 case "$KCONFIG_CONFIG" in
     *declined*) echo 'panicked: ["SH.ELF|declined|Endpoint|endpoint.x"]'; echo 'test result: FAILED. 0 passed; 1 failed'; exit 101 ;;
     *renamed*) echo 'test result: ok. 1 passed; 0 failed; 499 filtered out' ;;
-    *.relaxed) echo 'test result: ok. 2 passed; 0 failed; 498 filtered out' ;;
+    *.relaxed) echo 'test result: ok. 3 passed; 0 failed; 497 filtered out' ;;
     *cramped*) echo 'validation FAIL: KERNEL_HEAP_SIZE is not below RAM_SIZE'; exit 101 ;;
-    *) echo 'test result: ok. 2 passed; 0 failed; 498 filtered out' ;;
+    *) echo 'test result: ok. 3 passed; 0 failed; 497 filtered out' ;;
 esac
 """
 

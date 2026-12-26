@@ -274,6 +274,9 @@ pub enum WindowRefusal {
     /// Registers another device has, or that the firmware keeps: the address comes from the device tree or from the function
     /// itself, which can name any.
     OtherDevice = 9,
+    /// The screen the firmware set up. The kernel's console and its trusted line are on it, and a program draws there through
+    /// the display interface alone: no row has its memory, the display server's neither.
+    Screen = 10,
 }
 
 /// Which registers of a device a map asks for.
@@ -309,9 +312,12 @@ pub const LINKS: usize = azos_limits::HWBUS_LINKS;
 pub const BLOCK_FRAMES: usize = 64;
 
 /// The block a `compatible` string names, when it is an interrupt controller,
-/// an IOMMU or a PCI host bridge: a window that is one, or overlaps one, is not
+/// an IOMMU, a PCI host bridge or the firmware's screen: a window that is one, or overlaps one, is not
 /// ring 3's.
 fn block_of(c: &str) -> Option<WindowRefusal> {
+    if c == "simple-framebuffer" {
+        return Some(WindowRefusal::Screen);
+    }
     let mut found = None;
     for t in c.split(|ch| ch == ',' || ch == '-') {
         // A whole token, with a trailing revision number (`plic0`, `gic400`).

@@ -913,12 +913,16 @@ pub fn task_exit_with_code(code: i32) -> ! {
             // The exit notice goes out here, after the exit hook and the address-space teardown (Linux's `exit_mm` before `exit_notify`): a parent's `wait` returns only once this task's capabilities, handles and memory are back, so a parent that reaps and at once forks never competes with a half-torn-down child. Before the Zombie mark, because from there the slot may be freed on any switch. A parent polling `wait` with `yield` at a higher priority on this hart stalled it when the notice sat earlier; the cure is on the waiting side, a poll sleeps between looks. `note_exit` counts a notice published while the address space is still held (`EARLY_EXIT_NOTICES`, syscall 605).
             crate::prof::add(15, t_ph);
             let t_ph = crate::prof::t();
+            // Before the notice: whoever it wakes to see that all of a subtree ended finds this one over.
+            let ended = crate::domain::record_end(task_domain(idx), last, code);
             // Off the task list first ([`task_ended_at`]): a parent on another CPU reaps the moment the notice is out, and a reaped child is not listed.
             view_note(idx);
             note_exit(idx, code);
             crate::prof::add(14, t_ph);
             // The process's end is told to the ports bound to its Domain after its exit notice, in the task's own context (a wake is not safe where the slot is reaped).
-            crate::domain::end_member(task_domain(idx), last, code);
+            if ended {
+                crate::domain::tell_end(task_domain(idx), code);
+            }
 
             classes::on_task_exit(idx);
             azos_sync::held::held_forget(exit_tid);
@@ -1571,16 +1575,24 @@ pub fn take_exit_note_of_domain(parent_tid: u32, domain: crate::domain::Key) -> 
         EXIT_NOTICES_QUEUED.fetch_sub(1, Ordering::Release);
         return Ok(r);
     }
-    let live = domain != crate::domain::NONE
+    let live = live_child_of_domain(parent_tid, domain);
+    drop(t);
+    Err(if live { WaitpidMiss::NotYet } else { WaitpidMiss::NotOurs })
+}
+
+/// Under `EXIT_NOTE`, so a child that is ending is still this or has its notice.
+fn live_child_of_domain(parent_tid: u32, domain: crate::domain::Key) -> bool {
+    parent_tid != 0
+        && domain != crate::domain::NONE
         && (0..MAX_TASKS).any(|i| {
             PARENT_TID[i].load(Ordering::Relaxed) == parent_tid && task_domain(i) == domain && tid_for_idx(i).is_some()
-        });
-    drop(t);
-    if parent_tid != 0 && live {
-        Err(WaitpidMiss::NotYet)
-    } else {
-        Err(WaitpidMiss::NotOurs)
-    }
+        })
+}
+
+/// Would [`take_exit_note_of_domain`] answer now or later: a child of `parent_tid` runs in `domain`, or its notice waits. Takes nothing.
+pub fn has_child_of_domain(parent_tid: u32, domain: crate::domain::Key) -> bool {
+    let t = EXIT_NOTE.lock();
+    exit_note::waits_of_domain(&*t, parent_tid, domain) || live_child_of_domain(parent_tid, domain)
 }
 
 /// The Domain the ended child `child_tid` of `parent_tid` ran in, while its notice waits to be reaped.

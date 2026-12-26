@@ -14,7 +14,10 @@ use crate::usbcore::pipe::{Completion, Dir, PipeEnd, PipeRings, Status, Transfer
 use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
 
 /// Claims one placed driver holds at once.
-pub const MAX_HELD: usize = 8;
+pub const MAX_HELD: usize = {
+    let hid = azos_limits::USB_HID_MAX_IFACES as usize;
+    if hid > 8 { hid } else { 8 }
+};
 /// Undecodable or out-of-contract slots after which [`Bridge::faulted`] says so.
 const MAX_STRIKES: u32 = 8;
 /// Pumps a removed device's pipe or `Detach` waits on a full ring the driver does not read; then it is dropped, counted and struck.

@@ -14,6 +14,8 @@ pub const NAME: u32 = 0x41;
 const OWNER: u32 = azos_abi::syscall_nr::FUTEX_PI_OWNER_MASK;
 const WAITERS: u32 = azos_abi::syscall_nr::FUTEX_PI_WAITERS;
 const DIED: u32 = azos_abi::syscall_nr::FUTEX_PI_OWNER_DIED;
+/// A word an owner let go with [`DIED`] set.
+const CLOSED: u32 = OWNER | DIED;
 
 thread_local! {
     pub static TRAPS: Cell<u32> = const { Cell::new(0) };
@@ -59,6 +61,7 @@ struct Waiter {
     on: usize,
     kind: Kind,
     owns: bool,
+    closed: bool,
 }
 
 #[derive(Default)]
@@ -73,7 +76,7 @@ pub static REQUEUE_CALLS: AtomicU32 = AtomicU32::new(0);
 
 fn join(m: &mut Model, name: u32, on: usize, kind: Kind) -> u64 {
     m.next += 1;
-    m.queue.push(Waiter { id: m.next, name, on, kind, owns: false });
+    m.queue.push(Waiter { id: m.next, name, on, kind, owns: false, closed: false });
     m.next
 }
 
@@ -94,6 +97,10 @@ fn sleep_until_owner(mut m: std::sync::MutexGuard<'static, Model>, id: u64, time
             leave(&mut m, id);
             return 0;
         }
+        if slot(&mut m, id).is_some_and(|w| w.closed) {
+            leave(&mut m, id);
+            return status(Status::NotRecoverable);
+        }
         if forever {
             m = CV.wait(m).unwrap();
         } else {
@@ -110,13 +117,22 @@ fn sleep_until_owner(mut m: std::sync::MutexGuard<'static, Model>, id: u64, time
 pub fn trylock(addr: usize) -> isize {
     match word(addr).compare_exchange(0, mine(), Ordering::Acquire, Ordering::Relaxed) {
         Ok(_) => 0,
+        Err(w) if w & !WAITERS == CLOSED => status(Status::NotRecoverable),
         Err(_) => status(Status::Again),
     }
+}
+
+/// The caller holds the lock at `addr`, a `PiLock` (one word), and takes it from an owner that ended.
+pub fn owner_ended(addr: usize) {
+    word(addr).fetch_or(DIED, Ordering::AcqRel);
 }
 
 /// A held word: the kernel marks it waited on before the caller sleeps.
 pub fn lock(addr: usize) -> isize {
     let w = word(addr);
+    if w.load(Ordering::Acquire) & !WAITERS == CLOSED {
+        return status(Status::NotRecoverable);
+    }
     if !BLOCKING.with(Cell::get) {
         if w.load(Ordering::Relaxed) == 0 {
             w.store(mine(), Ordering::Release);
@@ -128,6 +144,9 @@ pub fn lock(addr: usize) -> isize {
     let mut m = M.lock().unwrap();
     loop {
         let seen = w.load(Ordering::Acquire);
+        if seen & !WAITERS == CLOSED {
+            return status(Status::NotRecoverable);
+        }
         if seen & OWNER == 0 {
             if w.compare_exchange(seen, mine() | (seen & DIED), Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 return 0;
@@ -146,6 +165,12 @@ pub fn unlock(addr: usize) -> isize {
         return status(Status::NotOwner);
     }
     let mut m = M.lock().unwrap();
+    if w.load(Ordering::Acquire) & DIED != 0 {
+        w.store(CLOSED, Ordering::Release);
+        m.queue.iter_mut().filter(|q| q.on == addr && q.kind == Kind::Lock).for_each(|q| q.closed = true);
+        CV.notify_all();
+        return 0;
+    }
     let heir = m.queue.iter_mut().filter(|q| q.on == addr && q.kind == Kind::Lock && !q.owns).min_by_key(|q| q.id);
     match heir {
         Some(q) => {

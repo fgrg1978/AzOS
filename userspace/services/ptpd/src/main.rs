@@ -116,7 +116,12 @@ impl Host for Env {
             Event::NoUtc => say(format_args!("[ptpd] master states no valid UTC offset on the PTP timescale: no sample")),
             Event::Ignored(id) => say(format_args!("[ptpd] grandmaster {:02x?} is not in the [clock] row's masters: ignored", id)),
             Event::Sample { offset_ns, delay_ns, how } => {
-                say(format_args!("[ptpd] offset {} ns, round trip {} ns: {:?}", offset_ns, delay_ns, how))
+                let by = match &self.link {
+                    Link::Eth(q) if q.stamps.by_nic() => "by the NIC",
+                    Link::Eth(_) => "at the driver",
+                    Link::Udp { .. } => "at the socket",
+                };
+                say(format_args!("[ptpd] offset {} ns, round trip {} ns, stamped {}: {:?}", offset_ns, delay_ns, by, how))
             }
         }
     }

@@ -385,20 +385,17 @@ fn a_trial_that_never_confirms_is_rolled_back_to_the_snapshot() {
     run(&mut v, d, 0);
     let kept = apps(&mut v);
     assert_eq!(kept.keys().collect::<Vec<_>>(), vec!["OTHER.ELF"]);
-    // The new one begins a trial at a boot with 1 unconfirmed boot behind it.
     let new = stage(&mut v, &acme());
-    let (_, a, _) = run(&mut v, d, 1);
+    let (_, a, _) = run(&mut v, d, 0);
     let trial = a.trial.expect("trial");
     assert_eq!(apps(&mut v).len(), 2);
-    // Two failed boots later it is still on probation: rows merge, nothing moves.
-    for prior in [2, 3] {
-        let (t, a, log) = run(&mut v, d, prior);
-        assert_eq!(a.packages, 2, "both packages are still applied at prior {prior}");
-        assert!(t.tasks().iter().any(|r| r.name.as_bytes() == b"ACME.ELF"));
-        assert!(log.notes.iter().any(|n| n.contains("not confirmed yet")), "{:?}", log.notes);
-    }
-    // The third failed boot spends the attempts (prior 4 - base 1 = 3).
-    let (t, a, log) = run(&mut v, d, 4);
+    // One failed boot later it is still on probation: rows merge, nothing moves.
+    let (t, a, log) = run(&mut v, d, 1);
+    assert_eq!(a.packages, 2, "both packages are still applied");
+    assert!(t.tasks().iter().any(|r| r.name.as_bytes() == b"ACME.ELF"));
+    assert!(log.notes.iter().any(|n| n.contains("not confirmed yet")), "{:?}", log.notes);
+    // The second one leaves the slot its last attempt (3): the boot that uses it has the package no more.
+    let (t, a, log) = run(&mut v, d, 2);
     assert_eq!(a.packages, 1, "only the confirmed package is applied");
     assert!(t.tasks().iter().all(|r| r.name.as_bytes() != b"ACME.ELF"));
     assert_eq!(apps(&mut v), kept, "APPS/ is what the snapshot held");
@@ -557,7 +554,7 @@ fn unread_table_keeps_the_trial() {
     let d = signed_device();
     let mut v = volume();
     stage(&mut v, &acme());
-    let (_, a, _) = run(&mut v, d, 1);
+    let (_, a, _) = run(&mut v, d, 0);
     let trial = a.trial.expect("a trial");
     let root = v.root();
     let e = v.lookup(root, proto::TABLE).unwrap();
@@ -841,10 +838,88 @@ fn the_trial_rule_is_the_ab_rule() {
     assert_eq!(trial_next(0, 0, 3, 4, 5), Next::Confirm);
     assert_eq!(trial_next(5, 0, 3, 4, 5), Next::Confirm, "a later good boot confirms");
     assert_eq!(trial_next(0, 1, 3, 4, 4), Next::Wait);
-    assert_eq!(trial_next(0, 2, 3, 4, 4), Next::Wait);
-    assert_eq!(trial_next(0, 3, 3, 4, 4), Next::RollBack);
-    assert_eq!(trial_next(2, 4, 3, 4, 4), Next::Wait, "attempts count from the boot that took the snapshot");
-    assert_eq!(trial_next(2, 5, 3, 4, 4), Next::RollBack);
+    assert_eq!(trial_next(0, 2, 3, 4, 4), Next::RollBack);
+    assert_eq!(trial_next(2, 2, 3, 4, 4), Next::Wait, "an orderly reboot spends nothing");
+    assert_eq!(trial_next(2, 3, 3, 4, 4), Next::RollBack);
+}
+
+/// A package that fails its boots is out before the machine is in safe mode: the counter of the boot that takes it out
+/// (`prior + 1`) is not past the slot's attempts (`ota_boot_exhausted`), so that boot runs and can be confirmed.
+#[test]
+fn failed_trial_leaves_an_attempt() {
+    use proto::{trial_next, Next};
+    for max in 2..=8u32 {
+        for base in 0..max - 1 {
+            let ends = (base + 1..=max + 1).find(|&prior| trial_next(base, prior, max, 0, 0) == Next::RollBack).expect("it ends");
+            assert!(ends + 1 <= max, "{max} attempts, begun at {base}: rolled back at {ends}, in safe mode");
+        }
+    }
+}
+
+/// A trial begun in safe mode, and then a kernel whose count starts at 0: the package may not spend the new kernel's last attempt.
+#[test]
+fn restarted_count_ends_the_trial() {
+    use proto::{trial_next, Next};
+    for base in 3..=6 {
+        let told: Vec<Next> = (0..3).map(|prior| trial_next(base, prior, 3, 0, 0)).collect();
+        assert_eq!(told, vec![Next::Wait, Next::Wait, Next::RollBack], "begun at {base}");
+    }
+}
+
+/// A new package takes no boot of a slot that already failed one, nor of one in safe mode: it waits, staged, and is told.
+#[test]
+fn trial_waits_for_confirmed_boot() {
+    let d = signed_device();
+    let mut v = volume();
+    let name = stage(&mut v, &acme());
+    for prior in 1..=4 {
+        let (t, a, log) = run(&mut v, d, prior);
+        assert_eq!((a.packages, a.trial, a.fresh.len()), (0, None, 0), "{prior} failed boot(s): {:?}", log.notes);
+        assert_eq!(rows_named(&t, b"ACME.ELF"), 0);
+        assert!(log.notes.iter().any(|n| n.contains("applied at the first start after a confirmed boot")), "{:?}", log.notes);
+        assert!(apps(&mut v).is_empty() && v.snapshots().is_empty());
+        assert_eq!(staged(&mut v), vec![name.clone()], "it is still there");
+    }
+    assert!(run(&mut v, d, 0).1.trial.is_some());
+    assert_eq!(run(&mut v, d, 1).1.packages, 1, "its second boot");
+    assert_eq!(run(&mut v, d, 2).1.packages, 0, "and no third one");
+}
+
+/// An upgrade that waits for a confirmed boot leaves the old version running.
+#[test]
+fn waiting_upgrade_keeps_old_version() {
+    let d = signed_device();
+    let mut v = volume();
+    let (old, new) = (acme_at("1.0.0", 7), acme_at("1.3.0", 11));
+    stage(&mut v, &old);
+    run(&mut v, d, 0);
+    run(&mut v, d, 0);
+    let before = apps(&mut v);
+    stage_upgrade(&mut v, &old, &new);
+    let (t, a, log) = run(&mut v, d, 1);
+    assert_eq!((a.packages, a.trial, a.skipped), (1, None, 0), "{:?}", log.notes);
+    assert_eq!(rows_named(&t, b"ACME.ELF"), 1);
+    assert_eq!(apps(&mut v), before);
+    assert!(run(&mut v, d, 0).1.trial.is_some(), "the upgrade goes on");
+}
+
+/// A rollback the volume fails is on record, by package, and is tried again.
+#[test]
+fn failed_rollback_is_recorded() {
+    let d = signed_device();
+    let mut v = volume();
+    let (package, unlike) = (acme(), other());
+    stage(&mut v, &package);
+    run(&mut v, d, 0);
+    v.device_mut().fail_reads_of(own_bytes(&package, &unlike));
+    let (_, _, log) = run(&mut v, d, 2);
+    let id = azos_pkg::receipt::id_prefix(&Package::parse(&package).unwrap().id());
+    let of_it: Vec<u64> = log.records.iter().filter(|p| p.verdict == Verdict::Refuse as u8 && p.image_hash_prefix == id).map(|p| p.n[2]).collect();
+    assert_eq!(of_it, vec![azos_pkg::Refusal::Boot(proto::BootWhy::NotUndone).code()], "{:?}", log.notes);
+    v.device_mut().bad.clear();
+    assert!(table(&mut v).iter().any(|(_, s)| *s == SnapState::Trial), "the trial stays");
+    run(&mut v, d, 3);
+    assert!(apps(&mut v).is_empty() && staged(&mut v).is_empty(), "and the next boot ends it");
 }
 
 // ── launch grants: a package row that starts ──────────────────────

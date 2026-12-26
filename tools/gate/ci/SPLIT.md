@@ -44,7 +44,7 @@ only copy of the layout.
 
 ```layout
 area/actuation-domains.sh ^(subdir_host_cfg)$
-area/arch-aarch64.sh ^(entropy_firmware_dtb|entropy_boot_verdict|hyp_halt_row|pkgup_volume)$
+area/arch-aarch64.sh ^(entropy_firmware_dtb|entropy_boot_verdict|hyp_halt_row)$
 area/block.sh ^(blk_stall_qemu)$
 area/build-gate.sh ^(farm_board_row)$
 area/buses-sensors.sh ^(tpm_swtpm_up|tpm_swtpm_down|tpm_bus_verdict)$

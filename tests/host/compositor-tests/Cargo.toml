@@ -13,7 +13,6 @@ description = "Host-side tests for the compositor: the Compositor object and its
 # (tools/gate/ci_check.sh, rows compositor-tests).
 canary-no-rw-check = []
 canary-lost-window-stays = []
-canary-lock-leaks-on-unwind = []
 canary-no-safety-reserve = []
 canary-no-class-raise = []
 canary-safety-badge-any = ["azos_devif/safety-badge-any-canary"]

@@ -1190,6 +1190,47 @@ fn unlisted_core_blocks_are_refused() {
     assert_eq!(bus.claim_user_window_by(bar, 1, Part::FIRST), Err(PartRefusal::NotRing3));
 }
 
+/// The memory of the firmware's screen is in no window of any bus: a graphics card's BAR that holds it, a node that names it or lies
+/// in its last page, and a card found after the rows were read. The card beside it keeps its own.
+/// Mutants `screen-block-shown`, `screen-node-unnamed`.
+#[test]
+fn screen_memory_in_no_window() {
+    const SCREEN: u64 = 0xfd00_0000;
+    let mut bus = checked_bus();
+    let mut rec = Recorder::default();
+    bus.set_user_pages(0x1000, true);
+    bus.protect_block(b"", Some(WindowRefusal::Screen), &[(SCREEN, 0x2f_f800)], true);
+    bus.protect_block(b"simple-framebuffer\0", None, &[(0x9000_0000, 0x1000)], true);
+    let card = bus.add(pci(0x1b36, 0x0005, 0xff_0000, 1).with_window(SCREEN, 0x100_0000), &mut rec).unwrap();
+    let node = bus.add(Device::dt("fb@1", b"simple-framebuffer\0", 0xa000_0000, 0x1000, 1), &mut rec).unwrap();
+    let tail = bus.add(Device::dt("w@1", b"vendor,thing\0", SCREEN + 0x2f_f800, 0x800, 1), &mut rec).unwrap();
+    let named = bus.add(Device::dt("w@2", b"vendor,thing\0", 0x9000_0000, 0x1000, 1), &mut rec).unwrap();
+    let beside = bus.add(pci(0x1b36, 0x0005, 0xff_0000, 2).with_window(SCREEN + 0x100_0000, 0x1000), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(&[]), &mut rec);
+    let late = bus.add(pci(0x1b36, 0x0005, 0xff_0000, 3).with_window(SCREEN + 0x1000, 0x1000), &mut rec).unwrap();
+    bus.bind_all(&rules(&[], Policy::Auto), &mut Fake::with(&[]), &mut rec);
+    for h in [card, node, tail, named, late] {
+        assert_eq!((bus.window_refusal(h), bus.user_window(h)), (Some(WindowRefusal::Screen), None));
+        assert_eq!(bus.claim_user_window_by(h, 1, Part::FIRST), Err(PartRefusal::NotRing3));
+    }
+    assert_eq!(bus.user_window(beside), Some((SCREEN + 0x100_0000, 0x1000)));
+}
+
+/// Every screen the boot can draw on is named to the bus with the firmware's other addresses, before the first device is listed.
+/// Mutants `screen-dt-unsaid`, `screen-efi-unsaid`, `screen-limine-unsaid`.
+#[test]
+fn boot_names_firmware_screens() {
+    let part = |text: &'static str, from: &str| text.split(from).nth(1).and_then(|b| b.split("\n}\n").next()).expect("the function");
+    let tree = part(include_str!("../../../../kernel/src/boot/hwbus.rs"), "fn protect_core_blocks(");
+    assert!(tree.contains("azos_dtb::dtb_simple_framebuffer(blob)"));
+    assert!(tree.contains("b.protect_block(b\"\", Some(WindowRefusal::Screen), &[(s.base, bytes)], true)"));
+    let pc = part(include_str!("../../../../kernel/src/entry/x86_64/boot_hooks.rs"), "fn firmware_windows(");
+    assert!(pc.contains("f(Why::Screen, s.phys, s.bytes());"));
+    assert!(pc.contains("f(Why::Screen, s.base, u64::from(s.pitch) * u64::from(s.height));"));
+    let drawn = part(include_str!("../../../../kernel/src/boot/fb.rs"), "fn discover(");
+    assert_eq!(drawn.matches("WindowKind::Registers").count(), 3, "a source the firmware placed, which the bus is not told of");
+}
+
 /// Nothing can be checked against a core block's frame that is missing, so every window is refused: the node has more than the
 /// walk reports, or the table is full. An ordinary node with more costs only itself.
 ///

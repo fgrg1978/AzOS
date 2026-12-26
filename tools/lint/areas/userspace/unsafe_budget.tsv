@@ -12,8 +12,8 @@
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/libsys	130	21	1	4	0	91
 crates/core/libsys-macros	0	0	0	2	1	-
-crates/core/rt-core	26	11	1	1	0	91
-crates/core/stdrt	61	6	4	2	0	-
+crates/core/rt-core	26	11	1	1	0	83
+crates/core/stdrt	60	6	4	2	0	-
 sdk/driver	0	0	0	0	1	-
 userspace/lib/names	0	0	0	0	1	-
 userspace/services/namesd	0	0	0	0	1	-

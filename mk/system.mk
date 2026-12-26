@@ -74,7 +74,7 @@ define system_volume_recipe
 	$(call provision_and_sign_config,$@.tmp_config.ini,$@.tmp_config.sig,$(if $(system_on_qemu),,$(BOARD_SIGN_PRIV)),$(SYSTEM_KCONFIG_$(SYS_ISA)))
 	mcopy -i $@ $@.tmp_config.ini ::CONFIG.INI
 	mcopy -i $@ $@.tmp_config.sig ::CONFIG.SIG
-	$(if $(call topo_required,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(call topo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),$(SYSTEM_SELECT_$(SYS_ISA)),$(OUT_BUILD)/topo/sys-$(SYS_ISA),$@,$(if $(system_on_qemu),$(TOPO_PRIV),$(BOARD_SIGN_PRIV))))
+	$(if $(call topo_signed,$(SYSTEM_KCONFIG_$(SYS_ISA))),$(call topo_bind,$(SYS_ISA),$(SYSTEM_KCONFIG_$(SYS_ISA)),$(SYSTEM_SELECT_$(SYS_ISA)),$(OUT_BUILD)/topo/sys-$(SYS_ISA),$@,$(if $(system_on_qemu),$(TOPO_PRIV),$(BOARD_SIGN_PRIV))))
 	mcopy -i $@ $@.tmp_bootmeta ::BOOTMETA
 	@rm -f $@.tmp_hello.txt $@.tmp_config.ini $@.tmp_config.sig $@.tmp_bootmeta
 	@echo "[DISK] $(SYS_ISA) FAT32 image: $@ ($(words $(SYS_ELFS)) ring-3 images from $(KCONFIG_CONFIG))"
@@ -97,9 +97,13 @@ SYSTEM_SELECT_riscv64 = $(RISCV64_SELECT)
 SYSTEM_SELECT_aarch64 = $(AARCH64_SELECT)
 SYSTEM_SELECT_x86_64  = $(X86_64_SELECT)
 topo_required = $(shell grep -qsx 'CONFIG_TOPOLOGY_SOURCE_SIGNED_REQUIRED=y' '$(1)' && echo y)
+# Packages are admitted against a signed topology only, so a development image with a package volume carries the set too:
+# it names the TEST key as a signer. A release for QEMU carries none, as its kernel takes nothing the TEST key signed.
+topo_packages = $(shell for o in PKG_VOLUME BUILD_TYPE_DEV BOARD_QEMU TOPOLOGY_SOURCE_SIGNED_OR_BUILTIN; do grep -qsx "CONFIG_$$o=y" '$(1)' || exit 0; done; echo y)
+topo_signed = $(or $(call topo_required,$(1)),$(call topo_packages,$(1)))
 system_on_qemu = $(shell grep -qsx 'CONFIG_BOARD_QEMU=y' '$(SYSTEM_KCONFIG_$(SYS_ISA))' && echo y)
 system_models = $(if $(system_on_qemu),$(OUT_BUILD),$(BOARD_DIR))
-system_topo_deps = $(SYSTEM_KCONFIG_$(1)) $(BOARD_PRIV_STAMP) $(if $(call topo_required,$(SYSTEM_KCONFIG_$(1))),$(call topo_image_hashes,$(1)) $(TOPO_EMIT_DEPS) $(TOPO_PRIV))
+system_topo_deps = $(SYSTEM_KCONFIG_$(1)) $(BOARD_PRIV_STAMP) $(if $(call topo_signed,$(SYSTEM_KCONFIG_$(1))),$(call topo_image_hashes,$(1)) $(TOPO_EMIT_DEPS) $(TOPO_PRIV))
 
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_ISA := riscv64
 $(SYSTEM_VOLUME_BASE_riscv64): SYS_INI := $(DISK_INI_riscv64)

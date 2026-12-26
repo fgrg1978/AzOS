@@ -1193,6 +1193,138 @@ fn order_outlives_its_top() {
     free_all(up);
 }
 
+/// **A subtree is over when nobody started beneath its top is left**, whatever parent the last one hangs under and whoever has the top's
+/// place by then.
+///
+/// **Canary (mutants `subtree-forgets-the-moved`, `subtree-asks-top-only`, `told-end-still-counts`).** A wait answers with a child running.
+#[test]
+fn subtree_ends_with_its_last() {
+    use domain::Beneath::{Ended, Live};
+    let _s = serial();
+    let up = domain::create().unwrap();
+    let top = domain::create_child(up).unwrap();
+    let child = domain::create_child(top).unwrap();
+    let beside = domain::create_child(up).unwrap();
+    assert!(domain::leave(top));
+    assert!(!domain::within(child, top));
+    assert_eq!((domain::beneath(top), domain::beneath(beside)), (Live, Live));
+    let taken: Vec<Key> = std::iter::from_fn(domain::create).collect();
+    assert!(taken.iter().any(|&k| domain::index(k) == domain::index(top)), "its place is taken");
+    assert_eq!(domain::beneath(top), Live);
+    taken.into_iter().for_each(free_all);
+    let late = domain::create_child(child).unwrap();
+    assert!(domain::leave(child));
+    assert_eq!(domain::beneath(top), Live, "one it started later");
+    assert!(domain::depart(late));
+    domain::end_member(late, true, 0);
+    assert_eq!((domain::beneath(top), domain::beneath(up)), (Ended, Live), "told, and not yet reaped");
+    domain::leave_departed(late);
+    assert_eq!(domain::beneath(top), Ended);
+    free_all(beside);
+    free_all(up);
+}
+
+/// A Domain keeps so many of those above it. Once one that ended had to go, nobody says of it that all beneath it ended while a Domain
+/// lives that may be; the newer ones are still known.
+///
+/// **Canary (mutant `dropped-line-untold`).** The wait on it answers with one beneath it alive.
+#[test]
+fn long_line_says_so() {
+    use domain::Beneath::{Ended, Live, Untold};
+    let _s = serial();
+    let top = domain::create().unwrap();
+    let (mut last, mut before) = (top, top);
+    for n in 0..=domain::LINE_KEPT {
+        assert_eq!(domain::beneath(top), Live, "generation {n}");
+        before = last;
+        last = domain::create_child(before).unwrap();
+        assert!(domain::leave(before));
+    }
+    assert_eq!((domain::beneath(top), domain::beneath(before)), (Untold, Live));
+    let taken: Vec<Key> = std::iter::from_fn(domain::create).collect();
+    assert_eq!(domain::beneath(top), Untold, "with its place taken");
+    taken.into_iter().for_each(free_all);
+    free_all(last);
+    assert_eq!((domain::beneath(top), domain::beneath(before)), (Ended, Ended));
+}
+
+/// A program that starts one Domain through another without end loses those far above it, and says nothing of anybody else's.
+///
+/// **Canary (mutant `short-line-spoils-all`).** Every wait answers that it cannot tell while that program runs.
+#[test]
+fn long_line_spoils_no_other() {
+    let _s = serial();
+    let other = domain::create().unwrap();
+    assert!(domain::leave(other));
+    let taker = domain::create().unwrap();
+    assert_eq!(domain::index(taker), domain::index(other), "its place is another's");
+    let mut last = domain::create().unwrap();
+    for _ in 0..600 {
+        let next = domain::create_child(last).unwrap();
+        assert!(domain::leave(last));
+        last = next;
+    }
+    assert_eq!(domain::beneath(other), domain::Beneath::Ended);
+    free_all(last);
+    free_all(taker);
+}
+
+/// A key comes back when its place starts its generations over. Its new Domain did not start what the first one did.
+///
+/// **Canary (mutant `line-keeps-old-keys`).** The wait for the new one lasts as long as a stranger's child.
+#[test]
+fn wrapped_key_has_no_line() {
+    use domain::Beneath::{Ended, Live};
+    let _s = serial();
+    domain::set_sweep_hook(note_sweep);
+    let probe = domain::create().unwrap();
+    let slot = domain::index(probe);
+    assert!(domain::leave(probe) && domain::seed_gen(slot, 0));
+    let top = domain::create().unwrap();
+    let child = domain::create_child(top).unwrap();
+    let below = domain::create_child(child).unwrap();
+    assert!(domain::leave(top) && domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+    let again = domain::create().unwrap();
+    assert_eq!(again, top, "the key is given a second time");
+    let own = domain::create_child(again).unwrap();
+    assert!(domain::leave(again));
+    assert_eq!(domain::beneath(again), Live, "its own child");
+    free_all(own);
+    assert_eq!((domain::beneath(again), domain::beneath(child)), (Ended, Live));
+    let late = domain::create_child(child).unwrap();
+    assert!(domain::leave(child));
+    assert_eq!(domain::beneath(child), Live, "the rest of the line is kept");
+    free_all(below);
+    free_all(late);
+    assert_eq!(domain::beneath(child), Ended);
+}
+
+/// No lock is held for the look at every place: a child born where it already looked, whose parent ends before it gets there, is found.
+///
+/// **Canary (mutant `birth-behind-the-look`).** The wait answers with that child alive.
+#[test]
+fn birth_behind_the_look() {
+    use domain::Beneath::{Ended, Live};
+    let _s = serial();
+    let low = domain::create().unwrap();
+    let top = domain::create().unwrap();
+    let parent = domain::create_child(top).unwrap();
+    assert!(domain::leave(top) && domain::leave(low));
+    assert!(domain::index(low) < domain::index(parent), "a place it looks at first");
+    let mut born = None;
+    let found = domain::beneath_at(top, |i| {
+        if i == domain::index(parent) && born.is_none() {
+            born = domain::create_child(parent);
+            assert!(domain::leave(parent));
+        }
+    });
+    let born = born.expect("a place");
+    assert!(domain::index(born) < domain::index(parent));
+    assert_eq!(found, Live);
+    free_all(born);
+    assert_eq!(domain::beneath(top), Ended);
+}
+
 /// Orders on a Domain and on one above it are one from then on: each is over when both are, and a stop of the lower reaches no more.
 ///
 /// **Canary (mutant `meeting-orders-forget-one`).** The first caller hears that all ended with a child of its Domain alive.

@@ -669,9 +669,9 @@ upgrading a package needs three things of a device:
 
 | What | Where it comes from |
 |------|---------------------|
-| The partition with the GUID `PKG_VOLUME_PARTITION`, holding an azvol volume | The disk `make build` makes, `PKG_VOLUME_MIB` large (`tools/image/mkazvol.py`, `tools/image/make_parted_disk.py --packages`). A disk that the system installer (`INSTALL.ELF`) writes, or that a board flashes, does not have it: whoever lays that disk out adds it |
-| The `[volume.pkg]` row and the installer's write tree on `/pkg` | The built-in topology. A signed topology replaces it and carries both itself; `make topo-volume` writes them |
-| A signer | A `[signer.NAME]` section of the signed topology ([static-topology.md](design/static-topology.md)). The kernel and the installer admit packages against a signed topology only, so a device with none installs no package. A development build (`BUILD_TYPE_DEV`, TEST topology key) names the TEST key (`tools/keys/test_pub.bin`) as `[signer.test]` in its built-in topology, with no warrant, so `make topo-volume` carries it; every other build, a development one with a fleet's topology key included, refuses a topology that names that key, under any name. A build made without that file cannot tell the key: a release build then fails, and any other admits no signer |
+| The partition with the GUID `PKG_VOLUME_PARTITION`, holding an azvol volume | The disk `make build` makes, `PKG_VOLUME_MIB` large (`tools/image/mkazvol.py`, `tools/image/make_parted_disk.py --packages`). A disk that a board flashes does not have it: whoever lays that disk out adds it. Neither has the one that the system installer (`INSTALL.ELF`) writes, and it says so at the end: a partition of zeros does not mount, only `mkazvol.py` on the build host makes an empty volume, and the medium carries none for the installer to copy |
+| The `[volume.pkg]` row and the installer's write tree on `/pkg` | The built-in topology. A signed topology replaces it and carries both itself; `make build` and `make topo-volume` write them |
+| A signer | A `[signer.NAME]` section of the signed topology ([static-topology.md](design/static-topology.md)). The kernel and the installer admit packages against a signed topology only, so a device with none installs no package. A development build (`BUILD_TYPE_DEV`, TEST topology key) names the TEST key (`tools/keys/test_pub.bin`) as `[signer.test]` in its built-in topology, with no warrant. For QEMU, `make build` signs that topology with the TEST key and puts it on the system volume, so its disk installs packages the TEST key signed; `make topo-volume` does it to another image; every other build, a development one with a fleet's topology key included, refuses a topology that names that key, under any name. A build made without that file cannot tell the key: a release build then fails, and any other admits no signer |
 
 Ten machines made from one disk have the same GUID and each opens its own: with a copy of the boot
 disk beside it, the boot disk's partition is the one ([storage.md](storage.md)). A machine that boots
@@ -679,7 +679,10 @@ from another disk and finds two opens neither.
 
 Without the volume, because the option is off or the disk has no such partition, the machine boots
 as it does without packages, says on the console that the volume is not mounted when its topology
-declares it, and the installer answers `refused: no package volume mounted at /pkg`. The
+declares it, and the installer answers `refused: no package volume mounted at /pkg`. A device whose signed topology names
+no signer answers `refused: no signer (..)`, and one that names others `refused: signer`. A volume that
+fails is named by the part that failed (`refused: volume: the journal could not be written`), and a signed
+topology that is not taken by its reason (`refused: no signed topology: its signature does not verify`). The
 whole-system update (above) does not need it. With the volume declared, the boot says whose packages
 it admits: none (`the built-in topology admits no package`, or `the signed topology names no package
 signer`), or how many signers, and whether the TEST key is one of them.
@@ -693,9 +696,12 @@ trusted by the kernel. At the next boot, before the topology is published,
 the candidate topology and writes its programs to `APPS/` after a snapshot of the
 volume. That boot is a trial judged by the same attempt count as an A/B slot:
 confirmed, or rolled back to the snapshot with the packages removed and a
-`package-install` refusal on record. The trial is confirmed only by a boot that
+`package-install` refusal on record. The rollback comes at the slot's last attempt and not after it: that boot
+runs without the packages and can be confirmed, where the next one would be in safe mode. The trial is confirmed only by a boot that
 BOOTMETA's confirmed-boot counter `good` records as good; an orderly reboot before
-the boot-good mark leaves it pending. A boot whose
+the boot-good mark leaves it pending. A trial begins only at a boot with no unconfirmed one before it: after a power cut or
+a crash, and in the safe mode that follows failed boots, a new package waits, the console says so, and it is applied at the first start after a confirmed boot. A rollback
+the volume fails leaves a refusal on record (step 21, detail 7) and is tried again at the next boot. A boot whose
 topology declares the package volume and that gets nothing from it (it does not open, or its state
 does not read), while the boot record says a confirmed boot had packages, says how many it
 lacks on the console and leaves a `package-install` refusal on record (step 21, detail 5). A slot on

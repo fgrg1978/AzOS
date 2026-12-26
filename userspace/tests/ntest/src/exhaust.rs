@@ -116,6 +116,10 @@ fn fill_threads() -> (usize, isize) {
 fn threads(t: &mut Tap) {
     let again = st(sys::Status::Again);
     let first = members();
+    // SAFETY: a stack that is no multiple of 16 is refused before a thread is made.
+    let crooked = unsafe { sys::thread::create_with_tls(parked, addr_of_mut!(STACKS) as usize + STACK - 8, 0, core::ptr::null_mut(), 0) };
+    let word = crooked.map_or_else(|e| e.word(), |_| 0);
+    t.check(b"a thread on a crooked stack is Invalid", word == st(sys::Status::Invalid), word);
     let (n, why) = fill_threads();
     t.check(b"thread creates stop at Again below the most any build allows", why == again && n > 0, n as isize);
     if n == 0 || n == MAX_THREADS {

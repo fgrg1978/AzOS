@@ -8,7 +8,7 @@
 pub mod futex;
 pub mod os;
 
-use azos_stdrt::Status as S;
+use azos_stdrt::{stopped, time, Status as S};
 
 use crate::io::{self, ErrorKind as K};
 
@@ -94,6 +94,7 @@ const KINDS: [(S, K); S::ALL.len()] = [
     (S::PeerReset, K::ConnectionReset),
     (S::Unreachable, K::HostUnreachable),
     (S::TooDeep, K::QuotaExceeded),
+    (S::NotRecoverable, K::Uncategorized),
 ];
 
 const _: () = {
@@ -104,7 +105,9 @@ const _: () = {
     }
 };
 
-/// The error of a failed native call: its status, or the call family's error that carries one.
+/// The error of a failed native call: its status, or the call family's error that carries one. A wait that a stop cut is told after a
+/// rest: `std` calls again.
 pub(crate) fn map_status(s: impl Into<S>) -> io::Error {
-    io::Error::from(KINDS[s.into().index()].1)
+    let s = stopped::heard(s.into(), u64::MAX, time::rest);
+    io::Error::from(KINDS[s.index()].1)
 }

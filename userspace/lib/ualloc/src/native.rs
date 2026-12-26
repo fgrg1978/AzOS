@@ -10,7 +10,7 @@ use core::sync::atomic::AtomicU32;
 use azos_libsys as sys;
 
 use crate::engine::{Config, Fault, Heap, SeedStatus, Stats, Sys};
-use crate::lock::{Lock, Park};
+use crate::lock::Lock;
 
 pub struct NativeSys {
     /// None: never.
@@ -106,20 +106,8 @@ const CFG: Config = Config {
 
 type NativeHeap = Heap<NativeSys, { azos_limits::USER_ALLOC_MAX_MAPS }, { azos_limits::USER_ALLOC_QUARANTINE_SLOTS }>;
 
-struct Futex;
-
-impl Park for Futex {
-    fn wait(word: &AtomicU32, expected: u32) {
-        let _ = sys::futex::wait(word, expected, sys::futex::WAIT_FOREVER);
-    }
-
-    fn wake(word: &AtomicU32) {
-        let _ = sys::futex::wake(word, 1);
-    }
-}
-
 pub struct UserAlloc {
-    lock: Lock<Futex>,
+    lock: Lock<sys::Parked>,
     heap: UnsafeCell<NativeHeap>,
 }
 

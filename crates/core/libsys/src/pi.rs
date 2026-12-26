@@ -46,9 +46,18 @@ impl PiLock {
         self.word.load(Ordering::Relaxed)
     }
 
-    /// Whether the word the caller holds says its previous owner ended holding it: the data the lock guards may be half-written. The caller's unlock clears the mark.
+    /// Whether the word the caller holds says its previous owner ended holding it: the data the lock guards may be half-written. [`PiLock::mark_consistent`] clears the mark. An unlock that leaves it makes the lock answer `NotRecoverable` for good.
     pub fn owner_died(&self) -> bool {
         self.word() & OWNER_DIED != 0
+    }
+
+    /// The caller holds the lock and says that what it guards is whole again. `NotOwner` when the word does not hold `me`.
+    pub fn mark_consistent(&self, me: PiSelf) -> Result<(), Status> {
+        if self.word() & OWNER != me.0 {
+            return Err(Status::NotOwner);
+        }
+        self.word.fetch_and(!OWNER_DIED, Ordering::Relaxed);
+        Ok(())
     }
 
     fn take(&self, me: PiSelf) -> bool {
@@ -57,7 +66,8 @@ impl PiLock {
     }
 
     /// Sleep while another thread holds it. That thread runs at least at this one's attribute until it lets go, and a holder that ended holding it hands the word to its top waiter, with [`PiLock::owner_died`] true.
-    /// `Deadlock` when `me` holds it already, or the wait would close a cycle of owners or put `me` behind more than Kconfig `PI_MAX_DEPTH` of them.
+    /// `Deadlock` when `me` holds it already, or the wait would close a cycle of owners or put `me` behind more than Kconfig `PI_MAX_DEPTH` of them. `NotRecoverable` when an owner told of a dead one let the lock go without
+    /// [`PiLock::mark_consistent`].
     pub fn lock(&self, me: PiSelf) -> Result<(), Status> {
         if self.take(me) {
             return Ok(());
@@ -105,7 +115,13 @@ impl PiCondvar {
 
     /// Let `lock` go, sleep until a signal, and take it again. A spurious return is `Ok`: the caller checks its condition.
     /// `timeout_ns` is relative, `WAIT_FOREVER` for none. `Ok` and `TimedOut` return with the caller holding `lock`; any other error returns with it NOT held (`NotOwner`: it never was, and nothing changed).
+    /// With [`PiLock::owner_died`] still true it is `NotRecoverable` at once, to every waiter too: nobody could hold the lock to signal.
     pub fn wait(&self, lock: &PiLock, me: PiSelf, timeout_ns: u64) -> Result<(), Status> {
+        if lock.word() & (OWNER | OWNER_DIED) == me.0 | OWNER_DIED {
+            let moved = self.broadcast(lock);
+            lock.unlock(me)?;
+            return moved.and(Err(Status::NotRecoverable));
+        }
         self.waiters.fetch_add(1, Ordering::Relaxed);
         let seen = self.seq.load(Ordering::Relaxed);
         if let Err(e) = lock.unlock(me) {

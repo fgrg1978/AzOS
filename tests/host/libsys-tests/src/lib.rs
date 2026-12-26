@@ -139,27 +139,9 @@ mod stall;
 #[path = "../../../../userspace/services/toolbox/src/log_view.rs"]
 mod log_view;
 
-// The ring-3 programs' lock for a shared static, as shipped. Its one syscall,
-// the yield of a contended `lock`, is the host's.
-#[allow(dead_code, reason = "cfg(test) exercises the shared lock through a scheduler stub")]
-#[path = "../../../../crates/core/libsys/src/lock.rs"]
-mod lock;
-std::thread_local! {
-    static YIELDS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-    static ON_YIELD: std::cell::RefCell<Option<Box<dyn FnMut(u32)>>> = const { std::cell::RefCell::new(None) };
-}
-fn yield_now() {
-    let n = YIELDS.with(|y| { y.set(y.get() + 1); y.get() });
-    let hook = ON_YIELD.with(|h| h.borrow_mut().take());
-    match hook {
-        Some(mut f) => {
-            f(n);
-            ON_YIELD.with(|h| *h.borrow_mut() = Some(f));
-        }
-        None => std::thread::yield_now(),
-    }
-}
-
+// The ring-3 programs' lock for a shared static.
+#[allow(dead_code, reason = "cfg(test) drives the model of the calls")]
+mod user_lock;
 
 // The priority-inheriting lock, as shipped. Its three system calls are the
 // model kernel's below.
@@ -206,6 +188,14 @@ mod pi_lock_tests {
         TRAPS.with(|t| t.replace(0))
     }
 
+    /// A lock `me` holds and whose owner before it ended holding it.
+    fn died_and_taken(me: PiSelf) -> PiLock {
+        let l = PiLock::new();
+        assert_eq!(l.lock(me), Ok(()));
+        super::pi_kernel::owner_ended(std::ptr::from_ref(&l) as usize);
+        l
+    }
+
     #[test]
     fn the_pi_lock_writes_its_own_name_and_traps_only_on_contention() {
         traps();
@@ -224,6 +214,25 @@ mod pi_lock_tests {
         assert_eq!((l.word(), traps()), (NAME | 0x8000_0000, 1), "a held word traps");
         assert_eq!(l.unlock(me), Ok(()));
         assert_eq!((l.word(), traps()), (0, 1), "a waited-on word is let go by the kernel");
+    }
+
+    /// A lock whose dead owner was told of: repaired, it is a lock again; let go as it is, it is none ever after.
+    ///
+    /// Mutants `pi-lock-repair-lost`, `pi-lock-repair-any`.
+    #[test]
+    fn only_a_repaired_lock_reopens() {
+        use azos_abi::error::Status;
+        let me = PiSelf::learn().expect("the kernel names the thread");
+        let l = died_and_taken(me);
+        assert!(l.owner_died());
+        assert_eq!(l.mark_consistent(me), Ok(()));
+        assert_eq!((l.owner_died(), l.unlock(me), l.word()), (false, Ok(()), 0));
+        assert_eq!(l.mark_consistent(me), Err(Status::NotOwner), "the caller does not hold it");
+
+        let l = died_and_taken(me);
+        assert_eq!(l.unlock(me), Ok(()));
+        assert_eq!((l.lock(me), l.try_lock(me)), (Err(Status::NotRecoverable), Err(Status::NotRecoverable)));
+        assert_eq!(l.unlock(me), Err(Status::NotOwner));
     }
 }
 
@@ -308,6 +317,32 @@ mod pi_condvar_tests {
         TRAPS.with(|t| t.set(0));
         assert_eq!(s.cv.signal(&s.lock), Ok(()));
         assert_eq!(TRAPS.with(|t| t.get()), 0, "the refused wait left itself counted as a waiter");
+    }
+
+    /// A wait under a lock nobody repaired ends for the caller and for who sleeps on the condition: no thread can hold the
+    /// lock to signal them. Mutant `pi-condvar-sleeps-on-broken`.
+    #[test]
+    fn broken_lock_ends_waits() {
+        let s = Arc::new(Shared::default());
+        let w = {
+            let s = s.clone();
+            std::thread::spawn(move || {
+                let me = named(0x62);
+                s.lock.lock(me).unwrap();
+                s.ready.store(true, Relaxed);
+                s.cv.wait(&s.lock, me, LONG_NS)
+            })
+        };
+        let me = named(0x63);
+        while !s.ready.load(Relaxed) {
+            std::thread::yield_now();
+        }
+        s.lock.lock(me).unwrap();
+        pi_kernel::owner_ended(std::ptr::from_ref(&s.lock) as usize);
+        let from = std::time::Instant::now();
+        assert_eq!(s.cv.wait(&s.lock, me, LONG_NS), Err(Status::NotRecoverable));
+        assert_eq!(w.join().unwrap(), Err(Status::NotRecoverable), "the other waiter");
+        assert!(from.elapsed().as_nanos() < u128::from(LONG_NS / 2), "a wait went on until its limit");
     }
 
     #[test]
@@ -421,108 +456,6 @@ mod pi_condvar_tests {
             t.join().unwrap();
         }
         assert_eq!((s.items.load(Relaxed), s.taken.load(Relaxed)), (0, PRODUCERS * PER));
-    }
-}
-
-#[cfg(test)]
-mod lock_tests {
-    use super::lock::Lock;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    /// One guard at a time: four threads doing a read, a yield and a write
-    /// lose no update. Canary: make `lock` take the flag with a plain store
-    /// instead of the compare-exchange and the count comes up short.
-    #[test]
-    fn one_holder_at_a_time() {
-        static L: Lock<u64> = Lock::new(0);
-        const ROUNDS: u64 = 2_000;
-        let ts: Vec<_> = (0..4)
-            .map(|_| {
-                std::thread::spawn(|| {
-                    for _ in 0..ROUNDS {
-                        let mut g = L.lock();
-                        let v = *g;
-                        std::thread::yield_now();
-                        *g = v + 1;
-                    }
-                })
-            })
-            .collect();
-        for t in ts {
-            t.join().unwrap();
-        }
-        assert_eq!(*L.lock(), 4 * ROUNDS, "two holders at once lost an update");
-    }
-
-    /// A leaked guard keeps the lock: the reference it returns stays the only
-    /// one, and a later `lock` does not get in. Canary: release the flag in
-    /// `leak` and the second thread takes the lock.
-    #[test]
-    fn a_leaked_guard_keeps_the_lock_for_good() {
-        static L: Lock<u32> = Lock::new(7);
-        static GOT: AtomicBool = AtomicBool::new(false);
-        let v: &'static mut u32 = L.lock().leak();
-        *v += 1;
-        // The contender never returns; the process ends with it parked.
-        std::thread::spawn(|| {
-            let _g = L.lock();
-            GOT.store(true, Ordering::SeqCst);
-        });
-        std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!GOT.load(Ordering::SeqCst), "a lock was taken after its guard was leaked");
-        assert_eq!(*v, 8);
-    }
-}
-
-#[cfg(test)]
-mod lock_progress_tests {
-    use super::lock::Lock;
-    use super::{ON_YIELD, YIELDS};
-
-    fn yields() -> u32 {
-        YIELDS.with(|y| y.replace(0))
-    }
-
-    /// An uncontended `lock` never yields. Mutation: yield before the first compare-exchange.
-    #[test]
-    fn uncontended_lock_never_yields() {
-        static L: Lock<u32> = Lock::new(0);
-        yields();
-        for _ in 0..100 {
-            *L.lock() += 1;
-        }
-        assert_eq!(yields(), 0);
-        assert_eq!(*L.lock(), 100);
-    }
-
-    /// The holder runs when a yield gives it the CPU (equal priority): the waiter gets in after one yield.
-    #[test]
-    fn yield_lets_the_holder_finish() {
-        static L: Lock<u32> = Lock::new(0);
-        yields();
-        let mut held = Some(L.lock());
-        ON_YIELD.with(|h| *h.borrow_mut() = Some(Box::new(move |_| drop(held.take()))));
-        drop(L.lock());
-        ON_YIELD.with(|h| *h.borrow_mut() = None);
-        assert_eq!(yields(), 1);
-    }
-
-    /// Strict priority: a yield from a more urgent waiter never lets a lower-priority holder on the same hart run,
-    /// so `lock` loops for as long as the scheduler keeps that order. The limit names the livelock.
-    /// Invert this test when `Lock` sleeps on a futex.
-    #[test]
-    fn strict_prio_lock_livelocks() {
-        static L: Lock<u32> = Lock::new(0);
-        const LIMIT: u32 = 10_000;
-        yields();
-        let _holder = L.lock();
-        ON_YIELD.with(|h| {
-            *h.borrow_mut() = Some(Box::new(|n| assert!(n < LIMIT, "livelock: the holder never ran")));
-        });
-        let r = std::panic::catch_unwind(|| drop(L.lock()));
-        ON_YIELD.with(|h| *h.borrow_mut() = None);
-        assert!(r.is_err(), "the waiter got the lock with its holder starved");
-        assert_eq!(yields(), LIMIT);
     }
 }
 

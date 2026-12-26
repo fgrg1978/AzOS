@@ -424,6 +424,8 @@ env GATE_KCONFIG_EXTRA="$GATE_KCONFIG_EXTRA" python3 "$REPO_ROOT/tools/gate/cell
 export CI_ROBOT_FEATS CI_LX_FEATS
 export CI_ROBOT_KCONFIG="$PRIMARY_CONFIG=$ROBOT_PRIMARY_CONFIG;$AARCH64_CONFIG=$ROBOT_AARCH64_CONFIG;$LX_PRIMARY_CONFIG=$LX_ROBOT_PRIMARY_CONFIG;$LX_AARCH64_CONFIG=$LX_ROBOT_AARCH64_CONFIG"
 export CI_LX_KCONFIG="$PRIMARY_CONFIG=$LX_PRIMARY_CONFIG;$AARCH64_CONFIG=$LX_AARCH64_CONFIG;$ROBOT_PRIMARY_CONFIG=$LX_ROBOT_PRIMARY_CONFIG;$ROBOT_AARCH64_CONFIG=$LX_ROBOT_AARCH64_CONFIG"
+# Whose programs the gate's volumes carry: no kernel is built with the table a preset left (tools/gate/table_cell.py).
+export CI_TABLE_CELLS="$AZOS_OUT/build/image_hashes.rs=$PRIMARY_CONFIG;$AZOS_OUT/build/image_hashes_aarch64.rs=$PRIMARY_CONFIG,$AARCH64_CONFIG"
 #@slot aarch64_config_applied
 
 #@fn board_config
@@ -1546,7 +1548,7 @@ a64_kbuild "qemu"
 # NOT RUN YET (arm phase): these rows were written without a QEMU run and need the gate's
 # package fixture (see pkgup_volume). `CI_PKGUP=1` includes them; until they have passed once
 # on arm they are not part of the gate.
-if ci_opt_in CI_PKGUP "aarch64: azpkg outdated and upgrade" "aarch64: package below its floor refused" "aarch64: below-floor control" "exec: package set picks its row (aarch64)" "aarch64: package removed from the shell" "aarch64: package removed from the shell, control"; then
+if ci_opt_in CI_PKGUP "aarch64: azpkg outdated and upgrade" "aarch64: package below its floor refused" "aarch64: below-floor control" "exec: package set picks its row (aarch64)" "aarch64: package removed from the shell" "aarch64: package removed from the shell, control" "aarch64: package upgrade rolls back after bad boots" "aarch64: package survives a power cut"; then
     #@slot aarch64_pkg_outdated_and_upgrade
     a64_kbuild "qemu"
     #@slot aarch64_package_below_its_floor_refused
@@ -1640,7 +1642,7 @@ kbuild "qemu"
 # NOT RUN YET (arm phase): these rows were written without a QEMU run and need the gate's
 # package fixture (see pkgup_volume). `CI_PKGUP=1` includes them; until they have passed once
 # on arm they are not part of the gate.
-if ci_opt_in CI_PKGUP "riscv64: azpkg outdated and upgrade" "riscv64: package below its floor refused" "riscv64: below-floor control" "exec: package set picks its row (riscv64)" "riscv64: package removed from the shell" "riscv64: package removed from the shell, control"; then
+if ci_opt_in CI_PKGUP "riscv64: azpkg outdated and upgrade" "riscv64: package below its floor refused" "riscv64: below-floor control" "exec: package set picks its row (riscv64)" "riscv64: package removed from the shell" "riscv64: package removed from the shell, control" "riscv64: package upgrade rolls back after bad boots" "riscv64: package survives a power cut"; then
     #@slot riscv64_pkg_outdated_and_upgrade
     kbuild "qemu"
     #@slot riscv64_package_below_its_floor_refused
@@ -3545,7 +3547,8 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     KTEST_WG_CANARIED="kmutex_steal_rule_holds_for_top_waiter kmutex_held_back_newcomer_is_in_the_graph kmutex_owner_died_wakes_waiter waitgraph_exit_clears_state futex_pi_boosts_the_owner futex_pi_owner_exit_hands_over futex_requeue_pi_hands_the_mutex_over kmutex_dead_holder_leaves_the_held_table claim_dead_owner_leaves_the_held_table waitgraph_ipc_call_boosts_server ipc_fastpath_boosting_call_is_slow_and_boosts ipc_fastpath_call_edge_is_in_the_graph claim_excludes_across_a_wait_and_wakes_a_contender waitgraph_dl_boost_competes_by_deadline descriptor_lending_rejects_cycles futex_requeue_pi_native_names"
     #@slot ktest_wait_graph_canary_rv
     # N6a + N7, one boot of the pass row's kernel: `canary=sched-class-invert`
-    # (the class walk runs its precedence backwards: sched_class_precedence)
+    # (the class walk runs its precedence backwards: sched_class_precedence, and
+    # on the live pick of one CPU sched_class_order_live)
     # and `pi-depth-1` (the wait graph walks one owner: waitgraph_transitive_chain,
     # waitgraph_dl_donor_and_attr_changed, waitgraph_depth_cap; the cycle test
     # stays ok), N6b's `schedctl-no-warrant` (SYS_SCHEDCTL binds RT
@@ -3561,7 +3564,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # `futex-requeue-pi-tid-name` (requeue-PI reads the waiter's TID as an owner name:
     # futex_requeue_pi_native_names).
     KTEST_SCHED_CANARIES="canary=sched-class-invert,pi-depth-1,schedctl-no-warrant,sig-exit-drop,sigsuspend-shared,claim-no-donate,sched-dl-in-level,reserve-running-elsewhere,futex-requeue-pi-tid-name"
-    KTEST_SCHED_CANARIED="futex_requeue_pi_native_names reserve_refuses_a_task_running_elsewhere sched_class_precedence waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
+    KTEST_SCHED_CANARIED="futex_requeue_pi_native_names reserve_refuses_a_task_running_elsewhere sched_class_precedence sched_class_order_live waitgraph_transitive_chain waitgraph_dl_donor_and_attr_changed waitgraph_depth_cap schedctl_self_promotion_refused signal_retarget_on_thread_detach sigsuspend_saves_the_mask_per_thread fat_claim_waiter_donates_to_owner sched_dl_above_rt"
     #@slot ktest_sched_canary_rv
 
     # ── X5: x86_64 in QEMU (`-M microvm`, PVH entry) ───────────────
@@ -3803,6 +3806,9 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     #@slot x86_user_shell_row
 
     #@slot x86_panic_splice_row
+    if ci_opt_in CI_PKGUP "x86_64: package removed from the shell" "x86_64: package removed from the shell, control" "x86_64: package upgrade rolls back after bad boots" "x86_64: package survives a power cut"; then
+        #@slot x86_package_trial
+    fi
 
     #@slot irq_order_row
     kbuild "qemu"

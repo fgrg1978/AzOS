@@ -14,11 +14,6 @@ use crate::ipc_handlers::*;
 use crate::syscall_table::{syscall_table, SysCtx, SyscallFn};
 use azos_ipc::fastcall::AcceptedReq;
 
-/// Error code for denied syscall (capability violation — the seccomp filter
-/// itself no longer returns this: see [`crate::handlers::seccomp_deny_kill`],
-/// V1.8).
-pub(crate) const E_PERM: i64 = -1;
-
 pub use crate::syscall_out::{SyscallOut, NO_CAP_MOVED, SYSCALL_OUT_REGS};
 
 /// Backwards-compatible entry point: dispatches and **discards** any extra
@@ -174,7 +169,7 @@ fn fast_ipc_call_arm(a0: u64, words: [u64; 4], out: &mut SyscallOut) -> i64 {
                 // "contained" and "nobody serves that endpoint": telling
                 // them apart would report on capabilities the caller does
                 // not hold.
-                None => return E_PERM,
+                None => return REFUSED,
             };
             // An interface the kernel hosts answers here, in the registers:
             // the request's four words in, the reply's four words out.
@@ -201,7 +196,7 @@ fn fast_ipc_call_kernel_hosted(
 ) -> i64 {
     let who = match crate::khost::admit_word(key, caller_tid, ep_raw, words[0]) {
         Ok(who) => who,
-        Err(e) => return crate::khost::refusal_code(e, E_PERM),
+        Err(e) => return crate::khost::refusal_code(e, REFUSED),
     };
     out.answer(crate::khost::serve_regs(key, &who, words))
 }
@@ -299,7 +294,7 @@ pub(crate) fn fast_ipc_call_wait(
     //               reclaimed the slot, so sleeping again would
     //               be sleeping forever;
     //   `Ready`   — the reply is there; collect it.
-    // Guessing either way is worse than the -1 this replaces.
+    // Guessing either way is worse than a plain refusal.
     //
     // The bound is a backstop, not the mechanism: each spurious
     // wake consumes one stamp and stamps are not latched, so a
@@ -307,7 +302,7 @@ pub(crate) fn fast_ipc_call_wait(
     // unbounded inside a syscall would hand ring 3 a way to pin
     // a hart if that assumption ever broke.
     const MAX_SPURIOUS_WAKES: u32 = azos_limits::IPC_CALL_WAKE_RETRIES as u32;
-    let mut result = -1i64;
+    let mut result = REFUSED;
     // Completed with a code (`Collected::Done`): nothing is
     // left to withdraw.
     let mut completed = false;
@@ -714,7 +709,7 @@ pub(crate) fn fast_ipc_accept_into_waking(
     wake: Option<(u32, u64)>,
 ) -> i64 {
     let Some((handle, _, words, moved, endpoint)) = accept_waking::<true>(server_idx, server_tid, polled, wake) else {
-        return -1;
+        return REFUSED;
     };
     // `a1` names the endpoint, never the caller: a server tells its clients apart by what they hold, not by a task id.
     let moved = azos_abi::cap::CapHandle::from_word(moved).unwrap_or(azos_abi::cap::CAP_NULL);
@@ -816,7 +811,7 @@ pub(crate) fn accept_waking<const V1: bool>(
                     return Some(req);
                 }
             }
-            ipc_trace!("[IPC] ACCEPT srv={} EXHAUSTED {} turns -> -1",
+            ipc_trace!("[IPC] ACCEPT srv={} EXHAUSTED {} turns",
                 server_tid, MAX_SPURIOUS_WAKES);
             None
         }
@@ -851,7 +846,7 @@ fn label_answer(handle: u64, replier: u32) {
 }
 
 /// Body of the `SYS_IPC_REPLY` arm, shared with
-/// `SYS_IPC_REPLY_ACCEPT`: 0 delivered, `Over` stale, -1 refused. Why the
+/// `SYS_IPC_REPLY_ACCEPT`: 0 delivered, `Over` stale, `Refused` otherwise. Why the
 /// replier's identity comes from the scheduler is at the arm.
 fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     // `handle` is the opaque handle from FAST_ACCEPT, **not** a slot index.
@@ -863,7 +858,7 @@ fn fast_ipc_reply_words(handle: u64, words: [u64; 4]) -> i64 {
     // A call that carries a deadline is answered with the descriptor form: only that
     // reply can say the answer is late (`MSG_LATE`, one record).
     if azos_ipc::fastcall::ceiling_of(handle).is_some() && !crate::ipc_v2::reg_reply_allowed() {
-        return -1;
+        return REFUSED;
     }
     let replier_tid = azos_sched::current_task_tid();
     let privileged = azos_sched::current_user_pt() == 0;

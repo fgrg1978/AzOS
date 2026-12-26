@@ -361,16 +361,14 @@ static ARM_CALLS: AtomicU32 = AtomicU32::new(0);
 /// [`exempt_from_band_cap`], which the kernel calls for those tasks right
 /// after creating them; no syscall and no topology field reaches it. Cleared
 /// when the slot is freed or reused.
-static EXEMPT: [core::sync::atomic::AtomicBool; MAX_TASKS] =
-    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_TASKS];
+static EXEMPT: crate::stop_loops::StopLoops<MAX_TASKS> = crate::stop_loops::StopLoops::new();
 
 /// Whether task `idx` is exempt from the band budget. `rt-exempt-canary`:
 /// nobody is.
 #[inline(always)]
 fn exempt(idx: usize) -> bool {
     !cfg!(feature = "rt-exempt-canary")
-        && idx < MAX_TASKS
-        && EXEMPT[idx].load(Ordering::Relaxed)
+        && EXEMPT.has(idx)
 }
 
 /// Exempt kernel task `idx` from the band budget: it is never skipped by the
@@ -380,10 +378,34 @@ fn exempt(idx: usize) -> bool {
 /// do not add a caller that a user request or a configuration key can drive.
 pub fn exempt_from_band_cap(idx: usize) {
     if idx < MAX_TASKS {
-        EXEMPT[idx].store(true, Ordering::Relaxed);
+        EXEMPT.mark(idx);
+        // It may be queued already.
+        for cpu in (0..ncpu()).filter(|&cpu| super::PER_CPU_QUEUES.attached(cpu)) {
+            let _g = CpuLockGuard::acquire(cpu);
+            let band = &super::cpu_queues(cpu)[..RT_PRIORITY_THRESHOLD as usize];
+            if band.iter().any(|q| q.iter(&super::RQ_LINKS).any(|i| i == idx)) {
+                EXEMPT.join(idx, super::stop_waiting(cpu));
+            }
+        }
         // An exempt loop's SC is the stop class.
         let base = task_ref(idx).base_priority.load(Ordering::Relaxed);
         super::classes::on_base_priority(idx, base);
+    }
+}
+
+/// `idx` joined list `level` of `cpu`. Caller holds that CPU's lock.
+#[inline(always)]
+pub(super) fn stop_joined(cpu: usize, idx: usize, level: usize) {
+    if level < RT_PRIORITY_THRESHOLD as usize {
+        EXEMPT.join(idx, super::stop_waiting(cpu));
+    }
+}
+
+/// `idx` left list `level` of `cpu`. Caller holds that CPU's lock, and the task is still claimed.
+#[inline(always)]
+pub(super) fn stop_left(cpu: usize, idx: usize, level: usize) {
+    if level < RT_PRIORITY_THRESHOLD as usize {
+        EXEMPT.leave(idx, super::stop_waiting(cpu));
     }
 }
 
@@ -1051,6 +1073,9 @@ pub(super) fn dl_deadline(cpu: usize, idx: usize) -> Option<u64> {
 /// throttled reservations skipped. Caller holds `CPU_LOCKS[cpu]`; `bm` is
 /// the ready bitmap read under it.
 fn first_exempt(h: &Held, bm: u32, resv: bool) -> Option<(u32, usize)> {
+    if !super::stop_waiting(h.cpu).any() {
+        return None;
+    }
     let mut bl = bm & BAND_LEVELS;
     while bl != 0 {
         let l = bl.trailing_zeros() as usize;
@@ -1349,7 +1374,8 @@ pub(super) unsafe fn tick(cpu: usize, cur_idx: usize) -> bool {
         let cur_exempt = cur_idx < MAX_TASKS && exempt(cur_idx);
         {
             let resv = FLAGS[cpu].load(Ordering::Relaxed) & F_RESV != 0;
-            let queued = {
+            // Read with no lock first: a loop that joins after this rings the CPU itself or waits for the next tick, as with the lock.
+            let queued = super::stop_waiting(cpu).any() && {
                 let _g = CpuLockGuard::acquire(cpu);
                 let bm = PER_CPU[cpu].ready_bitmap.load(Ordering::Relaxed);
                 first_exempt(&h, bm, resv).is_some()
@@ -1874,7 +1900,7 @@ fn clear_resv_if_empty(cpu: usize) {
 /// ledger. Called when the slot is freed (exit) and when it is reused.
 pub(super) fn release(idx: usize) {
     if idx < MAX_TASKS {
-        EXEMPT[idx].store(false, Ordering::Relaxed);
+        EXEMPT.forget(idx);
         LATCH[idx].store(0, Ordering::Relaxed);
     }
     unbook(idx, true);

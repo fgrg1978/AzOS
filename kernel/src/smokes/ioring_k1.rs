@@ -108,7 +108,7 @@ static K1_OPS: IoRingOps = IoRingOps {
 
 /// A ring of the running task, by its packed reference, and its page. Both end with that task: another one looks at the page
 /// only while the owner waits for it.
-pub(super) fn own_ring() -> Option<(u32, RingPage<'static>)> {
+pub(crate) fn own_ring() -> Option<(u32, RingPage<'static>)> {
     let (r, phys) = ring::io_ring_create_ref(azos_sched::current_task_tid() as usize)?;
     // SAFETY: the page of a ring made here, mapped until the running task exits, and no look is later than that (above). The
     // kernel's passes reach it through raw copies and atomics, never a reference to its plain bytes.

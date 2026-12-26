@@ -889,6 +889,7 @@ pub use ending::{end_withdrawn, set_end_hook, withdrawn_waits, EndHook};
 #[path = "cap_sweep.rs"]
 mod sweeper;
 pub use sweeper::{last_sweep, set_sweeper_hook, sweep, sweep_ready, Sweep, SweepStats, SweeperHook};
+pub(crate) use sweeper::wake_sweeper;
 use sweeper::{hooks_ended, sweep_soon, sweeper_set};
 #[cfg(not(target_os = "none"))]
 pub use {below::{__set_room_for_tests, __unknown_links_for_tests}, rest::{__rested_for_tests, __set_rests_for_tests}, ending::__clear_end_hook_for_tests, sweeper::__clear_sweeper_hook_for_tests};
@@ -911,7 +912,7 @@ pub fn get<T: CapTarget>(
 }
 
 /// [`get`] for the first resolve of a call to an endpoint ([`CapTable::get_call`]):
-/// a `QUOTA` is not charged, and the flag says one may be pending.
+/// a `QUOTA` is not charged, and the flag says that there is one.
 #[inline]
 pub fn get_call<T: CapTarget>(tid: u32, cap: Cap<T>, need: CapPerms) -> Result<(u32, bool), CapError> {
     match read_table(tid, |t| t.get_call(cap, need)) {
@@ -2141,15 +2142,17 @@ pub fn mint_badged_issued(
 }
 
 /// Mint, in `tid`'s table, a narrower copy of its capability `handle`
-/// (`CapTable::derive_copy`'s rules), recorded as a derive.
-pub fn derive_copy(tid: u32, handle: CapHandle, rights: CapPerms, expiry_ns: u64, caveats: &Caveats) -> Result<CapHandle, CapError> {
+/// (`CapTable::derive_copy`'s rules), recorded as a derive. `names`: of an open file, the copy's descriptor, a duplicate of the source's.
+pub fn derive_copy(
+    tid: u32, handle: CapHandle, rights: CapPerms, expiry_ns: u64, caveats: &Caveats, names: Option<u32>,
+) -> Result<CapHandle, CapError> {
     loop {
         let Some((idx, owner)) = slot_owner(tid) else { return Err(CapError::Stale) };
         let table = CAP_TABLES[idx].lock();
         if !still_owned(idx, owner) {
             continue;
         }
-        let r = table.derive_copy(owner, handle, rights, expiry_ns, caveats);
+        let r = table.derive_copy(owner, handle, rights, expiry_ns, caveats, names);
         if let Ok(h) = r {
             if let Some(w) = table.warrant_of(h) {
                 azos_decision::record(Rule::CapDerive, Verdict::Admit, owner, [wref(owner, h), w.parent, w.expiry_ns]);
@@ -2489,6 +2492,13 @@ fn xfer_plan<'a>(
         return Err(CapError::Revoked);
     }
     if !x.dup && sender.has_leases(x.handle) {
+        return Err(CapError::MissingPerms);
+    }
+    // A socket and a region have one holder per Domain, and a move takes it along: the sender's other handle would name what it
+    // has no more. A region goes in a DUP entry; the last handle on a socket goes in a MOVE.
+    if need_transfer && !x.dup && (kind.names_socket() || kind == crate::cap::ty::SHM)
+        && sender.held_beside(x.handle.slot() as usize, kind, resource)
+    {
         return Err(CapError::MissingPerms);
     }
     // A task's transfer needs `TRANSFER` on every entry, and `DUP` as well on

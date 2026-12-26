@@ -53,12 +53,12 @@ fn hold(_: usize) {
 }
 
 /// Fillers in every free slot below `slot`, until they are dropped.
-struct Held {
+pub(super) struct Held {
     free_before: usize,
 }
 
 impl Held {
-    fn below(slot: usize) -> Held {
+    pub(super) fn below(slot: usize) -> Held {
         HOLD_FREE.store(false, Ordering::Release);
         let held = Held { free_before: free_task_slots() };
         for _ in 0..MAX_TASKS {

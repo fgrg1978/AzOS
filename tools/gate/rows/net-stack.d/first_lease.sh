@@ -8,12 +8,13 @@ gate_rows_dhcp_boot_row() {
 # `net: first lease at boot (<isa>)`. CONFIG.INI says dhcp=1 and a static address the lease does not have, so the
 # bound address can only come from SLIRP's server. The canary (`canary=dhcp-boot-unasked`) sends no DISCOVER: the
 # machine must say that it has no lease, a minute after its boot, and stay on the static address.
-dhcp_image() { # dhcp_image <disk>: dhcp=1 and net_ip=10.0.2.99 in its CONFIG.INI, signed again
-    local ini="$1.dhcp.ini" rc=0
+dhcp_image() { # dhcp_image <disk>[@@<offset of its FAT>] [lines]: a dhcp=1 and net_ip=10.0.2.99, or the lines, in its CONFIG.INI, signed again
+    local disk="${1%%@@*}" lines="${2:-net_ip=10.0.2.99 dhcp=1}" ini rc=0
+    ini="$disk.dhcp.ini"
     mcopy -n -i "$1" ::CONFIG.INI "$ini.in" 2>/dev/null \
-      && { printf 'net_ip=10.0.2.99\ndhcp=1\n'; sed -e '/^net_ip=/d' -e '/^dhcp=/d' "$ini.in"; } >"$ini" \
+      && { printf '%s\n' $lines; sed -e '/^net_ip=/d' -e '/^dhcp=/d' "$ini.in"; } >"$ini" \
       && mcopy -o -i "$1" "$ini" ::CONFIG.INI 2>/dev/null \
-      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$1" --out "$ini.sig" >/dev/null 2>&1 \
+      && python3 tools/sign/gen_config_sig.py "$ini" --config-sidecar --counter 1 --image "$disk" --out "$ini.sig" >/dev/null 2>&1 \
       && mcopy -o -i "$1" "$ini.sig" ::CONFIG.SIG 2>/dev/null || rc=1
     rm -f "$ini" "$ini.in" "$ini.sig"
     return $rc
@@ -66,6 +67,60 @@ dhcp_boot_judge() { # dhcp_boot_judge <log> <pass|canary>: why the boot fails th
     elif ! grep -aqF '[DHCP] DISCOVER sent' "$1"; then echo "the boot sent no DISCOVER"
     elif ! grep -aqF '[DHCP] ACK: bound to 10.0.2.15 ' "$1"; then echo "no lease was bound"
     elif ! grep -aqE '\[DHCP\] lease [0-9]+ s: renew at [0-9]+ s' "$1"; then echo "the lease has no renewal"
+    elif ! grep -aqF '[NET-CLIENTS] DHCP lease kept' "$1"; then echo "nobody keeps the lease"; fi
+}
+
+# `net: a lease with no dhcp line (server <isa>)`: the server preset as it is. Its CONFIG.INI says nothing of dhcp and the
+# address it names is the built-in one, so the lease is asked for by NET_DHCP_DEFAULT alone. The canary gives the machine an
+# address of its own, still with no dhcp line: it must keep it and ask nobody.
+lease_unsaid_row() { # lease_unsaid_row <riscv64|aarch64|x86_64> <pass|canary>
+    local isa="$1" want="$2" label="net: a lease with no dhcp line (server $1)" medium pid why="" i
+    [ "$want" = canary ] && label="net: an address of its own asks for no lease canary (server $1)"
+    local cfg="$ROW_DIR/server.config" log="$ROW_DIR/console.log" vol="$ROW_DIR/server.img" own="$ROW_DIR/medium.img" ini="$ROW_DIR/CONFIG.INI"
+    printf "  %-26s" "${label}..."
+    preset_gated server "$isa" || return
+    preset_cell_build server "$isa" "$cfg" "$ROW_DIR/make.log" || { bad; echo "      $PRESET_WHY"; return; }
+    local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
+    medium="$("${mk[@]}" -s --no-print-directory print-QEMU_MEDIUM)"
+    # The server has a package volume, so its system volume is partition 1, at LBA 2048.
+    if ! cp "$medium" "$own" || { [ "$want" = canary ] && ! dhcp_image "$own@@1M" net_ip=10.0.2.99; } || ! mcopy -n -i "$own@@1M" ::CONFIG.INI "$ini"; then
+        bad; echo "      could not read or write the CONFIG.INI of $medium"; return
+    fi
+    if grep -aq '^dhcp=' "$ini"; then bad; echo "      the volume's CONFIG.INI has a dhcp line: the row proves nothing"; return; fi
+    : >"$log"
+    qemu_wait
+    par_ready
+    (exec python3 -c 'import os, sys; os.setpgid(0, 0); os.execvp(sys.argv[1], sys.argv[1:])' "${mk[@]}" qemu QEMU_SSH_PORT="$(free_tcp_port)" \
+        QEMU_MEDIUM="$own" QEMU_VOLUME="$vol" QEMU_ACCEL=tcg QEMU_EXTRA="-display none") </dev/null >"$log" 2>&1 &
+    pid=$!
+    : >"$GATE_PGROUP_DIR/$pid"
+    for i in $(seq 1 480); do
+        grep -aqE '\[NET-CLIENTS\] (DHCP lease kept|no DHCP lease yet)|KERNEL PANIC|\[FATAL\]' "$log" && break
+        # Nobody says that no lease is asked for: long after the machine is up, none was.
+        [ "$want" = canary ] && grep -aqE '\[compmgr\] settled ' "$log" && { sleep 30; break; }
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 0.5
+    done
+    gate_pgroup_kill "$pid"; wait "$pid" 2>/dev/null
+    rm -f "${GATE_PGROUP_DIR:?}/$pid"
+    rm -f "${vol:?}" "${own:?}"
+    why="$(lease_unsaid_judge "$log" "$want")"
+    if [ -z "$why" ]; then ok; return; fi
+    bad; echo "      $why"
+    grep -aE '\[DHCP\]|\[CFG\]|\[NET-CLIENTS\]|\[NET\] (Stack|VirtIO)|PANIC|FATAL' "$log" | tr -d '\r' | sed -n '1,14p' | sed 's/^/        /'
+    echo "      log kept: $log"
+}
+lease_unsaid_judge() { # lease_unsaid_judge <log> <pass|canary>: why the boot fails the row, nothing when it does not
+    local at=10.0.2.15
+    [ "$2" = canary ] && at=10.0.2.99
+    if grep -aqE 'KERNEL PANIC|\[FATAL\]' "$1"; then echo "the kernel stopped"
+    elif ! grep -aqF 'CONFIG.SIG v2 verified' "$1"; then echo "the boot did not take its CONFIG.INI: the row proves nothing"
+    elif ! grep -aqF "[CFG] net: $at gw" "$1"; then echo "the machine does not begin at $at"
+    elif [ "$2" = canary ]; then
+        if ! grep -aqF '[compmgr] settled ' "$1"; then echo "canary: the machine did not come up"
+        elif grep -aqF '[DHCP] ' "$1"; then echo "canary: a machine with an address of its own asked for a lease"; fi
+    elif ! grep -aqF '[DHCP] DISCOVER sent' "$1"; then echo "the boot sent no DISCOVER"
+    elif ! grep -aqF "[DHCP] ACK: bound to $at " "$1"; then echo "no lease was bound"
     elif ! grep -aqF '[NET-CLIENTS] DHCP lease kept' "$1"; then echo "nobody keeps the lease"; fi
 }
 } # gate rows
@@ -137,4 +192,14 @@ echo after-replug-ok" 240 \
 gate_rows_net_lease_over_usb_ush_isa() {
         par_row usb_lease_row "net: lease over USB, card replaced ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-cdc" pass
         par_row usb_lease_row "net: lease over USB, card replaced canary ($ush_isa)" "$ush_isa" "$ush_feat,pci,usb-xhci,usb-cdc" canary
+} # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 70
+gate_rows_net_lease_with_no_dhcp_line() {
+par -s "net: a lease with no dhcp line (server riscv64)" lease_unsaid_row riscv64 pass
+par -s "net: a lease with no dhcp line (server aarch64)" lease_unsaid_row aarch64 pass
+par -s "net: a lease with no dhcp line (server x86_64)" lease_unsaid_row x86_64 pass
+par -s "net: an address of its own asks for no lease canary (server riscv64)" lease_unsaid_row riscv64 canary
+par -s "net: an address of its own asks for no lease canary (server aarch64)" lease_unsaid_row aarch64 canary
+par -s "net: an address of its own asks for no lease canary (server x86_64)" lease_unsaid_row x86_64 canary
 } # gate rows

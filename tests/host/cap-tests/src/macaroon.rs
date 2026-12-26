@@ -242,24 +242,56 @@ fn transfer_adds_no_kind_authority() {
     assert!(dup_x(&a, &b, CapXfer { caveats: read, ..CapXfer::new(h, true) }).is_ok());
 }
 
-/// A copy in the holder's own table is minted of a Domain and of no kind whose
-/// close ends the object, and a revoke of the source takes it.
+/// A copy in the holder's own table is minted of a Domain, a region, a socket and an open file, and of no other kind. A revoke
+/// of the source takes it. A file is copied through a descriptor of its own.
 #[test]
-fn copy_of_a_domain_only() {
-    use crate::cap::targets::{Domain, Shm};
+fn copies_go_by_kind() {
+    use crate::cap::targets::{Domain, File, Shm, Socket};
     let _g = wguard();
     let a = wtask(46);
     let ports = cap_store::grant::<Port>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
     let shm = cap_store::grant::<Shm>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
-    let copy = |h| cap_store::derive_copy(a.tid, h, CapPerms::READ, 0, &Caveats::NONE);
+    let copy = |h| cap_store::derive_copy(a.tid, h, CapPerms::READ, 0, &Caveats::NONE, None);
     assert_eq!(copy(ports), Err(CapError::WrongKind));
-    assert_eq!(copy(shm), Err(CapError::WrongKind));
+    let rights = |h| cap_store::read_table(a.tid, |t| t.peek_raw(h).map(|(_, p, r)| (p, r))).unwrap();
+    assert_eq!(rights(copy(shm).unwrap()), Some((CapPerms::READ, 3)));
+    let wide = cap_store::derive_copy(a.tid, shm, CapPerms::ALL, 0, &Caveats::NONE, None);
+    assert_eq!(wide, Err(CapError::MissingPerms), "wider than its source");
+    let sock = cap_store::grant::<Socket>(a.tid, CapPerms::RW_DELEGATE, 4).unwrap().raw();
+    assert_eq!(rights(copy(sock).unwrap()), Some((CapPerms::READ, 4)));
+    let kept = cap_store::grant::<Socket>(a.tid, CapPerms::RW, 5).unwrap().raw();
+    assert_eq!(copy(kept), Err(CapError::MissingPerms), "no DUP");
+    let file = cap_store::grant::<File>(a.tid, CapPerms::RW_DELEGATE, 6).unwrap().raw();
+    assert_eq!(copy(file), Err(CapError::WrongKind), "on the source's own descriptor");
+    let own = cap_store::derive_copy(a.tid, file, CapPerms::READ, 0, &Caveats::NONE, Some(7)).unwrap();
+    assert_eq!(rights(own), Some((CapPerms::READ, 7)));
     let dom = cap_store::grant::<Domain>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw();
     let c = copy(dom).unwrap();
     let held = || cap_store::read_table(a.tid, |t| t.peek_raw(c).is_some() && !t.is_void(c)).unwrap();
     assert!(held());
     cap_store::revoke_derived(a.tid, dom).unwrap();
     assert!(!held(), "revoked with its source");
+}
+
+/// What a holder has twice does not move away under its other handle: a region is lent by a DUP entry.
+#[test]
+fn copied_region_does_not_move() {
+    use crate::cap::targets::{Shm, Socket};
+    let _g = wguard();
+    let (a, b) = (wtask(46), wtask(47));
+    let moved = |h, dup| cap_store::move_caps(a.tid, b.tid, &[CapXfer::new(h, dup)], true, &mut [azos_abi::cap::CAP_NULL; 1]);
+    for h in [
+        cap_store::grant::<Shm>(a.tid, CapPerms::RW_DELEGATE, 3).unwrap().raw(),
+        cap_store::grant::<Socket>(a.tid, CapPerms::RW_DELEGATE, 4).unwrap().raw(),
+    ] {
+        let c = cap_store::derive_copy(a.tid, h, CapPerms::READ.union(CapPerms::DELEGATE), 0, &Caveats::NONE, None).unwrap();
+        assert_eq!((moved(h, false), moved(c, false)), (Err(CapError::MissingPerms), Err(CapError::MissingPerms)));
+        if h.kind() == ty::SHM.raw() {
+            assert_eq!(moved(c, true), Ok(1), "lent");
+        }
+        cap_store::with_table(a.tid, |t| t.delete_raw(c));
+        assert_eq!(moved(h, false), Ok(1), "the last handle");
+    }
 }
 
 /// The serve class of an endpoint comes with a grant: a derive of a holder that

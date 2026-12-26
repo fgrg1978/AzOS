@@ -123,14 +123,15 @@ par "aarch64 INA219 idle wake-up canary" drvplace_row "aarch64 INA219 idle wake-
 gate_rows_native_pi_row() {
 # Native PI names (abitest `pi lock:` lines, `check_pi_names`): a thread learns
 # its name, an uncontended lock writes it, another thread's trylock and unlock are
-# refused, a stale and a forged name boost nobody, a foreign name is the caller's.
+# refused, a stale and a forged name boost nobody, a dead owner's lock opens again only
+# when repaired, a foreign name is the caller's.
 # Canary pi-name-no-generation-canary: the stale name gives the slot's next thread.
 # The PI condition variable and the requeue (abitest `pi condvar:` lines, `check_pi_condvar`): a
 # signal hands the lock to its waiter over the real calls, PiCondvar loses no waiter and
 # FUTEX_OP_REQUEUE answers its woken and moved counts. Runtime canary futex-requeue-pi-plain:
 # the requeue wakes plain, so the waiter returns Again owning nothing.
 native_pi_row() { # <label> <isa: rv|arm> <features> <ok|stale|cv|cv-plain>
-    local label="$1" isa="$2" feats="$3" want="$4" log oks fails pfx="pi lock: " n=7 app=""
+    local label="$1" isa="$2" feats="$3" want="$4" log oks fails pfx="pi lock: " n=8 app=""
     case "$want" in cv|cv-plain) pfx="pi condvar: " n=4 ;; esac
     [ "$want" = cv-plain ] && app="canary=futex-requeue-pi-plain"
     log="$CI_LOG_DIR/$(printf '%s' "$label" | tr -c 'A-Za-z0-9' '-' | sed 's/--*/-/g; s/^-//; s/-$//').log"
@@ -1644,8 +1645,8 @@ gate_rows_ktest_wake_ipi_row() {
     x86_ktest_row_dloff() { KCFG_TAG=dloff KCFG_LINE="CONFIG_SCHED_CLASS_DL=n" x86_ktest_row_cfgline "$@"; }
     x86_ktest_row_rtoff() { KCFG_TAG=rtoff KCFG_LINE="CONFIG_SCHED_CLASS_RT=n" x86_ktest_row_cfgline "$@"; }
     for isa in rv arm; do
-        par "ktest DL class off ($isa)" ktest_row_dloff "ktest DL class off ($isa)" "$isa" ""
-        par "ktest RT class off ($isa)" ktest_row_rtoff "ktest RT class off ($isa)" "$isa" ""
+        par "ktest DL class off ($isa)" ktest_row_dloff "ktest DL class off ($isa)" "$isa" "" ""
+        par "ktest RT class off ($isa)" ktest_row_rtoff "ktest RT class off ($isa)" "$isa" "" ""
         par "ktest fair wake rule off ($isa)" ktest_row_fwoff "ktest fair wake rule off ($isa)" "$isa" "" "" "" "$KTEST_FWOFF_RE"
     done
 } # gate rows
@@ -1818,8 +1819,8 @@ gate_rows_ktest_ipc_timing_icount_x86() {
 # gate-slot: x86_user_shell_row 30
 gate_rows_x86_64_ina219_idle_wake_up_canary() {
     par "x86_64 INA219 idle wake-up canary" x86_drvplace_row "x86_64 INA219 idle wake-up canary" "ring3-drv-smoke" ina-idle
-    par "ktest DL class off (x86)" x86_ktest_row_dloff "ktest DL class off (x86)" ""
-    par "ktest RT class off (x86)" x86_ktest_row_rtoff "ktest RT class off (x86)" ""
+    par "ktest DL class off (x86)" x86_ktest_row_dloff "ktest DL class off (x86)" "" ""
+    par "ktest RT class off (x86)" x86_ktest_row_rtoff "ktest RT class off (x86)" "" ""
     par "ktest fair wake rule off (x86)" x86_ktest_row_fwoff "ktest fair wake rule off (x86)" "" "" "" "" "$KTEST_FWOFF_RE"
 } # gate rows
 
@@ -3109,7 +3110,8 @@ gate_rows_asym_eas_asym_isa() {
     # the row proves the placement logic on the installed model, not the energy it saves. The built-in topology's mode is
     # `performance`, so wake-up placement does not consult the model here; the test asks `eas_place` itself.
     eas_row() { ASYM_EXTRA=",CONFIG_ENERGY=y" asym_row "$@"; }
-    par "asym eas ($asym_isa)" eas_row "asym eas ($asym_isa)" "$asym_isa" y "" "" '^\[ENERGY\] dtb: 6 cpu node(s), 2 OPP table(s)
+    par "asym eas ($asym_isa)" eas_row "asym eas ($asym_isa)" "$asym_isa" y "" "" '^\[ENERGY\] dtb: 6 cpu node\(s\), 2 OPP table\(s\)
+^\[ENERGY\] mode=.* model=dtb
 ^ok [0-9]+ - asym_eas_light_task_on_little$
 ^ok [0-9]+ - asym_eas_overutilised_falls_back$'
     par "asym eas canary ($asym_isa)" eas_row "asym eas canary ($asym_isa)" "$asym_isa" y "asym_eas_light_task_on_little asym_eas_overutilised_falls_back" "eas-place-ignores-model"

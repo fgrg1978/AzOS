@@ -384,7 +384,7 @@ mod error_tests {
         // The wire numbers, every one written out:
         // two statuses swapped in the list stay dense and pass every other
         // check, and only this table sees it. A new status is appended here.
-        const GOLDEN: [(&str, i64); 60] = [
+        const GOLDEN: [(&str, i64); 61] = [
             ("Refused", 1),
             ("Invalid", 2),
             ("Fault", 3),
@@ -445,13 +445,14 @@ mod error_tests {
             ("PeerReset", 58),
             ("Unreachable", 59),
             ("TooDeep", 60),
+            ("NotRecoverable", 61),
         ];
-        assert_eq!(azos_abi::error::STATUS_VERSION, azos_abi::version::Version::new(1, 6));
+        assert_eq!(azos_abi::error::STATUS_VERSION, azos_abi::version::Version::new(1, 7));
         assert_eq!(Status::ALL.len(), GOLDEN.len(), "a status was added or removed: append it to GOLDEN");
         for (s, (name, code)) in Status::ALL.into_iter().zip(GOLDEN) {
             assert_eq!((format!("{s:?}").as_str(), s as i64), (name, code));
         }
-        assert_eq!((Status::LAST, Status::RESERVED_MAX), (60, 4095));
+        assert_eq!((Status::LAST, Status::RESERVED_MAX), (61, 4095));
     }
 
     #[test]
@@ -467,6 +468,7 @@ mod error_tests {
             (Status::LinkLoop, 57),
             (Status::PeerReset, 58),
             (Status::Unreachable, 59), (Status::TooDeep, 60),
+            (Status::NotRecoverable, 61),
         ] {
             assert_eq!(status as u32, number);
             assert_eq!(Status::from_code(number as u64), Some(status));
@@ -845,10 +847,10 @@ mod abi_version_tests {
     /// and the note's type tells an image built before the freeze apart.
     #[test]
     fn the_abi_is_v1() {
-        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 7)));
-        assert_eq!(ABI_VERSION, 0x7_0001);
+        assert_eq!((ABI_V1, ABI), (Version::new(1, 0), Version::new(1, 8)));
+        assert_eq!(ABI_VERSION, 0x8_0001);
         assert_eq!((ABI_NOTE_TYPE, ABI_NOTE_TYPE_PRE_V1), (2, 1));
-        assert_eq!(azos_abi::error::STATUS_VERSION, Version::new(1, 6));
+        assert_eq!(azos_abi::error::STATUS_VERSION, Version::new(1, 7));
         assert_eq!((azos_abi::vdso::VDSO_LAYOUT, azos_abi::vdso::VDSO_TASK), (Version::new(1, 4), Version::new(1, 6)));
     }
 
@@ -2194,6 +2196,8 @@ mod errors {
             Denied => Denied, Io => Io, Safety => Safety, Topology => Topology,
         }));
         add(family!(ModuleError { Refused => Refused, Exists => Exists, Signature => Signature, Rollback => Rollback, }));
+        // A native lock (`PiLock`) answers the `Status` itself.
+        add(vec![Status::NotRecoverable]);
         named
     }
 

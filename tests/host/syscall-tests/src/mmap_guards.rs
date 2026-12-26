@@ -51,7 +51,7 @@ fn mmap_refuses_a_zero_length() {
     let _g = serial();
     fresh_user_pt();
     azos_sched::shim_set_brk(0x1_0000);
-    assert_eq!(sys_mmap(0, 0, 3, 0, ANON, 0), -1);
+    assert_eq!(sys_mmap(0, 0, 3, 0, ANON, 0), azos_abi::error::Status::Invalid.to_syscall_ret());
     assert_eq!(azos_sched::update_user_brk(0), 0x1_0000, "a refused mmap must not move the break");
 }
 
@@ -62,10 +62,10 @@ fn mmap_null_brk_refusal_stops_exactly_at_the_guard_limit() {
     fresh_user_pt();
 
     azos_sched::shim_set_brk(0);
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), -1, "a null break is not an address");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), azos_abi::error::Status::NoMemory.to_syscall_ret(), "a null break is not an address");
 
     azos_sched::shim_set_brk((azos_mm::vmm::USER_GUARD_LIMIT - 1) as u64);
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), -1);
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0), azos_abi::error::Status::NoMemory.to_syscall_ret());
 
     azos_sched::shim_set_brk(azos_mm::vmm::USER_GUARD_LIMIT as u64);
     assert_eq!(
@@ -207,7 +207,7 @@ fn mmap_va_ceiling_is_exclusive_at_the_top_and_inclusive_below_it() {
     let (_, window_base) = azos_sched::user_mmap_area();
 
     azos_sched::shim_set_brk((window_base - PAGE_SIZE) as u64);
-    assert_eq!(sys_mmap(0, PAGE_SIZE as u64 + 1, 3, 0, ANON, 0), -1, "one page is left above the break");
+    assert_eq!(sys_mmap(0, PAGE_SIZE as u64 + 1, 3, 0, ANON, 0), azos_abi::error::Status::NoMemory.to_syscall_ret(), "one page is left above the break");
     assert_eq!(azos_mm::vmm::translate_user(pt, window_base, false), None);
     assert_eq!(
         sys_mmap(0, PAGE_SIZE as u64, 3, 0, ANON, 0),
@@ -235,7 +235,7 @@ fn mmap_length_ceiling_is_inclusive() {
     super::harness::reset_state();
     fresh_user_pt();
     azos_sched::shim_set_brk(0x1_0000);
-    assert_eq!(sys_mmap(0, max as u64 + 1, 3, 0, ANON, 0), -1);
+    assert_eq!(sys_mmap(0, max as u64 + 1, 3, 0, ANON, 0), azos_abi::error::Status::NoMemory.to_syscall_ret());
 }
 
 /// Replacing `saturating_add` with `+` panics under overflow-checks, and `panic = "abort"` is a reset.
@@ -267,7 +267,7 @@ fn a_failed_mmap_leaves_no_physical_pages_stranded() {
 
     // `MAP_POPULATE` (0x8000) commits frames. A plain mmap only reserves.
     let max = azos_mm::pager::MAX_MAP_BYTES;
-    assert_eq!(sys_mmap(0, max as u64, 3, MMAP_MAP_POPULATE, ANON, 0), -1, "must fail: the arena cannot back it");
+    assert_eq!(sys_mmap(0, max as u64, 3, MMAP_MAP_POPULATE, ANON, 0), azos_abi::error::Status::NoMemory.to_syscall_ret(), "must fail: the arena cannot back it");
 
     let after = azos_mm::shim_pages_in_use();
     assert!(
@@ -293,7 +293,7 @@ fn munmap_refuses_a_kernel_caller() {
 fn munmap_refuses_a_zero_length() {
     let _g = serial();
     fresh_user_pt();
-    assert_eq!(sys_munmap(0x1_0000, 0), -1);
+    assert_eq!(sys_munmap(0x1_0000, 0), azos_abi::error::Status::Invalid.to_syscall_ret());
 }
 
 /// `<` differs only when `end == USER_VA_TOP`, and that range must succeed.
@@ -346,7 +346,7 @@ fn munmap_refuses_a_range_whose_end_crosses_the_ceiling() {
     // USER so `translate_user` can see the stand-in for the kernel PTE.
     azos_mm::vmm::map(pt, USER_VA_TOP, above, PagePerms::USER_RW).unwrap();
 
-    assert_eq!(sys_munmap((USER_VA_TOP - PAGE_SIZE) as u64, PAGE_SIZE as u64 + 1), -1);
+    assert_eq!(sys_munmap((USER_VA_TOP - PAGE_SIZE) as u64, PAGE_SIZE as u64 + 1), azos_abi::error::Status::Invalid.to_syscall_ret());
     assert_eq!(
         azos_mm::vmm::translate_user(pt, USER_VA_TOP, false),
         Some(above),
@@ -371,7 +371,7 @@ fn munmap_length_ceiling_is_inclusive() {
     assert_eq!(sys_munmap(0x0100_0000, max as u64), 0);
     assert_eq!(azos_mm::vmm::translate_user(pt, 0x0100_0000, false), None);
 
-    assert_eq!(sys_munmap(0x0100_0000, max as u64 + 1), -1);
+    assert_eq!(sys_munmap(0x0100_0000, max as u64 + 1), azos_abi::error::Status::Invalid.to_syscall_ret());
 }
 
 /// `length = u64::MAX` with `saturating_add` clamped `end` to `usize::MAX` and the loop ran ~2^52 iterations.
@@ -392,7 +392,7 @@ fn munmap_survives_every_extreme_argument() {
         (USER_VA_TOP as u64, PAGE_SIZE as u64),
         // `USER_VA_TOP - 1` aligns down to the last user page and is accepted.
     ] {
-        assert_eq!(sys_munmap(addr, len), -1, "munmap({addr:#x}, {len:#x})");
+        assert_eq!(sys_munmap(addr, len), azos_abi::error::Status::Invalid.to_syscall_ret(), "munmap({addr:#x}, {len:#x})");
     }
     assert_eq!(
         azos_mm::vmm::translate_user(pt, 0x0100_0000, false),
@@ -430,7 +430,7 @@ fn munmap_cannot_reach_the_kernels_own_page_table_through_the_shared_tables() {
     for mmio in [CLINT, PLIC, UART] {
         assert_eq!(
             sys_munmap(mmio as u64, PAGE_SIZE as u64),
-            -1,
+            azos_abi::error::Status::Invalid.to_syscall_ret(),
             "munmap({mmio:#x}) was ACCEPTED from ring 3. This is not a wrong return value: \
              the call reaches the KERNEL's own page table, because the user table shares \
              the kernel's tables rather than copying them. Losing the UART kills kprintln, \
@@ -467,7 +467,7 @@ fn munmap_does_protect_addresses_at_and_above_the_user_ceiling() {
     let phys = a_page();
     azos_mm::vmm::map(pt, USER_VA_TOP, phys, PagePerms::USER_RW).unwrap();
     for addr in [USER_VA_TOP, USER_VA_TOP + PAGE_SIZE, 0x8020_0000usize] {
-        assert_eq!(sys_munmap(addr as u64, PAGE_SIZE as u64), -1, "{addr:#x}");
+        assert_eq!(sys_munmap(addr as u64, PAGE_SIZE as u64), azos_abi::error::Status::Invalid.to_syscall_ret(), "{addr:#x}");
     }
     assert_eq!(azos_mm::vmm::translate_user(pt, USER_VA_TOP, false), Some(phys));
 }

@@ -15,6 +15,7 @@ use azos_usb::ring3::{Bridge, Event, Layout, Port, Sys, View, Window, WindowMemo
 use azos_usb::usbcore::pipe::PipeRings;
 use azos_usb::MAX_PIPES;
 use azos_usb::confirm::{Code, Gate, Prompt, RootPort};
+use azos_usb_hid::driver::MAX_BINDS;
 use azos_usb_hid::guard::Guard;
 use azos_usb_hid::ring3::{Proxy, RingSink, POLICY, UPPER_BYTES};
 use azos_usb_hid::{HidClass, Policy, Sink, State};
@@ -396,6 +397,29 @@ fn a_failing_device_is_given_up<P: Place>() {
     assert_eq!(b.pipes_in_use(), 0);
 }
 
+/// A device with an interface for every place, then a keyboard on each of the ports the kept places are for.
+fn a_crowded_port_leaves_places<P: Place>() {
+    let kept = azos_limits::USB_HID_KEPT_PLACES as usize;
+    let mut b = P::new(ADMIT);
+    let ifaces: Vec<Iface> = (0..8).map(|i| iface(i, 3, 1, 1, vec![ep(0x81 + i, 3, 8, 10)])).collect();
+    let crowd = device(0x1111, 0x0010, &ifaces);
+    crowd.borrow_mut().report_descs = (0..8).map(|i| (i, BOOT_KEYBOARD.to_vec())).collect();
+    b.hw().attach_root(1, crowd);
+    b.settle();
+    assert_eq!(b.running(), MAX_BINDS - kept);
+    for n in 0..kept {
+        let kb = keyboard_with_descriptor(0x1111, 0x0011 + n as u16);
+        b.hw().attach_root(2 + n, kb.clone());
+        b.settle();
+        assert_eq!(b.running(), MAX_BINDS - kept + n + 1);
+        b.hw().inject_in(&kb, 1, &[0, 0, 4, 0, 0, 0, 0, 0]);
+        b.run(30);
+        assert!(b.events().iter().any(|e| (e.0 as usize, e.2, e.3) == (MAX_BINDS - kept + n, KEY_A, 1)), "the keyboard on port {} types nothing", 2 + n);
+        b.hw().inject_in(&kb, 1, &[0; 8]);
+        b.run(30);
+    }
+}
+
 macro_rules! both {
     ($($name:ident: $scenario:ident),* $(,)?) => {
         mod direct { use super::*; $(#[test] fn $name() { $scenario::<Direct>(); })* }
@@ -410,6 +434,16 @@ both! {
     held_key_repeats: the_key_held_repeats,
     unadmitted_not_bound: a_device_without_a_row_is_not_bound,
     failing_device_given_up: a_failing_device_is_given_up,
+}
+
+#[test]
+fn crowded_port_leaves_places() {
+    a_crowded_port_leaves_places::<Direct>();
+}
+
+#[test]
+fn crowded_ring3_port_leaves_places() {
+    a_crowded_port_leaves_places::<Ring3>();
 }
 
 #[test]

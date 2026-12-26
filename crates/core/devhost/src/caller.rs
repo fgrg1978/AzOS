@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! What a kernel-hosted op knows of its caller: the badge (stamped from the signed topology) and the rights. [`Caller::allows`] applies containment (`WRITE` refused, observation live).
 
-use azos_abi::cap::{CapHandle, CapPerms, HandleWord};
+use azos_abi::cap::{CapHandle, CapPerms, CapType, HandleWord};
 use azos_ipc::memobj;
 
 
@@ -142,9 +142,8 @@ impl Caller {
     /// The region `raw` names, held `READ` and `WRITE` and at least `least` bytes.
     #[inline]
     fn shm_region(&self, raw: HandleWord, least: usize) -> Result<u32, u32> {
-        let handle = azos_caps::cap_store::open_handle(self.tid, raw as u64).ok_or(azos_devif::outcome::BAD_ARGUMENT)?;
-        let named = azos_caps::cap_store::read_table(self.tid, |t| t.peek_raw(handle)).flatten();
-        let Some((ty, rights, region)) = named else { return Err(azos_devif::outcome::BAD_ARGUMENT) };
+        let named = opened(self.tid, raw).and_then(|h| held(self.tid, h));
+        let (ty, rights, region) = named.ok_or(azos_devif::outcome::BAD_ARGUMENT)?;
         if ty != azos_abi::cap::ty::SHM {
             return Err(azos_devif::outcome::BAD_ARGUMENT);
         }
@@ -223,6 +222,34 @@ impl Drop for Pinned {
 /// Whether the region table was free during the last copy (host suites).
 #[cfg(all(test, feature = "camera"))]
 pub static COPY_WITH_TABLE_FREE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The handle a request carries besides the endpoint it came through. A word that names none is recorded.
+#[inline]
+pub(crate) fn opened(tid: u32, raw: HandleWord) -> Option<CapHandle> {
+    let handle = azos_caps::cap_store::open_handle(tid, raw as u64);
+    if handle.is_none() {
+        names_nothing(tid, raw as u64);
+    }
+    handle
+}
+
+/// What `handle` holds in `tid`'s table: type, rights, resource. A slot that is gone is recorded.
+#[inline]
+pub(crate) fn held(tid: u32, handle: CapHandle) -> Option<(CapType, CapPerms, u32)> {
+    let named = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(handle)).flatten();
+    if named.is_none() {
+        names_nothing(tid, handle.to_wire());
+    }
+    named
+}
+
+/// Recorded under the type the word claims, which a sealed word and its handle show alike.
+#[cold]
+#[inline(never)]
+fn names_nothing(tid: u32, word: u64) {
+    let claimed = CapHandle::from_wire(word).and_then(|h| CapType::from_raw(h.kind())).unwrap_or(CapType::NULL);
+    super::denial::note(tid, claimed, azos_caps::cap::CapError::Stale);
+}
 
 /// The caller `tid` is, through the endpoint capability `ep_raw` it holds.
 #[inline]

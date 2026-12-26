@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # hwbus: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 18
+# api_level 19
 bus::const BLOCK_FRAMES	const BLOCK_FRAMES: usize = 64
 bus::const HOLDERS	const HOLDERS: usize = azos_limits::HWBUS_HOLDERS
 bus::const Handle::INDEX_BITS	const INDEX_BITS: u32 = 12
@@ -62,6 +62,7 @@ bus::enum WindowRefusal/Messages = 8
 bus::enum WindowRefusal/OtherDevice = 9	
 bus::enum WindowRefusal/PciHost = 7	
 bus::enum WindowRefusal/Ram = 1	
+bus::enum WindowRefusal/Screen = 10	
 bus::enum WindowRefusal/SharedPage = 5	
 bus::enum WindowRefusal/Unchecked = 6	
 bus::field Handle.0	u32
@@ -146,7 +147,7 @@ bus::trait Drivers/fn suspend	fn suspend(&mut self, _driver: &str, _h: Handle, _
 bus::trait Sink	trait Sink
 bus::trait Sink/fn event	fn event(&mut self, ev: &Event<'_>) @req
 bus::type MemoryCheck	type MemoryCheck = fn(u64, u64, Option<WindowRefusal>) -> Option<WindowRefusal>
-crate::const API_LEVEL	const API_LEVEL: u16 = 18
+crate::const API_LEVEL	const API_LEVEL: u16 = 19
 crate::mod bus	
 crate::mod device	
 crate::mod masters	

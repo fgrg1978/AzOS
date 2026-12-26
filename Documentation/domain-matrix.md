@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1225. Domains: 13.
+Options and choices: 1226. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1187 | 311 | 38 | 0 |
-| robot | 1219 | 364 | 6 | 32 |
-| industrial | 1187 | 338 | 38 | 0 |
-| automotive | 1186 | 338 | 39 | 0 |
-| firmware | 1137 | 254 | 88 | 0 |
-| iot-hmi | 1187 | 354 | 38 | 0 |
-| wearable | 1137 | 271 | 88 | 0 |
-| gateway | 1187 | 335 | 38 | 0 |
-| desktop | 1188 | 375 | 37 | 0 |
-| laptop | 1188 | 375 | 37 | 0 |
-| server | 1187 | 379 | 38 | 0 |
-| ia | 1188 | 377 | 37 | 0 |
-| microvm | 1187 | 292 | 38 | 0 |
+| generic | 1188 | 312 | 38 | 0 |
+| robot | 1220 | 365 | 6 | 32 |
+| industrial | 1188 | 338 | 38 | 0 |
+| automotive | 1187 | 338 | 39 | 0 |
+| firmware | 1138 | 255 | 88 | 0 |
+| iot-hmi | 1188 | 355 | 38 | 0 |
+| wearable | 1138 | 272 | 88 | 0 |
+| gateway | 1188 | 336 | 38 | 0 |
+| desktop | 1189 | 378 | 37 | 0 |
+| laptop | 1189 | 378 | 37 | 0 |
+| server | 1188 | 380 | 38 | 0 |
+| ia | 1189 | 380 | 37 | 0 |
+| microvm | 1188 | 293 | 38 | 0 |
 
 ### Domain-specific features
 
@@ -103,7 +103,7 @@ On by default in exactly one domain, available in others:
 
 - generic (10): `BOOT_RAM_FALLBACK`, `IRQ_INTX_SHARE`, `KASLR_PROBE`, `KERNEL_CMDLINE_INIT`, `NET_NICQ_ETH_NAMES`, `OTA_FLOOR_UNREADABLE_VOLUME`, `RV_DBCN_FALLBACK`, `SECURITY_GENERAL`, `TOPOLOGY_FIRMWARE_DTB`, `USB_HID_TRUST_NAMED`
 - robot (8): `CAMERA_PIPELINE`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `FRAME_POOL_OVERWRITE_OLDEST`, `I2C_SIM`, `KILL_SWITCH`, `USB_UVC`, choice FRAME_POOL_POLICY
-- iot-hmi (3): `DRV_DISPLAY_RAMFB`, `FB_GENERIC`, `HMI_TRUSTED_PLANE`
+- iot-hmi (1): `DRV_DISPLAY_RAMFB`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
 - server (14): `IORING_REGBUFS`, `MM_SWAP_BACKEND_PARTITION`, `PCIE_ERRORS`, `RAS_USER_COPY`, `SSHD`, `SSHD_ADMIN_PASSPHRASE`, `SSHD_ADMIN_PKG_REMOVE`, `SSHD_ADMIN_TOOLS`, `SSHD_LOG_RETRY`, `SSHD_REQUIRE_STRICT_KEX`, `SSHD_SEALED_REFUSALS`, `SSHD_USB_APPROVE`, `SSHD_USER_SESSION`, `USERSPACE_SSHD`
@@ -167,6 +167,9 @@ does not reach it yet.
 | `FAT32_SECTOR_CLAIM_SLOTS` | machine | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 | 64 |
 | `FAT_PI_IO_SITES` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
 | `FB_CONSOLE_SCROLLBACK` | machine | 200 | 200 | 200 | 200 | 0 | 200 | 0 | 200 | 200 | 200 | 200 | 200 | 200 |
+| `FILE_LEASE_DOMAIN_GROUPS` | machine | 64 | 64 | 64 | 64 | 8 | 64 | 8 | 64 | 64 | 64 | 256 | 64 | 64 |
+| `FILE_LEASE_GROUPS` | machine | 1024 | 1024 | 1024 | 1024 | 64 | 1024 | 64 | 1024 | 1024 | 1024 | 1024 | 1024 | 1024 |
+| `FILE_LEASE_RESERVE_PCT` | machine | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 | 25 |
 | `FS_BLOCK_CACHE_KB` | machine | 512 | 512 | 512 | 512 | 64 | 512 | 64 | 512 | 4096 | 4096 | 4096 | 4096 | 512 |
 | `FS_DEFERRED_FREE_SLOTS` | machine | 32 | 32 | 32 | 32 | 8 | 32 | 8 | 32 | 32 | 32 | 32 | 32 | 32 |
 | `FS_WRITEBACK_RUN_KB` | machine | 64 | 64 | 64 | 64 | 16 | 64 | 16 | 64 | 64 | 64 | 64 | 64 | 64 |
@@ -292,6 +295,7 @@ does not reach it yet.
 | `USB_CDC_CONSOLE_BYTES` | machine | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 | 4096 |
 | `USB_CDC_NTB_KB` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `USB_HC_MAX` | machine | 4 | 4 | 4 | 4 | 1 | 4 | 1 | 4 | 4 | 4 | 4 | 4 | 4 |
+| `USB_HID_KEPT_PLACES` | machine | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 | 2 |
 | `USB_HID_MAX_IFACES` | machine | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 | 8 |
 | `USB_MAX_DEVICES` | machine | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 | 16 |
 | `USB_MAX_PIPES` | machine | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 | 32 |
@@ -1419,6 +1423,7 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `MM_SWAP_BACKEND_OFF` | off: no swap | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ○ | ○ | ○ | ○ | ○ |
 | `MM_SWAP_BACKEND_PARTITION` | partition: a swap partition (server) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ |
 | `MM_THP_RESV` | Superpage reservations: a 2 MiB run per aligned anonymous region, promoted when full | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ● | ● | ● | ● | ○ |
+| `MM_VA_EARLY_REUSE` | Addresses given back serve early when a program has no others left | ● | ● | ○ | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PMM_BAD_FREE_END_DOMAIN` | End the Domain whose page a refused frame free names, without halting | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PMM_BAD_FREE_HALT` | Halt on a refused frame free (double free, pinned, reserved or unmanaged frame) | ○ | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | `PMM_BAD_FREE_RECORD_OFFSET` | Include the managed RAM offset in refused-free decision records | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
@@ -2119,9 +2124,9 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 | `DRV_DISPLAY_HDMI` | HDMI framebuffer (VF2 DC8200 + HDMI TX) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `DRV_DISPLAY_RAMFB` | QEMU ramfb framebuffer | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `FB_CONSOLE` | Framebuffer text console (mirrors the UART console) | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `FB_GENERIC` | Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer) | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ | ● | ○ |
 | `FB_PANIC_SCREEN` | Framebuffer panic screen | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `HMI_TRUSTED_PLANE` | Trusted plane: the kernel shows a code over whoever owns the screen | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `HMI_TRUSTED_PLANE` | Trusted plane: the kernel shows a code over whoever owns the screen | ○ | ○ | ○ | ○ | ○ | ● | ○ | ○ | ● | ● | ○ | ● | ○ |
 | `HMI_TRUSTED_SERIAL` | Trusted codes go to the board's UART also when a screen shows them | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `INPUTD` | Input server (INPUTD.ELF): the focus is a warrant, the Secure Attention Key is a trusted path | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 

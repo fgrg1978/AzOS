@@ -316,6 +316,19 @@ impl WaitQueue {
     /// is the caller's deadline, not a missing wake, and is not counted.
     #[cfg_attr(feature = "lockdep", track_caller)]
     pub fn wait_if_for_ns(&self, site: Site, max_ns: u64, should_sleep: impl Fn() -> bool) {
+        self.wait_timed(Some(site), max_ns.min(waitstat::SLICE_NS), should_sleep);
+    }
+
+    /// [`wait_if`](Self::wait_if) that is over after `ns` too, a slice or a year. For a caller with a deadline whose wakes are not lost, as
+    /// `wait_if` asks: a slice would have it look again a thousand times a second until then. Nothing is counted.
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub fn wait_if_up_to(&self, ns: u64, should_sleep: impl Fn() -> bool) {
+        self.wait_timed(None, ns, should_sleep);
+    }
+
+    /// Sleep `ns` at most; an expiry of a whole slice is counted for `site`.
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    fn wait_timed(&self, site: Option<Site>, ns: u64, should_sleep: impl Fn() -> bool) {
         let (Some(block_for), Some(_)) = (WQ_BLOCK_FOR_FN.get(), WQ_WAKE_TIMED_FN.get()) else {
             return self.wait_if(should_sleep);
         };
@@ -340,10 +353,9 @@ impl WaitQueue {
             inner.count = slot + 1;
         }
 
-        let slice = max_ns.min(waitstat::SLICE_NS);
-        let slept = block_for(slice);
+        let slept = block_for(ns);
         let listed = self.leave(tid);
-        if slept == Slept::Expired && listed && slice == waitstat::SLICE_NS {
+        if let Some(site) = site.filter(|_| slept == Slept::Expired && listed && ns == waitstat::SLICE_NS) {
             let lost = {
                 let _g = self.inner.lock_irqsave();
                 !should_sleep()

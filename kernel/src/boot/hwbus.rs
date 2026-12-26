@@ -1152,20 +1152,26 @@ fn protect_memory_windows(dtb_ptr: usize) {
     }
 }
 
-/// Mark every frame of every interrupt controller and IOMMU of the tree, a disabled one too, as one no device window may show. A
-/// tree that cannot be read to its end may hold one that is not marked, so ring 3 gets no window.
+/// Mark every frame of every interrupt controller, IOMMU and firmware screen of the tree, a disabled one too, as one no device window
+/// may show. A tree that cannot be read to its end may hold one that is not marked, so ring 3 gets no window.
 fn protect_core_blocks(blob: *const u8) {
     use azos_drv_bus::hwbus::WindowRefusal;
     // SAFETY: as `enumerate_firmware`'s own walk: the firmware's pointer, which `early_main` already parsed.
-    let read = unsafe {
-        azos_dtb::dtb_frames(blob, &mut |compatible, regs, marks| {
+    let (read, screen) = unsafe {
+        let read = azos_dtb::dtb_frames(blob, &mut |compatible, regs, marks| {
             let marked = marks.core().map(|c| match c {
                 azos_dtb::CoreBlock::Interrupts => WindowRefusal::InterruptController,
                 azos_dtb::CoreBlock::Iommu => WindowRefusal::Iommu,
             });
             hwbus::with(|b| b.protect_block(compatible, marked, &regs.entries, regs.whole));
-        })
+        });
+        // The one the boot draws on, by the boot's own reading: a node whose bus states no `ranges` has no address for the walk.
+        (read, azos_dtb::dtb_simple_framebuffer(blob))
     };
+    if let Some(s) = screen {
+        let bytes = s.size.max(u64::from(s.stride) * u64::from(s.height));
+        hwbus::with(|b| b.protect_block(b"", Some(WindowRefusal::Screen), &[(s.base, bytes)], true));
+    }
     if read != Some(true) {
         hwbus::with(|b| b.refuse_every_window());
         azos_records::kerr!("[HWBUS] the device tree is damaged or nests too deep: every device window is refused to ring 3");

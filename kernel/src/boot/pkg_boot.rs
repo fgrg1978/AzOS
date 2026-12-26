@@ -96,25 +96,20 @@ pub(super) fn boot_hold() -> Option<azos_ota::BootHold<'static>> {
 /// Say which packages this boot lacks, on the console and on record. `now`: what it runs with when the volume opened with fewer,
 /// `None` when it gave nothing.
 fn say_lacking(now: Option<usize>) {
-    use azos_pkg::apply::BootWhy;
     azos_ota::ota_note_packages(azos_ota::PackagesRun::Lacking { any: now.is_some_and(|n| n != 0) });
     let had = PACKAGES_HAD.load(Ordering::Acquire);
-    if had == 0 {
-        return;
-    }
-    let why = match now {
+    let Some(why) = azos_pkg::receipt::lacking(now, had) else { return };
+    match now {
         Some(n) => {
             azos_records::kwarn!("[PKG] {} package(s) on the volume, {} at the last boot that had them all, and no removal on record", n, had);
-            BootWhy::Fewer
         }
         None => {
             let held = HOLD_IF_GONE.load(Ordering::Acquire);
             VOLUME_HELD.store(held, Ordering::Release);
             azos_records::kwarn!("[PKG] this boot runs without its {} package(s): their volume does not open or does not read{}",
                 had, if held { "; the slot is on trial and is not confirmed" } else { "" });
-            BootWhy::NoVolume
         }
-    };
+    }
     Kernel.record(&azos_pkg::receipt::refused(&[0; 32], 0, &azos_pkg::Refusal::Boot(why), clock_ns()));
 }
 

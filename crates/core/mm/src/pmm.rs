@@ -641,6 +641,9 @@ pub(crate) fn unclaim(i0: usize, n: usize, back: u32) {
 static BAD_FREES: AtomicUsize = AtomicUsize::new(0);
 static LAST_BAD_FREE: AtomicUsize = AtomicUsize::new(0);
 
+/// Refused frees closer than this to the last recorded one are counted in the next record.
+pub const BAD_FREE_RECORD_NS: u64 = 1_000_000_000;
+
 pub(crate) enum BadFreeWindow {
     First,
     Writing,
@@ -655,7 +658,7 @@ impl BadFreeWindow {
             Self::Writing => return None,
             Self::Published { total: last, at_ns } => {
                 let now = now?;
-                if now.saturating_sub(*at_ns.get_or_insert(now)) < 1_000_000_000 {
+                if now.saturating_sub(*at_ns.get_or_insert(now)) < BAD_FREE_RECORD_NS {
                     return None;
                 }
                 total.wrapping_sub(*last).wrapping_sub(1)

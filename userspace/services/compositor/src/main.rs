@@ -41,7 +41,6 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod bands;
 #[path = "../../../../crates/drivers/fb/src/font.rs"]
 mod font;
-mod lock;
 mod panel;
 mod trust;
 mod windows;
@@ -59,7 +58,6 @@ use azos_libsys::dev::{Cap, Ep};
 use bands::{plan, Bands, BANDS_MAX};
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use lock::Lock;
 use panel::{Why, BANNER_BYTES, BANNER_H, PANEL_W, WHY_BYTES, WHY_DECISIONS, WHY_H};
 use trust::Trust;
 use windows::{Host, Mapped, Service, BANNER_LAYER, PANEL_LAYER};
@@ -204,11 +202,12 @@ unsafe impl<T: Send> Sync for Shared<T> {}
 static STATE: Shared<State> = Shared(UnsafeCell::new(State::new()));
 /// All zero, so it is in `.bss`.
 static PANELS: Shared<Panels> = Shared(UnsafeCell::new(Panels { banner: [0; BANNER_BYTES], why: [0; WHY_BYTES] }));
-static LOCK: Lock = Lock::new();
+static LOCK: sys::Lock<()> = sys::Lock::new(());
 
 fn with<R>(f: impl FnOnce(&mut State, &mut Panels) -> R) -> R {
+    let _held = LOCK.lock();
     // SAFETY: the lock is held; nothing else takes a reference to either.
-    LOCK.with(sys::yield_now, || f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() }))
+    f(unsafe { &mut *STATE.0.get() }, unsafe { &mut *PANELS.0.get() })
 }
 
 /// How many chords have asked for a panel, and the last count the why thread

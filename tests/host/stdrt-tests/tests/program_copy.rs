@@ -6,7 +6,7 @@
 fn startup_symbols_are_shared() {
     for (src, symbol, shared) in [
         (include_str!("../../../../crates/core/rt-core/src/startup.rs"), "azos_startup_state_1", "SHARED_STATE"),
-        (include_str!("../../../../crates/core/libsys/src/pipe.rs"), "azos_pipe_table_1", "SHARED_TABLE"),
+        (include_str!("../../../../crates/core/libsys/src/pipe.rs"), "azos_pipe_table_2", "SHARED_TABLE"),
     ] {
         assert!(src.contains("#[cfg_attr(feature = \"rustc-dep-of-std\", linkage = \"weak\")]"));
         assert!(src.contains(&format!("#[export_name = \"{symbol}\"]")));

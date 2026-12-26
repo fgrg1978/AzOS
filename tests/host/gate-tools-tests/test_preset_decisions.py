@@ -132,6 +132,18 @@ class PresetDecisions(unittest.TestCase):
         self.assertIn("X86_ACPI_SERVICE is absent, a laptop wants y",
                       cp.laptop_violations({s: "y" for s in cp.LAPTOP_ON} | {"USB_AUTOSUSPEND_MS": "2000"}, "CONFIG_ARCH_X86_64"))
 
+    def test_a_desktop_has_the_screen_the_firmware_leaves_on(self):
+        names = ("FB_GENERIC", "HMI_TRUSTED_PLANE", "FB_CONSOLE", "FB_PANIC_SCREEN", "INPUTD", "COMPOSITOR")
+        for arch in ARCHS:
+            for preset, want in (("DESKTOP", "yynnnn"), ("LAPTOP", "yynnnn"), ("IA", "yynnnn"), ("SERVER", "nnnnnn"), ("ROBOT", "nnnnnn")):
+                lines = (f"CONFIG_PRESET_{preset}=y", f"{arch}=y")
+                for hand, got in (((), want), (("# CONFIG_FB_GENERIC is not set",), "nnnnnn")):
+                    with self.subTest(arch=arch, preset=preset, hand=hand):
+                        k = self.expand(*lines, *hand)
+                        self.assertEqual("".join(k.syms[s].str_value for s in names), got)
+            k = self.expand("CONFIG_PRESET_DESKTOP=y", f"{arch}=y", "CONFIG_HWCLASS_EMBEDDED=y")
+            self.assertEqual([k.syms[s].str_value for s in ("HWCLASS_EMBEDDED", "FB_GENERIC")], ["y", "n"], "a small board names its drivers")
+
     def test_every_preset_has_a_posture_decision(self):
         self.assertEqual(sorted(cp.SECURITY_DECISION), sorted(cp.presets(self.kconf)))
 

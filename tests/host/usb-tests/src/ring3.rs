@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Ring-3 boundary (`azos_usb::ring3`) against the xHCI mock, through a vendor bulk interface so the boundary itself is under test.
 
-use azos_devif::outcome::{DENIED, FAULT, OK};
+use azos_devif::outcome::{BAD_ARGUMENT, DENIED, FAULT, OK};
 use azos_usb::class::{Claim, Host, Match, UsbDevice};
 use azos_usb::hw::Memory;
 use azos_usb::ring3::Event;
@@ -311,8 +311,81 @@ fn stuck_driver_frees_gone_pipe() {
     assert_eq!(id, id2);
 }
 
-/// A driver that has not read the `Detach` yet queues an OUT for the removed device, then opens a pipe of another device and gets the
-/// same id: that device receives nothing. A transfer queued for the open it has now does reach it.
+/// A driver opens a pipe of another device before it has read the `Detach`, and the kernel gives that open the freed id. The new pipe
+/// has rings of its own and works at once; the old one gets the ends of its own transfers and nothing else.
+#[test]
+fn reopened_pipe_works_before_detach() {
+    let mut f = Fixture::new(Config::default());
+    let first = f.attach();
+    let other = vendor_device();
+    f.kernel.borrow().rig.hw.attach_root(2, other.clone());
+    let second = f.attach();
+    let (mut old, id) = f.open(first, 0x81);
+    let buf = f.port.mem(first).alloc_region(4096, 4096, u64::MAX).unwrap();
+    let read = |tag, at| Transfer { tag, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(at), len: 8 };
+    old.sq.push(read(5, 0));
+    f.round();
+    let view = f.kernel.borrow().view;
+    f.kernel.borrow().rig.hw.detach_root(1);
+    for _ in 0..200 {
+        f.turns(1);
+        if view.evt().len() != 0 {
+            break;
+        }
+    }
+    assert_eq!(view.evt().len(), 1, "no detach event");
+
+    let (mut new, _) = f.open(second, 0x81);
+    new.sq.push(read(7, 64));
+    f.port.pump();
+    assert_eq!(view.sub(id as usize).len(), 1, "the kernel did not reuse the id: the scene is not the one under test");
+    f.turns(1);
+    f.kernel.borrow().rig.hw.inject_in(&other, 1, b"next one");
+    let c = f.reap(&mut new);
+    assert_eq!((c.tag, c.status, c.actual), (7, Status::Ok, 8));
+    assert_eq!(f.port.session(second).stream_cancel(new.id as u32, 1).code, BAD_ARGUMENT, "it has no streams, and is the claim's");
+
+    old.sq.push(read(6, 128));
+    f.round();
+    assert_eq!(f.port.session(first).pipe_close(old.id as u32).code, DENIED, "the removed device's pipe closed the new one");
+    assert_eq!(f.port.next_event(), Some(Event::Detach { claim: first }));
+    let done: Vec<(u32, Status)> = std::iter::from_fn(|| old.cq.pop()).map(|c| (c.tag, c.status)).collect();
+    assert_eq!(done, [(5, Status::Disconnected), (6, Status::Disconnected)]);
+    assert_eq!(f.port.session(second).pipe_close(new.id as u32).code, OK);
+}
+
+/// A pipe closed with an answer unread in the region and a transfer never sent: the next open of the same id sees neither.
+#[test]
+fn closed_pipe_leaves_nothing_behind() {
+    let mut f = Fixture::new(Config::default());
+    let claim = f.attach();
+    let (mut end, id) = f.open(claim, 0x81);
+    let buf = f.port.mem(claim).alloc_region(4096, 4096, u64::MAX).unwrap();
+    let read = |tag| Transfer { tag, dir: Dir::In, setup: [0; 8], buf: buf.bus_at(0), len: 8 };
+    end.sq.push(read(1));
+    f.round();
+    f.kernel.borrow().rig.hw.inject_in(&f.dev, 1, b"too late");
+    let view = f.kernel.borrow().view;
+    for _ in 0..200 {
+        if view.comp(id as usize).len() != 0 {
+            break;
+        }
+        f.turns(1);
+    }
+    assert_eq!(view.comp(id as usize).len(), 1, "nothing was answered");
+    end.sq.push(read(2));
+    assert_eq!(f.port.session(claim).pipe_close(id as u32).code, OK);
+    drop(end);
+
+    let (mut end, again) = f.open(claim, 0x81);
+    assert_eq!(id, again);
+    f.port.pump();
+    assert!(end.cq.pop().is_none(), "the new pipe answered a transfer of the closed one");
+    assert_eq!(view.sub(id as usize).len(), 0, "the new pipe sent a transfer of the closed one");
+}
+
+/// A driver that has not read the `Detach` yet queues an OUT for the removed device, then opens a pipe of another device and the kernel
+/// gives it the same id: that device receives nothing. A transfer queued for the open it has now does reach it.
 #[test]
 fn stale_transfer_skips_reused_pipe() {
     use azos_usb::ring3::wire::{encode_sub, decode_sub};
@@ -341,13 +414,14 @@ fn stale_transfer_skips_reused_pipe() {
     assert_eq!(view.sub(id as usize).len(), 1, "the late transfer is not in the ring");
     let strikes = f.kernel.borrow().bridge.strikes();
     let o = f.port.session(second).pipe_open(0x02);
-    assert_eq!((o.code, o.value), (OK, id as u32), "the id is not reused: the scene is not the one under test");
+    assert_eq!(o.code, OK);
+    assert_ne!(o.value, id as u32, "the driver still holds that ring");
     f.turns(8);
     assert!(other.borrow().out_log.is_empty(), "the second device received data meant for the first");
     assert_eq!(view.sub(id as usize).len(), 0);
     assert_eq!(f.kernel.borrow().bridge.strikes(), strikes, "a late transfer is no breach of the contract");
 
-    // The removed device had the first open of the id, this one the second.
+    // The removed device had the first open of the id, this one the second: the kernel reused it.
     let now = encode_sub(id, 2, &t);
     assert_eq!(decode_sub(now), Some((id, 2, t)));
     view.sub(id as usize).try_push(&now);

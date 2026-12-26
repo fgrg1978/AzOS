@@ -18,8 +18,8 @@ const MEMBERS: usize = azos_limits::GROUP_THREADS_MAX;
 /// Bits of a native name that hold the slot.
 pub const SLOT_BITS: u32 = u32::BITS - (MEMBERS as u32).leading_zeros();
 const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
-/// Generations stay below the owner field (`FUTEX_TID_MASK`).
-const GEN_MAX: u32 = crate::pi_futex::FUTEX_TID_MASK >> SLOT_BITS;
+/// Generations stay below the owner field (`FUTEX_TID_MASK`), whose last value is no thread's ([`crate::pi_futex::NOT_RECOVERABLE_WORD`]).
+const GEN_MAX: u32 = (crate::pi_futex::FUTEX_TID_MASK >> SLOT_BITS) - 1;
 /// The native name of a process's first thread.
 pub const FIRST: PiName = match native_name(0, 1) {
     Some(n) => n,

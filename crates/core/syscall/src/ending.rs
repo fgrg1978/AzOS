@@ -7,7 +7,12 @@ use azos_abi::error::Status;
 use azos_caps::cap_store::EndHook;
 
 /// The kernel's [`EndHook`].
-pub static END: EndHook = EndHook { take, close };
+pub static END: EndHook = EndHook { owns, take, close };
+
+/// One of a task that exited is closed by its exit, and one of the kernel's by the kernel.
+fn owns(socket: u32, key: u32) -> bool {
+    azos_net::socket::socket_owner(socket as i32).and_then(azos_sched::tid_domain) == Some(key)
+}
 
 fn take(kind: CapType, resource: u32) -> bool {
     match kind {

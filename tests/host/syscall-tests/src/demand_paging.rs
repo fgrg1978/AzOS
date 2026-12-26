@@ -319,10 +319,10 @@ fn full_low_half_maps_high() {
     let map3 = || sys_mmap(0, (3 * PAGE_SIZE) as u64, RW, 0, ANON, 0);
     let (a, b) = (map3() as usize, map3() as usize);
     assert_eq!((a, b), (end - 3 * PAGE_SIZE, end - 6 * PAGE_SIZE));
-    assert_eq!(map3(), -1, "two pages are left of it");
+    assert_eq!(map3(), azos_abi::error::Status::NoMemory.to_syscall_ret(), "two pages are left of it");
     assert_eq!(azos_sched::update_user_mmap_low(0), low, "the low area's cursor stays");
     assert_eq!(sys_mprotect(b as u64, PAGE_SIZE as u64, RO), 0);
-    assert_eq!(sys_munmap(b as u64, (7 * PAGE_SIZE) as u64), -1, "past the end");
+    assert_eq!(sys_munmap(b as u64, (7 * PAGE_SIZE) as u64), azos_abi::error::Status::Invalid.to_syscall_ret(), "past the end");
     assert_eq!(sys_munmap(b as u64, (3 * PAGE_SIZE) as u64), 0);
     assert_eq!(s.high_low(), a, "given back next to the cursor");
     assert_eq!(map3() as usize, b);

@@ -599,7 +599,7 @@ pub(crate) fn call_regs_timed(
             return match e {
                 fastcall::NoCall::Deadlock => Status::Deadlock.to_syscall_ret(),
                 fastcall::NoCall::Badged => Status::MsgForm.to_syscall_ret(),
-                fastcall::NoCall::Refused => -1,
+                fastcall::NoCall::Refused => REFUSED,
             };
         }
     };

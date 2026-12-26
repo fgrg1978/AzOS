@@ -44,6 +44,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 mod budget;
 mod mixer;
 mod server;
+mod state;
 
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
@@ -54,6 +55,7 @@ use azos_devif::{Lent, MsgDesc, SoundIdl};
 use azos_libsys as sys;
 use azos_rings::region::SpscSlots;
 use server::{DevMem, Env, Limits, Mapped, Server};
+use state::StateLock;
 use azos_srv::sys::Port;
 use azos_srv::{Event, Handler, Server as Loop};
 use sys::dev::{Ep, SoundCall, SoundClient};
@@ -242,15 +244,35 @@ static CHANGED: AtomicU32 = AtomicU32::new(0);
 /// Run `f` on the server as thread `me`. The lock inherits priority, so a best-effort calls thread that holds it runs at least at the mixer's level. A pump that finds the lock taken is not stuck behind tasks in between.
 /// Uncontended, take and drop stay in user space.
 fn with<R>(me: PiSelf, f: impl FnOnce(&mut Server<Kernel>) -> R) -> R {
-    if let Err(e) = SHARED.lock.lock(me) {
-        panic!("audiod: state lock: {e:?}");
-    }
     // SAFETY: the lock is held; `up` is set only after `state` was written.
-    let r = unsafe { (*SHARED.up.get()).then(|| f((*SHARED.state.get()).assume_init_mut())) };
-    if let Err(e) = SHARED.lock.unlock(me) {
-        panic!("audiod: state unlock: {e:?}");
+    let r = state::with(&Mine(me), || unsafe { (*SHARED.up.get()).then(|| f((*SHARED.state.get()).assume_init_mut())) });
+    match r {
+        Ok(r) => r.expect("audiod: state used before it was set up"),
+        Err(state::Lost::HolderDied) => {
+            sys::println(b"[audiod] FAILED: a thread ended while it changed the streams; starting again");
+            sys::exit(1)
+        }
+        Err(e) => panic!("audiod: state lock: {e:?}"),
     }
-    r.expect("audiod: state used before it was set up")
+}
+
+/// The state's lock, taken under this thread's name.
+struct Mine(PiSelf);
+
+impl StateLock for Mine {
+    type Error = azos_abi::error::Status;
+
+    fn lock(&self) -> Result<(), Self::Error> {
+        SHARED.lock.lock(self.0)
+    }
+
+    fn owner_died(&self) -> bool {
+        SHARED.lock.owner_died()
+    }
+
+    fn unlock(&self) -> Result<(), Self::Error> {
+        SHARED.lock.unlock(self.0)
+    }
 }
 
 fn pi_self() -> PiSelf {

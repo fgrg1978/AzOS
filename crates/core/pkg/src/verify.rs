@@ -81,6 +81,8 @@ pub enum AuthError {
     Algorithm(u16),
     /// The key is not one of the topology's signers.
     UnknownSigner,
+    /// The topology names no signer, so no key would do.
+    NoSigner,
     /// The signature does not verify.
     Signature,
 }
@@ -90,6 +92,7 @@ impl From<AuthError> for Refusal {
         match e {
             AuthError::Algorithm(a) => Refusal::Algorithm(a),
             AuthError::UnknownSigner => Refusal::UnknownSigner,
+            AuthError::NoSigner => Refusal::NoSigner,
             AuthError::Signature => Refusal::Signature,
         }
     }
@@ -109,6 +112,9 @@ pub fn authenticate<'a>(
     topo: &Topology<'a>,
 ) -> Result<(SignerSpec<'a>, usize), AuthError> {
     let alg = accepted_alg(alg_id, key, sig).ok_or(AuthError::Algorithm(alg_id))?;
+    if topo.signers().is_empty() {
+        return Err(AuthError::NoSigner);
+    }
     let key_id = azos_crypto::sig::key_id(alg_id, key);
     let signer_index = if cfg!(feature = "pkg-signer-canary") {
         0

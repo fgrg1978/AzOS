@@ -448,7 +448,8 @@ The shell uses it for `^C`: it asks, remembers the time, forces after a grace of
 The shell waits on each stage by the stage's `Cap<Domain>` (`DOMAIN_WAIT` on
 the handle), without blocking, and on nothing else. It is no subreaper: a job is
 the Domains its spawns handed over, and it ends when each of them has. `DOMAIN_WAIT`
-tells the end of the Domain it names, not of the Domains beneath it, so a process
+as the shell calls it tells the end of the Domain it names, not of the Domains
+beneath it (`WAIT_SUBTREE` does, for a caller that wants all of a job over), so a process
 that outlives its stage is no longer the shell's: `kill` reaches it only while the
 stage runs (`KILL_SUBTREE`), and its end is told to nobody. A blocked call to the terminal server does not wake when a
 child exits either, so the shell asks the server for events with a timeout that

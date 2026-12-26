@@ -87,7 +87,7 @@ fn bind_refuses_a_null_or_unmapped_address_and_stores_nothing() {
     let _g = serial();
     let _s = scene(7102);
     let fd = tcp_socket_of(A);
-    assert_eq!(super::sys_bind(fd, 0, 24), -1, "null sockaddr");
+    assert_eq!(super::sys_bind(fd, 0, 24), azos_abi::error::Status::Invalid.to_syscall_ret(), "null sockaddr");
     assert_eq!(super::sys_bind(fd, UNMAPPED_VA as u64, 24), azos_abi::error::Status::Fault.to_syscall_ret(), "unmapped sockaddr");
     assert_eq!(azos_net::socket_listen_bound(fd as i32), -1, "a refused bind stored a port");
 }

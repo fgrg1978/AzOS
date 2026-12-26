@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 // Op class both ways. A refusal is recorded and never reaches the adapter. Containment refuses the acting class only. A `once_only` op is served once.
 
-use super::harness::{serial, UserHandle};
+use super::harness::{dead_words, serial, stale_record, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::adc::{self, Record};
 use azos_devif::can::{self, Frame};
@@ -557,12 +557,14 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     let attach = |u: &mut UartServer, rx: azos_abi::cap::HandleWord, tx: azos_abi::cap::HandleWord| u.attach(Cap::from_raw(rx), Cap::from_raw(tx));
 
     assert_eq!(attach(&mut u, 0xDEAD, tx_h), Out::err(outcome::BAD_ARGUMENT), "a handle the table does not hold");
-    let ep = s.endpoint(CapPerms::ALL, key::UART, 1);
+    s.endpoint(CapPerms::ALL, key::UART, 1);
+    let ep = azos_ipc::endpoint::kernel_endpoint_cap(s.tid, CapPerms::ALL, key::UART, 1).expect("grant").raw().user_word(s.tid) as usize;
     assert_eq!(attach(&mut u, rx_h, ep), Out::err(outcome::BAD_ARGUMENT), "a handle that is not a region");
     assert_eq!(attach(&mut u, rx_h, rx_h), Out::err(outcome::BAD_ARGUMENT), "one ring cannot be both directions");
     let rx_read_only = attenuated(&s, rx_r, CapPerms::READ);
     assert_eq!(attach(&mut u, rx_read_only, tx_h), Out::err(outcome::DENIED), "the kernel fills the receive queue: WRITE");
-    assert_eq!(denials(), vec![(azos_abi::cap::ty::SHM.denial_code(), MISSING_PERMS)], "and the refusal is recorded");
+    let recorded = vec![stale_record(azos_abi::cap::CapType::NULL), (azos_abi::cap::ty::SHM.denial_code(), MISSING_PERMS)];
+    assert_eq!(denials(), recorded, "and each refusal is recorded");
     let tx_write_only = attenuated(&s, tx_r, CapPerms::WRITE);
     assert_eq!(attach(&mut u, rx_h, tx_write_only), Out::err(outcome::DENIED), "the kernel drains the transmit queue: READ");
     assert_eq!(calls(), vec![], "nothing above reached the adapter");
@@ -585,6 +587,24 @@ fn a_uart_attach_resolves_its_queues_before_the_adapter_sees_them() {
     // Another port has nothing behind it.
     let mut other = UartServer(caller(&s, 2, CapPerms::ALL));
     assert_eq!(attach(&mut other, rx_h, tx_h), Out::err(outcome::NO_RESOURCE));
+}
+
+/// A queue handle that names nothing is recorded, whichever of the two it is.
+#[test]
+fn attach_records_dead_queues() {
+    let _g = serial();
+    let s = queue_scene();
+    let (good, _) = make_queue(&s);
+    let mut u = UartServer(caller(&s, UART_BADGE, CapPerms::ALL));
+    let shm = azos_abi::cap::ty::SHM;
+    for dead in dead_words(s.tid, shm) {
+        for (rx, tx) in [(dead, good), (good, dead)] {
+            DENIALS.lock().unwrap().clear();
+            assert_eq!(u.attach(Cap::from_raw(rx), Cap::from_raw(tx)), Out::err(outcome::BAD_ARGUMENT));
+            assert_eq!(denials(), vec![stale_record(shm)], "{rx:#x} {tx:#x}");
+        }
+    }
+    assert_eq!(calls(), vec![]);
 }
 
 /// **Bytes move on the rings, not in calls**: after the attach, one pass of the

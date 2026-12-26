@@ -25,7 +25,7 @@ fn the_container_splits_into_its_parts() {
 fn every_truncation_and_extension_is_refused() {
     let bytes = build(&Spec::acme(), &author());
     for n in 0..bytes.len() {
-        assert!(Package::parse(&bytes[..n]).is_err(), "prefix {n}");
+        assert_eq!(Package::parse(&bytes[..n]).unwrap_err(), ParseError::Short, "prefix {n}");
     }
     let mut longer = bytes.clone();
     longer.push(0);

@@ -524,6 +524,18 @@ mod tests {
         assert_eq!(c[5].1[2], azos_abi::invoke::WAIT_FOREVER);
     }
 
+    /// The same op with the flag in its second word. What the kernel cannot tell is no `Pending`: asking again does not help.
+    #[test]
+    fn subtree_wait_states_the_flag() {
+        let h = azos_abi::cap::CapHandle::pack_checked(azos_abi::cap::ty::DOMAIN, 1, 4).expect("handle fields fit").to_word();
+        let task = azos_abi::cap::CapRef::<azos_abi::cap::targets::Domain>::from_raw(h).unwrap();
+        kernel(&[12, -(Status::TooDeep as isize)]);
+        set(|k| k.exit_code = 3);
+        assert_eq!(domain::wait_subtree(task, 9), Ok(azos_abi::exit_note::ExitNote::Exited(3)));
+        assert_eq!(domain::wait_subtree(task, 0), Err(WaitError::Cap(azos_abi::cap::CapError::TooDeep)));
+        assert_eq!(calls()[0].1, [h as u64, DOMAIN_WAIT as u64, 9, 1, 0, 0]);
+    }
+
     /// An op on `DOMAIN_SELF`. The one word is the time. None ended is `Pending`, and a sleeping wait with no child is `NotHeld`.
     #[test]
     fn a_reap_of_any_child_answers_its_id_and_code() {

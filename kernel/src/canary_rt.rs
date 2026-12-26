@@ -75,9 +75,12 @@ pub(crate) const NAMES: &[&str] = &[
     "wake-reason-first",
     "unswitched-block-stays",
     "save-gate-no-redraw",
-    // Not breakage: `asym-weak-last-cpu` and `x86-hybrid-synth` build a machine QEMU cannot; `wake-ipi-virtual-time` marks an `-icount` boot.
+    // Not breakage: `asym-weak-last-cpu`, `x86-hybrid-synth` and `energy-topology-model` build a machine QEMU cannot; `wake-ipi-virtual-time` marks an `-icount` boot.
     "asym-weak-last-cpu",
     "x86-hybrid-synth",
+    "energy-topology-model",
+    // `discover_cpus` leaves out the last CPU, as firmware that does not list it (gate rows `smp: a missing CPU is seen`).
+    "smp-last-cpu-unlisted",
     "asym-weak-other-bit",
     "asym-cpu-mismatch-last",
     // The last CPU lacks one selected feature, the highest of its word.
@@ -318,6 +321,12 @@ pub(crate) const NAMES: &[&str] = &[
     "sig-exit-drop",
     "reserve-running-elsewhere",
     "sig-stale-slot",
+    // What a stopped look-up of a ring's owner reads is taken without asking whose slot it was (ktest `ring_write_dies_with_owner`).
+    "ring-read-unconfirmed",
+    // What one thread of a process reads marks no other (ktest `read_marks_sibling_sends`).
+    "label-read-one-thread",
+    // The supervisor task ends and is not taken for the supervisor (ktest `supervisor_panic_restarts_driver`).
+    "supervisor-end-unseen",
     "sigsuspend-shared",
     "pi-ring3-unclamped",
     "wake-no-ipi",

@@ -6,6 +6,8 @@
 #[path = "../../../../crates/core/sched/src/class.rs"]
 mod class;
 
+use azos_abi::cap::{CapKind, CapPerms};
+use azos_topology::builder::test_rows::TEST_ROWS;
 use azos_topology::builder::{default_minimal, TASK_SH_IMAGE, TASK_TERMD_IMAGE};
 use azos_topology::emit::emit_sched;
 use azos_topology::{parse_sched, MaybeStr, PrincipalKind, RowSched, Topology};
@@ -69,6 +71,35 @@ fn console_server_keeps_requests_apart() {
     }
     assert!(t.row_requests_apart(TASK_TERMD_IMAGE));
     assert!(!t.row_requests_apart(TASK_SH_IMAGE), "the shell keeps what it read");
+}
+
+/// The label of what a service reads stays with it when it reads sockets, or takes answers from another ring-3 server. Each such row
+/// is weighed here, and `Documentation/effects.md` says why. Mutants `namesd-row-threads-apart` and `decisd-calls-unweighed`.
+#[test]
+fn services_weighed_for_apart() {
+    const REQUESTS_APART: &[&str] = &["TERMD.ELF"];
+    const UNION: &[&str] = &[
+        "SSHD.ELF", "RPCSRV.ELF", "RPCQUIC.ELF", "MCPD.ELF", "ZENOHD.ELF", "PTPD.ELF", "NTPD.ELF", "PKGD.ELF", "COMPSRV.ELF", "NAMESD.ELF",
+    ];
+    let t = default_minimal();
+    for row in t.tasks() {
+        let name = row.name.as_str();
+        assert_eq!(row.requests_apart, REQUESTS_APART.contains(&name), "{name}: requests_apart");
+        assert!(!row.threads_apart, "{name}: threads_apart");
+        // `autorun` hosts whatever image is given, and the test rows serve the tests alone.
+        if name == "autorun" || TEST_ROWS.iter().any(|r| r.image == row.name.as_bytes()) {
+            continue;
+        }
+        let caps = t.caps_of(row);
+        let own = |target: &[u8]| caps.iter().any(|c| c.perms.contains(CapPerms::READ) && c.target.as_bytes() == target);
+        let calls_another = caps.iter().any(|c| {
+            let target = c.target.as_bytes();
+            c.kind == CapKind::Endpoint && c.perms.contains(CapPerms::WRITE) && target.starts_with(b"endpoint.") && !own(target)
+        });
+        if caps.iter().any(|c| c.kind == CapKind::Net) || (t.serves_endpoint(row) && calls_another) {
+            assert!(REQUESTS_APART.contains(&name) || UNION.contains(&name), "{name} keeps labels: does it keep its requests apart?");
+        }
+    }
 }
 
 #[test]

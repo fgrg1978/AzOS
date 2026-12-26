@@ -9278,6 +9278,56 @@ mod writeback {
         assert!(!fat32::fat32_wb_pass_here(), "the claim is given back");
     }
 
+    /// The class of each device request of a pass, and what the pass had asked for by then. The first run is all it may lend.
+    static CLASSES: std::sync::Mutex<Vec<(DiskEvent, u64, bool)>> = std::sync::Mutex::new(Vec::new());
+    fn note_class(what: DiskEvent) {
+        let class = |most| fat32::fat32_request_serves_record(most, || true, || true);
+        let asked = (0..=1024).map(|sectors| sectors * 512).find(|&b| class(b)).unwrap_or(u64::MAX);
+        let mut seen = CLASSES.lock().unwrap();
+        let most = seen.iter().map(|&(_, b, _)| b).find(|&b| b != 0).unwrap_or(asked);
+        seen.push((what, asked, class(most)));
+    }
+
+    /// The pass of the task that carries a waiting record, as the log flusher's own fsync runs: its first bytes go in the record's class,
+    /// the rest of everybody's lines do not, the flush that closes it does. The next pass starts from nothing.
+    ///
+    /// Mutants `wb-pass-lends-all`, `wb-pass-lends-once`, `wb-flusher-pass-unbounded`, `wb-pass-unbounded`.
+    #[test]
+    fn pass_lends_first_bytes_only() {
+        let _g = serial();
+        fresh();
+        let pass = |seed| {
+            assert_eq!(crate::root_io::write_file_queued(&N1, &pattern(12 * 512, seed)), Ok(()));
+            CLASSES.lock().unwrap().clear();
+            fs_test_drivers::disk_before_write(Some(|| note_class(DiskEvent::Write(0))));
+            fs_test_drivers::disk_before_flush(Some(|| note_class(DiskEvent::Flush)));
+            let r = fat32::fat32_writeback_now();
+            fs_test_drivers::disk_before_write(None);
+            fs_test_drivers::disk_before_flush(None);
+            assert_eq!(r, Ok(()));
+            CLASSES.lock().unwrap().clone()
+        };
+        let mut firsts = Vec::new();
+        for seed in [3, 4] {
+            let seen = pass(seed);
+            let data: Vec<_> = seen.iter().filter(|(what, ..)| *what != DiskEvent::Flush).collect();
+            let &(_, first, _) = data[0];
+            assert!(first >= 512 && data.len() > 1, "{seen:?}");
+            assert!(data.is_sorted_by_key(|(_, asked, _)| *asked) && data.last().unwrap().1 >= 12 * 512, "{seen:?}");
+            assert!(data.iter().all(|&&(_, asked, class)| class == (asked <= first)), "past the cap, or short of it: {seen:?}");
+            assert_eq!(seen.last(), Some(&(DiskEvent::Flush, 0, true)), "the closing flush");
+            firsts.push((first, data.last().unwrap().1));
+        }
+        assert!(firsts[1].0 < firsts[0].1, "it went on from the pass before: {firsts:?}");
+        assert!(fat32::fat32_request_serves_record(0, || false, || true), "outside a pass the caller's own request decides");
+        assert!(!fat32::fat32_request_serves_record(u64::MAX, || true, || false));
+
+        let kernel = include_str!("../../../../kernel/src/boot/rt/mod.rs");
+        let hook = kernel.split("fn block_request_serves_record(").nth(1).and_then(|s| s.split("\n}\n").next()).unwrap();
+        assert!(hook.contains("fat32_request_serves_record(WRITEBACK_LENT_BYTES, durable_record_pending, rt_request_class_now)"));
+        assert!(!hook.contains("||"), "another way round the cap");
+    }
+
     /// **A device that cannot flush mounts write-through**: write-back's
     /// order is made of flushes, so without them every write goes to the
     /// device at once, and the journal fails closed.

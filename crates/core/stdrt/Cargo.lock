@@ -133,6 +133,7 @@ version = "0.1.0"
 dependencies = [
  "azos_libsys",
  "azos_limits",
+ "azos_rt_core",
  "rustc-std-workspace-core",
 ]
 

@@ -5,7 +5,7 @@
 use azos_abi::call_error::{DomainError, SpawnError, WaitError};
 use azos_abi::exit_note::ExitNote;
 use azos_abi::cap::{rights::{Has, Read}, targets::{Domain, Launch}, Cap, CapRef};
-use azos_abi::invoke::{DomainMemory, DOMAIN_INFO, DOMAIN_MEMORY, DOMAIN_NARROW, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT};
+use azos_abi::invoke::{DomainMemory, DOMAIN_INFO, DOMAIN_MEMORY, DOMAIN_NARROW, DOMAIN_PLEDGE, DOMAIN_SELF, DOMAIN_SET_FILTER, DOMAIN_TRIM, DOMAIN_WAIT, WAIT_SUBTREE};
 use azos_abi::syscall_nr::SYS_SPAWN_EX;
 use azos_abi::ushell::SpawnReq;
 use super::{invoke_args, invoke_values, syscall3};
@@ -252,7 +252,19 @@ pub fn limit_pages(task: CapRef<'_, Domain>, pages: u32) -> Result<(), DomainErr
 /// The handle stays open. A note this ABI does not name is `ExitNote::Other`, and the word is kept.
 #[inline(always)]
 pub fn wait(task: CapRef<'_, Domain, impl Has<Read>>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
-    let (r, rep) = invoke_values::<DOMAIN_WAIT>(task.raw(), [timeout_ns, 0, 0, 0]);
+    wait_for(task.raw(), timeout_ns, 0)
+}
+
+/// [`wait`] for the child and for every process ever started beneath it, those that outlived the one that started them too. The child is
+/// reaped only then: after a `Pending` it still can be, by either wait. `Cap(TooDeep)` when the kernel cannot tell; [`wait`] still answers.
+#[inline(always)]
+pub fn wait_subtree(task: CapRef<'_, Domain, impl Has<Read>>, timeout_ns: u64) -> Result<ExitNote, WaitError> {
+    wait_for(task.raw(), timeout_ns, WAIT_SUBTREE)
+}
+
+#[inline(always)]
+fn wait_for(task: azos_abi::cap::HandleWord, timeout_ns: u64, flags: u64) -> Result<ExitNote, WaitError> {
+    let (r, rep) = invoke_values::<DOMAIN_WAIT>(task, [timeout_ns, flags, 0, 0]);
     if r <= 0 {
         return Err(wait_error(r));
     }

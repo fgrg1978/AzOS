@@ -91,7 +91,8 @@ update.
 - **A code is the kernel's alone (today).** What a person must read and no program may (the code of a keyboard plugged in
   after boot) is not a sheet: the kernel draws it on the trusted plane (`crates/drivers/fb/src/trusted.rs`), over the
   compositor too. The compositor is not told, cannot read it back and cannot cover it; its frames are copied around the
-  rectangle, and the kernel draws its last surface there again when the plane goes. A panic takes the screen. With no screen
+  rectangle, and the kernel draws its last surface there again when the plane goes. A panic takes the screen. The desktop,
+  laptop and ia presets build the screen in (`FB_GENERIC`), without the text console or the compositor. With no screen
   the code goes to the board's UART alone. A contained machine shows it in both places: its person may have a serial line
   and no monitor. A UART the board wires to another device (Kconfig `UART_CONSOLE_WIRED`, or the one of `UART_BRIDGE_BASE`)
   never gets it: without a screen no code is drawn, and what needed one is refused. A keyboard already

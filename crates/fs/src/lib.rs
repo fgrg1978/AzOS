@@ -44,7 +44,7 @@ pub use fat32::{
     fat32_alloc_cluster, fat32_free_chain, fat32_sync,
     fat32_journal_idle, fat32_check_root_chain,
     fat32_locks_available, fat32_write_epoch,
-    fat32_writeback_tick, fat32_writeback_hooks, fat32_writeback_period_ms, fat32_wb_pass_here,
+    fat32_writeback_tick, fat32_writeback_hooks, fat32_writeback_period_ms, fat32_request_serves_record,
     fat32_writeback_dirty, fat32_set_writeback, fat32_writeback_now,
     fat32_flush_request, fat32_flush_done, fat32_flush_service,
     fat32_mount_volume, fat32_unmount,

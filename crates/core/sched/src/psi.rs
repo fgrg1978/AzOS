@@ -33,7 +33,7 @@ pub struct Sample {
     pub some: u64,
     /// Time a CPU ran a task of the Domain.
     pub run: u64,
-    /// Time a CPU had a task of the Domain ready or running: what the share is taken of.
+    /// Time a CPU had a task of the Domain ready or running: what a CPU weighs in the share.
     pub busy: u64,
 }
 
@@ -294,13 +294,27 @@ impl<const D: usize> Reported<D> {
     }
 }
 
-/// Share of the Domain's busy time spent with a task waiting, in per mille. Zero when it was never busy in the window.
-pub const fn permille(some: u64, busy: u64) -> u16 {
-    if busy == 0 {
+/// `part` of the `whole` in per mille, at most 1000. Zero of nothing.
+pub const fn permille(part: u64, whole: u64) -> u16 {
+    if whole == 0 {
         return 0;
     }
-    let p = some as u128 * 1000 / busy as u128;
+    let p = part as u128 * 1000 / whole as u128;
     if p > 1000 { 1000 } else { p as u16 }
+}
+
+/// How long the Domain was stalled since `seen`, on the wall clock: the mean of what it waited on each CPU, weighted by how long it used or
+/// waited for that CPU. `parts` is what each CPU's cell reads now and becomes `seen`, which never goes back.
+/// This is the weighting of Linux's `collect_percpu_times`, so a share of it reads as `/proc/pressure/cpu` does.
+fn stalled(parts: &[Sample], seen: &mut [Sample]) -> u64 {
+    let (mut weighted, mut busy) = (0u128, 0u128);
+    for (p, s) in parts.iter().zip(seen) {
+        let (some, b) = (p.some.saturating_sub(s.some), p.busy.saturating_sub(s.busy));
+        weighted += u128::from(some) * u128::from(b);
+        busy += u128::from(b);
+        *s = Sample { some: s.some.max(p.some), run: s.run.max(p.run), busy: s.busy.max(p.busy) };
+    }
+    weighted.checked_div(busy).unwrap_or(0) as u64
 }
 
 /// Level 0 normal, 1 warning, 2 critical. A level is left only after the value is `hyst` below the mark that raised it, so a value hovering at a mark does not flap.
@@ -316,11 +330,11 @@ pub const fn level_after(cur: u8, p: u16, warn: u16, crit: u16, hyst: u16) -> u8
     if cur == 2 && p >= warn.saturating_sub(hyst) { 1 } else { 0 }
 }
 
-/// What the poll keeps for one Domain between two looks: who it is, what its counters were, and its level.
+/// What the poll keeps for one Domain between two looks: who it is, when it looked, and its level.
 #[derive(Clone, Copy)]
 pub struct Tracker {
     key: u32,
-    last: Sample,
+    at: u64,
     level: u8,
 }
 
@@ -334,17 +348,21 @@ pub struct Marks {
 
 impl Tracker {
     pub const fn new() -> Self {
-        Self { key: NO_KEY, last: Sample { some: 0, run: 0, busy: 0 }, level: 0 }
+        Self { key: NO_KEY, at: 0, level: 0 }
     }
 
-    /// One look at the Domain `key` with its counters `s`. `Some((level, per mille))` when the level changed. A key other than the last one is a slot taken again: it starts from the counters it has now, at level 0.
-    pub fn look(&mut self, key: u32, s: Sample, marks: &Marks) -> Option<(u8, u16)> {
+    /// One look at `now` at the Domain `key`, whose cells read `parts` and read `seen` at the last look. `Some((level, per mille of the
+    /// time since the last look))` when the level changed. A key other than the last one is a slot taken again: it starts from the
+    /// counters it has now, at level 0.
+    pub fn look(&mut self, key: u32, now: u64, parts: &[Sample], seen: &mut [Sample], marks: &Marks) -> Option<(u8, u16)> {
         if key != self.key {
-            *self = Self { key, last: s, level: 0 };
+            *self = Self { key, at: now, level: 0 };
+            seen.fill(Sample::default());
+            stalled(parts, seen);
             return None;
         }
-        let p = permille(s.some.saturating_sub(self.last.some), s.busy.saturating_sub(self.last.busy));
-        self.last = s;
+        let p = permille(stalled(parts, seen), now.saturating_sub(self.at));
+        self.at = now;
         let to = level_after(self.level, p, marks.warn, marks.crit, marks.hyst);
         (to != self.level).then(|| {
             self.level = to;

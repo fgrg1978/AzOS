@@ -279,15 +279,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // The ring-3 GPIO device host: a thread (`SYS_THREAD_CREATE`, whose handle
     // it closes, `SYS_CAP_CLOSE`) accepts and
     // answers the `DevicePower` interface it serves on its endpoint (v2
-    // accept and reply) and takes the lock it shares with the idle clock by
-    // yielding; the main thread sleeps until the clock is due. `DOMAIN_UPTIME`
+    // accept and reply) and shares a lock with the idle clock (`SYS_FUTEX_*`);
+    // the main thread sleeps until the clock is due. `DOMAIN_UPTIME`
     // is the clock the idle timeout and the wakelock deadlines run on (the
     // vDSO's fallback); `SYS_CAP_INFO` finds the console handle its lines are
     // written through.
     ImageProfile {
         image: "GPIODRV.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO, SYS_YIELD,
+            SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_THREAD_CREATE, SYS_CAP_CLOSE,
         ],
         audit: false,
@@ -454,7 +454,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
         image: "COMPCLI.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_SLEEP_UNTIL, SYS_INVOKE, SYS_CAP_INFO, SYS_IPC_CALL,
-            SYS_CAP_CLOSE, SYS_YIELD,
+            SYS_CAP_CLOSE,
             SYS_RING_SETUP, SYS_RING_ENTER,
             SYS_MO_CREATE, SYS_MO_MAP,
             // `SYS_IPC_CALL` on two kernel-hosted endpoints: `link_key_init`
@@ -723,13 +723,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // The ring-3 buzzer driver: the v2 accept and reply of the `Buzzer`
     // interface it serves on its endpoint, the register-form calls on its one
     // `pwm` endpoint, and a second thread for the timed steps of a sound
-    // (created once, parked on a futex word the main thread bumps). On a PC
+    // (created once, parked on a futex word the main thread bumps; a waiter of
+    // the lock they share rests with `SYS_SLEEP_UNTIL` once asked to stop). On a PC
     // the channel is the speaker: each thread opens its I/O ports, and a
     // speaker whose counter does not tick gives them up (`SYS_CAP_CLOSE`).
     ImageProfile {
         image: "BUZZDRV.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_YIELD,
+            SYS_EXIT, SYS_INVOKE, SYS_YIELD, SYS_SLEEP_UNTIL,
             SYS_CAP_INFO, SYS_CAP_CLOSE,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY,
             SYS_IPC_CALL,
@@ -743,7 +744,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // sample, with the v2 calls on its one `i2c` endpoint. A second thread
     // accepts and answers the `PowerMon` and `DevicePower` interfaces it serves
     // on its own endpoints (its handle is closed, `SYS_CAP_CLOSE`), and the two
-    // threads share one lock they take by yielding (as `BUZZDRV.ELF`).
+    // threads share one lock (as `BUZZDRV.ELF`).
     //
     // With Kconfig AZ_MODULES it may also host the chip logic as the signed
     // module INA219.AZ (DRV_INA219_PLACEMENT_MODULE): it reads the file off
@@ -758,7 +759,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
                 SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
                 SYS_CAP_INFO,
                 SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
-                SYS_THREAD_CREATE, SYS_CAP_CLOSE,
+                SYS_THREAD_CREATE, SYS_CAP_CLOSE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
                 SYS_MO_MAP, SYS_MO_UNMAP,
             ]
         } else {
@@ -766,7 +767,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
                 SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
                 SYS_CAP_INFO,
                 SYS_IPC_CALL, SYS_IPC_ACCEPT, SYS_IPC_REPLY,
-                SYS_THREAD_CREATE, SYS_CAP_CLOSE,
+                SYS_THREAD_CREATE, SYS_CAP_CLOSE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             ]
         },
         audit: false,
@@ -807,13 +808,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // region (`SYS_CAP_INFO` finds the region and the device, `MEMOBJ_ACQUIRE`
     // and `SYS_MO_MAP` map it), maps the chip's registers (`DEVICE_MMIO_MAP`)
     // and serves the `RtcChip` interface on its endpoint (the v2 accept and
-    // reply, `SYS_YIELD` while nothing arrives). No device interface of the
+    // reply, `SYS_YIELD` while nothing arrives); its state is behind a
+    // `sys::Lock` (`SYS_FUTEX_*`, `SYS_SLEEP_UNTIL`). No device interface of the
     // kernel's: the chip is read and written through its own registers.
     ImageProfile {
         image: "RTCDRV.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_YIELD,
-            SYS_CAP_INFO, SYS_MO_MAP,
+            SYS_EXIT, SYS_INVOKE, SYS_YIELD, SYS_SLEEP_UNTIL,
+            SYS_CAP_INFO, SYS_MO_MAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY,
         ],
         audit: false,
@@ -846,13 +848,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // row's held endpoints and records it), and sleeps on a port the children's
     // Domain handles report their ends to (`DOMAIN_CREATE_PORT`, `PORT_BIND`,
     // `SYS_PORT_WAIT`) so an exit is seen when it happens, and makes and
-    // empties each row's scratch (the `NODE_*` ops). No device, network or
+    // empties each row's scratch (the `NODE_*` ops). Its tree is behind a
+    // `sys::Lock` (`SYS_FUTEX_*`). No device, network or
     // console-input call; what a child may do is its own row.
     ImageProfile {
         image: "COMPMGR.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL,
-            SYS_SPAWN_EX, SYS_STOP, SYS_YIELD, SYS_PORT_WAIT,
+            SYS_SPAWN_EX, SYS_STOP, SYS_PORT_WAIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
         audit: false,
         ops: inv_ops![
@@ -879,7 +882,9 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "SH.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL, SYS_YIELD,
+            SYS_EXIT, SYS_INVOKE, SYS_SLEEP_UNTIL,
+            // Its state is behind a `sys::Lock`.
+            SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_CAP_CLOSE,
             // `take %JOB`: a folder it lent to a job, back.
             SYS_CAP_REVOKE,
@@ -933,16 +938,17 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // it reads the signed topology's view from its view region (found by
     // `SYS_CAP_INFO`, sized by `MEMOBJ_ACQUIRE`, mapped by `SYS_MO_MAP`; the
     // kernel writes it where it changes, so there is no wait) and writes the
-    // console for its refusal record. No spawn, kill, device, network or console-input
+    // console for its refusal record. Its state is behind a `sys::Lock`
+    // (`SYS_FUTEX_*`, `SYS_SLEEP_UNTIL`). No spawn, kill, device, network or console-input
     // call: it lends what its row holds and nothing it is not asked for. The
     // lent capability itself travels in the reply of `SYS_IPC_REPLY`;
     // there is no call that creates authority.
     ImageProfile {
         image: "NAMESD.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_YIELD,
-            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_CAP_INFO,
-                    ],
+            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_YIELD, SYS_SLEEP_UNTIL,
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_CAP_INFO, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+        ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_UPTIME],
         ifaces: NO_IFACES,
@@ -1018,14 +1024,14 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // derives (`ENDPOINT_DERIVE`) and revokes when the slot is reused
     // (`SYS_CAP_REVOKE`, `SYS_CAP_CLOSE`), reads the clock its open sequence
     // starts from (`DOMAIN_UPTIME` where ring 3 may not read the counter), and
-    // writes its start-up line. No
+    // writes its start-up line. Its state is behind a `sys::Lock` (`SYS_FUTEX_*`). No
     // spawn, no file, no network, no other device.
     ImageProfile {
         image: "EXT4D.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_REVOKE, SYS_YIELD,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL, SYS_MO_MAP, SYS_RING_SETUP, SYS_RING_ENTER,
-            SYS_SLEEP_UNTIL,
+            SYS_SLEEP_UNTIL, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, MEMOBJ_ACQUIRE, ENDPOINT_DERIVE, DOMAIN_UPTIME],
@@ -1127,14 +1133,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // accept/reply), reads the decision records from the admin introspection
     // region (mapped once: `SYS_CAP_INFO`, `MEMOBJ_ACQUIRE`, `SYS_MO_MAP`; the
     // kernel writes a record there where it is made, so no request waits), writes its one
-    // start-up line to the console. No spawn,
+    // start-up line to the console. Its state is behind a `sys::Lock`
+    // (`SYS_FUTEX_*`, `SYS_SLEEP_UNTIL`). No spawn,
     // no kill, no device, no console input.
     ImageProfile {
         image: "DECISD.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_YIELD,
-            SYS_IPC_ACCEPT, SYS_IPC_REPLY,
-                    ],
+            SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_YIELD, SYS_SLEEP_UNTIL,
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
+        ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE],
         ifaces: NO_IFACES,
@@ -1201,12 +1208,12 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`MEMOBJ_ACQUIRE`), mapped and given back (`SYS_MO_MAP`, `SYS_MO_UNMAP`);
     // a window's call right is derived from its endpoint (`ENDPOINT_DERIVE`) and
     // revoked with the window (`SYS_CAP_REVOKE`). The threads wait on timers
-    // (`SYS_SLEEP_UNTIL`) and the lock between them yields. No spawn, no file, no
+    // (`SYS_SLEEP_UNTIL`) and share a lock (`SYS_FUTEX_*`). No spawn, no file, no
     // device, no console input, no network.
     ImageProfile {
         image: "COMPSRV.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_REVOKE, SYS_YIELD,
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_CAP_REVOKE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP, SYS_THREAD_CREATE, SYS_SLEEP_UNTIL,
         ],
@@ -1393,7 +1400,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     ImageProfile {
         image: "INSTALL.ELF",
         syscalls: sys_nrs![
-            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_YIELD, SYS_IPC_CALL,
+            SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_IPC_CALL,
             SYS_RING_SETUP, SYS_RING_ENTER, SYS_SLEEP_UNTIL,
             SYS_MO_MAP, SYS_MO_UNMAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
@@ -1473,7 +1480,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // Noise handshake's ephemeral keys are drawn from the `entropy` interface
     // and derives the node's static key from the `linkkey` one (both calls are
     // `SYS_IPC_CALL` on the endpoints its row grants).
-    // Two threads (`SYS_THREAD_CREATE`: the local calls and the link). The link
+    // Two threads (`SYS_THREAD_CREATE`: the local calls and the link) over one lock (`SYS_FUTEX_*`). The link
     // is one UDP socket (create, bind, sendto, recvfrom) at the stack's
     // address; its view region is mapped (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`) and
     // read, and the console written for
@@ -1487,7 +1494,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
             SYS_CAP_INFO, SYS_CAP_CLOSE,
             SYS_MO_CREATE, SYS_MO_MAP, SYS_MO_UNMAP,
-            SYS_THREAD_CREATE,
+            SYS_THREAD_CREATE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
         audit: false,
         ops: inv_ops![
@@ -1673,7 +1680,7 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // message goes in a one-page memory object made for the call
     // (`SYS_MO_CREATE`, `SYS_MO_MAP`, `SYS_MO_UNMAP`; `azos_libsys::dev::keys_sign`).
     // `DOMAIN_LABEL` is the pipes' lock owner. `SYS_SLEEP_UNTIL`
-    // is the loop's pause, `SYS_YIELD` the wait of the lock over the logins view. One port, made at start (`DOMAIN_CREATE_PORT`) and
+    // is the loop's pause. One port, made at start (`DOMAIN_CREATE_PORT`) and
     // bound to the Domain's memory pressure (`PORT_BIND`), is drained
     // (`PORT_POLL`) where the allocator is about to map a block, to give its
     // quarantine back first; it is never destroyed. `SYS_THREAD_CREATE` and
@@ -1708,14 +1715,15 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // deadline where the time register is not readable: a forced stop takes
     // effect when the shell next runs, which on a busy machine is not within
     // a count of yields); maps its logins view to see whether anybody is
-    // enrolled (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`). No file write, no device,
+    // enrolled (`MEMOBJ_ACQUIRE`, `SYS_MO_MAP`); its state is behind a `sys::Lock`
+    // (`SYS_FUTEX_*`). No file write, no device,
     // no socket, no memory object: what the shell may do is its own row.
     ImageProfile {
         image: "LOGIND.ELF",
         syscalls: sys_nrs![
             SYS_EXIT, SYS_INVOKE, SYS_MO_MAP, SYS_CAP_INFO, SYS_YIELD, SYS_SLEEP_UNTIL,
             SYS_IPC_ACCEPT, SYS_IPC_REPLY, SYS_IPC_CALL,
-            SYS_SPAWN_EX, SYS_STOP, SYS_CAP_CLOSE,
+            SYS_SPAWN_EX, SYS_STOP, SYS_CAP_CLOSE, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
         ],
         audit: false,
         ops: inv_ops![MEMOBJ_ACQUIRE, LOG_CONSOLE_WRITE, DOMAIN_WAIT, DOMAIN_UPTIME],
@@ -1728,11 +1736,11 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
     // (`NODE_OPENAT`, read the newest file's tail to resume, append,
     // `NODE_FSYNC`, `SYS_CAP_CLOSE`), plus its start-up lines on the console;
     // the clock is `DOMAIN_UPTIME` where ring 3 may not read the counter; its
-    // batch is behind a `sys::Lock`, which yields while it is held
-    // (`SYS_YIELD`). No spawn, no endpoint, no device, no network.
+    // batch is behind a `sys::Lock`, whose waiter sleeps
+    // (`SYS_FUTEX_*`). No spawn, no endpoint, no device, no network.
     ImageProfile {
         image: "AUDREF.ELF",
-        syscalls: sys_nrs![SYS_EXIT, SYS_YIELD, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP],
+        syscalls: sys_nrs![SYS_EXIT, SYS_INVOKE, SYS_CAP_INFO, SYS_CAP_CLOSE, SYS_SLEEP_UNTIL, SYS_MO_MAP, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE],
         audit: false,
         ops: inv_ops![LOG_CONSOLE_WRITE, NODE_OPENAT, NODE_READ, NODE_WRITE, NODE_FSYNC, DOMAIN_UPTIME, MEMOBJ_ACQUIRE],
         ifaces: NO_IFACES,

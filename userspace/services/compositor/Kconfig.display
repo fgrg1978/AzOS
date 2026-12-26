@@ -33,6 +33,7 @@ config DRV_DISPLAY_RAMFB
 config FB_GENERIC
     # cargo-feature: fb-generic
     bool "Generic framebuffer (virtio-gpu, ramfb, Limine, device-tree simple-framebuffer)"
+    default y if USE_DESKTOP && !HWCLASS_EMBEDDED
     default n
     help
       Kernel feature `fb-generic` (crates/drivers/fb, kernel/src/boot/
@@ -49,6 +50,13 @@ config FB_GENERIC
       non-cacheable, riscv64 Svpbmt NC when RV_SVPBMT finds the extension,
       else the plain PTE) and the boot prints one [FB] line. n: no
       framebuffer code is compiled.
+
+      Default y on a desktop, a laptop and an ia machine: the screen the
+      firmware leaves on shows what only the person at the machine may read
+      (HMI_TRUSTED_PLANE: the code of the first user, of a new keyboard).
+      Without a screen the boot says so once and goes on, and those codes go
+      to the board's UART. The kernel's text (FB_CONSOLE) and windows
+      (COMPOSITOR) are options of their own.
 
 config DISPLAY_BEAT_MS
     int "Display: milliseconds a still picture may go before the display is asked whether it is alive (0: never)"

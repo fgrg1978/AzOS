@@ -379,7 +379,7 @@ open(vol, "w").write("".join(f"{k} {v}\n" for k, v in files.items()))
 """
 
 PRESET_STUBS = r"""
-ok() { echo PASS; }; bad() { echo FAIL; }; skip_row() { echo SKIP; }
+ok() { echo " PASS"; }; bad() { echo " FAIL"; }; skip_row() { echo " SKIP"; }
 qemu_wait() { :; }; par_ready() { :; }
 stall_setup() { STALL_ARGS=(); }; stall_watch() { :; }; stall_settle() { :; }; stall_finish() { :; }; stall_report() { :; }
 """
@@ -481,7 +481,7 @@ class PresetRows(unittest.TestCase):
 
     def test_each_boot_of_a_preset_takes_a_free_ssh_port(self):
         boots = {"a shell row": 'USH_PRESET=desktop ushell_row "a row" x86 - PASS "echo x" 60 x',
-                 "a preset boot": function("preset_boot_row") + "\npreset_boot_row generic x86_64"}
+                 "a preset boot": function("preset_cell_lines") + "\n" + function("preset_boot_row") + "\npreset_boot_row generic x86_64"}
         for name, call in boots.items():
             with self.subTest(name=name), socket.socket() as taken:
                 verdicts, out, calls = self.run_rows(call, RECOVERY_PROMPT_RE="robot> ", PRESET_BOOT_LIMIT="60")

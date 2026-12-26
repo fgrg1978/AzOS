@@ -56,7 +56,7 @@ pkgset_row() { # pkgset_row <riscv64|aarch64>
     otabun_qemu "$isa" "$kimg" "$disk" "$log" "$fifo" "$work/tftp" || { bad; echo "      QEMU did not start (log: $log)"; return; }
     exec 9>"$fifo"
     otae2e_wait "$log" 'azos\$ ' 150 && otae2e_wait "$log" '\[pkgd\] AzOS package installer' 90 \
-      && otabun_cmd "azpkg fetch" 'installed: package|refused: ' 60
+      && otae2e_wait "$log" '\[OTA\] Boot marked good' 300 && otabun_cmd "azpkg fetch" 'installed: package|refused: ' 60
     exec 9>&-; otae2e_stop
     if ! grep -aq 'installed: package' "$log"; then
         bad; echo "      boot 1: the package was not installed: $(grep -a 'refused: ' "$log" | tr -d '\r' | sed -n '$p') (log: $log)"; return

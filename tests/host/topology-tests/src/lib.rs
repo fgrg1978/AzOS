@@ -971,6 +971,6 @@ mod auditor_tests;
 const _: () = assert!(azos_arch_api::API_LEVEL == 21);
 const _: () = assert!(azos_drv_api::API_LEVEL == 13);
 const _: () = assert!(azos_devif::API_LEVEL == 34);
-const _: () = assert!(azos_hwbus::API_LEVEL == 18);
+const _: () = assert!(azos_hwbus::API_LEVEL == 19);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
 const _: () = assert!(azos_topology::API_LEVEL == 53);

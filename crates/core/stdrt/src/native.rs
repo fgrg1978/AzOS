@@ -3,6 +3,7 @@
 //! What `std::process`, `std::io::pipe` and a pipe lent as a stream stand on: the typed calls of `azos_libsys`, compiled from its own files. That crate itself names proc-macro crates, which the std graph cannot build.
 
 use crate::pure::has_nul;
+use azos_rt_core::futex;
 use azos_rt_core::page::size as page_size;
 use azos_rt_core::{invoke, invoke_args, invoke_desc_values, invoke_values, invoke_writes, syscall1, syscall2, syscall3, syscall4, syscall5, syscall_replies};
 
@@ -29,9 +30,8 @@ pub mod process;
 
 pub use lock::Lock;
 
-fn yield_now() {
-    // SAFETY: a plain call.
-    unsafe { azos_rt_core::syscall0(azos_abi::syscall_nr::SYS_YIELD) };
+fn sleep(ms: u64) {
+    crate::time::rest(ms * 1_000_000);
 }
 
 /// The close a dropped `Cap` makes. Weak: a program that also names `azos_libsys` brings that crate's definition, the same call.

@@ -79,7 +79,7 @@ pub(super) fn hooks_ended() {
     }
 }
 
-pub(super) fn wake_sweeper() {
+pub(crate) fn wake_sweeper() {
     if let Some(wake) = SWEEPER_HOOK.get() {
         wake();
     }

@@ -399,7 +399,7 @@ spawn gives is lent only if the spawn asked (`SPAWN_F_DOMAIN_LEND`).
 |------------------|---------------------------------------------------------------------------------------------|
 | `SYS_CAP_INFO`   | reads what the caller holds without using it. Queries: `CAP_INFO_LOOKUP` (find a handle by type and resource), `CAP_INFO_QUERY` (type, rights, badge, expiry of a handle), `CAP_INFO_ENDPOINT` (the handle on the endpoint of a given name, or on the kernel-hosted interface of that name, with the rights asked for; `NotFound` when the caller's row grants none, `CapStale` when it grants one the caller does not hold). Needs no right and is not subject to containment. |
 | `SYS_CAP_CLOSE`  | deletes a handle and releases the object it names by type (io_ring, port, memory object, file, socket or endpoint); copies derived from it stay alive. A memory object goes with the caller's last handle to it, mapping included; a loan (`SHM_MAP_LOAN`) then reads as zeros until its own unmap. The close of a memory object asks no right, mask or deadline of the handle. Closing the last `READ` (serving) capability of an endpoint the caller serves ends its role as a server's death does: queued calls end `PEER_DIED`, a named endpoint stays unclaimed, an anonymous one is freed |
-| `SYS_CAP_DERIVE` | mints a narrower copy of an endpoint or Domain capability that holds `DUP`, with fewer rights, an expiry, a mask of op classes and, for an endpoint, a badge; the copy is a child of the source in the warrant tree. A kernel-hosted endpoint refuses it, because its badge is the resource. An expiry already past is refused with `Deadline` before anything is minted (`Rule::DeadlineExpired`). |
+| `SYS_CAP_DERIVE` | mints a narrower copy of an endpoint, Domain, memory object, socket or open file capability that holds `DUP`, with fewer rights, an expiry, a mask of op classes and, for an endpoint, a badge; the copy is a child of the source in the warrant tree and keeps its caveats and its extension word. A copy of an open file has its own descriptor on the same open file: it counts in the quota, closes and moves by itself. A socket ends with the last handle its Domain closes or loses (one past its deadline keeps nothing open, and still closes), and a handle on a socket or a memory object does not move (`CapPerms`) while the sender has another on it, past its deadline or not. `SYS_MO_UNMAP` of one of several handles on a region ends that handle; the mapping stays while the others cover it. A kernel-hosted endpoint refuses it, because its badge is the resource. An expiry already past is refused with `Deadline` before anything is minted (`Rule::DeadlineExpired`). |
 | `SYS_CAP_REVOKE` | revokes every capability derived from a handle and keeps the handle; returns the replacement handle, and the old value is stale. When the second result (`a1`) is 0 the access has ended: shares and file mappings are unmapped on every hart, the files opened and the sockets made through the copies are closed, and no call that had passed its check is still acting. `CAP_REVOKE_PENDING` says that some of it has not ended yet: no new use passes, and the caller asks again before it relies on the rest. It never says that memory was given back. A Domain that still holds the region by another capability keeps a mapping only if the rights it still holds cover it: `MAP`, and `WRITE` for a writable mapping or a kernel write into a pinned buffer; any other mapping goes with the revoke. A read-only mapping that stays loses the write access `DOMAIN_MPROTECT` could have raised it to. A map or a restore that resolved its capability before the revoke rechecks it once it holds its reference, and gives the reference back when the capability is gone. Shared mappings are never executable, so execute is no right a mapping can outrun |
 
 Capabilities also move between Domains in an IPC message. Each capability entry
@@ -420,7 +420,7 @@ lock that sleeps, so the label moves first, with no capability table locked:
 the receiver must be live, have room in its quota, and the file must be the
 sender's. If the transfer then does not land, the label goes back. A refusal of
 that step is the receiver's or the file's and consumes nothing of the sender's.
-A file is never copied. A call carries one only through an endpoint capability
+No message copies a file: its holder derives a copy first, with a descriptor of its own, and moves that. A call carries one only through an endpoint capability
 its server stamped as taking files: a copy minted with `ENDPOINT_DERIVE_FILES`
 by the holder of the endpoint's own unbadged capability, or a topology grant
 with `files = true`. The stamp lives in the slot's extension word
@@ -820,11 +820,11 @@ Rules for the interaction of caveats:
   syscall or a ring entry the class-only op (index 0) of its class, and
   releasing a handle (close, destroy, unmap) is the `CTL` class. A mask is a
   set of classes, so a capability with no `CTL` in its mask cannot be closed
-  by its holder until the task exits. Two kinds are the exception, since
-  dropping authority is no escalation: an endpoint handle, whose mask is a mask
-  of the interface's IDL ops and has no `CTL` class, and a memory object's,
-  which a client could otherwise make a server keep. Both close whatever their
-  mask, deadline or quota say. A resolve that names no op (`get`; what
+  by its holder until the task exits. The handles of an endpoint, a memory
+  object, an open file and a socket are the exception, since dropping
+  authority is no escalation and a client could otherwise make a server keep
+  what it sent: they close whatever their mask, deadline or quota say. One
+  that was revoked is freed by the sweep. A resolve that names no op (`get`; what
   is left of it is in the IPC paths of `azos_ipc`) refuses a capability
   carrying an op mask (`MissingPerms`) and leaves a receipt, a `CapDenial`
   `Refuse` per table at the powers of two, so the mask fails closed where the
@@ -877,7 +877,9 @@ wiped words. A use that takes from a block with no lock (a `QUOTA` count, a
 `DECLASSIFY`) counts itself in the block's owner word, which still has to name its
 slot, and a freed block is filled again only when no taker is left, so nothing is
 ever taken from another capability's caveats. A MOVE takes the whole count from its
-source. A call's `QUOTA` charge and refund run under the table's lock.
+source. A call's `QUOTA` charge and refund run under the table's lock, and so does the
+take of a declassify warrant. A call through a capability with neither, or with a
+warrant and no label to lower, takes no table lock.
 When the pool is full a grant that needs a block fails with `NoSpace`, and a
 transfer checks the receiver's free blocks before the sender loses anything.
 

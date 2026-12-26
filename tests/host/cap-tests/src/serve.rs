@@ -20,7 +20,7 @@ fn heard_gone(resource: u32) -> bool {
     true
 }
 
-fn no_flush() {}
+fn no_flush(_every: bool) {}
 
 /// The hooks recorded for this test alone, the list empty.
 fn hooked() -> MutexGuard<'static, ()> {
@@ -55,26 +55,26 @@ fn put(t: &crate::cap::CapTable, perms: CapPerms, res: u32, w: Warrant) -> CapHa
 fn serve_class_needs_a_mask() {
     let t = table();
     put(&t, CapPerms::READ, EP, Warrant::ROOT);
-    assert!(!t.holds_serve(EP), "no mask names no per-kind class");
+    assert!(t.serves_until(EP).is_none(), "no mask names no per-kind class");
     put(&t, CapPerms::READ, EP, mask(0b111));
-    assert!(!t.holds_serve(EP), "a mask without the class");
+    assert!(t.serves_until(EP).is_none(), "a mask without the class");
     put(&t, CapPerms::READ, EP, mask(SERVE | 0b11));
-    assert!(t.holds_serve(EP));
+    assert!(t.serves_until(EP).is_some());
 }
 
 #[test]
 fn serve_needs_the_read_right() {
     let t = table();
     put(&t, CapPerms::WRITE, EP, mask(SERVE));
-    assert!(!t.holds_serve(EP), "a sender serves nothing");
+    assert!(t.serves_until(EP).is_none(), "a sender serves nothing");
 }
 
 #[test]
 fn serve_is_per_endpoint() {
     let t = table();
     put(&t, CapPerms::READ, EP, mask(SERVE));
-    assert!(!t.holds_serve(EP + 1));
-    assert!(!t.holds_serve(EP ^ 0x0001_0000), "a reused slot is another endpoint");
+    assert!(t.serves_until(EP + 1).is_none());
+    assert!(t.serves_until(EP ^ 0x0001_0000).is_none(), "a reused slot is another endpoint");
 }
 
 #[test]
@@ -82,9 +82,28 @@ fn last_serve_cap_decides() {
     let t = table();
     let (a, b) = (put(&t, CapPerms::READ, EP, mask(SERVE)), put(&t, CapPerms::READ, EP, mask(SERVE | 1)));
     t.delete(Cap::<Endpoint>::from_raw(a));
-    assert!(t.holds_serve(EP), "the other one still holds it");
+    assert!(t.serves_until(EP).is_some(), "the other one still holds it");
     t.delete(Cap::<Endpoint>::from_raw(b));
-    assert!(!t.holds_serve(EP));
+    assert!(t.serves_until(EP).is_none());
+}
+
+#[test]
+fn last_deadline_ends_the_serve() {
+    let _g = wguard();
+    let t = table();
+    NOW.store(1000, Ordering::SeqCst);
+    let until = |expiry_ns, end| {
+        let caveats = mask(SERVE).caveats.with(Caveat::new(caveat::EXPIRY, end)).expect("room for one more");
+        Warrant { caveats, expiry_ns, ..Warrant::ROOT }
+    };
+    put(&t, CapPerms::READ, EP, until(5000, 3000));
+    assert_eq!(t.serves_until(EP), Some(3000), "the first of its two ends");
+    put(&t, CapPerms::READ, EP, until(4000, 9000));
+    assert_eq!(t.serves_until(EP), Some(4000), "the capability that lasts longest");
+    NOW.store(4000, Ordering::SeqCst);
+    assert_eq!(t.serves_until(EP), None, "both are over");
+    put(&t, CapPerms::READ, EP, mask(SERVE));
+    assert_eq!(t.serves_until(EP), Some(crate::cap::serving::NEVER));
 }
 
 #[test]
@@ -131,9 +150,9 @@ fn root_derives_serve_class() {
     }
     with_root(|t, owner, root| {
         let copy = t.mint_badged_caveated(owner, root, 5, CapPerms::RW, 0, &named(SERVE | 0b11)).expect("the creator's root names the class");
-        assert!(t.holds_serve(EP));
+        assert!(t.serves_until(EP).is_some());
         t.delete(Cap::<Endpoint>::from_raw(copy));
-        assert!(!t.holds_serve(EP), "the root itself is no serve capability");
+        assert!(t.serves_until(EP).is_none(), "the root itself is no serve capability");
     });
 }
 

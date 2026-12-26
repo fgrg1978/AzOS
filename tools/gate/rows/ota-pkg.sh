@@ -983,3 +983,150 @@ host_job mutant_row "azpkg: list reads unsigned metadata canary" pkg-listed-unve
 gate_rows_x86_64_pkg_outdated_and_upgrade() {
     par "x86_64: azpkg outdated and upgrade" pkgup_row x86_64 upgrade
 } # gate rows
+
+# gate-slot: pkgup_row 30
+gate_rows_pkgtrial_row() {
+# A package through bad boots and through cuts, on the device of the update rows (`pkgup_volume`).
+#
+#   <isa>: package upgrade rolls back after bad boots   the old version installed, applied and confirmed; then upgraded, and
+#                          two boots die once the new one is applied. The next boot, the last the slot has, puts the old
+#                          version back and starts it, and is confirmed: the machine is not left in safe mode
+#   <isa>: package survives a power cut   the machine dies while the package is fetched, at three moments, and once more
+#                          while a boot applies it. The volume opens every time, the package is whole or not there, and the
+#                          first start after a confirmed boot applies and starts it
+#
+# QEMU is killed: what the guest wrote is on the host's file. The writes a disk loses with its cache are the host suite's
+# (`power_cut_at_any_device_write_of_an_apply_leaves_the_old_volume_or_the_whole_apply`).
+# Written without a QEMU run: `CI_PKGUP=1` runs them, as it does the update rows.
+pkgtrial_device() { # pkgtrial_device <isa> <work>: the kernel, the volume and the repository; why not, when there is none
+    local isa="$1" work="$2" vol
+    mkdir -p "$work/tftp"
+    case "$isa" in
+        riscv64) vol=$AZOS_OUT/build/disk-sh.img; kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$KERNEL" "$work/kernel" ;;
+        aarch64) vol=$AZOS_OUT/build/disk-aarch64-sh.img; a64_kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$A64_IMG" "$work/kernel" ;;
+        *)       vol=$AZOS_OUT/build/disk-x86_64.img; x86_kbuild "CONFIG_PKG_VOLUME=y" "$work/kernel" ;;
+    esac || { bad; echo "      the $isa kernel did not build"; return 1; }
+    PKGUP_SELECT="CONFIG_PKG_VOLUME=y"
+    if ! { row_disk "$vol" "$work/disk.img" && pkgup_volume "$isa" "$work/disk.img" "$work"; } >"$work/prepare.log" 2>&1; then
+        bad; echo "      could not prepare the volume and the repository ($work/prepare.log)"; tail -5 "$work/prepare.log"; return 1
+    fi
+}
+pkgtrial_boot() { # pkgtrial_boot <isa> <work> <n> <ERE> <seconds>: start boot n, its console on fd 9, and wait for the ERE
+    OTABUN_LOG="$2/boot$3.log"
+    mkfifo "$2/in$3.fifo" && otabun_qemu "$1" "$2/kernel" "$2/disk.img" "$OTABUN_LOG" "$2/in$3.fifo" "$2/tftp" || return 1
+    exec 9>"$2/in$3.fifo"
+    otae2e_wait "$OTABUN_LOG" "$4" "$5"
+}
+pkgtrial_cut() { # the machine dies now
+    exec 9>&-
+    kill -9 "$OTAE2E_PID" 2>/dev/null; wait "$OTAE2E_PID" 2>/dev/null; OTAE2E_PID=""
+}
+pkgtrial_up() { # the shell, the installer and the boot's confirmation
+    otae2e_wait "$OTABUN_LOG" 'azos\$ ' 150 && otae2e_wait "$OTABUN_LOG" '\[pkgd\] AzOS package installer' 90 \
+      && otae2e_wait "$OTABUN_LOG" '\[OTA\] Boot marked good' 300
+}
+pkgtrial_rollback_judge() { # <first bad boot's log> <second's> <the boot after>: why the row fails, nothing when it does not
+    if otae2e_trap "$@"; then echo "a boot stopped"
+    elif ! grep -aqE '\[PKG\] 1 package\(s\) applied: .* on trial until the boot is confirmed' "$1"; then echo "the upgrade was not applied on trial"
+    elif ! grep -aqF 'not confirmed yet (1 unconfirmed boot(s))' "$2"; then echo "the second bad boot did not find the trial"
+    elif ! grep -aqF 'rolled back (Unconfirmed): APPS/ restored, 1 package(s) removed' "$3"; then echo "the upgrade was not rolled back"
+    elif grep -aqF '[RECOVERY] armed' "$3"; then echo "the package is gone and the machine is in safe mode"
+    elif ! grep -aqF '[PKG] 1 package(s) applied' "$3" || ! grep -aqF '[compmgr] start PKGHELLO.ELF' "$3"; then echo "the old version did not come back"
+    elif ! grep -aqF '[OTA] Boot marked good' "$3"; then echo "the boot without the upgrade was not confirmed"
+    elif ! grep -aqE 'pkg-hello +1\.0\.0 ' "$3" || grep -aqE 'pkg-hello +2\.0\.0 ' "$3"; then echo "azpkg list does not name the old version alone"; fi
+}
+pkgtrial_cut_judge() { # <last boot's log> <every other log..>: why the row fails, nothing when it does not
+    if otae2e_trap "$@"; then echo "a boot stopped"
+    elif grep -ahE '\[PKG\] .*cannot be (opened|read)|no package volume mounted' "$@" | grep -q .; then echo "the volume did not open after a cut"
+    elif ! grep -aqF '[PKG] 1 package(s) applied' "$1" || ! grep -aqF '[compmgr] start PKGHELLO.ELF' "$1"; then echo "the package is not applied after the cuts"
+    elif ! grep -aqF '[OTA] Boot marked good' "$1"; then echo "the boot after the cuts was not confirmed"; fi
+}
+pkgtrial_end() { # pkgtrial_end <why> <work>: the verdict, the boots' lines about packages when it is a red one
+    if [ -z "$1" ]; then ok; rm -rf "${2:?}"; return; fi
+    bad; echo "      $1"
+    grep -ahE '\[PKG\]|\[RECOVERY\] armed|refused|PANIC|FATAL' "$2"/boot*.log | tr -d '\r' | sed -n '1,16p' | sed 's/^/        /'
+    echo "      logs kept: $2"
+}
+pkgtrial_rollback_row() { # pkgtrial_rollback_row <isa>
+    local isa="$1" label="$1: package upgrade rolls back after bad boots" why="" work="$ROW_DIR/pkgtrial" n
+    printf "  %-26s" "${label}..."
+    pkgtrial_device "$isa" "$work" || return
+    par_ready
+    if ! pkgtrial_boot "$isa" "$work" 1 'azos\$ ' 150 || ! pkgtrial_up || ! otabun_cmd "azpkg fetch" 'installed: package' 60; then
+        why="boot 1: the old version was not installed"
+    fi
+    pkgtrial_cut
+    if [ -z "$why" ] && { ! pkgtrial_boot "$isa" "$work" 2 '\[PKG\] 1 package\(s\) applied' 150 || ! pkgtrial_up \
+                          || ! otabun_cmd "azpkg upgrade --all" 'upgraded pkg-hello 1\.0\.0 -> 2\.0\.0' 90; }; then
+        why="boot 2: the old version was not applied, confirmed and upgraded"
+    fi
+    pkgtrial_cut
+    for n in 3 4; do
+        [ -z "$why" ] || break
+        pkgtrial_boot "$isa" "$work" "$n" '\[PKG\] [0-9]+ package\(s\) applied' 150 || why="boot $n said nothing of the package"
+        pkgtrial_cut
+    done
+    if [ -z "$why" ]; then
+        pkgtrial_boot "$isa" "$work" 5 'azos\$ |\[RECOVERY\] armed' 150 && ! grep -aqF '[RECOVERY] armed' "$OTABUN_LOG" && pkgtrial_up \
+          && otabun_cmd "azpkg list" 'pkg-hello +[0-9.]+ ' 60
+        pkgtrial_cut
+        why="$(pkgtrial_rollback_judge "$work/boot3.log" "$work/boot4.log" "$work/boot5.log")"
+    fi
+    pkgtrial_end "$why" "$work"
+}
+pkgtrial_cut_row() { # pkgtrial_cut_row <isa>
+    local isa="$1" label="$1: package survives a power cut" why="" work="$ROW_DIR/pkgcut" n=0 wait
+    printf "  %-26s" "${label}..."
+    pkgtrial_device "$isa" "$work" || return
+    par_ready
+    # Each of these boots is confirmed before it dies, so none of them spends an attempt.
+    for wait in 0.1 0.5 1.5 whole; do
+        n=$((n + 1))
+        if ! pkgtrial_boot "$isa" "$work" "$n" 'azos\$ ' 150 || ! pkgtrial_up; then
+            why="boot $n: the system did not come up"; pkgtrial_cut; break
+        fi
+        if [ "$wait" != whole ]; then
+            otabun_type "azpkg fetch" 2>/dev/null; sleep "$wait"
+        elif ! otabun_cmd "azpkg fetch" 'installed: package|refused: already staged' 60; then
+            why="boot $n: the package was not installed after the cuts"
+        fi
+        pkgtrial_cut
+        grep -aq 'installed: package' "$work/boot$n.log" && break
+    done
+    if [ -z "$why" ]; then
+        n=$((n + 1))
+        pkgtrial_boot "$isa" "$work" "$n" '\[BOOTCNT\]' 150 || why="boot $n never counted itself"
+        sleep 0.3; pkgtrial_cut
+    fi
+    if [ -z "$why" ]; then
+        # The first is confirmed; a package the cut kept out is applied by the second.
+        for wait in confirmed applied; do
+            n=$((n + 1))
+            pkgtrial_boot "$isa" "$work" "$n" 'azos\$ ' 150 && pkgtrial_up
+            pkgtrial_cut
+        done
+        why="$(pkgtrial_cut_judge "$work/boot$n.log" $(seq -f "$work/boot%g.log" 1 $((n - 1))))"
+    fi
+    pkgtrial_end "$why" "$work"
+}
+} # gate rows
+
+# gate-slot: aarch64_package_removed_from_the_shell 20
+gate_rows_aarch64_package_trial() {
+    par "aarch64: package upgrade rolls back after bad boots" pkgtrial_rollback_row aarch64
+    par "aarch64: package survives a power cut" pkgtrial_cut_row aarch64
+} # gate rows
+
+# gate-slot: riscv64_package_removed_from_the_shell 20
+gate_rows_riscv64_package_trial() {
+    par "riscv64: package upgrade rolls back after bad boots" pkgtrial_rollback_row riscv64
+    par "riscv64: package survives a power cut" pkgtrial_cut_row riscv64
+} # gate rows
+
+# gate-slot: x86_package_trial 10
+gate_rows_x86_64_package_trial() {
+    par "x86_64: package removed from the shell" pkgup_row x86_64 remove
+    par "x86_64: package removed from the shell, control" pkgup_row x86_64 keep
+    par "x86_64: package upgrade rolls back after bad boots" pkgtrial_rollback_row x86_64
+    par "x86_64: package survives a power cut" pkgtrial_cut_row x86_64
+} # gate rows

@@ -241,6 +241,49 @@ fn takes_writes(v: &'static Vol) -> bool {
     dev_read(v, SPARE, 1, &mut buf).is_ok() && v.dev().write_quiet(dev_lba(v, SPARE), 1, &buf).is_ok()
 }
 
+/// [`fat32_wb_pass_here_on`] for [`BOOT`].
+#[inline]
+pub fn fat32_wb_pass_here() -> bool {
+    fat32_wb_pass_here_on(&BOOT)
+}
+
+/// The caller holds the write-back claim. A pass writes oldest epoch first, so a record waiting in the cache goes out with it.
+pub fn fat32_wb_pass_here_on(v: &'static Vol) -> bool {
+    use core::sync::atomic::Ordering::SeqCst;
+    v.knobs.writeback && v.wb_busy.load(SeqCst) && v.wb_owner.load(SeqCst) == azos_sync::waitqueue::caller_tid()
+}
+
+/// Whether the request the caller is about to make goes out in the class of a durable record that waits. Inside a pass on [`BOOT`],
+/// whoever runs it, the lines written are everybody's: only the first `most` bytes do, the run about to go counted, and the flush that
+/// closes the pass. Outside one, what `carries` says of the caller.
+pub fn fat32_request_serves_record(most: u64, pending: impl FnOnce() -> bool, carries: impl FnOnce() -> bool) -> bool {
+    if !fat32_wb_pass_here() {
+        return carries();
+    }
+    BOOT.wb_pass_bytes.load(core::sync::atomic::Ordering::Relaxed) <= most && pending()
+}
+
+/// The count of one pass's data. Dropped with the last run, however the pass ends: the flush after it is no data, and the next pass
+/// starts from nothing.
+pub(super) struct PassBytes(&'static Vol);
+
+impl PassBytes {
+    /// The caller holds the claim on `v`.
+    pub(super) fn of(v: &'static Vol) -> Self {
+        PassBytes(v)
+    }
+
+    pub(super) fn add(&self, bytes: usize) {
+        self.0.wb_pass_bytes.fetch_add(bytes as u64, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for PassBytes {
+    fn drop(&mut self) {
+        self.0.wb_pass_bytes.store(0, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[inline]
 pub fn fat32_writeback_tick(now_ms: u64) -> bool {
     fat32_writeback_tick_on(&BOOT, now_ms)

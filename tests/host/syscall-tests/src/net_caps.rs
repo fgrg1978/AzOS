@@ -337,8 +337,10 @@ fn object_keeps_the_scope() {
     assert_eq!(s.call(port, NET_MCAST_JOIN, [group([239, 1, 2, 3]), 0, 0]), refused, "another group");
     assert_ne!(s.call(port, NET_MCAST_JOIN, [group([224, 0, 1, 129]), 0, 0]), refused);
     let h = table_handle(s.tid, port);
-    assert_eq!(azos_caps::cap_store::derive_copy(s.tid, h, CapPerms::RW, 0, &azos_caps::cap::Caveats::NONE),
-               Err(azos_caps::cap::CapError::WrongKind), "only a Domain supports this derive");
+    let copy = azos_caps::cap_store::derive_copy(s.tid, h, CapPerms::WRITE, 0, &azos_caps::cap::Caveats::NONE, None).expect("a copy").user_word(s.tid);
+    assert_eq!(send(copy, [10, 0, 0, 9], 319), refused, "a copy keeps the scope");
+    assert_ne!(send(copy, [224, 0, 1, 129], 319), refused);
+    assert_eq!(s.call(copy, NET_RECVFROM, [BASE as u64, 4, 0]), refused, "it only writes");
     let dup = azos_caps::cap_store::CapXfer::new(h, true);
     assert_eq!(azos_caps::cap_store::check_message_caps(s.tid, &[dup], false),
                Err(azos_caps::cap::CapError::MissingPerms), "a socket has one owner");

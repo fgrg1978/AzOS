@@ -3,7 +3,7 @@
 //! The class is written at slot creation, base-priority changes, and reservation admission. Never on the switch path.
 //! The wait-graph floor is a Legacy priority in `PI_PRIO`. The live priority is the base held up by that floor, and nothing else writes it.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use azos_arch::Interrupts;
 use azos_sync::waitgraph::{self, PiAttr, SchedPi, TaskId, WaitObj};
@@ -210,7 +210,7 @@ pub(super) struct PickCtx {
     pub(super) classes: bool,
 }
 
-/// `canary=sched-class-invert`: the precedence test's walk runs backwards. The live pick never reads it: an inverted live walk keeps idle on every hart and starves the boot.
+/// `canary=sched-class-invert`: the precedence test's walk runs backwards, and so does the live pick of the CPU [`canary_invert_pick`] names.
 static INVERTED: AtomicBool = AtomicBool::new(false);
 
 /// Arm the inverted-precedence canary (boot, once).
@@ -222,6 +222,14 @@ pub fn canary_invert_precedence() {
 #[inline(always)]
 pub fn precedence_inverted() -> bool {
     INVERTED.load(Ordering::Relaxed)
+}
+
+/// The CPU whose live pick walks [`Backwards`], plus one; 0 for none.
+static INVERTED_PICK: AtomicUsize = AtomicUsize::new(0);
+
+/// With `canary=sched-class-invert` armed, `cpu` picks by [`Backwards`] until this is called with `None`. Nothing without the canary: a whole boot on such a pick starves its safety loops.
+pub fn canary_invert_pick(cpu: Option<usize>) {
+    INVERTED_PICK.store(cpu.filter(|_| precedence_inverted()).map_or(0, |c| c + 1), Ordering::Relaxed);
 }
 
 impl WalkCtx for PickCtx {
@@ -333,6 +341,8 @@ impl ClassStep<PickCtx> for IdleClass {
 }
 
 type Classes = (StopClass, (DlClass, (RtClass, (FairClass, (IdleClass, ())))));
+/// The canary's order. Idle stays last, so what is queued still runs.
+type Backwards = (FairClass, (RtClass, (DlClass, (StopClass, (IdleClass, ())))));
 
 /// A refused candidate is requeued by the caller. A second pick in the same `do_schedule` calls this again.
 ///
@@ -356,6 +366,9 @@ pub(super) unsafe fn pick(cpu: usize, prev: usize, prev_competes: bool, active: 
         unsafe { rt::pick_state(&mut ctx) };
     }
     ctx.prev_class = unsafe { prev_class(&ctx) };
+    if azos_limits::CANARY_RUNTIME && INVERTED_PICK.load(Ordering::Relaxed) == cpu + 1 {
+        return walk::<PickCtx, Backwards>(&mut ctx);
+    }
     walk::<PickCtx, Classes>(&mut ctx)
 }
 

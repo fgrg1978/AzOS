@@ -64,10 +64,13 @@ nic_msi_row() { # nic_msi_row <label> <riscv64|aarch64> <e1000e|igb> <PASS|CANAR
 # A ring-3 program on an Intel NIC's queue: PTPD.ELF takes the igb (eth1; the
 # e1000e is eth0, the primary, which is never handed over), hears the
 # grandmaster of tools/gate/ptp_l2_peer.py on it and measures an offset, which
-# takes a frame each way with its stamp. The canary's peer leaves every
-# Delay_Req unanswered: a master is followed and no offset is measured.
-nicq_ptp_row() { # nicq_ptp_row <label> <riscv64|aarch64|x86_64> <PASS|CANARY>
-    local label="$1" isa="$2" expect="$3" why="" cfg def i=0 l pid ppid qport pport stop='\[ptpd\] offset '
+# takes a frame each way with its stamp, and both stamps must be the igb's own
+# (NET_HW_TIMESTAMP). The canary's peer leaves every Delay_Req unanswered: a
+# master is followed and no offset is measured. The clockless canary has an
+# e1000e in the igb's place: the offset has the kernel's stamps.
+nicq_ptp_row() { # nicq_ptp_row <label> <riscv64|aarch64|x86_64> <PASS|CANARY|CLOCKLESS>
+    local label="$1" isa="$2" expect="$3" why="" cfg def i=0 l pid ppid qport pport card=igb stop='\[ptpd\] offset .* stamped by the NIC'
+    [ "$expect" = CLOCKLESS ] && { card=e1000e; stop='\[ptpd\] offset '; }
     local tag="nicq-ptp-$isa-$expect" deaf=()
     printf "  %-26s" "${label}..."
     mkdir -p "$CI_LOG_DIR"
@@ -111,7 +114,7 @@ print(*(x.getsockname()[1] for x in s))')"
     ppid=$!
     local nics=(-netdev user,id=n0 -device e1000e,netdev=n0,mac=52:54:00:12:34:56
         -netdev "dgram,id=n1,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$pport"
-        -device igb,netdev=n1,mac=52:54:00:12:34:57)
+        -device "$card,netdev=n1,mac=52:54:00:12:34:57")
     local mmio=(-global virtio-mmio.force-legacy=false -drive "file=$disk,if=none,format=raw,id=hd0" -device virtio-blk-device,drive=hd0)
     rm -f "$log"
     if [ "$isa" = x86_64 ]; then
@@ -136,18 +139,23 @@ print(*(x.getsockname()[1] for x in s))')"
     fi
     kill "$ppid" 2>/dev/null; wait "$ppid" 2>/dev/null
     rm -f "$kcopy" "$kcopy.features" "$disk"
-    if [ -n "$why" ]; then :
-    elif grep -aqE "$NIC_TRAP" "$log"; then why="$(grep -aE "$NIC_TRAP" "$log" | sed -n 1p)"
-    elif ! grep -aqF "IEEE 1588 over Ethernet on the row's NIC queue ([52, 54, 00, 12, 34, 57])" "$log"; then why="the daemon does not run on the igb's queue"
-    elif ! grep -aqF '[ptpd] following grandmaster' "$log"; then why="no Announce reached the daemon through its receive ring"
-    elif [ "$expect" = CANARY ]; then
-        grep -aqF 'left unanswered' "$plog" || why="no Delay_Req left the queue"
-        grep -aqF '[ptpd] offset ' "$log" && why="canary did not bite: an offset with every Delay_Req unanswered"
-    elif ! grep -aqF ' answered' "$plog"; then why="no Delay_Req left the queue"
-    elif ! grep -aqF '[ptpd] offset ' "$log"; then why="no offset from an answered Delay_Req"
-    fi
+    [ -n "$why" ] || why="$(nicq_ptp_judge "$log" "$plog" "$expect")"
     if [ -z "$why" ]; then ok; rm -f "$log" "$plog"; return; fi
     bad; echo "      $why — logs kept: $log $plog"
+}
+nicq_ptp_judge() { # nicq_ptp_judge <log> <the peer's log> <PASS|CANARY|CLOCKLESS>: why the boot fails the row, nothing when it does not
+    if grep -aqE "$NIC_TRAP" "$1"; then grep -aE "$NIC_TRAP" "$1" | sed -n 1p
+    elif ! grep -aqF "IEEE 1588 over Ethernet on the row's NIC queue ([52, 54, 00, 12, 34, 57])" "$1"; then echo "the daemon does not run on the card's queue"
+    elif ! grep -aqF '[ptpd] following grandmaster' "$1"; then echo "no Announce reached the daemon through its receive ring"
+    elif [ "$3" = CANARY ]; then
+        if ! grep -aqF 'left unanswered' "$2"; then echo "no Delay_Req left the queue"
+        elif grep -aqF '[ptpd] offset ' "$1"; then echo "canary did not bite: an offset with every Delay_Req unanswered"; fi
+    elif ! grep -aqF ' answered' "$2"; then echo "no Delay_Req left the queue"
+    elif ! grep -aqF '[ptpd] offset ' "$1"; then echo "no offset from an answered Delay_Req"
+    elif [ "$3" = CLOCKLESS ]; then
+        if ! grep -aqE '\[ptpd\] offset .* stamped at the driver' "$1"; then echo "canary: no offset has the kernel's stamps"
+        elif grep -aqE '\[ptpd\] offset .* stamped by the NIC' "$1"; then echo "canary: a card with no clock stamped a frame"; fi
+    elif ! grep -aqE '\[ptpd\] offset .* stamped by the NIC' "$1"; then echo "every offset has the kernel's stamps and none the card's"; fi
 }
 
 # An Intel NIC behind the IOMMU of a kernel that fails closed: held from boot,
@@ -230,6 +238,7 @@ gate_rows_nic_msi_row_aarch64() {
     par "nic: igb takes an RX MSI (aarch64)" nic_msi_row "nic: igb takes an RX MSI (aarch64)" aarch64 igb PASS 47131
     par "nic: e1000e no MSI canary (aarch64)" nic_msi_row "nic: e1000e no MSI canary (aarch64)" aarch64 e1000e CANARY 47132
     par "nicq: ptpd measures on an igb queue (aarch64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (aarch64)" aarch64 PASS
+    par "nicq: ptpd on a card with no clock canary (aarch64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (aarch64)" aarch64 CLOCKLESS
     par "nic: e1000e translates, closed boot (aarch64)" nic_iommu_row "nic: e1000e translates, closed boot (aarch64)" aarch64 e1000e PASS
     par "nic: igb translates, closed boot (aarch64)" nic_iommu_row "nic: igb translates, closed boot (aarch64)" aarch64 igb PASS
     par "nic: e1000e without dma canary (aarch64)" nic_iommu_row "nic: e1000e without dma canary (aarch64)" aarch64 e1000e CANARY
@@ -241,6 +250,7 @@ gate_rows_nic_msi_row_riscv64() {
     par "nic: igb takes an RX MSI (riscv64)" nic_msi_row "nic: igb takes an RX MSI (riscv64)" riscv64 igb PASS 47134
     par "nic: e1000e no MSI canary (riscv64)" nic_msi_row "nic: e1000e no MSI canary (riscv64)" riscv64 e1000e CANARY 47135
     par "nicq: ptpd measures on an igb queue (riscv64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (riscv64)" riscv64 PASS
+    par "nicq: ptpd on a card with no clock canary (riscv64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (riscv64)" riscv64 CLOCKLESS
     par "nicq: deaf grandmaster canary (riscv64)" nicq_ptp_row "nicq: deaf grandmaster canary (riscv64)" riscv64 CANARY
     par "nic: e1000e translates, closed boot (riscv64)" nic_iommu_row "nic: e1000e translates, closed boot (riscv64)" riscv64 e1000e PASS
     par "nic: igb translates, closed boot (riscv64)" nic_iommu_row "nic: igb translates, closed boot (riscv64)" riscv64 igb PASS
@@ -250,6 +260,7 @@ gate_rows_nic_msi_row_riscv64() {
 # gate-slot: x86_blk_idle_row
 gate_rows_nicq_ptp_row_x86_64() {
     par "nicq: ptpd measures on an igb queue (x86_64)" nicq_ptp_row "nicq: ptpd measures on an igb queue (x86_64)" x86_64 PASS
+    par "nicq: ptpd on a card with no clock canary (x86_64)" nicq_ptp_row "nicq: ptpd on a card with no clock canary (x86_64)" x86_64 CLOCKLESS
     par "nic: e1000e translates, closed boot (x86_64)" nic_iommu_row "nic: e1000e translates, closed boot (x86_64)" x86_64 e1000e PASS
     par "nic: igb translates, closed boot (x86_64)" nic_iommu_row "nic: igb translates, closed boot (x86_64)" x86_64 igb PASS
     par "nic: e1000e without dma canary (x86_64)" nic_iommu_row "nic: e1000e without dma canary (x86_64)" x86_64 e1000e CANARY

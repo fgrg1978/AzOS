@@ -12,7 +12,7 @@
 //
 // Included inside `mod handlers { .. }` like `display_guards.rs`.
 
-use super::harness::{serial, table_handle, UserHandle};
+use super::harness::{dead_words, serial, stale_record, table_handle, UserHandle};
 use azos_abi::cap::CapPerms;
 use azos_devif::sound::{
     self as snd, Params, Period, DIR_CAPTURE, DIR_PLAYBACK, FMT_S16, FMT_S32, NO_PERIOD, PERIOD_CANCELLED, PERIOD_END,
@@ -325,6 +325,24 @@ fn open_refuses_before_it_touches_the_device() {
     let big = Params { period_frames: 512, ..p };
     assert_eq!(s.open(big, r, d, a, 0).code, outcome::BAD_ARGUMENT, "16 KiB in a page");
     assert!(!calls().iter().any(|c| c.starts_with("open")), "still not asked");
+    assert!(!fake().s[0].open);
+}
+
+/// Each of the three handles of an `open` that names nothing is recorded.
+#[test]
+fn open_records_each_dead_handle() {
+    let _g = serial();
+    let c = client();
+    let (r, d, a) = c.handles();
+    let (mut s, p) = (c.sv(), params(DIR_PLAYBACK));
+    let shm = azos_abi::cap::ty::SHM;
+    for dead in dead_words(c.tid, shm) {
+        for (r, d, a) in [(lent(dead), d, a), (r, lent(dead), a), (r, d, lent(dead))] {
+            DENIALS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            assert_eq!(s.open(p, r, d, a, 0).code, outcome::BAD_ARGUMENT);
+            assert_eq!(denials(), vec![stale_record(shm)]);
+        }
+    }
     assert!(!fake().s[0].open);
 }
 

@@ -565,28 +565,38 @@ fn next_ssh_key_change() -> Option<u64> {
 }
 
 /// Count the changes of the first user's SSH key, so that no old copy of the disk brings a removed one back. The first
-/// count is made here: 0 is the number of a key set on a machine with no TPM, and opens on no other. While the TPM does not
-/// answer no key is good and none can be set.
+/// count is made here: 0 is the number of a key set on a machine with no TPM, and opens on no other. A count whose answer was lost
+/// is there at the next try. While the TPM does not answer no key is good and none can be set.
 fn install_ssh_key_counter(started: bool) {
-    use azos_syscall::first_user::{changes, install_changes, Changes};
+    use azos_syscall::first_user::{changes, count_verdict, install_changes, Changes};
     if !azos_limits::CONSOLE_FIRST_USER {
         return;
     }
-    let answer = with(|t| {
-        t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[])?;
-        sealed(t, "SSH key", |s| match s.counter_read(SSH_KEY_COUNTER_INDEX)? {
-            0 => s.open_counter_increment(SSH_KEY_COUNTER_INDEX),
-            n => Ok(n),
+    let mut tries = 0u32;
+    let answer = tried_again(|| {
+        tries += 1;
+        with(|t| {
+            t.counter_provision(&[], SSH_KEY_COUNTER_INDEX, &[])?;
+            sealed(t, "SSH key", |s| match s.counter_read(SSH_KEY_COUNTER_INDEX)? {
+                0 => s.open_counter_increment(SSH_KEY_COUNTER_INDEX),
+                n => Ok(n),
+            })
         })
     });
-    if let Some(Err(e)) = &answer {
-        azos_records::kerr!("[TPM] SSH key: NV index {:#010x} cannot be defined or read ({:?})", SSH_KEY_COUNTER_INDEX, e);
+    let mut why = 0;
+    if let Some(Err(e)) = answer {
+        why = error_code(e);
+        azos_records::kerr!("[TPM] SSH key: NV index {:#010x} cannot be defined or read in {} tries ({:?})", SSH_KEY_COUNTER_INDEX, tries, e);
     }
     let said = changes(FOUND.load(Ordering::Relaxed), started, answer.and_then(Result::ok));
     match said {
         Changes::Counted(n) => kprintln!("[TPM] SSH key: NV index {:#010x} counts its changes, at {}", SSH_KEY_COUNTER_INDEX, n),
-        Changes::Silent => azos_records::kerr!("[TPM] SSH key: the TPM does not say which key is the last: the first user's logs nobody in"),
+        Changes::Silent => azos_records::kerr!("[TPM] SSH key: the TPM does not say which key is the last: the first user's logs nobody in \
+            until a boot where it does"),
         Changes::NoTpm => {}
+    }
+    if let Some(verdict) = count_verdict(said, tries) {
+        azos_decision::record_fallback(Guard::SshKeyUncounted, verdict, [super::isa::ISA_CODE, u64::from(tries), why]);
     }
     install_changes(said, next_ssh_key_change);
 }

@@ -6,7 +6,7 @@
 use azos_devif::block::{BlankDisk, ASKED_ERASED, ASKED_NOT_DONE, ASKED_OPEN, ASKED_REFUSED, BLANK_ID_SERIAL, BLANK_ID_WWN};
 use azos_devif::outcome;
 use azos_drv_api::partition::{parse, verify_backup, Guid, Scheme, Table, SECTOR};
-use azos_install::{install, Layout, Machine, Said, Source, Step, Stop, CHUNK, RECORDS_SECTORS};
+use azos_install::{afterwards, install, Layout, Machine, Said, Source, Step, Stop, CHUNK, RECORDS_SECTORS};
 
 const IMAGE: u64 = 300;
 const SWAP: u64 = 2048;
@@ -324,4 +324,13 @@ fn list_says_the_kernels_name() {
     }
     assert_ne!(said(port(2)), said(port(3)));
     assert_eq!(Said(&BlankDisk { name: 0x1_0000_0002, ..BlankDisk::default() }).to_string(), "disk 00000003", "one that says nothing of itself");
+}
+
+/// The disk that is written has three partitions, none for packages, and an image that has packages elsewhere says so.
+#[test]
+fn disk_without_packages_is_said() {
+    assert!(afterwards(true).contains("installs no packages"));
+    assert_eq!(afterwards(false), "");
+    let main = include_str!("../../../../userspace/services/install/src/main.rs");
+    assert!(main.contains("afterwards(azos_limits::PKG_VOLUME)"));
 }

@@ -3,7 +3,7 @@
 // The ring checks, `SyscallFilter`, the owner's caps, `khost` and `motor_host::wheel_speed` are the real ones. The ring page is a real Sv39 mapping.
 // The sensor, PWM and GPIO are the shims. Ring-level rules live in `io_ring.rs`'s own suite.
 
-use super::harness::{serial, table_handle, UserHandle};
+use super::harness::{serial, table_handle, unheld, UserHandle};
 use crate::ioring_ops::KERNEL_IORING_OPS;
 use crate::ipc_handlers::{sys_ioring_create_typed, sys_ioring_destroy_typed, sys_ioring_submit_typed};
 use azos_abi::cap::{CapPerms, ty};
@@ -730,11 +730,6 @@ fn a_file_entry_resolves_the_owners_handle_and_records_a_refusal() {
     assert_eq!(FILE_WRITES.lock().unwrap().len(), 1);
 }
 
-/// The word of a handle of type `t` that opens in the table of `tid` and that nothing there holds.
-fn unheld(tid: u32, t: azos_abi::cap::CapType) -> u64 {
-    azos_abi::cap::CapHandle::pack_checked(t, 5, 7).expect("handle fields fit").user_word(tid)
-}
-
 /// **A guessed word is recorded, once, under the type it claims**, in a ring entry and in a call.
 ///
 /// **Canary (mutant `guessed-word-unrecorded`).** It is refused with nothing written.
@@ -863,7 +858,7 @@ fn net_send_never_cuts_datagrams() {
     let empty = -(Status::Again as i32);
 
     let (n, c) = unsafe { submit(cap, ring, sqe(OP_NET_SEND, wo, 0, 1600)) };
-    assert_eq!((n, done(c)), (1, (-1, 0)), "a datagram the link cannot carry was not refused");
+    assert_eq!((n, done(c)), (1, (-(Status::MessageTooLong as i32), 0)), "a datagram the link cannot carry was not refused by its name");
     assert_eq!(azos_net::socket_recv(mine, &mut got), empty, "a cut datagram reached the wire");
 
     let fits = azos_net::ip::ETH_MTU - azos_net::ip::IP_HDR_MIN - UDP_HDR;

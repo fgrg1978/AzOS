@@ -8,6 +8,7 @@
 mod checked;
 pub mod futex;
 pub mod identity;
+pub mod lock;
 pub mod page;
 pub mod pipe_end;
 pub mod startup;

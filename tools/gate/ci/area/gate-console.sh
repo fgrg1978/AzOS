@@ -15,7 +15,7 @@ ci_console_judge() { # 0 clean or nothing to judge; 1 dirty (CI_CONSOLE_OUT says
     if [ ! -s "$reg" ]; then ci_console_note none; return 0; fi
     snap="$reg.judging"; mv "$reg" "$snap"; : >"$reg"
     if [ -n "${CI_CONSOLE_PLANT:-}" ] && [ "$CI_CONSOLE_PLANT" = "$CI_ROW_LABEL" ]; then
-        builtin printf '[CANARY] WARNING: planted by CI_CONSOLE_PLANT\n' >>"$(sed -n 1p "$snap")"
+        builtin printf '[CANARY] WARNING: planted by CI_CONSOLE_PLANT\n' >>"$(sed -n 1p "$snap" | cut -f1)"
     fi
     CI_CONSOLE_OUT="$(python3 "$CI_CHECK_DIR/gate/console_judge.py" judge --row "$CI_ROW_LABEL" \
         --allow "$CI_CHECK_DIR/gate/console_allow.tsv" --reg "$snap" --keep "$CI_LOG_DIR" 2>&1)"; rc=$?

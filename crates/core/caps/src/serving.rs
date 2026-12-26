@@ -17,18 +17,21 @@
 //! lock. Whether the table still holds another serve capability, and the
 //! removal of the members when it does not, run later from [`flush`], which
 //! `cap_store` calls after it releases the table lock.
+//!
+//! A deadline clears no slot, so the end of a group's last serve capability is watched ([`ends_at`]): the sweeping task sleeps no
+//! longer than [`time_left`] and has every group checked then ([`end_due`]).
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use azos_abi::invoke::CLASS_SERVE;
 
-use super::{ty, CapPerms, CapSlotCell, CapTable};
+use super::{caveat, now_ns, ty, CapPerms, CapSlotCell, CapTable};
 
 /// `fn(resource) -> bool`: a `READ` capability to the endpoint `resource`
 /// names was cleared; `true` when the endpoint has a group and is marked.
 pub type GoneHook = fn(u32) -> bool;
-/// Check the marked endpoints (no table lock held).
-pub type FlushHook = fn();
+/// Check the marked endpoints, or every one with a group (no table lock held).
+pub type FlushHook = fn(every: bool);
 
 azos_common::ro_hook! {
     static GONE: GoneHook;
@@ -38,6 +41,10 @@ azos_common::ro_hook! {
 }
 /// Some endpoint is marked: one load is the whole cost of [`flush`] otherwise.
 static PENDING: AtomicBool = AtomicBool::new(false);
+/// An end no clock reaches: a serve capability without a deadline.
+pub const NEVER: u64 = u64::MAX;
+/// The first end among the serve capabilities that groups last by.
+static NEXT_END: AtomicU64 = AtomicU64::new(NEVER);
 
 /// Register the hooks. Boot, once, before the first user task (host suites per
 /// test). Unregistered, a member keeps serving after its capability went.
@@ -73,32 +80,71 @@ pub fn flush() {
         return;
     }
     if let Some(f) = FLUSH.get() {
-        f();
+        f(false);
+    }
+}
+
+/// A group lasts until `end` (monotonic ns) by what its Domain holds now. The sweeping task is woken when that is before what it sleeps for.
+pub fn ends_at(end: u64) {
+    if end < NEXT_END.fetch_min(end, Ordering::AcqRel) {
+        crate::cap_store::wake_sweeper();
+    }
+}
+
+/// The first end watched, [`NEVER`] for none.
+pub fn next_end() -> u64 {
+    NEXT_END.load(Ordering::Acquire)
+}
+
+/// Nanoseconds until `end`.
+pub fn time_left(end: u64) -> u64 {
+    end.saturating_sub(now_ns())
+}
+
+/// Once the first end watched is reached, check every group; what each lasts by then is watched again. The sweeping task, no lock held.
+pub fn end_due() {
+    let end = next_end();
+    if end == NEVER || time_left(end) != 0 {
+        return;
+    }
+    // Taken before the groups are read: whoever watches an end has its group out first, so an end taken here with this one is read again.
+    NEXT_END.swap(NEVER, Ordering::AcqRel);
+    if let Some(f) = FLUSH.get() {
+        f(true);
     }
 }
 
 impl CapTable {
-    /// Does this table hold a usable serve capability to the endpoint `r` (its
-    /// packed reference, index and generation): `READ`, not past its deadline,
-    /// not derived from a revoked capability, with the serve class in its
-    /// `OP_MASK`? A capability without a mask names no per-kind class. Charges
-    /// nothing. O(`MAX_CAPS_PER_TASK`).
-    pub fn holds_serve(&self, r: u32) -> bool {
+    /// Until when this table holds a usable serve capability to the endpoint
+    /// `r` (its packed reference, index and generation), the last of them:
+    /// `READ`, not past its deadline, not derived from a revoked capability,
+    /// with the serve class in its `OP_MASK`. [`NEVER`] when one has no
+    /// deadline, `None` without any. A capability without a mask names no
+    /// per-kind class. Charges nothing. O(`MAX_CAPS_PER_TASK`).
+    pub fn serves_until(&self, r: u32) -> Option<u64> {
         let revoking = super::revocation_in_flight();
-        self.live().any(|(i, c)| {
-            let w = c.word();
-            receives(w) && CapSlotCell::w_resource(w) == r && self.usable(i, w, revoking) && self.names_serve(i, w)
-        })
+        self.live()
+            .filter_map(|(i, c)| {
+                let w = c.word();
+                let held = receives(w) && CapSlotCell::w_resource(w) == r && self.usable(i, w, revoking);
+                if held { self.serve_end(i, w) } else { None }
+            })
+            .max()
     }
 
-    /// The warrant of slot `i`, whose word is `w`, has a mask naming the serve class.
-    fn names_serve(&self, i: usize, w: u64) -> bool {
+    /// When the warrant of slot `i`, whose word is `w`, ends: its deadline or
+    /// that of a caveat, the first. `None` unless a mask names the serve class.
+    fn serve_end(&self, i: usize, w: u64) -> Option<u64> {
         if !CapSlotCell::w_expires(w) {
-            return false;
+            return None;
         }
-        let meta = self.warrant(i).meta.load(Ordering::Relaxed);
-        self.caveats_of(i, CapSlotCell::w_generation(w), meta)
-            .and_then(|c| c.op_mask())
-            .is_some_and(|m| m >> CLASS_SERVE & 1 != 0)
+        let cell = self.warrant(i);
+        let caveats = self.caveats_of(i, CapSlotCell::w_generation(w), cell.meta.load(Ordering::Relaxed))?;
+        if caveats.op_mask()? >> CLASS_SERVE & 1 == 0 {
+            return None;
+        }
+        let own = Some(cell.expiry.load(Ordering::Relaxed)).filter(|&e| e != 0);
+        let set = caveats.as_slice().iter().filter(|c| c.kind == caveat::EXPIRY).map(|c| c.arg);
+        Some(set.chain(own).min().unwrap_or(NEVER))
     }
 }

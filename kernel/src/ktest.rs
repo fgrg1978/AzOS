@@ -1334,6 +1334,13 @@ azos_ktest::ktest! {
         let r = reserve_a_frame()?;
         pmm::free_page(PhysAddr::new(r));
         pmm::release_reserved(PhysAddr::new(r), 1);
+        // The records of refused frees are paced: without this wait `mm_reports_bad_free` finds none for its own.
+        let now = azos_decision::pacing_time_ns;
+        if let Some(start) = now() {
+            while now().is_some_and(|t| t.saturating_sub(start) <= pmm::BAD_FREE_RECORD_NS) {
+                core::hint::spin_loop();
+            }
+        }
         Err("a refused free did not halt")
     }
 }
@@ -2031,7 +2038,7 @@ azos_ktest::ktest_late! {
 }
 
 // The other CPU caches the translation; the slot is reused only after the pending invalidation.
-// Canary `kstack-reuse-no-shootdown-canary`: no invalidation, so the stale translation still hits the old frame.
+// Canary `kstack-reuse-no-shootdown-canary`: this slot gets no invalidation, so the stale translation still hits the old frame.
 
 const KSR_OLD: u64 = 0x5afe_0001_0bad_0001;
 const KSR_NEW: u64 = 0x5afe_0002_900d_0002;
@@ -2068,12 +2075,16 @@ azos_ktest::ktest_late! {
         if KSR_SEEN.load(Ordering::Acquire) != KSR_OLD { return Err("the reader did not see the first word"); }
         azos_mm::kstack::ktest_free_uncached(b);
         azos_mm::kstack::flush_pending();
-        let b2 = azos_mm::kstack::ktest_alloc_uncached().ok_or("no stack slot the second time")?;
-        if b2 != b { azos_mm::kstack::free(b2); return Err("the freed slot did not come back first"); }
+        let Some(b2) = azos_mm::kstack::ktest_alloc_uncached() else {
+            azos_mm::kstack::ktest_invalidate(b);
+            return Err("no stack slot the second time");
+        };
+        if b2 != b { azos_mm::kstack::ktest_invalidate(b); azos_mm::kstack::free(b2); return Err("the freed slot did not come back first"); }
         unsafe { core::ptr::write_volatile(b2 as *mut u64, KSR_NEW) };
         KSR_STEP.store(2, Ordering::Release);
         while KSR_STEP.load(Ordering::Acquire) != 3 && claim_pi_now_ms() < deadline { core::hint::spin_loop(); }
         let seen = KSR_SEEN.load(Ordering::Acquire);
+        azos_mm::kstack::ktest_invalidate(b2);
         azos_mm::kstack::free(b2);
         if KSR_STEP.load(Ordering::Acquire) != 3 { return Err("the reader never read the second time"); }
         if seen != KSR_NEW {

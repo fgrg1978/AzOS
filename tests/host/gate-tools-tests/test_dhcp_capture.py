@@ -8,6 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools/gate"))
+import gate_rows  # noqa: E402
+
 TOOL = Path(__file__).resolve().parents[3] / "tools/gate/dhcp_capture.py"
 A, B, HOST = bytes.fromhex("525400123461"), bytes.fromhex("525400123462"), bytes.fromhex("525500000001")
 CONFIGURED, LEASED, SERVER, NONE = (bytes(map(int, a.split("."))) for a in ("10.0.2.99", "10.0.2.15", "10.0.2.2", "0.0.0.0"))
@@ -56,6 +59,39 @@ class DhcpCapture(unittest.TestCase):
         for card in (A, B):
             self.assertIn("went back to 10.0.2.99", self.why(*lease(A), arp(card, CONFIGURED), *lease(B)))
         self.assertIn("went back", self.why(*lease(A), dhcp(3, A, A, CONFIGURED), *lease(B)))
+
+
+UP = "[CFG] /fat/CONFIG.SIG v2 verified (counter 1) — loaded 9 entries\n[CFG] net: {} gw 10.0.2.2\n[compmgr] settled started=9\n"
+SENT = "[DHCP] DISCOVER sent\n"
+BOUND = SENT + "[DHCP] ACK: bound to 10.0.2.15  mask 255.255.255.0  gw 10.0.2.2\n"
+KEPT = BOUND + "[NET-CLIENTS] DHCP lease kept: renewed at T1, rebound at T2\n"
+OF_ITS_OWN, BUILT_IN = UP.format("10.0.2.99"), UP.format("10.0.2.15")
+
+
+class LeaseUnsaid(unittest.TestCase):
+    """`lease_unsaid_judge` on written consoles: a CONFIG.INI with no dhcp line."""
+
+    def judge(self, want, console):
+        rows = Path(__file__).resolve().parents[3] / "tools/gate/rows/net-stack.d/first_lease.sh"
+        judge = gate_rows.functions(rows.read_text())["lease_unsaid_judge"][2]
+        with tempfile.NamedTemporaryFile("w", suffix=".log", encoding="utf-8") as log:
+            log.write(console)
+            log.flush()
+            run = subprocess.run(["bash", "-c", judge + '\nlease_unsaid_judge "$@"', "judge", log.name, want], capture_output=True, text=True)
+        return run.stdout.strip()
+
+    def test_a_machine_with_the_built_in_address_asks_and_keeps_its_lease(self):
+        self.assertEqual(self.judge("pass", BUILT_IN + KEPT), "")
+        for console, why in ((BUILT_IN, "sent no DISCOVER"), (BUILT_IN + SENT, "no lease was bound"), (BUILT_IN + BOUND, "nobody keeps"),
+                             (OF_ITS_OWN + KEPT, "does not begin at 10.0.2.15"), (KEPT, "did not take its CONFIG.INI"),
+                             (BUILT_IN + KEPT + "[FATAL] x\n", "the kernel stopped")):
+            self.assertIn(why, self.judge("pass", console))
+
+    def test_a_machine_with_an_address_of_its_own_asks_nobody(self):
+        self.assertEqual(self.judge("canary", OF_ITS_OWN), "")
+        for console, why in ((OF_ITS_OWN + SENT, "asked for a lease"), (BUILT_IN, "does not begin at 10.0.2.99"),
+                             (OF_ITS_OWN.replace("settled", "start"), "did not come up")):
+            self.assertIn(why, self.judge("canary", console))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,7 @@ use azos_arch_api::PagePerms;
 use azos_caps::cap::targets::Shm;
 use azos_caps::cap::{Cap, CapError};
 use azos_caps::cap_store::{self, CapXfer};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// Task-pool slots shared with `typed_ipc.rs`: the tests of this crate run one
 /// at a time (`serial`) and each binds its callers afresh.
@@ -121,7 +121,6 @@ fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     let no_map = held(b, CapPerms::RW, r);
     let map_no_read = held(b, CapPerms::WRITE.union(CapPerms::MAP), r);
     let view = held(b, VIEW, r);
-    let full = held(b, CapPerms::RW.union(CapPerms::MAP), r);
     become_task(b, pt_b);
     let refs = shm_refs(r);
     assert_eq!(sys_shm_map_typed(no_map, 0), errno(Status::CapPerms), "READ and WRITE are no window");
@@ -133,11 +132,90 @@ fn a_region_maps_with_map_and_read_alone_maps_nothing() {
     let va = sys_shm_map_typed(view, 0);
     assert!(va > 0, "READ|MAP maps: {va}");
     assert!(!writable(pt_b, va as usize), "without WRITE the window is read-only");
+    // The window goes with the last handle on the region.
+    for h in [no_map, map_no_read] {
+        assert_eq!(crate::caps::sys_cap_close(h), 0);
+    }
     assert_eq!(sys_shm_release_typed(view), 0);
+    let full = held(b, CapPerms::RW.union(CapPerms::MAP), r);
     let va = sys_shm_map_typed(full, 0);
     assert!(va > 0, "RW|MAP maps: {va}");
     assert!(writable(pt_b, va as usize), "with WRITE it is writable");
     assert_eq!(sys_shm_release_typed(full), 0);
+}
+
+/// **The unmap of one of two handles ends that one.** The region, its references and the window stay with the other, writable or not,
+/// also when the two have equal rights; the last one takes them.
+///
+/// **Canary (mutant `copy-unmap-takes-the-window`).** The source loses the window under it.
+#[test]
+fn copy_unmap_leaves_its_source() {
+    let _g = serial();
+    let (a, b) = (fresh_tid(), fresh_tid());
+    let _s = Scene(vec![a, b]);
+    let (pt_a, pt_b) = (ring3(a, SLOT_A), ring3(b, SLOT_B));
+    become_task(a, pt_a);
+    let own = handle(sys_shm_create_typed(1, 1, 0));
+    let r = resource_of(a, own);
+    let whole = CapPerms::RW.union(CapPerms::MAP);
+    let view = held(b, VIEW, r);
+    for (t, pt, source, copies) in [(a, pt_a, own, [CapPerms::READ, VIEW, whole]), (b, pt_b, view, [CapPerms::READ, VIEW, VIEW])] {
+        become_task(t, pt);
+        let va = sys_shm_map_typed(source, 0) as usize;
+        let refs = shm_refs(r);
+        for rights in copies {
+            let copy = held(t, rights, r);
+            assert_eq!(sys_shm_release_typed(copy), 0);
+            assert!(azos_mm::vmm::translate_user(pt, va, t == a).is_some(), "{rights:?}");
+            assert_eq!(shm_refs(r), refs);
+            assert_eq!(sys_shm_release_typed(copy), errno(Status::CapStale), "it is closed");
+        }
+    }
+    let va = azos_ipc::memobj::memobj_mapping_of_ref(b, r).unwrap().expect("mapped").0;
+    assert_eq!(sys_shm_release_typed(view), 0);
+    assert!(azos_mm::vmm::translate_user(pt_b, va, false).is_none(), "the last handle takes the window");
+    become_task(a, pt_a);
+    assert_eq!(sys_shm_release_typed(own), 0);
+    assert_eq!(shm_refs(r), None, "and ends the region");
+}
+
+/// A sibling thread copies the handle while its unmap runs. The window goes, and the region is the copy's.
+///
+/// **Canary (mutant `copy-unmap-ends-the-region`).** The copy names a region that is no more.
+#[test]
+fn copy_made_inside_the_unmap() {
+    static COPY: AtomicU64 = AtomicU64::new(0);
+    static OF: AtomicU32 = AtomicU32::new(0);
+    fn copy_now() {
+        COPY.store(held(azos_sched::current_proc_tid(), VIEW, OF.load(Ordering::SeqCst)), Ordering::SeqCst);
+    }
+    struct Unhook;
+    impl Drop for Unhook {
+        fn drop(&mut self) {
+            __set_unmap_begun(None);
+        }
+    }
+    let _g = serial();
+    let a = fresh_tid();
+    let _s = Scene(vec![a]);
+    let pt = ring3(a, SLOT_A);
+    become_task(a, pt);
+    let own = handle(sys_shm_create_typed(1, 1, 0));
+    let r = resource_of(a, own);
+    let va = sys_shm_map_typed(own, 0);
+    assert!(va > 0);
+    OF.store(r, Ordering::SeqCst);
+    __set_unmap_begun(Some(copy_now));
+    let _h = Unhook;
+    assert_eq!(sys_shm_release_typed(own), 0);
+    __set_unmap_begun(None);
+    let copy = COPY.load(Ordering::SeqCst);
+    assert_ne!(copy, 0, "the copy was made");
+    assert!(!writable(pt, va as usize));
+    assert!(shm_refs(r).is_some(), "the region is the copy's");
+    assert!(sys_shm_map_typed(copy, 0) > 0);
+    assert_eq!(sys_shm_release_typed(copy), 0);
+    assert_eq!(shm_refs(r), None);
 }
 
 /// A SHARE (a DUP entry of a message) hands over exactly the rights asked: a
@@ -183,10 +261,16 @@ fn a_region_capability_moves_with_transfer_and_is_shared_with_transfer_and_dup()
     ring3(b, SLOT_B);
     become_task(a, azos_sched::current_user_pt());
     let rw = handle(sys_shm_create_typed(1, 1, 0));
-    let r = resource_of(a, rw);
-    let try_move = |perms: CapPerms| cap_store::move_cap(a, b, table_handle(a, held(a, perms, r) as u64), None);
+    // The one handle on a region of its own: with another beside it nothing moves.
+    let only = |perms: CapPerms| {
+        let made = handle(sys_shm_create_typed(1, 1, 0));
+        let h = held(a, perms, resource_of(a, made));
+        cap_store::with_table(a, |t| t.delete_raw(table_handle(a, made)));
+        table_handle(a, h)
+    };
+    let try_move = |perms: CapPerms| cap_store::move_cap(a, b, only(perms), None);
     let try_share = |perms: CapPerms| {
-        let x = CapXfer::new(table_handle(a, held(a, perms, r) as u64), true);
+        let x = CapXfer::new(only(perms), true);
         cap_store::move_caps(a, b, &[x], true, &mut [azos_abi::cap::CAP_NULL; 1]).map(|_| ())
     };
     let seen = CapPerms::RW.union(CapPerms::MAP);

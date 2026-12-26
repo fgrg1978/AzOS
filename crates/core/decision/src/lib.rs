@@ -295,6 +295,8 @@ pub enum Rule {
     SysimagePlace,
     /// A key that says who is trusted changed or was refused, or a boot found such a change cut short.
     KeyChange,
+    /// A map found no room but the addresses its program gave back, which still wait: handed out early, or refused (Kconfig `MM_VA_EARLY_REUSE`).
+    AddressReuse,
 }
 
 /// The rules [`Rule::is_safety`] names.
@@ -358,7 +360,7 @@ impl Rule {
         }
         matches!(self, Rule::Pledge | Rule::CapDenial | Rule::DeadlineExpired | Rule::CallAdmission | Rule::WaitCycle | Rule::WaitDepth | Rule::ExecGrant
             | Rule::EffectUnserved | Rule::Speculative | Rule::BudgetGrow | Rule::SafetyLine | Rule::Ring3Dma
-            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest | Rule::HwIntegrity)
+            | Rule::LineGrant | Rule::MsiVector | Rule::CamCapture | Rule::SealedRange | Rule::TrimRequest | Rule::HwIntegrity | Rule::AddressReuse)
     }
 }
 
@@ -426,6 +428,9 @@ pub enum Guard {
     CpuGaps = 26,
     /// The start is held for want of a seed: the seed bytes credited so far. Admitted: a person opened safe mode in it.
     SeedMissing = 27,
+    /// The TPM does not say how many times the first user's SSH key changed, so none logs in: the times it was asked, then its code or
+    /// the driver's. Admitted: a later try was answered.
+    SshKeyUncounted = 28,
 }
 
 /// Write a [`Rule::HardeningFallback`]. Nothing else writes one: a number that is not a [`Guard`] has no owner.
@@ -1444,6 +1449,14 @@ pub const RULES: &[RuleInfo] = &[
         fields: ["act", "key", "why"],
         rejected_if_yes: "leave the key as it was",
         rejected_if_no: "change it: an unrecorded change would say nothing of who is trusted now",
+    },
+    RuleInfo {
+        // Subject is the task. `pages` is what the map asked for, `waiting` the pages it had given back that waited and `ranges` in how many ranges. Admit: none waits any more. Refuse: they wait on, or were no room for it either.
+        name: "address-reuse",
+        subject: "tid",
+        fields: ["pages", "waiting", "ranges"],
+        rejected_if_yes: "refuse the map: the program gave these addresses back",
+        rejected_if_no: "hand them out before their turn: a stale pointer into them would reach the new mapping",
     },
 ];
 

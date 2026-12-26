@@ -46,3 +46,9 @@ sata	x86_64	disks: NVMe and SATA carry the volume (x86_64)	ich9-ahci
 nvme	aarch64	disks: NVMe and SATA carry the volume (aarch64)	-
 nvme	riscv64	disks: NVMe and SATA carry the volume (riscv64)	-
 nvme	x86_64	disks: NVMe and SATA carry the volume (x86_64)	-
+desktop	aarch64	preset boot: desktop aarch64	the preset's whole image, to its shell with its services started
+desktop	riscv64	preset boot: desktop riscv64	the preset's whole image, to its shell with its services started
+desktop	x86_64	preset boot: desktop x86_64	the preset's whole image, to its shell with its services started
+server	aarch64	preset boot: server aarch64	the preset's whole image, to its shell with its services started
+server	riscv64	preset boot: server riscv64	the preset's whole image, to its shell with its services started
+server	x86_64	preset boot: server x86_64	the preset's whole image, to its shell with its services started

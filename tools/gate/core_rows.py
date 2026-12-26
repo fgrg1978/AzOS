@@ -28,7 +28,7 @@ ROWS = os.path.join(HERE, "core_rows.tsv")
 FEATURES = os.path.join(HERE, "core_features.tsv")
 ISAS = ("aarch64", "riscv64", "x86_64")
 TOPICS = ("console", "abitest", "ntest", "package", "file", "network", "stop", "link", "update", "rollback", "memory",
-          "races", "sata", "nvme")
+          "races", "sata", "nvme", "desktop", "server")
 MAX_ROWS = 15
 MIN_REASON = 20
 LINUX_RE = re.compile(r"^(linux|lx|foreign)\b")
@@ -177,7 +177,8 @@ def self_test():
             fails.append(f"{what}: {problems}")
 
     word = {"aarch64": "(arm)", "riscv64": "(rv)", "x86_64": "(x86)"}
-    good = [[t, i, f"{t} {word[i]}", "-"] for t in TOPICS for i in ISAS]
+    # As in the real table, one row carries both disks.
+    good = [[t, i, f"{'sata' if t == 'nvme' else t} {word[i]}", "-"] for t in TOPICS for i in ISAS]
     known = {r[2] for r in good} | {"linux: file (arm)", "spare (rv)"}
 
     def edited(at, **new):

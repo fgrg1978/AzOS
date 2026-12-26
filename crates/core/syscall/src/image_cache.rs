@@ -165,10 +165,13 @@ fn held_stamp(ops: &dyn FileOps, path: &[u8], before: Option<ContentStamp>, tota
         && (cfg!(feature = "digest-recheck-canary") || ops.content_stamp(path) == Some(*b)))
 }
 
+/// The image is not there, or a read of it came short: `FileOps` does not say which.
+pub(crate) const NOTHING_READ: i64 = azos_abi::error::Status::Refused.to_syscall_ret();
+
 /// Read the whole image at `path` into `buf` (it must fit, as
 /// [`FileOps::read_whole`] requires) and answer its digest: from the cache
 /// when the bytes are the ones it was taken from, else hashed in the same
-/// pass as the read. `Err(-1)` when nothing was read.
+/// pass as the read. [`NOTHING_READ`] when nothing was.
 pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<Verified, i64> {
     let before = ops.content_stamp(path);
     let known = before.as_ref().and_then(digest_for);
@@ -178,7 +181,7 @@ pub fn read_verified(ops: &dyn FileOps, path: &[u8], buf: &mut [u8]) -> Result<V
     } else {
         ops.read_whole_with(path, buf, &mut |run| h.update(run))
     };
-    if total == 0 { return Err(-1); }
+    if total == 0 { return Err(NOTHING_READ); }
     let stamp = held_stamp(ops, path, before, total);
     match known {
         Some(digest) if stamp.is_some() => Ok(Verified { total, digest, hit: true, stamp }),
@@ -199,11 +202,11 @@ pub(crate) fn read_verified_stream(
     ops: &dyn FileOps, path: &[u8], before: Option<ContentStamp>, total: usize,
     header: &mut [u8], chunk: &mut [u8], mut read: impl FnMut(&mut [u8]) -> usize,
 ) -> Result<Verified, i64> {
-    if total < header.len() || chunk.is_empty() { return Err(-1); }
+    if total < header.len() || chunk.is_empty() { return Err(NOTHING_READ); }
     let mut hash = azos_caps::seccomp::ImageHasher::new();
     let mut off = 0;
     if let Some(digest) = before.as_ref().and_then(digest_for) {
-        if read(header) != header.len() { return Err(-1); }
+        if read(header) != header.len() { return Err(NOTHING_READ); }
         if let Some(stamp) = held_stamp(ops, path, before, total) {
             return Ok(Verified { total, digest, hit: true, stamp: Some(stamp) });
         }
@@ -213,7 +216,7 @@ pub(crate) fn read_verified_stream(
     while off < total {
         let want = (total - off).min(chunk.len());
         let run = &mut chunk[..want];
-        if read(run) != run.len() { return Err(-1); }
+        if read(run) != run.len() { return Err(NOTHING_READ); }
         let keep = header.len().saturating_sub(off).min(run.len());
         if keep != 0 { header[off..off + keep].copy_from_slice(&run[..keep]); }
         hash.update(run);

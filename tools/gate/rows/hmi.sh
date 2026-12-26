@@ -17,14 +17,11 @@ host_job host_canary_row "compose: lost change canary" compose-tests canary-dama
 host_job host_canary_row "compose: z-order canary" compose-tests canary-z-inverted layers_stack_in_z_order
 host_job host_canary_row "compose: scale origin canary" compose-tests canary-scale-origin a_layer_cut_by_the_screen_edge_shows_the_right_pixels
 # The compositor's server (tests/host/compositor-tests): a window the server cannot
-# write is refused at the attach, and the lock its threads share is released by a
-# thread that unwinds out of it.
+# write is refused at the attach.
 host_job host_canary_row "compositor: read-only window canary" compositor-tests canary-no-rw-check \
     a_window_the_server_cannot_write_is_refused_at_the_attach
 host_job host_canary_row "compositor: lost window canary" compositor-tests canary-lost-window-stays \
     lost_buffer_closes_its_window
-host_job host_canary_row "compositor: lock unwind canary" compositor-tests canary-lock-leaks-on-unwind \
-    a_thread_that_unwinds_holding_the_lock_does_not_wedge_the_others
 # The input server's rings (tests/host/inputd-tests): a ring lent to a holder is
 # revoked with its grant, and the trusted surface's grant has a ring in reserve.
 host_job host_canary_row "inputd: ring revoke canary" inputd-tests canary-ring-not-revoked \
@@ -180,6 +177,19 @@ echo rest-ok" rest_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task|IMAG
     USH_VKBD=1 USH_X86_DEFCONFIG="$cvg_xdef" USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false $cvg_gpu" \
         USH_LOGIN="$cvg_shut" USH_LOGIN_TRY="$cvg_try" USH_LOGIN_FORBID="$cvg_early" \
         par_row ushell_row "compositor: session with no login canary (x86)" x86 "" FAIL "$cvg_in" 180 "${cvg_session[@]}"
+    # The laptop preset alone, no gui overlay: its kernel takes the screen, and boots to the shell without one. No text
+    # console and no compositor comes with it.
+    local lap_def="$CI_LOG_DIR/ush-x86-laptop-screen.defconfig" lap_forbid="$RECOVERY_PROMPT_RE|PAGE FAULT|\[FB\] console|\[FB\] screen region|\[compsrv\]"
+    { python3 "$REPO_ROOT/tools/build/gen_defconfigs.py" --print laptop-desktop-x86_64-dev+qemu
+      printf '%s\n' '# CONFIG_SECURE_BOOT_ENFORCED is not set' '# CONFIG_CONSOLE_LOGIN is not set'; } >"$lap_def"
+    USH_X86_DEFCONFIG="$lap_def" USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false $cvg_gpu" \
+        USH_FORBID="$lap_forbid|\[FB\] no framebuffer" \
+        par_row ushell_row "screen: the laptop preset takes it (x86)" x86 "" PASS "echo screen-ok" 240 \
+        "[FB] virtio-gpu 640x480 stride" "re:^screen-ok"
+    USH_X86_DEFCONFIG="$lap_def" USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false" \
+        USH_FORBID="$lap_forbid|\[FB\] virtio-gpu" \
+        par_row ushell_row "screen: the laptop preset without one (x86)" x86 "" PASS "echo screen-ok" 240 \
+        "[FB] no framebuffer: this start has no screen" "re:^screen-ok"
     USH_X86_DEFCONFIG="$cvg_xdef" USH_FORBID="$rest_forbid" \
         USH_QEMU_EXTRA="-m 1024M -global virtio-mmio.force-legacy=false $cvg_gpu -append canary=image-rest-run" \
         par_row ushell_row "memory: programs at rest (x86)" x86 "" PASS "$rest_script" 300 "${rest_ok[@]}"

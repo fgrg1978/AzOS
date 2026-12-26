@@ -66,7 +66,7 @@ fn spare_extension_bits_stay_zero() {
         assert_eq!(spare(b.tid, fork), 0, "a fork copy");
     }
     let child: Cap<Domain> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, 9).unwrap();
-    let derived = cap_store::derive_copy(a.tid, child.raw(), CapPerms::WRITE, 0, &Caveats::NONE).expect("a derive");
+    let derived = cap_store::derive_copy(a.tid, child.raw(), CapPerms::WRITE, 0, &Caveats::NONE, None).expect("a derive");
     assert_eq!(spare(a.tid, derived), 0, "a derive");
     for h in [plain.raw(), sticky.raw()] {
         let copy = cap_store::mint_badged(a.tid, h, 5, CapPerms::RW_DELEGATE).expect("a badged copy");

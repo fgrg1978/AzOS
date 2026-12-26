@@ -351,6 +351,37 @@ fn past_share_stops_at_reserve() {
     clean();
 }
 
+/// **The table, a Domain's share and the reserve are the sizes the configuration gives, and the table's last place serves a mapping: its id finds it and a revoke ends it.**
+#[test]
+fn lease_sizes_follow_config() {
+    let _g = serial();
+    clean();
+    fill_file(0, 2 * PAGE_SIZE);
+    let (share, _, reserve, all) = crate::file_lease::__group_limits_for_tests();
+    assert_eq!((all, share), (azos_limits::FILE_LEASE_GROUPS, azos_limits::FILE_LEASE_DOMAIN_GROUPS));
+    assert_eq!(reserve, all * azos_limits::FILE_LEASE_RESERVE_PCT / 100);
+    let a = task(7236, 51);
+    let _h = hooked(&a);
+    let (mut left, mut dom) = (all - 1, 100);
+    while left > 0 {
+        let n = left.min(share);
+        crate::file_lease::__fill_for_tests(dom, n);
+        left -= n;
+        dom += 1;
+    }
+    let f = open_as(&a, b'A', READ_WRITE);
+    let last = enter_private(&a, 1, f).expect("the last place is for a Domain with none");
+    assert_eq!(crate::file_lease::__live_for_tests(), all);
+    assert!(crate::file_lease::alive(last));
+    cap_store::revoke_confirmed(a.tid as u32, table_handle(a.tid, f as u64)).expect("revoke");
+    assert!(!crate::file_lease::alive(last), "the revoke reached the group in the last place");
+    crate::file_lease::forget_private(last);
+    assert_eq!(crate::file_lease::__live_for_tests(), all - 1, "and its last mapping gave it back");
+    crate::file_lease::release_owner(u32::MAX);
+    drop(a);
+    clean();
+}
+
 /// **A group its owner left is nobody's: a later process that gets the owner's task id does not join it.**
 /// By hand: keeping `proc` in `release_owner` lets the new process find the old group (one group where there must be two).
 #[test]

@@ -178,7 +178,7 @@ impl From<AuthError> for IndexWhy {
     fn from(e: AuthError) -> Self {
         match e {
             AuthError::Algorithm(_) => IndexWhy::Algorithm,
-            AuthError::UnknownSigner => IndexWhy::UnknownSigner,
+            AuthError::UnknownSigner | AuthError::NoSigner => IndexWhy::UnknownSigner,
             AuthError::Signature => IndexWhy::Signature,
         }
     }

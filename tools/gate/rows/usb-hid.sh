@@ -176,3 +176,15 @@ gate_rows_usb_contained_row() {
     par "usb-hid: contained machine asks a late keyboard canary (riscv64)" usb_contained_row "usb-hid: contained machine asks a late keyboard canary (riscv64)" riscv64 CANARY
     par "usb-hid: contained machine asks a late keyboard (aarch64)" usb_contained_row "usb-hid: contained machine asks a late keyboard (aarch64)" aarch64 PASS
 } # gate rows
+
+# gate-slot: preset_boot_generic_aarch64_hvf_canary 60
+gate_rows_usb_hid_late_keyboard_code_on_the_screen() {
+    # A USB keyboard plugged into the desktop preset as it is. With a screen the kernel shows the code there and not on the
+    # serial line; `usb_contained_row` has the machine that has none.
+    par -s "usb-hid: late keyboard, its code read off the screen (riscv64)" screen_row "usb-hid: late keyboard, its code read off the screen (riscv64)" keyboard desktop riscv64
+    par -s "usb-hid: late keyboard, its code read off the screen (aarch64)" screen_row "usb-hid: late keyboard, its code read off the screen (aarch64)" keyboard desktop aarch64
+    par -s "usb-hid: late keyboard, its code read off the screen (x86_64)" screen_row "usb-hid: late keyboard, its code read off the screen (x86_64)" keyboard desktop x86_64
+    par -s "usb-hid: late keyboard with another code canary (riscv64)" screen_row "usb-hid: late keyboard with another code canary (riscv64)" keyboard-wrong desktop riscv64
+    par -s "usb-hid: late keyboard with another code canary (aarch64)" screen_row "usb-hid: late keyboard with another code canary (aarch64)" keyboard-wrong desktop aarch64
+    par -s "usb-hid: late keyboard with another code canary (x86_64)" screen_row "usb-hid: late keyboard with another code canary (x86_64)" keyboard-wrong desktop x86_64
+} # gate rows

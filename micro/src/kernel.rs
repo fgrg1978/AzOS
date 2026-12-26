@@ -51,6 +51,7 @@ const SP: usize = 2;
 const GP: usize = 3;
 /// Register-form reply once the exchange is already gone.
 const OVER: isize = -(Status::Over as isize);
+const REFUSED: isize = -(Status::Refused as isize);
 
 /// One region, as the task is told about it.
 /// Address and length are one machine word each. The task that reads the block is on this same machine. The other fields are bytes.
@@ -977,7 +978,7 @@ impl<'t> Kernel<'t> {
     fn console_write<H: Hw>(&mut self, hw: &mut H, s: usize, ptr: usize, len: usize) -> isize {
         let len = len.min(256);
         if !self.user_can_read(s, ptr, len) {
-            return -1;
+            return REFUSED;
         }
         let mut buf = [0u8; 64];
         let mut done = 0;
@@ -1115,19 +1116,19 @@ impl<'t> Kernel<'t> {
     }
 
     /// `SYS_IPC_REPLY`, register form. Answer the exchange `handle` names, with four words.
-    /// `Err(OVER)` means the exchange is gone, a stale handle. `Err(-1)` is any other refusal: not yours, or not yet accepted.
+    /// `Err(OVER)` means the exchange is gone, a stale handle. `Err(REFUSED)` is any other refusal: not yours, or not yet accepted.
     fn ipc_reply(&mut self, s: usize, handle: usize, words: [usize; 4]) -> Result<(), isize> {
         let c = handle & 0xff;
         let gen = (handle >> 8) as u16;
         if c >= self.n_tasks {
-            return Err(-1);
+            return Err(REFUSED);
         }
         let State::Calling { ep, gen: g, accepted } = self.tasks[c].state else { return Err(OVER) };
         if g != gen {
             return Err(OVER);
         }
         if !accepted || self.eps[ep as usize].server != Some(s as u8) {
-            return Err(-1);
+            return Err(REFUSED);
         }
         let f = &mut self.tasks[c].frame;
         f.x[A0] = 0;
@@ -1186,7 +1187,7 @@ impl<'t> Kernel<'t> {
             return -(Status::Again as isize);
         };
         if self.start(slot).is_err() {
-            return -1;
+            return REFUSED;
         }
         slot as isize + 1
     }

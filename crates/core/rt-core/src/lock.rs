@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The allocator's lock: a short spin while the holder runs, then a futex sleep. A holder the scheduler took off its CPU costs the waiters a sleep, not their time slices.
+//! The lock word of native programs (`azos_libsys::Lock`, the allocators): a short spin while the holder runs, then a futex sleep, so a holder of any priority gets the CPU of its waiters.
 //! The word is 0 free, 1 held, 2 held with sleepers; only an unlock that finds 2 enters the kernel.
 
 use core::marker::PhantomData;
@@ -25,6 +25,7 @@ const FREE: u32 = 0;
 const HELD: u32 = 1;
 const SLEEPERS: u32 = 2;
 
+#[repr(transparent)]
 pub struct Lock<P: Park> {
     state: AtomicU32,
     park: PhantomData<fn() -> P>,
@@ -43,6 +44,12 @@ impl<P: Park> Lock<P> {
             self.lock_contended();
         }
         Guard(self)
+    }
+
+    /// `None` while another holds it.
+    pub fn try_lock(&self) -> Option<Guard<'_, P>> {
+        self.state.compare_exchange(FREE, HELD, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        Some(Guard(self))
     }
 
     #[cold]

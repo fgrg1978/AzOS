@@ -21,6 +21,16 @@ with its minor raised. The tree-wide changelog is
 
 ### Changed
 
+- `SYS_CAP_DERIVE` copies memory objects, sockets and open files too, never wider than the source and revoked with it. Closing a
+  socket's handle ends the socket when it is the caller's last one on it, and a handle on a socket or a memory object that the
+  sender names twice does not move.
+- `SYS_CAP_CLOSE` of an open file or a socket asks for no op class, deadline or quota, as for an endpoint and a memory object.
+  `SYS_MO_UNMAP` of one of two handles the caller has on a region ends that handle; the region, and the
+  mapping as far as the other covers it, stay.
+- Refusals that had only `-1` have a name: `SYS_MO_MAP` of anonymous memory answers `Invalid` for no length and `NoMemory` past the
+  largest map or with no address or frame left; `SYS_MO_UNMAP` answers `Invalid` for a range it refuses; `SYS_THREAD_CREATE` answers
+  `Invalid` for a stack or a word that is not aligned; a socket call answers `Invalid` for no buffer or no address, and `OP_NET_SEND`
+  answers `MessageTooLong` for a datagram the link cannot carry. No number changes; `-1` stays `Refused`.
 - `ABI` 1.6: an image with the ABI note holds its vDSO base in a marked word of its RELRO pages (`vdso::BASE_MARK`), which the
   kernel writes before it seals them. One without the word is refused with `AbiVersion`, and so is a 1.6 image on an older kernel,
   which would not write the word. `vdso::adopt_base`, `startup_base` and libsys's `adopt_vdso` are gone:
@@ -35,6 +45,11 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- `ABI` 1.8: `invoke::WAIT_SUBTREE`, `DOMAIN_WAIT`'s `w1` on a child's handle: the wait ends when every Domain ever started beneath the
+  child has ended too. An older kernel answers `Invalid`.
+- `STATUS_VERSION` 1.7: `Status::NotRecoverable` (61). A native PI word unlocked with `FUTEX_PI_OWNER_DIED` still set answers it to
+  every sleeper and every later lock. The new owner clears the bit in the word when the state is whole again; until now its unlock
+  cleared it. Foreign names and the Linux personality's words do not change.
 - `NET_ACCEPT` answers a reply word: a tag of the network the peer is in (its IPv4 address, or the first 64 bits of its IPv6
   address), equal for one network, for one program, until the next boot: two accepts can be compared, the address is not told, and
   two programs cannot compare theirs. An older kernel leaves the register as the caller passed it, 0 from libsys.

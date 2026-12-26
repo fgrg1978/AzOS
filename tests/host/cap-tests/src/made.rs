@@ -22,8 +22,12 @@ fn tell(kind: CapType, at: u32) {
     ENDED.lock().unwrap_or_else(|e| e.into_inner()).push((kind, at));
 }
 
+/// A socket that is another Domain's, whoever has a handle on it.
+const GUEST: u32 = 9;
+
 /// Files are taken and then closed, as the kernel does; a socket ends at once.
 static HOOK: cap_store::EndHook = cap_store::EndHook {
+    owns: |resource, _| resource != GUEST,
     take: |kind, resource| {
         if kind != ty::FILE {
             tell(kind, resource);
@@ -204,6 +208,89 @@ fn detached_file_falls_from_above() {
     revoke_raw(&a, d);
     sweep_now();
     assert!(!there(&a, free));
+}
+
+/// A socket ends with the last capability that names it: the revoke of a copy leaves the one it was made from.
+#[test]
+fn swept_copy_leaves_the_socket() {
+    let _g = wguard();
+    let _k = Kernel::new();
+    let a = wtask(44);
+    let d = folder(&a);
+    let s = cap_store::grant_under::<NetStream>(a.tid, CapPerms::RW_DELEGATE, 2, &under(&a, d)).unwrap().raw();
+    let copy = |h, r| cap_store::derive_copy(a.tid, h, r, 0, &crate::cap::Caveats::NONE, None).expect("a copy");
+    let mid = copy(s, CapPerms::RW_DELEGATE);
+    let leaf = copy(mid, CapPerms::READ);
+    revoke_raw(&a, mid);
+    sweep_now();
+    cap_store::end_withdrawn();
+    assert_eq!((there(&a, leaf), there(&a, s), ended().len()), (false, true, 0));
+    let _again = copy(s, CapPerms::READ);
+    revoke_raw(&a, d);
+    sweep_now();
+    cap_store::end_withdrawn();
+    assert_eq!(ended(), [(ty::SOCKET, 2)], "once, with the last");
+}
+
+/// A copy past its deadline keeps nothing: the socket ends with the last handle that can be used.
+#[test]
+fn expired_copy_holds_nothing() {
+    let _g = wguard();
+    let _k = Kernel::new();
+    let a = wtask(44);
+    let d = folder(&a);
+    let s = cap_store::grant_under::<NetStream>(a.tid, CapPerms::RW_DELEGATE, 2, &under(&a, d)).unwrap().raw();
+    cap_store::derive_copy(a.tid, s, CapPerms::READ, 100, &crate::cap::Caveats::NONE, None).expect("a copy");
+    let held = || cap_store::with_table(a.tid, |t| t.named_beside(s.slot() as usize, ty::NET_STREAM, 2)).unwrap();
+    assert!(held());
+    NOW.store(200, Ordering::SeqCst);
+    let after = held();
+    NOW.store(0, Ordering::SeqCst);
+    assert!(!after);
+}
+
+/// A socket that went to another Domain is not closed by the sweep of a handle its first holder still has.
+///
+/// **Canary (mutant `swept-guest-ends-the-socket`).** Its new owner loses it.
+#[test]
+fn swept_guest_ends_nothing() {
+    let _g = wguard();
+    let _k = Kernel::new();
+    let a = wtask(44);
+    let d = folder(&a);
+    let made = |fd| cap_store::grant_under::<NetStream>(a.tid, CapPerms::READ, fd, &under(&a, d)).unwrap().raw();
+    let (guest, own) = (made(GUEST), made(3));
+    revoke_raw(&a, d);
+    sweep_now();
+    cap_store::end_withdrawn();
+    assert_eq!((there(&a, guest), there(&a, own)), (false, false));
+    assert_eq!(ended(), [(ty::SOCKET, 3)]);
+}
+
+/// A copy past its deadline goes on naming the socket in its table, so the socket moves only when it is closed. It is not taken back: its
+/// holder closes it, where what was revoked is the sweep's.
+///
+/// **Canary (mutants `lapsed-copy-left-behind`, `taken-back-unseen`).** The sender keeps a handle on what is another's; a close and the
+/// sweep both end one object.
+#[test]
+fn lapsed_copy_stops_a_move() {
+    let _g = wguard();
+    let _k = Kernel::new();
+    let (a, b) = (wtask(44), wtask(45));
+    let d = folder(&a);
+    let s = cap_store::grant_under::<NetStream>(a.tid, CapPerms::RW_DELEGATE, 2, &under(&a, d)).unwrap().raw();
+    let copy = cap_store::derive_copy(a.tid, s, CapPerms::READ, 100, &crate::cap::Caveats::NONE, None).expect("a copy");
+    let taken = |h| cap_store::with_table(a.tid, |t| t.taken_back(h)).unwrap();
+    let send = || cap_store::move_caps(a.tid, b.tid, &[cap_store::CapXfer::new(s, false)], true, &mut [azos_abi::cap::CAP_NULL; 1]);
+    NOW.store(200, Ordering::SeqCst);
+    let (lapsed, refused) = (taken(copy), send());
+    NOW.store(0, Ordering::SeqCst);
+    assert_eq!((lapsed, refused), (false, Err(CapError::MissingPerms)));
+    revoke_raw(&a, d);
+    assert!(taken(s) && taken(copy));
+    sweep_now();
+    let s = cap_store::grant::<NetStream>(a.tid, CapPerms::RW_DELEGATE, 2).unwrap().raw();
+    assert_eq!(cap_store::move_caps(a.tid, b.tid, &[cap_store::CapXfer::new(s, false)], true, &mut [azos_abi::cap::CAP_NULL; 1]), Ok(1));
 }
 
 /// **A revoke says that all ended only when the files are closed.** Until then it is unconfirmed, though no use passes.
@@ -527,6 +614,7 @@ fn file_opened_in_close_closed() {
     static SECOND: AtomicU32 = AtomicU32::new(0);
     static CLOSED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static REUSED: cap_store::EndHook = cap_store::EndHook {
+        owns: |_, _| true,
         take: |_, resource| {
             CLOSED.lock().unwrap().push(resource);
             // The descriptor is free by now, and the flush goes on.

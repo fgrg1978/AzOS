@@ -758,6 +758,13 @@ fn forced_stop_exit(num: u64, code: i32) -> ! {
 /// not gone, and no retry brings it back before the containment ends. Never
 /// `Again`, which says that nothing is ready yet.
 pub(crate) const E_CONTAINED: i64 = azos_abi::error::Status::Contained.to_syscall_ret();
+/// The refusal with no more specific name: which rule said no is not told, or nothing here knows it.
+pub(crate) const REFUSED: i64 = azos_abi::error::Status::Refused.to_syscall_ret();
+/// A request the call does not take.
+const INVALID: i64 = azos_abi::error::Status::Invalid.to_syscall_ret();
+const NO_MEMORY: i64 = azos_abi::error::Status::NoMemory.to_syscall_ret();
+/// [`REFUSED`] as the socket layer answers it.
+pub(crate) const SOCKET_REFUSED: i32 = REFUSED as i32;
 
 /// Is this untyped write refused by degraded-mode containment?
 ///
@@ -1056,7 +1063,7 @@ pub(crate) fn domain_wait(
             Ok(v) => Ok(v),
             Err(WaitpidMiss::NotOurs) => Err(Status::NotChild.to_syscall_ret()),
             Err(WaitpidMiss::NotYet) if timeout_ns == 0 || now >= deadline => {
-                Err(if cfg!(feature = "domain-wait-timeout-refused-canary") { -1 } else { Status::TimedOut.to_syscall_ret() })
+                Err(if cfg!(feature = "domain-wait-timeout-refused-canary") { REFUSED } else { Status::TimedOut.to_syscall_ret() })
             }
             Err(WaitpidMiss::NotYet) if any && !azos_sched::scheduler::has_reapable_child(me) => {
                 Err(Status::NotChild.to_syscall_ret())
@@ -1394,7 +1401,7 @@ pub(crate) fn file_open_typed_kpath(path: &[u8], flags: OpenFlags) -> i64 {
     use azos_abi::error::Status;
     let Some(perms) = flags.perms() else { return Status::Invalid.to_syscall_ret() };
     if azos_sched::current_user_pt() == 0 {
-        return -1;
+        return REFUSED;
     }
     if !azos_caps::file_cap::path_is_plain(path) {
         return Status::Invalid.to_syscall_ret();
@@ -1452,7 +1459,7 @@ impl KpathRoot {
             return Ok(Self { len: azos_common::path::ROOT_DIR.len(), _judge: None, _call: call });
         }
         if azos_sched::current_user_pt() == 0 {
-            return Err(-1);
+            return Err(REFUSED);
         }
         if !azos_caps::file_cap::path_is_plain(path) {
             return Err(Status::Invalid.to_syscall_ret());
@@ -1724,25 +1731,21 @@ pub(crate) fn file_read_typed_kbuf(cap_raw: u64, at: u64, dst: &mut [u8]) -> i64
 /// `Endpoint` closes by [`close_endpoint`]: its slot is deleted, and the last
 /// serving (`READ`) grant also ends the role.
 pub fn sys_close_typed(cap_raw: u64) -> i64 {
-    use azos_abi::cap::CapPerms;
     use azos_abi::error::Status;
-    use azos_abi::invoke::CLASS_CTL;
-    use azos_caps::cap::{targets::{File, NetDatagram, NetListener, NetStream, Socket}, Cap};
 
     let raw = crate::caps::handle_or_return!(cap_raw);
     match CapType::from_raw(raw.kind()) {
         Some(ty::FILE) | Some(CapType::NULL) | None => {
-            let cap: Cap<File> = Cap::from_raw(raw);
             let tid = azos_sched::current_task_tid();
             let fd = match azos_caps::cap_store::with_table(tid, |t| {
-                let fd = t.get_op(cap, CapPerms::NONE, crate::invoke::class_op(ty::FILE, CLASS_CTL))?;
+                let fd = closed_by(t, raw, ty::FILE)?;
                 // A directory-tree `Cap<File>` has no descriptor to close
                 // Refused, and the grant stays; a tree the task minted is its
                 // own handle and goes.
                 if azos_caps::file_cap::is_tree_resource(fd) && !azos_caps::file_cap::is_minted_resource(fd) {
                     return Err(azos_caps::cap::CapError::WrongKind);
                 }
-                t.delete(cap);
+                t.delete_raw(raw);
                 Ok(fd)
             }) {
                 Some(Ok(fd)) => fd,
@@ -1754,10 +1757,7 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
             }
             match file_ops() { Some(o) => o.close(fd as i32), None => fs_absent() }
         }
-        Some(ty::SOCKET) => close_socket::<Socket>(raw),
-        Some(ty::NET_LISTENER) => close_socket::<NetListener>(raw),
-        Some(ty::NET_STREAM) => close_socket::<NetStream>(raw),
-        Some(ty::NET_DATAGRAM) => close_socket::<NetDatagram>(raw),
+        Some(kind) if kind.names_socket() => close_socket(raw, kind),
         Some(ty::IRQ) => {
             let tid = azos_sched::current_task_tid();
             match azos_caps::cap_store::with_table(tid, |t| {
@@ -1799,19 +1799,33 @@ pub fn sys_close_typed(cap_raw: u64) -> i64 {
     }
 }
 
-/// `SYS_CAP_CLOSE` of a capability that names a socket. The handle is released either way; the socket is closed only if it is
-/// the caller's. A handle that outlived its socket names nothing, and one naming another task's is dropped and the socket stays
-/// with its owner.
-fn close_socket<T: azos_abi::cap::CapTarget>(raw: azos_abi::cap::CapHandle) -> i64 {
-    let cap: azos_caps::cap::Cap<T> = azos_caps::cap::Cap::from_raw(raw);
+/// The open file or the socket the close of `raw` ends. As in [`close_endpoint`] no op class, deadline or quota is asked: what could not
+/// be closed would stay open with nobody able to use it. A handle that was taken back is its sweep's, which ends the object and says so
+/// to who took it.
+fn closed_by(t: &azos_caps::cap::CapTable, raw: azos_abi::cap::CapHandle, kind: CapType) -> Result<u32, azos_caps::cap::CapError> {
+    use azos_caps::cap::CapError;
+    match t.peek_raw(raw) {
+        Some(_) if raw.kind() != kind.raw() => Err(CapError::Stale),
+        Some((k, _, _)) if k != kind => Err(CapError::WrongKind),
+        Some(_) if t.taken_back(raw) => Err(CapError::Revoked),
+        Some((_, _, resource)) => Ok(resource),
+        None => Err(CapError::Stale),
+    }
+}
+
+/// `SYS_CAP_CLOSE` of a capability that names a socket. The handle is released either way; the socket is closed with the last
+/// handle the Domain has on it, and only if it is the caller's. A handle that outlived its socket names nothing, and one naming
+/// another task's is dropped and the socket stays with its owner.
+fn close_socket(raw: azos_abi::cap::CapHandle, kind: CapType) -> i64 {
     let closed = azos_caps::cap_store::with_table(azos_sched::current_task_tid(), |t| {
-        let fd = t.get_op(cap, azos_abi::cap::CapPerms::NONE, crate::invoke::class_op(T::TYPE, azos_abi::invoke::CLASS_CTL))?;
-        t.delete(cap);
-        Ok(fd)
+        let fd = closed_by(t, raw, kind)?;
+        t.delete_raw(raw);
+        Ok((fd, t.named_beside(raw.slot() as usize, kind, fd)))
     });
     let fd = match closed {
-        Some(Ok(fd)) => fd as i32,
-        Some(Err(e)) => return errno_for_socket_err(T::TYPE, e),
+        Some(Ok((_, true))) => return 0,
+        Some(Ok((fd, false))) => fd as i32,
+        Some(Err(e)) => return errno_for_socket_err(kind, e),
         None => return azos_abi::error::Status::Invalid.to_syscall_ret(),
     };
     match socket_owner_for_caller() {
@@ -2401,7 +2415,7 @@ pub fn reboot_orderly() -> ArmedForFlight {
 pub fn sys_brk(addr: u64) -> i64 {
     // One layout change at a time per thread group.
     let _mm = azos_sched::group::mm_lock();
-    let Some(space) = azos_sched::current_aspace() else { return -1 }; // kernel task
+    let Some(space) = azos_sched::current_aspace() else { return REFUSED }; // kernel task
     let cur = azos_sched::update_user_brk(0);
     if addr <= cur {
         return cur as i64;
@@ -2609,15 +2623,12 @@ pub fn move_claim(
 }
 
 /// Read the native `SockAddr` (`azos_abi::net`) a socket op names at `ptr`,
-/// `len` bytes: `-1` for no address, `Invalid` for a length that is not
-/// the address's or an address that is not well formed, else the copy's [`UserError`].
+/// `len` bytes: `Invalid` for no address, a length that is not the address's or
+/// an address that is not well formed, else the copy's [`UserError`].
 pub(crate) fn read_native_addr(ptr: u64, len: u64) -> Result<azos_net::socket::WireAddr, i64> {
     use azos_abi::net::{SockAddr as NativeAddr, SOCKADDR_LEN};
-    if ptr == 0 {
-        return Err(-1);
-    }
-    if len != SOCKADDR_LEN as u64 {
-        return Err(azos_abi::error::Status::Invalid.to_syscall_ret());
+    if ptr == 0 || len != SOCKADDR_LEN as u64 {
+        return Err(INVALID);
     }
     let mut raw = [0u8; SOCKADDR_LEN];
     azos_sched::UserSlice::<u8>::new(ptr, SOCKADDR_LEN).read_into(&mut raw).map_err(UserError::to_syscall_ret)?;
@@ -2659,7 +2670,7 @@ pub fn sys_socket_bound(kind: u64, bind: Option<&azos_net::socket::WireAddr>) ->
     };
     let owner = match socket_owner_for_caller() {
         Some(o) => o,
-        None    => return -1,
+        None    => return REFUSED,
     };
     azos_net::socket_open(kind, bind, owner) as i64
 }
@@ -2704,7 +2715,7 @@ pub fn sys_connect_syscall(fd: u64, addr_ptr: u64, addrlen: u64, deadline_ns: u6
 
 /// [`sys_connect_syscall`] to the address `to` answers, asked once containment let the caller dial at all.
 pub(crate) fn connect_to(fd: u64, to: impl FnOnce() -> Result<azos_net::socket::WireAddr, i64>, deadline_ns: u64) -> i64 {
-    let Some(on) = socket_use(fd) else { return -1 };
+    let Some(on) = socket_use(fd) else { return REFUSED };
     // Before the address is read: it is copied from user memory. A holder of
     // the companion-link grant may still dial the companion's address.
     let contained = untyped_write_contained();
@@ -2771,7 +2782,7 @@ pub fn sys_sendto_syscall(fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> i64
 /// all along, and this layer discarded it. A UDP server that does not know who
 /// spoke to it cannot answer.
 pub fn sys_recvfrom_syscall(fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> i64 {
-    if buf_ptr == 0 || len == 0 { return -1; }
+    if buf_ptr == 0 || len == 0 { return INVALID; }
     if addr_ptr == 0 { return sys_recv_syscall(fd, buf_ptr, len, 0); }
     recvfrom_bounced(fd, buf_ptr, (len as usize).min(4096), addr_ptr)
 }
@@ -2800,7 +2811,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         let mut tmp = [0u8; 4096];
         let mut src = azos_net::socket::SockAddr { family: 0, port: 0, addr: [0; 4] };
         let (n, label) = azos_net::socket::socket_recvfrom_labeled(fd as i32, &mut tmp[..count], &mut src);
-        if n == -1 && azos_net::socket::socket_stream_ended(fd as i32) {
+        if n == SOCKET_REFUSED && azos_net::socket::socket_stream_ended(fd as i32) {
             return end_of_stream();
         }
         if n < 0 { return n as i64; }
@@ -2808,15 +2819,15 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         // stream it is "nothing yet" and the caller's address stays as it was.
         if n == 0 && src.family == 0 { return 0; }
         socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
-        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]) {
-            return e.to_syscall_ret();
+        if let Err(e) = after_effect(azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize])) {
+            return e;
         }
         // The address is written AFTER the data: if copying the sender out
         // fails, the caller already holds the datagram and loses only the
         // return address, instead of losing both.
         let raw = azos_abi::net::SockAddr::v4(src.addr, src.port).to_bytes();
-        if let Err(e) = azos_sched::UserPtr::<[u8; azos_abi::net::SOCKADDR_LEN]>::new(addr_ptr).write(&raw) {
-            return e.to_syscall_ret();
+        if let Err(e) = after_effect(azos_sched::UserPtr::<[u8; azos_abi::net::SOCKADDR_LEN]>::new(addr_ptr).write(&raw)) {
+            return e;
         }
         n as i64
     }
@@ -2824,7 +2835,7 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
 
 /// NODE_SEND: a0=fd, a1=buf_ptr, a2=len, a3=flags (ignored).
 ///
-/// `-1` for an empty buffer; `Contained` while degraded mode is contained, as `NODE_SEND` answers.
+/// `Invalid` for an empty buffer; `Contained` while degraded mode is contained, as `NODE_SEND` answers.
 pub fn sys_send_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
     send_run(fd, buf_ptr, len, 0, &mut || azos_net::socket::socket_live(fd as i32), &|_| true)
 }
@@ -2839,10 +2850,10 @@ pub fn sys_send_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
 fn send_run(
     fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64, held: &mut dyn FnMut() -> bool, reach: &dyn Fn(&azos_abi::net::SockAddr) -> bool,
 ) -> i64 {
-    let Some(on) = socket_use(fd) else { return -1 };
+    let Some(on) = socket_use(fd) else { return REFUSED };
     // An empty datagram is a message; an empty write to a stream is nothing.
     let datagram = azos_net::socket::socket_is_datagram(fd as i32);
-    if (buf_ptr == 0 || len == 0) && !(len == 0 && datagram) { return -1; }
+    if (buf_ptr == 0 || len == 0) && !(len == 0 && datagram) { return INVALID; }
     if untyped_write_contained() && !contained_send_exempt(fd) { return E_CONTAINED; }
     // A datagram names an IPv4 address only; an IPv6 datagram socket sends to the peer it connected to.
     let to = if addr_ptr == 0 {
@@ -2945,7 +2956,7 @@ fn send_goes_on(fd: u64, held: &mut dyn FnMut() -> bool) -> bool {
 /// Gated here rather than in `dispatch.rs` because `NODE_RECV` and
 /// `NODE_RECVFROM` both land on this one handler: one check covers both arms.
 pub fn sys_recv_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
-    if buf_ptr == 0 || len == 0 { return -1; }
+    if buf_ptr == 0 || len == 0 { return INVALID; }
     // The poll runs from this frame, not from under the 4 KiB bounce buffer.
     // Declared in this function, the buffer was part of this frame for the
     // whole call, and `net_poll` → `tcp::handle_checked` →
@@ -2975,10 +2986,16 @@ pub(crate) fn socket_read_label(tid: u32, fd: i32, n: i32, label: u32) {
 
 /// What a receive on a TCP socket answers once the connection has ended and
 /// nothing is left to read: `Eof`, the end of the stream, where every other
-/// refusal stays a bare `-1`. The `std` port reads the difference; a caller
+/// refusal stays `Refused`. The `std` port reads the difference; a caller
 /// that only tests for a negative result sees no change.
 fn end_of_stream() -> i64 {
     azos_abi::error::Status::Eof.to_syscall_ret()
+}
+
+/// The write of an answer whose bytes are consumed: `Fault` whatever refused it, since `NoMemory` asks for the call again and there is
+/// nothing left to read (`Documentation/memory.md`).
+pub(crate) fn after_effect(written: Result<(), azos_sched::UserError>) -> Result<(), i64> {
+    written.map_err(|_| azos_abi::error::Status::Fault.to_syscall_ret())
 }
 
 /// [`sys_recv_syscall`]'s copy, in a frame of its own so that the bounce
@@ -2994,13 +3011,13 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     }
     let mut tmp = [0u8; 4096];
     let (n, label) = azos_net::socket::socket_recv_labeled(fd as i32, &mut tmp[..count]);
-    if n == -1 && azos_net::socket::socket_stream_ended(fd as i32) {
+    if n == SOCKET_REFUSED && azos_net::socket::socket_stream_ended(fd as i32) {
         return end_of_stream();
     }
     socket_read_label(azos_sched::current_task_tid(), fd as i32, n, label);
     if n > 0 {
-        if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize]) {
-            return e.to_syscall_ret();
+        if let Err(e) = after_effect(azos_sched::UserSlice::<u8>::new(buf_ptr, n as usize).write_from(&tmp[..n as usize])) {
+            return e;
         }
     }
     n as i64
@@ -3038,14 +3055,11 @@ fn stale_socket(op: u16) -> i64 {
 /// address's refusal, `-1` if the socket
 /// could not be created or bound, `TableFull` if the cap table is full.
 pub fn sys_socket_typed(kind: u64, addr_ptr: u64, addr_len: u64) -> i64 {
-    use azos_abi::error::Status;
-
     let bind = if addr_ptr == 0 && addr_len == 0 {
         None
     } else {
         match read_native_addr(addr_ptr, addr_len) {
             Ok(a) => Some(a),
-            Err(-1) => return Status::Invalid.to_syscall_ret(),
             Err(e) => return e,
         }
     };
@@ -3134,12 +3148,12 @@ fn on_socket(cap_raw: u64, need: azos_abi::cap::CapPerms, op: u16, f: impl FnOnc
     }
 }
 
-/// The answer `n` of op `op` on socket `fd`. A bare `-1` from an operation whose
+/// The answer `n` of op `op` on socket `fd`. A plain refusal from an operation whose
 /// socket closed while it ran is `CapStale`, as it is for a handle that was stale
 /// before the call.
 fn settle(fd: u64, op: u16, n: i64) -> i64 {
     match n {
-        -1 if !azos_net::socket::socket_live(fd as i32) && !cfg!(feature = "socket-closed-unnamed-canary") => stale_socket(op),
+        REFUSED if !azos_net::socket::socket_live(fd as i32) && !cfg!(feature = "socket-closed-unnamed-canary") => stale_socket(op),
         n => n,
     }
 }
@@ -3218,7 +3232,7 @@ pub fn sys_accept_typed(cap_raw: u64) -> i64 {
 /// The accept of op `op`: a listener object gives a stream, a socket a socket. `from` is told the peer, unless it is gone already.
 pub(crate) fn accept_typed(cap_raw: u64, op: u16, from: impl FnOnce(Option<&azos_net::socket::WireAddr>)) -> i64 {
     on_scoped(cap_raw, azos_abi::cap::CapPerms::READ, op, |fd, under| {
-        let Some(owner) = socket_owner_for_caller() else { return -1 };
+        let Some(owner) = socket_owner_for_caller() else { return REFUSED };
         let tid = running_tid();
         match accept_into(fd as i32, owner, tid, op, under) {
             Ok((h, peer)) => {
@@ -3243,8 +3257,8 @@ pub fn accept_into(fd: i32, owner: u32, tid: u32, op: u16, under: &Under) -> Res
         return Err(E_CONTAINED);
     }
     let conn = azos_net::socket_accept_owned(fd, owner);
-    if conn == -1 && !azos_net::socket::socket_live(fd) {
-        return Err(-1);
+    if conn == SOCKET_REFUSED && !azos_net::socket::socket_live(fd) {
+        return Err(REFUSED);
     }
     if conn < 0 {
         return Err(accept_failure(conn));
@@ -3340,7 +3354,7 @@ pub(crate) fn mcast_typed(cap_raw: u64, group: u64, op: u16) -> i64 {
         if join && !under.joins(g) {
             return crate::net_cap::out_of_scope();
         }
-        let Some(on) = socket_use(fd) else { return -1 };
+        let Some(on) = socket_use(fd) else { return REFUSED };
         let done = if join { azos_net::socket::socket_mcast_join(on, &g) } else { azos_net::socket::socket_mcast_leave(on, &g) };
         match done {
             Ok(()) => 0,
@@ -3401,7 +3415,7 @@ pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "fork-chunks-
 
 /// Where a new mapping of `span` bytes (a page multiple) goes: `sys_mmap`'s
 /// and a private file mapping's (`crate::file_map`). The start, or the
-/// value to return (`-1` or a negative errno). [`mmap_placed`] records it once
+/// status to answer. [`mmap_placed`] records it once
 /// the mapping is made.
 ///
 /// * **A native task** (and a task the ring-3 Linux runtime hosts): in an
@@ -3429,24 +3443,36 @@ pub(crate) fn chunks_within_base_canary() -> bool { cfg!(feature = "fork-chunks-
 ///     mapping leaves no record to tell it from a hole, so a hole the task did
 ///     not name in a `munmap` is never presumed free.
 ///
-/// When nothing else has room, what still waits is handed out early.
+/// When nothing else has room, what still waits is handed out early (Kconfig `MM_VA_EARLY_REUSE`) or the request is refused.
 pub(crate) fn mmap_place(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usize, i64> {
-    or_early(|| place_once(user_pt, addr, span, flags))
+    or_early(span, || place_once(user_pt, addr, span, flags))
 }
 
-/// `place`, and once more without a quarantine when there is no room.
-fn or_early(place: impl Fn() -> Result<usize, i64>) -> Result<usize, i64> {
+/// `place`, and when there is no room, once more without a quarantine if the build gives it up for that. Either way it is recorded.
+/// `NoMemory` when there is none then either.
+fn or_early(span: usize, place: impl Fn() -> Result<usize, i64>) -> Result<usize, i64> {
+    let named = |r: Result<usize, i64>| r.map_err(|e| if e == NO_ROOM { NO_MEMORY } else { e });
     let first = place();
-    if first != Err(NO_ROOM) || returned(|r| r.release_one()) != Some(true) {
+    if first != Err(NO_ROOM) {
         return first;
     }
-    while returned(|r| r.release_one()) == Some(true) {}
-    join_returned();
-    place()
+    let Some((pages, ranges)) = returned(|r| r.waiting()).filter(|w| w.1 != 0) else { return named(first) };
+    let r = if azos_limits::MM_VA_EARLY_REUSE {
+        while returned(|r| r.release_one()) == Some(true) {}
+        join_returned();
+        place()
+    } else {
+        first
+    };
+    let verdict = if r.is_ok() { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse };
+    let asked = (span / azos_arch::PAGE_SIZE) as u64;
+    azos_decision::record(azos_decision::Rule::AddressReuse, verdict, azos_sched::current_task_tid(), [asked, u64::from(pages), ranges as u64]);
+    named(r)
 }
 
-/// [`place_once`]'s refusal when no address is left.
-const NO_ROOM: i64 = -1;
+/// [`place_once`]'s refusal when no address is left, told from the `NoMemory` of an exact range outside the area: only this one is worth
+/// a second look.
+const NO_ROOM: i64 = REFUSED;
 
 /// One hold of the space's lock, interrupts off: what grows with the number of ranges is a loop of these. `mm_lock` keeps the lists as
 /// they are in between.
@@ -3518,7 +3544,7 @@ fn place_once(user_pt: usize, addr: u64, span: usize, flags: u64) -> Result<usiz
 /// cursor, whatever the task is. The break stays where it is.
 /// [`mmap_area_placed`] records it.
 pub(crate) fn mmap_place_shared(user_pt: usize, span: usize) -> Result<usize, i64> {
-    or_early(|| place_in_area(user_pt, 0, span, 0))
+    or_early(span, || place_in_area(user_pt, 0, span, 0))
 }
 
 /// `[start, end)` is a mapping of the mmap area: no longer given back, and the
@@ -3720,9 +3746,9 @@ fn mmap_handed_out(va: usize) -> bool {
 }
 
 /// A mapping the Domain's page budget has no room for. Canary `map-over-budget-unnamed-canary`: no
-/// better word than `-1`.
+/// better word than `Refused`.
 pub(crate) fn over_budget() -> i64 {
-    if cfg!(feature = "map-over-budget-unnamed-canary") { -1 } else { azos_abi::error::Status::Quota.to_syscall_ret() }
+    if cfg!(feature = "map-over-budget-unnamed-canary") { REFUSED } else { azos_abi::error::Status::Quota.to_syscall_ret() }
 }
 
 /// SYS_MO_MAP: anonymous memory mapping.
@@ -3730,8 +3756,9 @@ pub(crate) fn over_budget() -> i64 {
 /// Placement: [`mmap_place`] (a native task's hint is not consulted).
 /// Returns mapped virtual address, `Invalid` for a bit [`Prot`] or
 /// [`MapFlags::ANON`] does not name, a Linux task's `EXACT` refusal
-/// (`Exists`, `NoMemory`, `Invalid`), `Quota` past the Domain's page budget, or
-/// -1 on any other error.
+/// (`Exists`, `NoMemory`, `Invalid`), `Quota` past the Domain's page budget,
+/// `Invalid` for an empty length, `NoMemory` for one past the largest mapping or
+/// that no address or frame is left for.
 ///
 /// The range is reserved (a region record) and each
 /// page committed on its first touch, unless [`mmap_precommit`] says
@@ -3750,18 +3777,18 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     if Prot::from_bits(prot).is_none() || !MapFlags::from_bits(flags).is_some_and(|f| f.within(MapFlags::ANON)) {
         return azos_abi::error::Status::Invalid.to_syscall_ret();
     }
-    // Only support anonymous mappings (fd == -1 or fd == u64::MAX)
-    if fd != u64::MAX && fd as i64 != -1 { return -1; }
-    let Some(space) = azos_sched::current_aspace() else { return -1 }; // kernel task
+    // Anonymous mappings only.
+    if fd != u64::MAX { return INVALID; }
+    let Some(space) = azos_sched::current_aspace() else { return REFUSED }; // kernel task
     let user_pt = space.root();
 
     let len = length as usize;
-    if len == 0 { return -1; }
+    if len == 0 { return INVALID; }
     // Cap the request.  `length` used to be unbounded, so a single
     // `mmap(0, u64::MAX, ..)` from ring 3 drained every free physical page —
     // and because the OOM path below returned without unwinding, the pages
     // already mapped stayed lost for the lifetime of the boot.
-    if len > pager::MAX_MAP_BYTES { return -1; }
+    if len > pager::MAX_MAP_BYTES { return NO_MEMORY; }
     let page_size = azos_arch::PAGE_SIZE;
     let guards = flags & MMAP_MAP_GUARDS != 0;
     if guards && (flags & MMAP_MAP_EXACT != 0 || len < 3 * page_size) {
@@ -3778,7 +3805,7 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
 
     let span = match num_pages.checked_mul(page_size) {
         Some(s) => s,
-        None    => return -1,
+        None    => return NO_MEMORY,
     };
     let aligned_base = match mmap_place(user_pt, addr, span, flags) {
         Ok(b) => b,
@@ -3820,7 +3847,7 @@ pub fn sys_mmap(addr: u64, length: u64, prot: u64, flags: u64, fd: u64, _offset:
     if !commit_now(user_pt, body, num_pages, writable) {
         // The whole request was charged up front and none of it survives.
         azos_sched::mm_discharge(num_pages as u32);
-        return -1;
+        return NO_MEMORY;
     }
     mmap_placed(aligned_base, end_va);
     aligned_base as i64
@@ -3903,7 +3930,7 @@ pub fn sys_mprotect(addr: u64, length: u64, prot: u64) -> i64 {
     if Prot::from_bits(prot).is_none() || addr as usize & (page_size - 1) != 0 || length == 0 {
         return Status::Invalid.to_syscall_ret();
     }
-    let Some(space) = azos_sched::current_aspace() else { return -1 };
+    let Some(space) = azos_sched::current_aspace() else { return REFUSED };
     // The reclaimer takes no page of the space meanwhile: a leaf it swapped
     // out under the rewrite would be written back as a valid leaf on a frame
     // it is about to free, and a store that fails restores the old permission.
@@ -4033,12 +4060,12 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     // One layout change at a time per thread group.
     let _mm = azos_sched::group::mm_lock();
     crate::ipc_handlers::reap_stale_mappings();
-    let Some(space) = azos_sched::current_aspace() else { return -1 };
+    let Some(space) = azos_sched::current_aspace() else { return REFUSED };
     let user_pt = space.root();
 
     let page_size = azos_arch::PAGE_SIZE;
     let len = length as usize;
-    if len == 0 { return -1; }
+    if len == 0 { return INVALID; }
 
     // Bound the request to the user half of the address space, and bound its
     // size.  Both checks are load-bearing:
@@ -4056,11 +4083,11 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     // Rejecting (rather than clamping) keeps the failure visible to the caller
     // instead of silently unmapping a different range than it asked for.
     let start = addr as usize & !(page_size - 1);
-    if len > pager::MAX_MAP_BYTES { return -1; }
+    if len > pager::MAX_MAP_BYTES { return INVALID; }
     let end = (addr as usize).checked_add(len).and_then(|e| e.checked_add(page_size - 1));
     let end = match end.map(|e| e & !(page_size - 1)) {
         Some(e) if e <= USER_VA_TOP || space.in_high(start, e) => e,
-        _ => return -1,
+        _ => return INVALID,
     };
     // Rounding the start down would take a page the caller did not name, on the kernels
     // whose page is larger than the caller's.
@@ -4093,7 +4120,7 @@ pub fn sys_munmap(addr: u64, length: u64) -> i64 {
     // leaves the caller believing a range is gone when it is not.
     let mut va = start;
     while va < end {
-        if azos_mm::vmm::va_is_kernel_mapped(va) { return -1; }
+        if azos_mm::vmm::va_is_kernel_mapped(va) { return INVALID; }
         va += page_size;
     }
     if azos_mm::vdso::code_page_pinned(azos_sched::current_vdso_base(), start, end) {

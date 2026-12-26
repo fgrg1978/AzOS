@@ -73,8 +73,7 @@ fn busy_unions_states() {
     assert_eq!((s.some, s.run, s.busy), (40, 100, 100));
 }
 
-/// Each CPU counts its own states and a read adds them: a Domain that waits on one CPU and runs without a wait on the other has
-/// stalled for half of its busy time. Mutant `psi-one-cpu-read`.
+/// Each CPU counts its own states and a read adds them. Mutant `psi-one-cpu-read`.
 #[test]
 fn all_cpus_cells_add_up() {
     let t = T::new();
@@ -84,7 +83,6 @@ fn all_cpus_cells_add_up() {
     t.cpu[0].unready(1, 50);
     let s = t.sample(1, 100);
     assert_eq!((s.some, s.run, s.busy), (40, 40, 80));
-    assert_eq!(permille(s.some, s.busy), 500);
 }
 
 /// The slot of a Domain that used a CPU for long is made for another. Neither a reader that stops with the old sum in its hands nor
@@ -215,7 +213,7 @@ fn none_ends_the_run() {
 }
 
 #[test]
-fn share_per_mille_of_busy() {
+fn share_is_per_mille() {
     assert_eq!(permille(40, 100), 400);
     assert_eq!(permille(5, 0), 0);
     assert_eq!(permille(300, 100), 1000);
@@ -237,28 +235,73 @@ fn level_has_hysteresis() {
     assert_eq!(step(1, 400), 2);
 }
 
+/// The poll of one Domain on `C` CPUs, with what it has seen.
+struct Poll<const C: usize> {
+    tr: Tracker,
+    seen: [Sample; C],
+}
+
+impl<const C: usize> Poll<C> {
+    fn new() -> Self {
+        Self { tr: Tracker::new(), seen: [Sample::default(); C] }
+    }
+    /// A look at `now` at (some, busy) of each CPU.
+    fn look(&mut self, key: u32, now: u64, cpus: [(u64, u64); C]) -> Option<(u8, u16)> {
+        self.tr.look(key, now, &cpus.map(|(some, busy)| Sample { some, run: 0, busy }), &mut self.seen, &MARKS)
+    }
+}
+
+/// A Domain that woke for 10 of 1000 ticks and waited all of them is stalled for a hundredth of the time, not for all of it.
+/// Mutant `psi-share-of-busy`.
+#[test]
+fn pressure_is_of_wall_clock() {
+    let mut p = Poll::<1>::new();
+    p.look(7, 0, [(0, 0)]);
+    assert_eq!(p.look(7, 1_000, [(10, 10)]), None);
+    assert_eq!(p.look(7, 2_000, [(510, 510)]), Some((2, 500)));
+}
+
+/// Two CPUs that each stall for a tenth of the window are a tenth, not a fifth; a CPU the Domain hardly used weighs little.
+/// Mutant `psi-cpus-add-up`.
+#[test]
+fn cpus_weigh_by_use() {
+    let mut p = Poll::<2>::new();
+    p.look(7, 0, [(0, 0); 2]);
+    assert_eq!(p.look(7, 1_000, [(150, 1_000); 2]), Some((1, 150)));
+    assert_eq!(p.look(7, 2_000, [(150, 2_000), (250, 1_100)]), Some((0, 9)), "100 of 100 beside 0 of 1000");
+}
+
 #[test]
 fn the_poll_reports_changes_only() {
-    let mut tr = Tracker::new();
-    let at = |some, busy| Sample { some, run: 0, busy };
-    assert_eq!(tr.look(7, at(0, 0), &MARKS), None, "the first look is the baseline");
-    assert_eq!(tr.look(7, at(5, 100), &MARKS), None);
-    assert_eq!(tr.look(7, at(55, 200), &MARKS), Some((2, 500)));
-    assert_eq!(tr.look(7, at(105, 300), &MARKS), None, "still critical");
-    assert_eq!(tr.look(7, at(115, 400), &MARKS), Some((1, 100)));
-    assert_eq!(tr.look(7, at(120, 500), &MARKS), Some((0, 50)));
+    let mut p = Poll::<1>::new();
+    assert_eq!(p.look(7, 0, [(0, 0)]), None, "the first look is the baseline");
+    assert_eq!(p.look(7, 100, [(5, 100)]), None);
+    assert_eq!(p.look(7, 200, [(55, 200)]), Some((2, 500)));
+    assert_eq!(p.look(7, 300, [(105, 300)]), None, "still critical");
+    assert_eq!(p.look(7, 400, [(115, 400)]), Some((1, 100)));
+    assert_eq!(p.look(7, 500, [(120, 500)]), Some((0, 50)));
+}
+
+/// A cell read short of an earlier one, by an edge with an older clock, is no stall and loses none. Mutant `psi-seen-goes-back`.
+#[test]
+fn short_read_is_no_stall() {
+    let mut p = Poll::<1>::new();
+    p.look(7, 0, [(500, 500)]);
+    assert_eq!(p.look(7, 100, [(490, 490)]), None);
+    assert_eq!(p.look(7, 300, [(510, 510)]), None, "10 since the largest read, not 20");
+    assert_eq!(p.look(7, 400, [(530, 530)]), Some((1, 200)));
 }
 
 #[test]
 fn new_key_starts_from_now() {
-    let mut tr = Tracker::new();
-    let at = |some, busy| Sample { some, run: 0, busy };
-    tr.look(1, at(0, 0), &MARKS);
-    assert_eq!(tr.look(1, at(900, 1000), &MARKS), Some((2, 900)));
-    assert_eq!(tr.look(2, at(10, 20), &MARKS), None, "another Domain in the slot is not the old one's level");
-    assert_eq!(tr.look(2, at(10, 120), &MARKS), None);
-    tr.forget();
-    assert_eq!(tr.look(2, at(500, 1000), &MARKS), None);
+    let mut p = Poll::<1>::new();
+    p.look(1, 0, [(0, 0)]);
+    assert_eq!(p.look(1, 1_000, [(900, 1_000)]), Some((2, 900)));
+    assert_eq!(p.look(2, 1_100, [(10, 20)]), None, "another Domain in the slot is not the old one's level");
+    assert_eq!(p.look(2, 1_200, [(10, 120)]), None);
+    assert_eq!(p.look(2, 1_300, [(60, 220)]), Some((2, 500)), "counted from its own first look");
+    p.tr.forget();
+    assert_eq!(p.look(2, 2_300, [(900, 1_000)]), None);
 }
 
 #[test]
@@ -377,14 +420,14 @@ fn birth_clears_the_pressure() {
     let create = &create[..create.find("PoolGuard::acquire()").expect("the slot is claimed")];
     assert!(create.contains("crate::domain::create_child_with(p, psi_reset)"));
     let t = T::new();
-    let mut poll = Tracker::new();
-    let marks = Marks { warn: 1, crit: 400, hyst: 0 };
+    let mut poll = Poll::<2>::new();
+    let mut look = |key, now| poll.tr.look(key, now, &t.cpu.each_ref().map(|c| c.read(1, now)), &mut poll.seen, &MARKS);
     t.ready(1, 0);
     t.unready(1, 5_000);
-    assert_eq!(poll.look(7, t.sample(1, 5_000), &marks), None);
+    assert_eq!(look(7, 5_000), None);
     t.reset(1);
-    assert_eq!(poll.look(8, t.sample(1, 5_000), &marks), None, "the baseline of the new Domain");
+    assert_eq!(look(8, 5_000), None, "the baseline of the new Domain");
     t.ready(1, 5_000);
     t.unready(1, 5_100);
-    assert_eq!(poll.look(8, t.sample(1, 5_100), &marks), Some((2, 1_000)), "its first stalled window");
+    assert_eq!(look(8, 5_100), Some((2, 1_000)), "its first stalled window");
 }

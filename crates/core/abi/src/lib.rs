@@ -112,7 +112,7 @@ pub mod version;
 ///  * **The vDSO.** The kernel publishes [`ABI_VERSION`] at
 ///    `vdso::VDSO_ABI_VERSION_OFFSET`; `libsys::abi_matches` asks it to serve
 ///    the version the program was built against.
-pub const ABI: version::Version = version::Version::new(1, 7);
+pub const ABI: version::Version = version::Version::new(1, 8);
 /// [`ABI`] as the word the ELF note, the vDSO page and a
 /// package's `abi` carry ([`version::Version::to_word`]).
 pub const ABI_VERSION: u32 = ABI.to_word();

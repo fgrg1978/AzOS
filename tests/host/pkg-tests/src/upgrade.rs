@@ -6,7 +6,7 @@ use super::service::{Fake, MemVol, Rig, SOURCE_ROWS};
 use super::*;
 use azos_decision::{Rule, Verdict};
 use azos_packages::{id_words, name_words, standing, step, step_name, step_of, status, FetchErr, Packages};
-use azos_pkg::index::Version;
+use azos_pkg::index::{IndexWhy, UpgradeWhy, Version};
 
 fn other() -> SigningKey {
     SigningKey::from_bytes(&[0xC3; 32])
@@ -162,7 +162,7 @@ fn upgrade_installs_the_newer_version_in_place_of_the_staged_one() {
     assert!(j.iter().all(|p| p.verdict != Verdict::Deny as u8), "nothing is removed by the installer");
     assert_eq!(row_facts(&mut r, 0), [status(step::ROW, standing::CURRENT | standing::FLOOR_MET | ALL), v("1.3.0"), v("1.3.0"), v("1.2.0")]);
     let again = r.service_with(repo(7, &offered, Some("1.2.0"), &author())).upgrade(name_words(NAME.as_bytes()).unwrap());
-    assert_eq!((step_of(again[0]), again[0] & 0xFF_FFFF), (23, 12), "the upgrade is not confirmed yet: {}", step_name(again[0]));
+    assert_eq!(again[0], Refusal::Upgrade(UpgradeWhy::Pending).code(), "the upgrade is not confirmed yet: {}", step_name(again[0]));
 }
 
 /// Build and signer pinning still apply when `pkg-floor-canary` bypasses the floor check.
@@ -218,7 +218,7 @@ fn upgrade_without_a_report_or_for_a_package_that_is_not_staged_is_refused() {
     let offered = pkg("1.3.0");
     r.service_with(repo(7, &offered, None, &author())).refresh();
     let reply = r.service().upgrade(name_words(b"nothing-here").unwrap());
-    assert_eq!((step_of(reply[0]), reply[0] & 0xFF_FFFF), (23, 1), "{}", step_name(reply[0]));
+    assert_eq!(reply[0], Refusal::Upgrade(UpgradeWhy::NotInstalled).code(), "{}", step_name(reply[0]));
     // The package goes away between the report and the upgrade.
     let id = azos_pkg::Package::parse(&pkg("1.0.0")).unwrap().id();
     assert_eq!(r.service().remove(id_words(&id))[0], 0);
@@ -292,6 +292,19 @@ fn each_signer_keeps_its_own_index_and_its_own_serial() {
     assert_eq!(r.service_with(repo(8, &offered, Some("1.2.0"), &author())).refresh()[..2], [0, 8]);
     let reply = r.service_with(repo(5, &offered, Some("1.2.0"), &author())).refresh();
     assert_eq!((step_of(reply[0]), reply[0] & 0xFF_FFFF), (22, 16), "{}", step_name(reply[0]));
+}
+
+/// A slot that holds another signer's index is not written over: that index guards its own signer's serial.
+#[test]
+fn taken_index_slot_is_refused() {
+    let mut r = rig_with("1.0.0");
+    let offered = pkg("1.3.0");
+    let theirs = build_index(&index_body(3, &[Offer::of(&offered, "ACMEV.PKG", None)]), &other());
+    r.vol.borrow_mut().files.insert(slot_path(&author()), theirs.clone());
+    let reply = r.service_with(repo(7, &offered, None, &author())).refresh();
+    assert_eq!(reply[0], Refusal::Index(IndexWhy::SlotTaken).code(), "{}", step_name(reply[0]));
+    assert_eq!(r.vol.borrow().files[&slot_path(&author())[..]], theirs);
+    assert_eq!(journal_tail(&r, 1)[0].1, Verdict::Refuse as u8, "the refusal is on record");
 }
 
 /// An equal serial must have an identical index body; an exact replay is accepted.

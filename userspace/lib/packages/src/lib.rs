@@ -431,6 +431,35 @@ pub const WARRANT_KEYS: [&str; 6] = [
     "partition in use by another", "CPU weight past a package's", "kernel memory past the signer's",
 ];
 
+/// Which part of the volume failed, by [`io`] detail minus one.
+pub const IO_REASONS: [&str; 9] = [
+    "the package could not be read from the program that sent it", "no package volume mounted at /pkg",
+    "volume: the file could not be written", "volume: the journal could not be written",
+    "volume: the package could not be removed", "volume: a stored index could not be read",
+    "volume: the record of upgrades could not be read or written", "volume: the packages could not be listed",
+    "volume: an installed package could not be read",
+];
+
+/// Why the boot refused a package over the volume, by the detail of `azos_pkg`'s step 21.
+pub const BOOT_VOLUME_REASONS: [&str; 7] = [
+    "volume: more packages than this device takes", "volume: a file not named after its package",
+    "volume: the package is there twice", "volume: its program belongs to another package",
+    "volume: the package volume did not open", "volume: packages are missing since the last confirmed boot",
+    "volume: its trial failed and it could not be taken out",
+];
+
+/// Why there is no signed topology to admit against, by the step of `SignedRefusal::code`; 0 is a missing file.
+pub const TOPOLOGY_REASONS: [&str; 16] = [
+    "no signed topology: a file of it is missing", "no signed topology: incomplete",
+    "no signed topology: a file is too large", "no signed topology: its signature does not verify",
+    "no signed topology: it does not parse", "no signed topology: not admitted", "no signed topology: huge pages",
+    "no signed topology: its schedule is another's", "no signed topology: signed for another device",
+    "no signed topology: older than the last one", "no signed topology: names no device",
+    "no signed topology: this device has no identity", "no signed topology: partitions",
+    "no signed topology: boot volume", "no signed topology: device tree",
+    "no signed topology: its counter could not be read",
+];
+
 /// The names of the steps of a status word, by step number: 1..=30 are
 /// `azos_pkg::Refusal::code`'s, 32.. the installer's [`step`]s. Empty where no
 /// step has the number.
@@ -444,15 +473,16 @@ pub fn step_name(status: u64) -> &'static str {
     ];
     let detail = ((status & 0xFF_FFFF) as usize).wrapping_sub(1);
     match step_of(status) {
+        3 if detail == 0 => "no signer (this device's topology names nobody whose packages it takes)",
         13 => WARRANT_KEYS.get(0xFFF - (status & 0xFFF) as usize).copied().unwrap_or("warrants"),
+        21 => BOOT_VOLUME_REASONS.get(detail).copied().unwrap_or("volume"),
         22 => INDEX_REASONS.get(detail).copied().unwrap_or("repository index"),
         23 => UPGRADE_REASONS.get(detail).copied().unwrap_or("upgrade"),
         n if n < PACKAGE.len() => PACKAGE[n],
-        32 => "no signed topology",
+        32 => TOPOLOGY_REASONS.get((status & 0xFF_FFFF) as usize).copied().unwrap_or("no signed topology"),
         33 => "already staged",
         34 => "no room",
-        35 if status & 0xFF_FFFF == io::NO_STAGE_DIR => "no package volume mounted at /pkg",
-        35 => "volume",
+        35 => IO_REASONS.get(detail).copied().unwrap_or("volume"),
         36 => "not staged",
         37 => "no boot record",
         40 => "no index report (run refresh first)",

@@ -6,6 +6,7 @@
 use crate::file_ops::file_ops;
 use crate::exec_bounce::ExecBuf;
 use crate::handlers::{EXEC_MAX_BYTES, STREAM_MAX_BYTES};
+use azos_abi::error::Status;
 use azos_abi::ushell::{Role, RoleEntry};
 #[cfg(feature = "personality-linux")]
 use crate::row_seed::Kept;
@@ -42,7 +43,7 @@ pub fn spawn_path_hooked(path: &[u8], before_release: &mut dyn FnMut(u32)) -> i6
         SpawnEx::Started(tid) => tid as i64,
         SpawnEx::Failed(rc) => rc,
         SpawnEx::Aborted => azos_abi::error::Status::NoMemory.to_syscall_ret(),
-        SpawnEx::Refused => -1,
+        SpawnEx::Refused => Status::Refused.to_syscall_ret(),
     }
 }
 
@@ -81,7 +82,7 @@ pub(crate) fn read_image(ops: &dyn crate::file_ops::FileOps, path: &[u8], slot: 
     }
     let stamp = ops.content_stamp(path).filter(|s| s.size == size as u64);
     file.fd = ops.open_at(crate::file_ops::ROOT_DIR, path, azos_abi::fs::OpenFlags::READ) as i32;
-    if file.fd < 0 { return Err(-1); }
+    if file.fd < 0 { return Err(crate::image_cache::NOTHING_READ); }
     let first = file.read_full(ops, 0, &mut buf[..HEAD_BYTES]);
     let head = azos_sched::process::image_head_len(&buf[..first], size, HEAD_MAX_BYTES).max(HEAD_BYTES);
     let (hdr, chunk) = buf.split_at_mut(head);
@@ -186,8 +187,8 @@ pub fn spawn_path_ex(
     authorize: &mut dyn FnMut(&str, &[u8; 32]) -> bool,
     before_release: &mut dyn FnMut(&mut azos_sched::spawn::SpawnPrepared) -> bool,
 ) -> SpawnEx {
-    if path.is_empty() { return SpawnEx::Failed(-1); }
-    let ops = match file_ops() { Some(o) => o, None => return SpawnEx::Failed(-1) };
+    if path.is_empty() { return SpawnEx::Failed(Status::Invalid.to_syscall_ret()); }
+    let ops = match file_ops() { Some(o) => o, None => return SpawnEx::Failed(Status::Unsupported.to_syscall_ret()) };
     let t_entry = census::now();
     let mut cs = census::Local::default();
 
@@ -200,7 +201,7 @@ pub fn spawn_path_ex(
         let mut src = match stamp.as_ref().and_then(crate::image_cache::frames_for) {
             Some(pin) => Source::Kept(pin),
             None => {
-                let Some(mut buf) = crate::exec_bounce::exec_bounce() else { return SpawnEx::Failed(-1) };
+                let Some(mut buf) = crate::exec_bounce::exec_bounce() else { return SpawnEx::Failed(Status::NoMemory.to_syscall_ret()) };
                 match read_image(ops, path, &mut buf) {
                     Ok(i) => Source::Read(i, buf),
                     Err(e) => return SpawnEx::Failed(e),
@@ -310,7 +311,7 @@ pub fn spawn_path_ex(
         // Preserve a single-hart row's pin even if its reservation later loses admission.
         let pin = match sched {
             crate::topo_sched::TopoSched::Apply { rt: Some(r), .. } => azos_sched::rt_core::sole_hart_pin(r.cpu_mask),
-            _ => -1,
+            _ => azos_sched::rt_core::sole_hart_pin(0),
         };
         let t_elf = census::now();
         cs.add(census::POLICY, t_policy, t_elf);
@@ -437,7 +438,7 @@ pub fn spawn_path_ex(
         azos_sched::scheduler::row_note_start(row as u16 + 1, azos_time::now());
     }
     if !azos_sched::spawn::spawn_release(child) {
-        return SpawnEx::Failed(-1);
+        return SpawnEx::Failed(Status::Refused.to_syscall_ret());
     }
     let t_p = census::now();
     match seeded {
@@ -589,6 +590,6 @@ pub fn refusal(e: SpawnError) -> i64 {
         SpawnError::OverBudget => azos_abi::error::Status::Quota.to_syscall_ret(),
         SpawnError::Abi | SpawnError::OldBuild => azos_abi::error::Status::AbiVersion.to_syscall_ret(),
         SpawnError::Isa => azos_abi::error::Status::IsaFeature.to_syscall_ret(),
-        _ => -1,
+        _ => Status::Refused.to_syscall_ret(),
     }
 }

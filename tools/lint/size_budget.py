@@ -25,7 +25,7 @@ stale: the gain is locked in by updating, so it cannot silently come back.
   size_budget.py --report LABEL=ELF ...              current sizes and deltas
   size_budget.py --diff OLD.elf NEW.elf              the symbols that grew most, per group (TOP: how many, 20)
   size_budget.py --memory [LABEL=ELF[,CONFIG] ...]   static memory report (below)
-  size_budget.py --programs ISA [--update [--reason TEXT]] ELF...  the ring-3 programs (below)
+  size_budget.py --programs ISA [--config FILE] [--update [--reason TEXT]] ELF...  the ring-3 programs (below)
   size_budget.py --self-test                         the tool's own canaries
 
 --programs: what each ring-3 program takes before it runs an instruction, against
@@ -35,6 +35,11 @@ with none, fails; so does one well under it, until `--update` records the lower
 number. `--update` never raises one without `--reason`. A static over 64 KiB
 fails without a line that says why it is one. A recorded program that is not
 among the ELFs fails too, so the check cannot shrink unseen.
+
+A preset may size a program's tables (a server has 4096 tasks). FILE, the .config the ELFs were built
+from, says which lines hold them: the plain ISA lines for the generic preset, the ISA/PRESET lines for
+another one. Those exist for the programs whose tables the preset sizes; the answer counts the others.
+A preset with no line fails, and so does a program that has one on another ISA and none on this.
 
 --memory: static memory of kernel ELFs: sections, image end, per-subsystem
 (crate) totals, the large static buffers, and what is left of a 16 / 64 MiB
@@ -534,6 +539,7 @@ PROGRAMS_HEADER = (
     "# also raises one, and is kept in its line.\n"
     "# static\tprogram\tsymbol\twhy it is over 64 KiB and static\n"
     "# isa\tprogram\tzeroed bytes\t4 KiB pages[\twhy it was raised]\n"
+    "# isa/preset\tprogram\tzeroed bytes\t4 KiB pages\twhy the preset has a number of its own\n"
 )
 
 
@@ -573,8 +579,28 @@ def measure_programs(elfs):
     return out
 
 
+def cell_ok(c):
+    isa, slash, preset = c[0].partition("/")
+    return isa in ISAS and (not slash or bool(re.fullmatch("[a-z][a-z0-9_]*", preset) and "".join(c[4:]).strip()))
+
+
+def cell_of(isa, config):
+    """The lines that hold the programs of `config`: `isa`, or `isa/preset`."""
+    with open(config, encoding="utf-8") as f:
+        presets = re.findall(r"^CONFIG_PRESET_(\w+)=y$", f.read(), re.M)
+    if len(presets) != 1:
+        raise SystemExit(f"size_budget: {config}: {len(presets)} presets chosen, want one")
+    return isa if presets[0] == "GENERIC" else f"{isa}/{presets[0].lower()}"
+
+
+def own_numbers(sizes, cell):
+    """{program: why} of the programs with a line for the cell's preset, on any ISA."""
+    preset = cell.partition("/")[2]
+    return {p: why for (c, p), (_, _, why) in sorted(sizes.items()) if preset and c.partition("/")[2] == preset}
+
+
 def read_programs(path):
-    """-> ({(isa, program): (zeroed, pages, reason or "")}, {(program, symbol): reason})."""
+    """-> ({(isa[/preset], program): (zeroed, pages, reason or "")}, {(program, symbol): reason})."""
     sizes, statics = {}, {}
     with open(path, encoding="utf-8") as f:
         for no, line in enumerate(f, 1):
@@ -584,7 +610,7 @@ def read_programs(path):
             c = line.split("\t")
             if c[0] == "static" and len(c) == 4 and all(x.strip() for x in c):
                 table, key, value = statics, (c[1], c[2]), c[3]
-            elif c[0] in ISAS and len(c) in (4, 5) and c[2].isdigit() and c[3].isdigit():
+            elif cell_ok(c) and len(c) in (4, 5) and c[2].isdigit() and c[3].isdigit():
                 table, key, value = sizes, (c[0], c[1]), (int(c[2]), int(c[3]), c[4] if len(c) == 5 else "")
             else:
                 raise SystemExit(f"{path}:{no}: want static, program, symbol, reason or isa, program, bytes, pages: {line!r}")
@@ -641,7 +667,7 @@ def update_programs(sizes, isa, cur, reason):
     for name, (zeroed, pages, _) in sorted(cur.items()):
         rec = sizes.get((isa, name))
         if rec is None:
-            sizes[isa, name] = (zeroed, pages, "")
+            sizes[isa, name] = (zeroed, pages, own_numbers(sizes, isa).get(name, ""))
         elif not over((zeroed, pages), rec):
             sizes[isa, name] = (min(zeroed, rec[0]), min(pages, rec[1]), rec[2])
         elif reason:
@@ -660,10 +686,24 @@ def programs(root, args):
             i = args.index("--reason")
             reason = " ".join(" ".join(args[i + 1:i + 2]).split())
             del args[i:i + 2]
-    if isa not in ISAS or not args or any(a.startswith("-") for a in args) or reason == "":
+    config = None
+    if "--config" in args:
+        i = args.index("--config")
+        config = "".join(args[i + 1:i + 2])
+        del args[i:i + 2]
+    if isa not in ISAS or config == "" or not args or any(a.startswith("-") for a in args) or reason == "":
         raise SystemExit(__doc__)
     path = os.path.join(root, PROGRAMS)
     sizes, statics = read_programs(path) if os.path.isfile(path) else ({}, {})
+    isa, others = cell_of(isa, config) if config else isa, ""
+    if "/" in isa:
+        own = own_numbers(sizes, isa)
+        if not own:
+            print(f"FAIL (program memory): no program has a number for {isa}")
+            return 1
+        held = [e for e in args if os.path.splitext(os.path.basename(e))[0] in own]
+        others = f"; {len(args) - len(held)} without a number of their own"
+        args = held
     cur = measure_programs(args)
     if update:
         kept = update_programs(sizes, isa, cur, reason)
@@ -676,7 +716,7 @@ def programs(root, args):
         print("FAIL (program memory): " + m)
     if not bad:
         print(f"program memory ok: {isa}, {len(cur)} programs, {sum(z for z, _, _ in cur.values())} B zeroed,"
-              f" {sum(p for _, p, _ in cur.values())} pages")
+              f" {sum(p for _, p, _ in cur.values())} pages{others}")
     return 1 if bad else 0
 
 
@@ -752,7 +792,38 @@ def self_test_programs(eq):
         other = os.path.join(root, "other.elf")
         put(other, small)
         red("a recorded program left out", "not among the programs given", other)
-        for row in ("static\tsvc\tLARGE\t \n", "mips\tsvc\t1\t1\n", "aarch64\tsvc\tx\t1\n", "aarch64\tsvc\t1\t1\n" * 2):
+
+        cfg = os.path.join(root, "cell.config")
+
+        def preset(*names):
+            with open(cfg, "w") as f:
+                f.write("".join(f"CONFIG_PRESET_{n}=y\n" for n in names) + "# CONFIG_PRESET_ROBOT is not set\n")
+
+        preset("GENERIC")
+        eq("the generic preset has the plain lines", says("--config", cfg, elf)[0], 0)
+        preset("SERVER")
+        put(elf, large)
+        red("a preset without a line", "no program has a number for aarch64/server", "--config", cfg, elf)
+        with open(table, "a") as f:
+            f.write("static\tsvc\tLARGE\tthe test needs one\nx86_64/server\tsvc\t1056768\t260\t4096 tasks\n")
+        red("a preset's line on another ISA only", "no number recorded for aarch64/server", "--config", cfg, elf, other)
+        eq("the first number of an ISA", says("--config", cfg, "--update", elf, other)[0], 0)
+        eq("the preset's number and why, the generic one as it was",
+           {k: v for k, v in read_programs(table)[0].items() if k[0] != "x86_64/server"},
+           {("aarch64", "svc"): (8192, 3, "a table"), ("aarch64/server", "svc"): (1056768, 260, "4096 tasks")})
+        eq("only the program with a number is held", [w in says("--config", cfg, elf, other)[1] for w in
+                                                     ("aarch64/server, 1 programs", "; 1 without a number of their own")], [True, True])
+        red("a held program left out", "not among the programs given", "--config", cfg, other)
+        put(elf, [("SMALL", 8192), ("LARGE", 1 << 21)])
+        red("a preset's program that grew", "grew from 1056768 B", "--config", cfg, elf)
+        red("no raise in a preset without a reason", "not raised", "--config", cfg, "--update", elf)
+        preset("SERVER", "ROBOT")
+        try:
+            says("--config", cfg, elf)
+            eq("two presets", "taken", "refused")
+        except SystemExit:
+            pass
+        for row in ("aarch64/server\tsvc\t1\t1\n", "aarch64/\tsvc\t1\t1\twhy\n", "static\tsvc\tLARGE\t \n", "mips\tsvc\t1\t1\n", "aarch64\tsvc\tx\t1\n", "aarch64\tsvc\t1\t1\n" * 2):
             with open(table, "w") as f:
                 f.write(row)
             try:

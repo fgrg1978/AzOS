@@ -8,7 +8,30 @@
 
 use crate::*;
 
+/// `canary=energy-topology-model`: what a signed SCHED.TOML of a machine with three small CPUs and three big ones says.
+const SIX_CPU_MODEL: &[u8] = br#"
+[energy]
+mode = "performance"
+
+[energy.domain.little]
+cpus = 7
+opps = [
+  { freq_khz = 400000, capacity = 160, power_mw = 30 },
+  { freq_khz = 1200000, capacity = 480, power_mw = 190 },
+]
+
+[energy.domain.big]
+cpus = 56
+opps = [
+  { freq_khz = 1000000, capacity = 512, power_mw = 300 },
+  { freq_khz = 2000000, capacity = 1024, power_mw = 1100 },
+]
+"#;
+
 fn topology_spec() -> azos_energy::EnergySpec {
+    if canary!("energy-topology-model") {
+        return azos_topology::parser::parse_energy(SIX_CPU_MODEL).unwrap_or(azos_energy::EnergySpec::DEFAULT);
+    }
     azos_topology::get()
         .map(|t| *t.energy())
         .filter(|_| !cfg!(feature = "energy-model-canary"))

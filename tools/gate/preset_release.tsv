@@ -14,11 +14,11 @@ desktop	x86_64	play a sound	preset	release: sound played to the host (desktop x8
 desktop	x86_64	use a USB stick	preset	release: a USB stick read (desktop x86_64)	no [usb.*] row names it, so the person allows it at the prompt with the passphrase; its neighbours refuse it and leave it for later
 desktop	x86_64	get the network by itself	other	net: first lease at boot (x86_64)	DHCP
 desktop	x86_64	look a name up	preset	release: a name looked up (desktop x86_64)	tools/gate/dns_peer.py is the network
-desktop	x86_64	install a package	gap	-	the package rows need their signed repository and keys on the preset's volume (pkgup_volume); not written for the preset
+desktop	x86_64	install a package	other	x86_64: azpkg outdated and upgrade	the gate's cell with the package volume and its signed repository (test keys)
 desktop	x86_64	update the system	other	x86_64: OTA update, B confirmed	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
 desktop	x86_64	go back from a bad update	other	x86_64: OTA bad update rolls back	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
 desktop	x86_64	power off without losing a file	preset	release: power-off keeps a written file (desktop x86_64)	the file is the account the first boot made: a person at this locked console writes nothing else to the volume
-desktop	x86_64	remove a package	gap	-	the signed repository fixture (pkgup_volume) builds riscv64 and aarch64 volumes only; the x86_64 volume has no package partition written for it
+desktop	x86_64	remove a package	other	x86_64: package removed from the shell	the gate's cell with the package volume and its signed repository (test keys); `azpkg remove ID`, and the next boot starts nothing of it
 desktop	x86_64	come back after a crash	preset	release: back after a power cut (desktop x86_64)	a power cut, not a kernel panic: nothing in the shell panics the kernel
 desktop	aarch64	install on an empty disk	other	install: the system on an empty disk (aarch64)	QEMU loads the kernel; no firmware reads the new disk
 desktop	aarch64	start from the machine's firmware	other	aarch64: UEFI boot (ACPI)	-
@@ -49,13 +49,13 @@ server	x86_64	read the logs	other	x86_64: records read back from logd	the files 
 server	x86_64	share the CPU between programs	other	ktest domain share (x86)	a kernel test: two Domains get the same CPU whatever the number of their tasks
 server	x86_64	limit the memory of a program	preset	release: a program held to a memory limit (server x86_64)	`limit --mem 64K hold 1M`: the program asks for more than its limit and is refused
 server	x86_64	reboot	preset	release: reboot keeps a written file (server x86_64)	QEMU ends at the reset and boots the same volume again; the file is the account the first boot made: a person at this locked console writes nothing else to the volume
-server	x86_64	get the network by itself	other	net: first lease at boot (x86_64)	DHCP
+server	x86_64	get the network by itself	preset	net: a lease with no dhcp line (server x86_64)	DHCP: its CONFIG.INI says nothing of it
 server	x86_64	look a name up	other	release: a name looked up (desktop x86_64)	the desktop preset
-server	x86_64	install a package	gap	-	the package rows need their signed repository and keys on the preset's volume (pkgup_volume); not written for the preset
+server	x86_64	install a package	other	x86_64: azpkg outdated and upgrade	the gate's cell with the package volume and its signed repository (test keys)
 server	x86_64	update the system	other	x86_64: OTA update, B confirmed	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
 server	x86_64	go back from a bad update	other	x86_64: OTA bad update rolls back	microvm with the gate's cell, written in w/l3-floor-rows (1bb534cf63)
 server	x86_64	power off without losing a file	other	release: power-off keeps a written file (desktop x86_64)	the desktop preset; the file is the account the first boot made: a person at this locked console writes nothing else to the volume
-server	x86_64	remove a package	gap	-	the signed repository fixture (pkgup_volume) builds riscv64 and aarch64 volumes only; the x86_64 volume has no package partition written for it
+server	x86_64	remove a package	preset	release: a package removed over SSH (server x86_64)	over SSH by `azpkg remove ID`, with the passphrase and not without it; that the next boot starts nothing of it: `x86_64: package removed from the shell`
 server	x86_64	come back after a crash	other	release: back after a power cut (desktop x86_64)	the desktop preset; a power cut, not a kernel panic: nothing in the shell panics the kernel
 server	aarch64	install on an empty disk	other	install: the system on an empty disk (aarch64)	QEMU loads the kernel; no firmware reads the new disk
 server	aarch64	start from the machine's firmware	other	aarch64: UEFI boot (ACPI)	-
@@ -69,11 +69,11 @@ server	aarch64	read the logs	other	aarch64: records read back from logd	the file
 server	aarch64	share the CPU between programs	other	ktest domain share (arm)	a kernel test: two Domains get the same CPU whatever the number of their tasks
 server	aarch64	limit the memory of a program	preset	release: a program held to a memory limit (server aarch64)	`limit --mem 64K hold 1M`: the program asks for more than its limit and is refused
 server	aarch64	reboot	other	sh: reboot keeps a written file (arm)	-
-server	aarch64	get the network by itself	other	net: first lease at boot (aarch64)	DHCP
+server	aarch64	get the network by itself	preset	net: a lease with no dhcp line (server aarch64)	DHCP: its CONFIG.INI says nothing of it
 server	aarch64	look a name up	other	release: a name looked up (desktop aarch64)	the desktop preset
 server	aarch64	install a package	other	aarch64: azpkg outdated and upgrade	-
 server	aarch64	update the system	other	aarch64: OTA bundle over the network, B confirmed	-
 server	aarch64	go back from a bad update	other	aarch64: OTA bad update rolls back	-
 server	aarch64	power off without losing a file	other	sh: power-off keeps a written file (arm)	-
-server	aarch64	remove a package	other	aarch64: package removed from the shell	the gate's cell with the package volume and its signed repository (test keys); `azpkg remove ID`, and the next boot starts nothing of it
+server	aarch64	remove a package	preset	release: a package removed over SSH (server aarch64)	over SSH by `azpkg remove ID`, with the passphrase and not without it; that the next boot starts nothing of it: `aarch64: package removed from the shell`
 server	aarch64	come back after a crash	other	release: back after a power cut (desktop aarch64)	the desktop preset; a power cut, not a kernel panic: nothing in the shell panics the kernel

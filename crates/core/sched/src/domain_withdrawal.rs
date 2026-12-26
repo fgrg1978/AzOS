@@ -18,7 +18,7 @@ pub enum Withdrawal {
 }
 
 /// The slot `key` had, while no other Domain took it.
-fn slot(key: Key) -> Option<&'static Domain> {
+pub(super) fn slot(key: Key) -> Option<&'static Domain> {
     let d = DOMAINS.get(index(key))?;
     (key != NONE && d.gen.load(Ordering::Acquire) == gen_of(key)).then_some(d)
 }

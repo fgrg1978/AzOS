@@ -1417,8 +1417,8 @@ pub(crate) const FIRMWARE_ERRORS: Option<crate::boot::pci_errors::Firmware> = So
     answers: crate::entry::x86_64::ext::acpi_service::error_answers,
 });
 
-/// Every address that is no device's: memory, by the memory map, the platform's own register blocks, by the ACPI tables, and
-/// what the map keeps and is no memory. `false`: a table or the map was not read whole.
+/// Every address that is no device's: memory, by the memory map, the platform's own register blocks, by the ACPI tables, the
+/// loader's screen, and what the map keeps and is no memory. `false`: a table or the map was not read whole.
 fn firmware_windows(f: &mut dyn FnMut(azos_drv_bus::hwbus::WindowRefusal, u64, u64)) -> bool {
     use azos_arch::firmware::acpi::CoreBlock;
     use azos_arch::firmware::bootinfo;
@@ -1438,6 +1438,14 @@ fn firmware_windows(f: &mut dyn FnMut(azos_drv_bus::hwbus::WindowRefusal, u64, u
     #[cfg(feature = "pci")]
     if let Some((base, _)) = pci_ecam_bus0() {
         f(Why::PciHost, base as u64, 256 << 20);
+    }
+    #[cfg(feature = "x86-limine")]
+    if let Some(s) = crate::entry::x86_64::ext::limine::framebuffer() {
+        f(Why::Screen, s.phys, s.bytes());
+    }
+    #[cfg(feature = "x86-efi")]
+    if let Some(s) = p.efi.map(|e| e.gop).filter(|s| s.base != 0) {
+        f(Why::Screen, s.base, u64::from(s.pitch) * u64::from(s.height));
     }
     whole && p.memmap_dropped == 0 && !p.memmap().is_empty()
 }

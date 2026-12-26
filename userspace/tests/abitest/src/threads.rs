@@ -455,13 +455,19 @@ static PI_SEEN: AtomicU64 = AtomicU64::new(0);
 
 static PI_HELD: sys::pi::PiLock = sys::pi::PiLock::new();
 
-/// A thread learns its PI name; with `arg` 1 it tries [`PI_HELD`], which the
+/// Taken by a thread that ends without letting it go.
+static PI_LEFT: sys::pi::PiLock = sys::pi::PiLock::new();
+
+/// A thread learns its PI name; with `arg` 2 it ends holding [`PI_LEFT`]; with `arg` 1 it tries [`PI_HELD`], which the
 /// main thread holds, and tries to let it go.
 extern "C" fn x_pi(_z: u64, _stack: u64, arg: u64) -> ! {
     let code = |r: Result<(), sys::Status>| r.map_or_else(|e| e as u64, |()| 0);
     match sys::pi::PiSelf::learn() {
         Ok(me) => {
             PI_NAME.store(me.name(), AO::Release);
+            if arg == 2 {
+                let _ = PI_LEFT.lock(me);
+            }
             if arg == 1 {
                 let tried = code(PI_HELD.try_lock(me));
                 let freed = code(PI_HELD.unlock(me));
@@ -478,8 +484,8 @@ extern "C" fn x_pi(_z: u64, _stack: u64, arg: u64) -> ! {
 /// the owner's and makes no call; another thread's trylock of a held word is
 /// `Again` and its unlock `NotOwner`; a name of a thread that ended, after its
 /// slot was taken again, boosts nobody and its word is taken over with
-/// `OWNER_DIED`; a forged one boosts nobody (`CapStale`); a foreign name is the
-/// caller's own.
+/// `OWNER_DIED`; a forged one boosts nobody (`CapStale`); a dead owner's lock is a lock again
+/// only once repaired; a foreign name is the caller's own.
 ///
 /// Canary (gate row): `pi-name-no-generation-canary` takes the stale name as
 /// the slot's new thread, which the trylock finds held (`Again`), so the stale
@@ -526,6 +532,16 @@ fn check_pi_names() {
     report(b"pi lock: a stale name boosts nobody (the ended owner's word is taken over, OWNER_DIED)", again_started && stale_ok, stale_rc);
     let (forged, _) = pi_trylock_word(0x3FFF_FFE1);
     report(b"pi lock: a forged name boosts nobody (CapStale)", forged == -(sys::Status::CapStale as isize), forged);
+
+    let left_by_the_dead = || {
+        T_CTID[1].store(u32::MAX, AO::Release);
+        t_start(x_pi, 1, 2) > 0 && t_join(1) && PI_LEFT.lock(me).is_ok() && PI_LEFT.owner_died()
+    };
+    let repaired = left_by_the_dead() && PI_LEFT.mark_consistent(me).is_ok() && PI_LEFT.unlock(me).is_ok() && PI_LEFT.word() == 0;
+    let closed = left_by_the_dead() && PI_LEFT.unlock(me).is_ok();
+    let after = rc(PI_LEFT.lock(me));
+    report(b"pi lock: a dead owner's lock opens again only when repaired (NotRecoverable)",
+           repaired && closed && after == -(sys::Status::NotRecoverable as isize), after);
 
     let named = rc(azos_lx_sys::futex_pi_name(77));
     let fw = AtomicU32::new(0);

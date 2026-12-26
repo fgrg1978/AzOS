@@ -6,7 +6,7 @@
 #![no_std]
 #![forbid(unsafe_code)]
 
-pub const API_LEVEL: u16 = 18;
+pub const API_LEVEL: u16 = 19;
 
 pub mod bus;
 pub mod device;

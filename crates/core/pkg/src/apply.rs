@@ -267,17 +267,19 @@ pub enum Next {
     Confirm,
     /// Still on probation.
     Wait,
-    /// The attempts are spent: restore the snapshot.
+    /// The slot has one attempt left: restore the snapshot, and this boot runs without the package.
     RollBack,
 }
 
 /// `base_prior` and `prior_unconfirmed` are BOOTMETA `boot_count`; `base_good` and `good` are confirmed boots.
-/// `max_attempts` is Kconfig `OTA_MAX_BOOT_ATTEMPTS`.
+/// `max_attempts` is the slot's: the boot that finds that many behind it is in safe mode, so a trial that fails ends one
+/// boot before. A restored volume in a machine that runs nothing would be of no use.
+/// A kernel installed over a slot in safe mode starts `boot_count` at 0: a count below `base_prior` is failed boots of its own.
 #[must_use]
 pub fn trial_next(base_prior: u32, prior_unconfirmed: u32, max_attempts: u32, base_good: u32, good: u32) -> Next {
     if good > base_good {
         Next::Confirm
-    } else if !cfg!(feature = "pkg-trial-canary") && prior_unconfirmed.saturating_sub(base_prior) >= max_attempts {
+    } else if !cfg!(feature = "pkg-trial-canary") && prior_unconfirmed != base_prior && prior_unconfirmed.saturating_add(1) >= max_attempts {
         Next::RollBack
     } else {
         Next::Wait
@@ -289,7 +291,7 @@ pub fn trial_next(base_prior: u32, prior_unconfirmed: u32, max_attempts: u32, ba
 pub enum BootWhy {
     /// Boot admission (deadlines, band, memory) that the package checks cannot see.
     Admission,
-    /// The boots after the package's first spent their attempts unconfirmed.
+    /// The boots of its trial went unconfirmed until the slot had one attempt left.
     Unconfirmed,
     /// The staging volume could not take the package's programs.
     Volume,
@@ -307,6 +309,8 @@ pub enum BootWhy {
     NoVolume,
     /// The volume opened with fewer packages than the last confirmed boot had, and its journal does not say they were removed.
     Fewer,
+    /// Its trial is over and the volume failed the rollback: it is still there.
+    NotUndone,
 }
 
 /// Would binding `images` to `owner` give a program's SHA-256 a second owner,

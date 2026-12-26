@@ -63,7 +63,6 @@ src	crates/core/stdrt/src/start.rs	unix_verb	1
 src	crates/core/sync/src/pi_names.rs	personality_word	1
 src	crates/core/syscall/src/dispatch.rs	personality_word	8
 src	crates/core/syscall/src/domain_cap.rs	personality_word	2
-src	crates/core/syscall/src/file_ops.rs	bare_neg1	9
 src	crates/core/syscall/src/file_ops.rs	unix_verb	1
 src	crates/core/syscall/src/foreign.rs	personality_word	3
 src	crates/core/syscall/src/foreign_fork.rs	personality_word	5
@@ -83,7 +82,6 @@ src	crates/core/topology/src/types.rs	personality_word	2
 src	kernel/src/boot/hwbus.rs	personality_word	2
 src	kernel/src/boot/launch.rs	personality_word	1
 src	kernel/src/boot/sched/task.rs	personality_word	1
-src	kernel/src/boot/seams.rs	bare_neg1	13
 src	kernel/src/boot/seams.rs	unix_verb	1
 src	kernel/src/canary_rt.rs	personality_word	1
 src	kernel/src/drv_supervisor.rs	unix_verb	1
@@ -110,7 +108,6 @@ src	kernel/src/trap/foreign.rs	personality_word	1
 src	crates/core/syscall-api/src/services.rs	unix_verb	1
 src	kernel/src/trap/kernel.rs	personality_word	1
 src	kernel/src/trap/kernel.rs	unix_verb	2
-src	micro/src/kernel.rs	bare_neg1	4
 src	micro/src/kernel.rs	personality_word	1
 src	userspace/bench/latbench/src/main.rs	personality_word	1
 # vsbench keeps the Linux comparison's fork vocabulary and numeric statuses

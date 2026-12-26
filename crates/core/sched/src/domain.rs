@@ -197,6 +197,9 @@ pub struct PressureBind {
 
 #[path = "domain_withdrawal.rs"]
 mod orders;
+#[path = "domain_line.rs"]
+mod line;
+pub use line::{beneath, beneath_at, Beneath, LINE_KEPT};
 pub use orders::{close_out, left_loans, order_on, order_withdrawal, stop_reaches, withdrawal, Withdrawal};
 
 struct Domain {
@@ -482,6 +485,7 @@ pub fn create_child_with(parent: Key, fresh: impl Fn(usize)) -> Option<Key> {
         if !cfg!(feature = "domain-wrap-no-sweep-canary") {
             sweep(slot as u32);
         }
+        line::forget(slot);
         let _g = LIFECYCLE.lock();
         if DOMAINS[slot].wraps.load(Ordering::Relaxed) >= WRAPS_MAX {
             continue;
@@ -569,12 +573,14 @@ fn take_slot(parent: Key, fresh: &impl Fn(usize)) -> Option<Result<Key, usize>> 
         d.loans_left.store(false, Ordering::Release);
         d.parent.store(if p.is_some() { parent } else { NONE }, Ordering::Release);
         d.depth.store(depth, Ordering::Relaxed);
+        let gone = line::start(i, gen, if p.is_some() { parent } else { NONE });
         if let Some(p) = p {
             p.kids.fetch_add(1, Ordering::Relaxed);
         }
         fresh(i);
         d.gen.store(gen, Ordering::Release);
         d.live.store(1, Ordering::Release);
+        line::born(i, gone);
         return Some(Ok(LAYOUT.pack(i as u32, gen)));
     }
     None
@@ -951,7 +957,7 @@ pub fn end_member(key: Key, last: bool, code: i32) {
 }
 
 /// The code kept and the end marked, nobody told yet: whether this call is the one that tells.
-fn record_end(key: Key, last: bool, code: i32) -> bool {
+pub(crate) fn record_end(key: Key, last: bool, code: i32) -> bool {
     let Some(d) = get(key) else { return false };
     let every_exit = cfg!(feature = "death-notice-on-thread-exit-canary");
     if !every_exit && (!last || code_of(d, key).is_some()) {
@@ -964,7 +970,7 @@ fn record_end(key: Key, last: bool, code: i32) -> bool {
     true
 }
 
-fn tell_end(key: Key, code: i32) {
+pub(crate) fn tell_end(key: Key, code: i32) {
     if let Some(f) = DEATH_HOOK.get() {
         f(key, code);
     }

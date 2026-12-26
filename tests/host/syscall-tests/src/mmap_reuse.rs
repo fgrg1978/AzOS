@@ -138,10 +138,23 @@ fn area_never_covers_the_break() {
     assert_eq!(held.len(), (azos_sched::user_mmap_area().1 - BRK as usize) / MAX);
 }
 
-/// With no other address left, a range that waits is handed out early: a program is not refused what it gave back.
+/// The `address-reuse` records since `after`: the verdict and the numbers.
+fn reuse_records(after: u64) -> Vec<(u8, [u64; 3])> {
+    let mut v = Vec::new();
+    azos_decision::for_each(|r| {
+        if r.seq > after && r.rule == azos_decision::Rule::AddressReuse as u8 && r.subject == 1 {
+            v.push((r.verdict, r.n));
+        }
+    });
+    v
+}
+
+/// With no other address left, a range that waits is handed out early or kept, as the build says, and the record tells which.
+/// Mutants `va-early-ignores-level` (in the cell that refuses), `va-early-untold`.
 #[test]
 fn full_space_ends_the_wait() {
     let _g = serial();
+    let start = azos_decision::total();
     new_space(false);
     let hold = |len: usize| sys_mmap(0, len as u64, 0, 0, ANON, 0);
     let first = hold(1 << 20);
@@ -149,9 +162,15 @@ fn full_space_ends_the_wait() {
     for len in [MAX, 1 << 20, PAGE_SIZE] {
         while hold(len) > 0 {}
     }
+    assert!(reuse_records(start).is_empty(), "nothing waited while the space filled");
     unmap(first as usize, 1 << 20);
-    assert_eq!(hold(1 << 20), first);
-    assert_eq!(hold(PAGE_SIZE), -1);
+    let early = azos_limits::MM_VA_EARLY_REUSE;
+    let pages = (1u64 << 20) / PAGE_SIZE as u64;
+    assert_eq!(hold(1 << 20), if early { first } else { azos_abi::error::Status::NoMemory.to_syscall_ret() });
+    let verdict = if early { azos_decision::Verdict::Admit } else { azos_decision::Verdict::Refuse } as u8;
+    assert_eq!(reuse_records(start), [(verdict, [pages, pages, 1])]);
+    assert_eq!(hold(PAGE_SIZE), azos_abi::error::Status::NoMemory.to_syscall_ret());
+    assert_eq!(reuse_records(start).len(), if early { 1 } else { 2 }, "with nothing waiting there is nothing to tell");
 }
 
 /// An unmapped address is not opened again by a change of permission: the range that holds it would be handed out under the page.
@@ -242,7 +261,7 @@ struct Book {
 const UNIT: usize = if LIMIT / 4 > 1 << 20 { LIMIT / 4 } else { 1 << 20 };
 /// Few enough maps that the ready list holds every hole between them, with what waits.
 const MAPS: usize = azos_mm::pager::MAPPINGS_PER_SPACE.saturating_sub(8);
-const NO_ROOM_LEFT: i64 = -1;
+const NO_ROOM_LEFT: i64 = azos_abi::error::Status::NoMemory.to_syscall_ret();
 
 impl Book {
     fn new(linux: bool, seed: u64) -> Book {

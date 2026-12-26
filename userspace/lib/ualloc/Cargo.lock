@@ -9,6 +9,9 @@ version = "0.1.0"
 [[package]]
 name = "azos_abi"
 version = "1.0.0"
+dependencies = [
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "azos_bytepipe"
@@ -103,6 +106,7 @@ name = "azos_rt_core"
 version = "0.1.0"
 dependencies = [
  "azos_abi",
+ "rustc-std-workspace-core",
 ]
 
 [[package]]
@@ -111,6 +115,7 @@ version = "0.1.0"
 dependencies = [
  "azos_libsys",
  "azos_limits",
+ "azos_rt_core",
  "rustc-std-workspace-core",
 ]
 

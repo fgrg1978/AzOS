@@ -543,6 +543,8 @@ pub extern "C" fn kernel_main(boot_hw_id: usize, dtb_ptr: usize) -> ! {
     boot::smp::commit_boot_cpu_facts();
     ARCH_ENTRY.wake_secondaries(num_cpus);
     boot::smp::report_refused_cpus();
+    // The gate compares it with the CPUs of the machine (tools/gate/console_judge.py).
+    kprintln!("[SMP] {} CPU(s) online", azos_sched::smp::NUM_ONLINE_CPUS.load(Ordering::Acquire));
 
     // The boot hart's timer interrupt stays off until the end of kernel_main
     // (see there); the other harts are already running tasks.

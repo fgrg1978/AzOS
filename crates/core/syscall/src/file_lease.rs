@@ -16,18 +16,18 @@ use crate::file_map::MAX_PIECES;
 /// Mappings one group lists, each a cache object and its address: two full maps of a file at least.
 const GROUP_OBJS: usize = 2 * MAX_PIECES;
 
-/// Groups system-wide: one per (process, file capability) with a mapping, shared or private, so it is sized by mappings and not by cache objects.
-const MAX_GROUPS: usize = 1 << INDEX_BITS;
-/// Groups one Domain may own: a quarter of its capability table, since each takes a lease slot there.
-const GROUPS_PER_DOMAIN: usize = azos_limits::MAX_CAPS_PER_TASK / 4;
+/// Groups system-wide (Kconfig `FILE_LEASE_GROUPS`): one per (process, file capability) with a mapping, shared or private, so it is sized by mappings and not by cache objects.
+const MAX_GROUPS: usize = azos_limits::FILE_LEASE_GROUPS;
+/// Groups one Domain may own (Kconfig `FILE_LEASE_DOMAIN_GROUPS`): each takes a lease slot in the capability table of the process that maps.
+const GROUPS_PER_DOMAIN: usize = azos_limits::FILE_LEASE_DOMAIN_GROUPS;
 /// A Domain below this many groups is served from the reserve; past it, only while more than `RESERVE` groups are free, so greedy Domains cannot take the groups the others still need.
 const RESERVE_SHARE: usize = GROUPS_PER_DOMAIN / 4;
-const RESERVE: usize = MAX_GROUPS / 4;
+const RESERVE: usize = MAX_GROUPS * azos_limits::FILE_LEASE_RESERVE_PCT / 100;
 const ORPHAN: u32 = u32::MAX;
 
-/// An id stays below `NO_LEASE`, which a mapping uses for "no lease".
-const INDEX_BITS: u32 = 10;
-const GEN_BITS: u32 = 21;
+/// An id stays below `NO_LEASE`, which a mapping uses for "no lease": 31 bits, and what the index does not need is generation.
+const INDEX_BITS: u32 = usize::BITS - (MAX_GROUPS - 1).leading_zeros();
+const GEN_BITS: u32 = 31 - INDEX_BITS;
 
 /// A shared mapping: the cache object, and where the process has it.
 pub(crate) type Listed = (u32, usize);

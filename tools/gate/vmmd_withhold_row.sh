@@ -82,6 +82,7 @@ forbid() { # forbid <description> <ere>
     fi
 }
 need "the kernel leaves the row out" "[HV] VMMD.ELF not needed: no guest is declared"
+need "the preset looks for a screen, and starts without one" "[FB] no framebuffer: this start has no screen"
 need "the manager says so" "[compmgr] unneeded VMMD.ELF "
 grep -aqE "^\[compmgr\] settled started=[0-9]+ dormant=[0-9]+ blocked=0 unstartable=0 of=[0-9]+ unneeded=1$" "$log" \
     || { echo "vmmd withhold: the plan is not whole:"; grep -aF "[compmgr] settled" "$log" | sed 's/^/    /'; fail=1; }

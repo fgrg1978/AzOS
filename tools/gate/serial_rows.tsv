@@ -26,6 +26,7 @@ irq_order_row	dir	it reads the disassembly of a kernel it builds in the gate's d
 killswitch_gpio_scenario	clock	it bounds the time from the edge to the latch
 lat_wake_row	clock	a wake-up latency against its bound
 latch_survives_reboot_scenario	clock	it counts what the peer asks in a number of seconds; it boots the disk the kill switch row left
+lease_unsaid_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 link_peer_scenario	clock	the link must take new keys after a number of seconds
 loopback_preempt_row	clock	a preemption must land inside a delivery, and the lanes are measured
 masked_window_row	clock	the longest masked window against its bound
@@ -46,6 +47,7 @@ release_durable_rows	dir	the preset's cell is built and its volume read in the g
 release_limit_row	dir	the preset's cell is built and its volume read in the gate's directory
 release_off_row	dir	the preset's cell is built and its volume read in the gate's directory
 release_sound_row	clock	the guest plays into a device that keeps time
+release_ssh_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 release_usb_row	dir	the preset's cell is built and its volume read in the gate's directory
 repro_row	host	two full builds that compete for CPU and disk with anything beside them
 ring3_actuation_scenario	clock	the peer drives for a number of seconds
@@ -58,6 +60,7 @@ ring3_session_loss_scenario	clock	the stop must follow the loss within a time
 safe_mode_row	port 18093	the update is sent through this port
 sbom_row	host	it runs beside the reproducible build's two full builds
 scale_hold_canary_row	clock	a lock's hold time against its bound
+screen_row	dir	the preset's cell is built in the gate's directory; the machine's ssh port is a free one
 selftests_off_row	dir	its kernel is built in the gate's directory
 soak_row	host	it loads every CPU of the host
 stress_row	clock	it races on four CPUs for a number of seconds
@@ -71,5 +74,7 @@ vsbench_row	clock	measured lanes beside Linux's
 vsbench_x86_row	clock	measured lanes
 x86_efi_preset_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_anchor_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_floor_gone_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_floor_lost_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_update_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_tpm_approval_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

@@ -65,6 +65,7 @@ pub struct Queue {
     pub mac: [u8; 6],
     stash: &'static mut Stash,
     slot: &'static mut [u8; nq::SLOT_PAYLOAD],
+    pub stamps: crate::l2::Stamps,
 }
 
 /// Why the row's queue stays unused.
@@ -99,7 +100,7 @@ impl Queue {
         static STASHED: sys::Claim<Stash> = sys::Claim::new(Stash::new());
         static SLOT: sys::Claim<[u8; nq::SLOT_PAYLOAD]> = sys::Claim::new([0; nq::SLOT_PAYLOAD]);
         let (Some(stash), Some(slot)) = (STASHED.take(), SLOT.take()) else { return Err(Unused::NoMemory) };
-        Ok(Queue { rings, mac, stash, slot })
+        Ok(Queue { rings, mac, stash, slot, stamps: Default::default() })
     }
 
     /// One receive-ring item. A frame is copied into `out`; a completion comes back as its descriptor. `None` if the ring is empty.
@@ -116,6 +117,7 @@ impl Queue {
         let f = &self.slot[nq::DESC_BYTES.min(n)..n];
         let k = f.len().min(out.len());
         out[..k].copy_from_slice(&f[..k]);
+        self.stamps.came(&out[..k], d.flags & nq::STAMP_HW != 0);
         Some(Item::Frame(k, info.acq_ns))
     }
 
@@ -124,6 +126,7 @@ impl Queue {
         let mut item = [0u8; nq::DESC_BYTES + FRAME_MAX];
         item[..nq::DESC_BYTES].copy_from_slice(&Desc { kind: nq::DESC_TX, flags: nq::TX_STAMP, ..Desc::default() }.encode());
         let n = crate::l2::frame(self.mac, msg, &mut item[nq::DESC_BYTES..])?;
+        self.stamps.asks();
         let seq = self.rings.tx().seq();
         let pushed = self.rings.push_parts(0, &item[..nq::DESC_BYTES], &item[nq::DESC_BYTES..][..n]);
         if pushed == Publish::Dropped || sys::device::nicq_publish(&self.rings, pushed).is_err() {
@@ -144,6 +147,7 @@ impl Queue {
                 Item::Frame(k, stamp) => self.stash.put(&f[..k], stamp),
                 Item::Done(d, stamp) if d.kind == nq::DESC_TX_DONE && d.tx_seq == seq => {
                     let stamped = d.flags & (nq::STAMP_HW | nq::STAMP_SW) != 0 && d.flags & nq::TX_REFUSED == 0;
+                    self.stamps.left(d.flags & nq::STAMP_HW != 0);
                     return stamped.then_some(stamp);
                 }
                 Item::Done(..) => {}

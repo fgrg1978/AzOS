@@ -8,7 +8,7 @@ use azos_devif::Out;
 use azos_input_wire::event::EV_KEY;
 use azos_rings::Push;
 use azos_usb::class::{Claim, Host, Match, UsbClass, UsbDevice};
-use azos_usb::confirm::Subject;
+use azos_usb::confirm::{RootPort, Subject};
 use azos_usb::hw::{DmaBuf, Memory, PAGE};
 use azos_usb::usbcore::desc::{Setup, RT_RECIP_INTERFACE, RT_TYPE_CLASS};
 use azos_usb::usbcore::pipe::{Dir, PipeEnd, PipeRings, Status, Transfer};
@@ -21,6 +21,11 @@ use crate::report::Layout;
 
 /// Interfaces the driver serves at once (Kconfig `USB_HID_MAX_IFACES`).
 pub const MAX_BINDS: usize = azos_limits::USB_HID_MAX_IFACES as usize;
+/// Places the interfaces of a root port that has one already leave to the other ports (Kconfig `USB_HID_KEPT_PLACES`).
+const KEPT: usize = {
+    let kept = azos_limits::USB_HID_KEPT_PLACES as usize;
+    if kept < MAX_BINDS { kept } else { MAX_BINDS - 1 }
+};
 /// Interrupt transfers left queued on one interface.
 pub const IN_DEPTH: usize = if PIPE_DEPTH < 4 { PIPE_DEPTH } else { 4 };
 /// Bytes of the DMA page control transfers may use. A longer report descriptor is not read.
@@ -41,6 +46,12 @@ const REQ_SET_PROTOCOL: u8 = 0x0b;
 const DT_REPORT: u16 = 0x22;
 /// `GET_DESCRIPTOR` to an interface.
 const RT_GET_INTERFACE: u8 = 0x81;
+
+/// Whether a table with `free` places takes one more interface of a root port, which `holds` a place already or not.
+/// A device can have many interfaces, or pose as a hub of many devices, and reaches only the root ports of its own connector.
+pub(crate) const fn has_place(free: usize, holds: bool) -> bool {
+    free > if holds { KEPT } else { 0 }
+}
 
 /// `dev` is the interface's index in the driver's table, stable from `attach` to `gone`.
 pub trait Sink {
@@ -84,6 +95,7 @@ pub enum State {
 struct Bind<'q> {
     state: State,
     claim: Claim,
+    port: RootPort,
     vid_pid: u32,
     triple: u32,
     layout: Layout,
@@ -106,6 +118,7 @@ impl<'q> Bind<'q> {
         Bind {
             state: State::Free,
             claim: Claim(0),
+            port: RootPort { controller: 0, port: 0 },
             vid_pid: 0,
             triple: 0,
             layout: Layout::EMPTY,
@@ -122,8 +135,8 @@ impl<'q> Bind<'q> {
         }
     }
 
-    fn new(claim: Claim, vid_pid: u32, triple: u32) -> Bind<'q> {
-        Bind { state: State::New, claim, vid_pid, triple, ..Bind::free() }
+    fn new(claim: Claim, port: RootPort, vid_pid: u32, triple: u32) -> Bind<'q> {
+        Bind { state: State::New, claim, port, vid_pid, triple, ..Bind::free() }
     }
 
     fn subclass(&self) -> u8 {
@@ -532,15 +545,18 @@ fn interrupt_in(s: &mut impl UsbDevice) -> Option<(u8, u16)> {
 }
 
 impl UsbClass for HidClass<'_> {
-    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, _speed_port: u32) -> Out<u32> {
+    fn attach(&mut self, claim: u64, vid_pid: u32, triple: u32, speed_port: u32) -> Out<u32> {
         let c = Claim(claim);
         if c.is_device_scope() {
             return Out::new(UNSUPPORTED, 0);
         }
-        let Some(b) = self.binds.iter_mut().find(|b| b.state == State::Free) else {
+        let port = RootPort { controller: c.controller(), port: speed_port as u8 };
+        let free = self.binds.iter().filter(|b| b.state == State::Free).count();
+        let holds = self.binds.iter().any(|b| !matches!(b.state, State::Free | State::Gone) && b.port == port);
+        let Some(b) = self.binds.iter_mut().find(|b| b.state == State::Free && has_place(free, holds)) else {
             return Out::new(NO_RESOURCE, 0);
         };
-        *b = Bind::new(c, vid_pid, triple);
+        *b = Bind::new(c, port, vid_pid, triple);
         Out::new(OK, 0)
     }
 

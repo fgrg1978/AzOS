@@ -26,6 +26,7 @@ pub mod doorbell;
 pub mod idle_word;
 pub mod wake_place;
 pub mod whole;
+pub mod pin;
 pub mod scheduler;
 pub mod tid_scan;
 pub mod place;
@@ -45,6 +46,8 @@ pub mod syscall_work;
 /// ktest only: hart-id-then-table reads of the fixed sites are masked.
 #[cfg(feature = "ktest")]
 pub mod percpu_audit;
+#[cfg(feature = "ktest")]
+pub mod read_stall;
 pub mod smp;
 /// SMT, cluster, LLC, node and package masks, from the DT cpu-map, the ACPI PPTT, or CPUID.
 pub mod topo;
@@ -65,6 +68,7 @@ pub mod domain;
 mod exec_turn;
 pub mod psi;
 pub mod runnable_count;
+pub mod stop_loops;
 pub mod group;
 mod group_table;
 pub mod futex;
@@ -107,7 +111,7 @@ pub use scheduler::{
     task_cpu_affinity,
     set_pi_floor_recorder,
     task_running_on_other_hart,
-    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_of_domain, WaitpidMiss,
+    task_exit_with_code, current_exit_code, take_exit_note, take_exit_note_of_domain, has_child_of_domain, WaitpidMiss,
     exit_counts, ExitCounts,
     task_census, wake_counters, blocked_fastipc_ids, blocked_task_at, BlockedRow, ready_unqueued_ids, unswitched, top_runtime,
     reap_stamped_sleepers, current_snapshot,

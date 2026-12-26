@@ -23,6 +23,34 @@ pub fn message(frame: &[u8]) -> Option<&[u8]> {
     (ty == ETHERTYPE).then(|| &frame[at..])
 }
 
+/// Whose stamps the exchange at hand has: the NIC's when it stamped the Sync before the Delay_Req and the Delay_Req too.
+#[derive(Default)]
+pub struct Stamps {
+    sync: bool,
+    exchange: bool,
+}
+
+impl Stamps {
+    pub fn came(&mut self, frame: &[u8], by_nic: bool) {
+        if message(frame).and_then(|m| m.first()).is_some_and(|b| b & 0xF == crate::wire::mt::SYNC) {
+            self.sync = by_nic;
+        }
+    }
+
+    /// A Delay_Req is about to leave.
+    pub fn asks(&mut self) {
+        self.exchange = self.sync;
+    }
+
+    pub fn left(&mut self, by_nic: bool) {
+        self.exchange &= by_nic;
+    }
+
+    pub fn by_nic(&self) -> bool {
+        self.exchange
+    }
+}
+
 /// Clock identity from `mac`, EUI-64 form, as IEEE 1588 §7.5.2.2.2 suggests.
 pub fn mac_identity(mac: [u8; 6]) -> [u8; 8] {
     [mac[0], mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]]

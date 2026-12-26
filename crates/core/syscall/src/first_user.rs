@@ -149,6 +149,16 @@ pub fn changes(found: bool, started: bool, answer: Option<u64>) -> Changes {
     }
 }
 
+/// What the boot records once it asked the TPM `tries` times: a refusal while no key logs in for it, and an admission when the first
+/// answer was lost and a later one counts.
+pub fn count_verdict(said: Changes, tries: u32) -> Option<Verdict> {
+    match said {
+        Changes::Silent => Some(Verdict::Refuse),
+        Changes::Counted(_) if tries > 1 => Some(Verdict::Admit),
+        Changes::Counted(_) | Changes::NoTpm => None,
+    }
+}
+
 /// Called once by the boot, before [`install_ssh`].
 pub fn install_changes(said: Changes, next: NextChange) {
     let now = match said {

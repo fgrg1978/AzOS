@@ -269,6 +269,20 @@ fn lost_floors_reach_the_policy() {
     assert_eq!(installs.matches("tried_again(|| with(").count(), 5, "one failed read is a loss");
 }
 
+/// The count of the SSH key's changes is asked for as a floor is, and only what the last try answered opens a key.
+/// **Mutants** `ssh-key-count-read-once`, `ssh-key-count-unrecorded`: red.
+#[test]
+fn key_count_is_read_again() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let step = tpm.split("fn install_ssh_key_counter(").nth(1).and_then(|b| b.split("\n}\n").next()).unwrap();
+    let at = |what: &str| step.find(what).unwrap_or_else(|| panic!("no {what}"));
+    let order = [
+        "let answer = tried_again(|| {\n        tries += 1;\n        with(|t| {", "s.counter_read(SSH_KEY_COUNTER_INDEX)?", "started, answer.and_then(Result::ok));",
+        "count_verdict(said, tries)", "record_fallback(Guard::SshKeyUncounted, verdict, ", "install_changes(said, next_ssh_key_change);",
+    ];
+    assert!(order.map(at).is_sorted(), "{order:?}");
+}
+
 /// An index the TPM does not have is made without a word on a new volume alone. Elsewhere it is a loss, as a floor with a
 /// part of it undefined is, and only a person's yes puts either back where the build waits for one.
 /// **Mutants** `floor-gone-made-again`, `floor-gone-unsettled`, `floor-gone-costs-nothing`, `floor-gone-made-unasked`,

@@ -7,10 +7,11 @@ use azos_abi::error::Status;
 use azos_decision::{record, Rule, Verdict};
 use azos_ipc::io_ring::{BlockStart, IoRingOps, OpResult, PinnedBuf, SharedWindow, CALL_WORDS, IO_ERR_INVALID_PARAM};
 use azos_net::socket::{
-    socket_connect_abort, socket_connect_poll, socket_connect_start, socket_is_datagram, socket_recv_labeled, socket_live,
+    socket_connect_abort, socket_connect_poll, socket_connect_start, socket_datagram_max, socket_is_datagram, socket_recv_labeled, socket_live,
     socket_send, socket_stream_ended, Use, WireAddr, CONNECT_PENDING,
 };
 use azos_net::{ip::ETH_MTU, net_poll, poller_running};
+use crate::handlers::{REFUSED, SOCKET_REFUSED};
 
 /// The most bytes one call moves between a ring window and the kernel: ring 3 can write the window
 /// meanwhile, so the consumer sees a kernel copy, never the window. A stream or a file takes the
@@ -238,13 +239,8 @@ fn idl_call(owner_tid: u32, ep: u64, req: &[u64; CALL_WORDS], n: usize, deadline
     let judged = if cfg!(feature = "ring-call-unlabelled-canary") { 0 } else { label };
     let _acting = me.is_none().then(|| azos_ipc::endpoint::label::acting(owner_tid, judged));
     let _scope = me.map(|_| {
-        let label = match label {
-            0 => 0,
-            l => azos_caps::cap_store::with_table(owner_tid, |t| {
-                azos_ipc::endpoint::label::declassified(t, azos_abi::cap::CapHandle::from_word(ep).unwrap_or(azos_abi::cap::CAP_NULL), l)
-            })
-            .unwrap_or(l),
-        };
+        let through = azos_abi::cap::CapHandle::from_word(ep).unwrap_or(azos_abi::cap::CAP_NULL);
+        let label = azos_ipc::endpoint::label::declassified(owner_tid, through, label);
         azos_ipc::endpoint::label::scope(owner_tid, label)
     });
     let mut out = MsgDesc::default();
@@ -274,9 +270,9 @@ fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: &dyn Fn
     use azos_abi::cap::CapPerms;
     let _call = azos_caps::cap_store::Call::begin();
     let fd = ring_socket(owner_tid, cap_raw, CapPerms::WRITE, azos_abi::invoke::NODE_SEND)?;
-    // The stack bounds the send: a stream takes up to its MSS and says how much, a datagram the link cannot carry is refused.
-    if data.len() > BOUNCE && socket_is_datagram(fd) {
-        return Ok(-1);
+    // A stream takes up to its MSS and says how much; a datagram the link cannot carry is refused, as the call refuses it.
+    if socket_is_datagram(fd) && data.len() > socket_datagram_max(fd) {
+        return Ok(errno(Status::MessageTooLong));
     }
     let mut tmp = bounce();
     let src = crate::handlers::bounce_zeroed(&mut tmp, data.len().min(BOUNCE));
@@ -303,7 +299,7 @@ fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>, arrived: &dyn F
     let (n, label) = socket_recv_labeled(fd, dst);
     // Never a request of its own: a pass may take several before the owner looks at the first.
     arrived(label);
-    if n == -1 && socket_stream_ended(fd) {
+    if n == SOCKET_REFUSED && socket_stream_ended(fd) {
         return Ok(Status::Eof.to_syscall_ret() as i32);
     }
     if n > 0 {
@@ -347,9 +343,9 @@ fn ring_use(owner_tid: u32, fd: i32) -> Use {
     crate::handlers::socket_use_by(fd, owner_tid)
 }
 
-/// `n`, or `CapStale` for a bare -1 from an operation whose socket closed while it ran.
+/// `n`, or `CapStale` for a plain refusal from an operation whose socket closed while it ran.
 fn socket_answer(owner_tid: u32, fd: i32, n: i32) -> OpResult {
-    if n == -1 && !socket_live(fd) && !cfg!(feature = "socket-closed-unnamed-canary") {
+    if n == SOCKET_REFUSED && !socket_live(fd) && !cfg!(feature = "socket-closed-unnamed-canary") {
         return refuse(owner_tid, ty::SOCKET, azos_caps::cap::CapError::Stale);
     }
     Ok(n)
@@ -371,7 +367,7 @@ fn net_accept(owner_tid: u32, cap_raw: u64) -> Option<Result<u64, i32>> {
     match crate::handlers::accept_into(fd, owner_tid, owner_tid, op, &under) {
         Ok((h, _)) => Some(Ok(crate::caps::seal_handle(owner_tid, h))),
         Err(e) if e == errno(Status::Again) as i64 => None,
-        Err(-1) => Some(Err(socket_answer(owner_tid, fd, -1).unwrap_or_else(|e| e))),
+        Err(REFUSED) => Some(Err(socket_answer(owner_tid, fd, SOCKET_REFUSED).unwrap_or_else(|e| e))),
         Err(e) => Some(Err(e as i32)),
     }
 }

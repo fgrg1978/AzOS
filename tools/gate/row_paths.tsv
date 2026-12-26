@@ -278,6 +278,7 @@ key_set_boot_row	$work/disk.img	1
 killswitch_gpio_scenario	$AZOS_OUT/build/disk-estopgpio.img	1
 killswitch_gpio_scenario	$CI_LOG_DIR/killswitch-gpio-peer.log	1
 killswitch_gpio_scenario	$CI_LOG_DIR/killswitch-gpio.log	1
+kq (call)	$AZOS_OUT/build/disk-latbench.img	2
 kq (call)	$AZOS_OUT/build/disk.img	1
 kstack_overflow_row	$CI_LOG_DIR/${tag}-kernel.img	1
 kstack_overflow_row	$CI_LOG_DIR/${tag}.log	1
@@ -471,7 +472,6 @@ qemu_run (call)	$AZOS_OUT/build/disk-drv.img	3
 qemu_run (call)	$AZOS_OUT/build/disk-embedded16-gatekey.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-envelope.img	3
 qemu_run (call)	$AZOS_OUT/build/disk-ipctest.img	2
-qemu_run (call)	$AZOS_OUT/build/disk-latbench.img	2
 qemu_run (call)	$AZOS_OUT/build/disk-linkkey.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-linkrel-keyed.img	1
 qemu_run (call)	$AZOS_OUT/build/disk-linkrel-keyless.img	1

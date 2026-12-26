@@ -330,8 +330,6 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     let r_ro = resource_of::<Shm>(a, ro);
 
     let rw_read = held::<Shm>(b, CapPerms::READ.union(CapPerms::MAP), r_rw);
-    let rw_write = held::<Shm>(b, CapPerms::WRITE.union(CapPerms::MAP), r_rw);
-    let rw_full = held::<Shm>(b, CapPerms::RW.union(CapPerms::MAP), r_rw);
     let ro_read = held::<Shm>(b, CapPerms::READ.union(CapPerms::MAP), r_ro);
 
     become_task(b, pt_b);
@@ -346,6 +344,8 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
         "the mapping of a READ-only capability is not writable"
     );
     assert_eq!(sys_shm_release_typed(rw_read), 0);
+    let rw_write = held::<Shm>(b, CapPerms::WRITE.union(CapPerms::MAP), r_rw);
+    let rw_full = held::<Shm>(b, CapPerms::RW.union(CapPerms::MAP), r_rw);
     assert_eq!(sys_shm_map_typed(rw_write, 0), errno(Status::CapPerms), "and READ");
     become_task(a, pt_a);
     assert_eq!(sys_shm_map_typed(chan, 0), errno(Status::CapKind), "a handle of another kind");
@@ -363,7 +363,8 @@ fn a_typed_map_asks_write_only_for_a_writable_region() {
     assert_eq!(sys_shm_map_typed(ro_read, 0), errno(Status::Invalid), "a kernel caller has no user address space");
     become_task(b, pt_b);
     assert_eq!(sys_shm_release_typed(ro_read), 0);
-    assert_eq!(sys_shm_release_typed(rw_full), 0);
+    assert_eq!(crate::caps::sys_cap_close(rw_write), 0);
+    assert_eq!(sys_shm_release_typed(rw_full), 0, "the last handle on it");
 
     become_task(a, pt_a);
     assert_eq!(sys_shm_release_typed(rw), 0, "the creator's release frees the region");
@@ -1937,6 +1938,10 @@ fn an_op_mask_gates_the_memory_object_ops_by_their_class() {
     for h in [rd, wr] {
         assert_eq!(sys_shm_release_typed(h), denied);
     }
+    // The window goes with the last handle on the region. A close asks for no class.
+    for h in [rd, wr, rw] {
+        assert_eq!(crate::caps::sys_cap_close(h), 0);
+    }
     assert!(azos_mm::vmm::translate_user(pt, va, false).is_some(), "the refusals left the mapping");
     assert_eq!(sys_shm_release_typed(ctl), 0);
     assert!(azos_mm::vmm::translate_user(pt, va, false).is_none(), "the release through the CTL copy unmapped");
@@ -2374,6 +2379,7 @@ mod swap_rows {
     const SWAPPABLE: u64 = 1 | (SHM_ATTR_SWAPPABLE << SHM_CREATE_ATTR_SHIFT);
 
     include!("swap_revoke_install.rs");
+    include!("rt_private_pages.rs");
     include!("unmap_order_shm.rs");
     mod contig_runs {
         include!("contig_runs.rs");

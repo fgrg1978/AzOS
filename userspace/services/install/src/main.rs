@@ -18,7 +18,7 @@ const _: () = assert!(cfg!(overflow_checks), "ring-3 images require overflow che
 
 use azos_devif::block::{asked_part, asked_state, badge_of_guid, guid_from_text, BlankDisk, ASKED_ERASED, ASKED_ERASING, ASKED_NOTHING, ASKED_WAITING, ASKED_WHOLE, INSTALL_TARGET, SECTOR_BYTES};
 use azos_devif::{outcome, BlockCall};
-use azos_install::{install, Machine, Said, Source, Step, CHUNK};
+use azos_install::{afterwards, install, Machine, Said, Source, Step, CHUNK};
 use azos_libsys as sys;
 use azos_login::CodePlace;
 use sys::dev::{BlockClient, Ep};
@@ -258,6 +258,10 @@ fn run() -> i32 {
     match install(&mut kernel, &disk, used, image, (SWAP, SWAP_ID), BUF.lock().leak()) {
         Ok(()) => {
             say(format_args!("install: done. Take the installation medium out and restart the machine.\n"));
+            let more = afterwards(azos_limits::PKG_VOLUME);
+            if !more.is_empty() {
+                say(format_args!("install: {more}\n"));
+            }
             0
         }
         Err(why) => {

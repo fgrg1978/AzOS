@@ -691,6 +691,10 @@ KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused teardown free names
 KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused munmap free names nobody canary" munmap-names-nobody
 KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused module free names nobody canary" abort-names-nobody
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
+host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
+local wait_cfg="$AZOS_OUT/build/va-no-early-reuse.config"
+{ grep -v "^CONFIG_MM_VA_EARLY_REUSE=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_MM_VA_EARLY_REUSE=n"; } >"$wait_cfg"
+KCONFIG_CONFIG="$wait_cfg" host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
 host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
 host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ
 host_job host_canary_row "mm: owner unrecorded canary" mm-tests page-owner-unrecorded-canary refused_free_names_its_owner
@@ -975,6 +979,16 @@ swap_fault_canary_row() { # <label> <feature> <test fn>
 }
 host_job swap_fault_canary_row "swap: page read with no room canary" swap-fault-dies-when-full-canary \
     fault_reads_page_with_no_room
+local swap_cfg="$AZOS_OUT/build/swap-fault-mutants.config"
+mkdir -p "${swap_cfg%/*}"
+swap_host_cfg "$swap_cfg" || { bad; echo "      $swap_cfg lost MM_SWAP_BACKEND"; return; }
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: page lost with its area canary" swap-gone-area-loses-page
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: page lost with a closed area canary" swap-closed-area-loses-page
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: late read lost with its area canary" swap-late-read-loses-page
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry reads swap late canary" rt-entry-reads-swap-late
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry, private pages out canary" rt-entry-leaves-private-out
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry with a lost page canary" rt-entry-lost-page-admitted
+KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: begun storm takes RT pages canary" anon-take-ignores-pin
 } # gate rows
 
 # gate-slot: domain_host_row 305
@@ -1330,7 +1344,10 @@ gate_rows_ktest_heap_guard_off_canary_x86() {
 
 # gate-slot: x86_ktest_row_guardoff 60
 gate_rows_x86_ktest_row_kasan_5g() {
-    x86_ktest_row_kasan_5g() { KTEST_QEMU_EXTRA="-m 5G" x86_ktest_row_kasan "$@"; }
+    # The RAM ceiling over the 6 GiB a microvm of 5 GiB spans: the cell's own cuts them to one.
+    x86_ktest_row_kasan_5g() {
+        KTEST_QEMU_EXTRA="-m 5G" KCFG_TAG=kasan-6g KCFG_LINE=$'CONFIG_KASAN=y\nCONFIG_FW_MEM_CEILING_MIB=6144' x86_ktest_row_cfgline "$@"
+    }
     par "ktest kasan above 4 GiB (x86)" x86_ktest_row_kasan_5g "ktest kasan above 4 GiB (x86)" "" "" "" "" \
         "$KTEST_KASAN_RE"$'\n^\\[MM\\] Boot direct map widened by 2 GiB to 0x180000000$'
 } # gate rows

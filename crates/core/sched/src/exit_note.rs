@@ -81,6 +81,11 @@ pub fn take_of_domain(table: &mut [ExitNote], parent: u32, domain: u32) -> Optio
     Some(r)
 }
 
+/// Does `parent` have a notice of Domain `domain`?
+pub fn waits_of_domain(table: &[ExitNote], parent: u32, domain: u32) -> bool {
+    parent != 0 && domain != 0 && table.iter().any(|e| e.0 == parent && e.3 == domain)
+}
+
 #[cfg(any(test, feature = "personality-linux", feature = "personality-foreign", feature = "domain-child-cap-canary"))]
 pub fn domain_of(table: &[ExitNote], parent: u32, child: u32) -> Option<u32> {
     if parent == 0 || child == 0 {

@@ -366,14 +366,22 @@ def shell_words(lines, first):
 
 
 def typed(script):
-    """The commands a shell script types, in order."""
+    """(command, the other words of its stage) of every command a shell script types, in order."""
     out = []
     for part in re.split(r"[\n|;&]+", script):
         # `!` types without waiting for the prompt, `#` and `^` talk to the harness.
         words = [w for w in part.lstrip("!").split() if not re.fullmatch(r"[A-Z_]+=.*", w)]
         if words and re.fullmatch(r"[\w./-]*[a-zA-Z][\w-]*(\.ELF)?", words[0]):
-            out.append(re.sub(r"\.elf$", "", words[0].rsplit("/", 1)[-1].lower()))
+            out.append((re.sub(r"\.elf$", "", words[0].rsplit("/", 1)[-1].lower()), [w.strip("<>\"'") for w in words[1:]]))
     return out
+
+
+def complains(answer, cmd, words):
+    """Is `answer` a complaint about this use of `cmd`? The shell names the command, or the file the command was given."""
+    if re.match(r"(sh: )?%s: " % re.escape(cmd), answer):
+        return True
+    m = re.match(r"sh: (\S+): ", answer)
+    return bool(m) and any(w and (m[1] == w or m[1].endswith("/" + w)) for w in words)
 
 
 def option_names(symbols):
@@ -624,16 +632,18 @@ class Evidence:
         if at is None or at + 3 > len(words):
             return ""
         script, answers = self.shell_script(r), words[at + 3:]
-        asked = collections.Counter(typed(script))
-        for cmd in asked:
+        asked = collections.defaultdict(list)
+        for cmd, given in typed(script):
+            asked[cmd].append(given)
+        for cmd, uses in asked.items():
             if words[at] == "FAIL":
                 self.add("user", "cmd:" + cmd, "red", "boot", r["key"])
                 continue
             # Asked once and answered with its complaint: that is the wrong use, and no sign that it works.
-            wrong = any(re.match(r"(sh: )?%s: " % re.escape(cmd), a) for a in answers)
+            wrong = any(complains(a, cmd, given) for a in answers for given in uses)
             if wrong:
                 self.add("user", "cmd:" + cmd, "bad", "boot", r["key"])
-            if not wrong or asked[cmd] > 1:
+            if not wrong or len(uses) > 1:
                 self.add("user", "cmd:" + cmd, "good", "boot", r["key"], isa)
         return " ".join([script, *words[at + 2:]])
 

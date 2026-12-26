@@ -36,7 +36,8 @@
 //! kernel's check of the merged topology refuses it AND passes without the
 //! packages (`undo`): the packages did not fit this device, whatever their
 //! signers allowed. When the signed topology alone is refused as well, the
-//! packages are not to blame and the trial stands.
+//! packages are not to blame and the trial stands. A trial begins only at a boot whose slot has no failed boot behind it,
+//! so it has its two boots and never the slot's last one; until then a new package waits, staged, and the console says so.
 //!
 //! # Launch grants
 //!
@@ -782,6 +783,13 @@ fn quarantine<D: BlockDev>(v: &mut Volume<D>, id: &[u8; 32]) -> Result<bool, Err
     Ok(false)
 }
 
+/// The volume that failed the rollback cannot be trusted with its journal, so the record is the kernel's alone.
+fn record_not_undone(ids: &[[u8; 32]], boot: &Boot<'_>, sink: &mut dyn Sink) {
+    for id in ids {
+        sink.record(&receipt::refused(id, 0, &Refusal::Boot(BootWhy::NotUndone), boot.now_ns));
+    }
+}
+
 /// End trial `snap`: `APPS/` back to the snapshot, the trial's packages out of
 /// the staging directory with a refusal on record, the snapshot deleted.
 fn roll_back<D: BlockDev>(
@@ -797,6 +805,7 @@ fn roll_back<D: BlockDev>(
         Ok(view) => view,
         Err(e) => {
             sink.note(format_args!("[PKG] trial snapshot {} cannot be opened ({:?}): the trial stays", snap.id, e));
+            record_not_undone(&ids, boot, sink);
             st.ids = ids;
             return false;
         }
@@ -830,6 +839,7 @@ fn roll_back<D: BlockDev>(
         }
         Err(e) => {
             sink.note(format_args!("[PKG] rollback of snapshot {} FAILED ({:?}): the volume is as it was", snap.id, e));
+            record_not_undone(&ids, boot, sink);
             st.recs = recs_before;
             st.ids = ids;
             false
@@ -1183,6 +1193,11 @@ pub fn apply<D: BlockDev>(
         if !holds_images(vol, apps, &v) {
             if waiting {
                 sink.note(format_args!("[PKG] {} waits for the trial to end", core::str::from_utf8(name).unwrap_or("?")));
+            } else if boot.prior_unconfirmed != 0 {
+                sink.note(format_args!(
+                    "[PKG] {} waits: {} boot(s) before this one were not confirmed; it is applied at the first start after a confirmed boot",
+                    core::str::from_utf8(name).unwrap_or("?"), boot.prior_unconfirmed
+                ));
             } else {
                 fresh.push(bytes);
             }

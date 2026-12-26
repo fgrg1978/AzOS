@@ -473,9 +473,12 @@ fn swap_bring_in(obj: u64, pg: u64) -> KResult<bool> {
     loop {
         let seen = SWAP_STEPS.load(Ordering::Acquire);
         let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { return Ok(false) };
+        segment_found_out();
+        // An area goes with no segment left on it: this one came back since the look, and the read asks the pool first.
         if !SWAP_ON.load(Ordering::Acquire) {
-            return Err(KernelError::IoError);
+            return Ok(true);
         }
+        segment_found_out();
         match swap::swap_in(&PoolLock, &SwapLock, &PmmBacking, &sw) {
             Err(swap::SwapError::Busy) => swap_step_wait(seen),
             Ok(()) => return Ok(false),
@@ -501,15 +504,43 @@ fn swap_read_page(obj: u64, pg: u64, gen: Option<u32>, out: &mut [u8]) -> KResul
             return Ok(here);
         }
         let Some(sw) = with_pool(|p| p.swapped(obj, pg)) else { continue };
+        segment_found_out();
         match swap::swap_read(&PoolLock, &SwapLock, &sw, |p: &KernelPool, img: &[u8]| p.fetch_parked(&sw, img, obj, pg, gen, out)) {
             // It moved meanwhile.
             Ok(None | Some(Lookup::Parked)) => {}
             Ok(Some(found)) => return Ok(found),
             Err(swap::SwapError::Busy) => swap_step_wait(seen),
-            Err(_) => return Err(KernelError::IoError),
+            // The segment may have come back, and the area gone, since the look.
+            Err(_) => {
+                return match with_pool(|p| zpool_look(p, obj, pg, gen, out)) {
+                    Lookup::Parked => Err(KernelError::IoError),
+                    here => Ok(here),
+                }
+            }
         }
     }
 }
+
+/// Host suites only: run at each point where a fault that found its page's segment on swap goes on to the area, with no lock held.
+#[cfg(not(target_os = "none"))]
+static FOUND_OUT_HOOK: SpinLock<Option<fn()>> = SpinLock::new(None);
+
+#[cfg(not(target_os = "none"))]
+pub fn shim_set_found_out_hook(hook: Option<fn()>) {
+    *FOUND_OUT_HOOK.lock() = hook;
+}
+
+#[cfg(not(target_os = "none"))]
+fn segment_found_out() {
+    let hook = *FOUND_OUT_HOOK.lock();
+    if let Some(h) = hook {
+        h();
+    }
+}
+
+#[cfg(target_os = "none")]
+#[inline(always)]
+fn segment_found_out() {}
 
 /// `gen`: the entry a marker names, or whatever is stored for the page's only mover.
 fn zpool_look(p: &KernelPool, obj: u64, pg: u64, gen: Option<u32>, out: &mut [u8]) -> Lookup {
@@ -802,6 +833,9 @@ pub use pager_compact::*;
 #[path = "pager_fault.rs"]
 mod pager_fault;
 pub use pager_fault::*;
+#[path = "pager_restore.rs"]
+mod pager_restore;
+pub use pager_restore::*;
 #[path = "pager_ops.rs"]
 mod pager_ops;
 pub use pager_ops::*;

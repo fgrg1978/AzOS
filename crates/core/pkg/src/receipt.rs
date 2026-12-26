@@ -6,6 +6,7 @@
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 
 use crate::admit::Admitted;
+use crate::apply::BootWhy;
 use crate::verify::Verified;
 use crate::Refusal;
 
@@ -46,6 +47,13 @@ pub fn refused(id: &[u8; 32], signer: u64, r: &Refusal, clock_ns: u64) -> Proven
     p.set_clock(clock_ns);
     name_signer(&mut p, signer, SITE_INSTALL);
     p
+}
+
+/// Why a boot goes on record that runs with `now` packages (`None`: the volume gave nothing) where the last confirmed one had
+/// `had`. Nothing is on record when that one had none.
+#[must_use]
+pub fn lacking(now: Option<usize>, had: u32) -> Option<BootWhy> {
+    (had != 0).then_some(if now.is_some() { BootWhy::Fewer } else { BootWhy::NoVolume })
 }
 
 /// First eight bytes, big-endian: `ProvenanceRecord::image_hash_prefix`.

@@ -156,6 +156,10 @@ pub fn sys_schedctl(target: u64, class: u64, prio: u64, runtime_ns: u64, period_
             if cfg!(feature = "schedctl-no-move-canary") {
                 return 0;
             }
+            // What is on swap is read now: a real-time task is refused block I/O. The walk after the class has the last word.
+            if azos_mm::pager::swap_on() {
+                let _ = crate::ipc_handlers::bring_pages_back(tid);
+            }
             let base = azos_sched::current_sched_params().0;
             if class == SCHEDCTL_CLASS_RT {
                 if let Err(e) = azos_sched::rt::declare_and_enter(idx, prio as u32, runtime_us, period_us) {

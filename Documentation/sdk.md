@@ -141,6 +141,11 @@ grants and the streams lent to it, nothing else of the parent.
 
 Dropping a `Child` closes the handle. It does not stop the child.
 
+A request to stop (`SYS_STOP` without force) stays with the program: each wait it makes afterwards ends as `Interrupted`, which
+`write_all`, `read_to_end`, the locks and `Condvar` answer by waiting again. The runtime sleeps 10 ms before it tells `Interrupted`
+(`azos_stdrt::stopped`), or the wait's own limit when that is shorter. A program that takes no notice of the request sleeps between
+its tries, and goes on at most that much later once the pipe or the lock is ready. A forced stop ends it in that sleep too.
+
 Source: `sdk/std/sys/process/azos.rs`, `sdk/std/sys/pipe/azos.rs`,
 `crates/core/stdrt/src/native.rs`, `crates/core/stdrt/src/native/process.rs`,
 `crates/core/stdrt/src/native/lend.rs`.
@@ -267,7 +272,7 @@ with a handle that states less, and rights stated away do not come back.
 `fs::open_to_read` answers a `Cap<File, Read>`. `Cap::limit` changes the type alone;
 `caps::restrict` asks the kernel for a copy with those rights alone, and
 `caps::duplicate` for one with the same, both for the types whose handle the kernel
-copies (`caps::Copied`: `Endpoint` and `Domain`). The kernel checks the slot on every
+copies (`caps::Copied`: `Endpoint`, `Domain`, `Shm`, `File` and the sockets). The kernel checks the slot on every
 call, whatever the type says.
 
 Source: `crates/core/abi/src/cap.rs` (`rights`), `crates/core/libsys/src/caps.rs`.

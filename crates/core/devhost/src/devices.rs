@@ -650,7 +650,7 @@ impl azos_devif::Can for CanServer {
 /// Why a handle a client hands the kernel as a ring is not one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegionRefusal {
-    /// Not a region the caller holds (or it is gone).
+    /// Not a region the caller holds, or it is gone (recorded).
     NotARegion,
     /// The capability lacks the right asked for (recorded under the region's kind).
     Denied,
@@ -662,8 +662,7 @@ pub(crate) use crate::caller::ring_addressable;
 
 /// The region `handle` names in `tid`'s table, and its size, when it carries `need`. Packed reference only.
 pub fn ring_region(tid: u32, handle: CapHandle, need: CapPerms, site: azos_decision::numbers::RingSite) -> Result<(u32, usize), RegionRefusal> {
-    let named = azos_caps::cap_store::read_table(tid, |t| t.peek_raw(handle)).flatten();
-    let Some((ty, rights, region)) = named else { return Err(RegionRefusal::NotARegion) };
+    let (ty, rights, region) = crate::caller::held(tid, handle).ok_or(RegionRefusal::NotARegion)?;
     if ty != azos_abi::cap::ty::SHM {
         return Err(RegionRefusal::NotARegion);
     }
@@ -689,7 +688,7 @@ impl QueueEnd {
     /// The end `raw` names (`W`-word slots). `WRITE` fills, `READ` drains.
     /// `BAD_ARGUMENT`, `DENIED`, or `UNSUPPORTED` when it is not one piece.
     pub(crate) fn resolve<const W: usize>(who: &Caller, raw: azos_abi::cap::HandleWord, need: CapPerms) -> Result<QueueEnd, u32> {
-        let handle = azos_caps::cap_store::open_handle(who.tid, raw as u64).ok_or(outcome::BAD_ARGUMENT)?;
+        let handle = crate::caller::opened(who.tid, raw).ok_or(outcome::BAD_ARGUMENT)?;
         let (region, bytes) = ring_region(who.tid, handle, need, azos_decision::numbers::RingSite::DeviceOrSound).map_err(|e| match e {
             RegionRefusal::NotARegion => outcome::BAD_ARGUMENT,
             RegionRefusal::Denied => outcome::DENIED,

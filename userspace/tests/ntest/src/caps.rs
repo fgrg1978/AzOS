@@ -28,6 +28,7 @@ const TRIES_AFTER: u32 = 64;
 
 pub fn run(t: &mut Tap) {
     endpoint_copies(t);
+    region_copy(t);
     match lent_child() {
         Ok(mut dom) => {
             domain_copies(t, &dom);
@@ -142,6 +143,24 @@ fn domain_copies(t: &mut Tap, dom: &Cap<Domain>) {
         let rc = sys::caps::narrow(leaf.as_ref(), CapPerms::READ, 0, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
         t.check(b"a copy without DUP cannot be copied", rc == st(Status::CapPerms), rc);
     }
+}
+
+/// A copy of a region reads and no more, and its close leaves the region to the handle it was made from.
+fn region_copy(t: &mut Tap) {
+    let Ok(mem) = sys::mem::create(1, sys::SHM_RW) else {
+        t.check(b"a region to copy", false, -1);
+        return;
+    };
+    let read = CapPerms::READ.union(CapPerms::MAP);
+    let copy = sys::caps::narrow(mem.as_ref(), read, 0, 0);
+    let seen = copy.as_ref().map_err(|e| e.word()).and_then(|c| sys::caps::info(c.as_ref()).map_err(|e| e.word()));
+    t.check(b"a copy of a region has the rights asked", seen.is_ok_and(|i| i.rights == read.bits()), seen.map_or_else(|e| e, |i| i.rights as isize));
+    if let Ok(copy) = copy {
+        let rc = sys::caps::narrow(copy.as_ref(), CapPerms::RW, 0, 0).map_or_else(|e| e.word(), |c| c.into_raw() as isize);
+        t.check(b"a read copy of a region gives no write", rc == st(Status::CapPerms), rc);
+    }
+    let left = sys::caps::info(mem.as_ref());
+    t.check(b"closing the copy leaves the region", left.is_ok_and(|i| i.rights & CapPerms::WRITE.bits() != 0), left.map_or_else(|e| e.word(), |i| i.rights as isize));
 }
 
 // ── Revoke while another thread uses a copy ─────────────────────────────────

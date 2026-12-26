@@ -20,7 +20,7 @@ impl crate::file_ops::FileOps for Shelf {
     }
     fn read(&self, _: i32, _: azos_abi::fs::Place, dst: &mut [u8]) -> i64 { dst.len() as i64 }
     fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { unreachable!() }
-    fn dup(&self, _: i32) -> i64 { unreachable!() }
+    fn dup(&self, _: i32) -> i64 { i64::from(OPENS.fetch_add(1, std::sync::atomic::Ordering::SeqCst)) }
     fn mkdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn unlink(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
     fn rmdir(&self, _: &[u8], _: &[u8]) -> i64 { unreachable!() }
@@ -95,6 +95,64 @@ fn file_falls_with_its_folder() {
     closed.sort();
     assert_eq!(closed, fds);
     assert_eq!(reads(open(page, again as u64, b"X.TXT\0")), 4, "the folder's new handle");
+}
+
+/// A copy of a file has fewer rights and a descriptor of its own: it outlives its source's close and goes with its source's revoke.
+/// A file whose folder lends nothing has no copy, and no descriptor is spent on it.
+#[test]
+fn file_copy_has_its_descriptor() {
+    let _g = serial();
+    let _u = Uninstall;
+    let (page, _e) = shelf();
+    if !ON {
+        return;
+    }
+    let read = u64::from(CapPerms::READ.bits());
+    let copy = |h: i64, rights| crate::caps::sys_cap_derive(h as u64, rights, 0, 0, 0);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    let f = open(page, fat, b"X.TXT\0");
+    let (a, b) = (copy(f, read), copy(f, read | u64::from(CapPerms::DUP.bits())));
+    assert!(a > 0 && b > 0 && fd_of(a) != fd_of(f) && fd_of(b) != fd_of(a));
+    assert_eq!((reads(a), copy(a, read)), (4, ecapperms()), "no DUP");
+    let (last, wide) = (OPENS.load(std::sync::atomic::Ordering::SeqCst), u64::from(CapPerms::EXEC.bits()));
+    assert_eq!(copy(b, wide), ecapperms());
+    assert!(CLOSED.lock().unwrap().contains(&last), "the descriptor of a refused copy is closed");
+    let below = copy(b, read);
+    let gone = fd_of(below);
+    let (again, left) = revoke(b as u64);
+    assert_eq!((left, reads(below), reads(again), reads(f)), (0, stale(), 4, 4));
+    assert!(CLOSED.lock().unwrap().contains(&gone));
+    assert_eq!(crate::handlers::sys_close_typed(f as u64), 0);
+    assert_eq!((reads(f), reads(a), reads(again)), (stale(), 4, 4), "closed on its own");
+    let lent = sub(page, fat, b"A\0", DirRights::VIEW) as u64;
+    let kept = open(page, lent, b"X.TXT\0");
+    let before = OPENS.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(copy(kept, read), ecapperms());
+    assert_eq!(copy(fat as i64, read), Status::CapKind.to_syscall_ret(), "a folder is narrowed by a folder");
+    assert_eq!(OPENS.load(std::sync::atomic::Ordering::SeqCst), before);
+}
+
+/// A copy of a file closes past its deadline, and its descriptor with it.
+///
+/// **Canary (mutant `lapsed-handle-keeps-the-socket`).** The descriptor stays until the program ends.
+#[test]
+fn lapsed_file_copy_closes() {
+    let _g = serial();
+    let _u = Uninstall;
+    let (page, _e) = shelf();
+    if !ON {
+        return;
+    }
+    azos_caps::cap::set_clock(|| 1);
+    let f = open(page, grant(PARENT, "/fat", DirRights::ALL), b"X.TXT\0");
+    let copy = crate::caps::sys_cap_derive(f as u64, u64::from(CapPerms::READ.bits()), 0, 1 << 62, 0);
+    assert!(copy > 0, "{copy}");
+    let fd = fd_of(copy);
+    azos_caps::cap::set_clock(|| 1 << 63);
+    assert_eq!((reads(copy), reads(f)), (stale(), 4));
+    assert_eq!(crate::handlers::sys_close_typed(copy as u64), 0);
+    assert!(CLOSED.lock().unwrap().contains(&fd));
+    azos_caps::cap::set_clock(|| 1);
 }
 
 /// A folder lent on as often as a chain may be opens nothing more, and says why: closing a handle would not help.

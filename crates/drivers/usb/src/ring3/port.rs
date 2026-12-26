@@ -5,7 +5,7 @@
 
 use core::cell::{Cell, RefCell};
 
-use azos_devif::outcome::{BAD_ARGUMENT, FAULT, NO_RESOURCE, OK};
+use azos_devif::outcome::{BAD_ARGUMENT, DENIED, FAULT, NO_RESOURCE, OK};
 use azos_devif::Out;
 use azos_rings::region::RingStep;
 use azos_rings::Push;
@@ -14,7 +14,7 @@ use super::layout::View;
 use super::wire::{decode_comp, decode_open, encode_sub, Event, Op, Reply, Request};
 use crate::class::{Claim, DeviceFacts, Host, UsbDevice};
 use crate::hw::{DmaBuf, Memory, Quarantine, PAGE};
-use crate::usbcore::pipe::{Completion, CoreEnd, PipeRings, Status, Transfer};
+use crate::usbcore::pipe::{Completion, CoreEnd, PipeEnd, PipeRings, Status, Transfer};
 use crate::usbcore::Text;
 use crate::{HC_MAX, MAX_PIPES, PIPE_DEPTH};
 
@@ -34,6 +34,8 @@ const CLOSE_WAIT_US: u64 = (HC_MAX as u64 + 1) * crate::xhci::STOP_WORST_US;
 
 struct Mirror<'q> {
     core: CoreEnd<'q>,
+    /// The kernel's pipe, and its rings in the region. `None`: the kernel gave it to another open, and what is queued here waits for the `Detach`.
+    pipe: Option<u8>,
     claim: Claim,
     /// Which open of the pipe this is: the kernel drops a transfer that names another.
     generation: u16,
@@ -47,6 +49,7 @@ pub struct Port<'q, S: Sys> {
     /// By controller.
     mem: [WindowMemory; HC_MAX],
     local: &'q [PipeRings; MAX_PIPES],
+    /// By class ring, whose index is the pipe number the class driver knows.
     mirrors: [Option<Mirror<'q>>; MAX_PIPES],
     seq: u32,
     /// Completions the kernel wrote that did not decode.
@@ -99,6 +102,7 @@ impl<'q, S: Sys> Port<'q, S> {
                 for id in 0..MAX_PIPES {
                     if self.mirrors[id].as_ref().is_some_and(|m| m.claim == claim) {
                         self.unplugged(id);
+                        self.mirrors[id] = None;
                     }
                 }
             }
@@ -107,26 +111,25 @@ impl<'q, S: Sys> Port<'q, S> {
     }
 
     /// The kernel answered every transfer of pipe `id` before the `Detach` of its claim. Those answers go to the class
-    /// ring, the transfers never sent complete as [`Status::Disconnected`], then the mirror goes.
+    /// ring, and the transfers never sent complete as [`Status::Disconnected`].
     fn unplugged(&mut self, id: usize) {
-        let comp = self.view.comp(id);
-        let Some(mut m) = self.mirrors[id].take() else { return };
+        let Some(m) = self.mirrors[id].as_mut() else { return };
         if cfg!(feature = "canary-unplug-drops-transfers") {
             return;
         }
         if let Some(c) = m.comp_pending.take() {
             let _ = m.core.cq.push(c);
         }
-        loop {
+        if let Some(pipe) = m.pipe {
+            let comp = self.view.comp(pipe as usize);
             let mut w = [0u64; 2];
-            if matches!(comp.try_pop(&mut w), RingStep::Blocked) {
-                break;
-            }
-            match decode_comp(w).filter(|(p, _)| *p as usize == id) {
-                Some((_, c)) => {
-                    let _ = m.core.cq.push(c);
+            while !matches!(comp.try_pop(&mut w), RingStep::Blocked) {
+                match decode_comp(w).filter(|(p, _)| *p == pipe) {
+                    Some((_, c)) => {
+                        let _ = m.core.cq.push(c);
+                    }
+                    None => self.strikes += 1,
                 }
-                None => self.strikes += 1,
             }
         }
         while let Some(t) = m.sub_pending.take().or_else(|| m.core.sq.pop()) {
@@ -143,17 +146,17 @@ impl<'q, S: Sys> Port<'q, S> {
     pub fn pump(&mut self) -> bool {
         let mut moved = false;
         let mut submitted = false;
-        for id in 0..MAX_PIPES {
-            let sub = self.view.sub(id);
-            let comp = self.view.comp(id);
-            let Some(m) = self.mirrors[id].as_mut() else {
-                let mut w = [0u64; 2];
-                while !matches!(comp.try_pop(&mut w), RingStep::Blocked) {}
-                continue;
-            };
+        let held = self.mirrors.iter().flatten().filter_map(|m| m.pipe).fold(0u128, |all, p| all | 1 << p);
+        for pipe in (0..MAX_PIPES as u8).filter(|&p| held >> p & 1 == 0) {
+            self.discard(pipe);
+        }
+        for m in self.mirrors.iter_mut().flatten() {
+            let Some(pipe) = m.pipe else { continue };
+            let sub = self.view.sub(pipe as usize);
+            let comp = self.view.comp(pipe as usize);
             for _ in 0..PIPE_DEPTH {
                 let Some(t) = m.sub_pending.take().or_else(|| m.core.sq.pop()) else { break };
-                if matches!(sub.try_push(&encode_sub(id as u8, m.generation, &t)), RingStep::Blocked) {
+                if matches!(sub.try_push(&encode_sub(pipe, m.generation, &t)), RingStep::Blocked) {
                     m.sub_pending = Some(t);
                     break;
                 }
@@ -173,7 +176,7 @@ impl<'q, S: Sys> Port<'q, S> {
                     break;
                 }
                 moved = true;
-                match decode_comp(w).filter(|(p, _)| *p as usize == id) {
+                match decode_comp(w).filter(|(p, _)| *p == pipe) {
                     Some((_, c)) => {
                         if let Push::Full(c) = m.core.cq.push(c) {
                             m.comp_pending = Some(c);
@@ -238,16 +241,37 @@ impl<'q, S: Sys> Port<'q, S> {
         }
     }
 
-    fn opened(&mut self, claim: Claim, id: usize, generation: u16) {
-        if let Some(core) = self.local.get(id).and_then(CoreEnd::take) {
-            self.mirrors[id] = Some(Mirror { core, claim, generation, sub_pending: None, comp_pending: None });
-        }
+    /// Answers of an open that ended: nobody waits for them.
+    fn discard(&self, pipe: u8) {
+        let comp = self.view.comp(pipe as usize);
+        let mut w = [0u64; 2];
+        while !matches!(comp.try_pop(&mut w), RingStep::Blocked) {}
     }
 
-    fn closed(&mut self, id: usize) {
-        if let Some(m) = self.mirrors.get_mut(id) {
-            *m = None;
+    /// The class ring for a pipe the kernel opened. The kernel may have freed that number for a removed device whose `Detach`
+    /// is still unread: the class driver holds that ring until then, so this open gets another. Every answer in the region is an earlier open's.
+    fn opened(&mut self, claim: Claim, pipe: u8, generation: u16) -> Option<usize> {
+        if pipe as usize >= MAX_PIPES {
+            return None;
         }
+        if let Some(old) = self.mirrors.iter().position(|m| m.as_ref().is_some_and(|m| m.pipe == Some(pipe))) {
+            self.unplugged(old);
+            if let Some(m) = self.mirrors[old].as_mut() {
+                m.pipe = None;
+            }
+        }
+        self.discard(pipe);
+        let local = self.local;
+        let id = (0..MAX_PIPES).find(|&id| self.mirrors[id].is_none() && PipeEnd::take(&local[id], id as u8).is_some())?;
+        let mut core = CoreEnd::take(&local[id])?;
+        while core.sq.pop().is_some() {}
+        self.mirrors[id] = Some(Mirror { core, pipe: Some(pipe), claim, generation, sub_pending: None, comp_pending: None });
+        Some(id)
+    }
+
+    /// The kernel's number for the class driver's pipe `id`.
+    fn pipe_of(&self, id: u32) -> Option<u8> {
+        self.mirrors.get(id as usize)?.as_ref()?.pipe
     }
 }
 
@@ -307,20 +331,28 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
 
     fn pipe_open(&mut self, ep: u32) -> Out<u32> {
         let o = self.ask(Op::PipeOpen, ep);
-        let (id, generation) = decode_open(o.value);
-        if o.code == OK {
-            self.port.borrow_mut().opened(self.claim, id as usize, generation);
+        if o.code != OK {
+            return Out::new(o.code, 0);
         }
-        Out::new(o.code, id as u32)
+        let (pipe, generation) = decode_open(o.value);
+        let id = self.port.borrow_mut().opened(self.claim, pipe, generation);
+        match id {
+            Some(id) => Out::new(OK, id as u32),
+            None => {
+                let _ = self.ask(Op::PipeClose, pipe as u32);
+                Out::new(NO_RESOURCE, 0)
+            }
+        }
     }
 
     fn pipe_close(&mut self, pipe: u32) -> Out<u32> {
         let mut port = self.port.borrow_mut();
+        let Some(number) = port.pipe_of(pipe) else { return Out::new(DENIED, 0) };
         let until = port.sys.now_us().saturating_add(CLOSE_WAIT_US);
         // No answer confirms no stop.
-        let code = port.call(self.claim, Op::PipeClose, pipe, &self.parks, Some(until)).map_or(FAULT, |o| o.code);
+        let code = port.call(self.claim, Op::PipeClose, number as u32, &self.parks, Some(until)).map_or(FAULT, |o| o.code);
         if matches!(code, OK | FAULT) {
-            port.closed(pipe as usize);
+            port.mirrors[pipe as usize] = None;
         }
         if code == FAULT {
             port.mem(self.claim).quarantine();
@@ -338,10 +370,11 @@ impl<S: Sys> UsbDevice for RingSession<'_, '_, S> {
     }
 
     fn stream_cancel(&mut self, pipe: u32, stream: u32) -> Out<u32> {
-        if pipe > 0xffff || stream > 0xffff {
+        if stream > 0xffff {
             return Out::new(BAD_ARGUMENT, 0);
         }
-        Out::new(self.ask(Op::StreamCancel, pipe | stream << 16).code, 0)
+        let Some(number) = self.port.borrow().pipe_of(pipe) else { return Out::new(DENIED, 0) };
+        Out::new(self.ask(Op::StreamCancel, number as u32 | stream << 16).code, 0)
     }
 }
 

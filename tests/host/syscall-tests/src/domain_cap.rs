@@ -507,6 +507,78 @@ fn a_parent_waits_on_one_child_by_its_handle() {
     done(&[me, stranger], &[pd, ad, xd]);
 }
 
+/// **A wait for a subtree takes the child's note once all beneath it ended**, also what outlived the child. Until then the note stays;
+/// one who is not the parent is told so at once.
+#[test]
+fn wait_takes_the_subtree() {
+    let _g = serial();
+    let wait = |h: u64, flags| {
+        let mut out = SyscallOut::new();
+        let rc = sys_invoke(h, INVOKE_REGS | u64::from(DOMAIN_WAIT), 0, flags, 0, 0, &mut out);
+        (rc, out.regs[0])
+    };
+    let (pd, bd, xd) = (domain::create().unwrap(), domain::create().unwrap(), domain::create().unwrap());
+    let kid = domain::create_child(bd).unwrap();
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW).unwrap().user_word(me);
+    assert!(domain::leave(bd));
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    assert_eq!(wait(hb, 2).0, errno(Status::Invalid), "a flag that is none");
+    assert_eq!(wait(hb, WAIT_SUBTREE).0, errno(Status::TimedOut), "what it started runs");
+    assert_eq!(azos_sched::shim_take_exit_table().unwrap().0.len(), 1, "the note stays");
+
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[]);
+    let stranger = task_in(SLOT_OTHER, xd);
+    let theirs: Cap<DomainTarget> = azos_caps::cap_store::grant(stranger, CapPerms::READ, bd).unwrap();
+    assert_eq!(wait(theirs.raw().user_word(stranger), WAIT_SUBTREE).0, errno(Status::NotChild));
+    azos_sched::set_current_task_tid(me);
+    assert!(domain::leave(kid));
+    assert_eq!(wait(hb, WAIT_SUBTREE), (i64::from(b), 3));
+    assert_eq!(wait(hb, WAIT_SUBTREE).0, errno(Status::NotChild), "reaped");
+    done(&[me, stranger], &[pd, xd]);
+}
+
+/// The place of a child that ended starts its generations over while its parent sleeps in a wait for all beneath it. The kernel keeps
+/// nothing of the old Domain then: the wait says the handle is gone, not that all ended, and the note stays.
+///
+/// **Canary (mutant `subtree-wait-past-the-wrap`).** It takes the note with a grandchild running.
+#[test]
+fn subtree_wait_past_the_wrap() {
+    static ENDED: AtomicU32 = AtomicU32::new(0);
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    fn wrap() {
+        let slot = domain::index(ENDED.load(Ordering::SeqCst));
+        assert!(domain::seed_gen(slot, domain::LAYOUT.gen_max()));
+        let next = domain::create().unwrap();
+        assert_eq!((domain::index(next), domain::LAYOUT.gen(next)), (slot, 1), "its place starts over");
+        NEXT.store(next, Ordering::SeqCst);
+    }
+    let _g = serial();
+    domain::set_sweep_hook(|slot| {
+        azos_caps::cap::objref::sweep_index(ty::DOMAIN, slot);
+    });
+    let (pd, bd) = (domain::create().unwrap(), domain::create().unwrap());
+    let kid = domain::create_child(bd).unwrap();
+    let me = task_in(SLOT_PARENT, pd);
+    let b = child_in(bd);
+    let hb = crate::domain_cap::mint(me, b, CapPerms::RW).unwrap().user_word(me);
+    assert!(domain::leave(bd));
+    azos_sched::shim_program_exit_notes(&[exit_note(me, b, 3, bd)], &[]);
+    azos_sched::shim_set_live_domains(&[]);
+    ENDED.store(bd, Ordering::SeqCst);
+    *crate::ushell::ASLEEP.lock().unwrap() = Some(wrap);
+    let mut out = SyscallOut::new();
+    let rc = sys_invoke(hb, INVOKE_REGS | u64::from(DOMAIN_WAIT), WAIT_FOREVER, WAIT_SUBTREE, 0, 0, &mut out);
+    let next = NEXT.load(Ordering::SeqCst);
+    assert_ne!(next, 0, "it slept");
+    assert_eq!(domain::live(kid), 1);
+    assert_eq!(rc, errno(Status::CapStale));
+    assert_eq!(azos_sched::shim_take_exit_table().unwrap().0.len(), 1, "the note stays");
+    done(&[me], &[pd, kid, next]);
+}
+
 /// **A ring reaps the child its owner's handle names, once:** nothing while it
 /// runs, then its note; `NotChild` when it is reaped or the owner is not its
 /// parent; and a handle with no `WAIT` class or gone from the table reaches no

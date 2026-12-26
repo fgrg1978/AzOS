@@ -156,8 +156,12 @@ impl<const W: usize, const R: usize> Returned<W, R> {
     /// The oldest range is ready if more than `limit` bytes wait; the last one waits alone whatever its length, but with `limit` 0.
     /// `false`: none left the quarantine.
     pub fn trim(&mut self, limit: usize) -> bool {
-        let held: u32 = self.waiting.list().iter().map(|r| r.pages).sum();
-        held > page(limit) && (self.waiting.len > 1 || limit == 0) && self.release_one()
+        self.waiting().0 > page(limit) && (self.waiting.len > 1 || limit == 0) && self.release_one()
+    }
+
+    /// The pages that wait, and in how many ranges.
+    pub fn waiting(&self) -> (u32, usize) {
+        (self.waiting.list().iter().map(|r| r.pages).sum(), self.waiting.len)
     }
 
     /// The oldest range is ready. `false`: none was waiting.
