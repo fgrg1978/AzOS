@@ -3,7 +3,7 @@
 //! `azos_uefi::riscv`: a riscv64 machine's ACPI tables, and what the kernel's own readers find in the tree made of them.
 
 use crate::acpi::{sdt, seal, RSDP};
-use crate::arm::{entry, fields, firmware, madt, prop, table, words};
+use crate::arm::{entry, fields, firmware, madt, prop, table, tpm_told, words};
 use crate::{memory, pci, GIB, MIB, STRIDE};
 use azos_dtb::{dtb_cpu_regs, dtb_imsic_files, dtb_parse, dtb_pci_host, dtb_plic_contexts, dtb_stdout_node};
 use azos_uefi::describe::Machine;
@@ -90,6 +90,12 @@ fn kernel_reads_plic_machine() {
     assert_eq!(words(&prop(&t, b"ns16550a", b"interrupts").unwrap()), [10]);
     assert_eq!(unsafe { dtb_pci_host(t.as_ptr()) }.unwrap().mem32.unwrap().cpu_base, 0x4000_0000);
     assert_eq!(prop(&t, b"pci-host-ecam-generic", b"msi-parent"), None);
+}
+
+/// Mutant `acpi-tpm-untold-riscv`.
+#[test]
+fn riscv_tpm2_table_is_told() {
+    tpm_told(wired(), tree);
 }
 
 /// Canary `imsic-order-ignored`: the kernel computes a hart's file from its number.

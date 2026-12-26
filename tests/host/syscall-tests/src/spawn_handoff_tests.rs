@@ -384,7 +384,7 @@ fn an_endpoint_made_again_under_the_name_is_another() {
     teardown();
 }
 
-/// The owner moves the file hook makes (`FileOps::restamp`): `(fd, from, to)`.
+/// The owner moves the file hook makes (`FileOps::restamp`, `FileOps::give_back`): `(fd, from, to)`.
 static OWNERS: std::sync::Mutex<Vec<(i32, u32, u32)>> = std::sync::Mutex::new(Vec::new());
 
 struct Owners;
@@ -403,6 +403,10 @@ impl crate::file_ops::FileOps for Owners {
     fn restamp(&self, fd: i32, from: u32, to: u32) -> Result<(), azos_caps::cap::CapError> {
         OWNERS.lock().unwrap().push((fd, from, to));
         Ok(())
+    }
+    fn give_back(&self, fd: i32, holder: u32, owner: u32) -> bool {
+        OWNERS.lock().unwrap().push((fd, holder, owner));
+        true
     }
 }
 
@@ -471,6 +475,27 @@ fn the_undo_puts_back_what_moved_at_each_failure_point() {
     assert!(held(SHELL, file).is_some(), "an entry that never moved was touched");
     cap_store::__clear_move_claim_hook_for_tests();
     crate::file_ops::__file_ops_clear_for_tests();
+    teardown();
+}
+
+/// **A spawn that does not go ahead gives back the uses its loan took.**
+///
+/// **Canary (mutant `undone-loan-keeps-quota`).** The spawner keeps its capability with no use left.
+#[test]
+fn undone_loan_returns_its_uses() {
+    use azos_caps::cap::{caveat, quota, CapExt, Caveat, Caveats};
+    let _g = serial();
+    let _s = scene(CapPerms::WRITE.union(CapPerms::TRANSFER));
+    let uses = Caveats::NONE.with(Caveat::new(caveat::QUOTA, quota::count(3).unwrap())).unwrap();
+    let w = Warrant { caveats: uses, ..Warrant::ROOT };
+    let rights = CapPerms::RW.union(CapPerms::DELEGATE);
+    let shm = cap_store::with_table(SHELL, |t| t.grant_warranted(ty::SHM, rights, 45, CapExt::NONE, w)).flatten().unwrap();
+    let left = || cap_store::with_table(SHELL, |t| t.warrant_of(shm)).flatten().unwrap().caveats.as_slice()[0].arg;
+    let mut p = plan(SHELL, &[Move::handle(Role::Log, shm.user_word(SHELL))]).unwrap();
+    p.moving[0].moved = p.moving[0].transfer(SHELL, CHILD).unwrap();
+    assert_eq!(left(), 0, "the loan has them");
+    p.undo(SHELL, CHILD);
+    assert_eq!((left(), cap_store::occupied(CHILD)), (3, 0));
     teardown();
 }
 

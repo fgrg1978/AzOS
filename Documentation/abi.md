@@ -871,7 +871,7 @@ status. A number is never renumbered or reused; a new status takes `LAST + 1`,
 so `LAST` tells which statuses a kernel names. The numbers overlap Linux's
 errnos and mean other things.
 
-The errors surface is versioned by `error::STATUS_VERSION` alone (1.7); `ABI`
+The errors surface is versioned by `error::STATUS_VERSION` alone (1.8); `ABI`
 versions the syscall surface. An added status, family member or fault kind raises
 the minor, and a renumbering or a removal is not allowed. The enum, `Status::ALL`
 and the text come from one list in `error.rs`, and `tests/host/abi-tests` holds
@@ -1463,7 +1463,7 @@ major.
 | syscall table, `SYS_INVOKE` ops | `ABI` 1.8, provisional | `abi::syscall_nr`, `abi::invoke` |
 | shared types | `ABI` 1.8, frozen | `abi::{time, trace, rt_levels, version, fs, mem, mobility, budget, keys_ops, permit}` |
 | `cap` (register-wide handle word, non-negative return) | `ABI` 1.8, provisional; its rights, caveat kinds, kinds and types frozen | `abi::cap` |
-| errors | `STATUS_VERSION` 1.7, frozen | `abi::error`, `abi::exit_note` |
+| errors | `STATUS_VERSION` 1.8, frozen | `abi::error`, `abi::exit_note` |
 | `SpawnReq`, `StartupBlock` | 3.2, 3.0, frozen | `abi::ushell` |
 | `SpawnReq` and `StartupBlock` arguments (`argc`, `argv_bytes`, `argv`) | provisional | `abi::ushell` |
 | the ring-3 file system methods `Node.read`, `Node.write`, `Node.seek`, `Dir.readdir` | provisional | `azos_devif::fs` |

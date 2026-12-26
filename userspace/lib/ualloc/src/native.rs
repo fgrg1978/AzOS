@@ -75,26 +75,9 @@ impl Sys for NativeSys {
             n += 1;
         }
         sys::println(&line[..n]);
-        trap()
+        azos_rt_core::trap()
     }
 }
-
-/// A trap instruction: the kernel kills the task and reports the fault.
-#[cfg(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64"))]
-fn trap() -> ! {
-    // SAFETY: a trap instruction; the kernel ends the task.
-    unsafe {
-        #[cfg(target_arch = "riscv64")]
-        core::arch::asm!("ebreak", options(noreturn));
-        #[cfg(target_arch = "aarch64")]
-        core::arch::asm!("brk #0", options(noreturn));
-        #[cfg(target_arch = "x86_64")]
-        core::arch::asm!("ud2", options(noreturn));
-    }
-}
-
-#[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
-compile_error!("ualloc: no trap instruction for this ISA (riscv64, aarch64, x86_64)");
 
 const CFG: Config = Config {
     quarantine_bytes: azos_limits::USER_ALLOC_QUARANTINE_KB * 1024,

@@ -12,6 +12,7 @@ use azos_abi::error::Status;
 use azos_decision::{numbers, Verdict};
 use azos_irq::IrqChip;
 use azos_sync::SpinLock;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// What the kernel does to a function's table. Each runs outside every lock of this crate, and asks back (`live`, `gone`) under
 /// its own, so a bind and an end of the same vector cannot leave each other's entry.
@@ -30,6 +31,14 @@ pub struct Hooks {
 
 static HOOKS: SpinLock<Option<Hooks>> = SpinLock::new(None);
 
+/// Functions that were reset or left the bus, counted before their bindings are ended. A bind reads it before it asks who its function
+/// is and again once its binding is stored: a change means the function may be gone and its requester id another device's or driver's.
+static ENDED: AtomicU64 = AtomicU64::new(0);
+
+fn none_ended(seen: u64) -> bool {
+    ENDED.load(Ordering::SeqCst) == seen || cfg!(feature = "msi-bind-across-departure-canary")
+}
+
 /// Install the kernel's answers. Boot, before the first ring-3 task.
 pub fn set_table_hooks(h: Hooks) {
     *HOOKS.lock() = Some(h);
@@ -46,6 +55,8 @@ pub enum MsiError {
     Bind(BindError),
     /// The binding or the table went away meanwhile. Nothing stays bound.
     NotWritten,
+    /// The caller has no function to bind a vector of.
+    Source(Status),
 }
 
 /// Is the binding `serial` of vector `k` of `rid` there still? Asked under the table hold that mints its handle.
@@ -69,27 +80,34 @@ pub fn handle_resource(rid: u16, k: u16, bound: &Bound) -> Option<u32> {
     function_slot(rid, k).map(|slot| irq_bind::binding_resource(slot, bound.gen))
 }
 
-/// Bind vector `k` of the function `rid` to a port, as [`irq_bind::irq_bind_port`] binds a line. A vector another task binds is
-/// `Busy`. The caller holds the function.
+/// Bind vector `k` of the function `source` names to a port, as [`irq_bind::irq_bind_port`] binds a line; the function's requester id
+/// is answered too. A vector another task binds is `Busy`. `source` is asked again when a function ended meanwhile, so what stays
+/// bound is of a function the caller held after the last one ended.
 pub fn bind<C: IrqChip>(
-    chip: &C, rid: u16, k: u16, tid: u32, port_ref: u32, key: u64, route: Route,
-) -> Result<Bound, MsiError> {
+    chip: &C, source: impl Fn() -> Result<u16, Status>, k: u16, tid: u32, port_ref: u32, key: u64, route: Route,
+) -> Result<(u16, Bound), MsiError> {
     let hooks = (*HOOKS.lock()).filter(|h| (h.allowed)()).ok_or(MsiError::Unsupported)?;
-    let (table, ceiling) = (hooks.vectors)(rid);
-    let slot = function_slot(rid, k).filter(|_| k < table).ok_or(MsiError::NoVector)?;
-    if k >= ceiling && !cfg!(feature = "msi-no-ceiling-canary") {
-        numbers::record_msi_vector(Verdict::Refuse, tid, 0, slot, numbers::MsiWhy::OverCeiling);
-        return Err(MsiError::OverCeiling);
-    }
-    let bound = irq_bind::irq_bind_port(slot, tid, port_ref, key, route).map_err(MsiError::Bind)?;
-    let written = bound.msi.is_some_and(|m| {
-        (hooks.program)(rid, k, (m.address, m.data), &|| stands(slot, bound.serial))
-    });
-    if !written {
+    loop {
+        let seen = ENDED.load(Ordering::SeqCst);
+        let rid = source().map_err(MsiError::Source)?;
+        let (table, ceiling) = (hooks.vectors)(rid);
+        let slot = function_slot(rid, k).filter(|_| k < table).ok_or(MsiError::NoVector)?;
+        if k >= ceiling && !cfg!(feature = "msi-no-ceiling-canary") {
+            numbers::record_msi_vector(Verdict::Refuse, tid, 0, slot, numbers::MsiWhy::OverCeiling);
+            return Err(MsiError::OverCeiling);
+        }
+        let bound = irq_bind::irq_bind_port(slot, tid, port_ref, key, route).map_err(MsiError::Bind)?;
+        // The store went under the table's hold and `end_all` counts before it takes that hold: either it finds this binding, or the
+        // count read here has moved.
+        let current = || stands(slot, bound.serial) && none_ended(seen);
+        if current() && bound.msi.is_some_and(|m| (hooks.program)(rid, k, (m.address, m.data), &current)) {
+            return Ok((rid, bound));
+        }
         irq_bind::irq_unbind_generation(chip, slot, tid, bound.serial);
-        return Err(MsiError::NotWritten);
+        if none_ended(seen) {
+            return Err(MsiError::NotWritten);
+        }
     }
-    Ok(bound)
 }
 
 /// Remove `tid`'s binding of vector `k`, as [`irq_bind::irq_remove`] a line's.
@@ -109,6 +127,7 @@ pub fn function_gone<C: IrqChip>(chip: &C, rid: u16) {
 }
 
 fn end_all<C: IrqChip>(chip: &C, rid: u16, why: Status) {
+    ENDED.fetch_add(1, Ordering::SeqCst);
     while let Some((slot, tid)) = lines::message_where(|b| slot_function(b.irq).is_some_and(|(r, _)| r == rid)).map(|b| (b.irq, b.owner_task)) {
         if !irq_bind::end_binding(chip, slot, tid, why) {
             return;

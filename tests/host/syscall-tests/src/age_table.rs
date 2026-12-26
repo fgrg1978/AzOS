@@ -7,10 +7,7 @@ use azos_mm::pager::Ages;
 
 #[test]
 fn table_takes_frames_from_ram() {
-    if azos_mm::aging::CEILING == 0 {
-        eprintln!("NOT RUN: MM_RECLAIM_COMPRESS is off in this cell");
-        return;
-    }
+    host_needs!(azos_mm::aging::CEILING > 0, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let before = azos_mm::pmm::free_pages();
     {

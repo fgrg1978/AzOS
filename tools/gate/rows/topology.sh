@@ -979,11 +979,15 @@ gate_rows_opt_host_row() {
 # the line given (the suites' robot cell has it at its default). The row fails
 # when the line does not survive `olddefconfig` (a symbol that depends on
 # something the cell does not have), so it never passes on the default.
-# opt_host_cfg <suite> <CONFIG_X=val[+CONFIG_Y=val...]>: writes the cell's configuration with the lines set (path `$AZOS_OUT/build/opt-host-<suite>-<first symbol>.config`). Fails when a line does not survive `olddefconfig`.
+# opt_host_file <suite> <lines>: the configuration of those lines, a file for each set of them.
+opt_host_file() { echo "$AZOS_OUT/build/opt-host-$1-${2%%=*}-$(printf '%s' "$2" | cksum | cut -d' ' -f1).config"; }
+# opt_host_cfg <suite> <CONFIG_X=val[+CONFIG_Y=val...]>: writes the cell's configuration with the lines set to opt_host_file, whole and
+# only when it differs: two rows with the same lines may run at once. Fails when a line does not survive `olddefconfig`.
 opt_host_cfg() {
-    local suite="$1" opt="$2" one want wants=() OPT_CFG
-    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
-    cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$OPT_CFG"
+    local suite="$1" opt="$2" one want wants=() OPT_CFG file
+    file="$(opt_host_file "$suite" "$opt")"
+    OPT_CFG="$(mktemp "$file.XXXXXX")" || return 1
+    cat "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" >"$OPT_CFG"
     for one in ${opt//+/ }; do
         want="$one"
         case "$one" in *=n) want="# ${one%%=*} is not set" ;; esac
@@ -994,15 +998,17 @@ opt_host_cfg() {
     for want in "${wants[@]}"; do
         grep -qxF "$want" "$OPT_CFG" || { echo "      $OPT_CFG lost $want"; return 1; }
     done
+    rm -f "${OPT_CFG:?}.old"
+    if cmp -s "$OPT_CFG" "$file"; then rm -f "${OPT_CFG:?}"; else mv -f "$OPT_CFG" "$file"; fi
 }
-opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter> [extra cargo test flag]
+opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filters, a space between two> [extra cargo test flag]
     local label="$1" suite="$2" opt="$3" filt="$4" out why
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     why="$(opt_host_cfg "$suite" "$opt")" || { bad; echo "$why"; return; }
-    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
+    OPT_CFG="$(opt_host_file "$suite" "$opt")"
     KCONFIG_CONFIG="$OPT_CFG" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${opt%%=*}" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- "$filt"
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release ${5:+"$5"} -- $filt
     if [ -n "$(host_skips_unmet "$out" "$opt")" ]; then
         bad; echo "      $opt is set, yet tests returned early:"; host_skips_unmet "$out" "$opt" | sed -n '1,6s/^/        /p'
     elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
@@ -1010,7 +1016,7 @@ opt_host_row() { # <label> <suite> <CONFIG_X=val[+CONFIG_Y=val...]> <test filter
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
-# preset_host_row <label> <suite> <preset cell> <CONFIG_X=val the preset gives by itself> <test>: one host test over the rows and limits of
+# preset_host_row <label> <suite> <preset cell> <CONFIG_X=val the preset gives by itself> <tests, a space between two>: host tests over the rows and limits of
 # a shipped preset. The row fails when the preset no longer gives the option, so the test never passes on a preset that has it off.
 # With a sixth argument, <CONFIG_X=n>, that line is set by hand on the preset, and <CONFIG_X=val ...> is what must come of it.
 preset_host_row() {
@@ -1024,10 +1030,10 @@ preset_host_row() {
     fi
     grep -qxF "$want" "$cfg" || { bad; echo "      $cell does not give $want"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${cell}${set:+-${set%%=*}}" \
-        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release -- "$test"
+        host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release -- $test
     if [ -n "$(host_skips "$out")" ]; then
         bad; echo "      $cell gives $want, yet the test returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
-    elif echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+    elif echo "$out" | qgrep -qE "test result: ok\. $(set -- $test; echo $#) passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
@@ -1038,7 +1044,7 @@ opt_canary_row() {
     ci_tier_skips "$label" && return 0
     printf "  %-26s" "${label}..."
     why="$(opt_host_cfg "$suite" "$opt")" || { bad; echo "$why"; return; }
-    OPT_CFG="$AZOS_OUT/build/opt-host-${suite}-${opt%%=*}.config"
+    OPT_CFG="$(opt_host_file "$suite" "$opt")"
     KCONFIG_CONFIG="$OPT_CFG" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/${suite}-${opt%%=*}-canary" \
         host_cargo out "${REPO_ROOT}/tests/host/${suite}" test --release --features "$feat" -- "$test"
     if echo "$out" | qgrep -qE "(test |::)${test} \.\.\. FAILED" \
@@ -1060,6 +1066,7 @@ host_job host_canary_row "topology: floor early canary (host)" topology-tests to
 host_job host_canary_row "topology: floors early canary (host)" topology-tests topo-floor-early-canary stored_floor_holds_while_pending
 host_job host_canary_row "topology: refused mark canary (host)" topology-tests floor-refused-commit-canary refused_boot_good_raises_nothing
 host_job mutant_row "topology: built-in row names a CPU canary" builtin-row-names-cpu-3
+host_job mutant_row "autorun: a set program sized by its file canary" autorun-set-by-file-name
 host_job mutant_row "boot-good: claimed row counts canary" boot-row-claimed-counts
 host_job mutant_row "boot-good: facts of another row canary" boot-hold-row-shifted
 host_job mutant_row "boot-good: console program not asked canary" boot-hold-console-lost
@@ -1250,6 +1257,12 @@ host_job host_canary_row "records: one-copy erase canary" topology-tests account
 # device-view-canary: the name server's row holds the device view (id, floor, boot count) too.
 host_job host_canary_row "inspect: device view holders canary" topology-tests device-view-canary \
     the_device_view_goes_to_the_installer_and_the_rpc_server_only
+# The view that names the USB devices: only the rows that ask an administrator about one hold it, by the built-in rows (on a preset
+# whose console and SSH server both ask) and by the never-allow rule.
+host_job preset_host_row "inspect: USB view holders (server)" topology-tests server-server-riscv64-dev+qemu CONFIG_SSHD_USB_APPROVE=y \
+    usb_view_goes_to_who_asks
+host_job host_canary_row "topology: any row holds the USB names canary" topology-tests usb-names-any-row-canary \
+    usb_names_go_to_named_rows
 } # gate rows
 
 # gate-slot: opt_s_canary_row 640
@@ -1335,9 +1348,12 @@ host_job host_canary_row "topology: pressure grant list canary" topology-tests p
 host_job host_canary_row "topology: victim lookup grant canary" topology-tests victim-grant-unchecked-canary pressure_victim_by_grant
 host_job host_group_row "loader: ASLR placement and relocation (host)" sched-wake-tests aslr_tests::
 host_job host_canary_row "loader: ASLR fixed seed canary (host)" sched-wake-tests aslr-fixed-seed-canary draw_stays_in_places
-# The suite's cell has MCP_BRIDGE and ZENOH_GW off: only this row shows their `linkkey` masks.
-host_job opt_host_row "linkkey: stream services hold no link_dh" topology-tests CONFIG_MCP_BRIDGE=y+CONFIG_ZENOH_GW=y \
+# The suite's cell has these services off. Both rows set the same lines, so they share one build: the first shows the `linkkey`
+# masks, the second the whole authority of each service.
+host_job opt_host_row "linkkey: stream services hold no link_dh" topology-tests CONFIG_MCP_BRIDGE=y+CONFIG_ZENOH_GW=y+CONFIG_RPC_QUIC=y+CONFIG_CONSOLE_LOGIN=y+CONFIG_FS_EXT4_RING3=y+CONFIG_VIRT_HOSTED=y+CONFIG_HV_EXAMPLE_GUEST=y \
     no_task_row_may_read_the_board_seed
+host_job opt_host_row "topology: rows of the opt-in services" topology-tests CONFIG_MCP_BRIDGE=y+CONFIG_ZENOH_GW=y+CONFIG_RPC_QUIC=y+CONFIG_CONSOLE_LOGIN=y+CONFIG_FS_EXT4_RING3=y+CONFIG_VIRT_HOSTED=y+CONFIG_HV_EXAMPLE_GUEST=y \
+    "the_bridge_row the_gateway_row the_relay_row the_login_service_row the_vmmd_row the_example_guest ext4d_holds_its_partition"
 } # gate rows
 
 # gate-slot: usb_limits_row 320
@@ -1360,6 +1376,8 @@ host_job host_canary_row "sshd: COREUTIL launch canary" topology-tests sshd-core
 # and the server opens its port only with one.
 host_job host_canary_row "sshd: row without login canary" topology-tests sshd-open-canary \
     ssh_starts_only_with_login
+host_job host_canary_row "topology: commands from uutils hold the root canary" topology-tests uutils-root-canary \
+    commands_hold_what_they_read
 host_job preset_host_row "sshd: row that waits for the console's key" topology-tests server-server-riscv64-dev+qemu CONFIG_SSHD=y ssh_starts_only_with_login
 } # gate rows
 
@@ -1390,7 +1408,9 @@ suspend_host_row() { # <label> <y|n> <suite> <test filter>
     suspend_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost SUSPEND_FREEZER=$2"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$3-suspend-$2" \
         host_cargo out "${REPO_ROOT}/tests/host/$3" test --release -- "$4"
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    if [ -n "$(host_skips_unmet "$out" "CONFIG_SUSPEND_FREEZER=$2")" ]; then
+        bad; echo "      SUSPEND_FREEZER=$2 is set, yet tests returned early:"; host_skips_unmet "$out" "CONFIG_SUSPEND_FREEZER=$2" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi
@@ -1417,7 +1437,9 @@ lazy_host_row() { # <label> <y|n> <test filter> [suite]
     lazy_host_cfg "$cfg" "$2" || { bad; echo "      $cfg lost LAZY_START=$2"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/$suite-lazy-$2" \
         host_cargo out "${REPO_ROOT}/tests/host/$suite" test --release -- "$3"
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    if [ -n "$(host_skips_unmet "$out" "CONFIG_LAZY_START=$2")" ]; then
+        bad; echo "      LAZY_START=$2 is set, yet tests returned early:"; host_skips_unmet "$out" "CONFIG_LAZY_START=$2" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m4 -E "^error|test result|panicked at" | sed 's/^/      /'
     fi

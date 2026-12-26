@@ -142,9 +142,7 @@ fn a_fault_on_a_promoted_block_leaves_its_leaf_alone() {
     let pt = space();
     region(RW);
     fill(pt, BLOCK_A, PAGES);
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     assert_eq!(level(pt, BLOCK_A), Some(1));
     let block_word = |pt: usize| azos_mm::vmm::leaf_level(pt, BLOCK_A).zip(azos_mm::vmm::translate(pt, BLOCK_A));
     let before = block_word(pt);
@@ -193,9 +191,7 @@ fn an_install_whose_table_was_promoted_away_is_refused() {
     let _g = serial();
     let pt = space();
     region(RW);
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     fill(pt, BLOCK_A, PAGES - 1);
     azos_mm::vmm::unmap(pt, BLOCK_A + 5 * PAGE_SIZE);
     HOOK_PT.store(pt, std::sync::atomic::Ordering::SeqCst);
@@ -288,9 +284,7 @@ fn mprotect_of_a_part_of_a_reservation_returns_its_unused_frames() {
 
 #[test]
 fn munmap_of_the_whole_promoted_block_frees_all_its_frames() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -310,9 +304,7 @@ fn munmap_of_the_whole_promoted_block_frees_all_its_frames() {
 
 #[test]
 fn munmap_of_part_of_a_promoted_block_splits_it_first() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -331,9 +323,7 @@ fn munmap_of_part_of_a_promoted_block_splits_it_first() {
 
 #[test]
 fn mprotect_rewrites_a_whole_promoted_block_and_splits_for_a_part() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -360,9 +350,7 @@ fn mprotect_rewrites_a_whole_promoted_block_and_splits_for_a_part() {
 
 #[test]
 fn a_protect_takes_write_from_a_promoted_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -399,9 +387,7 @@ fn store(pt: usize, va: usize, byte: u8) -> usize {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_keeps_the_parents_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -429,9 +415,7 @@ fn fork_keeps_the_parents_block() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn store_splits_only_the_writer() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -459,9 +443,7 @@ fn store_splits_only_the_writer() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn protect_keeps_a_block_shared() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -478,9 +460,7 @@ fn protect_keeps_a_block_shared() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn last_holder_gets_block_back() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let before_space = used();
     let pt = space();
@@ -503,9 +483,7 @@ fn last_holder_gets_block_back() {
 
 #[test]
 fn a_block_filled_while_any_fork_walk_runs_is_not_promoted() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -526,9 +504,7 @@ fn a_block_filled_while_any_fork_walk_runs_is_not_promoted() {
 
 #[test]
 fn teardown_frees_a_promoted_block_and_the_run_of_a_half_filled_one() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let before_space = used();
     let pt = space();
@@ -545,9 +521,7 @@ fn teardown_frees_a_promoted_block_and_the_run_of_a_half_filled_one() {
 
 #[test]
 fn under_memory_pressure_a_reservation_is_given_up_for_a_plain_page() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -586,9 +560,7 @@ fn watch_undo(root: usize, _va: usize, _len: usize) {
 
 #[test]
 fn undone_page_is_shot_first() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -612,9 +584,7 @@ fn undone_page_is_shot_first() {
 
 #[test]
 fn collapse_promotes_a_full_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -634,9 +604,7 @@ fn collapse_promotes_a_full_block() {
 
 #[test]
 fn collapse_copies_a_scattered_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -661,9 +629,7 @@ fn collapse_copies_a_scattered_block() {
 /// whole again; while its space is pinned it never moves. Mutants `compact-pass-ignores-pinned`, `compact-pass-no-copy`.
 #[test]
 fn compaction_moves_unpinned_pages() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -869,9 +835,7 @@ fn a_fault_on_a_word_a_run_break_has_parked_waits_for_the_plain_leaf() {
 
 #[test]
 fn the_shootdown_of_a_promotion_finds_the_slot_parked() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -896,9 +860,7 @@ fn waits_heard(f: impl FnOnce()) -> Vec<(&'static str, &'static str)> {
 
 #[test]
 fn lockdep_hears_parked_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -930,9 +892,7 @@ fn lockdep_hears_section_and_walk() {
 
 #[test]
 fn a_promotion_flushes_the_whole_space_before_its_table_goes() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -944,9 +904,7 @@ fn a_promotion_flushes_the_whole_space_before_its_table_goes() {
 
 #[test]
 fn without_the_requirement_the_promotion_is_one_swap_and_nothing_is_parked() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -960,9 +918,7 @@ fn without_the_requirement_the_promotion_is_one_swap_and_nothing_is_parked() {
 
 #[test]
 fn a_split_is_broken_before_made_too() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -981,9 +937,7 @@ fn a_split_is_broken_before_made_too() {
 
 #[test]
 fn a_walker_that_meets_the_park_waits_for_the_leaf() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -1035,9 +989,7 @@ fn the_mmu_touches_the_block(_pa: usize, level: usize) {
 /// **Canary.** One compare-and-swap, its failure unreported: the block keeps write and the call counts nothing.
 #[test]
 fn block_downgrade_survives_the_mmu() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -1064,7 +1016,7 @@ fn block_downgrade_survives_the_mmu() {
 
 #[test]
 fn block_grant_stays_with_frame() {
-    if !on() { return; }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RO);
@@ -1164,9 +1116,7 @@ fn section_skips_parked_member() {
 
 #[test]
 fn section_skips_parked_block() {
-    if !on() {
-        return;
-    }
+    host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
     let _g = serial();
     let pt = space();
     region(RW);
@@ -1298,9 +1248,7 @@ mod fork_race {
     /// **Canary** `cow-reuse-unlocked-canary`, with `MM_THP_RESV`.
     #[test]
     fn block_reuse_excludes_fork() {
-        if !on() {
-            return;
-        }
+        host_needs!(azos_mm::resv::ENABLED, "CONFIG_MM_THP_RESV=y");
         let _g = serial();
         let pt = space();
         region(RW);

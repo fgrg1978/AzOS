@@ -1115,9 +1115,7 @@ mod tests {
 
     #[test]
     fn a_requeue_pi_waiter_the_graph_refuses_wakes_requeued() {
-        if RQPI_ROWS == 0 {
-            return;
-        }
+        host_needs!(RQPI_ROWS > 0, "CONFIG_FUTEX_PI=y");
         let (cond, mutex) = (p(6, 0x400), p(6, 0x404));
         let mut t = FutexTable::new();
         let a = t.register_requeue_pi(id(50), cond, mutex, u64::MAX).unwrap();
@@ -1134,9 +1132,7 @@ mod tests {
 
     #[test]
     fn a_requeue_pi_hold_takes_one_batch_even_when_nobody_is_woken() {
-        if RQPI_ROWS == 0 || ROWS < 10 {
-            return;
-        }
+        host_needs!(RQPI_ROWS > 0 && ROWS >= 10, "CONFIG_FUTEX_PI=y");
         let (cond, mutex) = (p(6, 0x600), p(6, 0x604));
         let mut t = FutexTable::new();
         for tid in 70..80 {
@@ -1151,9 +1147,7 @@ mod tests {
 
     #[test]
     fn a_plain_waiter_ahead_of_a_requeue_pi_waiter_is_not_in_the_way() {
-        if RQPI_ROWS == 0 {
-            return;
-        }
+        host_needs!(RQPI_ROWS > 0, "CONFIG_FUTEX_PI=y");
         let (cond, mutex) = (p(6, 0x500), p(6, 0x504));
         let mut t = FutexTable::new();
         t.register(id(60), cond, u64::MAX).unwrap();
@@ -1164,9 +1158,7 @@ mod tests {
 
     #[test]
     fn a_plain_waiter_on_the_condition_refuses_a_requeue_pi() {
-        if RQPI_ROWS == 0 {
-            return;
-        }
+        host_needs!(RQPI_ROWS > 0, "CONFIG_FUTEX_PI=y");
         let (cond, mutex) = (p(6, 0x200), p(6, 0x204));
         let mut t = FutexTable::new();
         t.register(id(40), cond, u64::MAX).unwrap();

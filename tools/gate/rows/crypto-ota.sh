@@ -390,7 +390,7 @@ gate_rows_login_row() {
                 >"$work/topo.log" 2>&1; then
             bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
         fi
-        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" \
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" || ! mcopy -n -i "$img" ::SCHED.TOM "$work/SCHED.TOM" \
            || ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM" \
            || ! python3 tools/sign/gen_config_sig.py "$work/CAPS.TOM" --kconfig "$cfg" --priv tools/keys/test_priv.bin --out "$work/CAPS.SIG" >/dev/null \
            || ! mcopy -o -i "$img" "$work/CAPS.TOM" ::CAPS.TOM || ! mcopy -o -i "$img" "$work/CAPS.SIG" ::CAPS.SIG; then
@@ -500,7 +500,7 @@ gate_rows_sshd_row() {
         local cfg out more="" needs=CONFIG_SSHD=y
         cfg="$(sshd_cfg "$1")" || return 1
         case "$2" in
-            keys|kept|flood|noin|silent|alone) ;;
+            keys|kept|flood|noin|silent|alone|cat|catroot) ;;
             admin) needs=CONFIG_SSHD_ADMIN_TOOLS=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\n' ;;
             adminoff) needs='# CONFIG_SSHD_ADMIN_TOOLS is not set'; more='CONFIG_SSHD_ADMIN_TOOLS=n\n' ;;
             order|orderwrong) needs=CONFIG_SSHD_ADMIN_PASSPHRASE=y; more='CONFIG_SSHD_ADMIN_TOOLS=y\nCONFIG_SSHD_ADMIN_PASSPHRASE=y\n' ;;
@@ -614,6 +614,12 @@ sys.exit("nobody refused the connection")
                 return 1
             fi
             sk_wait '\[USB\] volume mounted at /usb'
+        }
+        sk_cat() { # a cat the server starts, lent no folder, opens no file of the volume
+            "${client[@]}" -i "$dir/k1" gate@127.0.0.1 'cat /fat/CATME.TXT' </dev/null >"$ROW_DIR/ssh.log" 2>&1
+            if grep -aqF 'read by a cat with no folder' "$ROW_DIR/ssh.log"; then SK_WHY="a cat with no folder read the file"; return 1; fi
+            tr -d '\r' <"$ROW_DIR/ssh.log" | grep -aE '^cat: ' >/dev/null && return 0
+            SK_WHY="cat said: $(tr -d '\r' <"$ROW_DIR/ssh.log" | tr '\n' ' ')"; return 1
         }
         sk_off() { # the first key's user turns the machine off
             "${client[@]}" -i "$dir/k1" gate@127.0.0.1 'power shutdown' </dev/null >"$ROW_DIR/ssh.log" 2>&1
@@ -756,6 +762,11 @@ for i in range(3):
             [ -z "$SK_SILENT" ] || { kill "$SK_SILENT" 2>/dev/null; wait "$SK_SILENT" 2>/dev/null; SK_SILENT=""; }
             return "$rc"
         fi
+        if [ "$mode" = cat ] || [ "$mode" = catroot ]; then
+            sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
+                && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' && sk_add k1 && sk_in k1 && sk_cat
+            return
+        fi
         if [ "$mode" = admin ] || [ "$mode" = adminoff ]; then
             sk_wait 'press Ctrl\+Alt\+Del' && sk_wait '\[sshd\] no key is enrolled' && sk_sak \
                 && first_user_answers sk_wait sk_type "$code" && sk_wait 'gate@azos\$ ' \
@@ -877,10 +888,10 @@ for i in range(3):
     # `oldboth` also puts back the TPM's state of the copy's moment, so k1 must log in again: the copy is a working disk,
     # and only the TPM's count keeps k1 out in `oldcopy`.
     sshd_old_copy() { # inside sshd_row, after qemu_wait; sets ended and SK_WHY
-        local tdir="$work/swtpm" spid boot i blog step rc
+        local tdir="$work/swtpm" boot blog step rc
         local -a tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis-device,tpmdev=tpm0)
         sk_snapshot() { cp "$img" "$work/old.img" && { [ "$mode" != oldboth ] || cp "$tdir/tpm2-00.permall" "$work/old.permall"; }; }
-        mkdir -p "$tdir"
+        tpm_state_new "$tdir" || { SK_WHY="$TPM_WHY"; return; }
         for boot in 1 2; do
             blog="${log%.log}-boot1.log"; step=oldset
             if [ "$boot" = 2 ]; then
@@ -888,21 +899,17 @@ for i in range(3):
                 mv "$work/old.img" "$img" || { SK_WHY="no copy of the disk"; return; }
                 [ "$mode" != oldboth ] || cp "$work/old.permall" "$tdir/tpm2-00.permall" || { SK_WHY="no copy of the TPM"; return; }
             fi
-            rm -f "$tdir/sock"
-            swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate >"$work/swtpm$boot.log" 2>&1 &
-            spid=$!; i=0
-            while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
-            if [ ! -S "$tdir/sock" ]; then
-                kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; SK_WHY="swtpm did not open its socket (boot $boot)"; return
-            fi
+            tpm_swtpm_start "$tdir" "$work/boot$boot.bus" || { SK_WHY="boot $boot: $TPM_WHY"; return; }
             sshd_qemu "$isa" "$kimg" "$img" "$in" "$blog" ${nic[@]+"${nic[@]}"} "${tpm[@]}"
             pid=$SSHD_QPID
             exec 8>"$in"
             if ssh_keys_script "$blog" "$pid" "$port" "$code" "$work" "$step"; then rc=0; else rc=1; fi
             kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
             exec 8>&-
-            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+            tpm_swtpm_down
             [ "$rc" = 0 ] || { [ "$boot" = 2 ] || SK_WHY="boot 1: ${SK_WHY:-it stopped}"; return; }
+            SK_WHY="$(tpm_bus_verdict "$work/boot$boot.bus")"
+            [ -z "$SK_WHY" ] || return
         done
         ended=yes
     }
@@ -922,6 +929,7 @@ for i in range(3):
             usb|usbwrong) feats="qemu,pci,usb-xhci,usb-storage-volume" ;;
             oldcopy|oldboth) feats="qemu,tpm" ;;
         esac
+        [ "$mode" = catroot ] && feats="qemu,azos_topology/uutils-root-canary"
         if [ "$isa" = rv ]; then
             tisa=riscv64; cfg="$(sshd_row_cfg rv "$mode")" || { bad; echo "      could not make a config with SSHD on"; return; }
             KCONFIG_CONFIG="$cfg" kbuild "$feats" || { bad; echo "      riscv64 kernel did not build"; return; }
@@ -934,12 +942,16 @@ for i in range(3):
             row_disk "$AZOS_OUT/build/disk-aarch64-sh.img" "$img"
         fi
         case "$mode" in
-            keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth)
+            keys|kept|flood|noin|silent|alone|admin|adminoff|order|orderwrong|usb|usbwrong|oldcopy|oldboth|cat|catroot)
                 code="$(python3 tools/sign/companion_pin_provision.py "$img" random --user-code-out -)" \
                     && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C first -f "$work/k1" && /usr/bin/ssh-keygen -q -t ed25519 -N "" -C second -f "$work/k2" \
                     && port="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')" \
                     && mkfifo "$work/console" || { bad; echo "      no board secret, SSH keys, port or console for the row"; return; }
                 case "$mode" in flood|noin) sshd_logs_fill "$img" || { bad; echo "      could not fill the log of refusals"; return; } ;; esac
+                case "$mode" in cat|catroot)
+                    printf 'read by a cat with no folder\n' >"$work/CATME.TXT" && mcopy -o -i "$img" "$work/CATME.TXT" ::CATME.TXT \
+                        || { bad; echo "      could not put the file to read on the volume"; return; } ;;
+                esac
                 in="$work/console"; nic=(-netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-device,netdev=net0)
                 case "$mode" in usb|usbwrong)
                     printf 'stick says hello\n' >"$work/HELLO.TXT" && usb_stick_image "$work/stick.img" "$work/HELLO.TXT" \
@@ -961,7 +973,7 @@ for i in range(3):
                 >"$work/topo.log" 2>&1; then
             bad; echo "      make topo-volume failed; log kept: $work/topo.log"; return
         fi
-        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM"; then
+        if ! mcopy -n -i "$img" ::CAPS.TOM "$work/CAPS.TOM" || ! mcopy -n -i "$img" ::SCHED.TOM "$work/SCHED.TOM"; then
             bad; echo "      could not read the volume's topology"; return
         fi
         if [ "$mode" = login ] && ! printf '\n[login.alice]\nid = 1\nssh_key = ["%s"]\n' "$pub" >>"$work/CAPS.TOM"; then
@@ -1001,7 +1013,8 @@ for i in range(3):
                 adminoff:no:"power shutdown refused") ok; echo "      canary caught: without the option nobody turns the machine off over SSH"; rm -f "${log:?}" ;;
                 orderwrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase starts no order"; rm -f "${log:?}" ;;
                 usbwrong:no:"wrong passphrase") ok; echo "      canary caught: another passphrase lets nothing in"; rm -f "${log:?}" ;;
-                keys:yes:*|flood:yes:*|silent:yes:*|admin:yes:*|order:yes:*|usb:yes:*) ok; rm -f "$log" ;;
+                catroot:no:"a cat with no folder read the file") ok; echo "      canary caught: a cat that holds the root reads every file"; rm -f "${log:?}" ;;
+                keys:yes:*|flood:yes:*|silent:yes:*|admin:yes:*|order:yes:*|usb:yes:*|cat:yes:*) ok; rm -f "$log" ;;
                 "kept:no:k2 is not gone: its open session was not ended, it logs in") ok; echo "      canary caught: a key that was not removed keeps its session and logs in"; rm -f "$log" ;;
                 *) bad; echo "      ${SK_WHY:-the canary passed: the row does not discriminate}"; echo "      log kept: $log" ;;
             esac
@@ -1127,6 +1140,8 @@ gate_rows_sshd_listens_with_a_login_sshd_isa() {
         par_row sshd_row "sshd: a USB stick with a wrong passphrase canary ($sshd_isa)" "$sshd_isa" usbwrong
         par_row sshd_row "sshd: an old disk copy keeps a removed key out ($sshd_isa)" "$sshd_isa" oldcopy
         par_row sshd_row "sshd: old disk copy with its old TPM canary ($sshd_isa)" "$sshd_isa" oldboth
+        par_row sshd_row "sshd: a cat lent no folder reads nothing ($sshd_isa)" "$sshd_isa" cat
+        par_row sshd_row "sshd: a cat that holds the root canary ($sshd_isa)" "$sshd_isa" catroot
 } # gate rows
 
 

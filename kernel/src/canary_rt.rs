@@ -178,6 +178,8 @@ pub(crate) const NAMES: &[&str] = &[
     "entropy-cpu-skip",
     // Not breakage: the CPU source first answers while the boot waits for a seed (gate rows `sysimage: late seed ...`).
     "entropy-cpu-late",
+    // The x86_64 probe passes over the `TPM2` table, as if nothing named a TPM (gate row `x86_64: unusable TPM2 table canary`).
+    "tpm-acpi-name-skip",
     // The device tree probe passes over a `tcg,tpm-tis-mmio` node, so the TPM is not found (gate rows `... TPM over TIS MMIO canary`).
     "tpm-tis-mmio-skip",
     // `tpm::credit`: a TPM on a board bus is credited as if TPM_BUS_TRUSTED were set (gate rows `... TPM on a bus not credited canary`).

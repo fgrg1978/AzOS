@@ -104,7 +104,8 @@ config RV_MISALIGNED_KILL
       SBI 3.0 firmware (FWFT) to hand the access to the kernel, which ends
       the task with the alignment fault it would take on the other ISAs.
       Native images are compiled without such accesses. Linux promises that
-      they work, so it stays off with the Linux personality. A hart that does
+      they work, so it stays off with the Linux personality; from Separation
+      static up the boot names that as weaker than the level. A hart that does
       them in hardware never traps, and firmware without FWFT keeps
       emulating: the console says so.
 

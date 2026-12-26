@@ -1511,6 +1511,15 @@ enum Free {
     /// The sweep's own free of a slot whose ancestor was revoked: the passes it
     /// goes on to make find the slot's children.
     Swept,
+    /// A [`Delete`](Free::Delete) of a capability that moved here and reached nobody: the open file or socket it names ends with it.
+    Lost,
+}
+
+impl Free {
+    /// The slot goes and what hangs below it stays.
+    const fn hands_on(self) -> bool {
+        matches!(self, Free::Delete | Free::Lost)
+    }
 }
 
 /// What the sweep does with a slot whose parent reference is `parent`.
@@ -1841,13 +1850,13 @@ impl CapTable {
     fn clear_at(&self, i: usize, cell: &CapSlotCell, mode: Free) {
         let w = cell.word();
         // A delete's row goes into the table while the slot is still alive.
-        if mode == Free::Delete
+        if mode.hands_on()
             && self.warrant(i).meta.load(core::sync::atomic::Ordering::Relaxed) & META_LOCAL != 0
             && !cfg!(feature = "file-lease-reparent-eager-canary")
         {
             self.reparent_local(i, w);
         }
-        let handed = mode == Free::Delete && self.hand_on(i, w);
+        let handed = mode.hands_on() && self.hand_on(i, w);
         self.mark_below(i, w, mode);
         cell.clear();
         self.note_sender(w, -1);
@@ -1925,8 +1934,8 @@ impl CapTable {
             // on, or open the window first, then owe the sweep, so a sweep
             // that takes the duty counts this revocation.
             match mode {
-                Free::Delete if m & META_KIDS == 0 => {}
-                Free::Delete => match self.slot_ref(i, w) {
+                Free::Delete | Free::Lost if m & META_KIDS == 0 => {}
+                Free::Delete | Free::Lost => match self.slot_ref(i, w) {
                     Some(from) if handed => forward_commit(from),
                     _ => forward_refused(),
                 },
@@ -3254,6 +3263,12 @@ impl CapTable {
     /// the entry it peeked is the entry it removed rather than assuming it.
     pub fn delete_raw(&self, handle: CapHandle) -> bool {
         self.free_raw(handle, Free::Delete)
+    }
+
+    /// [`delete_raw`](Self::delete_raw) of a capability that moved here and reached nobody: an open file or a socket ends with it,
+    /// for no name is left for it.
+    pub(crate) fn delete_lost(&self, handle: CapHandle) -> bool {
+        self.free_raw(handle, Free::Lost)
     }
 
     /// Kind-erased [`revoke`](Self::revoke): the slot and its subtree.

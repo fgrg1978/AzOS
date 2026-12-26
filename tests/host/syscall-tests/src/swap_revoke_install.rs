@@ -49,9 +49,7 @@ fn revoked_share_gets_no_leaf() {
 #[test]
 fn unrestorable_loan_reads_zeros() {
     use azos_mm::vmm::{handle_user_fault, Access, UserFault};
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let (a, b) = (fresh_tid(), fresh_tid());
     let _s = Scene::new(&[a, b]);
@@ -90,9 +88,7 @@ fn unrestorable_loan_reads_zeros() {
 #[test]
 fn dry_loan_restore_is_answered() {
     use azos_mm::vmm::{handle_user_fault, Access, UserFault};
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let (a, b) = (fresh_tid(), fresh_tid());
     let _s = Scene::new(&[a, b]);

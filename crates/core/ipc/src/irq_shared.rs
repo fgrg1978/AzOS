@@ -6,8 +6,8 @@
 //! function's Interrupt Status when the line fires, delivers only to the sharer whose function raised it, and silences that function
 //! until the owner answers. With the option off nothing here is reachable: `mediated` is a constant `false`.
 
-use crate::irq_bind::{end_binding, irq_remove, irq_remove_generation, irq_unbind_generation, line_refused, queue, BindError, MSI_LINE};
-use azos_abi::cap::{ty, CapHandle};
+use crate::irq_bind::{end_binding, irq_remove, irq_remove_generation, irq_unbind_generation, line_refused, queue, seed_names, BindError, MSI_LINE};
+use azos_abi::cap::CapHandle;
 use azos_abi::error::Status;
 use azos_decision::numbers::LineWhy;
 use azos_irq::intx::{Ack as Verdict, Pci2, Policy, Refuse, Shared};
@@ -215,8 +215,10 @@ pub fn route<C: IrqChip>(chip: &C, irq: u32, serial: u64, cpu: u32) -> Option<u3
 /// asked with, names the slot still. A function that left meanwhile took it back, and the slot may be another one's by now. `false`:
 /// the bind is undone.
 pub fn open<C: IrqChip>(chip: &C, irq: u32, tid: u32, seed: CapHandle, serial: u64, cpu: u32) -> bool {
-    let named = || crate::cap_store::with_table(tid, |t| !t.is_void(seed) && t.peek_raw(seed).is_some_and(|(kind, _, r)| kind == ty::IRQ && r == irq));
-    let stands = route(chip, irq, serial, cpu).is_some() && (named() == Some(true) || cfg!(feature = "intx-open-without-seed-canary"));
+    // The seed first: a binding of a slot another function took since must not have its line opened, even for the moment until it
+    // is undone. The seed is revoked before the slot can be given again, and this binding was stored after that.
+    let named = seed_names(tid, seed, irq) || cfg!(feature = "intx-open-without-seed-canary");
+    let stands = (named || cfg!(feature = "intx-route-before-seed-canary")) && route(chip, irq, serial, cpu).is_some() && named;
     if !stands {
         irq_unbind_generation(chip, irq, tid, serial);
     }
@@ -456,6 +458,7 @@ pub(crate) fn __reset_for_tests() {
 mod tests {
     use super::*;
     use crate::irq_bind::{__irq_binding_for_tests, irq_bindings_of, irq_unbind, irq_unbind_all, Route};
+    use azos_abi::cap::ty;
     use azos_irq::fake::{self, Op};
     use crate::port;
     use std::collections::HashMap;
@@ -1008,7 +1011,8 @@ mod tests {
 
     /// The capability was checked, the device left, and another function took the slot, all before the join: the binding does not stay.
     ///
-    /// Mutation: do not look at the capability again (`intx-open-without-seed-canary`): the first driver has the other's interrupts.
+    /// Mutation: do not look at the capability again (`intx-open-without-seed-canary`): the first driver has the other's interrupts;
+    /// route before the look (`intx-route-before-seed-canary`): the line opens for it until the undo.
     #[test]
     fn open_needs_the_seed() {
         let Some(_g) = setup() else { return };
@@ -1021,7 +1025,9 @@ mod tests {
         assert_eq!(slot_for(LINE, F_B + 8), Some(slot_word(0)));
         bus(|b| b.insert(F_B + 8, Func { sticks: true, ..Func::default() }));
         let bound = bind(0, A, ra).unwrap();
+        fake::take_log();
         assert!(!open(&CHIP, slot_word(0), A, s.raw(), bound.serial, 0));
+        assert!(!fake::take_log().iter().any(|op| matches!(op, Op::Route(LINE, _) | Op::Unmask(LINE))), "the line was opened for the old driver");
         assert_eq!(irq_bindings_of(slot_word(0)), 0);
         assert!(!mediated(LINE));
     }

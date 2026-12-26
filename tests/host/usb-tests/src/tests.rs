@@ -950,6 +950,9 @@ fn the_device_interface_serves_one_claim_over_messages() {
     assert_eq!(c.pipe_close(p.value).unwrap().code, azos_devif::outcome::NO_RESOURCE);
 }
 
+/// The public tree says that a device is there, its class, speed and port, and nothing that names it.
+///
+/// Mutants `usb-maker-in-public`, `usb-numbers-in-public`.
 #[test]
 fn lsusb_listing_is_published_through_the_inspection_tree() {
     use azos_inspect::{Class, NodeId, Reader, Region, Value, Writer};
@@ -984,11 +987,32 @@ fn lsusb_listing_is_published_through_the_inspection_tree() {
     assert_eq!(get("usb/devices"), 3);
     let (hs, ks, ss) = (rig.slot_of(&h) as usize - 1, rig.slot_of(&kb) as usize - 1, rig.slot_of(&st) as usize - 1);
     assert_eq!(get(&format!("usb/hc0/dev{hs}/class")), 9);
-    assert_eq!(get(&format!("usb/hc0/dev{ks}/vendor")), 0x046d);
-    assert_eq!(get(&format!("usb/hc0/dev{ks}/product")), 0xc31c);
     assert_eq!(get(&format!("usb/hc0/dev{ks}/speed")), 1);
-    assert_eq!(get(&format!("usb/hc0/dev{ss}/vendor")), 0x0781);
     assert_eq!(get(&format!("usb/hc0/dev{ss}/speed")), 3);
+    for what in ["vendor", "product", "functions", "maker", "name", "claim"] {
+        assert!(r.lookup(&format!("usb/hc0/dev{ks}/{what}")).unwrap().is_none(), "the public tree says the {what}");
+    }
+
+    // What names a device is in the view of the rows that ask a person about it, under the same place.
+    let own_words: Vec<AtomicU64> = (0..(64 * 1024) / 8).map(|_| AtomicU64::new(0)).collect();
+    let own = Region::from_atomics(&own_words);
+    let ow = Writer::init(own, Class::Public).unwrap();
+    let mut names = None;
+    ow.rebuild(|b| {
+        names = Some(azos_usb::listing::build_names(b, NodeId::ROOT, |_| false)?);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(azos_usb::listing::refresh_names(&ow, &names.unwrap(), &rig.lister.0), 0);
+    let or = Reader::open(own, Class::Public).unwrap();
+    let number = |path: &str| match or.read(or.lookup(path).unwrap().unwrap()).unwrap() {
+        Value::U64(v) => v,
+        _ => panic!("{path} is not a u64"),
+    };
+    assert_eq!(number(&format!("usb/hc0/dev{ks}/vendor")), 0x046d);
+    assert_eq!(number(&format!("usb/hc0/dev{ks}/product")), 0xc31c);
+    assert_eq!(number(&format!("usb/hc0/dev{ss}/vendor")), 0x0781);
+    assert_eq!(number(&format!("usb/hc0/dev{ss}/root_port")), 2);
     assert_eq!(get(&format!("usb/hc0/dev{ss}/root_port")), 2);
     // An empty slot reads as absent.
     let free = (0..azos_usb::MAX_DEVICES).find(|i| ![hs, ks, ss].contains(i)).unwrap();

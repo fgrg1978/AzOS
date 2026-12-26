@@ -177,6 +177,9 @@ struct World {
     deny_open: BTreeSet<Vec<u8>>,
     /// Paths the volume cannot say anything about.
     no_stat: BTreeSet<Vec<u8>>,
+    /// The active, last confirmed and running slot the kernel tells, and what it tells from the second time on.
+    slots: (u8, u8, Option<u8>),
+    slots_later: Option<(u8, u8, Option<u8>)>,
 }
 
 /// `/pkg/x/y` as `x/y`, by the installer's own mapping, or `None` when `path` is not on the native volume.
@@ -410,8 +413,11 @@ impl Platform for TestPlatform {
         }
         Ok(MemBundle(obj[..len].to_vec()))
     }
-    fn boot_slots(&mut self) -> Option<(u8, u8)> {
-        Some((0, 0))
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)> {
+        let mut w = self.0.borrow_mut();
+        let said = w.slots;
+        w.slots = w.slots_later.take().unwrap_or(said);
+        Some(said)
     }
     fn now_ns(&mut self) -> u64 {
         let mut w = self.0.borrow_mut();
@@ -460,7 +466,7 @@ impl Az {
         let (boot, mut boot_dirs) = boot_files();
         // The build provisions the staging directory with the boot volume.
         boot_dirs.insert(b"/fat/PKG".to_vec());
-        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000, deny_open: BTreeSet::new(), no_stat: BTreeSet::new() };
+        let world = World { vol, boot, boot_dirs, caps: HashMap::new(), opens: HashMap::new(), next: 0, clock: 1000, deny_open: BTreeSet::new(), no_stat: BTreeSet::new(), slots: (0, 0, Some(0)), slots_later: None };
         Az { world: Rc::new(RefCell::new(world)), dev, work: Box::new(Work::new()), topo: Box::new(Topology::empty()), caller: azos_common::envelope::ota_badge(0) as u64 }
     }
 
@@ -933,6 +939,25 @@ fn staged_twice_clears_old_set() {
         assert_eq!(w.boot.get(format!("/fat/PKG/SYS_B/{name}").as_bytes()), Some(bytes), "{name}");
     }
     assert!(w.boot.keys().all(|k| !k.ends_with(b"/.") && !k.ends_with(b"/..")), "no dot entry was ever written or removed");
+}
+
+/// The installer asks the kernel again which slot is free before it replaces a set, and hears the slot that runs.
+/// **Mutants** `pkgd-slot-not-asked-again`, `pkgd-running-untold`: red.
+#[test]
+fn installer_asks_for_the_slot_again() {
+    let mut az = Az::boot_only();
+    let (cap, len) = az.put(7, &super::update::good(5));
+    assert_eq!(az.service().update(cap, len)[0], 0);
+    let sets = |az: &Az| az.world.borrow().boot.iter().filter(|(k, _)| k.starts_with(b"/fat/PKG/SYS_")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    let chosen = sets(&az);
+    az.world.borrow_mut().slots_later = Some((1, 0, Some(0)));
+    let (cap, len) = az.put(8, &super::update::good(6));
+    let reply = az.service().update(cap, len);
+    assert_eq!(step_name(reply[0]), "update slot");
+    assert_eq!(sets(&az), chosen);
+
+    let main = include_str!("../../../../userspace/services/pkgd/src/main.rs");
+    assert!(main.contains("Some((active, last_good, sys::families::ota_status_running(o.value)))"));
 }
 
 /// **The installer keeps a file's handle whole.** Every file the machine opens here is named by a word with bits above

@@ -105,9 +105,7 @@ fn late_call_holds_the_zero() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     crate::file_ops::set_file_ops(&LATE);
     let _t = Ticks::start();
     for (what, op) in LATE_OPS {

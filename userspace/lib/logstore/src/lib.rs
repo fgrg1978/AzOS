@@ -5,6 +5,7 @@
 
 #[path = "../../../../crates/drivers/console/src/klog/wire.rs"]
 pub mod wire;
+pub mod batch;
 pub mod stall;
 pub mod store;
 

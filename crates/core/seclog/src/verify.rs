@@ -710,6 +710,11 @@ impl Verifier {
         self.resolve(false, out);
     }
 
+    /// `d` is under a seal that ends at `through`, and its sealer folded it: one that the sealer lost is in no count, and explains nothing.
+    fn counted(&self, d: &Declared, through: u64) -> bool {
+        d.seq < through && !self.b.sealer_loss.contains(d.seq)
+    }
+
     /// Declarations this seal covers must add up to what it says the kernel declared since the previous seal that confirmed any. An anchor that did not check is ignored. A mismatch is evidence.
     fn confirm_declarations(&mut self, seq: u64, s: &Seal, anchor_ok: bool, out: &mut dyn FnMut(Finding)) {
         let boot = self.boot;
@@ -733,7 +738,7 @@ impl Verifier {
         let mut kept = [NO_DECLARED; UNVERIFIED];
         let mut nkept = 0;
         for d in &covered[..self.b.npending] {
-            if d.seq < s.through {
+            if self.counted(d, s.through) {
                 let Some(next) = sum.checked_add(d.count) else {
                     self.emit(Finding::Malformed { boot, seq }, out);
                     return;
@@ -741,7 +746,7 @@ impl Verifier {
                 sum = next;
                 digest = declaration(&digest, d.first, d.count, &d.by_class, d.sink_alive);
                 i += 1;
-            } else {
+            } else if d.seq >= s.through {
                 kept[nkept] = *d;
                 nkept += 1;
             }
@@ -751,7 +756,7 @@ impl Verifier {
             && base.is_some_and(|b| s.sink_lost.checked_sub(b.0) == Some(sum) && s.sink_digest == digest);
         if confirmed || cfg!(feature = "canary-no-declaration-check") {
             for d in &covered[..self.b.npending] {
-                if d.seq < s.through {
+                if self.counted(d, s.through) {
                     self.b.sink_loss.add(d.first, d.count);
                 }
             }

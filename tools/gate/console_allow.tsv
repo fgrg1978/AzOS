@@ -31,6 +31,7 @@ ktest disk RT-inline canary \((rv|arm|x86)\)	*	Bail out! ktest: ioring_fsync_com
 ktest slab canary \((rv|arm)\)	*	Bail out! ktest: kheap_slab_selftest panicked	canary slab-freelist-canary panics in that test on purpose
 ktest hardened bad free halts \((rv|arm|x86)\)	*	Bail out! ktest: mm_refused_free_halts panicked	canary pmm-expect-halt makes the refused free reach the PMM_BAD_FREE_HALT stop of the Hardened posture, which panics in that test on purpose
 ktest weaker than its level( canary)? \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (FW_MEM_VET|SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	the row sets that policy below its level on purpose
+security: Linux at the static level( canary)? \((rv|arm|x86)\)	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (PERSONALITY_LINUX|RV_MISALIGNED_KILL|SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED|USB_HID_ADMIT) 	the row turns the Linux personality on in Separation static, on a gate volume with no link key and no signed slot
 ktest hardened .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a gate volume has no link key and no signed slot, so the row relaxes both by hand
 x86_64( tpm)?: .*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (SECURE_BOOT_ENFORCED|LINK_PROVISIONING_ENFORCED)	a Hardened cell on a gate volume with no signed slot
 boot: x86_64 desktop.*	warn	\[SECURITY\] WEAKER THAN ITS LEVEL: (CONSOLE_LOGIN|SECURE_BOOT_ENFORCED)	the row types at the shell of a volume with no user and no signed slot

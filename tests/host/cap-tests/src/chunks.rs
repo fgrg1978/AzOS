@@ -3,6 +3,10 @@
 // A table grows by chunks of slots and gives them back. With one chunk to a table (CAP_CHUNK_SLOTS at its maximum, or no RCU_QSBR)
 // the tests of the far chunks have nothing to look at.
 
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 use super::*;
 use crate::cap::chunk::{freed_for_tests, linked_for_tests, room_for_tests, void_is_empty_for_tests, FAR, FAR_BYTES, SLOTS};
 use crate::cap::{between_loads, caveat, Caveat, CapHandle, Caveats, Warrant, MAX_CAPS_PER_TASK};
@@ -23,9 +27,7 @@ fn far(t: &Task) -> usize {
 #[test]
 fn table_grows_and_shrinks() {
     let _g = wguard();
-    if FAR < 2 {
-        return;
-    }
+    host_needs!(FAR >= 2, "CONFIG_CAP_CHUNK_SLOTS=64");
     kmem_fake::install();
     let t = wtask(44);
     let k = key(&t);
@@ -58,9 +60,7 @@ fn table_grows_and_shrinks() {
 #[test]
 fn refused_chunk_fills_the_table() {
     let _g = wguard();
-    if FAR < 2 {
-        return;
-    }
+    host_needs!(FAR >= 2, "CONFIG_CAP_CHUNK_SLOTS=64");
     kmem_fake::install();
     let t = wtask(44);
     let k = key(&t);
@@ -129,9 +129,7 @@ fn caveats_stay_in_their_chunk() {
 #[test]
 fn chunk_waits_for_its_reader() {
     let _g = wguard();
-    if FAR == 0 {
-        return;
-    }
+    host_needs!(FAR > 0, "CONFIG_CAP_CHUNK_SLOTS=64");
     let ends = |tid: u32| {
         move || {
             let before = freed_for_tests().0;
@@ -166,9 +164,7 @@ fn chunk_waits_for_its_reader() {
 #[test]
 fn late_readers_find_no_heir() {
     let _g = wguard();
-    if FAR == 0 {
-        return;
-    }
+    host_needs!(FAR > 0, "CONFIG_CAP_CHUNK_SLOTS=64");
     let slot = wtask(44).slot;
     let stop = std::sync::atomic::AtomicBool::new(false);
     // The Domain at the index now, and its handle.

@@ -123,6 +123,11 @@ pub fn check_rsdp<M: PhysMem>(mem: &M, pa: u64) -> Result<(u8, u32, u64), AcpiEr
     Ok((rev, rsdt, 0))
 }
 
+/// The table at `pa` says it is `signature`, sound or not.
+pub fn is_named<M: PhysMem>(mem: &M, pa: u64, signature: &[u8; 4]) -> bool {
+    pa != 0 && mem.read(pa, 4).is_some_and(|s| s == signature)
+}
+
 pub fn table<M: PhysMem>(mem: &M, pa: u64) -> Option<&[u8]> {
     if pa == 0 {
         return None;

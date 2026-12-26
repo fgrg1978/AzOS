@@ -87,7 +87,7 @@ pub use vfs::{
     LoneFd, fd_streams, fd_lend, fd_settle, fd_adopt, fd_detach, fd_stream_transfer,
     fd_transfer, fd_transfer_run,
     FsyncWork, fd_fsync_begin, fd_fsync_finish, fd_file_backing,
-    vfs_open_beneath, fd_open_file, fd_open_id, OpenFile, fd_set_owner, fd_restamp, Restamp, fd_owner, fd_count_owned, fd_release_owned,
+    vfs_open_beneath, fd_open_file, fd_open_id, OpenFile, fd_set_owner, fd_restamp, Restamp, fd_give_back, GivenBack, fd_owner, fd_count_owned, fd_release_owned,
     FD_NO_OWNER, FDS_PER_TASK,
     vfs_open, vfs_close, vfs_read, vfs_write, vfs_lseek,
     vfs_fs_lock_available, vfs_writes_held_by, vfs_file_size,

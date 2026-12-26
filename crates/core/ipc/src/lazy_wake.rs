@@ -245,9 +245,7 @@ mod tests {
     /// `lazy-claim-keeps-posted-canary`: a claim leaves the period open, so the next period's first call posts nothing.
     #[test]
     fn first_call_posts_one_wake() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, epoch) = setup();
         bind(r, epoch, 0x1A, 1).unwrap();
         assert!(request(3, 7));
@@ -264,7 +262,7 @@ mod tests {
 
     #[test]
     fn rebind_replays_outstanding_rows() {
-        if !azos_limits::LAZY_START { return; }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, a, epoch) = setup();
         bind(a, epoch, 1, 1).unwrap();
         assert!(request(3, 7));
@@ -288,9 +286,7 @@ mod tests {
 
     #[test]
     fn request_before_bind_is_kept() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, epoch) = setup();
         assert!(!request(5, 2), "nobody to tell");
         assert_eq!(port_poll_ref(r), Err(PortCapError::Empty));
@@ -302,9 +298,7 @@ mod tests {
 
     #[test]
     fn claim_wakes_its_waiters() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, _) = setup();
         assert!(register(6, 100) && register(6, 101) && register(7, 102));
         assert_eq!(claimed(6), 2);
@@ -320,9 +314,7 @@ mod tests {
     /// **Canary** `port-bound-post-fifo-canary`: the posts take the full queue.
     #[test]
     fn lazy_rows_survive_full_queue() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, epoch) = setup();
         bind(r, epoch, 0x1A, 1).unwrap();
         for k in 0..crate::port::PORT_MAX_SOURCES as u64 {
@@ -347,9 +339,7 @@ mod tests {
     /// **Canary.** Post the request with `port_post_bound` (no urgency): nothing is lent.
     #[test]
     fn lazy_request_lends_urgency() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, epoch) = setup();
         crate::lend::fake::install();
         bind(r, epoch, 0x1A, 1).unwrap();
@@ -373,9 +363,7 @@ mod tests {
     /// **Canary.** Keep `queued` in `claimed`: the claimed row still arrives.
     #[test]
     fn claim_withdraws_row() {
-        if !azos_limits::LAZY_START {
-            return;
-        }
+        host_needs!(azos_limits::LAZY_START, "CONFIG_LAZY_START=y");
         let (_g, r, epoch) = setup();
         bind(r, epoch, 1, 1).unwrap();
         assert!(request(3, 7));

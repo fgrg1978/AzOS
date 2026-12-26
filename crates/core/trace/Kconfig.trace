@@ -441,7 +441,8 @@ config INSPECT
       task samples the counters every INSPECT_REFRESH_MS. Cost: two MemObj
       slots (MAX_MEMOBJS) and one per
       view a row declares, the pages of INSPECT_PUBLIC_PAGES and
-      INSPECT_ADMIN_PAGES and of the views (one to 16 each) from the page
+      INSPECT_ADMIN_PAGES and of the views (one to 16 each, up to 64 for
+      `inspect.usb`) from the page
       allocator for good, and the refresh task's few microseconds per period.
       Maps to the kernel cargo feature `inspect`.
 
@@ -465,10 +466,10 @@ config INSPECT_PUBLIC_PAGES
       of 4 KiB up to 16 CPUs and 40 devices. The boot line `[INSPECT] tree
       published` says how many nodes and words it took. A tree that does not
       fit loses its last nodes (the `metrics/` ones first) and the boot says
-      so. With USB_HOST the `usb/` subtree adds 7 nodes per USB_MAX_DEVICES
+      so. With USB_HOST the `usb/` subtree adds 5 nodes per USB_MAX_DEVICES
       slot (about 32 nodes fit a page), which the default of 15 pages covers
       for 16 slots; raise it with USB_MAX_DEVICES.
-      USB_APPROVE adds 5 nodes a slot.
+      USB_APPROVE adds one node a slot.
 
 config INSPECT_ADMIN_PAGES
     int "Introspection tree: pages of the admin region (0 = none)"

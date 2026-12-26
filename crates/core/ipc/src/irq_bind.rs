@@ -374,6 +374,14 @@ pub fn irq_generation_live(irq: u32, serial: u64) -> bool {
     lines::generation_live(irq, serial)
 }
 
+/// Does `seed`, the capability a bind was asked with, still name the line or slot `irq` in the table of `tid`? Asked after the binding is
+/// stored and before its line is opened: when a device leaves or comes, the seeds of its line are revoked before the bindings of the line
+/// are ended, so either this finds the seed gone, or the end finds the binding.
+pub fn seed_names(tid: u32, seed: azos_abi::cap::CapHandle, irq: u32) -> bool {
+    let names = |(kind, _, resource): (azos_abi::cap::CapType, _, u32)| kind == azos_abi::cap::ty::IRQ && resource == irq;
+    crate::cap_store::with_table(tid, |t| !t.is_void(seed) && t.peek_raw(seed).is_some_and(names)) == Some(true)
+}
+
 /// Route only the binding that requested the controller write. A top half may
 /// have delivered on the previous route while this bind acquired its capability.
 pub fn irq_route_generation(irq: u32, serial: u64, route: impl FnOnce(u32, u32) -> Option<u32>) -> bool {
@@ -1404,9 +1412,7 @@ mod tests {
     #[test]
     fn binder_quota_holds() {
         let _g = setup();
-        if port::BINDER_QUOTA + 50 >= lines::WIRED_LINES {
-            return;
-        }
+        host_needs!(port::BINDER_QUOTA + 50 < lines::WIRED_LINES, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_IRQ_LINES_MAX=256");
         let r = port::port_create_ref(OWNER as usize).expect("create");
         let quota = port::BINDER_QUOTA as u32;
         for k in 0..quota {
@@ -1949,7 +1955,7 @@ mod tests {
         let take = |k, tid, cpu: u32| {
             // Read by a build whose handlers run on a reservation.
             azos_sched::shim_rt_set(tid, Ok((cpu as usize, false)));
-            msi_bind::bind(chip, RID, k, tid, r, 0x77, Route::Cpu(cpu))
+            msi_bind::bind(chip, || Ok(RID), k, tid, r, 0x77, Route::Cpu(cpu)).map(|(_, bound)| bound)
         };
         function_table(|| false);
         assert_eq!(take(0, OWNER, 1), Err(MsiError::Unsupported), "nothing confines a message");
@@ -1957,7 +1963,7 @@ mod tests {
         assert_eq!(take(3, OWNER, 1), Err(MsiError::NoVector), "past its table");
         assert_eq!(take(2, OWNER, 1), Err(MsiError::OverCeiling), "past what its row grants");
         assert_eq!(numbers_of(OWNER), 1, "and it is recorded");
-        assert_eq!(msi_bind::bind(chip, 7, 0, OWNER, r, 1, Route::Cpu(1)), Err(MsiError::NoVector), "a function with no table");
+        assert_eq!(msi_bind::bind(chip, || Ok(7), 0, OWNER, r, 1, Route::Cpu(1)), Err(MsiError::NoVector), "a function with no table");
         let id = take(1, OWNER, 2).expect("bound").msi.expect("a message").id;
         assert_eq!(entries(), [(1, Some((0xFEE0_2000, id)))]);
         assert_eq!(take(1, OTHER, 1), Err(MsiError::Bind(BindError::Busy)), "another task");
@@ -1973,6 +1979,71 @@ mod tests {
         WRITES.store(false, Ordering::Relaxed);
         assert_eq!(take(0, OWNER, 0), Err(MsiError::NotWritten));
         assert_eq!(irq_bindings_of(lines::function_slot(RID, 0).unwrap()), 0, "nothing stays bound");
+    }
+
+    /// A function leaves the bus, or is reset for its next driver, while its bind runs. Between the answer and the
+    /// store: the store is undone, no entry is written, and the caller, asked again, has no function. Between the store and the write:
+    /// the write is refused too. Another function that leaves costs a second look and no more.
+    ///
+    /// **Canary.** `msi-bind-across-departure-canary` (the count is not looked at): the first order leaves the new device's vector with
+    /// the old driver.
+    #[test]
+    fn bind_across_a_departure() {
+        use crate::msi_bind::{self, MsiError};
+        use azos_abi::error::Status;
+        use core::sync::atomic::AtomicU32;
+        static GONE_IN_WRITE: AtomicBool = AtomicBool::new(false);
+        let _g = setup();
+        msi_ops_installed();
+        let ops = lines::msi_ops().expect("installed");
+        set_msi_ops(MsiOps { message: |id, cpu, rid| (rid == u32::from(RID)).then_some((0xFEE0_0000 + cpu as u64 * 0x1000, id)), ..ops });
+        function_table(|| true);
+        let chip = &CHIP;
+        let r = port::port_create_ref(OWNER as usize).expect("create");
+        let slot = lines::function_slot(RID, 0).unwrap();
+        azos_sched::shim_rt_set(OWNER, Ok((1, false)));
+        let bind = |source: &dyn Fn() -> Result<u16, Status>| msi_bind::bind(chip, source, 0, OWNER, r, 0x77, Route::Cpu(1)).map(|_| ());
+        let asked = AtomicU32::new(0);
+        let ends: [fn(&azos_irq::fake::FakeChip, u16); 2] = [msi_bind::function_gone, msi_bind::function_reset];
+        for end in ends {
+            asked.store(0, Ordering::Relaxed);
+            let source = || {
+                if asked.fetch_add(1, Ordering::Relaxed) != 0 {
+                    return Err(Status::NoDevice);
+                }
+                end(chip, RID);
+                Ok(RID)
+            };
+            assert_eq!(bind(&source), Err(MsiError::Source(Status::NoDevice)));
+            assert_eq!(irq_bindings_of(slot), 0, "the old driver holds the new device's vector");
+            assert!(entries().iter().all(|(_, message)| message.is_none()), "and its message was written");
+        }
+
+        crate::msi_bind::set_table_hooks(crate::msi_bind::Hooks {
+            allowed: || true,
+            vectors: |_| (3, 2),
+            program: |rid, _, _, live| {
+                if GONE_IN_WRITE.swap(false, Ordering::Relaxed) {
+                    crate::msi_bind::function_gone(&CHIP, rid);
+                }
+                live()
+            },
+            mask: |_, _, _| {},
+        });
+        GONE_IN_WRITE.store(true, Ordering::Relaxed);
+        let source = || if GONE_IN_WRITE.load(Ordering::Relaxed) { Ok(RID) } else { Err(Status::NoDevice) };
+        assert_eq!(bind(&source), Err(MsiError::Source(Status::NoDevice)));
+        assert_eq!(irq_bindings_of(slot), 0, "a binding stored before the departure stays");
+
+        asked.store(0, Ordering::Relaxed);
+        let source = || {
+            if asked.fetch_add(1, Ordering::Relaxed) == 0 {
+                msi_bind::function_gone(chip, RID + 8);
+            }
+            Ok(RID)
+        };
+        assert_eq!(bind(&source), Ok(()), "another function's departure refuses nobody");
+        assert_eq!((irq_bindings_of(slot), asked.load(Ordering::Relaxed)), (1, 2));
     }
 
     /// A handle names one binding of a message: a second bind takes the next number, and after the last number every handle is swept

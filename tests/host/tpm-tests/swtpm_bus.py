@@ -55,7 +55,7 @@ def auth_sessions(cmd):
         yield handle, attrs, len(mac)
 
 
-def check(lines, marker=None, need_read=True):
+def check(lines, marker=None, need_read=True, idle_ok=False):
     events = iter(frames(lines))
     salted = set()
     reads = seen = 0
@@ -118,7 +118,7 @@ def check(lines, marker=None, need_read=True):
                 if end != 14 + size or len(data) != 32:
                     raise ValueError("incomplete root read")
                 reads += 1
-    if not seen:
+    if not seen and not idle_ok:
         raise ValueError("no TPM command in the log")
     if need_read and not reads:
         raise ValueError("no successful root read")
@@ -131,12 +131,13 @@ def main():
     parser.add_argument("--absent", metavar="HEX", help="public test marker expected to be absent in every frame")
     parser.add_argument("--no-root-read", action="store_true",
                         help="a boot that may never read the root: the policy still binds every root transfer")
+    parser.add_argument("--idle-ok", action="store_true", help="a boot that may send the TPM no command")
     args = parser.parse_args()
     try:
         marker = bytes.fromhex(args.absent) if args.absent is not None else None
         if marker == b"":
             parser.error("the test marker must have at least one byte")
-        reads = check(args.log, marker, not args.no_root_read)
+        reads = check(args.log, marker, not args.no_root_read, args.idle_ok)
     except PermissionError as error:
         print(f"bus: {error}", file=sys.stderr)
         return 1

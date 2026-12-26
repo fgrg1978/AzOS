@@ -822,7 +822,7 @@ impl Shell {
             return Err(FsError::Denied);
         }
         let root = self.root.ok_or(FsError::NotFound)?;
-        sys::fs::subdir(root, sys::below_root(&abs[..n + 1]), rights | DirRights::LEND)
+        sys::fs::subdir(root, jail::below_root(&abs[..n + 1]), rights | DirRights::LEND)
     }
 
     fn job_id(&mut self) -> u32 {
@@ -922,7 +922,7 @@ impl Shell {
             if folder.is_none() {
                 jailed = None;
             }
-            if let (Some(rights), true) = (folder, jailed.is_none() && self.cwd() != b"/") {
+            if let (Some(rights), true) = (folder, jailed.is_none() && (self.cwd() != b"/" || path::lent_at_root(&image[..il]))) {
                 jail_rights = rights;
                 let mut dir = self.mint_jail(self.cwd(), jail_rights);
                 if jail_rights.changes() && matches!(dir, Err(FsError::Denied | FsError::Cap(azos_abi::cap::CapError::MissingPerms))) {
@@ -932,7 +932,7 @@ impl Shell {
                 match dir {
                     Ok(dir) => {
                         // Where the program works, not what it is kept in: it may start others there.
-                        jail_rights = jail_rights | DirRights::LEND;
+                        jail_rights = jail::working_rights(self.cwd(), jail_rights);
                         jailed = Some(dir);
                     }
                     Err(_) => {

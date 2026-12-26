@@ -40,6 +40,20 @@ pub fn lends_write(dir: &[u8]) -> bool {
     LENT_FOR_WRITE.iter().any(|&at| dir.strip_prefix(at).is_some_and(|rest| rest.is_empty() || rest[0] == b'/'))
 }
 
+/// The name of the absolute path `abs` (NUL-terminated) beneath the shell's root, as `NODE_SUBDIR` takes it: `.` for the root.
+pub fn below_root(abs: &[u8]) -> &[u8] {
+    let name = &abs[abs.iter().position(|&b| b != b'/').unwrap_or(abs.len())..];
+    if matches!(name.first(), None | Some(0)) { b".\0" } else { name }
+}
+
+/// What a program working in `dir`, an absolute path, is lent of it with `rights`: also the right to lend it on to programs it
+/// starts there, except at the root, which goes to that one program to look in.
+/// Canary `sh-root-lent-on-canary`: the root as any other folder.
+pub fn working_rights(dir: &[u8], rights: DirRights) -> DirRights {
+    let root = !dir.is_empty() && dir.iter().all(|&b| b == b'/') && !cfg!(feature = "sh-root-lent-on-canary");
+    if root { rights.intersection(DirRights::VIEW) } else { rights | DirRights::LEND }
+}
+
 /// Word 0 is `jail` and is not inspected here. It may look and read; `-w` lets it change files too. Neither lets it lend the directory on.
 /// Canary `jail-writable-canary`: always both.
 pub fn split<'a>(words: &[&'a [u8]]) -> Result<Jail<'a>, JailError> {

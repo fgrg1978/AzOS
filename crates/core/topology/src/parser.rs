@@ -49,6 +49,8 @@ use crate::AdmissionError;
 mod irq_thread;
 mod lex;
 mod operator;
+mod place;
+pub use place::Place;
 mod pressure;
 use irq_thread::IrqThreadStage;
 use pressure::PressureStage;
@@ -349,9 +351,18 @@ pub fn parse_binding(input: &[u8]) -> Result<Binding, ParseError> {
 
 /// [`parse_binding`] with an explicit policy: `hardened` refuses `dtb = firmware`.
 pub fn parse_binding_for_posture(input: &[u8], hardened: bool) -> Result<Binding, ParseError> {
+    binding_at(input, hardened, &mut Place::default())
+}
+
+/// [`parse_binding`] that leaves in `place` the key it was at: after a refusal, the one refused.
+pub(crate) fn parse_binding_at<'a>(input: &'a [u8], place: &mut Place<'a>) -> Result<Binding, ParseError> {
+    binding_at(input, !azos_limits::TOPOLOGY_FIRMWARE_DTB, place)
+}
+
+fn binding_at<'a>(input: &'a [u8], hardened: bool, place: &mut Place<'a>) -> Result<Binding, ParseError> {
     let mut b = Binding { format: 1, ..Binding::default() };
     let mut declared = Declared::default();
-    let mut rest: &[u8] = input;
+    let mut rest: &'a [u8] = input;
     while !rest.is_empty() {
         let (line, next) = take_line(rest);
         rest = next;
@@ -363,7 +374,7 @@ pub fn parse_binding_for_posture(input: &[u8], hardened: bool) -> Result<Binding
         if effective.is_empty() {
             continue;
         }
-        if parse_section_line(effective)?.is_some() {
+        if section_at(effective, place)?.is_some() {
             break;
         }
         top_level_line(effective, &mut b, &mut declared, hardened)?;
@@ -410,15 +421,14 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared, hardene
     let after = skip_inline_ws(&after[1..]);
     match key {
         b"device" => {
-            let (v, tail) = parse_quoted_string(after, 2 * crate::device_record::DEVICE_ID_LEN)?;
-            if b.device.is_some() || !skip_inline_ws(tail).is_empty() {
+            let id = hex_only::<{ crate::device_record::DEVICE_ID_LEN }>(after)?;
+            if b.device.replace(id).is_some() {
                 return Err(ParseError::BadValue);
             }
-            b.device = Some(parse_hex::<{ crate::device_record::DEVICE_ID_LEN }>(v)?);
         }
         b"counter" => {
-            let (n, tail) = parse_unsigned_int(after)?;
-            if b.counter.is_some() || n == 0 || !skip_inline_ws(tail).is_empty() {
+            let n = uint_only(after, u64::MAX)?;
+            if b.counter.is_some() || n == 0 {
                 return Err(ParseError::BadValue);
             }
             b.counter = Some(n);
@@ -445,11 +455,9 @@ fn top_level_line(line: &[u8], b: &mut Binding, declared: &mut Declared, hardene
             });
         }
         _ => {
-            let (v, tail) = parse_quoted_string(after, 64)?;
-            if b.sched_sha256.is_some() || !skip_inline_ws(tail).is_empty() {
+            if b.sched_sha256.replace(hex_only::<32>(after)?).is_some() {
                 return Err(ParseError::BadValue);
             }
-            b.sched_sha256 = Some(parse_hex::<32>(v)?);
         }
     }
     Ok(())
@@ -784,6 +792,17 @@ fn parse_section_line(line: &[u8]) -> Result<Option<Section<'_>>, ParseError> {
     } else {
         Err(ParseError::UnknownSection)
     }
+}
+
+/// [`parse_section_line`], where a header it refuses is the place refused and any other ends the row before it.
+fn section_at<'a>(line: &'a [u8], place: &mut Place<'a>) -> Result<Option<Section<'a>>, ParseError> {
+    let section = parse_section_line(line);
+    match &section {
+        Err(_) => place.open_row(line),
+        Ok(Some(_)) => place.end_row(),
+        Ok(None) => place.read_line(line),
+    }
+    section
 }
 
 /// The NAME of a `[kind.NAME]` section: not empty, at most
@@ -1326,7 +1345,16 @@ pub fn parse_caps<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
 ) -> Result<(), ParseError> {
-    parse_caps_with(input, topology, None)
+    parse_caps_at(input, topology, &mut Place::default())
+}
+
+/// [`parse_caps`] that leaves in `place` the row and the key it was at: after a refusal, the ones refused.
+pub fn parse_caps_at<'a>(
+    input: &'a [u8],
+    topology: &mut Topology<'a>,
+    place: &mut Place<'a>,
+) -> Result<(), ParseError> {
+    parse_caps_with(input, topology, None, place)
 }
 
 /// [`parse_caps`] for a package's rows: a row named like a deferred row of `topology` takes its
@@ -1337,7 +1365,7 @@ pub fn parse_caps_filling<'a>(
     topology: &mut Topology<'a>,
     fill: &crate::install::Fill<'_>,
 ) -> Result<(), ParseError> {
-    parse_caps_with(input, topology, Some(fill))
+    parse_caps_with(input, topology, Some(fill), &mut Place::default())
 }
 
 /// The row of `topology` the task `name` would fill.
@@ -1382,7 +1410,9 @@ fn parse_caps_with<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
     fill: Option<&crate::install::Fill<'_>>,
+    place: &mut Place<'a>,
 ) -> Result<(), ParseError> {
+    *place = Place::default();
     topology.parsed = true;
     let mut current_section: Option<Section<'_>> = None;
     let mut current_task_caps_len: usize = 0;
@@ -1440,7 +1470,7 @@ fn parse_caps_with<'a>(
         }
 
         // Section?
-        if let Some(section) = parse_section_line(effective)? {
+        if let Some(section) = section_at(effective, place)? {
             // Commit previous task before switching.
             if let Some(name) = current_task_name.take() {
                 let slot = fill_target(topology, fill, name);
@@ -1497,6 +1527,7 @@ fn parse_caps_with<'a>(
             if let Some(r) = current_row.take() {
                 r.commit(topology)?;
             }
+            place.open_row(effective);
             match section {
                 Section::Policy(_)
                 | Section::Livepatch(_)
@@ -1679,6 +1710,7 @@ fn parse_caps_with<'a>(
     }
 
     // Commit the last task.
+    place.end_row();
     if let Some(name) = current_task_name {
         let slot = fill_target(topology, fill, name);
         topology
@@ -1717,6 +1749,7 @@ fn parse_caps_with<'a>(
     if let Some(r) = current_row {
         r.commit(topology)?;
     }
+    *place = Place::default();
     operator.commit(topology, binding.minor)?;
 
     // Over the whole topology, not only the tasks this file added.
@@ -1854,12 +1887,7 @@ fn handle_task_kv<'a>(
     exports_len: &mut usize,
     ext: &mut TaskExt<'a>,
 ) -> Result<(), ParseError> {
-    let (key, after) = take_ident(line)?;
-    let after = skip_inline_ws(after);
-    if !after.starts_with(b"=") {
-        return Err(ParseError::MissingEquals);
-    }
-    let after = skip_inline_ws(&after[1..]);
+    let (key, after) = split_kv(line)?;
     let key_str = core::str::from_utf8(key).map_err(|_| ParseError::Unsupported)?;
     match key_str {
         "caps" => {
@@ -1872,8 +1900,8 @@ fn handle_task_kv<'a>(
             // If the rest of the line (after `[`) closes immediately,
             // the array is empty.
             let line_tail = trim_trailing_ws(skip_inline_ws(body_after_bracket));
-            if line_tail.starts_with(b"]") {
-                return Ok(());
+            if let Some(tail) = line_tail.strip_prefix(b"]") {
+                return end_of_value(tail);
             }
             // Otherwise, accumulate inline tables across subsequent lines
             // until `]`.
@@ -1886,8 +1914,8 @@ fn handle_task_kv<'a>(
             // Walk forward until we hit ']'.
             loop {
                 let r2 = skip_inline_ws(r);
-                if r2.starts_with(b"]") {
-                    return Ok(());
+                if let Some(tail) = r2.strip_prefix(b"]") {
+                    return end_of_value(tail);
                 }
                 if r2.is_empty() || is_eol(r2[0]) {
                     // EOF guard. `take_line` on an exhausted input returns
@@ -1918,8 +1946,8 @@ fn handle_task_kv<'a>(
                         r = b"";
                         continue;
                     }
-                    if nl.starts_with(b"]") {
-                        return Ok(());
+                    if let Some(tail) = nl.strip_prefix(b"]") {
+                        return end_of_value(tail);
                     }
                     r = consume_inline_tables_on_line(nl, caps, caps_len, ext)?;
                     continue;
@@ -1929,29 +1957,16 @@ fn handle_task_kv<'a>(
             }
         }
         "class" => {
-            let (s, _) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            *class_name = MaybeStr::from_bytes(s);
+            *class_name = MaybeStr::from_bytes(quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?);
             Ok(())
         }
         "priority" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > 255 {
-                return Err(ParseError::BadValue);
-            }
-            *priority = n as u8;
+            *priority = uint_only(after, u8::MAX as u64)? as u8;
             Ok(())
         }
-        // This task's budget of 4 KiB frames. Omitted or
-        // `0` means no limit. Rejected rather than truncated when it does not
-        // fit a `u32`, for the same reason the real-time fields are: a budget
-        // that wrapped is a different budget, and this one decides whether a
-        // task can allocate at all.
+        // This task's budget of 4 KiB frames. Omitted or `0`: the default budget (`RING3_DEFAULT_PAGES`).
         "mem_pages" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > u32::MAX as u64 {
-                return Err(ParseError::BadValue);
-            }
-            *mem_pages = n as u32;
+            *mem_pages = uint_only(after, u32::MAX as u64)? as u32;
             Ok(())
         }
         // `"locked"` makes `mem_pages` a reservation and
@@ -1960,8 +1975,7 @@ fn handle_task_kv<'a>(
         // as the default: a typo in the word that decides whether a control
         // task may fault must not boot as "may fault".
         "mem" => {
-            let (v, _) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            *mem_locked = match v {
+            *mem_locked = match quoted_only(after, crate::types::MAX_TASK_NAME_LEN)? {
                 b"locked" => true,
                 b"ceiling" => false,
                 _ => return Err(ParseError::UnknownEnumValue),
@@ -1974,8 +1988,8 @@ fn handle_task_kv<'a>(
         // the task is told it has. Whether the row is locked, and whether the
         // kernel was built with the option, is decided at admission / boot.
         "mem_huge_mib" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n == 0 || n % 2 != 0 || n > crate::types::MAX_HUGE_MIB as u64 {
+            let n = uint_only(after, crate::types::MAX_HUGE_MIB as u64)?;
+            if n == 0 || n % 2 != 0 {
                 return Err(ParseError::BadValue);
             }
             *mem_huge_mib = n as u16;
@@ -1985,8 +1999,8 @@ fn handle_task_kv<'a>(
         // 0 or more than the task pool can hold is refused, not clamped: an
         // instance count admission cannot honour is not a smaller one.
         "instances" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n == 0 || n > crate::types::MAX_TASKS as u64 {
+            let n = uint_only(after, crate::types::MAX_TASKS as u64)?;
+            if n == 0 {
                 return Err(ParseError::BadValue);
             }
             *instances = n as u16;
@@ -1996,8 +2010,7 @@ fn handle_task_kv<'a>(
         // an empty queue before parking. Omitted or `0`: it may not. Rejected
         // rather than truncated past `u32`, as `mem_pages` is.
         "sqpoll_idle_ms" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            *sqpoll_idle_ms = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+            *sqpoll_idle_ms = uint_only(after, u32::MAX as u64)? as u32;
             Ok(())
         }
         // The system starts this image at boot. `true` or `false`
@@ -2008,8 +2021,7 @@ fn handle_task_kv<'a>(
         // Nothing may follow the word: `start = trueish` is refused, not read
         // as `true`.
         "start" if after.starts_with(b"\"") => {
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() || v != b"lazy" {
+            if quoted_only(after, crate::types::MAX_TASK_NAME_LEN)? != b"lazy" {
                 return Err(ParseError::BadValue);
             }
             *start = true;
@@ -2017,11 +2029,7 @@ fn handle_task_kv<'a>(
             Ok(())
         }
         "start" => {
-            let (b, tail) = parse_bool(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            *start = b;
+            *start = bool_only(after)?;
             ext.lazy = false;
             Ok(())
         }
@@ -2029,20 +2037,14 @@ fn handle_task_kv<'a>(
         // of this row ends: "always", "on-failure" (the default) or "no".
         // Nothing may follow the value.
         "restart" => {
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?;
             *restart = RestartPolicy::from_bytes(v).ok_or(ParseError::UnknownEnumValue)?;
             Ok(())
         }
         // The syscall table the image is run
         // against, "native" (the default) or "linux".
         "abi" => {
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?;
             *abi = PersonalityId::by_name(v).ok_or(ParseError::UnknownEnumValue)?;
             Ok(())
         }
@@ -2050,40 +2052,25 @@ fn handle_task_kv<'a>(
         // tier (`QOS_TIMER_TOLERANCE_ROWS_ONLY`). `true` or `false` only, as
         // `start`.
         "timer_slack" => {
-            let (b, tail) = parse_bool(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            *timer_slack = b;
+            *timer_slack = bool_only(after)?;
             Ok(())
         }
         // The placement of a driver row (`crate::placement`).
         // `stateless`: `true` or `false` only.
         "stateless" => {
-            let (b, tail) = parse_bool(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            place.stateless = b;
+            place.stateless = bool_only(after)?;
             Ok(())
         }
         // `place`: the host the driver starts in, "kernel" or "ring3".
         "place" => {
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?;
             place.host = Host::from_bytes(v).ok_or(ParseError::UnknownEnumValue)?;
             Ok(())
         }
         // `call_budget_us`: a decimal `u32`; one that does not fit is rejected,
         // never truncated (a budget that wrapped admits a different move).
         "call_budget_us" => {
-            let (n, tail) = parse_unsigned_int(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            place.call_budget_us = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+            place.call_budget_us = uint_only(after, u32::MAX as u64)? as u32;
             Ok(())
         }
         // The endpoint names the name server may hand this row,
@@ -2254,10 +2241,7 @@ fn handle_task_kv<'a>(
             if ext.install.is_some() {
                 return Err(ParseError::BadValue);
             }
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?;
             ext.install = Some(crate::types::InstallMode::from_bytes(v).ok_or(ParseError::UnknownEnumValue)?);
             Ok(())
         }
@@ -2291,10 +2275,7 @@ fn handle_task_kv<'a>(
             if ext.image.is_some() {
                 return Err(ParseError::BadValue);
             }
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_IMAGE_PATH_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_IMAGE_PATH_LEN)?;
             ext.image = Some(MaybeStr::from_bytes(v));
             Ok(())
         }
@@ -2364,10 +2345,7 @@ fn handle_task_kv<'a>(
             if ext.safe_op.is_some() {
                 return Err(ParseError::BadValue);
             }
-            let (v, tail) = parse_quoted_string(after, crate::types::MAX_TASK_NAME_LEN)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
+            let v = quoted_only(after, crate::types::MAX_TASK_NAME_LEN)?;
             ext.safe_op = Some(MaybeStr::from_bytes(v));
             Ok(())
         }
@@ -2380,12 +2358,11 @@ fn handle_task_kv<'a>(
         // Decimal `u32`s; a value that does not fit is rejected, never truncated,
         // because a period that wrapped is a different schedule.
         "period_us" | "runtime_us" | "deadline_us" | "cpu_mask" | "core_class" => {
-            let (n, _) = parse_unsigned_int(after)?;
             if key_str == "cpu_mask" {
-                profile.cpu_mask = n;
+                profile.cpu_mask = uint_only(after, u64::MAX)?;
                 return Ok(());
             }
-            let n = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+            let n = uint_only(after, u32::MAX as u64)? as u32;
             match key_str {
                 "core_class" => profile.core_class = Some(u8::try_from(n).map_err(|_| ParseError::BadValue)?),
                 // One key, one meaning: the real-time period, which a periodic actuator's spec takes too.
@@ -4112,43 +4089,26 @@ impl<'a> SignerStage<'a> {
     /// `warrants = ["kind:prefix", ...]`, `classes = ["CLASS", ...]`, `auditor = bool` (Kconfig
     /// `AUDIT`), each at most once.
     fn kv(&mut self, line: &'a [u8], minor: u16) -> Result<(), ParseError> {
-        let (key, after) = take_ident(line)?;
-        let after = skip_inline_ws(after);
-        if !after.starts_with(b"=") {
-            return Err(ParseError::MissingEquals);
-        }
-        let after = skip_inline_ws(&after[1..]);
+        let (key, after) = split_kv(line)?;
         match key {
             b"key_id" => {
-                let (v, tail) = parse_quoted_string(after, 64)?;
-                if self.key_id.is_some() || !skip_inline_ws(tail).is_empty() {
+                if self.key_id.replace(hex_only::<32>(after)?).is_some() {
                     return Err(ParseError::BadValue);
                 }
-                self.key_id = Some(parse_hex32(v)?);
             }
             b"rt" => {
-                let (b, tail) = parse_bool(after)?;
-                if !skip_inline_ws(tail).is_empty() {
-                    return Err(ParseError::BadValue);
-                }
-                self.rt = b;
+                self.rt = bool_only(after)?;
             }
             b"mem_pages_max" => {
-                let (n, tail) = parse_unsigned_int(after)?;
-                if !skip_inline_ws(tail).is_empty() {
-                    return Err(ParseError::BadValue);
-                }
-                self.mem_pages_max = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+                self.mem_pages_max = uint_only(after, u32::MAX as u64)? as u32;
             }
             b"auditor" => {
                 if !azos_limits::AUDIT {
                     return Err(ParseError::Unsupported);
                 }
-                let (b, tail) = parse_bool(after)?;
-                if self.auditor.is_some() || !skip_inline_ws(tail).is_empty() {
+                if self.auditor.replace(bool_only(after)?).is_some() {
                     return Err(ParseError::BadValue);
                 }
-                self.auditor = Some(b);
             }
             b"warrants" => {
                 if self.warrants_len != 0 {
@@ -4192,16 +4152,10 @@ impl<'a> SignerStage<'a> {
 /// the contiguous DMA memory the pipeline needs, in KiB (a `u32`; larger is
 /// refused, never truncated).
 fn handle_pipeline_kv(line: &[u8], dma_kb: &mut u32) -> Result<(), ParseError> {
-    let (key, after) = take_ident(line)?;
-    let after = skip_inline_ws(after);
-    if !after.starts_with(b"=") {
-        return Err(ParseError::MissingEquals);
-    }
-    let after = skip_inline_ws(&after[1..]);
+    let (key, after) = split_kv(line)?;
     match key {
         b"dma_kb" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            *dma_kb = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
+            *dma_kb = uint_only(after, u32::MAX as u64)? as u32;
             Ok(())
         }
         _ => Err(ParseError::UnknownField),
@@ -4239,38 +4193,22 @@ fn handle_device_kv<'a>(
         spec.irq_vectors = u16::try_from(n).ok();
         return Ok(());
     }
-    let (key, after) = take_ident(line)?;
-    let after = skip_inline_ws(after);
-    if !after.starts_with(b"=") {
-        return Err(ParseError::MissingEquals);
-    }
-    let after = skip_inline_ws(&after[1..]);
-    let quoted = |after: &'a [u8]| -> Result<&'a [u8], ParseError> {
-        let (v, tail) = parse_quoted_string(after, crate::types::DEVICE_SELECT_MAX)?;
-        if !skip_inline_ws(tail).is_empty() {
-            return Err(ParseError::BadValue);
-        }
-        Ok(v)
-    };
+    let (key, after) = split_kv(line)?;
     match key {
         b"match" => {
             if *has_match {
                 return Err(ParseError::BadValue);
             }
-            spec.select = MaybeStr::from_bytes(quoted(after)?);
+            spec.select = MaybeStr::from_bytes(quoted_only(after, crate::types::DEVICE_SELECT_MAX)?);
             *has_match = true;
             Ok(())
         }
         b"driver" => {
-            spec.driver = MaybeStr::from_bytes(quoted(after)?);
+            spec.driver = MaybeStr::from_bytes(quoted_only(after, crate::types::DEVICE_SELECT_MAX)?);
             Ok(())
         }
         b"admit" => {
-            let (b, tail) = parse_bool(after)?;
-            if !skip_inline_ws(tail).is_empty() {
-                return Err(ParseError::BadValue);
-            }
-            spec.admit = b;
+            spec.admit = bool_only(after)?;
             Ok(())
         }
         // The failure contract of the device (innovation B2). The
@@ -4385,6 +4323,16 @@ pub fn parse_sched<'a>(
     input: &'a [u8],
     topology: &mut Topology<'a>,
 ) -> Result<(), ParseError> {
+    parse_sched_at(input, topology, &mut Place::default())
+}
+
+/// [`parse_sched`] that leaves in `place` the row and the key it was at: after a refusal, the ones refused.
+pub fn parse_sched_at<'a>(
+    input: &'a [u8],
+    topology: &mut Topology<'a>,
+    place: &mut Place<'a>,
+) -> Result<(), ParseError> {
+    *place = Place::default();
     let mut current_section: Option<Section<'_>> = None;
     let mut current_class_name: Option<MaybeStr<'a>> = None;
     let mut staged = ClassSpec::empty();
@@ -4402,7 +4350,7 @@ pub fn parse_sched<'a>(
         if effective.is_empty() {
             continue;
         }
-        if let Some(section) = parse_section_line(effective)? {
+        if let Some(section) = section_at(effective, place)? {
             // Commit previous class if applicable.
             if let Some(name) = current_class_name.take() {
                 staged.name = name;
@@ -4411,6 +4359,7 @@ pub fn parse_sched<'a>(
                     .map_err(ParseError::Admission)?;
                 staged = ClassSpec::empty();
             }
+            place.open_row(effective);
             match section {
                 Section::Class(name) => {
                     current_class_name = Some(MaybeStr::from_bytes(name));
@@ -4454,7 +4403,8 @@ pub fn parse_sched<'a>(
                     let (key, value) = split_kv(effective)?;
                     match (current_section, key) {
                         (Some(Section::Energy), b"mode") => { quoted_only(value, 16)?; }
-                        (Some(Section::EnergyDomain), b"cpus" | b"wcet_ref_khz") => { uint_only(value, u64::MAX)?; }
+                        (Some(Section::EnergyDomain), b"cpus") => { uint_only(value, u64::MAX)?; }
+                        (Some(Section::EnergyDomain), b"wcet_ref_khz") => { uint_only(value, u32::MAX as u64)?; }
                         (Some(Section::EnergyDomain), b"opps") => parse_table_array(&mut rest, value, |f| {
                             only_fields(f, &[b"freq_khz", b"capacity", b"power_mw"])
                         })?,
@@ -4468,6 +4418,7 @@ pub fn parse_sched<'a>(
             _ => return Err(ParseError::UnknownField),
         }
     }
+    place.end_row();
     if let Some(name) = current_class_name {
         staged.name = name;
         topology
@@ -4477,7 +4428,7 @@ pub fn parse_sched<'a>(
     topology.set_sched_config(sched_cfg);
     // Without energy scheduling, the model vocabulary was validated above.
     #[cfg(feature = "energy")]
-    topology.set_energy(parse_energy(input)?);
+    topology.set_energy(energy_at(input, place)?);
     Ok(())
 }
 
@@ -4511,11 +4462,16 @@ pub fn parse_sched<'a>(
 /// Domains are kept in declaration order.
 #[cfg(feature = "energy")]
 pub fn parse_energy(input: &[u8]) -> Result<azos_energy::EnergySpec, ParseError> {
+    energy_at(input, &mut Place::default())
+}
+
+#[cfg(feature = "energy")]
+fn energy_at<'a>(input: &'a [u8], place: &mut Place<'a>) -> Result<azos_energy::EnergySpec, ParseError> {
     use azos_energy::{EnergyMode, EnergyModel, EnergySpec, ModelSource, PerfDomain};
     let mut spec = EnergySpec::DEFAULT;
     let mut model = EnergyModel::NONE;
     let mut section: Option<Section<'_>> = None;
-    let mut rest: &[u8] = input;
+    let mut rest: &'a [u8] = input;
     while !rest.is_empty() {
         let (line, next) = take_line(rest);
         rest = next;
@@ -4527,7 +4483,8 @@ pub fn parse_energy(input: &[u8]) -> Result<azos_energy::EnergySpec, ParseError>
         if effective.is_empty() {
             continue;
         }
-        if let Some(sec) = parse_section_line(effective)? {
+        if let Some(sec) = section_at(effective, place)? {
+            place.open_row(effective);
             if sec == Section::EnergyDomain {
                 model.source = ModelSource::Topology;
                 model.push_domain(PerfDomain::new(0)).map_err(|_| ParseError::TooManyEnergyEntries)?;
@@ -4540,8 +4497,7 @@ pub fn parse_energy(input: &[u8]) -> Result<azos_energy::EnergySpec, ParseError>
                 let (key, value) = split_kv(effective)?;
                 match key {
                     b"mode" => {
-                        let (s, _) = parse_quoted_string(value, 16)?;
-                        spec.mode = EnergyMode::from_str(s).ok_or(ParseError::UnknownEnumValue)?;
+                        spec.mode = EnergyMode::from_str(quoted_only(value, 16)?).ok_or(ParseError::UnknownEnumValue)?;
                     }
                     _ => return Err(ParseError::UnknownField),
                 }
@@ -4550,14 +4506,8 @@ pub fn parse_energy(input: &[u8]) -> Result<azos_energy::EnergySpec, ParseError>
                 let (key, value) = split_kv(effective)?;
                 let d = model.last_domain_mut().ok_or(ParseError::BadValue)?;
                 match key {
-                    b"cpus" => {
-                        let (n, _) = parse_unsigned_int(value)?;
-                        d.cpus = n;
-                    }
-                    b"wcet_ref_khz" => {
-                        let (n, _) = parse_unsigned_int(value)?;
-                        d.wcet_ref_khz = u32::try_from(n).map_err(|_| ParseError::BadValue)?;
-                    }
+                    b"cpus" => d.cpus = uint_only(value, u64::MAX)?,
+                    b"wcet_ref_khz" => d.wcet_ref_khz = uint_only(value, u32::MAX as u64)? as u32,
                     b"opps" => parse_table_array(&mut rest, value, |f| {
                         let opp = azos_energy::Opp {
                             freq_khz: field_int(f, b"freq_khz", u32::MAX as u64)?.ok_or(ParseError::MissingField)? as u32,
@@ -4676,53 +4626,22 @@ where
 }
 
 fn handle_class_kv<'a>(line: &'a [u8], staged: &mut ClassSpec<'a>) -> Result<(), ParseError> {
-    let (key, after) = take_ident(line)?;
-    let after = skip_inline_ws(after);
-    if !after.starts_with(b"=") {
-        return Err(ParseError::MissingEquals);
-    }
-    let after = skip_inline_ws(&after[1..]);
+    let (key, after) = split_kv(line)?;
     let key = core::str::from_utf8(key).map_err(|_| ParseError::Unsupported)?;
     match key {
-        "cpu_budget_min_pct" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > 100 {
-                return Err(ParseError::BadValue);
-            }
-            staged.cpu_budget_min_pct = n as u8;
-        }
-        "cpu_budget_max_pct" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > 100 {
-                return Err(ParseError::BadValue);
-            }
-            staged.cpu_budget_max_pct = n as u8;
-        }
+        "cpu_budget_min_pct" => staged.cpu_budget_min_pct = uint_only(after, 100)? as u8,
+        "cpu_budget_max_pct" => staged.cpu_budget_max_pct = uint_only(after, 100)? as u8,
         "policy" => {
-            let (s, _) = parse_quoted_string(after, 16)?;
-            let s = core::str::from_utf8(s).map_err(|_| ParseError::Unsupported)?;
+            let s = core::str::from_utf8(quoted_only(after, 16)?).map_err(|_| ParseError::Unsupported)?;
             staged.policy = PolicyKind::from_str(s).ok_or(ParseError::UnknownEnumValue)?;
         }
-        "priority_range" => {
-            let (lo, hi, _) = parse_range(after)?;
-            staged.priority_range = (lo, hi);
-        }
+        "priority_range" => staged.priority_range = range_only(after)?,
         "preemption" => {
-            let (s, _) = parse_quoted_string(after, 16)?;
-            let s = core::str::from_utf8(s).map_err(|_| ParseError::Unsupported)?;
+            let s = core::str::from_utf8(quoted_only(after, 16)?).map_err(|_| ParseError::Unsupported)?;
             staged.preemption = Preemption::from_str(s).ok_or(ParseError::UnknownEnumValue)?;
         }
-        "time_slice_ms" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > u16::MAX as u64 {
-                return Err(ParseError::BadValue);
-            }
-            staged.time_slice_ms = n as u16;
-        }
-        "admission_control" => {
-            let (b, _) = parse_bool(after)?;
-            staged.admission_control = b;
-        }
+        "time_slice_ms" => staged.time_slice_ms = uint_only(after, u16::MAX as u64)? as u16,
+        "admission_control" => staged.admission_control = bool_only(after)?,
         "envelope" => {
             staged.envelope = Envelope::from_bytes(quoted_only(after, 16)?).ok_or(ParseError::UnknownEnumValue)?;
         }
@@ -4736,21 +4655,10 @@ fn handle_class_kv<'a>(line: &'a [u8], staged: &mut ClassSpec<'a>) -> Result<(),
 }
 
 fn handle_sched_kv(line: &[u8], cfg: &mut SchedConfig) -> Result<(), ParseError> {
-    let (key, after) = take_ident(line)?;
-    let after = skip_inline_ws(after);
-    if !after.starts_with(b"=") {
-        return Err(ParseError::MissingEquals);
-    }
-    let after = skip_inline_ws(&after[1..]);
+    let (key, after) = split_kv(line)?;
     let key = core::str::from_utf8(key).map_err(|_| ParseError::Unsupported)?;
     match key {
-        "partition_window_us" => {
-            let (n, _) = parse_unsigned_int(after)?;
-            if n > u32::MAX as u64 {
-                return Err(ParseError::BadValue);
-            }
-            cfg.partition_window_us = n as u32;
-        }
+        "partition_window_us" => cfg.partition_window_us = uint_only(after, u32::MAX as u64)? as u32,
         // The CPUs kept for isolated rows, a mask like `cpu_mask` (a `u64`).
         // Checked against the rows and the machine at admission.
         "isolcpus" => {
@@ -4791,15 +4699,6 @@ fn partition_only(after: &[u8]) -> Result<[u8; 16], ParseError> {
 
 fn gpt_name(value: &[u8]) -> Result<[u8; 16], ParseError> {
     value.strip_prefix(b"gpt:").and_then(crate::guid_from_text).ok_or(ParseError::BadValue)
-}
-
-/// Decode exactly 64 hex characters into 32 raw bytes.
-///
-/// No allocation, no `u128` shortcuts (the value is a public key, not a
-/// number) — two nibbles at a time, rejecting anything outside
-/// `[0-9a-fA-F]` and any length other than exactly 64.
-fn parse_hex32(s: &[u8]) -> Result<[u8; 32], ParseError> {
-    parse_hex::<32>(s)
 }
 
 /// Decode exactly `2 * N` hex characters into `N` bytes.

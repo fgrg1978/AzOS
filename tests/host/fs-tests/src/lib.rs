@@ -214,6 +214,9 @@ mod subdirs;
 // Directory-changing operations of one volume are serialised: `dir_claim.rs`.
 #[cfg(test)]
 mod dir_claim;
+// A directory or a file that goes between the look-up of its name and what is done with it: `dir_gone.rs`.
+#[cfg(test)]
+mod dir_gone;
 // A write's hole is bounded and cleaned up on failure: `hole_write.rs`.
 #[cfg(test)]
 mod hole_write;

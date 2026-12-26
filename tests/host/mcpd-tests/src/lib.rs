@@ -10,6 +10,8 @@ pub mod bridge;
 pub mod catalog;
 #[path = "../../../../userspace/services/mcpd/src/receipt.rs"]
 pub mod receipt;
+#[path = "../../../../userspace/services/mcpd/src/turns.rs"]
+pub mod turns;
 #[path = "../../../../userspace/services/mcpd/src/warrant.rs"]
 pub mod warrant;
 

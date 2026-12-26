@@ -210,9 +210,7 @@ fn lookup_by_interface_and_badge_finds_the_right_capability() {
 #[test]
 fn a_badge_cannot_be_minted_on_a_kernel_hosted_endpoint() {
     let _g = setup();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let gpio = kernel_endpoint_cap(CLIENT, CapPerms::RW_DELEGATE, 3, 0).unwrap();
     assert_eq!(
         mint_badged(CLIENT, gpio.raw(), 17, CapPerms::READ),
@@ -232,9 +230,7 @@ fn only_a_user_principal_issues_a_declassify_warrant() {
     use crate::cap::{caveat, Caveats, Stamp};
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_SERVICE, LABEL_USER};
     let _g = setup();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let r = endpoint_create(SERVER).unwrap();
     let own = objref::grant_packed::<crate::cap::targets::Endpoint>(CLIENT, CapPerms::RW_DELEGATE, r).unwrap();
     let none = Caveats::NONE;
@@ -605,7 +601,7 @@ fn a_refused_create_consumes_no_generation() {
 #[test]
 fn closed_handle_refuses_badge_lookup() {
     let _g = setup();
-    if !crate::cap::SLOT_EXT { return; }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     endpoint_named_cap(SERVER, CapPerms::READ, b"svc").unwrap();
     let cap = endpoint_named_cap_badged(CLIENT, CapPerms::WRITE, b"svc", 7).unwrap();
     assert_eq!(endpoint_resolve(CLIENT, cap.raw().to_word()).unwrap().owner, SERVER);
@@ -653,17 +649,13 @@ fn call_locks_for_a_warrant() {
 #[test]
 fn resolved_dest_carries_badge() {
     let _g = setup();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     endpoint_named_cap(SERVER, CapPerms::READ, b"svc").unwrap();
     let badged = endpoint_named_cap_badged(CLIENT, CapPerms::WRITE, b"svc", 7).unwrap().raw().to_word();
     let plain = endpoint_named_cap(THIRD, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
     assert_eq!(endpoint_resolve(CLIENT, badged).map(|d| d.badge), Ok(7));
     assert_eq!(endpoint_resolve(THIRD, plain).map(|d| d.badge), Ok(0));
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let full = endpoint_resolve(CLIENT, badged).unwrap();
     resolve_cache::fill(CLIENT as usize, CLIENT, badged, full);
     assert_eq!(resolve_cache::hit(CLIENT as usize, CLIENT, badged), None, "a badged destination was kept");
@@ -760,9 +752,7 @@ fn cached_client() -> azos_abi::cap::HandleWord {
 /// Canary: `hit` always `None` and the hit assertion fails.
 #[test]
 fn a_resolved_endpoint_is_kept_and_the_next_call_hits() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     let raw = cached_client();
     assert_eq!(resolve_cache::cached(CLIENT as usize), Some((CLIENT, raw)));
@@ -781,9 +771,7 @@ fn a_resolved_endpoint_is_kept_and_the_next_call_hits() {
 /// Canary `revoke-chain-canary` (the window never opens): the derived capability hits with its ancestor gone.
 #[test]
 fn a_descendant_of_a_revoked_capability_misses_before_the_sweep() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let root = endpoint_named_cap(CLIENT, CapPerms::WRITE.union(CapPerms::DELEGATE), b"svc").unwrap().raw();
@@ -834,9 +822,7 @@ fn revoke_and_sweep_between_the_loads(root: azos_abi::cap::CapHandle) {
 /// Canary (by hand): load the slot word before the revocation test in `hit_at`, the probe between the two, and the freed descendant hits.
 #[test]
 fn a_revocation_swept_between_the_test_and_the_word_load_misses() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     let (root, child) = derived_and_settled();
     revoke_and_sweep_between_the_loads(root);
@@ -847,9 +833,7 @@ fn a_revocation_swept_between_the_test_and_the_word_load_misses() {
 /// Canary (by hand): load the slot word before the revocation test in `CapTable::resolve`, the probe between the two, and the freed descendant resolves.
 #[test]
 fn a_lock_free_resolve_refuses_a_slot_swept_between_its_test_and_its_word_load() {
-    if !azos_limits::RCU_QSBR {
-        return;
-    }
+    host_needs!(azos_limits::RCU_QSBR, "CONFIG_RCU_QSBR=y");
     let _g = setup();
     let (root, child) = derived_and_settled();
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
@@ -864,9 +848,7 @@ fn a_lock_free_resolve_refuses_a_slot_swept_between_its_test_and_its_word_load()
 /// Canary: skip the slot word compare in `hit` and the revoked handle hits.
 #[test]
 fn a_revoked_capability_misses_after_a_hit() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     let raw = cached_client();
     let cap: crate::cap::Cap<crate::cap::targets::Endpoint> =
@@ -883,9 +865,7 @@ fn a_revoked_capability_misses_after_a_hit() {
 /// Canary: skip the `LOOKUP` compare in `hit` and the re-owned endpoint still answers `SERVER`.
 #[test]
 fn an_endpoint_re_owned_or_destroyed_misses() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     let raw = cached_client();
     assert_eq!(endpoint_orphan_all(SERVER), 1);
@@ -1143,9 +1123,7 @@ fn a_cancelled_swap_leaves_the_server_in_place() {
 /// Canaries: `clear` a no-op and the cleared entry hits. Skip the containment test in `hit` and the contained call hits.
 #[test]
 fn a_cleared_slot_and_a_contained_task_miss() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     let raw = cached_client();
     crate::cap::degraded_set(true);
@@ -1163,9 +1141,7 @@ fn a_cleared_slot_and_a_contained_task_miss() {
 /// Canary: skip `word_grants` in `fill` and the revoked handle is kept.
 #[test]
 fn a_fill_after_a_change_keeps_nothing() {
-    if !resolve_cache::ENABLED {
-        return;
-    }
+    host_needs!(resolve_cache::ENABLED, "CONFIG_IPC_RESOLVE_CACHE=y");
     let _g = setup();
     assert!(endpoint_named_cap(SERVER, CapPerms::READ, b"svc").is_some());
     let raw = endpoint_named_cap(CLIENT, CapPerms::WRITE, b"svc").unwrap().raw().to_word();
@@ -1623,9 +1599,7 @@ fn refused_grant_destroys_its_endpoint() {
 fn device_bump_leaves_grant_stale() {
     use azos_common::devgen;
     let _g = setup();
-    if !crate::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(crate::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let (key, badge) = (devgen::KEY_MOTOR, 0x5e17);
     let (r, _, _) = create_or_find(kernel_host(key), None, false, true).expect("endpoint");
     let gen_of = |cap: crate::cap::Cap<crate::cap::targets::Endpoint>| {

@@ -202,3 +202,52 @@ fn sleep_and_step_are_apart() {
     assert_eq!(port_poll_ref_at(r, 0).map(|e| (e.key, e.source_type)), Ok((0x3, PORT_EVENT_TIMER_CANCELLED)));
     assert_eq!(port_poll_ref_at(r, 7_000_000_000).map(|e| (e.key, e.source_type)), Ok((0x4, PORT_EVENT_TIMER)));
 }
+
+/// Arm `attr` at `at` while its clock goes from [`ClockOffsets::ZERO`] to `after`: the step is published and walks the ports
+/// once the deadline was converted, before the timer is there to be found.
+fn arm_across(r: u32, at: u64, attr: TimerAttr, after: ClockOffsets) {
+    let reads = core::cell::Cell::new(0);
+    let offsets = || {
+        reads.set(reads.get() + 1);
+        if reads.get() == 1 {
+            port_clock_stepped(&after, attr.clock);
+            return ClockOffsets::ZERO;
+        }
+        assert_eq!(STEP_TIMERS.load(Ordering::Relaxed), 1, "a step from here on finds the timer");
+        after
+    };
+    assert_eq!(port_arm_timer_on(r, 0x61, at, attr, offsets), Ok(()));
+    assert_eq!(reads.get(), 2);
+}
+
+/// **A step between the conversion and the arming is not lost.** The walk of the step found no timer; the bind applies it.
+#[test]
+fn bind_sees_step_in_between() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).expect("create");
+    let stepped = ClockOffsets { step_gen: 1, ..real_ahead_by(2_000_000_000) };
+    arm_across(r, 5_000_000_000, on_real(0, true), stepped);
+    assert_eq!(port_poll_ref_at(r, 0).map(|e| (e.key, e.source_type)), Ok((0x61, PORT_EVENT_TIMER_CANCELLED)));
+    arm_across(r, 5_000_000_000, on_real(0, false), stepped);
+    assert_eq!(port_poll_ref_at(r, 2_999_999_999), Err(PortCapError::Empty));
+    assert_eq!(port_poll_ref_at(r, 3_000_000_000).map(|e| e.source_type), Ok(PORT_EVENT_TIMER));
+    arm_across(r, 5_000_000_000, on_boot(0, true), slept(4_000_000_000));
+    assert_eq!(port_poll_ref_at(r, 999_999_999), Err(PortCapError::Empty));
+    assert_eq!(port_poll_ref_at(r, 1_000_000_000).map(|e| e.source_type), Ok(PORT_EVENT_TIMER), "a sleep moves it, and cancels nothing");
+}
+
+/// **A bind with no step in between keeps its deadline**, on every clock, and a later step finds it.
+#[test]
+fn quiet_bind_keeps_deadline() {
+    let _g = setup();
+    let r = port_create_ref(A as usize).expect("create");
+    let ahead = ClockOffsets { step_gen: 7, boot: 100, ..real_ahead_by(1_000) };
+    for (key, attr, due) in [(1, on_real(0, true), 4_000), (2, on_boot(0, true), 4_900), (3, TimerAttr::ONE_SHOT, 5_000)] {
+        assert_eq!(port_arm_timer_on(r, key, 5_000, attr, || ahead), Ok(()));
+        assert_eq!(port_poll_ref_at(r, due - 1), Err(PortCapError::Empty), "key {key}");
+        assert_eq!(port_poll_ref_at(r, due).map(|e| (e.key, e.source_type)), Ok((key, PORT_EVENT_TIMER)));
+    }
+    assert_eq!(port_arm_timer_on(r, 4, 5_000, on_real(0, false), || ahead), Ok(()));
+    port_clock_stepped(&real_ahead_by(3_000), ClockId::KIND_REAL);
+    assert_eq!(port_poll_ref_at(r, 2_000).map(|e| e.key), Ok(4), "converted again from the deadline on its clock");
+}

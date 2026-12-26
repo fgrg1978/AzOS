@@ -201,17 +201,9 @@ fn cmd_ota_recv(port: u16) {
 
     // Payload failures continue on this listener. Only the setup failures above return.
     'session: loop {
-    let target_slot = azos_ota::ota_inactive_slot();
-    // Stage as .TMP; promote only after the payload checks out.
-    let target_path = if target_slot == SLOT_A {
-        azos_ota::OTA_SLOT_A_TMP_PATH
-    } else {
-        azos_ota::OTA_SLOT_B_TMP_PATH
-    };
-    azos_records::kconsoleln!("[OTA] Awaiting connection — target slot {}",
-        if target_slot == SLOT_A { 'A' } else { 'B' });
+    azos_records::kconsoleln!("[OTA] Awaiting connection");
 
-    let (client_fd, header) = 'accept_loop: loop {
+    let (client_fd, header, target_slot) = 'accept_loop: loop {
         // Sleep between accept polls. A bare yield here starves every lower priority on this hart. The transfer loop stays tight.
         let cfd = loop {
             azos_net::net_poll();
@@ -258,12 +250,16 @@ fn cmd_ota_recv(port: u16) {
             continue 'accept_loop;
         }
 
-        // A trial in progress, or a boot not yet confirmed, is not replaced under its confirmation.
-        if let Err(why) = azos_ota::ota_recv_guard() {
-            azos_records::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
-            azos_net::socket_close(cfd);
-            continue 'accept_loop;
-        }
+        // A trial in progress, or a boot not yet confirmed, is not replaced under its confirmation. The slot is asked for each
+        // push: an install or a rollback while this waited may have left the one that runs as the record's inactive slot.
+        let target = match azos_ota::ota_recv_guard() {
+            Ok(slot) => slot,
+            Err(why) => {
+                azos_records::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
+                azos_net::socket_close(cfd);
+                continue 'accept_loop;
+            }
+        };
 
         // A required signature arrives with the image. Overwriting the inactive slot's live sidecar before the push finishes would mismatch the rollback target.
         if azos_ota::ota_stream_refused_pure(&hdr, azos_ota::REQUIRE_SIG
@@ -287,12 +283,14 @@ fn cmd_ota_recv(port: u16) {
             continue 'accept_loop;
         }
 
-        break 'accept_loop (cfd, hdr);
+        break 'accept_loop (cfd, hdr, target);
     };
+    // Stage as .TMP; promote only after the payload checks out.
+    let target_path = staging_path(target_slot);
 
     // Leave listen_fd open: some stacks tear down accepted sockets when the listener closes.
-    azos_records::kconsoleln!("[OTA] Header OK — fw={} size={} crc={:#010x}",
-        header.fw_version, header.image_size, header.image_crc32);
+    azos_records::kconsoleln!("[OTA] Header OK — fw={} size={} crc={:#010x} slot={}",
+        header.fw_version, header.image_size, header.image_crc32, azos_ota::ota_slot_char(target_slot));
 
     let mut fd_table = azos_fs::ScratchFds::new();
     let file_fd = azos_fs::vfs_open(&mut fd_table, target_path,
@@ -470,6 +468,11 @@ fn cmd_ota_recv(port: u16) {
     } // 'session: loop
 }
 
+/// Where an image waits for its checks, beside `slot`'s own.
+fn staging_path(slot: u8) -> &'static [u8] {
+    if slot == SLOT_A { azos_ota::OTA_SLOT_A_TMP_PATH } else { azos_ota::OTA_SLOT_B_TMP_PATH }
+}
+
 /// An image staged beside its slot, its checks passed.
 struct Staged<'a> {
     staged: &'a [u8],
@@ -484,11 +487,14 @@ struct Staged<'a> {
 /// console says why: the slot is not selected.
 fn put_in_slot(target_slot: u8, image: &Staged<'_>, authenticated: Option<u32>, chunk: &mut [u8]) -> bool {
     // On copy failure the TMP stays. `O_TRUNC` can still empty `.BIN` mid-copy. Closing that needs a FAT32 rename.
-    if let Err(why) = azos_ota::ota_install_guard(authenticated, image.size, image.crc) {
-        azos_records::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
-        remove_staged(image.staged);
-        return false;
-    }
+    let slot = match azos_ota::ota_install_guard(target_slot, authenticated, image.size, image.crc) {
+        Ok(slot) => slot,
+        Err(why) => {
+            azos_records::kconsoleln!("[OTA] REFUSED: {:?} — live slot left untouched, deleting .TMP", why);
+            remove_staged(image.staged);
+            return false;
+        }
+    };
     if !receive::promote(
         image.staged, azos_ota::ota_slot_path(target_slot), image.size, image.crc, chunk,
         || azos_fs::fat32::fat32_sync_checked().is_ok(),
@@ -503,7 +509,7 @@ fn put_in_slot(target_slot: u8, image: &Staged<'_>, authenticated: Option<u32>, 
 
     // The live sidecar is replaced only with the image it describes. A cut between promotion and this write mismatches the slot until the push is repeated.
     if let Some(sidecar) = image.sidecar.filter(|_| authenticated.is_some()) {
-        if let Err(step) = azos_ota::ota_write_sidecar(target_slot, sidecar) {
+        if let Err(step) = azos_ota::ota_write_sidecar(&slot, sidecar) {
             azos_records::kconsoleln!(
                 "[OTA] REFUSED: the signature file of slot {} was not written ({}) — the slot stays \
                  mismatched until the push is repeated; the record is not moved",
@@ -517,14 +523,14 @@ fn put_in_slot(target_slot: u8, image: &Staged<'_>, authenticated: Option<u32>, 
 
     // `active_slot` moves only after verify, or an explicit unenforced install.
     // Withdraw the slot's previous set first. A cut leaves a slot nobody boots, and the record zeroes its epoch so boot does not take the old set for this kernel.
-    if azos_ota::ota_unstage_slot(target_slot).is_err() {
+    if azos_ota::ota_unstage_slot(&slot).is_err() {
         azos_records::kconsoleln!("[OTA] WARNING: the previous system set of slot {} could not be withdrawn; \
             its epoch is cleared and the boot ignores it",
             if target_slot == SLOT_A { 'A' } else { 'B' });
     }
     // Only a `Verified` install records `auth_fw_version`. An unverified install must not pin the anti-rollback floor from the sender's `fw_version`.
     if let Err(why) = azos_ota::ota_commit_kernel_install(
-        target_slot, image.fw_version, authenticated, image.size, image.crc)
+        slot, image.fw_version, authenticated, image.size, image.crc)
     {
         azos_records::kconsoleln!("[OTA] REFUSED: {:?} — BOOTMETA left as it was", why);
         return false;
@@ -549,18 +555,20 @@ fn cmd_ota_install(source: &[u8], signature: &[u8]) {
         return;
     };
     let (_, chunk) = &mut *receiver;
-    if let Err(why) = azos_ota::ota_recv_guard() {
-        azos_records::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
-        return;
-    }
+    let target_slot = match azos_ota::ota_recv_guard() {
+        Ok(slot) => slot,
+        Err(why) => {
+            azos_records::kconsoleln!("[OTA] REFUSED: {:?} — nothing written", why);
+            return;
+        }
+    };
     let mut sidecar = [0u8; azos_ota::OTA_SIDECAR_LEN];
     let azos_fs::WholeFile::Read(sig_len) = azos_fs::vfs_read_whole(signature, &mut sidecar, usize::MAX, &mut |_| {}) else {
         azos_records::kconsoleln!("[OTA] cannot read the signature file — nothing written");
         return;
     };
     let sidecar = &sidecar[..sig_len];
-    let target_slot = azos_ota::ota_inactive_slot();
-    let staged = if target_slot == SLOT_A { azos_ota::OTA_SLOT_A_TMP_PATH } else { azos_ota::OTA_SLOT_B_TMP_PATH };
+    let staged = staging_path(target_slot);
     let Some((size, crc)) = receive::stage(source, staged, azos_ota::OTA_MAX_IMAGE_SIZE, chunk, for_this_processor) else {
         azos_records::kconsoleln!("[OTA] cannot read the image, it is empty, too large or for another processor, or its copy failed — live slot left untouched");
         remove_staged(staged);

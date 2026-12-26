@@ -178,13 +178,15 @@ pub fn verify_files<'a>(files: impl Iterator<Item = (String, &'a [u8])>, opts: &
     let mut sealed_events = Vec::new();
     for (name, f) in order {
         for (index, line) in f.split_inclusive(|&b| b == b'\n').enumerate() {
-            let damaged = || format!("{name}, line {} is malformed", index + 1);
-            let terminated = line.ends_with(b"\n");
-            let parsed = wire::parse(line);
-            if !terminated || parsed.is_none() {
-                notes.push(damaged());
+            if line == wire::CUT_LINE {
+                continue;
             }
-            let Some(l) = parsed else { continue };
+            let damaged = || format!("{name}, line {} is malformed", index + 1);
+            // A line with no end was cut by a crash: what is left of a record is not the record.
+            let Some(l) = wire::parse(line).filter(|_| line.ends_with(b"\n")) else {
+                notes.push(damaged());
+                continue;
+            };
             let security = l.module == wire::SECURITY_MODULE;
             if !security && l.module != wire::LOGD_MODULE {
                 continue;
@@ -217,8 +219,7 @@ pub fn verify_files<'a>(files: impl Iterator<Item = (String, &'a [u8])>, opts: &
                     });
                 }
                 _ if !security && logd_notice(&l) => {}
-                _ if terminated => notes.push(damaged()),
-                _ => {}
+                _ => notes.push(damaged()),
             }
         }
     }

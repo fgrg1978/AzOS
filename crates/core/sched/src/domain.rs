@@ -200,7 +200,7 @@ mod orders;
 #[path = "domain_line.rs"]
 mod line;
 pub use line::{beneath, beneath_at, Beneath, LINE_KEPT};
-pub use orders::{close_out, left_loans, order_on, order_withdrawal, stop_reaches, withdrawal, Withdrawal};
+pub use orders::{close_out, keeps_table, left_loans, order_on, order_withdrawal, stop_reaches, withdrawal, Withdrawal};
 
 struct Domain {
     gen: AtomicU32,

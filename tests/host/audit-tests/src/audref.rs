@@ -26,6 +26,12 @@ const LIMIT: u64 = 64 * 1024;
 struct Mem {
     files: BTreeMap<Vec<u8>, Vec<u8>>,
     refuse: bool,
+    /// Appends taken before the refusals start.
+    takes: usize,
+    /// Bytes of a refused append that stay in the file all the same.
+    keeps: usize,
+    /// The last refused append stayed whole.
+    whole: bool,
 }
 
 fn key(name: &[u8]) -> Vec<u8> {
@@ -46,7 +52,11 @@ impl Vol for &mut Mem {
     }
 
     fn append(&mut self, name: &[u8], truncate: bool, data: &[u8]) -> bool {
-        if self.refuse {
+        let refused = self.refuse && self.takes == 0;
+        self.takes = self.takes.saturating_sub(1);
+        self.whole = self.keeps >= data.len();
+        let data = if refused { &data[..self.keeps.min(data.len())] } else { data };
+        if refused && data.is_empty() {
             return false;
         }
         let f = self.files.entry(key(name)).or_default();
@@ -54,7 +64,7 @@ impl Vol for &mut Mem {
             f.clear();
         }
         f.extend_from_slice(data);
-        true
+        !refused
     }
 }
 
@@ -341,4 +351,39 @@ fn a_refused_write_is_written_again_and_once() {
     }
     let head = b.ring.region.ring(0).unwrap().head();
     assert_eq!(mem.security_seqs(), (0..head).collect::<Vec<_>>());
+}
+
+/// A volume can answer no to a write and keep all of it, or a part that ends anywhere. The records are written again behind a seam,
+/// and the files read as one honest log: the first batch of a boot, and a later one.
+/// **Mutants** `logstore-repeat-without-seam`, `logstore-cut-line-open`: red.
+#[test]
+fn repeated_write_has_its_seam() {
+    for later in [false, true] {
+        for keeps in 0.. {
+            let mut tpm = Tpm { anchor: [0; 32], counter: 0 };
+            let mut b = Boot::new(64, &tpm, 5);
+            let mut mem = Mem::default();
+            let (mut s, _) = Sink::open(&mut mem, b.reader(), lines(), HZ, KEEP, LIMIT, b.now);
+            if later {
+                assert!(s.drain(b.now));
+            }
+            b.events(3);
+            b.pass(&mut tpm, 1);
+            // A first write opens the file too, and that append is taken.
+            (s.vol().refuse, s.vol().takes, s.vol().keeps) = (true, usize::from(!later), keeps);
+            assert!(!s.drain(b.now));
+            let whole = s.vol().whole;
+            s.vol().refuse = false;
+            b.events(1);
+            b.pass(&mut tpm, 61);
+            assert!(s.drain(b.now));
+            drop(s);
+            let r = verify(&mem.of("SEC"), &anchored(&tpm));
+            assert_ne!(r.verdict, Verdict::Evidence, "later {later}, {keeps} bytes kept: {}", seclog_verify::render(&r));
+            assert_eq!((r.summary.boots, r.summary.seals), (1, 2), "later {later}, {keeps} bytes kept");
+            if whole {
+                break;
+            }
+        }
+    }
 }

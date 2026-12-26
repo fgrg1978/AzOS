@@ -49,7 +49,7 @@ fn held() -> u32 {
 /// `unread-never-let-go`.
 #[test]
 fn unread_receive_outlives_requests() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     receive(id, phys, LABEL_REMOTE);
     assert_eq!(held(), LABEL_REMOTE);
@@ -73,7 +73,7 @@ fn unread_receive_outlives_requests() {
 /// Mutant `unread-not-settled`.
 #[test]
 fn parked_server_let_go_first() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     receive(id, phys, LABEL_REMOTE);
     label::settle_slot(slot());
@@ -90,7 +90,7 @@ fn parked_server_let_go_first() {
 /// receives leave together, with the later. Mutants `unread-head-ahead-believed`, `unread-head-behind-believed`.
 #[test]
 fn false_head_lets_nothing_go() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     receive(id, phys, LABEL_REMOTE);
     receive(id, phys, LABEL_AGENT);
@@ -111,7 +111,7 @@ static MID: AtomicU32 = AtomicU32::new(0);
 /// before, and says nothing of this one. Mutants `unread-coming-ignored`, `unread-never-placed`.
 #[test]
 fn receive_under_way_is_held() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     receive(id, phys, LABEL_AGENT);
     head_at(phys, 0);
@@ -132,7 +132,7 @@ fn receive_under_way_is_held() {
 /// the owner for good, also those of a receive still running. Mutants `unread-close-forgets`, `unread-after-close-lost`.
 #[test]
 fn closed_ring_leaves_unread_labels() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     receive(id, phys, LABEL_REMOTE);
     head_at(phys, 0);
@@ -161,7 +161,7 @@ fn closed_ring_leaves_unread_labels() {
 /// Mutant `unread-outlives-owner`.
 #[test]
 fn dead_owners_ring_labels_nobody() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     MID.store(u32::MAX, AOrd::SeqCst);
     RECV_GAP.set(Some(|| {
@@ -183,7 +183,7 @@ fn dead_owners_ring_labels_nobody() {
 #[test]
 fn ended_owners_entry_keeps_labels() {
     use azos_sched::scheduler::shim_set_exiting;
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, _) = scene(false);
     label::read(OWNER, LABEL_REMOTE);
     let entry = || left::entry_label(id as usize, OWNER);
@@ -200,7 +200,7 @@ fn ended_owners_entry_keeps_labels() {
 /// Mutants `unread-hidden-by-guard`, `unread-lost-in-guard`.
 #[test]
 fn call_guard_keeps_unread_labels() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(true);
     {
         let _call = label::scope(OWNER, LABEL_REMOTE);
@@ -219,7 +219,7 @@ fn call_guard_keeps_unread_labels() {
 /// Mutant `unread-frees-plain-owner`.
 #[test]
 fn plain_owner_keeps_ring_labels() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let (_g, _l, id, phys) = scene(false);
     receive(id, phys, LABEL_REMOTE);
     head_at(phys, 0);

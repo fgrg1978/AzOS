@@ -1001,8 +1001,8 @@ fn a_pressure_bind_stores_the_port_on_the_callers_domain() {
     if !azos_limits::MM_RECLAIM_COMPRESS {
         assert_eq!(sys_port_bind_typed(port, PORT_SRC_PRESSURE, me, 7, 0), errno(Status::Unsupported), "no reclaim, no watermarks, no source");
         domain::leave(key);
-        return;
     }
+    host_needs!(azos_limits::MM_RECLAIM_COMPRESS, "CONFIG_MM_RECLAIM_COMPRESS=y");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_PRESSURE, 0, 7, 0), errno(Status::Invalid), "only the Domain itself");
     assert_eq!(sys_port_bind_typed(port, PORT_SRC_PRESSURE, u64::from(irq), 7, 0), errno(Status::Invalid), "not a capability");
     assert_eq!(domain::pressure_port(key), None);
@@ -1067,8 +1067,8 @@ fn observer_binds_by_domain_cap() {
         domain::leave(ad);
         domain::leave(bd);
         domain::leave(vd);
-        return;
     }
+    host_needs!(pressure && azos_limits::DOMAIN_CAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_DOMAIN_CAP=y");
     assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, write_a, 5, 0), errno(Status::CapPerms), "READ is the right");
     assert_eq!(domain::pressure_observer(vd), None);
     assert_eq!(sys_port_bind_typed(port_a, PORT_SRC_PRESSURE, read_a, 5, 0), 0);
@@ -2447,9 +2447,7 @@ mod swap_rows {
     /// flips a bit.
     #[test]
     fn a_shared_page_leaves_every_mapper_and_comes_back_for_either() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2488,9 +2486,7 @@ mod swap_rows {
     /// the table held.
     #[test]
     fn a_take_shoots_its_page_down_after_the_table() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2518,9 +2514,7 @@ mod swap_rows {
     /// none, and the frame leaves the object under the block.
     #[test]
     fn a_take_over_a_leaf_it_may_not_clear_leaves_the_frame_with_the_object() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -2567,9 +2561,7 @@ mod swap_rows {
     /// as well.
     #[test]
     fn a_take_skips_the_shootdown_of_a_space_that_ended() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2599,9 +2591,7 @@ mod swap_rows {
     /// **Canary.** `swappable-ignored-canary`: the attribute is not read.
     #[test]
     fn an_object_that_did_not_opt_in_is_not_offered_or_taken() {
-        if !azos_mm::zpool::ENABLED || azos_mm::aging::CEILING == 0 {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED && azos_mm::aging::CEILING > 0, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -2633,9 +2623,7 @@ mod swap_rows {
     /// **Canary.** `object-mapper-pin-canary`: only the owner is asked.
     #[test]
     fn an_object_a_pinned_process_maps_is_not_taken_whoever_owns_it() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         struct Unpin(u32);
         impl Drop for Unpin {
             fn drop(&mut self) {
@@ -2853,9 +2841,7 @@ mod swap_rows {
     /// **Canary.** `swap-abort-leaves-claim-canary`: the claim stays.
     #[test]
     fn a_failed_restore_gives_its_claim_up() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2883,9 +2869,7 @@ mod swap_rows {
     /// `swap-forget-skipped-canary`: the restoring page's entry stays.
     #[test]
     fn an_object_that_ends_mid_store_or_mid_restore_leaves_nothing() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2933,9 +2917,7 @@ mod swap_rows {
     /// page out.
     #[test]
     fn a_locked_process_with_no_real_time_thread_waits_for_the_pages_at_its_map() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -2975,9 +2957,7 @@ mod swap_rows {
     /// page. `memobj-restore-op-skip-canary`: the op brings nothing back.
     #[test]
     fn a_real_time_process_is_refused_a_map_with_a_page_out_until_it_restores_the_object() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3012,9 +2992,7 @@ mod swap_rows {
     /// enough. `memobj-restore-op-unpinned-canary`: any caller restores.
     #[test]
     fn a_restore_op_needs_the_map_right_and_a_caller_that_pins() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3041,9 +3019,7 @@ mod swap_rows {
     /// **Canary.** `memobj-restore-op-skip-canary`: the op answers 0.
     #[test]
     fn a_restore_op_that_cannot_bring_a_page_back_is_refused_and_recorded() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3111,9 +3087,7 @@ mod swap_rows {
     /// back. `swap-class-change-order-canary`: they come back before the class.
     #[test]
     fn a_change_to_a_real_time_class_brings_the_objects_pages_back() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3135,9 +3109,7 @@ mod swap_rows {
     /// (drop the `withdraw` in `sys_schedctl`): red.
     #[test]
     fn a_class_change_whose_pages_cannot_come_back_is_undone_and_recorded() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3166,9 +3138,7 @@ mod swap_rows {
     /// waits for a mapper's touch.
     #[test]
     fn a_domain_locked_with_live_processes_has_their_pages_back() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, c) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, c]);
@@ -3209,9 +3179,7 @@ mod swap_rows {
     /// leaves the Domain locked. `domain-lock-unrecorded-canary`: no record.
     #[test]
     fn a_domain_lock_is_admitted_lock_first_and_taken_back_when_its_pages_cannot_come_back() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         struct Unhook(u32);
         impl Drop for Unhook {
             fn drop(&mut self) {
@@ -3315,9 +3283,7 @@ mod swap_rows {
     /// hold that installs it.**
     #[test]
     fn a_restored_page_is_charged_once_when_it_is_installed() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3363,9 +3329,7 @@ mod swap_rows {
     /// **Canary.** `fork-prunes-shared-canary`: a blank table is unhooked and freed.
     #[test]
     fn a_fork_keeps_the_blank_leaf_table_of_a_shared_mapping() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3392,9 +3356,7 @@ mod swap_rows {
     /// **Canary.** `memobj-pin-not-asked-canary`: no Domain is asked.
     #[test]
     fn a_real_time_thread_in_a_plain_group_pins_the_groups_mappings() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         struct Unpin(u32);
         impl Drop for Unpin {
             fn drop(&mut self) {
@@ -3429,9 +3391,7 @@ mod swap_rows {
     /// `swap-skip-every-page-canary`: one per page offered.
     #[test]
     fn a_skipped_pinned_object_is_recorded_once_per_storm() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         struct Unpin(u32);
         impl Drop for Unpin {
             fn drop(&mut self) {
@@ -3557,9 +3517,7 @@ mod swap_rows {
     /// `swap-discharge-all-canary`: the page that was out is discharged twice.
     #[test]
     fn an_ended_object_drops_its_pool_copies_and_discharges_only_what_was_resident() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3592,9 +3550,7 @@ mod swap_rows {
     /// as a Paged page that is not cached, and a wake would find a private key.
     #[test]
     fn the_futex_word_of_a_page_that_is_out_keeps_its_key_and_settles() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3649,9 +3605,7 @@ mod swap_rows {
     /// **Canary.** `swap-settle-canary`: the settle gives up.
     #[test]
     fn a_pi_step_on_a_page_that_is_out_settles_by_faulting_it_in() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);
@@ -3700,9 +3654,7 @@ mod swap_rows {
     /// **Canary.** `swap-away-guards-canary`: a page is never away.
     #[test]
     fn an_object_with_a_page_out_is_not_moved_or_cloned() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3724,9 +3676,7 @@ mod swap_rows {
     /// it does for an object that cannot be swapped.
     #[test]
     fn a_map_over_a_page_that_is_out_leaves_it_to_the_fault() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3761,9 +3711,7 @@ mod swap_rows {
     /// **Canary.** `swap-inherit-dense-canary`: every leaf must be there.
     #[test]
     fn a_fork_inherits_a_mapping_whose_page_is_out() {
-        if !azos_mm::zpool::ENABLED {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let (a, b) = (fresh_tid(), fresh_tid());
         let _s = Scene::new(&[a, b]);
@@ -3814,9 +3762,7 @@ mod swap_rows {
     /// resident.
     #[test]
     fn aging_tracks_the_pages_the_slots_name_resident() {
-        if !azos_mm::zpool::ENABLED || azos_mm::aging::CEILING == 0 {
-            return;
-        }
+        host_needs!(azos_mm::zpool::ENABLED && azos_mm::aging::CEILING > 0, "CONFIG_MM_RECLAIM_COMPRESS=y");
         let _g = serial();
         let a = fresh_tid();
         let _s = Scene::new(&[a]);

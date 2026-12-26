@@ -20,6 +20,10 @@ azos_coreutils = { path = "../../lib/coreutils" }
 jail-writable-canary = []
 # Host canary (sh-tests `output_redirects_only_add`): `>` lends a handle that overwrites.
 redirect-overwrites-canary = []
+# Host canary (sh-tests `root_goes_to_cat_to_look`): no command is lent the root.
+sh-root-unlent-canary = []
+# Host canary (sh-tests `root_goes_to_cat_to_look`): the root is lent with the right to lend it on.
+sh-root-lent-on-canary = []
 
 [profile.release]
 opt-level = "s"

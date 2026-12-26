@@ -441,6 +441,14 @@ fn machine_check(frame: &mut TrapFrame) {
             cpu::debug::resume(armed);
         }
         Then::EndTask(e) => {
+            // A task's end takes locks, turns interrupts on and schedules: never on the check stack, which it would keep for good.
+            if on.is_some() {
+                halt_on_check(frame, cpu as u64, status, "a task would end on the check stack", 0, 0);
+            }
+            #[cfg(feature = "pt-protection")]
+            if let Some(token) = window {
+                azos_arch::ArchPlatform::pt_window_close(&azos_arch::ARCH, token);
+            }
             cpu::debug::resume(armed);
             // The guards of any other ring-3 exception: the task's end takes locks and schedules.
             let _rcu = azos_sync::qsbr::TrapBoundary::exception(|| true);

@@ -6,7 +6,7 @@ tools/gate/rows/arch-aarch64.sh	"[GIC] GICv2 MMIO mapped: GICD=0x8000000 GICC=0x
 tools/gate/rows/arch-aarch64.sh	&& ! grep -aqE '\[GIC\] MMIO mapped: GICD=0x8000000 GICR=0x80a0000 \(x[0-9]+ frames\)' "$log" 2>/dev/null; then
 tools/gate/rows/arch-aarch64.sh	'^\[MM\] RAM detected via DTB: 0x40000000 - 0x180000000 \(5120 MiB\)$
 tools/gate/rows/arch-aarch64.sh	^\[MM\] Boot maps extended over RAM up to 0x180000000 \(8 table pages\)$'
-tools/gate/rows/arch-aarch64.sh	elif ! grep -aqE 'FATAL.*(write|data abort).*0xffffff81[0-9a-f]{8}' "$log"; then why="no kernel fault in the linear map above the first gigabyte"
+tools/gate/rows/arch-aarch64.sh	elif ! grep -aqE 'FATAL.*write.*0xffffff81[0-9a-f]{8}' "$log"; then why="no kernel fault in the linear map above the first gigabyte"
 tools/gate/rows/arch-aarch64.sh	elif ! grep -aqE '^\[MM\] RAM detected via DTB: 0x40000000 - 0x180000000 \(5120 MiB\)$' "$log"; then why="the guest did not see 5120 MiB of RAM"
 tools/gate/rows/arch-aarch64.sh	gicm=("[GIC] device tree names a GICv2: GICD=0x8000000 (+0x10000) GICC=0x8010000 (+0x10000)" \
 tools/gate/rows/arch-aarch64.sh	local gicm=("[GIC] MMIO mapped: GICD=0x8000000 GICR=0x80a0000")

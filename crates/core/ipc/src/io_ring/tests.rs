@@ -1210,7 +1210,7 @@ fn register(id: u32, phys: usize, cap: u32, offset: u32, len: u32, slot: u16) ->
 /// `data_buf`.
 #[test]
 fn a_registered_buffer_is_reached_by_slot_and_offset() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 100, 512, 1), (0, 0));
     assert_eq!(*BUF_PIN_SEEN.lock().unwrap(), vec![(OWNER, 0x31, 100, 512)]);
@@ -1243,7 +1243,7 @@ fn a_registered_buffer_is_reached_by_slot_and_offset() {
 /// bytes of the 4 KiB buffer are refused.
 #[test]
 fn a_fixed_window_is_bounded_by_its_buffer() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 4096, 0), (0, 0));
     let run = |e: SqEntry| {
@@ -1285,7 +1285,7 @@ fn the_fixed_flag_is_refused_where_reg_means_something_else() {
 /// refusals of the pin hook come back as the entry's.
 #[test]
 fn registering_fills_slots_once_and_unregistering_gives_the_pin_back() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let (_g, id, phys) = setup_unpriv();
     let inval = (IO_ERR_INVALID_PARAM, CQE_F_REFUSED);
     for slot in 0..RING_MAX_REGBUFS as u16 {
@@ -1319,7 +1319,7 @@ fn registering_fills_slots_once_and_unregistering_gives_the_pin_back() {
 /// `vacate_resources`): every line goes red.
 #[test]
 fn a_vacated_ring_gives_every_pin_back() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     // Destroyed.
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
@@ -1405,7 +1405,7 @@ fn vacate_stops_under_a_pass() {
 /// receive completes.
 #[test]
 fn a_shared_buffer_is_refused_as_a_sink_and_read_as_a_source() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
     BUF_SHARED.store(true, AOrd::SeqCst);
@@ -1428,7 +1428,7 @@ fn a_shared_buffer_is_refused_as_a_sink_and_read_as_a_source() {
 /// **Canary.** Ask `buf_usable` only for a sink: the send completes.
 #[test]
 fn a_pin_the_owner_no_longer_maps_is_refused_for_every_use() {
-    if !azos_limits::IORING_REGBUFS { return; }
+    host_needs!(azos_limits::IORING_REGBUFS, "CONFIG_IORING_REGBUFS=y");
     let (_g, id, phys) = setup_unpriv();
     assert_eq!(register(id, phys, 0x31, 0, 64, 0), (0, 0));
     BUF_UNMAPPED.store(true, AOrd::SeqCst);
@@ -2304,9 +2304,7 @@ fn revoke_ends_parked_socket_entries() {
 /// what the device did, and the next entry is refused.
 #[test]
 fn revoke_leaves_queued_block_entry() {
-    if !azos_limits::IORING_ASYNC {
-        return;
-    }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = setup_unpriv();
     let ring = phys as *mut IoRing;
     grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::RW);
@@ -2336,7 +2334,7 @@ fn revoke_leaves_queued_block_entry() {
 #[test]
 fn parked_entries_reserve_their_completion_slots() {
     // This test must have CQ room for a refused entry after filling the parked set.
-    if RING_MAX_PARKED >= RING_CQ_SIZE { return; }
+    host_needs!(RING_MAX_PARKED < RING_CQ_SIZE, "CONFIG_IORING_MAX_PARKED=8");
     let (_g, id, phys) = setup_unpriv();
     let ring = phys as *mut IoRing;
     NOW_NS.store(0, AOrd::SeqCst);
@@ -2535,7 +2533,7 @@ fn sq_flags(phys: usize) -> u32 {
 /// Drop `stop = res.is_ok()`: the NOP behind the START runs inline.
 #[test]
 fn a_poller_starts_only_when_the_topology_permits_it() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let (_g, id, phys, r) = setup_sqpoll();
     let ring = phys as *mut IoRing;
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2565,7 +2563,7 @@ fn a_poller_starts_only_when_the_topology_permits_it() {
 /// that is not the owner is refused. The poller's own pass runs the entry.
 #[test]
 fn a_submit_on_a_polled_ring_only_wakes_the_poller() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2594,7 +2592,7 @@ fn a_submit_on_a_polled_ring_only_wakes_the_poller() {
 /// the poller's.
 #[test]
 fn a_poller_pass_authorizes_on_the_owner_and_records_its_refusals() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::READ);
@@ -2623,7 +2621,7 @@ fn a_poller_pass_authorizes_on_the_owner_and_records_its_refusals() {
 /// **Canary.** Skip the `sq_tail` re-read: the pending case parks.
 #[test]
 fn a_poller_parks_only_on_an_empty_queue_and_its_pass_clears_the_flag() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let (_g, _id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,
@@ -2655,7 +2653,7 @@ fn a_poller_parks_only_on_an_empty_queue_and_its_pass_clears_the_flag() {
 /// wake is recorded and a parked poller would sleep forever.
 #[test]
 fn destroy_and_exit_wake_the_poller_and_the_ring_reads_gone() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     let (_g, id, phys, r) = setup_sqpoll();
     assert!(io_ring_permit_sqpoll(OWNER, 20));
     // SAFETY: `phys` and `ring` are this test's live ring page; every access is by the test thread,

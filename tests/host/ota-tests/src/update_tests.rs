@@ -181,6 +181,13 @@ struct Mem {
     unlisted_from: Option<usize>,
     /// Every question `may_apply` was asked, in order.
     asked: Vec<(Apply, u8)>,
+    /// The record names another slot by the time the stager asks again.
+    taken: bool,
+    /// The files before each change, once a test asks for them, and how many of them came before the slot was asked again.
+    trail: Option<Vec<BTreeMap<Vec<u8>, Vec<u8>>>>,
+    asked_again: usize,
+    /// What the volume holds once the stager's word was looked for.
+    later: Option<BTreeMap<Vec<u8>, Vec<u8>>>,
 }
 
 impl Mem {
@@ -189,6 +196,9 @@ impl Mem {
             return Err(IoErr::Io);
         }
         self.ops += 1;
+        if let Some(trail) = &mut self.trail {
+            trail.push(self.files.clone());
+        }
         if self.crash_at == Some(self.ops) {
             self.dead = true;
             return Err(IoErr::Io);
@@ -223,11 +233,22 @@ impl Store for Mem {
         !self.floorless
     }
 
+    fn slot_is_free(&mut self, _slot: u8) -> bool {
+        self.asked_again = self.trail.as_ref().map_or(0, Vec::len);
+        !self.taken
+    }
+
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         if self.dead {
             return Err(IoErr::Io);
         }
-        if !self.files.contains_key(path) {
+        let there = self.files.contains_key(path);
+        if path.ends_with(STAGING) {
+            if let Some(later) = self.later.take() {
+                self.files = later;
+            }
+        }
+        if !there {
             return Err(IoErr::Missing);
         }
         self.next += 1;
@@ -883,6 +904,63 @@ fn a_trial_in_progress_cannot_be_staged_over() {
     // Running the recovery slot is not an installable state either.
     meta.active_slot = SLOT_R;
     assert_eq!(do_stage(&mut st, &spec(2, 2), meta).unwrap_err(), Refusal::TrialPending);
+}
+
+// ── A stage beside a switch ─────────────────────────────────────────────────
+
+/// The switch wrote the record first: the stage that already chose the slot leaves its set as it was.
+/// **Mutant** `stage-slot-asked-once`: red.
+#[test]
+fn stage_after_switch_leaves_the_set() {
+    let mut st = Mem::default();
+    do_stage(&mut st, &spec(4, 4), BootMeta::default()).expect("stage");
+    let before = st.files.clone();
+    st.taken = true;
+    assert_eq!(do_stage(&mut st, &spec(5, 5), BootMeta::default()).unwrap_err(), Refusal::NotInactive);
+    assert_eq!(st.files, before);
+    st.taken = false;
+    do_stage(&mut st, &spec(5, 5), BootMeta::default()).expect("the next one is taken");
+}
+
+/// The stage began first: from the moment it asked for the slot again, the switch that verified the old set never writes the
+/// record for a directory that holds something else, wherever its two looks fall.
+/// **Mutants** `switch-ignores-stager`, `switch-takes-any-set`: red.
+#[test]
+fn switch_after_stage_refuses_the_set() {
+    let mut base = Mem::default();
+    do_stage(&mut base, &spec(4, 4), BootMeta::default()).expect("stage");
+    let v = do_switch(&mut base, BootMeta::default()).expect("verified");
+    assert_eq!(still_staged(&mut base, &v, &mut Work::new()), Ok(()));
+    let whole = base.untouched_below("/fat/PKG/SYS_B");
+    for epoch in [5, 4] {
+        let mut st = base.clone();
+        st.trail = Some(Vec::new());
+        do_stage(&mut st, &spec(epoch, epoch), BootMeta::default()).expect("stage");
+        let mut states = st.trail.take().unwrap();
+        states.push(st.files.clone());
+        assert!(st.asked_again > 0 && states.len() > st.asked_again + 10);
+        for first in st.asked_again..states.len() {
+            for second in first..states.len() {
+                let mut seen = Mem { files: states[first].clone(), later: Some(states[second].clone()), ..Mem::default() };
+                let taken = still_staged(&mut seen, &v, &mut Work::new()).is_ok();
+                assert!(!taken || seen.untouched_below("/fat/PKG/SYS_B") == whole, "epoch {epoch}, looks at {first} and {second}");
+            }
+        }
+    }
+}
+
+/// The kernel looks again while it owns the record, and before it writes it. **Mutant** `switch-set-unasked-again`: red.
+#[test]
+fn switch_looks_again_as_record_owner() {
+    let slots = include_str!("../../../../crates/core/ota/src/slots.rs");
+    let switch = slots.split("pub fn ota_update_switch(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let mut from = 0;
+    for step in ["update::switch(&mut store", "let _g = ota_own_boot_meta();", "update::still_staged(&mut store, &v, &mut work)", "ota_commit_slot_choice(&meta)"] {
+        from += switch[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();
+    }
+    let status = include_str!("../../../../crates/core/recovery/src/families.rs");
+    assert!(status.contains("let (m, running) = azos_ota::ota_settled_slots();"));
+    assert!(status.contains("ota_status_with_running(ota_status_pack(m.active_slot, m.last_good, m.boot_count, m.bad_slots), running)"));
 }
 
 // ── Power loss ──────────────────────────────────────────────────────────────

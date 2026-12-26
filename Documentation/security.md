@@ -48,7 +48,8 @@ keys it is signed with. Under every posture, General included, each policy set b
 posture's default, a CPU mitigation set to `never` and an option others stand on
 (`BOOT_SLOTS`, `KLOG`, `TPM`) turned off among them, is named at every boot in a
 `[SECURITY] WEAKER THAN ITS LEVEL` line, a posture below the one the preset starts at too, and one `hardening-fallback` record says how
-many there are (`tools/lint/kconfig_posture.tsv`). An embedded hardware class starts
+many there are (`tools/lint/kconfig_posture.tsv`). The Linux personality is told so from Separation static up, and on riscv64
+`RV_MISALIGNED_KILL`, which it turns off, with it; below that level neither is. An embedded hardware class starts
 without the kernel log and the TPM, so without the sealed log, whatever its posture. The gate's canary
 builds (cargo features named `*-canary`, and on a development build with
 Kconfig `CANARY_RUNTIME` a `canary=` kernel argument) switch single checks off
@@ -307,6 +308,7 @@ than allow rules:
 | `trace-readers` | A trace grant (`kind = "log"`) that reads past the holder's own Domain, held by any row but the tracing tool (`TRACECTL.ELF`): a trace carries the system calls of every task it covers, with their arguments. |
 | `ssh-row-starts-no-shell` | A grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF`: whoever comes in by key would reach what the shell starts, `POWER.ELF` among it, or the console login, with no question of who they are. |
 | `root-directory-named-rows` | A grant on `/` by any row but the ones the table names (the shell, the tools that open the paths a person types, `autorun`): every other program reads its own directories and what it is lent. |
+| `usb-names-named-rows` | A grant on `MemObj inspect.usb` by any row but `TERMD.ELF`, `LOGIND.ELF` and `SSHD.ELF`: the maker, the name and the numbers of the USB devices plugged in say who sits at the machine. |
 
 An exception is a row name plus the exact grants it may hold and a reason, in
 the table in the kernel image; a topology file cannot add one. A refusal is
@@ -888,9 +890,9 @@ A device that has keys and cannot type digits, such as a presenter, is let in by
 
 A row may name the controller it is about: `hc = "pci:02.0/00.0"`, the device and function of each step from bus 0, or `hc = "mmio:0x1f00200000"`, its registers. The console says each controller's at boot. A bus number is not taken, because one more card changes it. Without `hc`, a row with a `port` means the first controller: on any other it admits nothing, and a refusing one refuses that port there too (`Admission::beyond_first`). A row with neither holds on every controller. Each controller's DMA reaches its own buffers only: a class driver's memory is mapped for the controller its device is on.
 
-**A device no row names waits for an administrator (Kconfig `USB_APPROVE`, the default in the Hardened posture but for the firmware preset, which refuses such a device).** Such a device gets its address and is read as far as its name (`azos_usb::usbcore::approval`): its device, BOS and configuration descriptors, its maker and product strings, and a disk's serial number. It is not configured, so none of its functions works, no driver has it, and no command or block of a disk is sent or read. It stays so until an administrator answers or it leaves. The console says that it waits and what it can do, and `usb/hcN/devN` in the inspect tree shows the same (`functions`), its maker, its name and the number (`claim`) the answer names it by; its serial number is not shown. The maker and the name are the device's own words. `functions` comes from the class of each of its interfaces, which is what a driver is chosen by, and what can type stands first: `keyboard`, `input that may type` (any other HID interface, since its report descriptor is not read yet), then `serial port`, `network`, `storage`, `camera`, `audio`, `other`. A device with a function some row admits is not asked about, a function a row refuses stays refused after a yes, and with more rows than the core holds nothing is asked.
+**A device no row names waits for an administrator (Kconfig `USB_APPROVE`, the default in the Hardened posture but for the firmware preset, which refuses such a device).** Such a device gets its address and is read as far as its name (`azos_usb::usbcore::approval`): its device, BOS and configuration descriptors, its maker and product strings, and a disk's serial number. It is not configured, so none of its functions works, no driver has it, and no command or block of a disk is sent or read. It stays so until an administrator answers or it leaves. The console says that it waits and what it can do. `usb/hcN/devN` in the public inspect tree shows its class, its speed, its port and how it stands (`standing`), and nothing that names it. The view `inspect.usb` has what a person is asked about: what it can do (`functions`), its vendor and product numbers, its maker, its name and the number (`claim`) the answer names it by; its serial number is not shown. Only the rows of `TERMD.ELF`, `LOGIND.ELF` and `SSHD.ELF` may hold that view (neverallow `usb-names-named-rows`), and the built-in topology gives it to the terminal server and, with `SSHD_USB_APPROVE`, the SSH server. The maker and the name are the device's own words. `functions` comes from the class of each of its interfaces, which is what a driver is chosen by, and what can type stands first: `keyboard`, `input that may type` (any other HID interface, since its report descriptor is not read yet), then `serial port`, `network`, `storage`, `camera`, `audio`, `other`. A device with a function some row admits is not asked about, a function a row refuses stays refused after a yes, and with more rows than the core holds nothing is asked.
 
-An administrator answers at the console. Ctrl+Alt+Del (or `^]` on a serial line) ends the open session and then shows the first device that waits: what it can do in the kernel's words, the controller and the port it is on, and what it says it is, in quotes. The terminal is reset and cleared first, so nothing a program left there stands beside the question. The answer is `yes`, `no` or Enter for later, and the next device follows, then the login prompt; a `yes` or a `no` also takes an administrator's name and passphrase. Only the letters of `yes` and `no` show there: at the first other byte, such as in a name and passphrase typed from habit, nothing more is shown and the question is asked again. One prompt asks about up to 15 devices, says so when more wait, and goes on to the login; an answered device makes room for another at the next prompt. After Enter or an answer the devices on other ports come first (controller and root port), so one that leaves and comes back does not keep the others from being asked about. After a `yes` the prompt says that the device is read once more and works if it is still the same: whether it does is on the console and in the records. The terminal server (`TERMD.ELF`) draws it and reads the device's description from `inspect.public`, which its row grants only with `USB_APPROVE`; it cannot answer. The login service passes the answer on and reads nothing of the device.
+An administrator answers at the console. Ctrl+Alt+Del (or `^]` on a serial line) ends the open session and then shows the first device that waits: what it can do in the kernel's words, the controller and the port it is on, and what it says it is, in quotes. The terminal is reset and cleared first, so nothing a program left there stands beside the question. The answer is `yes`, `no` or Enter for later, and the next device follows, then the login prompt; a `yes` or a `no` also takes an administrator's name and passphrase. Only the letters of `yes` and `no` show there: at the first other byte, such as in a name and passphrase typed from habit, nothing more is shown and the question is asked again. One prompt asks about up to 15 devices, says so when more wait, and goes on to the login; an answered device makes room for another at the next prompt. After Enter or an answer the devices on other ports come first (controller and root port), so one that leaves and comes back does not keep the others from being asked about. After a `yes` the prompt says that the device is read once more and works if it is still the same: whether it does is on the console and in the records. The terminal server (`TERMD.ELF`) draws it and reads the device's description from `inspect.usb`, which its row grants only with `USB_APPROVE`; it cannot answer. The login service passes the answer on and reads nothing of the device.
 
 The answer is `keys.device_answer(device, yes, credential)`, for the login service and, below, the SSH server. It spends the one-shot grant of a login made just before it, so the passphrase is given again for each answer and opens no session. The user must be an administrator: a `[login.NAME]` row with `admin = true` whose account the device holds, or the user the device made (`CONSOLE_FIRST_USER`) while no row lists a login. Another user's answer is refused and recorded, and so is one with no login before it. An administrator's answer is recorded when it is given, also when the device leaves before anything comes of it. After a yes the device is read again on the same address, and only one that reads as it did is configured and offered to the drivers; another is refused. The number belongs to one device in one plug, so an answer never reaches a second device with the same ids and names, nor the same one plugged in again. An approval holds until the device leaves its port or is reset, a reset of the controller included: nobody can tell then that it is the same device, and it is asked about again. A refusal holds as long. On a contained machine the operation takes no yes, at the console or over SSH, and a no as always: only the code lets a keyboard in (below). Nothing is remembered: for a device that must always work, or for many machines, sign `[usb.NAME]` rows, which are followed without a question.
 
@@ -1282,9 +1284,28 @@ A TPM 2.0 is found, never assumed. On x86_64 the kernel reads the ACPI `TPM2`
 table: TIS over MMIO (start method 6) or the Command Response Buffer (7, and 2
 and 8, whose ACPI `_DSM` start is not run: there is no AML interpreter). On
 riscv64 and aarch64 it looks for a device-tree node compatible with
-`tcg,tpm_tis-spi` and talks to it through the `Spi` device interface. With no
-TPM, or one that does not answer, the boot is as it would be without the
-feature. A command the TPM answers `TPM_RC_RETRY` or `TPM_RC_TESTING` is sent
+`tcg,tpm-tis-mmio` (Kconfig `TPM_TIS_MMIO_DT`), else for one compatible with
+`tcg,tpm_tis-spi`, which it talks to through the `Spi` device interface. With no
+TPM, or one that does not answer, the boot goes on as Kconfig `TPM_ABSENT` says.
+
+A TPM **counts as found** when the firmware names it, whether or not the kernel
+can use it:
+
+| Machine | A TPM is found when |
+|---|---|
+| x86_64 | the ACPI root table lists a `TPM2` table. One refused for its length or checksum counts, and so does one with a start method the kernel does not drive |
+| riscv64, aarch64 started from a device tree | the tree has one of the two nodes above, also when its window is unusable or nothing answers on its bus |
+| riscv64, aarch64 started by the EFI application from ACPI tables | the ACPI root table lists a `TPM2` table, sound or damaged. The kernel does not use that TPM: only AML says where its registers are |
+
+A TPM is not found when nothing names it: the firmware hides it, the ACPI root
+table itself is damaged, the damage is in the signature `TPM2`, the machine
+has a device tree without the node (its ACPI tables are then not read), or the
+image brings its own device tree (`DTB_FROM_IMAGE`), that tree has none and the firmware's does not say its ACPI tables
+name one. With the image's tree a node in it goes before that name.
+A TPM found that does not work is not the same as none: what needs its count
+("The first user's SSH key" below) is refused.
+
+A command the TPM answers `TPM_RC_RETRY` or `TPM_RC_TESTING` is sent
 again, a bounded number of times (about 2.5 s). The driver is polling, has no `unsafe` and no allocation,
 and its wire parser checks every size against what is left.
 
@@ -1426,7 +1447,7 @@ whose value becomes
 `anchor_k = SHA-256(anchor_{k-1} || data_k)` (what `TPM2_NV_Extend` computes),
 and a `seal` record carries the head, the first sequence number it does not
 cover, the counter, the anchors before and after, the boot anchor, the nonce,
-how many records the kernel has declared the sink lost and where the sink started
+how many records the declarations it covers say the sink lost and where the sink started
 reading, so it is checked, and its boot linked, without the records before it.
 The boot's first record of the task, `anchor`, names the boot: the backend's
 value and counter at boot, the boot nonce, and why it seals without hardware
@@ -1439,12 +1460,16 @@ producer never finished (`loss`; its classes are the producers' copies the
 sealer never saw, an upper bound); a record `logd` never wrote (`sink-loss`).
 `logd` says what it lost on its page, `MemObj klog.ack` (`READ|WRITE|MAP`,
 its row alone): the ring lapped its reader, or it started after the ring had
-dropped records no earlier run wrote. The kernel declares only the part the
+dropped records no earlier run wrote. It says so once, when the volume takes the batch
+the loss belongs to; after a refused batch it reads again and finds the loss again. The kernel declares only the part the
 ring has really dropped, with the classes it folded: a sink that claims a loss
 to hide records it has can hide only what was gone, and the classes say what
 it was. A claim of records still in the ring waits until the ring drops them.
 A seal or a declaration whose slot a slow producer holds goes out again on the next index,
-and the index it could not use is declared like any other loss.
+and the index it could not use is declared like any other loss. A `loss` or `sink-loss` record that no index takes, or that the ring
+overwrites before the sealer reads it, is written again: a seal counts a `sink-loss` from the moment it covers the record.
+No seal is taken while the sealer has a loss that no record tells: the sink may hold those records, and a reader would
+miss them in the seal. It waits too for the sealer to read its own `loss` record, except at power-off.
 
 A declaration is a record in the log,
 so the verifier takes one only when a seal confirms it: the `sink-loss` records
@@ -1854,7 +1879,7 @@ restarts it).
     before the machine had its counter opens no more: it is set again. The
     counter is not bound to a PCR, so a key outlives an update; whoever can raise it only ends the key. On a
     machine whose TPM does not work no key logs in and none can be set, and the boot says so; a removal still clears the
-    disk, and is told as not done. That holds for every TPM the kernel finds named in a valid ACPI table on x86_64, or in the device tree, also one the kernel cannot start or has no
+    disk, and is told as not done. That holds for every TPM that counts as found ("TPM" above), also one the kernel cannot start or has no
     driver for. On a machine where no TPM is found, which is also one whose firmware hides it, nothing
     counts the changes: someone who kept a copy from before a removal can put the key back if no TPM counted it, and the
     console says that when a key is set. A removal made while the firmware hides the TPM is not counted either, though it is

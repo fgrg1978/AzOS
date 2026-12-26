@@ -455,8 +455,10 @@ fn rollback_asks_before_it_writes() {
 #[test]
 fn a_spawn_records_the_childs_row_before_it_reserves() {
     let src: String = include_str!("../../../../crates/core/syscall/src/spawn.rs").split_whitespace().collect();
-    assert_eq!(src.matches("rt::reserve(").count(), 1, "one reservation at spawn");
-    let reserve = src.find("rt::reserve(").unwrap();
+    let applies: String = include_str!("../../../../crates/core/syscall/src/topo_sched.rs").split_whitespace().collect();
+    assert_eq!((src.matches("rt::reserve(").count(), applies.matches("rt::reserve(").count()), (0, 1), "a second way to reserve");
+    assert_eq!(src.matches("topo_sched::apply_row(").count(), 1, "one reservation at spawn");
+    let reserve = src.find("topo_sched::apply_row(").unwrap();
     let record = src[..reserve].rfind("seed_row::record_row_named(tid,").expect("the row is recorded before the reservation");
     // Nothing between the record and the reservation can change the child's slot.
     assert!(!src[record..reserve].contains("seed_caps("), "the capabilities are seeded between them");

@@ -80,7 +80,7 @@ impl Volume for Mem {
     fn reader(&mut self) -> Mem {
         Mem::default()
     }
-    fn boot_slots(&mut self) -> Option<(u8, u8)> {
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)> {
         None
     }
     fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {

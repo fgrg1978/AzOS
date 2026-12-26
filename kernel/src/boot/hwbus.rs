@@ -1823,7 +1823,8 @@ impl<const N: usize> Short<N> {
 /// directory per device the bus holds when the tree is built: the handle is
 /// the device's bus handle (its slot and generation), the identity says what the device is
 /// (`pci:1af4:1041`, `dt:ns16550a`, `virtio:2`). `state`, `driver` and `windows`
-/// ([`windows_text`]) are rewritten at each refresh.
+/// ([`windows_text`]) are rewritten at each refresh. `devices/left_out_no_iommu`: the PCI
+/// functions with a driver that this start left out (Kconfig `DMA_MASTER_NEEDS_IOMMU`).
 #[cfg(feature = "inspect")]
 pub(crate) fn inspect_build(
     b: &mut azos_inspect::Builder<'_, '_>,
@@ -1838,6 +1839,8 @@ pub(crate) fn inspect_build(
     // Copy one device per lock acquisition to keep a full bus table off the kernel stack.
     TREE.lock_irqsave().fill(None);
     let dir = b.dir(root, "devices")?;
+    #[cfg(feature = "pci")]
+    b.u64(dir, "left_out_no_iommu", super::pci::left_out_count() as u64)?;
     let mut n = 0;
     for i in 0..hwbus::MAX_DEVICES {
         let Some((h, d)) = hwbus::with(|bus| {

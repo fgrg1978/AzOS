@@ -597,25 +597,9 @@ impl<const N: usize> Graph<N> {
             h0.set_blocked_on(waiter, None);
             return self.block_on(waiter, obj);
         }
-        // Materialized by a locked path: in the list, chain not checked yet.
-        let mut st = self.st.lock_irqsave();
-        let h = hooks(&st);
-        if h.blocked_on(waiter) != Some(WaitObj::of(obj)) {
-            return Ok(());
-        }
-        let Some(b) = st.chain_of(h, waiter, WaitObj::of(obj)) else {
-            drop(st);
-            self.note_left_out(h, waiter, obj);
-            return Ok(());
-        };
-        if matches!(b, Blocked::Cycle(_)) || obj.kind.refuses_deep_chain() {
-            self.leave(&mut st, h, waiter, obj);
-        }
-        drop(st);
-        match b {
-            Blocked::Cycle(c) => Err(self.refused(waiter, obj, c)),
-            Blocked::Deep(past) => self.past_bound(waiter, obj, past),
-        }
+        // Materialized by a locked path: in the list, its chain not checked, and its owner not walked by a scan that met it on its way
+        // from another object ([`Self::materialize_waiters_where`]).
+        self.block_commit(PendingBlock { waiter, obj: WaitObj::of(obj) })
     }
 
     /// Into the waiter list at `e`. Returns the owner to walk. Lock held, after a `SeqCst` fence.
@@ -639,6 +623,7 @@ impl<const N: usize> Graph<N> {
     }
 
     /// Harmless only while the owner's base is at least as urgent. A waiter not joined in this hold boosts nothing until the walk.
+    /// One that goes to another object between the two looks at it is joined there: its own block walks that owner.
     fn materialize_waiters_where(&self, h: &dyn SchedPi, hit: impl Fn(WaitObj) -> bool) {
         // `owner-scan-one-hold-canary`: one hold for the whole table.
         let (slots, joins) =

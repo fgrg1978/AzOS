@@ -137,9 +137,7 @@ fn a_reference_kept_past_its_space_takes_nothing_from_a_space_on_the_same_root()
 fn a_store_that_outlives_its_space_leaves_the_next_space_page_alone() {
     use azos_mm::pager::{Ages, DomainReclaim, Victim};
     use azos_mm::zpool::Reclaimee;
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x5a; 64], 512);
     let pt = root();

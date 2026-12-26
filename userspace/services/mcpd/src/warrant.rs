@@ -7,8 +7,36 @@ use azos_crypto::hkdf::hmac_sha256;
 use azos_crypto::sha256::sha256;
 use azos_rpc::wire::{cav, get_token, put_token, Caveat, Token, TOKEN_MAX};
 
-/// Quota tokens the ledger tracks at once.
-pub const LEDGER_MAX: usize = 32;
+/// Places of a table: in all, and for one principal.
+#[derive(Clone, Copy, Debug)]
+pub struct Room {
+    pub total: usize,
+    pub each: usize,
+}
+
+impl Room {
+    /// Is there a place for `principal`, with `held` naming the holder of every place taken?
+    pub fn admits(self, held: impl Iterator<Item = u32>, principal: u32) -> bool {
+        let (mut all, mut own) = (0, 0);
+        for holder in held {
+            all += 1;
+            own += usize::from(holder == principal);
+        }
+        self.fits(all, own)
+    }
+
+    /// Is there one more place, with `all` taken and `own` of them the asker's?
+    pub fn fits(self, all: usize, own: usize) -> bool {
+        all < self.total && own < self.each
+    }
+}
+
+/// Counts kept of metered warrants. An agent never takes a place of a person's (a human or the operator).
+#[derive(Clone, Copy, Debug)]
+pub struct Uses {
+    pub agents: Room,
+    pub persons: Room,
+}
 
 pub const TOKEN_HEX_MAX: usize = 2 * TOKEN_MAX;
 
@@ -127,6 +155,8 @@ pub struct Grant {
     pub principal: u32,
     /// When it runs out, absolute nanoseconds on the bridge's clock.
     pub expiry_ns: u64,
+    /// Issued to a human or the operator, not to an agent.
+    person: bool,
     charge: Option<Charge>,
 }
 
@@ -143,17 +173,23 @@ struct Charge {
 #[derive(Clone, Copy)]
 struct Spent {
     key: [u8; 16],
+    principal: u32,
+    person: bool,
     used: u64,
     until_ns: u64,
 }
 
 /// The uses spent of the tokens that carry a `QUOTA`.
-#[derive(Default)]
 pub struct Ledger {
+    uses: Uses,
     entries: Vec<Spent>,
 }
 
 impl Ledger {
+    pub fn new(uses: Uses) -> Ledger {
+        Ledger { uses, entries: Vec::new() }
+    }
+
     pub fn charge(&mut self, grant: &Grant, now_ns: u64) -> Result<(), Refusal> {
         let Some(c) = grant.charge else { return Ok(()) };
         self.entries.retain(|e| e.until_ns > now_ns);
@@ -164,10 +200,12 @@ impl Ledger {
             e.used += 1;
             return Ok(());
         }
-        if self.entries.len() >= LEDGER_MAX {
+        let room = if grant.person { self.uses.persons } else { self.uses.agents };
+        let held = self.entries.iter().filter(|e| e.person == grant.person).map(|e| e.principal);
+        if !room.admits(held, grant.principal) {
             return Err(Refusal::LedgerFull);
         }
-        self.entries.push(Spent { key: c.key, used: 1, until_ns: c.until_ns });
+        self.entries.push(Spent { key: c.key, principal: grant.principal, person: grant.person, used: 1, until_ns: c.until_ns });
         Ok(())
     }
 
@@ -262,23 +300,46 @@ pub fn parse(hex: &str) -> Result<Token, Refusal> {
     Ok(tok)
 }
 
-/// Does `tok`, in `scope`, grant op `op` of interface `iface` at `now_ns`?
-/// Nothing is spent. The caller charges the [`Grant`] with [`Ledger::charge`] when the call goes ahead.
-pub fn check(keys: &Keys, scope: Scope, tok: &Token, iface: u32, op: u16, now_ns: u64) -> Result<Grant, Refusal> {
-    if tok.issuer == 0 {
-        return Err(Refusal::NoPrincipal);
+/// A token presented in a scope, its signature looked at once.
+#[derive(Clone, Copy)]
+pub struct Bearer {
+    tok: Token,
+    scope: Scope,
+    signed: bool,
+}
+
+impl Bearer {
+    pub fn of(keys: &Keys, scope: Scope, tok: Token) -> Bearer {
+        let key = match scope {
+            Scope::Agent { .. } => keys.agent(tok.issuer),
+            Scope::Human { .. } => keys.human(tok.issuer),
+            Scope::Admin { .. } => keys.admin(tok.issuer),
+        };
+        Bearer { tok, scope, signed: tok.issuer != 0 && tok.verify(&key, scope.session()) }
     }
-    if tok.iface != iface {
-        return Err(Refusal::WrongInterface);
+
+    /// The scope and the principal the bridge signed the token for. `None`: it proves nobody.
+    pub fn who(&self) -> Option<(Scope, u32)> {
+        self.signed.then_some((self.scope, self.tok.issuer))
     }
-    let key = match scope {
-        Scope::Agent { .. } => keys.agent(tok.issuer),
-        Scope::Human { .. } => keys.human(tok.issuer),
-        Scope::Admin { .. } => keys.admin(tok.issuer),
-    };
-    if !tok.verify(&key, scope.session()) {
-        return Err(Refusal::BadChain);
+
+    /// Does it grant op `op` of interface `iface` at `now_ns`?
+    /// Nothing is spent. The caller charges the [`Grant`] with [`Ledger::charge`] when the call goes ahead.
+    pub fn grant(&self, iface: u32, op: u16, now_ns: u64) -> Result<Grant, Refusal> {
+        if self.tok.issuer == 0 {
+            return Err(Refusal::NoPrincipal);
+        }
+        if self.tok.iface != iface {
+            return Err(Refusal::WrongInterface);
+        }
+        if !self.signed {
+            return Err(Refusal::BadChain);
+        }
+        caveats_grant(&self.tok, self.scope, op, now_ns)
     }
+}
+
+fn caveats_grant(tok: &Token, scope: Scope, op: u16, now_ns: u64) -> Result<Grant, Refusal> {
     let (mut expiry, mut mask, mut quota) = (None::<u64>, None::<u64>, None::<u64>);
     // What the issuer signed up to and including the QUOTA caveat: the count's key.
     let mut signed: Vec<u8> = Vec::new();
@@ -328,5 +389,6 @@ pub fn check(keys: &Keys, scope: Scope, tok: &Token, iface: u32, op: u16, now_ns
             Some(Charge { key, limit, until_ns: signed_until })
         }
     };
-    Ok(Grant { principal: tok.issuer, expiry_ns: expiry, charge })
+    let person = !matches!(scope, Scope::Agent { .. });
+    Ok(Grant { principal: tok.issuer, expiry_ns: expiry, person, charge })
 }

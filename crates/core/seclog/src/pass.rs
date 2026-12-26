@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The sealer's pass over the security ring. Pure, so the kernel `seclog` task and the host tests share one copy.
-//! A seal runs on the first pass, every `seal_s`, `urgent_s` after an urgent record, after a loss, and when forced.
+//! A seal runs on the first pass, every `seal_s`, `urgent_s` after an urgent record, after a loss, and when forced. None runs ahead of the record of a loss.
 //! An off-period seal is urgent and draws on its own daily budget, separate from declarations. `Pass::left` says how much of it each kind
 //! of record gets. A high-value record that is not urgent, or whose budget is spent, waits `waiting_s` at most. A TPM takes at most `86400 / min(seal_s, waiting_s) + urgent_per_day + declaration_per_day` seals in a day.
 
 use crate::ack::{Page, CLAIMS};
 use crate::chain::Sealer;
+use crate::lost::Lost;
 use crate::{kind, Draw, Event, Hash, Held, Loss, Seal, CLASSES, FLAG_DIVERGED, PAYLOAD};
 use azos_rings::region::record::{Envelope, Read, Ring};
 
@@ -78,12 +79,19 @@ pub struct Config {
 const HW_TRIES: u8 = 5;
 const HW_BACKOFF_S: u64 = 1;
 
-/// How many passes a record may sit pending before the sealer calls it lost.
+/// How many passes a record may sit pending before the sealer calls it lost. A pass that declares reads the ring again, and counts once.
 const PENDING_PASSES: u32 = 3;
 
 /// Refusals take one in this many of the day's urgent seals at most, and as many are kept for safety records. Rounded down, so that no
 /// budget, however small, leaves less than half to the rest.
 const PART: u32 = 4;
+
+/// Losses found and told in no record yet, at most.
+const UNTOLD: usize = 8;
+/// Losses told in a record not folded yet, at most. One more forgets the oldest: it was told, and only its record's own loss would go unsaid.
+const TOLD: usize = 4;
+/// How often one pass tells what it lost and reads on. Telling a loss can lose more.
+const TELL_ROUNDS: usize = 4;
 
 struct Candidate {
     state: Sealer,
@@ -117,11 +125,17 @@ pub struct Pass<const LOG: usize> {
     declared: [u32; CLASSES],
     held_seen: [u32; CLASSES],
     classes: [u8; LOG],
-    loss: Option<(u64, u64)>,
+    /// Losses no record in the ring tells.
+    untold: Lost<UNTOLD>,
+    /// Losses told in a record this pass has not folded yet, each after its sequence.
+    told_losses: [Option<(u64, Loss)>; TOLD],
     sink_seen: u64,
     /// Sink claims not yet declared in full, stored as `(first, end)`.
     claims: [(u64, u64); CLAIMS],
     nclaims: usize,
+    /// Sink losses declared in a record this pass has not folded yet: `(its sequence, first, end)`.
+    told: [(u64, u64, u64); CLAIMS],
+    ntold: usize,
     last_seal: u64,
     /// The oldest urgent record that no seal covers, by [`Draw`].
     urgent_since: [Option<u64>; Draw::ALL.len()],
@@ -133,8 +147,8 @@ pub struct Pass<const LOG: usize> {
     urgent_used: [u32; Draw::ALL.len()],
     declaration_used: u32,
     sealed: bool,
-    /// A declaration is waiting that no seal covers yet.
-    uncovered: bool,
+    /// Sequence of the last declaration that no seal covers yet.
+    uncovered: Option<u64>,
     hw_failed: bool,
     /// Failures so far of the hardware operation in progress.
     hw_tries: u8,
@@ -158,10 +172,13 @@ impl<const LOG: usize> Pass<LOG> {
             declared: [0; CLASSES],
             held_seen: [0; CLASSES],
             classes: [0; LOG],
-            loss: None,
+            untold: Lost::EMPTY,
+            told_losses: [None; TOLD],
             sink_seen: 0,
             claims: [(0, 0); CLAIMS],
             nclaims: 0,
+            told: [(0, 0, 0); CLAIMS],
+            ntold: 0,
             last_seal: now,
             urgent_since: [None; Draw::ALL.len()],
             waiting: false,
@@ -169,7 +186,7 @@ impl<const LOG: usize> Pass<LOG> {
             urgent_used: [0; Draw::ALL.len()],
             declaration_used: 0,
             sealed: false,
-            uncovered: false,
+            uncovered: None,
             hw_failed: false,
             hw_tries: 0,
             hw_retry_at: 0,
@@ -186,6 +203,11 @@ impl<const LOG: usize> Pass<LOG> {
 
     pub fn sink_alive_at(&self) -> u64 {
         self.beat_at
+    }
+
+    /// A declaration is folded and waits for a seal. One past a record still being written is not: a seal now would not cover it.
+    fn declaration_due(&self) -> bool {
+        self.uncovered.is_some_and(|seq| seq < self.s.next())
     }
 
     /// May `draw` take one more of the day's `budget` of urgent seals? What is kept for safety no other record gets, and those a
@@ -209,14 +231,21 @@ impl<const LOG: usize> Pass<LOG> {
         &mut self, ring: &Ring, sink: Option<&Page>, hw: Option<&mut dyn Hw>, host: &mut dyn Host, cfg: &Config, force: bool,
     ) -> Option<u64> {
         let now = host.now();
-        let mut declared = self.drain(ring, host, now);
+        let mut declared = self.drain(ring, host, now, true);
         declared |= self.declare(ring, sink, host, cfg.urgent_s.saturating_mul(cfg.hz));
         if declared {
             // The declaration is in the ring now. Fold it before the seal, so the seal covers it.
-            self.drain(ring, host, now);
-            self.flush_loss(host);
-            self.drain(ring, host, now);
-            self.uncovered = true;
+            for _ in 0..TELL_ROUNDS {
+                self.drain(ring, host, now, false);
+                if self.untold.is_empty() {
+                    break;
+                }
+                self.flush_loss(host);
+            }
+        }
+        // The sink may hold records this pass lost. A seal ahead of the record that says so reads as if they had been changed.
+        if !self.untold.is_empty() || (!force && self.told_losses.iter().any(Option::is_some)) {
+            return None;
         }
         if self.s.unsealed() == 0 {
             return None;
@@ -225,12 +254,13 @@ impl<const LOG: usize> Pass<LOG> {
             (self.day, self.urgent_used, self.declaration_used) = (now, [0; Draw::ALL.len()], 0);
         }
         let since = now.wrapping_sub(self.last_seal);
-        let owed = self.waiting || self.uncovered || self.candidate.is_some();
+        let declaration_due = self.declaration_due();
+        let owed = self.waiting || declaration_due || self.candidate.is_some();
         let period = !self.sealed || since >= cfg.seal_s * cfg.hz || (owed && since >= cfg.waiting_s * cfg.hz);
         let due = Draw::ALL.map(|d| self.urgent_since[d as usize].is_some_and(|t| now.wrapping_sub(t) >= cfg.urgent_s * cfg.hz));
         // A refusal past its part wants no seal: it waits with the others that are owed one.
         let draw = Draw::ALL.into_iter().find(|&d| due[d as usize] && self.left(d, cfg.urgent_per_day));
-        let wanted = self.candidate.is_some() || self.uncovered || draw.is_some() || due[Draw::Common as usize] || due[Draw::Safety as usize];
+        let wanted = self.candidate.is_some() || declaration_due || draw.is_some() || due[Draw::Common as usize] || due[Draw::Safety as usize];
         if !(force || period || wanted) {
             return None;
         }
@@ -248,9 +278,9 @@ impl<const LOG: usize> Pass<LOG> {
                 Some(c) if !c.declaration => Some(c.draw.unwrap_or(Draw::Common)).filter(|&d| self.left(d, cfg.urgent_per_day)),
                 Some(_) => None,
                 // An urgent record pays for itself where the declarations have nothing left.
-                None => draw.filter(|_| !self.uncovered || self.declaration_used >= cfg.declaration_per_day),
+                None => draw.filter(|_| !declaration_due || self.declaration_used >= cfg.declaration_per_day),
             };
-            let declaration = self.candidate.as_ref().map_or(self.uncovered && draw.is_none(), |c| c.declaration);
+            let declaration = self.candidate.as_ref().map_or(declaration_due && draw.is_none(), |c| c.declaration);
             let used = match draw {
                 Some(d) => &mut self.urgent_used[d as usize],
                 None if declaration && self.declaration_used < cfg.declaration_per_day => &mut self.declaration_used,
@@ -278,17 +308,25 @@ impl<const LOG: usize> Pass<LOG> {
         seq
     }
 
-    /// Read and fold whatever the ring holds now. Returns whether a loss was declared.
-    fn drain(&mut self, ring: &Ring, host: &mut dyn Host, now: u64) -> bool {
+    /// Read and fold whatever the ring holds now. `first` is the pass's first read. Returns whether a loss was declared.
+    fn drain(&mut self, ring: &Ring, host: &mut dyn Host, now: u64, first: bool) -> bool {
         let mut declared = false;
         let (mut env, mut p) = (Envelope::default(), [0u8; PAYLOAD]);
         loop {
+            // Room for the next loss, and for each told one that it may take with it.
+            if self.untold.len() + TOLD >= UNTOLD && !self.flush_loss(host) {
+                break;
+            }
             match ring.read(&mut self.cursor, &mut env, &mut p) {
                 Read::Record => {
                     self.pending = 0;
                     let skipped = self.s.skip_to(env.seq);
                     declared |= self.note_loss(skipped, host);
                     if self.s.fold(&env, &p) {
+                        if env.kind == kind::SINK_LOSS {
+                            self.count_sink_loss(env.seq, &p);
+                        }
+                        self.told_losses.iter_mut().filter(|t| t.is_some_and(|t| t.0 == env.seq)).for_each(|t| *t = None);
                         let event = (env.kind == kind::EVENT).then(|| Event::decode(&p)).flatten();
                         let class = event.and_then(|e| e.class.known());
                         self.classes[(env.seq % LOG as u64) as usize] = class.map_or(0, |c| c as u8);
@@ -302,7 +340,7 @@ impl<const LOG: usize> Pass<LOG> {
                     }
                 }
                 Read::Pending if self.pending < PENDING_PASSES => {
-                    self.pending += 1;
+                    self.pending += u32::from(first);
                     break;
                 }
                 Read::Pending => {
@@ -321,40 +359,37 @@ impl<const LOG: usize> Pass<LOG> {
         declared
     }
 
-    /// Remember one loss. It merges with the previous loss when the two touch. Otherwise the previous loss is published now.
+    /// Remember one loss, until [`flush_loss`](Self::flush_loss) tells it.
     fn note_loss(&mut self, l: Option<(u64, u64)>, host: &mut dyn Host) -> bool {
         let Some((first, count)) = l else { return false };
-        self.loss = Some(match self.loss {
-            Some((f, c)) if f + c == first => (f, c + count),
-            Some(prev) => {
-                self.publish_loss(prev, host);
-                (first, count)
-            }
-            None => (first, count),
-        });
+        self.tell_again(first + count, host);
+        let kept = self.untold.add(first, count);
+        debug_assert!(kept, "`drain` reads with room left");
         true
     }
 
-    fn flush_loss(&mut self, host: &mut dyn Host) {
-        if let Some(l) = self.loss.take() {
-            self.publish_loss(l, host);
+    /// Tell every loss found so far. False when the ring took none of a record's tries: that loss waits for a later pass.
+    /// The class counts are what producers copied, minus what a pass has already folded or declared.
+    fn flush_loss(&mut self, host: &mut dyn Host) -> bool {
+        while let Some((first, count)) = self.untold.first() {
+            let (copied, _, _) = host.tally();
+            let by_class = core::array::from_fn(|c| copied[c].saturating_sub(self.folded[c]).saturating_sub(self.declared[c]));
+            let loss = Loss { first, count, by_class, sink_alive: false };
+            let Some(seq) = land(host, LOG, kind::LOSS, &loss.encode()) else { return false };
+            self.untold.remove_first();
+            for (d, n) in self.declared.iter_mut().zip(by_class) {
+                *d += n;
+            }
+            self.told_losses.rotate_right(1);
+            self.told_losses[0] = Some((seq, loss));
+            self.uncovered = Some(seq);
         }
-    }
-
-    /// Publish the loss. The class counts are what producers copied, minus what a pass has already folded or declared.
-    fn publish_loss(&mut self, (first, count): (u64, u64), host: &mut dyn Host) {
-        let (copied, _, _) = host.tally();
-        let mut by_class = [0u32; CLASSES];
-        for c in 0..CLASSES {
-            by_class[c] = copied[c].saturating_sub(self.folded[c]).saturating_sub(self.declared[c]);
-            self.declared[c] += by_class[c];
-        }
-        land(host, LOG, kind::LOSS, &Loss { first, count, by_class, sink_alive: false }.encode());
+        true
     }
 
     /// Publish this pass's loss, what the cap held back, and any sink claims. A sink loss records whether the heartbeat moved within `stall`. Returns whether a loss was declared.
     fn declare(&mut self, ring: &Ring, sink: Option<&Page>, host: &mut dyn Host, stall: u64) -> bool {
-        let mut declared = self.loss.is_some();
+        let mut declared = !self.untold.is_empty();
         self.flush_loss(host);
         let (_, held, subjects) = host.tally();
         let mut delta = [0u32; CLASSES];
@@ -389,13 +424,7 @@ impl<const LOG: usize> Pass<LOG> {
         for &(first, end) in &fresh[..nfresh] {
             // A claim over records that are not written yet is not a loss.
             if first < head && first < end {
-                if self.nclaims == CLAIMS {
-                    self.claims.copy_within(1.., 0);
-                    self.nclaims -= 1;
-                    host.note(Note::ClaimsLapped);
-                }
-                self.claims[self.nclaims] = (first, end.min(head));
-                self.nclaims += 1;
+                self.keep_claim(first, end.min(head), host);
             }
         }
         // Declare only the part the ring has dropped and this pass has read. The rest of the claim waits.
@@ -404,7 +433,10 @@ impl<const LOG: usize> Pass<LOG> {
             let (first, end) = self.claims[i];
             let upto = end.min(oldest).min(next);
             if upto > first {
-                self.publish_sink_loss(first, upto - first, alive, host);
+                // What cannot be told now stays a claim, and is told on a later pass.
+                if self.ntold == CLAIMS || !self.publish_sink_loss(first, upto - first, alive, host) {
+                    break;
+                }
                 declared = true;
             }
             if upto >= end {
@@ -418,7 +450,52 @@ impl<const LOG: usize> Pass<LOG> {
         declared
     }
 
-    fn publish_sink_loss(&mut self, first: u64, count: u64, sink_alive: bool, host: &mut dyn Host) {
+    fn keep_claim(&mut self, first: u64, end: u64, host: &mut dyn Host) {
+        if self.nclaims == CLAIMS {
+            self.claims.copy_within(1.., 0);
+            self.nclaims -= 1;
+            host.note(Note::ClaimsLapped);
+        }
+        self.claims[self.nclaims] = (first, end);
+        self.nclaims += 1;
+    }
+
+    /// The sink-loss record `seq` is in the head now, so the seals from here on count it: a seal never counts one it does not cover.
+    fn count_sink_loss(&mut self, seq: u64, payload: &[u8]) {
+        if let Some(l) = Loss::decode(payload) {
+            self.s.sink_lost(l.first, l.count, &l.by_class, l.sink_alive);
+        }
+        if let Some(i) = self.told[..self.ntold].iter().position(|t| t.0 == seq) {
+            self.told.copy_within(i + 1..self.ntold, i);
+            self.ntold -= 1;
+        }
+    }
+
+    /// The ring dropped every record before `end` that was not folded. A sink loss told in one of them is a claim again, and the
+    /// sealer's own loss is untold again.
+    fn tell_again(&mut self, end: u64, host: &mut dyn Host) {
+        for i in (0..TOLD).rev() {
+            let Some((_, loss)) = self.told_losses[i].filter(|t| t.0 < end) else { continue };
+            self.told_losses[i] = None;
+            for (d, n) in self.declared.iter_mut().zip(loss.by_class) {
+                *d -= n;
+            }
+            let kept = self.untold.add(loss.first, loss.count);
+            debug_assert!(kept, "`drain` reads with room left");
+        }
+        let (told, n) = (self.told, core::mem::take(&mut self.ntold));
+        for &(seq, first, upto) in &told[..n] {
+            if seq < end {
+                self.keep_claim(first, upto, host);
+            } else {
+                self.told[self.ntold] = (seq, first, upto);
+                self.ntold += 1;
+            }
+        }
+    }
+
+    /// Whether the record is in the ring. With room in `told`.
+    fn publish_sink_loss(&mut self, first: u64, count: u64, sink_alive: bool, host: &mut dyn Host) -> bool {
         let next = self.s.next();
         let end = first + count;
         // Classes the log still holds. Whatever falls outside that window is unknown and counted at index 0.
@@ -431,13 +508,19 @@ impl<const LOG: usize> Pass<LOG> {
             known += 1;
         }
         by_class[0] = by_class[0].saturating_add((count - known).min(u32::MAX as u64) as u32);
-        self.s.sink_lost(first, count, &by_class, sink_alive);
-        land(host, LOG, kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode());
+        let Some(seq) = land(host, LOG, kind::SINK_LOSS, &Loss { first, count, by_class, sink_alive }.encode()) else { return false };
+        self.told[self.ntold] = (seq, first, end);
+        self.ntold += 1;
+        self.uncovered = Some(seq);
+        true
     }
 
-    /// The seal being taken covers every record folded so far.
+    /// The seal being taken covers every record folded so far. A declaration past them still waits.
     fn covered_from_here(&mut self) {
-        (self.urgent_since, self.waiting, self.uncovered) = ([None; Draw::ALL.len()], false, false);
+        (self.urgent_since, self.waiting) = ([None; Draw::ALL.len()], false);
+        if self.declaration_due() {
+            self.uncovered = None;
+        }
     }
 
     /// Take a seal. Returns the record's sequence, or `None` while a retry is still due: nothing is published, and the failed extend keeps its counter.
@@ -449,7 +532,7 @@ impl<const LOG: usize> Pass<LOG> {
         let held = hw.and_then(|h| {
             if self.candidate.is_none() {
                 let counter = h.increment()?;
-                self.candidate = Some(Candidate { state: self.s, counter, declaration: self.uncovered, draw: None });
+                self.candidate = Some(Candidate { state: self.s, counter, declaration: self.declaration_due(), draw: None });
                 self.covered_from_here();
             }
             self.candidate.as_ref()?.extend(h, retry)

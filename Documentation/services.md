@@ -42,7 +42,8 @@ Source: `crates/core/topology/src/builder.rs`, `crates/core/caps/src/seccomp.rs`
   starts it when something reaches its unserved endpoint, then again after each clean
   exit. The first call, or the name server's lend of a capability to the endpoint (an
   importer's lookup), posts one `PORT_EVENT_LAZY` to the port `compmgr` waits on
-  (`PORT_SRC_LAZY`, bound by the manager alone); nothing polls. A call must be the
+  (`PORT_SRC_LAZY`, bound by the manager alone); nothing polls. A call that finds the
+  server ending starts it again once its end is seen. A call must be the
   descriptor form with a deadline (`MsgDesc::deadline`): it sleeps until the server claims
   the endpoint and answers `Deadline` (`DeadlineExpired` to a typed client) if the
   deadline passes first; without a deadline it is refused and wakes nothing. The topology
@@ -58,7 +59,7 @@ that may be lent; on a directory, the letters of its classes ([storage.md](stora
 which a program opens its files; it names files and changes none. Only the rows the
 rule `root-directory-named-rows` lists hold it, each with its reason
 ([static-topology.md](design/static-topology.md)): `SH.ELF`, `COREUTIL.ELF`,
-`TOOLBOX.ELF`, `CAT.ELF`, `UUTILS.ELF`, `RG.ELF`, `FD.ELF` and `KIBI.ELF`, which open
+`TOOLBOX.ELF`, `RG.ELF`, `FD.ELF` and `KIBI.ELF`, which open
 the paths a person types, and `autorun`. A topology that grants `/` to another row is
 refused. A program can get one file instead: the shell opens the file a command names
 and lends it under its place in the command line (`Role::Grant`), as it does with the
@@ -85,7 +86,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 |---|---|---|---|---|---|
 | `COMPMGR.ELF` | `userspace/services/compmgr` | by the kernel, with Kconfig `USERSPACE_COMPMGR` (default y) | nothing | | R+M `MemObj inspect.components`, X on every row it starts, `/tmp` `lcd` (without `SHARED_TMP`: it makes and empties each row's scratch) |
 | `NAMESD.ELF` | `userspace/services/namesd` | with the native shell session | `endpoint.names` (`Names`) | | R `endpoint.names`, W+transfer `endpoint.term`, W+transfer `endpoint.vmctl` (with Kconfig `HV`), R+M `MemObj inspect.names` |
-| `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`), RM `MemObj inspect.public` (with `LOGIND.ELF`'s row and `USB_APPROVE`) |
+| `TERMD.ELF` | `userspace/services/termd` | console program | `endpoint.term` (`Terminal`) | `Login` (behind a console login) | R `endpoint.term`, W `endpoint.login` (with `LOGIND.ELF`'s row), RWM `MemObj input.events` (with a keyboard/mouse driver), RWM `MemObj console.screen` (with `FB_CONSOLE`), RM `MemObj inspect.usb` (with `LOGIND.ELF`'s row and `USB_APPROVE`) |
 | `SH.ELF` | `userspace/services/sh` | with `TERMD.ELF`; behind a console login with users enrolled, by `LOGIND.ELF` | nothing | `Terminal`, `Names` | X on the tool images, `/fat` and `/tmp/SH` (its scratch) `lracwdt`, `tasks` view, `/` `lrt` (it resolves every path the user types); imports `term` |
 | `TOOLBOX.ELF` | `userspace/services/toolbox` | by the shell | nothing | `sound.0` or `endpoint.audio` (`beep`), `endpoint.input` (`input`), `endpoint.compositor` (`window`), `endpoint.vmctl` (`vm`) | `tasks` view, R `net`, R `clock`, R `sensor.9` and `sensor.11` to `sensor.15` (`sensors`), RW `sound.0` (with Kconfig `DRV_VIRTIO_SND`; or W `endpoint.audio`, lent, with Kconfig `AUDIOD`; under `CONSOLE_LOCKDOWN` only that one, with `CONSOLE_LOGIN_SOUND`, for a person who logged in), W `endpoint.input` (with Kconfig `INPUTD`), W `endpoint.compositor` (with Kconfig `COMPOSITOR`), inspect regions (Kconfig `INSPECT`), `ROOT_RO` (its applets read the files the user names); imports `vmctl` (with Kconfig `HV`) |
 | `COREUTIL.ELF` | `userspace/services/coreutil` | by the shell and the SSH server | nothing | nothing | `/fat` and `/tmp/COREUTIL` `lracwd` (its scratch; the scratch alone under `CONSOLE_LOCKDOWN`), `ROOT_RO` (the tools open the paths the user types; `jail` narrows a run); no endpoint, region or task view |
@@ -107,7 +108,7 @@ Source: `crates/core/topology/src/builder.rs` (the `*_CAPS` constants and the `p
 | `ZENOHD.ELF` | `userspace/services/zenohd` | Kconfig `ZENOH_GW` | Zenoh queryables | `endpoint.decisions` | W+transfer `endpoint.decisions` (export-only), R `entropy` and `linkkey` (`node_dh`, `peer_pk`); `export_decisions = true` |
 | `MCPD.ELF` | `userspace/services/mcpd` | Kconfig `MCP_BRIDGE` | MCP tools | `endpoint.decisions` and the endpoints it fronts | W+transfer `endpoint.decisions` (export-only), R `entropy`, R `linkkey` (`node_dh`, `peer_pk`), R+M `MemObj inspect.mcp`; `export_decisions = true` |
 | `PTPD.ELF` | `userspace/services/ptpd` | Kconfig `PTPD` | nothing | `clock` | W `clock.ptp`, W `clock.ptp.pinned`, R+M `MemObj inspect.clock`; with `PTPD_NIC_QUEUE`: RW `nicq.eth<N>.0` |
-| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y in the server preset, n elsewhere); without `CONSOLE_FIRST_USER`, admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in) and `login_confirm` (an administrator's passphrase for one order), with Kconfig `SSHD_USB_APPROVE` also X and `device_answer` (an administrator's answer about a USB device) and R+M `MemObj inspect.public`, `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, with Kconfig `SSHD_ADMIN_TOOLS` also X `POWER.ELF`, `OTA.ELF` and `AZPKG.ELF` (started for an administrator alone), R+M `MemObj inspect.logins`; principal `user` |
+| `SSHD.ELF` | `userspace/services/sshd` | Kconfig `SSHD` (default y in the server preset, n elsewhere); without `CONSOLE_FIRST_USER`, admitted only in a topology with a `[login.NAME]` row | nothing; listens on TCP `SSHD_PORT` | `keys` (the host key's signatures) | R `entropy`, RW `keys` masked to `generate`, `public`, `sign`, `login_report`, `login_grant`, `login_drop` (its decisions, as the kernel's `login` records, and the grant to start a command as the user it let in) and `login_confirm` (an administrator's passphrase for one order), with Kconfig `SSHD_USB_APPROVE` also X and `device_answer` (an administrator's answer about a USB device) and R+M `MemObj inspect.usb`, `/fat` `racw` (its own directory), X `TOOLBOX.ELF`, with Kconfig `SSHD_ADMIN_TOOLS` also X `POWER.ELF`, `OTA.ELF` and `AZPKG.ELF` (started for an administrator alone), R+M `MemObj inspect.logins`; principal `user` |
 | `LOGIND.ELF` | `userspace/services/logind` | Kconfig `CONSOLE_LOGIN` (default y outside the development profile, where the native shell is the console program) | `Login` on `endpoint.login` | `TERMD.ELF` calls it | `READ` `endpoint.login`, `EXEC` `keys` masked to `login`, `first_user`, `device_answer` and `login_drop`, launch `SH.ELF`, R+M `MemObj inspect.logins` |
 | `AUDIOD.ELF` | `userspace/services/audiod` | Kconfig `AUDIOD` | `endpoint.audio` (`Sound`) | `sound.0` | R `endpoint.audio`, RW `sound.0`, W `time` (the mixer thread's own deadline reservation, Kconfig `AUDIOD_PUMP_*`); the row itself is best effort, its calls served on `azos_srv` |
 | `VMMD.ELF` | `userspace/services/vmmd` | wherever the hypervisor core is built (Kconfig `HV`) | `endpoint.vmctl` (`VmCtl`) | `Vm`, `Vcpu` | RX `vm.0`, RWX `vcpu.0.k`, R `endpoint.vmctl`, `/fat/VM` `rw` (its own directory: the disk, the guest kernels, the command line) |
@@ -260,8 +261,8 @@ rights on `TOOLBOX.ELF`, `COREUTIL.ELF` and the images from uutils, its scratch 
 
 `basename`, `cat`, `dirname`, `false`, `pwd` and `true` come from uutils
 ([third_party/ports](../third_party/ports/README.md)): `CAT.ELF`, `TRUE.ELF` and so on with
-Kconfig `UUTILS_EACH`, or `UUTILS.ELF` for all with `UUTILS_ONE`. `cat` holds `/` to look and
-read; the others hold the allocator's key and nothing else.
+Kconfig `UUTILS_EACH`, or `UUTILS.ELF` for all with `UUTILS_ONE`. `cat` is lent the folder the shell
+works in, to look and read; the others hold the allocator's key and nothing else.
 
 `COREUTIL.ELF` reads and writes the descriptors the shell moved to it and opens files beneath
 `ROOT_RO`. Its row holds the write trees `/fat` and its scratch `/tmp/COREUTIL`
@@ -573,7 +574,9 @@ every ring after its own last line (in the newest file, or the last older one th
 of the source, never past a `start: from the oldest record` line: that is another boot) when the kernel log's ring still holds the newest file's last kernel log
 record byte for byte, and from each ring's oldest record otherwise (a new
 boot). A write the volume refuses leaves the reader where it was, so the next period offers
-the same records again; a burst that laps a ring between two polls is written as a
+the same records again. The volume may have kept the refused bytes, all or a part: the next write closes a cut line with `~`,
+which no `@` record's line holds, and its batch opens with a seam line, so the verifier takes the repeated records for the same
+ones. What the refused batch had lost of the security ring is claimed with the batch the volume takes, once. The same `~` closes a line that a power cut left open. A burst that laps a ring between two polls is written as a
 `records lost: N` line, and a record whose envelope names a stale sequence is dropped and
 written as `records dropped (stale sequence): N`. It runs at
 the tools' priority: a real-time task never does block I/O.
@@ -910,7 +913,8 @@ and answers `rpcsrv` on the host's own address only.
 Source: `userspace/services/zenohd/src/main.rs`, `userspace/services/zenohd/src/gw.rs`,
 `userspace/services/zenohd/src/route.rs`, `userspace/services/mcpd/src/main.rs`,
 `userspace/services/mcpd/src/bridge.rs`, `userspace/services/mcpd/src/catalog.rs`,
-`userspace/services/mcpd/src/warrant.rs`, `userspace/services/mcpd/src/receipt.rs`.
+`userspace/services/mcpd/src/warrant.rs`, `userspace/services/mcpd/src/turns.rs`,
+`userspace/services/mcpd/src/receipt.rs`.
 
 Both turn an external request into one warrant-guarded IDL call that the kernel admits or
 refuses, and answer with the decision record that is the receipt. `zenohd` adds no
@@ -959,6 +963,21 @@ bridge refuses to run.
 | `azos.confirm` | a human, with the one-shot confirmation warrant |
 | `azos.commit` | the agent, to run a confirmed proposal |
 | `azos.grant_agent`, `azos.grant_confirm` | the operator, whose warrant is printed on the console at boot only in the development profile (`MCP_OPERATOR_WARRANT_CONSOLE`); no other build prints or mints one |
+
+The bridge keeps two tables, each with a share for one principal. A warrant with a use
+count holds a place from its first use until it expires: agents share
+`MCP_USES_AGENTS_MAX` places, `MCP_USES_PER_AGENT` each, and the humans' confirmations and
+the operator's warrants have `MCP_USES_PERSONS_MAX` places of their own, so no agent can
+keep a person from confirming. A proposal holds one of `MCP_PROPOSALS_MAX` places until it
+lapses, `MCP_PROPOSALS_PER_AGENT` for one agent. Over a share the bridge refuses
+(`ledger-full`) or answers `busy` (`too-many-proposals`), before any call. A metered
+operator's warrant is charged for the grant it makes, not for a refused one.
+
+The turns of a second are counted apart, by the signature of the warrant: the agents have
+`MCP_CALL_RATE` together and `MCP_CALL_RATE_PER_AGENT` each, the humans' confirmations
+`MCP_CALL_RATE_HUMANS`, the operator's grants `MCP_CALL_RATE_OPERATOR`, and the calls whose
+warrant proves nobody `MCP_CALL_RATE_UNPROVEN`. A call over its turns is answered `busy`,
+and a busy agent takes no turn of a person.
 
 Its view region (`MemObj inspect.mcp`) lists the endpoints its row holds with the call
 and the lend right; the bridge keeps those its own table holds so.

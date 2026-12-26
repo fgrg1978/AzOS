@@ -106,6 +106,10 @@ host_job host_canary_row "pci: command writers share one path canary" pci-tests 
 host_job mutant_row "pci: MSI set-up past the lock canary" pci-msi-setup-unlocked
 host_job mutant_row "pci: view past the lock canary" pci-view-unlocked
 host_job mutant_row "pci: nested view past the lock canary" pci-nested-view-unlocked
+host_job mutant_row "pci: disk left out not counted canary" left-out-disk-uncounted
+host_job mutant_row "pci: disk left out not said canary" left-out-disks-unsaid
+host_job mutant_row "pci: left out, console silent canary" left-out-console-silent
+host_job mutant_row "pci: left out, screen silent canary" left-out-screen-silent
 host_job host_canary_row "virtio-pci: given-up device loses its bus master canary" pci-tests master-left-on-canary \
     give_up_turns_the_master_off_and_waits_for_the_reset
 } # gate rows

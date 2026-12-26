@@ -464,6 +464,14 @@ host_features_row() { # <label> <suite: tests/host/<suite>> <features>
 # gate-slot: host_cfg_row 130
 gate_rows_pwm_panic_disable_lock_canary() {
 host_job host_canary_row "pwm: panic disable lock canary" drivers-tests pwm-disable-panic-lock-canary panic_disable_takes_no_lock
+host_job mutant_row "pwm: judged, then enabled canary" pwm-enable-in-two-steps
+host_job mutant_row "pwm: moved level answered busy canary" pwm-enable-moved-is-answer
+host_job mutant_row "pwm: enabled at another level canary" pwm-enable-at-any-level
+host_job mutant_row "pwm: enabled inside a writer's hold canary" pwm-enable-at-no-lock
+host_job mutant_row "pwm: k1 enabled at another level canary" pwm-k1-enable-at-any-level
+host_job mutant_row "pwm: shared control changed with no lock canary" pwm-cfg-no-lock
+host_job mutant_row "pwm: stop inside an enable lost canary" pwm-cfg-stop-unseen
+host_job mutant_row "pwm: enable inside a stop stands canary" pwm-cfg-stop-under-way-unseen
 } # gate rows
 
 # gate-slot: host_cfg_row 920

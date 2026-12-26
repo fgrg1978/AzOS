@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Sink for `MemObj klog.ring` (`READ|MAP`). One append and one `fsync` per period, never one per line, under the directory the row grants. It cannot write the region, and it has no endpoint.
 //! The kernel never waits on this, and this never waits on it. A ring that laps the reader writes a `lost` line saying how many. A stale sequence is dropped and counted.
-//! A write the volume refuses puts the reader back, so the next period offers the same records again (the rings are the buffer).
+//! A write the volume refuses puts the reader back, so the next period offers the same records again behind a seam (the rings are the buffer).
 //! Nothing to sink exits 0: the supervisor restarts a failure, and a restart would find the same. Block I/O runs at the tools' priority, off the real-time band.
 
 #![no_std]
@@ -19,10 +19,10 @@ use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut};
 
-mod batch;
 mod keep;
 mod vol;
 
+use azos_logstore::batch::{self, Lead};
 use azos_logstore::stall::Stall;
 use azos_logstore::store::{Files, Store, START_FRESH};
 use azos_logstore::wire;
@@ -33,6 +33,7 @@ type Envelope = sys::record::Envelope;
 type Merge<const P: usize> = sys::record::Merge<P>;
 type Region = sys::record::Region;
 type Step = sys::record::Step;
+type Lost = azos_seclog::lost::Lost<{ azos_seclog::ack::CLAIMS }>;
 const SOURCE_KLOG: u8 = sys::record::SOURCE_KLOG;
 const SOURCE_DECISION: u8 = sys::record::SOURCE_DECISION;
 const SOURCE_TELEMETRY: u8 = sys::record::SOURCE_TELEMETRY;
@@ -206,17 +207,19 @@ struct Sink {
     written: u32,
     batch: [u8; BATCH],
     n: usize,
-    startup: usize,
+    lead: Lead,
     /// The security ring, and the page where the sink says which of its records it lost (`MemObj klog.ack`).
     sec: Option<usize>,
     ack: Option<&'static azos_seclog::ack::Page>,
+    /// Security records lost since the last write the files hold, for the page once the volume takes this one.
+    lost: Lost,
 }
 
 impl Sink {
-    /// These `count` security records from `first` will never be written. Say so on the page, for the kernel to declare.
-    fn claim(&self, ring: usize, first: u64, count: u64) {
-        if let (Some(p), true) = (self.ack, self.sec == Some(ring)) {
-            p.claim(first, count);
+    /// These `count` security records from `first` are not in this batch and will be in no later one. `drain` leaves room.
+    fn lose(&mut self, ring: usize, first: u64, count: u64) {
+        if self.sec == Some(ring) {
+            let _ = self.lost.add(first, count);
         }
     }
 
@@ -231,14 +234,18 @@ impl Sink {
             return true;
         }
         let ts = self.ticks();
-        if batch::flush(&self.batch, &mut self.n, &mut self.startup, |bytes| self.store.write(&mut self.vol, bytes, ts, self.hz)) {
+        let seq = ring_index(self.rd.region(), SOURCE_KLOG).map_or(0, |k| self.committed.cursor(k)).saturating_sub(1);
+        if batch::flush(&mut self.batch, &mut self.n, &mut self.lead,
+            |bytes| self.store.write(&mut self.vol, bytes, ts, self.hz), |out| azos_logstore::seam_line(seq, ts, self.hz, out)) {
             self.committed = self.rd;
-            if let (Some(p), Some(i)) = (self.ack, self.sec) {
-                p.next.store(self.rd.cursor(i), core::sync::atomic::Ordering::Release);
+            match (self.ack, self.sec) {
+                (Some(p), Some(i)) => p.commit(&mut self.lost, self.rd.cursor(i)),
+                _ => self.lost.clear(),
             }
             true
         } else {
             self.rd = self.committed;
+            self.lost.clear();
             false
         }
     }
@@ -271,7 +278,7 @@ impl Sink {
         let mut env = Envelope::default();
         let mut payload = [0u8; PAYLOAD];
         loop {
-            if self.n + LINE_MAX > BATCH && !self.flush() {
+            if (self.n + LINE_MAX > BATCH || self.lost.is_full()) && !self.flush() {
                 return;
             }
             match self.rd.next(&mut env, &mut payload) {
@@ -289,7 +296,7 @@ impl Sink {
                 }
                 Step::Lost { ring, n } => {
                     let c = self.rd.cursor(ring);
-                    self.claim(ring, c.saturating_sub(n), n);
+                    self.lose(ring, c.saturating_sub(n), n);
                     self.note(ring, b"records lost: ", n)
                 }
                 Step::Stale { ring } => self.note(ring, b"records dropped (stale sequence): ", self.rd.stale(ring)),
@@ -300,7 +307,7 @@ impl Sink {
                     let late = self.other_ring_late(ring);
                     if self.stall.give_up(ring, c, head.saturating_sub(c), entries, late) {
                         self.rd.skip(ring);
-                        self.claim(ring, self.rd.cursor(ring).saturating_sub(1), 1);
+                        self.lose(ring, self.rd.cursor(ring).saturating_sub(1), 1);
                         self.note(ring, b"records lost: ", 1);
                         continue;
                     }
@@ -373,9 +380,10 @@ fn open(region: Region, root: CapRef<'static, Dir>) -> (&'static mut Sink, bool)
         addr_of_mut!((*p).keep).write(keep);
         addr_of_mut!((*p).written).write(0);
         addr_of_mut!((*p).n).write(0);
-        addr_of_mut!((*p).startup).write(0);
+        addr_of_mut!((*p).lead).write(Lead { len: 0, seam: false });
         addr_of_mut!((*p).sec).write(ring_index(&region, SOURCE_SECURITY));
         addr_of_mut!((*p).ack).write(map_ack());
+        addr_of_mut!((*p).lost).write(Lost::EMPTY);
         &mut *p
     };
     let rd = &mut sink.rd;
@@ -431,22 +439,25 @@ fn run() -> i32 {
     if let (Some(p), Some(i)) = (sink.ack, sink.sec) {
         let (start, before) = (sink.rd.cursor(i), p.next.load(core::sync::atomic::Ordering::Acquire));
         if start > before {
-            sink.claim(i, before, start - before);
+            // No write of this run finds this loss again: told now, and `next` past it, so that a restart does not tell it twice.
+            p.claim(before, start - before);
+            p.next.store(start, core::sync::atomic::Ordering::Release);
         }
     }
     // Where this run begins, so a reader of the files sees the seam (a new boot, or a restart).
+    let fresh = !resumed && ring_index(&region, SOURCE_SECURITY).is_some();
     {
         let ts = sink.ticks();
         let seq = ring_index(&region, SOURCE_KLOG).map_or(0, |k| sink.rd.cursor(k)).saturating_sub(1);
         let msg: &[u8] = if resumed { b"start: resumed after the last record" } else { START_FRESH };
         sink.n += notice(&mut sink.batch, wire::LEVEL_INFO, seq, ts, hz, msg);
         // The security records' reader starts afresh too: the verifier's seam.
-        if !resumed && ring_index(&region, SOURCE_SECURITY).is_some() {
+        if fresh {
             let n = sink.n;
             sink.n += azos_logstore::seam_line(seq, ts, hz, &mut sink.batch[n..]);
         }
     }
-    sink.startup = sink.n;
+    sink.lead = Lead { len: sink.n, seam: fresh };
     let period_ns = azos_limits::LOGD_POLL_MS as u64 * 1_000_000;
     let mut next = sys::vdso_now_ns() + period_ns;
     loop {

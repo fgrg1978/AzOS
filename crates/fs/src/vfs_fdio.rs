@@ -538,15 +538,47 @@ pub enum Restamp {
 /// Give the open `file` ([`fd_ref`]) from `from` to `to`: whose exit closes it and whose quota it counts in, checked and changed under the one lock the caller holds. The reference stays good.
 /// Canary `file-restamp-quota-canary`: a full `to` takes it.
 pub fn fd_restamp<const N: usize>(table: &mut FdTableN<N>, file: i32, from: u32, to: u32) -> Restamp {
-    let Some(fd) = fd_live(table, file) else { return Restamp::Closed };
-    if from == FD_NO_OWNER || to == FD_NO_OWNER || fd_owner(table, fd) != Some(from) {
-        return Restamp::NotOwned;
-    }
+    let fd = match given_by(table, file, from, to) {
+        Ok(fd) => fd,
+        Err(why) => return why,
+    };
     if from != to && fd_count_owned(table, to) >= FDS_PER_TASK && !cfg!(feature = "file-restamp-quota-canary") {
         return Restamp::OverQuota;
     }
     fd_set_owner(table, fd, to);
     Restamp::Moved
+}
+
+/// The descriptor of `file`, `from`'s to give to `to`.
+fn given_by<const N: usize>(table: &FdTableN<N>, file: i32, from: u32, to: u32) -> Result<i32, Restamp> {
+    let fd = fd_live(table, file).ok_or(Restamp::Closed)?;
+    let its = from != FD_NO_OWNER && to != FD_NO_OWNER && fd_owner(table, fd) == Some(from);
+    if its { Ok(fd) } else { Err(Restamp::NotOwned) }
+}
+
+/// What [`fd_give_back`] did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GivenBack {
+    /// It is `owner`'s again.
+    Back,
+    /// `owner` has ended and no exit closes this descriptor: the caller does, under the lock it holds.
+    Orphan(i32),
+    /// It closed, or it is not `holder`'s: nothing changed.
+    Not,
+}
+
+/// Undo an [`fd_restamp`]: `file` is `owner`'s again. No quota: it was `owner`'s. `ended` is asked under the lock `owner`'s exit
+/// takes to close what is its own, after it was marked: either that exit finds the file, or this finds the exit. Stamped after
+/// it, the file would be the next task's with the number.
+pub fn fd_give_back<const N: usize>(
+    table: &mut FdTableN<N>, file: i32, holder: u32, owner: u32, ended: impl FnOnce(u32) -> bool,
+) -> GivenBack {
+    let Ok(fd) = given_by(table, file, holder, owner) else { return GivenBack::Not };
+    if ended(owner) {
+        return GivenBack::Orphan(fd);
+    }
+    fd_set_owner(table, fd, owner);
+    GivenBack::Back
 }
 
 /// How many descriptors `tid` holds.

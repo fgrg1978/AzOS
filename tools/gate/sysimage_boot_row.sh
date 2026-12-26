@@ -37,6 +37,10 @@
 # late-seed: a Hardened preset (`sysimage_system.sh <isa> <dir> <preset>`) with no virtio-rng, whose CPU source first answers
 #           after the boot sources were asked. The boot waits for it, both images are sealed at a place drawn for them and
 #           the package installer, a client, starts. With `SYSIMG_APPEND=canary=entropy-cpu-skip` it never answers: this fails.
+# memory:   what the images give back. The free pages of the machine are read at the prompt, with one `cat` (a program on std)
+#           waiting on a pipe and with four, here and on the same system with every program static (SYSIMG_STATIC, its kernel
+#           and its volume). The four must cost fewer pages over the image, by half of what `clients.tsv` says one saves.
+# cats:     one system of `memory`: prints its three readings.
 #
 # Exit status 0 = the judgement holds. SYSIMG_WAIT_S bounds the boot (default
 # 120 s); the log is kept in $SYSIMG_LOG_DIR (default: a fresh directory under
@@ -46,8 +50,9 @@
 set -u
 
 isa="${1:-}"; kernel="${2:-}"; volume="${3:-}"; mode="${4:-}"
-case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed>" >&2; exit 2 ;; esac
-case "$mode" in shared|tampered|std|std-tampered|places|late-seed) ;; *) echo "usage: $0 <isa> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed>" >&2; exit 2 ;; esac
+usage="usage: $0 <riscv64|aarch64|x86_64> <kernel> <volume> <shared|tampered|std|std-tampered|places|late-seed|memory|cats>"
+case "$isa" in riscv64|aarch64|x86_64) ;; *) echo "$usage" >&2; exit 2 ;; esac
+case "$mode" in shared|tampered|std|std-tampered|places|late-seed|memory|cats) ;; *) echo "$usage" >&2; exit 2 ;; esac
 image=SYSIMG.ELF
 which=0
 [ "${mode#std}" = "$mode" ] || { image=STDIMG.ELF; which=1; }
@@ -88,6 +93,24 @@ if [ "$mode" = places ]; then
     exit "$fail"
 fi
 
+if [ "$mode" = memory ]; then
+    fail=0
+    say() { echo "sysimage row ($isa, $mode): $*"; fail=1; }
+    saves="$(awk -F'\t' '$1 == "STDIMG.ELF" && $2 == "CAT.ELF" { print $4 - $3 }' "${SYSIMG_CLIENTS:?}")"
+    [ "${saves:-0}" -gt 0 ] || { say "clients.tsv gives no page saved by CAT.ELF"; exit 1; }
+    shared="$(SYSIMG_LOG_DIR="$logdir/shared" bash "$0" "$isa" "$kernel" "$volume" cats)" || { echo "$shared"; exit 1; }
+    # Unquoted: a kernel and a volume here, three numbers of each system below.
+    static="$(SYSIMG_LOG_DIR="$logdir/static" bash "$0" "$isa" ${SYSIMG_STATIC:?} cats)" || { echo "$static"; exit 1; }
+    grep -aq '\[SYSIMG\] /fat/STDIMG.ELF sealed' "$logdir/shared/$isa-cats.log" || say "the first system has no image of std"
+    grep -aq '\[SYSIMG\] /fat/' "$logdir/static/$isa-cats.log" && say "the second system has a shared image"
+    set -- $shared $static
+    echo "pages free at the prompt, with one cat, with four: $1 $2 $3 over the images, $4 $5 $6 static"
+    echo "one cat takes $(($1 - $2)) pages over the image and $(($4 - $5)) static, four take $(($1 - $3)) and $(($4 - $6)); with four, the system on the images has $(($3 - $6)) more pages free"
+    [ $((2 * ($4 - $6 - $1 + $3))) -ge "$saves" ] || say "four programs do not save half of the $saves pages one of them should"
+    [ "$fail" = 0 ] || echo "  logs: $logdir"
+    exit "$fail"
+fi
+
 disk="$logdir/disk.img"
 cp "$volume" "$disk"
 if [ "${mode%tampered}" != "$mode" ]; then
@@ -121,13 +144,33 @@ esac
 log="$logdir/$isa-$mode.log"
 [ -n "${SYSIMG_APPEND:-}" ] && args+=(-append "$SYSIMG_APPEND")
 keys=/dev/null
-if [ "$mode" = std ]; then
+types() { [ "$mode" = std ] || [ "$mode" = cats ]; }
+if types; then
     keys="$(mktemp -d "$logdir/keys.XXXXXX")/fifo"
     mkfifo "$keys" || { echo "sysimage row: mkfifo failed"; exit 1; }
 fi
 "$qemu" "${args[@]}" <"$keys" >"$log" 2>&1 &
 pid=$!
-[ "$mode" = std ] && exec 9>"$keys"
+types && exec 9>"$keys"
+type_line() {
+    local i
+    for ((i = 0; i < ${#1}; i++)); do printf '%s' "${1:i:1}" >&9; sleep 0.02; done
+    printf '\r' >&9
+}
+# How many lines of the log match $1.
+said() { tr -d '\r' <"$log" | grep -acE "$1"; }
+# Type the line $1 and wait, a minute at most, until $3 lines of the log match $2.
+ask() {
+    local i
+    type_line "$1"
+    for ((i = 0; i < 120; i++)); do
+        [ "$(said "$2")" -ge "$3" ] && return
+        sleep 0.5
+    done
+    return 1
+}
+job_re='^\[[12]\]( [0-9]+)+$'
+free_re='^memory/pages_free = [0-9]+$'
 # The window lines of the image under test, as each client read them back.
 windows() { grep -a '\[SYSIMG\] client window' "$log" | tr -d '\r' | grep ", image $which\$" | sed -n 1,2p; }
 prompts() { grep -ao 'azos\$ ' "$log" 2>/dev/null | grep -c .; }
@@ -147,19 +190,28 @@ while [ "$i" -lt $((wait_s * 2)) ]; do
                 [ "$(prompts)" -ge 2 ] && [ "$(windows | grep -c .)" -ge 2 ] && break
             elif [ "$(prompts)" -ge 1 ] && grep -aq '\[pkgd\] AzOS package installer' "$log"; then
                 before="$(windows | grep -c .)"
-                for c in w h y ' ' l i s t; do printf '%s' "$c" >&9; sleep 0.02; done
-                printf '\r' >&9
+                type_line "why list"
                 typed=1
             fi ;;
+        cats) [ "$(prompts)" -ge 1 ] && grep -aq '\[compmgr\] settled ' "$log" && break ;;
     esac
     grep -aqE 'EXCEPTION\]|\[FATAL\]|PANIC' "$log" 2>/dev/null && break
     sleep 0.5
     i=$((i + 1))
 done
+if [ "$mode" = cats ] && [ "$(prompts)" -ge 1 ]; then
+    n=0
+    for line in "" 'sleep 900 | cat &' 'sleep 900 | cat | cat | cat &'; do
+        [ -z "$line" ] || ask "$line" "$job_re" "$n" || break
+        n=$((n + 1))
+        sleep "${SYSIMG_REST_S:-5}"
+        ask 'inspect memory/pages_free' "$free_re" "$n" || break
+    done
+fi
 sleep 2
 kill "$pid" 2>/dev/null
 wait "$pid" 2>/dev/null
-[ "$mode" = std ] && exec 9>&-
+types && exec 9>&-
 
 fail=0
 say() { echo "sysimage row ($isa, $mode): $*"; fail=1; }
@@ -170,6 +222,11 @@ if [ "$mode" = late-seed ]; then
         grep -aq "\[SYSIMG\] /fat/$f sealed" "$log" || say "$f was not sealed at boot"
     done
     grep -aqE '\[compmgr\] start PKGD\.ELF tid=[1-9]' "$log" || say "the package installer did not start"
+elif [ "$mode" = cats ]; then
+    [ "$(said "$job_re")" -eq 2 ] || say "the two pipelines did not start"
+    [ "$(said "$free_re")" -eq 3 ] || say "the free pages were not read three times"
+    grep -aq 'Killing user task' "$log" && say "a program faulted: $(grep -a 'PAGE FAULT\] CPU' "$log" | sed -n 1p)"
+    [ "$fail" != 0 ] || tr -d '\r' <"$log" | grep -aE "$free_re" | sed 's/.* = //'
 elif [ "$mode" = shared ] || [ "$mode" = std ]; then
     grep -aq "\[SYSIMG\] /fat/$image sealed" "$log" || say "the image was not sealed at boot"
     lines="$(windows)"

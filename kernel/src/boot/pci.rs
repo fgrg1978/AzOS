@@ -787,6 +787,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
         /// CPUs the machine will run (the DTB's or MADT's count). Bounds the NVMe I/O queue pairs.
         #[cfg(any(feature = "nvme", feature = "igc"))]
         cpus: usize,
+        left_out: azos_pci::left_out::LeftOut,
     }
     impl boot::hwbus::PciProbe for PciBind<'_> {
         fn function(&mut self, dev: &azos_drv_bus::hwbus::Device) -> Option<boot::hwbus::PciFn<'_>> {
@@ -795,6 +796,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
             })?;
             if boot::unit_required_absent() {
                 kprintln!("[PCI] {} not probed: no IOMMU unit confines its DMA (DMA_MASTER_NEEDS_IOMMU)", f.bdf);
+                self.left_out.note(f.class);
                 return None;
             }
             #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
@@ -817,6 +819,7 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
         funcs: &funcs[..pci_n],
         #[cfg(any(feature = "nvme", feature = "igc"))]
         cpus: num_cpus,
+        left_out: azos_pci::left_out::LeftOut::NONE,
     };
     #[cfg(feature = "nvme")]
     boot::hwbus::bind_pci(&["nvme"], &mut pci_bind);
@@ -851,6 +854,8 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
     boot::hwbus::bind_pci(&["i2c-lpss-spt", "i2c-lpss-cnl"], &mut pci_bind);
     #[cfg(feature = "smbus-i801")]
     boot::hwbus::bind_pci(&["smbus-i801"], &mut pci_bind);
+    let left_out = pci_bind.left_out;
+    say_left_out(left_out);
 
     // Every PCI driver has had its turn. What none of them took is blocked.
     #[cfg(any(feature = "iommu-riscv", feature = "iommu-smmuv3", feature = "iommu-vtd", feature = "iommu-amdvi"))]
@@ -866,6 +871,33 @@ pub(crate) fn bring_up(early: &EarlyBoot, num_cpus: usize, counts: &mut azos_cry
     boot::pci_errors::watch(&mut cfg, &funcs[..pci_n], boot_route);
     boot::hwbus::open_pci_to_ring3(&mut cfg, &funcs[..pci_n], &mut window, dma_mask);
     *CONFIG.lock() = cfg;
+}
+
+/// What this start left out for want of an IOMMU.
+static LEFT_OUT: azos_sync::SpinLock<azos_pci::left_out::LeftOut> = azos_sync::SpinLock::new(azos_pci::left_out::LeftOut::NONE);
+
+/// The firmware of a PC whose IOMMU is off lists no unit. The two drivers of such units are x86_64's.
+const FIRMWARE_HIDES_UNIT: bool = cfg!(any(feature = "iommu-vtd", feature = "iommu-amdvi"));
+
+fn say_left_out(left_out: azos_pci::left_out::LeftOut) {
+    *LEFT_OUT.lock() = left_out;
+    if left_out.all() == 0 {
+        return;
+    }
+    azos_records::kwarn!("[PCI] left out, because no IOMMU confines them: {} disk controller(s), {} network card(s), {} other device(s)",
+        left_out.disks, left_out.networks, left_out.others);
+    azos_records::kwarn!("[PCI] {}", azos_pci::left_out::advice(FIRMWARE_HIDES_UNIT));
+}
+
+/// How many PCI functions with a driver this start left out.
+#[cfg(feature = "inspect")]
+pub(crate) fn left_out_count() -> u32 {
+    LEFT_OUT.lock().all()
+}
+
+/// `said`, or the notice of the disks that were left out in its place.
+pub(super) fn left_out_screen(said: Option<[&'static str; 5]>) -> Option<[&'static str; 5]> {
+    LEFT_OUT.lock().screen(said, FIRMWARE_HIDES_UNIT)
 }
 
 /// The MSI-X self-test's result: `names` are what the route calls a vector's identity and its delivery count.

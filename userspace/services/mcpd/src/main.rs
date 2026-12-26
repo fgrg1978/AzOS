@@ -16,6 +16,7 @@ extern crate alloc;
 mod bridge;
 mod catalog;
 mod receipt;
+mod turns;
 mod warrant;
 
 use alloc::format;
@@ -32,6 +33,8 @@ use azos_rpc::wire::cav;
 use azos_ualloc::UserAlloc;
 use bridge::{Bridge, Config, Host, Invoked, Warrant};
 use catalog::Iface;
+use turns::Rates;
+use warrant::{Room, Uses};
 
 static CATALOG: [Iface; 1] =
     [Iface { name: "decisions", id: DECISIONS_ID, level: DecisionsIdl::LEVEL, ops: &DecisionsIdl::OPS }];
@@ -41,6 +44,17 @@ static ALLOC: UserAlloc = UserAlloc::new();
 
 /// The principal id the operator's warrant is issued to: the console.
 const OPERATOR: u32 = 1;
+/// A person's warrants need one count for each proposal that can wait, no more.
+const USES: Uses = Uses {
+    agents: Room { total: azos_limits::MCP_USES_AGENTS_MAX, each: azos_limits::MCP_USES_PER_AGENT },
+    persons: Room { total: azos_limits::MCP_USES_PERSONS_MAX, each: azos_limits::MCP_PROPOSALS_MAX },
+};
+const RATES: Rates = Rates {
+    agents: Room { total: azos_limits::MCP_CALL_RATE, each: azos_limits::MCP_CALL_RATE_PER_AGENT },
+    humans: azos_limits::MCP_CALL_RATE_HUMANS,
+    operator: azos_limits::MCP_CALL_RATE_OPERATOR,
+    unproven: azos_limits::MCP_CALL_RATE_UNPROVEN,
+};
 /// The call right a warrant carries: `WRITE` only.
 const CALL: CapPerms = CapPerms::WRITE;
 
@@ -156,10 +170,12 @@ fn main() -> ! {
     let Some(keys) = keys else { sys::exit(2) };
     let cfg = Config {
         epoch,
-        call_rate: azos_limits::MCP_CALL_RATE as u32,
+        rates: RATES,
         warrant_max_ns: azos_limits::MCP_WARRANT_MAX_MS as u64 * 1_000_000,
         proposal_ttl_ns: azos_limits::MCP_PROPOSAL_TTL_MS as u64 * 1_000_000,
         grant_max_ns: azos_limits::MCP_GRANT_MAX_MS as u64 * 1_000_000,
+        uses: USES,
+        proposals: Room { total: azos_limits::MCP_PROPOSALS_MAX, each: azos_limits::MCP_PROPOSALS_PER_AGENT },
         // Our decisions are written under the process id (one thread).
         me: sys::domain::task_id().map_or(0, |t| t.raw()),
     };

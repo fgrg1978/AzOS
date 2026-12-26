@@ -3,6 +3,7 @@
 //! Ranges `logd` never wrote (`MemObj klog.ack`).
 //! A sink-loss counts only records the ring has already dropped and the sealer has folded. A sink can hide a record only once that record is gone.
 
+use crate::lost::Lost;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 pub const CLAIMS: usize = 8;
@@ -34,6 +35,16 @@ impl Page {
         slot[0].store(first, Ordering::SeqCst);
         slot[1].store(count, Ordering::SeqCst);
         self.claims.store(k + 1, Ordering::Release);
+    }
+
+    /// The volume took every record before `next` but those of `lost`: claim these, once. A batch the volume refused claims nothing:
+    /// its reader goes back and finds the same losses again.
+    pub fn commit(&self, lost: &mut Lost<CLAIMS>, next: u64) {
+        while let Some((first, count)) = lost.first() {
+            self.claim(first, count);
+            lost.remove_first();
+        }
+        self.next.store(next, Ordering::Release);
     }
 
     /// Claims after `seen`, oldest first. Returns how many exist.

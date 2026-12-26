@@ -18,9 +18,9 @@ gate_rows_x86_meltdown() {
     # The canary: the same CPU under `probe` boots on, isolated.
     par "x86_64: Meltdown CPU probe canary" x86_separation_row "x86_64: Meltdown CPU probe canary" \
         'meltdown=isolate' "meltdown=isolate|$refuse" CONFIG_X86_MIT_MELTDOWN_PROBE=y
-    # Above General each protection the CPU lacks is named, then recorded.
+    # Above General each protection the CPU lacks is named, then recorded; what the kernel never uses is named at every level.
     par "x86_64: Hardened names what the CPU lacks" x86_hardened_row "x86_64: Hardened names what the CPU lacks" "$affected" \
-        '[SECURITY] CPU LACKS cet-shstk|[MITIGATE] mds is vulnerable|[SECURITY] CPU gaps recorded:' "CPU gaps recorded|$refuse"
+        '[SECURITY] CPU LACKS cet-shstk|[SECURITY] NOT USED by the kernel: shadow stack in ring 0|[MITIGATE] mds is vulnerable|[SECURITY] CPU gaps recorded:' "CPU gaps recorded|$refuse"
     # The kernel out of ring 3's root, to the shell, on two CPUs. Emulation has no PCID and no INVPCID, so each named model runs without.
     local isolated='meltdown=isolate|[MITIGATE] ring 3 runs without the kernel mapped' off='PCID off: every entry and exit drops the TLB' smp=2 model
     for model in Haswell-v1 Nehalem-v1,+smep; do

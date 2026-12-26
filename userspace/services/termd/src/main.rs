@@ -77,7 +77,7 @@ fn open_input() -> Option<Input<EventRing>> {
 /// No right means no gate and no question. The shell is the component manager's, and a down login service must not take the console. No answer, or a right the row grants that this server does not hold (`LoginRight::Missing`), leaves the console locked.
 struct LoginGate {
     right: LoginRight,
-    /// The public inspect tree, granted where a USB device may wait for an administrator, and mapped at the first look.
+    /// The view `inspect.usb`, granted where a USB device may wait for an administrator, and mapped at the first look.
     tree: Option<Inspector<'static>>,
 }
 
@@ -130,7 +130,7 @@ impl Gate for LoginGate {
             return Ok(None);
         }
         if self.tree.is_none() {
-            self.tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok().and_then(|m| Inspector::from_words(m, None).ok());
+            self.tree = sys::inspect_map(azos_abi::cap::SHM_INSPECT_USB).ok().and_then(|m| Inspector::from_words(m, None).ok());
         }
         self.tree.as_mut().ok_or(TreeError::BadRegion)?.waiting_usb(past, ports)
     }

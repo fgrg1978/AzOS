@@ -72,6 +72,7 @@ A kind a contract adds enters this table in the same change as that contract.
 | `export_decisions = true` | `[task.NAME]` | The Domain's decision records may leave the machine through a gateway's export-only right; absent, they stay |
 | neverallow `decision-records-readers` | any grant on `endpoint.decisions` or `endpoint.rpc-decisions` | Only the decision server, the readers it names and the auditor-role rows may hold one; a holder reads the records of every Domain |
 | neverallow `trace-readers` | any trace grant (`kind = "log"`) | Only the tracing tool's row may read the whole machine's trace; a signed topology that gives it to another row is refused |
+| neverallow `usb-names-named-rows` | the view `inspect.usb` | Only the prompt that asks an administrator about a USB device reads its maker, name and numbers; the public tree has its class, speed and port |
 
 ## Consent
 

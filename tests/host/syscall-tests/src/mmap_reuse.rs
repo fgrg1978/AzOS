@@ -78,9 +78,7 @@ fn map_loop_never_runs_out() {
 #[test]
 fn freed_address_waits_its_turn() {
     let _g = serial();
-    if LIMIT == 0 {
-        return;
-    }
+    host_needs!(LIMIT > 0, "CONFIG_MM_VA_QUARANTINE_MIB=4");
     for linux in [false, true] {
         let pt = new_space(linux);
         let len = 16 * PAGE_SIZE;

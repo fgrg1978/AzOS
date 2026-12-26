@@ -145,7 +145,7 @@ fn poller_sleeps(tid: u32, entries: &[SqEntry], mut on_sleep: impl FnMut(u32, u6
 /// **Canary** `sqpoll-spins-behind-held-canary`.
 #[test]
 fn poller_sleeps_behind_held_entry() {
-    if !(azos_limits::IORING_SQPOLL && azos_limits::IORING_ASYNC && azos_limits::IORING_WORKER) { return; }
+    host_needs!(azos_limits::IORING_SQPOLL && azos_limits::IORING_ASYNC && azos_limits::IORING_WORKER, "CONFIG_IORING_SQPOLL=y+CONFIG_IORING_ASYNC=y+CONFIG_IORING_WORKER=y");
     let _g = serial();
     let sleeps = poller_sleeps(0x7c1e_0005, &[sqe(OP_FILE_READ, 1, 0, 16)], |n, _, _| n == 3);
     assert_eq!(sleeps, vec![MS + slice(); 3]);

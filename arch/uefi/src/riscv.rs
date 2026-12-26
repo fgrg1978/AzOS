@@ -352,6 +352,7 @@ pub fn tree<M: PhysMem>(m: &Machine<'_, M>, out: &mut [u8]) -> Result<(usize, Ga
     })?;
     // `_CCA` is AML, and no static table of this ISA says it.
     gaps.add(b"dma-coherence");
+    tables.tpm(&mut gaps);
     describe::chosen(f, m.rsdp, console.as_ref(), &gaps);
     Ok((describe::finish(fdt)?, gaps))
 }

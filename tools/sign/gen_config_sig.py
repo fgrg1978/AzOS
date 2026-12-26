@@ -70,8 +70,11 @@ CONFIG.INI only. `--image` reads the device id from a provisioned image.
 A CAPS.TOM or SCHED.TOM (by name, or `--topology`) larger than the image
 built from `--kconfig` reads (`TOPOLOGY_CAPS_MAX_KB`, `TOPOLOGY_SCHED_MAX_KB`)
 is not signed: that boot refuses it unread and falls back to its built-in
-topology. Without `--kconfig` the limit is unknown: a warning says the size
-was not checked.
+topology. Nor is a CAPS.TOM that boot would not read: with `--kconfig` the
+loader's own parser, built for that image (tools/lint/check_neverallow.py,
+`parse_pair`), reads it with the SCHED.TOM it binds (the one beside it, or
+`--sched`) first, and a refusal names the row and the key. Without `--kconfig`
+the limits are unknown: a warning says neither was checked.
 
 A key of the CONFIG.INI that nothing reads (the list of
 crates/core/config/src/known.rs) gets a warning with its line and the known key
@@ -176,7 +179,7 @@ def topology_size_refusal(path: Path, size: int, kind, kconfig):
         return None
     symbol = TOPOLOGY_LIMITS[kind]
     if kconfig is None:
-        print(f"warning: {path}: size not checked: the image's limit ({symbol}) is unknown without --kconfig",
+        print(f"warning: {path}: size not checked, text not parsed: the image's limits ({symbol}) are unknown without --kconfig",
               file=sys.stderr)
         return None
     try:
@@ -188,6 +191,20 @@ def topology_size_refusal(path: Path, size: int, kind, kconfig):
     if size > limit:
         return (f"{path} is {size} bytes; the image built from {kconfig} reads at most {limit} "
                 f"(Kconfig {symbol}), refuses a larger file unread and boots its built-in topology")
+    return None
+
+
+def topology_parse_refusal(caps: Path, sched: Path, kconfig: Path):
+    """Why the image built from `kconfig` would not read `caps` with `sched`, or None."""
+    if not sched.is_file():
+        return f"{caps}: no {sched} to read it with (name the SCHED.TOM it binds: --sched)"
+    try:
+        import check_neverallow
+        code, out = check_neverallow.parse_pair(str(kconfig), str(caps), str(sched))
+    except (OSError, RuntimeError, ValueError, ImportError) as e:
+        return f"{caps}: the loader's parser could not be run for {kconfig}: {e}"
+    if code != 0:
+        return f"{caps}: the loader of the image built from {kconfig} refuses it: {out[-600:]}"
     return None
 
 
@@ -293,6 +310,8 @@ def main() -> int:
                    help="the development image of a real board: the TEST key may sign it")
     p.add_argument("--topology", choices=sorted(TOPOLOGY_LIMITS), default=None,
                    help="the file is a CAPS.TOM or SCHED.TOM whatever its name")
+    p.add_argument("--sched", type=Path, default=None,
+                   help="the SCHED.TOM a CAPS.TOM binds. Default: SCHED.TOM beside it")
     args = p.parse_args()
 
     if not args.file.is_file():
@@ -306,8 +325,8 @@ def main() -> int:
         return 1
 
     payload = args.file.read_bytes()
+    kind = None if args.config_sidecar else args.topology or TOPOLOGY_NAMES.get(args.file.name.upper())
     if not args.config_sidecar:
-        kind = args.topology or TOPOLOGY_NAMES.get(args.file.name.upper())
         why = topology_size_refusal(args.file, len(payload), kind, args.kconfig)
         if why is not None:
             print(f"error: {why}", file=sys.stderr)
@@ -317,6 +336,11 @@ def main() -> int:
     if why is not None:
         print(f"error: {why}", file=sys.stderr)
         return 1
+    if kind == "caps" and args.kconfig is not None:
+        why = topology_parse_refusal(args.file, args.sched or args.file.with_name("SCHED.TOM"), args.kconfig)
+        if why is not None:
+            print(f"error: {why}", file=sys.stderr)
+            return 1
     priv = sigalg.signer(args.priv)
 
     if args.config_sidecar:

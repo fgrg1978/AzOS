@@ -176,13 +176,45 @@ pub mod domain {
         });
     }
 
+    /// The Domains that closed their table, while a test asks for it ([`shim_closes`]): the others go on granting to a task they reset.
+    static CLOSED: std::sync::Mutex<Option<Vec<u32>>> = std::sync::Mutex::new(None);
+
+    fn closed() -> std::sync::MutexGuard<'static, Option<Vec<u32>>> {
+        CLOSED.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// From now on, and until the value drops, a Domain that closed its table keeps none, as in the kernel.
+    pub fn shim_closes() -> Closes {
+        *closed() = Some(Vec::new());
+        Closes
+    }
+
+    /// [`shim_closes`] holds.
+    pub struct Closes;
+
+    impl Drop for Closes {
+        fn drop(&mut self) {
+            *closed() = None;
+        }
+    }
+
+    pub fn keeps_table(key: u32) -> bool {
+        !closed().as_ref().is_some_and(|c| c.contains(&key))
+    }
+
     /// A new Domain has the key: what was ordered on the one before is not on it.
     pub fn forget(key: u32) {
+        if let Some(c) = closed().as_mut() {
+            c.retain(|&k| k != key);
+        }
         CHILDREN.lock().unwrap_or_else(|e| e.into_inner()).retain(|&(child, parent)| child != key && parent != key);
         orders(|o| o.retain(|e| e.on != key));
     }
 
     pub fn close_out(key: u32) -> bool {
+        if let Some(c) = closed().as_mut() {
+            c.push(key);
+        }
         orders(|o| o.iter_mut().find(|e| e.on == key).map(|e| e.how = Withdrawal::Ended).is_some())
     }
 

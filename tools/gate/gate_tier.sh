@@ -744,6 +744,7 @@ lint "core tier rows" && { printf "  %-26s" "core tier rows..."; if out="$(pytho
 lint "fast repeat" && { printf "  %-26s" "fast repeat..."; if out="$(python3 -B tests/host/gate-tools-tests/test_fast_repeat.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # A row reaches a volume or a kernel another row also builds only through the helper that owns it, and the three ISAs' cells
 # enable the same programs.
+lint "gate texts" && { printf "  %-26s" "gate texts..."; if out="$(python3 -B tools/lint/gate_text_lint.py --self-test 2>&1 && python3 -B tools/lint/gate_text_lint.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "gate shared outputs" && { printf "  %-26s" "gate shared outputs..."; if out="$(python3 -B tools/lint/gate_shared_lint.py --self-test 2>&1 && python3 -B tools/lint/gate_shared_lint.py 2>&1 && python3 -B tests/host/gate-tools-tests/test_cell_programs.py 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 lint "claims scanner" && { printf "  %-26s" "claims scanner..."; if out="$(bash tools/lint/claims_check.sh --self-test 2>&1)"; then echo ok; else echo FAIL; fail=1; printf '%s\n' "$out" | red_head; fi; }
 # The board image's ELF list (tools/image/test_board_manifest.py): an orphan service (declared, not built

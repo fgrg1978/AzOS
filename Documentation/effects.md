@@ -52,9 +52,10 @@ a call or by a ring entry, goes through the effect gate as a wheel's does (`KIND
   failed and then lands, or the other way round) and when the record of the first one found no room.
 
 A pin is at 0 or 100 %. A duty counts as its part of the period, from the end the channel rests at. A change of
-direction or of period counts as a full move, and so does enabling a channel that is not at its rest: another thread may
-set its duty meanwhile. A channel enabled at its rest is looked at again afterwards, and the next stop is recorded if it
-moved. A range of pins is judged on the marked pin it moves the most. The kernel does not know what bytes on a bus ask
+direction or of period counts as a full move, and so does enabling a channel that is not at its rest. A channel judged at
+its rest is turned on only while it still stands there, in one step with every write of its duty: when another thread set
+one meanwhile, the enable is judged again as a full move. It is looked at once more afterwards, and the next stop is
+recorded if it moved. A range of pins is judged on the marked pin it moves the most. The kernel does not know what bytes on a bus ask
 of a device, so every write to a marked one is a full move but the one the row's `safe_op` recognises
 (`SafeOp::is_safe`), which is a stop. An agent held to an envelope below `Full` therefore moves no marked bus device at
 all. A row with no `safe_op` that a driver registered for that device (`SafeOp::serves`) has no stop the kernel would see:
@@ -1467,7 +1468,7 @@ none at all: `Full` (0), `Cautious` (1), `Slow` (2), `Contained` (3). Because th
 levels form a chain, the meet of several envelopes is the most restrictive
 (`Envelope::meet`, `label::envelope_of`). The topology's class `envelope` and
 `principal` are installed into the kernel's tables when the scheduler topology is
-applied (`crates/core/syscall/src/topo_sched.rs`).
+applied (`crates/core/syscall/src/row_start.rs`).
 
 The gate asks `label::provenance_of(tid)`, installed with
 `effect_gate::set_provenance_probe` when `IPC_LABELS` is on. It returns the label
@@ -1545,7 +1546,7 @@ Source: `crates/core/abi/src/ipc_msg.rs` (`LABEL_*`, `LABEL_KNOWN`,
 (`outgoing`, `enter`, `leave`, `absorb`, `read`, `request`, `share`,
 `envelope_of`, `provenance_of`), `crates/net/stack/src/socket.rs` (`Use::carrying`),
 `crates/net/stack/src/tcp/provenance.rs`, `crates/core/topology/src/types.rs` (`PrincipalKind`,
-`Envelope`), `crates/core/syscall/src/topo_sched.rs`,
+`Envelope`), `crates/core/syscall/src/row_start.rs`,
 `crates/core/syscall/src/fastpath.rs`, `crates/core/actuation/src/effect_gate.rs`
 (`ProvenanceProbe`, `set_provenance_probe`, `ENVELOPE_DUTY_CAP_PCT`),
 `crates/core/ipc/Kconfig.ipc` (`IPC_LABELS`, `IPC_LABELS_PER_THREAD`).

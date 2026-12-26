@@ -17,6 +17,11 @@ host_job mutant_row "uefi: drawn kaslr-seed replaces the firmware one canary" ef
 host_job mutant_row "uefi: ids past the SMMU canary" iort-smmu-skipped
 host_job mutant_row "uefi: IORT count canary" iort-count-trusted
 host_job mutant_row "uefi: IORT overlap canary" iort-overlap-accepted
+host_job mutant_row "uefi: arm TPM named by ACPI untold canary" acpi-tpm-untold-arm
+host_job mutant_row "uefi: riscv64 TPM named by ACPI untold canary" acpi-tpm-untold-riscv
+host_job mutant_row "uefi: damaged TPM2 table untold canary" acpi-tpm-needs-a-sound-table
+host_job mutant_row "uefi: one gap too many canary" acpi-gaps-too-few
+host_job mutant_row "uefi: missing names unread canary" dtb-leaves-out-nothing
 host_job host_canary_row "uefi: runtime memory given away canary" uefi-tests runtime-is-free-canary firmware_memory_kept
 host_job host_canary_row "uefi: lowest place canary" uefi-tests place-lowest-canary every_place_drawn
 } # gate rows
@@ -739,9 +744,10 @@ ram_sweep_log() { # <log> <firmware markers> <managed MiB> <page shift> <refusal
 }
 # The preset's cell with its system volume on a PCI disk behind the machine's IOMMU (make qemu QEMU_DISK): the driver binds,
 # the unit translates it, and the shell answers. `off`: no unit on the machine, and DMA_MASTER_NEEDS_IOMMU must refuse the
-# driver (the canary of the rule; the boot then has no volume and is not judged further).
+# driver (the canary of the rule; the boot then has no volume and is not judged further). A preset with no green boot row runs
+# too: a skip would leave its disks unproven for good.
 preset_disk_row() { # preset_disk_row <preset> <isa> <nvme|sata> [off]
-    local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}"
+    local PRESET_BOOT_DISK="$3" PRESET_BOOT_IOMMU="${4:-on}" PRESET_BOOT_ALL=1
     preset_boot_row "$1" "$2"
 }
 preset_cell_lines() { # preset_cell_lines <config> <make log> "<CONFIG_X=y>...": those lines on top of it; PRESET_WHY says why not
@@ -868,8 +874,8 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         printf '\035' >&8
         first_user_answers preset_boot_wait preset_boot_type "$code"
     }
-    local drv="" drv_tag=""
-    case "$disk" in nvme) drv=nvme drv_tag=NVME ;; sata) drv=ahci drv_tag=AHCI ;; esac
+    local drv="" drv_said=""
+    case "$disk" in nvme) drv=nvme drv_said="the boot disk's completions by" ;; sata) drv=ahci drv_said="[AHCI] completions by" ;; esac
     if [ -n "$refusal" ]; then
         if preset_boot_wait 'boot refused: .* RAM below minimum' "$limit"; then
             sleep 1
@@ -878,7 +884,12 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     elif [ "$unit" = off ] && [ -n "$disk" ]; then
         if preset_boot_wait 'not probed: no IOMMU unit confines its DMA \(DMA_MASTER_NEEDS_IOMMU\)' "$limit"; then
             sleep 2
-            if grep -aqF "[$drv_tag] completions by" "$log"; then verdict="the $drv driver ran with no IOMMU"; else verdict=pass; fi
+            if grep -aqF "$drv_said" "$log"; then verdict="the $drv driver ran with no IOMMU"
+            elif ! preset_boot_wait '\[PCI\] left out, because no IOMMU confines them: [1-9][0-9]* disk controller' 10; then
+                verdict="nobody was told that the disk was left out"
+            elif [ "$isa" = x86_64 ] && ! preset_boot_wait 'Turn on the IOMMU in the firmware setup \(Intel: VT-d; AMD: IOMMU or AMD-Vi\)' 10; then
+                verdict="nobody was told how to turn the IOMMU on"
+            else verdict=pass; fi
         fi
     elif { ! grep -qx 'CONFIG_CONSOLE_FIRST_USER=y' "$cfg" || preset_boot_first_user; } && preset_boot_wait "$prompt" "$limit"; then
         sleep 2
@@ -889,7 +900,7 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
     # The shell answers whether or not the services came up. One the kernel refused is a warning of its own (`not-started`).
     if [ "$verdict" = pass ] && [ -z "$sweep" ] && [ "$unit" = on ] && [ "${4:-}" != canary ]; then
         local service services=""
-        case "$preset" in desktop) services="PKGD.ELF" ;; server) services="PKGD.ELF SSHD.ELF" ;; esac
+        case "$preset" in desktop|ia|laptop) services="PKGD.ELF" ;; server) services="PKGD.ELF SSHD.ELF" ;; esac
         for service in $services; do
             preset_boot_wait "\[compmgr\] start $service tid=[1-9]" 60 || { verdict="$service did not start"; break; }
         done
@@ -903,8 +914,8 @@ preset_boot_row() { # preset_boot_row <preset> <riscv64|aarch64|x86_64> [acceler
         if ! ram_sweep_log "$log" "$markers" "$expected_ram" "$page_shift" "$refusal"; then verdict="RAM sweep assertions failed"; fi
     fi
     if [ -n "$disk" ] && [ "$unit" = on ] && [ "$verdict" = pass ]; then
-        if ! grep -aqF "[$drv_tag] completions by" "$log"; then verdict="the shell answered but the volume is not on $disk"
-        elif ! tr -d '\r\0' <"$log" | grep -aqE "^\[IOMMU\] [^ ]+ $drv: translating$"; then verdict="$drv is not translated by the IOMMU"; fi
+        if ! grep -aqF "$drv_said" "$log"; then verdict="the shell answered but the volume is not on $disk"
+        elif ! tr -d '\r\0' <"$log" | grep -aqE "^\[IOMMU\] [^ ]+ $drv: translating(,|$)"; then verdict="$drv is not translated by the IOMMU"; fi
     fi
     local wrong="booted under another accelerator than $accel"
     if [ "$verdict" = pass ] && [ "$isa" = aarch64 ] && ! grep -aq -- "-accel $accel " "$log"; then verdict="$wrong"; fi

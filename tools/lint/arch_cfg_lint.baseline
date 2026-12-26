@@ -128,7 +128,6 @@
 4	userspace/drivers/ina_drv/src/az.rs
 2	userspace/lib/linux_rt/src/lib.rs
 1	userspace/lib/quic/src/suite.rs
-5	userspace/lib/ualloc/src/native.rs
 5	userspace/services/infsrv/src/exec.rs
 1	userspace/services/infsrv/src/main.rs
 15	userspace/services/lxrt/src/main.rs

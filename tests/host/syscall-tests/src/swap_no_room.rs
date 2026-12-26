@@ -68,12 +68,7 @@ struct Scene {
 }
 
 impl Scene {
-    /// `None`: this cell has no swap.
-    fn new() -> Option<Scene> {
-        if !zpool::SWAP {
-            eprintln!("NOT RUN: MM_SWAP_BACKEND is off in this cell");
-            return None;
-        }
+    fn new() -> Scene {
         azos_crypto::entropy::mix(&[0x5a; 64], 512);
         let medium: &'static Medium = Box::leak(Box::new(Medium(std::sync::Mutex::new(vec![0; SLOTS * zpool::SEGMENT_BYTES]))));
         let sectors = (SLOTS * zpool::SEGMENT_BYTES / SECTOR) as u64;
@@ -108,7 +103,7 @@ impl Scene {
         assert!(pager::swap_segment(false), "the full segment goes out");
         assert_eq!(kept(), (1, 1));
         me.stored = stored;
-        Some(me)
+        me
     }
 
     fn va(&self, n: usize) -> usize {
@@ -151,8 +146,9 @@ fn kept() -> (usize, usize) {
 /// Canary `swap-fault-dies-when-full-canary`: the fault fails.
 #[test]
 fn fault_reads_page_with_no_room() {
+    host_needs!(zpool::SWAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y");
     let _g = serial();
-    let Some(mut s) = Scene::new() else { return };
+    let mut s = Scene::new();
     s.crowd();
     for n in 0..2 {
         s.reads(n);
@@ -223,8 +219,9 @@ fn read_as_area_leaves(s: &mut Scene, look: u32) {
 /// **Mutant** `swap-gone-area-loses-page`.
 #[test]
 fn page_outlives_its_area() {
+    host_needs!(zpool::SWAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y");
     let _g = serial();
-    let Some(mut s) = Scene::new() else { return };
+    let mut s = Scene::new();
     read_as_area_leaves(&mut s, 1);
     s.end();
 }
@@ -232,8 +229,9 @@ fn page_outlives_its_area() {
 /// The area goes after the fault saw it attached. **Mutant** `swap-closed-area-loses-page`.
 #[test]
 fn page_in_outlives_its_area() {
+    host_needs!(zpool::SWAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y");
     let _g = serial();
-    let Some(mut s) = Scene::new() else { return };
+    let mut s = Scene::new();
     read_as_area_leaves(&mut s, 2);
     s.end();
 }
@@ -241,8 +239,9 @@ fn page_in_outlives_its_area() {
 /// The same with no room for the segment, once the fault has turned to the page alone. **Mutant** `swap-late-read-loses-page`.
 #[test]
 fn lone_read_outlives_area() {
+    host_needs!(zpool::SWAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y");
     let _g = serial();
-    let Some(mut s) = Scene::new() else { return };
+    let mut s = Scene::new();
     s.crowd();
     read_as_area_leaves(&mut s, 3);
     s.end();
@@ -252,8 +251,9 @@ fn lone_read_outlives_area() {
 /// ones on swap read while the task could still use the disk. **Mutant** `rt-entry-reads-swap-late`.
 #[test]
 fn rt_entry_reads_swap_first() {
+    host_needs!(zpool::SWAP, "CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y");
     let _g = serial();
-    let Some(s) = Scene::new() else { return };
+    let s = Scene::new();
     azos_caps::cap_store::reset(ME);
     azos_sched::shim_bind_domain(ME, 1);
     let warrant = azos_ipc::endpoint::kernel_endpoint_cap(ME, azos_abi::cap::CapPerms::WRITE, azos_devif::key::TIME, 0)

@@ -1112,6 +1112,7 @@ host_job host_canary_row "io: shared writes need the position claim" fs-tests fd
 host_job host_canary_row "file: a reference without its generation canary" fs-tests file-no-gen-canary closed_file_reference_stays_stale
 host_job host_canary_row "file: the owner TID as authority canary" fs-tests file-tid-authority-canary moved_file_keeps_its_reference
 host_job host_canary_row "file: restamp into a full task canary" fs-tests file-restamp-quota-canary restamp_checks_both_ends
+host_job mutant_row "file: back to an ended owner canary" file-back-asks-nobody
 host_job host_canary_row "file: a read at an offset moves the cursor canary" fs-tests file-place-moves-cursor-canary placed_runs_leave_the_cursor
 host_job host_canary_row "file: an append handle rewrites canary" fs-tests file-append-rewrites-canary append_handles_only_add
 host_job host_canary_row "file: an append handle cuts its file canary" fs-tests file-append-rewrites-canary open_file_sets_its_size

@@ -311,7 +311,7 @@ calls = open(os.environ["CALLS"], "a")
 if goal == "defconfig":
     open(os.environ["KCONFIG_CONFIG"], "w").write("\n".join([
         f"CONFIG_PRESET_{args['PRESET'].upper()}=y", "CONFIG_USERLAND_NATIVE=y", "CONFIG_CONSOLE_PROGRAM_SH=y",
-        "CONFIG_CONSOLE_FIRST_USER=y", ""]))
+        "CONFIG_CONSOLE_FIRST_USER=y", *os.environ.get("CELL_LINES", "").splitlines(), ""]))
     sys.exit()
 if goal != "qemu":
     sys.exit()
@@ -341,6 +341,7 @@ def line():
     return out.decode()
 
 
+say(os.environ.get("EARLY_LINES", ""))
 say("[AzOS] press Ctrl+Alt+Del (or ^] on a serial line) to log in\n")
 while os.read(0, 1) not in (b"\x1d", b""):
     pass
@@ -353,6 +354,7 @@ for question in (("login: ", "passphrase: ") if "user" in files else
     print(question + line(), file=calls, flush=True)
 if "no-account" not in guest:
     files["user"] = "gate"
+say(os.environ.get("BOOT_LINES", ""))
 while True:
     say("gate@azos$ ")
     cmd = line()
@@ -366,6 +368,8 @@ while True:
         say("1 1 11\n" if files.get(cmd[10:]) or os.environ.get("GUEST") == "liar" else f"{cmd[10:]}: no such file\n")
     elif cmd.startswith("echo "):
         say(cmd[5:] + "\n")
+        if "one command" in guest:
+            break
     elif cmd.startswith("power "):
         say(f"[POWER] {cmd[6:]} by tid 9\n")
         if "unmarked" in guest:
@@ -478,6 +482,59 @@ class PresetRows(unittest.TestCase):
         _, out, calls = self.run_rows('USH_PRESET_DISK=nvme release_two_boots "a row" desktop x86 PASS kept '
                                       '"echo x" "x" "echo y" "y"')
         self.assertEqual(re.findall(r"^qemu keep=\d disk=(\S+)", calls, re.M), ["nvme", "nvme"], out)
+
+    SERVICES = "[compmgr] start PKGD.ELF tid=7\n[compmgr] settled started=1\n"
+
+    def disk_lines(self, disk):
+        """What the kernel prints of a disk it drives, and of its unit: the texts of its own source, so a row that waits for another is red."""
+        def printed(path, pattern):
+            return re.search(rf'kprintln!\("({pattern})"', (REPO / path).read_text())[1]
+        source, drv = {"nvme": ("nvme_boot.rs", "nvme"), "sata": ("ahci_boot.rs", "ahci")}[disk]
+        driven = printed(f"crates/drivers/block/src/{source}", r"[^\"]*completions by \{\}")
+        unit = printed("kernel/src/boot/dma.rs", r"\[IOMMU\] \{\} \{\}: translating\{\}")
+        return driven.replace("{}", "1") + "\n", unit.format("00:03.0", drv, "") + "\n"
+
+    def disk_row(self, boot, disk="nvme"):
+        call = "\n".join([*map(function, ("preset_cell_lines", "preset_boot_row", "preset_disk_row")), f"preset_disk_row ia x86_64 {disk}"])
+        return self.run_rows(call, "one command", RECOVERY_PROMPT_RE="robot> ", PRESET_BOOT_LIMIT="60", PRESET_BOOT_ALL="0", BOOT_LINES=boot,
+                             CELL_LINES="CONFIG_DRV_NVME=y\nCONFIG_DRV_AHCI=y\nCONFIG_DMA_MASTER_NEEDS_IOMMU=y")
+
+    def test_the_disk_row_of_ia_is_run_on_each_bus(self):
+        for disk in ("nvme", "sata"):
+            driven, unit = self.disk_lines(disk)
+            # riscv64 says more on the same line.
+            for unit in (unit, unit.replace("\n", ", its messages raise its own interrupts only\n")):
+                with self.subTest(disk=disk, unit=unit):
+                    verdicts, out, calls = self.disk_row(driven + unit + self.SERVICES, disk)
+                    self.assertEqual(verdicts, ["PASS"], out)
+                    self.assertEqual(re.findall(r"^qemu keep=\d disk=(\S+)", calls, re.M), [disk])
+
+    def test_the_disk_row_of_ia_reads_its_unit_and_its_services(self):
+        driven, unit = self.disk_lines("nvme")
+        for boot, why in ((driven + self.SERVICES, "nvme is not translated by the IOMMU"),
+                          (unit + self.SERVICES, "the volume is not on nvme"),
+                          (driven + unit, "PKGD.ELF did not start")):
+            with self.subTest(why=why):
+                verdicts, out, _ = self.disk_row(boot)
+                self.assertEqual(verdicts, ["FAIL"], out)
+                self.assertIn(why, out)
+
+    def test_the_disk_row_with_no_unit_reads_what_the_person_is_told(self):
+        pci = (REPO / "kernel/src/boot/pci.rs").read_text()
+        said = re.search(r'kwarn!\("(\[PCI\] left out, [^"]*)"', pci)[1].replace("{}", "1", 1).replace("{}", "0")
+        refused = re.search(r'kprintln!\("(\[PCI\] \{\} not probed: no IOMMU unit [^"]*)"', pci)[1].replace("{}", "00:03.0")
+        advice = re.search(r'"(Turn on the IOMMU [^"]*)"', (REPO / "crates/drivers/pci/src/left_out.rs").read_text())[1]
+        driven, _ = self.disk_lines("nvme")
+        call = "\n".join([*map(function, ("preset_cell_lines", "preset_boot_row", "preset_disk_row")), "preset_disk_row desktop x86_64 nvme off"])
+        for lines, verdict, why in (((refused, said, "[PCI] " + advice), "PASS", ""),
+                                    ((refused, "[PCI] " + advice), "FAIL", "nobody was told that the disk was left out"),
+                                    ((refused, said), "FAIL", "nobody was told how to turn the IOMMU on"),
+                                    ((refused, said, "[PCI] " + advice, driven), "FAIL", "the nvme driver ran with no IOMMU")):
+            with self.subTest(why=why):
+                verdicts, out, _ = self.run_rows(call, RECOVERY_PROMPT_RE="robot> ", PRESET_BOOT_LIMIT="60", EARLY_LINES="\n".join(lines) + "\n",
+                                                 CELL_LINES="CONFIG_DRV_NVME=y\nCONFIG_DMA_MASTER_NEEDS_IOMMU=y")
+                self.assertEqual(verdicts, [verdict], out)
+                self.assertIn(why, out)
 
     def test_each_boot_of_a_preset_takes_a_free_ssh_port(self):
         boots = {"a shell row": 'USH_PRESET=desktop ushell_row "a row" x86 - PASS "echo x" 60 x',

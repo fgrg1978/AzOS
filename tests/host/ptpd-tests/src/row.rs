@@ -13,10 +13,11 @@ fn the_daemon_row_writes_clock_and_reads_the_clock_view() {
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_PTPD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::PTPD_ROW, "a row exactly when Kconfig PTPD");
-    let Some(row) = row else {
+    if row.is_none() {
         assert_eq!(t.clock().ptp_domain, None, "no daemon, no PTP domain declared");
-        return;
-    };
+    }
+    host_needs!(azos_topology::builder::PTPD_ROW, "CONFIG_PTPD=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     let nic = match (azos_limits::PTPD_NIC_PATH, azos_limits::PTPD_NIC_QUEUE) {
         ("", 0) => None,

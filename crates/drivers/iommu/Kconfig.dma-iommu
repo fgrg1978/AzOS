@@ -107,7 +107,8 @@ config DMA_MASTER_NEEDS_IOMMU
       function is probed (`[PCI] <bdf> not probed: no IOMMU unit confines
       its DMA`) and every endpoint loses bus mastering before the drivers
       bind, so a PC whose firmware hides its IOMMU boots without its PCI
-      disks and NICs rather than with devices that reach all of RAM. Behind
+      disks and NICs rather than with devices that reach all of RAM, and
+      says so with the firmware setting to turn on. Behind
       a unit nothing changes (IOMMU_BYPASS included: the unit is driven, in
       pass-through, by that explicit choice). On by default in the desktop, laptop, server
       and ia presets, in every security posture; off on a board whose SoC has
@@ -217,13 +218,15 @@ config IOMMU_VTD
     depends on DRV_PCI && ARCH_X86_64
     help
       Kernel feature `iommu-vtd` (crates/drivers/iommu/src/vtd.rs). The
-      remapping unit's registers are found in the ACPI DMAR table (the first
-      DRHD that covers PCI segment 0), brought up in legacy mode with
-      register-based invalidation and polled fault recording; the functions
-      get their domains as with IOMMU_RISCV. A unit without the pass-through
-      type opens a function through a table that maps memory to itself; a
-      build that fails closed opens none. Without a DMAR the kernel runs
-      without it (and tries IOMMU_AMDVI). n: no VT-d unit is driven.
+      remapping units of PCI segment 0 are found in the ACPI DMAR table (one
+      per DRHD), each brought up in legacy mode with register-based
+      invalidation and polled fault recording; the functions get their
+      domains as with IOMMU_RISCV, from the unit whose scope names them. A
+      function no running unit covers does not master the bus. A unit without
+      the pass-through type opens a function through a table that maps memory
+      to itself; a build that fails closed opens none. Without a DMAR the
+      kernel runs without it (and tries IOMMU_AMDVI). n: no VT-d unit is
+      driven.
 
 config IOMMU_AMDVI
     # cargo-feature: iommu-amdvi
@@ -232,8 +235,8 @@ config IOMMU_AMDVI
     depends on DRV_PCI && ARCH_X86_64
     help
       Kernel feature `iommu-amdvi` (crates/drivers/iommu/src/amdvi.rs). The
-      unit's registers are found in the ACPI IVRS table (the first IVHD
-      block), brought up with a flat device table, every entry of which
+      units of PCI segment 0 are found in the ACPI IVRS table (one per IVHD
+      block), each brought up with a flat device table, every entry of which
       blocks until its function is placed (a non-zero Mode over an empty
       root page, no permission), and polled command buffer and
       event log; the functions get their domains as with IOMMU_RISCV. QEMU

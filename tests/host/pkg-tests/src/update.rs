@@ -213,6 +213,50 @@ fn without_a_boot_record_there_is_nowhere_to_stage() {
     assert!(r.vol.borrow().caps.is_empty());
 }
 
+/// A set goes opposite the slot that runs, and nowhere while the record names another one: a trial rolled back before its
+/// restart runs B, and A is the way back. A device that cannot say which slot runs stages nothing.
+/// **Mutant** `stage-running-unasked`: red.
+#[test]
+fn staging_spares_the_running_set() {
+    for (slots, running, why) in [
+        ((0, 0), Some(1), "update slot"),
+        ((1, 1), Some(0), "update slot"),
+        ((0, 0), Some(2), "update slot"),
+        ((0, 0), None, "update boot slot not reported"),
+    ] {
+        let mut r = rig();
+        {
+            let mut v = r.vol.borrow_mut();
+            v.slots = Some(slots);
+            v.running = Some(running);
+            for set in ["A", "B"] {
+                v.files.insert(format!("/fat/PKG/SYS_{set}/GPIO.ELF").into_bytes(), vec![1]);
+            }
+        }
+        let before = r.vol.borrow().files.clone();
+        let (cap, len) = r.put(1, &good(5));
+        assert_eq!(step_name(r.service().update(cap, len)[0]), why, "{slots:?}, {running:?} runs");
+        let mut after = r.vol.borrow().files.clone();
+        assert!(after.remove(&b"/fat/PKG/JOURNAL.BIN"[..]).is_some(), "on record");
+        assert_eq!(after, before);
+    }
+}
+
+/// The record names the slot after the stage chose it: its set stays whole, and the update is refused.
+#[test]
+fn staging_spares_a_set_just_chosen() {
+    let mut r = rig();
+    let (cap, len) = r.put(1, &good(5));
+    assert_eq!(r.service().update(cap, len)[0], 0);
+    let sets = |r: &Rig| r.vol.borrow().files.iter().filter(|(k, _)| k.starts_with(b"/fat/PKG/SYS_")).map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>();
+    let chosen = sets(&r);
+    r.vol.borrow_mut().running = Some(Some(0));
+    r.vol.borrow_mut().slots_later = Some((1, 0));
+    let (cap, len) = r.put(2, &good(6));
+    assert_eq!(step_name(r.service().update(cap, len)[0]), "update slot");
+    assert_eq!(sets(&r), chosen);
+}
+
 #[test]
 fn an_update_the_journal_cannot_record_is_withdrawn() {
     let mut r = rig();

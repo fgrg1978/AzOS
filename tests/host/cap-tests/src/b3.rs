@@ -652,6 +652,30 @@ fn moved_quota_leaves_none_behind() {
     assert_eq!(t.charge_use(h), Ok(()), "a move that was not made lost the count");
 }
 
+/// **A revoke takes the counts along whole**: a use that takes no lock and comes before the slot is cleared finds none left, and the
+/// renewed capability has what there was, once.
+///
+/// **Canary (mutant `revoke-gives-uses-back`).** The use passes, and the renewed capability has the count back.
+#[test]
+fn revoked_quota_counts_once() {
+    let _g = wguard();
+    let srv = wtask(WARRANT_SLOT0);
+    let w = Warrant { caveats: cav(&[(caveat::QUOTA, crate::cap::quota::count(1).unwrap())]), ..Warrant::ROOT };
+    let h = cap_store::with_table(srv.tid, |t| t.grant_warranted(ty::PORT, CapPerms::RW_DELEGATE, 3, CapExt::NONE, w))
+        .unwrap()
+        .unwrap();
+    let during = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let (seen, tid) = (during.clone(), srv.tid);
+    crate::cap::between_loads::set_held(move || {
+        *seen.lock().unwrap() = Some(cap_store::get(tid, Cap::<Port>::from_raw(h), CapPerms::READ));
+    });
+    let new = Cap::<Port>::from_raw(cap_store::revoke_derived(srv.tid, h).expect("renewed"));
+    assert!(crate::cap::between_loads::ran_held());
+    assert_eq!(during.lock().unwrap().take(), Some(Err(CapError::Revoked)), "the count is on its way");
+    assert_eq!(cap_store::get(srv.tid, new, CapPerms::READ), Ok(3), "the one use there was");
+    assert_eq!(cap_store::get(srv.tid, new, CapPerms::READ), Err(CapError::Revoked));
+}
+
 /// **A call's quota is charged under the table's lock**, so a free of the
 /// slot cannot reuse its caveat block between the look and the take and have
 /// another capability pay.

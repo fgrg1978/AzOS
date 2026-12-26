@@ -110,9 +110,7 @@ fn a_leaf_the_slot_does_not_name_is_left_alone() {
 
 #[test]
 fn a_compressed_page_comes_back_from_its_slot() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x3c; 64], 512);
     let pt = space();
@@ -151,9 +149,7 @@ fn note_payers() {
 /// Mutant `restore-names-old-payer`.
 #[test]
 fn stored_pages_follow_join() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     note_payers();
     azos_crypto::entropy::mix(&[0x3c; 64], 512);
@@ -192,9 +188,7 @@ fn stored_pages_follow_join() {
 /// exit gives back, so the storm gives nothing.
 #[test]
 fn storm_and_exit_share_bill() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     note_payers();
     azos_crypto::entropy::mix(&[0x3c; 64], 512);
@@ -355,9 +349,7 @@ fn the_reclaimer_takes_no_page_of_a_parent_until_its_fork_is_cloned() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_page_compressed_at_the_fork_is_the_childs_though_a_sibling_restores_it() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x4b; 64], 512);
     let pt = space();
@@ -496,9 +488,7 @@ fn fork_at_install() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_restore_begun_before_the_fork_does_not_install_during_it() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x2d; 64], 512);
     let pt = space();
@@ -572,9 +562,7 @@ fn a_restore_begun_before_the_fork_does_not_install_during_it() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_kernel_copy_waits_out_a_fork_hold() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x6e; 64], 512);
     let pt = space();

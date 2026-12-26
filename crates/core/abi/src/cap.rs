@@ -367,13 +367,16 @@ pub const SHM_INSPECT_CLOCK: u32 = 0x5354_000C;
 /// [`SHM_INSPECT_NAMES`] for this device's identity and counters (`inspect.device`): the device id,
 /// the topology counter floor and the boot count.
 pub const SHM_INSPECT_DEVICE: u32 = 0x5354_0010;
+/// [`SHM_INSPECT_NAMES`] for what a person is asked about a USB device (`inspect.usb`): what it can do, where it is, and its
+/// numbers and the names it gives itself, which the public tree leaves out.
+pub const SHM_INSPECT_USB: u32 = 0x5354_001E;
 
 /// Does `key` name an introspection region: one the kernel writes as aligned 64-bit words alone (`crates/core/inspect`)?
 pub const fn is_inspect_key(key: u32) -> bool {
     matches!(
         key,
         SHM_INSPECT_PUBLIC | SHM_INSPECT_ADMIN | SHM_INSPECT_NAMES | SHM_INSPECT_RPC | SHM_INSPECT_MCP | SHM_INSPECT_COMPONENTS
-            | SHM_INSPECT_LOGINS | SHM_INSPECT_CLOCK | SHM_INSPECT_DEVICE
+            | SHM_INSPECT_LOGINS | SHM_INSPECT_CLOCK | SHM_INSPECT_DEVICE | SHM_INSPECT_USB
     )
 }
 
@@ -386,7 +389,7 @@ const _: () = {
         SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INPUT_EVENTS, SHM_CONSOLE_SCREEN, SHM_KLOG_RING,
         SHM_INPUT_FOCUS, SHM_KLOG_ACK, SHM_KLOG_SEC, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
         SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_FS_SHARE, SHM_USB_CLASS, SHM_KLOG_TEL,
-        SHM_ACPI_TABLES, SHM_ACPI_ANSWERS,
+        SHM_ACPI_TABLES, SHM_ACPI_ANSWERS, SHM_INSPECT_USB,
     ];
     let mut i = 0;
     while i < keys.len() {

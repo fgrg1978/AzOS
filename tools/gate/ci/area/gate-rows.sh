@@ -1153,3 +1153,59 @@ pkgup_volume() { # <isa> <disk> <work>
       && pkgup_tool tools/image/make_parted_disk.py --gpt --packages "$part" "$work/pkg.azvol" "$ROW_DIR/fat.img" "$disk" || return 1
     rm -f "${ROW_DIR:?}/fat.img" "${work:?}/pkg.azvol"
 }
+
+# The gate's one TPM state, made once a run: swtpm's first start gives a state its seeds, and every TPM row starts from a
+# copy of this one, so no row has another's leftovers or keys of its own. 1 = none, the reason in TPM_WHY. TPM_EK_NAME is
+# the SHA-256 of its endorsement key's public area (KEYSTORE_TPM_EK_NAME).
+tpm_state_new() { # tpm_state_new <state dir>: a fresh copy there, over whatever it held
+    local dir="$1" base="$CI_LOG_ABS/par/tpm-state" pid i=0
+    if mkdir "$base" 2>/dev/null; then
+        mkdir "$base/state"
+        swtpm socket --tpm2 --tpmstate dir="$base/state" --server type=unixio,path="$base/data" --flags not-need-init >"$base/swtpm.log" 2>&1 &
+        pid=$!
+        while [ ! -S "$base/data" ] && [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+        python3 "$REPO_ROOT/tests/host/tpm-tests/swtpm_ek_name.py" "$base/data" >"$base/ek" 2>"$base/why"
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        : >"$base/done"
+    fi
+    i=0
+    while [ ! -e "$base/done" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 0.5; done
+    TPM_EK_NAME="$(cat "$base/ek" 2>/dev/null)"
+    if [ "${#TPM_EK_NAME}" != 64 ] || [ ! -s "$base/state/tpm2-00.permall" ]; then
+        TPM_WHY="the gate has no saved TPM state: $(sed -n '$p' "$base/why" 2>/dev/null)"; return 1
+    fi
+    rm -rf "${dir:?}"
+    mkdir -p "$dir" && cp "$base/state/tpm2-00.permall" "$dir/" || { TPM_WHY="no copy of the gate's TPM state in $dir"; return 1; }
+}
+
+# swtpm behind a QEMU TPM row, its I/O logged at level 20 for the bus tap. Sets TPM_SWTPM_PID; 1 = not up, the reason in TPM_WHY.
+tpm_swtpm_start() { # tpm_swtpm_start <state dir of tpm_state_new> <bus log>
+    local dir="$1" bus="$2" i=0
+    [ -s "$dir/tpm2-00.permall" ] || { TPM_WHY="$dir holds no TPM state"; return 1; }
+    rm -f "${bus:?}" "${dir:?}/sock"
+    swtpm socket --tpm2 --tpmstate dir="$dir" --ctrl type=unixio,path="$dir/sock" --terminate \
+        --log file="$bus",level=20 >"$dir/swtpm.log" 2>&1 &
+    TPM_SWTPM_PID=$!
+    while [ ! -S "$dir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$TPM_SWTPM_PID" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+    [ -S "$dir/sock" ] && return 0
+    tpm_swtpm_down
+    TPM_WHY="swtpm did not open its socket: $(sed -n 1p "$dir/swtpm.log")"; return 1
+}
+
+# tpm_swtpm_start, its failure counted against the row.
+tpm_swtpm_up() {
+    tpm_swtpm_start "$@" && return 0
+    bad; echo "      $TPM_WHY"; return 1
+}
+tpm_swtpm_down() { kill "$TPM_SWTPM_PID" 2>/dev/null; wait "$TPM_SWTPM_PID" 2>/dev/null; }
+
+# The bus tap (tests/host/tpm-tests/swtpm_bus.py): every root transfer that crossed between QEMU and swtpm went under
+# a salted, encrypting session. `read`: at least one such root read too. `idle`: a boot that may send no command at all.
+# Prints why not; nothing when clean.
+tpm_bus_verdict() { # tpm_bus_verdict <bus log> [read|idle]
+    local out
+    local -a flags=(--no-root-read)
+    case "${2:-}" in read) flags=() ;; idle) flags+=(--idle-ok) ;; esac
+    out="$(python3 "$REPO_ROOT/tests/host/tpm-tests/swtpm_bus.py" "$1" ${flags[@]+"${flags[@]}"} 2>&1)" && return 0
+    echo "bus tap: $out (bus log kept: $1)"
+}

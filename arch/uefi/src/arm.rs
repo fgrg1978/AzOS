@@ -262,6 +262,7 @@ pub fn tree<M: PhysMem>(m: &Machine<'_, M>, out: &mut [u8]) -> Result<(usize, Ga
     if conduit.is_none() {
         gaps.add(b"psci");
     }
+    tables.tpm(&mut gaps);
 
     let mut fdt = Fdt::new(out);
     let f = &mut fdt;

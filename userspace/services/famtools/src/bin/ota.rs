@@ -51,6 +51,8 @@ fn run() -> i32 {
                 put_num(Role::Out, false, boots as u64);
                 put(Role::Out, b" bad-mask ");
                 put_num(Role::Out, false, bad as u64);
+                put(Role::Out, b" running ");
+                put(Role::Out, sys::families::ota_status_running(w).map_or(&b"?"[..], slot));
                 put(Role::Out, b"\n");
             }
             Err(code) => return refused(b"ota", name, code),

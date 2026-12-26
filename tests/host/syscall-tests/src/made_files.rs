@@ -78,9 +78,7 @@ fn file_falls_with_its_folder() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let lent = sub(page, fat, b"A\0", DirRights::VIEW) as u64;
     let deeper = sub(page, lent, b"B\0", DirRights::VIEW) as u64;
@@ -104,9 +102,7 @@ fn file_copy_has_its_descriptor() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let read = u64::from(CapPerms::READ.bits());
     let copy = |h: i64, rights| crate::caps::sys_cap_derive(h as u64, rights, 0, 0, 0);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
@@ -140,9 +136,7 @@ fn lapsed_file_copy_closes() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     azos_caps::cap::set_clock(|| 1);
     let f = open(page, grant(PARENT, "/fat", DirRights::ALL), b"X.TXT\0");
     let copy = crate::caps::sys_cap_derive(f as u64, u64::from(CapPerms::READ.bits()), 0, 1 << 62, 0);
@@ -163,9 +157,7 @@ fn too_deep_is_not_full() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let mut d = grant(PARENT, "/fat", DirRights::ALL);
     for _ in 0..azos_caps::cap::WARRANT_DEPTH_MAX {
         let next = sub(page, d, b"A\0", DirRights::VIEW);
@@ -182,9 +174,7 @@ fn closed_folder_leaves_its_files() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let d = sub(page, fat, b"A\0", DirRights::VIEW) as u64;
     let f = open(page, d, b"X.TXT\0");
@@ -203,9 +193,7 @@ fn detaching_asks_to_lend() {
     let _g = serial();
     let _u = Uninstall;
     let (page, _e) = shelf();
-    if !ON || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(ON && azos_caps::cap::SLOT_EXT, "CONFIG_FS_SUBDIR_CAPS=y+CONFIG_CAP_SLOT_EXT=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let detached = OpenFlags::READ | OpenFlags::DETACHED;
     let kept = sub(page, fat, b"A\0", DirRights::VIEW) as u64;

@@ -1141,6 +1141,24 @@ fn how(top: Key) -> Option<domain::Withdrawal> {
     domain::withdrawal(top).map(|(how, _)| how)
 }
 
+/// **A Domain keeps no table once its last member closed it**, though it still has that member; the next one in its place does.
+///
+/// **Canary (mutant `closed-domain-keeps-table`).** A capability is handed to a task that already gave back all it held.
+#[test]
+fn closed_domain_keeps_no_table() {
+    let _s = serial();
+    let key = domain::create().unwrap();
+    assert!(domain::keeps_table(key) && !domain::keeps_table(NONE));
+    domain::close_out(key);
+    assert_eq!((domain::live(key), domain::keeps_table(key)), (1, false));
+    free_all(key);
+    assert!(!domain::keeps_table(key));
+    let taken: Vec<Key> = std::iter::from_fn(domain::create).collect();
+    let heir = taken.iter().copied().find(|&k| domain::index(k) == domain::index(key)).expect("every place is taken again");
+    assert!(domain::keeps_table(heir) && !domain::keeps_table(key));
+    taken.into_iter().for_each(free_all);
+}
+
 /// Give the order, and the names of orders that are no more with the ones they go by.
 fn order(top: Key, subtree: bool) -> Vec<(Key, Key)> {
     let mut met = Vec::new();

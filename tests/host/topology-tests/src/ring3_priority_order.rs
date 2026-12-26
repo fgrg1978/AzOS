@@ -84,9 +84,7 @@ fn mlsrv_outranks_the_autorun_row() {
 #[test]
 fn the_session_s_servers_outrank_it() {
     let t = default_minimal();
-    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
     let sh = prio(&t, TASK_SH_IMAGE);
     assert_eq!(sh, SH_PRIORITY);
     // What the shell calls (its `term` import) and what delivers its input.

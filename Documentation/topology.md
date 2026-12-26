@@ -58,6 +58,8 @@ DTB parser's 4 MiB total-size limit:
 - MAC addresses: at most one six-byte address per signed network device;
   only valid unicast addresses, with no device discovery from firmware.
 - Boot disk: `azos,boot-disk` of `/chosen`, 28 bytes read by one decoder; it names a partition and grants nothing.
+- A TPM of the ACPI tables: the name `tpm` in `azos,missing` of `/chosen`, and no other name there. The TPM is not used, and
+  the kernel takes it for one that does not work; a TPM node of the image's tree goes before it.
 - Seeds: `rng-seed` and `kaslr-seed` only, bounded by 64 bytes and eight bytes respectively; copied once, then erased.
 
 Kconfig `DTB_SOURCE` is what the kernel does. With `DTB_FROM_IMAGE` it runs on the tree of `DTB_IMAGE_FILE`, which is part of

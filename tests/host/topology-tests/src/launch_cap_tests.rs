@@ -184,10 +184,11 @@ fn ext4d_holds_its_partition_endpoint_and_region_and_nothing_else() {
     let row = topo.find_task(&MaybeStr::from_bytes(b"EXT4D.ELF"));
     assert_eq!(row.is_some(), azos_topology::builder::EXT4D_ROW);
     let vols: Vec<_> = topo.volumes().iter().filter(|v| v.format == azos_topology::VolumeFormat::Ext4).collect();
-    let Some(row) = row else {
+    if row.is_none() {
         assert!(vols.is_empty(), "an ext4 row without its server");
-        return;
-    };
+    }
+    host_needs!(azos_topology::builder::EXT4D_ROW, "CONFIG_FS_EXT4_RING3=y");
+    let row = row.expect("the row the option adds");
     assert_eq!(vols.len(), 1);
     let vol = vols[0];
     assert!(vol.read_only && !vol.aead && vol.verity_root.is_none());
@@ -323,19 +324,19 @@ fn the_terminal_endpoint_has_one_server_termd_and_one_caller_the_shell() {
     // Its endpoint, and the two kernel-owned regions it turns into keys and
     // a mouse: nothing else.
     // Where a USB device may wait for an administrator, also what the device says it is, to read only.
-    let public = MaybeStr::from_bytes(b"inspect.public");
+    let names = MaybeStr::from_bytes(b"inspect.usb");
     assert!(
         topo.caps_of(termd).iter().all(|c| c.kind == CapKind::Endpoint
             || (c.kind == CapKind::MemObj
                 && (c.target == MaybeStr::from_bytes(b"input.events") || c.target == MaybeStr::from_bytes(b"console.screen"))
                 && c.perms == CapPerms::READ.union(CapPerms::WRITE).union(CapPerms::MAP)
                 && !c.transfer)
-            || (c.kind == CapKind::MemObj && c.target == public && c.perms == CapPerms::READ.union(CapPerms::MAP) && !c.transfer)),
+            || (c.kind == CapKind::MemObj && c.target == names && c.perms == CapPerms::READ.union(CapPerms::MAP) && !c.transfer)),
         "the terminal server holds its endpoint and the input regions, read-write and not transferable"
     );
-    let asks = topo.caps_of(termd).iter().filter(|c| c.target == public).count();
-    assert_eq!(asks, azos_topology::builder::TERM_ASKS_USB as usize, "the public tree only where it asks about USB devices");
-    let regions = topo.caps_of(termd).iter().filter(|c| c.kind == CapKind::MemObj && c.target != public).count();
+    let asks = topo.caps_of(termd).iter().filter(|c| c.target == names).count();
+    assert_eq!(asks, azos_topology::builder::TERM_ASKS_USB as usize, "the USB view only where it asks about USB devices");
+    let regions = topo.caps_of(termd).iter().filter(|c| c.kind == CapKind::MemObj && c.target != names).count();
     assert_eq!(
         regions,
         azos_topology::builder::TERM_INPUT_RING as usize + (azos_topology::builder::TERM_INPUT_RING && azos_topology::builder::TERM_SCREEN_REGION) as usize,
@@ -554,15 +555,18 @@ fn the_ported_tools_hold_the_read_only_root_and_entropy_only() {
     }
 }
 
-/// A command from uutils that opens no file holds the allocator's key and no folder, and none can be lent to it; the image that
-/// holds `cat` reads and changes nothing. The volume carries one shape of them.
+/// A command from uutils holds the allocator's key and no folder: the one that opens files reads only what it is lent, and a
+/// command that opens none can be lent nothing. The volume carries one shape of them.
 ///
-/// **Canary.** `reads_files: true` in `commands::text`: red, naming `TRUE.ELF`.
+/// **Canary.** `reads_files: true` in `commands::text`: red, naming `TRUE.ELF`. `uutils-root-canary`: red, `CAT.ELF` names a file.
 #[test]
 fn commands_hold_what_they_read() {
     use azos_topology::builder::COMMANDS;
     let topo = default_minimal();
     let (mut each, mut one) = (0, 0);
+    for c in &COMMANDS {
+        assert!(c.caps().iter().all(|g| g.kind != CapKind::Node), "{}: a folder of its own, whatever the volume carries", String::from_utf8_lossy(c.image));
+    }
     for c in &COMMANDS {
         let name = String::from_utf8_lossy(c.image);
         assert_eq!(c.reads_files, matches!(c.image, b"CAT.ELF" | b"UUTILS.ELF"), "{name}");
@@ -572,12 +576,7 @@ fn commands_hold_what_they_read() {
         if c.image == b"UUTILS.ELF" { one += 1 } else { each += 1 }
         let held = topo.caps_of(row);
         assert!(held.iter().any(|c| c.kind == CapKind::Endpoint && c.perms == CapPerms::READ && c.target.as_bytes() == b"entropy"));
-        if c.reads_files {
-            assert_eq!(held.len(), 2, "{name} holds more than the root and the key");
-            assert!(held.iter().all(|c| !c.dir_rights().is_some_and(|r| r.changes())), "{name} may change a file");
-        } else {
-            assert_eq!(held.len(), 1, "{name} names a file");
-        }
+        assert_eq!(held.len(), 1, "{name} names a file");
         assert_eq!(row.receives_dir, c.reads_files && azos_limits::FS_SUBDIR_CAPS, "{name}: a folder to work in");
     }
     assert_eq!((each, one), match (azos_limits::USERSPACE_COREUTIL, azos_limits::USERSPACE_UUTILS) {
@@ -679,9 +678,6 @@ fn the_tool_image_holds_the_introspection_regions_after_the_task_view() {
         } else if azos_limits::INSPECT && (t.name.as_bytes() == b"autorun"
             || [b"RNGDRV.ELF".as_slice(), b"RTCDRV.ELF", b"MEMPRESS.ELF"].contains(&t.name.as_bytes())) {
             assert_eq!((held(public), held(admin)), (1, 0), "row {i} public region");
-        } else if (t.name.as_bytes() == b"TERMD.ELF" && azos_topology::builder::TERM_ASKS_USB)
-            || (t.name.as_bytes() == b"SSHD.ELF" && azos_topology::builder::SSH_ASKS_USB) {
-            assert_eq!((held(public), held(admin)), (1, 0), "row {i} lists the USB devices that wait");
         } else {
             assert_eq!(held(public) + held(admin), 0, "row {i} holds an introspection region");
         }

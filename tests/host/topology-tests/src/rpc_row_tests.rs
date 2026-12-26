@@ -18,9 +18,7 @@ use azos_topology::{default_minimal, PROXY_PREFIX, RPC_IMAGE};
 fn the_rpc_server_row_serves_a_proxy_and_lends_decisions() {
     let t = default_minimal();
     assert_eq!(t.admission_check(), Ok(()));
-    if crate::optional_row(&t, RPC_IMAGE, azos_limits::USERSPACE_RPCSRV).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, RPC_IMAGE, azos_limits::USERSPACE_RPCSRV).is_some(), "CONFIG_USERSPACE_RPCSRV=y");
     let ri = t.tasks().iter().position(|r| r.name.as_bytes() == RPC_IMAGE).expect("an RPCSRV.ELF row");
     let row = &t.tasks()[ri];
     let caps = t.caps_of(row);

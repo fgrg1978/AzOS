@@ -564,6 +564,60 @@ fn ended_task_keeps_no_clearance() {
     assert!(!query.admits(&PUBLIC), "a retry of its name query");
 }
 
+/// A message that carries a socket is refused while its sender ends: the sender's sweep is past when the socket comes back. The next task with its number does
+/// not get it, no number names it, and it is closed before another socket is made. A receiver that has ended takes none.
+/// Mutants `socket-back-to-ended-owner`, `orphan-socket-stays-open`, `socket-moved-to-ended-task`.
+#[test]
+fn ended_sender_gets_no_socket_back() {
+    const PORT: u16 = 7745;
+    let _s = begin(0);
+    let make = || {
+        let fd = socket::socket_create_owned(azos_abi::net::SocketKind::UDP4, TASK);
+        (fd, socket::socket_bind(fd, &SockAddr::v4([0; 4], PORT)))
+    };
+    let (fd, bound) = make();
+    assert_eq!(bound, 0);
+    end(GUEST);
+    assert_eq!(socket::socket_move_owner(fd, TASK, GUEST), socket::OwnerMove::Ended);
+    assert_eq!(socket::socket_owner(fd), Some(TASK), "a refused move took it");
+
+    end(0);
+    assert_eq!(socket::socket_move_owner(fd, TASK, GUEST), socket::OwnerMove::Moved);
+    end(TASK);
+    socket::socket_release_all(TASK);
+    assert!(socket::socket_give_back(fd, GUEST, TASK));
+    assert_eq!((sockets_of(TASK), sockets_of(GUEST), socket::socket_live(fd)), (0, 0, false));
+    end(0);
+    let (new, bound) = make();
+    assert_eq!((sockets_of(TASK), bound), (1, 0), "the port is still the ended task's");
+    socket::socket_close(new);
+}
+
+/// The gate runs with no lock held. The socket goes to another task and comes back while its owner is asked: what the gate said of the owner's number then is
+/// no clearance for whoever has it now.
+/// Mutant `clearance-kept-by-number`: nobody is asked again.
+#[test]
+fn moved_and_back_asks_again() {
+    fn there_and_back(owner: u32, class: DestClass, dest: u32, port: u16) -> bool {
+        let fd = MOVED.swap(-1, std::sync::atomic::Ordering::Relaxed);
+        if fd >= 0 {
+            assert_eq!(socket::socket_move_owner(fd, TASK, GUEST), socket::OwnerMove::Moved);
+            assert_eq!(socket::socket_move_owner(fd, GUEST, TASK), socket::OwnerMove::Moved);
+        }
+        gate(owner, class, dest, port)
+    }
+    let _s = begin(0);
+    socket::set_egress_gate(there_and_back);
+    let fd = udp_sock(TASK);
+    MOVED.store(fd, std::sync::atomic::Ordering::Relaxed);
+    for turn in 1..=2 {
+        assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), 1);
+        assert_eq!(asked(), turn);
+    }
+    assert_eq!(socket::socket_sendto(fd, b"x", &to(PRIVATE, 53)), 1);
+    assert_eq!(asked(), 2, "control: cleared, asked no more");
+}
+
 /// A task ends with a datagram waiting for ARP and a stream not acknowledged. Its number is given again. What was on its way leaves, and the new task is asked about none of it, holds none of it and cannot be named by the old numbers.
 /// Mutant `socket-outlives-owner`: the sockets are the new task's.
 #[test]

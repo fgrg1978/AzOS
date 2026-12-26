@@ -74,7 +74,7 @@ views_row() { # <label> <isa: rv|arm> <features> <held|canary|stale>
     fails="$(grep -a "\[ABITEST\]  FAIL  views: " "$log" | tr -d '\r')"
     if [ "$want" = held ]; then
         if names="$(python3 "$REPO_ROOT/tools/gate/abitest_names.py" \
-                "$REPO_ROOT/userspace/tests/abitest/src/memory.rs" "views: " "$log" 15 2>&1)" \
+                "$REPO_ROOT/userspace/tests/abitest/src/memory.rs" "views: " "$log" 16 2>&1)" \
            && [ "${views:-x}" = 0 ] && [ -z "$fails" ]; then
             ok; rm -f "$log"; return
         fi
@@ -267,6 +267,7 @@ host_job host_canary_row "decisions: resolve per task canary" decisions-tests ca
 gate_rows_inspect_decision_counts_admin_only_canary() {
 # A dropped record: the counts by rule go on past it, and it is counted by ring.
 host_job mutant_row "records: early region without its header canary" records-early-header-lost
+host_job mutant_row "inspect: the USB view under another target canary" usb-view-under-device-target
 host_job mutant_row "inspect: dropped decision waits canary" inspect-dropped-decision-waits
 host_job mutant_row "inspect: dropped records count canary" inspect-dropped-records-halved
 # Every Domain's decision counts are in the admin region only
@@ -781,12 +782,12 @@ gate_rows_ktest_cap_generation_canary_rv() {
     par "ktest cap generation canary (rv)" ktest_row "ktest cap generation canary (rv)" rv "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (rv)" ktest_row "ktest cap full record canary (rv)" rv "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest stack restart canary (rv)" ktest_row "ktest stack restart canary (rv)" rv "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
-    par "ktest exec grant canary (rv)" ktest_row "ktest exec grant canary (rv)" rv "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest exec grant canary (rv)" ktest_row "ktest exec grant canary (rv)" rv "" "exec_with_a_launch_grant_is_admitted_with_a_record exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (rv)" ktest_row "ktest pre-freeze image at spawn (rv)" rv "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest cap generation canary (arm)" ktest_row "ktest cap generation canary (arm)" arm "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (arm)" ktest_row "ktest cap full record canary (arm)" arm "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest stack restart canary (arm)" ktest_row "ktest stack restart canary (arm)" arm "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
-    par "ktest exec grant canary (arm)" ktest_row "ktest exec grant canary (arm)" arm "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest exec grant canary (arm)" ktest_row "ktest exec grant canary (arm)" arm "" "exec_with_a_launch_grant_is_admitted_with_a_record exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (arm)" ktest_row "ktest pre-freeze image at spawn (arm)" arm "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest pi boost racing wake canary (rv)" ktest_row "ktest pi boost racing wake canary (rv)" rv "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest bound band drift canary (rv)" ktest_row "ktest bound band drift canary (rv)" rv "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"
@@ -1383,7 +1384,7 @@ gate_rows_ktest_cap_generation_canary_x86() {
     par "ktest cap generation canary (x86)" x86_ktest_row "ktest cap generation canary (x86)" "" "cap_slot_restarts_past_its_last_generation" "canary=cap-gen-retire"
     par "ktest cap full record canary (x86)" x86_ktest_row "ktest cap full record canary (x86)" "" "cap_table_full_refuses_with_a_record" "canary=cap-full-silent"
     par "ktest stack restart canary (x86)" x86_ktest_row "ktest stack restart canary (x86)" "" "restarted_stack_starts_at_top" "canary=stack-restart-deep"
-    par "ktest exec grant canary (x86)" x86_ktest_row "ktest exec grant canary (x86)" "" "exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
+    par "ktest exec grant canary (x86)" x86_ktest_row "ktest exec grant canary (x86)" "" "exec_with_a_launch_grant_is_admitted_with_a_record exec_without_a_launch_grant_is_refused_with_a_record" "canary=exec-grant-skip"
     par "ktest pre-freeze image at spawn (x86)" x86_ktest_row "ktest pre-freeze image at spawn (x86)" "" "" "" "" '^ok [0-9]+ - a_pre_freeze_image_is_refused_at_spawn$'
     par "ktest pi boost racing wake canary (x86)" x86_ktest_row "ktest pi boost racing wake canary (x86)" "" "pi_boost_lands_on_a_racing_wake" "canary=pi-boost-stale-bucket"
     par "ktest bound band drift canary (x86)" x86_ktest_row "ktest bound band drift canary (x86)" "" "bound_band_follows_pin_and_priority" "canary=bound-band-drift"

@@ -1007,6 +1007,63 @@ mod cap_store_tests {
         assert_eq!(cap_store::read_table(heir, |t| t.occupied()), Some(1), "the heir keeps what it has");
     }
 
+    /// Objects a move booked to their receiver.
+    static BOOKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    fn book(entries: &[(crate::cap::CapType, u32)], _from: u32, _to: u32, _asked: bool) -> Result<(), CapError> {
+        BOOKED.lock().unwrap_or_else(|e| e.into_inner()).extend(entries.iter().map(|e| e.1));
+        Ok(())
+    }
+
+    /// **A Domain that closed its table takes nothing more.** Its last task still answers to its TID while it gives back what it held:
+    /// a move that comes then is refused before the object is booked, and the sender keeps it. One that came before is wiped with the
+    /// table. So is refused who was about to claim the table when it closed.
+    ///
+    /// **Canary (mutant `closed-table-claimed`).** The table is claimed again, and the object is booked to who gives nothing back.
+    #[test]
+    fn closed_table_takes_nothing() {
+        use cap_store::TableStep;
+        let _g = guard();
+        let _closes = azos_sched::domain::shim_closes();
+        cap_store::set_move_hook(book);
+        BOOKED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let booked = || BOOKED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let (a, early, late) = (fresh_task(), fresh_task(), fresh_task());
+        let send = |to: u32, r: u32| {
+            let c: Cap<Port> = cap_store::grant(a.tid, CapPerms::RW_DELEGATE, r).unwrap();
+            let mut out = [azos_abi::cap::CAP_NULL; 1];
+            (c, cap_store::move_caps(a.tid, to, &[CapXfer::new(c.raw(), false)], true, &mut out))
+        };
+
+        let (c, moved) = send(early.tid, 50);
+        assert_eq!((moved, cap_store::get(a.tid, c, CapPerms::READ)), (Ok(1), Err(CapError::Stale)));
+        cap_store::reset(early.tid);
+        assert_eq!(cap_store::occupied_at_slot(early.slot), 0, "what came before the end goes with the table");
+
+        cap_store::reset(late.tid);
+        let (c, moved) = send(late.tid, 51);
+        assert_eq!(moved, Err(CapError::Stale), "the sender is told");
+        assert_eq!(cap_store::get(a.tid, c, CapPerms::READ), Ok(51), "and keeps it");
+        assert_eq!(booked(), [50], "nothing is booked to a Domain that gave all back");
+        assert_eq!((cap_store::table_of(late.tid), cap_store::occupied_at_slot(late.slot)), (None, 0));
+
+        for step in [TableStep::Named, TableStep::Charged] {
+            let t = fresh_task();
+            let mut ends = Some(t.tid);
+            let got = cap_store::with_table_at(
+                t.tid,
+                |now| {
+                    if now == step {
+                        ends.take().into_iter().for_each(cap_store::reset);
+                    }
+                },
+                |_| (),
+            );
+            assert_eq!((got, cap_store::table_of(t.tid)), (None, None), "{step:?}");
+        }
+        cap_store::__clear_move_hook_for_tests();
+    }
+
     /// A new domain is no owner to a reader until what the last one left is gone. **Canary.** `claim-owner-first-canary`: the owner is
     /// written before the wipe, and a second caller of the new domain opens the old one's table.
     #[test]

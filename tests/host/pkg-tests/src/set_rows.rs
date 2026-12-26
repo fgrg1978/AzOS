@@ -232,3 +232,147 @@ fn set_takes_no_parked_file() {
     assert_eq!(applied, [Package::parse(&old).unwrap().id()], "{:?}", log.notes);
     assert_eq!(apps(&mut v), before);
 }
+
+const CLASH: Refusal = Refusal::Boot(azos_pkg::apply::BootWhy::Binding);
+
+/// A device whose staging directory holds `staged`, put there by its installer.
+fn installer(staged: &[&[u8]]) -> super::service::Rig {
+    let mut r = super::service::Rig::new(super::service::MemVol::device(&dev(), &owner()));
+    for b in staged {
+        assert_eq!(asked(&mut r, b), 0);
+    }
+    r
+}
+
+/// The status `r` answers an install of `b` with.
+fn asked(r: &mut super::service::Rig, b: &[u8]) -> u64 {
+    use azos_packages::Packages;
+    let (cap, len) = r.put(1, b);
+    r.service().install(cap, len)[0]
+}
+
+/// What the boot would refuse for a file that is another package's is refused at the install, and nothing is staged. Mutants
+/// `pkg-install-file-taken`, `pkg-install-unasked`.
+#[test]
+fn installer_refuses_a_taken_file() {
+    let acme = build(&Spec::acme(), &author());
+    for (old, new) in [(&acme, taker("ACME.ELF")), (&taker("ACME.ELF"), acme.clone())] {
+        let mut r = installer(&[old]);
+        assert_eq!(asked(&mut r, &new), CLASH.code());
+        assert_eq!(r.vol.borrow().staged().len(), 1);
+        assert_eq!(r.vol.borrow().journal().last().unwrap().n[2], CLASH.code(), "on record");
+    }
+    let mut r = installer(&[&acme]);
+    assert_eq!(asked(&mut r, &taker("FREE.ELF")), 0, "a file of its own");
+    assert_eq!(r.vol.borrow().staged().len(), 2);
+}
+
+/// So is a set whose digests the kernel could not bind, alone or beside what is staged. Mutant `pkg-install-digest-bound`.
+#[test]
+fn installer_refuses_an_unbindable_set() {
+    let mut twin = spec();
+    twin.images[2].1 = twin.images[1].1.clone();
+    assert_eq!(asked(&mut installer(&[]), &build_set(&twin, SET)), 0, "one digest twice under one row");
+    twin.rows += &row("TWIN.ELF", "best_effort", 21, &grant("endpoint.acme"));
+    let mut r = installer(&[]);
+    assert_eq!(asked(&mut r, &build_set(&twin, &[("HELPER.ELF", "ACME.ELF")])), CLASH.code(), "one digest under two rows");
+    assert!(r.vol.borrow().staged().is_empty());
+
+    let mut copy = Spec::acme();
+    copy.name = "acme-copy".into();
+    copy.images[0].0 = "COPY.ELF".into();
+    copy.rows = row("COPY.ELF", "best_effort", 22, &grant("endpoint.acme"));
+    let mut r = installer(&[&build(&Spec::acme(), &author())]);
+    assert_eq!(asked(&mut r, &build(&copy, &author())), CLASH.code(), "another package's program");
+}
+
+/// The files of a version that waits for its upgrade are not free either. Mutant `pkg-install-parked-file`.
+#[test]
+fn installer_refuses_a_parked_file() {
+    use super::apply::acme_at;
+    let (old, mut new) = (acme_at("1.0.0", 7), Spec::acme());
+    new.version = "1.3.0".into();
+    new.images = vec![("NEW.ELF".into(), vec![5; 90])];
+    new.rows = row("NEW.ELF", "best_effort", 20, &grant("endpoint.acme"));
+    let new = build(&new, &author());
+    let mut r = installer(&[&old, &new]);
+    let id = |b: &[u8]| Package::parse(b).unwrap().id();
+    r.vol.borrow_mut().files.insert(b"/fat/PKG/SUPERSEDE.REQ".to_vec(), [id(&old), id(&new)].concat());
+    assert_eq!(asked(&mut r, &taker("ACME.ELF")), CLASH.code());
+    assert_eq!(asked(&mut r, &taker("FREE.ELF")), 0);
+}
+
+/// A version of one package: `leader`, with bytes of its own, and `HELPER.ELF` under its row, the same in every version.
+fn set_at(version: &str, leader: &str, fill: u8) -> Vec<u8> {
+    let mut s = Spec::acme();
+    s.version = version.into();
+    s.images = vec![(leader.into(), vec![fill; 90]), ("HELPER.ELF".into(), vec![3; 64])];
+    s.rows = row(leader, "best_effort", 20, &grant("endpoint.acme"));
+    build_set(&s, &[("HELPER.ELF", leader)])
+}
+
+/// The status of the upgrade to `new`, which the repository of `r` offers in its index number `serial`.
+fn upgraded(r: &mut super::service::Rig, serial: u32, new: &[u8]) -> u64 {
+    use super::service::{Fake, SOURCE_ROWS};
+    use azos_packages::{name_words, Packages};
+    r.vol.borrow_mut().files.insert(b"/fat/PKG/SOURCE.CFG".to_vec(), SOURCE_ROWS.to_vec());
+    let index = build_index(&index_body(serial, &[Offer::of(new, "ACMEV.PKG", None)]), &author());
+    let mut svc = r.service_with(Fake::repository(&[("INDEX.AZX", index), ("ACMEV.PKG", new.to_vec())]));
+    assert_eq!(svc.refresh()[0], 0);
+    svc.upgrade(name_words(b"acme-vision").unwrap())[0]
+}
+
+fn id_of(b: &[u8]) -> [u8; 32] {
+    Package::parse(b).unwrap().id()
+}
+
+/// The version a set replaces has its files and never counts against it, at the installer or at the boot. Mutant
+/// `pkg-upgrade-counts-old`.
+#[test]
+fn set_package_is_upgraded() {
+    use super::apply::{run, signed_device, stage, stage_upgrade, volume};
+    let (v1, v2) = (set_at("1.0.0", "ACME.ELF", 1), set_at("1.3.0", "ACME.ELF", 2));
+    let mut r = installer(&[&v1]);
+    assert_eq!(upgraded(&mut r, 7, &v2), 0);
+    assert_eq!(r.vol.borrow().staged().len(), 2, "the old one waits for the trial");
+
+    let mut v = volume();
+    stage(&mut v, &v1);
+    run(&mut v, signed_device(), 0);
+    run(&mut v, signed_device(), 0);
+    stage_upgrade(&mut v, &v1, &v2);
+    let (_, a, log) = run(&mut v, signed_device(), 0);
+    assert_eq!(a.images.iter().map(|i| i.package).collect::<Vec<_>>(), [id_of(&v2); 2], "{:?}", log.notes);
+}
+
+/// While the upgrade is on trial a third version waits and another package takes no file; once it is settled the third is installed.
+#[test]
+fn set_upgrade_waits_its_trial() {
+    use azos_packages::{status, step};
+    let [v1, v2, v3] = [("1.0.0", 1), ("1.3.0", 2), ("1.4.0", 4)].map(|(v, fill)| set_at(v, "ACME.ELF", fill));
+    let mut r = installer(&[&v1]);
+    assert_eq!(upgraded(&mut r, 7, &v2), 0);
+    assert_eq!(asked(&mut r, &v2), status(step::ALREADY_STAGED, 0));
+    assert_eq!(upgraded(&mut r, 8, &v3), Refusal::Upgrade(UpgradeWhy::Pending).code());
+    assert_eq!(asked(&mut r, &taker("HELPER.ELF")), CLASH.code());
+    // What the boot does when the trial is confirmed.
+    r.vol.borrow_mut().files.retain(|path, b| *b != v1 && !path.ends_with(b"SUPERSEDE.REQ"));
+    assert_eq!(upgraded(&mut r, 9, &v3), 0);
+}
+
+/// The old version is still there to go back to, and the new one can be installed again over it: the upgrade record names the
+/// pair. Mutant `pkg-install-own-predecessor`.
+#[test]
+fn set_goes_back_and_again() {
+    use azos_packages::{id_words, status, step, Packages};
+    // Another leader, so no row of the two versions has one name and only the file is shared.
+    let (v1, v2) = (set_at("1.0.0", "ACME.ELF", 1), set_at("1.3.0", "LEAD.ELF", 2));
+    let mut r = installer(&[&v1]);
+    assert_eq!(upgraded(&mut r, 7, &v2), 0);
+    assert_eq!(asked(&mut r, &v1), status(step::ALREADY_STAGED, 0));
+    assert_eq!(r.service().remove(id_words(&id_of(&v2)))[0], 0);
+    assert_eq!(asked(&mut r, &taker("HELPER.ELF")), CLASH.code(), "another package still takes no file");
+    assert_eq!(asked(&mut r, &v2), 0);
+    assert_eq!(r.service().remove(id_words(&id_of(&v2)))[0], 0);
+    assert_eq!(upgraded(&mut r, 8, &v2), 0);
+}

@@ -64,6 +64,8 @@ host_job mutant_row "tlb: leaving core takes no lock canary" tlb-leave-no-lock
 host_job mutant_row "tlb: flush posted to a core that left canary" tlb-post-to-left
 host_job mutant_row "x86: resume publishes its table early canary" x86-resume-publishes
 host_job mutant_row "x86: refused stop keeps a stale entry canary" x86-refused-stop-stale
+host_job mutant_row "x86: damaged TPM2 table is absence canary" acpi-tpm2-damage-is-absence
+host_job mutant_row "x86: damaged TPM2 table kept over a sound one canary" acpi-tpm2-damaged-kept
 } # gate rows
 
 # gate-slot: x86_boot_row 10
@@ -327,7 +329,7 @@ gate_rows_x86_pci_row() {
         fi
         if [ -z "$why" ]; then
             for w in '[PCI] bus 0 enumeration: 2 function(s) found' \
-                     ' 1b36:0010 ' '[NVME] controller 00:01.0 ns1' '[NVME] completions by interrupt' \
+                     ' 1b36:0010 ' '[NVME] controller 00:01.0 ns1' "the boot disk's completions by interrupt" \
                      '[FS] Block device OK' '[FS] FAT32 mounted at /fat' '[NVME] prp selftest PASS'; do
                 grep -aqF -- "$w" "$log" || { why="missing: $w"; break; }
             done
@@ -585,7 +587,7 @@ gate_rows_x86_seclog_tpm_row() {
     # increment starts above the TPM's highest counter. Without swtpm the row
     # SKIPs (no download here). First boot: not run when this was written.
     x86_seclog_tpm_row() { # x86_seclog_tpm_row <label> <same|fresh>
-        local label="$1" mode="$2" why=""
+        local label="$1" mode="$2" why="" tap="" bus
         if ! command -v swtpm >/dev/null 2>&1; then
             skip_row "$label"; printf "  %-26s%s\n" "${label}..." "SKIP (no swtpm on this host: QEMU's tpm-crb needs it)"; return 0
         fi
@@ -601,21 +603,18 @@ gate_rows_x86_seclog_tpm_row() {
         grep -q '^CONFIG_SEC_LOG_SEAL_TPM_NV=y$' "$AZOS_OUT/build/x86_64-seclog-${tag}.config" \
             || { bad; echo "      the configuration does not seal to the TPM"; return; }
         t2="$t1"; [ "$mode" = fresh ] && t2="$CI_LOG_DIR/swtpm2.$$.${tag}"
-        rm -rf "$t1" "$t2"; mkdir -p "$t1" "$t2"
+        tpm_state_new "$t1" && { [ "$t2" = "$t1" ] || tpm_state_new "$t2"; } || { bad; echo "      $TPM_WHY"; return; }
         local n
         for n in 1 2; do
             local tdir="$t1"; [ "$n" = 2 ] && tdir="$t2"
-            swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate >"$tdir/swtpm.log" 2>&1 &
-            local spid=$! i=0
-            while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
-            if [ ! -S "$tdir/sock" ]; then
-                kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; bad; echo "      swtpm did not open its socket"; return
-            fi
+            bus="$CI_LOG_DIR/x86-${tag}-$n.log.bus"
+            tpm_swtpm_up "$tdir" "$bus" || return
             par_ready
             X86_MACHINE=q35 x86_qemu "$kimg" "$CI_LOG_DIR/x86-${tag}-$n.log" 90 'seclog: seal 3 through|KERNEL PANIC' -smp 1 \
                 -chardev socket,id=chrtpm,path="$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0 \
-                || { kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; return; }
-            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+                || { tpm_swtpm_down; return; }
+            tpm_swtpm_down
+            [ -n "$tap" ] || tap="$(tpm_bus_verdict "$bus")"
         done
         local l1="$CI_LOG_DIR/x86-${tag}-1.log" l2="$CI_LOG_DIR/x86-${tag}-2.log" last a2 c1 c2
         for f in "$l1" "$l2"; do
@@ -633,11 +632,12 @@ gate_rows_x86_seclog_tpm_row() {
             [ -z "$why" ] && [ "$c2" != "$c1" ] && why="boot 2's counter ($c2) is not boot 1's last ($c1)"
         fi
         rm -rf "$t1" "$t2" "$kimg" "$kimg.features"
+        if [ -n "$tap" ]; then bad; echo "      $tap"; return; fi
         if [ "$mode" = fresh ]; then
             if [ -z "$why" ]; then bad; echo "      boot 2 on a TPM of its own linked to boot 1: the row does not discriminate"; return; fi
-            ok; echo "      canary failed as it must: $why"; rm -f "$l1" "$l2"; return
+            ok; echo "      canary failed as it must: $why"; rm -f "${l1:?}" "${l2:?}" "${l1:?}.bus" "${l2:?}.bus"; return
         fi
-        if [ -z "$why" ]; then ok; rm -f "$l1" "$l2"; return; fi
+        if [ -z "$why" ]; then ok; rm -f "${l1:?}" "${l2:?}" "${l1:?}.bus" "${l2:?}.bus"; return; fi
         bad; echo "      $why"; echo "      logs kept: $l1 $l2"
     }
     par "x86_64: sealed security log on the TPM" x86_seclog_tpm_row "x86_64: sealed security log on the TPM" same
@@ -1630,7 +1630,7 @@ gate_rows_x86_sdktest_row() {
         x86_disk_prep $AZOS_OUT/build/disk-x86_64-sdktest.img "$kimg" "$disk" "$feats" || return
         par_ready
         local stop='^# [0-9]+ tests, [0-9]+ failed|KERNEL PANIC|\[X86-TRAP\]'
-        [ "$expect" = CANARY ] && stop='\[AUTORUN\].*(REFUSED|exited|exit)|KERNEL PANIC|\[X86-TRAP\]'
+        [ "$expect" = CANARY ] && stop='\[AUTORUN\].*REFUSED|KERNEL PANIC|\[X86-TRAP\]'
         x86_qemu "$kimg" "$log" 240 "$stop" -smp 2 -global virtio-mmio.force-legacy=false -device virtio-rng-device \
             -drive "file=$disk,if=none,format=raw,id=d0" -device virtio-blk-device,drive=d0 \
             || { rm -f "$kimg" "$kimg.features" "$disk"; return; }

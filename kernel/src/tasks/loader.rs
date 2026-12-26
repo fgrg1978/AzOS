@@ -73,11 +73,10 @@ impl Drop for Staging {
 const PAGE_SHIFT: usize = azos_limits::PAGE_SHIFT as usize;
 
 /// Frame budget for staging `path`, before the digest picks a row. The row
-/// is the one named after the file, or `autorun`. A renamed file, or a program
-/// a package runs under another's row, is bounded by the name it has. Exec
-/// checks the row the digest names.
+/// is the one a file of that name runs under, or `autorun`. A renamed file is
+/// bounded by the name it has. Exec checks the row the digest names.
 fn staging_limit(path: &[u8]) -> u32 {
-    let name = path.rsplit(|&c| c == b'/').next().unwrap_or(path);
+    let name = azos_syscall::package_files::row_of_file(path.rsplit(|&c| c == b'/').next().unwrap_or(path));
     let row = azos_topology::get()
         .and_then(|topo| topo.row_mem(name, Some(azos_topology::AUTORUN_ROW), azos_topology::RING3_DEFAULT_PAGES));
     staging_frames(row.map(|m| m.limit), 1 << PAGE_SHIFT)
@@ -141,6 +140,7 @@ fn report_grant(tid: u32, image: &str, grant: Grant<'_>, outcome: Option<SeedOut
                 cap.kind, target, cap.perms, tid,
             );
         }
+        Some(SeedOutcome::Absent) => kprintln!("[AUTORUN][CAP-SEED] absent target={} tid={} — not on this machine", target, tid),
         Some(SeedOutcome::NoMinter) => kprintln!(
             "[AUTORUN][CAP-SEED] skipped kind={:?} target={} (no typed minter yet)", cap.kind, target,
         ),
@@ -268,6 +268,14 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     if let Some(ep) = served_endpoint(profile.image) {
         azos_records::kwarn!("[AUTORUN] REFUSED: {} serves endpoint.{}: a server is a start = true row \
                    of the component manager", shown, core::str::from_utf8(ep).unwrap_or("?"));
+        return;
+    }
+    // As a spawn of the row is refused: before any grant and before a filter is on this task.
+    let (_, sched_row) = azos_syscall::topo_sched::resolve_image(profile.image, Some("autorun"));
+    if !azos_syscall::topo_sched::may_start(sched_row) {
+        azos_records::kwarn!("[AUTORUN][SCHED-RT] REFUSED {}: a real-time band row must be mem = \"locked\" -- not exec'd", sched_row);
+        let _ = azos_actuation::logger::log_safety_violation_durable(
+            azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED, azos_syscall::topo_sched::SITE_AUTORUN_RT, 0);
         return;
     }
     // Install the profile before any grant. The image must not run under some
@@ -447,64 +455,26 @@ pub(crate) fn load_and_exec_image(path_slice: &[u8]) {
     // filter, so a failed exec changes nothing. The loader itself ran at
     // `AUTORUN_PRIORITY` up to here.
     {
-        use azos_syscall::topo_sched::{self, TopoSched};
+        use azos_syscall::topo_sched::{self, Start, TopoSched};
+        // Durable: this is no syscall path.
+        let record = |site: u8, tid: u32| {
+            let _ = azos_actuation::logger::log_safety_violation_durable(
+                azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED, site, tid);
+        };
         let tid = azos_sched::current_task_tid();
-        azos_ipc::endpoint::label::begin(tid);
-        match topo_sched::resolve_image(profile.image, Some("autorun")) {
-            (TopoSched::Apply { priority, class, declared, floored, rt }, row) => {
-                // A band row that reserved memory but still demand-pages never
-                // enters the band. `resolve` already dropped it to the floor.
-                if topo_sched::row_band_entry(row.as_bytes())
-                    == Some(azos_topology::BandEntry::NotLocked)
-                {
-                    azos_records::kwarn!("[AUTORUN][SCHED-RT] REFUSED tid={} row={}: a real-time band row \
-                               must be mem = \"locked\" -- runs at the ring-3 floor", tid, row);
-                    let _ = azos_actuation::logger::log_safety_violation_durable(
-                        azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
-                        topo_sched::SITE_AUTORUN_RT, tid);
-                }
-                // Take the row's reservation first. The band priority applies
-                // only when that succeeds. On refusal: the floor, and a record.
-                let priority = match rt {
-                    Some(r) => {
-                        let me = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
-                        match azos_sched::rt::reserve(me, r) {
-                            Ok(_) => priority,
-                            Err(_) => {
-                                let _ = azos_actuation::logger::log_safety_violation_durable(
-                                    azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
-                                    topo_sched::SITE_AUTORUN_RT, tid);
-                                topo_sched::band_refused_priority(priority)
-                            }
-                        }
-                    }
-                    None => priority,
-                };
-                topo_sched::apply_timer_slack(tid, row);
-                topo_sched::apply_call_budget(tid, row);
-                topo_sched::apply_principal(tid, row, None);
-                let was = azos_sched::set_current_sched_params(priority, class as u8);
-                kprintln!("[AUTORUN][PRIO] tid={} {} row={} class={} declared={} applied={} (was {}){}",
-                    tid, profile.image, row, class.name(), declared, priority, was,
-                    if floored { " RAISED to the ring-3 floor" } else { "" });
-                if floored {
-                    let _ = azos_actuation::logger::log_safety_violation_durable(
-                        azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
-                        topo_sched::SITE_AUTORUN_FLOOR, tid);
-                }
-            }
-            (TopoSched::Refused, row) => {
-                let _ = azos_actuation::logger::log_safety_violation_durable(
-                    azos_actuation::logger::SAFETY_TOPO_CLASS_REFUSED,
-                    topo_sched::SITE_AUTORUN, tid);
-                azos_records::kwarn!("[AUTORUN][PRIO] REFUSED tid={} {} row={} names a class this build \
-                           does not schedule — runs at priority {}",
-                    tid, profile.image, row,
-                    azos_sched::task_priority(tid).unwrap_or(0));
-            }
-            (TopoSched::NoRow, _) => kprintln!(
+        let (sched, row) = topo_sched::resolve_image(profile.image, Some("autorun"));
+        let was = azos_sched::task_priority(tid).unwrap_or(0);
+        match topo_sched::apply_row(tid, row, sched, Start::Autorun, record) {
+            TopoSched::Apply { priority, class, declared, floored, .. } => kprintln!(
+                "[AUTORUN][PRIO] tid={} {} row={} class={} declared={} applied={} (was {}){}",
+                tid, profile.image, row, class.name(), declared, priority, was,
+                if floored { " RAISED to the ring-3 floor" } else { "" }),
+            TopoSched::Refused => azos_records::kwarn!(
+                "[AUTORUN][PRIO] REFUSED tid={} {} row={} names a class this build \
+                 does not schedule — runs at priority {}", tid, profile.image, row, was),
+            TopoSched::NoRow => kprintln!(
                 "[AUTORUN][PRIO] tid={} {} has no topology row — runs at priority {}",
-                tid, profile.image, azos_sched::task_priority(tid).unwrap_or(0)),
+                tid, profile.image, was),
         }
     }
     // This task is still a kernel task. It cannot take the ecall/SRET path a

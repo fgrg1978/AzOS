@@ -105,7 +105,7 @@ fn child_end_lends_owner_urgency() {
 /// **Canary.** Pass 0 for the deadline in `dispatch_block`: the layer hears of none.
 #[test]
 fn block_entry_carries_deadline() {
-    if !azos_limits::IPC_DEADLINE_CHAIN || !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IPC_DEADLINE_CHAIN && azos_limits::IORING_ASYNC, "CONFIG_IPC_DEADLINE_CHAIN=y+CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = setup_unpriv();
     let ring = phys as *mut IoRing;
     grant_dev(OWNER, azos_devif::key::BLOCK, 1, CapPerms::RW);
@@ -146,7 +146,7 @@ fn hook_send_publishes(_o: u32, _c: u64, d: SharedWindow<'_>, _label: &dyn Fn() 
 /// clear: the flags row.
 #[test]
 fn retired_poller_leaves_nothing() {
-    if !azos_limits::IORING_SQPOLL { return; }
+    host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     static OPS_LATE: IoRingOps = IoRingOps { net_send: hook_send_publishes, ..TEST_OPS };
     let (_g, id, phys, r) = setup_sqpoll();
     io_ring_register_ops(&OPS_LATE);

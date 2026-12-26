@@ -236,9 +236,7 @@ fn unfreed_wait_yields() {
 #[test]
 fn starved_look_lets_sleep() {
     let _g = serial();
-    if SLOTS < 2 {
-        return;
-    }
+    host_needs!(SLOTS >= 2, "CONFIG_EXEC_BOUNCE_SLOTS=2");
     let held = exec_bounce_try().expect("a free slot");
     let _s = Starved::slots(ALL & !1);
     let told = times_freed();
@@ -263,9 +261,7 @@ fn starved_look_lets_sleep() {
 #[test]
 fn turned_away_is_told() {
     let _g = serial();
-    if SLOTS < 2 {
-        return;
-    }
+    host_needs!(SLOTS >= 2, "CONFIG_EXEC_BOUNCE_SLOTS=2");
     let held = exec_bounce_try().expect("a free slot");
     let _s = Starved::slots(ALL & !1);
     *LOOKING.lock() = Some(|| assert_eq!(exec_bounce_probe(), Probe::Busy));

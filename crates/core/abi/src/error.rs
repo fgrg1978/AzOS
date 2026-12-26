@@ -35,7 +35,7 @@ use core::fmt;
 /// the syscall surface). A status is only added, at `LAST + 1`, and so are a
 /// family's member and a fault kind, with the minor raised; a renumbering or a
 /// removal is not allowed.
-pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 7);
+pub const STATUS_VERSION: crate::version::Version = crate::version::Version::new(1, 8);
 
 macro_rules! statuses {
     ($( $(#[$doc:meta])* $name:ident = $code:literal, $text:literal; )*) => {

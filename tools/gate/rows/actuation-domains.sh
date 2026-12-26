@@ -1077,6 +1077,9 @@ host_job subdir_host_canary_row "fs: subdirectory rights kept canary" y subdir-r
 host_job subdir_host_canary_row "fs: subdirectory warrant root canary" y subtree-root-warrant-canary minted_follows_parent_revocation
 host_job subdir_host_canary_row "fs: minted tree under /fat/PKG canary" y minted-pkg-write-canary minted_never_writes_installer
 host_job subdir_host_canary_row "fs: seeded directory lent canary" y lend-seeded-dir-canary granted_dir_is_not_lent
+host_job subdir_host_canary_row "fs: root minted to change canary" y root-mint-write-canary root_is_lent_once_to_look
+host_job subdir_host_canary_row "fs: minted root mints the root canary" y root-mint-minted-canary root_is_lent_once_to_look
+host_job subdir_host_canary_row "fs: root lent on canary" y root-lent-on-canary root_is_lent_once_to_look
 host_job subdir_host_canary_row "fs: subdirectory asked beneath the root canary" y beneath-root-canary subdir_mints_and_opens_beneath
 host_job subdir_host_canary_row "fs: minted tree never freed canary" y minted-tree-never-freed-canary last_close_frees_the_slot
 host_job subdir_host_canary_row "fs: minted tree kept at exit canary" y minted-exit-kept-canary exit_frees_minted_trees
@@ -1094,7 +1097,9 @@ thp_host_row() { # <label>
     thp_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_THP_RESV"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-thp" \
         host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- thp_vmm
-    if echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
+    if [ -n "$(host_skips "$out")" ]; then
+        bad; echo "      MM_THP_RESV is set, yet tests returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
@@ -1109,16 +1114,19 @@ host_job thp_host_canary_row "thp: ranged flush before a table free canary" prom
 
 # gate-slot: zpool_host_row 10
 gate_rows_zpool_host_row() {
-zpool_host_row() { # <label> <test fn>
+zpool_host_row() { # <label> <test fn>...
     local out cfg="$AZOS_OUT/build/zpool-host.config"
     ci_tier_skips "$1" && return 0
     printf "  %-26s" "${1}..."
+    shift
     zpool_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_RECLAIM_COMPRESS"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-zpool" \
-        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$2"
-    if echo "$out" | qgrep -qE "test result: ok\. 1 passed; 0 failed"; then ok
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- "$@"
+    if [ -n "$(host_skips "$out")" ]; then
+        bad; echo "      MM_RECLAIM_COMPRESS is set, yet tests returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
+    elif echo "$out" | qgrep -qE "test result: ok\. $# passed; 0 failed"; then ok
     else
-        bad; echo "      syscall-tests (MM_RECLAIM_COMPRESS=y): $2 did not pass alone"
+        bad; echo "      syscall-tests (MM_RECLAIM_COMPRESS=y): not exactly these passed: $*"
         echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
     fi
 }
@@ -1414,6 +1422,12 @@ host_job zpool_host_row "anon: kernel copy waits out a fork" a_kernel_copy_waits
 # gate-slot: domain_host_row 1210
 gate_rows_fork_compressed_page_shared_pool_on() {
 host_job zpool_host_row "fork: compressed page shared, pool on" a_compressed_page_is_shared_with_the_child_not_restored
+# The tests of other files that need the pool.
+host_job zpool_host_row "swap: every other test the pool turns on" \
+    a_pressure_bind_stores_the_port_on_the_callers_domain observer_binds_by_domain_cap \
+    stored_pages_follow_join storm_and_exit_share_bill \
+    rt_entry_restores_private_pages rt_entry_refuses_lost_page begun_storm_spares_rt_pages \
+    unrestorable_loan_reads_zeros dry_loan_restore_is_answered release_shoots_taken_page
 } # gate rows
 
 # gate-slot: noext_host_row 10
@@ -2273,7 +2287,7 @@ rcfence_row() { # rcfence_row <label> <isa: rv|arm> <features> <property: failsa
         echo "      log kept: $log"; return
     fi
     local verdict
-    verdict="$(grep -a "^\[RCSMOKE\] \(PASS\|FAIL\) \($prop\|setup\):" "$clean" | sed -n 1p)"
+    verdict="$(grep -a "^\[RCSMOKE\] \(\(PASS\|FAIL\) $prop\|FAIL setup\):" "$clean" | sed -n 1p)"
     case "$prop" in
         failsafe) kernel_line='[RC] link lost (receiver failsafe) — e-stop latched (SAFETY_ESTOP action 12 detail 0)' ;;
         stick)    kernel_line='[ENVELOPE] refused: asked (100,100) applied (80,80)' ;;

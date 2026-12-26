@@ -188,6 +188,20 @@ fn staging_copies_whole_image() {
     store.remove(tmp).unwrap();
 }
 
+/// Each push asks for its slot after the wait for a connection, and the slot asked for is the one staged and written.
+/// Mutant `recv-target-before-wait`.
+#[test]
+fn receiver_asks_slot_per_push() {
+    let ota = include_str!("../../../../crates/core/recovery/src/ota.rs");
+    let recv = ota.split("fn cmd_ota_recv(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let mut from = 0;
+    for step in ["'accept_loop: loop {", "socket_accept(listen_fd)", "let target = match azos_ota::ota_recv_guard() {", "break 'accept_loop (cfd, hdr, target);",
+        "let target_path = staging_path(target_slot);", "put_in_slot(target_slot, &image, authenticated, chunk)"] {
+        from += recv[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();
+    }
+    assert_eq!(recv.matches("ota_recv_guard()").count(), 1);
+}
+
 /// An image from a stick goes through the receiver's guards, and without a valid signature it goes nowhere. Mutants
 /// `stick-unsigned-taken`, `stick-floor-unasked`, `stick-guard-unasked`, `stick-processor-unasked`.
 #[test]
@@ -195,7 +209,7 @@ fn stick_image_needs_signature() {
     let ota = include_str!("../../../../crates/core/recovery/src/ota.rs");
     let install = ota.split("fn cmd_ota_install(").nth(1).unwrap().split("\n}\n").next().unwrap();
     let mut from = 0;
-    for step in ["if let Err(why) = azos_ota::ota_recv_guard() {", "        return;", "receive::stage(source, staged, azos_ota::OTA_MAX_IMAGE_SIZE, chunk, for_this_processor)",
+    for step in ["let target_slot = match azos_ota::ota_recv_guard() {", "            return;", "receive::stage(source, staged, azos_ota::OTA_MAX_IMAGE_SIZE, chunk, for_this_processor)",
         "secure_boot_verify_staged_with_sidecar(target_slot, sidecar)", "if trust != azos_ota::BootTrust::Verified {", "        return;",
         "if !azos_ota::ota_check_rollback_pure(fw_version, floor) {", "        return;", "put_in_slot(target_slot, &image, Some(fw_version), chunk)"] {
         from += install[from..].find(step).unwrap_or_else(|| panic!("no {step} there")) + step.len();

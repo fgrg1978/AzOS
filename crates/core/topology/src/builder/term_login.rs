@@ -34,7 +34,7 @@ pub(super) const TERM_CONSOLE_SCREEN: CapSpec = CapSpec {
 /// (`CAP_INFO_ENDPOINT`), so neither the order nor the rights tell them apart.
 ///
 /// Where a USB device may wait for an administrator ([`TERM_ASKS_USB`]) it also
-/// reads the public introspection region: what the device says it is, which the
+/// reads the view that says what the device is ([`INSPECT_USB_CAP`]), which the
 /// secure-attention prompt shows. The answer is the login service's to give.
 const TERMD_CAPS_BUILT: ([CapSpec<'static>; 6], usize) = {
     let mut caps = [TERM_SERVE; 6];
@@ -52,7 +52,7 @@ const TERMD_CAPS_BUILT: ([CapSpec<'static>; 6], usize) = {
         }
     }
     if TERM_ASKS_USB {
-        caps[n] = INSPECT_PUBLIC_CAP;
+        caps[n] = INSPECT_USB_CAP;
         n += 1;
     }
     caps[n] = TERM_JOB_SOURCE;

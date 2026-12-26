@@ -312,6 +312,30 @@ fn the_walk_reads_the_fadt_and_the_iommu_tables_and_names_the_dma_regions() {
     assert_eq!(a.bad_tables, 1);
 }
 
+/// A `TPM2` table the walk refuses still names a TPM: its length is 0. A sound one is taken wherever it stands, also past the
+/// tables that are listed. Mutants `acpi-tpm2-damage-is-absence`, `acpi-tpm2-damaged-kept`.
+#[test]
+fn damaged_tpm2_still_names_a_tpm() {
+    let find = |tables: &[(u64, Vec<u8>)]| {
+        let mut a = Box::new(acpi::AcpiInfo::EMPTY);
+        acpi::parse(&machine(tables), 0x1000, &mut a).unwrap();
+        (a.tpm2, a.bad_tables)
+    };
+    let good = sdt(b"TPM2", &[0u8; 16]);
+    let (mut sum, mut len) = (good.clone(), good.clone());
+    sum[40] ^= 1;
+    len[4..8].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(find(&[(0x3000, sdt(b"BERT", &[0; 12]))]), (None, 0));
+    assert_eq!(find(&[(0x3000, good.clone())]), (Some((0x3000, 52)), 0));
+    assert_eq!(find(&[(0x3000, sum.clone())]), (Some((0x3000, 0)), 1), "checksum");
+    assert_eq!(find(&[(0x3000, len)]), (Some((0x3000, 0)), 1), "length");
+    assert_eq!(find(&[(0x3000, sum.clone()), (0x4000, good.clone())]), (Some((0x4000, 52)), 1));
+    assert_eq!(find(&[(0x3000, good.clone()), (0x4000, sum)]), (Some((0x3000, 52)), 1));
+    let mut many: Vec<_> = (0..acpi::MAX_TABLES as u64).map(|i| (0x1_0000 + 0x100 * i, sdt(b"SSDT", &[0; 4]))).collect();
+    many.push((0x3000, good));
+    assert_eq!(find(&many), (Some((0x3000, 52)), 0));
+}
+
 #[test]
 fn remapping_offer_per_table() {
     let offer = |tables: &[(u64, Vec<u8>)]| {

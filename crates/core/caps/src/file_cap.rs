@@ -193,6 +193,16 @@ pub const fn is_minted_resource(resource: u32) -> bool {
     resource >= TREE_RESOURCE_BASE + MINTED_BASE as u32 && resource < TREE_RESOURCE_BASE + TABLE as u32
 }
 
+/// The root directory, however many slashes spell it.
+pub fn is_root(path: &[u8]) -> bool {
+    !path.is_empty() && path.iter().all(|&b| b == b'/')
+}
+
+/// Is `resource` a tree a task minted on the root itself? A folder that is no more counts as one: the answer only ever narrows.
+pub fn is_minted_root(resource: u32) -> bool {
+    is_minted_resource(resource) && with_root(resource, is_root).unwrap_or(true)
+}
+
 /// Where the path of the tree `resource` ends in `path`, when the tree covers `path` now, for a change when `write`. With
 /// `FS_PKG_DIR_RESERVED`, a change under [`PKG_STAGE_ROOT`] is covered only by a tree the topology granted there or deeper.
 /// Canary `minted-pkg-write-canary`: a minted tree at that path covers it too.

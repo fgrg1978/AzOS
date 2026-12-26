@@ -356,7 +356,7 @@ gate_rows_riscv64_sdktest_row() {
         local pid=$! i=0
         while [ "$i" -lt 360 ]; do
             grep -aqE "^# [0-9]+ tests, [0-9]+ failed|KERNEL PANIC" "$log" 2>/dev/null && break
-            [ "$expect" = CANARY ] && grep -aqE "\[AUTORUN\].*(REFUSED|exited|exit)" "$log" 2>/dev/null && break
+            [ "$expect" = CANARY ] && grep -aqE "\[AUTORUN\].*REFUSED" "$log" 2>/dev/null && break
             kill -0 "$pid" 2>/dev/null || break
             i=$((i + 1)); sleep 0.5
         done

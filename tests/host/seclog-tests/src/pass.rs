@@ -9,6 +9,9 @@ use azos_seclog::pass::{Config, Hw, Host, Note, Pass};
 use azos_seclog::verify::{Finding, Verifier};
 use azos_seclog::{kind, Backend, Class, Event, Hash, Held, Loss, Seal, CLASSES, PAYLOAD};
 
+#[path = "losses.rs"]
+mod losses;
+
 const ENTRIES: u32 = 32;
 const LOG: usize = 64;
 const HZ: u64 = 1000;
@@ -84,11 +87,15 @@ struct FakeHost<'a> {
     held: [u32; CLASSES],
     seals: Vec<(Seal, bool)>,
     notes: Vec<Note>,
+    /// The ring drops every record of this kind.
+    dropped: Option<u16>,
+    /// Runs once, right after a record of this kind is published.
+    on: Option<(u16, Box<dyn FnOnce() + 'a>)>,
 }
 
 impl<'a> FakeHost<'a> {
     fn new(rig: &'a Rig) -> Self {
-        FakeHost { rig, now: 0, slept: 0, copied: [0; CLASSES], held: [0; CLASSES], seals: Vec::new(), notes: Vec::new() }
+        FakeHost { rig, now: 0, slept: 0, copied: [0; CLASSES], held: [0; CLASSES], seals: Vec::new(), notes: Vec::new(), dropped: None, on: None }
     }
 
     fn event(&mut self, class: Class, subject: u32) -> u64 {
@@ -117,7 +124,14 @@ impl Host for FakeHost<'_> {
         (self.copied, self.held, [(0, 0); Held::SUBJECTS])
     }
     fn publish(&mut self, k: u16, p: &[u8]) -> Option<u64> {
-        self.rig.try_publish(self.now, k, p)
+        if self.dropped == Some(k) {
+            return None;
+        }
+        let seq = self.rig.try_publish(self.now, k, p);
+        if self.on.as_ref().is_some_and(|o| o.0 == k) {
+            (self.on.take().unwrap().1)();
+        }
+        seq
     }
     fn sealed(&mut self, s: &Seal, hardware: bool) {
         self.seals.push((*s, hardware));
@@ -259,6 +273,116 @@ fn pass_a_claim_of_records_still_in_the_ring_waits_for_the_ring() {
     assert_eq!((sl[0].first, sl[0].count, sl[0].by_class[Class::Camera as usize]), (lost, 1, 1));
     let s = host.seals.last().unwrap().0;
     assert_eq!(s.sink_lost, 1, "the seal counts it");
+}
+
+/// A boot whose sink lost its record 1, which the ring has just dropped and no pass has declared. Returns what the sink wrote, and where it goes on.
+fn sink_lost_one(rig: &Rig, host: &mut FakeHost<'_>, tpm: &mut FakeTpm, page: &Page) -> (Pass<LOG>, u64, Vec<(Envelope, [u8; PAYLOAD])>) {
+    let mut p = new_boot(rig, host, tpm);
+    let (mut at, mut log) = (0, Vec::new());
+    rig.collect(&mut at, &mut log);
+    let lost = host.event(Class::Camera, 9);
+    at = lost + 1;
+    pass(&mut p, rig, host, Some(&mut *tpm), Some(page));
+    page.claim(lost, 1);
+    let ring = rig.region.ring(0).unwrap();
+    let mut i = 0;
+    while ring.oldest() <= lost {
+        if i % 8 == 0 {
+            pass(&mut p, rig, host, Some(&mut *tpm), Some(page));
+            rig.collect(&mut at, &mut log);
+        }
+        host.event(Class::CapDenial, 200 + i);
+        i += 1;
+    }
+    rig.collect(&mut at, &mut log);
+    assert!(kinds(&log, kind::SINK_LOSS).is_empty());
+    (p, at, log)
+}
+
+/// A slow producer holds a slot before the sink-loss record. The seal that ends at that slot does not count the loss, the next one
+/// covers and counts it, and it comes as soon as the declaration is folded. The slot is waited for as many passes as without a declaration.
+/// **Mutants** `seclog-loss-counted-untold`, `seclog-loss-uncovered-forgotten`, `seclog-pending-by-read`: red.
+#[test]
+fn seal_counts_only_covered_losses() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let page = Page::default();
+    let (mut p, mut at, mut log) = sink_lost_one(&rig, &mut host, &mut tpm, &page);
+    let slow = Event::of(0, 7, 1, azos_seclog::VERDICT_ADMIT, Class::CapDenial, [0; 3]).encode();
+    host.copied[Class::CapDenial as usize] += 1;
+    let head = Head { ts: host.now, clock: 0, kind: kind::EVENT, len: slow.len() as u16, cpu: 0, flags: 0 };
+    let held = rig.w.publish(&head, |x| {
+        host.now += 61 * HZ;
+        assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page)).is_some(), "the period's seal");
+        host.now += HZ;
+        pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+        x.bytes(0, &slow);
+    });
+    let before = host.seals.last().unwrap().0;
+    assert_eq!((before.through, before.sink_lost), (held, 0), "it ends before the declaration");
+    host.now += 5 * HZ;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page)).is_some(), "the declaration is sealed urgent_s after the last seal");
+    assert_eq!(host.seals.last().unwrap().0.sink_lost, 1);
+    rig.collect(&mut at, &mut log);
+    assert!(kinds(&log, kind::LOSS).is_empty(), "the slot was given up too early");
+    assert_eq!(kinds(&log, kind::SINK_LOSS).len(), 1);
+    let f = verify(&log);
+    assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
+}
+
+/// A declaration the ring drops on every try is made on a later pass, and no seal counts it before.
+/// **Mutant** `seclog-dropped-claim-forgotten`: red.
+#[test]
+fn dropped_declaration_is_told_later() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let page = Page::default();
+    let (mut p, mut at, mut log) = sink_lost_one(&rig, &mut host, &mut tpm, &page);
+    host.dropped = Some(kind::SINK_LOSS);
+    host.now += 61 * HZ;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page)).is_some());
+    assert!(host.notes.contains(&Note::Unrecorded));
+    assert_eq!(host.seals.last().unwrap().0.sink_lost, 0);
+    host.dropped = None;
+    host.now += 5 * HZ;
+    assert!(pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page)).is_some());
+    assert_eq!(host.seals.last().unwrap().0.sink_lost, 1);
+    rig.collect(&mut at, &mut log);
+    let f = verify(&log);
+    assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
+}
+
+/// The ring laps the sealer over its own sink-loss record, which the sink did write. The loss is told again, and neither the seal nor
+/// the verifier counts the first telling. **Mutants** `seclog-lapped-claim-forgotten`, `seclog-lapped-declaration-counted`: red.
+#[test]
+fn lapped_declaration_is_told_again() {
+    let rig = Rig::new();
+    let mut host = FakeHost::new(&rig);
+    let mut tpm = FakeTpm { anchor: [0; 32], counter: 0, refuse: false, foreign: false, lose: false, unreadable: false };
+    let page = Page::default();
+    let (mut p, mut at, mut log) = sink_lost_one(&rig, &mut host, &mut tpm, &page);
+    let slow = Event::of(0, 7, 1, azos_seclog::VERDICT_ADMIT, Class::CapDenial, [0; 3]).encode();
+    host.copied[Class::CapDenial as usize] += 1;
+    let head = Head { ts: host.now, clock: 0, kind: kind::EVENT, len: slow.len() as u16, cpu: 0, flags: 0 };
+    rig.w.publish(&head, |x| {
+        pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+        x.bytes(0, &slow);
+    });
+    for i in 0..ENTRIES + 4 {
+        rig.collect(&mut at, &mut log);
+        host.event(Class::CapDenial, 300 + i);
+    }
+    for _ in 0..2 {
+        host.now += 61 * HZ;
+        pass(&mut p, &rig, &mut host, Some(&mut tpm), Some(&page));
+        rig.collect(&mut at, &mut log);
+    }
+    assert_eq!(kinds(&log, kind::SINK_LOSS).len(), 2);
+    assert_eq!(host.seals.last().unwrap().0.sink_lost, 1);
+    let f = verify(&log);
+    assert!(f.iter().all(|x| !x.is_evidence()), "{f:?}");
 }
 
 /// Mark a running sink's loss claim as self-reported; the seal commits that mark.

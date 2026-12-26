@@ -383,6 +383,11 @@ sshd-coreutil-canary = []
 # Canary: the rule that keeps the row of `SSHD.ELF` from starting with no
 # `[login.NAME]` row finds nothing. Never in a real build.
 sshd-open-canary = []
+# Canary: the rows of `CAT.ELF` and `UUTILS.ELF` hold the read-only root again, so a cat nobody lends a folder reads every
+# file. Never in a real build.
+uutils-root-canary = []
+# Canary: `usb-names-named-rows` finds nothing, so any row may read which USB devices are plugged in. Never in a real build.
+usb-names-any-row-canary = []
 # Canary: `bus-actuator-outside-actuation-row` finds nothing; the topology-tests row must turn red.
 # Never in a real build.
 bus-actuator-ignored-canary = []

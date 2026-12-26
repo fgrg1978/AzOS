@@ -66,14 +66,49 @@ config MCP_PORT
       The port the relay listens on.
 
 config MCP_CALL_RATE
-    int "Tool calls served per second, at most"
+    int "Tool calls of agents judged per second, at most"
     range 1 100000
     default 20
     help
       Every call is a warrant checked, and an admitted one a warrant minted and
       an IDL call that writes decision records. The ones over the rate are
-      answered `busy` without reaching the kernel (and before the warrant is
-      read), so a peer cannot turn the bridge into a flood of derives.
+      answered `busy` without reaching the kernel, so a peer cannot turn the
+      bridge into a flood of derives. The signature of the warrant is read
+      first: it says whose turn the call takes. This is for all agents
+      together; the persons' calls are counted apart, below.
+
+config MCP_CALL_RATE_PER_AGENT
+    int "Tool calls of one agent judged per second, at most"
+    range 1 MCP_CALL_RATE
+    default 10
+    help
+      One agent's share of MCP_CALL_RATE. A share below the whole leaves turns
+      for the others; equal to it, one agent can take them all.
+
+config MCP_CALL_RATE_HUMANS
+    int "Confirmations by humans judged per second, at most"
+    range 1 1000
+    default 5
+    help
+      Turns of azos.confirm for warrants the bridge signed for that proposal.
+      No agent's call takes one.
+
+config MCP_CALL_RATE_OPERATOR
+    int "Grants by the operator judged per second, at most"
+    range 1 1000
+    default 5
+    help
+      Turns of azos.grant_agent and azos.grant_confirm for the operator's
+      warrant. No agent's call takes one.
+
+config MCP_CALL_RATE_UNPROVEN
+    int "Calls with no valid warrant answered per second, at most"
+    range 1 1000
+    default 5
+    help
+      A call with no warrant, or with one the bridge did not sign for that
+      tool, is refused with the reason and a line on the console. Over this
+      it is answered `busy`, with neither. It takes no turn of anybody's.
 
 config MCP_WARRANT_MAX_MS
     int "Longest life of the warrant a call gets from the kernel (ms)"
@@ -91,8 +126,54 @@ config MCP_PROPOSAL_TTL_MS
     default 120000
     help
       A proposal lapses after this, or with the agent's warrant, whichever is
-      first; a lapsed one can be neither confirmed nor committed. Up to 8
-      proposals wait at once.
+      first; a lapsed one can be neither confirmed nor committed.
+
+config MCP_PROPOSALS_MAX
+    int "Proposals the bridge holds at once"
+    range 1 64
+    default 8
+    help
+      A proposal keeps its place until it lapses (MCP_PROPOSAL_TTL_MS), also
+      after it is committed, so that a second commit is told so. Over this, a
+      tool answers `busy` (`too-many-proposals`). Only agents propose: a
+      person confirms, which takes no place here. The places live in the
+      codec heap (MCPD_WORK_PAGES).
+
+config MCP_PROPOSALS_PER_AGENT
+    int "Proposals one principal may hold at once"
+    range 1 MCP_PROPOSALS_MAX
+    default 4
+    help
+      One agent's share of MCP_PROPOSALS_MAX. A share below the whole table
+      leaves places for the others; equal to it, one agent can take them all.
+
+config MCP_USES_AGENTS_MAX
+    int "Metered warrants of agents the bridge counts at once"
+    range 1 256
+    default 24
+    help
+      A warrant with a use count takes one place from its first use until it
+      expires. A holder can narrow its own warrant into several counted ones.
+      A new one over this is refused (`ledger-full`) and nothing is called;
+      warrants already counted, and those with no use count, go on.
+
+config MCP_USES_PER_AGENT
+    int "Metered warrants of one agent the bridge counts at once"
+    range 1 MCP_USES_AGENTS_MAX
+    default 8
+    help
+      One agent's share of MCP_USES_AGENTS_MAX.
+
+config MCP_USES_PERSONS_MAX
+    int "Metered warrants of persons the bridge counts at once"
+    range MCP_PROPOSALS_MAX 256
+    default 16
+    help
+      Places for the humans' one-shot confirmations and the operator's
+      warrants, apart from MCP_USES_AGENTS_MAX: agents never take one. One
+      person takes at most MCP_PROPOSALS_MAX of them, one for each proposal
+      that can wait; twice that leaves a human's confirmations their room
+      whatever the operator spends.
 
 config MCP_GRANT_MAX_MS
     int "Longest life of a warrant the bridge issues (ms)"

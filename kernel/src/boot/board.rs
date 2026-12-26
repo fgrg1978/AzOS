@@ -142,15 +142,29 @@ pub(crate) fn start_without_recorder(why: azos_actuation::logger::NoVolume) {
     }
 }
 
-/// What the screen says for as long as the latch of a start with no volume stands.
+/// What the screen says of a start with no volume. `said`: its own words, `None` when it holds nothing. A volume that no disk has may be
+/// on a disk that was left out for want of an IOMMU: then those words name that cause, also in a start that holds nothing.
+fn told(why: azos_actuation::logger::NoVolume, said: Option<[&'static str; 5]>) -> Option<[&'static str; 5]> {
+    #[cfg(feature = "pci")]
+    use azos_actuation::logger::NoVolume;
+    #[cfg(feature = "pci")]
+    if matches!(why, NoVolume::NoDisk | NoVolume::Missing) {
+        return super::pci::left_out_screen(said);
+    }
+    let _ = why;
+    said
+}
+
+/// What the screen says for as long as the latch of a start with no volume stands, or its disks are left out.
 pub(super) fn standing_notice() -> Option<[&'static str; 5]> {
     let (why, latched) = (*NO_VOLUME.lock())?;
-    (latched && azos_actuation::estop::estop_is_active()).then(|| why.screen(false))
+    told(why, (latched && azos_actuation::estop::estop_is_active()).then(|| why.screen(false)))
 }
 
 /// Tell whoever stands at the machine what [`start_without_recorder`] found: that ran before there was a screen. `ended`: the start goes no further.
 pub(super) fn show_no_volume(ended: bool) {
-    let lines = if ended { (*NO_VOLUME.lock()).map(|(why, _)| why.screen(true)) } else { standing_notice() };
+    let held = *NO_VOLUME.lock();
+    let lines = if ended { held.and_then(|(why, _)| told(why, Some(why.screen(true)))) } else { standing_notice() };
     let Some(lines) = lines else { return };
     let shown = super::trusted_screen::notice(&lines.map(str::as_bytes), ended);
     // Every console line reaches the text console on the screen, if there is one.

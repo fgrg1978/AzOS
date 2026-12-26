@@ -4,7 +4,7 @@
 //! A bad checksum or a bad length is counted and the table is skipped. The root and the MCFG are every ISA's: `azos_uefi::acpi`.
 
 pub use azos_uefi::acpi::{
-    check_rsdp, checksum_ok, parse_mcfg, table, AcpiError, McfgEntry, PhysMem, Root, MAX_TABLE_LEN, SDT_HEADER_LEN,
+    check_rsdp, checksum_ok, is_named, parse_mcfg, table, AcpiError, McfgEntry, PhysMem, Root, MAX_TABLE_LEN, SDT_HEADER_LEN,
 };
 use azos_uefi::acpi::{le16, le32, le64, madt_entries};
 
@@ -1511,6 +1511,8 @@ pub struct AcpiInfo {
     /// Memory placement, when the firmware published a SRAT it could be read whole from; the distances come with a SLIT.
     pub srat: Option<Srat>,
     pub slit: Option<Slit>,
+    /// Address and length of the `TPM2` table. The length is 0 when the table is damaged: a TPM is named and nothing says how to reach it.
+    pub tpm2: Option<(u64, u32)>,
     pub mcfg: [McfgEntry; MAX_MCFG],
     pub n_mcfg: usize,
     /// Signature, physical address, and length of each table, root included, so those pages can be reserved.
@@ -1541,6 +1543,7 @@ impl AcpiInfo {
         pptt: None,
         srat: None,
         slit: None,
+        tpm2: None,
         mcfg: [McfgEntry { base: 0, segment: 0, bus_start: 0, bus_end: 0 }; MAX_MCFG],
         n_mcfg: 0,
         tables: [([0; 4], 0, 0); MAX_TABLES],
@@ -1707,6 +1710,9 @@ pub fn parse<M: PhysMem>(mem: &M, rsdp_pa: u64, out: &mut AcpiInfo) -> Result<()
     for pa in root.pointers() {
         let Some(t) = table(mem, pa) else {
             out.bad_tables += 1;
+            if is_named(mem, pa, b"TPM2") {
+                out.tpm2 = out.tpm2.or(Some((pa, 0)));
+            }
             continue;
         };
         let sig = [t[0], t[1], t[2], t[3]];
@@ -1729,6 +1735,8 @@ pub fn parse<M: PhysMem>(mem: &M, rsdp_pa: u64, out: &mut AcpiInfo) -> Result<()
                 });
             }
             b"MCFG" => out.n_mcfg = parse_mcfg(t, &mut out.mcfg),
+            // The first sound one.
+            b"TPM2" if out.tpm2.is_none_or(|(_, len)| len == 0) => out.tpm2 = Some((pa, t.len() as u32)),
             b"DMAR" => parse_dmar(t, out.dmar.insert(Dmar::EMPTY)),
             b"IVRS" => parse_ivrs(t, out.ivrs.insert(Ivrs::EMPTY)),
             // Same reason as the MADT: fill `Pptt` in place. It is about 5 KiB.

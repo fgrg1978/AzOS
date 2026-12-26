@@ -47,7 +47,23 @@ pub(crate) fn report(level: &str, exts: &[Ext]) {
     }
     warn_user_access_fallbacks(exts);
     warn_lacking(exts);
+    say_not_used();
     report_patch();
+}
+
+/// What a CPU may offer and this kernel never turns on: named at every boot, so a present extension on the `[ISA]` line is not read as a
+/// protection held.
+#[cfg(target_arch = "x86_64")]
+const NOT_USED: &[&str] = &["shadow stack in ring 0 (cet-shstk guards programs only)"];
+#[cfg(target_arch = "riscv64")]
+const NOT_USED: &[&str] = &["zicfiss (shadow stack)", "zicfilp (landing pads)"];
+#[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+const NOT_USED: &[&str] = &[];
+
+fn say_not_used() {
+    for name in NOT_USED {
+        let _ = write!(Raw, "[SECURITY] NOT USED by the kernel: {}\n", name);
+    }
 }
 
 /// `(extension, its record)`. RISC-V has none: `sstatus.SUM` is always on.

@@ -55,9 +55,7 @@ fn object_over_a_run(a: u32, pt: usize, va: usize) -> (u32, Vec<usize>) {
 /// down at once, with the table held.
 #[test]
 fn run_member_take_splits_run() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     for bbm in [false, true] {
         let a = fresh_tid();

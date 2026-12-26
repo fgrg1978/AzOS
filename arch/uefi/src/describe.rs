@@ -6,7 +6,7 @@
 
 use azos_fdt_write::{unit, Fdt};
 
-use crate::acpi::{le32, le64, parse_mcfg, table, McfgEntry, PhysMem, Root, SDT_HEADER_LEN};
+use crate::acpi::{is_named, le32, le64, parse_mcfg, table, McfgEntry, PhysMem, Root, SDT_HEADER_LEN};
 use crate::map::{self, Error};
 use crate::pci::{self, Bridge};
 
@@ -19,13 +19,13 @@ pub const MAX_BANKS: usize = 32;
 /// [`MISSING`], and what this machine's tables or firmware left out.
 #[derive(Clone, Copy)]
 pub struct Gaps {
-    names: [&'static [u8]; 12],
+    names: [&'static [u8]; 13],
     n: usize,
 }
 
 impl Default for Gaps {
     fn default() -> Self {
-        let mut names: [&'static [u8]; 12] = [b""; 12];
+        let mut names: [&'static [u8]; 13] = [b""; 13];
         names[..MISSING.len()].copy_from_slice(MISSING);
         Gaps { names, n: MISSING.len() }
     }
@@ -73,10 +73,21 @@ pub struct Tables<'a, M> {
 impl<'a, M: PhysMem> Tables<'a, M> {
     /// The first table with this signature. One that names itself so and is damaged is `Err(damaged)`, not absent.
     pub fn find(&self, signature: &[u8; 4], damaged: &'static str) -> Result<Option<&'a [u8]>, &'static str> {
-        let named = |&pa: &u64| pa != 0 && self.mem.read(pa, 4).is_some_and(|s| s == signature);
-        match self.root.pointers().find(named) {
+        match self.pointer(signature) {
             Some(pa) => table(self.mem, pa).map(Some).ok_or(damaged),
             None => Ok(None),
+        }
+    }
+
+    fn pointer(&self, signature: &[u8; 4]) -> Option<u64> {
+        self.root.pointers().find(|&pa| is_named(self.mem, pa, signature))
+    }
+
+    /// A TPM the firmware names, by a `TPM2` table sound or damaged. Its registers are in AML, so the kernel gets the name alone:
+    /// a TPM that does not work, not a machine without one.
+    pub fn tpm(&self, gaps: &mut Gaps) {
+        if self.pointer(b"TPM2").is_some() {
+            gaps.add(b"tpm");
         }
     }
 }

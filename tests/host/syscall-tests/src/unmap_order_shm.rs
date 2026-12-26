@@ -37,7 +37,9 @@ static WAITER_CAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// **A release takes the layout lock before it clears its booking.** While it waits for the lock another Domain's mapping is revoked, so
 /// every space looks for records without a booking, and a sibling maps an object: the record of the release still has its
 /// booking and its address, and the release leaves the sibling's mapping alone.
-/// Mutant `mo-unmap-before-lock`: the sibling gets the address and the release unmaps what it put there.
+/// Mutant `mo-unmap-before-lock`: the sibling's map reaps the record of the release in progress. With a quarantine of
+/// returned addresses (MM_VA_QUARANTINE_MIB) the address waits and the sibling's map lands elsewhere; without one it gets
+/// the address and the release unmaps what it put there.
 #[test]
 fn release_spares_a_siblings_map() {
     let _g = serial();
@@ -51,14 +53,18 @@ fn release_spares_a_siblings_map() {
     let r_other = resource_of::<Shm>(b, other);
     become_task(a, pt_a);
     let (old, new) = (handle(sys_shm_create_typed(1, 1, 0)), handle(sys_shm_create_typed(1, 1, 0)));
-    assert!(sys_shm_map_typed(old, 0) > 0);
+    let old_va = sys_shm_map_typed(old, 0);
+    assert!(old_va > 0);
+    let old_va = old_va as usize;
     let r_new = resource_of::<Shm>(a, new);
     HOOK_TID.store(b, Ordering::SeqCst);
     HOOK_OBJ.store(r_other, Ordering::SeqCst);
     WAITER_CAP.store(new, Ordering::SeqCst);
-    azos_sched::shim_at_mm_lock(Box::new(|| {
+    azos_sched::shim_at_mm_lock(Box::new(move || {
         revoke_share_now();
         assert!(sys_shm_map_typed(WAITER_CAP.load(Ordering::SeqCst), 0) > 0, "the sibling maps");
+        let space = azos_sched::shim_space(pt_a);
+        assert!(pg::has_obj(space, old_va, old_va + PAGE_SIZE), "the sibling's map reaped the record of a release in progress");
     }));
     assert_eq!(sys_shm_release_typed(old), 0);
     let (va, _) = mo::memobj_mapping_of_ref(a, r_new).expect("the object").expect("the sibling's booking");
@@ -70,9 +76,7 @@ fn release_spares_a_siblings_map() {
 /// Mutants `take-owes-nothing`, `unmap-owed-shot-ignored`.
 #[test]
 fn release_shoots_taken_page() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let (a, b) = (fresh_tid(), fresh_tid());
     let _s = Scene::new(&[a, b]);

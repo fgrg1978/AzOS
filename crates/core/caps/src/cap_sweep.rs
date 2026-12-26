@@ -95,6 +95,14 @@ pub(super) fn sweep_soon() {
     }
 }
 
+/// End the files and sockets left to be ended: the sweeping task, or here for want of one. No table lock may be held.
+pub(super) fn end_soon() {
+    if !ending::fresh() {
+        return;
+    }
+    if sweeper_set() { wake_sweeper() } else { ending::end_withdrawn() }
+}
+
 /// Make the owed sweep, if any, to its end. No table lock may be held.
 pub fn sweep() {
     if let Some(mut s) = Sweep::begin() {

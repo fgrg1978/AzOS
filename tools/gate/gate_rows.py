@@ -92,8 +92,10 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../test"))
 import azos_tools  # noqa: E402
 import ci_split  # noqa: E402
+import host_skips  # noqa: E402
 import row_args  # noqa: E402
 import row_layout  # noqa: E402
 
@@ -1677,70 +1679,41 @@ def check_filters(rs=None, sources=suite_sources, quiet=False):
     return bad
 
 
-HOST_NEEDS_RE = re.compile(r'host_needs!\([^;]*?,\s*"([^"]+)"\s*\);')
 EARLY_RETURN_RE = re.compile(r"^[ \t]*if !?azos_limits[^{\n]*\{\s*return;?\s*\}", re.M)
 # Files whose bare early returns another block converts; an entry whose file has none left fails.
 BARE_OWED = {"tests/host/syscall-tests/src/motor_guards.rs": "the motor block"}
 
 
 def host_skip_sites(root=ROOT):
-    """Every host_needs! of tests/host as (suite, file stem, test fn, needed lines), and every bare
-    early return on an option as file:line."""
-    sites, bare, base = [], [], os.path.join(root, "tests/host")
-    for suite in sorted(os.listdir(base)):
-        for d, ds, fs in os.walk(os.path.join(base, suite)):
-            ds[:] = [x for x in ds if x != "target"]
-            for f in sorted(x for x in fs if x.endswith(".rs")):
-                p = os.path.join(d, f)
-                with open(p, encoding="utf-8", errors="replace") as fh:
-                    raw = fh.read()
-                for m in EARLY_RETURN_RE.finditer(raw):
-                    bare.append("%s:%d" % (os.path.relpath(p, root), raw.count("\n", 0, m.start()) + 1))
-                src = RUST_COMMENT_LINE_RE.sub("", raw)
-                for m in HOST_NEEDS_RE.finditer(src):
-                    fns = TEST_FN_RE.findall(src, 0, m.start())
-                    sites.append((suite, f[:-3], fns[-1] if fns else "", m.group(1).split("+")))
-    return sites, bare
+    """Every host_needs! the host suites run as (suite, module path, test fn, needed lines), and every bare early return on an
+    option as file:line: any of tests/host, and those of the tests a suite takes in from another crate."""
+    sites, found = host_skips.sites(root)
+    bare = {(f, line) for f, line, _, asks in found if "azos_limits::" in asks}
+    for d, ds, fs in os.walk(os.path.join(root, "tests/host")):
+        ds[:] = [x for x in ds if x != "target"]
+        for p in (os.path.join(d, f) for f in fs if f.endswith(".rs")):
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                raw = fh.read()
+            bare |= {(os.path.relpath(p, root), raw.count("\n", 0, m.start()) + 1) for m in EARLY_RETURN_RE.finditer(raw)}
+    return sites, ["%s:%d" % b for b in sorted(bare)]
 
 
-def option_row_runs(r):
-    """(suite, Kconfig lines set, test filter) of an opt_host_row / preset_host_row; None for another row."""
-    a = r["args"]
-    if r["fn"] == "opt_host_row" and len(a) >= 4:
-        return a[1], set(a[2].split("+")), a[3]
-    if r["fn"] == "preset_host_row" and len(a) >= 5:
-        said = {a[3]} | ({a[5]} if len(a) > 5 else set())
-        return a[1], {"%s=n" % l[2:-len(" is not set")] if l.startswith("# CONFIG_") and l.endswith(" is not set") else l
-                      for l in said}, a[4]
-    return None
-
-
-def check_skips(rs=None, found=None, quiet=False, owed=BARE_OWED):
-    """A host test that returns early on an option (host_needs!, tests/host/host_skip.rs) has a row of its
-    suite that sets every line it needs and whose filter names it; a bare early return passes untold."""
+def check_skips(rs=None, found=None, quiet=False, owed=BARE_OWED, base=None):
+    """A host test that returns early on an option the suites' configuration `base` has off (host_needs!, tests/host/host_skip.rs)
+    has a row of its suite that sets every line it needs and names it; a bare early return passes untold."""
     rs = rs if rs is not None else rows()
     sites, bare = found if found is not None else host_skip_sites()
-    runs = [x for x in map(option_row_runs, rs) if x and "$" not in x[0] + x[2]]
-    bad = 0
-    for p in bare:
-        if p.rsplit(":", 1)[0] in owed:
-            continue
-        if not quiet:
-            print("gate_rows: %s returns early on an option without host_needs! (tests/host/host_skip.rs)" % p)
-        bad = 1
-    for f, who in sorted(owed.items()):
-        if not any(p.rsplit(":", 1)[0] == f for p in bare):
-            if not quiet:
-                print("gate_rows: %s has no bare early return left: drop it from BARE_OWED (%s)" % (f, who))
-            bad = 1
-    for suite, stem, fn, need in sites:
-        path = "%s::%s" % (stem, fn)
-        if not any(s == suite and set(need) <= lines and filt and filt in path for s, lines, filt in runs):
-            if not quiet:
-                print("gate_rows: %s %s needs %s: no opt_host_row of the suite sets it and names the test"
-                      % (suite, path, "+".join(need)))
-            bad = 1
-    return bad
+    said = ["%s returns early on an option without host_needs! (tests/host/host_skip.rs)" % p
+            for p in bare if p.rsplit(":", 1)[0] not in owed]
+    said += ["%s has no bare early return left: drop it from BARE_OWED (%s)" % (f, who)
+             for f, who in sorted(owed.items()) if not any(p.rsplit(":", 1)[0] == f for p in bare)]
+    runs = [x for x in (host_skips.row_runs(r["fn"], r["args"]) for r in rs) if x]
+    said += ["%s %s::%s needs %s: no row of the suite sets it and names the test (tools/test/host_skips.py ROWS)"
+             % (suite, path, fn, "+".join(sorted(need)))
+             for suite, path, fn, need in host_skips.unrun(sites, runs, base or host_skips.cell())]
+    for line in said if not quiet else ():
+        print("gate_rows: " + line)
+    return 1 if said else 0
 
 
 def read_needs():
@@ -2264,20 +2237,23 @@ def self_test():
         expect("a file `include!`d into the suite's sources is a source", "included_test" in got)
         expect("a `mod x;` inside an inline module of a non-mod.rs file is a source", "grandchild_test" in got)
     orow = dict(syn, fn="opt_host_row", args=["syn", "s", "CONFIG_A=y+CONFIG_B=n", "m::"])
-    site = ("s", "m", "t", ["CONFIG_A=y", "CONFIG_B=n"])
+    site = ("s", "m", "t", frozenset(["CONFIG_A=y", "CONFIG_B=n"]))
+    skips = functools.partial(check_skips, base=host_skips.Cell(["CONFIG_B=y"]))
     expect("an option row that sets the lines and names the test runs the skip",
-           check_skips([orow], ([site], []), owed={}) == 0)
+           skips([orow], ([site], []), owed={}) == 0)
     for what, r in (("lacks a line", dict(orow, args=["syn", "s", "CONFIG_A=y", "m::"])),
                     ("names another test", dict(orow, args=["syn", "s", "CONFIG_A=y+CONFIG_B=n", "other::"])),
                     ("is of another suite", dict(orow, args=["syn", "u", "CONFIG_A=y+CONFIG_B=n", "m::"])),
                     ("is a plain host row", dict(orow, fn="host_feature_row"))):
-        expect("canary: a row that %s runs the skip" % what, check_skips([r], ([site], []), True, {}) == 1)
+        expect("canary: a row that %s runs the skip" % what, skips([r], ([site], []), True, {}) == 1)
+    expect("a skip the suites' configuration gives needs no row",
+           check_skips([], ([site], []), owed={}, base=host_skips.Cell(["CONFIG_A=y"])) == 0)
     prow = dict(syn, fn="preset_host_row", args=["syn", "s", "cell", "# CONFIG_B is not set", "t", "CONFIG_A=y"])
-    expect("a preset row's lines are the lines it says", check_skips([prow], ([site], []), owed={}) == 0)
-    expect("canary: a bare early return on an option passes", check_skips([orow], ([site], ["x.rs:1"]), True, {}) == 1)
-    expect("an owed file's bare early return is another block's", check_skips([orow], ([site], ["x.rs:1"]), owed={"x.rs": "b"}) == 0)
+    expect("a preset row's lines are the lines it says", skips([prow], ([site], []), owed={}) == 0)
+    expect("canary: a bare early return on an option passes", skips([orow], ([site], ["x.rs:1"]), True, {}) == 1)
+    expect("an owed file's bare early return is another block's", skips([orow], ([site], ["x.rs:1"]), owed={"x.rs": "b"}) == 0)
     expect("canary: an owed file with no bare early return left passes",
-           check_skips([orow], ([site], []), True, {"x.rs": "b"}) == 1)
+           skips([orow], ([site], []), True, {"x.rs": "b"}) == 1)
     with tempfile.TemporaryDirectory() as td:
         os.makedirs(os.path.join(td, "tests/host/s/src"))
         with open(os.path.join(td, "tests/host/s/src/m.rs"), "w") as f:

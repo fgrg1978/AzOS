@@ -4,7 +4,7 @@
 //! `SCHED.SIG` is ignored. One signature covers both files.
 
 use crate::device_record::{DEVICE_ID_LEN, FLOOR_UNKNOWN};
-use crate::parser::{parse_binding, parse_caps, parse_sched, Binding, ParseError};
+use crate::parser::{parse_binding, parse_binding_at, parse_caps_at, parse_sched_at, Binding, ParseError, Place};
 use crate::types::Topology;
 use crate::verify::{verify_signature, VerifyError};
 use crate::AdmissionError;
@@ -224,14 +224,26 @@ pub fn fill_signed<'a>(
     key: &[u8],
     ctx: &DeviceContext,
 ) -> Result<Option<u64>, SignedRefusal> {
+    fill_signed_at(topo, files, key, ctx, &mut Place::default())
+}
+
+/// [`fill_signed`] that leaves in `place` the row and the key the parse was at: after a
+/// [`SignedRefusal::Parse`], the ones refused.
+pub fn fill_signed_at<'a>(
+    topo: &mut Topology<'a>,
+    files: &SignedFiles<'a>,
+    key: &[u8],
+    ctx: &DeviceContext,
+    place: &mut Place<'a>,
+) -> Result<Option<u64>, SignedRefusal> {
     if !cfg!(feature = "topo-verify-skip-canary") {
         verify_signature(files.caps, files.caps_sig, key)
             .map_err(|e| SignedRefusal::Signature(SignedFile::Caps, e))?;
     }
-    let binding = parse_binding(files.caps).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))?;
+    let binding = parse_binding_at(files.caps, place).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))?;
     let counter = check_binding(&binding, files.sched, ctx)?;
-    parse_sched(files.sched, topo).map_err(|e| SignedRefusal::Parse(SignedFile::Sched, e))?;
-    parse_caps(files.caps, topo).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))?;
+    parse_sched_at(files.sched, topo, place).map_err(|e| SignedRefusal::Parse(SignedFile::Sched, e))?;
+    parse_caps_at(files.caps, topo, place).map_err(|e| SignedRefusal::Parse(SignedFile::Caps, e))?;
     Ok(counter)
 }
 

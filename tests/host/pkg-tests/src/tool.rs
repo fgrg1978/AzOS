@@ -398,7 +398,7 @@ fn the_tool_reports_what_is_outdated_and_upgrades_it() {
         s.name = name.into();
         s.version = version.into();
         let image = format!("{}.ELF", name.to_uppercase().replace('-', "_").chars().take(8).collect::<String>());
-        s.images = vec![(image.clone(), vec![1; 50])];
+        s.images = vec![(image.clone(), name.bytes().chain(version.bytes()).collect())];
         s.rows = row(&image, "best_effort", 20, "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }");
         build(&s, &author())
     };

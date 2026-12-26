@@ -116,21 +116,53 @@ fn every_exec_installs_its_image() {
 
 /// A spawn, whatever its row says of scheduling, gives the child its starter's labels before anything judges or runs it. Only a
 /// login's grant takes them off again (`only_a_console_login_starts_clean`).
-/// Mutants `spawn-descend-unwired`, `spawn-principal-row-only`, `session-labels-no-grant`.
+/// What the one function gives is `row_start_tests` of topology-tests.
+/// Mutants `spawn-row-unapplied`, `spawn-starter-untold`, `session-labels-no-grant`.
 #[test]
 fn spawned_child_gets_its_starters_labels() {
     let spawn = code(&body(include_str!("../../../../crates/core/syscall/src/spawn.rs"), "pub fn spawn_path_ex("));
     let at = |needle: &str| spawn.find(needle).unwrap_or_else(|| panic!("the spawn misses {needle}"));
-    let descend = at("letme=azos_sched::current_task_tid();azos_ipc::endpoint::label::descend(me,tid);");
-    assert!(descend < at("azos_sched::rt::reserve(") && descend < at("before_release(&mutchild)"));
-    let principal = at("crate::topo_sched::apply_principal(tid,plan.topology_key,Some(me));");
-    assert!(principal < at("matchsched{crate::topo_sched::TopoSched::Apply{priority,class,declared,floored,..}=>"), "for every answer");
+    let row = at("crate::seed_row::record_row_named(tid,plan.topology_key.as_bytes());");
+    let applied = at("letstart=crate::topo_sched::Start::Spawn{by:azos_sched::current_task_tid()};\
+        letapplied=crate::topo_sched::apply_row(tid,plan.topology_key,sched,start,crate::topo_sched::record_refusal);");
+    assert!(row < applied, "the reservation is judged on the child's row");
+    assert!(applied < at("seed_caps(tid,plan.topology_key)") && applied < at("before_release(&mutchild)"));
 
     let ushell = code(&body(include_str!("../../../../crates/core/syscall/src/ushell.rs"), "pub fn sys_spawn_ex("));
     let session = "ifletSome(login)=session{letdom=azos_sched::domain_of_tid(ctid);\
         if!azos_sched::domain::begin_login(dom,login.root,login.origin){refusal.set(err(Status::Denied));returnfalse;}crate::exec_grant::begin_session(azos_topology::get(),ctid,login.origin);}";
     assert!(ushell.contains(session), "a session starts clean once it is the user's");
     assert_eq!(ushell.matches("begin_session(").count(), 1);
+}
+
+/// The autorun loader gives its program what the row says by the function a spawn uses, once the row and the image are the task's,
+/// and does no step of it by itself. Mutant `autorun-row-unapplied`.
+#[test]
+fn autorun_applies_row_like_spawn() {
+    let loader = code(&body(include_str!("../../../../kernel/src/tasks/loader.rs"), "fn load_and_exec_image("));
+    let at = |needle: &str| loader.find(needle).unwrap_or_else(|| panic!("the loader misses {needle}"));
+    let applied = at("matchtopo_sched::apply_row(tid,row,sched,Start::Autorun,record){");
+    assert!(at("azos_syscall::families::install_autorun(tid,mem_row,&digest);") < applied);
+    assert!(at("exec_commit(prepared)") < applied && applied < at("take_current_task_exec_ctx()"), "before its first instruction");
+    let spawn = code(&body(include_str!("../../../../crates/core/syscall/src/spawn.rs"), "pub fn spawn_path_ex("));
+    for step in ["rt::reserve(", "set_base_priority(", "set_current_sched_params(", "label::begin(", "label::descend(", "set_principal("] {
+        assert!(!loader.contains(step) && !spawn.contains(step), "{step} is the one function's");
+    }
+}
+
+/// A row no task may start from is refused by a spawn, by the autorun loader and by an exec, before anything is built or granted.
+/// The rule is `unlocked_band_row_never_starts` of topology-tests.
+/// Mutants `spawn-any-row-starts`, `autorun-any-row-starts`, `exec-any-row-starts`.
+#[test]
+fn every_start_asks_the_row() {
+    let spawn = code(&body(include_str!("../../../../crates/core/syscall/src/spawn.rs"), "pub fn spawn_path_ex("));
+    let asked = spawn.find("if!crate::topo_sched::may_start(plan.topology_key){").expect("the spawn asks");
+    assert!(asked < spawn.find("spawn_prepare(").expect("the child is made"));
+    let loader = code(&body(include_str!("../../../../kernel/src/tasks/loader.rs"), "fn load_and_exec_image("));
+    let asked = loader.find("if!azos_syscall::topo_sched::may_start(sched_row){").expect("the loader asks");
+    assert!(asked < loader.find("install_image_profile(profile)!=0{").expect("the filter"));
+    let exec = code(&body(include_str!("../../../../crates/core/syscall/src/topo_sched.rs"), "pub fn exec_may_enter("));
+    assert!(exec.contains("may_start(row)&&!matches!("), "{exec}");
 }
 
 /// The spawn asks with the login grant it spent, and has no other way to a yes. Mutant `ssh-admin-unwired`.
@@ -169,7 +201,7 @@ fn threads_told_before_bytes() {
     let fast = code(include_str!("../../../../crates/core/syscall/src/fastpath.rs"));
     let asked = "fnclaim(&mutself,slot:usize)->bool{ifmatches!(self.carry,Carry::Absorb(l)ifazos_ipc::endpoint::label::untold(slot,l)){returnfalse;}if!ipc_fast_claim(";
     assert!(fast.contains(asked), "the claim wakes a caller first");
-    let row = code(&body(include_str!("../../../../crates/core/syscall/src/topo_sched.rs"), "pub fn apply_principal("));
+    let row = code(&body(include_str!("../../../../crates/core/syscall/src/row_start.rs"), "fn apply_principal("));
     assert!(row.contains("label::set_threads_apart(tid,topo.row_threads_apart(row.as_bytes()));"));
 }
 

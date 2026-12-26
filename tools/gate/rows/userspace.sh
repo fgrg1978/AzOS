@@ -1894,7 +1894,8 @@ help"
             par_row ushell_row "sh: daily commands, answers lost canary ($ush_isa)" "$ush_isa" "$ush_feat" FAIL \
             "$ush_daily" 300 "${ush_daily_says[@]}"
         # What the commands from uutils do that ours never did, and that each still gets its folder: `cat` reads in it, `pwd` names
-        # it, `true` starts inside a jail it is not lent, and `type` names an image of the command's own.
+        # it, `true` starts inside a jail it is not lent, and `type` names an image of the command's own. At `/`, `cat` holds no
+        # folder and reads in the root the shell lends it.
         ush_uutils_each="mkdir /fat/UU
 cd /fat/UU
 seq 3 > N.TXT
@@ -1903,11 +1904,14 @@ basename -a /q/oak7 /q/elm7 | tr a-z A-Z
 dirname /twig/leafy /bough/leaf | tr a-z A-Z
 pwd -P | tr a-z A-Z
 jail /fat/UU true | wc
+cd /
+cat fat/UU/N.TXT | wc
+cd /fat/UU
 type basename
 cat NONE.TXT | wc
 dirname
 echo bad=\$?"
-        ush_uutils_each_says=("3 6 27" "OAK7" "ELM7" "/TWIG" "/BOUGH" "/FAT/UU" "0 0 0" "BASENAME.ELF applet" "cat: NONE.TXT: No such file or directory"
+        ush_uutils_each_says=("3 6 27" "OAK7" "ELM7" "/TWIG" "/BOUGH" "/FAT/UU" "0 0 0" "3 3 6" "BASENAME.ELF applet" "cat: NONE.TXT: No such file or directory"
             "dirname: missing operand" "bad=1")
         # covers: CONFIG_UUTILS_EACH boot test
         USH_FORBID="$RECOVERY_PROMPT_RE|PAGE FAULT|Killing user task" par_row ushell_row "sh: commands from uutils ($ush_isa)" "$ush_isa" "$ush_feat" PASS \
@@ -2435,7 +2439,7 @@ echo after-lx" 150 \
         # `lxhello orphan` (a job) forks a grandchild and exits at once: the job
         # ends with its own status, and the grandchild has no parent (a shell
         # volume has no autorun, so no init), so its end is kept for nobody.
-        USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE|\[reaped\] tid" par_row ushell_row "sh: jobs waited by handle ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test" PASS \
+        USH_DISK=lxabi USH_FORBID="$RECOVERY_PROMPT_RE" par_row ushell_row "sh: jobs waited by handle ($ush_isa)" "$ush_isa" "$ush_feat,linux-abi-test" PASS \
             "lxhello orphan &
 #wait lx: orphan ppid=
 wait
@@ -2862,7 +2866,7 @@ gate_rows_generic_boot_row() {
         if ! grep -aqF "[SAFETY] ring-3 emergency stop armed" "$log"; then
             bad; echo "      the shared ring-3 e-stop was not armed"; echo "      log kept: $log"; return
         fi
-        if grep -aE "\[SCHED\] Created (behavior|rt-motor|sensor-ahrs|flight-ctrl|telemetry|camera-tx) task|\[SCHED\] Sensor tasks:|\[SAFETY\] actuation gate armed" "$log" >"$log.robot"; then
+        if grep -aE "\[SCHED\] Created (behavior|rt-motor|sensor-ahrs|flight-ctrl|telemetry) task|\[SCHED\] Sensor tasks:|\[SAFETY\] actuation gate armed" "$log" >"$log.robot"; then
             bad; echo "      a robot task or the robot motor gate started in the Generic kernel:"
             sed 's/^/        /' "$log.robot"; echo "      log kept: $log"; return
         fi

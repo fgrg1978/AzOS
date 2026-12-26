@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! One [`Row`] per slot of each controller. No pipe. `usb/hcK/devN` is controller K, slot N + 1. Class 9 is a hub.
-//! On a build that asks about devices (Kconfig `USB_APPROVE`) a row also says how the device stands, and one that waits for an answer says its name and the number that answers it. A device picks its name: what it can do is in [`Functions`].
+//! The public tree says that a device is there, its class, speed and port and, with Kconfig `USB_APPROVE`, how it stands.
+//! What tells one person's device from another's, its numbers and the words it says of itself, is in the view `inspect.usb`
+//! alone ([`build_names`]), with what a person is asked about it: only the rows that ask hold that view.
 
 use azos_devif::outcome::OK;
 use azos_devif::Out;
@@ -153,37 +155,45 @@ impl UsbClass for Lister {
 }
 
 #[cfg(feature = "inspect")]
-pub use tree::{build, refresh, Ids};
+pub use tree::{build, build_names, refresh, refresh_names, Ids, NameIds};
 
 #[cfg(feature = "inspect")]
 mod tree {
-    use super::{Functions, Lister, Text, HC_MAX, MAX_DEVICES};
+    use super::{Functions, Lister, Row, Text, HC_MAX, MAX_DEVICES};
     use azos_inspect::{Builder, Error, NodeId, Writer};
     use core::fmt::Write as _;
+
+    /// One entry a slot, in the order of [`Lister::rows`]. None for a controller that was not running when the tree was built.
+    type Slots<T> = [[Option<T>; MAX_DEVICES]; HC_MAX];
 
     pub struct Ids {
         devices: NodeId,
         changes: NodeId,
-        /// Of the controllers that were running when the tree was built.
-        dev: [Option<[DevIds; MAX_DEVICES]>; HC_MAX],
+        dev: Slots<DevIds>,
     }
 
     #[derive(Clone, Copy)]
     struct DevIds {
         present: NodeId,
-        vendor: NodeId,
-        product: NodeId,
         class: NodeId,
         speed: NodeId,
         root_port: NodeId,
-        waits: Option<WaitIds>,
+        standing: Option<NodeId>,
+    }
+
+    /// The nodes of the view `inspect.usb`.
+    pub struct NameIds {
+        dev: Slots<OwnIds>,
     }
 
     #[derive(Clone, Copy)]
-    struct WaitIds {
-        standing: NodeId,
-        functions: NodeId,
+    struct OwnIds {
         claim: NodeId,
+        standing: NodeId,
+        root_port: NodeId,
+        vendor: NodeId,
+        product: NodeId,
+        functions: NodeId,
         maker: NodeId,
         name: NodeId,
     }
@@ -219,75 +229,97 @@ mod tree {
         b.dir(parent, n.as_str())
     }
 
-    /// `runs` says which controllers get a subtree. The first always has one. `asks`: devices may wait for an answer.
+    /// `hcK/devN` under `usb`, each filled by `one`. `runs` says which controllers get a subtree. The first always has one.
+    fn slots<'r, 'w, T: Copy>(
+        b: &mut Builder<'r, 'w>,
+        usb: NodeId,
+        runs: impl Fn(u8) -> bool,
+        one: impl Fn(&mut Builder<'r, 'w>, NodeId) -> Result<T, Error>,
+    ) -> Result<Slots<T>, Error> {
+        let mut all: Slots<T> = [[None; MAX_DEVICES]; HC_MAX];
+        for (k, row) in all.iter_mut().enumerate().filter(|(k, _)| *k == 0 || runs(*k as u8)) {
+            let hc = dir(b, usb, "hc", k)?;
+            for (i, d) in row.iter_mut().enumerate() {
+                let dev = dir(b, hc, "dev", i)?;
+                *d = Some(one(b, dev)?);
+            }
+        }
+        Ok(all)
+    }
+
+    /// Each slot in the tree, with its row.
+    fn shown<'a, T: Copy + 'a>(dev: &'a Slots<T>, l: &'a Lister) -> impl Iterator<Item = (T, &'a Row)> + 'a {
+        dev.iter().flatten().zip(l.rows()).filter_map(|(d, r)| Some(((*d)?, r)))
+    }
+
+    /// The `usb` subtree of the public tree, for the controllers `runs` names. `asks`: devices may wait for an answer.
     pub fn build(b: &mut Builder<'_, '_>, parent: NodeId, runs: impl Fn(u8) -> bool, asks: bool) -> Result<Ids, Error> {
         let usb = b.dir(parent, "usb")?;
         let devices = b.u64(usb, "devices", 0)?;
         let changes = b.u64(usb, "changes", 0)?;
-        let none = devices;
-        let mut dev = [None; HC_MAX];
-        for (k, ids) in dev.iter_mut().enumerate().filter(|(k, _)| *k == 0 || runs(*k as u8)) {
-            let hc = dir(b, usb, "hc", k)?;
-            let mut row = [DevIds { present: none, vendor: none, product: none, class: none, speed: none, root_port: none, waits: None }; MAX_DEVICES];
-            for (i, d) in row.iter_mut().enumerate() {
-                let dev = dir(b, hc, "dev", i)?;
-                *d = DevIds {
-                    present: b.u64(dev, "present", 0)?,
-                    vendor: b.u64(dev, "vendor", 0)?,
-                    product: b.u64(dev, "product", 0)?,
-                    class: b.u64(dev, "class", 0)?,
-                    speed: b.u64(dev, "speed", 0)?,
-                    root_port: b.u64(dev, "root_port", 0)?,
-                    waits: None,
-                };
-                if asks {
-                    d.waits = Some(WaitIds {
-                        standing: b.u64(dev, "standing", 0)?,
-                        functions: b.string(dev, "functions", Functions::ROOM, "")?,
-                        claim: b.u64(dev, "claim", 0)?,
-                        maker: b.string(dev, "maker", Text::ROOM, "")?,
-                        name: b.string(dev, "name", Text::ROOM, "")?,
-                    });
-                }
-            }
-            *ids = Some(row);
-        }
+        let dev = slots(b, usb, runs, |b, dev| {
+            Ok(DevIds {
+                present: b.u64(dev, "present", 0)?,
+                class: b.u64(dev, "class", 0)?,
+                speed: b.u64(dev, "speed", 0)?,
+                root_port: b.u64(dev, "root_port", 0)?,
+                standing: if asks { Some(b.u64(dev, "standing", 0)?) } else { None },
+            })
+        })?;
         Ok(Ids { devices, changes, dev })
     }
 
-    /// How many values were not written.
+    /// The view `inspect.usb` under `parent`, whole: who asks a person about a device reads this tree alone.
+    pub fn build_names(b: &mut Builder<'_, '_>, parent: NodeId, runs: impl Fn(u8) -> bool) -> Result<NameIds, Error> {
+        let usb = b.dir(parent, "usb")?;
+        let dev = slots(b, usb, runs, |b, dev| {
+            Ok(OwnIds {
+                claim: b.u64(dev, "claim", 0)?,
+                standing: b.u64(dev, "standing", 0)?,
+                root_port: b.u64(dev, "root_port", 0)?,
+                vendor: b.u64(dev, "vendor", 0)?,
+                product: b.u64(dev, "product", 0)?,
+                functions: b.string(dev, "functions", Functions::ROOM, "")?,
+                maker: b.string(dev, "maker", Text::ROOM, "")?,
+                name: b.string(dev, "name", Text::ROOM, "")?,
+            })
+        })?;
+        Ok(NameIds { dev })
+    }
+
+    /// Rewrite the public subtree. How many values were not written.
     pub fn refresh(w: &Writer<'_>, ids: &Ids, l: &Lister) -> u32 {
         let mut bad = 0;
-        let mut put = |id: NodeId, v: u64| {
-            if w.set_u64(id, v).is_err() {
-                bad += 1;
-            }
-        };
+        let mut put = |id: NodeId, v: u64| bad += u32::from(w.set_u64(id, v).is_err());
         put(ids.devices, l.present() as u64);
         put(ids.changes, l.changes());
-        let shown = ids.dev.iter().zip(l.rows().chunks(MAX_DEVICES)).filter_map(|(d, r)| Some((d.as_ref()?, r)));
-        for (d, r) in shown.flat_map(|(d, r)| d.iter().zip(r)) {
+        for (d, r) in shown(&ids.dev, l) {
             put(d.present, r.present as u64);
-            put(d.vendor, r.vendor as u64);
-            put(d.product, r.product as u64);
             put(d.class, r.class as u64);
             put(d.speed, r.speed as u64);
             put(d.root_port, r.root_port as u64);
-            if let Some(ids) = &d.waits {
-                put(ids.standing, r.standing as u64);
+            if let Some(id) = d.standing {
+                put(id, r.standing as u64);
             }
         }
-        let shown = ids.dev.iter().zip(l.rows().chunks(MAX_DEVICES)).filter_map(|(d, r)| Some((d.as_ref()?, r)));
-        for (ids, r) in shown.flat_map(|(d, r)| d.iter().zip(r)).filter_map(|(d, r)| Some((d.waits?, r))) {
+        bad
+    }
+
+    /// Rewrite the view `inspect.usb`. How many values were not written.
+    pub fn refresh_names(w: &Writer<'_>, ids: &NameIds, l: &Lister) -> u32 {
+        let mut bad = 0;
+        for (d, r) in shown(&ids.dev, l) {
             let mut functions = Line::<{ Functions::ROOM }>::EMPTY;
             if r.present {
                 let _ = write!(functions, "{}", r.functions);
             }
-            for (id, text) in [(ids.functions, functions.as_str()), (ids.maker, r.maker.as_str()), (ids.name, r.name.as_str())] {
+            for (id, text) in [(d.functions, functions.as_str()), (d.maker, r.maker.as_str()), (d.name, r.name.as_str())] {
                 bad += u32::from(w.set_str(id, text).is_err());
             }
-            // Last: whoever reads the claim first never sees it beside what an earlier device in this place said of itself.
-            bad += u32::from(w.set_u64(ids.claim, r.claim).is_err());
+            // The claim last: whoever reads it first never sees it beside what an earlier device in this place said of itself.
+            for (id, v) in [(d.standing, r.standing as u64), (d.root_port, r.root_port as u64), (d.vendor, r.vendor as u64), (d.product, r.product as u64), (d.claim, r.claim)] {
+                bad += u32::from(w.set_u64(id, v).is_err());
+            }
         }
         bad
     }

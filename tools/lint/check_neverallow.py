@@ -42,6 +42,8 @@ feature `neverallow-row-canary` (a ring-3 row that is not an actuation row
 holding a PWM write grant), must REFUSE, naming rule 0. A checker that passed
 it would be one that checks nothing. Three outcomes, never conflated: refused
 (the canary discriminates), admitted (it does not: FAIL), did not build (FAIL).
+It also has `parse_pair`, which tools/sign/gen_config_sig.py asks before it signs a
+CAPS.TOM, read the micro pair, and refuse it with `mem_pages = 0x4000` in a row.
 
     python3 tools/lint/check_neverallow.py [--list] [--canary] [--only SUBSTRING]
 """
@@ -406,6 +408,49 @@ def run_checker(cfg_path, features, files=(), key=None):
     return r.returncode, (r.stdout + r.stderr).strip()
 
 
+def parse_pair(cfg_path, caps, sched):
+    """`(0, output)` when the loader of the image built from `cfg_path` parses this CAPS.TOM and SCHED.TOM,
+    else a code that is not 0 and the refusal, with its row and key, or why the parser could not be built."""
+    import kconfig_to_cargo as k2c
+    cfg = k2c.read_dot_config(cfg_path)
+    c = Config("pair", cfg_path, cfg, micro=cfg.get("CONFIG_MICRO") == "y")
+    files = [os.path.abspath(f) for f in (caps, sched)]
+    return run_checker(cfg_path, c.features + [c.isa_feature], ("--parse", *files), c.key)
+
+
+def micro_pair():
+    """The micro kernel's CAPS.TOM and SCHED.TOM, unsigned."""
+    micro_dir = os.path.join(CONFIG_DIR, "micro-topology")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/build/micro_topology.py"), micro_dir, "--unsigned"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    if r.returncode:
+        lines = r.stderr.decode("utf-8", errors="replace").strip().splitlines()
+        if len(lines) > 2:
+            lines = [lines[0], lines[-1]]
+        why = "\n".join(line[:300] for line in lines) or "no stderr output"
+        sys.exit(f"check-neverallow: micro_topology.py failed (rc {r.returncode})\n{why}")
+    return os.path.join(micro_dir, "CAPS.TOM"), os.path.join(micro_dir, "SCHED.TOM")
+
+
+def parse_canary(cs):
+    """`parse_pair` reads the micro pair, and refuses it by row and key once a number of it is written in hex."""
+    c = next((c for c in cs if c.micro), None)
+    if c is None:
+        print("check-neverallow: FAIL no micro configuration to parse a pair under")
+        return 1
+    caps, sched = micro_pair()
+    hexed = caps + ".hex"
+    with open(caps, encoding="utf-8") as src, open(hexed, "w", encoding="utf-8") as dst:
+        dst.write(src.read() + "\n[task.HEX.ELF]\nmem_pages = 0x4000\n")
+    good, bad = parse_pair(c.path, caps, sched), parse_pair(c.path, hexed, sched)
+    if good[0] == 0 and bad[0] == 2 and "row [task.HEX.ELF], key mem_pages" in bad[1]:
+        print(f"check-neverallow: the parser reads a pair and refuses a hex number: {bad[1].splitlines()[-1][:160]}")
+        return 0
+    print(f"check-neverallow: FAIL the pair was read with rc {good[0]} and its hex copy with rc {bad[0]}:")
+    print("    " + "\n    ".join((good[1] + "\n" + bad[1]).splitlines()[-8:]))
+    return 1
+
+
 def canary(cs):
     """The checker must refuse the canary topology."""
     c = next((c for c in cs if not c.micro and "+qemu" in c.name), cs[0])
@@ -434,26 +479,15 @@ def main():
                 print(f"{c.name}: {' '.join(c.features)} {c.isa_feature or ''}".rstrip())
             return 0
         if "--canary" in argv:
-            return canary(cs)
+            return canary(cs) | parse_canary(cs)
         groups = {}
         for c in cs:
             groups.setdefault(c.key, []).append(c)
-        micro_dir = os.path.join(CONFIG_DIR, "micro-topology")
         failures, unbuildable = [], []
         for key, members in groups.items():
             c = members[0]
             feats = c.features + ([c.isa_feature] if c.isa_feature else [])
-            files = ()
-            if c.micro:
-                r = subprocess.run([sys.executable, os.path.join(ROOT, "tools/build/micro_topology.py"), micro_dir, "--unsigned"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-                if r.returncode:
-                    lines = r.stderr.decode("utf-8", errors="replace").strip().splitlines()
-                    if len(lines) > 2:
-                        lines = [lines[0], lines[-1]]
-                    why = "\n".join(line[:300] for line in lines) or "no stderr output"
-                    sys.exit(f"check-neverallow: micro_topology.py failed (rc {r.returncode})\n{why}")
-                files = (os.path.join(micro_dir, "CAPS.TOM"), os.path.join(micro_dir, "SCHED.TOM"))
+            files = micro_pair() if c.micro else ()
             rc, out = run_checker(c.path, feats, files, c.key)
             names = ", ".join(m.name for m in members)
             # `azos_limits` refuses a configuration whose sizes no kernel

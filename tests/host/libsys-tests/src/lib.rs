@@ -626,7 +626,7 @@ mod inspect_keys {
     fn only_introspection_regions_are_words() {
         for key in [
             SHM_INSPECT_PUBLIC, SHM_INSPECT_ADMIN, SHM_INSPECT_NAMES, SHM_INSPECT_RPC, SHM_INSPECT_MCP, SHM_INSPECT_COMPONENTS,
-            SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE,
+            SHM_INSPECT_LOGINS, SHM_INSPECT_CLOCK, SHM_INSPECT_DEVICE, SHM_INSPECT_USB,
         ] {
             assert!(is_inspect_key(key), "{key:#x}");
         }

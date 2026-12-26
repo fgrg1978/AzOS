@@ -218,8 +218,8 @@ pub(super) const MCPD_CAPS: &[CapSpec] = &[
 /// [`SSH_ADMIN_IMAGES`], see [`sshd_caps`]) and
 /// the kernel's view of the signed topology's logins ([`INSPECT_LOGINS_CAP`]) and
 /// the right to listen ([`NET_SERVE`]): it dials nobody. Where an administrator
-/// may answer for a USB device over SSH ([`SSH_ASKS_USB`]) it also reads the public
-/// introspection region, which lists the devices that wait.
+/// may answer for a USB device over SSH ([`SSH_ASKS_USB`]) it also reads the view
+/// that lists the devices that wait ([`INSPECT_USB_CAP`]).
 /// `/fat` is its own directory: its log and the images it checks before a
 /// start are files there.
 ///
@@ -251,7 +251,7 @@ pub(super) const SSHD_CAPS_COREUTIL: &[CapSpec] =
 
 const SSHD_FIRST: [CapSpec; 3] = [ENTROPY_READ, KEYS_SIGNER, FAT_KEPT];
 const SSHD_LAST: [CapSpec; 2 + SSH_ASKS_USB as usize] = {
-    let mut last = [INSPECT_PUBLIC_CAP; 2 + SSH_ASKS_USB as usize];
+    let mut last = [INSPECT_USB_CAP; 2 + SSH_ASKS_USB as usize];
     last[0] = INSPECT_LOGINS_CAP;
     last[1] = NET_SERVE;
     last

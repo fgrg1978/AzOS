@@ -52,6 +52,8 @@ lint	areas/	placed	-
 lint	profile_cut_lint.py	placed	-
 lint	gate_select_lint.py	placed	-
 lint	gate_shared_lint.py	placed	-
+lint	gate_text_lint.py	placed	-
+lint	gate_text_lint.tsv	placed	-
 lint	gate_literals_lint.py	placed	-
 lint	gate_literals_lint.baseline	placed	-
 lint	limits_presence_lint.py	placed	-
@@ -170,6 +172,7 @@ lib	qemu_count.sh	placed	-
 lib	rust_channel.sh	placed	-
 lib	rustc_cache.sh	placed	-
 test	host_env.sh	placed	-
+test	host_skips.py	placed	-
 test	main_baseline.sh	placed	-
 test	mutate.py	placed	-
 test	mutants.tsv	placed	-

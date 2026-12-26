@@ -38,7 +38,14 @@ impl Server {
         // The process owns the object, not the thread.
         let owner = azos_sched::group::proc_tid(tid);
         match memobj_set_volatile_ref(owner, r, volatile) {
-            Ok(purged) => Out::ok(purged),
+            Ok(purged) => {
+                if volatile && !purged {
+                    if let Some(b) = azos_sched::domain::budget(azos_sched::domain_of_tid(tid)) {
+                        b.forget_dry();
+                    }
+                }
+                Out::ok(purged)
+            }
             Err(MemObjError::Cap(_)) => {
                 self.0.deny(CapPerms::WRITE);
                 Out::err(outcome::DENIED)

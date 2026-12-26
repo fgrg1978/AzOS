@@ -75,10 +75,10 @@ fn the_ssh_row_is_seeded_with_the_signer_mask() {
     let _g = crate::harness::serial();
     crate::endpoint::__endpoint_reset_for_tests();
     let topo = azos_topology::default_minimal();
-    let Some(row) = topo.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_SSHD_IMAGE) else {
-        assert!(!azos_topology::builder::SSHD_ROW);
-        return;
-    };
+    let row = topo.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_SSHD_IMAGE);
+    assert_eq!(row.is_some(), azos_topology::builder::SSHD_ROW);
+    host_needs!(azos_topology::builder::SSHD_ROW, "CONFIG_SSHD=y");
+    let row = row.expect("the row the option adds");
     let tid = fresh_tid();
     let mut minted = 0;
     for cap in topo.caps_of(row).iter().filter(|c| c.target.as_bytes() == b"keys") {

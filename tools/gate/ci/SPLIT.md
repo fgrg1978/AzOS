@@ -47,7 +47,6 @@ area/actuation-domains.sh ^(subdir_host_cfg)$
 area/arch-aarch64.sh ^(entropy_firmware_dtb|entropy_boot_verdict|hyp_halt_row)$
 area/block.sh ^(blk_stall_qemu)$
 area/build-gate.sh ^(farm_board_row)$
-area/buses-sensors.sh ^(tpm_swtpm_up|tpm_swtpm_down|tpm_bus_verdict)$
 area/caps-syscall.sh ^(pid_max_dt_cfg|domain_host_cfg|lent_revoke_verdict)$
 area/crypto-ota.sh ^(at_opt_level)$
 area/ipc.sh ^(rng3_config|rng3_verdict|rtc3_config|rtc3_verdict|drvaz_resign|drvaz_boot)$

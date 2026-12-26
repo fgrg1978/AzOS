@@ -710,6 +710,11 @@ exec 7>&1
 #@fn par_shared
 #@fn ci_clone
 #@fn free_tcp_port
+#@fn tpm_state_new
+#@fn tpm_swtpm_start
+#@fn tpm_swtpm_up
+#@fn tpm_swtpm_down
+#@fn tpm_bus_verdict
 #@fn par_ready
 #@fn par_qemu_count
 #@fn par_kill_tree
@@ -6209,9 +6214,6 @@ fi
 #@slot sbom_row
 
 #@fn hvf_host
-#@fn tpm_swtpm_up
-#@fn tpm_swtpm_down
-#@fn tpm_bus_verdict
 #@slot preset_boot_row
 for pb_preset in generic robot server gateway iot_hmi desktop firmware wearable industrial automotive microvm ia laptop; do
     for pb_isa in riscv64 aarch64 x86_64; do

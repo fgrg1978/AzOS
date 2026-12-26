@@ -39,6 +39,13 @@
 //! packages are not to blame and the trial stands. A trial begins only at a boot whose slot has no failed boot behind it,
 //! so it has its two boots and never the slot's last one; until then a new package waits, staged, and the console says so.
 //!
+//! # A system on trial
+//!
+//! A system that is not the last confirmed one ([`Boot::on_trial`]) may refuse a package the confirmed one runs, and may
+//! be rolled back to it. So it takes nothing away: it merges the packages it admits, records its refusals, and leaves
+//! `APPS/`, the staged files, the upgrades in flight and a package trial as they are. No new package is written either: its
+//! programs could take the file names of one that is only refused here. The first boot of a confirmed system does it all.
+//!
 //! # Launch grants
 //!
 //! A row that says `start = true` is started at boot by the component manager
@@ -82,7 +89,7 @@ use azos_abi::cap::{launch_name, CapKind, CapPerms};
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 use super::engine::{BlockDev, DirEntry, Error, Kind, SnapView, Volume};
 use azos_pkg::apply::{
-    binding_conflict, encode_table, requested, staged_name, trial_next, BootWhy, Next, SnapRec, SnapState, Table, APPS_DIR,
+    binding_conflict, encode_table, file_taken, requested, staged_name, trial_next, BootWhy, Next, SnapRec, SnapState, Table, APPS_DIR,
     is_parked, supersede_iter, DELETE_REQUESTS, DELETE_REQUESTS_MAX, JOURNAL, SNAPSHOT_LABEL, SNAP_MAX, SUPERSEDE, SUPERSEDE_FILE_MAX, TABLE, TABLE_MAX,
 };
 use azos_pkg::index::{self, assess, Installed};
@@ -121,6 +128,8 @@ pub struct Boot<'d> {
     pub log_seen: u32,
     /// `BootValidation::max_attempts`.
     pub max_attempts: u32,
+    /// The slot that runs is not the record's `last_good`.
+    pub on_trial: bool,
     /// Kconfig `PKG_SEC_FLOOR_ENFORCE`: read each signer's stored repository
     /// index and mark the programs of a package below its security floor
     /// ([`AppliedImage::below_floor`]).
@@ -521,10 +530,9 @@ type Bound = Vec<(Vec<u8>, [u8; 32], [u8; 32], Vec<u8>)>;
 /// name are left to the row check.
 fn admit_bound(v: &Verified<'_, 'static>, rows: &'static [u8], topo: &mut Topology<'static>, boot: &Boot<'_>, bound: &mut Bound) -> Result<Admitted, Refusal> {
     let owner = v.owner();
-    let file_taken = v.meta.images().iter().any(|im| {
-        bound.iter().any(|(row, _, _, file)| file == im.name.as_bytes() && (row != file || !im.row.is_empty()))
-    });
-    if file_taken || binding_conflict(bound.iter().map(|(n, s, o, _)| (n.as_slice(), s, o)), &owner, v.meta.images(), boot.shipped) {
+    if file_taken(bound.iter().map(|(row, _, _, file)| (row.as_slice(), file.as_slice())), v.meta.images())
+        || binding_conflict(bound.iter().map(|(n, s, o, _)| (n.as_slice(), s, o)), &owner, v.meta.images(), boot.shipped)
+    {
         return Err(Refusal::Boot(BootWhy::Binding));
     }
     let a = admit(v, rows, topo, &boot.device)?;
@@ -993,6 +1001,10 @@ pub fn apply<D: BlockDev>(
     let mut waiting = false;
     if let Some(trial) = st.recs.iter().copied().find(|r| r.state == SnapState::Trial) {
         match trial_next(trial.base_prior, boot.prior_unconfirmed, boot.max_attempts, trial.base_good, boot.good) {
+            Next::RollBack if boot.on_trial => {
+                sink.note(format_args!("[PKG] trial of snapshot {} is left to a confirmed system: this one is on trial", trial.id));
+                waiting = true;
+            }
             Next::Confirm => {
                 for r in st.recs.iter_mut().filter(|r| r.id == trial.id) {
                     r.state = SnapState::Kept;
@@ -1193,6 +1205,11 @@ pub fn apply<D: BlockDev>(
         if !holds_images(vol, apps, &v) {
             if waiting {
                 sink.note(format_args!("[PKG] {} waits for the trial to end", core::str::from_utf8(name).unwrap_or("?")));
+            } else if boot.on_trial {
+                sink.note(format_args!(
+                    "[PKG] {} waits: this system is on trial; it is applied at the first start after a confirmed boot",
+                    core::str::from_utf8(name).unwrap_or("?")
+                ));
             } else if boot.prior_unconfirmed != 0 {
                 sink.note(format_args!(
                     "[PKG] {} waits: {} boot(s) before this one were not confirmed; it is applied at the first start after a confirmed boot",
@@ -1232,7 +1249,7 @@ pub fn apply<D: BlockDev>(
 
     // Settle: a new version applied and confirmed takes its old version's staged
     // file away; a pair whose new version is gone is dropped.
-    let pairs = if pairs.is_empty() || !heads_whole {
+    let pairs = if pairs.is_empty() || !heads_whole || boot.on_trial {
         // A version whose head cannot be read is not a version that is gone.
         pairs
     } else {
@@ -1292,7 +1309,7 @@ pub fn apply<D: BlockDev>(
         .chain(reinstated.iter().flat_map(|r| r.images.iter().map(|im| im.name.as_slice())))
         .collect();
     // The programs of a package that is staged and not applied are not strays.
-    let keep_programs = unread || !skipped.is_empty();
+    let keep_programs = unread || !skipped.is_empty() || boot.on_trial;
     let stray = !keep_programs && apps.is_some_and(|a| vol.readdir(a).is_ok_and(|es| es.iter().any(|e| !wanted.contains(&e.name.as_slice()))));
 
     if !admitted.is_empty() {
@@ -1410,7 +1427,7 @@ pub fn apply<D: BlockDev>(
     // of the staging directory with its refusal on record, so the pair ends and
     // its old version is simply the package: the next boot does not try again.
     let dead: Vec<&([u8; 32], u64, Refusal)> = refused.iter().filter(|(id, _, _)| pairs.iter().any(|(_, n)| n == id)).collect();
-    if !dead.is_empty() && !canary_supersede {
+    if !dead.is_empty() && !canary_supersede && !boot.on_trial {
         // Journalled with the removal, as a rolled-back trial's packages are.
         let _ = grouped(vol, |v| {
             for (id, signer, why) in &dead {

@@ -98,6 +98,35 @@ fn restamp_checks_both_ends() {
     let _ = vfs::vfs_unlink(b"/tmp/ref-restamp");
 }
 
+/// A move is undone past the quota of who had the file. One who has ended gets nothing: the caller is told to close it, and it is asked
+/// only for a file that is the holder's.
+///
+/// Mutant `file-back-asks-nobody`: the ended owner has it again.
+#[test]
+fn file_back_to_its_owner() {
+    let _g = serial();
+    super::vfs_open_close::vfs_once();
+    let mut t = Box::new(vfs::FdTable::new());
+    let fd = vfs::vfs_open(&mut *t, b"/tmp/ref-back", O_RDWR | O_CREAT | O_TRUNC);
+    assert!(fd >= 0);
+    let file = vfs::fd_ref(&*t, fd);
+    vfs::fd_set_owner(&mut *t, fd, 9);
+    for _ in 0..vfs::FDS_PER_TASK {
+        let f = vfs::vfs_open(&mut *t, b"/tmp/ref-back", O_RDONLY);
+        assert!(f >= 0);
+        vfs::fd_set_owner(&mut *t, f, 7);
+    }
+    let unasked = |_: u32| -> bool { panic!("asked of a file that is not the holder's") };
+    assert_eq!(vfs::fd_give_back(&mut *t, file, 8, 7, unasked), vfs::GivenBack::Not);
+    assert_eq!(vfs::fd_give_back(&mut *t, file, 9, 7, |o| o == 7), vfs::GivenBack::Orphan(fd));
+    assert_eq!(vfs::fd_owner(&*t, fd), Some(9), "an ended task was given a file");
+    assert_eq!(vfs::fd_give_back(&mut *t, file, 9, 7, |o| o != 7), vfs::GivenBack::Back);
+    assert_eq!(vfs::fd_owner(&*t, fd), Some(7), "over its quota, and its own");
+    assert_eq!(vfs::fd_release_owned(&mut *t, 7), vfs::FDS_PER_TASK + 1);
+    assert_eq!(vfs::fd_give_back(&mut *t, file, 7, 9, unasked), vfs::GivenBack::Not, "closed");
+    let _ = vfs::vfs_unlink(b"/tmp/ref-back");
+}
+
 /// An open says why it failed, and the kernel's own callers still read -1.
 /// **Canary.** Answer `Err(FsErr::Io)` for a failed stat in `stream_open`: the missing name reads as a device failure.
 #[test]

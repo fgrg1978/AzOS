@@ -12,6 +12,10 @@ SignedRefusal::TooLarge (crates/core/topology/src/signed.rs). A .config in the
 tree is never read for it: without --kconfig the size is not checked and a
 warning says so.
 
+A CAPS.TOM is signed for a .config only after the loader's parser read it with
+its SCHED.TOM. The parser of the cases is a stand-in for `parse_pair` of
+tools/lint/check_neverallow.py, whose own canary runs the real one.
+
 The TEST key signs for a QEMU board alone: a CAPS.TOM or a CONFIG.INI of
 another board's .config is refused, whatever path names the key. The TEST key
 of the cases is a throwaway one in the copy's own tree.
@@ -31,7 +35,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../
 import azos_tools  # noqa: E402
 
 ROOT = Path(azos_tools.ROOT)
-REFUSALS = {"size": "    if size > limit:\n", "test key": "    if not emulated:\n"}
+REFUSALS = {"size": "    if size > limit:\n", "test key": "    if not emulated:\n", "parse": "    if code != 0:\n"}
+HEXED = b"[task.A.ELF]\nmem_pages = 0x4000\n"
+PARSER = """def parse_pair(kconfig, caps, sched):
+    text = open(caps, "rb").read()
+    if b"unbuilt" in text:
+        raise RuntimeError("no parser")
+    open(sched, "rb").close()
+    return (2, "row [task.A.ELF], key mem_pages") if b"0x4000" in text else (0, "parsed")
+"""
 
 
 def tool_copy(td, without):
@@ -39,6 +51,9 @@ def tool_copy(td, without):
         dst = Path(td) / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy(ROOT / rel, dst)
+    parser = Path(td) / "tools/lint/check_neverallow.py"
+    parser.parent.mkdir(parents=True)
+    parser.write_text(PARSER)
     tool = Path(td) / "tools/sign/gen_config_sig.py"
     if without is not None:
         text = tool.read_text()
@@ -54,10 +69,13 @@ def tool_copy(td, without):
     return tool
 
 
-def sign(tool, td, name, size, kconfig_lines, extra=(), key="test_priv.bin"):
+def sign(tool, td, name, text, kconfig_lines, extra=(), key="test_priv.bin", sched=True):
+    """One run over `text` (a size: that many bytes of comment), with a SCHED.TOM beside it unless not `sched`."""
     d = Path(tempfile.mkdtemp(prefix="case-", dir=td))
     f = d / name
-    f.write_bytes(b"#" * size)
+    if sched:
+        (d / "SCHED.TOM").write_bytes(b"")
+    f.write_bytes(b"#" * text if isinstance(text, int) else text)
     args = [sys.executable, str(tool), str(f), "--priv", str(Path(td) / "tools/keys" / key), "--out", str(d / "out.sig")]
     if kconfig_lines is not None:
         (d / "image.config").write_text("".join(f"{ln}\n" for ln in kconfig_lines))
@@ -99,7 +117,20 @@ def run_cases(without=None):
             ("a board's CONFIG.INI under the TEST key is refused", "CONFIG.INI", 10, board, ini, False, only, "test_priv.bin"),
             ("a board's CONFIG.INI under its own key signs", "CONFIG.INI", 10, board, ini, True, "", "fleet.bin"),
         ]
-        for what, name, size, lines, extra, signs, needle, key in [(*c, "test_priv.bin") for c in cases] + keyed:
+        # What the parser of the loader refuses, or cannot be asked about.
+        parsed = [
+            ("a CAPS.TOM the loader refuses is not signed", "CAPS.TOM", HEXED, cfg, (), False, "key mem_pages", "test_priv.bin"),
+            ("nor under another name with --topology caps", "caps.new", HEXED, cfg, ("--topology", "caps"), False, "key mem_pages",
+             "test_priv.bin"),
+            ("nor when the parser cannot be built", "CAPS.TOM", b"# unbuilt", cfg, (), False, "could not be run", "test_priv.bin"),
+            ("nor with a --sched that is not there", "CAPS.TOM", 10, cfg, ("--sched", "/nonexistent/SCHED.TOM"), False, "--sched",
+             "test_priv.bin"),
+            ("no --kconfig: signed with a warning", "CAPS.TOM", HEXED, None, (), True, "text not parsed", "test_priv.bin"),
+        ]
+        alone, written = sign(tool, td, "CAPS.TOM", 10, cfg, sched=False)
+        if alone.returncode != 1 or written or "--sched" not in alone.stderr:
+            failures.append(f"a CAPS.TOM with no SCHED.TOM beside it: rc={alone.returncode}, written={written}")
+        for what, name, size, lines, extra, signs, needle, key in [(*c, "test_priv.bin") for c in cases] + keyed + parsed:
             r, written = sign(tool, td, name, size, lines, extra, key)
             ok = (r.returncode == 0 and written) if signs else (r.returncode == 1 and not written)
             ok = ok and needle in r.stderr

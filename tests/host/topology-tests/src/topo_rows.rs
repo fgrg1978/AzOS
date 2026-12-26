@@ -1831,6 +1831,22 @@ fn clear_forgets_erased_logins() {
     assert!(t.erased_logins().is_empty());
 }
 
+/// **A cleared topology holds nothing of the one before it:** the slot of a refused set is the one the built-in topology fills.
+#[test]
+fn clear_leaves_an_empty_topology() {
+    let (sched, caps) = kitchen_sink();
+    let pinned = format!("{CLOCK}masters = [\"{GM_A}\", \"{GM_B}\"]\ntrusted = [\"{GM_A}\"]\n");
+    let caps = format!("format = 1\n{}", caps.replace(CLOCK, &pinned));
+    let (mut t, r) = parse_with(&sched, &caps);
+    assert_eq!(r, Ok(()));
+    assert!(t.clock().pins_masters());
+    t.clear();
+    assert_eq!(first_difference(&t, &Box::new(Topology::empty())), None);
+    assert!(!t.clock().pins_masters());
+    assert_eq!(parse_caps(b"format = 1\n[clock]\nptp_domain = 1\n", &mut t), Ok(()));
+    assert!(t.clock().masters().is_empty() && t.clock().trusted().is_empty(), "the next row names no grandmaster");
+}
+
 /// A login name is at most the width the keys interface carries (16 bytes):
 /// a longer one would authenticate over SSH and never be named to the kernel.
 ///

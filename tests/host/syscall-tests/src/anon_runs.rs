@@ -24,18 +24,6 @@ const RO: u64 = 1;
 const BRK: u64 = 0x10_0000;
 const RUN: usize = 16;
 
-fn on() -> bool {
-    azos_limits::MM_ANON_RUNS
-}
-
-/// A suite that skipped says so, and the gate row refuses a run that says it.
-fn off() -> bool {
-    if !on() {
-        eprintln!("NOT RUN: MM_ANON_RUNS is off in this cell");
-    }
-    !on()
-}
-
 /// Shootdowns the arch shim saw: `(root, va, len)`.
 static SHOTS: std::sync::Mutex<Vec<(usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
@@ -124,15 +112,13 @@ const TABLES: usize = 3;
 
 #[test]
 fn anon_fault_maps_whole_run() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         anon_fault_maps_whole_run_in(napot);
     }
 }
 
 fn anon_fault_maps_whole_run_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -159,9 +145,7 @@ fn anon_fault_maps_whole_run_in(napot: bool) {
 
 #[test]
 fn partial_region_falls_back() {
-    if off() {
-        return;
-    }
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     let _g = serial();
     let _s = RunScene::new(false);
     let pt = space();
@@ -178,15 +162,13 @@ fn partial_region_falls_back() {
 
 #[test]
 fn protect_one_page_breaks_run() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         protect_one_page_breaks_run_in(napot);
     }
 }
 
 fn protect_one_page_breaks_run_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -208,15 +190,13 @@ fn protect_one_page_breaks_run_in(napot: bool) {
 
 #[test]
 fn munmap_part_keeps_the_rest() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         munmap_part_keeps_the_rest_in(napot);
     }
 }
 
 fn munmap_part_keeps_the_rest_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -244,9 +224,7 @@ fn another_thread_faults() {
 /// A fault that lost its run to another thread between its look and its install gives the run's frames back.
 #[test]
 fn raced_run_frees_its_frames() {
-    if off() {
-        return;
-    }
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     let _g = serial();
     let _s = RunScene::new(false);
     let pt = space();
@@ -265,6 +243,7 @@ fn raced_run_frees_its_frames() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_splits_a_run() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         fork_splits_a_run_in(napot);
     }
@@ -272,9 +251,6 @@ fn fork_splits_a_run() {
 
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn fork_splits_a_run_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -300,15 +276,13 @@ fn fork_splits_a_run_in(napot: bool) {
 /// A page of a run the reclaimer takes leaves alone: the run is split, the other fifteen keep their frames as plain leaves, and a failed store puts the page back.
 #[test]
 fn reclaim_takes_run_members() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         reclaim_takes_run_members_in(napot);
     }
 }
 
 fn reclaim_takes_run_members_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -336,15 +310,13 @@ fn reclaim_takes_run_members_in(napot: bool) {
 /// The split is part of the take, behind the checks of the space: one whose records are gone (as at an exit) or that a fork or a pause holds is left as it is, run whole and nothing shot down.
 #[test]
 fn reclaim_split_follows_checks() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         reclaim_split_follows_checks_in(napot);
     }
 }
 
 fn reclaim_split_follows_checks_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -371,15 +343,13 @@ fn reclaim_split_follows_checks_in(napot: bool) {
 /// Compaction lifts a page of a run as the reclaimer does: the run is split under the space's lock and shot down whole, the other fifteen keep their frames as plain leaves, and the way back puts the page where it was.
 #[test]
 fn compaction_splits_a_run() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         compaction_splits_a_run_in(napot);
     }
 }
 
 fn compaction_splits_a_run_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -401,15 +371,13 @@ fn compaction_splits_a_run_in(napot: bool) {
 /// A take the checks refuse after the split (the frame is shared) leaves the run split: the run is shot down all the same, or a hart keeps translating the old run entry.
 #[test]
 fn refused_take_shoots_split() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         refused_take_shoots_split_in(napot);
     }
 }
 
 fn refused_take_shoots_split_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -459,15 +427,13 @@ fn l0_slot(root: usize, va: usize) -> *mut u64 {
 
 #[test]
 fn change_waits_for_parked_member() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         change_waits_for_parked_member_in(napot);
     }
 }
 
 fn change_waits_for_parked_member_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -523,15 +489,13 @@ fn park_the_run() {
 /// Canary `contig-run-parked-return-canary`: the split returns with the word parked.
 #[test]
 fn change_ends_when_run_parked() {
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     for napot in ENCODINGS {
         change_ends_when_run_parked_in(napot);
     }
 }
 
 fn change_ends_when_run_parked_in(napot: bool) {
-    if off() {
-        return;
-    }
     let _g = serial();
     let _s = RunScene::new(napot);
     let pt = space();
@@ -555,9 +519,7 @@ fn change_ends_when_run_parked_in(napot: bool) {
 /// Tearing a space down frees each member's own frame: a NAPOT word names the run's base for every member, and freeing that frame sixteen times would leak the other fifteen.
 #[test]
 fn teardown_frees_each_member() {
-    if off() {
-        return;
-    }
+    host_needs!(azos_limits::MM_ANON_RUNS, "CONFIG_MM_ANON_RUNS=y");
     let _g = serial();
     for napot in ENCODINGS {
         let _s = RunScene::new(napot);

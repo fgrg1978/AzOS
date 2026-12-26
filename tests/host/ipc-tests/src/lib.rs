@@ -2,6 +2,11 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The `azos_ipc` crate cannot be built for the host, so each module is pulled in with `#[path]`.
 
+#[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+
 // The compiled sources name driver crates. One host stand-in serves them.
 extern crate ipc_test_drivers as azos_drv_irqchip;
 

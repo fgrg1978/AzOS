@@ -129,7 +129,8 @@ impl CapTable {
         let (up, went) = (self.warrant(i).parent.load(Relaxed), how(mode));
         // A socket ends with the last handle its Domain has on it: the revoke of a copy leaves the one it was made from, and what is
         // another Domain's by now.
-        let object = if went == Went::Swept && !(kind.names_socket() && self.named_beside(i, kind, resource)) {
+        let ends = went == Went::Swept || mode == Free::Lost;
+        let object = if ends && !(kind.names_socket() && self.named_beside(i, kind, resource)) {
             ending::ends(kind, resource, self.owner.load(Relaxed))
         } else {
             None
@@ -178,7 +179,7 @@ pub(super) fn is_file(w: u64) -> bool {
 
 fn how(mode: Free) -> Went {
     match mode {
-        Free::Delete => Went::Closed,
+        Free::Delete | Free::Lost => Went::Closed,
         Free::Move => Went::Moved,
         Free::Revoke => Went::Revoked,
         Free::Swept => Went::Swept,

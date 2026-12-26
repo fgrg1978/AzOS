@@ -276,6 +276,13 @@ record in between, nothing is confirmed. A BOOTMETA write counts only once the r
 and its plain projection read back as written; a failed write confirms nothing, and the
 writer reports the failure to its caller.
 
+An install and a switch write only the slot that does not run (`ota_free_slot_pure`):
+the inactive one, while the record names the running one. The receiver asks for the slot
+at each push, and the guard and the commit refuse an image made ready for another
+(`NotInactive`): an install or a rollback before the restart may have moved the record.
+One update writes at a time: a kernel-only install holds the slot from its guard to its commit
+(`SlotClaim`) and a switch for its whole length, and whichever comes second is refused (`Busy`).
+
 The kernel-only receive keeps the switch's guards (`ota_recv_allowed_pure`): it
 refuses while the record does not name the slot that is running, while the
 active slot is on trial (it is not `last_good`), and while this boot is
@@ -388,7 +395,9 @@ together because they share one slot.
    leaves no marker, and "no marker" is what the switch reads as "not staged".
    The installer holds no authority over the boot record: its part in an update
    is a write tree on `/fat/PKG` and `READ` on the `ota` endpoint (to learn the
-   inactive slot).
+   slots). It stages opposite the slot that runs, and only while the record names that slot as the active
+   one: after a rollback asked for before the restart it refuses (`update slot`), as it does when nothing says which slot runs
+   (`update boot slot not reported`; `ota status` shows it as `running ?`).
 2. **Switch** (`ota_update_switch`, reached through `OTA_OP_SWITCH` on the
    kernel-hosted `ota` endpoint, needs `WRITE`; `OTA.ELF switch` is the tool). The stager's verdict is not a
    trust anchor, so `update::verify_set` runs again, with the key and floors only
@@ -398,7 +407,10 @@ together because they share one slot.
    floors (`ota_update_allowed_pure`, `SwitchRefusal`). With no update key
    installed (an all-zero `SECURE_BOOT_PUBKEY`) the switch answers `NoKey`. The
    switch refuses while this boot is unconfirmed (`BootUnconfirmed`) or another
-   switch runs (`Busy`).
+   switch or a kernel-only install writes the slot (`Busy`). A stage from ring 3 cannot hold that claim, so the two look for
+   each other: the installer writes `STAGE.NOW` in the directory and then asks for the slots again, an answer that waits for
+   whoever is writing the record; the switch, while it owns the record and before it writes it, looks for that file and then for
+   the marker of the set it verified (`update::still_staged`). Whichever comes second refuses, and the chosen set stays whole.
 3. **Boot** (`ota_install_boot_set`, first thing after the volume mounts). A slot
    with a signed set makes the set's files the ones the root of the volume names,
    but only when BOOTMETA records a non-zero `sec_epoch` for the slot and the
@@ -700,7 +712,10 @@ confirmed, or rolled back to the snapshot with the packages removed and a
 runs without the packages and can be confirmed, where the next one would be in safe mode. The trial is confirmed only by a boot that
 BOOTMETA's confirmed-boot counter `good` records as good; an orderly reboot before
 the boot-good mark leaves it pending. A trial begins only at a boot with no unconfirmed one before it: after a power cut or
-a crash, and in the safe mode that follows failed boots, a new package waits, the console says so, and it is applied at the first start after a confirmed boot. A rollback
+a crash, and in the safe mode that follows failed boots, a new package waits, the console says so, and it is applied at the first start after a confirmed boot.
+A system on trial (the slot that runs is not `last_good`) takes no package away, so the one it may be rolled back to finds
+them all: it merges the packages it admits, records its refusals, and leaves the programs, the staged files, the upgrades in
+flight and a package trial as they are. It applies no new package either. The first boot of a confirmed system does. A rollback
 the volume fails leaves a refusal on record (step 21, detail 7) and is tried again at the next boot. A boot whose
 topology declares the package volume and that gets nothing from it (it does not open, or its state
 does not read), while the boot record says a confirmed boot had packages, says how many it
@@ -742,8 +757,10 @@ image of the package carries is refused (`metadata` or `rows and images`, steps 
 signer's ceilings, the neverallow rules and the other row checks judge that one row, so a set
 never holds more than its row. One SHA-256 may not stand under two rows, nor twice under one
 with other `syscalls` or `ops`. A program with no row of its own still has a file in `APPS/`:
-the boot refuses a package that would write one over another package's (`binding`), also while that
-package waits for its upgrade. A manifest
+the installer and the boot refuse a package that would write one over another package's
+(`binding`), also while that package waits for its upgrade. The installer refuses the same way a
+package whose digests could not be bound beside those already staged; it cannot tell a shipped
+program by its digest, so it takes only one package that carries it. A manifest
 whose version is below the security floor the device remembers for its name under the
 signer is refused (`upgrade`, `BelowFloor`, step 23); a version with no order cannot show
 it meets one. The key `revokes` is reserved in the metadata and refused until it has a
@@ -1094,9 +1111,10 @@ file's.
 - **A raise** writes the file that is not in force, reads it back, extends the anchor, then writes
   the other file. A cut before the extend leaves the old floors in force, one after it the new
   ones; the boot writes a file left behind again. An extend the TPM refuses puts the first file back. There is one extend for each floor that rises,
-  none for a boot that raises nothing.
+  one for all the module floors of a boot-good mark, and none for a boot that raises nothing.
 - **What is anchored** is what this boot verified: the version the running slot's signature binds,
-  at its confirmation; the issue date of a set, at its switch; a module's epoch, when it is loaded.
+  at its confirmation; the issue date of a set, at its switch; the epochs of the modules it started, at the boot-good mark, or at once
+  for a module started after it. One BOOTMETA already held is anchored too.
   A floor BOOTMETA alone claims is not anchored, so a forged volume pins nothing in the TPM.
 - **Lost floors.** An anchor that was extended with neither file being the one it vouches for (an
   older volume written back, the files deleted, a reflashed card) makes the boot record lost, as above. Only
@@ -1129,4 +1147,4 @@ file's.
 
 A native `.az` module has a floor per signed name in BOOTMETA (`azfloor.<NAME>=<epoch>`, `ota_mod_floor`, `ota_raise_mod_floor`), kept only with `BOOT_SLOTS`. The module's `RSIG` `fw_version` is its epoch. Verify refuses an epoch below the floor (`Refusal::Rollback`) and a new name when the store is full (`Refusal::FloorsFull`). With no boot record to read (no boot volume mounted, or a lost BOOTMETA) it refuses every module (`Refusal::FloorUnknown`): a module needs a floor to be judged; `azmod-tests` `rolled_back_module_is_refused` and `ota-tests` `a_module_floor_only_rises`, `a_full_floor_store_refuses` hold this.
 
-The floor is admitted only after the module's entry has returned success: ring 3 confirms the start with `DOMAIN_MODULE_STARTED`, ring 0 from the host. A failed entry leaves the floor as it was, and so does a host that exits before it confirms. An admitted floor is held until the boot-good mark and rises in one BOOTMETA write with the topology and `CONFIG.SIG` floors (`ota_admit_mod_floor`, `ota_commit_mod_floors`, written from `kernel/src/boot/floors.rs`); a boot that never confirms leaves it where it was, and a module admitted after the confirmed boot raises it at once. `ota-tests` `module_floor_waits_boot_good`, `refused_mark_holds_module_floors`, `late_module_raises_at_once` and `held_floors_are_bounded` hold this. A store that could not keep the floor stops the module under `AZ_MODULE_FLOOR_STRICT` (`Refusal::Floor`); otherwise the module runs with a record and a sticky mark. `azmod-tests` `floor_rises_after_the_entry`, `failed_entry_keeps_floor`, `strict_posture_stops_unkept` hold this. The module floors have no TPM backend; the TPM bit field holds the update epoch and the key set's floors only.
+The floor is admitted only after the module's entry has returned success: ring 3 confirms the start with `DOMAIN_MODULE_STARTED`, ring 0 from the host. A failed entry leaves the floor as it was, and so does a host that exits before it confirms. An admitted floor is held until the boot-good mark and rises in one BOOTMETA write with the topology and `CONFIG.SIG` floors (`ota_admit_mod_floor`, `ota_commit_mod_floors`, written from `kernel/src/boot/floors.rs`); a boot that never confirms leaves it where it was, and a module admitted after the confirmed boot raises it at once. `ota-tests` `module_floor_waits_boot_good`, `refused_mark_holds_module_floors`, `late_module_raises_at_once` and `held_floors_are_bounded` hold this. A store that could not keep the floor stops the module under `AZ_MODULE_FLOOR_STRICT` (`Refusal::Floor`); otherwise the module runs with a record and a sticky mark. `azmod-tests` `floor_rises_after_the_entry`, `failed_entry_keeps_floor`, `strict_posture_stops_unkept` hold this. The TPM's bit fields hold the update epoch and the key set's floors; the module floors are in `FLOORS.A`/`.B`, which its anchor vouches for ("Floors in files, and their anchor" above), so an older BOOTMETA put back brings none down (`ota-tests` `held_module_floors_reach_the_anchor`). With no anchor BOOTMETA holds them alone.

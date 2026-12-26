@@ -9,6 +9,12 @@ use azos_caps::cap_store::EndHook;
 /// The kernel's [`EndHook`].
 pub static END: EndHook = EndHook { owns, take, close };
 
+/// Has the task `tid` begun to end? Nothing is stamped with its number from then on: what its exit no longer closes would be the next
+/// task's with that number. Asked with the table of the thing locked, where the exit looks for its own after it was marked. Takes no lock.
+pub fn owner_ended(tid: u32) -> bool {
+    azos_sched::live_idx_for_tid(tid).is_none()
+}
+
 /// One of a task that exited is closed by its exit, and one of the kernel's by the kernel.
 fn owns(socket: u32, key: u32) -> bool {
     azos_net::socket::socket_owner(socket as i32).and_then(azos_sched::tid_domain) == Some(key)

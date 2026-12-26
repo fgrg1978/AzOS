@@ -75,10 +75,12 @@ struct Scan {
     tail: Option<Tail>,
     /// A [`START_FRESH`] line was seen. `tail` is what follows the last one.
     seam: bool,
+    /// The file ends inside a line: power went during a write.
+    cut: bool,
 }
 
 impl Scan {
-    const EMPTY: Scan = Scan { size: 0, serial: None, tail: None, seam: false };
+    const EMPTY: Scan = Scan { size: 0, serial: None, tail: None, seam: false, cut: false };
 }
 
 /// `Ok(false)` when `slot` has no file. Fills `s` in place so the line buffer stays on the caller's stack.
@@ -89,11 +91,16 @@ fn scan<V: Vol>(vol: &mut V, files: &Files, slot: u8, s: &mut Scan) -> Result<bo
     let (name, len) = files.name(slot);
     let ok = vol.read_file(&name[..len], &mut |chunk: &[u8]| {
         s.size += chunk.len() as u64;
+        s.cut = chunk.last().map_or(s.cut, |&b| b != b'\n');
         lines.feed(chunk, &mut |text: &[u8]| {
             let Some(l) = wire::parse(text) else { return };
             if first {
                 first = false;
                 s.serial = wire::head_serial(&l);
+            }
+            // The files do not hold the record of a cut line, so the reader does not resume after it.
+            if l.module.starts_with(b"@") && text.ends_with(&wire::CUT_LINE[..1]) {
+                return;
             }
             let tail = s.tail.get_or_insert(Tail::EMPTY);
             // Canary: a start line is no seam.
@@ -134,6 +141,8 @@ pub struct Store {
     /// 0 before any file exists.
     serial: u64,
     size: u64,
+    /// The open file may end inside a line.
+    cut: bool,
     keep: u8,
     limit: u64,
     /// Slots whose file could not be read at recovery. It may be the newest, so this run never empties one.
@@ -165,7 +174,7 @@ impl Store {
             }
         }
         let Some((slot, serial)) = best else {
-            return (Store { files: *files, slot: 0, serial: 0, size: 0, keep, limit, held }, None);
+            return (Store { files: *files, slot: 0, serial: 0, size: 0, cut: false, keep, limit, held }, None);
         };
         // A source with no line in the newest file (rotated a moment ago, or rare) is filled from older files, newest first.
         // The ring's oldest record would write those lines twice.
@@ -198,7 +207,7 @@ impl Store {
             tail.last_security = tail.last_security.or(p.last_security);
         }
         let any = tail.rec.is_some() || tail.last_decision.is_some() || tail.last_telemetry.is_some() || tail.last_security.is_some();
-        (Store { files: *files, slot, serial, size: s.size, keep, limit, held }, if any { s.tail } else { None })
+        (Store { files: *files, slot, serial, size: s.size, cut: s.cut, keep, limit, held }, if any { s.tail } else { None })
     }
 
     /// Append `batch`. Opens the next file when it would not fit, with the opening line at timebase tick `ts` (in `hz`).
@@ -224,13 +233,20 @@ impl Store {
             if !vol.append(&name[..len], true, &head[..h]) {
                 return false;
             }
-            (self.slot, self.serial, self.size) = (slot, serial, h as u64);
+            (self.slot, self.serial, self.size, self.cut) = (slot, serial, h as u64, false);
         }
         if batch.is_empty() {
             return true;
         }
         let (name, len) = self.files.name(self.slot);
-        if !vol.append(&name[..len], false, batch) {
+        if self.cut {
+            if !vol.append(&name[..len], false, wire::CUT_LINE) {
+                return false;
+            }
+            self.size += wire::CUT_LINE.len() as u64;
+        }
+        self.cut = !vol.append(&name[..len], false, batch);
+        if self.cut {
             return false;
         }
         self.size += batch.len() as u64;

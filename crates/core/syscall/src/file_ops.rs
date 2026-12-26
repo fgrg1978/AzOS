@@ -135,6 +135,12 @@ pub trait FileOps: Sync {
         Err(azos_caps::cap::CapError::MissingPerms)
     }
 
+    /// Undo a [`FileOps::restamp`]: the file is `owner`'s again, over its quota too, for it was its own. One whose `owner` has ended
+    /// ([`crate::ending::owner_ended`], asked under the table lock) is closed. `false`: it is not `owner`'s.
+    fn give_back(&self, _file: i32, _holder: u32, _owner: u32) -> bool {
+        false
+    }
+
     fn rmdir(&self, _root: &[u8], _path: &[u8]) -> i64 { azos_abi::error::Status::Unsupported.to_syscall_ret() }
 
     /// Where the volume of `path` takes names that differ in case for one, as FAT does: the length of its mount's own path, which is

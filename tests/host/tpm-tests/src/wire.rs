@@ -206,6 +206,27 @@ fn nv_installs_follow_entropy_mix() {
     assert!(mixed < installed, "the NV installs run before the TPM's entropy is mixed");
 }
 
+/// A TPM the firmware names counts as found before anything about it can fail, on every ISA.
+/// A node of the tree goes before the name: under the image's own tree the node is signed and the name is the firmware's.
+/// **Mutants** `tpm-acpi-name-unfound-x86`, `tpm-acpi-name-unfound-dt`, `tpm-acpi-name-unasked`, `tpm-acpi-name-before-node`: red.
+#[test]
+fn a_named_tpm_counts_as_found() {
+    let tpm = include_str!("../../../../kernel/src/boot/tpm.rs");
+    let body = |head: &str| tpm.split(head).nth(1).and_then(|f| f.split("\n}\n").next()).unwrap_or_else(|| panic!("no {head}"));
+    let found = "FOUND.store(true, Ordering::Relaxed);";
+    let x86 = body("fn probe(_dtb_ptr: usize) -> Option<Probed> {");
+    let named = x86.find("p.acpi.tpm2").unwrap();
+    let kept = x86.find(found).expect("an ACPI table that names a TPM is not kept as one found");
+    assert!(named < kept && !x86[..kept].contains("return None"), "the boot gives up before it says a TPM is named");
+    assert!(kept < x86.find("Tpm2Table::parse(").unwrap());
+    let tree = body("fn probe(dtb_ptr: usize) -> Option<Probed> {");
+    let asked = tree.find("    if unsafe { azos_dtb::dtb_leaves_out(blob, b\"tpm\") } {").expect("the ACPI-made tree is not asked");
+    let branch = tree[asked..].split("\n    }\n").next().unwrap();
+    assert!(branch.contains(found), "a TPM only AML describes is not kept as one found");
+    let node = tree.find("    if FOUND.load(Ordering::Relaxed) {\n        return spi;\n    }\n").expect("the name is asked over a node");
+    assert!(tree.find("let spi = probe_spi(blob);").unwrap() < node && node < asked);
+}
+
 /// The floors are read once the persisted seed had its turn, and before the volume whose records they judge.
 /// **Mutant** `tpm-floors-before-seed`: red.
 #[test]
@@ -392,7 +413,7 @@ fn only_signed_updates_ask() {
     after(apply, &["trust::apply(&mut set, rec, rule)", "if o.result.is_ok() && floor::refuses_update(&update) {", "trust::persist_told(", "floor::taken(&update);"]);
     assert_eq!(keys.matches("refuses_update(").count(), 1);
     let recv = include_str!("../../../../crates/core/recovery/src/ota.rs");
-    after(recv, &["azos_ota::ota_recv_guard()", "secure_boot_verify_staged_with_sidecar(", "azos_ota::ota_install_guard(authenticated, ", "receive::promote("]);
+    after(recv, &["azos_ota::ota_recv_guard()", "secure_boot_verify_staged_with_sidecar(", "azos_ota::ota_install_guard(target_slot, authenticated, ", "receive::promote("]);
     let slots = include_str!("../../../../crates/core/ota/src/slots.rs");
     let guard = &slots[slots.find("pub fn ota_recv_guard()").unwrap()..slots.find("pub fn ota_install_guard(").unwrap()];
     assert!(!guard.contains("refuses_update("), "an image is asked about before it is here");

@@ -28,6 +28,9 @@ mod remap;
 pub use remap::*;
 #[path = "fat32_unsaved.rs"]
 mod unsaved;
+#[path = "fat32_place.rs"]
+mod place;
+use place::{chain_goes, claim_name, entry_of, entry_or_absent, list_each, look_up, path_of, read_named, read_stated, settled, FName, Found, Moment};
 pub use unsaved::*;
 #[path = "fat32_verdict.rs"]
 mod verdict;
@@ -558,6 +561,8 @@ pub struct Vol {
     write_gen: core::sync::atomic::AtomicU32,
     /// Same events as `write_gen`, in 64 bits so a stamp never comes back. Bumped after `write_gen`, and only after the write is in the cache and on the device.
     write_epoch: core::sync::atomic::AtomicU64,
+    /// Bumped once a chain has lost its name and before its first cluster can be another's, and at every mount and unmount ([`settled`]).
+    chains_gone: core::sync::atomic::AtomicU64,
     /// [`Layout::total`], or `u64::MAX` while the mount is still reading the BPB.
     vol_sectors: core::sync::atomic::AtomicU64,
     /// [`Layout::journal`] of the mounted volume.
@@ -643,6 +648,7 @@ impl Vol {
             vol_base: core::sync::atomic::AtomicU64::new(0),
             write_gen: core::sync::atomic::AtomicU32::new(1),
             write_epoch: core::sync::atomic::AtomicU64::new(1),
+            chains_gone: core::sync::atomic::AtomicU64::new(0),
             vol_sectors: core::sync::atomic::AtomicU64::new(u64::MAX),
             journal_at: core::sync::atomic::AtomicU32::new(JOURNAL_SECTOR),
             volume_marked_dirty: core::sync::atomic::AtomicBool::new(false),
@@ -1566,6 +1572,7 @@ fn fat32_cache_reset(v: &'static Vol) {
     }
     // Again after the drop. A reader between the first bump and the drop stamped the previous medium.
     write_gen_bump(v);
+    chain_goes(v);
     v.dev().set_write_observer(fat32_on_medium_write);
     if v.knobs.writeback {
         v.dev().set_read_observer(fat32_before_medium_read, fat32_medium_read_would_wait);
@@ -1581,6 +1588,7 @@ pub fn fat32_cache_invalidate_all() {
 pub fn fat32_cache_invalidate_all_on(v: &'static Vol) {
     v.sector_cache.lock().invalidate_all();
     write_gen_bump(v);
+    chain_goes(v);
 }
 
 
@@ -2653,29 +2661,6 @@ pub fn fat32_lookup_root_on(v: &'static Vol, name83: &[u8; 11]) -> Result<(u32, 
     fat32_lookup_root_entry_on(v, name83).map(|e| (e.cluster, e.size))
 }
 
-/// Directory, 8.3 name, and the VFS key. The root is one directory among the rest.
-#[derive(Clone, Copy)]
-struct FName {
-    dir: u32,
-    name: [u8; 11],
-    key: crate::vfs::InodeKey,
-}
-
-impl FName {
-    /// `NotFound` when a directory is missing, `WrongType` when one is a file.
-    fn of_key(v: &'static Vol, key: &crate::vfs::InodeKey) -> Result<FName, FsError> {
-        let n = key.bytes.iter().position(|&b| b == 0).unwrap_or(crate::vfs::INODE_KEY_LEN);
-        let (dir, last) = resolve_parent(v, &key.bytes[..n])?;
-        let name = component_to_83(last).ok_or(FsError::InvalidArg)?;
-        Ok(FName { dir, name, key: *key })
-    }
-
-
-    fn same(&self, other: &FName) -> bool {
-        self.dir == other.dir && self.name == other.name
-    }
-}
-
 /// Canonical path as 8.3 names joined by `/`, no leading slash. A path, not a cluster, so a renamed directory keeps it.
 /// `None` when a component is not 8.3, there are more than `FAT32_MAX_PATH_DEPTH`, or it does not fit the key.
 fn key_of_path(path: &[u8]) -> Option<crate::vfs::InodeKey> {
@@ -3135,6 +3120,7 @@ pub fn fat32_free_chain_on(v: &'static Vol, start: u32) -> Result<(), ()> {
 /// chains runs inside an allocation that a canary build may call with that
 /// lock held.
 fn free_chain_unlocked(v: &'static Vol, start: u32) -> Result<(), ()> {
+    chain_goes(v);
     // `next` is read before the cluster is freed, so a cluster taken the instant it is free is not followed.
     let (fat_sz32, data_clusters) = { let fv = v.fat32.lock(); (fv.fat_sz32, fv.data_clusters) };
     // An out-of-range cluster is rejected, so a cycle would not end on its own.
@@ -3464,24 +3450,23 @@ fn propagate_end_marker(
 }
 
 /// PENDING, barrier, mark deleted, barrier, COMMITTED, clear, then the chain.
-fn unlink_at(v: &'static Vol, f: &FName) -> Result<(), ()> {
+fn unlink_at(v: &'static Vol, key: &crate::vfs::InodeKey) -> Result<(), ()> {
     // Before, so no page is written back for nothing. After, for a page dirtied in between.
-    cache_forget(v, &f.key);
+    cache_forget(v, key);
     let r = {
-        let _raw = v.raw.one(v.fs, &f.key);
-        let gone = {
-            let _m = mutation_claim(v);
+        let _raw = v.raw.one(v.fs, key);
+        let gone = claim_name(v, key).map_err(|_| ()).and_then(|(_m, f)| {
             // The caller looked before it waited: the name can be a directory's by now, whose entries would go with its chain.
             match lookup_entry(v, f.dir, &f.name) {
                 Ok(e) if e.attr & ATTR_DIRECTORY != 0 => Err(()),
                 _ => unlink_inner(v, f.dir, &f.name),
             }
-        };
+        });
         gone.map(|cluster| {
             if cluster >= FAT32_FIRST_DATA_CLUSTER && !cfg!(feature = "fat-unlink-no-free-canary") { free_or_leak(v, cluster); }
         })
     };
-    cache_forget(v, &f.key);
+    cache_forget(v, key);
     r
 }
 
@@ -3555,35 +3540,33 @@ fn unlink_inner(v: &'static Vol, dir: u32, name83: &[u8; 11]) -> Result<u32, ()>
 
 /// Rename, replacing a file. One `JOURNAL_OP_RENAME`: a cut leaves one name on the chain, and the destination is the old file or the new one, whole.
 /// A new name is an in-place rewrite of the 8.3 bytes. Across directories, a free name is first an empty entry. A directory is not moved across directories. Durability waits for fsync or sync.
-fn rename_at(v: &'static Vol, from: &FName, to: &FName, replace: bool) -> Result<(), crate::vfs::FsErr> {
+fn rename_at(
+    v: &'static Vol, from: &crate::vfs::InodeKey, to: &crate::vfs::InodeKey, replace: bool,
+) -> Result<(), crate::vfs::FsErr> {
     // A directory's children are keyed by path, so the whole cache is flushed and dropped.
-    let is_dir = fat32_lookup_dir_entry(v, from).is_some_and(|e| e.attr & ATTR_DIRECTORY != 0);
+    let is_dir = entry_of(v, from)?.attr & ATTR_DIRECTORY != 0;
     if is_dir {
         crate::vfs::page_cache_flush_fs(v.fs)?;
     }
     // The source's cached bytes land before the name moves.
-    crate::vfs::page_cache_flush_file(v.fs, &from.key)?;
-    if replace { cache_forget(v, &to.key); }
+    crate::vfs::page_cache_flush_file(v.fs, from)?;
+    if replace { cache_forget(v, to); }
     let r = {
         let _raw = v.raw.all();
-        let _m = mutation_claim(v);
+        let (_m, source) = claim_name(v, from).map_err(fs_err)?;
+        let target = FName::of_key(v, to).map_err(fs_err)?;
         // Under the claim every create takes, so no name appears between the look and the rename.
-        if !replace && lookup_entry(v, to.dir, &to.name).is_ok() && !cfg!(feature = "rename-noreplace-canary") {
+        if !replace && lookup_entry(v, target.dir, &target.name).is_ok() && !cfg!(feature = "rename-noreplace-canary") {
             Err(crate::vfs::FsErr::Exists)
         } else {
-            rename_inner(v, from, to)
+            rename_inner(v, &source, &target)
         }
     };
-    cache_forget(v, &from.key);
+    cache_forget(v, from);
     if is_dir {
         crate::vfs::page_cache_drop(v.fs, None, 0);
     }
     r
-}
-
-/// The entry `f` names, if it exists.
-fn fat32_lookup_dir_entry(v: &'static Vol, f: &FName) -> Option<RootEntry> {
-    lookup_entry(v, f.dir, &f.name).ok()
 }
 
 fn rename_inner(v: &'static Vol, from: &FName, to: &FName) -> Result<(), crate::vfs::FsErr> {
@@ -3787,48 +3770,55 @@ fn fat32_write_chain_from(v: &'static Vol, fc: u32, data: &[u8], bytes_per_clus:
 
 /// Create or overwrite, then flush. Create journals, writes the chain, then the dirent. A PENDING `WRITE_DIR` is discarded, so the dirent must not land first.
 /// Overwrite builds the new chain, records it with the old dirent, then points the dirent at the new chain and frees the old one. A crash after the record is replayed.
-fn write_file_at_in(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
-    write_file_journaled(v, f, data, there)?;
+fn write_file_at_in(v: &'static Vol, key: &crate::vfs::InodeKey, data: &[u8], there: There) -> Result<(), FsError> {
+    write_file_journaled(v, key, data, there)?;
     // `Err` means not written, and the data was. `Unsupported` is reported by fsync and sync, which are the calls that claim durability.
     match device_flush(v) {
         Ok(()) | Err(FsError::Unsupported) => Ok(()),
-        Err(_) => Err(()),
+        Err(_) => Err(FsError::Io),
     }
 }
 
 /// No final flush under write-back. A cut leaves the old file or the new one. Which one waits for fsync, sync, or the age bound.
-fn write_file_queued_at(v: &'static Vol, f: &FName, data: &[u8]) -> Result<(), ()> {
-    write_file_queued_at_in(v, f, data, There::Replace)
+fn write_file_queued_at(v: &'static Vol, key: &crate::vfs::InodeKey, data: &[u8]) -> Result<(), FsError> {
+    write_file_queued_at_in(v, key, data, There::Replace)
 }
 
-fn write_file_queued_at_in(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
+fn write_file_queued_at_in(v: &'static Vol, key: &crate::vfs::InodeKey, data: &[u8], there: There) -> Result<(), FsError> {
     if !wb_active(v) || cfg!(feature = "wb-close-flushes-canary") {
-        return write_file_at_in(v, f, data, there);
+        return write_file_at_in(v, key, data, there);
     }
-    write_file_journaled(v, f, data, there)
+    write_file_journaled(v, key, data, there)
 }
 
-fn write_file_journaled(v: &'static Vol, f: &FName, data: &[u8], there: There) -> Result<(), ()> {
-    if !v.fat32.lock().mounted { return Err(()); }
+fn write_file_journaled(v: &'static Vol, key: &crate::vfs::InodeKey, data: &[u8], there: There) -> Result<(), FsError> {
+    if !v.fat32.lock().mounted { return Err(FsError::NotMounted); }
     // Again after, for a page dirtied while the new file was being made.
-    cache_forget(v, &f.key);
+    cache_forget(v, key);
     // The chain is built before the claim. Nothing names it until the record. A chain whose entry has gone is given back.
     let bpc = v.fat32.lock().bytes_per_clus as usize;
     let prebuilt = if there == There::Replace && !data.is_empty() && bpc != 0
         && !cfg!(feature = "fat-write-claim-wide-canary")
-        && lookup_entry(v, f.dir, &f.name).is_ok()
+        && entry_of(v, key).is_ok()
     {
-        Some(fat32_alloc_and_write_chain(v, data, bpc)?)
+        Some(fat32_alloc_and_write_chain(v, data, bpc).map_err(|()| FsError::Io)?)
     } else {
         None
     };
     let r = {
-        let _raw = v.raw.one(v.fs, &f.key);
-        let _m = mutation_claim(v);
-        if there != There::Replace && lookup_entry(v, f.dir, &f.name).is_ok() { return there.taken(); }
-        write_file_journaled_inner(v, f, data, prebuilt)
+        let _raw = v.raw.one(v.fs, key);
+        match claim_name(v, key) {
+            Ok((_m, f)) => {
+                if there != There::Replace && lookup_entry(v, f.dir, &f.name).is_ok() { return there.taken(); }
+                write_file_journaled_inner(v, &f, data, prebuilt).map_err(|()| FsError::Io)
+            }
+            Err(e) => {
+                if let Some(c) = prebuilt { free_or_leak(v, c); }
+                Err(e)
+            }
+        }
     };
-    cache_forget(v, &f.key);
+    cache_forget(v, key);
     r
 }
 
@@ -4956,36 +4946,23 @@ fn open_entry(v: &'static Vol, _vol: Volume, path: &[u8], flags: u32, cache_name
         return Err(FsError::InvalidArg);
     }
 
-    let (parent_cluster, last) = resolve_parent(v, path)?;
-    let name83 = component_to_83(last).ok_or(FsError::InvalidArg)?;
-    open_at(v, parent_cluster, &name83, flags, cache_name)
+    // Lookup, insert, and truncate share the claim, and so does the handle: an unlink ends only those it finds.
+    let _m = mutation_claim(v);
+    open_at(v, &look_up(v, path)?, flags, cache_name)
 }
 
-/// Directory already resolved.
-fn open_at(v: &'static Vol, parent_cluster: u32, name83: &[u8; 11], flags: u32, cache_name: Option<crate::vfs::InodeKey>) -> Result<Fat32File, FsError> {
-    // Lookup, insert, and truncate share the claim. A truncate changes the entry and the journal.
-    let _m = (flags & (open_flags::CREATE | open_flags::TRUNCATE) != 0).then(|| mutation_claim(v));
-
-    let (dir_sector, dir_offset, first_cluster, size) =
-        match dir_find_in(v, parent_cluster, name83) {
-            Ok(loc) => {
-                if loc.attr & ATTR_DIRECTORY != 0 { return Err(FsError::WrongType); }
-                (loc.sector, loc.offset, loc.first_cluster, loc.size)
-            }
-            Err(FsError::NotFound) => {
-                if flags & open_flags::CREATE == 0 { return Err(FsError::NotFound); }
-
-                let (sec, off) = dir_insert(v, 
-                    parent_cluster,
-                    name83,
-                    0,
-                    0,
-                    DIRENT_ATTR_ARCHIVE_FILE,
-                )?;
-                (sec, off, 0u32, 0u32)
-            }
-            Err(e) => return Err(e),
-        };
+/// The claim is held, or the turn of the file and `flags` changes no entry.
+fn open_at(v: &'static Vol, found: &Found, flags: u32, cache_name: Option<crate::vfs::InodeKey>) -> Result<Fat32File, FsError> {
+    let name83 = &found.name;
+    let (dir_sector, dir_offset, first_cluster, size) = match &found.entry {
+        Some(loc) if loc.attr & ATTR_DIRECTORY != 0 => return Err(FsError::WrongType),
+        Some(loc) => (loc.sector, loc.offset, loc.first_cluster, loc.size),
+        None if flags & open_flags::CREATE == 0 => return Err(FsError::NotFound),
+        None => {
+            let (sec, off) = dir_insert(v, found.dir, name83, 0, 0, DIRENT_ATTR_ARCHIVE_FILE)?;
+            (sec, off, 0u32, 0u32)
+        }
+    };
 
     let mut entry = OpenFileEntry {
         in_use: false,
@@ -5056,9 +5033,18 @@ pub fn fat32_read_on(v: &'static Vol, file: Fat32File, buf: &mut [u8]) -> Result
 
 /// `retain: false` does not install the data sectors.
 fn fat32_read_with(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: bool) -> Result<usize, FsError> {
+    let (pos, n) = settled(v, FsError::Io, || read_handle_at_pos(v, file, buf, retain))?;
+    with_handle(v, file, |slot| {
+        slot.pos = pos;
+        Ok(n)
+    })
+}
+
+/// The position after the bytes, and how many.
+fn read_handle_at_pos(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: bool) -> Result<(u32, usize), FsError> {
     let mut e = snapshot_handle(v, file)?;
     if e.flags & open_flags::READ == 0 { return Err(FsError::InvalidArg); }
-    if e.pos >= e.size || buf.is_empty() { return Ok(0); }
+    if e.pos >= e.size || buf.is_empty() { return Ok((e.pos, 0)); }
 
     // One lock. `sector_index < spc` needs `bytes_per_clus == spc * 512` from the same mount.
     let (bytes_per_clus, spc, data_start) = {
@@ -5102,13 +5088,7 @@ fn fat32_read_with(v: &'static Vol, file: Fat32File, buf: &mut [u8], retain: boo
         remaining -= chunk;
         e.pos += chunk as u32;
     }
-
-
-    with_handle(v, file, |slot| {
-        slot.pos = e.pos;
-        Ok(())
-    })?;
-    Ok(written)
+    Ok((e.pos, written))
 }
 
 #[inline]
@@ -5293,21 +5273,20 @@ pub fn fat32_fsync_on(v: &'static Vol, file: Fat32File) -> Result<(), FsError> {
     }
     if snapshot.entry_behind || cfg!(feature = "fat-inside-write-entry-canary") {
         let _raw = snapshot.cache_name.as_ref().map(|n| v.raw.one(v.fs, n));
-        // Again: a cut or an unlink that had the turn before this ended the handle, and its chain is not the file's any more.
-        let snapshot = snapshot_handle(v, file)?;
-        let _m = mutation_claim(v);
-        dir_update_meta(v,
-            snapshot.dir_sector,
-            snapshot.dir_offset,
-            &snapshot.name83,
-            snapshot.first_cluster,
-            snapshot.size,
-        )?;
+        entry_of_handle(v, file, false)?;
     }
     let _ = journal_settle(v);
     device_flush(v)?;
     wb_take_error(v)?;
     with_handle(v, file, |e| { (e.dirty, e.entry_behind) = (false, false); Ok(()) })
+}
+
+/// The handle's chain and size into its entry, `ahead` or not. Looked at under the claim: a cut or an unlink before this ended the
+/// handle, and its chain is not the file's any more.
+fn entry_of_handle(v: &'static Vol, file: Fat32File, ahead: bool) -> Result<(), FsError> {
+    let _m = mutation_claim(v);
+    let e = snapshot_handle(v, file)?;
+    dir_update_meta_in(v, e.dir_sector, e.dir_offset, &e.name83, e.first_cluster, e.size, ahead)
 }
 
 #[inline]
@@ -5337,16 +5316,10 @@ pub fn fat32_release(v: &'static Vol, file: Fat32File) -> Result<(), FsError> {
     let snapshot = snapshot_handle(v, file)?;
     let behind = snapshot.dirty && (snapshot.entry_behind || cfg!(feature = "fat-inside-write-entry-canary"));
     let r = if behind && wb_active(v) && !cfg!(feature = "fw-entry-per-write-canary") {
-        let _m = mutation_claim(v);
-        dir_update_meta_in(v, snapshot.dir_sector, snapshot.dir_offset, &snapshot.name83,
-            snapshot.first_cluster, snapshot.size, true)
+        entry_of_handle(v, file, true)
     } else if behind {
         match order_barrier(v) {
-            Ok(()) | Err(FsError::Unsupported) => {
-                let _m = mutation_claim(v);
-                dir_update_meta(v, snapshot.dir_sector, snapshot.dir_offset, &snapshot.name83,
-                    snapshot.first_cluster, snapshot.size)
-            }
+            Ok(()) | Err(FsError::Unsupported) => entry_of_handle(v, file, false),
             Err(e) => Err(e),
         }
     } else {
@@ -5530,19 +5503,10 @@ pub fn fat32_mkdir(_vol: Volume, path: &[u8]) -> Result<(), FsError> {
 /// Parent must exist. The new cluster holds `.` and `..`.
 pub fn fat32_mkdir_on(v: &'static Vol, _vol: Volume, path: &[u8]) -> Result<(), FsError> {
     if !fat32_mounted_on(v) { return Err(FsError::NotMounted); }
-    let (parent_cluster, last) = resolve_parent(v, path)?;
-    let name83 = component_to_83(last).ok_or(FsError::InvalidArg)?;
-
-
     let _m = mutation_claim(v);
-
-    match dir_find_in(v, parent_cluster, &name83) {
-        Ok(_) => return Err(FsError::Exists),
-        Err(FsError::NotFound) => {}
-        // A directory that cannot be read to its end may hold the name.
-        Err(e) => return Err(e),
-    }
-
+    // A directory that cannot be read to its end may hold the name.
+    let Found { dir: parent_cluster, name: name83, entry } = look_up(v, path)?;
+    if entry.is_some() { return Err(FsError::Exists); }
 
     let new_clus = fat32_alloc_cluster_on(v).map_err(|()| FsError::NoSpace)?;
     let (spc, data_start) = {
@@ -5650,44 +5614,6 @@ impl Fat32Fs {
 const _: () = assert!(12 < crate::vfs::PATH_KEY_LEN);
 
 
-#[inline]
-fn named(v: &'static Vol, key: &crate::vfs::InodeKey) -> Option<FName> {
-    FName::of_key(v, key).ok()
-}
-
-/// A name no directory can hold is absent. A directory that cannot be read is not.
-fn of_key_or_absent(v: &'static Vol, key: &crate::vfs::InodeKey) -> Result<FName, crate::vfs::FsErr> {
-    FName::of_key(v, key).map_err(|e| if e == FsError::Io { crate::vfs::FsErr::Io } else { crate::vfs::FsErr::NotFound })
-}
-
-/// Lookups of one read before its failure is the medium's and not a writer's.
-const READ_TRIES: usize = 8;
-
-/// The file `key` names now, from `offset`. A chain cut by a writer in the middle of the walk is looked up again.
-fn read_named(
-    v: &'static Vol, key: &crate::vfs::InodeKey, offset: u32, dst: &mut [u8], retain: bool,
-) -> Result<usize, crate::vfs::FsErr> {
-    use core::sync::atomic::Ordering::Acquire;
-    use crate::vfs::FsErr;
-    let f = FName::of_key(v, key).map_err(fs_err)?;
-    let mut failed = FsErr::Io;
-    for _ in 0..READ_TRIES {
-        let gen = v.write_gen.load(Acquire);
-        let r = match lookup_entry(v, f.dir, &f.name) {
-            Ok(e) if e.attr & ATTR_DIRECTORY != 0 => return Err(FsErr::IsDir),
-            Ok(e) => fat32_read_range_on(v, e.cluster, e.size, offset, dst, retain),
-            Err(FsError::NotFound) => return Err(FsErr::Stale),
-            Err(e) => Err(e),
-        };
-        match r {
-            Ok(n) => return Ok(n),
-            Err(e) => failed = fs_err(e),
-        }
-        if v.write_gen.load(Acquire) == gen { break; }
-    }
-    Err(failed)
-}
-
 impl Fat32Fs {
     /// In place at `offset`, in a file that is there: a write that made one would bring back a name unlinked under it.
     /// `inside`: what lies past the end is dropped and counts as written.
@@ -5698,14 +5624,13 @@ impl Fat32Fs {
         let v = self.vol;
         let offset = u32::try_from(offset).map_err(|_| FsErr::Io)?;
         let _raw = v.raw.one(v.fs, key);
-        let f = of_key_or_absent(v, key).map_err(|e| if e == FsErr::NotFound { FsErr::Stale } else { e })?;
         let t0 = crate::census::now();
-        let file = open_at(v,
-            f.dir,
-            &f.name,
-            open_flags::WRITE | if cfg!(feature = "gone-name-comes-back-canary") { open_flags::CREATE } else { 0 },
-            None,
-        ).map_err(|e| if e == FsError::NotFound { FsErr::Stale } else { FsErr::Io })?;
+        let file = if cfg!(feature = "gone-name-comes-back-canary") {
+            open_entry(v, Volume { _private: () }, path_of(key), open_flags::WRITE | open_flags::CREATE, None)
+        } else {
+            // Once found it stays: who takes a file from its name takes its turn first.
+            settled(v, FsError::Io, || look_up(v, path_of(key))).and_then(|found| open_at(v, &found, open_flags::WRITE, None))
+        }.map_err(|e| if matches!(e, FsError::Io | FsError::TooManyOpen) { FsErr::Io } else { FsErr::Stale })?;
         let t1 = crate::census::now();
         crate::census::add(crate::census::W_LOOKUP, t0, t1);
         let room = fat32_file_stat_on(v, file).map_or(0, |(_, size)| size.saturating_sub(offset) as usize);
@@ -5764,9 +5689,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// Cookie is the start cluster. DOS stamps are Unix seconds, local time, 0 for a stamp of 0.
     #[inline]
     fn stat(&self, key: &crate::vfs::InodeKey) -> Result<crate::vfs::FileStat, crate::vfs::FsErr> {
-        let v = self.vol;
-        let f = of_key_or_absent(v, key)?;
-        let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
+        let e = entry_or_absent(self.vol, key)?;
         let is_dir = e.attr & ATTR_DIRECTORY != 0;
         let mut st = if is_dir {
             crate::vfs::FileStat::dir(e.size as u64)
@@ -5784,31 +5707,23 @@ impl crate::vfs::FileSystem for Fat32Fs {
     #[inline]
     fn read_all(
         &self,
-        _key: &crate::vfs::InodeKey,
+        key: &crate::vfs::InodeKey,
         st: &crate::vfs::FileStat,
         dst: &mut [u8],
     ) -> Result<usize, crate::vfs::FsErr> {
-        let v = self.vol;
-        let want = dst.len().min(usize::try_from(st.size).unwrap_or(usize::MAX));
-        // Cookie is the start cluster `stat` already found.
-        let n = fat32_read_chain_on(v, st.cookie, dst);
-        if n < want { Err(crate::vfs::FsErr::Io) } else { Ok(n) }
+        read_stated(self.vol, key, st, dst)
     }
 
     #[inline]
     fn write_all(&self, key: &crate::vfs::InodeKey, src: &[u8]) -> Result<(), crate::vfs::FsErr> {
-        let v = self.vol;
-        let f = named(v, key).ok_or(crate::vfs::FsErr::Io)?;
         // Queued under write-back. Close is not durability. `fsync` is.
-        write_file_queued_at(v, &f, src).map_err(|()| crate::vfs::FsErr::Io)
+        write_file_queued_at(self.vol, key, src).map_err(|_| crate::vfs::FsErr::Io)
     }
 
     /// Dirent first, then the chain. The reverse can hand the clusters out while the name still points at them.
     #[inline]
     fn unlink(&self, key: &crate::vfs::InodeKey) -> Result<(), crate::vfs::FsErr> {
-        let v = self.vol;
-        let f = named(v, key).ok_or(crate::vfs::FsErr::Io)?;
-        unlink_at(v, &f).map_err(|()| crate::vfs::FsErr::Io)
+        unlink_at(self.vol, key).map_err(|()| crate::vfs::FsErr::Io)
     }
 
     /// Read-only opens do not load the whole file.
@@ -5843,9 +5758,8 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// Start cluster and size, valid while `write_epoch` has not moved. `None` for a directory, an empty file, or a lookup a write overlapped.
     fn content_stamp(&self, key: &crate::vfs::InodeKey) -> Option<crate::vfs::ContentStamp> {
         let v = self.vol;
-        let f = named(v, key)?;
         let epoch = fat32_write_epoch_on(v);
-        let e = lookup_entry(v, f.dir, &f.name).ok()?;
+        let e = entry_of(v, key).ok()?;
         if e.attr & ATTR_DIRECTORY != 0 || e.cluster < 2 || e.size == 0 {
             return None;
         }
@@ -5860,9 +5774,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// Size, directory bit, start cluster. No date conversion.
     #[inline]
     fn stat_brief(&self, key: &crate::vfs::InodeKey) -> Result<(u64, bool, u32), crate::vfs::FsErr> {
-        let v = self.vol;
-        let f = of_key_or_absent(v, key)?;
-        let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
+        let e = entry_or_absent(self.vol, key)?;
         Ok((e.size as u64, e.attr & ATTR_DIRECTORY != 0, e.cluster))
     }
 
@@ -5877,12 +5789,10 @@ impl crate::vfs::FileSystem for Fat32Fs {
     ) -> Result<usize, crate::vfs::FsErr> {
         let v = self.vol;
         let offset = match u32::try_from(offset) { Ok(o) => o, Err(_) => return Ok(0) };
-        let gen = v.write_gen.load(core::sync::atomic::Ordering::Acquire);
-        if (handle >> 32) as u32 == gen && size <= u32::MAX as u64 {
+        let start = Moment::now(v);
+        if (handle >> 32) as u32 == start.gen && size <= u32::MAX as u64 {
             let r = fat32_read_range_on(v, handle as u32, size as u32, offset, dst, true);
-            if r.is_ok() || v.write_gen.load(core::sync::atomic::Ordering::Acquire) == gen {
-                return r.map_err(fs_err);
-            }
+            if start.holds(v, r.is_err()) { return r.map_err(fs_err); }
         }
         read_named(v, key, offset, dst, true)
     }
@@ -5926,39 +5836,31 @@ impl crate::vfs::FileSystem for Fat32Fs {
         let t0 = crate::census::now();
         let r = (|| -> Result<(), crate::vfs::FsErr> {
             use crate::vfs::FsErr;
-            let f = FName::of_key(v, key).map_err(fs_err)?;
-            let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
+            let e = entry_of(v, key)?;
             if e.attr & ATTR_DIRECTORY != 0 { return Err(FsErr::Invalid); }
             if len == e.size as u64 { return Ok(()); }
             if len == 0 && cfg!(feature = "fat-proxy-writes-canary") {
-                return write_file_queued_at(v, &f, &[]).map_err(|()| FsErr::Io);
+                return write_file_queued_at(v, key, &[]).map_err(|_| FsErr::Io);
             }
-            if len == 0 {
+            let want = u32::try_from(len).map_err(|_| FsErr::NoSpace)?;
+            if want > e.size { return self.grow_with_zeros(key, e.size, want); }
+            // Looked up again under the claim. The chain freed is the one the entry names now.
+            let _raw = v.raw.one(v.fs, key);
+            let (_m, f) = claim_name(v, key).map_err(fs_err)?;
+            let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
+            if e.attr & ATTR_DIRECTORY != 0 { return Err(FsErr::Invalid); }
+            if want == 0 {
                 // Entry first (no chain, size 0), then the old chain, never the same epoch. A cut leaks or leaves the old file. A live entry over free clusters does not happen.
                 // Write-back holds the chain and writes the entry ahead. Write-through orders the entry, then frees.
-                // Read again under the claim. The chain freed is the one the entry names now.
-                let _raw = v.raw.one(v.fs, key);
-                let _m = mutation_claim(v);
-                let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
-                if e.attr & ATTR_DIRECTORY != 0 { return Err(FsErr::Invalid); }
                 let (sector, off) = find_dirent_location(v, f.dir, &f.name).map_err(|()| FsErr::Io)?;
                 let ahead = defer_frees(v) && !cfg!(feature = "fw-entry-per-write-canary");
                 invalidate_handles(v, sector, off);
                 let emptied = dirent_clus_size_in(v, sector, off, 0, 0, ahead);
                 leak_on_err(v, emptied);
                 emptied.map_err(|()| FsErr::Io)?;
-                free_dropped(v, e.cluster, e.size)?;
-                return Ok(());
+                return free_dropped(v, e.cluster, e.size);
             }
-            let want = u32::try_from(len).map_err(|_| FsErr::NoSpace)?;
-            if want > e.size {
-                self.grow_with_zeros(key, e.size, want)
-            } else {
-                let _raw = v.raw.one(v.fs, key);
-                let _m = mutation_claim(v);
-                let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
-                if want < e.size { fat32_trim_file(v, &f, e, want) } else { Ok(()) }
-            }
+            if want < e.size { fat32_trim_file(v, &f, e, want) } else { Ok(()) }
         })();
         crate::census::add(crate::census::TRUNC, t0, crate::census::now());
         r
@@ -5969,10 +5871,9 @@ impl crate::vfs::FileSystem for Fat32Fs {
         let v = self.vol;
         use crate::vfs::FsErr;
         let key = self.key_for(name).ok_or(FsErr::Invalid)?;
-        let f = FName::of_key(v, &key).map_err(fs_err)?;
-        // Emptiness and the removal share the claim a create takes.
+        // The look-up, emptiness and the removal share the claim a create takes.
         let cluster = {
-            let _m = mutation_claim(v);
+            let (_m, f) = claim_name(v, &key).map_err(fs_err)?;
             let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
             if e.attr & ATTR_DIRECTORY == 0 { return Err(FsErr::NotDir); }
             if !fat32_dir_is_empty(v, e.cluster).map_err(|()| FsErr::Io)? { return Err(FsErr::NotEmpty); }
@@ -5988,25 +5889,10 @@ impl crate::vfs::FileSystem for Fat32Fs {
         fat32_sync_checked_on(v).map_err(fs_err)
     }
 
-    /// Grow writes zeros, shrink to zero is the truncate, any other shrink cuts. Durable on return. 4 GiB or more is `NoSpace`.
+    /// The truncate, durable on return.
     fn swap_resize(&self, key: &crate::vfs::InodeKey, len: u64) -> Result<(), crate::vfs::FsErr> {
-        let v = self.vol;
-        use crate::vfs::FsErr;
-        let f = FName::of_key(v, key).map_err(fs_err)?;
-        let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
-        if e.attr & ATTR_DIRECTORY != 0 { return Err(FsErr::Invalid); }
-        let want = u32::try_from(len).map_err(|_| FsErr::NoSpace)?;
-        if want > e.size {
-            self.grow_with_zeros(key, e.size, want)?;
-        } else if want == 0 && e.size != 0 {
-            self.truncate(key, 0)?;
-        } else if want < e.size {
-            let _raw = v.raw.one(v.fs, key);
-            let _m = mutation_claim(v);
-            let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
-            if want < e.size { fat32_trim_file(v, &f, e, want)?; }
-        }
-        fat32_sync_checked_on(v).map_err(fs_err)
+        self.truncate(key, len)?;
+        fat32_sync_checked_on(self.vol).map_err(fs_err)
     }
 
     /// Contiguous clusters are one run. `dev_lba` adds the volume's first sector. Shorter than `len` is `Invalid`.
@@ -6020,7 +5906,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
         use crate::vfs::{FsErr, SectorRun};
         // The swap layer writes these sectors itself. A volume whose check failed is `ReadOnly`.
         if writers_wait(v) { return Err(FsErr::ReadOnly); }
-        let f = FName::of_key(v, key).map_err(fs_err)?;
+        let (_m, f) = claim_name(v, key).map_err(fs_err)?;
         let e = lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
         if e.attr & ATTR_DIRECTORY != 0 || len > e.size as u64 { return Err(FsErr::Invalid); }
         let mut left = len.div_ceil(SECTOR_SIZE as u64);
@@ -6063,18 +5949,16 @@ impl crate::vfs::FileSystem for Fat32Fs {
     /// No `Exchange`: two entries of two sectors, and the journal has no record for that.
     fn rename_as(&self, from: &[u8], to: &[u8], mode: RenameMode) -> Result<(), crate::vfs::FsErr> {
         if mode == RenameMode::Exchange { return Err(crate::vfs::FsErr::Unsupported); }
-        let v = self.vol;
-        let a = self.key_for(from).ok_or(crate::vfs::FsErr::Invalid)?;
-        let b = self.key_for(to).ok_or(crate::vfs::FsErr::Invalid)?;
-        rename_at(v, &FName::of_key(v, &a).map_err(fs_err)?, &FName::of_key(v, &b).map_err(fs_err)?, mode == RenameMode::Replace)
+        let from = self.key_for(from).ok_or(crate::vfs::FsErr::Invalid)?;
+        let to = self.key_for(to).ok_or(crate::vfs::FsErr::Invalid)?;
+        rename_at(self.vol, &from, &to, mode == RenameMode::Replace)
     }
 
     /// The last change to two seconds, the last use to a day, between 1980 and 2107. One sector, in place.
     fn set_times(&self, key: &crate::vfs::InodeKey, atime: Option<u64>, mtime: Option<u64>) -> Result<(), crate::vfs::FsErr> {
         use crate::vfs::FsErr;
         let v = self.vol;
-        let f = FName::of_key(v, key).map_err(fs_err)?;
-        let _m = mutation_claim(v);
+        let (_m, f) = claim_name(v, key).map_err(fs_err)?;
         lookup_entry(v, f.dir, &f.name).map_err(fs_err)?;
         let (sector, off) = find_dirent_location(v, f.dir, &f.name).map_err(|()| FsErr::Io)?;
         let mut buf = [0u8; SECTOR_SIZE];
@@ -6126,19 +6010,7 @@ impl crate::vfs::FileSystem for Fat32Fs {
 
     /// Cookie is the place in the directory's chain after the entry, counted in 32-byte slots. A slot never moves.
     fn readdir_each(&self, dir: &[u8], cookie: u64, each: crate::vfs::DirEach<'_>) -> Result<bool, crate::vfs::FsErr> {
-        let mut it = fat32_opendir_on(self.vol, Volume { _private: () }, dir).map_err(fs_err)?;
-        it.skip_to(cookie).map_err(fs_err)?;
-        let mut ent = crate::vfs::DirEnt::new();
-        loop {
-            let e = match it.next() {
-                Ok(Some(e)) => e,
-                Ok(None) => return Ok(true),
-                Err(_) if cfg!(feature = "fat-dir-error-empty-canary") => return Ok(true),
-                Err(e) => return Err(fs_err(e)),
-            };
-            ent.set(&e.name[..e.name_len as usize], e.is_dir, e.size as u64);
-            if !each(&ent, it.slot) { return Ok(false); }
-        }
+        list_each(self.vol, dir, cookie, each)
     }
 }
 

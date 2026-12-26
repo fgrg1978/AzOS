@@ -32,6 +32,18 @@ pub fn resolve(selector: &str) -> Option<u32> {
     with(|b| b.find(&pattern, nth)).map(|h| h.0)
 }
 
+/// A well-formed selector that matches no device on this machine. A malformed one is not absent: it is refused.
+pub fn absent(selector: &str) -> bool {
+    let (text, nth) = match selector.rsplit_once('#') {
+        Some((t, n)) => (t, n.parse::<usize>().ok()),
+        None => (selector, Some(0)),
+    };
+    match (Pattern::parse(text), nth) {
+        (Some(pattern), Some(nth)) => with(|b| b.find(&pattern, nth)).is_none(),
+        _ => false,
+    }
+}
+
 /// Only a live handle with a register window free of current or potential kernel driver ownership may map it into ring 3.
 pub fn user_window(handle: u32) -> Option<(u64, u64)> {
     with(|b| b.user_window(Handle(handle)))

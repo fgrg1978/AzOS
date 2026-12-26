@@ -245,6 +245,10 @@ topology-no-release-key-canary = ["azos_topology/topology-no-release-key-canary"
 sshd-coreutil-canary = ["azos_topology/sshd-coreutil-canary"]
 # `SSHD.ELF` starts with no login row: the ssh-login test must turn red.
 sshd-open-canary = ["azos_topology/sshd-open-canary"]
+# The commands from uutils hold the root again: the commands row test must turn red.
+uutils-root-canary = ["azos_topology/uutils-root-canary"]
+# Any row holds the view that names the USB devices: the never-allow test must turn red.
+usb-names-any-row-canary = ["azos_topology/usb-names-any-row-canary"]
 # A ring-3 row that is no actuation row writes an actuator device: the bus-actuator test must turn red.
 bus-actuator-ignored-canary = ["azos_topology/bus-actuator-ignored-canary"]
 period-actuator-only-canary = ["azos_topology/period-actuator-only-canary"]
@@ -353,6 +357,8 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+# Gate canary: a device row naming a part the machine lacks is a refusal again.
+seed-absent-refused-canary = []
 seed-class-mask-dropped-canary = []
 # Pulled in by #[path] from crates/core/caps/src/cap.rs.
 caveat-read-no-recheck-canary = []

@@ -443,6 +443,7 @@ impl PwmServer {
         match rc {
             0 => Out::ok(()),
             azos_drv_actuator::pwm_range::OUT_OF_RANGE => Out::err(outcome::BAD_ARGUMENT),
+            azos_drv_actuator::pwm_range::MOVED => Out::err(outcome::BUSY),
             _ => Out::err(outcome::FAULT),
         }
     }
@@ -460,8 +461,24 @@ fn pwm_level(ch: u32, duty_ns: Option<u32>) -> Level {
 #[cfg(feature = "board-io")]
 impl azos_devif::Pwm for PwmServer {
     fn enable(&mut self) -> Out<()> {
-        // As a period: another thread may set a duty meanwhile. Only a channel that stands at an end is judged by it.
-        self.run(PwmIdl::OP_ENABLE, Reach::Control, |ch| pwm_level(ch, None).at_an_end(), |_| true, azos_drv_actuator::pwm::pwm_enable)
+        // Only a channel that stands at an end is judged by it, and the driver looks again in the step that turns it on.
+        let judged = core::cell::Cell::new(Level::UNKNOWN);
+        let level = |ch| {
+            let now = pwm_level(ch, None).at_an_end();
+            if ch == self.0.badge {
+                judged.set(now);
+            }
+            now
+        };
+        let out = self.run(PwmIdl::OP_ENABLE, Reach::Control, level, |_| true, |ch| match judged.get() {
+            Level::UNKNOWN => azos_drv_actuator::pwm::pwm_enable(ch),
+            Level(duty, period) => azos_drv_actuator::pwm::pwm_enable_at(ch, duty, period),
+        });
+        if out.code != outcome::BUSY {
+            return out;
+        }
+        // A duty or a period came in between: whatever it is, the channel is turned on as a full move.
+        self.run(PwmIdl::OP_ENABLE, Reach::Control, |_| Level::UNKNOWN, |_| true, azos_drv_actuator::pwm::pwm_enable)
     }
     fn disable(&mut self) -> Out<()> {
         self.run(PwmIdl::OP_DISABLE, Reach::Control, |_| Level::LOW, |_| true, azos_drv_actuator::pwm::pwm_disable)

@@ -330,3 +330,27 @@ pub fn binding_conflict<'b>(
             || images[..i].iter().any(|p| p.sha256 == im.sha256 && !p.runs_as(im))
     })
 }
+
+/// Is the file in `APPS/` of one of `images` another package's? `files` holds
+/// `(row name, file name)` of what is there. Two programs that each have a row
+/// of the name are left to the row check.
+pub fn file_taken<'b>(files: impl Iterator<Item = (&'b [u8], &'b [u8])> + Clone, images: &[crate::meta::Image<'_>]) -> bool {
+    images.iter().any(|im| {
+        files.clone().any(|(row, file)| file == im.name.as_bytes() && (row != file || !im.row.is_empty()))
+    })
+}
+
+/// Would a boot that applies `beside` refuse `new` as [`BootWhy::Binding`], by
+/// the programs of either? With `None`, by `new`'s own programs. The installer
+/// asks. It cannot tell a shipped program by its digest, so it also refuses the
+/// second package that carries one.
+pub fn unbindable(new: &crate::Verified<'_, '_>, beside: Option<&crate::Verified<'_, '_>>) -> bool {
+    let there: &[crate::meta::Image<'_>] = match beside {
+        Some(v) => v.meta.images(),
+        None => &[],
+    };
+    let owner = beside.map_or([0; 32], |v| v.owner());
+    let images = new.meta.images();
+    file_taken(there.iter().map(|i| (i.row_name().as_bytes(), i.name.as_bytes())), images)
+        || binding_conflict(there.iter().map(|i| (i.row_name().as_bytes(), &i.sha256, &owner)), &new.owner(), images, |_| false)
+}

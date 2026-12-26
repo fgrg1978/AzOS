@@ -23,7 +23,8 @@ fn the_gateway_row_calls_decisions_and_reads_entropy() {
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_ZENOHD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::ZENOH_GW_ROW, "a row exactly when Kconfig ZENOH_GW");
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::ZENOH_GW_ROW, "CONFIG_ZENOH_GW=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     assert_eq!(caps.len(), 4);
     assert!(caps[..3].iter().all(|c| c.kind == CapKind::Endpoint), "no directory: the gateway opens no file (its configuration is Kconfig)");
@@ -48,7 +49,8 @@ fn the_relay_row_reads_entropy_and_holds_nothing_else() {
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_RPCQUIC_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::RPCQUIC_ROW, "a row exactly when Kconfig RPC_QUIC");
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::RPCQUIC_ROW, "CONFIG_RPC_QUIC=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     assert_eq!(caps.len(), 2, "entropy and the network");
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::READ, false));

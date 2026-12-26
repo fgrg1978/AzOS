@@ -32,23 +32,13 @@ fn world(map: NodeMap, frames: usize) -> (Fx, Buddy) {
     (f, b)
 }
 
-/// Three nodes need `PMM_MAX_NODES` of 3 or more; a cell with fewer says so.
-fn skipped() -> bool {
-    if MAX_NODES < 3 {
-        eprintln!("NOT RUN: PMM_MAX_NODES is {MAX_NODES} in this cell");
-    }
-    MAX_NODES < 3
-}
-
 fn node_of(pfn: Pfn) -> usize {
     pfn.0 / NODE
 }
 
 #[test]
 fn node_request_served_there() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     for want in [2usize, 1, 0, 2] {
         let p = b.alloc_node(&f.t, 0, want as u32).expect("a frame");
@@ -63,9 +53,7 @@ fn node_request_served_there() {
 
 #[test]
 fn full_node_falls_to_nearest() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     for _ in 0..NODE {
         assert_eq!(node_of(b.alloc_node(&f.t, 0, 0).unwrap()), 0);
@@ -105,9 +93,7 @@ fn one_node_costs_nothing() {
 
 #[test]
 fn no_block_spans_two_nodes() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let mut m = NodeMap::new();
     assert!(m.add(0, 96, 0));
     assert!(m.add(96, 192, 1));
@@ -143,9 +129,7 @@ fn bad_firmware_node_is_zero() {
 
 #[test]
 fn nearest_first_ties_by_number() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let m = map3();
     let order = |from: usize| (0..3).map(|i| m.visit(from, i).unwrap()).collect::<Vec<_>>();
     assert_eq!(order(0), [0, 1, 2]);
@@ -157,9 +141,7 @@ const PS: u64 = azos_arch::PAGE_SIZE as u64;
 
 #[test]
 fn sparse_domains_get_dense_nodes() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let mut m = NodeMap::new();
     assert!(m.add_region(0, 0, 16 * PS));
     assert!(m.add_region(8, 16 * PS, 16 * PS));
@@ -172,9 +154,7 @@ fn sparse_domains_get_dense_nodes() {
 
 #[test]
 fn domain_distances_follow_nodes() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let mut m = NodeMap::new();
     for (d, i) in [(0u32, 0u64), (8, 1), (4, 2)] {
         assert!(m.add_region(d, i * 16 * PS, 16 * PS));
@@ -191,9 +171,7 @@ fn domain_distances_follow_nodes() {
 
 #[test]
 fn region_edges_round_inward() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let mut m = NodeMap::new();
     assert!(m.add_region(0, 0, 4 * PS));
     assert!(m.add_region(1, 4 * PS + PS / 2, 3 * PS), "frames 5, 6 lie wholly inside");
@@ -223,9 +201,7 @@ fn holes_between_nodes_are_gaps() {
 /// Canary `numa-one-lock-canary`: an allocation on node 1 waits while node 0's lock is held.
 #[test]
 fn nodes_have_their_own_lock() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let got = b.hold(0, || {
         std::thread::scope(|s| {
@@ -243,9 +219,7 @@ fn nodes_have_their_own_lock() {
 
 #[test]
 fn nodes_run_in_parallel() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let held: Vec<AtomicBool> = (0..3 * NODE).map(|_| AtomicBool::new(false)).collect();
     std::thread::scope(|s| {
@@ -295,9 +269,7 @@ fn nodes_run_in_parallel() {
 /// Canary `pcp-refill-canary`: a batch is one frame short. The in-flight count follows the frames through every node they come from.
 #[test]
 fn chains_cross_node_edges() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     for _ in 0..NODE - 2 {
         b.alloc_node(&f.t, 0, 0).unwrap();
@@ -317,9 +289,7 @@ fn chains_cross_node_edges() {
 
 #[test]
 fn runs_end_at_node_edges() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let idx = NodeIndex::new();
     idx.publish(&map3());
     assert_eq!(idx.run_end(0, 3 * NODE), NODE);
@@ -333,9 +303,7 @@ fn runs_end_at_node_edges() {
 
 #[test]
 fn carve_names_what_it_takes() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let mut got = Vec::new();
     b.carve(&f.t, Pfn(NODE - 4), Pfn(NODE + 4), |p| got.push(p.0));
@@ -354,9 +322,7 @@ fn carve_names_what_it_takes() {
 /// Canary `numa-home-ignored-canary`: the search starts at node 0.
 #[test]
 fn chains_start_at_home_node() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let inflight = AtomicUsize::new(0);
     let c = b.take_chain(&f.t, 8, &inflight, 2);
@@ -373,9 +339,7 @@ fn chains_start_at_home_node() {
 /// Canary `numa-home-ignored-canary`. The tail of the block goes back to its own node's lists.
 #[test]
 fn runs_start_at_home_node() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let p = b.alloc_run(&f.t, 5, 0, 1).expect("room on node 1");
     assert_eq!(node_of(p), 1);
@@ -392,9 +356,7 @@ fn runs_start_at_home_node() {
 /// Canary `numa-freeze-ignored-canary`: an allocation on another node runs while the total is read.
 #[test]
 fn total_holds_other_nodes_off() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let (blocked, total, ran) = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -415,9 +377,7 @@ fn total_holds_other_nodes_off() {
 /// A total that waits for node 0's lock holds no other node's operation off: the freeze exists only once the reader owns node 0.
 #[test]
 fn waiting_total_holds_nothing_off() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let (ran, total) = std::thread::scope(|s| {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -439,9 +399,7 @@ fn waiting_total_holds_nothing_off() {
 /// Two totals read one after another never leave the lists shut: an operation on another node gets its turn.
 #[test]
 fn totals_take_turns() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let stop = AtomicBool::new(false);
     let ops = std::thread::scope(|s| {
@@ -479,9 +437,7 @@ fn three_domains() -> NodeMap {
 /// Canary `numa-cpu-id-ignored-canary`: a CPU is looked up by its own number, not by the id the firmware gave it.
 #[test]
 fn cpus_follow_firmware_ids() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let m = three_domains();
     assert_eq!([m.node_of_domain(0), m.node_of_domain(8), m.node_of_domain(5), m.node_of_domain(9)], [Some(0), Some(1), Some(2), None]);
     // x86: sparse APIC ids; a domain with no memory and an id the table lacks.
@@ -528,9 +484,7 @@ fn give_back(f: &Fx, b: &Buddy, p: Pfn, frames: usize, order: usize) {
 /// Canary `numa-limit-ignored-canary`: the limit is not looked at. A run below a limit comes from the node that starts lowest, whatever node the caller is on.
 #[test]
 fn runs_below_a_limit() {
-    if skipped() {
-        return;
-    }
+    host_needs!(MAX_NODES >= 3, "CONFIG_PMM_MAX_NODES=8");
     let (f, b) = world(map3(), 3 * NODE);
     let p = b.alloc_run_below(&f.t, 4, 0, 600).expect("room under the limit");
     assert_eq!(node_of(p), 0, "the lowest node first, not node 2");

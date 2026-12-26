@@ -194,7 +194,9 @@ or about 65.5 ms at that rate.
 Tables are indexed by Domain slot, not by task id. The table records which
 Domain key (slot plus generation) owns it, and every accessor wipes a table it
 finds owned by a different key, so a new Domain cannot inherit the previous
-one's capabilities. A table is also wiped when its Domain's last member exits.
+one's capabilities. A table is also wiped when its Domain's last member exits,
+and closed: a capability sent to that Domain afterwards is refused `Stale` and
+stays with its sender, because the exit gives back what it held only once.
 The server a live update replaced is not the last: its exit closes the handles
 that are its own and leaves the rest to its successor
 ([update.md](update.md#service-update-by-endpoint-handover)).
@@ -809,7 +811,9 @@ Rules for the interaction of caveats:
   then finds no slot.
 - A copy shares a count quota out: a DUP or a badged mint takes the source's
   whole count (the source is then spent) and a window quota cannot be copied
-  (`MissingPerms`); a MOVE keeps the count it has. A fork, native or Linux,
+  (`MissingPerms`); a MOVE keeps the count it has, and so does the renewed
+  handle of a revoke. A message or a spawn that is undone gives the source back
+  the uses its copy did not spend. A fork, native or Linux,
   copies no quota: it is refused, with a `cap-denial` record against the
   child, because each child would count again what its parent still holds.
   A capability that is dead when the fork starts (expired, revoked) is not
@@ -961,9 +965,10 @@ signed topology, and the grant is as narrow as the action.
   task list, the wake log, the decision records) is granted against. The
   built-in topology grants it as `TASK_VIEW_CAP`.
 - **The view regions.** `inspect.names`, `inspect.rpc`, `inspect.mcp`,
-  `inspect.components`, `inspect.logins`, `inspect.clock` and `inspect.device` (the
+  `inspect.components`, `inspect.logins`, `inspect.clock`, `inspect.device` (the
   device id, the topology counter floor and the boot count, for the installer and
-  the RPC server) carry the signed topology's wiring one service needs; `inspect_region::seed_mint` grants a view
+  the RPC server) and `inspect.usb` (what names a USB device, for the servers that
+  ask an administrator about one) carry what one service needs; `inspect_region::seed_mint` grants a view
   only to a row that declares it (`READ|MAP`), and the kernel builds it for
   exactly those rows.
 - **The admin introspection region.** `inspect.admin` names other tasks, so

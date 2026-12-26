@@ -66,6 +66,7 @@ serves-rollback-epochless-canary = []
 inspect-admin-check-apart-canary = []
 # Gate canary (topology-tests): a mint refused with the table full is reported as a plain decline.
 seed-room-ignored-canary = []
+seed-absent-refused-canary = []
 seed-class-mask-dropped-canary = []
 ioring-unknown-op-invalid-canary = []
 # Gate canary (`queued`): a block entry of a real-time ring owner is not asked of the block gate.
@@ -137,6 +138,8 @@ intx-open-without-seed-canary = []
 intx-eject-one-per-tick-canary = []
 intx-serve-by-function-canary = []
 intx-failed-bind-frees-place-canary = []
+msi-bind-across-departure-canary = []
+intx-route-before-seed-canary = []
 # Host canary (tests/host/ipc-tests): one slot may take every vector of the pool.
 msi-slot-unbounded-canary = []
 # Host canary (tests/host/ipc-tests): a slot's entry in the issued-vector table outlives its last vector.

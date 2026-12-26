@@ -639,6 +639,7 @@ dependencies = [
 name = "topology_seed_test_sched"
 version = "0.1.0"
 dependencies = [
+ "azos_abi",
  "azos_limits",
 ]
 

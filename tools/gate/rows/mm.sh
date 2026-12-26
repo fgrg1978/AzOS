@@ -685,18 +685,13 @@ host_job host_value_row "vmm: refused teardown free (PMM_BAD_FREE_HALT=y)" sysca
 host_job host_value_row "mm: bad free ends the Domain (PMM_BAD_FREE_END_DOMAIN=y)" mm-tests PMM_BAD_FREE_END_DOMAIN=y
 host_job host_value_row "mm: bad free level ignored canary" mm-tests PMM_BAD_FREE_END_DOMAIN=y \
     bad-free-level-ignored-canary bad_free_level_ends_domain
-local halt_cfg="$AZOS_OUT/build/bad-free-halt.config"
-mkdir -p "${halt_cfg%/*}"
-{ grep -v "^CONFIG_PMM_BAD_FREE_HALT=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_PMM_BAD_FREE_HALT=y"; } >"$halt_cfg"
-KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "mm: refused free of a program halts canary" bad-free-program-halts
-KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused teardown free names nobody canary" teardown-names-nobody
-KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused munmap free names nobody canary" munmap-names-nobody
-KCONFIG_CONFIG="$halt_cfg" host_job mutant_row "vmm: refused module free names nobody canary" abort-names-nobody
+host_job mutant_row "mm: refused free of a program halts canary" bad-free-program-halts
+host_job mutant_row "vmm: refused teardown free names nobody canary" teardown-names-nobody
+host_job mutant_row "vmm: refused munmap free names nobody canary" munmap-names-nobody
+host_job mutant_row "vmm: refused module free names nobody canary" abort-names-nobody
 host_job host_feature_row "mm: refused free names owner" mm-tests page-owner refused_free_names_its_owner
 host_job host_value_row "mmap: freed addresses wait out a full space (MM_VA_EARLY_REUSE=n)" syscall-tests MM_VA_EARLY_REUSE=n
-local wait_cfg="$AZOS_OUT/build/va-no-early-reuse.config"
-{ grep -v "^CONFIG_MM_VA_EARLY_REUSE=" "$ROBOT_PRIMARY_CONFIG"; echo "CONFIG_MM_VA_EARLY_REUSE=n"; } >"$wait_cfg"
-KCONFIG_CONFIG="$wait_cfg" host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
+host_job mutant_row "mmap: early reuse against the level canary" va-early-ignores-level
 host_job host_feature_row "mm: free keeps last owner" mm-tests page-owner free_keeps_last_owner
 host_job host_feature_row "mm: sites resolve" mm-tests page-owner sites_resolve_and_differ
 host_job host_canary_row "mm: owner unrecorded canary" mm-tests page-owner-unrecorded-canary refused_free_names_its_owner
@@ -852,7 +847,7 @@ host_job hv_host_canary_row "shm: monitor worst case canary" mm-rmap-missing-can
 
 # gate-slot: anon_run_host_row 10
 gate_rows_anon_run_host_row() {
-# The anon_runs rows return at once without Kconfig MM_ANON_RUNS, so they run on a cell that has it on (a riscv64 robot cell, which no Kconfig default turns it on in).
+# The anon_runs tests return at once without Kconfig MM_ANON_RUNS, so they run on a cell that has it on (a riscv64 robot cell, which no Kconfig default turns it on in).
 anon_run_host_cfg() { # anon_run_host_cfg <file>
     cp "${REPO_ROOT}/config/defconfigs/${GATE_LX_ROBOT_DEFC_RV}.config" "$1"
     echo 'CONFIG_MM_ANON_RUNS=y' >>"$1"
@@ -864,9 +859,9 @@ anon_run_host_row() { # <label>
     printf "  %-26s" "${1}..."
     anon_run_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_ANON_RUNS"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-anon-run" \
-        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture anon_runs
-    if echo "$out" | qgrep -q "NOT RUN"; then
-        bad; echo "      a test skipped itself: the cell lost MM_ANON_RUNS"
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- anon_runs
+    if [ -n "$(host_skips "$out")" ]; then
+        bad; echo "      MM_ANON_RUNS is set, yet tests returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
     elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
@@ -939,9 +934,9 @@ age_table_host_row() { # <label>
     printf "  %-26s" "${1}..."
     zpool_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_RECLAIM_COMPRESS"; return; }
     KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-age-table" \
-        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture age_table
-    if echo "$out" | qgrep -q "NOT RUN"; then
-        bad; echo "      the test skipped itself: the cell lost MM_RECLAIM_COMPRESS"
+        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- age_table
+    if [ -n "$(host_skips "$out")" ]; then
+        bad; echo "      MM_RECLAIM_COMPRESS is set, yet tests returned early:"; host_skips "$out" | sed -n '1,6s/^/        /p'
     elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
     else
         bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
@@ -957,21 +952,8 @@ swap_host_cfg() { # <file>
     zpool_host_cfg "$1" && printf 'CONFIG_MM_SWAP_BACKEND_PARTITION=y\n' >>"$1" &&
         (cd "$REPO_ROOT" && KCONFIG_CONFIG="$1" python3 -m olddefconfig >/dev/null 2>&1) && grep -q '^CONFIG_MM_SWAP_BACKEND=y$' "$1"
 }
-swap_fault_host_row() { # <label>
-    local out cfg="$AZOS_OUT/build/swap-fault-host.config"
-    ci_tier_skips "$1" && return 0
-    printf "  %-26s" "${1}..."
-    swap_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_SWAP_BACKEND"; return; }
-    KCONFIG_CONFIG="$cfg" CARGO_TARGET_DIR="$AZOS_OUT/target/host-canary/syscall-tests-swap-fault" \
-        host_cargo out "${REPO_ROOT}/tests/host/syscall-tests" test --release -- --nocapture swap_no_room
-    if echo "$out" | qgrep -q "NOT RUN"; then
-        bad; echo "      the test skipped itself: the cell lost MM_SWAP_BACKEND"
-    elif echo "$out" | qgrep -qE "test result: ok\. [1-9][0-9]* passed; 0 failed"; then ok
-    else
-        bad; echo "$out" | grep -m6 -E "^GATE TIMEOUT|^error|test result|panicked at" | sed 's/^/      /'
-    fi
-}
-host_job swap_fault_host_row "swap: page read with no room"
+host_job opt_host_row "swap: page read with no room" syscall-tests \
+    CONFIG_MM_RECLAIM_COMPRESS=y+CONFIG_MM_SWAP_BACKEND_PARTITION=y swap_no_room::
 # swap-fault-dies-when-full-canary: the fault fails, which ends the program.
 swap_fault_canary_row() { # <label> <feature> <test fn>
     local cfg="$AZOS_OUT/build/swap-fault-canary.config"
@@ -981,16 +963,13 @@ swap_fault_canary_row() { # <label> <feature> <test fn>
 }
 host_job swap_fault_canary_row "swap: page read with no room canary" swap-fault-dies-when-full-canary \
     fault_reads_page_with_no_room
-local swap_cfg="$AZOS_OUT/build/swap-fault-mutants.config"
-mkdir -p "${swap_cfg%/*}"
-swap_host_cfg "$swap_cfg" || { bad; echo "      $swap_cfg lost MM_SWAP_BACKEND"; return; }
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: page lost with its area canary" swap-gone-area-loses-page
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: page lost with a closed area canary" swap-closed-area-loses-page
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: late read lost with its area canary" swap-late-read-loses-page
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry reads swap late canary" rt-entry-reads-swap-late
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry, private pages out canary" rt-entry-leaves-private-out
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: RT entry with a lost page canary" rt-entry-lost-page-admitted
-KCONFIG_CONFIG="$swap_cfg" host_job mutant_row "swap: begun storm takes RT pages canary" anon-take-ignores-pin
+host_job mutant_row "swap: page lost with its area canary" swap-gone-area-loses-page
+host_job mutant_row "swap: page lost with a closed area canary" swap-closed-area-loses-page
+host_job mutant_row "swap: late read lost with its area canary" swap-late-read-loses-page
+host_job mutant_row "swap: RT entry reads swap late canary" rt-entry-reads-swap-late
+host_job mutant_row "swap: RT entry, private pages out canary" rt-entry-leaves-private-out
+host_job mutant_row "swap: RT entry with a lost page canary" rt-entry-lost-page-admitted
+host_job mutant_row "swap: begun storm takes RT pages canary" anon-take-ignores-pin
 } # gate rows
 
 # gate-slot: domain_host_row 305
@@ -1839,10 +1818,8 @@ gate_rows_reclaim_aarch64_rc_case() {
 
 # gate-slot: thp_host_row 110
 gate_rows_compact_pass_canaries() {
-    local cfg="$AZOS_OUT/build/thp-host-mutants.config"
-    thp_host_cfg "$cfg" || { bad; echo "      $cfg lost MM_THP_RESV"; return; }
-    KCONFIG_CONFIG="$cfg" host_job mutant_row "mm: compaction pass moves a pinned space canary" compact-pass-ignores-pinned
-    KCONFIG_CONFIG="$cfg" host_job mutant_row "mm: compaction pass moves a page without its bytes canary" compact-pass-no-copy
+    host_job mutant_row "mm: compaction pass moves a pinned space canary" compact-pass-ignores-pinned
+    host_job mutant_row "mm: compaction pass moves a page without its bytes canary" compact-pass-no-copy
 } # gate rows
 
 # gate-slot: host_cfg_row 350

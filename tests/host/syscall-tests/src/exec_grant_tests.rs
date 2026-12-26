@@ -10,6 +10,7 @@ use super::harness::{serial, table_handle, UserHandle};
 use crate::exec_grant::{
     admit_execve, decide, floor_check, held_grant, launch_grant, record, take_session, Basis, OtherRow, Refused, RowAsks, RowRefusal, Site, SKIP_CHECK,
 };
+use crate::package_files::{self, PackageFile};
 use azos_abi::error::Status;
 use azos_caps::cap::targets;
 use azos_abi::cap::CapPerms;
@@ -76,6 +77,13 @@ pub(super) fn applied() {
             .into_boxed_slice(),
         );
         assert!(register_package_images(table));
+        // `HELPER` is a file of the set `MEMBER` leads; the other one has the name of a shipped program.
+        let files: &'static [PackageFile] = Box::leak(Box::new([
+            PackageFile { file: "HELPER.ELF", row: "MEMBER.ELF" },
+            PackageFile { file: "SH.ELF", row: "MEMBER.ELF" },
+        ]));
+        assert!(package_files::register(files));
+        assert!(!package_files::register(files), "listed once per boot");
     });
 }
 
@@ -290,6 +298,30 @@ fn grants_are_found_by_name() {
     assert_eq!(put(pkg.as_bytes()), hp as i64, "a package grant, by its target");
 }
 
+/// A caller that knows a program of a set by its file gets the grant on the row its bytes run under, and that grant starts it. A
+/// file that has the name of a shipped program leads nobody away from that program's grant. Mutants `exec-set-by-file-name`,
+/// `exec-set-file-over-shipped`.
+#[test]
+fn set_file_finds_its_row() {
+    use super::invoke_guards::{ring3, SCRATCH};
+    let _g = serial();
+    applied();
+    let (tid, page) = ring3();
+    let find = |name: &[u8]| {
+        // SAFETY: `page` is the host's view of the mapped scratch page; the
+        // names are far shorter than it.
+        unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), page, name.len()) };
+        crate::exec_grant::sys_lookup(SCRATCH as u64, name.len() as u64)
+    };
+    assert_eq!(find(b"HELPER.ELF"), Status::NotFound.to_syscall_ret(), "no grant on the row");
+    let row = mint(tid, "MEMBER.ELF");
+    assert_eq!(find(b"HELPER.ELF"), row as i64);
+    assert_eq!(spawn(tid, row, "MEMBER.ELF", &HELPER), Ok(Basis::Image));
+    let shell = mint(tid, "SH.ELF");
+    assert_eq!(find(b"SH.ELF"), shell as i64);
+    assert_eq!(package_files::row_of_file(b"XNOFILE.ELF"), b"XNOFILE.ELF", "a file no package has");
+}
+
 /// **A package grant admits the images the package carries, and no others**:
 /// an image of another package, bytes no package carries, and a task holding a
 /// grant on another package are refused.
@@ -368,9 +400,7 @@ fn only_a_console_login_starts_clean() {
     use azos_abi::ipc_msg::LABEL_REMOTE;
     use azos_ipc::endpoint::label;
     use azos_sched::domain::LoginOrigin::{Console, Ssh, SshConfirmed, Unproven};
-    if !label::ENABLED {
-        return;
-    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = serial();
     label::__reset_for_tests();
     let mut topo = Box::new(azos_topology::Topology::empty());

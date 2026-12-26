@@ -395,6 +395,10 @@ mod ioring_sqpoll {
 pub mod row_seed;
 #[cfg(test)]
 mod row_seed_tests;
+#[path = "../../../../crates/core/syscall/src/row_start.rs"]
+pub mod row_start;
+#[cfg(test)]
+mod row_start_tests;
 
 #[cfg(test)]
 mod sched_tests;
@@ -750,6 +754,9 @@ mod paired_tests;
 mod operator_rotation_tests;
 
 #[cfg(test)]
+mod strict_numbers;
+
+#[cfg(test)]
 mod imports_tests;
 
 #[cfg(test)]
@@ -978,4 +985,4 @@ const _: () = assert!(azos_drv_api::API_LEVEL == 13);
 const _: () = assert!(azos_devif::API_LEVEL == 34);
 const _: () = assert!(azos_hwbus::API_LEVEL == 19);
 const _: () = assert!(azos_idl::API_LEVEL == 3);
-const _: () = assert!(azos_topology::API_LEVEL == 53);
+const _: () = assert!(azos_topology::API_LEVEL == 54);

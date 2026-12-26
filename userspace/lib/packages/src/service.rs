@@ -6,7 +6,7 @@
 use azos_crypto::sig::KEY_LEN;
 use azos_decision::{ProvenanceRecord, Rule, Verdict};
 use azos_idl::Cap;
-use azos_pkg::apply::{is_parked, supersede_iter, supersede_push, SUPERSEDE_FILE_MAX, SUPERSEDE_REC};
+use azos_pkg::apply::{is_parked, supersede_iter, supersede_push, unbindable, BootWhy, SUPERSEDE_FILE_MAX, SUPERSEDE_REC};
 use azos_pkg::container::{ParseError, HEADER_LEN, KEY_LEN_MAX, SIG_LEN_MAX};
 use azos_pkg::index::{
     assess, check_upgrade, mark_key, name_hash, upgrade_entry, Availability, Entry, Floor, IndexWhy, Installed, UpgradeWhy, Version,
@@ -99,9 +99,9 @@ pub trait Volume: Store {
     type Reader: Store;
     /// A new reader of the volume.
     fn reader(&mut self) -> Self::Reader;
-    /// Return the active and last confirmed slots, or `None` if the OTA endpoint is unreadable.
-    /// Without them there is no safe update destination.
-    fn boot_slots(&mut self) -> Option<(u8, u8)>;
+    /// The active slot, the last confirmed one and the one this boot runs from (`None` when nothing says which), or `None` if
+    /// the OTA endpoint is unreadable. Without them there is no safe update destination.
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)>;
     /// Create or replace the file at `path` with `data`.
     fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr>;
     /// Append `data` to the file at `path`, creating it.
@@ -1055,6 +1055,9 @@ fn install_or_admit<'r, V: Volume>(
         Ok(ids) => ids,
         Err(e) => return e.reply(0),
     };
+    let judged = verify(pkg_bytes, topo);
+    // Would the boot refuse to bind its programs, alone or beside what is staged? A refusal of `judged` or of the rows is told first.
+    let mut unbound = judged.as_ref().is_ok_and(|new| unbindable(new, None));
     let mut ids = [[0u8; 32]; MAX_STAGED];
     let mut staged = 0usize;
     // The floor quota counts the signer and name hash of each verified staged package.
@@ -1079,6 +1082,10 @@ fn install_or_admit<'r, V: Volume>(
         staged += 1;
         // Boot also excludes the old version while its upgrade is on trial.
         if is_parked(supersede_iter(&supersede[..sup_len]), &pk.id(), |n| ok_ids[..ok_n].contains(n)) {
+            // It comes back whole if its upgrade fails, so no other package takes a file of it.
+            if let (Ok(new), Ok(old)) = (&judged, verify_head(pk, topo)) {
+                unbound |= new.meta.images().iter().any(|im| old.meta.images().iter().any(|o| o.name == im.name));
+            }
             continue;
         }
         let Ok(v) = verify_head(pk, topo) else { continue };
@@ -1089,7 +1096,11 @@ fn install_or_admit<'r, V: Volume>(
         let (rows, _) = slot.split_at_mut(pk.rows.len());
         rows.copy_from_slice(pk.rows);
         let rows: &'r [u8] = rows;
-        let _ = admit(&v, rows, topo, dev);
+        // Staged again, `id` parks the version its upgrade record names: that one never counts against it.
+        let succeeded = supersede_iter(&supersede[..sup_len]).any(|(o, n)| o == v.id && n == id);
+        if admit(&v, rows, topo, dev).is_ok() && !succeeded {
+            unbound |= judged.as_ref().is_ok_and(|new| unbindable(new, Some(&v)));
+        }
     }
     let full = staged == MAX_STAGED;
     if ids[..staged].contains(&id) {
@@ -1103,7 +1114,7 @@ fn install_or_admit<'r, V: Volume>(
         .ok()
         .and_then(|p| topo.signers().iter().position(|s| s.key_id == p.key_id()))
         .map_or(0, |i| i as u64 + 1);
-    let v = match verify(pkg_bytes, topo) {
+    let v = match judged {
         Ok(v) => v,
         Err(r) => return refuse(vol, mode, &id, signer_of_key, r, now),
     };
@@ -1128,6 +1139,9 @@ fn install_or_admit<'r, V: Volume>(
         Ok(a) => a,
         Err(r) => return refuse(vol, mode, &id, signer, r, now),
     };
+    if unbound {
+        return refuse(vol, mode, &id, signer, Refusal::Boot(BootWhy::Binding), now);
+    }
     let [rows, first] = crate::RowsReply {
         rows: a.rows as u32,
         first_row: a.first_row as u32,
@@ -1293,7 +1307,7 @@ fn stage_delta<V: Volume, S: Source>(
     update::stage(vol, &mut src, dev, key, upd, buf).map_err(|r| Refused { code: r.code(), manifest_seen: true })
 }
 
-/// Stage a whole or delta update into the inactive slot; undo it if the decision cannot be recorded.
+/// Stage a whole or delta update into the slot opposite the running one, while the record names that one; undo it if the decision cannot be recorded.
 fn stage_update<V: Volume, S: Source>(
     vol: &mut V,
     work: StageBufs<'_>,
@@ -1301,7 +1315,7 @@ fn stage_update<V: Volume, S: Source>(
     mut src: S,
     now: u64,
 ) -> [u64; 4] {
-    let Some((active, last_good)) = vol.boot_slots() else { return [status(step::NO_BOOT_RECORD, 0), 0, 0, 0] };
+    let Some((active, last_good, running)) = vol.boot_slots() else { return [status(step::NO_BOOT_RECORD, 0), 0, 0, 0] };
 
     // The kernel checks floors, platform and trial state against its boot record.
     let mut meta = BootMeta::default();
@@ -1314,7 +1328,9 @@ fn stage_update<V: Volume, S: Source>(
         clock: vol.wall_secs(),
     };
 
-    let staged = if is_delta(&mut src) {
+    let staged = if let Err(r) = update::free_slot(active, running) {
+        Err(Refused { code: r.code(), manifest_seen: false })
+    } else if is_delta(&mut src) {
         stage_delta(vol, src, active, key, &dev, StageBufs { upd: &mut *work.upd, io: &mut *work.io, base_mb: &mut *work.base_mb, base_msg: &mut *work.base_msg })
     } else {
         update::stage(vol, &mut src, &dev, key, &mut *work.upd, &mut *work.io).map_err(|r| Refused { code: r.code(), manifest_seen: true })

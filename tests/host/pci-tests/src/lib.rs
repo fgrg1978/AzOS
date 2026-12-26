@@ -19,6 +19,7 @@ mod master_test;
 mod view_test;
 mod groups_test;
 mod messages_test;
+mod left_out_test;
 
 use azos_pci::*;
 

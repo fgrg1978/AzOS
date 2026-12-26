@@ -6,11 +6,13 @@
 //! ```text
 //!   topo_neverallow                       # the built-in topology
 //!   topo_neverallow <CAPS.TOM> <SCHED.TOM> # a topology file pair
+//!   topo_neverallow --parse <CAPS.TOM> <SCHED.TOM> # does the pair parse: no rule is applied
 //! ```
 //!
 //! The pair is parsed as the loader parses it (signature and binding are not
 //! looked at: `topo_emit` and the gate cover those). The micro kernel's
-//! topology (`tools/build/micro_topology.py`) is checked this way.
+//! topology (`tools/build/micro_topology.py`) is checked this way, and
+//! `tools/sign/gen_config_sig.py` signs no CAPS.TOM that `--parse` refuses.
 //!
 //! Like `topo_emit`, the built-in topology is
 //! `azos_topology::fill_default_minimal`, so the build must match the kernel's: the same `KCONFIG_CONFIG` (the image's
@@ -22,18 +24,23 @@
 //! preset.
 //!
 //! Exits 0 and prints `neverallow: ok` when no rule is broken; exits 1 and
-//! prints the rule, the row and the grant when one is.
+//! prints the rule, the row and the grant when one is; exits 2 and prints the
+//! row and the key when a file does not parse.
 
 use std::process::exit;
 
 use azos_topology::neverallow::{self, Env};
-use azos_topology::Topology;
+use azos_topology::{Place, Topology};
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let parse_only = args.first().is_some_and(|a| a == "--parse");
+    if parse_only {
+        args.remove(0);
+    }
     let mut topo = Box::new(Topology::empty());
     match args.as_slice() {
-        [] => azos_topology::fill_default_minimal(&mut topo),
+        [] if !parse_only => azos_topology::fill_default_minimal(&mut topo),
         [caps, sched] => {
             let read = |path: &String| std::fs::read(path).unwrap_or_else(|e| {
                 eprintln!("topo_neverallow: {path}: {e}");
@@ -43,19 +50,24 @@ fn main() {
             // process.
             let (caps, sched): (&'static [u8], &'static [u8]) =
                 (Vec::leak(read(caps)), Vec::leak(read(sched)));
-            if let Err(e) = azos_topology::parse_sched(sched, &mut topo) {
-                eprintln!("topo_neverallow: SCHED.TOM does not parse: {e:?}");
+            let mut place = Place::default();
+            if let Err(e) = azos_topology::parse_sched_at(sched, &mut topo, &mut place) {
+                eprintln!("topo_neverallow: SCHED.TOM does not parse: {e:?} at {place}");
                 exit(2);
             }
-            if let Err(e) = azos_topology::parse_caps(caps, &mut topo) {
-                eprintln!("topo_neverallow: CAPS.TOM does not parse: {e:?}");
+            if let Err(e) = azos_topology::parse_caps_at(caps, &mut topo, &mut place) {
+                eprintln!("topo_neverallow: CAPS.TOM does not parse: {e:?} at {place}");
                 exit(2);
             }
         }
         _ => {
-            eprintln!("usage: topo_neverallow [<CAPS.TOM> <SCHED.TOM>]");
+            eprintln!("usage: topo_neverallow [[--parse] <CAPS.TOM> <SCHED.TOM>]");
             exit(2);
         }
+    }
+    if parse_only {
+        println!("topo_neverallow: parsed ({} rows, {} grants)", topo.tasks_len(), topo.caps_pool_len());
+        return;
     }
     let env = Env::BUILD;
     match neverallow::check(&topo, &env) {

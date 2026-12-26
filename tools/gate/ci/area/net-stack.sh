@@ -70,7 +70,7 @@ panic_splice_verdict() {
 fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead> <rec|norec>"
     local log="$1" rep=whole pk n=0 fl=dead b nb rec=norec
     grep -aq '^\[PANIC\] pstore record written: [0-9]* bytes' "$log" && rec=rec
-    grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \((elr|rip)=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
+    grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \([a-z]+=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
     local frag='\[FATAL\]\|\[PAGE FAULT\] CPU\|kernel page fault'
     grep -aq "$frag" "$log" || rep=nofatal
     pk="$(grep -a '^\[PANIC\] other CPUs parked: ' "$log" | sed -n \

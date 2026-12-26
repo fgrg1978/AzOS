@@ -282,6 +282,16 @@ impl ChanState {
         self.apply(pwm)
     }
 
+    /// [`enable`](ChanState::enable) while the channel stands at this duty and
+    /// period, else `MOVED` and no change. Caller holds the channel lock.
+    pub fn enable_at<B: Mmio>(&self, pwm: &PxaPwm<B>, duty_ns: u32, period_ns: u32) -> i32 {
+        let (_, period, duty) = self.snapshot();
+        if (duty, period) != (duty_ns, period_ns) {
+            return crate::pwm_range::MOVED;
+        }
+        self.enable(pwm)
+    }
+
     /// One store, `PWMDCR` = 0, so the output sits inactive. Period and duty
     /// are kept for the next [`enable`](ChanState::enable).
     pub fn disable<B: Mmio>(&self, pwm: &PxaPwm<B>) -> i32 {

@@ -37,6 +37,9 @@ const NIL: u16 = u16::MAX;
 #[path = "port/table.rs"]
 pub mod table;
 use table::SourceTable;
+#[path = "port/timers.rs"]
+mod timers;
+use timers::{arm_timer, step_timer_locked};
 
 // `PortEvent::source_type` values (`azos_abi::syscall_nr`, their one home):
 // an io_ring, an IRQ (the value `irq_bind` writes), a timer, an
@@ -1698,40 +1701,21 @@ pub fn port_arm_timer(r: u32, user_key: u64, deadline_ns: u64) -> Result<(), Por
 
 /// [`port_arm_timer`] for a timer with an interval, a clock or a step behaviour: `deadline_ns` is its first deadline on the monotonic counter, `attr` what the binder asked for ([`TimerAttr`]; for a clock other than the monotonic one, `target` is the deadline on that clock).
 pub fn port_arm_timer_attr(r: u32, user_key: u64, deadline_ns: u64, attr: TimerAttr) -> Result<(), PortCapError> {
-    let bill = caller_bill();
-    let woken = {
-        let mut port = lock_live(r)?;
-        let armed = port.sources.position(|src| {
-            matches!(src.kind, PortSourceKind::Timer(_)) && src.user_key == user_key && !src.timer.cancelled
-        });
-        match armed {
-            Some(s) => {
-                list_unlink(&mut port, true, s);
-                let was = port.sources.get(s).timer.follows_steps();
-                port.sources.edit(s, |x| {
-                    x.kind = PortSourceKind::Timer(deadline_ns);
-                    x.timer = attr;
-                });
-                timer_link(&mut port, s);
-                if attr.follows_steps() && !was {
-                    STEP_TIMERS.fetch_add(1, Ordering::Relaxed);
-                } else if was && !attr.follows_steps() {
-                    STEP_TIMERS.fetch_sub(1, Ordering::Relaxed);
-                }
-            }
-            None => {
-                let s = insert_source_locked(&mut port, PortSourceKind::Timer(deadline_ns), user_key, 0, 0, bill)
-                    .ok_or(PortCapError::Full)?;
-                port.sources.edit(s, |x| x.timer = attr);
-                if attr.follows_steps() {
-                    STEP_TIMERS.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-        }
-        detach_waiters_locked(&mut port, WaiterState::Woken)
-    };
-    woken.wake(r);
-    Ok(())
+    arm_timer(r, user_key, deadline_ns, attr, || None)
+}
+
+/// [`port_arm_timer_attr`] for a first deadline `at` on the clock `attr` names, which `offsets` reads: once to convert it and
+/// once when the timer is armed. A step or a sleep between the two did not find the timer, so it is applied here as
+/// [`port_clock_stepped`] applies it.
+pub fn port_arm_timer_on(r: u32, user_key: u64, at: u64, attr: TimerAttr, offsets: impl Fn() -> ClockOffsets) -> Result<(), PortCapError> {
+    let seen = offsets();
+    let due = seen.mono_of(attr.clock, at).unwrap_or(at);
+    let attr = TimerAttr { target: if attr.follows_steps() { at } else { 0 }, ..attr };
+    arm_timer(r, user_key, due, attr, || {
+        let now = offsets();
+        let moved = if attr.clock == ClockId::KIND_BOOT { now.boot != seen.boot } else { now.step_gen != seen.step_gen };
+        moved.then_some(now)
+    })
 }
 
 /// The clock of `kind` moved: the wall clock stepped (`KIND_REAL`), or the machine
@@ -1740,9 +1724,11 @@ pub fn port_arm_timer_attr(r: u32, user_key: u64, deadline_ns: u64, attr: TimerA
 /// [`PORT_EVENT_TIMER_CANCELLED`], due at once; a sleep never cancels), or has its
 /// monotonic deadline taken again from the deadline its binder named, so a BOOT timer
 /// whose deadline the sleep passed is due at once. The waiters of a port that
-/// changed are woken to compute their sleep again. With no such timer armed it is one atomic load.
+/// changed are woken to compute their sleep again. With no such timer armed it is a fence and one atomic load.
 /// Canary `port-timer-cancel-skip-canary`: a timer bound to cancel is moved like the others.
 pub fn port_clock_stepped(offsets: &ClockOffsets, kind: u8) {
+    // The caller published the step before this; a timer armed too late for the count reads it (`arm_timer`).
+    core::sync::atomic::fence(Ordering::SeqCst);
     if STEP_TIMERS.load(Ordering::Acquire) == 0 {
         return;
     }
@@ -1762,20 +1748,7 @@ pub fn port_clock_stepped(offsets: &ClockOffsets, kind: u8) {
                 if !matches!(src.kind, PortSourceKind::Timer(_)) || src.timer.clock != kind || src.timer.cancelled {
                     continue;
                 }
-                list_unlink(&mut port, true, s);
-                let cancels = src.timer.cancel_on_step
-                    && src.timer.clock == ClockId::KIND_REAL
-                    && !cfg!(feature = "port-timer-cancel-skip-canary");
-                if cancels {
-                    port.sources.edit(s, |x| {
-                        x.kind = PortSourceKind::Timer(0);
-                        x.timer.cancelled = true;
-                    });
-                } else {
-                    let due = offsets.mono_of(src.timer.clock, src.timer.target).unwrap_or(src.timer.target);
-                    port.sources.edit(s, |x| x.kind = PortSourceKind::Timer(due));
-                }
-                timer_link(&mut port, s);
+                step_timer_locked(&mut port, s, offsets);
                 changed = true;
             }
             if !changed {

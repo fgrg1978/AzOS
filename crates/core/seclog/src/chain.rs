@@ -198,7 +198,7 @@ impl Sealer {
         true
     }
 
-    /// The sink lost `count` records from `first`. Later seals report it. A loss that continues the sink's start moves that start.
+    /// The sink lost `count` records from `first`, as a record already folded says. Later seals report it. A loss that continues the sink's start moves that start.
     pub fn sink_lost(&mut self, first: u64, count: u64, by_class: &[u32; CLASSES], sink_alive: bool) {
         self.sink_lost += count;
         self.sink_digest = declaration(&self.sink_digest, first, count, by_class, sink_alive);

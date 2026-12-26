@@ -766,9 +766,7 @@ fn a_declassify_warrant_is_issued_only_to_a_user_principal() {
     use azos_ipc::endpoint::label;
     let _g = serial();
     let (tid, page) = ring3();
-    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(label::ENABLED && azos_caps::cap::SLOT_EXT, "CONFIG_IPC_LABELS=y+CONFIG_CAP_SLOT_EXT=y");
     let src = endpoint_with(tid, CapPerms::RW_DELEGATE);
     let w = CapPerms::WRITE.bits();
     let derive = |caveats: &[(u8, u64)]| derive_with(src, page, &derive_desc(w, 1, 0, caveats));

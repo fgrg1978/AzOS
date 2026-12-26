@@ -48,7 +48,8 @@ pub const CONFIG_VAL_MAX: u64 = 48;
 
 /// The boot slot state, packed in the return value: bits 0..8 the active
 /// slot, 8..16 the last good slot, 16..32 the boot count, 32..40 the bad
-/// slot mask (slots: 0 = A, 1 = B, 2 = recovery). Needs `READ`.
+/// slot mask, 40..48 the slot this boot runs from plus one, 0 when nothing says
+/// which (slots: 0 = A, 1 = B, 2 = recovery). Needs `READ`.
 pub const OTA_OP_STATUS: u64 = 1;
 /// Roll back to the last good slot (applies at the next boot), as the
 /// console's `ota rollback`: 0 rolled back, 1 already on it (nothing done),
@@ -59,7 +60,7 @@ pub const OTA_OP_ROLLBACK: u64 = 2;
 /// flips the one BOOTMETA record; it applies at the next boot and confirms or
 /// rolls back with it). The value is the set's `sec_epoch`. `Denied` when the
 /// set is not valid, not admissible or no update key is installed, `Busy`
-/// while another switch runs, `Again` while this boot is not confirmed yet,
+/// while another update writes the slot, `Again` while this boot is not confirmed yet,
 /// `Io` when the volume failed. Needs `WRITE`.
 pub const OTA_OP_SWITCH: u64 = 3;
 
@@ -73,4 +74,22 @@ pub const fn ota_status_unpack(w: u64) -> (u8, u8, u16, u8) {
 pub const fn ota_status_pack(active: u8, last_good: u8, boot_count: u32, bad_slots: u8) -> u64 {
     let bc = if boot_count > u16::MAX as u32 { u16::MAX as u64 } else { boot_count as u64 };
     active as u64 | (last_good as u64) << 8 | bc << 16 | (bad_slots as u64) << 32
+}
+
+/// The slot this boot runs from, of [`OTA_OP_STATUS`]'s word `w`: not always the active one, which is what the next
+/// boot runs. `None` when nothing says which.
+pub const fn ota_status_running(w: u64) -> Option<u8> {
+    match (w >> 40) as u8 {
+        0 => None,
+        n => Some(n - 1),
+    }
+}
+
+/// [`OTA_OP_STATUS`]'s word `w` with the slot this boot runs from.
+pub const fn ota_status_with_running(w: u64, running: Option<u8>) -> u64 {
+    let n = match running {
+        Some(slot) => (slot as u64 + 1) & 0xFF,
+        None => 0,
+    };
+    w & !(0xFF << 40) | n << 40
 }

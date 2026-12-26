@@ -36,7 +36,7 @@ impl PwmChannel {
 mod sim {
     use super::*;
     use crate::pwm_hold::ChanHold;
-    use crate::pwm_range::{duty_fits, period_fits, OUT_OF_RANGE};
+    use crate::pwm_range::{duty_fits, period_fits, MOVED, OUT_OF_RANGE};
     use azos_sync::SpinLock;
     use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -72,6 +72,16 @@ mod sim {
     pub fn pwm_enable(ch: u32) -> i32 {
         if ch as usize >= PWM_MAX_CHANNELS { return -1; }
         CHANNELS[ch as usize].enabled.store(true, Ordering::Release); 0
+    }
+
+    /// [`pwm_enable`] for a caller that looked at the level first: only while the channel stands at it, in one hold with every writer of it. Else `MOVED`.
+    pub fn pwm_enable_at(ch: u32, duty_ns: u32, period_ns: u32) -> i32 {
+        if ch as usize >= PWM_MAX_CHANNELS { return -1; }
+        let c = &CHANNELS[ch as usize];
+        let _guard = CONFIG_LOCKS[ch as usize].lock();
+        if (c.duty_ns.load(Ordering::Acquire), c.period_ns.load(Ordering::Acquire)) != (duty_ns, period_ns) { return MOVED; }
+        c.enabled.store(true, Ordering::Release);
+        0
     }
 
     pub fn pwm_disable(ch: u32) -> i32 {
@@ -200,6 +210,7 @@ pub use sim::*;
 #[cfg(feature = "starfive")]
 pub mod mmio {
     use super::*;
+    use crate::pwm_cfg::{SharedCfg, CFG_EN_ALWAYS, PWMCFG};
     use crate::pwm_hold::ChanHold;
     use azos_drvkit::Mmio;
     use azos_drv_base::window::{Taken, Window};
@@ -208,7 +219,6 @@ pub mod mmio {
     static WINDOW: Window = Window::new();
 
     // `PWMCFG` is one register for all four channels. Scale is a bitfield there, not its own `PWMSCALE`. Only `PWMCMP` is per-channel, indices 0..3.
-    const PWMCFG:   usize = 0x00; // shared: enable + scale bitfield
     #[allow(dead_code, reason = "nothing reads the free-running counter or the scaled view")]
     const PWMCOUNT: usize = 0x08; // shared free-running counter
     #[allow(dead_code, reason = "nothing reads the free-running counter or the scaled view")]
@@ -219,7 +229,8 @@ pub mod mmio {
 
     const CFG_SCALE_MASK:  u32 = 0x0F;      // bits [3:0], prescaler
     const CFG_ZERO_CMP:    u32 = 1 << 9;    // reset counter on compare match
-    const CFG_EN_ALWAYS:   u32 = 1 << 12;   // continuous PWM output
+
+    static CFG: SharedCfg = SharedCfg::new();
 
     /// Only `PWMCMP0`..`3` exist here. Separate from `PWM_MAX_CHANNELS` (8).
     const PWM_MMIO_CHANNELS: usize = 4;
@@ -261,6 +272,12 @@ pub mod mmio {
         }
     }
 
+    fn change_cfg(to: impl FnOnce(u32) -> u32) {
+        if let Some(r) = regs() {
+            CFG.change(&r, to)
+        }
+    }
+
     #[inline(always)]
     fn bound() -> bool {
         WINDOW.base().is_some()
@@ -275,7 +292,7 @@ pub mod mmio {
     pub fn pwm_attach(base: usize) -> Result<(), Taken> {
         WINDOW.attach(base)?;
         // One shared instance, so disable once, not once per channel.
-        reg_write(PWMCFG, 0);
+        change_cfg(|_| 0);
         Ok(())
     }
 
@@ -287,24 +304,30 @@ pub mod mmio {
     pub fn pwm_enable(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
         // Read-modify-write. A plain store would clear the scale bits.
-        let cfg = reg_read(PWMCFG) | CFG_EN_ALWAYS | CFG_ZERO_CMP;
-        reg_write(PWMCFG, cfg);
+        change_cfg(|cfg| cfg | CFG_EN_ALWAYS | CFG_ZERO_CMP);
         0
+    }
+
+    /// Always `MOVED`: this module keeps no duty and no period to compare (`pwm_get`).
+    pub fn pwm_enable_at(ch: u32, _duty_ns: u32, _period_ns: u32) -> i32 {
+        if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
+        crate::pwm_range::MOVED
     }
 
     pub fn pwm_disable(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
         // Clears the shared enable, so all four outputs stop. This layout cannot disable one channel and leave another running.
-        let cfg = reg_read(PWMCFG) & !CFG_EN_ALWAYS;
-        reg_write(PWMCFG, cfg);
+        change_cfg(|cfg| cfg & !CFG_EN_ALWAYS);
         0
     }
 
     /// [`pwm_disable`] for the panic handler: clear the shared enable in `PWMCFG`, no lock. Every channel stops, which a panic accepts. The compares stay at the stop's 0%.
-    /// Another hart can put the enable bit back if it read `PWMCFG` before this store and writes after. The compare registers are still at 0%.
+    /// A change of `PWMCFG` that read the enable before this store and writes after it clears it again ([`SharedCfg`]).
     pub fn pwm_disable_panic(ch: u32) -> i32 {
         if ch as usize >= PWM_MMIO_CHANNELS || !bound() { return -1; }
-        reg_write(PWMCFG, reg_read(PWMCFG) & !CFG_EN_ALWAYS);
+        if let Some(r) = regs() {
+            CFG.stop(&r);
+        }
         0
     }
 
@@ -318,8 +341,7 @@ pub mod mmio {
             scale += 1;
             counts >>= 1;
         }
-        let cfg = (reg_read(PWMCFG) & !CFG_SCALE_MASK) | (scale & CFG_SCALE_MASK);
-        reg_write(PWMCFG, cfg);
+        change_cfg(|cfg| (cfg & !CFG_SCALE_MASK) | (scale & CFG_SCALE_MASK));
         let _ = counts; // the scale field is the only period control; this count is not programmed
         0
     }
@@ -471,6 +493,13 @@ pub mod k1 {
         CHANNELS[ch as usize].enable(&pwm)
     }
 
+    /// [`ChanState::enable_at`], in one hold with every writer of the level.
+    pub fn pwm_enable_at(ch: u32, duty_ns: u32, period_ns: u32) -> i32 {
+        let Some(pwm) = controller(ch) else { return -1 };
+        let _guard = CONFIG_LOCKS[ch as usize].lock();
+        CHANNELS[ch as usize].enable_at(&pwm, duty_ns, period_ns)
+    }
+
     pub fn pwm_disable(ch: u32) -> i32 {
         let Some(pwm) = controller(ch) else { return -1 };
         let _guard = CONFIG_LOCKS[ch as usize].lock();
@@ -562,6 +591,7 @@ mod either {
 
     route! {
         pwm_enable(ch: u32) -> i32;
+        pwm_enable_at(ch: u32, duty_ns: u32, period_ns: u32) -> i32;
         pwm_disable(ch: u32) -> i32;
         pwm_disable_panic(ch: u32) -> i32;
         pwm_set_period(ch: u32, period_ns: u32) -> i32;

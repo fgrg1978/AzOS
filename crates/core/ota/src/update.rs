@@ -47,6 +47,8 @@ pub const NAME_LEN: usize = 12;
 pub const MANIFEST_MAX: usize = HEAD_LEN + MAX_PARTS * ENTRY_LEN + SIG_LEN;
 /// Staging completion marker. The switch verifies the files against this signed manifest.
 pub const MARKER: &[u8] = b"UPDATE.MAN";
+/// The stager's word that it is about to replace the set of a directory: no part has this name, so a directory with it holds no set.
+pub const STAGING: &[u8] = b"STAGE.NOW";
 /// Kernel image the set must carry.
 pub const KERNEL_NAME: &[u8] = b"KERN.BIN";
 /// The kernel signature part.
@@ -191,7 +193,7 @@ pub enum Refusal {
     EpochFloor,
     /// The kernel version is below the firmware floor.
     FwFloor,
-    /// The slot to switch to is not the inactive one.
+    /// The slot to switch to is not the inactive one, or it is the one running.
     NotInactive,
     /// The bundle is not as long as the manifest says.
     Length,
@@ -474,6 +476,14 @@ pub fn refusal_of(r: SwitchRefusal) -> Refusal {
     }
 }
 
+/// The slot a set may be staged into, by the rule of every other writer of a slot ([`crate::pure::ota_free_slot_pure`]).
+pub fn free_slot(active: u8, running: Option<u8>) -> Result<u8, Refusal> {
+    if running.is_none() {
+        return Err(Refusal::LoaderSlot);
+    }
+    crate::pure::ota_free_slot_pure(active, running).ok_or(Refusal::NotInactive)
+}
+
 /// Why an access failed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IoErr {
@@ -510,6 +520,10 @@ pub trait Store {
     /// May this set be judged by the floors the volume holds? Switch asks last, before it writes, about a set it verified.
     fn floor_admits(&mut self, _set: &Verified) -> bool {
         true
+    }
+    /// Is `slot` still the one a set may be staged into ([`free_slot`]), asked of the kernel now? Only a store that stages can say.
+    fn slot_is_free(&mut self, _slot: u8) -> bool {
+        false
     }
     /// Open `path` for reading.
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr>;
@@ -722,13 +736,28 @@ pub fn stage<S: Store, R: Source>(
         return Err(Refusal::Envelope);
     }
 
-    // Marker first. Until it is written again, the slot holds no set.
+    // Said first, then the slot asked again. A switch looks for this word before it writes the record ([`still_staged`]), and
+    // the slot is told only after that record: one of the two always sees the other, and the set it chose stays whole.
     store.ensure_dir(dir).map_err(io(Io::Dir))?;
-    match store.remove(Path::join(dir, MARKER).bytes()) {
-        Ok(()) | Err(IoErr::Missing) => {}
-        Err(_) => return Err(Refusal::Io(Io::Dir)),
+    let staging = Path::join(dir, STAGING);
+    let said = match store.open_write(staging.bytes()) {
+        Ok(h) => store.close(h),
+        Err(e) => Err(e),
+    };
+    if said.is_err() || !store.slot_is_free(slot) {
+        let _ = store.remove(staging.bytes());
+        return Err(if said.is_err() { Refusal::Io(Io::Write) } else { Refusal::NotInactive });
     }
-    clear_dir(store, dir).map_err(io(Io::Dir))?;
+
+    // Marker before the rest, that word among it. Until it is written again, the slot holds no set.
+    let cleared = match store.remove(Path::join(dir, MARKER).bytes()) {
+        Ok(()) | Err(IoErr::Missing) => clear_dir(store, dir),
+        Err(e) => Err(e),
+    };
+    if cleared.is_err() {
+        let _ = store.remove(staging.bytes());
+        return Err(Refusal::Io(Io::Dir));
+    }
 
     let mut off = mlen as u64;
     for (i, p) in m.parts().enumerate() {
@@ -767,6 +796,22 @@ pub fn unstage<S: Store>(store: &mut S, slot: u8) -> Result<(), IoErr> {
         Ok(()) | Err(IoErr::Missing) => Ok(()),
         Err(e) => Err(e),
     }
+}
+
+/// Does the directory still hold the set `v` that [`switch`] verified? For the caller that owns the boot record, before it
+/// writes it. The stager's word is looked for before the marker: it removes the marker first and its word after it.
+pub fn still_staged<S: Store>(store: &mut S, v: &Verified, w: &mut Work) -> Result<(), Refusal> {
+    let dir = set_dir(v.slot).ok_or(Refusal::NotInactive)?;
+    match store.open_read(Path::join(dir, STAGING).bytes()) {
+        Ok(h) => {
+            let _ = store.close(h);
+            return Err(Refusal::NotStaged);
+        }
+        Err(IoErr::Missing) => {}
+        Err(IoErr::Io) => return Err(Refusal::Io(Io::Read)),
+    }
+    let n = read_marker(store, dir, &mut w.mb)?;
+    if Manifest::id(&w.mb[..n]) == v.id { Ok(()) } else { Err(Refusal::NotStaged) }
 }
 
 fn copy_part<S: Store, R: Source>(

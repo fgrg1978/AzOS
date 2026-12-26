@@ -4,4 +4,4 @@
 crates/core/caps/src/cap.rs	3187
 crates/core/syscall/src/handlers.rs	2659
 tests/host/syscall-tests/src/ioring_ops_guards.rs	2146
-tests/host/syscall-tests/src/typed_ipc.rs	3140
+tests/host/syscall-tests/src/typed_ipc.rs	3087

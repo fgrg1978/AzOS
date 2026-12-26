@@ -1231,6 +1231,36 @@ mod tests {
         }
     }
 
+    /// A call that finds the server on its way out starts the next one, whether the manager
+    /// hears of the call or of the end first. A call is answered by one start.
+    #[test]
+    fn call_during_end_starts_again() {
+        for call_first in [true, false] {
+            let mut w = World::new();
+            let mut t = load(LAZY_PLAN, 3, &mut w);
+            t.start_all(&mut w);
+            assert!(t.wake(b"LAZY.ELF", &mut w));
+            t.tick(&mut w);
+            let first = w.tid_of("LAZY.ELF");
+            if call_first {
+                assert!(!t.wake(b"LAZY.ELF", &mut w), "its end was not seen yet");
+                assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Running));
+                assert!(t.exit(first, 0, &mut w));
+            } else {
+                assert!(t.exit(first, 0, &mut w));
+                assert!(t.wake(b"LAZY.ELF", &mut w));
+            }
+            t.tick(&mut w);
+            assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Running), "call first: {call_first}");
+            let second = w.tid_of("LAZY.ELF");
+            assert_ne!(second, first);
+            assert!(t.exit(second, 0, &mut w));
+            t.tick(&mut w);
+            assert_eq!(t.state_of(b"LAZY.ELF"), Some(State::Dormant), "call first: {call_first}");
+            assert_eq!((w.count(EventKind::Wake, "LAZY.ELF"), w.count(EventKind::Start, "LAZY.ELF")), (2, 2));
+        }
+    }
+
     /// A lazy row's failure contract and dependents are an eager row's: a
     /// server with no contract takes its dependents down with it
     /// (`rest_for_one`), and a lazy row that gives up leaves them blocked.

@@ -7,7 +7,7 @@
 
 use azos_idl::Cap;
 use azos_common::envelope::OtaOp;
-use azos_packages::update::{Apply, FileHandle, IoErr, Source, Store, NAME_BUF};
+use azos_packages::update::{free_slot, Apply, FileHandle, IoErr, Source, Store, NAME_BUF};
 use azos_packages::{PkgMem, Read, VolErr, Volume};
 
 /// A path longer than this is not one the installer builds.
@@ -99,7 +99,7 @@ pub trait Platform {
     type Bundle: Source;
     fn read_package(&mut self, cap: Cap<PkgMem>, len: usize, buf: &mut [u8]) -> Result<usize, VolErr>;
     fn open_bundle(&mut self, cap: Cap<PkgMem>, len: usize) -> Result<Self::Bundle, VolErr>;
-    fn boot_slots(&mut self) -> Option<(u8, u8)>;
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)>;
     fn now_ns(&mut self) -> u64;
     fn wall_secs(&mut self) -> u32;
 }
@@ -299,6 +299,9 @@ impl<F: Files + Clone, P: Platform> Store for Stage<F, P> {
         };
         cfg!(feature = "pkg-stage-gate-canary") || op.held_by_badge(self.caller)
     }
+    fn slot_is_free(&mut self, slot: u8) -> bool {
+        self.plat.boot_slots().is_some_and(|(active, _, running)| free_slot(active, running) == Ok(slot))
+    }
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         self.paths.open_read(path)
     }
@@ -350,7 +353,7 @@ impl<F: Files + Clone, P: Platform> Volume for Stage<F, P> {
         self.plat.open_bundle(cap, len)
     }
 
-    fn boot_slots(&mut self) -> Option<(u8, u8)> {
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)> {
         self.plat.boot_slots()
     }
 

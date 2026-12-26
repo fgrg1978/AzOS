@@ -10,16 +10,17 @@ pub struct CommandRow {
     pub image: &'static [u8],
     /// Does the volume carry it?
     pub carried: bool,
-    /// Does it open files? If so it holds the root to read, and works in the folder the shell lends it.
+    /// Does it open files? If so it works in the folder it is lent, the root among them, and holds none of its own.
     pub reads_files: bool,
     /// May a login over the network start it with no more said than for `TOOLBOX.ELF`?
     pub for_logins: bool,
 }
 
 impl CommandRow {
-    /// What the row grants. A command that only turns its arguments into text can name no file.
+    /// What the row grants: no folder, so a command reads only what whoever starts it lends it.
+    /// Canary `uutils-root-canary`: a command that opens files holds the read-only root.
     pub const fn caps(&self) -> &'static [CapSpec<'static>] {
-        if self.reads_files { PORT_TOOL_CAPS } else { TEXT_CAPS }
+        if self.reads_files && cfg!(feature = "uutils-root-canary") { PORT_TOOL_CAPS } else { TEXT_CAPS }
     }
 
     #[cfg(feature = "builtin-images")]

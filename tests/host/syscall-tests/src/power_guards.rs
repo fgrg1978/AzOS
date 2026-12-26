@@ -148,7 +148,7 @@ fn label_gate(ask: Ask) -> bool {
 fn started_tool_is_held_as_its_starter() {
     use azos_common::envelope::OtaOp;
     use azos_ipc::endpoint::label;
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     const STARTER: u32 = 0x7e61_0001;
     const AGENT: u8 = 3;
     let _g = serial();
@@ -180,7 +180,7 @@ fn started_tool_is_held_as_its_starter() {
 fn tool_from_a_new_thread_is_held() {
     use azos_common::envelope::OtaOp;
     use azos_ipc::endpoint::label;
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     const READER: u32 = 0x7e61_0002;
     const THREAD: u32 = 0x7e61_0003;
     let _g = serial();

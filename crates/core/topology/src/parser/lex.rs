@@ -86,7 +86,8 @@ pub(super) fn parse_unsigned_int(input: &[u8]) -> Result<(u64, &[u8]), ParseErro
         acc = acc.checked_mul(10).and_then(|v| v.checked_add(d)).ok_or(ParseError::BadValue)?;
         i += 1;
     }
-    if !any {
+    // `010` is ten to one reader and eight to another: TOML has no such number.
+    if !any || (i > 1 && input[0] == b'0') {
         return Err(ParseError::BadValue);
     }
     Ok((acc, &input[i..]))
@@ -103,21 +104,25 @@ pub(super) fn parse_bool(input: &[u8]) -> Result<(bool, &[u8]), ParseError> {
     }
 }
 
+/// Nothing but blanks after a value: `0x4000`, `2_000` and `5 junk` are no numbers, never 0, 2 and 5.
+pub(super) fn end_of_value(tail: &[u8]) -> Result<(), ParseError> {
+    if skip_inline_ws(tail).is_empty() {
+        return Ok(());
+    }
+    Err(ParseError::BadValue)
+}
+
 /// A quoted string with nothing after it, at most `max_len` bytes.
 pub(super) fn quoted_only<'a>(value: &'a [u8], max_len: usize) -> Result<&'a [u8], ParseError> {
     let (v, tail) = parse_quoted_string(value, max_len)?;
-    if !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
+    end_of_value(tail)?;
     Ok(v)
 }
 
 /// `true` or `false` with nothing after it.
 pub(super) fn bool_only(value: &[u8]) -> Result<bool, ParseError> {
     let (b, tail) = parse_bool(value)?;
-    if !skip_inline_ws(tail).is_empty() {
-        return Err(ParseError::BadValue);
-    }
+    end_of_value(tail)?;
     Ok(b)
 }
 
@@ -126,14 +131,15 @@ pub(super) fn bool_only(value: &[u8]) -> Result<bool, ParseError> {
 /// budget).
 pub(super) fn uint_only(value: &[u8], max: u64) -> Result<u64, ParseError> {
     let (n, tail) = parse_unsigned_int(value)?;
-    if n > max || !skip_inline_ws(tail).is_empty() {
+    end_of_value(tail)?;
+    if n > max {
         return Err(ParseError::BadValue);
     }
     Ok(n)
 }
 
-/// Parse `[lo, hi]` integer range (used for `priority_range`).
-pub(super) fn parse_range(input: &[u8]) -> Result<(u8, u8, &[u8]), ParseError> {
+/// `[lo, hi]` (used for `priority_range`) with nothing after it.
+pub(super) fn range_only(input: &[u8]) -> Result<(u8, u8), ParseError> {
     let r = skip_inline_ws(input);
     if !r.starts_with(b"[") {
         return Err(ParseError::BadValue);
@@ -153,7 +159,8 @@ pub(super) fn parse_range(input: &[u8]) -> Result<(u8, u8, &[u8]), ParseError> {
     if lo > 255 || hi > 255 {
         return Err(ParseError::BadValue);
     }
-    Ok((lo as u8, hi as u8, &r[1..]))
+    end_of_value(&r[1..])?;
+    Ok((lo as u8, hi as u8))
 }
 
 /// Take an identifier from the head of input.

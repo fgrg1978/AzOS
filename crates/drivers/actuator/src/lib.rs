@@ -15,6 +15,9 @@ pub mod pwm_claim;
 
 pub mod pwm_range;
 
+#[cfg(feature = "starfive")]
+pub mod pwm_cfg;
+
 #[cfg(any(feature = "starfive", not(feature = "spacemit")))]
 pub mod pwm_hold;
 

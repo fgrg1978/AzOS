@@ -4980,6 +4980,13 @@ mod pwm_k1;
 #[cfg(test)]
 mod pwm_k1_tests;
 
+#[allow(dead_code, reason = "The host harness exercises a subset of the imported driver or platform module")]
+#[path = "../../../../crates/drivers/actuator/src/pwm_cfg.rs"]
+mod pwm_cfg;
+
+#[cfg(test)]
+mod pwm_cfg_tests;
+
 // ── The kernel's stop holds what it stopped (N345) ──────────────────────────
 //
 // The simulated GPIO and PWM backends QEMU runs, the real files, with the

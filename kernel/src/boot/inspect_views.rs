@@ -32,6 +32,8 @@
 //! inspect.logins      SSHD.ELF, LOGIND.ELF   logins/<n>/{user, key}, first/{user, key} (Kconfig CONSOLE_FIRST_USER)
 //! inspect.clock       PTPD.ELF    clock/ptp_domain, clock/masters and clock/trusted = "<16 hex>,..." (when the row lists any)
 //! inspect.device      PKGD.ELF, RPCSRV.ELF   device/{id, topology_floor, boot_count}
+//! inspect.usb         TERMD.ELF, SSHD.ELF    usb/hcK/devN/{claim, standing, root_port, vendor, product, functions, maker, name}
+//!                                 (Kconfig USB_APPROVE), rewritten at every refresh, the claim last
 //! ```
 //!
 //! A view's `endpoints/` lists what the rows declaring it hold, as the old
@@ -81,6 +83,8 @@ const ENDPOINTS: usize = 64;
 const COMPONENTS: usize = azos_limits::COMPMGR_MAX_COMPONENTS;
 /// Pages a view region may take, at most.
 const VIEW_PAGES_MAX: usize = azos_topology::builder::INSPECT_VIEW_PAGES_MAX;
+/// The same for the USB view, which grows with the controllers that run.
+const USB_VIEW_PAGES_MAX: usize = 64;
 /// Decision records the admin view holds (`decisd`'s table): Kconfig
 /// `DECISION_VIEW_ROWS`.
 #[cfg(any(feature = "decisions", feature = "decisions-durable"))]
@@ -321,6 +325,7 @@ fn build_view(
             b.u64(d, "boot_count", super::config_auth::boot_count())?;
             Ok(())
         }
+        ViewKind::Usb => usb_names(b, root),
         ViewKind::Clock => {
             let c = b.dir(root, "clock")?;
             if let Some(domain) = topo.clock().ptp_domain {
@@ -342,6 +347,22 @@ fn build_view(
             Ok(())
         }
     }
+}
+
+#[cfg(feature = "usb-host")]
+fn usb_names(b: &mut Builder<'_, '_>, root: NodeId) -> Result<(), Error> {
+    super::usb::names_build(b, root)
+}
+
+#[cfg(not(feature = "usb-host"))]
+fn usb_names(_: &mut Builder<'_, '_>, _: NodeId) -> Result<(), Error> {
+    Ok(())
+}
+
+/// The writer of the USB view, once published.
+#[cfg(feature = "usb-host")]
+pub(crate) fn usb_writer() -> Option<&'static Writer<'static>> {
+    views()?.0[ViewKind::Usb as usize].as_ref().map(|(w, _)| w)
 }
 
 /// One node per importing row, by its badge
@@ -514,8 +535,9 @@ pub(crate) fn install_views() {
         if !declared(topo, v) {
             continue;
         }
-        let Some(pages) = (0..=VIEW_PAGES_MAX.trailing_zeros()).map(|s| 1usize << s).find(|&p| fits(topo, v, p)) else {
-            azos_records::kwarn!("[INSPECT] the {} view does not fit {} pages: not published", v.target(), VIEW_PAGES_MAX);
+        let most = if v == ViewKind::Usb { USB_VIEW_PAGES_MAX } else { VIEW_PAGES_MAX };
+        let Some(pages) = (0..=most.trailing_zeros()).map(|s| 1usize << s).find(|&p| fits(topo, v, p)) else {
+            azos_records::kwarn!("[INSPECT] the {} view does not fit {} pages: not published", v.target(), most);
             continue;
         };
         let Some((obj, phys)) = memobj::memobj_create_kernel(pages, &MemSpec::contig(MemPerms::ReadOnly, false)) else {

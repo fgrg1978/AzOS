@@ -207,7 +207,7 @@ pub const RT_BAND_THRESHOLD: u8 = 12;
 
 /// May a row's task run in the real-time band (owner
 /// decisions)? Only with an admitted CBS reservation AND `mem = "locked"`.
-/// The one rule both topology admission and `SYS_SPAWN_EX` apply.
+/// The one rule topology admission and every start of a row apply.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum BandEntry {
     /// The row's priority is not in the band: nothing to decide.
@@ -218,7 +218,7 @@ pub enum BandEntry {
     /// is raised to the ring-3 floor instead (raised and recorded).
     NoReservation,
     /// In the band with an admitted profile but demand-paged memory: refused,
-    /// at topology admission and at spawn.
+    /// at topology admission and at every start of the row.
     NotLocked,
 }
 

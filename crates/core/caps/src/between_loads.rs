@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! What runs between a reader's `revocation_in_flight` and its load of the slot word (`resolve`, the IPC resolve cache): another hart, for the host tests. Taken before it runs, so a resolve inside it does not run it again. `set_late` runs inside `gate`, after the caveat block's owner tag was checked and before its words are read. `set_held` runs inside `hold`, after the slot was seen unchanged and before the take. `set_step` runs inside `CapTable::parent_of`, between a warrant link's slot word and its parent.
+//! What runs between a reader's `revocation_in_flight` and its load of the slot word (`resolve`, the IPC resolve cache): another hart, for the host tests. Taken before it runs, so a resolve inside it does not run it again. `set_late` runs inside `gate`, after the caveat block's owner tag was checked and before its words are read. `set_held` runs inside `hold`, after the slot was seen unchanged and before the take, and inside `cap_store::revoke_derived`, before the slot is cleared. `set_step` runs inside `CapTable::parent_of`, between a warrant link's slot word and its parent.
 #![allow(dead_code, reason = "its users are the endpoint tests; cap-tests builds cap.rs without them")]
 
 std::thread_local! {

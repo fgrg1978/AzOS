@@ -103,11 +103,6 @@ fn sweep_socket_handles(index: u32) {
     }
 }
 
-/// Asked with the socket table locked: it reads the task table and takes no lock.
-fn task_ended(tid: u32) -> bool {
-    azos_sched::live_idx_for_tid(tid).is_none()
-}
-
 #[cfg(feature = "ktest")]
 azos_ktest::ktest_late! {
     // Runtime canary `socket-owner-probe-unset`: the probe is not installed, and the ended task gets a socket.
@@ -155,7 +150,7 @@ pub(super) fn install_memobj_hooks() {
     azos_caps::cap_store::set_swept_hook(share_swept);
     azos_net::socket::set_sweep_hook(sweep_socket_handles);
     if !canary!("socket-owner-probe-unset") {
-        azos_net::socket::set_owner_ended_probe(task_ended);
+        azos_net::socket::set_owner_ended_probe(azos_syscall::ending::owner_ended);
     }
     azos_ipc::cap_seed::set_nic_generation(azos_net::ip::iface_generation);
     azos_caps::cap_store::set_lease_hook(lease_swept);

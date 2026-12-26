@@ -127,9 +127,7 @@ fn handle_follows_its_folder() {
     use azos_abi::fs::RenameMode::NoReplace;
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, [a, b, _]) = folders(["/fat/A", "/fat/A/B", "/fat/AB"]);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let place = grant(PARENT, "/fat/A", DirRights::VIEW);
@@ -154,9 +152,7 @@ fn swap_moves_both_folders() {
     use azos_abi::fs::RenameMode::{Exchange, NoReplace};
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, [a, inner, b]) = folders(["/tmp/a", "/tmp/a/in", "/tmp/bbbb"]);
     let tmp = grant(PARENT, "/tmp", DirRights::ALL);
     let [ha, hi, hb] = [&b"a\0"[..], b"a/in\0", b"bbbb\0"].map(|n| sub(page, tmp, n, DirRights::VIEW) as u64);
@@ -176,9 +172,7 @@ fn replaced_folder_ends_its_handles() {
     use azos_abi::fs::RenameMode::Replace;
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, [a, _]) = folders(["/tmp/a", "/tmp/b"]);
     let tmp = grant(PARENT, "/tmp", DirRights::ALL);
     let [ha, hb] = [&b"a\0"[..], b"b\0"].map(|n| sub(page, tmp, n, DirRights::VIEW) as u64);
@@ -196,9 +190,7 @@ fn mount_name_never_folds() {
     use azos_abi::{fs::RenameMode::NoReplace, invoke::UNLINK_DIR};
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, [other, a, _]) = folders(["/FAT/A", "/fat/A", "/fat/C"]);
     let (root, fat) = (grant(PARENT, "/", DirRights::ALL), grant(PARENT, "/fat", DirRights::ALL));
     let beside = sub(page, root, b"FAT/A\0", DirRights::VIEW) as u64;
@@ -215,9 +207,7 @@ fn torn_rename_ends_the_handles() {
     use azos_abi::fs::RenameMode::NoReplace;
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, _) = folders(["/tmp/TORN"]);
     let tmp = grant(PARENT, "/tmp", DirRights::ALL);
     let h = sub(page, tmp, b"TORN\0", DirRights::VIEW) as u64;
@@ -232,9 +222,7 @@ fn removed_folder_ends_its_handles() {
     use azos_abi::invoke::UNLINK_DIR;
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, _) = folders(["/fat/A", "/usb", "/usb/D"]);
     let (fat, root) = (grant(PARENT, "/fat", DirRights::ALL), grant(PARENT, "/", DirRights::ALL));
     let gone = sub(page, fat, b"A\0", DirRights::ALL) as u64;
@@ -270,9 +258,7 @@ fn stat_of(page: *mut u8, d: u64) -> i64 {
 fn minted_answers_for_itself() {
     let _g = serial();
     let _u = Uninstall;
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let (page, _) = folders(["/fat/A"]);
     let (root, fat) = (grant(PARENT, "/", DirRights::VIEW), grant(CHILD, "/fat", DirRights::ALL));
     azos_sched::set_current_task_tid(CHILD);

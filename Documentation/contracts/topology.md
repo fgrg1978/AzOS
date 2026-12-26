@@ -65,6 +65,7 @@ Every rule is checked at step 7. The rules whose `always` field is set are the o
 | `trace-readers` | a trace grant (`kind = "log"`) past the holder's own Domain on any row but `TRACECTL.ELF` |
 | `ssh-row-starts-no-shell` | a grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF` |
 | `root-directory-named-rows` | a grant on `/` on any row but the ones the table names |
+| `usb-names-named-rows` | a grant on `inspect.usb` on any row but `TERMD.ELF`, `LOGIND.ELF` and `SSHD.ELF` |
 
 ## 2. Image identity and what an exec costs
 

@@ -17,6 +17,7 @@ struct Scene;
 impl Drop for Scene {
     fn drop(&mut self) {
         cap_store::__clear_move_claim_hook_for_tests();
+        cap_store::__clear_end_hook_for_tests();
         for tid in [A, B, C] {
             release_sockets_of(tid);
             cap_store::reset(tid);
@@ -128,6 +129,26 @@ fn undone_move_returns_the_socket() {
     as_task(A);
     assert_eq!(super::sys_close_typed((back) as u64), 0);
     assert_eq!(azos_net::socket_owner(fd), None, "the sender's close left the socket open");
+}
+
+/// A socket whose sender has no room for its handle again is closed, not left open with a task that has no name for it.
+///
+/// **Mutant** `lost-socket-stays-open`.
+#[test]
+fn lost_socket_is_closed() {
+    let _g = serial();
+    let _s = scene();
+    cap_store::set_end_hook(&crate::ending::END);
+    azos_sched::shim_bind_domain(B, cap_store::domain_key_of(B));
+    let (raw, fd) = socket_of(A);
+    let x = [CapXfer::new(table_handle(A, raw as u64), false)];
+    let got = send(A, B, raw, false).expect("move");
+    let free = cap_store::with_table(A, |t| t.free_slots()).unwrap();
+    for i in 0..free {
+        cap_store::grant::<azos_caps::cap::targets::File>(A, CapPerms::RW, 5000 + i as u32).unwrap();
+    }
+    let lost = cap_store::undo_move_caps(A, B, &x, &[table_handle(B, got as u64)], &mut [azos_abi::cap::CAP_NULL]);
+    assert_eq!((lost, azos_net::socket_owner(fd), cap_store::occupied(B)), (1, None, 0));
 }
 
 #[test]

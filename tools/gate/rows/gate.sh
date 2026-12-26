@@ -457,14 +457,18 @@ gate_rows_sysimage_row() {
 # `writable-calls` is the canary of what `shared` asks of the pages the image calls its clients through: the loader does not seal them.
 # `late-desktop` and `late-server` are Hardened presets whose seed comes after the boot sources were asked; in `unseeded-server`,
 # their canary, it never comes.
+# `memory` reads the free pages of the machine with four programs on std alive, on this system and on the same one with every
+# program static: over the image they must take fewer. `memory-static` is its canary, the static system in both places.
 # The host rows (`sysimage:` canaries, sched-wake-tests) hold the checks the
 # canaries break.
-sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed|writable-calls|late-desktop|late-server|unseeded-server>
-    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths out logs append="" want=0 preset="" system
+sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unrecorded|std|std-tampered|places|fixed|writable-calls|memory|memory-static|late-desktop|late-server|unseeded-server>
+    local isa="$1" mode="$2" label="sysimage: $2 boot ($1)" paths static="" out logs append="" want=0 preset="" system
     [ "$mode" = unrecorded ] && { mode=tampered; append="canary=sysimage-unrecorded"; want=1; label="sysimage: unrecorded refusal canary ($1)"; }
     [ "$mode" = places ] && label="sysimage: image moves each boot ($1)"
     [ "$mode" = fixed ] && { mode=places; append="canary=sysimage-place-fixed"; want=2; label="sysimage: fixed place canary ($1)"; }
     [ "$mode" = writable-calls ] && { mode=shared; append="canary=sysimage-calls-writable"; want=4; label="sysimage: writable calls canary ($1)"; }
+    [ "$mode" = memory ] && label="sysimage: four programs take fewer pages ($1)"
+    [ "$mode" = memory-static ] && { mode=memory; want=5; label="sysimage: no page saved canary ($1)"; }
     case "$mode" in
         late-*) preset="${mode#late-}"; mode=late-seed; label="sysimage: late seed, $preset ($isa)" ;;
         unseeded-*) preset="${mode#unseeded-}"; mode=late-seed; append="canary=entropy-cpu-skip"; want=3; label="sysimage: seed that never comes canary ($isa)" ;;
@@ -476,10 +480,14 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
     if ! paths="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" "$system" $preset 2>"$out.build")"; then
         bad; echo "      the $isa system did not build: log kept: $out.build"; return
     fi
+    if [ "$mode" = memory ] && ! static="$("$REPO_ROOT/tools/image/sysimage_system.sh" "$isa" "$system-static" static 2>>"$out.build")"; then
+        bad; echo "      the static $isa system did not build: log kept: $out.build"; return
+    fi
+    [ "$want" = 5 ] && paths="$static"
     par_ready
     # A preset has more memory than the row's default, and more to start.
     [ -z "$preset" ] || local -x SYSIMG_WAIT_S=480 SYSIMG_RAM="$(kconf_val "$system/sysimage.config" RAM_SIZE)M"
-    SYSIMG_CLIENTS="$system/build/sysimg/$isa/clients.tsv" \
+    SYSIMG_CLIENTS="$system/build/sysimg/$isa/clients.tsv" SYSIMG_STATIC="$static" \
         SYSIMG_APPEND="$append" SYSIMG_LOG_DIR="$logs" "$REPO_ROOT/tools/gate/sysimage_boot_row.sh" "$isa" $paths "$mode" >"$out" 2>&1
     local rc=$?
     if [ "$want" = 0 ] && [ "$rc" != 0 ]; then bad; sed 's/^/      /' "$out"; return; fi
@@ -495,7 +503,10 @@ sysimage_row() { # sysimage_row <riscv64|aarch64|x86_64> <shared|tampered|unreco
     if [ "$want" = 4 ] && ! { [ "$(grep -c '^sysimage row' "$out")" = 1 ] && grep -q 'a client can write the addresses its image calls it at: .*WRITABLE' "$out"; }; then
         bad; echo "      canary did not bite: writable calls passed, or something else failed"; sed 's/^/      /' "$out"; return
     fi
-    ok; grep 'pages of its own' "$out" | sed 's/^/      /'
+    if [ "$want" = 5 ] && ! grep -q 'four programs do not save half of the' "$out"; then
+        bad; echo "      canary did not bite: a system that saves no page passed"; sed 's/^/      /' "$out"; return
+    fi
+    ok; [ "$want" != 0 ] || grep -E '^[^:]*: [0-9]+ pages of its own|^pages free|^one cat takes' "$out" | sed 's/^/      /'
     rm -rf "${logs:?}"
     rm -f "$out" "$out.build"
 }
@@ -507,14 +518,20 @@ par "sysimage: tampered boot (aarch64)" sysimage_row aarch64 tampered
 par "sysimage: std boot (aarch64)" sysimage_row aarch64 std
 par "sysimage: std-tampered boot (aarch64)" sysimage_row aarch64 std-tampered
 par "sysimage: std boot (riscv64)" sysimage_row riscv64 std
+par "sysimage: std-tampered boot (riscv64)" sysimage_row riscv64 std-tampered
 par "sysimage: shared boot (x86_64)" sysimage_row x86_64 shared
 par "sysimage: std boot (x86_64)" sysimage_row x86_64 std
+par "sysimage: std-tampered boot (x86_64)" sysimage_row x86_64 std-tampered
 par "sysimage: tampered boot (x86_64)" sysimage_row x86_64 tampered
 par "sysimage: image moves each boot (riscv64)" sysimage_row riscv64 places
 par "sysimage: image moves each boot (aarch64)" sysimage_row aarch64 places
 par "sysimage: image moves each boot (x86_64)" sysimage_row x86_64 places
 par "sysimage: fixed place canary (aarch64)" sysimage_row aarch64 fixed
 par "sysimage: writable calls canary (aarch64)" sysimage_row aarch64 writable-calls
+par "sysimage: four programs take fewer pages (riscv64)" sysimage_row riscv64 memory
+par "sysimage: four programs take fewer pages (aarch64)" sysimage_row aarch64 memory
+par "sysimage: four programs take fewer pages (x86_64)" sysimage_row x86_64 memory
+par "sysimage: no page saved canary (aarch64)" sysimage_row aarch64 memory-static
 par "sysimage: late seed, desktop (riscv64)" sysimage_row riscv64 late-desktop
 par "sysimage: late seed, desktop (aarch64)" sysimage_row aarch64 late-desktop
 par "sysimage: late seed, desktop (x86_64)" sysimage_row x86_64 late-desktop
@@ -527,6 +544,8 @@ par "sysimage: seed that never comes canary (aarch64)" sysimage_row aarch64 unse
 # gate-slot: host_cfg_row 31
 gate_rows_sysimage_pick_canaries() {
 # After the slot that defines mutant_row.
+host_job mutant_row "gate: a TPM row without the bus tap canary" tpm-row-untapped
+host_job mutant_row "gate: the saved TPM state's helper left out canary" tpm-state-helper-unplaced
 host_job mutant_row "sysimage: first image served canary" sysimage-first-served
 host_job mutant_row "sysimage: other image lent canary" sysimage-other-lent
 host_job mutant_row "sysimage: straddling segment canary" sysimage-straddler-loads
@@ -634,6 +653,7 @@ host_job tools_test_row "gate: a missing host tool stops the gate before its fir
 host_job tools_test_row "gate: what a person reads on the screen and answers" test_screen_row.py
 host_job tools_test_row "gate: a package removed over SSH, its disk and its verdict" test_package_over_ssh.py
 host_job tools_test_row "gate: whose stamps a PTP offset has" test_nicq_ptp_row.py
+host_job tools_test_row "gate: TPM rows, one saved state and the bus tap" test_tpm_rows.py
 host_job test_image_bindings_row "gate: test image bindings"
 } # gate rows
 
@@ -1218,6 +1238,58 @@ gate_rows_ktest_hardened_rv() {
         par "ktest weaker than its level ($isa)" ktest_row_weaker "ktest weaker than its level ($isa)" "$isa" "" "" "" "$KTEST_WEAKER_RE"
         par "ktest weaker than its level canary ($isa)" ktest_row_weaker "ktest weaker than its level canary ($isa)" "$isa" "" \
             "security_weaker_is_recorded_once" "canary=weaker-record-skip"
+    done
+} # gate rows
+
+# gate-slot: ktest_row_coreoff 165
+gate_rows_linux_static_level_mutants() {
+    host_job mutant_row "security: Linux at the static level untold canary" linux-static-level-untold
+    host_job mutant_row "security: misaligned kill off by Linux untold canary" linux-static-misaligned-untold
+} # gate rows
+
+# gate-slot: toposign_row 60
+gate_rows_linux_at_the_static_level() {
+    # The Linux personality is allowed in Separation static, and the boot says so: it is named, with RV_MISALIGNED_KILL, which it turns
+    # off, on riscv64, and one record holds the number of policies. The canary writes no record, and its line is gone.
+    linux_static_row() { # linux_static_row <label> <rv|arm|x86> <PASS|FAIL>
+        local label="$1" isa="$2" expect="$3" defc cfg kimg="$ROW_DIR/kernel" img="$ROW_DIR/volume.img" log="$ROW_DIR/boot.log" why="" n rec floor installed crashed lastlog
+        local -a topo_devices=()
+        printf "  %-26s" "${label}..."
+        mkdir -p "$ROW_DIR"; cfg="$(cd "$ROW_DIR" && pwd)/static.config"
+        case "$isa" in rv) defc="$GATE_DEFC_RV" ;; arm) defc="$GATE_DEFC_A64" ;; x86) defc="$GATE_DEFC_X86" ;; esac
+        gate_hardened_defconfig "$defc" "$cfg.hardened"
+        { sed 's/^CONFIG_SECURITY_HARDENED=y$/CONFIG_SECURITY_SEPARATION_STATIC=y/' "$cfg.hardened"; echo CONFIG_PERSONALITY_LINUX=y; } >"$cfg"
+        if [ "$isa" = x86 ]; then
+            local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$cfg X86_64_KCONFIG=$cfg.full X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-linux-static"
+            x86_kbuild "" "$kimg" || { bad; echo "      the x86_64 kernel did not build"; return; }
+            cfg="$cfg.full"
+        else
+            (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) || { bad; echo "      olddefconfig failed on $cfg"; return; }
+            if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" logged kbuild "qemu" && cp "$KERNEL" "$kimg"
+            else AARCH64_CONFIG="$cfg" a64_kbuild "qemu" && cp "$A64_IMG" "$kimg"; fi || { bad; echo "      the $isa kernel did not build"; return; }
+        fi
+        grep -qx 'CONFIG_SECURITY_SEPARATION_STATIC=y' "$cfg" && grep -qx 'CONFIG_PERSONALITY_LINUX=y' "$cfg" \
+            || { bad; echo "      $cfg is not Separation static with the Linux personality"; return; }
+        row_disk "$AZOS_OUT/build/disk.img" "$img"
+        [ "$expect" = FAIL ] && topo_devices=(-append "canary=weaker-record-skip")
+        topo_boot "$isa" "$kimg" "$img" "$log" "[TOPO]" 60
+        n="$(grep -aoE 'WEAKER THAN ITS LEVEL: [A-Z0-9_]+' "$log" | sort -u | wc -l | tr -d ' ')"
+        grep -aqF 'WEAKER THAN ITS LEVEL: PERSONALITY_LINUX ' "$log" || why="the boot does not name PERSONALITY_LINUX"
+        [ -n "$why" ] || [ "$isa" != rv ] || grep -aqF 'WEAKER THAN ITS LEVEL: RV_MISALIGNED_KILL ' "$log" || why="the boot does not name RV_MISALIGNED_KILL"
+        [ -n "$why" ] || grep -aqF '[TOPO]' "$log" || why="the boot stopped before the record is due"
+        if [ -z "$why" ] && [ "$expect" = FAIL ]; then
+            if ! grep -aqE '^\[CANARY\] armed: .*weaker-record-skip' "$log"; then why="the canary was not armed: it proves nothing"
+            elif grep -aqF 'policies below their level recorded' "$log"; then why="the record was written with the canary armed"
+            else ok; echo "      canary failed as it must: $n policies named and no record"; return; fi
+        fi
+        [ -n "$why" ] || grep -aqE "policies below their level recorded: $n([^0-9]|\$)" "$log" || why="no record of the $n policies the boot names"
+        if [ -z "$why" ]; then ok; return; fi
+        bad; echo "      $why"; echo "      log kept: $log"
+    }
+    local isa
+    for isa in rv arm x86; do
+        par "security: Linux at the static level ($isa)" linux_static_row "security: Linux at the static level ($isa)" "$isa" PASS
+        par "security: Linux at the static level canary ($isa)" linux_static_row "security: Linux at the static level canary ($isa)" "$isa" FAIL
     done
 } # gate rows
 

@@ -28,6 +28,8 @@ use std::collections::BTreeMap;
 pub(crate) mod pkg_apply;
 use pkg_apply::{apply, undo, Applied, Boot, Sink, Stock};
 
+mod on_trial;
+
 const SECTOR: usize = 512;
 
 // ── the device ────────────────────────────────────────────────────
@@ -165,7 +167,7 @@ pub(crate) fn boot(prior: u32) -> Boot<'static> {
         count.set(count.get() + u32::from(prior == 0));
         count.get()
     });
-    Boot { device: device(), now_ns: 7_000, good, had: 0, log_seen: 0, prior_unconfirmed: prior, max_attempts: 3, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks, shipped: |_| false }
+    Boot { device: device(), now_ns: 7_000, good, had: 0, log_seen: 0, prior_unconfirmed: prior, max_attempts: 3, on_trial: false, sec_floor_enforce: false, marks: &azos_pkg::index::NoMarks, shipped: |_| false }
 }
 
 pub(crate) fn volume() -> Volume<MemDev> {

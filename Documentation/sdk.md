@@ -201,7 +201,10 @@ at every launch ([contracts/image-placement.md](contracts/image-placement.md#sha
   off, or when fewer than two std programs are in the build.
 
 The build prints one line per program with the pages it keeps of its own and those
-of its static build, and writes them to `build/sysimg/<isa>/clients.tsv`.
+of the same link without the image, and writes them to `build/sysimg/<isa>/clients.tsv`.
+Those are pages of the file. `tools/gate/sysimage_boot_row.sh <isa> <kernel> <volume> memory`
+measures the machine: its free pages at the prompt, with one program on std alive and
+with four, on the images and on the same system built static.
 
 ### Tests of user code
 

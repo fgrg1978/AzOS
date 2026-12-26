@@ -109,6 +109,16 @@ class LevelMoves(unittest.TestCase):
         self.assertEqual(got["SECURITY_GENERAL"], "y")
         self.assertEqual({s for s, v in got.items() if s.startswith(kl.WEAKER) and v == "y"}, {kl.WEAKER + s for s in off})
 
+    def test_linux_is_named_from_the_static_level_up(self):
+        for arch in ("RISCV64", "AARCH64", "X86_64"):
+            for level, told in (("GENERAL", False), ("HARDENED", False), ("SEPARATION_STATIC", True)):
+                for linux in (True, False):
+                    got = self.scratch("CONFIG_PRESET_ROBOT=y", f"CONFIG_ARCH_{arch}=y", f"CONFIG_SECURITY_{level}=y",
+                                       f"CONFIG_PERSONALITY_LINUX={'y' if linux else 'n'}")
+                    self.assertEqual((got[f"SECURITY_{level}"], got["PERSONALITY_LINUX"]), ("y", "y" if linux else "n"))
+                    want = {"PERSONALITY_LINUX": told and linux, "RV_MISALIGNED_KILL": told and linux and arch == "RISCV64"}
+                    self.assertEqual({n: got[kl.WEAKER + n] == "y" for n in want}, want, (arch, level, linux))
+
     def test_ssh_admin_tools_start_off_at_the_static_level(self):
         server = ("CONFIG_PRESET_SERVER=y", "CONFIG_ARCH_AARCH64=y")
         static, by_hand = "CONFIG_SECURITY_SEPARATION_STATIC=y", "CONFIG_SSHD_ADMIN_TOOLS=y"

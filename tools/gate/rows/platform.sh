@@ -280,6 +280,7 @@ host_job mutant_row "dtb: RAM window ignored canary" dt-image-window-ignored
 host_job mutant_row "dtb: absent CPU kept canary" dt-image-cpu-kept
 host_job mutant_row "dtb: any MAC taken canary" dt-image-mac-any
 host_job mutant_row "dtb: no-map of the firmware lost canary" dt-image-no-map-lost
+host_job mutant_row "dtb: name of an ACPI TPM lost canary" dt-image-tpm-name-lost
 host_job mutant_row "dtb: boot facts in the digest canary" dt-identity-boot-facts
 host_job mutant_row "topology: device tree source ignored canary" topo-dtb-source-ignored
 } # gate rows

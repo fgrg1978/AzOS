@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-use crate::bridge::{LINE_MAX, PROPOSALS_MAX};
+use crate::bridge::LINE_MAX;
 use crate::catalog::{self, view_of, CONFIRM_OP, CONTROL_ID};
-use crate::warrant::{self, Ledger, Refusal, Scope};
+use crate::turns::Rates;
+use crate::warrant::{self, Bearer, Ledger, Refusal, Room, Scope};
 use crate::world::*;
 use azos_mcp::json::Value;
 use azos_rpc::wire::{cav, Caveat, Token};
@@ -10,6 +11,7 @@ use azos_rpc::wire::{cav, Caveat, Token};
 const T0: u64 = 1_000_000_000;
 const T10: u64 = T0 + 10_000_000_000;
 const AGENT: u32 = 101;
+const OTHER: u32 = 102;
 const HUMAN: u32 = 900;
 
 fn names(list: &Value) -> Vec<String> {
@@ -265,23 +267,79 @@ fn a_narrowed_expiry_does_not_reset_a_quota() {
     assert_eq!(s.k.invokes, 1);
 }
 
+/// `principal`'s warrant, narrowed by its holder to one use until `expiry`: each expiry is another count.
+fn narrowed(principal: u32, expiry: u64) -> Token {
+    let mut w = agent(principal, LAMP.id, &[GET], T10 * 10);
+    w.attenuate(Caveat::new(cav::EXPIRY, expiry)).unwrap();
+    w.attenuate(Caveat::new(cav::QUOTA, 1)).unwrap();
+    w
+}
+
 #[test]
-fn the_ledger_is_bounded_and_prunes_by_expiry() {
+fn ledger_shares_prune_by_expiry() {
     let k = keys();
-    let mut l = Ledger::default();
-    let mk = |expiry: u64| {
-        agent_token(AGENT, EPOCH, LAMP.id, &[(cav::EXPIRY, expiry), (cav::OP_MASK, mask(&[GET])), (cav::QUOTA, 1)])
+    let mut l = Ledger::new(USES);
+    let grant = |who: u32, i: u64| {
+        Bearer::of(&k, Scope::Agent { epoch: EPOCH }, narrowed(who, T10 + i)).grant(LAMP.id, GET, T0).unwrap()
     };
-    for i in 0..warrant::LEDGER_MAX as u64 {
-        let g = warrant::check(&k, Scope::Agent { epoch: EPOCH }, &mk(T10 + i), LAMP.id, GET, T0).unwrap();
-        l.charge(&g, T0).unwrap();
+    let each = USES.agents.each as u64;
+    for i in 0..each {
+        l.charge(&grant(AGENT, i), T0).unwrap();
     }
-    assert_eq!(l.len(), warrant::LEDGER_MAX);
-    let extra = warrant::check(&k, Scope::Agent { epoch: EPOCH }, &mk(T10 + 999), LAMP.id, GET, T0).unwrap();
-    assert_eq!(l.charge(&extra, T0), Err(Refusal::LedgerFull));
+    let extra = grant(AGENT, 999);
+    assert_eq!(l.charge(&extra, T0), Err(Refusal::LedgerFull), "one agent's share");
+    let others = USES.agents.total as u64 - each;
+    for i in 0..others {
+        l.charge(&grant(OTHER, i), T0).unwrap();
+    }
+    assert_eq!(l.charge(&grant(OTHER, 999), T0), Err(Refusal::LedgerFull), "the agents' room");
+    assert_eq!(l.len(), USES.agents.total);
     // The oldest lapse: their entries go and there is room again.
     l.charge(&extra, T10 + 1).unwrap();
-    assert!(l.len() < warrant::LEDGER_MAX);
+    assert!(l.len() < USES.agents.total);
+}
+
+/// An agent spends its counts and its proposals. A human still confirms, the operator still grants, another agent still calls and proposes.
+#[test]
+fn agent_fills_only_its_share() {
+    let mut s = session();
+    let (id, digest) = propose(&mut s, 5);
+    let w = agent(AGENT, LAMP.id, &[SET], T10);
+    while status(&s.call("lamp.set", r#"{"args":[1]}"#, Some(&w))) == "proposed" {}
+    // Every agent together fills the agents' room, the human's number among them.
+    for who in [AGENT, HUMAN] {
+        let mut i = 0;
+        while status(&s.call("lamp.get", "{}", Some(&narrowed(who, T10 + i)))) == "served" {
+            i += 1;
+        }
+        assert!(i > 0, "principal {who} had a share");
+    }
+    assert_eq!(reason(&s.call("lamp.get", "{}", Some(&narrowed(AGENT, T10 + 999)))), "ledger-full");
+    let args = r#"{"principal":101,"interface":"lamp","ops":["get"],"ttl_ms":5000}"#;
+    let mut granted = 0;
+    loop {
+        let mut op = admin(OPERATOR, T10 + granted);
+        op.attenuate(Caveat::new(cav::QUOTA, 1)).unwrap();
+        if status(&s.call("azos.grant_agent", args, Some(&op))) != "granted" {
+            break;
+        }
+        granted += 1;
+    }
+    assert_eq!(granted, USES.persons.each as u64, "the operator has a whole share");
+    assert_eq!(status(&confirm(&mut s, id, &digest, &human(HUMAN, id, T10))), "confirmed");
+    let other = agent(OTHER, LAMP.id, &[SET], T10);
+    assert_eq!(status(&s.call("lamp.set", r#"{"args":[2]}"#, Some(&other))), "proposed");
+}
+
+#[test]
+fn agents_share_the_use_ledger() {
+    let mut s = session();
+    let mut served = 0;
+    while status(&s.call("lamp.get", "{}", Some(&narrowed(AGENT, T10 + served)))) == "served" {
+        served += 1;
+    }
+    assert_eq!(served, USES.agents.each as u64);
+    assert_eq!(status(&s.call("lamp.get", "{}", Some(&narrowed(OTHER, T10)))), "served");
 }
 
 #[test]
@@ -618,12 +676,20 @@ fn a_proposal_lapses() {
 fn proposals_are_bounded() {
     let mut s = session();
     let w = agent(AGENT, LAMP.id, &[SET], T10);
-    for i in 0..PROPOSALS_MAX {
-        let a = s.call("lamp.set", &format!(r#"{{"args":[{i}]}}"#), Some(&w));
-        assert_eq!(status(&a), "proposed");
-    }
-    let a = s.call("lamp.set", r#"{"args":[99]}"#, Some(&w));
-    assert_eq!((status(&a), reason(&a)), ("busy", "too-many-proposals"));
+    let other = agent(OTHER, LAMP.id, &[SET], T10);
+    let mut held = |who: &Token| {
+        let mut n = 0;
+        loop {
+            let a = s.call("lamp.set", r#"{"args":[1]}"#, Some(who));
+            if status(&a) != "proposed" {
+                assert_eq!((status(&a), reason(&a)), ("busy", "too-many-proposals"));
+                return n;
+            }
+            n += 1;
+        }
+    };
+    assert_eq!(held(&w), PROPOSALS.each);
+    assert_eq!(held(&other), PROPOSALS.total - PROPOSALS.each);
     s.k.now = T0 + config().proposal_ttl_ns;
     let w = agent(AGENT, LAMP.id, &[SET], T10 * 100);
     assert_eq!(status(&s.call("lamp.set", r#"{"args":[99]}"#, Some(&w))), "proposed");
@@ -648,10 +714,34 @@ fn the_commit_takes_the_agents_use() {
     assert_eq!((s.k.lamp.sets, s.k.lamp.level), (1, 5));
 }
 
+/// Agents and callers that prove nobody use up their turns. The operator still grants and the human still confirms in the same second.
+#[test]
+fn turns_are_counted_apart() {
+    let mut cfg = config();
+    cfg.rates = Rates { agents: Room { total: 3, each: 2 }, humans: 1, operator: 1, unproven: 1 };
+    let mut s = session_with(cfg, keys(), exports());
+    let (id, digest) = propose(&mut s, 5);
+    let w = agent(AGENT, LAMP.id, &[GET], T10);
+    let other = agent(OTHER, LAMP.id, &[GET], T10);
+    let get = |s: &mut Session, w: &Token| status(&s.call("lamp.get", "{}", Some(w))).to_string();
+    assert_eq!([get(&mut s, &w), get(&mut s, &w)], ["served", "busy"], "one agent's share");
+    assert_eq!([get(&mut s, &other), get(&mut s, &other)], ["served", "busy"], "what the agents have in all");
+    // An agent's warrant proves nobody to the tool of the humans.
+    assert_eq!(reason(&confirm(&mut s, id, &digest, &w)), "wrong-interface");
+    assert_eq!(status(&confirm(&mut s, id, &digest, &w)), "busy");
+    let args = r#"{"principal":101,"interface":"lamp","ops":["get"],"ttl_ms":5000}"#;
+    let op = admin(OPERATOR, T10);
+    assert_eq!(status(&s.call("azos.grant_agent", args, Some(&op))), "granted");
+    assert_eq!(status(&s.call("azos.grant_agent", args, Some(&op))), "busy");
+    assert_eq!(status(&confirm(&mut s, id, &digest, &human(HUMAN, id, T10))), "confirmed");
+    s.k.now += 1_000_000_000;
+    assert_eq!(get(&mut s, &w), "served");
+}
+
 #[test]
 fn over_rate_calls_are_busy() {
     let mut cfg = config();
-    cfg.call_rate = 2;
+    cfg.rates.agents = Room { total: 3, each: 2 };
     let mut s = session_with(cfg, keys(), exports());
     let w = agent(AGENT, LAMP.id, &[GET], T10);
     assert_eq!(status(&s.call("lamp.get", "{}", Some(&w))), "served");
@@ -779,6 +869,31 @@ fn only_the_operators_warrant_grants() {
     assert_eq!(try_with(&mut s, Some(&wrong_op)), "op-denied");
     assert_eq!(try_with(&mut s, Some(&admin(OPERATOR, T0))), "lapsed");
     assert_eq!(status(&s.call("azos.grant_agent", args, Some(&admin(OPERATOR, T10)))), "granted");
+}
+
+/// A metered operator's warrant pays for the grant it makes and for no refused one.
+#[test]
+fn refused_grant_spends_no_use() {
+    let mut s = session();
+    let (id, _) = propose(&mut s, 5);
+    let once = |until: u64| {
+        let mut op = admin(OPERATOR, until);
+        op.attenuate(Caveat::new(cav::QUOTA, 1)).unwrap();
+        op
+    };
+    let agent_args = |iface: &str, op: &str| format!(r#"{{"principal":101,"interface":"{iface}","ops":["{op}"],"ttl_ms":5000}}"#);
+    let op = once(T10);
+    assert_eq!(reason(&s.call("azos.grant_agent", &agent_args("toaster", "get"), Some(&op))), "unknown-interface");
+    assert_eq!(reason(&s.call("azos.grant_agent", &agent_args("lamp", "nothing"), Some(&op))), "unknown-op");
+    assert_eq!(status(&s.call("azos.grant_agent", &agent_args("lamp", "get"), Some(&op))), "granted");
+    assert_eq!(reason(&s.call("azos.grant_agent", &agent_args("lamp", "get"), Some(&op))), "spent");
+
+    let confirm_args = |id: u32, who: u32| format!(r#"{{"proposal":{id},"principal":{who},"ttl_ms":5000}}"#);
+    let op = once(T10 + 1);
+    assert_eq!(reason(&s.call("azos.grant_confirm", &confirm_args(id + 1, HUMAN), Some(&op))), "unknown-proposal");
+    assert_eq!(reason(&s.call("azos.grant_confirm", &confirm_args(id, AGENT), Some(&op))), "same-principal");
+    assert_eq!(status(&s.call("azos.grant_confirm", &confirm_args(id, HUMAN), Some(&op))), "granted");
+    assert_eq!(reason(&s.call("azos.grant_confirm", &confirm_args(id, HUMAN), Some(&op))), "spent");
 }
 
 #[test]

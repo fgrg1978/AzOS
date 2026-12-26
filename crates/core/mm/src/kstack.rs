@@ -218,20 +218,30 @@ fn flush_pending_if_due() {
     flush_pending();
 }
 
-/// The slot a ktest parked, 0 for none. Canary `kstack-reuse-no-shootdown-canary`: that slot alone is freed with no invalidation,
-/// so the stale translation is the one the test reads and no task gets a stack another CPU sees wrong.
+/// The slot a ktest parked, 0 for none. Canary `kstack-reuse-no-shootdown-canary`: that slot alone is freed with no invalidation
+/// and is held aside for the test ([`KTEST_ASIDE`]) instead of joining the free list, so the stale translation is the one the test
+/// reads and no task gets a stack another CPU sees wrong.
 static KTEST_SLOT: AtomicUsize = AtomicUsize::new(0);
+/// The parked slot the canary kept out of the free list, 0 for none: only `ktest_alloc_uncached` takes it.
+static KTEST_ASIDE: AtomicUsize = AtomicUsize::new(0);
 
 pub fn flush_pending() {
     let mut batch = [0u32; PENDING_MAX];
     loop {
         let n = LISTS.lock_irqsave().take_pending(&mut batch);
         if n == 0 { return; }
-        for &s in &batch[..n] {
-            if cfg!(feature = "kstack-reuse-no-shootdown-canary") && s as usize == KTEST_SLOT.load(Ordering::Relaxed) { continue; }
+        let mut kept = 0;
+        for k in 0..n {
+            let s = batch[k];
+            if cfg!(feature = "kstack-reuse-no-shootdown-canary") && s as usize == KTEST_SLOT.load(Ordering::Relaxed) {
+                KTEST_ASIDE.store(s as usize, Ordering::Release);
+                continue;
+            }
             invalidate(s);
+            batch[kept] = s;
+            kept += 1;
         }
-        LISTS.lock_irqsave().release(&batch[..n]);
+        LISTS.lock_irqsave().release(&batch[..kept]);
     }
 }
 
@@ -302,7 +312,8 @@ pub fn ktest_invalidate(base: usize) {
 
 #[cfg(feature = "ktest")]
 pub fn ktest_alloc_uncached() -> Option<usize> {
-    let slot = {
+    let aside = KTEST_ASIDE.swap(0, Ordering::AcqRel) as u32;
+    let slot = if aside != 0 { aside } else {
         let mut l = LISTS.lock_irqsave();
         if l.nfree == 0 { return None; }
         l.nfree -= 1;

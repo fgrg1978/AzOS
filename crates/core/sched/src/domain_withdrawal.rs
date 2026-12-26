@@ -72,6 +72,12 @@ pub fn close_out(key: Key) -> bool {
     order_of(d) != NONE
 }
 
+/// Has `key` members, and its table not been closed ([`close_out`])? Who claims a table asks under that table's lock, which its last
+/// member takes after closing it.
+pub fn keeps_table(key: Key) -> bool {
+    get(key).is_some_and(|d| !d.closed.load(Ordering::Relaxed))
+}
+
 /// The order the Domain `key` ends under. Asked without a lock.
 pub fn order_on(key: Key) -> Option<Key> {
     slot(key).map(order_of).filter(|&o| o != NONE)

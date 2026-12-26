@@ -418,7 +418,7 @@ fn shared_mappers_get_one_frame() {
 }
 
 /// A page another Domain brought into the cache looks to a second mapper exactly as one nobody brought: no leaf until its own
-/// touch, and that touch answers the same. What is left is the time of the fault (the documented residual channel).
+/// touch, and that touch answers the same. What is left is the time of the fault (the documented residual channel). **Mutant** `file-map-fills-ahead`.
 #[test]
 fn residency_hidden_across_domains() {
     let _g = serial();

@@ -310,8 +310,9 @@ fn the_walk_back_stops_at_the_first_file_of_the_boot() {
     assert_eq!(tail.rec_seq(), Some(3));
 }
 
-#[path = "../../../../userspace/services/logd/src/batch.rs"]
-mod logd_batch;
+#[path = "../../../../userspace/lib/logstore/src/batch.rs"]
+mod batch_flush;
+use batch_flush::Lead;
 
 #[test]
 fn seam_leads_replay_after_failure() {
@@ -320,15 +321,37 @@ fn seam_leads_replay_after_failure() {
     let seam = b"0 0 0 I logd v1 seam\n";
     let record = rec_line(5, "replayed");
     let mut buf = seam.to_vec();
-    let mut startup = buf.len();
+    let mut lead = Lead { len: buf.len(), seam: true };
     buf.extend_from_slice(&record);
     let mut used = buf.len();
-    assert!(!logd_batch::flush(&buf, &mut used, &mut startup, |b| store.write(&mut v, b, 0, 1)));
+    assert!(!batch_flush::flush(&mut buf, &mut used, &mut lead, |b| store.write(&mut v, b, 0, 1), |_| panic!("one seam is enough")));
     buf.truncate(used);
     buf.extend_from_slice(&record);
     used = buf.len();
     v.down = false;
-    assert!(logd_batch::flush(&buf, &mut used, &mut startup, |b| store.write(&mut v, b, 0, 1)));
+    assert!(batch_flush::flush(&mut buf, &mut used, &mut lead, |b| store.write(&mut v, b, 0, 1), |_| panic!("nothing is repeated")));
     assert!(v.files[&name(0)].ends_with(&[seam.as_slice(), &record].concat()));
-    assert_eq!((used, startup), (0, 0));
+    assert_eq!((used, lead.len, lead.seam), (0, 0, false));
+}
+
+/// A cut line is closed before anything is written after it, and its record counts as not written: a resume starts at it.
+/// **Mutant** `logstore-cut-record-resumed`: red.
+#[test]
+fn cut_line_is_closed_and_not_resumed() {
+    let line = |seq: u64| {
+        let r = Record::make(seq, 99, wire::LEVEL_INFO, 0, 0, core::str::from_utf8(wire::SECURITY_MODULE).unwrap(), b"v1 0011");
+        let mut b = [0u8; LINE_MAX];
+        let n = wire::line(&r, 1_000_000, &mut b);
+        b[..n].to_vec()
+    };
+    let mut v = Mem::default();
+    let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 4, 4096);
+    assert!(s.write(&mut v, &[line(4), line(5)].concat(), 0, 1_000_000));
+    let f = v.files.get_mut(&name(0)).unwrap();
+    f.truncate(f.len() - 3);
+    let (mut s, _) = Store::recover(&mut v, &Files::KLOG, 4, 4096);
+    assert!(s.write(&mut v, &batch(0, 1), 0, 1_000_000));
+    assert!(v.files[&name(0)].ends_with(&[b"00~\n".as_slice(), &batch(0, 1)].concat()));
+    let (_, tail) = Store::recover(&mut v, &Files::KLOG, 4, 4096);
+    assert_eq!(tail.unwrap().last_security, Some(4));
 }

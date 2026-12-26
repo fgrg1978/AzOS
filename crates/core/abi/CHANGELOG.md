@@ -47,6 +47,9 @@ with its minor raised. The tree-wide changelog is
 
 ### Added
 
+- `STATUS_VERSION` 1.8: `families::ota_status_running` and `ota_status_with_running`: bits 40..48 of `OTA_OP_STATUS`'s word, zero until now, hold the
+  slot this boot runs from plus one. An older kernel leaves them 0, which reads as not known: the installer then stages no
+  system update. No other field moves.
 - `ABI` 1.8: `invoke::WAIT_SUBTREE`, `DOMAIN_WAIT`'s `w1` on a child's handle: the wait ends when every Domain ever started beneath the
   child has ended too. An older kernel answers `Invalid`.
 - `STATUS_VERSION` 1.7: `Status::NotRecoverable` (61). A native PI word unlocked with `FUTEX_PI_OWNER_DIED` still set answers it to
@@ -121,6 +124,8 @@ with its minor raised. The tree-wide changelog is
   ACPI service.
 - `SHM_ACPI_ANSWERS` (`0x5354_001D`): the key of `MemObj acpi.answers`, where that service says what
   the firmware answered the kernel.
+- `SHM_INSPECT_USB` (`0x5354_001E`): the key of `MemObj inspect.usb`, what a person is asked about a USB device. The public
+  region no longer has a device's vendor and product numbers, functions, maker, name and claim.
 - `POLICY_STATE_POWER_KEY` (8): presses of the machine's power key, `UNSUPPORTED` with none. The first answer to the power
   service leaves out a press of the last 60 s that nobody has answered.
 - `POLICY_STATE_WATCHDOG` (9): the watchdog in force and its armed timeout, with the kinds `WATCHDOG_NONE`, `WATCHDOG_HARDWARE`

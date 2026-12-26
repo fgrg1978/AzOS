@@ -62,14 +62,14 @@ fn a_receive_during_a_trial_is_refused() {
     meta.active_slot = SLOT_B; // B on trial, A (the inactive one) is last_good
     assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Err(RecvRefusal::TrialPending));
     meta.last_good = SLOT_B;
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(SLOT_A));
 }
 
 #[test]
 fn no_fallback_trial_allows_receive() {
     let mut meta = booted_a();
     meta.active_slot = SLOT_B;
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), false), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), false), Ok(SLOT_A));
     assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), false), Err(RecvRefusal::BootUnconfirmed));
 }
 
@@ -87,7 +87,7 @@ fn hold_announced_once_per_reason() {
 fn a_receive_before_the_boot_is_confirmed_is_refused() {
     let meta = booted_a();
     assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), true), Err(RecvRefusal::BootUnconfirmed));
-    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, false, 3, Some(meta.active_slot), true), Ok(SLOT_B));
 }
 
 #[test]
@@ -96,7 +96,7 @@ fn a_receive_in_safe_mode_is_allowed() {
     let mut meta = booted_a();
     meta.boot_count = 4;
     assert!(ota_boot_exhausted(&meta, 3));
-    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), true), Ok(()));
+    assert_eq!(ota_recv_allowed_pure(&meta, true, 3, Some(meta.active_slot), true), Ok(SLOT_B));
 }
 
 #[test]

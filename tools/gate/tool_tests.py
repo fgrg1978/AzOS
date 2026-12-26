@@ -82,7 +82,8 @@ def one_case(root, name, limit):
         r = run(root, f, method, limit)
         bad, _ = judge(r)
         print(r.out if bad else "", end="")
-        print(f"test {f}::{method.replace('.', '::')} ... {'FAILED' if bad else 'ok'}")
+        said = "FAILED" if bad else "ignored" if SKIPPED.search(r.out) else "ok"
+        print(f"test {f}::{method.replace('.', '::')} ... {said}")
         if bad:
             return 1
     return 0 if found else 2

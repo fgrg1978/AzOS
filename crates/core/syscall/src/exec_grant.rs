@@ -90,8 +90,10 @@ fn covers(grant: u32, image: &str, digest: &[u8; 32]) -> Option<Basis> {
 
 /// `SYS_CAP_INFO` with `CAP_INFO_LAUNCH`: the caller's handle on the launch
 /// grant of the target named at `name_ptr` (`len` bytes: an image name, or
-/// `pkg.` and a package id; `launch_name::parse`). `NotFound` when it holds
-/// none, `Invalid` for a spelling that names no target, `Fault`.
+/// `pkg.` and a package id; `launch_name::parse`). A program file of a
+/// package's set is looked up by the row it runs under
+/// ([`crate::package_files::row_of_file`]). `NotFound` when it holds none,
+/// `Invalid` for a spelling that names no target, `Fault`.
 pub fn sys_lookup(name_ptr: u64, len: u64) -> i64 {
     use azos_abi::cap::launch_name::{parse, Target, TARGET_MAX};
     use azos_abi::error::Status;
@@ -103,7 +105,7 @@ pub fn sys_lookup(name_ptr: u64, len: u64) -> i64 {
     if let Err(e) = azos_sched::UserSlice::<u8>::new(name_ptr, name.len()).read_into(name) {
         return e.to_syscall_ret();
     }
-    let resource = match parse(name) {
+    let resource = match parse(crate::package_files::row_of_file(name)) {
         Some(Target::Image(image)) => azos_ipc::launch_cap::launch_resource_of(image),
         Some(Target::Package(id)) => azos_ipc::launch_cap::package_resource_of(&id),
         None => return Status::Invalid.to_syscall_ret(),

@@ -122,6 +122,32 @@ fn made_falls_with_its_maker() {
     assert_eq!(told, want);
 }
 
+/// What moved here and reached nobody ends with its capability; a close of the same handle tells nobody. A socket another handle here
+/// names stays, and so does one that is another Domain's.
+///
+/// **Canary (mutant `lost-object-stays-open`).** The file stays open.
+#[test]
+fn undelivered_object_ends() {
+    let _g = wguard();
+    let _k = Kernel::new();
+    let a = wtask(44);
+    let d = folder(&a);
+    let (f, kept) = (opened(&a, &under(&a, d), 5), opened(&a, &under(&a, d), 6));
+    let [one, two, guest] = [2, 2, GUEST].map(|s| cap_store::grant::<NetStream>(a.tid, CapPerms::RW, s).unwrap().raw());
+    let gone = |h| {
+        assert!(cap_store::delete_moved(a.tid, h) && !there(&a, h));
+        cap_store::end_withdrawn();
+        ended()
+    };
+    assert_eq!(gone(f), [(ty::FILE, 5)]);
+    assert_eq!(gone(one), [], "another handle names it");
+    assert_eq!(gone(two), [(ty::SOCKET, 2)]);
+    assert_eq!(gone(guest), []);
+    assert!(cap_store::with_table(a.tid, |t| t.delete_raw(kept)).unwrap());
+    cap_store::end_withdrawn();
+    assert_eq!(ended(), [], "who closes a handle closes the file");
+}
+
 /// Closing the folder ends no file, and owes nobody a sweep: the file hangs where the folder did.
 ///
 /// **Canary (mutant `made-dies-with-close`).** The file goes with the folder's handle.

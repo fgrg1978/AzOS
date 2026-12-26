@@ -1210,9 +1210,7 @@ fn requeue_push_out_is_counted() {
 /// lost notice reads as posted.
 #[test]
 fn gone_notice_no_room_drops() {
-    if !azos_limits::IPC_PORT_NOTICES {
-        return;
-    }
+    host_needs!(azos_limits::IPC_PORT_NOTICES, "CONFIG_IPC_PORT_NOTICES=y");
     let _g = setup();
     let r = port_create_ref(A as usize).expect("create");
     for i in 0..table_room() as u32 {
@@ -1564,9 +1562,7 @@ fn lost_page_told_to_watchers() {
 /// A write revoke tells the Domain it will reach through the watches its table made, and no other.
 #[test]
 fn object_going_told_to_its_table_only() {
-    if !azos_limits::IPC_PORT_NOTICES {
-        return;
-    }
+    host_needs!(azos_limits::IPC_PORT_NOTICES, "CONFIG_IPC_PORT_NOTICES=y");
     let _g = setup();
     let (a, b) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap());
     let obj = 0x0056;
@@ -1671,9 +1667,7 @@ fn a_domains_end_is_one_event_in_the_bindings_slot_that_a_full_queue_cannot_drop
 /// another Domain.
 #[test]
 fn a_domains_end_reaches_every_port_bound_to_it_and_no_other() {
-    if !azos_limits::DOMAIN_DEATH_NOTICE {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_DEATH_NOTICE, "CONFIG_DOMAIN_DEATH_NOTICE=y");
     let _g = setup();
     let (a, b, c) = (port_create_ref(1).unwrap(), port_create_ref(2).unwrap(), port_create_ref(3).unwrap());
     port_bind_domain(a, 0x0001_0001, 1, 0xA, None).unwrap();
@@ -1711,9 +1705,7 @@ fn a_domain_binding_dies_with_the_handle_that_bound_it() {
 /// same Domain whose end is marked and not yet taken.
 #[test]
 fn undoing_a_bind_leaves_an_untaken_end_of_the_same_domain() {
-    if !azos_limits::DOMAIN_DEATH_NOTICE {
-        return;
-    }
+    host_needs!(azos_limits::DOMAIN_DEATH_NOTICE, "CONFIG_DOMAIN_DEATH_NOTICE=y");
     let _g = setup();
     let r = port_create_ref(1).unwrap();
     let dom = 0x000B_0004;
@@ -1934,9 +1926,7 @@ fn post_finds_gone_not_full() {
 #[test]
 fn reserve_is_bounded_per_binder() {
     let _g = setup();
-    if table_room() < PORT_SOURCES_CAP {
-        return;
-    }
+    host_needs!(table_room() >= PORT_SOURCES_CAP, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_PORT_SOURCE_CHUNKS=32");
     let r = port_create_ref(A as usize).unwrap();
     let epoch = port_live_epoch(r).unwrap();
     let q = BINDER_QUOTA as u32;
@@ -1996,9 +1986,7 @@ fn reserved_entries_end_with_holders() {
 /// **Canary.** Post the end through `port_post_gone` only: the reserved row goes red.
 #[test]
 fn bound_end_keeps_its_entry() {
-    if !azos_limits::IPC_PORT_NOTICES {
-        return;
-    }
+    host_needs!(azos_limits::IPC_PORT_NOTICES, "CONFIG_IPC_PORT_NOTICES=y");
     let _g = setup();
     let r = port_create_ref(A as usize).unwrap();
     let epoch = port_live_epoch(r).unwrap();
@@ -2118,9 +2106,7 @@ fn take_visits_one_entry() {
 fn growth_bills_the_binder() {
     use crate::cap_store::{kmem_fake, KMEM_PORT};
     let _g = setup();
-    if PORT_SOURCES_CAP < PORT_MAX_SOURCES + 3 || table::POOL_CHUNKS == 0 {
-        return;
-    }
+    host_needs!(PORT_SOURCES_CAP >= PORT_MAX_SOURCES + 3 && table::POOL_CHUNKS > 0, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_PORT_SOURCE_CHUNKS=32");
     kmem_fake::install();
     let (owner_key, key) = (crate::cap_store::domain_key_of(A), crate::cap_store::domain_key_of(B));
     kmem_fake::forget(owner_key);
@@ -2156,9 +2142,7 @@ fn growth_bills_the_binder() {
 fn refused_charge_returns_the_chunk() {
     use crate::cap_store::{kmem_fake, KMEM_PORT};
     let _g = setup();
-    if PORT_SOURCES_CAP < PORT_MAX_SOURCES + 1 || table::POOL_CHUNKS == 0 {
-        return;
-    }
+    host_needs!(PORT_SOURCES_CAP > PORT_MAX_SOURCES && table::POOL_CHUNKS > 0, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_PORT_SOURCE_CHUNKS=32");
     kmem_fake::install();
     let key = crate::cap_store::domain_key_of(A);
     kmem_fake::forget(key);
@@ -2286,9 +2270,7 @@ fn timers_need_no_scan() {
 #[test]
 fn link_names_slot_300() {
     let _g = setup();
-    if table_room() <= 300 {
-        return;
-    }
+    host_needs!(table_room() > 300 && PORT_MAX_SOURCES + table::DOMAIN_CHUNKS * table::CHUNK > 300, "CONFIG_PORT_SOURCES_MAX=512+CONFIG_PORT_DOMAIN_CHUNKS=32");
     let r = port_create_ref(A as usize).unwrap();
     for i in 0..300 {
         assert!(port_bind(LAYOUT.idx(r), PortSourceKind::Irq(i), 0));
@@ -2335,9 +2317,7 @@ fn notice_ring_wraps() {
 #[test]
 fn destroy_gives_the_chunks_back() {
     let _g = setup();
-    if PORT_SOURCES_CAP <= PORT_MAX_SOURCES || table::POOL_CHUNKS == 0 {
-        return;
-    }
+    host_needs!(PORT_SOURCES_CAP > PORT_MAX_SOURCES && table::POOL_CHUNKS > 0, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_PORT_SOURCE_CHUNKS=32");
     let pool = table::pool_free();
     let r = port_create_ref(A as usize).unwrap();
     for i in 0..PORT_MAX_SOURCES + 1 {
@@ -2357,9 +2337,7 @@ fn destroy_gives_the_chunks_back() {
 fn domain_takes_its_share_only() {
     let _g = setup();
     let (hog, other) = (0x0101_u32, 0x0202_u32);
-    if table::DOMAIN_CHUNKS == 0 || 2 * table::DOMAIN_CHUNKS + 2 > table::POOL_CHUNKS || table::PORT_CHUNKS == 0 {
-        return;
-    }
+    host_needs!(table::DOMAIN_CHUNKS > 0 && 2 * table::DOMAIN_CHUNKS + 2 <= table::POOL_CHUNKS && table::PORT_CHUNKS > 0, "CONFIG_PORT_SOURCES_MAX=64+CONFIG_PORT_SOURCE_CHUNKS=32+CONFIG_PORT_DOMAIN_CHUNKS=8");
     let mut tables = Vec::new();
     let mut taken = 0;
     loop {

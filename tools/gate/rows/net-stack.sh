@@ -1196,6 +1196,10 @@ host_job mutant_row "net: ended owner stamp canary" socket-stamped-after-exit
 host_job mutant_row "net: ended task egress canary" egress-admits-ended-task
 host_job mutant_row "net: ended task clearance canary" clearance-outlives-task
 host_job mutant_row "net: socket outlives owner canary" socket-outlives-owner
+host_job mutant_row "net: socket back to ended owner canary" socket-back-to-ended-owner
+host_job mutant_row "net: orphan socket stays open canary" orphan-socket-stays-open
+host_job mutant_row "net: socket moved to ended task canary" socket-moved-to-ended-task
+host_job mutant_row "net: clearance kept by number canary" clearance-kept-by-number
 host_job mutant_row "net: domain wrap clearance canary" clearance-forgets-domain-wrap
 host_job mutant_row "nicq: reissued number canary" nicq-blames-reissued-number
 # What a task reads off a socket adds to its scope and stays there. A row that keeps its requests apart starts again from
@@ -2147,7 +2151,7 @@ gate_rows_link_auth_accepts_valid_key() {
         if [ -z "$sid1" ]; then
             bad; echo "      no encrypted-link handshake completed between the engine and the peer:"
             grep -a "\[link-peer\] FAIL" "$blog" 2>/dev/null | sed "s|^|      |"
-            grep -a "\[COMPANION\] hs:\|encrypted.link" "$log" 2>/dev/null | sed -n "1,3p" | sed "s|^|      |"
+            grep -a "\[companion_client\] \(Connection failed\|link: \)" "$log" 2>/dev/null | sed -n "1,3p" | sed "s|^|      |"
             echo "      logs kept: $log $blog"; return
         fi
         # Phases 1-3: a SensorPacket opened, drive frames sealed, then the
@@ -2156,7 +2160,7 @@ gate_rows_link_auth_accepts_valid_key() {
         if ! grep -aq "\[link-peer\] phase 3 done" "$blog" 2>/dev/null; then
             bad; echo "      the peer did not get through its REKEY + PKT_ESTOP phase:"
             grep -a "\[link-peer\] FAIL" "$blog" 2>/dev/null | sed "s|^|      |"
-            grep -a "encrypted-link record layer" "$log" 2>/dev/null | sed -n "1,2p" | sed "s|^|      |"
+            grep -a "\[COMPANION\] link lost\|\[companion_client\] link: " "$log" 2>/dev/null | sed -n "1,2p" | sed "s|^|      |"
             echo "      logs kept: $log $blog"; return
         fi
 
@@ -2241,10 +2245,10 @@ gate_rows_link_auth_accepts_valid_key() {
             echo "      a second handshake with a new session id"
             echo "      (session 1: $sid1, session 2: ${sid2:-<none>}):"
             grep -a "\[link-peer\] FAIL" "$blog" 2>/dev/null | sed "s|^|      |"
-            grep -a "encrypted-link record layer" "$log" 2>/dev/null | sed -n "1,2p" | sed "s|^|      |"
+            grep -a "\[COMPANION\] link lost\|\[companion_client\] link: " "$log" 2>/dev/null | sed -n "1,2p" | sed "s|^|      |"
             # The kernel closes first here and redials at once; a refused
             # connect or handshake reads as a TCP-layer fault, not a link one.
-            grep -a "connect failed rc\|handshake stalled\|\[COMPANION\] hs:" "$log" 2>/dev/null \
+            grep -a "\[companion_client\] \(Connection failed\|Connected\)" "$log" 2>/dev/null \
                 | sed -n "1,3p" | sed "s|^|      |"
             echo "      logs kept: $log $blog"; return
         fi

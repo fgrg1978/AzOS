@@ -230,6 +230,7 @@ host_job host_canary_row "time: pinned label self trusted canary" syscall-tests 
 
 # gate-slot: lazy_host_row 250
 gate_rows_time_ptp_master_any_canary() {
+host_job opt_host_row "time: ptpd row with the option on" ptpd-tests CONFIG_PTPD=y the_daemon_row_writes_clock
 host_job host_canary_row "time: ptp master any canary" ptpd-tests ptp-master-any-canary unlisted_master_is_ignored
 } # gate rows
 
@@ -271,6 +272,7 @@ host_job host_canary_row "rtc: efi zone with the wrong sign canary" drivers-test
 
 # gate-slot: lazy_host_row 250
 gate_rows_time_ntpd_no_intersection_canary() {
+host_job opt_host_row "time: ntpd row with the option on" ntpd-tests CONFIG_NTP_CLIENT=n+CONFIG_NTPD=y ntpd_row_holds_two_caps
 host_job host_canary_row "time: ntpd no intersection canary" ntpd-tests ntpd-no-intersection-canary liar_is_outvoted
 } # gate rows
 

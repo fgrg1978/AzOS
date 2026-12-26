@@ -534,6 +534,14 @@ pub mod domain {
     pub fn close_out(_key: u32) -> bool {
         false
     }
+    /// A table closes for good only with the real Domains: elsewhere a test grants to a task it reset.
+    pub fn keeps_table(key: u32) -> bool {
+        #[cfg(feature = "driver-swap")]
+        if super::swap::active() {
+            return super::real_domain::keeps_table(key);
+        }
+        key != NONE
+    }
     pub fn order_on(_key: u32) -> Option<u32> {
         None
     }

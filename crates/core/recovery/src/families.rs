@@ -147,8 +147,8 @@ pub fn ota_switch() -> i64 {
 pub fn ota(op: u64) -> i64 {
     match op {
         OTA_OP_STATUS => {
-            let m = azos_ota::ota_read_boot_meta();
-            ota_status_pack(m.active_slot, m.last_good, m.boot_count, m.bad_slots) as i64
+            let (m, running) = azos_ota::ota_settled_slots();
+            ota_status_with_running(ota_status_pack(m.active_slot, m.last_good, m.boot_count, m.bad_slots), running) as i64
         }
         OTA_OP_ROLLBACK => match ota_rollback() {
             Rollback::Done(old, new) => {

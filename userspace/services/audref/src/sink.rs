@@ -6,6 +6,7 @@
 //! Only logd's losses are declared in the sealed chain.
 
 use azos_audit::{Envelope, Reader, Step, PAYLOAD};
+use azos_logstore::batch::{self, Lead};
 use azos_logstore::stall::Stall;
 use azos_logstore::store::{Anchor, Files, Store, Vol, START_FRESH, STORE_MODULE};
 use azos_logstore::wire::{self, Record, LINE_MAX};
@@ -33,6 +34,7 @@ pub struct Sink<'b, V: Vol> {
     hz: u64,
     batch: &'b mut [u8; BATCH],
     n: usize,
+    lead: Lead,
 }
 
 impl<'b, V: Vol> Sink<'b, V> {
@@ -60,7 +62,7 @@ impl<'b, V: Vol> Sink<'b, V> {
         if !resumed {
             rd.seek(ring.oldest());
         }
-        let mut s = Sink { vol, store, committed: rd.cursor(), rd, stall: Stall::new(), hz, batch, n: 0 };
+        let mut s = Sink { vol, store, committed: rd.cursor(), rd, stall: Stall::new(), hz, batch, n: 0, lead: Lead { len: 0, seam: false } };
         let seq = s.rd.cursor().saturating_sub(1);
         let msg: &[u8] = if resumed { b"start: resumed after the last record" } else { START_FRESH };
         s.line(STORE_MODULE, seq, ts, msg);
@@ -68,6 +70,7 @@ impl<'b, V: Vol> Sink<'b, V> {
             let n = s.n;
             s.n += azos_logstore::seam_line(seq, ts, hz, &mut s.batch[n..]);
         }
+        s.lead = Lead { len: s.n, seam: !resumed };
         (s, resumed)
     }
 
@@ -99,14 +102,15 @@ impl<'b, V: Vol> Sink<'b, V> {
         self.line(MODULE, seq, ts, &m[..k]);
     }
 
-    /// Returns false and restores the last written cursor if the volume refuses the batch.
+    /// Returns false and restores the last written cursor if the volume refuses the batch: its records are written again behind a seam.
     fn flush(&mut self, ts: u64) -> bool {
         if self.n == 0 {
             self.committed = self.rd.cursor();
             return true;
         }
-        let ok = self.store.write(&mut self.vol, &self.batch[..self.n], ts, self.hz);
-        self.n = 0;
+        let seq = self.committed.saturating_sub(1);
+        let ok = batch::flush(&mut self.batch[..], &mut self.n, &mut self.lead,
+            |bytes| self.store.write(&mut self.vol, bytes, ts, self.hz), |out| azos_logstore::seam_line(seq, ts, self.hz, out));
         if ok {
             self.committed = self.rd.cursor();
         } else {

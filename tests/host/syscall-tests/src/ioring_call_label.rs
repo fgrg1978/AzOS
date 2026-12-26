@@ -106,7 +106,7 @@ fn polled_drive_keeps_agent_label() {
 /// **Mutants** `ring-submit-call-label-now`, `ring-keeps-agent-only`.
 #[test]
 fn submitted_drive_keeps_its_label() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     const OWNER: u32 = 45;
     let _g = serial();
     let (_s, pt) = ring3_as(OWNER);
@@ -140,7 +140,7 @@ fn submitted_drive_keeps_its_label() {
 /// **Mutants** `exec-sheds-silently`, `exec-sheds-request-only`.
 #[test]
 fn exec_keeps_published_label() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     const OWNER: u32 = 49;
     const THREAD: u32 = 0x7c1f_0003;
     let _g = serial();
@@ -244,7 +244,7 @@ fn output_label_gate(e: &crate::output_gate::OutputEffect, op: &mut dyn FnMut() 
 /// **Mutant** `ring-output-label-now`.
 #[test]
 fn marked_channel_keeps_ring_label() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     const OWNER: u32 = 46;
     const SERVO: u32 = 3;
     struct GateGone;

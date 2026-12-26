@@ -296,7 +296,7 @@ impl PageBudget {
     /// The limit `limit` and its base, no ceiling, and the growth of the one
     /// before given back to the pool.
     fn declare(&self, limit: u32) {
-        self.dry_use.store(0, Ordering::Relaxed);
+        self.forget_dry();
         self.short_out.store(0, Ordering::Relaxed);
         self.limit.store(limit, Ordering::Relaxed);
         self.base.store(limit, Ordering::Relaxed);
@@ -344,10 +344,16 @@ impl PageBudget {
     }
 
     /// A pass of the Domain's own took nothing with room to store it, or the Domain is locked: none again until its charge,
-    /// its high mark (a new limit) or its pages' aging moves.
+    /// its high mark (a new limit) or its pages' aging moves, or it marks memory droppable ([`PageBudget::forget_dry`]).
     pub fn note_dry(&self) {
         self.dry_aged.store(self.aged.load(Ordering::Relaxed), Ordering::Relaxed);
         self.dry_use.store(self.use_mark(), Ordering::Relaxed);
+    }
+
+    /// The Domain marked memory of its own droppable: the next poll runs a pass, whatever the last one found. A mark set while a
+    /// pass runs may be missed, and then waits for the aging.
+    pub fn forget_dry(&self) {
+        self.dry_use.store(0, Ordering::Relaxed);
     }
 
     /// Pages the Domain holds past its declared base: by its charge alone, and with its `stored` pages (in the pool or on swap: each

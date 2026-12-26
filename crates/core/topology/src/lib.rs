@@ -58,7 +58,7 @@
 #![deny(missing_docs)]
 
 /// The contract's API level: bumped with a removed or changed public item (tools/lint/api_surface.py).
-pub const API_LEVEL: u16 = 53;
+pub const API_LEVEL: u16 = 54;
 
 pub mod accounts;
 pub mod adopted;
@@ -93,7 +93,7 @@ pub use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUTORU
 pub use azos_abi::guid::from_text as guid_from_text;
 #[cfg(feature = "builtin-images")]
 pub use builder::{default_minimal, fill_default_minimal};
-pub use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError};
+pub use parser::{parse_binding, parse_caps, parse_caps_at, parse_caps_filling, parse_sched, parse_sched_at, Binding, ParseError, Place};
 pub use state::{early_read, get, init, init_with, installed, is_ready, peek, try_init_with, EarlyRead, InitError, Installed, TryInitError};
 pub use types::{
     CapSpec, Checkpoint, ClassSpec, DeviceSpec, Envelope, MaybeStr, PolicyKind, Preemption, PrincipalKind, RestartPolicy, SchedConfig, SignerSpec, PersonalityId, foreign_row_may_hold,

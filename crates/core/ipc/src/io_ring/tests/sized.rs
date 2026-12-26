@@ -78,7 +78,7 @@ fn odd_ring_sizes_are_refused() {
 /// **Canary.** Charge one page in `charge_ring` whatever the size: the first row.
 #[test]
 fn sized_ring_pages_are_charged() {
-    if !served(N) { return; }
+    host_needs!(served(N), "CONFIG_IORING_SQ_MAX=256");
     let _g = setup();
     cap_store::reset(OWNER);
     let pages = ring_pages(&ring_geometry(N as u64).unwrap()) as u32;
@@ -122,7 +122,7 @@ fn ring_pages_come_from_zone() {
 /// no parked entry in `room`: the timers' completions have nowhere to go.
 #[test]
 fn full_sized_ring_loses_nothing() {
-    if !served(N) { return; }
+    host_needs!(served(N), "CONFIG_IORING_SQ_MAX=256");
     let _g = setup();
     io_ring_register_ops(&TEST_OPS);
     cap_store::reset(OWNER);
@@ -161,7 +161,7 @@ fn full_sized_ring_loses_nothing() {
 /// **Canary.** Build `View::of` from the page's `geometry`: the entry is read from the wrong place.
 #[test]
 fn rewritten_geometry_is_ignored() {
-    if !served(N) { return; }
+    host_needs!(served(N), "CONFIG_IORING_SQ_MAX=256");
     let _g = setup();
     io_ring_register_ops(&TEST_OPS);
     cap_store::reset(OWNER);
@@ -222,7 +222,7 @@ fn turn_of_other() -> Option<usize> {
 #[test]
 fn long_ring_gives_way() {
     static OPS: IoRingOps = IoRingOps { file_io: hook_other_arrives, ..TEST_OPS };
-    if !served(N) || LONG > N { return; }
+    host_needs!(served(N) && LONG <= N, "CONFIG_IORING_SQ_MAX=256");
     for urge in [1, crate::lend::NONE] {
         let _g = setup();
         io_ring_register_ops(&OPS);
@@ -260,7 +260,7 @@ fn hook_long_grows(o: u32, c: u64, p: azos_abi::fs::Place, w: bool, b: SharedWin
 #[test]
 fn growing_ring_ends_its_sweep() {
     static OPS: IoRingOps = IoRingOps { file_io: hook_long_grows, ..TEST_OPS };
-    if !served(N) || LONG > N { return; }
+    host_needs!(served(N) && LONG <= N, "CONFIG_IORING_SQ_MAX=256");
     for more in [10, LONG] {
         let _g = setup();
         io_ring_register_ops(&OPS);

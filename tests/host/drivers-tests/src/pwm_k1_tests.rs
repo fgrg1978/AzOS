@@ -288,6 +288,22 @@ fn a_period_shorter_than_the_duty_is_refused_not_clamped() {
     assert!(o.duty_ns.abs_diff(3_000_000) <= 2_100 && o.period_ns.abs_diff(4_000_000) <= 2_100, "{o:?}");
 }
 
+/// **Mutant** `pwm-k1-enable-at-any-level`.
+#[test]
+fn enable_at_another_level_writes_nothing() {
+    let (c, p, m) = chan(1_000_000);
+    assert_eq!(c.set_duty(&p, 800_000), 0);
+    let before = (m.regs(), c.snapshot());
+    m.clear_log();
+    for (duty, period) in [(0, 1_000_000), (800_000, 2_000_000)] {
+        assert_eq!(c.enable_at(&p, duty, period), crate::pwm_range::MOVED);
+    }
+    assert_eq!(m.log(), vec![], "a register written");
+    assert_eq!((m.regs(), c.snapshot()), before);
+    assert_eq!(c.enable_at(&p, 800_000, 1_000_000), 0);
+    assert!(c.snapshot().0 && m.out().duty_ns.abs_diff(800_000) <= 2_100);
+}
+
 #[test]
 fn the_reported_duty_is_the_hardwares_number() {
     let (c, p, _m) = chan(1_000_000);

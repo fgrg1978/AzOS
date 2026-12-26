@@ -57,6 +57,19 @@ fn console(b: &Boot) -> String {
         .collect()
 }
 
+/// Power went during the last write: the file ends anywhere inside its last line, and that is no forged record.
+/// **Mutant** `seclog-verify-cut-line-read`: red.
+#[test]
+fn tool_cut_last_line_is_no_record() {
+    let b = tpm_boot([0; 32], 2);
+    let whole = file(1, &b.lines());
+    let last = whole[..whole.len() - 1].iter().rposition(|&c| c == b'\n').unwrap() + 1;
+    for end in last..whole.len() {
+        let r = verify(&[whole[..end].to_vec()], &Options::default());
+        assert_eq!(r.verdict, Verdict::Incomplete, "cut at {end}: {}", render(&r));
+    }
+}
+
 fn export() -> (Boot, Vec<Vec<u8>>) {
     let b1 = tpm_boot([0; 32], 2);
     let b2 = tpm_boot(b1.tpm, 2);

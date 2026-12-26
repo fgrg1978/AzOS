@@ -325,6 +325,7 @@ par "aarch64 pac: per-process keys" aarch64_kernel_row "aarch64 pac: per-process
 # The same Image as BOOTAA64.EFI (Kconfig A64_EFI_ENTRY, arch/uefi), from an ESP under edk2. `tree`: acpi=off, so the
 # firmware publishes its device tree. `acpi`: the firmware gives ACPI tables only and the application makes the tree.
 # Either way the kernel must know that its loader came from a disk (the ESP is an MBR partition) and reach the scheduler; from ACPI, with both CPUs and the host bridge the tree describes.
+# `tpm`: ACPI too, on a machine with a TPM: the kernel must say that the tables name one it does not use, and `acpi`, which has none, must not.
 # `moves`: the application built with KASLR_PHYSICAL draws the frames; two of at most four boots must differ in where
 # the kernel says its image lies.
 A64_EFI_SMP=2
@@ -332,7 +333,8 @@ a64_efi_boot() { # a64_efi_boot <machine> <firmware> <log>
     local pid i=0
     "$QEMU_A64" -M "$1" -cpu max,pauth=on -smp "$A64_EFI_SMP" -m 1G -nographic -net none \
         -drive "if=pflash,format=raw,readonly=on,file=$2" -device virtio-rng-pci \
-        -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp </dev/null >"$3" 2>&1 &
+        -drive "if=none,id=esp,format=raw,file=fat:rw:$ROW_DIR/esp" -device virtio-blk-pci,drive=esp \
+        ${A64_EFI_TPM[@]+"${A64_EFI_TPM[@]}"} </dev/null >"$3" 2>&1 &
     pid=$!
     while [ "$i" -lt 240 ] && kill -0 "$pid" 2>/dev/null; do
         grep -aqE 'Starting scheduler on boot CPU|\[EFI\] refusing to boot|KERNEL PANIC|\[FATAL\]' "$3" && break
@@ -345,9 +347,11 @@ a64_efi_started() { # a64_efi_started <EL> <log>
         && grep -aqF "[DISK] boot partition: the loader's has no GPT GUID" "$2" \
         && grep -aqF 'Starting scheduler on boot CPU' "$2" && ! grep -aqE 'FAILED:|KERNEL PANIC|\[FATAL\]' "$2"
 }
-a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
-    local label="$1" el="$2" mode="$3" mach="virt,gic-version=3" out log i first="" at code feats=aarch64-app
+a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|tpm|moves>
+    local label="$1" el="$2" mode="$3" mach="virt,gic-version=3" out log i first="" at code feats=aarch64-app named tap="" tdir="$ROW_DIR/swtpm.state"
+    local -a A64_EFI_TPM=()
     printf "  %-26s" "${label}..."
+    if [ "$mode" = tpm ] && ! command -v swtpm >/dev/null 2>&1; then skip_row "$label"; echo "SKIP (no swtpm on this host: the row needs a TPM)"; return; fi
     a64_kernel_check || return
     code="$(make -s print-A64_EFI_CODE)"
     if [ ! -f "$code" ]; then skip_row; echo "skipped (no edk2-aarch64-code.fd beside QEMU: set A64_EFI_CODE)"; return; fi
@@ -360,7 +364,7 @@ a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
        || ! cp "$ROW_DIR/target/aarch64-unknown-uefi/release/azos-efi-aarch64.efi" "$ROW_DIR/esp/EFI/BOOT/BOOTAA64.EFI"; then
         bad; printf '%s\n' "$out" | tail -20 | sed 's/^/      /'; return
     fi
-    [ "$mode" = acpi ] || mach="$mach,acpi=off"
+    case "$mode" in acpi|tpm) ;; *) mach="$mach,acpi=off" ;; esac
     [ "$el" = 2 ] && mach="$mach,virtualization=on"
     par_ready
     if [ "$mode" = moves ]; then
@@ -376,8 +380,20 @@ a64_efi_row() { # a64_efi_row <label> <EL: 1|2> <tree|acpi|moves>
         done
         bad; echo "      four boots put the image at $first; log kept: $log"; return
     fi
+    if [ "$mode" = tpm ]; then
+        tpm_state_new "$tdir" || { bad; echo "      $TPM_WHY"; return; }
+        tpm_swtpm_up "$tdir" "$ROW_DIR/swtpm.bus" || return
+        A64_EFI_TPM=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis-device,tpmdev=tpm0)
+    fi
     a64_efi_boot "$mach" "$code" "$log"
-    if [ "$mode" = acpi ] && { ! grep -aqF '[EFI] no device tree: the kernel gets one made from the ACPI tables' "$log" \
+    # The kernel does not drive this TPM: only the firmware may have sent it commands.
+    [ "$mode" != tpm ] || { tpm_swtpm_down; tap="$(tpm_bus_verdict "$ROW_DIR/swtpm.bus" idle)"; }
+    named=no; grep -aqF "[TPM] the firmware's ACPI tables name a TPM" "$log" && named=yes
+    if { [ "$mode" = tpm ] && [ "$named" = no ]; } || { [ "$mode" = acpi ] && [ "$named" = yes ]; }; then
+        bad; echo "      the kernel says a TPM is named: $named; log kept: $log"
+    elif [ -n "$tap" ]; then
+        bad; echo "      $tap"
+    elif [ "$mode" != tree ] && { ! grep -aqF '[EFI] no device tree: the kernel gets one made from the ACPI tables' "$log" \
             || ! grep -aqE "\[DTB\] Parsed FDT.*\($A64_EFI_SMP CPUs\)" "$log" || ! grep -aqE '\[PCI\] host bridge: ECAM 0x[0-9a-f]+ \(dtb\)' "$log"; }; then
         bad; echo "      the tree made from ACPI lacks the CPUs or the host bridge; log kept: $log"
     elif a64_efi_started "$el" "$log"; then
@@ -388,6 +404,7 @@ par "aarch64: UEFI boot (EL1)" a64_efi_row "aarch64: UEFI boot (EL1)" 1 tree
 par "aarch64: UEFI boot (EL2)" a64_efi_row "aarch64: UEFI boot (EL2)" 2 tree
 par "aarch64: UEFI random frames" a64_efi_row "aarch64: UEFI random frames" 1 moves
 par "aarch64: UEFI boot (ACPI)" a64_efi_row "aarch64: UEFI boot (ACPI)" 1 acpi
+par "aarch64: UEFI boot (ACPI, TPM)" a64_efi_row "aarch64: UEFI boot (ACPI, TPM)" 1 tpm
 } # gate rows
 
 # gate-slot: sysimage_row 30
@@ -986,7 +1003,7 @@ aarch64_sdktest_row() { # aarch64_sdktest_row <label> <PASS|CANARY|PROCESS>
     local pid=$! i=0
     while [ "$i" -lt 240 ]; do
         grep -aqE "^# [0-9]+ tests, [0-9]+ failed|AARCH64-TRAP\] unhandled|KERNEL PANIC" "$log" 2>/dev/null && break
-        [ "$expect" = CANARY ] && grep -aqE "\[AUTORUN\].*(REFUSED|exited|exit)" "$log" 2>/dev/null && break
+        [ "$expect" = CANARY ] && grep -aqE "\[AUTORUN\].*REFUSED" "$log" 2>/dev/null && break
         kill -0 "$pid" 2>/dev/null || break
         i=$((i + 1)); sleep 0.5
     done
@@ -1301,7 +1318,7 @@ gate_rows_a64_ktest_5g_row() {
         if grep -aq '^1\.\.[0-9]' "$log"; then why="the ktest plan ran: the narrow boot alias did not break the boot"
         elif ! grep -aqE '^\[MM\] RAM detected via DTB: 0x40000000 - 0x180000000 \(5120 MiB\)$' "$log"; then why="the guest did not see 5120 MiB of RAM"
         elif grep -aq '^\[MM\] Boot maps extended' "$log"; then why="the canary did not keep the boot alias narrow"
-        elif ! grep -aqE 'FATAL.*(write|data abort).*0xffffff81[0-9a-f]{8}' "$log"; then why="no kernel fault in the linear map above the first gigabyte"
+        elif ! grep -aqE 'FATAL.*write.*0xffffff81[0-9a-f]{8}' "$log"; then why="no kernel fault in the linear map above the first gigabyte"
         fi
         if [ -z "$why" ]; then ok; rm -f "$log"; return; fi
         bad; echo "      $why"

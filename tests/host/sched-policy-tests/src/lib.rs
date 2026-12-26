@@ -1320,6 +1320,7 @@ mod rt_exemption {
                 "the kill switch is not exempted right after creation");
         for (path, src) in [
             ("syscall/src/topo_sched.rs", include_str!("../../../../crates/core/syscall/src/topo_sched.rs")),
+            ("syscall/src/row_start.rs", include_str!("../../../../crates/core/syscall/src/row_start.rs")),
             ("syscall/src/spawn.rs", include_str!("../../../../crates/core/syscall/src/spawn.rs")),
             ("syscall/src/handlers.rs", include_str!("../../../../crates/core/syscall/src/handlers.rs")),
             ("topology/src/types.rs", include_str!("../../../../crates/core/topology/src/types.rs")),

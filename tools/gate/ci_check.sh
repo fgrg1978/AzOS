@@ -114,6 +114,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/hmi.sh" || exit 2
 . "$CI_GATE_SRC/rows/hv.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.d/ntest_cut.sh" || exit 2
+. "$CI_GATE_SRC/rows/ipc.d/timer_step.sh" || exit 2
 . "$CI_GATE_SRC/rows/ipc.sh" || exit 2
 . "$CI_GATE_SRC/rows/irq.sh" || exit 2
 . "$CI_GATE_SRC/rows/licensing.sh" || exit 2
@@ -132,6 +133,7 @@ REPO_ROOT="$(cd "$CI_CHECK_DIR/.." && pwd)"
 . "$CI_GATE_SRC/rows/sched.sh" || exit 2
 . "$CI_GATE_SRC/rows/sensors.sh" || exit 2
 . "$CI_GATE_SRC/rows/time.sh" || exit 2
+. "$CI_GATE_SRC/rows/topology.d/strict_read.sh" || exit 2
 . "$CI_GATE_SRC/rows/topology.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-hid.sh" || exit 2
 . "$CI_GATE_SRC/rows/usb-net.sh" || exit 2
@@ -1577,6 +1579,58 @@ par_shared() {
 ci_clone() { cp -c "$1" "$2" 2>/dev/null || cp "$1" "$2" 2>/dev/null; }
 # A port of the host nobody holds now.
 free_tcp_port() { python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
+# The gate's one TPM state, made once a run: swtpm's first start gives a state its seeds, and every TPM row starts from a
+# copy of this one, so no row has another's leftovers or keys of its own. 1 = none, the reason in TPM_WHY. TPM_EK_NAME is
+# the SHA-256 of its endorsement key's public area (KEYSTORE_TPM_EK_NAME).
+tpm_state_new() { # tpm_state_new <state dir>: a fresh copy there, over whatever it held
+    local dir="$1" base="$CI_LOG_ABS/par/tpm-state" pid i=0
+    if mkdir "$base" 2>/dev/null; then
+        mkdir "$base/state"
+        swtpm socket --tpm2 --tpmstate dir="$base/state" --server type=unixio,path="$base/data" --flags not-need-init >"$base/swtpm.log" 2>&1 &
+        pid=$!
+        while [ ! -S "$base/data" ] && [ "$i" -lt 20 ] && kill -0 "$pid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+        python3 "$REPO_ROOT/tests/host/tpm-tests/swtpm_ek_name.py" "$base/data" >"$base/ek" 2>"$base/why"
+        kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+        : >"$base/done"
+    fi
+    i=0
+    while [ ! -e "$base/done" ] && [ "$i" -lt 60 ]; do i=$((i + 1)); sleep 0.5; done
+    TPM_EK_NAME="$(cat "$base/ek" 2>/dev/null)"
+    if [ "${#TPM_EK_NAME}" != 64 ] || [ ! -s "$base/state/tpm2-00.permall" ]; then
+        TPM_WHY="the gate has no saved TPM state: $(sed -n '$p' "$base/why" 2>/dev/null)"; return 1
+    fi
+    rm -rf "${dir:?}"
+    mkdir -p "$dir" && cp "$base/state/tpm2-00.permall" "$dir/" || { TPM_WHY="no copy of the gate's TPM state in $dir"; return 1; }
+}
+# swtpm behind a QEMU TPM row, its I/O logged at level 20 for the bus tap. Sets TPM_SWTPM_PID; 1 = not up, the reason in TPM_WHY.
+tpm_swtpm_start() { # tpm_swtpm_start <state dir of tpm_state_new> <bus log>
+    local dir="$1" bus="$2" i=0
+    [ -s "$dir/tpm2-00.permall" ] || { TPM_WHY="$dir holds no TPM state"; return 1; }
+    rm -f "${bus:?}" "${dir:?}/sock"
+    swtpm socket --tpm2 --tpmstate dir="$dir" --ctrl type=unixio,path="$dir/sock" --terminate \
+        --log file="$bus",level=20 >"$dir/swtpm.log" 2>&1 &
+    TPM_SWTPM_PID=$!
+    while [ ! -S "$dir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$TPM_SWTPM_PID" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
+    [ -S "$dir/sock" ] && return 0
+    tpm_swtpm_down
+    TPM_WHY="swtpm did not open its socket: $(sed -n 1p "$dir/swtpm.log")"; return 1
+}
+# tpm_swtpm_start, its failure counted against the row.
+tpm_swtpm_up() {
+    tpm_swtpm_start "$@" && return 0
+    bad; echo "      $TPM_WHY"; return 1
+}
+tpm_swtpm_down() { kill "$TPM_SWTPM_PID" 2>/dev/null; wait "$TPM_SWTPM_PID" 2>/dev/null; }
+# The bus tap (tests/host/tpm-tests/swtpm_bus.py): every root transfer that crossed between QEMU and swtpm went under
+# a salted, encrypting session. `read`: at least one such root read too. `idle`: a boot that may send no command at all.
+# Prints why not; nothing when clean.
+tpm_bus_verdict() { # tpm_bus_verdict <bus log> [read|idle]
+    local out
+    local -a flags=(--no-root-read)
+    case "${2:-}" in read) flags=() ;; idle) flags+=(--idle-ok) ;; esac
+    out="$(python3 "$REPO_ROOT/tests/host/tpm-tests/swtpm_bus.py" "$1" ${flags[@]+"${flags[@]}"} 2>&1)" && return 0
+    echo "bus tap: $out (bus log kept: $1)"
+}
 par_ready() { # the row's prep is done: let the gate run on
     [ -n "$PAR_JOB" ] && [ "$PAR_READY" = 0 ] && [ "$PAR_HOLD" = 0 ] || return 0
     # The kernels as the prep left them, for the boots that follow: what a
@@ -4220,7 +4274,7 @@ panic_splice_verdict() {
 fatal_splice_judge() { # fatal_splice_judge <log, \r stripped>: "<whole|spliced|nofatal> <parked n/m|none> <live|dead> <rec|norec>"
     local log="$1" rep=whole pk n=0 fl=dead b nb rec=norec
     grep -aq '^\[PANIC\] pstore record written: [0-9]* bytes' "$log" && rec=rec
-    grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \((elr|rip)=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
+    grep -aqxE '\[FATAL\] (Kernel page fault on CPU 0 .* initiating shutdown|(aarch64|x86_64) kernel page fault: read/exec at 0x[0-9a-f]+ \([a-z]+=0x[0-9a-f]+[ ,].*\))' "$log" || rep=spliced
     local frag='\[FATAL\]\|\[PAGE FAULT\] CPU\|kernel page fault'
     grep -aq "$frag" "$log" || rep=nofatal
     pk="$(grep -a '^\[PANIC\] other CPUs parked: ' "$log" | sed -n \
@@ -5123,6 +5177,7 @@ gate_rows_x86_rsb_pbrsb_fill_canary "$@"
 gate_rows_memobj_one_resolve_answer_a_process_canary "$@"
 gate_rows_futex_key_before_the_look_canary "$@"
 gate_rows_wait_graph_heap_shape_canary "$@"
+gate_rows_port_timer_bind_step_canaries "$@"
 gate_rows_time_deadline_rounds_up_canary "$@"
 gate_rows_time_delay_floor_skipped_canary "$@"
 gate_rows_time_floor_skipped_canary "$@"
@@ -5139,6 +5194,7 @@ gate_rows_time_rtc_write_back_every_step_canary "$@"
 gate_rows_time_source_from_caller_canary "$@"
 gate_rows_time_step_window_resets_canary "$@"
 gate_rows_time_untrusted_first_step_canary "$@"
+gate_rows_topology_strict_read_canaries "$@"
 gate_rows_wait_seam_dropped_wake_canary "$@"
 gate_rows_tlbi_no_ceiling_canary "$@"
 gate_rows_module_map_reclaim_held_off_canary "$@"
@@ -6951,6 +7007,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_group_mm_lock_pi_canary_rv "$@"
     gate_rows_ktest_wake_ipi_row "$@"
     gate_rows_ktest_hardened_rv "$@"
+    gate_rows_linux_static_level_mutants "$@"
     gate_rows_ktest_ring_poller "$@"
     for isa in rv arm; do
         gate_rows_ktest_cross_hart_wake_icount_isa "$@"
@@ -7867,6 +7924,7 @@ PY
     gate_rows_topology_wrong_device_refused "$@"
     gate_rows_aarch64_topology_swapped_sched_tom "$@"
     gate_rows_aarch64_topology_wrong_device "$@"
+    gate_rows_linux_at_the_static_level "$@"
 
     gate_rows_dma_contig_row "$@"
     kbuild "qemu"
@@ -10185,27 +10243,6 @@ gate_rows_sbom_row "$@"
 # so the rows are serial and come last. PRESET_BOOT_LIMIT is the seconds a cell
 # has to reach its prompt (default 240).
 hvf_host() { [ "$AZOS_HVF_OK" = 1 ]; }
-# swtpm behind a QEMU TPM row, its I/O logged at level 20 for the bus tap. Sets TPM_SWTPM_PID; 1 = no socket (reported).
-tpm_swtpm_up() { # tpm_swtpm_up <state dir> <bus log>
-    local tdir="$1" bus="$2" i=0
-    rm -f "$bus"
-    swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate \
-        --log file="$bus",level=20 >"$ROW_DIR/swtpm.log" 2>&1 &
-    TPM_SWTPM_PID=$!
-    while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$TPM_SWTPM_PID" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
-    [ -S "$tdir/sock" ] && return 0
-    tpm_swtpm_down
-    bad; echo "      swtpm did not open its socket"; sed -n 1,3p "$ROW_DIR/swtpm.log" | sed 's/^/      /'; return 1
-}
-tpm_swtpm_down() { kill "$TPM_SWTPM_PID" 2>/dev/null; wait "$TPM_SWTPM_PID" 2>/dev/null; }
-# The bus tap (tests/host/tpm-tests/swtpm_bus.py): every root transfer that crossed between QEMU and swtpm went under
-# a salted, encrypting session. `read`: at least one such root read too. Prints why not; nothing when clean.
-tpm_bus_verdict() { # tpm_bus_verdict <bus log> [read]
-    local out flag=--no-root-read
-    [ "${2:-}" = read ] && flag=
-    out="$(python3 tests/host/tpm-tests/swtpm_bus.py "$1" $flag 2>&1)" && return 0
-    echo "bus tap: $out (bus log kept: $1)"
-}
 gate_rows_preset_boot_row "$@"
 for pb_preset in generic robot server gateway iot_hmi desktop firmware wearable industrial automotive microvm ia laptop; do
     for pb_isa in riscv64 aarch64 x86_64; do

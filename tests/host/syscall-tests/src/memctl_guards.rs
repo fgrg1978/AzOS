@@ -100,6 +100,36 @@ fn the_owner_toggles_and_is_told_when_the_object_was_purged() {
     assert_eq!(memobj_describe_ref(r).unwrap().purge, PurgeState::Purged);
 }
 
+/// A Domain the reclaimer found with nothing to give is asked again once it marks an object droppable, and not for taking one
+/// back into use. **Mutant** `volatile-mark-unheard`.
+#[test]
+fn droppable_mark_ends_dry() {
+    use azos_sched::domain;
+    let _g = serial();
+    let key = domain::create().expect("a free Domain slot");
+    {
+        let _t = setup();
+        azos_sched::shim_bind_domain(OWNER, key);
+        let (cap, _) = object(true);
+        let b = domain::budget(key).expect("live");
+        b.set_limit(20);
+        b.set_watermarks(5, 16);
+        assert!(b.charge(17));
+        b.note_dry();
+        let s = &mut server(OWNER, CapPerms::WRITE);
+        assert_eq!(s.set_nonvolatile(wire(OWNER, cap)), Out::ok(false));
+        let still_dry = !b.wants_pass();
+        assert_eq!(s.set_volatile(wire(OWNER, cap)), Out::ok(false));
+        let asked = b.wants_pass();
+        b.reset();
+        b.set_limit(0);
+        assert!(still_dry, "nothing it could give changed");
+        assert!(asked, "the object waits for the next aging");
+    }
+    azos_sched::shim_unbind_domain(OWNER);
+    domain::leave(key);
+}
+
 /// What is not a volatile object of the caller's is refused, and says why:
 /// an object made without the attribute and a handle that names nothing are
 /// `BAD_ARGUMENT`; a task that only shares the object is `DENIED`, and the

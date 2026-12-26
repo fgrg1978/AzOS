@@ -2506,6 +2506,7 @@ pub(crate) fn socket_use_by(fd: i32, caller: u32) -> azos_net::socket::Use {
 /// The receiver is asked again after the owner is written: an exit marks
 /// itself exiting before its socket sweep, and the socket table's lock orders
 /// the two, so either the sweep finds the new owner or this finds the exit.
+/// A socket given back to a sender that has ended is nobody's and is closed.
 ///
 /// Canaries: `socket-move-no-restamp-canary`, the owner stays the sender's;
 /// `socket-move-dead-receiver-canary`, the receiver's exit is not asked;
@@ -2527,7 +2528,7 @@ pub fn socket_move_claim(
     let (from, to) = (azos_sched::group::proc_tid(from_tid), azos_sched::group::proc_tid(to_tid));
     let fd = resource as i32;
     let ask_exit = !cfg!(feature = "socket-move-dead-receiver-canary");
-    let live = |tid: u32| !ask_exit || azos_sched::live_idx_for_tid(tid).is_some();
+    let live = |tid: u32| !ask_exit || !crate::ending::owner_ended(tid);
     match claim {
         MoveClaim::Release => Ok(azos_net::socket_give_back(fd, to, from)),
         MoveClaim::Kernel => Ok(azos_net::socket_give_back(fd, from, to)),
@@ -2535,6 +2536,7 @@ pub fn socket_move_claim(
         MoveClaim::Task if !live(to) => Err(CapError::Stale),
         MoveClaim::Task => match azos_net::socket_move_owner(fd, from, to) {
             OwnerMove::NotOwned => Ok(false),
+            OwnerMove::Ended => Err(CapError::Stale),
             OwnerMove::OverQuota if cfg!(feature = "socket-move-quota-lands-canary") => Ok(false),
             OwnerMove::OverQuota => Err(CapError::NoSpace),
             OwnerMove::Moved if !live(to) && !cfg!(feature = "socket-move-no-recheck-canary") => {
@@ -2549,7 +2551,9 @@ pub fn socket_move_claim(
 /// The `MoveClaimHook` for a `Cap<File>` descriptor: the label (whose exit closes the file, whose
 /// quota it counts in) goes to the receiver's process before the capability does, with no capability
 /// table locked, because the descriptor table sits under a lock that sleeps. `Reserve` moves it and
-/// answers `Ok(true)`; `Release` gives it back when the transfer does not land. The in-lock claims
+/// answers `Ok(true)`; `Release` gives it back when the transfer does not land, and `ReserveKernel` when
+/// the kernel undoes one that did: neither asks for room, for the file was the sender's, and a sender that
+/// has ended gets nothing, its file is closed ([`crate::file_ops::FileOps::give_back`]). The in-lock claims
 /// (`Task`, `Kernel`) have nothing left to do. A receiver at its descriptor quota is `NoSpace`, an
 /// exiting one `Stale`, a file that is not the sender's to give `MissingPerms`: the sender keeps both.
 ///
@@ -2575,31 +2579,31 @@ pub fn file_move_claim(
     }
     let (from, to) = (azos_sched::group::proc_tid(from_tid), azos_sched::group::proc_tid(to_tid));
     let file = resource as i32;
-    let live = |tid: u32| cfg!(feature = "file-move-claim-no-liveness-canary") || azos_sched::live_idx_for_tid(tid).is_some();
-    let give_back = |ops: &dyn crate::file_ops::FileOps| {
-        if !cfg!(feature = "file-move-claim-no-undo-canary") {
-            let _ = ops.restamp(file, to, from);
-        }
+    let live = |tid: u32| cfg!(feature = "file-move-claim-no-liveness-canary") || !crate::ending::owner_ended(tid);
+    let give_back = |ops: &dyn crate::file_ops::FileOps, holder: u32, owner: u32| {
+        cfg!(feature = "file-move-claim-no-undo-canary") || ops.give_back(file, holder, owner)
     };
     match claim {
         MoveClaim::Task | MoveClaim::Kernel => Ok(false),
         MoveClaim::Release => {
             if let Some(ops) = crate::file_ops::file_ops() {
-                give_back(ops);
+                give_back(ops, to, from);
             }
             Ok(false)
         }
-        MoveClaim::Reserve | MoveClaim::ReserveKernel => {
-            if cfg!(feature = "file-move-no-restamp-canary") {
-                return Ok(false);
-            }
+        MoveClaim::Reserve | MoveClaim::ReserveKernel if cfg!(feature = "file-move-no-restamp-canary") => Ok(false),
+        MoveClaim::ReserveKernel => {
+            let back = crate::file_ops::file_ops().is_some_and(|ops| give_back(ops, from, to));
+            if back { Ok(true) } else { Err(CapError::Stale) }
+        }
+        MoveClaim::Reserve => {
             let ops = crate::file_ops::file_ops().ok_or(CapError::Stale)?;
             if !live(to_tid) {
                 return Err(CapError::Stale);
             }
             ops.restamp(file, from, to)?;
             if !live(to_tid) {
-                give_back(ops);
+                give_back(ops, to, from);
                 return Err(CapError::Stale);
             }
             Ok(true)
@@ -4467,7 +4471,7 @@ pub fn sys_irq_bind(
     tid: u32, seed: azos_abi::cap::CapHandle, irq: u32, port_ref: u32, key: u64, cpu_word: u64,
 ) -> i64 {
     use azos_abi::error::Status;
-    use azos_ipc::irq_bind::{irq_bind_port, irq_hold_lines, MSI_LINE};
+    use azos_ipc::irq_bind::{irq_bind_port, irq_hold_lines, irq_unbind_generation, seed_names, MSI_LINE};
     // A message-signalled slot has no controller input to check or route. A sharer's slot stands on the line its device raises.
     let shared = azos_ipc::irq_shared::is_slot(irq);
     if irq & MSI_LINE != 0 && !shared {
@@ -4483,6 +4487,11 @@ pub fn sys_irq_bind(
             if shared {
                 return route_shared_line(irq, tid, seed, &bound);
             }
+            // A line whose device left or changed since the seed was read is not opened, even until the mint below finds it.
+            if !seed_names(tid, seed, irq) {
+                irq_unbind_generation(&azos_irq::CHIP, irq, tid, bound.serial);
+                return Status::CapStale.to_syscall_ret();
+            }
             if !route_stored_binding(irq, tid, bound.serial) {
                 return Status::NoDevice.to_syscall_ret();
             }
@@ -4494,7 +4503,7 @@ pub fn sys_irq_bind(
             }
             let resource = azos_ipc::irq_bind::binding_resource(irq, bound.gen);
             answer_handle(tid, || azos_ipc::irq_bind::irq_generation_live(irq, bound.serial), |t| t.mint_irq_binding(seed, resource),
-                || { azos_ipc::irq_bind::irq_unbind_generation(&azos_irq::CHIP, irq, tid, bound.serial); })
+                || { irq_unbind_generation(&azos_irq::CHIP, irq, tid, bound.serial); })
         }
         Err(e) => errno_irq_bind(e),
     }
@@ -4549,12 +4558,8 @@ pub fn sys_msi_bind(tid: u32, seed: azos_abi::cap::CapHandle, dev: u32, port_ref
     let (Some(route), Ok(k)) = (irq_route(tid, cpu_word), u16::try_from(at >> 32)) else {
         return Status::Invalid.to_syscall_ret();
     };
-    let rid = match azos_ipc::mmio_cap::mmio_message_source(dev) {
-        Ok(rid) => rid,
-        Err(s) => return s.to_syscall_ret(),
-    };
-    match msi_bind::bind(&azos_irq::CHIP, rid, k, tid, port_ref, key, route) {
-        Ok(bound) => {
+    match msi_bind::bind(&azos_irq::CHIP, || azos_ipc::mmio_cap::mmio_message_source(dev), k, tid, port_ref, key, route) {
+        Ok((rid, bound)) => {
             if bound.throttled {
                 azos_ipc::irq_bind::irq_hold_lines(&azos_irq::CHIP, tid);
             }
@@ -4566,6 +4571,7 @@ pub fn sys_msi_bind(tid: u32, seed: azos_abi::cap::CapHandle, dev: u32, port_ref
         Err(MsiError::NoVector) => Status::Invalid.to_syscall_ret(),
         Err(MsiError::OverCeiling) => Status::Quota.to_syscall_ret(),
         Err(MsiError::NotWritten) => Status::NoDevice.to_syscall_ret(),
+        Err(MsiError::Source(s)) => s.to_syscall_ret(),
         Err(MsiError::Bind(e)) => errno_irq_bind(e),
     }
 }

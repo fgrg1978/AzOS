@@ -577,7 +577,7 @@ fn only_named_rows_hold_root() {
         let t = one_row(row, &[cap(CapKind::Node, CapPerms::READ, b"/fat"), cap(CapKind::Node, perms, target)]);
         (refusal(&t, &SERVER), neverallow::check_always(&t, &SERVER).err())
     };
-    for row in [&b"APP.PKG"[..], b"AZPKG.ELF", b"COMPCLI.ELF", b"SSHD.ELF"] {
+    for row in [&b"APP.PKG"[..], b"AZPKG.ELF", b"COMPCLI.ELF", b"SSHD.ELF", b"CAT.ELF", b"UUTILS.ELF"] {
         for perms in [CapPerms::READ, CapPerms::RW] {
             for target in [&b"/"[..], b"//"] {
                 assert_eq!(held(row, perms, target), (want, want), "{perms:?}");
@@ -587,6 +587,36 @@ fn only_named_rows_hold_root() {
     }
     assert_eq!(held(b"SH.ELF", CapPerms::READ, b"/"), (None, None));
     assert_eq!(held(b"SH.ELF", CapPerms::READ, b"//"), (want, want), "the exception is one grant");
+}
+
+/// **Only the rows that ask an administrator about a USB device hold the view that names them:** another row that asks for it is
+/// refused, by admission and by the always-on rules alone. The public tree, which names none, is no matter of this rule.
+///
+/// **Canary** `usb-names-any-row-canary`: the rule finds nothing.
+#[test]
+fn usb_names_go_to_named_rows() {
+    let r = rule("usb-names-named-rows");
+    let view = CapPerms::READ.union(CapPerms::MAP);
+    let held = |row: &'static [u8], kind, target: &'static [u8]| {
+        let t = one_row(row, &[cap(kind, view, target)]);
+        (refusal(&t, &SERVER), neverallow::check_always(&t, &SERVER).err())
+    };
+    let want = Some(NeverallowRefusal { rule: r, row: 0, kind: CapKind::MemObj.denial_code(), grant: 0 });
+    for row in [&b"APP.PKG"[..], b"TOOLBOX.ELF", b"SH.ELF", b"WHY.ELF", b"autorun"] {
+        assert_eq!(held(row, CapKind::MemObj, b"inspect.usb"), (want, want), "{}", String::from_utf8_lossy(row));
+    }
+    for row in [&b"TERMD.ELF"[..], b"LOGIND.ELF", b"SSHD.ELF"] {
+        assert_eq!(held(row, CapKind::MemObj, b"inspect.usb"), (None, None), "{}", String::from_utf8_lossy(row));
+    }
+    assert_eq!(held(b"APP.PKG", CapKind::MemObj, b"inspect.public"), (None, None), "another object");
+
+    let mut t = default_minimal();
+    assert_eq!(t.admission_check(), Ok(()));
+    let row = t.tasks_len() as u16;
+    t.push_task(MaybeStr::from_bytes(b"APP.PKG"), MaybeStr::from_bytes(b"best_effort"), 0, &[cap(CapKind::MemObj, view, b"inspect.usb")]).unwrap();
+    let err = Err(AdmissionError::Neverallow(NeverallowRefusal { rule: r, row, kind: CapKind::MemObj.denial_code(), grant: 0 }));
+    assert_eq!(t.admission_check(), err);
+    assert_eq!(t.neverallow_admission(&SERVER, false), err, "an always-on rule");
 }
 
 /// The table excuses the rows of the built-in topology that hold the root directory, and no row that no longer does.

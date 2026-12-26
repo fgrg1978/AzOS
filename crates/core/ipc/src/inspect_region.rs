@@ -24,12 +24,13 @@ pub enum ViewKind {
     Logins = 4,
     Clock = 5,
     Device = 6,
+    Usb = 7,
 }
 
 impl ViewKind {
-    pub const ALL: [ViewKind; 7] = [
+    pub const ALL: [ViewKind; 8] = [
         ViewKind::Names, ViewKind::Rpc, ViewKind::Mcp, ViewKind::Components, ViewKind::Logins, ViewKind::Clock,
-        ViewKind::Device,
+        ViewKind::Device, ViewKind::Usb,
     ];
 
     pub const fn target(self) -> &'static str {
@@ -41,6 +42,7 @@ impl ViewKind {
             ViewKind::Logins => "inspect.logins",
             ViewKind::Clock => "inspect.clock",
             ViewKind::Device => "inspect.device",
+            ViewKind::Usb => "inspect.usb",
         }
     }
 
@@ -54,6 +56,7 @@ impl ViewKind {
             ViewKind::Logins => SHM_INSPECT_LOGINS,
             ViewKind::Clock => SHM_INSPECT_CLOCK,
             ViewKind::Device => SHM_INSPECT_DEVICE,
+            ViewKind::Usb => SHM_INSPECT_USB,
         }
     }
 
@@ -227,6 +230,26 @@ mod tests {
         assert_eq!(lookup_resource(azos_abi::cap::SHM_INSPECT_NAMES), crate::cap::objref::resource_index(ty::SHM, 2));
         assert_eq!(lookup_resource(azos_abi::cap::SHM_INSPECT_RPC), azos_abi::cap::SHM_INSPECT_RPC);
         publish_view(ViewKind::Names, NONE);
+        publish(NONE, None);
+    }
+
+    /// With one view published, its target alone is granted and its key alone names a region.
+    ///
+    /// Mutant `usb-view-under-device-target`.
+    #[test]
+    fn each_view_has_its_own_target_and_key() {
+        let _g = serial();
+        publish(0, None);
+        let tid = bound(29);
+        for v in ViewKind::ALL {
+            publish_view(v, 2);
+            for other in ViewKind::ALL {
+                assert_eq!(seed_mint(tid, other.target(), VIEW).is_some(), other == v, "{other:?} with {v:?} published");
+                assert_eq!(lookup_resource(other.key()) != other.key(), other == v, "{other:?} with {v:?} published");
+            }
+            assert!(azos_abi::cap::is_inspect_key(v.key()), "{v:?}: a program cannot map it");
+            publish_view(v, NONE);
+        }
         publish(NONE, None);
     }
 

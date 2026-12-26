@@ -77,10 +77,11 @@ shapes (Kconfig `UUTILS_EACH`, the default, or `UUTILS_ONE`):
 
 | | An image per command | One image, `UUTILS.ELF` |
 |---|---|---|
-| `cat` | `/` to look and read, the folder the shell lends, `entropy` | the row of all six |
-| `true`, `false`, `pwd`, `basename`, `dirname` | `entropy`, the allocator's key; no folder can be lent, and the seccomp row has no call that opens a file | run with the row `cat` needs; the shell lends them no folder, and nothing takes `/` from them |
+| `cat` | the folder it is lent, `entropy` | the row of all six |
+| `true`, `false`, `pwd`, `basename`, `dirname` | `entropy`, the allocator's key; no folder can be lent, and the seccomp row has no call that opens a file | `entropy`; the shell lends them no folder |
 
-`/` stays in `cat`'s row because a program with no folder of its own to work in (the shell at `/`,
-a login over SSH) has no other way to a file: `/` itself cannot be lent. The texts are English
+No row of theirs holds a folder. The shell lends `cat` the folder it works in, `/` included: a
+program whose row grants `/` itself may lend it once, to look in (`NODE_SUBDIR` with `.`). A `cat`
+that nobody lends a folder, as one a login over SSH starts, opens no file. The texts are English
 only: `third_party/patches/uucore` reads them from the upstream `en-US.ftl` files and links
 neither Fluent nor ICU. Boot row: `sh: commands from uutils`.

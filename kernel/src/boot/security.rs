@@ -45,6 +45,9 @@ pub(crate) fn record_weaker_than_level() {
     }
     if count != 0 && !canary!("weaker-record-skip") {
         azos_decision::record_fallback(azos_decision::Guard::BelowLevel, azos_decision::Verdict::Refuse, [super::isa::ISA_CODE, LEVEL, count]);
+        if azos_decision::ON {
+            kprintln!("[SECURITY] policies below their level recorded: {}", count);
+        }
     }
 }
 

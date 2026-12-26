@@ -177,7 +177,7 @@ fn stamp(epoch: u64, id: u64) -> ContentStamp { ContentStamp { fs: 1, epoch, id,
 /// frames serve the later epoch.
 #[test]
 fn kept_frames_follow_the_write_epoch() {
-    if image_cache::FRAME_BUDGET == 0 { return; }
+    host_needs!(image_cache::FRAME_BUDGET > 0, "CONFIG_EXEC_IMAGE_CACHE_KB=512");
     let _g = start();
     let before = azos_mm::shim_pages_in_use();
     let (pt, _) = loaded();
@@ -201,7 +201,7 @@ fn kept_frames_follow_the_write_epoch() {
 /// Mutant `image-keep-forgets-relro`.
 #[test]
 fn kept_frames_keep_their_seal() {
-    if image_cache::FRAME_BUDGET == 0 { return; }
+    host_needs!(image_cache::FRAME_BUDGET > 0, "CONFIG_EXEC_IMAGE_CACHE_KB=512");
     let _g = start();
     let (pt, _) = loaded();
     let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");
@@ -222,7 +222,7 @@ fn kept_frames_keep_their_seal() {
 #[test]
 fn exec_limits_frame_eviction() {
     let slots = azos_limits::EXEC_FRAME_SLOTS;
-    if image_cache::FRAME_BUDGET < 5 * (slots as u32 + 1) { return; }
+    host_needs!(image_cache::FRAME_BUDGET >= 5 * (slots as u32 + 1), "CONFIG_EXEC_IMAGE_CACHE_KB=512+CONFIG_EXEC_FRAME_SLOTS=8");
     let _g = start();
     let (pt, _) = loaded();
     for id in 0..=slots as u64 {
@@ -248,7 +248,7 @@ fn watches() -> bool {
 /// Mutants `kept-image-changed-served`, `kept-image-unwatched`.
 #[test]
 fn changed_kept_frame_drops_image() {
-    if !watches() { return; }
+    host_needs!(watches(), "CONFIG_EXEC_IMAGE_CACHE_KB=512+CONFIG_MM_IMMUTABLE_MAX=256+CONFIG_MM_SCRUB_FRAMES=16+CONFIG_MM_RETIRE_MAX=256");
     let _g = start();
     let before = azos_mm::shim_pages_in_use();
     let (pt, f) = loaded();
@@ -360,7 +360,7 @@ fn sealed_page_refuses_the_loader() {
 /// Mutant `kept-image-still-watched`.
 #[test]
 fn dropped_image_is_not_watched() {
-    if !watches() { return; }
+    host_needs!(watches(), "CONFIG_EXEC_IMAGE_CACHE_KB=512+CONFIG_MM_IMMUTABLE_MAX=256+CONFIG_MM_SCRUB_FRAMES=16+CONFIG_MM_RETIRE_MAX=256");
     let _g = start();
     let (pt, _) = loaded();
     let pages = image_frames::capture(pt, CODE_VA, END_VA, (0, 0), image_cache::FRAME_BUDGET).expect("kept");

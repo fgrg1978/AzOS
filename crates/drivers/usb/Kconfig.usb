@@ -88,8 +88,9 @@ config USB_APPROVE
       functions no `[usb.NAME]` row admits or refuses is read as far as its
       name (device, BOS and configuration descriptors, maker, product, and
       a disk's serial number) and then waits, not configured and with no
-      driver, so no block of a stick is read. The console and the inspect
-      tree name what it can do, a keyboard first. An administrator
+      driver, so no block of a stick is read. The console and the view
+      `inspect.usb` name what it can do, a keyboard first; the public
+      inspect tree has its class, port and state alone. An administrator
       (`admin = true` in `[login.NAME]`, or the user the device made while
       no row lists one) gives the passphrase again and answers at the
       login prompt, after the secure-attention key (`keys.device_answer`),

@@ -919,6 +919,8 @@ host_job mutant_row "declared RT: payers not told canary" waitgraph-payers-untol
 # A block refused after its first half: a boost another waiter's walk gave in between goes too (sync-tests tests/block_refused.rs).
 host_job mutant_row "wait graph: refused cycle keeps its boost canary" waitgraph-refused-boost-stays
 host_job mutant_row "wait graph: refused depth keeps its boost canary" waitgraph-refused-depth-stays
+# A waiter that changes object under a scan (sync-tests tests/waiter_moves.rs).
+host_job mutant_row "wait graph: moved waiter lends nothing canary" waitgraph-moved-waiter-unwalked
 # The cells a static shares (sync-tests tests/set_once.rs, tests/shared_cells.rs): one writer, one maker, one holder.
 host_job mutant_row "cells: second writer of a hook canary" set-once-two-writers
 host_job mutant_row "cells: two holders canary" try-cell-two-holders
@@ -1617,13 +1619,14 @@ gate_rows_ktest_17cpu_row() {
 
 # gate-slot: ktest_cap_generation_canary_rv 40
 gate_rows_ktest_17_cpus_canary_rv() {
-    par "ktest 17 cpus canary (rv)" ktest_17cpu_row "ktest 17 cpus canary (rv)" rv "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    # The 17th CPU never ticks under the canary, so every test that runs on it (the ceiling, the shares) and the stuck-CPU detector fall too: at least.
+    par "ktest 17 cpus canary (rv)" ktest_17cpu_row "ktest 17 cpus canary (rv)" rv "" "+timer_record_on_the_last_cpu" "canary=timer-record-16"
     par "ktest tick rate canary (rv)" ktest_row "ktest tick rate canary (rv)" rv "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
 # gate-slot: ktest_cap_generation_canary_rv 60
 gate_rows_ktest_17_cpus_canary_arm() {
-    par "ktest 17 cpus canary (arm)" ktest_17cpu_row "ktest 17 cpus canary (arm)" arm "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    par "ktest 17 cpus canary (arm)" ktest_17cpu_row "ktest 17 cpus canary (arm)" arm "" "+timer_record_on_the_last_cpu" "canary=timer-record-16"
     par "ktest tick rate canary (arm)" ktest_row "ktest tick rate canary (arm)" arm "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
@@ -1755,7 +1758,7 @@ gate_rows_asym_late_row() {
 
 # gate-slot: asym_y_without_energy_x86 140
 gate_rows_ktest_17_cpus_canary_x86() {
-    par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" "timer_record_on_the_last_cpu" "canary=timer-record-16"
+    par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" "+timer_record_on_the_last_cpu" "canary=timer-record-16"
     X86_TCG="unverified: the ticks are counted against a clock that the host can hold back" par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
@@ -3061,15 +3064,15 @@ gate_rows_ktest_qos_slice_x86() {
 gate_rows_ktest_domain_share_rv() {
     # `canary=domain-share-flat`: declared shares are ignored, so the Domain with more tasks gets more CPU.
     par "ktest domain share (rv)" ktest_row "ktest domain share (rv)" rv "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (rv)" ktest_row "ktest domain share canary (rv)" rv "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (rv)" ktest_row "ktest domain share canary (rv)" rv "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
     par "ktest domain share (arm)" ktest_row "ktest domain share (arm)" arm "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (arm)" ktest_row "ktest domain share canary (arm)" arm "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (arm)" ktest_row "ktest domain share canary (arm)" arm "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
 } # gate rows
 
 # gate-slot: ktest_x86 80
 gate_rows_ktest_domain_share_x86() {
     par "ktest domain share (x86)" x86_ktest_row "ktest domain share (x86)" "" "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (x86)" x86_ktest_row "ktest domain share canary (x86)" "" "domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (x86)" x86_ktest_row "ktest domain share canary (x86)" "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
 } # gate rows
 
 # gate-slot: ktest_ipc_timing_icount_rv 80

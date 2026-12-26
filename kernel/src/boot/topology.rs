@@ -256,7 +256,8 @@ fn signed_source(
     let stored = stored_floor();
     let floor = stored.judged_by(azos_limits::TOPOLOGY_FLOOR_REFUSE_UNREADABLE);
     let ctx = azos_topology::signed::DeviceContext::bound(device.map(|r| r.device_id), floor);
-    let (candidate, caps, sched_len, counter) = signed_candidate(num_cpus, &ctx);
+    let mut place = azos_topology::Place::default();
+    let (candidate, caps, sched_len, counter) = signed_candidate(num_cpus, &ctx, &mut place);
     let ticks = azos_time::now().wrapping_sub(t0);
     let ns = ticks_to_ns(ticks);
     // A set judged by a floor nothing could read, a store that reads and holds a damaged floor, set or not, or a provisioned
@@ -292,7 +293,7 @@ fn signed_source(
         }
         SourceAction::FallbackInvalid(r) => {
             azos_records::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the built-in \
-                       topology is installed ({} ticks, {} ns){}", r, ticks, ns, tail_note(&r));
+                       topology is installed ({} ticks, {} ns){}", r, ticks, ns, refusal_note(&r, &place));
             record(azos_actuation::logger::TOPO_ACTION_FALLBACK_INVALID, r.code());
         }
         SourceAction::HaltMissing => {
@@ -302,22 +303,23 @@ fn signed_source(
         }
         SourceAction::HaltInvalid(r) => {
             azos_records::kerr!("[TOPO] REFUSED: the signed topology on the volume: {:?} — the policy \
-                       halts ({} ticks){}", r, ticks, tail_note(&r));
+                       halts ({} ticks){}", r, ticks, refusal_note(&r, &place));
             record(azos_actuation::logger::TOPO_ACTION_HALT_INVALID, r.code());
         }
     }
     action
 }
 
-/// What explains an `Unprovisioned` refusal: the device record is read from
-/// the reserved tail, which is used only when no filesystem or partition
-/// reaches it (`reserved_tail::verdict`).
-fn tail_note(r: &azos_topology::signed::SignedRefusal) -> alloc::string::String {
+/// What explains a refusal beyond its name: the row and the key of a file that does not parse, and for `Unprovisioned` the
+/// state of the reserved tail, where the device record is and which is used only when no filesystem or partition reaches it
+/// (`reserved_tail::verdict`).
+fn refusal_note(r: &azos_topology::signed::SignedRefusal, place: &azos_topology::Place<'_>) -> alloc::string::String {
     use azos_topology::signed::SignedRefusal;
-    if !matches!(r, SignedRefusal::Unprovisioned) {
-        return alloc::string::String::new();
+    match r {
+        SignedRefusal::Parse(..) => alloc::format!("; refused at {place}"),
+        SignedRefusal::Unprovisioned => alloc::format!("; reserved tail: {:?}", crate::reserved_tail::verdict()),
+        _ => alloc::string::String::new(),
     }
-    alloc::format!("; reserved tail: {:?}", crate::reserved_tail::verdict())
 }
 
 /// Timebase ticks to nanoseconds (`TIMER_FREQ` is per board).
@@ -378,12 +380,13 @@ pub(super) fn with_medium_caps<R>(take: impl FnOnce(Option<&[u8]>) -> R) -> R {
 }
 
 /// What the volume holds, installed into the topology slot if it passes:
-/// `(candidate, CAPS.TOM, SCHED.TOM bytes, its counter)`. A SCHED.SIG
+/// `(candidate, CAPS.TOM, SCHED.TOM bytes, its counter)`, and in `place` where a file that does not parse was refused. A SCHED.SIG
 /// left on the volume is not read (retired: CAPS.TOM's `sched_sha256` binds
 /// SCHED.TOM under CAPS.SIG).
 fn signed_candidate(
     num_cpus: usize,
     ctx: &azos_topology::signed::DeviceContext,
+    place: &mut azos_topology::Place<'static>,
 ) -> (azos_topology::signed::Candidate, &'static [u8], usize, Option<u64>) {
     use azos_topology::signed::{Candidate, SignedFile, SignedFiles, SignedRefusal};
     use azos_topology::TryInitError;
@@ -425,7 +428,7 @@ fn signed_candidate(
     #[cfg_attr(not(feature = "pkg-boot-apply"), allow(unused_mut))]
     let mut outcome = azos_topology::try_init_with(
         |t| {
-            counter = azos_topology::signed::fill_signed(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx)?;
+            counter = azos_topology::signed::fill_signed_at(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx, place)?;
             check_boot_volume(t)?;
             azos_topology::signed::check_tree(files.caps, super::dt_source::in_use())?;
             #[cfg(feature = "pkg-boot-apply")]
@@ -447,7 +450,7 @@ fn signed_candidate(
     if let Some(s) = if refused { staged.take() } else { None } {
         outcome = azos_topology::try_init_with(
             |t| {
-                counter = azos_topology::signed::fill_signed(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx)?;
+                counter = azos_topology::signed::fill_signed_at(t, &files, &azos_topology::TRUSTED_PUBKEY, ctx, place)?;
                 check_boot_volume(t)?;
                 azos_topology::signed::check_tree(files.caps, super::dt_source::in_use())
             },

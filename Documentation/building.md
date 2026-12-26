@@ -218,7 +218,9 @@ IORT gives the SMMUv3 nodes and each host bridge's `iommu-map` and `msi-map`. Th
 kernel keeps one parser. AML is never run: `/chosen/azos,missing` names what
 only AML describes, and `/chosen/azos,described-by` marks such a tree. Each
 table's length and checksum are checked, a device window over RAM is refused,
-and a table that is damaged or unclear refuses the boot by name.
+and a table that is damaged or unclear refuses the boot by name. A `TPM2` table
+does not: sound or damaged, `azos,missing` has `tpm`, and the kernel takes the
+TPM for one that does not work ([security.md](security.md), "TPM").
 
 On riscv64, `RV_EFI_ENTRY` stages `rv-efi-esp/EFI/BOOT/BOOTRISCV64.EFI`
 (`arch/uefi/boot/riscv64.rs`). It differs from the aarch64 one where the ISA

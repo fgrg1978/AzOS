@@ -74,9 +74,7 @@ fn wake_keys_follow_the_freezer() {
 /// The sources are kept with their holder, root, grant and period.
 #[test]
 fn wake_sources_are_kept() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_SUSPEND_FREEZER=y");
     let (t, r) = parsed(&format!("{WATCH}[activity.tick]\ntask = \"LOG.ELF\"\ntrigger = \"timer\"\nperiod_ms = 60000\nwakes = true\n"));
     assert_eq!(r, Ok(()));
     let w = t.wakes();
@@ -92,9 +90,7 @@ fn wake_sources_are_kept() {
 /// **Canary** `wake-closure-canary`: the display driver is left out, red.
 #[test]
 fn wake_closure_follows_the_calls() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_SUSPEND_FREEZER=y");
     let (t, r) = parsed(WATCH);
     assert_eq!(r, Ok(()));
     let set = t.wake_set(&t.wakes()[0]).expect("the rows exist");
@@ -106,9 +102,7 @@ fn wake_closure_follows_the_calls() {
 /// **Canary** `wake-open-canary`: the open closure is admitted, red.
 #[test]
 fn open_wake_set_is_refused() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_SUSPEND_FREEZER=y");
     let closed = WATCH.replace("[task.UI.ELF]\n", "[task.UI.ELF]\nwake_closure = [\"UI.ELF\", \"COMP.ELF\", \"DISP.ELF\"]\n");
     let (t, r) = parsed(&closed);
     assert_eq!(r, Ok(()));
@@ -122,9 +116,7 @@ fn open_wake_set_is_refused() {
 /// A source or closure that names no row, or a closure without its root.
 #[test]
 fn a_wake_needs_its_rows() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_SUSPEND_FREEZER=y");
     let bad = Err(AdmissionError::BadRow(RowKind::Wake));
     let (t, _) = parsed(&format!("[task.A.ELF]\ncaps = [ {{ {IRQ}, thaws = \"NOPE.ELF\" }} ]\n"));
     assert_eq!(t.admission_check(), bad);
@@ -138,9 +130,7 @@ fn a_wake_needs_its_rows() {
 /// same sources and sets.
 #[test]
 fn wake_sets_round_trip() {
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_SUSPEND_FREEZER=y");
     let (t, r) = parsed(&format!("{WATCH}[activity.tick]\ntask = \"LOG.ELF\"\ntrigger = \"timer\"\nperiod_ms = 60000\nwakes = true\n"));
     assert_eq!(r, Ok(()));
     let mut caps = String::new();

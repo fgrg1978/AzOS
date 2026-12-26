@@ -13,15 +13,16 @@ use azos_topology::{default_minimal, parse_caps, Topology};
 /// fronts, not a server of any).
 ///
 /// **Canary.** Give the row `READ` on `endpoint.decisions`: the lend
-/// assertion goes red. With `MCP_BRIDGE` off the test checks only that no
-/// row exists.
+/// assertion goes red. With `MCP_BRIDGE` off the test checks that no row
+/// exists and says it skipped the rest.
 #[test]
 fn the_bridge_row_calls_decisions_and_reads_its_two_secrets() {
     let t = default_minimal();
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_MCPD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::MCP_BRIDGE_ROW, "a row exactly when Kconfig MCP_BRIDGE");
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::MCP_BRIDGE_ROW, "CONFIG_MCP_BRIDGE=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     assert_eq!(caps.len(), 5, "decisions, entropy, linkkey, the inspect view and the network");
     assert!(t.row_lends(row, b"decisions"), "the lend right on decisions");
@@ -50,7 +51,8 @@ fn the_ssh_row_reads_entropy_and_the_keystore_writes_the_volume_and_starts_only_
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_SSHD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::SSHD_ROW, "a row exactly when Kconfig SSHD");
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::SSHD_ROW, "CONFIG_SSHD=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     let coreutil = azos_limits::SSHD_COREUTIL_EXEC;
     let commands: Vec<_> = azos_topology::builder::COMMANDS.iter().filter(|c| c.carried && (c.for_logins || coreutil)).map(|c| c.image).collect();
@@ -117,6 +119,27 @@ fn the_device_view_goes_to_the_installer_and_the_rpc_server_only() {
     assert_eq!(got, expect);
     for r in t.tasks() {
         for c in t.caps_of(r).iter().filter(|c| c.target.as_bytes() == b"inspect.device") {
+            assert_eq!((c.kind, c.perms, c.transfer), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), false));
+        }
+    }
+}
+
+/// The view that names the USB devices goes to the rows that ask an administrator about one, the terminal server and the SSH
+/// server, each only where it asks, and to no other row: read-only, not to be passed on.
+///
+/// **Canary.** `INSPECT_USB_CAP` for `INSPECT_LOGINS_CAP` in `LOGIND_CAPS`: red, naming `LOGIND.ELF`.
+#[test]
+fn usb_view_goes_to_who_asks() {
+    let t = default_minimal();
+    let held = |r: &azos_topology::TaskSpec<'_>| t.caps_of(r).iter().filter(|c| c.target.as_bytes() == b"inspect.usb").count();
+    for r in t.tasks() {
+        let asks = match r.name.as_bytes() {
+            b"TERMD.ELF" => azos_topology::builder::TERM_ASKS_USB,
+            b"SSHD.ELF" => azos_topology::builder::SSH_ASKS_USB,
+            _ => false,
+        };
+        assert_eq!(held(r), asks as usize, "{}", r.name.as_str());
+        for c in t.caps_of(r).iter().filter(|c| c.target.as_bytes() == b"inspect.usb") {
             assert_eq!((c.kind, c.perms, c.transfer), (CapKind::MemObj, CapPerms::READ.union(CapPerms::MAP), false));
         }
     }
@@ -245,10 +268,11 @@ fn the_login_service_row_and_the_terminal_servers_call() {
     }
     let logind = row(azos_topology::builder::TASK_LOGIND_IMAGE);
     assert_eq!(logind.is_some(), azos_topology::builder::LOGIND_ROW, "a row exactly when Kconfig CONSOLE_LOGIN");
-    let Some(l) = logind else {
+    if logind.is_none() {
         assert_eq!(termd.len(), 2 * usize::from(azos_limits::USERSPACE_TERMD), "no login service, no call to it");
-        return;
-    };
+    }
+    host_needs!(azos_topology::builder::LOGIND_ROW, "CONFIG_CONSOLE_LOGIN=y");
+    let l = logind.expect("the row the option adds");
     assert_eq!(termd[1], (CapPerms::WRITE, "endpoint.login".to_string()), "and calls the login service second");
     assert!(l.start);
     assert_eq!(t.restart_of(b"LOGIND.ELF"), azos_topology::RestartPolicy::OnFailure);
@@ -406,7 +430,8 @@ fn the_vmmd_row_grants_an_endpoint_for_every_vcpu_it_can_serve() {
     let t = default_minimal();
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_VMMD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::VMMD_ROW);
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::VMMD_ROW, "CONFIG_VIRT_HOSTED=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     let vcpus = (azos_limits::HV_MAX_VCPUS as usize).min(azos_topology::builder::VMMD_VCPUS_MAX);
     assert_eq!(caps.len(), 1 + vcpus + 2, "vm.0, a vCPU each, the VmCtl endpoint it serves, the disk tree");
@@ -434,14 +459,7 @@ fn the_vmmd_row_grants_an_endpoint_for_every_vcpu_it_can_serve() {
 fn the_example_guest_is_declared_only_under_its_kconfig() {
     let t = default_minimal();
     assert_eq!(t.guests().len(), azos_topology::builder::EXAMPLE_GUEST_ROW as usize);
-    // Off (the default build): no guest at all. The test has teeth in both
-    // builds; the declared row is checked with the Kconfig on: expand
-    // config/defconfigs/robot-sbc-riscv64-dev+qemu+linux+hv-host+hv-example-guest.config into a file and run the tests
-    // with KCONFIG_CONFIG=<that file>.
-    if !azos_topology::builder::EXAMPLE_GUEST_ROW {
-        assert!(t.guests().is_empty(), "no HV_EXAMPLE_GUEST: the built-in topology declares no guest");
-        return;
-    }
+    host_needs!(azos_topology::builder::EXAMPLE_GUEST_ROW, "CONFIG_VIRT_HOSTED=y+CONFIG_HV_EXAMPLE_GUEST=y");
     let g = t.guests().first().expect("HV_EXAMPLE_GUEST: the built-in topology declares the example guest");
     assert_eq!(g.name.as_bytes(), b"azos");
     assert_eq!((g.cpus, g.mem_mib), (1, azos_limits::HV_EXAMPLE_GUEST_MEM_MIB as u32));

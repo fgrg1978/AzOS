@@ -1757,6 +1757,17 @@ mod host {
 
 #[cfg(all(feature = "usb-host", feature = "inspect"))]
 static TREE: azos_sync::SpinLock<Option<azos_usb::listing::Ids>> = azos_sync::SpinLock::new(None);
+/// The nodes of the view `inspect.usb`. None when no row declares it.
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
+static NAMES: azos_sync::SpinLock<Option<azos_usb::listing::NameIds>> = azos_sync::SpinLock::new(None);
+
+/// Build the view `inspect.usb` under `parent` (`inspect_views::install_views`).
+#[cfg(all(feature = "usb-host", feature = "inspect"))]
+pub(crate) fn names_build(b: &mut azos_inspect::Builder<'_, '_>, parent: azos_inspect::NodeId) -> Result<(), azos_inspect::Error> {
+    let ids = azos_usb::listing::build_names(b, parent, controller_runs)?;
+    *NAMES.lock_irqsave() = Some(ids);
+    Ok(())
+}
 
 /// No controller driver in this build.
 #[cfg(all(feature = "usb-host", feature = "inspect", not(feature = "usb-hc")))]
@@ -1775,17 +1786,22 @@ pub(crate) fn inspect_build(
     Ok(())
 }
 
-/// Rewrite the `usb` values from the lister's rows. Values that were not published.
+/// Rewrite the `usb` values from the lister's rows, the view's also where the public subtree did not fit. Values that were not published.
 #[cfg(all(feature = "usb-host", feature = "inspect"))]
 pub(crate) fn inspect_refresh(w: &azos_inspect::Writer<'_>) -> u32 {
     if canary!("usb-refresh-tail-guard") && REFRESH_CANARY_ARMED.load(core::sync::atomic::Ordering::Relaxed) {
         return inspect_refresh_tail_guard(w);
     }
     let g = TREE.lock_irqsave();
-    let Some(ids) = g.as_ref() else { return 0 };
+    let names = NAMES.lock_irqsave();
     // A local, not a tail temporary. In edition 2021 that drops after `g` and restores the masked state, leaving interrupts off.
     let lister = LISTER.lock_irqsave();
-    azos_usb::listing::refresh(w, ids, &lister)
+    let public = g.as_ref().map_or(0, |ids| azos_usb::listing::refresh(w, ids, &lister));
+    let own = match (names.as_ref(), super::inspect_views::usb_writer()) {
+        (Some(ids), Some(v)) => azos_usb::listing::refresh_names(v, ids, &lister),
+        _ => 0,
+    };
+    public + own
 }
 
 /// Set only around the ktest's own refresh, under inspect's `STATE` mutex, so

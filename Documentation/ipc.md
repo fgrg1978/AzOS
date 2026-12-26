@@ -913,8 +913,9 @@ falls behind reads one event. The deadline is converted to the monotonic clock
 when the timer is bound. A step of the wall clock converts it again for a `REAL`
 timer, which keeps its wall-clock deadline; bound with
 `PORT_TIMER_F_CANCEL_ON_STEP` it ends instead with one
-`PORT_EVENT_TIMER_CANCELLED` event (code 0) and is gone until a new bind. A
-timer on `MONO` is not affected by a step. A slew moves no deadline.
+`PORT_EVENT_TIMER_CANCELLED` event (code 0) and is gone until a new bind. A step
+made while the bind runs counts too: the bind reads the clocks again once the
+timer is armed (`port_arm_timer_on`). A timer on `MONO` is not affected by a step. A slew moves no deadline.
 A `BOOT` timer's deadline is converted when it is bound.
 
 Events from rings are edge-triggered and coalesced: one event stands for at

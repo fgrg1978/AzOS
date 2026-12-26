@@ -506,7 +506,11 @@ fn try_backend_ro_stream_open(backend: &'static dyn FileSystem, sub: &[u8], flag
     let (size, is_dir, cookie) = backend.stat_brief(&key).ok()?;
     crate::census::add(crate::census::STAT, t_stat, crate::census::now());
     if is_dir && !cfg!(feature = "dir-opens-as-file-canary") { return None; }
-    let handle = backend.read_handle(cookie);
+    // Looked at twice: a handle made after the file went would name the next owner of its cluster. 0 names nothing.
+    let handle = match backend.read_handle(cookie) {
+        h if h != 0 && backend.stat_brief(&key) != Ok((size, is_dir, cookie)) => 0,
+        h => h,
+    };
     let t_inode = crate::census::now();
     let backing = InodeBacking {
         fs: Some(backend), dirty: false, key, streaming: true, size, ro_stream: true, handle,

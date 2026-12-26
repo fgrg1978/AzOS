@@ -196,6 +196,16 @@ fn with_anchor() {
     slots::ota_load_held_floors();
 }
 
+/// Another update asks for slot B when a file whose name begins like this is next looked for, and what it is told.
+static CLAIM_AT: Mutex<(Option<&'static [u8]>, Option<Result<(), RecvRefusal>>)> = Mutex::new((None, None));
+
+/// What another update is told that asks for slot B while `f` looks for the file `at`.
+fn claimed_during(at: &'static [u8], f: impl FnOnce()) -> Option<Result<(), RecvRefusal>> {
+    *CLAIM_AT.lock().unwrap() = (Some(at), None);
+    f();
+    std::mem::replace(&mut *CLAIM_AT.lock().unwrap(), (None, None)).1
+}
+
 static FILES: TmpFs = TmpFs::new(false);
 /// Its keys are names, as those of the file systems a machine boots from.
 struct Volume;
@@ -217,6 +227,11 @@ impl FileSystem for Volume {
         }
     }
     fn key_for(&self, name: &[u8]) -> Option<InodeKey> {
+        let mut asked = CLAIM_AT.lock().unwrap();
+        if asked.0.is_some_and(|at| name.starts_with(at)) {
+            *asked = (None, Some(slots::claim_slot(SLOT_B).map(drop)));
+        }
+        drop(asked);
         FILES.key_for(name)?;
         let mut key = InodeKey { bytes: [0; vfs::INODE_KEY_LEN] };
         key.bytes[..name.len()].copy_from_slice(name);
@@ -290,6 +305,11 @@ fn reset() -> MutexGuard<'static, ()> {
     guard
 }
 
+/// The record side of an install, for a caller whose guard passed before what the test changed.
+fn commit_install(target: u8, fw_version: u32, authenticated: Option<u32>, size: u32, crc: u32) -> Result<(), RecvRefusal> {
+    slots::ota_commit_kernel_install(slots::claim_slot(target)?, fw_version, authenticated, size, crc)
+}
+
 #[test]
 fn module_floor_requires_durable_record() {
     for fault in [Fault::Write, Fault::Close, Fault::Sync, Fault::StaleRecord] {
@@ -326,7 +346,7 @@ fn failed_writes_keep_mark_slot() {
         let _guard = reset();
         FAULT.store(fault as u8, SeqCst);
         assert_eq!(
-            slots::ota_commit_kernel_install(SLOT_B, 2, Some(2), 10, 20),
+            commit_install(SLOT_B, 2, Some(2), 10, 20),
             Err(RecvRefusal::Storage)
         );
         assert_eq!(slots::ota_active_slot(), SLOT_A);
@@ -369,7 +389,7 @@ fn unrecorded_tick_keeps_install_target() {
     slots::ota_set_loader_slot(Some(SLOT_B));
     FAULT.store(Fault::Close as u8, SeqCst);
     assert!(!slots::ota_boot_validate().recorded);
-    assert_eq!(slots::ota_inactive_slot(), SLOT_A);
+    assert_eq!(slots::ota_active_slot(), SLOT_B);
 }
 
 #[test]
@@ -494,7 +514,7 @@ fn first_boot_unconfirmed_updates() {
     assert_eq!(exhausted.meta.active_slot, SLOT_A);
     assert_eq!(exhausted.meta.good, 0);
     assert_eq!(slots::ota_boot_validate().outcome, BootValidateOutcome::Exhausted, "no loop: the count stays spent");
-    assert_eq!(slots::ota_recv_guard(), Ok(()), "safe mode is the way out: an install is accepted");
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B), "safe mode is the way out: an install is accepted");
 }
 
 #[test]
@@ -509,7 +529,7 @@ fn trial_without_fallback_replaceable() {
     let spent = slots::ota_boot_validate();
     assert_eq!(spent.outcome, BootValidateOutcome::FallbackMissing);
     assert_eq!((spent.meta.active_slot, spent.meta.last_good), (SLOT_B, SLOT_A));
-    assert_eq!(slots::ota_recv_guard(), Ok(()), "the trial protects no image");
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_A), "the trial protects no image");
     slots::fs_replace_file(OTA_SLOT_A_PATH, b"factory image").unwrap();
     assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::TrialPending), "with an image to return to the trial stays protected");
 }
@@ -628,10 +648,66 @@ fn failure_spares_a_later_install() {
     let _guard = reset();
     slots::ota_boot_validate();
     assert!(slots::ota_mark_boot_good(None).confirmed());
-    slots::ota_commit_kernel_install(SLOT_B, 2, Some(2), 10, 20).unwrap();
+    commit_install(SLOT_B, 2, Some(2), 10, 20).unwrap();
     let installed = slots::ota_read_boot_meta();
     assert!(slots::ota_fail_boot());
     assert_eq!(slots::ota_read_boot_meta(), installed, "the image just installed has not failed");
+}
+
+/// No install goes to the slot that runs. The record names it inactive after an install and before the restart, and a
+/// rollback then makes that record look settled: an image made ready for it in between is refused at both steps.
+/// **Mutants** `install-target-unasked`, `install-commit-target-unasked`: red.
+#[test]
+fn install_spares_running_slot() {
+    let _guard = reset();
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"known good").unwrap();
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B));
+    commit_install(SLOT_B, 2, Some(2), 10, 20).unwrap();
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::RecordNotRunning), "the record's inactive slot is the one running");
+
+    slots::ota_choose_next_slot(SLOT_A).unwrap();
+    let back = slots::ota_read_boot_meta();
+    assert_eq!((back.active_slot, back.last_good), (SLOT_A, SLOT_A));
+    assert_eq!(slots::ota_install_guard(SLOT_A, Some(3), 10, 20).map(drop), Err(RecvRefusal::NotInactive));
+    assert_eq!(commit_install(SLOT_A, 3, Some(3), 10, 20), Err(RecvRefusal::NotInactive));
+    assert_eq!(slots::ota_read_boot_meta(), back);
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B), "the next push goes to the other one");
+    assert_eq!(slots::ota_install_guard(SLOT_B, Some(3), 10, 20).map(drop), Ok(()));
+}
+
+/// A kernel install and a system switch never write the slot at once, whichever begins first, and a refused or finished one
+/// leaves it free. The install owns it before it reads the record, and until it wrote it.
+/// **Mutants** `install-slot-unclaimed`, `install-claims-late`, `install-commit-unclaimed`: red.
+#[test]
+fn install_and_switch_exclude() {
+    let _guard = reset();
+    let busy = Some(slots::UpdateError::Busy);
+    assert_eq!(slots::ota_install_guard(SLOT_A, Some(9), 10, 20).map(drop), Err(RecvRefusal::NotInactive));
+    let held = slots::ota_install_guard(SLOT_B, Some(9), 10, 20).ok();
+    assert!(held.is_some(), "a refused install kept the slot");
+    assert_eq!(slots::ota_update_switch(0).err(), busy, "the install came first");
+    drop(held);
+    assert_ne!(slots::ota_update_switch(0).err(), busy);
+
+    let second = Some(Err(RecvRefusal::Busy));
+    assert_eq!(claimed_during(b"PKG/SYS_B", || { let _ = slots::ota_update_switch(0); }), second, "the switch came first");
+    assert_eq!(claimed_during(b"KERN_A.BIN", || drop(slots::ota_install_guard(SLOT_B, Some(9), 10, 20))), second);
+    assert_eq!(claimed_during(b"KERN_A.BIN", || commit_install(SLOT_B, 9, Some(9), 10, 20).unwrap()), second);
+    assert_ne!(slots::ota_update_switch(0).err(), busy, "a finished install kept the slot");
+}
+
+/// The system switch goes by the same slot: a failed trial whose record already names the way back still runs its own.
+/// **Mutant** `switch-running-unasked`: red.
+#[test]
+fn switch_spares_running_slot() {
+    let _guard = reset();
+    slots::fs_replace_file(OTA_SLOT_A_PATH, b"known good").unwrap();
+    trial_on_b();
+    assert!(slots::ota_fail_boot() && !slots::ota_boot_unconfirmed());
+    slots::ota_choose_next_slot(SLOT_A).unwrap();
+    assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::RecordNotRunning));
+    let refused = update::SwitchError::Refused(update::Refusal::NotInactive);
+    assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::Switch(refused)));
 }
 
 /// A confirmed boot of slot A with raised floors.
@@ -767,17 +843,17 @@ fn floor_loss_follows_the_policy() {
     use floor::OnLoss;
     for (on, recorded, refused) in [(OnLoss::GoOn, false, false), (OnLoss::Record, true, false), (OnLoss::AskPerson, true, true), (OnLoss::RefuseUpdates, true, true), (OnLoss::Halt, true, true)] {
         let _guard = reset();
-        assert_eq!(slots::ota_recv_guard(), Ok(()), "{on:?}: taken before the loss");
+        assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B), "{on:?}: taken before the loss");
         assert_eq!(on.apply(), recorded, "{on:?}");
         let when = |refused: bool| if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(()) };
         let none = refused && on != OnLoss::AskPerson;
-        assert_eq!(slots::ota_recv_guard(), when(none), "{on:?}");
+        assert_eq!(slots::ota_recv_guard().map(drop), when(none), "{on:?}");
         let switch = slots::ota_update_switch(0).err();
         assert_eq!(switch == Some(slots::UpdateError::FloorUnknown), none, "{on:?}: {switch:?}");
         let before = slots::ota_read_boot_meta().active_slot;
-        assert_eq!(slots::ota_install_guard(Some(9), 10, 20), when(refused), "{on:?}");
-        assert_eq!(slots::ota_install_guard(None, 10, 20), when(refused), "{on:?}: nobody signed it");
-        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), when(refused), "{on:?}");
+        assert_eq!(slots::ota_install_guard(SLOT_B, Some(9), 10, 20).map(drop), when(refused), "{on:?}");
+        assert_eq!(slots::ota_install_guard(SLOT_B, None, 10, 20).map(drop), when(refused), "{on:?}: nobody signed it");
+        assert_eq!(commit_install(SLOT_B, 9, Some(9), 10, 20), when(refused), "{on:?}");
         assert_eq!(slots::ota_read_boot_meta().active_slot, if refused { before } else { SLOT_B }, "{on:?}");
     }
 }
@@ -812,14 +888,14 @@ fn one_yes_takes_one_update() {
     use floor::OnLoss::{AskPerson, Halt, Record, RefuseUpdates};
     let asks = |want: &[floor::Update], what: &str| assert_eq!(std::mem::take(&mut *ASKED.lock().unwrap()), want, "{what}");
     let refused = Err(RecvRefusal::FloorUnknown);
-    let guard = |version: u32, crc: u32| slots::ota_install_guard(Some(version), 10, crc);
+    let guard = |version: u32, crc: u32| slots::ota_install_guard(SLOT_B, Some(version), 10, crc).map(drop);
     let _guard = reset();
     ASKED.lock().unwrap().clear();
     floor::set_ask(|update| ASKED.lock().unwrap().push(*update));
     let nine = floor::Update::kernel(9, 10, 20);
     assert!(Record.apply() && guard(9, 20).is_ok() && !floor::person_agrees_to(&nine));
     assert!(AskPerson.apply());
-    assert_eq!((slots::ota_recv_guard(), slots::ota_install_guard(None, 10, 20)), (Ok(()), refused));
+    assert_eq!((slots::ota_recv_guard(), slots::ota_install_guard(SLOT_B, None, 10, 20).map(drop)), (Ok(SLOT_B), refused));
     asks(&[], "no signed update is there yet");
     assert_eq!(guard(9, 20), refused);
     asks(&[nine], "the version is what the signature says");
@@ -827,14 +903,14 @@ fn one_yes_takes_one_update() {
     assert!(floor::person_agrees_to(&nine));
     for (version, crc) in [(8, 20), (9, 21)] {
         assert_eq!(guard(version, crc), refused, "another update");
-        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(version), 10, crc), refused);
+        assert_eq!(commit_install(SLOT_B, 9, Some(version), 10, crc), refused);
         asks(&[floor::Update::kernel(version, 10, crc)], "it asks for itself");
     }
     let system = floor::Update { kind: floor::Kind::System, ..nine };
     assert!(floor::refuses(&system), "a system is no kernel");
     assert_eq!(guard(9, 20), Ok(()), "the yes stands until it is used");
     asks(&[], "it was answered");
-    assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 9, Some(9), 10, 20), Ok(()));
+    assert_eq!(commit_install(SLOT_B, 9, Some(9), 10, 20), Ok(()));
     assert!(floor::refuses(&nine), "the same update a second time");
 
     assert!(floor::person_agrees_to(&nine) && AskPerson.apply());
@@ -863,9 +939,9 @@ fn only_recovery_starts_without_floor() {
     assert!(Halt.apply() && floor::ends_boot(false) && floor::ends_boot(false));
     assert!(!floor::ends_boot(true), "the repair is made from there");
     let update = floor::Update::kernel(9, 10, 20);
-    assert_eq!(slots::ota_install_guard(Some(9), 10, 20), Err(RecvRefusal::FloorUnknown), "not before a yes");
+    assert_eq!(slots::ota_install_guard(SLOT_B, Some(9), 10, 20).map(drop), Err(RecvRefusal::FloorUnknown), "not before a yes");
     assert!(floor::person_agrees_to(&update));
-    assert_eq!(slots::ota_install_guard(Some(9), 10, 20), Ok(()));
+    assert_eq!(slots::ota_install_guard(SLOT_B, Some(9), 10, 20).map(drop), Ok(()));
     floor::allow_updates_for_test();
     assert!(RefuseUpdates.apply() && Halt.apply() && !floor::ends_boot(true));
     assert!(!floor::person_agrees_to(&update), "a machine whose TPM is gone");
@@ -1236,12 +1312,12 @@ fn own_kernel_refuses_installs() {
     assert!(slots::ota_mark_boot_good(None).confirmed());
     let before = slots::ota_read_boot_meta();
     assert_eq!(slots::ota_recv_guard(), Err(RecvRefusal::OwnKernel));
-    assert_eq!(slots::ota_commit_kernel_install(SLOT_B, 2, Some(2), 10, 20), Err(RecvRefusal::OwnKernel));
+    assert_eq!(commit_install(SLOT_B, 2, Some(2), 10, 20), Err(RecvRefusal::OwnKernel));
     let refused = update::SwitchError::Refused(update::Refusal::LoaderSlot);
     assert_eq!(slots::ota_update_switch(0).err(), Some(slots::UpdateError::Switch(refused)));
     assert_eq!(slots::ota_read_boot_meta(), before);
     slots::ota_set_boot_entry(slots::BootEntry::Loader);
-    assert_eq!(slots::ota_recv_guard(), Ok(()), "a loader that reads the slots boots what is installed");
+    assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B), "a loader that reads the slots boots what is installed");
 }
 
 fn raises() -> u32 {
@@ -1451,6 +1527,31 @@ fn old_record_keeps_held_floors() {
     assert_eq!((read.min_fw_version, read.mod_floor(b"ADC")), (8, Some(8)));
 }
 
+/// The module floors held for the boot-good mark reach the anchor in one extend, one the record already had with them, and
+/// an older BOOTMETA brings none down. A refused mark anchors nothing. One test: a granted mark holds for the process.
+/// **Mutants** `mod-floor-held-unanchored`, `mod-floor-anchored-one-by-one`: red.
+#[test]
+fn held_module_floors_reach_the_anchor() {
+    let _guard = reset();
+    with_anchor();
+    let old = volume();
+    let mut kept = slots::ota_read_boot_meta();
+    assert!(kept.raise_mod_floor(b"ADC", 9).is_ok());
+    slots::ota_write_boot_meta(&kept).unwrap();
+    assert!(slots::ota_admit_mod_floor(b"ADC", 9) && slots::ota_admit_mod_floor(b"IMU", 4));
+    let before = NV.lock().unwrap().unwrap();
+    assert_eq!(slots::ota_commit_mod_floors(false), slots::ModFloorsCommit { raised: 0, failed: false });
+    assert_eq!(*NV.lock().unwrap(), Some(before), "a refused mark reached the anchor");
+
+    assert_eq!(slots::ota_commit_mod_floors(true), slots::ModFloorsCommit { raised: 1, failed: false });
+    let made_over = read(OTA_FLOOR_PATHS[0], |f| f[4..36].to_vec()).expect("no floor file");
+    assert_eq!(made_over, before, "more than one extend");
+    put_back(&old[..3]);
+    slots::ota_load_held_floors();
+    let read = slots::ota_read_boot_meta();
+    assert_eq!((read.mod_floor(b"ADC"), read.mod_floor(b"IMU")), (Some(9), Some(4)));
+}
+
 /// The whole older volume, or one without the floor files, is refused until the signed recovery image repairs it.
 #[cfg(not(feature = "key-rotation"))]
 #[test]
@@ -1502,10 +1603,10 @@ fn updates_follow_updates() {
         let read = slots::ota_read_boot_meta();
         assert_eq!((read.min_fw_version, read.mod_floor(b"ADC")), (held, Some(held)));
         assert!(!floor::updates_refused());
-        assert_eq!(slots::ota_recv_guard(), Ok(()), "the next update is taken");
+        assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B), "the next update is taken");
         held = anchored(fw).min_fw_version;
         assert_eq!(held, fw);
-        assert_eq!(slots::ota_commit_kernel_install(SLOT_B, fw, Some(fw), 10, 20), Ok(()));
+        assert_eq!(commit_install(SLOT_B, fw, Some(fw), 10, 20), Ok(()));
     }
 }
 
@@ -1523,7 +1624,7 @@ fn frozen_anchor_takes_updates() {
         put_back(&old[..3]);
         updated();
         assert_eq!(slots::ota_read_boot_meta().min_fw_version, 5);
-        assert_eq!(slots::ota_recv_guard(), Ok(()));
+        assert_eq!(slots::ota_recv_guard(), Ok(SLOT_B));
     }
     assert_eq!(anchored(7).min_fw_version, 7, "BOOTMETA holds what the anchor did not take");
     OWNED.store(false, SeqCst);
@@ -1741,6 +1842,17 @@ fn boot_writers_wait_for_owner() {
         assert_eq!(after.min_fw_version, meta.min_fw_version, "{what}: the owner's floor is gone");
         assert!(wrote(&after), "{what}: {after:?}");
     }
+}
+
+/// Whoever asks for the slots waits for the record's writer and is told what it wrote, with the slot that runs beside it.
+/// **Mutant** `settled-slots-unowned`: red.
+#[test]
+fn slots_are_told_after_the_owner() {
+    let _guard = reset();
+    let mut meta = slots::ota_read_boot_meta();
+    meta.active_slot = SLOT_B;
+    let (told, running) = waits_for_owner(slots::ota_settled_slots, || slots::ota_write_boot_meta(&meta).unwrap());
+    assert_eq!((told.active_slot, running), (SLOT_B, Some(SLOT_A)));
 }
 
 /// A slot that failed secure boot is written once, and says nothing when the record has it.

@@ -461,6 +461,26 @@ fn dry_domain_waits_for_change() {
     assert!(b.wants_pass(), "a limit declared again forgets the dry pass");
 }
 
+/// Passes in ten seconds of polls for a Domain that sits at its mark with nothing to give: one for each aging, not one for each poll.
+#[test]
+fn dry_domain_pays_per_aging() {
+    const POLL: usize = azos_limits::MM_RECLAIM_POLL_MS as usize;
+    const AGING: u64 = azos_limits::MM_AGING_INTERVAL_MS as u64;
+    let b = budget(20, 5, 16, 17);
+    let mut passes = 0;
+    for now in (1..=10_000).step_by(POLL) {
+        if b.aging_due(now, AGING) {
+            b.note_aged(now);
+        }
+        if b.wants_pass() {
+            passes += 1;
+            b.note_dry();
+        }
+    }
+    let agings = 10_000u64.div_ceil(AGING.max(POLL as u64));
+    assert!((1..=agings).contains(&passes), "{passes} passes for {agings} agings");
+}
+
 /// A page whose mapping cannot be removed is passed over; the storm moves to
 /// the next one.
 #[test]

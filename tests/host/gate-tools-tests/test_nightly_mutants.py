@@ -99,6 +99,14 @@ class Check(Tree):
         self.assertEqual(rc, 1)
         self.assertIn("'gone: canary' names mutant gone", out)
 
+    def test_a_configuration_from_the_gate_row_is_red(self):
+        for call in ('KCONFIG_CONFIG="$cfg" host_job mutant_row "a: one" a-0', 'KCONFIG_CONFIG="$cfg" mutant_row "a: one" \\\n    a-0'):
+            self.put("tools/gate/rows/y.sh", "    " + call + "\n")
+            rc, out = self.check()
+            self.assertEqual((rc, out.count("a-0: its gate row sets KCONFIG_CONFIG")), (1, 1), out)
+        self.put("tools/gate/rows/y.sh", 'KCONFIG_CONFIG="$cfg" host_job other_row "b"\nhost_job mutant_row "a: one" a-0\n')
+        self.assertEqual(self.check()[0], 0)
+
 
 class Job(Tree):
     def test_every_mutant_without_a_row_is_caught(self):

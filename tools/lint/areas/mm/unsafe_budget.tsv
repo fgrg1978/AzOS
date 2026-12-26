@@ -11,5 +11,5 @@
 # its reason in the commit message.
 # crate	blocks	fns	impls	attrs	forbid	share
 crates/core/mm	155	46	18	9	0	36
-userspace/lib/ualloc	9	2	2	0	0	-
+userspace/lib/ualloc	8	2	2	0	0	-
 userspace/tests/mempress	3	0	0	1	0	-

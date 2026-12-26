@@ -652,6 +652,13 @@ pub fn ota_inactive_slot_pure(active: u8) -> u8 {
     if active == SLOT_A { SLOT_B } else { SLOT_A }
 }
 
+/// The slot an install may write: the inactive one, while the record names the slot that runs. Once it names the other, by
+/// an install or by a rollback before the restart, the inactive slot is the one running, and there is none to write.
+#[must_use]
+pub fn ota_free_slot_pure(active: u8, running: Option<u8>) -> Option<u8> {
+    (running == Some(active)).then(|| ota_inactive_slot_pure(active))
+}
+
 /// Unconfirmed boots of one slot before rollback, or safe mode when there is nothing to roll back to.
 /// Shared with the recovery boot-loop threshold so the two agree on which boot is exhausted.
 pub const OTA_DEFAULT_MAX_BOOT_ATTEMPTS: u32 = 3;
@@ -967,11 +974,15 @@ pub enum RecvRefusal {
     Storage,
     /// There is no boot record to go by ([`MetaLoss`]).
     NoRecord,
+    /// The image was made ready for a slot that is not the one to write now: the record moved in between.
+    NotInactive,
+    /// Another install or a system update is writing the slot.
+    Busy,
     /// The hardware floor is lost and this build then takes no update (`floor::OnLoss`), or none before a person's yes.
     FloorUnknown,
 }
 
-/// May the kernel-only receive replace the inactive slot? Same guards as the system switch, except floors. Safe mode
+/// The slot the kernel-only receive may replace ([`ota_free_slot_pure`]). Same guards as the system switch, except floors. Safe mode
 /// never confirms, so that is not a reason to refuse. `fallback_present`: the inactive slot, `last_good`, still holds an
 /// image; a trial with nothing to fall back to protects nothing, and the install is the way out.
 pub fn ota_recv_allowed_pure(
@@ -980,23 +991,21 @@ pub fn ota_recv_allowed_pure(
     max_attempts: u32,
     running: Option<u8>,
     fallback_present: bool,
-) -> Result<(), RecvRefusal> {
+) -> Result<u8, RecvRefusal> {
     if cfg!(feature = "update-canary-recv-guards") {
-        return Ok(());
+        return Ok(ota_inactive_slot_pure(meta.active_slot));
     }
     if meta.refused {
         return Err(RecvRefusal::NoRecord);
     }
-    if running != Some(meta.active_slot) {
-        return Err(RecvRefusal::RecordNotRunning);
-    }
+    let free = ota_free_slot_pure(meta.active_slot, running).ok_or(RecvRefusal::RecordNotRunning)?;
     if meta.active_slot != meta.last_good && fallback_present {
         return Err(RecvRefusal::TrialPending);
     }
     if boot_unconfirmed && !ota_boot_exhausted(meta, max_attempts) {
         return Err(RecvRefusal::BootUnconfirmed);
     }
-    Ok(())
+    Ok(free)
 }
 
 /// What a boot's slot attestation says about the record.

@@ -34,6 +34,7 @@
 //! | `trace-readers` | a trace grant (`kind = "log"`) that reads past the holder's own Domain, the whole machine's (`trace`) or another row's (`trace.<ROW>`), by any row but the tracing tool: a reader of a trace sees each task's syscalls with their arguments |
 //! | `ssh-row-starts-no-shell` | a grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF`: those images hold rights the server's users do not have, and the kernel asks who came in only of what the server starts itself |
 //! | `root-directory-named-rows` | a grant on `/` by any row but the ones named here, each with its reason: every other program reads its own directories and what it is lent |
+//! | `usb-names-named-rows` | a grant on the view that names the USB devices (`MemObj inspect.usb`) by any row but the terminal server, the login service and the SSH server, which ask an administrator about a device: the maker, the product and the numbers of what a person plugs in say who that person is |
 //!
 //! An exception lives in this table, in the kernel image. A topology file cannot add one. It excuses those grants of that holder from that rule only.
 //! A role (`auditor = true`) is the topology's word. A package row takes it only under a signer the owner certified, before this table. A row cannot vouch for itself.
@@ -529,6 +530,15 @@ fn ssh_row_starts_a_shell(_: &Env, _t: &Topology<'_>, row: &TaskSpec<'_>, c: &Ca
     row.name.as_bytes() == crate::builder::TASK_SSHD_IMAGE && c.kind == CapKind::Node && NOT_OVER_SSH.contains(&c.target.as_bytes())
 }
 
+/// The view that names the USB devices.
+fn usb_names_held(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
+    c.kind == CapKind::MemObj && c.target.as_str() == "inspect.usb" && !cfg!(feature = "usb-names-any-row-canary")
+}
+
+const fn asks_about_usb(row: &'static str, reason: &'static str) -> Exception {
+    Exception { holder: Holder::Row(row), permits: &[Permit { kind: CapKind::MemObj, target: "inspect.usb" }], reason }
+}
+
 /// The root directory, however many slashes spell it.
 fn root_directory_held(_: &Env, _t: &Topology<'_>, _row: &TaskSpec<'_>, c: &CapSpec<'_>) -> bool {
     let path = c.target.as_bytes();
@@ -545,8 +555,10 @@ const ROOT_ROWS: &[Exception] = &[
     holds_the_root("SH.ELF", "the shell opens every path a person types, and lends from it"),
     holds_the_root("COREUTIL.ELF", "its commands take folders of two volumes, and / itself, by name"),
     holds_the_root("TOOLBOX.ELF", "ls lists any folder a person names, / among them"),
-    holds_the_root("CAT.ELF", "it opens the files its arguments name"),
-    holds_the_root("UUTILS.ELF", "its cat opens the files its arguments name"),
+    #[cfg(feature = "uutils-root-canary")]
+    holds_the_root("CAT.ELF", "the canary that gives it back the root it was lent"),
+    #[cfg(feature = "uutils-root-canary")]
+    holds_the_root("UUTILS.ELF", "the canary that gives it back the root it was lent"),
     holds_the_root("RG.ELF", "it searches beneath any folder a person names"),
     holds_the_root("FD.ELF", "it searches beneath any folder a person names"),
     holds_the_root("KIBI.ELF", "the editor opens the file its argument names"),
@@ -599,7 +611,7 @@ const ACTUATION_ROWS: &[Exception] = &[
 
 /// The rules, in the order they are checked. The index is what a decision
 /// record names.
-pub const RULES: [Rule; 29] = [
+pub const RULES: [Rule; 30] = [
     Rule {
         id: "actuation-outside-actuation-row",
         text: "no ring-3 row holds a motor, a PWM or GPIO write grant, or the buzzer, unless the row is an actuation row",
@@ -1014,6 +1026,19 @@ pub const RULES: [Rule; 29] = [
         always: true,
         exceptions: ROOT_ROWS,
         breaks: root_directory_held,
+        table_breaks: None,
+        row_breaks: None,
+    },
+    Rule {
+        id: "usb-names-named-rows",
+        text: "no row but the terminal server, the login service and the SSH server holds inspect.usb, which says the maker, the product and the numbers of every USB device",
+        always: true,
+        exceptions: &[
+            asks_about_usb("TERMD.ELF", "its prompt asks an administrator about a device that waits"),
+            asks_about_usb("LOGIND.ELF", "it takes the administrator's answer about that device"),
+            asks_about_usb("SSHD.ELF", "an administrator may answer over SSH (Kconfig SSHD_USB_APPROVE)"),
+        ],
+        breaks: usb_names_held,
         table_breaks: None,
         row_breaks: None,
     },

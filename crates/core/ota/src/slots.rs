@@ -20,11 +20,6 @@ pub static CFG_OTA_BOOT_COUNT: AtomicU32 = AtomicU32::new(0);
 pub static CFG_OTA_MAX_BOOT_ATTEMPTS: AtomicU32 =
     AtomicU32::new(OTA_DEFAULT_MAX_BOOT_ATTEMPTS);
 
-/// Slot a new image is written to.
-pub fn ota_inactive_slot() -> u8 {
-    pure::ota_inactive_slot_pure(CFG_OTA_ACTIVE_SLOT.load(Ordering::Acquire) as u8)
-}
-
 /// VFS path of `slot`. An unknown index is slot A.
 #[must_use]
 pub fn ota_slot_path(slot: u8) -> &'static [u8] {
@@ -285,17 +280,23 @@ fn lift_held_floors(meta: &mut BootMeta) -> bool {
     held.is_ok()
 }
 
-/// Have the anchor vouch for a floor this boot verified, never for what BOOTMETA says: a forged volume must not pin them.
-/// With BOOTMETA owned. A failure leaves BOOTMETA's floor alone until the next raise of that name.
+/// [`anchor_floors`] of one floor.
 fn anchor_floor(name: &[u8], to: u32) {
+    anchor_floors(|raise| raise(name, to));
+}
+
+/// Have the anchor vouch, in one extend, for the floors `each` gives: ones this boot verified, never what BOOTMETA says,
+/// since a forged volume must not pin them. With BOOTMETA owned. A failure leaves BOOTMETA's floors alone until the next raise.
+fn anchor_floors(each: impl FnOnce(&mut dyn FnMut(&[u8], u32))) {
     let Ok(Some(mut set)) = *HELD_FLOORS.lock() else { return };
-    match set.raise(name, to) {
-        Some(false) => {}
-        Some(true) => {
-            commit_held_floors(&set);
-        }
+    let mut rose = false;
+    each(&mut |name, to| match set.raise(name, to) {
+        Some(up) => rose |= up,
         None => azos_records::kerr!("[OTA] FLOORS.A/.B have no room for {}: BOOTMETA's floor holds alone",
             core::str::from_utf8(name).unwrap_or("?")),
+    });
+    if rose {
+        commit_held_floors(&set);
     }
 }
 
@@ -590,7 +591,7 @@ pub struct ModFloorsCommit {
 }
 
 /// The boot-good mark was asked and `granted` says whether it was: a granted mark raises the held module floors in
-/// one BOOTMETA write.
+/// one BOOTMETA write, and the anchor vouches for them in one extend, for one BOOTMETA held already too.
 pub fn ota_commit_mod_floors(granted: bool) -> ModFloorsCommit {
     let held = MOD_GATE.acquire().on_boot_mark(granted);
     if held.iter().all(|f| f.name().is_empty()) {
@@ -600,6 +601,13 @@ pub fn ota_commit_mod_floors(granted: bool) -> ModFloorsCommit {
     let mut meta = ota_read_boot_meta();
     let (raised, full) = crate::pure::raise_held_mod_floors(&mut meta, &held);
     let wrote = (raised == 0 && !META_WRITE_PENDING.load(Ordering::Acquire)) || ota_write_boot_meta(&meta).is_ok();
+    if wrote {
+        anchor_floors(|raise| {
+            for f in held.iter().filter(|f| !f.name().is_empty() && meta.mod_floor(f.name()).is_some_and(|kept| kept >= f.epoch)) {
+                module_key(f.name(), |key| raise(key, f.epoch));
+            }
+        });
+    }
     ModFloorsCommit { raised: if wrote { raised } else { 0 }, failed: full || !wrote }
 }
 
@@ -716,6 +724,13 @@ pub fn running_slot() -> Option<u8> {
         SLOT_UNKNOWN => None,
         r => Some(r as u8),
     }
+}
+
+/// The record and the slot that runs, after whoever is changing the record: the installer asks once it said it is writing a
+/// set ([`update::stage`]), and [`ota_update_switch`] looks for that word before it writes the record.
+pub fn ota_settled_slots() -> (BootMeta, Option<u8>) {
+    let _own = ota_own_boot_meta();
+    (ota_read_boot_meta(), running_slot())
 }
 
 static RECOVERY_JUDGED: AtomicBool = AtomicBool::new(false);
@@ -865,7 +880,7 @@ fn fallback_usable() -> bool {
 }
 
 /// [`ota_recv_allowed_pure`] on `meta`, once the installed image has an entry that would boot it.
-fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<(), RecvRefusal> {
+fn recv_allowed(meta: &BootMeta, fallback: bool) -> Result<u8, RecvRefusal> {
     if install_never_runs() {
         return Err(RecvRefusal::OwnKernel);
     }
@@ -877,43 +892,61 @@ fn install_never_runs() -> bool {
     own_kernel() && !cfg!(feature = "update-canary-own-kernel-installs")
 }
 
-/// May a kernel-only receive replace the inactive slot (`ota_recv_allowed_pure`)? Before it writes, so it asks nobody.
-pub fn ota_recv_guard() -> Result<(), RecvRefusal> {
+/// The slot a kernel-only receive may replace now (`ota_recv_allowed_pure`). Before it writes, so it asks nobody.
+pub fn ota_recv_guard() -> Result<u8, RecvRefusal> {
     if floor::takes_none() {
         return Err(RecvRefusal::FloorUnknown);
     }
     recv_allowed_now()
 }
 
-/// [`ota_recv_guard`] for the image received, before it is promoted. `authenticated` as in [`ota_commit_kernel_install`]: an
+/// The one right to write `target`, for as long as it lives: no system update runs meanwhile, and it begins during none.
+pub struct SlotClaim {
+    target: u8,
+    _work: azos_sync::claim::ClaimGuard<'static, update::Work>,
+}
+
+pub(crate) fn claim_slot(target: u8) -> Result<SlotClaim, RecvRefusal> {
+    let work = UPDATE_WORK.try_acquire().ok_or(RecvRefusal::Busy)?;
+    Ok(SlotClaim { target, _work: work })
+}
+
+/// [`ota_recv_guard`] for the image received, before it is promoted to `target`. `authenticated` as in [`ota_commit_kernel_install`]: an
 /// image nobody signed is not taken while the hardware floor is lost, and no person is asked about it.
-pub fn ota_install_guard(authenticated: Option<u32>, image_size: u32, image_crc: u32) -> Result<(), RecvRefusal> {
-    recv_allowed_now()?;
+/// The slot is the caller's before the record is read, so that nothing it is judged by moves until the claim ends.
+pub fn ota_install_guard(target: u8, authenticated: Option<u32>, image_size: u32, image_crc: u32) -> Result<SlotClaim, RecvRefusal> {
+    let slot = claim_slot(target)?;
+    still_free(recv_allowed_now()?, target)?;
     let refused = match authenticated {
         Some(version) => floor::refuses_update(&floor::Update::kernel(version, image_size, image_crc)),
         None => floor::updates_refused(),
     };
-    if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(()) }
+    if refused { Err(RecvRefusal::FloorUnknown) } else { Ok(slot) }
 }
 
-fn recv_allowed_now() -> Result<(), RecvRefusal> {
+fn still_free(free: u8, target: u8) -> Result<(), RecvRefusal> {
+    if free == target { Ok(()) } else { Err(RecvRefusal::NotInactive) }
+}
+
+fn recv_allowed_now() -> Result<u8, RecvRefusal> {
     let fallback = fallback_usable();
     let _g = ota_own_boot_meta();
     recv_allowed(&ota_read_boot_meta(), fallback)
 }
 
-/// The record side of a kernel-only install: under the lock the confirmation takes, the guard is decided again on the record as it stands, and only then does it name `target` active ([`ota_kernel_install_pure`]).
+/// The record side of a kernel-only install: under the lock the confirmation takes, the guard is decided again on the record as it stands, and only then does it name the slot active ([`ota_kernel_install_pure`]). The claim ends with it.
 pub fn ota_commit_kernel_install(
-    target: u8,
+    slot: SlotClaim,
     fw_version: u32,
     authenticated: Option<u32>,
     image_size: u32,
     image_crc: u32,
 ) -> Result<(), RecvRefusal> {
+    let target = slot.target;
     let fallback = fallback_usable();
     let _g = ota_own_boot_meta();
     let mut meta = ota_read_boot_meta();
-    recv_allowed(&meta, fallback)?;
+    still_free(recv_allowed(&meta, fallback)?, target)?;
     let update = authenticated.map(|version| floor::Update::kernel(version, image_size, image_crc));
     if update.as_ref().map_or_else(floor::updates_refused, floor::refuses) {
         return Err(RecvRefusal::FloorUnknown);
@@ -1091,8 +1124,8 @@ fn ota_sig_path(slot: u8) -> &'static [u8] {
 
 /// Write the signature that arrived with a promoted kernel as `KERN_<slot>.SIG`. After the image, not before.
 /// A cut between the two leaves them mismatched, and the next boot brands the slot failed until another push.
-pub fn ota_write_sidecar(slot: u8, sig: &[u8]) -> Result<(), &'static str> {
-    fs_replace_file(ota_sig_path(slot), sig)
+pub fn ota_write_sidecar(slot: &SlotClaim, sig: &[u8]) -> Result<(), &'static str> {
+    fs_replace_file(ota_sig_path(slot.target), sig)
 }
 
 // Stage and switch share their numbers with the envelope's `OtaOp`.
@@ -1112,12 +1145,13 @@ pub enum UpdateError {
     Switch(update::SwitchError),
     /// There is no record to go by, or it was written and did not read back as written.
     Record,
+    /// Another update is writing the slot, a kernel install among them.
     Busy,
     /// This boot has not been confirmed yet ([`ota_mark_boot_good`] has not run): the system that is running has not proven itself, so it is not replaced, and the confirmation that is still to come would otherwise land on the slot just switched to.
     BootUnconfirmed,
 }
 
-/// Manifest buffers, about 3.6 KiB, in `.bss` rather than on the caller's stack. [`ota_update_switch`] holds the claim for the whole call.
+/// Manifest buffers, about 3.6 KiB, in `.bss` rather than on the caller's stack. Whoever writes a slot holds the claim: [`ota_update_switch`] for the whole call, a kernel install from its guard to its commit ([`SlotClaim`]).
 /// The volume I/O is long, so a second caller is refused instead of waited for, and no spinlock is held across it.
 static UPDATE_WORK: azos_sync::claim::Claim<update::Work> = azos_sync::claim::Claim::new(update::Work::new());
 
@@ -1145,7 +1179,8 @@ pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
     if snapshot.refused {
         return Err(UpdateError::Record);
     }
-    let slot = pure::ota_inactive_slot_pure(snapshot.active_slot);
+    let slot = pure::ota_free_slot_pure(snapshot.active_slot, running_slot())
+        .ok_or(UpdateError::Switch(update::SwitchError::Refused(update::Refusal::NotInactive)))?;
     let dev = update::Device {
         platform: Some(ota_current_platform()),
         meta: snapshot,
@@ -1164,6 +1199,9 @@ pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
     let mut meta = ota_read_boot_meta();
     ota_switch_pure(&mut meta, v.slot, &v.set())
         .map_err(|r| UpdateError::Switch(update::SwitchError::Refused(update::refusal_of(r))))?;
+    // The installer writes set directories from ring 3, where it cannot hold the claim above.
+    update::still_staged(&mut store, &v, &mut work)
+        .map_err(|r| UpdateError::Switch(update::SwitchError::Refused(r)))?;
     ota_commit_slot_choice(&meta).map_err(|_| UpdateError::Record)?;
     floor::taken(&floor::Update::system(v.fw_version, v.id));
     anchor_floor(b"min_issued", v.issued);
@@ -1174,8 +1212,8 @@ pub fn ota_update_switch(clock: u32) -> Result<update::Verified, UpdateError> {
 }
 
 /// Withdraw the signed set of `slot` (its marker), for an install that puts a kernel into the slot without one: the files left there are the previous system's, and nothing may treat them as a set. The record side is [`ota_kernel_install_pure`], which zeroes the slot's epoch.
-pub fn ota_unstage_slot(slot: u8) -> Result<(), update::IoErr> {
-    update::unstage(&mut crate::vfs_store::VfsStore::new(boot_volume()), slot)
+pub fn ota_unstage_slot(slot: &SlotClaim) -> Result<(), update::IoErr> {
+    update::unstage(&mut crate::vfs_store::VfsStore::new(boot_volume()), slot.target)
 }
 
 /// Early boot measures the live slot before mounting its overlay. The signature gate consumes that same measurement once, for the same slot.

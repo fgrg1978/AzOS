@@ -31,9 +31,7 @@ fn private_page_out(a: u32) -> (usize, usize) {
 /// **Mutant** `rt-entry-leaves-private-out`.
 #[test]
 fn rt_entry_restores_private_pages() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
@@ -51,9 +49,7 @@ fn rt_entry_restores_private_pages() {
 /// **Mutant** `rt-entry-lost-page-admitted`.
 #[test]
 fn rt_entry_refuses_lost_page() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);
@@ -75,9 +71,7 @@ fn rt_entry_refuses_lost_page() {
 /// **Mutant** `anon-take-ignores-pin`.
 #[test]
 fn begun_storm_spares_rt_pages() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     let a = fresh_tid();
     let _s = Scene::new(&[a]);

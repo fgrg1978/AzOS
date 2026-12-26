@@ -615,7 +615,8 @@ leaves the socket open. A move of the capability makes its receiver the owner
 in the same step. A process that has begun to exit gets no socket, and nothing
 new is admitted by its envelope, also when the kernel still runs an entry of its
 ring: its number can be given to another process later, and no socket carries it
-then.
+then. A socket whose move is undone after its sender ended is nobody's, and is
+closed.
 
 Both egress envelopes hold: a connect or a send leaves only if the envelope of
 the Domain that calls and the envelope of the socket's owner both admit the

@@ -37,6 +37,39 @@ fn refused_route_removes_binding() {
     azos_ipc::port::port_release_all(tid);
 }
 
+/// The seed was read, and before the bind its line was taken back: the bind is refused and the controller is never told of the line.
+///
+/// Mutant `line-routed-before-seed`: the line is routed, and stays open until the mint fails.
+#[test]
+fn line_stays_shut_without_its_seed() {
+    use azos_abi::cap::CapPerms;
+    use azos_caps::cap_store;
+    use azos_irq::fake::{self, Op};
+    let _g = serial();
+    fake::reset();
+    let tid = fresh_tid();
+    ipc_task_pool::shim_bind(tid, 51);
+    cap_store::reset(tid);
+    let port = port_for(tid);
+    let seed = || cap_store::grant::<azos_caps::cap::targets::Irq>(tid, CapPerms::READ, LINE).expect("cap table full").raw();
+    let bind = |seed| sys_irq_bind(tid, seed, LINE, port, 1, azos_abi::invoke::DEVICE_IRQ_CPU_ANY);
+    let routed = || fake::take_log().iter().any(|op| matches!(op, Op::Route(LINE, _)));
+
+    let gone = seed();
+    assert_eq!(cap_store::revoke_line(LINE), 1);
+    let _ = routed();
+    assert_eq!(bind(gone), azos_abi::error::Status::CapStale.to_syscall_ret());
+    assert!(!routed(), "the line was opened for a capability that is gone");
+    assert_eq!(irq_bindings_of(LINE), 0);
+
+    assert!(bind(seed()) > 0);
+    assert!(routed());
+    assert_eq!(irq_bindings_of(LINE), 1);
+    irq_unbind_all(&azos_irq::CHIP, tid);
+    azos_ipc::port::port_release_all(tid);
+    cap_store::reset(tid);
+}
+
 #[test]
 fn absent_binding_is_stale() {
     let _g = serial();

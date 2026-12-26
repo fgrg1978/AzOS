@@ -256,6 +256,12 @@ subdir-option-ignored-canary = []
 lend-seeded-dir-canary = []
 # Gate canary (syscall-tests `subdir_caps`): a directory is lent to a row that does not declare `receives_dir`.
 lend-without-row-optin-canary = []
+# Gate canary (syscall-tests `subdir_caps`): a tree minted on the root mints the root again.
+root-mint-minted-canary = []
+# Gate canary (syscall-tests `subdir_caps`): the root itself is minted with any classes, a change among them.
+root-mint-write-canary = []
+# Gate canary (syscall-tests `subdir_caps`): a minted root is lent on with the right to lend it again.
+root-lent-on-canary = []
 # Host canary (syscall-tests `fs_tree_caps`): the `*_beneath` defaults of `FileOps`
 # drop the root and serve a confined caller from `/`.
 beneath-default-open-canary = []

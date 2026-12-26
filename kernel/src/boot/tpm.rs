@@ -4,7 +4,7 @@
 //! [`random`] seeds the pool beside virtio-rng and the CPU instruction (`entropy.rs`, Kconfig `ENTROPY_TPM_SOURCE`). Measured boot (`measure.rs`) extends a PCR per stage through [`extend_stage`], in the order learned: kernel, DMA posture, configuration, topology. One `Rule::MeasuredBoot` record per extend.
 //! Kconfig `OTA_FLOOR_TPM_NV`: an NV index holds the epoch floor beside BOOTMETA's (`azos_ota::floor`). Kconfig `SEC_LOG_SEAL_TPM_NV`: an extend index holds the security-log seal anchor (`boot::seclog`). Those indexes, and the key set's floors, are owner-hierarchy indexes with an empty auth value, written only under a policy session over the TPM root's board PCRs (`KEYSTORE_TPM_NV_PCRS`, `azos_tpm::root::Binding`): the floors only where the loader extended PCR 4, the security log also on a weaker binding, recorded. Kconfig `KEYSTORE_TPM_NV`: a 32-byte NV index holds the secret the `tpm_nv` backend derives from ([`install_keystore_root`]; `azos_syscall::keys`).
 //! Kconfig `STOP_STATE_TPM`: an extend index vouches for the stop state on the medium ([`stop_anchor`]).
-//! x86_64: ACPI `TPM2`. Start method 6 is the PC-client TIS window; 7 is the CRB (`azos_tpm::crb`) at the control area, locality registers 0x40 below, buffers where the control area says; 2 and 8 are the CRB with an ACPI start, driven with `START` alone (`_DSM` needs AML). Windows come from the table and the control area (`_CRS` is AML). riscv64 and aarch64: the first `tcg,tpm_tis-spi` node. `reg` is the chip select, `spi-max-frequency` the clock, bus is Kconfig `TPM_SPI_BUS`. Bytes go through `Spi` (`azos_devif`).
+//! x86_64: ACPI `TPM2`. Start method 6 is the PC-client TIS window; 7 is the CRB (`azos_tpm::crb`) at the control area, locality registers 0x40 below, buffers where the control area says; 2 and 8 are the CRB with an ACPI start, driven with `START` alone (`_DSM` needs AML). Windows come from the table and the control area (`_CRS` is AML). riscv64 and aarch64: the device tree ([`probe`]); a tree made from ACPI tables only says that they name a TPM, which is not driven. For the SPI node, `reg` is the chip select, `spi-max-frequency` the clock, bus is Kconfig `TPM_SPI_BUS`. Bytes go through `Spi` (`azos_devif`).
 //! No TPM, no answer, or not a TPM 2.0: every entry point below is a no-op and the boot goes on as Kconfig `TPM_ABSENT` says ([`missing`]). A later failure costs that stage (counted and printed), not the boot. The boot measures events only after confirming the SHA-256 bank holds its four PCRs.
 //! The driver polls, bounded by the PTP timeouts. `pause_us` spins on the timebase, before the scheduler runs. A dead TPM costs its timeouts once, then is dropped. `NV_DefineSpace` can take 30 s, once per device, when the floor index is first provisioned.
 
@@ -259,14 +259,18 @@ type Probed = (Iface, &'static str, Option<(u64, u32)>);
 fn probe(_dtb_ptr: usize) -> Option<Probed> {
     use azos_tpm::acpi::{Interface, Tpm2Table};
     let p = azos_arch::firmware::platform::platform();
-    let &(_, pa, len) = p.acpi.tables().iter().find(|t| &t.0 == b"TPM2")?;
+    let (pa, len) = p.acpi.tpm2.filter(|_| !canary!("tpm-acpi-name-skip"))?;
     FOUND.store(true, Ordering::Relaxed);
-    // ACPI memory is not in the direct map (the PMM keeps the firmware's reserved ranges out). The table is read through an identity alias.
-    if !super::map_mmio_region(pa as usize, len as usize) {
-        return None;
-    }
-    // SAFETY: `pa..pa + len` is the table the ACPI walk found and verified, mapped just above.
-    let bytes = unsafe { core::slice::from_raw_parts(pa as usize as *const u8, len as usize) };
+    let bytes: &[u8] = if len == 0 {
+        &[]
+    } else {
+        // ACPI memory is not in the direct map (the PMM keeps the firmware's reserved ranges out). The table is read through an identity alias.
+        if !super::map_mmio_region(pa as usize, len as usize) {
+            return None;
+        }
+        // SAFETY: `pa..pa + len` is the table the ACPI walk found and verified, mapped just above.
+        unsafe { core::slice::from_raw_parts(pa as usize as *const u8, len as usize) }
+    };
     let table = match Tpm2Table::parse(bytes) {
         Ok(t) => t,
         Err(e) => {
@@ -317,6 +321,7 @@ fn probe(_dtb_ptr: usize) -> Option<Probed> {
 }
 
 /// riscv64, aarch64: the device tree's first `tcg,tpm-tis-mmio` node (Kconfig `TPM_TIS_MMIO_DT`), else its `tcg,tpm_tis-spi` node.
+/// With neither, a TPM the firmware's ACPI tables name counts as found, not used.
 #[cfg(not(target_arch = "x86_64"))]
 fn probe(dtb_ptr: usize) -> Option<Probed> {
     if dtb_ptr == 0 {
@@ -348,7 +353,17 @@ fn probe(dtb_ptr: usize) -> Option<Probed> {
             DtNode::Other => {}
         }
     }
-    probe_spi(blob)
+    let spi = probe_spi(blob);
+    // A node says more than the name, and under the image's own tree the name is the firmware's word against a signed node.
+    if FOUND.load(Ordering::Relaxed) {
+        return spi;
+    }
+    // SAFETY: the tree this boot runs on, whose header bounds every read.
+    if unsafe { azos_dtb::dtb_leaves_out(blob, b"tpm") } {
+        FOUND.store(true, Ordering::Relaxed);
+        azos_records::kwarn!("[TPM] the firmware's ACPI tables name a TPM, and only AML says where it answers: TPM not used");
+    }
+    None
 }
 
 /// The device tree's `tcg,tpm_tis-spi` node, on `TPM_SPI_BUS`, if a device answers that chip select.

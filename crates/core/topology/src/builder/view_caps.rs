@@ -183,6 +183,9 @@ pub(super) const INSPECT_CLOCK_CAP: CapSpec = inspect_view(b"inspect.clock");
 /// The device id, the topology counter floor and the boot count (`inspect.device`).
 pub(super) const INSPECT_DEVICE_CAP: CapSpec = inspect_view(b"inspect.device");
 
+/// What a person is asked about a USB device, the names it gives itself among it (`inspect.usb`).
+pub(super) const INSPECT_USB_CAP: CapSpec = inspect_view(b"inspect.usb");
+
 /// The `ops` mask of `Net::resolve`, the first operation of the interface.
 pub const NET_RESOLVE_OPS: u64 = 1 << 1;
 

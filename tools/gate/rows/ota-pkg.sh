@@ -315,7 +315,26 @@ host_job host_canary_row "ota: kernel sig canary" ota-tests update-canary-kernel
 host_job host_canary_row "ota: set expiry canary" ota-tests update-canary-expiry-skip set_expires_at_its_expiry
 host_job mutant_row "ota: key floor held epoch canary" ota-keyfloor-held-epoch
 host_job mutant_row "ota: key floor held seq canary" ota-keyfloor-held-seq
+host_job mutant_row "ota: held module floor unanchored canary" mod-floor-held-unanchored
+host_job mutant_row "ota: module floors anchored one by one canary" mod-floor-anchored-one-by-one
 host_job mutant_row "ota: key floor held module canary" ota-keyfloor-held-module
+host_job mutant_row "ota: install guard any slot canary" install-target-unasked
+host_job mutant_row "ota: install commit any slot canary" install-commit-target-unasked
+host_job mutant_row "ota: switch over the running slot canary" switch-running-unasked
+host_job mutant_row "ota: receiver slot of the record canary" recv-target-before-wait
+host_job mutant_row "ota: install beside a switch canary" install-slot-unclaimed
+host_job mutant_row "ota: install slot claimed late canary" install-claims-late
+host_job mutant_row "ota: install commit without its slot canary" install-commit-unclaimed
+host_job mutant_row "ota: stage asks for its slot once canary" stage-slot-asked-once
+host_job mutant_row "ota: switch ignores the stager canary" switch-ignores-stager
+host_job mutant_row "ota: switch takes a set it did not verify canary" switch-takes-any-set
+host_job mutant_row "ota: switch looks at the set once canary" switch-set-unasked-again
+host_job mutant_row "ota: slots told beside a writer canary" settled-slots-unowned
+host_job mutant_row "ota: status without the running slot canary" status-running-untold
+host_job mutant_row "ota: status names another running slot canary" status-running-off-by-one
+host_job mutant_row "azpkg: set staged over the running one canary" stage-running-unasked
+host_job mutant_row "azpkg: slot not asked again canary" pkgd-slot-not-asked-again
+host_job mutant_row "azpkg: running slot taken from the record canary" pkgd-running-untold
 host_job mutant_row "ota: key floor proven stored canary" ota-keyfloor-proven-stored
 host_job mutant_row "ota: key floor proven record canary" ota-keyfloor-proven-record
 host_job mutant_row "ota: key floor fit canary" ota-keyfloor-fit
@@ -500,6 +519,12 @@ host_job mutant_row "azpkg: a pin asked by file name canary" pkg-pin-by-file-nam
 host_job mutant_row "azpkg: a set takes a foreign file canary" pkg-file-taken
 host_job mutant_row "azpkg: a leader takes a set's file canary" pkg-file-taken-by-leader
 host_job mutant_row "azpkg: a set takes a parked file canary" pkg-parked-file-taken
+host_job mutant_row "azpkg: a taken file is installed canary" pkg-install-file-taken
+host_job mutant_row "azpkg: an install unasked of the boot canary" pkg-install-unasked
+host_job mutant_row "azpkg: an unbindable digest is installed canary" pkg-install-digest-bound
+host_job mutant_row "azpkg: a parked file is installed canary" pkg-install-parked-file
+host_job mutant_row "azpkg: an upgrade refused for its old version canary" pkg-upgrade-counts-old
+host_job mutant_row "azpkg: a version refused for the one it follows canary" pkg-install-own-predecessor
 # pkg-fill-ceiling-canary: the ceilings are checked on appended rows only, a filled row keeps what its slot allows.
 host_job host_canary_row "azpkg: fill ceiling canary" pkg-tests pkg-fill-ceiling-canary \
     filled_row_meets_the_ceiling
@@ -545,6 +570,13 @@ host_job host_canary_row "azpkg: failed upgrade parks the old version canary" pk
     apply::an_upgrade_that_cannot_be_applied_leaves_the_old_version_applied
 host_job host_canary_row "azpkg: an unreadable package loses its programs canary" pkg-tests pkg-apply-unread-canary apply::unread_package_keeps_its_programs
 host_job host_canary_row "azpkg: old version skipped in silence canary" pkg-tests pkg-reinstate-silent-canary apply::skipped_old_version_is_recorded
+host_job mutant_row "azpkg: package programs removed on trial canary" trial-system-removes-programs
+host_job mutant_row "azpkg: package programs never removed canary" confirmed-system-keeps-programs
+host_job mutant_row "azpkg: new package on a system on trial canary" trial-system-new-package
+host_job mutant_row "azpkg: version set aside on trial canary" trial-system-sets-aside
+host_job mutant_row "azpkg: upgrade settled on trial canary" trial-system-settles-upgrade
+host_job mutant_row "azpkg: package rolled back on trial canary" trial-system-rolls-package-back
+host_job mutant_row "azpkg: apply not told of the trial canary" trial-system-untold
 host_job host_canary_row "azpkg: launch grant is left out canary" pkg-tests pkg-launch-grant-canary \
     apply::a_merged_row_that_starts_gets_a_launch_grant_on_exactly_that_row
 host_job host_canary_row "azpkg: refused manager spawn canary" pkg-tests pkg-launch-grant-canary \
@@ -625,6 +657,7 @@ gate_rows_x86_floor_anchor_row() {
     # which carries the kernel, into PCR 4. The disk is the one `make qemu` boots; its first partition ($img@@1M) holds that
     # application and the system's files. The helpers use the row's locals: label, why, tdir, code, vars, volume, mk.
     # Without swtpm, or with an OVMF that measures nothing, the row SKIPs. Return 1: the row has its verdict.
+    # The row's `preset`, or the server's.
     efi_tpm_system() { # efi_tpm_system <configuration line>...: builds it, and leaves factory.img and vars.fd in $ROW_DIR
         local cfg="$ROW_DIR/efi-tpm.config" made="$ROW_DIR/make.log" name n
         mk=(env KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT" --no-print-directory)
@@ -634,7 +667,7 @@ gate_rows_x86_floor_anchor_row() {
         fi
         code="$("${mk[@]}" -s print-OVMF_CODE)" && vars="$("${mk[@]}" -s print-OVMF_VARS)" && [ -f "$code" ] && [ -f "$vars" ] \
             || { bad; echo "      no OVMF firmware on this host"; return 1; }
-        name="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --arch x86_64 --preset server </dev/null)" \
+        name="$(python3 "$REPO_ROOT/tools/build/defconfig_menu.py" --arch x86_64 --preset "${preset:-server}" </dev/null)" \
             || { bad; echo "      could not select the preset"; return 1; }
         name="${name//+efi/}"; name="${name//+pci/}+efi+pci"
         "${mk[@]}" "defconfig-$name" >"$made" 2>&1 || { bad; echo "      no configuration $name: $made"; return 1; }
@@ -648,40 +681,75 @@ gate_rows_x86_floor_anchor_row() {
             && mdir -i "$ROW_DIR/factory.img@@1M" ::EFI/BOOT/BOOTX64.EFI >/dev/null 2>&1 \
             || { bad; echo "      no disk with an EFI application: $made"; return 1; }
         mdir -i "$ROW_DIR/factory.img@@1M" ::KERN_A.SIG >/dev/null 2>&1 || { bad; echo "      the volume has no signed slot A"; return 1; }
-        rm -rf "${tdir:?}"; mkdir -p "$tdir"
+        tpm_state_new "$tdir" || { bad; echo "      $TPM_WHY"; return 1; }
     }
-    efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after> [no-tpm]: disk.img of $ROW_DIR, log in boot<n>.log
-        local n="$1" stop="$2" after="$3" log="$ROW_DIR/boot$1.log" args argv spid pid i=0
-        local tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0)
-        [ "${4:-}" = no-tpm ] && tpm=()
+    # `no-tpm`: the machine has none. `read`: the boot must read the keystore's root, which the bus tap then counts.
+    efi_tpm_boot() { # efi_tpm_boot <n> <stop ERE> <seconds left to it after> [no-tpm|read]: disk.img of $ROW_DIR, log in boot<n>.log
+        local n="$1" stop="$2" after="$3" tap="${4:-}" log="$ROW_DIR/boot$1.log" args argv pid i=0
+        local -a tpm=()
         args="$("${mk[@]}" -s print-X86_EFI_QEMU_ARGS QEMU_SSH_PORT="$(free_tcp_port)" QEMU_VOLUME="$ROW_DIR/disk.img" OVMF_CODE="$code" X86_EFI_VARS="$ROW_DIR/vars.fd")" \
             || { bad; echo "      could not expand the EFI arguments"; return 1; }
         read -r -a argv <<< "$args"
-        rm -f "$tdir/sock"
-        swtpm socket --tpm2 --tpmstate dir="$tdir" --ctrl type=unixio,path="$tdir/sock" --terminate >"$ROW_DIR/swtpm$n.log" 2>&1 &
-        spid=$!
-        while [ ! -S "$tdir/sock" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
-        if [ ! -S "$tdir/sock" ]; then
-            kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null; bad; echo "      swtpm did not open its socket"; return 1
+        if [ "$tap" != no-tpm ]; then
+            tpm_swtpm_up "$tdir" "$log.bus" || return 1
+            tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-crb,tpmdev=tpm0)
         fi
         qemu_wait
         qemu-system-x86_64 "${argv[@]}" -accel tcg ${tpm[@]+"${tpm[@]}"} </dev/null >"$log" 2>&1 &
-        pid=$!; i=0
+        pid=$!
         while [ "$i" -lt 600 ] && kill -0 "$pid" 2>/dev/null && ! grep -aqE "$stop" "$log"; do i=$((i + 1)); sleep 0.5; done
         sleep "$after"
         kill "$pid" 2>/dev/null; sleep 1; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
-        kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
+        [ "$tap" = no-tpm ] || tpm_swtpm_down
         if grep -aqF 'no NV index is defined' "$log"; then
             skip_row "$label"; echo "SKIP (this OVMF does not measure the EFI image into PCR 4)"; return 1
         fi
         grep -aqE 'KERNEL PANIC|\[X86-TRAP\]' "$log" && why="boot $n: $(grep -aE 'KERNEL PANIC|\[X86-TRAP\]' "$log" | sed -n 1p)"
+        if [ -z "$why" ] && [ "$tap" != no-tpm ]; then
+            why="$(tpm_bus_verdict "$log.bus" "$tap")"; why="${why:+boot $n: $why}"
+        fi
         return 0
     }
     efi_tpm_verdict() {
         rm -f "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
-        if [ -z "$why" ]; then ok; return; fi
+        if [ -z "$why" ]; then ok; rm -f "${ROW_DIR:?}"/boot?.log.bus; return; fi
         bad; echo "      $why"; echo "      logs kept in $ROW_DIR"
     }
+    # The counter floors of the volume a PC is delivered with (tests of the refusal itself: topology.sh). `make build` signs its
+    # CONFIG.INI and its topology at counter 1, and the kernel holds both floors until the boot is confirmed: then, and not
+    # before, both rise to 1, in the log and on the disk. The canary confirms after an hour, so in its boot both stay at 0.
+    # First boot: not run when this was written.
+    x86_product_floors_row() { # x86_product_floors_row <label> <server|desktop> <PASS|FAIL>
+        local label="$1" preset="$2" expect="$3" tdir="$ROW_DIR/swtpm.state" why="" code vars volume mk log="$ROW_DIR/boot1.log" kind on_disk want=1
+        local -a late=() names=("[CFG] config" "[TOPO] topology")
+        local stop='counter floor (raised|NOT raised)' after=10
+        if [ "$expect" = FAIL ]; then
+            late=(CONFIG_OTA_BOOT_GOOD_DELAY_S=3600); want=0
+            stop='\[TOPO\] topology counter floor 0 -> 1 waits for boot-good'; after=90
+        fi
+        efi_tpm_system CONFIG_SECURE_BOOT_ENFORCED=y CONFIG_OTA_SIG_MANDATORY=y ${late[@]+"${late[@]}"} || return
+        cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
+        par_ready
+        efi_tpm_boot 1 "$stop|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]" "$after" || return
+        for kind in "${names[@]}"; do
+            [ -z "$why" ] || break
+            grep -aqF "$kind counter floor 0 -> 1 waits for boot-good" "$log" || { why="$kind: the floor was not held for the confirmation"; break; }
+            if [ "$expect" = PASS ]; then
+                why="$(floor_rose "$log" "$kind counter floor raised 0 -> 1")"; why="${why:+$kind: $why}"
+            elif [ -z "$(floor_rose "$log" "$kind counter floor raised 0 -> 1")" ] || grep -aqF "$kind counter floor raised" "$log"; then
+                why="$kind: the floor rose in a boot that nothing confirmed"
+            fi
+        done
+        if [ -z "$why" ]; then
+            on_disk="$(python3 "$REPO_ROOT/tools/sign/device_provision.py" --show "$ROW_DIR/disk.img" | awk '{print $NF}')"
+            on_disk="$on_disk $(python3 "$REPO_ROOT/tools/sign/device_provision.py" --show --topo-floor "$ROW_DIR/disk.img" | awk '{print $NF}')"
+            [ "$on_disk" = "$want $want" ] || why="the disk's config and topology floors are '$on_disk', not '$want $want'"
+        fi
+        efi_tpm_verdict
+    }
+    par -s "x86_64: server volume's floors rise when confirmed" x86_product_floors_row "x86_64: server volume's floors rise when confirmed" server PASS
+    par -s "x86_64: desktop volume's floors rise when confirmed" x86_product_floors_row "x86_64: desktop volume's floors rise when confirmed" desktop PASS
+    par -s "x86_64: volume's floors, not confirmed canary" x86_product_floors_row "x86_64: volume's floors, not confirmed canary" server FAIL
     # The floors a TPM extend index vouches for (crates/core/ota/src/floor_anchor.rs, kernel/src/boot/tpm.rs
     # `install_floor_anchor`), in three boots.
     #   1: the factory volume, slot A signed at version 1. The boot is confirmed, the floor goes into FLOORS.A/.B and the
@@ -820,8 +888,8 @@ gate_rows_x86_floor_anchor_row() {
         efi_tpm_verdict
     }
     par -s "x86_64: no start without the TPM's floor" x86_floor_lost_row "x86_64: no start without the TPM's floor"
-    # The TPM's state deleted under a volume that has started (kernel/src/boot/tpm.rs `settle_floors`), where a lost floor
-    # refuses updates, in three boots.
+    # The TPM's state deleted (a new copy of the gate's saved state, with no index, in its place) under a volume that has
+    # started (kernel/src/boot/tpm.rs `settle_floors`), where a lost floor refuses updates, in three boots.
     #   1: the factory disk and a new TPM: the index is defined, no loss is named, and the boot is confirmed;
     #   2: the same disk, the TPM's state deleted: the index is named as gone, updates are refused, it is not defined again;
     #   3: the canary: the state deleted again, under the factory disk. That is a new machine, so the check of boot 2 must
@@ -842,7 +910,7 @@ gate_rows_x86_floor_anchor_row() {
         par_ready
         for n in 1 2 3; do
             log="$ROW_DIR/boot$n.log"
-            [ "$n" = 1 ] || { rm -rf "${tdir:?}"; mkdir -p "$tdir"; }
+            [ "$n" = 1 ] || tpm_state_new "$tdir" || { why="boot $n: $TPM_WHY"; break; }
             [ "$n" = 3 ] && cp "$ROW_DIR/factory.img" "$ROW_DIR/disk.img"
             efi_tpm_boot "$n" '\[OTA\] Boot marked good|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]|no NV index is defined' 5 || return
             [ -z "$why" ] || break
@@ -882,7 +950,7 @@ gate_rows_x86_floor_anchor_row() {
             log="$ROW_DIR/boot$n.log"
             [ "$n" = 3 ] && ! mcopy -o -i "$ROW_DIR/disk.img@@1M" "$ROW_DIR/other.tpl" ::KERN_A.TPL 2>/dev/null \
                 && { why="the volume takes no KERN_A.TPL"; break; }
-            efi_tpm_boot "$n" '\[KEYS\] roots:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 1 || return
+            efi_tpm_boot "$n" '\[KEYS\] roots:|KERNEL PANIC|\[FATAL\]|\[X86-TRAP\]' 1 "$([ "$n" = 3 ] || echo read)" || return
             [ -z "$why" ] || break
             if [ "$n" = 3 ]; then
                 grep -aqF "$refused" "$log" || why="boot 3: the other loader's approval was not refused for its list"

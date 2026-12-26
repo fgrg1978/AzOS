@@ -1188,7 +1188,7 @@ fn marked_scene(tid: u32, label: u32) -> (GateGone, Scene) {
 /// **Mutants** `output-pin-unasked`, `output-dir-unasked`, `output-pwm-unasked`, `output-pwm-duty-free`, `output-enable-free`.
 #[test]
 fn agent_held_on_marked_output() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = serial();
     let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
     let refused = Out::err(outcome::REFUSED);
@@ -1235,10 +1235,35 @@ fn enable_looks_at_rest_again() {
     assert_eq!(pcts(), vec![0]);
 }
 
+/// A duty that lands after the channel was judged at rest and before it is on: that enable is a full move, for whoever
+/// asks it. **Mutants** `pwm-enable-in-two-steps`, `pwm-enable-moved-is-answer`.
+#[test]
+fn enable_judges_the_duty_it_turns_on() {
+    fn duty_between(e: &crate::output_gate::OutputEffect, op: &mut dyn FnMut() -> bool) -> bool {
+        if e.pct == 0 {
+            assert_eq!(azos_drv_actuator::pwm::pwm_set_duty(SERVO, 800_000), 0);
+        }
+        envelope_gate(e, op)
+    }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
+    let _g = serial();
+    for (label, answer, turned_on) in [(LABEL_AGENT, Out::err(outcome::REFUSED), 0), (LABEL_USER, Out::ok(()), 1)] {
+        let (_gone, s) = marked_scene(DRIVER, label);
+        crate::output_gate::clear_output_gate_for_test();
+        crate::output_gate::set_output_gate(duty_between);
+        assert_eq!(azos_drv_actuator::pwm::pwm_set_duty(SERVO, 0), 0);
+        let mut servo = PwmServer(caller(&s, SERVO, CapPerms::WRITE));
+        assert_eq!(servo.enable(), answer);
+        assert_eq!(asked().iter().map(|a| a.0.pct).collect::<Vec<_>>(), vec![0, 100]);
+        assert_eq!(calls().iter().filter(|c| c.0 == "pwm.enable").count(), turned_on, "the channel is on at a duty nobody judged");
+        assert_eq!(azos_drv_actuator::pwm::pwm_set_duty(SERVO, 0), 0);
+    }
+}
+
 /// **Mutants** `i2c-write-gate-unasked`, `i2c-transfer-row-unasked`, `i2c-detect-sends-stop`.
 #[test]
 fn agent_held_on_marked_bus() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = serial();
     let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
     let page = Page::new(&s);
@@ -1262,7 +1287,7 @@ fn agent_held_on_marked_bus() {
 /// **Mutant** `bus-stop-unknown`.
 #[test]
 fn agent_bus_stop_lands() {
-    if !label::ENABLED { return; }
+    host_needs!(label::ENABLED, "CONFIG_IPC_LABELS=y");
     let _g = serial();
     let (_gone, s) = marked_scene(DRIVER, LABEL_AGENT);
     crate::bus_stale::register_safe_op(&SAFE).expect("a free slot");

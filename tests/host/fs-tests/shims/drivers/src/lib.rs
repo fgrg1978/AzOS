@@ -274,6 +274,13 @@ pub fn disk_write_during_read_of(trigger: u64, sector: u64, bytes: &[u8]) {
     *WRITE_DURING_READ.lock().unwrap() = Some((trigger, sector, bytes.to_vec()));
 }
 
+/// Called once, at the start of the next read that covers the sector: what others do between a look-up and its bytes.
+static BEFORE_READ: Mutex<Option<(u64, fn())>> = Mutex::new(None);
+
+pub fn disk_before_read_of(sector: u64, f: fn()) {
+    *BEFORE_READ.lock().unwrap() = Some((sector, f));
+}
+
 /// Called at the start of every device write, before its bytes land: what a reader on another hart would see then.
 static BEFORE_WRITE: Mutex<Option<fn()>> = Mutex::new(None);
 
@@ -318,6 +325,8 @@ pub mod blkdev {
 
     pub fn read_quiet(sector: u64, count: u32, buf: &mut [u8]) -> Result<(), ()> {
         if refused() { return Err(()); }
+        let hook = BEFORE_READ.lock().unwrap().take_if(|(s, _)| (sector..sector + u64::from(count)).contains(s));
+        if let Some((_, f)) = hook { f(); }
         {
             let mut g = DISK.lock().unwrap();
             let d = g.as_mut().ok_or(())?;

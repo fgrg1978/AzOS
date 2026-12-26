@@ -268,6 +268,10 @@ pub mod domain {
     pub fn objects_of(key: u32) -> u64 {
         COPIES.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|&&(c, _)| c == key).map_or(key, |&(_, p)| p).into()
     }
+    /// As `azos_sched::domain` for a Domain it knows; a task a test put in none is in one that closes nothing.
+    pub fn keeps_table(key: u32) -> bool {
+        live(key) == 0 || !syscall_test_sched::caps_see_domains() || syscall_test_sched::domain::keeps_table(key)
+    }
     /// Members of the domain `key`: 0 once another took its index.
     pub fn live(key: u32) -> u32 {
         if syscall_test_sched::caps_see_domains() {

@@ -1,0 +1,31 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+#
+# Texts the gate rows look for that no source of the OS prints. Read by gate_text_lint.py.
+# text TAB who prints it TAB why. Who is a file of the tree (the whole text of the row must be in its strings), another
+# program, or `name`: a word that only a row or the build makes up. The rest of a text with such a word is still checked.
+[link-peer]	tools/gate/link_peer.py	the peer of the encrypted link, on the host
+PASS kernel-estop-release	tools/gate/fake_companion.py	the companion of the test, on the host
+contained-clear script complete	tools/gate/fake_companion.py	the companion of the test, on the host
+ActuatorCmd '	tools/gate/fake_companion.py	the companion of the test, on the host
+opened a sealed SensorPacket from the client	tools/gate/fake_companion.py	the companion of the test, on the host
+client REKEY #	tools/gate/fake_companion.py	the companion of the test, on the host
+estop-inject: the 	tools/gate/estop_inject.py	the operator station of the test, on the host
+signed with the key no longer obeyed	estop-inject	the operator station of the test; the text is inside a format expression
+OVER 	tools/lint/user_stacks.py	the stack budget check of the build
+GATE TIMEOUT	tools/gate/step_timeout.py	the watchdog of a gate step
+[farm]	tools/dev/farm/farm.py	the compile farm client
+native_lx_free	make	the lint that a step of linux-off-proof runs
+linux-off-proof	make	the name of a target of mk/lints.mk, which its lines start with
+make: ***	make	the line of a target that failed
+future version of Rust: core v0.0.0	cargo	its notice on the soft-float target
+host forwarding	QEMU	it could not take the port of the host
+alice@azos$	name	the user the row logs in as, in the prompt of the shell
+x86-ring3-echo	name	the row types it
+piped-ok	name	the row pipes it into the program
+from-a-file	name	the row writes it to the file the program reads
+pkg-hello	name	the package the rows build and sign
+PKGHELLO.ELF	name	the program of that package
+PKGPLUS.ELF	name	the second program of that package
+ROWPROBE.ELF	name	the program the row adds to the topology
+behavior-mlp	name	the model mk/images.mk builds

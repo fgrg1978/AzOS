@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use azos_sched::task::MAX_TASKS;
 use azos_sync::spinlock::SpinLock;
 
+use azos_abi::cap::caveat::QUOTA;
 use azos_decision::{numbers, warrant_ref, Rule, Verdict};
 
 use crate::cap::{
@@ -714,6 +715,9 @@ fn slot_owner_at(tid: u32, at: &mut impl FnMut(TableStep)) -> Option<(usize, u32
 ///
 /// Refused too while the owner lives: two domains never share an index, so `key` is then a domain that ended since the caller read it
 /// (a kernel task that acts for another process), and the table is its successor's.
+///
+/// And refused when `key` closed its table ([`reset`]): its exit gives back what it held after that, once, and what came later would
+/// be nobody's to give back.
 #[inline(never)]
 fn claim_table(table: usize, key: u32, at: &mut impl FnMut(TableStep)) -> bool {
     if !CAP_TABLES.make(table) || !kmem_charge(key, KMEM_CAP_TABLE, KMEM_TABLE_BYTES) {
@@ -723,7 +727,7 @@ fn claim_table(table: usize, key: u32, at: &mut impl FnMut(TableStep)) -> bool {
     let t = CAP_TABLES[table].lock();
     let prev = OWNER[table].load(Ordering::Acquire);
     let lives = prev != NO_OWNER && azos_sched::domain::live(prev) != 0 && !cfg!(feature = "claim-from-live-canary");
-    if prev == key || lives {
+    if prev == key || lives || !azos_sched::domain::keeps_table(key) {
         drop(t);
         kmem_discharge(key, KMEM_CAP_TABLE, KMEM_TABLE_BYTES);
         return prev == key;
@@ -890,7 +894,7 @@ pub use ending::{end_withdrawn, set_end_hook, withdrawn_waits, EndHook};
 mod sweeper;
 pub use sweeper::{last_sweep, set_sweeper_hook, sweep, sweep_ready, Sweep, SweepStats, SweeperHook};
 pub(crate) use sweeper::wake_sweeper;
-use sweeper::{hooks_ended, sweep_soon, sweeper_set};
+use sweeper::{end_soon, hooks_ended, sweep_soon, sweeper_set};
 #[cfg(not(target_os = "none"))]
 pub use {below::{__set_room_for_tests, __unknown_links_for_tests}, rest::{__rested_for_tests, __set_rests_for_tests}, ending::__clear_end_hook_for_tests, sweeper::__clear_sweeper_hook_for_tests};
 
@@ -1655,6 +1659,9 @@ pub(crate) fn close_lease_when(tid: u32, handle: CapHandle, still: impl Fn(&CapT
 /// `do_schedule` frees the slot. Moved after that, this is a silent no-op
 /// and a slot that is never reused keeps a dead task's caps. A thread's
 /// exit does not wipe a shared domain table.
+///
+/// The Domain is closed even if it has no table here: one who hands it a capability later is refused ([`claim_table`]), and one who
+/// did before has it wiped with the rest.
 pub fn reset(tid: u32) {
     // A domain's table is wiped when its last member exits, never by a
     // thread's exit.
@@ -1663,14 +1670,19 @@ pub fn reset(tid: u32) {
         crate::cap::told::close_own(tid);
         return;
     }
-    let idx = match slot_for(tid) {
-        Some(i) => i,
-        None => return,
-    };
-    // Asked before the table's lock, which is a leaf to the lock of the Domains.
-    let withdraw = azos_sched::domain::close_out(domain_key_of(tid));
+    let _ = slot_for(tid);
+    let key = domain_key_of(tid);
+    // Before the table's lock, which is a leaf to the lock of the Domains.
+    let withdraw = azos_sched::domain::close_out(key);
+    let idx = azos_sched::domain::index(key);
+    if key == azos_sched::domain::NONE || idx >= MAX_TASKS || !CAP_TABLES.make(idx) {
+        return;
+    }
     let table = CAP_TABLES[idx].lock();
-    withdraw::wipe(OWNER[idx].load(Ordering::Acquire), &table, withdraw);
+    if !still_owned(idx, key) {
+        return;
+    }
+    withdraw::wipe(key, &table, withdraw);
     MSI_BOUND[idx].store(false, Ordering::Release);
     cap_event(CapEvent::Wiped { slot: idx });
     forget_mask_of(idx);
@@ -1946,6 +1958,7 @@ fn take_out(
 /// Delete by kind-erased handle. Returns whether a slot was cleared.
 /// Used when a moved capability will never be delivered and its sender is
 /// gone. A copy made from it stays; one that never reached a receiver has none.
+/// The open file or socket that moved with it ends too ([`ending`]): it is `tid`'s, which knows no name for it.
 pub fn delete_moved(tid: u32, handle: CapHandle) -> bool {
     let (idx, owner) = match slot_owner(tid) {
         Some(i) => i,
@@ -1956,7 +1969,7 @@ pub fn delete_moved(tid: u32, handle: CapHandle) -> bool {
     let parent = table.warrant_of(handle).map_or(0, |w| w.parent);
     let mut swept = SweptSet::<1>::new();
     swept.open();
-    let cleared = table.delete_raw(handle);
+    let cleared = table.delete_lost(handle);
     if let (true, Some((kind, perms, resource))) = (cleared, held) {
         cap_event(CapEvent::Revoked { slot: idx, kind, perms, resource });
         azos_decision::record(Rule::CapRevoke, Verdict::Deny, owner, [wref(owner, handle), parent, numbers::Revoked::Asked.code()]);
@@ -1967,6 +1980,7 @@ pub fn delete_moved(tid: u32, handle: CapHandle) -> bool {
     swept.run(owner);
     drop(swept);
     notices();
+    end_soon();
     cleared
 }
 
@@ -2251,7 +2265,7 @@ pub fn revoke_derived(tid: u32, handle: CapHandle) -> Result<CapHandle, CapError
                 return Err(CapError::Revoked);
             }
             let ext = table.ext_of(handle).ok_or(CapError::Stale)?;
-            let warrant = table.warrant_of(handle).ok_or(CapError::Stale)?;
+            let mut warrant = table.warrant_of(handle).ok_or(CapError::Stale)?;
             // Parked at the last generation, and no other free slot: the grant
             // below would fail and the caller would lose the capability.
             // Canary `revoke-parks-loses-cap-canary`: not asked.
@@ -2264,6 +2278,10 @@ pub fn revoke_derived(tid: u32, handle: CapHandle) -> Result<CapHandle, CapError
             // A folder ends with its last handle, and between these two it can have none.
             // Canary (mutant `revoked-folder-ends`): it is not held meanwhile.
             let folder = (kind == crate::cap::ty::FILE).then_some(resource);
+            // Uses that take no lock go on until the slot is cleared: one that comes now finds nothing left.
+            table.move_source(handle)?.refresh(&mut warrant.caveats);
+            #[cfg(test)]
+            crate::cap::between_loads::run_held();
             folder.inspect(|&r| crate::file_cap::tree_delta(r, 1));
             table.revoke_raw(handle);
             let new = table.grant_warranted(kind, perms, resource, ext, warrant);
@@ -2382,32 +2400,9 @@ fn move_caps_tables(
     out: &mut [CapHandle],
     labels: &LabelSet,
 ) -> Result<usize, CapError> {
-    loop {
-        let Some((from_idx, from_owner)) = slot_owner(from_tid) else { return Err(CapError::Stale) };
-        let Some((to_idx, to_owner)) = slot_owner(to_tid) else { return Err(CapError::Stale) };
-        if from_idx == to_idx {
-            return Err(CapError::MissingPerms);
-        }
-        let (lo, hi) = if from_idx < to_idx { (from_idx, to_idx) } else { (to_idx, from_idx) };
-        let lo_tab = CAP_TABLES[lo].lock();
-        let hi_tab = CAP_TABLES[hi].lock();
-        if !still_owned(from_idx, from_owner) || !still_owned(to_idx, to_owner) {
-            continue;
-        }
-        let (sender, receiver) = if from_idx == lo { (&*lo_tab, &*hi_tab) } else { (&*hi_tab, &*lo_tab) };
+    let (r, swept, from_key) = with_both(from_tid, to_tid, |(sender, from), (receiver, to)| {
         let mut receiver_fault = false;
-        let r = move_caps_locked(
-            sender,
-            receiver,
-            (from_idx, from_owner),
-            (to_idx, to_owner),
-            (from_tid, to_tid),
-            xs,
-            out,
-            true,
-            Some(labels),
-            &mut receiver_fault,
-        );
+        let r = move_caps_locked(sender, receiver, from, to, (from_tid, to_tid), xs, out, true, Some(labels), &mut receiver_fault);
         let mut swept = SweptSet::<MSG_MAX_CAPS>::new();
         // Canary `cap-refusal-consumes-always-canary`: a receiver's refusal consumes too.
         let spare = receiver_fault && !cfg!(feature = "cap-refusal-consumes-always-canary");
@@ -2426,20 +2421,19 @@ fn move_caps_tables(
                         continue;
                     }
                     if sender.delete_raw(x.handle) {
-                        cap_event(CapEvent::Revoked { slot: from_idx, kind, perms, resource });
+                        cap_event(CapEvent::Revoked { slot: from.0, kind, perms, resource });
                         swept.push(kind, resource);
                     }
                 }
             }
             swept.note_held(sender);
         }
-        drop(lo_tab);
-        drop(hi_tab);
-        swept.run(from_owner);
-        drop(swept);
-        notices();
-        return r;
-    }
+        (r, swept, from.1)
+    })?;
+    swept.run(from_key);
+    drop(swept);
+    notices();
+    r
 }
 
 /// Refuse a message that names a capability no message may carry, before
@@ -2711,10 +2705,11 @@ fn move_caps_locked(
 /// asked; `got[k]` is the handle `xs[k]` took in `holder`.
 ///
 /// A DUP copy is destroyed: the sender kept its own, so giving it back would
-/// leave two. A MOVE goes back without the `TRANSFER` check (the copy may
+/// leave two. What the copy took of a quota goes back ([`quota_back`]). A MOVE
+/// goes back without the `TRANSFER` check (the copy may
 /// sit below `TRANSFER`; putting it back is the kernel's). If those cannot
 /// return (sender gone, or its table, Domain or account of borrowed memory full) they are destroyed, so nothing
-/// stays in a table whose task never accepted it. `back[k]` is the new handle
+/// stays in a table whose task never accepted it, and no open file or socket with a task that has no name for it. `back[k]` is the new handle
 /// of `xs[k]` when it returned (the one it left under stays stale), else left
 /// alone. Returns how many were lost (0 when every MOVE went back).
 pub fn undo_move_caps(sender: u32, holder: u32, xs: &[CapXfer], got: &[CapHandle], back: &mut [CapHandle]) -> usize {
@@ -2729,6 +2724,7 @@ fn undo_moved(sender: u32, holder: u32, xs: &[CapXfer], got: &[CapHandle], back:
     let mut nb = 0;
     for (x, h) in xs.iter().zip(got.iter()).take(n) {
         if x.dup {
+            quota_back(sender, x.handle, holder, *h);
             delete_moved(holder, *h);
         } else {
             // What the receiver had taken is taken back by the sender.
@@ -2751,6 +2747,46 @@ fn undo_moved(sender: u32, holder: u32, xs: &[CapXfer], got: &[CapHandle], back:
     }
     nb
 }
+
+/// The uses the copy `h` in `holder`'s table has left go back to the capability `source` of `sender` it was made from, if that is
+/// still there ([`CapTable::split_quota_for_copy`]). For a copy about to be destroyed: it has none after this.
+pub fn quota_back(sender: u32, source: CapHandle, holder: u32, h: CapHandle) {
+    let _ = with_both(sender, holder, |(from, (_, from_key)), (to, _)| {
+        let Some(own) = from.warrant_of(source) else { return };
+        let Some(mut copy) = to.warrant_of(h).filter(|w| w.parent == wref(from_key, source)) else { return };
+        let Ok(taken) = to.move_source(h) else { return };
+        taken.refresh(&mut copy.caveats);
+        let mut left = [0; crate::cap::CAVEATS_MAX];
+        // The copy's list starts with the source's: what a copy was given on top is its own.
+        for (n, (had, has)) in left.iter_mut().zip(own.caveats.as_slice().iter().zip(copy.caveats.as_slice())) {
+            *n = if had.kind == QUOTA { has.arg } else { 0 };
+        }
+        from.refund_quota_copy(source, &left);
+    });
+}
+
+/// Run `f` with the tables of two tasks locked, the lower index first: each with its index and the Domain that has it. Two tasks of
+/// one table are refused. The caller delivers the [`notices`].
+#[inline]
+fn with_both<R>(from_tid: u32, to_tid: u32, f: impl FnOnce(Owned<'_>, Owned<'_>) -> R) -> Result<R, CapError> {
+    loop {
+        let from = slot_owner(from_tid).ok_or(CapError::Stale)?;
+        let to = slot_owner(to_tid).ok_or(CapError::Stale)?;
+        if from.0 == to.0 {
+            return Err(CapError::MissingPerms);
+        }
+        let lo_tab = CAP_TABLES[from.0.min(to.0)].lock();
+        let hi_tab = CAP_TABLES[from.0.max(to.0)].lock();
+        if !still_owned(from.0, from.1) || !still_owned(to.0, to.1) {
+            continue;
+        }
+        let (sender, receiver) = if from.0 < to.0 { (&*lo_tab, &*hi_tab) } else { (&*hi_tab, &*lo_tab) };
+        return Ok(f((sender, from), (receiver, to)));
+    }
+}
+
+/// A locked table, its index and the Domain that has it.
+type Owned<'a> = (&'a CapTable, (usize, u32));
 
 /// A kernel move between two tasks' tables: no `TRANSFER` is needed, and a
 /// refusal does not consume the sender. Spawn lends a directory this way
@@ -2787,35 +2823,9 @@ fn move_kernel_tables(
     out: &mut [CapHandle],
     labels: Option<&LabelSet>,
 ) -> Result<usize, CapError> {
-    loop {
-        let Some((from_idx, from_owner)) = slot_owner(from_tid) else { return Err(CapError::Stale) };
-        let Some((to_idx, to_owner)) = slot_owner(to_tid) else { return Err(CapError::Stale) };
-        if from_idx == to_idx {
-            return Err(CapError::MissingPerms);
-        }
-        let (lo, hi) = if from_idx < to_idx { (from_idx, to_idx) } else { (to_idx, from_idx) };
-        let lo_tab = CAP_TABLES[lo].lock();
-        let hi_tab = CAP_TABLES[hi].lock();
-        if !still_owned(from_idx, from_owner) || !still_owned(to_idx, to_owner) {
-            continue;
-        }
-        let (sender, receiver) = if from_idx == lo { (&*lo_tab, &*hi_tab) } else { (&*hi_tab, &*lo_tab) };
-        let mut receiver_fault = false;
-        let r = move_caps_locked(
-            sender,
-            receiver,
-            (from_idx, from_owner),
-            (to_idx, to_owner),
-            (from_tid, to_tid),
-            xs,
-            out,
-            false,
-            labels,
-            &mut receiver_fault,
-        );
-        drop(lo_tab);
-        drop(hi_tab);
-        notices();
-        return r;
-    }
+    let r = with_both(from_tid, to_tid, |(sender, from), (receiver, to)| {
+        move_caps_locked(sender, receiver, from, to, (from_tid, to_tid), xs, out, false, labels, &mut false)
+    })?;
+    notices();
+    r
 }

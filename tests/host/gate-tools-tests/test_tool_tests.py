@@ -80,6 +80,11 @@ class ToolTestsTests(unittest.TestCase):
         self.assertIn("test test_a::T::test_bad ... FAILED", bad.stdout)
         self.assertEqual(none.returncode, 2)
 
+    def test_a_skipped_case_is_not_ok(self):
+        body = "    @unittest.skip('no such tool here')\n    def test_skipped(self):\n        pass\n"
+        r = self.run_tool({"test_a": body}, "--case", "test_skipped")
+        self.assertEqual(r.stdout, "test test_a::T::test_skipped ... ignored\n")
+
 
 if __name__ == "__main__":
     unittest.main()

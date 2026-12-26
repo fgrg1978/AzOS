@@ -360,6 +360,7 @@ fn move_cluster(v: &'static Vol, at: &Spot, lba: u64, bytes: Option<&[u8; SECTOR
             Link::Nothing => return Err(()),
         }
         journal_barrier_or_unsupported(v)?;
+        chain_goes(v);
         forget_lines(v, at);
         fat32_write_fat_entry(v, at.cluster, FAT32_BAD)
     })();
@@ -431,6 +432,7 @@ fn cut_before(v: &'static Vol, at: &Spot) -> Result<(), ()> {
         Link::Fat(_) | Link::Entry(..) | Link::Handle => return Err(()),
     }
     journal_barrier_or_unsupported(v)?;
+    chain_goes(v);
     // The given-up bytes are off the file now.
     for told in [&v.lost, &v.unwritten] { told.store(true, core::sync::atomic::Ordering::Relaxed); }
     fat32_write_fat_entry(v, at.cluster, FAT32_BAD)?;

@@ -8,6 +8,7 @@ use azos_common::slot_ref::Layout;
 
 use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_REMOTE};
 use azos_abi::net::{SocketKind, Transport};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 pub const FAMILY_V4: u16 = azos_abi::net::FAMILY_V4 as u16;
 /// A stream socket bound over IPv6: [`SockAddr`] holds its port only.
@@ -255,7 +256,7 @@ impl SocketTable {
         self.attempts
     }
 
-    /// The entry of the live socket `fd` names. A number whose socket closed is `None`, also when another socket took the entry.
+    /// The entry of the live socket `fd` names. A number whose socket closed is `None`, also when another socket took the entry, and so is an orphan's.
     fn index(&self, fd: i32) -> Option<usize> {
         let r = u32::try_from(fd).ok()?;
         let i = SOCKET_ID.idx(r) as usize;
@@ -264,7 +265,7 @@ impl SocketTable {
         let i = azos_limits::nospec::array_index_nospec(i, MAX_SOCKETS);
         let s = &self.sockets[i];
         let same = s.gen == SOCKET_ID.gen(r) || cfg!(feature = "socket-gen-ignored-canary");
-        (s.kind != SockKind::Free && same).then_some(i)
+        (s.kind != SockKind::Free && s.owner != SOCK_OWNER_NONE && same).then_some(i)
     }
 
     fn get(&self, fd: i32) -> Option<&Socket> {
@@ -385,8 +386,9 @@ pub const NOT_DELIVERED: i32 = -(azos_abi::error::Status::Unsupported as i32);
 
 /// Who is still to be asked about the next packet, and the clearance that holds if they all admit it.
 struct Due {
-    /// The owner read, asked or not.
+    /// The owner read, asked or not, and the moves the socket had made then.
     owner: u32,
+    moves: u32,
     ask_owner: bool,
     /// The caller, when it is another task than the owner.
     guest: Option<u32>,
@@ -451,10 +453,10 @@ fn egress_due(u: Use, to: [u8; 16]) -> Result<Option<Due>, i32> {
         }
         return Ok(None);
     }
-    let (owner, cleared) = {
+    let (owner, moves, cleared) = {
         let t = SOCKS.lock();
         let s = t.get(u.fd).ok_or(-1)?;
-        (s.owner, s.cleared)
+        (s.owner, s.moves, s.cleared)
     };
     let here = |c: &&Clearance| c.set && c.to == to;
     let owns = Some(&cleared[0]).filter(here);
@@ -471,7 +473,7 @@ fn egress_due(u: Use, to: [u8; 16]) -> Result<Option<Due>, i32> {
         return Ok(None);
     }
     let clears = Clearance { set: true, who, to, level: side.map_or(0, |c| c.level), owner_level: owner_level.unwrap_or(0) };
-    Ok(Some(Due { owner, ask_owner, guest: ask_guest, thread: ask_thread, clears }))
+    Ok(Some(Due { owner, moves, ask_owner, guest: ask_guest, thread: ask_thread, clears }))
 }
 
 /// May the socket start talking to class `class` (`word` is the address the gate records)? The owner's envelope and the caller's must both admit it. The hook runs with no lock held, because it writes a decision record. On admission the clearance is stored with the levels asked.
@@ -493,7 +495,8 @@ fn egress_ask(fd: i32, due: Due, class: DestClass, word: u32, port: u16) -> Resu
     }
     let mut t = SOCKS.lock();
     let s = t.get_mut(fd).ok_or(-1)?;
-    if s.owner == due.owner {
+    // The moves, not the owner's number: a socket that went and came back is asked about again, whoever has the number now.
+    if s.moves == due.moves {
         keep_clearance(&mut s.cleared, c);
     }
     Ok(())
@@ -626,6 +629,7 @@ pub fn socket_create_owned(kind: SocketKind, owner: u32) -> i32 {
 /// Take a free entry for `owner`: the new socket's number, or -1 when the table is full, `owner` holds its share or it ended.
 /// A generation is handed out once. Past the last one the entry waits for the sweep that revokes the capabilities still naming its earlier sockets.
 fn make(kind: SockKind, v6: bool, owner: u32) -> i32 {
+    close_orphans();
     loop {
         let mut t = SOCKS.lock();
         // In the lock hold that stamps: an exit marks itself before its sweep takes this lock, so the sweep finds the socket or this finds the exit.
@@ -722,6 +726,8 @@ pub enum OwnerMove {
     NotOwned,
     /// `to` holds its share of sockets or groups already: nothing changed.
     OverQuota,
+    /// `to` has begun to end: nothing changed.
+    Ended,
 }
 
 /// Hand `fd` from `from` to `to`. Only the current owner's socket moves. The receiver's quotas hold. The old egress clearance does not travel.
@@ -729,7 +735,8 @@ pub fn socket_move_owner(fd: i32, from: u32, to: u32) -> OwnerMove {
     move_owner(fd, from, to, true)
 }
 
-/// Give `fd` back from `holder` to `owner`, undoing [`socket_move_owner`]. No quota: the socket was `owner`'s.
+/// Give `fd` back from `holder` to `owner`, undoing [`socket_move_owner`]. No quota: the socket was `owner`'s. One that has begun to end may be past its sweep:
+/// the socket is then nobody's, no number names it, and [`close_orphans`] closes it, since the caller holds the capability tables.
 pub fn socket_give_back(fd: i32, holder: u32, owner: u32) -> bool {
     move_owner(fd, holder, owner, false) == OwnerMove::Moved
 }
@@ -740,11 +747,14 @@ fn move_owner(fd: i32, from: u32, to: u32, quota: bool) -> OwnerMove {
         return OwnerMove::NotOwned;
     }
     let mut t = SOCKS.lock();
+    // In the lock hold that stamps, as in [`make`].
+    let ended = owner_ended(to);
     let Some(i) = t.index(fd) else { return OwnerMove::NotOwned };
     let s = &t.sockets[i];
     if s.owner != from && !cfg!(feature = "socket-move-any-owner-canary") {
         return OwnerMove::NotOwned;
     }
+    if quota && ended { return OwnerMove::Ended; }
     let joins = |s: &Socket| s.mcast.iter().filter(|g| **g != NO_GROUP).count();
     let groups = joins(s);
     let (socks, joined) = t.sockets.iter()
@@ -757,7 +767,8 @@ fn move_owner(fd: i32, from: u32, to: u32, quota: bool) -> OwnerMove {
         return OwnerMove::OverQuota;
     }
     let s = &mut t.sockets[i];
-    s.owner = to;
+    s.owner = if ended { SOCK_OWNER_NONE } else { to };
+    if ended { ORPHANS.store(true, Ordering::Release); }
     s.moves = s.moves.wrapping_add(1);
     if !cfg!(feature = "socket-move-keeps-egress-canary") {
         s.cleared = NOT_CLEARED;
@@ -1879,5 +1890,17 @@ pub fn socket_release_all(tid: u32) {
     if tid == SOCK_OWNER_KERNEL || tid == SOCK_OWNER_NONE { return; }
     for i in 0..MAX_SOCKETS {
         close_entry(|t| (t.sockets[i].kind != SockKind::Free && t.sockets[i].owner == tid).then_some(i));
+    }
+    close_orphans();
+}
+
+/// [`socket_give_back`] left a socket nobody owns. Stored under `SOCKS`, after the entry.
+static ORPHANS: AtomicBool = AtomicBool::new(false);
+
+/// Close the sockets that came back to a task that had ended.
+fn close_orphans() {
+    if !ORPHANS.swap(false, Ordering::AcqRel) { return; }
+    for i in 0..MAX_SOCKETS {
+        close_entry(|t| (t.sockets[i].kind != SockKind::Free && t.sockets[i].owner == SOCK_OWNER_NONE).then_some(i));
     }
 }

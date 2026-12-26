@@ -284,8 +284,16 @@ fn only_keyboard_is_not_asked() {
     assert_eq!(standing(&rig, &disk), Standing::Waiting);
 }
 
-/// What the view says `dev` can do, read back from the tree.
-fn functions(rig: &mut Rig, dev: &DevRef) -> String {
+/// What the view `inspect.usb` says of a device, read back from its tree.
+struct Shown {
+    claim: u64,
+    standing: u64,
+    functions: String,
+    maker: String,
+    name: String,
+}
+
+fn shown(rig: &mut Rig, dev: &DevRef) -> Shown {
     use azos_inspect::{Class, NodeId, Reader, Region, Value, Writer};
     let (slot, c) = (rig.slot_of(dev), claim(rig, dev));
     rig.lister.0.tell(c, rig.usb.device(slot).unwrap());
@@ -294,16 +302,22 @@ fn functions(rig: &mut Rig, dev: &DevRef) -> String {
     let w = Writer::init(region, Class::Public).unwrap();
     let mut tree = None;
     w.rebuild(|b| {
-        tree = Some(azos_usb::listing::build(b, NodeId::ROOT, |_| false, true)?);
+        tree = Some(azos_usb::listing::build_names(b, NodeId::ROOT, |_| false)?);
         Ok(())
     })
     .unwrap();
-    assert_eq!(azos_usb::listing::refresh(&w, &tree.unwrap(), &rig.lister.0), 0);
+    assert_eq!(azos_usb::listing::refresh_names(&w, &tree.unwrap(), &rig.lister.0), 0);
     let r = Reader::open(region, Class::Public).unwrap();
-    match r.read(r.lookup(&format!("usb/hc0/dev{}/functions", slot - 1)).unwrap().unwrap()).unwrap() {
+    let read = |what: &str| r.read(r.lookup(&format!("usb/hc0/dev{}/{what}", slot - 1)).unwrap().unwrap()).unwrap();
+    let number = |what: &str| match read(what) {
+        Value::U64(v) => v,
+        _ => panic!("{what} is not a number"),
+    };
+    let text = |what: &str| match read(what) {
         Value::Str(s) => s.as_str().to_string(),
-        _ => panic!("not text"),
-    }
+        _ => panic!("{what} is not text"),
+    };
+    Shown { claim: number("claim"), standing: number("standing"), functions: text("functions"), maker: text("maker"), name: text("name") }
 }
 
 /// It says it is a disk of a known maker, its device descriptor names no class, and its keyboard is the last interface.
@@ -311,11 +325,11 @@ fn functions(rig: &mut Rig, dev: &DevRef) -> String {
 fn hidden_keyboard_is_shown_first() {
     let dev = stick();
     let mut rig = plugged(&[], &dev);
-    assert_eq!(functions(&mut rig, &dev), "storage, other");
+    assert_eq!(shown(&mut rig, &dev).functions, "storage, other");
     let dev = stick_that_types();
     let mut rig = plugged(&[], &dev);
     assert_eq!(standing(&rig, &dev), Standing::Waiting);
-    assert_eq!(functions(&mut rig, &dev), "keyboard, storage");
+    assert_eq!(shown(&mut rig, &dev).functions, "keyboard, storage");
 }
 
 #[test]
@@ -325,9 +339,12 @@ fn every_function_is_named() {
     let all = [(1, 1, 0), (0x0e, 1, 0), (8, 6, 0x50), (2, 6, 0), (2, 2, 1), (3, 0, 0), (3, 1, 1), (7, 1, 2)];
     dev.borrow_mut().config = config_desc(1, &std::array::from_fn::<_, 8, _>(|i| one(i as u8, all[i])));
     let mut rig = plugged(&[], &dev);
-    assert_eq!(functions(&mut rig, &dev), "keyboard, input that may type, serial port, network, storage, camera, audio, other");
+    assert_eq!(shown(&mut rig, &dev).functions, "keyboard, input that may type, serial port, network, storage, camera, audio, other");
 }
 
+/// The view that a person is asked from says what the device calls itself while it waits, and forgets it with the answer.
+///
+/// Mutants `usb-waiting-unnamed`, `usb-view-unnamed`.
 #[test]
 fn waiting_device_shows_its_name() {
     let dev = stick();
@@ -339,9 +356,13 @@ fn waiting_device_shows_its_name() {
     assert!(!lister.tell(c, d), "said once");
     let r = lister.rows()[slot as usize - 1];
     assert_eq!((r.standing, r.claim, r.maker.as_str(), r.name.as_str()), (Standing::Waiting.code(), c.0, "SanDisk", "Cruzer Blade"));
+    let s = shown(&mut rig, &dev);
+    assert_eq!((s.standing, s.claim, s.maker.as_str(), s.name.as_str()), (Standing::Waiting.code() as u64, c.0, "SanDisk", "Cruzer Blade"));
     rig.usb.answer(c, 1, true).unwrap();
     rig.settle();
     rig.lister.0.tell(c, rig.usb.device(slot).unwrap());
     let r = rig.lister.0.rows()[slot as usize - 1];
     assert_eq!((r.standing, r.claim, r.name.as_str()), (3, 0, ""));
+    let s = shown(&mut rig, &dev);
+    assert_eq!((s.standing, s.claim, s.maker.as_str(), s.name.as_str()), (3, 0, "", ""));
 }

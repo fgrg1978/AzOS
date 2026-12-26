@@ -18,8 +18,9 @@ fn caller_with_handle() -> (u32, u64, domain::Key, domain::Key) {
     let (pd, cd) = (domain::create().unwrap(), domain::create().unwrap());
     let me = 0x7b50_0001;
     ipc_task_pool::shim_bind(me, SLOT);
-    azos_sched::shim_bind_domain(me, pd);
+    // Before the task is in its Domain, whose table a reset closes.
     azos_caps::cap_store::reset(me);
+    azos_sched::shim_bind_domain(me, pd);
     azos_sched::set_current_task_tid(me);
     azos_sched::scheduler::set_current_syscall_filter(SyscallFilter::disabled());
     let h: Cap<DomainTarget> = azos_caps::cap_store::grant(me, CapPerms::RW, cd).unwrap();

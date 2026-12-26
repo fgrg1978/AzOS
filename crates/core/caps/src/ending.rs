@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! The end of an open file or a socket whose capability a sweep took. A close can wait for a device, so the sweep only leaves it here:
+//! The end of an open file or a socket whose capability a sweep took, or that moved and reached nobody. A close can wait for a device, so the sweep only leaves it here:
 //! the sweeping task ends it, or the sweep's caller in a kernel without one. It takes every file from its holder before it closes any,
 //! and leaves one with a step under way for later. Until then it is listed as something that acts ([`super::below`]).
 
@@ -81,7 +81,7 @@ fn place(kind: CapType, resource: u32) -> Option<usize> {
     }
 }
 
-/// What a sweep that takes the capability of `resource` from the table of the Domain `key` has to leave here, if anything.
+/// What is to be left here when the capability of `resource` goes from the table of the Domain `key`, if anything.
 pub(crate) fn ends(kind: CapType, resource: u32, key: u32) -> Option<(CapType, u32)> {
     let hook = END_HOOK.get()?;
     let one = if kind == ty::FILE { ty::FILE } else { ty::SOCKET };
@@ -89,7 +89,7 @@ pub(crate) fn ends(kind: CapType, resource: u32, key: u32) -> Option<(CapType, u
     (crate::cap::made::is_opened(kind, resource) && place(kind, resource).is_some() && its).then_some((one, resource))
 }
 
-/// `resource` lost a capability to a sweep: end it. Under the lock of the list, which its end waits for.
+/// `resource` lost the capability it was held by: end it. Under the lock of the list, which its end waits for.
 pub(super) fn leave(kind: CapType, resource: u32) {
     let Some(i) = place(kind, resource) else { return };
     let mut places = PLACES.lock();

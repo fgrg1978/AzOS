@@ -37,17 +37,22 @@ pub fn stream(from: Role) -> Result<Shared, Status> {
     }
 }
 
-/// A handle on the directory `path` to lend as [`Role::Dir`], and the rights to lend it with: all it takes to work there, or to look where this process may change nothing, and to give it to children of its own. A refusal where this process may lend nothing. `None` for this process's own root, which every child of it can already be given by its row.
+/// A handle on the directory `path` to lend as [`Role::Dir`], and the rights to lend it with: all it takes to work there, or to look where this process may change nothing, and to give it to children of its own. A refusal where this process may lend nothing.
+/// This process's own root goes to look in, and no further, where its row grants the root itself; elsewhere `None`, and the child has what its row gives.
 /// The child's names are beneath it. The caller closes the handle when no child took it.
 pub fn directory(path: &[u8]) -> Result<Option<(HandleWord, DirRights)>, Status> {
     crate::fs::with_abs(path, |abs| {
-        if abs == b"/\0" {
-            return Ok(None);
-        }
         let (dir, name) = crate::fs::beneath(abs)?;
         let mint = |rights: DirRights| {
             answer(invoke_name::<NODE_SUBDIR>(dir, name, u64::from(rights.bits()), 0).0).map(|h| Some((h, rights)))
         };
+        if abs == b"/\0" {
+            return match mint(DirRights::VIEW | DirRights::LEND) {
+                Ok(made) => Ok(made.map(|(h, _)| (h, DirRights::VIEW))),
+                Err(Status::Invalid | Status::CapPerms | Status::Denied) => Ok(None),
+                Err(e) => Err(e),
+            };
+        }
         match mint(DirRights::ALL) {
             Err(Status::Denied | Status::CapPerms) => mint(DirRights::VIEW | DirRights::LEND),
             made => made,

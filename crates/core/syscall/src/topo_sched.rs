@@ -32,80 +32,68 @@
 //! (`SAFETY_TOPO_CLASS_REFUSED`).
 
 use azos_sched::class::SchedClass;
-use azos_topology::RowSched;
 
-/// The highest priority number a topology may give a ring-3 task.
-pub const MAX_TASK_PRIORITY: u32 = azos_sched::IDLE_PRIORITY - 1;
-/// The most urgent priority a topology may give a ring-3 task:
-/// `RT_PRIORITY_THRESHOLD`, 12. Below it the timer tick
-/// never preempts a task, so a ring-3 loop there would starve `net-poll` (12)
-/// and `sys-wdt` (11) on its hart — the starvation that already failed the
-/// `userspace: the companion lies` row once. A row asking for less is raised to
-/// this and the raise is recorded; kernel daemons can always preempt ring 3.
-pub const MIN_TASK_PRIORITY: u32 = azos_sched::RT_PRIORITY_THRESHOLD;
-
-/// What looking a task's row up decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopoSched {
-    /// No topology is installed, or no row has this name.
-    NoRow,
-    /// The row names a class this build does not schedule. Nothing applied.
-    Refused,
-    /// Apply these.
-    Apply {
-        /// Final priority (clamped to the class range, capped below idle).
-        priority: u32,
-        /// `SchedClass` discriminant.
-        class: SchedClass,
-        /// The row's `priority` as written, for the log line.
-        declared: u8,
-        /// The row asked for a priority below [`MIN_TASK_PRIORITY`] and was
-        /// raised to it. The caller records it (`SITE_*_FLOOR`).
-        floored: bool,
-        /// The row declares a real-time profile in a class
-        /// with `admission_control`. The task must be given this reservation
-        /// (`azos_sched::rt::reserve`) BEFORE it runs at `priority`; when
-        /// `priority` is in the band (below [`MIN_TASK_PRIORITY`]) the
-        /// reservation is what admits it there (a
-        /// ring-3 row may enter the band only with a CBS reservation that
-        /// passes admission). If the reservation is refused, the caller runs
-        /// the task at [`band_refused_priority`] without one, or fails.
-        rt: Option<azos_sched::rt::Reservation>,
-    },
-}
+use crate::row_start::{self, Refusal};
+pub use crate::row_start::{band_refused_priority, Start, TopoSched, MAX_TASK_PRIORITY, MIN_TASK_PRIORITY};
 
 /// Resolve the row named `name`.
 pub fn resolve(name: &[u8]) -> TopoSched {
     let Some(topo) = azos_topology::get() else { return TopoSched::NoRow };
-    match topo.row_sched(name) {
-        RowSched::NoRow => TopoSched::NoRow,
-        // An installed topology passed `admission_check`, which refuses a row
-        // naming an undeclared class; if one got here anyway it is refused
-        // the same way as a class the build lacks.
-        RowSched::UndeclaredClass => TopoSched::Refused,
-        RowSched::Apply { class_name, declared, priority } => {
-            match SchedClass::from_name(class_name.as_bytes()) {
-                Some(class) => {
-                    let rt = row_reservation(name);
-                    // A row with a reservation keeps its class priority, band
-                    // included; one without stays at or above the floor.
-                    let floor = if rt.is_some() { 0 } else { MIN_TASK_PRIORITY };
-                    let (priority, floored) = azos_topology::ring3_priority(
-                        priority as u32, floor, MAX_TASK_PRIORITY);
-                    TopoSched::Apply { priority, class, declared, floored, rt }
-                }
-                None => TopoSched::Refused,
-            }
-        }
-    }
+    row_start::judge(topo.row_sched(name), || row_reservation(name))
 }
 
-/// The priority a ring-3 task whose band reservation was refused runs at
-/// instead: its row's priority raised to the ring-3 floor, exactly what a row
-/// without a profile gets (that rule stands for every task that
-/// holds no admitted reservation).
-pub fn band_refused_priority(priority: u32) -> u32 {
-    azos_topology::ring3_priority(priority, MIN_TASK_PRIORITY, MAX_TASK_PRIORITY).0
+/// Give the task `tid`, which starts from the row `row`, what the row says of who it is and how it runs ([`row_start::apply`]).
+/// The one way for a spawn and for the autorun loader, after the row and the image are the task's: the reservation is judged on
+/// them. `record` takes the site (`SITE_*`) and the task of each refusal. Returns what was applied of `sched`.
+pub fn apply_row(tid: u32, row: &str, sched: TopoSched, start: Start, record: fn(u8, u32)) -> TopoSched {
+    let on = Starting { tid, idx: azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX), row, start, record };
+    row_start::apply(azos_topology::get(), tid, row, sched, start, &on)
+}
+
+struct Starting<'a> {
+    tid: u32,
+    idx: usize,
+    row: &'a str,
+    start: Start,
+    record: fn(u8, u32),
+}
+
+impl row_start::Scheduler for Starting<'_> {
+    fn reserve(&self, r: azos_sched::rt::Reservation) -> bool {
+        azos_sched::rt::reserve(self.idx, r).is_ok()
+    }
+
+    fn unpin(&self) {
+        // The child was created on that CPU. The loader never was: it keeps the place its own task has.
+        if let Start::Spawn { .. } = self.start {
+            azos_sched::scheduler::set_task_cpu_affinity(self.tid, azos_sched::row_gate::exec_pin(None));
+        }
+    }
+
+    fn settle(&self, priority: u32, class: SchedClass, reserved: bool) {
+        match self.start {
+            Start::Autorun => {
+                azos_sched::set_current_sched_params(priority, class as u8);
+            }
+            // The child was created in its class, at its priority without a reservation.
+            Start::Spawn { .. } if reserved => azos_sched::rt::set_base_priority(self.idx, priority),
+            Start::Spawn { .. } => {}
+        }
+        apply_timer_slack(self.tid, self.row);
+        apply_call_budget(self.tid, self.row);
+    }
+
+    fn refused(&self, what: Refusal) {
+        let site = match (self.start, what) {
+            (Start::Autorun, Refusal::Class) => SITE_AUTORUN,
+            (Start::Autorun, Refusal::Floor) => SITE_AUTORUN_FLOOR,
+            (Start::Autorun, Refusal::Reservation) => SITE_AUTORUN_RT,
+            (Start::Spawn { .. }, Refusal::Class) => SITE_SPAWN,
+            (Start::Spawn { .. }, Refusal::Floor) => SITE_SPAWN_FLOOR,
+            (Start::Spawn { .. }, Refusal::Reservation) => SITE_SPAWN_RT,
+        };
+        (self.record)(site, self.tid);
+    }
 }
 
 /// The EDF + CBS reservation the row named `name` declares,
@@ -162,14 +150,9 @@ pub fn row_reservation(name: &[u8]) -> Option<azos_sched::rt::Reservation> {
     })
 }
 
-/// [`azos_topology::BandEntry`] of the row named `name`, `None` with no
-/// topology or no such row. `NotLocked` is refused at spawn (`Denied`) and
-/// keeps the autorun program at the ring-3 floor; topology admission refuses
-/// it first, so with an installed topology it is defence in depth.
-pub fn row_band_entry(name: &[u8]) -> Option<azos_topology::BandEntry> {
-    let topo = azos_topology::get()?;
-    let ti = topo.tasks().iter().position(|t| t.name.as_bytes() == name)?;
-    Some(topo.row_band_entry(ti))
+/// May a task start from the row `row` ([`row_start::may_start`])? A spawn, the autorun loader and an exec into another row ask.
+pub fn may_start(row: &str) -> bool {
+    azos_topology::get().is_none_or(|t| row_start::may_start(t, row))
 }
 
 // The topology's band threshold is the scheduler's.
@@ -194,7 +177,7 @@ pub fn image_is_realtime(image: &'static str, fallback: Option<&'static str>) ->
     matches!(resolve_image(image, fallback).0, TopoSched::Apply { class, .. } if class.is_realtime())
 }
 
-/// May a task exec into the row named `row`? Not when the row declares a
+/// May a task exec into the row named `row`? Not when no task may start from it ([`may_start`]), nor when the row declares a
 /// real-time reservation: admission (`azos_sched::rt::check`/`reserve`, the
 /// hart it is pinned to) is a spawn's, and an exec gives the reservation to no
 /// one.
@@ -202,7 +185,7 @@ pub fn image_is_realtime(image: &'static str, fallback: Option<&'static str>) ->
 /// Plan: broader than needed; the precise rule is `rt::check` of the row's
 /// reservation before the image is built and `rt::reserve` after the commit.
 pub fn exec_may_enter(row: &str) -> bool {
-    !matches!(resolve(row.as_bytes()), TopoSched::Apply { rt: Some(_), .. })
+    may_start(row) && !matches!(resolve(row.as_bytes()), TopoSched::Apply { rt: Some(_), .. })
 }
 
 /// What the row of `profile`'s image, whose budget is `mem`, asks of the task `tid` of row `own`, which would exec into it and keep
@@ -262,7 +245,7 @@ pub fn apply_exec_row(tid: u32, row: &str) {
 /// no such task: nothing recorded (and a slot's reuse clears the bit).
 /// Whether the bit gives the task any slack is the scheduler's decision
 /// (`QOS_TIMER_TOLERANCE_ROWS_ONLY`, the task's class and QoS hint).
-pub fn apply_timer_slack(tid: u32, row: &str) {
+fn apply_timer_slack(tid: u32, row: &str) {
     let on = azos_topology::get().is_some_and(|t| t.row_timer_slack(row.as_bytes()));
     if !on {
         return;
@@ -278,57 +261,11 @@ pub fn apply_timer_slack(tid: u32, row: &str) {
 /// against when the task holds no reservation of its own
 /// (`ipc_deadline::admit`), and the most each call then spends on its caller's reservation (`rt::call_is_over`). No topology, no row, no budget declared, or no
 /// such task: nothing recorded (a slot's reuse clears it).
-pub fn apply_call_budget(tid: u32, row: &str) {
+fn apply_call_budget(tid: u32, row: &str) {
     let place = azos_topology::get().and_then(|t| t.row_place(row.as_bytes()));
     let Some(us) = place.map(|p| p.call_budget_us).filter(|&us| us != 0) else { return };
     if let Some(sc) = azos_sched::idx_for_tid(tid).and_then(azos_sched::classes::sc_of) {
         sc.set_call_budget(us as u64);
-    }
-}
-
-/// Innovation B4: give task `tid` its principal kind and publish the envelope
-/// each kind is held to, once per spawn where the row is applied. The kind is,
-/// in order: the one the row declares for itself (`principal = ...` in its
-/// `[task.NAME]`, CAPS.TOML); the one its class declares (SCHED.TOML) when that
-/// is not `System`; the one of `spawner` (a task started by an agent, a user's
-/// session or a service stays that, unless its own row says otherwise: it
-/// cannot leave its spawner's provenance by being spawned); `System`. What the
-/// spawner had read goes to the child by `label::descend`. The send path then reads a
-/// bit, never a name (`azos_ipc::endpoint::label`). No topology, no row or no
-/// such class: the task has no principal and the table is left as it was.
-///
-/// The row's `requests_apart` (`label::request`) and `threads_apart` (`label::read`) are published beside the principal.
-///
-/// The envelope of a kind is the meet over every class that declares it: the
-/// table only ever tightens, so applying it again for each spawn is harmless.
-pub fn apply_principal(tid: u32, row: &str, spawner: Option<u32>) {
-    use azos_ipc::endpoint::label;
-    use azos_topology::{Envelope, PrincipalKind};
-    // The label bits and the topology's kinds are numbered alike.
-    const _: () = assert!(
-        PrincipalKind::System as u8 == 0
-            && PrincipalKind::Service as u8 == 1
-            && PrincipalKind::User as u8 == 2
-            && PrincipalKind::Agent as u8 == 3
-    );
-    const _: () = assert!(Envelope::Contained as u8 == label::LEVEL_MAX);
-    let Some(topo) = azos_topology::get() else { return };
-    if !label::ENABLED {
-        return;
-    }
-    for c in topo.classes() {
-        label::set_envelope(c.principal as u8, c.envelope as u8);
-    }
-    label::set_apart(tid, topo.row_requests_apart(row.as_bytes()));
-    label::set_threads_apart(tid, topo.row_threads_apart(row.as_bytes()));
-    let class = topo.row_class(row.as_bytes());
-    let named = topo.named_principal(row.as_bytes()).map(|k| k as u8);
-    let inherited = || spawner.and_then(|p| azos_abi::ipc_msg::inherited_principal(label::principal_of(p)));
-    // A class that declares `System` (the default) says nothing: the row is
-    // then the spawner's. No row and no class, no principal.
-    let kind = named.or_else(inherited).or(class.map(|c| c.principal as u8));
-    if let Some(kind) = kind {
-        label::set_principal(tid, kind);
     }
 }
 
@@ -369,7 +306,7 @@ pub const SITE_DONATION_FLOOR: u8 = 5;
 /// admission (`detail` = the task's TID, 0 when no task was created). The
 /// task never enters the band without one.
 pub const SITE_SPAWN_RT: u8 = 6;
-/// See [`SITE_SPAWN_RT`], for the autorun loader.
+/// See [`SITE_SPAWN_RT`], for the autorun loader. Also of a program not started ([`may_start`]).
 pub const SITE_AUTORUN_RT: u8 = 7;
 /// An SQ poller refused because its ring's owner is real-time: the poller runs fair and
 /// could not keep the owner's reservation (`ioring_sqpoll.rs`). `detail` is the owner's TID.

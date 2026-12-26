@@ -306,6 +306,26 @@ host_job host_canary_row "audref: resume afresh canary" audit-tests audref-resum
     a_restart_writes_no_record_twice_and_skips_none
 host_job host_canary_row "audref: lap unreported canary" audit-tests canary-no-overrun \
     a_lapped_auditor_says_which_records_and_the_verifier_reports_them_missing
+host_job mutant_row "seclog: loss counted by a seal before it canary" seclog-loss-counted-untold
+host_job mutant_row "seclog: declaration past a seal forgotten canary" seclog-loss-uncovered-forgotten
+host_job mutant_row "seclog: slow producer given up early canary" seclog-pending-by-read
+host_job mutant_row "seclog: dropped declaration forgotten canary" seclog-dropped-claim-forgotten
+host_job mutant_row "seclog: lapped declaration forgotten canary" seclog-lapped-claim-forgotten
+host_job mutant_row "seclog: lapped declaration counted canary" seclog-lapped-declaration-counted
+host_job mutant_row "seclog: dropped loss forgotten canary" seclog-dropped-loss-forgotten
+host_job mutant_row "seclog: untold loss sealed canary" seclog-untold-loss-sealed
+host_job mutant_row "seclog: lapped loss forgotten canary" seclog-lapped-loss-forgotten
+host_job mutant_row "seclog: unread loss sealed canary" seclog-unread-loss-sealed
+host_job mutant_row "seclog: seal ahead of a loss canary" seclog-seal-ahead-of-loss
+host_job mutant_row "seclog: loss joined over a record canary" seclog-lost-joined-over-gap
+host_job mutant_row "seclog: written batch claims nothing canary" seclog-batch-loss-unclaimed
+host_job mutant_row "logd: loss of a refused batch kept canary" logd-refused-loss-kept
+host_job mutant_row "logd: loss before the start told twice canary" logd-start-loss-told-twice
+host_job mutant_row "logd: list of losses overflows canary" logd-lost-list-overflows
+host_job mutant_row "seclog: cut line read as a record canary" seclog-verify-cut-line-read
+host_job mutant_row "logstore: repeated write without a seam canary" logstore-repeat-without-seam
+host_job mutant_row "logstore: cut line left open canary" logstore-cut-line-open
+host_job mutant_row "logstore: resume after a cut record canary" logstore-cut-record-resumed
 # POSIX pipe (azos_bytepipe): each canary breaks one of the four emulation
 # points, the recovery of a lock a dying process owned, a wait's exit on stop,
 # or the scatter page-size check, and requires exactly its test to fail.

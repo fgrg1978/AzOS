@@ -38,7 +38,10 @@ struct Table;
 
 impl crate::file_ops::FileOps for Table {
     fn open_at(&self, _: &[u8], _: &[u8], _: azos_abi::fs::OpenFlags) -> i64 { -1 }
-    fn close(&self, _: i32) -> i64 { 0 }
+    fn close(&self, file: i32) -> i64 {
+        files().iter_mut().filter(|f| f.0 == file).for_each(|f| f.1 = false);
+        0
+    }
     fn read(&self, _: i32, _: azos_abi::fs::Place, _: &mut [u8]) -> i64 { -1 }
     fn write(&self, _: i32, _: azos_abi::fs::Place, _: &[u8]) -> i64 { -1 }
     fn dup(&self, _: i32) -> i64 { -1 }
@@ -59,6 +62,15 @@ impl crate::file_ops::FileOps for Table {
         f.2 = to;
         Ok(())
     }
+    fn give_back(&self, file: i32, holder: u32, owner: u32) -> bool {
+        let mut t = files();
+        let Some(f) = t.iter_mut().find(|f| f.0 == file && f.1 && f.2 == holder) else { return false };
+        f.1 = !crate::ending::owner_ended(owner);
+        if f.1 {
+            f.2 = owner;
+        }
+        f.1
+    }
 }
 
 static TABLE: Table = Table;
@@ -68,6 +80,7 @@ struct Scene;
 impl Drop for Scene {
     fn drop(&mut self) {
         cap_store::__clear_move_claim_hook_for_tests();
+        cap_store::__clear_end_hook_for_tests();
         crate::file_ops::__file_ops_clear_for_tests();
         files().clear();
         for tid in [A, B, C] {
@@ -85,6 +98,7 @@ fn scene() -> Scene {
     files().clear();
     crate::file_ops::set_file_ops(&TABLE);
     cap_store::set_move_claim_hook(super::move_claim);
+    cap_store::set_end_hook(&crate::ending::END);
     Scene
 }
 
@@ -185,6 +199,66 @@ fn exiting_receiver_returns_file() {
     assert!(held(A, h));
 }
 
+fn fill(tid: u32) {
+    let free = cap_store::with_table(tid, |t| t.free_slots()).unwrap();
+    for i in 0..free {
+        cap_store::grant::<File>(tid, CapPerms::RW, 5000 + i as u32).unwrap();
+    }
+}
+
+/// `file` goes from A to B in a message that goes nowhere, and `between` happens before it is undone: how many were lost.
+fn undone(file: i32, between: impl FnOnce()) -> usize {
+    open(file, A);
+    let x = [CapXfer::new(grant(A, file), false)];
+    let mut got = [azos_abi::cap::CAP_NULL];
+    assert_eq!(cap_store::move_caps(A, B, &x, false, &mut got), Ok(1));
+    assert_eq!(owner(file), Some(B));
+    between();
+    let lost = cap_store::undo_move_caps(A, B, &x, &got, &mut [azos_abi::cap::CAP_NULL]);
+    assert_eq!(cap_store::occupied(B), 0, "the receiver kept a capability of a message it never got");
+    lost
+}
+
+/// The sender ends before or after its file comes back: closed either way, never open for the next task with its number.
+///
+/// **Mutant** `file-back-to-the-ended`: the file is A's again, and nothing closes it.
+#[test]
+fn ended_sender_gets_no_file() {
+    let _g = serial();
+    let _s = scene();
+    let lost = undone(20, || {
+        azos_sched::shim_set_exiting(A, true);
+        exit_of(A);
+    });
+    assert_eq!((lost, owner(20)), (1, None), "the exit came first");
+    azos_sched::shim_set_exiting(A, false);
+    assert_eq!((undone(21, || {}), owner(21)), (0, Some(A)));
+    exit_of(A);
+    assert_eq!(owner(21), None, "the exit came last");
+}
+
+/// A sender at its descriptor quota gets back what was its own.
+///
+/// **Mutant** `file-back-within-quota`: the quota refuses it.
+#[test]
+fn full_sender_gets_its_file_back() {
+    let _g = serial();
+    let _s = scene();
+    let lost = undone(22, || (0..QUOTA as i32).for_each(|n| open(100 + n, A)));
+    assert_eq!((lost, owner(22)), (0, Some(A)));
+}
+
+/// A sender whose capability table is full cannot take it back: the file is closed, and counted among the lost.
+///
+/// **Mutant** `lost-file-stays-open`: B holds it open with no name for it.
+#[test]
+fn lost_file_is_closed() {
+    let _g = serial();
+    let _s = scene();
+    let lost = undone(23, || fill(A));
+    assert_eq!((lost, owner(23)), (1, None));
+}
+
 /// **Canary** `file-move-claim-no-undo-canary`: a move that fails after the label moved leaves it with B.
 #[test]
 fn failed_move_returns_label() {
@@ -192,10 +266,7 @@ fn failed_move_returns_label() {
     let _s = scene();
     open(11, A);
     let h = grant(A, 11);
-    let free = cap_store::with_table(B, |t| t.free_slots()).unwrap();
-    for i in 0..free {
-        cap_store::grant::<File>(B, CapPerms::RW, 5000 + i as u32).unwrap();
-    }
+    fill(B);
     assert_eq!(send(A, B, h, false), Err(CapError::NoSpace));
     assert_eq!(owner(11), Some(A), "the label stayed with the receiver whose table was full");
     assert!(held(A, h));

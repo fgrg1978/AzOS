@@ -98,6 +98,29 @@ mod commands {
         assert_eq!(folder_rights(b"/fat/TREE.ELF", b"true"), Some(DirRights::VIEW), "a name counts only in the image of all six");
     }
 
+    /// At `/` the commands from uutils, which hold no folder, are lent the root, to look in and lend no further; other programs
+    /// read from `/` by their rows. Below it a folder goes with the right to lend it on. The root is named `.` to the kernel.
+    ///
+    /// **Canary.** `sh-root-unlent-canary`, `sh-root-lent-on-canary`.
+    #[test]
+    fn root_goes_to_cat_to_look() {
+        use crate::jail::{below_root, working_rights};
+        use crate::path::lent_at_root;
+        assert!(lent_at_root(UUTILS));
+        assert!(lent_at_root(command_image(b"cat", false).unwrap()));
+        for other in [COREUTIL, TOOLBOX, AZPKG, command_image(b"true", false).unwrap(), &b"/fat/RG.ELF"[..]] {
+            assert!(!lent_at_root(other), "{}", String::from_utf8_lossy(other));
+        }
+        for root in [&b"/"[..], b"//"] {
+            assert_eq!(working_rights(root, DirRights::VIEW), DirRights::VIEW);
+            assert_eq!(working_rights(root, DirRights::WORK), DirRights::VIEW, "never a change at the root");
+        }
+        assert_eq!(working_rights(b"/fat", DirRights::VIEW), DirRights::VIEW | DirRights::LEND);
+        assert_eq!(below_root(b"/\0"), b".\0");
+        assert_eq!(below_root(b"//\0"), b".\0");
+        assert_eq!(below_root(b"/fat/UU\0"), b"fat/UU\0");
+    }
+
     /// The package tool gets the file a person names and no folder, so it starts from any of them.
     ///
     /// Mutants `sh-package-file-unlent`, `sh-package-tool-folder-lent`.

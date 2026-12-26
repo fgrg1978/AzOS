@@ -64,6 +64,7 @@ pub mod row_seed;
 #[cfg(feature = "personality-foreign")]
 pub mod foreign_fork;
 pub mod threads;
+pub mod row_start;
 pub mod topo_sched;
 pub use azos_devhost::motor_host;
 pub use azos_devhost::authority_host;
@@ -92,6 +93,7 @@ pub mod khost;
 pub mod vdso_notify;
 pub mod ushell;
 pub mod exec_grant;
+pub mod package_files;
 #[cfg(feature = "personality-linux")]
 pub mod linux;
 #[cfg(feature = "personality-linux")]

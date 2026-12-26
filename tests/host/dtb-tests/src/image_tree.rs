@@ -4,7 +4,7 @@
 
 use crate::device_nodes::{be32, be64, cstr, B};
 use azos_dtb::dt_image::{identity, merge, MergeFault, Merged, MERGE_ROOM};
-use azos_dtb::{dtb_bootargs, dtb_cpu_regs, dtb_devices, dtb_mem_map, dtb_node_prop, dtb_root_child_prop, BootMemMap};
+use azos_dtb::{dtb_leaves_out, dtb_bootargs, dtb_cpu_regs, dtb_devices, dtb_mem_map, dtb_node_prop, dtb_root_child_prop, BootMemMap};
 
 const PAGE: u64 = 4096;
 const GIB: u64 = 1 << 30;
@@ -20,19 +20,21 @@ struct Tree {
     bootargs: &'static str,
     seed: Vec<u8>,
     extra: bool,
+    /// `/chosen/azos,missing`.
+    missing: &'static [u8],
 }
 
 fn image() -> Tree {
     Tree {
         ram: vec![(0x8000_0000, 8 * GIB)], no_map: vec![], cpus: vec![0, 1, 2, 3], mac: Some([0; 6]), uart: 0x1000_0000,
-        bootargs: "quiet", seed: vec![], extra: false,
+        bootargs: "quiet", seed: vec![], extra: false, missing: b"",
     }
 }
 
 fn firmware() -> Tree {
     Tree {
         ram: vec![(0x8000_0000, 2 * GIB)], no_map: vec![(0x8000_0000, 0x20_0000)], cpus: vec![0, 1, 2], mac: Some([0x52, 0, 0, 1, 2, 3]),
-        uart: 0x6666_0000, bootargs: "init=/evil", seed: vec![7; 48], extra: true,
+        uart: 0x6666_0000, bootargs: "init=/evil", seed: vec![7; 48], extra: true, missing: b"",
     }
 }
 
@@ -43,6 +45,9 @@ impl Tree {
         b.begin("chosen").prop("bootargs", &cstr(self.bootargs));
         if !self.seed.is_empty() {
             b.prop("rng-seed", &self.seed);
+        }
+        if !self.missing.is_empty() {
+            b.prop("azos,missing", self.missing);
         }
         b.end();
         b.begin("cpus").prop("#address-cells", &be32(1)).prop("#size-cells", &be32(0));
@@ -108,6 +113,24 @@ fn only_firmware_facts_are_taken() {
     assert_eq!(&line[..n], b"quiet");
     assert_eq!(unsafe { dtb_root_child_prop(tree.as_ptr(), b"chosen", b"rng-seed") }, Some(&[7u8; 48][..]));
     assert_eq!(unsafe { dtb_root_child_prop(fw.as_ptr(), b"chosen", b"rng-seed") }, Some(&[0u8; 48][..]), "taken once");
+}
+
+/// A TPM the firmware's ACPI tables name keeps its name, whatever the image says there, and no other name comes with it.
+/// **Mutant** `dt-image-tpm-name-lost`: red.
+#[test]
+fn named_tpm_outlives_firmware_tree() {
+    // SAFETY: whole trees.
+    let says = |t: &[u8], what: &[u8]| unsafe { dtb_leaves_out(t.as_ptr(), what) };
+    for own in [&b""[..], &b"power-button\0"[..]] {
+        for (missing, named) in [(&b""[..], false), (&b"power-button\0tpm\0"[..], true), (&b"tpm-spi\0"[..], false)] {
+            let (_, tree, _) = joined(&Tree { missing: own, ..image() }, &Tree { missing, ..firmware() }).unwrap();
+            assert_eq!(says(&tree, b"tpm"), named, "{missing:?} over {own:?}");
+            assert_eq!(says(&tree, b"power-button"), !own.is_empty() && !named, "{missing:?} over {own:?}");
+            assert_eq!(devices(&tree), devices(&image().blob()));
+        }
+    }
+    let (_, tree, _) = joined(&Tree { missing: b"tpm\0", ..image() }, &firmware()).unwrap();
+    assert!(says(&tree, b"tpm"), "the image's own word stays");
 }
 
 /// A CPU the machine does not have is off, whatever its node says; one the image does not name is not used.

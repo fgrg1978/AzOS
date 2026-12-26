@@ -370,7 +370,7 @@ fn ring_calls_refuse_unread_registers() {
 #[test]
 fn sized_ring_maps_every_page() {
     const N: u64 = 256;
-    if N > azos_limits::IORING_SQ_MAX as u64 { return; }
+    host_needs!(N <= azos_limits::IORING_SQ_MAX as u64, "CONFIG_IORING_SQ_MAX=256");
     let _g = serial();
     let (_s, pt) = ring3();
     let cap = sys_ioring_create_typed(SCRATCH as u64, 0, N);
@@ -2518,9 +2518,7 @@ fn ring_call_spends_declassify_warrant() {
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
     use azos_ipc::endpoint::label;
     const OWNER: u32 = 43;
-    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(label::ENABLED && azos_caps::cap::SLOT_EXT, "CONFIG_IPC_LABELS=y+CONFIG_CAP_SLOT_EXT=y");
     let _g = serial();
     let (_s, pt) = ring3_as(OWNER);
     azos_sched::shim_bind_domain(OWNER, 7);
@@ -2544,9 +2542,7 @@ fn polled_call_keeps_owner_warrant() {
     host_needs!(azos_limits::IORING_SQPOLL, "CONFIG_IORING_SQPOLL=y");
     use azos_abi::ipc_msg::{LABEL_AGENT, LABEL_USER};
     use azos_ipc::endpoint::label;
-    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(label::ENABLED && azos_caps::cap::SLOT_EXT, "CONFIG_IPC_LABELS=y+CONFIG_CAP_SLOT_EXT=y");
     let _g = serial();
     let (_s, _p, _f, owner, ring, r) = polled_ring();
     azos_sched::scheduler::shim_set_task_filter(owner, Some(SyscallFilter::disabled()));
@@ -2573,9 +2569,7 @@ fn declassified_drive_spends_once() {
     use azos_caps::cap::{caveat, ty, Caveat, Caveats, Warrant};
     use azos_ipc::endpoint::label;
     const OWNER: u32 = 44;
-    if !label::ENABLED || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(label::ENABLED && azos_caps::cap::SLOT_EXT, "CONFIG_IPC_LABELS=y+CONFIG_CAP_SLOT_EXT=y");
     let _g = serial();
     let (_s, pt) = ring3_as(OWNER);
     azos_sched::shim_bind_domain(OWNER, 7);

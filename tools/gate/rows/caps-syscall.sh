@@ -272,6 +272,8 @@ host_job host_canary_row "exec: below security floor canary" syscall-tests exec-
     a_package_below_its_security_floor_is_refused_whatever_the_grants
 host_job mutant_row "exec: digest bound twice canary" exec-digest-bound-twice
 host_job mutant_row "exec: digest table unsorted canary" exec-table-unsorted
+host_job mutant_row "exec: a set program sought by its file canary" exec-set-by-file-name
+host_job mutant_row "exec: a set file over a shipped name canary" exec-set-file-over-shipped
 host_job mutant_row "exec: a program of the set keeps calls canary" exec-set-keeps-calls
 host_job mutant_row "exec: a program of the set gains calls canary" exec-set-gains-calls
 } # gate rows
@@ -475,6 +477,11 @@ host_job host_canary_row "cap: table claimed from a live process canary" cap-tes
 host_job host_canary_row "cap: table owner shown before the wipe canary" cap-tests claim-owner-first-canary \
     owner_shows_after_the_wipe
 host_job mutant_row "cap: late reader takes the heir's capability canary" late-read-of-the-heir
+host_job mutant_row "cap: a closed table is claimed again canary" closed-table-claimed
+host_job mutant_row "domain: a closed table is kept canary" closed-domain-keeps-table
+host_job mutant_row "cap: a revoke gives a spent use back canary" revoke-gives-uses-back
+host_job mutant_row "cap: an undone copy keeps the quota canary" undone-copy-keeps-quota
+host_job mutant_row "spawn: an undone loan keeps the quota canary" undone-loan-keeps-quota
 host_job mutant_row "net: a socket without a grant canary" domain-socket-ambient
 host_job mutant_row "net: a failed make keeps its socket canary" net-failed-make-leaks
 host_job mutant_row "net: an accept gives a role-less socket canary" net-accept-gives-socket
@@ -641,6 +648,7 @@ host_job mutant_row "fork: an expired handle is a source canary" fork-source-tak
 host_job opt_host_row "handles: fork words unmasked" cap-tests CONFIG_CAP_HANDLE_MASK=n fork_keeps_words
 host_job opt_host_row "handles: spawn words unmasked" cap-tests CONFIG_CAP_HANDLE_MASK=n spawn_draws_its_own
 host_job opt_host_row "handles: exec words unmasked" cap-tests CONFIG_CAP_HANDLE_MASK=n exec_draws_again
+host_job opt_host_row "caps: tables of several chunks" cap-tests CONFIG_CAP_CHUNK_SLOTS=64 chunks::
 } # gate rows
 
 # gate-slot: usb_limits_row 370
@@ -1308,7 +1316,7 @@ host_job host_canary_row "shm: revoked loan canary" syscall-tests loan-lost-kill
 host_job host_canary_row "shm: lost loan aliases canary" syscall-tests loan-lost-aliases-canary lost_loan_is_no_alias
 host_job host_canary_row "shm: lost loan address canary" syscall-tests loan-record-reaped-canary \
     lost_loan_keeps_its_address
-host_job host_canary_row "shm: unrestorable loan canary" syscall-tests loan-restore-kills-canary \
+host_job zpool_host_canary_row "shm: unrestorable loan canary" loan-restore-kills-canary \
     unrestorable_loan_reads_zeros
 host_job host_canary_row "shm: refused handle close canary" syscall-tests shm-close-unmaps-canary \
     closed_copy_keeps_the_map
@@ -1760,6 +1768,11 @@ host_job host_canary_row "file: move no restamp canary" syscall-tests file-move-
 host_job host_canary_row "file: move to exiting receiver canary" syscall-tests file-move-claim-no-liveness-canary exiting_receiver_refuses_the_file
 host_job host_canary_row "file: move exit recheck canary" syscall-tests file-move-claim-no-undo-canary exiting_receiver_returns_file
 host_job host_canary_row "file: failed move keeps label canary" syscall-tests file-move-claim-no-undo-canary failed_move_returns_label
+host_job mutant_row "file: back to a sender that ended canary" file-back-to-the-ended
+host_job mutant_row "file: back within the quota canary" file-back-within-quota
+host_job mutant_row "file: undelivered object stays open canary" lost-object-stays-open
+host_job mutant_row "file: lost file stays open canary" lost-file-stays-open
+host_job mutant_row "sock: lost socket stays open canary" lost-socket-stays-open
 host_job host_canary_row "file: label claimed under locks canary" cap-tests file-move-no-reserve-canary file_label_reserved_first
 host_job host_canary_row "file: refused move label canary" cap-tests file-move-no-release-canary refused_move_returns_the_label
 host_job host_canary_row "file: unsolicited push canary" cap-tests file-push-unsolicited-canary file_push_requires_server_consent

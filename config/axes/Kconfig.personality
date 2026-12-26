@@ -66,6 +66,9 @@ config PERSONALITY_LINUX
       and every capability check of the native call stands.
 
       Off, the table is compiled out and a Linux row is refused at spawn.
+      On in Separation static or Confidential it is allowed, and each boot
+      names it as weaker than the level and records it, and with it
+      RV_MISALIGNED_KILL, which it turns off.
       Answered today: file, pipe, directory, memory, time, identity and
       tty calls; clone in the fork and vfork shapes (the child is
       seeded from its row and shares the parent's open descriptions),

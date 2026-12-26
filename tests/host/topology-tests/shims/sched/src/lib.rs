@@ -108,6 +108,28 @@ pub mod tid_scan;
 #[path = "../../../../../../crates/core/sched/src/seed_row.rs"]
 pub mod seed_row;
 
+// The classes a row may name (`row_start.rs`).
+#[path = "../../../../../../crates/core/sched/src/class.rs"]
+pub mod class;
+
+/// As in `crates/core/sched/src/task.rs`.
+pub const IDLE_PRIORITY: u32 = 31;
+/// See [`IDLE_PRIORITY`].
+pub const RT_PRIORITY_THRESHOLD: u32 = 12;
+
+pub mod rt {
+    /// As `azos_sched::rt::Reservation`. Nothing here admits one: a test answers for it.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reservation {
+        pub runtime_us: u64,
+        pub period_us: u64,
+        pub deadline_us: u64,
+        pub cpu_mask: u64,
+        pub band: bool,
+        pub level: u32,
+    }
+}
+
 struct Slots;
 
 impl tid_scan::Slots for Slots {
@@ -249,6 +271,11 @@ pub mod domain {
 
     pub fn close_out(key: u32) -> bool {
         orders(|o| o.iter_mut().find(|e| e.0 == key).map(|e| e.1 = Withdrawal::Ended).is_some())
+    }
+
+    /// No table closes for good here: a test grants to a task it reset.
+    pub fn keeps_table(key: u32) -> bool {
+        key != NONE
     }
 
     pub fn order_on(key: u32) -> Option<u32> {

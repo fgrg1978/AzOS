@@ -15,7 +15,8 @@ const SPAWN: &str = include_str!("../../../../crates/core/syscall/src/spawn.rs")
 /// within the ring-3 default, not without a budget.
 ///
 /// **Canary.** Make `staging_frames` return 0 (no budget) for `None`: the first
-/// assertion fails. An early `return 0` in the loader's `staging_limit`: the last.
+/// assertion fails. An early `return 0` in the loader's `staging_limit`: the last but one.
+/// Mutant `autorun-set-by-file-name`: the last.
 #[test]
 fn staging_without_topology_is_bounded() {
     let limit = staging_frames(None, FRAME);
@@ -28,6 +29,7 @@ fn staging_without_topology_is_bounded() {
     let at = |needle: &str| LOADER.find(needle).unwrap_or_else(|| panic!("{needle} not in the loader"));
     let body = &LOADER[at("fn staging_limit(")..at("fn refuse_image_room(")];
     assert!(body.contains("staging_frames(") && !body.contains("return"), "the loader's lookup has its own way out");
+    assert!(body.contains("package_files::row_of_file("), "a program of a package's set has the budget of its row");
 }
 
 /// A refused image is never kept for the next spawn. The frames the verified-image cache keeps are captured

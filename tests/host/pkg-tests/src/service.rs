@@ -30,6 +30,10 @@ pub struct MemVol {
     /// The active and last confirmed slot the OTA endpoint reports; `None` is
     /// an installer whose row grants no OTA endpoint.
     pub slots: Option<(u8, u8)>,
+    /// What it says once it was asked: the record changed meanwhile.
+    pub slots_later: Option<(u8, u8)>,
+    /// The slot this boot runs from, when it is not the active one; `Some(None)`: nothing says which.
+    pub running: Option<Option<u8>>,
     /// Open files: path, read position, buffer being written (committed at
     /// close, as a FAT volume does), whether it is a write.
     pub handles: HashMap<FileHandle, (Vec<u8>, usize, Vec<u8>, bool)>,
@@ -134,6 +138,9 @@ impl Source for MemBundle {
 }
 
 impl Store for Shared<'_> {
+    fn slot_is_free(&mut self, slot: u8) -> bool {
+        self.boot_slots().is_some_and(|(active, _, running)| azos_packages::update::free_slot(active, running) == Ok(slot))
+    }
     fn open_read(&mut self, path: &[u8]) -> Result<FileHandle, IoErr> {
         let mut v = self.0.borrow_mut();
         if !v.files.contains_key(path) {
@@ -246,8 +253,13 @@ impl<'a> Volume for Shared<'a> {
         }
         Ok(MemBundle(obj[..len].to_vec()))
     }
-    fn boot_slots(&mut self) -> Option<(u8, u8)> {
-        self.0.borrow().slots
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)> {
+        let mut v = self.0.borrow_mut();
+        let (active, last_good) = v.slots?;
+        if let Some(later) = v.slots_later.take() {
+            v.slots = Some(later);
+        }
+        Some((active, last_good, v.running.unwrap_or(Some(active))))
     }
     fn write_file(&mut self, path: &[u8], data: &[u8]) -> Result<(), VolErr> {
         let mut v = self.0.borrow_mut();
@@ -314,9 +326,10 @@ fn rig() -> Rig {
     Rig::new(MemVol::device(&dev(), &owner()))
 }
 
+/// A package of one program, whose bytes are its name's alone: one digest has one row.
 fn spec(name: &str) -> Spec {
     let mut s = Spec::acme();
-    s.images = vec![(name.into(), (0..64u8).collect())];
+    s.images = vec![(name.into(), (0..64u8).chain(name.bytes()).collect())];
     s.rows = row(name, "best_effort", 20, "{ kind = \"endpoint\", target = \"endpoint.acme\", perm = \"rw\" }");
     s
 }

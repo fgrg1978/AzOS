@@ -15,7 +15,7 @@ use azos_ipc::cap_seed::SeedOutcome;
 use azos_records::kwarn;
 use azos_sched::process::elf_bounds::{lay_head, HEAD_BYTES};
 use azos_sched::spawn::SpawnError;
-use azos_topology::{BandEntry, MaybeStr};
+use azos_topology::MaybeStr;
 
 /// Refusals, priority floors and aborts always print. A success prints only with `spawn-log`.
 const SPAWN_LOG: bool = cfg!(feature = "spawn-log");
@@ -246,9 +246,7 @@ pub fn spawn_path_ex(
         }
         // Created in its row's class and priority, so it is never runnable at the default first.
         // A real-time row with a reservation must be `mem = "locked"`. Refused before any child exists.
-        if crate::topo_sched::row_band_entry(plan.topology_key.as_bytes())
-            == Some(BandEntry::NotLocked)
-        {
+        if !crate::topo_sched::may_start(plan.topology_key) {
             kwarn!(
                 "[SPAWN][SCHED-RT] REFUSED {}: a real-time band row must be mem = \"locked\" -- errno -{}",
                 plan.topology_key, azos_abi::error::Status::Denied as i32,
@@ -308,7 +306,7 @@ pub fn spawn_path_ex(
             return SpawnEx::Failed(azos_abi::error::Status::Denied.to_syscall_ret());
         }
         let hosted = crate::personality::runtime(personality);
-        // Preserve a single-hart row's pin even if its reservation later loses admission.
+        // Created on the hart its reservation names. `apply_row` takes the pin off if the reservation is lost.
         let pin = match sched {
             crate::topo_sched::TopoSched::Apply { rt: Some(r), .. } => azos_sched::rt_core::sole_hart_pin(r.cpu_mask),
             _ => azos_sched::rt_core::sole_hart_pin(0),
@@ -352,41 +350,13 @@ pub fn spawn_path_ex(
     let t_post = census::now();
     let mut child = child;
     let tid = child.tid();
-    let me = azos_sched::current_task_tid();
-    // Before the reservation: the gate judges it on the child's labels.
-    azos_ipc::endpoint::label::descend(me, tid);
     crate::families::install_image(tid, plan.topology_key, &digest);
     // Remembered before the reservation. Recorded after, `rt::reserve` finds no row and every reservation goes.
     crate::seed_row::record_row_named(tid, plan.topology_key.as_bytes());
-    // The reservation, then the band: never the band without it.
-    let sched = match sched {
-        crate::topo_sched::TopoSched::Apply { priority, class, declared, floored, rt: Some(r) } => {
-            let idx = azos_sched::idx_for_tid(tid).unwrap_or(usize::MAX);
-            match azos_sched::rt::reserve(idx, r) {
-                Ok(_) => {
-                    azos_sched::rt::set_base_priority(idx, priority);
-                    crate::topo_sched::TopoSched::Apply { priority, class, declared, floored, rt: Some(r) }
-                }
-                Err(_) => {
-                    // Lost the race, or the Domain is held by its `rt_time` row: the child runs at the floor, without a reservation.
-                    crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_RT, tid);
-                    crate::topo_sched::TopoSched::Apply {
-                        priority: crate::topo_sched::band_refused_priority(priority),
-                        class, declared, floored: true, rt: None,
-                    }
-                }
-            }
-        }
-        other => other,
-    };
-    crate::topo_sched::apply_principal(tid, plan.topology_key, Some(me));
-    match sched {
+    let start = crate::topo_sched::Start::Spawn { by: azos_sched::current_task_tid() };
+    let applied = crate::topo_sched::apply_row(tid, plan.topology_key, sched, start, crate::topo_sched::record_refusal);
+    match applied {
         crate::topo_sched::TopoSched::Apply { priority, class, declared, floored, .. } => {
-            crate::topo_sched::apply_timer_slack(tid, plan.topology_key);
-            crate::topo_sched::apply_call_budget(tid, plan.topology_key);
-            if floored {
-                crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN_FLOOR, tid);
-            }
             // A class range or the ring-3 floor that moved the number is never applied silently.
             if SPAWN_LOG || floored || declared as u32 != priority {
                 let t_p = census::now();
@@ -398,14 +368,11 @@ pub fn spawn_path_ex(
                 cs.add(census::PRINT, t_p, census::now());
             }
         }
-        crate::topo_sched::TopoSched::Refused => {
-            crate::topo_sched::record_refusal(crate::topo_sched::SITE_SPAWN, tid);
-            kwarn!(
-                "[SPAWN][PRIO] REFUSED tid={} row={} names a class this build does not schedule \
-                 — runs at the default priority",
-                tid, plan.topology_key,
-            );
-        }
+        crate::topo_sched::TopoSched::Refused => kwarn!(
+            "[SPAWN][PRIO] REFUSED tid={} row={} names a class this build does not schedule \
+             — runs at the default priority",
+            tid, plan.topology_key,
+        ),
         crate::topo_sched::TopoSched::NoRow => {}
     }
     let seeded = seed_caps(tid, plan.topology_key);
@@ -561,6 +528,10 @@ pub(crate) fn reseat_caps(tid: u32, key: &str, kept: &Kept<'_>, between: impl Fn
 
 /// What a spawn or a Linux `execve` prints of a grant the minter refused: less authority than the row declares.
 fn say_refused(tid: u32, grant: Grant<'_>, outcome: Option<SeedOutcome>) {
+    if let (Some(SeedOutcome::Absent), Grant::Row(cap)) = (outcome, grant) {
+        azos_records::kprintln!("[SPAWN][CAP-SEED] absent target={} tid={} — not on this machine", cap.target.as_str(), tid);
+        return;
+    }
     if outcome != Some(SeedOutcome::Refused) {
         return;
     }

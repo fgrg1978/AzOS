@@ -234,9 +234,7 @@ fn subdir_mints_and_opens_beneath() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let d = sub(page, fat, b"LOGS//./A\0", DirRights::WORK);
     assert!(d > 0, "{d}");
@@ -260,9 +258,7 @@ fn names_stay_strictly_beneath() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     for n in [&b"..\0"[..], b"../X\0", b"A/../..\0", b"A/../../fat\0", b"/fat/X\0", b"/\0", b".\0", b"A/..\0", b"\0", b"A/B/../..\0"] {
         assert_eq!(sub(page, fat, n, DirRights::VIEW), invalid(), "{}", s(n));
@@ -303,9 +299,7 @@ fn rights_never_widen() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let ro = grant(PARENT, "/fat", DirRights::VIEW);
     assert_eq!(sub(page, ro, b"A\0", DirRights::MODIFY), ecapperms());
     assert_eq!(sub(page, ro, b"A\0", DirRights::WORK), ecapperms());
@@ -344,9 +338,7 @@ fn minted_follows_parent_revocation() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let d = sub(page, fat, b"A\0", DirRights::WORK);
     let g = sub(page, d as u64, b"B\0", DirRights::VIEW);
@@ -373,9 +365,7 @@ fn minted_never_writes_installer() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let reserved = azos_limits::FS_PKG_DIR_RESERVED;
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     for n in [&b"PKG\0"[..], b"pkg\0", b"PKG.\0", b"Pkg/SUB\0", b"PKG/A/B\0"] {
@@ -413,9 +403,7 @@ fn each_mint_is_its_own() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let a = sub(page, fat, b"A\0", DirRights::WORK);
     let b = sub(page, fat, b"A\0", DirRights::VIEW);
@@ -442,9 +430,7 @@ fn last_close_frees_the_slot() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let held = fill(page, "D");
     let ask = |n: &str| sub_as(ASKER, page, n);
     let full = Status::TableFull.to_syscall_ret();
@@ -474,9 +460,7 @@ fn one_domain_stops_at_share() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON || SHARE >= azos_caps::file_cap::MINT_SLOTS {
-        return;
-    }
+    host_needs!(ON && SHARE < azos_caps::file_cap::MINT_SLOTS, "CONFIG_FS_SUBDIR_CAPS=y+CONFIG_FS_SUBDIR_CAP_SLOTS=1024");
     let held: Vec<i64> = (0..SHARE).map(|i| sub_as(PARENT, page, &format!("D{i}"))).collect();
     assert!(held.iter().all(|&h| h > 0), "{held:?}");
     let full = Status::TableFull.to_syscall_ret();
@@ -499,9 +483,7 @@ fn exit_frees_minted_trees() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let held = fill(page, "D");
     let full = Status::TableFull.to_syscall_ret();
     spawn_with(&[lend(held[0], Role::Dir, DirRights::VIEW)], dir_row()).expect("lent");
@@ -566,9 +548,7 @@ fn child_sees_only_lent_dir() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let root = grant(PARENT, "/", DirRights::ALL);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let job = sub(page, fat, b"JOB\0", DirRights::ALL);
@@ -619,9 +599,7 @@ fn child_without_role_gets_nothing() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let job = sub(page, fat, b"JOB\0", DirRights::ALL);
     let p = plan(PARENT, &[]).expect("empty");
@@ -655,9 +633,7 @@ mod a_dir_move_cannot_exceed_the_spawners_rights {
         let _g = serial();
         let _u = Uninstall;
         let page = scene();
-        if !ON {
-            return;
-        }
+        host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
         let fat = grant(PARENT, "/fat", DirRights::ALL);
         let rw = sub(page, fat, b"RW\0", DirRights::ALL) as u64;
         let ro = sub(page, fat, b"RO\0", LENT_VIEW) as u64;
@@ -705,9 +681,7 @@ fn granted_dir_is_not_lent() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let root = grant(PARENT, "/", DirRights::ALL);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     assert!(matches!(plan(PARENT, &[lend(root, Role::Dir, DirRights::WORK)]), Err(Status::CapPerms)));
@@ -720,6 +694,44 @@ fn granted_dir_is_not_lent() {
     assert!(plan(PARENT, &[lend(job, Role::Dir, DirRights::WORK)]).is_ok());
 }
 
+/// **The root itself is minted only from a row's own grant of it, to look in and lend, and it goes to one child to look in.**
+/// From a granted `/`, `.` with a change is `Invalid`; to look and lend it is a tree on `/`, and the file system is not asked
+/// what `/` is. A tree on `/` that was minted, the parent's or the child's, does not mint it again (`Invalid`), and a granted
+/// `/fat` never does. Lent with `LEND` the root is `CapPerms`; lent to look, the child reads beneath it and nothing more.
+///
+/// **Canary.** `root-mint-write-canary`, `root-mint-minted-canary`, `root-lent-on-canary`.
+#[test]
+fn root_is_lent_once_to_look() {
+    let _g = serial();
+    let _u = Uninstall;
+    let page = scene();
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
+    let root = grant(PARENT, "/", DirRights::ALL);
+    let fat = grant(PARENT, "/fat", DirRights::ALL);
+    for rights in [DirRights::WORK, DirRights::VIEW | DirRights::CREATE, DirRights::ALL] {
+        assert_eq!(sub(page, root, b".\0", rights), invalid(), "{:#x}", rights.bits());
+    }
+    assert_eq!(sub(page, fat, b".\0", DirRights::VIEW), invalid(), "only the root");
+    assert_eq!(trees(PARENT), 2, "a refusal minted");
+    let lent = sub(page, root, b".\0", LENT_VIEW);
+    assert!(lent > 0, "{lent}");
+    let lent = lent as u64;
+    assert_eq!((path_of(PARENT, lent), perms_of(PARENT, lent)), ("/".to_string(), Some(LENT_VIEW)));
+    assert_eq!(calls(), Vec::<String>::new(), "the file system was asked what / is");
+    assert_eq!(sub(page, lent, b".\0", DirRights::VIEW), invalid(), "a minted root mints the root again");
+    assert!(matches!(plan(PARENT, &[lend(lent, Role::Dir, LENT_VIEW)]), Err(Status::CapPerms)), "lent with the right to lend it on");
+
+    let roles = spawn_with(&[lend(lent, Role::Dir, DirRights::VIEW)], dir_row()).expect("lent to look");
+    let d = azos_abi::ushell::role_entry(&roles, Role::Dir).expect("the role").handle as u64;
+    assert_eq!((path_of(CHILD, d), perms_of(CHILD, d)), ("/".to_string(), Some(DirRights::VIEW)));
+    azos_sched::set_current_task_tid(CHILD);
+    assert_eq!(open(page, d, b"fat/X.TXT\0"), FS_ANSWER);
+    assert_eq!(calls().last().map(String::as_str), Some("open / /fat/X.TXT 0x1"));
+    assert_eq!(sub(page, d, b".\0", DirRights::VIEW), invalid(), "the child mints the root again");
+    assert_eq!(trees(CHILD), 1, "the child holds the one root it was lent");
+    azos_sched::set_current_task_tid(PARENT);
+}
+
 /// **A spawn that does not go ahead leaves no loan.** `undo` destroys the child's
 /// directory, and the spawner's is where it was, under the handle it had.
 #[test]
@@ -727,9 +739,7 @@ fn undone_spawn_returns_the_dir() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let job = sub(page, fat, b"JOB\0", DirRights::ALL) as u64;
     let mut p = plan(PARENT, &[lend(job, Role::Dir, DirRights::WORK)]).unwrap();
@@ -749,9 +759,7 @@ fn one_loan_ends_alone() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let hands = [(); 2].map(|_| sub(page, fat, b"JOB\0", DirRights::ALL) as u64);
     let dirs = hands.map(|h| {
@@ -775,9 +783,7 @@ fn lent_only_to_declaring_row() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let job = sub(page, fat, b"JOB\0", DirRights::ALL) as u64;
     for to in [row(b"PLAIN.ELF"), row(b"HOJOB.ELF"), None, Some(usize::MAX)] {
@@ -829,9 +835,7 @@ fn lent_dir_judges_alone() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let job = sub(page, fat, b"JOB\0", LENT_VIEW) as u64;
     let roles = spawn_with(&[lend(job, Role::Dir, DirRights::VIEW)], dir_row()).expect("lent");
@@ -877,9 +881,7 @@ fn row_trees_complete_the_mint() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let root = grant(PARENT, "/", DirRights::VIEW);
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     let _ = grant(PARENT, "/mnt", DirRights::VIEW);

@@ -187,7 +187,10 @@ config FS_SUBDIR_CAPS
       only if it was minted to be lent, and one that changes files is never
       minted at or beneath /fat/PKG (FS_PKG_DIR_RESERVED). A directory a
       topology row granted cannot itself be lent: the spawner narrows it
-      first. n: `NODE_SUBDIR` answers Unsupported, no minted tree exists, and
+      first. The root is the one directory minted whole, named `.`, and only
+      from a row's own grant of it: to look in and lend once, never to
+      change, and what it is lent to cannot lend it on.
+      n: `NODE_SUBDIR` answers Unsupported, no minted tree exists, and
       a spawn that lends a directory is refused.
 
       A directory is lent only to a row that declares `receives_dir = true`

@@ -725,6 +725,7 @@ cap	const SHM_INSPECT_MCP	u32=0x5354_0009
 cap	const SHM_INSPECT_NAMES	u32=0x5354_0007
 cap	const SHM_INSPECT_PUBLIC	u32=0x5354_0002
 cap	const SHM_INSPECT_RPC	u32=0x5354_0008
+cap	const SHM_INSPECT_USB	u32=0x5354_001E
 cap	const SHM_KLOG_ACK	u32=0x5354_000F
 cap	const SHM_KLOG_RING	u32=0x5354_0006
 cap	const SHM_KLOG_SEC	u32=0x5354_0011
@@ -994,7 +995,7 @@ errors	const NOT_A_STATUS	NonZeroU16=NonZeroU16::MAX
 errors	const OTA_OP_ROLLBACK	u64=2
 errors	const OTA_OP_STATUS	u64=1
 errors	const OTA_OP_SWITCH	u64=3
-errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,7)
+errors	const STATUS_VERSION	crate::version::Version=crate::version::Version::new(1,8)
 errors	const Status::LAST	u16=Status::ALL.len()as u16
 errors	const Status::RESERVED_MAX	u16=4095
 errors	const code::FAULT_ACCESS	i32=ExitNote::Faulted(FaultKind::Access).code()
@@ -1023,7 +1024,9 @@ errors	fn Status::to_syscall_ret	pub const fn to_syscall_ret(self)->i64
 errors	fn fault_class	pub const fn fault_class(detail:u8)->FaultClass
 errors	fn is_error_word	pub const fn is_error_word(w:isize)->bool
 errors	fn ota_status_pack	pub const fn ota_status_pack(active:u8,last_good:u8,boot_count:u32,bad_slots:u8)->u64
+errors	fn ota_status_running	pub const fn ota_status_running(w:u64)->Option<u8>
 errors	fn ota_status_unpack	pub const fn ota_status_unpack(w:u64)->(u8,u8,u16,u8)
+errors	fn ota_status_with_running	pub const fn ota_status_with_running(w:u64,running:Option<u8>)->u64
 errors	fn word_of	pub fn word_of<T:AnswerWord,E:Into<Status>>(r:Result<T,E>)->isize
 errors	variant Access::Fetch	#2
 errors	variant Access::Read	#0
@@ -5840,13 +5843,22 @@ kconfig	MAX_TASKS	int
 kconfig	MCPD_WORK_PAGES	int
 kconfig	MCP_BRIDGE	bool
 kconfig	MCP_CALL_RATE	int
+kconfig	MCP_CALL_RATE_HUMANS	int
+kconfig	MCP_CALL_RATE_OPERATOR	int
+kconfig	MCP_CALL_RATE_PER_AGENT	int
+kconfig	MCP_CALL_RATE_UNPROVEN	int
 kconfig	MCP_ENROL_TTL_MS	int
 kconfig	MCP_GRANT_MAX_MS	int
 kconfig	MCP_OPERATOR_WARRANT_CONSOLE	bool
 kconfig	MCP_PEER_ADDR	string
 kconfig	MCP_PEER_NODE	int
 kconfig	MCP_PORT	int
+kconfig	MCP_PROPOSALS_MAX	int
+kconfig	MCP_PROPOSALS_PER_AGENT	int
 kconfig	MCP_PROPOSAL_TTL_MS	int
+kconfig	MCP_USES_AGENTS_MAX	int
+kconfig	MCP_USES_PERSONS_MAX	int
+kconfig	MCP_USES_PER_AGENT	int
 kconfig	MCP_WARRANT_MAX_MS	int
 kconfig	MEASURE_LOG_MAX	int
 kconfig	MEMOBJ_RESERVED_SLOTS	int
@@ -6429,6 +6441,7 @@ kconfig	SECURITY_WEAKER_OTA_FLOOR_TPM_NV	bool
 kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_HALT	bool
 kconfig	SECURITY_WEAKER_OTA_FLOOR_UNREADABLE_VOLUME	bool
 kconfig	SECURITY_WEAKER_OTA_SIG_MANDATORY	bool
+kconfig	SECURITY_WEAKER_PERSONALITY_LINUX	bool
 kconfig	SECURITY_WEAKER_PKG_FETCH_TFTP	bool
 kconfig	SECURITY_WEAKER_PKG_SEC_FLOOR_ENFORCE	bool
 kconfig	SECURITY_WEAKER_PKG_TLS13_ONLY	bool

@@ -75,14 +75,14 @@ config UUTILS_EACH
     help
       /fat/CAT.ELF, TRUE.ELF, FALSE.ELF, PWD.ELF, BASENAME.ELF and
       DIRNAME.ELF, each with a topology row and a seccomp profile of its
-      own: only CAT.ELF holds a folder and may open a file.
+      own: only CAT.ELF is lent a folder and may open a file.
 
 config UUTILS_ONE
     bool "One image for all"
     help
       /fat/UUTILS.ELF, which runs the command it is started as. One row
-      holds what the widest of them needs, so `true` runs with the right
-      to read files that `cat` has; the shell lends it no folder.
+      holds what the widest of them needs, and no folder: the shell lends
+      one to `cat` alone.
 
 endchoice
 

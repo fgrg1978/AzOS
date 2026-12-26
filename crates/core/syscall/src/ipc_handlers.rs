@@ -81,6 +81,16 @@ pub(crate) fn read_msg_desc(ptr: u64) -> Result<azos_abi::ipc_msg::MsgDesc, i64>
     }
 }
 
+/// [`cap_store::undo_move_caps`], and what could not come back is reported.
+pub(crate) fn undo_moves(
+    holder: u32, tid: u32, xs: &[cap_store::CapXfer], got: &[azos_abi::cap::CapHandle], back: &mut [azos_abi::cap::CapHandle],
+) {
+    let lost = cap_store::undo_move_caps(tid, holder, xs, got, back);
+    if lost != 0 {
+        azos_records::kerr!("[SAFETY_CAP_STRANDED] tid={} -> tid={} {} cap(s) not given back, revoked", holder, tid, lost);
+    }
+}
+
 /// Undo the move of `xs` from the running task `tid` to `holder`, where they are `got`, after its message `d` went
 /// nowhere: a MOVE entry comes back, the copy of a DUP entry is destroyed (`tid` kept its own), and one that cannot come
 /// back is destroyed and reported, never left with `holder`. `Some` when any came back: `d` with the handle each has now
@@ -93,10 +103,7 @@ pub(crate) fn take_back(
         return None;
     }
     let mut back = [azos_abi::cap::CAP_NULL; cap_store::MSG_MAX_CAPS];
-    let lost = cap_store::undo_move_caps(tid, holder, xs, got, &mut back);
-    if lost != 0 {
-        azos_records::kerr!("[SAFETY_CAP_STRANDED] v2: tid={} -> tid={} {} cap(s) not given back, revoked", holder, tid, lost);
-    }
+    undo_moves(holder, tid, xs, got, &mut back);
     let mut told = *d;
     let mut any = false;
     for (c, &h) in told.caps.iter_mut().zip(&back).filter(|(_, h)| !h.is_null()) {
@@ -465,7 +472,7 @@ fn doorbell_word(offset: u64, bytes: u64) -> Option<u32> {
 ///   the type word names (`PORT_TIMER_CLOCK_MASK`: MONO, REAL or BOOT; any
 ///   other kind is `Unsupported`), `offset` its interval in nanoseconds (0:
 ///   one-shot; below `PORT_TIMER_MIN_INTERVAL_US` is `Invalid`); no capability
-///   (`port_arm_timer_attr`; a known key re-arms);
+///   (`port_arm_timer_on`; a known key re-arms);
 /// - 3: an endpoint's notices: a `Cap<Endpoint>` with `READ`, and the caller
 ///   must serve it (`bind_object`, `endpoint_set_link`, `Refused` otherwise);
 ///   reports no-senders;
@@ -525,7 +532,8 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
     Object(u32),
         /// The key of a child Domain.
         Domain(u32),
-        Timer { due_ns: u64, attr: azos_ipc::port::TimerAttr },
+        /// The first deadline, on the clock `attr` names.
+        Timer { at: u64, attr: azos_ipc::port::TimerAttr },
         Pressure,
         /// The pressure of the Domain a handle names, told to the caller's port.
         PressureOf(u32),
@@ -654,10 +662,9 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
                     return Err(Refusal::Status(Status::Invalid));
                 }
                 let kind = azos_abi::syscall_nr::port_timer_clock_kind(source_type);
-                let due_ns = azos_mm::vdso::clock_offsets().mono_of(kind, source).ok_or(Refusal::Status(Status::Unsupported))?;
+                azos_abi::time::ClockOffsets::ZERO.mono_of(kind, source).ok_or(Refusal::Status(Status::Unsupported))?;
                 let cancel_on_step = flags & azos_abi::syscall_nr::PORT_TIMER_F_CANCEL_ON_STEP != 0;
-                let target = if kind == azos_abi::time::ClockId::KIND_MONO { 0 } else { source };
-                Source::Timer { due_ns, attr: azos_ipc::port::TimerAttr { period_ns: interval_ns, target, clock: kind, cancel_on_step, cancelled: false } }
+                Source::Timer { at: source, attr: azos_ipc::port::TimerAttr { period_ns: interval_ns, target: 0, clock: kind, cancel_on_step, cancelled: false } }
             }
         };
         Ok((r, src))
@@ -677,7 +684,7 @@ pub fn sys_port_bind_typed(port_raw: u64, source_type: u64, source: u64, key: u6
         #[cfg(feature = "portwait-timer-canary")]
         Source::Timer { .. } => 0,
         #[cfg(not(feature = "portwait-timer-canary"))]
-        Source::Timer { due_ns, attr } => match port::port_arm_timer_attr(r, key, due_ns, attr) {
+        Source::Timer { at, attr } => match port::port_arm_timer_on(r, key, at, attr, azos_mm::vdso::clock_offsets) {
             Ok(()) => 0,
             Err(e) => errno_for_port_err(e),
         },

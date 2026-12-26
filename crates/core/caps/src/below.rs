@@ -512,7 +512,7 @@ pub(crate) fn link_gone(link: u64, went: Went, up: u64, object: Option<(CapType,
     if let Some((kind, resource)) = object {
         // In this order: its place says what it is counted in, and its end waits for this lock.
         ending::leave(kind, resource);
-        b.add(What::Object(kind, resource), dom(link), up, Some(link));
+        b.add(What::Object(kind, resource), dom(link), up, swept);
     }
 }
 

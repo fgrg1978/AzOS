@@ -181,9 +181,14 @@ impl Moving {
         self.tree || self.kind == ty::ENDPOINT
     }
 
+    /// Is the child given a copy?
+    fn is_copy(&self) -> bool {
+        self.kind == ty::SHM || self.is_lent()
+    }
+
     pub fn transfer(self, caller: u32, child: u32) -> Result<CapHandle, azos_caps::cap::CapError> {
         use azos_caps::cap_store::{move_caps, move_kernel, CapXfer};
-        let mut x = CapXfer::new(self.handle, self.kind == ty::SHM || self.is_lent());
+        let mut x = CapXfer::new(self.handle, self.is_copy());
         x.rights = Some(self.rights);
         x.dir = self.tree.then_some(self.dir);
         x.expiry_ns = self.expiry_ns;
@@ -212,6 +217,10 @@ fn dir_entry(role: Role, handle: CapHandle, resource: u32, held: DirRights, want
         return Err(Status::CapPerms);
     }
     if !azos_caps::file_cap::is_minted_resource(resource) && !cfg!(feature = "lend-seeded-dir-canary") {
+        return Err(Status::CapPerms);
+    }
+    // A root goes to one child, to look in: it cannot lend every file on, nor change one. Canary `root-lent-on-canary`.
+    if azos_caps::file_cap::is_minted_root(resource) && !DirRights::VIEW.allows(want) && !cfg!(feature = "root-lent-on-canary") {
         return Err(Status::CapPerms);
     }
     Ok(Moving { handle, kind: ty::FILE, rights: want.perms(), dir: want, resource, tree: true, ..NOT_MOVING })
@@ -343,8 +352,9 @@ impl Plan {
         Ok(())
     }
 
-    /// Last first. What was lent and a pipe's copy drop in the child: `me` never lost its own. A second undo does nothing.
-    /// A file comes back under a new handle, for [`Plan::tell_back`].
+    /// Last first. What was lent and a pipe's copy drop in the child: `me` never lost its own, and has back what they took of its
+    /// quota. A second undo does nothing.
+    /// A file comes back under a new handle, for [`Plan::tell_back`]; one that cannot is closed and reported.
     pub fn undo(&mut self, me: u32, ctid: u32) {
         let (order, n) = self.order();
         for &i in order[..n].iter().rev() {
@@ -353,6 +363,9 @@ impl Plan {
                 continue;
             }
             let h = m.moved;
+            if m.is_copy() {
+                azos_caps::cap_store::quota_back(me, m.handle, ctid, h);
+            }
             match m.kind {
                 _ if m.is_lent() => drop_handed(ctid, h),
                 ty::SHM => {
@@ -361,10 +374,8 @@ impl Plan {
                     let _ = azos_ipc::memobj::memobj_release_ref(ctid, m.resource);
                 }
                 _ => {
-                    let mut out = [azos_abi::cap::CAP_NULL];
-                    if azos_caps::cap_store::move_kernel(ctid, me, &[azos_caps::cap_store::CapXfer::new(h, false)], &mut out).is_ok() {
-                        self.moving[i].back = out[0];
-                    }
+                    let x = [azos_caps::cap_store::CapXfer::new(m.handle, false)];
+                    crate::ipc_handlers::undo_moves(ctid, me, &x, &[h], core::slice::from_mut(&mut self.moving[i].back));
                 }
             }
             self.moving[i].moved = azos_abi::cap::CAP_NULL;

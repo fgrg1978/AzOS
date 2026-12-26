@@ -1289,6 +1289,7 @@ host_job host_canary_row "endpoint: serves rollback epochless canary" ipc-tests 
 host_job host_canary_row "inspect: admin check apart canary" ipc-tests inspect-admin-check-apart-canary admin_grant_after_drop_refused
 host_job host_canary_row "cap seed: refusal for want of room canary" topology-tests seed-room-ignored-canary room_refusal_differs_from_decline
 host_job host_canary_row "cap seed: row walk without room canary" topology-tests seed-room-ignored-canary full_table_row_is_listed
+host_job host_canary_row "cap seed: absent part refused canary" topology-tests seed-absent-refused-canary absent_part_is_no_refusal
 host_job host_canary_row "cap seed: class mask dropped canary" topology-tests seed-class-mask-dropped-canary seed_mints_the_named_classes
 } # gate rows
 
@@ -1552,6 +1553,8 @@ host_job host_canary_row "futex: look before the lock canary" ipc-tests futex-lo
 gate_rows_domain_death_port_slot_domain_death_notice_on() {
 host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE on" ipc-tests on port::tests::a_domain
 host_job domain_host_row "domain death: port slot, DOMAIN_DEATH_NOTICE off" ipc-tests death-off port::tests::a_domain
+# A port of the suites' cell holds 64 sources: a link slot past the first byte needs a wider one.
+host_job opt_host_row "port: link names a slot past 256" ipc-tests CONFIG_PORT_SOURCES_MAX=512+CONFIG_PORT_DOMAIN_CHUNKS=32 link_names_slot_300
 host_job domain_host_canary_row "domain death: queued notice canary" ipc-tests domain-gone-queued-canary \
     a_domains_end_is_one_event_in_the_bindings_slot_that_a_full_queue_cannot_drop
 host_job domain_host_canary_row "domain death: binding survives revoke canary" ipc-tests port-revoke-canary \
@@ -1653,6 +1656,8 @@ host_job host_canary_row "ring-3: vectors past the row canary" ipc-tests msi-no-
     function_vector_is_written
 host_job host_canary_row "ring-3: vector of two tasks canary" ipc-tests msi-vector-shared-canary \
     function_vector_is_written
+host_job host_canary_row "ring-3: vector bound across a departure canary" ipc-tests msi-bind-across-departure-canary \
+    bind_across_a_departure
 host_job host_canary_row "ring-3: msi slot bound canary" ipc-tests msi-slot-unbounded-canary \
     a_slot_cannot_take_more_vectors_than_its_bound
 host_job host_canary_row "ring-3: msi table entry leak canary" ipc-tests msi-out-leak-canary \
@@ -2468,8 +2473,8 @@ gate_rows_ring3_entropy_refused_scenario() {
     # draws every handshake's ephemeral key from it, refuses to run the link.
     # Anchored on the two lines only the refusal prints — the kernel's
     # one-per-boot `[ENTROPY] REFUSED: ring-3 read` (it also writes the
-    # durable SAFETY_ENTROPY_UNSEEDED_REFUSED record) and companion_client's FATAL
-    # with the kernel's answer in it — then on the session line's absence.
+    # durable SAFETY_ENTROPY_UNSEEDED_REFUSED record) and companion_client's own
+    # refusal with the kernel's answer in it — then on the session line's absence.
     #
     # Canary: the handler's `!got` branch disabled, so an
     # unseeded pool hands out its zero buffer as "entropy". See the ENT report.
@@ -2507,7 +2512,7 @@ gate_rows_ring3_entropy_refused_scenario() {
             grep -a -m3 "companion_client\]" "$log" | sed "s|^|      |"
             echo "      logs kept: $log $blog"; return
         fi
-        if ! grep -aq "\[companion_client\] FATAL entropy refused outcome=3 " "$log" 2>/dev/null; then
+        if ! grep -aq "\[companion_client\] entropy refused outcome=3 " "$log" 2>/dev/null; then
             bad; echo "      companion_client did not refuse to run the link on NOT_READY (outcome 3):"
             grep -a -m4 "companion_client\]" "$log" | sed "s|^|      |"
             echo "      logs kept: $log $blog"; return
@@ -2712,7 +2717,9 @@ host_job opt_canary_row "irq: sharer of a gone device untold canary" ipc-tests C
 host_job opt_canary_row "irq: slot of a gone device joined canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-gone-slot-joins-canary bind_meets_a_leaving_device
 host_job opt_canary_row "irq: slot of a gone device reused early canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-gone-slot-early-canary bind_meets_a_leaving_device
 host_job opt_canary_row "irq: shared bind without its seed canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-open-without-seed-canary open_needs_the_seed
+host_job opt_canary_row "irq: shared line routed before its seed canary" ipc-tests CONFIG_IRQ_INTX_SHARE=y intx-route-before-seed-canary open_needs_the_seed
 host_job mutant_row "irq: bind gone cpu stays attached canary" bind-gone-cpu-stays-attached
+host_job mutant_row "irq: line routed before its seed canary" line-routed-before-seed
 host_job mutant_row "irq: slot capability outlives its device canary" cap-slot-no-line
 host_job mutant_row "irq: slot capability moves past the walk canary" cap-slot-moves-in-walk
 } # gate rows

@@ -325,9 +325,10 @@ pub fn preload_tasks() -> bool {
     {
         if azos_mm::cache::PRELOAD { TASK_CACHE.preload(MAX_TASKS) } else { true }
     }
+    // Filled and sealed as the typed cache is, so the canary changes the type alone.
     #[cfg(feature = "task-cross-type-canary")]
     {
-        true
+        if azos_mm::cache::PRELOAD { UNTYPED_TASKS.preload(MAX_TASKS) } else { true }
     }
 }
 

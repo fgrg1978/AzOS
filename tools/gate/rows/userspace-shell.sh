@@ -39,6 +39,8 @@ host_job host_canary_row "console: unlisted command refused canary" shell-tests 
 gate_rows_sh_jail_writable_by_default_canary() {
 host_job host_canary_row "sh: jail writable by default canary" sh-tests jail-writable-canary jail_defaults_to_read_only
 host_job host_canary_row "sh: an output redirection overwrites canary" sh-tests redirect-overwrites-canary output_redirects_only_add
+host_job host_canary_row "sh: root not lent to cat canary" sh-tests sh-root-unlent-canary root_goes_to_cat_to_look
+host_job host_canary_row "sh: root lent on canary" sh-tests sh-root-lent-on-canary root_goes_to_cat_to_look
 host_job mutant_row "sh: a memory limit rounded down canary" sh-limit-rounds-down
 host_job mutant_row "sh: a memory limit of 0 canary" size-zero-kept
 } # gate rows

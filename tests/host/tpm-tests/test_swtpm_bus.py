@@ -93,6 +93,13 @@ class BusPolicy(unittest.TestCase):
         with self.assertRaises(PermissionError):
             check(trace(salt=b"") + idle, need_read=False)
 
+    def test_idle_boot_still_binds_what_crossed(self):
+        self.assertEqual(check([], need_read=False, idle_ok=True), 0)
+        with self.assertRaises(ValueError):
+            check([], idle_ok=True)
+        with self.assertRaises(PermissionError):
+            check(trace(salt=b""), need_read=False, idle_ok=True)
+
     def test_incomplete_evidence(self):
         for log in ([], trace()[:-4], trace()[:-2], trace()[:-1]):
             with self.assertRaises(ValueError):

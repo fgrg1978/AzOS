@@ -12,6 +12,10 @@ pub mod servers;
 pub mod pace;
 
 #[cfg(test)]
+#[macro_use]
+#[path = "../../host_skip.rs"]
+mod host_skip;
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

@@ -812,6 +812,17 @@ A directory that cannot be read to its end is an I/O error, not an empty one: a
 create, a rename or an `rmdir` that depends on it is refused, and a listing ends
 in the error.
 
+**A path is looked up where it is used.** A cluster number outlives the directory or the
+file it was: once that goes, the number is another's. One change of a volume's directories
+runs at a time (the mutation claim), and create, open, mkdir, rename, unlink, truncate,
+`rmdir` and `set_times` look their paths up with the claim held (`claim_name`, `look_up` in
+`fat32_place.rs`), so a directory removed or renamed before that is `NotFound`. A reader takes no
+claim. The volume counts each chain that lost its name before its clusters can be given
+out (`chains_gone`), and a `stat`, a listing or a read during which the count moved is made again
+from the path (`settled`); after eight of them it is made with the claim held. The clusters of a
+handle, of a cookie or of an earlier `stat` are read under the same count. The writes of the swap
+layer to its own file's sectors are not counted.
+
 ### Volumes of larger sectors
 
 A volume may count in sectors of 512, 1024, 2048 or 4096 bytes: a disk of 4 KiB logical blocks is

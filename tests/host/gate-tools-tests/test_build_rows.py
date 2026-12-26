@@ -123,7 +123,7 @@ x86_qemu() {
 [PCI] bus 0 enumeration: 2 function(s) found
  1b36:0010 PCI
 [NVME] controller 00:01.0 ns1
-[NVME] completions by interrupt
+[NVME] 1 controller(s), the boot disk's completions by interrupt
 [NVME] by interrupt: 1 taken
 [FS] Block device OK
 [FS] FAT32 mounted at /fat

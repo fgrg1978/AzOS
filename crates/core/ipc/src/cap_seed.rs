@@ -13,6 +13,24 @@ pub enum SeedOutcome {
     NoMinter,
     /// The kind has a minter and the minter said no.
     Refused,
+    /// A device row names a part this machine does not have: nothing was asked of a minter, so nothing was refused.
+    Absent,
+}
+
+/// The bus selector of a device grant that names a device rather than a number, a port range or a queue.
+fn device_selector(target: &str) -> Option<&str> {
+    if let Some(s) = target.strip_prefix("irq.") {
+        return (!s.bytes().all(|b| b.is_ascii_digit())).then_some(s);
+    }
+    target
+        .strip_prefix("irqs.")
+        .or_else(|| target.strip_prefix("mmio."))
+        .or_else(|| target.strip_prefix("ioport.").filter(|s| s.contains(':')))
+}
+
+/// Canary `seed-absent-refused-canary`: a part the machine lacks is told as a refusal again.
+fn device_absent(target: &str) -> bool {
+    !cfg!(feature = "seed-absent-refused-canary") && device_selector(target).is_some_and(azos_drv_bus::hwbus::absent)
 }
 
 /// A seeded mint: what the minter said, or that it could not run for want of room.
@@ -81,6 +99,9 @@ pub fn seed_one_cap_ops(
     // No row is named here, so there is no badge to stamp: [`seed_row_cap_ops`] mints it.
     if is_infer_call(kind, target, perms) {
         return SeedOutcome::Refused;
+    }
+    if kind == CapKind::Device && device_absent(target) {
+        return SeedOutcome::Absent;
     }
     fn done(o: Option<CapHandle>) -> SeedOutcome {
         match o {

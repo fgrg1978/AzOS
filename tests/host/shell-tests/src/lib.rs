@@ -151,8 +151,16 @@ mod tests {
     /// The boot count saturates.
     #[test]
     fn the_ota_status_word_round_trips() {
-        use azos_abi::families::{ota_status_pack, ota_status_unpack};
+        use azos_abi::families::{ota_status_pack, ota_status_running, ota_status_unpack, ota_status_with_running};
         assert_eq!(ota_status_unpack(ota_status_pack(1, 0, 3, 0b10)), (1, 0, 3, 0b10));
         assert_eq!(ota_status_unpack(ota_status_pack(2, 1, 1 << 20, 0)).2, u16::MAX);
+        let word = ota_status_pack(1, 0, 3, u8::MAX);
+        assert_eq!(ota_status_running(word), None, "an older kernel does not say it");
+        for running in [Some(0), Some(1), Some(2), None] {
+            let said = ota_status_with_running(ota_status_with_running(word, Some(2)), running);
+            assert_eq!(ota_status_running(said), running);
+            assert_eq!(ota_status_unpack(said), (1, 0, 3, u8::MAX), "the other fields stay");
+            assert!(said as i64 >= 0, "no slot makes the word a refusal");
+        }
     }
 }

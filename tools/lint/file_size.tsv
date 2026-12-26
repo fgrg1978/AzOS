@@ -9,7 +9,7 @@ crates/core/syscall/src/linux.rs	2335
 crates/core/topology/src/parser.rs	3923
 crates/core/topology/src/types.rs	3874
 crates/drivers/dtb/src/lib.rs	2085
-crates/fs/src/fat32.rs	5000
+crates/fs/src/fat32.rs	4886
 crates/net/stack/src/tcp.rs	3376
 kernel/src/ktest.rs	2142
 tests/host/abi-tests/src/lib.rs	2385
@@ -23,7 +23,7 @@ tests/host/net-tests/src/lib.rs	5388
 tests/host/sched-policy-tests/src/lib.rs	2102
 tests/host/sync-tests/src/lib.rs	2010
 tests/host/syscall-tests/src/ioring_ops_guards.rs	2146
-tests/host/syscall-tests/src/typed_ipc.rs	3140
+tests/host/syscall-tests/src/typed_ipc.rs	3087
 tests/host/thermal-tests/src/lib.rs	2892
 tools/gate/ci_check.sh	6083
 tools/gate/rows/fs.sh	2162

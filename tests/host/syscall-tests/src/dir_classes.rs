@@ -30,9 +30,7 @@ fn class_opens_only_its_calls() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(azos_caps::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let table: [(DirRights, &[&str]); 7] = [
         (DirRights::LIST, &["list"]),
         (DirRights::READ, &["open to read"]),
@@ -66,9 +64,7 @@ fn maker_opens_only_new_file() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(azos_caps::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let asked = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE;
     let new = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::NEW;
     for (held, want) in [(DirRights::CREATE, new), (DirRights::CREATE | DirRights::APPEND, new), (DirRights::CREATE | DirRights::MODIFY, asked)] {
@@ -93,9 +89,7 @@ fn a_rename_needs_both_names() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(azos_caps::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let ren = |d: u64, a: &str, b: &str| {
         let from = name(page, format!("{a}\0").as_bytes());
         let to = format!("{b}\0");
@@ -155,9 +149,7 @@ fn rename_shows_no_more() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(azos_caps::cap::SLOT_EXT, "CONFIG_CAP_SLOT_EXT=y");
     let ren = |d: u64, a: &str, b: &str, mode: azos_abi::fs::RenameMode| {
         let from = name(page, format!("{a}\0").as_bytes());
         let to = format!("{b}\0");
@@ -203,9 +195,7 @@ fn refused_mint_says_nothing() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON || !azos_caps::cap::SLOT_EXT {
-        return;
-    }
+    host_needs!(ON && azos_caps::cap::SLOT_EXT, "CONFIG_FS_SUBDIR_CAPS=y+CONFIG_CAP_SLOT_EXT=y");
     let d = grant(PARENT, "/fat", DirRights::APPEND);
     let _ = calls();
     for n in [&b"D\0"[..], b"F.TXT\0", b"MISSING\0"] {
@@ -221,9 +211,7 @@ fn working_dir_goes_two_deep() {
     let _g = serial();
     let _u = Uninstall;
     let page = scene();
-    if !ON {
-        return;
-    }
+    host_needs!(ON, "CONFIG_FS_SUBDIR_CAPS=y");
     let fat = grant(PARENT, "/fat", DirRights::ALL);
     for (rights, onward) in [(DirRights::ALL, true), (DirRights::WORK, false)] {
         cap_store::reset(CHILD);

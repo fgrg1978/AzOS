@@ -113,7 +113,7 @@ impl<'a> Inspector<'a> {
         .flatten()
     }
 
-    /// The first USB device that waits for an administrator (`usb/hcN/devN`), but none that `past` names. One on a port in
+    /// The first USB device that waits for an administrator (`usb/hcN/devN` of the view `inspect.usb`), but none that `past` names. One on a port in
     /// `ports` ([`WaitingUsb::port`]) comes after all the others: a device can take a new claim as often as it likes, not a new
     /// port. `Err`: the tree could not be read, so nobody knows whether one waits.
     pub fn waiting_usb(&mut self, past: &[u64], ports: &[(u32, u64)]) -> Result<Option<WaitingUsb>, Error> {

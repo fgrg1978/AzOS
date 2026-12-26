@@ -424,17 +424,17 @@ fn load_keys() -> Option<auth::Parsed> {
     read.ok().map(|()| out)
 }
 
-/// The public view, mapped by the first `usb`.
-static PUBLIC_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
+/// The view `inspect.usb`, mapped by the first `usb`.
+static USB_VIEW: sys::Lock<Option<Inspector<'static>>> = sys::Lock::new(None);
 /// The most devices one `usb` lists.
 const USB_LISTED: usize = 32;
 
 fn waiting_usb() -> Result<Vec<Waiting>, Unread> {
     let mut all: Vec<Waiting> = Vec::new();
     let mut past = Vec::new();
-    let mut view = PUBLIC_VIEW.lock();
+    let mut view = USB_VIEW.lock();
     if view.is_none() {
-        *view = sys::inspect_map(azos_abi::cap::SHM_INSPECT_PUBLIC).ok().and_then(|m| Inspector::from_words(m, None).ok());
+        *view = sys::inspect_map(azos_abi::cap::SHM_INSPECT_USB).ok().and_then(|m| Inspector::from_words(m, None).ok());
     }
     let tree = view.as_mut().ok_or(Unread)?;
     while past.len() < USB_LISTED {

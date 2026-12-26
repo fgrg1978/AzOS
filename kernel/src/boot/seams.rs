@@ -536,6 +536,17 @@ pub(crate) fn install_ring3_seams() {
                     azos_fs::Restamp::OverQuota => Err(CapError::NoSpace),
                 }
             }
+            fn give_back(&self, file: i32, holder: u32, owner: u32) -> bool {
+                let mut t = KERNEL_FD_TABLE.lock();
+                match azos_fs::fd_give_back(&mut *t, file, holder, owner, azos_syscall::ending::owner_ended) {
+                    azos_fs::GivenBack::Back => true,
+                    azos_fs::GivenBack::Orphan(fd) => {
+                        let _ = fd_close_unlocked(t, fd);
+                        false
+                    }
+                    azos_fs::GivenBack::Not => false,
+                }
+            }
             fn close(&self, file: i32) -> i64 {
                 let Some((t, fd)) = fd_open(file) else { return STALE };
                 fd_close_unlocked(t, fd) as i64

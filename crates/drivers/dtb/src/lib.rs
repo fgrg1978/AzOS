@@ -2909,7 +2909,7 @@ pub unsafe fn dtb_spi_slave(ptr: *const u8, compatible: &[u8]) -> Option<DtSpiSl
 
 #[path = "cursor.rs"]
 mod cursor;
-pub use cursor::{dtb_blob, dtb_blob_mut};
+pub use cursor::{dtb_blob, dtb_blob_mut, dtb_leaves_out};
 use cursor::{be32_at, be64_at, blob_at, Tok, TokCursor};
 
 #[path = "fdt.rs"]

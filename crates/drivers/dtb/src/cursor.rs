@@ -42,6 +42,21 @@ pub unsafe fn dtb_blob_mut<'a>(ptr: *mut u8) -> Option<&'a mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(ptr, len) })
 }
 
+/// The tree was made from ACPI tables and says it leaves `what` of the machine out (`/chosen`, `azos,missing`).
+///
+/// # Safety
+/// Same precondition as [`dtb_parse`].
+pub unsafe fn dtb_leaves_out(ptr: *const u8, what: &[u8]) -> bool {
+    // SAFETY: the caller's precondition.
+    let names = unsafe { dtb_root_child_prop(ptr, b"chosen", b"azos,missing") };
+    names.is_some_and(|names| lists(names, what))
+}
+
+/// `what` is one of the names of a string list.
+pub(crate) fn lists(names: &[u8], what: &[u8]) -> bool {
+    names.split(|&b| b == 0).any(|name| name == what)
+}
+
 pub(crate) fn be32_at(b: &[u8], off: usize) -> Option<u32> {
     let s = b.get(off..off.checked_add(4)?)?;
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))

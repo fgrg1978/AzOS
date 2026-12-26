@@ -117,7 +117,10 @@ keeps the caller’s rights. Three kinds of entry are accepted:
   a spawner withholds the console by leaving the entry out.
 
 A **directory** (`Role::Dir`, Kconfig `FS_SUBDIR_CAPS`) is a `Cap<Dir>` the
-spawner minted with `NODE_SUBDIR` for a strict subdirectory of one it holds.
+spawner minted with `NODE_SUBDIR` for a strict subdirectory of one it holds,
+or for `/` itself (the name `.`), which only a spawner whose row grants `/`
+mints, to look in and lend, and lends to look in only: the root goes to one
+child, which can neither change a file through it nor lend it on.
 It is **lent** by the kernel (a directory is
 never sent in a message, only lent here): the child gets a child of the spawner's handle, with the classes
 the entry names (`Move::with_dir_rights`), each of which the handle has. The spawner keeps
@@ -246,7 +249,8 @@ it names carries `DUP`, because that child may hold more than its parent.
 
 A spawn names the grant it exercises: `SYS_SPAWN_EX` takes its handle, which
 a program finds with `SYS_CAP_INFO` `CAP_INFO_LAUNCH` by the target's name
-(`libsys::caps::launch`, or `domain::launch_for` with the file's name); a word
+(`libsys::caps::launch`, or `domain::launch_for` with the file's name; the file of
+a program that shares another's row in a package finds the grant on that row); a word
 that is no `Cap<Launch>` with `EXEC` is refused with its typed status
 (`CapStale`, `CapKind`, `CapPerms`) before anything is read. The kernel then
 resolves the file's digest to an image name, and for an image of an applied

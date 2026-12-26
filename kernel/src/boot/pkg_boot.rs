@@ -42,6 +42,7 @@ use azos_decision::{Rule, Verdict};
 use azos_fs::azvol::Volume;
 use azos_pkg::apply::{APPS_DIR, STAGE_MOUNT};
 use azos_pkg::Device;
+use azos_syscall::package_files::PackageFile;
 use azos_topology::Topology;
 
 use super::azvol::{clock_ns, engine_mount, open, PartDev};
@@ -54,6 +55,8 @@ use crate::kprintln;
 static PRIOR_UNCONFIRMED: AtomicU32 = AtomicU32::new(0);
 static GOOD_BOOTS: AtomicU32 = AtomicU32::new(0);
 static MAX_ATTEMPTS: AtomicU32 = AtomicU32::new(azos_ota::OTA_DEFAULT_MAX_BOOT_ATTEMPTS);
+/// The slot that runs is not the last confirmed one: its apply removes nothing.
+static ON_TRIAL: AtomicBool = AtomicBool::new(false);
 
 /// Record the boot counter. Called by the OTA boot validation, which runs
 /// before the topology is installed.
@@ -63,7 +66,9 @@ pub(super) fn note_boot(v: &azos_ota::BootValidation) {
     MAX_ATTEMPTS.store(v.max_attempts, Ordering::Release);
     PACKAGES_HAD.store(v.meta.packages, Ordering::Release);
     PACKAGES_LOG.store(v.meta.pkg_log, Ordering::Release);
-    let gone = azos_ota::ota_packages_gone_pure(&v.meta, v.running_slot != v.meta.last_good);
+    let on_trial = v.running_slot != v.meta.last_good;
+    ON_TRIAL.store(on_trial, Ordering::Release);
+    let gone = azos_ota::ota_packages_gone_pure(&v.meta, on_trial);
     HOLD_IF_GONE.store(gone == azos_ota::PackagesGone::Held, Ordering::Release);
 }
 
@@ -206,6 +211,7 @@ fn judge<R>(floor: u32, f: impl FnOnce(&Boot<'_>) -> R) -> R {
         log_seen: PACKAGES_LOG.load(Ordering::Acquire),
         prior_unconfirmed: PRIOR_UNCONFIRMED.load(Ordering::Acquire),
         max_attempts: MAX_ATTEMPTS.load(Ordering::Acquire),
+        on_trial: ON_TRIAL.load(Ordering::Acquire),
         sec_floor_enforce: cfg!(feature = "pkg-sec-floor"),
         marks: &marks,
         shipped: azos_caps::seccomp::is_shipped_digest,
@@ -354,9 +360,22 @@ fn bind(images: &[AppliedImage]) -> usize {
             profile,
         });
     }
+    // Before the table goes: the files whose row has another name.
+    let files: Vec<PackageFile> = images
+        .iter()
+        .filter(|im| im.name != im.row)
+        .filter_map(|im| {
+            let row = table.iter().find(|t| t.digest == im.sha256)?.profile.image;
+            let file = alloc::string::String::from_utf8(im.name.clone()).ok()?;
+            Some(PackageFile { file: Box::leak(file.into_boxed_str()), row })
+        })
+        .collect();
     if bound != 0 && !azos_caps::seccomp::register_package_images(Box::leak(table.into_boxed_slice())) {
         kprintln!("[PKG] the package programs were already bound: none bound again");
         return 0;
+    }
+    if !files.is_empty() && !azos_syscall::package_files::register(Box::leak(files.into_boxed_slice())) {
+        kprintln!("[PKG] the package files were already listed: none listed again");
     }
     bound
 }

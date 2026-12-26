@@ -16,19 +16,14 @@ pub(super) enum There {
 
 impl There {
     /// The answer of a write that found an entry of the name and leaves it.
-    pub(super) fn taken(self) -> Result<(), ()> {
-        if self == There::Refuse { Err(()) } else { Ok(()) }
+    pub(super) fn taken(self) -> Result<(), FsError> {
+        if self == There::Refuse { Err(FsError::Exists) } else { Ok(()) }
     }
 }
 
 /// An empty file, queued under write-back: durable at fsync or sync.
 pub(super) fn make_empty(v: &'static Vol, key: &crate::vfs::InodeKey, there: There) -> Result<(), crate::vfs::FsErr> {
-    use crate::vfs::FsErr;
-    let f = FName::of_key(v, key).map_err(fs_err)?;
-    // Refused or failed, nothing was written. The entry only says which it was.
-    write_file_queued_at_in(v, &f, &[], there).map_err(|()| {
-        if there == There::Refuse && lookup_entry(v, f.dir, &f.name).is_ok() { FsErr::Exists } else { FsErr::Io }
-    })
+    write_file_queued_at_in(v, key, &[], there).map_err(fs_err)
 }
 
 /// Most bytes one write gathers before it makes room for them (Kconfig `FAT32_WRITE_RUN_KB`).

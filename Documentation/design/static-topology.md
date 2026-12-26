@@ -77,7 +77,7 @@ them.
 | Comment | `#` to the end of the line, outside a string. |
 | Section header | `[kind.NAME]`, or one of the bare headers `[sched]`, `[operator]`, `[storage]`, `[clock]`, `[energy]`, `[mission]`, `[pressure_service]`, `[rtc]`. Nothing but a comment may follow the `]`. |
 | Names | After the dot, any text up to the closing bracket, at most `TOPOLOGY_NAME_MAX` bytes. |
-| Integer | Unsigned decimal digits. No sign, no hex, no floats, and no digit separators: a number ends at the first non-digit. |
+| Integer | Unsigned decimal digits, with nothing after them. A sign, a leading zero (`010`), another base (`0x4000`), a digit separator (`2_000`) and a fraction are refused, as is a number past the key's range. |
 | String | `"..."` on one line. No escape sequences: a backslash is refused. |
 | Boolean | `true` or `false`. |
 | Range | `[lo, hi]`, each 0 to 255 (used only by `priority_range`). |
@@ -89,19 +89,14 @@ Rules that hold everywhere:
 
 - An unknown key inside a section, an unknown section header or a key of the
   wrong type is an error, never ignored. A value that does not fit its field is
-  refused, never truncated. (Lines before the first section of
-  `SCHED.TOML` are the exception: an unknown key there is ignored.)
-- Text after a value is refused for the task keys from `restart` on, for
-  `start`, for every key of the sections from `[device.NAME]` on, and for
-  the binding keys. Three keys of `SCHED.TOML` also refuse it: `isolcpus`,
-  and a class's `envelope` and `principal`. The oldest keys (in `[sched]`
-  `partition_window_us`; in `[class.*]` `cpu_budget_min_pct`,
-  `cpu_budget_max_pct`, `policy`, `priority_range`, `preemption`,
-  `time_slice_ms` and `admission_control`; the `[pipeline.*]` and `[operator]`
-  keys; and the task keys `class`, `priority`, `mem_pages`, `mem`,
-  `mem_huge_mib`, `instances`, `sqpoll_idle_ms`, `period_us`, `runtime_us`,
-  `deadline_us`, `cpu_mask`) read the leading value and do not look at what
-  follows it, so `period_us = 10_000` is read as 10. Write plain digits.
+  refused, never truncated.
+- Every key of both files reads its value by the same rule: only blanks and a
+  comment may follow it. `period_us = 10_000`, `mem_pages = 0x4000` and
+  `caps = [] x` refuse the file with `BadValue`; none is read as 10, 0 or an
+  empty list.
+- A refusal names the row and the key (`parser::Place`): the boot line that
+  refuses a signed set ends in `refused at row [task.A.ELF], key mem_pages`, and
+  the signing tool prints the same.
 - These keys are refused when repeated: `format`, the binding keys, the keys
   of the sections from `[policy.NAME]` on and of `[clock]`, a task's
   `principal`, `key_id` and a non-empty
@@ -114,8 +109,9 @@ Rules that hold everywhere:
   `UnterminatedArray`.
 
 Source: `crates/core/topology/src/parser.rs` (`parse_section_line`,
-`parse_quoted_string`, `parse_unsigned_int`, `parse_inline_table`,
-`parse_sched`, `parse_caps`).
+`parse_inline_table`, `parse_sched`, `parse_caps`),
+`crates/core/topology/src/parser/lex.rs` (`uint_only`, `quoted_only`,
+`bool_only`, `range_only`), `crates/core/topology/src/parser/place.rs`.
 
 ## SCHED.TOML
 
@@ -196,10 +192,16 @@ What the kernel does with a class:
   the priority it was created with and the refusal is recorded.
 - The row's priority is clamped into the class's `priority_range` when the
   row is applied to a task.
+- A row whose reservation is refused when its task starts runs at the ring-3
+  floor, by a spawn or by the autorun loader, and the refusal is recorded. The
+  CPU the reservation named goes with it: the task runs wherever a row without a
+  reservation runs.
 - `admission_control` and `cpu_budget_max_pct` feed boot admission of the
   real-time profiles (see the admission section). `cpu_budget_min_pct` is
   summed over the classes and must not exceed 100.
-- `principal` is given to each task spawned from a row of the class, and the
+- `principal` is given to each task that starts from a row of the class, by a
+  spawn or by the autorun loader, also when the kernel's scheduler lacks the
+  class and before a reservation of the row is judged. The
   `envelope` each principal kind is held to is published, as the most
   restrictive envelope among the classes that declare that kind
   (`apply_principal`, when the IPC label feature is enabled).
@@ -212,6 +214,7 @@ What the kernel does with a class:
 Source: `crates/core/topology/src/parser.rs` (`handle_class_kv`,
 `handle_sched_kv`), `crates/core/topology/src/types.rs` (`ClassSpec`,
 `SchedConfig`, `Topology::push_class`), `crates/core/syscall/src/topo_sched.rs`,
+`crates/core/syscall/src/row_start.rs`,
 `crates/core/sched/src/class.rs` (`SchedClass::from_name`).
 
 ### `[energy]` and `[energy.domain.NAME]`
@@ -319,8 +322,8 @@ rows.
 | `priority` | 1 | integer, 0 to 255 | Static priority; clamped into the class's range. |
 | `caps` | 1 | inline-table array | The capability grants, see below. |
 | `period_us`, `runtime_us`, `deadline_us` | 1 | integer (`u32`) | Real-time profile. `deadline_us = 0` means the period. |
-| `cpu_mask` | 1 | integer (`u32`) | CPUs the row may run on, bit n = CPU n; 0 means any. |
-| `mem_pages` | 1 | integer (`u32`) | Frame budget in 4 KiB units. 0 means no limit of its own. |
+| `cpu_mask` | 1 | integer (`u64`) | CPUs the row may run on, bit n = CPU n; 0 means any. |
+| `mem_pages` | 1 | integer (`u32`) | Frame budget in 4 KiB units. 0, as an absent key, is not "no limit": the row gets the default budget of the build, Kconfig `RING3_MEM_PAGES_DEFAULT`. |
 | `mem` | 1 | string | `"ceiling"` (default) or `"locked"`. |
 | `mem_huge_mib` | 1 | integer | MiB of a locked row mapped with 2 MiB leaves: even, 2 to 256. |
 | `instances` | 1 | integer | Live processes of the row allowed, 1 to `MAX_TASKS`. Default 1. A fork child counts, so a row that forks declares as many as it needs. |
@@ -336,7 +339,7 @@ rows.
 | `call_budget_us` | 6 | integer (`u32`) | The call budget a move into the kernel is admitted against, and the turn budget of a passive server: what a call with a deadline is admitted against, and the most of the caller's reservation that call may then spend (Kconfig `IPC_CALL_BUDGET_ENFORCE`). 0 means none. |
 | `shadow` | 7 | boolean | Observe-only admission: the task starts with weak (read-only) capabilities and each effect it asks for that a strong holder would have been refused is recorded instead of applied. |
 | `isolated` | 7 | boolean | The row owns one CPU of `[sched] isolcpus` by itself. |
-| `kmem_kib` | 7 | integer (`u32`) | Ceiling on the kernel memory charged to the row's domain. 0 means no ceiling of its own. |
+| `kmem_kib` | 7 | integer (`u32`) | Ceiling on the kernel memory charged to the row's domain. 0, as an absent key, is the default of the preset, Kconfig `KMEM_DEFAULT_KIB` (see [memory.md](../memory.md)). |
 | `principal` | 7 | string | `system`, `service`, `user` or `agent`: who the row acts as, over its class's. Default: the class's; and when that is `system`, the principal of the task that spawned it (an agent's children stay agents). |
 | `requests_apart` | 7 | boolean | The row keeps what one socket request brings from the next: a thread that takes a datagram off a socket with no peer, or accepts a connection, starts its labels again from that request's. Default `false`: they add up until it ends. See [provenance labels](../effects.md#provenance-labels-and-the-envelope-meet). |
 | `threads_apart` | 7 | boolean | Each thread of the row works on data of its own, as in a server that gives every connection a thread: the label of what one reads marks no other. Default `false`: it marks them all. |
@@ -990,7 +993,7 @@ known.
 | A row of a class with `policy = "edf"` declares a real-time profile (`period_us`, `runtime_us`). | `Deadline(EdfWithoutProfile)` |
 | `isolated` rows name the one CPU of `isolcpus` they own; other rows avoid it. | `BadRow(Task)`, `Deadline(IsolatedWithoutCpu)` (no `cpu_mask`) |
 | Every `[policy.NAME]` names an existing row. | `BadRow(Policy)` |
-| A row in the real-time band with a reservation is `mem = "locked"`. | `Deadline(BandNotLocked)` |
+| A row in the real-time band with a reservation is `mem = "locked"`. Asked again at every start of a row: a spawn is `Denied`, the autorun loader does not run the program, an exec into the row is refused; each before anything is granted. | `Deadline(BandNotLocked)` |
 | The rows of this group name what exists: the `[mission]` and `[activity.NAME]` tasks, the `[pressure_service]` task and the rows it ends, a `[key.NAME]`'s user, an `[envelope.NAME]`'s class; the `[boot_chain.NAME]` stages run from 0 with no gap (`format8_admission`). | `BadRow(Mission)`, `BadRow(PressureService)`, `BadRow(Activity)`, `BadRow(Key)`, `BadRow(Envelope)`, `BadRow(BootChain)` |
 
 The service-edge check takes its reply wait W in milliseconds from
@@ -1095,7 +1098,8 @@ cannot excuse itself.
 | `net-grant-stays` | yes | A network grant (`kind = "net"`) carrying `DUP` or `TRANSFER`. |
 | `trace-readers` | yes | A trace grant (`kind = "log"`) that reads past the holder's own Domain, `trace` (the whole machine's) above all, held by any row but the tracing tool (`TRACECTL.ELF`). |
 | `ssh-row-starts-no-shell` | yes | A grant on `SH.ELF` or `LOGIND.ELF` in the row of `SSHD.ELF`: the shell's own grants start the power tool and the login service opens a session, and the kernel asks whether an administrator came in only of what the SSH server starts itself. |
-| `root-directory-named-rows` | yes | A grant on the root directory (`/`) by any row but the ones the table names, each with its reason: `SH.ELF`, `COREUTIL.ELF`, `TOOLBOX.ELF`, `CAT.ELF`, `UUTILS.ELF`, `RG.ELF`, `FD.ELF`, `KIBI.ELF`, `autorun`, and the test programs of a gate build. Every other program reads its own directories and what it is lent. |
+| `root-directory-named-rows` | yes | A grant on the root directory (`/`) by any row but the ones the table names, each with its reason: `SH.ELF`, `COREUTIL.ELF`, `TOOLBOX.ELF`, `RG.ELF`, `FD.ELF`, `KIBI.ELF`, `autorun`, and the test programs of a gate build. Every other program reads its own directories and what it is lent. |
+| `usb-names-named-rows` | yes | A grant on the view that names the USB devices (`MemObj inspect.usb`) by any row but `TERMD.ELF`, `LOGIND.ELF` and `SSHD.ELF`, which ask an administrator about a device that waits. |
 
 In the rows of the AI profile the applications and the agent Domains hold neither
 `endpoint.compositor` nor `display.0`: the renderer and the trusted compositor are
@@ -1131,7 +1135,14 @@ with an error unless the result equals the built-in topology field by field.
 | `make topology-files` | Both ISAs' files under the build output root, unbound unless `TOPO_DEVICE` is given, signed with the test key (a fixture). |
 | `make topo-volume TOPO_IMAGE=<img>` | Emits bound to the image's own device id and `TOPO_COUNTER`, signs `CAPS.TOM` with `TOPO_PRIV` (the test key only for a `BOARD_QEMU` configuration), and copies the three files onto the image. The image must already carry its device record. |
 
-`tools/sign/gen_config_sig.py` writes the signature; `tools/sign/device_provision.py`
+`tools/sign/gen_config_sig.py` writes the signature. With `--kconfig`, the
+`.config` of the image the file is for, it signs a `CAPS.TOM` only after the
+loader's own parser, built for that image, has read it with the `SCHED.TOM`
+beside it (`--sched` names another): a file the boot would refuse to read gets no
+signature, and the refusal names its row and key. Every make target above passes
+`--kconfig`; without it the tool warns that the text was not parsed. The parser is
+`topo_neverallow --parse`, built by `tools/lint/check_neverallow.py`
+(`parse_pair`). `tools/sign/device_provision.py`
 writes the device record and the counter floor sector that the binding keys
 are checked against.
 
@@ -1183,7 +1194,9 @@ the same configuration to its console (`azos_sim --check-log`).
 
 Source: `crates/core/topology/src/emit.rs`,
 `tests/host/topology-tests/src/bin/topo_emit.rs`, `mk/images.mk`,
-`tools/sign/gen_config_sig.py`, `tools/sign/device_provision.py`.
+`tools/sign/gen_config_sig.py`, `tools/lint/check_neverallow.py`,
+`tests/host/topology-tests/src/bin/topo_neverallow.rs`,
+`tools/sign/device_provision.py`.
 
 ## The built-in topology
 

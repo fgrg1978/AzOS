@@ -125,6 +125,42 @@ pub fn devices(t: &[u8]) -> Vec<(String, u64, u64, Option<(u64, u64)>, u32, bool
     out
 }
 
+/// What the kernel reads of a TPM on a machine described by `tables`, whose `TPM2` is absent, sound and damaged.
+pub fn tpm_told(tables: Vec<Vec<u8>>, tree: impl Fn(Vec<Vec<u8>>) -> Made) {
+    // SAFETY: the tree is whole.
+    let told = |t: &[u8]| unsafe { azos_dtb::dtb_leaves_out(t.as_ptr(), b"tpm") };
+    let sound = table(b"TPM2", 52, &[(48, 4, 6)]);
+    let mut damaged = sound.clone();
+    damaged[40] ^= 1;
+    let (t, gaps) = tree(tables.clone()).unwrap();
+    assert!(!told(&t) && !gaps.contains(&&b"tpm"[..]));
+    // SAFETY: as above.
+    assert!(unsafe { azos_dtb::dtb_leaves_out(t.as_ptr(), b"power-button") }, "the reader reads the list");
+    for tpm2 in [sound, damaged] {
+        let mut v = tables.clone();
+        v.push(tpm2);
+        let (t, gaps) = tree(v).expect("a TPM2 table never refuses the boot");
+        assert!(told(&t) && gaps.contains(&&b"tpm"[..]));
+    }
+}
+
+/// Mutants `acpi-tpm-untold-arm`, `acpi-tpm-needs-a-sound-table`, `dtb-leaves-out-nothing`.
+#[test]
+fn arm_tpm2_table_is_told() {
+    tpm_told(virt(), tree);
+}
+
+/// Every gap a machine can have at once fits. Mutant `acpi-gaps-too-few`.
+#[test]
+fn every_gap_fits() {
+    let mut gaps = azos_uefi::describe::Gaps::default();
+    let all: [&'static [u8]; 8] = [
+        b"console-kind", b"psci", b"tpm", b"iommu-reserved-memory", b"iommu-kind", b"pci-id-maps", b"dma-coherence", b"pci-memory-windows",
+    ];
+    all.into_iter().chain(all).for_each(|name| gaps.add(name));
+    assert_eq!(gaps.found(), all);
+}
+
 #[test]
 fn kernel_reads_arm_machine() {
     let (t, gaps) = tree(virt()).unwrap();

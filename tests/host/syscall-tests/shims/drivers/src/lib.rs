@@ -292,6 +292,14 @@ pub mod pwm {
     pub fn pwm_enable(ch: u32) -> i32 {
         enter(PwmOp::Enable, ch, 0)
     }
+    /// As the real one, but for the probe, which runs once the level is found unmoved.
+    pub fn pwm_enable_at(ch: u32, duty_ns: u32, period_ns: u32) -> i32 {
+        let now = RANGE.lock().unwrap_or_else(|e| e.into_inner()).get(ch as usize).copied();
+        if now.is_some_and(|now| now != (period_ns, duty_ns)) {
+            return crate::pwm_range::MOVED;
+        }
+        enter(PwmOp::Enable, ch, 0)
+    }
     pub fn pwm_disable(ch: u32) -> i32 {
         enter(PwmOp::Disable, ch, 0)
     }

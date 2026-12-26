@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! A device tree the signed image carries, with the few facts only the firmware knows: which RAM the machine has and what of it
-//! is kept, which CPUs are there, the MAC of a device the image names, a seed, and the disk the loader was read from
-//! ([`boot_disk`], which the kernel takes beside the joined tree). Nothing else of the firmware's tree is read,
+//! is kept, which CPUs are there, the MAC of a device the image names, a seed, that its ACPI tables name a TPM, and the disk the
+//! loader was read from ([`boot_disk`], which the kernel takes beside the joined tree). Nothing else of the firmware's tree is read,
 //! so it can add no device, line, voltage or command line. A fact out of its bound refuses the tree; it is never trimmed to fit.
 
 use super::*;
@@ -37,14 +37,16 @@ pub struct Merged {
 }
 
 /// The names this file writes, one after another: their offsets follow the image's own strings.
-const NAMES: &[u8] = b"reg\0device_type\0status\0rng-seed\0no-map\0ranges\0#address-cells\0#size-cells\0";
+const NAMES: &[u8] = b"reg\0device_type\0status\0rng-seed\0no-map\0ranges\0#address-cells\0#size-cells\0azos,missing\0";
 const SEED_BYTES: usize = 64;
+/// What `/chosen/azos,missing` says here: a TPM only AML describes.
+const NO_TPM_NODE: &[u8] = b"tpm\0";
 /// A node of one `reg` written here: begin, a name of up to 24 bytes, up to three properties of at most 16 bytes, end.
 const NODE_BYTES: usize = 4 + 24 + 3 * (12 + 16) + 4;
 
 /// Room [`merge`] needs past the image's tree.
 pub const MERGE_ROOM: usize =
-    FDT_HEADER_SIZE + 16 + NAMES.len() + 8 + 12 + SEED_BYTES + 2 * NODE_BYTES + (MAX_RAM_BANKS + 2 * MAX_RESERVED) * NODE_BYTES + MAX_CPU_REG * 24;
+    FDT_HEADER_SIZE + 16 + NAMES.len() + 8 + 12 + SEED_BYTES + 12 + NO_TPM_NODE.len() + 2 * NODE_BYTES + (MAX_RAM_BANKS + 2 * MAX_RESERVED) * NODE_BYTES + MAX_CPU_REG * 24;
 
 struct Out<'a> {
     b: &'a mut [u8],
@@ -152,6 +154,7 @@ fn unicast(mac: &[u8]) -> bool {
 /// * MAC: `local-mac-address` of a node, taken from the firmware's node at the same path when the image's node has the property
 ///   and the value is a unicast address.
 /// * Seed: up to 64 bytes of `/chosen/rng-seed`.
+/// * TPM: the name `tpm` of `/chosen/azos,missing`, and no other name there.
 pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Result<Merged, MergeFault> {
     let mut c = TokCursor::open(image).ok_or(MergeFault::Image)?;
     let mut window = BootMemMap::EMPTY;
@@ -171,6 +174,7 @@ pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Re
     let mut seed = [0u8; SEED_BYTES];
     let seed_len = dtb_take_rng_seed(&mut *firmware, &mut seed);
     let firmware = &*firmware;
+    let tpm_named = root_child_prop(firmware, b"chosen", b"azos,missing").is_some_and(|names| cursor::lists(names, b"tpm"));
 
     let mut done = Merged { unknown_cpus: there.iter().filter(|r| !named.contains(r)).count() as u32, ..Merged::default() };
     let mut o = Out { b: out, at: FDT_HEADER_SIZE, names: c.strings().len() as u32 };
@@ -223,6 +227,9 @@ pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Re
                     if seed_len != 0 {
                         o.prop(b"rng-seed", &seed[..seed_len])?;
                     }
+                    if tpm_named {
+                        o.prop(b"azos,missing", NO_TPM_NODE)?;
+                    }
                 }
                 if depth == 3 {
                     cpu_off = in_cpus && name.starts_with(b"cpu@") && absent(&c, cpus_ac, there);
@@ -241,8 +248,8 @@ pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Re
                 } else if depth == 2 && in_cpus && len == 4 && is(b"#address-cells") {
                     cpus_ac = c.be32(off, 0);
                 }
-                let own_seed = depth == 2 && names[2] == b"chosen" && (is(b"rng-seed") || is(b"kaslr-seed"));
-                if own_seed || (depth == 3 && cpu_off && is(b"status")) {
+                let replaced = is(b"rng-seed") || is(b"kaslr-seed") || (tpm_named && is(b"azos,missing"));
+                if (depth == 2 && names[2] == b"chosen" && replaced) || (depth == 3 && cpu_off && is(b"status")) {
                     continue;
                 }
                 let at = o.at;
@@ -263,9 +270,14 @@ pub fn merge(image: &[u8], firmware: &mut [u8], page: u64, out: &mut [u8]) -> Re
             }
         }
     }
-    if !chosen_seen && seed_len != 0 {
+    if !chosen_seen && (seed_len != 0 || tpm_named) {
         o.begin(b"chosen")?;
-        o.prop(b"rng-seed", &seed[..seed_len])?;
+        if seed_len != 0 {
+            o.prop(b"rng-seed", &seed[..seed_len])?;
+        }
+        if tpm_named {
+            o.prop(b"azos,missing", NO_TPM_NODE)?;
+        }
         o.end()?;
     }
     for &(start, end) in ram.ram() {

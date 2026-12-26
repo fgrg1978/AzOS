@@ -431,8 +431,8 @@ pub struct TaskSpec<'a> {
     /// A signed grant on this row serves an endpoint called by a kernel proxy.
     pub kernel_proxy: bool,
     /// This task's budget of physical frames, in 4 KiB
-    /// pages. **`0` means no limit**, which is what every row that does not
-    /// declare one gets.
+    /// pages. `0`, which is what a row that does not declare one has, is the
+    /// default budget [`crate::RING3_DEFAULT_PAGES`], never "no limit".
     ///
     /// CPU has quotas and memory had none, so one
     /// ring-3 task could walk `brk` until the page allocator was empty — and
@@ -572,9 +572,9 @@ pub struct TaskSpec<'a> {
     pub isolated: bool,
     /// `kmem_kib = N` in the row: the kernel memory, in
     /// KiB, that kernel allocations made on behalf of this row's Domain (cap
-    /// tables, endpoint queues, page tables, ...) may hold at once. **`0`
-    /// means no ceiling of its own**, which is what every row that does not
-    /// declare one gets. Consumed by KMEM-CHARGE (
+    /// tables, endpoint queues, page tables, ...) may hold at once. `0`, which
+    /// is what a row that does not declare one has, is the preset's default
+    /// (Kconfig `KMEM_DEFAULT_KIB`). Consumed by KMEM-CHARGE (
     /// `crates/core/mm/src/budget.rs`).
     pub kmem_kib: u32,
     /// `principal = "user"` in the row: who this row's
@@ -4022,8 +4022,7 @@ impl<'a> Topology<'a> {
         *policies_len = 0;
         *livepatches_len = 0;
         *degrades_len = 0;
-        clock.ptp_domain = None;
-        clock.leaps_len = 0;
+        *clock = ClockSpec::NONE;
         *swaps_len = 0;
         *logins_len = 0;
         *erased_logins_len = 0;

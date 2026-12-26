@@ -662,6 +662,8 @@ pub mod vdso_notify;
 // `crate::handlers::durable_bucket`.
 #[path = "../../../../crates/core/syscall/src/exec_grant.rs"]
 pub mod exec_grant;
+#[path = "../../../../crates/core/syscall/src/package_files.rs"]
+pub mod package_files;
 
 // The ops of a device. At the crate root, same reason as `motor_cmd`: it names
 // `crate::handlers`. `#[path]`, not `include!`, for the same reason as `file_ops`.

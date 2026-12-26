@@ -1684,7 +1684,10 @@ taken off the Domain now in it, and an average that is not zero reaches zero.
 
 **When it runs.** `kernel/src/tasks/reclaim.rs` polls every `MM_RECLAIM_POLL_MS`.
 A pass runs when frames in use reach `MM_RECLAIM_HIGH_PCT` percent, or a Domain
-with a frame limit has crossed its own high watermark. The poll is not the only
+with a frame limit has crossed its own high watermark. A Domain whose last pass
+took nothing gets no other for it until its charge, its marks or the age of its
+pages moves, or it marks an object droppable (`PageBudget::wants_pass`), so one
+that sits at its limit costs at most a pass every `MM_AGING_INTERVAL_MS`. The poll is not the only
 trigger. The slow path of the page allocator (a refill of a CPU's frame cache, a
 larger block, a contiguous run) raises a flag when the buddy lists fall to the
 `MM_RECLAIM_HIGH_PCT` mark (`pmm::set_low_mark`); it takes no lock for it and wakes

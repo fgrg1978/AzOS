@@ -158,9 +158,7 @@ fn a_shrink_or_a_break_past_the_floor_answers_the_break() {
 fn a_heap_page_the_reclaimer_stores_comes_back_through_its_slot() {
     use azos_mm::pager::{Ages, DomainReclaim, Victim};
     use azos_mm::zpool::Reclaimee;
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x5b; 64], 512);
     let pt = space();

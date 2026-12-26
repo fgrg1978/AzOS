@@ -74,6 +74,7 @@ vsbench_row	clock	measured lanes beside Linux's
 vsbench_x86_row	clock	measured lanes
 x86_efi_preset_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_anchor_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
+x86_product_floors_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_gone_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_lost_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one
 x86_floor_update_row	dir	the preset's cell is built and its volume read in the gate's directory; the machine's ssh port is a free one

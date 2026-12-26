@@ -50,6 +50,13 @@ pub fn folder_rights(image: &[u8], name: &[u8]) -> Option<DirRights> {
     }
 }
 
+/// Is a program from `image` lent the root when it works there? The commands from uutils hold no folder of their own; every
+/// other program that is lent a folder reads from `/` down by its row.
+/// Canary `sh-root-unlent-canary`: none is.
+pub fn lent_at_root(image: &[u8]) -> bool {
+    !cfg!(feature = "sh-root-unlent-canary") && (image == UUTILS || COMMANDS.iter().any(|c| c.1 == image && c.2))
+}
+
 /// The place among `words` of the file the program started from `image` is to read: the shell opens it, and the program gets
 /// that file as `Role::Grant` of the same number.
 pub fn file_operand(image: &[u8], words: &[&[u8]]) -> Option<u8> {

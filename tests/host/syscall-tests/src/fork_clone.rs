@@ -359,9 +359,7 @@ fn a_heap_page_is_the_childs_own_after_the_fork() {
 #[test]
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 fn a_compressed_page_is_shared_with_the_child_not_restored() {
-    if !azos_mm::zpool::ENABLED {
-        return;
-    }
+    host_needs!(azos_mm::zpool::ENABLED, "CONFIG_MM_RECLAIM_COMPRESS=y");
     let _g = serial();
     azos_crypto::entropy::mix(&[0x5d; 64], 512);
     let pt = space();

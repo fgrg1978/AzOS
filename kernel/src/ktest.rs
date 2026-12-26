@@ -2046,12 +2046,22 @@ static KSR_VA: AtomicUsize = AtomicUsize::new(0);
 static KSR_STEP: AtomicUsize = AtomicUsize::new(0);
 static KSR_SEEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// The test gave up: the reader leaves without reading, and never spins on.
+const KSR_GONE: usize = 4;
+
 fn ksr_reader(_: usize) {
     let va = KSR_VA.load(Ordering::Acquire);
+    if KSR_STEP.load(Ordering::Acquire) == KSR_GONE { return; }
     let first = unsafe { core::ptr::read_volatile(va as *const u64) };
     KSR_SEEN.store(first, Ordering::Release);
-    KSR_STEP.store(1, Ordering::Release);
-    while KSR_STEP.load(Ordering::Acquire) != 2 { core::hint::spin_loop(); }
+    if KSR_STEP.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err() { return; }
+    loop {
+        match KSR_STEP.load(Ordering::Acquire) {
+            2 => break,
+            KSR_GONE => return,
+            _ => core::hint::spin_loop(),
+        }
+    }
     // Read again through whatever this CPU still holds.
     KSR_SEEN.store(unsafe { core::ptr::read_volatile(va as *const u64) }, Ordering::Release);
     KSR_STEP.store(3, Ordering::Release);
@@ -2071,15 +2081,21 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("ksr-read", ksr_reader, 0, azos_sched::DEFAULT_PRIORITY, other as i8);
         let deadline = claim_pi_now_ms() + 10_000;
         while KSR_STEP.load(Ordering::Acquire) != 1 && claim_pi_now_ms() < deadline { core::hint::spin_loop(); }
-        if KSR_STEP.load(Ordering::Acquire) != 1 { return Err("the reader never ran"); }
+        if KSR_STEP.compare_exchange(0, KSR_GONE, Ordering::AcqRel, Ordering::Acquire).is_ok() { return Err("the reader never ran"); }
         if KSR_SEEN.load(Ordering::Acquire) != KSR_OLD { return Err("the reader did not see the first word"); }
         azos_mm::kstack::ktest_free_uncached(b);
         azos_mm::kstack::flush_pending();
         let Some(b2) = azos_mm::kstack::ktest_alloc_uncached() else {
+            KSR_STEP.store(KSR_GONE, Ordering::Release);
             azos_mm::kstack::ktest_invalidate(b);
             return Err("no stack slot the second time");
         };
-        if b2 != b { azos_mm::kstack::ktest_invalidate(b); azos_mm::kstack::free(b2); return Err("the freed slot did not come back first"); }
+        if b2 != b {
+            KSR_STEP.store(KSR_GONE, Ordering::Release);
+            azos_mm::kstack::ktest_invalidate(b);
+            azos_mm::kstack::free(b2);
+            return Err("the freed slot did not come back first");
+        }
         unsafe { core::ptr::write_volatile(b2 as *mut u64, KSR_NEW) };
         KSR_STEP.store(2, Ordering::Release);
         while KSR_STEP.load(Ordering::Acquire) != 3 && claim_pi_now_ms() < deadline { core::hint::spin_loop(); }

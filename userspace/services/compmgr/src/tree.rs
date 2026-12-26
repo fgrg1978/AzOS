@@ -229,6 +229,8 @@ struct Comp {
     restart: Restart,
     /// A lazy row: dormant until woken, dormant again after a clean end.
     lazy: bool,
+    /// A call woke it while its task had not been seen to end. The kernel says so once.
+    called: bool,
     strategy: Strategy,
     contract: Option<OnFailure>,
     /// Components this one waits for: bit `i` is component `i`.
@@ -263,6 +265,7 @@ impl Comp {
             path_len: 0,
             restart: Restart::OnFailure,
             lazy: false,
+            called: false,
             strategy: Strategy::OneForOne,
             contract: None,
             deps: Set::EMPTY,
@@ -567,17 +570,27 @@ impl Tree {
 
     /// A call reached the lazy component `name`. Start it at the next
     /// [`Self::tick`]. `false` unless it is a dormant lazy component.
+    /// One that still runs may be ending: its clean end starts it again.
     pub fn wake(&mut self, name: &[u8], host: &mut impl Host) -> bool {
-        let now = host.now_ns();
-        let Some(c) = self.comps[..self.n].iter_mut().find(|c| c.lazy && c.name() == name) else { return false };
-        if c.state != State::Dormant || cfg!(feature = "compmgr-lazy-nowake-canary") {
-            return false;
+        let Some(i) = self.comps[..self.n].iter().position(|c| c.lazy && c.name() == name) else { return false };
+        match self.comps[i].state {
+            State::Dormant if !cfg!(feature = "compmgr-lazy-nowake-canary") => {
+                self.rouse(i, host);
+                true
+            }
+            State::Running => {
+                self.comps[i].called = true;
+                false
+            }
+            _ => false,
         }
+    }
+
+    fn rouse(&mut self, i: usize, host: &mut impl Host) {
+        let c = &mut self.comps[i];
         c.state = State::Wanted;
-        c.not_before = now;
-        let n = c.name;
-        host.record(&Event { kind: EventKind::Wake, name: &n[..c.name_len as usize], tid: 0, code: 0, attempt: 0 });
-        true
+        c.not_before = host.now_ns();
+        host.record(&Event { kind: EventKind::Wake, name: c.name(), tid: 0, code: 0, attempt: 0 });
     }
 
     fn deps_satisfied(&self, c: &Comp) -> bool {
@@ -639,6 +652,7 @@ impl Tree {
                 let c = &mut self.comps[i];
                 c.tid = tid;
                 c.state = State::Running;
+                c.called = false;
                 let kind = if c.restarting { EventKind::Restart } else { EventKind::Start };
                 let ev = Event { kind, name, tid, code: c.last_code, attempt: c.window_n };
                 c.restarting = false;
@@ -698,6 +712,9 @@ impl Tree {
                     let name = c.name;
                     let name = &name[..c.name_len as usize];
                     host.record(&Event { kind: EventKind::Dormant, name, tid, code, attempt: c.window_n });
+                    if c.called {
+                        self.rouse(i, host);
+                    }
                 } else if c.restart == Restart::No || (clean && c.restart == Restart::OnFailure) {
                     // A lazy row that will not run again must not look up to its dependents.
                     let down = c.lazy;

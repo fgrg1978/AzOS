@@ -461,10 +461,10 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
     // The kernel log's sink; the ring's wire is shared with the kernel.
     ("LOGD.ELF", Lang::Rust, &[
         src!("userspace/services/logd/src/main.rs"),
-        src!("userspace/services/logd/src/batch.rs"),
         src!("userspace/services/logd/src/keep.rs"),
         src!("userspace/services/logd/src/vol.rs"),
         src!("userspace/lib/logstore/src/lib.rs"),
+        src!("userspace/lib/logstore/src/batch.rs"),
         src!("userspace/lib/logstore/src/store.rs"),
         src!("userspace/lib/logstore/src/stall.rs"),
         src!("crates/drivers/console/src/klog/wire.rs"),
@@ -476,6 +476,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/logd/src/vol.rs"),
         src!("userspace/lib/audit/src/lib.rs"),
         src!("userspace/lib/logstore/src/lib.rs"),
+        src!("userspace/lib/logstore/src/batch.rs"),
         src!("userspace/lib/logstore/src/store.rs"),
         src!("userspace/lib/logstore/src/stall.rs"),
         src!("crates/drivers/console/src/klog/wire.rs"),
@@ -850,6 +851,7 @@ pub(super) const SOURCES: &[(&str, Lang, &[(&str, &str)])] = &[
         src!("userspace/services/mcpd/src/bridge.rs"),
         src!("userspace/services/mcpd/src/catalog.rs"),
         src!("userspace/services/mcpd/src/receipt.rs"),
+        src!("userspace/services/mcpd/src/turns.rs"),
         src!("userspace/services/mcpd/src/warrant.rs"),
         src!("userspace/lib/ualloc/src/native.rs"),
     ]),

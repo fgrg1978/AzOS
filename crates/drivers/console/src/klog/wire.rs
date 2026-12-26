@@ -349,6 +349,10 @@ pub const TELEMETRY_MODULE: &[u8] = b"@telemetry";
 /// Module of a security record's line (`azos_seclog::text`).
 pub const SECURITY_MODULE: &[u8] = b"@security";
 
+/// Written after a failed write, and after a file that ends inside a line: the cut line it closes ends in a byte no record of an `@`
+/// module has, so nobody reads the part for a record. Alone on its line when nothing was cut.
+pub const CUT_LINE: &[u8] = b"~\n";
+
 /// FAT 8.3 name of file `slot`, NUL-terminated, at the root of the tree the writer is granted.
 pub fn file_name(slot: u8) -> [u8; FILE_NAME_BYTES] {
     let mut n = *b"KLOG0.TXT\0";

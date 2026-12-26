@@ -12,7 +12,8 @@ fn ntpd_row_holds_two_caps() {
     assert_eq!(t.admission_check(), Ok(()));
     let row = t.tasks().iter().find(|r| r.name.as_bytes() == azos_topology::builder::TASK_NTPD_IMAGE);
     assert_eq!(row.is_some(), azos_topology::builder::NTPD_ROW, "a row exactly when Kconfig NTPD");
-    let Some(row) = row else { return };
+    host_needs!(azos_topology::builder::NTPD_ROW, "CONFIG_NTP_CLIENT=n+CONFIG_NTPD=y");
+    let row = row.expect("the row the option adds");
     let caps = t.caps_of(row);
     assert_eq!(caps.len(), 2);
     assert_eq!((caps[0].kind, caps[0].perms, caps[0].transfer), (CapKind::Endpoint, CapPerms::WRITE, false));

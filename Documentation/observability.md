@@ -355,7 +355,7 @@ it with loads: no syscall, no copy, no lock.
 |--------|-----------|-------|
 | Public (`Class::Public`) | Any task whose topology row has `MemObj inspect.public` (`READ\|MAP`) | Counters, gauges, the devices, the drivers, the system's identity |
 | Admin (`Class::Admin`) | A task that also holds the full task view | Subtrees that name other tasks: the task list, the wake log, the decision records |
-| A view (`inspect.names`, `.rpc`, `.mcp`, `.components`, `.logins`, `.clock`) | Only the rows that declare it | The signed topology's wiring one service needs (`kernel/src/boot/inspect_views.rs`) |
+| A view (`inspect.names`, `.rpc`, `.mcp`, `.components`, `.logins`, `.clock`, `.device`, `.usb`) | Only the rows that declare it | What one service needs: the signed topology's wiring, the device's identity, the names of the USB devices (`kernel/src/boot/inspect_views.rs`) |
 
 There is no `/proc` and no `/sys`: apart from the log and trace rings, these
 regions are the kernel's only read-out of its state. A Linux binary's `/proc` is the Linux runtime's
@@ -398,6 +398,7 @@ memory/{page_size, pages_total, pages_free, pages_used, peak_user_pages,
 system/{version, platform}
 fs/tmpfs/{files, used_bytes, max_bytes}                    (the /tmp mount)
 devices/<handle>/{name, identity, state, driver, base, windows, irq}   (windows: "0:8192 4:16384", the bytes a map of each register window gives ring 3 now)
+devices/left_out_no_iommu                                   (PCI functions with a driver that this start left out: DMA_MASTER_NEEDS_IOMMU and no unit)
 chaos/{seed, <point>/{rate, checked, fired}}                (CHAOS)
 soc/{up, clocks, resets, ...}                               (SOC_FRAMEWORKS)
 thermal/{status, board, ticks, level, shutdown, records, zones/<z>/active, domains/<d>/{cap, opp}}   (THERMAL)
@@ -422,6 +423,8 @@ inspect.mcp         endpoints/<name>/{index, server}
 inspect.components  components/<n>/{image, restart, serves, needs, dir, start}, components/rows   (start: 0 cannot, 1 yes, 2 nothing to do)
 inspect.logins      logins/<n>/{user, key}, first/{user, key}
 inspect.clock       clock/ptp_domain, clock/masters, clock/trusted
+inspect.device      device/{id, topology_floor, boot_count}
+inspect.usb         usb/hcK/devN/{claim, standing, root_port, vendor, product, functions, maker, name}   (USB_APPROVE; the public tree has none of the names and numbers)
 ```
 
 A view lists the named endpoints the rows declaring it hold; the reader

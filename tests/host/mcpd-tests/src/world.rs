@@ -4,7 +4,8 @@
 
 use crate::bridge::{Bridge, Config, Host, Invoked, Link, Minted, Warrant};
 use crate::catalog::{Export, Iface};
-use crate::warrant::{to_hex, Keys};
+use crate::turns::Rates;
+use crate::warrant::{to_hex, Keys, Room, Uses};
 use azos_abi::error::Status;
 use azos_decision::{Rule, Verdict};
 use azos_decisions::{DecisionsIdl, Filter, ProvenanceRecord, Service, Source};
@@ -359,8 +360,13 @@ impl Link for Wire {
     }
 }
 
+pub const USES: Uses = Uses { agents: Room { total: 12, each: 8 }, persons: Room { total: 10, each: 8 } };
+pub const PROPOSALS: Room = Room { total: 6, each: 4 };
+
+pub const RATES: Rates = Rates { agents: Room { total: 100, each: 100 }, humans: 100, operator: 100, unproven: 100 };
+
 pub fn config() -> Config {
-    Config { epoch: EPOCH, call_rate: 100, warrant_max_ns: 2_000_000_000, proposal_ttl_ns: 60_000_000_000, grant_max_ns: 3_600_000_000_000, me: ME }
+    Config { epoch: EPOCH, rates: RATES, warrant_max_ns: 2_000_000_000, proposal_ttl_ns: 60_000_000_000, grant_max_ns: 3_600_000_000_000, uses: USES, proposals: PROPOSALS, me: ME }
 }
 
 pub fn exports() -> Vec<Export> {

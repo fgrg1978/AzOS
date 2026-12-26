@@ -378,6 +378,33 @@ fn a_copy_takes_the_sources_quota_and_n_copies_do_not_multiply_it() {
     assert!(dup(&a, &c, none).is_ok() && dup(&a, &b, none).is_ok());
 }
 
+/// **An undone message gives a copy's uses back**: those the copy did not spend, once, and none that the message put on the copy itself.
+///
+/// **Canary (mutant `undone-copy-keeps-quota`).** The sender keeps its capability with no use left.
+#[test]
+fn undone_copy_returns_its_uses() {
+    let _g = wguard();
+    let (a, b) = (wtask(50), wtask(51));
+    let left = |t: &Task, h| cap_store::with_table(t.tid, |tb| tb.warrant_of(h)).flatten().unwrap().caveats.as_slice()[0].arg;
+    for (spent, narrow) in [(0, Caveats::NONE), (1, Caveats::NONE), (0, cav(&[(caveat::QUOTA, 2)]))] {
+        let w = Warrant { caveats: cav(&[(caveat::QUOTA, quota::count(3).unwrap())]), ..Warrant::ROOT };
+        let src = root_with(&a, CapPerms::RW_DELEGATE, 6, w);
+        let xs = [cap_store::CapXfer { caveats: narrow, ..cap_store::CapXfer::new(src, true) }];
+        let mut got = [azos_abi::cap::CAP_NULL; 1];
+        assert_eq!(cap_store::move_caps(a.tid, b.tid, &xs, true, &mut got), Ok(1));
+        assert_eq!(left(&a, src), 0);
+        for _ in 0..spent {
+            assert!(cap_store::get(b.tid, Cap::<Port>::from_raw(got[0]), CapPerms::READ).is_ok());
+        }
+        let mut back = [azos_abi::cap::CAP_NULL; 1];
+        assert_eq!(cap_store::undo_move_caps(a.tid, b.tid, &xs, &got, &mut back), 0);
+        assert_eq!((left(&a, src), cap_store::occupied(b.tid)), (3 - spent, 0));
+        // The handle names nothing any more: nothing goes back twice.
+        let _ = cap_store::undo_move_caps(a.tid, b.tid, &xs, &got, &mut back);
+        assert_eq!(left(&a, src), 3 - spent);
+    }
+}
+
 /// The same for the badged mint (`mint_badged_issued`): the copy takes the count.
 #[test]
 fn a_badged_mint_takes_the_sources_quota() {

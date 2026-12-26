@@ -337,7 +337,7 @@ fn why_row_covers_shipped_image() {
 
 #[test]
 fn compcli_row_covers_image() {
-    if !azos_topology::builder::COMPCLI_ROW || !azos_limits::ARCH_RISCV64 { return; }
+    host_needs!(azos_topology::builder::COMPCLI_ROW && azos_limits::ARCH_RISCV64, "CONFIG_USERSPACE_COMPCLI=y+CONFIG_ARCH_RISCV64=y");
     // The host table holds the programs of its own configuration, which has no robot; a real image build refuses the row when COMPCLI.ELF is missing.
     let Some((layout, _)) = azos_topology::builder::built_layout(b"COMPCLI.ELF") else {
         println!("COMPCLI.ELF is not in this table: nothing to measure");

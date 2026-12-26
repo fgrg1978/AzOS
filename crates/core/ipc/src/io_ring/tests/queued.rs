@@ -436,7 +436,7 @@ fn slot_of(id: u32) -> usize {
 /// with `0` flags: the flag assertion goes red.
 #[test]
 fn a_block_write_is_queued_by_the_submit_and_completes_queued_from_the_worker() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
     // SAFETY: `ring` is this test's live ring page; no pass runs while the data buffer is accessed.
@@ -468,7 +468,7 @@ fn a_block_write_is_queued_by_the_submit_and_completes_queued_from_the_worker() 
 /// flag set; the rest of the buffer is untouched.
 #[test]
 fn a_block_read_lands_in_its_window_when_the_worker_posts_it() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
     // SAFETY: `ring` is this test's live ring page; no pass runs while the data buffer is accessed.
@@ -494,7 +494,7 @@ fn a_block_read_lands_in_its_window_when_the_worker_posts_it() {
 /// operation ran, it did not fail to be admitted.
 #[test]
 fn a_failed_block_request_completes_eio_without_the_refused_flag() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     BLOCK_FAILS.store(true, AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
@@ -514,7 +514,7 @@ fn a_failed_block_request_completes_eio_without_the_refused_flag() {
 /// entry is queued.
 #[test]
 fn a_block_entry_past_the_pass_deadline_never_starts() {
-    if !azos_limits::IPC_DEADLINE_CHAIN { return; }
+    host_needs!(azos_limits::IPC_DEADLINE_CHAIN, "CONFIG_IPC_DEADLINE_CHAIN=y");
     let (_g, id, phys) = block_ring();
     let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
     let late = (1, IO_ERR_DEADLINE, CQE_F_REFUSED);
@@ -548,7 +548,7 @@ fn a_block_entry_past_the_pass_deadline_never_starts() {
 /// A run the layer refuses completes at the submit, refused, parking nothing.
 #[test]
 fn a_refused_block_run_completes_refused_and_parks_nothing() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     BLOCK_MODE.store(2, AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
@@ -588,7 +588,7 @@ fn unqueued_block_run_waits_for_worker() {
 /// then, and completes as any queued write.
 #[test]
 fn unqueued_block_run_queues_once_there_is_room() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     BLOCK_ROOM.store(0, AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
@@ -622,7 +622,7 @@ fn two_rings() -> (std::sync::MutexGuard<'static, ()>, (u32, usize), (u32, usize
 /// and what is behind it too; once a request ends it is queued, once, and the ring completes in full.
 #[test]
 fn full_queue_spares_other_rings() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, (full, full_phys), (other, other_phys)) = two_rings();
     BLOCK_ROOM.store(1, AOrd::SeqCst);
     BLOCK_HOLD.store(true, AOrd::SeqCst);
@@ -658,7 +658,7 @@ fn full_queue_spares_other_rings() {
 /// Two rings that wait for the same queue get its slots by turns, not the lower slot all of them.
 #[test]
 fn held_rings_take_turns() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, (a, a_phys), (b, b_phys)) = two_rings();
     BLOCK_ROOM.store(1, AOrd::SeqCst);
     // SAFETY: both pages are this test's live rings, with no other user (see `push_all_unsettled`).
@@ -674,7 +674,7 @@ fn held_rings_take_turns() {
 /// A slot that frees goes to the entry that waits for it, not to a submit that comes later.
 #[test]
 fn submit_never_overtakes_held_entry() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, (a, a_phys), (b, b_phys)) = two_rings();
     BLOCK_ROOM.store(1, AOrd::SeqCst);
     BLOCK_HOLD.store(true, AOrd::SeqCst);
@@ -699,7 +699,7 @@ fn submit_never_overtakes_held_entry() {
 /// its account, and the next ring in the slot owes nothing.
 #[test]
 fn held_entry_dies_with_ring() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     for exits in [false, true] {
         let (_g, id, phys) = block_ring();
         BLOCK_ROOM.store(1, AOrd::SeqCst);
@@ -726,7 +726,7 @@ fn held_entry_dies_with_ring() {
 /// the owner's entries are queued.
 #[test]
 fn rt_owner_block_entries_refused() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     RT_OWNER.store(true, AOrd::SeqCst);
     MAY_BLOCK.store(false, AOrd::SeqCst);
@@ -749,7 +749,7 @@ fn rt_owner_block_entries_refused() {
 /// starts them and posts them.
 #[test]
 fn fair_owner_queues_block_entries() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all`).
     let n = unsafe {
@@ -778,7 +778,7 @@ fn fair_owner_queues_block_entries() {
 /// runs it.
 #[test]
 fn a_block_read_the_write_back_cache_holds_goes_to_the_worker_not_the_submit() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     for may_block in [true, false] {
         let (_g, id, phys) = block_ring();
         MAY_BLOCK.store(may_block, AOrd::SeqCst);
@@ -808,7 +808,7 @@ fn a_block_read_the_write_back_cache_holds_goes_to_the_worker_not_the_submit() {
 #[test]
 fn block_entry_past_the_parked_slots_waits_for_worker() {
     // The last entry needs room in both queues after the parked set is full.
-    if !azos_limits::IORING_ASYNC || PARKED_SLOTS >= RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
+    host_needs!(azos_limits::IORING_ASYNC && PARKED_SLOTS < RING_SQ_SIZE.min(RING_CQ_SIZE), "CONFIG_IORING_ASYNC=y+CONFIG_IORING_MAX_PARKED=8");
     let (_g, id, phys) = block_ring();
     let mut batch = Vec::new();
     for i in 0..=PARKED_SLOTS as u64 {
@@ -832,7 +832,7 @@ fn block_entry_past_the_parked_slots_waits_for_worker() {
 /// Timers that never end keep every parked slot but a block entry's own: its writes go through that one, one by one.
 #[test]
 fn timers_leave_a_block_slot() {
-    if !azos_limits::IORING_ASYNC || PARKED_SLOTS + 2 > RING_SQ_SIZE.min(RING_CQ_SIZE) { return; }
+    host_needs!(azos_limits::IORING_ASYNC && PARKED_SLOTS + 2 <= RING_SQ_SIZE.min(RING_CQ_SIZE), "CONFIG_IORING_ASYNC=y+CONFIG_IORING_MAX_PARKED=8");
     let (_g, id, phys) = block_ring();
     let mut batch: Vec<_> = (0..RING_MAX_PARKED).map(|_| tagged(sqe(OP_TIMER, 10, 0, 0, 0, 0), 90)).collect();
     batch.extend(writes(&[1, 2]));
@@ -852,7 +852,7 @@ fn timers_leave_a_block_slot() {
 /// until the request is over, and a failed request cancels it.
 #[test]
 fn a_linked_block_write_is_a_barrier_and_its_failure_cancels_the_next_entry() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all`).
     let n = unsafe {
@@ -886,7 +886,7 @@ fn a_linked_block_write_is_a_barrier_and_its_failure_cancels_the_next_entry() {
 /// from the ring; the owner's next submit reaps what is over.
 #[test]
 fn a_block_entry_stays_parked_while_its_request_is_in_the_device() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     BLOCK_HOLD.store(true, AOrd::SeqCst);
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
@@ -913,7 +913,7 @@ fn a_block_entry_stays_parked_while_its_request_is_in_the_device() {
 /// disappears and the entry never completes.
 #[test]
 fn a_full_cq_does_not_consume_the_request_it_cannot_post() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     let ring = azos_mm::addr::phys_to_virt(phys) as *mut IoRing;
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
@@ -941,7 +941,7 @@ fn a_full_cq_does_not_consume_the_request_it_cannot_post() {
 /// request layer's slot is held for good.
 #[test]
 fn a_ring_that_dies_with_a_request_in_flight_hands_it_to_the_worker() {
-    if !azos_limits::IORING_ASYNC { return; }
+    host_needs!(azos_limits::IORING_ASYNC, "CONFIG_IORING_ASYNC=y");
     let (_g, id, phys) = block_ring();
     // SAFETY: `phys` is this test's live ring page, no other user (see `push_all_unsettled`).
     let q = |id: u32, phys: usize| unsafe { push_all_unsettled(id, phys, &[blk(OP_BLOCK_WRITE, 0, 512, 0, 0, 1)]) };

@@ -111,6 +111,9 @@ host_job host_canary_row "usb: refused reset endpoint taken for done canary" usb
     a_refused_reset_endpoint_resets_the_controller
 host_job host_canary_row "usb: dead controller frees its memory canary" usb-tests canary-dead-hc-frees \
     a_dead_controller_keeps_the_memory_it_was_given
+host_job mutant_row "usb: the public tree names a device canary" usb-maker-in-public
+host_job mutant_row "usb: the public tree tells a device's numbers canary" usb-numbers-in-public
+host_job mutant_row "usb: the view loses the device's name canary" usb-view-unnamed
 host_job mutant_row "usb: free before halt canary" usb-free-before-halt
 host_job mutant_row "usb: running controller frees canary" usb-free-never-halted
 host_job host_canary_row "usb: DWC2 stuck channel taken for halted canary" usb-tests canary-dwc2-halt-ignored \

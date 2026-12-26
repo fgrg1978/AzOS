@@ -401,7 +401,8 @@ config TPM
       the last two without their ACPI _DSM: no AML interpreter; riscv64,
       aarch64: a device-tree node compatible with `tcg,tpm-tis-mmio`
       (TPM_TIS_MMIO_DT), else one compatible with `tcg,tpm_tis-spi`,
-      reached through the `Spi` interface on bus TPM_SPI_BUS). It sends
+      reached through the `Spi` interface on bus TPM_SPI_BUS; started from
+      ACPI tables, a TPM2 table makes the TPM found and not used). It sends
       Startup (an already-started TPM is fine), asks which PCR banks are
       allocated, draws random bytes into the entropy pool
       (ENTROPY_TPM_SOURCE), and measures each stage in every allocated bank.

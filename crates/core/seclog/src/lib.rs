@@ -11,6 +11,7 @@
 pub mod ack;
 #[cfg(feature = "chain")]
 pub mod chain;
+pub mod lost;
 #[cfg(feature = "chain")]
 pub mod pass;
 pub mod receipt;

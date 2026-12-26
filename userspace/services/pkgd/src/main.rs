@@ -310,14 +310,14 @@ impl Platform for SysPlatform {
         }
     }
 
-    fn boot_slots(&mut self) -> Option<(u8, u8)> {
+    fn boot_slots(&mut self) -> Option<(u8, u8, Option<u8>)> {
         // The kernel-hosted `ota` endpoint this program's row grants, if it does.
         let ep = sys::dev::lookup(sys::dev::key::OTA, 0)?;
         let c = sys::dev::OtaClient::new(sys::dev::Ep(ep));
         match c.status() {
             Ok(o) if o.is_ok() => {
                 let (active, last_good, _, _) = sys::families::ota_status_unpack(o.value);
-                Some((active, last_good))
+                Some((active, last_good, sys::families::ota_status_running(o.value)))
             }
             _ => None,
         }

@@ -22,9 +22,7 @@ fn class_of(t: &Topology<'_>, row: &[u8]) -> Vec<u8> {
 #[test]
 fn the_shell_row_is_in_the_class_that_declares_the_user_principal() {
     let t = default_minimal();
-    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
     assert_eq!(class_of(&t, TASK_SH_IMAGE), SESSION);
     let class = t.find_class(&MaybeStr::from_bytes(SESSION)).expect("the shipped topology declares `session`");
     assert_eq!(class.principal, PrincipalKind::User);
@@ -66,9 +64,7 @@ fn only_the_session_class_is_a_user_and_only_the_shell_is_in_it() {
 #[test]
 fn console_server_keeps_requests_apart() {
     let t = default_minimal();
-    if crate::optional_row(&t, TASK_TERMD_IMAGE, azos_limits::USERSPACE_TERMD).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, TASK_TERMD_IMAGE, azos_limits::USERSPACE_TERMD).is_some(), "CONFIG_USERSPACE_TERMD=y");
     assert!(t.row_requests_apart(TASK_TERMD_IMAGE));
     assert!(!t.row_requests_apart(TASK_SH_IMAGE), "the shell keeps what it read");
 }
@@ -105,9 +101,7 @@ fn services_weighed_for_apart() {
 #[test]
 fn the_shell_keeps_its_priority_inside_the_session_class() {
     let t = default_minimal();
-    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
     match t.row_sched(TASK_SH_IMAGE) {
         RowSched::Apply { class_name, declared, priority } => {
             assert_eq!(class_name.as_bytes(), SESSION);
@@ -146,9 +140,7 @@ fn the_session_class_survives_the_signed_file() {
 fn the_shell_row_resolves_to_the_interactive_class() {
     use class::SchedClass;
     let t = default_minimal();
-    if crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_none() {
-        return;
-    }
+    host_needs!(crate::optional_row(&t, TASK_SH_IMAGE, azos_limits::USERSPACE_SH).is_some(), "CONFIG_USERSPACE_SH=y");
     let RowSched::Apply { class_name, .. } = t.row_sched(TASK_SH_IMAGE) else { panic!("no shell row") };
     let c = SchedClass::from_name(class_name.as_bytes()).expect("the kernel schedules the shell's class");
     assert_eq!(c, SchedClass::Interactive);

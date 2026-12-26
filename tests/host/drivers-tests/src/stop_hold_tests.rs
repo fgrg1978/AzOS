@@ -214,3 +214,32 @@ fn panic_disable_switches_output_off() {
     assert_eq!((c.period_ns, c.duty_ns), (1_000_000, 400_000));
     assert_eq!(pwm::pwm_disable_panic(99), -1);
 }
+
+/// A channel judged at one level is not turned on at another, and the look and the switch are one step: a writer inside
+/// the configuration lock is waited for. **Mutants** `pwm-enable-at-any-level`, `pwm-enable-at-no-lock`.
+#[test]
+fn enable_at_waits_for_the_writer() {
+    const C: u32 = 4;
+    let state = || pwm::pwm_get(C).map(|c| (c.enabled, c.duty_ns));
+    assert_eq!(pwm::pwm_disable(C), 0);
+    assert_eq!(pwm::pwm_set_period(C, 1_000_000), 0);
+    assert_eq!(pwm::pwm_set_duty(C, 800_000), 0);
+    assert_eq!(pwm::pwm_enable_at(C, 0, 1_000_000), crate::pwm_range::MOVED);
+    assert_eq!(state(), Some((false, 800_000)), "turned on at a duty nobody looked at");
+    assert_eq!(pwm::pwm_set_duty(C, 0), 0);
+    assert_eq!(pwm::pwm_enable_at(C, 0, 2_000_000), crate::pwm_range::MOVED);
+
+    let writer = pwm::config_lock_for_test(C);
+    let t = std::thread::spawn(|| pwm::pwm_enable_at(C, 0, 1_000_000));
+    let mut spins = 0u64;
+    while !t.is_finished() && spins < 200_000 {
+        std::thread::yield_now();
+        spins += 1;
+    }
+    let waited = state() == Some((false, 0));
+    drop(writer);
+    assert_eq!(t.join().unwrap(), 0);
+    assert!(waited, "turned on inside a writer's hold");
+    assert_eq!(state(), Some((true, 0)));
+    assert_eq!(pwm::pwm_enable_at(99, 0, 1_000_000), -1);
+}

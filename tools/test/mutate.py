@@ -5,7 +5,13 @@
 
 tools/test/mutants.tsv holds one row per edit: id, file, the exact source
 snippet, its replacement, the host suite (tests/host/<name>, or a repo path),
-the test that must fail, and extra `cargo test` arguments (`-` for none). The
+the test that must fail, and extra `cargo test` arguments (`-` for none). An
+argument `kconfig:CONFIG_X=y[+CONFIG_Y=n]` is not cargo's: the suite builds
+under tools/test/host_env.sh with those lines set, for a test that returns
+early when the default configuration has an option off; `preset:NAME` puts a
+shipped preset in that configuration's place, for an option it cannot have. A run, with the mutant
+or before it, whose test prints HOST SKIP (tests/host/host_skip.rs) or NOT RUN
+is an error: neither survived nor caught. The
 suite gate-tools-tests has no cargo: its Python test methods run under
 tools/gate/tool_tests.py, and its rows take no arguments.
 Snippets escape a newline as \\n, a tab as \\t and a backslash as \\\\. Rows that
@@ -30,7 +36,8 @@ exactly once (stale).
   mutate.py --all                   run every mutant
   mutate.py --list                  the ids, their suite and test
   mutate.py --check                 static: every row applies once, its suite and test exist, and a gate row
-                                    (`mutant_row`) or the nightly job (tools/gate/nightly_mutants.py) runs it
+                                    (`mutant_row`) or the nightly job (tools/gate/nightly_mutants.py) runs it, and names
+                                    the options its test needs and the default configuration has off
   mutate.py --from-canaries F... [--write]
         turn inline canary features into rows: each `cfg!(feature = "F")` term
         (`&& !cfg!`, `!cfg! &&`, `|| cfg!`, `cfg! ||`), each `if cfg!(F) {..}`
@@ -52,6 +59,7 @@ exactly once (stale).
 import contextlib
 import fcntl
 import glob
+import hashlib
 import json
 import os
 import re
@@ -64,6 +72,7 @@ import tempfile
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
 import azos_tools  # noqa: E402
+import host_skips  # noqa: E402
 import out_dir  # noqa: E402
 
 MUTANTS = "tools/test/mutants.tsv"
@@ -80,6 +89,18 @@ ROW_FILES = ("tools/gate/rows/**/*.sh", "tools/gate/ci/**/*.sh", "tools/gate/ci/
 NIGHTLY_ROWS = "tools/gate/rows/nightly/*.tsv"
 NIGHTLY_JOB = "tools/gate/nightly_mutants.py"
 ROW_RE = re.compile(r'\bmutant_row\s+("[^"]*"|[^\s"]+)\s+([^\s;&|]+)')
+# A gate row that hands its mutant a configuration: any other run of that mutant is on the default one, where its test may be blind.
+ROW_CONFIG_RE = re.compile(r'\bKCONFIG_CONFIG=\S+\s+(?:host_job\s+)?mutant_row\s+(?:"[^"]*"|\S+)\s+([^\s;&|]+)')
+# A row's args word naming the Kconfig lines its test needs (tools/test/host_env.sh HOST_ENV_LINES).
+KCONFIG_ARG = "kconfig:"
+KCONFIG_ARG_RE = re.compile(r"kconfig:CONFIG_[A-Z0-9_]+=[A-Za-z0-9_]+(\+CONFIG_[A-Z0-9_]+=[A-Za-z0-9_]+)*")
+PRESET_ARG = "preset:"
+HOST_ENV = os.path.join(os.path.dirname(os.path.abspath(__file__)), "host_env.sh")
+# What a host test that returns early on an option prints (tests/host/host_skip.rs); not anchored: stderr may land mid-line.
+HOST_SKIP_RE = re.compile(r"HOST SKIP (\S+): needs (\S+)")
+# What libtest captured of one test, and the line of a test that checked nothing.
+CAPTURED_RE = re.compile(r"^---- (\S+) stdout ----\n(.*?)(?=^---- \S+ stdout ----$|^(?:successes|failures|test result):|\Z)", re.M | re.S)
+NOT_RUN_RE = re.compile(r"^\s*(NOT RUN\b[^\n]*)", re.M)
 
 
 class Interrupted(Exception):
@@ -284,15 +305,29 @@ def test_results(out):
     return results, [name for name, s in results if s == "FAILED"]
 
 
+def returned_early(out, test):
+    """Why `test` checked nothing although it passed, or None: its HOST SKIP line, or a NOT RUN line it printed."""
+    def is_mine(name):
+        return name == test or name.endswith("::" + test)
+    need = next((need for name, need in HOST_SKIP_RE.findall(out) if is_mine(name)), None)
+    if need:
+        return "returned early, it needs %s: the row's args name %s%s" % (need, KCONFIG_ARG, need)
+    said = next((m.group(1) for name, body in CAPTURED_RE.findall(out) if is_mine(name) for m in [NOT_RUN_RE.search(body)] if m), None)
+    return "returned early: %s" % said[:200] if said else None
+
+
 def judge(out, test, rc):
     """(ok, line) from cargo test's output."""
+    early = returned_early(out, test)
+    if early:
+        return False, "error: with the mutant, test %s %s" % (test, early)
     results, failed = test_results(out)
     mine = [s for name, s in results if name == test or name.endswith("::" + test)]
     others = [name for name in failed if not (name == test or name.endswith("::" + test))]
     if not results and rc != 0:
         err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
         return False, "did not compile: " + err[:200]
-    if not mine:
+    if not {"ok", "FAILED"} & set(mine):
         return False, "test %s did not run" % test
     if "FAILED" not in mine:
         return False, "survived: %s passed" % test
@@ -303,24 +338,47 @@ def judge(out, test, rc):
 
 
 def judge_unmutated(out, test, rc):
-    """(ok, line) of the run before the mutant: the test must run and pass."""
+    """(ok, line) of the run before the mutant: the test must run and pass, and not return early."""
+    early = returned_early(out, test)
+    if early:
+        return False, "test %s %s" % (test, early)
     results, _ = test_results(out)
     mine = [s for name, s in results if name == test or name.endswith("::" + test)]
     if not results and rc != 0:
         err = next((ln for ln in out.splitlines() if ln.startswith("error")), "cargo exited %d" % rc)
         return False, "did not compile without the mutant: " + err[:200]
-    if not mine:
+    if not {"ok", "FAILED"} & set(mine):
         return False, "test %s did not run without the mutant" % test
     if "ok" not in mine or "FAILED" in mine:
         return False, "test red without the mutant: %s" % test
     return True, ""
 
 
+def split_args(args):
+    """(cargo arguments, {variable of host_env.sh: value}) of a row's args: `kconfig:` and `preset:` words are not cargo's."""
+    env = {}
+    for word, var in ((KCONFIG_ARG, "HOST_ENV_LINES"), (PRESET_ARG, "HOST_ENV_PRESET")):
+        said = [a[len(word):] for a in args if a.startswith(word)]
+        if said:
+            env[var] = "+".join(said)
+    return [a for a in args if not a.startswith((KCONFIG_ARG, PRESET_ARG))], env
+
+
 def run_test(tree, suite, args, test, key, out_root, timeout=None):
-    """(output, exit code) of `cargo test --release <args> -- <test>` (a Python suite: tool_tests.py) in the scratch tree."""
+    """(output, exit code) of `cargo test --release <args> -- --show-output <test>` (a Python suite: tool_tests.py) in the scratch tree.
+    Kconfig lines or a preset in the args: under tools/test/host_env.sh with them, in a target dir of their own."""
+    args, config = split_args(args)
+    if config:
+        key += "-" + hashlib.sha1(json.dumps(config, sort_keys=True).encode()).hexdigest()[:10]
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.join(out_root, "target", "mutate", key))
     env.pop("CARGO_MANIFEST_DIR", None)
-    cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", test]
+    for var in ("HOST_ENV_LINES", "HOST_ENV_PRESET"):
+        env.pop(var, None)
+    cmd = [os.environ.get("CARGO", "cargo"), "test", "--release"] + args + ["--", "--show-output", test]
+    if config:
+        # The checkout's script, like the runner below: the configuration is not the mutant's to change.
+        env.update(config)
+        cmd = [HOST_ENV] + cmd
     if is_python(suite):
         # The checkout's runner, not the scratch copy's: a mutant of the runner must not judge itself.
         cmd = [sys.executable, "-B", os.path.join(os.path.dirname(os.path.abspath(__file__)), "../gate/tool_tests.py"), "--root", tree, "--case", test]
@@ -465,6 +523,46 @@ def run_by_nothing(root):
     return out
 
 
+def configured_outside(root):
+    """Mutants whose gate row, not their own, says what they are built with."""
+    return ["%s: its gate row sets KCONFIG_CONFIG: the lines go in its args, %sCONFIG_X=val" % (i, KCONFIG_ARG)
+            for p in ROW_FILES for i in ROW_CONFIG_RE.findall(read_code(root, p))]
+
+
+def kconfig_arg_errors(row):
+    """What is wrong with a row's `kconfig:` words: one at most, CONFIG_X=val joined by +, and not on the Python suite."""
+    args = target_of([row])[1]
+    words = [a for a in args if a.startswith(KCONFIG_ARG)]
+    errs = ["%r is not kconfig:CONFIG_X=val[+CONFIG_Y=val]" % w for w in words if not KCONFIG_ARG_RE.fullmatch(w)]
+    if len(words) > 1:
+        errs.append("%d kconfig: words, one at most" % len(words))
+    if sum(a.startswith(PRESET_ARG) for a in args) > 1:
+        errs.append("more than one preset: word")
+    if any(a.startswith((KCONFIG_ARG, PRESET_ARG)) for a in args) and is_python(row["suite"]):
+        errs.append("the Python suite builds no Kconfig")
+    return errs
+
+
+def unnamed_needs(root, rows, cell=host_skips.cell):
+    """Mutants whose test needs an option (`host_needs!`) the suites' configuration has off and their args do not set."""
+    needs, errs, cells = {}, [], {}
+    for suite, _, test, need in host_skips.sites(root)[0]:
+        needs.setdefault((suite, test), set()).update(need)
+    for mid, rs in group(rows).items():
+        suite, args, test = target_of(rs)
+        need = needs.get((suite, test))
+        if not need:
+            continue
+        config = split_args(list(args))[1]
+        preset = config.get("HOST_ENV_PRESET", "")
+        if preset not in cells:
+            cells[preset] = cell(root, preset)
+        lacks = cells[preset].lacks(need, [ln for ln in config.get("HOST_ENV_LINES", "").split("+") if ln])
+        if lacks:
+            errs.append("%s: test %s needs %s: the row's args name %s%s" % (mid, test, "+".join(sorted(lacks)), KCONFIG_ARG, "+".join(sorted(need))))
+    return errs
+
+
 def check(root):
     rows = read_mutants(root)
     errs = []
@@ -490,8 +588,10 @@ def check(root):
                 errs.append("%s: no suite %s" % (mid, r["suite"]))
             if r["test"] not in tests:
                 errs.append("%s: no test named %s" % (mid, r["test"]))
+        errs += ["%s: %s" % (mid, e) for e in kconfig_arg_errors(rs[0])]
+    errs += unnamed_needs(root, rows)
     errs += id_conflicts(rows)
-    errs += run_by_nothing(root)
+    errs += run_by_nothing(root) + configured_outside(root)
     for e in errs:
         print("mutate: " + e)
     print("mutate: %d mutants, %d rows%s" % (len(group(rows)), len(rows), ", stale or broken: %d" % len(errs) if errs else ""))
@@ -942,6 +1042,15 @@ if os.environ.get("STUB_MARK") and "MUTATED" in src:
     time.sleep(30)
 if "BROKEN" in src:
     print("error[E0425]: cannot find value `BROKEN`"); sys.exit(101)
+if any(a.startswith("kconfig:") for a in sys.argv):
+    print("error: cargo was given a kconfig: word"); sys.exit(101)
+if "SAYS_NOTHING" in src and "--show-output" in sys.argv:
+    print("test tests::guard ... ok\ntest tests::guard_too ... ok\n\nsuccesses:\n\n---- tests::guard%s stdout ----\nNOT RUN: X is off\n\n"
+          % ("_too" if "OF_ANOTHER" in src else ""))
+    print("successes:\n    tests::guard\n\ntest result: ok."); sys.exit(0)
+if "NEEDS_X" in src and os.environ.get("HOST_ENV_LINES") != "CONFIG_X=y":
+    sys.stderr.write("HOST SKIP tests::guard: needs CONFIG_X=y\n"); sys.stderr.flush()
+    print("test tests::guard ... ok"); print("test result: ok."); sys.exit(0)
 guard = "FAILED" if "MUTATED" in src or "PRE_RED" in src else "ok"
 print("test tests::guard ... " + guard)
 print("test tests::other ... " + ("FAILED" if "BOTH" in src else "ok"))
@@ -1035,6 +1144,8 @@ def self_test():
     expect("canary: a compile error caught", not judge("error[E1]: x\n", "t", 101)[0])
     expect("canary: another failure caught", not judge("test t ... FAILED\ntest u ... FAILED\n", "t", 101)[0])
     expect("canary: a test that did not run caught", not judge("test u ... ok\n", "t", 0)[0])
+    for j, line in ((judge, "test t did not run"), (judge_unmutated, "test t did not run without the mutant")):
+        expect("canary: an ignored test is not a run", j("test x::t ... ignored\n", "t", 0) == (False, line))
 
     def mrow(mid, snippet, test="t", line=0):
         return dict(id=mid, file="f.rs", snippet=snippet, replacement="x", suite="s", test=test, args="-", line=line)
@@ -1072,6 +1183,10 @@ def self_test():
         put("tests/host/pipe-tests/src/lib.rs", "#[test]\nfn guard() {}\n#[test]\nfn other() {}\n")
         put("tests/host/red-tests/Cargo.toml", '[package]\nname = "red-tests"\n')
         put("tests/host/red-tests/src/lib.rs", "#[test]\nfn guard() {} // PRE_RED\n")
+        put("tests/host/needs-tests/Cargo.toml", '[package]\nname = "needs-tests"\n')
+        put("tests/host/needs-tests/src/lib.rs", "#[test]\nfn guard() {} // NEEDS_X\n")
+        put("tests/host/quiet-tests/Cargo.toml", '[package]\nname = "quiet-tests"\n')
+        put("tests/host/quiet-tests/src/lib.rs", "#[test]\nfn guard() {} // SAYS_NOTHING\n")
         put("tools/gate/ci_check.sh", 'host_job host_canary_row "pipe: eof canary" pipe-tests canary-no-eof \\\n'
             '    guard\nhost_job host_canary_row "pipe: block canary" pipe-tests block-canary other\n'
             'host_job host_canary_row "pipe: wake canary" pipe-tests skip-wake-canary guard\n'
@@ -1141,18 +1256,54 @@ def self_test():
             fh.write("stale\ttests/host/pipe-tests/src/lib.rs\tfn absent() {}\tx\tpipe-tests\tguard\t-\n")
             fh.write("both\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED BOTH }\tpipe-tests\tguard\t-\n")
             fh.write("redbase\ttests/host/red-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tred-tests\tguard\t-\n")
+            fh.write("needs-unnamed\ttests/host/needs-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tneeds-tests\tguard\t-\n")
+            fh.write("needs-named\ttests/host/needs-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tneeds-tests\tguard\t"
+                     "kconfig:CONFIG_X=y\n")
+            fh.write("quiet\ttests/host/quiet-tests/src/lib.rs\tfn guard() {}\tfn guard() { MUTATED }\tquiet-tests\tguard\t-\n")
+            fh.write("quietened\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { SAYS_NOTHING }\tpipe-tests\tguard\t-\n")
+            fh.write("skipped\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { NEEDS_X }\tpipe-tests\tguard\t-\n")
+            fh.write("quiet-other\ttests/host/pipe-tests/src/lib.rs\tfn guard() {}\tfn guard() { SAYS_NOTHING OF_ANOTHER }\t"
+                     "pipe-tests\tguard\t-\n")
         subprocess.run(["git", "-C", root, "add", "-A"], check=True)
         subprocess.run(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "y"], check=True)
-        env_keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT", "STUB_MARK")}
-        os.environ.update(CARGO=stub, AZOS_OUT=out)
+        env_keep = {k: os.environ.get(k) for k in ("CARGO", "AZOS_OUT", "STUB_MARK", "HOST_ENV_LINES")}
+        os.environ.update(CARGO=stub, AZOS_OUT=out, HOST_ENV_LINES="CONFIG_X=y")
         os.environ.pop("STUB_MARK", None)
+        host_env_keep = globals()["HOST_ENV"]
+        stub_env = os.path.join(d, "host_env.sh")
+        with open(stub_env, "w") as fh:
+            fh.write('#!/bin/sh\n[ "$HOST_ENV_LINES" = CONFIG_X=y ] || exit 99\nexec "$@"\n')
+        os.chmod(stub_env, 0o755)
+        globals()["HOST_ENV"] = stub_env
         try:
             with contextlib.redirect_stdout(io.StringIO()) as buf:
                 rc_c = run_ids(root, ["caught"])
-                rc = {m: run_ids(root, [m]) for m in ("survives", "broken", "stale", "both", "absent-id", "redbase")}
+                rc = {m: run_ids(root, [m]) for m in ("survives", "broken", "stale", "both", "absent-id", "redbase", "needs-unnamed",
+                                                       "quiet", "quietened", "skipped", "quiet-other")}
+                rc_n = run_ids(root, ["needs-named"])
             expect("a caught mutant fails: %s" % buf.getvalue(), rc_c == 0)
             expect("canary: a test red without the mutant counts as a kill: %s" % buf.getvalue(),
                    "mutate: redbase test red without the mutant: guard" in buf.getvalue())
+            expect("canary: a test that returned early on an option counts as a run: %s" % buf.getvalue(),
+                   "mutate: needs-unnamed test guard returned early, it needs CONFIG_X=y: the row's args name kconfig:CONFIG_X=y"
+                   in buf.getvalue())
+            for m, line in (("quiet", "test guard returned early: NOT RUN: X is off"),
+                            ("quietened", "error: with the mutant, test guard returned early: NOT RUN: X is off"),
+                            ("skipped", "error: with the mutant, test guard returned early, it needs CONFIG_X=y: the row's args "
+                                        "name kconfig:CONFIG_X=y"),
+                            ("quiet-other", "survived: guard passed")):
+                expect("canary: a test that checked nothing is judged: %s in %s" % (line, buf.getvalue()),
+                       "mutate: %s %s\n" % (m, line) in buf.getvalue())
+            expect("a row's kconfig: lines reach host_env.sh and not cargo, and its test runs: %s" % buf.getvalue(),
+                   rc_n == 0 and "mutate: needs-named caught" in buf.getvalue())
+            expect("split_args", split_args(["--features", "a", "kconfig:CONFIG_X=y+CONFIG_Y=n", "preset:p-q+r"])
+                   == (["--features", "a"], {"HOST_ENV_LINES": "CONFIG_X=y+CONFIG_Y=n", "HOST_ENV_PRESET": "p-q+r"})
+                   and split_args(["x"]) == (["x"], {}))
+            for args, n in (("kconfig:CONFIG_X=y", 0), ("kconfig:CONFIG_X=y+CONFIG_Y=n --features a", 0), ("kconfig:X=y", 1), ("preset:p", 0), ("preset:p preset:q", 1),
+                            ("kconfig:CONFIG_X=y+", 1), ("kconfig:CONFIG_X=y kconfig:CONFIG_Y=y", 1)):
+                expect("kconfig_arg_errors(%r) has %d" % (args, n), len(kconfig_arg_errors(dict(mrow("a", "p"), args=args))) == n)
+            expect("canary: a kconfig: word on the Python suite passes",
+                   kconfig_arg_errors(dict(mrow("a", "p"), suite="gate-tools-tests", args="kconfig:CONFIG_X=y")) != [])
             for m, v in rc.items():
                 expect("canary: mutant %s passes" % m, v == 1)
             tree = os.path.join(out, "mutate", "tests-host-pipe-tests", "tree")
@@ -1190,6 +1341,7 @@ def self_test():
                 expect("canary: an interrupt leaves the copy mutated: %s" % o, "MUTATED" not in fh.read())
             expect("an interrupt is not a pass", proc.returncode == 130)
         finally:
+            globals()["HOST_ENV"] = host_env_keep
             for k, v in env_keep.items():
                 if v is None:
                     os.environ.pop(k, None)

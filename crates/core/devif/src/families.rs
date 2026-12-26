@@ -59,7 +59,7 @@ pub trait Config {
 
 #[azos_interface(id = 0x4F54_4155, level = 1)]
 pub trait Ota {
-    /// Boot slot state packed (`azos_abi::families::ota_status_unpack`). Needs `READ`.
+    /// Boot slot state packed (`azos_abi::families::ota_status_unpack`, `ota_status_running`). Needs `READ`.
     #[idempotent]
     #[effect(safe)]
     fn status(&self) -> Out<u64>;

@@ -91,6 +91,28 @@ fn config_page_is_only_read() {
     assert!(seed_one_cap(tid, CapKind::Device, CapPerms::READ, "mmio.acpi:pci1f0").is_some());
 }
 
+/// A row that names a part this machine lacks (the other vendor's bridge, events the firmware did not arm) is told absent; one that is there and
+/// refused stays a refusal, and so does a selector that does not parse.
+///
+/// **Canary.** `seed-absent-refused-canary`: the lacking part is a refusal again.
+#[test]
+fn absent_part_is_no_refusal() {
+    use crate::cap_seed::{seed_one_cap_outcome as seed, SeedOutcome};
+    let _g = crate::harness::serial();
+    machine();
+    let tid = fresh_tid();
+    for target in ["mmio.acpi:pci143", "ioport.acpi:gpe1", "irq.acpi:gpe1", "irqs.acpi:gpe1"] {
+        assert_eq!(seed(tid, CapKind::Device, CapPerms::READ, target), SeedOutcome::Absent, "{target}");
+    }
+    crate::mmio_cap::set_writable_master_policy(|_| true);
+    let written = seed(tid, CapKind::Device, CapPerms::RW, "mmio.acpi:pci1f0");
+    crate::mmio_cap::set_writable_master_policy(|_| false);
+    assert_eq!(written, SeedOutcome::Refused, "there and refused");
+    assert_eq!(seed(tid, CapKind::Device, CapPerms::READ, "mmio.acpi:pci143#x"), SeedOutcome::Refused, "malformed");
+    assert_eq!(seed(tid, CapKind::Device, CapPerms::READ, "irq.4000"), SeedOutcome::Refused, "a number is no part");
+    assert!(matches!(seed(tid, CapKind::Device, CapPerms::READ, "mmio.acpi:pci1f0"), SeedOutcome::Minted(_)));
+}
+
 /// A window whose first page holds an MSI-X table is no row's, read-only or not, and the refusal is recorded with what it shows.
 ///
 /// **Canary.** Drop the `record` of `mmio_grant_cap`, or hwbus's `window-messages-canary`: the grant is made.
@@ -222,8 +244,8 @@ fn a_topology_irq_grant_by_selector_refuses_a_line_a_kernel_device_shares() {
     got.sort();
     crate::assert_recorded(
         got,
-        vec![(0, 1), (0, 1), (0, 3), (1, 6), (10, 0), (10, 2), (9_999_999, 5)],
-        "line and why of each refusal: the numeric form, a selector's device, its line, no device, the ranges",
+        vec![(0, 1), (0, 1), (1, 6), (10, 0), (10, 2), (9_999_999, 5)],
+        "line and why of each refusal: the numeric form, a selector's device, its line, the ranges; a part the machine lacks is none",
     );
 }
 

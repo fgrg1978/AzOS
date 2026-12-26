@@ -121,8 +121,13 @@ host_job mutant_row "tpm: command limit canary" tpm-cmd-over-limit
 host_job mutant_row "tpm: NV transfer limit canary" tpm-nv-read-over-limit
 host_job mutant_row "tpm: salted response authorization canary" tpm-session-response-auth
 host_job mutant_row "tpm: consumed encryption session canary" tpm-session-consumed
+host_job mutant_row "tpm: bus tap of an idle boot canary" tpm-tap-idle-blind
 host_job mutant_row "tpm: NV unwritten read canary" tpm-nv-unwritten-read
 host_job mutant_row "tpm: NV counter name canary" tpm-nv-increment-name
+host_job mutant_row "tpm: x86 named TPM not found canary" tpm-acpi-name-unfound-x86
+host_job mutant_row "tpm: ACPI-made tree TPM not found canary" tpm-acpi-name-unfound-dt
+host_job mutant_row "tpm: ACPI-made tree not asked canary" tpm-acpi-name-unasked
+host_job mutant_row "tpm: ACPI name over a tree node canary" tpm-acpi-name-before-node
 host_job mutant_row "tpm: NV session selection canary" tpm-nv-session-flag
 host_job mutant_row "tpm: NV response authorization canary" tpm-nv-response-auth
 host_job mutant_row "tpm: NV claimed state canary" tpm-nv-claim-unproved
@@ -200,7 +205,7 @@ gate_rows_x86_tpm_crb_row() {
     # First boot: not run when this was written (no swtpm on the build host).
     x86_swtpm_boot() { # x86_swtpm_boot <kimg> <log> <stop ERE> [qemu args]: q35 tpm-crb over swtpm in $ROW_DIR, bus in <log>.bus; 1 = nothing to judge
         local kimg="$1" log="$2" stop="$3" tdir="$ROW_DIR/swtpm.state"; shift 3
-        [ -n "${X86_SWTPM_KEEP:-}" ] || { rm -rf "${tdir:?}"; mkdir -p "$tdir"; }
+        tpm_state_new "$tdir" || { bad; echo "      $TPM_WHY"; return 1; }
         tpm_swtpm_up "$tdir" "$log.bus" || return 1
         par_ready
         X86_MACHINE=q35 x86_qemu "$kimg" "$log" 60 "$stop" -smp 1 \
@@ -255,6 +260,8 @@ gate_rows_x86_tpm_crb_row() {
             elif ! grep -aqE 'acpi TPM2, CRB: Startup failed \((Timeout\(Start\)|Tpm\(324\))\)' "$log"; then
                 bad; echo "      no CRB Startup failure: the canary did not reach the CRB path, it proves nothing"
                 echo "      log kept: $log"
+            elif why="$(tpm_bus_verdict "$log.bus" idle)"; [ -n "$why" ]; then
+                bad; echo "      $why"
             else
                 ok; echo "      canary failed as it must: without CTRL_START the CRB runs no command"; rm -f "$log" "$log.bus"
             fi
@@ -281,7 +288,7 @@ gate_rows_x86_tpm_crb_row() {
         if [ -z "$why" ]; then ok; rm -f "$log" "$log.bus"; return; fi
         bad; echo "      $why"; echo "      log kept: $log"
     }
-    # One kernel booted twice over fresh swtpm state: the image id the kernel
+    # One kernel booted twice, each time over a new copy of the saved TPM state: the image id the kernel
     # measures is image_id.py of the ELF whatever the slide, the PCR holds
     # SHA-256(0^32 || id), and the two boots slid to different bases
     # (tests/host/tpm-tests/judge_kernel_stage.py). The kernel prints the PCR
@@ -306,6 +313,10 @@ gate_rows_x86_tpm_crb_row() {
                 || { rm -f "$kimg" "$kimg.features"; return; }
         done
         rm -f "$kimg" "$kimg.features"
+        for n in 1 2; do
+            why="$(tpm_bus_verdict "$ROW_DIR/boot$n.log.bus")"
+            [ -z "$why" ] || { bad; echo "      boot $n: $why"; return; }
+        done
         why="$(python3 tests/host/tpm-tests/judge_kernel_stage.py "$id" "$ROW_DIR/boot1.log" "$ROW_DIR/boot2.log")"
         if [ "$mode" = plain ]; then
             case "$why" in
@@ -314,35 +325,28 @@ gate_rows_x86_tpm_crb_row() {
             esac
             return
         fi
-        for n in 1 2; do [ -z "$why" ] && why="$(tpm_bus_verdict "$ROW_DIR/boot$n.log.bus")"; done
         if [ -z "$why" ]; then ok; return; fi
         bad; echo "      $why"; echo "      logs kept in $ROW_DIR"
     }
     # The sessions of the kernel salted to a pinned endorsement key: the pin is
-    # read from the swtpm that QEMU then boots on (the same state directory, so
-    # the same endorsement seed). The canary pins another key: the kernel stage
-    # must then fail closed, not be measured over a session it cannot trust.
+    # the name of the key in the saved TPM state that QEMU boots on. The canary
+    # pins another key: the kernel stage must then fail closed, not be measured over a session it cannot trust.
     x86_tpm_ek_row() { # x86_tpm_ek_row <label> <PASS|FAIL>
-        local label="$1" expect="$2" why="" pin spid i=0
+        local label="$1" expect="$2" why="" pin
         local tdir="$ROW_DIR/swtpm.state" log="$ROW_DIR/boot.log" kimg="$ROW_DIR/kernel" def="$ROW_DIR/ek.defconfig"
         if ! command -v swtpm >/dev/null 2>&1; then
             skip_row "$label"; printf "  %-26s%s\n" "${label}..." "SKIP (no swtpm on this host: QEMU's tpm-crb needs it)"; return 0
         fi
         printf "  %-26s" "${label}..."
-        mkdir -p "$CI_LOG_DIR" "$tdir"
-        swtpm socket --tpm2 --tpmstate dir="$tdir" --server type=unixio,path="$ROW_DIR/data" --flags not-need-init \
-            >"$ROW_DIR/swtpm.log" 2>&1 &
-        spid=$!
-        while [ ! -S "$ROW_DIR/data" ] && [ "$i" -lt 20 ] && kill -0 "$spid" 2>/dev/null; do i=$((i + 1)); sleep 0.5; done
-        pin="$(python3 tests/host/tpm-tests/swtpm_ek_name.py "$ROW_DIR/data")"
-        kill "$spid" 2>/dev/null; wait "$spid" 2>/dev/null
-        [ "${#pin}" = 64 ] || { bad; echo "      no endorsement key name from swtpm: $pin"; return; }
+        mkdir -p "$CI_LOG_DIR"
+        tpm_state_new "$tdir" || { bad; echo "      $TPM_WHY"; return; }
+        pin="$TPM_EK_NAME"
         [ "$expect" = FAIL ] && pin="$(printf '%064d' 0 | tr 0 1)"
         cp "$GATE_CELLS/$(gate_defc x86 '').config" "$def" || { bad; return; }
         printf 'CONFIG_KEYSTORE_TPM_EK_NAME="%s"\n' "$pin" >> "$def"
         local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$ROW_DIR/ek.config"
         x86_kbuild "" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
-        X86_SWTPM_KEEP=1 x86_swtpm_boot "$kimg" "$log" '\[TPM\] PCR[0-9]+ read-back|extend \(kernel\) FAILED|TPM not used|KERNEL PANIC' \
+        x86_swtpm_boot "$kimg" "$log" '\[TPM\] PCR[0-9]+ read-back|extend \(kernel\) FAILED|TPM not used|KERNEL PANIC' \
             || { rm -f "$kimg" "$kimg.features"; return; }
         rm -f "$kimg" "$kimg.features"
         grep -aqF '[TPM] sessions are salted to the pinned endorsement key' "$log" || why="the pin was not applied"
@@ -352,11 +356,41 @@ gate_rows_x86_tpm_crb_row() {
         else
             [ -z "$why" ] && ! grep -aqE '\[TPM\] PCR[0-9]+ <- kernel [0-9a-f]{64}' "$log" && why="the kernel was not measured under the pinned key"
             grep -aqF 'password authorization' "$log" && why="a password transcript ran"
-            [ -z "$why" ] && why="$(tpm_bus_verdict "$log.bus")"
         fi
+        [ -z "$why" ] && why="$(tpm_bus_verdict "$log.bus")"
         if [ -z "$why" ]; then ok; return; fi
         bad; echo "      $why"; echo "      log kept in $ROW_DIR"
     }
+    # A TPM2 table too short to use, from QEMU's -acpitable (which always gives it a right checksum; a wrong one takes the
+    # same way from `AcpiInfo::tpm2` on, x86-platform-tests). The TPM counts as found and not working: the first user's
+    # SSH key logs nobody in. The canary kernel passes the table over, as a machine with no TPM.
+    x86_tpm2_unusable_row() { # x86_tpm2_unusable_row <label> <PASS|FAIL>
+        local label="$1" expect="$2" why="" log="$ROW_DIR/boot.log" kimg="$ROW_DIR/kernel" def="$ROW_DIR/tpm2.defconfig"
+        local -a app=()
+        printf "  %-26s" "${label}..."
+        cp "$GATE_CELLS/$(gate_defc x86 '').config" "$def" && printf 'xxxx' >"$ROW_DIR/tpm2.bin" || { bad; return; }
+        printf 'CONFIG_CONSOLE_LOGIN=y\nCONFIG_USERSPACE_LOGIND=y\nCONFIG_CONSOLE_FIRST_USER=y\n' >>"$def"
+        local X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$ROW_DIR/tpm2.config"
+        x86_kbuild "" "$kimg" || { bad; echo "      make x86_64 did not build"; return; }
+        grep -q '^CONFIG_CONSOLE_FIRST_USER=y' "$ROW_DIR/tpm2.config" || { bad; echo "      no x86_64 Kconfig with CONSOLE_FIRST_USER"; return; }
+        [ "$expect" = FAIL ] && app=(-append "canary=tpm-acpi-name-skip")
+        par_ready
+        X86_MACHINE=q35 x86_qemu "$kimg" "$log" 60 'Starting scheduler on boot CPU|KERNEL PANIC' -smp 1 \
+            -acpitable "sig=TPM2,rev=4,data=$ROW_DIR/tpm2.bin" ${app[@]+"${app[@]}"} || return
+        grep -aqF 'Starting scheduler on boot CPU' "$log" || why="the boot did not reach the scheduler"
+        if [ "$expect" = FAIL ]; then
+            [ -z "$why" ] && ! grep -aqE '^\[CANARY\] armed: .*tpm-acpi-name-skip' "$log" && why="the canary was not armed (CANARY_RUNTIME off?): it proves nothing"
+            [ -z "$why" ] && grep -aqF '[TPM] SSH key: the TPM does not say' "$log" && why="the key is refused with the table passed over: the row does not discriminate"
+            if [ -z "$why" ]; then ok; echo "      canary failed as it must: a machine with no TPM"; return; fi
+        else
+            grep -aqF '[TPM] the ACPI TPM2 table is unusable (Short): TPM not used' "$log" || why="${why:-the kernel did not refuse the table}"
+            grep -aqF '[TPM] SSH key: the TPM does not say which key is the last' "$log" || why="${why:-the TPM was taken for none: the SSH key still counts}"
+            if [ -z "$why" ]; then ok; return; fi
+        fi
+        bad; echo "      $why"; echo "      log kept: $log"
+    }
+    par "x86_64: unusable TPM2 table is a TPM found" x86_tpm2_unusable_row "x86_64: unusable TPM2 table is a TPM found" PASS
+    par "x86_64: unusable TPM2 table canary" x86_tpm2_unusable_row "x86_64: unusable TPM2 table canary" FAIL
     par "x86_64: TPM root rejects vacuous binding" x86_tpm_crb_row "x86_64: TPM root rejects vacuous binding" REFUSE
     par "x86_64: TPM root records vacuous binding" x86_tpm_crb_row "x86_64: TPM root records vacuous binding" ADVISORY
     par "x86_64: TPM bus tap canary (plain root write)" x86_tpm_crb_row "x86_64: TPM bus tap canary (plain root write)" TAP
@@ -381,7 +415,7 @@ gate_rows_tpm_tis_rows() {
     # same kernel: the device tree probe passes the node over, so no TPM answers.
     tis_swtpm_boot() { # tis_swtpm_boot <rv|arm|x86> <kimg> <log> <stop ERE> [canary]: bus in <log>.bus; 1 = nothing to judge
         local isa="$1" kimg="$2" log="$3" stop="$4" can="${5:-}" tdir="$ROW_DIR/swtpm.state" qpid i=0
-        rm -rf "${tdir:?}"; mkdir -p "$tdir"
+        tpm_state_new "$tdir" || { bad; echo "      $TPM_WHY"; return 1; }
         tpm_swtpm_up "$tdir" "$log.bus" || return 1
         local tpm=(-chardev "socket,id=chrtpm,path=$tdir/sock" -tpmdev emulator,id=tpm0,chardev=chrtpm)
         par_ready
@@ -434,6 +468,8 @@ gate_rows_tpm_tis_rows() {
                 bad; echo "      the canary never reached the device tree probe (CANARY_RUNTIME off?): it proves nothing"
             elif grep -aqE '\[TPM\] TPM 2\.0 vendor|\[TPM\] PCR[0-9]+ <- kernel' "$log"; then
                 bad; echo "      a TPM answered with the device tree probe skipped: the row does not discriminate"
+            elif why="$(tpm_bus_verdict "$log.bus" idle)"; [ -n "$why" ]; then
+                bad; echo "      $why"
             else
                 ok; echo "      canary failed as it must: no TIS node probed, no TPM"; rm -f "$log" "$log.bus"; return
             fi
@@ -446,6 +482,7 @@ gate_rows_tpm_tis_rows() {
         [ -z "$why" ] && ! grep -aqE '\[TPM\] PCR banks:.* sha256' "$log" && why="no sha256 PCR bank listed"
         if [ "$expect" = CREDIT ]; then
             # The canary credits a TPM on a bus: the line the pass row refuses must appear.
+            [ -z "$why" ] && why="$(tpm_bus_verdict "$log.bus")"
             if [ -z "$why" ] && grep -aqE "$credited" "$log"; then ok; echo "      canary credited the TIS's bytes, as the pass row must refuse"; rm -f "$log" "$log.bus"; return; fi
             bad; echo "      ${why:-the canary did not credit the bytes of the TIS: the pass row proves nothing}"; echo "      log kept: $log"; return
         fi

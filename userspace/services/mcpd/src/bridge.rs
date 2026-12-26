@@ -7,7 +7,8 @@ use crate::catalog::{
     self, Export, CONFIRM_OP, CONTROL_ID, GRANT_OP, TOOL_COMMIT, TOOL_CONFIRM, TOOL_GRANT_AGENT, TOOL_GRANT_CONFIRM,
 };
 use crate::receipt;
-use crate::warrant::{self, Grant, Keys, Ledger, Refusal, Scope};
+use crate::turns::{Rates, Turns};
+use crate::warrant::{self, Bearer, Grant, Keys, Ledger, Refusal, Room, Scope, Uses};
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -24,7 +25,6 @@ use azos_mcp::mcp::{
 pub const META_WARRANT: &str = "azos/warrant";
 /// The longest line the bridge reads, bytes.
 pub const LINE_MAX: usize = 16 * 1024;
-pub const PROPOSALS_MAX: usize = 8;
 /// The whole SHA-256 of a proposal, shown in hex.
 pub const DIGEST_BYTES: usize = 32;
 
@@ -33,14 +33,16 @@ pub struct Config {
     /// Session of an agent's warrants, and the base of the proposal ids.
     /// Random, so a token of an earlier boot verifies nowhere.
     pub epoch: u32,
-    /// Calls served per second, at most.
-    pub call_rate: u32,
+    pub rates: Rates,
     /// The longest a kernel warrant lives, ns.
     pub warrant_max_ns: u64,
     /// How long a proposal waits for its confirmation and commit, ns.
     pub proposal_ttl_ns: u64,
     /// The longest a warrant the bridge issues lives, ns.
     pub grant_max_ns: u64,
+    pub uses: Uses,
+    /// Proposals held until their deadline, committed ones included.
+    pub proposals: Room,
     /// The subject the kernel writes this task's refusals under: its task id.
     pub me: u32,
 }
@@ -105,8 +107,7 @@ pub struct Bridge {
     ledger: Ledger,
     proposals: Vec<Proposal>,
     next_proposal: u32,
-    window_start: u64,
-    window_count: u32,
+    turns: Turns,
     receipts: Receipts,
     pub stats: Stats,
 }
@@ -278,11 +279,10 @@ impl Bridge {
             phase: Phase::Fresh,
             rx: Vec::new(),
             discarding: false,
-            ledger: Ledger::default(),
+            ledger: Ledger::new(cfg.uses),
             proposals: Vec::new(),
             next_proposal: 1,
-            window_start: 0,
-            window_count: 0,
+            turns: Turns::new(cfg.rates),
             receipts: Receipts::new(cfg.me),
             stats: Stats::default(),
         }
@@ -442,17 +442,16 @@ impl Bridge {
         Value::object([("tools", Value::Array(tools))])
     }
 
-    fn admit_rate(&mut self, now: u64) -> bool {
-        if now.wrapping_sub(self.window_start) >= 1_000_000_000 {
-            self.window_start = now;
-            self.window_count = 0;
-        }
-        self.window_count += 1;
-        self.window_count <= self.cfg.call_rate
-    }
-
-    fn token(&self, hex: Option<&str>) -> Result<azos_rpc::wire::Token, Refusal> {
-        warrant::parse(hex.ok_or(Refusal::NoWarrant)?)
+    /// Who calls `tool`: the tool says in what scope the warrant is to be signed.
+    fn bearer(&self, tool: &str, arguments: &Option<Value>, hex: Option<&str>) -> Result<Bearer, Refusal> {
+        let epoch = self.cfg.epoch;
+        let scope = match tool {
+            TOOL_GRANT_AGENT | TOOL_GRANT_CONFIRM => Scope::Admin { epoch },
+            // No proposal has the id 0, so no human's warrant is signed for a call that names none.
+            TOOL_CONFIRM => Scope::Human { proposal: proposal_arg(arguments, true).map_or(0, |(id, _)| id) },
+            _ => Scope::Agent { epoch },
+        };
+        Ok(Bearer::of(&self.keys, scope, warrant::parse(hex.ok_or(Refusal::NoWarrant)?)?))
     }
 
     /// `None`: the tool is unknown (a protocol error).
@@ -466,17 +465,18 @@ impl Bridge {
         let found = if control { None } else { Some(catalog::find(&self.exports, &p.name).map(|(e, op)| (*e, op))?) };
         let now = host.now_ns();
         self.stats.calls += 1;
-        if !self.admit_rate(now) {
+        let bearer = self.bearer(&p.name, &p.arguments, warrant);
+        if !self.turns.take(bearer.as_ref().ok(), now) {
             self.stats.busy += 1;
             let a = Answer::new("busy", true, format!("{}: over the call rate; ask again later.", p.name));
             return Some(a.with("reason", Value::str("busy")).finish(None));
         }
         let (answer, receipt) = match found {
-            Some((e, op)) => self.op_call(host, &p.name, e, op, &p.arguments, warrant, now),
-            None if p.name == TOOL_GRANT_AGENT => (self.grant_agent(host, &p.arguments, warrant, now), None),
-            None if p.name == TOOL_GRANT_CONFIRM => (self.grant_confirm(host, &p.arguments, warrant, now), None),
-            None if p.name == TOOL_CONFIRM => (self.confirm(&p.arguments, warrant, now), None),
-            None => self.commit(host, &p.arguments, warrant, now),
+            Some((e, op)) => self.op_call(host, &p.name, e, op, &p.arguments, bearer, now),
+            None if p.name == TOOL_GRANT_AGENT => (self.grant_agent(host, &p.arguments, bearer, now), None),
+            None if p.name == TOOL_GRANT_CONFIRM => (self.grant_confirm(host, &p.arguments, bearer, now), None),
+            None if p.name == TOOL_CONFIRM => (self.confirm(&p.arguments, bearer, now), None),
+            None => self.commit(host, &p.arguments, bearer, now),
         };
         match answer.status {
             "served" | "proposed" | "confirmed" | "granted" => self.stats.served += 1,
@@ -498,17 +498,14 @@ impl Bridge {
         e: Export,
         op: &'static azos_idl::OpInfo,
         arguments: &Option<Value>,
-        warrant: Option<&str>,
+        bearer: Result<Bearer, Refusal>,
         now: u64,
     ) -> (Answer, Option<ProvenanceRecord>) {
         let args = match words_arg(arguments, op.req_words as usize - 1) {
             Ok(a) => a,
             Err(why) => return (bad_args(tool, why), None),
         };
-        let grant = match self
-            .token(warrant)
-            .and_then(|t| warrant::check(&self.keys, Scope::Agent { epoch: self.cfg.epoch }, &t, e.iface.id, op.op, now))
-        {
+        let grant = match bearer.and_then(|b| b.grant(e.iface.id, op.op, now)) {
             Ok(g) => g,
             Err(why) => return (refusal_answer(tool, why), None),
         };
@@ -527,7 +524,7 @@ impl Bridge {
 
     fn propose(&mut self, tool: &str, e: Export, op: &'static azos_idl::OpInfo, args: Vec<u64>, grant: &Grant, now: u64) -> Answer {
         self.proposals.retain(|p| p.deadline_ns > now);
-        if self.proposals.len() >= PROPOSALS_MAX {
+        if !self.cfg.proposals.admits(self.proposals.iter().map(|p| p.principal), grant.principal) {
             return Answer::new("busy", true, format!("{tool}: too many proposals are waiting."))
                 .with("reason", Value::str("too-many-proposals"));
         }
@@ -567,28 +564,20 @@ impl Bridge {
         .with("control_interface", Value::Int(CONTROL_ID as i64))
     }
 
-    fn admin(&mut self, tool: &str, warrant: Option<&str>, now: u64) -> Result<Grant, Answer> {
-        let tok = self.token(warrant).map_err(|why| refusal_answer(tool, why))?;
-        let grant = warrant::check(&self.keys, Scope::Admin { epoch: self.cfg.epoch }, &tok, CONTROL_ID, GRANT_OP, now)
-            .map_err(|why| refusal_answer(tool, why))?;
-        self.ledger.charge(&grant, now).map_err(|why| refusal_answer(tool, why))?;
-        Ok(grant)
-    }
-
     fn expiry_in(&self, ttl_ms: i64, now: u64) -> u64 {
         let ttl_ns = (ttl_ms as u64).saturating_mul(1_000_000).min(self.cfg.grant_max_ns);
         now.saturating_add(ttl_ns)
     }
 
-    fn grant_agent<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
+    fn grant_agent<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, bearer: Result<Bearer, Refusal>, now: u64) -> Answer {
         let tool = TOOL_GRANT_AGENT;
         let a = match grant_args(arguments) {
             Ok(a) => a,
             Err(why) => return bad_args(tool, why),
         };
-        let operator = match self.admin(tool, warrant, now) {
+        let operator = match bearer.and_then(|b| b.grant(CONTROL_ID, GRANT_OP, now)) {
             Ok(g) => g,
-            Err(a) => return a,
+            Err(why) => return refusal_answer(tool, why),
         };
         let Some(e) = self.exports.iter().find(|e| e.iface.name == a.interface).copied() else {
             return Answer::new("refused", true, format!("{tool}: no interface called {}.", a.interface))
@@ -603,6 +592,10 @@ impl Bridge {
             mask |= 1 << op.op;
         }
         let expiry = self.expiry_in(a.ttl_ms, now).min(operator.expiry_ns);
+        // Nothing after this refuses: a use is spent on a grant that is made.
+        if let Err(why) = self.ledger.charge(&operator, now) {
+            return refusal_answer(tool, why);
+        }
         let tok = warrant::mint_agent(&self.keys, self.cfg.epoch, a.principal, e.iface.id, mask, expiry, a.uses);
         host.log(&format!(
             "[mcpd] operator {} granted principal {} {} ops {:#x} until {} ns\n",
@@ -622,15 +615,15 @@ impl Bridge {
         .with("uses", Value::Int(a.uses as i64))
     }
 
-    fn grant_confirm<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
+    fn grant_confirm<H: Host>(&mut self, host: &mut H, arguments: &Option<Value>, bearer: Result<Bearer, Refusal>, now: u64) -> Answer {
         let tool = TOOL_GRANT_CONFIRM;
         let (proposal, principal, ttl_ms) = match confirm_grant_args(arguments) {
             Ok(a) => a,
             Err(why) => return bad_args(tool, why),
         };
-        let operator = match self.admin(tool, warrant, now) {
+        let operator = match bearer.and_then(|b| b.grant(CONTROL_ID, GRANT_OP, now)) {
             Ok(g) => g,
-            Err(a) => return a,
+            Err(why) => return refusal_answer(tool, why),
         };
         self.proposals.retain(|p| p.deadline_ns > now);
         let Some(p) = self.proposals.iter().find(|p| p.id == proposal) else {
@@ -647,6 +640,9 @@ impl Bridge {
         }
         // It never outlives the proposal or the operator's own warrant.
         let expiry = self.expiry_in(ttl_ms, now).min(p.deadline_ns).min(operator.expiry_ns);
+        if let Err(why) = self.ledger.charge(&operator, now) {
+            return refusal_answer(tool, why);
+        }
         let tok = warrant::mint_human(&self.keys, principal, proposal, expiry);
         host.log(&format!("[mcpd] operator {} granted human {} proposal {} until {} ns\n", operator.principal, principal, proposal, expiry));
         let hex = warrant::token_hex(&tok);
@@ -662,19 +658,15 @@ impl Bridge {
         .with("expires_ns", word_value(expiry))
     }
 
-    fn confirm(&mut self, arguments: &Option<Value>, warrant: Option<&str>, now: u64) -> Answer {
+    fn confirm(&mut self, arguments: &Option<Value>, bearer: Result<Bearer, Refusal>, now: u64) -> Answer {
         let tool = TOOL_CONFIRM;
         let (id, digest) = match proposal_arg(arguments, true) {
             Ok((id, d)) => (id, d.unwrap_or("")),
             Err(why) => return bad_args(tool, why),
         };
         self.proposals.retain(|p| p.deadline_ns > now);
-        let tok = match self.token(warrant) {
-            Ok(t) => t,
-            Err(why) => return refusal_answer(tool, why),
-        };
         // The human's warrant is bound to this proposal id (its session), so what follows can only be about the proposal it names.
-        let grant = match warrant::check(&self.keys, Scope::Human { proposal: id }, &tok, CONTROL_ID, CONFIRM_OP, now) {
+        let grant = match bearer.and_then(|b| b.grant(CONTROL_ID, CONFIRM_OP, now)) {
             Ok(g) => g,
             Err(why) => return refusal_answer(tool, why),
         };
@@ -708,7 +700,7 @@ impl Bridge {
         &mut self,
         host: &mut H,
         arguments: &Option<Value>,
-        warrant: Option<&str>,
+        bearer: Result<Bearer, Refusal>,
         now: u64,
     ) -> (Answer, Option<ProvenanceRecord>) {
         let tool = TOOL_COMMIT;
@@ -717,8 +709,8 @@ impl Bridge {
             Err(why) => return (bad_args(tool, why), None),
         };
         self.proposals.retain(|p| p.deadline_ns > now);
-        let tok = match self.token(warrant) {
-            Ok(t) => t,
+        let bearer = match bearer {
+            Ok(b) => b,
             Err(why) => return (refusal_answer(tool, why), None),
         };
         let Some(i) = self.proposals.iter().position(|p| p.id == id) else {
@@ -730,7 +722,7 @@ impl Bridge {
             (p.export, p.op, p.principal, p.state, p.deadline_ns)
         };
         // The agent's own warrant for the proposed op, not any warrant.
-        let grant = match warrant::check(&self.keys, Scope::Agent { epoch: self.cfg.epoch }, &tok, export.iface.id, op.op, now) {
+        let grant = match bearer.grant(export.iface.id, op.op, now) {
             Ok(g) => g,
             Err(why) => return (refusal_answer(tool, why), None),
         };
