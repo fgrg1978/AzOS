@@ -177,6 +177,10 @@ pub const fn high_end(half_end: usize, wide: bool) -> usize {
 
 static SPACES: Cache<AddressSpace> = Cache::retained();
 
+/// The lock and records a new object starts with, copied into it whole. Built in [`create`] it went through that task's
+/// stack, and with `MM_REGIONS_PER_SPACE` records it is about as large as the room a kernel task stack has. Never locked.
+static NEW_SPACE: SpinLock<Space> = SpinLock::new(Space::new());
+
 // A space's key (`SpaceRef::key`) has bit 0 clear, so it never equals the name
 // the pool gives a shared object (`memobj::pool_container`).
 const _: () = assert!(core::mem::align_of::<AddressSpace>() >= 2);
@@ -430,7 +434,8 @@ pub fn create(root: usize) -> Option<SpaceRef> {
     }
     // SAFETY: `p` is a whole object of the cache, ours until `destroy`. Its
     // bytes are a block's zeros or what `destroy` left; only `born` is read
-    // before it is written.
+    // before it is written. `NEW_SPACE` is never locked or borrowed mutably, so
+    // its bytes are an unlocked empty lock, and nothing else holds `st` yet.
     let gen = unsafe {
         if (p as usize).wrapping_sub(KERNEL_PHYS_TO_VIRT_OFFSET) & !TAG_ADDR_MASK != 0 {
             SPACES.free(p);
@@ -444,7 +449,7 @@ pub fn create(root: usize) -> Option<SpaceRef> {
             addr_of_mut!((*p).high_end).write(AtomicUsize::new(0));
             addr_of_mut!((*p).high_low).write(AtomicUsize::new(0));
             addr_of_mut!((*p).bill).write(SpaceBill::new());
-            addr_of_mut!((*p).st).write(SpinLock::new(Space::new()));
+            core::ptr::copy_nonoverlapping(&NEW_SPACE, addr_of_mut!((*p).st), 1);
             (*p).born.store(true, Ordering::Release);
         }
         // Under the lock: a stale reader that holds it reads the old answer

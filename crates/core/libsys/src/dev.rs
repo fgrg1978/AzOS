@@ -290,9 +290,9 @@ fn with_buf<T, R>(input: &[u8], f: impl FnOnce(*const u8, Cap<T>) -> Result<R, u
     result
 }
 
-/// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with key `key` on `ep` (`READ`). Ed25519, 64 bytes, through a memory object released before return.
-/// `DENIED` (policy, owner, image, or uses), `NO_RESOURCE` if `key` is not a key, `BAD_ARGUMENT`, `FAULT` if the object failed, `NO_SERVER` if the call missed the interface.
-pub fn keys_sign(ep: azos_abi::cap::HandleWord, key: u32, msg: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+/// Sign `msg` (1..=[`keys::SIGN_MSG_MAX`] bytes) with key `key` on `ep` (`READ`), through a memory object released before return. The answer is the signature and its length, [`keys::alg::sig_bytes`] of the key's algorithm; the rest is zeros.
+/// `DENIED` (policy, owner, image, or uses), `NO_RESOURCE` if `key` is not a key, `BAD_ARGUMENT`, `FAULT` if the object failed or the length is no signature's, `NO_SERVER` if the call missed the interface.
+pub fn keys_sign(ep: azos_abi::cap::HandleWord, key: u32, msg: &[u8]) -> Result<([u8; keys::SIG_MAX], usize), u32> {
     if msg.is_empty() || msg.len() > keys::SIGN_MSG_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
@@ -310,7 +310,7 @@ pub fn keys_kex_cookie(ep: azos_abi::cap::HandleWord) -> Result<[u8; keys::COOKI
 
 /// Sign the SSH exchange hash of `input` (the RFC 4253 section 8 hash input, 1..=[`keys::KEX_INPUT_MAX`] bytes) with `key` (`READ`): the kernel hashes it, finds this task's cookie in the server KEXINIT, and takes the hash as the session id a login proof may name.
 /// `DENIED` with no cookie or one the input does not carry; otherwise as [`keys_sign`].
-pub fn keys_sign_kex(ep: azos_abi::cap::HandleWord, key: u32, input: &[u8]) -> Result<[u8; keys::SIG_BYTES], u32> {
+pub fn keys_sign_kex(ep: azos_abi::cap::HandleWord, key: u32, input: &[u8]) -> Result<([u8; keys::SIG_MAX], usize), u32> {
     if input.is_empty() || input.len() > keys::KEX_INPUT_MAX {
         return Err(outcome::BAD_ARGUMENT);
     }
@@ -339,13 +339,17 @@ pub fn i2c_transfer(ep: azos_abi::cap::HandleWord, out: &[u8], back: &mut [u8]) 
     done.map_err(|code| (code, why))
 }
 
-fn signed(input: &[u8], call: impl FnOnce(Cap<keys::KeyBuf>) -> azos_idl::Result<Out<u32>>) -> Result<[u8; keys::SIG_BYTES], u32> {
+fn signed(input: &[u8], call: impl FnOnce(Cap<keys::KeyBuf>) -> azos_idl::Result<Out<u32>>) -> Result<([u8; keys::SIG_MAX], usize), u32> {
     with_buf(input, |base, cap| match call(cap) {
         Ok(o) if o.is_ok() => {
-            let mut sig = [0u8; keys::SIG_BYTES];
-            // SAFETY: `base` is the mapping `with_buf` holds until it returns; the kernel wrote the signature at its start.
-            unsafe { core::ptr::copy_nonoverlapping(base, sig.as_mut_ptr(), keys::SIG_BYTES) };
-            Ok(sig)
+            let n = o.value as usize;
+            if n == 0 || n > keys::SIG_MAX {
+                return Err(outcome::FAULT);
+            }
+            let mut sig = [0u8; keys::SIG_MAX];
+            // SAFETY: `base` is the mapping `with_buf` holds until it returns, at least `SIGN_BUF_MIN` bytes; the kernel wrote the `n` bytes of the signature at its start.
+            unsafe { core::ptr::copy_nonoverlapping(base, sig.as_mut_ptr(), n) };
+            Ok((sig, n))
         }
         Ok(o) => Err(o.code),
         Err(_) => Err(outcome::NO_SERVER),

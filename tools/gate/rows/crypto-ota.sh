@@ -227,6 +227,12 @@ host_job host_canary_row "keyset: record signature canary" crypto-tests keyset-c
 host_job host_canary_row "keyset: root-only canary" crypto-tests keyset-canary-root-only a_verifying_key_cannot_sign_a_record
 host_job host_canary_row "keyset: last key canary" crypto-tests keyset-canary-last-key a_record_can_never_leave_no_verifying_key
 host_job host_canary_row "keyset: cut chain canary" crypto-tests keyset-canary-bootmeta-floor a_cut_chain_keeps_the_floor_the_volume_remembers
+# Keys name their algorithm (crypto-tests keystore_tests): id 0 is not read as Ed25519,
+# a device key is never wrappable, and a device's signature leaves only once it verifies
+# under the key enrolled. Each canary skips one rule and the named test goes red.
+host_job host_canary_row "keystore: unnamed algorithm canary" crypto-tests key-alg-unnamed-canary an_unnamed_algorithm_is_refused_not_read_as_ed25519
+host_job host_canary_row "keystore: wrappable device key canary" crypto-tests device-key-wrappable-canary a_device_key_is_never_wrappable
+host_job host_canary_row "keystore: unverified device signature canary" crypto-tests device-signature-unverified-canary a_device_signature_that_does_not_verify_is_not_let_out
 } # gate rows
 
 # gate-slot: opt_s_canary_row 40

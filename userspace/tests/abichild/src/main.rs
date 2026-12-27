@@ -117,6 +117,7 @@ pub extern "C" fn _start(_a0: usize, a1: sys::StartupWord) -> ! {
         b"ioport" => ioport(arg(2)),
         b"receipt" => receipt(),
         b"from-offset" => from_offset(),
+        b"file-back" => file_back(),
         b"relay" => relay(num(2) as i32),
         b"stream-child" | b"stream-leaf" => stream(mode, arg(2), arg(3)),
         b"stream-rekey" => wait_for_rekey(),
@@ -432,6 +433,19 @@ fn read_into_code() -> ! {
         None => -1,
     };
     sys::exit(if f >= 0 && r < 0 { 0 } else { 1 })
+}
+
+/// Opens the file of [`FILE_BACK_PATH`] and moves it to its parent by a call on the endpoint lent as its first grant.
+/// 0: moved, and its own word reads no more; 1: no file, no endpoint, or the call failed; 2: its word still reads.
+fn file_back() -> ! {
+    let Ok(file) = sys::fs::open_root(FILE_BACK_PATH, sys::OpenFlags::READ) else { sys::exit(1) };
+    let word = file.raw();
+    let Ok(parent) = sys::roles::cap::<sys::targets::Endpoint>(sys::roles::Role::Grant(0)) else { sys::exit(1) };
+    if sys::ipc::call_moving(parent, [FILE_BACK_MAGIC, 0, 0, 0], file).is_err() {
+        sys::exit(1);
+    }
+    let still = sys::CapRef::from_raw(word).is_some_and(|f| sys::fs::read_at(f, 0, &mut [0u8; 1]).is_ok());
+    sys::exit(if still { 2 } else { 0 })
 }
 
 /// Reads the file lent as its input. 0: it began at `LENT_FROM`; 2: at the start of the file; 1: elsewhere, or no read.

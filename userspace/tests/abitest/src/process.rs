@@ -850,6 +850,43 @@ pub(crate) fn check_child_reads_from_the_offset() {
     expect_true(b"the child reads from the offset", reap_by_tid(pid) == (pid, 0));
 }
 
+/// A file a child opened and moved here by a call is this process's after the child is reaped: it reads what a file of
+/// that path holds, and the child's own word read nothing more once it was moved.
+pub(crate) fn check_file_moved_by_ipc_outlives_its_sender() {
+    use azos_abi::ipc_msg::{MsgDesc, MSG_VERSION};
+    use azos_abi::ushell::{Move, Role};
+    let Ok(ep) = sys::ipc::create_endpoint() else { return expect_true(b"file move: an endpoint of its own", false) };
+    let Ok(call) = sys::caps::derive(&ep, sys::CapPerms::WRITE.union(sys::CapPerms::TRANSFER), 1, 0) else {
+        return expect_true(b"file move: a call right to lend", false);
+    };
+    let pid = spawn_child_lent(&[b"file-back"], Move::endpoint(Role::Grant(0), call.raw() as u64, false));
+    expect_true(b"file move: a child with a call right", pid > 0);
+    if pid <= 0 {
+        return;
+    }
+    let _lent = call.into_raw();
+    let mut moved: Option<sys::Cap<sys::targets::File>> = None;
+    let mut deadline = Deadline::in_ms(20_000);
+    while moved.is_none() && !deadline.expired() {
+        let mut m = MsgDesc::default();
+        let Ok(Some(handle)) = sys::ipc::accept_msg_taking(&mut m, 1) else { continue };
+        let ours = m.words[0] == shared::FILE_BACK_MAGIC && m.n_caps == 1;
+        if ours {
+            moved = m.caps[0].handle_word().and_then(sys::Cap::from_raw);
+        }
+        let mut rep = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
+        let _ = sys::ipc::reply_msg(handle, &mut rep);
+    }
+    expect_true(b"file move: the child's call carried a file", moved.is_some());
+    expect_true(b"file move: the child ended, its own word stale", reap_by_tid(pid) == (pid, 0));
+    let Some(file) = moved else { return };
+    let (mut got, mut want) = ([0u8; 16], [0u8; 16]);
+    let read = sys::fs::read_at(file.as_ref(), 0, &mut got);
+    let own = sys::fs::open_root(shared::FILE_BACK_PATH, sys::OpenFlags::READ);
+    let same = own.as_ref().is_ok_and(|f| sys::fs::read_at(f.as_ref(), 0, &mut want) == Ok(16));
+    expect_true(b"file move: after its sender is reaped, the moved file reads its bytes", read == Ok(16) && same && got == want);
+}
+
 /// The user shell's calls answer wrong arguments as
 /// `crates/core/abi/src/syscall_nr.rs` documents. This image's profile lists
 /// none of them (only `SH.ELF`'s does): its audit mode lets each through to

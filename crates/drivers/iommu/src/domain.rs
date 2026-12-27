@@ -4,6 +4,9 @@
 //! page holds the union of its mappings' permissions until the last one goes; with its own every mapping has its own pages.
 //! The hardware page is the granule. A buffer that shares a page leaves the rest of that page reachable.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
+
 use azos_dma::{DmaAddr, DmaError, Direction, DomainKind, DomainOps};
 
 use crate::iova::Window;
@@ -111,7 +114,8 @@ pub struct IoDomain<const N: usize> {
     invalidation: Invalidation,
     /// Unmaps whose flush is still owed (lazy only).
     deferred: u8,
-    entries: [Option<Mapping>; N],
+    /// `N` of them, on the heap: a domain is built and moved on a task stack, which `N` records would not fit.
+    entries: Box<[Option<Mapping>]>,
     /// What the firmware keeps for the device: mapped whatever the driver does.
     kept: [Option<Region>; MAX_KEPT],
     /// Where a kernel driver's device writes its messages, if the unit has a place for them ([`Self::open_doorbells`]).
@@ -133,7 +137,8 @@ fn pt_err(e: PtError) -> DmaError {
 }
 
 impl<const N: usize> IoDomain<N> {
-    /// Empty domain for requester id `dev`. The unit does not know it until `enable`.
+    /// Empty domain for requester id `dev`. The unit does not know it until `enable`. `NoMemory`: no room for its table root or
+    /// its `N` records.
     pub fn new(
         dev: u32,
         flavour: Flavour,
@@ -142,6 +147,9 @@ impl<const N: usize> IoDomain<N> {
         mem: &'static dyn TableMem,
         coherent: bool,
     ) -> Result<Self, DmaError> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(N).map_err(|_| DmaError::NoMemory)?;
+        entries.resize(N, None);
         let pt = IoPageTable::new(fmt, mem).map_err(pt_err)?;
         let mut rids = [0; MAX_RIDS];
         rids[0] = dev;
@@ -159,7 +167,7 @@ impl<const N: usize> IoDomain<N> {
             stale: false,
             invalidation: Invalidation::Strict,
             deferred: 0,
-            entries: [None; N],
+            entries: entries.into_boxed_slice(),
             kept: [None; MAX_KEPT],
             doorbells: None,
             msi_at: None,

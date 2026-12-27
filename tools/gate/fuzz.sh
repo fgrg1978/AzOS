@@ -69,6 +69,7 @@ gguf:gguf_parse
 elf:elf_load
 topology:topology_toml
 companion-link:link_frames
+ptpd:ptp_frame
 fs:fat32_image
 fs:azvol_image
 net:eth_frame

@@ -145,7 +145,7 @@ pub fn at(needle: &str) -> Option<usize> {
 pub const USER_COPY_LOAD: u64 = 0x8000_1000;
 pub const USER_COPY_LOST: u64 = 0x8000_1040;
 
-/// What `kill` and `fatal_halt` (`-> !`) unwind with, so a test can catch them.
+/// What `end_task` and `fatal_halt` (`-> !`) unwind with, so a test can catch them.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Killed(pub i32);
 #[derive(Debug, PartialEq, Eq)]
@@ -389,7 +389,7 @@ impl<F: Frame> FaultServices<F> for Fake {
     fn crashdump(_frame: &F, status: i32) {
         log(format!("crashdump {status}"));
     }
-    fn kill(status: i32) -> ! {
+    fn end_task(status: i32) -> ! {
         log(format!("kill {status}"));
         std::panic::resume_unwind(Box::new(Killed(status)))
     }

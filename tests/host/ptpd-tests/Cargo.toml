@@ -20,8 +20,17 @@ azos_topology = { path = "../../../crates/core/topology", features = ["dev-key",
 [features]
 # masters.rs (pulled via #[path]): the `[clock]` row's master list is ignored (`unlisted_master_is_ignored` goes red).
 ptp-master-any-canary = []
+# wire.rs (pulled via #[path]): a timestamp's nanoseconds field of a second or more is taken
+# (`fuzz_entry::replay::the_checked_in_ptp_frames_replay_clean` goes red).
+ptp-nanos-unchecked-canary = []
+
+[dev-dependencies]
+azos_fuzz_replay = { path = "../fuzz-replay" }
 
 [profile.release]
 overflow-checks = true
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace]

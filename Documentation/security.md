@@ -106,6 +106,22 @@ data, page tables, key roots) and to memory an application marks as hidden
 from the kernel. Making all memory opaque to the kernel is not a goal: it
 would turn every kernel access into a copy.
 
+### Arithmetic on untrusted bytes
+
+Every release profile, the kernel's and ring 3's, keeps overflow checks on, and
+a panic aborts. An overflow is therefore never a silent wrap, but in ring 0 it
+resets the board. A ring-0 parser of untrusted input (the network stack, the
+file-system formats, partition tables, USB descriptors, the device tree, ACPI,
+ELF images) therefore writes its arithmetic on input values as `checked_*`,
+which refuses the input, `saturating_*` where a bound is the intent, or
+`wrapping_*` for sequence numbers and sums. `tools/lint/overflow_policy_lint.py`
+counts the plain `+ - * <<` sites of each such file against
+`tools/lint/areas/*/overflow_policy.tsv`. A count may only go down, and a parser
+with no row has none. The receive paths of the parsers are fuzzed
+(`tests/fuzz/`). A host suite replays a target's checked-in corpus and a bounded
+run of mutations of it (`tests/host/fuzz-replay`) where the target's setup can
+share the suite's process.
+
 ## Isolation model
 
 On MMU builds, a ring-3 Domain is the isolation unit. Its threads share an
@@ -1671,15 +1687,29 @@ interface, an endpoint like `entropy`; no capability kind and no syscall number 
 its own). The secret never reaches ring 3 (a key leaves only wrapped, and only if it
 was made `wrappable`).
 
-- **Policy.** Every key has one **purpose** (`SIGN`, an Ed25519 key; `SEAL`, a key
-  that seals and opens 32-byte blocks; `DERIVE`; `WRAP`), an **envelope** (any task
+- **Policy.** Every key has one **purpose** (`SIGN`; `SEAL`, a key
+  that seals and opens 32-byte blocks; `DERIVE`; `WRAP`), the **algorithm** of that
+  purpose by its id (`keys::alg`: 1 Ed25519, the id signed formats carry; 0x8001 the
+  synthetic-IV seal for `SEAL` and `WRAP`; 0x8002 HKDF-SHA256 for `DERIVE`), an **envelope** (any task
   of the owner, or only the owner's tasks that run the image that made it), a
   **time to live** and a number of **uses**. A use outside the policy is answered
   `DENIED` and is a `key-use` decision record (`Rule::KeyUse`): subject the calling
   task, then the handle, the op (1 sign, 2 seal or unseal, 3 derive, 4 wrap or unwrap,
   5 public key or destroy) and the reason (1 the key does not allow the op, 2 not the
   key's owner or image, 3 the uses are used up, 4 expired). A refusal is a durable
-  receipt, at most 8 a second; past that it is a ring record.
+  receipt, at most 8 a second; past that it is a ring record. A policy with no
+  algorithm (id 0, the shape before keys named one) is `BAD_ARGUMENT`; any id not
+  served, the reserved ML-DSA-65 and SLH-DSA ids too, is `UNSUPPORTED` and is never
+  computed as another. A signature and a public key have the lengths of the key's
+  algorithm (`sign` answers the length). A wrapped key is bound to its purpose and
+  algorithm; a block wrapped in the older shape (the purpose alone) is `REFUSED`.
+- **Device keys.** Backend `device` names a key a device holds and signs with: admission
+  answers either the bytes of a key the kernel holds or the device and slot to ask, never
+  both. A device key signs only, is never wrappable and has no bytes anyone can read; its
+  public key is the one the device gave at enrolment, and a signature the device returns
+  leaves only once it verifies under that key. When the device fails nothing signs in its
+  place (what the key protects comes back through the recovery code). A build with no key
+  device answers `UNSUPPORTED`.
 - **Per owner.** The table is shared and the keys are not: a handle belongs to the
   `owner_root` of the Domain that made it (0 is the system), another owner that
   presents it is refused with reason 2, and an owner holds at most
@@ -1703,7 +1733,7 @@ was made `wrappable`).
   The previous mask allows the daemon to open its host key but refuses the first exchange.
 - **Where the bytes go.** A request has seven words and a reply six. A name, a 32-byte
   secret or block and a sealed block (the 32 bytes and a 16-byte tag, an
-  HMAC-SHA256-keyed synthetic IV with ChaCha20) travel inline; a signature and a
+  HMAC-SHA256-keyed synthetic IV with ChaCha20) and a public key travel inline; a signature and a
   message of up to 256 bytes do not, so `sign` works in a one-page memory object the
   caller shares for the call (`azos_libsys::dev::keys_sign`).
 - **The console login** is the `login` op (the eleventh; `EXEC`, the one op of the

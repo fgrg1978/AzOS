@@ -1630,6 +1630,17 @@ gate_rows_ktest_17_cpus_canary_arm() {
     par "ktest tick rate canary (arm)" ktest_row "ktest tick rate canary (arm)" arm "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
+# gate-slot: ktest_cap_generation_canary_rv 60
+gate_rows_ktest_asid_partner_canary() {
+    # `canary=asid-partner-absent`: X never hands Y its root. Both give up at half the late-test limit and the test says so; a wait
+    # with no limit leaves the run silent until the row's own timeout. x86_64 microvm probes no PCID: the test does not run there.
+    local isa
+    for isa in rv arm; do
+        par "ktest asid partner canary ($isa)" ktest_row "ktest asid partner canary ($isa)" "$isa" "" "asid_rollover_no_stale_translation" \
+            "canary=asid-partner-absent" '^not ok [0-9]+ - asid_rollover_no_stale_translation # X or Y waited for the other past half the limit of the test$'
+    done
+} # gate rows
+
 # gate-slot: ktest_row_coreoff 150
 gate_rows_ktest_wake_ipi_row() {
     # wake-no-ipi: a wake of an idle hart rings no doorbell, so its task does not
@@ -1758,7 +1769,13 @@ gate_rows_asym_late_row() {
 
 # gate-slot: asym_y_without_energy_x86 140
 gate_rows_ktest_17_cpus_canary_x86() {
-    par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" "+timer_record_on_the_last_cpu" "canary=timer-record-16"
+    # The last CPU keeps only its periodic tick: the slice end and every sleeper's earlier instant are never armed there (the
+    # x86 tick arms a sleeper only through the record), so the two hogs of fair_slice_ends_by_timer trade at the tick, and the
+    # schedctl probe, woken by a tick, sleeps 2 ms into the next one, later than the 5 ms its class allows (the cell's 100 Hz).
+    # The three rcu_* tests also fail here and pass in the row without the canary; no grace-period step needs an armed instant, so
+    # they are not required: `# rcu: grace period held by CPU` names the CPU that held the grace period and its progress word.
+    par "ktest 17 cpus canary (x86)" x86_ktest_17cpu_row "ktest 17 cpus canary (x86)" "" \
+        "+timer_record_on_the_last_cpu fair_slice_ends_by_timer schedctl_moves_a_fair_caller_into_rt schedctl_moves_a_fair_caller_into_dl" "canary=timer-record-16"
     X86_TCG="unverified: the ticks are counted against a clock that the host can hold back" par "ktest tick rate canary (x86)" x86_ktest_row "ktest tick rate canary (x86)" "" "tick_follows_the_rate_that_is_set" "canary=tick-rate-fixed"
 } # gate rows
 
@@ -2304,7 +2321,7 @@ gate_rows_sched_rt_row() {
     # low reservation with `levels`) and fails `mixed`. Compile-error bucket:
     # a kernel that does not build is its own FAIL.
     sched_rt_util_row() { # <label> <isa: rv|arm> <smp: 1|2> <features> <expect: PASS|phase> [<cmdline>]
-        local label="$1" isa="$2" smp="$3" feats="$4" expect="$5"
+        local label="$1" isa="$2" smp="$3" feats="$4" expect="$5" bound=450
         local -a app=(); [ -n "${6:-}" ] && app=(-append "$6")
         if [ "$isa" = rv ]; then kbuild "$feats" || return; fi
         printf "  %-26s" "${label}..."
@@ -2328,15 +2345,15 @@ gate_rows_sched_rt_row() {
         else
             kimg="$CI_LOG_DIR/${slug}-kernel.x86"
             x86_kbuild "$feats" "$kimg" || { bad; echo "      the x86_64 kernel (--features $feats) did not build"; return; }
-            X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" 450 '\[RTUTIL\] done ' -smp "${smp:-1}" -icount shift=0,sleep=off ${app[@]+"${app[@]}"}
+            X86_CPU="max,-x2apic" x86_qemu "$kimg" "$log" "$bound" '\[RTUTIL\] done ' -smp "${smp:-1}" -icount shift=0,sleep=off ${app[@]+"${app[@]}"}
             rm -f "$kimg.features"
         fi
-        # 900 x 0.5 s: about 35 s of host time when it passes (the phases
+        # $bound s of host time; about 35 s when it passes (the phases
         # leave idle time for -icount to skip); a canary's overrunner leaves
         # none.
         if [ "$isa" != x86 ]; then
             local pid=$! i=0
-            while [ "$i" -lt 900 ]; do
+            while [ "$i" -lt $((bound * 2)) ]; do
                 grep -aq '\[RTUTIL\] done ' "$log" 2>/dev/null && { sleep 1; break; }
                 grep -aqiE 'panic|\[FATAL\]|AARCH64-TRAP\] unhandled' "$log" 2>/dev/null && break
                 kill -0 "$pid" 2>/dev/null || break
@@ -2352,7 +2369,7 @@ gate_rows_sched_rt_row() {
             echo "      log kept: $log"; return
         fi
         if ! grep -aq '^\[RTUTIL\] done ' "$clean"; then
-            bad; echo "      no [RTUTIL] done line within the timeout — log kept: $log"; return
+            bad; echo "      no [RTUTIL] done line within $bound s — log kept: $log"; return
         fi
         local c phases="u70-h1 u93-h1 overrun suspend mixed fp10 fp-overrun"
         [ "$smp" = 1 ] || phases="u70-hart1 u93-hart1"
@@ -3062,35 +3079,44 @@ gate_rows_ktest_qos_slice_x86() {
 
 # gate-slot: ktest_ipc_timing_icount_rv 80
 gate_rows_ktest_domain_share_rv() {
-    # `canary=domain-share-flat`: declared shares are ignored, so the Domain with more tasks gets more CPU.
+    # `canary=domain-share-flat`: declared shares are ignored, so the Domain with more tasks gets more CPU; no task is in its share,
+    # whose ceiling is then never charged, so capped_domain_keeps_to_its_ceiling falls too, and the fair hog beside a reservation
+    # runs past its Domain's ceiling.
     par "ktest domain share (rv)" ktest_row "ktest domain share (rv)" rv "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (rv)" ktest_row "ktest domain share canary (rv)" rv "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (rv)" ktest_row "ktest domain share canary (rv)" rv "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-share-flat"
     par "ktest domain share (arm)" ktest_row "ktest domain share (arm)" arm "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (arm)" ktest_row "ktest domain share canary (arm)" arm "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (arm)" ktest_row "ktest domain share canary (arm)" arm "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-share-flat"
 } # gate rows
 
 # gate-slot: ktest_x86 80
 gate_rows_ktest_domain_share_x86() {
     par "ktest domain share (x86)" x86_ktest_row "ktest domain share (x86)" "" "" "" "" '^ok [0-9]+ - domains_share_a_cpu_evenly$'
-    par "ktest domain share canary (x86)" x86_ktest_row "ktest domain share canary (x86)" "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly" "canary=domain-share-flat"
+    par "ktest domain share canary (x86)" x86_ktest_row "ktest domain share canary (x86)" "" "capped_domain_keeps_to_its_ceiling domains_share_a_cpu_evenly a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-share-flat"
 } # gate rows
 
 # gate-slot: ktest_ipc_timing_icount_rv 80
 gate_rows_ktest_domain_cap_rv() {
-    # `canary=domain-cap-off`: a Domain past its ceiling runs on. `canary=domain-cap-holds-owner`: a lock owner held back before its
-    # waiter came stays held back until the budget returns. `canary=kmutex-late-wake`: it runs, and is held back again after its unlock
-    # ended the boost and before the wake.
+    # `canary=domain-cap-off`: a Domain past its ceiling runs on, the fair hog beside a reservation too.
+    # `canary=domain-cap-holds-owner`: no boost moves a held-back task out of its Domain's group, so a lock owner and a polling server
+    # held back before their waiter came stay held back until the budget returns: held_back_server_wakes_its_caller falls with
+    # held_back_owner_runs_for_its_waiter. `canary=kmutex-late-wake`: it runs, and is held back again after its unlock
+    # ended the boost and before the wake. `canary=domain-cap-bills-reservation`: a reservation's run is billed to its Domain's ceiling,
+    # and the fair hog of the Domain beside it is held back for good.
     par "ktest domain cap (rv)" ktest_row "ktest domain cap (rv)" rv "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
-^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
-    par "ktest domain cap canary off (rv)" ktest_row "ktest domain cap canary off (rv)" rv "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
-    par "ktest domain cap canary owner (rv)" ktest_row "ktest domain cap canary owner (rv)" rv "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$
+^ok [0-9]+ - a_reservation_does_not_spend_its_domains_ceiling$'
+    par "ktest domain cap canary off (rv)" ktest_row "ktest domain cap canary off (rv)" rv "" "capped_domain_keeps_to_its_ceiling a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary reservation (rv)" ktest_row "ktest domain cap canary reservation (rv)" rv "" "a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-bills-reservation"
+    par "ktest domain cap canary owner (rv)" ktest_row "ktest domain cap canary owner (rv)" rv "" "held_back_owner_runs_for_its_waiter held_back_server_wakes_its_caller" "canary=domain-cap-holds-owner"
     par "ktest domain cap canary late wake (rv)" ktest_row "ktest domain cap canary late wake (rv)" rv "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
     par "ktest domain cap reply (rv)" ktest_row "ktest domain cap reply (rv)" rv "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
     par "ktest domain cap canary reply (rv)" ktest_row "ktest domain cap canary reply (rv)" rv ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
     par "ktest domain cap (arm)" ktest_row "ktest domain cap (arm)" arm "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
-^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
-    par "ktest domain cap canary off (arm)" ktest_row "ktest domain cap canary off (arm)" arm "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
-    par "ktest domain cap canary owner (arm)" ktest_row "ktest domain cap canary owner (arm)" arm "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$
+^ok [0-9]+ - a_reservation_does_not_spend_its_domains_ceiling$'
+    par "ktest domain cap canary off (arm)" ktest_row "ktest domain cap canary off (arm)" arm "" "capped_domain_keeps_to_its_ceiling a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary reservation (arm)" ktest_row "ktest domain cap canary reservation (arm)" arm "" "a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-bills-reservation"
+    par "ktest domain cap canary owner (arm)" ktest_row "ktest domain cap canary owner (arm)" arm "" "held_back_owner_runs_for_its_waiter held_back_server_wakes_its_caller" "canary=domain-cap-holds-owner"
     par "ktest domain cap canary late wake (arm)" ktest_row "ktest domain cap canary late wake (arm)" arm "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
     par "ktest domain cap reply (arm)" ktest_row "ktest domain cap reply (arm)" arm "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
     par "ktest domain cap canary reply (arm)" ktest_row "ktest domain cap canary reply (arm)" arm ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
@@ -3099,9 +3125,11 @@ gate_rows_ktest_domain_cap_rv() {
 # gate-slot: ktest_x86 80
 gate_rows_ktest_domain_cap_x86() {
     par "ktest domain cap (x86)" x86_ktest_row "ktest domain cap (x86)" "" "" "" "" '^ok [0-9]+ - capped_domain_keeps_to_its_ceiling$
-^ok [0-9]+ - held_back_owner_runs_for_its_waiter$'
-    par "ktest domain cap canary off (x86)" x86_ktest_row "ktest domain cap canary off (x86)" "" "capped_domain_keeps_to_its_ceiling" "canary=domain-cap-off"
-    par "ktest domain cap canary owner (x86)" x86_ktest_row "ktest domain cap canary owner (x86)" "" "held_back_owner_runs_for_its_waiter" "canary=domain-cap-holds-owner"
+^ok [0-9]+ - held_back_owner_runs_for_its_waiter$
+^ok [0-9]+ - a_reservation_does_not_spend_its_domains_ceiling$'
+    par "ktest domain cap canary off (x86)" x86_ktest_row "ktest domain cap canary off (x86)" "" "capped_domain_keeps_to_its_ceiling a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-off"
+    par "ktest domain cap canary reservation (x86)" x86_ktest_row "ktest domain cap canary reservation (x86)" "" "a_reservation_does_not_spend_its_domains_ceiling" "canary=domain-cap-bills-reservation"
+    par "ktest domain cap canary owner (x86)" x86_ktest_row "ktest domain cap canary owner (x86)" "" "held_back_owner_runs_for_its_waiter held_back_server_wakes_its_caller" "canary=domain-cap-holds-owner"
     par "ktest domain cap canary late wake (x86)" x86_ktest_row "ktest domain cap canary late wake (x86)" "" "held_back_owner_runs_for_its_waiter" "canary=kmutex-late-wake"
     par "ktest domain cap reply (x86)" x86_ktest_row "ktest domain cap reply (x86)" "" "" "" "" '^ok [0-9]+ - held_back_server_wakes_its_caller$'
     par "ktest domain cap canary reply (x86)" x86_ktest_row "ktest domain cap canary reply (x86)" ",ipc-reply-late-wake-canary" "held_back_server_wakes_its_caller" ""
@@ -3175,7 +3203,7 @@ par_row aslr_places_row "aarch64 aslr: fixed seed canary"           qemu,aslr-fi
 par_row aslr_places_row "aarch64 aslr: fixed vDSO canary"           qemu,vdso-fixed-canary      vdso
 } # gate rows
 
-# gate-slot: orphan_row 40
+# gate-slot: host_cfg_row 45
 gate_rows_rv_refused_stop_stale_canary() {
 host_job mutant_row "rv: refused stop keeps a stale entry canary" rv-refused-stop-stale
 } # gate rows

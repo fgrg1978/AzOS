@@ -225,7 +225,11 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
     paths.give_back(0);
     let (typed, image_path) = (paths.name(), paths.get(IMAGE_PATH));
 
-    let mut moves = [Move::default(); azos_limits::SPAWN_MOVES_MAX];
+    // On the heap, as the plan's lists: this frame is under the ELF load and every fault it takes.
+    let mut moves = match crate::spawn_handoff::filled(Move::default()) {
+        Ok(m) => m,
+        Err(e) => return err(e),
+    };
     let bytes;
     let (req, argv, pers) = if req_ptr == 0 {
         (SpawnReq { version: azos_abi::ushell::SPAWN_REQ_VERSION, ..SpawnReq::default() }, &[][..], &[][..])
@@ -269,8 +273,11 @@ pub fn sys_spawn_ex(launch: u64, req_ptr: u64, path_ptr: u64) -> i64 {
         if !crate::spawn_handoff::pointers_fit(pair.1) { return err(Status::Invalid); }
         Some((&console_buf[..pair.0], pair.1 as u32))
     } else { None };
-    let mut roles = [RoleEntry::default(); azos_limits::SPAWN_MOVES_MAX];
-    let mut plan = match crate::spawn_handoff::plan(me, &moves[..req.nmoves as usize]) {
+    let mut roles = match crate::spawn_handoff::filled(RoleEntry::default()) {
+        Ok(r) => r,
+        Err(e) => return err(e),
+    };
+    let mut plan =match crate::spawn_handoff::plan(me, &moves[..req.nmoves as usize]) {
         Ok(p) => p,
         Err(e) => return err(e),
     };

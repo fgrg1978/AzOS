@@ -452,6 +452,9 @@ mod dma_pages;
 mod ahci_tests;
 
 #[cfg(test)]
+mod ahci_slot_tests;
+
+#[cfg(test)]
 mod dma_free_tests;
 #[cfg(test)]
 mod wait_fake;

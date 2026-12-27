@@ -146,7 +146,7 @@ macro_rules! rig_impl {
                 let mut pool = <$t>::new(Heap);
                 // The slots are the area's length: what the file holds now.
                 assert!(pool.swap_attach(slots_for(dev.len.get(), SEG, SWF)));
-                let swap = Swap::new(dev, Policy { pinned, record, tamper }, &SKEY);
+                let swap = Swap::new(dev, Policy { pinned, record, tamper }, &SKEY).expect("memory for the records");
                 Rig { pool: Rc::new(RefCell::new(pool)), swap: Rc::new(RefCell::new(swap)), dev }
             }
 
@@ -154,7 +154,7 @@ macro_rules! rig_impl {
             fn over(area: &'static dyn SwapDev, medium: &'static Flex, slots: usize) -> Self {
                 let mut pool = <$t>::new(Heap);
                 assert!(pool.swap_attach(slots));
-                let swap = Swap::new(area, Policy { pinned, record, tamper }, &SKEY);
+                let swap = Swap::new(area, Policy { pinned, record, tamper }, &SKEY).expect("memory for the records");
                 Rig { pool: Rc::new(RefCell::new(pool)), swap: Rc::new(RefCell::new(swap)), dev: medium }
             }
 

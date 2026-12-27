@@ -94,6 +94,16 @@ pub fn halt_entry(buf: &mut [u8], ts: u64, hart: usize, task: &str, bad_frees: (
     pos + tail(buf, pos, None, &format_args!("fatal kernel halt, not a switch-off; its report went to the console only"), false)
 }
 
+/// `kernel stack overflow: task <tid> '<name>', stack slot <n>, pc 0x.., sp 0x..` into `buf`, without a newline: the line an
+/// overflow prints before its report, which may not fit the stack the trap runs on. Returns its length.
+pub fn overflow_line(buf: &mut [u8], tid: u32, name: &str, slot: usize, pc: usize, sp: usize) -> usize {
+    let mut w = BoundedWriter { buf, len: 0, cut: false };
+    let _ = write!(w, "kernel stack overflow: task {tid} '{name}', ");
+    let _ = if slot == NO_SLOT { write!(w, "no stack slot") } else { write!(w, "stack slot {slot}") };
+    let _ = write!(w, ", pc {pc:#x}, sp {sp:#x}");
+    w.len
+}
+
 /// What the reset path's report cannot print from a panic message with arguments: where a kernel stack ran out. The overflow trap stores it
 /// (lock-free, one CPU wins), its panic carries a literal, and the report prints [`OverflowNote::line`] after the message.
 pub struct OverflowNote {

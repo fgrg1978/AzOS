@@ -18,6 +18,7 @@ pub use crate::folder_ops::{sys_renameat, sys_renameat_as, sys_subdir_typed};
 #[cfg(feature = "personality-linux")]
 use crate::dir_gate::{judge, scratch_reach, Judge, Who};
 use crate::file_ops::{file_ops, IO_BOUNCE, IO_CALL_MAX};
+use crate::io_bounce::IoBounce;
 use crate::rt_socket::{noting_wait, rt_socket_open};
 #[cfg(any(feature = "personality-linux", feature = "personality-foreign"))]
 pub(crate) use crate::fork_regions::fork_regions_to_child;
@@ -1666,12 +1667,11 @@ fn file_transfer(
     ops: &dyn crate::file_ops::FileOps, fd: i32, place: Place, buf: u64, total: usize,
     write: bool, held: &mut dyn FnMut() -> bool,
 ) -> Result<i64, UserError> {
-    use azos_abi::error::Status;
-    use azos_sched::domain::{self, BounceCharge};
-    let owner = azos_sched::scheduler::current_domain().unwrap_or(domain::NONE);
-    let Some(_charge) = BounceCharge::new(owner, IO_BOUNCE) else { return Ok(Status::NoMemory.to_syscall_ret()) };
-    let mut tmp = core::mem::MaybeUninit::<[u8; IO_BOUNCE]>::uninit();
-    let bounce = bounce_zeroed(&mut tmp, total.min(IO_BOUNCE));
+    let mut page = match IoBounce::for_caller() {
+        Ok(p) => p,
+        Err(s) => return Ok(s.to_syscall_ret()),
+    };
+    let bounce = page.zeroed(total.min(IO_BOUNCE));
     let (at, refused) = (core::cell::Cell::new(buf), core::cell::Cell::new(None));
     let mut span = UserSpan { base: buf, write, at: &at, refused: &refused };
     // A kernel task has no user pages to copy straight to or from.
@@ -1911,6 +1911,7 @@ pub(crate) fn bounce_zeroed<const N: usize>(b: &mut core::mem::MaybeUninit<[u8; 
 /// `len` bytes copied from user address `user` into a bounce buffer, as a
 /// slice, or why the copy failed. Like [`bounce_zeroed`], nothing past
 /// `len` is written.
+#[cfg(feature = "personality-linux")]
 #[inline(always)]
 pub(crate) fn bounce_from_user<const N: usize>(
     b: &mut core::mem::MaybeUninit<[u8; N]>,
@@ -1951,12 +1952,12 @@ fn read_run(fd: u64, place: Place, buf: u64, count: u64, held: &mut dyn FnMut() 
 /// the console handle, and the Linux personality's console descriptors.
 pub(crate) fn console_write_user(buf: u64, count: u64) -> i64 {
     const MAX: usize = azos_abi::invoke::LOG_CONSOLE_WRITE_MAX as usize;
-    let chunk = (count as usize).min(MAX);
-    let mut tmp = core::mem::MaybeUninit::<[u8; MAX]>::uninit();
-    let tmp = match bounce_from_user(&mut tmp, buf, chunk) {
+    let (mut page, mut short) = (None, [0u8; crate::io_bounce::CONSOLE_SHORT]);
+    let tmp = match crate::io_bounce::console_bytes(&mut page, &mut short, buf, (count as usize).min(MAX)) {
         Ok(tmp) => tmp,
-        Err(e) => return e.to_syscall_ret(),
+        Err(e) => return e,
     };
+    let chunk = tmp.len();
     if crate::ushell::answer_lost(azos_sched::current_task_tid()) {
         return chunk as i64;
     }
@@ -2791,15 +2792,7 @@ pub fn sys_recvfrom_syscall(fd: u64, buf_ptr: u64, len: u64, addr_ptr: u64) -> i
     recvfrom_bounced(fd, buf_ptr, (len as usize).min(4096), addr_ptr)
 }
 
-/// [`sys_recvfrom_syscall`]'s copy, in a frame of its own.
-///
-/// The buffer used to be declared in the caller, and LLVM reserves a frame at
-/// function entry, not at the declaration: the `addr_ptr == 0` branch above
-/// therefore called `sys_recv_syscall` -- which has a 4 KiB bounce of its own
-/// -- from underneath 4 KiB that the call could never use. 8.3 KiB of the
-/// deepest chain in the image, for one `recvfrom` (tools/lint/stack_chain.py).
-/// Same shape as [`recv_bounced`], same `inline(never)` for the
-/// same reason: inlined, the buffer is back in the caller's frame.
+/// [`sys_recvfrom_syscall`]'s copy, through an [`IoBounce`] page.
 #[inline(never)]
 fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
     {
@@ -2812,9 +2805,13 @@ fn recvfrom_bounced(fd: u64, buf_ptr: u64, count: usize, addr_ptr: u64) -> i64 {
         if let Err(e) = ready {
             return e.to_syscall_ret();
         }
-        let mut tmp = [0u8; 4096];
+        let mut page = match IoBounce::for_caller() {
+            Ok(p) => p,
+            Err(s) => return s.to_syscall_ret(),
+        };
+        let tmp = page.zeroed(count);
         let mut src = azos_net::socket::SockAddr { family: 0, port: 0, addr: [0; 4] };
-        let (n, label) = azos_net::socket::socket_recvfrom_labeled(fd as i32, &mut tmp[..count], &mut src);
+        let (n, label) = azos_net::socket::socket_recvfrom_labeled(fd as i32, tmp, &mut src);
         if n == SOCKET_REFUSED && azos_net::socket::socket_stream_ended(fd as i32) {
             return end_of_stream();
         }
@@ -2883,9 +2880,14 @@ fn send_datagram(on: azos_net::socket::Use, fd: u64, buf_ptr: u64, len: usize, t
     // Gate canary `udp-clamp-canary`: a datagram too long is cut to 1460 bytes and sent.
     let len = if cfg!(feature = "udp-clamp-canary") { len.min(1460) } else { len };
     if len > limit { return azos_abi::error::Status::MessageTooLong.to_syscall_ret(); }
-    let mut tmp = [0u8; azos_net::socket::DATAGRAM_PAYLOAD_MAX];
-    let data = &mut tmp[..len];
-    if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, len).read_into(data) { return e.to_syscall_ret(); }
+    let mut page = match IoBounce::for_caller() {
+        Ok(p) => p,
+        Err(s) => return s.to_syscall_ret(),
+    };
+    let data = match page.from_user(buf_ptr, len) {
+        Ok(d) => d,
+        Err(e) => return e.to_syscall_ret(),
+    };
     let on = labelled(on);
     match to {
         Some(a) => azos_net::socket::socket_sendto(on, data, a) as i64,
@@ -2900,13 +2902,11 @@ fn send_datagram(on: azos_net::socket::Use, fd: u64, buf_ptr: u64, len: usize, t
 fn send_stream(
     fd: u64, buf_ptr: u64, total: usize, held: &mut dyn FnMut() -> bool, push: &mut dyn FnMut(&[u8], bool) -> i64,
 ) -> i64 {
-    use azos_sched::domain::{self, BounceCharge};
-    let owner = azos_sched::scheduler::current_domain().unwrap_or(domain::NONE);
-    let Some(_charge) = BounceCharge::new(owner, IO_BOUNCE) else {
-        return azos_abi::error::Status::NoMemory.to_syscall_ret();
+    let mut page = match IoBounce::for_caller() {
+        Ok(p) => p,
+        Err(s) => return s.to_syscall_ret(),
     };
-    let mut tmp = core::mem::MaybeUninit::<[u8; IO_BOUNCE]>::uninit();
-    let bounce = bounce_zeroed(&mut tmp, total.min(IO_BOUNCE));
+    let bounce = page.zeroed(total.min(IO_BOUNCE));
     let (mut at, mut done) = (buf_ptr, 0usize);
     while done < total {
         if done > 0 && !send_goes_on(fd, held) { break; }
@@ -2961,14 +2961,7 @@ fn send_goes_on(fd: u64, held: &mut dyn FnMut() -> bool) -> bool {
 /// `NODE_RECVFROM` both land on this one handler: one check covers both arms.
 pub fn sys_recv_syscall(fd: u64, buf_ptr: u64, len: u64, _flags: u64) -> i64 {
     if buf_ptr == 0 || len == 0 { return INVALID; }
-    // The poll runs from this frame, not from under the 4 KiB bounce buffer.
-    // Declared in this function, the buffer was part of this frame for the
-    // whole call, and `net_poll` → `tcp::handle_checked` →
-    // `send_segment_opts` → `ip::send_flags` below it, with a nested trap on
-    // top, ran past the 12 KiB a kernel task stack has above its guard page:
-    // every ring-3 e-stop boot ended in a kernel page fault.
-    //
-    // only when no net-poll task runs. When it does, it is the receive
+    // Only when no net-poll task runs. When it does, it is the receive
     // path's consumer (RX interrupt or its poll period), and a drain from
     // here would only queue a request on its pass (`azos_net::rx_owner`).
     if !azos_net::poller_running() {
@@ -3002,9 +2995,7 @@ pub(crate) fn after_effect(written: Result<(), azos_sched::UserError>) -> Result
     written.map_err(|_| azos_abi::error::Status::Fault.to_syscall_ret())
 }
 
-/// [`sys_recv_syscall`]'s copy, in a frame of its own so that the bounce
-/// buffer does not exist while `net_poll` runs. `inline(never)` is what makes
-/// that hold: inlined, the buffer is back in the caller's frame.
+/// [`sys_recv_syscall`]'s copy, through an [`IoBounce`] page taken after `net_poll` has run.
 #[inline(never)]
 fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     // validated BEFORE the destructive `socket_recv` — it dequeues
@@ -3013,8 +3004,12 @@ fn recv_bounced(fd: u64, buf_ptr: u64, count: usize) -> i64 {
     if let Err(e) = azos_sched::UserSlice::<u8>::new(buf_ptr, count).prepare_write() {
         return e.to_syscall_ret();
     }
-    let mut tmp = [0u8; 4096];
-    let (n, label) = azos_net::socket::socket_recv_labeled(fd as i32, &mut tmp[..count]);
+    let mut page = match IoBounce::for_caller() {
+        Ok(p) => p,
+        Err(s) => return s.to_syscall_ret(),
+    };
+    let tmp = page.zeroed(count);
+    let (n, label) = azos_net::socket::socket_recv_labeled(fd as i32, tmp);
     if n == SOCKET_REFUSED && azos_net::socket::socket_stream_ended(fd as i32) {
         return end_of_stream();
     }

@@ -1335,3 +1335,22 @@ fn random_ipv4_headers_never_panic() {
     assert!(delivered > 0, "no header without options was delivered: the generator proves nothing");
     crate::udp::unbind(sock as usize);
 }
+
+// `eth_frames` stays with the fuzzer: its setup binds UDP 68 and 123 for the life of the process.
+const FUZZ_DIR: &str = env!("CARGO_MANIFEST_DIR");
+
+#[test]
+fn the_checked_in_dhcp_dns_inputs_replay_clean() {
+    let _g = dhcp_begin();
+    assert!(azos_fuzz_replay::replay(FUZZ_DIR, "net", "dhcp_dns", crate::fuzz_entry::dhcp_dns) >= 4);
+    netcfg::reset();
+}
+
+#[test]
+fn a_bounded_run_over_dhcp_dns_never_panics() {
+    let _g = dhcp_begin();
+    azos_fuzz_replay::bounded(FUZZ_DIR, "net", "dhcp_dns", 4_000, |b| {
+        crate::fuzz_entry::dhcp_dns(b);
+        netcfg::reset();
+    });
+}

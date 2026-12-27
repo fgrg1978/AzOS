@@ -9,7 +9,7 @@ use sys::fs;
 use sys::targets::{Dir, File};
 use sys::{Cap, CapRef};
 
-use crate::record::{file_size, holds, numbered, ram_dir, room, write_rec, MAKE, RW};
+use crate::record::{file_size, holds, numbered, ram_dir, room, say, write_rec, MAKE, RW};
 
 pub fn run(t: &mut Tap) {
     let Some(dir) = ram_dir() else {
@@ -94,6 +94,7 @@ fn data(t: &mut Tap, dir: CapRef<'_, Dir>) {
             break;
         }
     }
+    say(b"files: full: statfs free ", &[free as i64, per as i64, taken as i64, files as i64, refusal as i64]);
     t.check(b"full: the write that does not fit is NoSpace", refusal == IoError::NoSpace.word(), refusal);
     t.check(b"full: the mount took no more than statfs said was free", taken > 0 && taken <= free, taken as isize);
     let mut whole = 0usize;

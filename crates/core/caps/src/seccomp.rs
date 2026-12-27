@@ -542,6 +542,8 @@ pub const IMAGE_PROFILES: &[ImageProfile] = &[
             // form of `check_entropy_read`, on the kernel-hosted
             // `entropy` endpoint).
             SYS_IPC_CALL,
+            // The file a child moves to it by a call, and the child is gone.
+            SYS_IPC_ACCEPT, SYS_IPC_REPLY,
             // `check_threads` and the FP-state checks (THREADS).
             SYS_THREAD_CREATE, SYS_IPC_REPLY_DELEGATE, SYS_THREAD_EXIT, SYS_FUTEX_WAIT, SYS_FUTEX_WAKE,
             // `check_mmap_prot` (security), `check_vdso_call_site`.

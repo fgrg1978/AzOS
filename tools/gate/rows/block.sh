@@ -338,6 +338,8 @@ host_job host_canary_row "block: capabilities outlive their disk canary" topolog
     a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out
 host_job host_canary_row "block: a dead disk's capability still counts canary" topology-tests endpoint-block-gen-unchecked-canary \
     a_partition_is_granted_by_its_guid_until_its_disk_is_taken_out
+host_job host_canary_row "ahci: a controller is published before its bind canary" drivers-tests ahci-up-before-bind-canary \
+    a_refused_controller_is_never_seen_by_the_interrupt_arm_and_is_dropped_by_its_bind
 host_job host_canary_row "ahci: only the first disk is asked canary" drivers-tests ahci-first-disk-only-canary \
     every_disk_of_the_hba_is_asked_for_the_boot_partition
 host_job host_canary_row "ahci: a stuck port's page is shared canary" drivers-tests ahci-shared-fis-page-canary \

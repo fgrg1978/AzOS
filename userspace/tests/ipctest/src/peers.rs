@@ -248,5 +248,9 @@ pub fn peer() -> Cap<Endpoint> {
     m.words[0] = PEER_MAGIC;
     let asked = ep_ref(root_endpoint()).is_some_and(|root| sys::ipc::call_msg(root, &mut m).is_ok());
     let given = if asked && m.n_caps == 1 { m.caps[0].handle as HandleWord } else { 0 };
-    Cap::from_raw(given).unwrap_or_else(|| sys::exit(EXIT_NO_PEER))
+    Cap::from_raw(given).unwrap_or_else(|| {
+        let why: &[u8] = if asked { b"[IPCTEST] child: root answered without a peer" } else { b"[IPCTEST] child: root refused the call for a peer" };
+        sys::println(why);
+        sys::exit(EXIT_NO_PEER)
+    })
 }

@@ -91,6 +91,23 @@ fn large_map_matches_its_model() {
     steps(&mut PageMap::full(pages).expect("memory for the map"), pages, 4000);
 }
 
+/// A map cleared in place is the new map of its size: no frame, no place past the first run, as many levels.
+#[test]
+fn a_map_cleared_in_place_is_a_new_one() {
+    let _g = setup();
+    let pages = 70 * RUN;
+    let mut map = PageMap::full(pages).expect("memory for the map");
+    assert!(map.set_frame(65 * RUN, 1 << 16));
+    let mut swapped = PageMap::new(0);
+    core::mem::swap(&mut map, &mut swapped);
+    map.clear_for(pages);
+    let fresh = PageMap::new(pages);
+    for i in [0, RUN, 64 * RUN, 65 * RUN, pages - 1] {
+        assert_eq!((map.frame(i), map.missing(i)), (fresh.frame(i), fresh.missing(i)), "page {i}");
+    }
+    assert_eq!(swapped.frame(65 * RUN), Some(1 << 16), "the frames went with the swap");
+}
+
 /// A map of a GiB of pages holds what is put in it, and takes memory for that only.
 #[test]
 fn sparse_map_spans_a_gib() {

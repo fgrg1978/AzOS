@@ -893,12 +893,26 @@ pub fn hold_settle_of(tid: u32) {
     SETTLES_HELD.store(tid, core::sync::atomic::Ordering::Release);
 }
 
+/// How many timed-out waits [`hold_settle_of`] held until their answer: a test that holds none did not run its race.
+#[cfg(feature = "ktest")]
+static SETTLE_HOLDS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(feature = "ktest")]
+pub fn settle_holds() -> u32 {
+    SETTLE_HOLDS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 #[cfg(feature = "ktest")]
 fn settle_held(caller_idx: usize, tid: u32, handle: u64) {
+    let mut held = false;
     while SETTLES_HELD.load(core::sync::atomic::Ordering::Acquire) == tid
         && azos_ipc::ep_queue::in_service_call(caller_idx).is_some_and(|(_, h)| h == handle)
     {
+        held = true;
         azos_sched::task_block(azos_sched::WaitReason::Timer(azos_time::now() + TIMER_FREQ / 1000));
+    }
+    if held {
+        SETTLE_HOLDS.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
 }
 

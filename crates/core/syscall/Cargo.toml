@@ -390,6 +390,8 @@ io-run-no-recheck-canary = []
 io-run-uncapped-canary = []
 udp-clamp-canary = []
 send-loop-no-recheck-canary = []
+io-bounce-unbilled-canary = []
+console-short-bounced-canary = []
 tcp-send-loop-no-preempt-canary = []
 # Gate canaries (trap-tests `work_word_tests`, `syscall_tests`): the return skips the exec hand-off / the freeze point.
 syscall-work-skip-exec-canary = []

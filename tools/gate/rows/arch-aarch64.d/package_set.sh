@@ -37,13 +37,14 @@ pkgset_judge() { # pkgset_judge <boot 2 log> <boot 3 log> <the row's mem_pages>:
     elif ! grep -aqF '[compmgr] start PKGHELLO.ELF' "$1"; then echo "the leader of the set did not start"
     elif ! grep -aqE '\[AUTORUN\] REFUSED: /fat/PKGPLUS.ELF .* matches no seccomp image profile' "$2"; then echo "bytes the package does not list were not refused"; fi
 }
-pkgset_row() { # pkgset_row <riscv64|aarch64>
+pkgset_row() { # pkgset_row <riscv64|aarch64|x86_64>
     local isa="$1" label="exec: package set picks its row ($1)" why="" work="$ROW_DIR/pkgset" kimg disk fifo log n path vol
     printf "  %-26s" "${label}..."
     mkdir -p "$work/tftp"
     kimg="$work/kernel"; disk="$work/disk.img"; fifo="$work/in.fifo"; log="$work/boot1.log"
     case "$isa" in
         riscv64) vol=$AZOS_OUT/build/disk-sh.img; kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$KERNEL" "$kimg" ;;
+        x86_64)  vol=$AZOS_OUT/build/disk-x86_64.img; x86_kbuild "CONFIG_PKG_VOLUME=y" "$kimg" ;;
         *)       vol=$AZOS_OUT/build/disk-aarch64-sh.img; a64_kbuild "qemu,CONFIG_PKG_VOLUME=y" && cp "$A64_IMG" "$kimg" ;;
     esac || { bad; echo "      the $isa kernel did not build"; return; }
     PKGUP_SELECT="CONFIG_PKG_VOLUME=y"
@@ -90,4 +91,10 @@ gate_rows_aarch64_package_set_picks_its_row() {
 # gate-slot: riscv64_pkg_outdated_and_upgrade 20
 gate_rows_riscv64_package_set_picks_its_row() {
     par "exec: package set picks its row (riscv64)" pkgset_row riscv64
+} # gate rows
+
+# gate-slot: x86_64_pkg_outdated_and_upgrade 20
+gate_rows_x86_64_package_set_picks_its_row() {
+# The x86_64 twin, on the microvm and the kernel of `x86_64: azpkg outdated and upgrade`: three boots.
+    par "exec: package set picks its row (x86_64)" pkgset_row x86_64
 } # gate rows

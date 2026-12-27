@@ -10,6 +10,7 @@ use crate::dma_pages::{alloc_mapped, in_runs, DmaPages, FRAME_PAGES};
 use azos_drvkit::Mmio;
 use azos_drv_api::block::{DeviceWait, IrqWatch, StallClock, SECTOR_SHIFT, SILENT_DISK, STALL_GAP_US, STALL_SAY_EVERY_US};
 use azos_drv_api::recovery::{Class, Latch, Recovery, Verdict};
+use alloc::vec::Vec;
 use azos_sync::kmutex::Mutex;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -728,9 +729,10 @@ enum After {
     Restart { link: bool },
 }
 
-/// Per-slot state behind [`Ahci::st`].
+/// Per-slot state behind [`Ahci::st`]. Every per-slot row is a heap row of `MAX_SLOTS`: an attach, which may run on a task
+/// after a rebind, does not carry them on its stack.
 struct Slots {
-    cmd: [Cmd; MAX_SLOTS],
+    cmd: Vec<Cmd>,
     /// Started, not yet issued.
     armed: u32,
     /// In the device: queued commands (`PxSACT`), and the one non-queued (`PxCI`, at most one bit).
@@ -738,10 +740,10 @@ struct Slots {
     single: u32,
     /// Finished, not yet reported by `reap`.
     done: u32,
-    status: [HwStatus; MAX_SLOTS],
+    status: Vec<HwStatus>,
     /// Tick an issued command is due, and the stall credit at issue.
-    deadline: [u64; MAX_SLOTS],
-    credit: [u64; MAX_SLOTS],
+    deadline: Vec<u64>,
+    credit: Vec<u64>,
     next_seq: u32,
     log: Option<LogRead>,
 }
@@ -764,6 +766,14 @@ impl Slots {
         self.single = 0;
         self.log = None;
     }
+}
+
+/// `MAX_SLOTS` of `v`, or `NoMemory`.
+fn slot_row<T: Clone>(v: T) -> Result<Vec<T>, (AhciError, Option<u8>)> {
+    let mut row = Vec::new();
+    row.try_reserve_exact(MAX_SLOTS).map_err(|_| (AhciError::NoMemory, None))?;
+    row.resize(MAX_SLOTS, v);
+    Ok(row)
 }
 
 /// The ports after `port`.
@@ -817,11 +827,11 @@ pub struct Ahci<R: Mmio> {
     /// The runs of command tables past the first: physical and bus address, and bytes.
     ct_runs: [(u64, u64, usize); CT_PAGES],
     ct_runs_n: usize,
-    ct_va: [usize; MAX_SLOTS],
-    ct_bus: [u64; MAX_SLOTS],
-    bounce_va: [usize; MAX_SLOTS],
-    bounce_pa: [u64; MAX_SLOTS],
-    bounce_bus: [u64; MAX_SLOTS],
+    ct_va: Vec<usize>,
+    ct_bus: Vec<u64>,
+    bounce_va: Vec<usize>,
+    bounce_pa: Vec<u64>,
+    bounce_bus: Vec<u64>,
     /// Issue and completion state. Never held across the device wait.
     st: Mutex<Slots>,
     /// Slots claimed (`claim` sets, `release` clears).
@@ -950,6 +960,9 @@ impl<R: Mmio> Ahci<R> {
         if abar_len < PORT_BASE as u64 {
             return Err((AhciError::RegistersOutsideBar, None));
         }
+        // Before the HBA is touched: a refusal leaves it as it was.
+        let (ct_va, ct_bus, bounce_va, bounce_pa, bounce_bus) = (slot_row(0)?, slot_row(0)?, slot_row(0)?, slot_row(0)?, slot_row(0)?);
+        let (cmd, status, deadline, credit) = (slot_row(NO_CMD)?, slot_row(HwStatus::Ok)?, slot_row(0)?, slot_row(0)?);
         // `GHC.AE`: AHCI mode, not the legacy register set.
         r.write32(REG_GHC, r.read32(REG_GHC) | GHC_AE);
         bios_handoff(&r, &b).map_err(|e| (e, None))?;
@@ -1028,20 +1041,20 @@ impl<R: Mmio> Ahci<R> {
             cl_bus,
             ct_runs: [(0, 0, 0); CT_PAGES],
             ct_runs_n: 0,
-            ct_va: [0; MAX_SLOTS],
-            ct_bus: [0; MAX_SLOTS],
-            bounce_va: [0; MAX_SLOTS],
-            bounce_pa: [0; MAX_SLOTS],
-            bounce_bus: [0; MAX_SLOTS],
+            ct_va,
+            ct_bus,
+            bounce_va,
+            bounce_pa,
+            bounce_bus,
             st: Mutex::new(Slots {
-                cmd: [NO_CMD; MAX_SLOTS],
+                cmd,
                 armed: 0,
                 queued: 0,
                 single: 0,
                 done: 0,
-                status: [HwStatus::Ok; MAX_SLOTS],
-                deadline: [0; MAX_SLOTS],
-                credit: [0; MAX_SLOTS],
+                status,
+                deadline,
+                credit,
                 next_seq: 0,
                 log: None,
             }),
@@ -1222,6 +1235,7 @@ impl<R: Mmio> Ahci<R> {
     /// Failed bring-up: stop the port and HBA DMA, then free pages only if both stops completed.
     fn teardown(&self) {
         let p = self.port_regs();
+        p.wr(P_IE, 0);
         let stopped = p.stop(&self.b);
         self.r.write32(REG_GHC, GHC_AE | GHC_HR);
         let reset = wait_for(self.b.reset_us, || self.r.read32(REG_GHC) & GHC_HR == 0);
@@ -2209,9 +2223,81 @@ impl<R: Mmio> Ahci<R> {
 
 // `cfg(feature = "ahci")`: the host test builds its own `Ahci` over a model.
 
-/// The one controller. Written once by [`attach`], read by the interrupt arm.
+/// The cell of the one controller: it holds a controller from the start of its bind, and keeps it only if the bind took it.
+#[cfg(any(feature = "ahci", test))]
+pub(crate) struct Slot<T> {
+    cell: core::cell::UnsafeCell<core::mem::MaybeUninit<T>>,
+    full: AtomicBool,
+}
+
+// SAFETY: one writer at a time (the one whose `put` found the cell empty), readers only of a value they saw published after its
+// write; a value is shared between harts (`Sync`) and may be dropped on another one than wrote it (`Send`).
+#[cfg(any(feature = "ahci", test))]
+unsafe impl<T: Send + Sync> Sync for Slot<T> {}
+
+#[cfg(any(feature = "ahci", test))]
+impl<T> Slot<T> {
+    pub(crate) const fn new() -> Self {
+        Self { cell: core::cell::UnsafeCell::new(core::mem::MaybeUninit::uninit()), full: AtomicBool::new(false) }
+    }
+
+    /// Write `v` into the empty cell. A full one is never written over: `v` comes back.
+    pub(crate) fn put(&'static self, v: T) -> Result<&'static T, T> {
+        if self.full.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Err(v);
+        }
+        // SAFETY: the exchange made this the cell's only writer, and an empty cell has no reference into it left (`bind_published`).
+        let c: &'static T = unsafe { &mut *self.cell.get() }.write(v);
+        Ok(c)
+    }
+}
+
+/// The value in `slot` once `up` publishes it: what an interrupt arm reads.
+#[cfg(any(feature = "ahci", test))]
+pub(crate) fn published<T>(slot: &'static Slot<T>, up: &AtomicBool) -> Option<&'static T> {
+    // SAFETY: `up` is set only after `put` wrote a value that a bind took, and such a value is never dropped.
+    up.load(Ordering::Acquire).then(|| unsafe { (*slot.cell.get()).assume_init_ref() })
+}
+
+/// Put `v` in `slot` and offer it to `bind`; `up` publishes it only once `bind` took it. A refused one is torn down and dropped
+/// before this answers: it was never published, so no interrupt arm can be inside it, and nothing waits for one to leave.
+///
+/// # Safety
+/// The caller is the only writer of `up`, and `bind` keeps the reference only when it answers `true`.
+#[cfg(any(feature = "ahci", test))]
+pub(crate) unsafe fn bind_published<T>(
+    slot: &'static Slot<T>,
+    up: &AtomicBool,
+    v: T,
+    bind: impl FnOnce(&'static T) -> bool,
+    teardown: impl Fn(&T),
+) -> bool {
+    let c = match slot.put(v) {
+        Ok(c) => c,
+        Err(v) => {
+            teardown(&v);
+            return false;
+        }
+    };
+    // Canary `ahci-up-before-bind-canary`: published while the bind may still refuse it, so an arm can hold what is dropped.
+    if cfg!(feature = "ahci-up-before-bind-canary") {
+        up.store(true, Ordering::Release);
+    }
+    if bind(c) {
+        up.store(true, Ordering::Release);
+        return true;
+    }
+    up.store(false, Ordering::Release);
+    teardown(c);
+    // SAFETY: `put` wrote it and this call is its writer; it was never published and `bind` refused it, so no reference is left.
+    unsafe { (*slot.cell.get()).assume_init_drop() };
+    slot.full.store(false, Ordering::Release);
+    false
+}
+
+/// The one controller, written by [`attach`], read by the interrupt arm.
 #[cfg(feature = "ahci")]
-static mut CONTROLLER: core::mem::MaybeUninit<Ahci<azos_drvkit::Window>> = core::mem::MaybeUninit::uninit();
+static CONTROLLER: Slot<Ahci<azos_drvkit::Window>> = Slot::new();
 #[cfg(feature = "ahci")]
 static CLAIMED: AtomicBool = AtomicBool::new(false);
 #[cfg(feature = "ahci")]
@@ -2276,16 +2362,15 @@ pub unsafe fn attach(abar: usize, abar_len: u64, dma_mask: u64, requester_id: Op
     let done = match up {
         Ok(mut a) => {
             a.function = requester_id;
-            // SAFETY: `CLAIMED` makes this the only write, and `UP` is published after it. Every reader checks `UP` first.
-            let c: &'static Ahci<azos_drvkit::Window> = unsafe { (*(&raw mut CONTROLLER)).write(a) };
-            UP.store(true, Ordering::Release);
-            let dev = crate::queue::Bound::Ahci(c);
-            let used = if boot { crate::queue::bind(dev).is_ok() } else { crate::blkdev::data_disk(dev) };
-            if used {
+            let bind = |c: &'static Ahci<azos_drvkit::Window>| {
+                let dev = crate::queue::Bound::Ahci(c);
+                if boot { crate::queue::bind(dev).is_ok() } else { crate::blkdev::data_disk(dev) }
+            };
+            // SAFETY: `CLAIMED` makes this the only writer of `CONTROLLER` and `UP`. `queue::bind` and `data_disk` keep the
+            // device only when they answer that they took it.
+            if unsafe { bind_published(&CONTROLLER, &UP, a, bind, |c: &Ahci<azos_drvkit::Window>| c.teardown()) } {
                 return Ok(());
             }
-            UP.store(false, Ordering::Release);
-            c.teardown();
             Err(AhciError::Taken)
         }
         Err(e) => Err(e),
@@ -2297,11 +2382,7 @@ pub unsafe fn attach(abar: usize, abar_len: u64, dma_mask: u64, requester_id: Op
 
 #[cfg(feature = "ahci")]
 fn controller() -> Option<&'static Ahci<azos_drvkit::Window>> {
-    if !UP.load(Ordering::Acquire) {
-        return None;
-    }
-    // SAFETY: `UP` is set after `CONTROLLER` was written, and it is never written again.
-    Some(unsafe { (*(&raw const CONTROLLER)).assume_init_ref() })
+    published(&CONTROLLER, &UP)
 }
 
 /// `true` once a disk is up and `blkdev` routes block I/O here.

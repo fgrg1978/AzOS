@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unchecked arithmetic sites in ring-0 parsers (tools/lint/overflow_policy_lint.py): path, TAB, count. It only goes down.
+crates/net/stack/src/arp.rs	1
+crates/net/stack/src/checksum.rs	22
+crates/net/stack/src/dhcp.rs	43
+crates/net/stack/src/dns.rs	60
+crates/net/stack/src/estop_tap.rs	1
+crates/net/stack/src/ethernet.rs	1
+crates/net/stack/src/filter.rs	24
+crates/net/stack/src/igmp.rs	2
+crates/net/stack/src/ip.rs	38
+crates/net/stack/src/ipv6.rs	47
+crates/net/stack/src/lib.rs	6
+crates/net/stack/src/nat.rs	52
+crates/net/stack/src/nic_queue.rs	5
+crates/net/stack/src/ntp.rs	21
+crates/net/stack/src/rx_filter.rs	1
+crates/net/stack/src/socket.rs	15
+crates/net/stack/src/tcp.rs	174
+crates/net/stack/src/tcp/cookie.rs	3
+crates/net/stack/src/tcp/heap_fit.rs	2
+crates/net/stack/src/tcp/index.rs	17
+crates/net/stack/src/tcp/peer_tag.rs	1
+crates/net/stack/src/tcp/slot.rs	2
+crates/net/stack/src/udp.rs	9

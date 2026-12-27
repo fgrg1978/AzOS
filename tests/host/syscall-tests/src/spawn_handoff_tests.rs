@@ -32,6 +32,13 @@ const CHILD: u32 = 6703;
 /// The job id the server stamps.
 const BADGE: u32 = 7;
 
+#[test]
+fn a_plan_carries_no_move_list_on_the_spawn_s_stack() {
+    let p = plan(SHELL, &[]).ok().expect("an empty list plans");
+    assert!(core::mem::size_of_val(&p) <= 128, "a plan is {} bytes on the syscall frame", core::mem::size_of_val(&p));
+    assert_eq!(p.moving.len(), azos_limits::SPAWN_MOVES_MAX, "room for every move");
+}
+
 fn hand(from: u32, to: u32, h: CapHandle) -> Result<CapHandle, Status> {
     let p = plan(from, &[entry(from, h, false)])?;
     p.moving[0].transfer(from, to).map_err(|_| Status::CapPerms)

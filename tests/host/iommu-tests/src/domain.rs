@@ -193,6 +193,19 @@ fn table_full_and_bad_ranges_are_reported() {
 }
 
 #[test]
+fn a_domain_s_records_are_not_carried_on_the_stack_it_is_built_on() {
+    let one = core::mem::size_of::<IoDomain<1>>();
+    assert_eq!(core::mem::size_of::<IoDomain<1024>>(), one, "records inline: a ring-3 driver's first map overflows its stack");
+    assert!(one <= 512, "a domain is {one} bytes");
+    let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
+    let mut d: IoDomain<64> = domain(unit, mem);
+    for i in 0..64u64 {
+        d.map(0x8000_0000 + i * 0x1000, 8, Direction::ToDevice).unwrap();
+    }
+    assert_eq!(d.map(0x8010_0000, 8, Direction::ToDevice), Err(DmaError::TableFull), "N records, no more");
+}
+
+#[test]
 fn an_address_the_table_cannot_cover_is_refused_and_leaves_no_entry() {
     let (mem, unit) = (TestMem::leak(), FakeUnit::leak(PtKind::RiscvSv, 3));
     let mut d: IoDomain<1> = domain(unit, mem);

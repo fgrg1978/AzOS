@@ -8,7 +8,7 @@ mod pm;
 use core::cell::Cell;
 use core::fmt;
 use core::panic::Location;
-use pm::{halt_entry, head, reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
+use pm::{halt_entry, head, overflow_line, reset_line, tail, OverflowNote, NO_SLOT, OVERFLOW, WITHHELD};
 
 /// Counts its Display calls: a Display that waits on a lock a parked CPU holds would hang the reset path there.
 struct Recorder<'a>(&'a Cell<u32>);
@@ -174,6 +174,30 @@ fn overflow_line_cut_to_buffer() {
         let cut = line_of(&note, 0, room);
         assert!(cut.len() <= room);
         assert!(full.starts_with(&cut), "{cut:?} is not a prefix of {full:?}");
+    }
+}
+
+fn said(tid: u32, name: &str, slot: usize, room: usize) -> String {
+    let mut buf = vec![0u8; room];
+    let n = overflow_line(&mut buf, tid, name, slot, 0xffff_ffff_8021_c841, 0xffff_807f_c2bd_ff10);
+    String::from_utf8(buf[..n].to_vec()).unwrap()
+}
+
+/// Canary: a line without the task, or with the slot's words swapped, fails here.
+#[test]
+fn overflow_line_names_the_task() {
+    assert_eq!(said(25, "compmgr", 37, 160),
+               "kernel stack overflow: task 25 'compmgr', stack slot 37, pc 0xffffffff8021c841, sp 0xffff807fc2bdff10");
+    assert_eq!(said(0, "<none>", NO_SLOT, 160),
+               "kernel stack overflow: task 0 '<none>', no stack slot, pc 0xffffffff8021c841, sp 0xffff807fc2bdff10");
+}
+
+#[test]
+fn overflow_line_cut_keeps_its_start() {
+    let full = said(u32::MAX, "a-task-name-of-24-bytes!", usize::MAX - 1, 256);
+    for room in 0..full.len() {
+        let cut = said(u32::MAX, "a-task-name-of-24-bytes!", usize::MAX - 1, room);
+        assert!(cut.len() <= room && full.starts_with(&cut), "{cut:?}");
     }
 }
 

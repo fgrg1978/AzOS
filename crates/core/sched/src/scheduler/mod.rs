@@ -71,8 +71,8 @@ pub use runnable::{canary_runnable_lost_leave, domain_runnable};
 #[cfg(any(feature = "ktest", feature = "ipc-census"))]
 pub use runnable::domain_runnable_drift;
 mod psi_hooks;
-use psi_hooks::{psi_ready, psi_reset, psi_switched, psi_unready};
-pub use psi_hooks::{canary_psi_lost_unready, cpu_pressure_at, cpu_pressure_parts};
+use psi_hooks::{psi_ready, psi_switched, psi_unready};
+pub use psi_hooks::{canary_psi_lost_unready, cpu_pressure_at, cpu_pressure_parts, new_domain};
 pub use band::{bound_band_tasks, canary_bound_band_drift};
 #[cfg(any(feature = "ktest", feature = "ipc-census"))]
 pub use band::bound_band_drift;

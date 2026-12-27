@@ -106,6 +106,8 @@ pub enum ParseError {
     Version,
     /// Signaling, Management, or another type this codec skips.
     Type,
+    /// A timestamp whose nanoseconds field is a second or more (IEEE 1588-2019 5.3.3).
+    Field,
 }
 
 #[cfg(test)]
@@ -116,11 +118,14 @@ fn put_ts(out: &mut [u8], ns: i128) {
     out[6..10].copy_from_slice(&n.to_be_bytes());
 }
 
-fn get_ts(b: &[u8]) -> i128 {
+fn get_ts(b: &[u8]) -> Result<i128, ParseError> {
     let mut s = [0u8; 8];
     s[2..8].copy_from_slice(&b[0..6]);
     let n = u32::from_be_bytes([b[6], b[7], b[8], b[9]]);
-    u64::from_be_bytes(s) as i128 * 1_000_000_000 + n as i128
+    if n >= 1_000_000_000 && !cfg!(feature = "ptp-nanos-unchecked-canary") {
+        return Err(ParseError::Field);
+    }
+    Ok(u64::from_be_bytes(s) as i128 * 1_000_000_000 + n as i128)
 }
 
 fn put_port(out: &mut [u8], p: PortId) {
@@ -210,11 +215,11 @@ pub fn parse(b: &[u8]) -> Result<(Header, Body), ParseError> {
     let body = match h.msg_type {
         mt::SYNC => {
             need(44)?;
-            Body::Sync { origin: get_ts(&b[34..44]) }
+            Body::Sync { origin: get_ts(&b[34..44])? }
         }
         mt::FOLLOW_UP => {
             need(44)?;
-            Body::FollowUp { precise_origin: get_ts(&b[34..44]) }
+            Body::FollowUp { precise_origin: get_ts(&b[34..44])? }
         }
         mt::DELAY_REQ => {
             need(44)?;
@@ -222,7 +227,7 @@ pub fn parse(b: &[u8]) -> Result<(Header, Body), ParseError> {
         }
         mt::DELAY_RESP => {
             need(54)?;
-            Body::DelayResp { receive: get_ts(&b[34..44]), requesting: get_port(&b[44..54]) }
+            Body::DelayResp { receive: get_ts(&b[34..44])?, requesting: get_port(&b[44..54]) }
         }
         mt::ANNOUNCE => {
             need(64)?;

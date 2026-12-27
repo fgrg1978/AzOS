@@ -126,6 +126,7 @@ lint	duplication_lint.py	placed	-
 lint	table_shape_lint.py	placed	-
 lint	forbid_unsafe_lint.py	placed	-
 lint	parser_shared_state_lint.py	placed	-
+lint	overflow_policy_lint.py	placed	-
 lint	forbid_unsafe.tsv	placed	-
 lint	test_names.py	placed	-
 lint	vdso_entry_lint.py	placed	-

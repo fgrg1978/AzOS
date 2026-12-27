@@ -129,6 +129,12 @@ pub(crate) fn publish_partitions() {
 /// Why this start has no volume, and whether it is latched for that.
 static NO_VOLUME: azos_sync::SpinLock<Option<(azos_actuation::logger::NoVolume, bool)>> = azos_sync::SpinLock::new(None);
 
+/// This start holds the outputs that move things because its disk mounts no volume.
+#[cfg(all(feature = "ktest", feature = "use-robot"))]
+pub(crate) fn latched_for_no_volume() -> bool {
+    NO_VOLUME.lock().is_some_and(|(_, latched)| latched)
+}
+
 /// The boot has no volume to replay the recorder from.
 pub(crate) fn start_without_recorder(why: azos_actuation::logger::NoVolume) {
     #[cfg(feature = "tpm")]

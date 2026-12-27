@@ -117,3 +117,17 @@ pub fn ram_dir() -> Option<CapRef<'static, Dir>> {
 pub fn fat_dir() -> Option<CapRef<'static, Dir>> {
     granted(FAT32)
 }
+
+/// One line of the numbers a check decided on, for the log: `[NTEST] note <what>a b c`.
+pub fn say(what: &[u8], numbers: &[i64]) {
+    let mut l = ntest::Line::new();
+    l.put(b"[NTEST] note ");
+    l.put(what);
+    for (i, &n) in numbers.iter().enumerate() {
+        if i > 0 {
+            l.put(b" ");
+        }
+        l.int(n);
+    }
+    l.end();
+}

@@ -5,6 +5,8 @@
 //! No lock is held across a device wait. Two steps of a kind do not overlap (`PoolError::Busy`, retry on `Locked::step_end`). A bad tag is tamper only while `Pool::swap_in_current` still holds that segment. The pool lock is never held across the device. The swap lock is not re-entrant. A storm is refused on a real-time hart: the block layer's check would stop the machine. A segment holding a pinned Domain's page is never written.
 //! An elastic area grows by `GROW_SLOTS`, device first with no lock held, then the pool's slot count. `swap_in` never grows (it may hold the filesystem's locks). `swap_trim` returns the free tail after `SHRINK_POLLS` idle passes, slots first. One `Rule::SwapOut` record per storm. A storm that wrote nothing is a `Refuse`.
 
+use alloc::boxed::Box;
+use alloc::vec::Vec;
 use azos_crypto::aes::Aes128;
 use azos_crypto::ct::{ct_eq, secure_zero};
 use azos_crypto::hkdf::hmac_sha256;
@@ -281,10 +283,11 @@ pub struct Swap<'d, const SW: usize, const SEG: usize> {
     enc: Aes128,
     mac: [u8; 32],
     nonce: u64,
-    recs: [Rec; SW],
+    /// `SW` of them, and of `trimming`, on the heap: the boot attaches on its own stack, which `SW` records would overflow.
+    recs: Box<[Rec]>,
     stats: Stats,
     /// Discards in flight per slot, which a swap-in does not wait for. A storm that picks such a slot asks again later.
-    trimming: [u8; SW],
+    trimming: Box<[u8]>,
     /// One resize at a time. The medium's size is not a thing two steps may change.
     resizing: bool,
     /// Steps that may still touch the medium: begun with `enter`, ended with `leave`.
@@ -309,6 +312,13 @@ impl<const SW: usize, const SEG: usize> Drop for Swap<'_, SW, SEG> {
     }
 }
 
+fn filled<T: Clone>(n: usize, with: T) -> Option<Box<[T]>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, with);
+    Some(v.into_boxed_slice())
+}
+
 const fn sector_of<const SEG: usize>(slot: usize) -> u64 {
     (slot * (SEG / SECTOR)) as u64
 }
@@ -321,9 +331,11 @@ pub const fn slots_for(area_sectors: u64, seg: usize, max: usize) -> usize {
 impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
     const GEOMETRY: () = assert!(SEG % SECTOR == 0 && SEG != 0, "swap: a segment is whole sectors");
 
-    /// The caller wipes its copy of `key`.
-    pub fn new(dev: &'d dyn SwapDev, policy: Policy, key: &[u8; 32]) -> Self {
+    /// The caller wipes its copy of `key`. `None`: no memory for the records.
+    pub fn new(dev: &'d dyn SwapDev, policy: Policy, key: &[u8; 32]) -> Option<Self> {
         let () = Self::GEOMETRY;
+        let recs = filled(SW, Rec { nonce: 0, tag: [0; TAG] })?;
+        let trimming = filled(SW, 0)?;
         let mut e = hmac_sha256(key, &[b"azos swap enc"]);
         let mac = hmac_sha256(key, &[b"azos swap mac"]);
         let mut k16 = [0u8; 16];
@@ -331,15 +343,15 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
         let enc = Aes128::new(&k16);
         secure_zero(&mut k16);
         secure_zero(&mut e);
-        Swap {
+        Some(Swap {
             dev,
             policy,
             enc,
             mac,
             nonce: 0,
-            recs: [Rec { nonce: 0, tag: [0; TAG] }; SW],
+            recs,
             stats: Stats::default(),
-            trimming: [0; SW],
+            trimming,
             resizing: false,
             inflight: 0,
             closing: false,
@@ -348,7 +360,7 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
             idle: 0,
             reader: None,
             reading: false,
-        }
+        })
     }
 
     /// The buffer [`swap_read`] reads into, of `SEG` bytes, for as long as the area is attached; `None` takes it back.
@@ -415,8 +427,8 @@ impl<'d, const SW: usize, const SEG: usize> Swap<'d, SW, SEG> {
             secure_zero(&mut e);
         }
         self.nonce = 0;
-        self.recs = [Rec { nonce: 0, tag: [0; TAG] }; SW];
-        self.trimming = [0; SW];
+        self.recs.fill(Rec { nonce: 0, tag: [0; TAG] });
+        self.trimming.fill(0);
         self.idle = 0;
         self.closing = false;
         self.closed = false;

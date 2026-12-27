@@ -1186,7 +1186,7 @@ topo_set = $(1)/CAPS.TOM $(1)/CAPS.SIG $(1)/SCHED.TOM
 # $(2) turns on, as `--features` arguments: the kernel's features are the
 # configuration's with the selection applied (copy $(3)), as its build has them.
 # pkgd takes the features of the signed-file parser alone. Its trust key is selected separately.
-pkgd_parser_features := cap-refusal-canary|profile-actuation|effect-leases|effect-freshness|energy
+pkgd_parser_features := cap-refusal-canary|ipc-endpoint-canary|profile-actuation|effect-leases|effect-freshness|energy
 topo_features = $$(args=$$(python3 tools/build/kconfig_to_cargo.py $(if $(3),--select '$(2)' --out '$(3)') '$(1)') && \
 	resolved=$$($(CARGO) tree -q -p azos_kernel -e features -i azos_topology --prefix none $$args) && \
 	printf '%s\n' "$$resolved" | sed -n 's/^azos_topology feature "\(.*\)"$$/\1/p' | \

@@ -14,6 +14,8 @@ pub(crate) mod fp;
 pub(crate) mod ext;
 pub(crate) mod irq;
 pub(crate) mod resume;
+#[cfg(all(feature = "rvv", any(feature = "boot-selftests", feature = "rvv-isolation-probe")))]
+pub(crate) mod rvv_selftest;
 pub(crate) mod smp;
 pub(crate) mod trap;
 

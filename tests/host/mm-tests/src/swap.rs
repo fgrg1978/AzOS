@@ -71,6 +71,14 @@ type P = Pool<Heap, 256, 512, 4, 8, SEG, 0, SW, 8, 0>;
 type Tight = Pool<Heap, 256, 512, 2, 8, SEG, 0, SW, 8, 0>;
 type S<'d> = Swap<'d, SW, SEG>;
 
+/// The boot attaches the kernel's area on its own stack: a slot's records are not carried there.
+#[test]
+fn an_area_s_records_are_not_on_the_stack_that_attaches_it() {
+    let one = core::mem::size_of::<Swap<'static, 1, SEG>>();
+    assert_eq!(core::mem::size_of::<Swap<'static, 65_536, SEG>>(), one, "records inline");
+    assert!(one <= 2048, "an area is {one} bytes");
+}
+
 impl<T> Locked<T> for RefCell<T> {
     fn with<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
         f(&mut self.borrow_mut())
@@ -227,7 +235,7 @@ macro_rules! rig_impl {
             }
 
             fn swap(&self) -> RefCell<S<'d>> {
-                RefCell::new(Swap::new(self.disk, policy(), &SKEY))
+                RefCell::new(Swap::new(self.disk, policy(), &SKEY).expect("memory for the records"))
             }
 
             fn store(&self, owner: usize, obj: u64, pg: u64, seed: u32) {
@@ -694,7 +702,7 @@ impl Parkable for VanishingPool {
 fn a_segment_gone_at_the_copy_is_skipped_not_an_io_error() {
     let disk = Disk::new(SW);
     let heap = Heap::new();
-    let swap: RefCell<S<'_>> = RefCell::new(Swap::new(&disk, policy(), &SKEY));
+    let swap: RefCell<S<'_>> = RefCell::new(Swap::new(&disk, policy(), &SKEY).expect("memory for the records"));
     let pool = RefCell::new(VanishingPool { picked: false, aborts: 0 });
     let rec = swap_out_storm(&pool, &swap, &heap, false, 2, &|| false).unwrap();
     assert_eq!(rec.segments, 0, "{rec:?}");

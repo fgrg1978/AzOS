@@ -27,6 +27,7 @@ pub(crate) fn setup() {
 pub extern "C" fn azos_kstack_overflow(pc: usize, sp: usize, addr: usize) -> ! {
     use azos_arch::{Cpu, ARCH};
     let slot = azos_mm::kstack::slot_holding(sp + azos_mm::kstack::STRIDE / 2);
+    super::say_stack_overflow(slot, pc, sp);
     azos_recovery::panicmsg::OVERFLOW.note(ARCH.hart_id(), pc, sp, slot, addr);
     panic!("kernel stack overflow");
 }

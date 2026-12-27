@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
 
-# gate-slot: aarch64_kernel_boots_gicv2 10
+# gate-slot: host_cfg_row 45
 gate_rows_aarch64_kernel_boots_gicv2_arch_hal() {
 host_job mutant_row "uefi: PCI offset canary" pci-offset-ignored
 host_job mutant_row "uefi: PCI window guessed canary" pci-window-guessed
@@ -481,6 +481,44 @@ gate_rows_x86_64_kernel_simd_free_robot() {
     par "stack frames: aarch64" a64_stack_row "stack frames: aarch64" frames
     par "stack chain: aarch64" a64_stack_row "stack chain: aarch64" chain
     par "stack scrub: aarch64" a64_stack_row "stack scrub: aarch64" scrub
+} # gate rows
+
+# gate-slot: x86_64_machine_check_stops_records_halts 95
+gate_rows_preset_stack_rows() {
+    # The same frame and chain rows on the desktop and server presets of each ISA, the kernels with the largest
+    # Kconfig tables (256 mapping records a space, MM_REGIONS_PER_SPACE) and the most components starting at once. A
+    # development preset is built with LOCKDEP_Y, as the gate's desktop boots are, so the lock checker's own frames are
+    # in the chain; the chain keeps room for an interrupt's frame on top of the trap's. No row read these kernels when a
+    # spawn on the x86_64 desktop ran 25 KiB deep and its task stack overflowed in the lock checker.
+    preset_stack_row() { # preset_stack_row <label> <preset> <riscv64|aarch64|x86_64> <frames|chain>
+        local label="$1" preset="$2" isa="$3" cfg="${ROW_DIR:?}/preset.config" mlog="${ROW_DIR:?}/make.log" elf tf
+        local mk=(env AZOS_OUT="$AZOS_OUT" KCONFIG_CONFIG="$cfg" make -C "$REPO_ROOT")
+        if ! preset_cell_config "$preset" "$isa" "$cfg" "$mlog"; then
+            printf "  %-26s" "${label}..."; bad; echo "      $PRESET_WHY"; return
+        fi
+        if grep -qx 'CONFIG_BUILD_TYPE_DEV=y' "$cfg" && ! preset_cell_lines "$cfg" "$mlog" "CONFIG_LOCKDEP_Y=y"; then
+            printf "  %-26s" "${label}..."; bad; echo "      $PRESET_WHY"; return
+        fi
+        if ! "${mk[@]}" build </dev/null >>"$mlog" 2>&1 || ! elf="$("${mk[@]}" -s print-KERNEL_ELF)" || [ ! -f "$elf" ]; then
+            printf "  %-26s" "${label}..."; bad; echo "      make build of the $preset preset on $isa failed (log kept: $mlog)"; return
+        fi
+        par_ready
+        case "$isa" in riscv64) tf=288 ;; aarch64) tf=304 ;; *) tf=192 ;; esac
+        if [ "$4" = frames ]; then frame_row "$label" "$elf" 8192
+        else chain_row "$label" "$elf" "$cfg" "$tf" "$tf"; fi
+    }
+    par -s "stack frames: desktop riscv64" preset_stack_row "stack frames: desktop riscv64" desktop riscv64 frames
+    par -s "stack chain: desktop riscv64" preset_stack_row "stack chain: desktop riscv64" desktop riscv64 chain
+    par -s "stack frames: desktop aarch64" preset_stack_row "stack frames: desktop aarch64" desktop aarch64 frames
+    par -s "stack chain: desktop aarch64" preset_stack_row "stack chain: desktop aarch64" desktop aarch64 chain
+    par -s "stack frames: desktop x86_64" preset_stack_row "stack frames: desktop x86_64" desktop x86_64 frames
+    par -s "stack chain: desktop x86_64" preset_stack_row "stack chain: desktop x86_64" desktop x86_64 chain
+    par -s "stack frames: server riscv64" preset_stack_row "stack frames: server riscv64" server riscv64 frames
+    par -s "stack chain: server riscv64" preset_stack_row "stack chain: server riscv64" server riscv64 chain
+    par -s "stack frames: server aarch64" preset_stack_row "stack frames: server aarch64" server aarch64 frames
+    par -s "stack chain: server aarch64" preset_stack_row "stack chain: server aarch64" server aarch64 chain
+    par -s "stack frames: server x86_64" preset_stack_row "stack frames: server x86_64" server x86_64 frames
+    par -s "stack chain: server x86_64" preset_stack_row "stack chain: server x86_64" server x86_64 chain
 } # gate rows
 
 # gate-slot: x86_ktest_row_guardoff 150

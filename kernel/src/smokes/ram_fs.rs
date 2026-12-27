@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! canary `tmpfs-bound-canary`: a full entry table hands out slot 0 instead of refusing.
+//! canary `tmpfs-bound-canary`: a full entry table hands out its last slot, a filler of `ram_fs_bound_refuses`, instead of refusing.
 
 use azos_fs::{FsErr, ScratchFds, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY};
 
@@ -66,30 +66,41 @@ fn numbered(buf: &mut [u8; 64], dir: &[u8], i: usize) -> usize {
     n + 3
 }
 
+const FULL: &[u8] = b"/tmp/ktest-full";
+const FULL_SUB: &[u8] = b"/tmp/ktest-full/d";
+
+fn bound_refuses(room: usize) -> Result<(), &'static str> {
+    let mut buf = [0u8; 64];
+    for i in 0..room {
+        let n = numbered(&mut buf, FULL, i);
+        if !put(&buf[..n], b".") { return Err("a create below the bound was refused"); }
+    }
+    let n = numbered(&mut buf, FULL, room);
+    if put(&buf[..n], b".") { return Err("a create past the entry bound was not refused"); }
+    if azos_fs::vfs_mkdir(FULL_SUB) != Err(FsErr::NoSpace) { return Err("mkdir past the entry bound is not ENOSPC"); }
+    if azos_fs::vfs_stat(b"/tmp/ktest-full/f000").is_none() { return Err("a refusal evicted an entry"); }
+    if !put(b"/ktest-room", b".") || azos_fs::vfs_unlink(b"/ktest-room") != Ok(()) {
+        return Err("the root file system shares /tmp's bound");
+    }
+    Ok(())
+}
+
 azos_ktest::ktest_late! {
     fn ram_fs_bound_refuses() {
-        const DIR: &[u8] = b"/tmp/ktest-full";
-        if azos_fs::vfs_mkdir(DIR) != Ok(()) { return Err("mkdir of the test directory"); }
-        let room = azos_fs::vfs_statfs(b"/tmp").map_err(|_| "statfs /tmp")?.files_free as usize;
-        if room == 0 || room > 999 { return Err("an unexpected number of free entries"); }
+        if azos_fs::vfs_mkdir(FULL) != Ok(()) { return Err("mkdir of the test directory"); }
+        let room = azos_fs::vfs_statfs(b"/tmp").map_or(0, |s| s.files_free as usize);
+        let verdict = if (1..=999).contains(&room) { bound_refuses(room) } else { Err("an unexpected number of free entries") };
+        // Emptied after a failure too: a full /tmp would fail the tests that come later.
         let mut buf = [0u8; 64];
-        for i in 0..room {
-            let n = numbered(&mut buf, DIR, i);
-            if !put(&buf[..n], b".") { return Err("a create below the bound was refused"); }
+        let mut gone = 0;
+        for i in 0..=room.min(999) {
+            let n = numbered(&mut buf, FULL, i);
+            gone += usize::from(azos_fs::vfs_unlink(&buf[..n]) == Ok(()));
         }
-        let n = numbered(&mut buf, DIR, room);
-        if put(&buf[..n], b".") { return Err("a create past the entry bound was not refused"); }
-        if azos_fs::vfs_mkdir(b"/tmp/ktest-full/d") != Err(FsErr::NoSpace) {
-            return Err("mkdir past the entry bound is not ENOSPC");
-        }
-        if azos_fs::vfs_stat(b"/tmp/ktest-full/f000").is_none() { return Err("a refusal evicted an entry"); }
-        if !put(b"/ktest-room", b".") || azos_fs::vfs_unlink(b"/ktest-room") != Ok(()) {
-            return Err("the root file system shares /tmp's bound");
-        }
-        for i in 0..room {
-            let n = numbered(&mut buf, DIR, i);
-            azos_fs::vfs_unlink(&buf[..n]).map_err(|_| "unlink of a filler")?;
-        }
-        azos_fs::vfs_rmdir(DIR).map_err(|_| "rmdir of the test directory")
+        let _ = azos_fs::vfs_rmdir(FULL_SUB);
+        let emptied = azos_fs::vfs_rmdir(FULL).map_err(|_| "rmdir of the test directory");
+        verdict?;
+        if gone != room { return Err("unlink of a filler"); }
+        emptied
     }
 }

@@ -59,10 +59,32 @@ SCENARIOS = {
     "pinned-storm-canary": ("storm-ignore-locked-canary", "canary=reclaim-pin-storm", ("pinned-storm",)),
     "pinned-swap": ("", "canary=reclaim-pin-swap", ()),
     "pinned-swap-canary": ("swap-pinned-canary", "canary=reclaim-pin-swap", ("pinned-swap",)),
+    # Swap on the fixed extents of an azvol volume, a partition of the boot disk that the signed topology names. Its
+    # canary changes what the medium gives back: the tag refuses it.
+    "swap-volume": ("CONFIG_MM_SWAP_BACKEND_EXTENTS=y", "", ()),
+    "swap-volume-canary": ("CONFIG_MM_SWAP_BACKEND_EXTENTS=y", "canary=swap-read-flip", ("contents",)),
+    # The pressure service of the topology never starts (its image is deferred to a package), so the kernel ends the
+    # listed Domain itself once it stays critical past the deadline, and nothing else.
+    "last-resort": ("", "", ()),
+    "last-resort-canary": ("", "canary=last-resort-skip", ("last-resort",)),
+}
+
+SWAP_VOLUME_GUID = "7c1e6a52-0d1b-4e55-9b0f-3a4c8d2e6f90"
+SWAP_VOLUME_MIB = 32
+# Rows appended to the volume's signed topology, by scenario.
+TOPOLOGY_ROWS = {
+    "swap-volume": '\n[volume.swapvol]\npartition = "gpt:%s"\nmount = "/swap"\n\n[swap.swap1]\nvolume = "swapvol"\n' % SWAP_VOLUME_GUID,
+    "last-resort": (
+        '\n[task.PRESSD.ELF]\nclass = "soft_rt"\npriority = 10\nperiod_us = 100000\nruntime_us = 2000\nmem_pages = 64\n'
+        'mem = "locked"\ninstall = "deferred"\ncaps = [\n    { kind = "domain", target = "victim.MEMPRESS.ELF", perm = "rw" },\n]\n'
+        '\n[pressure_service]\ntask = "PRESSD.ELF"\ntrim_wait_ms = 500\nterminates = ["MEMPRESS.ELF"]\n'
+    ),
 }
 
 SEGMENT = 16 * 4096
 PROGRAM_ENDED = re.compile(r"\[compmgr\] exit MEMPRESS\.ELF")
+LAST_RESORT = re.compile(r"\[RECLAIM\] pressure service silent for \d+ ms while its list stayed critical: ended (\S+) \((\d+) tasks")
+LAST_RESORT_ENDED = re.compile(LAST_RESORT.pattern + r"|" + PROGRAM_ENDED.pattern)
 
 
 def lines_of(console):
@@ -126,8 +148,8 @@ def judge(console, ram_mib, swap_file):
     ls = lines_of(console)
     recs = decisions(ls)
     red = {}
-    if not has(ls, "[SWAP] file "):
-        red["attach"] = "swap never attached (no `[SWAP] file` line)"
+    if not has(ls, "[SWAP] file ") and not any(re.search(r"\[SWAP\] volume \S+: [1-9]\d* segment slots in fixed extents", line) for line in ls):
+        red["attach"] = "swap never attached (no `[SWAP] file` or `[SWAP] volume ... fixed extents` line)"
     page = number(ls, "[MEMPRESS] start", "page") or 4096
     past = number(ls, "past RAM PASS", "pages")
     if past is None or past * page <= ram_mib * 1024 * 1024:
@@ -195,6 +217,78 @@ def judge_kill_order(console):
     return None
 
 
+def told(console):
+    """Did the program hear its pressure: the boot got as far as the last resort's rule."""
+    return any(line.startswith("[MEMPRESS] event level=") for line in lines_of(console))
+
+
+def judge_last_resort(console):
+    """Why the kernel's last resort did not end the listed Domain, and it alone, or None."""
+    ls = lines_of(console)
+    if not told(console):
+        return "the program was never told its pressure: the boot did not get as far as the rule"
+    ended = [m.group(1) for m in (LAST_RESORT.search(line) for line in ls) if m]
+    if not ended:
+        return "no `[RECLAIM] pressure service silent ... ended` line"
+    if any(name != "MEMPRESS.ELF" for name in ended):
+        return "the last resort ended a Domain off the list: %s" % ", ".join(ended)
+    if not any(r == "last-resort" for r, *_ in decisions(ls)):
+        return "no `last-resort` decision record"
+    if has(ls, "[RECLAIM] OUT OF MEMORY"):
+        return "a Domain was ended for the machine's memory as well: %s" % next(line for line in ls if "[RECLAIM] OUT OF MEMORY" in line)
+    return None
+
+
+def topology_volume(repo, env, selection, isa, cfg, scenario, log):
+    """The boot medium of a topology scenario, as `make qemu QEMU_KEEP_VOLUME=1` boots it: the built system volume with the
+    rows of TOPOLOGY_ROWS in its signed topology, inside a GPT disk with the azvol volume the rows name. Why not, or None."""
+    rows = TOPOLOGY_ROWS[scenario.replace("-canary", "")]
+
+    def var(name):
+        r = subprocess.run(["make", "-s", "--no-print-directory", "-C", repo, "print-" + name, selection], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return r.stdout.strip() if r.returncode == 0 else ""
+
+    medium, volume = var("QEMU_MEDIUM"), var("QEMU_VOLUME")
+    if not medium or not volume or not os.path.isfile(medium):
+        return "make names no system volume to start from (QEMU_MEDIUM=%r)" % medium
+    work = log + ".topo"
+    os.makedirs(work, exist_ok=True)
+    fat = os.path.join(work, "system.img")
+    subprocess.run(["cp", medium, fat], check=True)
+    isa_var = {"riscv64": "RISCV64", "aarch64": "AARCH64", "x86_64": "X86_64"}[isa]
+    bind = ["make", "-C", repo, "topo-volume", "TOPO_IMAGE=" + fat, "TOPO_ISA=" + isa, "TOPO_KCONFIG_%s=%s" % (isa_var, cfg),
+            "TOPO_SELECT=" + selection.split("=", 1)[1]]
+    with open(log + ".topo.make", "wb") as out:
+        if subprocess.run(bind, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT).returncode:
+            return "make topo-volume failed; log kept: %s.topo.make" % log
+    tom = os.path.join(work, "CAPS.TOM")
+    sig = os.path.join(work, "CAPS.SIG")
+    if subprocess.run(["mcopy", "-n", "-o", "-i", fat, "::CAPS.TOM", tom]).returncode:
+        return "the volume holds no CAPS.TOM after make topo-volume"
+    with open(tom, "a") as f:
+        f.write(rows)
+    kconfig = os.path.join(env["AZOS_OUT"], "build", "topo", "vol-%s.kconfig" % isa)
+    sign = ["python3", os.path.join(repo, "tools/sign/gen_config_sig.py"), tom, "--kconfig", kconfig,
+            "--priv", os.path.join(repo, "tools/keys/test_priv.bin"), "--out", sig]
+    if subprocess.run(sign, stdout=subprocess.DEVNULL).returncode:
+        return "the topology with the scenario's rows could not be signed"
+    for name in (tom, sig):
+        if subprocess.run(["mcopy", "-o", "-i", fat, name, "::" + os.path.basename(name)]).returncode:
+            return "%s could not be put back on the volume" % os.path.basename(name)
+    if "[volume." not in rows:
+        subprocess.run(["cp", fat, volume], check=True)
+        return None
+    vol, empty = os.path.join(work, "swap.azvol"), os.path.join(work, "empty")
+    os.makedirs(empty, exist_ok=True)
+    make_vol = ["python3", os.path.join(repo, "tools/image/mkazvol.py"), "create", vol, "--size", "%dM" % SWAP_VOLUME_MIB, "--root", empty]
+    disk = ["python3", os.path.join(repo, "tools/image/make_parted_disk.py"), "--gpt", "--packages", SWAP_VOLUME_GUID, vol, fat, volume]
+    for step in (make_vol, disk):
+        if subprocess.run(step, stdout=subprocess.DEVNULL).returncode:
+            return "%s failed" % os.path.basename(step[1])
+    return None
+
+
 def compacted(console):
     """Did a pass of the compactor move pages and leave a whole block free, with the program's pages intact?"""
     if not has(lines_of(console), "[MEMPRESS] compaction PASS"):
@@ -203,10 +297,11 @@ def compacted(console):
     return bool(m and int(m[1]) and int(m[2]))
 
 
-def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED):
-    """`make qemu` until the console says `ended`, in a process group of its own. Its console."""
+def boot(repo, env, selection, cmdline, accel, log, limit, ended=PROGRAM_ENDED, keep=False):
+    """`make qemu` until the console says `ended`, in a process group of its own. Its console. `keep`: boot the volume
+    already at QEMU_VOLUME instead of a fresh copy of the built one."""
     # `qemu` builds first: the same selection, or it boots another kernel.
-    args = ["make", "-C", repo, "qemu", selection, "QEMU_ACCEL=%s" % accel]
+    args = ["make", "-C", repo, "qemu", selection, "QEMU_ACCEL=%s" % accel] + (["QEMU_KEEP_VOLUME=1"] if keep else [])
     if cmdline:
         args.append("QEMU_CMDLINE=%s" % cmdline)
     with open(log, "wb") as out:
@@ -260,7 +355,26 @@ def run(isa, scenario):
     accel = "tcg"
     if isa == "aarch64" and subprocess.run([os.path.join(repo, "tools/dev/qemu_hvf.sh")], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
         accel = "hvf"
-    console = boot(repo, env, selection, cmdline, accel, log, int(os.environ.get("RECLAIM_ROW_LIMIT", "900" if accel != "tcg" or isa != "x86_64" else "1800")))
+    topo = scenario.replace("-canary", "") in TOPOLOGY_ROWS
+    if topo:
+        why = topology_volume(repo, env, selection, isa, cfg, scenario, log)
+        subprocess.run(["rm", "-rf", log + ".topo"])
+        if why:
+            print("%s; log kept: %s" % (why, log))
+            return 1
+    ended = LAST_RESORT_ENDED if scenario.startswith("last-resort") else PROGRAM_ENDED
+    console = boot(repo, env, selection, cmdline, accel, log, int(os.environ.get("RECLAIM_ROW_LIMIT", "900" if accel != "tcg" or isa != "x86_64" else "1800")),
+                   ended, topo)
+    if scenario.startswith("last-resort"):
+        why = judge_last_resort(console)
+        if want_red and not told(console):
+            print("%s; log kept: %s" % (why, log))
+            return 1
+        if (why is None) == (not want_red):
+            print("ok: %s" % (why or "the listed Domain ended by the kernel, and no other"))
+            return 0
+        print("%s; log kept: %s" % (why or "a canary that should have gone red did not", log))
+        return 1
     if scenario.startswith(("pinned-", "kill-order")):
         which = scenario.replace("-canary", "")
         why = judge_kill_order(console) if which == "kill-order" else judge_pinned(which, console)
@@ -278,6 +392,9 @@ def run(isa, scenario):
             data = f.read()
         os.unlink(swap_out)
     red = judge(console, ram, data)
+    if scenario.startswith("swap-volume"):
+        # The extents are inside the azvol volume, among its own blocks: there is no file of segments to measure.
+        red.pop("at-rest", None)
     if scenario.startswith("compact") and not compacted(console):
         red["compacted"] = "no block cleared, or the pages scattered over the blocks did not read back"
     missing = [c for c in want_red if c not in red]
@@ -355,6 +472,23 @@ def self_test():
     kept, moved = "[MEMPRESS] compaction PASS held=9\n", "[RECLAIM] compaction cleared 1 block(s), 9 page(s) moved\n"
     if not compacted(moved + kept) or compacted(moved.replace("cleared 1", "cleared 0") + kept) or compacted(moved) or compacted(kept) or compacted(GOOD):
         fails.append("the compaction line is not read")
+    on_volume = GOOD.replace("[SWAP] file /fat/SWAP.AZS: 8 segment slots to start", "[SWAP] volume swapvol: 192 segment slots in fixed extents, encrypted")
+    expect("swap on a volume", [], on_volume)
+    expect("a volume with no slots", ["attach"], on_volume.replace("192 segment", "0 segment"))
+    ended = "[RECLAIM] pressure service silent for 3000 ms while its list stayed critical: ended MEMPRESS.ELF (1 tasks, stall 900 per mille)\n"
+    rec = "[DECISION] last-resort deny subject=7 n=900,0,1\n"
+    if judge_last_resort(GOOD + ended + rec):
+        fails.append("the listed Domain ended by the last resort did not pass")
+    if not judge_last_resort(GOOD + rec):
+        fails.append("no end line passed")
+    if not judge_last_resort(GOOD + ended):
+        fails.append("no last-resort record passed")
+    if not judge_last_resort(GOOD + ended.replace("MEMPRESS.ELF", "COMPMGR.ELF") + rec):
+        fails.append("a Domain off the list ended passed")
+    if not judge_last_resort(ended + rec):
+        fails.append("a boot that never told the program passed")
+    if not judge_last_resort(GOOD + ended + rec + "[RECLAIM] OUT OF MEMORY: ended tid 9 (1 tasks)\n"):
+        fails.append("a second end for the machine's memory passed")
     pin = "[MEMPRESS] contents of the partial fill PASS pages=9\n"
     if judge_pinned("pinned-storm", pin + "[DECISION] compress refuse subject=5 n=0,0,0\n"):
         fails.append("a refused storm did not pass")

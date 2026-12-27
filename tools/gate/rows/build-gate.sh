@@ -333,12 +333,23 @@ gate_rows_frame_row() {
         # x86_64 generic frame at 9,000 B.
         # LLVM inlines `mount_rows` and the opens into `install_azvol` (27 KB on
         # riscv64), so that name carries the mount's frame when it does.
+        # The energy model (`install_energy`, its DT reader `dt::from_dt`), the
+        # thermal zones (`thermal::install`), both from `init_scheduler`, and
+        # `wake_secondaries` (main.rs) run only under kernel_main too: no trap
+        # root reaches them on the x86_64 server kernel (28.8, 16.7, 12.7 and
+        # 8.3 KB frames there), nor the IOMMU bring-up `dma::hw::iommu_init`
+        # (34 KB), nor `parse_caps_with`, the body `parse_caps` now calls.
         if out="$(python3 "${REPO_ROOT}/tools/lint/stack_frames.py" "$2" --limit "$3" \
                 --boot-limit 65536 --boot kernel_main \
-                --boot azos_topology::parser::parse_caps \
+                --boot 'azos_topology::parser::parse_caps*' \
+                --boot 'kernel::boot::dma::hw::iommu_init::<*' \
                 --boot kernel::boot::topology::install_topology \
                 --boot kernel::boot::inspect::install_inspect \
                 --boot kernel::boot::azvol::install_azvol \
+                --boot kernel::boot::energy::install_energy \
+                --boot azos_energy::dt::from_dt \
+                --boot kernel::boot::thermal::install \
+                --boot '*::wake_secondaries' \
                 --boot 'azos_fs::azvol_mount::mount_rows::<kernel::boot::azvol::PartDev*' \
                 --boot '<azos_fs::azvol::volume::Volume<*kernel::boot::azvol::PartDev*>>::mount_inner*' 2>&1)"; then
             ok
@@ -370,13 +381,14 @@ gate_rows_frame_row() {
     # the deepest chain from the interrupt half. The handler
     # runs on the hart's own interrupt stack and only the frame lands on the
     # task's, so the reserve is gone. `irq: handlers on their own stack`
-    # below is the row that keeps that true.
-    chain_row() { # chain_row <label> <elf> <config-with-CONFIG_KERNEL_STACK_SIZE_KB> <trap frame bytes>
+    # below is the row that keeps that true. That frame is still the task's:
+    # the fifth argument keeps room for it.
+    chain_row() { # chain_row <label> <elf> <config-with-CONFIG_KERNEL_STACK_SIZE_KB> <trap frame bytes> [interrupt frame bytes]
         printf "  %-26s" "${1}..."
         local kb limit out
         kb="$(sed -n 's/^CONFIG_KERNEL_STACK_SIZE_KB=//p' "$3" 2>/dev/null)"
         if [ -z "$kb" ]; then bad; echo "      no CONFIG_KERNEL_STACK_SIZE_KB in $3"; return 1; fi
-        limit=$(( kb * 1024 - 4096 - $4 ))
+        limit=$(( kb * 1024 - 4096 - $4 - ${5:-0} ))
         if out="$(python3 "${REPO_ROOT}/tools/lint/stack_chain.py" "$2" --limit "$limit" --frames 8 2>&1)"; then
             ok; printf '%s\n' "$out" | sed -n 's/^WARNING/      WARNING/p'
         else

@@ -6,9 +6,9 @@
 // Read by the feature-gated spawns below only: unused in a default image.
 #[allow(unused_imports, reason = "features such as tlb-smoke and rtwd-window-smoke use the shared boot symbols")]
 use crate::*;
-#[cfg(any(feature = "boot-selftests", all(feature = "rvv", feature = "rvv-isolation-probe")))]
+#[cfg(feature = "boot-selftests")]
 mod selftest;
-#[cfg(any(feature = "boot-selftests", all(feature = "rvv", feature = "rvv-isolation-probe")))]
+#[cfg(feature = "boot-selftests")]
 pub(crate) use selftest::*;
 #[cfg(feature = "boot-selftests")]
 pub(crate) mod net_conformance;

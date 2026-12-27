@@ -311,7 +311,7 @@ pub(super) fn try_task_create_in_state(
             idx_for_tid(init.parent).map(task_domain).or(cfg!(feature = "domain-orphan-root-canary").then_some(crate::domain::NONE))
         };
         // The pressure cells are cleared before the poll can find the Domain: a look in between would take the old occupant's counters as where this one starts.
-        parent.and_then(|p| crate::domain::create_child_with(p, psi_reset))
+        parent.and_then(new_domain)
     };
     let mut refused_dom = None;
 

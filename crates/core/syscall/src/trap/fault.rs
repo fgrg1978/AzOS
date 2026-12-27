@@ -92,7 +92,7 @@ fn kill_user<S: FaultServices<F>, F: Frame>(frame: &F, note: ExitNote) -> ! {
         }
         S::crashdump(frame, note.code());
     }
-    S::kill(note.code())
+    S::end_task(note.code())
 }
 
 /// `set_panicked` first: every other CPU's timer then parks without feeding the watchdog.

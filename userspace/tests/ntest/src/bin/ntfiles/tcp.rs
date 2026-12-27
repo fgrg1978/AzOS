@@ -116,6 +116,7 @@ fn two_senders(t: &mut Tap) {
         }
     }
     let whole = WHOLE.load(Ordering::Acquire);
+    crate::record::say(b"tcp: two senders: whole, got a, got b, wrong ", &[i64::from(whole), i64::from(got[0]), i64::from(got[1]), wrong as i64]);
     t.check(b"tcp: both senders' bytes were taken", whole == 2, whole as isize);
     t.check(b"tcp: the peer gets both payloads whole and in order", got == [PAIR_BYTES; 2] && wrong == 0, wrong);
 }
@@ -174,6 +175,7 @@ fn short_send(t: &mut Tap) {
     }
     // SAFETY: this test mapped it, and no use of it is left.
     let _ = unsafe { sys::mem::unmap_anon(mem, LEN) };
+    crate::record::say(b"tcp: short send: first stop, sent, got, wrong ", &[stop.map_or_else(|e| e.word() as i64, |n| n as i64), sent as i64, got as i64, wrong as i64]);
     t.check(b"tcp: once the peer reads, every byte arrives once and in order", got == LEN && sent == LEN && wrong == 0, got as isize);
 }
 

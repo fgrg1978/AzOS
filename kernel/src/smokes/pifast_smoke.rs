@@ -149,17 +149,18 @@ fn run_phase(cap: u64, calls: usize, seq0: u64) -> Option<Vec<u64>> {
         block_until(deadline);
         let seq = seq0 + i as u64;
         let t0 = now();
-        let rc = if cfg!(feature = "pifast-desc-smoke") {
+        // The reply word comes back in the descriptor, or in the first output register.
+        let (rc, word) = if cfg!(feature = "pifast-desc-smoke") {
             let mut msg = MsgDesc { version: MSG_VERSION, n_words: 1, ..MsgDesc::default() };
             msg.words[0] = seq;
             let rc = dispatch(SYS_IPC_CALL, [cap, &mut msg as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
-            if rc == 0 { msg.words[0] as i64 } else { rc }
+            (rc, msg.words[0])
         } else {
-            dispatch(SYS_IPC_CALL, [cap, 0, seq, 0, 0, 0], &mut out)
+            (dispatch(SYS_IPC_CALL, [cap, 0, seq, 0, 0, 0], &mut out), out.regs[0])
         };
         let t1 = now();
-        if (rc, out.regs[0]) != (0, seq ^ 0x5A5A) {
-            kprintln!("[PIFAST] FAIL reply: call {} ended {} with {} (expected {})", seq, rc, out.regs[0], seq ^ 0x5A5A);
+        if (rc, word) != (0, seq ^ 0x5A5A) {
+            kprintln!("[PIFAST] FAIL reply: call {} ended {} with {} (expected {})", seq, rc, word, seq ^ 0x5A5A);
             return None;
         }
         lat.push(ticks_to_ns(t1.saturating_sub(t0)));

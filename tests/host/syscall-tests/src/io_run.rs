@@ -433,15 +433,27 @@ fn copy_answer_is_the_callers() {
     let both = |user: fn(UserError) -> i64| {
         [super::sys_file_read_as(s.cap, at, 8, 0, user), super::sys_file_write_as(s.cap, at, 8, 0, user)]
     };
-    let mut held = Vec::new();
-    while let Ok(p) = azos_mm::pmm::alloc_page() {
-        held.push(p);
-    }
-    let native = [super::sys_file_read_at(s.cap, at, 8, 0), super::sys_file_write_at(s.cap, at, 8, 0)];
-    let own = both(|_| OWN);
-    for p in held {
-        azos_mm::pmm::free_page(p);
-    }
+    // One frame is left for the call's own page, and none for the caller's: the copy is what fails.
+    let one_frame = |call: &dyn Fn() -> i64| {
+        let mut held = Vec::new();
+        while let Ok(p) = azos_mm::pmm::alloc_page() {
+            held.push(p);
+        }
+        azos_mm::pmm::free_page(held.pop().expect("a frame to leave"));
+        let answer = call();
+        for p in held {
+            azos_mm::pmm::free_page(p);
+        }
+        answer
+    };
+    let native = [
+        one_frame(&|| super::sys_file_read_at(s.cap, at, 8, 0)),
+        one_frame(&|| super::sys_file_write_at(s.cap, at, 8, 0)),
+    ];
+    let own = [
+        one_frame(&|| super::sys_file_read_as(s.cap, at, 8, 0, |_| OWN)),
+        one_frame(&|| super::sys_file_write_as(s.cap, at, 8, 0, |_| OWN)),
+    ];
     let owner = domain::create().unwrap();
     azos_sched::shim_bind_domain(s.tid, owner);
     domain::set_kmem_limit_kib(owner, 3);

@@ -230,6 +230,13 @@ impl PageMap {
         PageMap { first: Run::EMPTY, rest: Kid::Empty, levels: levels_for(pages) as u8, counts: [0; MARKS], installs: 0 }
     }
 
+    /// This map, empty, for `pages`. What it held drops with it, frames not freed: only for a map that holds none.
+    pub(super) fn clear_for(&mut self, pages: usize) {
+        const NONE: PageMap = PageMap::new(0);
+        *self = NONE;
+        self.levels = levels_for(pages) as u8;
+    }
+
     /// A map of `pages` with a place for each. `None`: no memory. No lock held.
     pub(super) fn full(pages: usize) -> Option<PageMap> {
         let mut map = PageMap::new(pages);

@@ -8,15 +8,105 @@ use crate::ct::{ct_eq, secure_zero};
 use crate::ed25519;
 use crate::hkdf;
 use crate::sha256::Sha256;
+use crate::sig::SigAlg;
 
 /// Bytes of every secret: an Ed25519 seed or a 256-bit symmetric key.
 pub const KEY_LEN: usize = 32;
 /// Bytes of a sealed block: 32 of data and a 16-byte tag.
 pub const SEALED_LEN: usize = KEY_LEN + 16;
 pub const NAME_LEN: usize = 16;
-pub const SIG_LEN: usize = ed25519::ED25519_SIGNATURE_SIZE;
 /// Most live handles a table holds (a handle names its slot in 8 bits).
 pub const SLOTS_MAX: usize = 255;
+
+/// What a key computes, by the id of the keys contract. A signing id is the [`SigAlg`] id.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u16)]
+pub enum Alg {
+    /// [`SigAlg::Ed25519`] from a 32-byte seed.
+    Ed25519 = 1,
+    /// [`siv_seal`] of 32-byte blocks: seals data, or wraps keys.
+    SivChaCha20HmacSha256 = 0x8001,
+    /// [`derive_child`].
+    HkdfSha256 = 0x8002,
+}
+
+/// Why an algorithm id is not one the keystore computes. No refused id is read as another algorithm.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AlgRefusal {
+    /// Id 0: a policy of the shape before keys named their algorithm.
+    Unnamed,
+    /// Another id: a scheme the keystore does not compute (reserved, such as ML-DSA-65, or unknown).
+    Unserved(u16),
+}
+
+impl Alg {
+    pub const SERVED: [Alg; 3] = [Alg::Ed25519, Alg::SivChaCha20HmacSha256, Alg::HkdfSha256];
+
+    pub const fn from_id(id: u16) -> Result<Alg, AlgRefusal> {
+        match id {
+            0 if cfg!(feature = "key-alg-unnamed-canary") => Ok(Alg::Ed25519),
+            0 => Err(AlgRefusal::Unnamed),
+            1 => Ok(Alg::Ed25519),
+            0x8001 => Ok(Alg::SivChaCha20HmacSha256),
+            0x8002 => Ok(Alg::HkdfSha256),
+            other => Err(AlgRefusal::Unserved(other)),
+        }
+    }
+
+    pub const fn id(self) -> u16 {
+        self as u16
+    }
+
+    /// Is this the algorithm of a key of `purpose`? Each purpose has one, so the purpose keeps two algorithms' keys apart in [`derive_persistent`].
+    pub const fn serves(self, purpose: u8) -> bool {
+        match self {
+            Alg::Ed25519 => purpose == purpose::SIGN,
+            Alg::SivChaCha20HmacSha256 => purpose == purpose::SEAL || purpose == purpose::WRAP,
+            Alg::HkdfSha256 => purpose == purpose::DERIVE,
+        }
+    }
+
+    pub const fn sig_alg(self) -> Option<SigAlg> {
+        match self {
+            Alg::Ed25519 => Some(SigAlg::Ed25519),
+            Alg::SivChaCha20HmacSha256 | Alg::HkdfSha256 => None,
+        }
+    }
+
+    /// Bytes of a signature; 0 for an algorithm that does not sign.
+    pub const fn sig_len(self) -> usize {
+        match self.sig_alg() {
+            Some(s) => s.sig_len(),
+            None => 0,
+        }
+    }
+
+    /// Bytes of a public key; 0 for a symmetric algorithm.
+    pub const fn public_len(self) -> usize {
+        match self.sig_alg() {
+            Some(s) => s.key_len(),
+            None => 0,
+        }
+    }
+}
+
+const fn most(sig: bool) -> usize {
+    let mut most = 0;
+    let mut i = 0;
+    while i < Alg::SERVED.len() {
+        let n = if sig { Alg::SERVED[i].sig_len() } else { Alg::SERVED[i].public_len() };
+        if n > most {
+            most = n;
+        }
+        i += 1;
+    }
+    most
+}
+
+/// Longest signature of a served algorithm.
+pub const SIG_MAX: usize = most(true);
+/// Longest public key of a served algorithm.
+pub const PUBLIC_MAX: usize = most(false);
 
 /// The purposes. A key has exactly one.
 pub mod purpose {
@@ -67,6 +157,8 @@ pub enum Backend {
     TpmNv = 2,
     /// Derived from a secret held in a file on a sealed volume.
     Volume = 3,
+    /// Held by a device that computes with it and gives it to nobody: no bytes here, no copy anywhere, nothing in its place when the device fails.
+    Device = 4,
 }
 
 /// The backends that derive, with a root each.
@@ -79,14 +171,15 @@ impl Backend {
             1 => Some(Backend::Boot),
             2 => Some(Backend::TpmNv),
             3 => Some(Backend::Volume),
+            4 => Some(Backend::Device),
             _ => None,
         }
     }
 
-    /// The index of the root a deriving backend reads; `None` for `Volatile`.
+    /// The index of the root a deriving backend reads; `None` for `Volatile` and `Device`.
     pub const fn root_index(self) -> Option<usize> {
         match self {
-            Backend::Volatile => None,
+            Backend::Volatile | Backend::Device => None,
             Backend::Boot => Some(0),
             Backend::TpmNv => Some(1),
             Backend::Volume => Some(2),
@@ -98,6 +191,8 @@ impl Backend {
 pub struct Policy {
     /// One of [`purpose`].
     pub purpose: u8,
+    /// One that [`Alg::serves`] the purpose.
+    pub alg: Alg,
     pub envelope: Envelope,
     pub backend: Backend,
     /// May leave the keystore, wrapped under a [`purpose::WRAP`] key.
@@ -109,8 +204,16 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// One purpose, and an algorithm of it.
     pub const fn purpose_ok(&self) -> bool {
-        self.purpose & purpose::ALL == self.purpose && self.purpose.count_ones() == 1
+        self.purpose & purpose::ALL == self.purpose && self.purpose.count_ones() == 1 && self.alg.serves(self.purpose)
+    }
+
+    /// What a device may hold: a signing key that never leaves it, wrapped or not.
+    pub const fn device_ok(&self) -> bool {
+        matches!(self.backend, Backend::Device)
+            && self.purpose == purpose::SIGN
+            && (!self.wrappable || cfg!(feature = "device-key-wrappable-canary"))
     }
 }
 
@@ -165,23 +268,59 @@ pub enum MakeError {
     Mismatch,
 }
 
-/// A copy of the secret, wiped on drop, and the policy it was admitted under.
+#[derive(Clone, Copy)]
+enum Held {
+    Bytes([u8; KEY_LEN]),
+    /// The public key is the one the device gave when the key was enrolled, so a device cannot change it later.
+    Device { store: u16, slot: u32, public: [u8; PUBLIC_MAX] },
+}
+
+impl Held {
+    const NONE: Held = Held::Bytes([0; KEY_LEN]);
+
+    fn forget(&mut self) {
+        if let Held::Bytes(b) = self {
+            secure_zero(b);
+        }
+        *self = Held::NONE;
+    }
+}
+
+/// Where an admitted key is: its bytes, or a device to ask. Never both.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place<'a> {
+    Bytes(&'a [u8; KEY_LEN]),
+    Device { store: u16, slot: u32 },
+}
+
+/// What admission answers: a copy of the secret, wiped on drop, or the device that holds it; and the policy it was admitted under.
 pub struct Admit {
-    secret: [u8; KEY_LEN],
+    held: Held,
     pub policy: Policy,
     pub expires_s: u64,
     pub handle: u32,
 }
 
 impl Admit {
-    pub fn secret(&self) -> &[u8; KEY_LEN] {
-        &self.secret
+    pub fn place(&self) -> Place<'_> {
+        match &self.held {
+            Held::Bytes(b) => Place::Bytes(b),
+            Held::Device { store, slot, .. } => Place::Device { store: *store, slot: *slot },
+        }
+    }
+
+    /// The bytes of a key the keystore holds. `None` for a device key: nobody reads those.
+    pub fn secret(&self) -> Option<&[u8; KEY_LEN]> {
+        match &self.held {
+            Held::Bytes(b) => Some(b),
+            Held::Device { .. } => None,
+        }
     }
 }
 
 impl Drop for Admit {
     fn drop(&mut self) {
-        secure_zero(&mut self.secret);
+        self.held.forget();
     }
 }
 
@@ -193,15 +332,22 @@ struct Slot {
     measurement: [u8; 32],
     policy: Policy,
     name: [u8; NAME_LEN],
-    secret: [u8; KEY_LEN],
+    held: Held,
     /// Second at which the handle expires; 0 never.
     expires_s: u64,
     uses: u32,
     expired: bool,
 }
 
-const POLICY_NONE: Policy =
-    Policy { purpose: 0, envelope: Envelope::Owner, backend: Backend::Volatile, wrappable: false, max_uses: 0, ttl_s: 0 };
+const POLICY_NONE: Policy = Policy {
+    purpose: 0,
+    alg: Alg::Ed25519,
+    envelope: Envelope::Owner,
+    backend: Backend::Volatile,
+    wrappable: false,
+    max_uses: 0,
+    ttl_s: 0,
+};
 
 impl Slot {
     const EMPTY: Slot = Slot {
@@ -210,7 +356,7 @@ impl Slot {
         measurement: [0; 32],
         policy: POLICY_NONE,
         name: [0; NAME_LEN],
-        secret: [0; KEY_LEN],
+        held: Held::NONE,
         expires_s: 0,
         uses: 0,
         expired: false,
@@ -222,7 +368,7 @@ impl Slot {
 
     /// The secret goes and the slot stays, so the next use still says expired to its owner and not-yours to anyone else.
     fn wipe(&mut self) {
-        secure_zero(&mut self.secret);
+        self.held.forget();
         self.expired = true;
     }
 
@@ -268,7 +414,7 @@ impl<const N: usize> Keystore<N> {
     fn sweep(&mut self, now_s: u64) {
         for s in self.slots.iter_mut() {
             if !s.is_free() && s.lapsed(now_s) {
-                secure_zero(&mut s.secret);
+                s.held.forget();
                 *s = Slot::EMPTY;
             }
         }
@@ -301,10 +447,38 @@ impl<const N: usize> Keystore<N> {
         self.insert_before(who, now_s, policy, name, secret, 0)
     }
 
-    /// Insert under an inherited absolute expiry (zero for an independent key).
+    /// Insert under an inherited absolute expiry (zero for an independent key). A device key has no bytes to give: [`Keystore::insert_device`].
     pub fn insert_before(
         &mut self, who: &Principal, now_s: u64, policy: Policy,
         name: &[u8; NAME_LEN], secret: &[u8; KEY_LEN], parent_expires: u64,
+    ) -> Result<u32, MakeError> {
+        if policy.backend == Backend::Device {
+            return Err(MakeError::BadPolicy);
+        }
+        let mut held = Held::Bytes(*secret);
+        let r = self.place(who, now_s, policy, name, &held, parent_expires);
+        held.forget();
+        r
+    }
+
+    /// Name the key `slot` of device `store`, whose public key `public` the device gave when it made the key. It is named, so it is the same key at every boot.
+    /// [`MakeError::BadPolicy`] unless [`Policy::device_ok`] and `public` has the length of the algorithm's keys.
+    pub fn insert_device(
+        &mut self, who: &Principal, now_s: u64, policy: Policy,
+        name: &[u8; NAME_LEN], store: u16, slot: u32, public: &[u8],
+    ) -> Result<u32, MakeError> {
+        let n = policy.alg.public_len();
+        if !policy.device_ok() || n == 0 || public.len() != n {
+            return Err(MakeError::BadPolicy);
+        }
+        let mut pinned = [0u8; PUBLIC_MAX];
+        pinned[..n].copy_from_slice(public);
+        self.place(who, now_s, policy, name, &Held::Device { store, slot, public: pinned }, 0)
+    }
+
+    fn place(
+        &mut self, who: &Principal, now_s: u64, policy: Policy,
+        name: &[u8; NAME_LEN], held: &Held, parent_expires: u64,
     ) -> Result<u32, MakeError> {
         if !policy.purpose_ok() {
             return Err(MakeError::BadPolicy);
@@ -335,7 +509,7 @@ impl<const N: usize> Keystore<N> {
             measurement: if policy.envelope == Envelope::Image { who.measurement } else { [0; 32] },
             policy,
             name: *name,
-            secret: *secret,
+            held: *held,
             expires_s: match (policy.ttl_s, parent_expires) {
                 (0, deadline) => deadline,
                 (ttl, 0) => now_s.saturating_add(u64::from(ttl)),
@@ -369,7 +543,7 @@ impl<const N: usize> Keystore<N> {
             }
             s.uses = s.uses.saturating_add(1);
         }
-        Ok(Admit { secret: s.secret, policy: s.policy, expires_s: s.expires_s, handle })
+        Ok(Admit { held: s.held, policy: s.policy, expires_s: s.expires_s, handle })
     }
 
     /// Seconds a live handle has left (0: it does not expire), so a child cannot outlive its parent. `None` when `admit` would not find the handle.
@@ -387,9 +561,76 @@ impl<const N: usize> Keystore<N> {
         if !self.slots[i].belongs_to(who) {
             return Err(Refusal::Refused(Reason::NotOwner));
         }
-        secure_zero(&mut self.slots[i].secret);
+        self.slots[i].held.forget();
         self.slots[i] = Slot::EMPTY;
         Ok(())
+    }
+}
+
+/// A store that holds keys and computes with them. Nothing in it gives a key out.
+pub trait KeyDevice {
+    /// The `store` its keys name.
+    fn id(&self) -> u16;
+    /// Sign `msg` with the key in `slot` into the start of `out`; the answer is the length.
+    fn sign(&self, slot: u32, msg: &[u8], out: &mut [u8; SIG_MAX]) -> Result<usize, DeviceFault>;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DeviceFault;
+
+/// Why a signing use of an admitted key gave nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UseError {
+    /// Not a signing key.
+    NotSigner,
+    /// No device of the key's store answers. Nothing else signs in its place.
+    NoDevice,
+    /// The device failed, or answered a length its algorithm does not have.
+    DeviceFault,
+    /// The device's signature does not verify under the key enrolled: it is not let out, since a faulty signature can reveal the key.
+    Unverified,
+}
+
+fn signer(adm: &Admit) -> Result<SigAlg, UseError> {
+    if adm.policy.purpose != purpose::SIGN {
+        return Err(UseError::NotSigner);
+    }
+    adm.policy.alg.sig_alg().ok_or(UseError::NotSigner)
+}
+
+/// The public key of an admitted signing key into the start of `out`; the answer is its length. A device key's is the one enrolled.
+pub fn public_of(adm: &Admit, out: &mut [u8; PUBLIC_MAX]) -> Result<usize, UseError> {
+    let alg = signer(adm)?;
+    let n = alg.key_len();
+    match (&adm.held, alg) {
+        (Held::Bytes(seed), SigAlg::Ed25519) => out[..n].copy_from_slice(&ed25519::public_from_seed(seed)),
+        (Held::Device { public, .. }, _) => out[..n].copy_from_slice(&public[..n]),
+    }
+    Ok(n)
+}
+
+/// Sign `msg` with an admitted key into the start of `out`; the answer is the length. A device key is signed by its device or not at all.
+pub fn sign_with(adm: &Admit, dev: Option<&dyn KeyDevice>, msg: &[u8], out: &mut [u8; SIG_MAX]) -> Result<usize, UseError> {
+    let alg = signer(adm)?;
+    let n = alg.sig_len();
+    match (&adm.held, alg) {
+        (Held::Bytes(seed), SigAlg::Ed25519) => {
+            out[..n].copy_from_slice(&ed25519::sign_message(seed, msg));
+            Ok(n)
+        }
+        (Held::Device { store, slot, public }, _) => {
+            let d = dev.filter(|d| d.id() == *store).ok_or(UseError::NoDevice)?;
+            let got = d.sign(*slot, msg, out);
+            let why = match got {
+                Ok(len) if len != n => UseError::DeviceFault,
+                Ok(_) if cfg!(feature = "device-signature-unverified-canary") => return Ok(n),
+                Ok(_) if alg.verify(&public[..alg.key_len()], msg, &out[..n]) => return Ok(n),
+                Ok(_) => UseError::Unverified,
+                Err(DeviceFault) => UseError::DeviceFault,
+            };
+            secure_zero(out);
+            Err(why)
+        }
     }
 }
 
@@ -417,14 +658,14 @@ impl RootKdf for [u8; KEY_LEN] {
 }
 
 /// `HKDF-SHA256(salt = ROOT_INFO, ikm = root, info = owner || purpose || envelope || image || name)`.
-/// The image is the measurement for an image-bound key and zeros otherwise. `None` if the root is all zeros or the policy is volatile.
+/// The image is the measurement for an image-bound key and zeros otherwise. `None` if the root is all zeros or the backend derives nothing (volatile, device).
 pub fn derive_persistent<R: RootKdf + ?Sized>(
     root: &R,
     who: &Principal,
     policy: &Policy,
     name: &[u8; NAME_LEN],
 ) -> Option<[u8; KEY_LEN]> {
-    if policy.backend == Backend::Volatile || !root.is_set() {
+    if policy.backend.root_index().is_none() || !root.is_set() {
         return None;
     }
     let mut info = [0u8; 8 + 1 + 1 + 32 + NAME_LEN];
@@ -563,7 +804,7 @@ pub fn public_key(seed: &[u8; KEY_LEN]) -> [u8; 32] {
     ed25519::public_from_seed(seed)
 }
 
-pub fn sign(seed: &[u8; KEY_LEN], msg: &[u8]) -> [u8; SIG_LEN] {
+pub fn sign(seed: &[u8; KEY_LEN], msg: &[u8]) -> [u8; SigAlg::Ed25519.sig_len()] {
     ed25519::sign_message(seed, msg)
 }
 
@@ -579,8 +820,12 @@ fn siv_keys(key: &[u8; KEY_LEN]) -> ([u8; KEY_LEN], [u8; KEY_LEN]) {
 
 /// Seal 32 bytes under `key`, bound to `aad`: ciphertext, then the 16-byte tag.
 pub fn siv_seal(key: &[u8; KEY_LEN], aad: u8, data: &[u8; KEY_LEN]) -> [u8; SEALED_LEN] {
+    siv_seal_bound(key, &[aad], data)
+}
+
+fn siv_seal_bound(key: &[u8; KEY_LEN], aad: &[u8], data: &[u8; KEY_LEN]) -> [u8; SEALED_LEN] {
     let (mut mac, mut enc) = siv_keys(key);
-    let t = hkdf::hmac_sha256(&mac, &[&[aad], data]);
+    let t = hkdf::hmac_sha256(&mac, &[aad, data]);
     let mut nonce = [0u8; chachapoly::NONCE_LEN];
     nonce.copy_from_slice(&t[..chachapoly::NONCE_LEN]);
     let mut body = *data;
@@ -598,13 +843,17 @@ pub fn siv_seal(key: &[u8; KEY_LEN], aad: u8, data: &[u8; KEY_LEN]) -> [u8; SEAL
 
 /// Open a [`siv_seal`] block. `None` for another key, another `aad`, or other bytes.
 pub fn siv_open(key: &[u8; KEY_LEN], aad: u8, sealed: &[u8; SEALED_LEN]) -> Option<[u8; KEY_LEN]> {
+    siv_open_bound(key, &[aad], sealed)
+}
+
+fn siv_open_bound(key: &[u8; KEY_LEN], aad: &[u8], sealed: &[u8; SEALED_LEN]) -> Option<[u8; KEY_LEN]> {
     let (mut mac, mut enc) = siv_keys(key);
     let mut nonce = [0u8; chachapoly::NONCE_LEN];
     nonce.copy_from_slice(&sealed[KEY_LEN..KEY_LEN + chachapoly::NONCE_LEN]);
     let mut body = [0u8; KEY_LEN];
     body.copy_from_slice(&sealed[..KEY_LEN]);
     let ok = chachapoly::chacha20_xor(&enc, 1, &nonce, &mut body);
-    let mut t = hkdf::hmac_sha256(&mac, &[&[aad], &body]);
+    let mut t = hkdf::hmac_sha256(&mac, &[aad, &body]);
     let good = ok && ct_eq(&t[..16], &sealed[KEY_LEN..]);
     secure_zero(&mut mac);
     secure_zero(&mut enc);
@@ -615,6 +864,46 @@ pub fn siv_open(key: &[u8; KEY_LEN], aad: u8, sealed: &[u8; SEALED_LEN]) -> Opti
         secure_zero(&mut body);
         None
     }
+}
+
+const WRAP_TAG: u8 = b'K';
+const PURPOSES: [u8; 4] = [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP];
+
+/// The associated data of a wrapped key: its purpose and algorithm. Its length is not the one byte a block wrapped before had.
+fn wrap_aad(purpose: u8, alg: Alg) -> [u8; 4] {
+    let [lo, hi] = alg.id().to_le_bytes();
+    [WRAP_TAG, purpose, lo, hi]
+}
+
+/// `secret`, of a key of `policy`, sealed under the [`purpose::WRAP`] key `wrapping`, bound to its purpose and algorithm.
+pub fn wrap_key(wrapping: &[u8; KEY_LEN], policy: &Policy, secret: &[u8; KEY_LEN]) -> [u8; SEALED_LEN] {
+    siv_seal_bound(wrapping, &wrap_aad(policy.purpose, policy.alg), secret)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum UnwrapRefusal {
+    /// Not a key wrapped under this key.
+    NotOpen,
+    /// A key wrapped before keys named their algorithm. Its secret is not let out.
+    OldShape,
+}
+
+/// A [`wrap_key`] block brought back: its purpose, algorithm and secret.
+pub fn unwrap_key(wrapping: &[u8; KEY_LEN], sealed: &[u8; SEALED_LEN]) -> Result<(u8, Alg, [u8; KEY_LEN]), UnwrapRefusal> {
+    for alg in Alg::SERVED {
+        for p in PURPOSES.into_iter().filter(|&p| alg.serves(p)) {
+            if let Some(secret) = siv_open_bound(wrapping, &wrap_aad(p, alg), sealed) {
+                return Ok((p, alg, secret));
+            }
+        }
+    }
+    for p in PURPOSES {
+        if let Some(mut old) = siv_open(wrapping, p, sealed) {
+            secure_zero(&mut old);
+            return Err(UnwrapRefusal::OldShape);
+        }
+    }
+    Err(UnwrapRefusal::NotOpen)
 }
 
 /// What names one order between the passphrase given for it and its start: `image`, and the `words` after the tool's own name.

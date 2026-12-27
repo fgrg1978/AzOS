@@ -67,6 +67,8 @@ ahci-crc-as-disk-canary = []
 ahci-shared-fis-page-canary = []
 # Gate canary only: the HBA's disks after the first are not looked at.
 ahci-first-disk-only-canary = []
+# Gate canary only: a controller is published before its bind took it.
+ahci-up-before-bind-canary = []
 # Gate canary only: a disk that is taken out leaves its capabilities as they were.
 registry-handles-outlive-disk-canary = []
 # Gate canary only: of two partitions with one GUID the first is granted.

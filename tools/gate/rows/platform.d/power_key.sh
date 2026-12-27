@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 
-# gate-slot: raspi3b_row 20
+# gate-slot: trace_wx_row 20
 gate_rows_a64_power_key_row() {
     # The power key of QEMU `virt` (Kconfig GPIO_POWER_KEY): the monitor presses the key the device tree puts
     # on the PL061. The power service started at boot syncs and turns the machine off through PSCI: QEMU names

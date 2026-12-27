@@ -260,6 +260,9 @@ const HB_PERIOD_MS: u64 = 500;
 /// at once, so the child ends with the run.
 const HB_GIVE_UP: u32 = 40;
 const HB_RETRY_MS: u64 = 50;
+/// Answered heartbeat calls between two lines. Root's accepts are bounded only by these calls: when the lines stop
+/// while root is silent, root takes no call at all.
+const HB_SAY_EVERY: u32 = 20;
 
 const MBOX_LEN: usize = 48;
 
@@ -367,15 +370,23 @@ fn heartbeat_main() -> ! {
     let srv = root_endpoint();
     let words = [MBOX_MAGIC | TAG_HEARTBEAT as u64, 0, 0, 0];
     let mut refused = 0u32;
+    let mut answered = 0u32;
     loop {
         match call_ep(srv, words) {
             Some(_) => {
                 refused = 0;
+                answered = answered.wrapping_add(1);
+                if answered % HB_SAY_EVERY == 0 {
+                    let mut l = Line::new();
+                    l.s(b"[IPCTEST] heartbeat: root took ").i(answered as isize).s(b" calls");
+                    l.flush();
+                }
                 sys::sleep(HB_PERIOD_MS);
             }
             None => {
                 refused = refused.saturating_add(1);
                 if refused >= HB_GIVE_UP {
+                    sys::println(b"[IPCTEST] heartbeat: root refuses every call, the heartbeat ends");
                     sys::exit(0);
                 }
                 sys::sleep(HB_RETRY_MS);
@@ -776,8 +787,10 @@ const CLIENT_ENDPOINTS: u32 = 2;
 
 fn phase_b_server() -> ! {
     let _ep = peers::open_server(TAG_S2_TID);
+    sys::println(b"[IPCTEST] B/server: root took its endpoint");
     match peers::next_call() {
         Some(req) => {
+            sys::println(b"[IPCTEST] B/server: took the client's call");
             // Root answers this post after its sweep, so the client's call is
             // in service here for the whole of it.
             post(TAG_S2_HOLDS, u32::from(req.words[0] == REQ2));
@@ -791,8 +804,10 @@ fn phase_b_server() -> ! {
 
 fn phase_b_client(unlent: azos_abi::cap::HandleWord) -> ! {
     let ep = peer();
+    sys::println(b"[IPCTEST] B/client: root gave its peer");
     let held = count_endpoints();
     let got = call_ep(ep.raw(), [REQ2, 0, 0, 0]);
+    sys::println(b"[IPCTEST] B/client: its call came back");
     post(TAG_CLIENT_TIGHT, held);
     post(TAG_CLIENT_GOT, got.map_or(u32::MAX, |w| w as u32));
     // Root serves this endpoint too and answers whatever it accepts. The word
@@ -809,6 +824,7 @@ fn phase_b() {
     let word = answer(&unlent, |e| e.raw() as isize);
     expect_pos(b"B/an endpoint nobody is lent", word);
     let Some(cli) = client(b"B/start the client", ROLE_B_CLIENT, &[word.max(0) as usize], call) else { return };
+    sys::println(b"[IPCTEST] B: the client has its peer; root waits for the server's post");
 
     // The two calls root serves itself, held for the sweep: an answer on
     // either would be a real one.
@@ -2226,16 +2242,19 @@ fn phase_k_child(i: u32, wait: fn()) -> ! {
     sys::exit(K_NOT_BLOCKED)
 }
 
+const K_NO_CHILD: isize = -2;
+const K_STOP_REFUSED: isize = -3;
+
 /// Start the child of wait `i`, force-kill it, and return the status it is
-/// reaped with. -1 still blocked, -2 no child or no post, -3 the kill was refused.
+/// reaped with: -1 still blocked, else [`K_NO_CHILD`] or [`K_STOP_REFUSED`].
 fn k_kill_blocked(i: u32) -> isize {
-    let Ok(child) = start(ROLE_K_BASE + i, &[]) else { return -2 };
+    let Ok(child) = start(ROLE_K_BASE + i, &[]) else { return K_NO_CHILD };
     if wait_tag(TAG_K_BASE + i as u8, WAIT_MS).is_none() {
-        return -2;
+        return K_NO_CHILD;
     }
     sys::sleep(K_SETTLE_MS);
     if !child.stop() {
-        return -3;
+        return K_STOP_REFUSED;
     }
     child.end(K_REAP_MS).map_or(-1, |st| st as isize)
 }

@@ -9,6 +9,7 @@ use azos_abi::cap::{ty, CapHandle, CapPerms, CapType, DirRights};
 use azos_abi::error::Status;
 use azos_sched::spawn::SpawnBuffer;
 use azos_abi::ushell::{role_set, Move, Role, RoleEntry};
+use alloc::vec::Vec;
 
 /// The first read bounds allocation. All fields consumed by spawn come from the second read.
 pub fn copy_request(mut read: impl FnMut(&mut [u8]) -> Result<(), Status>) -> Result<SpawnBuffer, Status> {
@@ -49,13 +50,13 @@ pub fn moves_at(req: &azos_abi::ushell::SpawnReq) -> Option<usize> {
 }
 
 pub fn decode_request<'a>(
-    bytes: &'a [u8], moves: &mut [Move; azos_limits::SPAWN_MOVES_MAX],
+    bytes: &'a [u8], moves: &mut [Move],
 ) -> Result<(azos_abi::ushell::SpawnReq, &'a [u8], &'a [u8]), Status> {
     use azos_abi::ushell::SpawnReq;
     let req = SpawnReq::from_bytes(bytes).ok_or(Status::Invalid)?;
     req.check_header(azos_limits::SPAWN_MOVES_MAX, azos_limits::SPAWN_ARGS_MAX).map_err(|_| Status::Invalid)?;
     if !pointers_fit(req.argc as usize) || req.version.size as usize != bytes.len() { return Err(Status::Invalid); }
-    let moves = &mut moves[..req.nmoves as usize];
+    let moves = moves.get_mut(..req.nmoves as usize).ok_or(Status::Invalid)?;
     let at = moves_at(&req).ok_or(Status::Invalid)?;
     let (entries, args) = bytes[at..].split_at(core::mem::size_of_val(moves));
     for (m, entry) in moves.iter_mut().zip(entries.chunks_exact(core::mem::size_of::<Move>())) {
@@ -235,19 +236,28 @@ struct Slot {
 }
 
 
+/// Its lists are on the heap: a spawn's syscall frame is under the ELF load and the faults it takes.
 pub struct Plan {
-    pub moving: [Moving; azos_limits::SPAWN_MOVES_MAX],
+    pub moving: Vec<Moving>,
     pub n: usize,
     console: bool,
-    slots: [Slot; azos_limits::SPAWN_MOVES_MAX],
+    slots: Vec<Slot>,
     nslots: usize,
+}
+
+/// `SPAWN_MOVES_MAX` of `with` on the heap. `NoMemory`: no room.
+pub(crate) fn filled<T: Clone>(with: T) -> Result<Vec<T>, Status> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(azos_limits::SPAWN_MOVES_MAX).map_err(|_| Status::NoMemory)?;
+    v.resize(azos_limits::SPAWN_MOVES_MAX, with);
+    Ok(v)
 }
 
 /// The whole list, before anything moves. A descriptor may repeat as two roles with the same rights. An endpoint may not.
 pub fn plan(me: u32, moves: &[Move]) -> Result<Plan, Status> {
     const NO_SLOT: Slot = Slot { role: Role::Console, shape: 0, moving: 0 };
-    let mut p = Plan { moving: [NOT_MOVING; azos_limits::SPAWN_MOVES_MAX], n: 0, console: false, slots: [NO_SLOT; azos_limits::SPAWN_MOVES_MAX], nslots: 0 };
     if moves.len() > azos_limits::SPAWN_MOVES_MAX { return Err(Status::Invalid); }
+    let mut p = Plan { moving: filled(NOT_MOVING)?, n: 0, console: false, slots: filled(NO_SLOT)?, nslots: 0 };
     for m in moves {
         let Some(role) = m.role() else { return Err(Status::Invalid) };
         if role == Role::Console {

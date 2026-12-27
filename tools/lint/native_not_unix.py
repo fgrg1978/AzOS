@@ -88,7 +88,7 @@ CONTROL = ["signal_state", "fork_copy", "sys_fork", "sched::foreign", "linux::"]
 DATA_TYPES = set("bBdD")
 
 SRC_RULES = {
-    "signal": r"\bsigno\b|\b(?!(?:SIGN|SIGNER_OPS|SIGN_KEX|SIGN_MSG_MAX|SIG_BYTES)\b)SIG[A-Z0-9_]+\b",
+    "signal": r"\bsigno\b|\b(?!(?:SIGN|SIGNER_OPS|SIGN_KEX|SIGN_MSG_MAX|SIG_BYTES|SIG_MAX)\b)SIG[A-Z0-9_]+\b",
     "uid_gid": r"\b(?:e?uid|e?gid|UID|GID)\b",
     "mode_bits": r"0o7777|\bS_I[A-Z]+\b",
     "o_flags": r"\bO_[A-Z]+\b",

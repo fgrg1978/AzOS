@@ -1035,6 +1035,25 @@ mod tests {
     }
 
     #[test]
+    fn a_host_without_declared_paths_refuses_them_with_a_status() {
+        struct NoPaths;
+        impl Host for NoPaths {
+            fn spawn(&mut self, _: &[u8], _: &[u8]) -> Result<u32, i32> {
+                Ok(1)
+            }
+            fn stop(&mut self, _: u32) {}
+            fn now_ns(&mut self) -> u64 {
+                0
+            }
+            fn record(&mut self, _: &Event<'_>) {}
+            fn contract(&mut self, _: &[u8]) -> Option<OnFailure> {
+                None
+            }
+        }
+        assert_eq!(NoPaths.spawn_path(b"/bin/x", b"x"), Err(-(azos_abi::error::Status::Unsupported as i32)));
+    }
+
+    #[test]
     fn a_dependency_that_is_down_keeps_its_dependents_from_ever_starting() {
         let mut w = World::new();
         w.refuse.insert("SRV.ELF", -2);

@@ -120,7 +120,7 @@ motor-command watchdog is asked again on every tick until it takes it. It is the
 the robot (`COMPCLI.ELF`).
 
 **The gate.** `azos_actuation::effect_gate` is the second check. It is built with
-Kconfig `EFFECT_WRITE_AHEAD` (default `y` when the robot domain is built in) and
+Kconfig `EFFECT_WRITE_AHEAD` (default `y` in the control domains: robot, industrial, automotive) and
 installed at boot by `azos_actuation::gate::install`. With it off the gate is
 neither linked nor installed and a motor op goes straight to the motor layer.
 The kernel's own motor writes (the real-time motor task, the PID loop) are not
@@ -763,6 +763,16 @@ Source: `crates/core/actuation/src/effect_gate.rs` (`Effect`, `Class`,
 `crates/core/devhost/src/motor_host.rs`, `crates/core/syscall/src/ioring_ops.rs`
 (`idl_call`), `crates/drivers/soc/src/effect.rs`,
 `crates/core/actuation/Kconfig.effects` (`EFFECT_WRITE_AHEAD`).
+
+**An unfinished control machine.** Every start of a control-domain image says, in one `[SAFETY]` line, that the code
+that moves its actuators is not finished (`azos_actuation::unfinished`). On QEMU nothing else changes. On a real board,
+unless Kconfig `CONTROL_UNFINISHED_ACCEPTED` is set, the start holds the latch for the whole boot before any actuator
+exists: every signed release, of the latch, of a held device or of a relaxation, is refused before its key and its
+signature are looked at (`ReleaseDenial::Unfinished`; an `EstopRelease` receipt of cause 8, once per kind), and a stop
+is still taken. Its `SAFETY_ESTOP` record (code 28) is never replayed: the next start decides again from its own
+image, and a stop somebody gave before stays on the disk. The boot-good mark of an update and the crash count do not
+read the latch. The paths it holds and the ones it does not are listed in the option's help
+(`crates/core/actuation/Kconfig.effects`).
 
 ## Write-ahead receipts and the safety reserve
 

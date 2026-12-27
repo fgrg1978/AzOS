@@ -1336,7 +1336,7 @@ host_job host_canary_row "usb volume: dirty stick repaired canary" fs-tests fat-
 # gate-slot: opt_s_canary_row 660
 gate_rows_tmpfs_full_table_canary() {
 # The RAM file systems (`/` and `/tmp` tmpfs) through the VFS
-# router: a full entry table hands out slot 0 instead of refusing the next
+# router: a full entry table hands out its last slot instead of refusing the next
 # create (tests/host/fs-tests `tmpfs_rows`; the QEMU twin is the ktest
 # `ram_fs_bound_refuses` under `ktest canaries (rv|arm)`).
 host_job host_canary_row "tmpfs: full table canary" fs-tests tmpfs-bound-canary \

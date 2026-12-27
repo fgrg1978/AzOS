@@ -110,7 +110,7 @@ fn own_words(root: u64, word: u64, shadow: bool) {
     let words = if shadow {
         let Some(ssp) = super::ext::shstk::take(azos_arch::mmu::phys_addr(root)) else {
             azos_records::kwarn!("[CFI] tid {}: no page for its shadow stack", azos_sched::current_task_tid());
-            crate::trap::kernel::kill(azos_abi::exit_note::ExitNote::Limit(azos_abi::exit_note::LimitKind::Pages).code())
+            crate::trap::kernel::end_task(azos_abi::exit_note::ExitNote::Limit(azos_abi::exit_note::LimitKind::Pages).code())
         };
         [word | cfi::U_CET_SHSTK, ssp]
     } else {

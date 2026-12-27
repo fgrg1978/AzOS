@@ -2519,7 +2519,6 @@ gate_rows_arch_cfg_lint_ratchet "$@"
 gate_rows_pt_writes_lint "$@"
 
 gate_rows_safety_core_trace "$@"
-gate_rows_handles_decoder_mutants "$@"
 
 gate_rows_bti_pads_lint "$@"
 
@@ -2778,7 +2777,6 @@ gate_rows_aarch64_kernel_boots_el1_smp_4 "$@"
 
 gate_rows_aarch64_kernel_boots_gicv2_platform "$@"
 gate_rows_aarch64_kernel_boots_gicv2 "$@"
-gate_rows_aarch64_kernel_boots_gicv2_arch_hal "$@"
 
 gate_rows_kaslr_row "$@"
 for kaslr_isa in aarch64 riscv64 x86_64; do
@@ -2908,7 +2906,6 @@ gate_rows_aarch64_kernel_boots_on_cortex_a53_8_0 "$@"
 gate_rows_aarch64_shell_answers_help "$@"
 
 gate_rows_raspi3b_row "$@"
-gate_rows_a64_power_key_row "$@"
 
 gate_rows_pl011_rx_irq_row "$@"
 gate_rows_gpio_pl061_row "$@"
@@ -3444,7 +3441,7 @@ thread_object_verdict() {
 # A check added, removed or no longer reached changes the number: the row goes red and names both, and `want` changes in the
 # same commit as the check. The Generic riscv64 boot requires a nonzero count of its own.
 abitest_verdict() { # abitest_verdict <log> [arm|rv]
-    local log="$1" isa="${2:-arm}" want=334 ran fails
+    local log="$1" isa="${2:-arm}" want=339 ran fails
     ran="$(grep -aoE '\[ABITEST\] [0-9]+ check\(s\) run' "$log" 2>/dev/null | sed -n '1s/[^0-9]*\([0-9]*\).*/\1/p')"
     if [ -z "$ran" ]; then echo "abitest never printed its own summary line"; return; fi
     # A seeded pool serves five entropy checks where an unseeded one is refused in one.
@@ -3456,6 +3453,7 @@ abitest_verdict() { # abitest_verdict <log> [arm|rv]
     if ! grep -aqF '[ABITEST] ALL PASSED' "$log"; then echo "no '[ABITEST] ALL PASSED' after the summary"; fi
 }
 gate_rows_aarch64_abitest_row "$@"
+gate_rows_file_moved_by_ipc_canary "$@"
 gate_rows_aslr_places_row "$@"
 
 # The SDK's own test (`userspace/tests/sdktest`), a std program built with
@@ -3570,6 +3568,12 @@ gate_rows_hyp_m_3_an_allowed_degraded_boot_is_reported_arm "$@"
 # Leave $A64_IMG on an ordinary qemu build for the rows below.
 a64_kbuild "qemu" || true
 
+lent_revoke_verdict() { # lent_revoke_verdict <row> <log>: ipctest's phase L on a kernel that keeps the borrower's mapping
+    captest_canary_verdict "$1" "$2" \
+        "[IPCTEST]   ok   L/a load after the revoke ends the borrower" "the mapping outlived the revoke of the memory" \
+        "[IPCTEST]  FAIL  L/a load after the revoke ends the borrower" "[IPCTEST]   ok   L/the lender's revoke is done" \
+        "[IPCTEST]   ok   L/the borrower read the lent memory"
+}
 gate_rows_aarch64_ipctest_row "$@"
 gate_rows_aarch64_lent_revoke_canary "$@"
 gate_rows_aarch64_ntest_row "$@"
@@ -3702,12 +3706,6 @@ captest_canary_verdict() { # captest_canary_verdict <label> <log> <gone> <note> 
     if grep -aqF "$gone" "$log"; then bad; echo "      the canary kernel still printed: $gone (the row does not discriminate)"; echo "      log kept: $log"; return; fi
     for m in "$@"; do grep -aqF "$m" "$log" || { bad; echo "      the canary boot never printed: $m"; echo "      log kept: $log"; return; }; done
     ok; echo "      canary failed as it must: $note"; rm -f "$log"
-}
-lent_revoke_verdict() { # lent_revoke_verdict <row> <log>: ipctest's phase L on a kernel that keeps the borrower's mapping
-    captest_canary_verdict "$1" "$2" \
-        "[IPCTEST]   ok   L/a load after the revoke ends the borrower" "the mapping outlived the revoke of the memory" \
-        "[IPCTEST]  FAIL  L/a load after the revoke ends the borrower" "[IPCTEST]   ok   L/the lender's revoke is done" \
-        "[IPCTEST]   ok   L/the borrower read the lent memory"
 }
 CAPTEST_FRAME_CANARY=("[CAPTEST] frame: a camera frame reached ring 3" "the frame that reached ring 3 was not the producer's" "CAPTEST]  FAIL  frame is a JPEG")
 CAPTEST_FILEMAP_CANARY=("[CAPTEST]   ok   filemap: the revoked mapping is refused to the kernel" "the mapping outlived the revoke of its file capability"
@@ -4167,7 +4165,6 @@ gate_rows_orphan_row "$@"
 gate_rows_wait_handle_row "$@"
 gate_rows_aarch64_wait_by_handle "$@"
 gate_rows_wait_by_task_id_canary "$@"
-gate_rows_rv_refused_stop_stale_canary "$@"
 gate_rows_exit_orphans_adopted "$@"
 
 gate_rows_console_splice_row "$@"
@@ -4769,8 +4766,12 @@ gate_rows_host_cfg_row "$@"
 gate_rows_host_features_row "$@"
 gate_rows_mutant_row "$@"
 gate_rows_sysimage_pick_canaries "$@"
+gate_rows_host_group_row "$@"
 gate_rows_nic_helpers "$@"
 gate_rows_host_generic_row "$@"
+gate_rows_handles_decoder_mutants "$@"
+gate_rows_aarch64_kernel_boots_gicv2_arch_hal "$@"
+gate_rows_rv_refused_stop_stale_canary "$@"
 gate_rows_lazy_fp_stale_slot_tag_canary "$@"
 gate_rows_qos_unplanned_id_tagged_canary "$@"
 gate_rows_partition_isolation_claimed_canary "$@"
@@ -4838,7 +4839,6 @@ gate_rows_linux_exec_pin_canary_sched "$@"
 gate_rows_ext4_an_open_s_badge_is_its_slot_canary "$@"
 gate_rows_ext4_the_server_s_row_holds_one_more_partition_canary "$@"
 gate_rows_coreutils_uniq_c_canary "$@"
-gate_rows_host_group_row "$@"
 gate_rows_mm_teardown_skips_unowned_frames_canary "$@"
 gate_rows_process_random_bench_row "$@"
 gate_rows_libsys_restore_requires_a_rekey "$@"
@@ -5188,6 +5188,7 @@ gate_rows_time_ntpd_no_intersection_canary "$@"
 gate_rows_time_pending_count_shared_canary "$@"
 gate_rows_time_pinned_label_self_trusted_canary "$@"
 gate_rows_time_ptp_master_any_canary "$@"
+gate_rows_time_ptp_nanos_unchecked_canary "$@"
 gate_rows_time_real_monotonic_under_negative_slew_canary "$@"
 gate_rows_time_rtc_set_with_sample_right_canary "$@"
 gate_rows_time_rtc_write_back_every_step_canary "$@"
@@ -6803,6 +6804,18 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
             [ ! -e "$STALL_PREFIX.stall-error.txt" ] || echo "      attach error: $STALL_PREFIX.stall-error.txt"
         fi
     }
+    # A ktest row built from the gate's Kconfig with one more line (KCFG_LINE, `KCFG_GREP` what it must read back as).
+    ktest_row_cfgline() {
+        local isa="$2" defc cfg
+        defc="$(gate_defc "$([ "$isa" = arm ] && echo a64 || echo rv)" "$KTEST_FEATS")"
+        mkdir -p "$CI_LOG_DIR"
+        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-${KCFG_TAG}-${isa}.config"
+        { cat "${REPO_ROOT}/config/defconfigs/${defc}.config"; printf '%s\n' "$KCFG_LINE"; } >"$cfg" \
+            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
+            && grep -q "^${KCFG_GREP}\$" "$cfg" \
+            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with $KCFG_LINE ($cfg)"; return; }
+        if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$@"; else AARCH64_CONFIG="$cfg" ktest_row "$@"; fi
+    }
     gate_rows_ktest_row "$@"
     gate_rows_generic_ktest_row "$@"
     gate_rows_ktest_no_robot_extension_no_board_i_o_rv "$@"
@@ -6845,14 +6858,14 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
         gate_rows_ktest_disk_queue_full_canary_arm "$@"
     fi
     # `ram_fs_bound_refuses` (the RAM file systems' entry bound) rides on the
-    # same boot: `tmpfs-bound-canary` makes a full table hand out slot 0.
+    # same boot: `tmpfs-bound-canary` makes a full table hand out its last slot.
     # `tp_switch_runs_cpu_flushes` and `qos_partition_not_isolated_here`
     # (boot/qos_ktests.rs): a protected switch writes no record, and a row the
     # machine cannot isolate is recorded isolated.
     KTEST_CANARIES=",percpu-oor-canary,commander-exit-nostop-canary,tmpfs-bound-canary,tp-no-record-canary,partition-claims-isolation-canary"
     # F6: the boot-time ones are runtime canaries, armed in the same boot.
     KTEST_BOOT_CANARIES="canary=wx-skip,nx-skip,data-alias-keep,mm-fail-continue,ro-seal-skip,ras-holder-untold"
-    KTEST_CANARIED="ras_report_retires_and_tells mm_wx_image mm_nx_outside_image mm_image_data_alias_unmapped mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here"
+    KTEST_CANARIED="ras_report_retires_and_tells mm_wx_image mm_nx_outside_image mm_image_data_alias_unmapped mm_ro_after_init_sealed percpu_areas_and_oor_refusal motor_commander_exit_stops_its_wheels a_dead_engines_drivetrain_command_is_stopped_and_the_loop_runs ram_fs_bound_refuses tp_switch_runs_cpu_flushes qos_partition_not_isolated_here devhost_denial_sinks_installed_before_the_seal predictor_barrier_follows_cpu"
     gate_rows_ktest_canaries_rv "$@"
     # The flight recorder's RT-caller probe (`logger_rt_probe_installed`, in every
     # ktest row). NOT RUN YET: its canary rows, written without a QEMU run;
@@ -6921,24 +6934,13 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_17_cpus_canary_rv "$@"
     gate_rows_ktest_17_cpus_arm "$@"
     gate_rows_ktest_17_cpus_canary_arm "$@"
+    gate_rows_ktest_asid_partner_canary "$@"
     # Kconfig KHEAP_GUARD_*: the heap guard reports a deliberate overflow, underflow, use after
     # free and double free (the ERE pins both tests by name); the canary builds the same kernel
     # with the guard off (KHEAP_GUARD_N), where the tests must go red.
     KTEST_GUARD_RE=$'^ok [0-9]+ - kheap_guard_reports_a_buffer_overflow$\n^ok [0-9]+ - kheap_guard_reports_a_use_after_free$\n^ok [0-9]+ - kheap_guard_quarantine_never_holds_more_than_its_slots$'
     KTEST_GUARD_OFF="kheap_guard_reports_a_buffer_overflow kheap_guard_reports_a_use_after_free kheap_guard_quarantine_never_holds_more_than_its_slots kheap_leaks_reports_a_block_nobody_freed"
     KTEST_LEAKS_RE=$'^ok [0-9]+ - kheap_leaks_reports_a_block_nobody_freed$'
-    # A ktest row built from the gate's Kconfig with one more line (KCFG_LINE, `KCFG_GREP` what it must read back as).
-    ktest_row_cfgline() {
-        local isa="$2" defc cfg
-        defc="$(gate_defc "$([ "$isa" = arm ] && echo a64 || echo rv)" "$KTEST_FEATS")"
-        mkdir -p "$CI_LOG_DIR"
-        cfg="$(cd "$CI_LOG_DIR" && pwd)/ktest-${KCFG_TAG}-${isa}.config"
-        { cat "${REPO_ROOT}/config/defconfigs/${defc}.config"; printf '%s\n' "$KCFG_LINE"; } >"$cfg" \
-            && (cd "$REPO_ROOT" && KCONFIG_CONFIG="$cfg" python3 -m olddefconfig >/dev/null 2>&1) \
-            && grep -q "^${KCFG_GREP}\$" "$cfg" \
-            || { printf "  %-26s" "$1..."; bad; echo "      could not make a Kconfig with $KCFG_LINE ($cfg)"; return; }
-        if [ "$isa" = rv ]; then KCONFIG_CONFIG="$cfg" ktest_row "$@"; else AARCH64_CONFIG="$cfg" ktest_row "$@"; fi
-    }
     gate_rows_ktest_heap_guard_rv "$@"
     gate_rows_ktest_row_guardoff "$@"
     gate_rows_ktest_row_objects "$@"
@@ -7046,9 +7048,9 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # (`mm_fdt_reserved`; QEMU leaves it in free RAM on both ISAs: riscv64
     # near the top, aarch64 mid-RAM).
     KTEST_RT_CANARIES="canary=stack-guard-skip,chaos-leak,decision-skip,ioring-fsync-inline,camera-encode-per-consumer,preempt-isr-leak,irq-storm,commander-exit-late,fdt-reserve-skip,geofence-stale-read"
-    # `decision-skip` also silences the records these tests read: cap_table_full_refuses_with_a_record,
-    # crash_core_refusal_is_a_decision_record, refusal_flood_costs_no_other_domain and the two hang detectors.
-    KTEST_RT_CANARIED="mm_reports_bad_free sched_stack_guards_unmapped chaos_frame_alloc_no_leak decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting irq_storm_is_contained motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu"
+    # Every test that reads a record goes red with `decision-skip`, here and in the exit status rows.
+    KTEST_DECISION_SILENCED="mm_reports_bad_free decision_admission_recorded decision_cap_denial_recorded why_resolves_a_refused_reservation irq_storm_is_contained cap_table_full_refuses_with_a_record crash_core_refusal_is_a_decision_record hung_task_detector_reports_a_blocked_owner_wait refusal_flood_costs_no_other_domain stuck_cpu_detector_names_the_cpu tp_switch_runs_cpu_flushes predictor_barrier_follows_cpu blk_a_real_time_task_is_refused_at_the_block_layer blk_a_timeout_report_leaves_a_decision_record exec_with_a_launch_grant_is_admitted_with_a_record exec_without_a_launch_grant_is_refused_with_a_record ipc_chain_holds_a_nested_call_to_the_ceiling ipc_chain_stop_lands_under_an_expired_ceiling ipc_chain_withdrawn_ceiling_binds devhost_dead_buffer_handle_recorded"
+    KTEST_RT_CANARIED="$KTEST_DECISION_SILENCED sched_stack_guards_unmapped chaos_frame_alloc_no_leak ioring_fsync_completes_after_flush camera_one_encode_per_frame preempt_count_survives_irq_nesting motor_commander_exit_stops_its_wheels mm_fdt_reserved safety_geofence_breach_latches_estop"
     gate_rows_ktest_runtime_canaries_rv "$@"
     gate_rows_ktest_sum_switch_canary_rv "$@"
     gate_rows_ktest_rvv_rv "$@"
@@ -7180,14 +7182,14 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # GR3: the verdict rides on QEMU's exit status as well as on the TAP
     # lines, and a row needs both. `canary=ktest-exit-pass` drops the
     # verdict in `power_off` (a failed run exits as a clean one: riscv64 0,
-    # aarch64 0, x86_64 1), with `decision-skip` failing two tests: the TAP
+    # aarch64 0, x86_64 1), with `decision-skip` failing its tests: the TAP
     # lines hold and the status check alone must fail the row
     # (KTEST_STATUS_CANARY=1 turns that into this row's ok). Without the
     # canary the same boot is `ktest runtime canaries`' status 1.
     KTEST_STATUS_CANARIES="canary=decision-skip,ktest-exit-pass"
-    # `decision-skip` also leaves `irq_storm_is_contained` without the irq-budget
-    # record it looks for (the test reads the decision log).
-    KTEST_STATUS_CANARIED="mm_reports_bad_free decision_admission_recorded decision_cap_denial_recorded irq_storm_is_contained why_resolves_a_refused_reservation"
+    # The tests that read a record, `irq_storm_is_contained` among them (it reads the
+    # irq-budget record in the decision log).
+    KTEST_STATUS_CANARIED="$KTEST_DECISION_SILENCED"
     gate_rows_ktest_status_canary_row "$@"
     # N4 (Kconfig RCU_QSBR, kernel/src/smokes/rcu.rs), one boot of the pass
     # row's kernel: `canary=rcu-free-no-grace` (`call_rcu` frees at once: the
@@ -7332,10 +7334,10 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     # kmutex-park-aba parks the held-back newcomer on its word alone after a
     # widened window: the word's ABA loses its wake, so that test fails too.
     # ipc-call-no-edge leaves every IPC call, ordinary or fast, without its
-    # wait-graph edge (the fast call is then taken with nothing to boost).
+    # wait-graph edge (the fast call is then taken): its server is lent nothing.
     # pi-dl-top-level gives a DL boost the band's top level only (pre-D4).
     KTEST_WG_CANARIES="canary=kmutex-steal-any,kmutex-park-aba,owner-died-silent,exit-keeps-graph,futex-pi-no-edge,futex-pi-exit-silent,futex-requeue-pi-plain,futex-requeue-pi-no-proxy,held-keeps-dead,claim-held-keeps-dead,ipc-call-no-edge,claim-release-silent,pi-dl-top-level"
-    KTEST_WG_CANARIED="kmutex_steal_rule_holds_for_top_waiter kmutex_held_back_newcomer_is_in_the_graph kmutex_owner_died_wakes_waiter waitgraph_exit_clears_state futex_pi_boosts_the_owner futex_pi_owner_exit_hands_over futex_requeue_pi_hands_the_mutex_over kmutex_dead_holder_leaves_the_held_table claim_dead_owner_leaves_the_held_table waitgraph_ipc_call_boosts_server ipc_fastpath_boosting_call_is_slow_and_boosts ipc_fastpath_call_edge_is_in_the_graph claim_excludes_across_a_wait_and_wakes_a_contender waitgraph_dl_boost_competes_by_deadline descriptor_lending_rejects_cycles futex_requeue_pi_native_names"
+    KTEST_WG_CANARIED="kmutex_steal_rule_holds_for_top_waiter kmutex_held_back_newcomer_is_in_the_graph kmutex_owner_died_wakes_waiter waitgraph_exit_clears_state futex_pi_boosts_the_owner futex_pi_owner_exit_hands_over futex_requeue_pi_hands_the_mutex_over kmutex_dead_holder_leaves_the_held_table claim_dead_owner_leaves_the_held_table waitgraph_ipc_call_boosts_server ipc_fastpath_boosting_call_is_slow_and_boosts ipc_fastpath_call_edge_is_in_the_graph claim_excludes_across_a_wait_and_wakes_a_contender waitgraph_dl_boost_competes_by_deadline descriptor_lending_rejects_cycles futex_requeue_pi_native_names waitgraph_ipc_v2_call_without_deadline_boosts_server a_lent_priority_follows_the_lenders_that_remain a_lent_priority_reaches_the_host_in_its_own_class a_power_read_of_a_hung_host_is_bounded held_back_server_wakes_its_caller declared_caller_pays_for_its_server"
     gate_rows_ktest_wait_graph_canary_rv "$@"
     # N6a + N7, one boot of the pass row's kernel: `canary=sched-class-invert`
     # (the class walk runs its precedence backwards: sched_class_precedence, and
@@ -7458,11 +7460,11 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_selftests_off_row "$@"
     gate_rows_x86_ucode_row "$@"
     gate_rows_x86_stack_row "$@"
-    gate_rows_wdt_esb_x86_64 "$@"
     gate_rows_x86_direct_row "$@"
     gate_rows_x86_64_kernel_simd_free "$@"
     gate_rows_x86_64_kernel_direct_calls "$@"
     gate_rows_x86_64_kernel_simd_free_robot "$@"
+    gate_rows_preset_stack_rows "$@"
     gate_rows_x86_vkbd_row "$@"
     gate_rows_x86_pci_row "$@"
     gate_rows_x86_64_pci_ahci_canary_ncq_off "$@"
@@ -7558,6 +7560,14 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
 ^ok [0-9]+ - hv_enter_guest$\n^ok [0-9]+ - hv_debug_registers_follow_the_vcpu$\n^ok [0-9]+ - hv_guest_cr4_pke_is_refused$
 ^ok [0-9]+ - hv_tss_limit_reloaded_before_the_io_bitmap$\n^ok [0-9]+ - hv_exit_clears_guest_registers$
 ^ok [0-9]+ - hv_exit_fills_the_return_stack$\n^ok [0-9]+ - hv_exit_clears_branch_history$'
+    # The x86_64 twin of ktest_row_cfgline.
+    x86_ktest_row_cfgline() { # KCFG_TAG, KCFG_LINE: one more Kconfig line on the gate's cell
+        local def="$CI_LOG_DIR/x86-$KCFG_TAG.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-$KCFG_TAG.elf X86_KBUILD_ARGS
+        mkdir -p "$CI_LOG_DIR"
+        { cat config/defconfigs/${GATE_ROBOT_DEFC_X86}.config; printf '%s\n' "$KCFG_LINE"; } >"$def"
+        X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$KCFG_TAG.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$KCFG_TAG X86_64_IMG=$X86_KBUILD_OUT"
+        x86_ktest_row "$@"
+    }
     gate_rows_ktest_x86 "$@"
     gate_rows_x86_ktest_row_svm "$@"
     gate_rows_ktest_ipc_direct_canary_x86 "$@"
@@ -7611,14 +7621,6 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_ktest_17_cpus_canary_x86 "$@"
     gate_rows_x86_ktest_5g_row "$@"
     gate_rows_ktest_tlb_request_window_canary_x86 "$@"
-    # See the riscv64 and aarch64 `ktest heap guard` rows.
-    x86_ktest_row_cfgline() { # KCFG_TAG, KCFG_LINE: one more Kconfig line on the gate's cell
-        local def="$CI_LOG_DIR/x86-$KCFG_TAG.defconfig" X86_KBUILD_OUT=$AZOS_OUT/build/kernel-x86_64-$KCFG_TAG.elf X86_KBUILD_ARGS
-        mkdir -p "$CI_LOG_DIR"
-        { cat config/defconfigs/${GATE_ROBOT_DEFC_X86}.config; printf '%s\n' "$KCFG_LINE"; } >"$def"
-        X86_KBUILD_ARGS="X86_64_DEFCONFIG=$def X86_64_KCONFIG=$AZOS_OUT/build/x86_64-$KCFG_TAG.config X86_64_TARGET_DIR=$AZOS_OUT/target/x86_64-$KCFG_TAG X86_64_IMG=$X86_KBUILD_OUT"
-        x86_ktest_row "$@"
-    }
     gate_rows_x86_ktest_row_guardoff "$@"
     gate_rows_x86_ktest_row_leaksoff "$@"
     gate_rows_ktest_heap_guard_x86 "$@"
@@ -7722,6 +7724,7 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_x86_panic_splice_row "$@"
     gate_rows_x86_64_first_lease_at_boot "$@"
     gate_rows_x86_64_pkg_outdated_and_upgrade "$@"
+    gate_rows_x86_64_package_set_picks_its_row "$@"
     if ci_opt_in CI_PKGUP "x86_64: package removed from the shell" "x86_64: package removed from the shell, control" "x86_64: package upgrade rolls back after bad boots" "x86_64: package survives a power cut"; then
         gate_rows_x86_64_package_trial "$@"
     fi
@@ -7833,7 +7836,6 @@ sys.exit(0 if (len(key) == 32 and any(key) and key in img) else 1)
     gate_rows_config_tampered_config_sig_fails_closed "$@"
 
 
-    gate_rows_config_authority_row "$@"
 
     # ── topology: the signed capability topology from the volume ──
     #
@@ -7918,6 +7920,7 @@ PY
     topo_kernel() { # <isa> <extra features> <out kernel>
         floor_kernel "$@"
     }
+    gate_rows_config_authority_row "$@"
 
     gate_rows_toposign_row "$@"
     gate_rows_topology_swapped_sched_tom_refused "$@"
@@ -8735,6 +8738,7 @@ PYEOF
     }
     gate_rows_tickless_idle_wakeups_row "$@"
     gate_rows_wdt_esb_row "$@"
+    gate_rows_wdt_esb_x86_64 "$@"
 
     gate_rows_netpoll_irq_idle_row "$@"
 
@@ -9234,6 +9238,7 @@ PYEOF
         fi
     }
     gate_rows_trace_wx_row "$@"
+    gate_rows_a64_power_key_row "$@"
     # USB mass storage with its volume (Kconfig USB_STORAGE_VOLUME): a stick on
     # QEMU's xHCI (a PCI function: the rows build `pci`), served Bulk-Only by
     # `usb-storage`. The stick is an image made here: 64 MiB, an MBR with one
@@ -9560,7 +9565,7 @@ cat RTOUT.TXT"
     { python3 tools/build/gen_defconfigs.py --print desktop-desktop-x86_64-dev+qemu+linux+gui
       # The gate's volume has no signed slot, its rows arm canary= and type at the shell.
       printf '%s\n' CONFIG_LOCKDEP_Y=y '# CONFIG_SECURE_BOOT_ENFORCED is not set' '# CONFIG_CONSOLE_LOGIN is not set'; } >"$ush_desk_def"
-    ush_desk_forbid='robot> |K-C29|sleep or device wait under a SpinLock'
+    ush_desk_forbid='robot> |K-C29|sleep or device wait under a SpinLock|kernel stack overflow'
     ush_desk_script="echo desktop-ok
 #sleep 25"
     gate_rows_boot_x86_64_desktop_reaches_the_shell "$@"
@@ -9570,6 +9575,7 @@ cat RTOUT.TXT"
     gate_rows_x86_acpi_service_row "$@"
     gate_rows_x86_corrected_error_row "$@"
     gate_rows_sh_power_off_keeps_a_written_file_x86 "$@"
+    gate_rows_ntpd_boot_row "$@"
     for ush_isa in rv arm x86; do
         ush_feat=qemu; [ "$ush_isa" = x86 ] && ush_feat=spawn-log
         gate_rows_power_off_the_log_ring_is_drained_ush_isa "$@"
@@ -10289,6 +10295,7 @@ done
 for rc_case in content-canary at-rest-canary medium-canary pressure-canary purge-canary verdicts-canary break-canary limit-canary pinned-storm-canary pinned-swap-canary kill-order kill-order-canary; do
     gate_rows_reclaim_aarch64_rc_case "$@"
 done
+gate_rows_reclaim_topology_rows "$@"
 gate_rows_accel_job_bounds_canary "$@"
 for ac_isa in riscv64 aarch64 x86_64; do
     gate_rows_accel_ac_isa_jobs_doorbell_refusals "$@"

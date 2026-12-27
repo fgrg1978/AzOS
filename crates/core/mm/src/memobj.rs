@@ -453,6 +453,9 @@ impl MemObj {
         self.pages.take_frame(i);
     }
 
+    /// An assignment of it is a copy into the place: [`MemObj::empty`] at run time is built on the stack first.
+    pub(crate) const EMPTY: MemObj = MemObj::empty();
+
     pub const fn empty() -> Self {
         const EMPTY_HOLDER: MemHolder = MemHolder::empty();
         Self {

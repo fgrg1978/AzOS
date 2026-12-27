@@ -3,15 +3,19 @@
 # crates/core/actuation/Kconfig.effects — the effect gate and its receipts, common to every domain
 #
 # The gate (crates/core/actuation) is shared by all domains: a robot motor op,
-# a SoC clock or power-domain op, a storage delete, a network egress. The robot
-# preset turns it on by default; every other domain can enable it by hand.
+# a SoC clock or power-domain op, a storage delete, a network egress. The control
+# domains turn it on by default; every other domain can enable it by hand.
 
 config EFFECT_WRITE_AHEAD
     # cargo-feature: effect-gate
     bool "Write-ahead receipts: record a ring-3 motor op before it reaches the wheel"
-    default y if USE_ROBOT
+    default y if CONTROL_DOMAIN
     default n
     help
+      Default y in the control domains (robot, industrial, automotive), so
+      that a latched stop also refuses the marked outputs of the two that
+      have no wheels.
+
       Innovation B1. A motor op from ring 3 through the Motor interface
       (speed, drive, direction) is issued by the effect gate
       (crates/core/actuation/src/effect_gate.rs): its record is committed
@@ -83,6 +87,38 @@ config EFFECT_WRITE_AHEAD
       write, per step and per reservation, no record when the row says `full`.
       A refusal is an `envelope-config`, `envelope-ota` or `envelope-rt-time`
       decision record with a receipt.
+
+config CONTROL_UNFINISHED_ACCEPTED
+    bool "Accept an unfinished control machine that moves real actuators"
+    depends on CONTROL_DOMAIN && !BOARD_QEMU
+    default n
+    help
+      The code that moves the actuators of a robot, an industrial
+      controller or a vehicle is not finished, and every start of such an
+      image says so. On QEMU nothing else changes. On a real board, with
+      this off, the machine starts with the emergency stop latched for the
+      whole boot (`SAFETY_ESTOP` code 28, recorded and never replayed as a
+      stop, so a later start of an image with this on starts released):
+      every signed release is refused with its own reason
+      (`ReleaseDenial::Unfinished`, an `EstopRelease` receipt of cause 8
+      once per kind of release: the latch, the latch past a dead source, a
+      held device, a relaxation). A stop is still taken. Only a new boot of
+      an image built with this on moves the actuators. The boot-good mark of
+      an update and the crash count do not read the latch.
+
+      While the latch holds: a drone does not arm and its ESCs stay at
+      zero; wheel, humanoid and Ackermann motors, the kernel's own control
+      loops among them, write duty 0; a ring-3 motor op is refused by the
+      motor layer. A pin, a PWM channel or a bus device the topology marks
+      as an actuator is refused by the effect gate, which needs
+      EFFECT_WRITE_AHEAD (off by hand: such an output asks its caller's row
+      and nothing else, and the latch does not stop it). Not covered: the
+      bytes of a marked bus device whose row declares no stop are opaque
+      and pass, since they may be the stop itself; an output the topology
+      does not mark is not an actuator to the kernel.
+
+      y: the builder takes the machine as it is, and its actuators move
+      after a release as on any other start.
 
 config EFFECT_IRREVERSIBLE_DURABLE
     # cargo-feature: effect-irreversible-durable

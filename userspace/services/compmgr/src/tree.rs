@@ -198,13 +198,13 @@ pub struct Event<'a> {
 /// What the tree needs from its surroundings.
 pub trait Host {
     /// Start `image` from `dir` (empty: `/fat`) with `SYS_SPAWN_EX`. Its TID,
-    /// or a negative errno. The row of the image grants everything the child
+    /// or the negated `Status`. The row of the image grants everything the child
     /// holds, so the manager passes no handle.
     fn spawn(&mut self, dir: &[u8], image: &[u8]) -> Result<u32, i32>;
     /// As [`Host::spawn`], from the file `path` the row declared (`image = "/path"`).
     /// A host that cannot start from a declared path refuses.
     fn spawn_path(&mut self, _path: &[u8], _image: &[u8]) -> Result<u32, i32> {
-        Err(-22)
+        Err(-(azos_abi::error::Status::Unsupported as i32))
     }
     /// Ask the task `tid` to stop (`SYS_STOP`, forced).
     fn stop(&mut self, tid: u32);

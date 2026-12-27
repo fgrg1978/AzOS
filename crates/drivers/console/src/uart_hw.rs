@@ -6,6 +6,9 @@ use super::*;
 #[cfg(not(any(target_arch = "riscv64", target_arch = "aarch64", target_arch = "x86_64")))]
 compile_error!("uart: no console UART for this ISA");
 
+/// Nothing takes what is written: no UART answers, and no firmware prints it.
+pub(super) static NO_OUTPUT: AtomicBool = AtomicBool::new(false);
+
 #[cfg(target_arch = "riscv64")]
 pub(super) mod ns16550a {
     use azos_drvkit::Mmio;
@@ -610,9 +613,6 @@ pub fn select_firmware_console(put: fn(u8)) {
 /// The registers are the kernel's own memory.
 #[cfg(any(target_arch = "riscv64", all(target_arch = "aarch64", target_os = "none")))]
 static NO_CONSOLE: AtomicBool = AtomicBool::new(false);
-
-/// Nothing takes what is written: no UART answers, and no firmware prints it.
-pub(super) static NO_OUTPUT: AtomicBool = AtomicBool::new(false);
 
 /// Make the 16550 at `base` (a physical address the boot maps as a device
 /// window) the console. Register `n` lives at `base + (n << reg_shift)`,

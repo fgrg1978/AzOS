@@ -25,6 +25,9 @@ static OBJECT: AtomicU32 = AtomicU32::new(0);
 static STORES: AtomicU32 = AtomicU32::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static WRITER_DONE: AtomicBool = AtomicBool::new(false);
+/// Where the mapper stands with its leaves in flight until the cloner has met it there: 1 while it maps, 2 while it unmaps.
+static AT: AtomicU32 = AtomicU32::new(0);
+static MET: AtomicU32 = AtomicU32::new(0);
 
 fn byte_at(phys: usize) -> &'static AtomicU8 {
     // SAFETY: a live frame of an object this task holds; the direct map covers it.
@@ -37,6 +40,17 @@ fn store_a_while(byte: &AtomicU8, seq: &mut u8) {
         byte.store(*seq, Ordering::Relaxed);
         STORES.fetch_add(1, Ordering::Relaxed);
         core::hint::spin_loop();
+    }
+}
+
+/// A clone lands in a map in flight by chance only, so the first two are waited for.
+fn stand(place: u32, byte: &AtomicU8, seq: &mut u8) {
+    if MET.load(Ordering::Acquire) + 1 != place {
+        return;
+    }
+    AT.store(place, Ordering::Release);
+    while MET.load(Ordering::Acquire) < place && !STOP.load(Ordering::Acquire) {
+        store_a_while(byte, seq);
     }
 }
 
@@ -62,10 +76,12 @@ fn writer(_: usize) {
         }
         // The frame the map read: a break cannot move it under a map in flight.
         let byte = byte_at(pages[0]);
+        stand(1, byte, &mut seq);
         store_a_while(byte, &mut seq);
         let _ = memobj_map_commit_ref(me, r, space, VA, 1, MapAccess::RW);
         store_a_while(byte, &mut seq);
         let _ = memobj_unmap_begin_ref(me, r);
+        stand(2, byte, &mut seq);
         store_a_while(byte, &mut seq);
         memobj_unmap_end_ref(me, r);
         // Out of every map: a clone may share now, and the next map breaks it.
@@ -76,6 +92,40 @@ fn writer(_: usize) {
     let _ = memobj_release_ref(me, r);
     aspace::destroy(space);
     WRITER_DONE.store(true, Ordering::Release);
+}
+
+/// Takes a clone and watches its byte across two stores. `true`: the clone has frames of its own.
+fn clone_holds_still(me: u32, r: u32) -> Result<bool, &'static str> {
+    let c = memobj_clone(me, r, me, MemPerms::ReadOnly).map_err(|_| "a clone failed")?;
+    let copied = memobj_describe_ref(c).is_ok_and(|d| d.cow_shared == 0);
+    let still = match memobj_page_phys_ref(c, 0) {
+        Ok(Some(phys)) => {
+            let byte = byte_at(phys);
+            let seen = byte.load(Ordering::Relaxed);
+            let from = STORES.load(Ordering::Relaxed);
+            crate::ktest::wait("the mapper stopped storing", || {
+                byte.load(Ordering::Relaxed) != seen || STORES.load(Ordering::Relaxed).wrapping_sub(from) >= 2
+            })
+            .and_then(|()| if byte.load(Ordering::Relaxed) == seen { Ok(()) } else { Err("a snapshot changed under a mapper's stores") })
+        }
+        _ => Err("a clone has no frame"),
+    };
+    let _ = memobj_release_ref(me, c);
+    still.map(|()| copied)
+}
+
+fn clones_hold_still(me: u32, r: u32) -> Result<(), &'static str> {
+    for place in 1..=2 {
+        crate::ktest::wait("the mapper never stood in a map", || AT.load(Ordering::Acquire) == place)?;
+        if !clone_holds_still(me, r)? {
+            return Err("a clone shared a frame with a map in flight");
+        }
+        MET.store(place, Ordering::Release);
+    }
+    for _ in 0..CLONES {
+        clone_holds_still(me, r)?;
+    }
+    Ok(())
 }
 
 azos_ktest::ktest_late! {
@@ -89,43 +139,18 @@ azos_ktest::ktest_late! {
             return Err("no object");
         };
         OBJECT.store(r, Ordering::Release);
-        STOP.store(false, Ordering::Release);
-        WRITER_DONE.store(false, Ordering::Release);
+        for n in [&STORES, &AT, &MET] {
+            n.store(0, Ordering::Release);
+        }
+        for f in [&STOP, &WRITER_DONE] {
+            f.store(false, Ordering::Release);
+        }
         azos_sched::task_create_affinity("mo-flight", writer, 0, azos_sched::DEFAULT_PRIORITY, (cpus - 1) as i8);
-        crate::ktest::wait("the mapper never stored", || STORES.load(Ordering::Relaxed) > 0)?;
-
-        let (mut copied, mut result) = (0u32, Ok(()));
-        for _ in 0..CLONES {
-            let Ok(c) = memobj_clone(me, r, me, MemPerms::ReadOnly) else {
-                result = Err("a clone failed");
-                break;
-            };
-            copied += u32::from(memobj_describe_ref(c).map_or(false, |d| d.cow_shared == 0));
-            let Ok(Some(phys)) = memobj_page_phys_ref(c, 0) else {
-                result = Err("a clone has no frame");
-                break;
-            };
-            let byte = byte_at(phys);
-            let seen = byte.load(Ordering::Relaxed);
-            let from = STORES.load(Ordering::Relaxed);
-            let moved = crate::ktest::wait("the mapper stopped storing", || {
-                byte.load(Ordering::Relaxed) != seen || STORES.load(Ordering::Relaxed).wrapping_sub(from) >= 2
-            })
-            .is_ok() && byte.load(Ordering::Relaxed) != seen;
-            let _ = memobj_release_ref(me, c);
-            if moved {
-                result = Err("a snapshot changed under a mapper's stores");
-                break;
-            }
-        }
+        let result = clones_hold_still(me, r);
         STOP.store(true, Ordering::Release);
-        crate::ktest::wait("the mapper never ended", || WRITER_DONE.load(Ordering::Acquire))?;
+        let ended = crate::ktest::wait("the mapper never ended", || WRITER_DONE.load(Ordering::Acquire));
         let _ = memobj_release_ref(me, r);
-        result?;
-        if copied == 0 {
-            return Err("no clone met a map in flight: the test tested nothing");
-        }
-        Ok(())
+        result.and(ended)
     }
 }
 

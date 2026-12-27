@@ -96,8 +96,13 @@ pub fn cpu_pressure_parts(slot: usize, now: u64, parts: &mut [crate::psi::Sample
     REPORTED.answer(slot, || crate::domain::slot_wakes(slot).map(|(key, _)| key), each).map(|(key, _)| key)
 }
 
-/// The Domain slot `slot` is about to hold a new Domain (`domain::create_child_with`): nothing of a former occupant stays in its cells.
-pub(super) fn psi_reset(slot: usize) {
+/// A new Domain under `parent` ([`crate::domain::NONE`]: a root), with nothing of its slot's former occupant in the pressure cells.
+pub fn new_domain(parent: crate::domain::Key) -> Option<crate::domain::Key> {
+    crate::domain::create_child_with(parent, psi_reset)
+}
+
+/// The Domain slot `slot` is about to hold a new Domain: nothing of a former occupant stays in its cells.
+fn psi_reset(slot: usize) {
     if azos_limits::SCHED_PSI {
         REPORTED.reset(slot, || all_cells().for_each(|c| c.reset(slot)));
     }

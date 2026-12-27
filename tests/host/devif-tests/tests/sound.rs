@@ -439,7 +439,8 @@ fn the_bounds_are_the_topologys_and_the_mic_effect_is_a_row_word() {
     let want = format!("pub const AUDIO_RATE_HZ: (u32, u32) = ({}, {});", fmt_us(RATE_HZ_MIN), fmt_us(RATE_HZ_MAX));
     assert!(t.contains(&want), "topology rate bounds drifted from `{want}`");
     assert!(t.contains(&format!("pub const AUDIO_CHANNELS_MAX: u8 = {CHANNELS_MAX};")), "channel bound drifted");
-    assert!(t.contains("Mic = \"mic\","), "EffectKind::Mic is the `mic` effect of Sound::open");
+    let words = read("crates/core/topology/src/types/words.rs");
+    assert!(words.contains("Mic = \"mic\","), "EffectKind::Mic is the `mic` effect of Sound::open");
 }
 
 /// `8_000`, as the topology spells it.

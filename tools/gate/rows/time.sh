@@ -156,7 +156,7 @@ gate_rows_wdt_esb_aarch64() {
     par "wdt: i6300esb armed at power-off canary (aarch64)" wdt_esb_row aarch64 offcanary
 } # gate rows
 
-# gate-slot: x86_64_machine_check_stops_records_halts 50
+# gate-slot: tickless_idle_wakeups_row 30
 gate_rows_wdt_esb_x86_64() {
     par "wdt: i6300esb armed and kicked (x86_64)" wdt_esb_row x86_64 alive
     par "wdt: i6300esb resets a stalled kernel (x86_64)" wdt_esb_row x86_64 reset
@@ -234,6 +234,12 @@ host_job opt_host_row "time: ptpd row with the option on" ptpd-tests CONFIG_PTPD
 host_job host_canary_row "time: ptp master any canary" ptpd-tests ptp-master-any-canary unlisted_master_is_ignored
 } # gate rows
 
+
+# gate-slot: lazy_host_row 250
+gate_rows_time_ptp_nanos_unchecked_canary() {
+host_job host_canary_row "time: ptp nanos unchecked canary" ptpd-tests ptp-nanos-unchecked-canary the_checked_in_ptp_frames_replay_clean
+} # gate rows
+
 # gate-slot: host_cfg_row 960
 gate_rows_rtc_late_arm_canary() {
 host_job host_canary_row "rtc: pl031 late arm canary" drivers-tests rtc-late-arm-canary pl031_late_arm_is_refused
@@ -292,4 +298,42 @@ host_job host_canary_row "time: ntp dhcp majority canary" ntpd-tests ntp-dhcp-ma
 # gate-slot: lazy_host_row 250
 gate_rows_time_ntpd_min_sources_canary() {
 host_job host_canary_row "time: ntpd min sources canary" ntpd-tests ntpd-min-sources-ignored-canary min_sources_is_honoured
+} # gate rows
+
+# gate-slot: ntpd_boot_row 10
+gate_rows_ntpd_boot_row() {
+# NTPD.ELF on the gate's x86_64 cell (kernel SNTP client off), its NIC on a `-netdev dgram` link to
+# tools/gate/ntp_peer.py, the whole network: the lease and time servers at 10.0.2.10 to .13, some of which lie by an
+# hour. The daemon needs two servers that agree (NTPD_MIN_SOURCES=2) and offers the clock the measurement of one of
+# them, which the clock takes (slewed or stepped). No other network is there, so the line comes from the peer's answers.
+#   two:      .10 and .11 tell the truth
+#   outvoted: .10 and .11 tell the truth, .12 lies: an honest server is the one followed
+#   canary:   .10 tells the truth, .12 and .13 lie: the liars are the majority, so the honest-server marker is absent
+ntpd_boot_row() { # ntpd_boot_row <label> <PASS|FAIL> <server spec>...
+    local label="$1" expect="$2" plog def qport pport ppid spec list="" srv=()
+    shift 2
+    for spec in "$@"; do srv+=(--server "$spec"); list="${list:+$list,}${spec%%:*}"; done
+    mkdir -p "$ROW_DIR"; plog="$ROW_DIR/ntp.peer.$expect.log"; def="$ROW_DIR/ush-x86-ntpd-$expect.config"
+    if ! python3 tools/gate/ntp_peer.py --self-test >"$plog" 2>&1; then
+        printf "  %-26s" "${label}..."; bad; echo "      ntp_peer.py --self-test failed: $plog"; return
+    fi
+    { cat "$GATE_CELLS/$GATE_DEFC_X86.config"
+      printf '# CONFIG_NTP_CLIENT is not set\nCONFIG_NTPD=y\nCONFIG_NTPD_SERVERS="%s"\nCONFIG_NTPD_MIN_SOURCES=2\n' "$list"; } >"$def"
+    read -r qport pport <<<"$(python3 -c 'import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')"
+    python3 tools/gate/ntp_peer.py --listen "$pport" --qemu "$qport" "${srv[@]}" >"$plog" 2>&1 &
+    ppid=$!
+    USH_X86_DEFCONFIG="$def" USH_FORBID="$RECOVERY_PROMPT_RE|\[ntpd\] .*not running" \
+        USH_QEMU_EXTRA="-netdev dgram,id=net0,local.type=inet,local.host=127.0.0.1,local.port=$qport,remote.type=inet,remote.host=127.0.0.1,remote.port=$pport -device virtio-net-device,netdev=net0" \
+        ushell_row "$label" x86 "qemu" "$expect" "#wait \[ntpd\] ([0-9]+ servers agree|no measurement)
+echo ntpd-round-done" 240 "[ntpd] AzOS NTP daemon" \
+        're:^\[ntpd\] 2 servers agree; \[10, 0, 2, 1[01]\] offset -?[0-9]+ ns: (slewed|stepped)'
+    kill "$ppid" 2>/dev/null; wait "$ppid" 2>/dev/null
+    rm -f "$plog" "$def"
+}
+par -s "time: ntpd syncs from two servers (x86)" ntpd_boot_row "time: ntpd syncs from two servers (x86)" PASS 10.0.2.10 10.0.2.11
+par -s "time: ntpd outvotes a false server (x86)" ntpd_boot_row "time: ntpd outvotes a false server (x86)" PASS 10.0.2.10 10.0.2.11 10.0.2.12:3600
+par -s "time: ntpd outvotes a false server (x86) canary" ntpd_boot_row "time: ntpd outvotes a false server (x86) canary" FAIL 10.0.2.10 10.0.2.12:3600 10.0.2.13:3600
 } # gate rows

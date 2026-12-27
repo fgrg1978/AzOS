@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # topology: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 53
+# api_level 54
 accounts::const MAX_HELD	const MAX_HELD: usize = 8
 accounts::const RECORD_AT	const RECORD_AT: usize = 64
 accounts::const RECORD_END	const RECORD_END: usize = TAG_AT + 4
@@ -331,7 +331,7 @@ builder::~sensors::const INA219_DECLARED	const INA219_DECLARED: bool = INA219.1 
 builder::~tools::const SWAP_MAIN	const SWAP_MAIN: SwapSpec<'static> = SwapSpec { name: MaybeStr::from_bytes(b"main"), partition: matc...#3fc632247a
 builder::~view_caps::const LOCKED_POWER_LAUNCH	const LOCKED_POWER_LAUNCH: bool = azos_limits::USERSPACE_POWER && azos_limits::CONSOLE_LOGIN
 builder::~view_caps::const NET_RESOLVE_OPS	const NET_RESOLVE_OPS: u64 = 1 <<1
-crate::const API_LEVEL	const API_LEVEL: u16 = 53
+crate::const API_LEVEL	const API_LEVEL: u16 = 54
 crate::enum AdmissionError	enum AdmissionError
 crate::enum AdmissionError/BadDevice	
 crate::enum AdmissionError/BadExport	
@@ -445,7 +445,7 @@ crate::use azos_abi::guid::from_text as guid_from_text
 crate::use builder::{default_minimal, fill_default_minimal}	#[cfg(feature = "builtin-images")]
 crate::use deadline::{band_entry, BandEntry, DeadlineRefusal, ProfileFault, SchedProfile, RT_BAND_THRESHOLD}	
 crate::use memory::{frames_for, units_for, MemReport, MemoryRefusal, RowMem, AUTORUN_ROW, RING3_DEFAULT_PAGES, TOPOLOGY_PAGE}	
-crate::use parser::{parse_binding, parse_caps, parse_caps_filling, parse_sched, Binding, ParseError}	
+crate::use parser::{parse_binding, parse_caps, parse_caps_at, parse_caps_filling, parse_sched, parse_sched_at, Binding, ParseError, Place}	
 crate::use paths::{CAPS_SIG_PATH, CAPS_TOML_PATH, SCHED_SIG_PATH, SCHED_TOML_PATH}	
 crate::use state::{early_read, get, init, init_with, installed, is_ready, peek, try_init_with, EarlyRead, InitError, Installed, TryInitError}	
 crate::use types::BusDevice	
@@ -731,7 +731,7 @@ minors::fn Minor::needs	const fn needs(self) -> &'static str
 minors::fn Minor::number	const fn number(self) -> u16
 minors::fn Minor::read_by	const fn read_by(self, file_minor: u16) -> bool
 neverallow::const Env::BUILD	const BUILD: Self = Self { desktop: azos_limits::USE_DESKTOP, certifiable: !azos_limits::TOPOLOGY_DEVICE_ALLOW}
-neverallow::const RULES	const RULES: [Rule; 29] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#b3c5e68fb1
+neverallow::const RULES	const RULES: [Rule; 30] = [Rule { id: "actuation-outside-actuation-row", text: "no ring-3 row holds ...#1c5a3c441b
 neverallow::enum Holder	enum Holder
 neverallow::enum Holder/Role(Role)	
 neverallow::enum Holder/Row(&'static str)	
@@ -880,14 +880,17 @@ parser::fn motor_write_conflict	fn motor_write_conflict(topology: &Topology<'_>)
 parser::fn parse_binding	fn parse_binding(input: &[u8]) -> Result<Binding, ParseError>
 parser::fn parse_binding_for_posture	fn parse_binding_for_posture(input: &[u8], hardened: bool) -> Result<Binding, ParseError>
 parser::fn parse_caps	fn parse_caps<'a>(input: &'a [u8], topology: &mut Topology<'a>) -> Result<(), ParseError>
+parser::fn parse_caps_at	fn parse_caps_at<'a>(input: &'a [u8], topology: &mut Topology<'a>, place: &mut Place<'a>) -> Result<(), ParseError>
 parser::fn parse_caps_filling	fn parse_caps_filling<'a>(input: &'a [u8], topology: &mut Topology<'a>, fill: &crate::install::Fill<'_>) -> Result<(), ParseError>
 parser::fn parse_energy	#[cfg(feature = "energy")] fn parse_energy(input: &[u8]) -> Result<azos_energy::EnergySpec, ParseError>
 parser::fn parse_sched	fn parse_sched<'a>(input: &'a [u8], topology: &mut Topology<'a>) -> Result<(), ParseError>
+parser::fn parse_sched_at	fn parse_sched_at<'a>(input: &'a [u8], topology: &mut Topology<'a>, place: &mut Place<'a>) -> Result<(), ParseError>
 parser::impl impl From<AdmissionError> for ParseError	
 parser::struct Binding	struct Binding
 parser::struct MotorWriteConflict	struct MotorWriteConflict
 parser::use azos_rings::version::{FormatError, Version}	
 parser::use grant::{dir_letters, grant_keys, grant_reserved_keys, grant_takes_ops, perm_letters, task_endpoint_prefix, wake_grants, wake_source}	
+parser::use place::Place	
 parser::~grant::fn dir_letters	fn dir_letters() -> &'static [(u8, DirRights)]
 parser::~grant::fn grant_keys	fn grant_keys() -> &'static [&'static str]
 parser::~grant::fn grant_reserved_keys	fn grant_reserved_keys() -> &'static [&'static str]
@@ -896,6 +899,10 @@ parser::~grant::fn perm_letters	fn perm_letters() -> &'static [(u8, CapPerms)]
 parser::~grant::fn task_endpoint_prefix	fn task_endpoint_prefix() -> &'static str
 parser::~grant::fn wake_grants	fn wake_grants() -> &'static [(CapKind, &'static str, WakeKind)]
 parser::~grant::fn wake_source	fn wake_source(kind: CapKind, target: &[u8]) -> Option<WakeKind>
+parser::~place::fn Place::key	fn key(&self) -> &'a str
+parser::~place::fn Place::row	fn row(&self) -> &'a str
+parser::~place::impl impl core::fmt::Display for Place<'_>	
+parser::~place::struct Place	struct Place<'a> @opaque
 paths::const CAPS_SIG_PATH	const CAPS_SIG_PATH: &[u8] = b"/fat/CAPS.SIG"
 paths::const CAPS_TOML_PATH	const CAPS_TOML_PATH: &[u8] = b"/fat/CAPS.TOM"
 paths::const SCHED_SIG_PATH	const SCHED_SIG_PATH: &[u8] = b"/fat/SCHED.SIG"
@@ -1001,6 +1008,7 @@ signed::fn check_binding	fn check_binding(b: &Binding, sched: &[u8], ctx: &Devic
 signed::fn check_tree	fn check_tree(caps: &[u8], in_use: Option<crate::parser::DtbSource>) -> Result<(), SignedRefusal>
 signed::fn decide	const fn decide(policy: SourcePolicy, candidate: Candidate) -> SourceAction
 signed::fn fill_signed	fn fill_signed<'a>(topo: &mut Topology<'a>, files: &SignedFiles<'a>, key: &[u8], ctx: &DeviceContext) -> Result<Option<u64>, SignedRefusal>
+signed::fn fill_signed_at	fn fill_signed_at<'a>(topo: &mut Topology<'a>, files: &SignedFiles<'a>, key: &[u8], ctx: &DeviceCont...#b0373242cf
 signed::fn floor_mark	fn floor_mark(caps: &[u8]) -> bool
 signed::fn generation	fn generation(files: &SignedFiles<'_>, key: &[u8]) -> Result<Generation, SignedRefusal>
 signed::fn launch_grant_withheld	fn launch_grant_withheld(topo: &Topology<'_>, cap: &crate::types::CapSpec<'_>) -> bool
@@ -1799,6 +1807,7 @@ types::use irq_thread::{IrqLineClass, IrqThreadSpec, IRQ_THREAD_PERIOD_RANGE_US,
 types::use package::{PackageKey, PACKAGE_CPU_WEIGHT_MAX}	
 types::use pressure::{PressureSpec, PRESSURE_TERMINATES_MAX, VICTIM_PREFIX}	
 types::use sensor::{SensorChip, SensorPlace, SensorSpec, Shunt, GNSS_BAUD, I2C_DEVICE_ADDR, SHUNT_DROP_UV}	
+types::use words::{ActivityTrigger, AudioDir, Axis, EffectKind, FieldbusKind, KeyPurpose, KeySource, LeaseFallback, UsbAuthorize}	
 types::~grant_target::fn BusDevice::code	const fn code(&self) -> u32
 types::~grant_target::fn BusDevice::is_spelled	fn is_spelled(&self, target: &str) -> bool
 types::~grant_target::fn BusDevice::read	fn read(target: &str) -> Option<Self>

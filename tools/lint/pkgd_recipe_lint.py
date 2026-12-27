@@ -98,8 +98,22 @@ def parser_sources():
     return out
 
 
-def features_read(sources):
-    return {f for text in sources.values() for f in re.findall(r'\bfeature\s*=\s*"([^"]+)"', text)} - NOT_FOR_PKGD
+def test_hooks():
+    """The kernel's compile-time test hooks (tools/lint/areas/*/compile_time_hooks.tsv): no product selects one."""
+    areas, out = os.path.join(ROOT, "tools/lint/areas"), set()
+    for area in sorted(os.listdir(areas)):
+        path = os.path.join(areas, area, "compile_time_hooks.tsv")
+        if os.path.isfile(path):
+            with open(path, encoding="utf-8") as f:
+                out |= {ln.split("\t", 1)[0] for ln in f if ln.strip() and not ln.startswith("#")}
+    return out
+
+
+def features_read(sources, hooks=frozenset()):
+    """The features the parser reads that pkgd must share with its kernel. A test hook only adds what a gate topology
+    needs, so pkgd built without it is the stricter parser."""
+    seen = {f for text in sources.values() for f in re.findall(r'\bfeature\s*=\s*"([^"]+)"', text)}
+    return seen - NOT_FOR_PKGD - set(hooks)
 
 
 def features_listed(images_mk):
@@ -120,8 +134,8 @@ def key_faults(programs, makefiles):
     return out
 
 
-def list_faults(sources, images_mk, manifests, userspace_mk):
-    seen, listed, out = features_read(sources), features_listed(images_mk), []
+def list_faults(sources, images_mk, manifests, userspace_mk, hooks=frozenset()):
+    seen, listed, out = features_read(sources, hooks), features_listed(images_mk), []
     if not seen or not listed:
         return ["nothing scanned: the parser reads no feature, or mk/images.mk has no pkgd_parser_features"]
     out += [f"{PARSER} reads feature {f}, which mk/images.mk pkgd_parser_features leaves out"
@@ -327,8 +341,11 @@ def self_test():
         ("no choice written", choice_faults("t", [], False)),
         ("a kernel feature lost", build_faults("t", dict(good, features=set()), good)),
     )
+    hooked =dict(src, **{"rows.rs": '#[cfg(feature = "x-row")]'})
+    seeded += (("a test hook the kernel's tables do not list", list_faults(hooked, images, {"p": toml}, recipe)),)
     bad = [f"self-test: not reported: {what}" for what, faults in seeded if not faults]
     clean = list_faults(src, images, {"p": toml}, recipe) + build_faults("t", dict(good), good) + key_faults(programs, guarded)
+    clean += list_faults(hooked, images, {"p": toml}, recipe, {"x-row"})
     return bad + [f"self-test: a matching build is reported: {c}" for c in clean]
 
 
@@ -351,14 +368,14 @@ def main(argv):
     if argv == ["--self-test"]:
         faults, done = self_test(), "self-test"
     else:
-        sources = parser_sources()
-        faults, done = list_faults(sources, read("mk/images.mk"), {p: read(p) for p in MANIFESTS}, read("mk/userspace.mk")), "lists"
+        sources, hooks = parser_sources(), test_hooks()
+        faults, done = list_faults(sources, read("mk/images.mk"), {p: read(p) for p in MANIFESTS}, read("mk/userspace.mk"), hooks), "lists"
         faults += key_faults(ring3_manifests(), {f"mk/{m}": read(f"mk/{m}") for m in sorted(os.listdir(os.path.join(ROOT, "mk"))) if m.endswith(".mk")})
         if not argv:
             done = f"{len(CLASSES)} configurations and the signers"
             for c in CLASSES:
                 try:
-                    faults += class_faults(*c, features_read(sources))
+                    faults += class_faults(*c, features_read(sources, hooks))
                 except CommandFailed as e:
                     print(f"pkgd recipe: {c[0]}: {e}")
                     return 2

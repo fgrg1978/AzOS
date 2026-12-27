@@ -542,7 +542,7 @@ gate_rows_ktest_row() {
         fi
         # A test that wants CPUs may skip only on a machine without them.
         [ -n "$why" ] || { why="$(ktest_cpu_skip "$log" "${KTEST_SMP:-4}")" && why="skipped for want of CPUs on a -smp ${KTEST_SMP:-4} machine: $why" || why=""; }
-        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show: $why" || why=""; }
+        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show, or a latched start that is not this row's: $why" || why=""; }
         local qwhy=""
         if [ "$qrc" = timeout ]; then qwhy="QEMU did not power off"
         elif [ -z "$want" ] && [ "$qrc" != 0 ]; then qwhy="QEMU exit status $qrc after a clean run"
@@ -987,8 +987,8 @@ gate_rows_ktest_sched_tpidr_canary_arm() {
     par "ktest percpu accessor canary (rv)" ktest_row "ktest percpu accessor canary (rv)" rv ",percpu-accessor-race-canary" "percpu_accessors_read_masked"
     par "ktest percpu accessor canary (arm)" ktest_row "ktest percpu accessor canary (arm)" arm ",percpu-accessor-race-canary" "percpu_accessors_read_masked"
     par "ktest tlb scan-bound canary (rv)" ktest_row "ktest tlb scan-bound canary (rv)" rv ",tlb-bound-canary" "tlb_shootdown_cross_cpu"
-    par "ktest IMU frozen-stamp canary (rv)" ktest_row "ktest IMU frozen-stamp canary (rv)" rv ",sensor-ts-freeze" "sensors_imu_stamped_at_acquisition safety_geofence_breach_latches_estop"
-    par "ktest IMU frozen-stamp canary (arm)" ktest_row "ktest IMU frozen-stamp canary (arm)" arm ",sensor-ts-freeze" "sensors_imu_stamped_at_acquisition safety_geofence_breach_latches_estop"
+    par "ktest IMU frozen-stamp canary (rv)" ktest_row "ktest IMU frozen-stamp canary (rv)" rv ",sensor-ts-freeze" "sensors_imu_stamped_at_acquisition safety_geofence_breach_latches_estop motor_commander_exit_stops_its_wheels"
+    par "ktest IMU frozen-stamp canary (arm)" ktest_row "ktest IMU frozen-stamp canary (arm)" arm ",sensor-ts-freeze" "sensors_imu_stamped_at_acquisition safety_geofence_breach_latches_estop motor_commander_exit_stops_its_wheels"
     # `classes::current` reads the hart id and its slot with interrupts on
     # (the hart-id-then-table audit, front percpu-hazard-b): the one test red.
     par "ktest percpu hazard canary (rv)" ktest_row "ktest percpu hazard canary (rv)" rv ",percpu-hazard-canary" "percpu_hazard_reads_are_masked"
@@ -1261,7 +1261,7 @@ gate_rows_x86_ktest_row() {
         # The verdict also rides on QEMU's exit status (isa-debug-exit, see
         # kernel/src/ktest.rs power_off): 1 after a clean run, 3 after a failed one.
         [ -n "$why" ] || { why="$(ktest_cpu_skip "$log" "${KTEST_SMP:-4}")" && why="skipped for want of CPUs on a -smp ${KTEST_SMP:-4} machine: $why" || why=""; }
-        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show: $why" || why=""; }
+        [ -n "$why" ] || { why="$(ktest_host_skip "$log" "${KTEST_QEMU_EXTRA:-}")" && why="skipped for a stopped CPU the log does not show, or a latched start that is not this row's: $why" || why=""; }
         local qwhy=""
         if [ "$X86_QRC" = stopped ]; then qwhy="QEMU did not power off"
         elif [ -z "$want" ] && [ "$X86_QRC" != 1 ]; then qwhy="QEMU exit status $X86_QRC after a clean run, not 1"
@@ -1485,10 +1485,10 @@ gate_rows_ktest_tlb_local_only_canary_x86() {
     par "ktest lockdep canaries (x86)" x86_ktest_row "ktest lockdep canaries (x86)" "" \
         "$KTEST_LOCKDEP_CANARIED" "$KTEST_LOCKDEP_CANARIES"
     # GR3: see `ktest exit status canary (rv)`; x86_64's clean status is 1.
-    # KTEST_STATUS_CANARIED already names `irq_storm_is_contained` (every ISA
-    # reads the irq-budget record).
+    # microvm has no IOMMU, and the test reads the boot's record of it
+    # (`x86_ir_absence_is_recorded`).
     par "ktest exit status canary (x86)" ktest_status_canary_row x86_ktest_row "ktest exit status canary (x86)" "" \
-        "$KTEST_STATUS_CANARIED" "$KTEST_STATUS_CANARIES"
+        "$KTEST_STATUS_CANARIED x86_ir_absence_is_recorded" "$KTEST_STATUS_CANARIES"
     # see `ktest rcu canaries (rv)`.
     par "ktest rcu canaries (x86)" x86_ktest_row "ktest rcu canaries (x86)" "" \
         "$KTEST_RCU_CANARIED" "$KTEST_RCU_CANARIES"

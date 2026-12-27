@@ -12,7 +12,8 @@ they walk, and the domain that owns one device's page table. One stage,
 per-device bypass / block / single-stage translation; no ATS, no PASID, no
 nested translation, no interrupt remapping. Field layouts were checked
 against the public specifications and the Linux and QEMU headers, and are
-tested against hand-computed vectors. no_std, no allocator, host-tested via
+tested against hand-computed vectors. no_std; a domain's mapping records are
+on the heap. Host-tested via
 tests/host/iommu-tests.
 """
 

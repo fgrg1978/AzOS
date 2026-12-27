@@ -25,10 +25,14 @@ tools/gate/gate_tier.sh
     comment above it), each opened by `# gate-slot: NAME [SEQ]`; a block runs to the next such line.
 The pieces of a slot run by SEQ, then area, then name; no SEQ runs last. Two areas adding rows or lints
 touch only their own files.
+A section is refused when a command its `par`, `par_row` or `host_job` lines run (or one its own wrapper of
+that command runs outside an if, case or loop) is defined only further down the driver: the row would end
+in `command not found`.
 """
 import argparse
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -233,6 +237,139 @@ class Tier:
 
 TARGETS = {t.name: t for t in (Ci, Tier)}
 
+FUNC = re.compile(r"([ \t]*)([A-Za-z_][A-Za-z0-9_]*)\(\) *([{(])")
+RUNNER = re.compile(r"(?:^|&&|\|\||;|\bthen\b|\bdo\b|\belse\b)\s*(par_row|par|host_job)\s+(.*)$")
+ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+OPENS = re.compile(r"(if|case|while|until|for)\b")
+CLOSES = re.compile(r"(?:^|[;\s])(fi|esac|done)\b")
+
+
+def words(text):
+    try:
+        return shlex.split(text, comments=True)
+    except ValueError:
+        return text.split()
+
+
+def logical(lines):
+    """(index of the first physical line, text) of each command line, continuations joined."""
+    out, buf, start = [], "", 0
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("#") and not buf:
+            continue
+        if not buf:
+            start = i
+        if line.endswith("\\\n"):
+            buf += line[:-2] + " "
+            continue
+        out.append((start, buf + line))
+        buf = ""
+    return out
+
+
+def run_target(runner, ws):
+    if runner == "par_row" and ws[:1] in (["-s"], ["-w"]):
+        ws = ws[1:]
+    if runner != "par":
+        return ws[0] if ws else None
+    i = 0
+    while i < len(ws) and ws[i].startswith("-"):
+        i += 2 if ws[i] == "-n" else 1
+    return ws[i + 1] if i + 1 < len(ws) else None
+
+
+def runs_of(text, top_only):
+    """What a command line runs for sure: the target of a runner, else its first non-assignment word."""
+    m = RUNNER.search(text)
+    if m:
+        return run_target(m[1], words(m[2]))
+    if top_only:
+        return None
+    return next((w for w in words(re.split(r"&&|\|\||\|", text.strip())[0]) if not ASSIGN.match(w)), None)
+
+
+def function_end(lines, i, indent, opener):
+    if lines[i].rstrip().endswith("}" if opener == "{" else ")"):
+        return i
+    close = indent + ("}" if opener == "{" else ")")
+    j = i + 1
+    while j < len(lines) and not lines[j].startswith(close):
+        j += 1
+    return j
+
+
+def section_parts(lines):
+    """([(index, top-level line)], {name: (index, the commands its body runs unconditionally)}) of a section body;
+    a definition inside a definition is the outer one's business."""
+    top, defs, i = [], {}, 0
+    while i < len(lines):
+        m = FUNC.match(lines[i])
+        if not m:
+            top.append((i, lines[i]))
+            i += 1
+            continue
+        end = function_end(lines, i, m[1], m[3])
+        if end == i:
+            body = [lines[i][m.end():].rstrip().rstrip(")}").rstrip().rstrip(";") + "\n"]
+        else:
+            body = lines[i + 1:end]
+        cmds, depth = [], 0
+        for _, text in logical(body):
+            t = text.strip()
+            opened = bool(OPENS.match(t))
+            if depth == 0 and not opened and not FUNC.match(t) and not t.startswith(("{", "}", "local ", "return")):
+                cmds.append(runs_of(t, False))
+            depth += opened
+            if depth and CLOSES.search(t):
+                depth -= 1
+        defs.setdefault(m[2], (i, [c for c in cmds if c]))
+        i = end + 1
+    return top, defs
+
+
+def late_runs(root, target, text):
+    """`file:line: ...` for each runner command of a section that is defined only after the section's call."""
+    if not target.sources:
+        return []
+    lines = text.splitlines(keepends=True)
+    defined, called = {}, {}
+    for n, line in enumerate(lines):
+        m = FUNC.match(line)
+        if m:
+            defined.setdefault(m[2], n)
+        call = row_layout.CALL.fullmatch(line)
+        if call:
+            called.setdefault(call[1], n)
+    sections, owner = {}, {}
+    for path in target.parts(root):
+        rel = os.path.relpath(path, root)
+        rl = path.read_text().splitlines(keepends=True)
+        for i, line in enumerate(rl):
+            if row_layout.DEF.fullmatch(line):
+                name = line[:-len("() {\n")]
+                end = rl.index(row_layout.END, i)
+                top, defs = section_parts(rl[i + 1:end])
+                sections[name] = (rel, i + 2, top, defs)
+                for sub in defs:
+                    owner.setdefault(sub, []).append(name)
+    out = []
+    for name, (rel, first, top, defs) in sorted(sections.items()):
+        at = called.get(name)
+        if at is None:
+            continue
+        for start, line in logical([text for _, text in top]):
+            chain = [runs_of(line, True)]
+            for c in chain:
+                if c in defs:
+                    chain += [d for d in defs[c][1] if d not in chain]
+            for c in chain:
+                if not c or c in defs or (c not in defined and c not in owner):
+                    continue
+                if defined.get(c, at + 1) <= at or any(called.get(o, at) < at for o in owner.get(c, [])):
+                    continue
+                out.append(f"{rel}:{first + top[start][0]}: {name} runs {c}, defined only after the section's call")
+    return out
+
 
 def render(root, target, template=None):
     template = template if template is not None else (Path(root) / target.template).read_text()
@@ -255,6 +392,9 @@ def render(root, target, template=None):
             out.append(line)
     if by_slot:
         raise ValueError("no `#@slot` in the engine for: " + " ".join(sorted(by_slot)))
+    late = late_runs(root, target, "".join(out))
+    if late:
+        raise ValueError("a row runs a command before its definition:\n  " + "\n  ".join(late))
     return "".join(out)
 
 
@@ -397,6 +537,31 @@ def self_test():
         (root / Tier.template).unlink()
         (root / "tools/lint/areas/a/lint_paths.tsv").write_text("three\t*\n")
         refuses("lint without a row", lambda: migrate(root, Tier), '"one"')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "tools/gate/ci").mkdir(parents=True)
+        (root / row_layout.ROWS).mkdir()
+        (root / Ci.template).write_text("#!/bin/bash\n#@sources\n#@slot s\nlate() { :; }\n#@slot t\n")
+
+        def rows(*secs):
+            (root / row_layout.ROWS / "a.sh").write_text(
+                "".join(f"{gate(slot)}gate_rows_{n}() {{\n{body}}} # gate rows\n" for n, slot, body in secs))
+
+        rows(("one", "s", 'par "x" late\n'))
+        refuses("late runner", lambda: render(root, Ci), "a.sh:3", "gate_rows_one runs late")
+        rows(("one", "t", 'par "x" late\n'))
+        expect("runner after its definition", "gate_rows_one" in render(root, Ci))
+        rows(("one", "s", 'w() { V=1 late "$@"; }\npar -n 2 "x" w\n'))
+        refuses("late wrapper", lambda: render(root, Ci), "a.sh:4", "runs late")
+        rows(("one", "s", 'w() {\n    if [ "$1" = y ]; then\n        late\n    fi\n}\nhost_job w "x"\n'))
+        expect("wrapper's guarded call", "gate_rows_one" in render(root, Ci))
+        rows(("use", "s", 'par_row -s helper "x"\n'), ("def", "t", "helper() { :; }\n"))
+        refuses("helper of a later section", lambda: render(root, Ci), "gate_rows_use runs helper")
+        rows(("use", "t 20", 'par_row -s helper "x"\n'), ("def", "t 10", "helper() { :; }\n"))
+        expect("helper of an earlier section", "gate_rows_use" in render(root, Ci))
+        rows(("one", "s", 'stub() (\n    late() { :; }\n)\n# par "x" late\npar "x" true\n'))
+        expect("commented runner", "gate_rows_one" in render(root, Ci))
     for label in failures:
         print(f"gen_driver self-test: FAIL {label}")
     print("gen_driver self-test: " + ("FAIL" if failures else "ok"))

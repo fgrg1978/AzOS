@@ -30,6 +30,7 @@ azos_random_hook = { path = "../../lib/random-hook" }
 [features]
 # Signed topology parser features selected from the kernel build (mk/images.mk).
 cap-refusal-canary = ["azos_topology/cap-refusal-canary"]
+ipc-endpoint-canary = ["azos_topology/ipc-endpoint-canary"]
 profile-actuation = ["azos_topology/profile-actuation"]
 effect-leases = ["azos_topology/effect-leases"]
 effect-freshness = ["azos_topology/effect-freshness"]

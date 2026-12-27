@@ -8,7 +8,7 @@ use azos_arch::ARCH;
 use azos_arch_api::{Cpu, Mmu, PagePerms, PAGE_SIZE};
 use azos_sync::SpinLock;
 use crate::addr::PhysAddr;
-use crate::kstack_lists::{area_step, slot_in, Lists};
+use crate::kstack_lists::{area_step, guard_below, slot_in, Lists};
 use crate::pmm;
 use crate::vmm;
 
@@ -84,6 +84,12 @@ pub fn in_window(va: usize) -> bool { va.wrapping_sub(BASE) < WINDOW }
 
 pub fn slot_holding(sp: usize) -> usize {
     slot_in(sp.wrapping_sub(1).wrapping_sub(area_base()), SLOTS, STRIDE, SIZE).unwrap_or(usize::MAX)
+}
+
+/// The slot whose stack ran out when `addr` lies in a guard: a fault there, or `sp - 1` of a full stack. Asked by a trap that
+/// already left the stack (x86_64's #DF); it takes no lock and touches no memory of the window.
+pub fn guard_of(addr: usize) -> Option<usize> {
+    guard_below(addr.wrapping_sub(area_base()), SLOTS, STRIDE, SIZE)
 }
 
 /// Before any user root copies the kernel half. False when the window overlaps a mapping. Canary `stack-guard-skip` (`guard_too`): every stack is mapped with its guard, so an overflow runs into the slot above.

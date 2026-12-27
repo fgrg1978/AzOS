@@ -20,6 +20,9 @@ pub mod clock_view;
 #[path = "../../../../userspace/services/ptpd/src/l2.rs"]
 pub mod l2;
 
+#[cfg(any(fuzzing, test))]
+pub mod fuzz_entry;
+
 #[cfg(test)]
 #[macro_use]
 #[path = "../../host_skip.rs"]

@@ -70,6 +70,52 @@ pub fn draw_arming(draw: fn(&mut [u8]) -> bool) {
     let _ = WARRANTS.compare_exchange(WARRANTS_WAIT, WARRANTS_DRAWN, Ordering::AcqRel, Ordering::Acquire);
 }
 
+/// This boot holds the stop for a control machine nobody accepted unfinished ([`crate::unfinished`]): no warrant is judged.
+/// Kept apart from [`WARRANTS`], which the stop-state distrust moves, and from [`SAFE_MODE`], which the boot-good mark reads.
+static UNFINISHED: AtomicBool = AtomicBool::new(false);
+/// A bit per kind of release refused for it, so each kind is recorded once.
+static UNFINISHED_TOLD: AtomicU8 = AtomicU8::new(0);
+
+/// Hold the latch for the rest of this boot: no release is taken, a stop still is. Before any actuator exists.
+pub fn hold_unfinished() {
+    UNFINISHED.store(true, Ordering::Release);
+    estop_activate();
+}
+
+/// Is the latch held for an unfinished machine?
+pub fn unfinished_held() -> bool {
+    UNFINISHED.load(Ordering::Acquire)
+}
+
+/// Host tests start every test from a boot that holds nothing.
+#[cfg(not(target_os = "none"))]
+pub fn test_lift_unfinished() {
+    UNFINISHED.store(false, Ordering::Release);
+    UNFINISHED_TOLD.store(0, Ordering::Release);
+}
+
+/// `Rule::EstopRelease` cause: this boot holds the latch for an unfinished machine. The second word is the kind of release:
+/// [`RELEASE_PURPOSE_LATCH`], [`RELEASE_PURPOSE_HOLD`], [`UNFINISHED_PAST_DEAD`] or [`UNFINISHED_RELAX`].
+pub const RELEASE_CAUSE_UNFINISHED: u64 = 8;
+/// The kind of a release past a held source that is no longer evaluated.
+pub const UNFINISHED_PAST_DEAD: u8 = 3;
+/// The kind of a relaxation.
+pub const UNFINISHED_RELAX: u8 = 4;
+
+/// Refused before the key, the device and the signature, so the reason is always this one; the first refusal of each kind
+/// is recorded, and a sender who repeats it fills nothing.
+fn unfinished_open(kind: u8) -> Result<(), ReleaseDenial> {
+    if !UNFINISHED.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let bit = 1u8 << kind;
+    if UNFINISHED_TOLD.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+        azos_decision::record_receipt(azos_decision::Rule::EstopRelease, azos_decision::Verdict::Refuse, 0,
+                                      [RELEASE_CAUSE_UNFINISHED, u64::from(kind), 0]);
+    }
+    Err(ReleaseDenial::Unfinished)
+}
+
 /// Whether a warrant that names an arming (`named`), or none, may be judged at all.
 fn warrants_open(named: bool) -> Result<(), ReleaseDenial> {
     match WARRANTS.load(Ordering::Acquire) {
@@ -805,6 +851,7 @@ pub const RESTOP_REASON_RELEASE: u64 = 1 << 32;
 /// is re-armed instead, unless the warrant names it and it is no longer evaluated.
 pub fn estop_release_if(proof: ReleaseAuthority) -> Release {
     match proof.arming {
+        _ if unfinished_held() => Release::NotAtArming,
         Some(arming) if arming < 1 << ARMING_BITS => estop_deactivate_unchecked(Some(armed_word(arming)), proof.past),
         _ => Release::NotAtArming,
     }
@@ -1097,6 +1144,8 @@ pub enum ReleaseDenial {
     /// This boot started from a stop state its TPM does not vouch for: only a release of the arming it drew is taken
     /// ([`distrust_recorded_warrants`]).
     Distrusted,
+    /// This boot holds the latch for an unfinished machine ([`hold_unfinished`]): nothing is released until a new boot.
+    Unfinished,
 }
 
 impl ReleaseDenial {
@@ -1109,6 +1158,7 @@ impl ReleaseDenial {
             ReleaseDenial::NonceNotDurable => 4,
             ReleaseDenial::NoDurableRecorder => 5,
             ReleaseDenial::Distrusted => 6,
+            ReleaseDenial::Unfinished => 7,
         }
     }
 }
@@ -1169,6 +1219,7 @@ pub fn verify_operator_relax_for(
     nonce: u64,
     sig: &[u8; RELEASE_SIG_BYTES],
 ) -> Result<(), ReleaseDenial> {
+    unfinished_open(UNFINISHED_RELAX)?;
     if body.len() > RELAX_BODY_MAX {
         return Err(ReleaseDenial::BadOrReplayedProof);
     }
@@ -1268,6 +1319,11 @@ pub fn verify_operator_release_for(
     nonce: u64,
     sig: &[u8; RELEASE_SIG_BYTES],
 ) -> Result<ReleaseAuthority, ReleaseDenial> {
+    unfinished_open(match target {
+        ReleaseTarget::Latch { .. } => RELEASE_PURPOSE_LATCH,
+        ReleaseTarget::LatchPastDead { .. } => UNFINISHED_PAST_DEAD,
+        ReleaseTarget::Hold { .. } => RELEASE_PURPOSE_HOLD,
+    })?;
     let key = operator_pubkey().ok_or(ReleaseDenial::NoAuthorityKey)?;
     let device = device_for(dev_build)?;
     warrants_open(!matches!(target, ReleaseTarget::Hold { .. }))?;
@@ -1439,6 +1495,10 @@ pub const ESTOP_ACTION_STOP_SETTING: u8 = 27;
 pub const STOP_SETTING_PIN_UNREAD: u32 = 1 << 30;
 /// The signed topology of a device that accepted one before was refused, and the fence's sources, the battery rows and the safe states in it.
 pub const STOP_SETTING_TOPOLOGY: u32 = 1 << 31;
+
+/// `SAFETY_ESTOP` code of the latch an unfinished control machine starts with on a real board ([`hold_unfinished`]).
+/// `detail` 0. Recorded and never replayed: it is a state of this boot, not a stop somebody gave.
+pub const ESTOP_ACTION_UNFINISHED: u8 = 28;
 
 /// Does a stack-canary pass that found `ok` of `total` canaries intact latch
 /// the e-stop? Not while the latch holds: a corrupt stack would otherwise repeat the stop and its record every pass.

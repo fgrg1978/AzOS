@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 # SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 # devif: public items, written by tools/lint/api_surface.py; change with --update --reason, never by hand
-# api_level 34
+# api_level 35
 acpi::const ACPI_ID	const ACPI_ID: u32 = 0x4143_5049
 acpi::const ARGS	const ARGS: usize = 3
 acpi::const ENDPOINT	const ENDPOINT: &str = "endpoint.acpi"
@@ -301,7 +301,7 @@ clock::trait Clock/fn status	fn status(&self) -> Out<Status> @req
 compositor::const ENDPOINT	const ENDPOINT: &str = "endpoint.compositor"
 compositor::const SAFETY_BADGE	const SAFETY_BADGE: u32 = 1 <<29
 compositor::fn grant_badge	const fn grant_badge(perms: u8) -> Option<u32>
-crate::const API_LEVEL	const API_LEVEL: u16 = 34
+crate::const API_LEVEL	const API_LEVEL: u16 = 35
 crate::const IFACES	const IFACES: &[Iface] = &[Iface { name: "entropy", id: ENTROPY_ID, key: key::ENTROPY, resource: no_...#7b503ca9bf
 crate::field Iface.id	u32
 crate::field Iface.key	u16
@@ -774,7 +774,17 @@ key::const UART	const UART: u16 = 18
 key::const VCPU	const VCPU: u16 = 21
 key::const VM	const VM: u16 = 20
 key::const VOLUME	const VOLUME: u16 = 28
+keys::alg::const ED25519	const ED25519: u16 = 1
+keys::alg::const HKDF_SHA256	const HKDF_SHA256: u16 = 0x8002
+keys::alg::const ML_DSA_65	const ML_DSA_65: u16 = 2
+keys::alg::const NONE	const NONE: u16 = 0
+keys::alg::const SERVED	const SERVED: [u16; 3] = [ED25519, SIV_CHACHA20_HMAC_SHA256, HKDF_SHA256]
+keys::alg::const SIV_CHACHA20_HMAC_SHA256	const SIV_CHACHA20_HMAC_SHA256: u16 = 0x8001
+keys::alg::const SLH_DSA_SHA2_128S	const SLH_DSA_SHA2_128S: u16 = 3
+keys::alg::fn public_bytes	const fn public_bytes(alg: u16) -> usize
+keys::alg::fn sig_bytes	const fn sig_bytes(alg: u16) -> usize
 keys::backend::const BOOT	const BOOT: u8 = 1
+keys::backend::const DEVICE	const DEVICE: u8 = 4
 keys::backend::const TPM_NV	const TPM_NV: u8 = 2
 keys::backend::const VOLATILE	const VOLATILE: u8 = 0
 keys::backend::const VOLUME	const VOLUME: u8 = 3
@@ -784,12 +794,15 @@ keys::const KEX_INPUT_MAX	const KEX_INPUT_MAX: usize = 18 * 4096
 keys::const KEYS_ID	const KEYS_ID: u32 = 0x4B45_5953
 keys::const NAME_WORDS	const NAME_WORDS: usize = 2
 keys::const PROOF_BYTES	const PROOF_BYTES: usize = 128
+keys::const PUBLIC_MAX	const PUBLIC_MAX: usize = alg::most(false)
+keys::const PUBLIC_WORDS	const PUBLIC_WORDS: usize = PUBLIC_MAX.div_ceil(8)
 keys::const SEALED_WORDS	const SEALED_WORDS: usize = 6
-keys::const SIGN_BUF_MIN	const SIGN_BUF_MIN: usize = if SIGN_MSG_MAX> SIG_BYTES { SIGN_MSG_MAX } else { SIG_BYTES }
+keys::const SIGN_BUF_MIN	const SIGN_BUF_MIN: usize = if SIGN_MSG_MAX> SIG_MAX { SIGN_MSG_MAX } else { SIG_MAX }
 keys::const SIGN_MSG_MAX	const SIGN_MSG_MAX: usize = 256
-keys::const SIG_BYTES	const SIG_BYTES: usize = 64
+keys::const SIG_MAX	const SIG_MAX: usize = alg::most(true)
 keys::envelope::const IMAGE	const IMAGE: u8 = 1
 keys::envelope::const OWNER	const OWNER: u8 = 0
+keys::field Policy.alg	u16
 keys::field Policy.backend	u8
 keys::field Policy.envelope	u8
 keys::field Policy.max_uses	u32
@@ -802,6 +815,7 @@ keys::fn Credential::words	fn words(&self) -> &[u64; BLOCK_WORDS]
 keys::impl impl Drop for Credential	
 keys::impl impl Wire for Credential	
 keys::impl impl Wire for Policy	
+keys::mod alg	
 keys::mod backend	
 keys::mod envelope	
 keys::mod purpose	
@@ -830,7 +844,7 @@ keys::trait Keys/fn login_drop	fn login_drop(&mut self, end_session: u32) -> Out
 keys::trait Keys/fn login_grant	fn login_grant(&mut self, user: [u64; NAME_WORDS]) -> Out<u64> @req
 keys::trait Keys/fn login_prove	fn login_prove(&mut self, buf: Cap<KeyBuf>, user: [u64; NAME_WORDS]) -> Out<()> @req
 keys::trait Keys/fn login_report	fn login_report(&mut self, kind: u32, admitted: u32, attempt: u32, reason: u32, user: [u64; NAME_WORDS]) -> Out<()> @req
-keys::trait Keys/fn public	fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]> @req
+keys::trait Keys/fn public	fn public(&mut self, key: u32) -> Out<[u64; PUBLIC_WORDS]> @req
 keys::trait Keys/fn seal	fn seal(&mut self, key: u32, data: [u64; BLOCK_WORDS]) -> Out<[u64; SEALED_WORDS]> @req
 keys::trait Keys/fn sign	fn sign(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32> @req
 keys::trait Keys/fn sign_kex	fn sign_kex(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32> @req

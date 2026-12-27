@@ -19,12 +19,17 @@ fn name(s: &[u8]) -> [u8; NAME_LEN] {
     n
 }
 
+/// The algorithm of `purpose`, or one for a purpose that is none.
+fn alg_of(purpose: u8) -> Alg {
+    Alg::SERVED.into_iter().find(|a| a.serves(purpose)).unwrap_or(Alg::SivChaCha20HmacSha256)
+}
+
 fn policy(purpose: u8) -> Policy {
-    Policy { purpose, envelope: Envelope::Owner, backend: Backend::Volatile, wrappable: false, max_uses: 0, ttl_s: 0 }
+    named(purpose, Backend::Volatile, Envelope::Owner)
 }
 
 fn named(purpose: u8, backend: Backend, envelope: Envelope) -> Policy {
-    Policy { purpose, envelope, backend, wrappable: false, max_uses: 0, ttl_s: 0 }
+    Policy { purpose, alg: alg_of(purpose), envelope, backend, wrappable: false, max_uses: 0, ttl_s: 0 }
 }
 
 fn store() -> Keystore<8> {
@@ -167,7 +172,7 @@ fn an_expired_slot_is_reused_with_a_new_handle() {
     let new = ks.insert(&OWNER_A, 6, policy(purpose::SIGN), &NO_NAME, &[2; 32]).unwrap();
     assert_ne!(old, new, "a handle is not reused with its slot");
     assert_eq!(ks.admit(&OWNER_A, 6, old, purpose::SIGN, true).err(), Some(Refusal::NoKey));
-    assert_eq!(*ks.admit(&OWNER_A, 6, new, purpose::SIGN, true).unwrap().secret(), [2; 32]);
+    assert_eq!(ks.admit(&OWNER_A, 6, new, purpose::SIGN, true).unwrap().secret(), Some(&[2; 32]));
 }
 
 #[test]
@@ -311,14 +316,14 @@ fn no_root_no_key() {
 
 #[test]
 fn the_roots_are_indexed_by_backend() {
-    assert_eq!(Backend::Volatile.root_index(), None);
+    assert_eq!((Backend::Volatile.root_index(), Backend::Device.root_index()), (None, None));
     let idx = [Backend::Boot, Backend::TpmNv, Backend::Volume].map(|b| b.root_index().unwrap());
     assert_eq!(idx, [0, 1, 2]);
     assert_eq!(ROOTS, 3);
-    for v in 0..4u8 {
+    for v in 0..5u8 {
         assert_eq!(Backend::from_u8(v).unwrap() as u8, v);
     }
-    assert!(Backend::from_u8(4).is_none() && Envelope::from_u8(2).is_none());
+    assert!(Backend::from_u8(5).is_none() && Envelope::from_u8(2).is_none());
 }
 
 #[test]
@@ -414,17 +419,213 @@ fn a_changed_block_does_not_open() {
     }
 }
 
+/// Mutant: drop the algorithm from `wrap_aad`: the "another algorithm" line opens.
 #[test]
-fn a_wrapped_key_comes_back_as_the_same_secret() {
-    // `wrap` then `unwrap`: the target's purpose is the aad, and the unwrapper finds it by trying the four.
+fn a_wrapped_key_comes_back_as_the_same_secret_purpose_and_algorithm() {
     let wrapping = derive_child(&[1; 32], &name(b"w"), purpose::WRAP);
     let target = [0x5C; 32];
-    let blob = siv_seal(&wrapping, purpose::SIGN, &target);
-    let found: Vec<u8> = [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP]
-        .into_iter()
-        .filter(|&p| siv_open(&wrapping, p, &blob) == Some(target))
-        .collect();
-    assert_eq!(found, vec![purpose::SIGN]);
+    for p in [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP] {
+        let blob = wrap_key(&wrapping, &policy(p), &target);
+        assert_eq!(unwrap_key(&wrapping, &blob), Ok((p, alg_of(p), target)), "purpose {p}");
+        assert_eq!(unwrap_key(&[2; 32], &blob), Err(UnwrapRefusal::NotOpen), "another wrapping key");
+    }
+    // A signer wrapped as a sealer's algorithm is not a policy anyone can make, and is not opened as one.
+    let odd = wrap_key(&wrapping, &Policy { alg: Alg::SivChaCha20HmacSha256, ..policy(purpose::SIGN) }, &target);
+    assert_eq!(unwrap_key(&wrapping, &odd), Err(UnwrapRefusal::NotOpen), "another algorithm");
+}
+
+/// A block of the shape before keys named their algorithm (the purpose alone bound) is refused by name and its secret not let out.
+/// Mutant: drop the old-shape probe from `unwrap_key`: it answers `NotOpen`.
+#[test]
+fn a_key_wrapped_in_the_old_shape_is_refused_by_name() {
+    let wrapping = derive_child(&[1; 32], &name(b"w"), purpose::WRAP);
+    for p in [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP] {
+        let old = siv_seal(&wrapping, p, &[0x5C; 32]);
+        assert_eq!(unwrap_key(&wrapping, &old), Err(UnwrapRefusal::OldShape), "purpose {p}");
+    }
+    assert_eq!(unwrap_key(&wrapping, &siv_seal(&wrapping, AAD_DATA, &[0x5C; 32])), Err(UnwrapRefusal::NotOpen), "sealed data is no key");
+}
+
+/// **Canary** `key-alg-unnamed-canary`: id 0 reads as Ed25519 and the first line is red.
+#[test]
+fn an_unnamed_algorithm_is_refused_not_read_as_ed25519() {
+    assert_eq!(Alg::from_id(0), Err(AlgRefusal::Unnamed));
+    // Reserved signature ids (ML-DSA-65, SLH-DSA) and unknown ones are refused with their own id.
+    for id in [2u16, 3, 4, 0x7FFF, 0x8000, 0x8003, u16::MAX] {
+        assert_eq!(Alg::from_id(id), Err(AlgRefusal::Unserved(id)), "id {id:#x}");
+    }
+    for a in Alg::SERVED {
+        assert_eq!(Alg::from_id(a.id()), Ok(a));
+    }
+    assert_eq!(Alg::Ed25519.sig_alg().map(|s| s.id()), Some(1), "a signing id is the signed formats' id");
+}
+
+/// One algorithm per purpose: `derive_persistent` keeps keys apart by purpose, so a second signing algorithm must join its info before it is served.
+/// Mutant: let Ed25519 serve `SEAL`: red.
+#[test]
+fn each_purpose_has_one_algorithm() {
+    for p in [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP] {
+        assert_eq!(Alg::SERVED.into_iter().filter(|a| a.serves(p)).count(), 1, "purpose {p}");
+    }
+    let mut ks = store();
+    for p in [purpose::SIGN, purpose::SEAL, purpose::DERIVE, purpose::WRAP] {
+        for a in Alg::SERVED.into_iter().filter(|a| !a.serves(p)) {
+            assert_eq!(ks.insert(&OWNER_A, 0, Policy { alg: a, ..policy(p) }, &NO_NAME, &[1; 32]), Err(MakeError::BadPolicy), "{a:?} for {p}");
+        }
+    }
+}
+
+/// Sizes follow the algorithm.
+#[test]
+fn sizes_follow_the_algorithm() {
+    assert_eq!((Alg::Ed25519.sig_len(), Alg::Ed25519.public_len()), (64, 32));
+    for a in [Alg::SivChaCha20HmacSha256, Alg::HkdfSha256] {
+        assert_eq!((a.sig_len(), a.public_len()), (0, 0), "{a:?}");
+    }
+    assert_eq!((SIG_MAX, PUBLIC_MAX), (64, 32));
+}
+
+/// A key device for the tests: Ed25519 keys by slot from seeds it keeps to itself, with switches to fail and to lie.
+struct FakeDevice {
+    id: u16,
+    seeds: [[u8; 32]; 2],
+    fail: std::cell::Cell<bool>,
+    lie: std::cell::Cell<bool>,
+    asked: std::cell::Cell<u32>,
+}
+
+impl FakeDevice {
+    fn new(id: u16) -> Self {
+        FakeDevice { id, seeds: [[0xD1; 32], [0xD2; 32]], fail: false.into(), lie: false.into(), asked: 0.into() }
+    }
+
+    fn public(&self, slot: usize) -> [u8; 32] {
+        public_key(&self.seeds[slot])
+    }
+}
+
+impl KeyDevice for FakeDevice {
+    fn id(&self) -> u16 {
+        self.id
+    }
+
+    fn sign(&self, slot: u32, msg: &[u8], out: &mut [u8; SIG_MAX]) -> Result<usize, DeviceFault> {
+        self.asked.set(self.asked.get() + 1);
+        let seed = self.seeds.get(slot as usize).filter(|_| !self.fail.get()).ok_or(DeviceFault)?;
+        let mut sig = sign(seed, msg);
+        sig[0] ^= u8::from(self.lie.get());
+        out[..sig.len()].copy_from_slice(&sig);
+        Ok(sig.len())
+    }
+}
+
+fn device_policy() -> Policy {
+    named(purpose::SIGN, Backend::Device, Envelope::Owner)
+}
+
+fn enrol(ks: &mut Keystore<8>, dev: &FakeDevice, slot: u32) -> u32 {
+    ks.insert_device(&OWNER_A, 0, device_policy(), &name(b"dev"), dev.id, slot, &dev.public(slot as usize)).unwrap()
+}
+
+/// Admission answers the device and slot of a device key and the bytes of any other, never both.
+/// Mutant: give `Held::Device` the enrolled public key as its `secret()`: the first assertion is red.
+#[test]
+fn admission_of_a_device_key_names_the_device_and_gives_no_bytes() {
+    let dev = FakeDevice::new(7);
+    let mut ks = store();
+    let h = enrol(&mut ks, &dev, 1);
+    let adm = ks.admit(&OWNER_A, 0, h, purpose::SIGN, true).unwrap();
+    assert_eq!((adm.secret(), adm.place()), (None, Place::Device { store: 7, slot: 1 }));
+    let soft = make(&mut ks, &OWNER_A, policy(purpose::SIGN));
+    let adm = ks.admit(&OWNER_A, 0, soft, purpose::SIGN, true).unwrap();
+    assert_eq!((adm.secret(), adm.place()), (Some(&[0x5A; 32]), Place::Bytes(&[0x5A; 32])));
+    assert_eq!(dev.asked.get(), 0, "admission asks the device nothing");
+}
+
+/// A device key is made only by naming its device: never from bytes, never derived from a root.
+/// Mutant: drop the `Backend::Device` refusal of `insert_before`: the first assertion is red. Put `derive_persistent`'s guard back to `Volatile` only: the second is.
+#[test]
+fn a_device_key_never_carries_bytes() {
+    let mut ks = store();
+    assert_eq!(ks.insert(&OWNER_A, 0, device_policy(), &name(b"dev"), &[1; 32]), Err(MakeError::BadPolicy));
+    assert_eq!(derive_persistent(&ROOT, &OWNER_A, &device_policy(), &name(b"dev")), None);
+}
+
+/// **Canary** `device-key-wrappable-canary`: a wrappable device key is admitted and the first assertion is red.
+#[test]
+fn a_device_key_is_never_wrappable() {
+    let dev = FakeDevice::new(7);
+    let mut ks = store();
+    let wrappable = Policy { wrappable: true, ..device_policy() };
+    assert_eq!(ks.insert_device(&OWNER_A, 0, wrappable, &name(b"dev"), 7, 0, &dev.public(0)), Err(MakeError::BadPolicy));
+    let h = enrol(&mut ks, &dev, 0);
+    assert_eq!(ks.admit(&OWNER_A, 0, h, NEED_WRAPPABLE, true).err(), Some(Refusal::Refused(Reason::NotAllowed)));
+}
+
+/// A device key signs, is named, and its enrolled public key has its algorithm's length.
+/// Mutant: drop any one clause of `insert_device`'s check: its line is red.
+#[test]
+fn a_device_key_is_a_named_signer_of_its_length() {
+    let dev = FakeDevice::new(7);
+    let mut ks = store();
+    let pk = dev.public(0);
+    assert_eq!(ks.insert_device(&OWNER_A, 0, named(purpose::SEAL, Backend::Device, Envelope::Owner), &name(b"d"), 7, 0, &pk), Err(MakeError::BadPolicy), "a sealer");
+    assert_eq!(ks.insert_device(&OWNER_A, 0, device_policy(), &NO_NAME, 7, 0, &pk), Err(MakeError::BadPolicy), "no name");
+    assert_eq!(ks.insert_device(&OWNER_A, 0, device_policy(), &name(b"d"), 7, 0, &pk[..31]), Err(MakeError::BadPolicy), "a short key");
+    assert_eq!(ks.insert_device(&OWNER_A, 0, policy(purpose::SIGN), &name(b"d"), 7, 0, &pk), Err(MakeError::BadPolicy), "another backend");
+}
+
+/// A device key is signed by its device or not at all: no device, another device, or a failing one give an error, and nothing else signs.
+/// Mutant: answer a missing device with `Ok`: the first assertion is red.
+#[test]
+fn a_device_key_signs_on_its_device_only() {
+    let dev = FakeDevice::new(7);
+    let other = FakeDevice::new(8);
+    let mut ks = store();
+    let h = enrol(&mut ks, &dev, 1);
+    let adm = ks.admit(&OWNER_A, 0, h, purpose::SIGN, true).unwrap();
+    let mut out = [0u8; SIG_MAX];
+    assert_eq!(sign_with(&adm, None, b"m", &mut out), Err(UseError::NoDevice));
+    assert_eq!(sign_with(&adm, Some(&other), b"m", &mut out), Err(UseError::NoDevice), "another store");
+    assert_eq!(other.asked.get(), 0);
+    dev.fail.set(true);
+    assert_eq!(sign_with(&adm, Some(&dev), b"m", &mut out), Err(UseError::DeviceFault));
+    assert_eq!(out, [0; SIG_MAX], "nothing in its place");
+    dev.fail.set(false);
+    let n = sign_with(&adm, Some(&dev), b"m", &mut out).unwrap();
+    assert_eq!(n, Alg::Ed25519.sig_len());
+    assert!(sig_verify_message(&dev.public(1), out[..n].try_into().unwrap(), b"m"));
+    let mut pk = [0u8; PUBLIC_MAX];
+    assert_eq!(public_of(&adm, &mut pk), Ok(32));
+    assert_eq!(pk[..32], dev.public(1), "the enrolled key");
+}
+
+/// **Canary** `device-signature-unverified-canary`: the bad signature leaves and the assertion is red.
+#[test]
+fn a_device_signature_that_does_not_verify_is_not_let_out() {
+    let dev = FakeDevice::new(7);
+    let mut ks = store();
+    let h = enrol(&mut ks, &dev, 0);
+    let adm = ks.admit(&OWNER_A, 0, h, purpose::SIGN, true).unwrap();
+    dev.lie.set(true);
+    let mut out = [0u8; SIG_MAX];
+    assert_eq!((sign_with(&adm, Some(&dev), b"m", &mut out), out), (Err(UseError::Unverified), [0; SIG_MAX]));
+}
+
+/// A key the keystore holds signs in software with its algorithm's lengths; a key that does not sign gives nothing.
+/// Mutant: make `signer` skip the purpose: the sealer line answers `Ok`.
+#[test]
+fn a_held_key_signs_with_the_lengths_of_its_algorithm() {
+    let mut ks = store();
+    let h = make(&mut ks, &OWNER_A, policy(purpose::SIGN));
+    let adm = ks.admit(&OWNER_A, 0, h, purpose::SIGN, true).unwrap();
+    let mut out = [0u8; SIG_MAX];
+    let mut pk = [0u8; PUBLIC_MAX];
+    assert_eq!((sign_with(&adm, None, b"m", &mut out), public_of(&adm, &mut pk)), (Ok(64), Ok(32)));
+    assert!(sig_verify_message(&pk, out[..64].try_into().unwrap(), b"m"));
+    let seal = make(&mut ks, &OWNER_A, policy(purpose::SEAL));
+    let adm = ks.admit(&OWNER_A, 0, seal, purpose::SEAL, true).unwrap();
+    assert_eq!((sign_with(&adm, None, b"m", &mut out), public_of(&adm, &mut pk)), (Err(UseError::NotSigner), Err(UseError::NotSigner)));
 }
 
 fn hex(b: &[u8]) -> String {

@@ -117,6 +117,7 @@ fn encode(p: &Policy) -> MsgDesc {
 fn a_policy_round_trips() {
     let p = Policy {
         purpose: keys::purpose::WRAP,
+        alg: 0xBEEF,
         envelope: keys::envelope::IMAGE,
         backend: keys::backend::VOLUME,
         wrappable: true,
@@ -130,6 +131,8 @@ fn a_policy_round_trips() {
     // Each field alone moves one thing.
     for q in [
         Policy { purpose: 1, ..Policy::default() },
+        Policy { alg: 1, ..Policy::default() },
+        Policy { alg: 0x8000, ..Policy::default() },
         Policy { envelope: 1, ..Policy::default() },
         Policy { backend: 3, ..Policy::default() },
         Policy { wrappable: true, ..Policy::default() },
@@ -173,7 +176,7 @@ fn credential_leaves_no_copy() {
 /// **Canary.** Stop failing the reader on the reserved bits: the cases below go green.
 #[test]
 fn reserved_bits_of_a_policy_are_malformed() {
-    for (w0, w1) in [(1u64 << 25, 0u64), (1 << 31, 0), (0, 1 << 32), (0, u64::MAX)] {
+    for (w0, w1) in [(1u64 << 25, 0u64), (1 << 31, 0), (0, 1 << 48), (0, 1 << 63), (0, u64::MAX)] {
         let mut d = MsgDesc { version: MSG_VERSION, n_words: 2, ..MsgDesc::default() };
         d.words[0] = w0;
         d.words[1] = w1;
@@ -181,4 +184,34 @@ fn reserved_bits_of_a_policy_are_malformed() {
         let _ = Policy::get(&mut r);
         assert!(r.finish().is_err(), "{w0:#x} {w1:#x}");
     }
+}
+
+/// The algorithm is bits 32..48 of the second word; a policy of the shape before it (those bits zero) reads as [`keys::alg::NONE`], which the server refuses.
+/// Mutant: read the algorithm from bits 32..48 of the first word: the first assertion is red.
+#[test]
+fn the_algorithm_has_its_own_bits() {
+    let mut d = MsgDesc { version: MSG_VERSION, n_words: 2, ..MsgDesc::default() };
+    d.words[0] = u64::from(keys::purpose::SIGN) | 0x0001_0000_0000;
+    d.words[1] = 7 | u64::from(keys::alg::ED25519) << 32;
+    let mut r = Reader::new(&d);
+    let p = Policy::get(&mut r);
+    assert!(r.finish().is_ok());
+    assert_eq!((p.alg, p.max_uses, p.ttl_s), (keys::alg::ED25519, 1, 7));
+    d.words[1] = 7;
+    assert_eq!(Policy::get(&mut Reader::new(&d)).alg, keys::alg::NONE);
+}
+
+/// Sizes follow the algorithm: a signature and a public key have their algorithm's lengths, and the buffers the longest served.
+#[test]
+fn sizes_follow_the_algorithm() {
+    use keys::alg;
+    assert_eq!((alg::sig_bytes(alg::ED25519), alg::public_bytes(alg::ED25519)), (64, 32));
+    for id in [alg::NONE, alg::ML_DSA_65, alg::SLH_DSA_SHA2_128S, alg::SIV_CHACHA20_HMAC_SHA256, alg::HKDF_SHA256, 0xFFFF] {
+        assert_eq!((alg::sig_bytes(id), alg::public_bytes(id)), (0, 0), "{id:#x}");
+    }
+    let most = |f: fn(u16) -> usize| alg::SERVED.into_iter().map(f).max().unwrap();
+    assert_eq!((keys::SIG_MAX, keys::PUBLIC_MAX), (most(alg::sig_bytes), most(alg::public_bytes)));
+    assert_eq!(keys::PUBLIC_WORDS * 8, keys::PUBLIC_MAX.next_multiple_of(8));
+    assert!(keys::SIGN_BUF_MIN >= keys::SIG_MAX && keys::SIGN_BUF_MIN >= keys::SIGN_MSG_MAX);
+    assert!(!alg::SERVED.contains(&alg::NONE) && !alg::SERVED.contains(&alg::ML_DSA_65));
 }

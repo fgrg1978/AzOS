@@ -108,3 +108,4 @@ devif	34	keys.login_confirm: the passphrase of an administrator for one order ov
 devif	34	a passphrase confirms one order over SSH; a stream ends with its client (+5 -0 ~1)
 hwbus	19	a window over the firmware's screen is refused: WindowRefusal::Screen (+1 -0 ~1)
 drv_api	13	a disk's interrupt is told late or lost by the time its row lasted (+2 -0 ~2)
+devif	35	key policies name their algorithm: signature and public key lengths follow it (+15 -1 ~3)

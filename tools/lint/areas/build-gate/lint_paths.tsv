@@ -52,6 +52,7 @@ file size ratchet	*.rs *.S *.sh *.py tools/lint/areas/*/file_size.tsv tools/lint
 allow attributes	*.rs tools/lint/allow_attr.tsv
 forbid unsafe	*.rs *Cargo.toml tools/lint/forbid_unsafe.tsv tools/lint/unsafe_budget.py @areas @maint
 parser shared state	@src tools/lint/parser_shared_state_lint.py @areas @maint
+overflow policy	@src tools/lint/overflow_policy_lint.py tools/lint/parser_shared_state_lint.py @areas @maint
 duplication lint	crates/** kernel/** arch/** userspace/** micro/** @areas @maint tools/lint/duplication_lint.py tools/lint/test_names.py tools/dev/rename_tests.py
 comment ratio	*.rs *Cargo.toml
 comment strip	tools/lint/comment_strip.py tools/lib/codestrip.py tools/lint/comment_ratio.* tools/lint/test_names.py tools/dev/rename_tests.py @areas @maint
@@ -69,7 +70,7 @@ make help targets	Makefile mk/fetch.mk tools/build/make_help.txt @defconfigs
 cargo deny	@cargo deny.toml
 third_party versions	*
 fetch inventory	tools/** Makefile mk/fetch.mk .gitmodules rust-toolchain.toml third_party/** @kconfig *.sh
-deny ignores	@cargo deny.toml mk/vars.mk third_party/advisory-db/** third_party/vendor/paste/Cargo.toml tests/host/tls-tests/tests/rsa.rs tests/host/tls-tests/tests/nist.rs tools/lint/deny_stale_ignore.py tools/lint/deny_ignore_guards.tsv
+deny ignores	@cargo deny.toml mk/vars.mk third_party/advisory-db/** third_party/vendor/paste/Cargo.toml tests/host/tls-tests/tests/rsa.rs tests/host/tls-tests/tests/nist.rs tools/lint/deny_stale_ignore.py tools/lint/deny_ignore_guards.tsv tools/lint/third_party_versions.py third_party/known_cves.tsv third_party/MANIFEST.json third_party/VENDOR_PIN tools/gate/netboot/uboot_build.sh
 lock freshness	@cargo tools/lint/lock_fresh.py
 tcb crate boundary	@cargo tools/lint/tcb_check.sh tools/lint/test_tcb_check.sh tools/lint/tcb_off_image.tsv tools/build/pick_python.sh tools/build/python_ok.py
 lint selection	tools/lint/lint_touched.sh @gaterows @areas @maint

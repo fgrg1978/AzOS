@@ -842,6 +842,7 @@ pub fn memobj_paged_set_size_ref(r: u32, new_size: u64) -> Result<(), PagedError
 pub fn memobj_paged_close_ref(r: u32) -> Result<(), PagedError> {
     for _ in 0..PAGED_TRIES {
         memobj_paged_writeback_ref(r)?;
+        let mut freed = Reclaim::new();
         let mut regions = MEMOBJS.lock();
         let i = paged_slot(&regions, r)?;
         let o = &mut regions[i];
@@ -852,9 +853,10 @@ pub fn memobj_paged_close_ref(r: u32) -> Result<(), PagedError> {
         if o.pages.any(Mark::Dirty) || o.pages.any(Mark::Flushing) {
             continue; // written again since the pass: flush that too
         }
-        let freed = release_locked(o, MEMOBJ_KERNEL_OWNER);
+        let dropped = release_locked(o, MEMOBJ_KERNEL_OWNER, &mut freed);
         drop(regions);
-        return freed.map(Reclaim::free).ok_or(MemObjError::Busy.into());
+        freed.free();
+        return dropped.then_some(()).ok_or(MemObjError::Busy.into());
     }
     Err(MemObjError::Busy.into())
 }

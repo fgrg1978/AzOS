@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! The kernel-stack slot lists under two flushers: a slot is invalidated once and reaches `free` once.
 
-use crate::kstack_lists::{area_step, slot_in, Lists};
+use crate::kstack_lists::{area_step, guard_below, slot_in, Lists};
 
 const S: usize = 9;
 
@@ -92,4 +92,23 @@ fn stack_bytes_name_their_slot_and_guards_name_none() {
     }
     assert_eq!(slot_in(SLOTS * STRIDE, SLOTS, STRIDE, SIZE), None, "past the slots");
     assert_eq!(slot_in(0usize.wrapping_sub(1), SLOTS, STRIDE, SIZE), None, "below them");
+}
+
+/// What a trap that left the stack asks (x86_64's #DF): `sp - 1` of a push that faulted names the slot whose stack ran out.
+/// Canary: `off % stride > size` misses the guard's lowest byte; `above <= slots` names a slot past the last.
+#[test]
+fn a_guard_names_the_stack_above_it() {
+    const SLOTS: usize = 4;
+    const STRIDE: usize = 0x8000;
+    const SIZE: usize = 0x4000;
+    for s in 1..SLOTS {
+        let bottom = s * STRIDE;
+        assert_eq!(guard_below(bottom - 1, SLOTS, STRIDE, SIZE), Some(s), "a full stack's next push");
+        assert_eq!(guard_below(bottom - 224, SLOTS, STRIDE, SIZE), Some(s), "a frame under the bottom");
+        assert_eq!(guard_below((s - 1) * STRIDE + SIZE, SLOTS, STRIDE, SIZE), Some(s), "the guard's lowest byte");
+        assert_eq!(guard_below(bottom, SLOTS, STRIDE, SIZE), None, "the stack's own bottom byte");
+        assert_eq!(guard_below((s - 1) * STRIDE + SIZE - 1, SLOTS, STRIDE, SIZE), None, "the stack below, at its top");
+    }
+    assert_eq!(guard_below((SLOTS - 1) * STRIDE + SIZE, SLOTS, STRIDE, SIZE), None, "above the last slot");
+    assert_eq!(guard_below(0usize.wrapping_sub(1), SLOTS, STRIDE, SIZE), None, "below slot 0");
 }

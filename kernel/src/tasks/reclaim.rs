@@ -586,6 +586,9 @@ fn last_resort_look(per_ms: u64) {
     use azos_topology::types::PRESSURE_TERMINATES_MAX;
     let Some(topo) = azos_topology::get() else { return };
     let Some(service) = topo.pressure_service() else { return };
+    if canary!("last-resort-skip") {
+        return;
+    }
     if azos_sched::scheduler::freezer::pending() {
         LAST_RESORT.lock().hold();
         return;

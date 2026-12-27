@@ -28,7 +28,10 @@ once (`chain`). The roots are the Rust functions each ISA's trap entry
 WHAT IT DOES NOT SEE, and therefore why this is a LOWER bound:
   * Indirect calls through a function pointer or a vtable are not followed:
     a `jalr`/`blr` or an x86_64 thunk call through a register loaded from
-    memory. Their count is printed.
+    memory. Their count is printed. The static tables of `TABLES` are the
+    exception: their caller gets an edge to every function they name. A
+    kernel task's entry is not a root either: its stack is measured only
+    from the traps that run on it.
   * A function whose sp the dataflow cannot bound (stack_frames.py) is
     charged the part it can; the chain fails through one unless
     stack_frames.UNBOUNDED_ALLOWED gives its reason.
@@ -53,6 +56,7 @@ walk decides the verdict (see `longest`); 2 when the image cannot be read.
 import argparse
 import collections
 import os
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../lib"))
@@ -67,6 +71,78 @@ ROOTS = {
     "aarch64": ("aarch64_trap_entry", "aarch64_trap_resched"),
     "x86_64": ("x86_64_trap_entry", "x86_64_native_syscall", "x86_64_fast_ipc_syscall", "x86_64_trap_resched"),
 }
+
+
+# Static tables of function pointers, each with the function that calls through it. A call through a register loaded
+# from memory is not followed (`edges`), so without these every handler of the syscall table
+# (crates/core/syscall/src/dispatch.rs `SYSCALL_TABLE`, called from `dispatch_slow`) was outside every chain: a spawn
+# 25 KiB deep on a desktop kernel's 28 KiB of task stack was never measured. A table or caller the image lacks, or a
+# table none of whose words is a function, fails like a missing root.
+TABLES = (("azos_syscall::dispatch::SYSCALL_TABLE", "azos_syscall::dispatch::dispatch_slow"),)
+
+
+SHT_SYMTAB, SHT_RELA, SHT_NOBITS, SHT_DYNSYM = 2, 4, 8, 11
+
+
+def elf_words(image, at, size):
+    """The 8-byte words at virtual address `at` (`size` bytes) of a little-endian ELF64 `image` (its bytes), as the
+    loader leaves them: a relocatable kernel keeps 0 in the file and the address in a RELA entry (its addend, plus its
+    symbol's value when it names one). Empty when `image` is no such ELF or no section holds the range."""
+    if image[:4] != b"\x7fELF" or image[4] != 2 or image[5] != 1:
+        return []
+    u = lambda o, n: int.from_bytes(image[o:o + n], "little")  # noqa: E731
+    shoff, shentsize, shnum = u(0x28, 8), u(0x3a, 2), u(0x3c, 2)
+    secs = [(u(h + 4, 4), u(h + 0x10, 8), u(h + 0x18, 8), u(h + 0x20, 8), u(h + 0x28, 4))
+            for h in (shoff + i * shentsize for i in range(shnum))]
+    words = None
+    for kind, addr, off, sz, _ in secs:
+        if kind not in (0, SHT_NOBITS) and addr <= at and at + size <= addr + sz:
+            words = [u(off + at - addr + i, 8) for i in range(0, size - 7, 8)]
+            break
+    if words is None:
+        return []
+    for kind, _, off, sz, link in secs:
+        if kind != SHT_RELA:
+            continue
+        symtab = secs[link] if link < len(secs) and secs[link][0] in (SHT_SYMTAB, SHT_DYNSYM) else None
+        for e in range(off, off + sz - 23, 24):
+            where, info, addend = u(e, 8), u(e + 8, 8), u(e + 16, 8)
+            if not (at <= where < at + size and (where - at) % 8 == 0):
+                continue
+            sym = info >> 32
+            base = u(symtab[2] + sym * 24 + 8, 8) if sym and symtab else 0
+            words[(where - at) // 8] = (base + addend) & ((1 << 64) - 1)
+    return words
+
+
+def table_targets(words, owner):
+    """The functions the addresses in `words` fall in, through `owner` (address -> function)."""
+    return {f for f in map(owner, words) if f}
+
+
+def table_edges(elf, graph, owner, tables=TABLES):
+    """Adds to `graph` an edge from each table's caller to every function the table names. Returns the lines of what
+    could not be read (empty when every table was followed)."""
+    nm = subprocess.run([os.path.join(stack_frames.llvm_bin(), "llvm-nm"), "-S", "-C", "--defined-only", elf],
+                        capture_output=True, text=True).stdout
+    where = {}
+    for line in nm.splitlines():
+        p = line.split(None, 3)
+        if len(p) == 4 and p[2] in "dDrR":
+            where[p[3]] = (int(p[0], 16), int(p[1], 16))
+    with open(elf, "rb") as f:
+        image = f.read()
+    wrong = []
+    for table, caller in tables:
+        if table not in where:
+            wrong.append(f"no table {table} in {elf}")
+            continue
+        names = table_targets(elf_words(image, *where[table]), owner)
+        if not names:
+            wrong.append(f"table {table} names no function in {elf}")
+            continue
+        graph[caller] |= names
+    return wrong
 
 
 def edges(an, owner, stats=None):
@@ -128,9 +204,10 @@ WALK_MAX = 1_000_000
 Chain = collections.namedtuple("Chain", "depth path frames knots panic fallbacks unbounded")
 
 
-def load(elf, stats=None):
-    """`(graph, analysis, names, isa)` of `elf`: its call graph ([`edges`]),
-    its [`stack_frames.Analysis`] (`frames`: each function's frame), its
+def load(elf, stats=None, tables=()):
+    """`(graph, analysis, names, isa)` of `elf`: its call graph ([`edges`],
+    and the calls through `tables`, see [`TABLES`]), its
+    [`stack_frames.Analysis`] (`frames`: each function's frame), its
     function names and its ISA (a key of `ROOTS`). `stats` (a dict) gets the
     call counts of [`edges`]."""
     im = stack_frames.disassemble(elf, stack_frames.llvm_bin())
@@ -138,7 +215,12 @@ def load(elf, stats=None):
         sys.stderr.write(f"{elf}: not a riscv64, aarch64 or x86_64 image\n")
         sys.exit(2)
     an = stack_frames.analyze(im.text, im.owner, im.isa, im.starts, im.labels)
-    return edges(an, im.owner, stats), an, im.names, im.isa
+    graph = edges(an, im.owner, stats)
+    unread = table_edges(elf, graph, im.owner, tables) if tables else []
+    if unread:
+        sys.stderr.write("\n".join(unread) + "\n")
+        sys.exit(2)
+    return graph, an, im.names, im.isa
 
 
 def analyze(elf, root):
@@ -423,10 +505,10 @@ def main():
         sys.stderr.write(f"no image at {a.elf}\n")
         sys.exit(2)
     stats = {}
-    graph, an, names, isa = load(a.elf, stats)
+    graph, an, names, isa = load(a.elf, stats, TABLES)
     frames = an.frames
     roots = a.root or ROOTS.get(isa, ())
-    missing = [r for r in roots if r not in names]
+    missing = [r for r in roots if r not in names] + [c for _, c in TABLES if c not in names]
     if not roots or missing:
         sys.stderr.write(f"no symbol {', '.join(missing) or '(no root for ' + repr(isa) + ')'} in {a.elf}\n")
         sys.exit(2)

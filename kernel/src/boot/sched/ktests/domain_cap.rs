@@ -22,22 +22,27 @@ static RAN: [AtomicU64; HOGS] = [const { AtomicU64::new(0) }; HOGS];
 
 fn hog(k: usize) {
     UP.fetch_add(1, Ordering::AcqRel);
-    // A gap longer than this is time another task ran.
-    let gap = azos_time::freq() / 5_000;
-    let mut last = azos_time::now();
-    while !STOP.load(Ordering::Acquire) {
-        let t = azos_time::now();
-        let d = t.wrapping_sub(last);
-        if d < gap {
-            RAN[k].fetch_add(d, Ordering::Relaxed);
-        }
-        last = t;
-    }
+    count_ran(&RAN[k], &STOP);
     GONE.fetch_add(1, Ordering::AcqRel);
 }
 
+/// Adds to `ran` the timer counts that pass while the caller runs, until `stop`.
+pub(super) fn count_ran(ran: &AtomicU64, stop: &AtomicBool) {
+    // A gap longer than this is time another task ran.
+    let gap = azos_time::freq() / 5_000;
+    let mut last = azos_time::now();
+    while !stop.load(Ordering::Acquire) {
+        let t = azos_time::now();
+        let d = t.wrapping_sub(last);
+        if d < gap {
+            ran.fetch_add(d, Ordering::Relaxed);
+        }
+        last = t;
+    }
+}
+
 /// A fair kernel task in `dom` on `cpu`.
-fn start(name: &'static str, f: fn(usize), arg: usize, dom: domain::Key, cpu: i8) -> bool {
+pub(super) fn start(name: &'static str, f: fn(usize), arg: usize, dom: domain::Key, cpu: i8) -> bool {
     let init = azos_sched::TaskInit { domain: Some(dom), ..Default::default() };
     azos_sched::try_task_create_init(name, f, arg, azos_sched::DEFAULT_PRIORITY, cpu, init).is_some()
 }

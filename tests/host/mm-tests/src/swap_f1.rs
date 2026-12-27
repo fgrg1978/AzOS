@@ -173,7 +173,7 @@ impl Rig {
         let mut pool = P::new(Heap);
         assert!(pool.swap_attach(slots_for((SW * SEG / SECTOR) as u64, SEG, SW)));
         let pool = Rc::new(Gate::new(pool));
-        let swap = Rc::new(Gate::new(Swap::new(disk, Policy { pinned, record, tamper }, &SKEY)));
+        let swap = Rc::new(Gate::new(Swap::new(disk, Policy { pinned, record, tamper }, &SKEY).expect("memory for the records")));
         disk.locks.borrow_mut().push(pool.depth.clone());
         disk.locks.borrow_mut().push(swap.depth.clone());
         Rig { pool, swap }

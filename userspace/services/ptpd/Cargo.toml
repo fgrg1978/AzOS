@@ -17,6 +17,8 @@ azos_limits = { path = "../../../crates/core/limits" }
 [features]
 # Gate canary (tests/host/ptpd-tests): the `[clock]` row's master list is ignored.
 ptp-master-any-canary = []
+# Gate canary (tests/host/ptpd-tests): a timestamp's nanoseconds field of a second or more is taken.
+ptp-nanos-unchecked-canary = []
 
 [profile.release]
 opt-level = "s"

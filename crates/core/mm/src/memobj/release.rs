@@ -11,19 +11,24 @@ use super::*;
 /// Frames go back only with the last reference.
 pub fn memobj_release_ref(tid: u32, r: u32) -> Result<(), MemObjError> {
     let key = holder_key(tid).ok_or(MemObjError::Closed)?;
+    let mut freed = Reclaim::new();
     let mut regions = MEMOBJS.lock();
     let i = live_index(&regions, r)?;
-    let freed = release_locked(&mut regions[i], key);
+    let dropped = release_locked(&mut regions[i], key, &mut freed);
     drop(regions);
-    freed.map(Reclaim::free).ok_or(MemObjError::Closed)
+    freed.free();
+    dropped.then_some(()).ok_or(MemObjError::Closed)
 }
 
-/// Release body. Caller holds the lock. `None` if nothing was dropped, else frames
-/// to free after the lock ([`Reclaim`]).
-pub(super) fn release_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
+/// Release body. Caller holds the lock. `false` if nothing was dropped, else the frames to free after the lock are in `freed`,
+/// which was new. Not returned by value: a [`Reclaim`] holds a run, and this is under the fault that ends an object.
+pub(super) fn release_locked(region: &mut MemObj, key: u32, freed: &mut Reclaim) -> bool {
     // Refuse while this holder still has PTEs into the region.
-    let found = region.holders.iter().position(|h| h.has_own() && h.key == key && !h.reaches_frames())?;
-    Some(drop_refs_locked(region, found, 1))
+    let Some(found) = region.holders.iter().position(|h| h.has_own() && h.key == key && !h.reaches_frames()) else {
+        return false;
+    };
+    drop_refs_into(region, found, 1, freed);
+    true
 }
 
 /// Give back one reference of `key` that was kept for a ring or a clone. `None`: its row ended with the Domain, and the reference with it.
@@ -83,9 +88,14 @@ fn release_holder_locked(region: &mut MemObj, key: u32) -> Option<Reclaim> {
 /// the slot is cleared and the frames are returned for the caller to free after the lock.
 pub(super) fn drop_refs_locked(region: &mut MemObj, idx: usize, n: u32) -> Reclaim {
     let mut freed = Reclaim::new();
+    drop_refs_into(region, idx, n, &mut freed);
+    freed
+}
+
+/// [`drop_refs_locked`] into `freed`, which is new.
+fn drop_refs_into(region: &mut MemObj, idx: usize, n: u32, freed: &mut Reclaim) {
     payer::leave_locked(region, idx, n);
     freed.end(region);
-    freed
 }
 
 /// Frames taken out of objects, freed by [`Reclaim::free`] after the table lock.
@@ -152,14 +162,16 @@ impl Reclaim {
         }
         self.unpin = region.view_of;
         disown(region.ident);
-        *region = MemObj::empty();
+        *region = MemObj::EMPTY;
     }
 
-    /// Take every frame of `region`, and its page map with them.
+    /// Take every frame of `region`, and its page map with them. Swapped in place: two maps by value are two runs on the stack
+    /// of the fault that ends an object.
     pub(super) fn take_all(&mut self, region: &mut MemObj) {
         assert!(self.n == 0, "memobj: a whole object joins a batch");
         self.owner = region.owner_key;
-        self.pages = core::mem::replace(&mut region.pages, PageMap::new(region.page_count));
+        core::mem::swap(&mut self.pages, &mut region.pages);
+        region.pages.clear_for(region.page_count);
         self.n = RUN;
     }
 

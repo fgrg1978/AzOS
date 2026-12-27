@@ -203,6 +203,10 @@ pub(in crate::boot) fn install_ipc_runtime() {
     if canary!("domain-cap-off") {
         azos_sched::scheduler::fairq::canary_domain_cap_off();
     }
+    // Runtime canary: a reservation at a fair level is billed to its Domain's ceiling.
+    if canary!("domain-cap-bills-reservation") {
+        azos_sched::scheduler::fairq::canary_domain_cap_bills_reservation();
+    }
     // Runtime canary: a task somebody comes to wait for stays held back with its Domain.
     if canary!("domain-cap-holds-owner") {
         azos_sched::scheduler::fairq::canary_domain_cap_holds_owner();

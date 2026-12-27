@@ -278,6 +278,10 @@ pub fn spawn_child_lent(args: &[&[u8]], lent: azos_abi::ushell::Move) -> isize {
 /// Where `from-offset` starts in the file lent to it.
 pub const LENT_FROM: u64 = 8;
 
+/// The file `file-back` opens and moves to its parent, and the first word of its call.
+pub const FILE_BACK_PATH: &[u8] = b"/fat/CONFIG.INI\0";
+pub const FILE_BACK_MAGIC: u64 = 0x00F1_1EBA;
+
 /// No Domain handle: only a wait for any child can reap it. Held handles would fill the task table first.
 pub fn spawn_child_unheld(args: &[&[u8]]) -> isize {
     spawn_with(args, &[], 0)

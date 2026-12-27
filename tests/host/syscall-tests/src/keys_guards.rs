@@ -90,12 +90,21 @@ fn le_bytes<const N: usize>(w: &[u64]) -> [u8; N] {
     core::array::from_fn(|i| w[i / 8].to_le_bytes()[i % 8])
 }
 
+/// The algorithm a key of `purpose` names: each purpose has one.
+fn alg_of(purpose: u8) -> u16 {
+    match purpose {
+        wire::purpose::SIGN => wire::alg::ED25519,
+        wire::purpose::DERIVE => wire::alg::HKDF_SHA256,
+        _ => wire::alg::SIV_CHACHA20_HMAC_SHA256,
+    }
+}
+
 fn host_policy() -> Policy {
-    Policy { purpose: wire::purpose::SIGN, envelope: wire::envelope::IMAGE, backend: wire::backend::BOOT, ..Policy::default() }
+    Policy { purpose: wire::purpose::SIGN, alg: wire::alg::ED25519, envelope: wire::envelope::IMAGE, backend: wire::backend::BOOT, ..Policy::default() }
 }
 
 fn volatile(purpose: u8) -> Policy {
-    Policy { purpose, envelope: wire::envelope::OWNER, backend: wire::backend::VOLATILE, ..Policy::default() }
+    Policy { purpose, alg: alg_of(purpose), envelope: wire::envelope::OWNER, backend: wire::backend::VOLATILE, ..Policy::default() }
 }
 
 /// The secret of account `id` in the record of these tests.
@@ -231,11 +240,12 @@ impl Holder {
         if !out.is_ok() {
             return Err(out.code);
         }
-        assert_eq!(out.value, 64);
-        Ok(self.get(buf, 64))
+        let n = out.value as usize;
+        assert!(n != 0 && n <= wire::SIG_MAX, "{n} bytes are no signature");
+        Ok(self.get(buf, n))
     }
 
-    fn public(&self, k: u32) -> Out<[u64; 4]> {
+    fn public(&self, k: u32) -> Out<[u64; wire::PUBLIC_WORDS]> {
         self.client().public(k).unwrap()
     }
 }
@@ -293,6 +303,7 @@ fn a_signer_opens_its_host_key_reads_the_public_part_and_signs() {
     let who = ks::Principal { owner_root: 7, measurement: IMAGE_X };
     let p = ks::Policy {
         purpose: ks::purpose::SIGN,
+        alg: ks::Alg::Ed25519,
         envelope: ks::Envelope::Image,
         backend: ks::Backend::Boot,
         wrappable: false,
@@ -673,7 +684,7 @@ fn seal_unseal_and_derive_round_trip_through_the_interface() {
     let other = c.generate([0; 2], volatile(wire::purpose::SEAL)).unwrap().value;
     assert_eq!(c.unseal(other, blob.value).unwrap(), Out::err(outcome::BAD_ARGUMENT), "another key");
 
-    let owner_wide = Policy { purpose: wire::purpose::DERIVE, envelope: wire::envelope::OWNER, ..host_policy() };
+    let owner_wide = Policy { purpose: wire::purpose::DERIVE, alg: wire::alg::HKDF_SHA256, envelope: wire::envelope::OWNER, ..host_policy() };
     let d = c.generate(name(b"derive.root"), owner_wide).unwrap().value;
     let c1 = c.derive(d, name(b"child"), volatile(wire::purpose::SIGN)).unwrap();
     let c2 = c.derive(d, name(b"child"), volatile(wire::purpose::SIGN)).unwrap();
@@ -684,7 +695,7 @@ fn seal_unseal_and_derive_round_trip_through_the_interface() {
     assert_eq!(h.public(c1), h.public(c2), "the same parent and label are one key");
     assert_ne!(h.public(c1).value, h.public(c3).value);
     // An image-bound parent begets no owner-wide child, and the refusal is not a use of it.
-    let bound = c.generate(name(b"bound.root"), Policy { max_uses: 1, ..Policy { purpose: wire::purpose::DERIVE, ..host_policy() } }).unwrap().value;
+    let bound = c.generate(name(b"bound.root"), Policy { max_uses: 1, ..Policy { purpose: wire::purpose::DERIVE, alg: wire::alg::HKDF_SHA256, ..host_policy() } }).unwrap().value;
     assert_eq!(c.derive(bound, name(b"x"), volatile(wire::purpose::SIGN)).unwrap(), Out::err(outcome::BAD_ARGUMENT));
     let image_child = Policy { envelope: wire::envelope::IMAGE, ..volatile(wire::purpose::SIGN) };
     assert!(c.derive(bound, name(b"x"), image_child).unwrap().is_ok(), "the one use was still there");
@@ -873,17 +884,85 @@ fn a_malformed_or_conflicting_request_has_its_own_outcome() {
     // A name with the volatile backend; no name with a deriving one.
     assert_eq!(c.generate(name(b"k"), volatile(wire::purpose::SIGN)).unwrap(), Out::err(outcome::BAD_ARGUMENT));
     assert_eq!(c.generate([0; 2], host_policy()).unwrap(), Out::err(outcome::BAD_ARGUMENT));
-    // Not a purpose, two purposes, not an envelope, not a backend.
+    // Not a purpose, two purposes, not an envelope, not a backend, no algorithm, another purpose's algorithm.
     for p in [
         Policy { purpose: 0, ..host_policy() },
         Policy { purpose: 3, ..host_policy() },
         Policy { envelope: 2, ..host_policy() },
-        Policy { backend: 4, ..host_policy() },
+        Policy { backend: 5, ..host_policy() },
+        Policy { alg: wire::alg::NONE, ..host_policy() },
+        Policy { alg: wire::alg::SIV_CHACHA20_HMAC_SHA256, ..host_policy() },
     ] {
         assert_eq!(c.generate(name(b"z"), p).unwrap(), Out::err(outcome::BAD_ARGUMENT), "{p:?}");
     }
     // An import is volatile.
     assert_eq!(c.import(host_policy(), [1; 4]).unwrap(), Out::err(outcome::BAD_ARGUMENT));
+    tidy();
+}
+
+/// **A key names its algorithm, and one not served is refused by that name, never made as Ed25519.**
+/// A policy of the shape before the algorithm (id 0) is malformed; a reserved or unknown id is
+/// `UNSUPPORTED` at every op that takes a policy, and nothing is stored for it.
+///
+/// Mutant: map `AlgRefusal::Unserved` to Ed25519 in `to_policy`: the reserved ids sign. Map
+/// `Unnamed` to `UNSUPPORTED`: the first assertion is red.
+#[test]
+fn an_algorithm_not_served_is_refused_by_its_name() {
+    let _g = serial();
+    reset();
+    let h = Holder::rw(7, IMAGE_X, 44);
+    let mut c = h.client();
+    let unnamed = Policy { alg: wire::alg::NONE, ..volatile(wire::purpose::SIGN) };
+    assert_eq!(c.generate([0; 2], unnamed).unwrap(), Out::err(outcome::BAD_ARGUMENT));
+    assert_eq!(c.import(unnamed, words(&[0x77; 32])).unwrap(), Out::err(outcome::BAD_ARGUMENT));
+    let parent = c.generate([0; 2], volatile(wire::purpose::DERIVE)).unwrap().value;
+    for id in [wire::alg::ML_DSA_65, wire::alg::SLH_DSA_SHA2_128S, 4, 0x8000, 0x8003, u16::MAX] {
+        let p = Policy { alg: id, ..volatile(wire::purpose::SIGN) };
+        assert_eq!(c.generate([0; 2], p).unwrap(), Out::err(outcome::UNSUPPORTED), "generate {id:#x}");
+        assert_eq!(c.generate(name(b"n"), Policy { alg: id, ..host_policy() }).unwrap(), Out::err(outcome::UNSUPPORTED), "named {id:#x}");
+        assert_eq!(c.import(p, words(&[0x77; 32])).unwrap(), Out::err(outcome::UNSUPPORTED), "import {id:#x}");
+        assert_eq!(c.derive(parent, name(b"c"), p).unwrap(), Out::err(outcome::UNSUPPORTED), "derive {id:#x}");
+    }
+    // The only key made is the parent: no refused policy left one behind.
+    assert_eq!(crate::keys::__keys_count_of(7), 1);
+    tidy();
+}
+
+/// **A device key: a build with no key device makes none, from any op, and never a software one in its place.**
+///
+/// Mutant: drop the `Backend::Device` refusal of `to_policy`: `generate` answers `NOT_READY`
+/// (no root) and `import` stores bytes as a device key.
+#[test]
+fn a_device_key_is_unsupported_without_a_key_device() {
+    let _g = serial();
+    reset();
+    let h = Holder::rw(7, IMAGE_X, 44);
+    let mut c = h.client();
+    let device = Policy { backend: wire::backend::DEVICE, envelope: wire::envelope::OWNER, ..host_policy() };
+    assert_eq!(c.generate(name(b"dev"), device).unwrap(), Out::err(outcome::UNSUPPORTED));
+    assert_eq!(c.import(device, words(&[0x77; 32])).unwrap(), Out::err(outcome::UNSUPPORTED));
+    assert_eq!(crate::keys::__keys_count_of(7), 0);
+    tidy();
+}
+
+/// **A signature and a public key have the lengths of the key's algorithm.**
+///
+/// The public key's words past its algorithm's length are zeros.
+///
+/// Mutant: answer a fixed length from `sign_into` other than the algorithm's: the first assertion is red.
+#[test]
+fn a_signature_has_the_length_of_its_algorithm() {
+    let _g = serial();
+    reset();
+    let h = Holder::rw(7, IMAGE_X, 44);
+    let k = h.client().generate([0; 2], volatile(wire::purpose::SIGN)).unwrap().value;
+    let sig = h.sign(k, b"m").unwrap();
+    assert_eq!(sig.len(), wire::alg::sig_bytes(wire::alg::ED25519));
+    let words = h.public(k).value;
+    let n = wire::alg::public_bytes(wire::alg::ED25519);
+    let pk: [u8; wire::PUBLIC_MAX] = le_bytes(&words);
+    assert!(words[n.div_ceil(8)..].iter().all(|&w| w == 0));
+    assert!(azos_crypto::ed25519::sig_verify_message(&pk[..n].try_into().unwrap(), sig[..].try_into().unwrap(), b"m"));
     tidy();
 }
 
@@ -1558,6 +1637,7 @@ fn a_vaulted_root_derives_the_key_the_bytes_would_and_the_kernel_holds_none() {
     let who = ks::Principal { owner_root: 7, measurement: IMAGE_X };
     let p = ks::Policy {
         purpose: ks::purpose::SIGN,
+        alg: ks::Alg::Ed25519,
         envelope: ks::Envelope::Image,
         backend: ks::Backend::Volume,
         wrappable: false,
@@ -1586,6 +1666,7 @@ fn the_boot_root_is_vaulted_when_it_is_first_asked_for() {
     let who = ks::Principal { owner_root: 7, measurement: IMAGE_X };
     let p = ks::Policy {
         purpose: ks::purpose::SIGN,
+        alg: ks::Alg::Ed25519,
         envelope: ks::Envelope::Image,
         backend: ks::Backend::Boot,
         wrappable: false,

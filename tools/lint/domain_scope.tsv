@@ -29,7 +29,8 @@ physical-estop	only	ESTOP_INGRESS*	robot,industrial	the TCP-independent e-stop i
 # robot-default rows wait for the dual-use driver split: USB_UVC and FRAME_POOL_* are unavailable outside the robot
 # domain today (their kernel features close over use-robot); the IMU, barometer, GPS and camera drivers get
 # their own symbols there, then rows here: `robot-default<TAB>default<TAB>DRV_GPS<TAB>robot<TAB>why`.
-robot-default	default	EFFECT_WRITE_AHEAD	robot	write-ahead receipts default on for robot motor operations
+control-default	default	EFFECT_WRITE_AHEAD	robot,industrial,automotive	write-ahead receipts default on in the control domains, so a latched stop refuses their marked outputs
+unfinished-control	only	CONTROL_UNFINISHED_*	robot,industrial,automotive	a control machine on a real board accepted unfinished; desktop and server have no such option
 robot-default	default	EFFECT_IRREVERSIBLE_DURABLE	robot	durable receipts before irreversible effects default on for robot
 robot-default	default	I2C_SIM	robot	the simulated IMU, barometer and INA219 answer by default only in a robot QEMU image
 fault-reaction	default	HUNG_ACTION_SAFE_STOP	robot,industrial	a hung task latches the e-stop on a machine that must not keep moving

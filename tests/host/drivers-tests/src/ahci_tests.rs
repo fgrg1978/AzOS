@@ -1363,6 +1363,19 @@ fn expect(m: &Mock, expected_violations: usize) {
     assert_eq!(v.len(), expected_violations, "model violations: {v:?}");
 }
 
+/// The per-slot rows are on the heap: what an attach builds and moves (through `attach_asked` and into the controller's
+/// place) does not grow with the slots, and a disk driven through those rows still reads back what it holds.
+/// Canary: a row back inline (`ct_va: [usize; MAX_SLOTS]`) at the default 32 slots.
+#[test]
+fn a_controller_does_not_carry_its_slot_rows() {
+    let inline = MAX_SLOTS * (5 * core::mem::size_of::<u64>() + 2 * core::mem::size_of::<u64>());
+    assert!(MAX_SLOTS < 32 || core::mem::size_of::<Ahci<Mock>>() < inline, "{} bytes", core::mem::size_of::<Ahci<Mock>>());
+    let m = Mock::new(1, 0, 256);
+    let hw = new_ahci(&m, false);
+    assert_eq!(read(&hw, 3, 2), (HwStatus::Ok, [vec![pattern(3); SECTOR], vec![pattern(4); SECTOR]].concat()));
+    expect(&m, 0);
+}
+
 /// The command FIS lays the 48-bit LBA out as three low bytes, the device
 /// register, then three high bytes, and the count as low then high.
 /// Canary: `f[8] = (lba >> 24) as u8` -> `f[8] = (lba >> 16) as u8`, or drop the Command bit.

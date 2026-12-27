@@ -12,7 +12,7 @@ use azos_crypto::ct::secure_zero;
 use azos_crypto::keystore::{self as ks, Backend, Envelope, Keystore, Op, Principal, Reason, Refusal};
 use azos_decision::numbers::{LoginMethod, LoginWhy};
 use azos_decision::{Rule, Verdict};
-use azos_devif::keys::{self as wire, KeyBuf, BLOCK_WORDS, NAME_WORDS, SEALED_WORDS, SIGN_BUF_MIN, SIGN_MSG_MAX, SIG_BYTES};
+use azos_devif::keys::{self as wire, KeyBuf, BLOCK_WORDS, NAME_WORDS, PUBLIC_WORDS, SEALED_WORDS, SIGN_BUF_MIN, SIGN_MSG_MAX};
 use azos_devif::{outcome, Cap as WireCap, Out};
 use azos_sched::domain::{LoginGrant, LoginOrigin};
 use azos_sync::SpinLock;
@@ -35,8 +35,26 @@ const _: () = assert!(
         && wire::backend::BOOT == Backend::Boot as u8
         && wire::backend::TPM_NV == Backend::TpmNv as u8
         && wire::backend::VOLUME == Backend::Volume as u8
-        && wire::SIG_BYTES == ks::SIG_LEN
+        && wire::backend::DEVICE == Backend::Device as u8
+        && wire::SIG_MAX == ks::SIG_MAX
+        && wire::PUBLIC_MAX == ks::PUBLIC_MAX
+        && wire::alg::SERVED.len() == ks::Alg::SERVED.len()
 );
+
+const _: () = {
+    let mut i = 0;
+    while i < ks::Alg::SERVED.len() {
+        let a = ks::Alg::SERVED[i];
+        assert!(
+            a.id() == wire::alg::SERVED[i]
+                && a.sig_len() == wire::alg::sig_bytes(a.id())
+                && a.public_len() == wire::alg::public_bytes(a.id()),
+            "the keys contract and the keystore name another algorithm"
+        );
+        i += 1;
+    }
+    assert!(wire::alg::NONE == 0 && matches!(ks::Alg::from_id(wire::alg::ML_DSA_65), Err(ks::AlgRefusal::Unserved(_))));
+};
 
 /// Leaf lock. Release before signing, drawing entropy, or reading storage.
 static STORE: SpinLock<Keystore<SLOTS>> = SpinLock::new(Keystore::new(PER_OWNER));
@@ -430,16 +448,39 @@ fn words_of<const W: usize>(b: &[u8]) -> [u64; W] {
     out
 }
 
-fn to_policy(p: &wire::Policy) -> Option<ks::Policy> {
-    let policy = ks::Policy {
-        purpose: p.purpose,
-        envelope: Envelope::from_u8(p.envelope)?,
-        backend: Backend::from_u8(p.backend)?,
-        wrappable: p.wrappable,
-        max_uses: p.max_uses,
-        ttl_s: p.ttl_s,
+/// The policy, or the outcome that refuses it: an unnamed algorithm is malformed, one not served is unsupported, and so is a device key while no key device is in the build.
+fn to_policy(p: &wire::Policy) -> Result<ks::Policy, u32> {
+    let alg = ks::Alg::from_id(p.alg).map_err(|why| match why {
+        ks::AlgRefusal::Unnamed => outcome::BAD_ARGUMENT,
+        ks::AlgRefusal::Unserved(_) => outcome::UNSUPPORTED,
+    })?;
+    let (Some(envelope), Some(backend)) = (Envelope::from_u8(p.envelope), Backend::from_u8(p.backend)) else {
+        return Err(outcome::BAD_ARGUMENT);
     };
-    policy.purpose_ok().then_some(policy)
+    let policy = ks::Policy { purpose: p.purpose, alg, envelope, backend, wrappable: p.wrappable, max_uses: p.max_uses, ttl_s: p.ttl_s };
+    if !policy.purpose_ok() {
+        return Err(outcome::BAD_ARGUMENT);
+    }
+    if backend == Backend::Device {
+        return Err(outcome::UNSUPPORTED);
+    }
+    Ok(policy)
+}
+
+/// No key device is in the build: a device key is never admitted, and would get no signature.
+const NO_KEY_DEVICE: Option<&dyn ks::KeyDevice> = None;
+
+fn use_error(e: ks::UseError) -> u32 {
+    match e {
+        ks::UseError::NotSigner => outcome::BAD_ARGUMENT,
+        ks::UseError::NoDevice => outcome::NOT_READY,
+        ks::UseError::DeviceFault | ks::UseError::Unverified => outcome::FAULT,
+    }
+}
+
+/// The bytes of a key the keystore holds; a device key's are nobody's to read.
+fn bytes_or<T: Default>(adm: &ks::Admit) -> Result<&[u8; ks::KEY_LEN], Out<T>> {
+    adm.secret().ok_or_else(|| Out::err(outcome::UNSUPPORTED))
 }
 
 fn make_error<T: Default>(e: ks::MakeError) -> Out<T> {
@@ -500,18 +541,19 @@ impl Server {
             Ok(a) => a,
             Err(e) => return e,
         };
-        let mut sig = ks::sign(adm.secret(), msg);
+        let mut sig = [0u8; ks::SIG_MAX];
+        let signed = ks::sign_with(&adm, NO_KEY_DEVICE, msg, &mut sig);
         drop(adm);
-        let wrote = self.write_signature(buf, &sig);
+        let n = match signed {
+            Ok(n) => n,
+            Err(e) => return Out::err(use_error(e)),
+        };
+        let wrote = self.0.copy_to_buffer(buf, SIGN_BUF_MIN, &sig[..n]);
         secure_zero(&mut sig);
         match wrote {
-            Ok(()) => Out::ok(SIG_BYTES as u32),
+            Ok(()) => Out::ok(n as u32),
             Err(_) => Out::err(outcome::FAULT),
         }
-    }
-
-    fn write_signature(&self, buf: azos_abi::cap::HandleWord, sig: &[u8; SIG_BYTES]) -> Result<(), u32> {
-        self.0.copy_to_buffer(buf, SIGN_BUF_MIN, sig)
     }
 }
 
@@ -522,7 +564,10 @@ impl azos_devif::Keys for Server {
             self.0.deny(CapPerms::WRITE);
             return Out::err(outcome::DENIED);
         }
-        let Some(policy) = to_policy(&policy) else { return Out::err(outcome::BAD_ARGUMENT) };
+        let policy = match to_policy(&policy) {
+            Ok(p) => p,
+            Err(code) => return Out::err(code),
+        };
         let who = match self.who::<u32>() {
             Ok(w) => w,
             Err(e) => return e,
@@ -564,7 +609,10 @@ impl azos_devif::Keys for Server {
         if let Err(e) = self.0.gate::<u32>(CapPerms::WRITE) {
             return e;
         }
-        let Some(policy) = to_policy(&policy) else { return Out::err(outcome::BAD_ARGUMENT) };
+        let policy = match to_policy(&policy) {
+            Ok(p) => p,
+            Err(code) => return Out::err(code),
+        };
         if policy.backend != Backend::Volatile {
             return Out::err(outcome::BAD_ARGUMENT);
         }
@@ -586,7 +634,10 @@ impl azos_devif::Keys for Server {
         if let Err(e) = self.0.gate::<u32>(CapPerms::WRITE) {
             return e;
         }
-        let Some(req) = to_policy(&policy) else { return Out::err(outcome::BAD_ARGUMENT) };
+        let req = match to_policy(&policy) {
+            Ok(p) => p,
+            Err(code) => return Out::err(code),
+        };
         let who = match self.who::<u32>() {
             Ok(w) => w,
             Err(e) => return e,
@@ -609,23 +660,32 @@ impl azos_devif::Keys for Server {
             Err(e) => return e,
         };
         let Some(child) = child else { return Out::err(outcome::BAD_ARGUMENT) };
+        let parent_key = match bytes_or(&adm) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
         let label: [u8; ks::NAME_LEN] = bytes_of(&label);
-        let mut secret = ks::derive_child(adm.secret(), &label, child.purpose);
+        let mut secret = ks::derive_child(parent_key, &label, child.purpose);
         self.put(&who, child, &[0; ks::NAME_LEN], &mut secret, adm.expires_s)
     }
 
     /// Public half of a `SIGN` key. Not a use of the secret, and not charged.
-    fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]> {
-        if let Err(e) = self.0.gate::<[u64; BLOCK_WORDS]>(CapPerms::READ) {
+    fn public(&mut self, key: u32) -> Out<[u64; PUBLIC_WORDS]> {
+        if let Err(e) = self.0.gate::<[u64; PUBLIC_WORDS]>(CapPerms::READ) {
             return e;
         }
-        let who = match self.who::<[u64; BLOCK_WORDS]>() {
+        let who = match self.who::<[u64; PUBLIC_WORDS]>() {
             Ok(w) => w,
             Err(e) => return e,
         };
-        match self.admit(&who, key, Op::Export, ks::purpose::SIGN, false) {
-            Ok(a) => Out::ok(words_of(&ks::public_key(a.secret()))),
-            Err(e) => e,
+        let adm = match self.admit(&who, key, Op::Export, ks::purpose::SIGN, false) {
+            Ok(a) => a,
+            Err(e) => return e,
+        };
+        let mut public = [0u8; ks::PUBLIC_MAX];
+        match ks::public_of(&adm, &mut public) {
+            Ok(_) => Out::ok(words_of(&public)),
+            Err(e) => Out::err(use_error(e)),
         }
     }
 
@@ -660,8 +720,12 @@ impl azos_devif::Keys for Server {
             Ok(a) => a,
             Err(e) => return e,
         };
+        let key = match bytes_or(&adm) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
         let mut plain: [u8; ks::KEY_LEN] = bytes_of(&data);
-        let blob = ks::siv_seal(adm.secret(), ks::AAD_DATA, &plain);
+        let blob = ks::siv_seal(key, ks::AAD_DATA, &plain);
         secure_zero(&mut plain);
         Out::ok(words_of(&blob))
     }
@@ -679,8 +743,12 @@ impl azos_devif::Keys for Server {
             Ok(a) => a,
             Err(e) => return e,
         };
+        let key = match bytes_or(&adm) {
+            Ok(k) => k,
+            Err(e) => return e,
+        };
         let blob: [u8; ks::SEALED_LEN] = bytes_of(&sealed);
-        match ks::siv_open(adm.secret(), ks::AAD_DATA, &blob) {
+        match ks::siv_open(key, ks::AAD_DATA, &blob) {
             Some(mut plain) => {
                 let out = words_of(&plain);
                 secure_zero(&mut plain);
@@ -707,7 +775,11 @@ impl azos_devif::Keys for Server {
             Ok(a) => a,
             Err(e) => return e,
         };
-        let blob = ks::siv_seal(wrapping.secret(), victim.policy.purpose, victim.secret());
+        let (w, v) = match (bytes_or(&wrapping), bytes_or(&victim)) {
+            (Ok(w), Ok(v)) => (w, v),
+            (Err(e), _) | (_, Err(e)) => return e,
+        };
+        let blob = ks::wrap_key(w, &victim.policy, v);
         Out::ok(words_of(&blob))
     }
 
@@ -725,21 +797,27 @@ impl azos_devif::Keys for Server {
             Ok(a) => a,
             Err(e) => return e,
         };
+        let w = match bytes_or(&wrapping) {
+            Ok(w) => w,
+            Err(e) => return e,
+        };
         let blob: [u8; ks::SEALED_LEN] = bytes_of(&sealed);
-        for p in [ks::purpose::SIGN, ks::purpose::SEAL, ks::purpose::DERIVE, ks::purpose::WRAP] {
-            if let Some(mut secret) = ks::siv_open(wrapping.secret(), p, &blob) {
+        match ks::unwrap_key(w, &blob) {
+            Ok((purpose, alg, mut secret)) => {
                 let policy = ks::Policy {
-                    purpose: p,
+                    purpose,
+                    alg,
                     envelope: Envelope::Owner,
                     backend: Backend::Volatile,
                     wrappable: false,
                     max_uses: 0,
                     ttl_s: wrapping.expires_s.saturating_sub(now_s()).min(u64::from(u32::MAX)) as u32,
                 };
-                return self.put(&who, policy, &[0; ks::NAME_LEN], &mut secret, wrapping.expires_s);
+                self.put(&who, policy, &[0; ks::NAME_LEN], &mut secret, wrapping.expires_s)
             }
+            Err(ks::UnwrapRefusal::OldShape) => Out::err(outcome::REFUSED),
+            Err(ks::UnwrapRefusal::NotOpen) => Out::err(outcome::BAD_ARGUMENT),
         }
-        Out::err(outcome::BAD_ARGUMENT)
     }
 
     /// The key must be its owner's, and its image's when bound. Containment does not stop this: letting go of a secret is always safe.
@@ -1125,6 +1203,11 @@ pub fn __root_bytes_in_kernel(backend: Backend) -> Option<[u8; ks::KEY_LEN]> {
         Some(Slot::Mem(r)) => Some(r),
         _ => None,
     }
+}
+
+#[cfg(test)]
+pub fn __keys_count_of(owner: u64) -> usize {
+    STORE.lock().count_of(owner)
 }
 
 #[cfg(test)]

@@ -12,6 +12,13 @@ pub(crate) const fn slot_in(off: usize, slots: usize, stride: usize, size: usize
     if off / stride < slots && off % stride < size { Some(off / stride) } else { None }
 }
 
+/// The slot whose stack ran out when the byte `off` past slot 0's start lies in a guard: each guard is the unmapped part of a
+/// slot, below the stack of the slot above it. `None` inside a stack or outside the slots.
+pub(crate) const fn guard_below(off: usize, slots: usize, stride: usize, size: usize) -> Option<usize> {
+    let above = off / stride + 1;
+    if off % stride >= size && above < slots { Some(above) } else { None }
+}
+
 pub(crate) struct Lists<const S: usize> {
     pub free: [u32; S],
     pub nfree: usize,

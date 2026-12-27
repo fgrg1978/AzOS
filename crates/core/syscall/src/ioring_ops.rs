@@ -19,8 +19,8 @@ use crate::handlers::{REFUSED, SOCKET_REFUSED};
 const BOUNCE: usize = azos_abi::syscall_nr::IO_MAX_BYTES;
 const _: () = assert!(BOUNCE >= ETH_MTU + 14);
 
-fn bounce() -> core::mem::MaybeUninit<[u8; BOUNCE]> {
-    core::mem::MaybeUninit::uninit()
+fn bounce(owner_tid: u32) -> Result<crate::io_bounce::IoBounce, i32> {
+    crate::io_bounce::IoBounce::for_ring(owner_tid).map_err(errno)
 }
 
 pub static KERNEL_IORING_OPS: IoRingOps = KERNEL_IORING_OPS_TABLE;
@@ -274,8 +274,8 @@ fn net_send(owner_tid: u32, cap_raw: u64, data: SharedWindow<'_>, label: &dyn Fn
     if socket_is_datagram(fd) && data.len() > socket_datagram_max(fd) {
         return Ok(errno(Status::MessageTooLong));
     }
-    let mut tmp = bounce();
-    let src = crate::handlers::bounce_zeroed(&mut tmp, data.len().min(BOUNCE));
+    let mut page = bounce(owner_tid)?;
+    let src = page.zeroed(data.len().min(BOUNCE));
     data.copy_out(src);
     let label = label();
     let _acting = azos_ipc::endpoint::label::acting(owner_tid, label);
@@ -294,8 +294,8 @@ fn net_recv(owner_tid: u32, cap_raw: u64, buf: SharedWindow<'_>, arrived: &dyn F
     if !poller_running() {
         net_poll();
     }
-    let mut tmp = bounce();
-    let dst = crate::handlers::bounce_zeroed(&mut tmp, buf.len().min(BOUNCE));
+    let mut page = bounce(owner_tid)?;
+    let dst = page.zeroed(buf.len().min(BOUNCE));
     let (n, label) = socket_recv_labeled(fd, dst);
     // Never a request of its own: a pass may take several before the owner looks at the first.
     arrived(label);
@@ -459,11 +459,11 @@ fn file_io(owner_tid: u32, cap_raw: u64, place: azos_abi::fs::Place, write: bool
     };
     let mut done = 0usize;
     let mut first = 0i64;
-    let mut tmp = bounce();
+    let mut page = bounce(owner_tid)?;
     loop {
         let step = (buf.len() - done).min(BOUNCE);
         let Some(win) = buf.part(done, step) else { break };
-        let chunk = crate::handlers::bounce_zeroed(&mut tmp, step);
+        let chunk = page.zeroed(step);
         let n = if write {
             win.copy_out(chunk);
             ops.write(fd, place.after(done), chunk)

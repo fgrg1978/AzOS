@@ -61,8 +61,8 @@ choice
           a development one (the QEMU cells). The
           durable refusal receipt (DECISION_REFUSALS_DURABLE) is on in
           every preset. Write-ahead receipts for ring-3 motor ops
-          (EFFECT_WRITE_AHEAD) are on in this preset, because USE is robot;
-          no other preset links the robot crates. A durable record before an
+          (EFFECT_WRITE_AHEAD) are on in this preset, as in every control
+          domain. A durable record before an
           unlink, a truncate or the OTA slot switch (EFFECT_IRREVERSIBLE_DURABLE)
           is on with it.
           Needs CAP_SLOT_EXT: the behavior loop reaches the ring-3 inference

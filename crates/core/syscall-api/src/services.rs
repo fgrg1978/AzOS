@@ -126,7 +126,7 @@ pub trait FaultServices<F> {
     fn cpu() -> usize;
     fn tid() -> u32;
     fn task_name() -> &'static str;
-    fn kill(status: i32) -> !;
+    fn end_task(status: i32) -> !;
     /// While the page table and capability table still exist. Never blocks and does no I/O.
     fn crashdump(frame: &F, status: i32);
     fn resolved() -> (u64, u64);

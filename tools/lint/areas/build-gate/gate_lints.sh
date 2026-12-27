@@ -312,6 +312,20 @@ if lint "parser shared state"; then
     fi
 fi
 
+# gate-slot: unsafe_budget 65
+# Ring-0 parsers of untrusted input write arithmetic that refuses (tools/lint/overflow_policy_lint.py):
+# the unchecked sites of each file only go down against tools/lint/areas/*/overflow_policy.tsv.
+if lint "overflow policy"; then
+    printf "  %-26s" "overflow policy..."
+    if out="$(python3 tools/lint/overflow_policy_lint.py --self-test 2>&1)" \
+       && out="$(python3 tools/lint/overflow_policy_lint.py 2>&1)"; then
+        echo ok
+    else
+        echo FAIL; fail=1
+        printf '%s\n' "$out" | red_head
+    fi
+fi
+
 # gate-slot: unsafe_budget 70
 # Duplicated code (tools/lint/duplication_lint.py): no cluster of copied code grows or appears
 # against tools/lint/areas/*/duplication.tsv, and on a branch no copy lands in its added lines.

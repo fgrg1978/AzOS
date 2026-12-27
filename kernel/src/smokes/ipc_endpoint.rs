@@ -881,6 +881,8 @@ const V2_SURPLUS: CapDesc = CapDesc { handle: u64::MAX, mode: 0xFF, _pad: 0xFF, 
 /// Two steps of [`V2_SERVER`]: the call named no endpoint; an entry past the caller's count arrived.
 const V2_UNNAMED: i64 = -8;
 const V2_SURPLUS_ARRIVED: i64 = -9;
+/// The step of [`V2_CLIENT`] whose call was not answered.
+const V2_UNANSWERED: i64 = -4;
 static V2_READY: AtomicBool = AtomicBool::new(false);
 /// 1 = the server saw everything; a negative step where it did not.
 static V2_SERVER: AtomicI64 = AtomicI64::new(NOT_YET);
@@ -983,7 +985,7 @@ fn v2_client(_: usize) {
     m.caps[v2_caps()..].fill(V2_SURPLUS);
     let rc = dispatch(SYS_IPC_CALL, [badged as u64, &mut m as *mut MsgDesc as u64, 0, 0, 0, 0], &mut out);
     let step = if rc != 0 {
-        -4
+        V2_UNANSWERED
     } else if m.n_words as usize != v2_words()
         || m.words.iter().take(v2_words()).enumerate().any(|(k, &w)| w != 0x200 + k as u64)
     {
@@ -1009,7 +1011,7 @@ azos_ktest::ktest_late! {
         azos_sched::task_create_affinity("n11b-v2-cli", v2_client, 0, PRIO, -1);
         crate::ktest::wait("the caller never returned", || V2_CLIENT.load(Ordering::Acquire) != NOT_YET)?;
         // A call that was refused never reached the server, which waits for it still.
-        if V2_CLIENT.load(Ordering::Acquire) == -4 && V2_SERVER.load(Ordering::Acquire) == NOT_YET {
+        if V2_CLIENT.load(Ordering::Acquire) == V2_UNANSWERED && V2_SERVER.load(Ordering::Acquire) == NOT_YET {
             return Err("the v2 call was refused before the server saw it");
         }
         crate::ktest::wait("the server never finished", || V2_SERVER.load(Ordering::Acquire) != NOT_YET)?;
@@ -1029,7 +1031,7 @@ azos_ktest::ktest_late! {
             -1 => Err("the caller got no endpoint capability"),
             -2 => Err("the badged mint was refused"),
             -3 => Err("the caller could not grant itself the capabilities to send"),
-            -4 => Err("the v2 call was not answered"),
+            V2_UNANSWERED => Err("the v2 call was not answered"),
             -5 => Err("the caller did not get every answer word"),
             _ => Err("the answer's capability did not land in the caller's table"),
         }

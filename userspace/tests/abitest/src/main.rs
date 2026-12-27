@@ -344,6 +344,7 @@ fn abitest_main(startup: usize) -> ! {
     check_spawn();
     check_wait_is_lent_apart();
     check_child_reads_from_the_offset();
+    check_file_moved_by_ipc_outlives_its_sender();
     // The four user-shell calls' refusals. Right after
     // `check_spawn`, while this task has no live child: 611's ancestor check
     // must find nothing below it.

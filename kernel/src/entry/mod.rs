@@ -19,3 +19,17 @@ pub(crate) fn ipc_resume_stub() -> usize {
     compile_error!("entry::ipc_resume_stub: no resume stub for this ISA");
     pc
 }
+
+/// The one line a kernel stack overflow prints before its report, on every ISA: the report runs on a stack of its own that may
+/// not hold it (x86_64's #DF stack is `X86_IST_STACK_SIZE_KB`). No lock, no allocation; the running task is the one that ran
+/// out, read from this CPU's slot of the task table.
+pub(crate) fn say_stack_overflow(slot: usize, pc: usize, sp: usize) {
+    let mut line = [0u8; 160];
+    let n = azos_recovery::panicmsg::overflow_line(
+        &mut line, azos_sched::current_task_tid(), azos_sched::current_task_name(), slot, pc, sp);
+    if let Ok(s) = core::str::from_utf8(&line[..n]) {
+        azos_console::uart::puts("\n");
+        azos_console::uart::puts(s);
+        azos_console::uart::puts("\n");
+    }
+}

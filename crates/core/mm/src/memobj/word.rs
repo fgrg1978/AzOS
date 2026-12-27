@@ -479,21 +479,26 @@ pub fn memobj_buffer_pin(tid: u32, r: u32, first: usize, out: &mut [usize]) -> R
 
 /// Give back what [`memobj_buffer_pin`] took on `r` for Domain `key`. One that ended gave its references back then.
 pub fn memobj_buffer_unpin(r: u32, key: u32) {
+    let mut kernels = Reclaim::new();
     let mut regions = MEMOBJS.lock();
     let Ok(i) = live_index(&regions, r) else { return };
     let region = &mut regions[i];
-    let kernels = release_locked(region, MEMOBJ_KERNEL_OWNER);
+    release_locked(region, MEMOBJ_KERNEL_OWNER, &mut kernels);
     let own = drop_kept_locked(region, key);
     drop(regions);
-    own.into_iter().chain(kernels).for_each(Reclaim::free);
+    if let Some(own) = own {
+        own.free();
+    }
+    kernels.free();
 }
 
 /// Give back the reference [`memobj_frames_pin`] or [`memobj_dma_pin`] took on `r`.
 pub fn memobj_frames_unpin(r: u32) {
+    let mut freed = Reclaim::new();
     let mut regions = MEMOBJS.lock();
-    let freed = live_index(&regions, r).ok().and_then(|i| release_locked(&mut regions[i], MEMOBJ_KERNEL_OWNER));
-    drop(regions);
-    if let Some(f) = freed {
-        f.free();
+    if let Ok(i) = live_index(&regions, r) {
+        release_locked(&mut regions[i], MEMOBJ_KERNEL_OWNER, &mut freed);
     }
+    drop(regions);
+    freed.free();
 }

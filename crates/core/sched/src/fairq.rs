@@ -172,10 +172,23 @@ static ONLY_HELD: [core::sync::atomic::AtomicBool; MAX_CPUS] = [const { core::sy
 
 static CANARY_CAP_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static CANARY_CAP_HOLDS_OWNER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static CANARY_CAP_BILLS_RESV: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Arm the `domain-cap-bills-reservation` runtime canary (boot only): what a reservation at a fair level runs is billed to its Domain's
+/// ceiling.
+pub fn canary_domain_cap_bills_reservation() {
+    CANARY_CAP_BILLS_RESV.store(true, Relaxed);
+}
 
 /// Arm the `domain-cap-off` runtime canary (boot only): a Domain past its CPU ceiling runs on.
 pub fn canary_domain_cap_off() {
     CANARY_CAP_OFF.store(true, Relaxed);
+}
+
+/// Whether a ceiling applies to anybody. The canary turns off every step here at once: a slice spent and never drawn would arm the timer
+/// one count ahead for good.
+fn any_capped() -> bool {
+    cpu_share::any_capped() && !CANARY_CAP_OFF.load(Relaxed)
 }
 
 /// Arm the `domain-cap-holds-owner` runtime canary (boot only): a task somebody comes to wait for stays held back with its Domain.
@@ -335,7 +348,7 @@ pub(super) unsafe fn take(cpu: usize, with_running: bool) -> Fair {
             let pick = unsafe { queue(cpu) }.pick(&ctx(cpu), cur.as_ref());
             // Each turn holds one group back.
             match pick {
-                Choice::Task(idx) if GROUPS != 0 && cpu_share::any_capped() && group_of(idx) != TOP => {
+                Choice::Task(idx) if GROUPS != 0 && any_capped() && group_of(idx) != TOP => {
                     if unsafe { funded(cpu, group_of(idx), cur.as_ref()) } {
                         break pick;
                     }
@@ -391,16 +404,17 @@ fn update_curr(cpu: usize, idx: usize, prio: u32) {
     }
 }
 
-/// `idx` ran on this hart for `dt`: it pays, and its group if it is in one.
+/// `idx` ran on this hart for `dt`: it pays, and its group if it is in one. A reservation at a fair level ran as a deadline task, outside
+/// its group and its Domain's ceiling.
 fn charge_ran(cpu: usize, idx: usize, prio: u32, dt: u64) {
     #[cfg(feature = "ktest")]
     SLOTS[idx].charged.fetch_add(dt, Relaxed);
     let mut e = ent(idx, prio);
     eevdf::charge(&mut e, dt);
     store(idx, &e);
-    if GROUPS != 0 {
+    if GROUPS != 0 && (CANARY_CAP_BILLS_RESV.load(Relaxed) || !rt::reserved_here(cpu, idx)) {
         ctx(cpu).charge(group_of(idx), dt);
-        if cpu_share::any_capped() {
+        if any_capped() {
             // The Domain pays for a task that runs outside its group too: it is owed back from the next budget.
             if let Some(g) = crate::domain::share_of(task_ref(idx).domain()) {
                 CAP_LEFT[cpu][g].spend(dt);
@@ -411,9 +425,6 @@ fn charge_ran(cpu: usize, idx: usize, prio: u32, dt: u64) {
 
 /// May group `g` run on `cpu`? If not it is held back until the ceiling's next budget. Caller holds `CPU_LOCKS[cpu]`.
 unsafe fn funded(cpu: usize, g: usize, cur: Option<&Cur>) -> bool {
-    if CANARY_CAP_OFF.load(Relaxed) {
-        return true;
-    }
     match CAP_LEFT[cpu][g].fund(cpu_share::pool(g), cpu_share::weigh(g).1, now(), CAP_SLICE) {
         Ok(()) => true,
         Err(at) => {
@@ -427,7 +438,7 @@ unsafe fn funded(cpu: usize, g: usize, cur: Option<&Cur>) -> bool {
 /// Own hart, interrupts masked, before a pass or a tick decides: groups whose budget is due compete again, and the running task's group
 /// draws its next slice. Whether the running task must leave because there is none.
 pub(super) fn out_of_budget(cpu: usize) -> bool {
-    if GROUPS == 0 || !(cpu_share::any_capped() || REFILL_AT[cpu].load(Relaxed) != u64::MAX) {
+    if GROUPS == 0 || !(any_capped() || REFILL_AT[cpu].load(Relaxed) != u64::MAX) {
         return false;
     }
     let _g = CpuLockIrqsOff::acquire(cpu);
@@ -455,7 +466,7 @@ pub(super) fn budget_instant(cpu: usize, next: usize) -> u64 {
         return u64::MAX;
     }
     let refill = REFILL_AT[cpu].load(Relaxed);
-    if !cpu_share::any_capped() || next >= MAX_TASKS || !is_fair(prio_of(next)) {
+    if !any_capped() || next >= MAX_TASKS || !is_fair(prio_of(next)) || rt::reserved_here(cpu, next) {
         return refill;
     }
     let g = group_of(next);
@@ -467,7 +478,7 @@ pub(super) fn budget_instant(cpu: usize, next: usize) -> u64 {
 
 /// `g` may have no task left on `cpu`: what it drew and did not use goes back. Caller holds `CPU_LOCKS[cpu]`.
 unsafe fn give_back(cpu: usize, g: usize) {
-    if GROUPS != 0 && g != TOP && cpu_share::any_capped() && queue(cpu).vacant(&ctx(cpu), g) {
+    if GROUPS != 0 && g != TOP && any_capped() && queue(cpu).vacant(&ctx(cpu), g) {
         CAP_LEFT[cpu][g].give_back(cpu_share::pool(g), now());
     }
 }

@@ -152,6 +152,9 @@ extern crate alloc;
 #[path = "../../../../crates/core/syscall/src/file_ops.rs"]
 pub mod file_ops;
 
+#[path = "../../../../crates/core/syscall/src/io_bounce.rs"]
+pub(crate) mod io_bounce;
+
 // The kernel's claim of a descriptor over the real table (`fd_restart_pair`). The claim names the table's crate as the kernel does.
 #[cfg(test)]
 extern crate self as azos_fs;

@@ -306,11 +306,11 @@ impl Env for Caller<'_> {
     }
 
     fn sign_kex(&mut self, input: &[u8]) -> Option<[u8; 64]> {
-        sys::dev::keys_sign_kex(self.host.keys, self.host.host_key, input).ok()
+        ed25519_signature(sys::dev::keys_sign_kex(self.host.keys, self.host.host_key, input).ok()?)
     }
 
     fn sign_host(&mut self, msg: &[u8]) -> Option<[u8; 64]> {
-        sys::dev::keys_sign(self.host.keys, self.host.host_key, msg).ok()
+        ed25519_signature(sys::dev::keys_sign(self.host.keys, self.host.host_key, msg).ok()?)
     }
 
     fn decision(&mut self, d: Decision) {
@@ -340,6 +340,11 @@ fn host_key_name() -> [u64; sys::dev::keys::NAME_WORDS] {
      u64::from_le_bytes([b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]])]
 }
 
+/// The host key is an ssh-ed25519 one (RFC 8709): any other length is no signature of it.
+fn ed25519_signature((sig, n): ([u8; sys::dev::keys::SIG_MAX], usize)) -> Option<[u8; 64]> {
+    sig.get(..n)?.try_into().ok()
+}
+
 /// Handle and public key. Prefer image-bound `sshd.host`: stable for this measurement, different after the image changes.
 /// If nothing can be derived (no board key sector, or the loader did not measure us), use a key that lives for this boot only, owner-wide, because an unmeasured image has no image to bind. `None`: no right on the endpoint, or the pool has no seed.
 fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
@@ -349,6 +354,7 @@ fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
     let mut c = sys::dev::KeysClient::new(sys::dev::Ep(ep));
     let derived = Policy {
         purpose: sys::dev::keys::purpose::SIGN,
+        alg: sys::dev::keys::alg::ED25519,
         envelope: sys::dev::keys::envelope::IMAGE,
         backend: sys::dev::keys::backend::BOOT,
         ..Policy::default()
@@ -361,6 +367,7 @@ fn open_host_key(ep: azos_abi::cap::HandleWord) -> Option<(u32, [u8; 32])> {
         Err(sys::dev::outcome::NOT_READY) => {
             let ephemeral = Policy {
                 purpose: sys::dev::keys::purpose::SIGN,
+                alg: sys::dev::keys::alg::ED25519,
                 envelope: sys::dev::keys::envelope::OWNER,
                 backend: sys::dev::keys::backend::VOLATILE,
                 ..Policy::default()

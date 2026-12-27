@@ -264,6 +264,7 @@ pub(crate) const NAMES: &[&str] = &[
     "qos-hint-weighs",
     "domain-share-flat",
     "domain-cap-off",
+    "domain-cap-bills-reservation",
     "domain-cap-holds-owner",
     "eas-place-ignores-model",
     "async-lend-unbounded",
@@ -272,6 +273,7 @@ pub(crate) const NAMES: &[&str] = &[
     "sched-class-invert",
     "futex-requeue-wake-all",
     "asid-rollover-noflush",
+    "asid-partner-absent",
     "tlb-space-mask-drop",
     "asid-per-thread",
     // An address space's first entry keeps the ASID of a generation gone by (gate row `stress: aarch64 handed-root-canary`).
@@ -429,6 +431,8 @@ pub(crate) const NAMES: &[&str] = &[
     "usb-contained-run",
     // The USB core is not told that the machine is contained (gate row `usb-hid: contained machine asks a late keyboard canary (riscv64)`).
     "usb-contained-unsaid",
+    // The kernel's last resort never ends a Domain of the pressure list (gate row `reclaim: aarch64 last resort canary`).
+    "last-resort-skip",
 ];
 const _: () = assert!(NAMES.len() <= azos_limits::CANARY_RUNTIME_MAX as usize);
 

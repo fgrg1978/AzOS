@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Keys the kernel holds, used by handle. The secret stays in the keystore. A handle is a name in one owner's table (`owner_root`, 0 is the system). Another owner presenting it is refused and recorded.
-//! `READ` uses a key and takes its public part, and stays allowed while contained. `WRITE` mints a key and is refused while contained, except a named [`Keys::generate`] (the board determines it). [`Keys::destroy`] needs `WRITE` and is always allowed. `EXEC` lets a key leave, wrapped, or opens a console session. A use outside [`Policy`] is [`outcome::DENIED`] and a `key-use` record. `NO_RESOURCE`: no such handle. `BAD_ARGUMENT`: a malformed policy, name, message or buffer. `BUSY`: the table, or this owner's share, is full. `REFUSED`: the name exists under another policy. `NOT_READY`: the pool is unseeded, the backend has no root, or the device holds no secret for this user's account.
+//! `READ` uses a key and takes its public part, and stays allowed while contained. `WRITE` mints a key and is refused while contained, except a named [`Keys::generate`] (the board determines it). [`Keys::destroy`] needs `WRITE` and is always allowed. `EXEC` lets a key leave, wrapped, or opens a console session. A use outside [`Policy`] is [`outcome::DENIED`] and a `key-use` record. `NO_RESOURCE`: no such handle. `BAD_ARGUMENT`: a malformed policy, name, message or buffer. `BUSY`: the table, or this owner's share, is full. `REFUSED`: the name exists under another policy. `UNSUPPORTED`: an algorithm not served ([`alg`]), or a device key with no key device in the build. `NOT_READY`: the pool is unseeded, the backend has no root, or the device holds no secret for this user's account.
 
 use crate::outcome::Out;
 use azos_idl::{azos_interface, Cap, Reader, Wire, Writer};
@@ -17,10 +17,14 @@ pub const BLOCK_WORDS: usize = 4;
 pub const SEALED_WORDS: usize = 6;
 /// Most bytes of a message [`Keys::sign`] takes from the buffer.
 pub const SIGN_MSG_MAX: usize = 256;
-/// Bytes of a signature.
-pub const SIG_BYTES: usize = 64;
+/// Longest signature of an algorithm the keystore serves ([`alg::sig_bytes`]).
+pub const SIG_MAX: usize = alg::most(true);
+/// Longest public key of an algorithm the keystore serves ([`alg::public_bytes`]).
+pub const PUBLIC_MAX: usize = alg::most(false);
+/// Words of the answer of [`Keys::public`].
+pub const PUBLIC_WORDS: usize = PUBLIC_MAX.div_ceil(8);
 /// Least size of the buffer of [`Keys::sign`]: room for the message or the signature.
-pub const SIGN_BUF_MIN: usize = if SIGN_MSG_MAX > SIG_BYTES { SIGN_MSG_MAX } else { SIG_BYTES };
+pub const SIGN_BUF_MIN: usize = if SIGN_MSG_MAX > SIG_MAX { SIGN_MSG_MAX } else { SIG_MAX };
 
 pub const PROOF_BYTES: usize = 128;
 /// Bytes of the server KEXINIT cookie [`Keys::kex_cookie`] hands out.
@@ -28,9 +32,57 @@ pub const COOKIE_BYTES: usize = 16;
 /// Most bytes of the exchange-hash input [`Keys::sign_kex`] takes from the buffer: the client's and the server's KEXINIT at the 35000 bytes of an RFC 4253 section 6.1 packet each, and the other fields, in whole 4 KiB pages.
 pub const KEX_INPUT_MAX: usize = 18 * 4096;
 
+/// What a key computes, the `alg` of its [`Policy`]. Each purpose has one: [`alg::ED25519`] signs, [`alg::SIV_CHACHA20_HMAC_SHA256`] seals and wraps, [`alg::HKDF_SHA256`] derives.
+/// [`NONE`](alg::NONE) is `BAD_ARGUMENT`; any id not served here, the reserved ones too, is `UNSUPPORTED`, never computed as another.
+pub mod alg {
+    /// No algorithm named: a policy of the shape before keys named theirs.
+    pub const NONE: u16 = 0;
+    /// Ed25519 (RFC 8032), the signing ids being those of signed formats.
+    pub const ED25519: u16 = 1;
+    /// Reserved, not served: ML-DSA-65 (FIPS 204).
+    pub const ML_DSA_65: u16 = 2;
+    /// Reserved, not served: SLH-DSA-SHA2-128s (FIPS 205).
+    pub const SLH_DSA_SHA2_128S: u16 = 3;
+    /// SIV of 32-byte blocks: ChaCha20, its nonce from an HMAC-SHA256 tag cut to 16 bytes.
+    pub const SIV_CHACHA20_HMAC_SHA256: u16 = 0x8001;
+    pub const HKDF_SHA256: u16 = 0x8002;
+
+    /// The algorithms served.
+    pub const SERVED: [u16; 3] = [ED25519, SIV_CHACHA20_HMAC_SHA256, HKDF_SHA256];
+
+    /// Bytes of a signature of `alg`; 0 for one that does not sign or is not served.
+    pub const fn sig_bytes(alg: u16) -> usize {
+        match alg {
+            ED25519 => 64,
+            _ => 0,
+        }
+    }
+
+    /// Bytes of a public key of `alg`; 0 for a symmetric one or one not served.
+    pub const fn public_bytes(alg: u16) -> usize {
+        match alg {
+            ED25519 => 32,
+            _ => 0,
+        }
+    }
+
+    pub(super) const fn most(sig: bool) -> usize {
+        let mut most = 0;
+        let mut i = 0;
+        while i < SERVED.len() {
+            let n = if sig { sig_bytes(SERVED[i]) } else { public_bytes(SERVED[i]) };
+            if n > most {
+                most = n;
+            }
+            i += 1;
+        }
+        most
+    }
+}
+
 /// What a key is for. Exactly one.
 pub mod purpose {
-    /// An Ed25519 key: [`super::Keys::sign`] and [`super::Keys::public`].
+    /// A signing key: [`super::Keys::sign`] and [`super::Keys::public`].
     pub const SIGN: u8 = 1;
     /// A symmetric key that seals and opens 32-byte blocks.
     pub const SEAL: u8 = 2;
@@ -58,6 +110,8 @@ pub mod backend {
     pub const TPM_NV: u8 = 2;
     /// Derived from a secret in a file on a sealed volume.
     pub const VOLUME: u8 = 3;
+    /// Held by a device that signs with it and never gives it out: not wrappable, not exported, and no software copy takes over when the device fails (what the key protects comes back through the recovery code). A build with no key device answers `UNSUPPORTED`.
+    pub const DEVICE: u8 = 4;
 }
 
 /// Read-write, kernel-mapped memory object of at least [`SIGN_BUF_MIN`] bytes. It stays in the caller's table. The caller holds `READ` and `WRITE` on it.
@@ -68,6 +122,8 @@ pub struct KeyBuf;
 pub struct Policy {
     /// One of [`purpose`].
     pub purpose: u8,
+    /// One of [`alg`], the one of the purpose.
+    pub alg: u16,
     /// One of [`envelope`].
     pub envelope: u8,
     /// One of [`backend`].
@@ -140,22 +196,23 @@ impl Wire for Policy {
                 | u64::from(self.wrappable) << 24
                 | u64::from(self.max_uses) << 32,
         );
-        w.word(u64::from(self.ttl_s));
+        w.word(u64::from(self.ttl_s) | u64::from(self.alg) << 32);
     }
     fn get(r: &mut Reader<'_>) -> Self {
         let a = r.word();
-        let ttl = r.word();
-        // Bits 25..32 are reserved, and so are the high bits of the second word.
-        if a >> 25 & 0x7F != 0 || ttl > u64::from(u32::MAX) {
+        let b = r.word();
+        // Bits 25..32 of the first word are reserved, and so are bits 48..64 of the second.
+        if a >> 25 & 0x7F != 0 || b >> 48 != 0 {
             r.fail();
         }
         Policy {
             purpose: a as u8,
+            alg: (b >> 32) as u16,
             envelope: (a >> 8) as u8,
             backend: (a >> 16) as u8,
             wrappable: a >> 24 & 1 != 0,
             max_uses: (a >> 32) as u32,
-            ttl_s: ttl as u32,
+            ttl_s: b as u32,
         }
     }
 }
@@ -176,11 +233,12 @@ pub trait Keys {
     #[op = 3]
     fn derive(&mut self, parent: u32, label: [u64; NAME_WORDS], policy: Policy) -> Out<u32>;
 
-    /// Public key of the `purpose::SIGN` key `key`, four little-endian words. Not a use of the secret, so it is not counted against `max_uses`. Needs `READ`.
+    /// Public key of the `purpose::SIGN` key `key`: its first [`alg::public_bytes`] bytes, little-endian, the rest zeros. Not a use of the secret, so it is not counted against `max_uses`. Needs `READ`.
     #[op = 4]
-    fn public(&mut self, key: u32) -> Out<[u64; BLOCK_WORDS]>;
+    fn public(&mut self, key: u32) -> Out<[u64; PUBLIC_WORDS]>;
 
-    /// Sign with the `purpose::SIGN` key `key`. The message is the first `len` bytes (1..=[`SIGN_MSG_MAX`]) of `buf`. The signature (Ed25519, [`SIG_BYTES`] bytes) replaces them. The answer is that length.
+    /// Sign with the `purpose::SIGN` key `key`. The message is the first `len` bytes (1..=[`SIGN_MSG_MAX`]) of `buf`. The signature, [`alg::sig_bytes`] of the key's algorithm, replaces them. The answer is that length.
+    /// A device key is signed by its device or not at all: `NOT_READY` with no device to ask, `FAULT` when it fails or its signature does not verify.
     /// `UNSUPPORTED` for a buffer the kernel cannot touch as one piece. Needs `READ`.
     #[op = 5]
     fn sign(&mut self, key: u32, buf: Cap<KeyBuf>, len: u32) -> Out<u32>;
@@ -193,12 +251,12 @@ pub trait Keys {
     #[op = 7]
     fn unseal(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<[u64; BLOCK_WORDS]>;
 
-    /// Wrap `target`, which must be `wrappable`, under the `purpose::WRAP` key `key`. The answer is the target's secret sealed under `key`, bound to the target's purpose. Needs `EXEC`.
+    /// Wrap `target`, which must be `wrappable`, under the `purpose::WRAP` key `key`. The answer is the target's secret sealed under `key`, bound to the target's purpose and algorithm. Needs `EXEC`.
     #[op = 8]
     fn wrap(&mut self, key: u32, target: u32) -> Out<[u64; SEALED_WORDS]>;
 
     /// A wrapped key, brought back. The new volatile key has the purpose it was wrapped with, the owner's envelope, the wrapping key's remaining time, and is not wrappable.
-    /// `BAD_ARGUMENT` for a block that does not open under `key`. Needs `WRITE`.
+    /// `BAD_ARGUMENT` for a block that does not open under `key`. `REFUSED` for one wrapped before keys named their algorithm: it is not opened. Needs `WRITE`.
     #[op = 9]
     fn unwrap(&mut self, key: u32, sealed: [u64; SEALED_WORDS]) -> Out<u32>;
 

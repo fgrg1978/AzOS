@@ -29,6 +29,7 @@ mod wake_place;
 mod qos_slice;
 mod domain_share;
 mod domain_cap;
+mod domain_cap_resv;
 #[cfg(feature = "energy")]
 mod asym_eas;
 mod percpu_accessor;

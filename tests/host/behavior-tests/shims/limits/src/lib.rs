@@ -47,3 +47,6 @@ pub const COMPANION_TX_STALL_MS: u64 = 2_000;
 /// The host suites stand for the QEMU development build. The release-without-a-recorder tests state the other build type through `verify_operator_release_for`.
 pub const BUILD_TYPE_DEV: bool = true;
 pub const ESTOP_DEV_RELEASE: bool = true;
+pub const CONTROL_DOMAIN: bool = true;
+pub const BOARD_QEMU: bool = true;
+pub const CONTROL_UNFINISHED_ACCEPTED: bool = false;

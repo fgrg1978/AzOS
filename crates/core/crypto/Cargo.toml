@@ -47,6 +47,13 @@ seeded-word-canary-torn-read = []
 # Canary of tests/host/crypto-tests' signature-kind test: `Rsig::verify` checks
 # every payload kind as a kernel image. No kernel or ring-3 build enables it.
 rsig-canary-kind-ignored = []
+# Canaries of tests/host/crypto-tests' keystore tests; no kernel or ring-3 build enables one.
+# algorithm id 0 (a policy of the shape before keys named their algorithm) is read as Ed25519
+key-alg-unnamed-canary = []
+# a device key may be wrappable
+device-key-wrappable-canary = []
+# a device's signature leaves without being verified against the enrolled key
+device-signature-unverified-canary = []
 # Canaries of tests/host/crypto-tests/keyset_tests, each skipping one rule of
 # `keyset::KeySet`; no kernel or ring-3 build enables one.
 # a revoked key still verifies

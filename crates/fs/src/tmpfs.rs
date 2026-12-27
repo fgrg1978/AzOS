@@ -171,7 +171,7 @@ impl State {
     fn free_slot(&self) -> Result<usize, FsErr> {
         let free = self.entries.iter().position(|e| !e.active);
         if cfg!(feature = "tmpfs-bound-canary") {
-            return Ok(free.unwrap_or(0));
+            return Ok(free.unwrap_or(self.entries.len() - 1));
         }
         free.ok_or(FsErr::NoSpace)
     }

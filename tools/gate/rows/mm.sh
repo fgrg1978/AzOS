@@ -633,7 +633,7 @@ par "aarch64 granule 64 KiB" aarch64_granule_row 64
     par "mem: locked row canary (arm)" mem_locked_arm_row "mem: locked row canary (arm)" qemu,mem-locked-canary 'MEM\] locked task [0-9]* exits: faults=[1-9]'
 } # gate rows
 
-# gate-slot: host_cfg_row 610
+# gate-slot: host_cfg_row 35
 gate_rows_host_group_row() {
 # host_group_row is the pass row of a group of tests: every test whose path
 # contains <filter> passes (at least one runs), with the suite's default features.
@@ -769,7 +769,6 @@ host_job host_feature_row "arch api: kernel store sets state" arch-api-tests "" 
 host_job host_feature_row "arch api: kernel store without state" arch-api-tests "" kernel_store_without_state
 # A copy section never waits for a word another CPU parked: that CPU's shootdown waits for the section (parked-walk-waits-canary: the nofault walk waits as the fault walk does).
 host_job host_canary_row "mm: parked run walk canary" syscall-tests parked-walk-waits-canary section_skips_parked_member
-host_job thp_host_canary_row "mm: parked block walk canary" parked-walk-waits-canary section_skips_parked_block
 host_job host_canary_row "mm: parked copy waits outside canary" syscall-tests parked-walk-waits-canary copy_waits_outside_section
 # Dirty state by fault where the CPU keeps none: a store to a leaf the write-back cleaned faults, the handler sets the state, the kernel's own store and the harvest follow the same flag.
 host_job host_feature_row "arch api: fault sets dirty once" arch-api-tests "" fault_sets_dirty_once
@@ -1574,12 +1573,15 @@ gate_rows_trace_static_key_w_x_canary_ush_isa() {
 
 # gate-slot: boot_x86_64_desktop_reaches_the_shell 10
 gate_rows_boot_x86_64_desktop_reaches_the_shell() {
+    # The desktop is locked down (CONSOLE_LOCKDOWN): no kernel console task, so nobody prints "has the console", which only the
+    # recovery task's watch says (kernel/src/console_mode.rs). The shell answering `desktop-ok` at the console is the proof.
+    local locked="[CONSOLE] lockdown: no kernel console task"
     USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M" USH_FORBID="$ush_desk_forbid" par_row ushell_row "boot: x86_64 desktop reaches the shell" x86 "" PASS \
-        "$ush_desk_script" 150 "has the console" "desktop-ok"
+        "$ush_desk_script" 150 "$locked" "desktop-ok"
     USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M -append canary=storm-record-locked" USH_FORBID="$ush_desk_forbid" par_row ushell_row "boot: x86_64 desktop, durable refusal under a SpinLock" x86 "" PASS \
-        "$ush_desk_script" 150 "has the console" "desktop-ok"
+        "$ush_desk_script" 150 "$locked" "desktop-ok"
     USH_X86_DEFCONFIG="$ush_desk_def" USH_QEMU_EXTRA="-m 1024M -append canary=storm-record-locked,log-atomic-flush" USH_FORBID="$ush_desk_forbid" par_row ushell_row "boot: x86_64 desktop reaches the shell, canary" x86 "" FAIL \
-        "$ush_desk_script" 150 "has the console" "desktop-ok"
+        "$ush_desk_script" 150 "$locked" "desktop-ok"
 } # gate rows
 
 # gate-slot: mm_halt_row 10
@@ -1820,9 +1822,23 @@ gate_rows_reclaim_aarch64_rc_case() {
 gate_rows_compact_pass_canaries() {
     host_job mutant_row "mm: compaction pass moves a pinned space canary" compact-pass-ignores-pinned
     host_job mutant_row "mm: compaction pass moves a page without its bytes canary" compact-pass-no-copy
+    host_job thp_host_canary_row "mm: parked block walk canary" parked-walk-waits-canary section_skips_parked_block
 } # gate rows
 
 # gate-slot: host_cfg_row 350
 gate_rows_file_page_under_the_old_name_canary() {
 host_job mutant_row "file: a page read under the old name is kept canary" memobj-fill-of-the-old-name
+} # gate rows
+
+# gate-slot: reclaim_topology_rows 10
+gate_rows_reclaim_topology_rows() {
+# The reclaim cell with rows added to its signed topology (tools/gate/reclaim_row.py TOPOLOGY_ROWS), one boot each.
+# swap-volume: swap on the fixed extents of an azvol volume on a GPT partition of the boot disk; every check of the
+# plain row but the file at rest; its canary flips what the medium gives back. last-resort: a [pressure_service] row
+# whose PRESSD.ELF never starts, MEMPRESS.ELF its list: the kernel ends MEMPRESS.ELF itself, records it and ends
+# nothing else; its canary (`last-resort-skip`) takes the rule away.
+par -s "reclaim: aarch64 swap on an azvol volume" reclaim_row aarch64 swap-volume "reclaim: aarch64 swap on an azvol volume"
+par -s "reclaim: aarch64 swap on an azvol volume canary" reclaim_row aarch64 swap-volume-canary "reclaim: aarch64 swap on an azvol volume canary"
+par -s "reclaim: aarch64 last resort ends the listed Domain" reclaim_row aarch64 last-resort "reclaim: aarch64 last resort ends the listed Domain"
+par -s "reclaim: aarch64 last resort canary" reclaim_row aarch64 last-resort-canary "reclaim: aarch64 last resort canary"
 } # gate rows

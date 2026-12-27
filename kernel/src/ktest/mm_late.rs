@@ -650,9 +650,10 @@ azos_ktest::ktest_late! {
         let Some(t) = table_addr(azos_sched::current_task_tid()) else { return Err("the running task has no capability table") };
         // SAFETY: `t` is a table, which lies in a cache block.
         if !unsafe { CELL_CACHE.owns(t) } { return Err("a capability table is not from the cell cache"); }
-        let held = CELL_CACHE.held_pages();
         let a = CELL_CACHE.alloc();
         if a.is_null() { return Err("no spare cell"); }
+        // After the alloc, which may add a block to a cache that is not preloaded.
+        let held = CELL_CACHE.held_pages();
         // SAFETY: `a` is the cell cache's and unused.
         if !unsafe { CELL_CACHE.try_free(a) } { return Err("the cell cache refused its own cell"); }
         if CELL_CACHE.held_pages() != held { return Err("the cell cache gave a block back"); }

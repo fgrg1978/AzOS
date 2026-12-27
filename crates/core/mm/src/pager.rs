@@ -298,12 +298,22 @@ pub fn swap_attach(
     }
     let reader = reader().ok_or(AttachError::NoMemory)?;
     let mut st = SWAP.lock();
-    if st.0.is_some() || !with_pool(|p| p.swap_attach(slots)) {
+    if st.0.is_some() {
         drop(st);
         zpool::Backing::free(&PmmBacking, reader);
         return Err(AttachError::Busy);
     }
-    let mut area = swap::Swap::new(dev, policy, key);
+    // Before the pool takes the slots: an area with no memory for its records leaves nothing to undo.
+    let Some(mut area) = swap::Swap::new(dev, policy, key) else {
+        drop(st);
+        zpool::Backing::free(&PmmBacking, reader);
+        return Err(AttachError::NoMemory);
+    };
+    if !with_pool(|p| p.swap_attach(slots)) {
+        drop(st);
+        zpool::Backing::free(&PmmBacking, reader);
+        return Err(AttachError::Busy);
+    }
     let _ = area.set_reader(Some(reader));
     st.0 = Some(area);
     SWAP_ON.store(true, Ordering::Release);
@@ -352,11 +362,13 @@ pub fn swap_attach_extents<const N: usize, I: swap_extents::RunIo + 'static>(
             return Err(AttachError::NoKey);
         }
         let slots = swap::slots_for(sectors, zpool::SEGMENT_BYTES, zpool::SWAP_SEGMENTS);
-        let r = if slots != 0 && with_pool(|p| p.swap_attach(slots)) {
-            SWAP.lock().0 = Some(swap::Swap::new(area, policy, &key));
-            Ok(slots)
-        } else {
-            Err(AttachError::Busy)
+        let r = match swap::Swap::new(area, policy, &key) {
+            None => Err(AttachError::NoMemory),
+            Some(made) if slots != 0 && with_pool(|p| p.swap_attach(slots)) => {
+                SWAP.lock().0 = Some(made);
+                Ok(slots)
+            }
+            Some(_) => Err(AttachError::Busy),
         };
         azos_crypto::ct::secure_zero(&mut key);
         r

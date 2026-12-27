@@ -37,6 +37,12 @@ def judge(isa, text, config_lines=(), registry=()):
 LAYERS = ROOT / "tools/gate/ci/layers.sh"
 
 
+def host_skip(log, qemu_args):
+    lib = "\n".join(re.findall(r"^ktest_host_skip\(\) \{.*?^\}", LAYERS.read_text(), re.M | re.S))
+    got = subprocess.run(["bash", "-c", lib + '\nktest_host_skip "$1" "$2"', "-", log, qemu_args], text=True, stdout=subprocess.PIPE)
+    return got.returncode, got.stdout
+
+
 def kernel_cpu_count_reasons():
     out = set()
     for base in ("kernel/src", "crates"):
@@ -89,7 +95,6 @@ class CheckFastSkip(unittest.TestCase):
                  "[SAFETY] kind 1 device 0 is held in its safe state: the op of task 68 had not returned 3000 us past its deadline, and its CPU 1 took no timer interrupt for 2900 us; moves are refused\n"]
         kernel = re.findall(r'skip!\("(the host stopped a CPU: [^"]+)"', (ROOT / "kernel/src/smokes/wheel_guard.rs").read_text())
         self.assertEqual(len(kernel), len(CF.HOST_SKIPS))
-        lib = "\n".join(re.findall(r"^ktest_host_skip\(\) \{.*?^\}", LAYERS.read_text(), re.M | re.S))
         for k, why in enumerate(kernel):
             skip = "ok 9 - motor_commander_exit_stops_its_wheels # SKIP %s\n" % why
             for before, icount, good in (("", "", False), (lines[1 - k], "", False), (lines[k], "", True), (lines[k], "-icount shift=0", False)):
@@ -98,8 +103,27 @@ class CheckFastSkip(unittest.TestCase):
                     f.flush()
                     if not icount:
                         self.assertEqual(judge("arm", before + skip)[0], [True, good])
-                    got = subprocess.run(["bash", "-c", lib + '\nktest_host_skip "$1" "$2"', "-", f.name, icount], text=True, stdout=subprocess.PIPE)
-                    self.assertEqual((got.returncode, got.stdout), (1, "") if good else (0, skip))
+                    self.assertEqual(host_skip(f.name, icount), (1, "") if good else (0, skip))
+
+    def test_a_latched_start_is_a_skip_only_beside_the_blank_disk(self):
+        why = re.search(r'skip!\("(the start is latched: [^"]+)"', (ROOT / "kernel/src/smokes/wheel_guard.rs").read_text()).group(1)
+        rows = (ROOT / "tools/gate/ci/ci_check.sh.in").read_text()
+        blank = re.search(r'SCRATCH_QEMU="([^"]+)"', rows).group(1)
+        said = "[SAFETY] ESTOP restored: no system volume. x\n"
+        skip = "ok 9 - motor_commander_exit_stops_its_wheels # SKIP %s\n" % why
+        for before, args, good in ((said, blank, True), ("", blank, False), (said, "", False)):
+            with self.subTest(before=before, args=args), tempfile.NamedTemporaryFile("w", suffix=".log") as f:
+                f.write(before + skip)
+                f.flush()
+                self.assertEqual(host_skip(f.name, args), (1, "") if good else (0, skip))
+        self.assertEqual(judge("rv", said + skip)[0], [True, False])
+
+    def test_a_list_that_names_another_is_read_whole(self):
+        text = 'KTEST_A_SILENCED="one two"\n    KTEST_B_CANARIED="$KTEST_A_SILENCED three"\n'
+        with mock.patch.object(CF.azos_tools, "gate_text", return_value=text):
+            self.assertEqual(CF.gate_vars()["KTEST_B_CANARIED"], "one two three")
+        for isa in CF.SETS:
+            self.assertFalse([n for n in CF.canary_plan(isa)[1] if "$" in n])
 
 
 if __name__ == "__main__":

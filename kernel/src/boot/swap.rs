@@ -253,7 +253,7 @@ pub(crate) fn install_swap_file() {
 fn why_off(e: azos_mm::swap_extents::AttachError) -> &'static str {
     use azos_mm::swap_extents::AttachError;
     match e {
-        AttachError::NoMemory => "no memory for the buffer of one segment that a restore reads into when nothing has room",
+        AttachError::NoMemory => "no memory for the slots' records, or for the buffer of one segment that a restore reads into when nothing has room",
         AttachError::Empty => "it does not hold one segment",
         AttachError::Busy => "another area is attached",
         _ => "refused",

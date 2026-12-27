@@ -245,7 +245,7 @@ impl super::foreign::ForeignServices for Kernel {
     }
 
     fn kill_fault() -> ! {
-        kill(azos_abi::exit_note::code::FAULT_ACCESS)
+        end_task(azos_abi::exit_note::code::FAULT_ACCESS)
     }
 }
 
@@ -257,10 +257,10 @@ impl super::foreign::ForeignServices for Kernel {
 static USER_FAULT_REPORTS: azos_console::ratelimit::RateLimit = azos_console::ratelimit::RateLimit::new(10, 5);
 
 /// End the running task with the exit note `note` (`azos_abi::exit_note`,
-/// as the exit path's `i32`); the one kill the trap layer has, for the policy
-/// and for an ISA whose frame decode fails (a signal frame the stack cannot
-/// take).
-pub fn kill(note: i32) -> ! {
+/// as the exit path's `i32`); the one way the trap layer ends a task, for the
+/// policy and for an ISA whose frame decode fails (a signal frame the stack
+/// cannot take).
+pub fn end_task(note: i32) -> ! {
     azos_sched::task_exit_with_code(note)
 }
 
@@ -440,8 +440,8 @@ impl<F: ArchFrame> FaultServices<F> for Kernel {
         azos_sched::current_task_name()
     }
 
-    fn kill(status: i32) -> ! {
-        kill(status)
+    fn end_task(status: i32) -> ! {
+        end_task(status)
     }
 
     #[inline(never)]

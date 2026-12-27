@@ -55,11 +55,23 @@ fn sleep_ms(ms: u64) {
     azos_sched::task_block(azos_sched::WaitReason::Timer(due));
 }
 
+/// The CPU a grace period waited for and its progress word (odd: in the kernel), so a failure tells a held CPU from a slow one.
+fn held_by(cpu: Option<usize>) {
+    let word = cpu.and_then(qsbr::cpu_word);
+    crate::kprintln!("# rcu: grace period held by CPU {:?}, its word {:?}, stalls {}", cpu, word, qsbr::stalls());
+}
+
+/// The CPU of a stall counted after `before`; an older stall (the detector's own test) names a CPU this wait never saw.
+fn stalled_since(before: u32) -> Option<usize> {
+    (qsbr::stalls() != before).then(qsbr::last_stall_cpu).flatten()
+}
+
 azos_ktest::ktest_late! {
     fn rcu_free_waits_for_the_reader() {
         if !qsbr::ON {
             return Err("RCU_QSBR is off in this ktest kernel");
         }
+        let stalls = qsbr::stalls();
         let (a, b) = (&OBJS[0], &OBJS[1]);
         for o in [a, b] {
             o.magic.store(MAGIC, Ordering::SeqCst);
@@ -80,6 +92,7 @@ azos_ktest::ktest_late! {
             }
         }
         if !crate::ktest::until_for(2 * qsbr::STALL_TIMEOUT_MS, || a.freed.load(Ordering::SeqCst)) {
+            held_by(stalled_since(stalls));
             return Err("the retired object was never freed (no grace period ended)");
         }
         let cpu = RAN_ON.load(Ordering::SeqCst);
@@ -118,12 +131,14 @@ azos_ktest::ktest_late! {
                 ended
             });
             if !ended {
+                held_by(gp.waiting_on());
                 return Err("a grace period did not end (an idle CPU held it)");
             }
         }
         crate::kprintln!("# rcu: {} of {} CPU snapshots quiescent at the start, longest grace period {} ms, stalls {}",
             quiet, 10 * others, longest, qsbr::stalls() - stalls);
         if qsbr::stalls() != stalls {
+            held_by(stalled_since(stalls));
             return Err("the stall detector fired (an idle CPU held a grace period)");
         }
         if others != 0 && quiet == 0 {
@@ -281,11 +296,13 @@ azos_ktest::ktest_late! {
         }
         let before: [u64; 64] = core::array::from_fn(qsbr::callbacks_on);
         TALLIED.store(0, Ordering::SeqCst);
+        let stalls = qsbr::stalls();
         for cb in CBS.iter() {
             // SAFETY: each head is static and queued once.
             unsafe { qsbr::call_rcu(cb.0.get(), tally) };
         }
         if !crate::ktest::until_for(4 * qsbr::STALL_TIMEOUT_MS, || TALLIED.load(Ordering::SeqCst) == BATCH) {
+            held_by(stalled_since(stalls));
             return Err("the callbacks never ran");
         }
         let ran = |c: usize| qsbr::callbacks_on(c) - before[c];

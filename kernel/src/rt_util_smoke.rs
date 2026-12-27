@@ -63,7 +63,8 @@
 //!   eleventh task of 10 % whose period is a tenth of theirs fits the density cap and is refused as unschedulable. PASS: no
 //!   job misses, each task's worst response is within `rt::response_bound`, and the hogs ran only what the band left.
 //!   Canaries `rt-fp-admit-canary` (the analysis admits everything: the eleventh is taken),
-//!   `rt-band-throttle-canary` (the band yields to a ready fair task: the jobs miss).
+//!   `rt-band-throttle-canary` (the band yields to a ready fair task: the jobs miss). The hogs stop when the phase's jobs are
+//!   collected: under that canary `rtu-ctl`, a band task too, runs again only then.
 //! * `fp-overrun` — three declared tasks and a fourth, at a more urgent level, that never stops. PASS: the runaway is
 //!   demoted to fair, once, and the other three keep their declaration and every deadline. Canary `rt-demote-band-canary`
 //!   (an overrun demotes every declared task of the hart): the others lose theirs.
@@ -291,10 +292,13 @@ fn start(slot: usize, s: Spec) -> bool {
     }
 }
 
+/// How long after a phase's end its jobs may still finish before they are collected.
+const COLLECT_MS: u64 = 60;
+
 /// Wait for the phase's tasks, print one line per task, and return the jobs
 /// and misses of the tasks that count.
 fn collect(phase: &str, n: usize, counted: impl Fn(usize) -> bool, end: u64) -> (u32, u32) {
-    block_until(end + ms(60));
+    block_until(end + ms(COLLECT_MS));
     for slot in 0..n {
         while !STATS[slot].done.load(Ordering::Acquire) {
             block_until(now() + ms(5));
@@ -451,12 +455,15 @@ fn phase_mixed() {
 }
 
 static HOG_RAN: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The fair hogs stop here at the latest, when the phase's jobs are collected: a band that yields to them (the
+/// `rt-band-throttle-canary`) would otherwise never run `rtu-ctl` again, which alone sets [`STOP`].
+static HOG_END: AtomicU64 = AtomicU64::new(0);
 
 /// A fair hog that counts the time it ran, the way [`burn`] does.
 fn fair_hog(slot: usize) {
     let gap = us(GAP_US);
     let (mut last, mut ran) = (now(), 0u64);
-    while !STOP.load(Ordering::Acquire) {
+    while !STOP.load(Ordering::Acquire) && last < HOG_END.load(Ordering::Relaxed) {
         let t = now();
         let d = t.saturating_sub(last);
         if d < gap {
@@ -502,7 +509,8 @@ fn hog_ppm(span: u64) -> u64 {
     (HOG_RAN[0].load(Ordering::Acquire) + HOG_RAN[1].load(Ordering::Acquire)) * 1_000_000 / span.max(1)
 }
 
-fn start_hogs() {
+fn start_hogs(end: u64) {
+    HOG_END.store(end + ms(COLLECT_MS), Ordering::Relaxed);
     for slot in 0..2 {
         azos_sched::task_create_affinity("rtu-fair", fair_hog, slot, HOG_PRIO, 0);
     }
@@ -513,7 +521,7 @@ fn phase_fp10() {
     STOP.store(false, Ordering::Release);
     let t0 = now() + ms(30);
     let end = t0 + ms(PHASE_MS);
-    start_hogs();
+    start_hogs(end);
     let base = rt::hart_load(0);
     let mut idxs = [usize::MAX; 10];
     let mut ok = true;
@@ -551,7 +559,7 @@ fn phase_fp_overrun() {
     STOP.store(false, Ordering::Release);
     let t0 = now() + ms(30);
     let end = t0 + ms(PHASE_MS);
-    start_hogs();
+    start_hogs(end);
     let (demoted0, ..) = rt::stats();
     let mut ok = true;
     let mut idxs = [usize::MAX; 4];

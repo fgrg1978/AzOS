@@ -77,6 +77,34 @@ fn no_frame_is_no_fault() {
     done(pt);
 }
 
+/// A Domain at its kernel-memory limit still writes a short console line: the bytes go through the stack, with no frame and no
+/// charge. A longer write that gets no bounce page takes its short part.
+///
+/// Mutant: the short write asks for a bounce page too. Canary `console-short-bounced-canary`.
+#[test]
+fn a_short_console_write_needs_no_kernel_memory() {
+    use azos_sched::domain::{self, KmemClass};
+    let _g = serial();
+    let (pt, base) = (space(), reserve(1));
+    let at = base as u64;
+    assert_eq!(UserSlice::<u8>::new(at, 600).write_from(&[b'x'; 600]), Ok(()));
+    let owner = domain::create().expect("a Domain");
+    azos_sched::shim_bind_domain(1, owner);
+    domain::set_kmem_limit_kib(owner, 1);
+    syscall_test_drivers::shim_fwd::arm(syscall_test_drivers::shim_fwd::Fwd::default());
+    let (short, long) = (console_write_user(at, 40), console_write_user(at, 600));
+    let log = syscall_test_drivers::shim_fwd::disarm().map(|f| f.log).unwrap_or_default();
+    let billed = domain::kmem_used_limit(owner, KmemClass::Bounce).2;
+    azos_sched::shim_unbind_domain(1);
+    assert!(domain::leave(owner));
+    done(pt);
+    assert_eq!(short, 40, "a short line at the limit was refused");
+    assert_eq!(long, crate::io_bounce::CONSOLE_SHORT as i64, "a long write with no page took nothing");
+    let line = |n: usize| format!("console_write_ring3 {:?}", &[b'x'; 600][..n]);
+    assert_eq!(log, [line(40), line(crate::io_bounce::CONSOLE_SHORT)], "the bytes that reached the console");
+    assert_eq!(billed, 0);
+}
+
 /// As the second page comes in the first one goes, and it goes again each time it comes back.
 fn lose_the_first() {
     if (1..64).contains(&EVICTIONS.fetch_add(1, SeqCst)) {

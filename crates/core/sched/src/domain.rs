@@ -38,6 +38,12 @@ impl BounceCharge {
         let bytes = bytes as u64;
         kmem_charge(owner, KmemClass::Bounce, bytes).then(|| Self(owner, bytes))
     }
+
+    /// [`Self::new`] from a context that may hold a spinlock ([`kmem_charge_atomic`]).
+    pub fn atomic(owner: Key, bytes: usize) -> Option<Self> {
+        let bytes = bytes as u64;
+        kmem_charge_atomic(owner, KmemClass::Bounce, bytes).then(|| Self(owner, bytes))
+    }
 }
 
 impl Drop for BounceCharge {
@@ -452,7 +458,7 @@ pub fn recorded_launch(key: Key) -> u64 {
     if DOMAINS.get(index(key)).is_some_and(|d| d.gen.load(Ordering::Acquire) == gen_of(key)) { id } else { 0 }
 }
 
-/// `None` when every slot is in use.
+/// `None` when every slot is in use. CPU pressure keeps what the slot's former Domain left: `scheduler::new_domain` clears it.
 pub fn create() -> Option<Key> {
     create_child(NONE)
 }

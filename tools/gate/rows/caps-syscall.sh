@@ -57,6 +57,8 @@ host_job host_canary_row "io: a count is not capped canary (syscall)" syscall-te
 # IO_CALL_MAX in 4 KiB steps, asks again between them and yields when a higher-priority task is ready.
 host_job host_canary_row "net: udp datagram cut canary (syscall)" syscall-tests udp-clamp-canary datagram_fits_whole
 host_job host_canary_row "net: a long send is not asked again canary (syscall)" syscall-tests send-loop-no-recheck-canary revoked_cap_ends_send
+host_job host_canary_row "io: a bounce page on no ledger canary (syscall)" syscall-tests io-bounce-unbilled-canary a_send_s_bytes_are_in_a_billed_page_not_on_the_stack
+host_job host_canary_row "io: a short console write asks for a bounce page canary (syscall)" syscall-tests console-short-bounced-canary a_short_console_write_needs_no_kernel_memory
 host_job host_canary_row "net: a long send never yields canary (syscall)" syscall-tests tcp-send-loop-no-preempt-canary send_yields_between_steps
 host_job host_canary_row "linux: a new open keeps the old place canary" syscall-tests linux-place-stays-canary reopened_number_starts_at_zero
 host_job host_canary_row "linux: a native program has the shared place canary" syscall-tests shared-place-native-canary native_has_no_shared_place

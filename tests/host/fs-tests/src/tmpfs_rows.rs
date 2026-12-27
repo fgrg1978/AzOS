@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
-//! `State::free_slot` answering slot 0 instead of `NoSpace` on a full table (cargo feature `tmpfs-bound-canary`, a gate row): `a_full_entry_table_refuses_and_the_other_mount_is_unaffected` red (the next create succeeds over a live entry).
+//! `State::free_slot` answering the last slot instead of `NoSpace` on a full table (cargo feature `tmpfs-bound-canary`, a gate row): `a_full_entry_table_refuses_and_the_other_mount_is_unaffected` red (the next create succeeds over a live entry).
 //! `State::put` without the byte bound: `a_write_past_the_byte_bound_is_refused` red.
 //! `backend_for_path` answering the first matching mount instead of the longest: `root_and_tmp_are_two_file_systems` red (`/tmp/x` lands in `/`).
 

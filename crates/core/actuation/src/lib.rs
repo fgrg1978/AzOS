@@ -43,6 +43,7 @@ mod standing;
 pub mod boot_good_ask;
 pub mod manager_lost;
 pub mod sys_wdt;
+pub mod unfinished;
 pub mod verdict;
 pub mod watchdog;
 

@@ -142,13 +142,14 @@ pub(crate) fn create_service_tasks(hart_id: usize) {
 
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "boot-selftests"))]
     if rvv_state_saved {
-        azos_sched::task_create("rvv-bench", rvv_bench_task, 0, azos_sched::DEFAULT_PRIORITY);
+        azos_sched::task_create("rvv-bench", crate::entry::riscv64::rvv_selftest::rvv_bench_task, 0, azos_sched::DEFAULT_PRIORITY);
         kprintln!("[SCHED] Created rvv-bench task");
     }
 
     // Same hart. A switch keyed by hart id would alias both tasks onto one record.
     #[cfg(all(target_arch = "riscv64", feature = "rvv", feature = "rvv-isolation-probe"))]
     {
+        use crate::entry::riscv64::rvv_selftest::rvv_isolation_probe_task;
         azos_sched::task_create_affinity(
             "rvv-iso-0", rvv_isolation_probe_task, 0,
             azos_sched::DEFAULT_PRIORITY, 0);

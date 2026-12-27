@@ -49,7 +49,8 @@ ktest_cpu_skip() {
 }
 
 # ktest_host_skip <log> <QEMU arguments>: the first test that blames its skip on a host that stopped a CPU
-# (kernel/src/smokes/wheel_guard.rs), when no line of the kernel's own shows it, or under -icount, where no host can.
+# (kernel/src/smokes/wheel_guard.rs), when no line of the kernel's own shows it, or under -icount, where no host can;
+# or on a start latched for its disk, when the row did not attach the blank one (SCRATCH_QEMU) or the kernel does not say so.
 ktest_host_skip() {
     local kind skip
     for kind in 'the liveness guard latched|took no timer interrupt either' \
@@ -59,7 +60,10 @@ ktest_host_skip() {
         case "${2:-}" in *-icount*) ;; *) grep -aqE "\[SAFETY\] .*${kind#*|}" "$1" && continue ;; esac
         printf '%s\n' "$skip"; return 0
     done
-    return 1
+    skip="$(grep -aE '^ok [0-9]+ - [A-Za-z0-9_]+ # SKIP the start is latched: ' "$1" | sed -n '1p')"
+    [ -n "$skip" ] || return 1
+    case "${2:-}" in *id=scratch,*) grep -aqF '[SAFETY] ESTOP restored: no system volume' "$1" && return 1 ;; esac
+    printf '%s\n' "$skip"
 }
 
 # estop_deadman_early <log>: the dead-man fired before the last verified release; once the station exits it fires by design.

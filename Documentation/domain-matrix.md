@@ -73,25 +73,25 @@ how options and presets work is in [config.md](config.md).
 | ia | PRESET_IA | HWCLASS_DESKTOP |
 | microvm | PRESET_MICROVM | HWCLASS_SBC |
 
-Options and choices: 1226. Domains: 13.
+Options and choices: 1227. Domains: 13.
 
 ## Summary per domain
 
 | Domain | Available | On by default | Not available | Only here |
 |---|---|---|---|---|
-| generic | 1188 | 312 | 38 | 0 |
-| robot | 1220 | 365 | 6 | 32 |
-| industrial | 1188 | 338 | 38 | 0 |
-| automotive | 1187 | 338 | 39 | 0 |
-| firmware | 1138 | 255 | 88 | 0 |
-| iot-hmi | 1188 | 355 | 38 | 0 |
-| wearable | 1138 | 272 | 88 | 0 |
-| gateway | 1188 | 336 | 38 | 0 |
-| desktop | 1189 | 378 | 37 | 0 |
-| laptop | 1189 | 378 | 37 | 0 |
-| server | 1188 | 380 | 38 | 0 |
-| ia | 1189 | 380 | 37 | 0 |
-| microvm | 1188 | 293 | 38 | 0 |
+| generic | 1188 | 312 | 39 | 0 |
+| robot | 1221 | 365 | 6 | 32 |
+| industrial | 1189 | 339 | 38 | 0 |
+| automotive | 1188 | 339 | 39 | 0 |
+| firmware | 1138 | 255 | 89 | 0 |
+| iot-hmi | 1188 | 355 | 39 | 0 |
+| wearable | 1138 | 272 | 89 | 0 |
+| gateway | 1188 | 336 | 39 | 0 |
+| desktop | 1189 | 378 | 38 | 0 |
+| laptop | 1189 | 378 | 38 | 0 |
+| server | 1188 | 380 | 39 | 0 |
+| ia | 1189 | 380 | 38 | 0 |
+| microvm | 1188 | 293 | 39 | 0 |
 
 ### Domain-specific features
 
@@ -102,7 +102,7 @@ Available in exactly one domain:
 On by default in exactly one domain, available in others:
 
 - generic (10): `BOOT_RAM_FALLBACK`, `IRQ_INTX_SHARE`, `KASLR_PROBE`, `KERNEL_CMDLINE_INIT`, `NET_NICQ_ETH_NAMES`, `OTA_FLOOR_UNREADABLE_VOLUME`, `RV_DBCN_FALLBACK`, `SECURITY_GENERAL`, `TOPOLOGY_FIRMWARE_DTB`, `USB_HID_TRUST_NAMED`
-- robot (8): `CAMERA_PIPELINE`, `EFFECT_IRREVERSIBLE_DURABLE`, `EFFECT_WRITE_AHEAD`, `FRAME_POOL_OVERWRITE_OLDEST`, `I2C_SIM`, `KILL_SWITCH`, `USB_UVC`, choice FRAME_POOL_POLICY
+- robot (7): `CAMERA_PIPELINE`, `EFFECT_IRREVERSIBLE_DURABLE`, `FRAME_POOL_OVERWRITE_OLDEST`, `I2C_SIM`, `KILL_SWITCH`, `USB_UVC`, choice FRAME_POOL_POLICY
 - iot-hmi (1): `DRV_DISPLAY_RAMFB`
 - wearable (1): `USERSPACE_MEMPRESS`
 - gateway (3): `FIREWALL_INBOUND_DROP`, `NET_IP_FORWARD`, `NET_NAT`
@@ -1315,11 +1315,12 @@ against the RAM the domain is built for (`ptram` rows; the server's is the RAM t
 
 | Symbol | Prompt | generic | robot | industrial | automotive | firmware | iot-hmi | wearable | gateway | desktop | laptop | server | ia | microvm |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `CONTROL_UNFINISHED_ACCEPTED` | Accept an unfinished control machine that moves real actuators | — | ○ | ○ | ○ | — | — | — | — | — | — | — | — | — |
 | `EFFECT_FRESHNESS` | Freshness at actuation: refuse an effect that cites a stale or reset sensor's sample | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `EFFECT_IRREVERSIBLE_DURABLE` | Durable record before an irreversible effect (unlink, truncate, replace, snapshot drop, OTA switch) | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `EFFECT_LEASES` | Effect leases: a non-Safe effect falls back to a Safe op when its holder stops renewing | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 | `EFFECT_SPECULATION` | Speculative effects: ask the gate first, hold a chain, commit or abort | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
-| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
+| `EFFECT_WRITE_AHEAD` | Write-ahead receipts: record a ring-3 motor op before it reaches the wheel | ○ | ● | ● | ● | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ | ○ |
 
 ## crates/core/decision/Kconfig.decisions
 

@@ -146,6 +146,8 @@ gate_rows_rt_watchdog_record_row() {
 #   - no more records of a kind than console lines of it (the console prints
 #     transitions only, so the recorder does too: never one per flap).
 # Canary: `rtwd-record-canary` prints and records nothing: red.
+# The same boot says the robot image is not finished and holds nothing on QEMU; mutant: drop the
+# `azos_actuation::unfinished::boot()` call (kernel/src/boot/devices.rs), or make `Start::Told` hold: red.
 rt_watchdog_record_row() { # <label> <isa: rv|arm> <extra features, comma-led or empty> <expect: PASS|FAIL>
     local label="$1" isa="$2" extra="$3" expect="$4"
     printf "  %-26s" "${label}..."
@@ -202,6 +204,12 @@ rt_watchdog_record_row() { # <label> <isa: rv|arm> <extra features, comma-led or
     if grep -aqiE "panic|\[FATAL\]|AARCH64-TRAP\] unhandled|\[RT-IO\]" "$log" 2>/dev/null; then
         bad; echo "      kernel panic, fatal exception or an RT task refused at the block layer:"
         grep -aiE -m3 "panic|\[FATAL\]|AARCH64-TRAP|\[RT-IO\]" "$log" | sed 's|^|        |'
+        echo "      log kept: $log"; rm -f "$img"; return
+    fi
+    # A robot image says on every start that it is not finished; on QEMU that holds nothing (`unfinished::boot`).
+    if ! grep -aqF "SAFETY] this kind of machine is not finished" "$log" || grep -aqF "SAFETY] ESTOP held for this boot" "$log"; then
+        bad; echo "      no 'not finished' line, or QEMU held the latch for it:"
+        grep -a "SAFETY\]" "$log" | tr -d '\r' | sed -n '1,6s|^|        |p'
         echo "      log kept: $log"; rm -f "$img"; return
     fi
     local stops clears sums first
@@ -2490,7 +2498,7 @@ host_job kani_estop_canary_row "kani estop canary: release gap" estop-ingress-re
     the_judge_hands_out_a_release_only_latched_with_the_option_and_once_per_gap
 } # gate rows
 
-# gate-slot: safety_core_trace 20
+# gate-slot: host_cfg_row 45
 gate_rows_handles_decoder_mutants() {
 host_job mutant_row "handles: a handler cuts the word canary" handle-handler-low-half
 host_job mutant_row "handles: hosted admit cuts the word canary" handle-admit-low-half

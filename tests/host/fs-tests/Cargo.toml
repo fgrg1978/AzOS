@@ -281,7 +281,7 @@ ro-open-canary = []
 open-unchecked-join-canary = []
 # A directory opens as a file (capdir).
 dir-opens-as-file-canary = []
-# A full tmpfs entry table hands out slot 0 instead of refusing (tmpfs_rows).
+# A full tmpfs entry table hands out its last slot instead of refusing (tmpfs_rows).
 tmpfs-bound-canary = []
 # The ring-3 mount takes a server's short read as it comes (endpoint_fs).
 endpoint-short-read-canary = []

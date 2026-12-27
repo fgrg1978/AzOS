@@ -8,7 +8,7 @@ use ntest::{st, Tap};
 use sys::fs;
 use sys::Status;
 
-use crate::record::{fat_dir, file_size, holds, ram_dir, rec, room, write_rec, MAKE, REC, RW};
+use crate::record::{fat_dir, file_size, holds, ram_dir, rec, room, say, write_rec, MAKE, REC, RW};
 
 pub fn run(t: &mut Tap) {
     ram(t);
@@ -64,6 +64,7 @@ fn fat(t: &mut Tap) {
     let wrote = fs::write_at(h, 0, &rec(b'F', 3)).err().map_or(0, IoError::word);
     let read = fs::read_at(h, 0, &mut [0u8; REC]).err().map_or(0, IoError::word);
     let stale = st(Status::CapStale);
+    say(b"files: names: FAT32 unlinked, write, read ", &[i64::from(unlinked), wrote as i64, read as i64]);
     t.check(b"names: an unlinked open FAT32 file answers CapStale", unlinked && wrote == stale && read == stale, wrote);
     let apart = fresh.as_ref().is_some_and(|f| file_size(f.as_ref()) == Some(REC as u64) && holds(f.as_ref(), 0, b'G', 1));
     t.check(b"names: the new FAT32 file of that name is untouched by the old handle", apart, 0);

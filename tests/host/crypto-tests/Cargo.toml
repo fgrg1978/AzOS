@@ -37,6 +37,10 @@ canary-subkey-kept = ["azos_crng/canary-subkey-kept"]
 canary-block-state-kept = ["azos_crng/canary-block-state-kept"]
 # The payload-kind canary (`sig_tests::a_signature_is_good_for_its_own_payload_kind_only`).
 rsig-canary-kind-ignored = ["azos_crypto/rsig-canary-kind-ignored"]
+# The key algorithm and device canaries (keystore_tests).
+key-alg-unnamed-canary = ["azos_crypto/key-alg-unnamed-canary"]
+device-key-wrappable-canary = ["azos_crypto/device-key-wrappable-canary"]
+device-signature-unverified-canary = ["azos_crypto/device-signature-unverified-canary"]
 # The key-set canaries (keyset_tests).
 keyset-canary-revoked-accepted = ["azos_crypto/keyset-canary-revoked-accepted"]
 keyset-canary-epoch-ignored = ["azos_crypto/keyset-canary-epoch-ignored"]

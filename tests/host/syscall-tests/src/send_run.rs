@@ -257,3 +257,60 @@ fn kernel_send_asks_floor() {
     assert_eq!(send(), Status::Fault.to_syscall_ret());
     assert!(st().steps.is_empty(), "bytes below the floor reached the stack");
 }
+
+static FREE_IN_STEP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static BILLED_IN_STEP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A step's bytes are in a frame of the page allocator, on the Domain's ledger while the call holds it and given back at its end:
+/// none of them are on the calling task's stack.
+///
+/// Mutant: the bounce back on the stack (`[0u8; IO_BOUNCE]`). Canary `io-bounce-unbilled-canary`.
+#[test]
+fn a_send_s_bytes_are_in_a_billed_page_not_on_the_stack() {
+    use azos_sched::domain::{self, KmemClass};
+    use std::sync::atomic::Ordering::Relaxed;
+    let _g = serial();
+    let s = scene(6716, 2, &pattern(IO_BOUNCE + 17));
+    let owner = domain::create().unwrap();
+    azos_sched::shim_bind_domain(s.tid, owner);
+    let before = azos_mm::pmm::free_pages();
+    st().after_step = Some(|_| {
+        FREE_IN_STEP.store(azos_mm::pmm::free_pages(), Relaxed);
+        let key = azos_sched::scheduler::current_domain().unwrap();
+        BILLED_IN_STEP.store(domain::kmem_used_limit(key, KmemClass::Bounce).2, Relaxed);
+    });
+    assert_eq!(run(IO_BOUNCE + 17, &mut || true), (IO_BOUNCE + 17) as i64);
+    assert_eq!(sent(), pattern(IO_BOUNCE + 17));
+    assert_eq!(FREE_IN_STEP.load(Relaxed), before - 1, "the step's bytes were not in a frame of their own");
+    assert_eq!(BILLED_IN_STEP.load(Relaxed), azos_arch::PAGE_SIZE as u64, "the frame was on no ledger");
+    assert_eq!(azos_mm::pmm::free_pages(), before, "the frame did not go back");
+    assert_eq!(domain::kmem_used_limit(owner, KmemClass::Bounce).2, 0);
+    azos_sched::shim_unbind_domain(s.tid);
+    assert!(domain::leave(owner));
+}
+
+/// No frame for the bounce is `NoMemory` before the receive takes anything off the socket: the datagram is still there after.
+#[test]
+fn a_receive_without_a_frame_consumes_nothing() {
+    let _g = serial();
+    let s = scene(6717, 2, &pattern(64));
+    let (fd, _) = loopback(s.tid, 7786);
+    assert_eq!(super::sys_send_syscall(fd as u64, BASE as u64, 64, 0), 64);
+    let at = (BASE + PAGE) as u64;
+    let mut held = Vec::new();
+    while let Ok(p) = azos_mm::pmm::alloc_page() {
+        held.push(p);
+    }
+    azos_net::shim_arm_net_poll(true);
+    let starved = super::sys_recv_syscall(fd as u64, at, 64, 0);
+    for p in held {
+        azos_mm::pmm::free_page(p);
+    }
+    let served = super::sys_recv_syscall(fd as u64, at, 64, 0);
+    azos_net::shim_arm_net_poll(false);
+    assert_eq!(starved, Status::NoMemory.to_syscall_ret());
+    assert_eq!(served, 64, "the refused receive lost the datagram");
+    let mut got = [0u8; 64];
+    azos_sched::UserSlice::<u8>::new(at, 64).read_into(&mut got).expect("user pages");
+    assert_eq!(got[..], pattern(64)[..]);
+}

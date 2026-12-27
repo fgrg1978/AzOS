@@ -92,6 +92,8 @@ MUST_RUN = {"arm": [("a64_user_pac_keys_differ_between_processes", "CONFIG_A64_P
 # with the kernel's own line that a CPU took no timer interrupt.
 HOST_SKIPS = [("the host stopped a CPU: the liveness guard latched", r"\[SAFETY\] .*took no timer interrupt either"),
               ("the host stopped a CPU: an op missed its deadline", r"\[SAFETY\] .*took no timer interrupt for [0-9]+ us")]
+# No boot of this check has a disk without a volume, the only cause of this one.
+LATCHED_SKIP = "the start is latched: "
 CLEAN_STATUS = {"rv": "0", "arm": "0", "x86": "1"}
 FAILED_STATUS = {"rv": "1", "arm": "1", "x86": "3"}
 
@@ -113,7 +115,8 @@ def gate_vars():
     for line in azos_tools.gate_text().splitlines():
         m = re.match(r'\s*(KTEST_[A-Z0-9_]+)="?([^"#]*)"?\s*$', line)
         if m:
-            out.setdefault(m.group(1), m.group(2).strip())
+            value = re.sub(r"\$(KTEST_[A-Z0-9_]+)", lambda v: out.get(v.group(1), v.group(0)), m.group(2))
+            out.setdefault(m.group(1), value.strip())
     return out
 
 
@@ -196,6 +199,7 @@ def judge_skips(isa, text):
     prop("no test skipped for want of a CPU this boot has", not machine, "; ".join(machine[:3]))
     host = ["%s (%s)" % (n, why) for n, why in got for reason, line in HOST_SKIPS
             if why.startswith(reason) and not re.search(line, text)]
+    host += ["%s (%s)" % (n, why) for n, why in got if why.startswith(LATCHED_SKIP)]
     prop("no skip blames the host without its line", not host, "; ".join(host[:3]))
     lines = config_lines()
     for name, cfg in MUST_RUN.get(isa, []):

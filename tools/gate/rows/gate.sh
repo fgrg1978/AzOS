@@ -638,6 +638,7 @@ host_job tools_test_row "userspace: supervisor restart window, table order" test
 host_job tools_test_row "platform: raspi3b RAM line follows the ceiling" test_fw_ram_markers.py
 host_job tools_test_row "mm: host group row refuses a red run" test_host_group_row.py
 host_job tools_test_row "gate: server and desktop cells assemble and have their rows" test_skeleton_cells.py
+host_job tools_test_row "gate: stack chain follows the syscall table" test_stack_chain_tables.py
 host_job tools_test_row "gate: qemu launchers, accelerator tag" test_qemu_x86.py
 host_job tools_test_row "gate: rows built in lanes, one verdict" test_gate_lanes.py
 host_job tools_test_row "gate: a ktest row is no pass on skipped CPUs or an absent feature" test_ktest_prereq.py

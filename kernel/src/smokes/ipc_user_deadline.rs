@@ -254,9 +254,14 @@ fn race_client(_: usize) {
         if round == HELD_ROUND {
             azos_syscall::ipc_v2::hold_settle_of(azos_sched::current_task_tid());
         }
+        let holds = azos_syscall::ipc_v2::settle_holds();
         let mut m = request(OP_DELAY, round as u64, now_ns() + DEADLINE_MS * 1_000_000);
         let rc = call(ep, &mut m);
         azos_syscall::ipc_v2::hold_settle_of(0);
+        if round == HELD_ROUND && azos_syscall::ipc_v2::settle_holds() == holds {
+            step = 16;
+            break;
+        }
         if rc == 0 {
             RACE_DELIVERED.fetch_add(1, Ordering::Relaxed);
         }
@@ -287,6 +292,7 @@ azos_ktest::ktest_late! {
             12 => return Err("the server's reply was refused but the caller got the answer, or the reverse"),
             13 => return Err("the caller timed out but the server's reply was taken"),
             15 => return Err("the held caller withdrew its call before the answer came"),
+            16 => return Err("the last round was never held between its deadline and its withdrawal: the race did not run"),
             _ => return Err("a round ended in neither an answer nor Deadline"),
         }
         azos_records::kprintln!("# settle once: {} of {} calls were answered before their deadline", RACE_DELIVERED.load(Ordering::Acquire), ROUNDS);

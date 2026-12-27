@@ -307,6 +307,9 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
         machine_check(frame);
         return 0;
     }
+    if frame.vector as usize == idt::DF {
+        double_fault(frame);
+    }
     if frame.vector as usize == idt::DB {
         if !frame.came_from_user() {
             kernel_debug(frame);
@@ -356,6 +359,20 @@ pub extern "C" fn x86_64_trap_entry(frame: &mut TrapFrame) -> u64 {
             azos_syscall::trap::fault::exception::<Kernel, TrapFrame>(frame);
             0
         }
+    }
+}
+
+/// #DF, on its own IST stack: an exception the CPU could not deliver. A #PF in a task stack's guard that could not push its
+/// frame there is that stack's overflow, said in one line before the report of the fatal trap that follows, which may not fit
+/// this stack. CR2 decides, as the SDM leaves the saved RIP of a #DF undefined; RSP one below a full stack decides too.
+#[cold]
+#[inline(never)]
+fn double_fault(frame: &TrapFrame) {
+    use azos_arch::{Cpu, ARCH};
+    let (pc, sp, addr) = (frame.rip as usize, frame.rsp as usize, cpu::read_cr2() as usize);
+    if let Some(slot) = azos_mm::kstack::guard_of(addr).or_else(|| azos_mm::kstack::guard_of(sp.wrapping_sub(1))) {
+        crate::entry::say_stack_overflow(slot, pc, sp);
+        azos_recovery::panicmsg::OVERFLOW.note(ARCH.hart_id(), pc, sp, slot, addr);
     }
 }
 

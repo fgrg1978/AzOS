@@ -1029,6 +1029,7 @@ mod hw {
         let i = POOL.iter().position(|s| s.with(|_| ()).is_none())?;
         let slot = &POOL[i];
         let mut d = IoDomain::<ENTRIES>::new(rid, u.flavour, u.fmt, u.unit(), &MEM, u.coherent)
+            .map_err(|e| azos_records::kerr!("[IOMMU] {:#06x}: no ring-3 domain: {:?}", rid, e))
             .ok()?
             .with_window(*WINDOW.lock())
             .with_invalidation(Invalidation::Strict);
@@ -1091,6 +1092,7 @@ mod hw {
         let slot = &POOL[i];
         let mut d = IoDomain::<ENTRIES>::new(lead, u.flavour, u.fmt, u.unit(), &MEM, u.coherent)
             .and_then(|d| d.with_members(members))
+            .map_err(|e| azos_records::kerr!("[IOMMU] {:#06x}: no group domain: {:?}", lead, e))
             .ok()?
             .with_window(*WINDOW.lock())
             .with_invalidation(Invalidation::Strict);

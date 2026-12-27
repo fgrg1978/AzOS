@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unchecked arithmetic sites in ring-0 parsers (tools/lint/overflow_policy_lint.py): path, TAB, count. It only goes down.
+crates/fs/src/fat32.rs	367
+crates/fs/src/fat32_check.rs	28
+crates/fs/src/fat32_remap.rs	25
+crates/fs/src/fat32_replay.rs	11
+crates/fs/src/fat32_unsaved.rs	15
+crates/fs/src/fat32_writeback.rs	7

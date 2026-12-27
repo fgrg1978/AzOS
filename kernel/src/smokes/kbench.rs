@@ -3,6 +3,7 @@
 //! In-kernel microbenchmarks (Kconfig `KTEST_BENCH`, feature `ktest-bench`). A sample is a batch when the counter is coarser than a lock acquire (16 ns at 62.5 MHz, 41 ns at 24 MHz), or one call or wake.
 //! Lockdep is on in ktest kernels and adds its hash to every acquisition. Read those lines against each other.
 //! Each port has its own lock. Equal one-port and N-port lines are not the port's cost.
+//! A contended line runs for `CONTENDED_MS` at most: its count of samples says how far it got.
 //! A pass is samples on the CPUs asked for. It asserts no time.
 //! `canary=kbench-same-cpu`: the second task of a cross-CPU scenario is placed on the first one's CPU, the placement check fails and the test is `not ok`.
 
@@ -31,7 +32,22 @@ static DONE: AtomicUsize = AtomicUsize::new(0);
 static GO: AtomicBool = AtomicBool::new(false);
 static READY: AtomicUsize = AtomicUsize::new(0);
 
+/// How long the tasks of a contended line run, on the guest's clock. A CPU of its own per task takes every sample in a few of them. Where
+/// the emulator runs the CPUs in turns (`-icount`), a queued lock changes hands once a turn, and all samples would outlast any boot.
+const CONTENDED_MS: u64 = 250;
+/// Timer counts a task of the scenario may run before it stops at the end of a sample.
+static RUN_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn out_of_time(from: u64) -> bool {
+    now().saturating_sub(from) >= RUN_LIMIT.load(Ordering::Relaxed)
+}
+
 fn reset(tasks: usize) {
+    RUN_LIMIT.store(if tasks > 1 { freq() / 1000 * CONTENDED_MS } else { u64::MAX }, Ordering::Relaxed);
+    // A scenario cut short leaves samples unwritten: none of an earlier one may stand there.
+    for s in TICKS.iter().chain(&POLL_TICKS) {
+        s.store(0, Ordering::Relaxed);
+    }
     for t in 0..tasks {
         T_START[t].store(0, Ordering::Relaxed);
         T_END[t].store(0, Ordering::Relaxed);
@@ -166,6 +182,13 @@ enum Op {
 }
 
 const BATCH_OP: u64 = 128;
+/// With more than one task an operation takes many counts of the clock, and a sample is the least a task does.
+const BATCH_CONTENDED: u64 = 8;
+
+fn op_batch(tasks: usize) -> u64 {
+    if tasks > 1 { BATCH_CONTENDED } else { BATCH_OP }
+}
+static BATCH: AtomicU64 = AtomicU64::new(BATCH_OP);
 
 #[inline(never)]
 fn do_op(op: Op, i: u64) {
@@ -193,13 +216,18 @@ fn op_worker(me: usize, op: Op) {
     while !GO.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    T_START[me].store(now(), Ordering::Relaxed);
+    let batch = BATCH.load(Ordering::Relaxed);
+    let start = now();
+    T_START[me].store(start, Ordering::Relaxed);
     for s in 0..SAMPLES {
         let t0 = now();
-        for i in 0..BATCH_OP {
+        for i in 0..batch {
             do_op(op, i);
         }
         TICKS[me * SAMPLES + s].store(now().saturating_sub(t0).max(1), Ordering::Relaxed);
+        if out_of_time(start) {
+            break;
+        }
     }
     T_END[me].store(now(), Ordering::Relaxed);
     finish();
@@ -217,6 +245,7 @@ fn record_worker(me: usize) {
 
 fn run_workers(what: &str, f: fn(usize), tasks: usize) -> Result<(), &'static str> {
     reset(tasks);
+    BATCH.store(op_batch(tasks), Ordering::Relaxed);
     for t in 0..tasks {
         spawn("kb-op", f, t, t);
     }
@@ -228,7 +257,7 @@ fn run_workers(what: &str, f: fn(usize), tasks: usize) -> Result<(), &'static st
             return Err("a worker ran on a CPU other than the one it was pinned to");
         }
     }
-    line(format_args!("{}", what), tasks, BATCH_OP)
+    line(format_args!("{}", what), tasks, op_batch(tasks))
 }
 
 azos_ktest::ktest_late! {
@@ -451,7 +480,8 @@ fn port_producer(me: usize) {
     while !GO.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    T_START[me].store(now(), Ordering::Relaxed);
+    let start = now();
+    T_START[me].store(start, Ordering::Relaxed);
     let ev = azos_ipc::port::PortEvent { key: me as u64, source_type: 2, source_id: 0, code: 0, cpu: 0 };
     for s in 0..SAMPLES {
         let t0 = now();
@@ -465,6 +495,9 @@ fn port_producer(me: usize) {
         let t2 = now();
         TICKS[me * SAMPLES + s].store(t1.saturating_sub(t0).max(1), Ordering::Relaxed);
         POLL_TICKS[me * SAMPLES + s].store(t2.saturating_sub(t1).max(1), Ordering::Relaxed);
+        if out_of_time(start) {
+            break;
+        }
     }
     T_END[me].store(now(), Ordering::Relaxed);
     finish();
@@ -575,9 +608,6 @@ fn wake_scenario(
     expect_cross: bool,
 ) -> Result<(), &'static str> {
     reset(1);
-    for t in TICKS.iter().take(SAMPLES) {
-        t.store(0, Ordering::Relaxed);
-    }
     W_STOP.store(false, Ordering::Release);
     W_DONE.store(false, Ordering::Release);
     K_DONE.store(false, Ordering::Release);

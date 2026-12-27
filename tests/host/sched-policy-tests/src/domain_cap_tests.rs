@@ -166,3 +166,18 @@ fn ceiling_above_share_adds_nothing() {
     run_capped(&mut c, 0, &p, 4_000_000);
     near(c.shares()[0], 50.0);
 }
+
+/// A slice is spent, drawn and timed under the same condition: one of them alone leaves a timer one count ahead at every dispatch.
+///
+/// Mutant `cap-spent-not-drawn`.
+#[test]
+fn one_condition_turns_ceilings_off() {
+    let fair = crate::tid_lookup::strip(include_str!("../../../../crates/core/sched/src/fairq.rs"));
+    let gate = crate::tid_lookup::body(&fair, "fn any_capped(");
+    assert!(gate.contains("cpu_share::any_capped() && !CANARY_CAP_OFF.load(Relaxed)"));
+    assert_eq!(fair.matches("cpu_share::any_capped()").count(), 1, "a step asks for ceilings around `any_capped`");
+    assert_eq!(fair.matches("CANARY_CAP_OFF.load(").count(), 1, "a step has the canary to itself");
+    for f in ["fn charge_ran(", "fn out_of_budget(", "fn budget_instant(", "fn give_back("] {
+        assert!(crate::tid_lookup::body(&fair, f).contains("any_capped()"), "{f} no longer asks");
+    }
+}

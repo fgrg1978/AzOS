@@ -1,0 +1,26 @@
+[package]
+name = "azos_ptpd_fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "cargo-fuzz (libFuzzer) target for the PTP daemon's receive path (userspace/services/ptpd: Ethernet framing, message codec, master list, slave port). Its own workspace; run with tools/gate/fuzz.sh."
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+# The real ptpd sources, through the host-test crate's `#[cfg(fuzzing)] fuzz_entry` module.
+azos_ptpd_tests = { path = "../../host/ptpd-tests" }
+
+[[bin]]
+name = "ptp_frame"
+path = "fuzz_targets/ptp_frame.rs"
+test = false
+doc = false
+bench = false
+
+# Its own workspace: cargo-fuzz builds it with nightly + -Zbuild-std, which
+# the kernel workspace and the stable-pinned *-tests crates never see.
+[workspace]
+members = ["."]

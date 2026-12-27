@@ -121,6 +121,7 @@ pub(crate) fn bring_up_devices(early: &EarlyBoot, dtb_ptr: usize, num_cpus: usiz
     if !mounted {
         start_without_recorder(boot::boot_part::no_volume(disk));
     }
+    azos_actuation::unfinished::boot();
     kprintln!();
 
     // Never validated on hardware. QEMU has no model of this peripheral, and the PHY calibration is placeholder data, so a real monitor should not be expected to sync.

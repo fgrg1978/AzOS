@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-only
+# SPDX-FileCopyrightText: 2026 Fernando Rodriguez
+# Unchecked arithmetic sites in ring-0 parsers (tools/lint/overflow_policy_lint.py): path, TAB, count. It only goes down.
+crates/drivers/tpm/src/acpi.rs	1
+crates/drivers/tpm/src/wire.rs	4

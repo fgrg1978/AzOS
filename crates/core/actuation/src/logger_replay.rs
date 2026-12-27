@@ -15,12 +15,13 @@ pub const ESTOP_RESTORED_UNREADABLE: u32 = 0xFFFF_FFFF;
 /// ... or a stop state the TPM does not vouch for ([`BootLatch::Unvouched`]).
 pub const ESTOP_RESTORED_UNVOUCHED: u32 = 0xFFFF_FFFE;
 
-/// What one `SAFETY_ESTOP` record says about the latch after it: `Some(true)` latched, `Some(false)` released, `None` nothing at all. 3 is the operator clear and 7 the boot self-check's synthetic record, which is not a stop. Everything else latches: 0/1/2 are the sources, 4 is a refused clear and, in records written before 6 existed, the ring-3 stop (both are only written while the latch holds), 5 is a restore, 6 is the ring-3 stop, 14 (`ESTOP_ACTION_COMMANDER_LOST`) is a dead motor commander's SAFE STOP, recorded and never latched, and a code added later is a stop until someone says otherwise.
+/// What one `SAFETY_ESTOP` record says about the latch after it: `Some(true)` latched, `Some(false)` released, `None` nothing at all. 3 is the operator clear and 7 the boot self-check's synthetic record, which is not a stop. Everything else latches: 0/1/2 are the sources, 4 is a refused clear and, in records written before 6 existed, the ring-3 stop (both are only written while the latch holds), 5 is a restore, 6 is the ring-3 stop, 14 (`ESTOP_ACTION_COMMANDER_LOST`) is a dead motor commander's SAFE STOP, recorded and never latched, 28 (`ESTOP_ACTION_UNFINISHED`) is the latch of this boot alone, and a code added later is a stop until someone says otherwise.
 pub const fn estop_action_latches(action: u8) -> Option<bool> {
     match action {
         crate::estop::ESTOP_ACTION_RELEASED => Some(false),
         7 => None,
         crate::estop::ESTOP_ACTION_COMMANDER_LOST => None,
+        crate::estop::ESTOP_ACTION_UNFINISHED => None,
         _ => Some(true),
     }
 }

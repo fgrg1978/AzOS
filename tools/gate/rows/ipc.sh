@@ -1070,7 +1070,9 @@ gate_rows_kstack_overflow_row() {
 # A real overflow (feature `kstack-overflow-probe`): a task recurses into the
 # guard below its stack; the trap must report it from a stack of its own
 # ("kernel stack overflow") instead of faulting again forever. x86_64's row,
-# #DF on its IST stack, is with the x86_64 rows.
+# #DF on its IST stack, is with the x86_64 rows. Every ISA prints the same line first
+# (`entry::say_stack_overflow`): the task that ran out and its stack slot.
+KSTACK_OVERFLOW_LINE="kernel stack overflow: task [1-9][0-9]* 'kstack-probe', stack slot [0-9]+, pc 0x[0-9a-f]+, sp 0x[0-9a-f]+"
 kstack_overflow_row() { # kstack_overflow_row <label> <rv|arm> <ERE of the report>
     local label="$1" isa="$2" want="$3"
     printf "  %-26s" "${label}..."
@@ -1105,8 +1107,8 @@ kstack_overflow_row() { # kstack_overflow_row <label> <rv|arm> <ERE of the repor
     fi
     ok; rm -f "$log" "$img"
 }
-par_row kstack_overflow_row "riscv64 kstack: overflow is reported" rv "kernel stack overflow"
-par_row kstack_overflow_row "aarch64 kstack: overflow is reported" arm "kernel stack overflow"
+par_row kstack_overflow_row "riscv64 kstack: overflow is reported" rv "$KSTACK_OVERFLOW_LINE"
+par_row kstack_overflow_row "aarch64 kstack: overflow is reported" arm "$KSTACK_OVERFLOW_LINE"
 } # gate rows
 
 # gate-slot: host_cfg_row 540
@@ -1742,13 +1744,13 @@ gate_rows_x86_kstack_overflow_row() {
         printf "  %-26s" "${label}..."
         local log="$CI_LOG_DIR/x86-kstack-overflow.log" kimg="$CI_LOG_DIR/kernel-x86-kstack-overflow"
         x86_kbuild "kstack-overflow-probe" "$kimg" || { bad; echo "      x86_64 kernel did not build"; return; }
-        x86_qemu "$kimg" "$log" 60 "#DF|[Dd]ouble fault|PROBE FAILED" -smp 2 || true
+        x86_qemu "$kimg" "$log" 60 "${KSTACK_OVERFLOW_LINE:?set by gate_rows_kstack_overflow_row}|PROBE FAILED" -smp 2 || true
         rm -f "$kimg" "$kimg.features"
         if ! grep -aqF "[KSTACK] PROBE: recursing" "$log" 2>/dev/null; then
             bad; echo "      the probe task never ran"; echo "      log kept: $log"; return
         fi
-        if ! grep -aqE "#DF|[Dd]ouble fault" "$log" 2>/dev/null; then
-            bad; echo "      no double-fault report after the probe ran"; echo "      log kept: $log"; return
+        if ! grep -aqE "$KSTACK_OVERFLOW_LINE" "$log" 2>/dev/null; then
+            bad; echo "      no overflow line naming the probe task after it ran"; echo "      log kept: $log"; return
         fi
         ok; rm -f "$log"
     }
@@ -2894,4 +2896,45 @@ gate_rows_arm_server_ring() {
 # gate-slot: x86_user_shell_row 66
 gate_rows_x86_server_ring() {
     par_row ring_abitest "x86_64: server ring ABI" x86_64
+} # gate rows
+
+# gate-slot: aarch64_abitest_row 20
+gate_rows_file_moved_by_ipc_canary() {
+# abitest `check_file_moved_by_ipc_outlives_its_sender`: a child (ABICHILD.ELF `file-back`) opens a file, moves it to
+# abitest by a call and is reaped; the file must still read its bytes. The plain check runs in every abitest boot and is
+# counted by `abitest_verdict`. Canary `file-move-no-restamp-canary`: the label stays the sender's, so the file closes
+# with it and that check fails. One boot.
+file_moved_canary_row() { # file_moved_canary_row <label>
+    local label="$1" log="$ROW_DIR/console.log" check="file move: after its sender is reaped, the moved file reads its bytes"
+    printf "  %-26s" "${label}..."
+    if ! a64_kbuild "qemu,azos_syscall/file-move-no-restamp-canary"; then
+        bad; echo "      aarch64 kernel with file-move-no-restamp-canary did not build"; return
+    fi
+    local img_copy="$ROW_DIR/kernel.img" disk_copy="$ROW_DIR/disk.img"
+    cp "$A64_IMG" "$img_copy"
+    row_disk $AZOS_OUT/build/disk-aarch64-abitest.img "$disk_copy" || { bad; echo "      disk image build failed: make $AZOS_OUT/build/disk-aarch64-abitest.img"; return; }
+    par_ready
+    "$QEMU_A64" -M virt,gic-version=3 -cpu max,pauth=on -smp 2 -nographic -kernel "$img_copy" \
+        -global virtio-mmio.force-legacy=false \
+        -drive file="$disk_copy",if=none,format=raw,id=hd0 -device virtio-blk-device,drive=hd0 >"$log" 2>&1 &
+    local pid=$! i=0
+    while [ "$i" -lt 120 ]; do
+        grep -aqE 'ABITEST\] (ALL PASSED|FAILED: [0-9]+ check)|AARCH64-TRAP\] unhandled|KERNEL PANIC' "$log" 2>/dev/null && break
+        kill -0 "$pid" 2>/dev/null || break
+        i=$((i + 1)); sleep 1
+    done
+    kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+    rm -f "${img_copy:?}" "${disk_copy:?}"
+    tr -d '\r' <"$log" >"$log.t" && mv "$log.t" "$log"
+    local why="" fails
+    fails="$(grep -a '\[ABITEST\]  FAIL  ' "$log" | sed 's/^\[ABITEST\]  FAIL  //; s/ rc=.*//')"
+    if grep -aqE 'AARCH64-TRAP\] unhandled|KERNEL PANIC' "$log"; then why="$(grep -aE 'AARCH64-TRAP\] unhandled|KERNEL PANIC' "$log" | sed -n 1p)"
+    elif grep -aqF '[ABITEST] ALL PASSED' "$log"; then why="abitest passed every check: the moved file outlived its sender with its label left behind"
+    elif ! grep -aqE 'ABITEST\] FAILED: [0-9]+ check' "$log"; then why="abitest never printed its closing line (ALL PASSED or FAILED: N)"
+    elif ! printf '%s\n' "$fails" | grep -qxF "$check"; then why="the moved file still read after its sender was reaped; failed instead: $(printf '%s\n' "$fails" | sed -n 1,4p | tr '\n' ';')"
+    fi
+    if [ -z "$why" ]; then ok; echo "      canary failed as it must: [$check]"; rm -f "${log:?}"; return; fi
+    bad; echo "      $why"; echo "      log kept: $log"
+}
+par "ipc: file moved by a call outlives its sender canary (arm)" file_moved_canary_row "ipc: file moved by a call outlives its sender canary (arm)"
 } # gate rows

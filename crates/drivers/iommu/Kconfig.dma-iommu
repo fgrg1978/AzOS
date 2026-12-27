@@ -52,7 +52,8 @@ config DMA_MAP_ENTRIES
       at the defaults. The build refuses less than either needs. The
       software-checked domain, which every virtio-mmio device and every
       function without a domain of its own shares, and every IOMMU domain
-      keep this many records. Cost: .bss per record per domain.
+      keep this many records. Cost: .bss per record for the software-checked
+      domain, kernel heap per record for each IOMMU domain built.
 
 config DMA_RING3_WITHOUT_IOMMU
     bool "Let ring 3 master the bus without an IOMMU (kernel-trust)"
@@ -380,8 +381,9 @@ config IOMMU_DOMAINS
       If the pool is full, boot logs a warning and leaves the function in
       pass-through. After probing, the kernel asks the unit to block the
       function if no driver bound. A ring-3 request for a new domain fails
-      when the pool is full. Each slot reserves DMA_MAP_ENTRIES mapping
-      records, and each allocated domain needs a page-table root.
+      when the pool is full. Each domain built takes DMA_MAP_ENTRIES mapping
+      records from the kernel heap and a page-table root; a lack of either
+      refuses the domain.
 
 config IOMMU_FAULT_POLL_MS
     int "IOMMU fault log poll interval (ms; with an IOMMU_* unit)"

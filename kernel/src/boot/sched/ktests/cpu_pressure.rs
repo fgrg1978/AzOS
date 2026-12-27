@@ -12,6 +12,8 @@ const BURNERS: u32 = 3;
 
 static DOMAIN_KEY: AtomicU32 = AtomicU32::new(0);
 static GONE: AtomicU32 = AtomicU32::new(0);
+/// What the Domain had used before it had a task.
+static BORN: AtomicU64 = AtomicU64::new(0);
 static SPAN: AtomicU64 = AtomicU64::new(0);
 static SOME: AtomicU64 = AtomicU64::new(0);
 static RUN: AtomicU64 = AtomicU64::new(0);
@@ -30,8 +32,11 @@ fn burner(_: usize) {
 }
 
 fn runner(cpu: usize) {
-    let Some(key) = domain::create() else { return };
+    let Some(key) = azos_sched::scheduler::new_domain(domain::NONE) else { return };
     DOMAIN_KEY.store(key, Ordering::Release);
+    if let Some((_, s)) = azos_sched::scheduler::cpu_pressure_at(domain::index(key), azos_time::now()) {
+        BORN.store(s.busy, Ordering::Release);
+    }
     let t0 = azos_time::now();
     for _ in 0..BURNERS {
         let init = azos_sched::filter::TaskInit { domain: Some(key), ..Default::default() };
@@ -70,7 +75,7 @@ azos_ktest::ktest_late! {
         for c in [&DOMAIN_KEY, &GONE, &OK] {
             c.store(0, Ordering::Release);
         }
-        for c in [&SPAN, &SOME, &RUN, &BUSY, &LATER] {
+        for c in [&BORN, &SPAN, &SOME, &RUN, &BUSY, &LATER] {
             c.store(0, Ordering::Release);
         }
         let cpu = {
@@ -81,14 +86,18 @@ azos_ktest::ktest_late! {
         if OK.load(Ordering::Acquire) == 0 {
             return Err("the Domain was not made, a burner was not created, or they never finished");
         }
-        let (span, some, run, busy, later) = (
+        let (born, span, some, run, busy, later) = (
+            BORN.load(Ordering::Acquire),
             SPAN.load(Ordering::Acquire),
             SOME.load(Ordering::Acquire),
             RUN.load(Ordering::Acquire),
             BUSY.load(Ordering::Acquire),
             LATER.load(Ordering::Acquire),
         );
-        azos_records::kprintln!("# cpu_pressure_counts_a_stall_once: hart {}: span {} some {} run {} busy {} later {}", cpu, span, some, run, busy, later);
+        azos_records::kprintln!("# cpu_pressure_counts_a_stall_once: hart {}: born {} span {} some {} run {} busy {} later {}", cpu, born, span, some, run, busy, later);
+        if born != 0 {
+            return Err("a new Domain began with the CPU time of the one that had its slot before");
+        }
         if some == 0 || run == 0 {
             return Err("three tasks on one CPU left no stall or no run time");
         }

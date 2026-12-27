@@ -667,14 +667,14 @@ fn failed_extend_is_tried_again() {
     assert_eq!((boot().latch, boot().release_nonce_floor), (BootLatch::Released, 5));
 }
 
-mod warrants {
+pub(crate) mod warrants {
     use super::*;
     use crate::estop::{self, Release, ReleaseDenial, ReleaseTarget};
     use ed25519_dalek::{Signer, SigningKey};
 
-    const DEVICE: [u8; 16] = *b"unvouched-medium";
+    pub(crate) const DEVICE: [u8; 16] = *b"unvouched-medium";
 
-    fn signed(target: ReleaseTarget, nonce: u64) -> [u8; estop::RELEASE_SIG_BYTES] {
+    pub(crate) fn signed(target: ReleaseTarget, nonce: u64) -> [u8; estop::RELEASE_SIG_BYTES] {
         let (purpose, kind, subject, arming) = match target {
             ReleaseTarget::Latch { arming } => (estop::RELEASE_PURPOSE_LATCH, 0u8, 0u16, arming),
             ReleaseTarget::LatchPastDead { arming, source } => (estop::RELEASE_PURPOSE_LATCH, source.action(), 0, arming),
@@ -684,7 +684,7 @@ mod warrants {
         SigningKey::from_bytes(&[0x51; 32]).sign(&msg).to_bytes()
     }
 
-    fn relax_signed(kind: u8, nonce: u64) -> [u8; estop::RELEASE_SIG_BYTES] {
+    pub(crate) fn relax_signed(kind: u8, nonce: u64) -> [u8; estop::RELEASE_SIG_BYTES] {
         let msg = [estop::RELAX_CONTEXT, &DEVICE, &[kind, 0], &[0; estop::RELAX_BODY_MAX], &nonce.to_be_bytes()].concat();
         SigningKey::from_bytes(&[0x51; 32]).sign(&msg).to_bytes()
     }

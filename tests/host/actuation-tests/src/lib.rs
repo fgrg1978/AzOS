@@ -107,6 +107,9 @@ mod recorder_rotates;
 mod recorder_names;
 mod stop_state;
 mod key_change;
+#[path = "../../../../crates/core/actuation/src/unfinished.rs"]
+mod unfinished;
+mod unfinished_tests;
 
 // `logger.rs` calls `crate::estop`, whose latch work goes through `providers`.
 #[allow(dead_code, reason = "operator key pin, relax and ingress-record paths are not driven by the host harness")]
@@ -319,6 +322,7 @@ pub(crate) mod tests {
         crate::estop::estop_release(crate::estop::ReleaseAuthority::for_test());
         crate::estop::test_reset_held();
         crate::estop::test_reset_operator_authority();
+        crate::estop::test_lift_unfinished();
         crate::safe_state::clear_holds_for_test();
         logger_set_rt_probe(rt_no);
         azos_decision::set_durable_sink(|_| {});

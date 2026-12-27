@@ -27,6 +27,7 @@ static PI_CONTENDING: AtomicBool = AtomicBool::new(false);
 static PI_ACQUIRED: AtomicBool = AtomicBool::new(false);
 static PI_HELD: AtomicU32 = AtomicU32::new(u32::MAX);
 static PI_AFTER: AtomicU32 = AtomicU32::new(u32::MAX);
+static PI_OUT: AtomicBool = AtomicBool::new(false);
 
 fn pi_owner(_: usize) {
     let g = PM.lock();
@@ -49,6 +50,7 @@ fn pi_owner(_: usize) {
     core::hint::black_box(acc);
     drop(g);
     PI_AFTER.store(task_priority(me).unwrap_or(u32::MAX), Ordering::SeqCst);
+    PI_OUT.store(true, Ordering::SeqCst);
     task_exit();
 }
 
@@ -64,7 +66,8 @@ fn pi_waiter(_: usize) {
 fn pi_run(_: usize) {
     PI_RUNNER.store(current_task_tid(), Ordering::SeqCst);
     let _ = task_create_affinity("kmx-fair-owner", pi_owner, 0, FAIR_OWNER_PRIO, CPU0);
-    let _ = crate::ktest::until_for(10_000, || PI_ACQUIRED.load(Ordering::SeqCst));
+    // The waiter takes the CPU inside the owner's unlock: the owner reads its priority only once it has the CPU back.
+    let _ = crate::ktest::until_for(10_000, || PI_ACQUIRED.load(Ordering::SeqCst) && PI_OUT.load(Ordering::SeqCst));
 }
 
 // An RT waiter boosts a fair owner of a kernel Mutex through the wait
@@ -72,11 +75,15 @@ fn pi_run(_: usize) {
 azos_ktest::ktest_late! {
     fn kmutex_pi_rt_waiter_boosts_fair_owner() {
         crate::ktest::probe("kmx-pi", pi_run, 0, RUNNER_PRIO, CPU0)?;
+        let (held, after) = (PI_HELD.load(Ordering::SeqCst), PI_AFTER.load(Ordering::SeqCst));
+        azos_records::kprintln!("# kmutex_pi_rt_waiter_boosts_fair_owner: priority {} holding, {} after, own {}", held, after, FAIR_OWNER_PRIO);
         if !PI_ACQUIRED.load(Ordering::SeqCst) {
             Err("the RT waiter never acquired the Mutex")
-        } else if PI_HELD.load(Ordering::SeqCst) > RT_WAITER_PRIO {
+        } else if held > RT_WAITER_PRIO {
             Err("no boost: the fair owner ran below the RT waiter's priority while it held the Mutex")
-        } else if PI_AFTER.load(Ordering::SeqCst) != FAIR_OWNER_PRIO {
+        } else if !PI_OUT.load(Ordering::SeqCst) {
+            Err("the owner never ran again after its unlock")
+        } else if after != FAIR_OWNER_PRIO {
             Err("not restored: the owner kept a boost after the unlock")
         } else {
             Ok(())

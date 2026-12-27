@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Fernando Rodriguez
 //! Two address spaces map one VA to different frames and take the same ASID across a forced rollover (`ASID_BITS=1` makes every allocation one). Both tasks share a hart, so Y must read B's frame: the switch flushes a generation this hart has not flushed.
 //! Canary (runtime): `canary=asid-rollover-noflush` skips that generation flush, so Y reads A's frame through the stale entry: `not ok`.
+//! Canary (runtime): `canary=asid-partner-absent`: X never hands Y its root; both give up at half the late-test limit and the test says so.
 //! QEMU discriminates only where an unchanged tag keeps TLB entries across a root write (aarch64: `TTBR0_EL1` writes flush only on an ASID change, so the armed canary goes red). riscv64 stays green: a STALE hart still flushes, and the boot does not separate that from a `satp` write dropping the entry.
 //! x86_64 `-cpu max` (microvm) probes no PCID: `retaining()` is false, the test returns `ok` without running, so neither the row nor its canary says anything there.
 
@@ -27,8 +28,12 @@ static ROOT_B: AtomicUsize = AtomicUsize::new(0);
 static WB: AtomicUsize = AtomicUsize::new(0);
 static RA: AtomicU64 = AtomicU64::new(0);
 static RB: AtomicU64 = AtomicU64::new(0);
-/// 0 ok, 1 X never ran on A, 2 Y never ran on B, 3 the ASIDs differ, 4 a read faulted. The first failure wins.
+/// 0 ok, 1 X never ran on A, 2 Y never ran on B, 3 the ASIDs differ, 4 a read faulted, 5 one task waited for the other past
+/// [`GIVE_UP`]. The first failure wins.
 static WHY: AtomicU32 = AtomicU32::new(0);
+/// The instant X and Y stop waiting for each other. Both outrank the test's task and wait by yielding, so on a CPU they share it runs
+/// only once they give up, and only then can its own limit report.
+static GIVE_UP: AtomicU64 = AtomicU64::new(0);
 
 fn fail(why: u32) {
     let _ = WHY.compare_exchange(0, why, Ordering::SeqCst, Ordering::SeqCst);
@@ -80,6 +85,24 @@ fn read(out: &AtomicU64) {
     out.store(r.value, Ordering::SeqCst);
 }
 
+/// Who has Y's slot: X writes Y's root into it only while Y has not given up, and Y gives up only while X has not begun to.
+static HANDOFF: AtomicU32 = AtomicU32::new(OPEN);
+const OPEN: u32 = 0;
+const HANDED: u32 = 1;
+const Y_GONE: u32 = 2;
+
+/// Yields until the other task reaches `stage`; `false` past [`GIVE_UP`] once `may_leave` agrees.
+fn reached(stage: u32, may_leave: impl Fn() -> bool) -> bool {
+    while STAGE.load(Ordering::SeqCst) < stage {
+        if azos_time::now() >= GIVE_UP.load(Ordering::SeqCst) && may_leave() {
+            fail(5);
+            return false;
+        }
+        azos_sched::task_yield();
+    }
+    true
+}
+
 /// Back on the kernel's own root before the roots are left behind.
 fn leave() {
     azos_sched::set_current_user_info(azos_sched::kernel_task_satp(), None, 0);
@@ -105,19 +128,24 @@ fn task_x(hart: usize) {
         fail(3);
     }
     WB.store(wb, Ordering::SeqCst);
-    azos_sched::set_task_user_info(y, wb as u64, None, 0, 0);
-    STAGE.store(1, Ordering::SeqCst);
-    azos_sched::task_yield(); // straight to Y: A -> B, same ASID
-    while STAGE.load(Ordering::SeqCst) < 2 {
-        azos_sched::task_yield();
+    // Canary `asid-partner-absent`: X never hands Y its root, so both wait until GIVE_UP.
+    let handed = !canary!("asid-partner-absent")
+        && HANDOFF.compare_exchange(OPEN, HANDED, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    if handed {
+        azos_sched::set_task_user_info(y, wb as u64, None, 0, 0);
+        STAGE.store(1, Ordering::SeqCst);
+        azos_sched::task_yield(); // straight to Y: A -> B, same ASID
     }
+    let _ = reached(2, || true);
     leave();
     STAGE.store(3, Ordering::SeqCst);
 }
 
 fn task_y(_: usize) {
-    while STAGE.load(Ordering::SeqCst) < 1 {
-        azos_sched::task_yield();
+    let gone = || HANDOFF.compare_exchange(OPEN, Y_GONE, Ordering::SeqCst, Ordering::SeqCst).is_ok();
+    if !reached(1, gone) {
+        leave();
+        return;
     }
     // Switched in on B (X set this task's word before yielding).
     if live_word() != WB.load(Ordering::SeqCst) {
@@ -147,6 +175,9 @@ azos_ktest::ktest_late! {
         // A takes ASID 1 of a fresh generation; B will take it in the next.
         azos_sched::asid::force_rollover_next();
         WA.store(azos_sched::asid::new_root_word(a), Ordering::SeqCst);
+        let half = azos_time::TIMER_FREQ.saturating_mul(azos_limits::KTEST_LATE_TIMEOUT_MS as u64) / 2_000;
+        HANDOFF.store(OPEN, Ordering::SeqCst);
+        GIVE_UP.store(azos_time::now().saturating_add(half), Ordering::SeqCst);
         let hart = azos_percpu::nr_cpu_ids() - 1;
         azos_sched::task_create_affinity("asid-x", task_x, hart, PRIO, hart as i8);
         crate::ktest::wait("the two tasks never finished", || STAGE.load(Ordering::SeqCst) >= 3)?;
@@ -156,6 +187,7 @@ azos_ktest::ktest_late! {
             1 => return Err("X never ran on A"),
             2 => return Err("Y never ran on B"),
             3 => return Err("A and B did not share an ASID"),
+            5 => return Err("X or Y waited for the other past half the limit of the test"),
             _ => return Err("a probe read faulted"),
         }
         if RA.load(Ordering::SeqCst) != A_VAL {

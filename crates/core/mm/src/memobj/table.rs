@@ -99,7 +99,7 @@ fn add_segment() -> bool {
     if headers.try_reserve_exact(SEGMENT).is_err() {
         return false;
     }
-    headers.extend((0..SEGMENT).map(|_| MemObj::empty()));
+    headers.extend((0..SEGMENT).map(|_| MemObj::EMPTY));
     let segment = headers.leak();
     let mut regions = MEMOBJS.0.lock();
     regions.regions.segments[made] = Some(segment);

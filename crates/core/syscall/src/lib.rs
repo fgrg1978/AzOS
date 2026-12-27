@@ -34,6 +34,7 @@ mod fork_regions;
 pub mod numbers;
 pub mod handlers;
 pub mod exec_bounce;
+pub(crate) mod io_bounce;
 pub mod ipc_handlers;
 pub mod ioring_ops;
 pub mod rt_socket;

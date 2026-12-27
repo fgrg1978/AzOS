@@ -65,6 +65,82 @@ fn urgent_sleeper(_: usize) {
     URGENT_WOKEN.fetch_add(1, Ordering::AcqRel);
 }
 
+static STEP: AtomicU64 = AtomicU64::new(0);
+static RUNNER: AtomicUsize = AtomicUsize::new(usize::MAX);
+static STORM_CPU: AtomicUsize = AtomicUsize::new(0);
+/// Moves at each watcher's start and end; a watcher runs while it holds the value it was started with.
+static WATCH_GEN: AtomicUsize = AtomicUsize::new(0);
+/// A storm that stands still this long prints where each of its tasks is: the test's own wait counts the runner's sleeps
+/// and says nothing if the runner never runs again.
+const STILL_MS: u64 = 10_000;
+const WATCH_STEP_MS: u64 = 100;
+
+fn progress() -> u64 {
+    let counts = STORM_READY.load(Ordering::Acquire) + STORM_WOKEN.load(Ordering::Acquire) + URGENT_WOKEN.load(Ordering::Acquire);
+    STEP.load(Ordering::Acquire).wrapping_add(counts as u64)
+}
+
+/// `None`: the task is not blocked (ready or running).
+fn row(i: usize) -> Option<(u32, WaitReason, u64)> {
+    azos_sched::blocked_task_at(i).map(|r| (r.tid, r.reason, r.switches))
+}
+
+/// Pinned to another CPU than the storm's.
+fn watch(gen: usize) {
+    let (mut seen, mut still, mut told) = (u64::MAX, 0, false);
+    while WATCH_GEN.load(Ordering::Acquire) == gen {
+        azos_sched::task_block(WaitReason::Timer(azos_time::now() + azos_time::TIMER_FREQ * WATCH_STEP_MS / 1000));
+        let now = progress();
+        if now != seen {
+            (seen, still) = (now, 0);
+            continue;
+        }
+        still += WATCH_STEP_MS;
+        if still < STILL_MS || told {
+            continue;
+        }
+        told = true;
+        let cpu = STORM_CPU.load(Ordering::Acquire);
+        let t = azos_time::now();
+        azos_records::kprintln!("# irqoff storm stood still {} ms: step {} ready {} woken {} urgent woken {} on CPU {}, its timer overdue {} ticks, storm at {} now {}",
+            still, STEP.load(Ordering::Acquire), STORM_READY.load(Ordering::Acquire), STORM_WOKEN.load(Ordering::Acquire),
+            URGENT_WOKEN.load(Ordering::Acquire), cpu, azos_time::timer_overdue(cpu, t), STORM_AT.load(Ordering::Acquire), t);
+        let r = RUNNER.load(Ordering::Acquire);
+        azos_records::kprintln!("#   runner slot {}: {:?}", r, row(r));
+        for i in 0..FAIR_SLOT.len() {
+            let kind = match (FAIR_SLOT[i].load(Ordering::Acquire), URGENT_SLOT[i].load(Ordering::Acquire)) {
+                (true, _) => "fair",
+                (_, true) => "urgent",
+                _ => continue,
+            };
+            azos_records::kprintln!("#   {} sleeper slot {}: {:?}, wake place {}", kind, i, row(i), azos_sched::ktest_wake_order(i));
+        }
+    }
+}
+
+/// [`watch`] on a CPU other than `cpu`, if there is one, until this drops.
+struct Watch;
+
+impl Watch {
+    fn start(cpu: usize) -> Option<Self> {
+        let other = (0..azos_percpu::nr_cpu_ids()).find(|&c| c != cpu && azos_percpu::cpu_online(c))?;
+        STORM_CPU.store(cpu, Ordering::Release);
+        RUNNER.store(slot(), Ordering::Release);
+        let gen = WATCH_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let started = azos_sched::try_task_create_affinity("irqoff-watch", watch, gen, azos_sched::RT_PRIORITY_THRESHOLD - 1, other as i8);
+        if started.is_none() {
+            WATCH_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+        started.map(|_| Watch)
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        WATCH_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// Longest timer pass, in timer counts, and the most sleepers one pass popped.
 fn storm(k: usize) -> Result<(u64, usize), &'static str> {
     storm_with(k, || Ok(()))
@@ -82,6 +158,7 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
         f.store(false, Ordering::Release);
         u.store(false, Ordering::Release);
     }
+    let _watch = Watch::start(cpu as usize);
     for _ in 0..k {
         if azos_sched::try_task_create_affinity("irqoff-storm", storm_sleeper, 0, azos_sched::DEFAULT_PRIORITY, cpu).is_none() {
             return Err("no free task slot for a sleeper");
@@ -94,7 +171,9 @@ fn storm_with(k: usize, mid: impl FnOnce() -> Result<(), &'static str>) -> Resul
         }
     }
     crate::ktest::wait("the sleepers did not start", || STORM_READY.load(Ordering::Acquire) == k + URGENT)?;
+    STEP.fetch_add(1, Ordering::AcqRel);
     mid()?;
+    STEP.fetch_add(1, Ordering::AcqRel);
     let _ = azos_sched::ktest_take_tick_pass_max();
     azos_sched::ktest_wake_order_reset();
     // Far enough for every sleeper to commit its block first, on any host.
